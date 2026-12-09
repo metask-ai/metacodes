@@ -246,7 +246,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
 | 32 | `session` | non-null 72-byte default table; 80-byte negotiated extension |
-| 40 | `session_control` | non-null 144-byte default table; 168-byte negotiated extension |
+| 40 | `session_control` | non-null 144-byte default table; 176-byte negotiated extension |
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 112-byte table |
 | 64 | `goal` | non-null 40-byte table |
@@ -457,7 +457,30 @@ second time against the shared library through `dlopen`/`LoadLibraryEx`, with
 no AgentCore link input, from discovery through a complete Run.
 `agentcore:consumer` additionally runs the resulting programs, while
 `agentcore:gate` combines that native consumer check with the ABI test suite
-and runs the Rust ABI link probe plus crate unit tests. macOS bundles are
+and runs the Rust ABI link probe plus crate unit tests. Every process the gate
+runs (its test binaries, the tools it builds and runs, its staging and repack
+scripts, its nested `zig build`s and Cargo) gets a fresh `HOME` of its own
+in the local Zig cache (`.zig-cache/agentcore-home/<step>`, never the install
+prefix, so a release layout stays exact), with `XDG_CONFIG_HOME`,
+`XDG_DATA_HOME`, `XDG_STATE_HOME` and `XDG_CACHE_HOME` inside it and
+`CODEX_HOME` and `METACODES_HOME` unset, so a developer's
+`~/.codex/config.toml`, `~/.claude.json` or state root cannot change what the
+gate observes (#1229). The Cargo steps get the developer's toolchain as an
+explicit `CARGO_HOME` and `RUSTUP_HOME`: the value set in the environment, or
+`.cargo` and `.rustup` under the real `HOME`, or under the account's home
+directory when `HOME` is unset too; with none of them the Cargo steps fail and
+say so. A staging step whose output the build caches (QuickJS, TinyKG) runs
+with only `PATH`, the Windows system variables and the locale from the build
+environment, plus its own `HOME`, XDG directories and temporary directory:
+the cache key of a run step holds its whole environment, so an unrelated
+variable would otherwise change the staged tree's path and with it the bytes
+of the release binaries compiled from it. The Zig compiler that the build
+runner itself invokes is not one of these processes. When the build is configured, every run step the gate depends
+on is checked, including the steps a compilation only reaches through its
+module graph (generated C sources and include directories, such as the staged
+QuickJS tree), and a step without such a `HOME`, or a Cargo step without an
+explicit toolchain, or a step with a cached output that keeps any other
+variable, fails `agentcore:gate` with its name. macOS bundles are
 repacked from their object members with Apple `ar`/`libtool` before manifest
 hashing; this preserves bundled `compiler_rt` while satisfying Apple `ld`'s
 8-byte Mach-O archive-member alignment. A non-macOS build host therefore fails
@@ -1443,6 +1466,31 @@ shell tool selected under the disabled shell policy fail Session creation with
 `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT` and do not publish a Session handle.
 `workspace_home` may be empty, in which case it defaults to the canonicalized
 `workspace_root`; a non-empty value must be absolute.
+
+### Host paths in Windows verbatim form
+
+A Host path may arrive in the Windows verbatim form that `realpath` and
+`GetFinalPathNameByHandleW` produce. The library uses it under its plain
+spelling, which it also reports back: `\\?\C:\work` is `C:\work`, and
+`\\?\UNC\srv\share\work` is `\\srv\share\work`. A verbatim path with no
+plain spelling is `INVALID_ARGUMENT`, and the diagnostic names the field: a
+volume GUID path (`\\?\Volume{...}\`), any other device path, a drive or UNC
+path without a root, share or component, and one with an empty, `.` or `..`
+component, a component that ends in `.` or a space, a `/`, or a DOS device
+name (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0`-`COM9`,
+`LPT0`-`LPT9` and the `¹²³` variants, in any case, with or without an
+extension). Under its plain spelling such a path would name another file or
+none. So is a verbatim path whose plain spelling is longer than `MAX_PATH`
+(259 UTF-16 code units): the library opens plain paths without long-path
+support. This holds for `RuntimeSettingsV1.state_dir`, `log_file` and
+`kg_service_executable`, `ProcessPluginSourceV1.root`, `SkillSourceV1.root`,
+the `workspace_root` and `workspace_home` of `SkillCatalogQueryV1` and
+`SessionHostConfigV1` (create and restore), and the `workspace_root`, `cwd`, `directories`,
+`additional_directories`, `path` and `dest_dir` members of the JSON requests
+of the MCP, Skill override, agent, transcript, knowledge-graph and session
+control calls, and for a `METACODES_HOME` the library resolves the state
+root from. The rule is the same on every platform; outside Windows neither
+spelling is an absolute path.
 
 `SHELL_SANDBOXED` eagerly verifies the platform executor at Session creation:
 Seatbelt on macOS, or bubblewrap with seccomp on Linux. An unavailable backend
@@ -3437,7 +3485,16 @@ When nothing changed it starts nothing and returns the current description,
   it;
 - a connected server that announced `notifications/tools/list_changed` has
   its tools listed again over the same connection; its process and state
-  stay.
+  stay. The list must arrive within the server's startup timeout
+  (`startup_timeout_ms`, 30 seconds by default); a server that does not
+  answer in time keeps its connection and the tools it had, and the
+  generation settles without its new list, so later `connect_configured`
+  calls and Runs are not held up by it. The `notifications/cancelled` sent
+  to a stdio or HTTP+SSE server for the timed-out list has at most one
+  second more, whether or not the server takes it. When that leaves a
+  partial message on a stdio server's input, its connection is closed
+  rather than kept, and the server's tools are gone until it is
+  reconnected.
 
 The working directories are `workspace_root`, `cwd` and
 `additional_directories`, absolute paths; `connect_configured` belongs to the
@@ -3446,6 +3503,10 @@ Runtime, so the Host passes the Session's additional directories here.
 servers is told, at the start of its next Run, what the new generation did,
 in the CLI's words: `'<name>' connected (<n> tools).`, `'<name>' was removed
 from the configuration; its tools are gone.`, `'<name>' changed its tools.`,
+`'<name>' announced changed tools but did not list them (<error>); its
+previous tools stay.` (`McpRequestTimeout` when the startup timeout ran out),
+`'<name>' announced changed tools but did not list them (<error>), and its
+connection could not be kept; its tools are gone.`,
 and `'<name>' was added in <file>, inside this session's working
 directories, so it was not connected automatically; the user loads it with
 `<reconnect_command> <name>`.` (`changed in` for a changed one).
@@ -3586,7 +3647,23 @@ id, is `session_not_found`, so an id can never construct a path). If a live
 Session in this Runtime currently holds `session_id`, `delete_session` refuses
 with `LOGICAL_SESSION_CONFLICT` (`session_open`) and removes nothing; while the
 deletion runs, concurrent Session creation on the same id in this Runtime is
-also refused with `LOGICAL_SESSION_CONFLICT`. When no saved session directory
+also refused with `LOGICAL_SESSION_CONFLICT`. It takes the saved session's Run
+lease as a Run does, so while another Runtime or process is running a turn in
+that session it refuses the same way (`session_open`) and removes nothing. With
+the transcript lock and the lease held it moves the session directory aside
+under a name `list_sessions` never shows, so a writer waiting on the lock
+cannot recreate a partial session. On Windows a directory cannot be moved
+while a file in it is open, so the lease is closed just before the move: a Run
+that takes the lease in that moment keeps the session, and the delete fails
+with `CORE_ERROR` (`transcript_delete_failed`), having removed nothing. If the
+move fails for any reason, the session stays whole and listed, and no lease or
+lock file the delete created is left behind. Once the directory is moved, the
+session is deleted: the call reports `"deleted":true` even if removing the
+moved directory fails part way (a file another process holds open, a
+permission change inside it), and the next `delete_session` in the same `cwd`
+removes whatever it left. The lease is held only for a Run: a Session another
+process keeps open between Runs is not seen, and its next write fails. When no
+saved session directory
 exists for that id in `cwd`, it returns `INVALID_ARGUMENT`
 (`session_not_found`); filesystem errors or a non-directory entry (including a
 symlink, which is never followed) return `CORE_ERROR`
@@ -3650,7 +3727,7 @@ item stays opaque). Messages before `compact_boundary` were summarized into
 
 The explicit extension discovery profile exposes optional
 `session_control->initialize(runtime, config, callbacks, out_session,
-out_restore_report_json, out_error)` at offset 144 of the 168-byte Session
+out_restore_report_json, out_error)` at offset 144 of the 176-byte Session
 Control table. Discovery argument 1 still exposes exactly 144 bytes; an old
 library can omit the new slot. Probe its size before reading it. The original
 64-byte `SessionRestoreConfigV1` and default restore's lack of transcript writes
@@ -3669,6 +3746,25 @@ oversized exports are refused before any sink write. The ordinary Run budget
 continues to measure the canonical model projection; exporting an archive does
 not change that accounting representation. New libraries read both schemas;
 older libraries refuse schema 2 as unsupported. Hosts still store opaque bytes.
+
+Hosts saving after each Run can probe the optional `export_increment` slot at
+offset 168. Pass the usual full-state export config with a sink for metadata,
+a second sink for encoded messages, and the last **durably published** result
+digest (or null for a baseline). On success, retain the first `reused_bytes`
+of the previous message stream and append the message sink output. A zero
+offset starts a new message stream. Replace the metadata on every save,
+including saves with no new messages. Publish the metadata, committed message
+length and returned digest together. A failed call or failed publication can
+be retried with the last published digest. A changed history prefix, compaction
+boundary, limit profile or unrecognized digest causes a new baseline.
+
+Supply metadata, the committed message stream and the 32-byte result digest
+in that order to the existing restore source. Schema 3 verifies
+`SHA256(metadata || SHA256(messages))`. Its full logical length is
+`result.total_bytes`, including the digest and reused bytes. Both sinks are
+borrowed synchronously. The same full-state limits, busy barrier and restore
+authority checks apply. Hosts requiring a file readable by earlier libraries
+can use `export_state`.
 
 `SessionInitializeConfigV1` is a separate, strict 48-byte descriptor:
 
@@ -4197,6 +4293,18 @@ Session on a route that needs them calls `set_route` with the full route
 before the Session's first Run; the Session is idle then, and the first
 request already carries the header and dialect.
 
+A route whose `base_url` is the model gateway of the stored Metask sign-in
+(`<state root>/oauth/metask.json`), given at `create` or by `set_route`, keeps
+that sign-in's access token valid through a Run, as the CLI does
+([API.md](API.md)). Before each model request of the Session, its subagents
+and its tools, a token within two minutes of its expiry is renewed through
+the stored sign-in, and a pre-stream `401` whose error code is
+`token_expired`, `invalid_api_key` or `invalid_token` refreshes it once and
+replays the request. The renewed pair is saved to the store. Only the
+sign-in's own token is replaced: a credential the Host passed that is not
+the stored access token is sent as it is, and a route on any other endpoint
+renews nothing.
+
 `set_additional_directories` replaces the directories beside the workspace
 root that the Session may edit without asking (the CLI's `--add-dir` and
 `/add-dir`), at any idle point, before the first Run included. Each must be an
@@ -4289,8 +4397,13 @@ Run; `WebSearch` uses the same backend on both paths, the server-side
 compacts with the previous model before its first request when the context is
 past the new model's automatic threshold, as the CLI does. After `set_route`
 that compaction goes to the previous route with the previous credential, which
-the Session keeps until that Run ends; the step is dropped when the Run ends,
-whether or not it compacted.
+the Session keeps until that compaction settles. The step is dropped after a
+Run whose compaction with the previous model compacted, saved too little to
+apply or was not needed. A Run that ends before it, or whose compaction is
+aborted, refused by the request gate or the durable owner, or ends in an API
+error, keeps the step, the previous route and its credential for the next Run,
+as the CLI keeps its queued compaction. A summary request the provider fails
+still ends in a degraded summary, which counts as compacted.
 
 The CLI's Run takes ten prompt options. This is what each is on an ABI
 Session:

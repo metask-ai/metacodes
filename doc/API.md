@@ -858,11 +858,44 @@ the executable belongs to up to date from the source its install record names
     `repair` or `rebuild`.
   - `source` is `release` or `checkout`.
   - A failure prints `{action: "refused", error}` instead.
+`metacodes uninstall` removes the install the executable belongs to and its own
+launcher, after refusing if another session still runs from that prefix; this
+install's TinyKG service is stopped first. It removes only the files the
+install's `manifest.json` (and an installed SDK's) lists, the install record,
+`.update/` and the folders that end up empty; anything else in the prefix is
+named and kept, with the prefix folder. A state root inside the prefix is
+removed with it; an outside state root is preserved. With an outside state
+root, it also refuses while the old `<prefix>/state` still has files; move that
+state elsewhere or delete it first. On Windows it refuses while its current
+directory is inside the prefix, removes everything but its own executable and
+install record before it exits, and leaves those two, their folders, the prefix
+and the launcher to a cleanup process that starts when the CLI exits and writes
+`removed <prefix>` or `FAILED: ...` to `%TEMP%\metacodes-uninstall-<pid>.log`.
+Exit 0 means removal completed or only that cleanup is left, 1 means refusal or
+failure (a file that could not be removed is named, and the install stays
+removable by running uninstall again), and 2 means a usage error.
 - **Update notice:** an interactive TUI start of a release install offers a
   newer release that a background check, at most once a day, wrote to
   `<state root>/update-check.json`: `1` runs `update` and exits, `3` skips
   that version. `METACODES_NO_UPDATE_CHECK` or `METACODES_NO_PROBE` turns both
   off (doc/UPDATE_DESIGN.md §13).
+- **Terminal interface:** an interactive start hands the terminal to
+  `metacodes-tui` when that executable sits beside `metacodes`, with the
+  same arguments and the command name in `METACODES_INVOKED_COMMAND`.
+  `--zig-tui` (any position), `METACODES_TUI=zig` or a key passed on
+  `METACODES_API_KEY_FD` (which only the built-in interface reads) keeps the
+  built-in interface. On Windows `metacodes` gives the console its code page
+  back before the hand-over. `metacodes-tui --resume <id>` takes an id or id
+  prefix of a stored session of the working directory, by the rule
+  `metacodes --resume` uses, and stops with `error: no session matching
+  '<id>' in <dir> (/resume lists them)` when none matches. An argument `metacodes-tui` does not take (`--harnessmm`,
+  `--rsi`, `--lsp`, `--plugin-dir`, `--verifier`, ...) hands the session
+  back: it prints `note: metacodes-tui does not take '<argument>'; using the
+  built-in interface` and starts the `metacodes` beside it with the same
+  arguments and `METACODES_TUI=zig` (and `METACODES_NO_UPDATE_CHECK=1` when
+  `metacodes` handed it over, which already offered the update), whose exit
+  code it exits with. A bad value for an argument it takes is refused with
+  exit 2, and so is an unknown argument when no `metacodes` sits beside it.
 `metacodes --resume <id>` starts the interactive REPL as a stored session of
 the working directory (an id or id prefix, the rule `/resume <id>` uses) with
 its conversation, goal and model route restored, and appends to the same
@@ -944,6 +977,9 @@ the labels of the `model` and `provider` in use.
 | `/bug [text]` | asks for a description when not given, then whether to attach this session. Attaching shows `transcript.jsonl`, `meta.json` and `spans.jsonl` of the session directory with their sizes and the lines where secrets were masked, and uploads them only after a second yes. Secrets are masked with the shapes `model_error` masks (key prefixes such as `sk-`, `Bearer` tokens, `api_key=`/`token:`-style values). A line that is JSON is masked inside its decoded string values, JSON nested in a string included, and the value of a field named like a secret (`api_key`, `token`, `password`, …) is replaced; the record is written back as valid JSON. Sends `kind=bug` and prints the report id. A refused upload (a 413 included) or an unreachable service offers the same report as a zip, `<state root>/feedback/metacodes-feedback-<key>.zip` (`report.json` and `files/<name>`) |
 | model failure | a turn the TUI ends with `api_error` sends `kind=error` in the background with the environment and `diagnostics`: `stop_reason`, `category`, `retry`, `code`, `http_status`, `request_id`, `attempts`. No message, description or session content is sent. A session sends the same report once, and at most 16 different ones; a new session (`/clear`, `/resume`) starts over. The first such failure of a session adds `To report this with the session attached, use /bug.` under the error. Leaving the TUI waits up to 3 s for a report still being sent |
 | `METACODES_ERROR_REPORTS=off` | turns the background error reports off (`0`, `false` and `no` too); `/feedback` and `/bug` stay available |
+| `metacodes-tui` (the default interface) | `/feedback [text]` and `/bug [text]` ask for the text when not given, then whether to attach this session; `/feedback` sends `kind=suggestion` and `/bug` `kind=bug`. Attaching stages the session through `transcript->export_session` (the same three files, masked by the same masker) into `<state root>/feedback/drafts/`, shows each file with its size and how many lines had secrets masked, and uploads exactly those files only after a second yes; the staged files are removed when the report is sent, declined or exported. A failed upload (a 413 included) offers the zip above. A turn that ends with `api_error` sends the background `kind=error` report above (once per distinct report, at most 16 a session, nothing of the session) and then asks once per session `Send this session to the metacodes team to help improve the product? … [y/N]`; `y` goes through the same preview and second yes and sends `kind=error` with the same `diagnostics`, the session id and the files; `n`, or typing anything else, sends nothing (anything else is then handled as the next input). `/clear` and `/resume` start the count over. `METACODES_FEEDBACK_PROMPT=off` (`0`, `false` and `no` too) leaves the question out and shows `To report this with the session attached, use /bug.` instead; `/cancel` stops any of these flows. The TUI sends through `metacodes feedback send` and `feedback export` |
+| `metacodes feedback send --kind <suggestion\|bug\|error> [--description <text>] [--model <label>] [--provider <label>] [--diagnostics <json>] [--session-id <id> --files <dir>] [--key <key>]` | sends one report as the TUIs do: the environment, the given labels and `diagnostics` (the fields above; others are dropped), and with `--files` the `transcript.jsonl`, `meta.json` and `spans.jsonl` that directory holds, uploaded as they are (stage them masked first). `--key` reuses an `Idempotency-Key`. Prints one JSON line, `{"key","outcome":"accepted","id"}`, `{"key","outcome":"too_large"}`, `{"key","outcome":"refused","status","message"}` or `{"key","outcome":"failed","reason"}`, and exits 0; 1 when the files cannot be read, 2 for invalid arguments. `--automatic` is the background error report: `kind=error` with no description, session or files (any of them is an invalid argument), a 15 s limit, and `{"outcome":"disabled"}` without sending when `METACODES_ERROR_REPORTS=off` |
+| `metacodes feedback export --key <key> …` | the same report options; writes the zip above instead of uploading and prints `{"key","path"}` |
 | `metacodes feedback reproduce <FB-id \| report.zip> [--no-resume]` | for maintainers: downloads `GET /api/reports/<id>/bundle` with `METACODES_FEEDBACK_TOKEN` as the Bearer token (or reads a local zip of the same layout), prints the report's kind, version, commit, platform, model, provider, diagnostics and description, refuses a bundle with any entry other than `report.json` and `files/<name>` before extracting it, restores `files/transcript.jsonl` and `files/meta.json` as a new session of the working directory (the restore a Host reaches as `transcript->import_session` with the source `metacodes`; a transcript metacodes cannot load is refused and nothing is stored), and resumes it with `--resume` on the reported model. `--no-resume` stops after the restore and prints the `--resume` command. Exit 1 when the report has no session, its session cannot be loaded or it cannot be fetched, 2 for invalid arguments |
 
 ### System-One memory advisor (optional)
@@ -1359,6 +1395,16 @@ sessions at startup, N ≥ 0, then created and destroyed over HTTP, at most M
 live) serve one HTTP/1.1 surface (`apps/cli/src/web/server.zig`). Port 0 lets the
 kernel pick; the startup line prints the address actually bound,
 `<label>: http://<address>:<port>  (Ctrl+C to quit)`.
+
+With `--agent-teams` each session is a team lead, as in the REPL: after each
+of its Runs the session starts the teammates its model asked for
+(`SpawnTeammate`, or `Task` with a `name`), each a Session of its own beside
+the lead (`--teammate-mode process` puts each in its own git worktree), and a
+teammate's answer is the lead's next turn, without a new message. A teammate
+that cannot be started becomes the lead's next turn too, as
+`<teammate-status from="<name>" state="failed">teammate was not started:
+<reason></teammate-status>`. Destroying a session, or stopping the server,
+stops its teammates.
 
 **Endpoints.** With one session the routes below sit at the root; with
 `--sessions N` (any N, 1 included) or `--uds` every session route is under

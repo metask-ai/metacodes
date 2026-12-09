@@ -859,7 +859,7 @@ class DoorTest(Tree):
         node_fixture(self.dist, "0.13.0", b"another library")
         self.assertIn("not the one in the AgentCore archive", self.findings())
 
-    def test_a_missing_node_package_is_refused_except_on_windows(self) -> None:
+    def test_a_missing_node_package_is_refused(self) -> None:
         next(self.dist.glob("metacodes-node-*")).unlink()
         self.assertIn(f"no Node package for {TARGET}", self.findings())
 
@@ -1208,11 +1208,36 @@ class WorkflowTest(unittest.TestCase):
         self.assertLess(door, self.text.index("gh release create"))
         self.assertLess(door, self.text.index("gh release upload"))
 
+    def test_a_job_after_a_skippable_job_checks_its_own_needs(self) -> None:
+        import yaml
+        jobs = yaml.safe_load(self.text)["jobs"]
+
+        def needs(name):
+            value = jobs[name].get("needs", [])
+            return [value] if isinstance(value, str) else value
+
+        skippable = {name for name, job in jobs.items() if "if" in job}
+        for name in jobs:
+            seen, stack = set(), list(needs(name))
+            while stack:
+                upstream = stack.pop()
+                if upstream not in seen:
+                    seen.add(upstream)
+                    stack.extend(needs(upstream))
+            if not (seen - set(needs(name))) & skippable:
+                continue
+            with self.subTest(job=name):
+                condition = str(jobs[name].get("if", ""))
+                self.assertIn("!cancelled()", condition)
+                for upstream in needs(name):
+                    self.assertIn(f"needs.{upstream}.result", condition)
+
     def test_each_tag_builds_only_its_product(self) -> None:
         self.assertIn('tags: ["[0-9]+.[0-9]+.[0-9]+", "agentcore-v[0-9]+.[0-9]+.[0-9]+"]', self.text)
-        self.assertEqual(self.text.count("if: env.RELEASE_PRODUCT != 'metacodes'"), 4)
+        self.assertEqual(self.text.count("if: env.RELEASE_PRODUCT != 'metacodes'"), 5)
         self.assertEqual(self.text.count("agentcore_release.py package-languages"), 2)
-        self.assertEqual(self.text.count("agentcore:archive -Dtarget"), 2)
+        self.assertEqual(self.text.count("agentcore:archive -Dtarget"), 4)
+        self.assertEqual(self.text.count('-Dagentcore-archive-dir="$RUNNER_TEMP/tui-sdk-dist"'), 2)
         self.assertNotIn("fetch-reused", self.text)
         self.assertIn('verify-dist --product "$RELEASE_PRODUCT"', self.text)
         self.assertIn('npm_publish.py stage --product "$RELEASE_PRODUCT"', self.text)
@@ -1264,8 +1289,11 @@ if argv[:2] == ["release", "list"]:
 
     def test_the_nightly_rehearsal_never_drafts(self) -> None:
         self.assertIn("  schedule:\n    - cron: ", self.text)
-        self.assertIn("if: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}",
-                      self.text)
+        import yaml
+        jobs = yaml.safe_load(self.text)["jobs"]
+        for name in ("publish", "npm"):
+            with self.subTest(job=name):
+                self.assertIn("(github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run))", jobs[name]["if"])
 
     def test_the_rehearsal_runs_in_ci(self) -> None:
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
@@ -1592,7 +1620,9 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
         self.assertEqual(set(publish["needs"]), {
             "release-source", "test-macos-intel", "build-posix", "build-windows", "windows-arm-cross",
         })
-        self.assertNotRegex(publish["if"], r"\b(always|failure|cancelled)\s*\(")
+        self.assertNotRegex(publish["if"], r"\b(always|failure)\s*\(")
+        for need in publish["needs"]:
+            self.assertIn(f"needs.{need}.result == 'success'", publish["if"])
 
         for job in ("build-posix", "test-macos-intel", "build-windows"):
             with self.subTest(job=job):
@@ -1990,6 +2020,66 @@ class ReleaseTagLedgerStepTest(Tree):
         self.assertIn("the AgentCore inputs differ", proc.stderr)
         self.assertEqual(gh[:5], ["pr", "comment", "1168", "--repo", "o/r"])
         self.assertIn("`release.yml` was not started", "\n".join(gh))
+
+
+class InstalledTuiStartsWorkflowTest(unittest.TestCase):
+    STEP = "The installed terminal interface starts"
+    CASES = (
+        ("0.17.0", "metacodes 0.17.0", 0, True),
+        ("0.17.1-dev+0123456789ab", "metacodes 0.17.1-dev", 0, True),
+        ("0.17.0", "metacodes 0.16.0", 0, False),
+        ("0.17.0", "metacodes 0.17.0", 3, False),
+        ("0.17.0", None, 0, False),
+    )
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        import yaml
+
+        cls.jobs = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))["jobs"]
+
+    def step(self, job: str) -> dict:
+        steps = self.jobs[job]["steps"]
+        names = [step.get("name") for step in steps]
+        at = names.index(self.STEP)
+        self.assertEqual(names[at - 1], "The archive installs")
+        return steps[at]
+
+    def test_every_native_cli_job_starts_the_installed_interface(self) -> None:
+        for job, shell in (("build-posix", "bash"), ("build-windows", "pwsh")):
+            with self.subTest(job=job):
+                step = self.step(job)
+                self.assertEqual(step["if"], "env.RELEASE_PRODUCT != 'agentcore'")
+                self.assertEqual(step["shell"], shell)
+                self.assertNotIn("continue-on-error", step)
+        self.assertEqual({row["os"] for row in self.jobs["build-posix"]["strategy"]["matrix"]["include"]}, {"Linux", "macOS"})
+
+    def run_step(self, argv: list[str], exe: str, version: str, printed: str | None, code: int) -> subprocess.CompletedProcess:
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "installed"
+            (prefix / "bin").mkdir(parents=True)
+            (prefix / "manifest.json").write_text(json.dumps({"release": {"version": version}}), encoding="utf-8")
+            if printed is not None:
+                tui = prefix / "bin" / exe
+                tui.write_text(f"#!/bin/sh\n[ \"$*\" = --version ] || exit 9\necho '{printed}'\nexit {code}\n", encoding="utf-8")
+                tui.chmod(0o755)
+            return subprocess.run(argv, env=dict(os.environ, RUNNER_TEMP=tmp), capture_output=True, text=True)
+
+    def check(self, argv: list[str], exe: str) -> None:
+        for version, printed, code, starts in self.CASES:
+            with self.subTest(version=version, printed=printed, code=code):
+                proc = self.run_step(argv, exe, version, printed, code)
+                self.assertEqual(proc.returncode == 0, starts, proc.stdout + proc.stderr)
+
+    @unittest.skipIf(os.name == "nt", "the POSIX units run it in bash")
+    def test_the_posix_step_requires_the_release_version(self) -> None:
+        script = self.step("build-posix")["run"]
+        self.check(["bash", "-c", script], "metacodes-tui")
+
+    @unittest.skipIf(os.name == "nt" or shutil.which("pwsh") is None, "needs pwsh and a shell script standing in for the .exe")
+    def test_the_windows_step_requires_the_release_version(self) -> None:
+        script = "$ErrorActionPreference = 'stop'\n" + self.step("build-windows")["run"]
+        self.check(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], "metacodes-tui.exe")
 
 
 if __name__ == "__main__":

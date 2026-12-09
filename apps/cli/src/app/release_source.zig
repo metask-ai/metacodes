@@ -11,6 +11,8 @@ const std = @import("std");
 /// the same place.
 pub const default_release_base = "https://github.com/metask-ai/metacodes/releases";
 
+pub const cloudbase_release_base = "https://metacode.metask-ai.com/metacodes";
+
 /// What an install record says about its source. A record without the
 /// member means `.default_release`.
 pub const UpdateSource = union(enum) {
@@ -55,6 +57,12 @@ pub const BaseError = error{
 /// anything else a `.mirror` with trailing `/` dropped. `arena` owns the
 /// mirror string.
 pub fn parseBase(arena: std.mem.Allocator, url: []const u8) (BaseError || error{OutOfMemory})!UpdateSource {
+    const trimmed = try checkBase(url);
+    if (std.mem.eql(u8, trimmed, default_release_base)) return .default_release;
+    return .{ .mirror = try arena.dupe(u8, trimmed) };
+}
+
+pub fn checkBase(url: []const u8) BaseError![]const u8 {
     const trimmed = std.mem.trimEnd(u8, url, "/");
     const uri = std.Uri.parse(trimmed) catch return error.InvalidReleaseBase;
     const host = uri.host orelse return error.InvalidReleaseBase;
@@ -68,8 +76,7 @@ pub fn parseBase(arena: std.mem.Allocator, url: []const u8) (BaseError || error{
     } else if (!std.ascii.eqlIgnoreCase(uri.scheme, "https")) {
         return error.InvalidReleaseBase;
     }
-    if (std.mem.eql(u8, trimmed, default_release_base)) return .default_release;
-    return .{ .mirror = try arena.dupe(u8, trimmed) };
+    return trimmed;
 }
 
 /// The hosts a plain-http base may name: this machine only.
@@ -135,6 +142,7 @@ test "parseBase: the default, mirrors, and what is refused" {
 
     try testing.expect((try parseBase(arena, default_release_base)) == .default_release);
     try testing.expect((try parseBase(arena, default_release_base ++ "/")) == .default_release);
+    try testing.expectEqualStrings(cloudbase_release_base, (try parseBase(arena, cloudbase_release_base ++ "/")).mirror);
     const mirror = try parseBase(arena, "https://mirror.example/metacodes/releases//");
     try testing.expectEqualStrings("https://mirror.example/metacodes/releases", mirror.mirror);
     try testing.expectEqualStrings("http://127.0.0.1:8123/r", (try parseBase(arena, "http://127.0.0.1:8123/r")).mirror);

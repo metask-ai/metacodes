@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -109,9 +110,12 @@ def manifest(directory: Path) -> dict:
 
 
 class Registry:
-    def __init__(self, published=(), npm_version="11.6.0"):
+    def __init__(self, published=(), npm_version="11.6.0", deprecated=(), visible_after=0):
         self.published = set(published)
+        self.deprecated = set(deprecated)
         self.npm_version = npm_version
+        self.visible_after = visible_after
+        self.hidden = {}
         self.calls = []
 
     def __call__(self, argv, cwd=None):
@@ -120,11 +124,23 @@ class Registry:
         if args[0] == "--version":
             return subprocess.CompletedProcess(argv, 0, f"{self.npm_version}\n", "")
         if args[0] == "view":
-            if args[1] in self.published:
-                return subprocess.CompletedProcess(argv, 0, json.dumps(args[1].rsplit("@", 1)[1]), "")
-            return subprocess.CompletedProcess(argv, 1, "", "npm error code E404\n")
+            spec = args[1]
+            if self.hidden.get(spec, 0) > 0:
+                self.hidden[spec] -= 1
+                return subprocess.CompletedProcess(argv, 1, "", "npm error code E404\n")
+            if spec not in self.published:
+                return subprocess.CompletedProcess(argv, 1, "", "npm error code E404\n")
+            if args[2] == "deprecated":
+                return subprocess.CompletedProcess(argv, 0, json.dumps("placeholder") if spec in self.deprecated else "", "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps(spec.rsplit("@", 1)[1]), "")
         if args[0] == "publish" and cwd is not None:
-            self.published.add(f"{manifest(Path(cwd))['name']}@{manifest(Path(cwd))['version']}")
+            spec = f"{manifest(Path(cwd))['name']}@{manifest(Path(cwd))['version']}"
+            self.published.add(spec)
+            self.hidden[spec] = self.visible_after
+        if args[0] == "deprecate":
+            if args[1] not in self.published or self.hidden.get(args[1], 0) > 0:
+                return subprocess.CompletedProcess(argv, 1, "", "npm error code E404\n")
+            self.deprecated.add(args[1])
         return subprocess.CompletedProcess(argv, 0, "", "")
 
 
@@ -136,13 +152,13 @@ class NpmPublishTest(unittest.TestCase):
         self.dist.mkdir()
         self.work = Path(self.tmp.name) / "work"
 
-    def test_names_are_eleven_platform_packages_before_their_main_package(self):
+    def test_names_are_platform_packages_before_their_main_package(self):
         names = npm.all_package_names()
-        self.assertEqual(len(names), 11)
-        self.assertEqual(names.index("@metask-labs/agentcore"), 4)
+        self.assertEqual(len(names), 12)
+        self.assertEqual(names.index("@metask-labs/agentcore"), 5)
         self.assertEqual(names[-1], "@metask-labs/metacodes")
         self.assertIn("@metask-labs/metacodes-win32-x64", names)
-        self.assertNotIn("@metask-labs/agentcore-win32-x64", names)
+        self.assertIn("@metask-labs/agentcore-win32-x64", names)
 
     def test_stage_builds_every_package_with_its_platform_and_version(self):
         fake_dist(self.dist)
@@ -153,11 +169,11 @@ class NpmPublishTest(unittest.TestCase):
         self.assertEqual(linux["repository"], npm.REPOSITORY)
         self.assertTrue(os.access(self.work / "agentcore-linux-x64/prebuilds/linux-x64/metacodes.node", os.X_OK))
         main = manifest(self.work / "agentcore")
-        self.assertEqual(main["optionalDependencies"], {name: AGENTCORE_VERSION for name in npm.all_package_names()[:4]})
+        self.assertEqual(main["optionalDependencies"], {name: AGENTCORE_VERSION for name in npm.all_package_names()[:5]})
         cli = manifest(self.work / "metacodes")
         self.assertEqual(cli["version"], CLI_VERSION)
         self.assertEqual(cli["bin"], {"metacodes": "bin/metacodes.js"})
-        self.assertEqual(sorted(cli["optionalDependencies"]), sorted(npm.all_package_names()[5:10]))
+        self.assertEqual(sorted(cli["optionalDependencies"]), sorted(npm.all_package_names()[6:11]))
         self.assertTrue(os.access(self.work / "metacodes-darwin-arm64/unit/bin/metacodes", os.X_OK))
         self.assertTrue((self.work / "metacodes-win32-x64/unit/bin/metacodes.exe").is_file())
         self.assertEqual(manifest(self.work / "metacodes-win32-x64")["cpu"], ["x64"])
@@ -206,7 +222,7 @@ class NpmPublishTest(unittest.TestCase):
         for path in self.dist.glob("metacodes-node-*"):
             path.unlink()
         packages = npm.stage(self.dist, self.work, ROOT, ("metacodes",))
-        self.assertEqual([package.name for package in packages], npm.all_package_names()[5:])
+        self.assertEqual([package.name for package in packages], npm.all_package_names()[6:])
         with self.assertRaisesRegex(npm.NpmError, "no agentcore asset"):
             npm.stage(self.dist, Path(self.tmp.name) / "work-agentcore", ROOT, ("agentcore",))
 
@@ -242,9 +258,9 @@ class NpmPublishTest(unittest.TestCase):
         return directory
 
     def test_publish_skips_what_the_registry_already_has(self):
-        registry = Registry(published=[f"@metask-labs/agentcore-{suffix}@{AGENTCORE_VERSION}" for suffix in ("darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64")] + [f"@metask-labs/agentcore@{AGENTCORE_VERSION}"])
+        registry = Registry(published=[f"@metask-labs/agentcore-{suffix}@{AGENTCORE_VERSION}" for suffix in ("darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64", "win32-x64")] + [f"@metask-labs/agentcore@{AGENTCORE_VERSION}"])
         lines = npm.publish(self.plan(), dry_run=False, runner=registry)
-        self.assertEqual(sum(line.endswith("already published") for line in lines), 5)
+        self.assertEqual(sum(line.endswith("already published") for line in lines), 6)
         publishes = [call for call in registry.calls if call[0] == "publish"]
         self.assertEqual(len(publishes), 6)
         self.assertTrue(all("--provenance" in call and call[call.index("--tag") + 1] == "latest" for call in publishes))
@@ -256,10 +272,42 @@ class NpmPublishTest(unittest.TestCase):
         with self.assertRaisesRegex(npm.NpmError, "11.5.1"):
             npm.publish(self.plan(), dry_run=False, runner=Registry(npm_version="10.9.2"))
 
+    def test_manual_publish_runs_npm_attached_without_provenance(self):
+        registry = Registry(published=[f"@metask-labs/agentcore-darwin-arm64@{AGENTCORE_VERSION}"], npm_version="9.0.0")
+        attached = Registry()
+        lines = npm.publish(self.plan(), dry_run=False, runner=registry, manual=True, attached=attached)
+        self.assertIn(f"@metask-labs/agentcore-darwin-arm64@{AGENTCORE_VERSION} already published", lines)
+        self.assertEqual([call for call in registry.calls if call[0] == "publish"], [])
+        publishes = [call for call in attached.calls if call[0] == "publish"]
+        self.assertEqual(len(publishes), len(npm.all_package_names()) - 1)
+        self.assertFalse(any("--provenance" in call for call in publishes))
+        with self.assertRaisesRegex(npm.NpmError, "only X.Y.Z"):
+            npm.publish(self.plan("1.2.4-dev"), dry_run=False, runner=Registry(), manual=True, attached=Registry())
+
+    def test_fetch_downloads_each_tags_archives_and_checks_their_sums(self):
+        calls = []
+
+        def gh(argv, cwd=None):
+            calls.append(list(argv))
+            (self.dist / "metacodes-node-1.0.0-x86_64-windows-gnu.tgz").write_bytes(b"node")
+            digest = hashlib.sha256(b"node").hexdigest()
+            (self.dist / "metacodes-node-1.0.0-x86_64-windows-gnu.tgz.sha256").write_text(f"{digest}  metacodes-node-1.0.0-x86_64-windows-gnu.tgz\n")
+            return subprocess.CompletedProcess(argv, 0, None, None)
+
+        lines = npm.fetch(["agentcore-v1.0.0", "0.9.0"], self.dist, attached=gh)
+        self.assertEqual(lines, ["metacodes-node-1.0.0-x86_64-windows-gnu.tgz sha256 ok"])
+        self.assertEqual([call[3] for call in calls], ["agentcore-v1.0.0", "0.9.0"])
+        self.assertIn("metacodes-node-*-x86_64-windows-gnu.tgz", calls[0])
+        self.assertIn("metacodes-[0-9]*-x86_64-windows-gnu.zip", calls[1])
+        self.assertNotIn("metacodes-[0-9]*-x86_64-linux-gnu-debug.tar.gz", calls[1])
+        (self.dist / "metacodes-node-1.0.0-x86_64-windows-gnu.tgz").write_bytes(b"tampered")
+        with self.assertRaisesRegex(npm.NpmError, "does not match"):
+            npm.verify_checksums(self.dist)
+
     def test_dry_run_checks_every_package_without_the_registry(self):
         registry = Registry(npm_version="9.0.0")
         lines = npm.publish(self.plan("1.2.4-dev"), dry_run=True, runner=registry)
-        self.assertEqual(len(lines), 11)
+        self.assertEqual(len(lines), 12)
         self.assertFalse([call for call in registry.calls if call[0] in ("view", "--version")])
         cli = [call for call in registry.calls if call[1].endswith("metask-labs-metacodes-1.2.4-dev.tgz")][0]
         self.assertEqual((cli[cli.index("--tag") + 1], cli[-1]), ("next", "--dry-run"))
@@ -281,14 +329,32 @@ class NpmPublishTest(unittest.TestCase):
             npm.publish(directory, dry_run=True, runner=Registry())
 
     def test_bootstrap_reserves_each_name_once_and_deprecates_the_placeholder(self):
-        registry = Registry(published=[f"@metask-labs/metacodes@{npm.PLACEHOLDER_VERSION}"])
-        lines = npm.bootstrap(runner=registry, attached=registry)
-        self.assertEqual(lines[-1], "@metask-labs/metacodes already reserved")
+        registry = Registry(published=[f"@metask-labs/metacodes@{npm.PLACEHOLDER_VERSION}"], deprecated=[f"@metask-labs/metacodes@{npm.PLACEHOLDER_VERSION}"])
+        lines = npm.bootstrap(runner=registry, attached=registry, sleep=lambda seconds: None)
+        self.assertIn("@metask-labs/metacodes already reserved", lines)
         publishes = [call for call in registry.calls if call[0] == "publish"]
         deprecations = [call for call in registry.calls if call[0] == "deprecate"]
-        self.assertEqual((len(publishes), len(deprecations)), (10, 10))
+        self.assertEqual((len(publishes), len(deprecations)), (11, 11))
         self.assertTrue(all(call[call.index("--tag") + 1] == "placeholder" for call in publishes))
         self.assertEqual(deprecations[0][1], f"@metask-labs/agentcore-darwin-arm64@{npm.PLACEHOLDER_VERSION}")
+
+    def test_bootstrap_waits_for_the_registry_before_deprecating(self):
+        registry = Registry(visible_after=3)
+        sleeps = []
+        npm.bootstrap(runner=registry, attached=registry, sleep=sleeps.append)
+        self.assertEqual(registry.deprecated, {f"{name}@{npm.PLACEHOLDER_VERSION}" for name in npm.all_package_names()})
+        self.assertEqual(len(sleeps), 3 * len(npm.all_package_names()))
+
+    def test_bootstrap_rerun_deprecates_a_reserved_name_left_undeprecated(self):
+        registry = Registry(published=[f"{name}@{npm.PLACEHOLDER_VERSION}" for name in npm.all_package_names()])
+        npm.bootstrap(runner=registry, attached=registry, sleep=lambda seconds: None)
+        self.assertEqual([call for call in registry.calls if call[0] == "publish"], [])
+        self.assertEqual(len(registry.deprecated), len(npm.all_package_names()))
+
+    def test_bootstrap_gives_up_when_the_registry_never_shows_the_placeholder(self):
+        registry = Registry(visible_after=npm.REGISTRY_POLL_ATTEMPTS + 1)
+        with self.assertRaisesRegex(npm.NpmError, "still not visible"):
+            npm.bootstrap(runner=registry, attached=registry, sleep=lambda seconds: None)
 
 
 if __name__ == "__main__":

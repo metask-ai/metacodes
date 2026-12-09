@@ -17,6 +17,48 @@ empty `### Migration`.
 
 ### Added
 
+- The negotiated Session Control table exposes `export_increment`. Hosts can
+  reuse the previously committed message bytes across saves and stream the
+  resulting full session into the existing restore API.
+
+### Fixed
+
+- A Host path in the Windows verbatim form (`\\?\C:\work`,
+  `\\?\UNC\srv\share\work`) is used, and reported back, under its plain
+  spelling (`C:\work`, `\\srv\share\work`) instead of failing later with
+  `MkdirFailed`. This covers `RuntimeSettingsV1.state_dir`, `log_file` and
+  `kg_service_executable`, `ProcessPluginSourceV1.root`, `SkillSourceV1.root`,
+  the `workspace_root` and `workspace_home` of `SkillCatalogQueryV1` and
+  `SessionHostConfigV1`, the path members of the JSON control requests, and a
+  `METACODES_HOME` the library resolves the state root from. A verbatim path
+  with no equivalent plain spelling (a volume GUID or other device path, a
+  missing root, server or share, an empty, `.`, `..`, dot- or space-terminated
+  or `/`-carrying component, a DOS device name such as `CON` or `COM1.txt`,
+  or a plain spelling longer than `MAX_PATH`) is
+  `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT`, and the diagnostic names the
+  field. The ABI layout is unchanged (ABI v1 revision 31) (#1273).
+
+## 0.21.1 — 2026-12-09
+
+### Changed
+
+- `packages/runner` adds `metacodes feedback send` and `export` subcommands
+  reusing the core feedback and bundle implementation. The AgentCore C ABI
+  is unchanged (ABI v1 revision 31).
+
+### Fixed
+
+- `0.21.0` was published as a GitHub Release without its npm packages because
+  the release workflow's `npm-stage`, `publish` and `npm` jobs were skipped
+  alongside the unrelated `tui-windows` job on `agentcore-v*` tags. This
+  release republishes ABI revision 31 through the repaired release workflow so
+  `@metask-labs/agentcore` and all five platform packages (including
+  `@metask-labs/agentcore-win32-x64`) are published to npm.
+
+## 0.21.0 — 2026-12-08
+
+### Added
+
 - `on_ui_request` may answer `METASK_AGENTCORE_UI_UNRENDERABLE` (4) with an
   empty response when the Host's frontend is connected but has declared that
   it does not render this kind of request. The model then reads that the
@@ -130,6 +172,21 @@ empty `### Migration`.
 - An inline Skill's body record now starts with `Base directory for this
   skill: <dir>` and a blank line, as the CLI's does, so relative paths in a
   Skill resolve.
+
+### Fixed
+
+- A Session whose `base_url` is the model gateway of the stored Metask
+  sign-in (`<state root>/oauth/metask.json`) and whose credential is that
+  sign-in's access token keeps it valid through a Run, as the CLI does. Before
+  each model request, of the Session, its subagents and its tools alike, a
+  token within two minutes of its expiry is renewed through the stored
+  sign-in, and a pre-stream `401` whose error code is `token_expired`,
+  `invalid_api_key` or `invalid_token` refreshes it once and replays the
+  request. The renewed pair is saved to the store. This holds for a route
+  given at `create` and for one given by `set_route`. A credential that is not
+  the stored sign-in's token, such as a key the Host passed, is never replaced,
+  and a Session on any other endpoint renews nothing. Before, the Session sent
+  the token it was created with for the whole Run.
 
 ### Migration
 

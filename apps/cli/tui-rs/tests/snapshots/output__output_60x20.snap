@@ -1,0 +1,24 @@
+---
+source: tests/output.rs
+expression: "screen(&snap_driver(60, 20))"
+---
+"  ├───────────────┼──────┤                                  "
+"  │ a.rs          │ 12   │                                  "
+"  │ 很长的名字.rs │ 3    │                                  " Hidden by multi-width symbols: [(5, " "), (7, " "), (9, " "), (11, " "), (13, " ")]
+"  └───────────────┴──────┘                                  "
+"                                                            "
+"⏺ Ran 1 shell command                                       "
+"  ⎿  $ cargo test                                           "
+"                                                            "
+"⏺ Update(a.rs)                                              "
+"  ⎿     1 -old                                              "
+"        1 +new                                              "
+"                                                            "
+"Stopped after 3 turns (2 tool calls); the task may be       "
+"unfinished.                                                 "
+"Type your next step to continue, or change direction.       "
+"                                                            "
+"─────────────────────────────────────────────────────────── "
+"❯ Try "fix typecheck errors"                                "
+"─────────────────────────────────────────────────────────── "
+" ? for shortcuts                                            "

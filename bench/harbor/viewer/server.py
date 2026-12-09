@@ -14,6 +14,7 @@ import argparse
 import ipaddress
 import json
 import os
+import signal
 import socketserver
 import sys
 import threading
@@ -172,6 +173,10 @@ def make_handler(workbench: Workbench, public_url=None):
                     self.send_json(workbench.start_build(payload), 202)
                 elif path == "/api/build/cancel" and payload == {}:
                     self.send_json(workbench.cancel_build())
+                elif path == "/api/datasets/prepare":
+                    self.send_json(workbench.prepare_dataset(payload), 202)
+                elif path == "/api/datasets/config":
+                    self.send_json(workbench.configure_dataset(payload))
                 elif path == "/api/login" and payload == {}:
                     self.send_json(workbench.start_login(), 202)
                 elif path == "/api/providers":
@@ -184,7 +189,7 @@ def make_handler(workbench: Workbench, public_url=None):
                     self.send_json(workbench.cancel(payload.get("name")))
                 elif path == "/api/stop" and payload == {}:
                     self.send_json({"stopped": True})
-                    threading.Thread(target=self.server.shutdown, daemon=True).start()
+                    self.server.request_shutdown()
                 else:
                     self.send_json({"error": "not found"}, 404)
             except (ValueError, TypeError) as exc:
@@ -223,11 +228,16 @@ def make_handler(workbench: Workbench, public_url=None):
                     self.send_json(workbench.suite_tasks(query.get("id"), query.get("executor")))
                 except ValueError as exc:
                     self.send_json({"error": str(exc)}, 404)
-            elif path in ("/api/setup", "/api/login", "/api/providers", "/api/build", "/api/commits", "/api/monitor",
-                          "/api/harness-versions"):
+            elif path in ("/api/setup", "/api/login", "/api/providers", "/api/build", "/api/datasets", "/api/commits",
+                          "/api/monitor", "/api/harness-versions"):
                 # A plain viewer (no --config) has none of these.
                 if not self.authorized():
                     self.send_json({"error": "当前服务为只读模式"}, 403)
+                elif path == "/api/datasets":
+                    try:
+                        self.send_json(workbench.dataset_status(query.get("suite") or None))
+                    except ValueError as exc:
+                        self.send_json({"error": str(exc)}, 404)
                 elif path == "/api/monitor":
                     try:
                         self.send_json(workbench.monitor(query.get("executor")))
@@ -260,6 +270,13 @@ def make_handler(workbench: Workbench, public_url=None):
                 self.send_json(workbench.store_status(self.authorized()))
             elif path == "/api/leaderboard":
                 self.send_found(workbench.leaderboard(query.get("suite"), price=query.get("price")), "no published board for this suite")
+            elif path == "/api/leaderboard/primary":
+                try:
+                    self.send_json(workbench.primary_board())
+                except (OSError, ValueError):
+                    self.send_json({"error": "无法读取主力评测成绩，请使用 score-primary 核对结果文件"}, 422)
+            elif path == "/api/leaderboard/artificial-analysis":
+                self.send_json(workbench.artificial_analysis_board())
             elif path == "/api/run":
                 self.send_found(workbench.run(query.get("name"), worker_log=query.get("log") == "1"), "no such run")
             elif path == "/api/jobs":
@@ -344,11 +361,18 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
         self.stopping = threading.Event()
         super().__init__(*args, **kwargs)
 
+    def request_shutdown(self):
+        if not self.stopping.is_set():
+            self.stopping.set()
+            threading.Thread(target=self.shutdown, daemon=True).start()
+
     def server_close(self):
         self.stopping.set()
-        super().server_close()
-        if self.workbench is not None:
-            self.workbench.close()
+        try:
+            if self.workbench is not None:
+                self.workbench.close()
+        finally:
+            super().server_close()
 
     def server_bind(self):
         # HTTPServer otherwise reverse-resolves the bind address. A public
@@ -397,11 +421,19 @@ def main(argv=None) -> int:
                                     "store": workbench.library.store.config.describe()})
         args.ready_file.chmod(0o600)
     print("Bench 工作台：" + url, flush=True)
+    previous_sigterm = None
+    if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
+        def handle_sigterm(_signum, _frame):
+            server.request_shutdown()
+
+        previous_sigterm = signal.signal(signal.SIGTERM, handle_sigterm)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
         server.server_close()
     return 0
 

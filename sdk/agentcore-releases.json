@@ -56,6 +56,20 @@
       "abi_revision": 30,
       "input_digest": "acfd6e746886871e3ee6a5a4314b3c5f8a688cc012a24e69ea32228464782be5",
       "tag": "agentcore-v0.20.0"
+    },
+    {
+      "version": "0.21.0",
+      "abi_version": 1,
+      "abi_revision": 31,
+      "input_digest": "746a3dc069eff98b83b69c1b433d8d91e8f868218a21560e5fa0e73187cea31f",
+      "tag": "agentcore-v0.21.0"
+    },
+    {
+      "version": "0.21.1",
+      "abi_version": 1,
+      "abi_revision": 31,
+      "input_digest": "0cfd8e99c02cbe155fad408f7d967a6b25f979183828033a132c8bdab8226835",
+      "tag": "agentcore-v0.21.1"
     }
   ]
 }

@@ -143,7 +143,7 @@ fn expectEquivalent(state: *native_goal.State, client: *commands.Client) !void {
     try std.testing.expectEqual(expected.tokens_used, actual.tokens_used);
 }
 
-fn expectUserInput(message: cc.repl_transcript.Message, expected: []const u8) !void {
+fn expectUserInput(message: cc.transcript.Message, expected: []const u8) !void {
     try std.testing.expect(message.role == .user and message.origin == .participant);
     var inputs: usize = 0;
     for (message.blocks) |block| {
@@ -207,7 +207,7 @@ test "L2 REPL goal commands: mutations and refusals preserve the native goal sta
     const result = try frontend.run(.{ .text = &.{"start now"} }, runOptions(), &queue, .{});
     try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
-    var transcript = try cc.repl_transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, frontend.session().session_id, 1);
+    var transcript = try cc.transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, frontend.session().session_id, 1);
     defer transcript.deinit();
     try std.testing.expectEqual(@as(usize, 2), transcript.messages.len);
     try expectUserInput(transcript.messages[0], "start now");
@@ -252,7 +252,7 @@ test "L2 REPL goal commands: usage and goal identity survive commands and snapsh
     try std.testing.expect(saved.goal.?.token_budget == null);
     try std.testing.expectEqual(sdk.protocol.GoalStatus.active, saved.goal.?.status);
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
-    var transcript = try cc.repl_transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, frontend.session().session_id, 1);
+    var transcript = try cc.transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, frontend.session().session_id, 1);
     defer transcript.deinit();
     try std.testing.expectEqual(@as(usize, 2), transcript.messages.len);
     try expectUserInput(transcript.messages[0], "do the work");
@@ -332,7 +332,7 @@ test "L2 REPL goal resume regression: saved Session continuation retains the goa
     try std.testing.expectEqual(sdk.protocol.GoalStatus.active, goal.status);
     try std.testing.expectEqual(@as(u64, 1), restored.session().last_run_id);
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
-    var transcript = try cc.repl_transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, restored.session().session_id, 1);
+    var transcript = try cc.transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, restored.session().session_id, 1);
     defer transcript.deinit();
     try std.testing.expectEqual(@as(usize, 2), transcript.messages.len);
     try expectUserInput(transcript.messages[0], "do the work");
@@ -354,7 +354,7 @@ test "L2 REPL goal resume regression: saved Session continuation retains the goa
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     try std.testing.expectEqual(@as(u64, 4), restored.session().message_count);
     try std.testing.expectEqual(@as(u64, 2), restored.session().last_run_id);
-    var history = try cc.repl_transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, restored.session().session_id, 1);
+    var history = try cc.transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, restored.session().session_id, 1);
     defer history.deinit();
     try std.testing.expectEqual(@as(usize, 4), history.messages.len);
     try expectUserInput(history.messages[0], "do the work");
@@ -390,7 +390,7 @@ test "L2 REPL goal continuation: core owns the prompt and refuses missing paused
     try std.testing.expectError(error.Refused, frontend.run(.goal_continuation, runOptions(), &queue, .{}));
     try std.testing.expectEqual(@as(usize, 0), server.requestCount());
     try std.testing.expectEqual(@as(u64, 0), frontend.session().message_count);
-    try std.testing.expectError(error.Refused, cc.repl_transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, frontend.session().session_id, 1));
+    try std.testing.expectError(error.Refused, cc.transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, frontend.session().session_id, 1));
     try client.apply(.resume_goal);
     var native = native_goal.State.init(a);
     defer native.deinit();
@@ -407,7 +407,7 @@ test "L2 REPL goal continuation: core owns the prompt and refuses missing paused
     defer charged.deinit();
     try std.testing.expectEqual(@as(u64, 10), charged.goal.?.tokens_used);
     try std.testing.expectEqual(sdk.protocol.GoalStatus.budget_limited, charged.goal.?.status);
-    var history = try cc.repl_transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, frontend.session().session_id, 1);
+    var history = try cc.transcript.Snapshot.read(a, fixture.api, fixture.runtime, fixture.root, frontend.session().session_id, 1);
     defer history.deinit();
     try std.testing.expectEqual(@as(usize, 2), history.messages.len);
     try expectUserInput(history.messages[0], expected_input);

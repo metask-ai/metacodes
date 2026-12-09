@@ -3,6 +3,7 @@ const wire = @import("metask_agentcore_types");
 const base = @import("metacodes-base");
 const platform = @import("platform");
 const context_caps = @import("metacodes-coding").core.context_caps;
+const host_path = @import("host_path.zig");
 
 const log = base.util.log;
 const state_root = base.util.state_root;
@@ -13,6 +14,9 @@ const sync = platform.sync;
 
 pub const Error = error{
     InvalidSettings,
+    VerbatimLogFile,
+    VerbatimStateDir,
+    VerbatimKgServiceExecutable,
     InvalidLogModules,
     InvalidModelPrice,
     LogFileUnavailable,
@@ -26,6 +30,9 @@ pub const Error = error{
 pub fn message(err: Error) []const u8 {
     return switch (err) {
         error.InvalidSettings => "invalid RuntimeSettingsV1",
+        error.VerbatimLogFile => host_path.refusal("RuntimeSettingsV1.log_file"),
+        error.VerbatimStateDir => host_path.refusal("RuntimeSettingsV1.state_dir"),
+        error.VerbatimKgServiceExecutable => host_path.refusal("RuntimeSettingsV1.kg_service_executable"),
         error.InvalidLogModules => "RuntimeSettingsV1.log_modules must be comma-separated module:level entries (debug, info, warn, error) and needs a log_level_code",
         error.InvalidModelPrice => "invalid ModelPriceV1: model must be non-empty UTF-8 within the limit and prices finite and non-negative",
         error.LogFileUnavailable => "RuntimeSettingsV1.log_file cannot be opened for appending",
@@ -156,9 +163,9 @@ fn decode(arena: std.mem.Allocator, raw: *const wire.RuntimeSettingsV1) Error!Se
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidLogModules => return error.InvalidLogModules,
     };
-    const log_file = try absolutePath(raw.log_file);
-    const state_dir = try absolutePath(raw.state_dir);
-    const kg_service_executable = try absolutePath(raw.kg_service_executable);
+    const log_file = try absolutePath(arena, raw.log_file, error.VerbatimLogFile);
+    const state_dir = try absolutePath(arena, raw.state_dir, error.VerbatimStateDir);
+    const kg_service_executable = try absolutePath(arena, raw.kg_service_executable, error.VerbatimKgServiceExecutable);
     const stderr_enabled = switch (raw.log_stderr_code) {
         wire.LOG_STDERR_ALLOWED => true,
         wire.LOG_STDERR_SUPPRESSED => false,
@@ -239,11 +246,16 @@ fn bytes(v: wire.BytesViewV1) Error![]const u8 {
     return (v.ptr orelse return error.InvalidSettings)[0..len];
 }
 
-fn absolutePath(v: wire.BytesViewV1) Error![]const u8 {
-    const path = try bytes(v);
-    if (path.len == 0) return path;
-    if (path.len >= std.fs.max_path_bytes or !std.unicode.utf8ValidateSlice(path) or
-        std.mem.indexOfScalar(u8, path, 0) != null or !std.fs.path.isAbsolute(path))
+fn absolutePath(arena: std.mem.Allocator, v: wire.BytesViewV1, verbatim: Error) Error![]const u8 {
+    const raw = try bytes(v);
+    if (raw.len == 0) return raw;
+    if (raw.len >= std.fs.max_path_bytes or !std.unicode.utf8ValidateSlice(raw) or
+        std.mem.indexOfScalar(u8, raw, 0) != null)
         return error.InvalidSettings;
+    const path = host_path.plain(arena, raw) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.UnsupportedVerbatimPath => verbatim,
+    };
+    if (!std.fs.path.isAbsolute(path)) return error.InvalidSettings;
     return path;
 }

@@ -411,8 +411,9 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
     // Whether level 4 decided the route: a stored Metask default then also
     // takes the browser sign-in's key (`browserSignInKey`).
     var stored_default_applied = false;
+    const start_key = routing.StartKey.at(startup_decision);
     if (config.provider_profile) |profile_name| {
-        applyProviderRoute(&config, allocator, profile_name);
+        routing.applyStartRoute(&config, allocator, profile_name, start_key);
     } else if (config.provider_offer != null) {
         // An offer id names its own provider; requiring `--provider` beside it
         // would make a copied offer id unusable on its own.
@@ -538,7 +539,7 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
     } } else null;
     var renewal_failed = false;
     const resolves_credential = !introspection_only and unbound == null;
-    const runtime_key_named = startup_decision == .named and std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null;
+    const runtime_key_named = start_key == .runtime_descriptor;
     if (resolves_credential and metask_scope and config.provider_profile != null and
         std.ascii.eqlIgnoreCase(config.provider_profile.?, "metask") and !metask_legacy_explicit and !runtime_key_named)
     {
@@ -1271,6 +1272,7 @@ pub fn hostStateRoot() error{StateRootRejected}![]const u8 {
     const resolved = state_root.resolve() catch |err| {
         switch (err) {
             error.StateRootNotAbsolute => std.debug.print("error: the state root must be an absolute path (--state-dir / {s})\n", .{state_root.env_variable}),
+            error.StateRootVerbatimUnsupported => std.debug.print("error: the state root (--state-dir / {s}) is a Windows verbatim path (\\\\?\\) with no plain drive-letter or UNC spelling of the same file within MAX_PATH\n", .{state_root.env_variable}),
             error.InstallManifestInvalid, error.InstallManifestUnreadable => std.debug.print(
                 "error: this install's {s} is {s}; fix it, or override with --state-dir / {s}\n",
                 .{ state_root.manifest_relative_path, if (err == error.InstallManifestInvalid) "invalid" else "unreadable", state_root.env_variable },

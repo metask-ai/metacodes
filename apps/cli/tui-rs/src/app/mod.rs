@@ -1,0 +1,2699 @@
+pub mod agents;
+pub mod calls;
+pub mod dialog;
+pub mod feedback;
+pub mod gate;
+pub mod goal;
+pub mod help;
+pub mod lines;
+pub mod login;
+pub mod login_flow;
+pub mod metask;
+pub mod model_picker;
+pub mod next_step;
+pub mod openrouter;
+pub mod preview;
+pub mod pricing;
+pub mod reports;
+pub mod run;
+pub mod sessions;
+pub mod settings;
+pub mod skills;
+pub mod splash_play;
+pub mod startup;
+pub mod teamwork;
+pub mod terminal;
+pub mod viewer;
+
+use std::collections::HashMap;
+use std::time::Duration;
+use std::time::Instant;
+
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyEventKind;
+use crossterm::event::KeyModifiers;
+
+use crate::commands;
+use crate::composer::Composer;
+use crate::composer::ComposerAction;
+use crate::composer::Flushed;
+use crate::composer::complete;
+use crate::composer::paste;
+use crate::kernel::CoreEvent;
+use crate::kernel::KernelMsg;
+use crate::kernel::RunEnd;
+use crate::kernel::RunOutcome;
+use crate::kernel::ScriptAction;
+use crate::kernel::SessionInfo;
+use crate::kernel::StopReason;
+use crate::kernel::UiResponse;
+use crate::kernel::event::AgentLifecycle;
+use crate::kernel::event::Disposition;
+use crate::kernel::event::ModelError;
+use crate::kernel::event::PermissionChoice;
+use crate::kernel::event::SavedMessage;
+use crate::kernel::event::TaskEntry;
+use crate::kernel::event::TasksChanged;
+use crate::kernel::event::ToolResult;
+use crate::kernel::event::ToolStart;
+use crate::kernel::event::Usage;
+use crate::kernel::event::parse_task_list;
+use crate::transcript::Cell;
+use crate::transcript::CellKind;
+use crate::transcript::ToolOutcome;
+use crate::transcript::Transcript;
+use crate::transcript::tool_card;
+use crate::view;
+use dialog::Dialog;
+use dialog::DialogOutcome;
+
+pub const DOUBLE_PRESS: Duration = Duration::from_millis(800);
+pub const HISTORY_MAX: usize = 1000;
+
+pub const VERBS: [&str; 50] = [
+    "Thinking",
+    "Pondering",
+    "Cooking",
+    "Brewing",
+    "Conjuring",
+    "Noodling",
+    "Computing",
+    "Crunching",
+    "Churning",
+    "Tinkering",
+    "Wrangling",
+    "Sculpting",
+    "Assembling",
+    "Orchestrating",
+    "Synthesizing",
+    "Untangling",
+    "Percolating",
+    "Marinating",
+    "Distilling",
+    "Reticulating",
+    "Calibrating",
+    "Forging",
+    "Weaving",
+    "Spinning",
+    "Hatching",
+    "Plotting",
+    "Scheming",
+    "Divining",
+    "Channeling",
+    "Summoning",
+    "Crafting",
+    "Polishing",
+    "Tuning",
+    "Wiring",
+    "Stitching",
+    "Composing",
+    "Drafting",
+    "Mulling",
+    "Ruminating",
+    "Cogitating",
+    "Processing",
+    "Calculating",
+    "Iterating",
+    "Pondering",
+    "Deliberating",
+    "Whirring",
+    "Buzzing",
+    "Humming",
+    "Simmering",
+    "Bubbling",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PressKind {
+    ExitCtrlC,
+    ExitCtrlD,
+    ClearInput,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Press {
+    pub kind: PressKind,
+    pub at: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Thinking {
+    pub text: String,
+    pub started: Instant,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentJob {
+    pub id: String,
+    pub agent_type: String,
+    pub desc: String,
+    pub state: String,
+    pub tool_calls: u32,
+    pub tokens: u64,
+    pub started: Instant,
+}
+
+impl AgentJob {
+    pub fn running(&self) -> bool {
+        self.state == "running"
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskRow {
+    pub entry: TaskEntry,
+    pub done_at: Option<Instant>,
+}
+
+pub const TASK_DONE_TTL: Duration = Duration::from_secs(30);
+pub const OFFERS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+pub const WAITING_FOR_OFFERS: &str = "Waiting for the model list to finish downloading…";
+
+impl TaskRow {
+    pub fn visible(&self, now: Instant) -> bool {
+        match self.entry.status.as_str() {
+            "pending" | "in_progress" => true,
+            "completed" => self
+                .done_at
+                .is_some_and(|at| now.saturating_duration_since(at) <= TASK_DONE_TTL),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveCard {
+    pub id: String,
+    pub name: String,
+    pub input: String,
+    pub progress: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Generating {
+    pub started: Instant,
+    pub verb: &'static str,
+    pub waiting: Option<&'static str>,
+    pub thinking: Option<Thinking>,
+    pub current_tool: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Search {
+    pub query: String,
+    pub matched: Option<String>,
+}
+
+impl Search {
+    pub fn line(&self) -> String {
+        format!(
+            "(reverse-search)`{}': {}",
+            self.query,
+            self.matched.as_deref().unwrap_or("")
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Queued {
+    pub local: u64,
+    pub text: String,
+    pub sent: bool,
+    pub input_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Phase {
+    Input,
+    Generating(Generating),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Key(KeyEvent),
+    Mouse(crossterm::event::MouseEvent),
+    Paste(String),
+    Copied(Option<crate::term::clipboard::CopyNotice>),
+    Edited {
+        target: terminal::EditTarget,
+        outcome: terminal::EditOutcome,
+    },
+    Resize(u16, u16),
+    Tick,
+    Kernel(KernelMsg),
+    TaskList(String),
+    InputSubmitted {
+        local: u64,
+        input_id: Option<u64>,
+    },
+    ShellDone(Result<String, String>),
+    TerminalSetupDone(Result<String, String>),
+    Feedback(feedback::Done),
+    PermissionModeSet(Result<String, String>),
+    AllowRulePersisted(Result<String, String>),
+    ThemeSaved(Result<(), String>),
+    AgentOutput {
+        id: String,
+        text: Result<String, String>,
+    },
+    AgentStopped {
+        desc: String,
+        result: Result<(), String>,
+    },
+    SessionCleared(Result<(), String>),
+    BackgroundKilled(Result<usize, String>),
+    CronDue(Result<Vec<String>, String>),
+    PermissionRulesUpdated(Result<(), String>),
+    Offers(Result<String, String>, crate::kernel::ReadinessCheck),
+    OpenRouterStarted(openrouter::Trigger, Result<bool, String>),
+    ModelSelected {
+        commit: model_picker::Commit,
+        result: Result<String, String>,
+    },
+    KernelReply {
+        ask: calls::Ask,
+        result: Result<crate::kernel::Reply, String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    Redraw,
+    RedrawNow,
+    ClearAndRedraw,
+    Quit,
+    RunInput(String),
+    RunMacro(String),
+    SubmitInput {
+        local: u64,
+        text: String,
+    },
+    RunShell(String),
+    TerminalSetup(Vec<String>),
+    Feedback(feedback::Job),
+    SetPermissionMode(String),
+    PersistAllowRule {
+        places: settings::PermissionPlaces,
+        rule: String,
+    },
+    FetchAgentOutput(String),
+    StopAgent {
+        id: String,
+        desc: String,
+    },
+    KillBackground,
+    TakeDue,
+    RefreshOffers,
+    RefreshOpenRouter(openrouter::Trigger),
+    MarkUnbound(String),
+    OpenUrl(String),
+    RunFinished,
+    AfterFrame(Box<Effect>),
+    UpdatePermissionRules {
+        places: settings::PermissionPlaces,
+        session: crate::kernel::PermissionRules,
+    },
+    LoadOffers,
+    SelectOffer(model_picker::Commit),
+    Kernel(calls::Ask),
+    Abort,
+    Answer(UiResponse),
+    NewSession,
+    KernelAdvance,
+    RefreshTasks,
+    WriteStderr(String),
+    SaveTheme {
+        root: std::path::PathBuf,
+        variant: crate::view::theme::Variant,
+    },
+    Panic,
+    Suspend,
+    ExternalEdit {
+        target: terminal::EditTarget,
+        text: String,
+    },
+    CopySelection(terminal::Selection),
+    CopyText(String),
+}
+
+pub struct UiState {
+    pub transcript: Transcript,
+    pub composer: Composer,
+    pub history: Vec<String>,
+    pub history_pos: Option<usize>,
+    pub history_stash: String,
+    pub width: u16,
+    pub height: u16,
+    pub phase: Phase,
+    pub dialog: Option<Dialog>,
+    pub press: Option<Press>,
+    pub usage: Usage,
+    pub cost_usd: f64,
+    pub info: SessionInfo,
+    pub clock: Instant,
+    pub verb_seed: u64,
+    pub verb_clock: bool,
+    pub cron_poll: bool,
+    pub cron_checked: Option<Instant>,
+    pub pending_cron: std::collections::VecDeque<String>,
+    pub providers_refresh: bool,
+    pub listing: Option<openrouter::ListNote>,
+    pub listing_trigger: Option<openrouter::Trigger>,
+    pub offers_refreshing: bool,
+    pub offers_wait_shown: bool,
+    pub offers_refreshed_at: Option<Instant>,
+    pub queued: Vec<Queued>,
+    pub next_local: u64,
+    pub debug_keys: bool,
+    pub shift_newline: bool,
+    pub segment_cell: Option<usize>,
+    pub continue_cell: Option<usize>,
+    pub tool_cells: HashMap<String, usize>,
+    pub live_cards: Vec<LiveCard>,
+    pub spinner_fed: bool,
+    pub discarded_segment: bool,
+    pub model_error: Option<ModelError>,
+    pub feedback: feedback::Feedback,
+    pub failure_route: Option<next_step::Route>,
+    pub verbose: bool,
+    pub agents: Vec<AgentJob>,
+    pub tasks: Vec<TaskRow>,
+    pub task_list_visible: bool,
+    pub in_tmux: bool,
+    pub hyperlinks: bool,
+    pub menu_sel: usize,
+    pub menu_dismissed: Option<String>,
+    pub paste_hint: bool,
+    pub help_open: bool,
+    pub search: Option<Search>,
+    pub state_root: Option<std::path::PathBuf>,
+    pub shell_mode: bool,
+    pub gate: gate::Gate,
+    pub answer_timing: gate::Timing,
+    pub permission_places: settings::PermissionPlaces,
+    pub session_rules: crate::kernel::PermissionRules,
+    pub rules_dirty: bool,
+    pub switcher: agents::AgentSwitcher,
+    pub picker: Option<model_picker::Picker>,
+    pub offer_in_use: Option<String>,
+    pub help_dialog: Option<help::HelpDialog>,
+    pub skills_dialog: Option<skills::SkillsDialog>,
+    pub login_dialog: Option<login::LoginDialog>,
+    pub metask_dialog: Option<metask::MetaskDialog>,
+    pub metask_kept: Option<metask::KeptBox>,
+    pub teamwork: Option<teamwork::Pending>,
+    pub teamwork_board: Option<teamwork::Board>,
+    pub skill_catalog: Option<skills::BoundCatalog>,
+    pub skill_rows: Vec<complete::SlashCmd>,
+    pub preview: u64,
+    pub slash_rows: Vec<complete::SlashCmd>,
+    pub viewer: Option<viewer::Viewer>,
+    pub viewer_debounce: viewer::Debounce,
+    pub ctrl_x: bool,
+    pub loop_remaining: Option<u32>,
+    pub goal_status: Option<String>,
+    pub model_prices: Vec<pricing::ModelPrice>,
+    pub effort: Option<String>,
+    pub effort_levels: Option<Vec<String>>,
+    pub current_offer: Option<model_picker::Offer>,
+    pub queued_commit: Option<model_picker::Commit>,
+    pub credential_label: Option<String>,
+    pub metask_sign_in: bool,
+    pub metask_refused: bool,
+    pub route_provider: Option<String>,
+    pub route_endpoint: Option<String>,
+    pub context_tokens: u64,
+    pub skill_count: Option<usize>,
+    pub transcript_on: bool,
+    pub kitty: bool,
+    pub additional_dirs: Vec<String>,
+    pub theme: crate::view::theme::Theme,
+    pub mouse: bool,
+    pub selection: Option<terminal::Selection>,
+    pub copied: Option<crate::term::clipboard::CopyNotice>,
+}
+
+impl UiState {
+    pub fn new(info: SessionInfo, width: u16, height: u16) -> Self {
+        let mut state = Self {
+            transcript: Transcript::new(),
+            composer: Composer::new(),
+            history: Vec::new(),
+            history_pos: None,
+            history_stash: String::new(),
+            width,
+            height,
+            phase: Phase::Input,
+            dialog: None,
+            press: None,
+            usage: Usage::default(),
+            cost_usd: 0.0,
+            info,
+            clock: Instant::now(),
+            verb_seed: 0,
+            verb_clock: false,
+            cron_poll: false,
+            cron_checked: None,
+            pending_cron: std::collections::VecDeque::new(),
+            providers_refresh: false,
+            listing: None,
+            listing_trigger: None,
+            offers_refreshing: false,
+            offers_wait_shown: false,
+            offers_refreshed_at: None,
+            queued: Vec::new(),
+            next_local: 1,
+            debug_keys: false,
+            shift_newline: false,
+            segment_cell: None,
+            continue_cell: None,
+            tool_cells: HashMap::new(),
+            live_cards: Vec::new(),
+            spinner_fed: false,
+            discarded_segment: false,
+            model_error: None,
+            feedback: feedback::Feedback::from_env(),
+            failure_route: None,
+            verbose: false,
+            agents: Vec::new(),
+            tasks: Vec::new(),
+            task_list_visible: true,
+            in_tmux: false,
+            hyperlinks: false,
+            menu_sel: 0,
+            menu_dismissed: None,
+            paste_hint: false,
+            help_open: false,
+            search: None,
+            state_root: None,
+            shell_mode: false,
+            gate: gate::Gate::new(gate::Timing::INTERACTIVE),
+            answer_timing: gate::Timing::INTERACTIVE,
+            permission_places: settings::PermissionPlaces::default(),
+            session_rules: crate::kernel::PermissionRules::default(),
+            rules_dirty: false,
+            switcher: agents::AgentSwitcher::default(),
+            picker: None,
+            offer_in_use: None,
+            help_dialog: None,
+            skills_dialog: None,
+            login_dialog: None,
+            metask_dialog: None,
+            metask_kept: None,
+            teamwork: None,
+            teamwork_board: None,
+            skill_catalog: None,
+            skill_rows: Vec::new(),
+            preview: 0,
+            slash_rows: Vec::new(),
+            viewer: None,
+            viewer_debounce: viewer::Debounce::default(),
+            ctrl_x: false,
+            loop_remaining: None,
+            goal_status: None,
+            model_prices: Vec::new(),
+            effort: None,
+            effort_levels: None,
+            current_offer: None,
+            queued_commit: None,
+            credential_label: None,
+            metask_sign_in: false,
+            metask_refused: false,
+            route_provider: None,
+            route_endpoint: None,
+            context_tokens: 0,
+            skill_count: None,
+            transcript_on: false,
+            kitty: false,
+            additional_dirs: Vec::new(),
+            theme: crate::view::theme::Theme::default(),
+            mouse: false,
+            selection: None,
+            copied: None,
+        };
+        state.push_banner();
+        state
+    }
+
+    pub fn set_unbound(&mut self, reminder: Option<String>) {
+        self.info.unbound = reminder;
+        self.info.started_without_metask_sign_in = false;
+    }
+
+    pub fn push_banner(&mut self) {
+        let title = format!(" metacodes v{} ", self.info.version);
+        let mut lines = vec![self.info.model_line.clone(), self.info.cwd.clone()];
+        lines.extend(self.info.banner_alerts.iter().cloned());
+        self.transcript.push_cell(Cell::banner(&title, &lines));
+    }
+
+    pub fn transcript_height(&self) -> u16 {
+        view::layout(self).transcript.height
+    }
+
+    pub fn is_generating(&self) -> bool {
+        matches!(self.phase, Phase::Generating(_))
+    }
+
+    pub fn press_active(&self, kind: PressKind) -> bool {
+        matches!(self.press, Some(p) if p.kind == kind && self.clock.duration_since(p.at) < DOUBLE_PRESS)
+    }
+
+    pub fn exit_hint(&self) -> Option<&'static str> {
+        match self.press {
+            Some(p) if self.press_active(p.kind) => match p.kind {
+                PressKind::ExitCtrlC => Some("Press Ctrl-C again to exit"),
+                PressKind::ExitCtrlD => Some("Press Ctrl-D again to exit"),
+                PressKind::ClearInput => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn above_box_notice(&self) -> Option<&'static str> {
+        if self.press_active(PressKind::ClearInput) {
+            Some("Esc again to clear")
+        } else if let Some(notice) = self.copied.filter(|_| !self.is_generating()) {
+            Some(notice.text())
+        } else if self.paste_hint && !self.is_generating() {
+            Some("Ctrl+Y to paste deleted text")
+        } else {
+            None
+        }
+    }
+
+    fn arm(&mut self, kind: PressKind) -> bool {
+        if self.press_active(kind) {
+            self.press = None;
+            return true;
+        }
+        self.press = Some(Press {
+            kind,
+            at: self.clock,
+        });
+        false
+    }
+
+    pub fn start_generating(&mut self) {
+        let verb = if self.verb_clock {
+            verb_at(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+            )
+        } else {
+            let verb = VERBS[(self.verb_seed % VERBS.len() as u64) as usize];
+            self.verb_seed = self.verb_seed.wrapping_add(1);
+            verb
+        };
+        self.phase = Phase::Generating(Generating {
+            started: self.clock,
+            verb,
+            waiting: None,
+            thinking: None,
+            current_tool: None,
+        });
+    }
+
+    fn generating_mut(&mut self) -> Option<&mut Generating> {
+        match &mut self.phase {
+            Phase::Generating(g) => Some(g),
+            Phase::Input => None,
+        }
+    }
+
+    pub fn push_history(&mut self, text: &str) {
+        crate::composer::history::append(&mut self.history, text);
+        self.history_pos = None;
+    }
+
+    fn collapse_thinking(&mut self) {
+        let clock = self.clock;
+        let Some(thinking) = self.generating_mut().and_then(|g| g.thinking.take()) else {
+            return;
+        };
+        let ms = clock.duration_since(thinking.started).as_millis() as u64;
+        let secs = ((ms + 500) / 1000).max(1);
+        self.transcript
+            .push(CellKind::Thinking, &format!("✻ Thought for {secs}s"));
+    }
+
+    pub fn echo_user(&mut self, text: &str) {
+        self.transcript.push(CellKind::User, text);
+        self.transcript.scroll_to_bottom();
+    }
+
+    pub fn push_result(&mut self, text: &str) {
+        self.transcript.push(CellKind::CommandResult, text);
+    }
+}
+
+pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> {
+    state.clock = now;
+    let fx = dispatch_inner(state, event, now);
+    state.normalize_shell();
+    settle_offers_first(state, fx)
+}
+
+fn waits_for_offers(effect: &Effect) -> bool {
+    matches!(
+        effect,
+        Effect::Kernel(calls::Ask::Slot {
+            slot: crate::kernel::Slot::AuthLogout | crate::kernel::Slot::LoginComplete,
+            ..
+        })
+    )
+}
+
+fn settle_offers_first(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
+    if fx.iter().any(|e| matches!(e, Effect::RefreshOffers)) {
+        state.offers_refreshing = true;
+    }
+    if !state.offers_refreshing || state.offers_wait_shown || !fx.iter().any(waits_for_offers) {
+        return fx;
+    }
+    state.offers_wait_shown = true;
+    state
+        .transcript
+        .push(CellKind::ResultDim, WAITING_FOR_OFFERS);
+    state.transcript.scroll_to_bottom();
+    let mut held: Vec<Effect> = fx
+        .into_iter()
+        .map(|e| {
+            if waits_for_offers(&e) {
+                Effect::AfterFrame(Box::new(e))
+            } else {
+                e
+            }
+        })
+        .collect();
+    held.push(Effect::RedrawNow);
+    held
+}
+
+fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> {
+    match event {
+        Event::Key(key) => {
+            if key.kind != KeyEventKind::Release {
+                state.copied = None;
+            }
+            dispatch_key(state, key, now)
+        }
+        Event::Mouse(ev) => terminal::mouse(state, ev),
+        Event::Copied(notice) => terminal::copied(state, notice),
+        Event::Edited { target, outcome } => terminal::edited(state, target, outcome),
+        Event::Paste(mut text) => {
+            state.press = None;
+            if let Some(dialog) = &mut state.dialog {
+                if !dialog.paste(&text) {
+                    state.gate.close(now);
+                }
+            } else if let Some(dialog) = &mut state.login_dialog {
+                let action = dialog.paste(&text);
+                calls::scrub(&mut text);
+                return login_flow::apply(state, action);
+            } else if state.metask_kept.is_some() {
+                calls::scrub(&mut text);
+            } else if let Some(dialog) = &mut state.metask_dialog {
+                let action = dialog.paste(&text);
+                calls::scrub(&mut text);
+                return metask::apply(state, action);
+            } else if state.skills_dialog.is_some() || teamwork::paste(state, &text) {
+            } else if let Some(picker) = &mut state.picker {
+                picker.on_paste(&text);
+            } else if state.search.is_some() {
+                search_append(state, &text);
+            } else {
+                let stored = match &state.state_root {
+                    Some(root) if paste::is_large(&text) => paste::store(root, &text),
+                    _ => None,
+                };
+                let mut fx = settle_burst(state, now);
+                state.composer.handle_paste(stored.unwrap_or(text), now);
+                state.menu_sel = 0;
+                fx.push(Effect::Redraw);
+                return fx;
+            }
+            vec![Effect::Redraw]
+        }
+        Event::Resize(width, height) => {
+            state.width = width;
+            state.height = height;
+            if state.dialog.is_some() {
+                state.gate.close(now);
+            }
+            if let Some(picker) = &mut state.picker {
+                picker.set_page_rows(crate::view::model_picker::page_rows(height));
+            }
+            vec![Effect::Redraw]
+        }
+        Event::KernelReply { ask, result } => calls::reply(state, ask, result),
+        Event::Tick => {
+            state.viewer_debounce.note_idle();
+            let mut fx = Vec::new();
+            if state.dialog.is_some()
+                && let Some(key) = state.gate.release(now)
+            {
+                fx.extend(dialog_key(state, key, now));
+            }
+            fx.extend(login_flow::tick(state));
+            fx.extend(metask::tick(state));
+            fx.extend(teamwork::tick(state));
+            let idle = !state.is_generating()
+                && state.dialog.is_none()
+                && state.info.unbound.is_none()
+                && state.queued.is_empty();
+            if idle && let Some(prompt) = state.pending_cron.pop_front() {
+                fx.extend(fire_cron(state, prompt));
+            } else if state.cron_poll
+                && idle
+                && state
+                    .cron_checked
+                    .is_none_or(|at| now.saturating_duration_since(at) >= CRON_POLL)
+            {
+                state.cron_checked = Some(now);
+                fx.push(Effect::TakeDue);
+            }
+            match state.composer.flush_paste_burst_if_due(now) {
+                Flushed::Idle => {}
+                Flushed::Changed => fx.push(Effect::Redraw),
+                Flushed::Submitted(text) => fx.extend(submit_composed(state, text)),
+            }
+            if let Some(p) = state.press
+                && !state.press_active(p.kind)
+            {
+                state.press = None;
+                fx.push(Effect::Redraw);
+            }
+            if state.is_generating() || panel_ticking(state) {
+                fx.push(Effect::Redraw);
+            }
+            if state.switcher.view == agents::AgentView::Viewing
+                && let Some(id) = state.switcher.viewing_id.clone()
+            {
+                fx.push(Effect::FetchAgentOutput(id));
+            }
+            fx
+        }
+        Event::Kernel(msg) => dispatch_kernel(state, msg),
+        Event::InputSubmitted { local, input_id } => {
+            if let Some(q) = state.queued.iter_mut().find(|q| q.local == local) {
+                q.input_id = input_id;
+                q.sent = input_id.is_some();
+            }
+            Vec::new()
+        }
+        Event::AgentOutput { id, text } => {
+            match text {
+                Ok(text) if text.is_empty() => {}
+                Ok(text) => state.switcher.output = Some((id, text)),
+                Err(err) => {
+                    if state
+                        .switcher
+                        .output
+                        .as_ref()
+                        .is_none_or(|(shown, _)| shown != &id)
+                    {
+                        state.switcher.output = Some((id, format!("[{err}]")));
+                    }
+                }
+            }
+            vec![Effect::Redraw]
+        }
+        Event::Offers(json, readiness) => {
+            if let Ok(j) = &json {
+                reports::adopt_offers(state, j);
+            }
+            if let Some(picker) = &mut state.picker {
+                let offers = match picker.set_readiness(readiness) {
+                    Err(reason) => Err(reason),
+                    Ok(()) => json.map(|j| model_picker::parse_offers(&j)),
+                };
+                picker.adopt(offers);
+                if picker.none_configured() {
+                    let local = picker.local_config.clone();
+                    state.picker = None;
+                    nothing_to_pick(state, local.as_deref());
+                }
+            }
+            vec![Effect::Redraw]
+        }
+        Event::OpenRouterStarted(trigger, result) => openrouter::started(state, trigger, result),
+        Event::ModelSelected { commit, result } => model_selected(state, commit, result),
+        Event::AgentStopped { desc, result } => {
+            let (kind, text) = match result {
+                Err(err) if !err.contains("already ended") => (
+                    CellKind::ResultDanger,
+                    format!("[could not stop agent {desc}: {err}]"),
+                ),
+                _ => (CellKind::Warning, format!("[stopped agent {desc}]")),
+            };
+            state.transcript.push(kind, &text);
+            vec![Effect::Redraw]
+        }
+        Event::CronDue(result) => {
+            let Ok(prompts) = result else {
+                return Vec::new();
+            };
+            let Some(prompt) = prompts.into_iter().next() else {
+                return Vec::new();
+            };
+            if state.is_generating() || state.dialog.is_some() || !state.queued.is_empty() {
+                state.pending_cron.push_back(prompt);
+                return Vec::new();
+            }
+            fire_cron(state, prompt)
+        }
+        Event::BackgroundKilled(result) => {
+            let (kind, text) = match result {
+                Ok(n) => (
+                    CellKind::ResultWarn,
+                    format!("[killed {n} background task(s)]"),
+                ),
+                Err(err) => (
+                    CellKind::ResultDanger,
+                    format!("[could not stop background tasks: {err}]"),
+                ),
+            };
+            state.transcript.push(kind, &text);
+            state.transcript.scroll_to_bottom();
+            vec![Effect::Redraw]
+        }
+        Event::SessionCleared(result) => match result {
+            Ok(()) => Vec::new(),
+            Err(err) => {
+                state
+                    .transcript
+                    .push(CellKind::ResultDanger, &format!("/clear failed: {err}"));
+                state.transcript.scroll_to_bottom();
+                vec![Effect::Redraw]
+            }
+        },
+        Event::AllowRulePersisted(result) => {
+            if let Ok(path) = result {
+                state
+                    .transcript
+                    .push(CellKind::Notice, &format!("(persisted to {path})"));
+                return vec![Effect::Redraw];
+            }
+            Vec::new()
+        }
+        Event::ThemeSaved(result) => {
+            if let Err(err) = result {
+                state
+                    .transcript
+                    .push(CellKind::ResultWarn, &format!("Not saved: {err}"));
+                return vec![Effect::Redraw];
+            }
+            Vec::new()
+        }
+        Event::PermissionRulesUpdated(result) => {
+            if result.is_ok() {
+                state.rules_dirty = false;
+            }
+            Vec::new()
+        }
+        Event::PermissionModeSet(result) => {
+            if let Ok(mode) = result {
+                state.info.permission_mode = mode;
+            }
+            vec![Effect::Redraw]
+        }
+        Event::Feedback(done) => feedback::done(state, done),
+        Event::TerminalSetupDone(result) => {
+            let kitty = state.kitty;
+            let (kind, text) = match result {
+                Ok(text) => (
+                    CellKind::CommandResult,
+                    crate::commands::terminal_setup::adapt(&text, kitty),
+                ),
+                Err(text) => (CellKind::ResultDanger, text),
+            };
+            let text = text.trim_end_matches('\n');
+            let text = if text.is_empty() {
+                "Terminal setup failed"
+            } else {
+                text
+            };
+            state.transcript.push(kind, text);
+            state.transcript.scroll_to_bottom();
+            vec![Effect::Redraw]
+        }
+        Event::ShellDone(result) => {
+            match result {
+                Ok(json) => state.push_result(&shell_output_text(&json)),
+                Err(err) => {
+                    state
+                        .transcript
+                        .push(CellKind::Error, &format!("! error: {err}"));
+                }
+            }
+            state.transcript.scroll_to_bottom();
+            vec![Effect::Redraw]
+        }
+        Event::TaskList(json) => {
+            if let Ok(entries) = parse_task_list(&json) {
+                set_tasks(state, entries);
+            }
+            vec![Effect::Redraw]
+        }
+    }
+}
+
+fn panel_ticking(state: &UiState) -> bool {
+    state.agents.iter().any(AgentJob::running) || state.tasks.iter().any(|t| t.done_at.is_some())
+}
+
+fn set_tasks(state: &mut UiState, entries: Vec<TaskEntry>) {
+    let now = state.clock;
+    let old = std::mem::take(&mut state.tasks);
+    state.tasks = entries
+        .into_iter()
+        .map(|entry| {
+            let done_at = (entry.status == "completed").then(|| {
+                old.iter()
+                    .find(|t| t.entry.id == entry.id)
+                    .and_then(|t| t.done_at)
+                    .unwrap_or(now)
+            });
+            TaskRow { entry, done_at }
+        })
+        .collect();
+}
+
+fn agent_event(state: &mut UiState, event: AgentLifecycle) {
+    match event {
+        AgentLifecycle::Spawned {
+            id,
+            agent_type,
+            desc,
+            ..
+        } => {
+            if !state.agents.iter().any(|a| a.id == id) {
+                state.agents.push(AgentJob {
+                    id,
+                    agent_type,
+                    desc,
+                    state: "running".to_string(),
+                    tool_calls: 0,
+                    tokens: 0,
+                    started: state.clock,
+                });
+            }
+        }
+        AgentLifecycle::Status {
+            id,
+            state: s,
+            tool_calls,
+            ..
+        } => {
+            if let Some(a) = state.agents.iter_mut().find(|a| a.id == id) {
+                a.state = s;
+                a.tool_calls = tool_calls;
+            }
+        }
+        AgentLifecycle::Done {
+            id,
+            state: s,
+            tool_calls,
+            tokens,
+            ..
+        } => {
+            if let Some(a) = state.agents.iter_mut().find(|a| a.id == id) {
+                a.state = s;
+                a.tool_calls = tool_calls;
+                a.tokens = tokens;
+            }
+        }
+    }
+}
+
+fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
+    match msg {
+        KernelMsg::Event(event) => dispatch_core_event(state, event),
+        KernelMsg::UiRequest(request) => {
+            state.collapse_thinking();
+            let always = state.permission_places.always_comes_back();
+            state.dialog = Some(Dialog::new(request, always));
+            state.gate = gate::Gate::new(state.answer_timing);
+            state.gate.shown(state.clock);
+            vec![Effect::Redraw]
+        }
+        KernelMsg::RunEnded(end) => run_ended(state, end),
+        KernelMsg::TeamworkInterviewed(outcome) => teamwork::interviewed(state, outcome),
+        KernelMsg::OffersRefreshed(listed) => offers_refreshed(state, listed),
+        KernelMsg::OpenRouterListed(result) => openrouter::listed(state, result),
+        KernelMsg::McpWait(on) => {
+            let Some(g) = state.generating_mut() else {
+                return Vec::new();
+            };
+            if on {
+                g.waiting = Some(MCP_WAIT_VERB);
+            } else if g.waiting == Some(MCP_WAIT_VERB) {
+                g.waiting = None;
+            }
+            vec![Effect::Redraw]
+        }
+        KernelMsg::Warning(text) => {
+            state.transcript.push(CellKind::Warning, &text);
+            vec![Effect::Redraw]
+        }
+        KernelMsg::Script(action) => match action {
+            ScriptAction::Submit(text) => submit(state, text),
+            ScriptAction::Notice(text) => {
+                state.transcript.push(CellKind::Notice, &text);
+                vec![Effect::Redraw]
+            }
+            ScriptAction::Stderr(text) => vec![Effect::WriteStderr(text), Effect::Redraw],
+            ScriptAction::Panic => vec![Effect::Panic],
+        },
+    }
+}
+
+impl UiState {
+    fn close_segment(&mut self) {
+        if let Some(idx) = self.segment_cell.take() {
+            self.transcript.update(idx, |cell| cell.open = false);
+        }
+    }
+
+    fn push_tool_cell(&mut self, id: &str, name: &str, input: &str) -> usize {
+        let mut cell = Cell::tool(id, name, input);
+        cell.verbose = self.verbose;
+        self.transcript.push_cell(cell)
+    }
+
+    fn feed_spinner(&mut self, name: &str) {
+        if self.spinner_fed {
+            return;
+        }
+        if let Some(g) = self.generating_mut() {
+            g.current_tool = Some(name.to_string());
+        }
+        self.spinner_fed = true;
+    }
+}
+
+fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
+    match event {
+        CoreEvent::TextChunk(text) => {
+            state.collapse_thinking();
+            let idx = match state.segment_cell {
+                Some(idx) => idx,
+                None => {
+                    let mut cell = Cell::new(CellKind::Assistant, "");
+                    cell.open = true;
+                    let idx = state.transcript.push_cell(cell);
+                    state.segment_cell = Some(idx);
+                    idx
+                }
+            };
+            state.transcript.append_to(idx, &text);
+        }
+        CoreEvent::OutputSegmentBegin(_) => {
+            state.close_segment();
+            if let Some(idx) = state.continue_cell.take() {
+                state.transcript.update(idx, |cell| cell.open = true);
+                state.segment_cell = Some(idx);
+            }
+        }
+        CoreEvent::OutputSegmentEnd(end) => {
+            match end.disposition {
+                Disposition::Continued => state.continue_cell = state.segment_cell,
+                Disposition::Discarded => state.discarded_segment = true,
+                _ => {}
+            }
+            state.close_segment();
+        }
+        CoreEvent::ThinkingChunk(text) => {
+            let clock = state.clock;
+            if let Some(g) = state.generating_mut() {
+                g.thinking
+                    .get_or_insert_with(|| crate::app::Thinking {
+                        text: String::new(),
+                        started: clock,
+                    })
+                    .text
+                    .push_str(&text);
+            }
+        }
+        CoreEvent::ThinkingDiscarded(discarded) => {
+            if let Some(thinking) = state.generating_mut().and_then(|g| g.thinking.as_mut()) {
+                let keep = thinking.text.len().saturating_sub(discarded.bytes as usize);
+                let mut cut = keep;
+                while !thinking.text.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                thinking.text.truncate(cut);
+            }
+        }
+        CoreEvent::ToolStart(start) => {
+            state.collapse_thinking();
+            state.close_segment();
+            let name = start.name.as_str();
+            if tool_card::uses_dynamic_card(name) {
+                state.live_cards.push(LiveCard {
+                    id: start.id.clone(),
+                    name: start.name.clone(),
+                    input: start.input.clone(),
+                    progress: None,
+                });
+                if tool_card::uses_live_card(name) {
+                    state.feed_spinner(name);
+                }
+            } else if tool_card::show_start_card(name) {
+                let idx = state.push_tool_cell(&start.id, name, &start.input);
+                state.tool_cells.insert(start.id.clone(), idx);
+                state.feed_spinner(name);
+            }
+        }
+        CoreEvent::ToolProgress(progress) => {
+            if let Some(card) = state.live_cards.iter_mut().find(|c| c.id == progress.id) {
+                card.progress = Some(progress.text);
+            }
+        }
+        CoreEvent::ToolResult(result) => {
+            state.close_segment();
+            let name = result.name.as_str();
+            let outcome = ToolOutcome {
+                content: result.content.clone(),
+                is_error: result.is_error,
+                elapsed_ms: result.elapsed_ms,
+            };
+            let live = tool_card::uses_live_card(name);
+            if live || tool_card::has_progress_card(name) {
+                state.live_cards.retain(|c| c.id != result.id);
+            }
+            if tool_card::has_progress_card(name) && !live {
+                return vec![Effect::RedrawNow];
+            }
+            let idx = match state.tool_cells.get(&result.id) {
+                Some(&idx) if !live => idx,
+                _ => state.push_tool_cell(&result.id, name, &result.input),
+            };
+            state.transcript.update(idx, |cell| {
+                if let Some(tool) = &mut cell.tool {
+                    tool.outcome = Some(outcome);
+                }
+            });
+            return vec![Effect::RedrawNow];
+        }
+        CoreEvent::SetCurrentTool(tool) => {
+            if let Some(g) = state.generating_mut() {
+                g.current_tool = Some(tool.name);
+            }
+        }
+        CoreEvent::AgentLifecycle(event) => agent_event(state, event),
+        CoreEvent::TasksChanged(TasksChanged::Invalidated) => {
+            return vec![Effect::RefreshTasks];
+        }
+        CoreEvent::TasksChanged(TasksChanged::Task { id, state: status }) => {
+            match state.tasks.iter_mut().find(|t| t.entry.id == id) {
+                Some(row) => {
+                    if status == "completed" && row.done_at.is_none() {
+                        row.done_at = Some(state.clock);
+                    }
+                    row.entry.status = status;
+                }
+                None => return vec![Effect::RefreshTasks],
+            }
+        }
+        CoreEvent::ClearCurrentTool => {
+            if let Some(g) = state.generating_mut() {
+                g.current_tool = None;
+            }
+            state.spinner_fed = false;
+        }
+        CoreEvent::Usage(usage) => {
+            state.context_tokens = usage.input_tokens
+                + usage.cache_read_input_tokens
+                + usage.cache_creation_input_tokens
+                + usage.output_tokens;
+            state.usage.add(&usage)
+        }
+        CoreEvent::ModelError(error) => {
+            state.model_error = Some(error);
+        }
+        CoreEvent::RetryNotice(r) => {
+            let secs = r.delay_ms.div_ceil(1000);
+            if state.discarded_segment {
+                state.discarded_segment = false;
+                state.transcript.push(
+                    CellKind::Notice,
+                    &format!(
+                        "  ⎿  The reply above broke off and is discarded. Retrying in {secs}s… (attempt {}/{})",
+                        r.attempt, r.max
+                    ),
+                );
+            } else if r.attempt >= 3 {
+                state.transcript.push(
+                    CellKind::Notice,
+                    &format!("Retrying in {secs}s… (attempt {}/{})", r.attempt, r.max),
+                );
+            } else {
+                return Vec::new();
+            }
+        }
+        CoreEvent::AutoCompact(c) => {
+            let text = if c.cause.starts_with("context_window_exceeded") {
+                format!(
+                    "[context-window recovery ({}): dropped {} oldest messages, kept {}]",
+                    c.cause, c.dropped, c.kept
+                )
+            } else {
+                format!(
+                    "[auto-compacted {} old messages, kept last {}; cause={}]",
+                    c.dropped, c.kept, c.cause
+                )
+            };
+            state.transcript.push(CellKind::Warning, &text);
+        }
+        CoreEvent::ContextWarning(w) => {
+            state.transcript.push(
+                CellKind::Warning,
+                &format!(
+                    "[context warning: {}/{} tokens, auto-compact at {}, blocking at {}]",
+                    w.current_tokens,
+                    w.warning_threshold,
+                    w.auto_compact_threshold,
+                    w.blocking_limit
+                ),
+            );
+        }
+        CoreEvent::EnvironmentFault(f) => {
+            let detail: String = f.detail.chars().take(400).collect();
+            let tail = if f.count >= f.limit {
+                " — stopping this run; fix the environment, then continue."
+            } else {
+                ""
+            };
+            state.transcript.push(
+                CellKind::Warning,
+                &format!(
+                    "⚠ environment fault {}/{} [{} · {}]: {detail}{tail}",
+                    f.count, f.limit, f.tool, f.code
+                ),
+            );
+        }
+        CoreEvent::InputAdopted(adopted) => {
+            let Some(pos) = state
+                .queued
+                .iter()
+                .position(|q| q.input_id == Some(adopted.input_id))
+            else {
+                return Vec::new();
+            };
+            let q = state.queued.remove(pos);
+            if !q.text.trim().is_empty() {
+                state.collapse_thinking();
+                state.close_segment();
+                state.echo_user(&q.text);
+                state.push_history(&q.text);
+            }
+        }
+        CoreEvent::StreamDone => {
+            state.collapse_thinking();
+        }
+        CoreEvent::GoalUpdated(goal) => {
+            state.goal_status = Some(goal.status);
+            return Vec::new();
+        }
+        CoreEvent::RunState(run) => {
+            let graph =
+                run.phase == "waiting" && run.waiting_for.as_deref() == Some("knowledge_graph");
+            let Some(g) = state.generating_mut() else {
+                return Vec::new();
+            };
+            if graph {
+                g.waiting = Some(KG_WAIT_VERB);
+            } else if g.waiting == Some(KG_WAIT_VERB) {
+                g.waiting = None;
+            } else {
+                return Vec::new();
+            }
+        }
+        CoreEvent::StreamBegin | CoreEvent::Other(_) => {
+            return Vec::new();
+        }
+    }
+    vec![Effect::Redraw]
+}
+
+pub const API_ERROR_NEXT: &str =
+    "Retry with /retry, or switch models or compact the context first.";
+
+fn api_error_next(state: &UiState) -> String {
+    let (Some(error), Some(route)) = (&state.model_error, &state.failure_route) else {
+        return API_ERROR_NEXT.to_string();
+    };
+    let env_path = state
+        .state_root
+        .as_ref()
+        .map(|root| {
+            crate::route::credentials::dotenv::path_in(root)
+                .display()
+                .to_string()
+        })
+        .unwrap_or_default();
+    next_step::render(
+        &error.category,
+        error.code.as_deref(),
+        route,
+        &env_path,
+        error.retry_after_ms,
+    )
+    .unwrap_or_else(|| API_ERROR_NEXT.to_string())
+}
+
+fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
+    let stop = match end.stop {
+        Some(stop) => stop,
+        None => {
+            return match end.outcome {
+                RunOutcome::Failed => Some((
+                    CellKind::Error,
+                    format!(
+                        "Error: {}",
+                        end.error.clone().unwrap_or_else(|| "RunFailed".to_string())
+                    ),
+                )),
+                RunOutcome::Aborted => Some((CellKind::Notice, INTERRUPTED.to_string())),
+                RunOutcome::Completed => None,
+            };
+        }
+    };
+    match stop {
+        StopReason::EndTurn | StopReason::Backgrounded => None,
+        StopReason::Aborted => Some((CellKind::Notice, INTERRUPTED.to_string())),
+        StopReason::MaxTurns => Some((
+            CellKind::Warning,
+            format!(
+                "Stopped after {} turns ({} tool calls); the task may be unfinished.\nType your next step to continue, or change direction.",
+                end.turns, end.tool_calls
+            ),
+        )),
+        StopReason::ToolLoop => Some((CellKind::Warning, TOOL_LOOP_STOPPED.to_string())),
+        StopReason::ApiError => {
+            let next = api_error_next(state);
+            Some((
+                CellKind::Error,
+                match state.model_error.as_ref().filter(|e| !e.message.is_empty()) {
+                    Some(e) => format!(
+                        "API request failed; the turn stopped.\n  {}\n{next}",
+                        e.message
+                    ),
+                    None => format!(
+                        "API request failed (retries exhausted, server error, or context too long); the turn stopped.\n{next}"
+                    ),
+                },
+            ))
+        }
+        StopReason::ToolError => Some((
+            CellKind::Error,
+            "A tool failed in a way that cannot be retried; the turn stopped. See the error above."
+                .to_string(),
+        )),
+        StopReason::Budget => Some((
+            CellKind::Warning,
+            format!(
+                "Cost budget reached (${:.4} this session); the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.",
+                crate::commands::cost::session_cost(state)
+            ),
+        )),
+        StopReason::CheckpointBudgetExhausted | StopReason::CheckpointResourceLimit => {
+            Some((CellKind::Error, format!("Error: {}", stop.name())))
+        }
+    }
+}
+
+pub const TOOL_LOOP_STOPPED: &str = "Stopped: the last tool rounds kept failing or brought back nothing new (see above).\nChange direction or give it a new lead, then type your next step.";
+
+pub const INTERRUPTED: &str = "  ⎿  Interrupted · What should metacodes do instead?";
+
+fn fire_cron(state: &mut UiState, prompt: String) -> Vec<Effect> {
+    state
+        .transcript
+        .push(CellKind::Notice, &format!("[cron fired] {prompt}"));
+    state.transcript.scroll_to_bottom();
+    state.start_generating();
+    vec![Effect::RunMacro(prompt), Effect::RedrawNow]
+}
+
+fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
+    state.collapse_thinking();
+    state.close_segment();
+    state.continue_cell = None;
+    state.discarded_segment = false;
+    state.dialog = None;
+    state.live_cards.clear();
+    state.spinner_fed = false;
+    if let Some((kind, text)) = stop_notice(state, &end) {
+        state.transcript.push(kind, &text);
+    }
+    metask::note_run_end(state, end.stop);
+    let reported = if end.stop == Some(StopReason::ApiError) {
+        feedback::after_model_error(state)
+    } else {
+        Vec::new()
+    };
+    state.model_error = None;
+    state.phase = Phase::Input;
+    let mut fx = vec![Effect::RunFinished, Effect::RedrawNow];
+    fx.extend(reported);
+    if let Some(commit) = state.queued_commit.take() {
+        fx.push(Effect::SelectOffer(commit));
+    }
+    if state.rules_dirty {
+        fx.push(Effect::UpdatePermissionRules {
+            places: state.permission_places.clone(),
+            session: state.session_rules.clone(),
+        });
+    }
+    let aborted = end.outcome == RunOutcome::Aborted;
+    if state.queued.is_empty() {
+        fx.extend(goal::after_run(state, aborted));
+    } else {
+        state.loop_remaining = None;
+    }
+    if !state.queued.is_empty() {
+        let next = std::mem::take(&mut state.queued)
+            .into_iter()
+            .map(|q| q.text)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        fx.extend(submit(state, next));
+    }
+    fx
+}
+
+pub const MAX_REPLAYED_MESSAGES: usize = 200;
+pub const CONTINUE_AFTER_TRUNCATION: &str = "Your previous response was cut off by the token limit. Continue exactly where you left off, without repeating.";
+
+fn has_block(m: &SavedMessage, kind: &str) -> bool {
+    m.blocks.iter().any(|b| b.kind == kind)
+}
+
+fn is_prompt(m: &SavedMessage) -> bool {
+    m.role == "user"
+        && m.origin == "participant"
+        && !has_block(m, "tool_result")
+        && (has_block(m, "text") || has_block(m, "image"))
+}
+
+fn replay_window_start(messages: &[SavedMessage]) -> usize {
+    if messages.len() <= MAX_REPLAYED_MESSAGES {
+        return 0;
+    }
+    let earliest = messages.len() - MAX_REPLAYED_MESSAGES;
+    let tail = &messages[earliest..];
+    tail.iter()
+        .position(is_prompt)
+        .or_else(|| tail.iter().position(|m| m.role == "assistant"))
+        .map(|i| earliest + i)
+        .unwrap_or(messages.len())
+}
+
+pub const HOST_CONTEXT_HEAD: &str =
+    "<system-reminder>\nThe host application provided the following context for this request:\n";
+pub const HOST_CONTEXT_TAIL: &str = "</system-reminder>";
+
+pub fn strip_host_context(text: &str) -> &str {
+    if !text.starts_with(HOST_CONTEXT_HEAD) {
+        return text;
+    }
+    match text.find(HOST_CONTEXT_TAIL) {
+        Some(end) => {
+            let rest = &text[end + HOST_CONTEXT_TAIL.len()..];
+            rest.strip_prefix('\n').unwrap_or(rest)
+        }
+        None => text,
+    }
+}
+
+pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
+    let calls: HashMap<&str, (&str, &str)> = messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .filter(|b| b.kind == "tool_use")
+        .map(|b| (b.id.as_str(), (b.name.as_str(), b.input.as_str())))
+        .collect();
+    let start = replay_window_start(messages);
+    if start > 0 {
+        state.transcript.push(
+            CellKind::Notice,
+            &format!("… {start} earlier messages · ctrl+x ctrl+o shows the whole conversation"),
+        );
+    }
+    for m in &messages[start..] {
+        let continuation = m.blocks.len() == 1
+            && m.blocks[0].kind == "text"
+            && m.blocks[0].text == CONTINUE_AFTER_TRUNCATION;
+        if continuation || m.origin == "host" {
+            continue;
+        }
+        if m.role == "assistant" {
+            let text: Vec<&str> = m
+                .blocks
+                .iter()
+                .filter(|b| b.kind == "text")
+                .map(|b| b.text.as_str())
+                .collect();
+            if !text.is_empty() {
+                state.transcript.push(CellKind::Assistant, &text.join("\n"));
+            }
+            for b in m.blocks.iter().filter(|b| b.kind == "tool_use") {
+                dispatch_core_event(
+                    state,
+                    CoreEvent::ToolStart(ToolStart {
+                        id: b.id.clone(),
+                        name: b.name.clone(),
+                        input: b.input.clone(),
+                    }),
+                );
+            }
+            continue;
+        }
+        if has_block(m, "tool_result") {
+            for b in m.blocks.iter().filter(|b| b.kind == "tool_result") {
+                let (name, input) = calls
+                    .get(b.tool_use_id.as_str())
+                    .copied()
+                    .unwrap_or(("", "{}"));
+                dispatch_core_event(
+                    state,
+                    CoreEvent::ToolResult(ToolResult {
+                        id: b.tool_use_id.clone(),
+                        name: name.to_string(),
+                        input: input.to_string(),
+                        content: b.content.clone(),
+                        is_error: b.is_error,
+                        elapsed_ms: 0,
+                    }),
+                );
+            }
+            continue;
+        }
+        if m.blocks.len() == 1 && m.blocks[0].kind == "text" && m.blocks[0].host_injected {
+            continue;
+        }
+        let mut text = String::new();
+        for b in m.blocks.iter().filter(|b| !b.host_injected) {
+            match b.kind.as_str() {
+                "text" => {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    let body = strip_host_context(&b.text);
+                    text.push_str(crate::commands::macros::command_for(body).unwrap_or(body));
+                }
+                "image" => {
+                    if !text.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push_str("[image]");
+                }
+                _ => {}
+            }
+        }
+        if !text.is_empty() {
+            state.echo_user(&text);
+        }
+    }
+    state.live_cards.clear();
+    state.spinner_fed = false;
+    state.transcript.scroll_to_bottom();
+}
+
+pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
+    let mut answered = Vec::new();
+    if feedback::active(state) && !state.is_generating() {
+        match feedback::answer(state, &text) {
+            feedback::Answered::Taken(fx) => return fx,
+            feedback::Answered::PassOn(fx) => answered = fx,
+        }
+    }
+    answered.extend(submit_input(state, text));
+    answered
+}
+
+fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
+    if state.is_generating() {
+        let local = state.next_local;
+        state.next_local += 1;
+        let send = steerable(&text) && state.queued.iter().all(|q| q.sent);
+        state.queued.push(Queued {
+            local,
+            text: text.clone(),
+            sent: send,
+            input_id: None,
+        });
+        if send {
+            let text = paste::expand(state.state_root.as_deref(), &text);
+            return vec![Effect::SubmitInput { local, text }, Effect::Redraw];
+        }
+        return vec![Effect::Redraw];
+    }
+    state.push_history(&text);
+    state.paste_hint = false;
+    if let Some(command) = shell_command(&text) {
+        state.echo_user(&text);
+        return vec![Effect::RunShell(command), Effect::RedrawNow];
+    }
+    if let Some(fx) = skills::dispatch(state, &text) {
+        return fx;
+    }
+    if let Some(fx) = commands::dispatch(state, &text) {
+        return fx;
+    }
+    if teamwork::drafting(state) {
+        if state.composer.text().is_empty() {
+            state.composer.set_text(&text);
+        }
+        state
+            .transcript
+            .push(CellKind::ResultWarn, teamwork::STILL_INTERVIEWING);
+        state.transcript.scroll_to_bottom();
+        return vec![Effect::Redraw];
+    }
+    if let Some(fx) = refuse_unbound(state, &text) {
+        return fx;
+    }
+    state.echo_user(&text);
+    state.agents.retain(AgentJob::running);
+    if state.switcher.sel > state.agents.len() {
+        state.switcher.close();
+    }
+    state.start_generating();
+    let text = paste::expand(state.state_root.as_deref(), &text);
+    vec![Effect::RunInput(text), Effect::RedrawNow]
+}
+
+pub const CRON_POLL: Duration = Duration::from_secs(1);
+
+pub const MCP_WAIT_VERB: &str = "Connecting to MCP servers";
+
+pub const KG_WAIT_VERB: &str = "Starting TinyKG";
+
+pub fn verb_at(now_ms: u64) -> &'static str {
+    VERBS[((now_ms & 0xffff) % VERBS.len() as u64) as usize]
+}
+
+fn nothing_to_pick(state: &mut UiState, local: Option<&str>) {
+    let hint = match state
+        .info
+        .unbound
+        .as_deref()
+        .filter(|r| !r.trim().is_empty())
+    {
+        Some(reminder) => reminder.trim_end_matches('\n').to_string(),
+        None => format!(
+            "No provider has a key or sign-in: /login, or configure {}",
+            local.unwrap_or(".env")
+        ),
+    };
+    for line in hint.split('\n') {
+        state.transcript.push(CellKind::Warning, line);
+    }
+    state.transcript.scroll_to_bottom();
+}
+
+pub fn refuse_unbound(state: &mut UiState, echo: &str) -> Option<Vec<Effect>> {
+    let reminder = state.info.unbound.clone()?;
+    if !echo.is_empty() {
+        state.echo_user(echo);
+    }
+    let reminder = if reminder.trim().is_empty() {
+        "No model is set up: /login, or configure .env".to_string()
+    } else {
+        reminder
+    };
+    for line in reminder.trim_end_matches('\n').split('\n') {
+        state.transcript.push(CellKind::ResultDanger, line);
+    }
+    state.transcript.scroll_to_bottom();
+    Some(vec![Effect::Redraw])
+}
+
+pub fn open_viewer(state: &mut UiState, now: Instant) -> Vec<Effect> {
+    if state.viewer_debounce.note_and_suppress(now) {
+        return Vec::new();
+    }
+    vec![Effect::Kernel(calls::Ask::Viewer)]
+}
+
+pub fn next_permission_mode(mode: &str) -> &'static str {
+    match mode {
+        "default" | "prompt" | "" => "accept_edits",
+        _ => "default",
+    }
+}
+
+pub fn shell_command(text: &str) -> Option<String> {
+    let trimmed = text.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+    let command = trimmed
+        .strip_prefix('!')?
+        .trim_matches(|c| c == ' ' || c == '\t');
+    (!command.is_empty()).then(|| command.to_string())
+}
+
+pub fn shell_output_text(json: &str) -> String {
+    let outer: serde_json::Value = serde_json::from_str(json).unwrap_or(serde_json::Value::Null);
+    let inner: serde_json::Value = match outer.get("result") {
+        Some(serde_json::Value::String(s)) => {
+            serde_json::from_str(s).unwrap_or(serde_json::Value::Null)
+        }
+        Some(v) => v.clone(),
+        None => outer.clone(),
+    };
+    let field = |name: &str| {
+        inner
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    let mut out = field("stdout");
+    out.push_str(&field("stderr"));
+    if out.is_empty() {
+        return "(No output)".to_string();
+    }
+    out.trim_end_matches('\n').to_string()
+}
+
+pub fn steerable(text: &str) -> bool {
+    let trimmed = text.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n'));
+    if trimmed == "exit" || trimmed == "?" || trimmed.starts_with('!') {
+        return false;
+    }
+    !trimmed.starts_with('/') || trimmed == "/"
+}
+
+pub fn open_picker(state: &mut UiState, filter: &str) -> Vec<Effect> {
+    let mut picker = model_picker::Picker::open(state.offer_in_use.clone(), None);
+    picker.set_page_rows(crate::view::model_picker::page_rows(state.height));
+    if !filter.is_empty() {
+        picker.on_paste(filter);
+    }
+    state.picker = Some(picker);
+    openrouter::sync(state);
+    let fresh = state
+        .offers_refreshed_at
+        .is_some_and(|at| state.clock.saturating_duration_since(at) < OFFERS_REFRESH_INTERVAL);
+    if fresh {
+        return vec![Effect::LoadOffers, Effect::Redraw];
+    }
+    vec![Effect::LoadOffers, Effect::RefreshOffers, Effect::Redraw]
+}
+
+fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<Effect> {
+    state.offers_refreshing = false;
+    state.offers_wait_shown = false;
+    state.offers_refreshed_at = None;
+    if let Ok(json) = &listed {
+        let outcome = serde_json::from_str::<serde_json::Value>(json)
+            .ok()
+            .and_then(|v| v["refresh"]["outcome"].as_str().map(str::to_string));
+        if outcome.as_deref() == Some("listed") {
+            state.offers_refreshed_at = Some(state.clock);
+        }
+        reports::adopt_offers(state, json);
+    }
+    let reload = state.picker.is_some();
+    let mut fx = if std::mem::take(&mut state.providers_refresh) {
+        crate::commands::providers::refreshed(state, listed)
+    } else {
+        vec![Effect::Redraw]
+    };
+    if reload {
+        fx.insert(0, Effect::LoadOffers);
+    }
+    fx
+}
+
+fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
+    use model_picker::Key as K;
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let mapped = match key.code {
+        KeyCode::Char('c') if ctrl => K::Cancel,
+        KeyCode::Char('l') if ctrl => return vec![Effect::ClearAndRedraw],
+        KeyCode::Char('r') if ctrl => K::Retry,
+        KeyCode::Char(_) if ctrl => return Vec::new(),
+        KeyCode::Char(c) => K::Char(c),
+        KeyCode::Up => K::Up,
+        KeyCode::Down => K::Down,
+        KeyCode::PageUp => K::PageUp,
+        KeyCode::PageDown => K::PageDown,
+        KeyCode::Home => K::Home,
+        KeyCode::End => K::End,
+        KeyCode::Left => K::Left,
+        KeyCode::Right => K::Right,
+        KeyCode::Enter => K::Enter,
+        KeyCode::Esc => K::Escape,
+        KeyCode::Backspace => K::Backspace,
+        KeyCode::Tab => K::CycleScope,
+        _ => return Vec::new(),
+    };
+    let Some(picker) = &mut state.picker else {
+        return Vec::new();
+    };
+    match picker.on_key(mapped) {
+        model_picker::Outcome::Ignored => Vec::new(),
+        model_picker::Outcome::Redraw => vec![Effect::Redraw],
+        model_picker::Outcome::Closed => {
+            if let Some(picker) = state.picker.take().filter(|p| p.receipt_on_cancel) {
+                let name = picker
+                    .current
+                    .as_ref()
+                    .and_then(|id| picker.offers.iter().find(|o| &o.offer_id == id))
+                    .map(|o| o.display_name.clone())
+                    .unwrap_or_else(|| state.info.model.clone());
+                if !name.trim().is_empty() && state.info.unbound.is_none() {
+                    state
+                        .transcript
+                        .push(CellKind::Notice, &format!("Kept model as {name}"));
+                    state.transcript.scroll_to_bottom();
+                }
+            }
+            vec![Effect::Redraw]
+        }
+        model_picker::Outcome::Commit(commit) => vec![Effect::SelectOffer(commit), Effect::Redraw],
+        model_picker::Outcome::Refresh => vec![Effect::RefreshOffers, Effect::Redraw],
+        model_picker::Outcome::RetryList => vec![
+            Effect::RefreshOpenRouter(openrouter::Trigger::Retry),
+            Effect::Redraw,
+        ],
+    }
+}
+
+fn model_selected(
+    state: &mut UiState,
+    commit: model_picker::Commit,
+    result: Result<String, String>,
+) -> Vec<Effect> {
+    match result {
+        Ok(route) => {
+            state.picker = None;
+            reports::adopt_route(state, &route);
+            state.offer_in_use = Some(commit.offer_id.clone());
+            state.info.model = commit.display_name.clone();
+            let level = commit
+                .controls
+                .iter()
+                .find(|(id, v)| id == "reasoning_effort" && v != "none" && v != "off")
+                .map(|(_, v)| format!(" · reasoning {v}"))
+                .unwrap_or_default();
+            let text = match &commit.via {
+                Some(name) => format!("switched to {} via '{name}'", commit.display_name),
+                None => format!(
+                    "switched to {} {}{level}",
+                    commit.display_name,
+                    commit.scope.phrase()
+                ),
+            };
+            state.transcript.push(CellKind::Notice, &text);
+            state.transcript.scroll_to_bottom();
+        }
+        Err(why) if why.starts_with("Busy") && state.is_generating() => {
+            state.picker = None;
+            state.queued_commit = Some(commit);
+        }
+        Err(why) => {
+            if let Some(picker) = &mut state.picker {
+                picker.notice = Some(format!(
+                    "switch failed ({why}); the previous route is still active"
+                ));
+            }
+        }
+    }
+    vec![Effect::Redraw]
+}
+
+fn selected_agent(state: &UiState) -> Option<&AgentJob> {
+    state
+        .switcher
+        .sel
+        .checked_sub(1)
+        .and_then(|i| state.agents.get(i))
+}
+
+fn view_agent(state: &mut UiState) -> Vec<Effect> {
+    let Some(id) = selected_agent(state).map(|a| a.id.clone()) else {
+        return vec![Effect::Redraw];
+    };
+    state.switcher.commit_viewing(id.clone());
+    vec![Effect::FetchAgentOutput(id), Effect::Redraw]
+}
+
+fn stop_agent(state: &UiState) -> Vec<Effect> {
+    match selected_agent(state) {
+        Some(a) => vec![
+            Effect::StopAgent {
+                id: a.id.clone(),
+                desc: a.desc.clone(),
+            },
+            Effect::Redraw,
+        ],
+        None => Vec::new(),
+    }
+}
+
+fn agent_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
+    use agents::AgentView;
+    let count = state.agents.len();
+    let plain = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    match state.switcher.view {
+        AgentView::List => {
+            let fx = match key.code {
+                KeyCode::Up => {
+                    state.switcher.select_up();
+                    vec![Effect::Redraw]
+                }
+                KeyCode::Down => {
+                    state.switcher.select_down(count);
+                    vec![Effect::Redraw]
+                }
+                KeyCode::Enter => {
+                    if state.switcher.sel == 0 {
+                        state.switcher.close();
+                        vec![Effect::Redraw]
+                    } else {
+                        state.switcher.view = AgentView::Viewing;
+                        view_agent(state)
+                    }
+                }
+                KeyCode::Esc => {
+                    state.switcher.close();
+                    vec![Effect::Redraw]
+                }
+                KeyCode::Char('x')
+                    if plain && state.switcher.selection_active && state.switcher.sel > 0 =>
+                {
+                    stop_agent(state)
+                }
+                _ => Vec::new(),
+            };
+            Some(fx)
+        }
+        AgentView::Viewing => {
+            let rows = view::agents::view_rows(state);
+            let total = state
+                .switcher
+                .viewing_id
+                .as_deref()
+                .and_then(|id| state.switcher.output_for(id))
+                .map(view::agents::output_total)
+                .unwrap_or(0);
+            let fx = match key.code {
+                KeyCode::Up => {
+                    state.switcher.select_up();
+                    if state.switcher.sel == 0 {
+                        state.switcher.view = AgentView::List;
+                    }
+                    vec![Effect::Redraw]
+                }
+                KeyCode::Down => {
+                    state.switcher.select_down(count);
+                    vec![Effect::Redraw]
+                }
+                KeyCode::Enter => {
+                    if state.switcher.sel > 0 {
+                        view_agent(state)
+                    } else {
+                        vec![Effect::Redraw]
+                    }
+                }
+                KeyCode::PageUp => {
+                    state.switcher.page_up(total, rows);
+                    vec![Effect::Redraw]
+                }
+                KeyCode::PageDown => {
+                    state.switcher.page_down(total, rows);
+                    vec![Effect::Redraw]
+                }
+                KeyCode::Esc => {
+                    state.switcher.view = AgentView::List;
+                    vec![Effect::Redraw]
+                }
+                KeyCode::Char('x') if plain && state.switcher.sel > 0 => stop_agent(state),
+                _ => Vec::new(),
+            };
+            Some(fx)
+        }
+        AgentView::Closed => {
+            if count == 0
+                || key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT)
+            {
+                return None;
+            }
+            if !state.is_generating() && key.code == KeyCode::Left && state.draft_is_empty() {
+                state.switcher = agents::AgentSwitcher {
+                    view: AgentView::List,
+                    ..Default::default()
+                };
+                return Some(vec![Effect::Redraw]);
+            }
+            if state.is_generating() && key.code == KeyCode::Down {
+                state.switcher = agents::AgentSwitcher {
+                    view: AgentView::List,
+                    ..Default::default()
+                };
+                state.switcher.select_down(count);
+                return Some(vec![Effect::Redraw]);
+            }
+            None
+        }
+    }
+}
+
+fn dialog_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
+    let (cols, rows) = (state.width, state.height);
+    let Some(dialog) = &mut state.dialog else {
+        return Vec::new();
+    };
+    match dialog.handle_key(key, cols, rows) {
+        DialogOutcome::Pending => vec![Effect::Redraw],
+        DialogOutcome::EditNote(text) => vec![Effect::ExternalEdit {
+            target: terminal::EditTarget::Note,
+            text,
+        }],
+        DialogOutcome::Refused => {
+            state.gate.close(now);
+            vec![Effect::Redraw]
+        }
+        DialogOutcome::Done(answer) => {
+            let tool = match &state.dialog {
+                Some(Dialog::Permission(d)) => Some(d.request.tool.name.clone()),
+                _ => None,
+            };
+            state.dialog = None;
+            let mut fx = Vec::new();
+            if let (Some(tool), UiResponse::Permission { choice, .. }) = (tool, &answer) {
+                remember_session_rule(state, &tool, *choice, &mut fx);
+            }
+            fx.push(Effect::Answer(answer));
+            fx.push(Effect::Redraw);
+            fx
+        }
+    }
+}
+
+fn remember_session_rule(
+    state: &mut UiState,
+    tool: &str,
+    choice: PermissionChoice,
+    fx: &mut Vec<Effect>,
+) {
+    let push = |list: &mut Vec<String>| {
+        if !list.iter().any(|r| r == tool) {
+            list.push(tool.to_string());
+        }
+    };
+    match choice {
+        PermissionChoice::AllowSession | PermissionChoice::AllowTool => {
+            push(&mut state.session_rules.allow);
+            state.rules_dirty = true;
+            fx.push(Effect::PersistAllowRule {
+                places: state.permission_places.clone(),
+                rule: tool.to_string(),
+            });
+        }
+        PermissionChoice::DenySession | PermissionChoice::DenyTool => {
+            push(&mut state.session_rules.deny)
+        }
+        PermissionChoice::AllowOnce | PermissionChoice::DenyOnce => {}
+    }
+}
+
+fn dispatch_key(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
+    if key.kind == KeyEventKind::Release {
+        return Vec::new();
+    }
+    let plain_char = matches!(key.code, KeyCode::Char(_))
+        && !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    let plain_enter = key.code == KeyCode::Enter && key.modifiers == KeyModifiers::NONE;
+    if plain_char || plain_enter || state.dialog.is_some() || state.viewer.is_some() {
+        return dispatch_key_inner(state, key, now);
+    }
+    let mut fx = settle_burst(state, now);
+    fx.extend(dispatch_key_inner(state, key, now));
+    fx
+}
+
+fn settle_burst(state: &mut UiState, now: Instant) -> Vec<Effect> {
+    let fx = match state.composer.flush_paste_burst_if_due(now) {
+        Flushed::Submitted(text) => submit_composed(state, text),
+        Flushed::Idle | Flushed::Changed => Vec::new(),
+    };
+    state.composer.flush_burst(now);
+    fx
+}
+
+fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    if state.debug_keys {
+        match key.code {
+            KeyCode::F(12) => return vec![Effect::KernelAdvance, Effect::Redraw],
+            KeyCode::F(9) => {
+                return vec![Effect::WriteStderr(
+                    "stderr: a stray line written by another thread".to_string(),
+                )];
+            }
+            _ => {}
+        }
+    }
+    if let Some(dialog) = &mut state.dialog {
+        if ctrl && key.code == KeyCode::Char('c') {
+            let answer = dialog.cancel_response();
+            state.dialog = None;
+            return vec![Effect::Answer(answer), Effect::Abort, Effect::Redraw];
+        }
+        if ctrl && key.code == KeyCode::Char('l') {
+            return vec![Effect::ClearAndRedraw];
+        }
+        let bypass = dialog.bypasses_gate(&key);
+        let mut fx = Vec::new();
+        if let Some(held) = state.gate.release(now) {
+            fx.extend(dialog_key(state, held, now));
+            if state.dialog.is_none() {
+                return fx;
+            }
+        }
+        if bypass {
+            fx.extend(dialog_key(state, key, now));
+            return fx;
+        }
+        if let KeyCode::Char(c) = key.code
+            && !ctrl
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && let Some(dialog) = &mut state.dialog
+            && dialog.takes_text()
+        {
+            dialog.paste(&c.to_string());
+            fx.push(Effect::Redraw);
+            return fx;
+        }
+        match state.gate.key(key, now) {
+            gate::Admit::Refused | gate::Admit::Held | gate::Admit::Burst => {}
+            gate::Admit::Key(key) => fx.extend(dialog_key(state, key, now)),
+        }
+        return fx;
+    }
+    if let Some(viewer) = &mut state.viewer {
+        return match viewer.key(key, state.width, state.height) {
+            viewer::Step::None => Vec::new(),
+            viewer::Step::Redraw => vec![Effect::Redraw],
+            viewer::Step::Done => {
+                state.viewer = None;
+                state.viewer_debounce.note_closed(now);
+                vec![Effect::ClearAndRedraw]
+            }
+        };
+    }
+    if state.ctrl_x {
+        state.ctrl_x = false;
+        if ctrl && key.code == KeyCode::Char('o') {
+            return open_viewer(state, now);
+        }
+        if ctrl && key.code == KeyCode::Char('k') {
+            return vec![Effect::KillBackground];
+        }
+    } else if ctrl
+        && key.code == KeyCode::Char('x')
+        && state.help_dialog.is_none()
+        && state.skills_dialog.is_none()
+        && state.login_dialog.is_none()
+        && state.metask_dialog.is_none()
+        && state.metask_kept.is_none()
+        && state.picker.is_none()
+    {
+        state.ctrl_x = true;
+        return Vec::new();
+    }
+    if ctrl && key.code == KeyCode::Char('z') {
+        return if cfg!(unix) {
+            vec![Effect::Suspend]
+        } else {
+            Vec::new()
+        };
+    }
+    if let Some(help) = &mut state.help_dialog {
+        return match help.key(key, state.height as usize) {
+            help::Step::None => Vec::new(),
+            help::Step::Redraw => vec![Effect::Redraw],
+            help::Step::Done => {
+                state.help_dialog = None;
+                state
+                    .transcript
+                    .push(CellKind::ResultDim, crate::view::help::DISMISSED);
+                state.transcript.scroll_to_bottom();
+                vec![Effect::Redraw]
+            }
+        };
+    }
+    if (state.login_dialog.is_some() || state.metask_dialog.is_some())
+        && key.code == KeyCode::Char('y')
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+    {
+        return crate::view::overlay_link(state)
+            .map(|url| vec![Effect::CopyText(url)])
+            .unwrap_or_default();
+    }
+    if let Some(dialog) = &mut state.login_dialog {
+        let action = dialog.key(key);
+        return login_flow::apply(state, action);
+    }
+    if state.metask_kept.is_some() {
+        return metask::kept_key(state, key);
+    }
+    if let Some(dialog) = &mut state.metask_dialog {
+        let action = dialog.key(key);
+        return metask::apply(state, action);
+    }
+    if let Some(fx) = teamwork::key(state, key) {
+        return fx;
+    }
+    if let Some(dialog) = &mut state.skills_dialog {
+        return match dialog.key(key) {
+            skills::Step::None => Vec::new(),
+            skills::Step::Redraw => vec![Effect::Redraw],
+            skills::Step::Done => reports::close_skills(state),
+        };
+    }
+    if state.picker.is_some() {
+        return picker_key(state, key);
+    }
+    if ctrl && key.code == KeyCode::Char('o') {
+        return open_picker(state, "");
+    }
+    if state.search.is_some() {
+        return search_key(state, key);
+    }
+    if let Some(fx) = agent_key(state, key) {
+        return fx;
+    }
+    let width = state.width;
+    let body = state.transcript_height();
+    match key.code {
+        KeyCode::Char('g') if ctrl && !state.is_generating() => {
+            return vec![Effect::ExternalEdit {
+                target: terminal::EditTarget::Draft,
+                text: state.composer.text().to_string(),
+            }];
+        }
+        KeyCode::Char('l') if ctrl => return vec![Effect::ClearAndRedraw],
+        KeyCode::BackTab => {
+            let next = next_permission_mode(&state.info.permission_mode);
+            return vec![Effect::SetPermissionMode(next.to_string())];
+        }
+        KeyCode::Char('r') if ctrl => {
+            if !state.is_generating() {
+                state.search = Some(Search::default());
+                return vec![Effect::Redraw];
+            }
+            return Vec::new();
+        }
+        KeyCode::Char('t') if ctrl => {
+            state.task_list_visible = !state.task_list_visible;
+            return vec![Effect::Redraw];
+        }
+        KeyCode::PageUp => {
+            state.transcript.page_up(width, body);
+            return vec![Effect::Redraw];
+        }
+        KeyCode::PageDown => {
+            state.transcript.page_down(width, body);
+            return vec![Effect::Redraw];
+        }
+        KeyCode::End if ctrl => {
+            state.transcript.scroll_to_bottom();
+            return vec![Effect::Redraw];
+        }
+        _ => {}
+    }
+    let plain = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    if plain
+        && key.code == KeyCode::Char('?')
+        && state.composer.is_empty()
+        && !state.composer.burst_pending()
+    {
+        state.help_open = !state.help_open;
+        return vec![Effect::Redraw];
+    }
+    if state.help_open {
+        state.help_open = false;
+        if key.code == KeyCode::Esc {
+            return vec![Effect::Redraw];
+        }
+    }
+    if let Some(fx) = menu_key(state, key) {
+        return fx;
+    }
+    let pressed = state.press.map(|p| p.kind);
+    match key.code {
+        KeyCode::Char('c') if ctrl => {
+            if state.is_generating() {
+                state.set_draft("");
+                state.press = None;
+                return vec![Effect::Abort, Effect::RedrawNow];
+            }
+            if state.arm(PressKind::ExitCtrlC) {
+                return vec![Effect::Quit];
+            }
+            state.set_draft("");
+            return vec![Effect::Redraw];
+        }
+        KeyCode::Char('d') if ctrl && state.draft_is_empty() && !state.is_generating() => {
+            if state.arm(PressKind::ExitCtrlD) {
+                return vec![Effect::Quit];
+            }
+            return vec![Effect::Redraw];
+        }
+        KeyCode::Esc => {
+            if state.is_generating() {
+                state.press = None;
+                return vec![Effect::Abort, Effect::RedrawNow];
+            }
+            if state.draft_is_empty() {
+                return Vec::new();
+            }
+            if state.arm(PressKind::ClearInput) {
+                let draft = state.draft_text();
+                state.push_history(&draft);
+                state.set_draft("");
+            }
+            return vec![Effect::Redraw];
+        }
+        _ => {}
+    }
+    if pressed.is_some() {
+        state.press = None;
+    }
+    if !ctrl && let Some(fx) = history_key(state, key) {
+        return fx;
+    }
+    if state.shell_mode && state.composer.is_empty() && key.code == KeyCode::Backspace {
+        state.shell_mode = false;
+        return vec![Effect::Redraw];
+    }
+    let before = state.composer.text().len();
+    if plain && matches!(key.code, KeyCode::Char(_)) {
+        state.paste_hint = false;
+    }
+    let action = state.composer.handle_key(key, now);
+    let after = state.composer.text().len();
+    if after != before {
+        state.menu_sel = 0;
+    }
+    if ctrl && matches!(key.code, KeyCode::Char('u' | 'k' | 'w')) && after < before {
+        state.paste_hint = true;
+    }
+    match action {
+        ComposerAction::Submitted(text) => submit_composed(state, text),
+        ComposerAction::None => vec![Effect::Redraw],
+    }
+}
+
+fn submit_composed(state: &mut UiState, text: String) -> Vec<Effect> {
+    state.history_pos = None;
+    let text = if std::mem::take(&mut state.shell_mode) {
+        format!("!{text}")
+    } else {
+        text
+    };
+    submit(state, text)
+}
+
+impl UiState {
+    pub fn menus_visible(&self) -> bool {
+        !self.is_generating()
+            && self.dialog.is_none()
+            && self.menu_dismissed.as_deref() != Some(self.composer.text())
+    }
+
+    pub fn slash_menu(&self) -> Vec<complete::SlashCmd> {
+        if !self.menus_visible() {
+            return Vec::new();
+        }
+        let rows: Vec<complete::SlashCmd> = self
+            .skill_rows
+            .iter()
+            .chain(self.slash_rows.iter())
+            .copied()
+            .collect();
+        complete::slash_matches_with(self.composer.text(), &rows)
+            .into_iter()
+            .filter(|c| c.enabled(self.preview))
+            .collect()
+    }
+
+    pub fn at_menu(&self) -> Vec<String> {
+        if !self.menus_visible() || !self.slash_menu().is_empty() {
+            return Vec::new();
+        }
+        let text = self.composer.text();
+        let cursor = self.composer.cursor();
+        if !complete::at_menu_active(text, cursor) {
+            return Vec::new();
+        }
+        complete::at_candidates(
+            text,
+            cursor,
+            std::path::Path::new(&self.info.cwd),
+            self.preview,
+        )
+        .candidates
+    }
+
+    pub fn draft_text(&self) -> String {
+        if self.shell_mode {
+            format!("!{}", self.composer.text())
+        } else {
+            self.composer.text().to_string()
+        }
+    }
+
+    pub fn draft_is_empty(&self) -> bool {
+        !self.shell_mode && self.composer.is_empty()
+    }
+
+    pub fn set_draft(&mut self, text: &str) {
+        self.shell_mode = false;
+        self.composer.set_text(text);
+        self.normalize_shell();
+    }
+
+    fn normalize_shell(&mut self) {
+        if self.dialog.is_some() || self.shell_mode {
+            return;
+        }
+        if let Some(rest) = self.composer.text().strip_prefix('!') {
+            let rest = rest.to_string();
+            let cursor = self.composer.cursor().saturating_sub(1);
+            self.composer.set_text(&rest);
+            self.composer.set_cursor(cursor.min(rest.len()));
+            self.shell_mode = true;
+        }
+    }
+
+    fn replace_draft(&mut self, start: usize, end: usize, with: &str) {
+        let text = self.composer.text();
+        let mut next = String::with_capacity(text.len() + with.len());
+        next.push_str(&text[..start]);
+        next.push_str(with);
+        next.push_str(&text[end..]);
+        let cursor = start + with.len();
+        self.composer.set_text(&next);
+        self.composer.set_cursor(cursor);
+    }
+}
+
+fn plain_key(key: &KeyEvent) -> bool {
+    !key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT)
+}
+
+fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
+    if state.dialog.is_some() || !plain_key(&key) || state.composer.burst_pending() {
+        return None;
+    }
+    if state.is_generating() {
+        return (key.code == KeyCode::Tab).then(Vec::new);
+    }
+    let slash = state.slash_menu();
+    if !slash.is_empty() {
+        let n = slash.len();
+        let sel = state.menu_sel.min(n - 1);
+        match key.code {
+            KeyCode::Esc => {
+                state.menu_dismissed = Some(state.composer.text().to_string());
+                return Some(vec![Effect::Redraw]);
+            }
+            KeyCode::Down => state.menu_sel = (sel + 1) % n,
+            KeyCode::Up => state.menu_sel = if sel == 0 { n - 1 } else { sel - 1 },
+            KeyCode::Tab => {
+                state.set_draft(&complete::slash_line(&slash[sel]));
+                state.menu_sel = 0;
+            }
+            KeyCode::Enter => {
+                let cmd = slash[sel];
+                state.menu_sel = 0;
+                if cmd.takes_args {
+                    state.set_draft(&complete::slash_line(&cmd));
+                } else {
+                    state.set_draft("");
+                    state.history_pos = None;
+                    return Some(submit(state, cmd.name.to_string()));
+                }
+            }
+            _ => return None,
+        }
+        return Some(vec![Effect::Redraw]);
+    }
+    let at = state.at_menu();
+    if !at.is_empty() {
+        let n = at.len();
+        let sel = state.menu_sel.min(n - 1);
+        match key.code {
+            KeyCode::Esc => {
+                state.menu_dismissed = Some(state.composer.text().to_string());
+                return Some(vec![Effect::Redraw]);
+            }
+            KeyCode::Down => state.menu_sel = (sel + 1) % n,
+            KeyCode::Up => state.menu_sel = if sel == 0 { n - 1 } else { sel - 1 },
+            KeyCode::Enter | KeyCode::Tab => {
+                let cursor = state.composer.cursor();
+                let found = complete::at_candidates(
+                    state.composer.text(),
+                    cursor,
+                    std::path::Path::new(&state.info.cwd),
+                    state.preview,
+                );
+                let start = found.replace_start.min(cursor);
+                state.replace_draft(start, cursor, &at[sel]);
+                state.menu_sel = 0;
+            }
+            _ => return None,
+        }
+        return Some(vec![Effect::Redraw]);
+    }
+    if key.code == KeyCode::Tab {
+        tab_complete(state);
+        return Some(vec![Effect::Redraw]);
+    }
+    None
+}
+
+pub fn search_history(history: &[String], query: &str) -> Option<String> {
+    if query.is_empty() {
+        return None;
+    }
+    history.iter().rev().find(|e| e.contains(query)).cloned()
+}
+
+fn search_append(state: &mut UiState, text: &str) {
+    let Some(search) = &mut state.search else {
+        return;
+    };
+    search.query.push_str(text);
+    search.matched = search_history(&state.history, &search.query);
+}
+
+fn search_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Enter => {
+            if let Some(found) = state.search.take().and_then(|s| s.matched) {
+                state.set_draft(&found);
+            }
+        }
+        KeyCode::Esc
+        | KeyCode::Up
+        | KeyCode::Down
+        | KeyCode::Left
+        | KeyCode::Right
+        | KeyCode::Home
+        | KeyCode::End => state.search = None,
+        KeyCode::Char('c') if ctrl => state.search = None,
+        KeyCode::Char('b' | 'f') if alt => state.search = None,
+        KeyCode::Backspace => {
+            if let Some(search) = &mut state.search {
+                search.query.pop();
+                search.matched = search_history(&state.history, &search.query);
+            }
+        }
+        KeyCode::Char(c) if !ctrl && !alt => search_append(state, &c.to_string()),
+        _ => return Vec::new(),
+    }
+    vec![Effect::Redraw]
+}
+
+fn tab_complete(state: &mut UiState) {
+    let cursor = state.composer.cursor();
+    let found = complete::compute(
+        state.composer.text(),
+        cursor,
+        std::path::Path::new(&state.info.cwd),
+        state.preview,
+    );
+    if found.candidates.is_empty() {
+        return;
+    }
+    let start = found.replace_start.min(cursor);
+    if found.candidates.len() == 1 {
+        state.replace_draft(start, cursor, &found.candidates[0]);
+        return;
+    }
+    let prefix = complete::common_prefix(&found.candidates).to_string();
+    if prefix.len() > cursor - start {
+        state.replace_draft(start, cursor, &prefix);
+    }
+    let listing: String = found.candidates.iter().map(|c| format!("  {c}")).collect();
+    state.transcript.push(CellKind::Notice, &listing);
+    state.transcript.scroll_to_bottom();
+}
+
+fn history_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
+    let text = state.composer.text();
+    let cursor = state.composer.cursor();
+    match key.code {
+        KeyCode::Up if !text[..cursor].contains('\n') && !state.history.is_empty() => {
+            let pos = match state.history_pos {
+                None => {
+                    state.history_stash = state.draft_text();
+                    state.history.len() - 1
+                }
+                Some(0) => 0,
+                Some(p) => p - 1,
+            };
+            state.history_pos = Some(pos);
+            let entry = state.history[pos].clone();
+            state.set_draft(&entry);
+            Some(vec![Effect::Redraw])
+        }
+        KeyCode::Down if !text[cursor..].contains('\n') && state.history_pos.is_some() => {
+            let pos = state.history_pos.unwrap_or(0) + 1;
+            if pos >= state.history.len() {
+                state.history_pos = None;
+                let stash = std::mem::take(&mut state.history_stash);
+                state.set_draft(&stash);
+            } else {
+                state.history_pos = Some(pos);
+                let entry = state.history[pos].clone();
+                state.set_draft(&entry);
+            }
+            Some(vec![Effect::Redraw])
+        }
+        _ => None,
+    }
+}

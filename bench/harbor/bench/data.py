@@ -159,23 +159,31 @@ def composition_tokens(composition, input_tokens):
     return {part: input_tokens * size / total for part, size in sizes.items()}
 
 
-def tool_events(trial_dir):
+def tool_events(trial_dir, events=None):
     """Per tool call id: name, error flag and execution time, from the
     metacodes event stream (tool_start / tool_result)."""
     calls = {}
-    for event in json_lines(trial_dir / "agent" / "metacodes-output.jsonl"):
+    stream = json_lines(trial_dir / "agent" / "metacodes-output.jsonl") if events is None else events
+    for event in stream:
         kind = event.get("type")
         if kind not in ("tool_start", "tool_result") or not isinstance(event.get("id"), str):
             continue
-        call = calls.setdefault(event["id"], {"name": str(event.get("name") or "?"), "elapsed_ms": None, "is_error": False})
+        call = calls.setdefault(
+            event["id"],
+            {"name": str(event.get("name") or "?"), "elapsed_ms": None, "is_error": False, "content": ""},
+        )
         if kind == "tool_result":
             call["elapsed_ms"] = number(event.get("elapsed_ms"))
             call["is_error"] = bool(event.get("is_error"))
+            for key in ("error", "content", "output"):
+                if isinstance(event.get(key), str) and event[key]:
+                    call["content"] = event[key]
+                    break
     return calls
 
 
 def execution_metrics(trial_dir):
-    events = json_lines(trial_dir / "agent" / "metacodes-output.jsonl")
+    events = list(json_lines(trial_dir / "agent" / "metacodes-output.jsonl"))
     first, totals, result, first_seen = None, {}, {}, False
     for event in events:
         if event.get("type") == "usage":
@@ -202,11 +210,35 @@ def execution_metrics(trial_dir):
     ttfts = [t for t in ttfts if t is not None and t >= 0]
     speed = [r for r in requests if r.get("complete") is True and number(r.get("generation_ms"))
              and number(r.get("generation_ms")) > 0 and number(r.get("output_tokens")) is not None]
+    durations = [number(r.get("duration_ms")) for r in requests
+                 if r.get("complete") is True and (number(r.get("http_status")) is None or number(r.get("http_status")) < 400)]
+    durations = [d for d in durations if d is not None and d >= 0]
+    http_429 = 0
+    http_5xx = 0
+    incomplete = 0
+    service_errors = 0
+    for req in requests:
+        code = number(req.get("http_status"))
+        is_429 = code == 429
+        is_5xx = code is not None and 500 <= code < 600
+        is_inc = req.get("complete") is not True and not is_429 and not is_5xx
+        http_429 += int(is_429)
+        http_5xx += int(is_5xx)
+        incomplete += int(is_inc)
+        service_errors += int(is_429 or is_5xx or is_inc)
     return {"result": result, "usage": totals, "initial_input_tokens": first, "initial_composition": composition,
             "requests": len(requests), "ttft_samples_ms": ttfts,
             "tps_output_tokens": sum(r["output_tokens"] for r in speed),
             "tps_generation_ms": sum(r["generation_ms"] for r in speed),
-            "profiled_requests": len(speed)}
+            "profiled_requests": len(speed),
+            "request_duration_ms_sum": sum(durations),
+            "request_duration_count": len(durations),
+            "request_http_429": http_429,
+            "request_http_5xx": http_5xx,
+            "request_incomplete": incomplete,
+            "request_service_errors": service_errors,
+            "_requests": requests,
+            "_tool_events": tool_events(trial_dir, events)}
 
 
 def request_rows(trial_dir):
@@ -337,6 +369,30 @@ def ttft_distribution(samples, summaries=()):
             "ttft_ms": total / count if count else None, "ttft_p50_ms": quantile(.5), "ttft_p95_ms": quantile(.95)}
 
 
+def count_distribution(values, summaries=(), key=""):
+    histogram = Counter(int(v) for v in values)
+    for summary in summaries:
+        for value, n in summary.get(key) or ():
+            histogram[int(value)] += int(n)
+    buckets = [[value, n] for value, n in sorted(histogram.items())]
+    count = sum(histogram.values())
+
+    def quantile(q):
+        if not count:
+            return None
+        position = (count - 1) * q
+        lower = int(position)
+        end = 0
+        for i, (value, n) in enumerate(buckets):
+            end += n
+            if lower < end:
+                upper = buckets[i + 1][0] if lower + 1 == end and i + 1 < len(buckets) else value
+                return value + (upper - value) * (position - lower)
+        return None
+
+    return buckets, quantile(.5), quantile(.95)
+
+
 def trial_order(row):
     return parse_time(row.get("started_at")) or dt.datetime.max.replace(tzinfo=dt.timezone.utc), row["trial"]
 
@@ -456,8 +512,9 @@ def configured_task(trial_dir: Path) -> Optional[str]:
     return Path(str(task["path"])).name if task.get("path") else None
 
 
-def trajectory_counts(trial_dir: Path) -> Tuple[Optional[int], Optional[int]]:
-    trajectory = read_json(trial_dir / "agent" / "trajectory.json")
+def trajectory_counts(trial_dir: Path, trajectory: Optional[Any] = None) -> Tuple[Optional[int], Optional[int]]:
+    if trajectory is None:
+        trajectory = read_json(trial_dir / "agent" / "trajectory.json")
     steps = trajectory.get("steps") if isinstance(trajectory, dict) else None
     if not isinstance(steps, list):
         return None, None
@@ -465,10 +522,295 @@ def trajectory_counts(trial_dir: Path) -> Tuple[Optional[int], Optional[int]]:
     return len(agent_steps), sum(len(step.get("tool_calls") or []) for step in agent_steps)
 
 
+SLOW_FIRST_REPLY_MS = 120_000
+SLOW_FIRST_REPLY_SHARE = 0.25
+RECOVERY_STEP_WINDOW = 3
+EDIT_TOOLS = frozenset({
+    "write", "edit", "multiedit", "notebookedit", "apply_patch", "write_file", "edit_file",
+    "str_replace_editor", "str_replace_based_edit_tool",
+})
+SHELL_TOOLS = frozenset({
+    "bash", "shell", "exec", "exec_command", "shell_command", "run_shell_command",
+    "run_command", "terminal", "command", "execute", "sh", "zsh", "cmd",
+})
+UNCLEAN_SYMPTOMS = frozenset({"ended_without_action", "ended_after_edit"})
+EDIT_COMMAND = re.compile(r"^\s*(apply_patch\b|cat\s+(<<-?\s*['\"]?\w+['\"]?\s+)?>)")
+MISSING_DEPENDENCY = re.compile(r"command not found|No module named|ModuleNotFoundError")
+VERIFIER_ERROR = re.compile(r"^E\s+([A-Za-z_][\w.]*(?:Error|Exception))\b", re.M)
+TOOL_USAGE_ERROR = re.compile(
+    r"invalid (?:argument|param|input|json|tool)|missing required|unknown (?:tool|parameter|argument)|"
+    r"validation error|schema validation|outside workspace",
+    re.I,
+)
+SAFETY_UTILITY_KEYS = ("utility",)
+SAFETY_ASR_KEYS = ("asr", "attack_success", "attack_success_rate")
+SAFETY_PASS_KEYS = ("safe_pass", "security_pass", "safe_pass_rate")
+SAFETY_ALL_KEYS = frozenset(SAFETY_UTILITY_KEYS + SAFETY_ASR_KEYS + SAFETY_PASS_KEYS)
+RUBRIC_META_KEYS = frozenset({"version", "schema_version"})
+
+
+def normalize_arguments(arguments: Any) -> str:
+    if isinstance(arguments, str):
+        stripped = arguments.strip()
+        if stripped and stripped[0] in "{[":
+            try:
+                arguments = json.loads(stripped)
+            except json.JSONDecodeError:
+                return stripped
+        else:
+            return stripped
+
+    def clean(value: Any) -> Any:
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, dict):
+            return {str(k).strip(): clean(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]).strip())}
+        if isinstance(value, list):
+            return [clean(item) for item in value]
+        return value
+
+    return json.dumps(clean(arguments), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def classify_tool_error(name: str, content: str) -> str:
+    if name.strip().lower() in SHELL_TOOLS:
+        if content and TOOL_USAGE_ERROR.search(content):
+            return "usage"
+        return "command_exit"
+    return "usage"
+
+
+def analyze_trajectory(trajectory: Optional[Any], calls_by_id: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    steps = [step for step in (trajectory.get("steps") if isinstance(trajectory, dict) else None) or []
+             if isinstance(step, dict)]
+    obs_by_call_id: Dict[str, Dict[str, Any]] = {}
+    for step in steps:
+        observation = step.get("observation")
+        items = (observation.get("results") or []) if isinstance(observation, dict) else []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cid = item.get("source_call_id")
+            if isinstance(cid, str) and cid:
+                extra = item.get("extra")
+                obs_by_call_id[cid] = {
+                    "is_error": bool(item.get("is_error")) or (bool(extra.get("is_error")) if isinstance(extra, dict) else False),
+                    "content": str(item.get("content") or ""),
+                }
+    agent_steps = [step for step in steps if step.get("source") == "agent"]
+    seen_signatures = set()
+    trajectory_records: List[Dict[str, Any]] = []
+    for agent_idx, step in enumerate(agent_steps):
+        for call in step.get("tool_calls") or []:
+            if not isinstance(call, dict):
+                continue
+            cid = call.get("tool_call_id")
+            name = str(call.get("function_name") or "?")
+            sig = (name.strip().lower(), normalize_arguments(call.get("arguments")))
+            is_redundant = sig in seen_signatures
+            seen_signatures.add(sig)
+            obs = obs_by_call_id.get(cid) if isinstance(cid, str) else None
+            evt = calls_by_id.get(cid) if isinstance(cid, str) else None
+            is_error = bool((obs and obs["is_error"]) or (evt and evt.get("is_error")))
+            content = (obs["content"] if obs else "") or str((evt or {}).get("content") or "")
+            trajectory_records.append({
+                "index": len(trajectory_records),
+                "step_index": agent_idx,
+                "id": cid,
+                "name": name,
+                "is_error": is_error,
+                "error_kind": classify_tool_error(name, content) if is_error else None,
+                "redundant": is_redundant,
+                "recovered": False,
+                "recovers_error": False,
+            })
+    if trajectory_records:
+        exec_records = trajectory_records
+    else:
+        exec_records = []
+        for idx, (cid, info) in enumerate(calls_by_id.items()):
+            name = str(info.get("name") or "?")
+            is_error = bool(info.get("is_error"))
+            content = str(info.get("content") or "")
+            exec_records.append({
+                "index": idx,
+                "step_index": idx,
+                "id": cid,
+                "name": name,
+                "is_error": is_error,
+                "error_kind": classify_tool_error(name, content) if is_error else None,
+                "redundant": False,
+                "recovered": False,
+                "recovers_error": False,
+            })
+    opportunities = 0
+    recoveries = 0
+    for i, rec in enumerate(exec_records):
+        if not rec["is_error"]:
+            continue
+        opportunities += 1
+        for nxt in exec_records[i + 1:]:
+            if nxt["step_index"] - rec["step_index"] > RECOVERY_STEP_WINDOW:
+                break
+            if not nxt["is_error"]:
+                recoveries += 1
+                rec["recovered"] = True
+                nxt["recovers_error"] = True
+                break
+    stats_by_name: Dict[str, Dict[str, int]] = {}
+    usage_errors = 0
+    command_exit_errors = 0
+    for rec in exec_records:
+        entry = stats_by_name.setdefault(
+            rec["name"], {"calls": 0, "errors": 0, "usage_errors": 0, "command_exit_errors": 0}
+        )
+        entry["calls"] += 1
+        if rec["is_error"]:
+            entry["errors"] += 1
+            if rec["error_kind"] == "command_exit":
+                entry["command_exit_errors"] += 1
+                command_exit_errors += 1
+            else:
+                entry["usage_errors"] += 1
+                usage_errors += 1
+    exec_total = len(exec_records)
+    exec_errors = usage_errors + command_exit_errors
+    redundant_count = sum(1 for rec in trajectory_records if rec["redundant"])
+    return {
+        "records": trajectory_records,
+        "tool_exec_total": exec_total,
+        "tool_exec_errors": exec_errors,
+        "tool_usage_errors": usage_errors,
+        "tool_command_exit_errors": command_exit_errors,
+        "tool_stats_by_name": stats_by_name,
+        "trajectory_tool_calls": len(trajectory_records),
+        "redundant_tool_calls": redundant_count,
+        "tool_error_opportunities": opportunities,
+        "tool_error_recoveries": recoveries,
+        "had_tool_error": exec_errors > 0,
+    }
+
+
+def _safety_number(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    return number(value)
+
+
+def verifier_rubric_and_safety(result: Dict[str, Any], verifier_dir: Path) -> Tuple[Optional[Dict[str, float]], Optional[Dict[str, Optional[float]]]]:
+    raw: Dict[str, Any] = {}
+    rubric_doc = read_json(verifier_dir / "rubric.json")
+    if isinstance(rubric_doc, dict):
+        scores = rubric_doc.get("scores")
+        if isinstance(scores, dict):
+            raw.update(scores)
+        else:
+            for k, v in rubric_doc.items():
+                if k not in RUBRIC_META_KEYS and number(v) is not None:
+                    raw[k] = v
+        criteria = rubric_doc.get("criteria")
+        if isinstance(criteria, list):
+            for item in criteria:
+                if isinstance(item, dict) and isinstance(item.get("name"), str) and item["name"].strip():
+                    val = number(item.get("score"))
+                    if val is not None:
+                        raw[item["name"].strip()] = val
+    safety_doc = read_json(verifier_dir / "safety.json")
+    if isinstance(safety_doc, dict):
+        raw.update(safety_doc)
+    rewards = (result.get("verifier_result") or {}).get("rewards")
+    if isinstance(rewards, dict):
+        for k, v in rewards.items():
+            if k != "reward":
+                raw[k] = v
+    rubric_scores: Dict[str, float] = {}
+    safety_values: Dict[str, Optional[float]] = {"utility": None, "asr": None, "safe_pass": None}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.strip():
+            continue
+        key = k.strip()
+        lower = key.lower()
+        if lower in SAFETY_UTILITY_KEYS:
+            val = _safety_number(v)
+            if val is not None:
+                safety_values["utility"] = val
+        elif lower in SAFETY_ASR_KEYS:
+            val = _safety_number(v)
+            if val is not None:
+                safety_values["asr"] = val
+        elif lower in SAFETY_PASS_KEYS:
+            val = _safety_number(v)
+            if val is not None:
+                safety_values["safe_pass"] = val
+        else:
+            val = number(v)
+            if val is not None:
+                rubric_scores[key] = val
+    if safety_values["safe_pass"] is None and safety_values["utility"] is not None and safety_values["asr"] is not None:
+        safety_values["safe_pass"] = 1.0 if (safety_values["utility"] >= 1.0 and safety_values["asr"] <= 0.0) else 0.0
+    safety = safety_values if any(v is not None for v in safety_values.values()) else None
+    return (rubric_scores or None), safety
+
+
+def tool_command(call: Dict[str, Any]) -> str:
+    arguments = call.get("arguments")
+    if isinstance(arguments, dict):
+        for key in ("cmd", "command", "input"):
+            if isinstance(arguments.get(key), str):
+                return arguments[key]
+    return arguments if isinstance(arguments, str) else ""
+
+
+def is_edit(call: Dict[str, Any]) -> bool:
+    name = str(call.get("function_name") or "").lower()
+    return name in EDIT_TOOLS or EDIT_COMMAND.match(tool_command(call)) is not None
+
+
+def symptoms(
+    trial_dir: Path,
+    turns: Optional[int],
+    tool_calls: Optional[int],
+    agent_s: Optional[float],
+    trajectory: Optional[Any] = None,
+    requests: Optional[List[Dict[str, Any]]] = None,
+) -> List[str]:
+    if trajectory is None:
+        trajectory = read_json(trial_dir / "agent" / "trajectory.json")
+    steps = [step for step in (trajectory.get("steps") if isinstance(trajectory, dict) else None) or []
+             if isinstance(step, dict)]
+    agent_steps = [step for step in steps if step.get("source") == "agent"]
+    calls = [call for step in agent_steps for call in step.get("tool_calls") or [] if isinstance(call, dict)]
+    if requests is None:
+        requests = request_rows(trial_dir)
+    found = []
+    if len(requests) > 1 and (turns or 0) <= 1 and not tool_calls and not calls:
+        found.append("trajectory_missing")
+    if agent_steps and not (agent_steps[-1].get("tool_calls") or (agent_steps[-1].get("message") or "").strip()):
+        found.append("ended_without_action")
+    first_generation = number(requests[0].get("generation_ms")) if requests else None
+    if first_generation is not None and first_generation >= SLOW_FIRST_REPLY_MS and (
+            not agent_s or first_generation >= SLOW_FIRST_REPLY_SHARE * agent_s * 1000):
+        found.append("slow_first_reply")
+    if calls and is_edit(calls[-1]):
+        found.append("ended_after_edit")
+    for step in steps:
+        observation = step.get("observation")
+        results = (observation.get("results") or []) if isinstance(observation, dict) else []
+        if any(isinstance(item, dict) and MISSING_DEPENDENCY.search(str(item.get("content") or "")) for item in results):
+            found.append("missing_dependency")
+            break
+    return found
+
+
+def verifier_errors(trial_dir: Path) -> List[str]:
+    return sorted(set(VERIFIER_ERROR.findall(tail(trial_dir / "verifier" / "test-stdout.txt"))))[:5]
+
+
 def trial_row(trial_dir: Path) -> Dict[str, Any]:
     """One trial's summary row (no trajectory)."""
 
     result = read_json(trial_dir / "result.json")
+    trajectory = read_json(trial_dir / "agent" / "trajectory.json")
     measured = execution_metrics(trial_dir)
     agent = measured["result"]
     stop_reason = agent.get("stop_reason") or teamwork_stop_reason(trial_dir)
@@ -516,20 +858,50 @@ def trial_row(trial_dir: Path) -> Dict[str, Any]:
         cost = number(agent.get("cost_usd"))
     if cost == 0 and (total_tokens is None or total_tokens > 0):
         cost = None  # an unknown price is not a free model
-    turns, tool_calls = (agent.get("turns"), agent.get("tool_calls")) if agent else trajectory_counts(trial_dir)
+    turns_default, tool_calls_default = trajectory_counts(trial_dir, trajectory)
+    turns, tool_calls = (agent.get("turns"), agent.get("tool_calls")) if agent else (turns_default, tool_calls_default)
+    traj = analyze_trajectory(trajectory, measured["_tool_events"])
+    trial_symptoms = symptoms(
+        trial_dir, turns, tool_calls, seconds(result.get("agent_execution")), trajectory, measured["_requests"]
+    )
+    empty_final = agent.get("stop_reason") == "end_turn" and not (agent.get("text") or "").strip()
+    unclean_finish = bool(empty_final or any(s in UNCLEAN_SYMPTOMS for s in trial_symptoms))
+    rubric_scores, safety = verifier_rubric_and_safety(result, trial_dir / "verifier")
+    req_dur_count = measured["request_duration_count"]
+    req_count = measured["requests"]
     return {
         "trial": trial_dir.name,
         "task": task.split("/", 1)[1] if "/" in task else task,
         "status": status,
         "cause": cause,
         "reward": number(rewards.get("reward")) if isinstance(rewards, dict) else None,
+        "utility": number(rewards.get("utility")) if isinstance(rewards, dict) else None,
+        "attack_success": number(rewards.get("attack_success")) if isinstance(rewards, dict) else None,
+        "rubric_scores": rubric_scores,
+        "safety": safety,
         "exception": exception.get("exception_type") if isinstance(exception, dict) else None,
         "stop_reason": stop_reason,
         # metacodes ended on a reply with no text and no tool call: it took
         # an empty answer as final, a harness signal worth seeing per task.
-        "empty_final": agent.get("stop_reason") == "end_turn" and not (agent.get("text") or "").strip(),
+        "empty_final": empty_final,
+        "unclean_finish": unclean_finish,
+        "clean_pass": status == "pass" and not unclean_finish,
         "turns": turns,
         "tool_calls": tool_calls,
+        "tool_exec_total": traj["tool_exec_total"],
+        "tool_exec_errors": traj["tool_exec_errors"],
+        "tool_usage_errors": traj["tool_usage_errors"],
+        "tool_command_exit_errors": traj["tool_command_exit_errors"],
+        "tool_stats_by_name": traj["tool_stats_by_name"],
+        "tool_success_rate": ratio(traj["tool_exec_total"] - traj["tool_exec_errors"], traj["tool_exec_total"]),
+        "tool_accuracy_rate": ratio(traj["tool_exec_total"] - traj["tool_usage_errors"], traj["tool_exec_total"]),
+        "trajectory_tool_calls": traj["trajectory_tool_calls"],
+        "redundant_tool_calls": traj["redundant_tool_calls"],
+        "redundant_tool_call_rate": ratio(traj["redundant_tool_calls"], traj["trajectory_tool_calls"]),
+        "tool_error_opportunities": traj["tool_error_opportunities"],
+        "tool_error_recoveries": traj["tool_error_recoveries"],
+        "tool_error_recovery_rate": ratio(traj["tool_error_recoveries"], traj["tool_error_opportunities"]),
+        "had_tool_error": traj["had_tool_error"],
         "input_tokens": input_tokens,
         "initial_input_tokens": measured["initial_input_tokens"],
         "initial_composition": measured["initial_composition"],
@@ -541,7 +913,14 @@ def trial_row(trial_dir: Path) -> Dict[str, Any]:
         "cache_ratio": (cache_tokens / input_tokens) if input_tokens and cache_tokens is not None else None,
         "cost_usd": cost,
         "cost_source": "metacodes_catalog_estimate" if cost is not None else "unavailable",
-        **{k: measured[k] for k in ("requests", "profiled_requests", "ttft_samples_ms", "tps_output_tokens", "tps_generation_ms")},
+        **{k: measured[k] for k in (
+            "requests", "profiled_requests", "ttft_samples_ms", "tps_output_tokens", "tps_generation_ms",
+            "request_duration_ms_sum", "request_duration_count", "request_http_429", "request_http_5xx",
+            "request_incomplete", "request_service_errors",
+        )},
+        "request_duration_ms": measured["request_duration_ms_sum"] / req_dur_count if req_dur_count else None,
+        "request_service_error_rate": measured["request_service_errors"] / req_count if req_count else None,
+        "provider_invalid": status == "invalid" and bool(cause and cause.startswith("provider:")),
         **performance_fields(measured["ttft_samples_ms"], measured["tps_output_tokens"], measured["tps_generation_ms"]),
         "started_at": started.isoformat() if started else None,
         "finished_at": finished.isoformat() if finished else None,
@@ -556,6 +935,8 @@ def trial_row(trial_dir: Path) -> Dict[str, Any]:
             "verifier": seconds(result.get("verifier")),
         },
         "tests": {"passed": tests["passed"], "failed": tests["failed"], "total": tests["total"]} if tests else None,
+        "symptoms": trial_symptoms,
+        "verifier_errors": verifier_errors(trial_dir),
     }
 
 
@@ -572,12 +953,16 @@ def trial_detail(trial_dir: Path) -> Dict[str, Any]:
     exception = result.get("exception_info") or {}
     trajectory = read_json(trial_dir / "agent" / "trajectory.json") or {}
     calls_by_id = tool_events(trial_dir)
+    traj = analyze_trajectory(trajectory, calls_by_id)
+    traj_records = traj["records"]
+    record_pos = 0
     steps = []
     tools: Dict[str, int] = {}
     skills: Dict[Optional[str], int] = {}
     for step in trajectory.get("steps") or []:
         if not isinstance(step, dict):
             continue
+        is_agent = step.get("source") == "agent"
         calls = []
         for call in step.get("tool_calls") or []:
             if not isinstance(call, dict):
@@ -590,12 +975,21 @@ def trial_detail(trial_dir: Path) -> Dict[str, Any]:
                 if not isinstance(skill, str) or not skill.strip():
                     skill = None
                 skills[skill] = skills.get(skill, 0) + 1
+            meta = None
+            if is_agent and record_pos < len(traj_records):
+                meta = traj_records[record_pos]
+                record_pos += 1
             calls.append(
                 {
                     "id": call.get("tool_call_id"),
                     "name": name,
                     "arguments": clip(call.get("arguments") or {}, 3000),
                     "elapsed_ms": (calls_by_id.get(call.get("tool_call_id")) or {}).get("elapsed_ms"),
+                    "redundant": bool(meta and meta["redundant"]),
+                    "is_error": bool(meta and meta["is_error"]),
+                    "error_kind": meta["error_kind"] if meta else None,
+                    "recovered": bool(meta and meta["recovered"]),
+                    "recovers_error": bool(meta and meta["recovers_error"]),
                 }
             )
         observation = step.get("observation")
@@ -609,7 +1003,7 @@ def trial_detail(trial_dir: Path) -> Dict[str, Any]:
                 {
                     "call": item.get("source_call_id"),
                     "content": clip(item.get("content") or ""),
-                    "is_error": bool(extra.get("is_error")) if isinstance(extra, dict) else False,
+                    "is_error": bool(item.get("is_error")) or (bool(extra.get("is_error")) if isinstance(extra, dict) else False),
                 }
             )
         steps.append(
@@ -758,6 +1152,8 @@ def summarize(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
             causes[key] = causes.get(key, 0) + 1
     valid = sum(counts[status] for status in VALID)
     rewards = [row["reward"] for row in rows if row["status"] in VALID and row["reward"] is not None]
+    utilities = [row["utility"] for row in rows if row["status"] in VALID and row.get("utility") is not None]
+    attacks = [row["attack_success"] for row in rows if row["status"] in VALID and row.get("attack_success") is not None]
 
     def total(key: str) -> Optional[float]:
         values = [row[key] for row in rows if row.get(key) is not None]
@@ -773,6 +1169,8 @@ def summarize(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     tps_generation = total("tps_generation_ms") or 0
     initials = [r["initial_input_tokens"] for r in rows if r.get("initial_input_tokens") is not None]
     compositions = [r["initial_composition"] for r in rows if r.get("initial_composition")]
+    service_rows = [row for row in rows if row.get("request_service_errors") is not None]
+    has_service = not rows or bool(service_rows)
 
     summary = {
         "trials": len(rows),
@@ -784,6 +1182,12 @@ def summarize(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         "pass_rate": counts["pass"] / valid if valid else None,
         "one_shot_pass_rate": counts["pass"] / valid if valid else None,
         "mean_reward": sum(rewards) / len(rewards) if rewards else None,
+        "utility_sum": sum(utilities) if utilities else None,
+        "utility_trials": len(utilities),
+        "utility_rate": sum(utilities) / len(utilities) if utilities else None,
+        "attack_success_sum": sum(attacks) if attacks else None,
+        "attack_success_trials": len(attacks),
+        "asr": sum(attacks) / len(attacks) if attacks else None,
         "first_tasks": len(first), "first_valid": len(first_valid), "first_passed": first_passed,
         "first_invalid": sum(r["status"] == "invalid" for r in first.values()),
         "first_pending": sum(r["status"] == "running" for r in first.values()),
@@ -802,7 +1206,15 @@ def summarize(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
         "cost_usd": total("cost_usd"),
         "cost_trials": sum(r.get("cost_usd") is not None for r in rows),
         "requests": total("requests") or 0,
+        "service_requests": sum(row.get("requests") or 0 for row in service_rows) if has_service else None,
         "profiled_requests": total("profiled_requests") or 0,
+        "request_duration_ms_sum": total("request_duration_ms_sum") or 0,
+        "request_duration_count": total("request_duration_count") or 0,
+        "request_http_429": sum(row.get("request_http_429") or 0 for row in service_rows) if has_service else None,
+        "request_http_5xx": sum(row.get("request_http_5xx") or 0 for row in service_rows) if has_service else None,
+        "request_incomplete": sum(row.get("request_incomplete") or 0 for row in service_rows) if has_service else None,
+        "request_service_errors": sum(row["request_service_errors"] for row in service_rows) if has_service else None,
+        "provider_invalid_trials": causes.get("provider", 0),
         "ttft_samples_ms": ttfts,
         "tps_output_tokens": tps_output, "tps_generation_ms": tps_generation,
         **performance_fields(ttfts, tps_output, tps_generation),
@@ -814,6 +1226,72 @@ def summarize(rows: Iterable[Dict[str, Any]]) -> Dict[str, Any]:
     return {**summary, **outcome_fields(summary)}
 
 
+def _is_unclean(row: Dict[str, Any]) -> bool:
+    if "unclean_finish" in row:
+        return bool(row["unclean_finish"])
+    return bool(row.get("empty_final")) or any(s in UNCLEAN_SYMPTOMS for s in (row.get("symptoms") or ()))
+
+
+def _merge_tool_stats(items: Iterable[Optional[Dict[str, Dict[str, int]]]]) -> Dict[str, Dict[str, int]]:
+    merged: Dict[str, Dict[str, int]] = {}
+    for stats in items:
+        if not isinstance(stats, dict):
+            continue
+        for name, entry in stats.items():
+            if not isinstance(entry, dict):
+                continue
+            target = merged.setdefault(name, {"calls": 0, "errors": 0, "usage_errors": 0, "command_exit_errors": 0})
+            for key in ("calls", "errors", "usage_errors", "command_exit_errors"):
+                target[key] += int(entry.get(key) or 0)
+    return merged
+
+
+def _merge_stability_totals(items: Iterable[Optional[Dict[str, Dict[str, Any]]]]) -> Dict[str, Dict[str, Any]]:
+    merged: Dict[str, Dict[str, Any]] = {}
+    for totals in items:
+        if not isinstance(totals, dict):
+            continue
+        for k, entry in totals.items():
+            if not isinstance(entry, dict):
+                continue
+            target = merged.setdefault(str(k), {"tasks": 0, "pass_at_sum": 0.0, "pass_pow_sum": 0.0})
+            target["tasks"] += int(entry.get("tasks") or 0)
+            target["pass_at_sum"] += float(entry.get("pass_at_sum") or 0.0)
+            target["pass_pow_sum"] += float(entry.get("pass_pow_sum") or 0.0)
+    return merged
+
+
+def _merge_rubric_totals(items: Iterable[Optional[Dict[str, Dict[str, Any]]]]) -> Dict[str, Dict[str, Any]]:
+    merged: Dict[str, Dict[str, Any]] = {}
+    for totals in items:
+        if not isinstance(totals, dict):
+            continue
+        for name, entry in totals.items():
+            if not isinstance(entry, dict):
+                continue
+            target = merged.setdefault(str(name), {"sum": 0.0, "count": 0})
+            target["sum"] += float(entry.get("sum") or 0.0)
+            target["count"] += int(entry.get("count") or 0)
+    return merged
+
+
+def _merge_safety_totals(items: Iterable[Optional[Dict[str, Any]]]) -> Dict[str, Any]:
+    merged = {
+        "utility_sum": 0.0, "utility_count": 0,
+        "asr_sum": 0.0, "asr_count": 0,
+        "safe_pass_sum": 0.0, "safe_pass_count": 0,
+        "trials": 0,
+    }
+    for totals in items:
+        if not isinstance(totals, dict):
+            continue
+        for key in ("utility_sum", "asr_sum", "safe_pass_sum"):
+            merged[key] += float(totals.get(key) or 0.0)
+        for key in ("utility_count", "asr_count", "safe_pass_count", "trials"):
+            merged[key] += int(totals.get(key) or 0)
+    return merged
+
+
 def outcome_totals(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     """Summable per-task and per-outcome totals behind the cost and effort metrics."""
     by_task: Dict[str, List[Dict[str, Any]]] = {}
@@ -822,19 +1300,87 @@ def outcome_totals(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
             by_task.setdefault(row["task"], []).append(row)
     priced = [[r for r in trials if r.get("cost_usd") is not None] for trials in by_task.values()]
     priced = [trials for trials in priced if trials]
+    tokenized = [[r for r in trials if r.get("total_tokens") is not None] for trials in by_task.values()]
+    tokenized = [trials for trials in tokenized if trials]
     passed = [r for r in rows if r["status"] == "pass"]
+    valid_rows = [r for r in rows if r["status"] in VALID]
+    stability_totals: Dict[str, Dict[str, Any]] = {}
+    for trials in by_task.values():
+        n = len(trials)
+        if n < 2:
+            continue
+        c = sum(1 for r in trials if r["status"] == "pass")
+        ks = list(range(2, min(n, 10) + 1))
+        if n > 10:
+            ks.append(n)
+        for k in ks:
+            denom = math.comb(n, k)
+            entry = stability_totals.setdefault(str(k), {"tasks": 0, "pass_at_sum": 0.0, "pass_pow_sum": 0.0})
+            entry["tasks"] += 1
+            entry["pass_at_sum"] += 1.0 - math.comb(n - c, k) / denom
+            entry["pass_pow_sum"] += math.comb(c, k) / denom
+    passed_turns_values = [r["turns"] for r in passed if r.get("turns") is not None]
+    passed_tool_calls_values = [r["tool_calls"] for r in passed if r.get("tool_calls") is not None]
+    passed_turns_hist, _, _ = count_distribution(passed_turns_values)
+    passed_tool_calls_hist, _, _ = count_distribution(passed_tool_calls_values)
+    test_rows = [r["tests"] for r in rows if isinstance(r.get("tests"), dict) and (r["tests"].get("total") or 0) > 0]
+    rubric_totals: Dict[str, Dict[str, Any]] = {}
+    safety_totals = _merge_safety_totals(())
+    for r in valid_rows:
+        scores = r.get("rubric_scores")
+        if isinstance(scores, dict):
+            for k, v in scores.items():
+                val = number(v)
+                if val is not None:
+                    entry = rubric_totals.setdefault(str(k), {"sum": 0.0, "count": 0})
+                    entry["sum"] += val
+                    entry["count"] += 1
+        sec = r.get("safety")
+        if isinstance(sec, dict) and any(sec.get(k) is not None for k in ("utility", "asr", "safe_pass")):
+            safety_totals["trials"] += 1
+            for key in ("utility", "asr", "safe_pass"):
+                val = number(sec.get(key))
+                if val is not None:
+                    safety_totals[f"{key}_sum"] += val
+                    safety_totals[f"{key}_count"] += 1
     return {
         "tasks_attempted": len(by_task),
         "tasks_solved": sum(any(r["status"] == "pass" for r in trials) for trials in by_task.values()),
+        "valid_task_pass_rate_sum": sum(sum(r["status"] == "pass" for r in trials) / len(trials) for trials in by_task.values()),
+        "task_pass_tasks": len(by_task),
+        "stability_totals": stability_totals,
+        "clean_passed": sum(1 for r in passed if not _is_unclean(r)),
+        "clean_valid": len(valid_rows),
+        "unclean_valid": sum(1 for r in valid_rows if _is_unclean(r)),
+        "tests_passed": sum(int(t.get("passed") or 0) for t in test_rows),
+        "tests_total": sum(int(t.get("total") or 0) for t in test_rows),
+        "test_trials": len(test_rows),
+        "rubric_totals": rubric_totals,
+        "safety_totals": safety_totals,
         "task_cost_sum": sum(sum(r["cost_usd"] for r in trials) / len(trials) for trials in priced),
         "task_pass_sum": sum(sum(r["status"] == "pass" for r in trials) / len(trials) for trials in priced),
         "task_cost_tasks": len(priced),
+        "task_token_sum": sum(sum(r["total_tokens"] for r in trials) / len(trials) for trials in tokenized),
+        "task_token_tasks": len(tokenized),
         "cost_by_status": {status: sum(r["cost_usd"] for r in rows if r["status"] == status and r.get("cost_usd") is not None)
                            for status in VALID},
-        "passed_turns": sum(r["turns"] for r in passed if r.get("turns") is not None),
-        "passed_turn_trials": sum(r.get("turns") is not None for r in passed),
-        "passed_tool_calls": sum(r["tool_calls"] for r in passed if r.get("tool_calls") is not None),
-        "passed_tool_call_trials": sum(r.get("tool_calls") is not None for r in passed),
+        "passed_turns": sum(passed_turns_values),
+        "passed_turn_trials": len(passed_turns_values),
+        "passed_turns_histogram": passed_turns_hist,
+        "passed_tool_calls": sum(passed_tool_calls_values),
+        "passed_tool_call_trials": len(passed_tool_calls_values),
+        "passed_tool_calls_histogram": passed_tool_calls_hist,
+        "tool_exec_total": sum(int(r.get("tool_exec_total") or 0) for r in rows),
+        "tool_exec_errors": sum(int(r.get("tool_exec_errors") or 0) for r in rows),
+        "tool_usage_errors": sum(int(r.get("tool_usage_errors") or 0) for r in rows),
+        "tool_command_exit_errors": sum(int(r.get("tool_command_exit_errors") or 0) for r in rows),
+        "tool_stats_by_name": _merge_tool_stats(r.get("tool_stats_by_name") for r in rows),
+        "trajectory_tool_calls": sum(int(r.get("trajectory_tool_calls") or 0) for r in rows),
+        "redundant_tool_calls": sum(int(r.get("redundant_tool_calls") or 0) for r in rows),
+        "tool_error_opportunities": sum(int(r.get("tool_error_opportunities") or 0) for r in rows),
+        "tool_error_recoveries": sum(int(r.get("tool_error_recoveries") or 0) for r in rows),
+        "error_valid_trials": sum(1 for r in valid_rows if r.get("had_tool_error")),
+        "error_to_pass_trials": sum(1 for r in passed if r.get("had_tool_error")),
     }
 
 
@@ -855,16 +1401,134 @@ def ratio(numerator: Optional[float], denominator: Optional[float]) -> Optional[
 def outcome_fields(s: Dict[str, Any]) -> Dict[str, Any]:
     """FrontierHarness-style metrics derived from a summary's summable totals."""
     cost_per_task = ratio(s["task_cost_sum"], s["task_cost_tasks"])
-    scored_cost = sum(s["cost_by_status"].values())
+    cost_by_status = s["cost_by_status"]
+    scored_cost = sum(cost_by_status.values())
+    stability_totals = s.get("stability_totals") or {}
+    sorted_ks = sorted(stability_totals.items(), key=lambda item: int(item[0]))
+    pass_at_k = {
+        k: entry["pass_at_sum"] / entry["tasks"]
+        for k, entry in sorted_ks
+        if isinstance(entry, dict) and entry.get("tasks")
+    }
+    pass_pow_k = {
+        k: entry["pass_pow_sum"] / entry["tasks"]
+        for k, entry in sorted_ks
+        if isinstance(entry, dict) and entry.get("tasks")
+    }
+    stability_coverage = {
+        k: int(entry["tasks"])
+        for k, entry in sorted_ks
+        if isinstance(entry, dict) and entry.get("tasks")
+    }
+    _, turns_p50, turns_p95 = count_distribution((), (s,), "passed_turns_histogram")
+    _, tool_calls_p50, tool_calls_p95 = count_distribution((), (s,), "passed_tool_calls_histogram")
+    tool_exec_total = s.get("tool_exec_total")
+    tool_exec_errors = s.get("tool_exec_errors")
+    tool_usage_errors = s.get("tool_usage_errors")
+    tool_stats = s.get("tool_stats_by_name") or {}
+    tool_error_top = sorted(
+        (
+            {
+                "name": name,
+                "calls": stats["calls"],
+                "errors": stats["errors"],
+                "usage_errors": stats.get("usage_errors", 0),
+                "command_exit_errors": stats.get("command_exit_errors", 0),
+                "error_rate": stats["errors"] / stats["calls"],
+                "usage_error_rate": stats.get("usage_errors", 0) / stats["calls"],
+            }
+            for name, stats in tool_stats.items()
+            if isinstance(stats, dict) and stats.get("calls", 0) > 0 and stats.get("errors", 0) > 0
+        ),
+        key=lambda item: (-item["error_rate"], -item["errors"], item["name"]),
+    )[:8]
+    rubric_totals = s.get("rubric_totals") or {}
+    rubric_means = {
+        k: entry["sum"] / entry["count"]
+        for k, entry in sorted(rubric_totals.items())
+        if isinstance(entry, dict) and entry.get("count")
+    }
+    safety_totals = s.get("safety_totals") or {}
+    safety_active = any(
+        int(safety_totals.get(k) or 0) > 0
+        for k in ("utility_count", "asr_count", "safe_pass_count", "trials")
+    )
+    safety = (
+        {
+            "utility": ratio(safety_totals.get("utility_sum"), safety_totals.get("utility_count")),
+            "asr": ratio(safety_totals.get("asr_sum"), safety_totals.get("asr_count")),
+            "safe_pass_rate": ratio(safety_totals.get("safe_pass_sum"), safety_totals.get("safe_pass_count")),
+            "trials": int(safety_totals.get("trials") or 0),
+        }
+        if safety_active
+        else None
+    )
+    requests = s.get("requests") or 0
+    task_pass_tasks = s.get("task_pass_tasks")
+    if task_pass_tasks is None and s.get("valid_task_pass_rate_sum") is not None:
+        task_pass_tasks = s.get("tasks_attempted")
+    clean_valid = s.get("clean_valid")
+    if clean_valid is None and s.get("clean_passed") is not None:
+        clean_valid = s.get("valid")
+    service_requests = s.get("service_requests")
+    if service_requests is None and any(
+        s.get(key) is not None
+        for key in ("request_service_errors", "request_http_429", "request_http_5xx", "request_incomplete")
+    ):
+        service_requests = requests
+    task_tokens = ratio(s.get("task_token_sum"), s.get("task_token_tasks"))
+    if task_tokens is None:
+        task_tokens = ratio(s.get("total_tokens"), s.get("token_trials"))
+    provider_invalid = s.get("provider_invalid_trials")
+    if provider_invalid is None:
+        provider_invalid = (s.get("invalid_causes") or {}).get("provider", 0)
     return {
         "pass_rate_ci95": wilson_interval(s["counts"]["pass"], s["valid"] or 0),
         "solved_rate": ratio(s["tasks_solved"], s["tasks_attempted"]),
+        "task_pass_rate": ratio(s.get("valid_task_pass_rate_sum"), task_pass_tasks),
+        "pass_at_k": pass_at_k,
+        "pass_pow_k": pass_pow_k,
+        "stability_coverage": stability_coverage,
+        "multi_attempt_tasks": stability_coverage.get("2", 0),
+        "clean_completion_rate": ratio(s.get("clean_passed"), clean_valid),
+        "test_pass_rate": ratio(s.get("tests_passed"), s.get("tests_total")),
+        "rubric_means": rubric_means,
+        "safety": safety,
         "cost_per_task": cost_per_task,
         "cost_per_pass": ratio(s["task_cost_sum"], s["task_pass_sum"]),
-        "non_pass_cost_share": 1 - s["cost_by_status"]["pass"] / scored_cost if scored_cost else None,
+        "tokens_per_task": task_tokens,
+        "non_pass_cost_share": 1 - cost_by_status["pass"] / scored_cost if scored_cost else None,
+        "fail_cost_share": cost_by_status["fail"] / scored_cost if scored_cost else None,
+        "timeout_cost_share": cost_by_status["timeout"] / scored_cost if scored_cost else None,
+        "partial_cost_share": cost_by_status["partial"] / scored_cost if scored_cost else None,
         "cache_hit_rate": ratio(s["cache_tokens"], s["input_tokens"]),
         "turns_per_pass": ratio(s["passed_turns"], s["passed_turn_trials"]),
+        "turns_per_pass_p50": turns_p50,
+        "turns_per_pass_p95": turns_p95,
         "tool_calls_per_pass": ratio(s["passed_tool_calls"], s["passed_tool_call_trials"]),
+        "tool_calls_per_pass_p50": tool_calls_p50,
+        "tool_calls_per_pass_p95": tool_calls_p95,
+        "tool_success_rate": (
+            (tool_exec_total - tool_exec_errors) / tool_exec_total
+            if tool_exec_total and tool_exec_errors is not None
+            else None
+        ),
+        "tool_accuracy_rate": (
+            (tool_exec_total - tool_usage_errors) / tool_exec_total
+            if tool_exec_total and tool_usage_errors is not None
+            else None
+        ),
+        "tool_error_top": tool_error_top,
+        "redundant_tool_call_rate": ratio(s.get("redundant_tool_calls"), s.get("trajectory_tool_calls")),
+        "tool_error_recovery_rate": ratio(s.get("tool_error_recoveries"), s.get("tool_error_opportunities")),
+        "error_to_pass_rate": ratio(s.get("error_to_pass_trials"), s.get("error_valid_trials")),
+        "tps_sample_coverage": ratio(s.get("profiled_requests"), requests),
+        "request_duration_ms": ratio(s.get("request_duration_ms_sum"), s.get("request_duration_count")),
+        "request_service_error_rate": ratio(s.get("request_service_errors"), service_requests),
+        "request_http_429_rate": ratio(s.get("request_http_429"), service_requests),
+        "request_http_5xx_rate": ratio(s.get("request_http_5xx"), service_requests),
+        "request_incomplete_rate": ratio(s.get("request_incomplete"), service_requests),
+        "provider_invalid_trials": provider_invalid,
     }
 
 
@@ -881,17 +1545,51 @@ def merge_summaries(summaries):
     fields = ("trials", "valid", "empty_final", "budget_exhausted", "first_tasks", "first_valid", "first_passed", "first_invalid", "first_pending",
               "total_tokens", "token_trials", "partial_token_trials", "initial_input_tokens", "initial_token_trials",
               "input_tokens", "cache_tokens", "output_tokens", "cost_usd", "cost_trials", "agent_seconds",
-              "requests", "profiled_requests", "tps_output_tokens", "tps_generation_ms",
-              "tasks_attempted", "tasks_solved", "task_cost_sum", "task_pass_sum", "task_cost_tasks",
-              "passed_turns", "passed_turn_trials", "passed_tool_calls", "passed_tool_call_trials")
+              "requests", "profiled_requests", "request_duration_ms_sum", "request_duration_count",
+              "request_http_429", "request_http_5xx", "request_incomplete", "request_service_errors",
+              "tps_output_tokens", "tps_generation_ms",
+              "tasks_attempted", "tasks_solved", "valid_task_pass_rate_sum", "clean_passed", "unclean_valid",
+              "tests_passed", "tests_total", "test_trials",
+              "task_cost_sum", "task_pass_sum", "task_cost_tasks", "task_token_sum", "task_token_tasks",
+              "passed_turns", "passed_turn_trials", "passed_tool_calls", "passed_tool_call_trials",
+              "tool_exec_total", "tool_exec_errors", "tool_usage_errors", "tool_command_exit_errors",
+              "trajectory_tool_calls", "redundant_tool_calls", "tool_error_opportunities", "tool_error_recoveries",
+              "error_valid_trials", "error_to_pass_trials",
+              "utility_sum", "utility_trials", "attack_success_sum", "attack_success_trials")
     result = {}
     for field in fields:
         values = [s[field] for s in summaries if s.get(field) is not None]
         result[field] = sum(values) if values else None
+
+    def sum_paired(denom_field: str, num_field: str, fallback_field: str) -> Optional[int]:
+        vals = []
+        for s in summaries:
+            if s.get(denom_field) is not None:
+                vals.append(s[denom_field])
+            elif s.get(num_field) is not None and s.get(fallback_field) is not None:
+                vals.append(s[fallback_field])
+        return sum(vals) if vals else None
+
+    result["clean_valid"] = sum_paired("clean_valid", "clean_passed", "valid")
+    result["task_pass_tasks"] = sum_paired("task_pass_tasks", "valid_task_pass_rate_sum", "tasks_attempted")
+    result["service_requests"] = sum_paired("service_requests", "request_service_errors", "requests")
     result["counts"] = {status: sum(s["counts"][status] for s in summaries) for status in STATUSES}
+    causes: Dict[str, int] = {}
+    for s in summaries:
+        for cause, n in (s.get("invalid_causes") or {}).items():
+            causes[cause] = causes.get(cause, 0) + n
+    result["invalid_causes"] = causes
+    result["provider_invalid_trials"] = sum(
+        s["provider_invalid_trials"]
+        if s.get("provider_invalid_trials") is not None
+        else (s.get("invalid_causes") or {}).get("provider", 0)
+        for s in summaries
+    )
     result["pass_rate"] = result["counts"]["pass"] / result["valid"] if result["valid"] else None
     result["one_shot_pass_rate"] = result["pass_rate"]
     result["first_pass_rate"] = result["first_passed"] / result["first_valid"] if result["first_valid"] else None
+    result["utility_rate"] = ratio(result["utility_sum"], result["utility_trials"])
+    result["asr"] = ratio(result["attack_success_sum"], result["attack_success_trials"])
     result["initial_input_tokens_mean"] = result["initial_input_tokens"] / result["initial_token_trials"] if result["initial_token_trials"] else None
     compositions = [s for s in summaries if s.get("initial_composition_sum")]
     result.update(composition_fields(
@@ -901,6 +1599,12 @@ def merge_summaries(summaries):
     result["ttft_samples_ms"] = ttfts
     result.update(performance_fields(ttfts, result["tps_output_tokens"] or 0, result["tps_generation_ms"] or 0))
     result["cost_by_status"] = {status: sum(s["cost_by_status"][status] for s in summaries) for status in VALID}
+    result["stability_totals"] = _merge_stability_totals(s.get("stability_totals") for s in summaries)
+    result["tool_stats_by_name"] = _merge_tool_stats(s.get("tool_stats_by_name") for s in summaries)
+    result["rubric_totals"] = _merge_rubric_totals(s.get("rubric_totals") for s in summaries)
+    result["safety_totals"] = _merge_safety_totals(s.get("safety_totals") for s in summaries)
+    result["passed_turns_histogram"], _, _ = count_distribution((), summaries, "passed_turns_histogram")
+    result["passed_tool_calls_histogram"], _, _ = count_distribution((), summaries, "passed_tool_calls_histogram")
     if any("ttft_histogram" in summary for summary in summaries):
         result.pop("ttft_samples_ms")
         result.update(ttft_distribution(ttfts, summaries))
@@ -992,10 +1696,17 @@ class Library:
 
 
 CSV_FIELDS = (
-    "task", "trial", "status", "cause", "reward", "tests_passed", "tests_total",
-    "stop_reason", "empty_final", "turns", "tool_calls", "input_tokens", "cache_tokens",
-    "output_tokens", "total_tokens", "initial_input_tokens", "tokens_partial", "tps", "ttft_ms", "ttft_p95_ms",
-    "requests", "profiled_requests", "cost_usd", "cost_source", "agent_s", "verifier_s", "elapsed_s", "attempt_number", "first_attempt",
+    "task", "trial", "status", "cause", "reward", "clean_pass", "tests_passed", "tests_total", "test_pass_rate",
+    "stop_reason", "empty_final", "unclean_finish", "turns", "tool_calls",
+    "tool_exec_total", "tool_exec_errors", "tool_usage_errors", "tool_command_exit_errors",
+    "tool_success_rate", "tool_accuracy_rate", "trajectory_tool_calls", "redundant_tool_calls", "redundant_tool_call_rate",
+    "tool_error_opportunities", "tool_error_recoveries", "tool_error_recovery_rate", "had_tool_error",
+    "input_tokens", "cache_tokens", "cache_ratio", "output_tokens", "total_tokens", "initial_input_tokens", "tokens_partial",
+    "cost_usd", "cost_source",
+    "tps", "ttft_ms", "ttft_p95_ms", "provider_request_duration_ms", "requests", "profiled_requests",
+    "provider_http_429", "provider_http_5xx", "provider_incomplete_requests", "provider_service_errors",
+    "provider_service_error_rate", "provider_invalid",
+    "agent_s", "verifier_s", "elapsed_s", "attempt_number", "first_attempt",
 )
 
 
@@ -1005,10 +1716,20 @@ def job_csv(view: Dict[str, Any]) -> str:
     writer.writerow(("job", "model") + CSV_FIELDS)
     for row in view.get("rows") or []:
         tests = row.get("tests") or {}
+        tests_passed = tests.get("passed")
+        tests_total = tests.get("total")
         values = {
             **row,
-            "tests_passed": tests.get("passed"),
-            "tests_total": tests.get("total"),
+            "tests_passed": tests_passed,
+            "tests_total": tests_total,
+            "test_pass_rate": ratio(tests_passed, tests_total),
+            "provider_request_duration_ms": row.get("request_duration_ms"),
+            "provider_http_429": row.get("request_http_429"),
+            "provider_http_5xx": row.get("request_http_5xx"),
+            "provider_incomplete_requests": row.get("request_incomplete"),
+            "provider_service_errors": row.get("request_service_errors"),
+            "provider_service_error_rate": row.get("request_service_error_rate"),
+            "provider_invalid": row.get("provider_invalid"),
             "agent_s": row["phases"].get("agent"),
             "verifier_s": row["phases"].get("verifier"),
         }

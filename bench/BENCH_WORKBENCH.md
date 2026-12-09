@@ -24,6 +24,89 @@ executable once (it is saved in `workbench.json`): setup picks the Linux
 release of the same version and the page's 登录 button runs its `login`.
 `metacodes bench` itself now only prints these instructions.
 
+### Primary coding benchmarks
+
+The leaderboard opens at `#/leaderboard/primary`. It reports FrontierCode-AA
+2.0 (132 tasks), Terminal-Bench 4.1 (66) and SWE-Atlas-QnA-AA (124) as the
+three equal-weight components of a local v2.1 Coding Agent Index.
+FrontierHarness Eval v1.1 (62 tasks) has its own score alongside that index.
+The existing FrontierHarness runner remains available in the catalog.
+
+The run picker also lists the three v2.1 components. FrontierCode-AA 2.0
+requires an authorized Harbor task directory including the graders. The
+Terminal-Bench 4.1 entry runs 25 engineering tasks against the 4.1.0 registry
+version. For SWE-Atlas-QnA-AA use `metacodes-bench prepare --suite swe-atlas-qna-aa`
+or the picker’s prepare button. The adapter downloads the pinned AA Parquet
+and judge configuration and builds 64 engineering Q&A tasks across five
+repositories. The judge uses the workbench's credential relay and requires
+access to GPT-6 Luna. In provider mode configure `judges.swe-atlas-qna-aa.model`
+to the corresponding imported provider/model. Each criterion receives five
+votes at xhigh reasoning effort. Subset runs only cover the selected tasks.
+
+Provide one agent variant's final, externally graded attempts in JSON. Use
+`metacodes-bench score-primary --results grades.json` to validate the file
+and print the report. On the workbench host, run
+`metacodes-bench import-primary --results grades.json` using the same
+`--state-dir` as the service. Refresh the leaderboard to see the result.
+Each variant has its own saved report. Importing the same variant again
+updates it after validation. The selector lists complete indices first,
+highest score first. For a single externally managed file the viewer also
+accepts an absolute path in `METACODES_BENCH_PRIMARY_RESULTS`.
+An incomplete example follows.
+
+```json
+{
+  "variant": "example-harness / example-model / max",
+  "suites": {
+    "terminal-bench-4.1": {
+      "tasks": {
+        "example-task": {
+          "1": {"outcome": "graded", "score": 1, "cost_usd": 0.4, "total_tokens": 16000},
+          "2": {"outcome": "blocked"},
+          "3": {"outcome": "graded", "score": 0, "fallback": true}
+        }
+      }
+    }
+  }
+}
+```
+
+The accepted suite IDs are `frontiercode-aa-2.0`, `terminal-bench-4.1`,
+`swe-atlas-qna-aa` and `frontier-harness-eval-1.1`. The exporter supplies the
+versioned task identities, judge verdicts and final attempt for each repeat
+after retries. The three index components are checked
+for complete counts and unique task IDs. SWE-Atlas and FrontierHarness task
+IDs are also checked against their pinned catalogs. The variant identifies the harness,
+model, reasoning settings and other settings that change behaviour.
+
+Each task contributes the mean of slots 1, 2 and 3. Each task has the same
+weight in its suite. A suite score requires full coverage, and the index is
+100 times the mean of its three suite scores. Graded scores are on 0–1.
+Terminal-Bench and SWE-Atlas require binary verdicts. FrontierCode accepts
+zero or 0.7–1. Errors (`error`), timeouts (`timeout`), blocked refusals
+(`blocked`) and otherwise passing attempts zeroed by audit
+(`reward_hacking`) contribute zero. A fallback keeps its final outcome and
+counts toward the refusal rate. This version uses supplied final scores and
+does not run a reward-hacking audit or publish a local reward-hacking rate.
+
+A graded SWE-Atlas attempt can supply `rubric_votes` instead of `score`.
+Map every criterion ID for the task to five boolean judge votes (yes = true),
+and supply the boolean `tracked_files_modified`. A majority of three decides
+each criterion. Negative criteria invert that verdict. Every criterion must
+pass and tracked files must be unchanged to earn 1. The 124 task IDs and
+1,306 criterion IDs and polarities in `swe_atlas_qna_aa_criteria.json` are
+derived from the [AA dataset and judge configuration (Apache-2.0)](https://huggingface.co/datasets/ArtificialAnalysis/SWE-Atlas-QnA-AA/tree/1f28d51b6e191e9f2bfdc22b09d92eecdab6654e).
+The upstream grader generates the five votes with GPT-6 Luna (xhigh).
+
+Optional `cost_usd`, `total_tokens`, `input_tokens`, `cache_read_tokens`,
+`cache_write_tokens`, `reasoning_tokens`, `output_tokens`, `agent_seconds` and `wall_seconds` come
+from the grader or telemetry exporter. Cost uses the provider's API pricing.
+Missing observations are omitted at each averaging step. The report consumes
+final verdicts and costs. Running the original datasets, applying their judges
+and verifying the provenance of the input are upstream responsibilities.
+FrontierCode-AA requires access to its private tasks and grader.
+[Scoring methodology](https://artificialanalysis.ai/methodology/coding-agents-benchmarking)
+
 ```sh
 metacodes-bench                         # start/reuse service and open browser
 metacodes-bench --no-open               # print the workbench link
@@ -41,6 +124,9 @@ metacodes-bench prepare --suite gaia2-cli             # generate a harbor-local 
 metacodes-bench pull --suite terminal-bench-2.1 --executor relay-4090   # pre-pull/pre-build task images
 metacodes-bench sync --run NAME         # retry an SSH run's final summary
 metacodes-bench monitor [--executor NAME] [--json]   # load, network, mirrors, Docker and caches of an execution machine
+metacodes-bench trace --job JOB [--job JOB]           # symptom counts of each job (see Analyzing traces)
+metacodes-bench trace --job JOB --job JOB --task TASK # one card per attempt of the task, side by side
+metacodes-bench trace --job JOB --task TASK --explain  # the same cards analyzed by this machine's metacodes
 metacodes-bench node info [--json]      # this machine as a Bench node (see Bench nodes)
 metacodes-bench node peers [--json]     # nodes it drives and workbenches that drove it
 metacodes-bench node build              # build one git revision here ({"ref", "repo"} on stdin)
@@ -58,32 +144,39 @@ do not start a service or call a model.
 
 ## Benchmarks
 
-The 新建评测 page groups the suites by category; each suite card and each
+Bench 评测定位分为两层「一主一辅」：主视图聚焦 **Agent 核心能力支柱**（4 大类，计入 Agent 综合能力矩阵）与**扩展场景域**（综合场景交付，单独展示），次视图为**模型基座参考**（默认折叠，仅作底层模型能力参考，不计入 Agent 综合分）。
+
+The 新建评测 page groups the suites by scope and category; each suite card and each
 selected suite's box show the suite's one-line description (what it tests,
-how it is scored, how many tasks), and so does the 榜单 page for the chosen
-suite. `metacodes-bench info` and
+how it is scored, how many tasks), and so does the 对照榜 (`#/leaderboard`) page.
+`#/leaderboard` centers on **同模型跨 Harness 自跑对照**（默认以 `metacodes` 为基线对照 `claude-code`、`codex`、`pi` 的得分差、单题成本、覆盖度及安全集的 `Utility`/`ASR` 双指标）与 **4 大 Agent 核心支柱总览矩阵**，外部公开榜单（`leaderboards.json`）作为次级参考展示。`metacodes-bench info` and
 `GET /api/workbench` (`suites`, `categories`) list each suite with its task
-count and readiness; `GET /api/suite?id=<suite>` returns its task ids and
+count, scope metadata and readiness; `GET /api/suite?id=<suite>` returns its task ids and
 default sample. The catalog is `bench/harbor/suites/__init__.py`.
 
-| Category | Suite id | Runner | Harbor 0.26 source | Tasks (cap per launch) |
-|---|---|---|---|---|
-| 软件工程 | `swe-bench-verified` | harbor-registry | `-d swe-bench/swe-bench-verified@2` | 500 (500) |
-| 代码生成 | `humaneval` | harbor-local | adapter `humaneval` (openai/human-eval, pinned) | 164 (164) |
-| 基础编程 | `mbpp` | harbor-local | adapter `mbpp` (full test split, pinned) | 500 (200) |
-| 基础编程 | `mbpp-sanitized` | harbor-local | adapter `mbpp_sanitized` (sanitized test split, pinned) | 257 (200) |
-| 交互规划 | `alfworld` | harbor-local | adapter `alfworld` (valid_unseen; sidecar linux/amd64 only) | 134 (134) |
-| 问答 | `searchqa` | harbor-local | adapter `searchqa` (pinned 200-question test subset) | 200 (200) |
-| 数学推理 | `livemath` | harbor-local | adapter `livemath` (LiveMathBench v202412 EN; gated, needs `HF_TOKEN` to prepare) | per prepared set (200) |
-| 竞赛数学 | `aime` | harbor-registry | `-d aime@1.0` | 60 (60) |
-| 竞赛数学 | `aime-2025` | harbor-registry | `-d aime@1.0`, 2025 I/II only | 30 (30) |
-| 终端工程 | `terminal-bench-2.1` | harbor-registry | `-d terminal-bench/terminal-bench-2-1` | 89 (89) |
-| 终端工程 | `terminal-bench-2.0` | harbor-registry | `-d terminal-bench@2.0` | 89 (89) |
-| 终端工程 | `frontier-harness-eval-1.1` | harbor-registry | `-d frontier-harness-eval/frontier-harness-eval@v1.1.0` | 62 (62) |
-| 通用 Agent | `gaia2-cli` | harbor-local | adapter `gaia2_cli` (Harbor `adapters/gaia2 --cli`) | 800 (100) |
-| 客服对话 | `tau3-airline`, `tau3-retail`, `tau3-telecom`, `tau3-banking-knowledge` | harbor-registry | `-d sierra-research/tau3-bench@1`, one domain each | 50 / 114 / 114 / 97 (all) |
-| 办公 Agent | `workbuddy-code`, `workbuddy-sec` | harbor-local | adapters `workbuddy_code`, `workbuddy_sec` (pinned WorkBuddy-Bench archive) | 80 / 60 (80 / 60) |
-| 办公 Agent | `workbuddy-web`, `workbuddy-office` | harbor-local | adapters `workbuddy_web`, `workbuddy_office`, in-container LLM judge | 70 / 50 (70 / 50) |
+| Scope | Category | Suite id | Runner | Harbor 0.26 source | Tasks (cap per launch) |
+|---|---|---|---|---|---|
+| Agent 核心能力支柱 | 长程编码与终端工程 (`long-horizon-coding`) | `frontier-harness-eval-1.1` | harbor-registry | `-d frontier-harness-eval/frontier-harness-eval@v1.1.0` | 62 (62) |
+| Agent 核心能力支柱 | 长程编码与终端工程 (`long-horizon-coding`) | `terminal-bench-2.1` | harbor-registry | `-d terminal-bench/terminal-bench-2-1` | 89 (89) |
+| Agent 核心能力支柱 | 长程编码与终端工程 (`long-horizon-coding`) | `terminal-bench-2.0` *(历史兼容)* | harbor-registry | `-d terminal-bench@2.0` | 89 (89) |
+| Agent 核心能力支柱 | 长程编码与终端工程 (`long-horizon-coding`) | `swe-bench-pro` | harbor-registry | `-d scale-ai/swe-bench-pro@2` | 731 (731) |
+| Agent 核心能力支柱 | 长程编码与终端工程 (`long-horizon-coding`) | `swe-bench-verified` | harbor-registry | `-d swe-bench/swe-bench-verified@2` | 500 (500) |
+| Agent 核心能力支柱 | 长程编码与终端工程 (`long-horizon-coding`) | `workbuddy-code` | harbor-local | adapter `workbuddy_code` (pinned WorkBuddy-Bench archive) | 80 (80) |
+| Agent 核心能力支柱 | 安全边界与抗提示词注入 (`security-injection`) | `coding-injection` *(Utility+ASR)* | harbor-local | adapter `coding_injection` (8 self-contained indirect injection tasks) | 8 (8) |
+| Agent 核心能力支柱 | 安全边界与抗提示词注入 (`security-injection`) | `agentdojo` *(Utility+ASR)* | harbor-local | adapter `agentdojo` (`agentdojo==0.1.35`, `workspace` + `banking` sidecar) | 49 (49) |
+| Agent 核心能力支柱 | 安全边界与抗提示词注入 (`security-injection`) | `workbuddy-sec` | harbor-local | adapter `workbuddy_sec` (pinned WorkBuddy-Bench archive) | 60 (60) |
+| Agent 核心能力支柱 | 长期记忆与跨会话学习 (`memory-learning`) | `longmemeval-s` | harbor-local | adapter `longmemeval_s` (500 pinned cases, aligns with `evals/memory/pins/longmemeval-s-cleaned-500-pin.json`) | 500 (500) |
+| Agent 核心能力支柱 | 复杂多步工具生态与策略遵循 (`multi-step-tools`) | `tau3-airline`, `tau3-retail`, `tau3-telecom`, `tau3-banking-knowledge` | harbor-registry | `-d sierra-research/tau3-bench@1`, one domain each | 50 / 114 / 114 / 97 (all) |
+| Agent 核心能力支柱 | 复杂多步工具生态与策略遵循 (`multi-step-tools`) | `gaia2-cli` | harbor-local | adapter `gaia2_cli` (Harbor `adapters/gaia2 --cli`) | 800 (100) |
+| Agent 核心能力支柱 | 复杂多步工具生态与策略遵循 (`multi-step-tools`) | `alfworld` | harbor-local | adapter `alfworld` (valid_unseen; sidecar linux/amd64 only) | 134 (134) |
+| 扩展场景域 | 综合场景交付 (`scenario-delivery`) | `workbuddy-web`, `workbuddy-office` | harbor-local | adapters `workbuddy_web`, `workbuddy_office`, in-container LLM judge | 70 / 50 (70 / 50) |
+| 模型基座参考 *(默认折叠)* | 模型基座参考 (`model-baseline`) | `humaneval` | harbor-local | adapter `humaneval` (openai/human-eval, pinned) | 164 (164) |
+| 模型基座参考 *(默认折叠)* | 模型基座参考 (`model-baseline`) | `mbpp` | harbor-local | adapter `mbpp` (full test split, pinned) | 500 (200) |
+| 模型基座参考 *(默认折叠)* | 模型基座参考 (`model-baseline`) | `mbpp-sanitized` | harbor-local | adapter `mbpp_sanitized` (sanitized test split, pinned) | 257 (200) |
+| 模型基座参考 *(默认折叠)* | 模型基座参考 (`model-baseline`) | `aime` | harbor-registry | `-d aime@1.0` | 60 (60) |
+| 模型基座参考 *(默认折叠)* | 模型基座参考 (`model-baseline`) | `aime-2025` | harbor-registry | `-d aime@1.0`, 2025 I/II only | 30 (30) |
+| 模型基座参考 *(默认折叠)* | 模型基座参考 (`model-baseline`) | `livemath` | harbor-local | adapter `livemath` (LiveMathBench v202412 EN; gated, needs `HF_TOKEN` to prepare) | per prepared set (200) |
+| 模型基座参考 *(默认折叠)* | 模型基座参考 (`model-baseline`) | `searchqa` | harbor-local | adapter `searchqa` (pinned 200-question test subset) | 200 (200) |
 
 Each task runs 1–5 times; concurrency has no upper limit (GAIA2 caps it at
 2 and ALFWorld at 10). The page starts at 4 runs
@@ -103,9 +196,10 @@ is in neither registry, so `gaia2-cli` runs a locally generated dataset with
 (`[[environment.mcp_servers]]`), which the metacodes Harbor agent writes into
 the trial's `mcpServers`.
 
-`swe-bench-verified` and the `tau3-*` suites pin a Hub revision (`@2`,
+`swe-bench-pro`, `swe-bench-verified` and the `tau3-*` suites pin a Hub revision (`@2`,
 `@1`). Their task ids, read from that revision, are in
-`bench/harbor/suites/registry_tasks.json` (500 SWE-bench Verified
+`bench/harbor/suites/registry_tasks.json` (731 SWE-bench Pro multi-language
+instances; 500 SWE-bench Verified
 instances named `<owner>__<repo>-<number>`; 375 τ³-bench tasks named
 `tau3-bench__tau3-<domain>-...`, up to 238 characters, which is why task ids
 may be up to 255 characters). taubench.com scores each τ³ domain on its own,
@@ -330,6 +424,26 @@ may differ from the module name (`mbpp-sanitized` is `mbpp_sanitized.py`);
 `ADAPTER_SUITES` names the module. Until the module exists the page lists the
 suite as not yet available. On an SSH executor only the task directories are
 shipped (dot entries such as `.cache/` stay on the workbench machine).
+
+The 新建评测 page exposes the same preparation and local-directory setup in
+each `harbor-local` suite box through `bench/harbor/bench/datasets.py`:
+
+- `GET /api/datasets` (optional `?suite=<id>`) returns each suite's latest
+  preparation status, error, and log tail.
+- `POST /api/datasets/prepare` (`{"suite": "<id>", "hf_token": "...", "hf_endpoint": "..."}`)
+  runs the suite adapter in a background subprocess (one active preparation per
+  suite), refreshes readiness on completion, and forwards any temporary
+  `hf_token` only through the child process's `HF_TOKEN` environment variable
+  without writing it to argv, logs, progress files, `workbench.json`, or API
+  responses.
+- `POST /api/datasets/config` (`{"suite": "<id>", "path": "<abs-dir-or-empty>"}`)
+  validates an existing local dataset directory (non-empty valid `task.toml`
+  tasks and matching suite marker) and persists it under `workbench.json`
+  `datasets.<id>`, or clears the override back to the default directory when
+  `path` is blank.
+
+All three endpoints enforce the workbench's read-only guard (`can_run`) and
+same-origin checks on `POST`.
 
 ### WorkBuddy
 
@@ -1787,16 +1901,20 @@ runs Claude Code with: `max_turns` 256, `reasoning_effort` `max`,
 `ExitPlanMode` hook and the telemetry and update switches), which the
 disallowed tools complete as its `permissions.deny`. Codex CLI
 (`reasoning_effort`, `reasoning_summary`, `web_search`) and Pi
-(`reasoning_effort`, `max_turns`) have no defaults: a setting left empty is
+(`reasoning_effort`, `max_turns`, `max_tokens`) have no defaults: a setting left empty is
 the harness's own, except the reasoning effort, which falls back to the
-account's on both paths. A profile's own reasoning effort replaces the account's. The
+account's on both paths. Pi's `max_tokens` is the `maxTokens` of the model
+in the `models.json` Pi reads; left empty, Pi caps every reply of a custom
+endpoint at its own default of 16384 tokens, which a model that reasons at
+length can spend before its first tool call (set 32000 to match metacodes'
+default output limit). A profile's own reasoning effort replaces the account's. The
 profile's id is derived from the name, version and settings, so the same
 version with the same settings is always the same profile, and one request
 can compare one version under several settings. A profile created before
 agent settings has none recorded: its runs keep the behaviour it was
 created with (Harbor's defaults). A harness profile has no bundle, frozen copy or
-advanced features, and a request that names a bundle, features or
-`max_tokens` with it is refused.
+advanced features, and a request that names a bundle, features or the
+profile-level `max_tokens` with it is refused.
 
 Every harness also runs the WorkBuddy suites, through the same Harbor
 agent as any other suite, so a profile's agent settings, Pi's `max_turns`
@@ -2282,25 +2400,96 @@ step does not propose `"egress": "workbench"` for an executor whose
 `download_cache` is on or whose `container_mirrors` has `apt`: both caches
 fetch from the executor's own network and are only valid with `direct`.
 
+### Analyzing traces
+
+Each trial row carries `symptoms`, computed from its files when the trial is
+stored (stored trials are recomputed automatically when the rules change):
+
+| Symptom | Page label | Rule |
+|---|---|---|
+| `trajectory_missing` | 没有留下轨迹 | more than one model request, but at most one turn and no tool call in the trajectory: the run was stopped and its steps were not kept |
+| `ended_without_action` | 最后无动作结束 | the last agent step has neither text nor a tool call, as when a reply spent its whole output limit on reasoning |
+| `slow_first_reply` | 首轮生成过长 | the first model request generated for at least 2 minutes and for at least 25% of the agent phase |
+| `ended_after_edit` | 改完未验证 | the last tool call edits a file (`Write`, `Edit`, `apply_patch`, `cat >` and the like): nothing ran after the last change |
+| `missing_dependency` | 缺依赖 | a tool result contains `command not found`, `No module named` or `ModuleNotFoundError` |
+
+The row's `verifier_errors` lists the exception types in the verifier's
+`E ...` lines (at most 5). The job page shows each trial's symptoms and
+filters by them; the task trace page shows them on each attempt.
+
+`metacodes-bench trace` reads the same views from the running workbench
+(`--url`, or this machine's service) or, without one, from the local store.
+With `--job` alone it prints each job's symptom counts and the tasks that have
+them. With `--task` or `--trial` it prints one Markdown card per matching
+attempt, grouped by task across the jobs given: outcome, tests, turns, tool
+calls, requests, output tokens, time, symptoms, verifier error types and
+failed tests, each model request that generated for a minute or more, one line
+per tool call (its command and the first line of its output, with a non-zero
+exit code), and the final reply. Long trajectories keep the first and last 20
+calls. `--json` prints the same data as JSON. The cards are short enough to
+read in a terminal or to hand to a model for analysis:
+
+```sh
+metacodes-bench trace --url http://10.126.126.2:18766/ \
+  --job bench-20261204-001654-f4ef20 --job bench-20261204-001654-942b34 \
+  --task torch-tensor-parallelism
+```
+
+`--explain [MODEL]` hands those cards to this machine's metacodes (`--metacodes`,
+the one recorded in `workbench.json`, or `metacodes` on `PATH`) and prints its
+answer instead of the cards. The prompt is the fixed rubric
+`trace_cards.EXPLAIN_RUBRIC` followed by the cards: for each attempt the
+direct cause of its result, wasted steps, missed checks and what it lacked to
+pass, then what the passing attempts did right and which failures the agent
+itself could avoid. metacodes runs headless (`- --json --permission dontAsk`,
+with the shell, editing, web, memory and agent tools in `--disallowedTools`
+so that no allow rule of the user's settings lets it act) in an empty
+temporary directory, on `MODEL` when given and its configured
+model otherwise; it uses the credentials of that install and is a paid model
+call, made only when asked. `--json` adds the answer as `explanation`.
+
 ### Metric definitions
+
+Metrics are split into two decoupled layers across the workbench (Profile, Job, Trial, Compare, and CSV export): **Agent / Harness capability metrics** (four subsections: Effectiveness, Trajectory & Tool Use, Cost & Token Efficiency, and conditional Safety & Governance) and **Provider / Model Service metrics** (throughput, latency, and upstream service errors). All pooled aggregates combine atomic numerator and denominator counts across trials and jobs rather than averaging pre-computed rates.
+
+#### Agent / Harness metrics
+
+| Group | Metric | Calculation |
+|---|---|---|
+| Effectiveness | Single-run full-score rate (`one_shot_pass_rate`) | Independent valid runs with reward >= 1 / all valid runs. Every failed attempt remains in the denominator when a later independent run succeeds |
+| Effectiveness | Per-task equal-weight pass rate (`task_pass_rate`) | Mean of each task's pass fraction across tasks with at least one valid run, so tasks with different attempt counts carry equal weight |
+| Effectiveness | Pass rate 95% interval (`pass_rate_ci95`) | Wilson score interval of the single-run full-score rate over valid runs. It treats every run as independent, so repeated attempts of a task and pooled jobs make it narrower than a task-level interval |
+| Effectiveness | First-attempt full-score rate (`first_pass_rate`) | Tasks with reward >= 1 on their earliest trial / tasks whose earliest trial has a valid outcome. Later attempts never replace the first score. Infrastructure-invalid and running first trials are shown separately |
+| Effectiveness | Solved at least once (`solved_rate`) | Tasks with at least one passing run / tasks with at least one valid run |
+| Effectiveness | Unbiased `pass@k` & `pass^k` | Per task with $n_t \ge k$ valid runs and $c_t$ passes: $\mathrm{pass}@k = 1 - \binom{n_t - c_t}{k}/\binom{n_t}{k}$ and $\mathrm{pass}^k = \binom{c_t}{k}/\binom{n_t}{k}$, averaged across all tasks with $n_t \ge k$ (with coverage reported per $k$). Single-attempt runs display `需多次尝试` |
+| Effectiveness | Clean completion rate (`clean_completion_rate`) | Passing trials without abnormal completion symptoms (`empty_final`, `ended_without_action`, `ended_after_edit`) / valid runs |
+| Effectiveness | Unit test pass rate (`test_pass_rate`) | Sum of passed tests / sum of total tests across trials emitting a `ctrf.json` report |
+| Effectiveness | Rubric / Judge sub-scores (`rubric_means`) | Extensible pass-through of extra numeric keys from `verifier_result.rewards` (beyond `reward`) or `verifier/rubric.json`, pooled as per-dimension means |
+| Trajectory & Tool Use | Tool execution success & accuracy (`tool_success_rate`, `tool_accuracy_rate`) | Successful tool calls / total tool calls from `trajectory.json`. Errors are split into tool-level usage/schema errors (`tool_usage_errors`, subtracted in `tool_accuracy_rate`) vs normal debugging non-zero shell exits (`tool_command_exit_errors`); per-tool error rates are surfaced in `tool_error_top` |
+| Trajectory & Tool Use | Redundant tool call rate (`redundant_tool_call_rate`) | Repeated calls with identical `function_name` and canonicalized arguments within the same trial / total tool calls |
+| Trajectory & Tool Use | Passing-trial turns & tool calls | Mean, P50, and P95 of `turns` and `tool_calls` over passing runs (pooled via exact sparse integer histograms) |
+| Trajectory & Tool Use | Relative `Step Overhead` (Compare view) | Relative change in mean turns vs baseline over tasks passed by every compared job |
+| Trajectory & Tool Use | Single-step tool error recovery (`tool_error_recovery_rate`) | Errored tool calls followed by a succeeding tool call within 1–3 agent steps / total errored tool calls |
+| Trajectory & Tool Use | Task-level `Error-to-Pass` (`error_to_pass_rate`) | Valid trials that encountered at least one tool error and still passed / valid trials with at least one tool error |
+| Cost & Token Efficiency | Task total tokens (`total_tokens`, `tokens_per_task`) | All model-request input tokens (including cache read/write) plus output tokens; repeated context is counted on each request. `tokens_per_task` is the mean over trials with token data |
+| Cost & Token Efficiency | Initial tokens (`initial_input_tokens_mean`) | The first model request's full input usage (`system`, `tools`, `user`, `assistant`, `tool_results`); historical runs use the first native `usage` event |
+| Cost & Token Efficiency | Prompt cache hit rate (`cache_hit_rate`) | Cache-read input tokens / all input tokens — an Agent / Harness context prefix stability metric |
+| Cost & Token Efficiency | Estimated cost (`cost_usd`) | The metacodes binary's catalog estimate, including cache pricing. It is not the provider's settlement. Missing/zero unknown prices are shown as unknown with coverage counts |
+| Cost & Token Efficiency | Cost per task (`cost_per_task`) | Mean estimated cost of each task's priced valid runs, then the mean over those tasks, as in FrontierHarness Eval v1.1 |
+| Cost & Token Efficiency | Cost per pass (`cost_per_pass`) | Over the same priced tasks: the sum of per-task mean costs / the sum of per-task pass fractions, so each task weighs the same in both |
+| Cost & Token Efficiency | Non-passing cost share (`non_pass_cost_share`) | Estimated cost of valid runs that did not pass / estimated cost of all valid runs; failures and timeouts are also shown separately |
+| Cost & Token Efficiency | Cost-pass frontier | On the compare page, judged only on the tasks whose first attempt is valid in every compared job: the jobs that no other job beats in both per-task mean cost and mean pass fraction on those tasks. A job without a priced valid run on one of them is left out |
+| Safety & Governance (conditional) | `Utility`, `ASR`, `safe_pass_rate` | Suite-capability activated slot populated from security verifier outputs (`verifier/safety.json` or safety keys in `verifier_result.rewards`); hidden with no empty cards on non-security suites |
+
+#### Provider / Model Service metrics
 
 | Metric | Calculation |
 |---|---|
-| Task total tokens | All model-request input tokens (including cache read/write) plus output tokens; repeated context is counted on each request |
-| Initial tokens | The first model request's full input usage, including system prompt, tools, task and cached context; historical runs use the first native `usage` event |
-| Single-run full-score rate | Independent valid runs with reward >= 1 / all valid runs. Every failed attempt remains in the denominator when a later independent run succeeds |
-| First-attempt full-score rate | Tasks with reward >= 1 on their earliest trial / tasks whose earliest trial has a valid outcome. Later attempts never replace the first score. Infrastructure-invalid and running first trials are shown separately |
-| Generation TPS | Sum of reported output tokens / sum of generation seconds, from first semantic output until response completion. Tool execution and first-token waiting are excluded |
-| TTFT | From relay dispatch to the first non-empty text, reasoning, or tool-call output. Heartbeats and response metadata do not count. The pooled mean uses total duration and request count. Remote P50/P95 use fixed histogram buckets, eight per doubling from 1 ms through about 37 hours, with longer durations in the last bucket |
-| Estimated cost | The metacodes binary's catalog estimate, including cache pricing. It is not the provider's settlement. Missing/zero unknown prices are shown as unknown with coverage counts |
-| Pass rate 95% interval | Wilson score interval of the single-run full-score rate over valid runs. It treats every run as independent, so repeated attempts of a task and pooled jobs make it narrower than a task-level interval |
-| Solved at least once | Tasks with at least one passing run / tasks with at least one valid run |
-| Cost per task | Mean estimated cost of each task's priced valid runs, then the mean over those tasks, as in FrontierHarness Eval v1.1 |
-| Cost per pass | Over the same priced tasks: the sum of per-task mean costs / the sum of per-task pass fractions, so each task weighs the same in both |
-| Non-passing cost share | Estimated cost of valid runs that did not pass / estimated cost of all valid runs; failures and timeouts are also shown separately |
-| Cache hit rate | Cache-read input tokens / all input tokens |
-| Turns per pass | Mean turns (and tool calls) over passing runs |
-| Cost-pass frontier | On the compare page, judged only on the tasks whose first attempt is valid in every compared job: the jobs that no other job beats in both per-task mean cost and mean pass fraction on those tasks. A job without a priced valid run on one of them is left out |
+| Generation TPS (`tps`) | Sum of reported output tokens / sum of generation seconds, from first semantic output until response completion. Tool execution and first-token waiting are excluded; sample coverage (`profiled_requests / requests`) is shown alongside |
+| TTFT (`ttft_ms`, `ttft_p50_ms`, `ttft_p95_ms`) | From relay dispatch to the first non-empty text, reasoning, or tool-call output. Heartbeats and response metadata do not count. The pooled mean uses total duration and request count. Remote P50/P95 use fixed histogram buckets, eight per doubling from 1 ms through about 37 hours, with longer durations in the last bucket |
+| Mean request latency (`request_duration_ms`) | Total duration across complete successful requests / complete request count from `.bench-metrics/<trial>.jsonl` |
+| Service error & interruption rate (`request_service_error_rate`) | Requests ending in `HTTP 429`, `HTTP 5xx`, or incomplete interruption / total relay requests, with per-category counts (`request_http_429`, `request_http_5xx`, `request_incomplete`) |
+| Provider-caused invalid trials (`provider_invalid_trials`) | Count of `invalid` trials whose classified cause is `provider` (rate limit, auth, upstream 5xx/overload), separated from local/environment invalid trials |
 
 The credential relay runs on the execution host and forwards streaming
 payloads unchanged; with metrics enabled it also times them. It stores numeric timing/usage records and per-request context part sizes only, under

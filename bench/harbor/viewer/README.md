@@ -17,16 +17,33 @@ python3 -m bench.harbor.viewer.server --jobs-dir ~/harbor-runs --port 18766
 
 | View | Answers |
 |---|---|
-| Profiles `#/` | profile versions and status, profile comparison, and historical standalone evaluations |
+| Profiles `#/` | one entry per agent, with queued and running evaluations first; choose a version and model to see progress and suite scores, or open 诊断明细 for the detailed model matrix; profile comparison and historical standalone evaluations |
 | Profile `#/profile/<id>` | frozen metacodes version and advanced features, jobs grouped by submission with job and evaluation controls, per-suite authoritative evaluation overrides (评测权威与作业对比) and multi-job comparisons, every task's authoritative or latest attempts; the workbench's 全局并发数 (also on the Profiles page: the trials all running datasets of every profile run at once, shared in turn so every queued profile runs side by side, or the most they run while 按负载自动调整 follows the executor's CPU and memory load), rename it, run it again or rerun its tasks with invalid attempts (automatically too, when 自动重跑 is on), stop its queue, delete it once ended |
 | 任务 `#/profile/<id>/task/<job>/<task>[/<trial>]` | attempts side by side, then the selected attempt as on the trial view, with previous/next task and the replaced runs |
 | 创建作业 (dialog in Profiles) | numbered steps, each with its current choice and what it still lacks: executor, harnesses (metacodes versions, advanced features, other harnesses with their fixed versions), models, several suites and their tasks, attempts (concurrency is the workbench's global setting); a bar at the bottom of the window totals the harnesses, models, suites, tasks and trials, says which step blocks the start, and holds the start button |
 | 系统配置 `#/settings` | database selection and migration, model providers and Metask account login |
-| 评测结果 `#/job/<job>` | per task: outcome, reward, verifier tests passed, stop reason, turns, tool calls, tokens and cache share, cost, time split (environment / install / agent / verifier); filter, sort, CSV |
+| 评测结果 `#/job/<job>` | per task: outcome, reward, verifier tests passed, stop reason and [symptoms](../../BENCH_WORKBENCH.md#analyzing-traces), turns, tool calls, tokens and cache share, cost, time split (environment / install / agent / verifier); filter by outcome or symptom, sort, CSV |
 | 监控 `#/monitor[/<executor>]` | one execution machine: CPU, load, memory, disks, network rate, reachability of the sources and configured mirrors, the mirror settings (editable), Docker's images and build cache, and the hit rates of the apt cache, the download cache and the local image store |
 | trial `#/job/<job>/<trial>` | per-request token distribution and context composition, time split (model / tools / other) and per-tool timing, verifier tests, the whole trajectory with each call's execution time, verifier output and metacodes stderr |
 | 对比 `#/compare/<job>,<job>` | the same tasks across jobs (models), the pass rate on tasks every job scored |
 | 榜单 `#/leaderboard/<suite>` | published results of other agents and models on the suite, with this workbench's jobs ranked among them |
+| Artificial Analysis `#/leaderboard/artificial-analysis` | official Coding Agent Index, token usage, cost, execution time, safety refusals and same-model harness comparison |
+
+To sync the official leaderboard at startup and every hour, provision the
+Coding Agents Pro+ API key in `<state-dir>/bench/artificial-analysis.key`
+on the service host (readable only by the service account), then restart the viewer.
+A failed refresh keeps the last complete snapshot and retries in ten minutes.
+The viewer can also read an official Coding Agents API export. The manual file
+takes precedence when configured. The
+[API reference](https://artificialanalysis.ai/data-api/docs/reference) documents
+the Pro+ endpoint `/api/v2/language/agents/coding`. Save a complete response
+as JSON, or put all response objects in a JSON array for a multi-page export.
+Pass the file's absolute path to the Bench service process in
+`METACODES_BENCH_ARTIFICIAL_ANALYSIS_SNAPSHOT`. The file can be replaced
+with a newer complete export. The viewer reads it on refresh, shows its index
+version, and uses only result fields. Keep the API key out of the export and
+Bench configuration. Use an export licensed for the audience of your Bench
+instance. The index uses the source's benchmark versions and has its own view.
 
 Outcomes follow [doc/BENCHMARKS.md](../../../doc/BENCHMARKS.md): `invalid`
 (verifier timeout, provider or environment failure, no reward) stays out of

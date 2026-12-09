@@ -66,7 +66,7 @@ const util_time = @import("metacodes-base").util.time;
 const model_command = @import("model_command.zig");
 const session_service = @import("../session_service.zig");
 const replay = @import("replay.zig");
-const saved_transcript = @import("transcript.zig");
+const saved_transcript = @import("../transcript.zig");
 const kernel_runtime = @import("../kernel_runtime.zig");
 const abi_session = @import("../abi_session.zig");
 const foreground = @import("foreground.zig");
@@ -74,7 +74,7 @@ const abi_run_policy = @import("../app/abi_run_policy.zig");
 const skill_cli_adapter = @import("metacodes-internal").skills.cli_adapter;
 const teamwork = @import("teamwork.zig");
 const feedback_flow_mod = @import("feedback_flow.zig");
-const teammates = @import("teammates.zig");
+const teammates = @import("../teammates.zig");
 
 fn termName() ?[]const u8 {
     return if (std.c.getenv("TERM")) |name| std.mem.span(name) else null;

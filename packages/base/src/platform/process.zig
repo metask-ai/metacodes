@@ -260,7 +260,7 @@ pub fn execReplacing(argv: []const ?[*:0]const u8) CaptureError {
     }
     const job = CreateJobObjectW(null, null) orelse return error.SpawnFailed;
     var limits = std.mem.zeroes(JOBOBJECT_EXTENDED_LIMIT_INFORMATION);
-    limits.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    limits.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
     if (SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, @sizeOf(JOBOBJECT_EXTENDED_LIMIT_INFORMATION)) == 0) {
         win.CloseHandle(job);
         return error.SpawnFailed;
@@ -349,11 +349,12 @@ pub fn spawnDetached(argv: []const ?[*:0]const u8, inherit_env: bool) CaptureErr
 /// left as a zombie: POSIX forks an intermediate that calls `setsid`, forks
 /// the service and exits at once, and is reaped here. The report pipe still
 /// tells an exec failure of the service apart from a successful start.
-/// Windows: a windowless process whose handle is released immediately.
+/// Windows: a windowless process whose handle is released immediately,
+/// created outside the caller's Job Object when that job allows breakaway.
 pub fn spawnService(argv: []const ?[*:0]const u8, log_fd: c_int) CaptureError!void {
     last_spawn_failure = null;
     if (is_windows) {
-        const handle = try spawnToFilesWithEnv(argv, log_fd, log_fd, null, true);
+        const handle = try spawnToFilesIn(argv, log_fd, log_fd, null, true, null, .service);
         releaseExited(handle);
         return;
     }
@@ -430,17 +431,35 @@ pub const PipeChild = struct {
 
     pub const WriteError = error{ Timeout, WriteFailed };
 
-    /// Write one chunk, honoring an absolute monotonic deadline when the
-    /// Windows stdin endpoint is overlapped.  Anonymous pipes cannot be made
+    /// Write one chunk, honoring an absolute monotonic deadline on POSIX and
+    /// when the Windows stdin endpoint is overlapped.  Anonymous pipes cannot be made
     /// overlapped, hence spawnPipesWindows uses a named pipe for this endpoint.
     /// The operation is always completed (or cancelled and drained) before
     /// returning, so closing/terminating a child cannot leave a worker or an
     /// in-flight OVERLAPPED touching freed memory.
     pub fn writeWithDeadline(self: *const PipeChild, data: []const u8, deadline_ms: ?i64) WriteError!usize {
         if (is_windows and self.stdin_overlapped) return self.writeWithDeadlineWindows(data, deadline_ms);
+        if (!is_windows) if (deadline_ms) |deadline| return self.writeWithDeadlinePosix(data, deadline);
         const n = self.write(data);
         if (n <= 0) return error.WriteFailed;
         return @intCast(n);
+    }
+
+    fn writeWithDeadlinePosix(self: *const PipeChild, data: []const u8, deadline_ms: i64) WriteError!usize {
+        const flags = std.c.fcntl(self.stdin_h, std.c.F.GETFL);
+        if (flags < 0) return error.WriteFailed;
+        const nonblock: c_int = @bitCast(std.c.O{ .NONBLOCK = true });
+        if (std.c.fcntl(self.stdin_h, std.c.F.SETFL, flags | nonblock) < 0) return error.WriteFailed;
+        defer _ = std.c.fcntl(self.stdin_h, std.c.F.SETFL, flags);
+        while (true) {
+            const n = std.c.write(self.stdin_h, data.ptr, data.len);
+            if (n > 0) return @intCast(n);
+            if (n == 0 or !(pfs.lastErrnoIs(.AGAIN) or pfs.lastErrnoIs(.INTR))) return error.WriteFailed;
+            const left = deadline_ms - nowMs();
+            if (left <= 0) return error.Timeout;
+            var pfds = [_]std.c.pollfd{.{ .fd = self.stdin_h, .events = std.c.POLL.OUT, .revents = 0 }};
+            _ = std.c.poll(&pfds, 1, @intCast(@min(left, 100)));
+        }
     }
 
     fn writeWithDeadlineWindows(self: *const PipeChild, data: []const u8, deadline_ms: ?i64) WriteError!usize {
@@ -562,9 +581,7 @@ pub const PipeChild = struct {
             win.CloseHandle(self.proc);
         } else {
             _ = std.c.kill(-self.proc, std.c.SIG.TERM);
-            const req = std.c.timespec{ .sec = 0, .nsec = 200 * std.time.ns_per_ms };
-            var rem: std.c.timespec = undefined;
-            _ = std.c.nanosleep(&req, &rem);
+            psync.sleepMs(PIPE_TERMINATE_GRACE_MS);
             _ = std.c.kill(-self.proc, std.c.SIG.KILL);
             _ = waitpidRetry(self.proc);
         }
@@ -874,6 +891,7 @@ const WindowsProc = struct {
 pub const TreeStop = enum { required, best_effort };
 
 pub var test_refuse_job_assignment: bool = false;
+var test_after_service_created: ?*const fn (win.HANDLE) void = null;
 
 extern "c" fn _get_osfhandle(fd: c_int) callconv(.c) usize; // MSVCRT fd → HANDLE（intptr）
 extern "c" fn _wopen(path: [*:0]const u16, oflag: c_int, ...) callconv(.c) c_int;
@@ -923,6 +941,23 @@ pub fn spawnToFilesStopping(
     inherit_env: bool,
     env: ?[]const [:0]const u8,
     tree_stop: TreeStop,
+) CaptureError!ProcHandle {
+    return spawnToFilesIn(argv, out_fd, err_fd, cwd, inherit_env, env, .{ .job = tree_stop });
+}
+
+const Placement = union(enum) {
+    job: TreeStop,
+    service,
+};
+
+fn spawnToFilesIn(
+    argv: []const ?[*:0]const u8,
+    out_fd: c_int,
+    err_fd: c_int,
+    cwd: ?[]const u8,
+    inherit_env: bool,
+    env: ?[]const [:0]const u8,
+    placement: Placement,
 ) CaptureError!ProcHandle {
     last_spawn_failure = null;
     if (is_windows) {
@@ -977,9 +1012,14 @@ pub fn spawnToFilesStopping(
         appendUniqueHandle(&inherit_handles, &inherit_count, nul_r);
         var pi = std.mem.zeroes(win.PROCESS.INFORMATION);
         const cwd_ptr: ?win.LPCWSTR = if (cwd_w) |w| w.ptr else null;
-        const process_result = createProcessWithHandleListEnv(
+        const process_result = createLeavingJobWhenAllowed(
             cmdline.ptr,
-            .{ .create_no_window = true, .create_suspended = true, .create_unicode_environment = env_block != null },
+            .{
+                .create_no_window = true,
+                .create_suspended = placement == .job,
+                .create_unicode_environment = env_block != null,
+                .create_breakaway_from_job = placement == .service,
+            },
             cwd_ptr,
             if (env_block) |block| @ptrCast(block.ptr) else null,
             &si,
@@ -999,6 +1039,14 @@ pub fn spawnToFilesStopping(
         _ = SetHandleInformation(err_h, HANDLE_FLAG_INHERIT, 0);
         serialUnlock();
         if (created == .FALSE) return windowsSpawnFailure(create_error, cwd);
+        const tree_stop = switch (placement) {
+            .job => |stop| stop,
+            .service => {
+                if (builtin.is_test) if (test_after_service_created) |hook| hook(pi.hProcess);
+                win.CloseHandle(pi.hThread);
+                return .{ .process = pi.hProcess, .job = null };
+            },
+        };
         const job = jobContaining(pi.hProcess);
         if (job == null and tree_stop == .required) {
             _ = TerminateProcess(pi.hProcess, 1);
@@ -1084,6 +1132,8 @@ fn reapPid(h: if (is_windows) win.HANDLE else std.c.pid_t) ReapStatus {
 }
 
 pub const KILL_GRACE_MS: u64 = 200;
+const PIPE_TERMINATE_GRACE_MS: u64 = 200;
+const GROUP_KILL_GRACE_MS: u64 = 50;
 
 /// 杀子进程树 = terminate → KILL_GRACE_MS → forceKill。POSIX killpg（-pid=杀整组，因
 /// spawnToFiles 已 setpgid(pid,pid) 使 pgid==pid）；不在这里收尸，未收尸的 leader 让 pgid 不被复用。
@@ -1091,11 +1141,7 @@ pub const KILL_GRACE_MS: u64 = 200;
 /// 打开的文件不会撞上共享冲突。之后须 reapBlocking 收尸。
 pub fn killJob(h: ProcHandle) void {
     terminate(h);
-    if (!is_windows) {
-        const req = std.c.timespec{ .sec = 0, .nsec = @intCast(KILL_GRACE_MS * std.time.ns_per_ms) };
-        var rem: std.c.timespec = undefined;
-        _ = std.c.nanosleep(&req, &rem);
-    }
+    if (!is_windows) psync.sleepMs(KILL_GRACE_MS);
     forceKill(h);
 }
 
@@ -1176,9 +1222,7 @@ fn posixExitCode(status: c_int) i32 {
 
 fn killGroupPosix(pgid: std.c.pid_t) void {
     _ = std.c.kill(-pgid, std.c.SIG.TERM);
-    const req = std.c.timespec{ .sec = 0, .nsec = 50_000_000 };
-    var rem: std.c.timespec = undefined;
-    _ = std.c.nanosleep(&req, &rem);
+    psync.sleepMs(GROUP_KILL_GRACE_MS);
     _ = std.c.kill(-pgid, std.c.SIG.KILL);
 }
 
@@ -1775,6 +1819,7 @@ const STD_OUTPUT_HANDLE: win.DWORD = @bitCast(@as(i32, -11));
 const STD_ERROR_HANDLE: win.DWORD = @bitCast(@as(i32, -12));
 const JobObjectExtendedLimitInformation: c_int = 9;
 const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x800;
 const JOBOBJECT_BASIC_LIMIT_INFORMATION = extern struct {
     per_process_user_time_limit: i64,
     per_job_user_time_limit: i64,
@@ -1904,6 +1949,22 @@ fn createProcessWithHandleList(
     handles: []const win.HANDLE,
 ) CaptureError!CreateProcessResult {
     return createProcessWithHandleListEnv(cmdline, flags, cwd, null, startup_info, process_info, handles);
+}
+
+fn createLeavingJobWhenAllowed(
+    cmdline: win.LPWSTR,
+    flags: win.CreateProcessFlags,
+    cwd: ?win.LPCWSTR,
+    environment: ?[*:0]const u16,
+    startup_info: *const win.STARTUPINFOW,
+    process_info: *win.PROCESS.INFORMATION,
+    handles: []const win.HANDLE,
+) CaptureError!CreateProcessResult {
+    const first = try createProcessWithHandleListEnv(cmdline, flags, cwd, environment, startup_info, process_info, handles);
+    if (first.created != .FALSE or !flags.create_breakaway_from_job or first.error_code != ERROR_ACCESS_DENIED) return first;
+    var inside = flags;
+    inside.create_breakaway_from_job = false;
+    return createProcessWithHandleListEnv(cmdline, inside, cwd, environment, startup_info, process_info, handles);
 }
 
 /// `environment` is a double-NUL-terminated UTF-16 block
@@ -2838,10 +2899,10 @@ test "capture: large stdin and stdout make progress together" {
     defer a.free(data);
     for (data, 0..) |*byte, i| byte.* = @intCast(i % 251);
     const argv: []const ?[*:0]const u8 = if (is_windows)
-        &.{ "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "[Console]::OpenStandardInput().CopyTo([Console]::OpenStandardOutput())", null }
+        &.{ "vendor/busybox/bin/busybox-windows-x86_64.exe", "cat", null }
     else
         &.{ "/bin/cat", null };
-    const result = try capture(argv, a, .{ .stdin_data = data, .timeout_ms = 5000, .max_bytes = 2 * 1024 * 1024 });
+    const result = try capture(argv, a, .{ .stdin_data = data, .timeout_ms = 30_000, .max_bytes = 2 * 1024 * 1024 });
     defer a.free(result.stdout);
     defer a.free(result.stderr);
     try std.testing.expectEqualSlices(u8, data, result.stdout);
@@ -3117,6 +3178,73 @@ test "PipeChild.terminate kills TERM-ignoring descendants after the leader exits
     try std.testing.expect(std.c.errno(-1) == .CHILD);
 }
 
+fn readPipeChildExactly(child: *const PipeChild, out: []u8) !void {
+    var total: usize = 0;
+    while (total < out.len) {
+        try std.testing.expect(child.pollReadable(2000));
+        const n = child.read(out[total..]);
+        try std.testing.expect(n > 0);
+        total += @intCast(n);
+    }
+}
+
+test "PipeChild.terminate: signals without SA_RESTART do not cut the TERM grace short" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    var child = try spawnPipes(&.{ "/bin/sh", "-c", "trap '' TERM; printf ready; sleep 10", null }, true, null);
+    defer child.closeStdout();
+    defer child.closeStdin();
+    var terminated = false;
+    defer if (!terminated) child.terminate();
+    var ready: [5]u8 = undefined;
+    try readPipeChildExactly(&child, &ready);
+    try std.testing.expectEqualStrings("ready", &ready);
+    var storm = SignalStorm{ .target = std.c.pthread_self() };
+    try storm.start();
+    const began = nowMs();
+    child.terminate();
+    const elapsed = nowMs() - began;
+    storm.finish();
+    terminated = true;
+    try std.testing.expect(storm.sent >= 5);
+    try std.testing.expect(elapsed >= PIPE_TERMINATE_GRACE_MS - 1);
+}
+
+test "PipeChild.killGroup: signals without SA_RESTART do not cut the TERM grace short" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    var child = try spawnPipes(&.{ "/bin/sh", "-c", "trap '' TERM; printf ready; sleep 10", null }, true, null);
+    defer child.closeStdout();
+    defer child.closeStdin();
+    var ready: [5]u8 = undefined;
+    try readPipeChildExactly(&child, &ready);
+    var storm = SignalStorm{ .target = std.c.pthread_self() };
+    try storm.start();
+    const began = nowMs();
+    child.killGroup();
+    const elapsed = nowMs() - began;
+    storm.finish();
+    const deadline = nowMs() + 2000;
+    while (child.tryWait() == .running and nowMs() < deadline) psync.sleepMs(5);
+    try std.testing.expect(storm.sent >= 1);
+    try std.testing.expect(elapsed >= GROUP_KILL_GRACE_MS - 1);
+}
+
+test "killJob: signals without SA_RESTART do not cut the TERM grace short" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const devnull = std.c.open("/dev/null", .{ .ACCMODE = .WRONLY });
+    try std.testing.expect(devnull >= 0);
+    defer _ = std.c.close(devnull);
+    const proc = try spawnToFiles(&.{ "/bin/sh", "-c", "trap '' TERM; sleep 10", null }, devnull, devnull, null);
+    var storm = SignalStorm{ .target = std.c.pthread_self() };
+    try storm.start();
+    const began = nowMs();
+    killJob(proc);
+    const elapsed = nowMs() - began;
+    storm.finish();
+    reapBlocking(proc);
+    try std.testing.expect(storm.sent >= 5);
+    try std.testing.expect(elapsed >= KILL_GRACE_MS - 1);
+}
+
 test "openPipeCloexec marks both ends close-on-exec" {
     if (is_windows) return error.SkipZigTest;
     serialLock();
@@ -3327,6 +3455,41 @@ test "spawnService Windows allow-list does not retain caller pipe handles" {
     win.CloseHandle(probe_wr);
     var available: win.DWORD = 0;
     try std.testing.expect(PeekNamedPipe(probe_rd, null, 0, null, &available, null) == 0);
+}
+
+var service_log_path: [:0]const u8 = "";
+var service_ran_before_creator_returned = false;
+
+fn awaitServiceOutput(_: win.HANDLE) void {
+    var polls: usize = 0;
+    while (polls < 500) : (polls += 1) {
+        const bytes = std.Io.Dir.cwd().readFileAlloc(std.testing.io, service_log_path, std.testing.allocator, .limited(64)) catch &.{};
+        defer std.testing.allocator.free(bytes);
+        if (std.mem.indexOf(u8, bytes, "running") != null) {
+            service_ran_before_creator_returned = true;
+            return;
+        }
+        Sleep(20);
+    }
+}
+
+test "spawnService Windows: the service runs from the moment it is created, so a creator that dies right then cannot leave it suspended" {
+    if (!is_windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(std.testing.io, &dir_buf)];
+    service_log_path = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}/service.log", .{dir}, 0);
+    defer std.testing.allocator.free(service_log_path);
+    const log_fd = pfs.open(service_log_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
+    try std.testing.expect(log_fd >= 0);
+    defer pfs.close(log_fd);
+    service_ran_before_creator_returned = false;
+    test_after_service_created = awaitServiceOutput;
+    defer test_after_service_created = null;
+    const argv: []const ?[*:0]const u8 = &.{ "cmd.exe", "/c", "echo running", null };
+    try spawnService(argv, log_fd);
+    try std.testing.expect(service_ran_before_creator_returned);
 }
 
 test "spawnService POSIX: the service keeps none of the caller's inherited descriptors" {

@@ -172,6 +172,7 @@ metacodes                                  # 交互式 TUI
 metacodes -p "explain src/main.zig" --json # headless，输出一条 NDJSON 结果
 metacodes --web                            # 浏览器 UI，127.0.0.1:7777
 metacodes doctor                           # 查看每个运行时组件从哪里解析
+metacodes uninstall                        # 卸载当前安装，保留外部状态目录
 ```
 
 从源码构建需要 Zig 0.16：
@@ -184,7 +185,7 @@ zig build example                          # 在 Zig 程序里嵌入运行时
 
 没有浏览器的机器(服务器、SSH)改用设备码登录：`metacodes login --provider metask --no-browser`，它给出一个链接和一个短码，在任何设备上确认后，再选模型和推理强度（界面里是 `/login metask`）。两种登录都存成 Metask 会话，直接敲 `metacodes` 就会用它。
 
-不登录、改用自己的 provider key：写进本安装的 `~/.local/opt/metacodes/state/.env`，重新启动即可，见 [doc/LOCAL_CONFIG.md](doc/LOCAL_CONFIG.md)。什么都没配时 `metacodes` 也能打开，并告诉你这两条路；`/logout` 从 Metask 账号切回这把 key。
+不登录、改用自己的 provider key：写进本安装的 `.env`（标准发行安装是 `~/.metacodes/.env`，`metacodes doctor` 会打印路径），重新启动即可，见 [doc/LOCAL_CONFIG.md](doc/LOCAL_CONFIG.md)。什么都没配时 `metacodes` 也能打开，并告诉你这两条路；`/logout` 从 Metask 账号切回这把 key。
 
 隔离安装、provider 配置、Metask OAuth、Lean 内核和 Windows 等细节见 [doc/GETTING_STARTED.md](doc/GETTING_STARTED.md)。
 

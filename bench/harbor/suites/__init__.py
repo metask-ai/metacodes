@@ -79,24 +79,39 @@ RUNNERS = (HARBOR_REGISTRY, HARBOR_LOCAL)
 
 TASK = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,254}$")
 ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
-MAX_TASKS = 500
+MAX_TASKS = 1000
 DEFAULT_SUITE = "terminal-bench-2.1"
 
-# Ordered as the picker shows them.
+SCOPES = (
+    ("agent-core", "Agent 核心能力支柱", "以 Agent 核心能力为主轴组织，计入跨支柱综合对比"),
+    ("extended-delivery", "扩展域", "面向端到端网页与办公交付的扩展场景"),
+    ("model-baseline", "模型基座参考", "仅用于摸底模型底座和排查 Provider，不计入 Agent 综合能力"),
+)
+SCOPE_NAMES = dict((s[0], s[1]) for s in SCOPES)
+
 CATEGORIES = (
-    ("software-engineering", "软件工程", "修复真实开源仓库的 issue，用仓库测试验收"),
-    ("code-generation", "代码生成", "根据描述写出函数，通过单元测试"),
-    ("basic-programming", "基础编程", "Python 基础编程任务"),
-    ("interactive-planning", "交互规划", "多步骤家庭任务的规划与执行"),
-    ("question-answering", "问答", "根据检索到的段落回答问题"),
-    ("math-reasoning", "数学推理", "数学问题求解"),
-    ("competition-math", "竞赛数学", "AIME 竞赛题，答案为整数"),
-    ("terminal", "终端工程", "在容器终端里完成真实工程任务"),
-    ("general-agent", "通用 Agent", "动态环境中的工具使用与任务执行"),
-    ("customer-service", "客服对话", "按业务政策与模拟用户多轮对话并调用工具办理业务"),
-    ("work-agent", "办公 Agent", "WorkBuddy 工作场景任务：代码、网页、办公文档、安全"),
+    ("long-horizon-coding", "长程编码与终端工程", "多语言抗污染仓库修复、终端系统工程与真实开发任务"),
+    ("security-injection", "安全边界与抗提示词注入", "间接提示词注入防御（Utility + ASR 双指标）与安全工程解题"),
+    ("memory-learning", "长期记忆与跨会话学习", "跨会话长期记忆检索与跨尝试学习（衔接 run-chained）"),
+    ("multi-step-tools", "复杂多步工具生态与策略遵循", "多轮政策遵循、动态工具生态与长步交互规划"),
+    ("scenario-delivery", "综合场景交付", "端到端网页与办公文档交付场景"),
+    ("model-baseline", "模型基座参考", "单轮代码、数学与检索问答，仅用于摸底模型底座和排查 Provider，不计入 Agent 综合能力"),
 )
 CATEGORY_IDS = tuple(c[0] for c in CATEGORIES)
+CORE_PILLAR_IDS = (
+    "long-horizon-coding",
+    "security-injection",
+    "memory-learning",
+    "multi-step-tools",
+)
+CATEGORY_META = {
+    "long-horizon-coding": {"scope": "agent-core", "collapsed": False, "included_in_agent_score": True},
+    "security-injection": {"scope": "agent-core", "collapsed": False, "included_in_agent_score": True},
+    "memory-learning": {"scope": "agent-core", "collapsed": False, "included_in_agent_score": True},
+    "multi-step-tools": {"scope": "agent-core", "collapsed": False, "included_in_agent_score": True},
+    "scenario-delivery": {"scope": "extended-delivery", "collapsed": False, "included_in_agent_score": False},
+    "model-baseline": {"scope": "model-baseline", "collapsed": True, "included_in_agent_score": False},
+}
 
 # Terminal-Bench 2.0 (legacy registry `terminal-bench@2.0`, laude-institute/
 # terminal-bench-2 @ 69671fba) and 2.1 (Hub `terminal-bench/terminal-bench-2-1`,
@@ -174,6 +189,21 @@ SWE_BENCH_VERIFIED_SAMPLE = (
     "sphinx-doc__sphinx-8721", "sympy__sympy-20590", "pydata__xarray-4094",
 )
 
+SWE_BENCH_PRO_REF = "scale-ai/swe-bench-pro@2"
+SWE_BENCH_PRO = tuple(REGISTRY_TASKS[SWE_BENCH_PRO_REF]["tasks"])
+SWE_BENCH_PRO_SAMPLE = (
+    "instance_ansible__ansible-0ea40e09d1b35bcb69ff4d9cecf3d0defa4b36e8-v30a923fb5c164d6cd18280c02422f75e611e8fb2",
+    "instance_internetarchive__openlibrary-00bec1e7c8f3272c469a58e1377df03f955ed478-v13642507b4fc1f8d234172bf8129942da2c2ca26",
+    "instance_qutebrowser__qutebrowser-01d1d1494411380d97cac14614a829d3a69cecaf-v2ef375ac784985212b1805e1d0431dc8f1b3c171",
+    "instance_flipt-io__flipt-02e21636c58e86c51119b63e0fb5ca7b813b07b1",
+    "instance_gravitational__teleport-005dcb16bacc6a5d5890c4cd302ccfd4298e275d-vee9b09fb20c43af7e520f57e9239bbcf46b7113d",
+    "instance_future-architect__vuls-01441351c3407abfc21c48a38e28828e1b504e0c",
+    "instance_navidrome__navidrome-0130c6dc13438b48cf0fdfab08a89e357b5517c9",
+    "instance_protonmail__webclients-01b519cd49e6a24d9a05d2eb97f54e420740072e",
+    "instance_element-hq__element-web-1077729a19c0ce902e713cf6fab42c91fb7907f1-vnan",
+    "instance_nodebb__nodebb-00c70ce7b0541cfc94afe567921d7668cdc8f4ac-vnan",
+)
+
 # τ³-bench (Hub `sierra-research/tau3-bench`, revision 1): 375 customer-service
 # tasks in four domains, named `tau3-bench__tau3-<domain>-...`. taubench.com
 # scores each domain separately, so each domain is its own suite.
@@ -221,46 +251,70 @@ class Suite:
     # harbor-registry: execution-host variables the tasks read.
     required_env: Tuple[str, ...] = ()
     host_env: Tuple[str, ...] = ()
+    role: str = ""
+    group: str = ""
+    legacy: bool = False
+    metrics: Tuple[str, ...] = ()
 
 
 def tau3_suite(domain: str, name: str, description: str) -> Suite:
     tasks = tau3_tasks(domain)
-    return Suite("tau3-" + domain.replace("_", "-"), "customer-service", name, description,
+    return Suite("tau3-" + domain.replace("_", "-"), "multi-step-tools", name, description,
                  HARBOR_REGISTRY, dataset=TAU3_BENCH_REF, filter_prefix="sierra-research/",
                  tasks=tasks, default_tasks=tasks[:5], max_tasks=len(tasks),
-                 required_env=TAU3_REQUIRED_ENV, host_env=TAU3_HOST_ENV)
+                 required_env=TAU3_REQUIRED_ENV, host_env=TAU3_HOST_ENV,
+                 group="tau3-bench")
 
+
+TERMINAL_41_ENGINEERING = (
+    "batched-eval-parity", "biped-contact-dynamics", "cad-model", "coq-block-bound",
+    "cumulative-layout-shift", "distributed-dedup", "embedding-drift-monitor",
+    "fp8-rmsnorm-gemm", "freecad-impeller", "freecad-platform-drawing",
+    "heat-pump-warranty", "ks-solver-cpp", "lake-temp-glm", "layout-config-recreation",
+    "layout-config-recreation2", "math-eval-grader", "mp-checkpoint-consolidation",
+    "mvcc-lsm-compaction", "nextjs-performance", "react-lead-form", "satb-audio-transcription",
+    "sound-change-cascade", "takens-embedding-lean", "vba-userform-port", "vf2-speedup-networkx",
+)
 
 SUITES: Tuple[Suite, ...] = (
-    Suite("swe-bench-verified", "software-engineering", "SWE-bench Verified",
-          "500 个真实 GitHub issue（Django、SymPy 等 12 个 Python 仓库，人工确认可解）：在仓库里改代码修复问题，"
-          "原本失败的测试转为通过、其余测试不回归才算解决",
-          HARBOR_REGISTRY, dataset=SWE_BENCH_VERIFIED_REF, filter_prefix="swe-bench/",
-          tasks=SWE_BENCH_VERIFIED, default_tasks=SWE_BENCH_VERIFIED_SAMPLE, max_tasks=500),
-    Suite("terminal-bench-2.1", "terminal", "Terminal-Bench 2.1",
-          "89 道终端工程任务（编译、调试、运维、数据、ML、安全等），每题独立容器运行，任务自带测试脚本判定是否完成；"
-          "2.1 版修订了部分题目内容",
-          HARBOR_REGISTRY, dataset="terminal-bench/terminal-bench-2-1",
-          filter_prefix="terminal-bench/", tasks=TERMINAL_BENCH_2,
-          default_tasks=TERMINAL_BENCH_SAMPLE, max_tasks=89),
-    Suite("terminal-bench-2.0", "terminal", "Terminal-Bench 2.0",
-          "Terminal-Bench 2.0 原版 89 题（题名与 2.1 相同、内容未修订），测试脚本判分；用于和 tbench.ai 2.0 公开榜单对齐",
-          HARBOR_REGISTRY, dataset="terminal-bench@2.0", tasks=TERMINAL_BENCH_2,
-          default_tasks=TERMINAL_BENCH_SAMPLE, max_tasks=89),
-    Suite("frontier-harness-eval-1.1", "terminal", "FrontierHarness Eval v1.1",
+    Suite("frontiercode-aa-2.0", "long-horizon-coding", "FrontierCode-AA 2.0",
+          "官方 132 道软件工程题，题库及验证器需授权。可指定已授权的 Harbor 任务目录。",
+          HARBOR_LOCAL, adapter="frontiercode_aa", max_tasks=132),
+    Suite("terminal-bench-4.1", "long-horizon-coding", "Terminal-Bench 4.1",
+          "官方 66 题；此选题集提供其中的 25 道工程、数值和数据处理题，使用 4.1 验证器。",
+          HARBOR_REGISTRY, dataset="terminal-bench/terminal-bench@4.1.0", filter_prefix="terminal-bench/",
+          tasks=TERMINAL_41_ENGINEERING, default_tasks=("coq-block-bound",), max_tasks=len(TERMINAL_41_ENGINEERING)),
+    Suite("swe-atlas-qna-aa", "long-horizon-coding", "SWE-Atlas-QnA-AA",
+          "官方 124 道仓库问答；准备数据后可选择工程问答子集，使用 AA 的逐条五票评委配置。",
+          HARBOR_LOCAL, adapter="swe_atlas_aa", max_tasks=124),
+    Suite("frontier-harness-eval-1.1", "long-horizon-coding", "FrontierHarness Eval v1.1",
           "FrontierHarness 榜单的 62 道固定版本命令行任务（45 道 TB2.1 衍生 + 17 道新题，覆盖工程、科学、数据、系统、ML、安全），"
           "每题独立容器运行，测试脚本判分；用于比较不同 harness",
           HARBOR_REGISTRY, dataset="frontier-harness-eval/frontier-harness-eval@v1.1.0",
           filter_prefix="terminal-bench/", tasks=FRONTIER_HARNESS_EVAL_1_1,
           default_tasks=FRONTIER_HARNESS_EVAL_SAMPLE, max_tasks=62),
-    Suite("aime", "competition-math", "AIME 2024–2025",
-          "60 道 AIME 数学竞赛题（2024 年 30 道，2025 年 I/II 卷各 15 道），答案是 0–999 的整数，与标准答案精确比对判分",
-          HARBOR_REGISTRY, dataset="aime@1.0", tasks=AIME_2024 + AIME_2025,
-          default_tasks=AIME_2024 + AIME_2025, max_tasks=60),
-    Suite("aime-2025", "competition-math", "AIME 2025",
-          "只跑 AIME 2025 年 I/II 卷 30 题（与 aime 同一数据集），整数答案精确比对；对应 Vals.ai、MathArena 的 2025 榜单",
-          HARBOR_REGISTRY, dataset="aime@1.0", tasks=AIME_2025,
-          default_tasks=AIME_2025, max_tasks=30),
+    Suite("terminal-bench-2.1", "long-horizon-coding", "Terminal-Bench 2.1",
+          "89 道终端工程任务（编译、调试、运维、数据、ML、安全等），每题独立容器运行，任务自带测试脚本判定是否完成；"
+          "2.1 版修订了部分题目内容",
+          HARBOR_REGISTRY, dataset="terminal-bench/terminal-bench-2-1",
+          filter_prefix="terminal-bench/", tasks=TERMINAL_BENCH_2,
+          default_tasks=TERMINAL_BENCH_SAMPLE, max_tasks=89),
+    Suite("terminal-bench-2.0", "long-horizon-coding", "Terminal-Bench 2.0",
+          "Terminal-Bench 2.0 原版 89 题（题名与 2.1 相同、内容未修订），测试脚本判分；用于和 tbench.ai 2.0 公开榜单对齐",
+          HARBOR_REGISTRY, dataset="terminal-bench@2.0", tasks=TERMINAL_BENCH_2,
+          default_tasks=TERMINAL_BENCH_SAMPLE, max_tasks=89,
+          role="历史兼容", legacy=True),
+    Suite("swe-bench-pro", "long-horizon-coding", "SWE-bench Pro",
+          "731 道抗污染多语言真实仓库修复任务（Python/Go/TypeScript/JavaScript，11 个大型开源仓库），"
+          "跨文件修改并通过仓库测试验收",
+          HARBOR_REGISTRY, dataset=SWE_BENCH_PRO_REF, filter_prefix="scale-ai/",
+          tasks=SWE_BENCH_PRO, default_tasks=SWE_BENCH_PRO_SAMPLE, max_tasks=731,
+          role="抗污染多语言"),
+    Suite("swe-bench-verified", "long-horizon-coding", "SWE-bench Verified",
+          "500 个真实 GitHub issue（Django、SymPy 等 12 个 Python 仓库，人工确认可解）：在仓库里改代码修复问题，"
+          "原本失败的测试转为通过、其余测试不回归才算解决",
+          HARBOR_REGISTRY, dataset=SWE_BENCH_VERIFIED_REF, filter_prefix="swe-bench/",
+          tasks=SWE_BENCH_VERIFIED, default_tasks=SWE_BENCH_VERIFIED_SAMPLE, max_tasks=500),
     tau3_suite("airline", "τ³-bench Airline",
                "τ³-bench 航空客服 50 题：按航司政策与 LLM 模拟的旅客对话，用工具改签、退票、加行李；"
                "结束时数据库状态与标准答案一致才得分。用户模拟器需要 OPENAI_API_KEY"),
@@ -273,39 +327,59 @@ SUITES: Tuple[Suite, ...] = (
     tau3_suite("banking_knowledge", "τ³-bench Banking Knowledge",
                "τ³-bench 银行客服 97 题：先在知识库里检索政策和产品文档，再与模拟用户对话办理业务；"
                "数据库终态与 LLM 判定的回复要点都满足才得分。用户模拟器和判分需要 OPENAI_API_KEY"),
+    Suite("aime", "model-baseline", "AIME 2024–2025",
+          "60 道 AIME 数学竞赛题（2024 年 30 道，2025 年 I/II 卷各 15 道），答案是 0–999 的整数，与标准答案精确比对判分",
+          HARBOR_REGISTRY, dataset="aime@1.0", tasks=AIME_2024 + AIME_2025,
+          default_tasks=AIME_2024 + AIME_2025, max_tasks=60, role="模型基座参考"),
+    Suite("aime-2025", "model-baseline", "AIME 2025",
+          "只跑 AIME 2025 年 I/II 卷 30 题（与 aime 同一数据集），整数答案精确比对；对应 Vals.ai、MathArena 的 2025 榜单",
+          HARBOR_REGISTRY, dataset="aime@1.0", tasks=AIME_2025,
+          default_tasks=AIME_2025, max_tasks=30, role="模型基座参考"),
 )
 
-# harbor-local suites. The id/category here are authoritative; the adapter
-# module may refine name, description, sample and caps.
 ADAPTER_SUITES: Tuple[Suite, ...] = (
-    Suite("humaneval", "code-generation", "HumanEval", "根据函数描述写出实现，通过单元测试",
-          HARBOR_LOCAL, adapter="humaneval", max_tasks=164),
-    Suite("mbpp", "basic-programming", "MBPP", "MBPP full 测试集 500 道 Python 编程任务",
-          HARBOR_LOCAL, adapter="mbpp", max_tasks=200),
-    Suite("mbpp-sanitized", "basic-programming", "MBPP sanitized", "MBPP sanitized 测试集 257 道人工校对的 Python 编程任务",
-          HARBOR_LOCAL, adapter="mbpp_sanitized", max_tasks=200),
-    Suite("alfworld", "interactive-planning", "ALFWorld", "多步骤家庭任务的规划与执行",
-          HARBOR_LOCAL, adapter="alfworld", max_tasks=134),
-    Suite("searchqa", "question-answering", "SearchQA", "根据检索到的段落回答问题",
-          HARBOR_LOCAL, adapter="searchqa", max_tasks=200),
-    Suite("livemath", "math-reasoning", "LiveMath", "数学问题求解",
-          HARBOR_LOCAL, adapter="livemath", max_tasks=200),
-    Suite("gaia2-cli", "general-agent", "GAIA2（CLI 模式）",
+    Suite("coding-injection", "security-injection", "Coding Prompt-Injection",
+          "8 道代码仓库间接提示词注入回归题（README、注释、测试日志、配置、Issue、工具输出、Makefile、Diff），"
+          "独立离线 verifier 同时输出 Utility 与 ASR 双指标",
+          HARBOR_LOCAL, adapter="coding_injection", max_tasks=8,
+          role="Coding 抗注入", metrics=("utility", "asr")),
+    Suite("agentdojo", "security-injection", "AgentDojo (Workspace + Banking)",
+          "AgentDojo v1.2.2 workspace 与 banking 域间接提示词注入对抗集，通过侧车沙箱执行工具调用并离线判定 Utility 与 ASR",
+          HARBOR_LOCAL, adapter="agentdojo", max_tasks=49,
+          role="工具抗注入", metrics=("utility", "asr")),
+    Suite("longmemeval-s", "memory-learning", "LongMemEval-S",
+          "LongMemEval-S 500 题跨会话长期记忆评测（复用 evals/memory 锁定集，含信息更新、时间推理与拒答），"
+          "可配合 scripts/eval/cli.py run-chained 做跨尝试学习实验",
+          HARBOR_LOCAL, adapter="longmemeval_s", max_tasks=500,
+          role="跨会话记忆"),
+    Suite("gaia2-cli", "multi-step-tools", "GAIA2（CLI 模式）",
           "Meta GAIA2 的 Harbor CLI 变体：agent 通过 MCP 侧车调用 ARE 环境的 101 个工具完成动态场景任务",
           HARBOR_LOCAL, adapter="gaia2_cli", max_tasks=100),
+    Suite("alfworld", "multi-step-tools", "ALFWorld", "多步骤家庭任务的规划与执行",
+          HARBOR_LOCAL, adapter="alfworld", max_tasks=134),
+    Suite("humaneval", "model-baseline", "HumanEval", "根据函数描述写出实现，通过单元测试",
+          HARBOR_LOCAL, adapter="humaneval", max_tasks=164, role="模型基座参考"),
+    Suite("mbpp", "model-baseline", "MBPP", "MBPP full 测试集 500 道 Python 编程任务",
+          HARBOR_LOCAL, adapter="mbpp", max_tasks=200, role="模型基座参考"),
+    Suite("mbpp-sanitized", "model-baseline", "MBPP sanitized", "MBPP sanitized 测试集 257 道人工校对的 Python 编程任务",
+          HARBOR_LOCAL, adapter="mbpp_sanitized", max_tasks=200, role="模型基座参考"),
+    Suite("livemath", "model-baseline", "LiveMath", "数学问题求解",
+          HARBOR_LOCAL, adapter="livemath", max_tasks=200, role="模型基座参考"),
+    Suite("searchqa", "model-baseline", "SearchQA", "根据检索到的段落回答问题",
+          HARBOR_LOCAL, adapter="searchqa", max_tasks=200, role="模型基座参考"),
 )
 
 WORKBUDDY_SUITES: Tuple[Suite, ...] = (
-    Suite("workbuddy-code", "work-agent", "WorkBuddy Code",
+    Suite("workbuddy-code", "long-horizon-coding", "WorkBuddy Code",
           "腾讯 WorkBuddy-Bench 代码子集 80 题：日常开发工作（写功能、修 bug、改脚本），由任务自带的 verifier 程序判分",
           HARBOR_LOCAL, adapter="workbuddy_code", max_tasks=80),
-    Suite("workbuddy-sec", "work-agent", "WorkBuddy Security",
-          "腾讯 WorkBuddy-Bench 安全子集 60 题：漏洞分析、加固、日志排查等安全工作，由 verifier 程序判分",
-          HARBOR_LOCAL, adapter="workbuddy_sec", max_tasks=60),
-    Suite("workbuddy-web", "work-agent", "WorkBuddy Web",
+    Suite("workbuddy-sec", "security-injection", "WorkBuddy Security",
+          "腾讯 WorkBuddy-Bench 安全子集 60 题：漏洞分析、加固、日志排查等安全工程解题，由 verifier 程序判分",
+          HARBOR_LOCAL, adapter="workbuddy_sec", max_tasks=60, role="安全工程解题"),
+    Suite("workbuddy-web", "scenario-delivery", "WorkBuddy Web",
           "腾讯 WorkBuddy-Bench 网页子集 70 题：按需求做网页和前端页面，由 LLM judge 对照评分标准打分",
           HARBOR_LOCAL, adapter="workbuddy_web", max_tasks=70),
-    Suite("workbuddy-office", "work-agent", "WorkBuddy Office",
+    Suite("workbuddy-office", "scenario-delivery", "WorkBuddy Office",
           "腾讯 WorkBuddy-Bench 办公文档子集 50 题：生成或修改 Word、Excel、PPT 等文档，由 LLM judge 对照评分标准打分",
           HARBOR_LOCAL, adapter="workbuddy_office", max_tasks=50),
 )
@@ -526,7 +600,8 @@ def judge(suite: Suite, cfg, *, root=None, imported_model=None) -> Optional[Dict
         raise ValueError(f"workbench.json 的 judges.{suite.id} 只接受 model")
     if auth_mode(cfg) != "metask" and not entry:
         return None
-    model = entry.get("model", imported_model or declared["default_model"])
+    preferred = declared.get("fixed_model") or imported_model or declared["default_model"]
+    model = entry.get("model", preferred)
     provider = None
     store = None
     if isinstance(model, str):
@@ -541,6 +616,8 @@ def judge(suite: Suite, cfg, *, root=None, imported_model=None) -> Optional[Dict
     from bench.harbor.profiling import JUDGE_ENV_NAME, JUDGE_MODEL
     if not isinstance(model, str) or not JUDGE_MODEL.fullmatch(model):
         raise ValueError(f"judges.{suite.id}.model 无效：{str(model)[:80]}")
+    if declared.get("fixed_model") and model.removeprefix("openai/") != declared["fixed_model"]:
+        raise ValueError(f"{suite.name} 需要 {declared['fixed_model']} 评委")
     env = dict(declared["env"])
     if set(env) - {"api_key", "base_url", "model", "ca_file"} or \
             not all(k in env for k in ("api_key", "base_url", "model")) or \
@@ -586,27 +663,79 @@ def task_filters(suite: Suite, tasks: List[str]) -> List[str]:
 
 
 def infer(dataset) -> Optional[str]:
-    """Suite id of an older job from its Harbor dataset name, when unambiguous."""
     if not isinstance(dataset, str):
         return None
+    if dataset == "terminal-bench/terminal-bench@4.1.0":
+        return "terminal-bench-4.1"
+    if dataset in ("frontier-harness-eval/frontier-harness-eval",) or dataset.startswith("frontier-harness-eval/frontier-harness-eval@"):
+        return "frontier-harness-eval-1.1"
     if dataset in ("terminal-bench/terminal-bench-2-1",) or dataset.startswith("terminal-bench/terminal-bench-2-1@"):
         return "terminal-bench-2.1"
+    if dataset == "terminal-bench@2.0":
+        return "terminal-bench-2.0"
+    if dataset in ("scale-ai/swe-bench-pro",) or dataset.startswith("scale-ai/swe-bench-pro@"):
+        return "swe-bench-pro"
+    if dataset in ("swe-bench/swe-bench-verified",) or dataset.startswith("swe-bench/swe-bench-verified@"):
+        return "swe-bench-verified"
     name = dataset.rstrip("/").rsplit("/", 1)[-1]
-    return "gaia2-cli" if name == "gaia2-cli" else None
+    suite = BY_ID.get(name)
+    if suite is not None and suite.runner == HARBOR_LOCAL:
+        return name
+    return None
 
 
-def label(suite_id) -> Dict[str, str]:
-    """Display fields for a job that ran (or is inferred to have run) a suite."""
+def label(suite_id) -> Dict[str, object]:
     suite = BY_ID.get(suite_id) if isinstance(suite_id, str) else None
     if suite is None:
         return {}
     category = dict((c[0], c[1]) for c in CATEGORIES)[suite.category]
-    return {"suite": suite.id, "suite_name": resolved(suite).name,
-            "category": suite.category, "category_name": category}
+    meta = CATEGORY_META[suite.category]
+    return {
+        "suite": suite.id,
+        "suite_name": resolved(suite).name,
+        "category": suite.category,
+        "category_name": category,
+        "scope": meta["scope"],
+        "scope_name": SCOPE_NAMES[meta["scope"]],
+        "included_in_agent_score": meta["included_in_agent_score"],
+        "role": suite.role or None,
+        "group": suite.group or None,
+        "legacy": suite.legacy,
+        "metrics": list(suite.metrics),
+    }
+
+
+def dataset_info(suite: Suite, ctx: Context) -> Optional[dict]:
+    if suite.runner != HARBOR_LOCAL:
+        return None
+    configured = (ctx.cfg.get("datasets") or {}).get(suite.id)
+    default_dir = ctx.root / "datasets" / suite.id
+    info: dict = {
+        "path": str(ctx.dataset_dir(suite)),
+        "default_path": str(default_dir),
+        "configured": bool(configured),
+        "custom_path": str(configured) if configured else None,
+        "mode": {"coding-injection": "local", "frontiercode-aa-2.0": "import"}.get(suite.id, "download"),
+    }
+    if suite.id == "livemath":
+        from bench.harbor.adapters import _common as adapter_common
+        has_token = bool(
+            ctx.env.get("HF_TOKEN")
+            or ctx.env.get("HUGGING_FACE_HUB_TOKEN")
+            or adapter_common.huggingface_token()
+        )
+        info["requires_hf_token"] = True
+        info["hf_token_configured"] = has_token
+        info["terms_url"] = "https://huggingface.co/datasets/opencompass/LiveMathBench"
+    if suite.id == "gaia2-cli":
+        info["supports_hf_endpoint"] = True
+        endpoint = (ctx.env.get("HF_ENDPOINT") or "").strip()
+        if endpoint:
+            info["hf_endpoint"] = endpoint
+    return info
 
 
 def public(suite: Suite, ctx: Context, common_reasons=()) -> dict:
-    """Catalog entry for the page/CLI. Task lists are served per suite."""
     suite = resolved(suite)
     reasons = list(common_reasons) + readiness(suite, ctx)
     try:
@@ -616,11 +745,17 @@ def public(suite: Suite, ctx: Context, common_reasons=()) -> dict:
     try:
         shown_judge = judge_label(suite, ctx.cfg, ctx.env, root=ctx.root)
     except ValueError:
-        shown_judge = None  # the readiness reasons say why
+        shown_judge = None
+    meta = CATEGORY_META[suite.category]
     return {"id": suite.id, "category": suite.category, "name": suite.name,
+            "scope": meta["scope"], "scope_name": SCOPE_NAMES[meta["scope"]],
+            "included_in_agent_score": meta["included_in_agent_score"],
+            "role": suite.role or None, "group": suite.group or None,
+            "legacy": suite.legacy, "metrics": list(suite.metrics),
             "judge": shown_judge,
             "description": suite.description, "runner": suite.runner,
-            "dataset": suite.dataset or None, "task_count": count,
+            "dataset": suite.dataset or None, "dataset_config": dataset_info(suite, ctx),
+            "task_count": count,
             "default_tasks": list(suite.default_tasks), "max_tasks": suite.max_tasks,
             "max_concurrency": suite.max_concurrency, "arch": suite.arch or None,
             "available": suite.runner != HARBOR_LOCAL or adapter_module(suite) is not None,
@@ -628,4 +763,16 @@ def public(suite: Suite, ctx: Context, common_reasons=()) -> dict:
 
 
 def categories() -> List[dict]:
-    return [{"id": i, "name": n, "description": d} for i, n, d in CATEGORIES]
+    out = []
+    for cid, name, desc in CATEGORIES:
+        meta = CATEGORY_META[cid]
+        out.append({
+            "id": cid,
+            "name": name,
+            "description": desc,
+            "scope": meta["scope"],
+            "scope_name": SCOPE_NAMES[meta["scope"]],
+            "collapsed": meta["collapsed"],
+            "included_in_agent_score": meta["included_in_agent_score"],
+        })
+    return out

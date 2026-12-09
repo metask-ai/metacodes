@@ -41,6 +41,7 @@ pub const child_permission = @import("child_permission.zig");
 const model_binding = @import("model_binding.zig");
 const sandbox_admission = @import("sandbox_admission.zig");
 pub const runtime_settings = @import("runtime_settings.zig");
+const host_path = @import("host_path.zig");
 pub const auth_login = @import("auth.zig");
 pub const provider_config = @import("provider.zig");
 pub const models_config = @import("models.zig");
@@ -52,6 +53,7 @@ pub const team_mail = @import("team_mail.zig");
 pub const kg_admin = @import("kg.zig");
 pub const run_controls = @import("run_controls.zig");
 pub const session_route = @import("session_route.zig");
+const metask_renewal = @import("metask_renewal.zig");
 pub const teamwork_admin = @import("teamwork_admin.zig");
 pub const teamwork_session = @import("teamwork_session.zig");
 
@@ -1065,6 +1067,14 @@ const AbiSession = struct {
     last_transcript_outcome: session_authority.TranscriptPersistOutcome = .none,
     teamwork: teamwork_session.State = .{},
     checkpoint_generation: u64 = 0,
+    incremental_checkpoint: ?struct {
+        digest: [32]u8,
+        messages: session_checkpoint.MessagePrefix,
+        shrink_epoch: u64,
+        boundary: usize,
+        inactive_bytes: u64,
+        limits: session_checkpoint.Limits,
+    } = null,
     policy_generation: u64 = 1,
     policy_fingerprint: session_permission.PolicyFingerprint = [_]u8{0} ** 32,
     catalog_generation: u64 = 0,
@@ -3132,7 +3142,7 @@ const AbiSession = struct {
         limits: session_checkpoint.Limits,
         sink: session_checkpoint.Sink,
     ) !session_checkpoint.ExportReport {
-        return self.exportCheckpointWithMode(limits, sink, .projected);
+        return self.exportCheckpointWithMode(limits, sink, .projected, null);
     }
 
     fn exportCheckpointWithMode(
@@ -3140,6 +3150,7 @@ const AbiSession = struct {
         limits: session_checkpoint.Limits,
         sink: session_checkpoint.Sink,
         conversation_mode: session_checkpoint.ConversationMode,
+        increment: ?IncrementRequest,
     ) !session_checkpoint.ExportReport {
         if (self.facade_poisoned.load(.acquire))
             return error.InvalidSessionState;
@@ -3208,6 +3219,40 @@ const AbiSession = struct {
             .goal = goal_section,
             .conversation_mode = conversation_mode,
         };
+        if (increment) |request| {
+            const conversation = snapshot.conversation;
+            if (conversation.compact_summary != null and conversation.activeMessages().len >= bounded_limits.max_messages)
+                return error.ResourceLimit;
+            const previous = if (self.incremental_checkpoint) |saved| use: {
+                const parent = request.parent orelse break :use null;
+                if (!std.mem.eql(u8, parent, &saved.digest) or
+                    saved.shrink_epoch != conversation.shrink_epoch or saved.boundary != conversation.compact_boundary or
+                    !std.meta.eql(saved.limits, bounded_limits)) break :use null;
+                break :use saved;
+            } else null;
+            const prefix: session_checkpoint.MessagePrefix = if (previous) |saved| saved.messages else .{};
+            const inactive_bytes = if (previous) |saved| saved.inactive_bytes else inactive: {
+                if (conversation.compact_boundary == 0) break :inactive 0;
+                var projected = snapshot;
+                projected.conversation_mode = .projected;
+                const active = try session_checkpoint.measureSnapshot(projected, bounded_limits);
+                const full = try session_checkpoint.measureSnapshot(snapshot, bounded_limits);
+                break :inactive full.message_bytes - active.message_bytes;
+            };
+            const result = try session_checkpoint.exportIncrement(snapshot, bounded_limits, sink, request.messages, prefix);
+            self.incremental_checkpoint = .{
+                .digest = result.report.digest,
+                .messages = result.messages,
+                .shrink_epoch = conversation.shrink_epoch,
+                .boundary = conversation.compact_boundary,
+                .inactive_bytes = inactive_bytes,
+                .limits = bounded_limits,
+            };
+            request.reused.* = prefix.bytes;
+            self.commitCheckpointGeneration(next_generation);
+            self.budget_state.commitVerifiedUsage(result.report.total_bytes - inactive_bytes);
+            return result.report;
+        }
         var canonical = snapshot;
         canonical.conversation_mode = .projected;
         const canonical_usage = if (conversation_mode == .full) try session_checkpoint.measureSnapshot(canonical, bounded_limits) else null;
@@ -5662,6 +5707,13 @@ fn failError(status: u32, err: anyerror, out_error: ?*wire.OwnedBytesV1) u32 {
     return fail(status, message, out_error);
 }
 
+fn hostPathFailure(err: host_path.Error, comptime field: []const u8, out_error: ?*wire.OwnedBytesV1) u32 {
+    return switch (err) {
+        error.OutOfMemory => fail(wire.STATUS_OUT_OF_MEMORY, "out of memory", out_error),
+        error.UnsupportedVerbatimPath => fail(wire.STATUS_INVALID_ARGUMENT, host_path.refusal(field), out_error),
+    };
+}
+
 fn statusText(status: u32) []const u8 {
     return switch (status) {
         wire.STATUS_INVALID_ARGUMENT => "invalid argument",
@@ -5842,8 +5894,11 @@ fn sessionTranscript(config: *const wire.SessionCreateConfigV1, out_error: ?*wir
         saved_id = hostSessionId(saved_text) orelse
             return .{ .refused = fail(wire.STATUS_INVALID_ARGUMENT, "saved_session_id is not a session id", out_error) };
     }
-    const root = core.state_root.resolve() catch
-        return .{ .refused = fail(wire.STATUS_INVALID_STATE, "persist_transcript needs a state root: pass RuntimeSettingsV1.state_dir or set METACODES_HOME", out_error) };
+    const root = core.state_root.resolve() catch |err| return .{ .refused = fail(
+        wire.STATUS_INVALID_STATE,
+        if (err == error.StateRootVerbatimUnsupported) auth_login.stateRootRefusal(err) else "persist_transcript needs a state root: pass RuntimeSettingsV1.state_dir or set METACODES_HOME",
+        out_error,
+    ) };
     return .{ .chosen = .{ .state_root = .{ .path = root.path }, .saved_id = saved_id } };
 }
 
@@ -6110,7 +6165,7 @@ fn parseAdditionalSkillSources(
             raw.skill_namespace.len,
             wire.MAX_SESSION_METADATA_BYTES_V1,
         );
-        const root = try text(raw.root);
+        const root = try host_path.plain(scratch, try text(raw.root));
         const source_instance_id = try text(raw.source_instance_id);
         const namespace = try text(raw.skill_namespace);
         if (root.len == 0 or !skill_catalog_handles.validSourceInstanceId(source_instance_id) or
@@ -6552,7 +6607,7 @@ fn parseProcessPluginSources(
             descriptor.root.len,
             wire.MAX_RUNTIME_METADATA_BYTES_V1,
         );
-        const root = try text(descriptor.root);
+        const root = try host_path.plain(scratch, try text(descriptor.root));
         if (root.len == 0 or root.len >= std.fs.max_path_bytes or
             !std.fs.path.isAbsolute(root))
             return error.InvalidArgument;
@@ -6629,7 +6684,10 @@ fn runtimeCreateImpl(
         a,
         plugins_ptr,
         &runtime_metadata,
-    ) catch |err| return failError(inputErrorStatus(err), err, out_error);
+    ) catch |err| return if (err == error.UnsupportedVerbatimPath)
+        fail(wire.STATUS_INVALID_ARGUMENT, host_path.refusal("ProcessPluginSourceV1.root"), out_error)
+    else
+        failError(inputErrorStatus(err), err, out_error);
     const host_stream_count_u64 = if (plugins_ptr) |plugins|
         plugins.host_stream_tool_count
     else
@@ -6873,23 +6931,30 @@ fn runtimeQuerySkillCatalog(
         addMetadata(&metadata, value.len, wire.MAX_SESSION_METADATA_BYTES_V1) catch |err|
             return failError(inputErrorStatus(err), err, out_error);
     }
-    const root = text(query.workspace_root) catch |err|
+    const raw_root = text(query.workspace_root) catch |err|
         return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
-    const home = text(query.workspace_home) catch |err|
+    const raw_home = text(query.workspace_home) catch |err|
         return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
     const epoch = text(query.workspace_epoch) catch |err|
         return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
-    if (root.len == 0)
+    if (raw_root.len == 0)
         return fail(wire.STATUS_INVALID_ARGUMENT, "workspace_root is required", out_error);
 
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
+    const root = host_path.plain(scratch.allocator(), raw_root) catch |err|
+        return hostPathFailure(err, "SkillCatalogQueryV1.workspace_root", out_error);
+    const home = host_path.plain(scratch.allocator(), raw_home) catch |err|
+        return hostPathFailure(err, "SkillCatalogQueryV1.workspace_home", out_error);
     const additional_sources = parseAdditionalSkillSources(
         scratch.allocator(),
         query.additional_sources,
         query.additional_source_count,
         &metadata,
-    ) catch |err| return failError(inputErrorStatus(err), err, out_error);
+    ) catch |err| return if (err == error.UnsupportedVerbatimPath)
+        fail(wire.STATUS_INVALID_ARGUMENT, host_path.refusal("SkillSourceV1.root"), out_error)
+    else
+        failError(inputErrorStatus(err), err, out_error);
 
     var workspace = skill_catalog_handles.CanonicalWorkspace.init(
         allocator,
@@ -7078,7 +7143,13 @@ fn mcpConnectConfigured(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var failure: auth_login.Failure = .{ .status = wire.STATUS_INTERNAL_ERROR, .message = "" };
-    const request = provider_config.parse(ConfiguredMcpRequest, arena, request_bytes, &failure) catch
+    var request = provider_config.parse(ConfiguredMcpRequest, arena, request_bytes, &failure) catch
+        return jsonFailed(failure, out, out_error);
+    request.workspace_root = host_path.fromJson(arena, &failure, "workspace_root", request.workspace_root) catch
+        return jsonFailed(failure, out, out_error);
+    request.cwd = host_path.optionalFromJson(arena, &failure, "cwd", request.cwd) catch
+        return jsonFailed(failure, out, out_error);
+    request.additional_directories = host_path.allFromJson(arena, &failure, "additional_directories", request.additional_directories) catch
         return jsonFailed(failure, out, out_error);
     if (!std.fs.path.isAbsolute(request.workspace_root) or (request.cwd != null and !std.fs.path.isAbsolute(request.cwd.?)))
         return fail(wire.STATUS_INVALID_ARGUMENT, "workspace_root and cwd must be absolute paths", out_error);
@@ -7258,7 +7329,7 @@ const SessionBuildConfig = struct {
     workspace_scope_id: [64]u8,
     repository_scope_id: ?[64]u8 = null,
     skill_binding: ?SkillBinding,
-    restored: ?*const session_checkpoint.Decoded = null,
+    restored: ?*session_checkpoint.Decoded = null,
     skill_summary: session_authority.AuthoritySummary = .{},
     permission_reconciliation: ?*session_permission.Reconciliation = null,
     mcp_selectors: []const mcp_session.Selector = &.{},
@@ -7623,6 +7694,7 @@ fn buildAbiSession(
         .api_key = config.api_key,
         .model = config.model,
         .base_url = config.base_url,
+        .token_renewal = metask_renewal.forRoute(config.base_url),
         .permission_mode = config.permission_mode,
         .permission_rules = config.permission_rules,
         .workspace = workspace,
@@ -7665,7 +7737,8 @@ fn buildAbiSession(
             .session_id = decoded.descriptor.session_id,
             .last_run_id = decoded.descriptor.last_run_id,
             .last_compact_id = decoded.descriptor.last_compact_id,
-            .conversation = @constCast(&decoded.conversation),
+            .conversation = &decoded.conversation,
+            .take_conversation = true,
             .goal = if (restored_goal) |*goal| goal else null,
         })
     else if (saved_id) |id|
@@ -8038,6 +8111,14 @@ fn restoreCheckpoint(
         .transcript = config.transcript,
         .initial_goal = config.initial_goal,
     });
+    if (decoded.saved) |saved| self.incremental_checkpoint = .{
+        .digest = saved.digest,
+        .messages = saved.messages,
+        .inactive_bytes = saved.inactive_bytes,
+        .limits = limits,
+        .shrink_epoch = self.core_session.conversation.shrink_epoch,
+        .boundary = self.core_session.conversation.compact_boundary,
+    };
     keep_binding = true;
     return .{
         .session = self,
@@ -8429,9 +8510,9 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
     const api_key = text(host.api_key) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
     const model = text(config.model) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
     const base_url = text(host.base_url) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
-    const root = text(host.workspace_root) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
-    const home = text(host.workspace_home) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
-    if (api_key.len == 0 or model.len == 0 or root.len == 0) return fail(wire.STATUS_INVALID_ARGUMENT, "api_key, model and workspace_root are required", out_error);
+    const raw_root = text(host.workspace_root) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
+    const raw_home = text(host.workspace_home) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
+    if (api_key.len == 0 or model.len == 0 or raw_root.len == 0) return fail(wire.STATUS_INVALID_ARGUMENT, "api_key, model and workspace_root are required", out_error);
     if (refuseInvalidCredential(api_key, out_error)) |status| return status;
     const transcript_persistence = switch (sessionTranscript(config, out_error)) {
         .refused => |status| return status,
@@ -8441,14 +8522,18 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
         .refused => |status| return status,
         .chosen => |chosen| chosen,
     };
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const root = host_path.plain(scratch.allocator(), raw_root) catch |err|
+        return hostPathFailure(err, "SessionHostConfigV1.workspace_root", out_error);
+    const home = host_path.plain(scratch.allocator(), raw_home) catch |err|
+        return hostPathFailure(err, "SessionHostConfigV1.workspace_home", out_error);
     var workspace = skill_catalog_handles.CanonicalWorkspace.init(
         allocator,
         root,
         home,
     ) catch |err| return failError(catalogLifecycleStatus(err), err, out_error);
     defer workspace.deinit();
-    var scratch = std.heap.ArenaAllocator.init(allocator);
-    defer scratch.deinit();
     const initial_catalog = if (host.skill_catalog) |catalog_handle|
         catalogFrom(catalog_handle)
     else
@@ -8645,21 +8730,25 @@ fn sessionRestoreWithState(
         return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
     const base_url = text(host.base_url) catch |err|
         return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
-    const root = text(host.workspace_root) catch |err|
+    const raw_root = text(host.workspace_root) catch |err|
         return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
-    const home = text(host.workspace_home) catch |err|
+    const raw_home = text(host.workspace_home) catch |err|
         return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
-    if (api_key.len == 0 or root.len == 0)
+    if (api_key.len == 0 or raw_root.len == 0)
         return fail(wire.STATUS_INVALID_ARGUMENT, "api_key and workspace_root are required", out_error);
     if (refuseInvalidCredential(api_key, out_error)) |status| return status;
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const root = host_path.plain(scratch.allocator(), raw_root) catch |err|
+        return hostPathFailure(err, "SessionHostConfigV1.workspace_root", out_error);
+    const home = host_path.plain(scratch.allocator(), raw_home) catch |err|
+        return hostPathFailure(err, "SessionHostConfigV1.workspace_home", out_error);
     var workspace = skill_catalog_handles.CanonicalWorkspace.init(
         allocator,
         root,
         home,
     ) catch |err| return failError(catalogLifecycleStatus(err), err, out_error);
     defer workspace.deinit();
-    var scratch = std.heap.ArenaAllocator.init(allocator);
-    defer scratch.deinit();
     const current_catalog = if (host.skill_catalog) |catalog_handle|
         catalogFrom(catalog_handle)
     else
@@ -8802,7 +8891,11 @@ fn sessionInitialize(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const w
         sessionCreateWithState(runtime_handle, create_config, callbacks, &session, out_error, goal)
     else blk: {
         const transcript: ?TranscriptPersistence = if (config.restore_transcript == 1) persistence: {
-            const root = core.state_root.resolve() catch return fail(wire.STATUS_INVALID_STATE, "transcript binding requires a state root", out_error);
+            const root = core.state_root.resolve() catch |err| return fail(
+                wire.STATUS_INVALID_STATE,
+                if (err == error.StateRootVerbatimUnsupported) auth_login.stateRootRefusal(err) else "transcript binding requires a state root",
+                out_error,
+            );
             break :persistence .{ .state_root = .{ .path = root.path } };
         } else null;
         break :blk sessionRestoreWithState(runtime_handle, config.restore_config, callbacks, &session, out_report, out_error, goal, transcript);
@@ -9987,14 +10080,32 @@ fn sessionExportCheckpoint(
     out_result: ?*wire.CheckpointExportResultV1,
     out_error: ?*wire.OwnedBytesV1,
 ) callconv(.c) u32 {
-    return sessionExportWithMode(handle, config_ptr, out_result, out_error, .projected);
+    return sessionExportWithMode(handle, config_ptr, out_result, out_error, .projected, null);
 }
 
 fn sessionExportState(handle: ?*wire.SessionHandle, config_ptr: ?*const wire.CheckpointExportConfigV1, out_result: ?*wire.CheckpointExportResultV1, out_error: ?*wire.OwnedBytesV1) callconv(.c) u32 {
-    return sessionExportWithMode(handle, config_ptr, out_result, out_error, .full);
+    return sessionExportWithMode(handle, config_ptr, out_result, out_error, .full, null);
 }
 
-fn sessionExportWithMode(handle: ?*wire.SessionHandle, config_ptr: ?*const wire.CheckpointExportConfigV1, out_result: ?*wire.CheckpointExportResultV1, out_error: ?*wire.OwnedBytesV1, mode: session_checkpoint.ConversationMode) u32 {
+const IncrementRequest = struct {
+    parent: ?*const [32]u8,
+    messages: session_checkpoint.Sink,
+    reused: *u64,
+};
+
+fn sessionExportIncrement(handle: ?*wire.SessionHandle, config: ?*const wire.CheckpointExportConfigV1, messages: ?*const wire.CheckpointSinkV1, parent: ?*const [32]u8, reused_bytes: ?*u64, result: ?*wire.CheckpointExportResultV1, diagnostic: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+    if (result) |out| out.* = std.mem.zeroes(wire.CheckpointExportResultV1);
+    emptyError(diagnostic);
+    const reused = reused_bytes orelse return fail(wire.STATUS_INVALID_ARGUMENT, "missing message offset", diagnostic);
+    reused.* = 0;
+    const descriptor = messages orelse return fail(wire.STATUS_INVALID_ARGUMENT, "missing message sink", diagnostic);
+    if (descriptor.struct_size != @sizeOf(wire.CheckpointSinkV1) or descriptor.reserved0 != 0 or !allZero(descriptor.reserved) or descriptor.write == null)
+        return fail(wire.STATUS_INVALID_ARGUMENT, "invalid message sink", diagnostic);
+    var sink = AbiCheckpointSink{ .descriptor = descriptor.* };
+    return sessionExportWithMode(handle, config, result, diagnostic, .full, .{ .parent = parent, .messages = sink.interface(), .reused = reused });
+}
+
+fn sessionExportWithMode(handle: ?*wire.SessionHandle, config_ptr: ?*const wire.CheckpointExportConfigV1, out_result: ?*wire.CheckpointExportResultV1, out_error: ?*wire.OwnedBytesV1, mode: session_checkpoint.ConversationMode, increment: ?IncrementRequest) u32 {
     if (out_result) |out| out.* = std.mem.zeroes(wire.CheckpointExportResultV1);
     emptyError(out_error);
     const self = sessionFrom(handle orelse
@@ -10016,7 +10127,7 @@ fn sessionExportWithMode(handle: ?*wire.SessionHandle, config_ptr: ?*const wire.
     const limits = parseCheckpointLimits(limits_raw) catch |err|
         return failError(inputErrorStatus(err), err, out_error);
     var sink = AbiCheckpointSink{ .descriptor = sink_raw.* };
-    const report = self.exportCheckpointWithMode(limits, sink.interface(), mode) catch |err|
+    const report = self.exportCheckpointWithMode(limits, sink.interface(), mode, increment) catch |err|
         return failError(switch (err) {
             error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
             error.InvalidBudget => wire.STATUS_INVALID_ARGUMENT,
@@ -10029,7 +10140,7 @@ fn sessionExportWithMode(handle: ?*wire.SessionHandle, config_ptr: ?*const wire.
     out.* = .{
         .struct_size = @sizeOf(wire.CheckpointExportResultV1),
         .reserved0 = 0,
-        .checkpoint_generation = self.checkpoint_generation,
+        .checkpoint_generation = report.generation,
         .total_bytes = report.total_bytes,
         .chunk_count = report.chunk_count,
         .digest = report.digest,
@@ -10103,6 +10214,7 @@ const session_control_api_v1 = wire.SessionControlApiV1{
     .append_input = sessionAppendInput,
     .initialize = sessionInitialize,
     .export_state = sessionExportState,
+    .export_increment = sessionExportIncrement,
     .rollback_for_retry = SessionJsonCall(sessionRollbackForRetry).run,
 };
 
@@ -10112,6 +10224,7 @@ const legacy_session_control_api_v1 = blk: {
     value.initialize = null;
     value.export_state = null;
     value.rollback_for_retry = null;
+    value.export_increment = null;
     break :blk value;
 };
 
@@ -10299,6 +10412,7 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
         .api_key = route.api_key,
         .model = route.model,
         .base_url = base_url,
+        .token_renewal = metask_renewal.forRoute(base_url),
     }, failure);
     self.core_session.metask_ledger = usesMetaskGateway(base_url);
     self.commitDurableReplacement(projected);
@@ -11079,7 +11193,7 @@ test "ABI discovery is versioned" {
     try std.testing.expect(api.session_control.?.rewind_to_user_message != null);
     try std.testing.expect(api.session_control.?.set_additional_directories != null);
     try std.testing.expect(api.session_control.?.rollback_for_retry == null);
-    try std.testing.expectEqual(@as(u32, 168), extended.session_control.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 176), extended.session_control.?.struct_size);
     try std.testing.expect(extended.session_control.?.rollback_for_retry != null);
     try std.testing.expect(api.skill != null);
     try std.testing.expect(api.mcp != null);

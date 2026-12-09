@@ -32,6 +32,7 @@ from pathlib import Path
 
 ALLOWED_ENTRIES = frozenset(("bin", "bin/metacodes", "bin/metacodes.exe", "bin/metacodes-fs-helper", "bin/metacodes-fs-helper.exe", "bin/metacodes-runner", "bin/metacodes-runner.exe", "vendor", "vendor/tinykg", "vendor/tinykg/tinykg", "vendor/tinykg/tinykg.exe", "vendor/tinykg/tinykg.provenance.json"))
 RIPGREP_ENTRIES = frozenset(("share", "share/licenses", "share/licenses/ripgrep-LICENSE-MIT", "bin/rg", "bin/rg.exe"))
+TUI_ENTRIES = frozenset(("share", "share/licenses", "share/licenses/metacodes-tui-NOTICES.md"))
 BUSYBOX_ENTRIES = frozenset(("share", "share/licenses", "share/licenses/busybox-LICENSE", "bin/busybox", "bin/busybox.exe"))
 # release:stage adds the unit's own licence, TinyKG's, the notices, the docs,
 # the TinyKG daemon, both Lean kernels with their sidecars and the licences of
@@ -102,6 +103,10 @@ def check(prefix: Path, ripgrep: bool = True, release: bool = False) -> list[str
     busybox = ships_busybox(prefix, actual)
     if busybox:
         expected.update(BUSYBOX_ENTRIES)
+    tui = {"bin/metacodes-tui", "bin/metacodes-tui.exe"} & actual
+    if tui:
+        expected.update(TUI_ENTRIES)
+        expected.update(tui)
     if release:
         expected.update(RELEASE_ENTRIES)
         changelogs = sorted(p for p in actual if p.startswith(RELEASE_CHANGELOG_PREFIX) and p.endswith(".md"))

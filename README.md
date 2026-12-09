@@ -264,6 +264,7 @@ metacodes -p "explain src/main.zig" --json # headless, one NDJSON result
 metacodes --web                            # browser UI on 127.0.0.1:7777
 metacodes doctor                           # where every runtime asset resolves from
 metacodes update                           # move this install to the latest release
+metacodes uninstall                        # remove this install; keep an outside state root
 ```
 
 To build from source you need Zig 0.16:
@@ -284,7 +285,8 @@ that page's address back into metacodes to finish it here. Either sign-in is
 kept as the Metask session, and a plain `metacodes` uses it.
 
 To use your own provider key instead of signing in, put it in the install's
-`~/.local/opt/metacodes/state/.env` and start again:
+`.env` (`~/.metacodes/.env` for a standard release install; `metacodes
+doctor` prints the path) and start again:
 [doc/LOCAL_CONFIG.md](doc/LOCAL_CONFIG.md). `metacodes` opens even with
 nothing set up, and says how to do either; `/logout` switches back from the
 Metask account to that key.
@@ -343,8 +345,8 @@ models. This repository is that engine, released under the MIT license.
 
 We want contributors, and the most useful work right now is:
 
-- **Bindings.** A Go binding, the Windows port of the Node addon, publishing
-  the Python and Node packages, and a 30-line "hello agent" in C.
+- **Bindings.** A Go binding, publishing the Python package, and a 30-line
+  "hello agent" in C.
 - **Quality.** Closing the WorkBuddy Security gap, and offline regression
   fixtures for real failures.
 - **Memory research.** A Markdown-memory or vector-RAG comparison arm against

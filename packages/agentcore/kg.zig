@@ -2,6 +2,7 @@ const std = @import("std");
 const wire = @import("metask_agentcore_types");
 const auth = @import("auth.zig");
 const provider = @import("provider.zig");
+const host_path = @import("host_path.zig");
 const kg_client = @import("metacodes-coding").kg.client;
 const kg_startup = @import("metacodes-coding").kg.startup;
 const kg_inject = @import("metacodes-coding").kg.inject;
@@ -41,7 +42,8 @@ pub fn status(request_json: []const u8, failure: *Failure) Error![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const request = try provider.parse(StatusRequest, arena, request_json, failure);
+    var request = try provider.parse(StatusRequest, arena, request_json, failure);
+    request.cwd = try host_path.fromJson(arena, failure, "cwd", request.cwd);
     var project = try open(arena, request.cwd, failure);
     defer project.deinit();
     _ = project.opened.client.retryReadyNow();
@@ -55,7 +57,8 @@ pub fn planView(request_json: []const u8, failure: *Failure) Error![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const request = try provider.parse(PlanRequest, arena, request_json, failure);
+    var request = try provider.parse(PlanRequest, arena, request_json, failure);
+    request.cwd = try host_path.fromJson(arena, failure, "cwd", request.cwd);
     var project = try open(arena, request.cwd, failure);
     defer project.deinit();
     const root_id = request.root_id orelse kg_inject.readIdPointer(arena, project.projects_dir, "kg_root") orelse
@@ -75,7 +78,8 @@ pub fn sync(request_json: []const u8, failure: *Failure) Error![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const request = try provider.parse(StatusRequest, arena, request_json, failure);
+    var request = try provider.parse(StatusRequest, arena, request_json, failure);
+    request.cwd = try host_path.fromJson(arena, failure, "cwd", request.cwd);
     var project = try open(arena, request.cwd, failure);
     defer project.deinit();
     if (!memdir.isEnabled()) return provider.reject(failure, wire.STATUS_INVALID_STATE, "auto memory is turned off", "memory_disabled", &.{});

@@ -21,6 +21,7 @@ pub const configuration = @import("configuration.zig");
 pub const feedback = @import("feedback.zig");
 pub const feedback_bundle = @import("feedback_bundle.zig");
 pub const feedback_reproduce = @import("feedback_reproduce.zig");
+pub const feedback_send = @import("feedback_send.zig");
 pub const headless = @import("headless.zig");
 pub const import_cli = @import("import_cli.zig");
 pub const kernel_commands = @import("kernel_commands.zig");

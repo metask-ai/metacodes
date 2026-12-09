@@ -1333,6 +1333,34 @@ test "#277 an idle daemon lead takes a teammate's reply as its next turn, withou
 
 const swarm_lead_poll_ms: u64 = core.session_host.lead_inbox_poll_ms;
 
+test "ABI daemon --agent-teams: a Task with a name starts the teammate, and its answer is the lead's next turn" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.setup(.{
+        .agent_teams = true,
+        .responses = &.{
+            toolUseSse("tu_team", "TeamCreate", "{\\\"name\\\":\\\"crew\\\"}"),
+            toolUseSse("tu_task", "Task", "{\\\"name\\\":\\\"worker\\\",\\\"description\\\":\\\"solve\\\",\\\"prompt\\\":\\\"find the answer\\\"}"),
+            textSse("delegated to worker"),
+            textSse("the answer is 42"),
+            textSse("thanks worker"),
+        },
+    });
+    defer fx.deinit();
+
+    const id = try fx.create("");
+    const sse = try Stream.openSse(&fx, id);
+    defer sse.destroy();
+    try fx.message(id, "form a team and delegate");
+    try sse.waitFor("thanks worker");
+    try std.testing.expectEqual(@as(usize, 5), fx.provider.requestCount());
+    const member = (fx.provider.requestAt(3) orelse return error.MissingRequest).body();
+    try std.testing.expect(std.mem.indexOf(u8, member, "find the answer") != null);
+    const lead = (fx.provider.requestAt(4) orelse return error.MissingRequest).body();
+    try std.testing.expect(std.mem.indexOf(u8, lead, "teammate_id=\\\"worker\\\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lead, "the answer is 42") != null);
+}
+
 // ── an answer from before a restart never reaches a newer request ───────────
 
 /// A provider turn that calls Write on `path` as `tool_id` (caller frees).

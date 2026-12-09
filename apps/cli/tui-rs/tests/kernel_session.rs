@@ -1,0 +1,517 @@
+#![cfg(feature = "kernel")]
+
+mod kernel_support;
+
+use kernel_support::MockProvider;
+use kernel_support::Step;
+use metacodes_tui::kernel::Call;
+use metacodes_tui::kernel::Kernel;
+use metacodes_tui::kernel::KernelMsg;
+use metacodes_tui::kernel::Reply;
+use metacodes_tui::kernel::Slot;
+use metacodes_tui::kernel::real::RealKernel;
+use serde_json::Value;
+
+fn cli_kernel(
+    sandbox: &kernel_support::Sandbox,
+    provider: &MockProvider,
+) -> (RealKernel, kernel_support::Inbox) {
+    let (sink, inbox) = kernel_support::channel_sink();
+    let mut cfg = kernel_support::config(sandbox, provider);
+    cfg.cli_session();
+    cfg.permission_mode = "bypassPermissions".into();
+    let kernel = RealKernel::start(cfg, sink).expect("start");
+    (kernel, inbox)
+}
+
+fn tool_names(body: &Value) -> Vec<String> {
+    body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+fn run(kernel: &mut RealKernel, inbox: &mut kernel_support::Inbox, text: &str) {
+    kernel.run_input(text).expect("run");
+    inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+}
+
+#[test]
+fn a_cli_session_offers_the_cli_tools_and_reads_claude_md() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        std::fs::write(
+            sandbox.workspace.join("CLAUDE.md"),
+            "Always answer in haiku. RULE-6H1\n",
+        )
+        .unwrap();
+        let provider = MockProvider::start(vec![Step::Text("ok".into())]);
+        let (mut kernel, mut inbox) = cli_kernel(&sandbox, &provider);
+        run(&mut kernel, &mut inbox, "hello");
+        let bodies = provider.bodies();
+        let names = tool_names(&bodies[0]);
+        for wanted in [
+            "Read",
+            "Bash",
+            "Task",
+            "Agent",
+            "TaskCreate",
+            "TaskList",
+            "WebSearch",
+            "CodeMap",
+            "FindSymbol",
+            "NotebookEdit",
+            "Monitor",
+            "ToolSearch",
+            "CronCreate",
+        ] {
+            assert!(names.iter().any(|n| n == wanted), "{wanted} in {names:?}");
+        }
+        let texts = kernel_support::user_texts(&bodies[0]);
+        assert!(
+            texts.iter().any(|t| t.contains("RULE-6H1")),
+            "CLAUDE.md reaches the first request: {texts:#?}"
+        );
+        let policy: Value = serde_json::from_str(&kernel.policy().unwrap()).unwrap();
+        for switch in [
+            "project_instructions",
+            "background_job_notifications",
+            "session_start_date",
+            "configured_mcp",
+            "defer_mcp_tools",
+        ] {
+            assert_eq!(policy[switch], Value::Bool(true), "{switch}: {policy}");
+        }
+        let command = metacodes_tui::kernel::real::invoked_command(
+            std::env::var_os(metacodes_tui::kernel::real::INVOKED_COMMAND_ENV),
+            std::env::args_os().next().as_deref(),
+        );
+        assert_eq!(policy["host_command"], Value::String(command.clone()));
+        assert!(
+            bodies[0].to_string().contains(&command),
+            "the system prompt names {command}"
+        );
+    });
+}
+
+#[test]
+fn a_plain_session_keeps_the_conservative_defaults() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        std::fs::write(sandbox.workspace.join("CLAUDE.md"), "RULE-6H1\n").unwrap();
+        let provider = MockProvider::start(vec![Step::Text("ok".into())]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut kernel =
+            RealKernel::start(kernel_support::config(&sandbox, &provider), sink).expect("start");
+        run(&mut kernel, &mut inbox, "hello");
+        let body = &provider.bodies()[0];
+        assert!(!tool_names(body).iter().any(|n| n == "Task"));
+        assert!(
+            !kernel_support::user_texts(body)
+                .iter()
+                .any(|t| t.contains("RULE-6H1"))
+        );
+    });
+}
+
+#[test]
+fn hooks_load_at_start_and_slash_hooks_reports_them_without_reloading() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let claude = sandbox.workspace.join(".claude");
+        std::fs::create_dir_all(&claude).unwrap();
+        let hook = r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo blocked-by-hook >&2; exit 2"}]}]}}"#;
+        std::fs::write(claude.join("settings.json"), hook).unwrap();
+        let provider = MockProvider::start(vec![
+            Step::Tool("Bash".into(), serde_json::json!({"command": "echo ran"})),
+            Step::Text("done".into()),
+        ]);
+        let (mut kernel, mut inbox) = cli_kernel(&sandbox, &provider);
+        let Ok(Reply::Json(report)) = kernel.call(&Call::Json(Slot::ReloadHooks, "{}".into()))
+        else {
+            panic!("hooks report");
+        };
+        let report: Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(report["pre_tool_use"], 1, "{report}");
+        run(&mut kernel, &mut inbox, "run it");
+        let bodies = provider.bodies();
+        assert_eq!(bodies.len(), 2);
+        let last = serde_json::to_string(&bodies[1]).unwrap();
+        assert!(last.contains("blocked by PreToolUse hook"), "{last}");
+
+        std::fs::write(claude.join("settings.json"), r#"{"hooks":{}}"#).unwrap();
+        let Ok(Reply::Json(again)) = kernel.call(&Call::Json(Slot::ReloadHooks, "{}".into()))
+        else {
+            panic!("hooks report");
+        };
+        let again: Value = serde_json::from_str(&again).unwrap();
+        assert_eq!(again["pre_tool_use"], 1, "{again}");
+    });
+}
+
+#[test]
+fn a_background_command_ending_reaches_the_model_in_the_same_run() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![
+            Step::Tool(
+                "Bash".into(),
+                serde_json::json!({"command": "sleep 0.3; echo BG-FINISHED", "run_in_background": true}),
+            ),
+            Step::Text("waiting".into()),
+            Step::Text("it finished".into()),
+        ]);
+        let (mut kernel, mut inbox) = cli_kernel(&sandbox, &provider);
+        run(&mut kernel, &mut inbox, "start it");
+        let bodies = provider.bodies();
+        assert_eq!(bodies.len(), 3, "{bodies:#?}");
+        let last = serde_json::to_string(&bodies[2]).unwrap();
+        assert!(
+            last.contains("BG-FINISHED") || last.contains("background"),
+            "{last}"
+        );
+    });
+}
+
+#[test]
+fn startup_counts_config_problems_and_leaves_the_graph_to_the_first_request() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let agents = sandbox.workspace.join(".claude/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(agents.join("nodesc.md"), "---\nname: nodesc\n---\nbody\n").unwrap();
+        let provider = MockProvider::start(vec![]);
+        let (kernel, _inbox) = cli_kernel(&sandbox, &provider);
+        let info = kernel.session_info();
+        assert_eq!(
+            info.config_problems.as_deref(),
+            Some("1 agent · see /agents")
+        );
+        assert!(
+            !info.banner_alerts.iter().any(|l| l.starts_with("KG ")),
+            "{:?}",
+            info.banner_alerts
+        );
+        assert_eq!(
+            info.banner_alerts.last().map(String::as_str),
+            Some("config issues: 1 agent · see /agents")
+        );
+    });
+}
+
+#[test]
+fn a_failed_resume_keeps_the_current_session() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider =
+            MockProvider::start(vec![Step::Text("one".into()), Step::Text("two".into())]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut kernel =
+            RealKernel::start(kernel_support::config(&sandbox, &provider), sink).expect("start");
+        run(&mut kernel, &mut inbox, "first");
+        let before = kernel.session_id();
+        let err = kernel
+            .call(&Call::Resume("nonexistent-session-id-000000".into()))
+            .expect_err("unknown session");
+        assert!(!err.is_empty());
+        assert_eq!(kernel.session_id(), before);
+        run(&mut kernel, &mut inbox, "second");
+        assert_eq!(provider.bodies().len(), 2);
+    });
+}
+
+#[test]
+fn removing_a_provider_without_a_definition_is_refused_with_a_code_the_host_reads() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![]);
+        let (mut kernel, _inbox) = cli_kernel(&sandbox, &provider);
+        for (id, code) in [("kimi", "builtin_id"), ("nobody-here", "not_defined")] {
+            let request =
+                serde_json::json!({"provider": id, "require_definition": true}).to_string();
+            let err = kernel
+                .call(&Call::Json(Slot::ProviderRemove, request))
+                .expect_err("refused");
+            assert!(err.contains(code), "{id}: {err}");
+        }
+    });
+}
+
+#[test]
+fn the_provider_list_names_the_key_variables_logout_reports() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![]);
+        let (mut kernel, _inbox) = cli_kernel(&sandbox, &provider);
+        let Ok(Reply::Json(json)) = kernel.call(&Call::Json(Slot::Providers, String::new())) else {
+            panic!("provider list");
+        };
+        let names = metacodes_tui::app::reports::key_env_names(&json, "kimi");
+        assert!(names.iter().any(|n| n == "MOONSHOT_API_KEY"), "{names:?}");
+    });
+}
+
+#[test]
+fn reconnecting_an_unknown_mcp_server_is_an_invalid_argument() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![]);
+        let (mut kernel, _inbox) = cli_kernel(&sandbox, &provider);
+        let root = sandbox.workspace.display().to_string();
+        let request = serde_json::json!({"workspace_root": root, "cwd": root, "server": "nope"});
+        let mut last = String::new();
+        for _ in 0..50 {
+            match kernel.call(&Call::Json(Slot::McpConnect, request.to_string())) {
+                Err(err) if err.starts_with("Busy") => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    last = err;
+                }
+                Err(err) => {
+                    last = err;
+                    break;
+                }
+                Ok(reply) => panic!("{reply:?}"),
+            }
+        }
+        assert!(last.starts_with("InvalidArgument"), "{last}");
+    });
+}
+
+#[test]
+fn a_refused_request_ends_the_run_with_the_provider_error() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![Step::Status(
+            400,
+            r#"{"type":"error","error":{"type":"invalid_request_error","message":"MOCK-BAD-REQUEST"}}"#.into(),
+        )]);
+        let (mut kernel, mut inbox) = cli_kernel(&sandbox, &provider);
+        kernel.run_input("hello").expect("run");
+        let ended = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        let KernelMsg::RunEnded(end) = ended else {
+            unreachable!()
+        };
+        assert_eq!(
+            end.outcome,
+            metacodes_tui::kernel::RunOutcome::Failed,
+            "{end:?}"
+        );
+        assert_eq!(end.stop, Some(metacodes_tui::kernel::StopReason::ApiError));
+        let seen = format!("{:?}", inbox.seen);
+        assert!(
+            seen.contains("ModelError(ModelError { category: \"invalid_request\", message: \"MOCK-BAD-REQUEST\", code: Some(\"invalid_request_error\"), retry_after_ms: None, retry: Some(\"not_retryable\"), http_status: Some(400), request_id: None, attempts: Some(1) })"),
+            "{seen}"
+        );
+    });
+}
+
+#[test]
+fn a_stream_cut_mid_reply_is_retried_or_reported() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![
+            Step::Cut("half an ans".into()),
+            Step::Text("the whole answer".into()),
+        ]);
+        let (mut kernel, mut inbox) = cli_kernel(&sandbox, &provider);
+        kernel.run_input("hello").expect("run");
+        let ended = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)));
+        let KernelMsg::RunEnded(end) = ended else {
+            unreachable!()
+        };
+        let requests = provider.bodies().len();
+        match end.outcome {
+            metacodes_tui::kernel::RunOutcome::Completed => assert_eq!(requests, 2),
+            metacodes_tui::kernel::RunOutcome::Failed => {
+                assert!(end.error.is_some_and(|e| !e.is_empty()))
+            }
+            other => panic!("{other:?}"),
+        }
+    });
+}
+
+#[test]
+fn kernel_logs_reach_stderr_only_when_it_is_redirected() {
+    use metacodes_tui::kernel::real::KernelLog;
+    use metacodes_tui::kernel::real::kernel_log;
+    assert_eq!(kernel_log(false, true), KernelLog::Suppressed);
+    assert_eq!(kernel_log(true, true), KernelLog::Suppressed);
+    assert_eq!(kernel_log(false, false), KernelLog::Stderr);
+    assert_eq!(kernel_log(true, false), KernelLog::Verbose);
+}
+
+#[test]
+fn the_kg_service_is_found_by_name_on_the_path_or_by_absolute_path() {
+    use metacodes_tui::kernel::real::kg_service;
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join("metacodes");
+    std::fs::write(&program, "").unwrap();
+    let path = std::env::join_paths([dir.path()]).unwrap();
+    assert_eq!(
+        kg_service(None, None, Some(path.clone())),
+        Some(program.clone())
+    );
+    assert_eq!(
+        kg_service(Some(program.clone().into_os_string()), None, None),
+        Some(program.clone())
+    );
+    assert_eq!(
+        kg_service(Some("bin/metacodes".into()), None, Some(path.clone())),
+        None
+    );
+    assert_eq!(
+        kg_service(Some("absent".into()), None, Some(path.clone())),
+        None
+    );
+    assert_eq!(kg_service(None, None, None), None);
+    let install = tempfile::tempdir().unwrap();
+    let beside = install.path().join("metacodes");
+    std::fs::write(&beside, "").unwrap();
+    assert_eq!(
+        kg_service(None, Some(install.path()), Some(path.clone())),
+        Some(beside.clone())
+    );
+    assert_eq!(
+        kg_service(
+            Some(program.clone().into_os_string()),
+            Some(install.path()),
+            Some(path)
+        ),
+        Some(program)
+    );
+}
+
+#[test]
+fn only_the_cli_session_asks_for_progress_updates() {
+    let sandbox = kernel_support::sandbox();
+    let provider = MockProvider::start(vec![]);
+    let mut cfg = kernel_support::config(&sandbox, &provider);
+    assert!(!cfg.progress_updates);
+    assert!(!cfg.full_tools);
+    cfg.cli_session();
+    assert!(cfg.progress_updates);
+    assert!(cfg.full_tools);
+}
+
+#[test]
+fn a_custom_agent_in_the_home_claude_directory_runs_as_a_subagent() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let home = sandbox.dir.path().canonicalize().unwrap().join("own-home");
+        let agents = home.join(".claude/agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("scout.md"),
+            "---\nname: scout\ndescription: Scouts the tree\n---\nYou are the scout. SCOUT-PROMPT-7Q\n",
+        )
+        .unwrap();
+        let provider = MockProvider::start(vec![
+            Step::Tool(
+                "Agent".into(),
+                serde_json::json!({"subagent_type": "scout", "description": "look", "prompt": "look around"}),
+            ),
+            Step::Text("scouted".into()),
+            Step::Text("done".into()),
+        ]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.cli_session();
+        cfg.permission_mode = "bypassPermissions".into();
+        cfg.workspace_home = Some(home);
+        let mut kernel = RealKernel::start(cfg, sink).expect("start");
+        run(&mut kernel, &mut inbox, "send the scout");
+        let bodies = provider.bodies();
+        assert!(
+            bodies
+                .iter()
+                .any(|b| b["system"].to_string().contains("SCOUT-PROMPT-7Q")),
+            "{bodies:#?}"
+        );
+    });
+}
+
+#[test]
+fn the_host_command_is_the_name_the_binary_was_run_by_when_that_is_one_shell_word() {
+    use metacodes_tui::kernel::real::command_name_of;
+    use std::ffi::OsStr;
+    assert_eq!(
+        command_name_of(Some(OsStr::new("/usr/local/bin/metacodes-dev"))),
+        "metacodes-dev"
+    );
+    assert_eq!(command_name_of(Some(OsStr::new("mc_2.1+x"))), "mc_2.1+x");
+    for odd in ["-zsh", ".hidden", "my mc", "mc;rm", ""] {
+        assert_eq!(
+            command_name_of(Some(OsStr::new(odd))),
+            "metacodes",
+            "{odd:?}"
+        );
+    }
+    assert_eq!(
+        command_name_of(Some(OsStr::new(&"a".repeat(65)))),
+        "metacodes"
+    );
+    assert_eq!(
+        command_name_of(Some(OsStr::new(&"a".repeat(64)))),
+        "a".repeat(64)
+    );
+    assert_eq!(command_name_of(None), "metacodes");
+}
+
+#[test]
+fn a_name_handed_over_by_metacodes_wins_over_the_tui_binary_name() {
+    use metacodes_tui::kernel::real::invoked_command;
+    use std::ffi::{OsStr, OsString};
+    let tui = Some(OsStr::new("/opt/mc/bin/metacodes-tui"));
+    assert_eq!(
+        invoked_command(Some(OsString::from("metacodes-dev")), tui),
+        "metacodes-dev"
+    );
+    assert_eq!(invoked_command(None, tui), "metacodes-tui");
+    for odd in ["", "my mc", "-x", "mc;rm"] {
+        assert_eq!(
+            invoked_command(Some(OsString::from(odd)), tui),
+            "metacodes-tui",
+            "{odd:?}"
+        );
+    }
+}
+
+#[test]
+fn feedback_stages_the_saved_session_with_its_secrets_masked() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![Step::Text("noted".into())]);
+        let (mut kernel, mut inbox) = cli_kernel(&sandbox, &provider);
+        let early = tempfile::tempdir().unwrap();
+        assert_eq!(kernel.export_session(early.path()), Ok(None));
+        run(
+            &mut kernel,
+            &mut inbox,
+            "my key is sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123456789",
+        );
+        let staged = tempfile::tempdir().unwrap();
+        let exported: Value =
+            serde_json::from_str(&kernel.export_session(staged.path()).unwrap().unwrap()).unwrap();
+        assert_eq!(
+            exported["session_id"].as_str(),
+            kernel.resume_id().as_deref()
+        );
+        let files = exported["files"].as_array().unwrap();
+        let transcript = files
+            .iter()
+            .find(|f| f["name"] == "transcript.jsonl")
+            .unwrap();
+        assert!(
+            transcript["masked_lines"].as_u64().unwrap() >= 1,
+            "{exported}"
+        );
+        let body = std::fs::read_to_string(staged.path().join("transcript.jsonl")).unwrap();
+        assert!(body.contains("noted"), "{body}");
+        assert!(
+            !body.contains("abcdefghijklmnopqrstuvwxyz0123456789"),
+            "{body}"
+        );
+    });
+}

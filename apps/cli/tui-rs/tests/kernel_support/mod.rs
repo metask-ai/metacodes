@@ -1,0 +1,569 @@
+#![allow(dead_code)]
+
+use std::collections::VecDeque;
+use std::io::BufRead;
+use std::io::BufReader;
+use std::io::Read;
+use std::io::Write;
+use std::net::TcpListener;
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
+
+use metacodes_tui::kernel::KernelMsg;
+use metacodes_tui::kernel::KernelSink;
+use metacodes_tui::kernel::real::RealConfig;
+use serde_json::Value;
+use serde_json::json;
+
+pub const TIMEOUT: Duration = Duration::from_secs(20);
+
+#[derive(Debug, Clone)]
+pub enum Step {
+    Text(String),
+    Tool(String, Value),
+    Tools(Vec<(String, Value)>),
+    Json(String),
+    LateJson(std::time::Duration, String),
+    Stall(String),
+    Status(u16, String),
+    StatusWith(u16, String, String),
+    Cut(String),
+    After(std::time::Duration, Box<Step>),
+}
+
+pub struct MockProvider {
+    pub url: String,
+    pub requests: Arc<Mutex<Vec<Value>>>,
+    pub heads: Arc<Mutex<Vec<Head>>>,
+    stop: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Head {
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+}
+
+impl Head {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+impl MockProvider {
+    pub fn start(script: Vec<Step>) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock provider");
+        let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let script = Arc::new(Mutex::new(VecDeque::from(script)));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (reqs, seen, stop_flag) = (requests.clone(), heads.clone(), stop.clone());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let (reqs, seen, script, stop_flag) = (
+                    reqs.clone(),
+                    seen.clone(),
+                    script.clone(),
+                    stop_flag.clone(),
+                );
+                thread::spawn(move || serve(stream, reqs, seen, script, stop_flag));
+            }
+        });
+        MockProvider {
+            url,
+            requests,
+            heads,
+            stop,
+        }
+    }
+
+    pub fn bodies(&self) -> Vec<Value> {
+        self.requests.lock().unwrap().clone()
+    }
+
+    pub fn seen(&self) -> Vec<Head> {
+        self.heads.lock().unwrap().clone()
+    }
+
+    pub fn origin(&self) -> String {
+        self.url.trim_end_matches("/v1/messages").to_string()
+    }
+}
+
+impl Drop for MockProvider {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+fn serve(
+    stream: TcpStream,
+    requests: Arc<Mutex<Vec<Value>>>,
+    heads: Arc<Mutex<Vec<Head>>>,
+    script: Arc<Mutex<VecDeque<Step>>>,
+    stop: Arc<AtomicBool>,
+) {
+    let _ = stream.set_read_timeout(Some(TIMEOUT));
+    let mut writer = stream.try_clone().expect("clone stream");
+    let mut reader = BufReader::new(stream);
+    loop {
+        let Some((head, body)) = read_request(&mut reader) else {
+            return;
+        };
+        heads.lock().unwrap().push(head);
+        let index = {
+            let mut reqs = requests.lock().unwrap();
+            reqs.push(serde_json::from_slice(&body).unwrap_or(Value::Null));
+            reqs.len()
+        };
+        let step = script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| Step::Text("script exhausted".into()));
+        let step = match step {
+            Step::After(delay, step) => {
+                std::thread::sleep(delay);
+                *step
+            }
+            step => step,
+        };
+        match step {
+            Step::After(..) => {}
+            Step::Text(text) => write_sse(&mut writer, &text_events(index, &text)),
+            Step::Tool(name, input) => {
+                write_sse(&mut writer, &tool_events(index, &[(name, input)]))
+            }
+            Step::Tools(calls) => write_sse(&mut writer, &tool_events(index, &calls)),
+            Step::LateJson(delay, body) => {
+                std::thread::sleep(delay);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = writer.write_all(head.as_bytes());
+                let _ = writer.write_all(body.as_bytes());
+                let _ = writer.flush();
+            }
+            Step::Json(body) => {
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = writer.write_all(head.as_bytes());
+                let _ = writer.write_all(body.as_bytes());
+                let _ = writer.flush();
+            }
+            Step::Stall(text) => {
+                stall(&mut writer, index, &text, &stop);
+                return;
+            }
+            Step::Status(code, body) => {
+                let head = format!(
+                    "HTTP/1.1 {code} Mock\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = writer.write_all(head.as_bytes());
+                let _ = writer.write_all(body.as_bytes());
+                let _ = writer.flush();
+            }
+            Step::StatusWith(code, extra, body) => {
+                let head = format!(
+                    "HTTP/1.1 {code} Mock\r\ncontent-type: application/json\r\n{extra}\r\ncontent-length: {}\r\n\r\n",
+                    body.len()
+                );
+                let _ = writer.write_all(head.as_bytes());
+                let _ = writer.write_all(body.as_bytes());
+                let _ = writer.flush();
+            }
+            Step::Cut(text) => {
+                let mut events = vec![start(index)];
+                events.extend(text_block(&text));
+                let body = sse(&events);
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+                let _ = writer.write_all(head.as_bytes());
+                let _ = writer.write_all(format!("{:x}\r\n{body}\r\n", body.len()).as_bytes());
+                let _ = writer.flush();
+                let _ = writer.shutdown(std::net::Shutdown::Both);
+                return;
+            }
+        }
+    }
+}
+
+fn read_request(reader: &mut BufReader<TcpStream>) -> Option<(Head, Vec<u8>)> {
+    let mut length = None;
+    let mut chunked = false;
+    let mut first = true;
+    let mut head = Head::default();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).ok()? == 0 {
+            return None;
+        }
+        let line = line.trim_end();
+        if first {
+            first = false;
+            head.path = line.split(' ').nth(1).unwrap_or_default().to_string();
+            continue;
+        }
+        if line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            head.headers
+                .push((name.trim().to_string(), value.trim().to_string()));
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix("content-length:") {
+            length = v.trim().parse::<usize>().ok();
+        }
+        if lower.starts_with("transfer-encoding:") && lower.contains("chunked") {
+            chunked = true;
+        }
+    }
+    if chunked {
+        let mut body = Vec::new();
+        loop {
+            let mut size = String::new();
+            reader.read_line(&mut size).ok()?;
+            let n = usize::from_str_radix(size.trim(), 16).ok()?;
+            let mut chunk = vec![0; n + 2];
+            reader.read_exact(&mut chunk).ok()?;
+            if n == 0 {
+                return Some((head, body));
+            }
+            body.extend_from_slice(&chunk[..n]);
+        }
+    }
+    let mut body = vec![0; length.unwrap_or(0)];
+    reader.read_exact(&mut body).ok()?;
+    Some((head, body))
+}
+
+fn sse(events: &[(&str, Value)]) -> String {
+    events
+        .iter()
+        .map(|(name, data)| format!("event: {name}\ndata: {data}\n\n"))
+        .collect()
+}
+
+fn start(index: usize) -> (&'static str, Value) {
+    (
+        "message_start",
+        json!({"type": "message_start", "message": {
+            "id": format!("msg_{index}"), "type": "message", "role": "assistant",
+            "model": "mock-model", "content": [], "stop_reason": null,
+            "stop_sequence": null, "usage": {"input_tokens": 11, "output_tokens": 1}}}),
+    )
+}
+
+fn text_block(text: &str) -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+        ),
+    ]
+}
+
+fn finish(stop_reason: &str) -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "message_delta",
+            json!({"type": "message_delta", "delta": {"stop_reason": stop_reason, "stop_sequence": null}, "usage": {"output_tokens": 7}}),
+        ),
+        ("message_stop", json!({"type": "message_stop"})),
+    ]
+}
+
+fn text_events(index: usize, text: &str) -> String {
+    let mut events = vec![start(index)];
+    events.extend(text_block(text));
+    events.push((
+        "content_block_stop",
+        json!({"type": "content_block_stop", "index": 0}),
+    ));
+    events.extend(finish("end_turn"));
+    sse(&events)
+}
+
+fn tool_events(index: usize, calls: &[(String, Value)]) -> String {
+    let mut events = vec![start(index)];
+    for (block, (name, input)) in calls.iter().enumerate() {
+        let id = if calls.len() == 1 {
+            format!("toolu_{index}")
+        } else {
+            format!("toolu_{index}_{block}")
+        };
+        events.push((
+            "content_block_start",
+            json!({"type": "content_block_start", "index": block, "content_block": {
+                "type": "tool_use", "id": id, "name": name, "input": {}}}),
+        ));
+        events.push((
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": block, "delta": {
+                "type": "input_json_delta", "partial_json": input.to_string()}}),
+        ));
+        events.push((
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": block}),
+        ));
+    }
+    events.extend(finish("tool_use"));
+    sse(&events)
+}
+
+fn write_sse(writer: &mut TcpStream, body: &str) {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\n\r\n",
+        body.len()
+    );
+    let _ = writer.write_all(head.as_bytes());
+    let _ = writer.write_all(body.as_bytes());
+    let _ = writer.flush();
+}
+
+fn stall(writer: &mut TcpStream, index: usize, text: &str, stop: &AtomicBool) {
+    let mut events = vec![start(index)];
+    events.extend(text_block(text));
+    let body = sse(&events);
+    let head =
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+    let _ = writer.write_all(head.as_bytes());
+    let _ = writer.write_all(format!("{:x}\r\n{body}\r\n", body.len()).as_bytes());
+    let _ = writer.flush();
+    let deadline = Instant::now() + TIMEOUT;
+    while !stop.load(Ordering::SeqCst) && Instant::now() < deadline {
+        if writer.write_all(b"").is_err() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+pub struct Inbox {
+    rx: mpsc::Receiver<KernelMsg>,
+    pub seen: Vec<KernelMsg>,
+}
+
+pub fn channel_sink() -> (KernelSink, Inbox) {
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let sink: KernelSink = Arc::new(move |msg| {
+        let _ = tx.lock().unwrap().send(msg);
+    });
+    (
+        sink,
+        Inbox {
+            rx,
+            seen: Vec::new(),
+        },
+    )
+}
+
+impl Inbox {
+    pub fn wait_for<F: Fn(&KernelMsg) -> bool>(&mut self, pred: F) -> KernelMsg {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.rx.recv_timeout(left) {
+                Ok(msg) => {
+                    self.seen.push(msg.clone());
+                    if pred(&msg) {
+                        return msg;
+                    }
+                }
+                Err(_) => panic!("timed out; saw {:#?}", self.seen),
+            }
+        }
+    }
+}
+
+pub struct Sandbox {
+    pub dir: tempfile::TempDir,
+    pub state: PathBuf,
+    pub workspace: PathBuf,
+}
+
+pub const SYSTEM_PATH: &str = "/usr/bin:/bin:/usr/sbin:/sbin";
+
+pub fn bundle_bin() -> PathBuf {
+    std::env::var_os("METASK_AGENTCORE_BUNDLE_DIR")
+        .map(PathBuf::from)
+        .or_else(|| option_env!("METASK_AGENTCORE_BUNDLE_DIR").map(PathBuf::from))
+        .expect("METASK_AGENTCORE_BUNDLE_DIR names the kernel bundle")
+        .join("bin")
+}
+
+pub fn bundle_tools_env() -> Vec<(String, String)> {
+    let bin = bundle_bin();
+    vec![
+        ("RG_BIN".into(), bin.join("rg").display().to_string()),
+        (
+            "METACODES_SANDBOX_HELPER".into(),
+            bin.join("metacodes-fs-helper").display().to_string(),
+        ),
+        ("PATH".into(), SYSTEM_PATH.into()),
+    ]
+}
+
+pub fn teamwork_unavailable() -> Option<&'static str> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let found = std::env::var_os("METACODES_BWRAP").is_some()
+        || ["/usr/bin/bwrap", "/bin/bwrap"]
+            .iter()
+            .any(|p| std::path::Path::new(p).exists());
+    (!found).then_some(
+        "teamwork needs bubblewrap at /usr/bin/bwrap, /bin/bwrap or $METACODES_BWRAP on Linux",
+    )
+}
+
+pub fn skip_without_teamwork_host() -> bool {
+    match teamwork_unavailable() {
+        Some(why) => {
+            eprintln!("skipped: {why}");
+            true
+        }
+        None => false,
+    }
+}
+
+struct ProcessRoot {
+    _dir: tempfile::TempDir,
+    state: PathBuf,
+}
+
+static PROCESS_ROOT: OnceLock<ProcessRoot> = OnceLock::new();
+
+fn process_root() -> &'static ProcessRoot {
+    PROCESS_ROOT.get_or_init(|| {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().canonicalize().expect("canonical tempdir");
+        let state = root.join("state");
+        let home = root.join("home");
+        for d in [&state, &home] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        unsafe {
+            std::env::set_var("HOME", &home);
+            for (key, value) in bundle_tools_env() {
+                std::env::set_var(key, value);
+            }
+            for key in ["METACODES_HOME", "METACODES_LOG", "METACODES_LOG_FILE"] {
+                std::env::remove_var(key);
+            }
+        }
+        ProcessRoot { _dir: dir, state }
+    })
+}
+
+pub fn sandbox() -> Sandbox {
+    let state = process_root().state.clone();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let workspace = dir
+        .path()
+        .canonicalize()
+        .expect("canonical tempdir")
+        .join("work");
+    std::fs::create_dir_all(&workspace).expect("mkdir");
+    Sandbox {
+        dir,
+        state,
+        workspace,
+    }
+}
+
+pub fn config(sandbox: &Sandbox, provider: &MockProvider) -> RealConfig {
+    let mut cfg = RealConfig::new(
+        sandbox.state.clone(),
+        sandbox.workspace.clone(),
+        provider.url.clone(),
+        "mock-model".into(),
+    );
+    cfg.api_key = metacodes_tui::route::Secret::new("test-key");
+    cfg
+}
+
+pub fn run_on_big_stack<F: FnOnce() + Send + 'static>(body: F) {
+    thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(body)
+        .expect("spawn test thread")
+        .join()
+        .expect("test thread panicked");
+}
+
+pub fn user_texts(body: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    for message in body["messages"].as_array().into_iter().flatten() {
+        collect_text(&message["content"], &mut out);
+    }
+    out
+}
+
+fn collect_text(content: &Value, out: &mut Vec<String>) {
+    match content {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(blocks) => {
+            for block in blocks {
+                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                    out.push(t.to_string());
+                }
+                if let Some(c) = block.get("content") {
+                    collect_text(c, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub fn last_constraints(kernel: &metacodes_tui::kernel::real::RealKernel) -> serde_json::Value {
+    serde_json::from_str(kernel.last_run_constraints().expect("a run was started")).unwrap()
+}
+
+pub fn prompt_constraints() -> serde_json::Value {
+    serde_json::json!({
+        "journal": true,
+        "project_rules": true,
+        "policy": { "stall_gate": { "mode": "enforce" } },
+    })
+}
+
+pub fn skill_constraints() -> serde_json::Value {
+    serde_json::json!({
+        "journal": true,
+        "project_rules": true,
+        "policy": { "stall_gate": null },
+    })
+}
+
+pub fn macro_constraints() -> serde_json::Value {
+    serde_json::json!({
+        "journal": false,
+        "project_rules": false,
+        "policy": { "stall_gate": null },
+    })
+}

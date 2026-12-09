@@ -1,0 +1,1068 @@
+use std::io;
+use std::io::BufWriter;
+use std::io::IsTerminal;
+use std::io::Stdout;
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
+
+use crossterm::cursor::Hide;
+use crossterm::queue;
+use crossterm::terminal::BeginSynchronizedUpdate;
+use crossterm::terminal::EndSynchronizedUpdate;
+use ratatui::Terminal;
+use ratatui::layout::Rect;
+
+use super::Effect;
+use super::Event;
+use super::UiState;
+use super::dispatch;
+use crate::composer::Composer;
+use crate::kernel::Kernel;
+use crate::kernel::KernelMsg;
+use crate::kernel::KernelSink;
+use crate::term::TermGuard;
+use crate::term::TermOptions;
+use crate::term::title;
+use crate::view;
+
+#[cfg(unix)]
+const HANGUP: i32 = libc::SIGHUP;
+#[cfg(not(unix))]
+const HANGUP: i32 = 1;
+const FRAME_WINDOW: Duration = Duration::from_millis(16);
+const SPINNER_TICK: Duration = Duration::from_millis(100);
+pub const TEST_MARKS_ENV: &str = "METACODES_TUI_TEST_MARKS";
+
+pub struct RunOptions {
+    pub auto_interval: Option<Duration>,
+    pub probe_kitty: bool,
+    pub debug_keys: bool,
+    pub verbose: bool,
+    pub state_dir: Option<String>,
+    pub state_root: Option<std::path::PathBuf>,
+    pub preview: u64,
+    pub no_theme: bool,
+    pub cli_permissions: super::settings::CliPermissions,
+    pub add_dirs: Vec<String>,
+}
+
+enum Incoming {
+    Term(crossterm::event::Event, Instant),
+    Kernel(KernelMsg),
+    Advance,
+    InputClosed,
+    Ending,
+}
+
+type Backend = crate::term::backend::RowBackend<BufWriter<Stdout>>;
+
+struct Marks {
+    enabled: bool,
+    frames: u64,
+    keep_snapshot: bool,
+    snapshot: Option<ratatui::buffer::Buffer>,
+    joints: Vec<super::terminal::Joint>,
+    complex: Vec<(u16, String)>,
+}
+
+pub fn run<K, F>(options: RunOptions, make_kernel: F) -> io::Result<()>
+where
+    K: Kernel,
+    F: FnOnce(KernelSink) -> Result<K, String>,
+{
+    let cap = crate::view::color::detect(&crate::view::color::ColorEnv::from_process(
+        io::stdout().is_terminal(),
+    ));
+    crate::view::color::set_capability(cap);
+    let variant = startup_variant(options.no_theme, options.state_root.as_deref());
+    let mut suggestion = match std::env::current_dir() {
+        Ok(cwd) if io::stdout().is_terminal() => super::startup::SuggestionGit::start(&cwd),
+        _ => super::startup::SuggestionGit::off(),
+    };
+    let (tx, rx) = mpsc::channel::<Incoming>();
+    let kernel_tx = tx.clone();
+    let sink: KernelSink = Arc::new(move |msg| {
+        let _ = kernel_tx.send(Incoming::Kernel(msg));
+    });
+    let stdin_tty = io::stdin().is_terminal();
+    let term_name = std::env::var("TERM").ok();
+    if !super::lines::draws_tui(stdin_tty, term_name.as_deref()) {
+        let kernel = make_kernel(sink).map_err(io::Error::other)?;
+        return run_line_mode(kernel, &options, rx, variant, cap, &mut suggestion);
+    }
+    let term_env = crate::term::env::TerminalEnv::from_process();
+    crate::text::markdown::set_link_host(term_env.link_host());
+    let mouse_wanted = term_env.mouse_allowed()
+        && options
+            .state_root
+            .as_deref()
+            .and_then(crate::view::theme::persisted_mouse)
+            .unwrap_or(true);
+    let no_probe = std::env::var_os(NO_PROBE_ENV).is_some();
+    let keyboard = match term_env.keyboard_policy() {
+        _ if !options.probe_kitty => crate::term::env::KeyboardPolicy::Disable,
+        crate::term::env::KeyboardPolicy::Probe if no_probe => {
+            crate::term::env::KeyboardPolicy::Disable
+        }
+        policy => policy,
+    };
+    let mut guard = match TermGuard::enter(TermOptions {
+        keyboard,
+        probe_background: wants_background_probe(variant, cap, no_probe),
+        mouse: mouse_wanted,
+    }) {
+        Ok(guard) => guard,
+        Err(_) => {
+            crate::term::restore();
+            let _ = crossterm::terminal::disable_raw_mode();
+            let kernel = make_kernel(sink).map_err(io::Error::other)?;
+            return run_line_mode(kernel, &options, rx, variant, cap, &mut suggestion);
+        }
+    };
+    if guard.mouse_enabled() && term_env.inside_tmux() {
+        crate::term::clipboard::ask_tmux_in_background();
+    }
+    let backend = Backend::new(BufWriter::with_capacity(64 * 1024, io::stdout()));
+    let mut terminal = Terminal::new(backend)?;
+    let settled = settle_variant(variant, guard.background());
+    let size = terminal.size()?;
+    let (shown, started) = alongside(
+        |startup: Startup| {
+            let mut clock = super::splash_play::RealClock::stoppable(startup.stop);
+            let queued = clock.queued().len();
+            let played = play_startup_splash(&mut terminal, &options, settled, cap, &mut clock);
+            let typed = clock.take_typed();
+            if let Ok(Some(played)) = &played {
+                let elapsed = super::splash_play::Clock::now(&mut clock);
+                crate::term::console_log::record(|| {
+                    super::splash_play::outcome_line(played, elapsed, queued, &typed)
+                });
+            }
+            let wordmark = played.map(|played| played.and_then(|played| played.wordmark));
+            match wait_for_start(&startup.done, typed, &mut next_term_event) {
+                Waited::Ready(held) => (wordmark, held),
+                Waited::Interrupted => interrupt(),
+            }
+        },
+        || {
+            let mut kernel = make_kernel(sink)?;
+            let state = prepare_state(
+                &mut kernel,
+                &options,
+                size.width,
+                size.height,
+                &mut suggestion,
+            );
+            Ok::<_, String>((kernel, state))
+        },
+    );
+    let (wordmark, held) = shown;
+    let (mut kernel, mut state) = started.map_err(io::Error::other)?;
+    let wordmark = wordmark?;
+    let settled_size = terminal.size()?;
+    state.width = settled_size.width;
+    state.height = settled_size.height;
+    state.theme = crate::view::theme::Theme::new(settled, cap);
+    if let Some(lines) = wordmark {
+        state
+            .transcript
+            .prepend_cell(super::splash_play::wordmark_cell(lines));
+    }
+    let history_path = options
+        .state_root
+        .as_ref()
+        .map(|root| root.join(crate::composer::history::FILE_NAME));
+    state.transcript_on = kernel.state_root().is_some();
+    state.kitty = guard.kitty_enabled();
+    state.mouse = guard.mouse_enabled();
+    state.debug_keys = options.debug_keys;
+    state.verbose = options.verbose;
+    state.in_tmux = term_env.inside_tmux();
+    state.hyperlinks = true;
+    state.shift_newline = term_env.shift_enter_newline(guard.kitty_enabled());
+    state.verb_seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut marks = Marks {
+        enabled: std::env::var_os(TEST_MARKS_ENV).is_some(),
+        frames: 0,
+        keep_snapshot: state.mouse,
+        snapshot: None,
+        joints: Vec::new(),
+        complex: Vec::new(),
+    };
+    if marks.enabled {
+        state.verb_seed = 0;
+    } else {
+        state.verb_clock = true;
+    }
+    state.cron_poll = true;
+
+    let startup_text = guard.take_startup_text();
+    if !startup_text.is_empty() {
+        let fx = dispatch(&mut state, Event::Paste(startup_text), Instant::now());
+        let mut ignored = Pending::default();
+        apply_all(&mut state, fx, &mut kernel, &mut ignored);
+    }
+    crate::term::install_continue_handler();
+    let ending = tx.clone();
+    crate::term::spawn_ending_watch(move || {
+        let _ = ending.send(Incoming::Ending);
+    });
+    spawn_input_thread(tx.clone(), held);
+    if let Some(interval) = options.auto_interval {
+        spawn_ticker(tx, interval);
+    } else {
+        drop(tx);
+    }
+
+    let mut titles = Titles {
+        enabled: title::enabled(
+            io::stdout().is_terminal(),
+            std::env::var_os(title::DISABLE_ENV).is_some(),
+        ),
+        dir: title::dir_label(&state.info.cwd).to_string(),
+        last: None,
+    };
+    titles.write(&mut terminal, title::SAVE)?;
+    titles.update(&mut terminal, &state)?;
+    draw(&mut terminal, &state, false, &mut marks, &kernel)?;
+    let mut last_frame = Instant::now();
+    let mut pending = Pending::default();
+
+    crate::term::defer_panic_message(true);
+    let looped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> io::Result<()> {
+        while !pending.quit && crate::term::ended_by().is_none() {
+            let now = Instant::now();
+            let mut timeout = Duration::from_millis(500);
+            if pending.dirty {
+                timeout = timeout.min((last_frame + FRAME_WINDOW).saturating_duration_since(now));
+            }
+            if state.composer.burst_pending() {
+                timeout = timeout.min(Composer::flush_delay());
+            }
+            if state.is_generating() {
+                timeout = timeout.min(SPINNER_TICK);
+            }
+            if let Some(delay) = state.gate.release_delay() {
+                timeout = timeout.min(delay);
+            }
+            if let Some(p) = state.press {
+                let expiry = (p.at + super::DOUBLE_PRESS).saturating_duration_since(now);
+                timeout = timeout.min(expiry + Duration::from_millis(1));
+            }
+            let mut batch = Vec::new();
+            match rx.recv_timeout(timeout) {
+                Ok(msg) => batch.push(msg),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            if batch.is_empty() {
+                let fx = dispatch(&mut state, Event::Tick, Instant::now());
+                apply_all(&mut state, fx, &mut kernel, &mut pending);
+            }
+            let mut closed = false;
+            while !batch.is_empty() {
+                for incoming in std::mem::take(&mut batch) {
+                    let (event, at) = match incoming {
+                        Incoming::Term(ev, read_at) => (translate(ev), Some(read_at)),
+                        Incoming::Kernel(msg) => (Some(Event::Kernel(msg)), None),
+                        Incoming::Advance => {
+                            kernel.debug_advance();
+                            pending.dirty = true;
+                            (None, None)
+                        }
+                        Incoming::InputClosed | Incoming::Ending => {
+                            closed = true;
+                            (None, None)
+                        }
+                    };
+                    if let Some(event) = event {
+                        let fx = dispatch(&mut state, event, at.unwrap_or_else(Instant::now));
+                        apply_all(&mut state, fx, &mut kernel, &mut pending);
+                    }
+                    if pending.quit {
+                        break;
+                    }
+                }
+                if pending.quit {
+                    break;
+                }
+                while let Ok(msg) = rx.try_recv() {
+                    batch.push(msg);
+                }
+            }
+            if closed {
+                break;
+            }
+            if crate::term::take_continued() {
+                guard.reconcile()?;
+                pending.jobs.push(Effect::Redraw);
+            }
+            for job in std::mem::take(&mut pending.jobs) {
+                let event = run_terminal_job(job, &mut terminal, &guard, &marks, &term_env)?;
+                if let Some(event) = event {
+                    let fx = dispatch(&mut state, event, Instant::now());
+                    apply_all(&mut state, fx, &mut kernel, &mut pending);
+                }
+                if let Ok((w, h)) = crossterm::terminal::size()
+                    && (w, h) != (state.width, state.height)
+                {
+                    let fx = dispatch(&mut state, Event::Resize(w, h), Instant::now());
+                    apply_all(&mut state, fx, &mut kernel, &mut pending);
+                }
+                pending.dirty = true;
+                pending.urgent = true;
+                pending.clear = true;
+            }
+            if !pending.quit && frame_due(&pending, state.is_generating(), last_frame.elapsed()) {
+                titles.update(&mut terminal, &state)?;
+                draw(&mut terminal, &state, pending.clear, &mut marks, &kernel)?;
+                last_frame = Instant::now();
+                pending.dirty = false;
+                pending.urgent = false;
+                pending.clear = false;
+            }
+            if !pending.quit && !pending.after_frame.is_empty() {
+                let fx = std::mem::take(&mut pending.after_frame);
+                apply_all(&mut state, fx, &mut kernel, &mut pending);
+            }
+        }
+        Ok(())
+    }));
+    crate::term::defer_panic_message(false);
+    match looped {
+        Ok(result) => result?,
+        Err(payload) => {
+            crate::term::restore();
+            let _ = print_transcript(&state, state.width);
+            crate::term::print_deferred_panic();
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    if state.is_generating() {
+        kernel.abort();
+    }
+    if let Some(path) = &history_path {
+        let _ = crate::composer::history::save(path, &state.history);
+    }
+    let width = state.width;
+    let hung_up = crate::term::ended_by() == Some(HANGUP);
+    let restored = titles.write(&mut terminal, title::RESTORE);
+    drop(terminal);
+    guard.leave()?;
+    if hung_up {
+        return Ok(());
+    }
+    restored?;
+    print_transcript(&state, width)?;
+    if let Some(note) = super::teamwork::exit_note(&state) {
+        print!("{note}");
+    }
+    if io::stdout().is_terminal()
+        && let Some(id) = kernel.resume_id()
+    {
+        let dim = crate::view::color::capability() != crate::view::color::ColorCapability::None;
+        eprint!("{}", resume_hint(&id, options.state_dir.as_deref(), dim));
+    }
+    Ok(())
+}
+
+fn prepare_state<K: Kernel>(
+    kernel: &mut K,
+    options: &RunOptions,
+    width: u16,
+    height: u16,
+    suggestion: &mut super::startup::SuggestionGit,
+) -> UiState {
+    let mut state = UiState::new(kernel.session_info(), width, height);
+    super::replay(&mut state, &kernel.saved_messages());
+    let history_path = options
+        .state_root
+        .as_ref()
+        .map(|root| root.join(crate::composer::history::FILE_NAME));
+    if let Some(path) = &history_path {
+        state.history = crate::composer::history::load(path);
+    }
+    state.state_root = options.state_root.clone();
+    state.preview = options.preview;
+    if let Some(root) = &state.state_root {
+        state.model_prices = super::pricing::load_configured(root);
+    }
+    state.permission_places = super::settings::PermissionPlaces::discover(
+        std::path::Path::new(&state.info.cwd),
+        crate::kernel::home_dir(),
+    )
+    .with_cli(options.cli_permissions.clone());
+    state.additional_dirs = options.add_dirs.clone();
+    state.offer_in_use = kernel.current_offer();
+    state.failure_route = kernel.failure_route();
+    if let Some(route) = kernel.route_summary() {
+        state.route_provider = Some(route.provider_name.clone());
+        state.route_endpoint = Some(route.endpoint.clone());
+        state.credential_label = Some(route.origin.label().to_string());
+        state.metask_sign_in = route.origin == crate::route::credentials::Origin::MetaskSignIn;
+        state.effort = route.effort.clone();
+    }
+    if let Ok(json) = kernel.model_offers() {
+        super::reports::adopt_offers(&mut state, &json);
+    }
+    super::openrouter::at_start(&mut state, kernel);
+    if let Ok(crate::kernel::Reply::Json(status)) = kernel.call(&crate::kernel::Call::Json(
+        crate::kernel::Slot::AuthStatus,
+        String::new(),
+    )) {
+        let v: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
+        state.slash_rows = super::login::menu_rows(&v);
+    }
+    let home = crate::kernel::home_dir();
+    if let Some(request) = super::skills::catalog_request(
+        &state.info.cwd,
+        home.as_deref(),
+        state.state_root.as_deref(),
+    ) && let Ok(crate::kernel::Reply::Json(json)) = kernel.call(&crate::kernel::Call::Json(
+        crate::kernel::Slot::SkillBind,
+        request,
+    )) {
+        super::skills::adopt_bound(&mut state, &json);
+        let names = super::skills::bound_names(&state);
+        if let Ok(crate::kernel::Reply::Json(json)) = kernel.call(&crate::kernel::Call::Json(
+            crate::kernel::Slot::SkillOverrides,
+            super::skills::states_request(&state.info.cwd, &[], &names),
+        )) {
+            super::skills::adopt_states(&mut state, &json);
+        }
+    }
+    state.transcript_on = kernel.state_root().is_some();
+    state.verbose = options.verbose;
+    for notice in state.info.notices.clone() {
+        state
+            .transcript
+            .push(crate::transcript::CellKind::ResultWarn, &notice);
+    }
+    if super::startup::starts_unconfigured(&state) {
+        super::startup::push_first_start_notice(&mut state);
+    }
+    let resumed = !kernel.saved_messages().is_empty();
+    if let Some(out) = suggestion.take(super::startup::SUGGESTION_WAIT)
+        && !resumed
+    {
+        super::startup::push_suggestion(&mut state, &out);
+    }
+    state
+}
+
+fn run_line_mode<K: Kernel>(
+    mut kernel: K,
+    options: &RunOptions,
+    rx: mpsc::Receiver<Incoming>,
+    variant: crate::view::theme::Variant,
+    cap: crate::view::color::ColorCapability,
+    suggestion: &mut super::startup::SuggestionGit,
+) -> io::Result<()> {
+    let stdout_tty = io::stdout().is_terminal();
+    let width = if stdout_tty {
+        crossterm::terminal::size().map(|(w, _)| w).unwrap_or(80)
+    } else {
+        80
+    };
+    crate::term::own_lines();
+    let mut state = prepare_state(&mut kernel, options, width, 24, suggestion);
+    state.theme = crate::view::theme::Theme::new(variant, cap);
+    let mut out = io::stdout().lock();
+    let mut input = line_input()?;
+    let mut mode = super::lines::LineMode::new(&mut state, &mut kernel, width);
+    mode.banner(stdout_tty, &mut out)?;
+    let mut recv = |wait: Duration| {
+        if crate::term::take_interrupt() {
+            return super::lines::Recv::Interrupted;
+        }
+        loop {
+            match rx.recv_timeout(wait) {
+                Ok(Incoming::Kernel(msg)) => return super::lines::Recv::Msg(msg),
+                Ok(_) => continue,
+                Err(mpsc::RecvTimeoutError::Timeout) => return super::lines::Recv::Timeout,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return super::lines::Recv::Closed;
+                }
+            }
+        }
+    };
+    let ended = mode.run(input.as_mut(), &mut out, &mut recv)?;
+    if state.is_generating() {
+        kernel.abort();
+    }
+    if ended == super::lines::Ended::Interrupted {
+        drop(out);
+        drop(kernel);
+        interrupt();
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn line_input() -> io::Result<Box<dyn super::lines::LineInput>> {
+    let input =
+        super::lines::Interruptible::spawn(|| io::stdin().lock(), crate::term::take_interrupt)?;
+    Ok(Box::new(input))
+}
+
+#[cfg(not(windows))]
+fn line_input() -> io::Result<Box<dyn super::lines::LineInput>> {
+    Ok(Box::new(io::stdin().lock()))
+}
+
+#[derive(Clone, Default)]
+pub struct Startup {
+    pub stop: Arc<std::sync::atomic::AtomicBool>,
+    pub done: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Waited {
+    Ready(Vec<crossterm::event::Event>),
+    Interrupted,
+}
+
+pub fn wait_for_start(
+    done: &std::sync::atomic::AtomicBool,
+    typed: Vec<crossterm::event::Event>,
+    next: &mut dyn FnMut(std::time::Duration) -> Option<crossterm::event::Event>,
+) -> Waited {
+    let mut typed = typed.into_iter();
+    let mut held = Vec::new();
+    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+        match typed
+            .next()
+            .or_else(|| next(std::time::Duration::from_millis(50)))
+        {
+            Some(crossterm::event::Event::Key(key))
+                if key.code == crossterm::event::KeyCode::Char('c')
+                    && key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL)
+                    && key.kind != crossterm::event::KeyEventKind::Release =>
+            {
+                return Waited::Interrupted;
+            }
+            Some(event) => held.push(event),
+            None => {}
+        }
+    }
+    held.extend(typed);
+    Waited::Ready(held)
+}
+
+fn next_term_event(wait: std::time::Duration) -> Option<crossterm::event::Event> {
+    match crossterm::event::poll(wait) {
+        Ok(true) => crossterm::event::read().ok(),
+        _ => None,
+    }
+}
+
+fn interrupt() -> ! {
+    crate::term::restore();
+    #[cfg(windows)]
+    crate::term::console::restore();
+    #[cfg(unix)]
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_DFL);
+        libc::raise(libc::SIGINT);
+    }
+    std::process::exit(130)
+}
+
+pub fn alongside<S, R, E>(
+    splash: impl FnOnce(Startup) -> S + Send,
+    start: impl FnOnce() -> Result<R, E>,
+) -> (S, Result<R, E>)
+where
+    S: Send,
+{
+    let startup = Startup::default();
+    let for_splash = startup.clone();
+    std::thread::scope(|scope| {
+        let playing = scope.spawn(move || splash(for_splash));
+        let started = start();
+        if started.is_err() {
+            startup
+                .stop
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        startup
+            .done
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let shown = match playing.join() {
+            Ok(shown) => shown,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
+        (shown, started)
+    })
+}
+
+fn play_startup_splash(
+    terminal: &mut Terminal<Backend>,
+    options: &RunOptions,
+    variant: crate::view::theme::Variant,
+    cap: crate::view::color::ColorCapability,
+    clock: &mut super::splash_play::RealClock,
+) -> io::Result<Option<super::splash_play::Played>> {
+    use crate::view::splash;
+    let gate = splash::Gate {
+        stdin_tty: io::stdin().is_terminal(),
+        stdout_tty: io::stdout().is_terminal(),
+        env_disabled: std::env::var_os(splash::DISABLE_ENV).is_some(),
+        config: options
+            .state_root
+            .as_deref()
+            .and_then(crate::view::theme::persisted_startup_animation),
+        term_dumb: std::env::var("TERM").is_ok_and(|t| t == "dumb"),
+        size: crossterm::terminal::size().ok(),
+    };
+    let layout = match splash::decide(gate) {
+        Ok(layout) => layout,
+        Err(skip) => {
+            crate::term::console_log::record(|| format!("splash skipped reason={skip:?}"));
+            return Ok(None);
+        }
+    };
+    let seed = if std::env::var_os(TEST_MARKS_ENV).is_some() {
+        0
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0)
+    };
+    super::splash_play::play(
+        terminal,
+        layout,
+        splash::style_for(variant, cap),
+        seed,
+        clock,
+    )
+    .map(Some)
+}
+
+pub const NO_PROBE_ENV: &str = "METACODES_NO_PROBE";
+
+pub fn startup_variant(
+    no_theme: bool,
+    state_root: Option<&std::path::Path>,
+) -> crate::view::theme::Variant {
+    use crate::view::theme::Variant;
+    if no_theme {
+        return Variant::Monochrome;
+    }
+    state_root
+        .and_then(crate::view::theme::persisted_variant)
+        .unwrap_or(Variant::Auto)
+}
+
+pub fn wants_background_probe(
+    variant: crate::view::theme::Variant,
+    cap: crate::view::color::ColorCapability,
+    no_probe: bool,
+) -> bool {
+    !no_probe
+        && variant == crate::view::theme::Variant::Auto
+        && cap != crate::view::color::ColorCapability::None
+}
+
+pub fn settle_variant(
+    variant: crate::view::theme::Variant,
+    background: Option<(u8, u8, u8)>,
+) -> crate::view::theme::Variant {
+    use crate::view::theme::Variant;
+    match (variant, background) {
+        (Variant::Auto, Some((r, g, b))) if crate::view::theme::is_light(r, g, b) => Variant::Light,
+        (Variant::Auto, Some(_)) => Variant::Dark,
+        (other, _) => other,
+    }
+}
+
+pub fn resume_hint(session_id: &str, state_dir: Option<&str>, dim: bool) -> String {
+    let (on, off) = if dim {
+        ("\x1b[2m", "\x1b[0m")
+    } else {
+        ("", "")
+    };
+    let mut out = format!("\n{on}Resume this session with:{off}\n{on}metacodes ");
+    if let Some(dir) = state_dir {
+        out.push_str("--state-dir ");
+        out.push_str(&shell_word(dir));
+        out.push(' ');
+    }
+    out.push_str(&format!("--resume {session_id}{off}\n"));
+    out
+}
+
+fn shell_word(word: &str) -> String {
+    let bare = !word.is_empty()
+        && word
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"/._-+,:@%=".contains(&c));
+    if bare {
+        return word.to_string();
+    }
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+struct Titles {
+    enabled: bool,
+    dir: String,
+    last: Option<title::Phase>,
+}
+
+impl Titles {
+    fn write(&self, terminal: &mut Terminal<Backend>, bytes: &str) -> io::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let out = terminal.backend_mut();
+        out.write_all(bytes.as_bytes())?;
+        out.flush()
+    }
+
+    fn update(&mut self, terminal: &mut Terminal<Backend>, state: &UiState) -> io::Result<()> {
+        let phase = title_phase(state);
+        if self.last == Some(phase) {
+            return Ok(());
+        }
+        self.last = Some(phase);
+        match title::sequence(&title::compose(&self.dir, phase)) {
+            Some(seq) => self.write(terminal, &seq),
+            None => Ok(()),
+        }
+    }
+}
+
+pub fn title_phase(state: &UiState) -> title::Phase {
+    if state.dialog.is_some() {
+        title::Phase::ActionRequired
+    } else if state.is_generating() {
+        title::Phase::Working
+    } else {
+        title::Phase::Idle
+    }
+}
+
+#[derive(Default)]
+pub struct Pending {
+    pub dirty: bool,
+    pub urgent: bool,
+    pub clear: bool,
+    pub quit: bool,
+    pub jobs: Vec<Effect>,
+    pub after_frame: Vec<Effect>,
+}
+
+pub fn frame_due(pending: &Pending, generating: bool, since_last: Duration) -> bool {
+    pending.dirty && (pending.urgent || !generating || since_last >= FRAME_WINDOW)
+}
+
+pub fn apply_all<K: Kernel>(
+    state: &mut UiState,
+    effects: Vec<Effect>,
+    kernel: &mut K,
+    pending: &mut Pending,
+) {
+    let mut queue = effects;
+    while !queue.is_empty() {
+        let mut next = Vec::new();
+        for effect in queue {
+            if let Some(event) = apply(effect, kernel, pending) {
+                next.extend(dispatch(state, event, Instant::now()));
+            }
+        }
+        queue = next;
+    }
+}
+
+fn run_failed(started: Result<(), String>) -> Option<Event> {
+    let err = started.err()?;
+    Some(Event::Kernel(crate::kernel::KernelMsg::RunEnded(
+        crate::kernel::RunEnd::new(crate::kernel::RunOutcome::Failed, Some(err)),
+    )))
+}
+
+fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Option<Event> {
+    let Pending {
+        dirty,
+        urgent,
+        clear: clear_pending,
+        quit,
+        jobs,
+        after_frame,
+    } = pending;
+    match effect {
+        Effect::Redraw => *dirty = true,
+        Effect::AfterFrame(inner) => {
+            after_frame.push(*inner);
+            *dirty = true;
+            *urgent = true;
+        }
+        Effect::RedrawNow => {
+            *dirty = true;
+            *urgent = true;
+        }
+        Effect::ClearAndRedraw => {
+            *dirty = true;
+            *clear_pending = true;
+        }
+        Effect::Quit => *quit = true,
+        Effect::RunInput(text) => return run_failed(kernel.run_input(&text)),
+        Effect::RunMacro(text) => return run_failed(kernel.run_macro(&text)),
+        Effect::SubmitInput { local, text } => {
+            let input_id = kernel.submit_input(&text).ok();
+            return Some(Event::InputSubmitted { local, input_id });
+        }
+        Effect::SetPermissionMode(mode) => {
+            let result = kernel.set_permission_mode(&mode).map(|()| mode);
+            return Some(Event::PermissionModeSet(result));
+        }
+        Effect::PersistAllowRule { places, rule } => {
+            let result = super::settings::add_allow_rule(&places, &rule)
+                .map(|p| p.display().to_string())
+                .map_err(|e| e.to_string());
+            return Some(Event::AllowRulePersisted(result));
+        }
+        Effect::FetchAgentOutput(id) => {
+            let text = kernel.agent_output(&id);
+            return Some(Event::AgentOutput { id, text });
+        }
+        Effect::StopAgent { id, desc } => {
+            let result = kernel.cancel_agent(&id);
+            return Some(Event::AgentStopped { desc, result });
+        }
+        Effect::Kernel(ask) => return Some(super::calls::perform(kernel, ask)),
+        Effect::LoadOffers => {
+            let listed = kernel.model_offers();
+            return Some(Event::Offers(listed, kernel.readiness()));
+        }
+        Effect::SelectOffer(commit) => {
+            let result = kernel
+                .select_offer(&commit)
+                .map(|()| super::calls::bound_route(&*kernel));
+            return Some(Event::ModelSelected { commit, result });
+        }
+        Effect::UpdatePermissionRules { places, session } => {
+            let rules = super::settings::merged(&places, &session);
+            return Some(Event::PermissionRulesUpdated(
+                kernel.update_permission_rules(&rules),
+            ));
+        }
+        Effect::RunShell(command) => return Some(Event::ShellDone(kernel.run_shell(&command))),
+        Effect::Feedback(job) => return super::feedback::perform(kernel, job),
+        Effect::TerminalSetup(args) => {
+            let mut full = vec!["terminal-setup".to_string()];
+            full.extend(args);
+            let root = kernel.state_root();
+            let result = crate::kernel::run_cli(kernel, &full, root.as_deref());
+            return Some(Event::TerminalSetupDone(result));
+        }
+        Effect::Abort => kernel.abort(),
+        Effect::Answer(response) => kernel.answer(response),
+        Effect::NewSession => return Some(Event::SessionCleared(kernel.new_session())),
+        Effect::TakeDue => return Some(Event::CronDue(kernel.take_due())),
+        Effect::MarkUnbound(why) => kernel.mark_unbound(&why),
+        Effect::OpenUrl(url) => super::terminal::open_url(&url),
+        Effect::RunFinished => return super::calls::finish_run(kernel),
+        Effect::RefreshOpenRouter(trigger) => {
+            let started = kernel.refresh_openrouter(trigger.when());
+            return Some(Event::OpenRouterStarted(trigger, started));
+        }
+        Effect::RefreshOffers => {
+            if let Err(err) = kernel.refresh_offers() {
+                return Some(Event::Kernel(KernelMsg::OffersRefreshed(Err(err))));
+            }
+        }
+        Effect::KillBackground => {
+            return Some(Event::BackgroundKilled(kernel.kill_background_shells()));
+        }
+        Effect::KernelAdvance => {
+            kernel.debug_advance();
+        }
+        Effect::RefreshTasks => return kernel.list_tasks().map(Event::TaskList),
+        Effect::WriteStderr(text) => write_stderr_from_thread(text),
+        Effect::SaveTheme { root, variant } => {
+            let result = crate::view::theme::save_variant(&root, variant)
+                .map_err(|e| format!("{:?}", e.kind()));
+            return Some(Event::ThemeSaved(result));
+        }
+        Effect::Panic => panic!("demo script requested a panic"),
+        Effect::Suspend
+        | Effect::ExternalEdit { .. }
+        | Effect::CopySelection(_)
+        | Effect::CopyText(_) => jobs.push(effect),
+    }
+    None
+}
+
+fn draw<K: Kernel>(
+    terminal: &mut Terminal<Backend>,
+    state: &UiState,
+    clear: bool,
+    marks: &mut Marks,
+    kernel: &K,
+) -> io::Result<()> {
+    queue!(terminal.backend_mut(), BeginSynchronizedUpdate, Hide)?;
+    if clear {
+        let size = terminal.size()?;
+        terminal.resize(Rect::new(0, 0, size.width, size.height))?;
+    }
+    let mut complex = Vec::new();
+    let mut snapshot = None;
+    let keep = marks.keep_snapshot;
+    terminal.draw(|frame| {
+        view::render(state, frame);
+        complex = view::complex_rows(frame.buffer_mut());
+        if keep {
+            snapshot = Some(frame.buffer_mut().clone());
+        }
+    })?;
+    if !clear && complex != marks.complex {
+        let size = terminal.size()?;
+        terminal.resize(Rect::new(0, 0, size.width, size.height))?;
+        terminal.draw(|frame| view::render(state, frame))?;
+    }
+    marks.complex = complex;
+    if keep {
+        marks.joints = view::soft_wraps(state);
+    }
+    marks.snapshot = snapshot;
+    if marks.enabled {
+        marks.frames += 1;
+        let follow = if state.transcript.is_following() {
+            "follow"
+        } else {
+            "scrolled"
+        };
+        let phase = if state.dialog.is_some() {
+            "dialog"
+        } else if state.is_generating() {
+            "generating"
+        } else {
+            "input"
+        };
+        write!(
+            terminal.backend_mut(),
+            "\x1b]7717;frame={};steps={};size={}x{};body={};{};{}\x07",
+            marks.frames,
+            kernel.debug_steps(),
+            state.width,
+            state.height,
+            view::layout(state).transcript.height,
+            follow,
+            phase
+        )?;
+    }
+    queue!(terminal.backend_mut(), EndSynchronizedUpdate)?;
+    terminal.backend_mut().flush()
+}
+
+fn translate(ev: crossterm::event::Event) -> Option<Event> {
+    use crossterm::event::Event as Ce;
+    match ev {
+        Ce::Key(key) => Some(Event::Key(key)),
+        Ce::Paste(text) => Some(Event::Paste(text)),
+        Ce::Resize(w, h) => Some(Event::Resize(w, h)),
+        Ce::Mouse(m) => Some(Event::Mouse(m)),
+        Ce::FocusGained | Ce::FocusLost => None,
+    }
+}
+
+fn spawn_input_thread(tx: mpsc::Sender<Incoming>, held: Vec<crossterm::event::Event>) {
+    crate::term::input::spawn(held, move |read| match read {
+        crate::term::input::Read::Event(ev) => tx.send(Incoming::Term(ev, Instant::now())).is_ok(),
+        crate::term::input::Read::Closed => {
+            let _ = tx.send(Incoming::InputClosed);
+            false
+        }
+    });
+}
+
+fn run_terminal_job(
+    job: Effect,
+    terminal: &mut Terminal<Backend>,
+    guard: &TermGuard,
+    marks: &Marks,
+    env: &crate::term::env::TerminalEnv,
+) -> io::Result<Option<Event>> {
+    match job {
+        Effect::Suspend => {
+            crate::term::input::pause();
+            terminal.backend_mut().flush()?;
+            let result = guard.suspend();
+            crate::term::input::resume();
+            result?;
+            Ok(None)
+        }
+        Effect::ExternalEdit { target, text } => {
+            if super::terminal::editor_command().is_none() {
+                return Ok(Some(Event::Edited {
+                    target,
+                    outcome: super::terminal::EditOutcome::NoEditor,
+                }));
+            }
+            crate::term::input::pause();
+            terminal.backend_mut().flush()?;
+            guard.lend();
+            let outcome = super::terminal::run_editor(&target, &text);
+            let back = guard.take_back();
+            crate::term::input::resume();
+            back?;
+            Ok(Some(Event::Edited { target, outcome }))
+        }
+        Effect::CopyText(text) => {
+            let notice = crate::term::clipboard::copy(&text, env, terminal.backend_mut());
+            Ok(Some(Event::Copied(Some(notice))))
+        }
+        Effect::CopySelection(sel) => {
+            let Some(buffer) = &marks.snapshot else {
+                return Ok(None);
+            };
+            let text = super::terminal::selected_text(buffer, &sel, &marks.joints);
+            if text.is_empty() {
+                return Ok(None);
+            }
+            let notice = crate::term::clipboard::copy(&text, env, terminal.backend_mut());
+            Ok(Some(Event::Copied(Some(notice))))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn spawn_ticker(tx: mpsc::Sender<Incoming>, interval: Duration) {
+    thread::spawn(move || {
+        loop {
+            thread::sleep(interval);
+            if tx.send(Incoming::Advance).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+fn write_stderr_from_thread(text: String) {
+    let handle = thread::spawn(move || {
+        let mut err = io::stderr().lock();
+        let _ = writeln!(err, "{text}");
+        let _ = err.flush();
+    });
+    let _ = handle.join();
+}
+
+fn print_transcript(state: &UiState, width: u16) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    for line in state.transcript.plain_lines(width) {
+        writeln!(out, "{}", line.trim_end())?;
+    }
+    out.flush()
+}

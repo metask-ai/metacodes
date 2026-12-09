@@ -18,8 +18,11 @@ Three commands, one job each:
 - `/model` chooses a model. It takes no key and signs in to nothing.
 
 Everything below lives in your install's **state root**, which
-`metacodes doctor` prints: `~/.local/opt/metacodes/state` for a release
-install, `~/.local/opt/metacodes-dev/state` for a development one,
+`metacodes doctor` prints: `~/.metacodes` for a standard release install
+(`~/.local/opt/metacodes/state` for one made before 0.17.0 and upgraded only
+with `metacodes update`, [LOCAL_CONFIG.md](LOCAL_CONFIG.md#where-the-file-is)),
+`<prefix>/state` for a release at another prefix,
+`~/.local/opt/metacodes-dev/state` for a development one,
 `~/.metacodes` for a build run from a checkout, or the directory
 `--state-dir` names. Side-by-side installs keep separate state roots, so a
 key stored in one is not seen by another.
@@ -170,6 +173,14 @@ printf '%s\n' "$QWEN_KEY" | metacodes login --provider qwen --api-key-stdin
 
 `--no-check` stores the key without the check, for a network that cannot
 reach the vendor's model list.
+
+A key stored from another region's page starts that region's channel: a Kimi
+key from the Global page makes `metacodes --provider kimi` use
+`global-openai` (`api.moonshot.ai`), on the same wire as the default channel.
+This applies only when the stored key is the one the start uses and nothing
+names the channel: `--channel`, a preset's channel, `--offer`, `--base-url`,
+`--api-key`, a key on `METACODES_API_KEY_FD` or a key variable in the shell or
+`.env` decide instead.
 
 **Or put it in `.env`.** One `NAME=value` per line in `<state root>/.env`; see
 [LOCAL_CONFIG.md](LOCAL_CONFIG.md) for the format, the names it accepts and

@@ -729,7 +729,8 @@ class RunManager:
         resolved = str(Path(path).expanduser().resolve()) if path else None
         return resolved, self.bundle_problem(resolved, cfg)
 
-    def launch(self, request, *, dry_run=False, frozen=None, profile=None, pinned=None, bundle=None, harness=None):
+    def launch(self, request, *, dry_run=False, frozen=None, profile=None, profile_item=None, pinned=None, bundle=None,
+               harness=None):
         """Start one run. `dry_run` only validates (a profile checks every
         dataset before it queues them); `frozen` is a profile's frozen
         bundle, which replaces the configured one, and `profile` names that
@@ -893,6 +894,8 @@ class RunManager:
                     record["metacodes"] = metacodes
             if profile:
                 record["profile"] = profile
+            if profile_item is not None:
+                record["profile_item"] = profile_item
             if features:
                 record["features"] = features
             if TEAMWORK in features:

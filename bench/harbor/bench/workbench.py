@@ -14,9 +14,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from bench.harbor import suites
-from bench.harbor.command import harness_view
-from bench.harbor.suites import leaderboards
-from bench.harbor.bench import builds, data, executors, monitor, prices, results
+from bench.harbor.command import HARNESSES, harness_view
+from bench.harbor.suites import artificial_analysis, leaderboards
+from bench.harbor.bench import builds, data, datasets, executors, monitor, prices, primary_scores, results
 from bench.harbor.bench.harness_versions import HarnessVersions
 from bench.harbor.bench.profiles import (
     ITEM_DONE,
@@ -46,7 +46,11 @@ READ_ONLY_CATALOG = {"service": "metacodes-bench", "schema_version": 1, "ready":
                      "reasons": [READ_ONLY], "runs": []}
 RANKED_COVERAGE = 0.8
 ATTEMPT_FIELDS = ("trial", "status", "cause", "reward", "attempt_number", "first_attempt", "total_tokens",
-                  "initial_input_tokens", "input_tokens", "output_tokens", "elapsed_s", "turns", "tool_calls", "tests")
+                  "initial_input_tokens", "input_tokens", "output_tokens", "elapsed_s", "turns", "tool_calls", "tests",
+                  "clean_pass", "tool_success_rate", "redundant_tool_call_rate", "tps", "ttft_ms")
+INTERNAL_SUMMARY_FIELDS = frozenset({
+    "ttft_samples_ms", "ttft_histogram", "passed_turns_histogram", "passed_tool_calls_histogram",
+})
 
 
 def _mean(values):
@@ -238,12 +242,12 @@ def _item_job(item, views):
         view = active_views[0]
         job = {k: view.get(k) for k in ("name", "planned", "running", "wall_s", "started_at",
                                         "finished_at", "dataset", "execution_status")}
-        job["summary"] = {k: v for k, v in view["summary"].items() if k != "ttft_samples_ms"}
+        job["summary"] = {k: v for k, v in view["summary"].items() if k not in INTERNAL_SUMMARY_FIELDS}
         return job
     merged = {}
     _merge_item_runs(item, names, views, merged)
     summary = group_summary({key: group for key, (_, _, group) in merged.items()})
-    summary = {k: v for k, v in summary.items() if k not in ("ttft_samples_ms", "ttft_histogram")}
+    summary = {k: v for k, v in summary.items() if k not in INTERNAL_SUMMARY_FIELDS}
     last = active_views[-1]
     wall_values = [v["wall_s"] for v in active_views if v.get("wall_s") is not None]
     planned = len(item.get("tasks") or []) * int(item.get("attempts") or 1)
@@ -380,6 +384,313 @@ def _latest_ranked_per_profile(jobs):
                   key=lambda job: (job["score"], job.get("started_at") or ""), reverse=True)
 
 
+HARNESS_ORDER = ("metacodes", "claude-code", "codex", "pi")
+_AGENT_CLASS_TO_HARNESS = {
+    "metacodes": "metacodes",
+    "metacodesagent": "metacodes",
+    "metacodes-runner": "metacodes",
+    **{spec["agent"].rsplit(":", 1)[-1].lower(): hid for hid, spec in HARNESSES.items()},
+    **{hid.lower(): hid for hid in HARNESSES},
+}
+
+
+def _harness_id(job: Dict[str, Any]) -> str:
+    raw = str(job.get("profile_harness") or job.get("agent") or "").strip()
+    if not raw:
+        return "metacodes"
+    return _AGENT_CLASS_TO_HARNESS.get(raw.lower(), raw.lower())
+
+
+def _harness_label(harness_id: str) -> str:
+    if harness_id == "metacodes":
+        return "metacodes"
+    spec = HARNESSES.get(harness_id)
+    return spec["label"] if spec else harness_id
+
+
+def _harness_sort_key(harness_id: str) -> Tuple[int, str]:
+    try:
+        return (HARNESS_ORDER.index(harness_id), harness_id)
+    except ValueError:
+        return (len(HARNESS_ORDER), harness_id)
+
+
+def _filter_authoritative_views(views, suite_id, records, by_id, by_job):
+    auth_runs = {}
+    for record in records:
+        for (auth_suite, model_key), run in authoritative_map(record).items():
+            if auth_suite == suite_id:
+                auth_runs[(record["id"], model_key)] = run
+    filtered = []
+    for view in views:
+        meta = by_job.get(view["name"]) or by_id.get(view.get("profile"))
+        if meta:
+            model_key = (meta["profile_item_model"] or "") if "profile_item_model" in meta else (view.get("model") or "")
+            pinned = auth_runs.get((meta["profile"], model_key))
+            if pinned is not None and view["name"] != pinned:
+                continue
+        filtered.append(view)
+    return filtered
+
+
+def _job_rank_key(job: Dict[str, Any]) -> Tuple[int, int, str, str]:
+    return (
+        1 if job.get("authoritative") else 0,
+        1 if job.get("ranked") else 0,
+        job.get("started_at") or "",
+        job.get("name") or "",
+    )
+
+
+def _suite_task_count(suite_id: str) -> int:
+    suite = suites.resolved(suites.BY_ID[suite_id])
+    return len(suite.tasks) if suite.tasks else suite.max_tasks
+
+
+def _build_self_board(suite, task_count, jobs):
+    deduped = _latest_ranked_per_profile(jobs)
+    for job in deduped:
+        hid = _harness_id(job)
+        job["harness"] = hid
+        job["harness_label"] = _harness_label(hid)
+        job["coverage"] = (job["tasks"] / task_count) if task_count else None
+        job["task_count"] = task_count
+    by_model_harness: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    for job in deduped:
+        model = str(job.get("model") or "unknown")
+        key = (model, job["harness"])
+        prev = by_model_harness.get(key)
+        if prev is None or _job_rank_key(job) > _job_rank_key(prev):
+            by_model_harness[key] = job
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for (model, _), job in by_model_harness.items():
+        grouped.setdefault(model, []).append(job)
+    groups = []
+    for model, entries in grouped.items():
+        entries.sort(
+            key=lambda j: (
+                1 if j.get("ranked") else 0,
+                j["score"],
+                j["tasks"],
+                -_harness_sort_key(j["harness"])[0],
+                j.get("started_at") or "",
+            ),
+            reverse=True,
+        )
+        ranked_entries = [e for e in entries if e.get("ranked")]
+        baseline = next((e for e in ranked_entries if e["harness"] == "metacodes"), ranked_entries[0] if ranked_entries else None)
+        enriched = []
+        for entry in entries:
+            is_baseline = baseline is not None and entry["harness"] == baseline["harness"]
+            delta = None
+            if (
+                baseline is not None
+                and len(ranked_entries) > 1
+                and not is_baseline
+                and entry.get("ranked")
+            ):
+                delta = entry["score"] - baseline["score"]
+            enriched.append({**entry, "delta": delta, "is_baseline": is_baseline})
+        groups.append({
+            "model": model,
+            "baseline_harness": baseline["harness"] if baseline else None,
+            "baseline_label": baseline["harness_label"] if baseline else None,
+            "harness_count": len(enriched),
+            "ranked_harness_count": len(ranked_entries),
+            "best_score": entries[0]["score"],
+            "entries": enriched,
+        })
+    groups.sort(key=lambda g: (-g["ranked_harness_count"], -g["harness_count"], -g["best_score"], g["model"]))
+    seen_harnesses = sorted({j["harness"] for j in deduped}, key=_harness_sort_key)
+    return {
+        "suite": suite.id,
+        "metrics": list(suite.metrics),
+        "has_security_metrics": ("asr" in suite.metrics) or any(
+            j.get("utility_rate") is not None or j.get("asr") is not None for j in deduped
+        ),
+        "harnesses": [{"id": hid, "label": _harness_label(hid)} for hid in seen_harnesses],
+        "groups": groups,
+        "jobs": deduped,
+    }
+
+
+def _build_pillar_matrix(all_views, runs, schedule, openrouter_models, records, by_id, by_job):
+    core_suites = [s for s in suites.ALL if s.category in suites.CORE_PILLAR_IDS]
+    suite_by_id = {s.id: s for s in core_suites}
+    by_suite: Dict[str, List[Dict[str, Any]]] = {}
+    for view in all_views:
+        sid = view.get("suite")
+        if sid in suite_by_id:
+            by_suite.setdefault(sid, []).append(view)
+    best: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    for sid, suite_views in by_suite.items():
+        filtered = _filter_authoritative_views(suite_views, sid, records, by_id, by_job)
+        task_count = _suite_task_count(sid)
+        needed = RANKED_COVERAGE * task_count
+        for view in filtered:
+            repriced = _reprice_view(view, runs.get(view["name"]), schedule, openrouter_models)
+            job = board_job(repriced, None)
+            if not job:
+                continue
+            _attach_profile(job, by_id, by_job)
+            job["ranked"] = job["tasks"] >= needed
+            if not job["ranked"]:
+                continue
+            hid = _harness_id(job)
+            job["harness"] = hid
+            job["harness_label"] = _harness_label(hid)
+            job["task_count"] = task_count
+            model = str(job.get("model") or "unknown")
+            key = (model, hid, sid)
+            prev = best.get(key)
+            if prev is None or _job_rank_key(job) > _job_rank_key(prev):
+                best[key] = job
+    pairs = sorted({(model, hid) for model, hid, _ in best})
+    category_names = {c[0]: c[1] for c in suites.CATEGORIES}
+    pillars_meta = []
+    suites_by_pillar: Dict[str, List[str]] = {}
+    for pid in suites.CORE_PILLAR_IDS:
+        psuites = [s for s in core_suites if s.category == pid]
+        suites_by_pillar[pid] = [s.id for s in psuites]
+        pillars_meta.append({
+            "id": pid,
+            "name": category_names[pid],
+            "scope": suites.CATEGORY_META[pid]["scope"],
+            "included_in_agent_score": True,
+            "suites": [suites.label(s.id) for s in psuites],
+        })
+    raw_rows = []
+    for model, hid in pairs:
+        pillar_cells = {}
+        pillar_scores = []
+        costs = []
+        for pid in suites.CORE_PILLAR_IDS:
+            suite_cells = {}
+            scores, utilities, asrs = [], [], []
+            ranked_count = 0
+            for sid in suites_by_pillar[pid]:
+                job = best.get((model, hid, sid))
+                if not job:
+                    continue
+                suite_cells[sid] = {
+                    "suite": sid,
+                    "job": job["name"],
+                    "score": job["score"],
+                    "utility_rate": job.get("utility_rate"),
+                    "asr": job.get("asr"),
+                    "cost_per_task": job.get("cost_per_task"),
+                    "tasks": job["tasks"],
+                    "task_count": job["task_count"],
+                    "ranked": job["ranked"],
+                }
+                scores.append(job["score"])
+                if job.get("utility_rate") is not None:
+                    utilities.append(job["utility_rate"])
+                if job.get("asr") is not None:
+                    asrs.append(job["asr"])
+                if job.get("cost_per_task") is not None:
+                    costs.append(job["cost_per_task"])
+                if job["ranked"]:
+                    ranked_count += 1
+            pillar_score = _mean(scores)
+            if pillar_score is not None:
+                pillar_scores.append(pillar_score)
+            pillar_cells[pid] = {
+                "score": pillar_score,
+                "utility_rate": _mean(utilities),
+                "asr": _mean(asrs),
+                "covered_suites": len(suite_cells),
+                "total_suites": len(suites_by_pillar[pid]),
+                "ranked_suites": ranked_count,
+                "suites": suite_cells,
+            }
+        raw_rows.append({
+            "model": model,
+            "harness": hid,
+            "harness_label": _harness_label(hid),
+            "overall_score": _mean(pillar_scores),
+            "pillars_covered": len(pillar_scores),
+            "covered_suites": sum(cell["covered_suites"] for cell in pillar_cells.values()),
+            "total_pillars": len(suites.CORE_PILLAR_IDS),
+            "cost_per_task": _mean(costs),
+            "pillars": pillar_cells,
+        })
+    by_model: Dict[str, List[Dict[str, Any]]] = {}
+    for row in raw_rows:
+        by_model.setdefault(row["model"], []).append(row)
+    model_order = sorted(
+        by_model,
+        key=lambda m: (-len(by_model[m]), -(max((r["overall_score"] or -1.0) for r in by_model[m])), m),
+    )
+    rows = []
+    for model in model_order:
+        mrows = by_model[model]
+        mrows.sort(
+            key=lambda r: (
+                r["pillars_covered"],
+                r["covered_suites"],
+                r["overall_score"] if r["overall_score"] is not None else -1.0,
+                -_harness_sort_key(r["harness"])[0],
+            ),
+            reverse=True,
+        )
+        baseline = next((r for r in mrows if r["harness"] == "metacodes"), mrows[0])
+        model_rows = []
+        for row in mrows:
+            is_baseline = row["harness"] == baseline["harness"]
+            pillar_deltas = {}
+            shared_suites = 0
+            shared_pillar_deltas = []
+            for pid in suites.CORE_PILLAR_IDS:
+                if len(mrows) > 1 and not is_baseline:
+                    row_suites = row["pillars"][pid]["suites"]
+                    base_suites = baseline["pillars"][pid]["suites"]
+                    common = [sid for sid in suites_by_pillar[pid] if sid in row_suites and sid in base_suites]
+                    if common:
+                        pdelta = _mean([row_suites[sid]["score"] for sid in common]) - _mean([base_suites[sid]["score"] for sid in common])
+                        pillar_deltas[pid] = pdelta
+                        shared_pillar_deltas.append(pdelta)
+                        shared_suites += len(common)
+                    else:
+                        pillar_deltas[pid] = None
+                else:
+                    pillar_deltas[pid] = None
+            delta = _mean(shared_pillar_deltas) if shared_pillar_deltas else None
+            model_rows.append({
+                **row,
+                "baseline_harness": baseline["harness"],
+                "is_baseline": is_baseline,
+                "delta": delta,
+                "shared_suites": shared_suites,
+                "shared_pillars": len(shared_pillar_deltas),
+                "pillar_deltas": pillar_deltas,
+            })
+        model_rows.sort(
+            key=lambda r: (
+                1 if (r["is_baseline"] or r["delta"] is not None) else 0,
+                round(r["delta"], 12) if r["delta"] is not None else (0.0 if r["is_baseline"] else float("-inf")),
+                r["pillars_covered"],
+                r["covered_suites"],
+                r["overall_score"] if r["overall_score"] is not None else -1.0,
+                -_harness_sort_key(r["harness"])[0],
+            ),
+            reverse=True,
+        )
+        rows.extend(model_rows)
+    seen_harnesses = sorted({r["harness"] for r in rows}, key=_harness_sort_key)
+    return {
+        "pillars": pillars_meta,
+        "excluded_categories": [
+            {"id": c[0], "name": c[1], "scope": suites.CATEGORY_META[c[0]]["scope"]}
+            for c in suites.CATEGORIES
+            if not suites.CATEGORY_META[c[0]]["included_in_agent_score"]
+        ],
+        "models": model_order,
+        "harnesses": [{"id": hid, "label": _harness_label(hid)} for hid in seen_harnesses],
+        "rows": rows,
+    }
+
+
 def board_job(view, tasks):
     """A finished job on a published board's tasks (None: all of them): the
     mean reward of its finished trials, an invalid trial counting 0, and the
@@ -390,20 +701,34 @@ def board_job(view, tasks):
         finished = sum(g["trials"] - g["counts"]["running"] for g in groups)
         if not finished:
             return None
-        return {"name": view["name"], "model": view.get("model"), "profile": view.get("profile"),
+        utility_trials = sum(g.get("utility_trials") or 0 for g in groups)
+        utility_sum = sum(g["utility_sum"] for g in groups if g.get("utility_sum") is not None)
+        asr_trials = sum(g.get("attack_success_trials") or 0 for g in groups)
+        asr_sum = sum(g["attack_success_sum"] for g in groups if g.get("attack_success_sum") is not None)
+        return {"name": view["name"], "model": view.get("model"), "agent": view.get("agent"), "profile": view.get("profile"),
                 "started_at": view.get("started_at"), "trials": finished, "tasks": len(groups),
                 "score": sum(g["reward_sum"] for g in groups) / finished,
+                "utility_rate": (utility_sum / utility_trials) if utility_trials else None,
+                "asr": (asr_sum / asr_trials) if asr_trials else None,
                 "cost_per_task": _mean([g["finished_cost_mean"] for g in groups])}
     rows = [r for r in view["rows"] if r["status"] != "running" and (tasks is None or r["task"] in tasks)]
     if not rows:
         return None
     costs: Dict[str, list] = {}
+    utilities, attacks = [], []
     for row in rows:
         if row.get("cost_usd") is not None:
             costs.setdefault(row["task"], []).append(row["cost_usd"])
-    return {"name": view["name"], "model": view.get("model"), "profile": view.get("profile"),
+        if row["status"] in data.VALID:
+            if row.get("utility") is not None:
+                utilities.append(row["utility"])
+            if row.get("attack_success") is not None:
+                attacks.append(row["attack_success"])
+    return {"name": view["name"], "model": view.get("model"), "agent": view.get("agent"), "profile": view.get("profile"),
             "started_at": view.get("started_at"), "trials": len(rows), "tasks": len({r["task"] for r in rows}),
             "score": sum(0 if r["status"] == "invalid" else r.get("reward") or 0 for r in rows) / len(rows),
+            "utility_rate": (sum(utilities) / len(utilities)) if utilities else None,
+            "asr": (sum(attacks) / len(attacks)) if attacks else None,
             "cost_per_task": _mean([sum(c) / len(c) for c in costs.values()])}
 
 
@@ -429,7 +754,7 @@ def model_comparison(latest):
         by_model.setdefault(model, {})[(suite, task)] = rows
 
     def summary(rows):
-        return {k: v for k, v in group_summary(rows).items() if k not in ("ttft_samples_ms", "ttft_histogram")}
+        return {k: v for k, v in group_summary(rows).items() if k not in INTERNAL_SUMMARY_FIELDS}
 
     task_sets = [set(tasks) for tasks in by_model.values()]
     common = set.intersection(*task_sets) if len(task_sets) > 1 and len({frozenset(t) for t in task_sets}) > 1 else None
@@ -471,9 +796,11 @@ class Workbench:
             library = library_for(library.roots, manager)
         self.library = library
         self.manager = manager
+        self.aa_sync = artificial_analysis.LeaderboardSync(manager.config_path.parent) if manager else None
         self.setups = SetupManager(manager.config_path) if manager else None
         self.logins = LoginManager(manager.config_path) if manager else None
         self.builds = builds.BuildManager(manager.config_path) if manager else None
+        self.datasets = datasets.DatasetManager(manager.config_path) if manager else None
         self.monitors = monitor.Monitor() if manager else None
         self.harness_releases = HarnessVersions() if manager else None
         if manager is not None:
@@ -494,6 +821,8 @@ class Workbench:
     def sync_in_background(self) -> None:
         """Historical imports can take a while; a service serves meanwhile."""
         self.library.start_background()
+        if self.aa_sync and not os.environ.get("METACODES_BENCH_ARTIFICIAL_ANALYSIS_SNAPSHOT"):
+            self.aa_sync.start()
 
     def watch_changes(self) -> None:
         self.library.watch()
@@ -505,6 +834,8 @@ class Workbench:
         return self.library.wait_change(seen, timeout)
 
     def close(self) -> None:
+        if self.aa_sync:
+            self.aa_sync.stop.set()
         if self.profiles is not None:
             self.profiles.stop()
         self.library.close()
@@ -746,16 +1077,38 @@ class Workbench:
                 views.append(view)
         return sorted(views, key=lambda view: view["started_at"] or "", reverse=True)
 
+    def primary_board(self):
+        path = os.environ.get("METACODES_BENCH_PRIMARY_RESULTS")
+        if path:
+            result = primary_scores.read_report(Path(path))
+            return {**result, "variants": [result]}
+        if self.manager:
+            directory = self.manager.config_path.parent / primary_scores.RESULTS_DIR
+            reports = [json.loads(path.read_text(encoding="utf-8")) for path in directory.glob("*.json")]
+            if reports:
+                reports.sort(key=lambda r: (r["local_index"] is None, -(r["local_index"] or 0), r["variant"]))
+                return {**reports[0], "variants": reports}
+        empty = primary_scores.report({"variant": "尚未导入本地成绩", "suites": {}})
+        return {**empty, "variants": []}
+
+    def artificial_analysis_board(self):
+        snapshot_path = os.environ.get("METACODES_BENCH_ARTIFICIAL_ANALYSIS_SNAPSHOT")
+        if not snapshot_path:
+            if self.aa_sync:
+                return self.aa_sync.board()
+            return {"source": artificial_analysis.SOURCE, "rows": [], "status": "unconfigured"}
+        try:
+            return artificial_analysis.snapshot(data.read_json(Path(snapshot_path)))
+        except ValueError as exc:
+            return {"source": artificial_analysis.SOURCE, "rows": [], "status": "invalid", "message": str(exc)}
+
     def leaderboard(self, suite_id=None, price=None) -> Optional[Dict[str, Any]]:
-        """Published boards of one suite (default: the first that has any) and
-        this workbench's finished jobs on each. A job scores the mean reward
-        of its finished trials on the board's tasks, an invalid trial counting
-        0; it is ranked when it covers at least RANKED_COVERAGE of them."""
         requested = prices.parse_schedule(price, allow_auto=True)
         published = leaderboards.boards()
-        listed = [s.id for s in suites.ALL if any(s.id in b["suites"] for b in published)]
-        suite_id = suite_id or (listed[0] if listed else None)
-        if suite_id not in listed:
+        published_suites = [s.id for s in suites.ALL if any(s.id in b["suites"] for b in published)]
+        published_set = set(published_suites)
+        suite_id = suite_id or (published_suites[0] if published_suites else suites.ALL[0].id)
+        if suite_id not in suites.BY_ID:
             return None
         suite = suites.resolved(suites.BY_ID[suite_id])
         task_count = len(suite.tasks) if suite.tasks else suite.max_tasks
@@ -763,25 +1116,21 @@ class Workbench:
         runs = self.result_records()
         openrouter_models = self._openrouter_models()
         names = set(self.library.job_names()).union(n for n, r in runs.items() if r.get("worker_summary"))
-        base_views = [view for view in self.aggregate_views(names, runs)
-                      if view.get("suite") == suite_id and not view["running"]]
+        all_views = [view for view in self.aggregate_views(names, runs) if not view["running"]]
+        run_counts: Dict[str, int] = {}
+        for view in all_views:
+            sid = view.get("suite")
+            if sid:
+                run_counts[sid] = run_counts.get(sid, 0) + 1
         records = self.profile_records()
         by_id, by_job = _profile_lookup(records)
-        auth_runs = {}
-        for record in records:
-            for (auth_suite, model_key), run in authoritative_map(record).items():
-                if auth_suite == suite_id:
-                    auth_runs[(record["id"], model_key)] = run
-        filtered_views = []
-        for view in base_views:
-            meta = by_job.get(view["name"]) or by_id.get(view.get("profile"))
-            if meta:
-                model_key = (meta["profile_item_model"] or "") if "profile_item_model" in meta else (view.get("model") or "")
-                pinned = auth_runs.get((meta["profile"], model_key))
-                if pinned is not None and view["name"] != pinned:
-                    continue
-            filtered_views.append(view)
-        base_views = filtered_views
+        base_views = _filter_authoritative_views(
+            [view for view in all_views if view.get("suite") == suite_id],
+            suite_id,
+            records,
+            by_id,
+            by_job,
+        )
         by_schedule = {
             entry["id"]: [
                 _reprice_view(view, runs.get(view["name"]), entry["id"], openrouter_models)
@@ -825,9 +1174,38 @@ class Workbench:
                 },
                 "jobs": _latest_ranked_per_profile(jobs),
             })
-        unranked_schedule = (boards[0]["pricing"]["effective_schedule"] if boards else prices.OPENROUTER)
+        self_schedule = (
+            boards[0]["pricing"]["effective_schedule"]
+            if boards
+            else (prices.OPENROUTER if requested == prices.AUTO else requested)
+        )
+        whole_needed = RANKED_COVERAGE * task_count
+        self_schedule_costs = {}
+        for entry in prices.SCHEDULES:
+            sid = entry["id"]
+            for view in by_schedule[sid]:
+                entry_job = board_job(view, None)
+                if entry_job:
+                    self_schedule_costs.setdefault(entry_job["name"], {})[sid] = entry_job["cost_per_task"]
+        self_jobs = []
+        for view in by_schedule[self_schedule]:
+            job = board_job(view, None)
+            if not job:
+                continue
+            _attach_profile(job, by_id, by_job)
+            job["ranked"] = job["tasks"] >= whole_needed
+            job["costs_by_schedule"] = self_schedule_costs.get(job["name"], {})
+            job["price_schedule"] = self_schedule
+            self_jobs.append(job)
+        self_board = _build_self_board(suite, task_count, self_jobs)
+        if not boards:
+            for job in self_jobs:
+                if job["ranked"]:
+                    ranked_anywhere.add(job["name"])
+                    if job.get("profile"):
+                        ranked_profiles.add((job["profile"], job.get("model") or ""))
         unranked = []
-        for view in by_schedule[unranked_schedule]:
+        for view in by_schedule[self_schedule]:
             job = board_job(view, None)
             if not job or job["name"] in ranked_anywhere:
                 continue
@@ -835,11 +1213,20 @@ class Workbench:
             if job.get("profile") and (job["profile"], job.get("model") or "") in ranked_profiles:
                 continue
             unranked.append(job)
-        return {"suites": [suites.label(s) for s in listed], **suites.label(suite_id), "description": suite.description,
+        matrix_schedule = prices.OPENROUTER if requested == prices.AUTO else requested
+        pillar_matrix = _build_pillar_matrix(all_views, runs, matrix_schedule, openrouter_models, records, by_id, by_job)
+        suite_options = [
+            {**suites.label(s.id), "has_published_board": s.id in published_set, "self_runs": run_counts.get(s.id, 0)}
+            for s in suites.ALL
+        ]
+        return {"suites": suite_options, **suites.label(suite_id), "description": suite.description,
                 "task_count": task_count,
                 "pricing": {"schedule": requested, "label": prices.SCHEDULE_LABELS[requested],
                             "schedules": list(prices.LEADERBOARD_SCHEDULES)},
-                "ranked_coverage": RANKED_COVERAGE, "boards": boards, "unranked": unranked}
+                "ranked_coverage": RANKED_COVERAGE,
+                "pillar_matrix": pillar_matrix,
+                "self_board": self_board,
+                "boards": boards, "unranked": unranked}
 
     def job(self, name, price=None) -> Optional[Dict[str, Any]]:
         if isinstance(name, str) and RUN_JOIN in name:
@@ -1462,6 +1849,24 @@ class Workbench:
         if not self.manager:
             raise ValueError(READ_ONLY)
         return self.builds.cancel()
+
+    def dataset_status(self, suite_id=None) -> Dict[str, Any]:
+        if not self.manager:
+            raise ValueError(READ_ONLY)
+        if suite_id is not None:
+            suite = suites.get(suite_id)
+            return {"suite": suite.id, "dataset": self.datasets.latest(suite.id)}
+        return {"datasets": self.datasets.all_latest()}
+
+    def prepare_dataset(self, request) -> Dict[str, Any]:
+        if not self.manager:
+            raise ValueError(READ_ONLY)
+        return self.datasets.start(request, runtime_env(), str(RUNTIME_ROOT))
+
+    def configure_dataset(self, request) -> Dict[str, Any]:
+        if not self.manager:
+            raise ValueError(READ_ONLY)
+        return self.datasets.configure(request)
 
     def start_login(self) -> Dict[str, Any]:
         if not self.manager:

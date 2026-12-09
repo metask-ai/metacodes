@@ -41,12 +41,14 @@ Contract tests: `bench/tests/test_harbor_adapter.py` (part of
    so no `kgd` service is started or left running into the verifier.
 3. **Collect.** The NDJSON output and stderr go straight to files in
    `/logs/agent` (no pipes: a process that outlives metacodes cannot hold the
-   trial open), the session transcript is copied there, and Harbor copies the
+   trial open), the session transcript is copied there every 5 seconds while
+   metacodes runs and once more when it exits, and Harbor copies the
    directory back. The adapter converts them to an
    ATIF `trajectory.json` (one step per model turn, tool results attached to
    their call) and fills Harbor's token and cost counters. A trial Harbor
-   killed on timeout becomes a one-step trajectory with stop reason
-   `killed_no_result`.
+   killed on timeout keeps the steps of the last transcript copy, its turns,
+   tool calls and tokens counted from the events streamed so far, and ends
+   with a `system` step; its stop reason is `killed_no_result`.
 
 ## The bundle
 

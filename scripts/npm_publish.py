@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import shutil
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -20,11 +22,14 @@ import agentcore_contract as contract  # noqa: E402  (same directory, stdlib onl
 from release_common import CutError  # noqa: E402  (same directory, stdlib only)
 
 SCOPE = "@metask-labs"
+GITHUB_REPOSITORY = "metask-ai/metacodes"
 REPOSITORY = {"type": "git", "url": "git+https://github.com/metask-ai/metacodes.git"}
 HOMEPAGE = "https://github.com/metask-ai/metacodes"
 AUTHOR = "Metask Lab"
 LICENSE = "MIT"
 PLACEHOLDER_VERSION = "0.0.0-placeholder"
+REGISTRY_POLL_SECONDS = 10
+REGISTRY_POLL_ATTEMPTS = 60
 MINIMUM_NPM = (11, 5, 1)
 STABLE_VERSION = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 NPM_PLATFORMS: Dict[str, Tuple[str, str]] = {
@@ -34,7 +39,7 @@ NPM_PLATFORMS: Dict[str, Tuple[str, str]] = {
     "aarch64-linux-gnu": ("linux", "arm64"),
     "x86_64-windows-gnu": ("win32", "x64"),
 }
-POSIX_TARGETS = ("aarch64-macos", "x86_64-macos", "x86_64-linux-gnu", "aarch64-linux-gnu")
+TARGETS = ("aarch64-macos", "x86_64-macos", "x86_64-linux-gnu", "aarch64-linux-gnu", "x86_64-windows-gnu")
 PLAN_FILE = "packages.json"
 
 AGENTCORE_LOADER = """'use strict';
@@ -94,8 +99,8 @@ class Product:
     targets: Tuple[str, ...]
 
 
-AGENTCORE = Product("agentcore", "Embed the metacodes agent runtime (AgentCore C ABI) in Node.js", POSIX_TARGETS)
-METACODES = Product("metacodes", "metacodes, the coding agent CLI", POSIX_TARGETS + ("x86_64-windows-gnu",))
+AGENTCORE = Product("agentcore", "Embed the metacodes agent runtime (AgentCore C ABI) in Node.js", TARGETS)
+METACODES = Product("metacodes", "metacodes, the coding agent CLI", TARGETS)
 PRODUCTS = (AGENTCORE, METACODES)
 
 
@@ -362,10 +367,10 @@ def dist_tag(version: str) -> str:
     return "latest" if STABLE_VERSION.match(version) else "next"
 
 
-def publish(directory: Path, dry_run: bool, runner: Runner = run) -> List[str]:
+def publish(directory: Path, dry_run: bool, runner: Runner = run, manual: bool = False, attached: Runner = run_attached) -> List[str]:
     plan = read_plan(directory)
     if not dry_run:
-        if npm_version(runner) < MINIMUM_NPM:
+        if not manual and npm_version(runner) < MINIMUM_NPM:
             raise NpmError(f"trusted publishing needs npm {'.'.join(map(str, MINIMUM_NPM))} or newer")
         unstable = [f"{entry['name']}@{entry['version']}" for entry in plan if not STABLE_VERSION.match(entry["version"])]
         if unstable:
@@ -377,15 +382,65 @@ def publish(directory: Path, dry_run: bool, runner: Runner = run) -> List[str]:
             done.append(f"{spec} already published")
             continue
         argv = [npm(), "publish", str((directory / entry["file"]).resolve()), "--access", "public", "--tag", dist_tag(entry["version"])]
-        argv.append("--dry-run" if dry_run else "--provenance")
-        result = runner(argv, None)
+        if dry_run:
+            argv.append("--dry-run")
+        elif not manual:
+            argv.append("--provenance")
+        result = (attached if manual and not dry_run else runner)(argv, None)
         if result.returncode != 0:
-            raise NpmError(f"npm publish {spec} failed: {result.stderr.strip()}")
+            raise NpmError(f"npm publish {spec} failed: {(result.stderr or '').strip()}")
         done.append(f"{spec} {'checked' if dry_run else 'published'}")
     return done
 
 
-def bootstrap(runner: Runner = run, attached: Runner = run_attached) -> List[str]:
+def release_patterns(tag: str) -> List[str]:
+    if tag.startswith("agentcore-v"):
+        names = [f"metacodes-node-*-{target}.tgz" for target in AGENTCORE.targets]
+    else:
+        names = [f"metacodes-[0-9]*-{target}{'.zip' if target.endswith('windows-gnu') else '.tar.gz'}" for target in METACODES.targets]
+    return [pattern for name in names for pattern in (name, name + ".sha256")]
+
+
+def verify_checksums(dist: Path) -> List[str]:
+    checked = []
+    for sidecar in sorted(dist.glob("*.sha256")):
+        target = dist / sidecar.name[: -len(".sha256")]
+        if not target.is_file():
+            continue
+        expected = sidecar.read_text(encoding="utf-8").split()[0]
+        if hashlib.sha256(target.read_bytes()).hexdigest() != expected:
+            raise NpmError(f"{target.name} does not match {sidecar.name}")
+        checked.append(f"{target.name} sha256 ok")
+    return checked
+
+
+def fetch(tags: Sequence[str], dist: Path, attached: Runner = run_attached) -> List[str]:
+    dist.mkdir(parents=True, exist_ok=True)
+    for tag in tags:
+        argv = [shutil.which("gh") or "gh", "release", "download", tag, "-R", GITHUB_REPOSITORY, "-D", str(dist), "--skip-existing"]
+        for pattern in release_patterns(tag):
+            argv += ["-p", pattern]
+        if attached(argv, None).returncode != 0:
+            raise NpmError(f"gh release download {tag} failed")
+    return verify_checksums(dist)
+
+
+def deprecated(name: str, version: str, runner: Runner = run) -> bool:
+    result = runner([npm(), "view", f"{name}@{version}", "deprecated", "--json"], None)
+    if result.returncode != 0:
+        raise NpmError(f"npm view {name}@{version} deprecated failed: {result.stderr.strip()}")
+    return bool(result.stdout.strip())
+
+
+def wait_until_published(name: str, version: str, runner: Runner = run, sleep: Callable[[float], None] = time.sleep) -> None:
+    for _ in range(REGISTRY_POLL_ATTEMPTS):
+        if published(name, version, runner):
+            return
+        sleep(REGISTRY_POLL_SECONDS)
+    raise NpmError(f"{name}@{version} is still not visible on the registry after {REGISTRY_POLL_ATTEMPTS * REGISTRY_POLL_SECONDS} seconds; run bootstrap again later")
+
+
+def bootstrap(runner: Runner = run, attached: Runner = run_attached, sleep: Callable[[float], None] = time.sleep) -> List[str]:
     done = []
     for name in all_package_names():
         if published(name, PLACEHOLDER_VERSION, runner):
@@ -397,9 +452,14 @@ def bootstrap(runner: Runner = run, attached: Runner = run_attached) -> List[str
             (directory / "README.md").write_text(f"`{name}` is published by https://github.com/metask-ai/metacodes. This placeholder holds no code.\n", encoding="utf-8")
             if attached([npm(), "publish", "--access", "public", "--tag", "placeholder"], directory).returncode != 0:
                 raise NpmError(f"npm publish {name} failed")
+        done.append(f"{name} reserved")
+    for name in all_package_names():
+        wait_until_published(name, PLACEHOLDER_VERSION, runner, sleep)
+        if deprecated(name, PLACEHOLDER_VERSION, runner):
+            continue
         if attached([npm(), "deprecate", f"{name}@{PLACEHOLDER_VERSION}", "Placeholder with no code; install a released version"], None).returncode != 0:
             raise NpmError(f"npm deprecate {name} failed")
-        done.append(f"{name} reserved")
+        done.append(f"{name}@{PLACEHOLDER_VERSION} deprecated")
     return done
 
 
@@ -414,6 +474,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     publish_parser = commands.add_parser("publish")
     publish_parser.add_argument("--packages", type=Path, required=True)
     publish_parser.add_argument("--dry-run", action="store_true")
+    publish_parser.add_argument("--manual", action="store_true")
+    fetch_parser = commands.add_parser("fetch")
+    fetch_parser.add_argument("--tag", action="append", required=True)
+    fetch_parser.add_argument("--dist", type=Path, required=True)
     commands.add_parser("bootstrap")
     commands.add_parser("names")
     args = parser.parse_args(argv)
@@ -422,7 +486,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.command == "stage":
             lines = [f"{entry['name']}@{entry['version']} {entry['file']}" for entry in pack(stage(args.dist, args.work, root, ("agentcore", "metacodes") if args.product == "all" else (args.product,)), args.out)]
         elif args.command == "publish":
-            lines = publish(args.packages, args.dry_run)
+            lines = publish(args.packages, args.dry_run, manual=args.manual)
+        elif args.command == "fetch":
+            lines = fetch(args.tag, args.dist)
         elif args.command == "bootstrap":
             lines = bootstrap()
         else:

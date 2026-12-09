@@ -58,7 +58,10 @@ Where it goes:
                       check)
   --force             also replace foreign files at --prefix or another launcher
   --release-base URL  mirror of https://github.com/metask-ai/metacodes/releases;
-                      the install records it and `metacodes update` keeps using it
+                      the install records it and `metacodes update` keeps using it.
+                      With an ARCHIVE nothing is downloaded from it, it is only
+                      recorded (e.g. https://metacode.metask-ai.com/metacodes,
+                      which `metacodes update` reads through its latest.txt)
   -h, --help          this text
 
 Rerunning over an install of this product replaces its version and keeps its
@@ -344,6 +347,7 @@ main() {
   uninstall=0
   source_dir=""
   from_release=0
+  base_given=0
   base="https://github.com/$repo/releases"
 
   while [ $# -gt 0 ]; do
@@ -361,7 +365,7 @@ main() {
       --dev) dev=1; shift ;;
       --uninstall) uninstall=1; shift ;;
       --source) [ $# -ge 2 ] || die "--source needs a checkout"; source_dir=$2; dev=1; shift 2 ;;
-      --release-base) [ $# -ge 2 ] || die "--release-base needs a URL"; base=${2%/}; shift 2 ;;
+      --release-base) [ $# -ge 2 ] || die "--release-base needs a URL"; base=${2%/}; base_given=1; shift 2 ;;
       -h|--help) usage; exit 0 ;;
       -*) die "unknown option $1 (see --help)" ;;
       *) [ -z "$unit" ] || die "one release archive or unit, not two"; unit=$1; shift ;;
@@ -488,11 +492,13 @@ main() {
   [ -n "$allow_downgrade" ] && [ "$unit_guards" = 1 ] && set -- "$@" --allow-downgrade
   # Where `metacodes update` will look next: the checkout that built a --dev
   # unit, or the base a published release came from. An archive or unit named
-  # on the command line records nothing, so the install keeps what it had.
+  # on the command line records the --release-base it was given (the CloudBase
+  # installer names its own), and without one nothing, so the install keeps
+  # what it had.
   if [ "$unit_sources" = 1 ]; then
     if [ "$dev" = 1 ]; then
       set -- "$@" --checkout "$source_dir"
-    elif [ "$from_release" = 1 ]; then
+    elif [ "$from_release" = 1 ] || [ "$base_given" = 1 ]; then
       set -- "$@" --release-base "$base"
     fi
   fi

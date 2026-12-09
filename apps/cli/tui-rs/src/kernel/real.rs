@@ -1,0 +1,3338 @@
+use std::ffi::c_void;
+use std::mem::size_of;
+use std::panic::AssertUnwindSafe;
+use std::panic::catch_unwind;
+use std::path::PathBuf;
+use std::process::Child;
+use std::process::Command;
+use std::ptr;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::thread::JoinHandle;
+
+use agentcore_sys as sys;
+use agentcore_sys::raw;
+
+use super::CoreEvent;
+use super::Kernel;
+use super::KernelMsg;
+use super::KernelSink;
+use super::RunEnd;
+use super::RunOutcome;
+use super::SessionInfo;
+use super::StopReason;
+use super::UiRequest;
+use super::UiResponse;
+use super::event::SavedMessage;
+use super::event::SavedPage;
+use super::protections::AbandonedNotice;
+use super::protections::Reopen;
+use super::protections::ReopenSteps;
+use super::protections::RunJournal;
+use super::protections::RunSource;
+use super::protections::StallGate;
+
+const SAVED_PAGE: usize = 1000;
+pub const CREDENTIAL_ORIGIN: &str = "from shell";
+
+pub const RUN_STACK_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_TURNS: u32 = 400;
+
+pub fn max_turns_from(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_MAX_TURNS)
+}
+
+pub fn kernel_log(verbose: bool, stderr_is_terminal: bool) -> KernelLog {
+    match (stderr_is_terminal, verbose) {
+        (true, _) => KernelLog::Suppressed,
+        (false, true) => KernelLog::Verbose,
+        (false, false) => KernelLog::Stderr,
+    }
+}
+
+pub fn kg_service(
+    named: Option<std::ffi::OsString>,
+    install: Option<&std::path::Path>,
+    path: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if named.is_none()
+        && let Some(dir) = install
+    {
+        let beside = dir.join(super::CLI_PROGRAM);
+        if beside.is_file() {
+            return Some(beside);
+        }
+    }
+    let program = super::without_verbatim(PathBuf::from(
+        named.unwrap_or_else(|| super::CLI_PROGRAM.into()),
+    ));
+    if program.is_absolute() {
+        return program.is_file().then_some(program);
+    }
+    if program.components().count() > 1 {
+        return None;
+    }
+    std::env::split_paths(&path?)
+        .map(|dir| super::without_verbatim(dir.join(&program)))
+        .find(|candidate| candidate.is_absolute() && candidate.is_file())
+}
+
+pub fn cost_budget_from(value: Option<&str>) -> Option<f64> {
+    value
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|b| *b > 0.0)
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionSwitches {
+    pub project_instructions: bool,
+    pub background_job_notifications: bool,
+    pub session_start_date: bool,
+    pub configured_mcp: bool,
+    pub defer_mcp_tools: bool,
+    pub model_tiers: Option<serde_json::Value>,
+    pub host_command: Option<String>,
+}
+
+impl SessionSwitches {
+    pub fn cli() -> Self {
+        SessionSwitches {
+            project_instructions: true,
+            background_job_notifications: true,
+            session_start_date: true,
+            configured_mcp: true,
+            defer_mcp_tools: true,
+            model_tiers: None,
+            host_command: Some(invoked_command(
+                std::env::var_os(INVOKED_COMMAND_ENV),
+                std::env::args_os().next().as_deref(),
+            )),
+        }
+    }
+}
+
+pub const MCP_RECONNECT_COMMAND: &str = "/mcp reconnect";
+
+pub const MCP_WAIT_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+pub fn mcp_settled(describe: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(describe)
+        .map(|v| v["configured"]["state"].as_str() != Some("connecting"))
+        .unwrap_or(true)
+}
+
+type McpDescribe = unsafe extern "C" fn(
+    *mut raw::metask_agentcore_runtime,
+    *mut raw::metask_agentcore_owned_bytes_v1,
+    *mut raw::metask_agentcore_owned_bytes_v1,
+) -> u32;
+
+fn mcp_settled_now(
+    api: &sys::Api,
+    runtime: *mut raw::metask_agentcore_runtime,
+    describe: McpDescribe,
+) -> bool {
+    let mut out = api.owned_buffer();
+    let mut error = api.owned_buffer();
+    let status = unsafe { describe(runtime, out.as_mut_ptr(), error.as_mut_ptr()) };
+    status != raw::METASK_AGENTCORE_STATUS_OK || mcp_settled(&buffer_text(&out))
+}
+
+fn wait_for_mcp(
+    api: &sys::Api,
+    runtime: *mut raw::metask_agentcore_runtime,
+    describe: McpDescribe,
+    bridge: &Bridge,
+) -> bool {
+    if mcp_settled_now(api, runtime, describe) {
+        return !bridge.aborting.load(Ordering::SeqCst);
+    }
+    (bridge.sink)(KernelMsg::McpWait(true));
+    while !bridge.aborting.load(Ordering::SeqCst) && !mcp_settled_now(api, runtime, describe) {
+        std::thread::sleep(MCP_WAIT_POLL);
+    }
+    (bridge.sink)(KernelMsg::McpWait(false));
+    !bridge.aborting.load(Ordering::SeqCst)
+}
+
+pub fn follow_mcp_request(root: &str, additional_directories: &[String]) -> String {
+    serde_json::json!({
+        "workspace_root": root,
+        "cwd": root,
+        "mode": "auto",
+        "additional_directories": additional_directories,
+        "reconnect_command": MCP_RECONNECT_COMMAND,
+    })
+    .to_string()
+}
+
+pub const DEFAULT_COMMAND: &str = "metacodes";
+
+pub use super::INVOKED_COMMAND_ENV;
+pub use super::is_command_name;
+
+pub fn invoked_command(
+    handed_over: Option<std::ffi::OsString>,
+    argv0: Option<&std::ffi::OsStr>,
+) -> String {
+    handed_over
+        .and_then(|name| name.into_string().ok())
+        .filter(|name| is_command_name(name))
+        .unwrap_or_else(|| command_name_of(argv0))
+}
+
+pub fn command_name_of(argv0: Option<&std::ffi::OsStr>) -> String {
+    let named = argv0
+        .and_then(|path| std::path::Path::new(path).file_name())
+        .and_then(|name| name.to_str())
+        .map(|name| {
+            if cfg!(windows) {
+                for extension in [".exe", ".cmd"] {
+                    if name.len() > extension.len()
+                        && name.is_char_boundary(name.len() - extension.len())
+                        && name[name.len() - extension.len()..].eq_ignore_ascii_case(extension)
+                    {
+                        return &name[..name.len() - extension.len()];
+                    }
+                }
+            }
+            name
+        })
+        .filter(|name| is_command_name(name));
+    named.unwrap_or(DEFAULT_COMMAND).to_string()
+}
+
+pub fn run_policy_request(
+    budget: Option<f64>,
+    overrides: &super::RequestOverrides,
+) -> Option<String> {
+    policy_request(budget, overrides, &SessionSwitches::default())
+}
+
+pub fn policy_request(
+    budget: Option<f64>,
+    overrides: &super::RequestOverrides,
+    switches: &SessionSwitches,
+) -> Option<String> {
+    let mut request = serde_json::Map::new();
+    for (name, on) in [
+        ("project_instructions", switches.project_instructions),
+        (
+            "background_job_notifications",
+            switches.background_job_notifications,
+        ),
+        ("session_start_date", switches.session_start_date),
+        ("configured_mcp", switches.configured_mcp),
+        ("defer_mcp_tools", switches.defer_mcp_tools),
+    ] {
+        if on {
+            request.insert(name.into(), serde_json::Value::Bool(true));
+        }
+    }
+    if let Some(tiers) = &switches.model_tiers {
+        request.insert("model_tiers".into(), tiers.clone());
+    }
+    if let Some(command) = switches.host_command.as_ref().filter(|c| !c.is_empty()) {
+        request.insert("host_command".into(), serde_json::json!(command));
+    }
+    if let Some(budget) = budget {
+        request.insert("cost_budget_usd".into(), serde_json::json!(budget));
+    }
+    if !overrides.is_empty() {
+        request.insert(
+            "request_overrides".into(),
+            serde_json::json!({
+                "temperature": overrides.temperature,
+                "top_p": overrides.top_p,
+                "max_tokens": overrides.max_tokens,
+            }),
+        );
+    }
+    (!request.is_empty()).then(|| serde_json::Value::Object(request).to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Provider {
+    Anthropic,
+    OpenAi,
+}
+
+impl Provider {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "anthropic" => Some(Provider::Anthropic),
+            "openai" => Some(Provider::OpenAi),
+            _ => None,
+        }
+    }
+
+    fn code(self) -> u32 {
+        match self {
+            Provider::Anthropic => raw::METASK_AGENTCORE_PROVIDER_ANTHROPIC,
+            Provider::OpenAi => raw::METASK_AGENTCORE_PROVIDER_OPENAI,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellPolicy {
+    Disabled,
+    Sandboxed,
+    Unrestricted,
+}
+
+impl ShellPolicy {
+    fn code(self) -> u32 {
+        match self {
+            ShellPolicy::Disabled => raw::METASK_AGENTCORE_SHELL_DISABLED,
+            ShellPolicy::Sandboxed => raw::METASK_AGENTCORE_SHELL_SANDBOXED,
+            ShellPolicy::Unrestricted => raw::METASK_AGENTCORE_SHELL_UNRESTRICTED,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RealConfig {
+    pub state_dir: PathBuf,
+    pub workspace_root: PathBuf,
+    pub provider: Provider,
+    pub base_url: String,
+    pub api_key: crate::route::Secret,
+    pub model: String,
+    pub permission_mode: String,
+    pub shell: ShellPolicy,
+    pub builtin_tools: Vec<String>,
+    pub allowed_tools: Vec<String>,
+    pub persist_transcript: bool,
+    pub resume_session_id: Option<String>,
+    pub new_session_id: Option<String>,
+    pub max_turns: u32,
+    pub cost_budget_usd: Option<f64>,
+    pub request_overrides: super::RequestOverrides,
+    pub permission_rules: super::PermissionRules,
+    pub model_prices: Vec<crate::app::pricing::ModelPrice>,
+    pub preview: u64,
+    pub startup: Option<crate::route::start::StartInput>,
+    pub route: Option<crate::route::Route>,
+    pub additional_dirs: Vec<String>,
+    pub switches: SessionSwitches,
+    pub full_tools: bool,
+    pub progress_updates: bool,
+    pub stall_gate: StallGate,
+    pub kernel_log: KernelLog,
+    pub kg_service: Option<PathBuf>,
+    pub install_layout: bool,
+    pub workspace_home: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KernelLog {
+    #[default]
+    Suppressed,
+    Stderr,
+    Verbose,
+}
+
+impl RealConfig {
+    pub fn new(
+        state_dir: PathBuf,
+        workspace_root: PathBuf,
+        base_url: String,
+        model: String,
+    ) -> Self {
+        let tools: Vec<String> = DEFAULT_TOOLS.iter().map(|t| t.to_string()).collect();
+        RealConfig {
+            state_dir,
+            workspace_root,
+            provider: Provider::Anthropic,
+            base_url,
+            api_key: crate::route::Secret::default(),
+            model,
+            permission_mode: "default".into(),
+            shell: ShellPolicy::Unrestricted,
+            builtin_tools: tools.clone(),
+            allowed_tools: tools,
+            persist_transcript: true,
+            resume_session_id: None,
+            new_session_id: None,
+            max_turns: DEFAULT_MAX_TURNS,
+            cost_budget_usd: None,
+            request_overrides: super::RequestOverrides::default(),
+            permission_rules: super::PermissionRules::default(),
+            model_prices: Vec::new(),
+            preview: 0,
+            startup: None,
+            route: None,
+            additional_dirs: Vec::new(),
+            switches: SessionSwitches::default(),
+            full_tools: false,
+            progress_updates: false,
+            stall_gate: StallGate::HostDefault,
+            kernel_log: KernelLog::Suppressed,
+            kg_service: None,
+            install_layout: false,
+            workspace_home: super::home_dir(),
+        }
+    }
+
+    pub fn home_text(&self) -> String {
+        self.workspace_home
+            .as_ref()
+            .map(|h| h.display().to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn cli_session(&mut self) {
+        self.full_tools = true;
+        self.switches = SessionSwitches::cli();
+        self.progress_updates = true;
+    }
+
+    pub fn builtins(&self) -> Vec<String> {
+        if self.full_tools {
+            cli_tools(self.preview)
+        } else {
+            self.builtin_tools.clone()
+        }
+    }
+
+    pub fn selected(&self) -> Vec<String> {
+        if self.full_tools {
+            cli_tools(self.preview)
+        } else {
+            self.allowed_tools.clone()
+        }
+    }
+
+    pub fn startup(
+        state_dir: PathBuf,
+        workspace_root: PathBuf,
+        input: crate::route::start::StartInput,
+    ) -> Self {
+        let mut config = RealConfig::new(state_dir, workspace_root, String::new(), String::new());
+        config.max_turns = max_turns_from(input.env.non_empty("METACODES_MAX_TURNS"));
+        config.cost_budget_usd = cost_budget_from(input.env.non_empty("METACODES_COST_BUDGET"));
+        config.startup = Some(input);
+        config.cli_session();
+        config
+    }
+}
+
+const UNBOUND_MODEL: &str = "unbound";
+pub const UNBOUND_BASE_URL: &str = "http://127.0.0.1:9/";
+pub const UNBOUND_KEY: &str = "metacodes-tui-local";
+pub const UNBOUND_REFUSAL: &str = "No model is set up: /login, or configure .env";
+
+pub fn session_base_url<'a>(route_base: Option<&'a str>, configured: &'a str) -> &'a str {
+    match route_base {
+        Some(base) => base,
+        None if configured.is_empty() => UNBOUND_BASE_URL,
+        None => configured,
+    }
+}
+pub const OFFERS_REFRESH: &str = r#"{"refresh":true}"#;
+
+pub const DEFAULT_TOOLS: [&str; 10] = [
+    "Read",
+    "Write",
+    "Edit",
+    "Glob",
+    "Grep",
+    "Bash",
+    "BashOutput",
+    "KillShell",
+    "WebFetch",
+    "AskUserQuestion",
+];
+
+pub const CLI_TOOLS: [&str; 38] = [
+    "Read",
+    "Write",
+    "Edit",
+    "ApplyPatch",
+    "Glob",
+    "Grep",
+    "CodeMap",
+    "FindSymbol",
+    "Bash",
+    "BashOutput",
+    "KillShell",
+    "Monitor",
+    "NotebookEdit",
+    "EnterWorktree",
+    "ExitWorktree",
+    "ListMcpResourcesTool",
+    "ReadMcpResourceTool",
+    "PushNotification",
+    "WebFetch",
+    "WebSearch",
+    "AskUserQuestion",
+    "KgRemember",
+    "KgRecall",
+    "KgContext",
+    "FormalAuditTask",
+    "TaskCreate",
+    "TaskGet",
+    "TaskList",
+    "TaskUpdate",
+    "TaskStop",
+    "TaskOutput",
+    "Task",
+    "TaskBatch",
+    "Agent",
+    "ToolSearch",
+    "CallTool",
+    "ScheduleWakeup",
+    "CronCreate",
+];
+
+pub const CRON_TOOLS: [&str; 4] = ["CronCreate", "CronDelete", "CronList", "ScheduleWakeup"];
+
+pub fn cli_tools(preview: u64) -> Vec<String> {
+    let mut tools: Vec<String> = CLI_TOOLS.iter().map(|t| t.to_string()).collect();
+    for cron in CRON_TOOLS {
+        if !tools.iter().any(|t| t == cron) {
+            tools.push(cron.to_string());
+        }
+    }
+    if preview & crate::app::preview::EXECUTE_CODE != 0 {
+        tools.push("ExecuteCode".to_string());
+    }
+    tools
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelError {
+    pub status: u32,
+    pub detail: String,
+}
+
+impl std::fmt::Display for KernelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.detail.is_empty() {
+            write!(f, "{}", status_name(self.status))
+        } else {
+            write!(f, "{}: {}", status_name(self.status), self.detail)
+        }
+    }
+}
+
+pub fn status_name(status: u32) -> String {
+    let name = match status {
+        raw::METASK_AGENTCORE_STATUS_OK => "Ok",
+        raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT => "InvalidArgument",
+        raw::METASK_AGENTCORE_STATUS_OUT_OF_MEMORY => "OutOfMemory",
+        raw::METASK_AGENTCORE_STATUS_BUSY => "Busy",
+        raw::METASK_AGENTCORE_STATUS_STALE_RUN => "StaleRun",
+        raw::METASK_AGENTCORE_STATUS_TOO_LATE => "TooLate",
+        raw::METASK_AGENTCORE_STATUS_INVALID_STATE => "InvalidState",
+        raw::METASK_AGENTCORE_STATUS_CORE_ERROR => "CoreError",
+        raw::METASK_AGENTCORE_STATUS_CALLBACK_FAILED => "CallbackFailed",
+        raw::METASK_AGENTCORE_STATUS_INTERNAL_ERROR => "InternalError",
+        raw::METASK_AGENTCORE_STATUS_RESOURCE_LIMIT => "ResourceLimit",
+        raw::METASK_AGENTCORE_STATUS_GOAL_CONFLICT => "GoalConflict",
+        raw::METASK_AGENTCORE_STATUS_MESSAGE_POSITION_OUT_OF_RANGE => "PositionOutOfRange",
+        raw::METASK_AGENTCORE_STATUS_NOT_USER_MESSAGE => "NotUserMessage",
+        raw::METASK_AGENTCORE_STATUS_MESSAGE_POSITION_COMPACTED => "PositionCompacted",
+        raw::METASK_AGENTCORE_STATUS_CHECKPOINT_BUDGET_REQUIRED => "CheckpointBudgetRequired",
+        raw::METASK_AGENTCORE_STATUS_LOGICAL_SESSION_CONFLICT => "LogicalSessionConflict",
+        other => return format!("Status{other}"),
+    };
+    name.to_string()
+}
+
+fn stop_reason(code: u32) -> StopReason {
+    match code {
+        raw::METASK_AGENTCORE_STOP_MAX_TURNS => StopReason::MaxTurns,
+        raw::METASK_AGENTCORE_STOP_ABORTED => StopReason::Aborted,
+        raw::METASK_AGENTCORE_STOP_TOOL_ERROR => StopReason::ToolError,
+        raw::METASK_AGENTCORE_STOP_API_ERROR => StopReason::ApiError,
+        raw::METASK_AGENTCORE_STOP_TOOL_LOOP => StopReason::ToolLoop,
+        raw::METASK_AGENTCORE_STOP_CHECKPOINT_BUDGET_EXHAUSTED => {
+            StopReason::CheckpointBudgetExhausted
+        }
+        raw::METASK_AGENTCORE_STOP_CHECKPOINT_RESOURCE_LIMIT => StopReason::CheckpointResourceLimit,
+        raw::METASK_AGENTCORE_STOP_BUDGET => StopReason::Budget,
+        raw::METASK_AGENTCORE_STOP_BACKGROUNDED => StopReason::Backgrounded,
+        _ => StopReason::EndTurn,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Shared<T>(T);
+
+unsafe impl<T> Send for Shared<T> {}
+unsafe impl<T> Sync for Shared<T> {}
+
+struct Bridge {
+    sink: KernelSink,
+    pending: Mutex<Option<mpsc::Sender<UiResponse>>>,
+    session_id: Mutex<Option<String>>,
+    aborting: AtomicBool,
+    abandoned: Mutex<AbandonedNotice>,
+}
+
+impl Bridge {
+    fn note_abandoned(&self, describe: &str) {
+        let fresh = self
+            .abandoned
+            .lock()
+            .ok()
+            .and_then(|mut seen| seen.take_new(describe));
+        if let Some(notice) = fresh {
+            (self.sink)(KernelMsg::Warning(notice));
+        }
+    }
+
+    fn note_run(&self, run: *const raw::metask_agentcore_run_context_v1) {
+        if run.is_null() {
+            return;
+        }
+        let view = unsafe { (*run).session_id };
+        if let Ok(bytes) = unsafe { sys::borrowed_bytes(view) }
+            && !bytes.is_empty()
+            && let Ok(mut slot) = self.session_id.lock()
+        {
+            *slot = Some(String::from_utf8_lossy(bytes).into_owned());
+        }
+    }
+
+    fn cancel_pending(&self) {
+        if let Ok(mut slot) = self.pending.lock() {
+            slot.take();
+        }
+    }
+}
+
+unsafe extern "C" fn on_event(
+    ctx: *mut c_void,
+    run: *const raw::metask_agentcore_run_context_v1,
+    json: raw::metask_agentcore_bytes_view_v1,
+) -> u32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let bridge = unsafe { &*(ctx as *const Bridge) };
+        bridge.note_run(run);
+        let Ok(bytes) = (unsafe { sys::borrowed_bytes(json) }) else {
+            return;
+        };
+        let Ok(text) = std::str::from_utf8(bytes) else {
+            return;
+        };
+        if let Ok(event) = CoreEvent::decode(text) {
+            (bridge.sink)(KernelMsg::Event(event));
+        }
+    }));
+    match result {
+        Ok(()) => raw::METASK_AGENTCORE_EVENT_CONTINUE,
+        Err(_) => raw::METASK_AGENTCORE_EVENT_FATAL,
+    }
+}
+
+unsafe extern "C" fn on_ui_request(
+    ctx: *mut c_void,
+    run: *const raw::metask_agentcore_run_context_v1,
+    json: raw::metask_agentcore_bytes_view_v1,
+    out: *mut raw::metask_agentcore_owned_bytes_v1,
+) -> u32 {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let bridge = unsafe { &*(ctx as *const Bridge) };
+        bridge.note_run(run);
+        let Ok(bytes) = (unsafe { sys::borrowed_bytes(json) }) else {
+            return raw::METASK_AGENTCORE_UI_UNAVAILABLE;
+        };
+        let Ok(request) = std::str::from_utf8(bytes)
+            .map_err(|e| e.to_string())
+            .and_then(UiRequest::decode)
+        else {
+            return raw::METASK_AGENTCORE_UI_UNAVAILABLE;
+        };
+        let (tx, rx) = mpsc::channel();
+        match bridge.pending.lock() {
+            Ok(_) if bridge.aborting.load(Ordering::SeqCst) => {
+                return raw::METASK_AGENTCORE_UI_CANCELLED;
+            }
+            Ok(mut slot) => *slot = Some(tx),
+            Err(_) => return raw::METASK_AGENTCORE_UI_UNAVAILABLE,
+        }
+        let permission = match &request {
+            UiRequest::Permission(permission) => Some(permission.clone()),
+            UiRequest::AskQuestion(_) => None,
+        };
+        (bridge.sink)(KernelMsg::UiRequest(request));
+        let Ok(response) = rx.recv() else {
+            return raw::METASK_AGENTCORE_UI_CANCELLED;
+        };
+        let response = match permission {
+            Some(permission) => permission.widen(response),
+            None => response,
+        };
+        match response.encode() {
+            Some(body) => {
+                unsafe { *out = sys::host_bytes_from_vec(body.into_bytes()) };
+                raw::METASK_AGENTCORE_UI_ANSWERED
+            }
+            None => raw::METASK_AGENTCORE_UI_UNAVAILABLE,
+        }
+    }));
+    result.unwrap_or(raw::METASK_AGENTCORE_UI_FATAL)
+}
+
+unsafe extern "C" fn release_response(
+    _: *mut c_void,
+    bytes: *mut raw::metask_agentcore_owned_bytes_v1,
+) {
+    if bytes.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
+        let _ = sys::release_host_bytes(&mut *bytes);
+    }));
+}
+
+fn view(text: &str) -> raw::metask_agentcore_bytes_view_v1 {
+    sys::bytes_view(text.as_bytes())
+}
+
+fn buffer_text(buffer: &sys::OwnedBuffer) -> String {
+    buffer
+        .as_bytes()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+        .unwrap_or_default()
+}
+
+fn check(status: u32, diagnostic: &sys::OwnedBuffer) -> Result<(), KernelError> {
+    if status == raw::METASK_AGENTCORE_STATUS_OK {
+        Ok(())
+    } else {
+        Err(KernelError {
+            status,
+            detail: buffer_text(diagnostic),
+        })
+    }
+}
+
+struct RuntimeHandle {
+    api: sys::Api,
+    raw: *mut raw::metask_agentcore_runtime,
+    leak: bool,
+}
+
+impl Drop for RuntimeHandle {
+    fn drop(&mut self) {
+        if self.leak {
+            return;
+        }
+        let mut diagnostic = self.api.owned_buffer();
+        if let Some(destroy) = self.api.runtime().destroy() {
+            unsafe { destroy(self.raw, diagnostic.as_mut_ptr()) };
+        }
+    }
+}
+
+struct Worker {
+    handle: JoinHandle<()>,
+    run_id: u64,
+}
+
+struct OnceRoute {
+    previous: crate::route::Route,
+    used: bool,
+}
+
+pub struct RealKernel {
+    api: sys::Api,
+    config: RealConfig,
+    bridge: Arc<Bridge>,
+    session: *mut raw::metask_agentcore_session,
+    runtime: RuntimeHandle,
+    running: Arc<AtomicBool>,
+    next_run: u64,
+    next_input: AtomicU64,
+    worker: Option<Worker>,
+    persisted: bool,
+    journal: RunJournal,
+    reopen: Reopen,
+    last_constraints: Option<String>,
+    login: *mut raw::metask_agentcore_login,
+    skill_query: Option<String>,
+    interview: Option<JoinHandle<()>>,
+    once: Option<OnceRoute>,
+    failure_route: Option<crate::app::next_step::Route>,
+    refresher: Option<JoinHandle<()>>,
+    listing: Option<JoinHandle<()>>,
+    binding: Option<Binding>,
+    teamwork_request: Option<String>,
+    hooks: Option<Result<String, String>>,
+    mcp_connected: bool,
+    alerts: Vec<String>,
+    start_input: Option<crate::route::start::StartInput>,
+    problems: super::ConfigProblems,
+}
+
+struct Binding {
+    credentials: crate::route::credentials::Credentials,
+    file_key_counts: bool,
+    metask_key_requested: bool,
+    unbound: Option<String>,
+    started_without_metask_sign_in: bool,
+    first_start: bool,
+    notices: Vec<String>,
+    endpoint_override: Option<(String, String)>,
+    preset: Option<String>,
+}
+
+impl RealKernel {
+    pub fn start(config: RealConfig, sink: KernelSink) -> Result<Self, KernelError> {
+        let api = sys::Api::discover().map_err(|e| KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+            detail: format!("{e:?}"),
+        })?;
+        let runtime = create_runtime(api, &config)?;
+        let bridge = Arc::new(Bridge {
+            sink,
+            pending: Mutex::new(None),
+            session_id: Mutex::new(None),
+            aborting: AtomicBool::new(false),
+            abandoned: Mutex::new(AbandonedNotice::default()),
+        });
+        let mut kernel = RealKernel {
+            api,
+            config,
+            bridge,
+            session: ptr::null_mut(),
+            runtime,
+            running: Arc::new(AtomicBool::new(false)),
+            next_run: 1,
+            next_input: AtomicU64::new(1),
+            worker: None,
+            persisted: false,
+            journal: RunJournal::Ephemeral,
+            reopen: Reopen::Settled,
+            last_constraints: None,
+            login: ptr::null_mut(),
+            skill_query: None,
+            interview: None,
+            once: None,
+            failure_route: None,
+            refresher: None,
+            listing: None,
+            binding: None,
+            teamwork_request: None,
+            hooks: None,
+            mcp_connected: false,
+            alerts: Vec::new(),
+            problems: super::ConfigProblems::default(),
+            start_input: None,
+        };
+        if let Some(query) = kernel.config.resume_session_id.take() {
+            kernel.config.resume_session_id = Some(kernel.stored_session(&query)?);
+        }
+        if let Some(input) = kernel.config.startup.take() {
+            kernel.start_input = Some(input.clone());
+            let chosen =
+                crate::route::start::choose(input, &mut kernel).map_err(|detail| KernelError {
+                    status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
+                    detail,
+                })?;
+            let unbound = chosen.reminder_text();
+            let first_start = chosen.unbound == Some(crate::route::Unbound::NothingConfigured)
+                && chosen.reminder.unchosen_local.is_empty();
+            let started_without_metask_sign_in = matches!(
+                chosen.unbound,
+                Some(crate::route::Unbound::MissingCredential { metask: true, .. })
+            );
+            kernel.config.route = chosen.route;
+            kernel.binding = Some(Binding {
+                credentials: chosen.credentials,
+                file_key_counts: chosen.file_key_counts,
+                metask_key_requested: chosen.metask_key_requested,
+                unbound,
+                started_without_metask_sign_in,
+                first_start,
+                notices: chosen.notices,
+                endpoint_override: chosen.endpoint_override,
+                preset: chosen.preset,
+            });
+        }
+        let resume = kernel.config.resume_session_id.clone();
+        kernel.persisted = resume.is_some();
+        let fresh = kernel.config.new_session_id.clone();
+        kernel.connect_mcp();
+        (kernel.session, kernel.journal) =
+            kernel.create_session(resume.as_deref(), fresh.as_deref())?;
+        kernel.reopen = Reopen::for_journal(kernel.journal);
+        if let Some(id) = resume.or(fresh) {
+            *kernel.bridge.session_id.lock().unwrap() = Some(id);
+        }
+        kernel.prepare_session()?;
+        kernel.note_abandoned();
+        kernel.startup_alerts();
+        kernel.note_failure_route();
+        Ok(kernel)
+    }
+
+    fn startup_alerts(&mut self) {
+        if !self.config.full_tools {
+            return;
+        }
+        let cwd = self.config.workspace_root.display().to_string();
+        let mut problems = super::ConfigProblems::default();
+        if let Some(Ok(report)) = &self.hooks {
+            let value: serde_json::Value = serde_json::from_str(report).unwrap_or_default();
+            problems.hooks = value["problems"].as_array().map_or(0, Vec::len);
+        }
+        if let Some(call) = self.api.agents().list()
+            && let Ok(text) = self.runtime_json(
+                call,
+                &serde_json::json!({ "workspace_root": cwd }).to_string(),
+            )
+        {
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            problems.agents = value["load_failures"].as_array().map_or(0, Vec::len)
+                + value["agents"].as_array().map_or(0, |agents| {
+                    agents
+                        .iter()
+                        .filter(|a| a["missing_description"].as_bool() == Some(true))
+                        .count()
+                });
+        }
+        let home = super::home_dir();
+        if let Some(request) =
+            crate::app::skills::catalog_request(&cwd, home.as_deref(), Some(&self.config.state_dir))
+            && let Ok(text) = self.skill_catalog(&request)
+        {
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            problems.skills = value["issues"].as_array().map_or(0, Vec::len);
+        }
+        self.problems = problems;
+        if let Some(summary) = problems.summary() {
+            self.alerts
+                .push(format!("{}{summary}", super::CONFIG_PROBLEMS_PREFIX));
+        }
+    }
+
+    fn prepare_session(&mut self) -> Result<(), KernelError> {
+        self.apply_route()?;
+        self.apply_directories()?;
+        self.load_hooks();
+        self.apply_run_policy()
+    }
+
+    fn load_hooks(&mut self) {
+        if !self.config.full_tools {
+            return;
+        }
+        let Some(call) = self.api.session_control().reload_hooks() else {
+            return;
+        };
+        self.hooks = Some(self.session_json(call, "{}").map_err(|e| e.to_string()));
+    }
+
+    fn connect_mcp(&mut self) {
+        if !self.config.switches.configured_mcp {
+            return;
+        }
+        let root = self.config.workspace_root.display().to_string();
+        let request = serde_json::json!({ "workspace_root": root, "cwd": root }).to_string();
+        let connected = match self.api.mcp().connect_configured() {
+            Some(call) => self.runtime_json(call, &request).is_ok(),
+            None => false,
+        };
+        self.mcp_connected = connected;
+    }
+
+    fn follow_mcp(&mut self) -> bool {
+        if !self.config.switches.configured_mcp || !self.mcp_connected {
+            return false;
+        }
+        let Some(call) = self.api.mcp().connect_configured() else {
+            return true;
+        };
+        let request = follow_mcp_request(
+            &self.config.workspace_root.display().to_string(),
+            &self.config.additional_dirs,
+        );
+        match self.runtime_json(call, &request) {
+            Ok(_) => {}
+            Err(err) if err.status == raw::METASK_AGENTCORE_STATUS_BUSY => {}
+            Err(err) => {
+                let why = if err.detail.is_empty() {
+                    status_name(err.status)
+                } else {
+                    err.detail
+                };
+                (self.bridge.sink)(KernelMsg::Warning(format!(
+                    "MCP servers were not checked for changes: {why}"
+                )));
+            }
+        }
+        true
+    }
+
+    fn model_tiers(&self) -> Option<serde_json::Value> {
+        let route = self.config.route.as_ref()?;
+        let call = self.api.models().resolve_selection()?;
+        let mut tiers = serde_json::Map::new();
+        for tier in ["low", "mid", "high"] {
+            let request =
+                serde_json::json!({ "input": tier, "provider": route.provider }).to_string();
+            let Ok(text) = self.runtime_json(call, &request) else {
+                continue;
+            };
+            let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let model = value["model"].as_str().filter(|m| !m.trim().is_empty());
+            let Some(model) = model else {
+                continue;
+            };
+            let mut entry = serde_json::json!({ "model": model });
+            if let Some(effort) = value["effort"].as_str().filter(|e| !e.is_empty()) {
+                entry["effort"] = serde_json::Value::String(effort.to_string());
+            }
+            tiers.insert(tier.into(), entry);
+        }
+        (!tiers.is_empty()).then_some(serde_json::Value::Object(tiers))
+    }
+
+    pub fn last_run_constraints(&self) -> Option<&str> {
+        self.last_constraints.as_deref()
+    }
+
+    pub fn policy(&self) -> Option<String> {
+        let mut switches = self.config.switches.clone();
+        switches.configured_mcp = switches.configured_mcp && self.mcp_connected;
+        if switches.model_tiers.is_none() && self.config.full_tools {
+            switches.model_tiers = self.model_tiers();
+        }
+        policy_request(
+            self.config.cost_budget_usd,
+            &self.config.request_overrides,
+            &switches,
+        )
+    }
+
+    fn apply_run_policy(&mut self) -> Result<(), KernelError> {
+        let Some(request) = self.policy() else {
+            return Ok(());
+        };
+        let call = self
+            .api
+            .session_control()
+            .set_run_policy()
+            .ok_or_else(|| Self::missing("set_run_policy"))?;
+        self.session_json(call, &request).map(|_| ())
+    }
+
+    fn apply_directories(&mut self) -> Result<(), KernelError> {
+        if self.config.additional_dirs.is_empty() {
+            return Ok(());
+        }
+        let request = serde_json::json!({ "directories": self.config.additional_dirs }).to_string();
+        let call = self
+            .api
+            .session_control()
+            .set_additional_directories()
+            .ok_or_else(|| Self::missing("set_additional_directories"))?;
+        self.session_json(call, &request).map(|_| ())
+    }
+
+    fn apply_route(&mut self) -> Result<(), KernelError> {
+        let Some(route) = self.config.route.as_ref() else {
+            return Ok(());
+        };
+        let request = route.set_route_request();
+        let effort = route.effort.clone();
+        let call = self
+            .api
+            .session_control()
+            .set_route()
+            .ok_or_else(|| Self::missing("set_route"))?;
+        self.session_json(call, request.expose())?;
+        drop(request);
+        if let Some(effort) = effort
+            && let Some(call) = self.api.session_control().set_reasoning_effort()
+        {
+            let _ = self.session_json(
+                call,
+                &serde_json::json!({ "reasoning_effort": effort }).to_string(),
+            );
+        }
+        Ok(())
+    }
+
+    fn route_for(
+        &mut self,
+        provider: Option<&str>,
+        offer: Option<&str>,
+        model: Option<&str>,
+        effort: Option<String>,
+    ) -> Result<crate::route::Route, String> {
+        use crate::route::catalog::Catalog;
+        let binding = self
+            .binding
+            .take()
+            .ok_or_else(|| "Unsupported".to_string())?;
+        let result = (|| {
+            let providers = crate::route::catalog::Providers::parse(&self.providers()?);
+            let want = crate::route::catalog::Want {
+                provider,
+                offer_id: offer,
+                model,
+                channel: None,
+            };
+            let picked = crate::route::catalog::pick(self, &providers, &want)?;
+            let endpoint = binding
+                .endpoint_override
+                .as_ref()
+                .filter(|(owner, _)| owner == &picked.offer.provider)
+                .map(|(_, url)| url.as_str());
+            let binder = crate::route::start::Binder {
+                credentials: &binding.credentials,
+                providers: &providers,
+                now: crate::route::start::now_seconds(),
+                file_key_counts: binding.file_key_counts,
+                metask_key_requested: binding.metask_key_requested,
+            };
+            binder
+                .bind(self, &picked, endpoint, effort)
+                .map_err(|refusal| match refusal {
+                    crate::route::start::Bind::Refused(why) => why,
+                    crate::route::start::Bind::Missing(reason) => {
+                        crate::route::short_reason(&reason)
+                    }
+                })
+        })();
+        self.binding = Some(binding);
+        result
+    }
+
+    fn cancel_running_agents(&mut self) {
+        let (Some(list), Some(cancel)) = (self.api.jobs().list(), self.api.jobs().cancel()) else {
+            return;
+        };
+        let Ok(text) = self.json_call(list, "{}") else {
+            return;
+        };
+        let jobs: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        for job in jobs["agent"].as_array().into_iter().flatten() {
+            if job["status"].as_str() != Some("running") {
+                continue;
+            }
+            let Some(id) = job["id"].as_str() else {
+                continue;
+            };
+            let request = serde_json::json!({"kind": "agent", "id": id}).to_string();
+            let _ = self.json_call(cancel, &request);
+        }
+    }
+
+    fn settle_once(&mut self) -> bool {
+        if self.is_running() || !self.once.as_ref().is_some_and(|o| o.used) {
+            return false;
+        }
+        let Some(once) = self.once.take() else {
+            return false;
+        };
+        self.join_worker();
+        self.switch_route(once.previous).is_ok()
+    }
+
+    fn switch_route(&mut self, route: crate::route::Route) -> Result<(), String> {
+        let was_unbound = self.is_unbound();
+        let previous = self.config.route.replace(route);
+        if let Err(err) = self.apply_route() {
+            self.config.route = previous;
+            return Err(err.to_string());
+        }
+        if let Some(binding) = &mut self.binding {
+            binding.unbound = None;
+            binding.started_without_metask_sign_in = false;
+            binding.first_start = false;
+        }
+        if was_unbound && let Err(err) = self.reopen_with_journal() {
+            (self.bridge.sink)(KernelMsg::Warning(format!(
+                "The session for the selected model could not be opened ({err}); it is retried before the next turn."
+            )));
+        }
+        self.note_failure_route();
+        Ok(())
+    }
+
+    fn reopen_with_journal(&mut self) -> Result<(), String> {
+        if self.reopen == Reopen::Settled || self.is_unbound() || self.is_running() {
+            return Ok(());
+        }
+        self.join_worker();
+        self.join_interview();
+        let mut reopen = self.reopen;
+        let result = reopen.run(self);
+        self.reopen = reopen;
+        result
+    }
+
+    fn renew_metask_sign_in(&mut self) -> bool {
+        let Some(current) = self
+            .config
+            .route
+            .as_ref()
+            .filter(|route| route.provider == crate::route::start::METASK)
+            .map(|route| route.key.clone())
+        else {
+            return false;
+        };
+        let Some(binding) = self.binding.take() else {
+            return false;
+        };
+        let renewed = (|| {
+            if binding.metask_key_requested {
+                return None;
+            }
+            let now = crate::route::start::now_seconds();
+            let stored = binding.credentials.metask_session()?;
+            if stored.fresh(now) && stored.access == current {
+                return None;
+            }
+            let providers = crate::route::catalog::Providers::default();
+            let binder = crate::route::start::Binder {
+                credentials: &binding.credentials,
+                providers: &providers,
+                now,
+                file_key_counts: binding.file_key_counts,
+                metask_key_requested: false,
+            };
+            let (found, _) = binder.metask_session_key(self)?;
+            (found.key != current).then_some(found.key)
+        })();
+        self.binding = Some(binding);
+        let Some(key) = renewed else {
+            return false;
+        };
+        let Some(route) = self.config.route.as_mut() else {
+            return false;
+        };
+        let previous = std::mem::replace(&mut route.key, key);
+        if self.apply_route().is_err() {
+            if let Some(route) = self.config.route.as_mut() {
+                route.key = previous;
+            }
+            return false;
+        }
+        true
+    }
+
+    fn note_failure_route(&mut self) {
+        use crate::route::catalog::Catalog;
+        let Some(id) = self.config.route.as_ref().map(|r| r.provider.clone()) else {
+            self.failure_route = None;
+            return;
+        };
+        let providers = self.providers().unwrap_or_default();
+        let status = self
+            .slot_json(super::Slot::AuthStatus, "")
+            .unwrap_or_default();
+        self.failure_route = crate::app::next_step::route_of(&id, &providers, &status);
+    }
+
+    pub fn session_id(&self) -> Option<String> {
+        self.bridge.session_id.lock().ok().and_then(|s| s.clone())
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    fn create_session(
+        &self,
+        saved: Option<&str>,
+        fresh: Option<&str>,
+    ) -> Result<(*mut raw::metask_agentcore_session, RunJournal), KernelError> {
+        let cfg = &self.config;
+        let journal = RunJournal::for_session(self.is_unbound(), saved.is_some());
+        let workspace = cfg.workspace_root.display().to_string();
+        let selected = cfg.selected();
+        let tool_views: Vec<_> = selected.iter().map(|t| view(t)).collect();
+        let mode = sys::permission_mode_code(&cfg.permission_mode).ok_or(KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
+            detail: format!("unknown permission mode {}", cfg.permission_mode),
+        })?;
+        let key = match &cfg.route {
+            Some(route) => route.key.expose(),
+            None if cfg.api_key.is_empty() => UNBOUND_KEY,
+            None => cfg.api_key.expose(),
+        };
+        let mut host: raw::metask_agentcore_session_host_config_v1 = unsafe { std::mem::zeroed() };
+        host.struct_size = size_of::<raw::metask_agentcore_session_host_config_v1>() as u32;
+        host.provider_kind_code = cfg
+            .route
+            .as_ref()
+            .map_or(cfg.provider.code(), |r| r.provider_kind_code());
+        host.protocol_kind_code = cfg.route.as_ref().map_or(0, |r| r.protocol_kind_code());
+        host.permission_mode_code = mode;
+        host.shell_policy_code = cfg.shell.code();
+        host.api_key = view(key);
+        host.base_url = view(session_base_url(
+            cfg.route.as_ref().map(|r| r.base_url.as_str()),
+            &cfg.base_url,
+        ));
+        host.workspace_root = view(&workspace);
+        let home = cfg.home_text();
+        host.workspace_home = view(&home);
+        host.run_journal_mode_code = match journal {
+            RunJournal::DurableWorkspace => raw::METASK_AGENTCORE_RUN_JOURNAL_DURABLE_WORKSPACE,
+            RunJournal::Ephemeral => raw::METASK_AGENTCORE_RUN_JOURNAL_EPHEMERAL,
+        };
+        host.allowed_tools = if tool_views.is_empty() {
+            ptr::null()
+        } else {
+            tool_views.as_ptr()
+        };
+        host.allowed_tool_count = tool_views.len() as u64;
+        let rule_views = RuleViews::new(&cfg.permission_rules);
+        let rule_set = rule_views.set();
+        let has_rules = !cfg.permission_rules.allow.is_empty()
+            || !cfg.permission_rules.ask.is_empty()
+            || !cfg.permission_rules.deny.is_empty();
+        host.permission_rules = if has_rules { &rule_set } else { ptr::null() };
+        let mut create: raw::metask_agentcore_session_create_config_v1 =
+            unsafe { std::mem::zeroed() };
+        create.struct_size = size_of::<raw::metask_agentcore_session_create_config_v1>() as u32;
+        create.host = &host;
+        let model = match &cfg.route {
+            Some(route) => route.model.as_str(),
+            None if cfg.model.is_empty() => UNBOUND_MODEL,
+            None => cfg.model.as_str(),
+        };
+        create.model = view(model);
+        let fresh = fresh.filter(|_| journal.run_control());
+        create.persist_transcript = u32::from(cfg.persist_transcript && journal.run_control());
+        create.saved_session_id = view(saved.unwrap_or(""));
+        create.new_session_id = view(fresh.unwrap_or(""));
+        create.run_control_flags = if journal.run_control() {
+            raw::METASK_AGENTCORE_RUN_CONTROL_ALL
+        } else {
+            0
+        };
+        let mut callbacks: raw::metask_agentcore_session_callbacks_v1 =
+            unsafe { std::mem::zeroed() };
+        callbacks.struct_size = size_of::<raw::metask_agentcore_session_callbacks_v1>() as u32;
+        callbacks.ctx = Arc::as_ptr(&self.bridge) as *mut c_void;
+        callbacks.on_event = Some(on_event);
+        callbacks.on_ui_request = Some(on_ui_request);
+        callbacks.release_response = Some(release_response);
+        callbacks.flags = raw::METASK_AGENTCORE_CALLBACK_FLAG_EXTENDED_EVENTS;
+        let mut session = ptr::null_mut();
+        let mut diagnostic = self.api.owned_buffer();
+        let create_fn = self.api.session().create().ok_or(KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+            detail: "session create slot missing".into(),
+        })?;
+        let status = unsafe {
+            create_fn(
+                self.runtime.raw,
+                &create,
+                &callbacks,
+                &mut session,
+                diagnostic.as_mut_ptr(),
+            )
+        };
+        check(status, &diagnostic)?;
+        Ok((session, journal))
+    }
+
+    fn note_abandoned(&self) {
+        let Some(describe) = self.api.session_control().describe() else {
+            return;
+        };
+        if let Ok(text) = self.session_query(describe) {
+            self.bridge.note_abandoned(&text);
+        }
+    }
+
+    fn destroy_session(&mut self) -> Result<(), KernelError> {
+        if self.session.is_null() {
+            return Ok(());
+        }
+        let mut diagnostic = self.api.owned_buffer();
+        let Some(destroy) = self.api.session().destroy() else {
+            return Err(Self::missing("session destroy"));
+        };
+        let status = unsafe { destroy(self.session, diagnostic.as_mut_ptr()) };
+        check(status, &diagnostic)?;
+        self.session = ptr::null_mut();
+        Ok(())
+    }
+
+    fn replace_session(
+        &mut self,
+        fresh: *mut raw::metask_agentcore_session,
+    ) -> Result<(), KernelError> {
+        let previous = self.session;
+        match self.destroy_session() {
+            Ok(()) => {
+                self.session = fresh;
+                Ok(())
+            }
+            Err(err) => {
+                self.session = fresh;
+                let _ = self.destroy_session();
+                self.session = previous;
+                Err(err)
+            }
+        }
+    }
+
+    fn forget_preset(&mut self) {
+        if let Some(binding) = &mut self.binding {
+            binding.preset = None;
+        }
+    }
+
+    fn join_interview(&mut self) {
+        if let Some(handle) = self.interview.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn start_interview(&mut self, request: &str) -> Result<(), String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        if self.is_unbound() {
+            return Err(UNBOUND_REFUSAL.to_string());
+        }
+        self.join_worker();
+        self.join_interview();
+        let call = self
+            .api
+            .teamwork()
+            .interview()
+            .ok_or_else(|| "teamwork interview slot missing".to_string())?;
+        self.running.store(true, Ordering::SeqCst);
+        let api = Shared(self.api);
+        let session = Shared(self.session);
+        let bridge = self.bridge.clone();
+        let running = self.running.clone();
+        let request = request.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("agentcore-teamwork-interview".into())
+            .stack_size(RUN_STACK_BYTES)
+            .spawn(move || {
+                let api = api;
+                let session = session;
+                let mut out = api.0.owned_buffer();
+                let mut error = api.0.owned_buffer();
+                let status = unsafe {
+                    call(
+                        session.0,
+                        view(&request),
+                        out.as_mut_ptr(),
+                        error.as_mut_ptr(),
+                    )
+                };
+                let result = check(status, &error)
+                    .map(|()| buffer_text(&out))
+                    .map_err(|err| err.to_string());
+                running.store(false, Ordering::SeqCst);
+                (bridge.sink)(KernelMsg::TeamworkInterviewed(result));
+            });
+        match spawned {
+            Ok(handle) => {
+                self.interview = Some(handle);
+                self.persisted = true;
+                Ok(())
+            }
+            Err(err) => {
+                self.running.store(false, Ordering::SeqCst);
+                Err(err.to_string())
+            }
+        }
+    }
+
+    fn join_worker(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.handle.join();
+        }
+    }
+
+    pub fn abort_run(&mut self) -> Result<(), KernelError> {
+        let Some(worker) = &self.worker else {
+            return Ok(());
+        };
+        if !self.is_running() {
+            return Ok(());
+        }
+        let run_id = worker.run_id;
+        if let Ok(mut slot) = self.bridge.pending.lock() {
+            self.bridge.aborting.store(true, Ordering::SeqCst);
+            slot.take();
+        }
+        let mut diagnostic = self.api.owned_buffer();
+        let abort = self.api.session().abort().ok_or(KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+            detail: "abort slot missing".into(),
+        })?;
+        let status = unsafe {
+            abort(
+                self.session,
+                run_id,
+                raw::METASK_AGENTCORE_ABORT_USER_REQUEST,
+                diagnostic.as_mut_ptr(),
+            )
+        };
+        match status {
+            raw::METASK_AGENTCORE_STATUS_STALE_RUN | raw::METASK_AGENTCORE_STATUS_TOO_LATE => {
+                Ok(())
+            }
+            other => check(other, &diagnostic),
+        }
+    }
+
+    pub fn wait_idle(&mut self) {
+        self.join_worker();
+    }
+
+    fn start_run(&mut self, kind: u32, text: &str, source: RunSource) -> Result<(), String> {
+        self.start_run_with(kind, text, None, source)
+    }
+
+    fn start_run_with(
+        &mut self,
+        kind: u32,
+        text: &str,
+        skill: Option<super::SkillRun>,
+        source: RunSource,
+    ) -> Result<(), String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        if self.is_unbound() {
+            return Err(UNBOUND_REFUSAL.to_string());
+        }
+        self.reopen_with_journal().map_err(|err| {
+            format!(
+                "This turn did not start: the session for the selected model could not be opened ({err})."
+            )
+        })?;
+        self.renew_metask_sign_in();
+        self.settle_once();
+        self.join_worker();
+        let mcp_describe = self
+            .follow_mcp()
+            .then(|| self.api.mcp().describe())
+            .flatten();
+        let runtime = Shared(self.runtime.raw);
+        let run_fn = self
+            .api
+            .session()
+            .run_input_constrained()
+            .ok_or_else(|| "run_input_constrained slot missing".to_string())?;
+        let describe = self.api.session_control().describe();
+        let constraints =
+            super::protections::run_constraints(source, self.journal, self.config.stall_gate);
+        self.last_constraints = Some(constraints.clone());
+        let run_id = self.next_run;
+        self.next_run += 1;
+        self.running.store(true, Ordering::SeqCst);
+        self.bridge.aborting.store(false, Ordering::SeqCst);
+        let api = Shared(self.api);
+        let session = Shared(self.session);
+        let bridge = self.bridge.clone();
+        let running = self.running.clone();
+        let text = text.to_string();
+        let skill = skill.map(|run| {
+            let arguments = if run.values.is_empty() {
+                String::new()
+            } else {
+                serde_json::json!({ "values": run.values }).to_string()
+            };
+            (run.skill_id, run.catalog_revision, arguments)
+        });
+        let max_turns = self.config.max_turns;
+        let spawned = std::thread::Builder::new()
+            .name(format!("agentcore-run-{run_id}"))
+            .stack_size(RUN_STACK_BYTES)
+            .spawn(move || {
+                let api = api;
+                let session = session;
+                let runtime = runtime;
+                if let Some(describe) = mcp_describe
+                    && !wait_for_mcp(&api.0, runtime.0, describe, &bridge)
+                {
+                    bridge.cancel_pending();
+                    running.store(false, Ordering::SeqCst);
+                    (bridge.sink)(KernelMsg::RunEnded(RunEnd::new(RunOutcome::Aborted, None)));
+                    return;
+                }
+                let mut input: raw::metask_agentcore_run_input_v1 = unsafe { std::mem::zeroed() };
+                input.struct_size = size_of::<raw::metask_agentcore_run_input_v1>() as u32;
+                input.kind_code = kind;
+                if kind == raw::METASK_AGENTCORE_RUN_INPUT_TEXT {
+                    input.text = view(&text);
+                }
+                if let Some((skill_id, revision, arguments)) = &skill {
+                    input.skill_id = view(skill_id);
+                    input.catalog_revision = view(revision);
+                    input.arguments_json = view(arguments);
+                }
+                let mut options: raw::metask_agentcore_run_options_v1 =
+                    unsafe { std::mem::zeroed() };
+                options.struct_size = size_of::<raw::metask_agentcore_run_options_v1>() as u32;
+                options.max_turns = max_turns;
+                let mut limits: raw::metask_agentcore_run_constraints_v1 =
+                    unsafe { std::mem::zeroed() };
+                limits.struct_size = size_of::<raw::metask_agentcore_run_constraints_v1>() as u32;
+                limits.policy_json = view(&constraints);
+                let mut result: raw::metask_agentcore_run_result_v1 = unsafe { std::mem::zeroed() };
+                result.struct_size = size_of::<raw::metask_agentcore_run_result_v1>() as u32;
+                let mut diagnostic = api.0.owned_buffer();
+                let status = unsafe {
+                    run_fn(
+                        session.0,
+                        run_id,
+                        &input,
+                        &options,
+                        &limits,
+                        &mut result,
+                        diagnostic.as_mut_ptr(),
+                    )
+                };
+                if let Some(describe) = describe {
+                    let mut out = api.0.owned_buffer();
+                    let mut error = api.0.owned_buffer();
+                    if unsafe { describe(session.0, out.as_mut_ptr(), error.as_mut_ptr()) }
+                        == raw::METASK_AGENTCORE_STATUS_OK
+                    {
+                        bridge.note_abandoned(&buffer_text(&out));
+                    }
+                }
+                let end = if status == raw::METASK_AGENTCORE_STATUS_OK {
+                    RunEnd::stopped(
+                        stop_reason(result.stop_reason_code),
+                        result.turns,
+                        result.tool_calls,
+                    )
+                } else {
+                    RunEnd::new(
+                        RunOutcome::Failed,
+                        Some(
+                            KernelError {
+                                status,
+                                detail: buffer_text(&diagnostic),
+                            }
+                            .to_string(),
+                        ),
+                    )
+                };
+                bridge.cancel_pending();
+                running.store(false, Ordering::SeqCst);
+                (bridge.sink)(KernelMsg::RunEnded(end));
+            });
+        match spawned {
+            Ok(handle) => {
+                self.worker = Some(Worker { handle, run_id });
+                self.persisted = true;
+                if let Some(once) = &mut self.once {
+                    once.used = true;
+                }
+                Ok(())
+            }
+            Err(err) => {
+                self.running.store(false, Ordering::SeqCst);
+                Err(err.to_string())
+            }
+        }
+    }
+
+    fn submit_while_running(&mut self, text: &str) -> Result<u64, String> {
+        let Some(worker) = &self.worker else {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_INVALID_STATE));
+        };
+        if !self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_INVALID_STATE));
+        }
+        let submit = self
+            .api
+            .session()
+            .submit_input()
+            .ok_or_else(|| "submit_input slot missing".to_string())?;
+        let mut input: raw::metask_agentcore_submitted_input_v1 = unsafe { std::mem::zeroed() };
+        input.struct_size = size_of::<raw::metask_agentcore_submitted_input_v1>() as u32;
+        input.input_id = self.next_input.fetch_add(1, Ordering::SeqCst);
+        input.text = view(text);
+        let mut receipt: raw::metask_agentcore_input_receipt_v1 = unsafe { std::mem::zeroed() };
+        receipt.struct_size = size_of::<raw::metask_agentcore_input_receipt_v1>() as u32;
+        let mut diagnostic = self.api.owned_buffer();
+        let status = unsafe {
+            submit(
+                self.session,
+                worker.run_id,
+                &input,
+                &mut receipt,
+                diagnostic.as_mut_ptr(),
+            )
+        };
+        check(status, &diagnostic).map_err(|e| e.to_string())?;
+        Ok(input.input_id)
+    }
+}
+
+fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, KernelError> {
+    let state_dir = config.state_dir.display().to_string();
+    let mut settings: raw::metask_agentcore_runtime_settings_v1 = unsafe { std::mem::zeroed() };
+    settings.struct_size = size_of::<raw::metask_agentcore_runtime_settings_v1>() as u32;
+    let (level, stderr) = match config.kernel_log {
+        KernelLog::Suppressed => (
+            raw::METASK_AGENTCORE_LOG_LEVEL_FROM_ENVIRONMENT,
+            raw::METASK_AGENTCORE_LOG_STDERR_SUPPRESSED,
+        ),
+        KernelLog::Stderr => (
+            raw::METASK_AGENTCORE_LOG_LEVEL_FROM_ENVIRONMENT,
+            raw::METASK_AGENTCORE_LOG_STDERR_ALLOWED,
+        ),
+        KernelLog::Verbose => (
+            raw::METASK_AGENTCORE_LOG_LEVEL_INFO,
+            raw::METASK_AGENTCORE_LOG_STDERR_ALLOWED,
+        ),
+    };
+    settings.log_level_code = level;
+    settings.log_stderr_code = stderr;
+    let kg_service = config
+        .kg_service
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    settings.kg_service_executable = view(&kg_service);
+    settings.state_dir = view(&state_dir);
+    settings.signal_policy_code = raw::METASK_AGENTCORE_SIGNAL_POLICY_SIGPIPE_IGNORED;
+    settings.telemetry_code = raw::METASK_AGENTCORE_TELEMETRY_OFF;
+    settings.install_layout_code = if config.install_layout {
+        raw::METASK_AGENTCORE_INSTALL_LAYOUT_RELEASE
+    } else {
+        raw::METASK_AGENTCORE_INSTALL_LAYOUT_DEVELOPMENT
+    };
+    let price_models: Vec<String> = config
+        .model_prices
+        .iter()
+        .map(|p| p.model.clone())
+        .collect();
+    let prices: Vec<raw::metask_agentcore_model_price_v1> = config
+        .model_prices
+        .iter()
+        .zip(&price_models)
+        .map(|(p, model)| {
+            let mut price: raw::metask_agentcore_model_price_v1 = unsafe { std::mem::zeroed() };
+            price.struct_size = size_of::<raw::metask_agentcore_model_price_v1>() as u32;
+            price.model = view(model);
+            price.input_per_mtok = p.rates.input_per_mtok;
+            price.output_per_mtok = p.rates.output_per_mtok;
+            price.cache_read_per_mtok = p.rates.cache_read_per_mtok;
+            price.cache_write_per_mtok = p.rates.cache_write_per_mtok;
+            price
+        })
+        .collect();
+    if !prices.is_empty() {
+        settings.model_prices = prices.as_ptr();
+        settings.model_price_count = prices.len() as u64;
+    }
+    let builtins = config.builtins();
+    let tool_views: Vec<_> = builtins.iter().map(|t| view(t)).collect();
+    let mut runtime_config: raw::metask_agentcore_runtime_config_v1 = unsafe { std::mem::zeroed() };
+    runtime_config.struct_size = size_of::<raw::metask_agentcore_runtime_config_v1>() as u32;
+    runtime_config.builtin_tools = if tool_views.is_empty() {
+        ptr::null()
+    } else {
+        tool_views.as_ptr()
+    };
+    runtime_config.builtin_tool_count = tool_views.len() as u64;
+    runtime_config.settings = &settings;
+    runtime_config.preview = config.preview;
+    runtime_config.progress_updates = u64::from(config.progress_updates);
+    let create = api.runtime().create().ok_or(KernelError {
+        status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+        detail: "runtime create slot missing".into(),
+    })?;
+    let mut runtime = ptr::null_mut();
+    let mut diagnostic = api.owned_buffer();
+    let status = unsafe {
+        create(
+            &runtime_config,
+            ptr::null(),
+            &mut runtime,
+            diagnostic.as_mut_ptr(),
+        )
+    };
+    check(status, &diagnostic)?;
+    Ok(RuntimeHandle {
+        api,
+        raw: runtime,
+        leak: false,
+    })
+}
+
+pub fn spawn_locked(command: &mut Command) -> std::io::Result<Child> {
+    let api = sys::Api::discover()
+        .map_err(|e| std::io::Error::other(format!("agentcore discovery failed: {e:?}")))?;
+    let runtime = api.runtime();
+    let (Some(lock), Some(unlock)) = (runtime.lock_process_spawn(), runtime.unlock_process_spawn())
+    else {
+        return command.spawn();
+    };
+    unsafe { lock() };
+    let child = command.spawn();
+    unsafe { unlock() };
+    child
+}
+
+impl Kernel for RealKernel {
+    fn run_finished(&mut self) -> bool {
+        self.settle_once()
+    }
+
+    fn failure_route(&self) -> Option<crate::app::next_step::Route> {
+        self.failure_route.clone()
+    }
+
+    fn mark_unbound(&mut self, why: &str) {
+        self.once = None;
+        self.failure_route = None;
+        if self.is_running() {
+            let _ = self.abort_run();
+        }
+        self.join_worker();
+        self.cancel_running_agents();
+        if let Some(mut route) = self.config.route.take() {
+            route.base_url = UNBOUND_BASE_URL.to_string();
+            route.key = crate::route::Secret::new(UNBOUND_KEY);
+            self.config.route = Some(route);
+            let _ = self.apply_route();
+            self.config.route = None;
+        }
+        self.config.api_key = crate::route::Secret::default();
+        self.config.base_url.clear();
+        if let Some(binding) = &mut self.binding {
+            binding.unbound = Some(why.to_string());
+            binding.started_without_metask_sign_in = false;
+            binding.endpoint_override = None;
+        }
+    }
+
+    fn session_info(&self) -> SessionInfo {
+        let unbound = self.binding.as_ref().and_then(|b| b.unbound.clone());
+        let (model, model_line) = match (&self.config.route, &unbound) {
+            (Some(route), _) => (route.model.clone(), route.model_line()),
+            (None, Some(_)) => (String::new(), crate::app::startup::NOT_SET_LINE.to_string()),
+            (None, None) => (
+                self.config.model.clone(),
+                crate::app::startup::model_line(
+                    &self.config.model,
+                    Some(CREDENTIAL_ORIGIN),
+                    !self.config.api_key.is_empty(),
+                ),
+            ),
+        };
+        SessionInfo {
+            version: env!("METACODES_VERSION").to_string(),
+            model,
+            model_line,
+            cwd: self.config.workspace_root.display().to_string(),
+            permission_mode: self.config.permission_mode.clone(),
+            unbound,
+            started_without_metask_sign_in: self
+                .binding
+                .as_ref()
+                .is_some_and(|b| b.started_without_metask_sign_in),
+            first_start: self.binding.as_ref().is_some_and(|b| b.first_start),
+            notices: self
+                .binding
+                .as_ref()
+                .map(|b| b.notices.clone())
+                .unwrap_or_default(),
+            banner_alerts: self.alerts.clone(),
+            config_problems: self.problems.summary(),
+            preset: self.binding.as_ref().and_then(|b| b.preset.clone()),
+        }
+    }
+
+    fn current_offer(&self) -> Option<String> {
+        self.config.route.as_ref().and_then(|r| r.offer_id.clone())
+    }
+
+    fn route_summary(&self) -> Option<crate::route::RouteSummary> {
+        self.config.route.as_ref().map(crate::route::Route::summary)
+    }
+
+    fn select_offer(&mut self, commit: &crate::app::model_picker::Commit) -> Result<(), String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        self.join_worker();
+        let effort = commit
+            .controls
+            .iter()
+            .find(|(id, _)| id == "reasoning_effort")
+            .map(|(_, v)| v.clone());
+        self.settle_once();
+        let route = self.route_for(None, Some(&commit.offer_id), None, effort.clone())?;
+        let previous = self.config.route.clone();
+        self.switch_route(route)?;
+        self.forget_preset();
+        self.once = match (commit.scope, self.once.take(), previous) {
+            (crate::app::model_picker::Scope::Once, Some(kept), _) => Some(kept),
+            (crate::app::model_picker::Scope::Once, None, Some(previous)) => Some(OnceRoute {
+                previous,
+                used: false,
+            }),
+            _ => None,
+        };
+        if commit.scope == crate::app::model_picker::Scope::Global {
+            let route = self.config.route.as_ref().expect("route just set");
+            let request = serde_json::json!({
+                "provider": route.provider,
+                "model": route.model,
+                "effort": effort,
+            })
+            .to_string();
+            let call = self
+                .api
+                .provider()
+                .set_default()
+                .ok_or_else(|| Self::missing("provider set_default").to_string())?;
+            self.runtime_json(call, &request)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    fn rebind(
+        &mut self,
+        provider: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(), String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        self.join_worker();
+        let route = self.route_for(Some(provider), None, model, effort.map(str::to_string))?;
+        self.switch_route(route)?;
+        self.forget_preset();
+        self.once = None;
+        Ok(())
+    }
+
+    fn adopt_login(&mut self, provider: &str) -> Result<bool, String> {
+        if provider == "metask" || self.is_running() {
+            return Ok(false);
+        }
+        let Some(current) = self.config.route.as_ref() else {
+            return Ok(false);
+        };
+        if current.provider != provider {
+            return Ok(false);
+        }
+        let offer = current.offer_id.clone();
+        let model = offer.is_none().then(|| current.model.clone());
+        let effort = current.effort.clone();
+        let base_url = current.base_url.clone();
+        let route = self.route_for(Some(provider), offer.as_deref(), model.as_deref(), effort)?;
+        if route.base_url != base_url {
+            return Ok(false);
+        }
+        self.switch_route(route)?;
+        Ok(true)
+    }
+
+    fn adopt_metask_sign_out(&mut self) -> super::MetaskSignOut {
+        use crate::route::start::METASK;
+        let on_metask = self
+            .config
+            .route
+            .as_ref()
+            .is_some_and(|r| r.provider == METASK);
+        if !on_metask {
+            return super::MetaskSignOut::Kept;
+        }
+        if self.is_running() {
+            let _ = self.abort_run();
+        }
+        self.join_worker();
+        let chosen = self.start_input.clone().and_then(|mut input| {
+            input.flags = crate::route::start::Flags::default();
+            input.env = input
+                .env
+                .without(crate::route::credentials::METASK_API_KEY_ENV);
+            input.now = crate::route::start::now_seconds();
+            crate::route::start::choose(input, self).ok()
+        });
+        if let Some(chosen) = chosen
+            && let Some(route) = chosen.route.filter(|r| r.provider != METASK)
+        {
+            let label = format!("{} · {}", route.provider_name, route.model);
+            let credentials = chosen.credentials;
+            if self.switch_route(route).is_ok() {
+                if let Some(binding) = &mut self.binding {
+                    binding.credentials = credentials;
+                    binding.preset = chosen.preset;
+                }
+                return super::MetaskSignOut::Switched(label);
+            }
+        }
+        self.mark_unbound(super::SIGNED_OUT_UNBOUND);
+        super::MetaskSignOut::Unbound(super::SIGNED_OUT_UNBOUND.to_string())
+    }
+
+    fn run_input(&mut self, text: &str) -> Result<(), String> {
+        self.start_run(
+            raw::METASK_AGENTCORE_RUN_INPUT_TEXT,
+            text,
+            RunSource::Prompt,
+        )
+    }
+
+    fn run_macro(&mut self, text: &str) -> Result<(), String> {
+        self.start_run(raw::METASK_AGENTCORE_RUN_INPUT_TEXT, text, RunSource::Macro)
+    }
+
+    fn submit_input(&mut self, text: &str) -> Result<u64, String> {
+        self.submit_while_running(text)
+    }
+
+    fn abort(&mut self) {
+        let _ = self.abort_run();
+    }
+
+    fn answer(&mut self, response: UiResponse) {
+        let sender = self.bridge.pending.lock().ok().and_then(|mut s| s.take());
+        if let Some(tx) = sender {
+            let _ = tx.send(response);
+        }
+    }
+
+    fn new_session(&mut self) -> Result<(), String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        self.join_worker();
+        self.join_interview();
+        let (fresh, journal) = self.create_session(None, None).map_err(|e| e.to_string())?;
+        self.replace_session(fresh).map_err(|e| e.to_string())?;
+        self.journal = journal;
+        self.reopen = Reopen::for_journal(journal);
+        if let Ok(mut slot) = self.bridge.session_id.lock() {
+            slot.take();
+        }
+        self.prepare_session().map_err(|e| e.to_string())?;
+        self.note_abandoned();
+        self.persisted = false;
+        self.config.resume_session_id = None;
+        self.rebind_skills();
+        Ok(())
+    }
+
+    fn saved_messages(&mut self) -> Vec<SavedMessage> {
+        match self.config.resume_session_id.clone() {
+            Some(id) => self.read_session(&id),
+            None => Vec::new(),
+        }
+    }
+
+    fn call(&mut self, call: &super::Call) -> Result<super::Reply, String> {
+        if *call == super::Call::Conversation {
+            return self.dispatch_call(call).map_err(|e| e.to_string());
+        }
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        self.join_worker();
+        self.dispatch_call(call).map_err(|e| e.to_string())
+    }
+
+    fn state_root(&self) -> Option<PathBuf> {
+        Some(self.config.state_dir.clone())
+    }
+
+    fn export_session(&mut self, dest_dir: &std::path::Path) -> Result<Option<String>, String> {
+        let Some(id) = self.resume_id() else {
+            return Ok(None);
+        };
+        let call = self
+            .api
+            .transcript()
+            .export_session()
+            .ok_or_else(|| Self::missing("transcript export_session").to_string())?;
+        let request = serde_json::json!({
+            "cwd": self.config.workspace_root.display().to_string(),
+            "session_id": id,
+            "dest_dir": dest_dir.display().to_string(),
+        })
+        .to_string();
+        self.runtime_json(call, &request)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+
+    fn spawn(&mut self, command: &mut Command) -> std::io::Result<Child> {
+        spawn_locked(command)
+    }
+
+    fn list_tasks(&mut self) -> Option<String> {
+        let call = self.api.jobs().list_tasks()?;
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let request = "{}";
+        let status = unsafe {
+            call(
+                self.session,
+                view(request),
+                out.as_mut_ptr(),
+                error.as_mut_ptr(),
+            )
+        };
+        (status == raw::METASK_AGENTCORE_STATUS_OK).then(|| buffer_text(&out))
+    }
+
+    fn agent_output(&mut self, id: &str) -> Result<String, String> {
+        let call = self
+            .api
+            .jobs()
+            .describe()
+            .ok_or_else(|| Self::missing("jobs describe").to_string())?;
+        let request = serde_json::json!({"kind": "agent", "id": id, "max_output_bytes": 16384});
+        let text = self.json_call(call, &request.to_string())?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|_| "InvalidResponse".to_string())?;
+        Ok(value["output"]["tail"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string())
+    }
+
+    fn model_offers(&mut self) -> Result<String, String> {
+        let call = self
+            .api
+            .models()
+            .list_offers()
+            .ok_or_else(|| Self::missing("list_offers").to_string())?;
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe {
+            call(
+                self.runtime.raw,
+                view("{}"),
+                out.as_mut_ptr(),
+                error.as_mut_ptr(),
+            )
+        };
+        check(status, &error)
+            .map(|()| buffer_text(&out))
+            .map_err(|e| e.to_string())
+    }
+
+    fn readiness(&mut self) -> super::ReadinessCheck {
+        use crate::route::catalog::Catalog;
+        let Some(binding) = self.binding.take() else {
+            return super::ReadinessCheck::Unsupported;
+        };
+        let result = (|| {
+            let listed = match self.providers() {
+                Ok(listed) => listed,
+                Err(err) => return super::ReadinessCheck::Failed(err),
+            };
+            if !crate::route::catalog::Providers::well_formed(&listed) {
+                return super::ReadinessCheck::Failed(
+                    "the provider list could not be read".to_string(),
+                );
+            }
+            let providers = crate::route::catalog::Providers::parse(&listed);
+            let binder = crate::route::start::Binder {
+                credentials: &binding.credentials,
+                providers: &providers,
+                now: crate::route::start::now_seconds(),
+                file_key_counts: binding.file_key_counts,
+                metask_key_requested: binding.metask_key_requested,
+            };
+            let ready: Vec<String> = providers
+                .list
+                .iter()
+                .filter(|entry| binder.has_credential(entry))
+                .map(|entry| entry.id.clone())
+                .collect();
+            let local =
+                crate::route::credentials::dotenv::path_in(binding.credentials.state_root());
+            super::ReadinessCheck::Judged(super::Readiness {
+                providers: ready,
+                local_config: Some(local.display().to_string()),
+            })
+        })();
+        self.binding = Some(binding);
+        result
+    }
+
+    fn refresh_offers(&mut self) -> Result<(), String> {
+        if self.refresher.as_ref().is_some_and(|h| !h.is_finished()) {
+            return Ok(());
+        }
+        if let Some(handle) = self.refresher.take() {
+            let _ = handle.join();
+        }
+        let call = self
+            .api
+            .models()
+            .list_offers()
+            .ok_or_else(|| Self::missing("list_offers").to_string())?;
+        let api = Shared(self.api);
+        let runtime = Shared(self.runtime.raw);
+        let sink = self.bridge.sink.clone();
+        let handle = std::thread::Builder::new()
+            .name("agentcore-offers-refresh".into())
+            .stack_size(RUN_STACK_BYTES)
+            .spawn(move || {
+                let api = api;
+                let runtime = runtime;
+                let mut out = api.0.owned_buffer();
+                let mut error = api.0.owned_buffer();
+                let status = unsafe {
+                    call(
+                        runtime.0,
+                        view(OFFERS_REFRESH),
+                        out.as_mut_ptr(),
+                        error.as_mut_ptr(),
+                    )
+                };
+                let result = check(status, &error)
+                    .map(|()| buffer_text(&out))
+                    .map_err(|err| err.to_string());
+                sink(KernelMsg::OffersRefreshed(result));
+            })
+            .map_err(|err| err.to_string())?;
+        self.refresher = Some(handle);
+        Ok(())
+    }
+
+    fn refresh_openrouter(
+        &mut self,
+        when: crate::route::openrouter_listing::When,
+    ) -> Result<bool, String> {
+        use crate::route::catalog::Catalog;
+        use crate::route::openrouter_listing as listing;
+        if self.listing.as_ref().is_some_and(|h| !h.is_finished()) {
+            return Ok(true);
+        }
+        if let Some(handle) = self.listing.take() {
+            let _ = handle.join();
+        }
+        let key_env = self
+            .providers()
+            .ok()
+            .map(|listed| crate::route::catalog::Providers::parse(&listed))
+            .and_then(|providers| {
+                providers
+                    .list
+                    .into_iter()
+                    .find(|entry| entry.id == listing::PROVIDER)
+            })
+            .map(|entry| entry.key_env)
+            .filter(|names| !names.is_empty())
+            .unwrap_or_else(|| vec![listing::DEFAULT_KEY_ENV.to_string()]);
+        let Some(binding) = &self.binding else {
+            return Ok(false);
+        };
+        let now = crate::route::start::now_seconds();
+        let Some(found) = binding
+            .credentials
+            .provider_key(listing::PROVIDER, &key_env, now)
+        else {
+            return Ok(false);
+        };
+        let state_root = self.config.state_dir.clone();
+        let url = listing::listing_url();
+        if when == listing::When::MissingOrStale
+            && listing::kept(&state_root, &url, now) == listing::Kept::Fresh
+        {
+            return Ok(false);
+        }
+        let sink = self.bridge.sink.clone();
+        let handle = std::thread::Builder::new()
+            .name("openrouter-listing".into())
+            .spawn(move || {
+                let result = listing::refresh(
+                    spawn_locked,
+                    listing::CURL,
+                    &state_root,
+                    &url,
+                    found.key.expose(),
+                    listing::RETRY_PAUSE,
+                    crate::route::start::now_seconds,
+                );
+                drop(found);
+                sink(KernelMsg::OpenRouterListed(result));
+            })
+            .map_err(|err| err.to_string())?;
+        self.listing = Some(handle);
+        Ok(true)
+    }
+
+    fn take_due(&mut self) -> Result<Vec<String>, String> {
+        if self.is_running() {
+            return Ok(Vec::new());
+        }
+        let call = self
+            .api
+            .jobs()
+            .take_due()
+            .ok_or_else(|| Self::missing("jobs take_due").to_string())?;
+        let text = self.json_call(call, r#"{"limit":1}"#)?;
+        let value: serde_json::Value =
+            serde_json::from_str(&text).map_err(|_| "InvalidResponse".to_string())?;
+        Ok(value["prompts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p.as_str().map(str::to_string))
+            .collect())
+    }
+
+    fn kill_background_shells(&mut self) -> Result<usize, String> {
+        let list = self
+            .api
+            .jobs()
+            .list()
+            .ok_or_else(|| Self::missing("jobs list").to_string())?;
+        let cancel = self
+            .api
+            .jobs()
+            .cancel()
+            .ok_or_else(|| Self::missing("jobs cancel").to_string())?;
+        let jobs: serde_json::Value = serde_json::from_str(&self.json_call(list, "{}")?)
+            .map_err(|_| "InvalidResponse".to_string())?;
+        let mut killed = 0;
+        for job in jobs["shell"].as_array().into_iter().flatten() {
+            if job["status"].as_str() != Some("running") {
+                continue;
+            }
+            let Some(id) = job["id"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| job["id"].as_u64().map(|n| n.to_string()))
+            else {
+                continue;
+            };
+            let request = serde_json::json!({"kind": "shell", "id": id}).to_string();
+            if self.json_call(cancel, &request).is_ok() {
+                killed += 1;
+            }
+        }
+        Ok(killed)
+    }
+
+    fn cancel_agent(&mut self, id: &str) -> Result<(), String> {
+        let call = self
+            .api
+            .jobs()
+            .cancel()
+            .ok_or_else(|| "jobs cancel slot missing".to_string())?;
+        let request = serde_json::json!({"kind": "agent", "id": id});
+        self.json_call(call, &request.to_string()).map(|_| ())
+    }
+
+    fn update_permission_rules(&mut self, rules: &super::PermissionRules) -> Result<(), String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        let call = self
+            .api
+            .session_control()
+            .update_permission_rules()
+            .ok_or_else(|| "update_permission_rules slot missing".to_string())?;
+        let views = RuleViews::new(rules);
+        let set = views.set();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { call(self.session, &set, error.as_mut_ptr()) };
+        check(status, &error).map_err(|e| e.to_string())?;
+        self.config.permission_rules = rules.clone();
+        Ok(())
+    }
+
+    fn set_permission_mode(&mut self, mode: &str) -> Result<(), String> {
+        let code = sys::permission_mode_code(mode)
+            .ok_or_else(|| format!("unknown permission mode {mode}"))?;
+        let call = self
+            .api
+            .session_control()
+            .update_permission_mode()
+            .ok_or_else(|| "update_permission_mode slot missing".to_string())?;
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { call(self.session, code, error.as_mut_ptr()) };
+        check(status, &error).map_err(|e| e.to_string())?;
+        self.config.permission_mode = mode.to_string();
+        Ok(())
+    }
+
+    fn run_shell(&mut self, command: &str) -> Result<String, String> {
+        if self.is_running() {
+            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+        }
+        let call = self
+            .api
+            .session()
+            .run_shell()
+            .ok_or_else(|| "run_shell slot missing".to_string())?;
+        let request = serde_json::json!({ "command": command }).to_string();
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe {
+            call(
+                self.session,
+                view(&request),
+                out.as_mut_ptr(),
+                error.as_mut_ptr(),
+            )
+        };
+        check(status, &error).map_err(|e| e.to_string())?;
+        self.persisted = true;
+        Ok(buffer_text(&out))
+    }
+
+    fn resume_id(&self) -> Option<String> {
+        self.persisted.then(|| self.session_id()).flatten()
+    }
+}
+
+impl ReopenSteps for RealKernel {
+    fn open_durable(&mut self) -> Result<(), String> {
+        let intended = self.config.new_session_id.clone();
+        let (fresh, journal) = self
+            .create_session(None, intended.as_deref())
+            .map_err(|e| e.to_string())?;
+        self.replace_session(fresh).map_err(|e| e.to_string())?;
+        self.journal = journal;
+        if let Ok(mut slot) = self.bridge.session_id.lock() {
+            *slot = intended;
+        }
+        self.persisted = false;
+        Ok(())
+    }
+
+    fn prepare(&mut self) -> Result<(), String> {
+        self.prepare_session().map_err(|e| e.to_string())?;
+        self.note_abandoned();
+        self.rebind_skills();
+        Ok(())
+    }
+}
+
+impl Drop for RealKernel {
+    fn drop(&mut self) {
+        self.release_login();
+        let _ = self.abort_run();
+        self.bridge.cancel_pending();
+        self.join_worker();
+        if let Some(handle) = self.refresher.take() {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                std::mem::forget(handle);
+                self.runtime.leak = true;
+            }
+        }
+        if let Some(handle) = self.interview.take() {
+            if !handle.is_finished() {
+                std::mem::forget(handle);
+                std::mem::forget(self.teamwork_request.take());
+                self.runtime.leak = true;
+                return;
+            }
+            let _ = handle.join();
+        }
+        let _ = self.destroy_session();
+    }
+}
+
+impl RealKernel {
+    fn json_call(
+        &self,
+        call: unsafe extern "C" fn(
+            *mut raw::metask_agentcore_session,
+            raw::metask_agentcore_bytes_view_v1,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+        ) -> u32,
+        request: &str,
+    ) -> Result<String, String> {
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe {
+            call(
+                self.session,
+                view(request),
+                out.as_mut_ptr(),
+                error.as_mut_ptr(),
+            )
+        };
+        check(status, &error).map_err(|e| e.to_string())?;
+        Ok(buffer_text(&out))
+    }
+}
+
+struct RuleViews {
+    allow: Vec<raw::metask_agentcore_bytes_view_v1>,
+    ask: Vec<raw::metask_agentcore_bytes_view_v1>,
+    deny: Vec<raw::metask_agentcore_bytes_view_v1>,
+}
+
+impl RuleViews {
+    fn new(rules: &super::PermissionRules) -> Self {
+        Self {
+            allow: rules.allow.iter().map(|r| view(r)).collect(),
+            ask: rules.ask.iter().map(|r| view(r)).collect(),
+            deny: rules.deny.iter().map(|r| view(r)).collect(),
+        }
+    }
+
+    fn set(&self) -> raw::metask_agentcore_permission_rule_set_v1 {
+        let ptr_of = |v: &Vec<raw::metask_agentcore_bytes_view_v1>| {
+            if v.is_empty() {
+                ptr::null()
+            } else {
+                v.as_ptr()
+            }
+        };
+        let mut set: raw::metask_agentcore_permission_rule_set_v1 = unsafe { std::mem::zeroed() };
+        set.struct_size = size_of::<raw::metask_agentcore_permission_rule_set_v1>() as u32;
+        set.allow = ptr_of(&self.allow);
+        set.allow_count = self.allow.len() as u64;
+        set.ask = ptr_of(&self.ask);
+        set.ask_count = self.ask.len() as u64;
+        set.deny = ptr_of(&self.deny);
+        set.deny_count = self.deny.len() as u64;
+        set
+    }
+}
+
+impl RealKernel {
+    fn read_session(&mut self, id: &str) -> Vec<SavedMessage> {
+        let Some(call) = self.api.transcript().read_messages() else {
+            return Vec::new();
+        };
+        let cwd = self.config.workspace_root.display().to_string();
+        let mut messages = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            let request = serde_json::json!({
+                "cwd": cwd,
+                "session_id": id,
+                "offset": offset,
+                "limit": SAVED_PAGE,
+            })
+            .to_string();
+            let mut out = self.api.owned_buffer();
+            let mut error = self.api.owned_buffer();
+            let status = unsafe {
+                call(
+                    self.runtime.raw,
+                    view(&request),
+                    out.as_mut_ptr(),
+                    error.as_mut_ptr(),
+                )
+            };
+            if status != raw::METASK_AGENTCORE_STATUS_OK {
+                return messages;
+            }
+            let Ok(page) = serde_json::from_str::<SavedPage>(&buffer_text(&out)) else {
+                return messages;
+            };
+            messages.extend(page.messages);
+            match page.next_offset {
+                Some(next) if next > offset => offset = next,
+                _ => return messages,
+            }
+        }
+    }
+
+    fn runtime_json(
+        &self,
+        call: unsafe extern "C" fn(
+            *mut raw::metask_agentcore_runtime,
+            raw::metask_agentcore_bytes_view_v1,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+        ) -> u32,
+        request: &str,
+    ) -> Result<String, KernelError> {
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe {
+            call(
+                self.runtime.raw,
+                view(request),
+                out.as_mut_ptr(),
+                error.as_mut_ptr(),
+            )
+        };
+        check(status, &error)?;
+        Ok(buffer_text(&out))
+    }
+
+    fn stored_session(&mut self, query: &str) -> Result<String, KernelError> {
+        let listing = match self.dispatch_call(&super::Call::ListSessions)? {
+            super::Reply::Json(json) => json,
+            _ => String::new(),
+        };
+        let list = crate::app::sessions::parse(&listing).unwrap_or_default();
+        crate::app::sessions::named(&list, query)
+            .map(|entry| entry.session_id.clone())
+            .ok_or_else(|| KernelError {
+                status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
+                detail: format!(
+                    "no session matching '{query}' in {} (/resume lists them)",
+                    self.config.workspace_root.display()
+                ),
+            })
+    }
+
+    fn missing(slot: &str) -> KernelError {
+        KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+            detail: format!("{slot} slot missing"),
+        }
+    }
+
+    fn dispatch_call(&mut self, call: &super::Call) -> Result<super::Reply, KernelError> {
+        use super::Call;
+        use super::Reply;
+        match call {
+            Call::Conversation => {
+                let id = if self.persisted {
+                    self.session_id()
+                } else {
+                    None
+                };
+                Ok(Reply::Messages(match id {
+                    Some(id) => self.read_session(&id),
+                    None => Vec::new(),
+                }))
+            }
+            Call::Compact => self.compact().map(Reply::Compact),
+            Call::Retry => {
+                if self.is_unbound() {
+                    return Err(KernelError {
+                        status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                        detail: UNBOUND_REFUSAL.to_string(),
+                    });
+                }
+                let call = self
+                    .api
+                    .session_control()
+                    .rollback_for_retry()
+                    .ok_or_else(|| Self::missing("rollback_for_retry"))?;
+                let mut out = self.api.owned_buffer();
+                let mut error = self.api.owned_buffer();
+                let status = unsafe {
+                    call(
+                        self.session,
+                        view("{}"),
+                        out.as_mut_ptr(),
+                        error.as_mut_ptr(),
+                    )
+                };
+                check(status, &error)?;
+                self.start_run(
+                    raw::METASK_AGENTCORE_RUN_INPUT_CONTINUE_HISTORY,
+                    "",
+                    RunSource::Macro,
+                )
+                .map_err(|detail| KernelError {
+                    status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                    detail,
+                })?;
+                Ok(Reply::Done)
+            }
+            Call::Rewind(position) => {
+                let call = self
+                    .api
+                    .session_control()
+                    .rewind_to_user_message()
+                    .ok_or_else(|| Self::missing("rewind_to_user_message"))?;
+                let mut error = self.api.owned_buffer();
+                let status = unsafe { call(self.session, *position, error.as_mut_ptr()) };
+                check(status, &error)?;
+                Ok(Reply::Done)
+            }
+            Call::ListSessions => {
+                let call = self
+                    .api
+                    .transcript()
+                    .list_sessions()
+                    .ok_or_else(|| Self::missing("list_sessions"))?;
+                let request =
+                    serde_json::json!({"cwd": self.config.workspace_root.display().to_string()});
+                self.runtime_json(call, &request.to_string())
+                    .map(Reply::Json)
+            }
+            Call::Resume(id) => {
+                if self.session_id().as_deref() == Some(id.as_str()) && self.persisted {
+                    return Ok(Reply::Messages(self.read_session(id)));
+                }
+                self.join_interview();
+                let (fresh, journal) = self.create_session(Some(id), None)?;
+                self.replace_session(fresh)?;
+                self.journal = journal;
+                self.reopen = Reopen::for_journal(journal);
+                self.prepare_session()?;
+                self.note_abandoned();
+                self.persisted = true;
+                self.config.resume_session_id = Some(id.clone());
+                if let Ok(mut slot) = self.bridge.session_id.lock() {
+                    *slot = Some(id.clone());
+                }
+                self.rebind_skills();
+                Ok(Reply::Messages(self.read_session(id)))
+            }
+            Call::Goal(goal) => self.goal(goal),
+            Call::RunSkill(run) => {
+                self.start_run_with(
+                    raw::METASK_AGENTCORE_RUN_INPUT_SKILL,
+                    "",
+                    Some(run.clone()),
+                    RunSource::Skill,
+                )
+                .map_err(|detail| KernelError {
+                    status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                    detail,
+                })?;
+                Ok(Reply::Done)
+            }
+            Call::TeamworkInterview(request) => {
+                self.start_interview(request)
+                    .map_err(|detail| KernelError {
+                        status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                        detail,
+                    })?;
+                Ok(Reply::Done)
+            }
+            Call::Json(slot, request) => self.slot_json(*slot, request).map(Reply::Json),
+            Call::GoalContinue => {
+                self.start_run(
+                    raw::METASK_AGENTCORE_RUN_INPUT_GOAL_CONTINUATION,
+                    "",
+                    RunSource::Macro,
+                )
+                .map_err(|detail| KernelError {
+                    status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                    detail,
+                })?;
+                Ok(Reply::Done)
+            }
+        }
+    }
+
+    fn session_query(
+        &self,
+        call: unsafe extern "C" fn(
+            *mut raw::metask_agentcore_session,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+        ) -> u32,
+    ) -> Result<String, KernelError> {
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { call(self.session, out.as_mut_ptr(), error.as_mut_ptr()) };
+        check(status, &error)?;
+        Ok(buffer_text(&out))
+    }
+
+    fn runtime_query(
+        &self,
+        call: unsafe extern "C" fn(
+            *mut raw::metask_agentcore_runtime,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+        ) -> u32,
+    ) -> Result<String, KernelError> {
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { call(self.runtime.raw, out.as_mut_ptr(), error.as_mut_ptr()) };
+        check(status, &error)?;
+        Ok(buffer_text(&out))
+    }
+
+    fn session_json(
+        &self,
+        call: unsafe extern "C" fn(
+            *mut raw::metask_agentcore_session,
+            raw::metask_agentcore_bytes_view_v1,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+            *mut raw::metask_agentcore_owned_bytes_v1,
+        ) -> u32,
+        request: &str,
+    ) -> Result<String, KernelError> {
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe {
+            call(
+                self.session,
+                view(request),
+                out.as_mut_ptr(),
+                error.as_mut_ptr(),
+            )
+        };
+        check(status, &error)?;
+        Ok(buffer_text(&out))
+    }
+
+    fn slot_json(&mut self, slot: super::Slot, request: &str) -> Result<String, KernelError> {
+        use super::Slot;
+        if matches!(slot, Slot::AuthLogout | Slot::LoginComplete) {
+            self.settle_refresh();
+        }
+        let control = self.api.session_control();
+        match slot {
+            Slot::Describe => self.session_query(
+                control
+                    .describe()
+                    .ok_or_else(|| Self::missing("describe"))?,
+            ),
+            Slot::SetReasoningEffort => self.session_json(
+                control
+                    .set_reasoning_effort()
+                    .ok_or_else(|| Self::missing("set_reasoning_effort"))?,
+                request,
+            ),
+            Slot::SetAdditionalDirectories => self.session_json(
+                control
+                    .set_additional_directories()
+                    .ok_or_else(|| Self::missing("set_additional_directories"))?,
+                request,
+            ),
+            Slot::ReloadHooks => match &self.hooks {
+                Some(Ok(report)) => Ok(report.clone()),
+                Some(Err(detail)) => Err(KernelError {
+                    status: raw::METASK_AGENTCORE_STATUS_CORE_ERROR,
+                    detail: detail.clone(),
+                }),
+                None => self.session_json(
+                    control
+                        .reload_hooks()
+                        .ok_or_else(|| Self::missing("reload_hooks"))?,
+                    request,
+                ),
+            },
+            Slot::Agents => self.runtime_json(
+                self.api
+                    .agents()
+                    .list()
+                    .ok_or_else(|| Self::missing("agents list"))?,
+                request,
+            ),
+            Slot::McpDescribe => self.runtime_query(
+                self.api
+                    .mcp()
+                    .describe()
+                    .ok_or_else(|| Self::missing("mcp describe"))?,
+            ),
+            Slot::McpConfiguration => self.runtime_json(
+                self.api
+                    .mcp()
+                    .list_configuration()
+                    .ok_or_else(|| Self::missing("mcp list_configuration"))?,
+                request,
+            ),
+            Slot::McpConnect => self.runtime_json(
+                self.api
+                    .mcp()
+                    .connect_configured()
+                    .ok_or_else(|| Self::missing("mcp connect_configured"))?,
+                request,
+            ),
+            Slot::AuthStatus => self.runtime_query(
+                self.api
+                    .auth()
+                    .status()
+                    .ok_or_else(|| Self::missing("auth status"))?,
+            ),
+            Slot::AuthLogout => self.runtime_json(
+                self.api
+                    .auth()
+                    .logout()
+                    .ok_or_else(|| Self::missing("auth logout"))?,
+                request,
+            ),
+            Slot::Providers => self.runtime_query(
+                self.api
+                    .provider()
+                    .list()
+                    .ok_or_else(|| Self::missing("provider list"))?,
+            ),
+            Slot::KgStatus => self.runtime_json(
+                self.api
+                    .kg()
+                    .status()
+                    .ok_or_else(|| Self::missing("kg status"))?,
+                request,
+            ),
+            Slot::KgPlan => self.runtime_json(
+                self.api
+                    .kg()
+                    .plan_view()
+                    .ok_or_else(|| Self::missing("kg plan_view"))?,
+                request,
+            ),
+            Slot::KgSync => self.runtime_json(
+                self.api
+                    .kg()
+                    .sync()
+                    .ok_or_else(|| Self::missing("kg sync"))?,
+                request,
+            ),
+            Slot::SkillCatalog => self.skill_catalog(request),
+            Slot::SkillBind => self.bind_skills(request),
+            Slot::TeamworkSnapshot => self.runtime_json(
+                self.api
+                    .teamwork()
+                    .snapshot()
+                    .ok_or_else(|| Self::missing("teamwork snapshot"))?,
+                request,
+            ),
+            Slot::TeamworkPrepare => {
+                let call = self
+                    .api
+                    .teamwork()
+                    .prepare()
+                    .ok_or_else(|| Self::missing("teamwork prepare"))?;
+                let previous = self.teamwork_request.replace(request.to_string());
+                let kept = self.teamwork_request.as_deref().unwrap_or_default();
+                let result = self.session_json(call, kept);
+                drop(previous);
+                result
+            }
+            Slot::TeamworkStart if self.is_unbound() => Err(KernelError {
+                status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                detail: UNBOUND_REFUSAL.to_string(),
+            }),
+            Slot::TeamworkStart => self.session_json(
+                self.api
+                    .teamwork()
+                    .start()
+                    .ok_or_else(|| Self::missing("teamwork start"))?,
+                request,
+            ),
+            Slot::TeamworkInterview => Err(Self::missing("teamwork interview")),
+            Slot::SkillOverrides => self.runtime_json(
+                self.api
+                    .skill()
+                    .set_overrides()
+                    .ok_or_else(|| Self::missing("skill set_overrides"))?,
+                request,
+            ),
+            Slot::Offers => self.runtime_json(
+                self.api
+                    .models()
+                    .list_offers()
+                    .ok_or_else(|| Self::missing("models list_offers"))?,
+                request,
+            ),
+            Slot::ProviderSetDefault => self.runtime_json(
+                self.api
+                    .provider()
+                    .set_default()
+                    .ok_or_else(|| Self::missing("provider set_default"))?,
+                request,
+            ),
+            Slot::ProviderRemove => self.runtime_json(
+                self.api
+                    .provider()
+                    .remove_custom()
+                    .ok_or_else(|| Self::missing("provider remove_custom"))?,
+                request,
+            ),
+            Slot::LoginBegin => self.login_begin(request),
+            Slot::LoginPoll => {
+                let call = self
+                    .api
+                    .auth()
+                    .poll_login()
+                    .ok_or_else(|| Self::missing("auth poll_login"))?;
+                let login = self.active_login()?;
+                let mut out = self.api.owned_buffer();
+                let mut error = self.api.owned_buffer();
+                let status = unsafe { call(login, out.as_mut_ptr(), error.as_mut_ptr()) };
+                check(status, &error)?;
+                Ok(buffer_text(&out))
+            }
+            Slot::LoginSubmit => {
+                let call = self
+                    .api
+                    .auth()
+                    .submit_login_input()
+                    .ok_or_else(|| Self::missing("auth submit_login_input"))?;
+                let login = self.active_login()?;
+                let mut error = self.api.owned_buffer();
+                let status = unsafe { call(login, view(request), error.as_mut_ptr()) };
+                check(status, &error)?;
+                Ok("{}".to_string())
+            }
+            Slot::LoginComplete => {
+                let call = self
+                    .api
+                    .auth()
+                    .complete_login()
+                    .ok_or_else(|| Self::missing("auth complete_login"))?;
+                let login = self.active_login()?;
+                let mut out = self.api.owned_buffer();
+                let mut error = self.api.owned_buffer();
+                let status =
+                    unsafe { call(login, view(request), out.as_mut_ptr(), error.as_mut_ptr()) };
+                check(status, &error)?;
+                Ok(buffer_text(&out))
+            }
+            Slot::LoginCancel => {
+                self.release_login();
+                Ok("{}".to_string())
+            }
+            Slot::ProviderDescribe => self.runtime_json(
+                self.api
+                    .provider()
+                    .describe()
+                    .ok_or_else(|| Self::missing("provider describe"))?,
+                request,
+            ),
+        }
+    }
+
+    fn active_login(&self) -> Result<*mut raw::metask_agentcore_login, KernelError> {
+        if self.login.is_null() {
+            return Err(KernelError {
+                status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                detail: "NoSignIn".to_string(),
+            });
+        }
+        Ok(self.login)
+    }
+
+    fn release_login(&mut self) {
+        if self.login.is_null() {
+            return;
+        }
+        let login = std::mem::replace(&mut self.login, ptr::null_mut());
+        if let Some(cancel) = self.api.auth().cancel_login() {
+            let mut error = self.api.owned_buffer();
+            unsafe { cancel(login, error.as_mut_ptr()) };
+        }
+        if let Some(release) = self.api.auth().release_login() {
+            unsafe { release(login) };
+        }
+    }
+
+    fn login_begin(&mut self, request: &str) -> Result<String, KernelError> {
+        self.release_login();
+        let begin = self
+            .api
+            .auth()
+            .begin_login()
+            .ok_or_else(|| Self::missing("auth begin_login"))?;
+        let mut login: *mut raw::metask_agentcore_login = ptr::null_mut();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe {
+            begin(
+                self.runtime.raw,
+                view(request),
+                &mut login,
+                error.as_mut_ptr(),
+            )
+        };
+        check(status, &error)?;
+        if login.is_null() {
+            return Err(Self::missing("login handle"));
+        }
+        self.login = login;
+        Ok("{}".to_string())
+    }
+
+    fn skill_catalog(&mut self, request: &str) -> Result<String, KernelError> {
+        self.with_skill_catalog(request, |_, _, _| Ok(()))
+    }
+
+    fn with_skill_catalog(
+        &mut self,
+        request: &str,
+        then: impl FnOnce(
+            &mut Self,
+            *mut raw::metask_agentcore_skill_catalog,
+            &str,
+        ) -> Result<(), KernelError>,
+    ) -> Result<String, KernelError> {
+        let invalid = |detail: String| KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
+            detail,
+        };
+        let query: SkillQuery =
+            serde_json::from_str(request).map_err(|e| invalid(e.to_string()))?;
+        let resolve = self
+            .api
+            .skill()
+            .resolve_catalog()
+            .ok_or_else(|| Self::missing("skill resolve_catalog"))?;
+        let release = self
+            .api
+            .skill()
+            .release_catalog()
+            .ok_or_else(|| Self::missing("skill release_catalog"))?;
+        let sources: Vec<raw::metask_agentcore_skill_source_v1> = query
+            .sources
+            .iter()
+            .map(|source| raw::metask_agentcore_skill_source_v1 {
+                struct_size: size_of::<raw::metask_agentcore_skill_source_v1>() as u32,
+                scope_code: if source.workspace {
+                    raw::METASK_AGENTCORE_SKILL_SOURCE_WORKSPACE
+                } else {
+                    raw::METASK_AGENTCORE_SKILL_SOURCE_USER
+                },
+                root: view(&source.root),
+                source_instance_id: view(&source.id),
+                priority: source.priority,
+                reserved0: 0,
+                skill_namespace: view(""),
+            })
+            .collect();
+        let mut q: raw::metask_agentcore_skill_catalog_query_v1 = unsafe { std::mem::zeroed() };
+        q.struct_size = size_of::<raw::metask_agentcore_skill_catalog_query_v1>() as u32;
+        q.workspace_root = view(&query.workspace_root);
+        q.workspace_home = view(&query.workspace_home);
+        q.additional_sources = if sources.is_empty() {
+            std::ptr::null()
+        } else {
+            sources.as_ptr()
+        };
+        q.additional_source_count = sources.len() as u64;
+        q.default_user_source_priority = query.user_priority;
+        q.default_workspace_source_priority = query.workspace_priority;
+        let mut handle: *mut raw::metask_agentcore_skill_catalog = std::ptr::null_mut();
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe {
+            resolve(
+                self.runtime.raw,
+                &q,
+                &mut handle,
+                out.as_mut_ptr(),
+                error.as_mut_ptr(),
+            )
+        };
+        let text = buffer_text(&out);
+        let bound = if status == raw::METASK_AGENTCORE_STATUS_OK && !handle.is_null() {
+            then(self, handle, &text)
+        } else {
+            Ok(())
+        };
+        if !handle.is_null() {
+            let mut release_error = self.api.owned_buffer();
+            unsafe { release(handle, release_error.as_mut_ptr()) };
+        }
+        check(status, &error)?;
+        bound?;
+        Ok(text)
+    }
+
+    fn rebind_skills(&mut self) {
+        if let Some(request) = self.skill_query.clone() {
+            let _ = self.bind_skills(&request);
+        }
+    }
+
+    fn bind_skills(&mut self, request: &str) -> Result<String, KernelError> {
+        let bind = self
+            .api
+            .skill()
+            .bind_policy()
+            .ok_or_else(|| Self::missing("skill bind_policy"))?;
+        let mut query: serde_json::Value = serde_json::from_str(request).unwrap_or_default();
+        query["workspace_home"] = serde_json::Value::String(self.config.home_text());
+        let query = query.to_string();
+        let session = self.session;
+        let bound_json = self.with_skill_catalog(&query, move |kernel, handle, json| {
+            let catalog: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+            let ids: Vec<String> = catalog["skills"]
+                .as_array()
+                .map(|skills| {
+                    skills
+                        .iter()
+                        .filter_map(|s| s["skill_id"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let views: Vec<raw::metask_agentcore_bytes_view_v1> =
+                ids.iter().map(|id| view(id)).collect();
+            let mut policy: raw::metask_agentcore_skill_policy_v1 = unsafe { std::mem::zeroed() };
+            policy.struct_size = size_of::<raw::metask_agentcore_skill_policy_v1>() as u32;
+            policy.granted_skill_ids = if views.is_empty() {
+                std::ptr::null()
+            } else {
+                views.as_ptr()
+            };
+            policy.granted_skill_id_count = views.len() as u64;
+            let mut error = kernel.api.owned_buffer();
+            let status = unsafe { bind(session, handle, &policy, error.as_mut_ptr()) };
+            check(status, &error)
+        })?;
+        self.skill_query = Some(request.to_string());
+        Ok(bound_json)
+    }
+
+    fn settle_refresh(&mut self) {
+        if let Some(handle) = self.refresher.take() {
+            let _ = handle.join();
+        }
+    }
+
+    fn is_unbound(&self) -> bool {
+        self.binding.as_ref().is_some_and(|b| b.unbound.is_some())
+    }
+
+    fn compact(&mut self) -> Result<super::CompactReport, KernelError> {
+        use super::CompactOutcome;
+        if self.is_unbound() {
+            return Err(KernelError {
+                status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                detail: UNBOUND_REFUSAL.to_string(),
+            });
+        }
+        let call = self
+            .api
+            .session_control()
+            .compact()
+            .ok_or_else(|| Self::missing("compact"))?;
+        let messages = self
+            .api
+            .session_control()
+            .describe()
+            .and_then(|describe| self.session_query(describe).ok())
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| value["conversation"]["message_count"].as_u64())
+            .unwrap_or(0);
+        let mut result: raw::metask_agentcore_compact_result_v1 = unsafe { std::mem::zeroed() };
+        result.struct_size = size_of::<raw::metask_agentcore_compact_result_v1>() as u32;
+        let mut error = self.api.owned_buffer();
+        let compact_id = self.next_run;
+        self.next_run += 1;
+        let status = unsafe { call(self.session, compact_id, &mut result, error.as_mut_ptr()) };
+        check(status, &error)?;
+        self.persisted = true;
+        Ok(super::CompactReport {
+            outcome: match result.outcome_code {
+                raw::METASK_AGENTCORE_COMPACT_COMPACTED => CompactOutcome::Compacted,
+                raw::METASK_AGENTCORE_COMPACT_DEGRADED => CompactOutcome::Degraded,
+                raw::METASK_AGENTCORE_COMPACT_ABORTED => CompactOutcome::Aborted,
+                _ => CompactOutcome::NoChange,
+            },
+            before_tokens: result.before_context_tokens,
+            after_tokens: result.after_context_tokens,
+            messages,
+            window_tokens: result.window_tokens,
+            threshold: result.manual_compact_threshold,
+        })
+    }
+
+    fn goal(&mut self, goal: &super::GoalCall) -> Result<super::Reply, KernelError> {
+        use super::GoalAction;
+        use super::GoalCall;
+        let api = self.api.goal();
+        let mut error = self.api.owned_buffer();
+        match goal {
+            GoalCall::Get => {}
+            GoalCall::Set(objective) => {
+                let set_fn = api.set().ok_or_else(|| Self::missing("goal set"))?;
+                let mut set: raw::metask_agentcore_goal_set_v1 = unsafe { std::mem::zeroed() };
+                set.struct_size = size_of::<raw::metask_agentcore_goal_set_v1>() as u32;
+                set.objective = view(objective);
+                let status = unsafe { set_fn(self.session, &set, error.as_mut_ptr()) };
+                check(status, &error)?;
+            }
+            GoalCall::Edit(_) | GoalCall::Budget(_) | GoalCall::Action(_) => {
+                let update_fn = api.update().ok_or_else(|| Self::missing("goal update"))?;
+                let mut update: raw::metask_agentcore_goal_update_v1 =
+                    unsafe { std::mem::zeroed() };
+                update.struct_size = size_of::<raw::metask_agentcore_goal_update_v1>() as u32;
+                let objective;
+                match goal {
+                    GoalCall::Edit(text) => {
+                        objective = text.clone();
+                        update.fields = raw::METASK_AGENTCORE_GOAL_FIELD_OBJECTIVE;
+                        update.objective = view(&objective);
+                    }
+                    GoalCall::Budget(budget) => {
+                        update.fields = raw::METASK_AGENTCORE_GOAL_FIELD_TOKEN_BUDGET;
+                        update.token_budget = budget.unwrap_or(0);
+                    }
+                    GoalCall::Action(action) => {
+                        update.fields = raw::METASK_AGENTCORE_GOAL_FIELD_ACTION;
+                        update.action_code = match action {
+                            GoalAction::Pause => raw::METASK_AGENTCORE_GOAL_ACTION_PAUSE,
+                            GoalAction::Activate => raw::METASK_AGENTCORE_GOAL_ACTION_ACTIVATE,
+                            GoalAction::Complete => raw::METASK_AGENTCORE_GOAL_ACTION_COMPLETE,
+                            GoalAction::Block => raw::METASK_AGENTCORE_GOAL_ACTION_BLOCK,
+                        };
+                    }
+                    _ => {}
+                }
+                let status = unsafe { update_fn(self.session, &update, error.as_mut_ptr()) };
+                check(status, &error)?;
+            }
+            GoalCall::Clear => {
+                let clear_fn = api.clear().ok_or_else(|| Self::missing("goal clear"))?;
+                let status = unsafe { clear_fn(self.session, error.as_mut_ptr()) };
+                check(status, &error)?;
+            }
+        }
+        let get_fn = api.get().ok_or_else(|| Self::missing("goal get"))?;
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { get_fn(self.session, out.as_mut_ptr(), error.as_mut_ptr()) };
+        check(status, &error)?;
+        Ok(super::Reply::Json(buffer_text(&out)))
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct SkillQuery {
+    workspace_root: String,
+    workspace_home: String,
+    #[serde(default)]
+    user_priority: i32,
+    #[serde(default)]
+    workspace_priority: i32,
+    #[serde(default)]
+    sources: Vec<SkillSourceSpec>,
+}
+
+#[derive(serde::Deserialize)]
+struct SkillSourceSpec {
+    root: String,
+    id: String,
+    workspace: bool,
+    priority: i32,
+}
+
+impl crate::route::catalog::Catalog for RealKernel {
+    fn providers(&mut self) -> Result<String, String> {
+        let call = self
+            .api
+            .provider()
+            .list()
+            .ok_or_else(|| Self::missing("provider list").to_string())?;
+        self.runtime_query(call).map_err(|e| e.to_string())
+    }
+
+    fn offers(&mut self, request: &str) -> Result<String, String> {
+        let call = self
+            .api
+            .models()
+            .list_offers()
+            .ok_or_else(|| Self::missing("models list_offers").to_string())?;
+        self.runtime_json(call, request).map_err(|e| e.to_string())
+    }
+}

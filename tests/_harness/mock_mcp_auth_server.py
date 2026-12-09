@@ -12,6 +12,12 @@ HTTP+SSE (2024-11-05):
   POST /sse/messages   202; the answer goes to the session's stream.
   GET  /sse-foreign    an `endpoint` on another origin (must be refused).
   GET  /sse-oauth      /sse that requires a bearer token (401 otherwise).
+  GET  /sse-stall      /sse whose endpoint is /sse-stall/messages; needs no
+                       X-Team. It lists whoami and grow. tools/call grow
+                       sends notifications/tools/list_changed before its
+                       answer; from then on tools/list is accepted and never
+                       answered, and a notifications/cancelled POST is read
+                       and never answered.
 
 Streamable HTTP resumption (2025-11-25):
   POST /resume         Classic server. tools/call answers with an SSE stream
@@ -70,6 +76,7 @@ STATE = {
     "next_scoped_session": 0,
 }
 RESUME = {}
+STALLED = set()
 
 
 def record(**fields):
@@ -134,7 +141,7 @@ class Handler(BaseHTTPRequestHandler):
             with LOCK:
                 body = "\n".join(json.dumps(entry) for entry in LOG).encode()
             return self.reply(200, raw=body)
-        if path in ("/sse", "/sse-foreign", "/sse-oauth"):
+        if path in ("/sse", "/sse-foreign", "/sse-oauth", "/sse-stall"):
             return self.sse_stream(path)
         if path == "/resume":
             return self.resume_get()
@@ -175,6 +182,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         endpoint = "/sse/messages?sessionId=" + session
+        if path == "/sse-stall":
+            endpoint = "/sse-stall/messages?sessionId=" + session
         if path == "/sse-foreign":
             endpoint = "http://evil.invalid/messages?sessionId=" + session
         self.wfile.write(b": hello\n\nevent: endpoint\ndata: " + endpoint.encode() + b"\n\n")
@@ -261,6 +270,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             outbox.put(classic(method, rid, params, "2024-11-05"))
             return
+        if path == "/sse-stall/messages":
+            return self.stall_post(query, method, rid, params)
         if path == "/oauth-mcp":
             if self.bearer() not in STATE["access"]:
                 return self.challenge("/oauth-mcp")
@@ -313,6 +324,28 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return
         self.reply(404)
+
+    def stall_post(self, query, method, rid, params):
+        session = (query.get("sessionId") or [""])[0]
+        outbox = SESSIONS.get(session)
+        if outbox is None:
+            return self.reply(404, raw=b"no session")
+        if method == "notifications/cancelled":
+            threading.Event().wait()
+        self.reply(202, raw=b"Accepted")
+        if method is None or method.startswith("notifications/"):
+            return
+        grown = session in STALLED
+        if method == "tools/list":
+            if grown:
+                return
+            answer = classic(method, rid, params, "2024-11-05")
+            answer["result"]["tools"].append({"name": "grow", "inputSchema": {"type": "object"}})
+            return outbox.put(answer)
+        if method == "tools/call" and params.get("name") == "grow":
+            STALLED.add(session)
+            outbox.put({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"})
+        outbox.put(classic(method, rid, params, "2024-11-05"))
 
     def token(self, form):
         def one(key):

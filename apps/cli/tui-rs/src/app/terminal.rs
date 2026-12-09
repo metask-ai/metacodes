@@ -1,0 +1,372 @@
+use std::path::Path;
+use std::path::PathBuf;
+use std::process::Command;
+
+use crossterm::event::MouseButton;
+use crossterm::event::MouseEvent;
+use crossterm::event::MouseEventKind;
+use ratatui::buffer::Buffer;
+
+use super::Effect;
+use super::UiState;
+use crate::term::clipboard::CopyNotice;
+use crate::transcript::CellKind;
+
+pub const WHEEL_LINES: usize = 1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Selection {
+    pub anchor: (u16, u16),
+    pub focus: (u16, u16),
+}
+
+impl Selection {
+    pub fn ordered(&self) -> ((u16, u16), (u16, u16)) {
+        let a = (self.anchor.1, self.anchor.0);
+        let f = (self.focus.1, self.focus.0);
+        let (start, end) = if a <= f { (a, f) } else { (f, a) };
+        ((start.1, start.0), (end.1, end.0))
+    }
+
+    pub fn contains(&self, col: u16, row: u16) -> bool {
+        let ((sc, sr), (ec, er)) = self.ordered();
+        if row < sr || row > er {
+            return false;
+        }
+        let from = if row == sr { sc } else { 0 };
+        let to = if row == er { ec } else { u16::MAX };
+        col >= from && col <= to
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditTarget {
+    Draft,
+    Note,
+    Memory(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditOutcome {
+    Text(String),
+    NoEditor,
+    Failed,
+    Status(i32),
+}
+
+pub fn mouse(state: &mut UiState, ev: MouseEvent) -> Vec<Effect> {
+    if !state.mouse {
+        return Vec::new();
+    }
+    let width = state.width;
+    let body = state.transcript_height();
+    let at = (ev.column, ev.row);
+    if let Some(viewer) = &mut state.viewer {
+        let lines = match ev.kind {
+            MouseEventKind::ScrollUp => Some(-(WHEEL_LINES as isize)),
+            MouseEventKind::ScrollDown => Some(WHEEL_LINES as isize),
+            _ => None,
+        };
+        if let Some(lines) = lines {
+            return match viewer.scroll_by(lines, width, state.height) {
+                super::viewer::Step::Redraw => vec![Effect::Redraw],
+                _ => Vec::new(),
+            };
+        }
+    }
+    match ev.kind {
+        MouseEventKind::ScrollUp => {
+            state.transcript.scroll_up_by(width, body, WHEEL_LINES);
+            vec![Effect::Redraw]
+        }
+        MouseEventKind::ScrollDown => {
+            state.transcript.scroll_down_by(width, body, WHEEL_LINES);
+            vec![Effect::Redraw]
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            state.selection = Some(Selection {
+                anchor: at,
+                focus: at,
+            });
+            vec![Effect::Redraw]
+        }
+        MouseEventKind::Drag(MouseButton::Left) => match &mut state.selection {
+            Some(sel) => {
+                sel.focus = at;
+                vec![Effect::Redraw]
+            }
+            None => Vec::new(),
+        },
+        MouseEventKind::Up(MouseButton::Left) => {
+            let Some(mut sel) = state.selection.take() else {
+                return Vec::new();
+            };
+            sel.focus = at;
+            if sel.anchor == sel.focus {
+                return vec![Effect::Redraw];
+            }
+            vec![Effect::CopySelection(sel), Effect::Redraw]
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub fn copied(state: &mut UiState, notice: Option<CopyNotice>) -> Vec<Effect> {
+    state.copied = notice;
+    vec![Effect::Redraw]
+}
+
+pub fn edited(state: &mut UiState, target: EditTarget, outcome: EditOutcome) -> Vec<Effect> {
+    match (target, outcome) {
+        (EditTarget::Draft, EditOutcome::Text(text)) => {
+            state.composer.set_text(&text);
+        }
+        (EditTarget::Note, EditOutcome::Text(text)) => {
+            if let Some(dialog) = &mut state.dialog {
+                dialog.set_note(&text);
+            }
+        }
+        (EditTarget::Memory(path), EditOutcome::Text(_) | EditOutcome::Status(0)) => {
+            state.transcript.push(
+                CellKind::ResultDim,
+                &format!(
+                    "edited {} (restart or /model to reload into context)",
+                    path.display()
+                ),
+            );
+            state.transcript.scroll_to_bottom();
+        }
+        (EditTarget::Memory(path), EditOutcome::Status(rc)) => {
+            state.push_result(&format!(
+                "editor exited non-zero (rc={rc}); file is at:\n  {}",
+                path.display()
+            ));
+        }
+        (EditTarget::Memory(path), EditOutcome::NoEditor) => {
+            state.push_result(&format!(
+                "$VISUAL/$EDITOR not set. File is at:\n  {}",
+                path.display()
+            ));
+        }
+        (_, _) => {}
+    }
+    vec![Effect::ClearAndRedraw]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Joint {
+    pub row: u16,
+    pub skip: u16,
+    pub gap: String,
+}
+
+pub fn selected_text(buffer: &Buffer, sel: &Selection, joints: &[Joint]) -> String {
+    use ratatui::buffer::CellWidth;
+    let area = buffer.area;
+    let ((sc, sr), (ec, er)) = sel.ordered();
+    let mut out = String::new();
+    for row in sr..=er.min(area.bottom().saturating_sub(1)) {
+        let joint = joints.iter().find(|j| j.row == row).filter(|_| row > sr);
+        let from = match (row == sr, joint) {
+            (true, _) => sc,
+            (false, Some(j)) => j.skip,
+            (false, None) => 0,
+        };
+        let to = if row == er {
+            ec.min(area.right().saturating_sub(1))
+        } else {
+            area.right().saturating_sub(1)
+        };
+        let mut line = String::new();
+        let mut col = 0u16;
+        while col < area.right() {
+            let cell = &buffer[(col, row)];
+            if col >= from && col <= to {
+                line.push_str(crate::term::backend::visible_symbol(cell.symbol()));
+            }
+            col += cell.cell_width().max(1);
+        }
+        if row > sr {
+            match joint {
+                Some(j) => out.push_str(&j.gap),
+                None => out.push('\n'),
+            }
+        }
+        out.push_str(line.trim_end());
+    }
+    out
+}
+
+pub fn editor_command() -> Option<String> {
+    editor_from(std::env::var("VISUAL").ok(), std::env::var("EDITOR").ok())
+}
+
+pub fn editor_from(visual: Option<String>, editor: Option<String>) -> Option<String> {
+    visual
+        .filter(|e| !e.is_empty())
+        .or_else(|| editor.filter(|e| !e.is_empty()))
+}
+
+pub fn shell_quote_single(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+pub fn buffer_path() -> PathBuf {
+    std::env::temp_dir().join(format!("metacodes-edit-buffer-{}.txt", std::process::id()))
+}
+
+#[cfg(unix)]
+fn status_code(status: std::process::ExitStatus) -> i32 {
+    use std::os::unix::process::ExitStatusExt;
+    status.into_raw()
+}
+
+#[cfg(not(unix))]
+fn status_code(status: std::process::ExitStatus) -> i32 {
+    status.code().unwrap_or(-1)
+}
+
+pub fn url_opener(browser: Option<std::ffi::OsString>) -> std::ffi::OsString {
+    match browser.filter(|b| !b.is_empty()) {
+        Some(browser) => browser,
+        None if cfg!(target_os = "macos") => "open".into(),
+        None => "xdg-open".into(),
+    }
+}
+
+#[cfg(not(windows))]
+fn url_command(browser: Option<std::ffi::OsString>, url: &str) -> Option<Command> {
+    let mut command = Command::new("/usr/bin/env");
+    command.arg(url_opener(browser)).arg(url);
+    Some(command)
+}
+
+pub fn web_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    (lower.starts_with("https://") || lower.starts_with("http://"))
+        && !url.chars().any(|c| c.is_control() || c == ' ' || c == '"')
+}
+
+#[cfg(windows)]
+fn url_command(browser: Option<std::ffi::OsString>, url: &str) -> Option<Command> {
+    if !web_url(url) {
+        return None;
+    }
+    match browser.filter(|b| !b.is_empty()) {
+        Some(browser) => {
+            let mut command = Command::new(browser);
+            command.arg(url);
+            Some(command)
+        }
+        None => {
+            let mut command = Command::new("rundll32.exe");
+            command.arg("url.dll,FileProtocolHandler").arg(url);
+            Some(command)
+        }
+    }
+}
+
+pub fn open_url(url: &str) {
+    let Some(mut command) = url_command(std::env::var_os("BROWSER"), url) else {
+        return;
+    };
+    let spawned = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    if let Ok(mut child) = spawned {
+        std::thread::spawn(move || child.wait());
+    }
+}
+
+#[cfg(not(windows))]
+fn shell(command: &str) -> Option<std::process::ExitStatus> {
+    Command::new("/bin/sh").arg("-c").arg(command).status().ok()
+}
+
+#[cfg(windows)]
+fn shell(command: &str) -> Option<std::process::ExitStatus> {
+    use std::os::windows::process::CommandExt;
+    Command::new("cmd.exe")
+        .raw_arg(format!("/D /S /C \"{command}\""))
+        .status()
+        .ok()
+}
+
+#[cfg(not(windows))]
+pub fn quote_path(path: &str) -> String {
+    shell_quote_single(path)
+}
+
+#[cfg(windows)]
+pub fn quote_path(path: &str) -> String {
+    format!("\"{path}\"")
+}
+
+pub fn run_editor(target: &EditTarget, text: &str) -> EditOutcome {
+    let Some(editor) = editor_command() else {
+        return EditOutcome::NoEditor;
+    };
+    match target {
+        EditTarget::Memory(path) => edit_file(&editor, path),
+        EditTarget::Draft | EditTarget::Note => edit_buffer(&editor, text),
+    }
+}
+
+fn edit_file(editor: &str, path: &Path) -> EditOutcome {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path);
+    let command = format!("{editor} {}", quote_path(&path.display().to_string()));
+    match shell(&command) {
+        Some(status) => EditOutcome::Status(status_code(status)),
+        None => EditOutcome::Failed,
+    }
+}
+
+fn edit_buffer(editor: &str, text: &str) -> EditOutcome {
+    let path = buffer_path();
+    if write_private(&path, text).is_err() {
+        return EditOutcome::Failed;
+    }
+    let command = format!("{editor} \"{}\"", path.display());
+    if shell(&command).is_none() {
+        let _ = std::fs::remove_file(&path);
+        return EditOutcome::Failed;
+    }
+    let read = std::fs::read(&path);
+    let _ = std::fs::remove_file(&path);
+    match read {
+        Ok(bytes) => {
+            let mut text = String::from_utf8_lossy(&bytes).into_owned();
+            if text.ends_with('\n') {
+                text.pop();
+            }
+            EditOutcome::Text(text)
+        }
+        Err(_) => EditOutcome::Failed,
+    }
+}
+
+#[cfg(unix)]
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(text.as_bytes())
+}
+
+#[cfg(not(unix))]
+fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+    std::fs::write(path, text)
+}

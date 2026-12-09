@@ -15,9 +15,11 @@ import ipaddress
 import json
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -203,21 +205,27 @@ def ensure_service(args, root, config, jobs_dir, store):
 
 
 def print_suites(value):
-    """Suites grouped by category, with what keeps each from running."""
     by_category = {}
     for suite in value.get("suites", []):
         by_category.setdefault(suite["category"], []).append(suite)
+    last_scope = None
     for category in value.get("categories", []):
         rows = by_category.get(category["id"], [])
         if not rows:
             continue
+        scope_name = category.get("scope_name")
+        if scope_name and scope_name != last_scope:
+            if last_scope is not None:
+                print()
+            print(f"[{scope_name}]")
+            last_scope = scope_name
         print(category["name"] + "：")
         for suite in rows:
             count = "?" if suite.get("task_count") is None else str(suite["task_count"])
             state = "可运行" if suite["ready"] else "待配置"
-            print(f"  {suite['id']:<20} {suite['name']}（{count} 题，{state}）")
-            # Service-wide and executor reasons are printed once above; here
-            # only the suite's own and its per-executor combinations.
+            tags = [t for t in (suite.get("role"), "Utility+ASR" if "asr" in (suite.get("metrics") or ()) else None) if t]
+            suffix = f" [{' · '.join(tags)}]" if tags else ""
+            print(f"  {suite['id']:<26} {suite['name']}（{count} 题，{state}）{suffix}")
             shown = set(value.get("global_reasons", value.get("reasons", [])) + value.get("harbor_reasons", []))
             for executor in value.get("executors", []):
                 shown.update(executor["reasons"])
@@ -232,28 +240,8 @@ def print_suites(value):
 
 
 def prepare_suite(args, root, config, cfg):
-    """Run a harbor-local suite's adapter here, on the execution machine."""
-    suite = suites.get(args.suite)
-    if suite.runner != suites.HARBOR_LOCAL:
-        raise ValueError(suite.name + " 不需要准备数据集")
-    module = suites.adapter_module(suite)
-    if module is None:
-        raise ValueError(suite.name + " 适配器尚未接入")
-    dest = root / "datasets" / suite.id
-    import inspect
-    try:
-        takes_ctx = "ctx" in inspect.signature(module.prepare).parameters
-    except (TypeError, ValueError):
-        takes_ctx = False
-    # Adapters that need the workbench settings (mirrors, options) or its
-    # state root (source checkouts) take the suite Context as `ctx`.
-    produced = Path(module.prepare(dest, ctx=suites.Context(cfg, root)) if takes_ctx
-                    else module.prepare(dest)).resolve()
-    if produced != dest.resolve():
-        cfg.setdefault("datasets", {})[suite.id] = str(produced)
-        atomic_json(config, cfg)
-    tasks = suites.local_tasks(produced)
-    return {"suite": suite.id, "dataset": str(produced), "task_count": len(tasks)}
+    from bench.harbor.bench import datasets
+    return datasets.prepare_suite(args.suite, root, config_path=config, cfg=cfg)
 
 
 def pull_images(args, root, cfg):
@@ -450,6 +438,60 @@ def node_command(argv):
     return node.main(rest[1:], (known.state_dir or default_state_dir()).expanduser().resolve(), VERSION)
 
 
+EXPLAIN_TIMEOUT_S = 900
+EXPLAIN_DENIED_TOOLS = (
+    "Bash,BashOutput,KillShell,Monitor,Write,Edit,ApplyPatch,NotebookEdit,ExecuteCode,WebFetch,WebSearch,"
+    "KgRemember,CronCreate,PushNotification,EnterWorktree,TaskCreate,TaskUpdate,Agent,Task,TaskBatch"
+)
+
+
+def explain_trace(binary, model, prompt):
+    command = [binary, "-", "--json", "--permission", "dontAsk", "--disallowedTools", EXPLAIN_DENIED_TOOLS]
+    command += ["--model", model] if model else []
+    with tempfile.TemporaryDirectory(prefix="metacodes-bench-explain-") as workdir:
+        try:
+            done = subprocess.run(command, input=prompt, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", cwd=workdir, timeout=EXPLAIN_TIMEOUT_S)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(f"metacodes 分析超过 {EXPLAIN_TIMEOUT_S} 秒") from exc
+    results = []
+    for line in done.stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            results.append(event)
+    text = results[-1].get("text") if results else None
+    if done.returncode != 0 or not isinstance(text, str) or not text.strip():
+        raise ValueError(f"metacodes 分析失败（退出码 {done.returncode}）：{done.stderr.strip()[-500:]}")
+    return text.strip()
+
+
+def trace_command(args, client, store, jobs_dir, binary=None):
+    from bench.harbor.bench import trace_cards
+    if client:
+        def job_view(name):
+            return client.request("api/job?name=" + urllib.parse.quote(name))
+
+        def trial_view(job, trial):
+            return client.request("api/trial?job=" + urllib.parse.quote(job) + "&trial=" + urllib.parse.quote(trial))
+
+        value = trace_cards.collect(job_view, trial_view, args.job, args.task, args.trial)
+    else:
+        local = open_local(store, jobs_dir)
+        try:
+            value = trace_cards.collect(local.job, local.trial, args.job, args.task, args.trial)
+        finally:
+            local.close()
+    if args.explain is not None:
+        value["explanation"] = explain_trace(binary, args.explain, trace_cards.explain_prompt(value["cards"]))
+        print(json.dumps(value, ensure_ascii=False) if args.json else value["explanation"])
+        return 0
+    print(json.dumps(value, ensure_ascii=False) if args.json else trace_cards.render(value), end="" if not args.json else "\n")
+    return 0
+
+
 def entry():
     return main()
 
@@ -461,13 +503,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="metacodes-bench", description="查看评测、打开工作台，在页面选择任务和模型运行 Bench。")
     parser.add_argument("action", nargs="?", default="open",
                         choices=["open", "info", "list", "run", "stop", "prepare", "pull", "setup", "db", "sync", "provider",
-                                 "build", "monitor", "share"])
+                                 "build", "monitor", "share", "trace", "score-primary", "import-primary"])
     parser.add_argument("db_command", nargs="?", choices=["status", "import", "migrate"] + PROVIDER_COMMANDS,
                         help="bench db 的子命令（status、import、migrate）或 bench provider 的子命令（add、list、remove、probe）")
     parser.add_argument("--state-dir", type=Path, help="metacodes 状态目录（默认 $METACODES_HOME，否则 ~/.metacodes）；工作台数据在其下的 bench/")
     parser.add_argument("--metacodes", help="本机的 metacodes 可执行文件，用于页面登录和选择对应版本的 Linux 发行包；记入 workbench.json，之后不必再传")
     parser.add_argument("--url", default=os.environ.get("METACODES_BENCH_URL"), help="连接已有工作台（例如 devbox）")
     parser.add_argument("--jobs-dir", type=Path)
+    parser.add_argument("--results", type=Path, help="score-primary 或 import-primary：同一智能体变体的逐次判分 JSON")
     parser.add_argument("--bundle", type=Path, help="用于评测的 Linux 发行包目录")
     parser.add_argument("--provider-config", type=Path, help="第三方 provider 的 config.json")
     parser.add_argument("--auth", choices=["metask", "provider"], help="默认使用当前 Metask 登录；provider 使用独立网关")
@@ -482,7 +525,11 @@ def main(argv=None):
     parser.add_argument("--no-open", action="store_true", help="仅输出链接，不打开浏览器")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--suite", help="评测集 id（bench info 列出；默认 " + suites.DEFAULT_SUITE + "）")
-    parser.add_argument("--task", action="append", default=[], help="运行的任务名，可重复；省略时运行该评测集的推荐样例")
+    parser.add_argument("--task", action="append", default=[], help="运行的任务名，可重复；省略时运行该评测集的推荐样例；trace：只看这些任务")
+    parser.add_argument("--job", action="append", default=[], help="trace：作业名，可重复")
+    parser.add_argument("--trial", action="append", default=[], help="trace：只看这些 trial，可重复")
+    parser.add_argument("--explain", nargs="?", const="", metavar="MODEL",
+                        help="trace：把卡片交给本机 metacodes 分析（不调用工具），可指定模型")
     parser.add_argument("--dataset", action="append", default=[], metavar="SUITE=DIR",
                         help="已生成的本地 Harbor 数据集目录（harbor-local 评测集）")
     parser.add_argument("--attempts", type=int, default=1)
@@ -525,13 +572,30 @@ def main(argv=None):
         parser.error("--store-sqlite 与 --store-postgres 只能选一个")
     if args.store_password_env and not args.store_postgres:
         parser.error("--store-password-env 需要 --store-postgres")
+    if (args.action in ("score-primary", "import-primary")) != (args.results is not None):
+        parser.error("score-primary 或 import-primary 与 --results FILE 需一起使用")
     try:
+        if args.action == "score-primary":
+            from bench.harbor.bench.primary_scores import read_report
+            print(json.dumps(read_report(args.results), ensure_ascii=False, indent=2))
+            return 0
         state = (args.state_dir or default_state_dir()).expanduser().resolve()
         read_env(state / ".env")
         root = state / "bench"
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         if os.name != "nt":
             root.chmod(0o700)
+        if args.action == "import-primary":
+            from bench.harbor.bench import primary_scores
+            if args.url:
+                raise ValueError("请在工作台所在机器导入本地成绩，并清除 --url 或 METACODES_BENCH_URL")
+            if os.environ.get("METACODES_BENCH_PRIMARY_RESULTS"):
+                raise ValueError("工作台使用 METACODES_BENCH_PRIMARY_RESULTS 指定的文件，请直接更新该文件或取消配置")
+            result = primary_scores.read_report(args.results)
+            target = root / primary_scores.RESULTS_DIR / primary_scores.result_filename(result["variant"])
+            atomic_json(target, result)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
         config = root / "workbench.json"
         cfg = settings(config)
         if args.action == "share":
@@ -631,6 +695,15 @@ def main(argv=None):
             progress = setup.run_setup(config, args.executor, dry_run=args.dry_run, on_change=report, options=options)
             print(json.dumps(progress, ensure_ascii=False) if args.json else setup.format_progress(progress))
             return 0 if progress["status"] in ("ready", "planned") else 1
+        if args.action == "trace":
+            if not args.job:
+                parser.error("bench trace 需要 --job，可重复")
+            if args.explain is not None and not (args.task or args.trial):
+                parser.error("bench trace --explain 需要 --task 或 --trial")
+            binary = args.metacodes or (cfg.get("metacodes") or {}).get("binary") or shutil.which("metacodes")
+            if args.explain is not None and not binary:
+                parser.error("bench trace --explain 需要本机的 metacodes（--metacodes 或 PATH）")
+            return trace_command(args, client or running_service(root, config, jobs_dir, store), store, jobs_dir, binary)
         if args.action in ("info", "list"):
             client = client or running_service(root, config, jobs_dir, store)
             if args.action == "info":

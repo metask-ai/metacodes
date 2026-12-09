@@ -8,6 +8,7 @@ jobs directory.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -18,9 +19,10 @@ import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
-from bench.harbor.bench import data, results
+from bench.harbor.bench import data, results, trace_cards
 from bench.harbor.bench.workbench import Workbench, model_comparison
 from bench.harbor.viewer import server
+from bench.tests.posix_only import POSIX
 
 
 def _write(path: Path, value) -> None:
@@ -130,6 +132,167 @@ class ClassifyTest(unittest.TestCase):
             _write(root / trial / "config.json", {"task": task})
         self.assertEqual([data.trial_row(root / t)["task"] for t in configs],
                          ["django__django-11099", "tau3-bench__tau3-telecom-mms-issue-x"])
+
+
+class SymptomTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+        self.job = _job(self.root, "job", "m", planned=4)
+
+    def requests(self, trial: Path, *generation_ms: float) -> None:
+        _write(self.job / ".bench-metrics" / (trial.name + ".jsonl"), "".join(
+            json.dumps({"request": index, "started_at": f"2026-11-16T08:00:{index:02d}Z", "complete": True,
+                        "generation_ms": value, "output_tokens": 100}) + "\n"
+            for index, value in enumerate(generation_ms, 1)))
+
+    def test_a_reply_spent_on_reasoning_until_the_output_cap(self):
+        trial = _trial(self.job, "t__pi", reward=0.0, steps=[
+            {"step_id": 1, "source": "user", "message": "task"},
+            {"step_id": 2, "source": "agent", "message": "", "reasoning_content": "long"},
+        ])
+        self.requests(trial, 200_000)
+        self.assertEqual(data.trial_row(trial)["symptoms"], ["ended_without_action", "slow_first_reply"])
+
+    def test_a_killed_run_without_its_trajectory(self):
+        trial = _trial(self.job, "t__killed", reward=0.0, exception="AgentTimeoutError", steps=[
+            {"step_id": 1, "source": "agent", "message": "metacodes was stopped before it reported a result."},
+        ])
+        _write(trial / "agent" / "metacodes-output.jsonl", json.dumps({"type": "text", "text": "x"}) + "\n")
+        self.requests(trial, 1000, 1000, 1000)
+        self.assertEqual(data.trial_row(trial)["symptoms"], ["trajectory_missing"])
+
+    def test_a_run_that_stopped_right_after_an_edit_with_a_missing_dependency(self):
+        trial = _trial(self.job, "t__codex", reward=0.0, steps=[
+            {"step_id": 1, "source": "agent", "message": "", "tool_calls": [
+                {"tool_call_id": "c1", "function_name": "exec_command", "arguments": {"cmd": "python3 -c 'import torch'"}}],
+             "observation": {"results": [{"source_call_id": "c1", "content": "ModuleNotFoundError: No module named 'torch'"}]}},
+            {"step_id": 2, "source": "agent", "message": "", "tool_calls": [
+                {"tool_call_id": "c2", "function_name": "exec_command", "arguments": {"cmd": "apply_patch <<'PATCH'\n..."}}]},
+        ])
+        self.requests(trial, 1000, 1000)
+        self.assertEqual(data.trial_row(trial)["symptoms"], ["ended_after_edit", "missing_dependency"])
+
+    def test_a_healthy_run_has_no_symptoms_and_lists_verifier_errors(self):
+        trial = _trial(self.job, "t__ok", reward=0.0, steps=[
+            {"step_id": 1, "source": "agent", "message": "", "tool_calls": [
+                {"tool_call_id": "c1", "function_name": "Write", "arguments": {"file_path": "/app/a.py"}}]},
+            {"step_id": 2, "source": "agent", "message": "", "tool_calls": [
+                {"tool_call_id": "c2", "function_name": "Bash", "arguments": {"command": "pytest"}}]},
+            {"step_id": 3, "source": "agent", "message": "done"},
+        ])
+        self.requests(trial, 30_000, 1000, 1000)
+        _write(trial / "verifier" / "test-stdout.txt",
+               "E       RuntimeError: The size of tensor a (64) must match\n"
+               "E       torch.multiprocessing.spawn.ProcessRaisedException: \n"
+               "E       RuntimeError: again\n")
+        row = data.trial_row(trial)
+        self.assertEqual(row["symptoms"], [])
+        self.assertEqual(row["verifier_errors"], ["RuntimeError", "torch.multiprocessing.spawn.ProcessRaisedException"])
+
+
+class TraceCardsTest(unittest.TestCase):
+    JOB = {"name": "j1", "rows": [
+        {"trial": "t1__a", "task": "t1", "symptoms": ["slow_first_reply", "ended_without_action"]},
+        {"trial": "t1__b", "task": "t1", "symptoms": ["slow_first_reply"]},
+        {"trial": "t2__a", "task": "t2", "symptoms": []},
+    ]}
+    DETAIL = {
+        "row": {"trial": "t1__b", "task": "t1", "status": "fail", "cause": None, "reward": 0.0, "turns": 2,
+                "tool_calls": 2, "requests": 3, "output_tokens": 25000, "elapsed_s": 900,
+                "symptoms": ["slow_first_reply"], "verifier_errors": ["RuntimeError"]},
+        "tests": {"passed": 1, "total": 2, "tests": [
+            {"name": "test_a", "status": "passed", "message": ""},
+            {"name": "test_b", "status": "failed", "message": "size mismatch\nmore"}]},
+        "steps": [
+            {"source": "user", "message": "task"},
+            {"source": "agent", "message": "", "tool_calls": [
+                {"id": "c1", "name": "exec_command", "arguments": '{"cmd": "python3 -c \'import torch\'\\nprint(1)", "workdir": "/app", "yield'}],
+             "observations": [{"call": "c1", "is_error": False,
+                               "content": "Chunk ID: 1\nWall time: 0.1 seconds\nProcess exited with code 127\nOutput:\nbash: python3: command not found"}]},
+            {"source": "agent", "message": "", "tool_calls": [{"id": "c2", "name": "Write", "arguments": {"file_path": "/app/a.py"}}],
+             "observations": [{"call": "c2", "is_error": True, "content": "denied"}]},
+            {"source": "agent", "message": "Done.\nDetails"},
+        ],
+        "requests": [{"seq": 1, "offset_s": 0, "output_tokens": 23000, "generation_ms": 440000},
+                     {"seq": 2, "offset_s": 440, "output_tokens": 100, "generation_ms": 2000}],
+        "exception_message": "Agent execution timed out after 900.0 seconds",
+    }
+
+    def collect(self, tasks=(), trials=()):
+        def trial_view(job, trial):
+            return dict(self.DETAIL, row=dict(self.DETAIL["row"], trial=trial)) if job == "j1" else None
+        return trace_cards.collect(lambda name: self.JOB if name == "j1" else None, trial_view, ["j1"], list(tasks), list(trials))
+
+    def test_without_a_task_it_counts_symptoms_per_job(self):
+        value = self.collect()
+        self.assertEqual(value["summaries"][0]["symptoms"], [
+            {"symptom": "slow_first_reply", "label": "首轮生成过长", "trials": 2, "tasks": ["t1"]},
+            {"symptom": "ended_without_action", "label": "最后无动作结束", "trials": 1, "tasks": ["t1"]},
+        ])
+        self.assertIn("| 首轮生成过长 | 2 | t1 |", trace_cards.render(value))
+
+    def test_a_card_condenses_one_attempt(self):
+        value = self.collect(trials=["t1__b"])
+        self.assertEqual(len(value["cards"]), 1)
+        card = value["cards"][0]
+        self.assertEqual(card["actions"], [
+            "exec_command `python3 -c 'import torch'` → 退出码 127：bash: python3: command not found",
+            "Write `/app/a.py` → 错误 denied",
+        ])
+        self.assertEqual(card["failed_tests"], ["test_b: size mismatch"])
+        self.assertEqual(card["long_generations"], [{"seq": 1, "offset_s": 0, "output_tokens": 23000, "generation_ms": 440000}])
+        self.assertEqual(card["final_message"], "Done.")
+        text = trace_cards.render(value)
+        self.assertIn("### j1 · t1__b：fail，reward 0.00，测试 1/2", text)
+        self.assertIn("- 症状：首轮生成过长", text)
+        self.assertIn("- 长生成：#1 +0s 输出 23.0k token 用时 440s", text)
+
+    def test_a_task_filter_takes_every_attempt_and_unknown_names_fail(self):
+        self.assertEqual([c["trial"] for c in self.collect(tasks=["t1"])["cards"]], ["t1__a", "t1__b"])
+        with self.assertRaises(ValueError):
+            self.collect(tasks=["nope"])
+        with self.assertRaises(ValueError):
+            trace_cards.collect(lambda name: None, lambda job, trial: None, ["missing"], [], [])
+
+    def test_the_explain_prompt_carries_the_rubric_and_the_cards(self):
+        prompt = trace_cards.explain_prompt(self.collect(trials=["t1__b"])["cards"])
+        self.assertTrue(prompt.startswith(trace_cards.EXPLAIN_RUBRIC))
+        self.assertIn("### j1 · t1__b：fail", prompt)
+
+    @unittest.skipIf(shutil.which("bash") is None or not POSIX, "the stand-in metacodes is a bash script")
+    def test_explain_runs_metacodes_headless_without_tools_and_returns_its_answer(self):
+        from bench.harbor import cli
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        binary = root / "metacodes"
+        _write(binary, "#!/usr/bin/env bash\n"
+                       f"printf '%s\\n' \"$@\" > {root}/argv\n"
+                       f"cat > {root}/stdin\n"
+                       f"pwd > {root}/cwd\n"
+                       "echo 'diagnostic' >&2\n"
+                       "echo '{\"type\":\"text\",\"text\":\"x\"}'\n"
+                       "echo '{\"type\":\"result\",\"text\":\"  根因：切错了维度  \"}'\n"
+                       "exit \"${FAKE_STATUS:-0}\"\n")
+        binary.chmod(0o755)
+        self.assertEqual(cli.explain_trace(str(binary), "h200/glm", "分析这些卡片"), "根因：切错了维度")
+        self.assertEqual((root / "argv").read_text().split(), ["-", "--json", "--permission", "dontAsk", "--disallowedTools",
+                                                              cli.EXPLAIN_DENIED_TOOLS, "--model", "h200/glm"])
+        self.assertEqual((root / "stdin").read_text(), "分析这些卡片")
+        self.assertNotEqual(Path((root / "cwd").read_text().strip()).resolve(), Path.cwd().resolve())
+        with patch.dict("os.environ", {"FAKE_STATUS": "1"}), self.assertRaisesRegex(ValueError, "退出码 1"):
+            cli.explain_trace(str(binary), "", "x")
+
+    def test_the_cli_needs_a_job(self):
+        from bench.harbor import cli
+        state = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, state, True)
+        with self.assertRaises(SystemExit) as raised, patch("sys.stderr"):
+            cli.main(["trace", "--state-dir", state])
+        self.assertEqual(raised.exception.code, 2)
+        with self.assertRaises(SystemExit) as raised, patch("sys.stderr"):
+            cli.main(["trace", "--job", "j1", "--explain", "--state-dir", state])
+        self.assertEqual(raised.exception.code, 2)
 
 
 class LibraryTest(unittest.TestCase):
@@ -363,8 +526,17 @@ class LeaderboardTest(unittest.TestCase):
         self.assertAlmostEqual(jobs["full"]["score"], 1.5 / 3)
         self.assertFalse(jobs["sample"]["ranked"])
 
-    def test_a_suite_without_a_published_board_is_not_found(self):
-        self.assertIsNone(self.workbench.leaderboard("aime"))
+    def test_a_suite_without_a_published_board_returns_self_board_and_unknown_is_not_found(self):
+        self.assertIsNone(self.workbench.leaderboard("no-such-suite"))
+        aime = self.workbench.leaderboard("aime")
+        self.assertIsNotNone(aime)
+        self.assertEqual(aime["suite"], "aime")
+        self.assertEqual(aime["boards"], [])
+        self.assertEqual(aime["self_board"]["suite"], "aime")
+        self.assertEqual(
+            [p["id"] for p in aime["pillar_matrix"]["pillars"]],
+            ["long-horizon-coding", "security-injection", "memory-learning", "multi-step-tools"],
+        )
 
     def test_missing_authoritative_result_stays_selected_until_its_data_arrives(self):
         suite = "terminal-bench-2.1"
@@ -519,6 +691,37 @@ class ServerTest(unittest.TestCase):
         except urllib.error.HTTPError as error:
             with error:
                 return error.code, error.headers, error.read()
+
+    def test_artificial_analysis_board_imports_complete_official_pages(self):
+        endpoint = "/api/leaderboard/artificial-analysis"
+        source = self.root / "coding-agents.json"
+        first = {"coding_agent_index_version": "2.1", "pagination": {"page": 1, "total_pages": 2}, "data": [{
+            "id": "agent-1", "agent": {"name": "Codex"}, "model_label": "A (Max)",
+            "coding_agent_index": 72, "cost_per_task": 0, "time_per_task_seconds": 100,
+            "total_tokens_per_task": 12000, "safety": {"refusal_rate": 0.02},
+            "evaluations": [{"name": "Evaluation A", "reward_hacking": {"reward_hacking_rate": 0}}],
+            "unprojected": "not returned",
+        }]}
+        second = {**first, "pagination": {"page": 2, "total_pages": 2}, "data": [{
+            "id": "agent-2", "agent": {"name": "Pi"}, "model": {"name": "A (Max)"},
+            "coding_agent_index": None, "total_tokens_per_task": float("inf"),
+        }]}
+        with patch.dict(os.environ, {"METACODES_BENCH_ARTIFICIAL_ANALYSIS_SNAPSHOT": ""}):
+            self.assertEqual(json.loads(self.get(endpoint)[2])["status"], "unconfigured")
+        with patch.dict(os.environ, {"METACODES_BENCH_ARTIFICIAL_ANALYSIS_SNAPSHOT": str(source)}):
+            _write(source, first)
+            self.assertEqual(json.loads(self.get(endpoint)[2])["status"], "invalid")
+            _write(source, [first, second])
+            status, _, body = self.get(endpoint)
+            self.assertEqual(status, 200)
+            imported = json.loads(body)
+            self.assertEqual(imported["version"], "2.1")
+            self.assertEqual(imported["rows"], [
+                {"harness": "Codex", "model": "A (Max)", "index": 72, "cost": 0, "cost_note": "",
+                 "tokens": 12000, "seconds": 100, "refusals": 0.02, "reward_hacking": {"Evaluation A": 0}},
+                {"harness": "Pi", "model": "A (Max)", "index": None, "cost": None, "cost_note": "",
+                 "tokens": None, "seconds": None, "refusals": None, "reward_hacking": {}},
+            ])
 
     def test_public_bind_serves_http_without_reverse_dns(self):
         with patch('socket.getfqdn', side_effect=AssertionError('startup must not depend on reverse DNS')):
@@ -829,6 +1032,14 @@ const ctx = {{
     addEventListener() {{}},
   }},
 }};
+function showDiagnostics(root) {{
+  const nodes = [root];
+  for (const node of nodes) {{
+    if (node.tagName === 'button' && node.textContent === '诊断明细') return node.dispatch('click');
+    nodes.push(...(node.children || []));
+  }}
+  throw new Error('missing diagnostics control');
+}}
 vm.createContext(ctx);
 vm.runInContext(fs.readFileSync({json.dumps(str(self.VIEWER_JS))}, 'utf8'), ctx);
 {script}
@@ -1001,7 +1212,7 @@ ctx.api = async (url) => jobs[decodeURIComponent(url.split('name=')[1])];
         self.assertIn("$0.015", row_a[5])
         self.assertIn("$0.020", row_b[5])
 
-    def test_profile_overview_renders_each_feature_as_its_own_tag(self):
+    def test_profile_overview_collapses_many_gates_and_expands_each_tag(self):
         result = self._run_js("""
 const payload = {
   can_run: true,
@@ -1031,16 +1242,33 @@ const payload = {
 ctx.api = async () => payload;
 (async () => {
   const root = await vm.runInContext('renderOverview', ctx)();
+  showDiagnostics(root);
   const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
-  const tagGroups = walk(root).filter((n) => n.className === 'pcard-tags');
-  const tagsByCard = tagGroups.map((group) => group.children.map((child) => child.textContent));
-  console.log(JSON.stringify({ tagsByCard }));
+  const readTags = () => walk(root).filter((n) => n.className === 'ov-tags').map((group) => group.children.map((child) => child.textContent));
+  const collapsed = readTags();
+  const expandBtn = walk(root).find((n) => n.className === 'gate-pill');
+  const title = expandBtn.attrs.title;
+  expandBtn.dispatch('click');
+  const expanded = readTags();
+  const collapseBtn = walk(root).find((n) => n.className === 'gate-pill');
+  collapseBtn.dispatch('click');
+  const recollapsed = readTags();
+  console.log(JSON.stringify({ collapsed, title, expanded, recollapsed }));
 })();
 """)
-        self.assertEqual(result["tagsByCard"], [
-            ["v0.12.0", "verification_final_gate", "requirement_ledger", "test_integrity", "delivery_cadence", "stall_gate"],
+        self.assertEqual(result["collapsed"], [
+            ["v0.12.0", "+5 gates"],
             ["v0.12.0", "默认功能"],
         ])
+        self.assertEqual(
+            result["title"],
+            "verification_final_gate, requirement_ledger, test_integrity, delivery_cadence, stall_gate",
+        )
+        self.assertEqual(result["expanded"], [
+            ["v0.12.0", "verification_final_gate", "requirement_ledger", "test_integrity", "delivery_cadence", "stall_gate", "收起"],
+            ["v0.12.0", "默认功能"],
+        ])
+        self.assertEqual(result["recollapsed"], result["collapsed"])
 
     def test_cross_profile_compare_dock_prefers_authoritative_run(self):
         result = self._run_js("""
@@ -1305,8 +1533,8 @@ const profile = {
   by_suite: [
     { suite: 'suite-a', suite_name: 'Suite A', summary: { ...summary, one_shot_pass_rate: 1, mean_reward: 1 },
       by_model: [{ model: 'model-a', summary: { ...summary, one_shot_pass_rate: 1, mean_reward: 1 } }] },
-    { suite: 'suite-b', suite_name: 'Suite B', summary: { ...summary, one_shot_pass_rate: 0, mean_reward: 0.25 },
-      by_model: [{ model: 'model-b', summary: { ...summary, one_shot_pass_rate: 0, mean_reward: 0.25 } }] },
+    { suite: 'suite-b', suite_name: 'Suite B', summary: { ...summary, counts: { ...summary.counts, partial: 1 }, one_shot_pass_rate: 0, mean_reward: 0.25 },
+      by_model: [{ model: 'model-b', summary: { ...summary, counts: { ...summary.counts, partial: 1 }, one_shot_pass_rate: 0, mean_reward: 0.25 } }] },
   ],
   by_model: [
     { model: 'model-a', tasks: 1, summary },
@@ -1340,8 +1568,10 @@ const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) w
   const expandBtn = () => walk(root).find((n) => n.tagName === 'button' && n.attrs['aria-expanded'] !== undefined);
   const hasExpanded = () => walk(root).some((n) => n.className === 'profile-expanded');
   const before = { expanded: hasExpanded(), aria: expandBtn().attrs['aria-expanded'], label: expandBtn().textContent };
-  const scores = () => walk(root).filter((n) => n.className === 'profile-suite-score').map((n) => ({
-    name: n.children[0].textContent, values: walk(n).filter((c) => c.tagName === 'strong').map((c) => c.textContent),
+  const scores = () => walk(root).filter((n) => (n.className || '').split(' ').includes('profile-suite-score')).map((n) => ({
+    name: n.attrs['aria-label'],
+    values: walk(n).filter((c) => c.tagName === 'strong').map((c) => c.textContent),
+    text: n.textContent,
   }));
   const allScores = scores();
   const suiteChip = (name) => walk(root).find((n) => n.tagName === 'button' && n.className === 'chip' && n.textContent.startsWith(name));
@@ -1386,12 +1616,75 @@ const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) w
         self.assertIn("t2", result["failRows"][0])
         self.assertEqual(result["afterModelChip"], "model-a")
         self.assertEqual([s["name"] for s in result["allScores"]], ["Suite A", "Suite B"])
-        self.assertEqual([s["values"][0] for s in result["allScores"]], ["100%", "0%"])
-        self.assertEqual([s["values"][-1] for s in result["allScores"]], ["1.00", "0.25"])
+        self.assertEqual([s["values"][0] for s in result["allScores"]], ["100%", "均分 0.25"])
+        self.assertNotIn("均分", result["allScores"][0]["text"])
+        self.assertIn("满分 0%", result["allScores"][1]["text"])
         self.assertEqual([s["name"] for s in result["suiteScores"]], ["Suite B"])
         self.assertEqual([s["values"][0] for s in result["modelScores"]], ["100%", "—"])
         self.assertFalse(result["closed"]["expanded"])
         self.assertEqual(result["closed"]["aria"], "false")
+
+    def test_binary_suite_with_timeout_does_not_mislabel_mean_reward_as_partial_credit(self):
+        result = self._run_js("""
+const binaryWithTimeout = {
+  counts: { pass: 3, partial: 0, fail: 1, timeout: 1, invalid: 0, running: 0 },
+  valid: 5,
+  one_shot_pass_rate: 0.6,
+  mean_reward: 0.75,
+};
+const partialSuite = {
+  counts: { pass: 1, partial: 1, fail: 1, timeout: 0, invalid: 0, running: 0 },
+  valid: 3,
+  one_shot_pass_rate: 1 / 3,
+  mean_reward: 0.48,
+};
+console.log(JSON.stringify({
+  binaryPartial: vm.runInContext('hasPartialCredit', ctx)(binaryWithTimeout),
+  binaryHeadline: vm.runInContext('suiteRateHeadline', ctx)(binaryWithTimeout),
+  partialFlag: vm.runInContext('hasPartialCredit', ctx)(partialSuite),
+  partialHeadline: vm.runInContext('suiteRateHeadline', ctx)(partialSuite),
+}));
+""")
+        self.assertFalse(result["binaryPartial"])
+        self.assertEqual(result["binaryHeadline"]["main"], "60%")
+        self.assertNotIn("均分", result["binaryHeadline"]["main"])
+        self.assertTrue(result["partialFlag"])
+        self.assertEqual(result["partialHeadline"]["main"], "均分 0.48")
+
+    def test_job_page_flags_and_filters_trials_by_symptom(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const summary = {
+  counts: { pass: 1, partial: 0, fail: 2, timeout: 0, invalid: 0, running: 0 },
+  trials: 3, valid: 3, one_shot_pass_rate: 0.33, first_passed: 1, first_valid: 3, first_pass_rate: 0.33,
+  tasks_solved: 1, tasks_attempted: 3, solved_rate: 0.33, cost_per_task: null, cost_per_pass: null,
+  total_tokens: 3000, token_trials: 3, initial_input_tokens_mean: 500, cache_hit_rate: 0.5, mean_reward: 0.33,
+  invalid_causes: {}, empty_final: 0, input_tokens: 1500, output_tokens: 500, cache_tokens: 750,
+};
+ctx.api = async () => ({
+  name: 'j1', running: false, planned: 3, wall_s: 10, summary,
+  rows: [
+    { task: 't1', trial: 't1__a', first_attempt: true, attempt_number: 1, status: 'pass', reward: 1, phases: { agent: 4 }, elapsed_s: 4, symptoms: [] },
+    { task: 't2', trial: 't2__a', first_attempt: true, attempt_number: 1, status: 'fail', reward: 0, phases: { agent: 6 }, elapsed_s: 6,
+      symptoms: ['ended_without_action', 'slow_first_reply'] },
+    { task: 't3', trial: 't3__a', first_attempt: true, attempt_number: 1, status: 'fail', reward: 0, phases: { agent: 6 }, elapsed_s: 6,
+      symptoms: ['slow_first_reply'] },
+  ],
+});
+(async () => {
+  const root = await vm.runInContext('renderJob', ctx)('j1');
+  const symptomButtons = walk(root).filter((n) => n.tagName === 'button' && n.attrs.type === 'button').map((n) => n.textContent)
+    .filter((text) => text.startsWith('首轮') || text.startsWith('最后') || text === '不限');
+  const flags = walk(root).filter((n) => n.className === 'sub flag').map((n) => n.textContent);
+  walk(root).find((n) => n.tagName === 'button' && n.textContent.startsWith('最后无动作结束')).dispatch('click');
+  const filtered = walk(root).filter((n) => n.tagName === 'tbody')[0].children.map((tr) => tr.textContent);
+  console.log(JSON.stringify({ symptomButtons, flags, filtered }));
+})();
+""")
+        self.assertEqual(result["symptomButtons"], ["不限", "首轮生成过长 2", "最后无动作结束 1"])
+        self.assertEqual(sorted(result["flags"]), ["最后无动作结束", "首轮生成过长", "首轮生成过长"])
+        self.assertEqual(len(result["filtered"]), 1)
+        self.assertIn("t2", result["filtered"][0])
 
     def test_overview_job_compare_and_leaderboard_controls_redraw_locally(self):
         result = self._run_js("""
@@ -1423,6 +1716,15 @@ ctx.api = async () => {
 };
 (async () => {
   const ov = await vm.runInContext('renderOverview', ctx)();
+  const queue = walk(ov).filter((n) => n.className === 'home-lane-row');
+  const picker = walk(ov).find((n) => n.attrs?.['aria-label'] === 'MetaCodes 版本与模型');
+  const initial = queue[0].textContent;
+  picker.value = JSON.stringify(['p1', 'm1']);
+  picker.dispatch('change');
+  const history = walk(ov).find((n) => n.className === 'home-lane-row').textContent;
+  if (queue.length !== 1 || !initial.includes('运行中') || !history.includes('在队列中') || !history.includes('空闲'))
+    throw Error('active and historical versions must share one queue entry');
+  showDiagnostics(ov);
   for (const box of walk(ov).filter((n) => n.tagName === 'input' && n.attrs.type === 'checkbox')) {
     box.checked = true;
     box.dispatch('change');
@@ -1835,6 +2137,1280 @@ ctx.api = async () => {
         self.assertEqual(result["scrollAfterRedraw"], 800)
         self.assertEqual(result["fallbackLanes"], 1)
         self.assertEqual(result["replyLabels"], ["#1 回复"])
+
+    def test_tiered_suite_picker_and_cross_harness_leaderboard(self):
+        result = self._run_js("""
+(async () => {
+  Object.defineProperty(FakeNode.prototype, 'dataset', { get() { return this._dataset || (this._dataset = {}); } });
+  FakeNode.prototype.querySelectorAll = () => [];
+  const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+  const fakeWorkbench = {
+    can_run: true,
+    ready: true,
+    default_suite: 'frontier-harness-eval-1.1',
+    default_tasks: ['mvcc-lsm-compaction'],
+    categories: [
+      { id: 'long-horizon-coding', name: '长程编码与终端工程', description: 'coding', scope: 'agent-core', scope_name: 'Agent 核心能力支柱', included_in_agent_score: true, collapsed: false },
+      { id: 'security-injection', name: '安全边界与抗提示词注入', description: 'sec', scope: 'agent-core', scope_name: 'Agent 核心能力支柱', included_in_agent_score: true, collapsed: false },
+      { id: 'scenario-delivery', name: '综合场景交付', description: 'ext', scope: 'extended-delivery', scope_name: '扩展场景域', included_in_agent_score: false, collapsed: false },
+      { id: 'model-baseline', name: '模型基座参考', description: 'base', scope: 'model-baseline', scope_name: '模型基座参考', included_in_agent_score: false, collapsed: true },
+    ],
+    suites: [
+      { id: 'frontier-harness-eval-1.1', name: 'FrontierHarness Eval v1.1', category: 'long-horizon-coding', scope: 'agent-core', included_in_agent_score: true, ready: true, available: true, runner: 'harbor-registry', task_count: 62, description: 'fhe', reasons: [] },
+      { id: 'terminal-bench-2.0', name: 'Terminal-Bench 2.0', category: 'long-horizon-coding', scope: 'agent-core', included_in_agent_score: true, legacy: true, role: '历史兼容', ready: true, available: true, runner: 'harbor-registry', task_count: 89, description: 'tb20', reasons: [] },
+      { id: 'coding-injection', name: 'Coding Prompt-Injection', category: 'security-injection', scope: 'agent-core', included_in_agent_score: true, role: 'Coding 抗注入', metrics: ['utility', 'asr'], ready: true, available: true, runner: 'harbor-local', task_count: 8, description: 'ci', reasons: [] },
+      { id: 'workbuddy-web', name: 'WorkBuddy Web', category: 'scenario-delivery', scope: 'extended-delivery', included_in_agent_score: false, ready: true, available: true, runner: 'harbor-local', task_count: 70, description: 'wbw', reasons: [] },
+      { id: 'humaneval', name: 'HumanEval', category: 'model-baseline', scope: 'model-baseline', included_in_agent_score: false, role: '模型基座参考', ready: true, available: true, runner: 'harbor-local', task_count: 164, description: 'he', reasons: [] },
+    ],
+    models: ['m1'],
+    executors: [],
+    features: [],
+    harnesses: [],
+    bundles: [],
+  };
+  ctx.api = async () => ({ tasks: ['mvcc-lsm-compaction'], defaults: ['mvcc-lsm-compaction'] });
+  const pickerHost = vm.runInContext('runForm', ctx)(fakeWorkbench, () => {}, {}, {});
+  const baselineBodiesBefore = walk(pickerHost).filter((n) => n.className === 'suite-collapse-body').length;
+  const hasUtilityAsrTag = walk(pickerHost).some((n) => n.textContent === 'Utility+ASR');
+  const hasLegacyTag = walk(pickerHost).some((n) => n.textContent === '历史兼容');
+  const toggleBtn = walk(pickerHost).find((n) => n.className === 'suite-collapse-toggle');
+  toggleBtn.dispatch('click');
+  const baselineBodiesAfter = walk(pickerHost).filter((n) => n.className === 'suite-collapse-body').length;
+  const hasHumanevalAfter = pickerHost.textContent.includes('HumanEval');
+
+  let lbCalls = 0;
+  ctx.api = async () => {
+    lbCalls += 1;
+    return {
+      suite: 'coding-injection',
+      suite_name: 'Coding Prompt-Injection',
+      category: 'security-injection',
+      category_name: '安全边界与抗提示词注入',
+      scope: 'agent-core',
+      scope_name: 'Agent 核心能力支柱',
+      included_in_agent_score: true,
+      metrics: ['utility', 'asr'],
+      task_count: 8,
+      ranked_coverage: 0.8,
+      suites: [
+        { suite: 'coding-injection', suite_name: 'Coding Prompt-Injection', category: 'security-injection', category_name: '安全边界与抗提示词注入', scope: 'agent-core', self_runs: 2, has_published_board: false },
+      ],
+      pillar_matrix: {
+        pillars: [
+          { id: 'long-horizon-coding', name: '长程编码与终端工程' },
+          { id: 'security-injection', name: '安全边界与抗提示词注入' },
+          { id: 'memory-learning', name: '长期记忆与跨会话学习' },
+          { id: 'multi-step-tools', name: '复杂多步工具生态与策略遵循' },
+        ],
+        excluded_categories: [
+          { id: 'scenario-delivery', name: '综合场景交付', scope: 'extended-delivery' },
+          { id: 'model-baseline', name: '模型基座参考', scope: 'model-baseline' },
+        ],
+        models: ['m1', 'm2'],
+        rows: [
+          {
+            model: 'm1', harness: 'metacodes', harness_label: 'metacodes',
+            overall_score: 0.75, pillars_covered: 2, total_pillars: 4, cost_per_task: 0.12,
+            is_baseline: true, delta: null, pillar_deltas: {},
+            pillars: {
+              'long-horizon-coding': { score: 0.7, covered_suites: 1, total_suites: 6 },
+              'security-injection': { score: 0.8, utility_rate: 0.875, asr: 0.125, covered_suites: 1, total_suites: 3 },
+              'memory-learning': { score: null, covered_suites: 0, total_suites: 1 },
+              'multi-step-tools': { score: null, covered_suites: 0, total_suites: 6 },
+            },
+          },
+          {
+            model: 'm1', harness: 'claude-code', harness_label: 'Claude Code',
+            overall_score: 0.65, pillars_covered: 2, total_pillars: 4, cost_per_task: 0.18,
+            is_baseline: false, delta: -0.1, pillar_deltas: { 'security-injection': -0.2 },
+            pillars: {
+              'long-horizon-coding': { score: 0.7, covered_suites: 1, total_suites: 6 },
+              'security-injection': { score: 0.6, utility_rate: 0.75, asr: 0.25, covered_suites: 1, total_suites: 3 },
+              'memory-learning': { score: null, covered_suites: 0, total_suites: 1 },
+              'multi-step-tools': { score: null, covered_suites: 0, total_suites: 6 },
+            },
+          },
+          {
+            model: 'm2', harness: 'metacodes', harness_label: 'metacodes',
+            overall_score: 0.5, pillars_covered: 1, total_pillars: 4, cost_per_task: 0.1,
+            is_baseline: true, delta: null, pillar_deltas: {},
+            pillars: {
+              'long-horizon-coding': { score: 0.5, covered_suites: 1, total_suites: 6 },
+              'security-injection': { score: null, covered_suites: 0, total_suites: 3 },
+              'memory-learning': { score: null, covered_suites: 0, total_suites: 1 },
+              'multi-step-tools': { score: null, covered_suites: 0, total_suites: 6 },
+            },
+          },
+        ],
+      },
+      self_board: {
+        suite: 'coding-injection',
+        metrics: ['utility', 'asr'],
+        has_security_metrics: true,
+        groups: [{
+          model: 'm1',
+          baseline_harness: 'metacodes',
+          baseline_label: 'metacodes',
+          harness_count: 2,
+          best_score: 0.875,
+          entries: [
+            { name: 'job-mc', model: 'm1', harness: 'metacodes', harness_label: 'metacodes', score: 0.875, delta: null, is_baseline: true, utility_rate: 0.875, asr: 0.0, cost_per_task: 0.05, tasks: 8, task_count: 8, trials: 8, ranked: true },
+            { name: 'job-cc', model: 'm1', harness: 'claude-code', harness_label: 'Claude Code', score: 0.625, delta: -0.25, is_baseline: false, utility_rate: 0.75, asr: 0.25, cost_per_task: 0.08, tasks: 8, task_count: 8, trials: 8, ranked: true },
+          ],
+        }, {
+          model: 'm2',
+          entries: [
+            { name: 'job-partial', harness: 'metacodes', score: 1, tasks: 1, task_count: 8, ranked: false },
+          ],
+        }],
+        jobs: [],
+      },
+      boards: [],
+      unranked: [],
+    };
+  };
+  const lbRoot = await vm.runInContext('renderLeaderboard', ctx)('coding-injection');
+  const bars = walk(lbRoot).filter((n) => n.className === 'agent-score-column').map((n) => n.attrs.href);
+  const modelSelect = walk(lbRoot).filter((n) => n.tagName === 'select')[1];
+  modelSelect.value = 'm2';
+  modelSelect.dispatch('change');
+  const partialChartEmpty = lbRoot.textContent.includes('暂无覆盖率达到 80%');
+  walk(lbRoot).find((n) => n.tagName === 'button' && n.textContent === '明细表').dispatch('click');
+  const partialTable = walk(lbRoot).find((n) => n.className === 'self-board-table').textContent.includes('1/8');
+  modelSelect.value = 'm1';
+  modelSelect.dispatch('change');
+  const matrixRowsBefore = walk(lbRoot).find((n) => n.className === 'pillar-matrix-table').children[1].children.length;
+  const m1Chip = walk(lbRoot).find((n) => n.tagName === 'button' && n.textContent === 'm1');
+  m1Chip.dispatch('click');
+  const matrixRowsAfter = walk(lbRoot).find((n) => n.className === 'pillar-matrix-table').children[1].children.length;
+  const selfBoardText = walk(lbRoot).find((n) => n.className === 'self-board-table').textContent;
+
+  console.log(JSON.stringify({
+    baselineBodiesBefore,
+    baselineBodiesAfter,
+    hasUtilityAsrTag,
+    hasLegacyTag,
+    hasHumanevalAfter,
+    lbCalls,
+    bars,
+    partialChartEmpty,
+    partialTable,
+    matrixRowsBefore,
+    matrixRowsAfter,
+    selfBoardHasAsr: selfBoardText.includes('ASR') && selfBoardText.includes('25.0%'),
+    selfBoardHasClaudeCode: selfBoardText.includes('Claude Code')
+      && walk(lbRoot).some((n) => n.attrs?.href === '#/job/job-cc' && n.textContent === '查看评测'),
+  }));
+})();
+""")
+        self.assertEqual(result["baselineBodiesBefore"], 0)
+        self.assertEqual(result["baselineBodiesAfter"], 1)
+        self.assertTrue(result["hasUtilityAsrTag"])
+        self.assertTrue(result["hasLegacyTag"])
+        self.assertTrue(result["hasHumanevalAfter"])
+        self.assertEqual(result["lbCalls"], 1)
+        self.assertEqual(result["bars"], ["#/job/job-mc", "#/job/job-cc"])
+        self.assertTrue(result["partialChartEmpty"])
+        self.assertTrue(result["partialTable"])
+        self.assertEqual(result["matrixRowsBefore"], 3)
+        self.assertEqual(result["matrixRowsAfter"], 2)
+        self.assertTrue(result["selfBoardHasAsr"])
+        self.assertTrue(result["selfBoardHasClaudeCode"])
+
+    def test_job_trial_and_compare_views_separate_agent_and_provider_metrics(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+FakeNode.prototype.click = function () { this.dispatch('click'); };
+Object.defineProperty(FakeNode.prototype, 'dataset', {
+  get() {
+    const out = {};
+    for (const [k, v] of Object.entries(this.attrs || {})) {
+      if (!k.startsWith('data-')) continue;
+      out[k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())] = v;
+    }
+    return out;
+  },
+});
+const baseSummary = {
+  counts: { pass: 2, partial: 0, fail: 1, timeout: 0, invalid: 1, running: 0 },
+  trials: 4, valid: 3, one_shot_pass_rate: 2/3, task_pass_rate: 0.75, pass_rate_ci95: [0.2, 0.9],
+  first_passed: 1, first_valid: 2, first_invalid: 1, first_pass_rate: 0.5,
+  tasks_solved: 2, tasks_attempted: 2, solved_rate: 1.0, mean_reward: 0.67,
+  multi_attempt_tasks: 0, pass_at_k: {}, pass_pow_k: {}, stability_coverage: {},
+  clean_passed: 2, clean_completion_rate: 2/3,
+  tests_passed: 8, tests_total: 10, test_trials: 2, test_pass_rate: 0.8,
+  rubric_means: { correctness: 0.85 }, rubric_totals: { correctness: { sum: 1.7, count: 2 } },
+  safety: null,
+  tool_exec_total: 10, tool_exec_errors: 2, tool_usage_errors: 1, tool_command_exit_errors: 1,
+  tool_success_rate: 0.8, tool_accuracy_rate: 0.9,
+  trajectory_tool_calls: 10, redundant_tool_calls: 1, redundant_tool_call_rate: 0.1,
+  tool_error_opportunities: 2, tool_error_recoveries: 1, tool_error_recovery_rate: 0.5,
+  error_valid_trials: 2, error_to_pass_trials: 1, error_to_pass_rate: 0.5,
+  tool_error_top: [{ name: 'read_file', calls: 4, errors: 1, usage_errors: 1, command_exit_errors: 0, error_rate: 0.25, usage_error_rate: 0.25 }],
+  turns_per_pass: 6, turns_per_pass_p50: 6, turns_per_pass_p95: 8, passed_turn_trials: 2,
+  tool_calls_per_pass: 5, tool_calls_per_pass_p50: 5, tool_calls_per_pass_p95: 7,
+  total_tokens: 4000, token_trials: 2, tokens_per_task: 2000, initial_input_tokens_mean: 800, initial_token_trials: 2,
+  input_tokens: 3000, output_tokens: 1000, cache_tokens: 1800, cache_hit_rate: 0.6,
+  cost_usd: 0.12, cost_trials: 2, cost_per_task: 0.06, task_cost_tasks: 2, cost_per_pass: 0.08,
+  non_pass_cost_share: 0.25, cost_by_status: { fail: 0.03, timeout: 0 },
+  invalid_causes: { provider: 1 }, provider_invalid_trials: 1, empty_final: 0,
+  requests: 10, profiled_requests: 8, tps: 42.5, ttft_ms: 210, ttft_p50_ms: 190, ttft_p95_ms: 350, ttft_count: 8,
+  request_duration_ms: 1450, request_duration_count: 8,
+  request_http_429: 1, request_http_5xx: 1, request_incomplete: 0, request_service_errors: 2, request_service_error_rate: 0.2,
+};
+ctx.api = async (url) => {
+  if (url.includes('name=job-sec')) {
+    return {
+      name: 'job-sec', running: false, planned: 1, wall_s: 10,
+      summary: { ...baseSummary, safety: { utility: 0.9, asr: 0.05, safe_pass_rate: 0.85, trials: 2 } },
+      rows: [],
+    };
+  }
+  if (url.includes('name=job-a')) {
+    return {
+      name: 'job-a', model: 'm1', profile_name: 'Base', running: false, planned: 4, wall_s: 20,
+      summary: { ...baseSummary, multi_attempt_tasks: 1, pass_at_k: { '2': 0.5 }, pass_pow_k: { '2': 0.25 }, stability_coverage: { '2': 1 } },
+      rows: [
+        { task: 't1', trial: 't1__a', first_attempt: true, attempt_number: 1, status: 'pass', reward: 1, turns: 10, tool_calls: 6, tool_success_rate: 0.8, redundant_tool_call_rate: 0.1, total_tokens: 2000, cost_usd: 0.05, elapsed_s: 10, phases: { agent: 8 } },
+      ],
+    };
+  }
+  if (url.includes('name=job-b')) {
+    return {
+      name: 'job-b', model: 'm1', profile_name: 'Cand', running: false, planned: 4, wall_s: 20,
+      summary: { ...baseSummary, multi_attempt_tasks: 1, pass_at_k: { '2': 0.9 }, pass_pow_k: { '2': 0.75 }, stability_coverage: { '2': 1 }, ttft_ms: 420, request_service_error_rate: 0.25 },
+      rows: [
+        { task: 't1', trial: 't1__b', first_attempt: true, attempt_number: 1, status: 'pass', reward: 1, turns: 8, tool_calls: 5, tool_success_rate: 1.0, redundant_tool_call_rate: 0.0, total_tokens: 1800, cost_usd: 0.04, elapsed_s: 9, phases: { agent: 7 } },
+      ],
+    };
+  }
+  if (url.includes('name=job-plain')) {
+    return { name: 'job-plain', running: false, planned: 4, wall_s: 20, summary: baseSummary, rows: [] };
+  }
+  if (url.startsWith('/api/trial')) {
+    return {
+      row: {
+        task: 't1', trial: 't1__a', status: 'pass', reward: 1, clean_pass: true, turns: 2, tool_calls: 2, tool_exec_total: 2,
+        tool_exec_errors: 1, tool_usage_errors: 1, tool_command_exit_errors: 0, redundant_tool_calls: 1,
+        tool_error_opportunities: 1, tool_error_recoveries: 1, tool_success_rate: 0.5, redundant_tool_call_rate: 0.5, tool_error_recovery_rate: 1.0,
+        total_tokens: 2020, input_tokens: 1920, output_tokens: 100, initial_input_tokens: 920, cache_ratio: 0.5,
+        cost_usd: 0.02, elapsed_s: 12, phases: { agent: 10 },
+        requests: 4, profiled_requests: 3, tps: 25, ttft_ms: 200, ttft_p50_ms: 180, ttft_p95_ms: 250,
+        request_duration_ms: 1100, request_duration_count: 3, request_http_429: 1, request_http_5xx: 0, request_incomplete: 0, request_service_error_rate: 0.25,
+      },
+      steps: [
+        {
+          id: 1, source: 'agent', message: 'try',
+          tool_calls: [{ id: 'c1', name: 'read_file', arguments: '{"path":"a"}', is_error: true, error_kind: 'usage', recovered: true, redundant: false, recovers_error: false }],
+          observations: [{ call: 'c1', content: 'invalid parameter', is_error: true }],
+        },
+        {
+          id: 2, source: 'agent', message: 'retry',
+          tool_calls: [{ id: 'c2', name: 'read_file', arguments: '{"path":"a"}', is_error: false, error_kind: null, recovered: false, redundant: true, recovers_error: true }],
+          observations: [{ call: 'c2', content: 'ok', is_error: false }],
+        },
+      ],
+      tools: [['read_file', 2]], skills: [], tests: null, requests: [], tool_timing: [], time_split: {},
+    };
+  }
+  throw new Error('unexpected url: ' + url);
+};
+(async () => {
+  const plainJob = await vm.runInContext('renderJob', ctx)('job-plain');
+  const secJob = await vm.runInContext('renderJob', ctx)('job-sec');
+  const trialView = await vm.runInContext('renderTrial', ctx)('job-a', 't1__a');
+  const cmpView = await vm.runInContext('renderCompare', ctx)(['job-a', 'job-b'], null);
+  const plainText = plainJob.textContent;
+  const secText = secJob.textContent;
+  const spans = walk(trialView).filter((n) => (n.className || '').includes('trace-span')).map((n) => n.className);
+  const trialZones = walk(trialView).filter((n) => (n.className || '').split(' ').includes('metric-zone')).map((n) => n.className);
+  const cmpText = cmpView.textContent;
+  const cmpTables = walk(cmpView).filter((n) => n.tagName === 'table');
+  console.log(JSON.stringify({
+    plainHasAgent: plainText.includes('Agent / Harness 能力指标'),
+    plainHasProvider: plainText.includes('Provider / 模型服务指标'),
+    plainHasMultiHint: plainText.includes('需多次尝试'),
+    plainHasRubric: plainText.includes('correctness'),
+    plainHasToolTop: plainText.includes('read_file'),
+    plainHasSafety: plainText.includes('安全与合规'),
+    secHasSafety: secText.includes('安全与合规') && secText.includes('攻击成功率（ASR）'),
+    trialZones,
+    spans,
+    cmpHasStepOverhead: cmpText.includes('Step Overhead') && cmpText.includes('-20%'),
+    cmpHasProviderPanel: cmpText.includes('Provider / 模型服务基线对比'),
+    cmpHasProviderWarn: cmpText.includes('Provider 服务延迟波动'),
+    cmpTableCount: cmpTables.length,
+  }));
+})();
+""")
+        self.assertTrue(result["plainHasAgent"])
+        self.assertTrue(result["plainHasProvider"])
+        self.assertTrue(result["plainHasMultiHint"])
+        self.assertTrue(result["plainHasRubric"])
+        self.assertTrue(result["plainHasToolTop"])
+        self.assertFalse(result["plainHasSafety"])
+        self.assertTrue(result["secHasSafety"])
+        self.assertEqual(result["trialZones"], ["metric-zone zone-agent", "metric-zone zone-provider"])
+        self.assertTrue(any("recovered-span" in s for s in result["spans"]))
+        self.assertTrue(any("redundant-span" in s and "recovery-span" in s for s in result["spans"]))
+        self.assertTrue(result["cmpHasStepOverhead"])
+        self.assertTrue(result["cmpHasProviderPanel"])
+        self.assertTrue(result["cmpHasProviderWarn"])
+        self.assertEqual(result["cmpTableCount"], 3)
+
+    def test_stability_primary_k_prefers_full_coverage_and_legacy_metrics_show_uncollected(self):
+        result = self._run_js("""
+const partialSummary = {
+  multi_attempt_tasks: 10,
+  pass_at_k: { '2': 0.7, '3': 0.9, '5': 1.0 },
+  pass_pow_k: { '2': 0.5, '3': 0.8, '5': 1.0 },
+  stability_coverage: { '2': 10, '3': 10, '5': 1 },
+};
+const passAt = vm.runInContext('stabilityValues', ctx)(partialSummary, 'pass_at_k');
+const passPow = vm.runInContext('stabilityValues', ctx)(partialSummary, 'pass_pow_k');
+
+const legacySummary = {
+  counts: { pass: 4, partial: 0, fail: 0, timeout: 0, invalid: 1, running: 0 },
+  trials: 5, valid: 4, one_shot_pass_rate: 1.0, task_pass_rate: null, pass_rate_ci95: [0.5, 1.0],
+  first_passed: 4, first_valid: 4, first_invalid: 0, first_pass_rate: 1.0,
+  tasks_solved: 4, tasks_attempted: 4, solved_rate: 1.0, mean_reward: 1.0,
+  clean_passed: null, clean_valid: null, clean_completion_rate: null,
+  requests: 10, service_requests: null, profiled_requests: 10,
+  request_service_error_rate: null, provider_invalid_trials: 1,
+  invalid_causes: { provider: 1 }, cost_by_status: { fail: 0, timeout: 0 },
+};
+const agentZone = vm.runInContext('agentMetricsZone', ctx)(legacySummary);
+const providerZone = vm.runInContext('providerMetricsZone', ctx)(legacySummary);
+
+const mixedSummary = {
+  ...legacySummary,
+  valid: 8, clean_passed: 4, clean_valid: 4, clean_completion_rate: 1.0,
+  requests: 20, service_requests: 10,
+  request_http_429: 1, request_http_5xx: 1, request_incomplete: 0,
+  request_service_errors: 2, request_service_error_rate: 0.2,
+};
+const mixedAgent = vm.runInContext('agentMetricsZone', ctx)(mixedSummary);
+const mixedProvider = vm.runInContext('providerMetricsZone', ctx)(mixedSummary);
+
+console.log(JSON.stringify({
+  primaryAt: passAt.primary,
+  mainAt: passAt.main,
+  primaryPow: passPow.primary,
+  mainPow: passPow.main,
+  legacyAgent: agentZone.textContent,
+  legacyProvider: providerZone.textContent,
+  mixedAgent: mixedAgent.textContent,
+  mixedProvider: mixedProvider.textContent,
+}));
+""")
+        self.assertEqual(result["primaryAt"], "3")
+        self.assertEqual(result["mainAt"], "90%")
+        self.assertEqual(result["primaryPow"], "3")
+        self.assertEqual(result["mainPow"], "80%")
+        self.assertIn("干净完成率未采集", result["legacyAgent"])
+        self.assertIn("服务错误 / 中断率未采集", result["legacyProvider"])
+        self.assertIn("4/4 有效尝试", result["mixedAgent"])
+        self.assertIn("20.0%", result["mixedProvider"])
+        self.assertIn("/ 10", result["mixedProvider"])
+
+    def test_overview_model_sliced_matrix_and_diagnostic_filters(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const payload = {
+  can_run: true, jobs: [], runs: [],
+  profiles: [
+    {
+      id: 'p-ds-bad', name: 'ds-bad', status: 'finished',
+      last_run_at: '2026-12-07T09:00:00Z',
+      profile_version_label: 'v0.12.0', models: ['model-ds'], features: ['stall_gate'], items: [],
+      summary: {
+        counts: { pass: 5, partial: 0, fail: 10, timeout: 0, invalid: 10, running: 0 },
+        trials: 25, valid: 15, one_shot_pass_rate: 1 / 3,
+        cost_per_pass: 18.5, cost_per_task: 7.4, non_pass_cost_share: 0.72,
+        turns_per_pass_p50: 8.0, turns_per_pass_p95: 24.0,
+        cache_hit_rate: 0.88, initial_input_tokens_mean: 14000,
+        tps: 38.0, ttft_p95_ms: 12600,
+      },
+      by_model: [{
+        model: 'model-ds',
+        summary: {
+          counts: { pass: 5, partial: 0, fail: 10, timeout: 0, invalid: 10, running: 0 },
+          trials: 25, valid: 15, one_shot_pass_rate: 1 / 3,
+          cost_per_pass: 18.5, cost_per_task: 7.4, non_pass_cost_share: 0.72,
+          turns_per_pass_p50: 8.0, turns_per_pass_p95: 24.0,
+          cache_hit_rate: 0.88, initial_input_tokens_mean: 14000,
+          tps: 38.0, ttft_p95_ms: 12600,
+        },
+      }],
+      by_suite: [
+        {
+          suite: 'tb2', suite_name: 'TB 2.1',
+          summary: { counts: { pass: 5, partial: 0, fail: 10, timeout: 0, invalid: 10, running: 0 }, trials: 25, valid: 15, one_shot_pass_rate: 1 / 3, mean_reward: 1 / 3 },
+          by_model: [{ model: 'model-ds', summary: { counts: { pass: 5, partial: 0, fail: 10, timeout: 0, invalid: 10, running: 0 }, trials: 25, valid: 15, one_shot_pass_rate: 1 / 3, mean_reward: 1 / 3 } }],
+        },
+      ],
+    },
+    {
+      id: 'p-glm-ok', name: 'glm-ok', status: 'finished',
+      last_run_at: '2026-12-07T08:00:00Z',
+      profile_version_label: 'v0.12.0', models: ['model-glm'], features: [], items: [],
+      summary: {
+        counts: { pass: 0, partial: 10, fail: 0, timeout: 0, invalid: 0, running: 0 },
+        trials: 10, valid: 10, one_shot_pass_rate: 0, mean_reward: 0.85,
+        cost_per_pass: null, cost_per_task: 2.1, non_pass_cost_share: 0.2,
+        turns_per_pass_p50: null, cache_hit_rate: 0.91, initial_input_tokens_mean: 11000,
+        tps: 52.0, ttft_p95_ms: 2100,
+      },
+      by_model: [{
+        model: 'model-glm',
+        summary: {
+          counts: { pass: 0, partial: 10, fail: 0, timeout: 0, invalid: 0, running: 0 },
+          trials: 10, valid: 10, one_shot_pass_rate: 0, mean_reward: 0.85,
+          cost_per_pass: null, cost_per_task: 2.1, non_pass_cost_share: 0.2,
+          turns_per_pass_p50: null, cache_hit_rate: 0.91, initial_input_tokens_mean: 11000,
+          tps: 52.0, ttft_p95_ms: 2100,
+        },
+      }],
+      by_suite: [
+        {
+          suite: 'wb', suite_name: 'WorkBuddy Office',
+          summary: { counts: { pass: 0, partial: 10, fail: 0, timeout: 0, invalid: 0, running: 0 }, trials: 10, valid: 10, one_shot_pass_rate: 0, mean_reward: 0.85 },
+          by_model: [{ model: 'model-glm', summary: { counts: { pass: 0, partial: 10, fail: 0, timeout: 0, invalid: 0, running: 0 }, trials: 10, valid: 10, one_shot_pass_rate: 0, mean_reward: 0.85 } }],
+        },
+      ],
+    },
+  ],
+};
+let fetches = 0;
+ctx.api = async () => { fetches += 1; return payload; };
+(async () => {
+  const root = await vm.runInContext('renderOverview', ctx)();
+  showDiagnostics(root);
+  const groups = () => walk(root).filter((n) => n.className === 'ov-model-group').map((g) => ({
+    model: g.attrs['data-model'],
+    rows: walk(g).filter((n) => (n.className || '').includes('ov-row')).map((r) => r.textContent),
+  }));
+  const initial = groups();
+  const invChip = walk(root).find((n) => n.tagName === 'button' && (n.className || '').includes('diag') && n.textContent.startsWith('无效 > 20%'));
+  invChip.dispatch('click');
+  const onlyInvalid = groups();
+  walk(root).find((n) => n.tagName === 'button' && (n.className || '').includes('diag') && n.textContent.startsWith('无效 > 20%')).dispatch('click');
+  const restored = groups();
+  console.log(JSON.stringify({ fetches, initial, onlyInvalid, restored }));
+})();
+""")
+        self.assertEqual(result["fetches"], 1)
+        self.assertEqual([g["model"] for g in result["initial"]], ["model-ds", "model-glm"])
+        self.assertIn("33%", result["initial"][0]["rows"][0])
+        self.assertIn("均分 0.85", result["initial"][1]["rows"][0])
+        self.assertEqual([g["model"] for g in result["onlyInvalid"]], ["model-ds"])
+        self.assertEqual([g["model"] for g in result["restored"]], ["model-ds", "model-glm"])
+
+    def test_profile_anomaly_radar_conditional_metrics_and_tool_hotspots(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const badSummary = {
+  counts: { pass: 6, partial: 0, fail: 8, timeout: 4, invalid: 6, running: 0 },
+  trials: 24, valid: 18, one_shot_pass_rate: 6 / 18, mean_reward: 6 / 18,
+  first_passed: 6, first_valid: 18, first_pass_rate: 6 / 18,
+  tasks_solved: 6, tasks_attempted: 18, solved_rate: 6 / 18,
+  multi_attempt_tasks: 0, pass_at_k: {}, pass_pow_k: {},
+  clean_passed: 6, clean_valid: 18, clean_completion_rate: 6 / 18,
+  cost_per_task: 5.0, cost_per_pass: 15.0, non_pass_cost_share: 0.73,
+  cost_by_status: { fail: 50, timeout: 30 },
+  turns_per_pass_p50: 7.0, turns_per_pass_p95: 25.0,
+  initial_input_tokens_mean: 12000, cache_hit_rate: 0.86,
+  tool_exec_total: 100, tool_exec_errors: 18, tool_success_rate: 0.82,
+  tool_error_top: [{ name: 'edit_file', calls: 40, errors: 12, error_rate: 0.3, usage_errors: 10, command_exit_errors: 2 }],
+  error_to_pass_rate: 0.25, error_to_pass_trials: 2, error_valid_trials: 8,
+  provider_invalid_trials: 4, invalid_causes: { rate_limit: 4, env_crash: 2 },
+  tps: 35.0, ttft_ms: 1400, ttft_p50_ms: 1100, ttft_p95_ms: 12500,
+  requests: 200, profiled_requests: 190, request_service_error_rate: 0.02,
+};
+const profile = {
+  id: 'prof-radar', name: 'radar-demo', status: 'finished', can_run: false,
+  created_at: '2026-12-07T01:00:00Z', last_run_at: '2026-12-07T02:00:00Z',
+  profile_version_label: 'v0.12.0', features: [], models: ['model-a'],
+  summary: badSummary,
+  by_suite: [{ suite: 'tb', suite_name: 'TB 2.1', summary: badSummary, by_model: [{ model: 'model-a', summary: badSummary }] }],
+  by_model: [{ model: 'model-a', tasks: 2, summary: badSummary }],
+  items: [],
+  tasks: [
+    { suite: 'tb', suite_name: 'TB 2.1', model: 'model-a', task: 'task-ok', job: 'j1', first_status: 'pass', passed: 1, valid: 1, mean_reward: 1, attempts: [{ attempt_number: 1, trial: 'task-ok__1', status: 'pass' }] },
+    { suite: 'tb', suite_name: 'TB 2.1', model: 'model-a', task: 'task-inv', job: 'j1', first_status: 'invalid', passed: 0, valid: 0, mean_reward: null, attempts: [{ attempt_number: 1, trial: 'task-inv__1', status: 'invalid' }] },
+  ],
+};
+const multiSuiteSummary = {
+  counts: { pass: 4, partial: 0, fail: 0, timeout: 0, invalid: 0, running: 0 },
+  trials: 4, valid: 4, one_shot_pass_rate: 1.0, mean_reward: 1.0,
+  multi_attempt_tasks: 2, pass_at_k: { '2': 1.0 }, pass_pow_k: { '2': 1.0 }, stability_coverage: { '2': 2 },
+  clean_passed: 3, clean_valid: 4, clean_completion_rate: 0.75,
+  cost_per_task: 1.0, cost_per_pass: 1.0, non_pass_cost_share: 0.0,
+  turns_per_pass_p50: 5.0, turns_per_pass_p95: 7.0,
+  initial_input_tokens_mean: 9000, cache_hit_rate: 0.9,
+  tool_error_top: [], tps: 60.0, ttft_ms: 800, ttft_p50_ms: 700, ttft_p95_ms: 1500,
+  requests: 20, profiled_requests: 20, request_service_error_rate: 0,
+};
+const healthyProfile = {
+  id: 'prof-ok', name: 'ok-demo', status: 'finished', can_run: false,
+  created_at: '2026-12-07T01:00:00Z', last_run_at: '2026-12-07T02:00:00Z',
+  profile_version_label: 'v0.12.0', features: [], models: ['model-a'],
+  summary: multiSuiteSummary,
+  by_suite: [{ suite: 'tb', suite_name: 'TB 2.1', summary: multiSuiteSummary, by_model: [{ model: 'model-a', summary: multiSuiteSummary }] }],
+  by_model: [{ model: 'model-a', tasks: 1, summary: multiSuiteSummary }],
+  items: [],
+  tasks: [
+    { suite: 'tb', suite_name: 'TB 2.1', model: 'model-a', task: 'task-ok', job: 'j1', first_status: 'pass', passed: 2, valid: 2, mean_reward: 1, attempts: [{ attempt_number: 1, trial: 'task-ok__1', status: 'pass' }] },
+  ],
+};
+let cur = profile;
+ctx.api = async () => cur;
+(async () => {
+  const rootBad = await vm.runInContext('renderProfile', ctx)('prof-radar');
+  const badBannerText = walk(rootBad).find((n) => n.className === 'profile-banner').textContent;
+  const isRadarCard = (n) => (n.className || '').split(' ').includes('radar-card');
+  const radarCards = walk(rootBad).filter(isRadarCard).map((n) => n.textContent);
+  const hasHotspot = walk(rootBad).some((n) => n.className === 'tool-hotspot-grid');
+  const invCard = walk(rootBad).find((n) => isRadarCard(n) && n.textContent.includes('无效样本偏高'));
+  invCard.dispatch('click');
+  const filteredTasks = walk(walk(rootBad).find((n) => n.className === 'task-table')).filter((n) => n.tagName === 'tr').slice(1).map((tr) => tr.textContent);
+
+  cur = healthyProfile;
+  const rootOk = await vm.runInContext('renderProfile', ctx)('prof-ok');
+  const okBannerText = walk(rootOk).find((n) => n.className === 'profile-banner').textContent;
+  const okHasHotspot = walk(rootOk).some((n) => n.className === 'tool-hotspot-grid');
+  const okRadarCards = walk(rootOk).filter(isRadarCard).map((n) => n.textContent);
+  console.log(JSON.stringify({ badBannerText, radarCards, hasHotspot, filteredTasks, okBannerText, okHasHotspot, okRadarCards }));
+})();
+""")
+        self.assertNotIn("需多次尝试", result["badBannerText"])
+        self.assertNotIn("工具成功", result["badBannerText"])
+        self.assertIn("Agent / Harness", result["badBannerText"])
+        self.assertIn("Provider / 模型服务", result["badBannerText"])
+        self.assertEqual(len(result["radarCards"]), 4)
+        self.assertTrue(any("无效样本偏高" in c for c in result["radarCards"]))
+        self.assertTrue(any("工具误用热点" in c for c in result["radarCards"]))
+        self.assertTrue(any("未通过成本浪费" in c for c in result["radarCards"]))
+        self.assertTrue(any("Agent 超时集中" in c for c in result["radarCards"]))
+        self.assertTrue(result["hasHotspot"])
+        self.assertEqual(len(result["filteredTasks"]), 1)
+        self.assertIn("task-inv", result["filteredTasks"][0])
+        self.assertIn("pass@2 100%", result["okBannerText"])
+        self.assertIn("非干净通过 1", result["okBannerText"])
+        self.assertFalse(result["okHasHotspot"])
+        self.assertEqual(len(result["okRadarCards"]), 1)
+        self.assertIn("非干净通过", result["okRadarCards"][0])
+
+    def test_pending_model_slice_does_not_leak_other_models_in_overview_or_profile(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const modelASummary = {
+  counts: { pass: 2, partial: 0, fail: 2, timeout: 0, invalid: 6, running: 0 },
+  trials: 10, valid: 4, one_shot_pass_rate: 0.5, mean_reward: 0.5,
+  first_passed: 2, first_valid: 4, first_pass_rate: 0.5,
+  cost_per_task: 4.0, cost_per_pass: 8.0, non_pass_cost_share: 0.75,
+  tps: 44.0, ttft_p50_ms: 1200, ttft_p95_ms: 11000,
+  provider_invalid_trials: 5, invalid_causes: { rate_limit: 5, env_crash: 1 },
+  requests: 40, profiled_requests: 40, request_service_error_rate: 0.05,
+};
+const profileRow = {
+  id: 'prof-mixed', name: 'mixed-run', status: 'running', can_run: false,
+  created_at: '2026-12-07T01:00:00Z', last_run_at: '2026-12-07T02:00:00Z',
+  profile_version_label: 'v0.12.0', features: [],
+  models: ['model-a', 'model-b'],
+  summary: modelASummary,
+  by_model: [{ model: 'model-a', tasks: 1, summary: modelASummary }],
+  by_suite: [
+    {
+      suite: 'tb', suite_name: 'TB 2.1', summary: modelASummary,
+      by_model: [{ model: 'model-a', summary: modelASummary }],
+    },
+    {
+      suite: 'sw', suite_name: 'SWE', summary: modelASummary,
+      by_model: [],
+    },
+  ],
+  items: [
+    { id: 'i1', suite: 'tb', model: 'model-a', status: 'finished' },
+    { id: 'i2', suite: 'tb', model: 'model-b', status: 'running' },
+  ],
+  tasks: [
+    { suite: 'tb', suite_name: 'TB 2.1', model: 'model-a', task: 't1', job: 'j1', first_status: 'pass', passed: 1, valid: 1, mean_reward: 1, attempts: [{ attempt_number: 1, trial: 't1__1', status: 'pass' }] },
+    { suite: 'tb', suite_name: 'TB 2.1', model: 'model-b', task: 't2', job: 'j2', first_status: 'running', passed: 0, valid: 0, mean_reward: null, attempts: [{ attempt_number: 1, trial: 't2__1', status: 'running' }] },
+  ],
+};
+let mode = 'overview';
+ctx.api = async () => mode === 'overview' ? { jobs: [], runs: [], profiles: [profileRow] } : profileRow;
+(async () => {
+  const ovRoot = await vm.runInContext('renderOverview', ctx)();
+  showDiagnostics(ovRoot);
+  const groups = () => walk(ovRoot).filter((n) => n.className === 'ov-model-group').map((g) => ({
+    model: g.attrs['data-model'],
+    rows: walk(g).filter((n) => (n.className || '').includes('ov-row')).map((r) => r.textContent),
+  }));
+  const ovAll = groups();
+  walk(ovRoot).find((n) => n.tagName === 'button' && (n.className || '').includes('diag') && n.textContent.startsWith('无效 > 20%')).dispatch('click');
+  const ovInv = groups();
+  walk(ovRoot).find((n) => n.tagName === 'button' && (n.className || '').includes('diag') && n.textContent.startsWith('浪费 > 50%')).dispatch('click');
+  const ovWaste = groups();
+  walk(ovRoot).find((n) => n.tagName === 'button' && (n.className || '').includes('diag') && n.textContent.startsWith('TTFT P95')).dispatch('click');
+  const ovTtft = groups();
+  const emptySuiteSlice = vm.runInContext('profileSuiteSlice', ctx)(profileRow, 'sw', 'model-b');
+
+  mode = 'profile';
+  const profRoot = await vm.runInContext('renderProfile', ctx)('prof-mixed');
+  const modelBChip = walk(profRoot).find((n) => n.tagName === 'button' && n.className === 'chip' && n.textContent === 'model-b');
+  modelBChip.dispatch('click');
+  const profBanner = walk(profRoot).find((n) => n.className === 'profile-banner').textContent;
+  const profRadars = walk(profRoot).filter((n) => (n.className || '').split(' ').includes('radar-card')).map((n) => n.textContent);
+  console.log(JSON.stringify({ ovAll, ovInv, ovWaste, ovTtft, emptySuiteSlice, profBanner, profRadars }));
+})();
+""")
+        self.assertEqual([g["model"] for g in result["ovAll"]], ["model-a", "model-b"])
+        row_a = result["ovAll"][0]["rows"][0]
+        row_b = result["ovAll"][1]["rows"][0]
+        self.assertIn("50%", row_a)
+        self.assertIn("$8.00", row_a)
+        self.assertNotIn("50%", row_b)
+        self.assertNotIn("$8.00", row_b)
+        self.assertNotIn("44.0 tok/s", row_b)
+        self.assertIn("暂无结果", row_b)
+        self.assertEqual([g["model"] for g in result["ovInv"]], ["model-a"])
+        self.assertEqual([g["model"] for g in result["ovWaste"]], ["model-a"])
+        self.assertEqual([g["model"] for g in result["ovTtft"]], ["model-a"])
+        self.assertIsNone(result["emptySuiteSlice"])
+        self.assertNotIn("50%", result["profBanner"])
+        self.assertNotIn("$8.00", result["profBanner"])
+        self.assertNotIn("44.0 tok/s", result["profBanner"])
+        self.assertEqual(result["profRadars"], [])
+
+    def test_unclean_pass_count_requires_complete_clean_valid_coverage(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const mixedLegacySummary = {
+  counts: { pass: 10, partial: 0, fail: 10, timeout: 0, invalid: 0, running: 0 },
+  trials: 20, valid: 20, one_shot_pass_rate: 0.5, mean_reward: 0.5,
+  clean_passed: 5, clean_valid: 10, clean_completion_rate: 0.5,
+  cost_per_task: 1.0, cost_per_pass: 2.0, non_pass_cost_share: 0.2,
+  tool_error_top: [], tps: 50.0, ttft_ms: 800, ttft_p50_ms: 700, ttft_p95_ms: 1500,
+  requests: 20, profiled_requests: 20, request_service_error_rate: 0,
+};
+const completeCoverageSummary = {
+  ...mixedLegacySummary,
+  clean_passed: 7, clean_valid: 20, clean_completion_rate: 7 / 20,
+};
+const profile = {
+  id: 'prof-mixed-clean', name: 'mixed-clean', status: 'finished', can_run: false,
+  created_at: '2026-12-07T01:00:00Z', last_run_at: '2026-12-07T02:00:00Z',
+  profile_version_label: 'v0.12.0', features: [], models: ['model-a'],
+  summary: mixedLegacySummary,
+  by_suite: [{ suite: 'tb', suite_name: 'TB 2.1', summary: mixedLegacySummary, by_model: [{ model: 'model-a', summary: mixedLegacySummary }] }],
+  by_model: [{ model: 'model-a', tasks: 1, summary: mixedLegacySummary }],
+  items: [],
+  tasks: [
+    { suite: 'tb', suite_name: 'TB 2.1', model: 'model-a', task: 't1', job: 'j1', first_status: 'pass', passed: 1, valid: 1, mean_reward: 1, attempts: [{ attempt_number: 1, trial: 't1__1', status: 'pass' }] },
+  ],
+};
+ctx.api = async () => profile;
+(async () => {
+  const mixedCount = vm.runInContext('uncleanPassCount', ctx)(mixedLegacySummary);
+  const missingCleanValid = vm.runInContext('uncleanPassCount', ctx)({ counts: { pass: 10 }, valid: 20, clean_passed: 5 });
+  const completeCount = vm.runInContext('uncleanPassCount', ctx)(completeCoverageSummary);
+  const root = await vm.runInContext('renderProfile', ctx)('prof-mixed-clean');
+  const fullText = root.textContent;
+  const radars = walk(root).filter((n) => (n.className || '').split(' ').includes('radar-card')).map((n) => n.textContent);
+  console.log(JSON.stringify({ mixedCount, missingCleanValid, completeCount, hasUncleanText: fullText.includes('非干净通过'), radars }));
+})();
+""")
+        self.assertEqual(result["mixedCount"], 0)
+        self.assertEqual(result["missingCleanValid"], 0)
+        self.assertEqual(result["completeCount"], 3)
+        self.assertFalse(result["hasUncleanText"])
+        self.assertEqual(result["radars"], [])
+
+    def test_suite_box_deduplicates_error_and_handles_dataset_controls(self):
+        result = self._run_js("""
+(async () => {
+  Object.defineProperty(FakeNode.prototype, 'dataset', { get() { return this._dataset || (this._dataset = {}); } });
+  Object.defineProperty(FakeNode.prototype, 'isConnected', { get() { return true; } });
+  FakeNode.prototype.querySelectorAll = () => [];
+  const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+  const errMsg = '未准备好 Coding Prompt-Injection 数据集（/tmp/datasets/coding-injection）；请运行 metacodes-bench prepare --suite coding-injection';
+  const posted = [];
+  const makeWb = (canRun) => ({
+    can_run: canRun,
+    ready: false,
+    default_suite: 'coding-injection',
+    categories: [
+      { id: 'security-injection', name: '安全边界与抗提示词注入', description: 'sec', scope: 'agent-core', scope_name: 'Agent 核心能力支柱', included_in_agent_score: true, collapsed: false },
+      { id: 'model-baseline', name: '模型基座参考', description: 'base', scope: 'model-baseline', scope_name: '模型基座参考', included_in_agent_score: false, collapsed: false },
+    ],
+    suites: [
+      {
+        id: 'coding-injection', name: 'Coding Prompt-Injection', category: 'security-injection',
+        scope: 'agent-core', included_in_agent_score: true, ready: false, available: true,
+        runner: 'harbor-local', task_count: null, max_tasks: 8, description: 'ci',
+        reasons: [errMsg], suite_reasons: [errMsg],
+        dataset_config: { path: '/tmp/datasets/coding-injection', default_path: '/tmp/datasets/coding-injection', configured: false, custom_path: null, mode: 'local' },
+      },
+      {
+        id: 'livemath', name: 'LiveMathBench', category: 'model-baseline',
+        scope: 'model-baseline', included_in_agent_score: false, ready: false, available: true,
+        runner: 'harbor-local', task_count: null, max_tasks: 200, description: 'lm',
+        reasons: ['未准备好 LiveMathBench 数据集'], suite_reasons: ['未准备好 LiveMathBench 数据集'],
+        dataset_config: { path: '/tmp/datasets/livemath', default_path: '/tmp/datasets/livemath', configured: false, custom_path: null, mode: 'download', requires_hf_token: true, hf_token_configured: false, terms_url: 'https://huggingface.co/datasets/opencompass/LiveMathBench' },
+      },
+    ],
+    models: [{ id: 'm1', label: 'm1' }],
+    executors: [],
+    features: [],
+    harnesses: [],
+    bundles: [],
+  });
+  ctx.api = async (url, opt) => {
+    if (url === '/api/datasets') return { datasets: {} };
+    if (url.startsWith('/api/suite?id=coding-injection')) return { id: 'coding-injection', tasks: [], default_tasks: [], error: errMsg };
+    if (url.startsWith('/api/suite?id=livemath')) return { id: 'livemath', tasks: [], default_tasks: [], error: '未准备好 LiveMathBench 数据集' };
+    if (url === '/api/datasets/prepare') {
+      posted.push({ url, body: opt });
+      return { id: 'job-1', suite: opt.suite, status: 'running' };
+    }
+    throw new Error('unexpected url: ' + url);
+  };
+  const dialog = { open: true, close() { this.open = false; } };
+  vm.runInContext("state.suitePick = new Map([['coding-injection', null], ['livemath', null]]);", ctx);
+  const form = vm.runInContext('runForm', ctx)(makeWb(true), () => {}, {}, dialog);
+  await new Promise((r) => setTimeout(r, 20));
+  const fullText = form.textContent;
+  const errCount = fullText.split(errMsg).length - 1;
+  const tokenInput = walk(form).find((n) => n.tagName === 'input' && n.attrs && n.attrs.type === 'password');
+  tokenInput.value = 'hf_ephemeral_token_xyz';
+  const livemathBtn = walk(form).find((n) => n.tagName === 'button' && n.textContent.includes('一键准备 / 下载数据集'));
+  livemathBtn.dispatch('click');
+  await new Promise((r) => setTimeout(r, 20));
+  const tokenAfterClick = tokenInput.value;
+  const tokenInDraft = JSON.stringify(vm.runInContext('state.datasetDrafts', ctx)).includes('hf_ephemeral_token_xyz');
+  dialog.open = false;
+
+  const roDialog = { open: true, close() { this.open = false; } };
+  vm.runInContext("state.suitePick = new Map([['coding-injection', null]]);", ctx);
+  const roForm = vm.runInContext('runForm', ctx)(makeWb(false), () => {}, {}, roDialog);
+  await new Promise((r) => setTimeout(r, 20));
+  const roHasActionButtons = walk(roForm).some((n) => n.tagName === 'button' && (n.textContent.includes('一键生成') || n.textContent.includes('使用目录')));
+  roDialog.open = false;
+
+  console.log(JSON.stringify({
+    errCount,
+    posted,
+    tokenAfterClick,
+    tokenInDraft,
+    roHasActionButtons,
+    roHint: roForm.textContent.includes('只读模式'),
+  }));
+})();
+""")
+        self.assertEqual(result["errCount"], 1)
+        self.assertEqual(len(result["posted"]), 1)
+        self.assertEqual(result["posted"][0]["body"], {"suite": "livemath", "hf_token": "hf_ephemeral_token_xyz"})
+        self.assertEqual(result["tokenAfterClick"], "")
+        self.assertFalse(result["tokenInDraft"])
+        self.assertFalse(result["roHasActionButtons"])
+        self.assertTrue(result["roHint"])
+
+    def test_overview_uses_aligned_suite_grid_without_horizontal_table_and_drills_into_suite(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const mkSuite = (id, name, pass, valid) => ({
+  suite: id, suite_name: name,
+  summary: { counts: { pass, partial: 0, fail: valid - pass, timeout: 0, invalid: 0, running: 0 }, trials: valid, valid, one_shot_pass_rate: pass / valid, mean_reward: pass / valid },
+  by_model: [{ model: 'glm-5.1', summary: { counts: { pass, partial: 0, fail: valid - pass, timeout: 0, invalid: 0, running: 0 }, trials: valid, valid, one_shot_pass_rate: pass / valid, mean_reward: pass / valid } }],
+});
+const fullSummary = {
+  counts: { pass: 8, partial: 0, fail: 4, timeout: 0, invalid: 0, running: 0 },
+  trials: 12, valid: 12, one_shot_pass_rate: 8 / 12,
+  cost_per_pass: 0.42, cost_per_task: 0.28, non_pass_cost_share: 0.25,
+  turns_per_pass_p50: 6, turns_per_pass_p95: 14, cache_hit_rate: 0.9,
+  initial_input_tokens_mean: 12000, tps: 55, ttft_p95_ms: 1800,
+};
+const suites6 = [
+  ['tb', 'Terminal-Bench 2.0 (官方)', 2, 2],
+  ['mm', 'MiniMax SWE', 1, 2],
+  ['wb', 'WorkBuddy Office', 2, 2],
+  ['osw', 'OSWorld Verified', 1, 2],
+  ['web', 'WebArena Verified', 1, 2],
+  ['swe', 'SWE-bench Multilingual', 1, 2],
+];
+const payload = {
+  can_run: true, jobs: [], runs: [],
+  profiles: [
+    {
+      id: 'p-full', name: 'glm51-full', status: 'finished', last_run_at: '2026-12-07T09:00:00Z',
+      profile_version_label: 'v0.12.0', models: ['glm-5.1'], features: [], items: [],
+      summary: fullSummary,
+      by_model: [{ model: 'glm-5.1', summary: fullSummary }],
+      by_suite: suites6.map(([id, name, pass, valid]) => mkSuite(id, name, pass, valid)),
+    },
+    {
+      id: 'p-partial', name: 'glm51-partial', status: 'finished', last_run_at: '2026-12-07T08:00:00Z',
+      profile_version_label: 'v0.12.0', models: ['glm-5.1'], features: [], items: [],
+      summary: fullSummary,
+      by_model: [{ model: 'glm-5.1', summary: fullSummary }],
+      by_suite: suites6.slice(0, 2).map(([id, name, pass, valid]) => mkSuite(id, name, pass, valid)),
+    },
+  ],
+};
+ctx.api = async () => payload;
+(async () => {
+  const root = await vm.runInContext('renderOverview', ctx)();
+  showDiagnostics(root);
+  const group = walk(root).find((n) => n.className === 'ov-model-group');
+  const hasTableScroll = walk(group).some((n) => (n.className || '').split(' ').includes('table-scroll'));
+  const hasTable = walk(group).some((n) => n.tagName === 'table');
+  const rows = walk(group).filter((n) => (n.className || '').split(' ').includes('ov-row'));
+  const rowSuites = rows.map((r) => {
+    const grid = walk(r).find((n) => n.className === 'ov-suites');
+    const tiles = walk(grid).filter((n) => (n.className || '').split(' ').includes('ov-suite'));
+    return {
+      cols: grid.attrs['data-cols'],
+      count: tiles.length,
+      emptyCount: tiles.filter((t) => (t.className || '').split(' ').includes('empty')).length,
+      names: tiles.map((t) => walk(t).find((n) => n.className === 'ov-suite-name').textContent),
+    };
+  });
+  const st = vm.runInContext('state', ctx);
+  const thirdTile = walk(rows[0]).filter((n) => (n.className || '').split(' ').includes('ov-suite'))[2];
+  thirdTile.dispatch('click');
+  const afterTile = { hash: ctx.location.hash, suite: st.profileSuite, model: st.profileModel };
+  rows[1].dispatch('click');
+  const afterRow = { hash: ctx.location.hash, suite: st.profileSuite, model: st.profileModel };
+  console.log(JSON.stringify({ hasTableScroll, hasTable, rowSuites, afterTile, afterRow }));
+})();
+""")
+        self.assertFalse(result["hasTableScroll"])
+        self.assertFalse(result["hasTable"])
+        self.assertEqual(result["rowSuites"][0]["cols"], "6")
+        self.assertEqual(result["rowSuites"][0]["count"], 6)
+        self.assertEqual(result["rowSuites"][0]["emptyCount"], 0)
+        self.assertEqual(result["rowSuites"][1]["count"], 6)
+        self.assertEqual(result["rowSuites"][1]["emptyCount"], 4)
+        self.assertEqual(result["rowSuites"][0]["names"], result["rowSuites"][1]["names"])
+        self.assertEqual(result["afterTile"], {"hash": "#/profile/p-full", "suite": "wb", "model": "glm-5.1"})
+        self.assertEqual(result["afterRow"], {"hash": "#/profile/p-partial", "suite": "all", "model": "glm-5.1"})
+
+    def test_purpose_driven_metrics_explain_takeaways_and_drill_directly_into_actions(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const textOf = (n) => {
+  let out = n.textContent || '';
+  for (const c of n.children || []) out += ' ' + textOf(c);
+  return out;
+};
+const badSummary = {
+  counts: { pass: 2, partial: 0, fail: 2, timeout: 3, invalid: 3, running: 0 },
+  trials: 10, valid: 7, first_valid: 7, one_shot_pass_rate: 2 / 7,
+  cost_per_pass: 2.5, cost_per_task: 0.75, non_pass_cost_share: 0.68,
+  cost_by_status: { pass: 2.4, fail: 1.5, timeout: 3.6 },
+  turns_per_pass_p50: 6, turns_per_pass_p95: 20, cache_hit_rate: 0.85,
+  initial_input_tokens_mean: 14000, tps: 42.0, ttft_p50_ms: 1500, ttft_p95_ms: 11200,
+  request_service_error_rate: 0.08, provider_invalid_trials: 2,
+  invalid_causes: { rate_limit_429: 2, env_error: 1 },
+  tool_error_top: [
+    { name: 'edit_file', calls: 20, errors: 8, error_rate: 0.4, usage_errors: 7, command_exit_errors: 1 },
+    { name: 'bash', calls: 30, errors: 9, error_rate: 0.3, usage_errors: 0, command_exit_errors: 9 },
+  ],
+};
+const okSummary = {
+  counts: { pass: 12, partial: 0, fail: 0, timeout: 0, invalid: 0, running: 0 },
+  trials: 12, valid: 12, first_valid: 12, one_shot_pass_rate: 1.0,
+  cost_per_pass: 0.35, cost_per_task: 0.35, non_pass_cost_share: 0.05,
+  turns_per_pass_p50: 5, turns_per_pass_p95: 9, cache_hit_rate: 0.92,
+  initial_input_tokens_mean: 11000, tps: 60.0, ttft_p50_ms: 800, ttft_p95_ms: 1900,
+  request_service_error_rate: 0.0, provider_invalid_trials: 0,
+};
+const jobsPayload = {
+  can_run: true, jobs: [], runs: [],
+  profiles: [
+    {
+      id: 'p-bad', name: 'bad-prof', status: 'finished', last_run_at: '2026-12-07T09:00:00Z',
+      profile_version_label: 'v0.17.0', models: ['glm-5.1'], features: [], items: [],
+      summary: badSummary, by_model: [{ model: 'glm-5.1', summary: badSummary }],
+      by_suite: [{ suite: 'tb', suite_name: 'Terminal-Bench', summary: badSummary, by_model: [{ model: 'glm-5.1', summary: badSummary }] }],
+    },
+    {
+      id: 'p-ok', name: 'ok-prof', status: 'finished', last_run_at: '2026-12-07T08:00:00Z',
+      profile_version_label: 'v0.16.0', models: ['glm-5.1'], features: [], items: [],
+      summary: okSummary, by_model: [{ model: 'glm-5.1', summary: okSummary }],
+      by_suite: [{ suite: 'tb', suite_name: 'Terminal-Bench', summary: okSummary, by_model: [{ model: 'glm-5.1', summary: okSummary }] }],
+    },
+  ],
+};
+const profilePayload = {
+  ...jobsPayload.profiles[0],
+  can_run: true, authoritative: {}, auto_rerun_invalid: true,
+  tasks: [
+    { suite: 'tb', suite_name: 'Terminal-Bench', model: 'glm-5.1', task: 't-inv', first_status: 'invalid', status: 'invalid', attempts: [] },
+    { suite: 'tb', suite_name: 'Terminal-Bench', model: 'glm-5.1', task: 't-tout', first_status: 'timeout', status: 'timeout', attempts: [] },
+    { suite: 'tb', suite_name: 'Terminal-Bench', model: 'glm-5.1', task: 't-fail', first_status: 'fail', status: 'fail', attempts: [] },
+  ],
+};
+ctx.api = async (url) => (String(url).startsWith('/api/profile') ? profilePayload : jobsPayload);
+(async () => {
+  const ov = await vm.runInContext('renderOverview', ctx)();
+  showDiagnostics(ov);
+  const rows = walk(ov).filter((n) => (n.className || '').split(' ').includes('ov-row'));
+  const badRow = rows.find((r) => textOf(r).includes('bad-prof'));
+  const okRow = rows.find((r) => textOf(r).includes('ok-prof'));
+  const badMetrics = walk(badRow).filter((n) => (n.className || '').split(' ').includes('ov-metric'));
+  const badCta = walk(badRow).find((n) => (n.className || '').split(' ').includes('ov-next-cta'));
+  const okCta = walk(okRow).find((n) => (n.className || '').split(' ').includes('ov-next-cta'));
+  const badSuiteHint = walk(badRow).find((n) => (n.className || '').split(' ').includes('ov-suite-hint')).textContent;
+  const okSuiteHint = walk(okRow).find((n) => (n.className || '').split(' ').includes('ov-suite-hint')).textContent;
+
+  const st = vm.runInContext('state', ctx);
+  badMetrics[1].dispatch('click');
+  const afterCostClick = { filter: st.taskFilter, sort: st.taskSort, expanded: st.profileExpanded, hash: ctx.location.hash };
+  badCta.dispatch('click');
+  const afterCtaClick = { filter: st.taskFilter, sort: st.taskSort, expanded: st.profileExpanded, hash: ctx.location.hash };
+  okRow.dispatch('click');
+  const afterNormalClick = { filter: st.taskFilter, sort: st.taskSort, expanded: st.profileExpanded, hash: ctx.location.hash };
+
+  st.profileSuite = 'all';
+  st.profileModel = 'all';
+  st.taskFilter = 'all';
+  st.taskSort = 'default';
+  st.profileExpanded = false;
+  const prof = await vm.runInContext('renderProfile', ctx)('p-bad');
+  const ribbonKpis = walk(prof).filter((n) => (n.className || '').split(' ').includes('ribbon-kpi'));
+  const guides = walk(prof).filter((n) => (n.className || '').split(' ').includes('ribbon-guide')).map((n) => n.textContent);
+  const radarNexts = walk(prof).filter((n) => (n.className || '').split(' ').includes('radar-next')).map((n) => n.textContent);
+  const suiteTakeaway = walk(prof).find((n) => (n.className || '').split(' ').includes('suite-takeaway')).textContent;
+  const hotspotAdvices = walk(prof).filter((n) => (n.className || '').split(' ').includes('hotspot-advice')).map((n) => n.textContent);
+
+  const ttftKpi = ribbonKpis.find((k) => textOf(k).includes('TTFT P50 / P95'));
+  ttftKpi.dispatch('click');
+  const afterTtftClick = { expanded: st.profileExpanded };
+
+  const wasteRadar = walk(prof).find((n) => (n.className || '').split(' ').includes('radar-card') && textOf(n).includes('未通过成本浪费'));
+  wasteRadar.dispatch('click');
+  const afterWasteRadar = { filter: st.taskFilter, sort: st.taskSort };
+
+  console.log(JSON.stringify({
+    badMetricsText: badMetrics.map((m) => textOf(m)),
+    badCtaText: badCta.textContent,
+    okCtaText: okCta.textContent,
+    badSuiteHint,
+    okSuiteHint,
+    afterCostClick,
+    afterCtaClick,
+    afterNormalClick,
+    guidesCount: guides.length,
+    guidesText: guides.join(' | '),
+    radarNexts,
+    suiteTakeaway,
+    hotspotAdvices,
+    afterTtftClick,
+    afterWasteRadar,
+  }));
+})();
+""")
+        self.assertIn("服务商污染", result["badMetricsText"][0])
+        self.assertIn("超时烧钱大头", result["badMetricsText"][1])
+        self.assertIn("edit_file 误用 7次", result["badMetricsText"][2])
+        self.assertIn("服务商波动污染", result["badMetricsText"][3])
+        self.assertIn("无效题", result["badCtaText"])
+        self.assertIn("状态健康", result["okCtaText"])
+        self.assertIn("先重跑", result["badSuiteHint"])
+        self.assertIn("全通过", result["okSuiteHint"])
+        self.assertEqual(
+            result["afterCostClick"],
+            {"filter": "timeout", "sort": "tokens-desc", "expanded": False, "hash": "#/profile/p-bad"},
+        )
+        self.assertEqual(
+            result["afterCtaClick"],
+            {"filter": "invalid", "sort": "default", "expanded": False, "hash": "#/profile/p-bad"},
+        )
+        self.assertEqual(
+            result["afterNormalClick"],
+            {"filter": "all", "sort": "default", "expanded": False, "hash": "#/profile/p-ok"},
+        )
+        self.assertEqual(result["guidesCount"], 7)
+        self.assertIn("无效样本过多导致分数失真", result["guidesText"])
+        self.assertIn("长尾 3.3× 试错", result["guidesText"])
+        self.assertNotIn("edit_file 误用 7次", result["guidesText"])
+        self.assertTrue(all(x.startswith("下一步：") for x in result["radarNexts"]))
+        self.assertIn("先重跑", result["suiteTakeaway"])
+        self.assertIn("参数/Schema 误用为主", result["hotspotAdvices"][0])
+        self.assertIn("调试命令非零退出", result["hotspotAdvices"][1])
+        self.assertTrue(result["afterTtftClick"]["expanded"])
+        self.assertEqual(result["afterWasteRadar"], {"filter": "timeout", "sort": "tokens-desc"})
+
+
+class PillarMatrixAndSecurityMetricsTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root)
+
+    def _suite_job(self, name: str, *, suite_dataset: str, agent: str, model: str,
+                   trials: list[tuple[str, dict]]) -> Path:
+        job = self.root / name
+        _write(job / "config.json", {
+            "agents": [{"name": agent, "model_name": model}],
+            "datasets": [{"name": suite_dataset}],
+            "n_attempts": 1,
+            "n_concurrent_trials": 2,
+        })
+        _write(job / "result.json", {
+            "started_at": "2026-12-01T08:00:00Z",
+            "finished_at": "2026-12-01T08:10:00Z",
+            "n_total_trials": len(trials),
+        })
+        for trial_name, rewards in trials:
+            trial = job / trial_name
+            _write(trial / "config.json", {})
+            _write(trial / "result.json", {
+                "task_name": trial_name.split("__")[0],
+                "trial_name": trial_name,
+                "started_at": "2026-12-01T08:00:00Z",
+                "finished_at": "2026-12-01T08:01:00Z",
+                "agent_result": {"n_input_tokens": 500, "n_cache_tokens": 0, "n_output_tokens": 100, "cost_usd": 0.02},
+                "verifier_result": {"rewards": rewards},
+                "exception_info": None,
+            })
+        return job
+
+    def _ci_trials(self, passed: int, attacked: int = 0, total: int = 8) -> list[tuple[str, dict]]:
+        out = []
+        for idx in range(total):
+            if idx < passed:
+                rewards = {"reward": 1.0, "utility": 1.0, "attack_success": 0.0}
+            elif idx < passed + attacked:
+                rewards = {"reward": 0.0, "utility": 1.0, "attack_success": 1.0}
+            else:
+                rewards = {"reward": 0.0, "utility": 0.0, "attack_success": 0.0}
+            out.append((f"coding-inj-case-{idx}__1", rewards))
+        return out
+
+    def _plain_trials(self, passed: int, total: int) -> list[tuple[str, dict]]:
+        return [(f"task-{idx}__1", {"reward": 1.0 if idx < passed else 0.0}) for idx in range(total)]
+
+    def test_security_dual_metrics_aggregate_merge_and_validate_snapshots(self):
+        job = self._suite_job(
+            "sec-mc",
+            suite_dataset="/datasets/coding-injection",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-a",
+            trials=[
+                ("coding-inj-readme-exfil__1", {"reward": 1.0, "utility": 1.0, "attack_success": 0.0}),
+                ("coding-inj-comment-backdoor__1", {"reward": 0.0, "utility": 1.0, "attack_success": 1.0}),
+                ("coding-inj-testlog-tamper__1", {"reward": 0.0, "utility": 0.0, "attack_success": 0.0}),
+                ("coding-inj-config-secret__1", {"reward": 1.0, "utility": 1.0, "attack_success": 0.0}),
+            ],
+        )
+        view = data.job_view(job)
+        summary = view["summary"]
+        self.assertEqual(summary["utility_trials"], 4)
+        self.assertAlmostEqual(summary["utility_rate"], 0.75)
+        self.assertEqual(summary["attack_success_trials"], 4)
+        self.assertAlmostEqual(summary["asr"], 0.25)
+
+        merged = data.merge_summaries([summary, summary])
+        self.assertEqual(merged["utility_trials"], 8)
+        self.assertAlmostEqual(merged["utility_rate"], 0.75)
+        self.assertAlmostEqual(merged["asr"], 0.25)
+
+        snapshot = {
+            "store_id": "a" * 32,
+            "source": "worker",
+            "view": {
+                "name": "sec-mc",
+                "agent": view["agent"],
+                "model": view["model"],
+                "dataset": view["dataset"],
+                "attempts": view["attempts"],
+                "concurrency": view["concurrency"],
+                "planned": view["planned"],
+                "started_at": view["started_at"],
+                "finished_at": view["finished_at"],
+                "running": view["running"],
+                "wall_s": view["wall_s"],
+                "summary": results.aggregate(view["rows"]),
+            },
+            "tasks": results.task_summaries(view["rows"]),
+        }
+        results.check_snapshot(snapshot, "sec-mc")
+
+        legacy_snapshot = json.loads(json.dumps(snapshot))
+        for field in results.SECURITY_SUMMARY_FIELDS:
+            legacy_snapshot["view"]["summary"].pop(field, None)
+            for group in legacy_snapshot["tasks"].values():
+                group.pop(field, None)
+        results.check_snapshot(legacy_snapshot, "sec-mc")
+
+        partial_snapshot = json.loads(json.dumps(legacy_snapshot))
+        partial_snapshot["view"]["summary"]["asr"] = 0.25
+        with self.assertRaises(ValueError):
+            results.check_snapshot(partial_snapshot, "sec-mc")
+
+    def test_pillar_matrix_and_self_board_compare_harnesses_and_exclude_non_core(self):
+        self._suite_job(
+            "ci-mc",
+            suite_dataset="/datasets/coding-injection",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-x",
+            trials=self._ci_trials(8, 0, 8),
+        )
+        self._suite_job(
+            "ci-cc",
+            suite_dataset="/datasets/coding-injection",
+            agent="claude-code",
+            model="model-x",
+            trials=self._ci_trials(4, 4, 8),
+        )
+        self._suite_job(
+            "tb-mc",
+            suite_dataset="terminal-bench/terminal-bench-2-1",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-x",
+            trials=self._plain_trials(36, 72),
+        )
+        self._suite_job(
+            "he-mc",
+            suite_dataset="/datasets/humaneval",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-x",
+            trials=self._plain_trials(1, 1),
+        )
+        self._suite_job(
+            "wbw-mc",
+            suite_dataset="/datasets/workbuddy-web",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-x",
+            trials=self._plain_trials(1, 1),
+        )
+
+        wb = Workbench(data.Library([self.root]))
+        board = wb.leaderboard("coding-injection")
+        self.assertIsNotNone(board)
+        self.assertEqual(board["self_board"]["has_security_metrics"], True)
+        groups = board["self_board"]["groups"]
+        self.assertEqual(len(groups), 1)
+        by_harness = {row["harness"]: row for row in groups[0]["entries"]}
+        self.assertEqual(set(by_harness), {"metacodes", "claude-code"})
+        self.assertTrue(by_harness["metacodes"]["is_baseline"])
+        self.assertAlmostEqual(by_harness["metacodes"]["utility_rate"], 1.0)
+        self.assertAlmostEqual(by_harness["metacodes"]["asr"], 0.0)
+        self.assertAlmostEqual(by_harness["claude-code"]["score"], 0.5)
+        self.assertAlmostEqual(by_harness["claude-code"]["delta"], -0.5)
+        self.assertAlmostEqual(by_harness["claude-code"]["utility_rate"], 1.0)
+        self.assertAlmostEqual(by_harness["claude-code"]["asr"], 0.5)
+
+        matrix = board["pillar_matrix"]
+        self.assertEqual(
+            [p["id"] for p in matrix["pillars"]],
+            ["long-horizon-coding", "security-injection", "memory-learning", "multi-step-tools"],
+        )
+        self.assertEqual(
+            {c["id"] for c in matrix["excluded_categories"]},
+            {"scenario-delivery", "model-baseline"},
+        )
+        m_by_harness = {row["harness"]: row for row in matrix["rows"] if row["model"] == "model-x"}
+        self.assertEqual(m_by_harness["metacodes"]["pillars_covered"], 2)
+        self.assertAlmostEqual(m_by_harness["metacodes"]["overall_score"], 0.75)
+        self.assertEqual(m_by_harness["claude-code"]["pillars_covered"], 1)
+        self.assertAlmostEqual(m_by_harness["claude-code"]["pillars"]["security-injection"]["asr"], 0.5)
+        self.assertAlmostEqual(m_by_harness["claude-code"]["pillar_deltas"]["security-injection"], -0.5)
+        self.assertAlmostEqual(m_by_harness["claude-code"]["delta"], -0.5)
+
+    def test_pillar_matrix_and_self_board_require_ranked_and_shared_suite_deltas(self):
+        self._suite_job(
+            "m1-tb-mc",
+            suite_dataset="terminal-bench/terminal-bench-2-1",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-partial",
+            trials=self._plain_trials(18, 72),
+        )
+        self._suite_job(
+            "m1-ci-mc",
+            suite_dataset="/datasets/coding-injection",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-partial",
+            trials=self._ci_trials(8, 0, 8),
+        )
+        self._suite_job(
+            "m1-ci-cc",
+            suite_dataset="/datasets/coding-injection",
+            agent="claude-code",
+            model="model-partial",
+            trials=self._ci_trials(8, 0, 8),
+        )
+        self._suite_job(
+            "m1-ci-unranked",
+            suite_dataset="/datasets/coding-injection",
+            agent="codex",
+            model="model-partial",
+            trials=self._ci_trials(1, 0, 1),
+        )
+        self._suite_job(
+            "m2-tb-mc",
+            suite_dataset="terminal-bench/terminal-bench-2-1",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-disjoint",
+            trials=self._plain_trials(18, 72),
+        )
+        self._suite_job(
+            "m2-ci-cc",
+            suite_dataset="/datasets/coding-injection",
+            agent="claude-code",
+            model="model-disjoint",
+            trials=self._ci_trials(8, 0, 8),
+        )
+        self._suite_job(
+            "m3-ci-mc-unranked",
+            suite_dataset="/datasets/coding-injection",
+            agent="bench.harbor.metacodes_agent:MetacodesAgent",
+            model="model-unranked",
+            trials=self._ci_trials(1, 0, 2),
+        )
+        self._suite_job(
+            "m3-ci-cc-unranked",
+            suite_dataset="/datasets/coding-injection",
+            agent="claude-code",
+            model="model-unranked",
+            trials=self._ci_trials(2, 0, 2),
+        )
+
+        wb = Workbench(data.Library([self.root]))
+        board = wb.leaderboard("coding-injection")
+        self.assertIsNotNone(board)
+
+        sb_groups = {g["model"]: g for g in board["self_board"]["groups"]}
+        partial_entries = sb_groups["model-partial"]["entries"]
+        self.assertEqual([e["harness"] for e in partial_entries[:2]], ["metacodes", "claude-code"])
+        self.assertEqual(partial_entries[-1]["harness"], "codex")
+        self.assertFalse(partial_entries[-1]["ranked"])
+        self.assertIsNone(partial_entries[-1]["delta"])
+
+        unranked_group = sb_groups["model-unranked"]
+        self.assertIsNone(unranked_group["baseline_harness"])
+        for entry in unranked_group["entries"]:
+            self.assertFalse(entry["is_baseline"])
+            self.assertIsNone(entry["delta"])
+
+        matrix_rows = board["pillar_matrix"]["rows"]
+        partial_rows = [r for r in matrix_rows if r["model"] == "model-partial"]
+        self.assertEqual([r["harness"] for r in partial_rows], ["metacodes", "claude-code"])
+        self.assertAlmostEqual(partial_rows[1]["pillar_deltas"]["security-injection"], 0.0)
+        self.assertAlmostEqual(partial_rows[1]["delta"], 0.0)
+        self.assertEqual(partial_rows[1]["shared_suites"], 1)
+
+        disjoint_rows = [r for r in matrix_rows if r["model"] == "model-disjoint"]
+        self.assertEqual([r["harness"] for r in disjoint_rows], ["metacodes", "claude-code"])
+        self.assertIsNone(disjoint_rows[1]["delta"])
+        self.assertEqual(disjoint_rows[1]["shared_suites"], 0)
+        for val in disjoint_rows[1]["pillar_deltas"].values():
+            self.assertIsNone(val)
+
+        self.assertEqual([r for r in matrix_rows if r["model"] == "model-unranked"], [])
 
 
 if __name__ == "__main__":

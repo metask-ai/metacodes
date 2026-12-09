@@ -18,6 +18,7 @@ packages = [
   "bench",
   "bench.harbor",
   "bench.harbor.adapters",
+  "bench.harbor.adapters.agentdojo_env",
   "bench.harbor.bench",
   "bench.harbor.store",
   "bench.harbor.suites",

@@ -145,10 +145,22 @@ The installer gives an explicit `--state-dir` first priority, followed by
 a recorded absolute root or a custom relative root. With `--shared-state`,
 a fresh install or an upgrade from the relative root `state` uses the
 home directory's `.metacodes` instead. Other fresh installs use
-`<prefix>/state`. The original state stays available with a leading
+`<prefix>/state`. The switch copies and merges nothing: `config.json`,
+`auth.json`, `oauth/`, `.env`, `projects/` (sessions), `kg/` (the TinyKG
+memory store) and `models.toml` stay in `<prefix>/state`, so the user may
+look signed out and `--resume` cannot find the old sessions, and an
+existing `~/.metacodes` (MetaWork's, or an older development build's) is
+used as it is. The installer prints the new and the previous root when it
+switches, and the original state stays available with a leading
 `--state-dir` on CLI invocations. Rerun the installer script to switch an
-existing standard install to this default. `metacodes update` uses the
-recorded root. CI runs both scripts on the verified release unit, and
+existing standard install to this default. `metacodes update` passes no
+`--shared-state` ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §4.2), so it keeps
+the recorded root: the two upgrade paths disagree for an install whose
+record still names `state`, and only a rerun of the script moves it.
+Whether they should agree, and whether the switch should migrate the old
+state, is open
+([#1238](https://github.com/metask-ai/metacodes/issues/1238)); units up to
+0.16 have no `--shared-state`, which arrived in 0.17.0 (fe5a8358). CI runs both scripts on the verified release unit, and
 release.yml on the archives it publishes. For an isolated install with no
 local config or stored credentials, `install.sh` suggests how to reuse an
 existing authenticated home state directory.
@@ -187,18 +199,35 @@ session that is still running the old executable keep running, but not keep
 working fully: the Lean kernels are re-hashed against the old executable's
 pins on every use, so its next formal check fails closed until it restarts
 ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §6.1). `install.sh` records where it
-got the unit — `--release-base <the base it downloaded from>`, or with `--dev`
+got the unit — `--release-base <the base it downloaded from>`, the
+`--release-base` given with an archive (the CloudBase installer names
+`https://metacode.metask-ai.com/metacodes`), or with `--dev`
 `--checkout <checkout>` — for a unit whose installer knows the options, and
 `metacodes update` then brings the install up to date from there.
 
+`metacodes uninstall` removes the install the running executable belongs to.
 `install.sh --uninstall` (with the same `--dev`/`--prefix`/`--link-name`
-selection) removes an install: only a prefix holding this product's install
-record, never while a process runs from it, together with its launcher when
-that launcher is this install's own. A state root inside the prefix goes with
-it when it is still the active state root. An outside root such as
-`~/.metacodes` is kept. With an outside root, uninstall refuses to remove the
-prefix while its old `state` directory still has files. Move the old state
-outside the prefix before uninstalling.
+selection) remains available when selecting another install from the checkout.
+Both remove only a prefix holding this product's install record, never while a
+session runs from it, together with the launcher only when it is this install's
+own. `metacodes uninstall` stops this install's TinyKG service first, as
+`metacodes update` does, and removes only what the installer put there: the
+files `manifest.json` and an installed SDK manifest list, the install record,
+`.update/`, a state root inside the prefix and the folders that end up empty.
+Anything else is named and kept, and so is the prefix folder that holds it. A state root inside the prefix goes with it when it is still the active
+state root. An outside root such as `~/.metacodes` is kept. With an outside
+root, uninstall refuses to remove the prefix while its old `state` directory
+still has files. Move the old state outside the prefix before uninstalling. On
+Windows a running executable cannot be deleted, so `metacodes uninstall`
+refuses while its current directory is inside the prefix, removes everything
+except its own executable and the install record itself, and only then starts
+a windowless PowerShell cleanup outside its Job Object where the job allows
+breakaway. The cleanup waits for the CLI to exit, removes those two files,
+their now empty folders, the prefix and the launcher, retrying for about 30
+seconds, and appends `removed <prefix>` or `FAILED: still there: ...` to
+`%TEMP%\metacodes-uninstall-<pid>.log`, whose path the CLI prints. A file the
+CLI cannot remove fails the command before the cleanup is scheduled, with the
+install record and executable still in place, so uninstall can run again.
 
 ## 5. Kernels in release builds
 

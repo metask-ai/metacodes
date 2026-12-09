@@ -10,8 +10,388 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- tui-rs: on Windows, keys that were already waiting in the console when
+  `metacodes` started no longer end the startup splash on its first frame.
+  On unix the startup probe reads them before the splash and the composer
+  gets them as startup text; on Windows nothing read them, so the first one
+  skipped the animation straight to the final Metask Lab wordmark. They are
+  now read before the splash and reach the composer first, in the order
+  they were typed; a key pressed while the splash plays still skips it.
+  With `METACODES_TUI_DEBUG_CONSOLE` set, the log records how the splash
+  ended (`splash outcome=completed|skipped_by_key|stopped|resized` with the
+  frame count, the time, the number of keys already queued and the key that
+  skipped it) or why it did not play (`splash skipped reason=...`) (#1277).
+- **AgentCore and `--state-dir` take a Windows verbatim path under its plain
+  spelling.** A Host could pass `\\?\C:\work` or
+  `\\?\UNC\srv\share\work`, as `realpath` and
+  `GetFinalPathNameByHandleW` produce, and AgentCore kept it, appended
+  children with `/` and failed later with `MkdirFailed` (#1272). Every
+  host-supplied path of the AgentCore ABI (`RuntimeSettingsV1.state_dir`,
+  `log_file`, `kg_service_executable`, plugin and Skill roots, the workspace
+  roots of Session creation, restore and the Skill catalog, and the path
+  members of the JSON control requests) and the state root resolved from
+  `--state-dir`, `METACODES_HOME` or the install manifest now use `C:\work`
+  or `\\srv\share\work`. A verbatim path with no equivalent plain
+  spelling is refused, naming the field: a volume GUID or other device path,
+  a missing root, server or share, an empty, `.`, `..`, dot- or
+  space-terminated or `/`-carrying component, a DOS device name such as
+  `CON` or `COM1.txt`, or a plain spelling longer than `MAX_PATH`. The CLI
+  reports such a root as `StateRootVerbatimUnsupported` (#1273,
+  [doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#host-paths-in-windows-verbatim-form)).
+
+## 0.18.0 — 2026-12-08
+
 ### Added
 
+- **Feedback in the default interface.** `/feedback` and `/bug` in
+  `metacodes-tui` were placeholders that said they were not available, and a
+  failed model request was not reported. Both commands now ask whether to
+  attach this session, preview its masked files and upload them only after a
+  second yes; a failed upload offers a zip. A turn that ends with
+  `api_error` sends the same background error report as the built-in
+  interface, with nothing of the session, then asks once per session whether
+  to send the session too, through the same preview.
+  `METACODES_FEEDBACK_PROMPT=off` leaves that question out. The TUI sends
+  through the new `metacodes feedback send` and `feedback export`, which use
+  the built-in interface's report, token and upload code
+  ([doc/API.md](doc/API.md#feedback)).
+
+### Changed
+
+- **0.17.0 moved the standard release install's state to `~/.metacodes`,
+  and only the install scripts make that move.** This was missing from the
+  0.17.0 notes (fe5a8358). For a release install at the default prefix
+  (`~/.local/opt/metacodes` with the launcher name `metacodes`, or
+  `%LOCALAPPDATA%\Programs\metacodes` on Windows) and no `--state-dir`,
+  `scripts/install.sh` and `scripts/install.ps1` now pass `--shared-state`:
+  a fresh install, and a rerun over an install whose record still names the
+  old default `<prefix>/state`, record `~/.metacodes`
+  (`.metacodes` under `%HOME%`, else `%USERPROFILE%`, on Windows) as the
+  state root. Nothing is copied or merged: `config.json`, the sign-in
+  (`auth.json`, `oauth/`), `.env`, sessions, the TinyKG memory store and
+  `models.toml` stay in `<prefix>/state`, so after the rerun metacodes may
+  look signed out and `--resume` cannot find the old sessions, and an
+  existing `~/.metacodes` (for example an older development build's) is
+  used as it is. `metacodes --state-dir ~/.local/opt/metacodes/state`
+  (`%LOCALAPPDATA%\Programs\metacodes\state` on Windows; the flag before
+  any other argument) reopens the old root, for example with
+  `--resume <session-id>` from the session's directory; rerunning the
+  script with `--state-dir <old root>` (`-StateDir` on Windows) keeps the
+  install on it. `metacodes update` does not pass `--shared-state`, so an
+  install upgraded only with `metacodes update` keeps `<prefix>/state` until
+  the script is rerun. Whether the two upgrade paths should agree and
+  whether the switch should migrate state is open in #1238
+  ([doc/LOCAL_CONFIG.md](doc/LOCAL_CONFIG.md#where-the-file-is)).
+### Added
+
+- **AgentCore releases publish a Windows x64 Node package.** The Windows
+  release job builds `metacodes-node-<version>-x86_64-windows-gnu.tgz`,
+  `verify-dist` refuses an AgentCore release without it, and npm gets
+  `@metask-labs/agentcore-win32-x64` as one more optional dependency of
+  `@metask-labs/agentcore`
+  ([doc/RELEASE_AUTOMATION_DESIGN.md](doc/RELEASE_AUTOMATION_DESIGN.md)).
+- **`metacodes uninstall` removes the current install.** The new subcommand
+  verifies the install record, refuses while a session runs from the
+  prefix and stops this install's TinyKG service itself, removes only what
+  the installer put there (anything else in the folder is kept and named),
+  removes only this install's own launcher, and preserves an outside state
+  root. On Windows it refuses to run from inside the install folder, and a
+  windowless cleanup finishes after the CLI exits and records `removed` or
+  `FAILED: ...` in a log whose path uninstall prints; a file that cannot be
+  removed fails the command with its name (#1281).
+
+### Fixed
+
+- **An AgentCore release drafts and publishes to npm again.** The Windows
+  terminal-interface job is skipped on an `agentcore-vX.Y.Z` tag, and GitHub
+  skipped every job after it, so `agentcore-v0.21.0` built on every platform
+  but never drafted its release or published to npm. The draft and npm jobs
+  now check their own needs instead.
+- **The Rust TUI lists only what it runs.** The `/` menu, `/help`, the
+  footer hint, the `?` sheet and each command's usage line name only commands
+  and subcommands it carries out: `/btw`, `/recap`, `/tools` and `/models`
+  are gone and typed answer as unknown commands; `/kg`
+  offers `plan` and `sync` and answers anything else with its usage line;
+  `/providers` offers `refresh` and `remove`; `/memory edit` offers `user`,
+  `project` and `local`; `/teamwork` is listed only while the `teamwork`
+  preview feature is on; and `/help` drops the empty "Custom commands" tab
+  (#1299).
+
+- **The default (Rust) terminal interface runs with the REPL's protections
+  again.** Since 0.17.0 it did not turn on the stall gate, project rules or
+  the durable run journal, so a Run that kept making no progress was not
+  stopped, a project's rule bundle was not enforced and a Run left over after
+  a crash was not closed or reported; it now sends them as the Zig interface
+  does. It also no longer advertises Ctrl+B to run in the background, which it
+  does not support yet.
+
+- **Windows: the default interface starts again on installs whose
+  `etc/metacodes/install.json` has a relative `state_root`** (as
+  `metacodes update` leaves it). `metacodes-tui` no longer hands AgentCore a
+  `\\?\` path for the state root, the workspace home, skill roots (including
+  `CODEX_HOME`), `--add-dir` or `/add-dir`, and a `directory_presets` entry
+  written in another form matches its directory again (#1272).
+- **Windows: the first Ctrl+C in Windows Terminal no longer ends the TUI**
+  with 0xC000013A (STATUS_CONTROL_C_EXIT). It now interrupts, and a second
+  one exits, as on macOS and Linux, including while the TUI is starting
+  (#1282).
+- **Windows: lines that mix Chinese and English render correctly in the
+  TUI.** Letters were spread out or dropped and stale fragments stayed below;
+  rows with non-ASCII text are now redrawn whole (#1275).
+- **Windows: the startup splash animation plays again** instead of jumping
+  straight to the final Metask Lab wordmark. Only a key press or a paste
+  skips it, and that key still reaches the composer (#1277).
+- **The TUI's live thinking preview wraps at words.** The rows above the
+  spinner broke in the middle of words and CJK phrases, and the first row
+  could start mid-word. Rows now break at spaces by display width without
+  splitting an emoji or other grapheme cluster; only a word wider than the
+  row is broken, and a preview that starts inside a paragraph begins with
+  `…` (#1267).
+- **No blank gap between a short conversation and the TUI's input box.**
+  The thinking preview, spinner, input box and footer now follow the last
+  transcript line, and stay pinned to the bottom once the conversation fills
+  the screen (#1267).
+- **`metacodes update` reads CloudBase, and CloudBase installs update from
+  it (#1182).** `update --release-base https://metacode.metask-ai.com/metacodes`
+  used to fail with `NoLatestTag`, since CloudBase has no `/latest` redirect.
+  A base in CloudBase's layout is now read through its `latest.txt`, and the
+  release's SHA256SUMS and archives come from
+  `https://downloads.metask-ai.com/metacodes/v<tag>/`; any other mirror is
+  asked for `latest.txt` first and read as a GitHub-style releases page when
+  it has none. `scripts/install.sh --release-base URL` records the base for
+  an archive too. A mirror that answers a missing file with an HTML page
+  (CloudBase's "Not found" page comes with status 200) stops the update with
+  the base and the URL named and changes nothing. GitHub Releases stays the
+  default update source ([doc/UPDATE_DESIGN.md](doc/UPDATE_DESIGN.md) §14).
+- **A Windows worktree gets the lead's Skill catalog whatever the drive
+  letter's case.** A Session in a linked worktree was refused
+  (`WrongWorkspace`) the Skill catalog of its repository's main checkout when
+  the main checkout was named with another spelling than the worktree's
+  `.git` file uses, such as `c:\src\repo` against git's
+  `C:/src/repo/.git/worktrees/wt`, a subst drive or a junction. The
+  repository's git directory is now compared by its physical path (#1235).
+- **Every release unit now starts its installed terminal interface.** Each
+  native release job (Linux, macOS, Windows) runs the installed
+  `bin/metacodes-tui --version` after the archive installs and fails unless
+  it prints the release version, so a TUI that cannot start on a platform
+  stops the release (#1239).
+- **A start on another provider keeps Metask in the model picker.** With a
+  Metask sign-in stored, `metacodes --zig-tui --provider deepseek` (or any
+  start whose route is another provider) left the Metask group out of
+  Ctrl+O and `/model`, and its model list was never fetched. The start now
+  lists the sign-in's models from the copy an earlier start kept and fetches
+  the gateway's list again at the first idle point, as a Metask start does.
+  The route stays on the provider the session started on until a Metask model
+  is picked. If another process signs Metask in to a different gateway in the
+  meantime, picking a model listed for the old one is refused (`GatewayChanged`).
+- **A Metask sign-in's token is only used at its own gateway.** When another
+  process signed Metask in to a different gateway, a failed pick of another
+  OAuth provider, the turn-boundary token refresh, the pre-send renewal or
+  the refresh after a 401 could put the new sign-in's token on a route still
+  pointed at the old gateway. Each of these now checks the gateway the token
+  was issued for, and a route whose gateway the stored sign-in no longer
+  names keeps its own token until Metask is signed in again (#1230).
+- **A child process gets its whole grace period after TERM (#1029).**
+  Stopping a hook, tool, background job, teammate, MCP or LSP server sends
+  TERM, waits 50 or 200 ms and then sends KILL. A signal that reached the
+  waiting thread (SIGPIPE, SIGIO, the REPL's SIGWINCH) ended the wait early,
+  so KILL followed TERM at once and the child could not finish writing its
+  log, flushing state or removing a lock file. The wait now resumes after a
+  signal, and `util.time.sleepMs` does the same, as `platform.sync.sleepMs`
+  already did.
+- **`/login kimi` says what to do when the Global key page is blocked
+  (#1028).** platform.kimi.ai answers its sign-in page with Cloudflare's
+  "Sorry, you have been blocked" for some networks, and nothing told the user
+  how to continue. The key setup note now does: create the key from another
+  network or browser, choose the Global plan and paste it or set
+  `MOONSHOT_API_KEY`, then start with
+  `metacodes --provider kimi --channel global-openai`; a plain
+  `--provider kimi` starts on the China channel and sends the key to
+  api.moonshot.cn.
+- **Anthropic streams whose `data:` lines have no space after the colon are
+  read.** The SSE parser took the payload only after the literal `data: `, so
+  a gateway that writes `data:{...}` (as some `kimi-k3.1-pro` endpoints do)
+  had every frame skipped and the run ended as `StreamIncomplete`. The field
+  value now starts after the colon, with one leading space removed when
+  present, as the SSE specification says (#1218).
+- **A teamwork proposal prepared through AgentCore keeps the request as
+  typed.** `teamwork_session.prepare` stored a proposal whose request text
+  pointed into the call's input: into the scratch memory the call released
+  on return when the request had quotes, backslashes or line breaks, and into
+  the host's buffer otherwise. The interviewer's packet, the `interview`
+  answer and the approved run then read freed memory. The proposal now keeps
+  its own copy for as long as it lives, so a host may release its input
+  buffer as soon as `prepare` returns (#1228). The ABI is unchanged.
+- **AgentCore: a Session on the Metask sign-in renews its token during a
+  Run.** A Session whose endpoint is the gateway of the stored Metask sign-in
+  and whose credential is that sign-in's access token now does what the CLI
+  does: before each request a token within two minutes of expiry is renewed,
+  and a pre-stream `401` `token_expired` refreshes the sign-in once and
+  replays the request with the new token. Before, a long Run kept sending the
+  token it started with and failed once it expired, and the Host could not
+  replace it, since `set_route` waits for the Run to end. A key the Host
+  passed is never replaced ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+- **A compaction for a smaller model's window is no longer dropped when the
+  Run that tried it stops.** After `set_model` or `set_route` moves to a model
+  with a smaller window, the next Run compacts with the previous model. The
+  Session dropped that step, and the previous route and credential with it,
+  after every Run, so a Run whose compaction was aborted, refused by the request
+  gate or the durable owner, or ended in an API error left every later Run to
+  compact with the smaller model. The step now stays until a Run's compaction
+  with the previous model compacts, saves too little to apply or is not
+  needed. The CLI, which kept the step even after it had compacted, now drops
+  it at the same point (#1234).
+- **`transcript->delete_session` no longer deletes a saved session another
+  process is running.** It takes the session's Run lease, as a Run does, and
+  refuses with `LOGICAL_SESSION_CONFLICT` (`session_open`) while another
+  Runtime or process holds it, removing nothing. It also moves the session
+  directory aside before removing it, with the transcript lock and the lease
+  held, so a writer waiting on the lock can no longer recreate a truncated
+  session. A delete that cannot move the session aside leaves it whole and
+  listed, with no lease or lock file behind; once it is moved, the session is
+  deleted however deeply it is nested, and anything a failed removal leaves is
+  removed by the next delete in that project
+  ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md), #1232).
+- **A key stored from a Global (or international) key page starts on that
+  region's endpoint.** `metacodes login --provider kimi` with the Global page
+  stored the key, but `metacodes --provider kimi` still sent it to
+  `api.moonshot.cn` and the key was refused. When the start uses the stored
+  key and nothing names a channel, the channel of the key page's region on the
+  default channel's wire is used (`global-openai`, `api.moonshot.ai`). The
+  same holds for every provider whose key pages carry a region: `kimi-code`,
+  `minimax`, `qwen` and `zai-coding-plan`. `--channel`, a preset's channel,
+  `--offer`, `--base-url`, `--api-key`, a key on `METACODES_API_KEY_FD` and a
+  key variable still decide, so a key handed on the descriptor is never sent
+  to the stored key's region ([doc/PROVIDERS.md](doc/PROVIDERS.md), #1250).
+- **`--web` and `serve` with `--agent-teams` start the teammates their lead
+  asks for (#1244).** Their sessions opened as team leads with the team
+  tools, but nothing took the lead's spawn requests, so `Task` with a `name`
+  (or `SpawnTeammate`) answered "requested" and the work never ran. The web
+  and daemon drivers now run the step the REPL runs after each lead Run: they
+  open each requested teammate as a Session beside the lead (in its own git
+  worktree under `--teammate-mode process`). A teammate's answer becomes the
+  lead's next turn, and so does a teammate that could not be started.
+  Destroying a session or stopping the server stops its teammates. The
+  teammate launcher (`teammates.zig`) and the transcript reader it uses
+  moved out of `apps/cli/src/repl/` into `apps/cli/src/`, so the web and
+  daemon hosts do not import the REPL.
+- **`zig build agentcore:gate` passes on a machine that has
+  `~/.codex/config.toml`.** The gate's test processes inherited the
+  developer's `HOME`, so a Codex config that trusts a parent of the checkout
+  made the MCP management contract test see its untrusted-project fixture as
+  trusted. Every process the gate runs, its tests, tools, staging scripts
+  (QuickJS included), nested builds and Cargo, now runs in a fresh `HOME` of
+  its own with the XDG directories inside it and `CODEX_HOME` and
+  `METACODES_HOME` unset, Cargo keeps the developer's toolchain even when
+  `HOME`, `CARGO_HOME` and `RUSTUP_HOME` are unset, and a run step in the gate
+  without its own `HOME` fails the gate
+  ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md), #1229).
+- **A configured MCP server that announces new tools and never lists them no
+  longer holds up every Run.** After `notifications/tools/list_changed`,
+  AgentCore listed the server's tools again with no deadline, so a server
+  that never answered kept the new generation pending: every later
+  `connect_configured` was refused as busy and every Run that used
+  configured servers waited until it was aborted. The list now has the
+  server's startup timeout (`startup_timeout_ms`, 30 seconds by default),
+  set under the client's request lock as tool calls set theirs. When it runs
+  out, the server keeps its connection and the tools it had, the generation
+  settles, and the next Run is told `'<name>' announced changed tools but
+  did not list them (McpRequestTimeout); its previous tools stay.` The
+  `notifications/cancelled` that stdio and HTTP+SSE servers are then sent
+  for any timed-out or interrupted request has one second of its own, so a
+  server that accepts that POST and never answers it, or a stdio server
+  whose input pipe is full, cannot hold the request past its deadline. A
+  stdio message that a deadline cuts short leaves a partial line in the
+  server's input, so the client is retired instead of writing its next
+  message after it; a re-list whose connection was retired this way does
+  not keep the server's tools, and the next Run is told `'<name>' announced
+  changed tools but did not list them (<error>), and its connection could
+  not be kept; its tools are gone.` On Linux and macOS a stdio write with a
+  deadline no longer blocks past it when the message is larger than the
+  free space in the pipe (#1233).
+- **On Windows, the TinyKG service a TUI session starts keeps running after
+  the TUI exits.** The hand-over runs `metacodes-tui` in a Job Object that
+  kills everything in it when `metacodes` goes away, and services such as
+  `kgd` were started inside that job, so closing one window stopped the
+  service every other window was using. The hand-over job now allows
+  breakaway and long-lived services are started outside the caller's job;
+  where an outer job forbids breakaway the service starts inside it as
+  before. The TUI and the ordinary processes it starts still end with the
+  hand-over (#1241).
+- **An argument the Rust terminal interface does not take no longer ends an
+  interactive session (#1237).** Since 0.17.0 an interactive `metacodes`
+  hands the terminal to `metacodes-tui`, which refused documented flags such
+  as `--harnessmm`, `--rsi`, `--lsp`, `--plugin-dir` or `--verifier` with
+  `error: unknown flag` and exit 2. It now prints one note and hands the
+  session back to the `metacodes` beside it with the same arguments and
+  `METACODES_TUI=zig`, which keeps the built-in interface, so it never hands
+  over again; on Windows it waits for it and exits with its exit code. A bad
+  value for a flag it takes is still refused. `metacodes --help` and
+  doc/API.md now list `--zig-tui` and `METACODES_TUI=zig`.
+- **The hand-over to `metacodes-tui` keeps `--resume` prefixes, keys on
+  `METACODES_API_KEY_FD` and the Windows code page (#1242).** `metacodes-tui
+  --resume <prefix>` now resolves the prefix to the stored session the way
+  `metacodes --resume` does, instead of failing the start with exit 2. A key
+  passed on `METACODES_API_KEY_FD` keeps the built-in interface, which reads
+  it, where the descriptor was closed by the hand-over and the key ignored.
+  On Windows `metacodes` gives the console its code page back before it
+  hands over, so the code page the user had (936, say) is the one left after
+  the session instead of UTF-8.
+- **A configured MCP server that changes its tools at every Run no longer
+  grows AgentCore's memory with each change.** Every re-list after
+  `notifications/tools/list_changed` kept the previous connection, with its
+  whole tool registry, alive for as long as the newest one, so a long-lived
+  Host held one registry per change. A re-listed connection now shares only
+  the server's client with the one it replaces, and each registry is freed
+  with the last generation that uses it. The old tools still answer until
+  the new list is published (#1236).
+
+## 0.17.0 — 2026-12-07
+
+### Added
+
+- **The Node SDK builds and runs on Windows x64.** The addon's library
+  loading, locks and Run threads go through `sdk/node/src/platform.h`
+  (`LoadLibraryExW`, SRW locks and `_beginthreadex` on Windows, `dlopen` and
+  pthreads elsewhere), and on Windows `sdk/node/scripts/build.js` binds the
+  Node-API functions from the host process at load time instead of linking
+  `node.lib`. `SDK bindings (Windows)` builds the addon and runs the Node
+  end-to-end suite ([sdk/node/README.md](sdk/node/README.md#status)).
+- **A new terminal interface, written in Rust.** `apps/cli/tui-rs` is a
+  full-screen TUI on ratatui that drives the kernel through the AgentCore C
+  ABI, without changing the kernel. An interactive `metacodes` hands the
+  terminal to `metacodes-tui` when that executable sits beside it, passing
+  its arguments and the command name on; `-p`, `--web`, `serve` and the
+  subcommands stay where they were. `metacodes --zig-tui` or
+  `METACODES_TUI=zig` keeps the previous interface, and without
+  `metacodes-tui` beside it `metacodes` keeps it as well. The update notice
+  is still offered before the hand-over. Release units built by the release
+  workflow carry `bin/metacodes-tui` and its third-party notices on every
+  platform (Linux linked for glibc 2.31, macOS 13, Windows cross-built), so an
+  installed or updated `metacodes` starts the new interface. A new workflow,
+  `.github/workflows/tui-rs.yml`, checks the crate on Linux and macOS (fmt,
+  clippy and its tests with and without the kernel); `ci.yml` is unchanged.
+
+- **Bench names what went wrong in each trial and prints compact trace
+  cards.** Every trial gets symptoms such as 首轮生成过长 (the first reply
+  generated for minutes), 最后无动作结束, 改完未验证, 缺依赖 and 没有留下轨迹,
+  and the exception types of its failing tests; the job page filters by them
+  and the task trace page shows them on each attempt. `metacodes-bench trace`
+  prints each job's symptom counts, or one short Markdown card per attempt of
+  a task across jobs (tests, long generations, one line per tool call, the
+  final reply) for a person or a model to read; with `--explain` this
+  machine's metacodes reads the cards against a fixed rubric and answers why
+  each attempt ended as it did
+  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#analyzing-traces)).
+- **Bench sets Pi's output limit per profile.** A Pi profile's Agent 设置
+  has 单次回复最多输出 token (`max_tokens`), written as the model's
+  `maxTokens` in the `models.json` Pi reads. Without it, Pi stops every reply
+  from a custom endpoint at 16384 tokens, which GLM-5.3-Flash spent on
+  reasoning before its first tool call in all 4 trials of
+  `torch-tensor-parallelism`
+  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#other-harnesses)).
 - **AgentCore: a teammate in its own worktree has the lead's skills.** A
   Session opened in a git worktree of the lead's repository can bind the
   lead's Skill catalog. The lead's configured MCP
@@ -118,6 +498,16 @@ status, compatibility boundaries, and entry points are defined by
   `MCP tools changed during this session.` reminder's `MCP servers:` lines
   that a session with `ToolSearch` already got; before, such a session was
   told nothing. Bytes already sent are unchanged.
+
+### Fixed
+
+- **Bench keeps the trajectory of a metacodes trial killed on timeout.** The
+  session transcript is copied to the log mount every 5 seconds while
+  metacodes runs, so a trial Harbor stops at its time limit shows the steps,
+  tool calls and reasoning up to then, and its turns, tool calls and tokens
+  come from the events already streamed. Before, such a trial showed a single
+  marker step with one turn and no tool calls
+  ([bench/harbor/README.md](bench/harbor/README.md)).
 
 ## 0.16.0 — 2026-12-05
 

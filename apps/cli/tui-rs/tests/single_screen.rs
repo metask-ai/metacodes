@@ -1,0 +1,803 @@
+mod common;
+
+use std::time::Duration;
+
+use common::*;
+
+fn start(script: &str, cols: u16, rows: u16) -> Session {
+    let (spec, dir) = Spawn::demo(script, cols, rows);
+    let mut s = Session::start(spec, dir);
+    s.wait_step(0);
+    s
+}
+
+fn transcript_rows(s: &Session) -> Vec<String> {
+    s.transcript_rows()
+}
+
+#[test]
+fn check1_reading_position_survives_streaming_and_resize() {
+    let mut s = start(&stream_script(120), 100, 30);
+    s.advance(70, 70);
+    assert!(s.status().contains("follow"), "{}", s.dump());
+    s.send(PGUP);
+    s.wait_for("scrolled", |s| s.status().contains("scrolled"));
+    s.advance(5, 75);
+    let before = transcript_rows(&s);
+    let top = before[0].clone();
+    assert!(
+        top.trim_start().starts_with('L'),
+        "top row should be a marked line: {top:?}"
+    );
+    let marker: String = top.chars().take(6).collect();
+    assert!(
+        before.iter().any(|l| l.contains("new content below")),
+        "hint row missing\n{}",
+        s.dump()
+    );
+
+    s.resize(60, 30);
+    assert!(
+        transcript_rows(&s)[0].starts_with(&marker),
+        "at 60 cols the anchored line {marker} should stay on top\n{}",
+        s.dump()
+    );
+    s.advance(3, 78);
+    assert!(transcript_rows(&s)[0].starts_with(&marker), "{}", s.dump());
+
+    s.resize(100, 30);
+    let after = transcript_rows(&s);
+    assert_eq!(after, before, "\n{}", s.dump());
+
+    s.send(CTRL_END);
+    s.wait_for("follow again", |s| s.status().contains("follow"));
+    let rows = transcript_rows(&s);
+    assert!(
+        rows.iter().any(|l| l.trim_start().starts_with("L076")),
+        "bottom should show the newest line\n{}",
+        s.dump()
+    );
+}
+
+fn assert_box_at_bottom(s: &Session, draft_rows: usize) {
+    let lines = s.lines();
+    let h = lines.len();
+    assert!(
+        !lines[h - 1].starts_with('─') && lines[h - 1].chars().count() < s.cols as usize,
+        "footer row\n{}",
+        s.dump()
+    );
+    assert!(
+        lines[h - 2].chars().all(|c| c == '─') && !lines[h - 2].is_empty(),
+        "\n{}",
+        s.dump()
+    );
+    let prompt_row = h - 2 - draft_rows;
+    assert!(
+        lines[prompt_row].starts_with("❯"),
+        "prompt row {prompt_row}\n{}",
+        s.dump()
+    );
+    assert!(
+        lines[prompt_row - 1].chars().all(|c| c == '─') && !lines[prompt_row - 1].is_empty(),
+        "\n{}",
+        s.dump()
+    );
+}
+
+fn assert_box_after_transcript(s: &Session, draft_rows: usize) {
+    let lines = s.lines();
+    let body = s.body_rows();
+    let (top, bottom) = s.input_rows();
+    assert_eq!(bottom - top, draft_rows, "\n{}", s.dump());
+    assert!(lines[top].starts_with("❯"), "\n{}", s.dump());
+    assert!(lines[top - 1].starts_with("──"), "\n{}", s.dump());
+    assert!(
+        lines[body..top - 1].iter().all(|l| !l.is_empty()),
+        "blank rows between the transcript and the box\n{}",
+        s.dump()
+    );
+    assert!(bottom + 2 < lines.len(), "\n{}", s.dump());
+    assert!(
+        lines[bottom + 2..].iter().all(|l| l.is_empty()),
+        "\n{}",
+        s.dump()
+    );
+}
+
+#[test]
+fn check2_input_box_follows_a_short_transcript_and_sticks_to_bottom_once_full() {
+    let mut s = start(&stream_script(60), 80, 24);
+    assert_box_after_transcript(&s, 1);
+    s.advance(3, 3);
+    assert_box_after_transcript(&s, 1);
+    s.advance(40, 43);
+    assert_box_at_bottom(&s, 1);
+    s.send(b"\x1b[200~one\ntwo\nthree\x1b[201~");
+    s.wait_for("three-line draft", |s| s.draft_lines().len() == 3);
+    assert_box_at_bottom(&s, 3);
+    s.send(PGUP);
+    s.wait_for("scrolled", |s| s.status().contains("scrolled"));
+    assert_box_at_bottom(&s, 3);
+    s.resize(60, 20);
+    assert_box_at_bottom(&s, 3);
+    s.resize(100, 30);
+    assert_box_at_bottom(&s, 3);
+    s.send(CTRL_END);
+    s.wait_for("follow again", |s| s.status().contains("follow"));
+    s.resize(200, 120);
+    assert_box_after_transcript(&s, 3);
+    s.resize(100, 30);
+    assert_box_at_bottom(&s, 3);
+    s.advance(5, 48);
+    assert_box_at_bottom(&s, 3);
+}
+
+fn cursor_char(s: &Session) -> String {
+    let (row, col) = s.screen().cursor_position();
+    s.screen()
+        .cell(row, col)
+        .map(|c| c.contents().to_string())
+        .unwrap_or_default()
+}
+
+#[test]
+fn check3_draft_and_cursor_survive_resize() {
+    let mut s = start("user hi\n", 100, 30);
+    let draft = "第一段：这是一段很长的草稿，用来测试改宽度以后草稿和光标的位置 the quick brown fox jumps over the lazy dog 再来一些中文字符填满这一行然后折行★继续写到行尾为止";
+    s.send(format!("\x1b[200~{draft}\x1b[201~").as_bytes());
+    s.wait_for("draft", |s| s.draft_lines().concat().contains("行尾为止"));
+    let tail_chars = "继续写到行尾为止".chars().count() + 1;
+    let mut lefts = Vec::new();
+    for _ in 0..tail_chars {
+        lefts.extend_from_slice(LEFT);
+    }
+    s.send(&lefts);
+    s.wait_for("cursor on ★", |s| cursor_char(s) == "★");
+    let squash = |v: Vec<String>| {
+        v.concat()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>()
+    };
+    let expected: String = draft.chars().filter(|c| !c.is_whitespace()).collect();
+    assert_eq!(squash(s.draft_lines()), expected);
+    for (cols, rows) in [(60, 20), (41, 18), (100, 30)] {
+        s.resize(cols, rows);
+        assert_eq!(cursor_char(&s), "★", "at {cols}x{rows}\n{}", s.dump());
+        assert_eq!(
+            squash(s.draft_lines()),
+            expected,
+            "at {cols}x{rows}\n{}",
+            s.dump()
+        );
+    }
+}
+
+#[test]
+fn check9_ctrl_l_repairs_stray_stderr() {
+    let mut s = start(&format!("{}end\n", stream_script(20)), 80, 24);
+    s.advance(23, 23);
+    s.send(b"\x1b[200~draft text\x1b[201~");
+    s.wait_for("draft", |s| s.draft_lines().concat().contains("draft text"));
+    s.settle(Duration::from_millis(60));
+    let before = s.lines();
+    let cursor_before = s.screen().cursor_position();
+    s.send(F9);
+    s.wait_for("stray stderr text", |s| {
+        s.lines()
+            .iter()
+            .any(|l| l.contains("a stray line written by another thread"))
+    });
+    s.send(CTRL_L);
+    s.wait_for("clean screen", |s| {
+        !s.lines().iter().any(|l| l.contains("stray line"))
+    });
+    s.settle(Duration::from_millis(60));
+    assert_eq!(s.lines(), before, "\n{}", s.dump());
+    assert_eq!(s.screen().cursor_position(), cursor_before);
+}
+
+const RICH: &str = r"user 给我讲讲这个仓库的终端界面是怎么画的
+assistant 终端界面分成三块：
+stream 上面是对话区，下面是多行输入框，最下面一行是状态行。
+assistant Mixed 中英混排 line: the renderer wraps 中文 by display width, keeps URLs like https://example.com/a/very/long/path/that/should/not/break intact, and treats 全角标点，句号。as wide glyphs.
+code fn main() {\n    println!(\x22你好, world\x22);\n}
+table ┌────────┬──────────┐\n│ 名字   │ 状态     │\n├────────┼──────────┤\n│ build  │ 通过 ✅  │\n└────────┴──────────┘
+assistant 表情行：👨‍👩‍👧‍👦 家庭 · 🏳️‍🌈 彩虹旗 · 🇨🇳 🇺🇸 🇯🇵 国旗 · 👍🏽 肤色 · 🧑‍💻 程序员
+assistant 宽字收尾测试：一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十
+stream 😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀
+user 第二轮
+assistant 再来一段：🇨🇳🇨🇳🇨🇳 👨‍👩‍👧‍👦👨‍👩‍👧‍👦 中文中文中文
+end
+";
+
+fn full_redraw(s: &mut Session) -> Vec<String> {
+    let clears = s.count(b"\x1b[2J");
+    s.send(CTRL_L);
+    s.wait_for("full redraw", |s| s.count(b"\x1b[2J") > clears);
+    s.settle(Duration::from_millis(60));
+    s.lines()
+}
+
+fn expected_rows(
+    script: &str,
+    cols: u16,
+    rows: u16,
+    steps: usize,
+    cwd: &std::path::Path,
+) -> Vec<String> {
+    use ratatui::{Terminal, backend::TestBackend};
+    let state = drive(script, cols, rows, steps, cwd);
+    let mut term = Terminal::new(TestBackend::new(cols, rows)).unwrap();
+    term.draw(|f| metacodes_tui::view::render(&state, f))
+        .unwrap();
+    let buf = term.backend().buffer().clone();
+    (0..rows)
+        .map(|y| {
+            let mut line = String::new();
+            let mut skip = 0;
+            for x in 0..cols {
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                let sym = buf[(x, y)].symbol();
+                line.push_str(sym);
+                skip = unicode_width::UnicodeWidthStr::width(sym).saturating_sub(1);
+            }
+            line.trim_end().to_string()
+        })
+        .collect()
+}
+
+fn diff_rows(a: &[String], b: &[String]) -> Vec<(usize, String, String)> {
+    a.iter()
+        .zip(b.iter())
+        .enumerate()
+        .filter(|(_, (x, y))| x != y)
+        .map(|(i, (x, y))| (i, x.clone(), y.clone()))
+        .collect()
+}
+
+#[test]
+fn check4_cjk_and_emoji_leave_no_ghosts() {
+    let steps = RICH.lines().count();
+    let mut s = start(RICH, 70, 22);
+    for i in 1..=steps {
+        s.advance(1, i);
+    }
+    s.send(PGUP);
+    s.wait_for("scrolled", |s| s.status().contains("scrolled"));
+    s.send(PGDN);
+    s.wait_for("follow", |s| s.status().contains("follow"));
+    let incremental = s.lines();
+    let redrawn = full_redraw(&mut s);
+    let ghosts = diff_rows(&incremental, &redrawn);
+    let expected = expected_rows(RICH, 70, 22, steps, s.dir.path());
+    let model_diff = diff_rows(&redrawn, &expected);
+    s.save_raw("check4-emoji.bytes");
+    let report = format!(
+        "incremental-vs-redraw diffs: {ghosts:#?}\nvt100-vs-ratatui-buffer diffs: {model_diff:#?}\n{}",
+        s.dump()
+    );
+    println!("{report}");
+    let cjk_only = |rows: &[(usize, String, String)]| {
+        rows.iter()
+            .filter(|(_, a, b)| {
+                let emoji = |t: &str| t.chars().any(|c| (c as u32) >= 0x1F000 || c == '\u{200d}');
+                !emoji(a) && !emoji(b)
+            })
+            .count()
+    };
+    assert!(ghosts.is_empty(), "{report}");
+    assert_eq!(cjk_only(&model_diff), 0, "{report}");
+    assert_eq!(moves_after_joined_emoji(&s.raw), Vec::<String>::new());
+    if let Some(dir) = Session::evidence_dir() {
+        let _ = std::fs::write(dir.join("check4-report.txt"), &report);
+    }
+}
+
+fn shift_enter_outcome(s: &mut Session, bytes: &[u8]) -> &'static str {
+    s.send(b"a");
+    s.wait_for("draft a", |s| {
+        s.draft_lines().first().is_some_and(|l| l == "a")
+    });
+    s.settle(Duration::from_millis(40));
+    s.send(bytes);
+    s.settle(Duration::from_millis(80));
+    s.send(b"b");
+    s.settle(Duration::from_millis(120));
+    let draft = s.draft_lines();
+    let echoed = s.lines().iter().any(|l| l == "❯ a");
+    let outcome = if draft == ["a", "b"] {
+        "newline"
+    } else if echoed {
+        "submitted"
+    } else if draft == ["ab"] {
+        "dropped"
+    } else {
+        "other"
+    };
+    s.send(CTRL_C);
+    s.wait_for("draft cleared", |s| s.draft_lines() == [""]);
+    s.settle(Duration::from_millis(40));
+    outcome
+}
+
+#[test]
+fn check5_shift_enter_bytes_written_straight_to_the_pty() {
+    let mut s = start("user hi\n", 80, 24);
+    let kitty = shift_enter_outcome(&mut s, b"\x1b[13;2u");
+    let xterm = shift_enter_outcome(&mut s, b"\x1b[27;2;13~");
+    let esc_cr = shift_enter_outcome(&mut s, b"\x1b\r");
+    println!("CSI 13;2u -> {kitty}; CSI 27;2;13~ -> {xterm}; ESC CR -> {esc_cr}");
+    assert_eq!(kitty, "newline");
+    assert_eq!(esc_cr, "newline");
+    assert_eq!(
+        xterm, "dropped",
+        "crossterm 0.29 drops xterm modifyOtherKeys; if this now passes the gap is gone"
+    );
+}
+
+struct Tmux {
+    socket: String,
+    tmpdir: std::path::PathBuf,
+}
+
+impl Drop for Tmux {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("tmux")
+            .env_remove("TMUX")
+            .env("TMUX_TMPDIR", &self.tmpdir)
+            .args(["-L", &self.socket, "kill-server"])
+            .output();
+    }
+}
+
+fn tmux_outcomes(
+    conf: &str,
+    label: &str,
+    pane_prefix: &str,
+) -> Option<Vec<(&'static str, &'static str)>> {
+    let tmux = which("tmux")?;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("demo.script");
+    std::fs::write(&script, "user hi\n").unwrap();
+    let conf_path = dir.path().join("tmux.conf");
+    std::fs::write(&conf_path, conf).unwrap();
+    let socket = format!("mtui-{}-{label}", std::process::id());
+    let tmpdir = dir.path().to_path_buf();
+    let spec = Spawn {
+        program: tmux.to_str().unwrap(),
+        args: vec![
+            "-L".into(),
+            socket.clone(),
+            "-f".into(),
+            conf_path.to_string_lossy().into_owned(),
+            "new-session".into(),
+            format!("{pane_prefix}exec {BIN} --fake-script {}", script.display()),
+        ],
+        cols: 80,
+        rows: 24,
+        answers: Answers::default(),
+        env: vec![(
+            "TMUX_TMPDIR".into(),
+            dir.path().to_string_lossy().into_owned(),
+        )],
+    };
+    let mut s = Session::start(spec, dir);
+    let guard = Tmux { socket, tmpdir };
+    s.wait_for("app inside tmux", |s| {
+        s.lines().iter().any(|l| l.contains(PLACEHOLDER))
+    });
+    s.settle(Duration::from_millis(200));
+    let mut results = Vec::new();
+    for (name, bytes) in [
+        ("CSI 13;2u", &b"\x1b[13;2u"[..]),
+        ("CSI 27;2;13~", &b"\x1b[27;2;13~"[..]),
+        ("ESC CR", &b"\x1b\r"[..]),
+    ] {
+        let outcome = tmux_shift_enter(&mut s, bytes);
+        results.push((name, outcome));
+    }
+    drop(guard);
+    drop(s);
+    Some(results)
+}
+
+fn tmux_draft(s: &Session) -> Vec<String> {
+    let lines = s.lines();
+    let is_rule = |l: &String| !l.is_empty() && l.chars().all(|c| c == '─');
+    let Some(bottom) = lines.iter().rposition(is_rule) else {
+        return Vec::new();
+    };
+    let mut top = bottom.saturating_sub(1);
+    while top > 0 && !is_rule(&lines[top]) {
+        top -= 1;
+    }
+    lines[top + 1..bottom]
+        .iter()
+        .map(|l| l.chars().skip(2).collect::<String>())
+        .map(|l| if l == PLACEHOLDER { String::new() } else { l })
+        .collect()
+}
+
+fn tmux_shift_enter(s: &mut Session, bytes: &[u8]) -> &'static str {
+    s.send(b"a");
+    s.wait_for("draft a", |s| {
+        tmux_draft(s).first().is_some_and(|l| l == "a")
+    });
+    s.settle(Duration::from_millis(60));
+    s.send(bytes);
+    s.settle(Duration::from_millis(150));
+    s.send(b"b");
+    s.settle(Duration::from_millis(200));
+    let draft = tmux_draft(s);
+    let echoed = s.lines().iter().any(|l| l == "❯ a");
+    let outcome = if draft == ["a", "b"] {
+        "newline"
+    } else if echoed {
+        "submitted"
+    } else if draft == ["ab"] {
+        "dropped"
+    } else {
+        "other"
+    };
+    s.send(CTRL_C);
+    s.settle(Duration::from_millis(100));
+    if outcome == "submitted" {
+        s.send(b"\x1b[200~x\x1b[201~");
+        s.settle(Duration::from_millis(60));
+        s.send(CTRL_C);
+        s.settle(Duration::from_millis(100));
+    }
+    outcome
+}
+
+fn tmux_case(i: usize, name: &str, conf: &str, prefix: &str) {
+    let Some(outcomes) = tmux_outcomes(conf, &format!("c{i}"), prefix) else {
+        println!("tmux not found; skipped");
+        return;
+    };
+    let line = format!("tmux {name}: {outcomes:?}\n");
+    println!("{line}");
+    if let Some(dir) = Session::evidence_dir() {
+        let _ = std::fs::write(dir.join(format!("check5-tmux-{i}.txt")), &line);
+    }
+    assert!(outcomes.contains(&("ESC CR", "newline")), "{line}");
+}
+
+const REQUEST_MOK: &str = "printf '\\033[>4;1m'; ";
+const EK_ON_CSIU: &str = "set -g extended-keys on\nset -g extended-keys-format csi-u\n";
+
+#[test]
+fn check5_tmux_default() {
+    tmux_case(0, "default", "", "");
+}
+
+#[test]
+fn check5_tmux_extended_keys_on_csi_u() {
+    tmux_case(1, "on + csi-u", EK_ON_CSIU, "");
+}
+
+#[test]
+fn check5_tmux_extended_keys_always_csi_u() {
+    tmux_case(
+        2,
+        "always + csi-u",
+        "set -g extended-keys always\nset -g extended-keys-format csi-u\n",
+        "",
+    );
+}
+
+#[test]
+fn check5_tmux_csi_u_with_modify_other_keys_request() {
+    tmux_case(
+        3,
+        "on + csi-u, pane asks modifyOtherKeys",
+        EK_ON_CSIU,
+        REQUEST_MOK,
+    );
+}
+
+#[test]
+fn check5_tmux_xterm_format_with_modify_other_keys_request() {
+    tmux_case(
+        4,
+        "on + xterm, pane asks modifyOtherKeys",
+        "set -g extended-keys on\n",
+        REQUEST_MOK,
+    );
+}
+
+#[test]
+fn check7_multiline_paste_arrives_in_one_piece() {
+    let mut s = start("user hi\n", 80, 24);
+    s.send(b"\x1b[200~line one\nline two\nline three\x1b[201~");
+    s.wait_for("bracketed paste", |s| s.draft_lines().len() == 3);
+    assert_eq!(s.draft_lines(), ["line one", "line two", "line three"]);
+    assert!(
+        !transcript_rows(&s).iter().any(|l| l == "❯ line one"),
+        "{}",
+        s.dump()
+    );
+    s.send(CTRL_C);
+    s.wait_for("cleared", |s| s.draft_lines() == [""]);
+    s.settle(Duration::from_millis(50));
+
+    s.send(b"burst alpha\rburst beta\rburst gamma");
+    s.wait_for("unbracketed burst", |s| s.draft_lines().len() == 3);
+    s.settle(Duration::from_millis(100));
+    assert_eq!(
+        s.draft_lines(),
+        ["burst alpha", "burst beta", "burst gamma"]
+    );
+    assert!(
+        !transcript_rows(&s).iter().any(|l| l.starts_with("❯ burst")),
+        "{}",
+        s.dump()
+    );
+
+    s.send(ENTER);
+    s.wait_for("submitted as one message", |s| {
+        transcript_rows(s).iter().any(|l| l == "❯ burst alpha")
+    });
+    let lines = transcript_rows(&s);
+    let at = lines.iter().position(|l| l == "❯ burst alpha").unwrap();
+    assert_eq!(lines[at + 1], "  burst beta");
+    assert_eq!(lines[at + 2], "  burst gamma");
+    assert_eq!(s.draft_lines(), [""]);
+}
+
+fn strip_escapes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'[' => {
+                    i += 2;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                b']' | b'P' | b'_' => {
+                    i += 2;
+                    while i < bytes.len()
+                        && bytes[i] != 0x07
+                        && !(bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\'))
+                    {
+                        i += 1;
+                    }
+                    i += if i < bytes.len() && bytes[i] == 0x07 {
+                        1
+                    } else {
+                        2
+                    };
+                }
+                _ => i += 2,
+            }
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn python_replay(
+    raw: &[u8],
+    rows: u16,
+    cols: u16,
+    dir: &std::path::Path,
+) -> Option<(Vec<String>, String)> {
+    let python = which("python3")?;
+    let tty_dir = repo_root().join("tests").join("tty");
+    if !tty_dir.join("screen.py").is_file() {
+        return None;
+    }
+    let bytes_path = dir.join("frames.bytes");
+    std::fs::write(&bytes_path, raw).unwrap();
+    let code = format!(
+        "import sys, json\nsys.path.insert(0, {tty:?})\nfrom screen import Screen\ns = Screen({rows}, {cols})\ns.feed(open({path:?}, 'rb').read())\nprint(json.dumps(s.lines()))\ntry:\n    s.resize({rows}, {cols2})\n    print('resize ok')\nexcept NotImplementedError as e:\n    print('NotImplementedError: ' + str(e))\n",
+        tty = tty_dir.to_string_lossy(),
+        path = bytes_path.to_string_lossy(),
+        cols2 = cols - 10,
+    );
+    let out = std::process::Command::new(python)
+        .arg("-I")
+        .arg("-c")
+        .arg(code)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut it = text.lines();
+    let first = it.next()?;
+    let lines = parse_json_strings(first);
+    Some((lines, it.collect::<Vec<_>>().join("\n")))
+}
+
+fn parse_json_strings(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '"' {
+            continue;
+        }
+        let mut cur = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => match chars.next() {
+                    Some('u') => {
+                        let hex: String = (0..4).filter_map(|_| chars.next()).collect();
+                        let mut code = u32::from_str_radix(&hex, 16).unwrap_or(0xfffd);
+                        if (0xd800..0xdc00).contains(&code) {
+                            chars.next();
+                            chars.next();
+                            let lo: String = (0..4).filter_map(|_| chars.next()).collect();
+                            let lo = u32::from_str_radix(&lo, 16).unwrap_or(0xdc00);
+                            code = 0x10000 + ((code - 0xd800) << 10) + (lo - 0xdc00);
+                        }
+                        cur.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                    }
+                    Some('n') => cur.push('\n'),
+                    Some(other) => cur.push(other),
+                    None => {}
+                },
+                other => cur.push(other),
+            }
+        }
+        out.push(cur.trim_end().to_string());
+    }
+    out
+}
+
+const NO_EMOJI: &str = r"user 同步输出测试
+assistant 终端界面分成三块：
+stream 上面是对话区，下面是多行输入框，最下面一行是状态行。
+code fn main() {\n    println!(\x22你好, world\x22);\n}
+table ┌────────┬──────────┐\n│ 名字   │ 状态     │\n└────────┴──────────┘
+assistant Mixed 中英混排 line that is long enough to wrap 宽字符 at the right edge of an eighty column screen 再多写一点
+";
+
+#[test]
+fn check8_every_frame_is_synchronized_and_hides_cursor_first() {
+    let steps = NO_EMOJI.lines().count();
+    let mut s = start(NO_EMOJI, 80, 24);
+    s.advance(steps, steps);
+    s.send(b"\x1b[200~typed text \xe4\xb8\xad\xe6\x96\x87\x1b[201~");
+    s.wait_for("draft", |s| s.draft_lines().concat().contains("typed text"));
+    s.send(PGUP);
+    s.wait_for("scrolled", |s| s.status().contains("scrolled"));
+    s.send(CTRL_END);
+    s.wait_for("follow", |s| s.status().contains("follow"));
+    let clears = s.count(b"\x1b[2J");
+    s.send(CTRL_L);
+    s.wait_for("redraw", |s| s.count(b"\x1b[2J") > clears);
+    s.settle(Duration::from_millis(80));
+    let raw = s.raw.clone();
+    s.save_raw("check8-frames.bytes");
+
+    let begin: &[u8] = b"\x1b[?2026h";
+    let end: &[u8] = b"\x1b[?2026l";
+    let enter_alt = find(&raw, b"\x1b[?1049h").expect("alt screen entered");
+    let mut outside = raw[..enter_alt].to_vec();
+    let mut frames = 0;
+    let mut pos = enter_alt;
+    while let Some(off) = find(&raw[pos..], begin) {
+        let start = pos + off;
+        outside.extend_from_slice(&raw[pos..start]);
+        let after = &raw[start + begin.len()..];
+        assert!(
+            after.starts_with(b"\x1b[?25l"),
+            "frame {frames} does not hide the cursor first"
+        );
+        let close = find(after, end).expect("frame closed");
+        assert!(find(&after[..close], begin).is_none(), "nested frame");
+        frames += 1;
+        pos = start + begin.len() + close + end.len();
+    }
+    outside.extend_from_slice(&raw[pos..]);
+    let printable = strip_escapes(&outside);
+    assert!(
+        printable.is_empty(),
+        "bytes drawn outside synchronized frames: {:?}",
+        String::from_utf8_lossy(&printable)
+    );
+    assert!(frames >= 5, "only {frames} frames");
+
+    let vt = s.lines();
+    let dir = tempfile::tempdir().unwrap();
+    let Some((py, resize_note)) = python_replay(&raw, 24, 80, dir.path()) else {
+        println!("python3 or tests/tty/screen.py not available; replay skipped");
+        return;
+    };
+    println!("frames: {frames}; screen.py resize: {resize_note}");
+    assert_eq!(py, vt, "screen.py replay differs from vt100\n{}", s.dump());
+    assert!(
+        resize_note.starts_with("NotImplementedError"),
+        "{resize_note}"
+    );
+}
+
+#[test]
+fn exit_restores_terminal_and_prints_transcript() {
+    let (spec, dir) = Spawn::demo(
+        "user 退出前的最后一句\nassistant 再见 goodbye\nend\n",
+        80,
+        24,
+    );
+    let mut s = Session::start(spec, dir);
+    s.wait_step(0);
+    s.advance(3, 3);
+    assert!(s.screen().alternate_screen());
+    if let Some(lflag) = s.termios_lflag() {
+        assert_eq!(
+            lflag & libc::ICANON as libc::tcflag_t,
+            0,
+            "pty should be raw while running"
+        );
+    }
+    s.send(CTRL_C);
+    s.wait_for("exit hint", |s| {
+        s.footer().contains("Press Ctrl-C again to exit")
+    });
+    s.send(CTRL_C);
+    let code = s.wait_exit();
+    assert_eq!(code, 0);
+    assert!(
+        !s.screen().alternate_screen(),
+        "still on the alternate screen"
+    );
+    assert!(!s.screen().hide_cursor(), "cursor left hidden");
+    assert!(!s.screen().bracketed_paste(), "bracketed paste left on");
+    assert!(s.count(b"\x1b[<1u") >= 1, "kitty flags not popped");
+    let text = s.screen().contents();
+    assert!(text.contains("❯ 退出前的最后一句"), "{text}");
+    assert!(text.contains("再见 goodbye"), "{text}");
+    if let Some(lflag) = s.termios_lflag() {
+        let mask = (libc::ICANON | libc::ECHO) as libc::tcflag_t;
+        assert_eq!(lflag & mask, mask, "raw mode not undone");
+    }
+}
+
+#[test]
+fn panic_restores_terminal() {
+    let (spec, dir) = Spawn::demo("user 崩溃之前\npanic\n", 80, 24);
+    let mut s = Session::start(spec, dir);
+    s.wait_step(0);
+    s.advance(1, 1);
+    s.send(F12);
+    let code = s.wait_exit();
+    assert_ne!(code, 0);
+    assert!(
+        !s.screen().alternate_screen(),
+        "still on the alternate screen"
+    );
+    assert!(!s.screen().hide_cursor(), "cursor left hidden");
+    assert!(!s.screen().bracketed_paste(), "bracketed paste left on");
+    let text = s.screen().contents();
+    assert!(text.contains("demo script requested a panic"), "{text}");
+    let restore = find(&s.raw, b"\x1b[?1049l").expect("left alt screen");
+    let message = find(&s.raw, b"demo script requested a panic").expect("panic message");
+    assert!(
+        restore < message,
+        "panic message printed before the terminal was restored"
+    );
+    let echoed = s.raw[restore..]
+        .windows("崩溃之前".len())
+        .position(|w| w == "崩溃之前".as_bytes())
+        .map(|at| at + restore)
+        .expect("the conversation is written to the main screen");
+    assert!(
+        echoed < message,
+        "the conversation comes before the panic message"
+    );
+    if let Some(lflag) = s.termios_lflag() {
+        let mask = (libc::ICANON | libc::ECHO) as libc::tcflag_t;
+        assert_eq!(lflag & mask, mask, "raw mode not undone after panic");
+    }
+}

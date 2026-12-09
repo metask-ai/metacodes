@@ -104,6 +104,13 @@ pub const Transport = union(enum) {
         };
     }
 
+    pub fn frameTorn(self: *const Transport) bool {
+        return switch (self.*) {
+            .stdio => |stdio| stdio.torn,
+            .http, .sse, .host => false,
+        };
+    }
+
     /// Exactly one frame answers a request and none arrives unasked, so a
     /// frame that does not match is a protocol failure, not a stale answer.
     pub fn singleResponse(self: *const Transport) bool {
@@ -116,7 +123,7 @@ pub const Transport = union(enum) {
     /// not a message, so its failure always means nothing was delivered.
     pub fn requestWritten(self: *const Transport) bool {
         return switch (self.*) {
-            .stdio => false,
+            .stdio => |stdio| stdio.torn,
             .http => |transport| transport.request_written,
             .sse => |transport| transport.request_written,
             .host => true,

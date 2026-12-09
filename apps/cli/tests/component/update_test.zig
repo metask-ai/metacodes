@@ -6,8 +6,10 @@
 //! runs the real installer (apps/cli/src/app/install.zig, no doctor), every other call
 //! is only recorded. The mirror serves `latest` as a 302 to `…/tag/<v>`, the
 //! release's SHA256SUMS and its archive (`.tar.gz`, `.zip` on Windows), and
-//! records every request. So each test sees what update sent over the wire,
-//! what it ran, and what the install looks like afterwards.
+//! records every request. Under `/cb` it stands in for CloudBase instead:
+//! `latest.txt` names the version, and `/files/v<v>/` holds the release's
+//! files. So each test sees what update sent over the wire, what it ran, and
+//! what the install looks like afterwards.
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
@@ -15,6 +17,7 @@ const harness = @import("harness");
 const platform = @import("platform");
 const net = platform.net;
 const update = cc.app_update;
+const uninstall = cc.app_uninstall;
 const install = cc.app_install;
 const release_source = cc.app_release_source;
 const archive_fixture = cc.app_archive_fixture;
@@ -28,6 +31,7 @@ const EXT = if (is_windows) ".zip" else ".tar.gz";
 const LOG_ENV = "METACODES_UPDATE_PROBE_LOG";
 const EXIT_ENV = "METACODES_UPDATE_PROBE_EXIT";
 const HELP_ENV = "METACODES_UPDATE_PROBE_HELP";
+const CURL_EXIT_ENV = "METACODES_UPDATE_PROBE_CURL_EXIT";
 
 // ── the mirror ───────────────────────────────────────────────────────────────
 
@@ -42,6 +46,7 @@ const Mirror = struct {
     gpa: std.mem.Allocator,
     listener: net.Listener,
     routes: std.ArrayList(Route) = .empty,
+    fallback_page: ?[]const u8 = null,
     requests: std.ArrayList([]u8) = .empty,
     mutex: platform.sync.Mutex = .{},
     stopping: std.atomic.Value(bool) = .init(false),
@@ -131,7 +136,10 @@ const Mirror = struct {
                 self.requests.append(self.gpa, copy) catch self.gpa.free(copy);
                 const found: Route = for (self.routes.items) |r| {
                     if (std.mem.eql(u8, r.path, path)) break r;
-                } else .{ .path = path, .status = "404 Not Found", .body = "not here" };
+                } else if (self.fallback_page) |page|
+                    .{ .path = path, .body = page }
+                else
+                    .{ .path = path, .status = "404 Not Found", .body = "not here" };
                 response.print(self.gpa, "HTTP/1.1 {s}\r\nContent-Length: {d}\r\nConnection: close\r\n", .{ found.status, found.body.len }) catch continue;
                 if (found.location) |location| response.print(self.gpa, "Location: {s}\r\n", .{location}) catch continue;
                 response.appendSlice(self.gpa, "\r\n") catch continue;
@@ -187,12 +195,14 @@ const Env = struct {
         platform.paths.setEnv(LOG_ENV, try a.dupeZ(u8, self.log_path));
         platform.paths.unsetEnv(EXIT_ENV);
         platform.paths.unsetEnv(HELP_ENV);
+        platform.paths.unsetEnv(CURL_EXIT_ENV);
     }
 
     fn deinit(self: *Env) void {
         platform.paths.unsetEnv(LOG_ENV);
         platform.paths.unsetEnv(EXIT_ENV);
         platform.paths.unsetEnv(HELP_ENV);
+        platform.paths.unsetEnv(CURL_EXIT_ENV);
         self.mirror.stop();
         self.tmp.cleanup();
         self.arena_state.deinit();
@@ -294,6 +304,41 @@ const Env = struct {
         return release_source.parseBase(self.arena(), try self.base());
     }
 
+    fn cloudBase(self: *Env) ![]const u8 {
+        return std.fmt.allocPrint(self.arena(), "{s}/cb", .{try self.base()});
+    }
+
+    fn cloudBaseSource(self: *Env) !release_source.UpdateSource {
+        return release_source.parseBase(self.arena(), try self.cloudBase());
+    }
+
+    fn publishCloudBase(self: *Env, release: Release) !void {
+        const a = self.arena();
+        const staged = try self.stage(release);
+        const bytes = if (is_windows) try archive_fixture.zip(a, staged.members) else try archive_fixture.tarGz(a, staged.members);
+        const asset = try std.fmt.allocPrint(a, "metacodes-{s}-{s}{s}", .{ release.version, update.hostTargetId(), EXT });
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+        const sums = try std.fmt.allocPrint(a, "{s}  {s}\n", .{ &std.fmt.bytesToHex(digest, .lower), asset });
+        try self.mirror.route(.{ .path = try std.fmt.allocPrint(a, "/files/v{s}/{s}", .{ release.version, asset }), .body = bytes });
+        try self.mirror.route(.{ .path = try std.fmt.allocPrint(a, "/files/v{s}/metacodes-{s}-SHA256SUMS", .{ release.version, release.version }), .body = sums });
+    }
+
+    fn setLatestManifest(self: *Env, version: []const u8) !void {
+        const a = self.arena();
+        const files = try std.fmt.allocPrint(a, "{s}/files/v{s}", .{ try self.base(), version });
+        const h = "e" ** 64;
+        try self.mirror.route(.{ .path = "/cb/latest.txt", .body = try std.fmt.allocPrint(a, "format=1\nversion={s}\npublished=2026-12-02\n" ++
+            "installer-sh\t{s}/install.sh\t" ++ h ++ "\n" ++
+            "{s}\t{s}/metacodes-{s}-{s}{s}\t" ++ h ++ "\n", .{ version, files, update.hostTargetId(), files, version, update.hostTargetId(), EXT }) });
+    }
+
+    fn curlStandIn(self: *Env) ![]const u8 {
+        const path = try std.fs.path.join(self.arena(), &.{ self.root, if (is_windows) "curl.exe" else "curl" });
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = self.probe, .flags = .{ .permissions = .executable_file } });
+        return path;
+    }
+
     /// `update.Options` without the prefix, which is always the env's.
     const RunOptions = struct {
         check: bool = false,
@@ -303,6 +348,7 @@ const Env = struct {
         allow_downgrade: bool = false,
         no_sdk: bool = false,
         ignore_running: bool = false,
+        curl: ?[]const u8 = null,
     };
 
     fn run(self: *Env, options: RunOptions) !update.Outcome {
@@ -316,6 +362,7 @@ const Env = struct {
             .allow_downgrade = options.allow_downgrade,
             .no_sdk = options.no_sdk,
             .ignore_running = options.ignore_running,
+            .hooks = .{ .curl = options.curl },
         }, &self.log.writer);
     }
 
@@ -365,6 +412,8 @@ test "update: a release install moves to the latest release from its recorded mi
     try testing.expectEqualStrings("1.0.0", outcome.from);
     try testing.expectEqualStrings("1.1.0", outcome.to);
     try testing.expectEqualStrings(try env.base(), outcome.origin);
+    try testing.expect(env.mirror.requested("/latest.txt"));
+    try testing.expect(env.mirror.requested("/latest"));
 
     // Exactly the installer contract, run from the staged unit.
     try expectLine(env.probeLog(), &.{ "install", "--help" });
@@ -817,6 +866,161 @@ test "update: a development install whose checkout is gone, or on Windows, is re
     try testing.expect(std.mem.indexOf(u8, env.log.written(), gone) != null);
 }
 
+test "update: a CloudBase install moves to the version latest.txt names and to a --version, never asking for /latest" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const cloudbase = try env.cloudBaseSource();
+    try env.installDirect(.{ .version = "1.0.0" }, cloudbase);
+    try env.publishCloudBase(.{ .version = "1.1.0" });
+    try env.publishCloudBase(.{ .version = "1.2.0" });
+    try env.setLatestManifest("1.1.0");
+
+    const checked = try env.run(.{ .check = true });
+    try testing.expectEqual(update.Action.upgrade, checked.action);
+    try testing.expectEqualStrings("1.1.0", checked.to);
+    try testing.expect(env.mirror.requested("/cb/latest.txt"));
+    try testing.expect(!env.mirror.requested("SHA256SUMS"));
+
+    const latest = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, latest.action);
+    try testing.expectEqualStrings("1.1.0", latest.to);
+    try testing.expectEqualStrings(try env.cloudBase(), latest.origin);
+    try testing.expect(env.mirror.requested("/files/v1.1.0/metacodes-1.1.0-SHA256SUMS"));
+    try testing.expect(env.mirror.requested(try std.fmt.allocPrint(env.arena(), "/files/v1.1.0/metacodes-1.1.0-{s}{s}", .{ update.hostTargetId(), EXT })));
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade", "--release-base", try env.cloudBase() });
+    const measured = try install.measure(env.arena(), testing.io, env.prefix);
+    try testing.expect(measured.intact());
+    try testing.expectEqualStrings("1.1.0", measured.manifest.?.release.version);
+    try testing.expect(measured.record.update_source.eql(cloudbase));
+
+    env.mirror.clearRequests();
+    const pinned = try env.run(.{ .version = "1.2.0" });
+    try testing.expectEqual(update.Action.upgrade, pinned.action);
+    try testing.expect(env.mirror.requested("/files/v1.2.0/metacodes-1.2.0-SHA256SUMS"));
+    try testing.expectEqualStrings("1.2.0", (try install.measure(env.arena(), testing.io, env.prefix)).record.version);
+
+    env.mirror.clearRequests();
+    const newer = try env.run(.{});
+    try testing.expectEqual(update.Action.newer_installed, newer.action);
+    try testing.expect(!env.mirror.requested("SHA256SUMS"));
+    try testing.expect(!env.mirror.requested("/latest"));
+    try testing.expect(!env.mirror.requested("/download/"));
+}
+
+test "update: --release-base names CloudBase over a releases-page source, and the record keeps it" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    try env.publishCloudBase(.{ .version = "1.1.0" });
+    try env.setLatestManifest("1.1.0");
+
+    const outcome = try env.run(.{ .release_base = try std.fmt.allocPrint(env.arena(), "{s}/", .{try env.cloudBase()}) });
+    try testing.expectEqual(update.Action.upgrade, outcome.action);
+    try testing.expect(!env.mirror.requested("/latest"));
+    try testing.expect((try install.measure(env.arena(), testing.io, env.prefix)).record.update_source.eql(try env.cloudBaseSource()));
+
+    try env.mirror.route(.{ .path = "/cb/latest.txt", .body = "format=1\nversion=1.2.0\n" });
+    env.mirror.clearRequests();
+    env.clearProbeLog();
+    try testing.expectError(error.MalformedLatestManifest, env.run(.{}));
+    try testing.expect(!env.mirror.requested("SHA256SUMS"));
+    try testing.expectEqualStrings("", env.probeLog());
+}
+
+test "update: a record without update_source, as a fresh install leaves it, asks GitHub's /latest; a CloudBase record asks CloudBase's latest.txt" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.installDirect(.{ .version = "1.0.0" }, null);
+    const record_path = try std.fs.path.join(env.arena(), &.{ env.prefix, "etc", "metacodes", "install.json" });
+    const record = try std.Io.Dir.cwd().readFileAlloc(testing.io, record_path, env.arena(), .limited(1 << 16));
+    try testing.expect(std.mem.indexOf(u8, record, "update_source") == null);
+    try testing.expect(std.mem.indexOf(u8, record, "metask-ai.com") == null);
+    const curl = try env.curlStandIn();
+
+    try testing.expectError(error.NoLatestTag, env.run(.{ .curl = curl }));
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.default_release_base ++ "/latest\n") != null);
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), "latest.txt") == null);
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.cloudbase_release_base) == null);
+
+    try env.installDirect(.{ .version = "1.0.0" }, try release_source.parseBase(env.arena(), release_source.cloudbase_release_base));
+    env.clearProbeLog();
+    try testing.expectError(error.MalformedLatestManifest, env.run(.{ .curl = curl }));
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.cloudbase_release_base ++ "/latest.txt\n") != null);
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), "/latest\n") == null);
+    try testing.expectEqual(@as(usize, 0), env.mirror.requestCount());
+}
+
+test "update: with --version, an install that is up to date, a refused downgrade and --check decide without a request" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.installDirect(.{ .version = "1.0.0" }, try release_source.parseBase(env.arena(), release_source.cloudbase_release_base));
+    const curl = try env.curlStandIn();
+    platform.paths.setEnv(CURL_EXIT_ENV, "7");
+    env.clearProbeLog();
+
+    try testing.expectEqual(update.Action.up_to_date, (try env.run(.{ .version = "1.0.0", .curl = curl })).action);
+    try testing.expectEqual(update.Action.up_to_date, (try env.run(.{ .version = "1.0.0", .check = true, .curl = curl })).action);
+    try testing.expectError(error.DowngradeRefused, env.run(.{ .version = "0.9.0", .curl = curl }));
+    const checked = try env.run(.{ .version = "1.1.0", .check = true, .curl = curl });
+    try testing.expectEqual(update.Action.upgrade, checked.action);
+    try testing.expect(checked.checked_only);
+    try testing.expectEqualStrings("", env.probeLog());
+
+    try testing.expectError(error.ConnectFailed, env.run(.{ .version = "1.1.0", .curl = curl }));
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.cloudbase_release_base ++ "/latest.txt\n") != null);
+    env.clearProbeLog();
+    try testing.expectError(error.ConnectFailed, env.run(.{ .curl = curl }));
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.cloudbase_release_base ++ "/latest.txt\n") != null);
+    try testing.expectEqual(@as(usize, 0), env.mirror.requestCount());
+    try testing.expectEqualStrings("1.0.0", (try install.measure(env.arena(), testing.io, env.prefix)).record.version);
+}
+
+const fallback_page = "<!DOCTYPE html><html><head><meta name=\"tcb-spa-fallback\" content=\"true\"><title>Not found</title></head><body>Not found</body></html>\n";
+
+test "update: a mirror that answers a missing file with 200 and its fallback page fails, naming the mirror, and changes nothing" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const cloudbase = try env.cloudBaseSource();
+    try env.installDirect(.{ .version = "1.0.0" }, cloudbase);
+    env.mirror.fallback_page = fallback_page;
+
+    try testing.expectError(error.NoLatestTag, env.run(.{}));
+    try testing.expect(env.mirror.requested("/cb/latest.txt"));
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), try std.fmt.allocPrint(env.arena(), "{s} names no latest release", .{try env.cloudBase()})) != null);
+    try testing.expectError(error.NoLatestTag, env.run(.{ .check = true }));
+
+    try env.setLatestManifest("1.1.0");
+    try testing.expectError(error.MissingOnMirror, env.run(.{}));
+    const sums_message = try std.fmt.allocPrint(env.arena(), "{s} answered {s}/files/v1.1.0/metacodes-1.1.0-SHA256SUMS with a page or unreadable text, not the file", .{ try env.cloudBase(), try env.base() });
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), sums_message) != null);
+    try testing.expectError(error.MissingOnMirror, env.run(.{ .version = "1.2.0" }));
+
+    const sums_path = "/files/v1.1.0/metacodes-1.1.0-SHA256SUMS";
+    for ([_][]const u8{ "not a sums file\n", "a" ** 64 ++ "  x\n" ++ "b" ** 64 ++ "  x\n" }) |unreadable| {
+        try env.mirror.route(.{ .path = sums_path, .body = unreadable });
+        try testing.expectError(error.MissingOnMirror, env.run(.{ .version = "1.1.0" }));
+        try testing.expect(std.mem.indexOf(u8, env.log.written(), try std.fmt.allocPrint(env.arena(), "{s} answered {s}{s} with a page or unreadable text, not the file", .{ try env.cloudBase(), try env.base(), sums_path })) != null);
+    }
+
+    try env.publishCloudBase(.{ .version = "1.1.0" });
+    const asset = try std.fmt.allocPrint(env.arena(), "/files/v1.1.0/metacodes-1.1.0-{s}{s}", .{ update.hostTargetId(), EXT });
+    try env.mirror.route(.{ .path = asset, .body = fallback_page });
+    try testing.expectError(error.MissingOnMirror, env.run(.{}));
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), asset) != null);
+
+    try testing.expectEqualStrings("", env.probeLog());
+    const measured = try install.measure(env.arena(), testing.io, env.prefix);
+    try testing.expect(measured.intact());
+    try testing.expectEqualStrings("1.0.0", measured.record.version);
+    try testing.expect(measured.record.update_source.eql(cloudbase));
+    try env.noStaging();
+}
+
 // ── the contract with future releases ────────────────────────────────────────
 
 test "update: the real installer names every option update passes to a release unit" {
@@ -834,4 +1038,433 @@ test "update: the real installer names every option update passes to a release u
     defer testing.allocator.free(help.stdout);
     defer testing.allocator.free(help.stderr);
     try testing.expect(std.mem.indexOf(u8, help.stdout, "  update") != null);
+}
+
+test "uninstall: removes its own install, launcher and inside state root" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const staged = try env.stage(.{ .version = "1.0.0" });
+    const installed = try install.run(env.arena(), testing.io, staged.dir, .{
+        .prefix = env.prefix,
+        .link_dir = try std.fs.path.join(env.arena(), &.{ env.root, "link" }),
+        .self_check = false,
+    }, &env.log.writer);
+    const state_file = try std.fs.path.join(env.arena(), &.{ env.prefix, "state", "config.json" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = state_file, .data = "{}" });
+    env.log.clearRetainingCapacity();
+    const outcome = try uninstall.run(env.arena(), testing.io, .{
+        .prefix = env.prefix,
+        .executable = installed.executable,
+        .launcher = installed.launcher,
+    }, &env.log.writer);
+    try testing.expect(outcome.removal == .removed);
+    try testing.expectEqual(@as(?[]const u8, null), outcome.kept_state_root);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, installed.launcher.?, .{}));
+}
+
+test "uninstall: keeps an outside state root and an unrelated launcher" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const staged = try env.stage(.{ .version = "1.0.0" });
+    const shared = try std.fs.path.join(env.arena(), &.{ env.root, "shared-state" });
+    const installed = try install.run(env.arena(), testing.io, staged.dir, .{
+        .prefix = env.prefix,
+        .state_dir = shared,
+        .self_check = false,
+    }, &env.log.writer);
+    const state_file = try std.fs.path.join(env.arena(), &.{ shared, "config.json" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = state_file, .data = "{}" });
+    const other_launcher = try std.fs.path.join(env.arena(), &.{ env.root, "other-launcher" });
+    const other_exe = try std.fs.path.join(env.arena(), &.{ env.root, "other", "bin", EXE });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = other_launcher,
+        .data = try install.launcherBody(env.arena(), other_exe),
+    });
+    const outcome = try uninstall.run(env.arena(), testing.io, .{
+        .prefix = env.prefix,
+        .executable = installed.executable,
+        .launcher = other_launcher,
+    }, &env.log.writer);
+    try testing.expectEqualStrings(shared, outcome.kept_state_root.?);
+    try testing.expectEqual(@as(?[]const u8, null), outcome.launcher);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
+    try std.Io.Dir.cwd().access(testing.io, state_file, .{});
+    try std.Io.Dir.cwd().access(testing.io, other_launcher, .{});
+}
+
+test "uninstall: refuses a running process or a missing install record without deleting anything" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const foreign = try std.fs.path.join(env.arena(), &.{ env.root, "foreign" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, foreign);
+    const marker = try std.fs.path.join(env.arena(), &.{ foreign, "keep" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = marker, .data = "keep" });
+    try testing.expectError(error.NotAnInstall, uninstall.run(env.arena(), testing.io, .{
+        .prefix = foreign,
+        .executable = try std.fs.path.join(env.arena(), &.{ foreign, "bin", EXE }),
+    }, &env.log.writer));
+    try std.Io.Dir.cwd().access(testing.io, marker, .{});
+
+    try env.installDirect(.{ .version = "1.0.0" }, null);
+    const exe = try std.fs.path.join(env.arena(), &.{ env.prefix, "bin", EXE });
+    var session = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "wait-stdin" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    defer session.kill(testing.io);
+    try waitForProcesses(&env, 1);
+    env.log.clearRetainingCapacity();
+    try testing.expectError(error.ProcessesRunning, uninstall.run(env.arena(), testing.io, .{
+        .prefix = env.prefix,
+        .executable = exe,
+    }, &env.log.writer));
+    try std.Io.Dir.cwd().access(testing.io, env.prefix, .{});
+    session.stdin.?.close(testing.io);
+    session.stdin = null;
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try session.wait(testing.io));
+    try waitForProcesses(&env, 0);
+}
+
+test "uninstall: removes only what the installer put in the prefix and keeps the rest with the folder" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const staged = try env.stage(.{ .version = "1.0.0" });
+    const installed = try install.run(env.arena(), testing.io, staged.dir, .{ .prefix = env.prefix, .self_check = false }, &env.log.writer);
+    const a = env.arena();
+    const state_file = try std.fs.path.join(a, &.{ env.prefix, "state", "config.json" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = state_file, .data = "{}" });
+    const foreign_file = try std.fs.path.join(a, &.{ env.prefix, "Documents.txt" });
+    const foreign_dir_file = try std.fs.path.join(a, &.{ env.prefix, "Other App", "keep.txt" });
+    const beside_exe = try std.fs.path.join(a, &.{ env.prefix, "bin", "mine" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(foreign_dir_file).?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = foreign_file, .data = "keep" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = foreign_dir_file, .data = "keep" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = beside_exe, .data = "keep" });
+    env.log.clearRetainingCapacity();
+    const outcome = try uninstall.run(a, testing.io, .{ .prefix = env.prefix, .executable = installed.executable }, &env.log.writer);
+    try testing.expect(outcome.removal == .removed);
+    for ([_][]const u8{ foreign_file, foreign_dir_file, beside_exe }) |path| {
+        try std.Io.Dir.cwd().access(testing.io, path, .{});
+        try testing.expect(std.mem.indexOf(u8, env.log.written(), std.fs.path.dirname(path).?) != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), foreign_file) != null);
+    for ([_][]const []const u8{ &.{ "bin", EXE }, &.{"manifest.json"}, &.{ "etc", "metacodes", "install.json" }, &.{"vendor"}, &.{"share"}, &.{"etc"}, &.{"state"} }) |rel| {
+        var parts: std.ArrayList([]const u8) = .empty;
+        try parts.append(a, env.prefix);
+        try parts.appendSlice(a, rel);
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, parts.items), .{}));
+    }
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "kept the folder") != null);
+}
+
+test "uninstall: a state root recorded as ../ outside the prefix is kept" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const staged = try env.stage(.{ .version = "1.0.0" });
+    const a = env.arena();
+    const installed = try install.run(a, testing.io, staged.dir, .{ .prefix = env.prefix, .self_check = false }, &env.log.writer);
+    const record_file = try std.fs.path.join(a, &.{ env.prefix, "etc", "metacodes", "install.json" });
+    const record = try std.Io.Dir.cwd().readFileAlloc(testing.io, record_file, a, .limited(64 << 10));
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = record_file, .data = try std.mem.replaceOwned(u8, a, record, "\"state_root\": \"state\"", "\"state_root\": \"../keep\"") });
+    try testing.expect(std.mem.indexOf(u8, try std.Io.Dir.cwd().readFileAlloc(testing.io, record_file, a, .limited(64 << 10)), "../keep") != null);
+    const sentinel = try std.fs.path.join(a, &.{ std.fs.path.dirname(env.prefix).?, "keep", "sentinel" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(sentinel).?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = sentinel, .data = "keep" });
+    const outcome = try uninstall.run(a, testing.io, .{ .prefix = env.prefix, .executable = installed.executable }, &env.log.writer);
+    try testing.expectEqualStrings(std.fs.path.dirname(sentinel).?, outcome.kept_state_root.?);
+    try std.Io.Dir.cwd().access(testing.io, sentinel, .{});
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
+}
+
+test "uninstall: never deletes through a link inside the prefix" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const staged = try env.stage(.{ .version = "1.0.0" });
+    const a = env.arena();
+    const installed = try install.run(a, testing.io, staged.dir, .{ .prefix = env.prefix, .self_check = false }, &env.log.writer);
+    const outside = try std.fs.path.join(a, &.{ env.root, "outside" });
+    const vendor = try std.fs.path.join(a, &.{ env.prefix, "vendor" });
+    try std.Io.Dir.cwd().deleteTree(testing.io, vendor);
+    const sentinels = [_][]const u8{
+        try std.fs.path.join(a, &.{ outside, "tinykg", "tinykg" }),
+        try std.fs.path.join(a, &.{ outside, "tinykg", TINYKGD }),
+    };
+    for (sentinels) |path| {
+        try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "keep" });
+    }
+    try std.Io.Dir.cwd().symLink(testing.io, outside, vendor, .{ .is_directory = true });
+    env.log.clearRetainingCapacity();
+    const outcome = try uninstall.run(a, testing.io, .{ .prefix = env.prefix, .executable = installed.executable }, &env.log.writer);
+    try testing.expect(outcome.removal == .removed);
+    for (sentinels) |path| try std.Io.Dir.cwd().access(testing.io, path, .{});
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), try std.fmt.allocPrint(a, "{s} is a link to elsewhere", .{vendor})) != null);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, installed.executable, .{}));
+}
+
+test "uninstall: a launcher that cannot be removed leaves the install in place" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const staged = try env.stage(.{ .version = "1.0.0" });
+    const a = env.arena();
+    const link_dir = try std.fs.path.join(a, &.{ env.root, "link" });
+    const installed = try install.run(a, testing.io, staged.dir, .{ .prefix = env.prefix, .link_dir = link_dir, .self_check = false }, &env.log.writer);
+    const link_dir_z = try a.dupeZ(u8, link_dir);
+    try testing.expectEqual(@as(c_int, 0), platform.fs.chmod(link_dir_z.ptr, 0o555));
+    defer _ = platform.fs.chmod(link_dir_z.ptr, 0o755);
+    if (std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ link_dir, "probe" }), .data = "" })) {
+        return error.SkipZigTest;
+    } else |_| {}
+    try testing.expectError(error.AccessDenied, uninstall.run(a, testing.io, .{
+        .prefix = env.prefix,
+        .executable = installed.executable,
+        .launcher = installed.launcher,
+    }, &env.log.writer));
+    try std.Io.Dir.cwd().access(testing.io, installed.executable, .{});
+    try std.Io.Dir.cwd().access(testing.io, installed.launcher.?, .{});
+    try std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ env.prefix, "etc", "metacodes", "install.json" }), .{});
+    try std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ env.prefix, "vendor", "tinykg", TINYKGD }), .{});
+}
+
+test "uninstall: refuses a session but stops this install's TinyKG service itself" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.installDirect(.{ .version = "1.0.0", .tinykgd = .probe }, null);
+    const exe = try std.fs.path.join(env.arena(), &.{ env.prefix, "bin", EXE });
+    var service = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "kgd" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    defer service.kill(testing.io);
+    try waitForProcesses(&env, 2);
+    {
+        var session = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "wait-stdin" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+        defer session.kill(testing.io);
+        try waitForProcesses(&env, 3);
+        env.log.clearRetainingCapacity();
+        try testing.expectError(error.ProcessesRunning, uninstall.run(env.arena(), testing.io, .{ .prefix = env.prefix, .executable = exe }, &env.log.writer));
+        const text = env.log.written();
+        try testing.expect(std.mem.indexOf(u8, text, try std.fmt.allocPrint(env.arena(), "pid {d}  {s}", .{ pidOf(&session), exe })) != null);
+        try testing.expect(std.mem.indexOf(u8, text, try std.fmt.allocPrint(env.arena(), "pid {d} ", .{pidOf(&service)})) == null);
+        try testing.expectEqual(@as(usize, 3), (try platform.process_scan.listUnder(env.arena(), testing.io, env.prefix)).len);
+        session.stdin.?.close(testing.io);
+        session.stdin = null;
+        try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try session.wait(testing.io));
+    }
+    try waitForProcesses(&env, 2);
+    if (is_windows) return;
+    env.log.clearRetainingCapacity();
+    const outcome = try uninstall.run(env.arena(), testing.io, .{ .prefix = env.prefix, .executable = exe }, &env.log.writer);
+    try testing.expectEqualSlices(update.Pid, &.{pidOf(&service)}, outcome.stopped_services);
+    try testing.expect(outcome.removal == .removed);
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "uninstall: stopping this install's TinyKG service") != null);
+    _ = try service.wait(testing.io);
+    try waitForProcesses(&env, 0);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
+}
+
+test "uninstall: on Windows the installed CLI removes its whole install after it exits and records that it did" {
+    if (!is_windows) return error.SkipZigTest;
+    const cli = std.mem.span(std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest);
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    env.prefix = try std.fs.path.join(a, &.{ env.root, "O\u{2019}Brien \u{5B89}\u{88C5} it's", "mc" });
+    try env.installDirect(.{ .version = "1.0.0", .tinykgd = .probe }, null);
+    const exe = try std.fs.path.join(a, &.{ env.prefix, "bin", EXE });
+    try std.Io.Dir.cwd().deleteFile(testing.io, exe);
+    try std.Io.Dir.cwd().copyFile(cli, std.Io.Dir.cwd(), exe, testing.io, .{});
+    const state_file = try std.fs.path.join(a, &.{ env.prefix, "state", "config.json" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(state_file).?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = state_file, .data = "{}" });
+    const launcher = try std.fs.path.join(a, &.{ env.root, "link dir", "metacodes.cmd" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(launcher).?);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = launcher, .data = try install.launcherBody(a, exe) });
+    const temp = try std.fs.path.join(a, &.{ env.root, "temp \u{4E34}\u{65F6}" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, temp);
+
+    var map: std.process.Environ.Map = .init(a);
+    for ([_][]const u8{ "PATH", "SystemRoot", "SYSTEMROOT", "windir", "ComSpec" }) |name| {
+        if (std.c.getenv(try a.dupeZ(u8, name))) |value| try map.put(name, std.mem.span(value));
+    }
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    try map.put("USERPROFILE", home);
+    try map.put("TEMP", temp);
+    try map.put("TMP", temp);
+    try map.put("METACODES_LAUNCHER", launcher);
+    try map.put("METACODES_NO_PROBE", "1");
+    try map.put("METACODES_KG_AUTOSTART", "0");
+
+    const tinykgd = try std.fs.path.join(a, &.{ env.prefix, "vendor", "tinykg", TINYKGD });
+    var service = try std.process.spawn(testing.io, .{ .argv = &.{ tinykgd, "wait-stdin" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    defer service.kill(testing.io);
+    try waitForProcesses(&env, 1);
+
+    const inside = try runUninstall(a, exe, &map, std.fs.path.dirname(exe).?);
+    try testing.expectEqual(@as(u8, 1), inside.code);
+    try testing.expect(std.mem.indexOf(u8, inside.output, "CurrentDirectoryInside") != null);
+    try std.Io.Dir.cwd().access(testing.io, state_file, .{});
+    try waitForProcesses(&env, 1);
+
+    const outside = try runUninstall(a, exe, &map, std.fs.path.dirname(env.root).?);
+    if (outside.code != 0) std.debug.print("{s}\n", .{outside.output});
+    try testing.expectEqual(@as(u8, 0), outside.code);
+    try testing.expect(std.mem.indexOf(u8, outside.output, "uninstall: stopping this install's TinyKG service") != null);
+    _ = try service.wait(testing.io);
+    const log_name = "metacodes-uninstall-";
+    try testing.expect(std.mem.indexOf(u8, outside.output, log_name) != null);
+
+    var waited: usize = 0;
+    while (waited < 1200) : (waited += 1) {
+        const prefix_gone = if (std.Io.Dir.cwd().access(testing.io, env.prefix, .{})) false else |_| true;
+        const launcher_gone = if (std.Io.Dir.cwd().access(testing.io, launcher, .{})) false else |_| true;
+        if (prefix_gone and launcher_gone and recordedRemoval(a, temp) != null) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(100), .awake);
+    } else {
+        std.debug.print("uninstall output:\n{s}\ncleanup log:\n{s}\n", .{ outside.output, cleanupLog(a, temp) orelse "(none)" });
+        return error.TestUnexpectedResult;
+    }
+    const record = recordedRemoval(a, temp).?;
+    if (!std.mem.startsWith(u8, record, "removed ")) {
+        std.debug.print("cleanup log:\n{s}\n", .{cleanupLog(a, temp).?});
+        return error.TestUnexpectedResult;
+    }
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
+    try std.Io.Dir.cwd().access(testing.io, std.fs.path.dirname(env.prefix).?, .{});
+}
+
+test "uninstall: on Windows the installed CLI never deletes through a junction inside the prefix" {
+    if (!is_windows) return error.SkipZigTest;
+    const cli = std.mem.span(std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest);
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    try env.installDirect(.{ .version = "1.0.0" }, null);
+    const exe = try std.fs.path.join(a, &.{ env.prefix, "bin", EXE });
+    try std.Io.Dir.cwd().deleteFile(testing.io, exe);
+    try std.Io.Dir.cwd().copyFile(cli, std.Io.Dir.cwd(), exe, testing.io, .{});
+    const outside = try std.fs.path.join(a, &.{ env.root, "outside" });
+    const vendor = try std.fs.path.join(a, &.{ env.prefix, "vendor" });
+    try std.Io.Dir.cwd().deleteTree(testing.io, vendor);
+    const sentinels = [_][]const u8{
+        try std.fs.path.join(a, &.{ outside, "tinykg", "tinykg.exe" }),
+        try std.fs.path.join(a, &.{ outside, "tinykg", TINYKGD }),
+    };
+    for (sentinels) |path| {
+        try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "keep" });
+    }
+    const junction = try std.process.run(a, testing.io, .{ .argv = &.{ "cmd.exe", "/c", "mklink", "/J", vendor, outside } });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, junction.term);
+    const temp = try std.fs.path.join(a, &.{ env.root, "temp" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, temp);
+    var map: std.process.Environ.Map = .init(a);
+    for ([_][]const u8{ "PATH", "SystemRoot", "SYSTEMROOT", "windir", "ComSpec" }) |name| {
+        if (std.c.getenv(try a.dupeZ(u8, name))) |value| try map.put(name, std.mem.span(value));
+    }
+    try map.put("USERPROFILE", try std.fs.path.join(a, &.{ env.root, "home" }));
+    try map.put("TEMP", temp);
+    try map.put("TMP", temp);
+    try map.put("METACODES_NO_PROBE", "1");
+    try map.put("METACODES_KG_AUTOSTART", "0");
+    const result = try runUninstall(a, exe, &map, std.fs.path.dirname(env.root).?);
+    if (result.code != 0) std.debug.print("{s}\n", .{result.output});
+    try testing.expectEqual(@as(u8, 0), result.code);
+    try testing.expect(std.mem.indexOf(u8, result.output, "is a link to elsewhere") != null);
+    var waited: usize = 0;
+    while (waited < 1200 and recordedRemoval(a, temp) == null) : (waited += 1) try std.Io.sleep(testing.io, .fromMilliseconds(100), .awake);
+    const record = recordedRemoval(a, temp) orelse {
+        std.debug.print("uninstall output:\n{s}\ncleanup log:\n{s}\n", .{ result.output, cleanupLog(a, temp) orelse "(none)" });
+        return error.TestUnexpectedResult;
+    };
+    try testing.expect(std.mem.startsWith(u8, record, "removed "));
+    for (sentinels) |path| try std.Io.Dir.cwd().access(testing.io, path, .{});
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, exe, .{}));
+    try std.Io.Dir.cwd().access(testing.io, env.prefix, .{});
+}
+
+const UninstallRun = struct { code: u8, output: []const u8 };
+
+fn runUninstall(a: std.mem.Allocator, exe: []const u8, map: *const std.process.Environ.Map, cwd: []const u8) !UninstallRun {
+    const result = try std.process.run(a, testing.io, .{
+        .argv = &.{ exe, "uninstall" },
+        .environ_map = map,
+        .cwd = .{ .path = cwd },
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(60), .clock = .awake } },
+    });
+    const code: u8 = switch (result.term) {
+        .exited => |code| code,
+        else => return error.TestUnexpectedResult,
+    };
+    return .{ .code = code, .output = try std.mem.concat(a, u8, &.{ result.stdout, result.stderr }) };
+}
+
+fn cleanupLog(a: std.mem.Allocator, temp: []const u8) ?[]const u8 {
+    var dir = std.Io.Dir.cwd().openDir(testing.io, temp, .{ .iterate = true }) catch return null;
+    defer dir.close(testing.io);
+    var iterator = dir.iterate();
+    while (iterator.next(testing.io) catch return null) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, "metacodes-uninstall-")) continue;
+        return dir.readFileAlloc(testing.io, entry.name, a, .limited(64 << 10)) catch null;
+    }
+    return null;
+}
+
+fn recordedRemoval(a: std.mem.Allocator, temp: []const u8) ?[]const u8 {
+    const text = cleanupLog(a, temp) orelse return null;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |raw| {
+        const line = std.mem.trimStart(u8, std.mem.trim(u8, raw, "\r"), "\u{FEFF}");
+        if (std.mem.startsWith(u8, line, "removed ") or std.mem.startsWith(u8, line, "FAILED")) return line;
+    }
+    return null;
+}
+
+test "uninstall: refuses while the previous state inside the prefix still has files" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const staged = try env.stage(.{ .version = "1.0.0" });
+    const shared = try std.fs.path.join(env.arena(), &.{ env.root, "shared-state" });
+    const installed = try install.run(env.arena(), testing.io, staged.dir, .{
+        .prefix = env.prefix,
+        .link_dir = try std.fs.path.join(env.arena(), &.{ env.root, "link" }),
+        .state_dir = shared,
+        .self_check = false,
+    }, &env.log.writer);
+    const previous = try std.fs.path.join(env.arena(), &.{ env.prefix, "state" });
+    const hidden = try std.fs.path.join(env.arena(), &.{ previous, ".credentials" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, previous);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = hidden, .data = "{}" });
+    env.log.clearRetainingCapacity();
+    try testing.expectError(error.PreviousStateRemains, uninstall.run(env.arena(), testing.io, .{
+        .prefix = env.prefix,
+        .executable = installed.executable,
+        .launcher = installed.launcher,
+    }, &env.log.writer));
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), previous) != null);
+    try std.Io.Dir.cwd().access(testing.io, hidden, .{});
+    try std.Io.Dir.cwd().access(testing.io, installed.launcher.?, .{});
+
+    try std.Io.Dir.cwd().deleteFile(testing.io, hidden);
+    const outcome = try uninstall.run(env.arena(), testing.io, .{
+        .prefix = env.prefix,
+        .executable = installed.executable,
+        .launcher = installed.launcher,
+    }, &env.log.writer);
+    try testing.expectEqualStrings(shared, outcome.kept_state_root.?);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, env.prefix, .{}));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, installed.launcher.?, .{}));
 }

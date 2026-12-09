@@ -24,6 +24,9 @@ pub const storedDefaultOn = startup.storedDefaultOn;
 const providerDisplayName = routing.providerDisplayName;
 const nonEmptyEnv = routing.nonEmptyEnv;
 pub const applyStartupOutcome = routing.applyStartupOutcome;
+pub const applyProviderRoute = routing.applyProviderRoute;
+pub const applyStartRoute = routing.applyStartRoute;
+pub const StartKey = routing.StartKey;
 pub const inferProviderKind = routing.inferProviderKind;
 const invokedCommand = startup.invokedCommand;
 pub const TeammateHost = startup.TeammateHost;
@@ -77,12 +80,13 @@ pub const repl_abi_host = @import("repl/abi_host.zig");
 pub const permission_rules = @import("permission_rules.zig");
 pub const session_open = @import("session_open.zig");
 pub const repl_run_inputs = @import("repl/run_inputs.zig");
-pub const repl_transcript = @import("repl/transcript.zig");
+pub const transcript = @import("transcript.zig");
 pub const repl_foreground = @import("repl/foreground.zig");
 pub const repl_skill_catalog = @import("skill_catalog.zig");
-pub const repl_teammates = @import("repl/teammates.zig");
+pub const teammates = @import("teammates.zig");
 pub const tui_agent_tree = @import("repl/tui/widget/agent_tree.zig");
 const runner_forward = @import("runner_forward.zig");
+const tui_handoff = @import("tui_handoff.zig");
 const host_shutdown = @import("host_shutdown.zig");
 pub const permission_names = @import("permission_names.zig");
 const kernel_auth = @import("kernel_auth.zig");
@@ -117,6 +121,7 @@ pub const app_module = @import("metacodes-runner").app_root;
 pub const app_mcp_startup = @import("metacodes-runner").app.mcp_startup;
 pub const app_install = @import("app/install.zig");
 pub const app_update = @import("app/update.zig");
+pub const app_uninstall = @import("app/uninstall.zig");
 pub const app_release_source = @import("app/release_source.zig");
 pub const app_archive_fixture = @import("app/archive_fixture.zig");
 pub const tui_render_region = @import("repl/tui/render_region.zig");
@@ -179,6 +184,7 @@ test "compact summary module tests are reachable from root" {
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
+    tui_handoff.begin(allocator, collectArgv(init, allocator));
     forwardKernelCommand(init, allocator);
     @atomicStore(?*const fn () void, &app_mod.interrupt_listener, host_shutdown.request, .seq_cst);
     startup.initializeProcess(init, null, printHelp);
@@ -193,6 +199,14 @@ pub fn main(init: std.process.Init) !void {
 
     var terminal: Terminal = .{};
     try startup.start(init, leading_state_dir, terminal.frontend());
+}
+
+fn collectArgv(init: std.process.Init, allocator: std.mem.Allocator) []const [:0]const u8 {
+    var argv: std.ArrayList([:0]const u8) = .empty;
+    var args = argsIter(init);
+    defer args.deinit();
+    while (args.next()) |arg| argv.append(allocator, allocator.dupeZ(u8, arg) catch std.process.exit(2)) catch std.process.exit(2);
+    return argv.items;
 }
 
 fn forwardKernelCommand(init: std.process.Init, allocator: std.mem.Allocator) void {
@@ -219,7 +233,7 @@ const Terminal = struct {
     const vtable: startup.Frontend.VTable = .{
         .printHelp = printHelp,
         .refuse = refuse,
-        .offerUpdate = offerUpdate,
+        .offerUpdate = offerUpdateThenHandOver,
         .startKernel = startKernel,
         .beforeApp = beforeApp,
         .afterApp = afterApp,
@@ -497,11 +511,12 @@ const update_usage =
     \\
     \\Brings this install up to date from where it came from. A release install
     \\moves to the latest published release (or --version), downloaded from the
-    \\base its install record names; --release-base names a mirror, and the
-    \\record keeps it. A mirror serves both the archives and their sums: using
-    \\one trusts it. A development install is rebuilt from the checkout that
-    \\built it (--pull fast-forwards that checkout first). Never moves an
-    \\install backwards unless --allow-downgrade.
+    \\base its install record names (GitHub Releases unless it names a mirror);
+    \\--release-base names a mirror, either of GitHub's releases page or of
+    \\CloudBase's latest.txt layout, and the record keeps it. A mirror serves both
+    \\the archives and their sums: using one trusts it. A development install is
+    \\rebuilt from the checkout that built it (--pull fast-forwards that checkout
+    \\first). Never moves an install backwards unless --allow-downgrade.
     \\Refuses while sessions run from the install (--ignore-running overrides
     \\that, except on Windows) and stops this install's TinyKG service.
     \\--check reports and changes nothing: exit 0 when there is nothing to do,
@@ -579,7 +594,74 @@ fn runUpdate(args: *std.process.Args.Iterator, init: std.process.Init, allocator
     return 0;
 }
 
-fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void {
+const uninstall_usage =
+    \\usage: metacodes uninstall
+    \\
+    \\Removes this install, including a state root inside its prefix. An outside
+    \\state root is kept. Only this install's own launcher is removed. The command
+    \\refuses while another session runs from the install, and stops this
+    \\install's TinyKG service itself. With an outside state root, it also refuses
+    \\while the old <prefix>/state still has files: move that state elsewhere or
+    \\delete it first. On Windows, the files this command itself holds are removed
+    \\by a cleanup process after it exits, which records the result in
+    \\%TEMP%\metacodes-uninstall-<pid>.log.
+    \\
+;
+
+fn runUninstall(args: *std.process.Args.Iterator, init: std.process.Init, allocator: std.mem.Allocator) u8 {
+    const uninstall = @import("app/uninstall.zig");
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            dumpWrite(uninstall_usage);
+            return 0;
+        }
+        std.debug.print("error: unknown uninstall argument '{s}'\n{s}", .{ arg, uninstall_usage });
+        return 2;
+    }
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const exe = @import("platform").paths.selfExeRealPath(&exe_buf) orelse {
+        std.debug.print("error: cannot locate this executable\n", .{});
+        return 1;
+    };
+    const prefix = @import("metacodes-base").util.state_root.prefixOf(exe) orelse {
+        std.debug.print("error: this executable is not inside an install (<prefix>/bin/metacodes)\n", .{});
+        return 1;
+    };
+    var log: std.Io.Writer.Allocating = .init(allocator);
+    defer log.deinit();
+    _ = uninstall.run(allocator, init.io, .{
+        .prefix = prefix,
+        .executable = exe,
+        .launcher = @import("platform").paths.launcherEnv(),
+    }, &log.writer) catch |err| {
+        dumpWrite(log.written());
+        const hint: []const u8 = switch (err) {
+            error.UnsafePrefix => "refusing to remove a filesystem root",
+            error.NotAnInstall => "no valid metacodes install record belongs to this executable",
+            error.InvalidInstallRecord => "the install record is damaged; repair it with `metacodes update` first",
+            error.ProcessesRunning => "stop the processes listed above and run uninstall again",
+            error.ProcessScanFailed => "processes from this install could not be listed; nothing was removed",
+            error.PreviousStateRemains => "the install's previous state directory still has files; nothing was removed",
+            error.ServiceDidNotStop => "this install's TinyKG service did not stop; nothing was removed",
+            error.CurrentDirectoryInside => "run uninstall from a directory outside the install; nothing was removed",
+            error.RemovalIncomplete => "the files listed above could not be removed; close what uses them and run uninstall again",
+            error.CleanupNotStarted => "the cleanup process for the files this command holds could not start; run uninstall again",
+            else => "",
+        };
+        std.debug.print("error: uninstall failed ({s}){s}{s}\n", .{ @errorName(err), if (hint.len > 0) ": " else "", hint });
+        return 1;
+    };
+    dumpWrite(log.written());
+    return 0;
+}
+
+fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void {
+    const tui = tui_handoff.target(allocator);
+    offerUpdate(init, allocator, state_root, tui != null);
+    if (tui) |path| tui_handoff.handOver(allocator, path, startup.invokedCommand(allocator));
+}
+
+fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8, handing_over: bool) void {
     const update_notice = @import("app/update_notice.zig");
     if (state_root.len == 0 or !terminal_prompt.interactive()) return;
     if (std.c.getenv("METACODES_NO_PROBE") != null or std.c.getenv(update_notice.opt_out_env) != null) return;
@@ -601,7 +683,8 @@ fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root:
             .skip => {},
         }
     }
-    if (update_notice.due(found, cache, util_time.nowUnix())) update_notice.startCheck(found, state_root, cache);
+    if (!update_notice.due(found, cache, util_time.nowUnix())) return;
+    if (handing_over) update_notice.startCheckOutliving(found, state_root, cache) else update_notice.startCheck(found, state_root, cache);
 }
 
 fn installOfferedUpdate(init: std.process.Init, allocator: std.mem.Allocator, prefix: []const u8, state_root: []const u8) bool {
@@ -623,7 +706,7 @@ fn updateHint(err: anyerror) []const u8 {
     return switch (err) {
         error.NotAnInstall => "this executable has no install record beside it (etc/metacodes/install.json); install with scripts/install.sh, or `metacodes install --prefix <dir>` from a release unit",
         error.InvalidInstallRecord => "the install record is unreadable; reinstall with scripts/install.sh over the same prefix (its state is kept)",
-        error.InvalidUpdateSource => "the install record's update_source is not a valid source; reinstall with scripts/install.sh (--release-base <mirror>, or --dev from the checkout) to rewrite it",
+        error.InvalidUpdateSource => "the install record's update_source is not a valid source; reinstall with scripts/install.sh (--release-base <base>, or --dev from the checkout) to rewrite it",
         error.NoCheckoutRecorded => "this is a development install that records no checkout; run scripts/install.sh --dev in its checkout once, and update works from then on",
         error.OptionNotForSource => "--pull applies to a development install, --version and --release-base to a release install",
         error.CheckWithPull => "--check changes nothing, so it cannot --pull; run `git pull` in the checkout, then --check",
@@ -640,7 +723,9 @@ fn updateHint(err: anyerror) []const u8 {
         error.StagedUnitMismatch => "the downloaded release is not what its name says (above); nothing was changed",
         error.InstallFailed => "the installer failed (above); rerun `metacodes update` to finish",
         error.ProcessScanFailed => "cannot list the running processes, so the update cannot tell whether the install is in use",
-        error.NoLatestTag => "the base's /latest does not redirect to a release tag; is --release-base a mirror of the releases page?",
+        error.NoLatestTag => "the release base names no latest release (above): it has no latest.txt, and its /latest does not redirect to a release tag; nothing was changed",
+        error.MalformedLatestManifest => "the release base's latest.txt is not a format=1 manifest of a stable release whose files share one https download root (above); nothing was changed",
+        error.MissingOnMirror => "the release base does not have a file of this release and answered with a page or unreadable text instead (above, with its URL); the mirror is incomplete or behind. Nothing was changed; name another --release-base or wait for the mirror",
         error.HttpStatus, error.ConnectFailed, error.TransferFailed => "the release could not be fetched (curl's message above); nothing was changed. Behind a proxy set https_proxy; or name a mirror with --release-base",
         error.DigestMismatch => "a download does not match the release's SHA256SUMS; nothing was changed",
         error.NoCliAsset => "the release has no archive for this platform",
@@ -679,7 +764,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     _ = args.next(); // 跳过 argv[0](程序名)
     for (0..leading) |_| _ = args.next(); // a leading --state-dir, already applied
     const cmd = args.next() orelse return null;
-    const subcommands = [_][]const u8{ "bench", "install", "logout", "login", "mcp", "providers", "terminal-setup", "update" };
+    const subcommands = [_][]const u8{ "bench", "install", "logout", "login", "mcp", "providers", "terminal-setup", "uninstall", "update" };
     for (subcommands) |name| {
         if (std.mem.eql(u8, cmd, name)) break;
     } else return null;
@@ -690,6 +775,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     if (std.mem.eql(u8, cmd, "install")) return runInstall(&args, allocator, init.io);
     // `update` repairs an install whose state root may be broken, like `doctor`.
     if (std.mem.eql(u8, cmd, "update")) return runUpdate(&args, init, allocator);
+    if (std.mem.eql(u8, cmd, "uninstall")) return runUninstall(&args, init, allocator);
     if (std.mem.eql(u8, cmd, "bench")) {
         std.debug.print("{s}", .{bench_moved});
         return 2;
@@ -2096,6 +2182,7 @@ fn printHelp() void {
         \\         [--no-sdk] [--ignore-running] [--json]
         \\                        Bring this install up to date: the latest release (from its recorded
         \\                        mirror, if any), or a rebuild of the checkout a development install came from
+        \\  uninstall               Remove this install and its own launcher; an outside state root is kept
         \\  -p, --print <prompt>  Headless: run one prompt and exit (no REPL)
         \\  -                     Headless: read prompt from stdin
         \\  --json                Headless: emit NDJSON result event
@@ -2194,6 +2281,9 @@ fn printHelp() void {
         \\                        argument to also apply to subcommands; else METACODES_HOME,
         \\                        <prefix>/etc/metacodes/install.json, ~/.metacodes)
         \\  --no-theme            Disable colors
+        \\  --zig-tui             Keep the built-in terminal interface instead of metacodes-tui beside this
+        \\                        executable (env METACODES_TUI=zig); arguments metacodes-tui does not take
+        \\                        start the built-in one as well
         \\  --verbose             Verbose output
         \\  --lsp                 Enable language server integration (default; overrides an earlier --no-lsp)
         \\  --no-lsp              Disable language server integration (Edit/Write diagnostics, CodeMap,
@@ -2297,6 +2387,7 @@ test {
     _ = &@import("app/unit_archive.zig");
     _ = &@import("app/release_fetch.zig");
     _ = &@import("app/update.zig");
+    _ = &@import("app/uninstall.zig");
     _ = &@import("app/update_notice.zig");
     _ = &@import("repl/feedback_flow.zig");
     _ = &@import("app/terminal_setup/jsonc.zig");
@@ -2312,6 +2403,7 @@ test {
     _ = &@import("web/abi_host.zig");
     _ = &@import("kernel_auth.zig");
     _ = &@import("runner_forward.zig");
+    _ = &@import("tui_handoff.zig");
     _ = &@import("host_shutdown.zig");
     _ = &@import("permission_names.zig");
     _ = &@import("repl/loop.zig");

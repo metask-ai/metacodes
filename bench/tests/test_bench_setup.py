@@ -2362,7 +2362,7 @@ class SuiteOnExecutorTest(SetupFixture):
             cli.main(["info", "--state-dir", str(self.state), "--url", client.url])
         text = out.getvalue()
         self.assertIn("执行机器：relay-4090", text)
-        self.assertIn("竞赛数学：", text)
+        self.assertIn("模型基座参考：", text)
         self.assertIn(f"执行机器：relay-4090（SSH bench@10.126.126.1:22） · Bench {bench.VERSION}：已就绪", text)
 
     def test_registry_suite_runs_on_ssh_executor_into_the_store(self):
@@ -2396,7 +2396,7 @@ class SuiteOnExecutorTest(SetupFixture):
         # Synced back, ingested by the worker: the store serves it without files.
         self.assertFalse((manager.jobs_dir / names[0]).exists())
         view = client.request("api/job?name=" + names[0])
-        self.assertEqual((view["suite"], view["category_name"]), ("aime-2025", "竞赛数学"))
+        self.assertEqual((view["suite"], view["category_name"]), ("aime-2025", "模型基座参考"))
         self.assertEqual(view["summary"]["counts"]["pass"], 1)
 
     def test_hub_suite_on_ssh_executor_drops_the_org_prefix(self):

@@ -638,7 +638,7 @@ pub const Proposal = struct {
         errdefer job.stop();
         const arena = job.arena_state.allocator();
 
-        const segments = try interview.parseSegments(arena, text);
+        const segments = try interview.parseSegments(arena, try arena.dupe(u8, text));
         const repo = try merge_back.toplevel(arena, workspace, null);
         var cfg = try validated(config.merge(try configuredLayer(arena, view.seat.state_root, repo), segments.seats));
         try requireExternalState(arena, view.seat.state_root, repo);

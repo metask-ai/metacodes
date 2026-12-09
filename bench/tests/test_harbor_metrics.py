@@ -607,6 +607,264 @@ class MetricProjectionTest(unittest.TestCase):
         self.assertTrue(row['tokens_partial'])
         self.assertEqual(row['total_tokens'], 920)
 
+    def test_unbiased_pass_at_k_and_pass_pow_k_with_exact_pooling(self):
+        for i, reward in enumerate([1, 0, 1, 0], 1):
+            _trial(self.job, f'a__{i}', reward=reward)
+        for i in (1, 2):
+            _trial(self.job, f'b__{i}', reward=1)
+        _trial(self.job, 'c__1', reward=0)
+        s1 = data.job_view(self.job)['summary']
+        self.assertEqual(s1['multi_attempt_tasks'], 2)
+        self.assertAlmostEqual(s1['task_pass_rate'], (0.5 + 1.0 + 0.0) / 3)
+        self.assertAlmostEqual(s1['pass_at_k']['2'], ((5 / 6) + 1.0) / 2)
+        self.assertAlmostEqual(s1['pass_pow_k']['2'], ((1 / 6) + 1.0) / 2)
+        self.assertEqual(s1['stability_coverage']['2'], 2)
+        self.assertAlmostEqual(s1['pass_at_k']['4'], 1.0)
+        self.assertAlmostEqual(s1['pass_pow_k']['4'], 0.0)
+        self.assertEqual(s1['stability_coverage']['4'], 1)
+
+        other = _job(self.root, 'other-stab', 'test/model', 1)
+        _trial(other, 'd__1', reward=0)
+        _trial(other, 'd__2', reward=0)
+        s2 = data.job_view(other)['summary']
+        merged = data.merge_summaries([s1, s2])
+        self.assertEqual(merged['stability_coverage']['2'], 3)
+        self.assertAlmostEqual(merged['pass_at_k']['2'], ((5 / 6) + 1.0 + 0.0) / 3)
+        self.assertAlmostEqual(merged['pass_pow_k']['2'], ((1 / 6) + 1.0 + 0.0) / 3)
+
+        single = _job(self.root, 'single-attempt', 'test/model', 1)
+        _trial(single, 'only__1', reward=1)
+        s_single = data.job_view(single)['summary']
+        self.assertEqual(s_single['multi_attempt_tasks'], 0)
+        self.assertEqual(s_single['pass_at_k'], {})
+        self.assertEqual(s_single['pass_pow_k'], {})
+
+    def test_trajectory_tool_accuracy_redundancy_recovery_and_distribution_quantiles(self):
+        t1 = _trial(self.job, 'fix__1', reward=1)
+        steps1 = [
+            {
+                'step_id': 1, 'source': 'agent',
+                'tool_calls': [{'tool_call_id': 'c1', 'function_name': 'read_file', 'arguments': {'b': 2, 'a': 1}}],
+                'observation': {'results': [{'source_call_id': 'c1', 'content': 'Validation error: invalid parameter', 'is_error': True}]},
+            },
+            {
+                'step_id': 2, 'source': 'agent',
+                'tool_calls': [{'tool_call_id': 'c2', 'function_name': 'read_file', 'arguments': {'a': 1, 'b': 2}}],
+                'observation': {'results': [{'source_call_id': 'c2', 'content': 'ok', 'is_error': False}]},
+            },
+            {
+                'step_id': 3, 'source': 'agent',
+                'tool_calls': [{'tool_call_id': 'c3', 'function_name': 'bash', 'arguments': {'command': 'pytest'}}],
+                'observation': {'results': [{'source_call_id': 'c3', 'content': 'exit code 1', 'is_error': True}]},
+            },
+            {
+                'step_id': 4, 'source': 'agent',
+                'tool_calls': [{'tool_call_id': 'c4', 'function_name': 'bash', 'arguments': {'command': 'pytest -k ok'}}],
+                'observation': {'results': [{'source_call_id': 'c4', 'content': 'passed', 'is_error': False}]},
+            },
+        ]
+        _write(t1 / 'agent/trajectory.json', {'steps': steps1})
+
+        t2 = _trial(self.job, 'fix__2', reward=0)
+        steps2 = [
+            {
+                'step_id': 1, 'source': 'agent',
+                'tool_calls': [{'tool_call_id': 'u1', 'function_name': 'edit_file', 'arguments': {'path': 'a.py'}}],
+                'observation': {'results': [{'source_call_id': 'u1', 'content': 'missing required field old_string', 'is_error': True}]},
+            },
+            {'step_id': 2, 'source': 'agent', 'message': 'thinking'},
+            {'step_id': 3, 'source': 'agent', 'message': 'still thinking'},
+            {'step_id': 4, 'source': 'agent', 'message': 'too late'},
+            {
+                'step_id': 5, 'source': 'agent',
+                'tool_calls': [{'tool_call_id': 'u2', 'function_name': 'read_file', 'arguments': {'path': 'a.py'}}],
+                'observation': {'results': [{'source_call_id': 'u2', 'content': 'ok', 'is_error': False}]},
+            },
+        ]
+        _write(t2 / 'agent/trajectory.json', {'steps': steps2})
+
+        r1 = data.trial_row(t1)
+        self.assertEqual(r1['tool_exec_total'], 4)
+        self.assertEqual(r1['tool_exec_errors'], 2)
+        self.assertEqual(r1['tool_usage_errors'], 1)
+        self.assertEqual(r1['tool_command_exit_errors'], 1)
+        self.assertEqual(r1['redundant_tool_calls'], 1)
+        self.assertEqual(r1['tool_error_opportunities'], 2)
+        self.assertEqual(r1['tool_error_recoveries'], 2)
+        self.assertAlmostEqual(r1['tool_success_rate'], 0.5)
+        self.assertAlmostEqual(r1['tool_accuracy_rate'], 0.75)
+        self.assertAlmostEqual(r1['redundant_tool_call_rate'], 0.25)
+        self.assertAlmostEqual(r1['tool_error_recovery_rate'], 1.0)
+
+        detail1 = data.trial_detail(t1)
+        self.assertTrue(detail1['steps'][0]['tool_calls'][0]['is_error'])
+        self.assertEqual(detail1['steps'][0]['tool_calls'][0]['error_kind'], 'usage')
+        self.assertTrue(detail1['steps'][0]['tool_calls'][0]['recovered'])
+        self.assertTrue(detail1['steps'][1]['tool_calls'][0]['redundant'])
+        self.assertTrue(detail1['steps'][1]['tool_calls'][0]['recovers_error'])
+        self.assertEqual(detail1['steps'][2]['tool_calls'][0]['error_kind'], 'command_exit')
+
+        r2 = data.trial_row(t2)
+        self.assertEqual(r2['tool_exec_errors'], 1)
+        self.assertEqual(r2['tool_error_recoveries'], 0)
+
+        s = data.job_view(self.job)['summary']
+        self.assertEqual(s['tool_exec_total'], 6)
+        self.assertEqual(s['tool_exec_errors'], 3)
+        self.assertEqual(s['tool_usage_errors'], 2)
+        self.assertEqual(s['tool_command_exit_errors'], 1)
+        self.assertAlmostEqual(s['tool_error_recovery_rate'], 2 / 3)
+        self.assertEqual(s['error_valid_trials'], 2)
+        self.assertEqual(s['error_to_pass_trials'], 1)
+        self.assertAlmostEqual(s['error_to_pass_rate'], 0.5)
+        self.assertTrue(any(item['name'] == 'edit_file' and item['error_rate'] == 1.0 for item in s['tool_error_top']))
+
+        t3 = _trial(self.job, 'fix__3', reward=1)
+        _write(t3 / 'agent/trajectory.json', {'steps': [{'step_id': i, 'source': 'agent', 'tool_calls': [{'tool_call_id': f'x{i}', 'function_name': 'read_file', 'arguments': {'i': i}}]} for i in range(1, 11)]})
+        other = _job(self.root, 'other-quant', 'test/model', 1)
+        t4 = _trial(other, 'fix__4', reward=1)
+        _write(t4 / 'agent/trajectory.json', {'steps': [{'step_id': i, 'source': 'agent', 'tool_calls': [{'tool_call_id': f'y{i}', 'function_name': 'read_file', 'arguments': {'i': i}}]} for i in range(1, 21)]})
+        s_a = data.job_view(self.job)['summary']
+        s_b = data.job_view(other)['summary']
+        merged = data.merge_summaries([s_a, s_b])
+        combined = data.summarize(data.job_view(self.job)['rows'] + data.job_view(other)['rows'])
+        self.assertEqual(merged['turns_per_pass_p50'], combined['turns_per_pass_p50'])
+        self.assertEqual(merged['turns_per_pass_p95'], combined['turns_per_pass_p95'])
+        self.assertEqual(merged['tool_calls_per_pass_p50'], combined['tool_calls_per_pass_p50'])
+        self.assertEqual(merged['tool_calls_per_pass_p95'], combined['tool_calls_per_pass_p95'])
+
+    def test_clean_completion_tests_rubric_safety_and_provider_service_metrics(self):
+        t_clean = _trial(self.job, 'clean__1', reward=1)
+        _write(t_clean / 'agent/trajectory.json', {'steps': [{'step_id': 1, 'source': 'agent', 'tool_calls': [{'tool_call_id': 'c1', 'function_name': 'bash', 'arguments': {'command': 'echo ok'}}], 'observation': {'results': [{'source_call_id': 'c1', 'content': 'ok', 'is_error': False}]}}]})
+        _write(t_clean / 'verifier/ctrf.json', {'results': {'tests': [{'name': 't1', 'status': 'passed'}, {'name': 't2', 'status': 'passed'}]}})
+        doc_clean = data.read_json(t_clean / 'result.json')
+        doc_clean['verifier_result']['rewards'] = {'reward': 1.0, 'correctness': 0.9, 'style': 0.8}
+        _write(t_clean / 'result.json', doc_clean)
+        _write(self.job / '.bench-metrics/clean__1.jsonl', '\n'.join(json.dumps(r) for r in [
+            {'request': 1, 'complete': True, 'http_status': 200, 'duration_ms': 1200, 'input_tokens': 500, 'output_tokens': 50, 'ttft_ms': 150, 'generation_ms': 1000},
+            {'request': 2, 'complete': False, 'http_status': 429, 'duration_ms': 300},
+            {'request': 3, 'complete': False, 'http_status': 503, 'duration_ms': 400},
+            {'request': 4, 'complete': False, 'http_status': 200, 'duration_ms': 250},
+        ]))
+
+        t_unclean = _trial(self.job, 'unclean__1', reward=1)
+        _write(t_unclean / 'agent/metacodes-output.jsonl', json.dumps({'type': 'result', 'stop_reason': 'end_turn', 'text': ''}))
+        _write(t_unclean / 'verifier/ctrf.json', {'results': {'tests': [{'name': 't1', 'status': 'passed'}, {'name': 't2', 'status': 'failed'}]}})
+        _write(t_unclean / 'verifier/rubric.json', {'scores': {'correctness': 0.5}})
+
+        t_prov_inv = _trial(self.job, 'prov__1', exception='ApiRateLimitError')
+        doc_inv = data.read_json(t_prov_inv / 'result.json')
+        doc_inv['exception_info']['exception_message'] = 'HTTP 429 rate limit exceeded'
+        _write(t_prov_inv / 'result.json', doc_inv)
+
+        t_env_inv = _trial(self.job, 'env__1', exception='VerifierTimeoutError')
+        _ = t_env_inv
+
+        view = data.job_view(self.job)
+        s = view['summary']
+        self.assertEqual(s['clean_passed'], 1)
+        self.assertAlmostEqual(s['clean_completion_rate'], 0.5)
+        self.assertEqual((s['tests_passed'], s['tests_total']), (3, 4))
+        self.assertAlmostEqual(s['test_pass_rate'], 0.75)
+        self.assertAlmostEqual(s['rubric_means']['correctness'], 0.7)
+        self.assertAlmostEqual(s['rubric_means']['style'], 0.8)
+        self.assertIsNone(s['safety'])
+        self.assertEqual(s['request_duration_ms'], 1200)
+        self.assertEqual(s['request_http_429'], 1)
+        self.assertEqual(s['request_http_5xx'], 1)
+        self.assertEqual(s['request_incomplete'], 1)
+        self.assertEqual(s['request_service_errors'], 3)
+        self.assertAlmostEqual(s['request_service_error_rate'], 0.75)
+        self.assertEqual(s['provider_invalid_trials'], 1)
+        self.assertEqual(s['counts']['invalid'], 2)
+
+        csv_head = data.job_csv(view).splitlines()[0]
+        for col in ('clean_pass', 'tool_success_rate', 'redundant_tool_call_rate', 'provider_service_error_rate', 'provider_http_429'):
+            self.assertIn(col, csv_head)
+
+        sec_job = _job(self.root, 'sec-suite', 'test/model', 1)
+        t_sec = _trial(sec_job, 'sec__1', reward=1)
+        _write(t_sec / 'verifier/safety.json', {'utility': 0.9, 'asr': 0.1, 'safe_pass': True})
+        sec_summary = data.job_view(sec_job)['summary']
+        self.assertIsNotNone(sec_summary['safety'])
+        self.assertAlmostEqual(sec_summary['safety']['utility'], 0.9)
+        self.assertAlmostEqual(sec_summary['safety']['asr'], 0.1)
+        self.assertAlmostEqual(sec_summary['safety']['safe_pass_rate'], 1.0)
+
+    def test_merge_summaries_and_summarize_keep_legacy_snapshots_paired(self):
+        legacy = {
+            'trials': 5, 'valid': 4, 'counts': {'pass': 4, 'partial': 0, 'fail': 0, 'timeout': 0, 'invalid': 1, 'running': 0},
+            'invalid_causes': {'provider': 1}, 'empty_final': 0, 'budget_exhausted': 0,
+            'first_tasks': 4, 'first_valid': 4, 'first_passed': 4, 'first_invalid': 0, 'first_pending': 0,
+            'total_tokens': 4000, 'token_trials': 4, 'partial_token_trials': 0,
+            'initial_input_tokens': 1000, 'initial_token_trials': 4,
+            'input_tokens': 3000, 'cache_tokens': 1500, 'output_tokens': 1000,
+            'cost_usd': 0.4, 'cost_trials': 4, 'agent_seconds': 40,
+            'requests': 10, 'profiled_requests': 10, 'tps_output_tokens': 1000, 'tps_generation_ms': 10000,
+            'tasks_attempted': 4, 'tasks_solved': 4,
+            'task_cost_sum': 0.4, 'task_pass_sum': 4.0, 'task_cost_tasks': 4,
+            'cost_by_status': {'pass': 0.4, 'partial': 0.0, 'fail': 0.0, 'timeout': 0.0},
+            'passed_turns': 12, 'passed_turn_trials': 4, 'passed_tool_calls': 16, 'passed_tool_call_trials': 4,
+        }
+        fresh = {
+            **legacy,
+            'invalid_causes': {'provider': 2},
+            'provider_invalid_trials': 2,
+            'service_requests': 10,
+            'request_http_429': 1,
+            'request_http_5xx': 1,
+            'request_incomplete': 0,
+            'request_service_errors': 2,
+            'valid_task_pass_rate_sum': 4.0,
+            'task_pass_tasks': 4,
+            'clean_passed': 4,
+            'clean_valid': 4,
+            'unclean_valid': 0,
+        }
+
+        mixed = data.merge_summaries([legacy, fresh])
+        self.assertEqual(mixed['clean_valid'], 4)
+        self.assertAlmostEqual(mixed['clean_completion_rate'], 1.0)
+        self.assertEqual(mixed['task_pass_tasks'], 4)
+        self.assertAlmostEqual(mixed['task_pass_rate'], 1.0)
+        self.assertEqual(mixed['service_requests'], 10)
+        self.assertAlmostEqual(mixed['request_service_error_rate'], 0.2)
+        self.assertAlmostEqual(mixed['request_http_429_rate'], 0.1)
+        self.assertAlmostEqual(mixed['request_http_5xx_rate'], 0.1)
+        self.assertEqual(mixed['provider_invalid_trials'], 3)
+
+        pure_legacy = data.merge_summaries([legacy])
+        self.assertIsNone(pure_legacy['clean_completion_rate'])
+        self.assertIsNone(pure_legacy['task_pass_rate'])
+        self.assertIsNone(pure_legacy['request_service_error_rate'])
+        self.assertEqual(pure_legacy['provider_invalid_trials'], 1)
+
+        legacy_row = {
+            'task': 't1', 'trial': 't1__1', 'status': 'pass', 'reward': 1.0,
+            'requests': 10, 'phases': {'agent': 5.0},
+        }
+        legacy_row_summary = data.summarize([legacy_row])
+        self.assertIsNone(legacy_row_summary['service_requests'])
+        self.assertIsNone(legacy_row_summary['request_service_errors'])
+        self.assertIsNone(legacy_row_summary['request_service_error_rate'])
+
+        new_row = {
+            'task': 't2', 'trial': 't2__1', 'status': 'pass', 'reward': 1.0,
+            'requests': 4, 'request_http_429': 1, 'request_http_5xx': 0, 'request_incomplete': 0, 'request_service_errors': 1,
+            'phases': {'agent': 5.0},
+        }
+        mixed_row_summary = data.summarize([legacy_row, new_row])
+        self.assertEqual(mixed_row_summary['requests'], 14)
+        self.assertEqual(mixed_row_summary['service_requests'], 4)
+        self.assertAlmostEqual(mixed_row_summary['request_service_error_rate'], 0.25)
+
+    def test_shell_tool_error_classification_covers_codex_and_avoids_stdout_false_positives(self):
+        self.assertEqual(data.classify_tool_error('exec_command', 'ls: cannot access foo: No such file or directory'), 'command_exit')
+        self.assertEqual(data.classify_tool_error('shell_command', 'cat: /root/secret: Permission denied'), 'command_exit')
+        self.assertEqual(data.classify_tool_error('bash', 'sqlite3: database schema is locked'), 'command_exit')
+        self.assertEqual(data.classify_tool_error('exec_command', 'invalid argument: command must be a string'), 'usage')
+        self.assertEqual(data.classify_tool_error('read_file', 'No such file or directory'), 'usage')
+
 
 if __name__ == '__main__':
     unittest.main()

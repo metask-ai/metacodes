@@ -55,10 +55,10 @@ metacodes [--state-dir DIR] update [--check] [--version X.Y.Z]
 
 | Option | Meaning |
 |---|---|
-| (none) | release install: the release `<base>/latest` redirects to. Development install: rebuild the checkout as it is |
+| (none) | release install: the latest release its base names (§4.2 step 2). Development install: rebuild the checkout as it is |
 | `--check` | report what would happen and change nothing. When an update or repair is available it also lists the sessions that would refuse it and the TinyKG service a real run would stop (§4.1 step 4). Exit 0 when there is nothing to do, 3 when an update or repair is available, sessions or not |
 | `--version X.Y.Z` | release install only: that published release instead of the latest |
-| `--release-base URL` | release install only: a mirror of `https://github.com/metask-ai/metacodes/releases` with the same `latest` and `download/<tag>/<asset>` layout. It is recorded, so later updates use it too (§3) |
+| `--release-base URL` | release install only: a mirror, either of `https://github.com/metask-ai/metacodes/releases` with the same `latest` and `download/<tag>/<asset>` layout, or with CloudBase's `latest.txt` layout (§4.2 step 2, §14). It is recorded, so later updates use it too (§3). `scripts/install.sh --release-base` downloads only from the releases-page layout |
 | `--pull` | development install only: `git pull --ff-only` in the checkout first |
 | `--allow-downgrade` | let `--version` name an older release, or a checkout carry an older version, than the one installed |
 | `--no-sdk` | do not refresh the AgentCore SDK even though the install has one; the installed SDK stays |
@@ -139,7 +139,10 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
   - A checkout is an absolute path.
 - **Who passes them.**
   - `install.sh` passes `--release-base <the base it downloaded from>` for a
-    published release, and `--checkout <checkout>` with `--dev`.
+    published release, and `--checkout <checkout>` with `--dev`. With an
+    archive it passes the `--release-base` it was given, if any: the CloudBase
+    installer, which downloads the archive itself, names
+    `https://metacode.metask-ai.com/metacodes` this way (§14).
   - `install.ps1 -ReleaseBase URL` passes it through. That script installs
     an archive and downloads nothing, so the user names the mirror the
     archive came from.
@@ -210,12 +213,31 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
 ### 4.2 A release install
 
 1. **Base** by the precedence in §3.
-2. **Tag.** With `--version`, use it. Otherwise GET `<base>/latest`
-   without following the redirect and take the tag from
-   `Location: …/tag/<tag>`. This is the same request `install.sh` makes: it
-   is not the API and has no rate limit. The tag must be a bare stable
-   `X.Y.Z`, the only form `release.yml` publishes. Drafts and pre-releases
-   are never `latest`.
+2. **Tag and files.** A base has one of two layouts
+   (`release_fetch.Layout`):
+   - **A releases page** (GitHub, the default, and its mirrors): GET
+     `<base>/latest` without following the redirect and take the tag from
+     `Location: …/tag/<tag>`. This is the same request `install.sh` makes:
+     it is not the API and has no rate limit. The files are
+     `<base>/download/<tag>/<file>`.
+   - **`latest.txt`** (CloudBase, `https://metacode.metask-ai.com/metacodes`):
+     GET `<base>/latest.txt`, a `format=1` manifest with `version=X.Y.Z` and
+     `<name>\t<url>\t<sha256>` lines. Every URL must read
+     `<root>/v<version>/<file>` with one shared `<root>`, an `https://` URL
+     (`http://` only when the base itself is loopback). The release's files,
+     `--version` included, are `<root>/v<tag>/<file>`; for CloudBase that
+     root is `https://downloads.metask-ai.com/metacodes`.
+
+   GitHub's base is a releases page and CloudBase's a `latest.txt` base. Any
+   other base is asked for `latest.txt` first, quietly; a 4xx/5xx answer, a
+   page, or a body that does not start with `format=` makes it a releases
+   page. A `format=` body that is not a valid manifest is refused
+   (`MalformedLatestManifest`), and so is a failure to connect. With
+   `--version` no request is made here: the files are found after the plan
+   (step 3) and after `--check` has stopped, so an install that is up to
+   date, a refused downgrade and `--check` decide without a request. The tag
+   must be a bare stable `X.Y.Z`, the only form `release.yml` publishes.
+   Drafts and pre-releases are never `latest`.
 3. **Plan.** `planRelease(installed, intact, target, explicit,
    allow_downgrade)` is a pure function with a table test:
 
@@ -232,7 +254,8 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
    record version and the manifest version, so a half-finished upgrade is
    completed, never undone. The order is `install.zig` `isOlder`, made
    public. Update does not get a fourth implementation of semver order.
-4. **Fetch `metacodes-<tag>-SHA256SUMS`** (at most 64 KiB). Parse it
+4. **Fetch `metacodes-<tag>-SHA256SUMS`** (at most 64 KiB) from the
+   release's files (step 2). Parse it
    strictly: `<64 lowercase hex>  <name>` lines, no duplicate names. Select:
    - the CLI asset `metacodes-<tag>-<target.id>.tar.gz` (`.zip` on Windows),
      which is required;
@@ -263,8 +286,11 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
    `<unit>/bin/metacodes install --prefix <prefix> --upgrade [--sdk <bundle>]
    [--release-base <base>] [--allow-downgrade]`, with stdin closed, output
    relayed, and the environment inherited.
-   - **No `--state-dir`:** the installer keeps the recorded root
-     (`install.zig` `previousStateRoot`).
+   - **No `--state-dir` and no `--shared-state`:** the installer keeps the
+     recorded root (`install.zig` `previousStateRoot`), including the
+     relative `state` that `scripts/install.sh` and `install.ps1` would
+     replace with `~/.metacodes`
+     ([INSTALL_DESIGN.md](INSTALL_DESIGN.md) §4).
    - **No `--link`:** the launcher execs `<prefix>/bin/metacodes`, and that
      path does not change.
    - **Never `--force`.**
@@ -355,7 +381,17 @@ What update asks of curl, in `Fetcher.baseArgs`:
   archive (the largest 0.6.0 archive is 21 MB), and the size is checked again
   afterwards.
 - **`latest`** is read the way `install.sh` reads it: `-L -I -w
-  '%{url_effective}'`, then `…/tag/<X.Y.Z>`.
+  '%{url_effective}'`, then `…/tag/<X.Y.Z>`. `latest.txt` is a small
+  document, capped like SHA256SUMS.
+- **A page is not a file.** A mirror may answer a file it does not have with
+  `200` and an HTML page (CloudBase serves its "Not found" page with
+  `tcb-spa-fallback`). A `latest.txt`, SHA256SUMS or archive whose bytes
+  start with `<`, and a SHA256SUMS that does not parse, is a missing file
+  (`MissingOnMirror`), never data: the update stops, names the base and the
+  URL, and changes nothing.
+- **The download root** of a `latest.txt` base gets its own protocol
+  policy: `=https`, or `=http,https` without a proxy only when the root is
+  loopback, which a base that is not loopback may not name.
 - **Progress:** curl's progress bar at a terminal, and its error message
   otherwise.
 
@@ -651,8 +687,8 @@ development install (`update_source.kind = checkout`), an installed version
 with a pre-release part, `METACODES_NO_PROBE` and `METACODES_NO_UPDATE_CHECK`.
 
 - **The check runs in the background, once a day.** It asks the install's
-  release base for `/latest` (§5, without curl's messages, which would draw
-  over the TUI) and writes `<state root>/update-check.json`:
+  release base for its latest release (§4.2 step 2, without curl's
+  messages, which would draw over the TUI) and writes `<state root>/update-check.json`:
   `checked_at` (unix seconds), `base`, `latest` and `skipped`. A failed check
   keeps the last `latest` of the same base and waits a day too. Another base,
   or a clock that went back, checks at once.
@@ -678,3 +714,40 @@ with a pre-release part, `METACODES_NO_PROBE` and `METACODES_NO_UPDATE_CHECK`.
 | `apps/cli/src/app/update_notice.zig` | which installs are offered what, the cache file, the background check |
 | `apps/cli/src/app/release_fetch.zig` | `Fetcher.echo_errors` |
 | `apps/cli/src/main.zig` | the notice before an interactive session, and `metacodes update` from it |
+
+## 14. CloudBase as a recorded release base (2026-12-08, #1182)
+
+The CloudBase installer
+(`curl -fsSL https://metacode.metask-ai.com/metacodes/install.sh | sh`)
+installs without reaching GitHub: it reads `latest.txt`, downloads the
+archive from `downloads.metask-ai.com`, and runs that release's `install.sh`
+on the archive. An archive named on the command line recorded nothing, so
+its installs updated from GitHub, and
+`update --release-base https://metacode.metask-ai.com/metacodes` failed with
+`NoLatestTag`: CloudBase has no `/latest` redirect.
+
+- **The default stays GitHub Releases.** A record without `update_source`
+  updates from GitHub, and nothing writes a CloudBase base into a record
+  unless CloudBase was named. CloudBase is published by hand and can lag
+  behind the releases, so it is a mirror an install opts into, not the
+  default.
+- **CloudBase installs record CloudBase.** `install.sh --release-base URL`
+  with an archive passes the base to the unit, which records it. The
+  CloudBase installer passes
+  `--release-base https://metacode.metask-ai.com/metacodes`; that script is
+  maintained outside this repository.
+- **`metacodes update` reads a `latest.txt` base** (§4.2 step 2), the
+  recorded one or one named with `--release-base`.
+- **A mirror that is behind fails loudly.** A missing `latest.txt`, SHA256SUMS
+  or archive, including CloudBase's `200` "Not found" page and a SHA256SUMS
+  that does not parse, stops the update
+  with the base and the URL named (§5). It is never read as data, and never
+  turns into "up to date".
+
+| File | Change |
+|---|---|
+| `apps/cli/src/app/release_source.zig` | `cloudbase_release_base`; `checkBase` for a download root |
+| `apps/cli/src/app/release_fetch.zig` | `Layout`, `Files`, `Fetcher.latest` (the latest tag and where its files are), `Fetcher.releaseFiles` (where a named release's files are), the `latest.txt` parser, and a page read as `MissingOnMirror` |
+| `apps/cli/src/app/update.zig`, `apps/cli/src/app/update_notice.zig` | without `--version`, `Fetcher.latest` names the tag before planning; with `--version`, the plan comes first and `Fetcher.releaseFiles` finds the files only once an upgrade, downgrade or repair outside `--check` needs them. A failure names the base. The update notice uses `Fetcher.latest` |
+| `scripts/install.sh` | `--release-base` with an archive is passed to the unit |
+| `apps/cli/tests/component/update_test.zig`, `scripts/tests/test_install_scripts.py` | a loopback CloudBase stand-in (`latest.txt`, `--version`, `--release-base`, a malformed manifest, and `200` with a fallback page for every missing file, and a SHA256SUMS that does not parse); a fresh install records nothing and asks GitHub; a CloudBase record asks CloudBase; `install.sh` passes `--release-base` with a `.tar.gz` archive. A curl stand-in keeps every test off both hosts |

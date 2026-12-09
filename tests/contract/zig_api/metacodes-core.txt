@@ -428,6 +428,7 @@ metacodes-core.agent_loop.ModelSwitchCompact.previous_model: []const u8
 metacodes-core.agent_loop.ModelSwitchCompact.previous_context_window: u32
 metacodes-core.agent_loop.ModelSwitchCompact.current_context_window: u32
 metacodes-core.agent_loop.ModelSwitchCompact.previous_provider: ?provider_mod.Provider = null
+metacodes-core.agent_loop.ModelSwitchCompact.settled: *bool
 metacodes-core.agent_loop.drainFileChangesForTest: fn drainFileChangesForTest( slots: []tool_exec_mod.Slot, base_ctx: *const @import("context.zig").ToolContext, backend: *const UiBackend, sess: @import("session_id.zig").SessionId, journal: ?*file_change_mod.Journal, allocator: std.mem.Allocator, ) void
 metacodes-core.agent_loop.JobWaitPoll: struct
 metacodes-core.agent_loop.JobWaitPoll.events: []@import("job_registry.zig").JobExitEvent
@@ -692,6 +693,7 @@ metacodes-core.agent_session.SessionConfig.dialect: @import("vendor.zig").Declar
 metacodes-core.agent_session.SessionConfig.api_key: []const u8
 metacodes-core.agent_session.SessionConfig.model: []const u8
 metacodes-core.agent_session.SessionConfig.base_url: ?[]const u8 = null
+metacodes-core.agent_session.SessionConfig.token_renewal: TokenRenewal = .{}
 metacodes-core.agent_session.SessionConfig.model_capabilities: []const image_capability.Declaration = &.{}
 metacodes-core.agent_session.SessionConfig.permission_mode: types.PermissionMode = .default
 metacodes-core.agent_session.SessionConfig.permission_rules: ?permission_settings.RuleSetInput = null
@@ -741,6 +743,7 @@ metacodes-core.agent_session.Route.dialect: @import("vendor.zig").Declaration = 
 metacodes-core.agent_session.Route.api_key: []const u8
 metacodes-core.agent_session.Route.model: []const u8
 metacodes-core.agent_session.Route.base_url: ?[]const u8 = null
+metacodes-core.agent_session.Route.token_renewal: TokenRenewal = .{}
 metacodes-core.agent_session.ModelMutationError: const = error{ SessionBusy, InvalidSessionState, InvalidModel, OutOfMemory, }
 metacodes-core.agent_session.RouteMutationError: const = ModelMutationError || credential_cell.ValidationError || error{ AgentEffortUnsupportedProvider, }
 metacodes-core.agent_session.CredentialUpdateError: const = error{InvalidSessionState} || credential_cell.ReplacementError
@@ -758,6 +761,7 @@ metacodes-core.agent_session.RestoredSessionState.session_id: SessionId
 metacodes-core.agent_session.RestoredSessionState.last_run_id: u64
 metacodes-core.agent_session.RestoredSessionState.last_compact_id: u64
 metacodes-core.agent_session.RestoredSessionState.conversation: *Conversation
+metacodes-core.agent_session.RestoredSessionState.take_conversation: bool = false
 metacodes-core.agent_session.RestoredSessionState.read_after_register: ?struct { ctx: *anyopaque, read: *const fn (*anyopaque, *Conversation) ReadError!void, } = null
 metacodes-core.agent_session.RestoredSessionState.goal: ?*const goal_mod.Goal = null
 metacodes-core.agent_session.RestoredSessionState.ReadError: const = error{ OutOfMemory, TranscriptNotFound, TranscriptExists, SuspendedPermissionModeMismatch, SuspendedModelMismatch, WriteFailed, NoSpaceLeft, ReadFailed, Overflow, InvalidCharacter, LockBusy, PathTooLong, NoParentDir, AccessDenied, NoSpace, OpenFailed, TranscriptTooLarge, TranscriptLineTooLarge, UnexpectedToken, InvalidNumber, InvalidEnumTag, DuplicateField, UnknownField, MissingField, LengthMismatch, SyntaxError, UnexpectedEndOfInput, BufferUnderrun, ValueTooLong, InvalidTranscript, WithdrawnDocumentBlock, SyncFailed, RenameFailed, OverlappingItems, }
@@ -820,6 +824,7 @@ metacodes-core.agent_session.AgentSession.allocator: std.mem.Allocator
 metacodes-core.agent_session.AgentSession.runtime: *AgentRuntime
 metacodes-core.agent_session.AgentSession.session_id: SessionId
 metacodes-core.agent_session.AgentSession.credential: *credential_cell.Cell
+metacodes-core.agent_session.AgentSession.token_renewal: TokenRenewal = .{}
 metacodes-core.agent_session.AgentSession.model: []u8
 metacodes-core.agent_session.AgentSession.base_url: ?[]u8
 metacodes-core.agent_session.AgentSession.openai_protocol: types.OpenAIProtocol
@@ -2058,6 +2063,14 @@ metacodes-core.tool_observation_journal.LoadedRunDispatches.formal_decisions: []
 metacodes-core.tool_observation_journal.LoadedRunDispatches.rule_filters: []const RunRuleFilter
 metacodes-core.tool_observation_journal.LoadedRunDispatches.process_signals: ProcessSignals = .{}
 metacodes-core.tool_observation_journal.LoadedRunDispatches.deinit: fn deinit(self: *LoadedRunDispatches) void
+metacodes-core.tool_observation_journal.RemovalLease: struct
+metacodes-core.tool_observation_journal.RemovalLease.gpa: std.mem.Allocator
+metacodes-core.tool_observation_journal.RemovalLease.path: [:0]u8
+metacodes-core.tool_observation_journal.RemovalLease.lease: Lease
+metacodes-core.tool_observation_journal.RemovalLease.giveUp: fn giveUp(self: *RemovalLease) void
+metacodes-core.tool_observation_journal.RemovalLease.close: fn close(self: *RemovalLease) void
+metacodes-core.tool_observation_journal.RemovalLease.deinit: fn deinit(self: *RemovalLease) void
+metacodes-core.tool_observation_journal.holdForRemoval: fn holdForRemoval(gpa: std.mem.Allocator, session_dir: []const u8) !RemovalLease
 metacodes-core.tool_observation_journal.Journal: struct
 metacodes-core.tool_observation_journal.Journal.mutex: sync.Mutex = .{}
 metacodes-core.tool_observation_journal.Journal.fd: pfs.Fd
@@ -4322,6 +4335,7 @@ metacodes-core.agent_job_registry.AgentJobRegistry.setModel: fn setModel(self: *
 metacodes-core.agent_job_registry.AgentJobRegistry.setLimits: fn setLimits(self: *AgentJobRegistry, source: @import("model_limits.zig").ModelLimitsSource) !void
 metacodes-core.agent_job_registry.AgentJobRegistry.setApiKey: fn setApiKey(self: *AgentJobRegistry, api_key: []const u8) !void
 metacodes-core.agent_job_registry.AgentJobRegistry.setRoute: fn setRoute(self: *AgentJobRegistry, endpoint: Endpoint) error{ OutOfMemory, RegistryClosed }!void
+metacodes-core.agent_job_registry.AgentJobRegistry.setRenewingRoute: fn setRenewingRoute(self: *AgentJobRegistry, endpoint: Endpoint, token_renewal: client_mod.TokenRenewal) error{ OutOfMemory, RegistryClosed }!void
 metacodes-core.agent_job_registry.AgentJobRegistry.runningCount: fn runningCount(self: *AgentJobRegistry) usize
 metacodes-core.agent_job_registry.AgentJobRegistry.runningCountForSession: fn runningCountForSession(self: *AgentJobRegistry, session: SessionId) usize
 metacodes-core.agent_job_registry.AgentJobRegistry.runningCountInScope: fn runningCountInScope(self: *AgentJobRegistry, scope: SessionScope) usize
@@ -4480,7 +4494,7 @@ metacodes-core.transcript.FlushError.io_error
 metacodes-core.transcript.FlushOutcome: union(enum)
 metacodes-core.transcript.FlushOutcome.written
 metacodes-core.transcript.FlushOutcome.failed: FlushError
-metacodes-core.transcript.DeleteError: const = error{ NotFound, NotDirectory, LockBusy, AccessDenied, PathTooLong, DeleteFailed, OutOfMemory, }
+metacodes-core.transcript.DeleteError: const = error{ NotFound, NotDirectory, LockBusy, SessionOpen, AccessDenied, PathTooLong, DeleteFailed, OutOfMemory, }
 metacodes-core.transcript.Writer: struct
 metacodes-core.transcript.Writer.allocator: std.mem.Allocator
 metacodes-core.transcript.Writer.dir: []const u8
@@ -8435,8 +8449,15 @@ metacodes-core.api_credential_cell.Cell.duplicate: fn duplicate(self: *Cell) Cre
 metacodes-core.api_credential_cell.Cell.destroy: fn destroy(self: *Cell) void
 metacodes-core.api_credential_cell.Cell.prepare: fn prepare(self: *Cell, candidate: []const u8) ReplacementError!Replacement
 metacodes-core.api_credential_cell.Cell.header: fn header( self: *Cell, allocator: std.mem.Allocator, scheme: ?auth_header.AuthScheme, ) auth_header.Error!auth_header.Header
+metacodes-core.api_credential_cell.Cell.snapshot: fn snapshot(self: *Cell, allocator: std.mem.Allocator) error{OutOfMemory}!Snapshot
+metacodes-core.api_credential_cell.Cell.replaceIfCurrent: fn replaceIfCurrent(self: *Cell, generation: u64, candidate: []const u8) ReplacementError!bool
 metacodes-core.api_credential_cell.Cell.currentGeneration: fn currentGeneration(self: *Cell) u64
 metacodes-core.api_credential_cell.Cell.matches: fn matches(self: *Cell, candidate: []const u8) bool
+metacodes-core.api_credential_cell.Snapshot: struct
+metacodes-core.api_credential_cell.Snapshot.allocator: std.mem.Allocator
+metacodes-core.api_credential_cell.Snapshot.bytes: []u8
+metacodes-core.api_credential_cell.Snapshot.generation: u64
+metacodes-core.api_credential_cell.Snapshot.erase: fn erase(self: *Snapshot) void
 metacodes-core.api_credential_cell.Replacement: struct
 metacodes-core.api_credential_cell.Replacement.cell: *Cell
 metacodes-core.api_credential_cell.Replacement.bytes: []u8
@@ -11699,6 +11720,7 @@ metacodes-core.mcp_client.Transport.setAbort: fn setAbort(self: *Transport, abor
 metacodes-core.mcp_client.Transport.close: fn close(self: *Transport) void
 metacodes-core.mcp_client.Transport.isHttp: fn isHttp(self: *const Transport) bool
 metacodes-core.mcp_client.Transport.cancelsItself: fn cancelsItself(self: *const Transport) bool
+metacodes-core.mcp_client.Transport.frameTorn: fn frameTorn(self: *const Transport) bool
 metacodes-core.mcp_client.Transport.singleResponse: fn singleResponse(self: *const Transport) bool
 metacodes-core.mcp_client.Transport.requestWritten: fn requestWritten(self: *const Transport) bool
 metacodes-core.mcp_client.Transport.lastHttpStatus: fn lastHttpStatus(self: *const Transport) ?u32
@@ -11771,6 +11793,7 @@ metacodes-core.mcp_client.McpClient.callToolBodyWithHeaders: fn callToolBodyWith
 metacodes-core.mcp_client.McpClient.paginateTools: fn paginateTools(self: *McpClient, abort: ?*const AbortSignal, consumer: anytype) !void
 metacodes-core.mcp_client.McpClient.listTools: fn listTools(self: *McpClient) ![]u8
 metacodes-core.mcp_client.McpClient.listToolsAbortable: fn listToolsAbortable(self: *McpClient, abort: ?*const AbortSignal) ![]u8
+metacodes-core.mcp_client.McpClient.listToolsWithin: fn listToolsWithin(self: *McpClient, abort: ?*const AbortSignal, timeout_ms: u32) ![]u8
 metacodes-core.mcp_client.McpClient.callTool: fn callTool(self: *McpClient, name: []const u8, arguments_json: []const u8) ![]u8
 metacodes-core.mcp_client.McpClient.callToolAbortable: fn callToolAbortable(self: *McpClient, name: []const u8, arguments_json: []const u8, abort: ?*const AbortSignal) ![]u8
 metacodes-core.mcp_client.McpClient.listResources: fn listResources(self: *McpClient) ![]u8
@@ -13667,7 +13690,7 @@ metacodes-core.util_state_root.StateRoot = metacodes-core.transcript.StateRoot
 metacodes-core.util_state_root.Resolved: struct
 metacodes-core.util_state_root.Resolved.path: []const u8
 metacodes-core.util_state_root.Resolved.source: Source
-metacodes-core.util_state_root.Error: const = error{ StateRootNotAbsolute, InstallManifestUnreadable, InstallManifestInvalid, NoStateRoot, PathTooLong, }
+metacodes-core.util_state_root.Error: const = error{ StateRootNotAbsolute, StateRootVerbatimUnsupported, InstallManifestUnreadable, InstallManifestInvalid, NoStateRoot, PathTooLong, }
 metacodes-core.util_state_root.Inputs: struct
 metacodes-core.util_state_root.Inputs.flag: ?[]const u8 = null
 metacodes-core.util_state_root.Inputs.env: ?[]const u8 = null

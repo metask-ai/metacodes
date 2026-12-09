@@ -1,6 +1,7 @@
 //! The update notice of an interactive session (doc/UPDATE_DESIGN.md §13).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const platform = @import("platform");
 const install = @import("install.zig");
 const release_fetch = @import("release_fetch.zig");
@@ -82,6 +83,20 @@ pub fn startCheck(found: ReleaseInstall, state_root: []const u8, cache: Cache) v
     thread.detach();
 }
 
+pub fn startCheckOutliving(found: ReleaseInstall, state_root: []const u8, cache: Cache) void {
+    if (builtin.os.tag == .windows) return startCheck(found, state_root, cache);
+    const first = std.c.fork();
+    if (first < 0) return;
+    if (first == 0) {
+        if (std.c.fork() != 0) std.process.exit(0);
+        const check = Check.create(found, state_root, cache) catch std.process.exit(0);
+        check.run();
+        std.process.exit(0);
+    }
+    var status: c_int = 0;
+    _ = std.c.waitpid(first, &status, 0);
+}
+
 const Check = struct {
     arena: std.heap.ArenaAllocator,
     base: []const u8,
@@ -138,7 +153,8 @@ fn fetchLatest(arena: std.mem.Allocator, base: []const u8) ?[]const u8 {
     var fetcher = release_fetch.Fetcher.init(arena, base, update.user_agent, null) catch return null;
     fetcher.echo_errors = false;
     var report: release_fetch.Report = .{};
-    return fetcher.latestTag(arena, base, &report) catch null;
+    const latest = fetcher.latest(arena, base, &report) catch return null;
+    return latest.tag;
 }
 
 const testing = std.testing;

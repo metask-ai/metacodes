@@ -692,7 +692,7 @@ test('allowSession is asked once per target', { skip, timeout: TIMEOUT }, async 
     onUiRequest: (request) => { asked.push(request.data.candidate.target); return request.allowSession(); },
   });
   await session.run('write three times');
-  assert.deepEqual(asked, [path.join(root, 'a.txt'), path.join(root, 'b.txt')]);
+  assert.deepEqual(asked.map((target) => path.resolve(target)), [path.join(root, 'a.txt'), path.join(root, 'b.txt')]);
 });
 
 test('an ask_question answer reaches the model', { skip, timeout: TIMEOUT }, async (t) => {

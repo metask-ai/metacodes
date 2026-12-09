@@ -57,8 +57,14 @@ metacodes update
 
 This brings the install up to date from where it came from. A release install
 moves to the latest published release, downloaded from the same place it came
-from: a mirror named with `install.sh --release-base` (or
-`update --release-base`) is recorded and used again. A development install is
+from: GitHub Releases unless a mirror was named. A mirror named with
+`install.sh --release-base` (or `update --release-base`) is recorded and used
+again; the CloudBase installer
+(`https://metacode.metask-ai.com/metacodes/install.sh`) records CloudBase this
+way. `update --release-base` reads either GitHub's releases-page layout or
+CloudBase's `latest.txt` layout; `install.sh --release-base` downloads only
+from the releases-page layout (`/latest`, `/download/<tag>/`), and with an
+archive only records the base. A development install is
 rebuilt from the checkout that built it; `--pull` fast-forwards that checkout
 first.
 
@@ -98,8 +104,21 @@ Standard release installs with `scripts/install.sh` (macOS/Linux) or
 MetaWork. For side-by-side installs, give each its own
 `--prefix` and launcher name (`--link-name`). These installs default to
 `<prefix>/state`. The installer records the chosen root in
-`<prefix>/etc/metacodes/install.json`. For access to sessions in the old
-release default, see [Local configuration](LOCAL_CONFIG.md#where-the-file-is).
+`<prefix>/etc/metacodes/install.json`.
+
+A standard install made before 0.17.0 kept its state in `<prefix>/state`.
+Rerunning `scripts/install.sh` or `scripts/install.ps1` over it switches it
+to `~/.metacodes` and copies nothing: config, credentials, `.env`, sessions,
+the TinyKG memory store and `models.toml` stay in the old directory, so
+metacodes may look signed out and `--resume` cannot find old sessions, and
+an existing `~/.metacodes`, such as MetaWork's, is used as it is.
+`metacodes --state-dir ~/.local/opt/metacodes/state` (the flag first)
+reopens the old root. `metacodes update` does not switch, so an install
+upgraded only with it stays on `<prefix>/state`; whether the two should
+agree is open in [#1238](https://github.com/metask-ai/metacodes/issues/1238).
+See [Local configuration](LOCAL_CONFIG.md#where-the-file-is) for the Windows
+paths and for keeping the old root.
+
 `--sdk` adds the
 AgentCore SDK under `<prefix>/sdk/agentcore/` (`include/metask/agentcore.h`,
 `lib/`, Zig and Rust bindings).

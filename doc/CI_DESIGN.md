@@ -24,6 +24,21 @@ conditions, never by skipping a job, for two reasons:
 - A workflow `paths` filter leaves the check pending the same way, which is
   how doc-only PRs were blocked in #134.
 
+`.github/workflows/tui-rs.yml` (`TUI (Rust)`) is the one pull request
+workflow with a `paths` filter, and it may keep it only because it is not
+required. It runs when a pull request touches `apps/cli/tui-rs/**`,
+`apps/cli/src/tui_handoff.zig`, `sdk/rust/**` or the workflow itself, and on
+a manual dispatch; each job of its platform matrix builds the AgentCore
+bundle the `kernel` feature links, then runs `cargo fmt --check`, `cargo
+clippy` and `cargo test` in `apps/cli/tui-rs`, without and with that
+feature. No job of `ci.yml` builds or runs the Rust TUI: the TTY shards drive
+`metacodes-debug` with no `metacodes-tui` beside it, and the release leg
+stages none. Requiring `TUI (Rust)`, or moving its jobs into `ci.yml` as a
+leg `ci_scope.py` selects, is a maintainer decision (#1239); a required one
+drops the `paths` filter first, for the reason above. Until then a Rust TUI
+change is classified as §2 describes, so that `ci.yml` does not run Zig
+suites that test nothing of it.
+
 The switches below decide which steps run. Each one fails open: an empty value,
 meaning its decision job failed, runs the step.
 
@@ -33,8 +48,8 @@ meaning its decision job failed, runs the step.
 | `SUITES` | `Change scope` job (`scripts/ci_scope.py`) | `false` for a documentation-only or Bench-only change: unrelated build, Lean, unit, integration, product and release steps are skipped. |
 | `BENCH_TESTS` | `Change scope` job | `true` for any change to `bench/**`, in any scope, and for full runs: runs the 16 Bench/Harbor Python unit suites (`bench/tests/run.py`) in parallel on all three platforms' `product` legs (and, for a Bench-only change, `scripts/lint.py` on Linux `checks`), without Zig or Lean. Like the other flags, an empty value runs the step. |
 | `BENCH_SMOKE` | `Change scope` job | `true` for changes that touch the Bench Python runtime, the package definition, manifests, `bench/bench_cli_smoke.py`, or delete Bench files, in any scope, and for full runs: the POSIX `product` legs run `python3 bench/bench_cli_smoke.py`, which pip-installs the package into a temporary directory and drives it against the metacodes release bundle pinned in `bench/tests/fixtures/metacodes-release.json`, without Zig. Pure Bench viewer static/test/doc edits leave it `false`. |
-| `TTY` | `Change scope` job | `false` for documentation, Bench-only, evaluation-harness, non-TTY script-test, or `packages` changes whose affected set excludes `cli` or touches only non-TUI CLI entrypoints (`apps/cli/src/web/`, `apps/cli/src/daemon/`): the TTY shards run nothing and end their names with `(skipped: <scope> scope)`, or `(skipped: release fast path)` on the fast path, so the PR's check list shows that they skipped. |
-| `SDK` | `Change scope` job | `false` when the change cannot affect `agentcore` (documentation, Bench-only, evaluation harness, CLI-only changes, or TTY-only test changes): the `SDK bindings` jobs report success without running. They are not required, but they report under their own names so they can become required without holding unrelated PRs. Those jobs also rehearse a formal AgentCore release on the real build ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2a). |
+| `TTY` | `Change scope` job | `false` for documentation, Bench-only, evaluation-harness, Rust TUI (`apps/cli/tui-rs/**`), non-TTY script-test, or `packages` changes whose affected set excludes `cli` or touches only non-TUI CLI entrypoints (`apps/cli/src/web/`, `apps/cli/src/daemon/`): the TTY shards run nothing and end their names with `(skipped: <scope> scope)`, or `(skipped: release fast path)` on the fast path, so the PR's check list shows that they skipped. |
+| `SDK` | `Change scope` job | `false` when the change cannot affect `agentcore` (documentation, Bench-only, evaluation harness, Rust TUI, CLI-only changes, or TTY-only test changes): the `SDK bindings` jobs report success without running. They are not required, but they report under their own names so they can become required without holding unrelated PRs. Those jobs also rehearse a formal AgentCore release on the real build ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2a). |
 | `INTEGRATION` / `RELEASE` | `Change scope` job | `false` when a `packages` change does not affect `cli`: the CLI integration suite and CLI release-layout/archive steps skip while `test:agentcore`, `test:contract` and `SDK bindings` run. |
 | `DOC_REFERENCES` | `Change scope` job | Runs protocol path/pin validation on the Linux checks leg when a protocol-listed path changes, or the protocol's documentation path list changes. |
 | `RELEASE_DOCS` | `Change scope` job | Runs documents-only release staging, byte/inventory verification and notices checks on the Linux checks leg when a source in `release/documents.json` changes. Only this leg installs Zig for a narrow release-document change; it builds no application or Lean kernel. |
@@ -61,9 +76,9 @@ inputs; moving into a code/input tree takes the wider scope.
 | `docs` | `doc/**`, top-level `*.md`, release-document sources, plus protocol edits limited to documentation paths; additions, edits and deletions | Documentation links/facts, their tests, gate manifest, version state and whitespace; independently selected protocol references and release-document checks |
 | `bench` | documentation and `bench/**`, the standalone Bench package (its own WorkBuddy overlay included) | Documentation/version/whitespace/gate-manifest checks, `scripts/lint.py`, and the 16 Bench/Harbor Python unit suites (`bench/tests/run.py`) in parallel on all three platforms (`BENCH_TESTS=true`). Pure viewer static assets (`bench/harbor/viewer/static/**`), Bench tests (`bench/tests/**`), `bench_ui_smoke.py` and Bench Markdown leave `BENCH_SMOKE=false`; Bench runtime/manifest edits, `bench/pyproject.toml`, `bench_cli_smoke.py` or Bench deletions also run the CLI smoke on POSIX (`BENCH_SMOKE=true`). Nothing in this scope compiles Zig. A Bench file changed together with files of another scope sets the same two flags there: the evaluation suite no longer runs the Bench suites. `scripts/eval/workbuddy/**` and its suites belong to the evaluation research and are `eval`. Unrelated suites, Lean, release, TTY and SDK are skipped. |
 | `eval` | documentation, Bench, `scripts/eval/**` or `evals/**` | All three gates in full; the TTY jobs report success without running |
-| `tests` | one of the above or a test under `scripts/tests/test_*.py` or in the `tests` package | TTY cases run TTY. Shared TTY helpers and other shared test fixtures run units, integration, product and TTY. Script suites named by `build.zig` keep `test:units` on every platform. Other changed script suites run by name. |
+| `tests` | one of the above, a test under `scripts/tests/test_*.py` or in the `tests` package, or a file of the Rust TUI (`apps/cli/tui-rs/**`) | TTY cases run TTY. Shared TTY helpers and other shared test fixtures run units, integration, product and TTY. Script suites named by `build.zig` keep `test:units` on every platform. Other changed script suites run by name. A Rust TUI file selects no suite, TTY shard or SDK job, since none of them builds it; the gate legs still run their checks, whose `scripts/lint.py` reads its scripts, and `TUI (Rust)` tests it (§1). |
 | `packages` | one of the above, a file of a product package in `layers.zon`, or an AgentCore SDK binding file (`sdk/python/**`, `sdk/node/**`, `sdk/rust/**`, `sdk/metask/agentcore.h`, `sdk/zig/{protocol,root,build}.zig`), when every affected package is trusted (below) | The affected packages' `test:<package>` steps in place of `test:units` (skipping the ReleaseSafe core gate and native platform modules) plus contract snapshots. `SDK bindings` runs only when `agentcore` is affected; `test:integration`, `test:product`, CLI `release` steps and TTY run only when `cli` is affected (or a TTY test case changed). |
-| `ci` | one of the above, `.github/workflows/ci.yml`, `scripts/ci_scope.py` or a `build/<domain>.zig` file, when every changed CI file's affected jobs are known (below) | What the other paths select, plus the gate legs and jobs the CI files affect |
+| `ci` | one of the above, `.github/workflows/ci.yml`, `.github/workflows/tui-rs.yml`, `scripts/ci_scope.py` or a `build/<domain>.zig` file, when every changed CI file's affected jobs are known (below) | What the other paths select, plus the gate legs and jobs the CI files affect |
 | `full` | anything else | Everything |
 
 Manual and scheduled runs are always `full`, and so are a pull request
@@ -178,6 +193,10 @@ scope decision; a CI file whose effect is not known takes the full scope.
   environment, permissions, an added or removed job, and the release fast
   path, scope, runner plan, migration, test-ID and full-evidence jobs take
   the full scope.
+- **`.github/workflows/tui-rs.yml`.** No job of `ci.yml` reads it except
+  the checks leg's `scripts/lint.py`, which runs actionlint over every
+  workflow, so an added, changed or removed file runs the checks leg and
+  nothing more; the workflow's own `paths` filter runs `TUI (Rust)` on it.
 - **`scripts/ci_scope.py`.** Its own tests run on the checks leg, and
   **Change scope replay** (`replay=true`) recomputes the decision for main's
   last 100 merges with the candidate's rules
@@ -190,7 +209,7 @@ leg also runs on macOS and Windows.
 
 `build.zig`, `build.zig.zon`, `layers.zon`, `layer_baseline.zon`, the
 `testing` package (`tests/_harness/`, `tests/helpers/`), `.github/` other
-than `ci.yml`, `scripts/` outside `scripts/eval/`, the test modules and
+than `ci.yml` and `tui-rs.yml`, `scripts/` outside `scripts/eval/`, the test modules and
 `ci_scope.py`, `vendor/`, the
 toolchain and release manifests, and anything unowned take the full scope.
 So does a release, which changes `build.zig.zon`.
@@ -257,6 +276,19 @@ case, since no case reads them. A change to the map itself runs every case.
 test files and TTY cases each commit would run, and `--without-closures`
 reports the same without this narrowing. `--tty-coverage <rev>` replays
 every commit with the map at `<rev>`, whatever its age.
+
+### The Rust TUI
+
+`layers.zon` assigns `apps/cli/` to the `cli` package, and so
+`apps/cli/tui-rs/`, but that tree holds no Zig and no suite of `ci.yml`
+builds it, so `ci_scope.py` gives its files a kind of their own (`rust-tui`)
+before it asks `layers.zon`. They add no package to the affected set, no TTY
+domain or case, and do not widen the inline test selection or the skipped
+suite tests. A change confined to them and documentation takes the `tests`
+scope with nothing but the gate legs' checks; mixed with Zig files it
+selects exactly what the Zig files select. `apps/cli/src/tui_handoff.zig`,
+the hand-over call site, and the AgentCore SDK binding files stay what they
+were: `cli` and `agentcore` changes.
 
 ### Inline tests by file
 
@@ -483,6 +515,13 @@ over its platform's share:
 | `tty-linux` | three shards | Every third case of `tests/tty` |
 | `tty-windows` | eight shards | Every eighth case, under ConPTY |
 
+The Rust TUI's checks are not a leg of this table. They are the jobs of
+`tui-rs.yml`, one per platform of its matrix, each running the whole Cargo
+check on its own runner with no result job over them and no part in a
+required check (§1). Since no leg builds `apps/cli/tui-rs`, a change
+confined to it runs only the `checks` work of the gate legs (§2, "The Rust
+TUI").
+
 The gate flags (Windows has no `checks` leg; its version state gate runs on
 `release`):
 
@@ -643,6 +682,7 @@ ones that land nowhere:
 | A suite under `scripts/tests/` | A command in a `test:*` part of `build.zig`, or a step with a leg flag in `ci.yml` | That part or leg | `test_gate_manifest.py`: every module runs on pull requests, or is listed with where it runs instead |
 | A guard that only reads the source (a `test_*_discipline.py` scan, a boundary gate) | `test:units`, and also `gate:static` in `build.zig` | First on every gate leg, and in `test:units` | `test_gate_manifest.py`: every discipline scan is in `gate:static`; `test_ci_scope.py`: every gate leg runs it before anything else that builds |
 | A step in `ci.yml` | The leg flag of the work it belongs to (`units`, `integration`, `product`, `release`, `checks`) | Those legs | `test_ci_scope.py`: only the listed setup steps carry no flag, and every flag is set by a leg |
+| A check of the Rust TUI (`apps/cli/tui-rs/`) | A step of `tui-rs.yml`; its `paths` filter must list every path outside `apps/cli/tui-rs/` the step reads | The `TUI (Rust)` jobs, on a pull request that touches those paths | Nothing blocks a merge on it while it is not required (§1) |
 | A smoke or another long command in `test:product` | Captured output (`expectExitCode(0)`) when it should overlap the rest; inheriting the terminal, it waits for every other such command | The product legs | Build Summary durations |
 
 When a part outgrows its legs, the Build Summary of the slowest leg says

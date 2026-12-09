@@ -16,8 +16,9 @@ The same stand-in shows where install.sh tells a unit it came from, for
 `metacodes update` (doc/UPDATE_DESIGN.md §3): a published release, served from a
 loopback mirror, is installed with `--release-base <base>` when the unit's
 `install --help` names that option and without it otherwise; an archive or unit
-named on the command line is installed with neither, so the install keeps the
-source it had.
+named on the command line is installed with the `--release-base` it was given
+(the CloudBase installer names its base this way), and without one with
+neither, so the install keeps the source it had.
 """
 import hashlib
 import http.server
@@ -275,6 +276,26 @@ class InstallShTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertNotIn("--release-base", argv)
         self.assertNotIn("--checkout", argv)
+
+    def archive(self, unit, name):
+        path = self.tmp / f"{name}.tar.gz"
+        with tarfile.open(path, "w:gz") as tar:
+            tar.add(unit, arcname=name)
+        return path
+
+    def test_an_archive_named_with_a_release_base_records_that_base(self):
+        cloudbase = "https://metacode.metask-ai.com/metacodes"
+        for sources in (True, False):
+            with self.subTest(sources=sources):
+                archive = self.archive(self.unit("0.8.0", True, sources=sources), f"metacodes-0.8.0-x86_64-linux-gnu-{sources}")
+                code, err, argv = self.install(archive, self.prefix(None), "--release-base", cloudbase + "/")
+                self.assertEqual(code, 0, err)
+                self.assertEqual(argv[:4], ["install", "--prefix", str(self.tmp / "opt" / "metacodes"), "--upgrade"])
+                if sources:
+                    self.assertEqual(argv[argv.index("--release-base") + 1], cloudbase)
+                else:
+                    self.assertNotIn("--release-base", argv)
+                self.assertNotIn("--checkout", argv)
 
     def test_a_published_release_records_the_mirror_it_came_from(self):
         # Any host with a release does; this one is fixed so the test runs on
