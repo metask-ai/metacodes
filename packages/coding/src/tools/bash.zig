@@ -1126,13 +1126,18 @@ const SnapshotChannel = struct {
     code_page: ?codepage.CodePage,
 
     const Limit = struct {
-        pub fn fits(_: Limit, text: []const u8) bool {
+        pub fn fits(_: Limit, text: []const u8, _: usize) bool {
             return text.len <= MAX_OUTPUT_BYTES;
         }
     };
 
     fn of(allocator: std.mem.Allocator, decoder: codepage.Decoder, bytes: []const u8) !SnapshotChannel {
         const window = bytes[0..@min(bytes.len, MAX_OUTPUT_BYTES)];
+        if (decoder.hasCandidates() and window.len == bytes.len) if (codepage.utf8PendingStart(bytes)) |start| return .{
+            .text = try allocator.dupe(u8, bytes[0..start]),
+            .shown_source_bytes = start,
+            .code_page = null,
+        };
         const prefix = try decoder.decodePrefix(allocator, window, .open) orelse return .{
             .text = try truncateHead(allocator, bytes),
             .shown_source_bytes = truncateHeadSourceBytes(bytes),
@@ -1673,6 +1678,24 @@ test "the auto-background snapshot decodes code-page output and carries a split 
     try std.testing.expectEqualStrings("cp936", parsed.value.object.get("partial_stdout_source_encoding").?.string);
     try std.testing.expect(parsed.value.object.get("partial_stderr_source_encoding") == null);
     try std.testing.expectEqual(@as(u64, 4), registry.get(j.idSlice()).?.stdout_read_offset);
+}
+
+test "the auto-background snapshot holds back a GBK lead byte that looks like a UTF-8 lead (#1292)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var registry = try @import("../core/job_registry.zig").JobRegistry.init(a);
+    defer registry.deinit();
+    codepage.test_system_output = gbk_decoder;
+    defer codepage.test_system_output = null;
+    const j = try registry.spawnBackground("printf 'abc\\326'; sleep 30", null);
+    defer registry.kill(j.idSlice()) catch {};
+    try testWaitForSpool(j.stdout_path, 4);
+    const result = try formatAutoBackgroundedAndRemember(a, &j, &registry);
+    defer a.free(result);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, result, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("abc", parsed.value.object.get("partial_stdout").?.string);
+    try std.testing.expectEqual(@as(u64, 3), registry.get(j.idSlice()).?.stdout_read_offset);
 }
 
 test "a long code-page snapshot stays within the snapshot limit and resumes on a character boundary (#1292)" {

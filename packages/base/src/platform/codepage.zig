@@ -57,7 +57,7 @@ pub const Decoder = struct {
     }
 
     pub fn shrinkPrefix(self: Decoder, allocator: std.mem.Allocator, prefix: Prefix, bytes: []const u8, limit: anytype) error{OutOfMemory}!Prefix {
-        if (limit.fits(prefix.text)) return prefix;
+        if (limit.fits(prefix.text, prefix.source_len)) return prefix;
         var best: Prefix = .{ .text = try allocator.alloc(u8, 0), .code_page = prefix.code_page, .source_len = 0 };
         errdefer allocator.free(best.text);
         var low: usize = 0;
@@ -68,7 +68,7 @@ pub const Decoder = struct {
                 high = middle;
                 continue;
             };
-            if (!limit.fits(candidate.text)) {
+            if (!limit.fits(candidate.text, candidate.source_len)) {
                 allocator.free(candidate.text);
                 high = middle;
                 continue;
@@ -81,8 +81,24 @@ pub const Decoder = struct {
                 allocator.free(candidate.text);
             }
         }
+        if (best.source_len == 0) {
+            if (try self.firstCharacter(allocator, prefix.code_page, bytes[0..prefix.source_len])) |first| {
+                allocator.free(best.text);
+                best = first;
+            }
+        }
         allocator.free(prefix.text);
         return best;
+    }
+
+    fn firstCharacter(self: Decoder, allocator: std.mem.Allocator, code_page: CodePage, bytes: []const u8) error{OutOfMemory}!?Prefix {
+        var source_len: usize = 1;
+        while (source_len <= @min(bytes.len, max_pending_bytes + 1)) : (source_len += 1) {
+            const text = try self.convert(allocator, code_page, bytes[0..source_len]) orelse continue;
+            if (text.len > 0 and isPlainText(text)) return .{ .text = text, .code_page = code_page, .source_len = source_len };
+            allocator.free(text);
+        }
+        return null;
     }
 
     fn prefixEndingBy(self: Decoder, allocator: std.mem.Allocator, code_page: CodePage, bytes: []const u8, end: usize, pending: usize) error{OutOfMemory}!?Prefix {
@@ -106,9 +122,13 @@ pub fn isPlainText(text: []const u8) bool {
 
 fn isUtf8(bytes: []const u8, tail: Tail) bool {
     if (std.unicode.utf8ValidateSlice(bytes)) return true;
-    if (tail == .complete) return false;
-    const start = incompleteUtf8Tail(bytes) orelse return false;
-    return std.unicode.utf8ValidateSlice(bytes[0..start]);
+    return tail == .open and utf8PendingStart(bytes) != null;
+}
+
+pub fn utf8PendingStart(bytes: []const u8) ?usize {
+    const start = incompleteUtf8Tail(bytes) orelse return null;
+    if (!std.unicode.utf8ValidateSlice(bytes[0..start])) return null;
+    return start;
 }
 
 fn incompleteUtf8Tail(bytes: []const u8) ?usize {
@@ -163,6 +183,7 @@ const win = struct {
 
 pub const testing = struct {
     pub const beijing_gbk = "\xb1\xb1\xbe\xa9";
+    pub const zhong_gbk = "\xd6\xd0";
     pub const cp936: CodePage = @enumFromInt(936);
     pub const cp437: CodePage = @enumFromInt(437);
 
@@ -182,7 +203,7 @@ pub const testing = struct {
                 return null;
             }
             const pair = bytes[index .. index + 2];
-            const glyph: []const u8 = if (std.mem.eql(u8, pair, "\xb1\xb1")) "北" else if (std.mem.eql(u8, pair, "\xbe\xa9")) "京" else {
+            const glyph: []const u8 = if (std.mem.eql(u8, pair, "\xb1\xb1")) "北" else if (std.mem.eql(u8, pair, "\xbe\xa9")) "京" else if (std.mem.eql(u8, pair, "\xd6\xd0")) "中" else {
                 out.deinit(allocator);
                 return null;
             };
@@ -259,7 +280,7 @@ test "an open stream of UTF-8 cut inside a code point is left to the UTF-8 path"
 
 const MaxBytes = struct {
     max: usize,
-    fn fits(self: MaxBytes, text: []const u8) bool {
+    fn fits(self: MaxBytes, text: []const u8, _: usize) bool {
         return text.len <= self.max;
     }
 };
@@ -279,7 +300,30 @@ test "a decoded prefix shrinks to a limit on a character boundary of the source"
     try std.testing.expectEqual(bytes.len, same.source_len);
     const nothing_fits = try decoder.shrinkPrefix(allocator, (try decoder.decodePrefix(allocator, bytes, .complete)).?, bytes, MaxBytes{ .max = 0 });
     defer allocator.free(nothing_fits.text);
-    try std.testing.expectEqual(@as(usize, 0), nothing_fits.source_len);
+    try std.testing.expectEqualStrings("a", nothing_fits.text);
+    try std.testing.expectEqual(@as(usize, 1), nothing_fits.source_len);
+}
+
+test "a prefix too small for one character still keeps its first character" {
+    const allocator = std.testing.allocator;
+    const decoder: Decoder = .{ .candidates = .{ testing.cp936, null }, .convert = testing.gbkSubset };
+    const whole = (try decoder.decodePrefix(allocator, testing.beijing_gbk, .complete)).?;
+    const first = try decoder.shrinkPrefix(allocator, whole, testing.beijing_gbk, MaxBytes{ .max = 1 });
+    defer allocator.free(first.text);
+    try std.testing.expectEqualStrings("北", first.text);
+    try std.testing.expectEqual(@as(usize, 2), first.source_len);
+}
+
+test "a GBK lead byte that looks like a UTF-8 lead is GBK once its trail byte is there" {
+    const allocator = std.testing.allocator;
+    const decoder: Decoder = .{ .candidates = .{ testing.cp936, null }, .convert = testing.gbkSubset };
+    try std.testing.expectEqual(@as(?usize, 3), utf8PendingStart("abc\xd6"));
+    try std.testing.expectEqual(@as(?usize, null), utf8PendingStart(testing.zhong_gbk));
+    const open = (try decoder.decodePrefix(allocator, testing.zhong_gbk, .open)).?;
+    defer allocator.free(open.text);
+    try std.testing.expectEqualStrings("中", open.text);
+    try std.testing.expectEqual(@as(?Prefix, null), try decoder.decodePrefix(allocator, "\xe4\xb8\xad", .open));
+    try std.testing.expectEqual(@as(?usize, 1), utf8PendingStart("a\xe4\xb8"));
 }
 
 test "the system decoder is empty off Windows" {

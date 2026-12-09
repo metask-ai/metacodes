@@ -1314,7 +1314,17 @@ text; in a snapshot and in `BashOutput`, `*_next_offset` and the remembered
 cursor stay byte offsets into the original spool. While more output can follow
 (the job is running, or the page stops before the end of the spool), up to
 three trailing bytes that do not complete a character are left for the next
-read instead of being shown as base64 or as a wrong character. Output that no
+read instead of being shown as base64 or as a wrong character. The bytes after
+them decide what they are: a lead byte such as `D6` is a GBK lead when `D0`
+follows and a UTF-8 lead when a continuation byte follows, so a character
+split at the end of a running job's output waits for the next read under
+either reading. A `BashOutput` page always makes progress: when not even one
+whole decoded character fits `max_bytes` or the page's share of the budget,
+the page returns that one character anyway, exceeding the limit by at most
+one character (two bytes in a double-byte code page), and `*_next_offset`
+moves past it. `until: "pattern"` matches the pattern's bytes against the raw
+spool bytes, not the decoded text, so a non-ASCII pattern does not match
+output in a code page other than UTF-8. Output that no
 code page decodes, or that decodes to a C0 control character other than tab,
 carriage return or newline, keeps its original bytes and stays `base64`. Valid
 UTF-8 is never converted, a completed spool larger than 16 MiB is not decoded,

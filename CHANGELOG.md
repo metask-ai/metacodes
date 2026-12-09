@@ -19,7 +19,9 @@ status, compatibility boundaries, and entry points are defined by
   snapshot and `BashOutput` now decode it with `MultiByteToWideChar`, trying
   the ANSI code page first and the OEM code page second, and
   `<channel>_source_encoding` names the code page. A character split at the
-  end of a read is left for the next read while the job can still print.
+  end of a read is left for the next read while the job can still print, and
+  a `BashOutput` page whose `max_bytes` is smaller than one character still
+  returns that character.
   Binary output and output no code page decodes stay base64 with their
   original bytes; valid UTF-8 and other platforms are unchanged
   ([doc/API.md](doc/API.md), #1292).
