@@ -17,7 +17,7 @@ from typing import Optional
 
 ABI_V1 = 1
 ABI_V1_EXTENSIONS = 0x00010001
-ABI_REVISION = 31
+ABI_REVISION = 32
 
 # Status codes (METASK_AGENTCORE_STATUS_*).
 STATUS_NAMES = {

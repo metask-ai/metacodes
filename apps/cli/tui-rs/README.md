@@ -2,7 +2,7 @@
 
 A full-screen terminal UI for metacodes, built on ratatui and crossterm. It runs
 against a scripted fake kernel by default, or against the real AgentCore kernel
-through its C ABI (revision 31) when built with the `kernel` feature.
+through its C ABI (revision 32) when built with the `kernel` feature.
 
 ## Module layout
 

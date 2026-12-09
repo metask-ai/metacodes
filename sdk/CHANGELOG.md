@@ -15,6 +15,14 @@ empty `### Migration`.
 
 ## Unreleased
 
+### Migration
+
+- ABI revision 32. Revision 31 shipped in 0.21.0 and 0.21.1, and a library
+  of either rejects a revision-32 Host at discovery: `abi_revision` is 32 in
+  the header (`METASK_AGENTCORE_ABI_REVISION`), the Zig, Rust, Python and Node
+  bindings and the bundle manifest. Rebuild against the header, SDK and
+  library of one revision-32 bundle and update the lock together.
+
 ## 0.21.1 — 2026-12-09
 
 ### Changed

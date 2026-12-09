@@ -10,6 +10,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Changed
+
+- **AgentCore C ABI v1 moves to revision 32.** Revision 31 shipped in
+  AgentCore 0.21.0 and 0.21.1; the changes below that touch the binary ABI
+  take the next revision instead of changing a released one. A Host rebuilds
+  against one revision-32 bundle ([sdk/CHANGELOG.md](sdk/CHANGELOG.md)).
+
 ## 0.18.0 — 2026-12-08
 
 ### Added
