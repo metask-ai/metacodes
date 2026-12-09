@@ -12,7 +12,7 @@ const pfs = @import("platform").fs;
 const log = @import("metacodes-base").util.log;
 const model_name = @import("metacodes-base").api.model_name;
 
-const BUNDLED = @embedFile("model_context_default.toml");
+pub const BUNDLED = @embedFile("model_context_default.toml");
 
 pub const ModelContext = struct {
     allocator: std.mem.Allocator,

@@ -64,6 +64,7 @@ pub const Options = struct {
     /// Run the installed executable's `doctor --strict` (tests switch it off).
     self_check: bool = true,
     verbose: bool = false,
+    bundled_models: ?[]const u8 = null,
     /// The text of `<state root>/.env.example`, the local-configuration
     /// template (#486; `state_env.renderExample`). Written on every install
     /// and upgrade, so it lists the providers of the version installed;
@@ -232,7 +233,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
     const chosen_root = try chooseStateRoot(arena, options, previous_root, options.home orelse @import("platform").paths.homeDir());
     const legacy_root = try std.fs.path.join(arena, &.{ prefix, "state" });
     const migration: Migration = if (options.shared_state and std.mem.eql(u8, previous_root orelse "", "state"))
-        try migrateLegacyState(arena, io, legacy_root, chosen_root)
+        try migrateLegacyState(arena, io, legacy_root, chosen_root, options.bundled_models)
     else
         .not_switching;
     const recorded_root = if (migration.keepsLegacyRoot()) "state" else chosen_root;
@@ -332,21 +333,24 @@ const Migration = union(enum) {
 
 const disposable_state_entries = [_][]const u8{ ".env.example", "agentcore", "cache", "logs" };
 
-const Move = struct { from: []const u8, to: []const u8 };
+const models_file = "models.toml";
 
-fn migrateLegacyState(arena: std.mem.Allocator, io: std.Io, from: []const u8, to: []const u8) !Migration {
-    if (!try holdsState(io, from)) return .nothing_to_move;
-    if (try holdsState(io, to)) return .kept_occupied;
+const Move = struct { from: []const u8, to: []const u8, discard: bool = false };
+
+fn migrateLegacyState(arena: std.mem.Allocator, io: std.Io, from: []const u8, to: []const u8, bundled_models: ?[]const u8) !Migration {
+    if (!try holdsState(arena, io, from, bundled_models)) return .nothing_to_move;
+    if (try holdsState(arena, io, to, bundled_models)) return .kept_occupied;
     var moves: std.ArrayList(Move) = .empty;
-    mergeStateInto(arena, io, from, to, &moves) catch |err| {
+    mergeStateInto(arena, io, from, to, bundled_models, &moves) catch |err| {
         try undoMoves(io, moves.items);
         return .{ .kept_failed = err };
     };
-    if (!try holdsState(io, from)) std.Io.Dir.cwd().deleteTree(io, from) catch {};
+    for (moves.items) |move| if (move.discard) std.Io.Dir.cwd().deleteFile(io, move.to) catch {};
+    if (!try holdsState(arena, io, from, bundled_models)) std.Io.Dir.cwd().deleteTree(io, from) catch {};
     return .moved;
 }
 
-fn holdsState(io: std.Io, path: []const u8) !bool {
+fn holdsState(arena: std.mem.Allocator, io: std.Io, path: []const u8, bundled_models: ?[]const u8) !bool {
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return false,
         else => return err,
@@ -354,19 +358,32 @@ fn holdsState(io: std.Io, path: []const u8) !bool {
     defer dir.close(io);
     var iterator = dir.iterate();
     while (try iterator.next(io)) |entry| {
-        if (!isDisposableStateEntry(entry.name)) return true;
+        if (isDisposableStateEntry(entry.name)) continue;
+        if (entry.kind == .file and sameEntryName(entry.name, models_file) and
+            isBundledModels(arena, io, try std.fs.path.join(arena, &.{ path, entry.name }), bundled_models)) continue;
+        return true;
     }
     return false;
 }
 
 fn isDisposableStateEntry(name: []const u8) bool {
     for (disposable_state_entries) |disposable| {
-        if (if (is_windows) std.ascii.eqlIgnoreCase(name, disposable) else std.mem.eql(u8, name, disposable)) return true;
+        if (sameEntryName(name, disposable)) return true;
     }
     return false;
 }
 
-fn mergeStateInto(arena: std.mem.Allocator, io: std.Io, from: []const u8, to: []const u8, moves: *std.ArrayList(Move)) !void {
+fn sameEntryName(name: []const u8, wanted: []const u8) bool {
+    return if (is_windows) std.ascii.eqlIgnoreCase(name, wanted) else std.mem.eql(u8, name, wanted);
+}
+
+fn isBundledModels(arena: std.mem.Allocator, io: std.Io, path: []const u8, bundled_models: ?[]const u8) bool {
+    const bundled = bundled_models orelse return false;
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(bundled.len + 1)) catch return false;
+    return std.mem.eql(u8, bytes, bundled);
+}
+
+fn mergeStateInto(arena: std.mem.Allocator, io: std.Io, from: []const u8, to: []const u8, bundled_models: ?[]const u8, moves: *std.ArrayList(Move)) !void {
     const cwd = std.Io.Dir.cwd();
     try cwd.createDirPath(io, to);
     var names: std.ArrayList([]const u8) = .empty;
@@ -388,7 +405,15 @@ fn mergeStateInto(arena: std.mem.Allocator, io: std.Io, from: []const u8, to: []
             else => return err,
         };
         const incoming = try cwd.statFile(io, source, .{ .follow_symlinks = false });
-        if (existing.kind == .directory and incoming.kind == .directory) try mergeStateInto(arena, io, source, destination, moves);
+        if (existing.kind == .directory and incoming.kind == .directory) {
+            try mergeStateInto(arena, io, source, destination, null, moves);
+        } else if (existing.kind == .file and incoming.kind == .file and sameEntryName(name, models_file) and isBundledModels(arena, io, destination, bundled_models)) {
+            const aside = try std.fmt.allocPrint(arena, "{s}.replaced-{d}", .{ destination, @import("platform").process.currentPid() });
+            try cwd.rename(destination, cwd, aside, io);
+            try moves.append(arena, .{ .from = destination, .to = aside, .discard = true });
+            try cwd.rename(source, cwd, destination, io);
+            try moves.append(arena, .{ .from = source, .to = destination });
+        }
     }
 }
 
@@ -1263,6 +1288,8 @@ test "a reinstall or upgrade keeps the recorded state root unless --state-dir na
     try testing.expect(std.mem.indexOf(u8, try read(arena, try fixture.path(arena, "opt/fresh/etc/metacodes/install.json")), "\"state_root\": \"state\"") != null);
 }
 
+const bundled_models_fixture = "[models]\ndefault = 200000\n";
+
 const LegacyFixture = struct {
     fixture: Fixture = .{ .tmp = undefined },
     prefix: []const u8 = "",
@@ -1290,7 +1317,7 @@ const LegacyFixture = struct {
     }
 
     fn upgrade(self: *LegacyFixture, arena: std.mem.Allocator, log: *std.Io.Writer) !Outcome {
-        return run(arena, testing.io, self.newer, .{ .prefix = self.prefix, .upgrade = true, .shared_state = true, .home = self.home, .self_check = false, .local_config_template = "template" }, log);
+        return run(arena, testing.io, self.newer, .{ .prefix = self.prefix, .upgrade = true, .shared_state = true, .home = self.home, .self_check = false, .local_config_template = "template", .bundled_models = bundled_models_fixture }, log);
     }
 
     fn record(self: *LegacyFixture, arena: std.mem.Allocator) ![]u8 {
@@ -1361,6 +1388,78 @@ test "the switch with nothing in the legacy root moves nothing and says nothing 
     const outcome = try legacy.upgrade(arena, &log.writer);
     try testing.expectEqualStrings(legacy.shared, outcome.state_root);
     try testing.expect(std.mem.indexOf(u8, log.written(), "your settings") == null);
+}
+
+test "a shared root holding only the bundled models.toml takes the legacy state and its own models.toml (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+    try legacy.put(arena, "opt/mc/state/models.toml", "[models]\nmine = 1000\n");
+    try legacy.put(arena, "home/.metacodes/models.toml", bundled_models_fixture);
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.shared, outcome.state_root);
+    try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/auth.json")));
+    try testing.expectEqualStrings("[models]\nmine = 1000\n", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/models.toml")));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, legacy.legacy, .{}));
+    var shared = try std.Io.Dir.cwd().openDir(testing.io, legacy.shared, .{ .iterate = true });
+    defer shared.close(testing.io);
+    var entries = shared.iterate();
+    while (try entries.next(testing.io)) |entry| try testing.expect(std.mem.indexOf(u8, entry.name, ".replaced-") == null);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "moved your settings, sign-in and sessions") != null);
+}
+
+test "a shared root whose models.toml differs from the bundled one keeps the legacy root (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+    try legacy.put(arena, "home/.metacodes/models.toml", bundled_models_fixture ++ "edited = 1\n");
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.legacy, outcome.state_root);
+    try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/auth.json")));
+    try testing.expectEqualStrings(bundled_models_fixture ++ "edited = 1\n", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/models.toml")));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "already holds another set") != null);
+}
+
+test "a failed move after the bundled models.toml was set aside puts it back (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    if (std.c.geteuid() == 0) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try std.Io.Dir.cwd().deleteFile(testing.io, try legacy.fixture.path(arena, "opt/mc/state/.env.example"));
+    try legacy.put(arena, "opt/mc/state/models.toml", "[models]\nmine = 1000\n");
+    try legacy.put(arena, "home/.metacodes/models.toml", bundled_models_fixture);
+    const locked = try arena.dupeZ(u8, legacy.legacy);
+    try testing.expectEqual(@as(c_int, 0), @import("platform").fs.chmod(locked.ptr, 0o500));
+    defer _ = @import("platform").fs.chmod(locked.ptr, 0o700);
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try run(arena, testing.io, legacy.newer, .{ .prefix = legacy.prefix, .upgrade = true, .shared_state = true, .home = legacy.home, .self_check = false, .bundled_models = bundled_models_fixture }, &log.writer);
+    try testing.expectEqualStrings(legacy.legacy, outcome.state_root);
+    try testing.expectEqualStrings(bundled_models_fixture, try read(arena, try legacy.fixture.path(arena, "home/.metacodes/models.toml")));
+    try testing.expectEqualStrings("[models]\nmine = 1000\n", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/models.toml")));
+    var shared = try std.Io.Dir.cwd().openDir(testing.io, legacy.shared, .{ .iterate = true });
+    defer shared.close(testing.io);
+    var entries = shared.iterate();
+    while (try entries.next(testing.io)) |entry| try testing.expect(std.mem.indexOf(u8, entry.name, ".replaced-") == null);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "failed (") != null);
 }
 
 test "a move that fails part way is undone and the legacy root kept (#1238)" {

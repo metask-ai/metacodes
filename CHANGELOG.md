@@ -21,7 +21,11 @@ status, compatibility boundaries, and entry points are defined by
   sign-in, configuration or sessions, such as an older development build's,
   is no longer adopted: the install stays on `<prefix>/state` and touches
   neither directory. A move that fails part way is undone and keeps
-  `<prefix>/state` as well. Before, the switch copied nothing, so the user
+  `<prefix>/state` as well. A `models.toml` in `~/.metacodes` that is exactly
+  the bundled default does not count as another set and is replaced by the
+  moved one, and `metacodes install`, `update` and `uninstall` (and their
+  `--help`) no longer write a `models.toml` into `~/.metacodes` before the
+  installer has chosen the state root. Before, the switch copied nothing, so the user
   looked signed out, `--resume` found no old sessions, and a stale
   `~/.metacodes` was used as it was. The docs no longer say the standard
   release shares its state with MetaWork, which keeps its own since

@@ -166,9 +166,16 @@ home directory's `.metacodes` instead. Other fresh installs use
 directory both have is merged the same way, and nothing already in the
 shared root is replaced. Only `.env.example`, `agentcore/` (where MetaWork's
 AgentCore host writes tool-output artifacts), `cache/` and `logs/` may
-already be there; a shared root holding anything else, such as an older
-development build's sign-in, is left alone and the install keeps `state`.
-A failed rename undoes the renames before it and keeps `state` too. The
+already be there, and a `models.toml` byte for byte the bundled default
+(`model_context.BUNDLED`), which any metacodes run without an install record
+writes; the legacy root's own `models.toml` replaces that one. A shared root
+holding anything else, such as an older development build's sign-in or an
+edited `models.toml`, is left alone and the install keeps `state`.
+A failed rename undoes the renames before it, a replaced default
+`models.toml` included, and keeps `state` too. `install`, `update` and
+`uninstall` (and their `--help`) start no kernel Runtime, so they never load
+or write `models.toml` in a state root of their own: the installer writes
+only `.env.example` into the state root it chose. The
 legacy directory is removed once only those disposable entries remain in it.
 The installer prints one line saying which of these happened. Rerun the
 installer script to switch an

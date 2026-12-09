@@ -1189,6 +1189,107 @@ test "update: a mirror that answers a missing file with 200 and its fallback pag
 
 // ── the contract with future releases ────────────────────────────────────────
 
+fn stageRealUnit(env: *Env) ![]const u8 {
+    const a = env.arena();
+    var sources: std.ArrayList([2][]const u8) = .empty;
+    for ([_][2][]const u8{
+        .{ "bin/metacodes", "METACODES_TEST_CLI_BIN" },
+        .{ "bin/metacodes-runner", "METACODES_TEST_RUNNER_BIN" },
+        .{ "vendor/tinykg/tinykg", "METACODES_TEST_TINYKG_BIN" },
+        .{ "vendor/tinykg/tinykgd", "METACODES_TEST_TINYKGD_BIN" },
+    }) |entry| {
+        const path = std.c.getenv(try a.dupeZ(u8, entry[1])) orelse return error.SkipZigTest;
+        try sources.append(a, .{ entry[0], std.mem.span(path) });
+    }
+    const unit = try std.fs.path.join(a, &.{ env.root, "unit" });
+    var files: std.ArrayList(install.FileEntry) = .empty;
+    for (sources.items) |source| {
+        const destination = try std.fs.path.join(a, &.{ unit, source[0] });
+        try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(destination).?);
+        try std.Io.Dir.cwd().copyFile(source[1], std.Io.Dir.cwd(), destination, testing.io, .{});
+        const digest = try install.fileDigest(testing.io, destination);
+        try files.append(a, .{ .path = source[0], .sha256 = try a.dupe(u8, &digest) });
+    }
+    const manifest = try std.json.Stringify.valueAlloc(a, .{
+        .schema_version = 2,
+        .name = "metacodes-cli",
+        .release = .{ .version = "1.0.0", .channel = "stable" },
+        .files = files.items,
+    }, .{ .whitespace = .indent_2 });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ unit, "manifest.json" }), .data = manifest });
+    return std.fs.path.join(a, &.{ unit, "bin", "metacodes" });
+}
+
+fn runReal(env: *Env, home: []const u8, argv: []const []const u8) ![]const u8 {
+    const a = env.arena();
+    var map: std.process.Environ.Map = .init(a);
+    try map.put("PATH", "/usr/bin:/bin");
+    try map.put("HOME", home);
+    try map.put("TTY_SKIP_MODEL", "1");
+    const result = try std.process.run(a, testing.io, .{
+        .argv = argv,
+        .environ_map = &map,
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(180), .clock = .awake } },
+    });
+    if (result.term != .exited or result.term.exited != 0) {
+        std.debug.print("{s} {s} failed:\n{s}{s}\n", .{ argv[1], argv[2], result.stdout, result.stderr });
+        return error.TestUnexpectedResult;
+    }
+    return std.mem.concat(a, u8, &.{ result.stdout, result.stderr });
+}
+
+test "install: install --help and an install to another state root leave the home state root alone" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const exe = try stageRealUnit(&env);
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, home);
+    const elsewhere = try std.fs.path.join(a, &.{ env.root, "elsewhere" });
+    const runs = [_][]const []const u8{
+        &.{ exe, "install", "--help" },
+        &.{ exe, "install", "--prefix", try std.fs.path.join(a, &.{ env.root, "opt", "mc" }), "--state-dir", elsewhere },
+    };
+    for (runs) |argv| {
+        _ = try runReal(&env, home, argv);
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ home, ".metacodes" }), .{}));
+    }
+    try std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ elsewhere, ".env.example" }), .{});
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ elsewhere, "models.toml" }), .{}));
+}
+
+test "install: --shared-state after install --help moves the legacy state, also past a home root holding only the bundled models.toml (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const exe = try stageRealUnit(&env);
+    for ([_]bool{ false, true }) |bundled_at_home| {
+        const case = if (bundled_at_home) "bundled" else "empty";
+        const home = try std.fs.path.join(a, &.{ env.root, case, "home" });
+        const prefix = try std.fs.path.join(a, &.{ env.root, case, "opt", "mc" });
+        const shared = try std.fs.path.join(a, &.{ home, ".metacodes" });
+        try std.Io.Dir.cwd().createDirPath(testing.io, home);
+        _ = try runReal(&env, home, &.{ exe, "install", "--prefix", prefix });
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ prefix, "state", "auth.json" }), .data = "{}" });
+        if (bundled_at_home) {
+            try std.Io.Dir.cwd().createDirPath(testing.io, shared);
+            try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ shared, "models.toml" }), .data = cc.app_state_env.bundled_models_toml });
+        }
+
+        _ = try runReal(&env, home, &.{ exe, "install", "--help" });
+        const output = try runReal(&env, home, &.{ exe, "install", "--prefix", prefix, "--upgrade", "--shared-state" });
+        if (std.mem.indexOf(u8, output, "moved your settings, sign-in and sessions") == null) {
+            std.debug.print("{s} home: {s}\n", .{ case, output });
+            return error.TestUnexpectedResult;
+        }
+        try testing.expectEqualStrings("{}", try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(a, &.{ shared, "auth.json" }), a, .limited(1 << 10)));
+    }
+}
+
 test "update: the real installer names every option update passes to a release unit" {
     const cli = std.mem.span(std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest);
     const result = try std.process.run(testing.allocator, testing.io, .{ .argv = &.{ cli, "install", "--help" } });

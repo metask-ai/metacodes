@@ -463,6 +463,7 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
         return 1;
     };
     // The template lists this version's built-in providers (#486).
+    options.bundled_models = state_env_mod.bundled_models_toml;
     options.local_config_template = state_env_mod.renderBuiltinExample(allocator) catch {
         std.debug.print("error: out of memory\n", .{});
         return 1;
@@ -793,10 +794,6 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     for (subcommands) |name| {
         if (std.mem.eql(u8, cmd, name)) break;
     } else return null;
-    // `install` creates a state root and `update` must be able to repair one:
-    // neither needs this process's own.
-    const repairs_state_root = std.mem.eql(u8, cmd, "install") or std.mem.eql(u8, cmd, "update");
-    if (repairs_state_root) kernel_runtime.start(.{ .release_layout = build_options.release_layout }) catch return 2;
     if (std.mem.eql(u8, cmd, "install")) return runInstall(&args, allocator, init.io);
     // `update` repairs an install whose state root may be broken, like `doctor`.
     if (std.mem.eql(u8, cmd, "update")) return runUpdate(&args, init, allocator);

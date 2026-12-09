@@ -45,9 +45,11 @@ no `--state-dir`) moves `<prefix>/state` into `~/.metacodes` and records
 that instead: `config.json`, `auth.json`, `oauth/`, `.env`, sessions, the
 TinyKG memory store (`kg/`) and `models.toml` move, and a directory both
 sides have (MetaWork's `agentcore/`, `cache/`, `logs/`) is merged entry by
-entry without replacing anything already there. A `~/.metacodes` that already
-holds anything besides those three directories and `.env.example`, such as
-an older development build's sign-in, is left alone and the install stays on
+entry without replacing anything already there. A `models.toml` in
+`~/.metacodes` that is exactly the bundled default is replaced by the moved
+one. A `~/.metacodes` that already holds anything besides those three
+directories, `.env.example` and that default `models.toml`, such as an older
+development build's sign-in, is left alone and the install stays on
 `<prefix>/state`. A move that fails part way, for example because a running
 metacodes holds a file open on Windows, is undone and the install stays on
 `<prefix>/state` as well. The installer says which of these happened.
