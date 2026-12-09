@@ -184,8 +184,10 @@ install's TinyKG service alone is stopped (`update.stopServices`); the
 processes are then scanned again, since a session may have started while the
 service stopped, and only with none the move goes ahead. The move keeps a
 journal, `.metacodes-migration` in the shared root: its first line names the
-legacy root, and each top-level entry is appended, and synced, before it is
-renamed. A run that finds a journal naming the same legacy root finishes the
+legacy root, and each top-level entry is appended with its newline in one
+write, and synced, before it is renamed. Only lines that end in a newline
+count: a last line cut short by a crash lists nothing, and a resumed run
+drops it before appending. A run that finds a journal naming the same legacy root finishes the
 move, but only when every entry the shared root holds besides the
 disposable ones is listed in it; anything unlisted makes the shared root
 taken, as without a journal. The journal is removed when the move or its

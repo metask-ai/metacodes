@@ -349,15 +349,15 @@ const Move = struct { from: []const u8, to: []const u8, discard: bool = false };
 fn migrateLegacyState(arena: std.mem.Allocator, io: std.Io, from: []const u8, to: []const u8, bundled_models: ?[]const u8, blocked: bool) !Migration {
     const cwd = std.Io.Dir.cwd();
     const marker = try std.fs.path.join(arena, &.{ to, migration_marker });
-    const journal: ?[]const []const u8 = readJournal(arena, io, marker, from);
+    const journal: ?JournalRecord = readJournal(arena, io, marker, from);
     if (try firstHeldEntry(arena, io, from, bundled_models, &.{}) == null) {
         if (journal != null) cwd.deleteFile(io, marker) catch {};
         return .nothing_to_move;
     }
-    if (try firstHeldEntry(arena, io, to, bundled_models, journal orelse &.{}) != null) return .kept_occupied;
+    if (try firstHeldEntry(arena, io, to, bundled_models, if (journal) |record| record.names else &.{}) != null) return .kept_occupied;
     if (blocked) return .kept_running;
     cwd.createDirPath(io, to) catch |err| return .{ .kept_failed = err };
-    var record = Journal.open(arena, io, marker, from, journal != null) catch |err| return .{ .kept_failed = err };
+    var record = Journal.open(arena, io, marker, from, journal) catch |err| return .{ .kept_failed = err };
     var moves: std.ArrayList(Move) = .empty;
     const merged = mergeStateInto(arena, io, from, to, bundled_models, &moves, &record);
     record.file.close(io);
@@ -377,26 +377,33 @@ fn migrateLegacyState(arena: std.mem.Allocator, io: std.Io, from: []const u8, to
     return .moved;
 }
 
-fn readJournal(arena: std.mem.Allocator, io: std.Io, marker: []const u8, from: []const u8) ?[]const []const u8 {
+const JournalRecord = struct { names: []const []const u8, complete: u64 };
+
+fn readJournal(arena: std.mem.Allocator, io: std.Io, marker: []const u8, from: []const u8) ?JournalRecord {
     const bytes = std.Io.Dir.cwd().readFileAlloc(io, marker, arena, .limited(1 << 20)) catch return null;
-    var lines = std.mem.splitScalar(u8, bytes, '\n');
+    const complete = if (std.mem.lastIndexOfScalar(u8, bytes, '\n')) |last| last + 1 else return null;
+    var lines = std.mem.splitScalar(u8, bytes[0 .. complete - 1], '\n');
     if (!std.mem.eql(u8, lines.first(), from)) return null;
     var names: std.ArrayList([]const u8) = .empty;
     while (lines.next()) |line| {
         if (line.len > 0) names.append(arena, line) catch return null;
     }
-    return names.items;
+    return .{ .names = names.items, .complete = complete };
 }
 
 const Journal = struct {
     file: std.Io.File,
     end: u64,
 
-    fn open(arena: std.mem.Allocator, io: std.Io, marker: []const u8, from: []const u8, resuming: bool) !Journal {
-        const file = try std.Io.Dir.cwd().createFile(io, marker, .{ .truncate = !resuming, .read = true });
+    fn open(arena: std.mem.Allocator, io: std.Io, marker: []const u8, from: []const u8, resumed: ?JournalRecord) !Journal {
+        const file = try std.Io.Dir.cwd().createFile(io, marker, .{ .truncate = resumed == null, .read = true });
         errdefer file.close(io);
-        var journal: Journal = .{ .file = file, .end = (try file.stat(io)).size };
-        if (!resuming) try journal.append(arena, io, from);
+        var journal: Journal = .{ .file = file, .end = 0 };
+        if (resumed) |record| {
+            try file.setLength(io, record.complete);
+            try file.sync(io);
+            journal.end = record.complete;
+        } else try journal.append(arena, io, from);
         return journal;
     }
 
@@ -1565,6 +1572,31 @@ test "a marker naming the legacy root does not adopt a shared root entry it neve
     try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/auth.json")));
     try testing.expectEqualStrings("someone else's config", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/config.json")));
     try testing.expectEqualStrings("oauth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/oauth/metask.json")));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try legacy.fixture.path(arena, "home/.metacodes/auth.json"), .{}));
+    try testing.expectEqualStrings(marker, try read(arena, try legacy.fixture.path(arena, "home/.metacodes/.metacodes-migration")));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "already holds another set") != null);
+}
+
+test "a journal line cut short by a crash lists nothing, so a shared root entry of that name stays someone else's (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var legacy: LegacyFixture = .{};
+    try legacy.init(arena);
+    defer legacy.fixture.tmp.cleanup();
+    try legacy.put(arena, "opt/mc/state/auth.json", "auth");
+    try legacy.put(arena, "home/.metacodes/config.json", "moved config");
+    try legacy.put(arena, "home/.metacodes/oauth/metask.json", "someone else's oauth");
+    const marker = try std.fmt.allocPrint(arena, "{s}\nconfig.json\noauth", .{legacy.legacy});
+    try legacy.put(arena, "home/.metacodes/.metacodes-migration", marker);
+
+    var log: std.Io.Writer.Allocating = .init(arena);
+    const outcome = try legacy.upgrade(arena, &log.writer);
+    try testing.expectEqualStrings(legacy.legacy, outcome.state_root);
+    try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "opt/mc/state/auth.json")));
+    try testing.expectEqualStrings("someone else's oauth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/oauth/metask.json")));
+    try testing.expectEqualStrings("moved config", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/config.json")));
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try legacy.fixture.path(arena, "home/.metacodes/auth.json"), .{}));
     try testing.expectEqualStrings(marker, try read(arena, try legacy.fixture.path(arena, "home/.metacodes/.metacodes-migration")));
     try testing.expect(std.mem.indexOf(u8, log.written(), "already holds another set") != null);
