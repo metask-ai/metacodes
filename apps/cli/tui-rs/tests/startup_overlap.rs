@@ -20,8 +20,21 @@ use metacodes_tui::app::run::wait_for_start;
 use metacodes_tui::app::splash_play::Clock;
 use metacodes_tui::app::splash_play::Input;
 use metacodes_tui::app::splash_play::KeyPresses;
+use metacodes_tui::app::splash_play::Outcome;
+use metacodes_tui::app::splash_play::Played;
 use metacodes_tui::app::splash_play::Readable;
 use metacodes_tui::app::splash_play::RealClock;
+use metacodes_tui::app::splash_play::Woken;
+use metacodes_tui::app::splash_play::outcome_line;
+use metacodes_tui::view::splash::Background;
+use metacodes_tui::view::splash::ColorMode;
+use metacodes_tui::view::splash::SplashStyle;
+use metacodes_tui::view::splash::layout_for;
+use ratatui::Terminal;
+use ratatui::TerminalOptions;
+use ratatui::Viewport;
+use ratatui::backend::CrosstermBackend;
+use ratatui::layout::Rect;
 
 const PATIENCE: Duration = Duration::from_secs(5);
 
@@ -92,7 +105,7 @@ fn a_failed_start_stops_the_splash_at_once() {
             let mut clock = RealClock::with_input(stop.clone(), Readable(no_key));
             let asked = Instant::now();
             stop.load(Ordering::SeqCst)
-                && clock.wait_key(PATIENCE)
+                && clock.wait_key(PATIENCE) == Woken::Stop
                 && asked.elapsed() < Duration::from_millis(200)
         },
         || Err::<(), _>("unknown provider".to_string()),
@@ -197,7 +210,7 @@ fn console_events_that_are_not_typed_keep_the_splash_playing() {
             moved(),
         ])),
     );
-    assert!(!clock.wait_key(Duration::from_millis(30)));
+    assert_eq!(clock.wait_key(Duration::from_millis(30)), Woken::Due);
     assert_eq!(clock.take_typed(), Vec::new());
 }
 
@@ -265,5 +278,150 @@ fn keys_typed_during_the_splash_come_before_later_ones_and_ctrl_c_still_interrup
             &mut next
         ),
         Waited::Interrupted
+    );
+}
+
+fn typed(c: char) -> Event {
+    key(KeyCode::Char(c), KeyModifiers::NONE)
+}
+
+fn arriving(steps: Vec<Option<Event>>) -> impl FnMut(Duration) -> Option<Event> {
+    let mut steps = steps.into_iter();
+    move |wait| match steps.next() {
+        Some(step) => step,
+        None => {
+            std::thread::sleep(wait.min(Duration::from_millis(50)));
+            None
+        }
+    }
+}
+
+#[test]
+fn keys_already_queued_at_launch_keep_the_splash_playing_and_reach_the_composer_first() {
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let mut clock = RealClock::with_input(
+        stop,
+        KeyPresses::new(arriving(vec![
+            Some(typed('h')),
+            Some(released(KeyCode::Enter)),
+            Some(Event::FocusGained),
+            Some(typed('i')),
+        ])),
+    );
+    assert_eq!(clock.queued(), &[typed('h'), typed('i')]);
+    assert_eq!(clock.wait_key(Duration::from_millis(30)), Woken::Due);
+
+    let done = AtomicBool::new(false);
+    let mut later = vec![typed('x')];
+    let mut next = |_: Duration| {
+        let event = later.pop();
+        if event.is_none() {
+            done.store(true, Ordering::SeqCst);
+        }
+        event
+    };
+    assert_eq!(
+        wait_for_start(&done, clock.take_typed(), &mut next),
+        Waited::Ready(vec![typed('h'), typed('i'), typed('x')])
+    );
+}
+
+#[test]
+fn a_key_typed_during_the_splash_still_skips_it_after_the_queued_ones() {
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let mut clock = RealClock::with_input(
+        stop,
+        KeyPresses::new(arriving(vec![Some(typed('h')), None, Some(typed('x'))])),
+    );
+    assert_eq!(clock.wait_key(PATIENCE), Woken::Key);
+    assert_eq!(clock.take_typed(), vec![typed('h'), typed('x')]);
+    assert_eq!(clock.take_typed(), Vec::new());
+}
+
+struct Sized100x30<'a, I>(&'a mut RealClock<I>);
+
+impl<I: Input> Clock for Sized100x30<'_, I> {
+    fn now(&mut self) -> Duration {
+        self.0.now()
+    }
+
+    fn wait_key(&mut self, until: Duration) -> Woken {
+        self.0.wait_key(until)
+    }
+
+    fn size(&mut self) -> Option<(u16, u16)> {
+        Some((100, 30))
+    }
+}
+
+#[test]
+fn typeahead_queued_at_launch_lets_the_whole_splash_play() {
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let mut clock = RealClock::with_input(
+        stop,
+        KeyPresses::new(arriving(vec![Some(typed('\n')), Some(typed('l'))])),
+    );
+    let mut terminal = Terminal::with_options(
+        CrosstermBackend::new(std::io::sink()),
+        TerminalOptions {
+            viewport: Viewport::Fixed(Rect::new(0, 0, 100, 30)),
+        },
+    )
+    .expect("terminal");
+    let style = SplashStyle {
+        mode: ColorMode::None,
+        bg: Background::Dark,
+    };
+    let played = metacodes_tui::app::splash_play::play(
+        &mut terminal,
+        layout_for(100, 30).expect("layout"),
+        style,
+        3,
+        &mut Sized100x30(&mut clock),
+    )
+    .expect("played");
+    assert_eq!(played.outcome, Outcome::Completed);
+    assert!(played.frames > 10, "{} frames", played.frames);
+    assert!(played.wordmark.is_some());
+    assert_eq!(clock.take_typed(), vec![typed('\n'), typed('l')]);
+}
+
+#[test]
+fn the_console_log_names_how_the_splash_ended_and_the_key_that_ended_it() {
+    let played = |outcome| Played {
+        outcome,
+        frames: 3,
+        wordmark: None,
+    };
+    assert_eq!(
+        outcome_line(
+            &played(Outcome::SkippedByKey),
+            Duration::from_millis(99),
+            2,
+            &[typed('h'), typed('i'), typed('x')]
+        ),
+        "splash outcome=skipped_by_key frames=3 elapsed_ms=99 queued=2 key=Char('x') modifiers=KeyModifiers(0x0)"
+    );
+    assert_eq!(
+        outcome_line(
+            &played(Outcome::SkippedByKey),
+            Duration::from_millis(40),
+            0,
+            &[Event::Paste("secret".to_string())]
+        ),
+        "splash outcome=skipped_by_key frames=3 elapsed_ms=40 queued=0 key=paste"
+    );
+    assert_eq!(
+        outcome_line(
+            &played(Outcome::Completed),
+            Duration::from_millis(1500),
+            1,
+            &[typed('h')]
+        ),
+        "splash outcome=completed frames=3 elapsed_ms=1500 queued=1"
+    );
+    assert_eq!(
+        outcome_line(&played(Outcome::Stopped), Duration::from_millis(5), 0, &[]),
+        "splash outcome=stopped frames=3 elapsed_ms=5 queued=0"
     );
 }

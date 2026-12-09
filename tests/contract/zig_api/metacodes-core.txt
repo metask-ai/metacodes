@@ -13738,7 +13738,7 @@ metacodes-core.util_state_root.StateRoot = metacodes-core.transcript.StateRoot
 metacodes-core.util_state_root.Resolved: struct
 metacodes-core.util_state_root.Resolved.path: []const u8
 metacodes-core.util_state_root.Resolved.source: Source
-metacodes-core.util_state_root.Error: const = error{ StateRootNotAbsolute, InstallManifestUnreadable, InstallManifestInvalid, NoStateRoot, PathTooLong, }
+metacodes-core.util_state_root.Error: const = error{ StateRootNotAbsolute, StateRootVerbatimUnsupported, InstallManifestUnreadable, InstallManifestInvalid, NoStateRoot, PathTooLong, }
 metacodes-core.util_state_root.Inputs: struct
 metacodes-core.util_state_root.Inputs.flag: ?[]const u8 = null
 metacodes-core.util_state_root.Inputs.env: ?[]const u8 = null

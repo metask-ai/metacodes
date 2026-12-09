@@ -503,13 +503,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog="metacodes-bench", description="查看评测、打开工作台，在页面选择任务和模型运行 Bench。")
     parser.add_argument("action", nargs="?", default="open",
                         choices=["open", "info", "list", "run", "stop", "prepare", "pull", "setup", "db", "sync", "provider",
-                                 "build", "monitor", "share", "trace"])
+                                 "build", "monitor", "share", "trace", "score-primary", "import-primary"])
     parser.add_argument("db_command", nargs="?", choices=["status", "import", "migrate"] + PROVIDER_COMMANDS,
                         help="bench db 的子命令（status、import、migrate）或 bench provider 的子命令（add、list、remove、probe）")
     parser.add_argument("--state-dir", type=Path, help="metacodes 状态目录（默认 $METACODES_HOME，否则 ~/.metacodes）；工作台数据在其下的 bench/")
     parser.add_argument("--metacodes", help="本机的 metacodes 可执行文件，用于页面登录和选择对应版本的 Linux 发行包；记入 workbench.json，之后不必再传")
     parser.add_argument("--url", default=os.environ.get("METACODES_BENCH_URL"), help="连接已有工作台（例如 devbox）")
     parser.add_argument("--jobs-dir", type=Path)
+    parser.add_argument("--results", type=Path, help="score-primary 或 import-primary：同一智能体变体的逐次判分 JSON")
     parser.add_argument("--bundle", type=Path, help="用于评测的 Linux 发行包目录")
     parser.add_argument("--provider-config", type=Path, help="第三方 provider 的 config.json")
     parser.add_argument("--auth", choices=["metask", "provider"], help="默认使用当前 Metask 登录；provider 使用独立网关")
@@ -571,13 +572,30 @@ def main(argv=None):
         parser.error("--store-sqlite 与 --store-postgres 只能选一个")
     if args.store_password_env and not args.store_postgres:
         parser.error("--store-password-env 需要 --store-postgres")
+    if (args.action in ("score-primary", "import-primary")) != (args.results is not None):
+        parser.error("score-primary 或 import-primary 与 --results FILE 需一起使用")
     try:
+        if args.action == "score-primary":
+            from bench.harbor.bench.primary_scores import read_report
+            print(json.dumps(read_report(args.results), ensure_ascii=False, indent=2))
+            return 0
         state = (args.state_dir or default_state_dir()).expanduser().resolve()
         read_env(state / ".env")
         root = state / "bench"
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         if os.name != "nt":
             root.chmod(0o700)
+        if args.action == "import-primary":
+            from bench.harbor.bench import primary_scores
+            if args.url:
+                raise ValueError("请在工作台所在机器导入本地成绩，并清除 --url 或 METACODES_BENCH_URL")
+            if os.environ.get("METACODES_BENCH_PRIMARY_RESULTS"):
+                raise ValueError("工作台使用 METACODES_BENCH_PRIMARY_RESULTS 指定的文件，请直接更新该文件或取消配置")
+            result = primary_scores.read_report(args.results)
+            target = root / primary_scores.RESULTS_DIR / primary_scores.result_filename(result["variant"])
+            atomic_json(target, result)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
         config = root / "workbench.json"
         cfg = settings(config)
         if args.action == "share":

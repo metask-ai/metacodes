@@ -116,6 +116,22 @@ empty `### Migration`.
   `start_candidate` as true. The compiled Metask
   Claude offers are no longer a start's model unless the user names one, or
   names the `anthropic` alias rather than `metask`.
+### Fixed
+
+- A Host path in the Windows verbatim form (`\\?\C:\work`,
+  `\\?\UNC\srv\share\work`) is used, and reported back, under its plain
+  spelling (`C:\work`, `\\srv\share\work`) instead of failing later with
+  `MkdirFailed`. This covers `RuntimeSettingsV1.state_dir`, `log_file` and
+  `kg_service_executable`, `ProcessPluginSourceV1.root`, `SkillSourceV1.root`,
+  the `workspace_root` and `workspace_home` of `SkillCatalogQueryV1` and
+  `SessionHostConfigV1`, the path members of the JSON control requests, and a
+  `METACODES_HOME` the library resolves the state root from. A verbatim path
+  with no equivalent plain spelling (a volume GUID or other device path, a
+  missing root, server or share, an empty, `.`, `..`, dot- or space-terminated
+  or `/`-carrying component, a DOS device name such as `CON` or `COM1.txt`,
+  or a plain spelling longer than `MAX_PATH`) is
+  `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT`, and the diagnostic names the
+  field. The ABI layout is unchanged (ABI v1 revision 31) (#1273).
 
 ## 0.21.1 — 2026-12-09
 

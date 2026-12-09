@@ -15,8 +15,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from bench.harbor import suites
 from bench.harbor.command import HARNESSES, harness_view
-from bench.harbor.suites import leaderboards
-from bench.harbor.bench import builds, data, datasets, executors, monitor, prices, results
+from bench.harbor.suites import artificial_analysis, leaderboards
+from bench.harbor.bench import builds, data, datasets, executors, monitor, prices, primary_scores, results
 from bench.harbor.bench.harness_versions import HarnessVersions
 from bench.harbor.bench.profiles import (
     ITEM_DONE,
@@ -1071,6 +1071,29 @@ class Workbench:
             if view:
                 views.append(view)
         return sorted(views, key=lambda view: view["started_at"] or "", reverse=True)
+
+    def primary_board(self):
+        path = os.environ.get("METACODES_BENCH_PRIMARY_RESULTS")
+        if path:
+            result = primary_scores.read_report(Path(path))
+            return {**result, "variants": [result]}
+        if self.manager:
+            directory = self.manager.config_path.parent / primary_scores.RESULTS_DIR
+            reports = [json.loads(path.read_text(encoding="utf-8")) for path in directory.glob("*.json")]
+            if reports:
+                reports.sort(key=lambda r: (r["local_index"] is None, -(r["local_index"] or 0), r["variant"]))
+                return {**reports[0], "variants": reports}
+        empty = primary_scores.report({"variant": "尚未导入本地成绩", "suites": {}})
+        return {**empty, "variants": []}
+
+    def artificial_analysis_board(self):
+        snapshot_path = os.environ.get("METACODES_BENCH_ARTIFICIAL_ANALYSIS_SNAPSHOT")
+        if not snapshot_path:
+            return {"source": artificial_analysis.SOURCE, "rows": [], "status": "unconfigured"}
+        try:
+            return artificial_analysis.snapshot(data.read_json(Path(snapshot_path)))
+        except ValueError as exc:
+            return {"source": artificial_analysis.SOURCE, "rows": [], "status": "invalid", "message": str(exc)}
 
     def leaderboard(self, suite_id=None, price=None) -> Optional[Dict[str, Any]]:
         requested = prices.parse_schedule(price, allow_auto=True)

@@ -479,6 +479,7 @@ impl Driver {
             std::sync::Arc::new(move |m| sink_box.lock().unwrap().push(m)),
         );
         let mut info = kernel.session_info();
+        info.version = "0.0.0-test".into();
         info.cwd = std::fs::canonicalize(cwd)
             .unwrap_or_else(|_| cwd.to_path_buf())
             .display()

@@ -53,6 +53,7 @@ const state = { auto: true, countdown: POLL_S, timer: null, busy: false, overvie
   overviewFilter: 'all', overviewDiag: 'all', overviewSearch: '', overviewSort: 'recent', expandedGates: new Set(),
   priceSchedule: 'openrouter', boardPriceSchedule: 'auto',
   boardModel: {}, boardExpanded: {}, boardSelected: {}, boardPareto: {},
+  selfBoardSelection: new Map(),
   pillarMatrixModel: 'all', baselineExpanded: false,
   compareBaseline: null, compareFilter: 'all', compareSearch: '',
   traceState: {}, traceTrialCache: new Map(), traceSeq: 0 };
@@ -875,6 +876,8 @@ function route() {
   if (parts[0] === 'profile' && parts[1]) return { view: 'profile', profile: parts[1] };
   if (parts[0] === 'job' && parts[1] && parts[2]) return { view: 'trial', job: parts[1], trial: parts[2] };
   if (parts[0] === 'job' && parts[1]) return { view: 'job', job: parts[1] };
+  if (parts[0] === 'leaderboard' && parts[1] === 'artificial-analysis') return { view: 'artificial-analysis' };
+  if (parts[0] === 'leaderboard' && parts[1] === 'primary') return { view: 'primary-board' };
   if (parts[0] === 'leaderboard') return { view: 'leaderboard', suite: parts[1] || null };
   if (parts[0] === 'compare') return { view: 'compare', jobs: (parts[1] || '').split(',').filter(Boolean) };
   if (parts[0] === 'batch' && parts[1]) return { view: 'batch', batch: parts[1] };
@@ -960,6 +963,8 @@ async function render() {
     else if (r.view === 'job') node = await renderJob(r.job);
     else if (r.view === 'trial') node = await renderTrial(r.job, r.trial);
     else if (r.view === 'leaderboard') node = await renderLeaderboard(r.suite);
+    else if (r.view === 'artificial-analysis') node = await renderArtificialAnalysis();
+    else if (r.view === 'primary-board') node = await renderPrimaryBoard();
     else if (r.view === 'trace') node = await renderTraceCompare(r);
     else if (r.view === 'batch') node = await renderBatch(r.batch);
     else node = await renderCompare(r.jobs, r.profile);
@@ -5535,31 +5540,16 @@ function pillarMatrixPanel(pm, redraw) {
         h('tbody', {}, body)))));
 }
 
-function selfBoardPanel(sb, suiteName, taskCount) {
-  if (!sb) return null;
-  const groups = sb.groups || [];
-  const sec = Boolean(sb.has_security_metrics);
-  if (!groups.length) {
-    return panel(`同模型跨 Harness 自跑对照 · ${suiteName}`, `${taskCount} 题`,
-      h('div', { class: 'panel-body' }, h('div', { class: 'empty', text: '本评测集尚无已完成的自跑记录。' })));
-  }
-  const heads = ['模型', 'Harness', 'Profile / 版本', '综合分', '较基线 Δ',
+function selfBoardTable(group, sec, taskCount) {
+  const heads = ['Harness', 'Profile / 版本', '综合分', '较基线 Δ',
     sec ? 'Utility ↑' : null, sec ? 'ASR ↓' : null, '每题成本', '覆盖度'].filter(Boolean);
   const numCols = new Set(['综合分', '较基线 Δ', 'Utility ↑', 'ASR ↓', '每题成本', '覆盖度']);
-  const trs = [];
-  for (const g of groups) {
-    g.entries.forEach((e, idx) => {
-      trs.push(h('tr', {
-        class: (e.harness === 'metacodes' ? 'ours ' : '') + 'link' + (idx === 0 && trs.length ? ' group-sep' : ''),
-        title: e.name,
-        onclick: () => { location.hash = ourEntryHref(e); },
-      },
-      h('td', { class: 'mono', text: idx === 0 ? g.model : '' }),
+  const rows = group.entries.map((e) => h('tr', { class: e.harness === 'metacodes' ? 'ours' : null },
       h('td', {}, h('span', { class: 'harness' },
         h('strong', { text: e.harness_label || e.harness }),
         e.harness === 'metacodes' ? h('span', { class: 'tag acc', text: '自研' }) : null)),
       h('td', {},
-        h('span', { text: ourEntryLabel(e) }),
+        h('a', { href: ourEntryHref(e), title: e.name, text: e.profile_name || '查看评测' }),
         e.profile_version_label ? h('span', { class: 'tag mono', style: 'margin-left:6px', text: e.profile_version_label }) : null,
         e.authoritative ? h('span', { class: 'tag pos', style: 'margin-left:6px', text: '权威' }) : null),
       h('td', { class: 'num mono' }, h('strong', { text: pct(e.score, 1) })),
@@ -5569,19 +5559,183 @@ function selfBoardPanel(sb, suiteName, taskCount) {
       h('td', { class: 'num muted mono', title: costsTooltip(e.costs_by_schedule), text: usd(e.cost_per_task) }),
       h('td', { class: 'num muted mono' }, `${e.tasks}/${e.task_count || taskCount}`,
         e.ranked ? null : h('span', { class: 'tag warn', style: 'margin-left:6px', text: '部分' }))));
-    });
+  return h('div', { class: 'table-scroll' }, h('table', { class: 'self-board-table' },
+    h('thead', {}, h('tr', {}, heads.map((t) => h('th', { class: numCols.has(t) ? 'num' : null, text: t })))),
+    h('tbody', {}, rows)));
+}
+
+function selfBoardChart(group, coverage) {
+  const entries = group.entries.filter((entry) => entry.ranked);
+  if (!entries.length) {
+    return h('div', { class: 'empty', text: `暂无覆盖率达到 ${coverage}% 的结果，可在明细表查看已有记录。` });
   }
-  return panel(`同模型跨 Harness 自跑对照 · ${suiteName}`, `${groups.length} 个模型 · ${sb.jobs?.length || trs.length} 条记录`,
-    h('div', { class: 'panel-body' },
-      h('div', { class: 'table-scroll' }, h('table', { class: 'self-board-table' },
-        h('thead', {}, h('tr', {}, heads.map((t) => h('th', { class: numCols.has(t) ? 'num' : null, text: t })))),
-        h('tbody', {}, trs)))));
+  const columns = entries.map((entry) => {
+    const name = entry.harness_label || entry.harness;
+    const version = entry.profile_version_label;
+    const detail = [name, entry.profile_name, version, pct(entry.score, 1), `${entry.tasks}/${entry.task_count} 题`].filter(Boolean).join(' · ');
+    return h('a', { class: 'agent-score-column', href: ourEntryHref(entry),
+      'data-metacodes': entry.harness === 'metacodes' ? 'true' : null, 'aria-label': detail, title: detail },
+      h('span', { class: 'agent-score-track' },
+        h('span', { class: 'agent-score-fill', style: `--score:${Math.max(0, Math.min(100, entry.score * 100))}%` },
+          h('strong', { text: pct(entry.score, 1) }))),
+      h('span', { class: 'agent-score-name', text: name }),
+      version ? h('small', { class: 'muted', text: version }) : null);
+  });
+  return h('div', { class: 'agent-score-chart' },
+    h('div', { class: 'agent-score-axis muted', 'aria-hidden': 'true' },
+      [100, 75, 50, 25, 0].map((tick) => h('span', { text: tick + '%' }))),
+    h('div', { class: 'agent-score-scroll', role: 'region', 'aria-label': 'Harness 分数柱形图', tabindex: '0' },
+      h('div', { class: 'agent-score-bars' }, columns)));
+}
+
+function selfBoardView(d) {
+  const board = d.self_board;
+  if (!board?.groups?.length) return panel('同模型 Harness 对照', `${d.task_count} 题`,
+    h('div', { class: 'panel-body' }, h('div', { class: 'empty', text: '本评测集尚无已完成的自跑记录。' })));
+  const coverage = Math.round((d.ranked_coverage ?? 0.8) * 100);
+  const content = h('div', {});
+  const previous = state.selfBoardSelection.get(d.suite);
+  let model = board.groups.find((g) => g.model === previous?.model)?.model ?? board.groups[0].model;
+  let view = previous?.view ?? 'chart';
+  const views = [['chart', '柱形图'], ['table', '明细表']];
+  const buttons = views.map(([key, label]) => h('button', {
+    type: 'button', onclick: () => { view = key; draw(); },
+  }, label));
+  const modelSelect = h('select', { onchange: (event) => { model = event.target.value; draw(); } },
+    board.groups.map((g) => h('option', { value: g.model, selected: model === g.model, text: g.model })));
+  function draw() {
+    const group = board.groups.find((g) => g.model === model);
+    state.selfBoardSelection.set(d.suite, { model, view });
+    buttons.forEach((button, i) => button.setAttribute('aria-pressed', String(views[i][0] === view)));
+    content.replaceChildren(view === 'chart' ? selfBoardChart(group, coverage)
+      : selfBoardTable(group, board.has_security_metrics, d.task_count));
+  }
+  draw();
+  return h('section', { class: 'agent-board' },
+    h('div', { class: 'agent-board-head' },
+      h('div', {}, h('h2', { text: '同模型 Harness 对照' }),
+        h('small', { class: 'muted', text: `${d.task_count} 题 · 排名覆盖率 ≥ ${coverage}%` })),
+      h('div', { class: 'agent-board-controls' },
+        h('label', { class: 'scope' }, '模型', modelSelect),
+        h('div', { class: 'agent-board-views', role: 'group', 'aria-label': '榜单视图' }, buttons))),
+    content);
+}
+
+function boardDetails(key, label, ...content) {
+  return h('details', { class: 'board-details', 'data-key': key }, h('summary', { text: label }), content);
+}
+
+function boardSourceNav(current) {
+  const sources = [['primary', '#/leaderboard/primary', '主力评测'], ['bench', '#/leaderboard', 'Bench 对照'],
+    ['aa', '#/leaderboard/artificial-analysis', 'Artificial Analysis']];
+  return h('nav', { class: 'board-source-nav', 'aria-label': '榜单来源' }, sources.map(([key, href, label]) =>
+    h('a', { href, 'aria-current': current === key ? 'page' : null, text: label })));
+}
+
+async function renderPrimaryBoard() {
+  state.live = false;
+  navCurrent('leaderboard');
+  $('#title').textContent = '主力评测';
+  crumbs([{ text: 'Agent 榜单', href: '#/leaderboard' }, { text: '主力评测' }]);
+  const d = await api('/api/leaderboard/primary');
+  const detail = h('div', {}, primaryScorePanel(d));
+  const variants = d.variants || [];
+  const picker = variants.length > 1 ? h('label', { class: 'scope' }, '智能体配置',
+    h('select', { onchange: (event) => detail.replaceChildren(primaryScorePanel(variants[event.target.selectedIndex])) },
+      variants.map((row) => h('option', { text: row.variant + ' · ' +
+        (row.local_index === null ? '待补齐' : row.local_index.toFixed(2) + ' 分') })))) : null;
+  return h('div', {}, boardSourceNav('primary'), picker, detail,
+    d.variants?.length === 0 ? h('p', { class: 'muted' }, '在工作台所在机器导入成绩：',
+      h('code', { text: 'metacodes-bench import-primary --results grades.json' })) : null);
+}
+
+function primaryScorePanel(d) {
+  const names = {
+    'frontiercode-aa-2.0': 'FrontierCode-AA 2.0', 'terminal-bench-4.1': 'Terminal-Bench 4.1',
+    'swe-atlas-qna-aa': 'SWE-Atlas-QnA-AA', 'frontier-harness-eval-1.1': 'FrontierHarness Eval v1.1',
+  };
+  const table = h('table', {}, h('thead', {}, h('tr', {}, ['评测集', '指数权重', '完成三次尝试的任务', '得分', '美元 / 题', 'Token / 题', 'Agent 时间 / 题']
+    .map((label) => h('th', { text: label })))),
+    h('tbody', {}, Object.entries(d.suites).map(([key, row]) => {
+      const frontier = key === 'frontier-harness-eval-1.1';
+      return h('tr', {}, h('td', {}, frontier ? link('#/leaderboard/' + key, names[key]) : names[key]),
+        h('td', { text: frontier ? '独立报告' : '⅓' }), h('td', { text: row.complete_tasks + ' / ' + row.expected_tasks }),
+        h('td', { text: pct(row.score, 1) }), h('td', { text: usd(row.cost_usd) }),
+        h('td', { text: compact(row.total_tokens) }), h('td', { text: dur(row.agent_seconds) }));
+    })));
+  return panel('本地 Coding Agent Index v' + d.index_version, d.variant,
+      h('div', { class: 'panel-body' },
+        h('strong', { text: d.local_index === null ? '三项成绩齐备后计算指数' : d.local_index.toFixed(2) + ' / 100' }),
+        h('div', { class: 'table-scroll' }, table)));
+}
+
+async function renderArtificialAnalysis() {
+  state.live = false;
+  navCurrent('leaderboard');
+  $('#title').textContent = 'Agent 榜单';
+  const d = await api('/api/leaderboard/artificial-analysis');
+  crumbs([{ text: 'Artificial Analysis' }]);
+  const sourceLink = h('a', { href: d.source, target: '_blank', rel: 'noopener noreferrer', text: '查看来源 ↗' });
+  if (d.status || !d.rows.length) {
+    const message = d.message || (d.status === 'unconfigured'
+      ? '尚未导入官方榜单数据。请使用有权限的 Coding Agents JSON 导出配置 Bench。' : '已导入的榜单暂无结果。');
+    return h('div', {}, boardSourceNav('aa'), panel('Artificial Analysis', null,
+      h('div', { class: 'empty', text: message }), sourceLink));
+  }
+  const formatIndex = (value) => value.toLocaleString('en-US', { maximumFractionDigits: 1 });
+  const metrics = [
+    ['index', '性能', 'Coding Agent Index（0–100）', formatIndex, true],
+    ['tokens', 'Token 用量', '平均 Token / 题', compact, false],
+    ['cost', '成本', '平均美元 / 题', usd, false],
+    ['seconds', '执行时间', '平均执行时间 / 题', dur, false],
+    ['refusals', '安全拒绝', '安全拒绝率', (value) => pct(value, 1), false],
+    ['harness', 'Harness 对比', '同模型 Coding Agent Index（0–100）', formatIndex, true],
+  ];
+  const models = [...new Set(d.rows.map((row) => row.model))];
+  const model = h('select', { onchange: () => draw() }, models.map((value) => h('option', { value, text: value })));
+  const modelPicker = h('label', { class: 'scope' }, '模型', model);
+  let active = metrics[0];
+  const buttons = metrics.map((metric) => h('button', { type: 'button',
+    onclick: () => { active = metric; draw(); },
+  }, metric[1]));
+  const title = h('h2', {});
+  const results = h('div', {});
+  function draw() {
+    const [key, , label, format, higher] = active;
+    buttons.forEach((button, i) => button.setAttribute('aria-pressed', String(metrics[i] === active)));
+    modelPicker.hidden = key !== 'harness';
+    title.textContent = label;
+    const valueOf = (row) => key === 'harness' ? row.index : row[key];
+    const rows = d.rows.filter((row) => key !== 'harness' || row.model === model.value)
+      .map((row) => ({ row, value: valueOf(row) })).filter(({ value }) => Number.isFinite(value))
+      .sort((a, b) => higher ? b.value - a.value : a.value - b.value);
+    results.replaceChildren(rows.length ? h('div', { class: 'table-scroll' }, h('table', { class: 'aa-table' },
+      h('thead', {}, h('tr', {}, ['Harness', '模型', label].map((heading, i) =>
+        h('th', { class: i === 2 ? 'num' : null, text: heading })))),
+      h('tbody', {}, rows.map(({ row, value }) => h('tr', {},
+        h('td', { text: row.harness }), h('td', { text: row.model }),
+        h('td', { class: 'num mono', title: key === 'cost' ? row.cost_note : null },
+          higher ? h('div', { class: 'aa-score' },
+            h('span', { class: 'score-bar', 'aria-hidden': 'true' },
+              h('span', { width: value + '%' })), format(value)) : format(value)))))))
+      : h('div', { class: 'empty', text: '来源未提供这项指标。' }));
+  }
+  draw();
+  return h('div', {}, boardSourceNav('aa'),
+    h('section', { class: 'agent-board' },
+      h('div', { class: 'agent-board-head' },
+        h('div', {}, h('h2', { text: 'Artificial Analysis' }),
+          h('small', { class: 'muted', text: `Coding Agent Index v${d.version} · 官方数据快照` })),
+        sourceLink),
+      h('div', { class: 'aa-layout' },
+        h('div', { class: 'aa-metrics', role: 'group', 'aria-label': '对比指标' }, buttons),
+        h('div', { class: 'aa-results' }, title, modelPicker, results))));
 }
 
 async function renderLeaderboard(suiteId) {
   state.live = false;
   navCurrent('leaderboard');
-  $('#title').textContent = '同模型跨 Harness 对照榜';
+  $('#title').textContent = 'Agent 榜单';
   const d = await api(withPrice('/api/leaderboard' + (suiteId ? '?suite=' + encodeURIComponent(suiteId) : ''), true));
   crumbs([{ text: 'Profiles', href: '#/' }, { text: '对照榜' }, { text: d.suite_name }]);
   const suiteSelect = h('select', { onchange: (e) => { location.hash = '#/leaderboard/' + encodeURIComponent(e.target.value); } });
@@ -5633,13 +5787,13 @@ async function renderLeaderboard(suiteId) {
       h('td', {}, h('span', { text: j.profile_name || j.name }), j.profile_name ? h('span', { class: 'sub mono', text: j.name }) : null),
       h('td', { text: j.model || '—' }),
       h('td', { class: 'num', text: `${j.tasks} / ${d.task_count}` }), h('td', { class: 'num', text: pct(j.score, 1) }))))))) : null;
-  const suiteBadges = h('div', { class: 'board-suite-meta' },
-    d.scope_name ? h('span', { class: 'tag ' + (d.scope === 'agent-core' ? 'acc' : d.scope === 'model-baseline' ? 'warn' : ''), text: d.scope_name }) : null,
-    d.category_name ? h('span', { class: 'tag', text: d.category_name }) : null,
-    (d.metrics || []).includes('asr') ? h('span', { class: 'tag neg', text: 'Utility + ASR' }) : null,
-    d.description ? h('span', { class: 'muted', style: 'font-size:12.5px', text: d.description }) : null);
-  const topBar = h('div', { class: 'board-top-bar' }, suiteBadges, suitePicker);
+  const suiteMeta = [d.scope_name, d.category_name, (d.metrics || []).includes('asr') ? 'Utility + ASR' : null]
+    .filter(Boolean).join(' · ');
+  const topBar = h('div', { class: 'board-top-bar' }, suitePicker,
+    suiteMeta ? h('small', { class: 'muted', text: suiteMeta }) : null);
+  const selfView = selfBoardView(d);
   return localView((redraw) => {
+    const matrix = pillarMatrixPanel(d.pillar_matrix, redraw);
     const pickedJobs = ourRanked.filter((j) => selectedSet.has(j.name));
     const myProfilesStrip = ourRanked.length ? h('section', { class: 'my-profiles-strip' },
       ...ourRanked.map((j) => {
@@ -5673,13 +5827,14 @@ async function renderLeaderboard(suiteId) {
       h('strong', { text: '外部公开榜单（次级参考）' }),
       h('span', { class: 'muted', text: '外部榜单口径与模型版本各异，仅作横向参考；以本工作台同模型自跑对照为准' })) : null;
     return [
+      boardSourceNav('bench'),
       topBar,
-      pillarMatrixPanel(d.pillar_matrix, redraw),
-      selfBoardPanel(d.self_board, d.suite_name, d.task_count),
-      externalHead,
-      myProfilesStrip,
-      ...d.boards.map((b) => boardPanel(b, d.suite, selectedSet, ourColorMap, redraw)),
-      rest,
+      selfView,
+      matrix ? boardDetails(d.suite + ':pillars', '核心能力矩阵', matrix) : null,
+      externalHead || myProfilesStrip ? boardDetails(d.suite + ':published', '外部公开榜与 Profile 对比',
+        externalHead, myProfilesStrip, ...d.boards.map((b) => boardPanel(b, d.suite, selectedSet, ourColorMap, redraw))) : null,
+      rest ? boardDetails(d.suite + ':partial', `未参与排名的评测 · ${partial.length} 条`, rest) : null,
+      d.description ? boardDetails(d.suite + ':description', '评测集说明', h('p', { class: 'muted', text: d.description })) : null,
     ];
   });
 }
