@@ -3077,7 +3077,7 @@ const TurnDriver = struct {
         // 阈值 null 时 = input context window * 0.8(逼近 context 上限才压缩,留出回复空间)。
         // **必须用 input context window(resolveMaxInputTokens,~200K),不是 output max_tokens(32K)**——
         // 否则正常工具调研刚读几个文件(20K+)就误触发压缩、丢掉原始问题(真机 bug)。
-        // 下限 MIN_AUTO_COMPACT_THRESHOLD:避免异常小值导致每 turn 都 compact。
+        // 下限 MIN_AUTO_COMPACT_THRESHOLD:避免异常小值导致每 turn 都 compact;下限不高于 blocking limit。
         const synthetic_user_input = if (turns == 0) opts.synthetic_user_input else null;
         const model_switch_compact = if (turns == 0) opts.model_switch_compact else null;
         var previous_model_compact_outcome: AutoCompactOutcome = .not_needed;
@@ -6582,13 +6582,12 @@ fn runAutoCompactControlled(
     var request_tokens_before = estimateNextRequestTokensOrFallback(allocator, provider, conversation, system_prompt, inject_user_context, synthetic_user_input, tool_defs, model_override);
     var pressure = pressureFor(provider, model_override, configured_threshold, request_tokens_before);
     emitContextWarningIfNeeded(backend, sess, pressure, context_warning_emitted);
-    // 正常:auto=max(formula, 32K floor);micro=其下一档。强制旋钮(仅测试/power-user)存在时,
+    // 正常:auto=min(max(formula, 32K floor), blocking limit);micro=其下一档,不高于 auto。强制旋钮(仅测试/power-user)存在时,
     // auto/micro 一起钉到强制值——让短对话也能触发真实 summary 压缩+投影。一次 getenv,不在热路径重复读。
     const forced_threshold = forcedAutoCompactThreshold();
-    const auto_threshold: usize = forced_threshold orelse
-        @max(pressure.auto_compact_threshold, MIN_AUTO_COMPACT_THRESHOLD);
+    const auto_threshold: usize = forced_threshold orelse autoCompactThreshold(pressure);
     const micro_threshold = forced_threshold orelse
-        @max(@min(pressure.warning_threshold, auto_threshold), MIN_AUTO_COMPACT_THRESHOLD);
+        @min(@max(@min(pressure.warning_threshold, auto_threshold), MIN_AUTO_COMPACT_THRESHOLD), auto_threshold);
     // Both tool-result passes rewrite committed history in place. A
     // durable-state owner admits durable changes only through the kernel's
     // guarded commit, so with a control installed they do not run; the
@@ -6844,6 +6843,10 @@ fn runAutoCompactControlled(
     // (whose learned cap may be a small observed lower bound).
     if (forced and outcome == .compacted) return outcome;
     return checkContextBlockingLimit(pressure, outcome, trigger_cause, abort);
+}
+
+fn autoCompactThreshold(pressure: context_pressure_mod.ContextPressure) usize {
+    return @min(@max(pressure.auto_compact_threshold, MIN_AUTO_COMPACT_THRESHOLD), pressure.blocking_limit);
 }
 
 fn checkContextBlockingLimit(
@@ -9096,6 +9099,30 @@ test "auto-compact 阈值用 input context window 而非 output max_tokens(防�
     // 全额输出预留(服务端校验 in+max_tokens ≤ window):200K-32K-13K = 155K。
     try std.testing.expectEqual(@as(usize, 155_000), context_pressure_mod.ContextPressure.fromModel(200_000, 32_000, null, 0).auto_compact_threshold);
     try std.testing.expect(MIN_AUTO_COMPACT_THRESHOLD >= 32_000);
+}
+
+test "auto-compact threshold: the 32K floor never passes the blocking limit, so every window compacts before it stops" {
+    const Case = struct { window: usize, max_output: usize, threshold: usize };
+    for ([_]Case{
+        .{ .window = 200_000, .max_output = 32_000, .threshold = 155_000 },
+        .{ .window = 65_536, .max_output = 8_192, .threshold = 32_536 },
+        .{ .window = 60_000, .max_output = 8_192, .threshold = 32_000 },
+        .{ .window = 49_152, .max_output = 8_192, .threshold = 26_152 },
+        .{ .window = 32_768, .max_output = 4_096, .threshold = 13_384 },
+        .{ .window = 24_576, .max_output = 4_096, .threshold = 9_288 },
+        .{ .window = 20_000, .max_output = 4_096, .threshold = 7_000 },
+        .{ .window = 16_384, .max_output = 4_096, .threshold = 5_192 },
+    }) |case| {
+        const pressure = context_pressure_mod.ContextPressure.fromModel(case.window, case.max_output, null, 0);
+        const threshold = autoCompactThreshold(pressure);
+        try std.testing.expectEqual(case.threshold, threshold);
+        try std.testing.expect(threshold > 0);
+        try std.testing.expect(threshold <= pressure.blocking_limit);
+    }
+    const configured = context_pressure_mod.ContextPressure.fromModel(200_000, 32_000, 10_000, 0);
+    try std.testing.expectEqual(MIN_AUTO_COMPACT_THRESHOLD, autoCompactThreshold(configured));
+    const learned = context_pressure_mod.ContextPressure.fromModelWithCap(200_000, 32_000, null, 0, 20_000);
+    try std.testing.expectEqual(@as(usize, 17_000), autoCompactThreshold(learned));
 }
 
 test "微压缩两趟都接线:clear 与 truncate 必须同时在生产路径上" {

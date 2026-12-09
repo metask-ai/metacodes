@@ -901,7 +901,11 @@ glm-5.3-flash:catalog 推出的可用输入 917,504,实测 ≈883K 就拒)。所
 减去请求真正要的输出:服务端校验 输入 + max_tokens ≤ 窗口,所以预留的就是请求发的 max_tokens,
 而它取 `min(catalog 输出上限, 窗口 / 2)`(`Client.resolveMaxTokensFor`;显式 `--max-tokens` 原样发)。
 输出上限和窗口一样大的模型(2026-11-23 Metask 网关的 kimi-k3.1-pro,都是 1,048,576)若全额预留,
-可用输入就是 0,每条消息都在本地被拦下。三个 buffer 按
+可用输入就是 0,每条消息都在本地被拦下。预留不少于 20K(`OUTPUT_RESERVE_TOKENS`),窗口不到 40K 时这个
+下限改取窗口的一半,blocking buffer 也不超过可用输入的一半:窗口 16,384、输出 4,096 的模型可用输入是
+8,192、blocking limit 是 5,192,而不是两个 0(#1295)。自动压缩阈值的 32K 下限
+(`MIN_AUTO_COMPACT_THRESHOLD`)不高于 blocking limit:可用输入不到 35K 时(小窗口,或学到的上限很小),
+请求到 blocking limit 先做摘要压缩,压不下来才在本地停下。三个 buffer 按
 `effective/200K` 线性放大(`context_pressure.scaledBuffer`,1M 窗口上仍是 6.5%/10%/1.5%,而不是
 1.3%/2%/0.3%)。学到的上限按 (endpoint, model) 记在 `~/.metacodes/context_caps.json`
 (`METACODES_CONTEXT_CAPS_FILE` 覆盖,置空则不落盘;测试构建默认不落盘),下个 session 从第一轮起就

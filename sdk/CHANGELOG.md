@@ -117,6 +117,17 @@ empty `### Migration`.
   non-recoverable results changes from `other` to `capability_unsupported`
   (`instance_unavailable`, `auth_error`) or `io_error` (`indeterminate`,
   `child_exit`). This fix leaves the ABI layout unchanged (#1319).
+- A Session whose model has a small input window can run. The local window
+  check reserved at least 20,000 tokens for output, so a window of at most
+  20,000 tokens (declared in `ModelProfileV1.max_input_tokens`, read from
+  `models.toml` or listed by the provider) left no room for input: every Run
+  ended with `STOP_API_ERROR` and a `context_window` model error before any
+  request was sent. The reserve beyond the requested output is now at most
+  half the window. Automatic compaction, whose threshold had a 32,000-token
+  floor, now runs at the latest when a request reaches the local blocking
+  limit instead of the Run stopping there; this also holds when a limit the
+  server stated leaves less than about 35,000 tokens of input. This fix
+  leaves the ABI layout unchanged (#1295).
 
 ### Migration
 
