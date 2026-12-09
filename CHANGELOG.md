@@ -18,15 +18,19 @@ status, compatibility boundaries, and entry points are defined by
   session was stored. They now print the stored sign-in, exit 0 and contact
   nobody, as they do at a terminal; a stored session whose one-hour access
   token has expired still counts, since the next start renews it with the
-  refresh token, and only a session that does not load starts a new sign-in.
-  `--reauth` signs in again (#1053).
+  refresh token. With no stored session, or one that does not load, `login
+  --provider metask` starts a device sign-in as before, while a bare `login`
+  without a terminal still exits 1, since it chooses the model at a
+  terminal. `--reauth` signs in again (#1053).
 - **The Bench workbench asks for the new sign-in it needs.** Its 登录 button
   runs `metacodes login --provider metask --no-browser --reauth`, the setup
   step names `metacodes login --reauth`, and the messages for a Metask
   session that was refused or no longer refreshes name `metacodes login
-  --reauth`. `--reauth` arrived in 0.16.0, so a workbench pointed at an
-  earlier metacodes binary (`--metacodes <path>`) gets an unknown-argument
-  error from the button; use metacodes 0.16.0 or later there.
+  --reauth`. `--reauth` arrived in 0.16.0: when the workbench's metacodes
+  (`--metacodes <path>`) records an earlier version, the button refuses and
+  asks for an upgrade to 0.16.0 or later instead of starting a sign-in that
+  would fail. A sign-in that fails now shows its exit code and the last
+  lines of its log on the page instead of only returning to 未登录.
 
 ## 0.18.0 — 2026-12-08
 

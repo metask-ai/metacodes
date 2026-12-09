@@ -2059,6 +2059,9 @@ class LoginManager:
     device flow prints a verification URL and code, then waits for the user
     to approve it in their own browser. No password reaches the workbench."""
 
+    REAUTH_SINCE = (0, 16, 0)
+    LOG_TAIL_LINES = 20
+
     def __init__(self, config_path):
         self.config_path = Path(config_path)
         self.log_path = self.config_path.parent / "login.log"
@@ -2070,6 +2073,11 @@ class LoginManager:
         binary = (cfg.get("metacodes") or {}).get("binary")
         if not binary or not Path(binary).is_file():
             raise ValueError("工作台不知道 metacodes 可执行文件位置，请在终端运行 metacodes login")
+        version = (cfg.get("metacodes") or {}).get("version") or ""
+        known = version_key(re.split(r"[-+]", version)[0])
+        if known and known < self.REAUTH_SINCE:
+            raise ValueError(f"工作台使用的 metacodes 是 {version}，页面登录需要 0.16.0 或更高版本："
+                             "请把 metacodes 升级到 0.16.0 以上，再用 --metacodes 指向新版本后重新登录")
         state = cfg.get("account_state_dir")
         login = ["login", "--provider", "metask", "--no-browser", "--reauth"]
         argv = [binary] + (["--state-dir", state] if state else []) + login
@@ -2088,15 +2096,17 @@ class LoginManager:
             # The log of a sign-in started by an earlier service instance is
             # stale: its device code expired and its outcome is unknown here.
             return {"running": False, "exit_code": None, "verification_uri": None,
-                    "user_code": None, "signed_in": False}
+                    "user_code": None, "signed_in": False, "log_tail": None}
         text = data.tail(self.log_path) if self.log_path.exists() else ""
         uri = re.findall(r"^METASK_VERIFICATION_URI=(https?://\S+)$", text, re.M)
         code = re.findall(r"^METASK_USER_CODE=([A-Za-z0-9-]{1,32})$", text, re.M)
         running = self.process is not None and self.process.poll() is None
         exit_code = None if self.process is None or running else self.process.returncode
+        failed = exit_code is not None and exit_code != 0
         return {"running": running, "exit_code": exit_code, "verification_uri": uri[-1] if uri else None,
                 "user_code": code[-1] if code else None,
-                "signed_in": exit_code == 0}
+                "signed_in": exit_code == 0,
+                "log_tail": "\n".join(text.splitlines()[-self.LOG_TAIL_LINES:]) if failed else None}
 
 
 def main(argv=None):

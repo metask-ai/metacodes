@@ -250,9 +250,10 @@ login` and `metacodes login --provider metask` say a sign-in is stored, exit
 metask` replace it only after *Sign in again* or with `--reauth` (#1053).
 This holds without a terminal too: the stored session is kept even when its
 access token has expired, since the next start renews it with the refresh
-token, and only a session that does not load starts a new sign-in. A caller
-that needs a new sign-in, as the Bench workbench's 登录 button does, passes
-`--reauth`.
+token. With no stored session, or one that does not load, `login --provider
+metask` starts a device sign-in, and a bare `login` without a terminal exits
+1, since it asks for the model at a terminal. A caller that needs a new
+sign-in, as the Bench workbench's 登录 button does, passes `--reauth`.
 Every Metask sign-in that replaces a stored session (this one, `metacodes
 login`, `/login`, `/login metask`) revokes the replaced one at
 `$METASK_SITE_URL/api/oauth/revoke`, as `metacodes logout` revokes the current

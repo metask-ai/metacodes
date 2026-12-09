@@ -2644,7 +2644,7 @@ class SetupHttpTest(SetupFixture):
         fresh = setup.LoginManager(self.config)
         self.assertTrue(fresh.log_path.exists())
         self.assertEqual(fresh.status(), {"running": False, "exit_code": None, "verification_uri": None,
-                                          "user_code": None, "signed_in": False})
+                                          "user_code": None, "signed_in": False, "log_tail": None})
 
 
 def echo_server():

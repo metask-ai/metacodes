@@ -1682,6 +1682,29 @@ test "metacodes login without a terminal and with no stored sign-in still signs 
     try testing.expectEqualStrings("mrt-" ++ NEW_SESSION_TOKEN, try storedRefreshToken(&case));
 }
 
+test "metacodes login without a terminal, a provider and a stored sign-in stops at the terminal check and contacts nobody (#1053)" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const a = case.arena();
+    var replies = [_][]const u8{DEVICE_GRANT};
+    var site = try harness.MockServer.startHttpCassette(&replies, &.{"HTTP/1.1 200 OK"});
+    defer site.stop();
+    const site_env = try std.fmt.allocPrint(a, "METASK_SITE_URL={s}", .{try originOf(a, site)});
+
+    const runs = [_][]const []const u8{ &.{"login"}, &.{ "login", "--no-browser" } };
+    for (runs) |args| {
+        const out = try runCli(&case, cli, &.{site_env}, args);
+        errdefer std.debug.print("{s}: exit {d}; stderr:\n{s}\n", .{ args[args.len - 1], out.exit_code, out.stderr });
+        try testing.expectEqual(@as(i32, 1), out.exit_code);
+        try expectContains(out.stderr, "Login setup needs an interactive terminal");
+        try expectAbsent(out.stderr, "already stored here");
+        try testing.expectEqual(@as(usize, 0), site.requestCount());
+    }
+}
+
 test "metacodes login --reauth goes only with the Metask sign-in in the browser or with a code (#1053)" {
     var case: Case = undefined;
     try case.init();
