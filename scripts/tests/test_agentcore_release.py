@@ -1575,9 +1575,9 @@ class DevelopmentWorkflowTest(unittest.TestCase):
     def test_every_main_and_maintenance_commit_builds_the_pr_platforms(self) -> None:
         self.assertEqual(self.workflow[True]["push"]["branches"], ["main", "release/*", "!release/*.*.*"])
         targets = [row["target"] for row in self.job["strategy"]["matrix"]["include"]]
-        self.assertEqual(targets, ["x86_64-linux-gnu", "aarch64-macos", "x86_64-windows-gnu"])
+        self.assertEqual(targets, ["x86_64-linux-gnu", "aarch64-macos", "x86_64-windows-msvc"])
         release_yml = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
-        self.assertIn("agentcore:archive -Dtarget=x86_64-windows-gnu", release_yml)
+        self.assertIn("agentcore:archive -Dtarget=x86_64-windows-msvc", release_yml)
 
     def test_the_published_bundle_is_fetched_back_and_linked(self) -> None:
         steps = self.job["steps"]
@@ -1714,13 +1714,15 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
         self.assertLess(steps.index(check), steps.index(verify))
         self.assertNotIn("if", check)
         targets = ("x86_64-linux-gnu.tar.gz", "aarch64-linux-gnu.tar.gz", "x86_64-macos.tar.gz",
-                   "aarch64-macos.tar.gz", "x86_64-windows-gnu.zip")
+                   "aarch64-macos.tar.gz")
         for product, ref, prefix in (("metacodes", "0.14.0", "metacodes-0.14.0"), ("agentcore", "agentcore-v0.19.0", "metask-agentcore-0.19.0")):
             with tempfile.TemporaryDirectory() as tmp:
                 dist = Path(tmp) / "dist"
                 dist.mkdir()
                 env = dict(os.environ, RUNNER_TEMP=tmp, RELEASE_REF=ref, RELEASE_PRODUCT=product)
                 archives = [dist / f"{prefix}-{target}" for target in targets]
+                abi = "msvc" if product == "agentcore" else "gnu"
+                archives.append(dist / f"{prefix}-x86_64-windows-{abi}.zip")
                 for archive in archives:
                     archive.write_bytes(b"archive")
                 subprocess.run(["bash", "-c", check["run"]], env=env, check=True)
