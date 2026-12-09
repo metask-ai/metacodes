@@ -11,6 +11,10 @@ use listing::Fault;
 use listing::Kept;
 use metacodes_tui::route::openrouter_listing as listing;
 
+#[cfg(unix)]
+#[path = "common/runnable.rs"]
+mod runnable;
+
 const URL: &str = "https://openrouter.ai/api/v1/models/user";
 
 #[track_caller]
@@ -289,14 +293,9 @@ fn the_key_reaches_curl_on_its_standard_input_not_its_arguments() {
 mod fake_curl {
     use super::*;
 
-    const STUB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake_curl/curl.sh");
-
     pub fn script(dir: &Path, body: &str) -> String {
         let path = dir.join("curl");
-        std::fs::write(dir.join("curl.body"), format!("{body}\n")).unwrap();
-        if std::fs::symlink_metadata(&path).is_err() {
-            std::os::unix::fs::symlink(STUB, &path).unwrap();
-        }
+        runnable::script(&path, body);
         path.display().to_string()
     }
 

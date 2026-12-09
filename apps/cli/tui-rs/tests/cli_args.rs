@@ -1,5 +1,8 @@
 #[cfg(feature = "kernel")]
 mod kernel_support;
+#[cfg(feature = "kernel")]
+#[path = "common/runnable.rs"]
+mod runnable;
 
 use std::process::Command;
 use std::process::Stdio;
@@ -176,7 +179,10 @@ fn an_installed_binary_keeps_its_state_where_install_json_says() {
     let bin = prefix.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let program = bin.join("metacodes-tui");
-    std::fs::copy(env!("CARGO_BIN_EXE_metacodes-tui"), &program).unwrap();
+    runnable::copy(
+        std::path::Path::new(env!("CARGO_BIN_EXE_metacodes-tui")),
+        &program,
+    );
     let manifest = prefix.path().join("etc/metacodes/install.json");
     std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
     std::fs::write(

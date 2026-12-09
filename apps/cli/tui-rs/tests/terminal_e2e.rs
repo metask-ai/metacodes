@@ -49,9 +49,7 @@ fn launch(setup: Setup<'_>) -> Session {
         .push(("TMPDIR".into(), dir.path().to_string_lossy().into_owned()));
     if let Some(body) = setup.editor {
         let path = dir.path().join("editor.sh");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        runnable::script(&path, body);
         spec.env
             .push(("EDITOR".into(), path.to_string_lossy().into_owned()));
     }
