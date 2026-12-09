@@ -41,7 +41,10 @@ empty `### Migration`.
   entries compiled into the kernel, which serve only a model the user names,
   true for listed offers and every other provider's. A Host that starts with
   no chosen model binds the first `start_candidate` offer and reads a missing
-  field as true. Without `metask` a call behaves as before.
+  field as true. Without `metask` a call behaves as before. A request whose
+  `provider` is the `anthropic` alias marks the compiled entries
+  `start_candidate: true`: a start that names that alias keeps binding the
+  first of them, `claude-opus-4-6`, and lists nothing.
 
 ### Changed
 
@@ -77,7 +80,8 @@ empty `### Migration`.
 - A Host that starts with no chosen model binds the first offer whose
   `start_candidate` is true instead of the first offer, and reads a missing
   `start_candidate` (a revision-31 library) as true. The compiled Metask
-  Claude offers are no longer a start's model unless the user names one.
+  Claude offers are no longer a start's model unless the user names one, or
+  names the `anthropic` alias rather than `metask`.
 
 ## 0.21.1 — 2026-12-09
 

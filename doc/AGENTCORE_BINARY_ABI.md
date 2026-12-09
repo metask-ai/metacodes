@@ -3390,7 +3390,10 @@ Every offer object, in `list_offers` and in the `offer`, `resolved` and
 `start_candidate`: whether a start that chose no model may bind it. It is
 false for the Metask Claude entries compiled into the kernel, which serve
 only a model the user names, and true for every offer a gateway listed and
-for every other provider's offer.
+for every other provider's offer. A request whose `provider` is the
+`anthropic` alias of Metask is answered as a start that names that alias:
+the compiled entries are start candidates there, as the CLI binds the first
+of them for `--provider anthropic` with no model.
 
 Every slot that reads offers reads the same catalog: `list_offers`,
 `validate_selection`, `resolve_selection`, the provider table's `list`,

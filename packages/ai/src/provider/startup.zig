@@ -312,8 +312,9 @@ pub fn resolve(
         return .{ .route = route };
     }
 
-    const base = startOffer(&catalog, profile, default_channel, channel_filter) orelse
-        return .{ .failure = if (profile.start_choice == .named_only) .{ .model_unchosen = profile.id } else .no_route };
+    const start_choice = profile.startChoiceFor(provider_name);
+    const base = startOffer(&catalog, start_choice, default_channel, channel_filter) orelse
+        return .{ .failure = if (start_choice == .named_only) .{ .model_unchosen = profile.id } else .no_route };
     return ownOrFail(allocator, &catalog, profile, base, false);
 }
 
@@ -446,11 +447,11 @@ fn overrideRefusal(
 
 fn startOffer(
     catalog: *const registry_mod.OfferCatalog,
-    profile: *const profile_mod.ProviderProfile,
+    start_choice: profile_mod.StartChoice,
     default_channel: ?profile_mod.ChannelDescriptor,
     channel_filter: ?Slug,
 ) ?*const offer_mod.ModelOffer {
-    return switch (profile.start_choice) {
+    return switch (start_choice) {
         .first_offer => baseOffer(catalog, default_channel, channel_filter),
         .named_only => null,
     };
@@ -764,6 +765,21 @@ test "Metask with no model chosen binds none of its compiled entries and says th
         "no model is chosen for metask and its model list is not available; pass --model or choose one with /model",
         text,
     );
+}
+
+test "the anthropic alias with no model chosen binds Metask's first compiled entry, on its default endpoint and on a --base-url" {
+    const a = std.testing.allocator;
+    var registry = try ProviderRegistry.initWithBuiltins(a);
+    defer registry.deinit();
+    for ([_]?[]const u8{ null, "https://relay.example.com" }) |base_url| {
+        const outcome = try resolve(a, &registry, .{ .provider = "anthropic", .base_url = base_url });
+        try std.testing.expect(outcome == .route);
+        var route = outcome.route;
+        defer route.deinit();
+        try std.testing.expectEqualStrings("claude-opus-4-6", route.request_model_id);
+        try std.testing.expect(route.provider_id.eqlText("metask"));
+        try std.testing.expect(!route.model_from_user);
+    }
 }
 
 test "a model named on Metask that no list has still routes on its default channel" {

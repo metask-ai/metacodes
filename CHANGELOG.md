@@ -38,8 +38,11 @@ status, compatibility boundaries, and entry points are defined by
   chooses one) and `-p`, `serve` and `--web` stop with exit 2. Pass `--model`
   to choose one. `metacodes logout` and `/logout` delete the kept copy. A
   Metask key used without naming Metask (`--api-key`, or `METASK_API_KEY`
-  alone) still starts on the default model. AgentCore's `list_offers` takes
-  the same `metask` listing and marks each offer `start_candidate` (#1276).
+  alone) still starts on the default model, and naming the `anthropic` alias
+  instead (`--provider anthropic`, `METACODES_PROVIDER=anthropic`) is not
+  affected: with no model it starts on `claude-opus-4-6` and reads no model
+  list. AgentCore's `list_offers` takes the same `metask` listing and marks
+  each offer `start_candidate` (#1276).
 
 ## 0.18.0 — 2026-12-08
 

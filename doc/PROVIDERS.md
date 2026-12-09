@@ -59,7 +59,9 @@ machine; when the gateway does not answer it uses that copy, and with neither
 the terminal UI opens without a model (choose one with `/model`) while `-p`,
 `serve` and `--web` stop with exit 2. Pass `--model` to choose one. A key used
 without naming Metask (`--api-key`, or `METASK_API_KEY` alone) still starts on
-the CLI's default model.
+the CLI's default model. Naming the `anthropic` alias instead of `metask`
+(`--provider anthropic`, `METACODES_PROVIDER=anthropic`) with no model starts
+on the first built-in model, `claude-opus-4-6`, and reads no model list.
 
 **Signed in already?** Then `metacodes login` at a terminal says so and changes
 nothing, and `/login` says so and keeps the sign-in unless you choose *Sign in

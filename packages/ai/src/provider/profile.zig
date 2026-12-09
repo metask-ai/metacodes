@@ -541,6 +541,12 @@ pub const ProviderProfile = struct {
             (self.oauth_authorize_url != null or self.oauth_device_authorization_url != null);
     }
 
+    pub fn startChoiceFor(self: ProviderProfile, named: ?[]const u8) StartChoice {
+        const name = named orelse return self.start_choice;
+        if (self.id.eqlText(name) or !self.matchesName(name)) return self.start_choice;
+        return .first_offer;
+    }
+
     pub fn matchesName(self: ProviderProfile, name: []const u8) bool {
         if (self.id.eqlText(name)) return true;
         for (self.aliases) |alias| if (std.mem.eql(u8, alias, name)) return true;

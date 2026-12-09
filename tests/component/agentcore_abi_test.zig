@@ -19837,6 +19837,26 @@ test "L2 #1276 models: with no Metask listing the compiled Metask entries are no
     for (resolved.get("matches").?.array.items) |match| try std.testing.expect(!match.object.get("start_candidate").?.bool);
 }
 
+test "L2 #1276 models: a request naming the anthropic alias makes the compiled Metask entries start candidates, in list_offers, validate_selection and resolve_selection, while one naming metask does not" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const models = fixture.api.models();
+    const by_alias = try expectProviderOk(&fixture, try tableCall(&fixture, models.listOffers(), "{\"provider\":\"anthropic\"}"));
+    try expectEveryCandidate(metaskOffers(by_alias), true);
+    try std.testing.expect(offerOf(by_alias, "metask", "claude-opus-4-6") != null);
+    const by_id = try expectProviderOk(&fixture, try tableCall(&fixture, models.listOffers(), "{\"provider\":\"metask\"}"));
+    try expectEveryCandidate(metaskOffers(by_id), false);
+
+    const valid = try expectProviderOk(&fixture, try tableCall(&fixture, models.validateSelection(), "{\"provider\":\"anthropic\",\"model\":\"claude-opus-4-6\"}"));
+    try std.testing.expect(valid.get("offer").?.object.get("start_candidate").?.bool);
+    const resolved = try expectProviderOk(&fixture, try tableCall(&fixture, models.resolveSelection(), "{\"input\":\"claude-opus-4-6\",\"provider\":\"anthropic\"}"));
+    try std.testing.expect(resolved.get("resolved").?.object.get("start_candidate").?.bool);
+    for (resolved.get("matches").?.array.items) |match| try std.testing.expect(match.object.get("start_candidate").?.bool);
+    const unnamed = try expectProviderOk(&fixture, try tableCall(&fixture, models.resolveSelection(), "{\"input\":\"claude-opus-4-6\"}"));
+    try std.testing.expect(!unnamed.get("resolved").?.object.get("start_candidate").?.bool);
+}
+
 test "L2 #1276 models: a key gateway that accepts and never answers fails the listing within its deadline" {
     var fixture: AuthFixture = undefined;
     try fixture.init();

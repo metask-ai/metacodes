@@ -93,9 +93,9 @@ fn metaskListing(request: ListRequest, owned_key: *?[]u8, messages_buffer: []u8,
     }
 }
 
-fn startCandidate(host: *provider_host.Host, provider_id: Slug) bool {
+fn startCandidate(host: *provider_host.Host, provider_id: Slug, named: ?[]const u8) bool {
     const profile = host.registry.findById(provider_id) orelse return true;
-    return profile.start_choice == .first_offer;
+    return profile.startChoiceFor(named) == .first_offer;
 }
 
 const ValidateRequest = struct {
@@ -170,11 +170,11 @@ pub fn listOffers(request_json: []const u8, failure: *Failure) Error![]u8 {
     };
     var out = Writer.init();
     defer out.deinit();
-    writeList(&out, &catalog, page) catch return auth.outOfMemory(failure);
+    writeList(&out, &catalog, page, request.provider) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
 }
 
-fn writeList(out: *Writer, catalog: *Catalog, page: control_plane.ListPage) !void {
+fn writeList(out: *Writer, catalog: *Catalog, page: control_plane.ListPage, named: ?[]const u8) !void {
     try auth.writeHostNotices(out, catalog.host);
     try out.raw("\"catalog_revision\":");
     try out.number(@intFromEnum(page.meta.catalog_revision));
@@ -198,7 +198,7 @@ fn writeList(out: *Writer, catalog: *Catalog, page: control_plane.ListPage) !voi
     for (page.offers, 0..) |*summary, index| {
         if (index > 0) try out.raw(",");
         const is_default = if (stored) |offer| offer.offer_id.eql(summary.offer_id) else false;
-        try writeOffer(out, summary, is_default, startCandidate(catalog.host, summary.provider_id));
+        try writeOffer(out, summary, is_default, startCandidate(catalog.host, summary.provider_id, named));
     }
     try out.raw("]}");
 }
@@ -326,7 +326,7 @@ pub fn validateSelection(request_json: []const u8, failure: *Failure) Error![]u8
     var out = Writer.init();
     defer out.deinit();
     const offer = provider.findOffer(catalog.host, profile.id, request.model) orelse {
-        writeVerdict(&out, catalog.host, null, false, "unknown_model", null, null) catch return auth.outOfMemory(failure);
+        writeVerdict(&out, catalog.host, request.provider, null, false, "unknown_model", null, null) catch return auth.outOfMemory(failure);
         return out.finish() catch auth.outOfMemory(failure);
     };
     var candidate = selection_mod.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .session);
@@ -336,9 +336,9 @@ pub fn validateSelection(request_json: []const u8, failure: *Failure) Error![]u8
     }
     const summary = control_plane.OfferSummary.from(offer, false);
     switch (catalog.host.kernel.selectionValidate(candidate)) {
-        .ok => |accepted| writeVerdict(&out, catalog.host, &summary, true, null, null, &accepted) catch return auth.outOfMemory(failure),
-        .unavailable => |err| writeVerdict(&out, catalog.host, &summary, false, @errorName(err), null, null) catch return auth.outOfMemory(failure),
-        .control_rejected => |rejection| writeVerdict(&out, catalog.host, &summary, false, @tagName(rejection.reason), rejection.control_id.slice(), null) catch return auth.outOfMemory(failure),
+        .ok => |accepted| writeVerdict(&out, catalog.host, request.provider, &summary, true, null, null, &accepted) catch return auth.outOfMemory(failure),
+        .unavailable => |err| writeVerdict(&out, catalog.host, request.provider, &summary, false, @errorName(err), null, null) catch return auth.outOfMemory(failure),
+        .control_rejected => |rejection| writeVerdict(&out, catalog.host, request.provider, &summary, false, @tagName(rejection.reason), rejection.control_id.slice(), null) catch return auth.outOfMemory(failure),
     }
     return out.finish() catch auth.outOfMemory(failure);
 }
@@ -346,6 +346,7 @@ pub fn validateSelection(request_json: []const u8, failure: *Failure) Error![]u8
 fn writeVerdict(
     out: *Writer,
     host: *provider_host.Host,
+    named: ?[]const u8,
     offer: ?*const control_plane.OfferSummary,
     valid: bool,
     reason: ?[]const u8,
@@ -359,7 +360,7 @@ fn writeVerdict(
     try out.raw(",\"control\":");
     try out.optionalString(control);
     try out.raw(",\"offer\":");
-    if (offer) |found| try writeOffer(out, found, false, startCandidate(host, found.provider_id)) else try out.raw("null");
+    if (offer) |found| try writeOffer(out, found, false, startCandidate(host, found.provider_id, named)) else try out.raw("null");
     try out.raw(",\"effective_controls\":{");
     if (accepted) |value| for (value.effective_controls.items(), 0..) |entry, index| {
         if (index > 0) try out.raw(",");
@@ -421,7 +422,7 @@ pub fn resolveSelection(request_json: []const u8, failure: *Failure) Error![]u8 
 
     var out = Writer.init();
     defer out.deinit();
-    writeResolution(&out, catalog.host, input, tier, named, matches.items) catch return auth.outOfMemory(failure);
+    writeResolution(&out, catalog.host, request.provider, input, tier, named, matches.items) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
 }
 
@@ -445,7 +446,7 @@ fn kindOf(profile: *const ai.provider.profile.ProviderProfile) ?types.ProviderKi
     return null;
 }
 
-fn writeResolution(out: *Writer, host: *provider_host.Host, input: []const u8, tier: ?model_tiers.Tier, named: model_tiers.Resolved, matches: []const *const ModelOffer) !void {
+fn writeResolution(out: *Writer, host: *provider_host.Host, provider_name: ?[]const u8, input: []const u8, tier: ?model_tiers.Tier, named: model_tiers.Resolved, matches: []const *const ModelOffer) !void {
     try out.raw("{\"input\":");
     try out.string(input);
     try out.raw(",\"tier\":");
@@ -457,7 +458,7 @@ fn writeResolution(out: *Writer, host: *provider_host.Host, input: []const u8, t
     try out.raw(",\"resolved\":");
     if (matches.len == 1) {
         const summary = control_plane.OfferSummary.from(matches[0], false);
-        try writeOffer(out, &summary, false, startCandidate(host, summary.provider_id));
+        try writeOffer(out, &summary, false, startCandidate(host, summary.provider_id, provider_name));
     } else try out.raw("null");
     try out.raw(",\"ambiguous\":");
     try out.boolean(matches.len > 1);
@@ -465,7 +466,7 @@ fn writeResolution(out: *Writer, host: *provider_host.Host, input: []const u8, t
     for (matches, 0..) |offer, index| {
         if (index > 0) try out.raw(",");
         const summary = control_plane.OfferSummary.from(offer, false);
-        try writeOffer(out, &summary, false, startCandidate(host, summary.provider_id));
+        try writeOffer(out, &summary, false, startCandidate(host, summary.provider_id, provider_name));
     }
     try out.raw("]}");
 }

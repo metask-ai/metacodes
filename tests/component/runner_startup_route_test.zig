@@ -598,6 +598,77 @@ test "runner start #1276: --provider metask with a Metask key and no model lists
     try testing.expectEqual(@as(usize, 1), files);
 }
 
+fn expectDefaultTurnWithoutListing(run: Run, server: *harness.MockServer, key: []const u8) !void {
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ run.exit_code, run.stderr });
+    try testing.expectEqual(@as(i32, 0), run.exit_code);
+    try testing.expectEqual(@as(usize, 0), listingRequests(server));
+    try testing.expectEqual(@as(usize, 1), server.requestCount());
+    const turn = server.requestAt(0) orelse return error.NoRequestCaptured;
+    try testing.expect(std.mem.startsWith(u8, requestLine(turn), "POST /v1/messages "));
+    var auth_buf: [256]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&auth_buf, "Bearer {s}", .{key}), headerValue(turn, "authorization") orelse "");
+    try testing.expectEqualStrings("\"claude-opus-4-6\"", turn.jsonField("model") orelse "");
+}
+
+fn startNamingTheAlias(env: []const []const u8, config_json: ?[]const u8, args: []const []const u8) !void {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ANTHROPIC_SSE}, 0);
+    defer gateway.stop();
+    const origin = try originOf(a, gateway);
+    if (config_json) |text| try case.write("state/config.json", text);
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(a, args);
+    try argv.appendSlice(a, &.{ "--base-url", origin, "-p", "hi" });
+    const out = try case.run(env, argv.items);
+    try expectDefaultTurnWithoutListing(out, gateway, LISTING_KEY);
+    try expectAbsent(out.stderr, LISTING_KEY);
+}
+
+test "runner start #1276: --provider anthropic with a key and no model starts on claude-opus-4-6 and sends no listing request" {
+    try startNamingTheAlias(&.{}, null, &.{ "--provider", "anthropic", "--api-key", LISTING_KEY });
+}
+
+test "runner start #1276: METACODES_PROVIDER=anthropic in the shell with a key and no model starts on claude-opus-4-6 and sends no listing request" {
+    try startNamingTheAlias(&.{ "METACODES_PROVIDER=anthropic", "METASK_API_KEY=" ++ LISTING_KEY }, null, &.{});
+}
+
+test "runner start #1276: METACODES_PROVIDER=anthropic in .env beside its key takes the historical key route, which lists nothing and keeps its default model" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ANTHROPIC_SSE}, 0);
+    defer gateway.stop();
+    try case.write("state/.env", "METACODES_PROVIDER=anthropic\nMETASK_API_KEY=" ++ LISTING_KEY ++ "\n");
+    const out = try case.run(&.{}, &.{ "--base-url", try originOf(a, gateway), "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try testing.expectEqual(@as(usize, 0), listingRequests(gateway));
+    try testing.expectEqual(@as(usize, 1), gateway.requestCount());
+    const turn = gateway.requestAt(0) orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"claude-sonnet-4-20250514\"", turn.jsonField("model") orelse "");
+    try expectAbsent(out.stderr, "no model is chosen");
+}
+
+test "runner start #1276: a preset whose route is the anthropic alias's Claude model starts on it and sends no listing request" {
+    try startNamingTheAlias(&.{}, "{\"presets\":{\"claude\":{\"target\":{\"kind\":\"auto_route\",\"selector\":\"claude-opus-4-6\"}}}}", &.{ "--preset", "claude", "--api-key", LISTING_KEY });
+}
+
+test "runner start #1276: --provider metask with a key on a gateway and no model still lists it and binds its first model" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ GATEWAY_MODELS, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    const origin = try originOf(a, gateway);
+    const out = try case.runProbing(&.{}, &.{ "--provider", "metask", "--api-key", LISTING_KEY, "--base-url", origin, "-p", "hi" });
+    try expectListingThenTurn(out, gateway, LISTING_KEY, "glm-5");
+}
+
 test "runner start #1276: a Metask session whose gateway does not list uses the list kept on this machine, and METACODES_NO_PROBE uses it without asking" {
     var case: Case = undefined;
     try case.init();
