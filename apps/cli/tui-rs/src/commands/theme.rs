@@ -9,6 +9,7 @@ pub const COMMAND: Command = Command {
     description: "Show or switch the color theme",
     takes_args: true,
     run,
+    during_reply: super::now,
 };
 
 pub const AVAILABLE: &str = "auto, dark, light, mono";

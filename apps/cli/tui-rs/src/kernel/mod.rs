@@ -225,6 +225,16 @@ pub enum Call {
     Json(Slot, String),
 }
 
+impl Call {
+    pub fn overlaps_run(&self) -> bool {
+        match self {
+            Call::Conversation | Call::ListSessions => true,
+            Call::Json(slot, _) => slot.overlaps_run(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillRun {
     pub skill_id: String,
@@ -264,6 +274,25 @@ pub enum Slot {
     LoginSubmit,
     LoginComplete,
     LoginCancel,
+}
+
+impl Slot {
+    pub fn overlaps_run(self) -> bool {
+        matches!(
+            self,
+            Slot::Agents
+                | Slot::ReloadHooks
+                | Slot::McpDescribe
+                | Slot::McpConfiguration
+                | Slot::McpConnect
+                | Slot::KgStatus
+                | Slot::KgPlan
+                | Slot::SkillCatalog
+                | Slot::SkillOverrides
+                | Slot::TeamworkSnapshot
+                | Slot::Offers
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

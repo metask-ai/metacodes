@@ -10,6 +10,7 @@ pub const COMMAND: Command = Command {
     description: "List hooks and hook configuration problems",
     takes_args: false,
     run,
+    during_reply: super::now,
 };
 
 fn run(_state: &mut UiState, _args: &str) -> Vec<Effect> {

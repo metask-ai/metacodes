@@ -1,4 +1,5 @@
 use super::Command;
+use super::DuringReply;
 use crate::app::Effect;
 use crate::app::UiState;
 use crate::app::reports;
@@ -10,6 +11,7 @@ pub const COMMAND: Command = Command {
     description: "List MCP servers, or connect new and failed ones: /mcp reconnect [server]",
     takes_args: true,
     run,
+    during_reply,
 };
 
 pub fn parse_reconnect(rest: &str) -> Option<Option<String>> {
@@ -46,5 +48,13 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
             state.push_result("usage: /mcp [reconnect [<server>]]");
             vec![Effect::Redraw]
         }
+    }
+}
+
+fn during_reply(args: &str) -> DuringReply {
+    if parse_reconnect(args).is_some() {
+        DuringReply::NextTurn
+    } else {
+        DuringReply::Now
     }
 }

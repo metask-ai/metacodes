@@ -151,6 +151,14 @@ pub fn adopt_route(state: &mut UiState, json: &str) {
     state.info.first_start = false;
 }
 
+pub fn effort_request(effort: &str) -> Effect {
+    ask(
+        Purpose::Effort(Some(effort.to_string())),
+        Slot::SetReasoningEffort,
+        serde_json::json!({ "reasoning_effort": effort }).to_string(),
+    )
+}
+
 pub fn ask(purpose: Purpose, slot: Slot, request: String) -> Effect {
     Effect::Kernel(super::calls::Ask::Slot {
         purpose,
@@ -714,11 +722,32 @@ fn route_status(out: &mut Styled, state: &UiState, model: &str, describe: &Value
     }
 }
 
+pub const MCP_COUNT_WHILE_REPLYING: &str = "see /mcp";
+pub const MCP_NEXT_TURN: &str =
+    "→ this reply keeps the MCP tools it started with; the change applies from the next turn";
+
 pub fn status_report(state: &UiState, describe: &str) -> Styled {
-    let mut out = Styled::default();
     let value: Value = serde_json::from_str(describe).unwrap_or(Value::Null);
+    let mcp = value["mcp"]["tools"]
+        .as_array()
+        .map(|t| {
+            let mut names: Vec<&str> = t.iter().filter_map(|x| x["server"].as_str()).collect();
+            names.sort();
+            names.dedup();
+            names.len()
+        })
+        .unwrap_or(0);
+    status_lines(state, &value, &mcp.to_string())
+}
+
+pub fn status_while_replying(state: &UiState) -> Styled {
+    status_lines(state, &Value::Null, MCP_COUNT_WHILE_REPLYING)
+}
+
+fn status_lines(state: &UiState, value: &Value, mcp: &str) -> Styled {
+    let mut out = Styled::default();
     let model = {
-        let m = str_of(&value, "model");
+        let m = str_of(value, "model");
         if m.is_empty() {
             state.info.model.clone()
         } else {
@@ -729,10 +758,10 @@ pub fn status_report(state: &UiState, describe: &str) -> Styled {
     if state.info.unbound.is_some() {
         out.plain(&format!("  Model:       {}", super::startup::NOT_SET_LINE));
     } else {
-        route_status(&mut out, state, &model, &value);
+        route_status(&mut out, state, &model, value);
     }
     let mode = {
-        let m = str_of(&value, "permission_mode");
+        let m = str_of(value, "permission_mode");
         if m.is_empty() {
             state.info.permission_mode.clone()
         } else {
@@ -744,15 +773,6 @@ pub fn status_report(state: &UiState, describe: &str) -> Styled {
         "  Skills:      {}",
         state.skill_count.unwrap_or(0)
     ));
-    let mcp = value["mcp"]["tools"]
-        .as_array()
-        .map(|t| {
-            let mut names: Vec<&str> = t.iter().filter_map(|x| x["server"].as_str()).collect();
-            names.sort();
-            names.dedup();
-            names.len()
-        })
-        .unwrap_or(0);
     out.plain(&format!("  MCP servers: {mcp}"));
     match &state.state_root {
         Some(root) => {
@@ -915,6 +935,9 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
     match purpose {
         Purpose::Status => match json {
             Ok(json) => status_report(state, &json).push(state),
+            Err(err) if err.starts_with("Busy") && state.is_generating() => {
+                status_while_replying(state).push(state)
+            }
             Err(_) => status_report(state, "{}").push(state),
         },
         Purpose::Agents => match json {
@@ -949,7 +972,12 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                     Some(name) => format!("Reconnecting {name}… (see /mcp)"),
                     None => "Connecting MCP servers… (see /mcp)".to_string(),
                 };
-                say(state, CellKind::CommandResult, &text)
+                let fx = say(state, CellKind::CommandResult, &text);
+                if state.is_generating() {
+                    state.transcript.push(CellKind::Notice, MCP_NEXT_TURN);
+                    state.transcript.scroll_to_bottom();
+                }
+                fx
             }
             Err(err) if err.starts_with("Busy") => say(
                 state,
