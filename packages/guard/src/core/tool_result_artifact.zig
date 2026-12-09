@@ -1283,8 +1283,14 @@ pub fn resolveSearchPath(
     defer allocator.free(path_z);
     const fd = try openStoredBlob(path_z.ptr);
     defer _ = pfs.close(fd);
-    const info = pfs.fileInfo(fd) catch return error.ArtifactStatFailed;
-    if (!safeArtifactInfo(info)) return error.ArtifactUnsafeFile;
+    try pfs.makeCloseOnExec(fd);
+    const before = pfs.fileInfo(fd) catch return error.ArtifactStatFailed;
+    if (!safeArtifactInfo(before)) return error.ArtifactUnsafeFile;
+    if (before.size > MAX_ARTIFACT_BYTES) return error.ArtifactTooLarge;
+    const actual = try hashFd(fd);
+    if (!std.mem.eql(u8, actual[0..], digest[0..])) return error.ArtifactHashMismatch;
+    const after = pfs.fileInfo(fd) catch return error.ArtifactChangedDuringRead;
+    if (!sameFile(before, after)) return error.ArtifactChangedDuringRead;
     return path;
 }
 
@@ -1419,12 +1425,8 @@ const StoreDirectory = enum { present, absent };
 const InspectError = error{ ArtifactPathSymlink, ArtifactDirectoryStatFailed, ArtifactDirectoryUnsafe, OutOfMemory };
 
 fn inspectSecureDirectory(allocator: std.mem.Allocator, root: []const u8, directory: []const u8) InspectError!StoreDirectory {
-    if (builtin.os.tag == .windows) {
-        try rejectSymlink(allocator, root);
-    } else {
-        if (try storeDirectory(allocator, root) == .absent) return .absent;
-        try requireTrustedDirectory(allocator, root);
-    }
+    if (try rootDirectory(allocator, root) == .absent) return .absent;
+    if (builtin.os.tag != .windows) try requireTrustedDirectory(allocator, root);
     const tool_results = try std.fmt.allocPrint(allocator, "{s}/tool-results", .{root});
     defer allocator.free(tool_results);
     for ([_][]const u8{ tool_results, directory }) |path| {
@@ -1432,6 +1434,19 @@ fn inspectSecureDirectory(allocator: std.mem.Allocator, root: []const u8, direct
         if (builtin.os.tag != .windows) try requirePrivateDirectory(allocator, path);
     }
     return .present;
+}
+
+fn rootDirectory(allocator: std.mem.Allocator, root: []const u8) InspectError!StoreDirectory {
+    if (builtin.os.tag != .windows) return storeDirectory(allocator, root);
+    try rejectSymlink(allocator, root);
+    const root_z = try allocator.dupeZ(u8, root);
+    defer allocator.free(root_z);
+    return switch (pfs.pathKindNoFollow(root_z.ptr)) {
+        .missing => .absent,
+        .regular => error.ArtifactDirectoryUnsafe,
+        .unavailable => error.ArtifactDirectoryStatFailed,
+        .other => .present,
+    };
 }
 
 fn storeDirectory(allocator: std.mem.Allocator, path: []const u8) InspectError!StoreDirectory {
@@ -2194,6 +2209,39 @@ test "artifact reader refuses a symlinked entry and a store path that is not a d
     try std.testing.expectError(error.ArtifactDirectoryUnsafe, resolveSearchPath(allocator, root, receipt.id()));
     try std.testing.expectEqual(ReadFailure.untrusted, ReadFailure.of(error.ArtifactDirectoryUnsafe).?);
     try std.testing.expectEqual(ReadFailure.damaged, ReadFailure.of(error.ArtifactHashMismatch).?);
+}
+
+test "artifact reader refuses a session root that is a regular file" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const parent = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "session", .data = "not a directory" });
+    const root = try std.fmt.allocPrint(allocator, "{s}/session", .{parent});
+    defer allocator.free(root);
+    const unknown = ID_PREFIX ++ "a" ** ID_HEX_BYTES;
+    try std.testing.expectError(error.ArtifactDirectoryUnsafe, readChunk(allocator, root, unknown, 0, 1));
+    try std.testing.expectError(error.ArtifactDirectoryUnsafe, resolveSearchPath(allocator, root, unknown));
+}
+
+test "search path is handed out only for an entry whose bytes match its ID" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const receipt = try persist(allocator, root, "needle here");
+
+    const path = try resolveSearchPath(allocator, root, receipt.id());
+    allocator.free(path);
+
+    var blob_buffer: [128]u8 = undefined;
+    const blob = try std.fmt.bufPrint(&blob_buffer, "tool-results/sha256/{s}.blob", .{receipt.sha256[0..]});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = blob, .data = "needle gone" });
+    try std.testing.expectError(error.ArtifactHashMismatch, resolveSearchPath(allocator, root, receipt.id()));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = blob, .data = "needle" });
+    try std.testing.expectError(error.ArtifactHashMismatch, resolveSearchPath(allocator, root, receipt.id()));
 }
 
 test "unfinished spool rollback removes private bytes before publication" {

@@ -1290,8 +1290,10 @@ artifact is not stored only when the store says so:
 | The store failed a safety check: a symlink in the store path or in place of the entry, a store path that is not a directory, group- or world-accessible permissions, a hard-linked entry | A storage fault naming the cause (`ArtifactPathSymlink`, `ArtifactDirectoryUnsafe`, `ArtifactUnsafeFile`): whether the ID is stored is unknown; do not retry, tell the user |
 | The entry is there but its bytes no longer hash to the ID | The stored copy is damaged (`ArtifactHashMismatch`): no bytes are returned; do not retry this ID |
 
-`Grep` with `artifact_id` reports the same storage faults; an ID the store
-does not hold stays `artifact '<id>' is not searchable: ArtifactNotFound`.
+`Grep` with `artifact_id` checks the entry's bytes against the ID before it
+searches them, and reports the same storage faults and the same damaged
+copy; an ID the store does not hold stays
+`artifact '<id>' is not searchable: ArtifactNotFound`.
 `tool_result_artifact.ReadFailure.of` gives the same four classes to Zig
 callers of `readChunk` and `resolveSearchPath`.
 

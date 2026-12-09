@@ -23,20 +23,18 @@ const UNREADABLE_RESULT = "{{\"error\":{{\"code\":\"other\",\"category\":\"syste
 const UNTRUSTED_RESULT = "{{\"error\":{{\"code\":\"other\",\"category\":\"system_error\",\"detail\":\"The artifact store failed a safety check ({s}), so {s} was not read and it is unknown whether it is stored. This is a storage fault, not a missing artifact. Do not retry; use the preview in the original result and tell the user the artifact store needs attention.\",\"recoverable\":true}}}}";
 const DAMAGED_RESULT = "{{\"error\":{{\"code\":\"other\",\"category\":\"system_error\",\"detail\":\"The stored copy of {s} is damaged ({s}), so none of it was returned. The artifact is stored, not missing, but its bytes cannot be trusted. Do not retry this ID; use the preview in the original result or run the tool that produced it again.\",\"recoverable\":true}}}}";
 
-fn readCallSse(allocator: std.mem.Allocator, artifact_id: []const u8) ![]u8 {
-    const input = try std.fmt.allocPrint(allocator, "{{\"artifact_id\":\"{s}\"}}", .{artifact_id});
-    defer allocator.free(input);
+fn toolCallSse(allocator: std.mem.Allocator, tool_name: []const u8, input: []const u8) ![]u8 {
     const encoded_input = try std.json.Stringify.valueAlloc(allocator, input, .{});
     defer allocator.free(encoded_input);
     return std.fmt.allocPrint(
         allocator,
         "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"tool\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
-            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"" ++ TOOL_USE_ID ++ "\",\"name\":\"ReadArtifact\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"" ++ TOOL_USE_ID ++ "\",\"name\":\"{s}\",\"input\":{{}}}}}}\n\n" ++
             "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{s}}}}}\n\n" ++
             "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
             "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
             "data: {{\"type\":\"message_stop\"}}\n\n",
-        .{encoded_input},
+        .{ tool_name, encoded_input },
     );
 }
 
@@ -57,7 +55,35 @@ const ToolResult = struct {
 };
 
 fn toolResultSentToProvider(allocator: std.mem.Allocator, artifact_root: []const u8, artifact_id: []const u8) !ToolResult {
-    const call = try readCallSse(allocator, artifact_id);
+    const input = try std.fmt.allocPrint(allocator, "{{\"artifact_id\":\"{s}\"}}", .{artifact_id});
+    defer allocator.free(input);
+    return toolResultOf(allocator, artifact_root, "ReadArtifact", input, null);
+}
+
+const GrepDispatcher = struct {
+    fn dispatch(_: *const anyopaque, ctx: *const cc.tool_context.ToolContext, name: []const u8, args: []const u8) anyerror!cc.tool_context.ToolDispatchOutcome {
+        if (std.mem.eql(u8, name, "Grep")) return .{ .ok = try cc.grep.executeBody(ctx, args) };
+        return .{ .host_rejected = null };
+    }
+    fn metadata(_: *const anyopaque, _: []const u8) ?cc.tool_context.ToolMeta {
+        return .{ .kind = .host, .category = .read, .replay = .never, .prefetch_safe = false };
+    }
+    fn nameAt(_: *const anyopaque, index: usize) ?[]const u8 {
+        return if (index == 0) "Grep" else null;
+    }
+    fn asDispatcher(self: *const @This()) cc.tool_context.ToolDispatcher {
+        return .{ .ctx = @ptrCast(self), .dispatchFn = dispatch, .metadataFn = metadata, .nameAtFn = nameAt };
+    }
+};
+
+fn toolResultOf(
+    allocator: std.mem.Allocator,
+    artifact_root: []const u8,
+    tool_name: []const u8,
+    input: []const u8,
+    dispatcher: ?cc.tool_context.ToolDispatcher,
+) !ToolResult {
+    const call = try toolCallSse(allocator, tool_name, input);
     defer allocator.free(call);
     const bodies = [_][]const u8{ call, FINAL_SSE };
     var server = try harness.MockServer.startCassette(&bodies, 0);
@@ -75,6 +101,7 @@ fn toolResultSentToProvider(allocator: std.mem.Allocator, artifact_root: []const
     const permission = cc.permission.createContext(.bypass_permissions, allocator);
     const definitions = [_]cc.json_mod.ToolDefinition{
         .{ .name = "ReadArtifact", .description = "read a bounded artifact range", .input_schema = .{ .prop_specs = &.{.{ .name = "artifact_id", .type = "string" }}, .required = &.{"artifact_id"} } },
+        .{ .name = "Grep", .description = "search a stored artifact", .input_schema = .{ .prop_specs = &.{ .{ .name = "pattern", .type = "string" }, .{ .name = "artifact_id", .type = "string" } }, .required = &.{"pattern"} } },
     };
     var backend_state: u8 = 0;
     const backend = cc.ui_backend.UiBackend{ .ctx = @ptrCast(&backend_state), .emit = NullBackend.emit, .poll = NullBackend.poll };
@@ -83,7 +110,7 @@ fn toolResultSentToProvider(allocator: std.mem.Allocator, artifact_root: []const
         client.provider(),
         &definitions,
         &permission,
-        .{ .max_turns = 3, .artifact_root = artifact_root, .emit_tool_cards = true, .colorize = false },
+        .{ .max_turns = 3, .tool_dispatcher = dispatcher, .artifact_root = artifact_root, .emit_tool_cards = true, .colorize = false },
         &backend,
         allocator,
     );
@@ -242,6 +269,10 @@ test "L2 ReadArtifact: a store path that is not a directory is refused as unsafe
     const expected = try std.fmt.allocPrint(allocator, UNTRUSTED_RESULT, .{ "ArtifactDirectoryUnsafe", UNKNOWN_ID });
     defer allocator.free(expected);
     try expectFailure(allocator, root, UNKNOWN_ID, expected);
+
+    const file_root = try std.fmt.allocPrint(allocator, "{s}/tool-results", .{root});
+    defer allocator.free(file_root);
+    try expectFailure(allocator, file_root, UNKNOWN_ID, expected);
 }
 
 test "L2 ReadArtifact: stored bytes that no longer match the ID are reported as damaged and none are returned" {
@@ -260,4 +291,25 @@ test "L2 ReadArtifact: stored bytes that no longer match the ID are reported as 
 
     try store.tmp.dir.writeFile(std.testing.io, .{ .sub_path = blob, .data = PAYLOAD[0 .. PAYLOAD.len / 2] });
     try expectFailure(allocator, store.root(), &store.artifact_id, expected);
+}
+
+test "L2 Grep: an artifact whose bytes no longer match its ID is reported as damaged and is not searched" {
+    const allocator = std.testing.allocator;
+    var store: Store = undefined;
+    try store.init(allocator);
+    defer store.deinit();
+
+    var blob_buffer: [128]u8 = undefined;
+    const blob = try store.blobSubPath(&blob_buffer);
+    try store.tmp.dir.writeFile(std.testing.io, .{ .sub_path = blob, .data = "ALPHA-artifact-payload" });
+
+    const input = try std.fmt.allocPrint(allocator, "{{\"pattern\":\"artifact\",\"artifact_id\":\"{s}\"}}", .{&store.artifact_id});
+    defer allocator.free(input);
+    var grep = GrepDispatcher{};
+    const result = try toolResultOf(allocator, store.root(), "Grep", input, grep.asDispatcher());
+    defer result.deinit(allocator);
+    const expected = try std.fmt.allocPrint(allocator, DAMAGED_RESULT, .{ &store.artifact_id, "ArtifactHashMismatch" });
+    defer allocator.free(expected);
+    try std.testing.expect(result.is_error);
+    try std.testing.expectEqualStrings(expected, result.content);
 }

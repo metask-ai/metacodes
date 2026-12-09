@@ -1261,6 +1261,28 @@ test "Grep artifact search tells a store it cannot use from an ID the store does
     );
 }
 
+test "Grep artifact search refuses an entry whose bytes no longer match its ID" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const receipt = try artifact_store.persist(a, root, "needle here");
+    var blob_buffer: [128]u8 = undefined;
+    const blob = try std.fmt.bufPrint(&blob_buffer, "tool-results/sha256/{s}.blob", .{receipt.sha256[0..]});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = blob, .data = "needle gone" });
+
+    const args = try std.fmt.allocPrint(a, "{{\"pattern\":\"needle\",\"artifact_id\":\"{s}\"}}", .{receipt.id()});
+    defer a.free(args);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |text| a.free(text);
+    var ctx = ToolContext{ .allocator = a, .artifact_root = root, .error_detail = &detail };
+    try std.testing.expectError(error.ArtifactHashMismatch, executeBody(&ctx, args));
+    const expected = try std.fmt.allocPrint(a, "The stored copy of {s} is damaged (ArtifactHashMismatch), so none of it was returned. The artifact is stored, not missing, but its bytes cannot be trusted. Do not retry this ID; use the preview in the original result or run the tool that produced it again.", .{receipt.id()});
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, detail.?);
+}
+
 test "Grep artifact search refuses ambiguous or path-shaped requests" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
