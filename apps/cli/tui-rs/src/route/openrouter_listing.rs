@@ -4,6 +4,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
+use std::process::ExitStatus;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -79,6 +80,29 @@ impl Failure {
                 Failure::Connection
             }
             _ => Failure::Other,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum Fault {
+    Spawn(std::io::Error),
+    Config(std::io::Error),
+    Read(std::io::Error),
+    Wait(std::io::Error),
+    Exit(ExitStatus),
+    TooLarge,
+    Answer(Failure),
+}
+
+impl Fault {
+    pub fn failure(&self) -> Failure {
+        match self {
+            Fault::Spawn(_) | Fault::Config(_) | Fault::Wait(_) => Failure::Other,
+            Fault::Read(_) => Failure::Interrupted,
+            Fault::Exit(status) => status.code().map_or(Failure::Other, Failure::of_curl_exit),
+            Fault::TooLarge => Failure::TooLarge,
+            Fault::Answer(failure) => *failure,
         }
     }
 }
@@ -399,7 +423,7 @@ pub fn read_answer(output: &[u8]) -> Result<&[u8], Failure> {
 
 pub type Spawn = fn(&mut Command) -> std::io::Result<Child>;
 
-pub fn fetch_once(spawn: Spawn, program: &str, url: &str, key: &str) -> Result<Vec<u8>, Failure> {
+pub fn fetch_once(spawn: Spawn, program: &str, url: &str, key: &str) -> Result<Vec<u8>, Fault> {
     let mut command = Command::new(program);
     command
         .args([
@@ -419,39 +443,37 @@ pub fn fetch_once(spawn: Spawn, program: &str, url: &str, key: &str) -> Result<V
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = spawn(&mut command).map_err(|_| Failure::Other)?;
+    let mut child = spawn(&mut command).map_err(Fault::Spawn)?;
     let config = curl_config(url, key);
-    let wrote = child
-        .stdin
-        .take()
-        .map(|mut stdin| stdin.write_all(config.as_bytes()));
+    let wrote = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(config.as_bytes()),
+        None => Err(std::io::ErrorKind::BrokenPipe.into()),
+    };
     drop(config);
-    if !matches!(wrote, Some(Ok(()))) {
+    if let Err(err) = wrote {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(Failure::Other);
+        return Err(Fault::Config(err));
     }
     let mut output = Vec::new();
     let limit = (MAX_DOCUMENT_BYTES + STATUS_TAIL + 1) as u64;
-    let read = child
-        .stdout
-        .take()
-        .map(|stdout| stdout.take(limit + 1).read_to_end(&mut output));
+    let read = match child.stdout.take() {
+        Some(stdout) => stdout.take(limit + 1).read_to_end(&mut output),
+        None => Err(std::io::ErrorKind::BrokenPipe.into()),
+    };
     if output.len() as u64 > limit {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(Failure::TooLarge);
+        return Err(Fault::TooLarge);
     }
-    let status = child.wait().map_err(|_| Failure::Other)?;
-    if !matches!(read, Some(Ok(_))) {
-        return Err(Failure::Interrupted);
+    let status = child.wait().map_err(Fault::Wait)?;
+    read.map_err(Fault::Read)?;
+    if !status.success() {
+        return Err(Fault::Exit(status));
     }
-    match status.code() {
-        Some(0) => {}
-        Some(code) => return Err(Failure::of_curl_exit(code)),
-        None => return Err(Failure::Other),
-    }
-    read_answer(&output).map(<[u8]>::to_vec)
+    read_answer(&output)
+        .map(<[u8]>::to_vec)
+        .map_err(Fault::Answer)
 }
 
 pub fn refresh(
@@ -462,15 +484,15 @@ pub fn refresh(
     key: &str,
     pause: Duration,
     now: impl Fn() -> i64,
-) -> Result<usize, Failure> {
+) -> Result<usize, Fault> {
     let body = match fetch_once(spawn, program, url, key) {
-        Err(failure) if failure.transient() => {
+        Err(fault) if fault.failure().transient() => {
             std::thread::sleep(pause);
             fetch_once(spawn, program, url, key)?
         }
         other => other?,
     };
-    let (trimmed, count) = trim(&body)?;
+    let (trimmed, count) = trim(&body).map_err(Fault::Answer)?;
     let _ = store(state_root, url, &trimmed, now());
     Ok(count)
 }

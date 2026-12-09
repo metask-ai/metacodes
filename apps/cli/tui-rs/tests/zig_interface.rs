@@ -8,6 +8,9 @@ use std::time::Instant;
 
 use metacodes_tui::zig_interface::HandBack;
 
+#[path = "common/runnable.rs"]
+mod runnable;
+
 const ZIG_PROGRAM: &str = if cfg!(windows) {
     "metacodes.exe"
 } else {
@@ -80,7 +83,7 @@ fn install(with_zig: bool) -> Install {
     } else {
         "metacodes-tui"
     });
-    std::fs::copy(env!("CARGO_BIN_EXE_metacodes-tui"), &tui).unwrap();
+    runnable::copy(Path::new(env!("CARGO_BIN_EXE_metacodes-tui")), &tui);
     if with_zig {
         write_zig_stub(&bin.join(ZIG_PROGRAM), &bin.join("seen"));
     }
@@ -94,18 +97,16 @@ fn install(with_zig: bool) -> Install {
 
 #[cfg(unix)]
 fn write_zig_stub(path: &Path, seen: &Path) {
-    use std::os::unix::fs::PermissionsExt;
     let script = format!(
-        "#!/bin/sh\n{{ for a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done; printf 'tui=%s\\n' \"$METACODES_TUI\"; printf 'update=%s\\n' \"$METACODES_NO_UPDATE_CHECK\"; printf 'invoked=%s\\n' \"$METACODES_INVOKED_COMMAND\"; }} > '{}'\necho zig-interface-ran\nexit 7\n",
+        "{{ for a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done; printf 'tui=%s\\n' \"$METACODES_TUI\"; printf 'update=%s\\n' \"$METACODES_NO_UPDATE_CHECK\"; printf 'invoked=%s\\n' \"$METACODES_INVOKED_COMMAND\"; }} > '{}'\necho zig-interface-ran\nexit 7\n",
         seen.display()
     );
-    std::fs::write(path, script).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    runnable::script(path, &script);
 }
 
 #[cfg(windows)]
 fn write_zig_stub(path: &Path, _seen: &Path) {
-    std::fs::copy(env!("CARGO_BIN_EXE_metacodes-tui"), path).unwrap();
+    runnable::copy(Path::new(env!("CARGO_BIN_EXE_metacodes-tui")), path);
 }
 
 fn run(program: &Path, args: &[&str], envs: &[(&str, &str)]) -> (i32, String, String) {

@@ -110,4 +110,15 @@ an `OSC 7717` mark with the frame number, kernel step count, size and phase;
 tests wait on those marks instead of sleeping. Set `TUI_RS_EVIDENCE_DIR` to a
 directory to keep the raw pty bytes of selected tests.
 
+Tests do not write the programs they run; `tests/common/runnable.rs` places
+them. `script` links the path to the checked-in `tests/common/script.sh`,
+which reads the commands beside the link (`<path>.body`), and `copy` has `cp`
+copy a program. Linux refuses to start a file that any process has open for
+writing (`ETXTBSY`), and a child that another test thread forks keeps a copy
+of such a descriptor until it execs, so a script or a copy that one test
+binary writes and then runs fails to start now and then (#1304).
+`tests/runnable.rs` runs both while other threads fork.
+`route::openrouter_listing::Fault` carries why a fetch failed (the spawn
+error, the exit status); the picker shows only its `Failure`.
+
 Third-party code is listed in `THIRD_PARTY.md`.
