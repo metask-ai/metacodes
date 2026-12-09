@@ -244,11 +244,16 @@ authorization page does, ends Metask's browser sign-in and `metacodes mcp
 login` as it ends `login --provider <id>`'s OAuth: each says what the
 server said and stores nothing (#749).
 
-With a session stored, the sign-in replaces it only when asked: at a
-terminal `metacodes login` and `metacodes login --provider metask` say a
-sign-in is stored and change nothing unless given `--reauth`, and `/login`
-and `/login metask` replace it only after *Sign in again* or with `--reauth`
-(#1053); without a terminal the commands behave as before.
+With a session stored, the sign-in replaces it only when asked: `metacodes
+login` and `metacodes login --provider metask` say a sign-in is stored, exit
+0 and change nothing unless given `--reauth`, and `/login` and `/login
+metask` replace it only after *Sign in again* or with `--reauth` (#1053).
+This holds without a terminal too: the stored session is kept even when its
+access token has expired, since the next start renews it with the refresh
+token. With no stored session, or one that does not load, `login --provider
+metask` starts a device sign-in, and a bare `login` without a terminal exits
+1, since it asks for the model at a terminal. A caller that needs a new
+sign-in, as the Bench workbench's 登录 button does, passes `--reauth`.
 Every Metask sign-in that replaces a stored session (this one, `metacodes
 login`, `/login`, `/login metask`) revokes the replaced one at
 `$METASK_SITE_URL/api/oauth/revoke`, as `metacodes logout` revokes the current

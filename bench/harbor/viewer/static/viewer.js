@@ -5983,6 +5983,7 @@ async function renderLogin() {
   state.live = login.running;
   state.poll = login.running;
   const signedIn = catalog.login.signed_in || login.signed_in;
+  const failed = !login.running && login.exit_code !== null && login.exit_code !== undefined && login.exit_code !== 0;
   const button = h('button', { class: 'button', disabled: login.running, onclick: async () => {
     button.disabled = true;
     try { await api('/api/login', {}); await render(); }
@@ -5991,7 +5992,9 @@ async function renderLogin() {
   return panel('Metask 登录', login.running ? '等待确认' : signedIn ? '已登录' : '未登录', h('div', { class: 'panel-body' },
     login.running && login.verification_uri ? h('p', {}, '打开 ', h('a', { href: login.verification_uri,
       target: '_blank', rel: 'noopener noreferrer', text: login.verification_uri }), ' 并输入代码 ', h('b', { text: login.user_code })) : null,
-    login.running && !login.verification_uri ? '正在获取设备码…' : null, button));
+    login.running && !login.verification_uri ? '正在获取设备码…' : null,
+    failed ? h('p', { text: `登录失败（退出码 ${login.exit_code}）` }) : null,
+    failed && login.log_tail ? h('pre', { class: 'muted', text: login.log_tail }) : null, button));
 }
 
 async function renderDatabase() {

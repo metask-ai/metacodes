@@ -34,7 +34,7 @@ CHECK_INTERVAL = 30
 # After a transient refresh failure (network, 5xx), wait this long before the
 # next attempt; the old token stays in use until it expires.
 RETRY_AFTER = 30
-EXPIRED_MESSAGE = "Metask 登录已失效，请重新登录（metacodes login）后再运行评测"
+EXPIRED_MESSAGE = "Metask 登录已失效，请重新登录（metacodes login --reauth）后再运行评测"
 UNREACHABLE_MESSAGE = "Metask 登录刷新失败且令牌已过期，请检查网络或重新登录后再运行评测"
 
 

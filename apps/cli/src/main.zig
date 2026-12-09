@@ -908,8 +908,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
         std.debug.print("error: --reauth goes with the Metask sign-in in the browser or with a code: login --reauth, or login --provider metask --reauth\n", .{});
         return 2;
     }
-    const at_terminal = platform_term.isatty(0) and platform_term.isatty(2);
-    if (signs_in_to_metask and !reauth and at_terminal and printedStoredMetaskSignIn(allocator)) return 0;
+    if (signs_in_to_metask and !reauth and printedStoredMetaskSignIn(allocator)) return 0;
 
     if (provider_name) |name| {
         var sign_ins = readSignIns(allocator);
@@ -1028,6 +1027,7 @@ fn printedStoredMetaskSignIn(allocator: std.mem.Allocator) bool {
     if (!kernel_auth.metaskSignedIn(allocator)) return false;
     const command = invokedCommand(allocator);
     std.debug.print("A Metask sign-in is already stored here; `{s} login status` shows what a start uses.\n", .{command});
+    std.debug.print("The next start renews its access token with the stored refresh token when it has expired.\n", .{});
     std.debug.print("`{s} login --reauth` signs in again, also when the stored one no longer works: it ends the stored sign-in at Metask and moves other metacodes windows on this machine to the new one. `{s} logout` signs out.\n", .{ command, command });
     return true;
 }
@@ -1067,10 +1067,11 @@ fn printLoginHelp() void {
         \\device; at a terminal it then asks for the model and reasoning level, as
         \\the browser sign-in does.
         \\
-        \\At a terminal with a Metask sign-in stored, `login` and `login --provider
-        \\metask` say so and change nothing. --reauth signs in again: that ends the
-        \\stored sign-in at Metask, and other metacodes windows on this machine move
-        \\to the new one. Without a terminal they behave as before.
+        \\With a Metask sign-in stored, `login` and `login --provider metask` say so
+        \\and change nothing. --reauth signs in again: that ends the stored sign-in
+        \\at Metask, and other metacodes windows on this machine move to the new
+        \\one, also when the stored one no longer works. Without a terminal it is
+        \\the same: the command exits 0 and starts no new sign-in.
         \\
         \\A provider that signs in with an API key (the GLM Coding Plan) opens the
         \\page the key is created on, reads the pasted key without showing it,
