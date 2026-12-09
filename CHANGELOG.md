@@ -20,6 +20,17 @@ status, compatibility boundaries, and entry points are defined by
   interviewer as typed, the `[skip-interview]` proposal shown for approval
   is the one AgentCore drafted, and approving it no longer resends the
   request as edited text (#1280).
+- tui-rs: on Windows, keys that were already waiting in the console when
+  `metacodes` started no longer end the startup splash on its first frame.
+  On unix the startup probe reads them before the splash and the composer
+  gets them as startup text; on Windows nothing read them, so the first one
+  skipped the animation straight to the final Metask Lab wordmark. They are
+  now read before the splash and reach the composer first, in the order
+  they were typed; a key pressed while the splash plays still skips it.
+  With `METACODES_TUI_DEBUG_CONSOLE` set, the log records how the splash
+  ended (`splash outcome=completed|skipped_by_key|stopped|resized` with the
+  frame count, the time, the number of keys already queued and the key that
+  skipped it) or why it did not play (`splash skipped reason=...`) (#1277).
 - **AgentCore and `--state-dir` take a Windows verbatim path under its plain
   spelling.** A Host could pass `\\?\C:\work` or
   `\\?\UNC\srv\share\work`, as `realpath` and
