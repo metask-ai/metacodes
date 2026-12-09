@@ -894,7 +894,7 @@ pub const App = struct {
             if (config.metask_session_gateway) |expected| {
                 if (!std.mem.eql(u8, expected, tokens.gateway_url orelse "")) return error.GatewayChanged;
             }
-            if (options.metask_session != null or config.metask_session_gateway == null) {
+            if (options.route_state != .unbound and (options.metask_session != null or config.metask_session_gateway == null)) {
                 if (!std.mem.eql(u8, initial_key, tokens.access_token)) return error.GatewayChanged;
             }
             if (options.metask_session == null)
