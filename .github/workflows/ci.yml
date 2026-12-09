@@ -804,7 +804,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_check_doc_facts -v
       - name: Third-party notices unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.RELEASE_DOCS != 'false'
-        run: python3 -m unittest scripts.tests.test_gen_third_party_notices -v
+        run: python3 -m unittest scripts.tests.test_gen_third_party_notices scripts.tests.test_tui_notices -v
       - name: Gate manifest unit tests
         if: matrix.checks && env.FAST_PATH != 'true'
         run: python3 -m unittest scripts.tests.test_gate_manifest -v
