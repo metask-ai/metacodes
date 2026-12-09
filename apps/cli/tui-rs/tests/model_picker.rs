@@ -805,6 +805,7 @@ fn only_providers_with_a_credential_are_listed() {
         metacodes_tui::kernel::ReadinessCheck::Judged(metacodes_tui::kernel::Readiness {
             providers: vec!["metask".into()],
             local_config: Some("/state/.env".into()),
+            ..Default::default()
         });
     d.event(Event::Paste("/model".into()));
     d.event(key(KeyCode::Enter));
@@ -829,6 +830,7 @@ fn with_no_credential_anywhere_model_only_says_where_one_goes_and_keeps_the_inpu
         metacodes_tui::kernel::ReadinessCheck::Judged(metacodes_tui::kernel::Readiness {
             providers: Vec::new(),
             local_config: Some("/state/.env".into()),
+            ..Default::default()
         });
     d.event(Event::Paste("/model".into()));
     d.event(key(KeyCode::Enter));
@@ -858,6 +860,7 @@ fn an_unbound_session_gets_its_own_reminder_from_model() {
         metacodes_tui::kernel::ReadinessCheck::Judged(metacodes_tui::kernel::Readiness {
             providers: Vec::new(),
             local_config: Some("/state/.env".into()),
+            ..Default::default()
         });
     d.state.info.unbound =
         Some("No model is set up.\n  Sign in to Metask:            /login\n".into());
@@ -942,6 +945,7 @@ fn ready(providers: &[&str]) -> metacodes_tui::kernel::ReadinessCheck {
     metacodes_tui::kernel::ReadinessCheck::Judged(metacodes_tui::kernel::Readiness {
         providers: providers.iter().map(|p| p.to_string()).collect(),
         local_config: Some("/state/.env".into()),
+        ..Default::default()
     })
 }
 
@@ -1038,6 +1042,7 @@ fn a_long_path_or_reason_wraps_inside_the_width() {
             metacodes_tui::kernel::Readiness {
                 providers: Vec::new(),
                 local_config: Some(local.into()),
+                ..Default::default()
             },
         ));
         p.adopt(Ok(offers.clone()));

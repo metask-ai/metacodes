@@ -459,6 +459,18 @@ pub fn lines(picker: &Picker, width: u16, replying: bool) -> Vec<Line<'static>> 
         ),
         None => {}
     }
+    if let Some(note) = picker
+        .gateway
+        .note()
+        .filter(|_| picker.status == Status::Ready)
+    {
+        let style = if picker.gateway.asked() {
+            theme::dim()
+        } else {
+            theme::warn()
+        };
+        out.extend(wrapped(&note, cols).into_iter().map(|l| l.style(style)));
+    }
     let visible = picker.rows();
     if visible.is_empty() {
         let empty = match picker.status {
@@ -474,6 +486,9 @@ pub fn lines(picker: &Picker, width: u16, replying: bool) -> Vec<Line<'static>> 
                     == Some(crate::app::openrouter::ListNote::Downloading) =>
             {
                 crate::app::openrouter::still_downloading_text()
+            }
+            Status::Ready if picker.gateway.asked() => {
+                crate::app::gateway_list::still_asking_text()
             }
             Status::Ready => "no model matches the filter".to_string(),
         };

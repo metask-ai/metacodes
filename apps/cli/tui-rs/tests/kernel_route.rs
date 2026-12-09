@@ -1624,3 +1624,192 @@ fn a_turn_already_running_when_the_session_is_unbound_sends_its_next_request_now
         assert_ne!(end.outcome, RunOutcome::Completed, "{end:?}");
     });
 }
+
+fn picker_frame(state: &metacodes_tui::app::UiState) -> String {
+    metacodes_tui::view::overlay_lines(state, 100)
+        .map(|lines| {
+            lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+struct Screen {
+    state: metacodes_tui::app::UiState,
+    pending: metacodes_tui::app::run::Pending,
+}
+
+impl Screen {
+    fn on(s: &mut Started) -> Self {
+        let mut state = metacodes_tui::app::UiState::new(s.kernel().session_info(), 100, 40);
+        state.offer_in_use = s.kernel().current_offer();
+        Screen {
+            state,
+            pending: metacodes_tui::app::run::Pending::default(),
+        }
+    }
+
+    fn event(&mut self, s: &mut Started, event: metacodes_tui::app::Event) {
+        let fx = metacodes_tui::app::dispatch(&mut self.state, event, Instant::now());
+        metacodes_tui::app::run::apply_all(&mut self.state, fx, s.kernel(), &mut self.pending);
+    }
+
+    fn open_model(&mut self, s: &mut Started) -> String {
+        use crossterm::event::KeyCode;
+        use crossterm::event::KeyEvent;
+        use crossterm::event::KeyModifiers;
+        self.event(s, metacodes_tui::app::Event::Paste("/model".into()));
+        self.event(
+            s,
+            metacodes_tui::app::Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        );
+        picker_frame(&self.state)
+    }
+
+    fn gateway_answers(&mut self, s: &mut Started) -> String {
+        let msg = s
+            .inbox
+            .wait_for(|m| matches!(m, KernelMsg::OffersRefreshed(_)));
+        self.event(s, metacodes_tui::app::Event::Kernel(msg));
+        picker_frame(&self.state)
+    }
+}
+
+const BUILT_IN_METASK_MODEL: &str = "Claude";
+
+fn forget_the_gateway_list_this_process_holds() {
+    let mut s = Boot::new()
+        .aimed_at_mock()
+        .env("METACODES_PROVIDER", "deepseek")
+        .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+        .start();
+    s.kernel()
+        .call(&Call::Json(
+            Slot::AuthLogout,
+            json!({"provider": "metask"}).to_string(),
+        ))
+        .expect("logout");
+}
+
+#[test]
+fn the_picker_on_a_metask_sign_in_waits_for_the_gateway_and_never_lists_the_built_in_models() {
+    locked(|| {
+        forget_the_gateway_list_this_process_holds();
+        let gateway = MockProvider::start(vec![Step::LateJson(
+            Duration::from_millis(1500),
+            GATEWAY_MODELS.into(),
+        )]);
+        let mut s = Boot::new()
+            .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
+            .file(
+                "auth.json",
+                &json!({"selected_model": "glm-5.3"}).to_string(),
+            )
+            .start();
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.origin, Origin::MetaskSignIn);
+        let mut screen = Screen::on(&mut s);
+        let waiting = screen.open_model(&mut s);
+        assert!(!waiting.contains(BUILT_IN_METASK_MODEL), "{waiting}");
+        assert!(waiting.contains("Model (loading)"), "{waiting}");
+        assert!(waiting.contains("loading models…"), "{waiting}");
+        let listed = screen.gateway_answers(&mut s);
+        assert_eq!(model_list_requests(&gateway), 1);
+        assert!(listed.contains("glm-5.3"), "{listed}");
+        assert!(listed.contains("qwen4-max"), "{listed}");
+        assert!(!listed.contains(BUILT_IN_METASK_MODEL), "{listed}");
+        assert!(!listed.contains("loading"), "{listed}");
+        no_secret_in(&format!("{waiting}{listed}"));
+    });
+}
+
+#[test]
+fn the_picker_lists_another_providers_models_at_once_while_the_metask_gateway_is_asked() {
+    locked(|| {
+        forget_the_gateway_list_this_process_holds();
+        let gateway = MockProvider::start(vec![Step::LateJson(
+            Duration::from_millis(1500),
+            GATEWAY_MODELS.into(),
+        )]);
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
+            .start();
+        let mut screen = Screen::on(&mut s);
+        let waiting = screen.open_model(&mut s);
+        assert!(waiting.contains("deepseek"), "{waiting}");
+        assert!(
+            waiting.contains("Asking Metask for the models your account can use…"),
+            "{waiting}"
+        );
+        assert!(!waiting.contains(BUILT_IN_METASK_MODEL), "{waiting}");
+        assert!(!waiting.contains("metask"), "{waiting}");
+        let listed = screen.gateway_answers(&mut s);
+        assert!(listed.contains("deepseek"), "{listed}");
+        assert!(listed.contains("metask"), "{listed}");
+        assert!(listed.contains("glm-5.3"), "{listed}");
+        assert!(!listed.contains(BUILT_IN_METASK_MODEL), "{listed}");
+        assert!(!listed.contains("Asking Metask"), "{listed}");
+    });
+}
+
+#[test]
+fn a_metask_gateway_that_cannot_be_reached_is_said_in_the_picker_without_the_built_in_models() {
+    locked(|| {
+        forget_the_gateway_list_this_process_holds();
+        let mut session = signed_in_to(&MockProvider::start(Vec::new()));
+        session["gateway_url"] = json!("http://127.0.0.1:1");
+        let mut s = Boot::new()
+            .file("oauth/metask.json", &session.to_string())
+            .file(
+                "auth.json",
+                &json!({"selected_model": "glm-5.3"}).to_string(),
+            )
+            .start();
+        let mut screen = Screen::on(&mut s);
+        let waiting = screen.open_model(&mut s);
+        assert!(waiting.contains("loading models…"), "{waiting}");
+        assert!(!waiting.contains(BUILT_IN_METASK_MODEL), "{waiting}");
+        let failed = screen.gateway_answers(&mut s);
+        assert!(failed.contains("Model (catalog unavailable)"), "{failed}");
+        assert!(
+            failed.contains("the model list could not be read"),
+            "{failed}"
+        );
+        assert!(
+            failed.contains("Metask did not list its models: "),
+            "{failed}"
+        );
+        assert!(failed.contains("ctrl+r retry"), "{failed}");
+        assert!(!failed.contains(BUILT_IN_METASK_MODEL), "{failed}");
+        no_secret_in(&failed);
+    });
+}
+
+#[test]
+fn a_metask_api_key_without_a_sign_in_lists_its_built_in_models_at_once() {
+    locked(|| {
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222")
+            .start();
+        let mut screen = Screen::on(&mut s);
+        let at_once = screen.open_model(&mut s);
+        assert!(at_once.contains("Claude Opus 4.6"), "{at_once}");
+        assert!(!at_once.contains("loading"), "{at_once}");
+        let after = screen.gateway_answers(&mut s);
+        assert!(after.contains("Claude Opus 4.6"), "{after}");
+        assert!(!after.contains("could not be read"), "{after}");
+        no_secret_in(&format!("{at_once}{after}"));
+    });
+}

@@ -352,7 +352,14 @@ says that OpenRouter's model list is still downloading (how much has come)
 or why it did not come (`Ctrl+R` downloads it again) and the list fills in
 when it comes, and closing without a
 choice prints `kept <model>` (transcript
-viewing moved to `Ctrl+X Ctrl+O`, also `/transcript`); `/providers` lists routes
+viewing moved to `Ctrl+X Ctrl+O`, also `/transcript`); with a Metask sign-in
+stored, `metacodes-tui` lists Metask's models only as the sign-in's gateway
+listed them in this run (at the sign-in, or when the picker asks: the first
+one of a run does, and a later one once the answer is a minute old): until
+the gateway answers the picker says `loading models…`, or lists the other
+providers under a line saying Metask is being asked; a gateway that does not
+answer is said with its reason and `Ctrl+R` asks again; the Metask profile's
+built-in models are listed only when Metask has an API key; `/providers` lists routes
 and takes `refresh`, `enable <id>`, `disable <id>`, `remove <id>`; `/alias`
 names a route (`pin`, `float`, `use`, `remove`); `/models` still selects the
 account key of a key route; `/login` alone runs the Metask browser sign-in

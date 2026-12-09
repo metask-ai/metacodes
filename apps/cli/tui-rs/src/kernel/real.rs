@@ -2167,6 +2167,13 @@ impl Kernel for RealKernel {
             super::ReadinessCheck::Judged(super::Readiness {
                 providers: ready,
                 local_config: Some(local.display().to_string()),
+                metask: super::MetaskCredential {
+                    sign_in: binding.credentials.metask_session().is_some(),
+                    key: binding
+                        .credentials
+                        .metask_key(binding.file_key_counts)
+                        .is_some(),
+                },
             })
         })();
         self.binding = Some(binding);
