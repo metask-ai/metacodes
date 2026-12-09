@@ -25,6 +25,34 @@ status, compatibility boundaries, and entry points are defined by
   Binary output and output no code page decodes stay base64 with their
   original bytes; valid UTF-8 and other platforms are unchanged
   ([doc/API.md](doc/API.md), #1292).
+- tui-rs: on Windows, keys that were already waiting in the console when
+  `metacodes` started no longer end the startup splash on its first frame.
+  On unix the startup probe reads them before the splash and the composer
+  gets them as startup text; on Windows nothing read them, so the first one
+  skipped the animation straight to the final Metask Lab wordmark. They are
+  now read before the splash and reach the composer first, in the order
+  they were typed; a key pressed while the splash plays still skips it.
+  With `METACODES_TUI_DEBUG_CONSOLE` set, the log records how the splash
+  ended (`splash outcome=completed|skipped_by_key|stopped|resized` with the
+  frame count, the time, the number of keys already queued and the key that
+  skipped it) or why it did not play (`splash skipped reason=...`) (#1277).
+- **AgentCore and `--state-dir` take a Windows verbatim path under its plain
+  spelling.** A Host could pass `\\?\C:\work` or
+  `\\?\UNC\srv\share\work`, as `realpath` and
+  `GetFinalPathNameByHandleW` produce, and AgentCore kept it, appended
+  children with `/` and failed later with `MkdirFailed` (#1272). Every
+  host-supplied path of the AgentCore ABI (`RuntimeSettingsV1.state_dir`,
+  `log_file`, `kg_service_executable`, plugin and Skill roots, the workspace
+  roots of Session creation, restore and the Skill catalog, and the path
+  members of the JSON control requests) and the state root resolved from
+  `--state-dir`, `METACODES_HOME` or the install manifest now use `C:\work`
+  or `\\srv\share\work`. A verbatim path with no equivalent plain
+  spelling is refused, naming the field: a volume GUID or other device path,
+  a missing root, server or share, an empty, `.`, `..`, dot- or
+  space-terminated or `/`-carrying component, a DOS device name such as
+  `CON` or `COM1.txt`, or a plain spelling longer than `MAX_PATH`. The CLI
+  reports such a root as `StateRootVerbatimUnsupported` (#1273,
+  [doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#host-paths-in-windows-verbatim-form)).
 
 ## 0.18.0 — 2026-12-08
 
