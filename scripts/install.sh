@@ -276,9 +276,9 @@ tui_targets() {
   esac
 }
 
-plain_stage_dir() {
-  [ ! -L "$1/zig-out" ] && [ ! -L "$2" ] && mkdir -p "$2" 2>/dev/null &&
-    [ "$(cd "$2" && pwd -P)" = "$(cd "$1" && pwd -P)/zig-out/${2##*/}" ]
+plain_checkout_dir() {
+  [ ! -L "$2" ] && mkdir -p "$2" 2>/dev/null &&
+    [ "$(cd "$2" && pwd -P)" = "$(cd "$1" && pwd -P)/${2#"$1"/}" ]
 }
 
 # Build a release unit from a checkout, the way release.yml does: kernels
@@ -291,13 +291,14 @@ build_from_source() { # <checkout> <unit-dir> <target>
     [ -x "$HOME/.elan/bin/lake" ] || die "--dev needs elan (lake) for the Lean kernels: https://github.com/leanprover/elan"
     PATH="$HOME/.elan/bin:$PATH"; export PATH
   fi
+  out=$(dirname "$2")
+  plain_checkout_dir "$1" "$out" || die "$out is not a plain directory of this checkout (it is a symlink or a file), and --dev builds into it; make it a plain directory, or remove it, and rerun"
   build_log="$2.log"
   rm -rf "$2" "$build_log"
   building="building $1 ($(git -C "$1" rev-parse --short HEAD 2>/dev/null || echo '?')) into $2"
   if [ "$verbose" = 1 ]; then
     note "$building"
   else
-    mkdir -p "$(dirname "$2")"
     : > "$build_log"
     note "$building; build log: $build_log"
   fi
@@ -306,10 +307,10 @@ build_from_source() { # <checkout> <unit-dir> <target>
   if [ -f "$1/apps/cli/tui-rs/scripts/release-build.sh" ]; then
     if ! command -v cargo >/dev/null 2>&1; then
       note "cargo is not on PATH, so this install comes without the Rust interface and uses the built-in one; install Rust (https://rustup.rs) and rerun to add it"
-    elif plain_stage_dir "$1" "$tui"; then
+    elif plain_checkout_dir "$1" "$tui"; then
       want_tui=1
     else
-      note "$tui is not a plain directory of this checkout (it, or the zig-out above it, is a symlink or a file), so the Rust interface is not built and this install uses the built-in one; make it a plain directory and rerun to add it"
+      note "$tui is not a plain directory of this checkout (it is a symlink or a file), so the Rust interface is not built and this install uses the built-in one; make it a plain directory and rerun to add it"
     fi
   fi
   build_step "building the Lean kernels" "$1" zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$2"

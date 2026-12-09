@@ -612,14 +612,75 @@ class InstallShTest(unittest.TestCase):
         self.assertFalse([arg for arg in recorded["zig-release:verify"] if arg.startswith("-Dtui-")])
         self.assertIn("--checkout", argv)
 
+    def test_a_zig_out_that_is_not_a_directory_of_the_checkout_refuses_the_build(self):
+        record = self.tmp / "opt" / "dev" / "etc" / "metacodes" / "install.json"
+        record.parent.mkdir(parents=True)
+        record.write_text('{\n  "schema_version": "metacodes-install-v1",\n  "version": "0.8.0"\n}\n', encoding="utf-8")
+        installed = sorted(str(path) for path in (self.tmp / "opt").rglob("*"))
+        for shape, options in (
+            ("a symlink", ()),
+            ("a symlink", ("--verbose",)),
+            ("a symlink to nothing", ()),
+            ("a file", ()),
+        ):
+            with self.subTest(shape=shape, options=options):
+                fixture = self.checkout(tui=True, cargo=True)
+                zig_out = fixture[0] / "zig-out"
+                outside = Path(tempfile.mkdtemp(dir=self.tmp, prefix="outside-"))
+                (outside / "dev-unit").mkdir()
+                (outside / "dev-unit" / "keep").write_text("kept\n", encoding="utf-8")
+                (outside / "dev-unit.log").write_text("kept\n", encoding="utf-8")
+                if shape == "a symlink":
+                    zig_out.symlink_to(outside, target_is_directory=True)
+                elif shape == "a symlink to nothing":
+                    zig_out.symlink_to(outside / "absent", target_is_directory=True)
+                else:
+                    zig_out.write_text("kept\n", encoding="utf-8")
+                code, err, argv, _, recorded = self.dev_build(*options, tui=True, cargo=True, fixture=fixture)
+                self.assertNotEqual(code, 0, err)
+                self.assertEqual(
+                    err.splitlines(),
+                    [
+                        f"install.sh: {zig_out} is not a plain directory of this checkout (it is a symlink or a file), and "
+                        "--dev builds into it; make it a plain directory, or remove it, and rerun"
+                    ],
+                )
+                self.assertEqual(recorded, {})
+                self.assertIsNone(argv)
+                self.assertEqual(
+                    sorted(str(path.relative_to(outside)) for path in outside.rglob("*")), ["dev-unit", "dev-unit.log", "dev-unit/keep"]
+                )
+                self.assertEqual((outside / "dev-unit" / "keep").read_text(encoding="utf-8"), "kept\n")
+                self.assertEqual((outside / "dev-unit.log").read_text(encoding="utf-8"), "kept\n")
+                self.assertEqual(zig_out.is_symlink(), shape != "a file")
+                if shape == "a file":
+                    self.assertEqual(zig_out.read_text(encoding="utf-8"), "kept\n")
+                self.assertEqual(sorted(str(path) for path in (self.tmp / "opt").rglob("*")), installed)
+                self.assertIn('"version": "0.8.0"', record.read_text(encoding="utf-8"))
+
+    def test_a_unit_directory_or_build_log_that_is_a_symlink_is_replaced_and_not_followed(self):
+        fixture = self.checkout(tui=True, cargo=True)
+        zig_out = fixture[0] / "zig-out"
+        outside = Path(tempfile.mkdtemp(dir=self.tmp, prefix="outside-"))
+        (outside / "unit").mkdir()
+        (outside / "unit" / "keep").write_text("kept\n", encoding="utf-8")
+        (outside / "log").write_text("kept\n", encoding="utf-8")
+        zig_out.mkdir()
+        (zig_out / "dev-unit").symlink_to(outside / "unit", target_is_directory=True)
+        (zig_out / "dev-unit.log").symlink_to(outside / "log")
+        code, err, argv, _, _ = self.dev_build(tui=True, cargo=True, fixture=fixture)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sorted(str(path.relative_to(outside)) for path in outside.rglob("*")), ["log", "unit", "unit/keep"])
+        self.assertEqual((outside / "log").read_text(encoding="utf-8"), "kept\n")
+        self.assertFalse((zig_out / "dev-unit").is_symlink())
+        self.assertFalse((zig_out / "dev-unit.log").is_symlink())
+        self.assertIn("--checkout", argv)
+
     def staged_elsewhere(self, shape, cargo=True):
         checkout, tools = self.checkout(tui=True, cargo=cargo)
         outside = Path(tempfile.mkdtemp(dir=self.tmp, prefix="outside-"))
         stage = checkout / "zig-out" / "dev-unit-tui"
-        if shape == "zig-out is a symlink":
-            (checkout / "zig-out").symlink_to(outside, target_is_directory=True)
-            keep = outside / "dev-unit-tui" / "sdk" / "keep"
-        elif shape == "the stage is a symlink":
+        if shape == "the stage is a symlink":
             (checkout / "zig-out").mkdir()
             stage.symlink_to(outside, target_is_directory=True)
             keep = outside / "sdk" / "keep"
@@ -633,7 +694,7 @@ class InstallShTest(unittest.TestCase):
         return (checkout, tools), outside, stage, keep
 
     def test_a_rust_stage_that_is_not_a_directory_of_the_checkout_is_left_alone(self):
-        for shape in ("the stage is a symlink", "zig-out is a symlink", "the stage is a file"):
+        for shape in ("the stage is a symlink", "the stage is a file"):
             with self.subTest(shape=shape):
                 fixture, outside, stage, keep = self.staged_elsewhere(shape)
                 code, err, argv, _, recorded = self.dev_build(tui=True, cargo=True, fixture=fixture)
@@ -642,9 +703,9 @@ class InstallShTest(unittest.TestCase):
                 self.assertEqual(
                     [line for line in err.splitlines() if "Rust interface" in line],
                     [
-                        f"install.sh: {stage} is not a plain directory of this checkout (it, or the zig-out above it, "
-                        "is a symlink or a file), so the Rust interface is not built and this install uses the "
-                        "built-in one; make it a plain directory and rerun to add it"
+                        f"install.sh: {stage} is not a plain directory of this checkout (it is a symlink or a file), so "
+                        "the Rust interface is not built and this install uses the built-in one; make it a plain "
+                        "directory and rerun to add it"
                     ],
                 )
                 self.assertNotIn("release-build", recorded)
