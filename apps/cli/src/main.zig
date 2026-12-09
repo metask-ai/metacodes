@@ -297,6 +297,18 @@ const Terminal = struct {
 
     fn host(_: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const Config, api_key: []const u8, running_version: []const u8) void {
         const log = @import("metacodes-base").util.log;
+        if (app.transcript_conflict != null) {
+            const drop_startup = config.serve_port != null and config.serve_sessions != null and config.serve_sessions.? == 0;
+            if (!drop_startup) {
+                var msg_buf: [256]u8 = undefined;
+                std.debug.print("error: cannot open session {s}: {s}\n", .{
+                    app.session_id.asSlice(),
+                    app.describeTranscriptConflict(&msg_buf),
+                });
+                app.deinit();
+                std.process.exit(1);
+            }
+        }
         // U10-D:`serve [port]` daemon 模式 → 经 registry/host/app_driver 跑 session,SIGINT 优雅关停。
         // --sessions N(N ≥ 0)或 --uds → serveMulti(sessions under /s/<id>/*, created and
         // destroyed over HTTP, U10-C/#254)。
@@ -339,13 +351,31 @@ const Terminal = struct {
         const resumed: ?app_mod.App.ResumedConversation = if (config.resume_session != null)
             app.resumePersistedConversation() catch |err| {
                 repl.stopSplash(self.splash);
-                std.debug.print("error: cannot resume session {s}: {s}\n", .{ app.session_id.asSlice(), repl.resumeLoadFailure(err) });
+                if (err == error.SessionAlreadyOpen) {
+                    var msg_buf: [256]u8 = undefined;
+                    std.debug.print("error: cannot resume session {s}: {s}\n", .{
+                        app.session_id.asSlice(),
+                        app.describeTranscriptConflict(&msg_buf),
+                    });
+                } else {
+                    std.debug.print("error: cannot resume session {s}: {s}\n", .{ app.session_id.asSlice(), repl.resumeLoadFailure(err) });
+                }
                 app.deinit();
                 std.process.exit(1);
             }
         else
             null;
 
+        if (app.transcript_conflict != null) {
+            repl.stopSplash(self.splash);
+            var msg_buf: [256]u8 = undefined;
+            std.debug.print("error: cannot open session {s}: {s}\n", .{
+                app.session_id.asSlice(),
+                app.describeTranscriptConflict(&msg_buf),
+            });
+            app.deinit();
+            std.process.exit(1);
+        }
         // (stderr 日志 gate 已提前到 App.init 之前——见 interactive_tui;init 期日志同样不得上屏。)
         try repl.run(app, gpa, .{ .resumed = resumed, .splash = self.splash });
     }

@@ -33,6 +33,7 @@ const utf8 = @import("metacodes-base").util.utf8;
 const util_fs = @import("metacodes-base").util.fs;
 const util_time = @import("metacodes-base").util.time;
 const file_lock = @import("metacodes-base").util.file_lock;
+const session_lock = @import("session_lock.zig");
 const run_journal = @import("metacodes-guard").core.tool_observation_journal;
 const log = @import("metacodes-base").util.log;
 const sync = @import("platform").sync;
@@ -177,6 +178,7 @@ pub const Writer = struct {
     /// must replace the file from the in-memory conversation before appending.
     needs_repair: bool = false,
     flush_mutex: sync.Mutex = .{},
+    session_lock: session_lock.SessionLock = .{},
 
     /// "fd 未打开" 哨兵值。POSIX 约定负 fd 无效。
     const FD_UNSET: pfs.Fd = -1;
@@ -190,11 +192,24 @@ pub const Writer = struct {
         /// 会话 id(由 App 传入,统一 App.session_id 与 transcript 目录名)。
         sid: SessionId,
     ) !Writer {
+        return initWithHolder(allocator, cwd, state_root, model, sid, null);
+    }
+
+    pub fn initWithHolder(
+        allocator: std.mem.Allocator,
+        cwd: []const u8,
+        state_root: StateRoot,
+        model: []const u8,
+        sid: SessionId,
+        lock_holder_out: ?*session_lock.LockHolder,
+    ) !Writer {
         const dir = try sessionDir(allocator, state_root, cwd, sid);
         errdefer allocator.free(dir);
 
         // mkdir -p 递归
         try util_fs.mkdirParents(dir);
+
+        const held_lock = try session_lock.SessionLock.acquireWithHolder(dir, lock_holder_out);
 
         log.info("transcript", "session dir={s}", .{dir});
         return .{
@@ -203,17 +218,36 @@ pub const Writer = struct {
             .model = model,
             .fd = FD_UNSET,
             .flushed_count = 0,
+            .session_lock = held_lock,
         };
     }
 
-    /// 从已存在的 session 目录恢复 writer。用于 /resume 后继续追加。
-    /// `already_flushed` 告诉 writer 这个目录里的 transcript 已有多少条 message，
-    /// 下次 flush 会跳过它们。`dir` 必须是 caller 拥有的 slice，Writer 取走所有权。
     pub fn openExisting(
         allocator: std.mem.Allocator,
         dir_owned: []const u8,
         model: []const u8,
         already_flushed: usize,
+    ) !Writer {
+        return openExistingWithHolder(allocator, dir_owned, model, already_flushed, null);
+    }
+
+    pub fn openExistingWithHolder(
+        allocator: std.mem.Allocator,
+        dir_owned: []const u8,
+        model: []const u8,
+        already_flushed: usize,
+        lock_holder_out: ?*session_lock.LockHolder,
+    ) !Writer {
+        const held_lock = try session_lock.SessionLock.acquireWithHolder(dir_owned, lock_holder_out);
+        return openExistingWithLock(allocator, dir_owned, model, already_flushed, held_lock);
+    }
+
+    pub fn openExistingWithLock(
+        allocator: std.mem.Allocator,
+        dir_owned: []const u8,
+        model: []const u8,
+        already_flushed: usize,
+        held_lock: session_lock.SessionLock,
     ) Writer {
         return .{
             .allocator = allocator,
@@ -221,11 +255,26 @@ pub const Writer = struct {
             .model = model,
             .fd = FD_UNSET,
             .flushed_count = already_flushed,
+            .session_lock = held_lock,
         };
+    }
+
+    pub fn resetForResumed(self: *Writer, model: []const u8, already_flushed: usize) void {
+        self.flush_mutex.lock();
+        defer self.flush_mutex.unlock();
+        if (self.fd != FD_UNSET) {
+            _ = pfs.close(self.fd);
+            self.fd = FD_UNSET;
+        }
+        self.model = model;
+        self.flushed_count = already_flushed;
+        self.seen_shrink_epoch = 0;
+        self.needs_repair = false;
     }
 
     pub fn deinit(self: *Writer) void {
         if (self.fd != FD_UNSET) _ = pfs.close(self.fd);
+        self.session_lock.release();
         self.allocator.free(self.dir);
     }
 
@@ -1114,6 +1163,16 @@ pub fn deleteSession(
     const tomb = try std.fmt.allocPrintSentinel(allocator, "{s}/.{s}" ++ tombstone_infix ++ "{s}", .{ parent, id.asSlice(), genSessionId().asSlice() }, 0);
     defer allocator.free(tomb);
 
+    var writer_lock = session_lock.RemovalLock.acquireForRemoval(allocator, dir) catch |err| return switch (err) {
+        error.SessionAlreadyOpen => error.SessionOpen,
+        error.NoParentDir => error.NotFound,
+        error.AccessDenied => error.AccessDenied,
+        error.PathTooLong => error.PathTooLong,
+        error.OutOfMemory => error.OutOfMemory,
+        error.SessionLockFailed => error.DeleteFailed,
+    };
+    defer writer_lock.deinit();
+
     var lease = run_journal.holdForRemoval(allocator, dir) catch |err| return switch (err) {
         error.JournalBusy => error.SessionOpen,
         error.NameTooLong => error.PathTooLong,
@@ -1122,10 +1181,14 @@ pub fn deleteSession(
     };
     defer lease.deinit();
 
-    if (@import("builtin").os.tag == .windows) lease.giveUp();
+    if (@import("builtin").os.tag == .windows) {
+        lease.giveUp();
+        writer_lock.giveUp();
+    }
     if (@import("builtin").is_test) if (testing_hooks.before_rename) |hook| hook(dir, tomb);
     if (pfs.renameReplace(dir_z.ptr, tomb.ptr) != 0) return error.DeleteFailed;
     lease.close();
+    writer_lock.disown();
     lock.disown();
 
     removeTombstones(allocator, parent);
@@ -1837,9 +1900,43 @@ test "flushWithOutcome reports written, permission_denied, path_not_found, and r
         try std.testing.expectEqual(Writer.FD_UNSET, writer.fd);
     }
 
+    try std.testing.expectError(error.SessionOpen, deleteSession(a, root, "/dummy/cwd", sid));
+    writer.session_lock.release();
     try deleteSession(a, root, "/dummy/cwd", sid);
     try conv.appendText(.user, "after delete");
     try std.testing.expectEqual(FlushOutcome{ .failed = .path_not_found }, writer.flushWithOutcome(&conv));
+}
+
+test "deleteSession refuses an idle open writer, keeps the session intact, and deletes it once the writer closes" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root: StateRoot = .{ .path = root_buf[0..root_len] };
+
+    const sid = genSessionId();
+    var writer = try Writer.init(a, "/dummy/cwd", root, "m", sid);
+    var writer_open = true;
+    defer if (writer_open) writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "idle open writer");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+
+    const dir_copy = try a.dupe(u8, writer.dir);
+    defer a.free(dir_copy);
+    const transcript_path = try std.fmt.allocPrintSentinel(a, "{s}/transcript.jsonl", .{dir_copy}, 0);
+    defer a.free(transcript_path);
+
+    try std.testing.expectError(error.SessionOpen, deleteSession(a, root, "/dummy/cwd", sid));
+    try std.testing.expect(pfs.exists(transcript_path.ptr));
+
+    writer.deinit();
+    writer_open = false;
+
+    try deleteSession(a, root, "/dummy/cwd", sid);
+    try std.testing.expect(!pfs.exists(transcript_path.ptr));
 }
 
 test "deleteSession refuses a session whose Run lease another holder has, keeps it whole, and deletes it without a trace once the lease is released" {
@@ -1867,6 +1964,9 @@ test "deleteSession refuses a session whose Run lease another holder has, keeps 
     try std.testing.expect(pfs.exists(transcript_path.ptr));
     try conv.appendText(.assistant, "the turn ends");
     try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+
+    writer.session_lock.release();
+    try std.testing.expectError(error.SessionOpen, deleteSession(a, root, "/dummy/cwd", sid));
 
     try journal.finishRun("end_turn");
     try journal.releaseFinishedRun();
@@ -1966,6 +2066,7 @@ test "deleteSession leaves a writer blocked on the transcript lock no session to
     Flusher.target = &writer;
     Flusher.source = &conv;
     Flusher.thread = null;
+    writer.session_lock.release();
     testing_hooks.before_rename = Flusher.startWhileTheDeleteHoldsTheLock;
     defer testing_hooks.before_rename = null;
 
@@ -2109,13 +2210,15 @@ test "deleteSession removes saved session and refuses missing or symlink" {
     const root: StateRoot = .{ .path = root_buf[0..root_len] };
 
     const sid = genSessionId();
-    var writer = try Writer.init(a, "/dummy/cwd", root, "m", sid);
-    defer writer.deinit();
-    var conv = Conversation.init(a);
-    defer conv.deinit();
-    try conv.appendText(.user, "delete me");
-    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
-    try std.testing.expectEqual(Writer.FD_UNSET, writer.fd);
+    {
+        var writer = try Writer.init(a, "/dummy/cwd", root, "m", sid);
+        defer writer.deinit();
+        var conv = Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "delete me");
+        try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+        try std.testing.expectEqual(Writer.FD_UNSET, writer.fd);
+    }
 
     const before = try listSessions("/dummy/cwd", root, a);
     defer freeSessionList(before, a);

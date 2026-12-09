@@ -84,7 +84,9 @@ test "L2 transcript: openExisting resume 续写不重复已刷盘消息" {
 
     // resume:openExisting(already_flushed=2),再追加 1 条,flush 只写新增
     try conv.appendText(.user, "msg B");
-    var w2 = transcript.Writer.openExisting(a, try a.dupe(u8, dir), "m", 2);
+    const w2_dir = try a.dupe(u8, dir);
+    errdefer a.free(w2_dir);
+    var w2 = try transcript.Writer.openExisting(a, w2_dir, "m", 2);
     w2.flush(&conv);
     w2.deinit();
 

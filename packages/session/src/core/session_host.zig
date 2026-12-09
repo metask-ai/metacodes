@@ -129,6 +129,7 @@ const ask_user = @import("metacodes-coding").tools.ask_user;
 const Conversation = @import("metacodes-kernel").conversation.Conversation;
 const MessagePosition = @import("metacodes-kernel").conversation.MessagePosition;
 const transcript = @import("metacodes-coding").core.transcript;
+const session_lock = @import("metacodes-coding").core.session_lock;
 const workspace_policy = @import("metacodes-guard").core.workspace_policy;
 const EventJournal = @import("metacodes-base").util.event_journal.EventJournal;
 const wire = @import("metacodes-coding").core.protocol.wire;
@@ -897,6 +898,7 @@ pub const SessionHost = struct {
             .policy = &policy,
             .permission = config.permission_mode,
         };
+        defer if (restore.session_lock) |*lock| lock.release();
         if (spec.id) |id| hosted.id = id;
         const session = if (spec.id) |id|
             try self.runtime.createRestoredSession(config, .{
@@ -919,7 +921,13 @@ pub const SessionHost = struct {
         if (self.options.transcripts) {
             if (spec.mode == .@"resume") {
                 const dir = try transcript.sessionDir(self.gpa, session.workspace.stateRoot(), session.workspace.root, hosted.id);
-                hosted.writer = transcript.Writer.openExisting(self.gpa, dir, hosted.model, conversation.len());
+                if (restore.session_lock) |held_lock| {
+                    restore.session_lock = null;
+                    hosted.writer = transcript.Writer.openExistingWithLock(self.gpa, dir, hosted.model, conversation.len(), held_lock);
+                } else {
+                    errdefer self.gpa.free(dir);
+                    hosted.writer = try transcript.Writer.openExisting(self.gpa, dir, hosted.model, conversation.len());
+                }
             } else {
                 hosted.writer = try transcript.Writer.init(self.gpa, session.workspace.root, session.workspace.stateRoot(), hosted.model, hosted.id);
                 // A fresh conversation under a reused id must not resume the
@@ -1034,6 +1042,7 @@ const HostRestore = struct {
     policy: *const workspace_policy.WorkspacePolicy,
     permission: types.PermissionMode,
     record: ?ui_request_store.Suspended = null,
+    session_lock: ?session_lock.SessionLock = null,
 
     fn read(ctx: *anyopaque, conversation: *Conversation) agent_session.RestoredSessionState.ReadError!void {
         const self: *HostRestore = @ptrCast(@alignCast(ctx));
@@ -1042,6 +1051,9 @@ const HostRestore = struct {
         var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{dir}) catch return error.TranscriptNotFound;
         if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
+        if (hosted.host.options.transcripts) {
+            self.session_lock = try session_lock.SessionLock.acquire(dir);
+        }
         try transcript.loadTranscript(conversation, dir, hosted.gpa);
         if (!hosted.host.options.transcripts) return;
         self.record = hosted.loadRequestRecord(self.arena, dir);

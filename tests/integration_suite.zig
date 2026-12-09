@@ -44,6 +44,7 @@ test {
     _ = @import("component/agent_session_credential_test.zig");
     _ = @import("component/wire_contract_test.zig");
     _ = @import("component/session_host_test.zig");
+    _ = @import("component/session_lock_test.zig");
     _ = @import("component/session_host_submission_test.zig");
     _ = @import("component/skill_fork_test.zig");
     _ = @import("component/sealed_skill_test.zig");

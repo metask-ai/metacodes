@@ -263,6 +263,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         allocator.free(abi_start.policy_json);
         abi_start.policy_json = try session_open.runPolicyJson(app, allocator, .{ .configured_mcp = false });
     };
+    app.releaseTranscriptWriterForAbi();
     var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice });
     defer frontend.close() catch {};
     var team: teammates.Team = .{ .gpa = allocator, .api = kernel.api, .runtime = kernel.runtime };
@@ -983,6 +984,7 @@ fn syncAbiRoute(host: *const TurnHost) bool {
             host.route_notice.say("This route's authentication setting is too long to pass to the session; it stays on its previous model.", .{});
             return false;
         };
+        host.app.releaseTranscriptWriterForAbi();
         host.frontend.replace(config) catch {
             host.route_notice.say("The session for the selected model could not be opened ({s}); it is retried before the next turn.", .{host.frontend.lastFailure()});
             return false;
@@ -4418,7 +4420,7 @@ fn handleDoctor(app: *app_mod.App, allocator: std.mem.Allocator) !void {
     const th = session_theme.theme;
     var problems_buf: [160]u8 = undefined;
     const problems = formatConfigProblems(&problems_buf, app.configProblems());
-    cmd_output.print("Transcript:       {s}\n", .{if (app.transcript_writer != null) "on" else "off"});
+    cmd_output.print("Transcript:       {s}\n", .{if (app.sessionDir() != null) "on" else "off"});
     cmd_output.print("Background jobs:  {s}\n", .{if (app.jobs != null) "on" else "off"});
     cmd_output.print("Permission rules: {d}\n", .{if (app.rule_set) |r| r.rules.items.len else 0});
     if (problems.len != 0) {
@@ -6108,6 +6110,7 @@ fn replayConversation(app: *app_mod.App, allocator: std.mem.Allocator, region: *
 pub fn resumeLoadFailure(err: anyerror) []const u8 {
     if (err == error.WithdrawnDocumentBlock) return "this session contains a PDF document block from the withdrawn " ++
         "first-class document input; it cannot be resumed faithfully by this build";
+    if (err == error.SessionAlreadyOpen) return "session is already open in another process; close that process and retry, or copy/fork the session to a new id";
     return @errorName(err);
 }
 

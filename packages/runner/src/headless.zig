@@ -160,6 +160,12 @@ pub fn run(
     json_output: bool,
     model_error_out: ?*?@import("metacodes-internal").api.model_error.Detail,
 ) !u8 {
+    if (app.transcript_conflict) |conflict| {
+        const session_lock = @import("metacodes-internal").core.session_lock;
+        var msg_buf: [256]u8 = undefined;
+        std.debug.print("error: {s}\n", .{session_lock.describeConflict(&msg_buf, conflict)});
+        return 1;
+    }
     const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
     if (trimmed.len == 0 and images == null) {
         std.debug.print("error: empty prompt\n", .{});
@@ -687,6 +693,12 @@ pub fn resumeSuspended(
     response_json: []const u8,
     json_output: bool,
 ) !u8 {
+    if (app.transcript_conflict) |conflict| {
+        const session_lock = @import("metacodes-internal").core.session_lock;
+        var msg_buf: [256]u8 = undefined;
+        std.debug.print("error: {s}\n", .{session_lock.describeConflict(&msg_buf, conflict)});
+        return 1;
+    }
     const previous_no_interactive = enterNonInteractivePermissionBoundary(&app.permission_ctx);
     defer restoreInteractivePermissionBoundary(&app.permission_ctx, previous_no_interactive);
 

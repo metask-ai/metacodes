@@ -7352,6 +7352,7 @@ const SessionBuildConfig = struct {
     transcript: ?TranscriptPersistence = null,
     new_session_id: ?core.session_id.SessionId = null,
     initial_goal: ?*const core.goal.Goal = null,
+    lock_holder_out: ?*core.session_lock.LockHolder = null,
 };
 
 const TranscriptPersistence = struct {
@@ -7361,24 +7362,36 @@ const TranscriptPersistence = struct {
 
 const SavedTranscriptRead = struct {
     dir: []const u8,
+    session_lock: ?core.session_lock.SessionLock = null,
+    lock_holder_out: ?*core.session_lock.LockHolder = null,
 
     fn read(ctx: *anyopaque, conversation: *core.conversation.Conversation) core.agent_session.RestoredSessionState.ReadError!void {
         const self: *SavedTranscriptRead = @ptrCast(@alignCast(ctx));
         var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{self.dir}) catch return error.TranscriptNotFound;
         if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
+        self.session_lock = try core.session_lock.SessionLock.acquireWithHolder(self.dir, self.lock_holder_out);
         try core.transcript.loadTranscript(conversation, self.dir, allocator);
     }
 };
 
 const AbsentTranscript = struct {
     dir: []const u8,
+    session_lock: ?core.session_lock.SessionLock = null,
+    lock_holder_out: ?*core.session_lock.LockHolder = null,
 
     fn read(ctx: *anyopaque, _: *core.conversation.Conversation) core.agent_session.RestoredSessionState.ReadError!void {
         const self: *AbsentTranscript = @ptrCast(@alignCast(ctx));
+        core.util_fs.mkdirParents(self.dir) catch |err| return switch (err) {
+            error.PathTooLong => error.PathTooLong,
+            error.MkdirFailed => error.SessionLockFailed,
+        };
+        var lock = try core.session_lock.SessionLock.acquireWithHolder(self.dir, self.lock_holder_out);
+        errdefer lock.release();
         var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{self.dir}) catch return error.PathTooLong;
         if (pfs.exists(file.ptr)) return error.TranscriptExists;
+        self.session_lock = lock;
     }
 };
 
@@ -7404,6 +7417,7 @@ const RestoreHostConfig = struct {
     team: ?core.agent_session.TeamConfig = null,
     transcript: ?TranscriptPersistence = null,
     initial_goal: ?*const core.goal.Goal = null,
+    lock_holder_out: ?*core.session_lock.LockHolder = null,
 };
 
 const InternalRestoreResult = struct {
@@ -7725,13 +7739,21 @@ fn buildAbiSession(
     defer if (saved_dir) |dir| allocator.free(dir);
     var saved_conversation = core.conversation.Conversation.init(allocator);
     defer saved_conversation.deinit();
-    var saved_read: SavedTranscriptRead = .{ .dir = saved_dir orelse "" };
-    const new_dir: ?[]u8 = if (config.new_session_id) |id| if (config.transcript) |persistence|
+    var saved_read: SavedTranscriptRead = .{
+        .dir = saved_dir orelse "",
+        .lock_holder_out = config.lock_holder_out,
+    };
+    defer if (saved_read.session_lock) |*lock| lock.release();
+    var new_dir: ?[]u8 = if (config.new_session_id) |id| if (config.transcript) |persistence|
         try core.transcript.sessionDir(allocator, persistence.state_root, config.workspace.root, id)
     else
         null else null;
     defer if (new_dir) |dir| allocator.free(dir);
-    var absent_read: AbsentTranscript = .{ .dir = new_dir orelse "" };
+    var absent_read: AbsentTranscript = .{
+        .dir = new_dir orelse "",
+        .lock_holder_out = config.lock_holder_out,
+    };
+    defer if (absent_read.session_lock) |*lock| lock.release();
     self.core_session = if (config.restored) |decoded|
         try runtime.core_runtime.createRestoredSession(core_config, .{
             .session_id = decoded.descriptor.session_id,
@@ -7806,10 +7828,22 @@ fn buildAbiSession(
     if (config.transcript) |persistence| {
         self.transcript_model = try allocator.dupe(u8, config.model);
         self.transcript_writer = if (saved_dir) |dir| blk: {
+            if (saved_read.session_lock) |held_lock| {
+                saved_read.session_lock = null;
+                saved_dir = null;
+                break :blk core.transcript.Writer.openExistingWithLock(allocator, dir, self.transcript_model, saved_conversation.len(), held_lock);
+            }
+            const writer = try core.transcript.Writer.openExistingWithHolder(allocator, dir, self.transcript_model, saved_conversation.len(), config.lock_holder_out);
             saved_dir = null;
-            break :blk core.transcript.Writer.openExisting(allocator, dir, self.transcript_model, saved_conversation.len());
-        } else core.transcript.Writer.init(allocator, config.workspace.root, persistence.state_root, self.transcript_model, self.core_session.session_id) catch |err| {
+            break :blk writer;
+        } else if (absent_read.session_lock) |held_lock| blk: {
+            const dir = new_dir.?;
+            absent_read.session_lock = null;
+            new_dir = null;
+            break :blk core.transcript.Writer.openExistingWithLock(allocator, dir, self.transcript_model, 0, held_lock);
+        } else core.transcript.Writer.initWithHolder(allocator, config.workspace.root, persistence.state_root, self.transcript_model, self.core_session.session_id, config.lock_holder_out) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
+            if (err == error.SessionAlreadyOpen) return error.SessionAlreadyOpen;
             if (config.restored != null) return error.TranscriptBindingFailed;
             return err;
         };
@@ -8110,6 +8144,7 @@ fn restoreCheckpoint(
         .team = config.team,
         .transcript = config.transcript,
         .initial_goal = config.initial_goal,
+        .lock_holder_out = config.lock_holder_out,
     });
     if (decoded.saved) |saved| self.incremental_checkpoint = .{
         .digest = saved.digest,
@@ -8603,6 +8638,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
         );
     }
 
+    var lock_holder: core.session_lock.LockHolder = .none;
     const self = buildAbiSession(runtime, .{
         .callbacks = callbacks.*,
         .provider_kind = kind,
@@ -8630,7 +8666,12 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
         .transcript = transcript_persistence,
         .new_session_id = new_session_id,
         .initial_goal = initial_goal,
+        .lock_holder_out = &lock_holder,
     }) catch |err| {
+        if (err == error.SessionAlreadyOpen and lock_holder != .none) {
+            var msg_buf: [256]u8 = undefined;
+            return fail(wire.STATUS_LOGICAL_SESSION_CONFLICT, core.session_lock.describeConflict(&msg_buf, lock_holder), out_error);
+        }
         return failError(
             if (err == error.OutOfMemory)
                 wire.STATUS_OUT_OF_MEMORY
@@ -8814,6 +8855,7 @@ fn sessionRestoreWithState(
     defer if (current_skill_binding) |*binding|
         binding.deinit(&runtime.catalogs);
     var source = AbiCheckpointSource{ .descriptor = source_raw.* };
+    var lock_holder: core.session_lock.LockHolder = .none;
     const restored = restoreCheckpoint(
         runtime,
         .{
@@ -8835,27 +8877,34 @@ fn sessionRestoreWithState(
             .team = team_config,
             .initial_goal = initial_goal,
             .transcript = transcript,
+            .lock_holder_out = &lock_holder,
         },
         &current_skill_binding,
         source.interface(),
         limits,
-    ) catch |err| return failError(switch (err) {
-        error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
-        error.ResourceLimit => wire.STATUS_RESOURCE_LIMIT,
-        error.InvalidBudget, error.InvalidProfile, error.InvalidSkillBinding, error.GoalStateConflict => wire.STATUS_INVALID_ARGUMENT,
-        error.Corrupt, error.InvalidState => wire.STATUS_CHECKPOINT_CORRUPT,
-        error.UnsupportedSchema,
-        error.PermissionStateUnsupported,
-        error.ProjectionOnlyCheckpoint,
-        error.McpStateUnsupported,
-        => wire.STATUS_CHECKPOINT_UNSUPPORTED,
-        error.IncompatibleAbi => wire.STATUS_CHECKPOINT_INCOMPATIBLE,
-        error.SourceFailed => wire.STATUS_CHECKPOINT_IO,
-        error.TranscriptBindingFailed => wire.STATUS_CHECKPOINT_IO,
-        error.SessionAlreadyOpen => wire.STATUS_LOGICAL_SESSION_CONFLICT,
-        error.RuntimeUnavailable => wire.STATUS_INVALID_STATE,
-        else => wire.STATUS_CORE_ERROR,
-    }, err, out_error);
+    ) catch |err| {
+        if (err == error.SessionAlreadyOpen and lock_holder != .none) {
+            var msg_buf: [256]u8 = undefined;
+            return fail(wire.STATUS_LOGICAL_SESSION_CONFLICT, core.session_lock.describeConflict(&msg_buf, lock_holder), out_error);
+        }
+        return failError(switch (err) {
+            error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
+            error.ResourceLimit => wire.STATUS_RESOURCE_LIMIT,
+            error.InvalidBudget, error.InvalidProfile, error.InvalidSkillBinding, error.GoalStateConflict => wire.STATUS_INVALID_ARGUMENT,
+            error.Corrupt, error.InvalidState => wire.STATUS_CHECKPOINT_CORRUPT,
+            error.UnsupportedSchema,
+            error.PermissionStateUnsupported,
+            error.ProjectionOnlyCheckpoint,
+            error.McpStateUnsupported,
+            => wire.STATUS_CHECKPOINT_UNSUPPORTED,
+            error.IncompatibleAbi => wire.STATUS_CHECKPOINT_INCOMPATIBLE,
+            error.SourceFailed => wire.STATUS_CHECKPOINT_IO,
+            error.TranscriptBindingFailed => wire.STATUS_CHECKPOINT_IO,
+            error.SessionAlreadyOpen => wire.STATUS_LOGICAL_SESSION_CONFLICT,
+            error.RuntimeUnavailable => wire.STATUS_INVALID_STATE,
+            else => wire.STATUS_CORE_ERROR,
+        }, err, out_error);
+    };
     const encoded_report = encodeRestoreReport(allocator, &restored.report) catch |err| {
         std.debug.assert(restored.session.tryBeginDestroy());
         restored.session.core_session.destroy() catch unreachable;
