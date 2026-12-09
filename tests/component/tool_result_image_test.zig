@@ -677,13 +677,13 @@ fn appendImageTurn(c: *cc.conversation.Conversation, al: std.mem.Allocator, id: 
     try c.append(.{ .role = .user, .blocks = blocks });
 }
 
-test "L2 ㉔: 一等用户图片占掉额度后,新读入的图片结果在投影阶段被 spill,wire 上只有用户图片" {
+test "L2 ㉔: 已送达的用户图片不再永久挤占工具图片额度——先被裁成占位文本,新读入的图片结果正常上 wire" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = harness.normalizeSlashes(root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)]);
-    const raw = try a.alloc(u8, 4096);
+    const raw = try a.alloc(u8, 2048);
     defer a.free(raw);
     @memset(raw, 0x42);
     const path = try std.fmt.allocPrint(a, "{s}/fresh.png", .{root});
@@ -704,12 +704,9 @@ test "L2 ㉔: 一等用户图片占掉额度后,新读入的图片结果在投�
     defer client.deinit();
     var conv = cc.conversation.Conversation.init(a);
     defer conv.deinit();
-    // 用户先贴了一张一等图片(4096 字节 base64):它永远不可裁剪,只能压缩新结果的额度。
     const user_png = "A" ** 4096;
     const inputs = [_]cc.core_message.ImageInput{.{ .media_type = "image/png", .data = user_png }};
     {
-        // Ownership moves into the conversation on append: the errdefer must not
-        // outlive the append, or a later failed assertion double-frees the blocks.
         var user_msg = try cc.core_message.userMessageWithImages(a, "compare with fresh.png", &inputs);
         errdefer user_msg.deinit(a);
         try conv.append(user_msg);
@@ -725,15 +722,17 @@ test "L2 ㉔: 一等用户图片占掉额度后,新读入的图片结果在投�
         .cwd_abs = root,
         .home_dir = root,
         .artifact_root = root,
-        // 额度只够用户图片 + 1000 字节:新读入的 5.4 KB 图片结果必须在投影阶段 spill 成信封。
         .image_request_bytes_cap = user_png.len + 1000,
         .auto_compact_threshold = std.math.maxInt(usize),
     }, &be, a);
     try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
     const body = srv.lastRequest().?.body();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "{\"type\":\"image\",\"source\":{\"type\":\"base64\""));
-    try std.testing.expect(std.mem.indexOf(u8, body, cc.result_projection.SCHEMA) != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "QkJCQkJC") == null); // the fresh picture's base64 never reaches the wire
+    try std.testing.expect(std.mem.indexOf(u8, body, "QkJCQkJC") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, cc.conversation.USER_IMAGE_CLEARED_STUB) != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, user_png) == null);
+    try std.testing.expect(conv.messages.items[0].blocks[1] == .text);
+    try std.testing.expectEqualStrings(cc.conversation.USER_IMAGE_CLEARED_STUB, conv.messages.items[0].blocks[1].text);
 }
 
 test "L2 ㉓: transcript resume 后(送达标记随 transcript 持久化)请求级图片上限仍生效——最老的已送达图片被裁掉,wire 上只剩一张" {
@@ -1021,4 +1020,107 @@ test "L2 ⑨: 同一轮里图像不与文本竞争 turn 预算(文本先被 spil
     try std.testing.expect(std.mem.eql(u8, image_before, image));
     try std.testing.expectEqual(@as(usize, 1), stats.turn_budget_spills);
     try std.testing.expect(cc.result_projection.isRecoverableEnvelope(text));
+}
+
+test "L2 ㉙: 多轮用户图片超上限时仅裁最老的已送达图片并重写 transcript,本轮图片原样上 wire" {
+    const a = std.testing.allocator;
+    var home_buf: [512]u8 = undefined;
+    const tmp_home = cc.util_fs.testing.perPidDir(&home_buf, "cc-zig-user-image-trim-l2");
+    cc.util_fs.testing.rmrfBestEffort(tmp_home);
+    defer cc.util_fs.testing.rmrfBestEffort(tmp_home);
+    var writer = try cc.transcript.Writer.init(a, "/dummy", .{ .path = tmp_home }, "claude-sonnet-4-20250514", cc.transcript.genSessionId());
+    defer writer.deinit();
+
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ ANTHROPIC_OK_SSE, ANTHROPIC_OK_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    const img1 = "A" ** 4096;
+    const img2 = "B" ** 4096;
+    try conv.appendUserParts(&.{ .{ .text = "first image" }, .{ .image = .{ .media_type = "image/png", .data = img1 } } });
+
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    var render = cc.writer_backend.WriterBackend.initNull();
+    const be = render.backend();
+    const opts = cc.agent_loop.Options{
+        .max_turns = 1,
+        .image_request_bytes_cap = img1.len + 128,
+        .auto_compact_threshold = std.math.maxInt(usize),
+    };
+
+    const r1 = try cc.agent_loop.run(&conv, client.provider(), &.{}, &perm, opts, &be, a);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, r1.stop_reason);
+    try std.testing.expect(conv.messages.items[0].delivered);
+    writer.flush(&conv);
+
+    const epoch_before = conv.shrink_epoch;
+    try conv.appendUserParts(&.{ .{ .text = "second image" }, .{ .image = .{ .media_type = "image/png", .data = img2 } } });
+    const r2 = try cc.agent_loop.run(&conv, client.provider(), &.{}, &perm, opts, &be, a);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, r2.stop_reason);
+    try std.testing.expect(conv.shrink_epoch != epoch_before);
+
+    const body = srv.lastRequest().?.body();
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "{\"type\":\"image\",\"source\":{\"type\":\"base64\""));
+    try std.testing.expect(std.mem.indexOf(u8, body, img2) != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, img1) == null);
+    try std.testing.expect(std.mem.indexOf(u8, body, cc.conversation.USER_IMAGE_CLEARED_STUB) != null);
+
+    writer.flush(&conv);
+    var resumed = cc.conversation.Conversation.init(a);
+    defer resumed.deinit();
+    try cc.transcript.loadTranscript(&resumed, writer.dir, a);
+    try std.testing.expect(resumed.messages.items[0].blocks[1] == .text);
+    try std.testing.expectEqualStrings(cc.conversation.USER_IMAGE_CLEARED_STUB, resumed.messages.items[0].blocks[1].text);
+    try std.testing.expect(resumed.messages.items[2].blocks[1] == .image);
+    try std.testing.expect(resumed.messages.items[2].delivered);
+}
+
+test "L2 ㉚: 非 vision 模型省略未送达的历史用户图片时不推进送达水位,切回 vision 模型后不被误裁" {
+    const a = std.testing.allocator;
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ ANTHROPIC_OK_SSE, ANTHROPIC_OK_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "glm-5.2", url);
+    defer client.deinit();
+
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    const img1 = "A" ** 4096;
+    try conv.appendUserParts(&.{ .{ .text = "unseen picture" }, .{ .image = .{ .media_type = "image/png", .data = img1 } } });
+    try conv.appendText(.assistant, "local note");
+    try conv.appendText(.user, "text follow-up on non-vision model");
+
+    const perm = cc.permission.createContext(.bypass_permissions, a);
+    var render = cc.writer_backend.WriterBackend.initNull();
+    const be = render.backend();
+    const r1 = try cc.agent_loop.run(&conv, client.provider(), &.{}, &perm, .{
+        .max_turns = 1,
+        .image_request_bytes_cap = 1024,
+        .auto_compact_threshold = std.math.maxInt(usize),
+    }, &be, a);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, r1.stop_reason);
+    try std.testing.expect(!conv.messages.items[0].delivered);
+    try std.testing.expect(conv.messages.items[0].blocks[1] == .image);
+
+    try conv.appendText(.user, "now look with a vision model");
+    const r2 = try cc.agent_loop.run(&conv, client.provider(), &.{}, &perm, .{
+        .max_turns = 1,
+        .model_override = "claude-sonnet-4-20250514",
+        .image_request_bytes_cap = 1024,
+        .auto_compact_threshold = std.math.maxInt(usize),
+    }, &be, a);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, r2.stop_reason);
+    try std.testing.expect(conv.messages.items[0].delivered);
+    const body = srv.lastRequest().?.body();
+    try std.testing.expect(std.mem.indexOf(u8, body, img1) != null);
 }
