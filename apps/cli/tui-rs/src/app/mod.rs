@@ -39,6 +39,7 @@ use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
 
 use crate::commands;
+use crate::commands::DuringReply;
 use crate::composer::Composer;
 use crate::composer::ComposerAction;
 use crate::composer::Flushed;
@@ -465,6 +466,8 @@ pub struct UiState {
     pub effort_levels: Option<Vec<String>>,
     pub current_offer: Option<model_picker::Offer>,
     pub queued_commit: Option<model_picker::Commit>,
+    pub pending_effort: Option<String>,
+    pub pending_skill_changes: Vec<(String, skills::SkillState)>,
     pub credential_label: Option<String>,
     pub metask_sign_in: bool,
     pub metask_refused: bool,
@@ -568,6 +571,8 @@ impl UiState {
             effort_levels: None,
             current_offer: None,
             queued_commit: None,
+            pending_effort: None,
+            pending_skill_changes: Vec::new(),
             credential_label: None,
             metask_sign_in: false,
             metask_refused: false,
@@ -843,6 +848,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             fx.extend(login_flow::tick(state));
             fx.extend(metask::tick(state));
             fx.extend(teamwork::tick(state));
+            if takes_queued(state) {
+                fx.extend(submit_next_queued(state));
+            }
             let idle = !state.is_generating()
                 && state.dialog.is_none()
                 && state.info.unbound.is_none()
@@ -1566,6 +1574,13 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     if let Some(commit) = state.queued_commit.take() {
         fx.push(Effect::SelectOffer(commit));
     }
+    if let Some(effort) = state.pending_effort.take() {
+        fx.push(reports::effort_request(&effort));
+    }
+    let skill_changes = std::mem::take(&mut state.pending_skill_changes);
+    if !skill_changes.is_empty() {
+        fx.push(reports::save_skill_changes(state, &skill_changes));
+    }
     if state.rules_dirty {
         fx.push(Effect::UpdatePermissionRules {
             places: state.permission_places.clone(),
@@ -1576,20 +1591,109 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
         fx.push(Effect::SetPermissionMode(mode));
     }
     let aborted = end.outcome == RunOutcome::Aborted;
+    if aborted {
+        cancel_held_commands(state);
+    }
     if state.queued.is_empty() {
         fx.extend(goal::after_run(state, aborted));
     } else {
         state.loop_remaining = None;
     }
-    if !state.queued.is_empty() {
-        let next = std::mem::take(&mut state.queued)
-            .into_iter()
-            .map(|q| q.text)
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        fx.extend(submit(state, next));
-    }
+    fx.extend(submit_next_queued(state));
     fx
+}
+
+pub const HELD_COMMAND_NOTE: &str =
+    "will run when this reply finishes · Esc interrupts the reply and cancels it";
+
+const HELD_COMMAND_SHOWN: usize = 60;
+
+fn command_label(text: &str) -> String {
+    let line = commands::trim_line(text).lines().next().unwrap_or("");
+    if line.chars().count() <= HELD_COMMAND_SHOWN {
+        return line.to_string();
+    }
+    let head: String = line.chars().take(HELD_COMMAND_SHOWN).collect();
+    format!("{head}…")
+}
+
+pub fn during_reply(state: &UiState, line: &str) -> Option<DuringReply> {
+    commands::during_reply(line, |name| skills::invocable(state, name))
+}
+
+fn hold_command(state: &mut UiState, text: String) -> Vec<Effect> {
+    let local = state.next_local;
+    state.next_local += 1;
+    let note = format!("{} {HELD_COMMAND_NOTE}", command_label(&text));
+    state.queued.push(Queued {
+        local,
+        text,
+        sent: false,
+        input_id: None,
+    });
+    state.transcript.push(CellKind::Notice, &note);
+    state.transcript.scroll_to_bottom();
+    vec![Effect::Redraw]
+}
+
+fn cancel_held_commands(state: &mut UiState) {
+    let queued = std::mem::take(&mut state.queued);
+    let (held, kept): (Vec<Queued>, Vec<Queued>) = queued
+        .into_iter()
+        .partition(|q| during_reply(state, &q.text).is_some());
+    state.queued = kept;
+    for q in held {
+        state.push_history(&q.text);
+        state.transcript.push(
+            CellKind::Notice,
+            &format!("{} was cancelled", command_label(&q.text)),
+        );
+    }
+}
+
+fn runs_alone(text: &str) -> bool {
+    let trimmed = commands::trim_line(text);
+    trimmed == "exit"
+        || trimmed == "?"
+        || shell_command(text).is_some()
+        || commands::is_command_line(text)
+}
+
+fn takes_queued(state: &UiState) -> bool {
+    !state.queued.is_empty()
+        && !state.is_generating()
+        && state.dialog.is_none()
+        && state.picker.is_none()
+        && state.help_dialog.is_none()
+        && state.skills_dialog.is_none()
+        && state.login_dialog.is_none()
+        && state.metask_dialog.is_none()
+        && state.metask_kept.is_none()
+        && state.viewer.is_none()
+        && state.teamwork.is_none()
+        && !feedback::active(state)
+}
+
+fn submit_next_queued(state: &mut UiState) -> Vec<Effect> {
+    let Some(first) = state.queued.first() else {
+        return Vec::new();
+    };
+    let count = if runs_alone(&first.text) {
+        1
+    } else {
+        state
+            .queued
+            .iter()
+            .take_while(|q| !runs_alone(&q.text))
+            .count()
+    };
+    let next = state
+        .queued
+        .drain(..count)
+        .map(|q| q.text)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    submit(state, next)
 }
 
 pub const MAX_REPLAYED_MESSAGES: usize = 200;
@@ -1744,6 +1848,19 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
 
 fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
     if state.is_generating() {
+        let class = during_reply(state, &text);
+        if class.is_some() {
+            state.close_segment();
+        }
+        match class {
+            Some(DuringReply::Now | DuringReply::NextTurn) => {
+                state.push_history(&text);
+                state.paste_hint = false;
+                return commands::dispatch(state, &text).unwrap_or_else(|| vec![Effect::Redraw]);
+            }
+            Some(DuringReply::AfterReply) => return hold_command(state, text),
+            None => {}
+        }
         let local = state.next_local;
         state.next_local += 1;
         let send = steerable(&text) && state.queued.iter().all(|q| q.sent);
@@ -1970,6 +2087,7 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
                     .map(|o| o.display_name.clone())
                     .unwrap_or_else(|| state.info.model.clone());
                 if !name.trim().is_empty() && state.info.unbound.is_none() {
+                    state.close_segment();
                     state
                         .transcript
                         .push(CellKind::Notice, &format!("Kept model as {name}"));
@@ -2025,15 +2143,32 @@ fn model_selected(
         }
         Err(why) if why.starts_with("Busy") && state.is_generating() => {
             state.picker = None;
+            state.close_segment();
+            state.transcript.push(
+                CellKind::Notice,
+                &format!("→ {} once this reply finishes", commit.display_name),
+            );
+            state.transcript.scroll_to_bottom();
             state.queued_commit = Some(commit);
         }
-        Err(why) => {
-            if let Some(picker) = &mut state.picker {
+        Err(why) => match &mut state.picker {
+            Some(picker) => {
                 picker.notice = Some(format!(
                     "switch failed ({why}); the previous route is still active"
                 ));
             }
-        }
+            None => {
+                state.close_segment();
+                state.transcript.push(
+                    CellKind::ResultDanger,
+                    &format!(
+                        "switch to {} failed ({why}); the previous route is still active",
+                        commit.display_name
+                    ),
+                );
+                state.transcript.scroll_to_bottom();
+            }
+        },
     }
     vec![Effect::Redraw]
 }
@@ -2166,7 +2301,11 @@ fn agent_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
                 };
                 return Some(vec![Effect::Redraw]);
             }
-            if state.is_generating() && key.code == KeyCode::Down {
+            if state.is_generating()
+                && key.code == KeyCode::Down
+                && state.slash_menu().is_empty()
+                && state.at_menu().is_empty()
+            {
                 state.switcher = agents::AgentSwitcher {
                     view: AgentView::List,
                     ..Default::default()
@@ -2358,6 +2497,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
             help::Step::Redraw => vec![Effect::Redraw],
             help::Step::Done => {
                 state.help_dialog = None;
+                state.close_segment();
                 state
                     .transcript
                     .push(CellKind::ResultDim, crate::view::help::DISMISSED);
@@ -2548,9 +2688,7 @@ fn submit_composed(state: &mut UiState, text: String) -> Vec<Effect> {
 
 impl UiState {
     pub fn menus_visible(&self) -> bool {
-        !self.is_generating()
-            && self.dialog.is_none()
-            && self.menu_dismissed.as_deref() != Some(self.composer.text())
+        self.dialog.is_none() && self.menu_dismissed.as_deref() != Some(self.composer.text())
     }
 
     pub fn slash_menu(&self) -> Vec<complete::SlashCmd> {
@@ -2639,15 +2777,13 @@ fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
     if state.dialog.is_some() || !plain_key(&key) || state.composer.burst_pending() {
         return None;
     }
-    if state.is_generating() {
-        return (key.code == KeyCode::Tab).then(Vec::new);
-    }
+    let replying = state.is_generating();
     let slash = state.slash_menu();
     if !slash.is_empty() {
         let n = slash.len();
         let sel = state.menu_sel.min(n - 1);
         match key.code {
-            KeyCode::Esc => {
+            KeyCode::Esc if !replying => {
                 state.menu_dismissed = Some(state.composer.text().to_string());
                 return Some(vec![Effect::Redraw]);
             }
@@ -2677,7 +2813,7 @@ fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
         let n = at.len();
         let sel = state.menu_sel.min(n - 1);
         match key.code {
-            KeyCode::Esc => {
+            KeyCode::Esc if !replying => {
                 state.menu_dismissed = Some(state.composer.text().to_string());
                 return Some(vec![Effect::Redraw]);
             }

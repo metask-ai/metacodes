@@ -388,7 +388,8 @@ level 6 of the startup order, its `METACODES_PRESET` before its provider
 a preset's provider lacks;
 `/logout <id>` removes `keys/<id>.json`, and a session that ran on that key
 holds no credential afterwards. Neither runs in the middle of a turn: a
-command typed then waits in the queue until the turn ends.
+command typed then waits until the reply ends and says so (see *Input
+during a reply* under [CLI surface](#cli-surface)).
 `/login metask` is Metask's device grant in the pane `/login` uses: the code
 is confirmed on any device, then the model and reasoning level are chosen,
 and the sign-in is stored and used as `/login`'s (#527). In an SSH session
@@ -949,6 +950,32 @@ removable by running uninstall again), and 2 means a usage error.
   answers run out a permission request is denied and a question takes its
   first option. A file it cannot read is a warning on stderr; without the
   variable it refuses every request.
+- **Input during a reply (`metacodes-tui`):** while a reply is being
+  generated the slash menu and `Tab` completion work as they do at the idle
+  prompt, and what a typed line does depends on what it is. Plain text goes
+  to the running turn (`session_submit_input`); it is echoed when the model
+  takes it and becomes the next turn when the reply ends first. A `!cmd`
+  shell line waits for the reply to end. A slash command is never sent to
+  the model; each one is in one of three classes, by what it touches in the
+  kernel:
+
+  | During a reply | Commands |
+  |---|---|
+  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` and `/config` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/cost`, `/doctor`, `/permissions`, `/transcript`, `/theme [name]`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/kg`, `/kg plan`, `/providers`, `/providers refresh`, `/alias` (list, `pin`, `float`, `remove`), `/memory` (list), `/resume` and `/edit` without arguments (lists), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/loop off`, `/goal stop`, `/goal help`, a command that only prints its usage, and an unknown command (`Unknown command: ...`) |
+  | Runs at once, takes effect when the reply ends | `/model [filter]` (the picker opens; the choice prints `→ <model> once this reply finishes` and is committed then; a commit that fails then prints `switch to <model> failed (<reason>); the previous route is still active`), `/alias use <name>` (the same), `/effort <level>` (`→ reasoning effort <level> once this reply finishes`), `/skills` (the dialog opens and reads the catalog; changes made in it print `→ <n> skill overrides once this reply finishes` and are written to `skillOverrides` then, never while the turn runs), `/mcp reconnect [server]` (connecting starts; the running turn keeps the tools it started with) |
+  | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/edit <n> <text>`, `/commit`, `/init`, `/review`, `/resume <id>`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/kg sync`, `/providers remove <id>`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), `/loop`, `/loop status`, `/loop on`, and a skill's `/<name>` |
+
+  What a command prints during a reply stays where it was typed: the rest
+  of the reply continues below it.
+  A command that waits prints `<command> will run when this reply finishes
+  · Esc interrupts the reply and cancels it` and shows under the spinner
+  with the other waiting input. When the reply ends, waiting input runs in
+  the order it was typed, each command on its own and neighbouring plain
+  messages joined by a blank line into one turn; a turn or an open dialog
+  holds what follows it. `Esc` and `Ctrl+C` interrupt the reply as before
+  (with the menu open too); an interrupted reply drops the commands that
+  were waiting (`<command> was cancelled`, still in the input history) and
+  keeps waiting plain text and shell lines, which run next.
 `metacodes --resume <id>` starts the interactive REPL as a stored session of
 the working directory (an id or id prefix, the rule `/resume <id>` uses) with
 its conversation, goal and model route restored, and appends to the same

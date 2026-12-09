@@ -2040,13 +2040,15 @@ impl Kernel for RealKernel {
     }
 
     fn call(&mut self, call: &super::Call) -> Result<super::Reply, String> {
-        if *call == super::Call::Conversation {
-            return self.dispatch_call(call).map_err(|e| e.to_string());
-        }
         if self.is_running() {
-            return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+            let reloads_hooks = matches!(call, super::Call::Json(super::Slot::ReloadHooks, _))
+                && self.hooks.is_none();
+            if !call.overlaps_run() || reloads_hooks {
+                return Err(status_name(raw::METASK_AGENTCORE_STATUS_BUSY));
+            }
+        } else if *call != super::Call::Conversation {
+            self.join_worker();
         }
-        self.join_worker();
         self.dispatch_call(call).map_err(|e| e.to_string())
     }
 

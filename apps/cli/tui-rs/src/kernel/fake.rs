@@ -852,7 +852,7 @@ impl Kernel for FakeKernel {
         use super::Call;
         use super::Reply;
         self.calls.push(call.clone());
-        if self.run_active && *call != Call::Conversation {
+        if self.run_active && !call.overlaps_run() {
             return Err("Busy".into());
         }
         match call {

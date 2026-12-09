@@ -106,19 +106,23 @@ fn a_message_typed_during_a_reply_is_handed_to_the_run_and_echoed_when_adopted()
 }
 
 #[test]
-fn commands_and_shell_lines_wait_for_the_run_to_end_and_hold_later_messages() {
+fn shell_lines_wait_for_the_run_to_end_run_alone_and_hold_later_messages() {
     let mut d = driver("user q\nassistant a\nadopt\nend\n");
     d.advance(2);
-    type_and_enter(&mut d, "/cost");
+    type_and_enter(&mut d, "!ls");
     type_and_enter(&mut d, "after the command");
     assert!(d.state.queued.iter().all(|q| !q.sent));
     assert!(d.kernel.submitted.is_empty());
     d.advance(2);
+    assert_eq!(d.kernel.shell, vec!["ls".to_string()]);
+    assert_eq!(texts(&d, CellKind::User).last().unwrap(), "!ls");
+    d.event(Event::Tick);
     assert!(d.state.queued.is_empty());
     assert_eq!(
         texts(&d, CellKind::User).last().unwrap(),
-        "/cost\n\nafter the command"
+        "after the command"
     );
+    assert_eq!(d.kernel.inputs.last().unwrap(), "after the command");
 }
 
 #[test]
@@ -318,14 +322,15 @@ fn at_opens_the_file_menu_and_enter_inserts_the_selected_path() {
 }
 
 #[test]
-fn menus_stay_shut_while_a_reply_streams_and_tab_is_swallowed() {
+fn menus_open_while_a_reply_streams_and_tab_completes() {
     let dir = project();
     let mut d = Driver::new("user q\nassistant a\n", 80, 24, dir.path());
     d.advance(2);
     typed(&mut d, "/co");
-    assert!(menu_rows(&d).is_empty());
+    let names: Vec<&str> = d.state.slash_menu().iter().map(|c| c.name).collect();
+    assert_eq!(names, vec!["/commit", "/compact", "/cost"]);
     d.event(key(KeyCode::Tab));
-    assert_eq!(d.state.composer.text(), "/co");
+    assert_eq!(d.state.composer.text(), "/commit");
 }
 
 #[test]

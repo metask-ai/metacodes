@@ -12,6 +12,7 @@ pub const COMMAND: Command = Command {
     description: "Add a working directory",
     takes_args: true,
     run,
+    during_reply: super::now_without_args,
 };
 
 pub fn resolve(cwd: &str, dir: &str) -> String {

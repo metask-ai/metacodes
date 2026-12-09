@@ -7,6 +7,7 @@ pub const COMMAND: Command = Command {
     description: "Same as /status; /config path prints the config file's path",
     takes_args: true,
     run,
+    during_reply: super::now,
 };
 
 fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
