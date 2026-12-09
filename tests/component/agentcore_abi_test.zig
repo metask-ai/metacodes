@@ -23041,7 +23041,7 @@ test "L2 run_shell: an idle Session runs the command in its workspace, records i
 }
 
 const ABI_SHELL_SLEEP = if (@import("builtin").os.tag == .windows)
-    "Set-Content -Path started -Value $PID; Start-Sleep -Seconds 30"
+    "echo started > started; sleep 30"
 else
     "echo $$ > started; exec sleep 30";
 
@@ -23100,7 +23100,10 @@ test "L2 abort_shell: a run_shell addressed by operation_id stops at once with a
     const thread = try std.Thread.spawn(.{}, AbiShellWorker.run, .{&worker});
     const marker = try a.dupeZ(u8, try std.fs.path.join(a, &.{ fixture.settings.root, "started" }));
     waitForFile(marker) catch |err| {
-        while (try abiAbortShell(&fixture, host.session, 1) != wire.STATUS_OK) core.util_time.sleepMs(10);
+        while (true) switch (try abiAbortShell(&fixture, host.session, 1)) {
+            wire.STATUS_OK, wire.STATUS_TOO_LATE => break,
+            else => core.util_time.sleepMs(10),
+        };
         thread.join();
         return err;
     };
@@ -23241,8 +23244,7 @@ test "L2 abort_shell: a command auto-backgrounded at 15 s answers TOO_LATE and k
     defer _ = fixture.api.jobs().stopAll()(host.session, &diagnostic);
     defer fixture.api.bufferRelease()(&diagnostic);
 
-    const command = if (@import("builtin").os.tag == .windows) "Start-Sleep -Seconds 60" else "sleep 60";
-    const request = try std.json.Stringify.valueAlloc(a, .{ .command = command, .operation_id = @as(u64, 1) }, .{});
+    const request = try std.json.Stringify.valueAlloc(a, .{ .command = "sleep 60", .operation_id = @as(u64, 1) }, .{});
     const ran = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.session().runShell(), host.session, request));
     try std.testing.expect(ran.get("interrupted") == null);
     const tool_result = try fixture.object(ran.get("result").?.string);

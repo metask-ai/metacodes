@@ -7000,7 +7000,7 @@ test "AgentSession keeps every activity busy until Run provider cancel returns" 
     _ = self.finishRunLifecycle();
 }
 
-const SHELL_SLEEP_COMMAND = if (@import("builtin").os.tag == .windows) "Start-Sleep -Seconds 30" else "sleep 30";
+const SHELL_SLEEP_COMMAND = "sleep 30";
 
 const ShellTestSession = struct {
     tmp: std.testing.TmpDir,
