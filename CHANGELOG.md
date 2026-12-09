@@ -10,6 +10,21 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **Shift+Enter inserts a newline in `metacodes-tui` inside tmux and in
+  xterm.** The default interface now turns on xterm modifyOtherKeys
+  (`ESC [>4;2m`) together with the Kitty keyboard protocol, where the
+  built-in interface does, and turns it off again on exit, on a signal and
+  after a panic; `METACODES_NO_KEYBOARD_ENHANCEMENT` keeps both off. It also
+  reads the `ESC [27;<modifiers>;<key>~` form those keys then arrive in,
+  which the terminal library dropped: tmux with `extended-keys on` and its
+  default key format, and xterm with modifyOtherKeys, sent Shift+Enter that
+  way and it was lost. The library is now a patched copy of crossterm
+  0.29.0 (`apps/cli/tui-rs/THIRD_PARTY.md`). `/doctor` says
+  `on (Kitty protocol, modifyOtherKeys)`
+  ([doc/TERMINAL_SETUP.md](doc/TERMINAL_SETUP.md#other-terminals)).
+
 ## 0.18.0 — 2026-12-08
 
 ### Added

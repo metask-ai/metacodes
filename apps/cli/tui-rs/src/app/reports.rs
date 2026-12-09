@@ -840,7 +840,9 @@ pub fn doctor_report(state: &UiState) -> Styled {
     let keyboard = if std::env::var_os(NO_KEYBOARD_ENHANCEMENT_ENV).is_some() {
         format!("off · {NO_KEYBOARD_ENHANCEMENT_ENV} is set")
     } else if state.kitty {
-        format!("on (Kitty protocol) · {NO_KEYBOARD_ENHANCEMENT_ENV}=1 turns it off")
+        format!(
+            "on (Kitty protocol, modifyOtherKeys) · {NO_KEYBOARD_ENHANCEMENT_ENV}=1 turns it off"
+        )
     } else {
         "off".to_string()
     };

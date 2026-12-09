@@ -379,8 +379,18 @@ fn keyboard_bytes(env: Vec<(&str, String)>) -> (bool, bool) {
     });
     ready(&mut s);
     quit(&mut s);
-    assert_eq!(s.count(b"\x1b[>4;2m"), 0, "modifyOtherKeys stays off");
-    (s.count(KITTY_ASK) > 0, s.count(KITTY_PUSH) > 0)
+    let pushed = s.count(KITTY_PUSH) > 0;
+    assert_eq!(
+        s.count(b"\x1b[>4;2m") > 0,
+        pushed,
+        "modifyOtherKeys goes on exactly with the Kitty protocol"
+    );
+    assert_eq!(
+        s.count(b"\x1b[>4m") > 0,
+        pushed,
+        "and goes off when the TUI leaves"
+    );
+    (s.count(KITTY_ASK) > 0, pushed)
 }
 
 #[test]

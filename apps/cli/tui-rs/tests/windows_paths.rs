@@ -117,6 +117,7 @@ fn the_rescue_sequence_still_ends_every_mode_it_started() {
         metacodes_tui::term::undo::PASTE_OFF,
         metacodes_tui::term::MOUSE_DISABLE,
         metacodes_tui::term::undo::KITTY_POP,
+        metacodes_tui::term::undo::MODIFY_OTHER_KEYS_OFF,
         metacodes_tui::term::AUTOWRAP_ON,
         metacodes_tui::term::undo::LEAVE_ALT,
         metacodes_tui::term::undo::SHOW_CURSOR,
@@ -126,6 +127,7 @@ fn the_rescue_sequence_still_ends_every_mode_it_started() {
     let plain = metacodes_tui::term::undo::sequence(false, false);
     assert!(!plain.contains(metacodes_tui::term::MOUSE_DISABLE));
     assert!(!plain.contains(metacodes_tui::term::undo::KITTY_POP));
+    assert!(!plain.contains(metacodes_tui::term::undo::MODIFY_OTHER_KEYS_OFF));
 }
 
 #[cfg(windows)]
