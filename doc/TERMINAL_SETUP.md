@@ -242,13 +242,21 @@ Apple Terminal ignores it, iTerm2 takes it once Settings › General ›
 Selection › Applications in terminal may access clipboard is on, and tmux
 passes it on only with `set-clipboard on` (its default, `external`, keeps
 what programs send). In a local macOS session `pbcopy` copies the text
-anyway; over SSH OSC 52 is the only way. The prompt says which happened:
+anyway; over SSH OSC 52 is the only way. The prompt says which happened
+and how many characters were copied, right-aligned above the input box:
 
 | Prompt says | When |
 | --- | --- |
-| `Copied to clipboard` | `pbcopy` took the text (a local macOS session) |
-| `Sent to the terminal's clipboard` | OSC 52 was the only way: whether it arrived depends on the terminal |
-| `tmux did not pass it on: set-clipboard on` | inside tmux, whose `set-clipboard` is not `on` (metacodes asks tmux once at start) |
+| `✓ Copied 2,207 chars` (accent color) | `pbcopy` took the text (a local macOS session), or `metacodes-tui` put it in the Windows clipboard (a local Windows session: a mouse drag, or Ctrl+Y on a login link) |
+| `✓ Sent 2,207 chars to the terminal's clipboard` (accent color) | OSC 52 was the only way: whether it arrived depends on the terminal |
+| `! tmux did not pass it on: set-clipboard on` (warning color) | inside tmux, whose `set-clipboard` is not `on` (metacodes asks tmux once at start) |
+
+The count is in characters, so `中文` counts as 2, and a single character
+reads `1 char`. The monochrome theme writes `+` for `✓`, and without color
+the text stays the same. A terminal too narrow for the whole notice gets a
+shorter one on the same row: `✓ Sent 2,207 chars`, then `✓ 2,207 chars`
+(`! tmux: set-clipboard on`, then `! set-clipboard on`), cut to the width
+as a last resort.
 
 ### The default interface
 

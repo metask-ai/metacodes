@@ -805,6 +805,10 @@ impl Driver {
         }
     }
 
+    pub fn notice(&self) -> Option<String> {
+        self.state.above_box_notice().map(|n| n.text.into_owned())
+    }
+
     pub fn rows(&self) -> Vec<String> {
         let mut rows = self.screen_rows();
         if self.state.viewer.is_none() {

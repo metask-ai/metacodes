@@ -1056,7 +1056,7 @@ fn run_terminal_job(
         }
         Effect::CopyText(text) => {
             let notice = crate::term::clipboard::copy(&text, env, terminal.backend_mut());
-            Ok(Some(Event::Copied(Some(notice))))
+            Ok(Some(Event::Copied(notice)))
         }
         Effect::CopySelection(sel) => {
             let Some(buffer) = &marks.snapshot else {
@@ -1067,7 +1067,7 @@ fn run_terminal_job(
                 return Ok(None);
             }
             let notice = crate::term::clipboard::copy(&text, env, terminal.backend_mut());
-            Ok(Some(Event::Copied(Some(notice))))
+            Ok(Some(Event::Copied(notice)))
         }
         Effect::PasteClipboard => Ok(crate::term::clipboard::read_text()
             .filter(|text| !text.is_empty())

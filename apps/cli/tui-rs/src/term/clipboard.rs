@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::Command;
 use std::process::Stdio;
@@ -12,19 +13,59 @@ const NATIVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CopyNotice {
-    SystemClipboard,
-    TerminalClipboard,
+    SystemClipboard { chars: NonZeroUsize },
+    TerminalClipboard { chars: NonZeroUsize },
     TmuxDropped,
 }
 
 impl CopyNotice {
-    pub fn text(self) -> &'static str {
+    pub fn text(self) -> String {
+        self.forms().swap_remove(0)
+    }
+
+    pub fn forms(self) -> Vec<String> {
         match self {
-            CopyNotice::SystemClipboard => "Copied to clipboard",
-            CopyNotice::TerminalClipboard => "Sent to the terminal's clipboard",
-            CopyNotice::TmuxDropped => "tmux did not pass it on: set-clipboard on",
+            CopyNotice::SystemClipboard { chars } => {
+                let count = char_count(chars);
+                vec![format!("✓ Copied {count}"), format!("✓ {count}")]
+            }
+            CopyNotice::TerminalClipboard { chars } => {
+                let count = char_count(chars);
+                vec![
+                    format!("✓ Sent {count} to the terminal's clipboard"),
+                    format!("✓ Sent {count}"),
+                    format!("✓ {count}"),
+                ]
+            }
+            CopyNotice::TmuxDropped => vec![
+                "! tmux did not pass it on: set-clipboard on".to_string(),
+                "! tmux: set-clipboard on".to_string(),
+                "! set-clipboard on".to_string(),
+            ],
         }
     }
+
+    pub fn warns(self) -> bool {
+        self == CopyNotice::TmuxDropped
+    }
+}
+
+pub fn char_count(chars: NonZeroUsize) -> String {
+    let n = chars.get();
+    let unit = if n == 1 { "char" } else { "chars" };
+    format!("{} {unit}", thousands(n))
+}
+
+pub fn thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, d) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,14 +85,14 @@ pub fn tmux_clipboard(set_clipboard: &str) -> TmuxClipboard {
     }
 }
 
-pub fn notice_for(copied_natively: bool, tmux: TmuxClipboard) -> CopyNotice {
+pub fn notice_for(copied_natively: bool, tmux: TmuxClipboard, chars: NonZeroUsize) -> CopyNotice {
     if copied_natively {
-        return CopyNotice::SystemClipboard;
+        return CopyNotice::SystemClipboard { chars };
     }
     if tmux == TmuxClipboard::Drops {
         CopyNotice::TmuxDropped
     } else {
-        CopyNotice::TerminalClipboard
+        CopyNotice::TerminalClipboard { chars }
     }
 }
 
@@ -144,11 +185,11 @@ pub fn pipe_to(program: &Path, text: &str) -> bool {
     }
 }
 
-pub fn copy(text: &str, env: &super::env::TerminalEnv, out: &mut impl Write) -> CopyNotice {
+pub fn copy(text: &str, env: &super::env::TerminalEnv, out: &mut impl Write) -> Option<CopyNotice> {
     let _ = out.write_all(osc52(text).as_bytes());
     let _ = out.flush();
     let native = env.copies_natively() && copy_natively(text);
-    notice_for(native, known_tmux())
+    NonZeroUsize::new(text.chars().count()).map(|chars| notice_for(native, known_tmux(), chars))
 }
 
 #[cfg(not(windows))]
