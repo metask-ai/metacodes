@@ -768,10 +768,6 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     for (subcommands) |name| {
         if (std.mem.eql(u8, cmd, name)) break;
     } else return null;
-    // `install` creates a state root and `update` must be able to repair one:
-    // neither needs this process's own.
-    const repairs_state_root = std.mem.eql(u8, cmd, "install") or std.mem.eql(u8, cmd, "update");
-    if (repairs_state_root) kernel_runtime.start(.{ .release_layout = build_options.release_layout }) catch return 2;
     if (std.mem.eql(u8, cmd, "install")) return runInstall(&args, allocator, init.io);
     // `update` repairs an install whose state root may be broken, like `doctor`.
     if (std.mem.eql(u8, cmd, "update")) return runUpdate(&args, init, allocator);
@@ -781,7 +777,9 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
         return 2;
     }
     const state_dir = hostStateRoot() catch return 2;
-    kernel_runtime.start(.{ .state_dir = state_dir, .release_layout = build_options.release_layout }) catch return 2;
+    if (!std.mem.eql(u8, cmd, "login") and !printsOnlyHelp(allocator, init, leading, cmd)) {
+        kernel_runtime.start(.{ .state_dir = state_dir, .release_layout = build_options.release_layout }) catch return 2;
+    }
     if (std.mem.eql(u8, cmd, "mcp")) return @import("app/mcp_cli.zig").run(&args, allocator, init.io, state_dir, invokedCommand(allocator));
     if (std.mem.eql(u8, cmd, "providers")) return @import("app/providers_cli.zig").run(&args, allocator, init.io, state_dir, invokedCommand(allocator));
     if (std.mem.eql(u8, cmd, "terminal-setup")) return @import("app/terminal_setup/cli.zig").run(&args, allocator, init.io, state_dir);
@@ -881,13 +879,20 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
             return 2;
         }
     }
+    // `--help` is a request for help wherever it appears, not an
+    // argument-combination error.
+    if (mode == .help) {
+        printLoginHelp();
+        return 0;
+    }
+    kernel_runtime.start(.{ .state_dir = state_dir, .release_layout = build_options.release_layout }) catch return 2;
 
     // `--client-id` and `--device-code` only mean something for a
     // provider-scoped login. Accepting them silently for the Metask flow would
     // run a login the user did not ask for while dropping the argument that
     // says what they wanted — the same fail-closed rule the unknown-argument
     // branch above exists for.
-    if (provider_name == null and mode != .help) {
+    if (provider_name == null) {
         if (key_page != null or key_from_stdin or !check_key) {
             std.debug.print("error: --key-page, --api-key-stdin and --no-check require --provider <id>\n", .{});
             return 2;
@@ -904,7 +909,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
 
     const signs_in_to_metask = mode == .browser and key_page == null and !key_from_stdin and check_key and
         (provider_name == null or providerIsMetask(allocator, provider_name.?));
-    if (reauth and !signs_in_to_metask and mode != .help) {
+    if (reauth and !signs_in_to_metask) {
         std.debug.print("error: --reauth goes with the Metask sign-in in the browser or with a code: login --reauth, or login --provider metask --reauth\n", .{});
         return 2;
     }
@@ -935,10 +940,6 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
                 std.debug.print("error: --oauth-token-json is for providers that sign in with OAuth\n", .{});
                 return 2;
             }
-            if (mode == .help) {
-                printLoginHelp();
-                return 0;
-            }
             return runProviderKeyLogin(allocator, init.io, state_dir, name, if (sign_ins) |*held| held else null, .{
                 .key = if (mode == .api_key) value else null,
                 .from_stdin = key_from_stdin,
@@ -964,12 +965,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
                 .open_browser = open_browser,
                 .client_id = client_id,
             }),
-            // `--help` is a request for help wherever it appears, not an
-            // argument-combination error.
-            .help => {
-                printLoginHelp();
-                return 0;
-            },
+            .help => unreachable,
             .status => {
                 std.debug.print("login status is not provider-scoped yet\n", .{});
                 return 2;
@@ -997,10 +993,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
             }
             return runMetaskBrowserLogin(allocator, open_browser, reauth);
         },
-        .help => {
-            printLoginHelp();
-            return 0;
-        },
+        .help => unreachable,
         .status => {
             try login_status.print(allocator, state_dir);
             return 0;
@@ -1022,6 +1015,18 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
             return runMetaskTokenLogin(allocator, body);
         },
     }
+}
+
+fn printsOnlyHelp(allocator: std.mem.Allocator, init: std.process.Init, leading: u8, cmd: []const u8) bool {
+    var args = argsIter(init);
+    defer args.deinit();
+    for (0..2 + @as(usize, leading)) |_| _ = args.next();
+    var rest: std.ArrayList([]const u8) = .empty;
+    while (args.next()) |arg| rest.append(allocator, arg) catch return false;
+    if (std.mem.eql(u8, cmd, "mcp")) return @import("app/mcp_cli.zig").printsOnlyHelp(allocator, rest.items);
+    if (std.mem.eql(u8, cmd, "providers")) return @import("app/providers_cli.zig").printsOnlyHelp(rest.items);
+    if (std.mem.eql(u8, cmd, "terminal-setup")) return (@import("app/terminal_setup/cli.zig").parse(allocator, rest.items) catch return false) == .help;
+    return false;
 }
 
 fn printedStoredMetaskSignIn(allocator: std.mem.Allocator) bool {

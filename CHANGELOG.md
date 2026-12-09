@@ -10,6 +10,18 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Fixed
+
+- **`metacodes login --help` and the other subcommands' help no longer
+  write a `models.toml` into the state root.** `login`, `mcp`, `providers`,
+  `terminal-setup`, `install` and `update` started the agent kernel before
+  reading their arguments, and starting it writes the bundled default
+  `models.toml` into a state root that has none: without an install record,
+  `~/.metacodes`. Their `--help` (`-h`, `providers help`, and the help of a
+  subcommand such as `mcp add --help`) now prints before the kernel starts,
+  `login` checks its arguments first, and `install` and `update` no longer
+  start it at all, like `uninstall`. The help text is unchanged.
+
 ## 0.18.0 — 2026-12-08
 
 ### Added
