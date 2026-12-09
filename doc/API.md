@@ -1304,6 +1304,40 @@ in slot order at the upper bound before any thread runs, so which call is
 deferred never depends on scheduling and provider-visible bytes stay a pure
 function of the request.
 
+On Windows, Bash output that is not valid UTF-8 is decoded from the system
+code pages before it is budgeted. Two code pages are tried, in this order:
+the ANSI code page (`GetACP()`), then the OEM code page (`GetOEMCP()`) when it
+differs; UTF-8 (65001) is never one of them. `MultiByteToWideChar` runs with
+`MB_ERR_INVALID_CHARS`, so a code page that meets a byte sequence it does not
+define is skipped. ANSI goes first because a single-byte OEM page such as 437
+or 850 accepts every byte and would leave nothing to fall back to; on Chinese,
+Japanese and Korean Windows both are the same page (936, 932, 949, 950). This
+applies to a completed result's channels, to the `partial_stdout` and
+`partial_stderr` of an auto-backgrounded snapshot, and to each `BashOutput`
+page. Text that decodes reaches the model as UTF-8 (`<channel>_encoding:
+"utf-8"` on a completed result and in `BashOutput`), with
+`<channel>_source_encoding` naming the code page (`"cp936"`). On a completed
+result the preview, byte counts, SHA-256 and stored artifact are the decoded
+text; in a snapshot and in `BashOutput`, `*_next_offset` and the remembered
+cursor stay byte offsets into the original spool. While more output can follow
+(the job is running, or the page stops before the end of the spool), up to
+three trailing bytes that do not complete a character are left for the next
+read instead of being shown as base64 or as a wrong character. The bytes after
+them decide what they are: a lead byte such as `D6` is a GBK lead when `D0`
+follows and a UTF-8 lead when a continuation byte follows, so a character
+split at the end of a running job's output waits for the next read under
+either reading. A `BashOutput` page always makes progress: when not even one
+whole decoded character fits `max_bytes` or the page's share of the budget,
+the page returns that one character anyway, exceeding the limit by at most
+one character (two bytes in a double-byte code page), and `*_next_offset`
+moves past it. `until: "pattern"` matches the pattern's bytes against the raw
+spool bytes, not the decoded text, so a non-ASCII pattern does not match
+output in a code page other than UTF-8. Output that no
+code page decodes, or that decodes to a C0 control character other than tab,
+carriage return or newline, keeps its original bytes and stays `base64`. Valid
+UTF-8 is never converted, a completed spool larger than 16 MiB is not decoded,
+and other platforms do not decode (#1292).
+
 No staging path is model-visible from Bash at all - not on a completed
 channel, not in the auto-backgrounded snapshot, and not on the explicit
 `run_in_background` response. All three handed one back for `Read` until they

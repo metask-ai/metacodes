@@ -7,8 +7,11 @@
 //! The AgentCore overlay (`agentcore/mcp_session.zig`) makes the same call
 //! through `runtime.Client.callToolBody`: both end in `McpClient.invokeTool`,
 //! under the same kernel. They differ only in how they present a failure:
-//! AgentCore as a `host_failed` JSON diagnostic (its public contract), the
-//! product as a tool error the model reads, saying when the call may have run.
+//! AgentCore as a JSON diagnostic (its public contract), the product as a
+//! tool error the model reads, saying when the call may have run. A failure
+//! the Run cannot recover from is the same named error on both sides, so
+//! `tool_error` classifies it once; AgentCore carries its diagnostic as that
+//! error's detail, and every other failure as `host_failed`.
 
 const std = @import("std");
 const client_mod = @import("client.zig");
