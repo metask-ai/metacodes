@@ -1180,13 +1180,16 @@ the real bytes. Because images bypass the byte budgets, the bytes they put
 on the wire are capped separately at `types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST`
 (16 MiB, under every wired provider's inline-image request limit): the
 projection spills the largest images of the current turn beyond the cap into
-artifact envelopes, and before each request the agent loop stubs the oldest
-already-delivered image results until the active history fits
+artifact envelopes, and before each request the agent loop clears the oldest
+already-delivered images — both image tool results and first-class user
+`.image` blocks — until the active history fits
 (`agent_loop.Options.image_request_bytes_cap`, also applied as the
-projection's per-turn image cap). The total counts first-class user images
-too (they are never cleared but consume the allowance) and a fresh tool turn
-is projected against what the cap leaves after such non-trimmable images.
-Only results whose persisted watermark says the picture was received
+projection's per-turn image cap). A cleared user image is replaced in place
+with the deterministic `conversation.USER_IMAGE_CLEARED_STUB` text block so the
+model does not invent what it can no longer see and the removed bytes stop
+counting toward durable session usage. A fresh tool turn is projected against
+what the cap leaves after undelivered (non-trimmable) images.
+Only images whose persisted watermark says the picture was received
 natively are ever trimmed; when the non-trimmable remainder still exceeds
 the cap the agent loop logs it explicitly and lets the provider decide. On Gemini 3, `image/gif`
 results travel as a sibling `inline_data` part rather than inside the
