@@ -50,7 +50,7 @@ Non-goals:
 ```
 metacodes [--state-dir DIR] update [--check] [--version X.Y.Z]
           [--release-base URL] [--pull] [--allow-downgrade] [--no-sdk]
-          [--ignore-running] [--json]
+          [--ignore-running] [--json] [--verbose]
 ```
 
 | Option | Meaning |
@@ -63,6 +63,7 @@ metacodes [--state-dir DIR] update [--check] [--version X.Y.Z]
 | `--allow-downgrade` | let `--version` name an older release, or a checkout carry an older version, than the one installed |
 | `--no-sdk` | do not refresh the AgentCore SDK even though the install has one; the installed SDK stays |
 | `--ignore-running` | update while sessions run from this install (§6). Refused on Windows |
+| `--verbose` | show what the installers print in full: the whole build of a development install (§4.3), the installed `doctor --strict` report, and `kg install` (§6.3). Passed on as `--verbose` only to an installer whose `--help` names it |
 | `--json` | one result document on stdout: `{action, source, from, to, prefix, origin, sdk, checked_only, stopped_services[], running_sessions[], sessions[], services[], notes[]}`; a failure prints `{action: "refused", error}`. `stopped_services` and `running_sessions` are what a real run did: the service pids it stopped and the sessions it left running (`--ignore-running`); they are always empty under `--check`. `sessions` and `services` are what `--check` found: the session pids that would refuse the update and the service pids a real run would stop; they are always empty without `--check` |
 
 `action` is one of `up_to_date`, `newer_installed`, `upgrade`, `downgrade`,
@@ -209,7 +210,8 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
    and again after this install's TinyKG service has been stopped, which
    happens only once everything is downloaded and verified.
 6. **Install** per source (§4.2, §4.3). The installer ends with
-   `doctor --strict` on the result.
+   `doctor --strict` on the result, which prints `doctor: ok` when it passes
+   and its whole report when it fails or with `--verbose`.
 7. **Refresh the TinyKG pin** if the TinyKG binaries changed (§6.3).
 8. **Clean up and report.** Remove the run's staging directory. Print
    `metacodes <from> → <to>` and the path of
@@ -290,8 +292,10 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
    own manifest.
 8. **Delegate** to the staged unit's installer:
    `<unit>/bin/metacodes install --prefix <prefix> --upgrade [--sdk <bundle>]
-   [--release-base <base>] [--allow-downgrade]`, with stdin closed, output
-   relayed, and the environment inherited.
+   [--release-base <base>] [--allow-downgrade] [--verbose]`, with stdin
+   closed, output relayed, and the environment inherited. `--verbose` is
+   passed only with update's `--verbose` and only when the unit's
+   `install --help` names it.
    - **No `--state-dir` and no `--shared-state`:** the installer keeps the
      recorded root (`install.zig` `previousStateRoot`), including the
      relative `state` that `scripts/install.sh` and `install.ps1` would
@@ -328,9 +332,14 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
    A dirty tree always rebuilds, because update cannot know what changed.
 4. **Delegate** to the checkout's own installer:
    `sh <checkout>/scripts/install.sh --dev --source <checkout> --prefix
-   <prefix> --no-link [--no-sdk] [--allow-downgrade]`, with stdin closed,
-   output relayed, and the environment inherited (it needs `zig`, `python3`
-   and `elan` on `PATH`, as `--dev` always has).
+   <prefix> --no-link [--no-sdk] [--allow-downgrade] [--verbose]`, with stdin
+   closed, output relayed, and the environment inherited (it needs `zig`,
+   `python3` and `elan` on `PATH`, as `--dev` always has). The script prints
+   one line a build step and writes the build output to
+   `<checkout>/zig-out/dev-unit.log`; a failed step prints the last 40 lines
+   of that log and its path, and the script's exit code is the step's.
+   - **`--verbose`:** only with update's `--verbose`, and only when the
+     script's `--help` names it; the whole build then goes to the terminal.
    - **`--no-link`:** the launcher stays as it is.
    - **`--no-sdk`:** only when the install has no SDK, or `--no-sdk` was
      given.
@@ -509,7 +518,9 @@ Two repairs now cover it, and they write the same value:
    `<prefix>/bin/metacodes [--state-dir DIR] kg install` when the old and new
    manifests list different digests for `vendor/tinykg/tinykg` or `tinykgd`,
    and the default `daemon.json` exists. That rewrites the id and keeps the
-   API key. A custom `METACODES_KG_CONFIG` or `METACODES_KG_*` environment is
+   API key. Its output is captured: a successful repin prints nothing beyond
+   update's `repinning the TinyKG service` line, a failed one prints what
+   `kg install` printed and a note; `--verbose` relays it as it runs. A custom `METACODES_KG_CONFIG` or `METACODES_KG_*` environment is
    left alone with a note.
 2. **Autostart**, for every way the binaries can change (an update, a rerun
    of `install.sh`, a hand install). The transport reports the case as its
@@ -638,7 +649,10 @@ child. Every invocation is recorded. The tests assert:
   request log shows this);
 - a recorded mirror is used without `--release-base`;
 - a missing file turns `up_to_date` into `repair`;
-- a changed TinyKG digest runs `kg install`;
+- a changed TinyKG digest runs `kg install`, whose output appears only when
+  it fails;
+- `--verbose` reaches a release unit or checkout script only when its
+  `--help` names the option;
 - `.update/` is empty afterwards;
 - a failed installer is reported, leaves the executable in place (renamed
   back on Windows), and the next run repairs a half-written install;

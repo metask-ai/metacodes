@@ -364,12 +364,14 @@ const install_usage =
     \\                         [--sdk <agentcore-bundle-dir>]
     \\                         [--link <bin-dir> [--link-name <name>]] [--upgrade]
     \\                         [--allow-downgrade] [--force]
-    \\                         [--release-base <url> | --checkout <dir>]
+    \\                         [--release-base <url> | --checkout <dir>] [--verbose]
     \\
     \\Installs the release unit this executable belongs to at <dir> as one isolated
     \\install: its own state root (default <dir>/state), kernels, TinyKG and, with
     \\--sdk, the AgentCore SDK under <dir>/sdk/agentcore. --link writes a launcher
-    \\into a directory on PATH. Ends with the installed `doctor --strict`.
+    \\into a directory on PATH. Ends with the installed `doctor --strict`, which
+    \\prints "doctor: ok" when it passes and its full output when it fails or
+    \\with --verbose.
     \\--shared-state uses the home .metacodes directory for fresh installs and
     \\upgrades from the relative state directory, moving that directory's
     \\contents there unless it already holds another set. --state-dir takes
@@ -415,6 +417,8 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
             options.allow_downgrade = true;
         } else if (std.mem.eql(u8, arg, "--force")) {
             options.force = true;
+        } else if (std.mem.eql(u8, arg, "--verbose")) {
+            options.verbose = true;
         } else if (std.mem.eql(u8, arg, "--release-base") or std.mem.eql(u8, arg, "--checkout")) {
             if (options.update_source != .keep) {
                 std.debug.print("error: --release-base and --checkout name one update source; give one\n{s}", .{install_usage});
@@ -511,6 +515,7 @@ fn writeInstallNextStep(w: *std.Io.Writer, state_root: []const u8, command: []co
 const update_usage =
     \\usage: metacodes [--state-dir <dir>] update [--check] [--version X.Y.Z] [--release-base <url>]
     \\                 [--pull] [--allow-downgrade] [--no-sdk] [--ignore-running] [--json]
+    \\                 [--verbose]
     \\
     \\Brings this install up to date from where it came from. A release install
     \\moves to the latest published release (or --version), downloaded from the
@@ -524,6 +529,9 @@ const update_usage =
     \\that, except on Windows) and stops this install's TinyKG service.
     \\--check reports and changes nothing: exit 0 when there is nothing to do,
     \\3 when there is. --json prints the result as one JSON document.
+    \\A development rebuild writes the build output to a log in the checkout
+    \\and prints its last lines only when the build fails; --verbose shows the
+    \\whole build, the installer's doctor output and the TinyKG repin.
     \\
 ;
 
@@ -550,6 +558,8 @@ fn runUpdate(args: *std.process.Args.Iterator, init: std.process.Init, allocator
             options.ignore_running = true;
         } else if (std.mem.eql(u8, arg, "--json")) {
             json = true;
+        } else if (std.mem.eql(u8, arg, "--verbose")) {
+            options.verbose = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             dumpWrite(update_usage);
             return 0;

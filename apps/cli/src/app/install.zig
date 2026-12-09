@@ -63,6 +63,7 @@ pub const Options = struct {
     update_source: SourceChoice = .keep,
     /// Run the installed executable's `doctor --strict` (tests switch it off).
     self_check: bool = true,
+    verbose: bool = false,
     /// The text of `<state root>/.env.example`, the local-configuration
     /// template (#486; `state_env.renderExample`). Written on every install
     /// and upgrade, so it lists the providers of the version installed;
@@ -286,7 +287,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
 
     if (sdk_manifest) |sdk| outcome.sdk = try installSdk(arena, io, options.sdk.?, sdk, prefix, log);
     if (launcher) |plan| outcome.launcher = try writeLauncher(arena, io, plan, log);
-    if (options.self_check) try selfCheck(arena, outcome, log);
+    if (options.self_check) try selfCheck(arena, outcome, options.verbose, log);
     switch (migration) {
         .not_switching, .nothing_to_move => {},
         .moved => try log.print("moved your settings, sign-in and sessions from {s} to {s}\n", .{ legacy_root, chosen_root }),
@@ -743,26 +744,53 @@ fn writeLauncher(arena: std.mem.Allocator, io: std.Io, plan: Launcher, log: *std
 
 /// The installed executable vouches for itself: every runtime asset resolves
 /// adjacent and matches, and the state root comes from this install's record.
-fn selfCheck(arena: std.mem.Allocator, outcome: Outcome, log: *std.Io.Writer) !void {
+fn selfCheck(arena: std.mem.Allocator, outcome: Outcome, verbose: bool, log: *std.Io.Writer) !void {
     const process = @import("platform").process;
     const exe_z = try arena.dupeZ(u8, outcome.executable);
     const argv = [_]?[*:0]const u8{ exe_z.ptr, "doctor", "--strict", null };
     // An empty environment on POSIX: no HOME, no METACODES_HOME, no override
     // pair can stand in for what the install itself provides.
-    const captured = process.capture(&argv, arena, .{ .timeout_ms = 120_000, .inherit_env = false }) catch
+    const captured = process.capture(&argv, arena, .{ .timeout_ms = 120_000, .inherit_env = false }) catch |err| {
+        try log.print("doctor --strict could not run: {s}\n", .{@errorName(err)});
         return error.SelfCheckFailed;
-    try log.writeAll(captured.stdout);
-    if (captured.exit_code != 0) return error.SelfCheckFailed;
-    const reported = parseStateRootLine(captured.stdout) orelse return error.SelfCheckFailed;
-    if (std.mem.eql(u8, reported.source, "install") and std.mem.eql(u8, reported.path, outcome.state_root)) return;
+    };
+    const verdict = judgeDoctor(captured, outcome.state_root);
+    switch (verdict) {
+        .ok, .env_override => try log.writeAll(if (verbose) captured.stdout else "doctor: ok\n"),
+        .failed, .wrong_root => try writeDoctorOutput(log, captured),
+    }
+    switch (verdict) {
+        .ok => {},
+        .env_override => |path| try log.print("note: METACODES_HOME ({s}) overrides this install's state root while it is set\n", .{path}),
+        .failed => return error.SelfCheckFailed,
+        .wrong_root => |reported| {
+            try log.print("the installed doctor resolved state_root {s} (source={s}), expected {s} from the install record\n", .{ reported.path, reported.source, outcome.state_root });
+            return error.SelfCheckFailed;
+        },
+    }
+}
+
+const DoctorVerdict = union(enum) {
+    ok,
+    env_override: []const u8,
+    failed,
+    wrong_root: StateRootLine,
+};
+
+fn judgeDoctor(captured: @import("platform").process.Captured, state_root_path: []const u8) DoctorVerdict {
+    if (captured.exit_code != 0) return .failed;
+    const reported = parseStateRootLine(captured.stdout) orelse return .failed;
+    if (std.mem.eql(u8, reported.source, "install") and std.mem.eql(u8, reported.path, state_root_path)) return .ok;
     // Windows always hands the child the caller's environment, so an exported
     // METACODES_HOME legitimately wins there; POSIX must read the record.
-    if (is_windows and std.mem.eql(u8, reported.source, "env")) {
-        try log.print("note: METACODES_HOME ({s}) overrides this install's state root while it is set\n", .{reported.path});
-        return;
-    }
-    try log.print("the installed doctor resolved state_root {s} (source={s}), expected {s} from the install record\n", .{ reported.path, reported.source, outcome.state_root });
-    return error.SelfCheckFailed;
+    if (is_windows and std.mem.eql(u8, reported.source, "env")) return .{ .env_override = reported.path };
+    return .{ .wrong_root = reported };
+}
+
+fn writeDoctorOutput(log: *std.Io.Writer, captured: @import("platform").process.Captured) !void {
+    try log.print("doctor --strict exited with {d}:\n", .{captured.exit_code});
+    try log.writeAll(captured.stdout);
+    if (captured.stderr.len > 0) try log.writeAll(captured.stderr);
 }
 
 const StateRootLine = struct { path: []const u8, source: []const u8 };
@@ -1532,6 +1560,103 @@ test "the doctor state_root line parses paths with spaces" {
     try testing.expectEqualStrings("/a b/state", line.path);
     try testing.expectEqualStrings("install", line.source);
     try testing.expect(parseStateRootLine("ripgrep /x\n") == null);
+}
+
+fn doctorUnit(fixture: *Fixture, arena: std.mem.Allocator, version: []const u8, reported_root: []const u8, exit_code: u8) ![]const u8 {
+    const script = try std.fmt.allocPrint(arena,
+        \\#!/bin/sh
+        \\echo 'ripgrep /opt/mc/bin/rg sha256=0123'
+        \\echo 'tinykg_daemon /opt/mc/vendor/tinykg/tinykgd sha256=4567'
+        \\echo 'state_root {s} source=install error=-'
+        \\echo 'doctor diagnostic' >&2
+        \\exit {d}
+        \\
+    , .{ reported_root, exit_code });
+    const files = [_][2][]const u8{ .{ "bin/metacodes", script }, unit_files[1], unit_files[2] };
+    const dir = try fixture.unit(arena, version, &files);
+    try fixture.tmp.dir.deleteFile(testing.io, "unit/bin/metacodes");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "unit/bin/metacodes", .data = script, .flags = .{ .permissions = .executable_file } });
+    return dir;
+}
+
+test "a passing doctor prints one line, and its full report only with verbose" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+
+    const prefix = try fixture.path(arena, "opt/mc");
+    const unit = try doctorUnit(&fixture, arena, "0.4.0", try std.fs.path.join(arena, &.{ prefix, "state" }), 0);
+
+    var quiet: std.Io.Writer.Allocating = .init(arena);
+    _ = try run(arena, testing.io, unit, .{ .prefix = prefix }, &quiet.writer);
+    try testing.expect(std.mem.endsWith(u8, quiet.written(), "\ndoctor: ok\n"));
+    try testing.expect(std.mem.indexOf(u8, quiet.written(), "sha256=") == null);
+    try testing.expect(std.mem.indexOf(u8, quiet.written(), "doctor diagnostic") == null);
+
+    var verbose: std.Io.Writer.Allocating = .init(arena);
+    _ = try run(arena, testing.io, unit, .{ .prefix = prefix, .verbose = true }, &verbose.writer);
+    try testing.expect(std.mem.indexOf(u8, verbose.written(), "ripgrep /opt/mc/bin/rg sha256=0123\ntinykg_daemon /opt/mc/vendor/tinykg/tinykgd sha256=4567\nstate_root ") != null);
+    try testing.expect(std.mem.indexOf(u8, verbose.written(), "doctor: ok") == null);
+}
+
+test "a failing doctor, or one that reports another state root, prints its full report" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+
+    const failing = try doctorUnit(&fixture, arena, "0.4.0", try fixture.path(arena, "opt/a/state"), 3);
+    var log: std.Io.Writer.Allocating = .init(arena);
+    try testing.expectError(error.SelfCheckFailed, run(arena, testing.io, failing, .{ .prefix = try fixture.path(arena, "opt/a") }, &log.writer));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "doctor --strict exited with 3:\nripgrep /opt/mc/bin/rg sha256=0123\n") != null);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "doctor diagnostic\n") != null);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "doctor: ok") == null);
+
+    try fixture.tmp.dir.deleteTree(testing.io, "unit");
+    const elsewhere = try doctorUnit(&fixture, arena, "0.4.0", "/somewhere/else", 0);
+    log.clearRetainingCapacity();
+    try testing.expectError(error.SelfCheckFailed, run(arena, testing.io, elsewhere, .{ .prefix = try fixture.path(arena, "opt/b") }, &log.writer));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "doctor --strict exited with 0:\nripgrep ") != null);
+    try testing.expect(std.mem.indexOf(u8, log.written(), "the installed doctor resolved state_root /somewhere/else (source=install)") != null);
+}
+
+test "the line about moved state follows a quiet doctor, and a switch with nothing to move prints none (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fixture: Fixture = .{ .tmp = undefined };
+    try fixture.init();
+    defer fixture.tmp.cleanup();
+
+    const home = try fixture.path(arena, "home");
+    const shared = try std.fs.path.join(arena, &.{ home, ".metacodes" });
+    const unit = try doctorUnit(&fixture, arena, "0.4.0", shared, 0);
+    var log: std.Io.Writer.Allocating = .init(arena);
+
+    const empty = try fixture.path(arena, "opt/empty");
+    _ = try run(arena, testing.io, unit, .{ .prefix = empty, .self_check = false }, &log.writer);
+    log.clearRetainingCapacity();
+    _ = try run(arena, testing.io, unit, .{ .prefix = empty, .shared_state = true, .upgrade = true, .home = home }, &log.writer);
+    try testing.expect(std.mem.endsWith(u8, log.written(), "\ndoctor: ok\n"));
+    try testing.expect(std.mem.indexOf(u8, log.written(), "your settings, sign-in and sessions") == null);
+
+    try fixture.tmp.dir.deleteTree(testing.io, "home");
+    const prefix = try fixture.path(arena, "opt/mc");
+    _ = try run(arena, testing.io, unit, .{ .prefix = prefix, .self_check = false }, &log.writer);
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "opt/mc/state/auth.json", .data = "{}" });
+    log.clearRetainingCapacity();
+    const outcome = try run(arena, testing.io, unit, .{ .prefix = prefix, .shared_state = true, .upgrade = true, .home = home }, &log.writer);
+    try testing.expectEqualStrings(shared, outcome.state_root);
+    const expected = try std.fmt.allocPrint(arena, "doctor: ok\nmoved your settings, sign-in and sessions from {s}{c}state to {s}\n", .{ prefix, std.fs.path.sep, shared });
+    try testing.expect(std.mem.endsWith(u8, log.written(), expected));
 }
 
 test "upgrade never moves an install to an older version unless asked" {

@@ -11,6 +11,9 @@ inside the unit (apps/cli/src/app/install.zig), the same code on every platform
 (doc/INSTALL_DESIGN.md §4). By default the install's bin directory is added
 to the user PATH so `metacodes` runs in any new terminal; -NoPath skips that.
 An archive with an `<archive>.sha256` sidecar beside it is checked first.
+The install ends with the installed `doctor --strict`, which prints
+"doctor: ok" when it passes and its full report when it fails; -Verbose
+prints the full report either way.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 metacodes-<version>-x86_64-windows-gnu.zip
@@ -195,6 +198,7 @@ try {
     # Only a unit that knows the option gets it; an earlier one rejects it as
     # unknown (and was already checked above).
     if ($AllowDowngrade -and $unitGuards) { $installArgs += '--allow-downgrade' }
+    if ($PSBoundParameters['Verbose'] -and $help -match '--verbose') { $installArgs += '--verbose' }
     if ($ReleaseBase) {
         if ($unitSources) { $installArgs += @('--release-base', $ReleaseBase.TrimEnd('/')) }
         else { Write-Host "install.ps1: this unit cannot record a mirror; -ReleaseBase is ignored" }

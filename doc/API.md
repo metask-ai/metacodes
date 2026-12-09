@@ -841,7 +841,7 @@ does not restore feature permission or execute historical graphs; inactive
 host guidance is omitted only from provider projection. C ABI layouts are
 unchanged by these selections and AgentCore Sessions do not implicitly inherit CLI features.
 `metacodes update [--check] [--version X.Y.Z] [--release-base <url>] [--pull]
-[--allow-downgrade] [--no-sdk] [--ignore-running] [--json]` brings the install
+[--allow-downgrade] [--no-sdk] [--ignore-running] [--json] [--verbose]` brings the install
 the executable belongs to up to date from the source its install record names
 (doc/UPDATE_DESIGN.md).
 - **Exit codes:** 0 when it is done or there is nothing to do, 1 when it is

@@ -44,6 +44,7 @@ pub const Options = struct {
     allow_downgrade: bool = false,
     no_sdk: bool = false,
     ignore_running: bool = false,
+    verbose: bool = false,
     /// A leading `--state-dir`: the TinyKG repin must look at the same root
     /// the user's sessions do.
     state_dir: ?[]const u8 = null,
@@ -459,6 +460,7 @@ fn runRelease(
         log.note("metacodes {s} cannot record a mirror; the next update reads the default base unless --release-base is given", .{plan.tag});
     }
     if (plan.action == .downgrade and std.mem.indexOf(u8, help, "--allow-downgrade") != null) try argv.append(arena, "--allow-downgrade");
+    if (options.verbose and std.mem.indexOf(u8, help, "--verbose") != null) try argv.append(arena, "--verbose");
     if (plan.action == .downgrade and std.mem.indexOf(u8, try commandHelp(arena, unit_exe, &.{"--help"}), "  update") == null) {
         log.note("metacodes {s} has no `update`; coming back needs scripts/install.sh", .{plan.tag});
     }
@@ -712,14 +714,25 @@ fn repinTinyKg(arena: std.mem.Allocator, io: std.Io, options: Options, old: ?ins
     if (options.state_dir) |dir| try argv.appendSlice(arena, &.{ "--state-dir", dir });
     try argv.appendSlice(arena, &.{ "kg", "install" });
     log.note("the TinyKG binaries changed; repinning the TinyKG service ({s})", .{daemon_config});
-    const argv_z = try arena.alloc(?[*:0]const u8, argv.items.len + 1);
-    for (argv.items, 0..) |arg, i| argv_z[i] = (try arena.dupeZ(u8, arg)).ptr;
-    argv_z[argv.items.len] = null;
-    const code = pprocess.runInherit(argv_z, true) catch -1;
-    if (code != 0) {
-        try appendNote(arena, outcome, "repinning the TinyKG service failed; run `metacodes kg install` before the next session");
-        log.note("{s}", .{outcome.notes[outcome.notes.len - 1]});
+    const argv_z = try zArgv(arena, argv.items);
+    if (options.verbose) {
+        const code = pprocess.runInherit(argv_z, true) catch -1;
+        if (code != 0) try repinFailed(arena, outcome, log);
+        return;
     }
+    const captured = pprocess.capture(argv_z, arena, .{ .timeout_ms = 120_000, .inherit_env = true }) catch |err| {
+        log.note("cannot run {s} kg install: {s}", .{ exe, @errorName(err) });
+        return repinFailed(arena, outcome, log);
+    };
+    if (captured.exit_code == 0) return;
+    log.w.writeAll(captured.stdout) catch {};
+    log.w.writeAll(captured.stderr) catch {};
+    try repinFailed(arena, outcome, log);
+}
+
+fn repinFailed(arena: std.mem.Allocator, outcome: *Outcome, log: Log) !void {
+    try appendNote(arena, outcome, "repinning the TinyKG service failed; run `metacodes kg install` before the next session");
+    log.note("{s}", .{outcome.notes[outcome.notes.len - 1]});
 }
 
 fn tinyKgChanged(old: install.UnitManifest, new: install.UnitManifest) bool {
@@ -825,6 +838,8 @@ fn runCheckout(
     try argv.appendSlice(arena, &.{ options.hooks.shell, script, "--dev", "--source", checkout, "--prefix", prefix, "--no-link" });
     if (measurement.sdk == null or options.no_sdk) try argv.append(arena, "--no-sdk");
     if (options.allow_downgrade) try argv.append(arena, "--allow-downgrade");
+    if (options.verbose and std.mem.indexOf(u8, try commandHelp(arena, options.hooks.shell, &.{ script, "--help" }), "--verbose") != null)
+        try argv.append(arena, "--verbose");
     try delegate(arena, io, prefix, argv.items, log);
     outcome.sdk = measurement.sdk != null and !options.no_sdk;
     const new_manifest = install.readUnitManifest(arena, io, prefix) catch null;

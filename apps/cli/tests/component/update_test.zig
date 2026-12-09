@@ -32,6 +32,7 @@ const LOG_ENV = "METACODES_UPDATE_PROBE_LOG";
 const EXIT_ENV = "METACODES_UPDATE_PROBE_EXIT";
 const HELP_ENV = "METACODES_UPDATE_PROBE_HELP";
 const CURL_EXIT_ENV = "METACODES_UPDATE_PROBE_CURL_EXIT";
+const KG_EXIT_ENV = "METACODES_UPDATE_PROBE_KG_EXIT";
 
 // ── the mirror ───────────────────────────────────────────────────────────────
 
@@ -196,6 +197,7 @@ const Env = struct {
         platform.paths.unsetEnv(EXIT_ENV);
         platform.paths.unsetEnv(HELP_ENV);
         platform.paths.unsetEnv(CURL_EXIT_ENV);
+        platform.paths.unsetEnv(KG_EXIT_ENV);
     }
 
     fn deinit(self: *Env) void {
@@ -203,6 +205,7 @@ const Env = struct {
         platform.paths.unsetEnv(EXIT_ENV);
         platform.paths.unsetEnv(HELP_ENV);
         platform.paths.unsetEnv(CURL_EXIT_ENV);
+        platform.paths.unsetEnv(KG_EXIT_ENV);
         self.mirror.stop();
         self.tmp.cleanup();
         self.arena_state.deinit();
@@ -348,6 +351,7 @@ const Env = struct {
         allow_downgrade: bool = false,
         no_sdk: bool = false,
         ignore_running: bool = false,
+        verbose: bool = false,
         curl: ?[]const u8 = null,
     };
 
@@ -362,6 +366,7 @@ const Env = struct {
             .allow_downgrade = options.allow_downgrade,
             .no_sdk = options.no_sdk,
             .ignore_running = options.ignore_running,
+            .verbose = options.verbose,
             .hooks = .{ .curl = options.curl },
         }, &self.log.writer);
     }
@@ -593,6 +598,69 @@ test "update: changed TinyKG binaries repin a provisioned TinyKG service" {
     env.clearProbeLog();
     _ = try env.run(.{});
     try expectLine(env.probeLog(), &.{ "kg", "install" });
+}
+
+test "update: the TinyKG repin prints nothing when it succeeds and all it printed when it fails" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.publish(.{ .version = "1.1.0", .tinykgd = .{ .text = "tinykgd-2" } }, false);
+    try env.setLatest("1.1.0");
+    const kg_dir = try std.fs.path.join(env.arena(), &.{ env.prefix, "state", "kg" });
+
+    for ([_][:0]const u8{ "0", "1" }) |code| {
+        try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+        try std.Io.Dir.cwd().createDirPath(testing.io, kg_dir);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(env.arena(), &.{ kg_dir, "daemon.json" }), .data = "{}" });
+        platform.paths.setEnv(KG_EXIT_ENV, code);
+        const outcome = try env.run(.{});
+        const log = env.log.written();
+        try testing.expect(std.mem.indexOf(u8, log, "repinning the TinyKG service") != null);
+        if (std.mem.eql(u8, code, "0")) {
+            try testing.expect(std.mem.indexOf(u8, log, "TinyKG configured.") == null);
+            try testing.expect(std.mem.indexOf(u8, log, "kg install diagnostic") == null);
+            try testing.expectEqual(@as(usize, 0), outcome.notes.len);
+        } else {
+            try testing.expect(std.mem.indexOf(u8, log, "TinyKG configured.\n  store:   /probe/kg/store\n") != null);
+            try testing.expect(std.mem.indexOf(u8, log, "kg install diagnostic") != null);
+            try testing.expectEqual(@as(usize, 1), outcome.notes.len);
+            try testing.expect(std.mem.indexOf(u8, outcome.notes[0], "repinning the TinyKG service failed") != null);
+        }
+    }
+}
+
+test "update: --verbose reaches a release unit whose installer names it, and only then" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.publish(.{ .version = "1.1.0" }, false);
+    try env.setLatest("1.1.0");
+    const verbose_help =
+        \\usage: metacodes install --prefix <dir> [--sdk <agentcore-bundle-dir>]
+        \\                         [--upgrade] [--allow-downgrade] [--force]
+        \\                         [--release-base <url> | --checkout <dir>] [--verbose]
+        \\
+    ;
+    const cases = [_]struct { help: ?[:0]const u8, verbose: bool, passed: bool }{
+        .{ .help = verbose_help, .verbose = true, .passed = true },
+        .{ .help = verbose_help, .verbose = false, .passed = false },
+        .{ .help = null, .verbose = true, .passed = false },
+    };
+    for (cases) |case| {
+        try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+        if (case.help) |help| platform.paths.setEnv(HELP_ENV, help) else platform.paths.unsetEnv(HELP_ENV);
+        env.clearProbeLog();
+        const outcome = try env.run(.{ .verbose = case.verbose });
+        try testing.expectEqual(update.Action.upgrade, outcome.action);
+        const base = try env.base();
+        var lines = std.mem.splitScalar(u8, env.probeLog(), '\n');
+        var install_line: []const u8 = "";
+        while (lines.next()) |line| if (std.mem.startsWith(u8, line, "install\t--prefix")) {
+            install_line = line;
+        };
+        try testing.expect(std.mem.indexOf(u8, install_line, base) != null);
+        try testing.expectEqual(case.passed, std.mem.endsWith(u8, std.mem.trimEnd(u8, install_line, "\r"), "\t--verbose"));
+    }
 }
 
 test "update: options that do not fit the source, and a development install without a checkout, refuse before any request" {
@@ -850,6 +918,39 @@ test "update: a development install is rebuilt from its checkout only when the c
     // Release options do not apply, and --check never pulls.
     try testing.expectError(error.OptionNotForSource, env.run(.{ .version = "1.0.0" }));
     try testing.expectError(error.CheckWithPull, env.run(.{ .check = true, .pull = true }));
+}
+
+test "update: --verbose reaches a checkout installer whose help names it, and only then" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const checkout = try Checkout.create(&env, "1.0.1-dev");
+    const first = try checkout.head(&env);
+    try checkout.installed(&env, first, true, "1.0.1-dev+abc");
+    const script = try std.fs.path.join(env.arena(), &.{ checkout.dir, "scripts", "install.sh" });
+
+    _ = try env.run(.{ .verbose = true });
+    const without = checkout.argsLog(&env);
+    try testing.expect(std.mem.indexOf(u8, without, try std.fmt.allocPrint(env.arena(), "{s}\t--help\t\n", .{script})) != null);
+    try testing.expect(std.mem.endsWith(u8, without, "--no-link\t--no-sdk\t\n"));
+
+    const original = try std.Io.Dir.cwd().readFileAlloc(testing.io, script, env.arena(), .limited(1 << 20));
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = script,
+        .data = try std.fmt.allocPrint(env.arena(), "#!/bin/sh\nif [ \"$1\" = --help ]; then echo '  --verbose  print the whole build'; exit 0; fi\n{s}", .{original["#!/bin/sh\n".len..]}),
+    });
+    try std.Io.Dir.cwd().deleteFile(testing.io, checkout.args_log);
+    _ = try env.run(.{ .verbose = true });
+    try testing.expectEqualStrings(
+        try std.fmt.allocPrint(env.arena(), "{s}\t--dev\t--source\t{s}\t--prefix\t{s}\t--no-link\t--no-sdk\t--verbose\t\n", .{ script, checkout.dir, env.prefix }),
+        checkout.argsLog(&env),
+    );
+
+    try std.Io.Dir.cwd().deleteFile(testing.io, checkout.args_log);
+    _ = try env.run(.{});
+    try testing.expect(std.mem.endsWith(u8, checkout.argsLog(&env), "--no-link\t--no-sdk\t\n"));
+    try testing.expect(std.mem.indexOf(u8, checkout.argsLog(&env), "--help") == null);
 }
 
 test "update: a development install whose checkout is gone, or on Windows, is refused" {

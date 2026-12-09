@@ -15,7 +15,9 @@
 //!     supervisor goes away;
 //!   - a call as `curl` (its first argument is `-q`) exits with
 //!     `METACODES_UPDATE_PROBE_CURL_EXIT` when that is set;
-//!   - anything else (`kg install`, …) exits 0.
+//!   - `kg install` prints what the real one prints and exits with
+//!     `METACODES_UPDATE_PROBE_KG_EXIT` when that is set;
+//!   - anything else (`kg install` without that variable, …) exits 0.
 //! Every invocation is appended to `METACODES_UPDATE_PROBE_LOG` as one line:
 //! the arguments after argv[0], tab-separated.
 const std = @import("std");
@@ -80,6 +82,13 @@ pub fn main(init: std.process.Init) !u8 {
     if (a.len > 0 and std.mem.eql(u8, a[0], "-q")) {
         if (init.environ_map.get("METACODES_UPDATE_PROBE_CURL_EXIT")) |code| return std.fmt.parseInt(u8, code, 10) catch 1;
     }
+    if (a.len == 2 and std.mem.eql(u8, a[0], "kg") and std.mem.eql(u8, a[1], "install")) {
+        if (init.environ_map.get("METACODES_UPDATE_PROBE_KG_EXIT")) |code| {
+            try writeStdout(init.io, "TinyKG configured.\n  store:   /probe/kg/store\nStart it with: metacodes kgd\n");
+            std.debug.print("kg install diagnostic\n", .{});
+            return std.fmt.parseInt(u8, code, 10) catch 1;
+        }
+    }
     if (a.len == 0 or !std.mem.eql(u8, a[0], "install")) return 0;
     if (init.environ_map.get("METACODES_UPDATE_PROBE_EXIT")) |code| return std.fmt.parseInt(u8, code, 10) catch 1;
 
@@ -91,6 +100,8 @@ pub fn main(init: std.process.Init) !u8 {
             options.upgrade = true;
         } else if (std.mem.eql(u8, arg, "--allow-downgrade")) {
             options.allow_downgrade = true;
+        } else if (std.mem.eql(u8, arg, "--verbose")) {
+            options.verbose = true;
         } else if (i + 1 < a.len and std.mem.eql(u8, arg, "--prefix")) {
             i += 1;
             options.prefix = a[i];

@@ -47,7 +47,9 @@ and installs it beside the released one: the main checkout as `metacodes-dev`
 (`~/.local/opt/metacodes-dev`), a linked worktree as
 `metacodes-dev-<worktree directory>`, each with a state root of its own. An
 install is a copy, so rebuilding or removing the checkout leaves it running;
-`--dev --uninstall` removes it again.
+`--dev --uninstall` removes it again. The build prints one line a step and
+writes its output to `zig-out/dev-unit.log` in the checkout; a failed step
+prints the last 40 lines of that log, and `--verbose` shows the whole build.
 
 ### Update an install
 
@@ -125,7 +127,9 @@ AgentCore SDK under `<prefix>/sdk/agentcore/` (`include/metask/agentcore.h`,
 
 The scripts only unpack (and refuse a downgrade for a release up to 0.5.0,
 whose own install does not); the install is `bin/metacodes install` (`--help`
-lists its options), which ends with the installed `doctor --strict`;
+lists its options), which ends with the installed `doctor --strict` (it
+prints `doctor: ok`, or the whole report when the check fails or with
+`--verbose`);
 `--upgrade` replaces another version of the same product (the scripts always
 pass it) but not a newer one with an older one unless `--allow-downgrade`,
 `--force` also foreign files and another launcher. A launcher name held by

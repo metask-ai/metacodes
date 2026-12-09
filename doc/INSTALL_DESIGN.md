@@ -133,7 +133,9 @@ run from an extracted release unit or one staged from source (`release:verify`):
    is a launcher that execs it (`packages/runner/src/app/invocation.zig`);
 6. runs the installed `bin/metacodes doctor --strict` in an empty environment
    (POSIX) and requires every runtime asset adjacent and the state root to come
-   from the install record.
+   from the install record. A passing check prints `doctor: ok`; a failing one
+   prints the doctor's whole report and exit code, and `--verbose` prints the
+   report either way.
 
 `scripts/install.sh` (macOS/Linux; default prefix `~/.local/opt/metacodes`,
 launcher in `~/.local/bin`) and `scripts/install.ps1` (Windows; default prefix
@@ -186,7 +188,13 @@ existing authenticated home state directory.
   executable would read `install` as a prompt;
 - **a checkout** (`--dev`, or `--source <dir>` when piped): kernels,
   `kernel_pins.py`, `release:verify` and `agentcore:archive`, ReleaseSafe as
-  release.yml builds them, into `<checkout>/zig-out/dev-unit`. The install is
+  release.yml builds them, into `<checkout>/zig-out/dev-unit`. The build
+  prints one line a step and writes its output to
+  `<checkout>/zig-out/dev-unit.log`; a failed step prints the last 40 lines
+  of that log and its path, and `install.sh` exits with the step's exit code.
+  `--verbose` sends the whole build output to the terminal instead, and
+  passes `--verbose` on to a unit whose `install --help` names it
+  (`install.ps1 -Verbose` does the same on Windows). The install is
   named after the checkout: the main checkout is `metacodes-dev`, a linked
   git worktree `metacodes-dev-<worktree directory>`, so testing a worktree
   never replaces the main checkout's install. Its default prefix follows the

@@ -57,6 +57,10 @@ Where it goes:
                       this script for releases up to 0.5.0, which predate the
                       check)
   --force             also replace foreign files at --prefix or another launcher
+  --verbose           print the whole build output and the installed doctor's
+                      report; without it --dev writes the build output to
+                      zig-out/dev-unit.log in the checkout and prints its last
+                      40 lines only when the build fails
   --release-base URL  mirror of https://github.com/metask-ai/metacodes/releases;
                       the install records it and `metacodes update` keeps using it.
                       With an ARCHIVE nothing is downloaded from it, it is only
@@ -237,6 +241,22 @@ download_asset() {
   echo "$work/$3"
 }
 
+build_step() {
+  what=$1; dir=$2; shift 2
+  note "$what..."
+  if [ "$verbose" = 1 ]; then
+    (cd "$dir" && "$@") </dev/null >&2
+    return
+  fi
+  step_status=0
+  (cd "$dir" && "$@") </dev/null >>"$build_log" 2>&1 || step_status=$?
+  [ "$step_status" = 0 ] && return
+  echo "install.sh: $what failed (exit $step_status); the last 40 lines of $build_log:" >&2
+  tail -n 40 "$build_log" >&2
+  note "the full build log is $build_log"
+  exit "$step_status"
+}
+
 # Build a release unit from a checkout, the way release.yml does: kernels
 # first, their digests pinned into the executable, then release:verify.
 build_from_source() { # <checkout> <unit-dir> <target>
@@ -246,16 +266,24 @@ build_from_source() { # <checkout> <unit-dir> <target>
     [ -x "$HOME/.elan/bin/lake" ] || die "--dev needs elan (lake) for the Lean kernels: https://github.com/leanprover/elan"
     PATH="$HOME/.elan/bin:$PATH"; export PATH
   fi
-  note "building $1 ($(git -C "$1" rev-parse --short HEAD 2>/dev/null || echo '?')) into $2"
-  rm -rf "$2"
-  (cd "$1" && zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$2") </dev/null >&2
+  build_log="$2.log"
+  rm -rf "$2" "$build_log"
+  building="building $1 ($(git -C "$1" rev-parse --short HEAD 2>/dev/null || echo '?')) into $2"
+  if [ "$verbose" = 1 ]; then
+    note "$building"
+  else
+    mkdir -p "$(dirname "$2")"
+    : > "$build_log"
+    note "$building; build log: $build_log"
+  fi
+  build_step "building the Lean kernels" "$1" zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$2"
   pins=$(cd "$1" && python3 scripts/kernel_pins.py "$2" </dev/null)
   # $pins is two -D options; it is split on purpose.
   # shellcheck disable=SC2086
-  (cd "$1" && zig build release:verify -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "$2" $pins) </dev/null >&2
+  build_step "building and verifying metacodes" "$1" zig build release:verify -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "$2" $pins
   if [ -z "$sdk" ] && [ "$want_sdk" = 1 ]; then
     mkdir -p "$work/sdk-dist"
-    (cd "$1" && zig build agentcore:archive -Dtarget="$3" -Doptimize=ReleaseSafe -Dagentcore-archive-dir="$work/sdk-dist") </dev/null >&2
+    build_step "building the AgentCore SDK" "$1" zig build agentcore:archive -Dtarget="$3" -Doptimize=ReleaseSafe -Dagentcore-archive-dir="$work/sdk-dist"
     for candidate in "$work"/sdk-dist/metask-agentcore-*-"$3".tar.gz; do
       [ -f "$candidate" ] && sdk=$candidate
     done
@@ -349,6 +377,7 @@ main() {
   source_dir=""
   from_release=0
   base_given=0
+  verbose=0
   base="https://github.com/$repo/releases"
 
   while [ $# -gt 0 ]; do
@@ -365,6 +394,7 @@ main() {
       --version) [ $# -ge 2 ] || die "--version needs X.Y.Z"; version=$2; shift 2 ;;
       --dev) dev=1; shift ;;
       --uninstall) uninstall=1; shift ;;
+      --verbose) verbose=1; shift ;;
       --source) [ $# -ge 2 ] || die "--source needs a checkout"; source_dir=$2; dev=1; shift 2 ;;
       --release-base) [ $# -ge 2 ] || die "--release-base needs a URL"; base=${2%/}; base_given=1; shift 2 ;;
       -h|--help) usage; exit 0 ;;
@@ -491,6 +521,9 @@ main() {
   # Only a unit that knows the option gets it; an earlier one rejects it as
   # unknown (and was already checked above).
   [ -n "$allow_downgrade" ] && [ "$unit_guards" = 1 ] && set -- "$@" --allow-downgrade
+  if [ "$verbose" = 1 ]; then
+    case "$unit_help" in *--verbose*) set -- "$@" --verbose ;; esac
+  fi
   # Where `metacodes update` will look next: the checkout that built a --dev
   # unit, or the base a published release came from. An archive or unit named
   # on the command line records the --release-base it was given (the CloudBase

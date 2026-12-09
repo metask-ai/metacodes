@@ -5,12 +5,14 @@ usage: metacodes install --prefix <dir> [--state-dir <dir>] [--shared-state]
                          [--sdk <agentcore-bundle-dir>]
                          [--link <bin-dir> [--link-name <name>]] [--upgrade]
                          [--allow-downgrade] [--force]
-                         [--release-base <url> | --checkout <dir>]
+                         [--release-base <url> | --checkout <dir>] [--verbose]
 
 Installs the release unit this executable belongs to at <dir> as one isolated
 install: its own state root (default <dir>/state), kernels, TinyKG and, with
 --sdk, the AgentCore SDK under <dir>/sdk/agentcore. --link writes a launcher
-into a directory on PATH. Ends with the installed `doctor --strict`.
+into a directory on PATH. Ends with the installed `doctor --strict`, which
+prints "doctor: ok" when it passes and its full output when it fails or
+with --verbose.
 --shared-state uses the home .metacodes directory for fresh installs and
 upgrades from the relative state directory, moving that directory's
 contents there unless it already holds another set. --state-dir takes
