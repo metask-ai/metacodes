@@ -3220,7 +3220,8 @@ function runForm(c, refreshForm, dialog, close) {
       cfg.requires_hf_token ? h('div', { class: 'dataset-meta' },
         '受限数据集：需先在 Hugging Face 同意条款（非商业用途），再提供 HF_TOKEN：',
         cfg.terms_url ? h('a', { href: cfg.terms_url, target: '_blank', rel: 'noopener noreferrer', text: cfg.terms_url }) : null) : null,
-      h('div', { class: 'dataset-row' }, prepareBtn, tokenInput, endpointInput),
+      cfg.mode === 'import' ? h('div', { class: 'dataset-meta', text: '请填写已授权的题库与验证器目录。' })
+        : h('div', { class: 'dataset-row' }, prepareBtn, tokenInput, endpointInput),
       h('div', { class: 'dataset-row' }, pathInput, saveBtn, clearBtn),
       feedbackEl,
       jobSlot,
@@ -5763,7 +5764,7 @@ async function renderArtificialAnalysis() {
   const sourceLink = h('a', { href: d.source, target: '_blank', rel: 'noopener noreferrer', text: '查看来源 ↗' });
   if (d.status || !d.rows.length) {
     const message = d.message || (d.status === 'unconfigured'
-      ? '尚未导入官方榜单数据。请使用有权限的 Coding Agents JSON 导出配置 Bench。' : '已导入的榜单暂无结果。');
+      ? '尚未配置官方榜单数据源。配置 Coding Agents API 密钥后，工作台将每小时自动同步。' : '已导入的榜单暂无结果。');
     return h('div', {}, boardSourceNav('aa'), panel('Artificial Analysis', null,
       h('div', { class: 'empty', text: message }), sourceLink));
   }
@@ -5810,7 +5811,9 @@ async function renderArtificialAnalysis() {
     h('section', { class: 'agent-board' },
       h('div', { class: 'agent-board-head' },
         h('div', {}, h('h2', { text: 'Artificial Analysis' }),
-          h('small', { class: 'muted', text: `Coding Agent Index v${d.version} · 官方数据快照` })),
+          h('small', { class: 'muted', text: `Coding Agent Index v${d.version} · ` +
+            (d.synced_at ? '上次同步 ' + new Date(d.synced_at).toLocaleString() : '官方数据快照') +
+            (d.message ? ' · ' + d.message : '') })),
         sourceLink),
       h('div', { class: 'aa-layout' },
         h('div', { class: 'aa-metrics', role: 'group', 'aria-label': '对比指标' }, buttons),
