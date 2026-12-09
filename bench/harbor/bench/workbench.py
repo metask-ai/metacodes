@@ -1075,8 +1075,16 @@ class Workbench:
     def primary_board(self):
         path = os.environ.get("METACODES_BENCH_PRIMARY_RESULTS")
         if path:
-            return primary_scores.read_report(Path(path))
-        return primary_scores.report({"variant": "尚未导入本地成绩", "suites": {}})
+            result = primary_scores.read_report(Path(path))
+            return {**result, "variants": [result]}
+        if self.manager:
+            directory = self.manager.config_path.parent / primary_scores.RESULTS_DIR
+            reports = [json.loads(path.read_text(encoding="utf-8")) for path in directory.glob("*.json")]
+            if reports:
+                reports.sort(key=lambda r: (r["local_index"] is None, -(r["local_index"] or 0), r["variant"]))
+                return {**reports[0], "variants": reports}
+        empty = primary_scores.report({"variant": "尚未导入本地成绩", "suites": {}})
+        return {**empty, "variants": []}
 
     def artificial_analysis_board(self):
         snapshot_path = os.environ.get("METACODES_BENCH_ARTIFICIAL_ANALYSIS_SNAPSHOT")

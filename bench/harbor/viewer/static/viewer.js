@@ -5638,6 +5638,18 @@ async function renderPrimaryBoard() {
   $('#title').textContent = '主力评测';
   crumbs([{ text: 'Agent 榜单', href: '#/leaderboard' }, { text: '主力评测' }]);
   const d = await api('/api/leaderboard/primary');
+  const detail = h('div', {}, primaryScorePanel(d));
+  const variants = d.variants || [];
+  const picker = variants.length > 1 ? h('label', { class: 'scope' }, '智能体配置',
+    h('select', { onchange: (event) => detail.replaceChildren(primaryScorePanel(variants[event.target.selectedIndex])) },
+      variants.map((row) => h('option', { text: row.variant + ' · ' +
+        (row.local_index === null ? '待补齐' : row.local_index.toFixed(2) + ' 分') })))) : null;
+  return h('div', {}, boardSourceNav('primary'), picker, detail,
+    d.variants?.length === 0 ? h('p', { class: 'muted' }, '在工作台所在机器导入成绩：',
+      h('code', { text: 'metacodes-bench import-primary --results grades.json' })) : null);
+}
+
+function primaryScorePanel(d) {
   const names = {
     'frontiercode-aa-2.0': 'FrontierCode-AA 2.0', 'terminal-bench-4.1': 'Terminal-Bench 4.1',
     'swe-atlas-qna-aa': 'SWE-Atlas-QnA-AA', 'frontier-harness-eval-1.1': 'FrontierHarness Eval v1.1',
@@ -5651,11 +5663,10 @@ async function renderPrimaryBoard() {
         h('td', { text: pct(row.score, 1) }), h('td', { text: usd(row.cost_usd) }),
         h('td', { text: compact(row.total_tokens) }), h('td', { text: dur(row.agent_seconds) }));
     })));
-  return h('div', {}, boardSourceNav('primary'),
-    panel('本地 Coding Agent Index v' + d.index_version, d.variant,
+  return panel('本地 Coding Agent Index v' + d.index_version, d.variant,
       h('div', { class: 'panel-body' },
         h('strong', { text: d.local_index === null ? '三项成绩齐备后计算指数' : d.local_index.toFixed(2) + ' / 100' }),
-        h('div', { class: 'table-scroll' }, table))));
+        h('div', { class: 'table-scroll' }, table)));
 }
 
 async function renderArtificialAnalysis() {
@@ -5678,15 +5689,11 @@ async function renderArtificialAnalysis() {
     ['cost', '成本', '平均美元 / 题', usd, false],
     ['seconds', '执行时间', '平均执行时间 / 题', dur, false],
     ['refusals', '安全拒绝', '安全拒绝率', (value) => pct(value, 1), false],
-    ['reward_hacking', '奖励作弊', '奖励作弊率', (value) => pct(value, 1), false],
     ['harness', 'Harness 对比', '同模型 Coding Agent Index（0–100）', formatIndex, true],
   ];
   const models = [...new Set(d.rows.map((row) => row.model))];
-  const evaluations = [...new Set(d.rows.flatMap((row) => Object.keys(row.reward_hacking)))];
   const model = h('select', { onchange: () => draw() }, models.map((value) => h('option', { value, text: value })));
-  const evaluation = h('select', { onchange: () => draw() }, evaluations.map((value) => h('option', { value, text: value })));
   const modelPicker = h('label', { class: 'scope' }, '模型', model);
-  const evaluationPicker = h('label', { class: 'scope' }, '基准', evaluation);
   let active = metrics[0];
   const buttons = metrics.map((metric) => h('button', { type: 'button',
     onclick: () => { active = metric; draw(); },
@@ -5697,10 +5704,8 @@ async function renderArtificialAnalysis() {
     const [key, , label, format, higher] = active;
     buttons.forEach((button, i) => button.setAttribute('aria-pressed', String(metrics[i] === active)));
     modelPicker.hidden = key !== 'harness';
-    evaluationPicker.hidden = key !== 'reward_hacking' || !evaluations.length;
     title.textContent = label;
-    const valueOf = (row) => key === 'harness' ? row.index
-      : key === 'reward_hacking' ? row.reward_hacking[evaluation.value] : row[key];
+    const valueOf = (row) => key === 'harness' ? row.index : row[key];
     const rows = d.rows.filter((row) => key !== 'harness' || row.model === model.value)
       .map((row) => ({ row, value: valueOf(row) })).filter(({ value }) => Number.isFinite(value))
       .sort((a, b) => higher ? b.value - a.value : a.value - b.value);
@@ -5724,7 +5729,7 @@ async function renderArtificialAnalysis() {
         sourceLink),
       h('div', { class: 'aa-layout' },
         h('div', { class: 'aa-metrics', role: 'group', 'aria-label': '对比指标' }, buttons),
-        h('div', { class: 'aa-results' }, title, modelPicker, evaluationPicker, results))));
+        h('div', { class: 'aa-results' }, title, modelPicker, results))));
 }
 
 async function renderLeaderboard(suiteId) {

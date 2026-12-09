@@ -34,15 +34,20 @@ The existing FrontierHarness runner remains available in the catalog.
 
 Provide one agent variant's final, externally graded attempts in JSON. Use
 `metacodes-bench score-primary --results grades.json` to validate the file
-and print the report, or set `METACODES_BENCH_PRIMARY_RESULTS` to its absolute
-path on the viewer service. An incomplete example follows.
+and print the report. On the workbench host, run
+`metacodes-bench import-primary --results grades.json` using the same
+`--state-dir` as the service. Refresh the leaderboard to see the result.
+Each variant has its own saved report. Importing the same variant again
+updates it after validation. The selector lists complete indices first,
+highest score first. For a single externally managed file the viewer also
+accepts an absolute path in `METACODES_BENCH_PRIMARY_RESULTS`.
+An incomplete example follows.
 
 ```json
 {
   "variant": "example-harness / example-model / max",
   "suites": {
     "terminal-bench-4.1": {
-      "integrity_review_complete": true,
       "tasks": {
         "example-task": {
           "1": {"outcome": "graded", "score": 1, "cost_usd": 0.4, "total_tokens": 16000},
@@ -58,7 +63,7 @@ path on the viewer service. An incomplete example follows.
 The accepted suite IDs are `frontiercode-aa-2.0`, `terminal-bench-4.1`,
 `swe-atlas-qna-aa` and `frontier-harness-eval-1.1`. The exporter supplies the
 versioned task identities, judge verdicts and final attempt for each repeat
-after retries and integrity review. The three index components are checked
+after retries. The three index components are checked
 for complete counts and unique task IDs. SWE-Atlas and FrontierHarness task
 IDs are also checked against their pinned catalogs. The variant identifies the harness,
 model, reasoning settings and other settings that change behaviour.
@@ -70,8 +75,8 @@ Terminal-Bench and SWE-Atlas require binary verdicts. FrontierCode accepts
 zero or 0.7–1. Errors (`error`), timeouts (`timeout`), blocked refusals
 (`blocked`) and otherwise passing attempts zeroed by audit
 (`reward_hacking`) contribute zero. A fallback keeps its final outcome and
-counts toward the refusal rate. A suite's reward-hacking rate is available
-after all passing attempts were audited (`integrity_review_complete`).
+counts toward the refusal rate. This version uses supplied final scores and
+does not run a reward-hacking audit or publish a local reward-hacking rate.
 
 A graded SWE-Atlas attempt can supply `rubric_votes` instead of `score`.
 Map every criterion ID for the task to five boolean judge votes (yes = true),

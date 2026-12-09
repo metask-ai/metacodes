@@ -1,4 +1,5 @@
 import json
+from hashlib import sha256
 from functools import lru_cache
 from pathlib import Path
 from statistics import mean
@@ -12,6 +13,11 @@ FRONTIER = "frontier-harness-eval-1.1"
 TELEMETRY = ("cost_usd", "total_tokens", "input_tokens", "cache_read_tokens", "cache_write_tokens",
              "reasoning_tokens", "output_tokens", "agent_seconds", "wall_seconds")
 REFUSALS = ("refusal_rate", "blocked_rate", "fallback_rate")
+RESULTS_DIR = "primary-results"
+
+
+def result_filename(variant):
+    return sha256(variant.encode("utf-8")).hexdigest() + ".json"
 
 
 def _unique_object(pairs):
@@ -74,8 +80,7 @@ def _attempt(suite, task, row):
     if type(fallback) is not bool:
         raise ValueError("fallback must be a boolean")
     result = {"score": score, "refusal_rate": int(outcome == "blocked" or fallback),
-              "blocked_rate": int(outcome == "blocked"), "fallback_rate": int(fallback),
-              "reward_hacking_rate": int(outcome == "reward_hacking")}
+              "blocked_rate": int(outcome == "blocked"), "fallback_rate": int(fallback)}
     for field in TELEMETRY:
         value = row.get(field)
         result[field] = _number(value, field) if value is not None else None
@@ -98,7 +103,7 @@ def _suite(suite, expected, record):
     if suite == "swe-atlas-qna-aa" and not tasks.keys() <= atlas_criteria().keys():
         raise ValueError(f"{suite}: unknown task")
     complete_tasks = []
-    fields = ("score", *REFUSALS, "reward_hacking_rate", *TELEMETRY)
+    fields = ("score", *REFUSALS, *TELEMETRY)
     for task, slots in tasks.items():
         if not isinstance(slots, dict) or not slots.keys() <= {"1", "2", "3"}:
             raise ValueError(f"{suite}/{task}: expected retained attempt slots 1, 2, 3")
@@ -110,8 +115,6 @@ def _suite(suite, expected, record):
             complete_tasks.append({key: _average(attempts, key) for key in fields})
     complete = len(complete_tasks) == expected
     aggregates = {key: _average(complete_tasks, key) if complete else None for key in fields}
-    if record.get("integrity_review_complete") is not True:
-        aggregates["reward_hacking_rate"] = None
     return {"expected_tasks": expected, "complete_tasks": len(complete_tasks), **aggregates}
 
 

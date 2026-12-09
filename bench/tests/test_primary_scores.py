@@ -1,11 +1,15 @@
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 from bench.harbor import cli
+from bench.harbor.bench import data
+from bench.harbor.bench.runner import RunManager
+from bench.harbor.bench.workbench import Workbench
 from bench.harbor.bench.primary_scores import FRONTIER, INDEX_TASKS, atlas_criteria, read_report, report
 from bench.harbor.suites import FRONTIER_HARNESS_EVAL_1_1
 
@@ -22,7 +26,6 @@ class PrimaryScoresTest(unittest.TestCase):
             suites[suite] = {"tasks": {str(task): slots(value) for task in tasks}}
         suites[FRONTIER] = {"tasks": {task: slots(0) for task in FRONTIER_HARNESS_EVAL_1_1}}
         tb = suites["terminal-bench-4.1"]
-        tb["integrity_review_complete"] = True
         tb["tasks"]["0"] = {"1": {"outcome": "reward_hacking", "cost_usd": 0},
                             "2": {"outcome": "blocked"}, "3": {"outcome": "timeout", "fallback": True}}
         tb["tasks"]["1"] = {key: {**value, "cost_usd": 2} for key, value in slots(1).items()}
@@ -31,8 +34,7 @@ class PrimaryScoresTest(unittest.TestCase):
         terminal = result["suites"]["terminal-bench-4.1"]
         self.assertEqual(terminal["cost_usd"], 1)
         self.assertAlmostEqual(terminal["refusal_rate"], 2 / 198)
-        self.assertAlmostEqual(terminal["reward_hacking_rate"], 1 / 198)
-        self.assertIsNone(result["suites"][FRONTIER]["reward_hacking_rate"])
+        self.assertNotIn("reward_hacking_rate", terminal)
         self.assertIsNone(result["index_metrics"]["agent_seconds"])
         del tb["tasks"]["0"]["1"]
         self.assertIsNone(report({"variant": "test", "suites": suites})["local_index"])
@@ -54,6 +56,25 @@ class PrimaryScoresTest(unittest.TestCase):
         for attempts in (slots(0.5), {"4": {"outcome": "graded", "score": 0}}, {"1": {"outcome": "replaced"}}):
             with self.subTest(attempts=attempts), self.assertRaises(ValueError):
                 report({"variant": "test", "suites": {"swe-atlas-qna-aa": {"tasks": {task: attempts}}}})
+
+    def test_imported_variants_survive_invalid_update_and_reload(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {
+            "METACODES_BENCH_URL": "", "METACODES_BENCH_PRIMARY_RESULTS": "",
+        }), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            state = Path(directory)
+            grades = state / "grades.json"
+            args = ["import-primary", "--state-dir", directory, "--results", str(grades)]
+            for name in ("A / max", "B / low", "A / max"):
+                grades.write_text(json.dumps({"variant": name, "suites": {}}))
+                self.assertEqual(cli.main(args), 0)
+            grades.write_text('{"variant":"A / max","suites":{"invalid":{}}}')
+            self.assertEqual(cli.main(args), 1)
+            manager = RunManager(state / "jobs", state / "bench" / "workbench.json")
+            board = Workbench(data.Library([state / "jobs"]), manager)
+            try:
+                self.assertEqual([r["variant"] for r in board.primary_board()["variants"]], ["A / max", "B / low"])
+            finally:
+                board.close()
 
     def test_atlas_pinned_criteria_majority_polarity_and_tracked_changes(self):
         criteria = atlas_criteria()
