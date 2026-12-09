@@ -4,6 +4,7 @@ pub mod calls;
 pub mod dialog;
 pub mod feedback;
 pub mod gate;
+pub mod gateway_list;
 pub mod goal;
 pub mod help;
 pub mod lines;
@@ -365,6 +366,7 @@ pub struct UiState {
     pub offers_refreshing: bool,
     pub offers_wait_shown: bool,
     pub offers_refreshed_at: Option<Instant>,
+    pub gateway_list: gateway_list::GatewayList,
     pub queued: Vec<Queued>,
     pub next_local: u64,
     pub debug_keys: bool,
@@ -465,6 +467,7 @@ impl UiState {
             offers_refreshing: false,
             offers_wait_shown: false,
             offers_refreshed_at: None,
+            gateway_list: gateway_list::GatewayList::default(),
             queued: Vec::new(),
             next_local: 1,
             debug_keys: false,
@@ -671,9 +674,28 @@ fn waits_for_offers(effect: &Effect) -> bool {
     )
 }
 
+fn changes_metask_sign_in(effect: &Effect) -> bool {
+    use crate::kernel::Slot;
+    let Effect::Kernel(calls::Ask::Slot { slot, request, .. }) = effect else {
+        return false;
+    };
+    match slot {
+        Slot::LoginComplete => true,
+        Slot::AuthLogout => serde_json::from_str::<serde_json::Value>(request)
+            .ok()
+            .and_then(|v| v["provider"].as_str().map(str::to_string))
+            .is_none_or(|provider| provider == crate::route::start::METASK),
+        _ => false,
+    }
+}
+
 fn settle_offers_first(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
     if fx.iter().any(|e| matches!(e, Effect::RefreshOffers)) {
         state.offers_refreshing = true;
+    }
+    if fx.iter().any(changes_metask_sign_in) {
+        state.gateway_list.sign_in_changed();
+        state.offers_refreshed_at = None;
     }
     if !state.offers_refreshing || state.offers_wait_shown || !fx.iter().any(waits_for_offers) {
         return fx;
@@ -830,7 +852,11 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             if let Ok(j) = &json {
                 reports::adopt_offers(state, j);
             }
+            let shown = state
+                .gateway_list
+                .shown(&readiness, state.offers_refreshing);
             if let Some(picker) = &mut state.picker {
+                picker.gateway = shown;
                 let offers = match picker.set_readiness(readiness) {
                     Err(reason) => Err(reason),
                     Ok(()) => json.map(|j| model_picker::parse_offers(&j)),
@@ -1814,14 +1840,8 @@ pub fn open_picker(state: &mut UiState, filter: &str) -> Vec<Effect> {
 fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<Effect> {
     state.offers_refreshing = false;
     state.offers_wait_shown = false;
-    state.offers_refreshed_at = None;
+    state.offers_refreshed_at = state.gateway_list.answered(&listed).then_some(state.clock);
     if let Ok(json) = &listed {
-        let outcome = serde_json::from_str::<serde_json::Value>(json)
-            .ok()
-            .and_then(|v| v["refresh"]["outcome"].as_str().map(str::to_string));
-        if outcome.as_deref() == Some("listed") {
-            state.offers_refreshed_at = Some(state.clock);
-        }
         reports::adopt_offers(state, json);
     }
     let reload = state.picker.is_some();
@@ -1883,11 +1903,19 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         model_picker::Outcome::Commit(commit) => vec![Effect::SelectOffer(commit), Effect::Redraw],
-        model_picker::Outcome::Refresh => vec![Effect::RefreshOffers, Effect::Redraw],
-        model_picker::Outcome::RetryList => vec![
-            Effect::RefreshOpenRouter(openrouter::Trigger::Retry),
-            Effect::Redraw,
-        ],
+        model_picker::Outcome::Refresh => {
+            picker.gateway_asked_again();
+            vec![Effect::RefreshOffers, Effect::Redraw]
+        }
+        model_picker::Outcome::RetryList => {
+            let mut fx = vec![Effect::RefreshOpenRouter(openrouter::Trigger::Retry)];
+            if picker.gateway.unread_reason().is_some() {
+                picker.gateway_asked_again();
+                fx.push(Effect::RefreshOffers);
+            }
+            fx.push(Effect::Redraw);
+            fx
+        }
     }
 }
 

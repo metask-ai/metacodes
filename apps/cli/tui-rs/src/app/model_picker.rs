@@ -260,6 +260,7 @@ pub struct Picker {
     ready: Option<Vec<String>>,
     pub local_config: Option<String>,
     pub list_note: Option<super::openrouter::ListNote>,
+    pub gateway: super::gateway_list::Shown,
 }
 
 impl Picker {
@@ -285,6 +286,7 @@ impl Picker {
                 if let Some(ready) = &self.ready {
                     list.retain(|o| ready.iter().any(|id| id.eq_ignore_ascii_case(&o.provider)));
                 }
+                list.retain(|o| !self.gateway.withholds(&o.provider));
                 if self.current.is_none() {
                     self.current = list
                         .iter()
@@ -292,7 +294,7 @@ impl Picker {
                         .map(|o| o.offer_id.clone());
                 }
                 self.offers = list;
-                self.status = Status::Ready;
+                self.settle_status();
             }
             Err(reason) => {
                 self.failure = Some(reason);
@@ -300,6 +302,38 @@ impl Picker {
             }
         }
         self.refocus(keep);
+    }
+
+    fn settle_status(&mut self) {
+        if !self.offers.is_empty() {
+            self.status = Status::Ready;
+            return;
+        }
+        if self.gateway.asked() {
+            self.status = Status::Loading;
+            return;
+        }
+        match self.gateway.unread_reason() {
+            Some(reason) => {
+                self.failure = Some(super::gateway_list::unlisted_text(reason));
+                self.status = Status::Failed;
+            }
+            None => self.status = Status::Ready,
+        }
+    }
+
+    pub fn gateway_asked_again(&mut self) {
+        use super::gateway_list::Fallback;
+        use super::gateway_list::Shown;
+        let Shown::Unread { fallback, .. } = &self.gateway else {
+            return;
+        };
+        if *fallback != Fallback::Nothing {
+            self.gateway = Shown::AsListed;
+            return;
+        }
+        self.gateway = Shown::Asked;
+        self.settle_status();
     }
 
     pub fn set_readiness(
