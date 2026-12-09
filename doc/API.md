@@ -772,7 +772,7 @@ terminal alone or the change failed ([TERMINAL_SETUP.md](TERMINAL_SETUP.md)).
 turning on the Kitty keyboard protocol and xterm modifyOtherKeys in any
 terminal, and from asking the terminal about them at startup
 ([TERMINAL_SETUP.md](TERMINAL_SETUP.md#turning-the-keyboard-protocol-off)).
-The interactive TUI leaves the mouse to the terminal unless
+The built-in interface (`--zig-tui`) leaves the mouse to the terminal unless
 `<state root>/config.json` says `"mouse": true` (a missing key, `false` or a
 value that is not a boolean leaves it there). With it, on macOS and Linux the
 TUI reports the mouse (`ESC[?1002h`, `ESC[?1006h`) while it reads keys, so
@@ -790,7 +790,7 @@ Text that other programs printed may not match what the drag covered. While
 the mouse is reported, the wheel no longer scrolls the terminal's scrollback
 and the terminal's own selection needs its modifier key (Shift in most
 terminals, Option in iTerm2). Linux needs a terminal that accepts OSC 52.
-Windows keeps the terminal's own selection.
+On Windows the built-in interface keeps the terminal's own selection.
 The default interface (`metacodes-tui`) draws on the alternate screen and
 reports the mouse unless `"mouse"` is `false`, `METACODES_NO_MOUSE` is set
 or it runs inside GNU screen: the wheel scrolls the conversation and a

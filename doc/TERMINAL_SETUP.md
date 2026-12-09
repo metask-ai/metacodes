@@ -206,14 +206,18 @@ changed.
 
 ## Selecting text with the mouse
 
-metacodes leaves the mouse to the terminal: the wheel scrolls the terminal's
+What follows describes the built-in interface (`--zig-tui`), up to [the
+default interface](#the-default-interface), which reports the mouse unless
+it is told not to, on Windows too.
+
+The built-in interface leaves the mouse to the terminal: the wheel scrolls the terminal's
 scrollback and the terminal's own selection works without a key held. With
 `"mouse": true` in `<state root>/config.json` (read when metacodes starts),
 dragging over text copies it through metacodes instead: on macOS and Linux
 the interactive TUI turns on mouse reporting (`ESC [?1002h`, `ESC [?1006h`)
 while it reads keys, and when the left button is released, metacodes copies
 the text under the drag through OSC 52 (and `pbcopy` in a local macOS
-session). It stays off on Windows and inside GNU screen, and when
+session). In the built-in interface it stays off on Windows and inside GNU screen, and when
 `METACODES_NO_MOUSE` is set (to any value, even `0`), whatever
 `config.json` says.
 
@@ -261,14 +265,16 @@ On Windows the console reports the mouse, not escape sequences. While the
 interface owns the console it turns the console's mouse input on
 (`ENABLE_MOUSE_INPUT`) and QuickEdit off (`ENABLE_QUICK_EDIT_MODE`), and it
 puts the input mode back as it was when it lends the console to an editor
-and when it ends, however it ends. A right-click then reaches metacodes
+and when it ends, however it ends. Windows Terminal, like every terminal
+behind ConPTY, then reports the pointer moving with no button held as well;
+metacodes ignores that. A right-click then reaches metacodes
 instead of the console, so in a local session metacodes pastes for it: a
 right-click outside a drag puts the text on the Windows clipboard into the
 prompt as one paste, line breaks included, as Ctrl+V does. Meanwhile:
 
 | Console | Select and paste while metacodes runs |
 | --- | --- |
-| Windows Terminal | hold Shift while dragging to select with the terminal; right-click, Ctrl+V or Ctrl+Shift+V pastes |
+| Windows Terminal | hold Shift while dragging to select with the terminal; a right-click goes to metacodes, which pastes, instead of doing what the terminal does with a right-click; Ctrl+V and Ctrl+Shift+V paste too |
 | The classic console window (`conhost`) | QuickEdit selection is off: select with Edit › Mark in the window menu (Alt+Space); right-click pastes |
 
 With `"mouse": false` or `METACODES_NO_MOUSE` the console keeps its input
