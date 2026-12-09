@@ -39,9 +39,10 @@ checksum `Cargo.lock` recorded for it), upstream commit
 `36d95b26a26e64b0f8c12edfe11f410a6d56a812`
 (`third_party/crossterm/.cargo_vcs_info.json`). `Cargo.toml` puts it in place
 of the registry crate with `[patch.crates-io]`, so ratatui uses it too. The
-files are byte for byte those of the `.crate` (CRLF line ends included), less
-the upstream repository files `.github/`, `.gitignore`, `.travis.yml`,
-`docs/`, `README.md`, `CHANGELOG.md` and `examples/README.md`, with one change:
+files are those of the 0.29.0 `.crate` with line endings normalized to LF
+(upstream ships most of them with CRLF), less the upstream repository files
+`.github/`, `.gitignore`, `.travis.yml`, `docs/`, `README.md`, `CHANGELOG.md`
+and `examples/README.md`, plus one three-line patch:
 
 - `src/event/sys/unix/parse.rs`, `parse_csi_special_key_code`: a sequence
   `CSI 27 ; <modifiers> ; <code> ~` (xterm modifyOtherKeys, and tmux's
