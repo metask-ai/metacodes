@@ -1387,21 +1387,6 @@ pub const RenderRegion = struct {
     /// 匹配项多于 SLASH_MENU_MAX_ROWS 时按选中项滚动窗口,选中项永远可见;每行按终端宽截断,
     /// 保证"一项一行"(行数是导航与重画的前提)。skill 项在描述后标出来源层级 `(user)`。
     /// 返回新增行数(每行末尾 \r\n,光标停下一行行首供 footer 续画)。调用前光标停下边框下一行行首。
-    fn drawAboveBoxNotice(self: *RenderRegion, w: *std.Io.Writer) u16 {
-        const notice = self.aboveBoxNotice() orelse return 0;
-        var notice_buf: ui_mod.NoticeBuf = undefined;
-        const hint = ui_mod.noticeLine(&notice_buf, self.theme, notice, self.cols);
-        w.writeAll(ansi.clear.line) catch {};
-        const hw = displayWidth(hint.text);
-        if (self.cols > hw) {
-            var g: usize = 0;
-            while (g < self.cols - hw) : (g += 1) w.writeAll(" ") catch {};
-        }
-        w.print("{s}{s}{s}", .{ hint.style, hint.text, self.theme.reset }) catch {};
-        w.writeAll("\r\n") catch {};
-        return 1;
-    }
-
     fn drawSlashMenu(self: *RenderRegion, w: *std.Io.Writer, content: []const u8) u16 {
         const catalog = self.slashCatalog();
         const total = complete.slashFilterCount(catalog, content);
@@ -1468,6 +1453,21 @@ pub const RenderRegion = struct {
             rows += 1;
         }
         return rows;
+    }
+
+    fn drawAboveBoxNotice(self: *RenderRegion, w: *std.Io.Writer) u16 {
+        const notice = self.aboveBoxNotice() orelse return 0;
+        var notice_buf: ui_mod.NoticeBuf = undefined;
+        const hint = ui_mod.noticeLine(&notice_buf, self.theme, notice, self.cols);
+        w.writeAll(ansi.clear.line) catch {};
+        const hw = displayWidth(hint.text);
+        if (self.cols > hw) {
+            var g: usize = 0;
+            while (g < self.cols - hw) : (g += 1) w.writeAll(" ") catch {};
+        }
+        w.print("{s}{s}{s}", .{ hint.style, hint.text, self.theme.reset }) catch {};
+        w.writeAll("\r\n") catch {};
+        return 1;
     }
 
     pub fn modelsMenuOpen(self: *RenderRegion, line: []const u8) bool {

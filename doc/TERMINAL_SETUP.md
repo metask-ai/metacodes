@@ -243,7 +243,7 @@ and how many characters were copied, right-aligned above the input box:
 
 | Prompt says | When |
 | --- | --- |
-| `✓ Copied 2,207 chars` (accent color) | `pbcopy` took the text (a local macOS session) |
+| `✓ Copied 2,207 chars` (accent color) | `pbcopy` took the text (a local macOS session), or `metacodes-tui` put it in the Windows clipboard (Ctrl+Y on a login link in a local Windows session, where dragging stays off) |
 | `✓ Sent 2,207 chars to the terminal's clipboard` (accent color) | OSC 52 was the only way: whether it arrived depends on the terminal |
 | `! tmux did not pass it on: set-clipboard on` (warning color) | inside tmux, whose `set-clipboard` is not `on` (metacodes asks tmux once at start) |
 

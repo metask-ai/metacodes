@@ -774,7 +774,9 @@ TUI reports the mouse (`ESC[?1002h`, `ESC[?1006h`) while it reads keys, so
 dragging with the left button copies the text under the drag when the button
 is released: the TUI sends it as OSC 52 and, in a local session on macOS,
 also to `pbcopy`. The prompt then shows, right-aligned above the input box,
-`✓ Copied <n> chars` in the accent color when `pbcopy` took it,
+`✓ Copied <n> chars` in the accent color when `pbcopy` took it (on
+Windows, where the mouse is not reported, `metacodes-tui` shows it when
+Ctrl+Y puts a login link in the Windows clipboard),
 `✓ Sent <n> chars to the terminal's clipboard` when OSC 52 was the only
 way, and, inside a tmux whose `set-clipboard` is not `on` (asked once at
 start with `tmux show-options -sv set-clipboard`), `! tmux did not pass it
