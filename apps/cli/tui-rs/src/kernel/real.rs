@@ -2268,7 +2268,8 @@ impl Kernel for RealKernel {
                     found.key.expose(),
                     listing::RETRY_PAUSE,
                     crate::route::start::now_seconds,
-                );
+                )
+                .map_err(|fault| fault.failure());
                 drop(found);
                 sink(KernelMsg::OpenRouterListed(result));
             })
