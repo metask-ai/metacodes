@@ -1,0 +1,8 @@
+{
+  "schema": "metacodes.agentcore-lock/v1",
+  "repository": "metask-ai/metacodes",
+  "version": "0.21.1",
+  "target": "aarch64-macos",
+  "abi_revision": 31,
+  "sha256": "2466bddcc362a486865adafc374f1ca74f6df39a87370801465968c81eb066dc"
+}
