@@ -1,13 +1,16 @@
 pub mod agents;
+pub mod answer_queue;
 pub mod calls;
 pub mod dialog;
 pub mod feedback;
 pub mod gate;
+pub mod gateway_list;
 pub mod goal;
 pub mod help;
 pub mod lines;
 pub mod login;
 pub mod login_flow;
+pub mod mcp;
 pub mod metask;
 pub mod model_picker;
 pub mod next_step;
@@ -25,6 +28,7 @@ pub mod teamwork;
 pub mod terminal;
 pub mod viewer;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Duration;
 use std::time::Instant;
@@ -35,6 +39,7 @@ use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
 
 use crate::commands;
+use crate::commands::DuringReply;
 use crate::composer::Composer;
 use crate::composer::ComposerAction;
 use crate::composer::Flushed;
@@ -223,6 +228,44 @@ pub struct Queued {
     pub input_id: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeTone {
+    Dim,
+    Accent,
+    Warn,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub text: Cow<'static, str>,
+    pub tone: NoticeTone,
+}
+
+impl Notice {
+    fn dim(text: &'static str, width: usize) -> Self {
+        Self {
+            text: Cow::Borrowed(crate::text::truncate_to_width(text, width).trim_end()),
+            tone: NoticeTone::Dim,
+        }
+    }
+}
+
+pub fn fit_notice(forms: Vec<String>, width: usize) -> String {
+    use unicode_width::UnicodeWidthStr;
+    let last = forms.len().saturating_sub(1);
+    for (i, form) in forms.into_iter().enumerate() {
+        if form.width() <= width {
+            return form;
+        }
+        if i == last {
+            return crate::text::truncate_to_width(&form, width)
+                .trim_end()
+                .to_string();
+        }
+    }
+    String::new()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Phase {
     Input,
@@ -250,7 +293,10 @@ pub enum Event {
     ShellDone(Result<String, String>),
     TerminalSetupDone(Result<String, String>),
     Feedback(feedback::Done),
-    PermissionModeSet(Result<String, String>),
+    PermissionModeSet {
+        mode: String,
+        result: Result<(), String>,
+    },
     AllowRulePersisted(Result<String, String>),
     ThemeSaved(Result<(), String>),
     AgentOutput {
@@ -335,6 +381,7 @@ pub enum Effect {
     },
     CopySelection(terminal::Selection),
     CopyText(String),
+    PasteClipboard,
 }
 
 pub struct UiState {
@@ -363,6 +410,7 @@ pub struct UiState {
     pub offers_refreshing: bool,
     pub offers_wait_shown: bool,
     pub offers_refreshed_at: Option<Instant>,
+    pub gateway_list: gateway_list::GatewayList,
     pub queued: Vec<Queued>,
     pub next_local: u64,
     pub debug_keys: bool,
@@ -418,6 +466,8 @@ pub struct UiState {
     pub effort_levels: Option<Vec<String>>,
     pub current_offer: Option<model_picker::Offer>,
     pub queued_commit: Option<model_picker::Commit>,
+    pub pending_effort: Option<String>,
+    pub pending_skill_changes: Vec<(String, skills::SkillState)>,
     pub credential_label: Option<String>,
     pub metask_sign_in: bool,
     pub metask_refused: bool,
@@ -430,8 +480,11 @@ pub struct UiState {
     pub additional_dirs: Vec<String>,
     pub theme: crate::view::theme::Theme,
     pub mouse: bool,
+    pub right_click_pastes: bool,
     pub selection: Option<terminal::Selection>,
     pub copied: Option<crate::term::clipboard::CopyNotice>,
+    pub pending_mode: Option<String>,
+    pub mcp: mcp::Watch,
 }
 
 impl UiState {
@@ -462,6 +515,7 @@ impl UiState {
             offers_refreshing: false,
             offers_wait_shown: false,
             offers_refreshed_at: None,
+            gateway_list: gateway_list::GatewayList::default(),
             queued: Vec::new(),
             next_local: 1,
             debug_keys: false,
@@ -517,6 +571,8 @@ impl UiState {
             effort_levels: None,
             current_offer: None,
             queued_commit: None,
+            pending_effort: None,
+            pending_skill_changes: Vec::new(),
             credential_label: None,
             metask_sign_in: false,
             metask_refused: false,
@@ -529,8 +585,11 @@ impl UiState {
             additional_dirs: Vec::new(),
             theme: crate::view::theme::Theme::default(),
             mouse: false,
+            right_click_pastes: false,
             selection: None,
             copied: None,
+            pending_mode: None,
+            mcp: mcp::Watch::default(),
         };
         state.push_banner();
         state
@@ -571,13 +630,21 @@ impl UiState {
         }
     }
 
-    pub fn above_box_notice(&self) -> Option<&'static str> {
+    pub fn above_box_notice(&self) -> Option<Notice> {
+        let width = usize::from(self.width);
         if self.press_active(PressKind::ClearInput) {
-            Some("Esc again to clear")
+            Some(Notice::dim("Esc again to clear", width))
         } else if let Some(notice) = self.copied.filter(|_| !self.is_generating()) {
-            Some(notice.text())
+            Some(Notice {
+                text: Cow::Owned(fit_notice(notice.forms(), width)),
+                tone: if notice.warns() {
+                    NoticeTone::Warn
+                } else {
+                    NoticeTone::Accent
+                },
+            })
         } else if self.paste_hint && !self.is_generating() {
-            Some("Ctrl+Y to paste deleted text")
+            Some(Notice::dim("Ctrl+Y to paste deleted text", width))
         } else {
             None
         }
@@ -608,6 +675,7 @@ impl UiState {
             self.verb_seed = self.verb_seed.wrapping_add(1);
             verb
         };
+        self.mcp.acknowledge();
         self.phase = Phase::Generating(Generating {
             started: self.clock,
             verb,
@@ -667,9 +735,28 @@ fn waits_for_offers(effect: &Effect) -> bool {
     )
 }
 
+fn changes_metask_sign_in(effect: &Effect) -> bool {
+    use crate::kernel::Slot;
+    let Effect::Kernel(calls::Ask::Slot { slot, request, .. }) = effect else {
+        return false;
+    };
+    match slot {
+        Slot::LoginComplete => true,
+        Slot::AuthLogout => serde_json::from_str::<serde_json::Value>(request)
+            .ok()
+            .and_then(|v| v["provider"].as_str().map(str::to_string))
+            .is_none_or(|provider| provider == crate::route::start::METASK),
+        _ => false,
+    }
+}
+
 fn settle_offers_first(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
     if fx.iter().any(|e| matches!(e, Effect::RefreshOffers)) {
         state.offers_refreshing = true;
+    }
+    if fx.iter().any(changes_metask_sign_in) {
+        state.gateway_list.sign_in_changed();
+        state.offers_refreshed_at = None;
     }
     if !state.offers_refreshing || state.offers_wait_shown || !fx.iter().any(waits_for_offers) {
         return fx;
@@ -761,6 +848,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             fx.extend(login_flow::tick(state));
             fx.extend(metask::tick(state));
             fx.extend(teamwork::tick(state));
+            if takes_queued(state) {
+                fx.extend(submit_next_queued(state));
+            }
             let idle = !state.is_generating()
                 && state.dialog.is_none()
                 && state.info.unbound.is_none()
@@ -776,6 +866,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 state.cron_checked = Some(now);
                 fx.push(Effect::TakeDue);
             }
+            fx.extend(mcp::tick(state, now));
             match state.composer.flush_paste_burst_if_due(now) {
                 Flushed::Idle => {}
                 Flushed::Changed => fx.push(Effect::Redraw),
@@ -826,7 +917,11 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             if let Ok(j) = &json {
                 reports::adopt_offers(state, j);
             }
+            let shown = state
+                .gateway_list
+                .shown(&readiness, state.offers_refreshing);
             if let Some(picker) = &mut state.picker {
+                picker.gateway = shown;
                 let offers = match picker.set_readiness(readiness) {
                     Err(reason) => Err(reason),
                     Ok(()) => json.map(|j| model_picker::parse_offers(&j)),
@@ -915,9 +1010,23 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             Vec::new()
         }
-        Event::PermissionModeSet(result) => {
-            if let Ok(mode) = result {
-                state.info.permission_mode = mode;
+        Event::PermissionModeSet { mode, result } => {
+            match result {
+                Ok(()) => {
+                    state.info.permission_mode = mode;
+                    state.pending_mode = None;
+                }
+                Err(err) if err.starts_with(BUSY) => {
+                    state.pending_mode = (mode != state.info.permission_mode).then_some(mode);
+                }
+                Err(err) => {
+                    state.pending_mode = None;
+                    state.transcript.push(
+                        CellKind::ResultWarn,
+                        &format!("Permission mode not changed: {err}"),
+                    );
+                    state.transcript.scroll_to_bottom();
+                }
             }
             vec![Effect::Redraw]
         }
@@ -1465,27 +1574,126 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     if let Some(commit) = state.queued_commit.take() {
         fx.push(Effect::SelectOffer(commit));
     }
+    if let Some(effort) = state.pending_effort.take() {
+        fx.push(reports::effort_request(&effort));
+    }
+    let skill_changes = std::mem::take(&mut state.pending_skill_changes);
+    if !skill_changes.is_empty() {
+        fx.push(reports::save_skill_changes(state, &skill_changes));
+    }
     if state.rules_dirty {
         fx.push(Effect::UpdatePermissionRules {
             places: state.permission_places.clone(),
             session: state.session_rules.clone(),
         });
     }
+    if let Some(mode) = state.pending_mode.take() {
+        fx.push(Effect::SetPermissionMode(mode));
+    }
     let aborted = end.outcome == RunOutcome::Aborted;
+    if aborted {
+        cancel_held_commands(state);
+    }
     if state.queued.is_empty() {
         fx.extend(goal::after_run(state, aborted));
     } else {
         state.loop_remaining = None;
     }
-    if !state.queued.is_empty() {
-        let next = std::mem::take(&mut state.queued)
-            .into_iter()
-            .map(|q| q.text)
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        fx.extend(submit(state, next));
-    }
+    fx.extend(submit_next_queued(state));
     fx
+}
+
+pub const HELD_COMMAND_NOTE: &str =
+    "will run when this reply finishes · Esc interrupts the reply and cancels it";
+
+const HELD_COMMAND_SHOWN: usize = 60;
+
+fn command_label(text: &str) -> String {
+    let line = commands::trim_line(text).lines().next().unwrap_or("");
+    if line.chars().count() <= HELD_COMMAND_SHOWN {
+        return line.to_string();
+    }
+    let head: String = line.chars().take(HELD_COMMAND_SHOWN).collect();
+    format!("{head}…")
+}
+
+pub fn during_reply(state: &UiState, line: &str) -> Option<DuringReply> {
+    commands::during_reply(line, |name| skills::invocable(state, name))
+}
+
+fn hold_command(state: &mut UiState, text: String) -> Vec<Effect> {
+    let local = state.next_local;
+    state.next_local += 1;
+    let note = format!("{} {HELD_COMMAND_NOTE}", command_label(&text));
+    state.queued.push(Queued {
+        local,
+        text,
+        sent: false,
+        input_id: None,
+    });
+    state.transcript.push(CellKind::Notice, &note);
+    state.transcript.scroll_to_bottom();
+    vec![Effect::Redraw]
+}
+
+fn cancel_held_commands(state: &mut UiState) {
+    let queued = std::mem::take(&mut state.queued);
+    let (held, kept): (Vec<Queued>, Vec<Queued>) = queued
+        .into_iter()
+        .partition(|q| during_reply(state, &q.text).is_some());
+    state.queued = kept;
+    for q in held {
+        state.push_history(&q.text);
+        state.transcript.push(
+            CellKind::Notice,
+            &format!("{} was cancelled", command_label(&q.text)),
+        );
+    }
+}
+
+fn runs_alone(text: &str) -> bool {
+    let trimmed = commands::trim_line(text);
+    trimmed == "exit"
+        || trimmed == "?"
+        || shell_command(text).is_some()
+        || commands::is_command_line(text)
+}
+
+fn takes_queued(state: &UiState) -> bool {
+    !state.queued.is_empty()
+        && !state.is_generating()
+        && state.dialog.is_none()
+        && state.picker.is_none()
+        && state.help_dialog.is_none()
+        && state.skills_dialog.is_none()
+        && state.login_dialog.is_none()
+        && state.metask_dialog.is_none()
+        && state.metask_kept.is_none()
+        && state.viewer.is_none()
+        && state.teamwork.is_none()
+        && !feedback::active(state)
+}
+
+fn submit_next_queued(state: &mut UiState) -> Vec<Effect> {
+    let Some(first) = state.queued.first() else {
+        return Vec::new();
+    };
+    let count = if runs_alone(&first.text) {
+        1
+    } else {
+        state
+            .queued
+            .iter()
+            .take_while(|q| !runs_alone(&q.text))
+            .count()
+    };
+    let next = state
+        .queued
+        .drain(..count)
+        .map(|q| q.text)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    submit(state, next)
 }
 
 pub const MAX_REPLAYED_MESSAGES: usize = 200;
@@ -1640,6 +1848,19 @@ pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
 
 fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
     if state.is_generating() {
+        let class = during_reply(state, &text);
+        if class.is_some() {
+            state.close_segment();
+        }
+        match class {
+            Some(DuringReply::Now | DuringReply::NextTurn) => {
+                state.push_history(&text);
+                state.paste_hint = false;
+                return commands::dispatch(state, &text).unwrap_or_else(|| vec![Effect::Redraw]);
+            }
+            Some(DuringReply::AfterReply) => return hold_command(state, text),
+            None => {}
+        }
         let local = state.next_local;
         state.next_local += 1;
         let send = steerable(&text) && state.queued.iter().all(|q| q.sent);
@@ -1691,6 +1912,8 @@ fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
 }
 
 pub const CRON_POLL: Duration = Duration::from_secs(1);
+
+pub const BUSY: &str = "Busy";
 
 pub const MCP_WAIT_VERB: &str = "Connecting to MCP servers";
 
@@ -1810,14 +2033,8 @@ pub fn open_picker(state: &mut UiState, filter: &str) -> Vec<Effect> {
 fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<Effect> {
     state.offers_refreshing = false;
     state.offers_wait_shown = false;
-    state.offers_refreshed_at = None;
+    state.offers_refreshed_at = state.gateway_list.answered(&listed).then_some(state.clock);
     if let Ok(json) = &listed {
-        let outcome = serde_json::from_str::<serde_json::Value>(json)
-            .ok()
-            .and_then(|v| v["refresh"]["outcome"].as_str().map(str::to_string));
-        if outcome.as_deref() == Some("listed") {
-            state.offers_refreshed_at = Some(state.clock);
-        }
         reports::adopt_offers(state, json);
     }
     let reload = state.picker.is_some();
@@ -1870,6 +2087,7 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
                     .map(|o| o.display_name.clone())
                     .unwrap_or_else(|| state.info.model.clone());
                 if !name.trim().is_empty() && state.info.unbound.is_none() {
+                    state.close_segment();
                     state
                         .transcript
                         .push(CellKind::Notice, &format!("Kept model as {name}"));
@@ -1879,11 +2097,19 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         model_picker::Outcome::Commit(commit) => vec![Effect::SelectOffer(commit), Effect::Redraw],
-        model_picker::Outcome::Refresh => vec![Effect::RefreshOffers, Effect::Redraw],
-        model_picker::Outcome::RetryList => vec![
-            Effect::RefreshOpenRouter(openrouter::Trigger::Retry),
-            Effect::Redraw,
-        ],
+        model_picker::Outcome::Refresh => {
+            picker.gateway_asked_again();
+            vec![Effect::RefreshOffers, Effect::Redraw]
+        }
+        model_picker::Outcome::RetryList => {
+            let mut fx = vec![Effect::RefreshOpenRouter(openrouter::Trigger::Retry)];
+            if picker.gateway.unread_reason().is_some() {
+                picker.gateway_asked_again();
+                fx.push(Effect::RefreshOffers);
+            }
+            fx.push(Effect::Redraw);
+            fx
+        }
     }
 }
 
@@ -1917,15 +2143,32 @@ fn model_selected(
         }
         Err(why) if why.starts_with("Busy") && state.is_generating() => {
             state.picker = None;
+            state.close_segment();
+            state.transcript.push(
+                CellKind::Notice,
+                &format!("→ {} once this reply finishes", commit.display_name),
+            );
+            state.transcript.scroll_to_bottom();
             state.queued_commit = Some(commit);
         }
-        Err(why) => {
-            if let Some(picker) = &mut state.picker {
+        Err(why) => match &mut state.picker {
+            Some(picker) => {
                 picker.notice = Some(format!(
                     "switch failed ({why}); the previous route is still active"
                 ));
             }
-        }
+            None => {
+                state.close_segment();
+                state.transcript.push(
+                    CellKind::ResultDanger,
+                    &format!(
+                        "switch to {} failed ({why}); the previous route is still active",
+                        commit.display_name
+                    ),
+                );
+                state.transcript.scroll_to_bottom();
+            }
+        },
     }
     vec![Effect::Redraw]
 }
@@ -2058,7 +2301,11 @@ fn agent_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
                 };
                 return Some(vec![Effect::Redraw]);
             }
-            if state.is_generating() && key.code == KeyCode::Down {
+            if state.is_generating()
+                && key.code == KeyCode::Down
+                && state.slash_menu().is_empty()
+                && state.at_menu().is_empty()
+            {
                 state.switcher = agents::AgentSwitcher {
                     view: AgentView::List,
                     ..Default::default()
@@ -2250,6 +2497,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
             help::Step::Redraw => vec![Effect::Redraw],
             help::Step::Done => {
                 state.help_dialog = None;
+                state.close_segment();
                 state
                     .transcript
                     .push(CellKind::ResultDim, crate::view::help::DISMISSED);
@@ -2310,8 +2558,13 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         }
         KeyCode::Char('l') if ctrl => return vec![Effect::ClearAndRedraw],
         KeyCode::BackTab => {
-            let next = next_permission_mode(&state.info.permission_mode);
-            return vec![Effect::SetPermissionMode(next.to_string())];
+            let from = state
+                .pending_mode
+                .as_deref()
+                .unwrap_or(&state.info.permission_mode);
+            return vec![Effect::SetPermissionMode(
+                next_permission_mode(from).to_string(),
+            )];
         }
         KeyCode::Char('r') if ctrl => {
             if !state.is_generating() {
@@ -2435,9 +2688,7 @@ fn submit_composed(state: &mut UiState, text: String) -> Vec<Effect> {
 
 impl UiState {
     pub fn menus_visible(&self) -> bool {
-        !self.is_generating()
-            && self.dialog.is_none()
-            && self.menu_dismissed.as_deref() != Some(self.composer.text())
+        self.dialog.is_none() && self.menu_dismissed.as_deref() != Some(self.composer.text())
     }
 
     pub fn slash_menu(&self) -> Vec<complete::SlashCmd> {
@@ -2526,15 +2777,13 @@ fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
     if state.dialog.is_some() || !plain_key(&key) || state.composer.burst_pending() {
         return None;
     }
-    if state.is_generating() {
-        return (key.code == KeyCode::Tab).then(Vec::new);
-    }
+    let replying = state.is_generating();
     let slash = state.slash_menu();
     if !slash.is_empty() {
         let n = slash.len();
         let sel = state.menu_sel.min(n - 1);
         match key.code {
-            KeyCode::Esc => {
+            KeyCode::Esc if !replying => {
                 state.menu_dismissed = Some(state.composer.text().to_string());
                 return Some(vec![Effect::Redraw]);
             }
@@ -2564,7 +2813,7 @@ fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
         let n = at.len();
         let sel = state.menu_sel.min(n - 1);
         match key.code {
-            KeyCode::Esc => {
+            KeyCode::Esc if !replying => {
                 state.menu_dismissed = Some(state.composer.text().to_string());
                 return Some(vec![Effect::Redraw]);
             }
@@ -2664,10 +2913,11 @@ fn tab_complete(state: &mut UiState) {
 }
 
 fn history_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
-    let text = state.composer.text();
-    let cursor = state.composer.cursor();
+    let (row, rows) = state
+        .composer
+        .cursor_row(crate::view::input_width(state.width));
     match key.code {
-        KeyCode::Up if !text[..cursor].contains('\n') && !state.history.is_empty() => {
+        KeyCode::Up if row == 0 && !state.history.is_empty() => {
             let pos = match state.history_pos {
                 None => {
                     state.history_stash = state.draft_text();
@@ -2681,7 +2931,7 @@ fn history_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
             state.set_draft(&entry);
             Some(vec![Effect::Redraw])
         }
-        KeyCode::Down if !text[cursor..].contains('\n') && state.history_pos.is_some() => {
+        KeyCode::Down if row + 1 >= rows && state.history_pos.is_some() => {
             let pos = state.history_pos.unwrap_or(0) + 1;
             if pos >= state.history.len() {
                 state.history_pos = None;

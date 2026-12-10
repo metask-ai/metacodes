@@ -65,6 +65,7 @@ const credential = @import("metacodes-internal").provider.credential;
 const profile_mod = @import("metacodes-internal").provider.profile;
 const registry_mod = @import("metacodes-internal").provider.registry;
 const config_doc = @import("metacodes-internal").provider.config_doc;
+pub const bundled_models_toml = @import("metacodes-internal").api.model_context.BUNDLED;
 
 pub const file_name = ".env";
 pub const example_file_name = ".env.example";

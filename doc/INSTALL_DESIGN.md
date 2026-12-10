@@ -110,7 +110,9 @@ run from an extracted release unit or one staged from source (`release:verify`):
    retried without `--force`. A reinstall or upgrade keeps the existing root
    by default. The same holds for the update source: `--release-base` (a releases mirror) or
    `--checkout` (the checkout that built a development unit) records one, and
-   without either the record keeps what it had;
+   without either the record keeps what it had, except that a stable unit
+   over a checkout source updates from the default release base
+   ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §3);
 3. copies every file the unit's `manifest.json` lists and re-hashes it at the
    destination (a damaged unit fails on the first mismatch); when it replaces
    another version, removes the files the old manifest listed and the new one
@@ -133,6 +135,28 @@ run from an extracted release unit or one staged from source (`release:verify`):
    (POSIX) and requires every runtime asset adjacent and the state root to come
    from the install record.
 
+Before it writes anything the installer stops this install's TinyKG service
+(`update.stopServices`, as `metacodes update` does): on Windows `tinykgd.exe`
+keeps running after the last window closes (#1241) and would hold its file.
+A file the installer still cannot replace ends the install with
+`ReplaceRefused` and a plain hint instead of a bare `AccessDenied`: on
+Windows that is a metacodes session still running from the install, or a
+service that would not stop, and the hint asks to close every metacodes
+window and run the installer again.
+
+What it prints depends on who installs. A release install (no `--checkout`
+in its record) is for everyday users: it prints `metacodes <version> is
+installed.` and `run: <command>`, and nothing else on success; a failed
+self-check writes the doctor's report to `metacodes-install-<pid>.log` in the
+temporary directory and names that file. An install from a checkout is for
+developers and keeps every detail: files verified, state root, `.env`
+template, update source, launcher, SDK and `doctor: ok`, and a failing
+doctor's whole report in the terminal. `--verbose` prints the details for a
+release install too, and the doctor's whole report either way. The line that
+says whether an upgrade moved the earlier settings, sign-in and sessions into
+the shared state root, or kept them where they were (below), is printed in
+every mode, and only when there was something to move.
+
 `scripts/install.sh` (macOS/Linux; default prefix `~/.local/opt/metacodes`,
 launcher in `~/.local/bin`) and `scripts/install.ps1` (Windows; default prefix
 `%LOCALAPPDATA%\Programs\metacodes`, `<prefix>\bin` added to the user PATH
@@ -145,20 +169,51 @@ The installer gives an explicit `--state-dir` first priority, followed by
 a recorded absolute root or a custom relative root. With `--shared-state`,
 a fresh install or an upgrade from the relative root `state` uses the
 home directory's `.metacodes` instead. Other fresh installs use
-`<prefix>/state`. The switch copies and merges nothing: `config.json`,
-`auth.json`, `oauth/`, `.env`, `projects/` (sessions), `kg/` (the TinyKG
-memory store) and `models.toml` stay in `<prefix>/state`, so the user may
-look signed out and `--resume` cannot find the old sessions, and an
-existing `~/.metacodes` (MetaWork's, or an older development build's) is
-used as it is. The installer prints the new and the previous root when it
-switches, and the original state stays available with a leading
-`--state-dir` on CLI invocations. Rerun the installer script to switch an
+`<prefix>/state`. On an upgrade from `state` the installer
+(`install.zig` `migrateLegacyState`) moves `<prefix>/state` into
+`~/.metacodes` with renames: an entry the shared root lacks is moved, a
+directory both have is merged the same way, and nothing already in the
+shared root is replaced. Only `.env.example`, `agentcore/` (where MetaWork's
+AgentCore host writes tool-output artifacts), `cache/` and `logs/` may
+already be there, and a `models.toml` byte for byte the bundled default
+(`model_context.BUNDLED`), which any metacodes run without an install record
+writes; the legacy root's own `models.toml` replaces that one. A shared root
+holding anything else, such as an older development build's sign-in or an
+edited `models.toml`, is left alone and the install keeps `state`.
+A failed rename undoes the renames before it, a replaced default
+`models.toml` included, and keeps `state` too, and so does an entry that
+could not be moved: when the merge leaves anything but disposable entries in
+`<prefix>/state` (a `models.toml` that is a link, or another spelling of a
+name the shared root already has), every rename is undone. Names compare
+without regard to case on macOS and Windows, and a link is never read
+through. The installer looks for processes running from the prefix
+(`update.classify`) before it moves anything: a session keeps `state` for
+this run with one line asking to close it and run the installer again, while
+this install's TinyKG service alone is stopped (`update.stopServices`); the
+processes are then scanned again, since a session may have started while the
+service stopped, and only with none the move goes ahead. The move keeps a
+journal, `.metacodes-migration` in the shared root: its first line names the
+legacy root, and each top-level entry is appended with its newline in one
+write, and synced, before it is renamed. Only lines that end in a newline
+count: a last line cut short by a crash lists nothing, and a resumed run
+drops it before appending. A run that finds a journal naming the same legacy root finishes the
+move, but only when every entry the shared root holds besides the
+disposable ones is listed in it; anything unlisted makes the shared root
+taken, as without a journal. The journal is removed when the move or its
+undo has finished, and by a run that finds nothing left to move; when an
+undo itself fails it stays and one line says that each folder holds part of
+the state. `install`, `update` and
+`uninstall` (and their `--help`) start no kernel Runtime, so they never load
+or write `models.toml` in a state root of their own: the installer writes
+only `.env.example` into the state root it chose. The
+legacy directory is removed once only those disposable entries remain in it.
+The installer prints one line saying which of these happened. Rerun the
+installer script to switch an
 existing standard install to this default. `metacodes update` passes no
 `--shared-state` ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §4.2), so it keeps
 the recorded root: the two upgrade paths disagree for an install whose
 record still names `state`, and only a rerun of the script moves it.
-Whether they should agree, and whether the switch should migrate the old
-state, is open
+Whether they should agree is open
 ([#1238](https://github.com/metask-ai/metacodes/issues/1238)); units up to
 0.16 have no `--shared-state`, which arrived in 0.17.0 (fe5a8358). CI runs both scripts on the verified release unit, and
 release.yml on the archives it publishes. For an isolated install with no
@@ -181,7 +236,18 @@ existing authenticated home state directory.
   executable would read `install` as a prompt;
 - **a checkout** (`--dev`, or `--source <dir>` when piped): kernels,
   `kernel_pins.py`, `release:verify` and `agentcore:archive`, ReleaseSafe as
-  release.yml builds them, into `<checkout>/zig-out/dev-unit`. The install is
+  release.yml builds them, into `<checkout>/zig-out/dev-unit`. The build
+  prints one line a step and writes its output to
+  `<checkout>/zig-out/dev-unit.log`; a failed step prints the last 40 lines
+  of that log and its path, and `install.sh` exits with the step's exit code.
+  `--verbose` sends the whole build output to the terminal instead, and
+  passes `--verbose` on to a unit whose `install --help` names it
+  (`install.ps1 -Verbose` does the same on Windows). For a published
+  release, `install.sh` prints only `downloading metacodes <version>...`;
+  the target and release base, a missing SDK, the note about a separate
+  state root and other launchers on PATH need `--verbose`. `install.ps1`
+  prints only that a new terminal is needed when it added the install to the
+  user PATH. The install is
   named after the checkout: the main checkout is `metacodes-dev`, a linked
   git worktree `metacodes-dev-<worktree directory>`, so testing a worktree
   never replaces the main checkout's install. Its default prefix follows the

@@ -246,7 +246,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
 | 32 | `session` | non-null 72-byte default table; 80-byte negotiated extension |
-| 40 | `session_control` | non-null 144-byte default table; 168-byte negotiated extension |
+| 40 | `session_control` | non-null 144-byte default table; 176-byte negotiated extension |
 | 48 | `skill` | non-null 40-byte table |
 | 56 | `mcp` | non-null 112-byte table |
 | 64 | `goal` | non-null 40-byte table |
@@ -451,8 +451,8 @@ on Windows) and `needed`, the libraries the loader must find, read from the
 built image. Bundle assembly refuses a shared library that exports anything
 else or needs anything a clean installation of its OS lacks, with one
 exception: an MSVC-ABI DLL needs the Visual C++ runtime (`VCRUNTIME140.dll`),
-which its Host provides (Python ships it); the `x86_64-windows-gnu` release
-bundle needs only Windows system DLLs. The native gate runs the C consumer a
+which its Host provides (Python ships it). Windows x64 SDK releases after
+0.21.1 use the MSVC ABI. The native gate runs the C consumer a
 second time against the shared library through `dlopen`/`LoadLibraryEx`, with
 no AgentCore link input, from discovery through a complete Run.
 `agentcore:consumer` additionally runs the resulting programs, while
@@ -2766,6 +2766,28 @@ on their spelling or use them to broaden Tool authority. The current uncertain
 delivery code is `indeterminate`. Stabilizing this vocabulary requires a later
 explicit contract decision rather than treating leaked enum names as wire API.
 
+The diagnostic is the `detail` of the tool error the model reads; the error
+around it says whether calling again within the Run can help. A failure the
+Run cannot recover from is a `system_error` with `recoverable: false`:
+
+| Diagnostic `code` | What happened | `recoverable` |
+|---|---|---|
+| `instance_unavailable` | The instance was retired (a connector answered `MCP_EXCHANGE_FATAL`, or the instance was replaced or removed). Nothing is sent until the Host publishes a replacement through a catalog refresh or Apply | `false` |
+| `indeterminate` | The request left and no answer came (`MCP_EXCHANGE_INDETERMINATE`, or the `MCP_EXCHANGE_FATAL` that retires the instance). The server may have executed the call | `false` |
+| `auth_error` | The server or the connector refused the credentials (`MCP_EXCHANGE_AUTH_ERROR`, HTTP 401 or 403) | `false` |
+| `child_exit` | The server process exited (`MCP_EXCHANGE_CHILD_EXIT`) | `false` |
+| `timeout`, `network_error`, `server_error`, `resource_limit`, `cancelled`, or a protocol diagnostic such as `invalid_field` | The next call may succeed | `true` |
+
+A result the server itself marks `isError` is the tool's answer, not a failure
+of the call: the model reads its content unchanged.
+
+Each `recoverable: false` result counts toward the environment-fault stop. It
+is reported as an `environment_fault` event (with
+`CALLBACK_FLAG_EXTENDED_EVENTS`), and the third one in a Run ends it with
+`tool_loop` after the results are in the Conversation, so an unattended Run
+does not keep calling a server it has lost. Before #1319 every MCP failure
+reached the model as `recoverable: true` and none of them counted.
+
 ### Permission rules
 
 A Host states standing policy as three lists of rule strings,
@@ -3727,7 +3749,7 @@ item stays opaque). Messages before `compact_boundary` were summarized into
 
 The explicit extension discovery profile exposes optional
 `session_control->initialize(runtime, config, callbacks, out_session,
-out_restore_report_json, out_error)` at offset 144 of the 168-byte Session
+out_restore_report_json, out_error)` at offset 144 of the 176-byte Session
 Control table. Discovery argument 1 still exposes exactly 144 bytes; an old
 library can omit the new slot. Probe its size before reading it. The original
 64-byte `SessionRestoreConfigV1` and default restore's lack of transcript writes
@@ -3746,6 +3768,25 @@ oversized exports are refused before any sink write. The ordinary Run budget
 continues to measure the canonical model projection; exporting an archive does
 not change that accounting representation. New libraries read both schemas;
 older libraries refuse schema 2 as unsupported. Hosts still store opaque bytes.
+
+Hosts saving after each Run can probe the optional `export_increment` slot at
+offset 168. Pass the usual full-state export config with a sink for metadata,
+a second sink for encoded messages, and the last **durably published** result
+digest (or null for a baseline). On success, retain the first `reused_bytes`
+of the previous message stream and append the message sink output. A zero
+offset starts a new message stream. Replace the metadata on every save,
+including saves with no new messages. Publish the metadata, committed message
+length and returned digest together. A failed call or failed publication can
+be retried with the last published digest. A changed history prefix, compaction
+boundary, limit profile or unrecognized digest causes a new baseline.
+
+Supply metadata, the committed message stream and the 32-byte result digest
+in that order to the existing restore source. Schema 3 verifies
+`SHA256(metadata || SHA256(messages))`. Its full logical length is
+`result.total_bytes`, including the digest and reused bytes. Both sinks are
+borrowed synchronously. The same full-state limits, busy barrier and restore
+authority checks apply. Hosts requiring a file readable by earlier libraries
+can use `export_state`.
 
 `SessionInitializeConfigV1` is a separate, strict 48-byte descriptor:
 

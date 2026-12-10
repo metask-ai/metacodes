@@ -266,7 +266,24 @@ def tau3_suite(domain: str, name: str, description: str) -> Suite:
                  group="tau3-bench")
 
 
+TERMINAL_41_ENGINEERING = (
+    "batched-eval-parity", "biped-contact-dynamics", "cad-model", "coq-block-bound",
+    "cumulative-layout-shift", "distributed-dedup", "embedding-drift-monitor",
+    "fp8-rmsnorm-gemm", "freecad-impeller", "freecad-platform-drawing",
+    "heat-pump-warranty", "ks-solver-cpp", "lake-temp-glm", "layout-config-recreation",
+    "layout-config-recreation2", "math-eval-grader", "mp-checkpoint-consolidation",
+    "mvcc-lsm-compaction", "nextjs-performance", "react-lead-form", "satb-audio-transcription",
+    "sound-change-cascade", "takens-embedding-lean", "vba-userform-port", "vf2-speedup-networkx",
+)
+
 SUITES: Tuple[Suite, ...] = (
+    Suite("terminal-bench-4.1", "long-horizon-coding", "Terminal-Bench 4.1",
+          "官方 66 题；此选题集提供其中的 25 道工程、数值和数据处理题，使用 4.1 验证器。",
+          HARBOR_REGISTRY, dataset="terminal-bench/terminal-bench@4.1.0", filter_prefix="terminal-bench/",
+          tasks=TERMINAL_41_ENGINEERING, default_tasks=("coq-block-bound",), max_tasks=len(TERMINAL_41_ENGINEERING)),
+    Suite("swe-atlas-qna-aa", "long-horizon-coding", "SWE-Atlas-QnA-AA",
+          "官方 124 道仓库问答；准备数据后可选择工程问答子集，使用 AA 的逐条五票评委配置。",
+          HARBOR_LOCAL, adapter="swe_atlas_aa", max_tasks=124),
     Suite("frontier-harness-eval-1.1", "long-horizon-coding", "FrontierHarness Eval v1.1",
           "FrontierHarness 榜单的 62 道固定版本命令行任务（45 道 TB2.1 衍生 + 17 道新题，覆盖工程、科学、数据、系统、ML、安全），"
           "每题独立容器运行，测试脚本判分；用于比较不同 harness",
@@ -580,7 +597,8 @@ def judge(suite: Suite, cfg, *, root=None, imported_model=None) -> Optional[Dict
         raise ValueError(f"workbench.json 的 judges.{suite.id} 只接受 model")
     if auth_mode(cfg) != "metask" and not entry:
         return None
-    model = entry.get("model", imported_model or declared["default_model"])
+    preferred = declared.get("published_model") or imported_model or declared["default_model"]
+    model = entry.get("model", preferred)
     provider = None
     store = None
     if isinstance(model, str):
@@ -601,6 +619,8 @@ def judge(suite: Suite, cfg, *, root=None, imported_model=None) -> Optional[Dict
             not all(isinstance(v, str) and JUDGE_ENV_NAME.fullmatch(v) for v in env.values()):
         raise ValueError(suite.id + " 适配器的 JUDGE.env 无效")
     result = {"model": model, "env": env}
+    if declared.get("published_model"):
+        result["published_model"] = declared["published_model"]
     if provider:
         route = store.run_route(provider + "/" + model)
         native = next(iter(route["config"]["custom_providers"].values()))
@@ -617,8 +637,11 @@ def judge(suite: Suite, cfg, *, root=None, imported_model=None) -> Optional[Dict
 
 def routed_judge_label(judge):
     provider = judge.get("provider")
-    return {"model": provider + "/" + judge["model"] if provider else judge["model"],
-            "via": "provider" if provider else "metask"}
+    label = {"model": provider + "/" + judge["model"] if provider else judge["model"],
+             "via": "provider" if provider else "metask"}
+    if judge.get("published_model"):
+        label["custom_judge"] = judge["model"].removeprefix("openai/") != judge["published_model"]
+    return label
 
 
 def judge_label(suite: Suite, cfg, env=None, *, root=None, imported_model=None) -> Optional[Dict]:
@@ -642,6 +665,8 @@ def task_filters(suite: Suite, tasks: List[str]) -> List[str]:
 def infer(dataset) -> Optional[str]:
     if not isinstance(dataset, str):
         return None
+    if dataset == "terminal-bench/terminal-bench@4.1.0":
+        return "terminal-bench-4.1"
     if dataset in ("frontier-harness-eval/frontier-harness-eval",) or dataset.startswith("frontier-harness-eval/frontier-harness-eval@"):
         return "frontier-harness-eval-1.1"
     if dataset in ("terminal-bench/terminal-bench-2-1",) or dataset.startswith("terminal-bench/terminal-bench-2-1@"):
@@ -721,13 +746,17 @@ def public(suite: Suite, ctx: Context, common_reasons=()) -> dict:
         shown_judge = judge_label(suite, ctx.cfg, ctx.env, root=ctx.root)
     except ValueError:
         shown_judge = None
+    declared = getattr(adapter_module(suite), "JUDGE", None) if suite.runner == HARBOR_LOCAL else None
+    configured = (ctx.cfg.get("judges") or {}).get(suite.id)
+    judge_config = {"model": configured.get("model") if isinstance(configured, dict) else None,
+                    "published_model": declared.get("published_model")} if declared else None
     meta = CATEGORY_META[suite.category]
     return {"id": suite.id, "category": suite.category, "name": suite.name,
             "scope": meta["scope"], "scope_name": SCOPE_NAMES[meta["scope"]],
             "included_in_agent_score": meta["included_in_agent_score"],
             "role": suite.role or None, "group": suite.group or None,
             "legacy": suite.legacy, "metrics": list(suite.metrics),
-            "judge": shown_judge,
+            "judge": shown_judge, "judge_config": judge_config,
             "description": suite.description, "runner": suite.runner,
             "dataset": suite.dataset or None, "dataset_config": dataset_info(suite, ctx),
             "task_count": count,

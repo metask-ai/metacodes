@@ -3404,24 +3404,18 @@ const TurnDriver = struct {
             }
             const model_request_started_ns = util_time.nowNs();
             var stream: api_stream.StreamHandle = undefined;
-            // Images bypass the byte budgets (charged at IMAGE_TOKEN_ESTIMATE), but
-            // every wired provider caps the request size with inline images. Stub
-            // the oldest delivered image results until the history fits; the
-            // current turn is bounded by the projection's per-turn image cap.
             const image_trim = result_projection.trimDeliveredImageBytes(conversation, opts.image_request_bytes_cap);
             if (image_trim.reduction.changed()) {
-                log.info("agent", "image wire cap: cleared {d} delivered image result(s) bytes={d}->{d} cap={d}", .{ image_trim.reduction.cleared, image_trim.reduction.bytes_before, image_trim.reduction.bytes_after, opts.image_request_bytes_cap });
+                log.info("agent", "image wire cap: cleared {d} delivered image(s) bytes={d}->{d} cap={d}", .{ image_trim.reduction.cleared, image_trim.reduction.bytes_before, image_trim.reduction.bytes_after, opts.image_request_bytes_cap });
             }
             if (image_trim.remaining_over_cap > 0) {
-                // Only non-trimmable images remain (user images, pictures no
-                // request has delivered natively): say so instead of silently
-                // dropping one; the provider's own limit decides the request.
                 log.warn("agent", "image wire cap exceeded by non-trimmable images: over_by={d} cap={d}", .{ image_trim.remaining_over_cap, opts.image_request_bytes_cap });
             }
+            const history_images: HistoryImages = if (provider.imageInput(opts.model_override).supported) .native else .omitted;
             var api_messages = try buildApiMessagesWithFeatures(conversation, allocator, opts.inject_user_context, synthetic_user_input, .{
                 .harnessmm = harnessmm_enabled,
                 .rsi = opts.rsi,
-            }, if (provider.imageInput(opts.model_override).supported) .native else .omitted);
+            }, history_images);
             defer freeApiMessages(&api_messages, allocator);
             if (opts.request_gate) |gate| {
                 const max_input_tokens = serializedRequestInputTokenReserve(
@@ -3642,7 +3636,10 @@ const TurnDriver = struct {
             // the serializer's own decision, carried back on the stream handle —
             // never re-derived here, so it matches the bytes sent even under a
             // runtime dialect override or a concurrent model change.
-            conversation.markDelivered(.{ .image_placeholder_ids = stream.image_placeholder_ids });
+            conversation.markDelivered(.{
+                .image_placeholder_ids = stream.image_placeholder_ids,
+                .user_images_omitted = history_images == .omitted,
+            });
             defer stream.deinit();
             // Every provider, not only the HTTP clients: an accepted request
             // ends what the attempts before it failed with.
@@ -5346,8 +5343,6 @@ const TurnDriver = struct {
         const projection_stats = try result_projection.project(allocator, projection_items, .{
             .session_root = opts.artifact_root,
             .budget = result_budget_mod.Budget.fromModel(provider.maxInputTokensFor(opts.model_override)),
-            // Fresh results get whatever the cap leaves after the images no trim
-            // may remove (user images, undelivered results already in history).
             .per_turn_image_bytes = opts.image_request_bytes_cap -| conversation.nonTrimmableImageBytes(),
         });
         if (opts.tool_result_metrics) |metrics| metrics.recordProjection(projection_stats);
@@ -10289,14 +10284,16 @@ test "trimDeliveredImageBytes: once any watermark exists, a local assistant appe
     try std.testing.expect(json_mod.extractImageResult(c.messages.items[2].blocks[0].tool_result.content) != null);
 }
 
-test "trimDeliveredImageBytes: first-class user images consume the allowance but are never cleared" {
+test "trimDeliveredImageBytes: delivered user images trim oldest-first alongside tool-result images and undelivered user images stay protected" {
     const a = std.testing.allocator;
     var c = Conversation.init(a);
     defer c.deinit();
-    const inputs = [_]msg.ImageInput{.{ .media_type = "image/png", .data = "A" ** 4096 }};
-    var user_image = try msg.userMessageWithImages(a, "look", &inputs);
-    errdefer user_image.deinit(a);
-    try c.append(user_image);
+    const inputs_a = [_]msg.ImageInput{.{ .media_type = "image/png", .data = "A" ** 4096 }};
+    {
+        var user_image = try msg.userMessageWithImages(a, "look", &inputs_a);
+        errdefer user_image.deinit(a);
+        try c.append(user_image);
+    }
     const tu = try a.alloc(msg.Block, 1);
     tu[0] = .{ .tool_use = .{ .id = try a.dupe(u8, "t1"), .name = try a.dupe(u8, "Read"), .input = try a.dupe(u8, "{}") } };
     try c.append(.{ .role = .assistant, .blocks = tu });
@@ -10307,15 +10304,63 @@ test "trimDeliveredImageBytes: first-class user images consume the allowance but
     const blocks = try a.alloc(msg.Block, 1);
     blocks[0] = .{ .tool_result = .{ .tool_use_id = try a.dupe(u8, "t1"), .content = img, .is_error = false } };
     try c.append(.{ .role = .user, .blocks = blocks });
+
+    try std.testing.expectEqual(@as(usize, 4096) + img.len, c.nonTrimmableImageBytes());
+    const before_delivery = result_projection.trimDeliveredImageBytes(&c, 100);
+    try std.testing.expect(!before_delivery.reduction.changed());
+    try std.testing.expectEqual(@as(usize, 4096) + img.len - 100, before_delivery.remaining_over_cap);
+
     c.markDelivered(.{ .image_placeholder_ids = &.{} });
-    // Cap would admit the tool image alone, but the user image already takes 4096:
-    // the delivered tool image is cleared, the user image block stays.
-    const reduced = result_projection.trimDeliveredImageBytes(&c, img.len + 100);
-    try std.testing.expectEqual(@as(usize, 1), reduced.reduction.cleared);
-    try std.testing.expect(c.messages.items[0].blocks[1] == .image);
-    // The user image is what remains non-trimmable.
+    try std.testing.expectEqual(@as(usize, 0), c.nonTrimmableImageBytes());
+
+    const inputs_c = [_]msg.ImageInput{.{ .media_type = "image/png", .data = "C" ** 4096 }};
+    {
+        var current_turn = try msg.userMessageWithImages(a, "current", &inputs_c);
+        errdefer current_turn.deinit(a);
+        try c.append(current_turn);
+    }
     try std.testing.expectEqual(@as(usize, 4096), c.nonTrimmableImageBytes());
+
+    const first_trim = result_projection.trimDeliveredImageBytes(&c, img.len + 4096 + 100);
+    try std.testing.expectEqual(@as(usize, 1), first_trim.reduction.cleared);
+    try std.testing.expectEqual(@as(usize, 0), first_trim.remaining_over_cap);
+    try std.testing.expect(c.messages.items[0].blocks[1] == .text);
+    try std.testing.expectEqualStrings(conversation_mod.USER_IMAGE_CLEARED_STUB, c.messages.items[0].blocks[1].text);
+    try std.testing.expect(json_mod.extractImageResult(c.messages.items[2].blocks[0].tool_result.content) != null);
+    try std.testing.expect(c.messages.items[3].blocks[1] == .image);
+
+    const second_trim = result_projection.trimDeliveredImageBytes(&c, 4096 + 100);
+    try std.testing.expectEqual(@as(usize, 1), second_trim.reduction.cleared);
+    try std.testing.expectEqual(@as(usize, 0), second_trim.remaining_over_cap);
     try std.testing.expect(std.mem.startsWith(u8, c.messages.items[2].blocks[0].tool_result.content, conversation_mod.TOOL_RESULT_CLEARED_STUB));
+    try std.testing.expect(c.messages.items[3].blocks[1] == .image);
+
+    const over_cap = result_projection.trimDeliveredImageBytes(&c, 100);
+    try std.testing.expectEqual(@as(usize, 0), over_cap.reduction.cleared);
+    try std.testing.expectEqual(@as(usize, 4096 - 100), over_cap.remaining_over_cap);
+    try std.testing.expect(c.messages.items[3].blocks[1] == .image);
+}
+
+test "delivery watermark: omitted user images on a non-vision model stay undelivered without regressing delivered ones" {
+    const a = std.testing.allocator;
+    var c = Conversation.init(a);
+    defer c.deinit();
+    try c.appendUserParts(&.{ .{ .text = "first" }, .{ .image = .{ .media_type = "image/png", .data = "A" ** 128 } } });
+    try c.appendText(.assistant, "seen");
+    c.markDelivered(.{ .image_placeholder_ids = &.{} });
+    try std.testing.expect(c.messages.items[0].delivered);
+
+    try c.appendUserParts(&.{ .{ .text = "second" }, .{ .image = .{ .media_type = "image/png", .data = "B" ** 128 } } });
+    try c.appendText(.user, "text only on non-vision model");
+    c.markDelivered(.{ .image_placeholder_ids = &.{}, .user_images_omitted = true });
+    try std.testing.expect(c.messages.items[0].delivered);
+    try std.testing.expect(!c.messages.items[2].delivered);
+    try std.testing.expect(c.messages.items[3].delivered);
+    try std.testing.expectEqual(@as(usize, 128), c.nonTrimmableImageBytes());
+
+    c.markDelivered(.{ .image_placeholder_ids = &.{}, .user_images_omitted = false });
+    try std.testing.expect(c.messages.items[2].delivered);
+    try std.testing.expectEqual(@as(usize, 0), c.nonTrimmableImageBytes());
 }
 
 test "delivery watermark: a placeholder sibling in a parallel turn does not pin its natively-sent siblings" {

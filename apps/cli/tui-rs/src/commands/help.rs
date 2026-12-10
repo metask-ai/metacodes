@@ -8,6 +8,7 @@ pub const COMMAND: Command = Command {
     description: "Show help and available commands",
     takes_args: false,
     run,
+    during_reply: super::now,
 };
 
 fn run(state: &mut UiState, _args: &str) -> Vec<Effect> {

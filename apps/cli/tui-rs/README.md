@@ -1,32 +1,69 @@
 # metacodes-tui (Rust)
 
-A full-screen terminal UI for metacodes, built on ratatui and crossterm. It runs
-against a scripted fake kernel by default, or against the real AgentCore kernel
-through its C ABI (revision 31) when built with the `kernel` feature.
+The default terminal interface of metacodes, built on ratatui and crossterm.
+An interactive `metacodes` hands the terminal to the `metacodes-tui` beside
+it, with the same arguments ([doc/API.md](../../../doc/API.md#cli-surface)).
+Built with the `kernel` feature it runs the AgentCore kernel in-process
+through its C ABI; without it, it only runs against a scripted fake kernel.
 
 ## Module layout
 
 | Module | Role |
 |---|---|
-| `src/main.rs` | Argument parsing; starts the run loop with a `FakeKernel` or, with `--kernel`, a `RealKernel` |
+| `src/main.rs` | Argument parsing, the hand-back to the built-in interface, and the start of a `RealKernel` (feature `kernel`) or `FakeKernel` |
+| `src/zig_interface.rs` | Hand-back to the `metacodes` beside the TUI: the command, its environment and the notes it prints |
 | `src/app/mod.rs` | `UiState`, `Event`, `Effect` and the pure `dispatch(state, event, now)` |
+| `src/app/run.rs` | Run loop: terminal events, kernel messages, frame pacing, effects, exit; picks line mode when stdin is no terminal, `TERM=dumb` or the full screen cannot start |
+| `src/app/lines.rs` | Line mode: a `> ` prompt read a line at a time, plain output |
+| `src/app/answer_queue.rs` | `METACODES_ANSWERS` answers for permission requests and questions in line mode |
 | `src/app/dialog.rs` | Permission and question dialogs: selection, keys, responses |
-| `src/app/run.rs` | Run loop: terminal events, kernel messages, frame pacing, effects, exit |
-| `src/kernel/mod.rs` | `Kernel` trait, `KernelMsg`, `SessionInfo`, run outcomes |
+| `src/app/` (other files) | Login, model picker, sessions, skills, agents, Teamwork, feedback, goal, settings and the other dialogs and flows |
+| `src/commands/` | Slash commands; `REGISTRY` in `src/commands/mod.rs` lists them all |
+| `src/composer/` | Multi-line input editor, completion, history, paste-burst detection |
+| `src/kernel/mod.rs` | `Kernel` trait, `KernelMsg`, `SessionInfo`, state root and install lookup |
 | `src/kernel/event.rs` | AgentCore ABI events, UI requests and UI responses (JSON codec) |
 | `src/kernel/fake.rs` | `FakeKernel` and its line-based script format |
-| `src/kernel/real.rs` | `RealKernel` (feature `kernel`): Runtime and Session lifetimes, callbacks into the run loop, Runs on a 64 MiB stack thread, abort, submit, resume, `spawn_locked` |
-| `agentcore-sys/` | Build-time shim over an AgentCore bundle's `bindings/rust` sources; links the bundle's static library |
-| `src/transcript/` | Transcript cells, per-width layout cache, reading anchor and viewport |
-| `src/composer/` | Multi-line input editor, paste-burst detection, key helpers |
-| `src/commands/` | Slash command registry (`/clear`, `/cost`, `/exit`) |
+| `src/kernel/real.rs` | `RealKernel` (feature `kernel`): Runtime and Session lifetimes, callbacks into the run loop, runs, abort, resume |
+| `src/route/` | Provider route at start: flags, environment, `config.json`, stored credentials |
+| `src/transcript/` | Transcript cells, tool cards, per-width layout |
 | `src/view/` | Pure rendering of a `UiState` into a ratatui frame; dialogs; theme |
-| `src/term/` | Terminal setup and restore: raw mode, alternate screen, keyboard protocol, panic hook |
-| `src/text/` | Display-width helpers and wrapping |
+| `src/term/` | Terminal setup and restore, keyboard protocol, input, clipboard, Windows console |
+| `src/text/` | Display width, wrapping, Markdown |
+| `agentcore-sys/` | Build-time shim over an AgentCore bundle's `bindings/rust` sources; links the bundle's static library |
 
 State changes only in `dispatch`; rendering only reads `UiState`. Side effects
 (kernel calls, redraws, quitting) are returned as `Effect` values and executed
 by the run loop.
+
+## Arguments
+
+`metacodes-tui --help` prints the flags it takes. They are the built-in
+interface's flags of the same names: `--provider`, `--channel`, `--offer`,
+`--preset`, `--model`, `--base-url`, `--api-key`, `--reasoning-effort`,
+`--temperature`, `--top-p`, `--max-tokens`, `--permission`, `--settings`,
+`--allowedTools`, `--disallowedTools`, `--add-dir`, `--state-dir`,
+`--resume`, the stall-gate and preview switches, `--no-theme`, `--verbose`
+and `--version`. A flag without its value, or with a bad one, exits 2 with
+`error: ... (use --help to list supported flags)`.
+
+Any other argument hands the session back: the TUI prints `note:
+metacodes-tui does not take '<argument>'; using the built-in interface` and
+runs the `metacodes` beside it with the same arguments and `METACODES_TUI=zig`.
+`METACODES_OPENAI_PROTOCOL`, `METACODES_RECORD_DIR` and
+`METACODES_LONG_HORIZON_ARM` do the same when set, since only the built-in
+interface reads them. With no `metacodes` beside the TUI, both exit 2.
+
+The state root is `--state-dir`, else `METACODES_HOME`, else the one the
+install's `etc/metacodes/install.json` records, else `~/.metacodes`. The
+route and its credential come from the flags, the provider environment
+variables, `config.json` and the stored logins, by the built-in interface's
+rules ([doc/LOCAL_CONFIG.md](../../../doc/LOCAL_CONFIG.md)).
+
+When stdin is not a terminal, `TERM` is `dumb`, or the full screen cannot start
+(a Windows console without VT processing, for example), the TUI draws nothing
+and reads a line at a time. Permission requests and questions are then refused,
+unless `METACODES_ANSWERS` names a file of answers, one per line, which they
+take in order as in the built-in REPL.
 
 ## Running
 
@@ -44,18 +81,14 @@ Build an AgentCore bundle for the host target from the repository root, then
 point `METASK_AGENTCORE_BUNDLE_DIR` at it:
 
 ```sh
-zig build agentcore:rust -Dtarget=aarch64-macos -Doptimize=ReleaseSafe --prefix zig-out/tui-rs-kernel
-export METASK_AGENTCORE_BUNDLE_DIR="$PWD/zig-out/tui-rs-kernel/agentcore/<bundle triple>"
+zig build agentcore:archive -Dtarget=aarch64-macos -Doptimize=ReleaseSafe --prefix zig-out/tui-rs-kernel
+export METASK_AGENTCORE_BUNDLE_DIR="$(find "$PWD/zig-out/tui-rs-kernel/agentcore" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 cd apps/cli/tui-rs
-cargo run --features kernel -- --kernel --base-url <endpoint> --model <model> --state-dir <dir>
+cargo run --features kernel -- --state-dir /absolute/state/dir
 ```
 
-`--provider anthropic|openai` (default `anthropic`), `--permission-mode <mode>`,
-`--resume <session id>`; the credential comes from `METACODES_TUI_API_KEY`.
-These flags are a stopgap until `/login` and `/model` are ported. The kernel
-writes its state under `--state-dir` (or `METACODES_HOME`) and saves the
-transcript there. Without the feature the crate builds and tests without any
-bundle.
+Without the feature the crate builds and tests without any bundle.
+`scripts/release-build.sh` builds the release executable for a target.
 
 ### Fake script format
 
@@ -64,7 +97,7 @@ One step per line; `#` starts a comment line. Text arguments accept `\n`,
 
 | Line | Effect |
 |---|---|
-| `pace manual\|instant\|auto:<ms>` | Default pace for the script |
+| `pace manual\|instant\|auto <ms>` | Default pace for the script |
 | `user <text>` | Submits `<text>` as if typed |
 | `await-input` | Waits for the user to submit input |
 | `assistant <text>` | Starts a new reply segment with `<text>` |
@@ -78,28 +111,26 @@ One step per line; `#` starts a comment line. Text arguments accept `\n`,
 | `end [completed\|aborted\|failed <msg>]` | Ends the run |
 | `notice <text>` / `stderr <text>` / `event <json>` / `panic` | Test hooks |
 
+`src/kernel/fake.rs` has the full list.
+
 ## Tests
 
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
+cargo clippy --all-targets --features kernel -- -D warnings
+cargo test --features kernel
 ```
 
-| File | Layer |
-|---|---|
-| `tests/dispatch.rs` | `dispatch` unit tests driven through a `FakeKernel` in manual pace |
-| `tests/model.rs` | Transcript, codec and fake kernel tests |
-| `tests/render.rs` | `TestBackend` + insta snapshots (80x24, 60x20, CJK, long lines, dialogs) |
-| `tests/single_screen.rs` | Real binary in a pty, parsed with vt100; tmux cases run when tmux is installed |
-| `tests/e2e.rs` | Full conversation in a pty: type, submit, stream, permission, exit |
-| `tests/startup.rs` | Startup timing |
-| `tests/kernel_turn.rs`, `kernel_permission.rs`, `kernel_abort.rs`, `kernel_resume.rs` | Feature `kernel`: `RealKernel` against a loopback mock Anthropic SSE server (`tests/kernel_support/`) |
-| `tests/kernel_protections.rs` | Feature `kernel`: project rules and the run journal are on for a bound or resumed session and off for a new unbound one, and a Run takes the stall gate and journal constraints |
-| `tests/kernel_e2e.rs` | Feature `kernel`: the real binary in a pty with `--kernel`: permission, interrupt, resume, `/clear` |
-
-Kernel tests run with `cargo test --features kernel` and need
-`METASK_AGENTCORE_BUNDLE_DIR`. Runtime settings are process-wide, so the
+Tests in `tests/` without a `kernel_` prefix run the real binary or the
+library against a `FakeKernel`: `dispatch.rs` drives `dispatch` directly,
+`render.rs` takes `TestBackend` and insta snapshots, `cli_args.rs`,
+`zig_interface.rs` and `line_mode.rs` start the binary, and `e2e.rs`,
+`single_screen.rs` and the other pty tests drive it in a pseudo-terminal
+parsed with vt100. The `kernel_*.rs` tests need the `kernel` feature and
+`METASK_AGENTCORE_BUNDLE_DIR`, and run a `RealKernel` against a loopback mock
+provider (`tests/kernel_support/`). Runtime settings are process-wide, so the
 kernel tests of one binary share one state root.
 
 Snapshots live in `tests/snapshots/`. To accept changed snapshots, run
@@ -109,5 +140,16 @@ Process tests set `METACODES_TUI_TEST_MARKS=1`, which makes every frame carry
 an `OSC 7717` mark with the frame number, kernel step count, size and phase;
 tests wait on those marks instead of sleeping. Set `TUI_RS_EVIDENCE_DIR` to a
 directory to keep the raw pty bytes of selected tests.
+
+Tests do not write the programs they run; `tests/common/runnable.rs` places
+them. `script` links the path to the checked-in `tests/common/script.sh`,
+which reads the commands beside the link (`<path>.body`), and `copy` has `cp`
+copy a program. Linux refuses to start a file that any process has open for
+writing (`ETXTBSY`), and a child that another test thread forks keeps a copy
+of such a descriptor until it execs, so a script or a copy that one test
+binary writes and then runs fails to start now and then (#1304).
+`tests/runnable.rs` runs both while other threads fork.
+`route::openrouter_listing::Fault` carries why a fetch failed (the spawn
+error, the exit status); the picker shows only its `Failure`.
 
 Third-party code is listed in `THIRD_PARTY.md`.

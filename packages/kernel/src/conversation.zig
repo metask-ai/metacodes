@@ -14,6 +14,7 @@ const result_budget = @import("result_budget.zig");
 const json_mod = @import("metacodes-ai").json;
 
 pub const TOOL_RESULT_CLEARED_STUB = "[tool result cleared to save context]";
+pub const USER_IMAGE_CLEARED_STUB = "[earlier user image removed to fit the request image budget; do not guess its contents, and if the message mentions a file path you may read it again]";
 pub const TOOL_RESULT_COMMITMENT_PREFIX = "[tool-result-commitment ";
 /// 预算的唯一真相在 `result_budget.zig`(叶子模块,ToolContext 按值携带)。
 /// 这里保留历史名字作转发,老调用点不必改。
@@ -905,37 +906,27 @@ pub const Conversation = struct {
                 m.delivered = true;
                 continue;
             }
-            // The vision exception only protects an image that some later
-            // natively-serializing request could still carry: a paired result
-            // whose id the serializer reported as a placeholder. An orphan (or
-            // duplicate) image result is stripped by the request normalizer and
-            // delivers unconditionally. The flag is per block so a placeholder
-            // sibling in a parallel turn cannot pin its natively-sent siblings.
             var protected = false;
+            var has_image = false;
             for (m.blocks) |*b| switch (b.*) {
                 .tool_result => |*tr| {
                     const paired = outstanding.remove(tr.tool_use_id) or oom;
                     tr.delivered = !(paired and isImageResult(tr.content) and opts.placeholderFor(tr.tool_use_id));
                     if (!tr.delivered) protected = true;
                 },
+                .image => has_image = true,
                 else => {},
             };
+            if (has_image and opts.user_images_omitted and !m.delivered) protected = true;
             m.delivered = !protected;
         }
     }
 
     pub const ImageTrim = struct {
         reduction: ToolResultReduction = .{},
-        /// Image bytes still above the cap after trimming: only non-trimmable
-        /// images remain (first-class user images, undelivered results). The
-        /// caller reports this explicitly; the provider decides the request.
         remaining_over_cap: usize = 0,
     };
 
-    /// Bytes of active images that no trim may clear: first-class `.image`
-    /// blocks plus image results whose watermark is false. The agent loop
-    /// projects a fresh tool turn against `cap - this`, so the request cannot
-    /// exceed the cap through images no one is allowed to remove.
     pub fn nonTrimmableImageBytes(self: *Conversation) usize {
         _ = self.snapshot_mutex.lock();
         defer _ = self.snapshot_mutex.unlock();
@@ -949,7 +940,9 @@ pub const Conversation = struct {
             .tool_result => |tr| if (isImageResult(tr.content)) {
                 if (!only_non_trimmable or !tr.delivered) total +|= tr.content.len;
             },
-            .image => |img| total +|= img.data.len,
+            .image => |img| if (!only_non_trimmable or !m.delivered) {
+                total +|= img.data.len;
+            },
             else => {},
         };
         return total;
@@ -963,13 +956,8 @@ pub const Conversation = struct {
     }
 
     pub const DeliveryOptions = struct {
-        /// The serializer's own report for the accepted request
-        /// (`StreamHandle.image_placeholder_ids`): tool_use ids of the image
-        /// results that went out as a placeholder. `null` = unknown, treat
-        /// every paired image as a placeholder; empty = all native. Never
-        /// route capability — a plugin dialect may refuse to emit some images
-        /// although the model's profile says it could.
         image_placeholder_ids: ?[]const []const u8,
+        user_images_omitted: bool = false,
 
         fn placeholderFor(self: DeliveryOptions, tool_use_id: []const u8) bool {
             const ids = self.image_placeholder_ids orelse return true;
@@ -977,6 +965,21 @@ pub const Conversation = struct {
             return false;
         }
     };
+
+    pub fn clearUserImageLocked(self: *Conversation, message_index: usize, block_index: usize) ?usize {
+        if (message_index >= self.messages.items.len) return null;
+        const m = self.messages.items[message_index];
+        if (block_index >= m.blocks.len or m.blocks[block_index] != .image) return null;
+        const img = m.blocks[block_index].image;
+        const placeholder = self.allocator.dupe(u8, USER_IMAGE_CLEARED_STUB) catch return null;
+        self.allocator.free(@constCast(img.media_type));
+        self.allocator.free(@constCast(img.data));
+        m.blocks[block_index] = .{ .text = placeholder };
+        self.noteShrinkAtLocked(message_index);
+        self.mutation_version +%= 1;
+        self.shrink_epoch +%= 1;
+        return placeholder.len;
+    }
 
     pub fn clearToolResultLocked(self: *Conversation, message_index: usize, block_index: usize) ?usize {
         const m = self.messages.items[message_index];
@@ -1013,6 +1016,7 @@ pub const Conversation = struct {
             .content = content,
             .is_error = tr.is_error,
         } };
+        self.shrink_epoch +%= 1;
         self.noteShrinkAtLocked(message_index);
         self.mutation_version +%= 1;
     }

@@ -47,6 +47,7 @@ pub const COMMIT: Command = Command {
     description: "Ask the model to create a git commit",
     takes_args: false,
     run: commit,
+    during_reply: super::after_reply,
 };
 
 pub const REVIEW: Command = Command {
@@ -54,6 +55,7 @@ pub const REVIEW: Command = Command {
     description: "Ask the model to review the current diff",
     takes_args: false,
     run: review,
+    during_reply: super::after_reply,
 };
 
 pub const INIT: Command = Command {
@@ -61,6 +63,7 @@ pub const INIT: Command = Command {
     description: "Ask the model to write CLAUDE.md for this codebase",
     takes_args: false,
     run: init,
+    during_reply: super::after_reply,
 };
 
 pub fn command_for(prompt: &str) -> Option<&'static str> {

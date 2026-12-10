@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use common::*;
 use metacodes_tui::app::UiState;
+use metacodes_tui::app::answer_queue::AnswerQueue;
 use metacodes_tui::app::lines;
 use metacodes_tui::app::lines::Accumulator;
 use metacodes_tui::app::lines::LineMode;
@@ -15,6 +16,8 @@ use metacodes_tui::app::lines::Recv;
 use metacodes_tui::app::lines::Status;
 use metacodes_tui::kernel::Kernel;
 use metacodes_tui::kernel::KernelMsg;
+use metacodes_tui::kernel::UiResponse;
+use metacodes_tui::kernel::event::PermissionChoice;
 use metacodes_tui::kernel::fake::FakeKernel;
 use metacodes_tui::kernel::fake::Pace;
 use metacodes_tui::kernel::fake::Script;
@@ -121,6 +124,136 @@ fn a_permission_request_without_a_terminal_is_refused() {
     assert!(out.ends_with("Goodbye!\n"), "{out}");
 }
 
+fn line_mode_answering(script: &str, input: &str, queue: &str) -> (String, String, FakeKernel) {
+    let (tx, rx) = mpsc::channel::<KernelMsg>();
+    let mut kernel = FakeKernel::new(
+        Script::parse(script).unwrap(),
+        Pace::Instant,
+        std::sync::Arc::new(move |m| {
+            let _ = tx.send(m);
+        }),
+    );
+    let mut state = UiState::new(kernel.session_info(), 80, 24);
+    let mut out = Vec::new();
+    let mut notes = Vec::new();
+    let mut queue = AnswerQueue::parse(queue);
+    let mut reader = std::io::Cursor::new(input.as_bytes().to_vec());
+    let mut recv = |wait: Duration| match rx.recv_timeout(wait) {
+        Ok(m) => Recv::Msg(m),
+        Err(mpsc::RecvTimeoutError::Timeout) => Recv::Timeout,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Recv::Closed,
+    };
+    let mut mode = LineMode::new(&mut state, &mut kernel, 80).answering(&mut queue, &mut notes);
+    mode.run(&mut reader, &mut out, &mut recv).unwrap();
+    (
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(notes).unwrap(),
+        kernel,
+    )
+}
+
+fn permission_choices(kernel: &FakeKernel) -> Vec<PermissionChoice> {
+    kernel
+        .answers
+        .iter()
+        .map(|a| match a {
+            UiResponse::Permission { choice, .. } => *choice,
+            other => panic!("not a permission answer: {other:?}"),
+        })
+        .collect()
+}
+
+#[test]
+fn queued_answers_settle_permission_requests_in_order_and_deny_once_used_up() {
+    let script = "await-input\npermission Bash {\"command\":\"ls\"}\npermission Write {}\npermission Edit {}\npermission Read {}\npermission Glob {}\nassistant after the answers\nend\n";
+    let (out, notes, kernel) = line_mode_answering(script, "go\n", "  y \r\n\nA\nno\nYes\n");
+    assert!(out.contains("after the answers"), "{out}");
+    assert_eq!(
+        permission_choices(&kernel),
+        [
+            PermissionChoice::AllowOnce,
+            PermissionChoice::AllowOnce,
+            PermissionChoice::DenyOnce,
+            PermissionChoice::AllowOnce,
+            PermissionChoice::DenyOnce,
+        ]
+    );
+    assert_eq!(
+        notes,
+        "[Permission] Bash: queued answer 'y' -> allowed\n\
+         [Permission] Write: queued answer 'A' -> allowed\n\
+         [Permission] Edit: queued answer 'no' -> denied\n\
+         [Permission] Read: queued answer 'Yes' -> allowed\n\
+         [Permission] Glob: answer queue used up -> denied\n"
+    );
+}
+
+#[test]
+fn queued_answers_pick_options_by_number_or_take_the_text() {
+    let ask = r#"ask [{"question":"Color?","options":[{"label":"Red"},{"label":"Blue"}]},{"question":"Sizes?","multi":true,"options":[{"label":"S"},{"label":"M"},{"label":"L"}]},{"question":"Name?","options":[{"label":"Ann"}]},{"question":"Pets?","multi":true,"options":[{"label":"Cat"},{"label":"Dog"}]},{"question":"Last?","options":[{"label":"First"},{"label":"Second"}]}]"#;
+    let script = format!("await-input\n{ask}\nassistant done\nend\n");
+    let (out, notes, kernel) = line_mode_answering(&script, "go\n", "2\n1, 3\nThe blue one\n1,9\n");
+    assert!(out.contains("done"), "{out}");
+    assert_eq!(notes, "");
+    assert_eq!(
+        kernel.answers,
+        [UiResponse::Answers(vec![
+            vec!["Blue".to_string()],
+            vec!["S".to_string(), "L".to_string()],
+            vec!["The blue one".to_string()],
+            vec!["1,9".to_string()],
+            vec!["First".to_string()],
+        ])]
+    );
+}
+
+#[test]
+fn piped_sessions_take_permission_answers_from_metacodes_answers() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("s.script");
+    std::fs::write(
+        &script,
+        "await-input\npermission Bash {\"command\":\"ls\"}\npermission Write {}\nassistant piped answer\nend\n",
+    )
+    .unwrap();
+    let answers = dir.path().join("answers");
+    std::fs::write(&answers, "y\n").unwrap();
+    let args = [
+        "--fake-script",
+        script.to_str().unwrap(),
+        "--pace",
+        "instant",
+    ];
+    let (out, err, code) = piped_with_errors(
+        &args,
+        "question\n",
+        &[("METACODES_ANSWERS", answers.to_str().unwrap())],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("piped answer"), "{out:?}");
+    assert_eq!(
+        err,
+        "[Permission] Bash: queued answer 'y' -> allowed\n[Permission] Write: answer queue used up -> denied\n"
+    );
+
+    let missing = dir.path().join("nowhere");
+    let (out, err, code) = piped_with_errors(
+        &args,
+        "question\n",
+        &[("METACODES_ANSWERS", missing.to_str().unwrap())],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(out.contains("piped answer"), "{out:?}");
+    assert!(
+        err.starts_with(&format!(
+            "warning: cannot read METACODES_ANSWERS {}: ",
+            missing.display()
+        )),
+        "{err}"
+    );
+    assert_eq!(err.lines().count(), 1, "{err}");
+}
+
 #[test]
 fn help_report_lists_visible_commands_and_skills() {
     let mut state = UiState::new(
@@ -160,6 +293,11 @@ fn help_report_lists_visible_commands_and_skills() {
 }
 
 fn piped(args: &[&str], input: &str, env: &[(&str, &str)]) -> (String, i32) {
+    let (out, _, code) = piped_with_errors(args, input, env);
+    (out, code)
+}
+
+fn piped_with_errors(args: &[&str], input: &str, env: &[(&str, &str)]) -> (String, String, i32) {
     let dir = tempfile::tempdir().unwrap();
     let mut cmd = Command::new(BIN);
     cmd.args(args)
@@ -193,6 +331,7 @@ fn piped(args: &[&str], input: &str, env: &[(&str, &str)]) -> (String, i32) {
     let out = child.wait_with_output().unwrap();
     (
         String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
         out.status.code().unwrap_or(-1),
     )
 }

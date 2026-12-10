@@ -228,6 +228,7 @@ pub const Session = struct {
     workspace_root: []u8 = &.{},
     next_deferred: ?*Session = null,
     deferred: bool = false,
+    checkpoint_digest: ?[32]u8 = null,
     persistence: enum { opening, recording, checkpointed } = .opening,
 
     pub fn open(gpa: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHandle, config: Config, host: OwnedHost) Error!*Session {
@@ -293,22 +294,23 @@ pub const Session = struct {
             defer gpa.free(directory);
             var file = try checkpoint.File.init(gpa, directory);
             defer file.deinit();
-            const saved: ?[]u8 = file.load() catch |err| switch (err) {
+            var saved = file.open() catch |err| switch (err) {
                 error.NotFound => null,
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.CheckpointIo,
             };
-            if (saved) |bytes| {
-                defer gpa.free(bytes);
+            if (saved) |*reader| {
+                defer reader.deinit();
                 if (config.saved_session_id.len == 0) return error.Refused;
                 if (api.sessionControl().initialize() == null or config.run_control_flags != 0) return error.CheckpointPersistenceUnavailable;
                 var report = std.mem.zeroes(wire.OwnedBytesV1);
                 defer api.bufferRelease()(&report);
                 var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-                const status = checkpoint.restorePersisted(api, runtime, &host_config, &callbacks, bytes, &self.handle, &report, &diagnostic);
+                const status = checkpoint.restoreFile(api, runtime, &host_config, &callbacks, reader, &self.handle, &report, &diagnostic);
                 try self.settleLifecycle(status, &diagnostic);
                 try self.refresh();
                 if (!std.mem.eql(u8, self.session_id, config.saved_session_id)) return error.Refused;
+                self.checkpoint_digest = reader.digest;
                 restored_checkpoint = true;
             } else {
                 initial_goal = try checkpoint.legacyGoal(gpa, directory);
@@ -383,7 +385,7 @@ pub const Session = struct {
         defer self.gpa.free(directory);
         var file = try checkpoint.File.init(self.gpa, directory);
         defer file.deinit();
-        try file.save(self.api, handle);
+        self.checkpoint_digest = try file.save(self.api, handle, self.checkpoint_digest);
         self.persistence = .checkpointed;
     }
 

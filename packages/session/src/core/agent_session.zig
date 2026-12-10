@@ -1261,14 +1261,12 @@ pub const CheckpointError = error{
     InvalidSessionState,
 };
 
-/// Canonical state already reconstructed and validated by the AgentCore
-/// checkpoint layer. Conversation remains caller-owned and is deep-cloned into
-/// the Runtime allocator before the new Session can escape.
 pub const RestoredSessionState = struct {
     session_id: SessionId,
     last_run_id: u64,
     last_compact_id: u64,
     conversation: *Conversation,
+    take_conversation: bool = false,
     read_after_register: ?struct {
         ctx: *anyopaque,
         read: *const fn (*anyopaque, *Conversation) ReadError!void,
@@ -2366,10 +2364,14 @@ pub const AgentSession = struct {
             try reader.read(reader.ctx, restored.conversation);
             if (restored.conversation.compact_boundary > restored.conversation.len()) return error.InvalidRestoredState;
         };
-        var conversation = if (hooks.restored) |restored|
-            try restored.conversation.cloneInto(allocator)
-        else
-            Conversation.init(allocator);
+        var conversation = if (hooks.restored) |restored| restored_conversation: {
+            if (restored.take_conversation and restored.conversation.allocator.ptr == allocator.ptr and restored.conversation.allocator.vtable == allocator.vtable) {
+                const owned = restored.conversation.*;
+                restored.conversation.* = Conversation.init(allocator);
+                break :restored_conversation owned;
+            }
+            break :restored_conversation try restored.conversation.cloneInto(allocator);
+        } else Conversation.init(allocator);
         errdefer conversation.deinit();
         const artifact_root = try config.artifact_store.resolve(allocator, workspace, session_id);
         errdefer allocator.free(artifact_root);

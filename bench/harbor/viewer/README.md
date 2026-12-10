@@ -17,8 +17,8 @@ python3 -m bench.harbor.viewer.server --jobs-dir ~/harbor-runs --port 18766
 
 | View | Answers |
 |---|---|
-| Profiles `#/` | profile versions and status, profile comparison, and historical standalone evaluations |
-| Profile `#/profile/<id>` | frozen metacodes version and advanced features, jobs grouped by submission with job and evaluation controls, per-suite authoritative evaluation overrides (评测权威与作业对比) and multi-job comparisons, every task's authoritative or latest attempts; the workbench's 全局并发数 (also on the Profiles page: the trials all running datasets of every profile run at once, shared in turn so every queued profile runs side by side, or the most they run while 按负载自动调整 follows the executor's CPU and memory load), rename it, run it again or rerun its tasks with invalid attempts (automatically too, when 自动重跑 is on), stop its queue, delete it once ended |
+| Profiles `#/` | one entry per agent, with queued and running evaluations first; choose a version and model to see progress and suite scores, or open 诊断明细 for the detailed model matrix; profile comparison and historical standalone evaluations |
+| Profile `#/profile/<id>` | frozen metacodes version and advanced features, jobs grouped by submission with job and evaluation controls, per-suite authoritative evaluation overrides (评测权威与作业对比) and multi-job comparisons, every task's authoritative or latest attempts; the workbench's 全局并发数 (also on the Profiles page: the trials all running datasets of every profile run at once, shared in turn so every queued profile runs side by side, or the most they run while 按负载自动调整 follows the executor's CPU and memory load), rename it, run it again or rerun its invalid tasks in their original evaluation rows (automatically when enabled for this profile or globally on the Profiles page), stop its queue, delete it once ended |
 | 任务 `#/profile/<id>/task/<job>/<task>[/<trial>]` | attempts side by side, then the selected attempt as on the trial view, with previous/next task and the replaced runs |
 | 创建作业 (dialog in Profiles) | numbered steps, each with its current choice and what it still lacks: executor, harnesses (metacodes versions, advanced features, other harnesses with their fixed versions), models, several suites and their tasks, attempts (concurrency is the workbench's global setting); a bar at the bottom of the window totals the harnesses, models, suites, tasks and trials, says which step blocks the start, and holds the start button |
 | 系统配置 `#/settings` | database selection and migration, model providers and Metask account login |
@@ -27,9 +27,14 @@ python3 -m bench.harbor.viewer.server --jobs-dir ~/harbor-runs --port 18766
 | trial `#/job/<job>/<trial>` | per-request token distribution and context composition, time split (model / tools / other) and per-tool timing, verifier tests, the whole trajectory with each call's execution time, verifier output and metacodes stderr |
 | 对比 `#/compare/<job>,<job>` | the same tasks across jobs (models), the pass rate on tasks every job scored |
 | 榜单 `#/leaderboard/<suite>` | published results of other agents and models on the suite, with this workbench's jobs ranked among them |
-| Artificial Analysis `#/leaderboard/artificial-analysis` | official Coding Agent Index snapshot, token usage, cost, execution time, safety refusals, reward hacking by evaluation, and same-model harness comparison |
+| Artificial Analysis `#/leaderboard/artificial-analysis` | official Coding Agent Index, token usage, cost, execution time, safety refusals and same-model harness comparison |
 
-The Artificial Analysis view reads an official Coding Agents API export. The
+To sync the official leaderboard at startup and every hour, provision the
+Coding Agents Pro+ API key in `<state-dir>/bench/artificial-analysis.key`
+on the service host (readable only by the service account), then restart the viewer.
+A failed refresh keeps the last complete snapshot and retries in ten minutes.
+The viewer can also read an official Coding Agents API export. The manual file
+takes precedence when configured. The
 [API reference](https://artificialanalysis.ai/data-api/docs/reference) documents
 the Pro+ endpoint `/api/v2/language/agents/coding`. Save a complete response
 as JSON, or put all response objects in a JSON array for a multi-page export.

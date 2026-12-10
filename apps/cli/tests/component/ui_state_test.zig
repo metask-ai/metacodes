@@ -176,7 +176,7 @@ test "dispatch: Esc Esc clears the draft; the first press only shows the hint" {
     const first = ui.dispatch(&s, keyAt(.esc, 1000));
     try testing.expectEqual(event.LoopAction.none, first.action);
     try testing.expect(first.redraw_region);
-    try testing.expectEqualStrings("Esc again to clear", ui.aboveBoxNotice(&s).?);
+    try testing.expectEqualStrings("Esc again to clear", ui.aboveBoxNotice(&s).?.hint);
     const second = ui.dispatch(&s, keyAt(.esc, 1500));
     try testing.expectEqual(event.LoopAction.clear_draft, second.action);
     try testing.expect(ui.aboveBoxNotice(&s) == null);
@@ -187,7 +187,7 @@ test "dispatch: an Esc after the window re-arms instead of clearing" {
     _ = ui.dispatch(&s, keyAt(.esc, 0));
     const late = ui.dispatch(&s, keyAt(.esc, ui_state.DOUBLE_PRESS_MS + 1));
     try testing.expectEqual(event.LoopAction.none, late.action);
-    try testing.expectEqualStrings("Esc again to clear", ui.aboveBoxNotice(&s).?);
+    try testing.expectEqualStrings("Esc again to clear", ui.aboveBoxNotice(&s).?.hint);
 }
 
 test "dispatch: Esc during a reply is the watcher's interrupt, not a clear" {
@@ -244,7 +244,7 @@ test "dispatch: Esc closes the slash menu and keeps the draft; an edit reopens i
     try testing.expectEqual(event.LoopAction.pass_to_editor, ui.dispatch(&s, keyAt(.enter, 10)).action);
     // Closing the menu did not arm the clear: Esc now starts the draft's double press.
     _ = ui.dispatch(&s, keyAt(.esc, 20));
-    try testing.expectEqualStrings("Esc again to clear", ui.aboveBoxNotice(&s).?);
+    try testing.expectEqualStrings("Esc again to clear", ui.aboveBoxNotice(&s).?.hint);
     try testing.expectEqual(event.LoopAction.clear_draft, ui.dispatch(&s, keyAt(.esc, 30)).action);
     // A changed draft is a different menu.
     ix(&s).editor = .{ .view = "/hel", .cursor = 4 };

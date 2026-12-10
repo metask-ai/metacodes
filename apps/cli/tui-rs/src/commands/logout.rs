@@ -11,6 +11,7 @@ pub const COMMAND: Command = Command {
     description: "Sign out of Metask, or forget a provider's key",
     takes_args: true,
     run,
+    during_reply: super::after_reply,
 };
 
 pub const USAGE: &str = "Usage: /logout [<provider>]";

@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from bench.harbor import suites
 from bench.harbor.command import HARNESSES, harness_view
 from bench.harbor.suites import artificial_analysis, leaderboards
-from bench.harbor.bench import builds, data, datasets, executors, monitor, prices, primary_scores, results
+from bench.harbor.bench import builds, data, datasets, executors, monitor, prices, primary_scores, results, trace_analysis
 from bench.harbor.bench.harness_versions import HarnessVersions
 from bench.harbor.bench.profiles import (
     ITEM_DONE,
@@ -25,6 +25,7 @@ from bench.harbor.bench.profiles import (
     authoritative_map,
     current_runs,
     forget_profile_run,
+    item_request_tasks,
     item_runs,
     public as public_profile,
     runs_of,
@@ -206,7 +207,7 @@ def _merge_run(item, name, is_last, views, latest, history=None, pinned=None):
     recorded = item["status"] if is_last else statuses.get(name)
     stopped = (recorded in ("cancelled", "interrupted", "failed", "skipped")
                or view.get("execution_status") in ("cancelled", "interrupted", "failed")
-               or (not is_last and name in resumed))
+               or (not recorded and name in resumed))
     by_task = {}
     for row in view.get("rows") or []:
         by_task.setdefault(row["task"], []).append(row)
@@ -246,12 +247,15 @@ def _item_job(item, views):
         return job
     merged = {}
     _merge_item_runs(item, names, views, merged)
+    active = item["status"] in ("pending", "running")
+    if active:
+        retrying = set(item_request_tasks(item))
+        merged = {key: entry for key, entry in merged.items() if key[2] not in retrying or entry[1] == item.get("run")}
     summary = group_summary({key: group for key, (_, _, group) in merged.items()})
     summary = {k: v for k, v in summary.items() if k not in INTERNAL_SUMMARY_FIELDS}
     last = active_views[-1]
     wall_values = [v["wall_s"] for v in active_views if v.get("wall_s") is not None]
     planned = len(item.get("tasks") or []) * int(item.get("attempts") or 1)
-    active = item["status"] in ("pending", "running")
     return {
         "name": last["name"],
         "planned": planned or last.get("planned"),
@@ -327,42 +331,7 @@ def _attach_profile(entry, by_id, by_job):
 
 
 def _lane_spans(detail: Dict[str, Any]) -> List[Dict[str, Any]]:
-    spans = []
-    for step in detail.get("steps") or []:
-        if not isinstance(step, dict):
-            continue
-        tool_calls = [c for c in (step.get("tool_calls") or []) if isinstance(c, dict)]
-        observations = [o for o in (step.get("observations") or []) if isinstance(o, dict)]
-        tool_names = [str(c.get("name") or "?") for c in tool_calls]
-        errors = sum(1 for o in observations if o.get("is_error"))
-        timed = [c["elapsed_ms"] for c in tool_calls if isinstance(c.get("elapsed_ms"), (int, float))]
-        elapsed_ms = sum(timed) if timed else None
-        source = step.get("source")
-        if errors:
-            kind = "error"
-        elif tool_names:
-            kind = "tool"
-        elif source == "user":
-            kind = "user"
-        else:
-            kind = "think"
-        if tool_names:
-            label = tool_names[0] if len(tool_names) == 1 else f"{tool_names[0]} ×{len(tool_names)}"
-        elif source == "user":
-            label = "任务"
-        else:
-            label = "思考" if step.get("reasoning") else "回复"
-        spans.append({
-            "id": step.get("id"),
-            "source": source,
-            "kind": kind,
-            "label": label,
-            "tools": tool_names,
-            "tool_count": len(tool_calls),
-            "errors": errors,
-            "elapsed_ms": elapsed_ms,
-        })
-    return spans
+    return trace_analysis.lane_spans(detail)
 
 
 def _latest_ranked_per_profile(jobs):
@@ -796,6 +765,7 @@ class Workbench:
             library = library_for(library.roots, manager)
         self.library = library
         self.manager = manager
+        self.aa_sync = artificial_analysis.LeaderboardSync(manager.config_path.parent) if manager else None
         self.setups = SetupManager(manager.config_path) if manager else None
         self.logins = LoginManager(manager.config_path) if manager else None
         self.builds = builds.BuildManager(manager.config_path) if manager else None
@@ -820,6 +790,8 @@ class Workbench:
     def sync_in_background(self) -> None:
         """Historical imports can take a while; a service serves meanwhile."""
         self.library.start_background()
+        if self.aa_sync and not os.environ.get("METACODES_BENCH_ARTIFICIAL_ANALYSIS_SNAPSHOT"):
+            self.aa_sync.start()
 
     def watch_changes(self) -> None:
         self.library.watch()
@@ -831,6 +803,8 @@ class Workbench:
         return self.library.wait_change(seen, timeout)
 
     def close(self) -> None:
+        if self.aa_sync:
+            self.aa_sync.stop.set()
         if self.profiles is not None:
             self.profiles.stop()
         self.library.close()
@@ -972,8 +946,8 @@ class Workbench:
     def profile_summary(self, record, views) -> Dict[str, Any]:
         value = public_profile(record)
         done, planned = 0, 0
-        for item in value["items"]:
-            job = _item_job(item, views)
+        for item, source in zip(value["items"], record["items"]):
+            job = _item_job(source, views)
             if item.get("resumed_runs") or item.get("previous_runs"):
                 item["result_jobs"] = [
                     {**{k: view.get(k) for k in ("name", "planned", "running", "started_at")},
@@ -1052,6 +1026,7 @@ class Workbench:
         storage = self.library.storage()
         return {"jobs": shown, "job_total": len(jobs), "scope": scope, "profiles": profiles, "runs": runs,
                 "concurrency_setting": self.concurrency_setting(),
+                "global_auto_rerun": bool(self.profiles and self.profiles.global_auto_rerun()),
                 "summary": data.merge_summaries(j["summary"] for j in shown),
                 "pricing": {"schedule": schedule, "label": prices.SCHEDULE_LABELS[schedule],
                             "schedules": list(prices.SCHEDULES)},
@@ -1089,6 +1064,8 @@ class Workbench:
     def artificial_analysis_board(self):
         snapshot_path = os.environ.get("METACODES_BENCH_ARTIFICIAL_ANALYSIS_SNAPSHOT")
         if not snapshot_path:
+            if self.aa_sync:
+                return self.aa_sync.board()
             return {"source": artificial_analysis.SOURCE, "rows": [], "status": "unconfigured"}
         try:
             return artificial_analysis.snapshot(data.read_json(Path(snapshot_path)))
@@ -1405,7 +1382,8 @@ class Workbench:
                 group["authoritative"] = True
             if job_name not in group["jobs"]:
                 group["jobs"].append(job_name)
-            for _, row, detail in items:
+            for _, row, detail, trace_available, trace_error in items:
+                spans = _lane_spans(detail) if trace_available and isinstance(detail, dict) else []
                 group["trials"].append({
                     "job": job_name,
                     "trial": row["trial"],
@@ -1420,6 +1398,12 @@ class Workbench:
                     "tests": row.get("tests"),
                     "stop_reason": row.get("stop_reason"),
                     "empty_final": row.get("empty_final"),
+                    "symptoms": list(row.get("symptoms") or []),
+                    "verifier_errors": list(row.get("verifier_errors") or []),
+                    "redundant_tool_calls": row.get("redundant_tool_calls"),
+                    "tool_exec_errors": row.get("tool_exec_errors"),
+                    "tool_usage_errors": row.get("tool_usage_errors"),
+                    "tool_command_exit_errors": row.get("tool_command_exit_errors"),
                     "turns": row.get("turns"),
                     "tool_calls": row.get("tool_calls"),
                     "total_tokens": row.get("total_tokens"),
@@ -1434,8 +1418,11 @@ class Workbench:
                     "finished_at": row.get("finished_at"),
                     "phases": row.get("phases"),
                     "lifecycle": row.get("lifecycle"),
-                    "step_count": len(detail.get("steps") or []),
-                    "spans": _lane_spans(detail),
+                    "trace_available": trace_available,
+                    "trace_error": trace_error,
+                    "step_count": len(detail.get("steps") or []) if trace_available and isinstance(detail, dict) else None,
+                    "spans": spans,
+                    "behavior": trace_analysis.trace_behavior(spans) if trace_available else None,
                 })
 
         for job_name, run in receipts.items():
@@ -1461,13 +1448,25 @@ class Workbench:
                 remote_tasks.add(task)
             items = []
             for row in matching:
+                trace_error = None
                 try:
                     detail = (self.worker_read(run, "trial", row["trial"])
                               if run and run.get("result_owner")
-                              else self.library.trial_detail(job_name, row["trial"])) or {}
-                except results.WorkerUnavailable:
-                    detail = {}
-                items.append((row["trial"], row, detail))
+                              else self.library.trial_detail(job_name, row["trial"]))
+                except results.WorkerUnavailable as exc:
+                    detail = None
+                    trace_error = str(exc) or "远端轨迹明细不可用"
+                if isinstance(detail, dict) and "steps" in detail:
+                    steps_list = detail.get("steps") or []
+                    missing_steps = not steps_list and (int(row.get("turns") or 0) > 0 or int(row.get("tool_calls") or 0) > 0)
+                    trace_available = not missing_steps
+                    if missing_steps:
+                        trace_error = "未采集到步骤轨迹"
+                else:
+                    trace_available = False
+                    if trace_error is None:
+                        trace_error = "轨迹明细不可用"
+                items.append((row["trial"], row, detail, trace_available, trace_error))
             add_job_items(job_name, view, items, run)
 
         if not seen_visible:
@@ -1558,6 +1557,7 @@ class Workbench:
         shared = {item.get("submission") for other in records if other["id"] != record["id"]
                   for item in other.get("items") or []}
         value["batches"] = sorted(shared & {item.get("submission") for item in value["items"]} - {None})
+        value["global_auto_rerun"] = bool(self.profiles and self.profiles.global_auto_rerun())
         value["concurrency_setting"] = self.concurrency_setting()
         return value
 
@@ -1627,6 +1627,39 @@ class Workbench:
         if not self.manager:
             raise ValueError(READ_ONLY)
         return self.profiles.submission_action(profile, submission, action)
+
+    def rerun_invalid(self, profile, model):
+        if not self.manager:
+            raise ValueError(READ_ONLY)
+        self.library.maybe_sync()
+        with self.profiles.lock:
+            record = self.profiles.get(profile)
+            if record is None:
+                raise ValueError("评测配置不存在")
+            names = [name for item in record["items"] if item.get("model") == model for name in item_runs(item)]
+            views = self.aggregate_views(names, self.result_records())
+            latest, _ = latest_results(record, {view["name"]: view for view in views})
+            selected = {}
+            for (_, _, task), (item, _, rows) in latest.items():
+                invalid = rows["counts"]["invalid"] if isinstance(rows, dict) else any(r["status"] == "invalid" for r in rows)
+                if invalid and item["status"] in ITEM_DONE:
+                    selected.setdefault(item["index"], []).append(task)
+            if not selected:
+                raise ValueError("当前模型已结束的评测中没有可重跑的无效题")
+            for item in record["items"]:
+                if item["index"] in selected:
+                    chosen = set(selected[item["index"]])
+                    ordered = [task for task in item.get("tasks") or [] if task in chosen]
+                    ordered += [task for task in selected[item["index"]] if task not in ordered]
+                    self.profiles.prepare_requeue(record, item, ordered, resume=True)
+            self.profiles.save(record)
+        self.profiles.wake()
+        return public_profile(record)
+
+    def set_global_auto_rerun(self, enabled):
+        if not self.manager:
+            raise ValueError(READ_ONLY)
+        return self.profiles.set_global_auto_rerun(enabled)
 
     def _unfinished_tasks(self, item):
         tasks = list(item.get("tasks") or [])
@@ -1855,6 +1888,20 @@ class Workbench:
         if not self.manager:
             raise ValueError(READ_ONLY)
         return self.datasets.start(request, runtime_env(), str(RUNTIME_ROOT))
+
+    def configure_judge(self, request):
+        if not self.manager:
+            raise ValueError(READ_ONLY)
+        if not isinstance(request, dict) or set(request) != {"suite", "model"}:
+            raise ValueError("请指定评测集和评委模型")
+        suite = suites.get(request["suite"])
+        if suite.runner != suites.HARBOR_LOCAL or not getattr(suites.adapter_module(suite), "JUDGE", None):
+            raise ValueError(suite.name + " 无需评委模型")
+        model = request["model"]
+        if model is not None and not any(m["id"] == model for m in self.manager.catalog()["judge_models"]):
+            raise ValueError("请选择目录中支持评分的模型")
+        with self.manager.lock:
+            return datasets.configure_judge(self.manager.config_path, suite, model)
 
     def configure_dataset(self, request) -> Dict[str, Any]:
         if not self.manager:

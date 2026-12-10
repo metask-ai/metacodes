@@ -948,6 +948,8 @@ def session_id(trial_dir: Path) -> Optional[str]:
 def trial_detail(trial_dir: Path) -> Dict[str, Any]:
     """Everything the trial page shows: the row, the trajectory, tests and logs."""
 
+    from . import trace_analysis
+
     row = trial_row(trial_dir)
     result = read_json(trial_dir / "result.json") or {}
     exception = result.get("exception_info") or {}
@@ -979,11 +981,13 @@ def trial_detail(trial_dir: Path) -> Dict[str, Any]:
             if is_agent and record_pos < len(traj_records):
                 meta = traj_records[record_pos]
                 record_pos += 1
+            raw_args = call.get("arguments") or {}
             calls.append(
                 {
                     "id": call.get("tool_call_id"),
                     "name": name,
-                    "arguments": clip(call.get("arguments") or {}, 3000),
+                    "arguments": clip(raw_args, 3000),
+                    "action": trace_analysis.analyze_tool_call(name, raw_args),
                     "elapsed_ms": (calls_by_id.get(call.get("tool_call_id")) or {}).get("elapsed_ms"),
                     "redundant": bool(meta and meta["redundant"]),
                     "is_error": bool(meta and meta["is_error"]),

@@ -1,9 +1,8 @@
 use super::Command;
+use super::DuringReply;
 use crate::app::Effect;
 use crate::app::UiState;
 use crate::app::reports;
-use crate::app::reports::Purpose;
-use crate::kernel::Slot;
 use crate::transcript::CellKind;
 
 pub const COMMAND: Command = Command {
@@ -11,6 +10,7 @@ pub const COMMAND: Command = Command {
     description: "Show or set reasoning effort",
     takes_args: true,
     run,
+    during_reply,
 };
 
 fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
@@ -40,10 +40,22 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
         );
         return vec![Effect::Redraw];
     }
-    let request = serde_json::json!({ "reasoning_effort": effort }).to_string();
-    vec![reports::ask(
-        Purpose::Effort(Some(effort.to_string())),
-        Slot::SetReasoningEffort,
-        request,
-    )]
+    if state.is_generating() {
+        state.pending_effort = Some(effort.to_string());
+        state.transcript.push(
+            CellKind::Notice,
+            &format!("→ reasoning effort {effort} once this reply finishes"),
+        );
+        state.transcript.scroll_to_bottom();
+        return vec![Effect::Redraw];
+    }
+    vec![reports::effort_request(effort)]
+}
+
+fn during_reply(args: &str) -> DuringReply {
+    if args.is_empty() {
+        DuringReply::Now
+    } else {
+        DuringReply::NextTurn
+    }
 }

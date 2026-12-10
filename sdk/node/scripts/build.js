@@ -78,7 +78,7 @@ let generated = null;
 if (process.platform === 'win32') {
   generated = fs.mkdtempSync(path.join(os.tmpdir(), 'metacodes-addon-'));
   fs.writeFileSync(path.join(generated, 'host_api.h'), hostApiHeader(fs.readFileSync(addon, 'utf8')));
-  args.push('-I', generated);
+  args.push('-target', 'native-windows-msvc', '-I', generated);
 } else {
   args.push('-fPIC', '-pthread');
   if (process.platform === 'darwin') args.push('-Wl,-undefined,dynamic_lookup');

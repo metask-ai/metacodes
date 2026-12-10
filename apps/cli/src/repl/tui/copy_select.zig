@@ -99,7 +99,7 @@ pub fn handle(gpa: std.mem.Allocator, region: *RenderRegion, key: input.Key) Out
             const osc = osc52(gpa, text) catch return .consumed;
             defer gpa.free(osc);
             region.emitTerminal(osc);
-            return .{ .copied = noticeFor(copyNative(gpa, text), g_tmux_clipboard.load(.acquire)) };
+            return .{ .copied = noticeFor(copyNative(gpa, text), g_tmux_clipboard.load(.acquire), charCount(text)) };
         },
     }
 }
@@ -131,9 +131,17 @@ pub const TmuxClipboard = enum(u8) { unknown, passes_on, drops };
 
 var g_tmux_clipboard = std.atomic.Value(TmuxClipboard).init(.unknown);
 
-pub fn noticeFor(copied_natively: bool, tmux: TmuxClipboard) CopyNotice {
-    if (copied_natively) return .system_clipboard;
-    return if (tmux == .drops) .tmux_dropped else .terminal_clipboard;
+pub fn noticeFor(copied_natively: bool, tmux: TmuxClipboard, chars: usize) CopyNotice {
+    if (copied_natively) return .{ .system_clipboard = chars };
+    return if (tmux == .drops) .tmux_dropped else .{ .terminal_clipboard = chars };
+}
+
+pub fn charCount(text: []const u8) usize {
+    var n: usize = 0;
+    for (text) |b| {
+        if (b & 0xC0 != 0x80) n += 1;
+    }
+    return n;
 }
 
 pub fn tmuxClipboard(set_clipboard: []const u8) TmuxClipboard {
@@ -180,10 +188,17 @@ fn cursorAt(row: u16) input.Key {
 }
 
 test "the copy notice says where the text went: the system clipboard, the terminal, or a tmux that drops it" {
-    try testing.expectEqual(CopyNotice.system_clipboard, noticeFor(true, .drops));
-    try testing.expectEqual(CopyNotice.terminal_clipboard, noticeFor(false, .unknown));
-    try testing.expectEqual(CopyNotice.terminal_clipboard, noticeFor(false, .passes_on));
-    try testing.expectEqual(CopyNotice.tmux_dropped, noticeFor(false, .drops));
+    try testing.expectEqual(CopyNotice{ .system_clipboard = 2 }, noticeFor(true, .drops, 2));
+    try testing.expectEqual(CopyNotice{ .terminal_clipboard = 2 }, noticeFor(false, .unknown, 2));
+    try testing.expectEqual(CopyNotice{ .terminal_clipboard = 2 }, noticeFor(false, .passes_on, 2));
+    try testing.expectEqual(CopyNotice.tmux_dropped, noticeFor(false, .drops, 2));
+}
+
+test "the copy notice counts characters, not bytes" {
+    try testing.expectEqual(@as(usize, 1), charCount("x"));
+    try testing.expectEqual(@as(usize, 11), charCount("SELECTME-42"));
+    try testing.expectEqual(@as(usize, 4), charCount("中文字符"));
+    try testing.expectEqual(@as(usize, 3), charCount("a✓b"));
 }
 
 test "tmux's set-clipboard passes an application's OSC 52 on only when it is on; anything unreadable counts as passing" {
@@ -192,7 +207,7 @@ test "tmux's set-clipboard passes an application's OSC 52 on only when it is on;
     try testing.expectEqual(TmuxClipboard.drops, tmuxClipboard("off"));
     try testing.expectEqual(TmuxClipboard.unknown, tmuxClipboard(""));
     try testing.expectEqual(TmuxClipboard.unknown, tmuxClipboard("invalid option: set-clipboard"));
-    try testing.expectEqual(CopyNotice.terminal_clipboard, noticeFor(false, tmuxClipboard("")));
+    try testing.expectEqual(CopyNotice{ .terminal_clipboard = 1 }, noticeFor(false, tmuxClipboard(""), 1));
 }
 
 test "drag: press asks for the cursor, release with the answer selects anchor to focus" {

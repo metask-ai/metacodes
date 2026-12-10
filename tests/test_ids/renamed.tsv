@@ -109,3 +109,4 @@ py:CutCommandTest.test_the_cut_finalizes_agentcore_and_tells_the_reviewer	py:Cut
 py:CutCommandTest.test_the_second_cut_of_an_unchanged_agentcore_reuses_it	py:CutCommandTest.test_an_unchanged_agentcore_has_nothing_to_cut
 py:ArchiveTests.test_a_development_sdk_refuses_a_release_tag	py:ArchiveTests.test_a_development_sdk_refuses_an_agentcore_release_tag
 py:ArchiveTests.test_stable_sdk_archives_only_from_the_main_release_that_builds_it	py:ArchiveTests.test_stable_sdk_archives_only_at_its_own_tag
+zig:U11 parity: execLine 在真 App 上的 config mutation 语义(mode/vim/compact)	zig:U11 parity: execLine 在真 App 上的 config mutation 语义(mode/compact)
