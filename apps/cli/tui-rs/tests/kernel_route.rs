@@ -88,6 +88,11 @@ impl Boot {
     }
 
     fn start(self) -> Started {
+        forget_the_gateway_list_this_process_holds();
+        self.start_with_what_this_process_holds()
+    }
+
+    fn start_with_what_this_process_holds(self) -> Started {
         let state = &self.sandbox.state;
         for name in ["config.json", ".env", ".env.example", "auth.json"] {
             let _ = std::fs::remove_file(state.join(name));
@@ -1713,7 +1718,7 @@ fn forget_the_gateway_list_this_process_holds() {
         .aimed_at_mock()
         .env("METACODES_PROVIDER", "deepseek")
         .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
-        .start();
+        .start_with_what_this_process_holds();
     s.kernel()
         .call(&Call::Json(
             Slot::AuthLogout,
@@ -1725,7 +1730,6 @@ fn forget_the_gateway_list_this_process_holds() {
 #[test]
 fn the_picker_on_a_metask_sign_in_waits_for_the_gateway_and_never_lists_the_built_in_models() {
     locked(|| {
-        forget_the_gateway_list_this_process_holds();
         let gateway = MockProvider::start(vec![Step::LateJson(
             Duration::from_millis(1500),
             GATEWAY_MODELS.into(),
@@ -1757,7 +1761,6 @@ fn the_picker_on_a_metask_sign_in_waits_for_the_gateway_and_never_lists_the_buil
 #[test]
 fn the_picker_lists_another_providers_models_at_once_while_the_metask_gateway_is_asked() {
     locked(|| {
-        forget_the_gateway_list_this_process_holds();
         let gateway = MockProvider::start(vec![Step::LateJson(
             Duration::from_millis(1500),
             GATEWAY_MODELS.into(),
@@ -1789,7 +1792,6 @@ fn the_picker_lists_another_providers_models_at_once_while_the_metask_gateway_is
 #[test]
 fn a_metask_gateway_that_cannot_be_reached_is_said_in_the_picker_without_the_built_in_models() {
     locked(|| {
-        forget_the_gateway_list_this_process_holds();
         let mut session = signed_in_to(&MockProvider::start(Vec::new()));
         session["gateway_url"] = json!("http://127.0.0.1:1");
         let mut s = Boot::new()
@@ -1848,7 +1850,6 @@ fn until_the_list_is_asked_of(gateway: &MockProvider) {
 #[test]
 fn a_gateway_list_that_arrives_after_the_sign_out_does_not_stand_for_a_later_sign_in() {
     locked(|| {
-        forget_the_gateway_list_this_process_holds();
         let first = MockProvider::start(vec![Step::LateJson(
             Duration::from_millis(1500),
             GATEWAY_MODELS.into(),
@@ -1894,7 +1895,6 @@ const NOT_SIGNED_IN: &str = "not signed in";
 #[test]
 fn a_session_file_the_kernel_answers_not_signed_in_for_is_said_instead_of_the_built_in_models() {
     locked(|| {
-        forget_the_gateway_list_this_process_holds();
         let mut s = Boot::new()
             .aimed_at_mock()
             .env("METACODES_PROVIDER", "deepseek")
@@ -1924,7 +1924,6 @@ fn a_session_file_the_kernel_answers_not_signed_in_for_is_said_instead_of_the_bu
 #[test]
 fn a_metask_gateway_that_never_answers_its_tls_handshake_ends_the_pickers_wait() {
     locked(|| {
-        forget_the_gateway_list_this_process_holds();
         let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
         let port = silent.local_addr().expect("address").port();
         let mut session = signed_in_to(&MockProvider::start(Vec::new()));
