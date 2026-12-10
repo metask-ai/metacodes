@@ -552,3 +552,78 @@ with its own shortcuts) still sent `0d` with the entry only in the Default
 profile's file. The key spelling rules come from VS Code's own keybinding
 parser (in the 1.105 bundle): modifiers first, `+` or `-` between, so
 `shift-enter` counts and `enter+shift` names no key.
+
+### Reaching a Terminal that is already running
+
+Whether the mapping can reach a running Terminal, so that nobody has to quit
+it, is measured by `scripts/apple_terminal_keys.py`, which keeps the method
+above in the repository. It opens Terminal windows that record the bytes their
+tty receives, presses the keys with System Events (`--keys manual` asks you to
+press them instead), and sends its AppleScript from a window inside Terminal,
+which is where metacodes would send it from. System Events presses a key only
+after it has seen that Terminal is the frontmost application and the probe
+window its front window; otherwise the key is not sent and the run ends. That
+needs the Accessibility permission (System Settings › Privacy & Security) for
+the application the script was started from.
+
+```sh
+python3 scripts/apple_terminal_keys.py probe --out <dir>
+python3 scripts/apple_terminal_keys.py reload-experiment --real-terminal --out <dir>
+python3 scripts/apple_terminal_keys.py restore --out <dir>
+python3 scripts/apple_terminal_keys.py table <dir>/results.json
+```
+
+`probe` prints what Shift+Return, Return and other keys send in a new window,
+for checking any later change to the settings. `reload-experiment` tries three
+ways to get Shift+Return into a running Terminal, then puts the settings back
+and compares them with the backup it took first:
+
+1. write the profile with the mapping to a `.terminal` file and `open` it, so
+   Terminal imports it and opens a window with it;
+2. then point the tab that was already open at the imported profile
+   (`set current settings of <tab> to settings set "<name>"`) and, with
+   `--set-default`, make that profile the default and startup profile for as
+   long as it takes to open a window;
+3. as the control, add the mapping with `defaults import`, as
+   `/terminal-setup` does, and point the tab at the profile of that name.
+
+It works on a temporary copy of the default profile (`metacodes-key-probe-…`)
+and leaves the profiles you have alone; `--base default` tests the default
+profile itself and is meant for a machine that is thrown away afterwards.
+Ctrl+C and SIGTERM end a run through the same undo. The undo deletes only
+the profiles the run brought in: the names it wrote down before each import,
+names with its prefix, and the numbered copies Terminal made of those
+(`Homebrew 1`). The default and startup selection is set back only while it
+points at one of them. Any other new profile or selection, such as one you
+made meanwhile, is left as it is and listed in the results. `restore` does
+the same for a run that was killed; it closes no windows. A run closes a window only when
+every tab in it is one it opened: with "Prefer tabs when opening documents"
+set to Always (System Settings › Desktop & Dock) its tabs join one of your
+windows, and they are then left open and listed. `--restart-terminal` asks
+Terminal to quit by AppleScript; no key is sent to make it. The
+`Apple Terminal key probe` workflow
+(`.github/workflows/apple-terminal-keys.yml`, started by hand) runs `probe` and
+both forms of the experiment on GitHub's macOS 15 and macOS 26 runners and
+reopens Terminal at the end to see what it kept.
+
+"Current tab" and "New window" are the bytes Shift+Return sent right after the
+step, without reopening Terminal: `1b 0d` is the newline, `0d` a plain Return.
+
+So far one thing is measured, on macOS 27.3 (Terminal 2.15): AppleScript sent
+to Terminal from a window inside Terminal, listing the profiles and closing a
+window, ran at once and without an authorization prompt (0.45 s, nobody at the
+machine). The keys were not pressed there: the application the script was
+started from had no Accessibility permission, and System Events refused
+(error -1719).
+
+| macOS | Route | Current tab | New window | Authorization prompt | Colours and font | Name given | Undo |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 15 (GitHub runner) | 1. `open` an exported profile with the mapping | not measured yet | | | | | |
+| 15 (GitHub runner) | 2. then switch the tab to it by AppleScript, make it default and startup | not measured yet | | | | | |
+| 15 (GitHub runner) | 3. `defaults import`, then point the tab at the same profile by AppleScript | not measured yet | | | | | |
+| 26 (GitHub runner) | 1. `open` an exported profile with the mapping | not measured yet | | | | | |
+| 26 (GitHub runner) | 2. then switch the tab to it by AppleScript, make it default and startup | not measured yet | | | | | |
+| 26 (GitHub runner) | 3. `defaults import`, then point the tab at the same profile by AppleScript | not measured yet | | | | | |
+| 27.3 (arm64) | 1. `open` an exported profile with the mapping | not measured yet | | | | | |
+| 27.3 (arm64) | 2. then switch the tab to it by AppleScript, make it default and startup | not measured yet | | | | | |
+| 27.3 (arm64) | 3. `defaults import`, then point the tab at the same profile by AppleScript | not measured yet | | | | | |
