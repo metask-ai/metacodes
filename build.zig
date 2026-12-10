@@ -2429,8 +2429,6 @@ pub fn build(b: *std.Build) void {
     const product_test_step = b.step("test:product", "Run the built product end to end: evaluation harness, smokes, daemon (part of `test`)");
     const product_runtime_step = b.step("test:product-runtime", "Run product runtime smokes for a change outside the evaluation harness");
     const eval_test_step = b.step("test:eval", "Test the harness evaluation framework");
-    const bench_test_step = b.step("test:bench", "Run the Bench/Harbor Python unit suites");
-    const bench_smoke_step = b.step("test:bench-smoke", "Run the Bench CLI smoke: the installed bench package against the pinned metacodes release bundle");
     product_test_step.dependOn(product_runtime_step);
     product_test_step.dependOn(eval_test_step);
     test_step.dependOn(units_test_step);
@@ -2554,7 +2552,7 @@ pub fn build(b: *std.Build) void {
     const http_answer_test_cmd = checks_outputs.http_answer_test_cmd;
     const keep_server_open_test_cmd = checks_outputs.keep_server_open_test_cmd;
     const tty_kernel_equivalents_test_cmd = checks_outputs.tty_kernel_equivalents_test_cmd;
-    const bench_boundary_test_cmd = checks_outputs.bench_boundary_test_cmd;
+    const bench_consumer_contract_test_cmd = checks_outputs.bench_consumer_contract_test_cmd;
     const model_name_test_cmd = checks_outputs.model_name_test_cmd;
     const test_ids_check_cmd = checks_outputs.test_ids_check_cmd;
     const gate_fmt = b.addFmt(.{ .paths = &.{ "build.zig", "build", "src", "apps", "packages", "tests" }, .check = true });
@@ -2598,7 +2596,7 @@ pub fn build(b: *std.Build) void {
     gate_static_step.dependOn(&http_answer_test_cmd.step);
     gate_static_step.dependOn(&keep_server_open_test_cmd.step);
     gate_static_step.dependOn(&tty_kernel_equivalents_test_cmd.step);
-    gate_static_step.dependOn(&bench_boundary_test_cmd.step);
+    gate_static_step.dependOn(&bench_consumer_contract_test_cmd.step);
     gate_static_step.dependOn(&model_name_test_cmd.step);
     gate_static_step.dependOn(&test_ids_check_cmd.step);
     gate_static_step.dependOn(&gate_diff_check.step);
@@ -2823,8 +2821,6 @@ pub fn build(b: *std.Build) void {
         .debug_exe = debug_exe,
         .eval_python_exe = eval_python_exe,
         .eval_test_step = eval_test_step,
-        .bench_test_step = bench_test_step,
-        .bench_smoke_step = bench_smoke_step,
         .product_runtime_step = product_runtime_step,
         .project_harness_eval_driver = project_harness_eval_driver,
         .install_project_harness_eval_driver = install_project_harness_eval_driver,

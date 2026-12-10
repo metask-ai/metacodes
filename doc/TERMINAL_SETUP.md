@@ -3,22 +3,39 @@
 In the metacodes prompt, Enter submits and Shift+Enter starts a new line;
 Ctrl+Enter starts one too where the terminal reports it apart from Enter. A
 terminal can only report Shift+Enter when it tells it apart from Enter, and
-not every terminal does. When the footer says `\ + ⏎ for newline`, Shift+Enter
-submits in this terminal; ending a line with `\` and pressing Enter inserts the
-line break instead. `/terminal-setup` (or `metacodes terminal-setup`) fixes
-that where the terminal's own settings can. Further down: [selecting text with
+not every terminal does. Ctrl+J starts a new line with no setup: a terminal
+sends it as the line feed byte (`0a`), which is not the byte Enter sends
+(`0d`). Ctrl+M sends `0d` and submits. When the footer says
+`ctrl + j for newline` or `\ + ⏎ for newline`, Shift+Enter submits in this
+terminal; the footer names the key that inserts the line break instead
+([the footer hint](#the-footer-hint)), and ending a line with `\` and pressing
+Enter always does.
+`/terminal-setup` (or `metacodes terminal-setup`) makes Shift+Enter work where
+the terminal's own settings can. Further down: [selecting text with
 the mouse](#selecting-text-with-the-mouse) while metacodes runs,
 [multiplexers and remote sessions](#multiplexers-and-remote-sessions) (tmux,
 GNU screen, Zellij, mosh, SSH), and [stopping it and dumb
 terminals](#stopping-it-and-dumb-terminals).
 
-| Terminal | Shift+Enter without setup | What `/terminal-setup` does |
-| --- | --- | --- |
-| iTerm2, WezTerm, Ghostty, kitty, Warp | newline (metacodes turns on the Kitty keyboard protocol) | nothing; says so |
-| Other terminals that answer the keyboard-protocol query at startup | newline | nothing; says so (in the TUI, which has the answer) |
-| Apple Terminal | submits | maps Shift+Return in the default profile |
-| VS Code, Cursor, Windsurf, VSCodium, other VS Code builds | submits | adds a `keybindings.json` entry |
-| tmux, anything else | depends on the terminal | explains the manual setup; changes nothing |
+| Terminal | Shift+Enter without setup | Ctrl+J | What `/terminal-setup` does |
+| --- | --- | --- | --- |
+| iTerm2, WezTerm, Ghostty, kitty, Warp | newline (metacodes turns on the Kitty keyboard protocol) | newline | nothing; says so |
+| Other terminals that answer the keyboard-protocol query at startup | newline | newline | nothing; says so (in the TUI, which has the answer) |
+| Apple Terminal | submits | newline | maps Shift+Return in the default profile |
+| VS Code, Cursor, Windsurf, VSCodium, other VS Code builds | submits | newline where the editor passes the key on (see below) | adds a `keybindings.json` entry |
+| tmux, anything else | depends on the terminal | newline | explains the manual setup; changes nothing |
+
+A line feed reaches the prompt as a line break however it arrives: typed as
+Ctrl+J, sent by a terminal for Shift+Enter (Warp does without the keyboard
+protocol), or written to the terminal by a script. A script that drives the
+prompt ends a message with a carriage return (`\r`, what Enter sends), not
+with `\n`. Line input is unchanged: a piped line, and a line typed on a dumb
+terminal, still end at the line feed and are sent.
+
+VS Code binds Ctrl+J to View: Toggle Panel on Windows and Linux, and its
+terminal keeps the keys of that command for the editor, so there Ctrl+J may
+not reach metacodes until the binding is changed (inferred from VS Code's
+default settings, not measured).
 
 Both setups make Shift+Enter send Esc followed by Return (`ESC CR`, the bytes
 `1b 0d`), which metacodes reads as a newline. It is the sequence Claude Code's
@@ -63,7 +80,7 @@ settings changes.
 
 - **Restart Terminal afterwards.** Terminal reads its profiles when it starts:
   until you quit it (⌘Q) and open it again, this window and any new one still
-  send a plain Return. The footer keeps saying `\ + ⏎` until then.
+  send a plain Return. The footer says `ctrl + j for newline` until then.
 - **A profile without its own key map gets a copy of the built-in one.** A
   profile's key map replaces Terminal's built-in map as a whole, so a map
   holding only Shift+Return would turn off F1–F20, Shift+arrows and
@@ -214,7 +231,9 @@ a newline.`; a VS Code build answers `Done. Shift+Enter inserts a newline in
 this terminal now.` When setup leaves the terminal alone or fails (Shift+Enter
 is bound to something else already, a file cannot be written), it prints what
 `/terminal-setup` prints for that, the session starts, and the question is not
-asked again.
+asked again. The interface that starts next gets the newline key as the answer
+left it ([the footer hint](#the-footer-hint)): `shift-enter` in a VS Code
+build, `ctrl-j:restart-terminal` in Apple Terminal until it is reopened.
 
 The answers are in `<state root>/terminal-setup/offer.json`, beside
 `installed.json`, one entry per terminal: `apple-terminal`, and `vscode:<build>`
@@ -254,7 +273,8 @@ session that `metacodes` handed to it, because `metacodes` has asked by then.
 
 ## Other terminals
 
-Bind Shift+Enter in the terminal's own settings to send `ESC CR` (often written
+Ctrl+J starts a new line as it is. For Shift+Enter, bind it in
+the terminal's own settings to send `ESC CR` (often written
 `\e\r` or `\u001b\r`). For Alacritty (`alacritty.toml`):
 
 ```toml
@@ -268,8 +288,10 @@ Inside tmux, Shift+Enter reaches metacodes only when tmux forwards modified
 keys: set `extended-keys on` (see [tmux](#tmux) below). metacodes reads both
 forms tmux sends them in, its default `ESC [27;2;13~` and the CSI u form
 `ESC [13;2u` of `extended-keys-format csi-u`. metacodes cannot see that
-setting, so inside tmux the footer says `\ + ⏎ for newline` even when tmux
-forwards the keys.
+setting, so inside tmux the footer says `ctrl + j for newline` even when tmux
+forwards the keys; the default interface changes it to `shift + ⏎ for newline`
+once a Shift+Enter arrives. Ctrl+J needs none of this: tmux passes it on as it
+is.
 
 ## Turning the keyboard protocol off
 
@@ -281,10 +303,10 @@ startup. Leaving, handing the terminal to `$EDITOR`, and being stopped and
 continued (`kill -STOP`, then `kill -CONT`) then send nothing for them either.
 Use it when keys come out garbled, or not at all, with the protocol on, as
 they can in some terminals or behind a multiplexer that rewrites them.
-Shift+Enter then submits in the terminals of the table's first two rows: end a
-line with `\` and press Enter, or bind Shift+Enter to `ESC CR` as above. The
-footer says `\ + ⏎ for newline`, `/doctor` shows the protocol as off and why,
-and `/terminal-setup` says the variable is set.
+Shift+Enter then submits in the terminals of the table's first two rows: press
+Ctrl+J, end a line with `\` and press Enter, or bind Shift+Enter to `ESC CR` as
+above. The footer says `ctrl + j for newline`, `/doctor` shows the protocol as
+off and why, and `/terminal-setup` says the variable is set.
 
 ## The footer hint
 
@@ -297,11 +319,18 @@ now is not the one that was running at setup (setup records it even when run
 from another terminal), and the mapping is still in one of the profiles it
 changed.
 
-Otherwise the built-in interface (`--zig-tui`) says `ctrl + j for newline`, and
-`\ + ⏎ for newline` where Ctrl+J cannot be counted on either: in a VS Code
-build on Windows or Linux without the binding (inferred, not measured: VS Code
-binds Ctrl+J to its panel there), with `METACODES_NO_PROBE` set, and without a
-state directory.
+Otherwise it says `ctrl + j for newline`, and `\ + ⏎ for newline` where Ctrl+J
+cannot be counted on either: in a VS Code build on Windows or Linux without
+the binding (inferred, not measured: VS Code binds Ctrl+J to its panel there),
+with `METACODES_NO_PROBE` set, without a state directory, and in
+`metacodes-tui` started on its own, without `metacodes`.
+
+Both interfaces start from the same answer and only ever move it to
+`shift + ⏎`. The default interface also does so once a Shift+Enter key arrives
+and, on Windows, from the start in Windows Terminal outside VS Code and SSH;
+until the first message it shows a line above the input box with the key and
+what would make Shift+Enter work. The built-in interface (`--zig-tui`) does so
+on a Windows console whose key records type text.
 
 `metacodes terminal-setup --newline-state` prints the part of that answer the
 terminal's settings give, as one word, and changes nothing. The keyboard
@@ -320,7 +349,9 @@ answered.
 
 `metacodes` works this out before it hands the terminal to `metacodes-tui` and
 passes it on in `METACODES_TUI_NEWLINE`, in the same spelling; whatever the
-variable held before is replaced.
+variable held before is replaced. `metacodes-tui` reads the variable and takes
+it out of its environment, and after `/terminal-setup` changes something it
+asks `metacodes terminal-setup --newline-state` again.
 
 ## Selecting text with the mouse
 
@@ -472,7 +503,7 @@ the terminal about the keyboard protocol at startup instead of knowing it by
 name; the question goes through SSH to the terminal you see. On a slow link
 the answer can come after metacodes stopped waiting for it at startup
 (120 ms); the protocol is turned on when it arrives, and until then
-Shift+Enter submits and the footer says `\ + ⏎ for newline`. Drag-to-copy
+Shift+Enter submits and the footer says `ctrl + j for newline`. Drag-to-copy
 reaches your clipboard only through OSC 52 (see above).
 
 ## Stopping it and dumb terminals

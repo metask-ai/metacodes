@@ -11,7 +11,12 @@ pub const INTRO: &str = "metacodes understands your codebase, makes edits with y
 pub const FOOTER: &str = "←/→ or tab to switch · ↑/↓ to scroll · Esc to close";
 pub const DISMISSED: &str = "Help dialog dismissed";
 
-pub fn lines(help: &HelpDialog, cols: u16, rows: u16) -> Vec<Line<'static>> {
+pub fn lines(
+    help: &HelpDialog,
+    newline: crate::term::newline::Newline,
+    cols: u16,
+    rows: u16,
+) -> Vec<Line<'static>> {
     let mut p = Pane::new(cols as usize);
     p.rule();
     tabs(&mut p, help.tab);
@@ -22,7 +27,7 @@ pub fn lines(help: &HelpDialog, cols: u16, rows: u16) -> Vec<Line<'static>> {
             p.blank();
             p.title("Shortcuts");
             let grid_cols = (p.cols.saturating_sub(1)).min(u16::MAX as usize) as u16;
-            for line in super::shortcut_lines(grid_cols) {
+            for line in super::shortcut_lines(newline, grid_cols) {
                 if line.is_empty() {
                     continue;
                 }

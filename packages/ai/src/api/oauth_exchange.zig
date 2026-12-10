@@ -17,6 +17,7 @@ const http_status = @import("http_status.zig");
 const http_connection = @import("http_connection.zig");
 const metask_oauth = @import("metask_oauth.zig");
 const deadline_race = @import("deadline_race.zig");
+const name_lookup = @import("platform").name_lookup;
 const log = @import("metacodes-base").util.log;
 
 pub const Slug = ids.Slug;
@@ -135,7 +136,7 @@ fn postOnce(
 ) oauth.OAuthError!Answer {
     const uri = std.Uri.parse(grant.url) catch return error.RefreshFailed;
 
-    var client = std.http.Client{ .allocator = allocator, .io = io };
+    var client = std.http.Client{ .allocator = allocator, .io = name_lookup.cancelable(io) };
     defer client.deinit();
 
     const headers = [_]std.http.Header{

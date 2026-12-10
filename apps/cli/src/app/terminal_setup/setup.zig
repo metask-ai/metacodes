@@ -344,7 +344,7 @@ fn runIn(arena: std.mem.Allocator, ctx: Context, req: Request, out: *std.Io.Writ
         },
         .native => |name| {
             if (ctx.env.no_keyboard_enhancement) {
-                say(out, "Terminal: {s}. With the protocol off, Shift+Enter arrives as a plain Return and submits: unset the variable for a newline from Shift+Enter, or end a line with \\ and press Enter.", .{name});
+                say(out, "Terminal: {s}. With the protocol off, Shift+Enter arrives as a plain Return and submits: unset the variable for a newline from Shift+Enter, or press Ctrl+J, or end a line with \\ and press Enter.", .{name});
                 return .{ .outcome = .unchanged };
             }
             say(out, "Terminal: {s}. It reports Shift+Enter distinctly and metacodes turns its keyboard protocol on there: Shift+Enter already inserts a newline. Nothing to set up.", .{name});
@@ -353,7 +353,7 @@ fn runIn(arena: std.mem.Allocator, ctx: Context, req: Request, out: *std.Io.Writ
         .tmux => {
             say(out, "Terminal: tmux. metacodes cannot configure tmux, and the terminal around it is not visible from here.", .{});
             say(out, "Run /terminal-setup in that terminal outside tmux if it needs setup. For Shift+Enter inside tmux, tmux must forward extended keys in CSI u form (see `extended-keys` and `extended-keys-format` in tmux(1)).", .{});
-            say(out, "Without it, end a line with \\ and press Enter for a newline.", .{});
+            say(out, "Without it, press Ctrl+J for a newline, or end a line with \\ and press Enter.", .{});
             return .{ .outcome = .refused };
         },
         .other => |name| {
@@ -365,7 +365,7 @@ fn runIn(arena: std.mem.Allocator, ctx: Context, req: Request, out: *std.Io.Writ
             say(out, "To get a newline from Shift+Enter, bind Shift+Enter in the terminal's own settings to send Esc followed by Return (the bytes 1b 0d, often written \\e\\r or \\u001b\\r); metacodes reads that as a newline.", .{});
             say(out, "  Alacritty (alacritty.toml): [[keyboard.bindings]] key = \"Return\", mods = \"Shift\", chars = \"\\u001b\\r\"", .{});
             say(out, "Apple Terminal and VS Code (or Cursor, Windsurf, VSCodium) can be set up from here: metacodes terminal-setup --terminal apple-terminal|vscode|cursor|windsurf|vscodium.", .{});
-            say(out, "Until then, end a line with \\ and press Enter for a newline.", .{});
+            say(out, "Until then, press Ctrl+J for a newline, or end a line with \\ and press Enter.", .{});
             return .{ .outcome = .unchanged };
         },
     };

@@ -7,6 +7,7 @@ pub mod console_mouse;
 pub mod env;
 pub mod input;
 pub mod interrupt;
+pub mod newline;
 pub mod probe;
 #[cfg(unix)]
 pub mod rescue;

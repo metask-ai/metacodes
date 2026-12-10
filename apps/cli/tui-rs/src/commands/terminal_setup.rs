@@ -1,6 +1,8 @@
 use super::Command;
 use crate::app::Effect;
 use crate::app::UiState;
+use crate::kernel::Kernel;
+use crate::term::newline::Newline;
 
 pub const COMMAND: Command = Command {
     name: "terminal-setup",
@@ -29,6 +31,18 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
     }
+}
+
+pub const NEWLINE_STATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+pub fn newline_state<K: Kernel + ?Sized>(
+    kernel: &mut K,
+    state_root: Option<&std::path::Path>,
+) -> Option<Newline> {
+    let args = ["terminal-setup".to_string(), "--newline-state".to_string()];
+    let answer =
+        crate::kernel::cli_stdout(kernel, &args, state_root, NEWLINE_STATE_TIMEOUT).ok()?;
+    Newline::parse(answer.trim())
 }
 
 pub const CLI_RESTORE: &str = "metacodes terminal-setup --restore";

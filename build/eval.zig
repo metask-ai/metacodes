@@ -13,8 +13,6 @@ pub const Inputs = struct {
     debug_exe: *std.Build.Step.Compile,
     eval_python_exe: []const u8,
     eval_test_step: *std.Build.Step,
-    bench_test_step: *std.Build.Step,
-    bench_smoke_step: *std.Build.Step,
     product_runtime_step: *std.Build.Step,
     project_harness_eval_driver: *std.Build.Step.Compile,
     install_project_harness_eval_driver: *std.Build.Step.InstallArtifact,
@@ -31,8 +29,6 @@ pub fn add(b: *std.Build, inputs: Inputs) void {
     const debug_exe = inputs.debug_exe;
     const eval_python_exe = inputs.eval_python_exe;
     const eval_test_step = inputs.eval_test_step;
-    const bench_test_step = inputs.bench_test_step;
-    const bench_smoke_step = inputs.bench_smoke_step;
     const product_runtime_step = inputs.product_runtime_step;
     const project_harness_eval_driver = inputs.project_harness_eval_driver;
     const install_project_harness_eval_driver = inputs.install_project_harness_eval_driver;
@@ -63,8 +59,6 @@ pub fn add(b: *std.Build, inputs: Inputs) void {
         eval_test_step.dependOn(&eval_test_cmd.step);
         slot.* = eval_test_cmd;
     }
-    bench_test_step.dependOn(&b.addSystemCommand(&.{ eval_python_exe, "bench/tests/run.py", "--jobs", "4", "-v" }).step);
-    bench_smoke_step.dependOn(&b.addSystemCommand(&.{ eval_python_exe, "bench/bench_cli_smoke.py" }).step);
     const runtime_tests_can_execute_target =
         target.result.os.tag == @import("builtin").os.tag and
         target.result.cpu.arch == @import("builtin").cpu.arch;

@@ -117,6 +117,7 @@ SPECIAL = {
     "enter": b"\r",
     "shift_enter": b"\x1b[13;2u",  # CSI u
     "ctrl_enter": b"\x1b[13;5u",
+    "ctrl_j": b"\n",
     "backspace": b"\x7f",
     "ctrl_h": b"\x08",
     "left": b"\x1b[D",

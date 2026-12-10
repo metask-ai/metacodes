@@ -821,7 +821,7 @@ fn readUnmarkedPaste(in_fd: c_int, parser: *input_mod.KeyParser, gate: *const an
 fn typePasted(st: ?*QState, real_n: usize, key: input_mod.Key) bool {
     const c: u8 = switch (key) {
         .char => |c| c,
-        .enter, .tab => ' ',
+        .enter, .shift_enter, .tab => ' ',
         else => return false,
     };
     const s = st orelse return false;
