@@ -561,6 +561,7 @@ test "#1285 a report to a name the resolver never answers fails at its deadline 
     try testing.expectEqualStrings("TimedOut", outcome.failed);
     try testing.expect(waited_ms >= deadline_ms - 50);
     try testing.expect(waited_ms < deadline_ms + 3_000);
+    try stalled.awaitAsked(io, 1);
     try testing.expectEqual(@as(u32, 1), stalled.asked());
     try testing.expectEqual(@as(u32, 1), name_lookup.inFlight());
 
