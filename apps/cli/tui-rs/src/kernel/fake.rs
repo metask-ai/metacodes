@@ -76,6 +76,7 @@ pub struct Script {
     pub pace: Option<Pace>,
     pub cycle: bool,
     pub startup: Option<Duration>,
+    pub refuse_new_session: Option<String>,
 }
 
 impl Script {
@@ -83,6 +84,7 @@ impl Script {
         let mut steps = Vec::new();
         let mut pace = None;
         let mut startup = None;
+        let mut refuse_new_session = None;
         for (no, raw) in source.lines().enumerate() {
             let line = raw.trim_end_matches('\r');
             if line.trim().is_empty() || line.starts_with('#') {
@@ -98,6 +100,10 @@ impl Script {
                 "startup" => {
                     let ms = rest.trim().parse().map_err(|_| err("bad startup"))?;
                     startup = Some(Duration::from_millis(ms));
+                    continue;
+                }
+                "refuse-new-session" => {
+                    refuse_new_session = Some(unescape(rest));
                     continue;
                 }
                 "user" => Step::User(unescape(rest)),
@@ -182,6 +188,7 @@ impl Script {
             pace,
             cycle: false,
             startup,
+            refuse_new_session,
         })
     }
 
@@ -191,6 +198,7 @@ impl Script {
             pace: None,
             cycle: false,
             startup: None,
+            refuse_new_session: None,
         });
         script.cycle = true;
         script
@@ -318,6 +326,7 @@ pub struct FakeKernel {
 
 impl FakeKernel {
     pub fn new(script: Script, pace: Pace, sink: KernelSink) -> Self {
+        let refuse_new_session = script.refuse_new_session.clone();
         let mut kernel = Self {
             script,
             next: 0,
@@ -355,7 +364,7 @@ impl FakeKernel {
             readiness: super::ReadinessCheck::Unsupported,
             offers_error: "Unsupported".to_string(),
             refuse_run: None,
-            refuse_new_session: None,
+            refuse_new_session,
             refuse_cancel: None,
             refuse_agent_output: None,
             refuse_mode: None,

@@ -223,6 +223,38 @@ fn a_failed_resume_keeps_the_current_session() {
 }
 
 #[test]
+fn a_new_session_that_cannot_be_set_up_keeps_the_current_one() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let extra = sandbox.dir.path().canonicalize().unwrap().join("extra");
+        std::fs::create_dir_all(&extra).unwrap();
+        let provider = MockProvider::start(vec![
+            Step::Text("记住了".into()),
+            Step::Text("还记得".into()),
+        ]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.additional_dirs = vec![extra.display().to_string()];
+        let mut kernel = RealKernel::start(cfg, sink).expect("start");
+        run(&mut kernel, &mut inbox, "pineapple");
+        let before = kernel.session_id();
+        assert!(before.is_some());
+
+        std::fs::remove_dir(&extra).unwrap();
+        let err = kernel.new_session().expect_err("the directory is gone");
+        assert!(err.contains("invalid_directory"), "{err}");
+
+        run(&mut kernel, &mut inbox, "mango");
+        let bodies = provider.bodies();
+        assert_eq!(bodies.len(), 2);
+        let texts = kernel_support::user_texts(&bodies[1]);
+        assert!(texts.iter().any(|t| t.contains("pineapple")), "{texts:#?}");
+        assert!(texts.iter().any(|t| t.contains("mango")), "{texts:#?}");
+        assert_eq!(kernel.session_id(), before);
+    });
+}
+
+#[test]
 fn removing_a_provider_without_a_definition_is_refused_with_a_code_the_host_reads() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();

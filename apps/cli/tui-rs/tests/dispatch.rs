@@ -538,7 +538,12 @@ fn slash_commands_run_from_the_registry() {
     );
 
     let fx = type_and_submit(&mut d, "/clear");
-    assert_eq!(fx, vec![Effect::NewSession, Effect::ClearAndRedraw]);
+    assert_eq!(fx, vec![Effect::NewSession]);
+    assert_eq!(last(&d), (CellKind::User, "/clear".into()));
+    assert!(d.state.transcript.cells().len() > 2);
+    let now = d.state.clock;
+    let fx = dispatch(&mut d.state, Event::SessionCleared(Ok(())), now);
+    assert_eq!(fx, vec![Effect::ClearAndRedraw]);
     let kinds: Vec<_> = d.state.transcript.cells().iter().map(|c| c.kind).collect();
     assert_eq!(kinds, vec![CellKind::Banner, CellKind::User]);
 
