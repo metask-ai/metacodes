@@ -51,6 +51,18 @@ In the terminal UI, `/login` and `/login metask` do the same. A Metask API key
 works too: `METASK_API_KEY` in your shell or in `<state root>/.env`, or
 `metacodes login --api-key <key>`.
 
+**Which model a start uses.** A start that uses the Metask sign-in or names
+Metask (`--provider metask`, `METACODES_PROVIDER=metask`, `.env`) and chooses
+no model takes the first model of the gateway's model list. It reads the list
+when it starts, waits for it at most 5 seconds, and keeps a copy on this
+machine; when the gateway does not answer it uses that copy, and with neither
+the terminal UI opens without a model (choose one with `/model`) while `-p`,
+`serve` and `--web` stop with exit 2. Pass `--model` to choose one. A key used
+without naming Metask (`--api-key`, or `METASK_API_KEY` alone) still starts on
+the CLI's default model. Naming the `anthropic` alias instead of `metask`
+(`--provider anthropic`, `METACODES_PROVIDER=anthropic`) with no model starts
+on the first built-in model, `claude-opus-4-6`, and reads no model list.
+
 **Signed in already?** Then `metacodes login` says so and changes nothing,
 also without a terminal, and `/login` says so and keeps the sign-in unless
 you choose *Sign in again*.
@@ -68,7 +80,8 @@ uses and why (it never prints a key or a token); `metacodes doctor` checks
 the state root and the files' permissions.
 
 **Sign out.** `metacodes logout` (or `/logout`) revokes the session at Metask,
-removes both files, and forgets a default model that was a Metask one. A
+removes both files, deletes the copy of the model list kept on this machine,
+and forgets a default model that was a Metask one. A
 `METASK_API_KEY` left in your shell or `.env` is named, not removed.
 
 ### Using a manager's login on an SSH node
@@ -81,7 +94,7 @@ The manager and its running CLI share a refresh lock and read the latest
 session before renewing it. Both account tokens stay on the manager.
 
 On the manager, configure the node as an
-[SSH executor](../bench/BENCH_WORKBENCH.md#execution-machines) and verify its SSH host
+[SSH executor](https://github.com/metask-ai/metacodes-bench/blob/main/bench/BENCH_WORKBENCH.md#execution-machines) and verify its SSH host
 key. Start the share with a dedicated pairing file for this node. The
 manager uses OpenSSL to create a private pairing file and an adjacent
 `node-b.env.identity` directory on first use. Keep that directory on the

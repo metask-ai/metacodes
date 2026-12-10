@@ -44,12 +44,16 @@ pub const Key = struct {
     digest: [16]u8,
 
     pub fn of(base_url: []const u8, auth: std.http.Header) Key {
+        return ofParts(&.{base_url}, auth.name, &.{auth.value});
+    }
+
+    pub fn ofParts(base_url: []const []const u8, auth_name: []const u8, auth_value: []const []const u8) Key {
         var h = std.crypto.hash.sha2.Sha256.init(.{});
-        h.update(base_url);
+        for (base_url) |part| h.update(part);
         h.update(&.{0});
-        h.update(auth.name);
+        h.update(auth_name);
         h.update(&.{0});
-        h.update(auth.value);
+        for (auth_value) |part| h.update(part);
         var full: [32]u8 = undefined;
         h.final(&full);
         return .{ .digest = full[0..16].* };
@@ -333,6 +337,13 @@ test "models cache: a miss: expired, from the future, another credential, anothe
         .data = "{\"schema_version\":2,\"fetched_at\":1000,\"base_url\":\"" ++ URL ++ "\",\"body\":\"{}\"}",
     });
     try testing.expect(load(testing.allocator, root, key, URL, 1000, TTL_SECONDS) == null);
+}
+
+test "models cache: a key built from parts is the key of the joined endpoint and credential header" {
+    const joined = Key.of("http://127.0.0.1:9/v1/models", .{ .name = "authorization", .value = "Bearer sk-one" });
+    const parted = Key.ofParts(&.{ "http://127.0.0.1:9", "/v1/models" }, "authorization", &.{ "Bearer ", "sk-one" });
+    try testing.expect(joined.eql(parted));
+    try testing.expect(!joined.eql(Key.ofParts(&.{"http://127.0.0.1:9/v1/models"}, "authorization", &.{ "Bearer ", "sk-two" })));
 }
 
 test "models cache: the file never holds the credential" {

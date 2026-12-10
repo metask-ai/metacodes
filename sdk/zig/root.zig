@@ -278,8 +278,12 @@ pub const SessionApi = struct {
         return self.raw.destroy.?;
     }
     pub fn runInputConstrained(self: SessionApi) ?types.SessionRunInputConstrainedFnV1 {
-        if (self.raw.struct_size < @sizeOf(types.SessionApiV1)) return null;
+        if (self.raw.struct_size < 80) return null;
         return self.raw.run_input_constrained;
+    }
+    pub fn abortShell(self: SessionApi) ?types.SessionAbortShellFnV1 {
+        if (self.raw.struct_size < 88) return null;
+        return self.raw.abort_shell;
     }
 
     pub fn runInput(self: SessionApi) types.SessionRunInputFnV1 {

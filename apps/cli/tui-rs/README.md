@@ -27,7 +27,7 @@ through its C ABI; without it, it only runs against a scripted fake kernel.
 | `src/route/` | Provider route at start: flags, environment, `config.json`, stored credentials |
 | `src/transcript/` | Transcript cells, tool cards, per-width layout |
 | `src/view/` | Pure rendering of a `UiState` into a ratatui frame; dialogs; theme |
-| `src/term/` | Terminal setup and restore, keyboard protocol, input, clipboard, Windows console |
+| `src/term/` | Terminal setup and restore, keyboard protocol, input, clipboard, Windows console, the newline key the launcher handed over (`newline.rs`) |
 | `src/text/` | Display width, wrapping, Markdown |
 | `agentcore-sys/` | Build-time shim over an AgentCore bundle's `bindings/rust` sources; links the bundle's static library |
 
@@ -58,6 +58,20 @@ install's `etc/metacodes/install.json` records, else `~/.metacodes`. The
 route and its credential come from the flags, the provider environment
 variables, `config.json` and the stored logins, by the built-in interface's
 rules ([doc/LOCAL_CONFIG.md](../../../doc/LOCAL_CONFIG.md)).
+
+The launcher says which key inserts a newline in this terminal in
+`METACODES_TUI_NEWLINE`: `shift-enter`, `ctrl-j` or `backslash`, then
+optionally `:` and why Shift+Enter is not the key yet (`setup-available`,
+`restart-terminal`, `vscode-remote`, `tmux`). The TUI reads the variable and
+removes it from its environment, so no child process inherits it. The footer,
+the shortcut list and the `Newline:` line of `/doctor` name that key, and
+until the first message a line above the input box names it with the reason.
+From then on the key only moves to Shift+Enter: when the keyboard protocol is
+on outside tmux, once a Shift+Enter key arrives, or from the start on Windows
+when `WT_SESSION` is set outside VS Code and SSH. After `/terminal-setup`
+changes something, the TUI asks `metacodes terminal-setup --newline-state`
+for the state again. Without the variable the key is `\` then Enter and the
+line above the box is not shown.
 
 When stdin is not a terminal, `TERM` is `dumb`, or the full screen cannot start
 (a Windows console without VT processing, for example), the TUI draws nothing

@@ -292,6 +292,7 @@ pub enum Event {
     },
     ShellDone(Result<String, String>),
     TerminalSetupDone(Result<String, String>),
+    NewlineState(Option<crate::term::newline::Newline>),
     Feedback(feedback::Done),
     PermissionModeSet {
         mode: String,
@@ -337,6 +338,7 @@ pub enum Effect {
     },
     RunShell(String),
     TerminalSetup(Vec<String>),
+    AskNewlineState,
     Feedback(feedback::Job),
     SetPermissionMode(String),
     PersistAllowRule {
@@ -414,7 +416,7 @@ pub struct UiState {
     pub queued: Vec<Queued>,
     pub next_local: u64,
     pub debug_keys: bool,
-    pub shift_newline: bool,
+    pub newline: crate::term::newline::NewlineHint,
     pub segment_cell: Option<usize>,
     pub continue_cell: Option<usize>,
     pub tool_cells: HashMap<String, usize>,
@@ -519,7 +521,7 @@ impl UiState {
             queued: Vec::new(),
             next_local: 1,
             debug_keys: false,
-            shift_newline: false,
+            newline: crate::term::newline::NewlineHint::default(),
             segment_cell: None,
             continue_cell: None,
             tool_cells: HashMap::new(),
@@ -646,7 +648,11 @@ impl UiState {
         } else if self.paste_hint && !self.is_generating() {
             Some(Notice::dim("Ctrl+Y to paste deleted text", width))
         } else {
-            None
+            let (key, reason) = self.newline.before_first_message()?;
+            Some(Notice {
+                text: Cow::Owned(fit_notice(view::newline_notice(key, reason), width)),
+                tone: NoticeTone::Dim,
+            })
         }
     }
 
@@ -676,6 +682,7 @@ impl UiState {
             verb
         };
         self.mcp.acknowledge();
+        self.newline.first_message_sent = true;
         self.phase = Phase::Generating(Generating {
             started: self.clock,
             verb,
@@ -785,6 +792,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         Event::Key(key) => {
             if key.kind != KeyEventKind::Release {
                 state.copied = None;
+                if key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::SHIFT) {
+                    state.newline.shift_enter_works = true;
+                }
             }
             dispatch_key(state, key, now)
         }
@@ -1033,6 +1043,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         Event::Feedback(done) => feedback::done(state, done),
         Event::TerminalSetupDone(result) => {
             let kitty = state.kitty;
+            let succeeded = result.is_ok();
             let (kind, text) = match result {
                 Ok(text) => (
                     CellKind::CommandResult,
@@ -1048,6 +1059,16 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             };
             state.transcript.push(kind, text);
             state.transcript.scroll_to_bottom();
+            if succeeded {
+                vec![Effect::AskNewlineState, Effect::Redraw]
+            } else {
+                vec![Effect::Redraw]
+            }
+        }
+        Event::NewlineState(answer) => {
+            if let Some(newline) = answer {
+                state.newline.handed = Some(newline);
+            }
             vec![Effect::Redraw]
         }
         Event::ShellDone(result) => {

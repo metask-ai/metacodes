@@ -886,6 +886,33 @@ const Reader = struct {
     }
 };
 
+pub fn representableEqual(a: []const message.Message, b: []const message.Message) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        if (left.role != right.role or left.blocks.len != right.blocks.len) return false;
+        for (left.blocks, right.blocks) |x, y| if (!representableBlockEqual(x, y)) return false;
+    }
+    return true;
+}
+
+fn representableBlockEqual(a: message.Block, b: message.Block) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .text => |bytes| std.mem.eql(u8, bytes, b.text),
+        .tool_use => |tool| std.mem.eql(u8, tool.id, b.tool_use.id) and
+            std.mem.eql(u8, tool.name, b.tool_use.name) and
+            std.mem.eql(u8, tool.input, b.tool_use.input),
+        .tool_result => |result| std.mem.eql(u8, result.tool_use_id, b.tool_result.tool_use_id) and
+            std.mem.eql(u8, result.content, b.tool_result.content) and
+            result.is_error == b.tool_result.is_error,
+        .thinking => |bytes| std.mem.eql(u8, bytes, b.thinking),
+        .image => |image| std.mem.eql(u8, image.media_type, b.image.media_type) and
+            std.mem.eql(u8, image.data, b.image.data),
+        .reasoning_item => |item| std.mem.eql(u8, item.model, b.reasoning_item.model) and
+            std.mem.eql(u8, item.json, b.reasoning_item.json),
+    };
+}
+
 fn writeMessage(writer: *Writer, item: message.Message) Error!void {
     const role: u8 = switch (item.role) {
         .user => 1,
@@ -1781,6 +1808,104 @@ test "tag-7 块内的非法 UTF-8 → Corrupt(与 rev-16 解码器一致,不冒�
     const fixture = try revision16TagSevenFixture(allocator, "r\xff.pd");
     defer allocator.free(fixture);
     try std.testing.expectError(error.Corrupt, decodeFixture(allocator, fixture));
+}
+
+const RepresentableVariant = enum {
+    base,
+    unrepresented,
+    role,
+    block_count,
+    tag,
+    text,
+    tool_use_id,
+    tool_name,
+    tool_input,
+    result_id,
+    result_content,
+    result_error,
+    thinking,
+    image_type,
+    image_data,
+    reasoning_model,
+    reasoning_json,
+    message_count,
+};
+
+fn representableFixture(allocator: std.mem.Allocator, variant: RepresentableVariant) !Conversation {
+    var conversation = Conversation.init(allocator);
+    errdefer conversation.deinit();
+    var first = [_]message.Block{.{ .text = if (variant == .text) "hellO" else "hello" }};
+    var second = [_]message.Block{
+        if (variant == .tag) .{ .text = "reasoning" } else .{ .thinking = if (variant == .thinking) "reasoninG" else "reasoning" },
+        .{ .tool_use = .{
+            .id = if (variant == .tool_use_id) "call-2" else "call-1",
+            .name = if (variant == .tool_name) "Write" else "Read",
+            .input = if (variant == .tool_input) "{\"path\":\"b\"}" else "{\"path\":\"a\"}",
+        } },
+        .{ .reasoning_item = .{
+            .model = if (variant == .reasoning_model) "model-b" else "model-a",
+            .json = if (variant == .reasoning_json) "{\"id\":2}" else "{\"id\":1}",
+        } },
+    };
+    var third = [_]message.Block{
+        .{ .tool_result = .{
+            .tool_use_id = if (variant == .result_id) "call-2" else "call-1",
+            .content = if (variant == .result_content) "fail" else "ok",
+            .is_error = variant == .result_error,
+            .delivered = variant == .unrepresented,
+        } },
+        .{ .image = .{
+            .media_type = if (variant == .image_type) "image/jpeg" else "image/png",
+            .data = if (variant == .image_data) "QkFE" else "R09P",
+        } },
+    };
+    const items = [_]message.Message{
+        .{
+            .role = if (variant == .role) .assistant else .user,
+            .blocks = &first,
+            .delivered = variant == .unrepresented,
+            .origin = if (variant == .unrepresented) .host else .participant,
+        },
+        .{ .role = .assistant, .blocks = if (variant == .block_count) second[0..2] else &second, .delivered = variant == .unrepresented },
+        .{ .role = .user, .blocks = &third },
+    };
+    for (items[0..if (variant == .message_count) 2 else 3]) |item| {
+        const owned = try item.dupe(allocator);
+        conversation.append(owned) catch |err| {
+            owned.deinit(allocator);
+            return err;
+        };
+    }
+    return conversation;
+}
+
+test "representableEqual ignores what the checkpoint codec drops and compares everything it keeps" {
+    const allocator = std.testing.allocator;
+    var base = try representableFixture(allocator, .base);
+    defer base.deinit();
+    for (std.enums.values(RepresentableVariant)) |variant| {
+        var other = try representableFixture(allocator, variant);
+        defer other.deinit();
+        const expect_equal = variant == .base or variant == .unrepresented;
+        try std.testing.expectEqual(expect_equal, representableEqual(base.messages.items, other.messages.items));
+        try std.testing.expectEqual(expect_equal, representableEqual(other.messages.items, base.messages.items));
+    }
+}
+
+test "representableEqual covers every field of the types the checkpoint codec writes" {
+    const Expect = struct {
+        fn fields(comptime T: type, comptime names: []const []const u8) !void {
+            const actual = std.meta.fieldNames(T);
+            try std.testing.expectEqual(names.len, actual.len);
+            inline for (names, actual) |name, field| try std.testing.expectEqualStrings(name, field);
+        }
+    };
+    try Expect.fields(message.Message, &.{ "role", "blocks", "delivered", "origin" });
+    try Expect.fields(message.Block, &.{ "text", "tool_use", "tool_result", "thinking", "image", "reasoning_item" });
+    try Expect.fields(message.ToolUse, &.{ "id", "name", "input" });
+    try Expect.fields(message.ToolResult, &.{ "tool_use_id", "content", "is_error", "delivered" });
+    try Expect.fields(message.Image, &.{ "media_type", "data" });
+    try Expect.fields(message.ReasoningItem, &.{ "model", "json" });
 }
 
 test "cleared user image drops durable checkpoint usage and roundtrips as text placeholder" {

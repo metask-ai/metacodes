@@ -405,16 +405,19 @@ fn is_undo_key(key: &KeyEvent) -> bool {
 }
 
 fn is_newline_key(key: &KeyEvent) -> bool {
-    key.code == KeyCode::Enter
-        && (key.modifiers.contains(KeyModifiers::SHIFT)
-            || key.modifiers.contains(KeyModifiers::ALT)
-            || key.modifiers.contains(KeyModifiers::CONTROL))
+    match key.code {
+        KeyCode::Enter => key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL),
+        KeyCode::Char('j') => key.modifiers == KeyModifiers::CONTROL,
+        _ => false,
+    }
 }
 
 fn is_submit_key(key: &KeyEvent) -> bool {
     match key.code {
         KeyCode::Enter => true,
-        KeyCode::Char('j' | 'm') => key.modifiers == KeyModifiers::CONTROL,
+        KeyCode::Char('m') => key.modifiers == KeyModifiers::CONTROL,
         _ => false,
     }
 }

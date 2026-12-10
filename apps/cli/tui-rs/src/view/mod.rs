@@ -33,6 +33,10 @@ use crate::app::NoticeTone;
 use crate::app::Phase;
 use crate::app::UiState;
 use crate::composer::complete;
+use crate::term::newline::Fallback;
+use crate::term::newline::Newline;
+use crate::term::newline::NewlineHint;
+use crate::term::newline::Reason;
 use crate::text::truncate_to_width;
 use crate::transcript::tool_card;
 
@@ -65,7 +69,12 @@ pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> 
         return Some(dialog::lines(state, width));
     }
     if let Some(help) = &state.help_dialog {
-        return Some(help::lines(help, width, state.height));
+        return Some(help::lines(
+            help,
+            state.newline.current(),
+            width,
+            state.height,
+        ));
     }
     if let Some(dialog) = &state.login_dialog {
         return Some(login::lines(dialog, width));
@@ -114,7 +123,7 @@ pub fn layout(state: &UiState) -> Areas {
         .desired_height(input_width)
         .clamp(1, MAX_INPUT_ROWS);
     let footer_rows = if state.help_open {
-        shortcut_lines(width).len() as u16
+        shortcut_lines(state.newline.current(), width).len() as u16
     } else {
         1 + agents::switcher_lines(state, width).len() as u16
     };
@@ -344,7 +353,7 @@ fn render_body(state: &UiState, frame: &mut Frame) {
     draw_lines(frame.buffer_mut(), areas.menu.intersection(area), &menu);
     let status = areas.status.intersection(area);
     if state.help_open {
-        let lines: Vec<Line<'static>> = shortcut_lines(state.width)
+        let lines: Vec<Line<'static>> = shortcut_lines(state.newline.current(), state.width)
             .into_iter()
             .map(|l| Line::styled(l, theme::dim()))
             .collect();
@@ -361,59 +370,78 @@ fn render_body(state: &UiState, frame: &mut Frame) {
     draw_lines(frame.buffer_mut(), status, &lines);
 }
 
-pub const SHORTCUTS: [&str; 13] = [
-    "! for shell mode",
-    "/ for commands",
-    "@ for file paths",
-    "double tap esc to clear input",
-    "shift + tab to cycle modes",
-    "ctrl + o to choose a model",
-    "ctrl + t to toggle tasks",
-    "\\ + return for newline",
-    "ctrl + _ to undo",
-    "ctrl + r to search history",
-    "ctrl + g to edit in $EDITOR",
-    "ctrl + x ctrl + o for transcript",
-    "pgup / pgdn, home / end in lists",
-];
+pub type Shortcuts = [&'static str; 13];
+
+const fn shortcut_list(newline: &'static str) -> Shortcuts {
+    [
+        "! for shell mode",
+        "/ for commands",
+        "@ for file paths",
+        "double tap esc to clear input",
+        "shift + tab to cycle modes",
+        "ctrl + o to choose a model",
+        "ctrl + t to toggle tasks",
+        newline,
+        "ctrl + _ to undo",
+        "ctrl + r to search history",
+        "ctrl + g to edit in $EDITOR",
+        "ctrl + x ctrl + o for transcript",
+        "pgup / pgdn, home / end in lists",
+    ]
+}
+
+pub const SHORTCUTS: Shortcuts = shortcut_list("\\ + return for newline");
+
+pub fn shortcuts(newline: Newline) -> Shortcuts {
+    match newline {
+        Newline::ShiftEnter => shortcut_list("shift + ⏎ or \\ + ⏎ for newline"),
+        Newline::Fallback(Fallback::CtrlJ, _) => shortcut_list("ctrl + j or \\ + ⏎ for newline"),
+        Newline::Fallback(Fallback::Backslash, _) => SHORTCUTS,
+    }
+}
+
 const SHORTCUT_GAP: usize = 2;
 
 fn shortcut_rows(ncol: usize) -> usize {
     SHORTCUTS.len().div_ceil(ncol)
 }
 
-fn shortcut_column_width(ncol: usize, col: usize) -> usize {
+fn shortcut_column_width(list: &Shortcuts, ncol: usize, col: usize) -> usize {
     let rows = shortcut_rows(ncol);
     (0..rows)
-        .filter_map(|r| SHORTCUTS.get(col * rows + r))
+        .filter_map(|r| list.get(col * rows + r))
         .map(|s| s.width())
         .max()
         .unwrap_or(0)
 }
 
-pub fn shortcut_columns(cols: usize) -> usize {
+pub fn shortcut_columns(newline: Newline, cols: usize) -> usize {
+    let list = shortcuts(newline);
     (2..=3)
         .rev()
         .find(|&n| {
             2 + (0..n)
-                .map(|c| shortcut_column_width(n, c) + if c + 1 < n { SHORTCUT_GAP } else { 0 })
+                .map(|c| {
+                    shortcut_column_width(&list, n, c) + if c + 1 < n { SHORTCUT_GAP } else { 0 }
+                })
                 .sum::<usize>()
                 <= cols
         })
         .unwrap_or(1)
 }
 
-pub fn shortcut_lines(cols: u16) -> Vec<String> {
-    let ncol = shortcut_columns(cols as usize);
+pub fn shortcut_lines(newline: Newline, cols: u16) -> Vec<String> {
+    let list = shortcuts(newline);
+    let ncol = shortcut_columns(newline, cols as usize);
     let rows = shortcut_rows(ncol);
     (0..rows)
         .map(|r| {
             let mut line = String::from("  ");
             for c in 0..ncol {
-                let entry = SHORTCUTS.get(c * rows + r).copied().unwrap_or("");
+                let entry = list.get(c * rows + r).copied().unwrap_or("");
                 line.push_str(entry);
-                if c + 1 < ncol && (c + 1) * rows + r < SHORTCUTS.len() {
-                    let pad = shortcut_column_width(ncol, c) + SHORTCUT_GAP - entry.width();
+                if c + 1 < ncol && (c + 1) * rows + r < list.len() {
+                    let pad = shortcut_column_width(&list, ncol, c) + SHORTCUT_GAP - entry.width();
                     line.push_str(&" ".repeat(pad));
                 }
             }
@@ -819,11 +847,63 @@ fn mode_title_or_default(mode: &str) -> &'static str {
     }
 }
 
-pub fn newline_hint(state: &UiState) -> &'static str {
-    if state.shift_newline {
-        "shift + ⏎ for newline"
-    } else {
-        "\\ + ⏎ for newline"
+fn fallback_keys(key: Fallback) -> &'static str {
+    match key {
+        Fallback::CtrlJ => "ctrl + j",
+        Fallback::Backslash => "\\ + ⏎",
+    }
+}
+
+pub fn newline_keys(newline: Newline) -> &'static str {
+    match newline {
+        Newline::ShiftEnter => "shift + ⏎",
+        Newline::Fallback(key, _) => fallback_keys(key),
+    }
+}
+
+fn newline_reason(reason: Reason) -> &'static str {
+    match reason {
+        Reason::SetupAvailable => "/terminal-setup makes shift + ⏎ work here",
+        Reason::RestartTerminal => "shift + ⏎ works after you quit Terminal (⌘Q) and reopen it",
+        Reason::VscodeRemote => {
+            "shift + ⏎ needs a key binding on your local machine: /terminal-setup"
+        }
+        Reason::Tmux => "shift + ⏎ needs \"set -s extended-keys on\" in tmux",
+    }
+}
+
+fn newline_reason_within_80_columns(reason: Reason) -> Option<&'static str> {
+    match reason {
+        Reason::RestartTerminal => Some("quit Terminal (⌘Q) and reopen it for shift + ⏎"),
+        Reason::VscodeRemote => Some("shift + ⏎ needs a local key binding: /terminal-setup"),
+        Reason::SetupAvailable | Reason::Tmux => None,
+    }
+}
+
+pub fn newline_hint(state: &UiState) -> String {
+    format!("{} for newline", newline_keys(state.newline.current()))
+}
+
+pub fn newline_notice(key: Fallback, reason: Option<Reason>) -> Vec<String> {
+    let plain = format!("{} for newline", fallback_keys(key));
+    let mut forms = Vec::new();
+    if let Some(reason) = reason {
+        forms.push(format!("{plain} · {}", newline_reason(reason)));
+        if let Some(shorter) = newline_reason_within_80_columns(reason) {
+            forms.push(format!("{plain} · {shorter}"));
+        }
+    }
+    forms.push(plain);
+    forms
+}
+
+pub fn newline_report(hint: &NewlineHint) -> String {
+    let newline = hint.current();
+    match newline {
+        Newline::Fallback(_, Some(reason)) => {
+            format!("{} · {}", newline_keys(newline), newline_reason(reason))
+        }
+        Newline::ShiftEnter | Newline::Fallback(_, None) => newline_keys(newline).to_string(),
     }
 }
 

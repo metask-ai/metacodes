@@ -468,6 +468,7 @@ test "login worker: a sign-in runs on the profile it was given, every field, wit
         .pages = &.{.{ .id = Slug.lit("worker"), .label = "Worker test", .url = "http://127.0.0.1:1/keys" }},
     };
     source.key_grant = @import("../provider/profiles/openrouter.zig").KEY_GRANT;
+    source.start_choice = .named_only;
     const fields = @typeInfo(provider_profile.ProviderProfile).@"struct".fields;
     // A field ProviderProfile gains fails here until this profile sets it, so
     // the check below covers it too.

@@ -429,6 +429,68 @@ test "provider factory limits inherit and defaults remain provider specific" {
     try std.testing.expectEqual(@as(u32, 4096), openai_default.provider().maxTokensFor("unknown"));
 }
 
+test "Host token limits outrank models.toml (and the catalog on the Messages route), the run policy's max_tokens outranks them only on routes that send it, and an undeclared model keeps each route's default" {
+    const a = std.testing.allocator;
+    var catalog = @import("catalog.zig").Catalog.init(a);
+    defer catalog.deinit();
+    try catalog.loadFromModelsListJson("{\"data\":[{\"id\":\"shared\",\"max_tokens\":64000,\"max_input_tokens\":1048576}]} ");
+    var context = @import("model_context.zig").ModelContext.init(a);
+    defer context.deinit();
+    context.parse("[models]\n\"shared\" = 400000\n\"listed\" = 400000\n");
+    var declarations = try image_capability.Declarations.init(a, &.{
+        .{ .model = "SHARED", .max_input_tokens = 300_000, .max_tokens = 52_000 },
+        .{ .model = "vision", .image_input = true },
+    });
+    defer declarations.deinit();
+
+    inline for (.{ types.ProviderKind.anthropic, .openai, .gemini, .bedrock }) |kind| {
+        var owned = try makeProviderWithOptions(a, kind, .{ .fixed = "test-key" }, "shared", null, .chat_completions, .builtin(), .{
+            .limits = .{ .catalog = &catalog, .model_context = &context },
+            .capability_declarations = declarations,
+        });
+        defer owned.deinit();
+        const provider = owned.provider();
+        try std.testing.expectEqual(@as(u32, 300_000), provider.maxInputTokensFor("shared"));
+        try std.testing.expectEqual(@as(u32, 52_000), provider.maxTokensFor("Shared"));
+        try std.testing.expectEqual(@as(u32, 400_000), provider.maxInputTokensFor("listed"));
+        try std.testing.expect(provider.maxInputTokensFor("vision") != 300_000);
+        try std.testing.expect(provider.host_capabilities != null);
+    }
+
+    inline for (.{ types.ProviderKind.anthropic, .bedrock }) |kind| {
+        var owned = try makeProviderWithOptions(a, kind, .{ .fixed = "test-key" }, "shared", null, .chat_completions, .builtin(), .{
+            .limits = .{ .catalog = &catalog, .model_context = &context, .max_tokens_override = 1234 },
+            .capability_declarations = declarations,
+        });
+        defer owned.deinit();
+        try std.testing.expectEqual(@as(u32, 1234), owned.provider().maxTokensFor("shared"));
+        try std.testing.expectEqual(@as(u32, 300_000), owned.provider().maxInputTokensFor("shared"));
+    }
+
+    inline for (.{ types.ProviderKind.openai, .gemini }) |kind| {
+        var owned = try makeProviderWithOptions(a, kind, .{ .fixed = "test-key" }, "shared", null, .chat_completions, .builtin(), .{
+            .limits = .{ .catalog = &catalog, .model_context = &context, .max_tokens_override = 1234 },
+            .capability_declarations = declarations,
+        });
+        defer owned.deinit();
+        try std.testing.expectEqual(@as(u32, 52_000), owned.provider().maxTokensFor("shared"));
+    }
+
+    const Default = struct { kind: types.ProviderKind, window: u32, output: u32 };
+    inline for (.{
+        Default{ .kind = .anthropic, .window = 200_000, .output = 32_000 },
+        Default{ .kind = .openai, .window = 128_000, .output = 4096 },
+        Default{ .kind = .gemini, .window = 1_048_576, .output = 8192 },
+    }) |expected| {
+        var owned = try makeProviderWithOptions(a, expected.kind, .{ .fixed = "test-key" }, "unlisted", null, .chat_completions, .builtin(), .{
+            .capability_declarations = declarations,
+        });
+        defer owned.deinit();
+        try std.testing.expectEqual(expected.window, owned.provider().maxInputTokensFor("unlisted"));
+        try std.testing.expectEqual(expected.output, owned.provider().maxTokensFor("unlisted"));
+    }
+}
+
 test "a provider owning its route keeps its credential, model and endpoint after the caller's copies are erased" {
     const a = std.testing.allocator;
     inline for (.{ types.ProviderKind.anthropic, .openai }) |kind| {

@@ -30,7 +30,7 @@
 //!     inline_data part,issue #10;图像 **tool_result**(Read 工具)也已做——Gemini 3 系发
 //!     官方 multimodal functionResponse,旧世代发同级 inline_data part,见
 //!     serializeGeminiContent;图像输出/其它媒体仍未做。)
-//!   - **max_tokens/context_window**:output 保持原生 8192 默认(序列化器不发送 max_output_tokens,所以不接 `--max-tokens` override);context window 按 ModelContext 解析,未命中以 1M 兜底。
+//!   - **max_tokens/context_window**:output 取 Host 声明(`host_capabilities`),未声明保持原生 8192 默认(序列化器不发送 max_output_tokens,所以不接 `--max-tokens` 和 run policy 的 max_tokens override;Host 声明只进本地预算);context window 取 Host 声明,再按 ModelContext 解析,未命中以 1M 兜底。
 //!
 //! 取舍登记:keep_alive=false(每请求新连接)——牺牲真后端连接池(省 TLS 握手)换稳定性;
 //! 流式请求被长流独占,池化收益本就小,且当前 per-job client 用法几乎不复用连接。
@@ -118,8 +118,9 @@ pub const GeminiClient = struct {
     /// The provider's model catalog, when the caller has one (owned). Its
     /// image_input declarations override the family table (issue #273).
     catalog: ?catalog_mod.Catalog = null,
-    /// Host declarations about models' image input; they outrank the catalog
-    /// (issue #273). Owned; empty by default.
+    /// Host declarations about models' image input and token limits; they
+    /// outrank the catalog and models.toml (issue #273). Owned; empty by
+    /// default.
     host_capabilities: image_capability.Declarations = .{},
 
     /// Thought signatures of the function calls this client received, by the
@@ -193,6 +194,7 @@ pub const GeminiClient = struct {
     pub fn provider(self: *GeminiClient) provider_mod.Provider {
         return .{
             .ctx = @ptrCast(self),
+            .host_capabilities = &self.host_capabilities,
             .modelFn = &pModel,
             .sendStreamFn = &pSendStream,
             .sendStreamRetryFn = &pSendStreamRetry,
@@ -257,11 +259,12 @@ pub const GeminiClient = struct {
     }
     fn pMaxTokensFor(ctx: *anyopaque, model: []const u8) u32 {
         const self = cast(ctx);
-        _ = model; // Gemini does not serialize max_output_tokens; an override would desync local budgeting.
+        if (self.host_capabilities.maxTokensFor(model)) |declared| return declared;
         return self.max_tokens;
     }
     fn pMaxInputTokensFor(ctx: *anyopaque, model: []const u8) u32 {
         const self = cast(ctx);
+        if (self.host_capabilities.maxInputTokensFor(model)) |declared| return declared;
         if (self.model_context) |mc| if (mc.windowFor(model)) |w| return w;
         return self.context_window;
     }

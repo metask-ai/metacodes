@@ -450,6 +450,7 @@ pub const Host = struct {
             .oauth_token_url = metask_profile.PROFILE.oauth_token_url,
             .oauth_device_authorization_url = metask_profile.PROFILE.oauth_device_authorization_url,
             .oauth_client_id = metask_profile.PROFILE.oauth_client_id,
+            .start_choice = .first_offer,
         };
         try self.registry.checkReplace(built);
         try self.registry.reserve(0);
@@ -1904,4 +1905,21 @@ test "a re-ingested Metask catalog leaves the retired generation readable" {
     for (host.kernel.catalogSnapshot().items()) |item| {
         if (item.provider_id.eqlText("metask")) try std.testing.expectEqualStrings("dev-model", item.request_model_id);
     }
+}
+
+test "a Metask start with no model binds the first model the gateway lists once the list is ingested" {
+    const startup = @import("startup.zig");
+    const a = std.testing.allocator;
+    const host = try Host.create(a);
+    defer host.destroy();
+    const before = try startup.resolve(a, &host.registry, .{ .provider = "metask" });
+    try std.testing.expect(before.failure == .model_unchosen);
+
+    try host.ingestMetask("http://127.0.0.1:9000", "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\"},{\"id\":\"glm-5-air\"}]}", .messages);
+    const after = try startup.resolve(a, &host.registry, .{ .provider = "metask", .base_url = "http://127.0.0.1:9000" });
+    var route = after.route;
+    defer route.deinit();
+    try std.testing.expectEqualStrings("glm-5", route.request_model_id);
+    try std.testing.expectEqualStrings("http://127.0.0.1:9000/v1/messages", route.endpoint_url);
+    try std.testing.expect(!route.model_from_user);
 }

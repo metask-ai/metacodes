@@ -13,6 +13,7 @@ use metacodes_tui::kernel::fake::Script;
 use metacodes_tui::kernel::protections::StallGate;
 use metacodes_tui::route::Secret;
 use metacodes_tui::route::start::Flags;
+use metacodes_tui::term::newline::Newline;
 use metacodes_tui::zig_interface;
 use metacodes_tui::zig_interface::HandBack;
 
@@ -268,6 +269,7 @@ fn hand_back(unsupported: Unsupported, argv: Vec<OsString>) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    let newline = metacodes_tui::term::newline::take_from_process();
     let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
     let args = match parse_os(&argv) {
         Parsed::Run(args) => args,
@@ -293,9 +295,9 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let code = if !args.demo && args.script_path.is_none() {
-        run_kernel(*args)
+        run_kernel(*args, newline)
     } else {
-        run_fake(*args)
+        run_fake(*args, newline)
     };
     if let Some(sig) = metacodes_tui::term::ended_by() {
         metacodes_tui::term::end_like(sig);
@@ -304,7 +306,7 @@ fn main() -> ExitCode {
     code
 }
 
-fn run_fake(args: Args) -> ExitCode {
+fn run_fake(args: Args, newline: Option<Newline>) -> ExitCode {
     let (script, default_pace) = match &args.script_path {
         Some(path) => match std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
@@ -338,6 +340,7 @@ fn run_fake(args: Args) -> ExitCode {
             no_theme: args.no_theme,
             cli_permissions: args.permissions,
             add_dirs: Vec::new(),
+            newline,
         },
         move |sink| {
             if let Some(wait) = script.startup {
@@ -355,7 +358,7 @@ fn run_fake(args: Args) -> ExitCode {
 }
 
 #[cfg(not(feature = "kernel"))]
-fn run_kernel(_: Args) -> ExitCode {
+fn run_kernel(_: Args, _: Option<Newline>) -> ExitCode {
     eprintln!(
         "metacodes-tui: built without the kernel feature; use --demo or --fake-script <file>"
     );
@@ -363,7 +366,7 @@ fn run_kernel(_: Args) -> ExitCode {
 }
 
 #[cfg(feature = "kernel")]
-fn run_kernel(args: Args) -> ExitCode {
+fn run_kernel(args: Args, newline: Option<Newline>) -> ExitCode {
     use metacodes_tui::kernel::real::RealConfig;
     use metacodes_tui::kernel::real::RealKernel;
     use metacodes_tui::route::credentials::Env;
@@ -447,6 +450,7 @@ fn run_kernel(args: Args) -> ExitCode {
             no_theme: args.no_theme,
             cli_permissions: args.permissions,
             add_dirs,
+            newline,
         },
         |sink| {
             RealKernel::start(config, sink).map_err(|e| {

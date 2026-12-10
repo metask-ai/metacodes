@@ -73,6 +73,7 @@ pub const Unbound = union(enum) {
     signed_out,
     directory_unchosen: DirectoryUnchosen,
     preset_unavailable: PresetUnavailable,
+    metask_model_unchosen: []const u8,
 };
 
 pub const PresetUnavailable = struct {
@@ -99,11 +100,16 @@ pub const RouteState = union(enum) {
 /// The banner's model line in the unbound state.
 pub const not_set_line = "not set — /login, or configure .env";
 
+pub const model_unchosen_line = "not set — /model chooses one";
+
 /// The banner's model line: `not set — …`, `<model> · <origin>`, or the model
 /// alone when the origin names nothing. Borrows `model`; may write `buffer`.
 pub fn modelLine(buffer: []u8, state: RouteState, model: []const u8) []const u8 {
     return switch (state) {
-        .unbound => not_set_line,
+        .unbound => |reason| switch (reason) {
+            .metask_model_unchosen => model_unchosen_line,
+            else => not_set_line,
+        },
         .bound => |origin| {
             const label = origin.label() orelse return model;
             return std.fmt.bufPrint(buffer, "{s} · {s}", .{ model, label }) catch model;
@@ -161,6 +167,12 @@ pub fn writeReminder(w: *std.Io.Writer, r: Reminder) std.Io.Writer.Error!void {
         .missing_credential => return writeMissingReminder(w, r),
         .directory_unchosen => |unchosen| return writeDirectoryReminder(w, r, unchosen),
         .preset_unavailable => |preset| return writePresetReminder(w, r, preset),
+        .metask_model_unchosen => |why| {
+            try w.print("No model is chosen: Metask's model list could not be read ({s}).\n", .{why});
+            try w.writeAll("  Choose one:                   /model\n");
+            try w.print("  How to: {s}\n", .{r.guide_url});
+            return;
+        },
     }
     try w.writeAll("  Sign in to Metask:            /login\n");
     if (r.unchosen_local.len > 0 and r.env_path.len > 0) {
@@ -337,6 +349,24 @@ test "the banner names the origin after the model, and says not set when unbound
     // A line that does not fit keeps the model rather than a cut label.
     var small: [8]u8 = undefined;
     try testing.expectEqualStrings("deepseek-v4-pro", modelLine(&small, .{ .bound = .local_config }, "deepseek-v4-pro"));
+}
+
+test "a Metask start with no chosen model and no model list says why and points to /model" {
+    var buffer: [64]u8 = undefined;
+    try testing.expectEqualStrings("not set — /model chooses one", modelLine(&buffer, .{ .unbound = .{ .metask_model_unchosen = "no connection" } }, "x"));
+    const text = try reminderText(.{
+        .reason = .{ .metask_model_unchosen = "no connection" },
+        .env_path = "/s/.env",
+        .template = true,
+        .guide_url = "https://example.test/guide",
+    });
+    defer testing.allocator.free(text);
+    try testing.expectEqualStrings(
+        \\No model is chosen: Metask's model list could not be read (no connection).
+        \\  Choose one:                   /model
+        \\  How to: https://example.test/guide
+        \\
+    , text);
 }
 
 test "the reminder names this install's .env, the template only when it is there, and the guide" {

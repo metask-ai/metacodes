@@ -17,6 +17,54 @@ empty `### Migration`.
 
 ### Added
 
+- `SessionRestoreConfigV1.run_control_flags` (offset 32, from a reserved
+  word; the struct stays 64 bytes) chooses a restored Session's
+  `RUN_CONTROL_*` run controls, for `restore` and for `initialize` with
+  `restore_config`, under the same rules as `SessionCreateConfigV1`: any bit
+  needs a durable Run journal and an unknown bit is `INVALID_ARGUMENT`.
+  Checkpoints carry no run controls; 0 keeps the defaults (#1240).
+- `session.abort_shell` stops a running `run_shell` addressed by
+  `operation_id` (#1243). `run_shell` accepts an optional `operation_id`; a
+  command stopped this way answers `"interrupted":true` and is recorded as
+  `{"interrupted":true}`. `OK` from `abort_shell` only means the signal
+  reached the running command: the `run_shell` result still decides whether
+  it was interrupted, completed or auto-backgrounded. A request without
+  `operation_id` behaves and answers as before. The Zig, Rust, Python and Node
+  bindings expose it as `abortShell` / `abort_shell`.
+- `list_offers` takes `metask`, the credential Metask's model list is read
+  with: `{"via":"session"}` for the stored session, or
+  `{"via":"key","api_key","base_url"}` for a Metask key, whose list comes
+  from that key's own gateway and is kept on the machine under that address
+  and key (#1276). Each listing has one 5 s deadline for the whole list. Every
+  offer object, in `list_offers`, `validate_selection` and
+  `resolve_selection`, carries `start_candidate`: false for the Metask Claude
+  entries compiled into the kernel, which serve only a model the user names,
+  true for listed offers and every other provider's. A Host that starts with
+  no chosen model binds the first `start_candidate` offer and reads a missing
+  field as true. Without `metask` a call behaves as before. A request whose
+  `provider` is the `anthropic` alias marks the compiled entries
+  `start_candidate: true`: a start that names that alias keeps binding the
+  first of them, `claude-opus-4-6`, and lists nothing.
+- `ModelCapabilityV1.profile` (offset 24, from the first reserved word; the
+  struct stays 40 bytes, the second word is `reserved1`) points at a 72-byte
+  `ModelProfileV1` stating a model's `max_input_tokens` and `max_tokens` (0
+  states none; a value over 32 bits is `INVALID_ARGUMENT`). A declared window
+  outranks `<state root>/models.toml`, the provider's listing (read on the
+  Messages route only) and the route's default; it sets the local window
+  check, the automatic and manual compaction thresholds and the tool-result
+  inline budget for the Session's model, every `set_model` target, a
+  `set_route` model, tool-scoped and sub-agent providers and a restore. A
+  declared output limit outranks the listing and the built-in table; on the
+  Messages and Bedrock routes the run policy's `request_overrides.max_tokens`
+  outranks it, and on the OpenAI-compatible and Gemini routes, which send no
+  output limit, it is only the output reserved inside the window.
+  `image_input_code` may be 0, no statement about image input, when the
+  profile states a limit. `describe` adds `max_input_tokens`, `max_tokens`,
+  `per_result_bytes` and `per_turn_bytes` for the current model. The Python
+  (`model_capabilities=`) and Node (`modelCapabilities`) clients take the
+  declarations, image input included. The layout and meaning are those of the
+  `zogien/agent` fork's 0.20.0-fork.1 (#1300); the precedence differs (see
+  Changed).
 - The negotiated Session Control table exposes `export_increment`. Hosts can
   reuse the previously committed message bytes across saves and stream the
   resulting full session into the existing restore API.
@@ -28,6 +76,20 @@ empty `### Migration`.
   `aarch64-windows` bundle gets ripgrep's native ARM64 `rg.exe`, which links
   its C runtime statically, instead of the x86_64 one through Windows' x64
   emulation.
+- A recording restore (`initialize` with `restore_config` and
+  `restore_transcript = 1`) no longer replaces `transcript.jsonl` with an
+  older checkpoint's conversation. When the saved transcript is neither the
+  checkpoint's conversation nor a complete prefix of it, for example because
+  turns were added after the checkpoint, restore is refused with
+  `CHECKPOINT_SUPERSEDED` (35) and writes nothing. When it is the same,
+  restore no longer rewrites it; when it is a prefix, only the checkpoint's
+  records not yet on disk are appended (#1240).
+- A Host's declared window and output limit outrank `<state root>/models.toml`
+  (#1300). The `zogien/agent` fork read `models.toml` first, so a declaration
+  for a model in the table the kernel writes when it is missing was
+  overridden; here the order is the run policy's `request_overrides.max_tokens`
+  (output limit only), the Host declaration, `models.toml`, the provider's
+  listing, then the route's default.
 
 ### Fixed
 
@@ -44,7 +106,7 @@ empty `### Migration`.
   or `/`-carrying component, a DOS device name such as `CON` or `COM1.txt`,
   or a plain spelling longer than `MAX_PATH`) is
   `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT`, and the diagnostic names the
-  field. The ABI layout is unchanged (ABI v1 revision 31) (#1273).
+  field. This fix leaves the ABI layout unchanged (#1273).
 - An MCP Tool call that fails in a way the Run cannot recover from now reaches
   the model as `system_error` with `recoverable: false` and counts toward the
   environment-fault stop: each one is an `environment_fault` event (with
@@ -59,10 +121,64 @@ empty `### Migration`.
   `phase`, `rpc_code`) is unchanged; the outer `code` of the four
   non-recoverable results changes from `other` to `capability_unsupported`
   (`instance_unavailable`, `auth_error`) or `io_error` (`indeterminate`,
-  `child_exit`). The ABI layout is unchanged (ABI v1 revision 31) (#1319).
+  `child_exit`). This fix leaves the ABI layout unchanged (#1319).
 
 ### Migration
 
+- ABI revision 32. Revision 31 shipped in 0.21.0 and 0.21.1, and a library
+  of either rejects a revision-32 Host at discovery: `abi_revision` is 32 in
+  the header (`METASK_AGENTCORE_ABI_REVISION`), the Zig, Rust, Python and Node
+  bindings and the bundle manifest. Rebuild against the header, SDK and
+  library of one revision-32 bundle and update the lock together.
+- `SessionRestoreConfigV1` replaces `reserved[0]` with `run_control_flags`
+  (u32, offset 32) and `reserved1` (u32, offset 36, zero); `reserved` is
+  three words at offset 40. A revision-31 library rejects a nonzero
+  `run_control_flags` as a nonzero reserved word. A Host that zeroes the
+  struct keeps today's run controls. A Zig Host that writes the struct as a
+  literal names `run_control_flags` and `reserved1` and gives `reserved`
+  three words: `SessionRestoreConfigV1` has no field defaults.
+- A recording restore (`initialize` with `restore_config` and
+  `restore_transcript = 1`) can now answer `BUSY`: another process held the
+  saved session's transcript lock past the retries. Nothing was written;
+  retry later. It answers `LOGICAL_SESSION_CONFLICT`, naming the holder's
+  process, when the session is open elsewhere (another process or Runtime
+  holds its exclusive session lock), before it reads or writes the
+  transcript; close the session there and retry. `STATUS_CHECKPOINT_SUPERSEDED` (35) is new: the saved
+  transcript is neither the checkpoint's conversation nor a prefix of it,
+  usually because the session went on after the checkpoint (more turns, a
+  rewind and a turn, a compaction), or because its last record is incomplete
+  or a record does not parse. The restore wrote nothing. Open the saved
+  session instead (`session->create` with `saved_session_id`), or restore
+  the checkpoint without recording (`restore_transcript = 0`), which leaves
+  the transcript alone.
+- The extension-profile Session table is 88 bytes and appends `abort_shell`
+  at offset 80; `run_input_constrained` stays at offset 72, and discovery
+  argument 1 still returns 72 bytes. A binding checks each optional Session
+  slot against its own end offset (80 for `run_input_constrained`, 88 for
+  `abort_shell`), not against the size of its own struct, and treats a null
+  slot as unavailable.
+- `ModelCapabilityV1`'s two reserved words are now `profile` (offset 24) and
+  `reserved1` (offset 32). A Host that zero-fills the entry, or names
+  `reserved` only to zero it, compiles against the new header by dropping that
+  name; nothing else changes until it sets `profile`. A Host built against the
+  `zogien/agent` fork's 0.20.0-fork.1 header uses the same layout, but that
+  header says revision 31: it moves to a revision-32 bundle (header, SDK and
+  library together) and keeps its code. A Host that kept `models.toml` empty
+  so that its declarations would apply no longer needs to.
+- A Host that starts with no chosen model binds the first offer whose
+  `start_candidate` is true instead of the first offer, and reads a missing
+  `start_candidate` as true. The compiled Metask
+  Claude offers are no longer a start's model unless the user names one, or
+  names the `anthropic` alias rather than `metask`.
+- The extension-profile Session Control table is 176 bytes and appends
+  `export_increment` at offset 168 after `rollback_for_retry` (160); discovery
+  argument 1 still returns 144 bytes. A binding checks it against its own end
+  offset (176), as for the Session table's optional slots. A restore of an
+  incremental save (metadata, the committed message stream, then the 32-byte
+  digest) takes `run_control_flags` like any other restore and continues the
+  same message stream; a `rewind_to_user_message`, a compaction or changed
+  limits since the last published save make the next `export_increment` a new
+  baseline (`reused_bytes` 0), so a Host must not keep the old stream past it.
 - A connector that answers `MCP_EXCHANGE_AUTH_ERROR`, `MCP_EXCHANGE_CHILD_EXIT`,
   `MCP_EXCHANGE_INDETERMINATE` or `MCP_EXCHANGE_FATAL` for a condition that
   clears by itself now ends the Run after the third such answer. Answer
