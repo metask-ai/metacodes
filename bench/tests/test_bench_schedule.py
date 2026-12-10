@@ -8,16 +8,56 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from unittest.mock import patch
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from bench.harbor import cli
 from bench.harbor.bench import data, profiles, schedule
 from bench.harbor.bench.runner import RunManager
 from bench.harbor.bench.workbench import Workbench
 from bench.harbor.viewer import server
+from bench.tests.posix_only import POSIX
 from bench.tests.test_bench_workbench import fixture, offline_hugging_face, stop_profiles_and_workers
+
+try:
+    ZoneInfo("America/New_York")
+    _HAS_NY_ZONEINFO = True
+except ZoneInfoNotFoundError:
+    _HAS_NY_ZONEINFO = False
+
+
+class _UsEastern2026(tzinfo):
+    _STD = timedelta(hours=-5)
+    _DST = timedelta(hours=-4)
+
+    def utcoffset(self, dt: datetime | None) -> timedelta:
+        if dt is None:
+            return self._STD
+        t = dt.replace(tzinfo=None)
+        if t < datetime(2026, 3, 8, 2, 0):
+            return self._STD
+        if t < datetime(2026, 3, 8, 3, 0):
+            return self._DST if dt.fold else self._STD
+        if t < datetime(2026, 11, 1, 1, 0):
+            return self._DST
+        if t < datetime(2026, 11, 1, 2, 0):
+            return self._STD if dt.fold else self._DST
+        return self._STD
+
+    def dst(self, dt: datetime | None) -> timedelta:
+        return timedelta(hours=1) if self.utcoffset(dt) == self._DST else timedelta(0)
+
+    def tzname(self, dt: datetime | None) -> str:
+        return "EDT" if self.utcoffset(dt) == self._DST else "EST"
+
+    def fromutc(self, dt: datetime) -> datetime:
+        utc_naive = dt.replace(tzinfo=None)
+        if datetime(2026, 3, 8, 7, 0) <= utc_naive < datetime(2026, 11, 1, 6, 0):
+            return (utc_naive + self._DST).replace(tzinfo=self, fold=0)
+        fold = 1 if datetime(2026, 11, 1, 6, 0) <= utc_naive < datetime(2026, 11, 1, 7, 0) else 0
+        return (utc_naive + self._STD).replace(tzinfo=self, fold=fold)
 
 
 def _utc(year: int, month: int, day: int, hour: int, minute: int = 0, second: int = 0) -> datetime:
@@ -309,7 +349,15 @@ class ScheduleMathTest(unittest.TestCase):
         self.assertFalse(schedule.is_item_due({"start_at": iso}, _utc(2026, 6, 15, 9, 59)))
         self.assertTrue(schedule.is_item_due({"start_at": iso}, _utc(2026, 6, 15, 10, 0)))
 
-    def test_dst_fallback_and_spring_forward_next_transition(self):
+    def test_fixed_iana_timezone_fallback_without_tzdata(self):
+        with patch.object(schedule, "ZoneInfo", side_effect=ZoneInfoNotFoundError("no tzdata")):
+            tz, name = schedule.parse_timezone("Asia/Shanghai")
+            self.assertEqual(name, "Asia/Shanghai")
+            self.assertEqual(tz.utcoffset(_utc(2026, 6, 15, 0, 0)), timedelta(hours=8))
+            with self.assertRaises(ValueError):
+                schedule.parse_timezone("America/New_York")
+
+    def _assert_eastern_dst_transitions(self):
         fallback_state = {
             "paused": False,
             "override_until": None,
@@ -347,6 +395,15 @@ class ScheduleMathTest(unittest.TestCase):
         at_gap = schedule.evaluate(spring_state, at=_utc(2026, 3, 8, 7, 0))
         self.assertTrue(at_gap["running_allowed"])
         self.assertEqual(at_gap["next_pause_at"], "2026-03-08T08:00:00Z")
+
+    def test_dst_fallback_and_spring_forward_with_custom_tzinfo(self):
+        eastern = _UsEastern2026()
+        with patch.object(schedule, "parse_timezone", return_value=(eastern, "America/New_York")):
+            self._assert_eastern_dst_transitions()
+
+    @unittest.skipUnless(_HAS_NY_ZONEINFO, "system tzdata required for America/New_York")
+    def test_dst_fallback_and_spring_forward_next_transition(self):
+        self._assert_eastern_dst_transitions()
 
 
 class ProfileScheduleStateMachineTest(unittest.TestCase):
@@ -964,6 +1021,43 @@ class BenchScheduleHttpIntegrationTest(unittest.TestCase):
             time.sleep(0.1)
         raise AssertionError(f"profile did not reach {statuses}: {json.dumps(record)}")
 
+    def test_http_schedule_pause_resume_and_validation_without_harbor(self):
+        wb = self.client.request("api/workbench")
+        self.assertEqual(wb["schedule_status"]["mode"], "running")
+        self.assertEqual(self.client.request("api/schedule")["mode"], "running")
+
+        paused = self.client.request("api/pause", {})
+        self.assertTrue(paused["paused"])
+        self.assertEqual(paused["mode"], "paused")
+        self.assertTrue((self.manager.jobs_dir / profiles.SCHEDULE_FILE).exists())
+
+        resumed = self.client.request("api/resume", {})
+        self.assertFalse(resumed["paused"])
+        self.assertEqual(resumed["mode"], "running")
+
+        saved = self.client.request("api/schedule", {
+            "enabled": True,
+            "timezone": "Asia/Shanghai",
+            "windows": [{"days": [0, 1, 2, 3, 4], "start": "22:00", "end": "08:00"}],
+        })
+        self.assertTrue(saved["schedule"]["enabled"])
+        self.assertEqual(saved["schedule"]["timezone"], "Asia/Shanghai")
+        self.assertEqual(saved["resolved_timezone"], "Asia/Shanghai")
+
+        jobs = self.client.request("api/jobs")
+        self.assertEqual(jobs["schedule_status"]["schedule"]["timezone"], "Asia/Shanghai")
+
+        req = urllib.request.Request(
+            self.base_url + "api/schedule",
+            data=json.dumps({"enabled": True, "timezone": "UTC", "windows": []}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req)
+        self.assertEqual(ctx.exception.code, 400)
+
+    @unittest.skipUnless(POSIX, "fake executable and worker signal test are POSIX")
     def test_http_pause_resume_schedule_and_scheduled_run_endpoints(self):
         wb = self.client.request("api/workbench")
         self.assertEqual(wb["schedule_status"]["mode"], "running")
@@ -1039,6 +1133,7 @@ class BenchScheduleHttpIntegrationTest(unittest.TestCase):
                 urllib.request.urlopen(req)
             self.assertEqual(ctx.exception.code, 400)
 
+    @unittest.skipUnless(POSIX, "fake executable and worker signal test are POSIX")
     def test_http_standalone_launch_respects_pause_and_ignores_future_only_queue(self):
         self.client.request("api/profiles/run", {
             "model": "tokenjoy/test-model",

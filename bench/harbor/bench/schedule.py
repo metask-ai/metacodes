@@ -10,6 +10,20 @@ OFFSET_RE = re.compile(r"^(?:UTC)?([+-])(\d{2}):?(\d{2})$")
 ALL_DAYS = [0, 1, 2, 3, 4, 5, 6]
 MAX_WINDOWS = 14
 DEFAULT_WINDOW = {"days": list(ALL_DAYS), "start": "22:00", "end": "08:00"}
+FIXED_IANA_OFFSETS = {
+    "Etc/UTC": timedelta(0),
+    "Etc/GMT": timedelta(0),
+    "Asia/Shanghai": timedelta(hours=8),
+    "Asia/Chongqing": timedelta(hours=8),
+    "Asia/Hong_Kong": timedelta(hours=8),
+    "Asia/Taipei": timedelta(hours=8),
+    "Asia/Singapore": timedelta(hours=8),
+    "Asia/Tokyo": timedelta(hours=9),
+    "Asia/Seoul": timedelta(hours=9),
+    "Asia/Bangkok": timedelta(hours=7),
+    "Asia/Kolkata": timedelta(hours=5, minutes=30),
+    "Asia/Dubai": timedelta(hours=4),
+}
 
 
 def default_schedule() -> Dict[str, Any]:
@@ -88,7 +102,12 @@ def parse_timezone(name: Any) -> Tuple[tzinfo, str]:
         return timezone(delta, normalized), normalized
     try:
         return ZoneInfo(text), text
-    except (ZoneInfoNotFoundError, ValueError):
+    except ZoneInfoNotFoundError:
+        fixed = FIXED_IANA_OFFSETS.get(text)
+        if fixed is not None:
+            return timezone(fixed, text), text
+        raise ValueError("不支持的时区：" + text) from None
+    except ValueError:
         raise ValueError("不支持的时区：" + text) from None
 
 
