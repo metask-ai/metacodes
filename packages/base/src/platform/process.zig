@@ -1552,6 +1552,38 @@ fn awaitChildReport(report: ReportPipe, pid: std.c.pid_t) ?SpawnFailure {
     return failure;
 }
 
+const CAPTURE_POLL_MS: c_int = 100;
+
+const ExitWait = struct {
+    next_ms: c_int = FIRST_MS,
+
+    const FIRST_MS: c_int = 1;
+    const MAX_MS: c_int = CAPTURE_POLL_MS;
+
+    fn take(self: *ExitWait) c_int {
+        const wait_ms = self.next_ms;
+        self.next_ms = @min(wait_ms * 2, MAX_MS);
+        return wait_ms;
+    }
+};
+
+const ExitWaitLog = struct {
+    waits: [32]c_int = undefined,
+    len: usize = 0,
+
+    fn record(self: *ExitWaitLog, wait_ms: c_int) void {
+        if (self.len == self.waits.len) return;
+        self.waits[self.len] = wait_ms;
+        self.len += 1;
+    }
+
+    fn recorded(self: *const ExitWaitLog) []const c_int {
+        return self.waits[0..self.len];
+    }
+};
+
+threadlocal var test_exit_wait_log: ?*ExitWaitLog = null;
+
 fn capturePosix(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, opts: CaptureOpts) CaptureError!Captured {
     // 从建第一条 pipe 到父端关完子进程侧的端,持 fork 串行锁(见 g_fork_serial);
     // 喂 stdin 与抽干在锁外。
@@ -1653,12 +1685,14 @@ fn capturePosix(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, opts
     const label = labelOf(argv);
 
     var status: c_int = 0;
+    var exit_wait: ExitWait = .{};
     while (true) {
         if (written == data.len and stdin_fd >= 0) {
             _ = std.c.close(stdin_fd);
             stdin_fd = -1;
         }
-        if (out_done and err_done and stdin_fd < 0) {
+        const drained = out_done and err_done and stdin_fd < 0;
+        if (drained) {
             const waited = std.c.waitpid(pid, &status, std.c.W.NOHANG);
             if (waited == pid) {
                 reaped = true;
@@ -1684,7 +1718,9 @@ fn capturePosix(argv: []const ?[*:0]const u8, allocator: std.mem.Allocator, opts
             .{ .fd = if (err_done) -1 else err_pipe[0], .events = std.c.POLL.IN, .revents = 0 },
             .{ .fd = stdin_fd, .events = std.c.POLL.OUT, .revents = 0 },
         };
-        const rc = std.c.poll(&pfds, pfds.len, 100);
+        const wait_ms = if (drained) exit_wait.take() else CAPTURE_POLL_MS;
+        if (builtin.is_test and drained) if (test_exit_wait_log) |log| log.record(wait_ms);
+        const rc = std.c.poll(&pfds, pfds.len, wait_ms);
         if (rc < 0) {
             if (pfs.lastErrnoIs(.INTR)) continue;
             return error.ReadError;
@@ -3126,6 +3162,71 @@ test "capture: a timeout stops the child that still holds stdout, not only the s
     const t0 = nowMs();
     try std.testing.expectError(error.Timeout, capture(argv, a, .{ .timeout_ms = 400 }));
     try std.testing.expect(nowMs() - t0 < 5000);
+}
+
+const ExitHold = struct {
+    log: ExitWaitLog = .{},
+    dir: std.Io.Dir,
+    released: bool = false,
+
+    const RELEASE_AFTER_WAITS = 9;
+    const RELEASE_FILE = "release";
+
+    fn poll(ctx: ?*const anyopaque) bool {
+        const self: *ExitHold = @ptrCast(@alignCast(@constCast(ctx.?)));
+        if (self.released or self.log.len < RELEASE_AFTER_WAITS) return false;
+        self.dir.writeFile(std.testing.io, .{ .sub_path = RELEASE_FILE, .data = "" }) catch return false;
+        self.released = true;
+        return false;
+    }
+};
+
+test "capture: a child that closed its pipes is polled for exit with a doubling wait" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = cwd_buf[0..try tmp.dir.realPath(std.testing.io, &cwd_buf)];
+    var hold = ExitHold{ .dir = tmp.dir };
+    test_exit_wait_log = &hold.log;
+    defer test_exit_wait_log = null;
+    const argv: []const ?[*:0]const u8 =
+        &.{ "/bin/sh", "-c", "printf held; exec >&- 2>&-; while [ ! -e " ++ ExitHold.RELEASE_FILE ++ " ]; do sleep 0.01; done", null };
+    const result = try capture(argv, a, .{
+        .cwd = cwd,
+        .timeout_ms = 10_000,
+        .abort_poll = ExitHold.poll,
+        .abort_ctx = &hold,
+    });
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    try std.testing.expectEqualStrings("held", result.stdout);
+    try std.testing.expectEqual(@as(i32, 0), result.exit_code);
+    const waits = hold.log.recorded();
+    try std.testing.expect(waits.len >= ExitHold.RELEASE_AFTER_WAITS);
+    try std.testing.expectEqualSlices(c_int, &.{ 1, 2, 4, 8, 16, 32, 64, 100, 100 }, waits[0..ExitHold.RELEASE_AFTER_WAITS]);
+    for (waits[ExitHold.RELEASE_AFTER_WAITS..]) |wait_ms| try std.testing.expectEqual(@as(c_int, 100), wait_ms);
+}
+
+test "capture: a timeout stops a child that closed its pipes and keeps running" {
+    if (is_windows or !procSpawnTestsEnabled()) return error.SkipZigTest;
+    var log: ExitWaitLog = .{};
+    test_exit_wait_log = &log;
+    defer test_exit_wait_log = null;
+    const began = nowMs();
+    try std.testing.expectError(error.Timeout, capture(
+        &.{ "/bin/sh", "-c", "exec >&- 2>&-; exec sleep 30", null },
+        std.testing.allocator,
+        .{ .timeout_ms = 400 },
+    ));
+    const elapsed = nowMs() - began;
+    try std.testing.expect(log.len > 0);
+    try std.testing.expect(elapsed >= 400);
+    try std.testing.expect(elapsed < 5000);
+    var status: c_int = 0;
+    try std.testing.expectEqual(@as(c_int, -1), std.c.waitpid(-1, &status, std.c.W.NOHANG));
+    try std.testing.expect(pfs.lastErrnoIs(.CHILD));
 }
 
 test "spawnPipes 双向 echo（写 stdin 读回 stdout）" {
