@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from bench.harbor import suites
 from bench.harbor.command import HARNESSES, harness_view
 from bench.harbor.suites import artificial_analysis, leaderboards
-from bench.harbor.bench import builds, data, datasets, executors, monitor, prices, primary_scores, results
+from bench.harbor.bench import builds, data, datasets, executors, monitor, prices, primary_scores, results, trace_analysis
 from bench.harbor.bench.harness_versions import HarnessVersions
 from bench.harbor.bench.profiles import (
     ITEM_DONE,
@@ -331,42 +331,7 @@ def _attach_profile(entry, by_id, by_job):
 
 
 def _lane_spans(detail: Dict[str, Any]) -> List[Dict[str, Any]]:
-    spans = []
-    for step in detail.get("steps") or []:
-        if not isinstance(step, dict):
-            continue
-        tool_calls = [c for c in (step.get("tool_calls") or []) if isinstance(c, dict)]
-        observations = [o for o in (step.get("observations") or []) if isinstance(o, dict)]
-        tool_names = [str(c.get("name") or "?") for c in tool_calls]
-        errors = sum(1 for o in observations if o.get("is_error"))
-        timed = [c["elapsed_ms"] for c in tool_calls if isinstance(c.get("elapsed_ms"), (int, float))]
-        elapsed_ms = sum(timed) if timed else None
-        source = step.get("source")
-        if errors:
-            kind = "error"
-        elif tool_names:
-            kind = "tool"
-        elif source == "user":
-            kind = "user"
-        else:
-            kind = "think"
-        if tool_names:
-            label = tool_names[0] if len(tool_names) == 1 else f"{tool_names[0]} ×{len(tool_names)}"
-        elif source == "user":
-            label = "任务"
-        else:
-            label = "思考" if step.get("reasoning") else "回复"
-        spans.append({
-            "id": step.get("id"),
-            "source": source,
-            "kind": kind,
-            "label": label,
-            "tools": tool_names,
-            "tool_count": len(tool_calls),
-            "errors": errors,
-            "elapsed_ms": elapsed_ms,
-        })
-    return spans
+    return trace_analysis.lane_spans(detail)
 
 
 def _latest_ranked_per_profile(jobs):
@@ -1417,7 +1382,8 @@ class Workbench:
                 group["authoritative"] = True
             if job_name not in group["jobs"]:
                 group["jobs"].append(job_name)
-            for _, row, detail in items:
+            for _, row, detail, trace_available, trace_error in items:
+                spans = _lane_spans(detail) if trace_available and isinstance(detail, dict) else []
                 group["trials"].append({
                     "job": job_name,
                     "trial": row["trial"],
@@ -1432,6 +1398,12 @@ class Workbench:
                     "tests": row.get("tests"),
                     "stop_reason": row.get("stop_reason"),
                     "empty_final": row.get("empty_final"),
+                    "symptoms": list(row.get("symptoms") or []),
+                    "verifier_errors": list(row.get("verifier_errors") or []),
+                    "redundant_tool_calls": row.get("redundant_tool_calls"),
+                    "tool_exec_errors": row.get("tool_exec_errors"),
+                    "tool_usage_errors": row.get("tool_usage_errors"),
+                    "tool_command_exit_errors": row.get("tool_command_exit_errors"),
                     "turns": row.get("turns"),
                     "tool_calls": row.get("tool_calls"),
                     "total_tokens": row.get("total_tokens"),
@@ -1446,8 +1418,11 @@ class Workbench:
                     "finished_at": row.get("finished_at"),
                     "phases": row.get("phases"),
                     "lifecycle": row.get("lifecycle"),
-                    "step_count": len(detail.get("steps") or []),
-                    "spans": _lane_spans(detail),
+                    "trace_available": trace_available,
+                    "trace_error": trace_error,
+                    "step_count": len(detail.get("steps") or []) if trace_available and isinstance(detail, dict) else None,
+                    "spans": spans,
+                    "behavior": trace_analysis.trace_behavior(spans) if trace_available else None,
                 })
 
         for job_name, run in receipts.items():
@@ -1473,13 +1448,25 @@ class Workbench:
                 remote_tasks.add(task)
             items = []
             for row in matching:
+                trace_error = None
                 try:
                     detail = (self.worker_read(run, "trial", row["trial"])
                               if run and run.get("result_owner")
-                              else self.library.trial_detail(job_name, row["trial"])) or {}
-                except results.WorkerUnavailable:
-                    detail = {}
-                items.append((row["trial"], row, detail))
+                              else self.library.trial_detail(job_name, row["trial"]))
+                except results.WorkerUnavailable as exc:
+                    detail = None
+                    trace_error = str(exc) or "远端轨迹明细不可用"
+                if isinstance(detail, dict) and "steps" in detail:
+                    steps_list = detail.get("steps") or []
+                    missing_steps = not steps_list and (int(row.get("turns") or 0) > 0 or int(row.get("tool_calls") or 0) > 0)
+                    trace_available = not missing_steps
+                    if missing_steps:
+                        trace_error = "未采集到步骤轨迹"
+                else:
+                    trace_available = False
+                    if trace_error is None:
+                        trace_error = "轨迹明细不可用"
+                items.append((row["trial"], row, detail, trace_available, trace_error))
             add_job_items(job_name, view, items, run)
 
         if not seen_visible:
