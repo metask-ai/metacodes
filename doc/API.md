@@ -792,7 +792,9 @@ counted on either ([TERMINAL_SETUP.md](TERMINAL_SETUP.md#the-footer-hint)).
 settings (`shift-enter`, `ctrl-j` or `backslash`) and, for the last two, what
 stands between it and Shift+Enter when something does (`setup-available`,
 `restart-terminal`, `vscode-remote`, `tmux`); with `METACODES_NO_PROBE` set or
-without a state directory it prints `backslash`. `metacodes terminal-setup
+without a state directory it prints `backslash`. On Windows the line ends in
+CR LF, as the subcommands' standard output does there (it goes through the C
+runtime in text mode), so a reader trims it. `metacodes terminal-setup
 --ask-again` removes `<state root>/terminal-setup/offer.json`, the answers to
 the terminal setup question asked at startup. Either takes no other argument.
 `METACODES_NO_KEYBOARD_ENHANCEMENT` (any value) keeps the interactive TUI from
