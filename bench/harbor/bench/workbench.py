@@ -27,6 +27,7 @@ from bench.harbor.bench.profiles import (
     forget_profile_run,
     item_request_tasks,
     item_runs,
+    plan_deficit_stages,
     public as public_profile,
     runs_of,
     submission_labels,
@@ -46,7 +47,7 @@ MAX_JOINED_RUNS = 16
 READ_ONLY_CATALOG = {"service": "metacodes-bench", "schema_version": 1, "ready": False,
                      "reasons": [READ_ONLY], "runs": []}
 RANKED_COVERAGE = 0.8
-ATTEMPT_FIELDS = ("trial", "status", "cause", "reward", "attempt_number", "first_attempt", "total_tokens",
+ATTEMPT_FIELDS = ("trial", "job", "status", "cause", "reward", "attempt_number", "first_attempt", "total_tokens",
                   "initial_input_tokens", "input_tokens", "output_tokens", "elapsed_s", "turns", "tool_calls", "tests",
                   "clean_pass", "tool_success_rate", "redundant_tool_call_rate", "tps", "ttft_ms")
 INTERNAL_SUMMARY_FIELDS = frozenset({
@@ -176,8 +177,7 @@ def _schedule_summary_entry(schedule, summary, rate=None):
 
 
 def task_group(task, rows, item, job):
-    """One task's attempts in one run, in order, for a profile."""
-    attempts = sorted(({k: row.get(k) for k in ATTEMPT_FIELDS} for row in rows),
+    attempts = sorted(({**{k: row.get(k) for k in ATTEMPT_FIELDS}, "job": row.get("job") or job} for row in rows),
                       key=lambda a: a.get("attempt_number") or 0)
     group = {"task": task, "job": job, "suite": item["suite"], "suite_name": item.get("suite_name"),
              "model": item.get("model"), "attempts": attempts,
@@ -188,6 +188,56 @@ def task_group(task, rows, item, job):
     for key in ("total_tokens", "initial_input_tokens", "elapsed_s", "turns", "tool_calls"):
         group["mean_" + key] = _mean(a.get(key) for a in attempts)
     return group
+
+
+def _combine_rows(prev_job, prev_rows, cur_job, cur_rows):
+    kept = [dict(row, job=row.get("job") or prev_job) for row in prev_rows if row.get("status") in data.VALID]
+    added = [dict(row, job=row.get("job") or cur_job) for row in cur_rows]
+    combined = kept + added
+    for index, row in enumerate(combined, 1):
+        row["attempt_number"] = index
+        row["first_attempt"] = index == 1
+    return combined
+
+
+def _merge_task_summaries(prev, cur):
+    merged = data.merge_summaries([prev, cur])
+    counts = merged["counts"]
+    valid = merged["valid"] or 0
+    rewards = (prev.get("reward_count") or 0) + (cur.get("reward_count") or 0)
+    reward_sum = (prev.get("reward_sum") or 0.0) + (cur.get("reward_sum") or 0.0)
+    merged["reward_sum"] = reward_sum
+    merged["reward_count"] = rewards
+    merged["mean_reward"] = reward_sum / rewards if rewards else None
+    merged["tasks_attempted"] = 1
+    merged["tasks_solved"] = 1 if counts["pass"] > 0 else 0
+    merged["first_tasks"] = 1
+    first_src = prev if (prev.get("first_valid") or 0) > 0 else cur
+    for field in ("first_valid", "first_passed", "first_invalid", "first_pending"):
+        merged[field] = first_src.get(field, 0)
+    merged["first_pass_rate"] = merged["first_passed"] / merged["first_valid"] if merged["first_valid"] else None
+    task_pass = counts["pass"] / valid if valid else 0.0
+    merged["valid_task_pass_rate_sum"] = task_pass if valid else 0.0
+    merged["task_pass_sum"] = task_pass if valid else 0.0
+    merged["task_pass_tasks"] = 1 if valid else 0
+    cost_trials = merged.get("cost_trials") or 0
+    if cost_trials and merged.get("cost_usd") is not None:
+        merged["task_cost_sum"] = merged["cost_usd"] / cost_trials
+        merged["task_cost_tasks"] = 1
+    token_trials = merged.get("token_trials") or 0
+    if token_trials and merged.get("total_tokens") is not None:
+        merged["task_token_sum"] = merged["total_tokens"] / token_trials
+        merged["task_token_tasks"] = 1
+    if isinstance(prev.get("tokens_by_status"), dict) and isinstance(cur.get("tokens_by_status"), dict):
+        merged["tokens_by_status"] = {
+            status: {
+                field: prev["tokens_by_status"][status][field] + cur["tokens_by_status"][status][field]
+                for field in results.TOKEN_BUCKET_FIELDS
+            }
+            for status in data.STATUSES
+        }
+    merged.update(data.outcome_fields(merged))
+    return merged
 
 
 def _run_order_key(item, name, item_pos, run_pos, views):
@@ -203,6 +253,8 @@ def _merge_run(item, name, is_last, views, latest, history=None, pinned=None):
     if view is None:
         return
     resumed = set(item.get("resumed_runs") or ())
+    current_set = set(current_runs(item))
+    target_attempts = int(item.get("attempts") or 1)
     statuses = item.get("run_statuses") or {}
     recorded = item["status"] if is_last else statuses.get(name)
     stopped = (recorded in ("cancelled", "interrupted", "failed", "skipped")
@@ -223,6 +275,26 @@ def _merge_run(item, name, is_last, views, latest, history=None, pinned=None):
             row["status"] == "invalid" for row in rows)
         if key in latest and stopped and invalid:
             continue
+        if key in latest:
+            prev_item, prev_name, prev_rows = latest[key]
+            if prev_item is item and prev_name in resumed and name in current_set:
+                prev_valid = prev_rows.get("valid", 0) if isinstance(prev_rows, dict) else sum(
+                    1 for row in prev_rows if row.get("status") in data.VALID)
+                cur_trials = rows.get("trials", 0) if isinstance(rows, dict) else len(rows)
+                if prev_valid > 0 and cur_trials < target_attempts:
+                    if isinstance(prev_rows, list) and isinstance(rows, list):
+                        merged_rows = _combine_rows(prev_name, prev_rows, view["name"], rows)
+                    else:
+                        prev_sum = prev_rows if isinstance(prev_rows, dict) else results.aggregate(
+                            [row for row in prev_rows if row.get("status") in data.VALID])
+                        cur_sum = rows if isinstance(rows, dict) else results.aggregate(rows)
+                        merged_rows = _merge_task_summaries(prev_sum, cur_sum)
+                    if history is not None:
+                        previous = history.setdefault(key, [])
+                        if prev_name not in previous:
+                            previous.append(prev_name)
+                    latest[key] = (item, view["name"], merged_rows)
+                    continue
         if key in latest and history is not None:
             history.setdefault(key, []).append(latest[key][1])
         latest[key] = (item, view["name"], rows)
@@ -250,7 +322,21 @@ def _item_job(item, views):
     active = item["status"] in ("pending", "running")
     if active:
         retrying = set(item_request_tasks(item))
-        merged = {key: entry for key, entry in merged.items() if key[2] not in retrying or entry[1] == item.get("run")}
+        for stage in item.get("resume_stages") or []:
+            retrying.update(stage.get("tasks") or [])
+        filtered = {}
+        for key, entry in merged.items():
+            if key[2] not in retrying or entry[1] == item.get("run"):
+                filtered[key] = entry
+            else:
+                group = entry[2]
+                if isinstance(group, list):
+                    valid_rows = [row for row in group if row.get("status") in data.VALID]
+                    if valid_rows:
+                        filtered[key] = (entry[0], entry[1], valid_rows)
+                elif isinstance(group, dict) and (group.get("valid") or 0) > 0:
+                    filtered[key] = entry
+        merged = filtered
     summary = group_summary({key: group for key, (_, _, group) in merged.items()})
     summary = {k: v for k, v in summary.items() if k not in INTERNAL_SUMMARY_FIELDS}
     last = active_views[-1]
@@ -1591,6 +1677,8 @@ class Workbench:
     def cancel(self, name) -> Dict[str, Any]:
         if not self.manager:
             raise ValueError(READ_ONLY)
+        if self.profiles is not None:
+            return self.profiles.cancel_run(name)
         return self.manager.cancel(name)
 
     def queue_profile(self, request) -> Dict[str, Any]:
@@ -1671,12 +1759,12 @@ class Workbench:
             raise ValueError(READ_ONLY)
         return self.profiles.set_global_auto_rerun(enabled)
 
-    def _unfinished_tasks(self, item):
+    def _unfinished_stages(self, item):
         tasks = list(item.get("tasks") or [])
         attempts = int(item.get("attempts") or 1)
         names = current_runs(item)
         if not names:
-            return tasks
+            return plan_deficit_stages(tasks, {}, attempts)
         self.library.maybe_sync()
         runs = self.runs()
         views = {}
@@ -1692,7 +1780,7 @@ class Workbench:
                 finished[task] = rows.get("valid", 0)
             else:
                 finished[task] = sum(1 for row in rows if row["status"] not in ("running", "invalid"))
-        return [t for t in tasks if finished.get(t, 0) < attempts]
+        return plan_deficit_stages(tasks, finished, attempts)
 
     def profile_item(self, profile, index, action) -> Dict[str, Any]:
         if not self.manager:
@@ -1708,8 +1796,12 @@ class Workbench:
         _, item = self.profiles.record_item(profile, index)
         if item["status"] not in ITEM_DONE:
             raise ValueError("这个评测集还在等待或运行")
-        tasks = self._unfinished_tasks(item) if action == "resume" else list(item.get("tasks") or [])
-        return self.profiles.requeue_item(profile, index, tasks, resume=action == "resume")
+        if action == "resume":
+            stages = self._unfinished_stages(item)
+            tasks = [task for stage in stages for task in stage["tasks"]]
+            return self.profiles.requeue_item(profile, index, tasks, resume=True, stages=stages)
+        tasks = list(item.get("tasks") or [])
+        return self.profiles.requeue_item(profile, index, tasks, resume=False)
 
     def schedule_status(self) -> Optional[Dict[str, Any]]:
         if self.profiles is None:

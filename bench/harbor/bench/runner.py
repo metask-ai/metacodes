@@ -378,6 +378,7 @@ class RunManager:
         # The id of an active profile, or None; a ProfileManager installs
         # its view. A single launch waits until no profile is active.
         self.profile_guard = lambda: None
+        self.schedule_guard = lambda: None
 
     def executor_facts(self, executor):
         """Probe results per executor, reused for 15 s (an SSH probe is a
@@ -873,6 +874,9 @@ class RunManager:
         model_price = None if settings(self.config_path).get("model_prices", prices.OPENROUTER) != prices.OPENROUTER \
             else prices.price_for(model, prices.catalog(self.config_path.parent))
         with self.lock:
+            block = self.schedule_guard() if profile is None else None
+            if block:
+                raise ValueError(block)
             if any(run.get("status") in ACTIVE and (profile is None or not run.get("profile")) for run in self.runs()):
                 raise ValueError("已有评测正在运行，请等待完成或先停止")
             owner = self.profile_guard() if profile is None else None

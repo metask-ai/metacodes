@@ -983,6 +983,7 @@ async function render() {
   state.busy = true;
   state.editing = false;
   state.poll = false;
+  state.watchChanges = false;
   if (location.hash === '#/new') history.replaceState(null, '', '#/');
   const hash = location.hash;
   const r = route();
@@ -1525,6 +1526,7 @@ async function renderOverview() {
   crumbs([]);
   const { profiles, jobs, runs, can_run: canRun, pricing, concurrency_setting: concurrencySetting, global_auto_rerun: globalAutoRerun, schedule_status: scheduleStatus } = await api(withPrice('/api/jobs'));
   state.live = profiles.some(profileActive) || jobs.some((j) => j.running) || runs.some((r) => ['queued', 'starting', 'running', 'cancelling'].includes(r.status));
+  state.watchChanges = Boolean(scheduleStatus);
   $('#create-run').hidden = !canRun;
   const knownIds = new Set(profiles.map((p) => p.id));
   for (const id of [...state.selected]) if (!knownIds.has(id)) state.selected.delete(id);
@@ -2226,6 +2228,7 @@ async function renderProfile(id) {
     state.drawerClosed = false;
   }
   state.live = profileActive(b);
+  state.watchChanges = Boolean(b.schedule_status);
   $('#title').textContent = profileName(b);
   crumbs([{ text: 'Profiles', href: '#/' }, { text: (versionLabel(b) || '—') + (b.features?.length ? ' · ' + b.features.join(', ') : '') }]);
 
@@ -2643,6 +2646,7 @@ async function renderProfileJobs(id) {
     state.drawerClosed = false;
   }
   state.live = profileActive(b);
+  state.watchChanges = Boolean(b.schedule_status);
   $('#title').textContent = profileName(b);
   crumbs([
     { text: 'Profiles', href: '#/' },
@@ -3216,15 +3220,16 @@ async function renderProfileTask(profileId, jobName, taskName, trialName) {
     { text: '作业与逐任务', href: profileJobsHref(b) }, { text: group.suite_name || group.suite }, { text: taskName }]);
   const taskHref = (t) => `#/profile/${encodeURIComponent(b.id)}/task/${encodeURIComponent(t.job)}/${encodeURIComponent(t.task)}`;
   const prev = index >= 0 ? ordered[index - 1] : null; const next = index >= 0 ? ordered[index + 1] : null;
+  const chosenJob = chosen?.job || jobName;
   const nav = h('div', { class: 'header-actions' },
     group.attempts.length > 1 ? h('a', {
       class: 'button accent sm',
-      href: taskTraceHref(taskName, { job: jobName, trial: chosen?.trial, suite: group.suite, mode: 'intra' }),
+      href: taskTraceHref(taskName, { job: chosenJob, trial: chosen?.trial, suite: group.suite, mode: 'intra' }),
       text: `对比多次尝试 (${group.attempts.length})`,
     }) : null,
     h('a', {
       class: 'button sm',
-      href: taskTraceHref(taskName, { job: jobName, trial: chosen?.trial, suite: group.suite }),
+      href: taskTraceHref(taskName, { job: chosenJob, trial: chosen?.trial, suite: group.suite }),
       text: '跨 Harness 对比轨迹',
     }),
     h('span', { class: 'muted num', text: index >= 0 ? `${index + 1} / ${ordered.length}` : '历史结果' }),
@@ -3246,9 +3251,9 @@ async function renderProfileTask(profileId, jobName, taskName, trialName) {
     h('span', { class: 'num muted', text: `${compact(a.total_tokens)} · ${dur(a.elapsed_s)}` })))) : null;
   const parts = [panel('各次尝试', `${group.attempts.length} 次 · 通过 ${group.passed} / 有效 ${group.valid}${group.model ? ' · ' + group.model : ''}`, h('div', {}, cards, compare, history), nav)];
   if (chosen) {
-    const t = await api(withPrice(`/api/trial?job=${encodeURIComponent(jobName)}&trial=${encodeURIComponent(chosen.trial)}`));
+    const t = await api(withPrice(`/api/trial?job=${encodeURIComponent(chosenJob)}&trial=${encodeURIComponent(chosen.trial)}`));
     state.live = t.row.status === 'running' || profileActive(b);
-    parts.push(...trialBody(t, jobName, group.suite));
+    parts.push(...trialBody(t, chosenJob, group.suite));
   } else {
     state.live = profileActive(b);
   }
@@ -7711,7 +7716,12 @@ function tick() {
   const label = $('#countdown');
   if (document.hidden) return;
   if (editing()) { label.textContent = '编辑中'; return; }
-  if (!state.auto || !state.live) { label.textContent = state.live ? '已暂停' : '无运行中'; return; }
+  if (!state.auto) { label.textContent = state.live ? '已暂停' : '无运行中'; return; }
+  if (!state.live) {
+    label.textContent = '无运行中';
+    if (!state.poll && state.watchChanges && state.stale && !state.busy) { state.stale = false; render(); }
+    return;
+  }
   if (!state.poll) {
     label.textContent = state.changes?.readyState === EventSource.OPEN ? '实时' : '连接中';
     if (state.stale && !state.busy) { state.stale = false; render(); }

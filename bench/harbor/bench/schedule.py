@@ -199,11 +199,43 @@ def in_any_window(utc_dt: datetime, sched: Dict[str, Any]) -> bool:
     return any(in_window(local_dt, w) for w in windows)
 
 
-def _local_boundary(base_date, minutes: int, tz: tzinfo) -> datetime:
+def _local_boundary_candidates(base_date, minutes: int, tz: tzinfo) -> List[datetime]:
     if minutes == 1440:
         d = base_date + timedelta(days=1)
-        return datetime(d.year, d.month, d.day, 0, 0, tzinfo=tz)
-    return datetime(base_date.year, base_date.month, base_date.day, minutes // 60, minutes % 60, tzinfo=tz)
+        hour, minute = 0, 0
+    else:
+        d = base_date
+        hour, minute = minutes // 60, minutes % 60
+    return [
+        datetime(d.year, d.month, d.day, hour, minute, tzinfo=tz, fold=fold).astimezone(timezone.utc)
+        for fold in (0, 1)
+    ]
+
+
+def _dst_transitions(start_utc: datetime, end_utc: datetime, tz: tzinfo) -> List[datetime]:
+    transitions: List[datetime] = []
+    step = timedelta(hours=3)
+    prev = start_utc.replace(microsecond=0)
+    prev_off = prev.astimezone(tz).utcoffset()
+    probe = prev + step
+    while prev < end_utc:
+        cur = min(probe, end_utc)
+        cur_off = cur.astimezone(tz).utcoffset()
+        if cur_off != prev_off:
+            lo = prev
+            hi = cur
+            while int((hi - lo).total_seconds()) > 1:
+                mid = lo + timedelta(seconds=int((hi - lo).total_seconds()) // 2)
+                if mid.astimezone(tz).utcoffset() == prev_off:
+                    lo = mid
+                else:
+                    hi = mid
+            if hi > start_utc:
+                transitions.append(hi)
+        prev = cur
+        prev_off = cur_off
+        probe = prev + step
+    return transitions
 
 
 def next_transition(utc_dt: datetime, sched: Dict[str, Any]) -> Optional[str]:
@@ -214,7 +246,7 @@ def next_transition(utc_dt: datetime, sched: Dict[str, Any]) -> Optional[str]:
     local_now = utc_dt.astimezone(tz)
     currently_in = any(in_window(local_now, w) for w in windows)
     base_date = local_now.date()
-    candidates: List[datetime] = []
+    candidates: List[datetime] = _dst_transitions(utc_dt, utc_dt + timedelta(days=9), tz)
     for offset in range(-1, 9):
         day = base_date + timedelta(days=offset)
         wd = day.weekday()
@@ -223,15 +255,13 @@ def next_transition(utc_dt: datetime, sched: Dict[str, Any]) -> Optional[str]:
                 continue
             start_min = parse_clock(w["start"], allow_24=False)
             end_min = parse_clock(w["end"], allow_24=True)
-            s_dt = _local_boundary(day, start_min, tz).astimezone(timezone.utc)
-            if start_min < end_min:
-                e_dt = _local_boundary(day, end_min, tz).astimezone(timezone.utc)
-            else:
-                e_dt = _local_boundary(day + timedelta(days=1), end_min, tz).astimezone(timezone.utc)
-            if s_dt > utc_dt:
-                candidates.append(s_dt)
-            if e_dt > utc_dt:
-                candidates.append(e_dt)
+            end_day = day if start_min < end_min else day + timedelta(days=1)
+            for candidate in (
+                *_local_boundary_candidates(day, start_min, tz),
+                *_local_boundary_candidates(end_day, end_min, tz),
+            ):
+                if candidate > utc_dt:
+                    candidates.append(candidate)
     for candidate in sorted(set(candidates)):
         if in_any_window(candidate, sched) != currently_in:
             return format_utc(candidate)

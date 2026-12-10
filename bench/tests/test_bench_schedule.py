@@ -309,6 +309,45 @@ class ScheduleMathTest(unittest.TestCase):
         self.assertFalse(schedule.is_item_due({"start_at": iso}, _utc(2026, 6, 15, 9, 59)))
         self.assertTrue(schedule.is_item_due({"start_at": iso}, _utc(2026, 6, 15, 10, 0)))
 
+    def test_dst_fallback_and_spring_forward_next_transition(self):
+        fallback_state = {
+            "paused": False,
+            "override_until": None,
+            "schedule": {
+                "enabled": True,
+                "timezone": "America/New_York",
+                "windows": [{"days": [6], "start": "01:30", "end": "04:00"}],
+            },
+        }
+        before_first = schedule.evaluate(fallback_state, at=_utc(2026, 11, 1, 5, 0))
+        self.assertFalse(before_first["running_allowed"])
+        self.assertEqual(before_first["next_resume_at"], "2026-11-01T05:30:00Z")
+
+        second_1am = schedule.evaluate(fallback_state, at=_utc(2026, 11, 1, 6, 0))
+        self.assertFalse(second_1am["running_allowed"])
+        self.assertEqual(second_1am["next_resume_at"], "2026-11-01T06:30:00Z")
+
+        in_second = schedule.evaluate(fallback_state, at=_utc(2026, 11, 1, 6, 30))
+        self.assertTrue(in_second["running_allowed"])
+        self.assertEqual(in_second["next_pause_at"], "2026-11-01T09:00:00Z")
+
+        spring_state = {
+            "paused": False,
+            "override_until": None,
+            "schedule": {
+                "enabled": True,
+                "timezone": "America/New_York",
+                "windows": [{"days": [6], "start": "02:30", "end": "04:00"}],
+            },
+        }
+        before_gap = schedule.evaluate(spring_state, at=_utc(2026, 3, 8, 6, 30))
+        self.assertFalse(before_gap["running_allowed"])
+        self.assertEqual(before_gap["next_resume_at"], "2026-03-08T07:00:00Z")
+        self.assertFalse(schedule.evaluate(spring_state, at=_utc(2026, 3, 8, 6, 59, 59))["running_allowed"])
+        at_gap = schedule.evaluate(spring_state, at=_utc(2026, 3, 8, 7, 0))
+        self.assertTrue(at_gap["running_allowed"])
+        self.assertEqual(at_gap["next_pause_at"], "2026-03-08T08:00:00Z")
+
 
 class ProfileScheduleStateMachineTest(unittest.TestCase):
     def setUp(self):
@@ -426,6 +465,57 @@ class ProfileScheduleStateMachineTest(unittest.TestCase):
         self.assertEqual(item["status"], "pending")
         self.assertEqual(item["resumed_runs"], [first_run])
         self.assertEqual(item["request"]["tasks"], ["t2"])
+        self.assertEqual(item["request"]["attempts"], 1)
+
+        self.pm.resume()
+        self.pm.advance()
+        second_run, second_req = self.runs.launched[1]
+        self.assertEqual(second_req["tasks"], ["t2"])
+        self.assertEqual(second_req["attempts"], 1)
+        self.runs.set_worker_summary(second_run, {
+            "t2": {
+                "trials": 1, "valid": 1, "counts": {"pass": 0, "fail": 1, "invalid": 0, "running": 0},
+                "reward_sum": 0.0, "reward_count": 1, "first_valid": 1, "first_passed": 0,
+                "first_invalid": 0, "first_pending": 0, "cost_trials": 0, "token_trials": 0,
+            },
+        })
+        self.runs.finish_run(second_run, status="finished")
+        self.pm.advance()
+        self.assertEqual(self.pm.get(pid)["status"], "finished")
+
+        from bench.harbor.bench import results as res_mod, workbench as wb_mod
+        _write_trial(self.runs.jobs_dir / first_run, "t1", "a1", reward=1.0)
+        _write_trial(self.runs.jobs_dir / first_run, "t1", "a2", reward=0.0)
+        _write_trial(self.runs.jobs_dir / first_run, "t2", "a1", reward=1.0)
+        _write_trial(self.runs.jobs_dir / first_run, "t2", "a2", reward=None, exception="EnvironmentStartError")
+        _write_trial(self.runs.jobs_dir / second_run, "t2", "b1", reward=0.0)
+        r1_rows = data.job_view(self.runs.jobs_dir / first_run)["rows"]
+        r2_rows = data.job_view(self.runs.jobs_dir / second_run)["rows"]
+        views = {
+            first_run: {
+                "name": first_run,
+                "execution_status": "interrupted",
+                "task_summaries": {
+                    "t1": res_mod.aggregate([r for r in r1_rows if r["task"] == "t1"]),
+                    "t2": res_mod.aggregate([r for r in r1_rows if r["task"] == "t2"]),
+                },
+            },
+            second_run: {
+                "name": second_run,
+                "execution_status": "finished",
+                "task_summaries": {
+                    "t2": res_mod.aggregate([r for r in r2_rows if r["task"] == "t2"]),
+                },
+            },
+        }
+        latest = {}
+        done_item = self.pm.get(pid)["items"][0]
+        wb_mod._merge_item_runs(done_item, profiles.current_runs(done_item), views, latest)
+        t2_summary = latest[("terminal-bench-2.1", None, "t2")][2]
+        self.assertEqual(t2_summary["valid"], 2)
+        self.assertEqual(t2_summary["counts"]["pass"], 1)
+        self.assertEqual(t2_summary["counts"]["fail"], 1)
+        self.assertAlmostEqual(t2_summary["mean_reward"], 0.5)
 
     def test_pause_zero_progress_moves_run_to_previous_runs(self):
         pid = self._seed_profile(["t1", "t2"])
@@ -658,6 +748,187 @@ class ProfileScheduleStateMachineTest(unittest.TestCase):
         self.pm.advance()
         self.assertEqual(len(self.runs.launched), 1)
 
+    def test_multi_attempt_pause_resume_runs_only_deficit_and_combines_trials(self):
+        pid = self._seed_profile(["t1", "t2", "t3"], attempts=3)
+        self.pm.advance()
+        run1 = self.pm.get(pid)["items"][0]["run"]
+        _write_trial(self.runs.jobs_dir / run1, "t1", "a1", reward=1.0)
+        _write_trial(self.runs.jobs_dir / run1, "t1", "a2", reward=0.0)
+        _write_trial(self.runs.jobs_dir / run1, "t2", "a1", reward=1.0)
+        _write_trial(self.runs.jobs_dir / run1, "t2", "a2", reward=None, exception="EnvironmentStartError")
+
+        self.pm.pause()
+        self.runs.finish_run(run1, status="cancelled")
+        self.pm.advance()
+        paused_item = self.pm.get(pid)["items"][0]
+        self.assertEqual(paused_item["request"]["tasks"], ["t3"])
+        self.assertEqual(paused_item["request"]["attempts"], 3)
+        self.assertEqual(paused_item["resume_stages"], [
+            {"tasks": ["t2"], "attempts": 2},
+            {"tasks": ["t1"], "attempts": 1},
+        ])
+        self.assertEqual(profiles.public(self.pm.get(pid))["items"][0]["resume_tasks_count"], 3)
+
+        self.pm.resume()
+        self.pm.advance()
+        run2, req2 = self.runs.launched[1]
+        self.assertEqual(req2["tasks"], ["t3"])
+        self.assertEqual(req2["attempts"], 3)
+        _write_trial(self.runs.jobs_dir / run2, "t3", "a1", reward=1.0)
+
+        self.pm.pause()
+        self.runs.finish_run(run2, status="cancelled")
+        self.pm.advance()
+        paused_item2 = self.pm.get(pid)["items"][0]
+        self.assertEqual(paused_item2["request"]["tasks"], ["t2", "t3"])
+        self.assertEqual(paused_item2["request"]["attempts"], 2)
+        self.assertEqual(paused_item2["resume_stages"], [{"tasks": ["t1"], "attempts": 1}])
+
+        self.pm.resume()
+        self.pm.advance()
+        run3, req3 = self.runs.launched[2]
+        self.assertEqual(req3["tasks"], ["t2", "t3"])
+        self.assertEqual(req3["attempts"], 2)
+        _write_trial(self.runs.jobs_dir / run3, "t2", "b1", reward=0.0)
+        _write_trial(self.runs.jobs_dir / run3, "t2", "b2", reward=1.0)
+        _write_trial(self.runs.jobs_dir / run3, "t3", "b1", reward=1.0)
+        _write_trial(self.runs.jobs_dir / run3, "t3", "b2", reward=1.0)
+        self.runs.finish_run(run3, status="finished")
+        self.pm.advance()
+
+        run4, req4 = self.runs.launched[3]
+        self.assertEqual(req4["tasks"], ["t1"])
+        self.assertEqual(req4["attempts"], 1)
+        _write_trial(self.runs.jobs_dir / run4, "t1", "c1", reward=1.0)
+        self.runs.finish_run(run4, status="finished")
+        self.pm.advance()
+
+        done = self.pm.get(pid)
+        self.assertEqual(done["status"], "finished")
+        self.assertEqual(profiles.current_runs(done["items"][0]), [run1, run2, run3, run4])
+
+        wb = Workbench(data.Library([self.runs.jobs_dir]), None)
+        wb.profiles = self.pm
+        view = wb.profile(pid)
+        by_task = {g["task"]: g for g in view["tasks"]}
+        self.assertEqual(len(by_task["t1"]["attempts"]), 3)
+        self.assertEqual(by_task["t1"]["passed"], 2)
+        self.assertEqual([a["job"] for a in by_task["t1"]["attempts"]], [run1, run1, run4])
+        self.assertEqual([a["attempt_number"] for a in by_task["t1"]["attempts"]], [1, 2, 3])
+        self.assertEqual(len(by_task["t2"]["attempts"]), 3)
+        self.assertEqual(by_task["t2"]["passed"], 2)
+        self.assertEqual([a["job"] for a in by_task["t2"]["attempts"]], [run1, run3, run3])
+        self.assertEqual(len(by_task["t3"]["attempts"]), 3)
+        self.assertEqual(by_task["t3"]["passed"], 3)
+        self.assertEqual([a["job"] for a in by_task["t3"]["attempts"]], [run2, run3, run3])
+
+    def test_workbench_cancel_run_overrides_pause_and_stays_cancelled(self):
+        pid = self._seed_profile(["t1", "t2"])
+        self.pm.advance()
+        run1 = self.pm.get(pid)["items"][0]["run"]
+        self.pm.pause()
+        self.assertTrue(self.pm.get(pid)["items"][0]["pause_requested"])
+
+        self.pm.cancel_run(run1)
+        mid = self.pm.get(pid)["items"][0]
+        self.assertNotIn("pause_requested", mid)
+        self.assertTrue(mid["cancel_requested"])
+
+        self.runs.finish_run(run1, status="cancelled")
+        self.pm.advance()
+        self.assertEqual(self.pm.get(pid)["items"][0]["status"], "cancelled")
+        self.pm.resume()
+        self.pm.advance()
+        self.assertEqual(len(self.runs.launched), 1)
+        self.assertEqual(self.pm.get(pid)["items"][0]["status"], "cancelled")
+
+    def test_launch_now_respects_pause_busy_window_and_future_only_queue(self):
+        future_pid = self._seed_profile(["future-t1"], start_at="2026-06-15T18:00:00Z")
+        self.assertEqual(self.pm.active_id(), future_pid)
+        self.assertIsNone(self.pm.occupying_id())
+
+        target = {
+            "id": "prof-cli",
+            "metacodes": {"label": "0.1.0", "digest": self.bundle_digest, "bundle": str(self.bundle)},
+            "features": [],
+            "harness": None,
+            "executable": "metacodes",
+        }
+        planned_item = {
+            "suite": "terminal-bench-2.1",
+            "suite_name": "Terminal-Bench 2.1",
+            "model": "tokenjoy/test-model",
+            "tasks": ["cli-t1"],
+            "attempts": 1,
+            "executor": "local",
+            "route": None,
+            "request": {
+                "suite": "terminal-bench-2.1",
+                "tasks": ["cli-t1"],
+                "attempts": 1,
+                "model": "tokenjoy/test-model",
+            },
+        }
+        with patch.object(self.pm, "target", return_value=target), \
+                patch.object(self.pm, "planned", return_value=planned_item):
+            self.pm.pause()
+            with self.assertRaisesRegex(ValueError, "暂停"):
+                self.pm.launch_now({
+                    "suite": "terminal-bench-2.1",
+                    "tasks": ["cli-t1"],
+                    "attempts": 1,
+                    "model": "tokenjoy/test-model",
+                })
+
+            self.pm.resume()
+            self.pm.set_schedule({
+                "enabled": True,
+                "timezone": "UTC",
+                "windows": [{"days": [0, 1, 2, 3, 4, 5, 6], "start": "22:00", "end": "08:00"}],
+            })
+            with self.assertRaisesRegex(ValueError, "忙时"):
+                self.pm.launch_now({
+                    "suite": "terminal-bench-2.1",
+                    "tasks": ["cli-t1"],
+                    "attempts": 1,
+                    "model": "tokenjoy/test-model",
+                })
+
+            self.pm.resume(override_window=True)
+            launched = self.pm.launch_now({
+                "suite": "terminal-bench-2.1",
+                "tasks": ["cli-t1"],
+                "attempts": 1,
+                "model": "tokenjoy/test-model",
+            })
+        self.assertEqual(launched["status"], "running")
+        self.assertEqual([req["tasks"] for _, req in self.runs.launched], [["cli-t1"]])
+        self.assertEqual(self.pm.get(future_pid)["items"][0]["status"], "pending")
+
+    def test_empty_queue_schedule_transition_triggers_on_change(self):
+        self.clock.set(_utc(2026, 6, 15, 21, 59))
+        self.pm.set_schedule({
+            "enabled": True,
+            "timezone": "UTC",
+            "windows": [{"days": [0, 1, 2, 3, 4, 5, 6], "start": "22:00", "end": "08:00"}],
+        })
+        self.pm.advance()
+        baseline = self.changes
+        self.pm.advance()
+        self.assertEqual(self.changes, baseline)
+
+        self.clock.set(_utc(2026, 6, 15, 22, 0))
+        self.pm.advance()
+        self.assertEqual(self.changes, baseline + 1)
+
+        self.clock.set(_utc(2026, 6, 15, 22, 1))
+        self.pm.advance()
+        self.assertEqual(self.changes, baseline + 1)
+
+        self.clock.set(_utc(2026, 6, 16, 8, 0))
+        self.pm.advance()
+        self.assertEqual(self.changes, baseline + 2)
+
 
 class BenchScheduleHttpIntegrationTest(unittest.TestCase):
     def setUp(self):
@@ -767,6 +1038,39 @@ class BenchScheduleHttpIntegrationTest(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(req)
             self.assertEqual(ctx.exception.code, 400)
+
+    def test_http_standalone_launch_respects_pause_and_ignores_future_only_queue(self):
+        self.client.request("api/profiles/run", {
+            "model": "tokenjoy/test-model",
+            "attempts": 1,
+            "name": "future-only",
+            "start_at": "2099-01-01T00:00:00Z",
+            "items": [{"suite": "terminal-bench-2.1", "tasks": ["fix-git"]}],
+        })
+        self.client.request("api/pause", {})
+        req = urllib.request.Request(
+            self.base_url + "api/runs",
+            data=json.dumps({
+                "suite": "terminal-bench-2.1",
+                "model": "tokenjoy/test-model",
+                "tasks": ["fix-git"],
+                "attempts": 1,
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req)
+        self.assertEqual(ctx.exception.code, 400)
+
+        self.client.request("api/resume", {})
+        launched = self.client.request("api/runs", {
+            "suite": "terminal-bench-2.1",
+            "model": "tokenjoy/test-model",
+            "tasks": ["fix-git"],
+            "attempts": 1,
+        })
+        self.assertIn(launched["status"], ("queued", "running"))
 
     def test_read_only_server_rejects_schedule_and_pause_writes(self):
         ro_workbench = Workbench(data.Library([self.manager.jobs_dir]), None)

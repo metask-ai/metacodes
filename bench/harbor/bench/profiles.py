@@ -325,7 +325,9 @@ class ProfileManager:
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        runs.profile_guard = self.active_id
+        self._last_schedule_key = None
+        runs.profile_guard = self.occupying_id
+        runs.schedule_guard = self.schedule_block_reason
         self.merge_batches()
 
     def _notify(self) -> None:
@@ -365,10 +367,31 @@ class ProfileManager:
         return restore_submissions(value) if isinstance(value, dict) and value.get("id") == profile else None
 
     def active_id(self) -> Optional[str]:
-        """An active profile, the one queued first (reads files only, no lock:
-        RunManager.launch calls this under its own lock)."""
         active = [r for r in self.records() if r.get("status") in PROFILE_ACTIVE]
         return min(active, key=queued_since)["id"] if active else None
+
+    def occupying_id(self, at=None) -> Optional[str]:
+        now_dt = at or self.clock()
+        active = []
+        for record in self.records():
+            if record.get("status") not in PROFILE_ACTIVE:
+                continue
+            items = record.get("items") or []
+            if record.get("status") in ("running", "cancelling") or any(
+                item.get("status") == "running"
+                or (item.get("status") == "pending" and schedule.is_item_due(item, now_dt))
+                for item in items
+            ):
+                active.append(record)
+        return min(active, key=queued_since)["id"] if active else None
+
+    def schedule_block_reason(self, at=None) -> Optional[str]:
+        status = schedule.evaluate(self.schedule_state(), at or self.clock())
+        if status["running_allowed"]:
+            return None
+        if status["paused"]:
+            return "评测队列已暂停，请先在工作台点击继续后再启动评测"
+        return "当前处于忙时（闲时窗口未开启），请等待闲时窗口或在工作台临时继续后再启动评测"
 
     # ------------------------------------------------------------------ queue
 
@@ -437,9 +460,12 @@ class ProfileManager:
         planned = self.planned(target, run_request, request.get("executor"), suite_name)
         with self.lock:
             self._advance()
+            block = self.schedule_block_reason()
+            if block:
+                raise ValueError(block)
             if any(r.get("status") in ACTIVE for r in self.runs.runs()):
                 raise ValueError("已有评测正在运行，请等待完成或先停止")
-            owner = self.active_id()
+            owner = self.occupying_id()
             if owner:
                 raise ValueError("评测配置 " + owner + " 的队列正在运行，请等它结束或先停止")
             record = self._append(target, None, [planned])
@@ -447,11 +473,12 @@ class ProfileManager:
             self.launch_item(record, item, request.get("concurrency", 1), self.concurrency().auto)
             if item["status"] == "running":
                 item["pinned_concurrency"] = True
-            if item["status"] == "pending":  # `bench run` does not wait for an executor
+            if item["status"] == "pending":
                 item.update(status="failed", error=item.pop("waiting")["reason"], finished_at=now())
             if item["status"] == "failed":
                 self.settle(record, {r["name"]: r for r in self.runs.runs()})
             self.save(record)
+        self._notify()
         if item["status"] == "failed":
             raise ValueError(item["error"])
         return next(r for r in self.runs.runs() if r["name"] == item["run"])
@@ -617,19 +644,22 @@ class ProfileManager:
             if record.get("status") not in PROFILE_ACTIVE or record.get("cancel_requested"):
                 continue
             modified = self.adopt(record, runs)
+            to_cancel = []
             for item in record["items"]:
                 if item["status"] != "running" or item.get("cancel_requested") or item.get("pause_requested"):
                     continue
                 item["pause_requested"] = True
                 modified = True
                 if item.get("run"):
-                    try:
-                        self.runs.cancel(item["run"])
-                    except ValueError:
-                        pass
+                    to_cancel.append(item["run"])
             if modified:
                 self.save(record)
                 changed = True
+            for run_name in to_cancel:
+                try:
+                    self.runs.cancel(run_name)
+                except ValueError:
+                    pass
         return changed
 
     def pause(self) -> Dict[str, Any]:
@@ -753,6 +783,7 @@ class ProfileManager:
                 self.adopt(record, {r["name"]: r for r in self.runs.runs()})
                 for running in (i for i in record["items"] if i["status"] == "running"):
                     running.pop("pause_requested", None)
+                    running.pop("resume_stages", None)
                 self.save(record)
                 for running in (i for i in record["items"] if i["status"] == "running" and i.get("run")):
                     try:
@@ -782,20 +813,25 @@ class ProfileManager:
                 raise ValueError("作业不存在")
             if action == "cancel":
                 self.adopt(record, {r["name"]: r for r in self.runs.runs()})
+                to_cancel = []
                 for item in items:
                     if item["status"] == "pending":
                         item.pop("waiting", None)
                         item.pop("start_at", None)
+                        item.pop("resume_stages", None)
                         item.update(status="skipped", finished_at=now())
                     elif item["status"] == "running":
                         item.pop("pause_requested", None)
+                        item.pop("resume_stages", None)
                         item["cancel_requested"] = True
                         if item.get("run"):
-                            try:
-                                self.runs.cancel(item["run"])
-                            except ValueError:
-                                pass
+                            to_cancel.append(item["run"])
                 self.save(record)
+                for run_name in to_cancel:
+                    try:
+                        self.runs.cancel(run_name)
+                    except ValueError:
+                        pass
             elif action == "start_now":
                 self.adopt(record, {r["name"]: r for r in self.runs.runs()})
                 scheduled = [item for item in items if item["status"] == "pending" and item.get("start_at")]
@@ -837,6 +873,7 @@ class ProfileManager:
                 raise ValueError("这个评测集已经不在等待了")
             item.pop("waiting", None)
             item.pop("start_at", None)
+            item.pop("resume_stages", None)
             item.update(status="skipped", finished_at=now())
             self.save(record)
         self._notify()
@@ -853,12 +890,41 @@ class ProfileManager:
             if item["status"] != "running" or not item.get("run"):
                 raise ValueError("这个评测集没有在运行")
             item.pop("pause_requested", None)
+            item.pop("resume_stages", None)
             item["cancel_requested"] = True
             self.save(record)
             self.runs.cancel(item["run"])
         self._notify()
         self.wake()
         return {"id": record["id"], "index": index, "status": item["status"]}
+
+    def cancel_run(self, name: Any) -> Dict[str, Any]:
+        with self.lock:
+            runs = {r["name"]: r for r in self.runs.runs()}
+            matched = None
+            for record in self.records():
+                if record.get("status") not in PROFILE_ACTIVE:
+                    continue
+                if self.adopt(record, runs):
+                    self.settle(record, runs)
+                    self.save(record)
+                for item in record.get("items") or []:
+                    if item.get("status") == "running" and item.get("run") == name:
+                        matched = (record, item)
+                        break
+                if matched is not None:
+                    break
+            if matched is not None:
+                record, item = matched
+                item.pop("pause_requested", None)
+                item.pop("resume_stages", None)
+                item["cancel_requested"] = True
+                self.save(record)
+            result = self.runs.cancel(name)
+        if matched is not None:
+            self._notify()
+            self.wake()
+        return result
 
     def start_item_now(self, profile: Any, index: Any) -> Dict[str, Any]:
         with self.lock:
@@ -877,23 +943,32 @@ class ProfileManager:
         self.wake()
         return public(record)
 
-    def requeue_item(self, profile: Any, index: Any, tasks: List[str], *, resume: bool = False) -> Dict[str, Any]:
+    def requeue_item(self, profile: Any, index: Any, tasks: List[str], *, resume: bool = False,
+                     stages: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
         with self.lock:
             record, item = self.record_item(profile, index)
-            self.prepare_requeue(record, item, tasks, resume=resume)
+            self.prepare_requeue(record, item, tasks, resume=resume, stages=stages)
             self.save(record)
         self.wake()
         return public(record)
 
     @staticmethod
-    def prepare_requeue(record, item, tasks, *, resume=False):
+    def prepare_requeue(record, item, tasks, *, resume=False, stages=None):
         if record["status"] == "cancelling":
             raise ValueError("评测配置正在停止，请等它停止后再运行")
         if item["status"] not in ITEM_DONE:
             raise ValueError("这个评测集还在等待或运行")
         if not isinstance(item.get("request"), dict):
             raise ValueError("这个评测集是早期版本排的，请在评测配置上重新运行")
-        if not tasks:
+        stage_list = [
+            {"tasks": list(stage["tasks"]), "attempts": int(stage["attempts"])}
+            for stage in (stages or [])
+            if stage.get("tasks") and int(stage.get("attempts") or 0) > 0
+        ]
+        if resume and stages is not None:
+            if not stage_list:
+                raise ValueError("这个评测集没有要运行的题")
+        elif not tasks:
             raise ValueError("这个评测集没有要运行的题")
         if isinstance(item.get("run"), str) and item["run"]:
             item.setdefault("run_statuses", {})[item["run"]] = item["status"]
@@ -911,10 +986,17 @@ class ProfileManager:
                 item.pop("previous_runs", None)
             item.pop("resumed_runs", None)
         for key in ("waiting", "auto_rerun", "auto_rerun_error", "cancel_requested", "pause_requested", "start_at",
-                    "concurrency", "pinned_concurrency"):
+                    "resume_stages", "concurrency", "pinned_concurrency"):
             item.pop(key, None)
         request = {key: value for key, value in item["request"].items() if key != "concurrency"}
-        request["tasks"] = list(tasks)
+        if resume and stages is not None:
+            request["tasks"] = stage_list[0]["tasks"]
+            request["attempts"] = stage_list[0]["attempts"]
+            if len(stage_list) > 1:
+                item["resume_stages"] = stage_list[1:]
+        else:
+            request["tasks"] = list(tasks)
+            request["attempts"] = int(item.get("attempts") or 1)
         item.update(request=request, status="pending", run=None, error=None, started_at=None, finished_at=None)
         item["queued_at"] = now()
         if record["status"] not in PROFILE_ACTIVE:
@@ -977,9 +1059,17 @@ class ProfileManager:
     def _requeue_paused_item(self, item: Dict[str, Any]) -> bool:
         if not isinstance(item.get("request"), dict):
             item.pop("pause_requested", None)
+            item.pop("resume_stages", None)
             return False
         attempts = int(item.get("attempts") or 1)
-        target_tasks = item_request_tasks(item)
+        active_set = set(item_request_tasks(item))
+        for stage in item.get("resume_stages") or []:
+            active_set.update(stage.get("tasks") or [])
+        base_tasks = list(item.get("tasks") or [])
+        target_tasks = [task for task in base_tasks if task in active_set]
+        for task in item_request_tasks(item):
+            if task not in target_tasks:
+                target_tasks.append(task)
         kept_runs: List[str] = []
         dropped_runs: List[str] = []
         completed: Dict[str, int] = {}
@@ -988,12 +1078,13 @@ class ProfileManager:
             if any(count > 0 for count in per_task.values()):
                 kept_runs.append(name)
                 for task, count in per_task.items():
-                    completed[task] = count
+                    completed[task] = completed.get(task, 0) + count
             else:
                 dropped_runs.append(name)
-        remaining = [task for task in target_tasks if completed.get(task, 0) < attempts]
-        if not remaining:
+        stages = plan_deficit_stages(target_tasks, completed, attempts)
+        if not stages:
             item.pop("pause_requested", None)
+            item.pop("resume_stages", None)
             item.update(status="finished", error=None)
             return False
         if kept_runs:
@@ -1006,10 +1097,13 @@ class ProfileManager:
                 if name not in previous:
                     previous.append(name)
             item["previous_runs"] = previous
-        for key in ("waiting", "pause_requested", "cancel_requested", "concurrency", "pinned_concurrency"):
+        for key in ("waiting", "pause_requested", "cancel_requested", "resume_stages", "concurrency", "pinned_concurrency"):
             item.pop(key, None)
         request = {key: value for key, value in item["request"].items() if key != "concurrency"}
-        request["tasks"] = remaining
+        request["tasks"] = stages[0]["tasks"]
+        request["attempts"] = stages[0]["attempts"]
+        if len(stages) > 1:
+            item["resume_stages"] = stages[1:]
         item.update(request=request, status="pending", run=None, error=None, started_at=None, finished_at=None)
         return True
 
@@ -1025,6 +1119,15 @@ class ProfileManager:
                 self._write_schedule_state(state)
                 state_changed = True
         status = schedule.evaluate(state, now_dt)
+        schedule_key = (
+            status["mode"],
+            status["running_allowed"],
+            status["next_resume_at"],
+            status["next_pause_at"],
+            status["override_until"],
+        )
+        schedule_changed = self._last_schedule_key is not None and schedule_key != self._last_schedule_key
+        self._last_schedule_key = schedule_key
         runs = {r["name"]: r for r in self.runs.runs()}
         records = sorted((r for r in self.records() if r.get("status") in PROFILE_ACTIVE), key=queued_since)
         before = [json.dumps(record, sort_keys=True) for record in records]
@@ -1033,14 +1136,19 @@ class ProfileManager:
                 self.save(record)
             self.settle(record, runs)
             if not status["running_allowed"] and not record.get("cancel_requested"):
+                to_cancel = []
                 for item in record["items"]:
                     if item["status"] == "running" and not item.get("cancel_requested") and not item.get("pause_requested"):
                         item["pause_requested"] = True
                         if item.get("run"):
-                            try:
-                                self.runs.cancel(item["run"])
-                            except ValueError:
-                                pass
+                            to_cancel.append(item["run"])
+                if to_cancel:
+                    self.save(record)
+                    for run_name in to_cancel:
+                        try:
+                            self.runs.cancel(run_name)
+                        except ValueError:
+                            pass
         active = [r for r in records if r["status"] in PROFILE_ACTIVE]
         own = {i.get("run") for r in active for i in r["items"] if i["status"] == "running"}
         standalone = any(r.get("status") in ACTIVE and name not in own for name, r in runs.items())
@@ -1056,7 +1164,7 @@ class ProfileManager:
             if json.dumps(record, sort_keys=True) != saved:
                 self.save(record)
                 records_changed = True
-        if state_changed or records_changed:
+        if state_changed or records_changed or schedule_changed:
             self._notify()
         return warnings
 
@@ -1112,6 +1220,25 @@ class ProfileManager:
                     current.pop("pause_requested", None)
             else:
                 current.pop("pause_requested", None)
+            if record.get("cancel_requested") or current.get("cancel_requested"):
+                current.pop("resume_stages", None)
+            elif current["status"] == "finished" and current.get("resume_stages") and isinstance(current.get("request"), dict):
+                stages = list(current["resume_stages"])
+                next_stage = stages.pop(0)
+                if stages:
+                    current["resume_stages"] = stages
+                else:
+                    current.pop("resume_stages", None)
+                resumed = current_runs(current)
+                if resumed:
+                    current["resumed_runs"] = resumed
+                request = {key: value for key, value in current["request"].items() if key != "concurrency"}
+                request["tasks"] = list(next_stage["tasks"])
+                request["attempts"] = int(next_stage["attempts"])
+                for key in ("waiting", "concurrency", "pinned_concurrency"):
+                    current.pop(key, None)
+                current.update(request=request, status="pending", run=None, error=None, started_at=None, finished_at=None)
+                continue
             if not record.get("cancel_requested") and not current.get("cancel_requested"):
                 self.queue_invalid_rerun(record, current)
         if record.get("cancel_requested"):
@@ -1314,6 +1441,22 @@ def item_request_tasks(item: Dict[str, Any]) -> List[str]:
     return list(item.get("tasks") or [])
 
 
+def item_request_attempts(item: Dict[str, Any]) -> int:
+    request = item.get("request")
+    if isinstance(request, dict) and request.get("attempts") is not None:
+        return int(request["attempts"])
+    return int(item.get("attempts") or 1)
+
+
+def plan_deficit_stages(tasks: List[str], completed: Dict[str, int], attempts: int) -> List[Dict[str, Any]]:
+    by_deficit: Dict[int, List[str]] = {}
+    for task in tasks:
+        deficit = attempts - completed.get(task, 0)
+        if deficit > 0:
+            by_deficit.setdefault(deficit, []).append(task)
+    return [{"tasks": by_deficit[deficit], "attempts": deficit} for deficit in sorted(by_deficit, reverse=True)]
+
+
 def matches_orphaned_run(item: Dict[str, Any], run: Dict[str, Any], run_created) -> bool:
     if item.get("status") != "pending":
         return False
@@ -1331,7 +1474,7 @@ def matches_orphaned_run(item: Dict[str, Any], run: Dict[str, Any], run_created)
         return False
     if item.get("executor") != run.get("executor"):
         return False
-    if item.get("attempts") != run.get("attempts"):
+    if item_request_attempts(item) != run.get("attempts"):
         return False
     return item_request_tasks(item) == list(run.get("tasks") or [])
 
@@ -1545,10 +1688,13 @@ def public(record: Dict[str, Any]) -> Dict[str, Any]:
         item["submission_label"] = labels.get(item.get("submission"))
         item["authoritative"] = bool(item.get("run") and auth.get((item["suite"], item.get("model") or "")) == item.get("run"))
         if item.get("resumed_runs") and isinstance(item.get("request"), dict):
-            request_tasks = item["request"].get("tasks") or []
-            if item.get("status") in ("pending", "running") and request_tasks:
-                item["resume_tasks_count"] = len(request_tasks)
+            request_tasks = list(item["request"].get("tasks") or [])
+            staged_tasks = [t for s in item.get("resume_stages") or [] for t in s.get("tasks") or []]
+            total_resume_tasks = len(dict.fromkeys(request_tasks + staged_tasks))
+            if item.get("status") in ("pending", "running") and total_resume_tasks:
+                item["resume_tasks_count"] = total_resume_tasks
         item.pop("request", None)
+        item.pop("resume_stages", None)
         item.pop("route", None)
         item.pop("run_seqs", None)
         item.pop("run_statuses", None)
