@@ -187,7 +187,7 @@ pub fn help_report(state: &UiState, cols: u16) -> String {
     );
     command_list(&mut out, state.skill_rows.iter(), "Skills", state.preview);
     out.push_str("Shortcuts\n");
-    for line in crate::view::shortcut_lines(cols) {
+    for line in crate::view::shortcut_lines(state.newline.current(), cols) {
         out.push_str(&crate::view::theme::fold_ascii(&line));
         out.push('\n');
     }

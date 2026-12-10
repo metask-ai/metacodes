@@ -378,12 +378,45 @@ fn question_mark_on_an_empty_prompt_toggles_the_shortcut_panel_in_the_footer() {
 
 #[test]
 fn shortcut_grid_uses_three_columns_when_wide_enough() {
+    use metacodes_tui::term::newline::Newline;
     use metacodes_tui::view::shortcut_columns;
-    assert_eq!(shortcut_columns(80), 2);
-    assert_eq!(shortcut_columns(93), 3);
-    assert_eq!(shortcut_columns(92), 2);
-    assert_eq!(shortcut_columns(65), 2);
-    assert_eq!(shortcut_columns(64), 1);
+    let unknown = Newline::UNKNOWN;
+    assert_eq!(shortcut_columns(unknown, 80), 2);
+    assert_eq!(shortcut_columns(unknown, 93), 3);
+    assert_eq!(shortcut_columns(unknown, 92), 2);
+    assert_eq!(shortcut_columns(unknown, 65), 2);
+    assert_eq!(shortcut_columns(unknown, 64), 1);
+    assert_eq!(shortcut_columns(Newline::ShiftEnter, 97), 3);
+    assert_eq!(shortcut_columns(Newline::ShiftEnter, 96), 2);
+    assert_eq!(shortcut_columns(Newline::ShiftEnter, 65), 2);
+    assert_eq!(shortcut_columns(Newline::ShiftEnter, 64), 1);
+}
+
+#[test]
+fn the_shortcut_panel_names_the_newline_key_of_this_session() {
+    use metacodes_tui::term::newline::Newline;
+    let newline_row = |handed: &str| {
+        let mut d = driver("");
+        d.state.newline.handed = Newline::parse(handed);
+        d.event(key(KeyCode::Char('?')));
+        let rows = d.rows();
+        rows[rows.len() - 7].clone()
+    };
+    assert_eq!(
+        newline_row("ctrl-j:setup-available"),
+        format!("  {:<31}ctrl + j or \\ + ⏎ for newline", "! for shell mode")
+    );
+    assert_eq!(
+        newline_row("shift-enter"),
+        format!(
+            "  {:<31}shift + ⏎ or \\ + ⏎ for newline",
+            "! for shell mode"
+        )
+    );
+    assert_eq!(
+        newline_row("backslash"),
+        format!("  {:<31}\\ + return for newline", "! for shell mode")
+    );
 }
 
 #[test]
