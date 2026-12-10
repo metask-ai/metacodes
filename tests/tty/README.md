@@ -112,6 +112,8 @@ python3 tests/tty/coverage.py collect --bin zig-out/bin/metacodes-debug --jobs 4
   程序退出(读到 EOF 就返回,N 只是上限)。默认是等;只有 `test_terminal_setup_offer` 里先遇到提问或跑子命令的
   那几处、和 `test_pty_driver` 里测这个开关的一条传了 False。开关是显式参数而不是“第一个事件是 `wait:` 就不等”:
   现有用例几乎都以 `READY`(一个 `wait:`)开头,按事件猜会把它们的首帧检查一起去掉。
+  用例怎么结束,ConPTY 后端都会停掉它起的程序:正常返回、首帧超时、某个事件判用例失败、被打断,走的是同一处清理
+  (`_stop_console`),和 POSIX 后端结束时杀掉并回收子进程是一回事。
   **等待语义(事件+上限结合)**:`sleep:N` 是 settle 睡眠——至多 N 秒,输出流静默 0.8s 即提前返回
   (生成/工具执行期 spinner 每 100ms 重画,流不静默 → 静默 ⇔ turn 结束/等输入,N 只是最坏兜底);
   逐帧时序断言、"N 秒内不出现 X"类否定窗口必须用 `strictsleep:N`(睡满);已知等待内容时用

@@ -277,6 +277,7 @@ sys.stdout.flush()
 
 class _SocketConsole:
     started = []
+    left_running_by_the_driver = []
 
     def __init__(self, argv, cwd, env):
         import socket
@@ -302,6 +303,10 @@ class _SocketConsole:
         self.program.wait()
         self.program.stdin.close()
         self.fileobj.close()
+        return True
+
+    def isalive(self):
+        return self.program.poll() is None
 
 
 def _through_the_conpty_backend(program, events, **options):
@@ -319,6 +324,8 @@ def _through_the_conpty_backend(program, events, **options):
         raw = tty_driver._run_windows(sys.executable, events, (24, 80), dict(os.environ), None, None, None, 0.2, 0.05,
                                       extra_args=["-c", program], **options)
     finally:
+        _SocketConsole.left_running_by_the_driver = [
+            console.program.pid for console in _SocketConsole.started if console.program.returncode is None]
         while _SocketConsole.started:
             _SocketConsole.started.pop().terminate(force=True)
         for name, module in saved.items():
@@ -348,3 +355,32 @@ def test_the_conpty_backend_waits_for_the_first_frame_unless_the_case_says_none_
         assert "TUI 首帧在 10s 内未出现" in str(failure), failure
     else:
         raise AssertionError("by default a program that draws no frame fails the case after 10 s")
+
+
+def test_the_conpty_backend_stops_the_program_when_the_first_frame_never_comes(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("stands a socket in for the pseudo console to run the ConPTY backend's waits where there is none")
+    import tty_driver
+    limit = tty_driver.FIRST_FRAME_S
+    tty_driver.FIRST_FRAME_S = 1.0
+    try:
+        _through_the_conpty_backend(ASKS_BEFORE_ANY_FRAME, [])
+    except AssertionError as failure:
+        assert "TUI 首帧在 1s 内未出现" in str(failure), failure
+    else:
+        raise AssertionError("a program that draws no frame fails the case")
+    finally:
+        tty_driver.FIRST_FRAME_S = limit
+    assert _SocketConsole.left_running_by_the_driver == [], "the driver failed the case and left its program running"
+
+
+def test_the_conpty_backend_stops_the_program_when_an_event_fails_the_case(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("stands a socket in for the pseudo console to run the ConPTY backend's waits where there is none")
+    try:
+        _through_the_conpty_backend(DRAWS_A_FRAME_THEN_ASKS, ["waitbytes:never printed:0.3"])
+    except AssertionError as failure:
+        assert "waitbytes: 'never printed' not in the output" in str(failure), failure
+    else:
+        raise AssertionError("an event that is not met fails the case")
+    assert _SocketConsole.left_running_by_the_driver == [], "the driver failed the case and left its program running"
