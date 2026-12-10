@@ -897,7 +897,7 @@ pub fn newlineState(gpa: std.mem.Allocator, query: NewlineQuery) newline.State {
     const arena = arena_state.allocator();
     return switch (detect(query.env)) {
         .vscode => if (vscodeBound(arena, query.env)) .shift_enter else unboundState(query.env.os, .setup_available),
-        .vscode_remote => unboundState(query.env.os, .vscode_remote),
+        .vscode_remote => .{ .backslash = .vscode_remote },
         .apple_terminal => appleNewlineState(arena, query),
         .tmux => .{ .ctrl_j = .tmux },
         .native, .other => .{ .ctrl_j = null },
@@ -1747,10 +1747,11 @@ test "newlineState: a remote VS Code window, tmux, and terminals with no setup" 
     const h = try Harness.init();
     defer h.deinit();
     const remote: Env = .{ .terminal = .{ .term_program = "vscode" }, .remote_session = true, .os = .other, .home = h.root };
-    try expectState(.{ .backslash = .vscode_remote }, h.state(try h.ctx(remote)));
-    var remote_mac = remote;
-    remote_mac.os = .macos;
-    try expectState(.{ .ctrl_j = .vscode_remote }, h.state(try h.ctx(remote_mac)));
+    for ([_]Env.Os{ .macos, .windows, .other }) |remote_os| {
+        var on = remote;
+        on.os = remote_os;
+        try expectState(.{ .backslash = .vscode_remote }, h.state(try h.ctx(on)));
+    }
     try expectState(.{ .ctrl_j = .tmux }, h.state(try h.ctx(.{ .terminal = .{ .term_program = "Apple_Terminal", .tmux = true } })));
     try expectState(.{ .ctrl_j = null }, h.state(try h.ctx(.{ .terminal = .{ .term_program = "iTerm.app" } })));
     try expectState(.{ .ctrl_j = null }, h.state(try h.ctx(.{ .terminal = .{ .term_program = "Hyper" } })));

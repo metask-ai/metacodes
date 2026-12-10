@@ -322,8 +322,10 @@ changed.
 Otherwise it says `ctrl + j for newline`, and `\ + ⏎ for newline` where Ctrl+J
 cannot be counted on either: in a VS Code build on Windows or Linux without
 the binding (inferred, not measured: VS Code binds Ctrl+J to its panel there),
-with `METACODES_NO_PROBE` set, without a state directory, and in
-`metacodes-tui` started on its own, without `metacodes`.
+in a VS Code window on another machine whatever system metacodes runs on
+(whether Ctrl+J gets through is up to the machine that shows the window, which
+cannot be seen from here), with `METACODES_NO_PROBE` set, without a state
+directory, and in `metacodes-tui` started on its own, without `metacodes`.
 
 Both interfaces start from the same answer and only ever move it to
 `shift + ⏎`. The default interface also does so once a Shift+Enter key arrives
@@ -342,7 +344,7 @@ answered.
 | `shift-enter` | a Shift+Enter binding in the terminal's settings is in effect (the VS Code and Apple Terminal cases above) |
 | `ctrl-j:setup-available`, `backslash:setup-available` | Apple Terminal or a local VS Code build without the binding: `/terminal-setup` adds it (`backslash` in a VS Code build on Windows or Linux) |
 | `ctrl-j:restart-terminal` | Apple Terminal has the mapping, and the Terminal running now was running when it went in: quit it (⌘Q) and open it again |
-| `ctrl-j:vscode-remote`, `backslash:vscode-remote` | a VS Code window on another machine: the binding belongs on the machine that shows the window |
+| `backslash:vscode-remote` | a VS Code window on another machine: the binding belongs on the machine that shows the window, and so does the answer to whether Ctrl+J gets through, so the key is `backslash` on every system |
 | `ctrl-j:tmux` | inside tmux, which forwards Shift+Enter only with `extended-keys on` |
 | `ctrl-j` | any other terminal; Apple Terminal with the mapping but no record of setup, with a record that cannot be read, or outside Terminal's process tree |
 | `backslash` | `METACODES_NO_PROBE` is set or there is no state directory: nothing is looked up |
