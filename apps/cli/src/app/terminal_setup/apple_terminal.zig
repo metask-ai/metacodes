@@ -24,6 +24,7 @@ const builtin = @import("builtin");
 const process = @import("platform").process;
 const process_scan = @import("platform").process_scan;
 const log = @import("metacodes-base").util.log;
+const util_time = @import("metacodes-base").util.time;
 const files = @import("files.zig");
 const plist_xml = @import("plist_xml.zig");
 const setup = @import("setup.zig");
@@ -49,12 +50,49 @@ pub const Error = error{ OutOfMemory, ToolFailed, NoBuiltInMap };
 
 const Ran = struct { ok: bool, code: i32, out: []const u8, err: []const u8 };
 
+const tool_limit_ms = 30_000;
+
+pub const Reader = struct {
+    plutil: []const u8 = plutil,
+    limit_ms: u64 = tool_limit_ms,
+
+    pub const at_startup: Reader = .{ .limit_ms = 2_000 };
+
+    pub fn begin(self: Reader) Reading {
+        return .{ .plutil = self.plutil, .give_up_at_ms = util_time.nowMs() + @as(util_time.Millis, @intCast(self.limit_ms)) };
+    }
+};
+
+pub const Reading = struct {
+    plutil: []const u8,
+    give_up_at_ms: util_time.Millis,
+
+    fn run(self: Reading, arena: std.mem.Allocator, args: []const []const u8) (Error || ReadError)!Ran {
+        const left_ms = self.give_up_at_ms - util_time.nowMs();
+        if (left_ms <= 0) return error.TimedOut;
+        const argv = try arena.alloc([]const u8, args.len + 1);
+        argv[0] = self.plutil;
+        @memcpy(argv[1..], args);
+        return runWithin(arena, argv, @intCast(left_ms));
+    }
+};
+
+pub const ReadError = error{TimedOut};
+
 fn run(arena: std.mem.Allocator, argv: []const []const u8) Error!Ran {
+    return runWithin(arena, argv, tool_limit_ms) catch |err| switch (err) {
+        error.TimedOut => error.ToolFailed,
+        error.OutOfMemory, error.ToolFailed, error.NoBuiltInMap => |same| same,
+    };
+}
+
+fn runWithin(arena: std.mem.Allocator, argv: []const []const u8, timeout_ms: u64) (Error || ReadError)!Ran {
     const z = try arena.alloc(?[*:0]const u8, argv.len + 1);
     for (argv, 0..) |arg, i| z[i] = (try arena.dupeZ(u8, arg)).ptr;
     z[argv.len] = null;
-    const captured = process.capture(z, arena, .{ .timeout_ms = 30_000, .inherit_env = true }) catch |err| switch (err) {
+    const captured = process.capture(z, arena, .{ .timeout_ms = timeout_ms, .inherit_env = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.Timeout => return error.TimedOut,
         else => return error.ToolFailed,
     };
     return .{ .ok = captured.exit_code == 0 and captured.capture_complete, .code = captured.exit_code, .out = captured.stdout, .err = captured.stderr };
@@ -353,18 +391,32 @@ pub fn restore(prefs: *const Prefs, installed: []const Installed) Error![]const 
 /// read straight from a preferences file (one plutil run per profile, until
 /// one does). For the footer hint, which cannot afford an export.
 pub fn mapped(arena: std.mem.Allocator, prefs_file: []const u8, profiles: []const []const u8) bool {
-    const prefs: Prefs = .{ .arena = arena, .store = .{}, .path = prefs_file };
+    return mappedWithin(arena, (Reader{}).begin(), prefs_file, profiles) catch false;
+}
+
+pub fn mappedWithin(arena: std.mem.Allocator, reading: Reading, prefs_file: []const u8, profiles: []const []const u8) ReadError!bool {
     for (profiles) |name| {
         const key = (profileKeypath(arena, name, ".keyMapBoundKeys." ++ shift_return) catch return false) orelse continue;
-        const r = run(arena, &.{ plutil, "-extract", key, "raw", "-o", "-", prefs.path }) catch return false;
+        const r = reading.run(arena, &.{ "-extract", key, "raw", "-o", "-", prefs_file }) catch |err| return gaveUp(err);
         if (r.ok and std.mem.eql(u8, std.mem.trimEnd(u8, r.out, "\n"), setup.newline_sequence)) return true;
     }
     return false;
 }
 
+fn gaveUp(err: (Error || ReadError)) ReadError!bool {
+    return switch (err) {
+        error.TimedOut => error.TimedOut,
+        error.OutOfMemory, error.ToolFailed, error.NoBuiltInMap => false,
+    };
+}
+
 pub fn defaultProfilesMapped(arena: std.mem.Allocator, prefs_file: []const u8) bool {
+    return defaultProfilesMappedWithin(arena, (Reader{}).begin(), prefs_file) catch false;
+}
+
+pub fn defaultProfilesMappedWithin(arena: std.mem.Allocator, reading: Reading, prefs_file: []const u8) ReadError!bool {
     if (!files.exists(prefs_file)) return false;
-    return defaultProfilesMappedAtOnce(arena, prefs_file) orelse defaultProfilesMappedByKey(arena, prefs_file);
+    return try defaultProfilesMappedAtOnce(arena, reading, prefs_file) orelse defaultProfilesMappedByKey(arena, reading, prefs_file);
 }
 
 const DefaultProfiles = struct {
@@ -386,8 +438,11 @@ const DefaultProfiles = struct {
     }
 };
 
-fn defaultProfilesMappedAtOnce(arena: std.mem.Allocator, prefs_file: []const u8) ?bool {
-    const r = run(arena, &.{ plutil, "-convert", "xml1", "-o", "-", prefs_file }) catch return null;
+fn defaultProfilesMappedAtOnce(arena: std.mem.Allocator, reading: Reading, prefs_file: []const u8) ReadError!?bool {
+    const r = reading.run(arena, &.{ "-convert", "xml1", "-o", "-", prefs_file }) catch |err| switch (err) {
+        error.TimedOut => return error.TimedOut,
+        error.OutOfMemory, error.ToolFailed, error.NoBuiltInMap => return null,
+    };
     if (!r.ok) return null;
     const prefs = plist_xml.parse(arena, r.out) catch return null;
     if (prefs != .dict) return null;
@@ -406,14 +461,14 @@ fn defaultProfilesMappedAtOnce(arena: std.mem.Allocator, prefs_file: []const u8)
     return true;
 }
 
-fn defaultProfilesMappedByKey(arena: std.mem.Allocator, prefs_file: []const u8) bool {
+fn defaultProfilesMappedByKey(arena: std.mem.Allocator, reading: Reading, prefs_file: []const u8) ReadError!bool {
     var profiles: DefaultProfiles = .{};
     for (DefaultProfiles.settings) |key| {
-        const r = run(arena, &.{ plutil, "-extract", key, "raw", "-o", "-", prefs_file }) catch return false;
+        const r = reading.run(arena, &.{ "-extract", key, "raw", "-o", "-", prefs_file }) catch |err| return gaveUp(err);
         if (r.ok) profiles.add(r.out);
     }
     if (profiles.count == 0) return false;
-    for (profiles.all()) |name| if (!mapped(arena, prefs_file, &.{name})) return false;
+    for (profiles.all()) |name| if (!try mappedWithin(arena, reading, prefs_file, &.{name})) return false;
     return true;
 }
 
@@ -806,13 +861,13 @@ test "apple terminal: one plutil run reads the default profiles the way the per-
     for (cases) |case| {
         errdefer std.debug.print("preferences: {s}\n", .{case.prefs});
         try f.seed(case.prefs);
-        try testing.expectEqual(@as(?bool, case.mapped), defaultProfilesMappedAtOnce(arena, file));
-        try testing.expectEqual(case.mapped, defaultProfilesMappedByKey(arena, file));
+        try testing.expectEqual(@as(?bool, case.mapped), try defaultProfilesMappedAtOnce(arena, (Reader{}).begin(), file));
+        try testing.expectEqual(case.mapped, try defaultProfilesMappedByKey(arena, (Reader{}).begin(), file));
         try testing.expectEqual(case.mapped, defaultProfilesMapped(arena, file));
     }
     try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "broken.plist", .data = "not a property list" });
     const broken = try std.fs.path.join(arena, &.{ f.root, "broken.plist" });
-    try testing.expect(defaultProfilesMappedAtOnce(arena, broken) == null);
+    try testing.expect(try defaultProfilesMappedAtOnce(arena, (Reader{}).begin(), broken) == null);
     try testing.expect(!defaultProfilesMapped(arena, broken));
 }
 

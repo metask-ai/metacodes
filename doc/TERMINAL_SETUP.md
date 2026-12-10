@@ -337,7 +337,10 @@ on a Windows console whose key records type text.
 `metacodes terminal-setup --newline-state` prints the part of that answer the
 terminal's settings give, as one word, and changes nothing. The keyboard
 protocol is not in it: only a running session knows whether the terminal
-answered.
+answered. In Apple Terminal the answer comes from `plutil` reading Terminal's
+settings, at every start. That read gets two seconds; when it takes longer it
+is stopped, the answer is `ctrl-j`, and the first-start question is not asked.
+`/terminal-setup` itself keeps its longer limit.
 
 | Output | When |
 | --- | --- |
@@ -346,7 +349,7 @@ answered.
 | `ctrl-j:restart-terminal` | Apple Terminal has the mapping, and the Terminal running now was running when it went in: quit it (⌘Q) and open it again |
 | `backslash:vscode-remote` | a VS Code window on another machine: the binding belongs on the machine that shows the window, and so does the answer to whether Ctrl+J gets through, so the key is `backslash` on every system |
 | `ctrl-j:tmux` | inside tmux, which forwards Shift+Enter only with `extended-keys on` |
-| `ctrl-j` | any other terminal; Apple Terminal with the mapping but no record of setup, with a record that cannot be read, or outside Terminal's process tree |
+| `ctrl-j` | any other terminal; Apple Terminal with the mapping but no record of setup, with a record that cannot be read, outside Terminal's process tree, or when its settings could not be read within two seconds |
 | `backslash` | `METACODES_NO_PROBE` is set or there is no state directory: nothing is looked up |
 
 `metacodes` works this out before it hands the terminal to `metacodes-tui` and

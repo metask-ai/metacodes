@@ -884,9 +884,10 @@ pub const NewlineQuery = struct {
     state_root: []const u8,
     apple: apple.Store = .{},
     terminal_pid: ?i32 = null,
+    reader: apple.Reader = .{},
 
     pub fn here(arena: std.mem.Allocator, state_root: []const u8) error{OutOfMemory}!NewlineQuery {
-        return .{ .env = try Env.fromProcess(arena), .state_root = state_root, .terminal_pid = apple.terminalPid() };
+        return .{ .env = try Env.fromProcess(arena), .state_root = state_root, .terminal_pid = apple.terminalPid(), .reader = .at_startup };
     }
 };
 
@@ -930,17 +931,19 @@ fn vscodeBound(arena: std.mem.Allocator, env: Env) bool {
 fn appleNewlineState(arena: std.mem.Allocator, query: NewlineQuery) newline.State {
     const unknown: newline.State = .{ .ctrl_j = null };
     if (builtin.os.tag != .macos) return unknown;
+    const reading = query.reader.begin();
     const record = loadRecord(arena, query.state_root) catch return unknown;
     if (record.apple_terminal) |entry| recorded: {
         const file = (prefsFile(arena, entry.domain, query.env.home) catch return unknown) orelse break :recorded;
         const names = profileNames(arena, entry.profiles) catch return unknown;
-        if (!apple.mapped(arena, file, names)) break :recorded;
+        if (!(apple.mappedWithin(arena, reading, file, names) catch return unknown)) break :recorded;
         const pid = query.terminal_pid orelse return unknown;
         if (entry.terminal_pid) |running_then| if (running_then == pid) return .{ .ctrl_j = .restart_terminal };
         return .shift_enter;
     }
     const file = (prefsFile(arena, query.apple.domain, query.env.home) catch return unknown) orelse return unknown;
-    return if (apple.defaultProfilesMapped(arena, file)) unknown else .{ .ctrl_j = .setup_available };
+    const mapped = apple.defaultProfilesMappedWithin(arena, reading, file) catch return unknown;
+    return if (mapped) unknown else .{ .ctrl_j = .setup_available };
 }
 
 /// The preferences file behind a `defaults` domain: an absolute domain is a

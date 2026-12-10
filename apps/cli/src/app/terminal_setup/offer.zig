@@ -177,6 +177,7 @@ pub const Session = struct {
     state_root: []const u8,
     io: std.Io,
     apple: apple.Store = .{},
+    reader: apple.Reader = .at_startup,
     terminal_pid: ?i32 = null,
     now_unix: i64,
     command: []const u8 = "metacodes",
@@ -193,7 +194,7 @@ pub const Session = struct {
     }
 
     fn query(self: Session) setup.NewlineQuery {
-        return .{ .env = self.env, .state_root = self.state_root, .apple = self.apple, .terminal_pid = self.terminal_pid };
+        return .{ .env = self.env, .state_root = self.state_root, .apple = self.apple, .terminal_pid = self.terminal_pid, .reader = self.reader };
     }
 
     fn context(self: Session, arena: std.mem.Allocator, restore_hint: []const u8) setup.Context {
@@ -863,6 +864,7 @@ test "at start in Apple Terminal (macOS): 1 maps Shift+Return in a temporary dom
         .state_root = s.state_root,
         .io = testing.io,
         .apple = store,
+        .reader = .{},
         .terminal_pid = 4242,
         .now_unix = 1_793_240_134,
     };
@@ -908,6 +910,7 @@ test "at start in Apple Terminal (macOS): two profiles are both named, and a map
         .state_root = s.state_root,
         .io = testing.io,
         .apple = store,
+        .reader = .{},
         .terminal_pid = 4242,
         .now_unix = 1_793_240_134,
     };
@@ -929,4 +932,67 @@ test "at start in Apple Terminal (macOS): two profiles are both named, and a map
     const entry = (try s.recorded("apple-terminal")).?;
     try testing.expectEqual(Answer.yes, entry.answer);
     try testing.expectEqual(@as(u32, 2), entry.asked);
+}
+
+test "at start in Apple Terminal (macOS): a plutil that does not answer within the startup limit is stopped and reaped, and nothing is asked" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const s = try Scratch.init();
+    defer s.deinit();
+    const arena = s.arena_state.allocator();
+    const store = try seedTerminalDomain(s,
+        \\{"Default Window Settings":"Basic","Startup Window Settings":"Basic","Window Settings":{"Basic":{"name":"Basic"}}}
+    );
+    const pid_file = try s.join(&.{"plutil.pid"});
+    const stuck_plutil = try s.join(&.{"plutil"});
+    const hangs_for_s = 60;
+    try s.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "plutil",
+        .data = try std.fmt.allocPrint(arena, "#!/bin/sh\necho $$ > '{s}'\nexec /bin/sleep {d}\n", .{ pid_file, hangs_for_s }),
+    });
+    try testing.expectEqual(@as(c_int, 0), pfs.chmod(try arena.dupeZ(u8, stuck_plutil), 0o755));
+    const limit_ms = apple.Reader.at_startup.limit_ms;
+    try testing.expectEqual(@as(u64, 2_000), limit_ms);
+    const session: Session = .{
+        .env = .{ .terminal = .{ .term_program = "Apple_Terminal" }, .home = try s.join(&.{}) },
+        .state_root = s.state_root,
+        .io = testing.io,
+        .apple = store,
+        .reader = .{ .plutil = stuck_plutil, .limit_ms = limit_ms },
+        .terminal_pid = 4242,
+        .now_unix = 1_793_240_134,
+    };
+
+    const began_ms = util_time.nowMs();
+    const started = try s.start(at_a_terminal, session, "1\n");
+    const took_ms = util_time.nowMs() - began_ms;
+    const stuck_pid = try std.fmt.parseInt(std.c.pid_t, std.mem.trim(u8, try files.read(arena, pid_file), " \n"), 10);
+    defer _ = std.c.kill(stuck_pid, std.c.SIG.KILL);
+    errdefer std.debug.print("took {d} ms, said:\n{s}\n", .{ took_ms, started.said });
+
+    try testing.expectEqual(@as(?Answer, null), started.result.answer);
+    try testing.expectEqualStrings("", started.said);
+    try testing.expectEqualStrings("ctrl-j", started.result.state.text());
+    try testing.expect(!try s.written());
+    try testing.expect(!has(try exportedDomain(s, store), apple.shift_return));
+    try testing.expect(took_ms >= limit_ms - 100);
+    try testing.expect(took_ms < hangs_for_s * std.time.ms_per_s / 2);
+    try testing.expectEqual(@as(c_int, -1), std.c.kill(stuck_pid, @enumFromInt(0)));
+    try testing.expect(pfs.lastErrnoIs(.SRCH));
+
+    var patient = session;
+    patient.reader = .{};
+    const asked = try s.start(at_a_terminal, patient, "2\n");
+    try testing.expectEqual(@as(?Answer, .later), asked.result.answer);
+    try testing.expectEqualStrings("ctrl-j:setup-available", asked.result.state.text());
+}
+
+test "the reads of Terminal's settings at startup give up after two seconds; a query built by hand keeps the usual limit" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try testing.expectEqual(@as(u64, 2_000), (try setup.NewlineQuery.here(arena, "")).reader.limit_ms);
+    const session = try Session.here(arena, testing.io, "", "metacodes");
+    try testing.expectEqual(@as(u64, 2_000), session.query().reader.limit_ms);
+    const by_hand: setup.NewlineQuery = .{ .env = .{}, .state_root = "" };
+    try testing.expectEqual(@as(u64, 30_000), by_hand.reader.limit_ms);
 }
