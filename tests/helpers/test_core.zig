@@ -233,6 +233,7 @@ pub const kgd_server = @import("metacodes-internal").kg.kgd.server;
 pub const provider_api_key_store = @import("metacodes-internal").provider.api_key_store;
 pub const learning_end_of_run = @import("metacodes-internal").core.learning_end_of_run;
 pub const api_metask_oauth = @import("metacodes-internal").api.metask_oauth;
+pub const api_metask_listing = @import("metacodes-internal").api.metask_listing;
 pub const provider_control_plane = @import("metacodes-internal").provider.control_plane;
 pub const models_cache = @import("metacodes-internal").api.models_cache;
 pub const VERSION = @import("metacodes-internal").version.semver;

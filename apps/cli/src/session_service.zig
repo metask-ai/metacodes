@@ -721,6 +721,7 @@ test "SessionService: compact → compacted + 结构化 data + render" {
     defer app.conversation.deinit();
     app.api_client.model = "test-model";
     app.api_client.model_context = null;
+    app.api_client.host_capabilities = .{};
     app.api_client.catalog = .init(a);
     defer app.api_client.catalog.deinit();
     var svc = SessionService.init(&app);
@@ -738,6 +739,7 @@ test "SessionService: compact acts past half of the model's input window" {
     defer app.conversation.deinit();
     app.api_client.model = "small-window";
     app.api_client.model_context = null;
+    app.api_client.host_capabilities = .{};
     app.api_client.catalog = .init(a);
     defer app.api_client.catalog.deinit();
     for (0..6) |i| try app.conversation.appendText(if (i % 2 == 0) .user else .assistant, "a message long enough to count");

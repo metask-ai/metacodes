@@ -2,32 +2,11 @@ const std = @import("std");
 const internal = @import("metacodes-internal");
 const platform = internal.platform;
 const catalog_fetch = internal.api.catalog_fetch;
-const models_cache = internal.api.models_cache;
-const time = internal.util.time;
+const metask_listing = internal.api.metask_listing;
 const log = internal.util.log;
 
 pub const refresh_after_ms: i64 = 10 * std.time.ms_per_min;
 pub const retry_after_failure_ms: i64 = std.time.ms_per_min;
-
-const kept_at_any_age: i64 = std.math.maxInt(i32);
-
-pub fn modelsUrl(allocator: std.mem.Allocator, gateway: []const u8) ![]u8 {
-    return std.fmt.allocPrint(allocator, "{s}/v1/models", .{std.mem.trimEnd(u8, gateway, "/")});
-}
-
-fn keptKey(models_url: []const u8) models_cache.Key {
-    return models_cache.Key.of(models_url, .{ .name = "metask-session-list", .value = "" });
-}
-
-pub fn keep(allocator: std.mem.Allocator, state_root: []const u8, models_url: []const u8, body: []const u8) void {
-    models_cache.store(allocator, state_root, keptKey(models_url), models_url, body, time.nowUnix()) catch |err| {
-        log.debug("catalog", "Metask's model list was not kept: {s}", .{@errorName(err)});
-    };
-}
-
-pub fn kept(allocator: std.mem.Allocator, state_root: []const u8, models_url: []const u8) ?[]u8 {
-    return models_cache.load(allocator, state_root, keptKey(models_url), models_url, time.nowUnix(), kept_at_any_age);
-}
 
 pub const Refresh = struct {
     refs: std.atomic.Value(u8) = .init(2),
@@ -46,7 +25,7 @@ pub const Refresh = struct {
         errdefer gpa.destroy(self);
         const owned_gateway = try gpa.dupe(u8, std.mem.trimEnd(u8, gateway, "/"));
         errdefer gpa.free(owned_gateway);
-        const owned_url = try modelsUrl(gpa, owned_gateway);
+        const owned_url = try metask_listing.modelsUrl(gpa, owned_gateway);
         errdefer gpa.free(owned_url);
         const owned_bearer = try gpa.dupe(u8, bearer);
         errdefer secureFree(owned_bearer);
@@ -167,39 +146,6 @@ pub const Schedule = struct {
 const testing = std.testing;
 
 const GATEWAY = "http://127.0.0.1:9";
-const LIST =
-    \\{"object":"list","data":[{"id":"glm-5.3-flash","display_name":"GLM 5.3 Flash","max_tokens":8192}]}
-;
-
-fn tmpRoot(tmp: *testing.TmpDir, buf: []u8) ![]const u8 {
-    const n = try tmp.dir.realPath(testing.io, buf);
-    return buf[0..n];
-}
-
-test "the kept Metask sign-in list answers whatever its age, and only for its own gateway" {
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = try tmpRoot(&tmp, &root_buf);
-    const url = try modelsUrl(testing.allocator, GATEWAY ++ "/");
-    defer testing.allocator.free(url);
-    try testing.expectEqualStrings(GATEWAY ++ "/v1/models", url);
-
-    try models_cache.store(testing.allocator, root, keptKey(url), url, LIST, time.nowUnix() - 30 * std.time.s_per_day);
-    const old = kept(testing.allocator, root, url) orelse return error.NotKept;
-    defer testing.allocator.free(old);
-    try testing.expectEqualStrings(LIST, old);
-
-    const other = try modelsUrl(testing.allocator, "http://127.0.0.1:10");
-    defer testing.allocator.free(other);
-    try testing.expect(kept(testing.allocator, root, other) == null);
-
-    const newer = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-6\"}]}";
-    keep(testing.allocator, root, url, newer);
-    const replaced = kept(testing.allocator, root, url) orelse return error.NotKept;
-    defer testing.allocator.free(replaced);
-    try testing.expectEqualStrings(newer, replaced);
-}
 
 test "the Metask sign-in list schedule: due after the interval, at once after a failed start, after a pause after a failed refresh" {
     var schedule: Schedule = .{ .background = true };

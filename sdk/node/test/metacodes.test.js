@@ -40,14 +40,14 @@ function open(t, runtimeOptions, provider, root, sessionOptions = {}) {
   return { runtime, session };
 }
 
-test('permission mode names map to their Revision 31 codes', () => {
+test('permission mode names map to their Revision 32 codes', () => {
   const rows = fs.readFileSync(path.join(__dirname, '../../../tests/contract/abi/permission_modes.tsv'), 'utf8').trimEnd().split(/\r?\n/).slice(1);
   for (const row of rows) {
     const [name, kernelCode, , code, canonical] = row.split('\t');
     assert.equal(metacodes.permissionModeCode(name), Number(code) || null, name);
     if (Number(kernelCode)) assert.equal(metacodes.PERMISSION_MODE_NAMES[kernelCode], canonical, name);
   }
-  assert.equal(metacodes.ABI_REVISION, 31);
+  assert.equal(metacodes.ABI_REVISION, 32);
   assert.equal(metacodes.permissionModeCode('accept-edits'), 2);
   assert.equal(metacodes.permissionModeCode('bypass'), 5);
   assert.equal(metacodes.permissionModeCode('prompt'), 1);
@@ -138,6 +138,38 @@ test('the Host selects a new session id', { skip }, async (t) => {
   session.close();
   assert.equal(runtime.session('mock-model', options).describe().session_id, newSessionId);
   assert.throws(() => runtime.session('mock-model', { ...options, newSessionId: '../../etc' }), { code: 'INVALID_ARGUMENT' });
+});
+
+test('host model limits reach describe, the request and set_model', { skip }, async (t) => {
+  const provider = await withProvider(t, [['text', 'one'], ['text', 'two']]);
+  const root = workspace(t);
+  const { runtime, session } = open(t, { tools: [] }, provider, root, {
+    modelCapabilities: [
+      { model: 'MOCK-MODEL', maxInputTokens: 300000, maxTokens: 52000 },
+      { model: 'other', imageInput: true },
+    ],
+  });
+  const options = { baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: root };
+  for (const fields of [{}, { maxTokens: 2 ** 32 }, { maxInputTokens: -1 }, { maxTokens: 0.5 }, { imageInput: 1 }]) {
+    assert.throws(() => runtime.session('mock-model', { ...options, modelCapabilities: [{ model: 'other', ...fields }] }));
+  }
+  assert.throws(
+    () => runtime.session('mock-model', { ...options, modelCapabilities: [{ model: 'm', imageInput: true }, { model: 'M', maxTokens: 5 }] }),
+    { code: 'INVALID_ARGUMENT' },
+  );
+  let described = session.describe();
+  assert.equal(described.context.window_tokens, 300000);
+  assert.equal(described.context.manual_compact_threshold, 150000);
+  assert.equal(described.max_input_tokens, 300000);
+  assert.equal(described.max_tokens, 52000);
+  assert.equal((await session.run('one')).text, 'one');
+  assert.equal(provider.requests[0].max_tokens, 52000);
+  session.setModel('other');
+  described = session.describe();
+  assert.equal(described.context.window_tokens, 200000);
+  assert.deepEqual(described.image_input, { supported: true, source: 'host' });
+  assert.equal((await session.run('two')).text, 'two');
+  assert.equal(provider.requests[1].max_tokens, 32000);
 });
 
 test('a model failure reaches the result and a later success clears it', { skip }, async (t) => {
@@ -441,6 +473,18 @@ test('a second concurrent run on one session is refused', { skip }, async (t) =>
   const first = session.run('one');
   await assert.rejects(session.run('two'), /already active/);
   assert.equal((await first).text, 'first');
+});
+
+test('each optional Session tail is read at its own end offset', { skip }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const tails = (size, abortShell) => session._native.sessionTableTails(size, abortShell);
+  assert.deepEqual(tails(72, true), { runInputConstrained: false, abortShell: false });
+  assert.deepEqual(tails(80, true), { runInputConstrained: true, abortShell: false });
+  assert.deepEqual(tails(88, true), { runInputConstrained: true, abortShell: true });
+  assert.deepEqual(tails(88, false), { runInputConstrained: true, abortShell: false });
+  assert.throws(() => session.abortShell(9), (error) => error.code === 'INVALID_STATE');
+  assert.throws(() => session.abortShell(0), (error) => error.code === 'INVALID_ARGUMENT');
 });
 
 test('two sessions run concurrently', { skip }, async (t) => {
