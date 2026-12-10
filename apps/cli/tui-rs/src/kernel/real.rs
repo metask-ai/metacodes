@@ -1371,19 +1371,43 @@ impl RealKernel {
         &mut self,
         fresh: *mut raw::metask_agentcore_session,
     ) -> Result<(), KernelError> {
-        let previous = self.session;
         match self.destroy_session() {
             Ok(()) => {
                 self.session = fresh;
                 Ok(())
             }
             Err(err) => {
-                self.session = fresh;
-                let _ = self.destroy_session();
-                self.session = previous;
+                self.discard_session(fresh);
                 Err(err)
             }
         }
+    }
+
+    fn discard_session(&mut self, unused: *mut raw::metask_agentcore_session) {
+        let current = std::mem::replace(&mut self.session, unused);
+        let _ = self.destroy_session();
+        self.session = current;
+    }
+
+    fn replace_with_prepared(
+        &mut self,
+        fresh: *mut raw::metask_agentcore_session,
+    ) -> Result<(), KernelError> {
+        let hooks = self.hooks.clone();
+        let previous = std::mem::replace(&mut self.session, fresh);
+        let prepared = self.prepare_session();
+        self.session = previous;
+        let replaced = match prepared {
+            Ok(()) => self.replace_session(fresh),
+            Err(err) => {
+                self.discard_session(fresh);
+                Err(err)
+            }
+        };
+        if replaced.is_err() {
+            self.hooks = hooks;
+        }
+        replaced
     }
 
     fn forget_preset(&mut self) {
@@ -2020,13 +2044,13 @@ impl Kernel for RealKernel {
         self.join_worker();
         self.join_interview();
         let (fresh, journal) = self.create_session(None, None).map_err(|e| e.to_string())?;
-        self.replace_session(fresh).map_err(|e| e.to_string())?;
+        self.replace_with_prepared(fresh)
+            .map_err(|e| e.to_string())?;
         self.journal = journal;
         self.reopen = Reopen::for_journal(journal);
         if let Ok(mut slot) = self.bridge.session_id.lock() {
             slot.take();
         }
-        self.prepare_session().map_err(|e| e.to_string())?;
         self.note_abandoned();
         self.persisted = false;
         self.config.resume_session_id = None;
@@ -2307,6 +2331,25 @@ impl Kernel for RealKernel {
             .flatten()
             .filter_map(|p| p.as_str().map(str::to_string))
             .collect())
+    }
+
+    fn pending_wakeup(&mut self) -> Result<super::Wakeup, String> {
+        let list = self
+            .api
+            .jobs()
+            .list()
+            .ok_or_else(|| Self::missing("jobs list").to_string())?;
+        super::wakeup_in(&self.json_call(list, "{}")?)
+    }
+
+    fn cancel_wakeup(&mut self, wakeup: &super::ScheduledWakeup) -> Result<(), String> {
+        let cancel = self
+            .api
+            .jobs()
+            .cancel()
+            .ok_or_else(|| Self::missing("jobs cancel").to_string())?;
+        let request = serde_json::json!({"kind": "scheduled", "id": wakeup.id}).to_string();
+        self.json_call(cancel, &request).map(|_| ())
     }
 
     fn kill_background_shells(&mut self) -> Result<usize, String> {

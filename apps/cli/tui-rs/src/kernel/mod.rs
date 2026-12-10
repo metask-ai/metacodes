@@ -336,6 +336,73 @@ pub enum Reply {
     Compact(CompactReport),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledWakeup {
+    pub id: String,
+    pub next_fire_unix: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wakeup {
+    Unlisted,
+    Absent,
+    Pending(ScheduledWakeup),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeupStop {
+    Unlisted,
+    Absent,
+    Cancelled,
+}
+
+#[derive(serde::Deserialize)]
+struct JobListing {
+    scheduled: Option<Vec<ScheduledJob>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ScheduledJob {
+    id: String,
+    next_fire_unix: i64,
+    dynamic_wakeup: Option<bool>,
+}
+
+pub fn wakeup_in(listing: &str) -> Result<Wakeup, String> {
+    let listing: JobListing =
+        serde_json::from_str(listing).map_err(|_| "InvalidResponse".to_string())?;
+    let Some(jobs) = listing.scheduled else {
+        return Ok(Wakeup::Unlisted);
+    };
+    let mut pending = None;
+    for job in jobs {
+        let dynamic = job
+            .dynamic_wakeup
+            .ok_or_else(|| "WakeupIdentityUnavailable".to_string())?;
+        if !dynamic {
+            continue;
+        }
+        if pending.is_some() {
+            return Err("InvalidResponse".to_string());
+        }
+        pending = Some(ScheduledWakeup {
+            id: job.id,
+            next_fire_unix: job.next_fire_unix,
+        });
+    }
+    Ok(pending.map_or(Wakeup::Absent, Wakeup::Pending))
+}
+
+pub fn stop_wakeup<K: Kernel + ?Sized>(kernel: &mut K) -> Result<WakeupStop, String> {
+    match kernel.pending_wakeup()? {
+        Wakeup::Unlisted => Ok(WakeupStop::Unlisted),
+        Wakeup::Absent => Ok(WakeupStop::Absent),
+        Wakeup::Pending(wakeup) => kernel
+            .cancel_wakeup(&wakeup)
+            .map(|()| WakeupStop::Cancelled),
+    }
+}
+
 pub type KernelSink = Arc<dyn Fn(KernelMsg) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -405,6 +472,12 @@ pub trait Kernel {
     }
     fn take_due(&mut self) -> Result<Vec<String>, String> {
         Ok(Vec::new())
+    }
+    fn pending_wakeup(&mut self) -> Result<Wakeup, String> {
+        Ok(Wakeup::Absent)
+    }
+    fn cancel_wakeup(&mut self, _wakeup: &ScheduledWakeup) -> Result<(), String> {
+        Err("Unsupported".to_string())
     }
     fn refresh_offers(&mut self) -> Result<OffersAsk, String> {
         Err("Unsupported".to_string())

@@ -224,15 +224,109 @@ fn a_refused_run_ends_the_turn_with_the_reason() {
     assert!(!d.state.is_generating());
 }
 
+const REMEMBERED: &str = "await-input\nassistant 记住了\nend\n";
+
+fn remembered() -> Driver {
+    let mut d = Driver::new(REMEMBERED, 100, 30, Path::new("/work/project"));
+    send(&mut d, "pineapple");
+    d.advance(2);
+    assert!(!d.state.is_generating());
+    d
+}
+
+fn cells(d: &Driver) -> Vec<(CellKind, String)> {
+    d.state
+        .transcript
+        .cells()
+        .iter()
+        .map(|c| (c.kind, c.text.clone()))
+        .collect()
+}
+
+fn row_of(rows: &[String], needle: &str) -> usize {
+    rows.iter()
+        .position(|r| r.contains(needle))
+        .unwrap_or_else(|| panic!("no row with {needle:?} in {rows:#?}"))
+}
+
 #[test]
-fn a_failed_clear_says_so() {
-    let mut d = Driver::new("", 100, 30, Path::new("/work/project"));
+fn a_refused_clear_leaves_the_conversation_on_screen_with_the_reason_under_it() {
+    let mut d = remembered();
+    d.state.loop_remaining = Some(3);
+    d.state.goal_status = Some("active".into());
+    let before = cells(&d);
     d.kernel.refuse_new_session = Some("Busy".into());
     send(&mut d, "/clear");
-    assert_eq!(
-        last(&d),
-        (CellKind::ResultDanger, "/clear failed: Busy".into())
+
+    let mut expected = before;
+    expected.push((CellKind::User, "/clear".into()));
+    expected.push((CellKind::ResultDanger, "/clear failed: Busy".into()));
+    assert_eq!(cells(&d), expected);
+    assert_eq!(d.state.loop_remaining, Some(3));
+    assert_eq!(d.state.goal_status.as_deref(), Some("active"));
+    assert_eq!(d.kernel.history.len(), 2, "{:#?}", d.kernel.history);
+
+    let rows = d.rows();
+    let asked = row_of(&rows, "pineapple");
+    let answered = row_of(&rows, "记住了");
+    let command = row_of(&rows, "/clear");
+    let reason = row_of(&rows, "/clear failed: Busy");
+    assert!(
+        asked < answered && answered < command && command < reason,
+        "{rows:#?}"
     );
+}
+
+#[test]
+fn a_clear_the_kernel_accepts_restarts_the_screen_at_the_banner() {
+    let mut d = remembered();
+    d.state.loop_remaining = Some(3);
+    d.state.goal_status = Some("active".into());
+    send(&mut d, "/clear");
+
+    let kinds: Vec<_> = d.state.transcript.cells().iter().map(|c| c.kind).collect();
+    assert_eq!(kinds, vec![CellKind::Banner, CellKind::User]);
+    assert_eq!(last(&d), (CellKind::User, "/clear".into()));
+    assert_eq!(d.state.loop_remaining, None);
+    assert_eq!(d.state.goal_status, None);
+    assert!(d.kernel.history.is_empty(), "{:#?}", d.kernel.history);
+    let rows = d.rows();
+    assert!(!rows.iter().any(|r| r.contains("pineapple")), "{rows:#?}");
+    assert!(!rows.iter().any(|r| r.contains("记住了")), "{rows:#?}");
+}
+
+#[test]
+fn only_an_accepted_clear_erases_the_terminal() {
+    use metacodes_tui::app::UiState;
+    use metacodes_tui::app::run::Pending;
+    use metacodes_tui::app::run::apply_all;
+    use metacodes_tui::kernel::Kernel;
+    use metacodes_tui::kernel::fake::FakeKernel;
+    use metacodes_tui::kernel::fake::Pace;
+    use metacodes_tui::kernel::fake::Script;
+
+    for (refusal, erased) in [(Some("Busy"), false), (None, true)] {
+        let mut kernel = FakeKernel::new(
+            Script::parse("").unwrap(),
+            Pace::Manual,
+            std::sync::Arc::new(|_| {}),
+        );
+        kernel.refuse_new_session = refusal.map(str::to_string);
+        let mut state = UiState::new(kernel.session_info(), 100, 30);
+        state.push_banner();
+        state.echo_user("pineapple");
+        let mut pending = Pending::default();
+        let fx = metacodes_tui::app::submit(&mut state, "/clear".into());
+        apply_all(&mut state, fx, &mut kernel, &mut pending);
+        assert_eq!(pending.clear, erased, "{refusal:?}");
+        assert!(pending.dirty, "{refusal:?}");
+        let kept = state
+            .transcript
+            .cells()
+            .iter()
+            .any(|c| c.text == "pineapple");
+        assert_eq!(kept, !erased, "{refusal:?}");
+    }
 }
 
 #[test]
