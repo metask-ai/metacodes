@@ -30,25 +30,30 @@ fn kernelFileName(name: KernelName) []const u8 {
 }
 
 /// 仓库 vendored 二进制(manifest-pinned,见 vendor/ripgrep/manifest.json)。
-/// 按编译 target 在 comptime 选中对应文件;无 vendored 二进制的 target(如
-/// aarch64-linux)为 null,由 PATH/系统安装位兜底。相对路径 = 从仓库根运行的
+/// 按编译 target 在 comptime 选中对应文件。相对路径 = 从仓库根运行的
 /// 开发/CI 场景专用；发布布局不会查询此路径。
-const VENDORED_RG: ?[:0]const u8 = switch (builtin.os.tag) {
-    .macos => switch (builtin.cpu.arch) {
-        .aarch64 => "./vendor/ripgrep/bin/rg-macos-aarch64",
-        .x86_64 => "./vendor/ripgrep/bin/rg-macos-x86_64",
+const VENDORED_RG: ?[:0]const u8 = vendoredRipgrep(builtin.os.tag, builtin.cpu.arch);
+
+fn vendoredRipgrep(os: std.Target.Os.Tag, arch: std.Target.Cpu.Arch) ?[:0]const u8 {
+    return switch (os) {
+        .macos => switch (arch) {
+            .aarch64 => "./vendor/ripgrep/bin/rg-macos-aarch64",
+            .x86_64 => "./vendor/ripgrep/bin/rg-macos-x86_64",
+            else => null,
+        },
+        .linux => switch (arch) {
+            .aarch64 => "./vendor/ripgrep/bin/rg-linux-aarch64",
+            .x86_64 => "./vendor/ripgrep/bin/rg-linux-x86_64",
+            else => null,
+        },
+        .windows => switch (arch) {
+            .aarch64 => "vendor\\ripgrep\\bin\\rg-windows-aarch64.exe",
+            .x86_64 => "vendor\\ripgrep\\bin\\rg-windows-x86_64.exe",
+            else => null,
+        },
         else => null,
-    },
-    .linux => switch (builtin.cpu.arch) {
-        .x86_64 => "./vendor/ripgrep/bin/rg-linux-x86_64",
-        else => null,
-    },
-    .windows => switch (builtin.cpu.arch) {
-        .x86_64 => "vendor\\ripgrep\\bin\\rg-windows-x86_64.exe",
-        else => null,
-    },
-    else => null,
-};
+    };
+}
 
 const VENDORED_FALLBACK = if (VENDORED_RG) |vendored| [_][:0]const u8{vendored} else [_][:0]const u8{};
 // A distinct `vendored` source will arrive with the release layout in a later #47 stage.
@@ -425,6 +430,56 @@ test "ripgrepPath resolves whenever a vendored rg exists" {
         return error.SkipZigTest;
     };
     try std.testing.expect(resolved.len > 0);
+}
+
+test "a Linux ARM64 build falls back to the vendored rg" {
+    try std.testing.expectEqualStrings(
+        "./vendor/ripgrep/bin/rg-linux-aarch64",
+        vendoredRipgrep(.linux, .aarch64) orelse return error.TestUnexpectedResult,
+    );
+    if (builtin.os.tag == .linux and builtin.cpu.arch == .aarch64) {
+        try std.testing.expectEqualStrings("./vendor/ripgrep/bin/rg-linux-aarch64", FALLBACK_PATHS[0]);
+    }
+}
+
+test "every target the ripgrep manifest pins has its vendored fallback, and no other target has one" {
+    const gpa = std.testing.allocator;
+    const Manifest = struct {
+        artifacts: []const struct { path: []const u8, targets: []const []const u8 },
+    };
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "vendor/ripgrep/manifest.json", gpa, .limited(64 * 1024));
+    defer gpa.free(bytes);
+    const parsed = try std.json.parseFromSlice(Manifest, gpa, bytes, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+
+    var pinned: usize = 0;
+    for (parsed.value.artifacts) |artifact| {
+        for (artifact.targets) |target| {
+            const dash = std.mem.indexOfScalar(u8, target, '-') orelse return error.TestUnexpectedResult;
+            const arch = std.meta.stringToEnum(std.Target.Cpu.Arch, target[0..dash]) orelse return error.TestUnexpectedResult;
+            const os = std.meta.stringToEnum(std.Target.Os.Tag, target[dash + 1 ..]) orelse return error.TestUnexpectedResult;
+            var expect_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const expected = try std.fmt.bufPrint(&expect_buf, "{s}{s}", .{
+                if (os == .windows) "vendor/ripgrep/" else "./vendor/ripgrep/",
+                artifact.path,
+            });
+            if (os == .windows) std.mem.replaceScalar(u8, expected, '/', '\\');
+            const vendored = vendoredRipgrep(os, arch) orelse {
+                std.debug.print("no vendored fallback for manifest target {s}\n", .{target});
+                return error.TestUnexpectedResult;
+            };
+            try std.testing.expectEqualStrings(expected, vendored);
+            pinned += 1;
+        }
+    }
+
+    var vendored_targets: usize = 0;
+    for (std.enums.values(std.Target.Os.Tag)) |os| {
+        for (std.enums.values(std.Target.Cpu.Arch)) |arch| {
+            if (vendoredRipgrep(os, arch) != null) vendored_targets += 1;
+        }
+    }
+    try std.testing.expectEqual(pinned, vendored_targets);
 }
 
 test "ripgrepAvailable mirrors ripgrepPath and honors the test override" {
