@@ -5491,8 +5491,9 @@ fn handleTheme(app: *app_mod.App, rest: []const u8) void {
 
 /// `/terminal-setup [restore | status]` (#386): bind Shift+Enter to a newline
 /// in this terminal's own settings (`app/terminal_setup/setup.zig`), undo it,
-/// or say what it would change. A VS Code binding takes effect at once, so the
-/// footer hint follows the result; Apple Terminal's waits for a restart.
+/// or say what it would change. The footer hint follows the result: a VS Code
+/// binding takes effect at once; Apple Terminal's waits for a restart, and the
+/// hint says Ctrl+J until then.
 fn handleTerminalSetup(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) void {
     const terminal_setup = @import("../app/terminal_setup/setup.zig");
     const action: terminal_setup.Action = if (rest.len == 0)
@@ -5513,7 +5514,7 @@ fn handleTerminalSetup(app: *app_mod.App, allocator: std.mem.Allocator, rest: []
     };
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    const report = terminal_setup.run(allocator, .{
+    _ = terminal_setup.run(allocator, .{
         .env = env,
         .state_root = app.stateRoot(),
         .now_unix = util_time.nowUnix(),
@@ -5522,7 +5523,7 @@ fn handleTerminalSetup(app: *app_mod.App, allocator: std.mem.Allocator, rest: []
         .restore_hint = "/terminal-setup restore (or metacodes terminal-setup --restore)",
     }, .{ .action = action }, &out.writer);
     cmd_output.print("{s}", .{out.written()});
-    if (report.binding_live) |live| input.recordNewlineBinding(live);
+    if (action != .preview) input.recordNewlineKey(terminal_setup.newlineStateHere(allocator, app.stateRoot()).key());
 }
 
 /// libc system(3)(0.16 std.c 无绑定):fork + /bin/sh -c + waitpid,stdio 继承父进程。

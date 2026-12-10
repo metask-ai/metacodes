@@ -281,9 +281,10 @@ const Terminal = struct {
         const variant = session_theme.resolveInteractiveTerminal(allocator, config.no_theme, config.state_root);
         self.theme_variant = variant;
         if (quiet_stderr or !platform_term.isatty(2)) self.splash = repl.startSplash(gpa, variant, config.state_root);
-        // A Shift+Enter binding `/terminal-setup` put into the terminal (or one
-        // that sends the same newline) turns the footer's hint to Shift+Enter.
-        @import("repl/input.zig").recordNewlineBinding(@import("app/terminal_setup/setup.zig").bindingLiveHere(gpa, config.state_root));
+        // The footer's newline hint starts from what the terminal's settings
+        // give: Shift+Enter once `/terminal-setup` (or a binding that sends the
+        // same newline) is in effect, else Ctrl+J.
+        @import("repl/input.zig").recordNewlineKey(@import("app/terminal_setup/setup.zig").newlineStateHere(gpa, config.state_root).key());
     }
 
     fn afterApp(ctx: *anyopaque, gpa: std.mem.Allocator, app: *app_mod.App, config: *const Config) void {
@@ -689,7 +690,9 @@ fn runUninstall(args: *std.process.Args.Iterator, init: std.process.Init, alloca
 fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void {
     const tui = tui_handoff.target(allocator);
     offerUpdate(init, allocator, state_root, tui != null);
-    if (tui) |path| tui_handoff.handOver(allocator, path, startup.invokedCommand(allocator));
+    const path = tui orelse return;
+    const newline_state = @import("app/terminal_setup/setup.zig").newlineStateHere(allocator, state_root);
+    tui_handoff.handOver(allocator, path, startup.invokedCommand(allocator), newline_state.text());
 }
 
 fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8, handing_over: bool) void {
@@ -1055,7 +1058,7 @@ fn printsOnlyHelp(allocator: std.mem.Allocator, init: std.process.Init, leading:
     while (args.next()) |arg| rest.append(allocator, arg) catch return false;
     if (std.mem.eql(u8, cmd, "mcp")) return @import("app/mcp_cli.zig").printsOnlyHelp(allocator, rest.items);
     if (std.mem.eql(u8, cmd, "providers")) return @import("app/providers_cli.zig").printsOnlyHelp(rest.items);
-    if (std.mem.eql(u8, cmd, "terminal-setup")) return (@import("app/terminal_setup/cli.zig").parse(allocator, rest.items) catch return false) == .help;
+    if (std.mem.eql(u8, cmd, "terminal-setup")) return (@import("app/terminal_setup/cli.zig").parse(allocator, rest.items) catch return false) != .run;
     return false;
 }
 
@@ -2431,6 +2434,8 @@ test {
     _ = &@import("app/terminal_setup/files.zig");
     _ = &@import("app/terminal_setup/vscode.zig");
     _ = &@import("app/terminal_setup/apple_terminal.zig");
+    _ = &@import("app/terminal_setup/newline.zig");
+    _ = &@import("app/terminal_setup/offer.zig");
     _ = &@import("app/terminal_setup/setup.zig");
     _ = &@import("app/terminal_setup/cli.zig");
     _ = &@import("session_service.zig");

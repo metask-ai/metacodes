@@ -778,6 +778,16 @@ an unpinned kernel or daemon may be absent. `metacodes terminal-setup
 or a VS Code build's `keybindings.json` after a backup, and `--restore` undoes
 it; it exits 0 when the terminal is set up or needs nothing, 1 when it left the
 terminal alone or the change failed ([TERMINAL_SETUP.md](TERMINAL_SETUP.md)).
+`metacodes terminal-setup --newline-state` changes nothing and prints one line,
+`<key>[:<reason>]`: the key that inserts a newline in this terminal going by its
+settings (`shift-enter`, `ctrl-j` or `backslash`) and, for the last two, what
+stands between it and Shift+Enter when something does (`setup-available`,
+`restart-terminal`, `vscode-remote`, `tmux`); with `METACODES_NO_PROBE` set or
+without a state directory it prints `backslash`
+([TERMINAL_SETUP.md](TERMINAL_SETUP.md#the-footer-hint)). `metacodes
+terminal-setup --ask-again` removes `<state root>/terminal-setup/offer.json`,
+the answers to the terminal setup question asked at startup. Either takes no
+other argument.
 `METACODES_NO_KEYBOARD_ENHANCEMENT` (any value) keeps the interactive TUI from
 turning on the Kitty keyboard protocol and xterm modifyOtherKeys in any
 terminal, and from asking the terminal about them at startup
@@ -918,7 +928,9 @@ removable by running uninstall again), and 2 means a usage error.
   off (doc/UPDATE_DESIGN.md §13).
 - **Terminal interface:** an interactive start hands the terminal to
   `metacodes-tui` when that executable sits beside `metacodes`, with the
-  same arguments and the command name in `METACODES_INVOKED_COMMAND`.
+  same arguments, the command name in `METACODES_INVOKED_COMMAND` and the
+  newline key in `METACODES_TUI_NEWLINE` (what `metacodes terminal-setup
+  --newline-state` prints; a value the variable already held is replaced).
   `--zig-tui` (any position), `METACODES_TUI=zig` or a key passed on
   `METACODES_API_KEY_FD` (which only the built-in interface reads) keeps the
   built-in interface. On Windows `metacodes` gives the console its code page

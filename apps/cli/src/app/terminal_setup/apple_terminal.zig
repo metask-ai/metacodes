@@ -361,6 +361,27 @@ pub fn mapped(arena: std.mem.Allocator, prefs_file: []const u8, profiles: []cons
     return false;
 }
 
+pub fn defaultProfilesMapped(arena: std.mem.Allocator, prefs_file: []const u8) bool {
+    if (!files.exists(prefs_file)) return false;
+    var names: [2][]const u8 = undefined;
+    var count: usize = 0;
+    for ([_][]const u8{ "Default Window Settings", "Startup Window Settings" }) |key| {
+        const r = run(arena, &.{ plutil, "-extract", key, "raw", "-o", "-", prefs_file }) catch return false;
+        if (!r.ok) continue;
+        const name = std.mem.trimEnd(u8, r.out, "\n");
+        if (name.len == 0) continue;
+        for (names[0..count]) |seen| {
+            if (std.mem.eql(u8, seen, name)) break;
+        } else {
+            names[count] = name;
+            count += 1;
+        }
+    }
+    if (count == 0) return false;
+    for (names[0..count]) |name| if (!mapped(arena, prefs_file, &.{name})) return false;
+    return true;
+}
+
 // ── The Terminal process ───────────────────────────────────────────────────
 
 /// `struct proc_bsdshortinfo` (sys/proc_info.h). Its flavor answers for any
@@ -694,6 +715,27 @@ test "apple terminal: mapped reads a preferences file directly" {
     const file = (try f.snapshot()).path;
     try testing.expect(mapped(arena, file, &.{ "Pro", "Basic" }));
     try testing.expect(!mapped(arena, file, &.{"Pro"}));
+}
+
+test "apple terminal: defaultProfilesMapped wants Shift+Return in the default and the startup profile" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const f = try Fixture.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    try testing.expect(!defaultProfilesMapped(arena, try f.path("none.plist")));
+    try f.seed(
+        \\{"Default Window Settings":"Basic","Startup Window Settings":"Pro","Window Settings":{"Basic":{"name":"Basic"},"Pro":{"name":"Pro"}}}
+    );
+    const prefs = try f.snapshot();
+    try testing.expect(!defaultProfilesMapped(arena, prefs.path));
+    const steps = (try plan(&prefs)).ready.steps;
+    try testing.expectEqual(@as(usize, 2), steps.len);
+    try apply(&prefs, steps[0..1]);
+    try testing.expect(!defaultProfilesMapped(arena, (try f.snapshot()).path));
+    const half = try f.snapshot();
+    try apply(&half, (try plan(&half)).ready.steps);
+    try testing.expect(defaultProfilesMapped(arena, (try f.snapshot()).path));
+    try testing.expect(defaultProfilesMapped(arena, try std.fmt.allocPrint(arena, "{s}.plist", .{f.store.domain})));
 }
 
 test "apple terminal: terminalPid walks the real process tree" {

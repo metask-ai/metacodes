@@ -19,6 +19,7 @@ const process = @import("platform").process;
 const shutdown = @import("../host_shutdown.zig");
 const bg_probe = @import("tui/bg_probe.zig");
 const util_time = @import("metacodes-base").util.time;
+const newline = @import("../app/terminal_setup/newline.zig");
 
 // ============================================================================
 // Key 抽象
@@ -1195,18 +1196,25 @@ fn emitLateKeyboardEnable(fd: c_int) void {
 /// 当前终端的换行方式提示(对齐真 cc getNewlineInstructions,但按 cc-zig 实际能力):
 /// - 发了 Kitty 协议(认得出的终端、或探测答了)→ Shift+Enter 真换行 → "shift + ⏎ for newline";
 ///   tmux 里照发,但 tmux 默认不转发 extended keys,Shift+Enter 到这里仍是 \r,所以不算
-/// - 没发(deny-list 的 Apple Terminal 等、探测说不支持或没答,Shift+Enter 发裸 \r=Enter 会提交)
-///   → "\ + ⏎ for newline"(cc-zig 无 macOS 原生 modifier 检测,故 Apple Terminal 只能靠
-///   backslash 续行,不能照抄真 cc 对 Apple 的 "shift+⏎" 文案——那会误导)。
 /// - Windows 控制台:开了 win32-input-mode,且有按键记录打出过字(platform_term.keyRecordsTypeText:
 ///   宿主送的是键盘上真实的按键,修饰键状态在里面)→ "shift + ⏎"。只发 VT 字节的终端经 ConPTY
 ///   时,单独的 CR/ESC 也被做成记录,但字从来不是,那里 Shift+Enter 照旧提交。提示只在输入框多于
 ///   一行时出现,那时用户已经敲过字,所以这条判据不会晚。
-/// - 终端自己把 Shift+Enter 绑成了 ESC CR(/terminal-setup,#386;recordNewlineBinding)→ 也是 shift。
+/// - 其余按启动时记下的换行键(recordNewlineKey,取自 terminal_setup.newlineState):终端自己把
+///   Shift+Enter 绑成了 ESC CR(/terminal-setup,#386)→ shift;Shift+Enter 不行或说不准 →
+///   "ctrl + j for newline";没记过(METACODES_NO_PROBE、没有状态目录)→ "\ + ⏎ for newline"。
 pub fn newlineHint() []const u8 {
     const protocol_newline = shouldEnableKittyKeyboard() and !insideTmux();
-    const shift_newline = protocol_newline or platform_term.keyRecordsTypeText() or g_newline_binding.load(.acquire);
-    return if (shift_newline) "shift + \xe2\x8f\x8e for newline" else "\\ + \xe2\x8f\x8e for newline";
+    if (protocol_newline or platform_term.keyRecordsTypeText()) return newlineHintFor(.shift_enter);
+    return newlineHintFor(g_newline_key.load(.acquire));
+}
+
+fn newlineHintFor(key: newline.Key) []const u8 {
+    return switch (key) {
+        .shift_enter => "shift + \xe2\x8f\x8e for newline",
+        .ctrl_j => "ctrl + j for newline",
+        .backslash => "\\ + \xe2\x8f\x8e for newline",
+    };
 }
 
 pub fn keyboardSummary() []const u8 {
@@ -1215,13 +1223,12 @@ pub fn keyboardSummary() []const u8 {
     return "off";
 }
 
-/// 终端配置里的 Shift+Enter 绑定(发 ESC CR,KeyParser 读成 .shift_enter)此刻生效与否:启动时据
-/// terminal_setup.bindingLive 写一次,/terminal-setup 装上 / 撤销后再写(VS Code 当场生效;Apple Terminal
-/// 要重开,本进程不改)。
-var g_newline_binding = std.atomic.Value(bool).init(false);
+/// 不靠键盘协议时这个终端里换行用哪个键:启动时据 terminal_setup.newlineState 写一次,
+/// /terminal-setup 装上 / 撤销后再写(VS Code 当场生效;Apple Terminal 要重开,这期间是 ctrl_j)。
+var g_newline_key = std.atomic.Value(newline.Key).init(.backslash);
 
-pub fn recordNewlineBinding(live: bool) void {
-    g_newline_binding.store(live, .release);
+pub fn recordNewlineKey(key: newline.Key) void {
+    g_newline_key.store(key, .release);
 }
 
 /// 进程第一次进 raw mode 之前,终端收到的都是启动期间敲的键(探测之后、启动动画期间、
@@ -2926,12 +2933,15 @@ test "LineEditor: 同批的 ESC CR 经 KeyParser 插换行,单独的 CR 提交" 
     try testing.expectEqual(Action.commit, last);
 }
 
-test "newlineHint:终端里装了 Shift+Enter 绑定(recordNewlineBinding)就提示 Shift+Enter" {
-    defer recordNewlineBinding(false);
-    recordNewlineBinding(true);
+test "newlineHint:按记下的换行键(recordNewlineKey)提示 Shift+Enter、Ctrl+J 或反斜杠" {
+    defer recordNewlineKey(.backslash);
+    recordNewlineKey(.shift_enter);
     try testing.expectEqualStrings("shift + \xe2\x8f\x8e for newline", newlineHint());
-    recordNewlineBinding(false);
-    if (!shouldEnableKittyKeyboard()) try testing.expectEqualStrings("\\ + \xe2\x8f\x8e for newline", newlineHint());
+    const upgraded = (shouldEnableKittyKeyboard() and !insideTmux()) or platform_term.keyRecordsTypeText();
+    recordNewlineKey(.ctrl_j);
+    try testing.expectEqualStrings(if (upgraded) "shift + \xe2\x8f\x8e for newline" else "ctrl + j for newline", newlineHint());
+    recordNewlineKey(.backslash);
+    try testing.expectEqualStrings(if (upgraded) "shift + \xe2\x8f\x8e for newline" else "\\ + \xe2\x8f\x8e for newline", newlineHint());
 }
 
 test "enterRawMode on non-tty returns null or restores cleanly" {
@@ -3072,9 +3082,9 @@ test "classifyKittyKeyboard:deny-list / 认得出 / 探测 分流矩阵" {
     }
 }
 
-test "keyboardPolicy: inside GNU screen an allow-listed outer terminal keeps the protocol off, and the hint is \\ + ⏎" {
-    defer recordNewlineBinding(false);
-    recordNewlineBinding(false);
+test "keyboardPolicy: inside GNU screen an allow-listed outer terminal keeps the protocol off, and the hint is the recorded key, ctrl + j" {
+    defer recordNewlineKey(.backslash);
+    recordNewlineKey(.ctrl_j);
     const envs = [_]SavedEnv{
         try SavedEnv.set("STY", "4242.pts-1.host"),
         try SavedEnv.set("TMUX", null),
@@ -3088,6 +3098,8 @@ test "keyboardPolicy: inside GNU screen an allow-listed outer terminal keeps the
     try testing.expectEqual(KeyboardPolicy.disable, keyboardPolicy());
     try testing.expect(!shouldEnableKittyKeyboard());
     if (platform_term.keyRecordsTypeText()) return;
+    try testing.expectEqualStrings("ctrl + j for newline", newlineHint());
+    recordNewlineKey(.backslash);
     try testing.expectEqualStrings("\\ + \xe2\x8f\x8e for newline", newlineHint());
 }
 
@@ -3184,8 +3196,8 @@ test "adoptLateKeyboardAnswer: a late Kitty answer turns the protocol on once, w
     defer recordMouseSelection(was_mouse);
     const was_answered = g_kitty_answered.load(.acquire);
     defer recordKeyboardProbe(was_answered);
-    const was_binding = g_newline_binding.load(.acquire);
-    defer recordNewlineBinding(was_binding);
+    const was_newline_key = g_newline_key.load(.acquire);
+    defer recordNewlineKey(was_newline_key);
     defer g_late_keyboard_answer.store(.none, .release);
     defer disarmRescue();
     const envs = try unknownTerminalForTest();
@@ -3200,7 +3212,7 @@ test "adoptLateKeyboardAnswer: a late Kitty answer turns the protocol on once, w
     const typed_text = platform_term.keyRecordsTypeText();
 
     recordMouseSelection(false);
-    recordNewlineBinding(false);
+    recordNewlineKey(.backslash);
     recordKeyboardProbe(false);
     takeProbeKeyboard(.unknown);
     armRescue(fds[1], std.mem.zeroes(platform_term.SavedMode));
@@ -3272,9 +3284,9 @@ const SavedEnv = struct {
     }
 };
 
-test "newlineHint: inside tmux the keyboard protocol stays on, but the hint is \\ + ⏎: tmux sends Shift+Enter as Enter unless extended-keys forwards it" {
-    defer recordNewlineBinding(false);
-    recordNewlineBinding(false);
+test "newlineHint: inside tmux the keyboard protocol stays on, but the hint is the recorded key, ctrl + j: tmux sends Shift+Enter as Enter unless extended-keys forwards it" {
+    defer recordNewlineKey(.backslash);
+    recordNewlineKey(.ctrl_j);
     const envs = [_]SavedEnv{
         try SavedEnv.set("TMUX", "/tmp/tmux-0/default,1,0"),
         try SavedEnv.set("TERM", "xterm-256color"),
@@ -3283,6 +3295,8 @@ test "newlineHint: inside tmux the keyboard protocol stays on, but the hint is \
     defer for (envs) |saved| saved.restore();
     try testing.expect(shouldEnableKittyKeyboard());
     if (platform_term.keyRecordsTypeText()) return;
+    try testing.expectEqualStrings("ctrl + j for newline", newlineHint());
+    recordNewlineKey(.backslash);
     try testing.expectEqualStrings("\\ + \xe2\x8f\x8e for newline", newlineHint());
 }
 

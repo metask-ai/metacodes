@@ -209,6 +209,73 @@ def test_newline_hint_per_terminal(bin_path):
         f"Warp(白名单)应显 shift+⏎ 换行提示,实际:{warp!r}"
 
 
+CTRL_J_HINT = "ctrl + j for newline"
+SHIFT_HINT = "shift + \u23ce for newline"
+BACKSLASH_HINT = "\\ + \u23ce for newline"
+SHIFT_ENTER_BINDING = (
+    '[{"key": "shift+enter", "command": "workbench.action.terminal.sendSequence", '
+    '"args": {"text": "\\u001b\\r"}, "when": "terminalFocus"}]'
+)
+
+
+def _footer_from_settings(bin_path, env, before_draft=()):
+    events = [READY, *before_draft, "type:a\\", "raw:\\x0d", "type:b", "sleep:0.3"]
+    unset = ("TMUX", "STY", "ZELLIJ", "LC_TERMINAL", "KITTY_WINDOW_ID", "XTERM_VERSION", "TERM_PROGRAM_VERSION",
+             "VSCODE_PORTABLE", "VSCODE_GIT_ASKPASS_MAIN", "CURSOR_TRACE_ID", "__CFBundleIdentifier", "CODESPACES",
+             "REMOTE_CONTAINERS", "WSL_DISTRO_NAME", "METACODES_HOME", "METACODES_NO_PROBE")
+    raw = run(bin_path, events, env={**dict.fromkeys(unset), "TERM": "xterm-256color", **env})
+    TTYAssert(raw).assert_box_height(2)
+    sc = Screen(24, 80)
+    sc.feed(raw)
+    return "\n".join(sc.line_text(r) for r in range(sc.rows))
+
+
+def test_newline_hint_is_ctrl_j_where_shift_enter_is_not_set_up(bin_path):
+    if sys.platform == "win32":
+        raise SkipTest("on a Windows console the hint comes from its key records")
+    for term_program in ("Apple_Terminal", "Hyper"):
+        footer = _footer_from_settings(bin_path, {"TERM_PROGRAM": term_program})
+        assert CTRL_J_HINT in footer, f"{term_program}: the footer should name ctrl + j, got {footer!r}"
+    tmux = _footer_from_settings(bin_path, {"TERM_PROGRAM": "WarpTerminal", "TMUX": "/tmp/tmux-0/default,1,0"})
+    assert CTRL_J_HINT in tmux, f"inside tmux the footer should name ctrl + j, got {tmux!r}"
+    quiet = _footer_from_settings(bin_path, {"TERM_PROGRAM": "Hyper", "METACODES_NO_PROBE": "1"})
+    assert BACKSLASH_HINT in quiet, f"with METACODES_NO_PROBE nothing is looked up: \\ + enter, got {quiet!r}"
+
+
+def test_newline_hint_follows_a_vscode_shift_enter_binding(bin_path):
+    if sys.platform == "win32":
+        raise SkipTest("on a Windows console the hint comes from its key records")
+    data = case_tmpdir("cc-tty-vscode-data-")
+    user = os.path.join(data, "Code", "User")
+    os.makedirs(user)
+    env = {"TERM_PROGRAM": "vscode", "VSCODE_APPDATA": data, "PATH": "/usr/bin:/bin"}
+    unbound = _footer_from_settings(bin_path, env)
+    fallback = CTRL_J_HINT if sys.platform == "darwin" else BACKSLASH_HINT
+    assert fallback in unbound, f"VS Code without the binding should show {fallback!r}, got {unbound!r}"
+    with open(os.path.join(user, "keybindings.json"), "w", encoding="utf-8") as f:
+        f.write(SHIFT_ENTER_BINDING)
+    bound = _footer_from_settings(bin_path, env)
+    assert SHIFT_HINT in bound, f"VS Code with the binding should show shift + enter, got {bound!r}"
+
+
+def test_terminal_setup_in_vscode_turns_the_newline_hint_to_shift_enter_at_once(bin_path):
+    if sys.platform == "win32":
+        raise SkipTest("on a Windows console the hint comes from its key records")
+    data = case_tmpdir("cc-tty-vscode-data-")
+    user = os.path.join(data, "Code", "User")
+    os.makedirs(user)
+    env = {"TERM_PROGRAM": "vscode", "VSCODE_APPDATA": data, "PATH": "/usr/bin:/bin",
+           "HOME": case_tmpdir("cc-tty-vscode-home-")}
+    set_up = ["type:/terminal-setup", "key:enter", wait_for("Undo: /terminal-setup restore", 15)]
+    footer = _footer_from_settings(bin_path, env, before_draft=set_up)
+    assert SHIFT_HINT in footer, f"after /terminal-setup the footer should show shift + enter, got {footer!r}"
+    with open(os.path.join(user, "keybindings.json"), encoding="utf-8") as f:
+        assert "workbench.action.terminal.sendSequence" in f.read()
+    undo = ["type:/terminal-setup restore", "key:enter", wait_for("removed.", 15)]
+    footer = _footer_from_settings(bin_path, env, before_draft=undo)
+    fallback = CTRL_J_HINT if sys.platform == "darwin" else BACKSLASH_HINT
+    assert fallback in footer, f"after /terminal-setup restore the footer should show {fallback!r}, got {footer!r}"
+
 
 def _win32_records(*records):
     """win32-input-mode 键记录 `CSI Vk;Sc;Uc;Kd;Cs;Rc _`,写成 raw: 事件。"""

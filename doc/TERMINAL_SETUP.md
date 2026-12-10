@@ -45,6 +45,8 @@ them as `ESC CR`, a newline, instead of Esc followed by Enter.
 metacodes terminal-setup [--dry-run | --restore]
                          [--terminal apple-terminal|vscode|vscode-insiders|cursor|windsurf|vscodium]
                          [--keybindings <keybindings.json>]
+metacodes terminal-setup --newline-state   # print the newline key for this terminal (see "The footer hint")
+metacodes terminal-setup --ask-again       # forget the answers to the terminal setup question asked at startup
 ```
 
 Without `--terminal`, the command sets up the terminal it runs in (from
@@ -137,7 +139,10 @@ Each change is backed up first, into `<state root>/terminal-setup/`
 (`metacodes doctor` shows the state root): the whole of Terminal's settings as
 `apple-terminal-<UTC time>.plist`, the `keybindings.json` as it was as
 `<build>-keybindings-<UTC time>.json`. The same directory holds
-`installed.json`, the record of what the command changed.
+`installed.json`, the record of what the command changed. The record names
+each backup by its file name, so the paths the command prints follow the state
+directory when it moves; a record that kept whole paths (0.18.1 and earlier) is
+read the same way, by the file name alone.
 
 The record is written before the change and kept in step with it. If it cannot
 be read, nothing is changed (it would otherwise be saved over) until it is
@@ -196,13 +201,39 @@ and `/terminal-setup` says the variable is set.
 
 ## The footer hint
 
-The footer says `shift + ⏎ for newline` when Shift+Enter inserts a newline: the
+The footer names the key that inserts a newline in this terminal. It says
+`shift + ⏎ for newline` when Shift+Enter does: the
 terminal speaks the keyboard protocol (outside tmux, see above); VS Code's `keybindings.json` holds the
 binding (whoever added it), and so does that of every profile with shortcuts of
 its own; or `/terminal-setup` mapped it in Apple Terminal, the Terminal running
 now is not the one that was running at setup (setup records it even when run
 from another terminal), and the mapping is still in one of the profiles it
 changed.
+
+Otherwise the built-in interface (`--zig-tui`) says `ctrl + j for newline`, and
+`\ + ⏎ for newline` where Ctrl+J cannot be counted on either: in a VS Code
+build on Windows or Linux without the binding (inferred, not measured: VS Code
+binds Ctrl+J to its panel there), with `METACODES_NO_PROBE` set, and without a
+state directory.
+
+`metacodes terminal-setup --newline-state` prints the part of that answer the
+terminal's settings give, as one word, and changes nothing. The keyboard
+protocol is not in it: only a running session knows whether the terminal
+answered.
+
+| Output | When |
+| --- | --- |
+| `shift-enter` | a Shift+Enter binding in the terminal's settings is in effect (the VS Code and Apple Terminal cases above) |
+| `ctrl-j:setup-available`, `backslash:setup-available` | Apple Terminal or a local VS Code build without the binding: `/terminal-setup` adds it (`backslash` in a VS Code build on Windows or Linux) |
+| `ctrl-j:restart-terminal` | Apple Terminal has the mapping, and the Terminal running now was running when it went in: quit it (⌘Q) and open it again |
+| `ctrl-j:vscode-remote`, `backslash:vscode-remote` | a VS Code window on another machine: the binding belongs on the machine that shows the window |
+| `ctrl-j:tmux` | inside tmux, which forwards Shift+Enter only with `extended-keys on` |
+| `ctrl-j` | any other terminal; Apple Terminal with the mapping but no record of setup, with a record that cannot be read, or outside Terminal's process tree |
+| `backslash` | `METACODES_NO_PROBE` is set or there is no state directory: nothing is looked up |
+
+`metacodes` works this out before it hands the terminal to `metacodes-tui` and
+passes it on in `METACODES_TUI_NEWLINE`, in the same spelling; whatever the
+variable held before is replaced.
 
 ## Selecting text with the mouse
 
