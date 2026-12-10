@@ -5792,7 +5792,7 @@ fn printStartupSuggestion(git: *StartupSuggestionGit) void {
         const f = std.mem.trim(u8, line, " \t\r");
         if (f.len == 0) continue;
         const file = startupSuggestionFile(f, startupCols()) orelse return;
-        cmd_output.print("\x1b[2m" ++ STARTUP_SUGGESTION_LEAD ++ "{s}{s}\x1b[0m\n\n", .{ file.shown, if (file.cut) "…" else "" });
+        cmd_output.print("\x1b[2m" ++ STARTUP_SUGGESTION_LEAD ++ "{s}{s}{s}\x1b[0m\n\n", .{ file.opening, file.shown, if (file.cut) "…" else "" });
         return;
     }
 }
@@ -5807,17 +5807,52 @@ fn startupCols() usize {
 const STARTUP_SUGGESTION_LEAD = "  suggestion: explain or improve ";
 
 const StartupSuggestionFile = struct {
+    opening: []const u8 = "",
     shown: []const u8,
     cut: bool,
 };
 
 fn startupSuggestionFile(file: []const u8, cols: usize) ?StartupSuggestionFile {
+    if (!startupSuggestionPrints(file)) return null;
     const room = cols -| (1 + displayWidthAscii(STARTUP_SUGGESTION_LEAD));
     if (displayWidthAscii(file) <= room) return .{ .shown = file, .cut = false };
     if (room < 2) return null;
-    const name = if (std.mem.startsWith(u8, file, "\"")) file else std.fs.path.basenamePosix(file);
-    const end = render_region_mod.truncateToWidth(name, room);
-    return .{ .shown = name[0..end], .cut = end < name.len };
+    const quoted = std.mem.startsWith(u8, file, "\"");
+    const opening: []const u8 = if (quoted) "\"" else "";
+    const name = startupSuggestionName(file[opening.len..]);
+    const fitted = render_region_mod.truncateToWidth(name, room - opening.len);
+    const end = if (quoted and fitted < name.len) gitQuotedWholeEscapes(name, fitted) else fitted;
+    if (end == 0) return null;
+    return .{ .opening = opening, .shown = name[0..end], .cut = end < name.len };
+}
+
+fn startupSuggestionName(path: []const u8) []const u8 {
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return path;
+    return path[slash + 1 ..];
+}
+
+fn startupSuggestionPrints(file: []const u8) bool {
+    const view = std.unicode.Utf8View.init(file) catch return false;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0)) return false;
+    }
+    return true;
+}
+
+fn gitQuotedWholeEscapes(quoted: []const u8, end: usize) usize {
+    var at: usize = 0;
+    while (at < end) {
+        const unit: usize = if (quoted[at] != '\\')
+            1
+        else if (at + 1 < quoted.len and quoted[at + 1] >= '0' and quoted[at + 1] <= '7')
+            4
+        else
+            2;
+        if (unit > end - at) break;
+        at += unit;
+    }
+    return at;
 }
 
 test "the startup suggestion names the whole path when the row holds it, else the file name, cut with an ellipsis when that is too wide" {
@@ -5849,13 +5884,49 @@ test "the startup suggestion names the whole path when the row holds it, else th
     try std.testing.expectEqualStrings("文" ** 22, wide_name.shown);
     try std.testing.expect(wide_name.cut);
 
-    const quoted = startupSuggestionFile("\"notes/" ++ "\\346\\226\\207" ** 10 ++ ".zig\"", 80).?;
-    try std.testing.expectEqualStrings("\"notes/" ++ "\\346\\226\\207" ** 3 ++ "\\3", quoted.shown);
-    try std.testing.expect(quoted.cut);
-
     try std.testing.expectEqualStrings("r", startupSuggestionFile("src/recent_change.zig", 36).?.shown);
     try std.testing.expect(startupSuggestionFile("src/recent_change.zig", 35) == null);
     try std.testing.expect(startupSuggestionFile("src/recent_change.zig", 0) == null);
+
+    const wide_path = "笔记/" ++ "文" ** 30 ++ ".md";
+    try std.testing.expectEqualStrings("文", startupSuggestionFile(wide_path, 37).?.shown);
+    try std.testing.expect(startupSuggestionFile(wide_path, 36) == null);
+}
+
+test "the startup suggestion for a path git put in quotes is its file name, quoted, and never part of an escape" {
+    const short = "\"notes/tab\\there.zig\"";
+    const whole = startupSuggestionFile(short, 80).?;
+    try std.testing.expectEqualStrings("", whole.opening);
+    try std.testing.expectEqualStrings(short, whole.shown);
+    try std.testing.expect(!whole.cut);
+
+    const name_fits = startupSuggestionFile("\"" ++ "d" ** 60 ++ "/a\\\"b.zig\"", 80).?;
+    try std.testing.expectEqualStrings("\"", name_fits.opening);
+    try std.testing.expectEqualStrings("a\\\"b.zig\"", name_fits.shown);
+    try std.testing.expect(!name_fits.cut);
+
+    const octal = startupSuggestionFile("\"notes/x" ++ "\\033" ** 20 ++ ".zig\"", 80).?;
+    try std.testing.expectEqualStrings("\"", octal.opening);
+    try std.testing.expectEqualStrings("x" ++ "\\033" ** 10, octal.shown);
+    try std.testing.expect(octal.cut);
+
+    const tabs = startupSuggestionFile("\"notes/x" ++ "\\t" ** 30 ++ ".zig\"", 80).?;
+    try std.testing.expectEqualStrings("x" ++ "\\t" ** 21, tabs.shown);
+    try std.testing.expect(tabs.cut);
+
+    const mixed = startupSuggestionFile("\"笔记/" ++ "文" ** 30 ++ "\\t.md\"", 80).?;
+    try std.testing.expectEqualStrings("文" ** 22, mixed.shown);
+    try std.testing.expect(mixed.cut);
+
+    try std.testing.expect(startupSuggestionFile("\"notes/" ++ "\\033" ** 20 ++ ".zig\"", 38) == null);
+}
+
+test "a name that is not UTF-8 or holds a control character gives no startup suggestion" {
+    try std.testing.expect(startupSuggestionFile("c1\xc2\x9b31m.txt", 80) == null);
+    try std.testing.expect(startupSuggestionFile("esc\x1b[31m.txt", 80) == null);
+    try std.testing.expect(startupSuggestionFile("del\x7f.txt", 80) == null);
+    try std.testing.expect(startupSuggestionFile("latin\xe9.txt", 80) == null);
+    try std.testing.expectEqualStrings("文档/说明.md", startupSuggestionFile("文档/说明.md", 80).?.shown);
 }
 
 /// How long the first prompt waits for the startup suggestion's `git log`,
@@ -5898,7 +5969,7 @@ const StartupSuggestionGit = struct {
     }
 
     fn fetch(self: *StartupSuggestionGit) void {
-        const argv = [_]?[*:0]const u8{ "/usr/bin/env", "git", "log", "-1", "--name-only", "--pretty=format:", null };
+        const argv = [_]?[*:0]const u8{ "/usr/bin/env", "git", "-c", "core.quotePath=false", "log", "-1", "--name-only", "--pretty=format:", null };
         const out = @import("metacodes-base").util.spawn.captureStdout(argv[0..], std.heap.c_allocator, &self.stop, STARTUP_SUGGESTION_GIT_LIMIT_MS, 0) catch null;
         self.mutex.lock();
         defer self.mutex.unlock();
