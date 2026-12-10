@@ -1060,7 +1060,7 @@ test "L2 CLI saved-session cross-version contract: legacy restore, v1 extension 
 
     const v0_sid = "11223344556677889900bb01";
     const v0_meta = "{\"format_version\":0,\"model\":\"test-model\"}\n";
-    const v0_dir = try seedSavedSession(scratch, case.state_root, case.workspace, v0_sid, v0_meta, future_transcript);
+    const v0_dir = try seedCliSessionFiles(scratch, case.state, case.work, v0_sid, v0_meta, future_transcript);
     const v0_resume = try case.runWithStdin(&.{
         "--resume",
         v0_sid,
@@ -1086,7 +1086,7 @@ test "L2 CLI saved-session cross-version contract: legacy restore, v1 extension 
 
     const v2c_sid = "11223344556677889900bb02";
     const v2c_meta = "{\"format_version\":2,\"writer_product\":\"future-cli\",\"broken";
-    const v2c_dir = try seedSavedSession(scratch, case.state_root, case.workspace, v2c_sid, v2c_meta, future_transcript);
+    const v2c_dir = try seedCliSessionFiles(scratch, case.state, case.work, v2c_sid, v2c_meta, future_transcript);
     const v2c_resume = try case.runWithStdin(&.{
         "--resume",
         v2c_sid,
@@ -1096,7 +1096,16 @@ test "L2 CLI saved-session cross-version contract: legacy restore, v1 extension 
         url,
     }, "must not resume corrupt v2\n");
     try std.testing.expectEqual(@as(i32, 1), v2c_resume.exit_code);
-    try std.testing.expect(std.mem.indexOf(u8, v2c_resume.stderr, "upgrade") != null);
+    const v2c_interactive = try case.runWithStdin(&.{
+        "--session",
+        v2c_sid,
+        "--model",
+        "test-model",
+        "--base-url",
+        url,
+    }, "must not open corrupt v2\n");
+    try std.testing.expectEqual(@as(i32, 1), v2c_interactive.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, v2c_interactive.stderr, "upgrade") != null);
     const v2c_headless = try case.run(&.{
         "--session",
         v2c_sid,
