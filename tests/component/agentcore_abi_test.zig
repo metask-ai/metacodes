@@ -29289,6 +29289,23 @@ test "L2 saved-session ABI contract: invalid meta fails closed before lock and w
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), ten_import_req), wire.STATUS_INVALID_ARGUMENT, "session_too_large");
     try std.testing.expect(!pathExists(fresh_project_dir));
 
+    const repair_src_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "utf8_repair_over_src" });
+    try core.util_fs.mkdirParents(repair_src_dir);
+    const repair_prefix = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"";
+    const repair_suffix = "\"}]}\n";
+    const repair_line_len: usize = 16 * 1024 * 1024;
+    const repair_line = try arena.alloc(u8, repair_line_len + 1);
+    const repair_payload_len = repair_line_len - repair_prefix.len - (repair_suffix.len - 1);
+    @memcpy(repair_line[0..repair_prefix.len], repair_prefix);
+    @memset(repair_line[repair_prefix.len .. repair_prefix.len + repair_payload_len - 1], 'a');
+    repair_line[repair_prefix.len + repair_payload_len - 1] = 0x80;
+    @memcpy(repair_line[repair_prefix.len + repair_payload_len ..], repair_suffix);
+    try writeCompatFile(arena, repair_src_dir, "transcript.jsonl", repair_line);
+    const repair_tpath = try std.fs.path.join(arena, &.{ repair_src_dir, "transcript.jsonl" });
+    const repair_import_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s}}}", .{ try quoted(&fixture, fresh_import_cwd), try quoted(&fixture, repair_tpath) });
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), repair_import_req), wire.STATUS_INVALID_ARGUMENT, "session_too_large");
+    try std.testing.expect(!pathExists(fresh_project_dir));
+
     var cap_session: ?*wire.SessionHandle = null;
     try std.testing.expectEqual(
         wire.STATUS_OK,

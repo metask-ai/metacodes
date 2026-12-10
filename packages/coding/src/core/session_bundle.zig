@@ -626,11 +626,49 @@ test "restore refuses invalid meta, corrupted v2 meta, and oversized rendered me
     defer testing.allocator.free(ten_over_path);
     try testing.expectError(error.SessionTooLarge, restoreWithProduct(testing.allocator, state.stateRoot(), "/work/project", ten_over_path, null, "p"));
 
+    const repair_prefix = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"";
+    const repair_suffix = "\"}]}\n";
+    const repair_line_len: usize = 16 * 1024 * 1024;
+    const repair_line = try testing.allocator.alloc(u8, repair_line_len + 1);
+    defer testing.allocator.free(repair_line);
+    const repair_payload_len = repair_line_len - repair_prefix.len - (repair_suffix.len - 1);
+    @memcpy(repair_line[0..repair_prefix.len], repair_prefix);
+    @memset(repair_line[repair_prefix.len .. repair_prefix.len + repair_payload_len - 1], 'a');
+    repair_line[repair_prefix.len + repair_payload_len - 1] = 0x80;
+    @memcpy(repair_line[repair_prefix.len + repair_payload_len ..], repair_suffix);
+
+    try state.tmp.dir.createDirPath(testing.io, "utf8_line_over");
+    try state.tmp.dir.writeFile(testing.io, .{ .sub_path = "utf8_line_over/transcript.jsonl", .data = repair_line });
+    const utf8_line_over_path = try std.fmt.allocPrint(testing.allocator, "{s}/utf8_line_over/transcript.jsonl", .{state.root()});
+    defer testing.allocator.free(utf8_line_over_path);
+    try testing.expectError(error.SessionTooLarge, restoreWithProduct(testing.allocator, state.stateRoot(), "/work/project", utf8_line_over_path, null, "p"));
+
     const project_dir = try transcript.projectDir(testing.allocator, state.stateRoot(), "/work/project");
     defer testing.allocator.free(project_dir);
     const project_dir_z = try testing.allocator.dupeZ(u8, project_dir);
     defer testing.allocator.free(project_dir_z);
     try testing.expect(!pfs.exists(project_dir_z.ptr));
+
+    const repair_fit_len: usize = repair_line_len - 2;
+    const repair_fit_line = try testing.allocator.alloc(u8, repair_fit_len + 1);
+    defer testing.allocator.free(repair_fit_line);
+    const repair_fit_payload = repair_fit_len - repair_prefix.len - (repair_suffix.len - 1);
+    @memcpy(repair_fit_line[0..repair_prefix.len], repair_prefix);
+    @memset(repair_fit_line[repair_prefix.len .. repair_prefix.len + repair_fit_payload - 1], 'a');
+    repair_fit_line[repair_prefix.len + repair_fit_payload - 1] = 0x80;
+    @memcpy(repair_fit_line[repair_prefix.len + repair_fit_payload ..], repair_suffix);
+    try state.tmp.dir.createDirPath(testing.io, "utf8_line_fit");
+    try state.tmp.dir.writeFile(testing.io, .{ .sub_path = "utf8_line_fit/transcript.jsonl", .data = repair_fit_line });
+    const utf8_line_fit_path = try std.fmt.allocPrint(testing.allocator, "{s}/utf8_line_fit/transcript.jsonl", .{state.root()});
+    defer testing.allocator.free(utf8_line_fit_path);
+    const imported_utf8_fit = try restoreWithProduct(testing.allocator, state.stateRoot(), "/fit/project", utf8_line_fit_path, null, "p");
+    try testing.expectEqual(@as(usize, 1), imported_utf8_fit.message_count);
+    var reloaded_utf8 = Conversation.init(testing.allocator);
+    defer reloaded_utf8.deinit();
+    const fit_dir = try transcript.sessionDir(testing.allocator, state.stateRoot(), "/fit/project", imported_utf8_fit.id);
+    defer testing.allocator.free(fit_dir);
+    try transcript.loadTranscript(&reloaded_utf8, fit_dir, testing.allocator);
+    try testing.expectEqual(@as(usize, 1), reloaded_utf8.len());
 
     const fit_pad = pad_for_zero_cap - 1;
     const fit_meta = try testing.allocator.alloc(u8, edge_prefix.len + fit_pad + edge_suffix.len);

@@ -1028,6 +1028,38 @@ pub const PreparedImport = struct {
     repaired_bytes: ?[]u8,
 };
 
+fn appendRepairedLine(
+    repaired_file: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    parse_bytes: []const u8,
+    copied_until: *usize,
+    record_start: usize,
+    nl: usize,
+    repaired_line: []const u8,
+) !void {
+    if (repaired_line.len > MAX_TRANSCRIPT_LINE_BYTES) return error.TranscriptLineTooLarge;
+    const prefix = parse_bytes[copied_until.*..record_start];
+    if (prefix.len > MAX_TRANSCRIPT_BYTES - repaired_file.items.len or
+        repaired_line.len > MAX_TRANSCRIPT_BYTES - repaired_file.items.len - prefix.len)
+    {
+        return error.TranscriptTooLarge;
+    }
+    try repaired_file.appendSlice(allocator, prefix);
+    try repaired_file.appendSlice(allocator, repaired_line);
+    copied_until.* = nl;
+}
+
+fn finishRepairedFile(
+    repaired_file: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    parse_bytes: []const u8,
+    copied_until: usize,
+) !void {
+    const suffix = parse_bytes[copied_until..];
+    if (suffix.len > MAX_TRANSCRIPT_BYTES - repaired_file.items.len) return error.TranscriptTooLarge;
+    try repaired_file.appendSlice(allocator, suffix);
+}
+
 pub fn prepareTranscriptImport(bytes: []const u8, allocator: std.mem.Allocator) !PreparedImport {
     if (bytes.len > MAX_TRANSCRIPT_BYTES) return error.TranscriptTooLarge;
 
@@ -1065,15 +1097,13 @@ pub fn prepareTranscriptImport(bytes: []const u8, allocator: std.mem.Allocator) 
         };
         parsed.deinit(allocator);
         if (repaired_line) |owned| {
-            try repaired_file.appendSlice(allocator, parse_bytes[copied_until..record_start]);
-            try repaired_file.appendSlice(allocator, owned);
-            copied_until = nl;
+            try appendRepairedLine(&repaired_file, allocator, parse_bytes, &copied_until, record_start, nl, owned);
         }
         message_count += 1;
     }
 
     if (copied_until != 0) {
-        try repaired_file.appendSlice(allocator, parse_bytes[copied_until..]);
+        try finishRepairedFile(&repaired_file, allocator, parse_bytes, copied_until);
         return .{ .message_count = message_count, .repaired_bytes = try repaired_file.toOwnedSlice(allocator) };
     }
     if (tail_dropped) {
@@ -1188,9 +1218,7 @@ fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allo
             errdefer parsed.deinit(allocator);
             if (persist_repairs) {
                 if (repaired_line) |bytes| {
-                    try repaired_file.appendSlice(allocator, parse_bytes[copied_until..record_start]);
-                    try repaired_file.appendSlice(allocator, bytes);
-                    copied_until = nl;
+                    try appendRepairedLine(&repaired_file, allocator, parse_bytes, &copied_until, record_start, nl, bytes);
                 }
             }
             try staged.append(allocator, parsed);
@@ -1198,7 +1226,7 @@ fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allo
     }
 
     if (persist_repairs and (copied_until != 0 or tail_dropped)) {
-        if (copied_until != 0) try repaired_file.appendSlice(allocator, parse_bytes[copied_until..]);
+        if (copied_until != 0) try finishRepairedFile(&repaired_file, allocator, parse_bytes, copied_until);
         _ = pfs.close(fd);
         source_open = false;
         try replaceTranscriptFile(session_dir, original_bytes, if (copied_until != 0) repaired_file.items else parse_bytes);
@@ -3726,4 +3754,79 @@ test "Claim.acquire while another holder has the transcript lock is LockBusy" {
     held.release();
     var next = try Claim.acquireWith(a, dir, .{ .retries = 2, .min_backoff_ms = 1, .max_backoff_ms = 2 });
     next.release();
+}
+
+test "UTF-8 repair rejects post-repair line and file size overflow in import and resume" {
+    const a = std.testing.allocator;
+    const prefix = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"";
+    const suffix = "\"}]}\n";
+
+    const buildLine = struct {
+        fn make(alloc: std.mem.Allocator, total_with_nl: usize, invalid_byte: bool) ![]u8 {
+            const buf = try alloc.alloc(u8, total_with_nl);
+            const payload_len = total_with_nl - prefix.len - suffix.len;
+            @memcpy(buf[0..prefix.len], prefix);
+            @memset(buf[prefix.len .. prefix.len + payload_len], 'a');
+            if (invalid_byte) buf[prefix.len + payload_len - 1] = 0x80;
+            @memcpy(buf[prefix.len + payload_len ..], suffix);
+            return buf;
+        }
+    }.make;
+
+    const line_over = try buildLine(a, MAX_TRANSCRIPT_LINE_BYTES + 1, true);
+    defer a.free(line_over);
+    try std.testing.expectError(error.TranscriptLineTooLarge, prepareTranscriptImport(line_over, a));
+
+    const line_fit = try buildLine(a, MAX_TRANSCRIPT_LINE_BYTES - 1, true);
+    defer a.free(line_fit);
+    const prepared_fit = try prepareTranscriptImport(line_fit, a);
+    defer if (prepared_fit.repaired_bytes) |b| a.free(b);
+    try std.testing.expectEqual(@as(usize, 1), prepared_fit.message_count);
+    try std.testing.expectEqual(MAX_TRANSCRIPT_LINE_BYTES + 1, prepared_fit.repaired_bytes.?.len);
+
+    const chunk_len: usize = 15 * 1024 * 1024;
+    const clean_chunk = try buildLine(a, chunk_len, false);
+    defer a.free(clean_chunk);
+    const tail_chunk = try buildLine(a, MAX_TRANSCRIPT_BYTES - 8 * chunk_len, true);
+    defer a.free(tail_chunk);
+
+    const total_last_over = try a.alloc(u8, MAX_TRANSCRIPT_BYTES);
+    defer a.free(total_last_over);
+    for (0..8) |i| @memcpy(total_last_over[i * chunk_len .. (i + 1) * chunk_len], clean_chunk);
+    @memcpy(total_last_over[8 * chunk_len ..], tail_chunk);
+    try std.testing.expectError(error.TranscriptTooLarge, prepareTranscriptImport(total_last_over, a));
+
+    const total_first_over = try a.alloc(u8, MAX_TRANSCRIPT_BYTES);
+    defer a.free(total_first_over);
+    @memcpy(total_first_over[0..tail_chunk.len], tail_chunk);
+    for (0..8) |i| @memcpy(total_first_over[tail_chunk.len + i * chunk_len .. tail_chunk.len + (i + 1) * chunk_len], clean_chunk);
+    try std.testing.expectError(error.TranscriptTooLarge, prepareTranscriptImport(total_first_over, a));
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const dir = try sessionDir(a, .{ .path = root_buf[0..root_len] }, "/dummy/cwd", genSessionId());
+    defer a.free(dir);
+    try util_fs.mkdirParents(dir);
+    try writeTestFile(a, dir, "meta.json", "{\"format_version\":1,\"writer_product\":\"metacodes\",\"kernel_version\":\"0.1.0\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":1,\"title_guess\":\"a\",\"compact_boundary\":0,\"compact_summary\":null}\n");
+    try writeTestFile(a, dir, "transcript.jsonl", line_over);
+
+    var held = try session_lock.SessionLock.acquire(dir);
+    defer held.release();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try std.testing.expectError(error.TranscriptLineTooLarge, loadTranscriptForResume(&conv, dir, a, &held));
+    try std.testing.expectEqual(@as(usize, 0), conv.len());
+    const after = try snapshotDirectory(a, dir);
+    defer freeSnapshot(a, after);
+    var saw_transcript = false;
+    for (after) |file| {
+        try std.testing.expect(std.mem.indexOf(u8, file.name, ".corrupt") == null);
+        if (std.mem.eql(u8, file.name, "transcript.jsonl")) {
+            try std.testing.expectEqualStrings(line_over, file.bytes);
+            saw_transcript = true;
+        }
+    }
+    try std.testing.expect(saw_transcript);
 }
