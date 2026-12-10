@@ -995,9 +995,12 @@ class ProfileManager:
         self._thread = threading.Thread(target=loop, name="bench-profiles", daemon=True)
         self._thread.start()
 
-    def stop(self) -> None:
+    def request_stop(self) -> None:
         self._stop.set()
         self.wake()
+
+    def stop(self) -> None:
+        self.request_stop()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=10.0)

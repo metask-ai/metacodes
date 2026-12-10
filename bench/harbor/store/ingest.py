@@ -76,10 +76,16 @@ def put_blob(tx: Tx, digest: str, content: bytes) -> None:
                "ON CONFLICT (sha256) DO NOTHING", (digest, len(content), encoding, packed))
 
 
-def get_blobs(tx: Tx, digests: Iterable[str]) -> Dict[str, bytes]:
+def _stopped(stop: Optional[threading.Event]) -> bool:
+    return stop is not None and stop.is_set()
+
+
+def get_blobs(tx: Tx, digests: Iterable[str], stop: Optional[threading.Event] = None) -> Dict[str, bytes]:
     found: Dict[str, bytes] = {}
     pending = sorted(set(digests))
     for start in range(0, len(pending), 200):
+        if _stopped(stop):
+            return found
         chunk = pending[start:start + 200]
         marks = ", ".join("?" for _ in chunk)
         for digest, encoding, content in tx.query(
@@ -455,12 +461,15 @@ def _read(path: Path) -> Read:
 
 
 def ingest_job(store: Store, job_dir: Path, *, verify: bool = False,
-               log: Callable[[str], None] = lambda message: None) -> JobResult:
+               log: Callable[[str], None] = lambda message: None,
+               stop: Optional[threading.Event] = None) -> JobResult:
     """Bring one job directory's files and projections up to date."""
     job_dir = Path(job_dir).expanduser().resolve()
     name = job_dir.name
     if not is_job_dir(job_dir):
         return JobResult(name, "skipped", reason="not a Harbor job directory")
+    if _stopped(stop):
+        return JobResult(name, "unchanged")
     source = str(job_dir)
     with store.read() as tx:
         existing = tx.one("SELECT source_dir, inputs_digest, projection FROM jobs WHERE name = ?", (name,))
@@ -469,9 +478,11 @@ def ingest_job(store: Store, job_dir: Path, *, verify: bool = False,
         # Same name in two live jobs directories: the first one stays, as
         # data.Library does when listing several roots.
         return JobResult(name, "skipped", reason="a job with this name is stored from " + existing[0])
+    if _stopped(stop):
+        return JobResult(name, "unchanged")
     disk = scan(job_dir)
     trials = set(trial_locations(disk))
-    result = JobResult(name, "new" if not existing else "unchanged")
+    result = JobResult(name, "unchanged")
 
     # Job header first: its row owns every file row.
     header_files: Dict[str, Tuple[bytes, int]] = {}
@@ -485,14 +496,15 @@ def ingest_job(store: Store, job_dir: Path, *, verify: bool = False,
         header_digest.update(f"{relpath}\0{sha256(header_files[relpath][0])}\n".encode())
     header_digest_hex = header_digest.hexdigest()
     replaced: List[str] = []
+    if _stopped(stop):
+        return result
     if not existing or existing[1] != header_digest_hex or existing[2] != PROJECTION or existing[0] != source:
         with tempfile.TemporaryDirectory(prefix="bench-store-") as temp:
             header = data.job_header(materialize(Path(temp), name, (
                 Entry(r, header_files[r][0], header_files[r][1]) for r in JOB_FILES)))
         with store.transaction() as tx:
             tx.execute(_upsert_sql("jobs", ("name",)), header_values(name, source, header, header_digest_hex))
-        if existing:
-            result.outcome = "updated"
+        result.outcome = "updated" if existing else "new"
 
     # Files: only those whose size/mtime moved (or all, when verifying).
     pending: List[Tuple[str, Read]] = []
@@ -521,6 +533,8 @@ def ingest_job(store: Store, job_dir: Path, *, verify: bool = False,
         pending, pending_bytes = [], 0
 
     for relpath in sorted(disk):
+        if _stopped(stop):
+            break
         stat, path = disk[relpath]
         old = stored.get(relpath)
         if relpath in header_files:
@@ -546,39 +560,46 @@ def ingest_job(store: Store, job_dir: Path, *, verify: bool = False,
             pending_bytes += len(read.content or read.tail or b"")
         if pending_bytes >= BATCH_BYTES:
             flush()
-    flush()
+    if not _stopped(stop):
+        flush()
 
-    # A trial directory is recognized once its config.json exists; files
-    # stored before that are re-labelled without being read again.
-    relabel = [(relpath, classify_file(relpath, trials)) for relpath in sorted(set(stored) & set(disk))]
-    relabel = [(relpath, label) for relpath, label in relabel if (stored[relpath].trial, stored[relpath].kind) != label]
-    if relabel:
-        with store.transaction() as tx:
-            for relpath, (trial, kind) in relabel:
-                tx.execute("UPDATE files SET trial = ?, kind = ? WHERE job = ? AND relpath = ?", (trial, kind, name, relpath))
-                stored[relpath].trial, stored[relpath].kind = trial, kind
-        result.files_written += len(relabel)
+    if not _stopped(stop):
+        # A trial directory is recognized once its config.json exists; files
+        # stored before that are re-labelled without being read again.
+        relabel = [(relpath, classify_file(relpath, trials)) for relpath in sorted(set(stored) & set(disk))]
+        relabel = [(relpath, label) for relpath, label in relabel if (stored[relpath].trial, stored[relpath].kind) != label]
+        if relabel:
+            with store.transaction() as tx:
+                for relpath, (trial, kind) in relabel:
+                    tx.execute("UPDATE files SET trial = ?, kind = ? WHERE job = ? AND relpath = ?", (trial, kind, name, relpath))
+                    stored[relpath].trial, stored[relpath].kind = trial, kind
+            result.files_written += len(relabel)
 
-    removed = sorted(set(stored) - set(disk))
-    if removed or replaced:
-        with store.transaction() as tx:
-            for relpath in removed:
-                tx.execute("DELETE FROM files WHERE job = ? AND relpath = ?", (name, relpath))
-                replaced.extend(d for d in (stored[relpath].sha256, stored[relpath].tail_sha256) if d)
-                del stored[relpath]
-            collect_garbage(tx, replaced)
-        result.files_removed = len(removed)
+    if not _stopped(stop):
+        removed = sorted(set(stored) - set(disk))
+        if removed or replaced:
+            with store.transaction() as tx:
+                for relpath in removed:
+                    tx.execute("DELETE FROM files WHERE job = ? AND relpath = ?", (name, relpath))
+                    replaced.extend(d for d in (stored[relpath].sha256, stored[relpath].tail_sha256) if d)
+                    del stored[relpath]
+                collect_garbage(tx, replaced)
+            result.files_removed = len(removed)
 
-    derive_trials(store, name, stored, result, log)
+    if not _stopped(stop):
+        derive_trials(store, name, stored, result, log, stop=stop)
     if result.outcome == "unchanged" and (result.files_written or result.files_removed or result.trials_derived
                                           or result.trials_removed):
         result.outcome = "updated"
     return result
 
 
-def _entries(tx: Tx, relpaths: Sequence[str], stored: Dict[str, StoredFile]) -> List[Entry]:
+def _entries(tx: Tx, relpaths: Sequence[str], stored: Dict[str, StoredFile],
+             stop: Optional[threading.Event] = None) -> List[Entry]:
     """The stored files among `relpaths`, ready to materialize."""
-    contents = get_blobs(tx, (d for r in relpaths for d in (stored[r].sha256, stored[r].tail_sha256) if d))
+    contents = get_blobs(tx, (d for r in relpaths for d in (stored[r].sha256, stored[r].tail_sha256) if d), stop=stop)
+    if _stopped(stop):
+        return []
     entries = []
     for relpath in relpaths:
         file = stored[relpath]
@@ -590,7 +611,10 @@ def _entries(tx: Tx, relpaths: Sequence[str], stored: Dict[str, StoredFile]) -> 
 
 
 def derive_trial(store: Store, job: str, prefix: str, stored: Dict[str, StoredFile], result: JobResult,
-                 log: Callable[[str], None], *, known: Optional[Tuple[str, str]] = None) -> None:
+                 log: Callable[[str], None], *, known: Optional[Tuple[str, str]] = None,
+                 stop: Optional[threading.Event] = None) -> None:
+    if _stopped(stop):
+        return
     inputs = trial_inputs(prefix, stored)
     digest = digest_inputs(inputs, stored)
     if known is None:
@@ -602,13 +626,19 @@ def derive_trial(store: Store, job: str, prefix: str, stored: Dict[str, StoredFi
         if not safe_relpath(prefix):
             raise StoreError(f"refusing to project stored trial {prefix!r}: unsafe path")
         with store.read() as tx:
-            entries = _entries(tx, inputs, stored)
+            entries = _entries(tx, inputs, stored, stop=stop)
+        if _stopped(stop):
+            return
         with tempfile.TemporaryDirectory(prefix="bench-store-") as temp:
             job_dir = materialize(Path(temp), job, entries)
             projected = project_trial(job_dir.joinpath(*prefix.split("/")))
+        if _stopped(stop):
+            return
         with store.transaction() as tx:
             write_trial(tx, job, prefix, projected, digest)
     except Exception as exc:
+        if _stopped(stop):
+            return
         log(f"bench store: deriving {job}/{prefix} failed: {type(exc).__name__}: {exc}")
         result.trials_failed += 1
         return
@@ -616,13 +646,20 @@ def derive_trial(store: Store, job: str, prefix: str, stored: Dict[str, StoredFi
 
 
 def derive_trials(store: Store, job: str, stored: Dict[str, StoredFile], result: JobResult,
-                  log: Callable[[str], None] = lambda message: None) -> None:
+                  log: Callable[[str], None] = lambda message: None,
+                  stop: Optional[threading.Event] = None) -> None:
+    if _stopped(stop):
+        return
     trials = trial_locations(stored)
     with store.read() as tx:
         known = {name: (digest, projection) for name, digest, projection in tx.query(
             "SELECT name, inputs_digest, projection FROM trials WHERE job = ?", (job,))}
     for prefix in trials:
-        derive_trial(store, job, prefix, stored, result, log, known=known.get(prefix))
+        if _stopped(stop):
+            return
+        derive_trial(store, job, prefix, stored, result, log, known=known.get(prefix), stop=stop)
+    if _stopped(stop):
+        return
     gone = sorted(set(known) - set(trials))
     if gone:
         with store.transaction() as tx:
@@ -654,31 +691,43 @@ def refresh_job_header(store: Store, name: str) -> None:
         tx.execute(_upsert_sql("jobs", ("name",)), header_values(name, row[0], header, row[1]))
 
 
-def refresh_job_projection(store: Store, name: str, log: Callable[[str], None]) -> JobResult:
+def refresh_job_projection(store: Store, name: str, log: Callable[[str], None],
+                           stop: Optional[threading.Event] = None) -> JobResult:
+    if _stopped(stop):
+        return JobResult(name, "unchanged")
     refresh_job_header(store, name)
+    if _stopped(stop):
+        return JobResult(name, "updated")
     with store.read() as tx:
         stored = _stored_files(tx, name)
     result = JobResult(name, "updated")
-    derive_trials(store, name, stored, result, log)
+    derive_trials(store, name, stored, result, log, stop=stop)
     return result
 
 
-def refresh_projections(store: Store, log: Callable[[str], None] = lambda message: None) -> List[JobResult]:
+def refresh_projections(store: Store, log: Callable[[str], None] = lambda message: None,
+                        stop: Optional[threading.Event] = None) -> List[JobResult]:
     """Recompute stale projections of jobs that exist only in the store
     (copied from another machine, or whose directory was removed). A job
     whose name could not be written back safely is left alone."""
+    if _stopped(stop):
+        return []
     with store.read() as tx:
         stale = sorted({row[0] for row in tx.query(
             "SELECT name FROM jobs WHERE projection <> ? UNION SELECT job FROM trials WHERE projection <> ?",
             (PROJECTION, PROJECTION))})
     results = []
     for name in stale:
+        if _stopped(stop):
+            break
         if not safe_name(name):
             log(f"bench store: ignoring stored job {name!r}: not a plain job name")
             continue
         try:
-            results.append(refresh_job_projection(store, name, log))
+            results.append(refresh_job_projection(store, name, log, stop=stop))
         except Exception as exc:
+            if _stopped(stop):
+                break
             log(f"bench store: refreshing {name} failed: {type(exc).__name__}: {exc}")
     return results
 
@@ -688,8 +737,11 @@ def refresh_projections(store: Store, log: Callable[[str], None] = lambda messag
 
 def ingest_runs(store: Store, records_dir: Path,
                 stored_runs: Optional[Callable[[], Dict[str, Tuple[Any, ...]]]] = None,
-                written_run: Callable[[str], None] = lambda name: None) -> int:
+                written_run: Callable[[str], None] = lambda name: None,
+                stop: Optional[threading.Event] = None) -> int:
     """Workbench launch receipts, specs and worker logs under `.bench-runs`."""
+    if _stopped(stop):
+        return 0
     records_dir = Path(records_dir)
     written = 0
     try:
@@ -702,6 +754,8 @@ def ingest_runs(store: Store, records_dir: Path,
         with store.read() as tx:
             stored = {row[0]: row[1:] for row in tx.query(f"SELECT name, {RUN_STATE} FROM runs")}
     for path in paths:
+        if _stopped(stop):
+            break
         record = data.read_json(path)
         if not isinstance(record, dict) or not data.NAME.fullmatch(str(record.get("name", ""))):
             continue
@@ -778,8 +832,11 @@ PROFILES_DIR = ".bench-profiles"
 
 def ingest_profiles(store: Store, profiles_dir: Path,
                     stored_profiles: Optional[Callable[[], Dict[str, str]]] = None,
-                    written_profile: Callable[[str], None] = lambda profile: None) -> int:
+                    written_profile: Callable[[str], None] = lambda profile: None,
+                    stop: Optional[threading.Event] = None) -> int:
     """Workbench profile records under `.bench-profiles` (one JSON each)."""
+    if _stopped(stop):
+        return 0
     written = 0
     try:
         paths = sorted(p for p in Path(profiles_dir).glob("*.json") if p.is_file() and not p.is_symlink())
@@ -791,6 +848,8 @@ def ingest_profiles(store: Store, profiles_dir: Path,
         with store.read() as tx:
             stored = dict(tx.query("SELECT id, record_json FROM profiles"))
     for path in paths:
+        if _stopped(stop):
+            break
         record = data.read_json(path)
         if not isinstance(record, dict) or record.get("id") != path.stem or not safe_name(record.get("id")):
             continue
@@ -862,37 +921,52 @@ def ingest_root(store: Store, root: Path, *, verify: bool = False, wait: bool = 
                 log: Callable[[str], None] = lambda message: None,
                 stored_runs: Optional[Callable[[], Dict[str, Tuple[Any, ...]]]] = None,
                 stored_profiles: Optional[Callable[[], Dict[str, str]]] = None,
-                written: Callable[[str, str], None] = lambda table, key: None) -> RootResult:
+                written: Callable[[str, str], None] = lambda table, key: None,
+                stop: Optional[threading.Event] = None) -> RootResult:
     """Every job directory and launch record under one Harbor jobs directory."""
     root = Path(root).expanduser().resolve()
+    if _stopped(stop):
+        return RootResult(str(root))
     with root_lock(root, wait):
-        return _ingest_root(store, root, verify, log, stored_runs, stored_profiles, written)
+        return _ingest_root(store, root, verify, log, stored_runs, stored_profiles, written, stop)
 
 
 def _ingest_root(store: Store, root: Path, verify: bool, log: Callable[[str], None],
                  stored_runs: Optional[Callable[[], Dict[str, Tuple[Any, ...]]]] = None,
                  stored_profiles: Optional[Callable[[], Dict[str, str]]] = None,
-                 written: Callable[[str, str], None] = lambda table, key: None) -> RootResult:
+                 written: Callable[[str, str], None] = lambda table, key: None,
+                 stop: Optional[threading.Event] = None) -> RootResult:
     result = RootResult(str(root))
+    if _stopped(stop):
+        return result
     try:
         children = sorted(root.iterdir())
     except OSError as exc:
         raise ValueError(f"cannot read jobs directory {root}: {exc.strerror}") from None
     for child in children:
+        if _stopped(stop):
+            return result
         if not is_job_dir(child):
             continue
         try:
-            job = ingest_job(store, child, verify=verify, log=log)
+            job = ingest_job(store, child, verify=verify, log=log, stop=stop)
         except Exception as exc:  # one damaged job must not stop the others
+            if _stopped(stop):
+                return result
             log(f"bench store: ingesting {child.name} failed: {type(exc).__name__}: {exc}")
             written("jobs", child.name)
             job = JobResult(child.name, "skipped", reason=type(exc).__name__)
         if job.changed_rows():
             written("jobs", job.name)
         result.jobs.append(job)
-    result.runs_written = ingest_runs(store, root / ".bench-runs", stored_runs, lambda name: written("runs", name))
+    if _stopped(stop):
+        return result
+    result.runs_written = ingest_runs(store, root / ".bench-runs", stored_runs, lambda name: written("runs", name),
+                                      stop=stop)
+    if _stopped(stop):
+        return result
     result.profiles_written = ingest_profiles(store, root / PROFILES_DIR, stored_profiles,
-                                              lambda profile: written("profiles", profile))
+                                              lambda profile: written("profiles", profile), stop=stop)
     return result
 
 
@@ -933,13 +1007,13 @@ class WorkerSync:
             self.store = Store(self.config)
         return self.store
 
-    def once(self, verify: bool = False) -> None:
+    def once(self, verify: bool = False, stop: Optional[threading.Event] = None) -> None:
         if self.worker_owned:
             return
         try:
             store = self._open()
             if store is not None and is_job_dir(self.job_dir):
-                ingest_job(store, self.job_dir, verify=verify, log=stderr_log)
+                ingest_job(store, self.job_dir, verify=verify, log=stderr_log, stop=stop)
         except Exception as exc:
             if not self.failed:
                 stderr_log(f"bench store: ingestion failed: {type(exc).__name__}: {exc}")
@@ -951,7 +1025,7 @@ class WorkerSync:
 
         def loop() -> None:
             while not self.stop.wait(self.interval):
-                self.once()
+                self.once(stop=self.stop)
 
         self.thread = threading.Thread(target=loop, name="bench-store-sync", daemon=True)
         self.thread.start()
