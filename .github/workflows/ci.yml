@@ -118,6 +118,7 @@ jobs:
       tty_domains: ${{ steps.decide.outputs.tty_domains }}
       tty_cases: ${{ steps.decide.outputs.tty_cases }}
       sdk: ${{ steps.decide.outputs.sdk }}
+      tui_kernel: ${{ steps.decide.outputs.tui_kernel }}
       reason: ${{ steps.decide.outputs.reason }}
       doc_references: ${{ steps.decide.outputs.doc_references }}
       release_docs: ${{ steps.decide.outputs.release_docs }}
@@ -1118,6 +1119,63 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/ci_pool_plan.py verdict --platform macos --hosted-job sdk-bindings-macos
+
+  tui-kernel:
+    name: TUI kernel (${{ matrix.os }})
+    needs: scope
+    if: ${{ !cancelled() }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: Linux
+            runner: ubuntu-latest
+            target: x86_64-linux-gnu
+          - os: macOS
+            runner: macos-latest
+            target: aarch64-macos
+    runs-on: ${{ needs.scope.outputs.tui_kernel == 'false' && 'ubuntu-latest' || matrix.runner }}
+    env:
+      TUI_KERNEL: ${{ needs.scope.outputs.tui_kernel }}
+      RUST_TOOLCHAIN: 1.98.0
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Change scope
+        env:
+          REASON: ${{ needs.scope.outputs.reason }}
+        run: echo "$REASON"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: env.TUI_KERNEL != 'false'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        if: env.TUI_KERNEL != 'false'
+        with:
+          version: 0.16.0
+          use-cache: false
+      - name: Restore the Zig cache main saved
+        if: env.WARM_CACHE != 'true' && env.TUI_KERNEL != 'false'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-tui-kernel-run-
+          restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-tui-kernel-run-
+      - name: Rust toolchain
+        if: env.TUI_KERNEL != 'false'
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+      - name: Rust TUI on this tree's kernel
+        if: env.TUI_KERNEL != 'false'
+        shell: bash
+        run: scripts/ci_tui_kernel.sh ${{ matrix.target }}
+      - name: Save the Zig cache for pull requests
+        if: env.WARM_CACHE == 'true' && env.TUI_KERNEL != 'false'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .zig-cache
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-tui-kernel-run-${{ github.run_id }}-${{ github.run_attempt }}
 
   # The offline TTY suite (tests/tty) drives the debug binary in a pseudo
   # terminal and asserts the screen a person would see. No workflow ran it

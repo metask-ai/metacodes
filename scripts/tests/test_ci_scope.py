@@ -8,6 +8,7 @@ when all of its legs did, and that the decision steps pick the right base for
 a pull request and a legacy merge queue group."""
 from __future__ import annotations
 
+import dataclasses
 import io
 import itertools
 import json
@@ -27,6 +28,8 @@ import ci_scope  # noqa: E402
 
 WORKFLOW = ROOT / ".github" / "workflows" / "ci.yml"
 AGENTCORE_WORKFLOW = ROOT / ".github" / "workflows" / "agentcore-windows.yml"
+RUST_TUI_WORKFLOW = ROOT / ".github" / "workflows" / "tui-rs.yml"
+TUI_KERNEL_SCRIPT = ROOT / "scripts" / "ci_tui_kernel.sh"
 # The runner's own bash invocation for `run:` steps.
 BASH = ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c"]
 CHECKOUT = "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
@@ -637,9 +640,11 @@ class MainTest(unittest.TestCase):
         self.commit("docs")
         got = self.run_main("pull_request", "HEAD^1")
         self.assertEqual((got["scope"], got["suites"], got["tty"]), ("docs", "false", "false"))
+        self.assertEqual((got["sdk"], got["tui_kernel"]), ("false", "false"))
         summary = (self.repo / "summary.md").read_text(encoding="utf-8")
         self.assertIn("| M | doc/A.md | docs |", summary)
         self.assertIn("| Build, unit, integration, product, release | Skip |", summary)
+        self.assertIn("| Rust TUI on this tree's kernel | Skip |", summary)
 
     def test_diff_uses_the_whole_change_instead_of_just_the_last_commit(self) -> None:
         base = self.git("rev-parse", "HEAD").strip()
@@ -2381,6 +2386,7 @@ class RustTuiTest(unittest.TestCase):
                 self.assertTrue(chosen.suites)
                 self.assertFalse(chosen.units or chosen.integration or chosen.product or chosen.release
                                  or chosen.offline_eval or chosen.tty or chosen.sdk, chosen)
+                self.assertTrue(chosen.tui_kernel)
                 self.assertEqual((chosen.packages, chosen.package_tests, chosen.script_tests), ((), (), ()))
                 self.assertEqual(ci_scope.local_commands(scope, chosen, "zig"), [["zig", "build", "test:contract"]])
                 outputs = ci_scope.scope_outputs(scope, chosen)
@@ -2399,7 +2405,7 @@ class RustTuiTest(unittest.TestCase):
                 chosen = ci_scope.select(scope, changes, self.layout, requirement=requirement)
                 self.assertTrue(chosen.suites)
                 self.assertFalse(chosen.units or chosen.integration or chosen.product or chosen.release
-                                 or chosen.tty or chosen.sdk or chosen.replay, chosen)
+                                 or chosen.tty or chosen.sdk or chosen.tui_kernel or chosen.replay, chosen)
         changes = [("M", ci_scope.RUST_TUI_WORKFLOW), ("M", self.RUST)]
         scope, reason = self.decide(changes)
         self.assertEqual(scope, "ci", reason)
@@ -2419,8 +2425,10 @@ class RustTuiTest(unittest.TestCase):
         scope, reason = self.decide(with_tests)
         self.assertEqual(scope, "tests", reason)
         self.assertIn("only tests and the Rust TUI changed", reason)
+        tests_only = ci_scope.select(scope, with_tests[:1], self.layout)
+        self.assertFalse(tests_only.tui_kernel)
         self.assertEqual(ci_scope.select(scope, with_tests, self.layout),
-                         ci_scope.select(scope, with_tests[:1], self.layout))
+                         dataclasses.replace(tests_only, tui_kernel=True))
 
     def test_a_mixed_change_keeps_its_inline_and_suite_narrowing(self) -> None:
         layout = inline_layout()
@@ -2431,6 +2439,177 @@ class RustTuiTest(unittest.TestCase):
         chosen = ci_scope.select("packages", mixed, layout, graph=inline_graph())
         self.assertEqual(chosen.test_selection, "low=b,root,util.a top=uses_a cli=main")
         self.assertEqual(chosen, narrowed)
+
+
+class TuiKernelTest(unittest.TestCase):
+    JOB = "tui-kernel"
+    SWITCH = "env.TUI_KERNEL != 'false'"
+
+    def setUp(self) -> None:
+        self.layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, None), ci_scope.build_parts(ROOT, None))
+        self.workflow_text = WORKFLOW.read_text(encoding="utf-8")
+
+    def chosen(self, changes, after=None):
+        before = {ci_scope.CI_WORKFLOW_PATH: self.workflow_text}
+        requirement = ci_scope.ci_requirement(changes, lambda path: before.get(path, ""),
+                                              lambda path: (after or before).get(path, ""))
+        scope, reason = ci_scope.decide("pull_request", "HEAD^1", "HEAD", lambda base, candidate: changes,
+                                        layout=lambda: self.layout, requirement=lambda found: requirement)
+        return scope, reason, ci_scope.select(scope, changes, self.layout, requirement=requirement)
+
+    def test_a_documentation_only_change_does_not_run_it(self) -> None:
+        for changes in ([("M", "doc/CI_DESIGN.md")], [("M", "README.md"), ("A", "doc/NEW.md")],
+                        [("M", "CHANGELOG.md")], [("D", "doc/TUI_RS.md")]):
+            with self.subTest(changes=changes):
+                scope, reason, chosen = self.chosen(changes)
+                self.assertEqual(scope, "docs", reason)
+                self.assertFalse(chosen.tui_kernel)
+                self.assertEqual(ci_scope.scope_outputs(scope, chosen)["tui_kernel"], "false")
+
+    def test_a_rust_tui_change_runs_it(self) -> None:
+        for path in ("apps/cli/tui-rs/src/kernel/real.rs", "apps/cli/tui-rs/Cargo.lock",
+                     "apps/cli/tui-rs/agentcore-sys/build.rs", "apps/cli/tui-rs/tests/launcher_smoke.rs",
+                     "apps/cli/tui-rs/agentcore-lock/x86_64-linux-gnu.json", "apps/cli/tui-rs/README.md"):
+            for changes in ([("M", path)], [("D", path)], [("M", path), ("M", "doc/API.md")]):
+                with self.subTest(changes=changes):
+                    scope, reason, chosen = self.chosen(changes)
+                    self.assertEqual(scope, "tests", reason)
+                    self.assertTrue(chosen.tui_kernel)
+                    self.assertEqual(ci_scope.scope_outputs(scope, chosen)["tui_kernel"], "true")
+                    self.assertFalse(chosen.units or chosen.tty or chosen.sdk, chosen)
+
+    def test_a_change_to_the_kernel_it_links_runs_it(self) -> None:
+        for path in ("sdk/metask/agentcore.h", "packages/agentcore/abi_v1.zig", "sdk/rust/src/lib.rs",
+                     "packages/coding/src/core/agent_loop.zig", "packages/session/src/root.zig",
+                     "packages/lsp/src/root.zig", "packages/base/src/version.zig"):
+            with self.subTest(path=path):
+                scope, reason, chosen = self.chosen([("M", path)])
+                self.assertIn(scope, ("packages", "products"), reason)
+                self.assertIn("agentcore", chosen.packages)
+                self.assertTrue(chosen.tui_kernel)
+
+    def test_a_change_to_the_launcher_that_hands_over_runs_it(self) -> None:
+        for path in ("apps/cli/src/main.zig", "apps/cli/src/tui_handoff.zig", "packages/runner/src/startup.zig",
+                     "packages/runner/src/arguments.zig", "src/internal.zig"):
+            with self.subTest(path=path):
+                scope, reason, chosen = self.chosen([("M", path)])
+                self.assertEqual(scope, "packages", reason)
+                self.assertNotIn("agentcore", chosen.packages)
+                self.assertTrue(chosen.tui_kernel)
+
+    def test_what_neither_the_tui_the_kernel_nor_the_hand_over_reads_does_not_run_it(self) -> None:
+        for path, expected in (("apps/cli/src/repl/loop.zig", "packages"), ("apps/cli/src/web/server.zig", "packages"),
+                               ("apps/cli/src/app/update_notice.zig", "packages"),
+                               ("apps/cli/tests/component/tui_handoff_test.zig", "packages"),
+                               ("tests/tty/cases/test_layout.py", "tests"), ("tests/tty/tty_driver.py", "tests"),
+                               ("scripts/tests/test_lint.py", "tests"), ("scripts/eval/run.py", "eval"),
+                               (ci_scope.RUST_TUI_WORKFLOW, "ci"), (ci_scope.CI_SCOPE_SCRIPT, "ci"),
+                               ("build/checks.zig", "ci"), ("build/eval.zig", "ci")):
+            with self.subTest(path=path):
+                scope, reason, chosen = self.chosen([("M", path)])
+                self.assertEqual(scope, expected, reason)
+                self.assertFalse(chosen.tui_kernel)
+                self.assertEqual(ci_scope.scope_outputs(scope, chosen)["tui_kernel"], "false")
+
+    def test_every_path_the_released_kernel_workflow_watches_runs_it(self) -> None:
+        import yaml
+        workflow = yaml.safe_load(RUST_TUI_WORKFLOW.read_text(encoding="utf-8"))
+        watched = workflow.get("on", workflow.get(True))["pull_request"]["paths"]
+        self.assertIn(ci_scope.RUST_TUI_PREFIX + "**", watched)
+        files = [path for path in watched if path not in (ci_scope.RUST_TUI_PREFIX + "**", ci_scope.RUST_TUI_WORKFLOW)]
+        self.assertTrue(files)
+        for path in files:
+            with self.subTest(path=path):
+                self.assertTrue((ROOT / path).is_file(), path)
+                _, reason, chosen = self.chosen([("M", path)])
+                self.assertTrue(chosen.tui_kernel, reason)
+
+    def test_the_full_products_and_failed_scopes_run_it(self) -> None:
+        self.assertTrue(ci_scope.select("full").tui_kernel)
+        self.assertTrue(ci_scope.select("products", layout=self.layout).tui_kernel)
+        self.assertEqual(ci_scope.scope_outputs("full", ci_scope.select("full"))["tui_kernel"], "true")
+        scope, reason, chosen = self.chosen([("M", "build.zig")])
+        self.assertEqual(scope, "full", reason)
+        self.assertTrue(chosen.tui_kernel)
+        self.assertFalse(ci_scope.select("eval").tui_kernel)
+
+    def test_a_changed_step_of_the_job_and_the_build_domain_it_runs_select_it(self) -> None:
+        after = {ci_scope.CI_WORKFLOW_PATH: edited("run: scripts/ci_tui_kernel.sh ${{ matrix.target }}",
+                                                   "run: scripts/ci_tui_kernel.sh ${{ matrix.target }} again",
+                                                   self.workflow_text)}
+        scope, reason, chosen = self.chosen([("M", ci_scope.CI_WORKFLOW_PATH)], after)
+        self.assertEqual(scope, "ci", reason)
+        self.assertIn("tui_kernel", reason)
+        self.assertTrue(chosen.tui_kernel)
+        self.assertFalse(chosen.units or chosen.product or chosen.release or chosen.tty or chosen.sdk, chosen)
+        for path in ("build/agentcore.zig", "build/agentcore_bundle_sources.zig", "build/spawn_serial.zig"):
+            with self.subTest(path=path):
+                self.assertIn("tui_kernel", ci_scope.BUILD_DOMAINS[path])
+                self.assertTrue(self.chosen([("M", path)])[2].tui_kernel)
+
+    def test_the_summary_reports_the_decision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for changes, decision in (([("M", "doc/API.md")], "Skip"), ([("M", "sdk/metask/agentcore.h")], "Run")):
+                destination = Path(tmp) / f"{decision}.md"
+                scope, reason, chosen = self.chosen(changes)
+                ci_scope.write_summary(str(destination), "pull_request", "base", "HEAD", scope, reason, changes,
+                                       selection=chosen, layout=self.layout)
+                self.assertIn(f"| Rust TUI on this tree's kernel | {decision} |", destination.read_text(encoding="utf-8"))
+
+    def test_the_job_reads_the_switch_and_reports_under_its_own_name(self) -> None:
+        workflow = load_workflow()
+        job = workflow["jobs"][self.JOB]
+        self.assertEqual(workflow["jobs"]["scope"]["outputs"]["tui_kernel"], "${{ steps.decide.outputs.tui_kernel }}")
+        self.assertEqual(job["needs"], "scope")
+        self.assertEqual(job["if"], "${{ !cancelled() }}")
+        self.assertEqual(job["name"], "TUI kernel (${{ matrix.os }})")
+        self.assertEqual(job["env"]["TUI_KERNEL"], "${{ needs.scope.outputs.tui_kernel }}")
+        self.assertEqual([step_label(step) for step in job["steps"] if self.SWITCH not in step.get("if", "")],
+                         ["Change scope"])
+        rows = job["strategy"]["matrix"]["include"]
+        self.assertEqual({(row["os"], row["runner"], row["target"]) for row in rows},
+                         {("Linux", "ubuntu-latest", "x86_64-linux-gnu"), ("macOS", "macos-latest", "aarch64-macos")})
+        for row in rows:
+            for switch, expected in (("false", "ubuntu-latest"), ("true", row["runner"]), ("", row["runner"])):
+                with self.subTest(os=row["os"], switch=switch):
+                    values = {"needs.scope.outputs.tui_kernel": switch, **{f"matrix.{k}": v for k, v in row.items()}}
+                    self.assertEqual(runner_selected(job["runs-on"], values), expected)
+
+    def test_no_other_job_waits_for_it(self) -> None:
+        for name, job in load_workflow()["jobs"].items():
+            needs = job.get("needs", [])
+            with self.subTest(job=name):
+                self.assertNotIn(self.JOB, [needs] if isinstance(needs, str) else needs)
+
+    def test_it_builds_the_kernel_and_the_launcher_from_the_tree_and_runs_the_smoke(self) -> None:
+        job = load_workflow()["jobs"][self.JOB]
+        runs = [step["run"] for step in job["steps"] if "ci_tui_kernel.sh" in step.get("run", "")]
+        self.assertEqual(runs, ["scripts/ci_tui_kernel.sh ${{ matrix.target }}"])
+        self.assertNotIn("agentcore-lock", json.dumps(job))
+        script = TUI_KERNEL_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn('zig build agentcore:rust -Dtarget="$target" -Doptimize=ReleaseSafe', script)
+        self.assertIn("zig build dev", script)
+        self.assertIn("cargo test --locked --no-fail-fast --features kernel", script)
+        self.assertNotIn("agentcore-lock", script)
+        self.assertNotIn("fetch-bundle", script)
+        smoke = re.search(r"^smoke=(\w+)$", script, re.MULTILINE).group(1)
+        test = (ROOT / "apps/cli/tui-rs/tests/launcher_smoke.rs").read_text(encoding="utf-8")
+        self.assertIn(f"fn {smoke}()", test)
+        self.assertIn('--test launcher_smoke -- --ignored --exact "$smoke"', script)
+        self.assertIn("METACODES_TEST_CLI_BIN=", script)
+        self.assertIn('const LAUNCHER_ENV: &str = "METACODES_TEST_CLI_BIN";', test)
+
+    def test_the_released_kernel_workflow_still_tests_the_locked_bundle(self) -> None:
+        import yaml
+        workflow = yaml.safe_load(RUST_TUI_WORKFLOW.read_text(encoding="utf-8"))
+        job = workflow["jobs"]["tui"]
+        fetch = next(step for step in job["steps"] if step.get("name") == "Fetch the locked AgentCore bundle")
+        self.assertIn('fetch-bundle --lock "apps/cli/tui-rs/agentcore-lock/$TARGET.json"', fetch["run"])
+        self.assertIn("METASK_AGENTCORE_BUNDLE_DIR=$bundle", fetch["run"])
+        self.assertIn("cargo test --locked --no-fail-fast --features kernel", [step.get("run") for step in job["steps"]])
+        self.assertFalse(any("zig build" in step.get("run", "") for step in job["steps"]))
+        for target in ("x86_64-linux-gnu", "aarch64-macos"):
+            self.assertTrue((ROOT / f"apps/cli/tui-rs/agentcore-lock/{target}.json").is_file(), target)
 
 
 INLINE_LAYERS = """.{
