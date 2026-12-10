@@ -25,6 +25,7 @@ const process = @import("platform").process;
 const process_scan = @import("platform").process_scan;
 const log = @import("metacodes-base").util.log;
 const files = @import("files.zig");
+const plist_xml = @import("plist_xml.zig");
 const setup = @import("setup.zig");
 
 pub const default_domain = "com.apple.Terminal";
@@ -361,6 +362,61 @@ pub fn mapped(arena: std.mem.Allocator, prefs_file: []const u8, profiles: []cons
     return false;
 }
 
+pub fn defaultProfilesMapped(arena: std.mem.Allocator, prefs_file: []const u8) bool {
+    if (!files.exists(prefs_file)) return false;
+    return defaultProfilesMappedAtOnce(arena, prefs_file) orelse defaultProfilesMappedByKey(arena, prefs_file);
+}
+
+const DefaultProfiles = struct {
+    names: [settings.len][]const u8 = undefined,
+    count: usize = 0,
+
+    const settings = [_][]const u8{ "Default Window Settings", "Startup Window Settings" };
+
+    fn add(self: *DefaultProfiles, value: []const u8) void {
+        const name = std.mem.trimEnd(u8, value, "\n");
+        if (name.len == 0) return;
+        for (self.names[0..self.count]) |seen| if (std.mem.eql(u8, seen, name)) return;
+        self.names[self.count] = name;
+        self.count += 1;
+    }
+
+    fn all(self: *const DefaultProfiles) []const []const u8 {
+        return self.names[0..self.count];
+    }
+};
+
+fn defaultProfilesMappedAtOnce(arena: std.mem.Allocator, prefs_file: []const u8) ?bool {
+    const r = run(arena, &.{ plutil, "-convert", "xml1", "-o", "-", prefs_file }) catch return null;
+    if (!r.ok) return null;
+    const prefs = plist_xml.parse(arena, r.out) catch return null;
+    if (prefs != .dict) return null;
+    var profiles: DefaultProfiles = .{};
+    for (DefaultProfiles.settings) |key| {
+        const value = prefs.get(key) orelse continue;
+        if (value != .string) return null;
+        profiles.add(value.string);
+    }
+    if (profiles.count == 0) return false;
+    for (profiles.all()) |name| {
+        if ((keypathComponent(arena, name) catch return null) == null) return false;
+        const sent = prefs.stringAt(&.{ "Window Settings", name, "keyMapBoundKeys", shift_return }) orelse return false;
+        if (!std.mem.eql(u8, std.mem.trimEnd(u8, sent, "\n"), setup.newline_sequence)) return false;
+    }
+    return true;
+}
+
+fn defaultProfilesMappedByKey(arena: std.mem.Allocator, prefs_file: []const u8) bool {
+    var profiles: DefaultProfiles = .{};
+    for (DefaultProfiles.settings) |key| {
+        const r = run(arena, &.{ plutil, "-extract", key, "raw", "-o", "-", prefs_file }) catch return false;
+        if (r.ok) profiles.add(r.out);
+    }
+    if (profiles.count == 0) return false;
+    for (profiles.all()) |name| if (!mapped(arena, prefs_file, &.{name})) return false;
+    return true;
+}
+
 // ── The Terminal process ───────────────────────────────────────────────────
 
 /// `struct proc_bsdshortinfo` (sys/proc_info.h). Its flavor answers for any
@@ -694,6 +750,70 @@ test "apple terminal: mapped reads a preferences file directly" {
     const file = (try f.snapshot()).path;
     try testing.expect(mapped(arena, file, &.{ "Pro", "Basic" }));
     try testing.expect(!mapped(arena, file, &.{"Pro"}));
+}
+
+test "apple terminal: defaultProfilesMapped wants Shift+Return in the default and the startup profile" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const f = try Fixture.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    try testing.expect(!defaultProfilesMapped(arena, try f.path("none.plist")));
+    try f.seed(
+        \\{"Default Window Settings":"Basic","Startup Window Settings":"Pro","Window Settings":{"Basic":{"name":"Basic"},"Pro":{"name":"Pro"}}}
+    );
+    const prefs = try f.snapshot();
+    try testing.expect(!defaultProfilesMapped(arena, prefs.path));
+    const steps = (try plan(&prefs)).ready.steps;
+    try testing.expectEqual(@as(usize, 2), steps.len);
+    try apply(&prefs, steps[0..1]);
+    try testing.expect(!defaultProfilesMapped(arena, (try f.snapshot()).path));
+    const half = try f.snapshot();
+    try apply(&half, (try plan(&half)).ready.steps);
+    try testing.expect(defaultProfilesMapped(arena, (try f.snapshot()).path));
+    try testing.expect(defaultProfilesMapped(arena, try std.fmt.allocPrint(arena, "{s}.plist", .{f.store.domain})));
+}
+
+test "apple terminal: one plutil run reads the default profiles the way the per-key reading does" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const f = try Fixture.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    const file = try std.fmt.allocPrint(arena, "{s}.plist", .{f.store.domain});
+    const cases = [_]struct { mapped: bool, prefs: []const u8 }{
+        .{ .mapped = false, .prefs = fresh_profiles },
+        .{ .mapped = true, .prefs =
+        \\{"Default Window Settings":"名字 & <a>.b","Startup Window Settings":"名字 & <a>.b","Window Settings":{"名字 & <a>.b":{"keyMapBoundKeys":{"$000D":"\u001b\r","F704":"\u001bOP"}}}}
+        },
+        .{ .mapped = true, .prefs =
+        \\{"Default Window Settings":"Basic","Startup Window Settings":"Pro","Window Settings":{"Basic":{"keyMapBoundKeys":{"$000D":"\u001b\r"}},"Pro":{"keyMapBoundKeys":{"$000D":"\u001b\r"}}}}
+        },
+        .{ .mapped = false, .prefs =
+        \\{"Default Window Settings":"Basic","Startup Window Settings":"Pro","Window Settings":{"Basic":{"keyMapBoundKeys":{"$000D":"\u001b\r"}},"Pro":{"keyMapBoundKeys":{"$000D":"\u001b[13;2u"}}}}
+        },
+        .{ .mapped = false, .prefs =
+        \\{"Default Window Settings":"Basic","Window Settings":{"Basic":{"keyMapBoundKeys":{"F704":"\u001bOP"}}}}
+        },
+        .{ .mapped = false, .prefs =
+        \\{"Default Window Settings":"a\\b","Window Settings":{"a\\b":{"keyMapBoundKeys":{"$000D":"\u001b\r"}}}}
+        },
+        .{ .mapped = false, .prefs =
+        \\{"Default Window Settings":"Gone","Window Settings":{"Basic":{"keyMapBoundKeys":{"$000D":"\u001b\r"}}}}
+        },
+        .{ .mapped = false, .prefs =
+        \\{"Window Settings":{"Basic":{"keyMapBoundKeys":{"$000D":"\u001b\r"}}}}
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("preferences: {s}\n", .{case.prefs});
+        try f.seed(case.prefs);
+        try testing.expectEqual(@as(?bool, case.mapped), defaultProfilesMappedAtOnce(arena, file));
+        try testing.expectEqual(case.mapped, defaultProfilesMappedByKey(arena, file));
+        try testing.expectEqual(case.mapped, defaultProfilesMapped(arena, file));
+    }
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "broken.plist", .data = "not a property list" });
+    const broken = try std.fs.path.join(arena, &.{ f.root, "broken.plist" });
+    try testing.expect(defaultProfilesMappedAtOnce(arena, broken) == null);
+    try testing.expect(!defaultProfilesMapped(arena, broken));
 }
 
 test "apple terminal: terminalPid walks the real process tree" {

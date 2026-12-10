@@ -18,6 +18,7 @@ pub fn main(init: std.process.Init) !u8 {
     var line: std.ArrayList(u8) = .empty;
     try line.print(arena, "invoked={s} tui={s}", .{ env.get("METACODES_INVOKED_COMMAND") orelse "-", env.get("METACODES_TUI") orelse "-" });
     if (builtin.os.tag == .windows and env.get("METACODES_TUI_STUB_CP") != null) try line.print(arena, " cp={d}", .{GetConsoleOutputCP()});
+    if (env.get("METACODES_TUI_STUB_NEWLINE") != null) try line.print(arena, " newline={s}", .{env.get("METACODES_TUI_NEWLINE") orelse "-"});
     for (args.items) |arg| try line.print(arena, " [{s}]", .{arg});
     try line.append(arena, '\n');
     if (env.get("METACODES_TUI_STUB_LOG")) |log_path| {

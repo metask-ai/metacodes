@@ -10,6 +10,7 @@ const UNKNOWN_PROVIDER = "error: unknown provider 'nobody'; run with a registere
 
 const Tui = enum { stub, unrunnable };
 const Console = enum { no_console, this_console };
+const Probing = enum { no_probe, probing };
 
 const Run = struct {
     code: u8,
@@ -55,6 +56,14 @@ const Install = struct {
     }
 
     fn runIn(self: *Install, console: Console, env: []const [2][]const u8, args: []const []const u8) !Run {
+        return self.start(console, .no_probe, env, args);
+    }
+
+    fn runProbing(self: *Install, env: []const [2][]const u8, args: []const []const u8) !Run {
+        return self.start(.no_console, .probing, env, args);
+    }
+
+    fn start(self: *Install, console: Console, probing: Probing, env: []const [2][]const u8, args: []const []const u8) !Run {
         const a = self.arena_state.allocator();
         var map: std.process.Environ.Map = .init(a);
         for ([_][]const u8{ "PATH", "SystemRoot", "SYSTEMROOT", "TEMP", "TMP" }) |name| {
@@ -63,7 +72,7 @@ const Install = struct {
         const home = try std.fs.path.join(a, &.{ self.root, "home" });
         try map.put("HOME", home);
         try map.put("USERPROFILE", home);
-        try map.put("METACODES_NO_PROBE", "1");
+        try map.put(if (probing == .no_probe) "METACODES_NO_PROBE" else "METACODES_NO_UPDATE_CHECK", "1");
         try map.put("METACODES_KG_AUTOSTART", "0");
         try map.put("METACODES_JEV_URL", "off");
         try map.put("METACODES_TUI_STUB_LOG", self.log);
@@ -155,6 +164,112 @@ test "a key passed on METACODES_API_KEY_FD keeps the session in the built-in int
     try testing.expectEqual(@as(u8, 2), out.code);
     try testing.expectEqualStrings(UNKNOWN_PROVIDER, out.stderr);
     try testing.expectEqualStrings("", install.handedOver());
+}
+
+fn expectNewlineHandedOver(install: *Install, want: []const u8) !void {
+    const log = install.handedOver();
+    errdefer std.debug.print("the TUI logged:\n{s}\n", .{log});
+    const line = std.mem.trimEnd(u8, log[if (std.mem.lastIndexOfScalar(u8, std.mem.trimEnd(u8, log, "\n"), '\n')) |at| at + 1 else 0..], "\n");
+    const marker = " newline=";
+    const at = std.mem.indexOf(u8, line, marker) orelse return error.TestUnexpectedResult;
+    const rest = line[at + marker.len ..];
+    try testing.expectEqualStrings(want, rest[0 .. std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len]);
+}
+
+fn expectOneLine(want: []const u8, stdout: []const u8) !void {
+    errdefer std.debug.print("stdout: {f}\n", .{std.zig.fmtString(stdout)});
+    try testing.expect(std.mem.endsWith(u8, stdout, "\n"));
+    const line = stdout[0 .. stdout.len - 1];
+    try testing.expectEqualStrings(want, if (std.mem.endsWith(u8, line, "\r")) line[0 .. line.len - 1] else line);
+}
+
+fn newlineStub(install: *Install, terminal: []const [2][]const u8) ![]const [2][]const u8 {
+    const a = install.arena_state.allocator();
+    var env: std.ArrayList([2][]const u8) = .empty;
+    try env.appendSlice(a, &.{
+        .{ "METACODES_TUI_STUB_EXIT", "7" },
+        .{ "METACODES_TUI_STUB_NEWLINE", "1" },
+        .{ "METACODES_TUI_NEWLINE", "shift-enter" },
+        .{ "PATH", try std.fs.path.join(a, &.{ install.root, "bin" }) },
+        .{ "VSCODE_APPDATA", try std.fs.path.join(a, &.{ install.root, "appdata" }) },
+    });
+    try env.appendSlice(a, terminal);
+    return env.items;
+}
+
+test "the TUI is handed the newline key in METACODES_TUI_NEWLINE: backslash when nothing may be looked up, whatever the variable held" {
+    var install: Install = undefined;
+    try install.init(.stub);
+    defer install.deinit();
+    const out = try install.run(try newlineStub(&install, &.{.{ "TERM_PROGRAM", "Hyper" }}), &.{"--harnessmm"});
+    errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ out.code, out.stdout, out.stderr });
+    try testing.expectEqual(@as(u8, 7), out.code);
+    try expectNewlineHandedOver(&install, "backslash");
+}
+
+test "the TUI is handed what the terminal's settings give: a VS Code binding made by terminal-setup turns it to shift-enter" {
+    var install: Install = undefined;
+    try install.init(.stub);
+    defer install.deinit();
+    try install.tmp.dir.createDirPath(testing.io, "appdata/Code/User");
+    const vscode = try newlineStub(&install, &.{.{ "TERM_PROGRAM", "vscode" }});
+    const unbound = if (builtin.os.tag == .macos) "ctrl-j:setup-available" else "backslash:setup-available";
+
+    const before = try install.runProbing(vscode, &.{"--harnessmm"});
+    errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ before.code, before.stdout, before.stderr });
+    try testing.expectEqual(@as(u8, 7), before.code);
+    try expectNewlineHandedOver(&install, unbound);
+
+    const setup = try install.runProbing(vscode, &.{"terminal-setup"});
+    errdefer std.debug.print("terminal-setup exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ setup.code, setup.stdout, setup.stderr });
+    try testing.expectEqual(@as(u8, 0), setup.code);
+    try expectOneLine("shift-enter", (try install.runProbing(vscode, &.{ "terminal-setup", "--newline-state" })).stdout);
+
+    const after = try install.runProbing(vscode, &.{"--harnessmm"});
+    try testing.expectEqual(@as(u8, 7), after.code);
+    try expectNewlineHandedOver(&install, "shift-enter");
+
+    const undo = try install.runProbing(vscode, &.{ "terminal-setup", "--restore" });
+    try testing.expectEqual(@as(u8, 0), undo.code);
+    try expectOneLine(unbound, (try install.runProbing(vscode, &.{ "terminal-setup", "--newline-state" })).stdout);
+}
+
+test "the TUI is handed ctrl-j in a terminal with no setup, and the reason inside tmux" {
+    var install: Install = undefined;
+    try install.init(.stub);
+    defer install.deinit();
+    const elsewhere = try install.runProbing(try newlineStub(&install, &.{ .{ "TERM_PROGRAM", "Hyper" }, .{ "TERM", "xterm-256color" } }), &.{"--harnessmm"});
+    errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ elsewhere.code, elsewhere.stdout, elsewhere.stderr });
+    try testing.expectEqual(@as(u8, 7), elsewhere.code);
+    try expectNewlineHandedOver(&install, "ctrl-j");
+
+    const tmux = try install.runProbing(try newlineStub(&install, &.{ .{ "TERM_PROGRAM", "vscode" }, .{ "TMUX", "/tmp/tmux-0/default,1,0" }, .{ "TERM", "tmux-256color" } }), &.{"--harnessmm"});
+    try testing.expectEqual(@as(u8, 7), tmux.code);
+    try expectNewlineHandedOver(&install, "ctrl-j:tmux");
+}
+
+test "terminal-setup --ask-again removes the recorded answers and says when there are none" {
+    var install: Install = undefined;
+    try install.init(.stub);
+    defer install.deinit();
+    try install.tmp.dir.createDirPath(testing.io, "state/terminal-setup");
+    try install.tmp.dir.writeFile(testing.io, .{ .sub_path = "state/terminal-setup/offer.json", .data = "{\"schema\": 1, \"hosts\": {\"apple-terminal\": {\"answer\": \"never\", \"asked\": 1, \"version\": \"0.18.2\"}}}" });
+    try install.tmp.dir.writeFile(testing.io, .{ .sub_path = "state/terminal-setup/installed.json", .data = "{\"schema\": 1}" });
+
+    const first = try install.run(&.{}, &.{ "terminal-setup", "--ask-again" });
+    errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ first.code, first.stdout, first.stderr });
+    try testing.expectEqual(@as(u8, 0), first.code);
+    try testing.expect(std.mem.startsWith(u8, first.stdout, "Forgotten: "));
+    try testing.expectError(error.FileNotFound, install.tmp.dir.access(testing.io, "state/terminal-setup/offer.json", .{}));
+    try install.tmp.dir.access(testing.io, "state/terminal-setup/installed.json", .{});
+
+    const second = try install.run(&.{}, &.{ "terminal-setup", "--ask-again" });
+    try testing.expectEqual(@as(u8, 0), second.code);
+    try testing.expect(std.mem.startsWith(u8, second.stdout, "No answer "));
+
+    const both = try install.run(&.{}, &.{ "terminal-setup", "--ask-again", "--newline-state" });
+    try testing.expectEqual(@as(u8, 2), both.code);
+    try testing.expect(std.mem.startsWith(u8, both.stderr, "error: --ask-again takes no other argument\n"));
 }
 
 extern "kernel32" fn GetConsoleOutputCP() callconv(.winapi) c_uint;
