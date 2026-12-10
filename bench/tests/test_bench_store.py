@@ -1390,6 +1390,44 @@ class ChangeFeedTest(StoreCase):
         library = StoreLibrary(store)
         self.assertEqual(normal({n: library.job_view(n) for n in library.job_names()}), expected)
 
+    def test_ingest_job_collects_replaced_blob_when_stopped_after_batch_commit(self):
+        job = _job(self.root, "replace-stop", "m", planned=1)
+        trial = _trial(job, "task__a", reward=1.0)
+        first_log = trial / "verifier" / "a.log"
+        second_log = trial / "verifier" / "b.log"
+        old_bytes = b"old verifier log content\n"
+        _write(first_log, old_bytes.decode())
+        _write(second_log, "second log v1\n")
+        store = self.sqlite()
+        ingest.ingest_job(store, job)
+        old_sha = ingest.sha256(old_bytes)
+        with store.read() as tx:
+            self.assertEqual(tx.one("SELECT COUNT(*) FROM blobs WHERE sha256 = ?", (old_sha,))[0], 1)
+
+        new_bytes = b"new verifier log content that replaces old\n"
+        _write(first_log, new_bytes.decode())
+        _write(second_log, "second log v2 updated\n")
+        stop = threading.Event()
+        real_collect = ingest.collect_garbage
+
+        def stop_on_gc(tx, digests):
+            real_collect(tx, digests)
+            stop.set()
+
+        with patch.object(ingest, "BATCH_BYTES", 1), patch.object(ingest, "collect_garbage", side_effect=stop_on_gc):
+            partial = ingest.ingest_job(store, job, stop=stop)
+        self.assertEqual(partial.files_written, 1)
+        self.assertTrue(stop.is_set())
+        with store.read() as tx:
+            self.assertEqual(tx.one("SELECT COUNT(*) FROM files WHERE sha256 = ?", (old_sha,))[0], 0)
+            self.assertEqual(tx.one("SELECT COUNT(*) FROM blobs WHERE sha256 = ?", (old_sha,))[0], 0)
+
+        resumed = ingest.ingest_job(store, job)
+        self.assertEqual(resumed.files_written, 1)
+        with store.read() as tx:
+            self.assertEqual(tx.one("SELECT COUNT(*) FROM blobs WHERE sha256 = ?", (old_sha,))[0], 0)
+            self.assertEqual(tx.one("SELECT COUNT(*) FROM blobs WHERE sha256 = ?", (ingest.sha256(new_bytes),))[0], 1)
+
     def test_library_close_bounds_wait_when_sync_blocks_and_closes_ephemeral_after_active(self):
         ephemeral = self.temp / "ephemeral-close"
         ephemeral.mkdir()

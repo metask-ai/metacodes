@@ -495,7 +495,6 @@ def ingest_job(store: Store, job_dir: Path, *, verify: bool = False,
     for relpath in JOB_FILES:
         header_digest.update(f"{relpath}\0{sha256(header_files[relpath][0])}\n".encode())
     header_digest_hex = header_digest.hexdigest()
-    replaced: List[str] = []
     if _stopped(stop):
         return result
     if not existing or existing[1] != header_digest_hex or existing[2] != PROJECTION or existing[0] != source:
@@ -515,6 +514,7 @@ def ingest_job(store: Store, job_dir: Path, *, verify: bool = False,
         if not pending:
             return
         with store.transaction() as tx:
+            batch_replaced: List[str] = []
             for relpath, read in pending:
                 trial, kind = classify_file(relpath, trials)
                 digest = sha256(read.content) if read.content is not None else None
@@ -527,9 +527,11 @@ def ingest_job(store: Store, job_dir: Path, *, verify: bool = False,
                            (name, relpath, trial, kind, read.stat.size, read.stat.mtime_ns, state, digest, tail))
                 old = stored.get(relpath)
                 if old:
-                    replaced.extend(d for d in (old.sha256, old.tail_sha256) if d and d not in (digest, tail))
+                    batch_replaced.extend(d for d in (old.sha256, old.tail_sha256) if d and d not in (digest, tail))
                 stored[relpath] = StoredFile(read.stat.size, read.stat.mtime_ns, state, digest, trial, kind, tail)
                 result.files_written += 1
+            if batch_replaced:
+                collect_garbage(tx, batch_replaced)
         pending, pending_bytes = [], 0
 
     for relpath in sorted(disk):
@@ -577,13 +579,14 @@ def ingest_job(store: Store, job_dir: Path, *, verify: bool = False,
 
     if not _stopped(stop):
         removed = sorted(set(stored) - set(disk))
-        if removed or replaced:
+        if removed:
             with store.transaction() as tx:
+                removed_blobs: List[str] = []
                 for relpath in removed:
                     tx.execute("DELETE FROM files WHERE job = ? AND relpath = ?", (name, relpath))
-                    replaced.extend(d for d in (stored[relpath].sha256, stored[relpath].tail_sha256) if d)
+                    removed_blobs.extend(d for d in (stored[relpath].sha256, stored[relpath].tail_sha256) if d)
                     del stored[relpath]
-                collect_garbage(tx, replaced)
+                collect_garbage(tx, removed_blobs)
             result.files_removed = len(removed)
 
     if not _stopped(stop):
