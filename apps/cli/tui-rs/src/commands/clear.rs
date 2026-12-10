@@ -1,6 +1,7 @@
 use super::Command;
 use crate::app::Effect;
 use crate::app::UiState;
+use crate::transcript::CellKind;
 
 pub const COMMAND: Command = Command {
     name: "clear",
@@ -10,7 +11,24 @@ pub const COMMAND: Command = Command {
     during_reply: super::after_reply,
 };
 
-fn run(state: &mut UiState, _args: &str) -> Vec<Effect> {
+fn run(_state: &mut UiState, _args: &str) -> Vec<Effect> {
+    vec![Effect::NewSession]
+}
+
+pub fn answered(state: &mut UiState, answer: Result<(), String>) -> Vec<Effect> {
+    match answer {
+        Ok(()) => started(state),
+        Err(err) => {
+            state
+                .transcript
+                .push(CellKind::ResultDanger, &format!("/clear failed: {err}"));
+            state.transcript.scroll_to_bottom();
+            vec![Effect::Redraw]
+        }
+    }
+}
+
+fn started(state: &mut UiState) -> Vec<Effect> {
     state.transcript.clear();
     state.tool_cells.clear();
     state.segment_cell = None;
@@ -19,6 +37,6 @@ fn run(state: &mut UiState, _args: &str) -> Vec<Effect> {
     state.push_banner();
     state.echo_user("/clear");
     let mut fx = crate::app::feedback::new_session(state);
-    fx.extend([Effect::NewSession, Effect::ClearAndRedraw]);
+    fx.push(Effect::ClearAndRedraw);
     fx
 }
