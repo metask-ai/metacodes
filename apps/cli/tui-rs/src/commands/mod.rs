@@ -1,7 +1,7 @@
 pub mod add_dir;
 mod agents_cmd;
 pub mod alias;
-mod clear;
+pub mod clear;
 mod compact;
 mod config;
 pub mod cost;

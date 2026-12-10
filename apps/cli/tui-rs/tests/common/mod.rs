@@ -746,6 +746,16 @@ impl Driver {
                     );
                     self.apply(fx);
                 }
+                Effect::StopWakeup => {
+                    let result = metacodes_tui::kernel::stop_wakeup(&mut self.kernel);
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(
+                        &mut self.state,
+                        metacodes_tui::app::Event::WakeupStopped(result),
+                        now,
+                    );
+                    self.apply(fx);
+                }
                 Effect::KillBackground => {
                     let result = self.kernel.kill_background_shells();
                     let now = self.state.clock;

@@ -31,9 +31,7 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
         return vec![Effect::Kernel(Ask::LoopStatus)];
     }
     if rest == "off" || rest == "stop" {
-        state.loop_remaining = None;
-        state.push_result("Loop continuation stopped.");
-        return vec![Effect::Redraw];
+        return crate::app::goal::stop_loop(state);
     }
     if (rest == "on" || rest.starts_with("on "))
         && let Some(n) = continuations(&rest[2..])

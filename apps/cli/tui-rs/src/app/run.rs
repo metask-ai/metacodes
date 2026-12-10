@@ -895,6 +895,9 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
         Effect::Answer(response) => kernel.answer(response),
         Effect::NewSession => return Some(Event::SessionCleared(kernel.new_session())),
         Effect::TakeDue => return Some(Event::CronDue(kernel.take_due())),
+        Effect::StopWakeup => {
+            return Some(Event::WakeupStopped(crate::kernel::stop_wakeup(kernel)));
+        }
         Effect::MarkUnbound(why) => kernel.mark_unbound(&why),
         Effect::OpenUrl(url) => super::terminal::open_url(&url),
         Effect::RunFinished => return super::calls::finish_run(kernel),
