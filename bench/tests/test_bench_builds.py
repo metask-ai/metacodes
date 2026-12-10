@@ -54,7 +54,8 @@ if os.environ.get('FAKE_BUILD_FAIL'):
 for rel in {executables!r}:
     (out / rel).parent.mkdir(parents=True, exist_ok=True)
     (out / rel).write_text(commit)
-(out / 'manifest.json').write_text(json.dumps({{'target': {{'os': 'linux'}}, 'release': {{'version': '0.0.0-dev+' + commit[:12]}},
+(out / 'manifest.json').write_text(json.dumps({{'name': 'agentcore', 'version': '0.0.0-dev+' + commit[:12],
+                                              'target': {{'id': 'x86_64-linux-gnu', 'os': 'linux'}},
                                               'source': {{'commit': commit, 'dirty': False}}}}))
 """
 
@@ -206,8 +207,10 @@ class GitRefBuildTest(unittest.TestCase):
         first = self.git('rev-parse', 'HEAD')
         unit, info = self.build('main')
         self.assertEqual(unit, self.bench / 'bundles' / f'metacodes-git-{first[:12]}-x86_64-linux-gnu')
-        self.assertEqual((unit / 'bin' / 'metacodes').read_text(), first)
-        self.assertEqual((info['ref'], info['commit']), ('main', first))
+        self.assertEqual((unit / 'bin' / 'metacodes-runner').read_text(), first)
+        self.assertEqual((info['ref'], info['commit'], info['version']), ('main', first, '0.0.0-dev+' + first[:12]))
+        self.assertIn('zig build agentcore:bundle', builds.RELEASE_SCRIPT)
+        self.assertNotIn('release:verify', builds.RELEASE_SCRIPT)
         build = self.builds_run()[0]
         self.assertIn('COMMIT=' + first, build)
         self.assertIn(builds.image(), build)
@@ -229,7 +232,7 @@ class GitRefBuildTest(unittest.TestCase):
         self.assertEqual(len(self.builds_run()), 1)
         self.git('commit', '-q', '--allow-empty', '-m', 'two')
         second = self.git('rev-parse', 'HEAD')
-        self.assertEqual((self.build('main')[0] / 'bin' / 'metacodes').read_text(), second)
+        self.assertEqual((self.build('main')[0] / 'bin' / 'metacodes-runner').read_text(), second)
         self.assertEqual(len(self.builds_run()), 2)
 
     def remote_executor(self):
@@ -266,9 +269,9 @@ class GitRefBuildTest(unittest.TestCase):
         commit = self.git('rev-parse', 'HEAD')
         unit, info = builds.build_on(executor, 'main', self.bench, str(self.repo))
         remote_unit = builds.unit_path(self.root / 'remote-state' / 'bench', commit)
-        self.assertTrue((remote_unit / 'bin' / 'metacodes').is_file())
+        self.assertTrue((remote_unit / 'bin' / 'metacodes-runner').is_file())
         self.assertEqual(unit, builds.unit_path(self.bench, commit))
-        self.assertEqual((unit / 'bin' / 'metacodes').read_text(), commit)
+        self.assertEqual((unit / 'bin' / 'metacodes-runner').read_text(), commit)
         self.assertEqual(executors.tree_digest(unit, executors.tree_files(unit)),
                          executors.tree_digest(remote_unit, executors.tree_files(remote_unit)))
         self.assertEqual(info['commit'], commit)
@@ -285,7 +288,7 @@ class GitRefBuildTest(unittest.TestCase):
         write_python_tool(self.root / 'bin' / 'tar', FAKE_MACOS_TAR)
         commit = self.git('rev-parse', 'HEAD')
         unit, info = builds.build_on(executor, 'main', self.bench, str(self.repo))
-        self.assertEqual((unit / 'bin' / 'metacodes').read_text(), commit)
+        self.assertEqual((unit / 'bin' / 'metacodes-runner').read_text(), commit)
         self.assertEqual(info['commit'], commit)
         self.assertEqual([p for p in unit.rglob('*') if p.name.startswith('._')], [])
 
@@ -499,9 +502,9 @@ class GitRefBuildTest(unittest.TestCase):
                         'source_repo': str(self.repo), 'trust_policy': 1}):
             with self.subTest(legacy=sorted(legacy)):
                 record.write_text(json.dumps(legacy))
-                (unit / 'bin' / 'metacodes').write_text('planted')
+                (unit / 'bin' / 'metacodes-runner').write_text('planted')
                 self.build(commit)
-                self.assertEqual((unit / 'bin' / 'metacodes').read_text(), commit)
+                self.assertEqual((unit / 'bin' / 'metacodes-runner').read_text(), commit)
         self.assertEqual(len(self.builds_run()), 3)
 
     def test_failed_origin_switch_never_verifies_against_the_old_one(self):

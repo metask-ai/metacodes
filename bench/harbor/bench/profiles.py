@@ -34,7 +34,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from bench.harbor import live_concurrency, suites
-from bench.harbor.command import ADVANCED_FEATURES, check_bundle, checked_harness, default_settings, harness_view
+from bench.harbor.command import (ADVANCED_FEATURES, DEFAULT_EXECUTABLE, bundle_version, check_bundle, checked_harness,
+                                    default_settings, harness_view)
 from bench.harbor.store.ingest import PROFILES_DIR
 from bench.harbor.bench import builds, data, executors, setup
 from bench.harbor.bench.runner import (ACTIVE, DEFAULT_CONCURRENCY, DEFAULT_FEATURES, ExecutorUnreachable, atomic_json,
@@ -48,18 +49,25 @@ NAME_LIMIT = 80
 PROFILE_ACTIVE = ("queued", "running", "cancelling")
 LEGACY_BATCHES_DIR = ".bench-batches"
 ITEM_DONE = ("finished", "failed", "cancelled", "interrupted", "skipped")
-FINAL_RELEASE = re.compile(r"^v?\d+\.\d+\.\d+$")
-DEV_NAME = re.compile(r"^metacodes-dev-([0-9a-f]{7,40}|worktree)-")
+SEMVER_RELEASE = re.compile(r"^v?\d+\.\d+\.\d+$")
+FINAL_RELEASE = re.compile(r"^(?:agentcore-)?v?\d+\.\d+\.\d+$")
+DEV_NAME = re.compile(r"^(?:metask-agentcore|metacodes)-dev-([0-9a-f]{7,40}|worktree)-")
 CONCURRENCY_FILE = ".bench-concurrency"
 
 
 # ------------------------------------------------------------------ versions
 
 
+def _agentcore_release_tag(manifest: Dict[str, Any], version: Optional[str]) -> Optional[str]:
+    if manifest.get("name") == "agentcore" and version and SEMVER_RELEASE.match(version):
+        return f"agentcore-v{version.removeprefix('v')}"
+    return version
+
+
 def bundle_label(path: Path, manifest: Dict[str, Any], source: Optional[Dict[str, Any]] = None) -> str:
     """How the page names a metacodes bundle: a release version, or the
     checkout commit a development overlay was built from."""
-    release = (manifest.get("release") or {}).get("version") if isinstance(manifest.get("release"), dict) else None
+    release = bundle_version(manifest)
     info = builds.build_info(Path(path)) if builds.is_git_unit(path) else None
     if info and info.get("commit"):
         at = (info.get("committed_at") or "")[:16].replace("T", " ")
@@ -72,7 +80,7 @@ def bundle_label(path: Path, manifest: Dict[str, Any], source: Optional[Dict[str
         return f"dev {match.group(1)}" + (f"（基于 {release}）" if release else "")
     if isinstance(source, dict) and source.get("kind") == "release" and source.get("version"):
         return str(source["version"])
-    return str(release or Path(path).name)
+    return str(_agentcore_release_tag(manifest, release) or Path(path).name)
 
 
 def bundle_commit(path: Path, manifest: Dict[str, Any], source: Optional[Dict[str, Any]] = None) -> Optional[str]:
@@ -93,8 +101,7 @@ def bundle_release(path: Path, manifest: Dict[str, Any], source: Optional[Dict[s
     if isinstance(source, dict) and source.get("kind") == "release" and source.get("version"):
         version = str(source["version"])
     else:
-        release = manifest.get("release") if isinstance(manifest.get("release"), dict) else {}
-        version = str(release.get("version") or "")
+        version = _agentcore_release_tag(manifest, bundle_version(manifest)) or ""
     return version if FINAL_RELEASE.match(version) else None
 
 
@@ -148,7 +155,8 @@ def bundle_choices(cfg: Dict[str, Any], config_path: Path) -> List[Dict[str, Any
                             "commit": None, "source": None, "kind": "release", "version": version,
                             "downloaded": False})
     return sorted(choices, key=lambda c: (not c["current"], c["kind"] != "release",
-                                          [-n for n in setup.version_key(c["version"] or "")]))
+                                          [-n for n in setup.version_key(c["version"] or "")],
+                                          not setup.AGENTCORE_RELEASE.fullmatch(c["version"] or "")))
 
 
 def current_metacodes(cfg: Dict[str, Any], used: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -199,10 +207,9 @@ def freeze(choice: Dict[str, Any], config_path: Path) -> Dict[str, Any]:
             if staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
     manifest = check_bundle(target)
-    binary = target / "bin" / "metacodes"
+    binary = target / "bin" / DEFAULT_EXECUTABLE
     info = {"label": choice["label"], "commit": choice.get("commit"), "digest": digest, "bundle": str(target),
-            "source_bundle": str(source_path), "release": (manifest.get("release") or {}).get("version")
-            if isinstance(manifest.get("release"), dict) else None,
+            "source_bundle": str(source_path), "release": bundle_version(manifest),
             "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest() if binary.is_file() else None,
             "frozen": True}
     if not marker.is_file():

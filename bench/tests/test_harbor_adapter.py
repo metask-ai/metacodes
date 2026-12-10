@@ -66,16 +66,27 @@ class BundleTest(unittest.TestCase):
         with self.assertRaisesRegex(cmd.BundleError, "manifest.json"):
             cmd.check_bundle(self.tmp / "bare")
 
-    def test_the_runner_must_be_in_the_bundle_that_runs_it(self):
+    def test_the_default_executable_is_the_runner_and_cli_is_optional(self):
         bundle = _write_bundle(self.tmp / "runner")
-        with self.assertRaisesRegex(cmd.BundleError, "bin/metacodes-runner"):
-            cmd.check_bundle(bundle, "metacodes-runner")
-        (bundle / "bin" / "metacodes-runner").write_bytes(b"\x7fELF")
-        self.assertEqual(cmd.check_bundle(bundle, "metacodes-runner")["target"]["os"], "linux")
+        self.assertEqual(cmd.DEFAULT_EXECUTABLE, "metacodes-runner")
+        self.assertEqual(cmd.REMOTE_BINARY, "/opt/metacodes/bin/metacodes-runner")
+        self.assertFalse((bundle / "bin" / "metacodes").exists())
+        self.assertEqual(cmd.check_bundle(bundle)["target"]["os"], "linux")
+        with self.assertRaisesRegex(cmd.BundleError, "bin/metacodes"):
+            cmd.check_bundle(bundle, "metacodes")
+        (bundle / "bin" / "metacodes").write_bytes(b"\x7fELF")
+        self.assertEqual(cmd.check_bundle(bundle, "metacodes")["target"]["os"], "linux")
         self.assertEqual(cmd.remote_binary("metacodes-runner"), "/opt/metacodes/bin/metacodes-runner")
+        self.assertEqual(cmd.remote_binary("metacodes"), "/opt/metacodes/bin/metacodes")
+
+    def test_bundle_version_reads_agentcore_and_cli_manifests(self):
+        self.assertEqual(cmd.bundle_version({"name": "agentcore", "version": "0.19.0"}), "0.19.0")
+        self.assertEqual(cmd.bundle_version({"release": {"version": "0.18.1"}}), "0.18.1")
+        self.assertIsNone(cmd.bundle_version({"target": {"os": "linux"}}))
 
     def test_only_the_cli_and_the_runner_are_executables(self):
         self.assertEqual(cmd.checked_executable("metacodes-runner"), "metacodes-runner")
+        self.assertEqual(cmd.checked_executable("metacodes"), "metacodes")
         with self.assertRaisesRegex(ValueError, "metacodes-runner"):
             cmd.checked_executable("metacodes-debug")
 

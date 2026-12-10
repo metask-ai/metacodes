@@ -21,11 +21,9 @@ from bench.harbor.profiling import channel_base
 # Where the bundle lands in the task container.  Outside the task's own tree
 # (`/app`, `/workspace`, ...) so a verifier diff never sees it.
 REMOTE_BUNDLE = "/opt/metacodes"
-REMOTE_BINARY = REMOTE_BUNDLE + "/bin/metacodes"
-# What a trial runs: the CLI, or the kernel's headless runner
-# (doc/HEADLESS_RUNNER.md), which takes the same print-mode options.
-EXECUTABLES = ("metacodes", "metacodes-runner")
-DEFAULT_EXECUTABLE = "metacodes"
+EXECUTABLES = ("metacodes-runner", "metacodes")
+DEFAULT_EXECUTABLE = "metacodes-runner"
+REMOTE_BINARY = REMOTE_BUNDLE + "/bin/" + DEFAULT_EXECUTABLE
 REMOTE_KG_BIN = REMOTE_BUNDLE + "/vendor/tinykg/tinykg"
 # Harbor mounts the agent log directory here and copies it back to the host.
 REMOTE_LOGS = "/logs/agent"
@@ -37,17 +35,20 @@ TRANSCRIPT_MIRROR_SECONDS = 5
 STDERR_FILENAME = "metacodes-stderr.log"
 SESSION_ID_FILENAME = "metacodes-session-id"
 
-# The executables a release-layout bundle must carry (release/LAYOUT.md).
-# Harbor's directory upload does not promise to keep mode bits, so install
-# restores the execute bit on exactly these.
-BUNDLE_EXECUTABLES = (
-    "bin/metacodes",
+BUNDLE_RUNTIME_EXECUTABLES = (
     "bin/rg",
     "vendor/tinykg/tinykg",
     "vendor/tinykg/tinykgd",
     "libexec/metacodes/metacodes-formal-kernel",
     "libexec/metacodes/metacodes-project-kernel",
 )
+OPTIONAL_BUNDLE_EXECUTABLES = (
+    "bin/metacodes-fs-helper",
+    "bin/busybox",
+)
+BUNDLE_EXECUTABLES = (
+    "bin/" + DEFAULT_EXECUTABLE,
+) + BUNDLE_RUNTIME_EXECUTABLES
 
 # Interactive tools a headless benchmark trial has nobody to answer, and the
 # multi-agent tools the WorkBuddy runs also keep off.  `disallowed_tools`
@@ -260,6 +261,18 @@ def checked_executable(name: str) -> str:
     return name
 
 
+def bundle_executables(executable: str = DEFAULT_EXECUTABLE) -> Tuple[str, ...]:
+    return (f"bin/{checked_executable(executable)}",) + BUNDLE_RUNTIME_EXECUTABLES
+
+
+def bundle_version(manifest: Mapping[str, Any]) -> Optional[str]:
+    release = manifest.get("release")
+    if isinstance(release, dict) and release.get("version"):
+        return str(release["version"])
+    version = manifest.get("version")
+    return str(version) if version else None
+
+
 def check_bundle(path: Path, executable: str = DEFAULT_EXECUTABLE) -> Dict[str, Any]:
     """Validate a release-layout prefix on the host and return its manifest.
 
@@ -288,8 +301,8 @@ def check_bundle(path: Path, executable: str = DEFAULT_EXECUTABLE) -> Dict[str, 
             f"{target.get('id') if isinstance(target, dict) else target!r}, "
             "but Harbor task containers are Linux"
         )
-    required = BUNDLE_EXECUTABLES + (f"bin/{executable}",)
-    missing = [rel for rel in dict.fromkeys(required) if not (root / rel).is_file()]
+    required = bundle_executables(executable)
+    missing = [rel for rel in required if not (root / rel).is_file()]
     if missing:
         raise BundleError(
             "metacodes bundle is missing " + ", ".join(missing)

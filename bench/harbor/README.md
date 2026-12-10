@@ -23,15 +23,15 @@ Contract tests: `bench/tests/test_harbor_adapter.py` (part of
 
 ## What a trial does
 
-1. **Install.** The adapter uploads a Linux release-layout bundle
-   ([release/LAYOUT.md](../../release/LAYOUT.md): `bin/metacodes`, ripgrep,
-   TinyKG, both Lean kernels) to `/opt/metacodes` in the task container,
-   checks the executable's SHA-256 against the host copy, and runs
-   `metacodes --version --json`. A task image whose C library the bundle cannot
-   load fails here, not as a zero-reward trial. An image without a CA bundle
-   (some Terminal-Bench images ship no `ca-certificates`) gets the package
-   from its own package manager; without it every provider request fails
-   with `TlsInitializationFailed`.
+1. **Install.** The adapter uploads a Linux AgentCore or release-layout bundle
+   ([release/LAYOUT.md](../../release/LAYOUT.md): `bin/metacodes-runner`,
+   ripgrep, TinyKG, both Lean kernels) to `/opt/metacodes` in the task
+   container, checks the executable's SHA-256 against the host copy, and runs
+   `metacodes-runner --version --json`. A task image whose C library the bundle
+   cannot load fails here, not as a zero-reward trial. An image without a CA
+   bundle (some Terminal-Bench images ship no `ca-certificates`) gets the
+   package from its own package manager; without it every provider request
+   fails with `TlsInitializationFailed`.
 2. **Run.** metacodes runs headless with its own `--state-dir` under `/tmp`
    (config and sessions, so trials share nothing),
    `--permission bypassPermissions`, and the instruction on stdin from an
@@ -52,13 +52,14 @@ Contract tests: `bench/tests/test_harbor_adapter.py` (part of
 
 ## The bundle
 
-Use a published Linux release: it is what the version string names, and its
-glibc floor is low (0.12.0: `metacodes` needs glibc 2.28, the kernels 2.14).
+Use a published Linux AgentCore bundle (`metask-agentcore-<version>-x86_64-linux-gnu`)
+or a published Linux CLI release that ships `bin/metacodes-runner`: its glibc
+floor is low (`metacodes-runner` needs glibc 2.31 or earlier, the kernels 2.14).
 Images built on musl (Alpine) cannot run it.
 
 ```sh
-gh release download 0.12.0 -R metask-ai/metacodes -p 'metacodes-0.12.0-x86_64-linux-gnu.tar.gz'
-tar xzf metacodes-0.12.0-x86_64-linux-gnu.tar.gz
+gh release download agentcore-v0.19.0 -R metask-ai/metacodes -p 'metask-agentcore-0.19.0-x86_64-linux-gnu.tar.gz'
+tar xzf metask-agentcore-0.19.0-x86_64-linux-gnu.tar.gz
 ```
 
 ## Running a benchmark
@@ -71,7 +72,7 @@ PYTHONPATH=. harbor run \
   -d terminal-bench/terminal-bench-2-1 \
   -a bench.harbor.metacodes_agent:MetacodesAgent \
   -m deepseek/deepseek-v4-flash \
-  --ak bundle=/path/to/metacodes-0.12.0-x86_64-linux-gnu \
+  --ak bundle=/path/to/metask-agentcore-0.19.0-x86_64-linux-gnu \
   --ae 'DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}' \
   -k 5 -n 4
 ```
@@ -92,7 +93,8 @@ Agent options (`--ak name=value`):
 
 | Option | Default | Effect |
 |---|---|---|
-| `bundle` | `$METACODES_HARBOR_BUNDLE` | the Linux release prefix to install (required) |
+| `bundle` | `$METACODES_HARBOR_BUNDLE` | the Linux AgentCore or release prefix to install (required) |
+| `executable` | `$METACODES_HARBOR_EXECUTABLE` or `metacodes-runner` | bundle executable to run (`metacodes-runner` or `metacodes`) |
 | `config` | none | a metacodes `config.json` (path or inline JSON), installed in the trial's state dir; this is how a `custom_providers` endpoint reaches the trial |
 | `reasoning_effort` | the model's default | `--reasoning-effort`: `none` … `max` |
 | `max_tokens` | the model's default | `--max-tokens` |
@@ -156,7 +158,7 @@ metask` is selected; see [account configuration](../BENCH_WORKBENCH.md#configure
 ## Smoke
 
 ```sh
-python3 -m bench.harbor.smoke --bundle /path/to/metacodes-<version>-x86_64-linux-gnu
+python3 -m bench.harbor.smoke --bundle /path/to/metask-agentcore-<version>-x86_64-linux-gnu
 # Verify the HTTPS timing relay, still using the local scripted provider:
 python3 -m bench.harbor.smoke --bundle /path/to/bundle --profile
 python3 -m bench.harbor.smoke --bundle /path/to/bundle --metask-route

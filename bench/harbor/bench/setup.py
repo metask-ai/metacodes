@@ -53,7 +53,9 @@ RELEASES_API = "https://api.github.com/repos/metask-ai/metacodes/releases?per_pa
 RELEASES_TTL = 600
 LINUX_TARGET = "x86_64-linux-gnu"          # release asset target (release.yml)
 CROSS_TARGET = "x86_64-linux-gnu.2.31"     # its cli_target: glibc baseline
-RELEASE = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+SEMVER = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+RELEASE = re.compile(rf"^{SEMVER}$")
+AGENTCORE_RELEASE = re.compile(rf"^agentcore-v({SEMVER})$")
 ROSETTA = "${METACODES_BENCH_ROSETTA_DIR:-/Library/Apple/usr/libexec/oah/RosettaLinux}"
 COLIMA_DEFAULTS = {"emulation": "rosetta", "cpu": 4, "memory": 8, "disk": 100}
 # Docker on Colima: containers reach the Mac's loopback through the VM's
@@ -671,7 +673,14 @@ def download_release(s: Setup, version, bundles):
     return fetch_release(base, version, bundles, s.log)
 
 
+def is_release_tag(version):
+    return bool(isinstance(version, str) and (RELEASE.fullmatch(version) or AGENTCORE_RELEASE.fullmatch(version)))
+
+
 def release_name(version):
+    match = AGENTCORE_RELEASE.fullmatch(version or "")
+    if match:
+        return f"metask-agentcore-{match.group(1)}-{LINUX_TARGET}"
     return f"metacodes-{version}-{LINUX_TARGET}"
 
 
@@ -725,13 +734,13 @@ def ensure_release(version, bundles):
 
 
 def version_key(version):
-    version = (version or "").removeprefix("v")
+    version = (version or "").removeprefix("agentcore-").removeprefix("v")
     return tuple(int(part) for part in version.split(".")) if RELEASE.fullmatch(version) else ()
 
 
 def linux_release(release):
     tag = release["tag_name"]
-    if release.get("draft") or release.get("prerelease") or not isinstance(tag, str) or not RELEASE.fullmatch(tag):
+    if release.get("draft") or release.get("prerelease") or not is_release_tag(tag):
         return False
     return release_name(tag) + ".tar.gz" in {asset.get("name") for asset in release.get("assets") or []}
 
@@ -745,14 +754,14 @@ def published_releases() -> List[str]:
             return list(_published["versions"])
         try:
             versions = sorted({r["tag_name"] for r in json.loads(fetch(url, timeout=10)) if linux_release(r)},
-                              key=version_key, reverse=True)
+                              key=lambda v: (version_key(v), bool(AGENTCORE_RELEASE.fullmatch(v))), reverse=True)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             versions = _published["versions"] if _published["url"] == url else []
         _published.update(url=url, at=time.monotonic(), versions=versions)
         return list(versions)
 
 
-CHECKOUT_MARKER = "apps/cli/src/main.zig"
+CHECKOUT_MARKER = "packages/runner/src/runner_main.zig"
 
 
 def find_checkout(s: Setup):
@@ -806,15 +815,15 @@ def latest_release(s: Setup):
         tag = json.loads(fetch(RELEASE_API, timeout=30))["tag_name"]
     except (OSError, ValueError, KeyError) as exc:
         raise Failed("无法读取最新发行版本：" + str(exc)) from None
-    if not RELEASE.fullmatch(str(tag)):
+    if not is_release_tag(str(tag)):
         raise Failed("最新发行标签无效：" + str(tag))
     return tag
 
 
 def build_overlay(s: Setup, checkout, bundles):
     """A development binary has no published asset. Cross-compile this
-    checkout's executable for Linux on top of the newest verified release
-    unit, whose Lean kernels (built natively in CI) the executable pins."""
+    checkout's headless runner for Linux on top of the newest verified release
+    unit, whose Lean kernels (built natively in CI) the runner pins."""
     base_version = latest_release(s)
     base, _ = download_release(s, base_version, bundles)
     # The checkout is on the workbench's machine, whatever the executor.
@@ -832,8 +841,9 @@ def build_overlay(s: Setup, checkout, bundles):
     if not s.dry_run:
         shutil.rmtree(staging, ignore_errors=True)
         shutil.copytree(base, staging)
+        (staging / "bin" / "metacodes").unlink(missing_ok=True)
         pins = kernel_pins(staging)
-    argv = [zig, "build", "install", "-Drelease-layout=true", "-Doptimize=ReleaseSafe", "-Dtarget=" + CROSS_TARGET,
+    argv = [zig, "build", "runner", "-Drelease-layout=true", "-Doptimize=ReleaseSafe", "-Dtarget=" + CROSS_TARGET,
             "-Dlean-kernels=off"] + pins + ["--prefix", str(staging)]
     if s.dry_run:
         s.run(["sh", "-c", "cd " + shlex.quote(str(checkout)) + " && " + display(argv)], mutate=True)
@@ -862,15 +872,15 @@ def step_bundle(s: Setup):
             s.log("当前 bundle 不可用：" + str(exc))
     bundles = s.config_path.parent / "bundles"
     version = (s.options.get("bundle_version") or (s.cfg.get("metacodes") or {}).get("version") or "").split("+")[0]
-    if RELEASE.fullmatch(version):
+    if is_release_tag(version):
         path, digest = download_release(s, version, bundles)
         source = {"kind": "release", "version": version, "target": LINUX_TARGET, "sha256": digest,
-                  "url": f"{release_base(s)}/download/{version}/metacodes-{version}-{LINUX_TARGET}.tar.gz"}
+                  "url": f"{release_base(s)}/download/{version}/{release_name(version)}.tar.gz"}
     else:
         checkout = find_checkout(s)
         if checkout is None:
             raise Manual(f"当前 metacodes 版本 {version or '未知'} 没有对应的发行包，也找不到源码目录",
-                         "metacodes-bench setup --bundle-version <X.Y.Z>   # 或 --source <checkout>，或 metacodes-bench --bundle <dir>")
+                         "metacodes-bench setup --bundle-version <agentcore-vX.Y.Z|X.Y.Z>   # 或 --source <checkout>，或 metacodes-bench --bundle <dir>")
         path, source = build_overlay(s, checkout, bundles)
 
     def change(cfg):

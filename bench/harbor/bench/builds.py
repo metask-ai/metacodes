@@ -35,7 +35,7 @@ except ImportError:
     fcntl = None
 
 from bench.harbor.bench import executors
-from bench.harbor.command import BundleError, check_bundle
+from bench.harbor.command import BundleError, bundle_version, check_bundle
 
 DEFAULT_REPO = "https://github.com/metask-ai/metacodes.git"
 TARGET = "x86_64-linux-gnu"
@@ -117,9 +117,12 @@ git checkout -q --detach "$COMMIT"
 
 RELEASE_SCRIPT = r"""
 export PATH="/opt/zig:/opt/lean/bin:$PATH"
-zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix /out
-pins=$(python3 scripts/kernel_pins.py /out)
-zig build release:verify -Drelease-layout=true -Doptimize=ReleaseSafe --prefix /out $pins -Dtarget=x86_64-linux-gnu.2.31
+zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$work/kernels"
+pins=$(python3 scripts/kernel_pins.py "$work/kernels")
+zig build agentcore:bundle -Drelease-layout=true -Dtarget=x86_64-linux-gnu.2.31 -Doptimize=ReleaseSafe -Dlean-kernels=on $pins --prefix "$work/sdk"
+bundle=$(find "$work/sdk/agentcore" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+test -n "$bundle"
+cp -a "$bundle/." /out/
 """
 
 
@@ -465,9 +468,8 @@ def _build(ref, bench_dir, cache_dir, repo, cancelled):
             manifest = check_bundle(out)
         except ValueError as exc:
             raise BuildError(f"git 版本 {ref} 的产物不能用于 Bench：{exc}") from None
-        release = manifest.get("release") if isinstance(manifest.get("release"), dict) else {}
         _, committed_at = _git("show", "-s", "--format=%cI", commit, cwd=mirror)
-        info = {"ref": ref, "commit": commit, "version": release.get("version"), "committed_at": committed_at or None,
+        info = {"ref": ref, "commit": commit, "version": bundle_version(manifest), "committed_at": committed_at or None,
                 "built_at": dt.datetime.now(dt.timezone.utc).isoformat(),
                 "source_id": source_id(repo), "trust_policy": TRUST_POLICY}
         unit.parent.mkdir(parents=True, exist_ok=True)
