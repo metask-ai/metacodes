@@ -643,8 +643,22 @@ every exchange ends at a deadline: `HttpExchange` and `MetaskHttpExchange` race
 their POST against `EXCHANGE_TIMEOUT_MS` (30 s, the limit MCP's OAuth requests
 use) in `packages/ai/src/api/deadline_race.zig`, so a token endpoint that accepts the
 connection and never answers, or never finishes the TLS handshake, fails the
-refresh (`RefreshFailed`) when that time is up. Connect, head and body share
-the one deadline. The renewal then sends the current token, a waiting pick or
+refresh (`RefreshFailed`) when that time is up. Name resolution, connect, head
+and body share the one deadline. Name resolution needs help to be part of it:
+on macOS and Windows Zig 0.16 asks the system resolver (`getaddrinfo`,
+`DnsQueryEx`) and cannot interrupt it, and a race waits for the task it
+cancels, so a resolver that never answered used to hold the call past its
+deadline (#1285). Every deadline-raced exchange (this one, the model and key
+listings, the provider client's `/v1/models` pages and the feedback
+submission) therefore builds its `std.http.Client` on
+`platform.name_lookup.cancelable(io)`, which runs the lookup on threads of
+its own and lets the caller leave: the wait for the answer is a cancelation
+point, the query owns a copy of the name and the place for the addresses, and
+a late answer is dropped with it. At most `max_in_flight` (8) lookups run at
+once; a further one waits for a slot, and that wait ends at the caller's
+deadline too. An address literal is never looked up, and on Linux, where std
+resolves over its own sockets and already stops when canceled, the lookup
+runs as before. The renewal then sends the current token, a waiting pick or
 sign-in change goes ahead, and callers waiting on the same session's single
 flight get the same failure. The race covers only the HTTP exchange: the new
 tokens are persisted after it returns, never by the task the deadline
