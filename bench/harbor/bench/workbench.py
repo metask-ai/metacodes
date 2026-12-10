@@ -1661,7 +1661,10 @@ class Workbench:
                 raise ValueError("当前模型已结束的评测中没有可重跑的无效题")
             for item in record["items"]:
                 if item["index"] in selected:
-                    self.profiles.prepare_requeue(record, item, selected[item["index"]], resume=True)
+                    chosen = set(selected[item["index"]])
+                    ordered = [task for task in item.get("tasks") or [] if task in chosen]
+                    ordered += [task for task in selected[item["index"]] if task not in ordered]
+                    self.profiles.prepare_requeue(record, item, ordered, resume=True)
             self.profiles.save(record)
         self.profiles.wake()
         return public_profile(record)

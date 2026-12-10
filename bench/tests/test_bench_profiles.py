@@ -1839,6 +1839,12 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual([i['status'] for i in stopped['items']], ['finished', 'skipped', 'pending', 'skipped'])
         replay = self.client.request('api/profile/submission', {**command, 'action': 'run'})
         self.assertEqual([i['status'] for i in replay['items']], ['pending', 'pending', 'pending', 'skipped'])
+        self.assertNotIn('previous_runs', replay['items'][1])
+        retry_only = manager.get(record['id'])
+        retry_only['items'] = [{**retry_only['items'][-1], 'submission': 'retry-only', 'status': 'skipped'}]
+        manager.save(retry_only)
+        with self.assertRaisesRegex(ValueError, '没有可重跑'):
+            self.client.request('api/profile/submission', {'id': record['id'], 'submission': 'retry-only', 'action': 'run'})
 
     def test_models_that_ran_different_tasks_are_also_compared_on_the_common_ones(self):
         def entry(status):

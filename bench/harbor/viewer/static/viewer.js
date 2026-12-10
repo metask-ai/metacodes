@@ -1031,11 +1031,14 @@ const hasInvalid = (t) => t.attempts.some((a) => a.status === 'invalid');
 function runModel(b) {
   return b.tasks && state.profileModel && state.profileModel !== 'all' ? state.profileModel : b.items[b.items.length - 1]?.model;
 }
+function itemRuns(item) {
+  return [item.run, ...(item.resumed_runs || []), ...(item.previous_runs || [])].filter(Boolean);
+}
 function canRerunInvalid(b) {
   if (!b.can_run || !b.tasks || b.status === 'cancelling') return false;
   const model = runModel(b);
   const finished = new Set(b.items.filter((item) => item.model === model && !['running', 'pending'].includes(item.status))
-    .flatMap((item) => [item.run, ...(item.resumed_runs || []), ...(item.previous_runs || [])]));
+    .flatMap(itemRuns));
   return b.tasks.some((t) => t.model === model && t.job && finished.has(t.job) && hasInvalid(t));
 }
 async function rerunInvalid(b, button) {
@@ -1164,8 +1167,7 @@ function* profileResults(profile, groups = groupedItems(profile)) {
       for (const job of jobs) {
         yield { item, group, job, pinned, authoritative: job.name === pinned };
       }
-      if (pinned && !jobs.some((j) => j.name === pinned)
-          && (item.run === pinned || item.resumed_runs?.includes(pinned) || item.previous_runs?.includes(pinned))) {
+      if (pinned && !jobs.some((j) => j.name === pinned) && itemRuns(item).includes(pinned)) {
         yield { item, group, job: null, pinned, authoritative: true };
       }
     }
@@ -1468,7 +1470,7 @@ async function renderOverview() {
   const table = (heads, rows) => h('div', { class: 'table-scroll' }, h('table', {},
     h('thead', {}, h('tr', {}, heads.map((head) => h('th', { text: head })))), h('tbody', {}, rows)));
 
-  const owned = new Set(profiles.flatMap((p) => p.items.map((i) => i.run)));
+  const owned = new Set(profiles.flatMap((p) => p.items.flatMap(itemRuns)));
   const localRuns = new Set(runs.map((r) => r.name));
   const loose = jobs.filter((j) => !owned.has(j.name));
   const receipts = runs.filter((r) => !owned.has(r.name) && !jobs.some((j) => j.name === r.name));
@@ -2660,7 +2662,7 @@ async function renderProfileTask(profileId, jobName, taskName, trialName) {
 
 // A task's attempts in a run a later one replaced, read from that job.
 async function historyGroup(b, jobName, taskName) {
-  const item = b.items.find((i) => i.run === jobName);
+  const item = b.items.find((i) => itemRuns(i).includes(jobName));
   if (!item) return null;
   const job = await api(withPrice('/api/job?name=' + encodeURIComponent(jobName)));
   const attempts = (job.rows || []).filter((r) => r.task === taskName).sort((x, y) => (x.attempt_number || 0) - (y.attempt_number || 0));

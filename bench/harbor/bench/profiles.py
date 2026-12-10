@@ -696,6 +696,8 @@ class ProfileManager:
                 if any(item["status"] not in ITEM_DONE for item in items):
                     raise ValueError("作业还在等待或运行")
                 originals = [item for item in items if not item.get("retry")]
+                if not originals:
+                    raise ValueError("作业没有可重跑的评测集")
                 for item in originals:
                     self.prepare_requeue(record, item, item["tasks"])
                 self.save(record)
@@ -755,9 +757,17 @@ class ProfileManager:
         if isinstance(item.get("run"), str) and item["run"]:
             item.setdefault("run_statuses", {})[item["run"]] = item["status"]
         if resume:
-            item["resumed_runs"] = current_runs(item)
+            resumed = current_runs(item)
+            if resumed:
+                item["resumed_runs"] = resumed
+            else:
+                item.pop("resumed_runs", None)
         else:
-            item["previous_runs"] = item_runs(item)
+            previous = item_runs(item)
+            if previous:
+                item["previous_runs"] = previous
+            else:
+                item.pop("previous_runs", None)
             item.pop("resumed_runs", None)
         for key in ("waiting", "auto_rerun", "auto_rerun_error", "cancel_requested", "concurrency", "pinned_concurrency"):
             item.pop(key, None)
