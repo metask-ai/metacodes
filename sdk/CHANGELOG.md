@@ -71,6 +71,11 @@ empty `### Migration`.
 
 ### Changed
 
+- The bundle's `bin/rg[.exe]` is ripgrep 16.0.0 (was 15.2.0), and
+  `runtime_assets` names version `16.0.0`, revision `669cb4c755`. An
+  `aarch64-windows` bundle gets ripgrep's native ARM64 `rg.exe`, which links
+  its C runtime statically, instead of the x86_64 one through Windows' x64
+  emulation.
 - A recording restore (`initialize` with `restore_config` and
   `restore_transcript = 1`) no longer replaces `transcript.jsonl` with an
   older checkpoint's conversation. When the saved transcript is neither the
@@ -117,6 +122,33 @@ empty `### Migration`.
   non-recoverable results changes from `other` to `capability_unsupported`
   (`instance_unavailable`, `auth_error`) or `io_error` (`indeterminate`,
   `child_exit`). This fix leaves the ABI layout unchanged (#1319).
+- A Session whose model has a small input window can run. The local window
+  check reserved at least 20,000 tokens for output, so a window of at most
+  20,000 tokens (declared in `ModelProfileV1.max_input_tokens`, read from
+  `models.toml` or listed by the provider) left no room for input: every Run
+  ended with `STOP_API_ERROR` and a `context_window` model error before any
+  request was sent. The reserve beyond the requested output is now at most
+  half the window. Automatic compaction, whose threshold had a 32,000-token
+  floor, now runs at the latest when a request reaches the local blocking
+  limit instead of the Run stopping there; this also holds when a limit the
+  server stated leaves less than about 35,000 tokens of input. This fix
+  leaves the ABI layout unchanged (#1295).
+- A provider rejection teaches the kernel a context limit only from a number
+  the message states as the limit. A number that merely followed the words
+  `context length`, such as the ID in `context length exceeded. Request ID:
+  987654`, was read as the model's limit and stored under the state root for
+  that endpoint and model. When it was below the real limit, every later
+  Session there compacted or stopped early, and for a model with a declared
+  `ModelProfileV1` the tool-result budget and `describe`'s `max_input_tokens`
+  shrank with it, until another rejection replaced it. A wrong limit stored
+  by an earlier version stays until then; deleting
+  `<state root>/context_caps.json` clears it. `Input exceeds the context
+  limit (N tokens)` is now read: it does not say whether N bounds the input
+  or the input plus the output, so N less the request's output limit is
+  learned. A model name of 129 to 256 bytes, which `ModelCapabilityV1`
+  accepts, keeps its learned limit; before, every rejection on such a model
+  was answered from scratch. This fix leaves the ABI layout unchanged
+  (#1296).
 
 ### Migration
 

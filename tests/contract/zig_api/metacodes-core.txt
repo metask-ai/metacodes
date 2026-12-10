@@ -6407,6 +6407,7 @@ metacodes-core.context_caps.Snapshot: struct
 metacodes-core.context_caps.Snapshot.input_cap: u64
 metacodes-core.context_caps.Snapshot.source: Source
 metacodes-core.context_caps.Snapshot.learned_at_ms: i64
+metacodes-core.context_caps.MAX_MODEL_BYTES: const = 256
 metacodes-core.context_caps.learnedInputCap: fn learnedInputCap(endpoint: []const u8, model: []const u8) ?u64
 metacodes-core.context_caps.reportedProfileInputCap: fn reportedProfileInputCap(provider: Provider, model_override: ?[]const u8) ?u64
 metacodes-core.context_caps.boundedInputTokens: fn boundedInputTokens(window: u32, provider: Provider, model_override: ?[]const u8) u32
@@ -8293,6 +8294,7 @@ metacodes-core.api_error_class.isContextWindowExceeded: fn isContextWindowExceed
 metacodes-core.api_error_class.ContextWindowNumbers: struct
 metacodes-core.api_error_class.ContextWindowNumbers.input_limit: ?u64 = null
 metacodes-core.api_error_class.ContextWindowNumbers.total_limit: ?u64 = null
+metacodes-core.api_error_class.ContextWindowNumbers.unspecified_limit: ?u64 = null
 metacodes-core.api_error_class.ContextWindowNumbers.input_actual: ?u64 = null
 metacodes-core.api_error_class.ContextWindowNumbers.total_actual: ?u64 = null
 metacodes-core.api_error_class.ContextWindowNumbers.completion: ?u64 = null
