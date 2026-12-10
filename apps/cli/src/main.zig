@@ -2436,6 +2436,7 @@ test {
     _ = &@import("app/terminal_setup/apple_terminal.zig");
     _ = &@import("app/terminal_setup/newline.zig");
     _ = &@import("app/terminal_setup/offer.zig");
+    _ = &@import("app/terminal_setup/plist_xml.zig");
     _ = &@import("app/terminal_setup/setup.zig");
     _ = &@import("app/terminal_setup/cli.zig");
     _ = &@import("session_service.zig");
