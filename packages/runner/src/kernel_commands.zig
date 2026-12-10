@@ -30,11 +30,12 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator, leading: u8, st
     const cmd = args.next() orelse return null;
     const command = std.meta.stringToEnum(KernelCommand, cmd) orelse return null;
     const state_dir = if (command == .doctor) "" else startup.hostStateRoot() catch return 2;
+    const sessions_dir = if (command == .doctor) "" else startup.hostSessionsRoot() catch return 2;
     if (!start_kernel(state_dir)) return 2;
     return switch (command) {
         .doctor => runDoctor(&args, allocator, init.io),
-        .feedback => feedback_reproduce.run(&args, allocator, init.io, state_dir),
-        .import => import_cli.run(&args, allocator, state_dir, startup.invokedCommand(allocator)),
+        .feedback => feedback_reproduce.run(&args, allocator, init.io, state_dir, sessions_dir),
+        .import => import_cli.run(&args, allocator, sessions_dir, startup.invokedCommand(allocator)),
         .kgd => runKgd(&args, allocator),
         .kg => runKg(&args, allocator),
         .sealed => sealed_cli.run(&args, allocator, init.io, state_dir),

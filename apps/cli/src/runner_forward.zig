@@ -87,7 +87,15 @@ pub fn reproduceThenOpen(arena: std.mem.Allocator, argv: []const [:0]const u8, c
         std.process.exit(1);
     };
     var resume_args: std.ArrayList([:0]const u8) = .empty;
-    for ([_][]const u8{ "--state-dir", restored.state_root, "--resume", restored.session_id }) |arg| {
+    for ([_][]const u8{ "--state-dir", restored.state_root }) |arg| {
+        resume_args.append(arena, arena.dupeZ(u8, arg) catch std.process.exit(2)) catch std.process.exit(2);
+    }
+    if (restored.sessions_root.len > 0 and !std.mem.eql(u8, restored.sessions_root, restored.state_root)) {
+        for ([_][]const u8{ "--sessions-dir", restored.sessions_root }) |arg| {
+            resume_args.append(arena, arena.dupeZ(u8, arg) catch std.process.exit(2)) catch std.process.exit(2);
+        }
+    }
+    for ([_][]const u8{ "--resume", restored.session_id }) |arg| {
         resume_args.append(arena, arena.dupeZ(u8, arg) catch std.process.exit(2)) catch std.process.exit(2);
     }
     if (restored.model) |model| for ([_][]const u8{ "--model", model }) |arg| {
@@ -113,6 +121,7 @@ fn readSmall(arena: std.mem.Allocator, path: [:0]const u8) []const u8 {
 const RestoredSession = struct {
     session_id: []const u8,
     state_root: []const u8,
+    sessions_root: []const u8 = "",
     model: ?[]const u8 = null,
 };
 
@@ -120,6 +129,7 @@ test "forwards the kernel subcommands after an optional --state-dir, and nothing
     try std.testing.expectEqualStrings("doctor", forwardedCommand(&.{ "metacodes", "doctor" }, 0).?);
     try std.testing.expectEqualStrings("kgd", forwardedCommand(&.{ "metacodes", "--state-dir", "/s", "kgd", "--store", "x" }, 2).?);
     try std.testing.expectEqualStrings("import", forwardedCommand(&.{ "metacodes", "--state-dir=/s", "import", "codex" }, 1).?);
+    try std.testing.expectEqualStrings("import", forwardedCommand(&.{ "metacodes", "--state-dir", "/s", "--sessions-dir", "/sess", "import", "codex" }, 4).?);
     try std.testing.expect(forwardedCommand(&.{"metacodes"}, 0) == null);
     try std.testing.expect(forwardedCommand(&.{ "metacodes", "-p", "doctor" }, 0) == null);
     try std.testing.expectEqualStrings("feedback", forwardedCommand(&.{ "metacodes", "feedback", "reproduce" }, 0).?);
@@ -130,6 +140,7 @@ test "forwards the kernel subcommands after an optional --state-dir, and nothing
 test "only a feedback reproduce that resumes is restored by the runner and opened here" {
     try std.testing.expect(opensRestoredSession(&.{ "metacodes", "feedback", "reproduce", "FB-1" }, 0));
     try std.testing.expect(opensRestoredSession(&.{ "metacodes", "--state-dir", "/s", "feedback", "reproduce", "b.zip" }, 2));
+    try std.testing.expect(opensRestoredSession(&.{ "metacodes", "--state-dir", "/s", "--sessions-dir", "/sess", "feedback", "reproduce", "b.zip" }, 4));
     try std.testing.expect(!opensRestoredSession(&.{ "metacodes", "feedback", "reproduce", "b.zip", "--no-resume" }, 0));
     try std.testing.expect(!opensRestoredSession(&.{ "metacodes", "feedback", "--help" }, 0));
     try std.testing.expect(!opensRestoredSession(&.{ "metacodes", "feedback" }, 0));

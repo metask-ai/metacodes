@@ -18,7 +18,7 @@ const usage =
     \\
 ;
 
-pub fn run(args: anytype, gpa: std.mem.Allocator, io: std.Io, state_root: []const u8) u8 {
+pub fn run(args: anytype, gpa: std.mem.Allocator, io: std.Io, state_root: []const u8, sessions_root: []const u8) u8 {
     const action = args.next() orelse {
         std.debug.print("{s}", .{usage});
         return 2;
@@ -53,14 +53,15 @@ pub fn run(args: anytype, gpa: std.mem.Allocator, io: std.Io, state_root: []cons
         std.debug.print("{s}", .{usage});
         return 2;
     };
-    if (state_root.len == 0) {
+    const effective_sessions = if (sessions_root.len > 0) sessions_root else state_root;
+    if (state_root.len == 0 or effective_sessions.len == 0) {
         std.debug.print("error: there is no state root to restore the session into (set HOME or --state-dir)\n", .{});
         return 1;
     }
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const restored = reproduce(arena, io, state_root, target) catch |err| {
+    const restored = reproduce(arena, io, state_root, effective_sessions, target) catch |err| {
         std.debug.print("error: {s}\n", .{describe(err)});
         return 1;
     };
@@ -70,7 +71,12 @@ pub fn run(args: anytype, gpa: std.mem.Allocator, io: std.Io, state_root: []cons
         std.debug.print("Resume it with: metacodes --resume {s}\n", .{restored.session_id});
         return 0;
     };
-    const restored_line = std.json.Stringify.valueAlloc(arena, RestoredSession{ .session_id = restored.session_id, .state_root = state_root, .model = restored.model }, .{}) catch return 1;
+    const restored_line = std.json.Stringify.valueAlloc(arena, RestoredSession{
+        .session_id = restored.session_id,
+        .state_root = state_root,
+        .sessions_root = effective_sessions,
+        .model = restored.model,
+    }, .{}) catch return 1;
     util_fs.writeAtomicPrivate(arena, json_path, restored_line) catch |err| {
         std.debug.print("error: cannot write {s} ({s})\n", .{ json_path, @errorName(err) });
         return 1;
@@ -81,6 +87,7 @@ pub fn run(args: anytype, gpa: std.mem.Allocator, io: std.Io, state_root: []cons
 pub const RestoredSession = struct {
     session_id: []const u8,
     state_root: []const u8,
+    sessions_root: []const u8 = "",
     model: ?[]const u8,
 };
 
@@ -114,7 +121,7 @@ const Restored = struct {
     summary: []const u8,
 };
 
-fn reproduce(arena: std.mem.Allocator, io: std.Io, state_root: []const u8, target: []const u8) !Restored {
+fn reproduce(arena: std.mem.Allocator, io: std.Io, state_root: []const u8, sessions_root: []const u8, target: []const u8) !Restored {
     const work = try workDir(arena, state_root);
     const zip_path = if (isExistingFile(io, target))
         target
@@ -128,12 +135,12 @@ fn reproduce(arena: std.mem.Allocator, io: std.Io, state_root: []const u8, targe
 
     const cwd = try util_fs.getCwd(arena);
     const report_id = reportId(arena, report) orelse std.fs.path.stem(target);
-    const state: transcript.StateRoot = .{ .path = state_root };
-    const restored = try session_bundle.restore(arena, state, cwd, transcript_path, report_id);
+    const sessions: transcript.StateRoot = .{ .path = sessions_root };
+    const restored = try session_bundle.restore(arena, sessions, cwd, transcript_path, report_id);
     return .{
         .model = reportedModel(arena, report),
         .session_id = try arena.dupe(u8, &restored.id.bytes),
-        .session_dir = try transcript.sessionDir(arena, state, cwd, restored.id),
+        .session_dir = try transcript.sessionDir(arena, sessions, cwd, restored.id),
         .summary = try summary(arena, report, report_id),
     };
 }

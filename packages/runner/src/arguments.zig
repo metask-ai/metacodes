@@ -83,27 +83,52 @@ pub fn argsIter(init: std.process.Init) std.process.Args.Iterator {
     return std.process.Args.iterate(init.minimal.args);
 }
 
-pub const LeadingStateDir = struct { consumed: u8 = 0, value: ?[]const u8 = null };
+pub const LeadingStateDir = struct {
+    consumed: u8 = 0,
+    value: ?[]const u8 = null,
+    sessions_dir: ?[]const u8 = null,
+};
 
-/// `--state-dir <dir>` / `--state-dir=<dir>` in argv[1]. Exits 2 on a missing value.
 pub fn leadingStateDir(init: std.process.Init, allocator: std.mem.Allocator) LeadingStateDir {
     var args = argsIter(init);
     defer args.deinit();
     _ = args.next();
-    const first = args.next() orelse return .{};
-    if (std.mem.startsWith(u8, first, "--state-dir=")) {
-        const value = first["--state-dir=".len..];
-        if (value.len == 0) stateDirUsage();
-        return .{ .consumed = 1, .value = allocator.dupe(u8, value) catch stateDirUsage() };
+    var result: LeadingStateDir = .{};
+    while (args.next()) |arg| {
+        if (std.mem.startsWith(u8, arg, "--state-dir=")) {
+            const value = arg["--state-dir=".len..];
+            if (value.len == 0) stateDirUsage();
+            result.consumed += 1;
+            result.value = allocator.dupe(u8, value) catch stateDirUsage();
+        } else if (std.mem.eql(u8, arg, "--state-dir")) {
+            const value = args.next() orelse stateDirUsage();
+            if (value.len == 0) stateDirUsage();
+            result.consumed += 2;
+            result.value = allocator.dupe(u8, value) catch stateDirUsage();
+        } else if (std.mem.startsWith(u8, arg, "--sessions-dir=")) {
+            const value = arg["--sessions-dir=".len..];
+            if (value.len == 0) sessionsDirUsage();
+            result.consumed += 1;
+            result.sessions_dir = allocator.dupe(u8, value) catch sessionsDirUsage();
+        } else if (std.mem.eql(u8, arg, "--sessions-dir")) {
+            const value = args.next() orelse sessionsDirUsage();
+            if (value.len == 0) sessionsDirUsage();
+            result.consumed += 2;
+            result.sessions_dir = allocator.dupe(u8, value) catch sessionsDirUsage();
+        } else {
+            break;
+        }
     }
-    if (!std.mem.eql(u8, first, "--state-dir")) return .{};
-    const value = args.next() orelse stateDirUsage();
-    if (value.len == 0) stateDirUsage();
-    return .{ .consumed = 2, .value = allocator.dupe(u8, value) catch stateDirUsage() };
+    return result;
 }
 
 fn stateDirUsage() noreturn {
     std.debug.print("error: --state-dir needs a directory (metacodes --state-dir <dir> [command ...])\n", .{});
+    std.process.exit(2);
+}
+
+fn sessionsDirUsage() noreturn {
+    std.debug.print("error: --sessions-dir needs a directory (metacodes --sessions-dir <dir> [command ...])\n", .{});
     std.process.exit(2);
 }
 
@@ -425,6 +450,16 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 return;
             }
             config.state_dir = allocator.dupe(u8, value) catch value;
+        } else if (std.mem.eql(u8, arg, "--sessions-dir") or std.mem.startsWith(u8, arg, "--sessions-dir=")) {
+            const value = if (arg.len > "--sessions-dir".len) arg["--sessions-dir=".len..] else args.next() orelse {
+                setParseError(config, allocator, "missing value for --sessions-dir", .{});
+                return;
+            };
+            if (value.len == 0) {
+                setParseError(config, allocator, "empty value for --sessions-dir", .{});
+                return;
+            }
+            config.sessions_dir = allocator.dupe(u8, value) catch value;
         } else if (std.mem.eql(u8, arg, "--max-tokens")) {
             const s = args.next() orelse {
                 setParseError(config, allocator, "missing value for --max-tokens", .{});

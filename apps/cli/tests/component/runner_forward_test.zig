@@ -94,7 +94,7 @@ test "metacodes-runner --help shows a usage line for every kernel subcommand met
     const help = try pprocess.capture(&.{ paths.runner.ptr, "--help", null }, a, .{ .timeout_ms = 60_000, .inherit_env = true });
     try testing.expectEqual(@as(i32, 0), help.exit_code);
     for (std.enums.values(@import("metacodes-base").kernel_command.KernelCommand)) |command| {
-        const usage = try std.fmt.allocPrint(a, "metacodes-runner [--state-dir <dir>] {s} ", .{@tagName(command)});
+        const usage = try std.fmt.allocPrint(a, "metacodes-runner [--state-dir <dir>] [--sessions-dir <dir>] {s} ", .{@tagName(command)});
         testing.expect(std.mem.indexOf(u8, help.stdout, usage) != null) catch |err| {
             std.debug.print("no usage line for {s} in:\n{s}\n", .{ @tagName(command), help.stdout });
             return err;

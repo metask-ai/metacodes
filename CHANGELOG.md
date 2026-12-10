@@ -13,6 +13,17 @@ status, compatibility boundaries, and entry points are defined by
 - **The Bench workbench (`bench/`) moved to its own repository, [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench).** Install `metacodes-bench` from `git+https://github.com/metask-ai/metacodes-bench.git`. `metacodes bench` prints the updated install instructions and exits with status 2; Bench CI jobs and build targets have moved out of this repository.
 ### Added
 
+- **Independent saved-session directory (`--sessions-dir`, `METACODES_SESSIONS_DIR`, AgentCore ABI v1 revision 34):**
+  Saved sessions (`<sessions root>/projects/<cwd hash>/<session id>/`, including
+  `meta.json`, `transcript.jsonl`, `session.lock`, `spans.jsonl`, active-run
+  journals, and `tool-results/` artifacts for `ReadArtifact`) can now be placed
+  in a separate root from product configuration and state (`--state-dir` /
+  `METACODES_HOME`), allowing MetaWork and MetaCodes CLI to share saved sessions
+  while isolating credentials, `config.json`, MCP settings, `models.toml`,
+  TinyKG, and memdir. Omitting the override falls back to the resolved state
+  root. `RuntimeSettingsV1` grows from 120 to 136 bytes by appending
+  `sessions_dir` at offset 120 ([doc/SAVED_SESSION_CONTRACT.md](doc/SAVED_SESSION_CONTRACT.md),
+  #1327).
 - **Saved-session cross-version contract (`format_version = 1`):** Persisted
   `meta.json` now records `format_version`, `writer_product`, and
   `kernel_version` (legacy files without `format_version` are read as `1`).

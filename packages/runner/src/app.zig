@@ -4768,13 +4768,13 @@ pub const App = struct {
     }
 
     fn initBorrowedSessionDir(app: *App) !void {
-        const state_dir = app.stateRoot();
-        if (state_dir.len == 0) return error.NoHome;
+        const sessions_dir = app.sessionsRoot();
+        if (sessions_dir.len == 0) return error.NoHome;
 
         const cwd = try @import("metacodes-internal").util.fs.getCwd(app.allocator);
         defer app.allocator.free(cwd);
 
-        const dir = try transcript.sessionDir(app.allocator, .{ .path = state_dir }, cwd, app.session_id);
+        const dir = try transcript.sessionDir(app.allocator, .{ .path = sessions_dir }, cwd, app.session_id);
         errdefer app.allocator.free(dir);
         try @import("metacodes-internal").util.fs.mkdirParents(dir);
         if (app.borrowed_session_dir) |prev| app.allocator.free(prev);
@@ -4783,13 +4783,13 @@ pub const App = struct {
     }
 
     fn initTranscriptWriter(app: *App) !void {
-        const state_dir = app.stateRoot();
-        if (state_dir.len == 0) return error.NoHome;
+        const sessions_dir = app.sessionsRoot();
+        if (sessions_dir.len == 0) return error.NoHome;
 
         const cwd = try @import("metacodes-internal").util.fs.getCwd(app.allocator);
         defer app.allocator.free(cwd);
 
-        const session_dir = try transcript.sessionDir(app.allocator, .{ .path = state_dir }, cwd, app.session_id);
+        const session_dir = try transcript.sessionDir(app.allocator, .{ .path = sessions_dir }, cwd, app.session_id);
         defer app.allocator.free(session_dir);
         transcript.checkWritableFormat(session_dir, app.allocator) catch |err| {
             if (err == error.UnsupportedTranscriptFormat) {
@@ -4806,7 +4806,7 @@ pub const App = struct {
         };
 
         var holder: @import("metacodes-internal").core.session_lock.LockHolder = .none;
-        const w = transcript.Writer.initWithHolder(app.allocator, cwd, .{ .path = state_dir }, app.activeModel(), app.session_id, &holder) catch |err| {
+        const w = transcript.Writer.initWithHolder(app.allocator, cwd, .{ .path = sessions_dir }, app.activeModel(), app.session_id, &holder) catch |err| {
             if (err == error.SessionAlreadyOpen) app.transcript_conflict = holder;
             if (err == error.UnsupportedTranscriptFormat) {
                 if (app.transcript_format_unsupported) |prev| app.allocator.free(prev);
@@ -5733,6 +5733,10 @@ pub const App = struct {
     /// which every consumer already treats like a missing $HOME.
     pub fn stateRoot(app: *const App) []const u8 {
         return app.config.state_root;
+    }
+
+    pub fn sessionsRoot(app: *const App) []const u8 {
+        return if (app.config.sessions_root.len > 0) app.config.sessions_root else app.config.state_root;
     }
 
     /// The configured System-One advisor, if any (address-stable for the App's lifetime).

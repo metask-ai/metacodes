@@ -541,6 +541,9 @@ pub trait Kernel {
     fn state_root(&self) -> Option<std::path::PathBuf> {
         None
     }
+    fn sessions_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
     fn export_session(&mut self, _dest_dir: &std::path::Path) -> Result<Option<String>, String> {
         Err("Unsupported".to_string())
     }
@@ -606,6 +609,8 @@ pub fn install_dir_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
 }
 
 pub const STATE_ENV: &str = "METACODES_HOME";
+
+pub const SESSIONS_ENV: &str = "METACODES_SESSIONS_DIR";
 
 pub const INSTALL_MANIFEST: &str = "etc/metacodes/install.json";
 
@@ -673,6 +678,43 @@ pub fn resolve_state_root(
         std::path::Path::new(&home).join(DEFAULT_STATE_DIR)
     };
     Ok(trim_trailing_separators(without_verbatim(root)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionsRootError {
+    NotAbsolute,
+}
+
+impl SessionsRootError {
+    pub fn message(self) -> String {
+        match self {
+            SessionsRootError::NotAbsolute => format!(
+                "error: the sessions root must be an absolute path (--sessions-dir / {SESSIONS_ENV})"
+            ),
+        }
+    }
+}
+
+pub fn resolve_sessions_root(
+    flag: Option<&std::path::Path>,
+    env: Option<std::ffi::OsString>,
+) -> Result<Option<std::path::PathBuf>, SessionsRootError> {
+    let given = |v: Option<std::ffi::OsString>| v.filter(|d| !d.is_empty());
+    let root = if let Some(dir) = flag.filter(|d| !d.as_os_str().is_empty()) {
+        if !dir.is_absolute() {
+            return Err(SessionsRootError::NotAbsolute);
+        }
+        dir.to_path_buf()
+    } else if let Some(dir) = given(env) {
+        let dir = std::path::PathBuf::from(dir);
+        if !dir.is_absolute() {
+            return Err(SessionsRootError::NotAbsolute);
+        }
+        dir
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(trim_trailing_separators(without_verbatim(root))))
 }
 
 fn manifest_root(prefix: &std::path::Path) -> Result<Option<std::path::PathBuf>, StateRootError> {
@@ -766,12 +808,16 @@ pub const FEEDBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 fn cli_command(
     args: &[String],
     state_root: Option<&std::path::Path>,
+    sessions_root: Option<&std::path::Path>,
 ) -> (std::ffi::OsString, std::process::Command) {
     let program = cli_program_in(std::env::var_os(CLI_BIN_ENV), install_dir().as_deref());
     let mut command = std::process::Command::new(&program);
     command.args(args).stdin(std::process::Stdio::null());
     if let Some(root) = state_root {
-        command.env("METACODES_HOME", root);
+        command.env(STATE_ENV, root);
+    }
+    if let Some(root) = sessions_root {
+        command.env(SESSIONS_ENV, root);
     }
     (program, command)
 }
@@ -782,7 +828,8 @@ fn cli_output<K: Kernel + ?Sized>(
     state_root: Option<&std::path::Path>,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, String> {
-    let (program, mut command) = cli_command(args, state_root);
+    let sessions_root = kernel.sessions_root();
+    let (program, mut command) = cli_command(args, state_root, sessions_root.as_deref());
     command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -842,7 +889,8 @@ pub fn spawn_cli<K: Kernel + ?Sized>(
     args: &[String],
     state_root: Option<&std::path::Path>,
 ) -> Result<(), String> {
-    let (program, mut command) = cli_command(args, state_root);
+    let sessions_root = kernel.sessions_root();
+    let (program, mut command) = cli_command(args, state_root, sessions_root.as_deref());
     command
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

@@ -819,6 +819,7 @@ pub const ArtifactStoreConfig = union(enum) {
     disabled,
     exact_root: []const u8,
     session_under_workspace_home,
+    saved_session: RunJournalConfig.SavedSessionDir,
 
     pub fn enabled(self: ArtifactStoreConfig) bool {
         return self != .disabled;
@@ -846,6 +847,7 @@ pub const ArtifactStoreConfig = union(enum) {
                     .{ workspace.state_root, session_id.asSlice() },
                 );
             },
+            .saved_session => |dir| transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
         };
     }
 };

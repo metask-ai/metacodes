@@ -1455,11 +1455,11 @@ mod tests {
 
     #[test]
     fn revision_fifteen_layout_codes_and_host_buffer_helpers_are_exact() {
-        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 33);
+        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 34);
         assert_eq!(raw::METASK_AGENTCORE_PREVIEW_ALL, 31);
         assert_eq!(
             std::mem::size_of::<raw::metask_agentcore_runtime_settings_v1>(),
-            120
+            136
         );
         assert_eq!(
             std::mem::size_of::<raw::metask_agentcore_model_price_v1>(),
@@ -1519,6 +1519,10 @@ mod tests {
         assert_eq!(
             std::mem::offset_of!(raw::metask_agentcore_runtime_settings_v1, writer_product),
             104
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_runtime_settings_v1, sessions_dir),
+            120
         );
         assert_eq!(raw::METASK_AGENTCORE_CAPABILITY_SUPPORTED, 1);
         assert_eq!(raw::METASK_AGENTCORE_CAPABILITY_UNSUPPORTED, 2);

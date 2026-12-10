@@ -6066,7 +6066,7 @@ fn printInterrupted() void {
 /// Returns what a load restored, for the caller to report (and redraw); null
 /// after a listing or a failure, which it reports itself.
 fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8, frontend: *foreground.Frontend, start: *const AbiStart) !?app_mod.App.ResumedConversation {
-    const state_dir = app.stateRoot();
+    const state_dir = app.sessionsRoot();
     if (state_dir.len == 0) {
         cmd_output.print("no state root (HOME not set)\n", .{});
         return null;
@@ -6206,18 +6206,23 @@ fn printResumeHint(app: *app_mod.App, frontend: *foreground.Frontend) void {
     var path_buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
     const transcript = std.fmt.bufPrintZ(&path_buffer, "{s}/transcript.jsonl", .{dir}) catch return;
     if (!pfs.exists(transcript.ptr)) return;
-    // `--state-dir` is per invocation; the command must name the same root.
     const state_dir: ?[]const u8 = if (app.config.state_dir != null) app.stateRoot() else null;
-    var buffer: [std.fs.max_path_bytes * 2 + 256]u8 = undefined;
+    const sessions_dir: ?[]const u8 = if (app.config.sessions_dir != null) app.sessionsRoot() else null;
+    var buffer: [std.fs.max_path_bytes * 4 + 256]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
-    writeResumeHint(&writer, session_theme.theme, session.session_id, state_dir) catch return;
+    writeResumeHint(&writer, session_theme.theme, session.session_id, state_dir, sessions_dir) catch return;
     std.debug.print("{s}", .{writer.buffered()});
 }
 
-fn writeResumeHint(w: *std.Io.Writer, th: anytype, session_id: []const u8, state_dir: ?[]const u8) std.Io.Writer.Error!void {
+fn writeResumeHint(w: *std.Io.Writer, th: anytype, session_id: []const u8, state_dir: ?[]const u8, sessions_dir: ?[]const u8) std.Io.Writer.Error!void {
     try w.print("\n{s}Resume this session with:{s}\n{s}metacodes ", .{ th.dim, th.reset, th.dim });
     if (state_dir) |dir| {
         try w.writeAll("--state-dir ");
+        try writeShellWord(w, dir);
+        try w.writeAll(" ");
+    }
+    if (sessions_dir) |dir| {
+        try w.writeAll("--sessions-dir ");
         try writeShellWord(w, dir);
         try w.writeAll(" ");
     }
@@ -6242,20 +6247,26 @@ test "the exit hint: two dim lines naming the session, the state root only when 
     const th = @import("tui/theme.zig").dark;
     var buffer: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
-    try writeResumeHint(&w, th, "019a2b3c4d5e6f7a8b9c0d1e", null);
+    try writeResumeHint(&w, th, "019a2b3c4d5e6f7a8b9c0d1e", null, null);
     try std.testing.expectEqualStrings(
         "\n\x1b[2mResume this session with:\x1b[0m\n\x1b[2mmetacodes --resume 019a2b3c4d5e6f7a8b9c0d1e\x1b[0m\n",
         w.buffered(),
     );
     w = .fixed(&buffer);
-    try writeResumeHint(&w, @import("tui/theme.zig").no_color, "019a2b3c4d5e6f7a8b9c0d1e", "/srv/state");
+    try writeResumeHint(&w, @import("tui/theme.zig").no_color, "019a2b3c4d5e6f7a8b9c0d1e", "/srv/state", null);
     try std.testing.expectEqualStrings(
         "\nResume this session with:\nmetacodes --state-dir /srv/state --resume 019a2b3c4d5e6f7a8b9c0d1e\n",
         w.buffered(),
     );
+    w = .fixed(&buffer);
+    try writeResumeHint(&w, @import("tui/theme.zig").no_color, "019a2b3c4d5e6f7a8b9c0d1e", "/srv/state", "/srv/shared sessions");
+    try std.testing.expectEqualStrings(
+        "\nResume this session with:\nmetacodes --state-dir /srv/state --sessions-dir '/srv/shared sessions' --resume 019a2b3c4d5e6f7a8b9c0d1e\n",
+        w.buffered(),
+    );
     // A root the shell would split or expand is quoted, and a quote in it survives.
     w = .fixed(&buffer);
-    try writeResumeHint(&w, @import("tui/theme.zig").no_color, "019a2b3c4d5e6f7a8b9c0d1e", "/Users/a b/it's $HOME");
+    try writeResumeHint(&w, @import("tui/theme.zig").no_color, "019a2b3c4d5e6f7a8b9c0d1e", "/Users/a b/it's $HOME", null);
     try std.testing.expectEqualStrings(
         "\nResume this session with:\nmetacodes --state-dir '/Users/a b/it'\\''s $HOME' --resume 019a2b3c4d5e6f7a8b9c0d1e\n",
         w.buffered(),

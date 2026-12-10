@@ -5966,9 +5966,9 @@ fn sessionTranscript(config: *const wire.SessionCreateConfigV1, out_error: ?*wir
         saved_id = hostSessionId(saved_text) orelse
             return .{ .refused = fail(wire.STATUS_INVALID_ARGUMENT, "saved_session_id is not a session id", out_error) };
     }
-    const root = core.state_root.resolve() catch |err| return .{ .refused = fail(
+    const root = core.state_root.resolveSessionsRoot() catch |err| return .{ .refused = fail(
         wire.STATUS_INVALID_STATE,
-        if (err == error.StateRootVerbatimUnsupported) auth_login.stateRootRefusal(err) else "persist_transcript needs a state root: pass RuntimeSettingsV1.state_dir or set METACODES_HOME",
+        if (err == error.StateRootVerbatimUnsupported) auth_login.sessionsRootRefusal(err) else "persist_transcript needs a sessions root or state root: pass RuntimeSettingsV1.sessions_dir, set METACODES_SESSIONS_DIR, pass RuntimeSettingsV1.state_dir, or set METACODES_HOME",
         out_error,
     ) };
     return .{ .chosen = .{ .state_root = .{ .path = root.path }, .saved_id = saved_id } };
@@ -7840,7 +7840,10 @@ fn buildAbiSession(
         .kg_state_root = if (core.state_root.resolve()) |resolved| resolved.path else |_| "",
         .kg_service_executable = runtime_settings.kgServiceExecutable(),
         .metask_ledger = usesMetaskGateway(config.base_url),
-        .artifact_store = .session_under_workspace_home,
+        .artifact_store = if (config.transcript) |persistence|
+            .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = config.workspace.root } }
+        else
+            .session_under_workspace_home,
         .run_journal = if (config.transcript) |persistence| switch (config.run_journal) {
             .session_under_workspace_home => .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = config.workspace.root } },
             else => config.run_journal,
@@ -9186,9 +9189,9 @@ fn sessionInitialize(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const w
         sessionCreateWithState(runtime_handle, create_config, callbacks, &session, out_error, goal)
     else blk: {
         const transcript: ?TranscriptPersistence = if (config.restore_transcript == 1) persistence: {
-            const root = core.state_root.resolve() catch |err| return fail(
+            const root = core.state_root.resolveSessionsRoot() catch |err| return fail(
                 wire.STATUS_INVALID_STATE,
-                if (err == error.StateRootVerbatimUnsupported) auth_login.stateRootRefusal(err) else "transcript binding requires a state root",
+                if (err == error.StateRootVerbatimUnsupported) auth_login.sessionsRootRefusal(err) else "transcript binding requires a sessions root or state root",
                 out_error,
             );
             break :persistence .{ .state_root = .{ .path = root.path } };
@@ -11490,7 +11493,7 @@ test "ABI discovery is versioned" {
     try std.testing.expect(metask_agentcore_get_api(0) == null);
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
-    try std.testing.expectEqual(@as(u32, 33), api.abi_revision);
+    try std.testing.expectEqual(@as(u32, 34), api.abi_revision);
     try std.testing.expectEqual(@as(usize, 144), api.struct_size);
     try std.testing.expectEqual(@as(u32, 40), api.teamwork.?.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.team.?.struct_size);

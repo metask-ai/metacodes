@@ -297,7 +297,7 @@ fn writeExported(out: *Writer, request: ExportRequest, bundle: *const session_bu
 }
 
 fn stateRoot(failure: *Failure) Error!transcript.StateRoot {
-    return .{ .path = try auth.resolvedRoot(failure) };
+    return .{ .path = try auth.resolvedSessionsRoot(failure) };
 }
 
 fn canonicalCwd(arena: std.mem.Allocator, host_cwd: []const u8, failure: *Failure) Error![]const u8 {

@@ -97,10 +97,9 @@ pub fn recordInvocation(init: std.process.Init, allocator: std.mem.Allocator) vo
 pub fn begin(init: std.process.Init, allocator: std.mem.Allocator) LeadingStateDir {
     keepRuntimeKeyFdFromChildren();
 
-    // `--state-dir` as argv[1] is a global option: it precedes, and applies
-    // to, every subcommand below (login, doctor, kg, ...).
     const leading_state_dir = leadingStateDir(init, allocator);
     if (leading_state_dir.value) |dir| applyStateDir(dir);
+    if (leading_state_dir.sessions_dir) |dir| applySessionsDir(dir);
     return leading_state_dir;
 }
 
@@ -141,6 +140,7 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
         std.process.exit(2);
     }
     if (leading_state_dir.value == null) if (config.state_dir) |dir| applyStateDir(dir);
+    if (leading_state_dir.sessions_dir == null) if (config.sessions_dir) |dir| applySessionsDir(dir);
 
     // Process-mode teammates must bind the complete App initialization to
     // their parent's session. Adopting only after App.init would seed KG,
@@ -215,6 +215,7 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
     // The state root, after `--version` (which needs no state) and before
     // anything that reads or writes some.
     config.state_root = hostStateRoot() catch std.process.exit(2);
+    config.sessions_root = hostSessionsRoot() catch std.process.exit(2);
     // The CLI does not take the built-in System-One advisor service (#474):
     // a session's request and memory excerpts leave the machine for the
     // advisor only when config.json or METACODES_JEV_URL names one. `doctor`
@@ -229,13 +230,18 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
             std.debug.print("warning: cannot create the state root {s} ({s}); sessions, credentials and memory will not persist\n", .{ config.state_root, @errorName(err) });
         };
     }
+    if (config.sessions_root.len > 0 and !std.mem.eql(u8, config.sessions_root, config.state_root)) {
+        @import("metacodes-internal").util.fs.mkdirParents(config.sessions_root) catch |err| {
+            std.debug.print("warning: cannot create the sessions root {s} ({s}); sessions will not persist\n", .{ config.sessions_root, @errorName(err) });
+        };
+    }
 
     // `--resume <id>` binds the App to the stored session before it is built,
     // as the daemon's restore does (#254): KG summary, permission routing and
     // the transcript writer start as that session, and no new session
     // directory is made. The conversation loads once the App exists.
     if (config.resume_session) |query| {
-        config.session_id = resolveResumeSession(allocator, config.state_root, query) catch std.process.exit(1);
+        config.session_id = resolveResumeSession(allocator, config.sessions_root, query) catch std.process.exit(1);
     }
 
     // 初始化日志：读 METACODES_LOG / METACODES_LOG_FILE 环境变量
@@ -1294,6 +1300,27 @@ fn applyStateDir(dir: []const u8) void {
     };
 }
 
+fn applySessionsDir(dir: []const u8) void {
+    const state_root = @import("metacodes-internal").util.state_root;
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var join_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const absolute = if (std.fs.path.isAbsolute(dir)) dir else blk: {
+        const cwd = platform_fs.getCwd(&cwd_buf) orelse {
+            std.debug.print("error: --sessions-dir {s}: cannot read the current directory\n", .{dir});
+            std.process.exit(2);
+        };
+        var fba = std.heap.FixedBufferAllocator.init(&join_buf);
+        break :blk std.fs.path.join(fba.allocator(), &.{ cwd, dir }) catch {
+            std.debug.print("error: --sessions-dir {s}: path too long\n", .{dir});
+            std.process.exit(2);
+        };
+    };
+    state_root.setSessionsFlagOverride(absolute) catch |err| {
+        std.debug.print("error: --sessions-dir {s}: {s}\n", .{ dir, @errorName(err) });
+        std.process.exit(2);
+    };
+}
+
 /// The host's one resolution of the state root (util/state_root.zig), handed
 /// down explicitly from here. A configured root that does not resolve
 /// (relative METACODES_HOME, broken install.json) stops the process with the
@@ -1311,6 +1338,24 @@ pub fn hostStateRoot() error{StateRootRejected}![]const u8 {
             ),
             error.NoStateRoot => return "",
             error.PathTooLong => std.debug.print("error: the state root path is too long\n", .{}),
+        }
+        return error.StateRootRejected;
+    };
+    return resolved.path;
+}
+
+pub fn hostSessionsRoot() error{StateRootRejected}![]const u8 {
+    const state_root = @import("metacodes-internal").util.state_root;
+    const resolved = state_root.resolveSessionsRoot() catch |err| {
+        switch (err) {
+            error.StateRootNotAbsolute => std.debug.print("error: the sessions root must be an absolute path (--sessions-dir / {s})\n", .{state_root.sessions_env_variable}),
+            error.StateRootVerbatimUnsupported => std.debug.print("error: the sessions root (--sessions-dir / {s}) is a Windows verbatim path (\\\\?\\) with no plain drive-letter or UNC spelling of the same file within MAX_PATH\n", .{state_root.sessions_env_variable}),
+            error.InstallManifestInvalid, error.InstallManifestUnreadable => std.debug.print(
+                "error: this install's {s} is {s}; fix it, or override with --state-dir / {s}\n",
+                .{ state_root.manifest_relative_path, if (err == error.InstallManifestInvalid) "invalid" else "unreadable", state_root.env_variable },
+            ),
+            error.NoStateRoot => return "",
+            error.PathTooLong => std.debug.print("error: the sessions root path is too long\n", .{}),
         }
         return error.StateRootRejected;
     };

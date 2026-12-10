@@ -87,6 +87,7 @@ fn flag_values_are_checked_with_the_zig_wording() {
             "missing session id for --resume",
         ),
         (vec!["--state-dir="], "empty value for --state-dir"),
+        (vec!["--sessions-dir="], "empty value for --sessions-dir"),
         (vec!["--temperature"], "missing value for --temperature"),
         (
             vec!["--temperature", "warm"],
@@ -120,6 +121,7 @@ fn a_flag_without_its_value_is_refused_and_not_ignored() {
         "--disallowedTools",
         "--disallowed-tools",
         "--add-dir",
+        "--sessions-dir",
     ] {
         for args in [vec!["--demo", flag], vec![flag]] {
             let (code, out, err) = run(&args);
@@ -146,6 +148,7 @@ fn help_lists_the_zig_flags() {
         "--allowedTools",
         "--disallowedTools",
         "--add-dir",
+        "--sessions-dir",
         "--permission",
         "--temperature",
         "--top-p",
@@ -329,6 +332,56 @@ fn the_state_root_prefers_the_flag_then_the_environment_then_the_install_then_ho
         StateRootError::ManifestInvalid.message(),
         "error: this install's etc/metacodes/install.json is invalid; fix it, or override with --state-dir / METACODES_HOME"
     );
+}
+
+#[test]
+fn the_sessions_root_prefers_the_flag_then_the_environment_then_none() {
+    use metacodes_tui::kernel::SessionsRootError;
+    use metacodes_tui::kernel::resolve_sessions_root;
+    use std::path::Path;
+    use std::path::PathBuf;
+    let some = |s: &str| Some(std::ffi::OsString::from(s));
+    let resolve = |flag: Option<&str>, env| resolve_sessions_root(flag.map(Path::new), env);
+
+    assert_eq!(
+        resolve(Some("/f//"), some("/e")),
+        Ok(Some(PathBuf::from("/f")))
+    );
+    assert_eq!(resolve(Some(""), some("/e")), Ok(Some(PathBuf::from("/e"))));
+    assert_eq!(
+        resolve(None, some("relative")),
+        Err(SessionsRootError::NotAbsolute)
+    );
+    assert_eq!(
+        resolve(Some("relative"), some("/e")),
+        Err(SessionsRootError::NotAbsolute)
+    );
+    assert_eq!(resolve(None, some("")), Ok(None));
+    assert_eq!(resolve(None, None), Ok(None));
+    assert_eq!(
+        SessionsRootError::NotAbsolute.message(),
+        "error: the sessions root must be an absolute path (--sessions-dir / METACODES_SESSIONS_DIR)"
+    );
+}
+
+#[cfg(feature = "kernel")]
+#[test]
+fn a_real_start_with_sessions_dir_keeps_state_files_in_state_dir() {
+    let root = tempfile::tempdir().expect("root");
+    let state = root.path().join("state");
+    let sessions = root.path().join("sessions");
+    let (code, out, err) = run_with_home(
+        Some(root.path().as_os_str()),
+        &[
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--sessions-dir",
+            sessions.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{out}{err}");
+    assert!(state.join("models.toml").is_file(), "{out}{err}");
+    assert!(!sessions.join("models.toml").exists(), "{out}{err}");
 }
 
 #[cfg(feature = "kernel")]

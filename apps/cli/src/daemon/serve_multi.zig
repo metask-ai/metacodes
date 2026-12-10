@@ -177,6 +177,7 @@ pub const MultiDaemon = struct {
     /// The state root sessions persist under (owned): the one main's App
     /// resolved, so a transcript check looks where the App will write.
     state_root: []const u8,
+    sessions_root: []const u8,
 
     /// Guards `table`, `reserved`, `retired`, `shutting_down` and every
     /// slot's `state` and `next_retired`. Never held across a join, an
@@ -219,14 +220,22 @@ pub const MultiDaemon = struct {
             gpa.destroy(md);
             return err;
         };
+        const sessions_root_src = if (app0) |app| app.sessionsRoot() else if (config.sessions_root.len > 0) config.sessions_root else state_root;
+        const sessions_root = gpa.dupe(u8, sessions_root_src) catch |err| {
+            gpa.free(state_root);
+            gpa.destroy(md);
+            return err;
+        };
         md.* = .{
             .gpa = gpa,
             .config = config,
             .api_key = api_key,
             .max_sessions = options.max_sessions,
             .state_root = state_root,
+            .sessions_root = sessions_root,
         };
         md.config.state_root = md.state_root;
+        md.config.sessions_root = md.sessions_root;
         md.config.session_id = null;
         md.placeholder = .{
             .journal = EventJournal.init(gpa),
@@ -443,6 +452,7 @@ pub const MultiDaemon = struct {
         md.placeholder.inbox.deinit();
         md.placeholder.journal.deinit();
         gpa.free(md.state_root);
+        gpa.free(md.sessions_root);
         gpa.destroy(md);
     }
 
@@ -641,10 +651,10 @@ pub const MultiDaemon = struct {
     /// Whether `id` has a transcript under the state root, where its App's
     /// writer will look (`transcript.sessionDir` of the process cwd).
     fn hasTranscript(md: *MultiDaemon, id: SessionId) bool {
-        if (md.state_root.len == 0) return false;
+        if (md.sessions_root.len == 0) return false;
         const cwd = util_fs.getCwd(md.gpa) catch return false;
         defer md.gpa.free(cwd);
-        const dir = transcript.sessionDir(md.gpa, .{ .path = md.state_root }, cwd, id) catch return false;
+        const dir = transcript.sessionDir(md.gpa, .{ .path = md.sessions_root }, cwd, id) catch return false;
         defer md.gpa.free(dir);
         var buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
         const path = std.fmt.bufPrintZ(&buffer, "{s}/transcript.jsonl", .{dir}) catch return false;
@@ -652,10 +662,10 @@ pub const MultiDaemon = struct {
     }
 
     fn checkSessionFormatForCreate(md: *MultiDaemon, id: SessionId, restore: bool, diag: *server_mod.CreateDiagnostic) CreateError!void {
-        if (md.state_root.len == 0) return;
+        if (md.sessions_root.len == 0) return;
         const cwd = util_fs.getCwd(md.gpa) catch return;
         defer md.gpa.free(cwd);
-        const dir = transcript.sessionDir(md.gpa, .{ .path = md.state_root }, cwd, id) catch return;
+        const dir = transcript.sessionDir(md.gpa, .{ .path = md.sessions_root }, cwd, id) catch return;
         defer md.gpa.free(dir);
         transcript.checkWritableFormat(dir, md.gpa) catch |err| switch (err) {
             error.UnsupportedTranscriptFormat => {
@@ -672,10 +682,10 @@ pub const MultiDaemon = struct {
             diag.set(msg);
             return;
         };
-        if (md.state_root.len == 0) return;
+        if (md.sessions_root.len == 0) return;
         const cwd = util_fs.getCwd(md.gpa) catch return;
         defer md.gpa.free(cwd);
-        const dir = transcript.sessionDir(md.gpa, .{ .path = md.state_root }, cwd, id) catch return;
+        const dir = transcript.sessionDir(md.gpa, .{ .path = md.sessions_root }, cwd, id) catch return;
         defer md.gpa.free(dir);
         const info: transcript.FormatInfo = transcript.readFormatInfo(dir, md.gpa) catch .{ .format_version = transcript.FORMAT_VERSION + 1 };
         defer info.deinit(md.gpa);
