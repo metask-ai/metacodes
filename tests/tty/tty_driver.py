@@ -408,6 +408,7 @@ def _build_env(base_url, env):
     # 启动动画(tui/splash.zig)会在 banner 前占 ~1.5s 并原地重绘数十帧;布局类用例断言的是
     # 它之后的画面。默认关,test_startup_splash 经 env 参数传 None 打开。
     full_env["METACODES_NO_STARTUP_ANIMATION"] = "1"
+    full_env["METACODES_NO_TERMINAL_SETUP_OFFER"] = "1"
     if INPUT_MARKS:
         full_env["METACODES_TTY_INPUT_MARKS"] = "1"
     # Offline UI tests use a dead base_url and never send a real model request.

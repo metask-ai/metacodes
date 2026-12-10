@@ -787,7 +787,10 @@ without a state directory it prints `backslash`
 ([TERMINAL_SETUP.md](TERMINAL_SETUP.md#the-footer-hint)). `metacodes
 terminal-setup --ask-again` removes `<state root>/terminal-setup/offer.json`,
 the answers to the terminal setup question asked at startup. Either takes no
-other argument.
+other argument. That question is asked once per terminal, before the interface
+starts, where setup has something to add (Apple Terminal, a local VS Code
+build); `METACODES_NO_TERMINAL_SETUP_OFFER` (any value) turns it off
+([TERMINAL_SETUP.md](TERMINAL_SETUP.md#the-first-start-question)).
 `METACODES_NO_KEYBOARD_ENHANCEMENT` (any value) keeps the interactive TUI from
 turning on the Kitty keyboard protocol and xterm modifyOtherKeys in any
 terminal, and from asking the terminal about them at startup
@@ -926,6 +929,17 @@ removable by running uninstall again), and 2 means a usage error.
   `<state root>/update-check.json`: `1` runs `update` and exits, `3` skips
   that version. `METACODES_NO_UPDATE_CHECK` or `METACODES_NO_PROBE` turns both
   off (doc/UPDATE_DESIGN.md §13).
+- **Terminal setup question:** after the update notice, an interactive start
+  in Apple Terminal or a local VS Code build where Shift+Enter is not set up
+  yet asks whether to set it up: `1` or Enter runs `terminal-setup`, `2` asks
+  once more at the next start, `3` never again. The answers are kept per
+  terminal in `<state root>/terminal-setup/offer.json`; running
+  `terminal-setup` by hand records `yes`, `--restore` records `never`, and
+  `terminal-setup --ask-again` removes the file. It is not asked, and nothing
+  is printed, unless standard input, output and error are all terminals, or
+  when `TERM` is `dumb`, in an SSH session, or with `METACODES_NO_PROBE` or
+  `METACODES_NO_TERMINAL_SETUP_OFFER` set (any value)
+  ([TERMINAL_SETUP.md](TERMINAL_SETUP.md#the-first-start-question)).
 - **Terminal interface:** an interactive start hands the terminal to
   `metacodes-tui` when that executable sits beside `metacodes`, with the
   same arguments, the command name in `METACODES_INVOKED_COMMAND` and the
@@ -941,9 +955,10 @@ removable by running uninstall again), and 2 means a usage error.
   `--rsi`, `--lsp`, `--plugin-dir`, `--verifier`, ...) hands the session
   back: it prints `note: metacodes-tui does not take '<argument>'; using the
   built-in interface` and starts the `metacodes` beside it with the same
-  arguments and `METACODES_TUI=zig` (and `METACODES_NO_UPDATE_CHECK=1` when
-  `metacodes` handed it over, which already offered the update), whose exit
-  code it exits with. `METACODES_OPENAI_PROTOCOL`, `METACODES_RECORD_DIR`
+  arguments and `METACODES_TUI=zig` (and `METACODES_NO_UPDATE_CHECK=1` and
+  `METACODES_NO_TERMINAL_SETUP_OFFER=1` when `metacodes` handed it over,
+  which already offered the update and asked about terminal setup), whose
+  exit code it exits with. `METACODES_OPENAI_PROTOCOL`, `METACODES_RECORD_DIR`
   and `METACODES_LONG_HORIZON_ARM`, which only the built-in interface reads,
   hand the session back the same way when set (even to an empty value), with
   `note: metacodes-tui does not read <name>; using the built-in interface`.

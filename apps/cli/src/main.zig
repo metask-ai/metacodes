@@ -690,9 +690,27 @@ fn runUninstall(args: *std.process.Args.Iterator, init: std.process.Init, alloca
 fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void {
     const tui = tui_handoff.target(allocator);
     offerUpdate(init, allocator, state_root, tui != null);
+    const newline_state = offerTerminalSetup(init, allocator, state_root, tui != null) orelse return;
     const path = tui orelse return;
-    const newline_state = @import("app/terminal_setup/setup.zig").newlineStateHere(allocator, state_root);
     tui_handoff.handOver(allocator, path, startup.invokedCommand(allocator), newline_state.text());
+}
+
+fn offerTerminalSetup(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8, handing_over: bool) ?@import("app/terminal_setup/newline.zig").State {
+    const offer = @import("app/terminal_setup/offer.zig");
+    const launch: offer.Launch = .{
+        .start = .{
+            .repl_session = true,
+            .stdin_tty = platform_term.isatty(0),
+            .stdout_tty = platform_term.isatty(1),
+            .term = if (std.c.getenv("TERM")) |term| std.mem.span(term) else null,
+        },
+        .stderr_tty = platform_term.isatty(2),
+        .ssh_session = terminal_prompt.sshSession(),
+        .opted_out = std.c.getenv(offer.opt_out_env) != null,
+    };
+    if (!handing_over and !offer.wanted(launch)) return null;
+    const session = offer.Session.here(allocator, init.io, state_root, startup.invokedCommand(allocator)) catch return .{ .backslash = null };
+    return offer.atStart(allocator, launch, session, .{}).state;
 }
 
 fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8, handing_over: bool) void {

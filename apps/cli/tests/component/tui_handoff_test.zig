@@ -227,6 +227,55 @@ test "the TUI is handed what the terminal's settings give: a VS Code binding mad
     try testing.expectEqualStrings(unbound ++ "\n", (try install.runProbing(vscode, &.{ "terminal-setup", "--newline-state" })).stdout);
 }
 
+fn expectAnswer(install: *Install, host: []const u8, answer: []const u8, asked: u32) !void {
+    const a = install.arena_state.allocator();
+    const bytes = try install.tmp.dir.readFileAlloc(testing.io, "state/terminal-setup/offer.json", a, .limited(1 << 16));
+    errdefer std.debug.print("offer.json:\n{s}\n", .{bytes});
+    const Entry = struct { answer: []const u8, asked: u32, version: []const u8 };
+    const Record = struct { schema: u32, hosts: std.json.ArrayHashMap(Entry) };
+    const record = try std.json.parseFromSliceLeaky(Record, a, bytes, .{});
+    const entry = record.hosts.map.get(host) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(answer, entry.answer);
+    try testing.expectEqual(asked, entry.asked);
+    try testing.expect(entry.version.len > 0);
+}
+
+test "a start that is not at a terminal is handed over without the setup question, and terminal-setup by hand settles it" {
+    var install: Install = undefined;
+    try install.init(.stub);
+    defer install.deinit();
+    try install.tmp.dir.createDirPath(testing.io, "appdata/Code/User");
+    const vscode = try newlineStub(&install, &.{.{ "TERM_PROGRAM", "vscode" }});
+    const unbound = if (builtin.os.tag == .macos) "ctrl-j:setup-available" else "backslash:setup-available";
+
+    const piped = try install.runProbing(vscode, &.{"--harnessmm"});
+    errdefer std.debug.print("exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ piped.code, piped.stdout, piped.stderr });
+    try testing.expectEqual(@as(u8, 7), piped.code);
+    try testing.expectEqualStrings("", piped.stdout);
+    try testing.expectEqualStrings("", piped.stderr);
+    try expectNewlineHandedOver(&install, unbound);
+    try testing.expectError(error.FileNotFound, install.tmp.dir.access(testing.io, "state/terminal-setup", .{}));
+    try testing.expectError(error.FileNotFound, install.tmp.dir.access(testing.io, "appdata/Code/User/keybindings.json", .{}));
+
+    const by_hand = try install.runProbing(vscode, &.{"terminal-setup"});
+    errdefer std.debug.print("terminal-setup exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ by_hand.code, by_hand.stdout, by_hand.stderr });
+    try testing.expectEqual(@as(u8, 0), by_hand.code);
+    try expectAnswer(&install, "vscode:code", "yes", 0);
+
+    const status = try install.runProbing(vscode, &.{ "terminal-setup", "--dry-run" });
+    try testing.expectEqual(@as(u8, 0), status.code);
+    try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, status.stdout, "\r\n"), "Startup question: answered, not asked again. To be asked again: metacodes terminal-setup --ask-again"));
+
+    const undo = try install.runProbing(vscode, &.{ "terminal-setup", "--restore" });
+    try testing.expectEqual(@as(u8, 0), undo.code);
+    try expectAnswer(&install, "vscode:code", "never", 0);
+
+    const elsewhere = try install.runProbing(vscode, &.{ "terminal-setup", "--restore", "--terminal", "cursor" });
+    try testing.expectEqual(@as(u8, 1), elsewhere.code);
+    try expectAnswer(&install, "vscode:cursor", "never", 0);
+    try expectAnswer(&install, "vscode:code", "never", 0);
+}
+
 test "the TUI is handed ctrl-j in a terminal with no setup, and the reason inside tmux" {
     var install: Install = undefined;
     try install.init(.stub);

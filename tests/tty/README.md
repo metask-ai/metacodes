@@ -78,6 +78,10 @@ python3 tests/tty/coverage.py collect --bin zig-out/bin/metacodes-debug --jobs 4
   `strictsleep:N`/`wait:PATTERN:N`/`waitbytes:ESC:N`/`resize:RxC`/`resize-now:RxC`)。锁 `FORCE_COLOR=1` 让 accent/warn SGR 稳定可断言;
   默认 `METACODES_NO_STARTUP_ANIMATION=1` 关掉启动动画(布局类用例断言的是它之后的画面),
   `test_startup_splash` 经 env 参数传 `None` 打开。
+  默认还设 `METACODES_NO_TERMINAL_SETUP_OFFER=1`:启动器在 Apple Terminal 和 VS Code 里会问一次
+  要不要设置终端,默认选项是设置(回车即改),而用例的 `TERM_PROGRAM` 常常继承自跑套件的那个终端;
+  不关掉,用例的第一个回车就会去改这台机器的终端设置。要测这个询问的用例(`test_terminal_setup_offer`)
+  经 env 参数传 `None` 打开,并且只用临时目录里的 VS Code 配置(`VSCODE_APPDATA`),不碰 Apple Terminal。
   **等待语义(事件+上限结合)**:`sleep:N` 是 settle 睡眠——至多 N 秒,输出流静默 0.8s 即提前返回
   (生成/工具执行期 spinner 每 100ms 重画,流不静默 → 静默 ⇔ turn 结束/等输入,N 只是最坏兜底);
   逐帧时序断言、"N 秒内不出现 X"类否定窗口必须用 `strictsleep:N`(睡满);已知等待内容时用
@@ -142,6 +146,7 @@ python3 tests/tty/coverage.py collect --bin zig-out/bin/metacodes-debug --jobs 4
 | phase_ownership 阶段拥有 widget(#330) | 回复里打开的 agent 列表(`↓ to manage`)与 `?` help 不进入下一次提示:列表不吞下一次输入(#298 的症状),空闲 footer 不被 help 盖住;离线(slow mock server) |
 | redraw_coalesce 重画合并窗口(#328) | 突发流每行到齐且有序、帧数 < 行数/2;静默等待里 spinner 仍在动;回复中突发打字每键回显、帧数 < 键数/2;突发流中 resize、每步 2 列的连续拖动都只剩一个框、流出的行一行不少;中断后提示符回来、已流出的文本完整;突发后立刻 `/exit` 干净;WebSearch 结果行在卡离场前上屏。帧数断言只在 POSIX(ConPTY 重编码) |
 | keyboard_probe 键盘协议探测 | 认不出的终端启动时被问 `CSI ? u` + DA1(驱动按场景应答):答了 Kitty flags → 发 `\x1b[>1u`、多行提示 shift+⏎;只答 DA1 / 不答 → 不发、提示 \+⏎;应答之间夹着的提前敲的键回放进输入框;迟到的应答(DA1、Kitty、OSC 11)不漏成字符,其中的 Kitty 应答(启动期间到的、输入框里到的)补发 `\x1b[>1u`、提示跟着变 shift+⏎,`/exit` 和崩溃时照样关;deny-list / tmux / `METACODES_NO_PROBE` / `METACODES_NO_KEYBOARD_ENHANCEMENT` 不问(#327;POSIX,Windows console 不探测);`METACODES_NO_KEYBOARD_ENHANCEMENT` 在认得出的终端里也不发 `\x1b[>1u`、`\x1b[>4;2m`,退出时也不发关闭序列 |
+| terminal_setup_offer 启动器的终端设置询问 | VS Code(临时 `VSCODE_APPDATA`)里第一次启动问一次:答 1 或直接回车 → `keybindings.json` 多出绑定、`offer.json` 记 yes、随后的页脚是 shift + ⏎、第二次不问;答 3 → 文件不变、记 never、不再问;答 2 或在提问时关掉终端 → 记 later,再问一次后不再问;被拒绝(已有别的 Shift+Enter 绑定)→ 原样打印说明、不再问;SSH、`TERM=dumb`、`METACODES_NO_PROBE`、`METACODES_NO_TERMINAL_SETUP_OFFER`、子命令、`-p`/`--print`、任一标准流不是终端 → 不问,输出和关掉询问时一样,什么都不写;手动 `/terminal-setup` 之后不问,`--restore` 记 never,`--ask-again` 之后重新问;带 `tui_stub` 时交给新界面的 `METACODES_TUI_NEWLINE` 是设置后的状态 |
 | T45-T47 resize 打断按键 | ESC、resize、`[A` 在一次 ESC 等待内先后到达:反向搜索不被取消、transcript viewer 不被关掉,`[A` 不漏进输入框(#340);单按 Esc 不等下一个键就关 viewer(POSIX;ConPTY 无 SIGWINCH,T45/T46 跳过) |
 
 ## 已发现并修复的 bug

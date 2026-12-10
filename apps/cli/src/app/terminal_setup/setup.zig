@@ -28,6 +28,7 @@ const files = @import("files.zig");
 const vscode = @import("vscode.zig");
 const apple = @import("apple_terminal.zig");
 pub const newline = @import("newline.zig");
+const offer = @import("offer.zig");
 const input = @import("../../repl/input.zig");
 const TerminalEnv = @import("../../repl/tui/term.zig").TerminalEnv;
 
@@ -372,17 +373,41 @@ fn runIn(arena: std.mem.Allocator, ctx: Context, req: Request, out: *std.Io.Writ
         say(out, "Terminal setup needs metacodes' state directory for its backup and record, and none is set (--state-dir / METACODES_HOME / HOME).", .{});
         return .{ .outcome = .refused };
     }
-    return switch (target) {
-        .apple_terminal => installApple(arena, ctx, req.action == .preview, out),
+    const report: Report = switch (target) {
+        .apple_terminal => try installApple(arena, ctx, req.action == .preview, out),
         .vscode => |p| blk: {
             const path = try vscode.keybindingsPath(arena, ctx.env, p) orelse {
                 say(out, "Terminal: {s}. No home directory to find its keybindings.json under; pass it with --keybindings <file>.", .{p.display});
                 break :blk .{ .outcome = .refused };
             };
-            break :blk installVscode(arena, ctx, p.display, p.data_folder, path, req.action == .preview, out);
+            break :blk try installVscode(arena, ctx, p.display, p.data_folder, path, req.action == .preview, out);
         },
-        .keybindings => |path| installVscode(arena, ctx, "VS Code", null, path, req.action == .preview, out),
+        .keybindings => |path| try installVscode(arena, ctx, "VS Code", null, path, req.action == .preview, out),
     };
+    if (try offer.targetKey(arena, ctx.env, target)) |host| {
+        if (req.action == .preview) {
+            say(out, "{s}", .{try offer.status(arena, ctx.state_root, host)});
+        } else {
+            offer.settle(arena, ctx.state_root, host, .yes);
+        }
+    }
+    return report;
+}
+
+pub fn appleProfilesToMap(arena: std.mem.Allocator, ctx: Context) []const []const u8 {
+    if (builtin.os.tag != .macos or ctx.state_root.len == 0) return &.{};
+    const dir = setupDir(arena, ctx.state_root) catch return &.{};
+    util_fs.mkdirParents(dir) catch return &.{};
+    const work = workPath(arena, dir, "ask") catch return &.{};
+    defer files.remove(work);
+    const prefs = apple.Prefs.exportTo(arena, ctx.apple, work) catch return &.{};
+    const ready = switch (apple.plan(&prefs) catch return &.{}) {
+        .ready => |ready| ready,
+        .conflict, .not_saved, .unaddressable, .missing_profile => return &.{},
+    };
+    const names = arena.alloc([]const u8, ready.steps.len) catch return &.{};
+    for (ready.steps, names) |step, *name| name.* = step.profile;
+    return names;
 }
 
 /// The file a configuration path stands for: itself, or the file a link
@@ -721,6 +746,7 @@ fn restoreAll(arena: std.mem.Allocator, ctx: Context, target: ?Target, out: *std
     for (record.vscode) |entry| {
         if (try entryMatches(arena, ctx, entry, target)) matched += 1;
     }
+    try stopAsking(arena, ctx, target, record, has_apple);
     if (!has_apple and matched == 0) {
         const where = if (ctx.state_root.len > 0) try recordPath(arena, ctx.state_root) else "(no state directory)";
         if (target) |t| {
@@ -833,6 +859,16 @@ fn restoreAll(arena: std.mem.Allocator, ctx: Context, target: ?Target, out: *std
         outcome = .failed;
     };
     return .{ .outcome = outcome };
+}
+
+fn stopAsking(arena: std.mem.Allocator, ctx: Context, target: ?Target, record: Record, has_apple: bool) error{OutOfMemory}!void {
+    const named = if (target) |t| try offer.targetKey(arena, ctx.env, t) else try offer.hostKey(arena, ctx.env);
+    if (named) |host| offer.settle(arena, ctx.state_root, host, .never);
+    if (has_apple) offer.settle(arena, ctx.state_root, offer.apple_terminal_key, .never);
+    for (record.vscode) |entry| {
+        const folder = entry.product orelse continue;
+        if (try entryMatches(arena, ctx, entry, target)) offer.settle(arena, ctx.state_root, try offer.productKey(arena, folder), .never);
+    }
 }
 
 fn profileNames(arena: std.mem.Allocator, profiles: []const apple.Installed) error{OutOfMemory}![]const []const u8 {
@@ -1164,7 +1200,10 @@ test "run vscode: a conflicting binding and a broken file are left alone, withou
     try testing.expect(std.mem.indexOf(u8, h.report(), "already binds Shift+Enter") != null);
     try testing.expect(std.mem.indexOf(u8, h.report(), "\"text\": \"\\n\"") != null);
     try testing.expectEqualStrings(conflicting, try files.read(h.arena_state.allocator(), file));
-    try testing.expect(!files.exists(try h.join(&.{ "state", "terminal-setup" })));
+    var kept = try h.tmp.dir.openDir(testing.io, "state/terminal-setup", .{ .iterate = true });
+    defer kept.close(testing.io);
+    var kept_files = kept.iterate();
+    while (try kept_files.next(testing.io)) |entry| try testing.expectEqualStrings("offer.json", entry.name);
     try expectState(.{ .ctrl_j = .setup_available }, h.state(ctx));
 
     h.reset();

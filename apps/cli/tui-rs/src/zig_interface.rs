@@ -10,6 +10,7 @@ use crate::kernel::is_command_name;
 pub const CHOICE_ENV: &str = "METACODES_TUI";
 pub const ZIG_CHOICE: &str = "zig";
 pub const UPDATE_CHECK_OFF_ENV: &str = "METACODES_NO_UPDATE_CHECK";
+pub const TERMINAL_SETUP_OFFER_OFF_ENV: &str = "METACODES_NO_TERMINAL_SETUP_OFFER";
 pub const ZIG_ONLY_ENVS: [&str; 3] = [
     "METACODES_OPENAI_PROTOCOL",
     "METACODES_RECORD_DIR",
@@ -45,6 +46,7 @@ impl HandBack {
         command.args(&self.args).env(CHOICE_ENV, ZIG_CHOICE);
         if self.handed_over_as.is_some() {
             command.env(UPDATE_CHECK_OFF_ENV, "1");
+            command.env(TERMINAL_SETUP_OFFER_OFF_ENV, "1");
         }
         #[cfg(unix)]
         if let Some(name) = self.command_name() {
