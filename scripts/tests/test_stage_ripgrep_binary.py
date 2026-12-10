@@ -143,6 +143,9 @@ class RipgrepBundleStageTest(unittest.TestCase):
         for artifact in bundle.artifacts:
             validate_artifact_bytes(bundle_dir, artifact)
         validate_bundle_inventory(bundle_dir, bundle)
+        # Every Windows target runs a native rg, ARM64 included.
+        for target, arch in (("x86_64-windows", "x86_64"), ("aarch64-windows", "aarch64")):
+            self.assertEqual((arch,), bundle.artifact_for_target(target).architectures)
 
 
 if __name__ == "__main__":

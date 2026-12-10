@@ -21,6 +21,14 @@ empty `### Migration`.
   reuse the previously committed message bytes across saves and stream the
   resulting full session into the existing restore API.
 
+### Changed
+
+- The bundle's `bin/rg[.exe]` is ripgrep 16.0.0 (was 15.2.0), and
+  `runtime_assets` names version `16.0.0`, revision `669cb4c755`. An
+  `aarch64-windows` bundle gets ripgrep's native ARM64 `rg.exe`, which links
+  its C runtime statically, instead of the x86_64 one through Windows' x64
+  emulation.
+
 ### Fixed
 
 - A Host path in the Windows verbatim form (`\\?\C:\work`,
