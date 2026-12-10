@@ -2203,3 +2203,41 @@ fn a_providers_refresh_overtaken_by_the_sign_out_reports_the_list_asked_for_afte
         no_secret_in(&reported.join("\n"));
     });
 }
+
+#[test]
+fn a_session_left_unbound_by_a_logout_has_no_offer_in_use() {
+    locked(|| {
+        let mut boot = Boot::new()
+            .aimed_at_mock()
+            .file("keys/deepseek.json", r#"{"key":"sk-stored-old-6666"}"#);
+        boot.flags.provider = Some("deepseek".into());
+        let mut s = boot.start();
+        let offer = s.kernel().current_offer().expect("an offer in use");
+        let mut screen = Screen::on(&mut s);
+        screen.open_model(&mut s);
+        screen.gateway_answers(&mut s);
+        screen.key(&mut s, crossterm::event::KeyCode::Esc);
+        assert_eq!(screen.state.offer_in_use.as_deref(), Some(offer.as_str()));
+        screen.submit(&mut s, "/providers");
+        let listed = said(&screen).pop().unwrap_or_default();
+        assert_eq!(
+            listed.lines().filter(|l| l.starts_with("* ")).count(),
+            1,
+            "{listed}"
+        );
+        screen.submit(&mut s, "/logout deepseek");
+        assert!(screen.state.info.unbound.is_some(), "{:?}", said(&screen));
+        assert_eq!(s.kernel().route_summary(), None);
+        assert_eq!(s.kernel().current_offer(), None);
+        screen.submit(&mut s, "/providers");
+        let listed = said(&screen).pop().unwrap_or_default();
+        assert!(listed.contains("deepseek/"), "{listed}");
+        assert_eq!(
+            listed.lines().filter(|l| l.starts_with("* ")).count(),
+            0,
+            "{listed}"
+        );
+        assert_eq!(screen.state.offer_in_use, None);
+        no_secret_in(&said(&screen).join("\n"));
+    });
+}

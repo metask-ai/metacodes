@@ -603,6 +603,9 @@ impl UiState {
     }
 
     pub fn set_unbound(&mut self, reminder: Option<String>) {
+        if reminder.is_some() {
+            self.offer_in_use = None;
+        }
         self.info.unbound = reminder;
         self.info.started_without_metask_sign_in = false;
     }
