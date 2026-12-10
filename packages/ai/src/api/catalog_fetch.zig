@@ -17,6 +17,7 @@ const models_pages = @import("models_pages.zig");
 const auth_header = @import("auth_header.zig");
 const deadline_race = @import("deadline_race.zig");
 const util_time = @import("metacodes-base").util.time;
+const name_lookup = @import("platform").name_lookup;
 
 pub const FetchError = error{
     OutOfMemory,
@@ -135,7 +136,7 @@ fn exchange(
 ) FetchError!Answer {
     const uri = std.Uri.parse(request.url) catch return error.InvalidUrl;
 
-    var client = std.http.Client{ .allocator = allocator, .io = io };
+    var client = std.http.Client{ .allocator = allocator, .io = name_lookup.cancelable(io) };
     defer client.deinit();
 
     const credential = request.carried();

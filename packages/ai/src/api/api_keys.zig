@@ -219,7 +219,7 @@ fn exchange(
 ) FetchError![]u8 {
     const uri = std.Uri.parse(url) catch return error.InvalidUrl;
 
-    var http_client = std.http.Client{ .allocator = allocator, .io = io };
+    var http_client = std.http.Client{ .allocator = allocator, .io = platform.name_lookup.cancelable(io) };
     defer http_client.deinit();
 
     const auth_header = std.fmt.allocPrint(allocator, "Bearer {s}", .{bearer_token}) catch return error.RequestFailed;

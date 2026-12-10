@@ -3504,8 +3504,8 @@ with bytes a header cannot carry, a `base_url` the Metask profile refuses for
 The key reaches no result, diagnostic, log line or kept file. A call that
 names a route takes only that route's list, and forgets one of the other
 route this process holds; each fetch is bounded by one 5 s deadline for the
-whole list, pages included (a stalled DNS lookup is bounded by the
-resolver). Without `metask`, a call reads the last Metask list this process
+whole list, pages included (a name lookup that hangs ends at the deadline
+too, #1285). Without `metask`, a call reads the last Metask list this process
 has, as before, and a session `refresh` also keeps its answer on this
 machine.
 

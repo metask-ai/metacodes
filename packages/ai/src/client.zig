@@ -21,6 +21,7 @@ const provider_mod = @import("api/provider.zig");
 const liveness_reader = @import("api/liveness_reader.zig");
 const sync = @import("platform").sync;
 const rng = @import("platform").rng;
+const name_lookup = @import("platform").name_lookup;
 const connection_gate = @import("api/connection_gate.zig");
 const http_connection = @import("api/http_connection.zig");
 const models_pages = @import("api/models_pages.zig");
@@ -849,7 +850,7 @@ pub const Client = struct {
     ) Client {
         return .{
             .allocator = allocator,
-            .http_client = http.Client{ .allocator = allocator, .io = io },
+            .http_client = http.Client{ .allocator = allocator, .io = name_lookup.cancelable(io) },
             .credential = .{ .fixed = api_key },
             .model = model,
             .base_url = base_url_override orelse ANTHROPIC_API_URL,

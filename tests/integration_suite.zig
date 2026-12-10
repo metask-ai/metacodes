@@ -25,6 +25,7 @@ test {
     _ = @import("component/tls_body_resend_test.zig");
     _ = @import("component/http_bodyless_answer_test.zig");
     _ = @import("component/metask_listing_deadline_test.zig");
+    _ = @import("component/stalled_name_lookup_test.zig");
     _ = @import("component/connection_keepalive_test.zig");
     _ = @import("component/keep_server_open_test.zig");
     _ = @import("component/kg_transport_abort_test.zig");
