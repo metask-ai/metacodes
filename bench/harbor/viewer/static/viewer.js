@@ -42,14 +42,14 @@ const PRICE_SCHEDULES = [
 const BOARD_PRICE_SCHEDULES = [['auto', '跟随榜单口径'], ...PRICE_SCHEDULES];
 const PRICE_LABELS = Object.fromEntries(BOARD_PRICE_SCHEDULES);
 const MAX_TARGETS = 8;
-const COST_VIEWS = new Set(['overview', 'profile', 'task', 'job', 'trial', 'leaderboard', 'compare', 'trace']);
+const COST_VIEWS = new Set(['overview', 'profile', 'profile-jobs', 'task', 'job', 'trial', 'leaderboard', 'compare', 'trace']);
 
 const state = { auto: true, countdown: POLL_S, timer: null, busy: false, overviewDirty: false, live: false, poll: false,
   changes: null, stale: false,
 
   jobFilter: 'all', jobSymptom: 'all', jobSearch: '', suite: null, comparisons: new Map(), sort: { key: 'task', dir: 1 }, selected: new Set(),
   suitePick: null, profileSuite: 'all', profileModel: 'all', taskFilter: 'all', taskSearch: '', taskSort: 'default',
-  profileId: null, profileExpanded: false, selectedTaskKey: null, drawerClosed: false,
+  profileId: null, profileExpanded: false, profileToolsExpanded: false, selectedTaskKey: null, drawerClosed: false,
   overviewDetails: false, overviewFilter: 'all', overviewDiag: 'all', overviewSearch: '', overviewSort: 'recent', expandedGates: new Set(),
   priceSchedule: 'openrouter', boardPriceSchedule: 'auto',
   boardModel: {}, boardExpanded: {}, boardSelected: {}, boardPareto: {},
@@ -873,6 +873,7 @@ function route() {
   if (parts[0] === 'run' && parts[1]) return { view: 'run', name: parts[1] };
   if (parts[0] === 'profile' && parts[1] && parts[2] === 'task' && parts[3] && parts[4]) return { view: 'task', profile: parts[1], job: parts[3], task: parts[4], trial: parts[5] || null };
   if (parts[0] === 'profile' && parts[2] === 'compare' && parts[3]) return { view: 'compare', profile: parts[1], jobs: parts[3].split(',') };
+  if (parts[0] === 'profile' && parts[1] && parts[2] === 'jobs') return { view: 'profile-jobs', profile: parts[1] };
   if (parts[0] === 'profile' && parts[1]) return { view: 'profile', profile: parts[1] };
   if (parts[0] === 'job' && parts[1] && parts[2]) return { view: 'trial', job: parts[1], trial: parts[2] };
   if (parts[0] === 'job' && parts[1]) return { view: 'job', job: parts[1] };
@@ -974,6 +975,7 @@ async function render() {
     else if (r.view === 'run') node = await renderRun(r.name);
     else if (r.view === 'overview') node = await renderOverview();
     else if (r.view === 'profile') node = await renderProfile(r.profile);
+    else if (r.view === 'profile-jobs') node = await renderProfileJobs(r.profile);
     else if (r.view === 'task') node = await renderProfileTask(r.profile, r.job, r.task, r.trial);
     else if (r.view === 'job') node = await renderJob(r.job);
     else if (r.view === 'trial') node = await renderTrial(r.job, r.trial);
@@ -1036,6 +1038,7 @@ const ITEM_STATUS = { pending: '等待', running: '运行中', finished: '完成
 const profileActive = (b) => ['queued', 'running', 'cancelling'].includes(b.status);
 const profileName = (b) => b.name || b.default_name || b.id;
 const profileHref = (b) => '#/profile/' + encodeURIComponent(b.id);
+const profileJobsHref = (b) => profileHref(b) + '/jobs';
 const featuresText = (b) => (b.features || []).join(', ') || '未开启';
 const harnessSettingsText = (harness) => harness.settings_view
   ? harness.settings_view.map((x) => `${x.label} ${x.value === '' ? '（无）' : x.value}`).join(' · ') || 'harness 默认'
@@ -1097,7 +1100,7 @@ function deleteProfileButton(b) {
     if (current.view === 'overview') {
       state.overviewDirty = true;
       render();
-    } else if (current.view === 'profile' && current.profile === b.id) {
+    } else if ((current.view === 'profile' || current.view === 'profile-jobs') && current.profile === b.id) {
       location.hash = '#/';
     }
   } }, '删除 Profile');
@@ -1615,7 +1618,7 @@ async function renderOverview() {
           state.taskFilter = opts.filter || 'all';
           state.taskSort = opts.sort || 'default';
           state.profileExpanded = Boolean(opts.expanded);
-          location.hash = profileHref(p);
+          location.hash = (opts.filter || opts.sort) ? profileJobsHref(p) : profileHref(p);
         };
 
         const bodyRows = rows.map((p) => {
@@ -1849,46 +1852,47 @@ function authoritativePanel(b, groups, showModel) {
       h('tbody', {}, rows))));
 }
 
-async function renderProfile(id) {
-  navCurrent('overview');
-  const b = await api(withPrice('/api/profile?id=' + encodeURIComponent(id)));
-  if (state.profileId !== b.id) {
-    state.profileId = b.id;
-    state.selectedTaskKey = null;
-    state.drawerClosed = false;
-  }
-  state.live = profileActive(b);
-  $('#title').textContent = profileName(b);
-  crumbs([{ text: 'Profiles', href: '#/' }, { text: (versionLabel(b) || '—') + (b.features?.length ? ' · ' + b.features.join(', ') : '') }]);
-  const s = b.summary;
+function profileSubnav(b, activeTab, groups) {
+  const active = profileActive(b);
+  const taskCount = (b.tasks || []).length;
+  return h('nav', { class: 'profile-subnav', 'aria-label': 'Profile 视图导航' },
+    h('div', { class: 'profile-subnav-tabs' },
+      h('a', {
+        class: 'profile-subnav-tab',
+        href: profileHref(b),
+        'aria-current': activeTab === 'overview' ? 'page' : null,
+      }, '聚合数据'),
+      h('a', {
+        class: 'profile-subnav-tab',
+        href: profileJobsHref(b),
+        'aria-current': activeTab === 'jobs' ? 'page' : null,
+      },
+        active ? h('i', { class: 'live-dot' }) : null,
+        '作业与逐任务',
+        h('span', { class: 'subnav-count mono', text: `${groups.length} 作业 · ${taskCount} 题` }))),
+    h('div', { class: 'profile-subnav-actions' },
+      active ? h('span', { class: 'tag acc' }, h('i', { class: 'live-dot' }), PROFILE_STATUS[b.status] || b.status) : null,
+      activeTab === 'overview'
+        ? h('a', { class: 'button sm', href: profileJobsHref(b), text: '查看作业与逐任务 →' })
+        : h('a', { class: 'button sm', href: profileHref(b), text: '← 返回聚合数据' }),
+      activeTab === 'overview' && b.can_run
+        ? h('button', { type: 'button', class: 'button primary sm', onclick: () => createProfileJob(b) }, '创建作业')
+        : null));
+}
 
-  const suitesPresent = [...new Map(b.tasks.map((t) => [t.suite, t.suite_name || t.suite]))];
-  const modelsPresent = [...new Set(b.tasks.map((t) => t.model).filter(Boolean))];
+function profileScopeContext(b) {
+  const suitesPresent = [...new Map((b.tasks || []).map((t) => [t.suite, t.suite_name || t.suite]))];
+  const modelsPresent = [...new Set((b.tasks || []).map((t) => t.model).filter(Boolean))];
   const authCount = Object.values(b.authoritative || {}).reduce((n, models) => n + Object.keys(models).length, 0);
   const groups = groupedItems(b);
-  const authPanel = authoritativePanel(b, groups, b.models?.length > 1 || modelsPresent.length > 1);
-  const runningItems = b.items.filter((i) => i.status === 'running');
-  const latestGroup = groups[0];
-  const pendingItems = b.items.filter((i) => i.status === 'pending').length;
-  const activeProg = runningItems.map((runningItem) => {
-    const js = runningItem.job?.summary;
-    const planned = runningItem.job?.planned || (runningItem.tasks || []).length * (runningItem.attempts || 1);
-    const done = js ? js.trials - js.counts.running : 0;
-    const width = planned ? Math.min(100, 100 * done / planned) : 0;
-    return h('span', { class: 'prog-pill' },
-      h('strong', { text: runningItem.suite_name || runningItem.suite }),
-      h('span', { class: 'mono', text: `${done} / ${planned}` }),
-      h('span', { class: 'prog-bar' }, h('span', { width: width + '%' })),
-      js ? h('span', { class: 'pos mono', text: pct(js.first_pass_rate) }) : null);
-  });
   const suiteCounts = new Map();
-  for (const t of b.tasks) suiteCounts.set(t.suite, (suiteCounts.get(t.suite) || 0) + 1);
+  for (const t of b.tasks || []) suiteCounts.set(t.suite, (suiteCounts.get(t.suite) || 0) + 1);
 
-  return localView((redraw) => {
+  const resolve = (redraw) => {
     if (state.profileSuite && !suitesPresent.some(([sid]) => sid === state.profileSuite)) state.profileSuite = 'all';
     if (state.profileModel && !modelsPresent.includes(state.profileModel)) state.profileModel = 'all';
 
-    const scopedTasks = b.tasks
+    const scopedTasks = (b.tasks || [])
       .filter((t) => (state.profileSuite || 'all') === 'all' || t.suite === state.profileSuite)
       .filter((t) => (state.profileModel || 'all') === 'all' || t.model === state.profileModel);
     const scopedCounts = Object.fromEntries(ORDER.map((k) => [k, 0]));
@@ -1910,10 +1914,265 @@ async function renderProfile(id) {
       }
       if (mid !== 'all') {
         if (Array.isArray(b.by_model)) return b.by_model.find((m) => m.model === mid)?.summary || {};
-        return (b.models || []).length === 1 && b.models[0] === mid ? (s || {}) : {};
+        return (b.models || []).length === 1 && b.models[0] === mid ? (b.summary || {}) : {};
       }
-      return s;
+      return b.summary || {};
     })();
+
+    const chips = suitesPresent.length > 1 ? h('div', { class: 'chips', role: 'group', 'aria-label': '按评测集筛选' },
+      [['all', '全部', (b.tasks || []).length], ...suitesPresent.map(([sid, name]) => [sid, name, suiteCounts.get(sid) || 0])].map(([sid, name, cnt]) =>
+        h('button', { type: 'button', class: 'chip', 'aria-pressed': String((state.profileSuite || 'all') === sid),
+          onclick: () => { state.profileSuite = sid; redraw(); } }, name, ' ', h('span', { class: 'mono faint', text: String(cnt) })))) : null;
+    const modelChips = modelsPresent.length > 1 ? h('div', { class: 'chips', role: 'group', 'aria-label': '按模型筛选' },
+      [['all', '全部模型'], ...modelsPresent.map((x) => [x, x])].map(([mid, name]) => h('button', { type: 'button', class: 'chip', 'aria-pressed': String((state.profileModel || 'all') === mid),
+        onclick: () => { state.profileModel = mid; redraw(); } }, name))) : null;
+
+    return { scopedTasks, scopedCounts, scopeLabel, scopedSummary, chips, modelChips };
+  };
+
+  return { suitesPresent, modelsPresent, authCount, groups, resolve };
+}
+
+function normalizedToolStats(summary) {
+  const byName = summary?.tool_stats_by_name;
+  if (byName && typeof byName === 'object' && Object.keys(byName).length) {
+    const rows = Object.entries(byName)
+      .filter(([, st]) => st && (st.calls || 0) > 0)
+      .map(([name, st]) => ({
+        name,
+        calls: st.calls || 0,
+        errors: st.errors || 0,
+        usage_errors: st.usage_errors || 0,
+        command_exit_errors: st.command_exit_errors || 0,
+      }))
+      .sort((a, c) => c.calls - a.calls || c.errors - a.errors || a.name.localeCompare(c.name));
+    return { rows, complete: true };
+  }
+  const top = summary?.tool_error_top;
+  if (Array.isArray(top) && top.length) {
+    const rows = top
+      .filter((st) => st && (st.calls || 0) > 0)
+      .map((st) => ({
+        name: st.name,
+        calls: st.calls || 0,
+        errors: st.errors || 0,
+        usage_errors: st.usage_errors || 0,
+        command_exit_errors: st.command_exit_errors || 0,
+      }))
+      .sort((a, c) => c.calls - a.calls || c.errors - a.errors || a.name.localeCompare(c.name));
+    return { rows, complete: false };
+  }
+  return { rows: [], complete: true };
+}
+
+function cacheAndTokenPanel(summary, scopeLabel, b) {
+  const s = summary || {};
+  const inputTokens = s.input_tokens;
+  const cacheTokens = s.cache_tokens;
+  const cacheRate = s.cache_hit_rate ?? (inputTokens > 0 && cacheTokens != null ? cacheTokens / inputTokens : null);
+  const hasCache = cacheRate != null;
+  const clampedRate = hasCache ? Math.max(0, Math.min(1, cacheRate)) : null;
+  const uncachedTokens = inputTokens != null && cacheTokens != null ? Math.max(0, inputTokens - cacheTokens) : null;
+  const tokensPerTask = s.tokens_per_task ?? (s.token_trials > 0 && s.total_tokens != null ? s.total_tokens / s.token_trials : null);
+  const cacheTone = !hasCache ? null : cacheRate >= 0.7 ? 'pos' : cacheRate >= 0.4 ? null : 'warn';
+  const cacheGuide = !hasCache
+    ? '当前切片暂无 Prompt 缓存指标'
+    : cacheRate >= 0.7
+      ? '前缀稳定，缓存复用良好'
+      : cacheRate >= 0.4
+        ? '缓存命中中等，可排查系统提示或工具定义变动'
+        : '缓存命中偏低，建议检查上下文前缀是否频繁变化';
+
+  const cacheBlock = h('div', { class: 'agg-cache-hero' },
+    h('div', { class: 'agg-cache-head' },
+      h('div', {},
+        h('span', { class: 'agg-label', text: 'Prompt 缓存命中率' }),
+        h('strong', { class: 'agg-big-num' + (cacheTone ? ' ' + cacheTone : ''), text: hasCache ? pct(cacheRate) : (s.trials == null ? '—' : '未采集') })),
+      h('div', { class: 'agg-cache-meta' },
+        h('span', { class: 'muted', text: cacheGuide }),
+        (inputTokens != null || s.output_tokens != null)
+          ? h('span', { class: 'mono muted', text: [
+              inputTokens != null ? `缓存 ${compact(cacheTokens)} / 总输入 ${compact(inputTokens)}` : null,
+              s.output_tokens != null ? `输出 ${compact(s.output_tokens)}` : null,
+            ].filter(Boolean).join(' · ') })
+          : null)),
+    hasCache ? h('div', { class: 'cache-bar', role: 'img', 'aria-label': `Prompt 缓存命中率 ${pct(cacheRate)}` },
+      clampedRate > 0 ? h('span', { class: 'cache-hit', width: (clampedRate * 100) + '%', title: `缓存命中 ${compact(cacheTokens)}（${pct(cacheRate)}）` }) : null,
+      clampedRate < 1 ? h('span', { class: 'cache-miss', width: ((1 - clampedRate) * 100) + '%', title: `非缓存输入 ${compact(uncachedTokens)}（${pct(1 - clampedRate)}）` }) : null) : null,
+    hasCache ? h('div', { class: 'legend keys' },
+      h('span', { class: 'key' }, h('i', { class: 'cache-hit' }), `缓存命中 ${compact(cacheTokens)} · ${pct(cacheRate)}`),
+      h('span', { class: 'key' }, h('i', { class: 'cache-miss' }), `非缓存输入 ${compact(uncachedTokens)} · ${pct(1 - clampedRate)}`)) : null);
+
+  const kvGrid = h('div', { class: 'kv-grid' },
+    h('div', { class: 'kv-box' }, h('span', { text: '任务总 Token' }), h('strong', { text: compact(s.total_tokens) })),
+    h('div', { class: 'kv-box' }, h('span', { text: '单题均值 Token' }), h('strong', { text: compact(tokensPerTask) })),
+    h('div', { class: 'kv-box' }, h('span', { text: '初始输入均值' }), h('strong', { text: compact(s.initial_input_tokens_mean) })),
+    h('div', { class: 'kv-box' }, h('span', { text: `估算总成本（${b.pricing?.label || PRICE_LABELS[state.priceSchedule]}）` }), h('strong', { text: usd(s.cost_usd) })),
+    h('div', { class: 'kv-box' }, h('span', { text: '每题成本' }), h('strong', { text: usd(s.cost_per_task) })),
+    h('div', { class: 'kv-box' }, h('span', { text: '未通过成本占比' }),
+      h('strong', { class: s.non_pass_cost_share != null ? (s.non_pass_cost_share >= 0.6 ? 'neg' : s.non_pass_cost_share >= 0.4 ? 'warn' : null) : null, text: pct(s.non_pass_cost_share) })));
+
+  const comp = s.initial_composition_mean;
+  const compBlock = comp ? h('div', { class: 'agg-subblock' },
+    h('div', { class: 'agg-subhead' },
+      h('strong', { text: '初始上下文窗口组成' }),
+      h('span', { class: 'muted mono', text: `首轮均值 ${compact(partsTotal(comp))}` })),
+    stackBar(compositionSegments(comp)),
+    h('div', { class: 'legend keys' }, PARTS.map(([k, l]) => h('span', { class: 'key' }, h('i', { class: 'c-' + k }),
+      `${l} ${compact(comp[k])} · ${pct((comp[k] || 0) / Math.max(1, partsTotal(comp)))}`)))) : null;
+
+  return panel('缓存命中与 Token / 成本', scopeLabel,
+    h('div', { class: 'panel-body agg-panel-body' }, cacheBlock, kvGrid, compBlock));
+}
+
+function toolUsagePanel(summary, scopeLabel, redraw) {
+  const s = summary || {};
+  const { rows, complete } = normalizedToolStats(s);
+  const summedCalls = rows.reduce((acc, r) => acc + r.calls, 0);
+  const totalCalls = s.tool_exec_total ?? s.trajectory_tool_calls ?? summedCalls;
+  const totalForShare = Math.max(1, summedCalls || totalCalls || 1);
+  const maxCalls = Math.max(1, ...rows.map((r) => r.calls));
+  const execCollected = (s.tool_exec_total || 0) > 0;
+  const trajCollected = (s.trajectory_tool_calls || 0) > 0;
+
+  const kvGrid = h('div', { class: 'kv-grid' },
+    h('div', { class: 'kv-box' }, h('span', { text: '总工具调用' }), h('strong', { text: totalCalls > 0 || s.trials != null ? int(totalCalls) : '—' })),
+    h('div', { class: 'kv-box' }, h('span', { text: '工具执行成功率' }),
+      h('strong', { class: execCollected && s.tool_success_rate != null ? (s.tool_success_rate < 0.75 ? 'neg' : s.tool_success_rate < 0.9 ? 'warn' : 'pos') : null,
+        text: execCollected ? pct(s.tool_success_rate) : (s.trials == null ? '—' : '未采集') })),
+    h('div', { class: 'kv-box' }, h('span', { text: '参数准确度' }),
+      h('strong', { class: execCollected && (s.tool_usage_errors || 0) > 0 ? 'warn' : null,
+        text: execCollected ? pct(s.tool_accuracy_rate) : (s.trials == null ? '—' : '未采集') })),
+    h('div', { class: 'kv-box' }, h('span', { text: '冗余重复调用率' }),
+      h('strong', { class: trajCollected && (s.redundant_tool_call_rate ?? 0) >= 0.15 ? 'warn' : null,
+        text: trajCollected ? pct(s.redundant_tool_call_rate) : (s.trials == null ? '—' : '未采集') })),
+    h('div', { class: 'kv-box' }, h('span', { text: '单步恢复 / 错后通过' }),
+      h('strong', { text: `${s.tool_error_recovery_rate != null ? pct(s.tool_error_recovery_rate) : '—'} / ${s.error_to_pass_rate != null ? pct(s.error_to_pass_rate) : '—'}` })),
+    h('div', { class: 'kv-box' }, h('span', { text: '通过调用 P50 / P95' }),
+      h('strong', { text: s.tool_calls_per_pass_p50 != null ? `${fixed(s.tool_calls_per_pass_p50)} / ${fixed(s.tool_calls_per_pass_p95)}` : fixed(s.tool_calls_per_pass) })));
+
+  const LIMIT = 10;
+  const visibleRows = state.profileToolsExpanded ? rows : rows.slice(0, LIMIT);
+  const toolTable = rows.length
+    ? h('div', { class: 'agg-subblock' },
+        h('div', { class: 'agg-subhead' },
+          h('strong', { text: complete ? `各工具调用分布（共 ${rows.length} 种）` : `报错工具分布（${rows.length} 种）` }),
+          h('span', { class: 'muted', text: complete ? '按调用次数降序 · 蓝为成功，红为误用，黄为命令退出' : '仅含报错工具明细' })),
+        h('div', { class: 'table-scroll' }, h('table', { class: 'tool-usage-table' },
+          h('thead', {}, h('tr', {},
+            h('th', { text: '工具' }),
+            h('th', { text: '调用分布' }),
+            h('th', { class: 'num', text: '调用次数' }),
+            h('th', { class: 'num', text: '成功率' }),
+            h('th', { class: 'num', text: '报错明细' }))),
+          h('tbody', {}, visibleRows.map((item) => {
+            const okCount = Math.max(0, item.calls - item.errors);
+            const okRate = okCount / Math.max(1, item.calls);
+            const barScale = (100 * item.calls) / maxCalls;
+            const okW = barScale * (okCount / item.calls);
+            const usageW = barScale * ((item.usage_errors || 0) / item.calls);
+            const cmdW = Math.max(0, barScale - okW - usageW);
+            const errDetail = item.errors > 0
+              ? `${int(item.errors)} 错` + ((item.usage_errors || item.command_exit_errors)
+                  ? `（误用 ${int(item.usage_errors || 0)} · 退出 ${int(item.command_exit_errors || 0)}）`
+                  : '')
+              : '0';
+            return h('tr', {},
+              h('td', { class: 'mono', text: item.name }),
+              h('td', { class: 'tool-bar-cell' },
+                h('div', { class: 'tool-dist-bar', title: `${item.name}：调用 ${int(item.calls)}（${pct(item.calls / totalForShare, 1)}），成功 ${int(okCount)}，报错 ${int(item.errors)}` },
+                  okW > 0 ? h('span', { class: 't-ok', width: okW + '%' }) : null,
+                  usageW > 0 ? h('span', { class: 'u-err', width: usageW + '%' }) : null,
+                  cmdW > 0 ? h('span', { class: 'c-err', width: cmdW + '%' }) : null)),
+              h('td', { class: 'num mono' }, int(item.calls), h('span', { class: 'muted', text: ` (${pct(item.calls / totalForShare, 1)})` })),
+              h('td', { class: 'num mono ' + (okRate < 0.7 ? 'neg' : okRate < 0.9 ? 'warn' : 'pos'), text: pct(okRate, 1) }),
+              h('td', { class: 'num mono ' + (item.usage_errors > 0 ? 'neg' : item.errors > 0 ? 'warn' : 'muted'), text: errDetail }));
+          })))),
+        rows.length > LIMIT ? h('div', { class: 'agg-table-more' },
+          h('button', { type: 'button', class: 'button sm', onclick: () => { state.profileToolsExpanded = !state.profileToolsExpanded; redraw(); } },
+            state.profileToolsExpanded ? '收起到前 10 个工具' : `展开全部 ${rows.length} 个工具`)) : null)
+    : h('div', { class: 'muted', style: 'font-size:12px', text: '当前切片暂无轨迹工具明细。' });
+
+  const subParts = [
+    scopeLabel,
+    rows.length ? `${rows.length} 种工具` : null,
+    execCollected && (s.tool_exec_errors || 0) > 0 ? `${int(s.tool_exec_errors)} 次报错` : null,
+  ].filter(Boolean).join(' · ');
+
+  return panel('工具使用情况', subParts,
+    h('div', { class: 'panel-body agg-panel-body' }, kvGrid, toolTable));
+}
+
+function profileSettingsPanel(b, redraw) {
+  const nameInput = h('input', { type: 'text', maxlength: 80, value: b.name || '', placeholder: b.default_name || b.id, 'aria-label': 'Profile名称' });
+  const renameFeedback = h('span', { class: 'muted', role: 'status' });
+  const closeRename = () => { state.editing = false; renameForm.hidden = true; nameRow.hidden = false; };
+  const renameForm = h('form', { class: 'rename', hidden: true },
+    nameInput, h('button', { type: 'submit', class: 'button primary' }, '保存'),
+    h('button', { type: 'button', class: 'button', onclick: closeRename }, '取消'), renameFeedback);
+  renameForm.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeRename(); });
+  renameForm.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    renameFeedback.textContent = '正在保存…';
+    try { await api('/api/profile/rename', { id: b.id, name: nameInput.value }); render(); }
+    catch (error) { renameFeedback.textContent = error.message; }
+  });
+  const nameRow = h('span', { class: 'rename' }, h('span', { text: b.name || '未命名（按版本和高级功能命名）' }),
+    b.can_run ? h('button', { type: 'button', class: 'button sm', onclick: () => {
+      state.editing = true; nameRow.hidden = true; renameForm.hidden = false; nameInput.focus(); nameInput.select();
+    } }, '重命名') : null);
+  const m = b.metacodes || {};
+  const details = h('details', {
+    class: 'panel profile-settings-panel',
+    open: state.profileExpanded ? true : null,
+    ontoggle: (event) => { state.profileExpanded = Boolean(event.currentTarget.open); },
+  },
+    h('summary', { class: 'panel-heading profile-settings-summary' },
+      h('h2', {}, 'Profile 设置与冻结信息',
+        h('small', { text: [
+          b.concurrency_setting ? '全局' + concurrencyText(b.concurrency_setting.concurrency, b.concurrency_setting.auto_concurrency) : null,
+          `自动重跑：${(b.global_auto_rerun || b.auto_rerun_invalid) ? '开' : '关'}`,
+          versionLabel(b) || null,
+        ].filter(Boolean).join(' · ') }))),
+    h('div', { class: 'panel-body' },
+      h('dl', { class: 'kv' },
+        h('dt', { text: '名称' }), h('dd', {}, nameRow, renameForm),
+        h('dt', { text: '全局并发数' }), h('dd', {}, concurrencyControl(b.concurrency_setting, b.can_run, redraw)),
+        h('dt', { text: '自动重跑' }), h('dd', {}, b.global_auto_rerun ? '全局已开启' : autoRerunControl(b.auto_rerun_invalid, b.can_run, b.id)),
+        h('dt', { text: '编号' }), h('dd', { class: 'mono', text: b.id }),
+        ...(b.harness ? [
+          h('dt', { text: 'Harness' }), h('dd', {}, h('b', { class: 'mono', text: b.harness.label }),
+            h('span', { class: 'muted', text: ' · Harbor 内置 agent，按版本和 agent 设置冻结' })),
+          h('dt', { text: 'Agent 设置' }), h('dd', { class: 'mono', text: harnessSettingsText(b.harness) })] : [
+          h('dt', { text: 'metacodes 版本' }), h('dd', {}, h('b', { class: 'mono', text: m.label || '—' }), m.release ? h('span', { class: 'muted', text: ' · 发行包 ' + m.release }) : null),
+          h('dt', { text: '冻结' }), h('dd', { class: 'mono', text: m.digest ? `内容摘要 ${m.digest}${m.commit ? ' · commit ' + m.commit : ''}` : '—' }),
+          h('dt', { text: '二进制 SHA-256' }), h('dd', { class: 'mono', text: m.binary_sha256 || '—' }),
+          h('dt', { text: '冻结副本' }), h('dd', { class: 'mono', text: m.bundle || '—' })]),
+        h('dt', { text: '高级功能' }), h('dd', { class: 'mono', text: featuresText(b) }),
+        h('dt', { text: '模型' }), h('dd', { text: (b.models || []).join('、') || '—' }),
+        h('dt', { text: '时间' }), h('dd', { text: `创建 ${when(b.created_at)} · 最近运行 ${when(b.last_run_at)}` })),
+      b.can_run ? h('div', { class: 'row-actions', style: 'margin-top:14px;padding-top:12px;border-top:1px solid var(--rule)' }, profileActions(b)) : null));
+  return details;
+}
+
+async function renderProfile(id) {
+  navCurrent('overview');
+  const b = await api(withPrice('/api/profile?id=' + encodeURIComponent(id)));
+  if (state.profileId !== b.id) {
+    state.profileId = b.id;
+    state.profileToolsExpanded = false;
+    state.selectedTaskKey = null;
+    state.drawerClosed = false;
+  }
+  state.live = profileActive(b);
+  $('#title').textContent = profileName(b);
+  crumbs([{ text: 'Profiles', href: '#/' }, { text: (versionLabel(b) || '—') + (b.features?.length ? ' · ' + b.features.join(', ') : '') }]);
+
+  const ctx = profileScopeContext(b);
+  const { suitesPresent, authCount, groups } = ctx;
+
+  return localView((redraw) => {
+    const { scopedTasks, scopedCounts, scopeLabel, scopedSummary, chips, modelChips } = ctx.resolve(redraw);
 
     const visibleSuites = (b.by_suite || [])
       .filter((entry) => (state.profileSuite || 'all') === 'all' || entry.suite === state.profileSuite)
@@ -1922,20 +2181,16 @@ async function renderProfile(id) {
         score: profileSuiteSlice(b, entry.suite, state.profileModel) || {},
       }));
 
-    const chips = suitesPresent.length > 1 ? h('div', { class: 'chips', role: 'group', 'aria-label': '按评测集筛选' },
-      [['all', '全部', b.tasks.length], ...suitesPresent.map(([sid, name]) => [sid, name, suiteCounts.get(sid) || 0])].map(([sid, name, cnt]) =>
-        h('button', { type: 'button', class: 'chip', 'aria-pressed': String((state.profileSuite || 'all') === sid),
-          onclick: () => { state.profileSuite = sid; redraw(); } }, name, ' ', h('span', { class: 'mono faint', text: String(cnt) })))) : null;
-    const modelChips = modelsPresent.length > 1 ? h('div', { class: 'chips', role: 'group', 'aria-label': '按模型筛选' },
-      [['all', '全部模型'], ...modelsPresent.map((x) => [x, x])].map(([mid, name]) => h('button', { type: 'button', class: 'chip', 'aria-pressed': String((state.profileModel || 'all') === mid),
-        onclick: () => { state.profileModel = mid; redraw(); } }, name))) : null;
-
-    const statusPills = h('div', { class: 'stat-pills', role: 'group', 'aria-label': '按首次结局筛选' },
-      h('button', { type: 'button', class: 'stat-pill' + ((state.taskFilter || 'all') === 'all' ? ' on' : ''),
-        onclick: () => { state.taskFilter = 'all'; redraw(); } }, '全部 ', h('b', { text: String(scopedTasks.length) })),
-      ...ORDER.filter((k) => scopedCounts[k] > 0 || state.taskFilter === k).map((k) =>
-        h('button', { type: 'button', class: 'stat-pill' + (state.taskFilter === k ? ' on' : ''),
-          onclick: () => { state.taskFilter = state.taskFilter === k ? 'all' : k; redraw(); } },
+    const openJobsWithFilter = (filterKey) => {
+      state.taskFilter = filterKey || 'all';
+      location.hash = profileJobsHref(b);
+    };
+    const statusPills = h('div', { class: 'stat-pills', role: 'group', 'aria-label': '按首次结局进入逐任务' },
+      h('button', { type: 'button', class: 'stat-pill', title: '前往作业与逐任务页面查看全部题目',
+        onclick: () => openJobsWithFilter('all') }, '全部 ', h('b', { text: String(scopedTasks.length) })),
+      ...ORDER.filter((k) => scopedCounts[k] > 0).map((k) =>
+        h('button', { type: 'button', class: 'stat-pill', title: `前往作业与逐任务页面筛选「${STATUS[k]}」题目`,
+          onclick: () => openJobsWithFilter(k) },
           h('i', { class: 'dot s-' + k }), STATUS[k] + ' ', h('b', { text: String(scopedCounts[k]) }))));
 
     const heroHl = suiteRateHeadline(scopedSummary);
@@ -1949,13 +2204,17 @@ async function renderProfile(id) {
     const execInterp = interpretExecutionEfficiency(scopedSummary, Boolean(topTool));
     const applyProfileAction = (act) => {
       if (!act) return;
-      if (act.filter) state.taskFilter = state.taskFilter === act.filter ? 'all' : act.filter;
-      if (act.sort) state.taskSort = act.sort;
-      if (act.expanded) state.profileExpanded = true;
-      redraw();
       if (act.filter || act.sort) {
-        const tbl = document.querySelector('.task-table');
-        if (tbl && typeof tbl.scrollIntoView === 'function') tbl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        if (act.filter) state.taskFilter = act.filter;
+        if (act.sort) state.taskSort = act.sort;
+        location.hash = profileJobsHref(b);
+        return;
+      }
+      if (act.expanded) {
+        state.profileExpanded = true;
+        redraw();
+        const settingsEl = typeof document !== 'undefined' ? document.querySelector('.profile-settings-panel') : null;
+        if (settingsEl && typeof settingsEl.scrollIntoView === 'function') settingsEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       }
     };
     const ribbonKpi = (label, value, sub, opts = {}) => {
@@ -2138,10 +2397,7 @@ async function renderProfile(id) {
       ),
     ];
 
-    const anomalies = computeAnomalies(scopedSummary, visibleSuites, (filter) => {
-      state.taskFilter = state.taskFilter === filter ? 'all' : filter;
-      redraw();
-    });
+    const anomalies = computeAnomalies(scopedSummary, visibleSuites);
     const radarStrip = anomalies.length
       ? h('div', { class: 'anomaly-radar', role: 'region', 'aria-label': '自动异常诊断雷达' },
           anomalies.map((item) => {
@@ -2162,7 +2418,7 @@ async function renderProfile(id) {
       : h('div', { class: 'radar-ok' },
           h('span', {
             text: (scopedSummary.counts?.fail || 0) > 0 || (scopedSummary.counts?.partial || 0) > 0
-              ? '✓ 样本可信且无系统性异常 · 下一步：按失败/部分分筛选下方任务，逐题复盘能力短板'
+              ? '✓ 样本可信且无系统性异常 · 下一步：前往「作业与逐任务」页按失败/部分分逐题复盘能力短板'
               : '✓ 当前切片未触发显著异常（样本、成本、工具、超时与服务通道均健康）· 可用于基线对比',
           }));
 
@@ -2210,6 +2466,11 @@ async function renderProfile(id) {
           h('span', { class: 'ov-metric-main' + (invRatio >= 0.25 ? ' neg' : invRatio >= 0.15 ? ' warn' : ''), text: invCount > 0 ? `${int(invCount)} (${pct(invRatio)})` : '0' }),
           score.provider_invalid_trials ? h('span', { class: 'ov-metric-sub', text: `Provider ${int(score.provider_invalid_trials)}` }) : null),
         h('td', { class: 'num ov-metric-cell' },
+          h('span', { class: 'ov-metric-main', text: pct(score.cache_hit_rate) }),
+          score.initial_input_tokens_mean != null
+            ? h('span', { class: 'ov-metric-sub', text: `初始 ${compact(score.initial_input_tokens_mean)}` })
+            : null),
+        h('td', { class: 'num ov-metric-cell' },
           h('span', { class: 'ov-metric-main', text: usd(score.cost_per_pass ?? score.cost_per_task) }),
           score.non_pass_cost_share != null
             ? h('span', { class: 'ov-metric-sub' + (score.non_pass_cost_share >= 0.6 ? ' neg' : score.non_pass_cost_share >= 0.4 ? ' warn' : ''), text: `浪费 ${pct(score.non_pass_cost_share)}` })
@@ -2229,8 +2490,21 @@ async function renderProfile(id) {
     });
 
     const priceBar = priceStrip(b.costs_by_schedule, b.pricing?.schedule || state.priceSchedule, 'cost_per_task');
-    const diagnostics = h('details', { class: 'profile-diagnostics', 'data-key': 'profile-diagnostics-' + b.id },
-      h('summary', {}, '指标与诊断', anomalies.length ? h('span', { class: 'warn', text: `${anomalies.length} 项异常` }) : null),
+    const banner = h('section', { class: 'profile-banner', 'aria-label': authCount ? '权威评测汇总' : 'Profile 聚合数据' },
+      (chips || modelChips || authCount) ? h('div', { class: 'banner-scope-bar' },
+        h('div', { class: 'banner-scope-groups' }, chips, modelChips),
+        authCount ? h('span', { class: 'tag pos', text: `已指定 ${authCount} 项权威评测` }) : null) : null,
+      h('div', { class: 'suite-dist-bar' },
+        h('div', { class: 'suite-dist-top' },
+          h('div', { class: 'profile-score' },
+            hasPartialCredit(scopedSummary) ? null : h('span', { text: '有效通过率' }),
+            h('strong', { text: heroHl.main }),
+            h('small', { text: heroHl.sub })),
+          h('span', { class: 'muted', style: 'font-size:12px', text: `${scopeLabel} · ${scopedTasks.length} 道题` })),
+        outcomeBar(scopedCounts, scopedTasks.length, true),
+        h('div', { class: 'suite-dist-pills-row' },
+          statusPills,
+          scopedTasks.length ? h('span', { class: 'muted', style: 'font-size:11.5px', text: '点击状态前往逐任务明细 →' }) : null)),
       h('div', { class: 'kpi-ribbon' },
         h('div', { class: 'ribbon-zone agent' },
           h('div', { class: 'ribbon-zone-hd' },
@@ -2243,158 +2517,125 @@ async function renderProfile(id) {
             h('small', { text: '独立于 Harness 能力' })),
           h('div', { class: 'ribbon-kpis' }, ...providerRibbonKpis))),
       priceBar ? h('div', { class: 'ribbon-price-row' }, priceBar) : null,
-      radarStrip,
-      h('div', { class: 'suite-matrix-section' },
-        suiteRows.length ? h('div', { class: 'table-scroll' },
-          h('table', { class: 'suite-table' },
-            h('thead', {}, h('tr', {},
-              h('th', { text: '评测集（点击筛选）' }),
-              h('th', { class: 'num', text: '有效通过率 / 均分' }),
-              h('th', { text: '结局分布' }),
-              h('th', { class: 'num', text: '失败 / 超时' }),
-              h('th', { class: 'num', text: '无效样本' }),
-              h('th', { class: 'num', text: '通过成本 / 浪费' }),
-              h('th', { class: 'num', text: '工具热点 / 轮数' }))),
-            h('tbody', {}, ...suiteRows))) : null),
-      toolHotspotPanel(scopedSummary, scopeLabel));
+      radarStrip);
 
-    const banner = h('section', { class: 'profile-banner', 'aria-label': authCount ? '权威评测汇总' : '各题最新结果' },
-      (chips || modelChips || authCount) ? h('div', { class: 'banner-scope-bar' },
-        h('div', { class: 'banner-scope-groups' }, chips, modelChips),
-        authCount ? h('span', { class: 'tag pos', text: `已指定 ${authCount} 项权威评测` }) : null) : null,
-      h('div', { class: 'suite-dist-bar' },
-        h('div', { class: 'profile-score' },
-          hasPartialCredit(scopedSummary) ? null : h('span', { text: '有效通过率' }),
-          h('strong', { text: heroHl.main }),
-          h('small', { text: heroHl.sub })),
-        h('span', { class: 'muted', text: '首次结局分布' }),
-        outcomeBar(scopedCounts, scopedTasks.length, true),
-        statusPills),
-      diagnostics);
+    const aggGrid = h('div', { class: 'profile-agg-grid' },
+      cacheAndTokenPanel(scopedSummary, scopeLabel, b),
+      toolUsagePanel(scopedSummary, scopeLabel, redraw));
 
-    const jobsStrip = h('section', { class: 'jobs-strip' },
-      h('div', { class: 'jobs-strip-left' },
-        h('span', { class: profileActive(b) ? 'tag acc' : 'tag' },
-          profileActive(b) ? h('i', { class: 'live-dot' }) : null,
-          latestGroup ? `${latestGroup.label} · ${PROFILE_STATUS[b.status] || b.status}` : `${groups.length} 个作业`),
-        ...activeProg,
-        h('span', { class: 'muted', style: 'font-size:12px', text: [
-          pendingItems ? `队列剩余 ${pendingItems} 项` : `共 ${groups.length} 个作业`,
-          authCount ? `已设 ${authCount} 项权威` : null,
-          b.concurrency_setting ? '全局' + concurrencyText(b.concurrency_setting.concurrency, b.concurrency_setting.auto_concurrency) : null,
-          `自动重跑：${(b.global_auto_rerun || b.auto_rerun_invalid) ? '开' : '关'}`,
-        ].filter(Boolean).join(' · ') })),
-      h('div', { class: 'row-actions', style: 'flex-wrap:wrap' },
-        canRerunInvalid(b)
-          ? h('button', { type: 'button', class: 'button sm', onclick: (event) => rerunInvalid(b, event.currentTarget) }, '重跑无效的题') : null,
-        b.can_run ? h('button', { type: 'button', class: 'button primary sm', onclick: () => createProfileJob(b) }, '创建作业') : null,
-        h('button', { type: 'button', class: 'button sm', 'aria-expanded': String(state.profileExpanded),
-          onclick: () => { state.profileExpanded = !state.profileExpanded; redraw(); } },
-          state.profileExpanded ? '收起作业 / 设置 / 诊断 ▴' : `展开作业 (${groups.length}) / 设置 / 诊断 ▾`)));
+    const suiteMatrixPanel = suiteRows.length
+      ? panel('评测集聚合', suitesPresent.length > 1 ? `${suiteRows.length} 个评测集 · 点击一行按评测集筛选聚合数据` : `${suiteRows.length} 个评测集`,
+          h('div', { class: 'table-scroll' },
+            h('table', { class: 'suite-table' },
+              h('thead', {}, h('tr', {},
+                h('th', { text: suitesPresent.length > 1 ? '评测集（点击筛选）' : '评测集' }),
+                h('th', { class: 'num', text: '有效通过率 / 均分' }),
+                h('th', { text: '结局分布' }),
+                h('th', { class: 'num', text: '失败 / 超时' }),
+                h('th', { class: 'num', text: '无效样本' }),
+                h('th', { class: 'num', text: '缓存命中' }),
+                h('th', { class: 'num', text: '通过成本 / 浪费' }),
+                h('th', { class: 'num', text: '工具热点 / 轮数' }))),
+              h('tbody', {}, ...suiteRows))))
+      : null;
 
-    const buildExpanded = () => {
-      const nameInput = h('input', { type: 'text', maxlength: 80, value: b.name || '', placeholder: b.default_name || b.id, 'aria-label': 'Profile名称' });
-      const renameFeedback = h('span', { class: 'muted', role: 'status' });
-      const closeRename = () => { state.editing = false; renameForm.hidden = true; nameRow.hidden = false; };
-      const renameForm = h('form', { class: 'rename', hidden: true },
-        nameInput, h('button', { type: 'submit', class: 'button primary' }, '保存'),
-        h('button', { type: 'button', class: 'button', onclick: closeRename }, '取消'), renameFeedback);
-      renameForm.addEventListener('keydown', (event) => { if (event.key === 'Escape') closeRename(); });
-      renameForm.addEventListener('submit', async (event) => {
-        event.preventDefault();
-        renameFeedback.textContent = '正在保存…';
-        try { await api('/api/profile/rename', { id: b.id, name: nameInput.value }); render(); }
-        catch (error) { renameFeedback.textContent = error.message; }
-      });
-      const nameRow = h('span', { class: 'rename' }, h('span', { text: b.name || '未命名（按版本和高级功能命名）' }),
-        b.can_run ? h('button', { type: 'button', class: 'button sm', onclick: () => {
-          state.editing = true; nameRow.hidden = true; renameForm.hidden = false; nameInput.focus(); nameInput.select();
-        } }, '重命名') : null);
-      const m = b.metacodes || {};
-      const infoPanel = panel('Profile 设置与冻结信息', null, h('div', { class: 'panel-body' },
-        h('dl', { class: 'kv' },
-          h('dt', { text: '名称' }), h('dd', {}, nameRow, renameForm),
-          h('dt', { text: '全局并发数' }), h('dd', {}, concurrencyControl(b.concurrency_setting, b.can_run, redraw)),
-          h('dt', { text: '自动重跑' }), h('dd', {}, b.global_auto_rerun ? '全局已开启' : autoRerunControl(b.auto_rerun_invalid, b.can_run, b.id)),
-          h('dt', { text: '编号' }), h('dd', { class: 'mono', text: b.id }),
-          ...(b.harness ? [
-            h('dt', { text: 'Harness' }), h('dd', {}, h('b', { class: 'mono', text: b.harness.label }),
-              h('span', { class: 'muted', text: ' · Harbor 内置 agent，按版本和 agent 设置冻结' })),
-            h('dt', { text: 'Agent 设置' }), h('dd', { class: 'mono', text: harnessSettingsText(b.harness) })] : [
-            h('dt', { text: 'metacodes 版本' }), h('dd', {}, h('b', { class: 'mono', text: m.label || '—' }), m.release ? h('span', { class: 'muted', text: ' · 发行包 ' + m.release }) : null),
-            h('dt', { text: '冻结' }), h('dd', { class: 'mono', text: m.digest ? `内容摘要 ${m.digest}${m.commit ? ' · commit ' + m.commit : ''}` : '—' }),
-            h('dt', { text: '二进制 SHA-256' }), h('dd', { class: 'mono', text: m.binary_sha256 || '—' }),
-            h('dt', { text: '冻结副本' }), h('dd', { class: 'mono', text: m.bundle || '—' })]),
-          h('dt', { text: '高级功能' }), h('dd', { class: 'mono', text: featuresText(b) }),
-          h('dt', { text: '模型' }), h('dd', { text: (b.models || []).join('、') || '—' }),
-          h('dt', { text: '时间' }), h('dd', { text: `创建 ${when(b.created_at)} · 最近运行 ${when(b.last_run_at)}` })),
-        b.can_run ? h('div', { class: 'row-actions', style: 'margin-top:14px;padding-top:12px;border-top:1px solid var(--rule)' }, profileActions(b)) : null));
+    const allMetricsPanel = h('details', { class: 'panel profile-all-metrics', 'data-key': 'profile-metrics-' + b.id },
+      h('summary', { class: 'panel-heading profile-settings-summary' },
+        h('h2', {}, '全部 Agent / Harness 与 Provider 指标明细', h('small', { text: scopeLabel }))),
+      h('div', { class: 'panel-body' },
+        separatedMetricsZones(scopedSummary, [
+          metric('队列', progressText(b), PROFILE_STATUS[b.status] || b.status),
+          metric('无效', int(scopedSummary.counts?.invalid || 0), scopedSummary.provider_invalid_trials ? `其中 Provider 侧 ${int(scopedSummary.provider_invalid_trials)}` : null),
+          scopedSummary.budget_exhausted ? metric('预算用完', int(scopedSummary.budget_exhausted)) : null,
+        ])));
 
-      const diagBody = h('div', { class: 'panel-body', style: 'display:flex;flex-direction:column;gap:14px' },
-        s.initial_composition_mean ? h('div', {},
-          stackBar(compositionSegments(s.initial_composition_mean)),
-          h('div', { class: 'legend keys' }, PARTS.map(([k, l]) => h('span', { class: 'key' }, h('i', { class: 'c-' + k }),
-            `${l} ${compact(s.initial_composition_mean[k])} · ${pct((s.initial_composition_mean[k] || 0) / Math.max(1, partsTotal(s.initial_composition_mean)))}`)))) : null,
-        h('div', { class: 'diag-split' },
-          h('div', { class: 'diag-box agent' },
-            h('div', { class: 'diag-box-hd' }, h('span', { text: 'Agent / Harness 诊断摘要' }), h('small', { text: '轨迹、工具与成本效率' })),
-            h('div', { class: 'kv-grid' },
-              h('div', { class: 'kv-box' }, h('span', { text: '工具执行成功率' }), h('strong', { text: s.tool_exec_total > 0 ? pct(s.tool_success_rate) : '未采集' })),
-              h('div', { class: 'kv-box' }, h('span', { text: '重复调用率' }), h('strong', { text: (s.trajectory_tool_calls || 0) > 0 ? pct(s.redundant_tool_call_rate) : '未采集' })),
-              h('div', { class: 'kv-box' }, h('span', { text: '未通过成本占比' }), h('strong', { text: pct(s.non_pass_cost_share) })))),
-          h('div', { class: 'diag-box provider' },
-            h('div', { class: 'diag-box-hd' }, h('span', { text: 'Provider / 模型服务基线' }), h('small', { text: '独立于 Harness 能力' })),
-            h('div', { class: 'kv-grid' },
-              h('div', { class: 'kv-box' }, h('span', { text: '生成 TPS' }), h('strong', { text: tps(s.tps) })),
-              h('div', { class: 'kv-box' }, h('span', { text: 'TTFT 均值 / P95' }), h('strong', { text: `${ttft(s.ttft_ms)} / ${ttft(s.ttft_p95_ms)}` })),
-              h('div', { class: 'kv-box' }, h('span', { text: '服务错误 / 中断率' }), h('strong', { text: s.request_service_error_rate != null ? pct(s.request_service_error_rate, 1) : '未采集' }))))),
-        h('details', { class: 'call', 'data-key': 'profile-metrics' }, h('summary', { text: '展开全部 Agent / Harness 与 Provider 指标' }),
-          h('div', { style: 'padding:12px 14px' },
-            separatedMetricsZones(s, [
-              metric('队列', progressText(b), PROFILE_STATUS[b.status] || b.status),
-              metric('无效', int(s.counts.invalid), s.provider_invalid_trials ? `其中 Provider 侧 ${int(s.provider_invalid_trials)}` : null),
-              s.budget_exhausted ? metric('预算用完', int(s.budget_exhausted)) : null,
-            ]))));
-      const diagPanel = panel('完整诊断与初始上下文组成', `初始均值 ${compact(s.initial_input_tokens_mean)}`, diagBody);
+    return [
+      profileSubnav(b, 'overview', groups),
+      banner,
+      aggGrid,
+      toolHotspotPanel(scopedSummary, scopeLabel),
+      suiteMatrixPanel,
+      modelsPanel(b, redraw),
+      allMetricsPanel,
+      profileSettingsPanel(b, redraw),
+    ];
+  });
+}
 
-      const itemRow = (item, index) => {
-        const j = item.job; const js = j?.summary;
-        const href = item.local_run ? '#/run/' + encodeURIComponent(item.run) : j ? '#/job/' + encodeURIComponent(j.name) : null;
-        const finishedJob = j && !j.running && !['pending', 'running'].includes(item.status);
-        const canPin = b.can_run && finishedJob && !item.resumed_runs?.length;
-        const pinned = item.authoritative && !item.resumed_runs?.length;
-        const authBtn = canPin ? h('button', {
-          type: 'button',
-          class: item.authoritative ? 'button' : 'button accent',
-          title: item.authoritative ? '取消此评测的权威指定，恢复按最新运行合并' : '将此评测结果设为该评测维度的权威数据',
-          onclick: (e) => {
-            e.stopPropagation();
-            setAuthoritative(b.id, item.suite, item.model ?? null, item.authoritative ? null : j.name, e.currentTarget);
-          },
-        }, item.authoritative ? '取消权威' : '设为权威') : null;
-        return h('tr', { class: [href ? 'link' : null, pinned ? 'ours' : null].filter(Boolean).join(' ') || null, onclick: href ? () => { location.hash = href; } : null },
-          h('td', {}, href ? link(href, item.suite_name || item.suite) : h('span', { text: item.suite_name || item.suite }),
-            pinned ? h('span', { class: 'tag pos', style: 'margin-left:6px', text: '权威' }) : null,
-            h('span', { class: 'sub', text: [item.category_name, `${(item.tasks || []).length} 道题`,
-              item.concurrency ? concurrencyText(item.concurrency, item.auto_concurrency && ['pending', 'running'].includes(item.status)) : null,
-              item.resume_tasks_count && ['pending', 'running'].includes(item.status) ? `继续剩余 ${item.resume_tasks_count} 道题` : null,
-              item.auto_rerun ? `自动重跑无效的题 第 ${item.auto_rerun} 轮` : null,
-              skippedFeatures(b, item).length ? `本次未开启 ${skippedFeatures(b, item).join(', ')}` : null].filter(Boolean).join(' · ') })),
-          h('td', { text: item.model || '—' }),
-          h('td', {}, h('span', { text: item.status === 'running' && item.cancel_requested ? '正在停止' : ITEM_STATUS[item.status] || item.status }), item.error ? h('span', { class: 'sub flag', text: item.error }) : null,
-            item.auto_rerun_error ? h('span', { class: 'sub flag', text: item.auto_rerun_error }) : null),
-          h('td', { class: 'num', text: js ? `${js.trials - js.counts.running} / ${j.planned}` : `0 / ${(item.tasks || []).length * (item.attempts || 1)}` }),
-          h('td', {}, js ? outcomeBar(js.counts, js.trials) : dash()),
-          h('td', { class: 'num', text: js ? pct(js.first_pass_rate) : '—' }),
-          h('td', { class: 'num', text: js ? compact(js.total_tokens) : '—' }),
-          h('td', { class: 'num', text: j ? dur(j.wall_s) : '—' }),
-          b.can_run ? h('td', { class: 'pinned' }, h('div', { class: 'row-actions' }, authBtn, itemActions(b, index), finishedJob ? h('button', { class: 'button', onclick: (e) => { e.stopPropagation(); deleteJob(j, e.currentTarget); } }, '删除结果') : null)) : null);
-      };
-      const itemHeads = ['评测集', '模型', '状态', '完成', '结局分布', '首次满分率', '总 Token', '用时', ...(b.can_run ? ['操作'] : [])];
-      const itemTable = (rows, empty) => h('div', { class: 'table-scroll' }, h('table', {},
-        h('thead', {}, h('tr', {}, itemHeads.map((t, i) => h('th', { class: [3, 5, 6, 7].includes(i) ? 'num' : i === 8 ? 'pinned' : null, text: t })))),
-        h('tbody', {}, rows.length ? rows : h('tr', {}, h('td', { colspan: itemHeads.length, class: 'empty', text: empty })))));
-      const submissions = panel('作业队列', groups.length + ' 个', h('div', {}, groups.map((group) => {
+async function renderProfileJobs(id) {
+  navCurrent('overview');
+  const b = await api(withPrice('/api/profile?id=' + encodeURIComponent(id)));
+  if (state.profileId !== b.id) {
+    state.profileId = b.id;
+    state.profileToolsExpanded = false;
+    state.selectedTaskKey = null;
+    state.drawerClosed = false;
+  }
+  state.live = profileActive(b);
+  $('#title').textContent = profileName(b);
+  crumbs([
+    { text: 'Profiles', href: '#/' },
+    { text: profileName(b), href: profileHref(b) },
+    { text: '作业与逐任务' },
+  ]);
+
+  const ctx = profileScopeContext(b);
+  const { suitesPresent, modelsPresent, authCount, groups } = ctx;
+  const authPanel = authoritativePanel(b, groups, b.models?.length > 1 || modelsPresent.length > 1);
+  const runningItems = b.items.filter((i) => i.status === 'running');
+  const latestGroup = groups[0];
+  const pendingItems = b.items.filter((i) => i.status === 'pending').length;
+  const activeProg = runningItems.map((runningItem) => {
+    const js = runningItem.job?.summary;
+    const planned = runningItem.job?.planned || (runningItem.tasks || []).length * (runningItem.attempts || 1);
+    const done = js ? js.trials - js.counts.running : 0;
+    const width = planned ? Math.min(100, 100 * done / planned) : 0;
+    return h('span', { class: 'prog-pill' },
+      h('strong', { text: runningItem.suite_name || runningItem.suite }),
+      h('span', { class: 'mono', text: `${done} / ${planned}` }),
+      h('span', { class: 'prog-bar' }, h('span', { width: width + '%' })),
+      js ? h('span', { class: 'pos mono', text: pct(js.first_pass_rate) }) : null);
+  });
+
+  const itemRow = (item, index) => {
+    const j = item.job; const js = j?.summary;
+    const href = item.local_run ? '#/run/' + encodeURIComponent(item.run) : j ? '#/job/' + encodeURIComponent(j.name) : null;
+    const finishedJob = j && !j.running && !['pending', 'running'].includes(item.status);
+    const canPin = b.can_run && finishedJob && !item.resumed_runs?.length;
+    const pinned = item.authoritative && !item.resumed_runs?.length;
+    const authBtn = canPin ? h('button', {
+      type: 'button',
+      class: item.authoritative ? 'button' : 'button accent',
+      title: item.authoritative ? '取消此评测的权威指定，恢复按最新运行合并' : '将此评测结果设为该评测维度的权威数据',
+      onclick: (e) => {
+        e.stopPropagation();
+        setAuthoritative(b.id, item.suite, item.model ?? null, item.authoritative ? null : j.name, e.currentTarget);
+      },
+    }, item.authoritative ? '取消权威' : '设为权威') : null;
+    return h('tr', { class: [href ? 'link' : null, pinned ? 'ours' : null].filter(Boolean).join(' ') || null, onclick: href ? () => { location.hash = href; } : null },
+      h('td', {}, href ? link(href, item.suite_name || item.suite) : h('span', { text: item.suite_name || item.suite }),
+        pinned ? h('span', { class: 'tag pos', style: 'margin-left:6px', text: '权威' }) : null,
+        h('span', { class: 'sub', text: [item.category_name, `${(item.tasks || []).length} 道题`,
+          item.concurrency ? concurrencyText(item.concurrency, item.auto_concurrency && ['pending', 'running'].includes(item.status)) : null,
+          item.resume_tasks_count && ['pending', 'running'].includes(item.status) ? `继续剩余 ${item.resume_tasks_count} 道题` : null,
+          item.auto_rerun ? `自动重跑无效的题 第 ${item.auto_rerun} 轮` : null,
+          skippedFeatures(b, item).length ? `本次未开启 ${skippedFeatures(b, item).join(', ')}` : null].filter(Boolean).join(' · ') })),
+      h('td', { text: item.model || '—' }),
+      h('td', {}, h('span', { text: item.status === 'running' && item.cancel_requested ? '正在停止' : ITEM_STATUS[item.status] || item.status }), item.error ? h('span', { class: 'sub flag', text: item.error }) : null,
+        item.auto_rerun_error ? h('span', { class: 'sub flag', text: item.auto_rerun_error }) : null),
+      h('td', { class: 'num', text: js ? `${js.trials - js.counts.running} / ${j.planned}` : `0 / ${(item.tasks || []).length * (item.attempts || 1)}` }),
+      h('td', {}, js ? outcomeBar(js.counts, js.trials) : dash()),
+      h('td', { class: 'num', text: js ? pct(js.first_pass_rate) : '—' }),
+      h('td', { class: 'num', text: js ? compact(js.total_tokens) : '—' }),
+      h('td', { class: 'num', text: j ? dur(j.wall_s) : '—' }),
+      b.can_run ? h('td', { class: 'pinned' }, h('div', { class: 'row-actions' }, authBtn, itemActions(b, index), finishedJob ? h('button', { class: 'button', onclick: (e) => { e.stopPropagation(); deleteJob(j, e.currentTarget); } }, '删除结果') : null)) : null);
+  };
+  const itemHeads = ['评测集', '模型', '状态', '完成', '结局分布', '首次满分率', '总 Token', '用时', ...(b.can_run ? ['操作'] : [])];
+  const itemTable = (rows, empty) => h('div', { class: 'table-scroll' }, h('table', {},
+    h('thead', {}, h('tr', {}, itemHeads.map((t, i) => h('th', { class: [3, 5, 6, 7].includes(i) ? 'num' : i === 8 ? 'pinned' : null, text: t })))),
+    h('tbody', {}, rows.length ? rows : h('tr', {}, h('td', { colspan: itemHeads.length, class: 'empty', text: empty })))));
+  const submissions = panel('作业队列', groups.length + ' 个', groups.length
+    ? h('div', {}, groups.map((group) => {
         const active = group.entries.some(({ item }) => ['pending', 'running'].includes(item.status));
         const controlFor = (action, label, question) => h('button', { type: 'button', class: 'button', onclick: async (event) => {
           if (question && !confirm(question)) return;
@@ -2411,14 +2652,51 @@ async function renderProfile(id) {
         return h('article', { class: 'submission' }, h('div', { class: 'panel-heading' },
           h('h3', {}, group.label, h('small', { class: 'muted', text: [when(first.queued_at), first.executor, group.entries.length + ' 项评测'].filter(Boolean).join(' · ') })),
           h('div', { class: 'row-actions' }, batch, controls)), itemTable(group.entries.map(({ item, index }) => itemRow(item, index)), ''));
-      })));
-      return h('div', { class: 'profile-expanded' },
-        submissions,
-        panel('作业对比', '同一评测集', h('div', { class: 'panel-body' }, comparisonPicker([b], false))),
-        modelsPanel(b, redraw),
-        h('div', { class: 'sec-grid' }, infoPanel, diagPanel));
-    };
-    const expandedArea = state.profileExpanded ? buildExpanded() : null;
+      }))
+    : h('div', { class: 'empty', text: '当前 Profile 还没有作业记录。' }));
+
+  const comparePanel = groups.length > 0
+    ? panel('作业对比', '同一评测集', h('div', { class: 'panel-body' }, comparisonPicker([b], false)))
+    : null;
+
+  return localView((redraw) => {
+    const { scopedTasks, scopedCounts, scopeLabel, chips, modelChips } = ctx.resolve(redraw);
+
+    const jobsStrip = h('section', { class: 'jobs-strip' },
+      h('div', { class: 'jobs-strip-left' },
+        h('span', { class: profileActive(b) ? 'tag acc' : 'tag' },
+          profileActive(b) ? h('i', { class: 'live-dot' }) : null,
+          latestGroup ? `${latestGroup.label} · ${PROFILE_STATUS[b.status] || b.status}` : `${groups.length} 个作业`),
+        ...activeProg,
+        h('span', { class: 'muted', style: 'font-size:12px', text: [
+          pendingItems ? `队列剩余 ${pendingItems} 项` : `共 ${groups.length} 个作业`,
+          authCount ? `已设 ${authCount} 项权威` : null,
+          b.concurrency_setting ? '全局' + concurrencyText(b.concurrency_setting.concurrency, b.concurrency_setting.auto_concurrency) : null,
+          `自动重跑：${(b.global_auto_rerun || b.auto_rerun_invalid) ? '开' : '关'}`,
+        ].filter(Boolean).join(' · ') })),
+      h('div', { class: 'row-actions', style: 'flex-wrap:wrap' },
+        canRerunInvalid(b)
+          ? h('button', { type: 'button', class: 'button sm', onclick: (event) => rerunInvalid(b, event.currentTarget) }, '重跑无效的题') : null,
+        b.can_run ? h('button', { type: 'button', class: 'button primary sm', onclick: () => createProfileJob(b) }, '创建作业') : null));
+
+    const statusPills = h('div', { class: 'stat-pills', role: 'group', 'aria-label': '按首次结局筛选' },
+      h('button', { type: 'button', class: 'stat-pill' + ((state.taskFilter || 'all') === 'all' ? ' on' : ''),
+        onclick: () => { state.taskFilter = 'all'; redraw(); } }, '全部 ', h('b', { text: String(scopedTasks.length) })),
+      ...ORDER.filter((k) => scopedCounts[k] > 0 || state.taskFilter === k).map((k) =>
+        h('button', { type: 'button', class: 'stat-pill' + (state.taskFilter === k ? ' on' : ''),
+          onclick: () => { state.taskFilter = state.taskFilter === k ? 'all' : k; redraw(); } },
+          h('i', { class: 'dot s-' + k }), STATUS[k] + ' ', h('b', { text: String(scopedCounts[k]) }))));
+
+    const filterBar = h('section', { class: 'profile-jobs-filter', 'aria-label': '逐任务筛选' },
+      (chips || modelChips || authCount) ? h('div', { class: 'banner-scope-bar' },
+        h('div', { class: 'banner-scope-groups' }, chips, modelChips),
+        authCount ? h('span', { class: 'tag pos', text: `已指定 ${authCount} 项权威评测` }) : null) : null,
+      h('div', { class: 'suite-dist-bar' },
+        h('div', { class: 'suite-dist-top' },
+          h('span', { class: 'muted', text: `首次结局分布 · ${scopeLabel}` }),
+          h('span', { class: 'muted mono', style: 'font-size:12px', text: `${scopedTasks.length} 道题` })),
+        outcomeBar(scopedCounts, scopedTasks.length, true),
+        statusPills));
 
     const search = h('input', { type: 'search', placeholder: '搜索任务', value: state.taskSearch || '', 'aria-label': '搜索任务',
       onfocus: () => { state.editing = true; }, onblur: () => { state.editing = false; },
@@ -2539,7 +2817,15 @@ async function renderProfile(id) {
     workspace.append(tasksPanel, drawer);
     drawWorkspace();
 
-    return [banner, jobsStrip, authPanel, expandedArea, workspace];
+    return [
+      profileSubnav(b, 'jobs', groups),
+      jobsStrip,
+      submissions,
+      authPanel,
+      comparePanel,
+      filterBar,
+      workspace,
+    ];
   });
 }
 
@@ -2599,7 +2885,7 @@ function autoRerunControl(enabled, canRun, profile) {
 // all of them ran, so a model is not judged on an easier subset.
 function modelsPanel(b, onChange = render) {
   if ((b.by_model || []).length < 2) return null;
-  const heads = ['模型', '题数', '结局分布', '一次性完成率', '通过 / 有效', '首轮满分率', '无效', '预算用完', '总 Token', '估算成本'];
+  const heads = ['模型', '题数', '结局分布', '一次性完成率', '通过 / 有效', '首轮满分率', '缓存命中', '无效', '总 Token', '估算成本'];
   const row = (model, tasks, m) => h('tr', { class: 'link', onclick: () => { state.profileModel = model; onChange(); } },
     h('td', { text: model || '—' }),
     h('td', { class: 'num', text: String(tasks) }),
@@ -2607,8 +2893,8 @@ function modelsPanel(b, onChange = render) {
     h('td', { class: 'num', text: pct(m.one_shot_pass_rate) }),
     h('td', { class: 'num', text: `${m.counts.pass} / ${m.valid || 0}` }),
     h('td', { class: 'num', text: pct(m.first_pass_rate) }),
+    h('td', { class: 'num', text: pct(m.cache_hit_rate) }),
     h('td', { class: 'num', text: String(m.counts.invalid) }),
-    h('td', { class: 'num', text: String(m.budget_exhausted || 0) }),
     h('td', { class: 'num', text: compact(m.total_tokens) }),
     h('td', { class: 'num', text: usd(m.cost_usd) }));
   const table = (rows) => h('div', { class: 'table-scroll' }, h('table', {},
@@ -2620,7 +2906,7 @@ function modelsPanel(b, onChange = render) {
     body.push(h('div', { class: 'callout' }, h('p', { text: `各模型跑过的题不一样，上表不能直接比。下表只算所有模型都跑过的 ${b.common_tasks} 道题。` })),
       b.common_tasks ? table(b.by_model.map((x) => row(x.model, b.common_tasks, x.common_summary))) : h('div', { class: 'empty', text: '没有所有模型都跑过的题。' }));
   }
-  return panel('模型对比', `${b.by_model.length} 个模型 · 各自的最新结果 · 点一行只看这个模型的逐任务结果`, h('div', {}, body));
+  return panel('模型对比', `${b.by_model.length} 个模型 · 各自的最新结果 · 点一行按该模型筛选聚合数据`, h('div', {}, body));
 }
 
 async function renderProfileTask(profileId, jobName, taskName, trialName) {
@@ -2633,7 +2919,7 @@ async function renderProfileTask(profileId, jobName, taskName, trialName) {
   const chosen = group.attempts.find((a) => a.trial === trialName) || group.attempts[0];
   $('#title').textContent = taskName;
   crumbs([{ text: 'Profiles', href: '#/' }, { text: 'Profile ' + profileName(b), href: profileHref(b) },
-    { text: group.suite_name || group.suite }, { text: taskName }]);
+    { text: '作业与逐任务', href: profileJobsHref(b) }, { text: group.suite_name || group.suite }, { text: taskName }]);
   const taskHref = (t) => `#/profile/${encodeURIComponent(b.id)}/task/${encodeURIComponent(t.job)}/${encodeURIComponent(t.task)}`;
   const prev = index >= 0 ? ordered[index - 1] : null; const next = index >= 0 ? ordered[index + 1] : null;
   const nav = h('div', { class: 'header-actions' },
@@ -3677,7 +3963,14 @@ async function renderJob(name) {
   const job = await api(withPrice('/api/job?name=' + encodeURIComponent(name)));
   state.live = job.running;
   $('#title').textContent = job.name;
-  crumbs([{ text: 'Profiles', href: '#/' }, job.profile ? { text: 'Profile ' + job.profile, href: '#/profile/' + encodeURIComponent(job.profile) } : null, { text: job.name }].filter(Boolean));
+  crumbs([
+    { text: 'Profiles', href: '#/' },
+    ...(job.profile ? [
+      { text: 'Profile ' + job.profile, href: profileHref({ id: job.profile }) },
+      { text: '作业与逐任务', href: profileJobsHref({ id: job.profile }) },
+    ] : []),
+    { text: job.name },
+  ]);
   const s = job.summary;
   const causes = Object.entries(s.invalid_causes || {}).map(([k, v]) => `${k} ${v}`).join(' · ');
   const metrics = separatedMetricsZones(s, [
@@ -5475,9 +5768,16 @@ async function renderCompare(names, profileId) {
   const uniqueNames = [...new Set(names.filter(Boolean))];
   if (uniqueNames.length < 2) {
     $('#title').textContent = profileId ? '作业对比台' : '多版本对比台';
-    crumbs([{ text: 'Profiles', href: '#/' }, ...(profileId ? [{ text: 'Profile 作业', href: profileHref({ id: profileId }) }] : []), { text: profileId ? '作业对比' : '多版本对比' }]);
+    crumbs([
+      { text: 'Profiles', href: '#/' },
+      ...(profileId ? [
+        { text: 'Profile 聚合', href: profileHref({ id: profileId }) },
+        { text: '作业与逐任务', href: profileJobsHref({ id: profileId }) },
+      ] : []),
+      { text: profileId ? '作业对比' : '多版本对比' },
+    ]);
     state.live = false;
-    return panel('对比', null, h('div', { class: 'empty', text: '从首页或榜单勾选 2 个以上 Profile，或从 Profile 详情进入作业对比。' }));
+    return panel('对比', null, h('div', { class: 'empty', text: '从首页或榜单勾选 2 个以上 Profile，或从 Profile 作业页进入作业对比。' }));
   }
   const loaded = await Promise.all(uniqueNames.map((n) => api(withPrice('/api/job?name=' + encodeURIComponent(n)))));
   state.live = loaded.some((j) => j.running);
@@ -5488,7 +5788,10 @@ async function renderCompare(names, profileId) {
   $('#title').textContent = sameProfile ? '作业对比台' : '多版本对比台';
   crumbs([
     { text: 'Profiles', href: '#/' },
-    ...(targetProfileId ? [{ text: profileObj ? profileName(profileObj) : (loaded[0].profile_name || 'Profile 作业'), href: profileHref({ id: targetProfileId }) }] : []),
+    ...(targetProfileId ? [
+      { text: profileObj ? profileName(profileObj) : (loaded[0].profile_name || 'Profile'), href: profileHref({ id: targetProfileId }) },
+      { text: '作业与逐任务', href: profileJobsHref({ id: targetProfileId }) },
+    ] : []),
     { text: sameProfile ? '作业对比' : '多版本对比' },
   ]);
   const prefix = profileId ? profileHref({ id: profileId }) + '/compare/' : '#/compare/';
