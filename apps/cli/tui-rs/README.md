@@ -67,7 +67,8 @@ removes it from its environment, so no child process inherits it. The footer,
 the shortcut list and the `Newline:` line of `/doctor` name that key, and
 until the first message a line above the input box names it with the reason.
 From then on the key only moves to Shift+Enter: when the keyboard protocol is
-on outside tmux, or once a Shift+Enter key arrives. After `/terminal-setup`
+on outside tmux, once a Shift+Enter key arrives, or from the start on Windows
+when `WT_SESSION` is set outside VS Code and SSH. After `/terminal-setup`
 changes something, the TUI asks `metacodes terminal-setup --newline-state`
 for the state again. Without the variable the key is `\` then Enter and the
 line above the box is not shown.

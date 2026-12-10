@@ -111,6 +111,31 @@ fn keyboard_policy_follows_the_terminal_and_the_multiplexer() {
 }
 
 #[test]
+fn windows_terminal_is_taken_to_report_shift_enter() {
+    let on_windows = |pairs: &[(&str, &str)]| {
+        let mut env = env_of(pairs);
+        env.windows = true;
+        env
+    };
+    let terminal = [("WT_SESSION", "7f1e8a52-1b0c-4a55-9d0e-3f0c5a8d2b61")];
+    assert!(on_windows(&terminal).shift_enter_newline(false));
+    assert!(!env_of(&terminal).shift_enter_newline(false));
+    assert!(!on_windows(&[]).shift_enter_newline(false));
+    assert!(!on_windows(&[("WT_SESSION", "")]).shift_enter_newline(false));
+    assert!(
+        !on_windows(&[terminal[0], ("TERM_PROGRAM", "vscode")]).shift_enter_newline(false),
+        "a VS Code terminal started from Windows Terminal inherits the variable"
+    );
+    for name in metacodes_tui::term::env::SSH_VARIABLES {
+        assert!(
+            !on_windows(&[terminal[0], (name, "10.0.0.2 50000 10.0.0.3 22")])
+                .shift_enter_newline(false),
+            "{name}"
+        );
+    }
+}
+
+#[test]
 fn the_handed_newline_state_is_a_key_and_an_optional_reason() {
     use metacodes_tui::term::newline::Fallback;
     use metacodes_tui::term::newline::Newline;

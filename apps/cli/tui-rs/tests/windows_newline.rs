@@ -18,6 +18,8 @@ const SHIFT_ENTER: [&str; 4] = [
     "16;42;0;0;0;1",
 ];
 const PLAIN_ENTER: [&str; 2] = ["13;28;13;1;0;1", "13;28;13;0;0;1"];
+const BACKSLASH: [&str; 2] = ["220;43;92;1;0;1", "220;43;92;0;0;1"];
+const WINDOWS_TERMINAL: (&str, &str) = ("WT_SESSION", "7f1e8a52-1b0c-4a55-9d0e-3f0c5a8d2b61");
 
 fn key_records(records: &[&str]) -> Vec<u8> {
     records
@@ -79,4 +81,31 @@ fn a_shift_enter_key_record_is_a_newline_and_moves_the_footer() {
 
     s.send(&key_records(&PLAIN_ENTER));
     s.wait_for("the message is sent", |s| sent_messages(s) == ["❯ a"]);
+}
+
+fn footer_of_a_draft_continued_with_a_backslash(env: &[(&str, &str)]) -> (Vec<String>, String) {
+    let mut s = launch(env);
+    let above = newline_lines(&s);
+    press(&mut s, &A_KEY, &["a"]);
+    press(&mut s, &BACKSLASH, &["a\\"]);
+    press(&mut s, &PLAIN_ENTER, &["a", ""]);
+    assert_eq!(sent_messages(&s), Vec::<String>::new(), "{}", s.dump());
+    let footer = s.footer().trim().to_string();
+    (above, footer)
+}
+
+#[test]
+fn windows_terminal_shows_shift_enter_before_any_key() {
+    let (above, footer) =
+        footer_of_a_draft_continued_with_a_backslash(&[(NEWLINE_ENV, "ctrl-j"), WINDOWS_TERMINAL]);
+    assert_eq!(above, Vec::<String>::new());
+    assert!(footer.starts_with("shift + "), "{footer}");
+
+    let (above, footer) = footer_of_a_draft_continued_with_a_backslash(&[
+        (NEWLINE_ENV, "ctrl-j"),
+        WINDOWS_TERMINAL,
+        ("TERM_PROGRAM", "vscode"),
+    ]);
+    assert_eq!(above, ["ctrl + j for newline"]);
+    assert_eq!(footer, "ctrl + j for newline");
 }
