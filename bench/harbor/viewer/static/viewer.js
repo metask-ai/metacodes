@@ -4112,7 +4112,8 @@ function spanTooltip(sp) {
   const action = sp.target || sp.summary;
   if (action) parts.push(`动作: ${action}`);
   if (sp.files?.length) parts.push(`改写: ${sp.files.join(', ')}`);
-  else if (sp.read_files?.length) parts.push(`读取: ${sp.read_files.join(', ')}`);
+  if (sp.attempted_files?.length) parts.push(`改写未生效(失败): ${sp.attempted_files.join(', ')}`);
+  if (!sp.files?.length && !sp.attempted_files?.length && sp.read_files?.length) parts.push(`读取: ${sp.read_files.join(', ')}`);
   if (sp.outcome) parts.push(`结果: ${sp.outcome}`);
   const flags = [];
   if (sp.errors) {
@@ -4123,12 +4124,48 @@ function spanTooltip(sp) {
   if (flags.length) parts.push(`诊断: ${flags.join(' · ')}`);
   return parts.join('\n');
 }
+function trialHasTrace(t) {
+  return Boolean(t && t.trace_available !== false && t.behavior !== null);
+}
+function disambiguatePaths(paths) {
+  const abbrOf = (p) => {
+    const parts = String(p || '').split('/').filter(Boolean);
+    return parts.length > 2 && String(p).length > 26 ? parts.slice(-2).join('/') : String(p || '');
+  };
+  const counts = new Map();
+  for (const p of paths) {
+    const a = abbrOf(p);
+    counts.set(a, (counts.get(a) || 0) + 1);
+  }
+  const labels = new Map();
+  for (const p of paths) {
+    const a = abbrOf(p);
+    labels.set(p, counts.get(a) > 1 ? p : a);
+  }
+  return labels;
+}
 function trialBehavior(t) {
-  if (t?.behavior?.counts) return t.behavior;
+  if (!trialHasTrace(t)) return null;
+  if (t?.behavior?.counts) {
+    const b = t.behavior;
+    const edited = b.edited_files || [];
+    const editSteps = b.edit_steps ?? b.counts.edit ?? 0;
+    const testSteps = b.test_steps ?? b.counts.test ?? 0;
+    return {
+      ...b,
+      edited_files: edited,
+      edit_steps: editSteps,
+      test_steps: testSteps,
+      has_edit: b.has_edit !== undefined ? Boolean(b.has_edit) : (edited.length > 0 || editSteps > 0),
+      has_test: b.has_test !== undefined ? Boolean(b.has_test) : testSteps > 0,
+    };
+  }
   const counts = { read: 0, edit: 0, test: 0, exec: 0, plan: 0, think: 0, user: 0 };
   let error_steps = 0;
   let error_calls = 0;
   let redundant_calls = 0;
+  let edit_steps = 0;
+  let test_steps = 0;
   const edited = [];
   let first_edit_step = null;
   let first_test_step = null;
@@ -4139,8 +4176,16 @@ function trialBehavior(t) {
     for (const f of sp.files || []) {
       if (!edited.includes(f)) edited.push(f);
     }
-    if (first_edit_step === null && (cat === 'edit' || (sp.files && sp.files.length))) first_edit_step = sp.id;
-    if (first_test_step === null && cat === 'test') first_test_step = sp.id;
+    const spanHasEdit = sp.has_edit !== undefined ? Boolean(sp.has_edit) : (Boolean(sp.files?.length) || (cat === 'edit' && !sp.errors));
+    const spanHasTest = sp.has_test !== undefined ? Boolean(sp.has_test) : cat === 'test';
+    if (spanHasEdit) {
+      edit_steps += 1;
+      if (first_edit_step === null) first_edit_step = sp.id;
+    }
+    if (spanHasTest) {
+      test_steps += 1;
+      if (first_test_step === null) first_test_step = sp.id;
+    }
     if (sp.errors > 0) {
       error_steps += 1;
       error_calls += sp.errors;
@@ -4148,7 +4193,20 @@ function trialBehavior(t) {
     }
     redundant_calls += sp.redundant || 0;
   }
-  return { counts, error_steps, error_calls, redundant_calls, edited_files: edited, first_edit_step, first_test_step, first_error_step };
+  return {
+    counts,
+    error_steps,
+    error_calls,
+    redundant_calls,
+    edited_files: edited,
+    edit_steps,
+    test_steps,
+    has_edit: edited.length > 0 || edit_steps > 0,
+    has_test: test_steps > 0,
+    first_edit_step,
+    first_test_step,
+    first_error_step,
+  };
 }
 function spanMatchesFilter(sp, catFilter, query) {
   const cat = spanCategory(sp);
@@ -4168,11 +4226,18 @@ function spanMatchesFilter(sp, catFilter, query) {
       sp.outcome,
       ...(sp.tools || []),
       ...(sp.files || []),
+      ...(sp.attempted_files || []),
       ...(sp.read_files || []),
     ].filter(Boolean).join(' ').toLowerCase();
     if (!hay.includes(query)) return false;
   }
   return true;
+}
+function pickPhaseJumpStep(ph, catFilter, query) {
+  const hasFilter = (catFilter && catFilter !== 'all') || Boolean(query);
+  const matched = hasFilter ? ph.spans.filter((s) => spanMatchesFilter(s, catFilter, query)) : ph.spans;
+  const pool = matched.length ? matched : ph.spans;
+  return pool.find((s) => s.errors > 0) || pool[0];
 }
 function compressSpansToPhases(spans) {
   const phases = [];
@@ -4186,6 +4251,7 @@ function compressSpansToPhases(spans) {
       prev.redundant += sp.redundant || 0;
       prev.elapsed_ms += sp.elapsed_ms || 0;
       for (const f of sp.files || []) if (!prev.files.includes(f)) prev.files.push(f);
+      for (const f of sp.attempted_files || []) if (!prev.attempted_files.includes(f)) prev.attempted_files.push(f);
     } else {
       phases.push({
         category: key,
@@ -4195,6 +4261,7 @@ function compressSpansToPhases(spans) {
         redundant: sp.redundant || 0,
         elapsed_ms: sp.elapsed_ms || 0,
         files: [...(sp.files || [])],
+        attempted_files: [...(sp.attempted_files || [])],
       });
     }
   }
@@ -4612,11 +4679,13 @@ async function renderTraceCompare(routeReq) {
         }, '通过 vs 失败')));
 
     const visibleGroups = viewState.harnessFilter === 'all' ? groups : groups.filter((g) => g.id === viewState.harnessFilter);
-    const visibleTrials = visibleGroups.flatMap((g) => g.trials.map((t) => ({ group: g, trial: t, beh: trialBehavior(t) })));
-    const visibleSpans = visibleTrials.flatMap((x) => x.trial.spans || []);
+    const visibleTrials = visibleGroups.flatMap((g) => g.trials.map((t) => ({ group: g, trial: t, available: trialHasTrace(t), beh: trialBehavior(t) })));
+    const analyzedTrials = visibleTrials.filter((x) => x.available && x.beh);
+    const missingTraceCount = visibleTrials.length - analyzedTrials.length;
+    const visibleSpans = analyzedTrials.flatMap((x) => x.trial.spans || []);
     const hasTimedSpans = visibleSpans.some((s) => typeof s.elapsed_ms === 'number' && s.elapsed_ms > 0);
     const maxSpanMs = Math.max(1, ...visibleSpans.map((s) => s.elapsed_ms || 0));
-    const maxStepCount = Math.max(1, ...visibleTrials.map((x) => (x.trial.spans || []).length));
+    const maxStepCount = Math.max(1, ...analyzedTrials.map((x) => (x.trial.spans || []).length));
     const searchNorm = viewState.searchQuery.trim().toLowerCase();
     const hasFilter = viewState.catFilter !== 'all' || Boolean(searchNorm);
 
@@ -4631,13 +4700,13 @@ async function renderTraceCompare(routeReq) {
       if (hasFilter && spanMatchesFilter(sp, viewState.catFilter, searchNorm)) matchedCount += 1;
     }
 
-    const passTrials = visibleTrials.filter((x) => x.trial.status === 'pass');
-    const failTrials = visibleTrials.filter((x) => x.trial.status === 'fail' || x.trial.status === 'timeout');
+    const passTrials = analyzedTrials.filter((x) => x.trial.status === 'pass');
+    const failTrials = analyzedTrials.filter((x) => x.trial.status === 'fail' || x.trial.status === 'timeout');
     const avgOf = (list, fn) => list.length ? (list.reduce((a, x) => a + fn(x), 0) / list.length) : 0;
     const fmtAvg = (v) => (Math.round(v * 10) / 10).toString();
 
     const fileStats = new Map();
-    for (const { trial, beh } of visibleTrials) {
+    for (const { trial, beh } of analyzedTrials) {
       for (const f of beh.edited_files || []) {
         const entry = fileStats.get(f) || { file: f, pass: 0, fail: 0, other: 0, total: 0 };
         entry.total += 1;
@@ -4648,29 +4717,91 @@ async function renderTraceCompare(routeReq) {
       }
     }
     const topEditedFiles = [...fileStats.values()].sort((a, b) => b.total - a.total || a.file.localeCompare(b.file)).slice(0, 6);
+    const topEditedLabels = disambiguatePaths(topEditedFiles.map((fs) => fs.file));
 
     const symptomRollup = new Map();
     for (const { trial } of visibleTrials) {
       for (const sym of trial.symptoms || []) symptomRollup.set(sym, (symptomRollup.get(sym) || 0) + 1);
     }
 
+    const spanEntries = [];
+    const phaseEntries = [];
+    const fileChipEntries = [];
+    const matchCountEl = h('span', {
+      class: 'tc-match-count mono' + (hasFilter ? '' : ' tc-hidden'),
+      hidden: !hasFilter,
+      text: hasFilter ? `命中 ${matchedCount}/${visibleSpans.length}` : '',
+    });
+    const clearFilterBtn = h('button', {
+      type: 'button',
+      class: 'button sm' + (hasFilter ? '' : ' tc-hidden'),
+      hidden: !hasFilter,
+      onclick: () => {
+        const hadCat = viewState.catFilter !== 'all';
+        viewState.catFilter = 'all';
+        viewState.searchQuery = '';
+        searchInput.value = '';
+        if (hadCat) redraw();
+        else applyFilterInPlace();
+      },
+    }, '清空筛选');
+
+    const applyFilterInPlace = () => {
+      const q = viewState.searchQuery.trim().toLowerCase();
+      const active = viewState.catFilter !== 'all' || Boolean(q);
+      let hits = 0;
+      for (const sp of visibleSpans) {
+        if (active && spanMatchesFilter(sp, viewState.catFilter, q)) hits += 1;
+      }
+      for (const { el, sp } of spanEntries) {
+        const m = !active || spanMatchesFilter(sp, viewState.catFilter, q);
+        el.classList.toggle('match', active && m);
+        el.classList.toggle('dim', active && !m);
+      }
+      for (const { el, ph } of phaseEntries) {
+        const m = !active || ph.spans.some((s) => spanMatchesFilter(s, viewState.catFilter, q));
+        el.classList.toggle('match', active && m);
+        el.classList.toggle('dim', active && !m);
+        const target = pickPhaseJumpStep(ph, viewState.catFilter, q);
+        if (target) el.setAttribute('data-step-id', String(target.id));
+      }
+      for (const { el, file } of fileChipEntries) {
+        el.classList.toggle('on', Boolean(q) && q === file.toLowerCase());
+      }
+      matchCountEl.textContent = active ? `命中 ${hits}/${visibleSpans.length}` : '';
+      matchCountEl.classList.toggle('tc-hidden', !active);
+      clearFilterBtn.classList.toggle('tc-hidden', !active);
+      if (active) {
+        matchCountEl.removeAttribute('hidden');
+        clearFilterBtn.removeAttribute('hidden');
+      } else {
+        matchCountEl.setAttribute('hidden', '');
+        clearFilterBtn.setAttribute('hidden', '');
+      }
+    };
+
     const insightCards = [];
     if (passTrials.length && failTrials.length) {
-      const noEditFails = failTrials.filter((x) => (x.beh.counts.edit || 0) === 0).length;
-      const noTestFails = failTrials.filter((x) => (x.beh.counts.test || 0) === 0).length;
+      const noEditFails = failTrials.filter((x) => !x.beh.has_edit).length;
+      const noTestFails = failTrials.filter((x) => !x.beh.has_test).length;
       const hintParts = [];
       if (noEditFails) hintParts.push(`${noEditFails} 条失败轨迹未改文件`);
       if (noTestFails) hintParts.push(`${noTestFails} 条失败轨迹未跑测试`);
       insightCards.push(h('div', { class: 'tc-insight-block' },
         h('span', { class: 'tc-insight-label', text: '通过 vs 失败行为均值' }),
         h('div', { class: 'tc-insight-rows' },
-          h('span', { class: 'tc-insight-stat pos', text: `通过(${passTrials.length}): 均 ${fmtAvg(avgOf(passTrials, (x) => (x.trial.spans || []).length))} 步 · 读 ${fmtAvg(avgOf(passTrials, (x) => x.beh.counts.read || 0))} · 改 ${fmtAvg(avgOf(passTrials, (x) => x.beh.counts.edit || 0))} · 测 ${fmtAvg(avgOf(passTrials, (x) => x.beh.counts.test || 0))} · 错 ${fmtAvg(avgOf(passTrials, (x) => x.beh.error_steps || 0))}` }),
-          h('span', { class: 'tc-insight-stat neg', text: `失败(${failTrials.length}): 均 ${fmtAvg(avgOf(failTrials, (x) => (x.trial.spans || []).length))} 步 · 读 ${fmtAvg(avgOf(failTrials, (x) => x.beh.counts.read || 0))} · 改 ${fmtAvg(avgOf(failTrials, (x) => x.beh.counts.edit || 0))} · 测 ${fmtAvg(avgOf(failTrials, (x) => x.beh.counts.test || 0))} · 错 ${fmtAvg(avgOf(failTrials, (x) => x.beh.error_steps || 0))}` }),
+          h('span', { class: 'tc-insight-stat pos', text: `通过(${passTrials.length}): 均 ${fmtAvg(avgOf(passTrials, (x) => (x.trial.spans || []).length))} 步 · 读 ${fmtAvg(avgOf(passTrials, (x) => x.beh.counts.read || 0))} · 改 ${fmtAvg(avgOf(passTrials, (x) => x.beh.edit_steps ?? x.beh.counts.edit ?? 0))} · 测 ${fmtAvg(avgOf(passTrials, (x) => x.beh.test_steps ?? x.beh.counts.test ?? 0))} · 错 ${fmtAvg(avgOf(passTrials, (x) => x.beh.error_steps || 0))}` }),
+          h('span', { class: 'tc-insight-stat neg', text: `失败(${failTrials.length}): 均 ${fmtAvg(avgOf(failTrials, (x) => (x.trial.spans || []).length))} 步 · 读 ${fmtAvg(avgOf(failTrials, (x) => x.beh.counts.read || 0))} · 改 ${fmtAvg(avgOf(failTrials, (x) => x.beh.edit_steps ?? x.beh.counts.edit ?? 0))} · 测 ${fmtAvg(avgOf(failTrials, (x) => x.beh.test_steps ?? x.beh.counts.test ?? 0))} · 错 ${fmtAvg(avgOf(failTrials, (x) => x.beh.error_steps || 0))}` }),
           hintParts.length ? h('span', { class: 'tag warn', text: hintParts.join(' · ') }) : null)));
-    } else if (visibleTrials.length) {
+    } else if (analyzedTrials.length) {
       insightCards.push(h('div', { class: 'tc-insight-block' },
         h('span', { class: 'tc-insight-label', text: '行为概览' }),
-        h('span', { class: 'tc-insight-stat', text: `${visibleTrials.length} 条泳道 · 均 ${fmtAvg(avgOf(visibleTrials, (x) => (x.trial.spans || []).length))} 步 · 读 ${fmtAvg(avgOf(visibleTrials, (x) => x.beh.counts.read || 0))} · 改 ${fmtAvg(avgOf(visibleTrials, (x) => x.beh.counts.edit || 0))} · 测 ${fmtAvg(avgOf(visibleTrials, (x) => x.beh.counts.test || 0))} · 错 ${fmtAvg(avgOf(visibleTrials, (x) => x.beh.error_steps || 0))}` })));
+        h('span', { class: 'tc-insight-stat', text: `${analyzedTrials.length} 条泳道 · 均 ${fmtAvg(avgOf(analyzedTrials, (x) => (x.trial.spans || []).length))} 步 · 读 ${fmtAvg(avgOf(analyzedTrials, (x) => x.beh.counts.read || 0))} · 改 ${fmtAvg(avgOf(analyzedTrials, (x) => x.beh.edit_steps ?? x.beh.counts.edit ?? 0))} · 测 ${fmtAvg(avgOf(analyzedTrials, (x) => x.beh.test_steps ?? x.beh.counts.test ?? 0))} · 错 ${fmtAvg(avgOf(analyzedTrials, (x) => x.beh.error_steps || 0))}` })));
+    }
+    if (missingTraceCount > 0) {
+      insightCards.push(h('div', { class: 'tc-insight-block' },
+        h('span', { class: 'tc-insight-label', text: '轨迹覆盖' }),
+        h('span', { class: 'tag warn', text: `${missingTraceCount} 条轨迹明细不可用（已排除行为统计）` })));
     }
     if (topEditedFiles.length) {
       insightCards.push(h('div', { class: 'tc-insight-block' },
@@ -4678,15 +4809,20 @@ async function renderTraceCompare(routeReq) {
         h('div', { class: 'tc-insight-chips' }, topEditedFiles.map((fs) => {
           const active = searchNorm === fs.file.toLowerCase();
           const detail = (fs.pass || fs.fail) ? ` ${fs.pass}✓/${fs.fail}✗` : ` ×${fs.total}`;
-          return h('button', {
+          const chip = h('button', {
             type: 'button',
             class: 'tc-file-chip' + (active ? ' on' : ''),
+            'data-file': fs.file,
             title: `点击筛选涉及 ${fs.file} 的步骤`,
             onclick: () => {
-              viewState.searchQuery = active ? '' : fs.file;
-              redraw();
+              const isOn = viewState.searchQuery.trim().toLowerCase() === fs.file.toLowerCase();
+              viewState.searchQuery = isOn ? '' : fs.file;
+              searchInput.value = viewState.searchQuery;
+              applyFilterInPlace();
             },
-          }, h('span', { class: 'mono', text: fs.file }), h('span', { class: 'muted mono', text: detail }));
+          }, h('span', { class: 'mono', text: topEditedLabels.get(fs.file) || fs.file }), h('span', { class: 'muted mono', text: detail }));
+          fileChipEntries.push({ el: chip, file: fs.file });
+          return chip;
         }))));
     }
     if (symptomRollup.size) {
@@ -4750,29 +4886,32 @@ async function renderTraceCompare(routeReq) {
         onclick: () => { viewState.catFilter = viewState.catFilter === 'redundant' ? 'all' : 'redundant'; redraw(); },
       }, '仅重复 ', h('span', { class: 'mono', text: String(catTotals.redundant) })) : null);
 
+    let composing = false;
     const searchInput = h('input', {
-      type: 'search',
+      type: 'text',
       class: 'tc-search',
       placeholder: '搜索命令 / 文件 / 报错…',
       'aria-label': '搜索轨迹步骤',
       'data-focus-key': 'tc-search',
       value: viewState.searchQuery,
-      oninput: (e) => { viewState.searchQuery = e.target.value; redraw(); },
+      oncompositionstart: () => { composing = true; },
+      oncompositionend: (e) => {
+        composing = false;
+        viewState.searchQuery = e.target.value;
+        applyFilterInPlace();
+      },
+      oninput: (e) => {
+        viewState.searchQuery = e.target.value;
+        if (!composing && !e.isComposing) applyFilterInPlace();
+      },
     });
     searchInput.value = viewState.searchQuery;
-    const searchBox = h('div', { class: 'tc-search-wrap' },
-      searchInput,
-      hasFilter ? h('span', { class: 'tc-match-count mono', text: `命中 ${matchedCount}/${visibleSpans.length}` }) : null,
-      hasFilter ? h('button', {
-        type: 'button',
-        class: 'button sm',
-        onclick: () => { viewState.catFilter = 'all'; viewState.searchQuery = ''; redraw(); },
-      }, '清空筛选') : null);
+    const searchBox = h('div', { class: 'tc-search-wrap' }, searchInput, matchCountEl, clearFilterBtn);
 
     const rulerTicks = viewState.scale === 'step'
       ? Array.from({ length: Math.min(7, maxStepCount) }, (_, i) => h('span', { style: 'width:172px', text: `Step #${i + 1}` }))
       : viewState.scale === 'phase'
-        ? [h('span', { style: 'width:auto;border-left:0;padding-left:0', text: '连续同类动作已自动合并为阶段，色块长度按步数比例；点击任一阶段直达该阶段首步或首个报错步' })]
+        ? [h('span', { style: 'width:auto;border-left:0;padding-left:0', text: '连续同类动作已自动合并为阶段，色块长度按步数比例；点击任一阶段直达命中步（无筛选时为首个报错步或首步）' })]
         : hasTimedSpans
           ? [0, 0.25, 0.5, 0.75, 1].map((f) => h('span', { style: 'width:160px', text: msf(maxSpanMs * f) }))
           : [1, 2, 3, 4].map((n) => h('span', { style: 'width:150px', text: `${n} 工具/步` }));
@@ -4806,11 +4945,12 @@ async function renderTraceCompare(routeReq) {
         const slotIdx = pickKeys.indexOf(k);
         const isBase = slotIdx === 0;
         const slotText = isBase ? '基准' : slotIdx > 0 ? `#${slotIdx + 1}` : '+';
+        const available = trialHasTrace(t);
         const beh = trialBehavior(t);
-        const spans = t.spans || [];
+        const spans = available ? (t.spans || []) : [];
         let trackItems = [];
 
-        if (viewState.scale === 'phase') {
+        if (available && viewState.scale === 'phase') {
           const phases = compressSpansToPhases(spans);
           const totalLaneSteps = Math.max(1, spans.length);
           trackItems = phases.map((ph) => {
@@ -4818,19 +4958,19 @@ async function renderTraceCompare(routeReq) {
               ? { label: '任务', short: '任' }
               : (TRACE_CAT_MAP[ph.category] || { label: ph.category, short: '?' });
             const cssCat = ph.category === 'user' ? 'think' : ph.category;
-            const firstErr = ph.spans.find((s) => s.errors > 0);
-            const jumpTarget = firstErr || ph.spans[0];
+            const jumpTarget = pickPhaseJumpStep(ph, viewState.catFilter, searchNorm);
             const anyMatch = !hasFilter || ph.spans.some((s) => spanMatchesFilter(s, viewState.catFilter, searchNorm));
             const isActive = slotIdx >= 0 && ph.spans.some((s) => s.id === viewState.activeStepId);
             const widthPx = Math.max(66, Math.round((ph.count / totalLaneSteps) * 620));
             const rangeText = ph.count > 1 ? `#${ph.spans[0].id}-${ph.spans[ph.spans.length - 1].id}` : `#${ph.spans[0].id}`;
-            const subLine = ph.files.length ? ph.files.slice(0, 2).join(', ') : spanDisplayText(ph.spans[0]);
+            const subFiles = ph.files.length ? ph.files : ph.attempted_files;
+            const subLine = subFiles.length ? subFiles.slice(0, 2).join(', ') : spanDisplayText(ph.spans[0]);
             const tipLines = [
               `${rangeText} · ${catInfo.label} ×${ph.count}${ph.errors ? ` · ${ph.errors} 错` : ''}${ph.redundant ? ` · ${ph.redundant} 重` : ''}`,
               ...ph.spans.slice(0, 8).map((s) => `  #${s.id} ${spanDisplayText(s)}${s.errors ? ' [错]' : ''}`),
               ph.spans.length > 8 ? `  … 其余 ${ph.spans.length - 8} 步` : null,
             ].filter(Boolean);
-            return h('button', {
+            const phaseBtn = h('button', {
               type: 'button',
               class: `tc-phase cat-${cssCat}` + (ph.errors ? ' has-err' : '') + (hasFilter ? (anyMatch ? ' match' : ' dim') : '') + (isActive ? ' active' : ''),
               'data-step-id': String(jumpTarget.id),
@@ -4838,15 +4978,20 @@ async function renderTraceCompare(routeReq) {
               'data-trial-key': k,
               style: `width:${widthPx}px`,
               title: tipLines.join('\n'),
-              onclick: () => ensurePickedAndJump(t.job, t.trial, jumpTarget.id),
+              onclick: () => {
+                const liveTarget = pickPhaseJumpStep(ph, viewState.catFilter, viewState.searchQuery.trim().toLowerCase());
+                ensurePickedAndJump(t.job, t.trial, liveTarget.id);
+              },
             },
             h('span', { class: 'tc-sp-top' },
               h('span', { class: 'tc-sp-id', text: `${catInfo.short}×${ph.count}` }),
               ph.errors ? h('span', { class: 'tc-sp-flag err', text: `${ph.errors}错` }) : null,
               ph.redundant ? h('span', { class: 'tc-sp-flag dup', text: `${ph.redundant}重` }) : null),
             h('span', { class: 'tc-sp-sub', text: subLine }));
+            phaseEntries.push({ el: phaseBtn, ph });
+            return phaseBtn;
           });
-        } else {
+        } else if (available) {
           trackItems = spans.map((sp) => {
             const cat = spanCategory(sp);
             const normCat = cat === 'user' ? 'think' : cat;
@@ -4859,7 +5004,7 @@ async function renderTraceCompare(routeReq) {
             const isActive = slotIdx >= 0 && viewState.activeStepId === sp.id;
             const matched = !hasFilter || spanMatchesFilter(sp, viewState.catFilter, searchNorm);
             const display = spanDisplayText(sp);
-            return h('button', {
+            const spanBtn = h('button', {
               type: 'button',
               class: `tc-span sp-${sp.kind} cat-${normCat}` + (sp.errors ? ' has-err' : '') + (sp.redundant ? ' is-dup' : '') + (hasFilter ? (matched ? ' match' : ' dim') : '') + (isActive ? ' active' : ''),
               'data-step-id': String(sp.id),
@@ -4874,16 +5019,22 @@ async function renderTraceCompare(routeReq) {
               sp.redundant ? h('span', { class: 'tc-sp-flag dup', text: '重' }) : null,
               sp.elapsed_ms != null ? h('span', { class: 'tc-sp-ms', text: msf(sp.elapsed_ms) }) : null),
             h('span', { class: 'tc-sp-sub', text: display }));
+            spanEntries.push({ el: spanBtn, sp });
+            return spanBtn;
           });
         }
 
         const dnaChips = [];
-        for (const cat of ['read', 'edit', 'test', 'exec', 'plan']) {
-          const n = beh.counts?.[cat] || 0;
-          if (n > 0) dnaChips.push(h('span', { class: `tc-dna cat-${cat}`, text: `${TRACE_CAT_MAP[cat].short}${n}` }));
+        if (!available || !beh) {
+          dnaChips.push(h('span', { class: 'tc-dna unavail', title: t.trace_error || '轨迹明细不可用', text: '明细不可用' }));
+        } else {
+          for (const cat of ['read', 'edit', 'test', 'exec', 'plan']) {
+            const n = cat === 'edit' ? (beh.edit_steps ?? beh.counts?.edit ?? 0) : cat === 'test' ? (beh.test_steps ?? beh.counts?.test ?? 0) : (beh.counts?.[cat] || 0);
+            if (n > 0) dnaChips.push(h('span', { class: `tc-dna cat-${cat}`, text: `${TRACE_CAT_MAP[cat].short}${n}` }));
+          }
+          if (beh.error_steps > 0) dnaChips.push(h('span', { class: 'tc-dna err', text: `错${beh.error_steps}` }));
+          if (beh.redundant_calls > 0) dnaChips.push(h('span', { class: 'tc-dna dup', text: `重${beh.redundant_calls}` }));
         }
-        if (beh.error_steps > 0) dnaChips.push(h('span', { class: 'tc-dna err', text: `错${beh.error_steps}` }));
-        if (beh.redundant_calls > 0) dnaChips.push(h('span', { class: 'tc-dna dup', text: `重${beh.redundant_calls}` }));
         if ((t.symptoms || []).length) {
           const firstSym = t.symptoms[0];
           dnaChips.push(h('span', { class: 'tc-dna sym', title: (SYMPTOMS[firstSym] || [firstSym, firstSym])[1], text: (SYMPTOMS[firstSym] || [firstSym])[0] }));
@@ -4917,7 +5068,7 @@ async function renderTraceCompare(routeReq) {
               h('span', { class: 'tc-lane-stat', text: `${int(t.turns)}轮 · ${compact(t.total_tokens)} · ${dur(t.lifecycle ? t.lifecycle.total_s : t.elapsed_s)}` })),
             dnaChips.length ? h('div', { class: 'tc-lane-dna' }, ...dnaChips) : null),
           h('div', { class: 'tc-track' },
-            trackItems.length ? trackItems : h('span', { class: 'faint', style: 'font-size:11.5px', text: '无步骤轨迹' }),
+            trackItems.length ? trackItems : h('span', { class: 'faint', style: 'font-size:11.5px', text: available ? '无步骤轨迹' : (t.trace_error || '轨迹明细不可用') }),
             verifyBtn)));
       }
     }
@@ -5116,8 +5267,8 @@ async function renderTraceCompare(routeReq) {
       const behaviors = selectedEntries.map((e) => trialBehavior(e.meta.trial));
       const behaviorRows = [
         ['读 / 查步数', (b) => b.counts.read || 0],
-        ['编辑 / 改写步数', (b) => b.counts.edit || 0],
-        ['测试 / 验证步数', (b) => b.counts.test || 0],
+        ['编辑 / 改写步数', (b) => b.edit_steps ?? b.counts.edit ?? 0],
+        ['测试 / 验证步数', (b) => b.test_steps ?? b.counts.test ?? 0],
         ['执行 / 环境步数', (b) => b.counts.exec || 0],
         ['规划 / 子代理步数', (b) => b.counts.plan || 0],
         ['报错步数', (b) => b.error_steps || 0, true],
@@ -5132,22 +5283,26 @@ async function renderTraceCompare(routeReq) {
         h('tbody', {}, behaviorRows.map(([label, getter, isWarn]) => h('tr', {},
           h('td', { text: label }),
           ...behaviors.map((b) => {
+            if (!b) return h('td', { class: 'num muted', text: '不可用' });
             const v = getter(b);
             if (v === null || v === undefined || v === 0) return h('td', { class: 'num mono' }, dash());
             return h('td', { class: 'num mono' + (isWarn ? ' flag' : ''), text: String(v) });
           }))))));
 
-      const editedFilesUnion = [...new Set(behaviors.flatMap((b) => b.edited_files || []))].sort();
+      const editedFilesUnion = [...new Set(behaviors.flatMap((b) => b?.edited_files || []))].sort();
       const filesTable = editedFilesUnion.length ? h('div', { class: 'table-scroll' }, h('table', {},
         h('thead', {}, h('tr', {},
           h('th', { text: '改写文件' }),
           ...selectedEntries.map((e) => colTh(e, true)))),
         h('tbody', {}, editedFilesUnion.map((file) => {
-          const flags = behaviors.map((b) => (b.edited_files || []).includes(file));
-          const changed = new Set(flags).size > 1;
+          const flags = behaviors.map((b) => (b ? (b.edited_files || []).includes(file) : null));
+          const knownFlags = flags.filter((f) => f !== null);
+          const changed = new Set(knownFlags).size > 1;
           return h('tr', { class: changed ? 'diff' : null },
             h('td', { class: 'mono', text: file }),
-            ...flags.map((hit) => h('td', { class: 'num' }, hit ? h('span', { class: 'tag pos', text: '已改' }) : dash())));
+            ...flags.map((hit) => hit === null
+              ? h('td', { class: 'num muted', text: '不可用' })
+              : h('td', { class: 'num' }, hit ? h('span', { class: 'tag pos', text: '已改' }) : dash())));
         })))) : h('div', { class: 'empty', text: '所选 Trial 没有识别到明确的文件改写' });
 
       const toolNames = [...new Set(selectedEntries.flatMap((e) => (e.detail?.tools || []).map(([n]) => n)))].sort();

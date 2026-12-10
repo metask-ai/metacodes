@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 import shlex
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -227,15 +228,13 @@ GIT_EDIT_SUBCMDS = frozenset({
     "revert",
     "tag",
 })
-PATCH_FILE_RE = re.compile(r"(?:\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*|\+\+\+\s+(?:b/)?)([^\s\r\n]+)")
-QUOTED_STR_RE = re.compile(r"'[^']*'|\"(?:[^\"\\]|\\.)*\"")
-REDIRECT_FILE_RE = re.compile(r"(?:^|[\s;|&])(?:\d?>>?)\s*(?!&)(['\"]?)([^\s;&|'\")]+)\1")
-TEE_FILE_RE = re.compile(r"\btee\s+(?:-[a-zA-Z]+\s+)*(['\"]?)([^\s;&|'\")]+)\1")
-NOISE_REDIRECT_RE = re.compile(r"\s+\d?>>?\s*(?:&\d+|/dev/null)\b")
+APPLY_PATCH_LINE_RE = re.compile(r"^\*\*\*\s+(?:Update File|Add File|Delete File|Move to):\s*(.+?)\s*$")
+UNIFIED_DIFF_LINE_RE = re.compile(r"^\+\+\+\s+(?:b/)?(.+?)(?:\t.*)?$")
+HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
 PY_WRITE_RE = re.compile(r"(?:\.write_text\(|\.write_bytes\(|open\([^)]*['\"][wax+])")
 PY_TEST_RE = re.compile(r"\b(?:pytest|unittest|assert)\b")
 TEST_SCRIPT_RE = re.compile(r"(?:^|[/._-])(?:test|tests|verify|check)(?:[/._-]|$)", re.I)
-WORKSPACE_PREFIXES = ("/workspace/", "/work/", "/app/", "/repo/", "/root/", "./")
+WORKSPACE_PREFIXES = ("/workspace/", "/work/", "/app/", "/repo/", "/root/")
 GIT_VALUE_FLAGS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace"})
 CATEGORY_PRIORITY = {"test": 5, "edit": 4, "exec": 3, "read": 2, "plan": 1}
 BEHAVIOR_CATEGORIES = ("read", "edit", "test", "exec", "plan", "think", "user")
@@ -246,20 +245,41 @@ def _clip_text(text: str, limit: int) -> str:
     return clean if len(clean) <= limit else clean[: limit - 1] + "…"
 
 
-def _short_path(raw: str) -> str:
-    text = raw.strip().strip("'\"")
+def _strip_matching_quotes(text: str) -> str:
+    s = text.strip()
+    if len(s) >= 2 and s[0] == s[-1] and s[0] in ("'", '"'):
+        return s[1:-1]
+    return s
+
+
+def _normalize_path(raw: str) -> str:
+    text = _strip_matching_quotes(raw)
     if not text:
         return ""
     for prefix in WORKSPACE_PREFIXES:
         if text.startswith(prefix):
             text = text[len(prefix):]
             break
-    text = text.lstrip("./") if text.startswith("./") else text
-    parts = [part for part in text.split("/") if part]
-    if not parts:
-        return text
-    short = "/".join(parts[-2:]) if len(parts) > 2 else "/".join(parts)
-    return _clip_text(short, 34)
+    is_abs = text.startswith("/")
+    norm = posixpath.normpath(text)
+    if norm == ".":
+        return "."
+    if not is_abs and norm.startswith("./"):
+        norm = norm[2:]
+    return norm
+
+
+def _display_path(norm: str, limit: int = 34) -> str:
+    if not norm:
+        return ""
+    if len(norm) <= limit:
+        return norm
+    parts = [part for part in norm.split("/") if part]
+    if len(parts) > 2:
+        short = "/".join(parts[-2:])
+        if len(short) <= limit:
+            return short
+    return _clip_text(norm, limit)
 
 
 def _dedupe(items: Iterable[str], limit: int = 24) -> List[str]:
@@ -303,30 +323,262 @@ def _parse_arguments(arguments: Any) -> Tuple[Dict[str, Any], str]:
 
 
 def _extract_patch_files(text: str) -> List[str]:
-    found = []
-    for match in PATCH_FILE_RE.finditer(text):
-        candidate = match.group(1).strip()
-        if candidate and candidate != "/dev/null":
-            found.append(_short_path(candidate))
-    return _dedupe(found, 8)
+    apply_paths: List[str] = []
+    unified_paths: List[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip("\r\n")
+        m_apply = APPLY_PATCH_LINE_RE.match(line)
+        if m_apply:
+            candidate = _normalize_path(m_apply.group(1))
+            if candidate and candidate != "/dev/null":
+                apply_paths.append(candidate)
+            continue
+        m_diff = UNIFIED_DIFF_LINE_RE.match(line)
+        if m_diff:
+            raw_target = m_diff.group(1).strip()
+            if raw_target and raw_target != "/dev/null":
+                candidate = _normalize_path(raw_target)
+                if candidate and candidate != "/dev/null":
+                    unified_paths.append(candidate)
+    chosen = apply_paths if apply_paths else unified_paths
+    return _dedupe(chosen, 24)
 
 
-def _extract_redirect_files(segment: str) -> List[str]:
-    unquoted = QUOTED_STR_RE.sub(" ", segment)
-    found = []
-    for match in REDIRECT_FILE_RE.finditer(unquoted):
-        candidate = match.group(2).strip()
-        if candidate and not candidate.startswith("/dev/") and not candidate.isdigit():
-            found.append(_short_path(candidate))
-    for match in TEE_FILE_RE.finditer(unquoted):
-        candidate = match.group(2).strip()
-        if candidate and not candidate.startswith("/dev/") and not candidate.isdigit():
-            found.append(_short_path(candidate))
-    return _dedupe(found, 8)
+def _read_shell_word(text: str, pos: int) -> Tuple[str, int]:
+    n = len(text)
+    while pos < n and text[pos].isspace():
+        pos += 1
+    out: List[str] = []
+    in_single = False
+    in_double = False
+    while pos < n:
+        ch = text[pos]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            else:
+                out.append(ch)
+            pos += 1
+            continue
+        if in_double:
+            if ch == "\\" and pos + 1 < n:
+                out.append(text[pos + 1])
+                pos += 2
+                continue
+            if ch == '"':
+                in_double = False
+            else:
+                out.append(ch)
+            pos += 1
+            continue
+        if ch.isspace() or ch in "|;&<>()":
+            break
+        if ch == "'":
+            in_single = True
+            pos += 1
+            continue
+        if ch == '"':
+            in_double = True
+            pos += 1
+            continue
+        if ch == "\\" and pos + 1 < n:
+            out.append(text[pos + 1])
+            pos += 2
+            continue
+        out.append(ch)
+        pos += 1
+    return "".join(out), pos
 
 
-def _clean_display(segment: str) -> str:
-    return _clip_text(NOISE_REDIRECT_RE.sub("", segment).strip(), 36)
+def _extract_redirects(stage: str) -> Tuple[str, List[str]]:
+    out: List[str] = []
+    files: List[str] = []
+    n = len(stage)
+    i = 0
+    in_single = False
+    in_double = False
+    while i < n:
+        ch = stage[i]
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(stage[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(ch)
+            out.append(stage[i + 1])
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            out.append(ch)
+            i += 1
+            continue
+
+        at_boundary = i == 0 or stage[i - 1].isspace() or stage[i - 1] in ";|&("
+        j = i
+        if at_boundary and ch.isdigit() and i + 1 < n and stage[i + 1] == ">":
+            j = i + 1
+        elif at_boundary and ch == "&" and i + 1 < n and stage[i + 1] == ">":
+            j = i + 1
+        elif ch != ">":
+            out.append(ch)
+            i += 1
+            continue
+
+        op_end = j + 1
+        if op_end < n and stage[op_end] in (">", "|"):
+            op_end += 1
+        if op_end < n and stage[op_end] == "&":
+            k = op_end + 1
+            while k < n and (stage[k].isalnum() or stage[k] == "-"):
+                k += 1
+            out.append(" ")
+            i = k
+            continue
+
+        word, next_pos = _read_shell_word(stage, op_end)
+        if word:
+            if not word.startswith("/dev/") and not word.isdigit():
+                norm = _normalize_path(word)
+                if norm and not norm.startswith("/dev/"):
+                    files.append(norm)
+            out.append(" ")
+            i = next_pos
+            continue
+        out.append(ch)
+        i += 1
+    return " ".join("".join(out).split()), _dedupe(files, 12)
+
+
+def _split_unquoted(text: str, *, split_lists: bool, split_pipes: bool) -> List[str]:
+    parts: List[str] = []
+    buf: List[str] = []
+    n = len(text)
+    i = 0
+    in_single = False
+    in_double = False
+    paren_depth = 0
+    while i < n:
+        ch = text[i]
+        if in_single:
+            buf.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(ch)
+            buf.append(text[i + 1])
+            i += 2
+            continue
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "(":
+            paren_depth += 1
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+            buf.append(ch)
+            i += 1
+            continue
+        if paren_depth == 0:
+            if ch == "#" and (i == 0 or text[i - 1].isspace()):
+                break
+            if split_lists:
+                if text[i : i + 2] in ("&&", "||"):
+                    part = "".join(buf).strip()
+                    if part:
+                        parts.append(part)
+                    buf = []
+                    i += 2
+                    continue
+                if ch == ";":
+                    part = "".join(buf).strip()
+                    if part:
+                        parts.append(part)
+                    buf = []
+                    i += 1
+                    continue
+            if split_pipes:
+                if ch == "|" and (i + 1 >= n or text[i + 1] != "|") and (i == 0 or text[i - 1] != "|"):
+                    part = "".join(buf).strip()
+                    if part:
+                        parts.append(part)
+                    buf = []
+                    i += 1
+                    continue
+        buf.append(ch)
+        i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _split_shell_segments(raw_cmd: str) -> List[str]:
+    segments: List[str] = []
+    lines = raw_cmd.splitlines()
+    heredoc_end: Optional[str] = None
+    for line in lines:
+        if heredoc_end is not None:
+            if line.strip() == heredoc_end:
+                heredoc_end = None
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        hd = HEREDOC_RE.search(stripped)
+        if hd:
+            heredoc_end = hd.group(2)
+            for part in _split_unquoted(stripped, split_lists=True, split_pipes=False):
+                if part and not part.startswith("#"):
+                    segments.append(part)
+            continue
+        for part in _split_unquoted(stripped, split_lists=True, split_pipes=False):
+            if part and not part.startswith("#"):
+                segments.append(part)
+    return segments
+
+
+def _split_pipeline(segment: str) -> List[str]:
+    return _split_unquoted(segment, split_lists=False, split_pipes=True)
 
 
 def _git_subcommand(args: List[str]) -> str:
@@ -366,33 +618,9 @@ def _sed_file_args(args: List[str]) -> List[str]:
             idx += 1
             continue
         if _looks_like_file(tok):
-            files.append(_short_path(tok))
+            files.append(_normalize_path(tok))
         idx += 1
-    return _dedupe(files, 8)
-
-
-def _split_shell_segments(raw_cmd: str) -> List[str]:
-    segments: List[str] = []
-    lines = raw_cmd.splitlines()
-    heredoc_end: Optional[str] = None
-    for line in lines:
-        if heredoc_end is not None:
-            if line.strip() == heredoc_end:
-                heredoc_end = None
-            continue
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        hd = re.search(r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?", stripped)
-        if hd:
-            heredoc_end = hd.group(1)
-            segments.append(stripped)
-            continue
-        for part in re.split(r"\s*(?:&&|\|\||;)\s*", stripped):
-            part = part.strip()
-            if part and not part.startswith("#"):
-                segments.append(part)
-    return segments
+    return _dedupe(files, 12)
 
 
 def _tokenize_command(segment: str) -> List[str]:
@@ -433,25 +661,63 @@ def _looks_like_file(token: str) -> bool:
     return "/" in token or "." in token
 
 
-def _classify_shell_segment(segment: str, full_cmd: str) -> Tuple[str, str, List[str], List[str]]:
-    pipe_parts = [p.strip() for p in re.split(r"(?<!\|)\|(?!\|)", segment) if p.strip()]
-    head_part = pipe_parts[0] if pipe_parts else segment
-    display = _clean_display(head_part)
-    tokens = _tokenize_command(head_part)
+def _shell_inline_script(args: List[str]) -> str:
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok == "-c" or (tok.startswith("-") and not tok.startswith("--") and "c" in tok[1:]):
+            return args[idx + 1] if idx + 1 < len(args) else ""
+        if tok.startswith("-"):
+            idx += 1
+            continue
+        break
+    return ""
+
+
+def _classify_shell_stage(stage: str, full_cmd: str, depth: int = 0) -> Tuple[str, str, List[str], List[str]]:
+    cleaned, redirect_files = _extract_redirects(stage)
+    display = _clip_text(cleaned or stage, 36)
+    tokens = _tokenize_command(cleaned)
     if not tokens:
-        return "read", _clean_display(segment), [], []
+        if redirect_files:
+            return "edit", f"写 {_display_path(redirect_files[0])}", redirect_files, []
+        return "read", _clip_text(stage, 36), [], []
     cmd = tokens[0].rsplit("/", 1)[-1].lower()
     args = tokens[1:]
-    edited = _extract_redirect_files(segment)
-    read_files: List[str] = []
 
-    if cmd == "apply_patch" or "apply_patch" in head_part:
+    cat, summary, cmd_edited, read_files = _classify_command_tokens(cmd, args, display, full_cmd, depth)
+    all_edited = _dedupe(cmd_edited + redirect_files, 12)
+    if redirect_files and cat == "read":
+        return "edit", f"写 {_display_path(redirect_files[0])}", all_edited, read_files
+    return cat, summary, all_edited, read_files
+
+
+def _classify_command_tokens(
+    cmd: str,
+    args: List[str],
+    display: str,
+    full_cmd: str,
+    depth: int,
+) -> Tuple[str, str, List[str], List[str]]:
+    if cmd == "apply_patch":
         patched = _extract_patch_files(full_cmd)
-        summary = f"补丁 {patched[0]}" + (f" +{len(patched) - 1}" if len(patched) > 1 else "") if patched else "apply_patch"
+        summary = (
+            f"补丁 {_display_path(patched[0])}" + (f" +{len(patched) - 1}" if len(patched) > 1 else "")
+            if patched
+            else "apply_patch"
+        )
         return "edit", summary, patched, []
 
+    if cmd == "tee":
+        targets = _dedupe(
+            [_normalize_path(a) for a in args if not a.startswith("-") and a != "-" and not a.startswith("/dev/")],
+            12,
+        )
+        summary = f"写 {_display_path(targets[0])}" if targets else display
+        return "edit", summary, targets, []
+
     if cmd in TEST_SHELL_CMDS:
-        return "test", display, edited, []
+        return "test", display, [], []
 
     if cmd in {"python", "python3", "pypy3"} or (cmd == "uv" and args[:1] == ["run"]):
         py_args = args[1:] if cmd == "uv" else args
@@ -459,83 +725,113 @@ def _classify_shell_segment(segment: str, full_cmd: str) -> Tuple[str, str, List
             py_args = py_args[1:]
         if "--version" in py_args or "-V" in py_args:
             return "read", display, [], []
-        if len(py_args) >= 2 and py_args[0] == "-m" and py_args[1].lower() in {"pytest", "unittest", "doctest", "mypy", "ruff", "flake8", "compileall", "py_compile"}:
-            return "test", display, edited, []
+        if len(py_args) >= 2 and py_args[0] == "-m" and py_args[1].lower() in {
+            "pytest",
+            "unittest",
+            "doctest",
+            "mypy",
+            "ruff",
+            "flake8",
+            "compileall",
+            "py_compile",
+        }:
+            return "test", display, [], []
         if len(py_args) >= 2 and py_args[0] == "-c":
             snippet = py_args[1]
             if PY_WRITE_RE.search(snippet):
-                return "edit", display, edited, []
+                return "edit", display, [], []
             if PY_TEST_RE.search(snippet):
-                return "test", display, edited, []
+                return "test", display, [], []
         script_arg = next((a for a in py_args if not a.startswith("-")), "")
         if script_arg and TEST_SCRIPT_RE.search(script_arg):
-            return "test", display, edited, []
-        if edited:
-            return "edit", f"写 {edited[0]}", edited, []
+            return "test", display, [], []
         return "exec", display, [], []
 
     if cmd in {"cargo", "go", "zig", "npm", "yarn", "pnpm", "bun", "mvn", "gradle", "gradlew", "dotnet", "bundle"}:
         sub = args[0].lower() if args else ""
         sub2 = args[1].lower() if len(args) > 1 else ""
         if sub in {"test", "check", "clippy", "build", "vet", "lint", "verify", "typecheck"}:
-            return "test", display, edited, []
+            return "test", display, [], []
         if sub == "run" and any(k in sub2 for k in ("test", "build", "lint", "check", "typecheck")):
-            return "test", display, edited, []
+            return "test", display, [], []
         if sub == "exec" and sub2 in {"rspec", "pytest", "rake"}:
-            return "test", display, edited, []
+            return "test", display, [], []
         if "--version" in args or sub == "version":
             return "read", display, [], []
-        return "exec", display, edited, []
+        return "exec", display, [], []
 
     if cmd in {"bash", "sh", "zsh"}:
+        inline = _shell_inline_script(args)
+        if inline and depth < 2:
+            sub_cat, sub_sum, _, sub_ed, sub_rd = _analyze_shell_command(inline, depth + 1)
+            return sub_cat, sub_sum, sub_ed, sub_rd
         script_arg = next((a for a in args if not a.startswith("-")), "")
         if script_arg and TEST_SCRIPT_RE.search(script_arg):
-            return "test", display, edited, []
+            return "test", display, [], []
 
     if cmd == "git":
         sub = _git_subcommand(args)
         if sub in GIT_EDIT_SUBCMDS or (sub == "branch" and any(f in args for f in ("-d", "-D", "-m", "-M"))):
-            return "edit", display, edited, []
+            return "edit", display, [], []
         if sub in GIT_READ_SUBCMDS or sub == "branch" or "--version" in args:
             return "read", display, [], []
-        return "exec", display, edited, []
+        return "exec", display, [], []
 
     if cmd in {"sed", "perl"}:
         has_inplace = any(a == "-i" or a.startswith("-i") for a in args)
         file_args = _sed_file_args(args)
         if has_inplace:
-            targets = _dedupe(file_args + edited, 8)
-            summary = f"改 {targets[-1]}" if targets else display
-            return "edit", summary, targets, []
+            summary = f"改 {_display_path(file_args[-1])}" if file_args else display
+            return "edit", summary, file_args, []
         return "read", display, [], file_args
 
-    if edited:
-        return "edit", f"写 {edited[0]}", edited, []
-
     if cmd in EDIT_SHELL_CMDS:
-        file_args = [_short_path(a) for a in args if _looks_like_file(a)]
-        return "edit", display, _dedupe(file_args[-1:] if file_args else [], 8), []
+        file_args = [_normalize_path(a) for a in args if _looks_like_file(a)]
+        return "edit", display, _dedupe(file_args[-1:] if file_args else [], 12), []
 
     if cmd in {"pip", "pip3"} and args[:1] in (["list"], ["show"], ["freeze"]):
         return "read", display, [], []
 
     if cmd in READ_SHELL_CMDS or "--version" in args or "-V" in args:
+        read_files: List[str] = []
         if cmd in FILE_READ_CMDS:
-            read_files = _dedupe([_short_path(a) for a in args if _looks_like_file(a)], 8)
+            read_files = _dedupe([_normalize_path(a) for a in args if _looks_like_file(a)], 12)
         return "read", display, [], read_files
 
     return "exec", display, [], []
 
 
-def _analyze_shell_command(raw_cmd: str) -> Tuple[str, str, str, List[str], List[str]]:
+def _classify_shell_segment(segment: str, full_cmd: str, depth: int = 0) -> Tuple[str, str, List[str], List[str]]:
+    stages = _split_pipeline(segment)
+    if not stages:
+        return "read", _clip_text(segment, 36), [], []
+    best_cat = "read"
+    best_pri = 0
+    best_summary = _clip_text(stages[0], 36)
+    all_edited: List[str] = []
+    all_read: List[str] = []
+    for stage in stages:
+        cat, summary, edited, read_files = _classify_shell_stage(stage, full_cmd, depth)
+        all_edited.extend(edited)
+        all_read.extend(read_files)
+        pri = CATEGORY_PRIORITY.get(cat, 0)
+        if pri > best_pri:
+            best_pri = pri
+            best_cat = cat
+            best_summary = summary
+    return best_cat, best_summary, _dedupe(all_edited, 12), _dedupe(all_read, 12)
+
+
+def _analyze_shell_command(raw_cmd: str, depth: int = 0) -> Tuple[str, str, str, List[str], List[str]]:
     text = raw_cmd.strip()
     if not text:
         return "exec", "shell", "", [], []
     segments = _split_shell_segments(text)
     meaningful = []
     for seg in segments:
-        tokens = _tokenize_command(seg)
-        if tokens and tokens[0].rsplit("/", 1)[-1].lower() in SETUP_CMDS:
+        cleaned, redirects = _extract_redirects(seg)
+        tokens = _tokenize_command(cleaned)
+        if not redirects and tokens and tokens[0].rsplit("/", 1)[-1].lower() in SETUP_CMDS:
             continue
         meaningful.append(seg)
     if not meaningful:
@@ -549,7 +845,7 @@ def _analyze_shell_command(raw_cmd: str) -> Tuple[str, str, str, List[str], List
     all_read: List[str] = []
 
     for seg in meaningful:
-        cat, summary, edited, read_files = _classify_shell_segment(seg, text)
+        cat, summary, edited, read_files = _classify_shell_segment(seg, text, depth)
         all_edited.extend(edited)
         all_read.extend(read_files)
         pri = CATEGORY_PRIORITY.get(cat, 0)
@@ -561,7 +857,7 @@ def _analyze_shell_command(raw_cmd: str) -> Tuple[str, str, str, List[str], List
 
     if best_cat == "read" and not meaningful:
         best_cat = "exec"
-    return best_cat, best_summary, best_target, _dedupe(all_edited, 12), _dedupe(all_read, 12)
+    return best_cat, best_summary, best_target, _dedupe(all_edited, 16), _dedupe(all_read, 16)
 
 
 def _arg_str(parsed: Dict[str, Any], *keys: str) -> str:
@@ -572,10 +868,9 @@ def _arg_str(parsed: Dict[str, Any], *keys: str) -> str:
     return ""
 
 
-def _analyze_tool_call(call: Dict[str, Any]) -> Tuple[str, str, str, List[str], List[str]]:
-    name = str(call.get("name") or "?").strip()
-    lower = name.lower()
-    parsed, raw_text = _parse_arguments(call.get("arguments"))
+def _analyze_tool_call_tuple(name: str, arguments: Any) -> Tuple[str, str, str, List[str], List[str]]:
+    lower = str(name or "?").strip().lower()
+    parsed, raw_text = _parse_arguments(arguments)
 
     if lower in data.SHELL_TOOLS:
         cmd = _arg_str(parsed, "cmd", "command", "input") or raw_text
@@ -602,31 +897,39 @@ def _analyze_tool_call(call: Dict[str, Any]) -> Tuple[str, str, str, List[str], 
             path = raw_text
         patch_text = _arg_str(parsed, "patch", "diff", "input") or (raw_text if "***" in raw_text or "+++" in raw_text else "")
         if path:
-            short = _short_path(path)
+            norm = _normalize_path(path)
             verb = "写" if lower in {"write", "write_file", "create_file"} else "改"
-            return "edit", f"{verb} {short}", path, [short], []
+            return "edit", f"{verb} {_display_path(norm)}", norm, [norm] if norm else [], []
         if patch_text:
             files = _extract_patch_files(patch_text)
             if files:
                 suffix = f" +{len(files) - 1}" if len(files) > 1 else ""
-                return "edit", f"补丁 {files[0]}{suffix}", ", ".join(files), files, []
-        return "edit", name, "", [], []
+                return "edit", f"补丁 {_display_path(files[0])}{suffix}", ", ".join(files), files, []
+        return "edit", str(name or "?").strip(), "", [], []
 
     if lower in READ_TOOLS:
         path = _arg_str(parsed, "file_path", "path", "filepath", "filename", "target_file")
         if not path and raw_text and not raw_text.startswith("{") and "\n" not in raw_text:
             path = raw_text
         if lower in {"ls", "list_dir", "list_files"}:
-            short = _short_path(path) if path else ""
-            return "read", f"列 {short}" if short else "列目录", path, [], []
+            norm = _normalize_path(path) if path else ""
+            return "read", f"列 {_display_path(norm)}" if norm else "列目录", norm, [], []
         if path:
-            short = _short_path(path)
-            return "read", f"读 {short}", path, [], [short]
-        return "read", f"读 {name}", "", [], []
+            norm = _normalize_path(path)
+            return "read", f"读 {_display_path(norm)}", norm, [], [norm] if norm else []
+        return "read", f"读 {str(name or '?').strip()}", "", [], []
 
     if lower in SEARCH_TOOLS:
-        query = _arg_str(parsed, "pattern", "query", "glob", "url", "path") or (raw_text if raw_text and not raw_text.startswith("{") else "")
-        verb = "找" if lower in {"glob", "find", "find_files"} else "查" if lower in {"websearch", "web_search", "webfetch", "web_fetch"} else "搜"
+        query = _arg_str(parsed, "pattern", "query", "glob", "url", "path") or (
+            raw_text if raw_text and not raw_text.startswith("{") else ""
+        )
+        verb = (
+            "找"
+            if lower in {"glob", "find", "find_files"}
+            else "查"
+            if lower in {"websearch", "web_search", "webfetch", "web_fetch"}
+            else "搜"
+        )
         if query:
             return "read", f"{verb} {_clip_text(query, 28)}", _clip_text(query, 140), [], []
         return "read", verb, "", [], []
@@ -641,12 +944,36 @@ def _analyze_tool_call(call: Dict[str, Any]) -> Tuple[str, str, str, List[str], 
         subj = _arg_str(parsed, "subject", "description", "status")
         if subj:
             return "plan", f"计划 {_clip_text(subj, 24)}", _clip_text(subj, 140), [], []
-        return "plan", "更新计划" if "update" in lower or "todo" in lower else name, "", [], []
+        return "plan", "更新计划" if "update" in lower or "todo" in lower else str(name or "?").strip(), "", [], []
 
-    fallback_arg = trace_cards.first_line(trace_cards.call_text(call.get("arguments") or ""), 24)
+    fallback_arg = trace_cards.first_line(trace_cards.call_text(arguments or ""), 24)
     if fallback_arg and fallback_arg != "{}":
-        return "exec", _clip_text(f"{name} {fallback_arg}", 34), fallback_arg, [], []
-    return "exec", name, "", [], []
+        return "exec", _clip_text(f"{str(name or '?').strip()} {fallback_arg}", 34), fallback_arg, [], []
+    return "exec", str(name or "?").strip(), "", [], []
+
+
+def analyze_tool_call(name: str, arguments: Any) -> Dict[str, Any]:
+    cat, summary, target, files, read_files = _analyze_tool_call_tuple(name, arguments)
+    return {
+        "category": cat,
+        "summary": summary,
+        "target": target,
+        "files": files,
+        "read_files": read_files,
+    }
+
+
+def _call_action(call: Dict[str, Any]) -> Tuple[str, str, str, List[str], List[str]]:
+    pre = call.get("action")
+    if isinstance(pre, dict) and isinstance(pre.get("category"), str):
+        return (
+            pre["category"],
+            str(pre.get("summary") or ""),
+            str(pre.get("target") or ""),
+            [str(f) for f in (pre.get("files") or []) if f],
+            [str(f) for f in (pre.get("read_files") or []) if f],
+        )
+    return _analyze_tool_call_tuple(str(call.get("name") or "?"), call.get("arguments"))
 
 
 def _step_outcome(observations: List[Dict[str, Any]]) -> str:
@@ -667,6 +994,14 @@ def lane_spans(detail: Dict[str, Any]) -> List[Dict[str, Any]]:
         tool_calls = [c for c in (step.get("tool_calls") or []) if isinstance(c, dict)]
         observations = [o for o in (step.get("observations") or []) if isinstance(o, dict)]
         tool_names = [str(c.get("name") or "?") for c in tool_calls]
+        obs_by_call: Dict[str, List[Dict[str, Any]]] = {}
+        unmatched_err = False
+        for obs in observations:
+            cid = obs.get("call")
+            if cid is not None:
+                obs_by_call.setdefault(str(cid), []).append(obs)
+            elif obs.get("is_error"):
+                unmatched_err = True
         obs_errors = sum(1 for o in observations if o.get("is_error"))
         call_errors = sum(1 for c in tool_calls if c.get("is_error"))
         errors = max(obs_errors, call_errors)
@@ -692,7 +1027,10 @@ def lane_spans(detail: Dict[str, Any]) -> List[Dict[str, Any]]:
             kind = "think"
 
         files: List[str] = []
+        attempted_files: List[str] = []
         read_files: List[str] = []
+        has_edit = False
+        has_test = False
         if tool_names:
             label = tool_names[0] if len(tool_names) == 1 else f"{tool_names[0]} ×{len(tool_names)}"
             best_cat = "exec"
@@ -700,9 +1038,23 @@ def lane_spans(detail: Dict[str, Any]) -> List[Dict[str, Any]]:
             primary_summary = label
             primary_target = ""
             for call in tool_calls:
-                cat, call_summary, call_target, edited, reads = _analyze_tool_call(call)
-                files.extend(edited)
+                cid = call.get("id")
+                call_obs = obs_by_call.get(str(cid), []) if cid is not None else []
+                call_failed = (
+                    bool(call.get("is_error"))
+                    or any(o.get("is_error") for o in call_obs)
+                    or (len(tool_calls) == 1 and unmatched_err)
+                )
+                cat, call_summary, call_target, edited, reads = _call_action(call)
                 read_files.extend(reads)
+                if cat == "edit" or edited:
+                    if call_failed:
+                        attempted_files.extend(edited)
+                    else:
+                        files.extend(edited)
+                        has_edit = True
+                if cat == "test" and not (call_failed and call.get("error_kind") == "usage"):
+                    has_test = True
                 pri = CATEGORY_PRIORITY.get(cat, 0)
                 if pri > best_pri:
                     best_pri = pri
@@ -734,6 +1086,10 @@ def lane_spans(detail: Dict[str, Any]) -> List[Dict[str, Any]]:
                 summary = label
                 target = ""
 
+        applied_files = _dedupe(files, 16)
+        applied_set = set(applied_files)
+        failed_files = _dedupe([f for f in attempted_files if f not in applied_set], 16)
+
         spans.append({
             "id": step.get("id"),
             "source": source,
@@ -743,8 +1099,11 @@ def lane_spans(detail: Dict[str, Any]) -> List[Dict[str, Any]]:
             "summary": summary,
             "target": target,
             "outcome": _step_outcome(observations),
-            "files": _dedupe(files, 12),
-            "read_files": _dedupe(read_files, 12),
+            "files": applied_files,
+            "attempted_files": failed_files,
+            "read_files": _dedupe(read_files, 16),
+            "has_edit": has_edit,
+            "has_test": has_test,
             "tools": tool_names,
             "tool_count": len(tool_calls),
             "errors": errors,
@@ -762,6 +1121,8 @@ def trace_behavior(spans: List[Dict[str, Any]]) -> Dict[str, Any]:
     error_calls = 0
     redundant_calls = 0
     edited_files: List[str] = []
+    edit_steps = 0
+    test_steps = 0
     first_edit_step = None
     first_test_step = None
     first_error_step = None
@@ -772,10 +1133,16 @@ def trace_behavior(spans: List[Dict[str, Any]]) -> Dict[str, Any]:
         span_files = span.get("files") or []
         if span_files:
             edited_files.extend(span_files)
-        if first_edit_step is None and (cat == "edit" or span_files):
-            first_edit_step = span.get("id")
-        if first_test_step is None and cat == "test":
-            first_test_step = span.get("id")
+        span_has_edit = bool(span["has_edit"]) if "has_edit" in span else (bool(span_files) or (cat == "edit" and not span.get("errors")))
+        span_has_test = bool(span["has_test"]) if "has_test" in span else (cat == "test")
+        if span_has_edit:
+            edit_steps += 1
+            if first_edit_step is None:
+                first_edit_step = span.get("id")
+        if span_has_test:
+            test_steps += 1
+            if first_test_step is None:
+                first_test_step = span.get("id")
         errs = int(span.get("errors") or 0)
         if errs > 0:
             error_steps += 1
@@ -783,12 +1150,17 @@ def trace_behavior(spans: List[Dict[str, Any]]) -> Dict[str, Any]:
             if first_error_step is None:
                 first_error_step = span.get("id")
         redundant_calls += int(span.get("redundant") or 0)
+    deduped_edited = _dedupe(edited_files, 32)
     return {
         "counts": counts,
         "error_steps": error_steps,
         "error_calls": error_calls,
         "redundant_calls": redundant_calls,
-        "edited_files": _dedupe(edited_files, 24),
+        "edited_files": deduped_edited,
+        "edit_steps": edit_steps,
+        "test_steps": test_steps,
+        "has_edit": bool(deduped_edited) or edit_steps > 0,
+        "has_test": test_steps > 0,
         "first_edit_step": first_edit_step,
         "first_test_step": first_test_step,
         "first_error_step": first_error_step,

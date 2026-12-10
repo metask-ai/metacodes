@@ -1382,8 +1382,8 @@ class Workbench:
                 group["authoritative"] = True
             if job_name not in group["jobs"]:
                 group["jobs"].append(job_name)
-            for _, row, detail in items:
-                spans = _lane_spans(detail)
+            for _, row, detail, trace_available, trace_error in items:
+                spans = _lane_spans(detail) if trace_available and isinstance(detail, dict) else []
                 group["trials"].append({
                     "job": job_name,
                     "trial": row["trial"],
@@ -1418,9 +1418,11 @@ class Workbench:
                     "finished_at": row.get("finished_at"),
                     "phases": row.get("phases"),
                     "lifecycle": row.get("lifecycle"),
-                    "step_count": len(detail.get("steps") or []),
+                    "trace_available": trace_available,
+                    "trace_error": trace_error,
+                    "step_count": len(detail.get("steps") or []) if trace_available and isinstance(detail, dict) else None,
                     "spans": spans,
-                    "behavior": trace_analysis.trace_behavior(spans),
+                    "behavior": trace_analysis.trace_behavior(spans) if trace_available else None,
                 })
 
         for job_name, run in receipts.items():
@@ -1446,13 +1448,25 @@ class Workbench:
                 remote_tasks.add(task)
             items = []
             for row in matching:
+                trace_error = None
                 try:
                     detail = (self.worker_read(run, "trial", row["trial"])
                               if run and run.get("result_owner")
-                              else self.library.trial_detail(job_name, row["trial"])) or {}
-                except results.WorkerUnavailable:
-                    detail = {}
-                items.append((row["trial"], row, detail))
+                              else self.library.trial_detail(job_name, row["trial"]))
+                except results.WorkerUnavailable as exc:
+                    detail = None
+                    trace_error = str(exc) or "远端轨迹明细不可用"
+                if isinstance(detail, dict) and "steps" in detail:
+                    steps_list = detail.get("steps") or []
+                    missing_steps = not steps_list and (int(row.get("turns") or 0) > 0 or int(row.get("tool_calls") or 0) > 0)
+                    trace_available = not missing_steps
+                    if missing_steps:
+                        trace_error = "未采集到步骤轨迹"
+                else:
+                    trace_available = False
+                    if trace_error is None:
+                        trace_error = "轨迹明细不可用"
+                items.append((row["trial"], row, detail, trace_available, trace_error))
             add_job_items(job_name, view, items, run)
 
         if not seen_visible:

@@ -1009,18 +1009,144 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(x_trial["spans"][0]["summary"], "git -C /app status")
         self.assertEqual(x_trial["spans"][1]["files"], [])
         self.assertEqual(x_trial["spans"][2]["summary"], "改 src/cfg.py")
-        self.assertEqual(x_trial["spans"][2]["files"], ["src/cfg.py"])
+        self.assertEqual(x_trial["spans"][2]["files"], [])
+        self.assertEqual(x_trial["spans"][2]["attempted_files"], ["src/cfg.py"])
+        self.assertFalse(x_trial["spans"][2]["has_edit"])
         self.assertEqual(x_trial["spans"][2]["errors"], 1)
         self.assertEqual(x_trial["spans"][2]["error_kind"], "command_exit")
         self.assertTrue(x_trial["spans"][2]["recovered"])
+        self.assertEqual(x_trial["spans"][3]["files"], ["src/cfg.py"])
+        self.assertTrue(x_trial["spans"][3]["has_edit"])
         self.assertEqual(x_trial["spans"][3]["redundant"], 1)
         self.assertEqual(x_trial["spans"][4]["summary"], "补丁 src/server.py")
         self.assertEqual(x_trial["spans"][4]["files"], ["src/server.py"])
         self.assertEqual(x_trial["spans"][5]["summary"], "等待终端输出")
         self.assertEqual(x_trial["behavior"]["edited_files"], ["src/cfg.py", "src/server.py"])
+        self.assertEqual(x_trial["behavior"]["first_edit_step"], 4)
         self.assertEqual(x_trial["behavior"]["error_steps"], 1)
         self.assertEqual(x_trial["behavior"]["redundant_calls"], 1)
         self.assertEqual(x_trial["behavior"]["first_error_step"], 3)
+
+    def test_trace_analysis_handles_paths_shell_patches_outcomes_and_unavailable(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+
+        long_body = "\n".join(f"+line_{i:04d} = {i}" for i in range(260))
+        long_patch = (
+            "apply_patch <<'PATCH'\n"
+            "*** Begin Patch\n"
+            "*** Update File: /app/dir/my file.txt\n"
+            "*** Move to: /app/dir/new file.txt\n"
+            "@@\n"
+            f"{long_body}\n"
+            "*** Add File: /app/tail/late_file.py\n"
+            "+x = 1\n"
+            "*** End Patch\n"
+            "PATCH"
+        )
+        self.assertGreater(len(long_patch), 4000)
+
+        job_a = _job(root, "job-edge", "m1", planned=1)
+        _trial(job_a, "edge-task__a1", reward=1.0, steps=[
+            {"step_id": 1, "source": "agent", "tool_calls": [
+                {"tool_call_id": "e1", "function_name": "Edit", "arguments": {"file_path": "/app/packages/a/src/main.py"}},
+                {"tool_call_id": "e2", "function_name": "Edit", "arguments": {"file_path": "/app/packages/b/src/main.py"}},
+            ], "observation": {"results": [
+                {"source_call_id": "e1", "content": "ok"},
+                {"source_call_id": "e2", "content": "ok"},
+            ]}},
+            {"step_id": 2, "source": "agent", "tool_calls": [
+                {"tool_call_id": "s1", "function_name": "Bash", "arguments": {"command": "rg 'apply_patch' bench/"}},
+            ], "observation": {"results": [{"source_call_id": "s1", "content": "match"}]}},
+            {"step_id": 3, "source": "agent", "tool_calls": [
+                {"tool_call_id": "s2", "function_name": "Bash", "arguments": {"command": "printf x > 'out file.txt'"}},
+            ], "observation": {"results": [{"source_call_id": "s2", "content": ""}]}},
+            {"step_id": 4, "source": "agent", "tool_calls": [
+                {"tool_call_id": "s3", "function_name": "Bash", "arguments": {"command": "git status > status.txt"}},
+            ], "observation": {"results": [{"source_call_id": "s3", "content": ""}]}},
+            {"step_id": 5, "source": "agent", "tool_calls": [
+                {"tool_call_id": "s4", "function_name": "Bash", "arguments": {"command": "cat /app/src/a.py | sed -i 's/x/y/' /app/src/b.py"}},
+            ], "observation": {"results": [{"source_call_id": "s4", "content": ""}]}},
+            {"step_id": 6, "source": "agent", "tool_calls": [
+                {"tool_call_id": "s5", "function_name": "Bash", "arguments": {"command": "python3 -c 'print(\"a && b | c\")'"}},
+            ], "observation": {"results": [{"source_call_id": "s5", "content": "a && b | c"}]}},
+            {"step_id": 7, "source": "agent", "tool_calls": [
+                {"tool_call_id": "s6", "function_name": "exec_command", "arguments": {"cmd": long_patch}},
+            ], "observation": {"results": [{"source_call_id": "s6", "content": "patched"}]}},
+            {"step_id": 8, "source": "agent", "tool_calls": [
+                {"tool_call_id": "m1", "function_name": "Edit", "arguments": {"file_path": "/app/src/mixed.py"}},
+                {"tool_call_id": "m2", "function_name": "Bash", "arguments": {"command": "pytest tests/ -q 2>&1 | tee run.log"}},
+            ], "observation": {"results": [
+                {"source_call_id": "m1", "content": "ok"},
+                {"source_call_id": "m2", "content": "1 passed"},
+            ]}},
+        ])
+
+        job_fail = _job(root, "job-fail-edit", "m1", planned=1)
+        _trial(job_fail, "edge-task__f1", reward=0.0, steps=[
+            {"step_id": 1, "source": "agent", "tool_calls": [
+                {"tool_call_id": "fe1", "function_name": "Edit", "arguments": {"file_path": "/app/src/never.py"}},
+            ], "observation": {"results": [{"source_call_id": "fe1", "is_error": True, "content": "old_string not found"}]}},
+        ])
+
+        job_unavail = _job(root, "job-unavail", "m1", planned=1)
+        _trial(job_unavail, "edge-task__u1", reward=0.0, steps=[
+            {"step_id": 1, "source": "agent", "tool_calls": [
+                {"tool_call_id": "u1", "function_name": "Bash", "arguments": {"command": "ls"}},
+            ], "observation": {"results": [{"source_call_id": "u1", "content": "a"}]}},
+        ])
+
+        wb = Workbench(data.Library([root]))
+        self.addCleanup(wb.close)
+        real_detail = wb.library.trial_detail
+
+        def flaky_detail(job_name, trial_name):
+            if job_name == "job-unavail":
+                raise results.WorkerUnavailable("remote worker offline")
+            return real_detail(job_name, trial_name)
+
+        with patch.object(wb.library, "trial_detail", side_effect=flaky_detail):
+            traces = wb.task_traces("edge-task")
+
+        by_job = {g["jobs"][0]: g["trials"][0] for g in traces["groups"]}
+        edge = by_job["job-edge"]
+        self.assertTrue(edge["trace_available"])
+        self.assertEqual(edge["spans"][0]["files"], ["packages/a/src/main.py", "packages/b/src/main.py"])
+        self.assertEqual(edge["spans"][1]["category"], "read")
+        self.assertEqual(edge["spans"][1]["files"], [])
+        self.assertEqual(edge["spans"][2]["category"], "edit")
+        self.assertEqual(edge["spans"][2]["files"], ["out file.txt"])
+        self.assertEqual(edge["spans"][3]["category"], "edit")
+        self.assertEqual(edge["spans"][3]["files"], ["status.txt"])
+        self.assertEqual(edge["spans"][4]["category"], "edit")
+        self.assertEqual(edge["spans"][4]["files"], ["src/b.py"])
+        self.assertEqual(edge["spans"][4]["read_files"], ["src/a.py"])
+        self.assertEqual(edge["spans"][5]["category"], "exec")
+        self.assertEqual(edge["spans"][5]["files"], [])
+        self.assertEqual(edge["spans"][6]["category"], "edit")
+        self.assertEqual(edge["spans"][6]["files"], ["dir/my file.txt", "dir/new file.txt", "tail/late_file.py"])
+        self.assertEqual(edge["spans"][7]["category"], "test")
+        self.assertTrue(edge["spans"][7]["has_edit"])
+        self.assertTrue(edge["spans"][7]["has_test"])
+        self.assertEqual(edge["spans"][7]["files"], ["src/mixed.py", "run.log"])
+        self.assertTrue(edge["behavior"]["has_edit"])
+        self.assertTrue(edge["behavior"]["has_test"])
+
+        failed = by_job["job-fail-edit"]
+        self.assertTrue(failed["trace_available"])
+        self.assertEqual(failed["spans"][0]["files"], [])
+        self.assertEqual(failed["spans"][0]["attempted_files"], ["src/never.py"])
+        self.assertFalse(failed["spans"][0]["has_edit"])
+        self.assertFalse(failed["behavior"]["has_edit"])
+        self.assertEqual(failed["behavior"]["edited_files"], [])
+        self.assertIsNone(failed["behavior"]["first_edit_step"])
+
+        unavail = by_job["job-unavail"]
+        self.assertFalse(unavail["trace_available"])
+        self.assertIsNone(unavail["step_count"])
+        self.assertEqual(unavail["spans"], [])
+        self.assertIsNone(unavail["behavior"])
+        self.assertIn("offline", unavail["trace_error"])
 
     def test_escapes_and_unknown_paths_are_404(self):
         for path in ("/api/job?name=..", "/api/trial?job=pilot&trial=..%2F..%2Fetc",
@@ -2363,6 +2489,148 @@ ctx.api = async () => {
         self.assertTrue(any("改×2" in p and "1错" in p for p in result["phaseBlocks"]))
         self.assertTrue(any("跨 Harness 行为结构对比" in h for h in result["testsPanelHeads"]))
         self.assertTrue(any("涉及文件改动对照" in h for h in result["testsPanelHeads"]))
+
+    def test_trace_compare_review_regressions(self):
+        result = self._run_js("""
+(async () => {
+  Object.defineProperty(FakeNode.prototype, 'dataset', {
+    get() {
+      const out = {};
+      for (const [k, v] of Object.entries(this.attrs || {})) {
+        if (k.startsWith('data-')) {
+          const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          out[camel] = v;
+        }
+      }
+      return out;
+    },
+  });
+  const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+  FakeNode.prototype.querySelectorAll = function(sel) {
+    const all = walk(this);
+    if (sel === 'details[data-key]') return all.filter((n) => n.tagName === 'details' && 'data-key' in (n.attrs || {}));
+    if (sel === '[data-scroll-key]') return all.filter((n) => 'data-scroll-key' in (n.attrs || {}));
+    if (sel === '[data-focus-key]') return all.filter((n) => 'data-focus-key' in (n.attrs || {}));
+    if (sel === '.tc-steps[data-col-key]') return all.filter((n) => (n.className || '').split(' ').includes('tc-steps') && 'data-col-key' in (n.attrs || {}));
+    if (sel === '.tc-step[data-step-id]') return all.filter((n) => (n.className || '').split(' ').includes('tc-step') && 'data-step-id' in (n.attrs || {}));
+    if (sel === '.tc-mini-pill[data-step-id]') return all.filter((n) => (n.className || '').split(' ').includes('tc-mini-pill') && 'data-step-id' in (n.attrs || {}));
+    if (sel === '.tc-span[data-step-id]') return all.filter((n) => (n.className || '').split(' ').includes('tc-span') && 'data-step-id' in (n.attrs || {}));
+    if (sel === '.tc-phase[data-step-ids]') return all.filter((n) => (n.className || '').split(' ').includes('tc-phase') && 'data-step-ids' in (n.attrs || {}));
+    return [];
+  };
+
+  ctx.location.hash = '#/trace/task/dup-paths';
+  ctx.api = async (url) => {
+    if (url.startsWith('/api/task-traces')) {
+      return {
+        task: 'dup-paths',
+        tasks: ['dup-paths'],
+        suites: [{ id: 'tb', name: 'TB' }],
+        groups: [
+          {
+            id: 'g-pass::m1::tb', label: 'AgentA', model: 'm1', suite: 'tb', suite_name: 'TB',
+            jobs: ['j-pass'], passed: 1, valid: 1, total: 1,
+            trials: [{
+              job: 'j-pass', trial: 'dup-paths__p1', attempt_number: 1, first_attempt: true, status: 'pass',
+              turns: 3, tool_calls: 3, total_tokens: 3000, cost_usd: 0.01, elapsed_s: 12,
+              trace_available: true, step_count: 3,
+              spans: [
+                { id: 1, source: 'agent', kind: 'error', label: 'Read', category: 'read', summary: '读 a.py', target: 'a.py', files: [], attempted_files: [], read_files: ['a.py'], has_edit: false, has_test: false, tools: ['Read'], tool_count: 1, errors: 1, redundant: 0 },
+                { id: 2, source: 'agent', kind: 'tool', label: 'Read', category: 'read', summary: '读 needle.py', target: 'needle.py', files: [], attempted_files: [], read_files: ['needle.py'], has_edit: false, has_test: false, tools: ['Read'], tool_count: 1, errors: 0, redundant: 0 },
+                { id: 3, source: 'agent', kind: 'tool', label: 'Edit', category: 'edit', summary: '改 src/main.py', target: 'packages/a/src/main.py', files: ['packages/a/src/main.py'], attempted_files: [], read_files: [], has_edit: true, has_test: false, tools: ['Edit'], tool_count: 1, errors: 0, redundant: 0 },
+              ],
+              behavior: { counts: { read: 2, edit: 1, test: 0, exec: 0, plan: 0, think: 0, user: 0 }, error_steps: 1, error_calls: 1, redundant_calls: 0, edited_files: ['packages/a/src/main.py'], edit_steps: 1, test_steps: 0, has_edit: true, has_test: false, first_edit_step: 3, first_test_step: null, first_error_step: 1 },
+            }],
+          },
+          {
+            id: 'g-fail::m1::tb', label: 'AgentB', model: 'm1', suite: 'tb', suite_name: 'TB',
+            jobs: ['j-fail'], passed: 0, valid: 1, total: 1,
+            trials: [{
+              job: 'j-fail', trial: 'dup-paths__f1', attempt_number: 1, first_attempt: true, status: 'fail',
+              turns: 2, tool_calls: 3, total_tokens: 4000, cost_usd: 0.02, elapsed_s: 18,
+              trace_available: true, step_count: 2,
+              spans: [
+                { id: 1, source: 'agent', kind: 'error', label: 'Edit', category: 'edit', summary: '改 failed.py', target: 'packages/c/failed.py', files: [], attempted_files: ['packages/c/failed.py'], read_files: [], has_edit: false, has_test: false, tools: ['Edit'], tool_count: 1, errors: 1, redundant: 0 },
+                { id: 2, source: 'agent', kind: 'tool', label: 'Edit ×2', category: 'test', summary: 'pytest +1', target: 'pytest', files: ['packages/b/src/main.py'], attempted_files: [], read_files: [], has_edit: true, has_test: true, tools: ['Edit', 'Bash'], tool_count: 2, errors: 0, redundant: 0 },
+              ],
+              behavior: { counts: { read: 0, edit: 1, test: 1, exec: 0, plan: 0, think: 0, user: 0 }, error_steps: 1, error_calls: 1, redundant_calls: 0, edited_files: ['packages/b/src/main.py'], edit_steps: 1, test_steps: 1, has_edit: true, has_test: true, first_edit_step: 2, first_test_step: 2, first_error_step: 1 },
+            }],
+          },
+          {
+            id: 'g-unavail::m1::tb', label: 'AgentC', model: 'm1', suite: 'tb', suite_name: 'TB',
+            jobs: ['j-unavail'], passed: 0, valid: 1, total: 1,
+            trials: [{
+              job: 'j-unavail', trial: 'dup-paths__u1', attempt_number: 1, first_attempt: true, status: 'fail',
+              turns: 5, tool_calls: 8, total_tokens: 9000, cost_usd: 0.04, elapsed_s: 40,
+              trace_available: false, trace_error: 'worker offline', step_count: null, spans: [], behavior: null,
+            }],
+          },
+        ],
+      };
+    }
+    if (url.startsWith('/api/trial')) {
+      return {
+        row: { task: 'dup-paths', trial: 'x', status: 'pass', turns: 2, tool_calls: 2, total_tokens: 3000, cost_usd: 0.01, elapsed_s: 12, phases: { agent: 10 } },
+        steps: [
+          { id: 1, source: 'agent', message: 's1', tool_calls: [], observations: [] },
+          { id: 2, source: 'agent', message: 's2', tool_calls: [], observations: [] },
+          { id: 3, source: 'agent', message: 's3', tool_calls: [], observations: [] },
+        ],
+        tools: [], tests: null, requests: [], tool_timing: [], time_split: {},
+      };
+    }
+    throw new Error('unexpected url: ' + url);
+  };
+
+  const root = await vm.runInContext('renderTraceCompare(route())', ctx);
+  await new Promise((r) => setTimeout(r, 15));
+
+  const insightText = walk(root).filter((n) => (n.className || '').split(' ').includes('tc-insights')).map((n) => n.textContent).join(' ');
+  const fileChips = walk(root).filter((n) => (n.className || '').split(' ').includes('tc-file-chip')).map((n) => n.textContent);
+  const unavailDna = walk(root).some((n) => (n.className || '').includes('unavail') && n.textContent === '明细不可用');
+
+  const inputBefore = walk(root).find((n) => (n.className || '').split(' ').includes('tc-search'));
+  inputBefore.dispatch('compositionstart');
+  inputBefore.value = 'nee';
+  inputBefore.dispatch('input', { isComposing: true });
+  const matchDuringIme = walk(root).find((n) => (n.className || '').includes('tc-match-count'))?.textContent || '';
+  inputBefore.value = 'needle';
+  inputBefore.dispatch('compositionend');
+  const inputAfterIme = walk(root).find((n) => (n.className || '').split(' ').includes('tc-search'));
+  const sameInputNode = inputAfterIme === inputBefore;
+  const matchAfterIme = walk(root).find((n) => (n.className || '').includes('tc-match-count'))?.textContent || '';
+
+  const phaseBtn = walk(root).find((n) => n.tagName === 'button' && n.textContent === '按阶段全景');
+  phaseBtn.dispatch('click');
+  const readPhase = walk(root).find((n) => (n.className || '').split(' ').includes('tc-phase') && (n.className || '').split(' ').includes('cat-read'));
+  const phaseJumpDataStep = readPhase.attrs['data-step-id'];
+  readPhase.dispatch('click');
+  const activeStepAfterPhaseClick = vm.runInContext("state.traceState['#/trace/task/dup-paths'].activeStepId", ctx);
+
+  const testsTab = walk(root).find((n) => n.tagName === 'button' && n.textContent === '单测 & 工具分布');
+  testsTab.dispatch('click');
+  const tablesText = walk(root).filter((n) => n.tagName === 'table').map((t) => t.textContent);
+
+  console.log(JSON.stringify({
+    insightText, fileChips, unavailDna, matchDuringIme, sameInputNode, matchAfterIme,
+    phaseJumpDataStep, activeStepAfterPhaseClick, tablesText,
+  }));
+})();
+""")
+        self.assertIn("失败(1)", result["insightText"])
+        self.assertIn("1 条轨迹明细不可用（已排除行为统计）", result["insightText"])
+        self.assertNotIn("未改文件", result["insightText"])
+        self.assertNotIn("未跑测试", result["insightText"])
+        self.assertTrue(any("packages/a/src/main.py" in c for c in result["fileChips"]))
+        self.assertTrue(any("packages/b/src/main.py" in c for c in result["fileChips"]))
+        self.assertFalse(any("failed.py" in c for c in result["fileChips"]))
+        self.assertTrue(result["unavailDna"])
+        self.assertEqual(result["matchDuringIme"], "")
+        self.assertTrue(result["sameInputNode"])
+        self.assertEqual(result["matchAfterIme"], "命中 1/5")
+        self.assertEqual(result["phaseJumpDataStep"], "2")
+        self.assertEqual(result["activeStepAfterPhaseClick"], 2)
+        self.assertTrue(any("packages/a/src/main.py" in t and "packages/b/src/main.py" in t and "不可用" in t for t in result["tablesText"]))
 
     def test_tiered_suite_picker_and_cross_harness_leaderboard(self):
         result = self._run_js("""
