@@ -2241,3 +2241,88 @@ fn a_session_left_unbound_by_a_logout_has_no_offer_in_use() {
         no_secret_in(&said(&screen).join("\n"));
     });
 }
+
+#[test]
+fn after_a_logout_leaves_no_route_nothing_acts_on_its_offer_and_a_new_choice_brings_its_own() {
+    locked(|| {
+        let mut boot = Boot::new()
+            .aimed_at_mock()
+            .file("keys/deepseek.json", r#"{"key":"sk-stored-old-6666"}"#);
+        boot.flags.provider = Some("deepseek".into());
+        let mut s = boot.start();
+        let mut screen = Screen::on(&mut s);
+        screen.state.state_root = Some(s.boot.sandbox.state.clone());
+        screen.open_model(&mut s);
+        screen.gateway_answers(&mut s);
+        screen.key(&mut s, crossterm::event::KeyCode::Esc);
+        assert_eq!(
+            screen
+                .state
+                .current_offer
+                .as_ref()
+                .map(|o| o.provider.as_str()),
+            Some("deepseek")
+        );
+
+        let was_using =
+            "This session was using it: no model is set up now (/model, or /login deepseek).";
+        let times =
+            |screen: &Screen, line: &str| said(screen).iter().filter(|t| *t == line).count();
+        screen.submit(&mut s, "/logout deepseek");
+        assert!(screen.state.info.unbound.is_some(), "{:?}", said(&screen));
+        assert_eq!(times(&screen, was_using), 1, "{:?}", said(&screen));
+        assert_eq!(screen.state.current_offer, None);
+        assert_eq!(screen.state.route_provider, None);
+
+        screen.submit(&mut s, "/logout deepseek");
+        assert_eq!(times(&screen, was_using), 1, "{:?}", said(&screen));
+
+        screen.submit(&mut s, "/alias pin work");
+        assert_eq!(
+            said(&screen).last().map(String::as_str),
+            Some(metacodes_tui::commands::alias::NO_OFFER)
+        );
+        let config =
+            std::fs::read_to_string(s.boot.sandbox.state.join("config.json")).unwrap_or_default();
+        assert!(!config.contains("work"), "{config}");
+
+        screen.submit(&mut s, "/providers remove deepseek");
+        let all = said(&screen);
+        assert!(
+            all.last().is_some_and(|t| t.starts_with("Removed ")),
+            "{all:?}"
+        );
+        assert!(
+            !all.iter().any(|t| t.contains("still routed through it")),
+            "{all:?}"
+        );
+
+        write(
+            &s.boot.sandbox.state.join("keys/deepseek.json"),
+            r#"{"key":"sk-stored-new-7777"}"#,
+        );
+        screen.open_model(&mut s);
+        screen.gateway_answers(&mut s);
+        screen.key(&mut s, crossterm::event::KeyCode::Enter);
+        assert_eq!(screen.state.info.unbound, None, "{:?}", said(&screen));
+        let in_use = s.kernel().current_offer().expect("an offer in use");
+        assert_eq!(screen.state.offer_in_use.as_deref(), Some(in_use.as_str()));
+        assert_eq!(
+            screen
+                .state
+                .current_offer
+                .as_ref()
+                .map(|o| o.offer_id.as_str()),
+            Some(in_use.as_str())
+        );
+        assert!(screen.state.route_provider.is_some());
+        screen.submit(&mut s, "/providers");
+        let listed = said(&screen).pop().unwrap_or_default();
+        assert_eq!(
+            listed.lines().filter(|l| l.starts_with("* ")).count(),
+            1,
+            "{listed}"
+        );
+        no_secret_in(&said(&screen).join("\n"));
+    });
+}

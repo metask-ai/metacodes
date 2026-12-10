@@ -604,10 +604,23 @@ impl UiState {
 
     pub fn set_unbound(&mut self, reminder: Option<String>) {
         if reminder.is_some() {
-            self.offer_in_use = None;
+            self.forget_route();
         }
         self.info.unbound = reminder;
         self.info.started_without_metask_sign_in = false;
+    }
+
+    fn forget_route(&mut self) {
+        self.offer_in_use = None;
+        self.current_offer = None;
+        self.effort_levels = None;
+        self.route_provider = None;
+        self.route_endpoint = None;
+        self.credential_label = None;
+        self.metask_sign_in = false;
+        self.failure_route = None;
+        self.info.model.clear();
+        self.info.model_line = startup::NOT_SET_LINE.to_string();
     }
 
     pub fn push_banner(&mut self) {
@@ -2178,10 +2191,11 @@ fn model_selected(
     commit: model_picker::Commit,
     result: Result<String, String>,
 ) -> Vec<Effect> {
+    let mut reload = None;
     match result {
         Ok(route) => {
             state.picker = None;
-            reports::adopt_route(state, &route);
+            reload = Some(reports::adopt_route(state, &route));
             state.offer_in_use = Some(commit.offer_id.clone());
             state.info.model = commit.display_name.clone();
             let level = commit
@@ -2230,7 +2244,7 @@ fn model_selected(
             }
         },
     }
-    vec![Effect::Redraw]
+    reload.into_iter().chain([Effect::Redraw]).collect()
 }
 
 fn selected_agent(state: &UiState) -> Option<&AgentJob> {
