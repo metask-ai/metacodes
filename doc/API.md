@@ -365,7 +365,10 @@ listed them in this run (at the sign-in, or when the picker asks: the first
 one of a run does, and a later one once the answer is a minute old): until
 the gateway answers the picker says `loading models…`, or lists the other
 providers under a line saying Metask is being asked; a gateway that does not
-answer is said with its reason and `Ctrl+R` asks again; the Metask profile's
+answer is said with its reason and `Ctrl+R` asks again, and so is a stored
+sign-in for which AgentCore answers `not_signed_in` (`not signed in`); an
+answer asked for before a Metask sign-out or sign-in is not taken for the
+new sign-in's list; the Metask profile's
 built-in models are listed only when Metask has an API key; `/model use
 <model>` switches without the picker, where `<model>` is a model id, a
 `provider/model` pair, an offer id or a tier name (`low`, `mid`, `high`): the

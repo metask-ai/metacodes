@@ -314,6 +314,7 @@ pub enum Event {
     WakeupStopped(Result<crate::kernel::WakeupStop, String>),
     PermissionRulesUpdated(Result<(), String>),
     Offers(Result<String, String>, crate::kernel::ReadinessCheck),
+    OffersAsked(Result<crate::kernel::OffersAsk, String>),
     OpenRouterStarted(openrouter::Trigger, Result<bool, String>),
     ModelSelected {
         commit: model_picker::Commit,
@@ -412,7 +413,7 @@ pub struct UiState {
     pub providers_refresh: bool,
     pub listing: Option<openrouter::ListNote>,
     pub listing_trigger: Option<openrouter::Trigger>,
-    pub offers_refreshing: bool,
+    pub offers_awaited: gateway_list::Awaited,
     pub offers_wait_shown: bool,
     pub offers_refreshed_at: Option<Instant>,
     pub gateway_list: gateway_list::GatewayList,
@@ -518,7 +519,7 @@ impl UiState {
             providers_refresh: false,
             listing: None,
             listing_trigger: None,
-            offers_refreshing: false,
+            offers_awaited: gateway_list::Awaited::Nothing,
             offers_wait_shown: false,
             offers_refreshed_at: None,
             gateway_list: gateway_list::GatewayList::default(),
@@ -746,9 +747,9 @@ fn waits_for_offers(effect: &Effect) -> bool {
     )
 }
 
-fn changes_metask_sign_in(effect: &Effect) -> bool {
+fn changes_metask_sign_in(ask: &calls::Ask) -> bool {
     use crate::kernel::Slot;
-    let Effect::Kernel(calls::Ask::Slot { slot, request, .. }) = effect else {
+    let calls::Ask::Slot { slot, request, .. } = ask else {
         return false;
     };
     match slot {
@@ -761,15 +762,28 @@ fn changes_metask_sign_in(effect: &Effect) -> bool {
     }
 }
 
+fn metask_sign_in_changed(state: &mut UiState) -> Vec<Effect> {
+    state.gateway_list.sign_in_changed();
+    state.offers_refreshed_at = None;
+    state.offers_wait_shown = false;
+    if !std::mem::take(&mut state.offers_awaited).any() {
+        return Vec::new();
+    }
+    let mut fx = Vec::new();
+    if state.picker.is_some() {
+        fx.push(Effect::LoadOffers);
+    }
+    if state.picker.is_some() || state.providers_refresh {
+        fx.push(Effect::RefreshOffers);
+    }
+    fx
+}
+
 fn settle_offers_first(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
     if fx.iter().any(|e| matches!(e, Effect::RefreshOffers)) {
-        state.offers_refreshing = true;
+        state.offers_awaited.request();
     }
-    if fx.iter().any(changes_metask_sign_in) {
-        state.gateway_list.sign_in_changed();
-        state.offers_refreshed_at = None;
-    }
-    if !state.offers_refreshing || state.offers_wait_shown || !fx.iter().any(waits_for_offers) {
+    if !state.offers_awaited.any() || state.offers_wait_shown || !fx.iter().any(waits_for_offers) {
         return fx;
     }
     state.offers_wait_shown = true;
@@ -850,7 +864,22 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             vec![Effect::Redraw]
         }
-        Event::KernelReply { ask, result } => calls::reply(state, ask, result),
+        Event::KernelReply { ask, result } => {
+            let mut fx = if changes_metask_sign_in(&ask) {
+                metask_sign_in_changed(state)
+            } else {
+                Vec::new()
+            };
+            fx.extend(calls::reply(state, ask, result));
+            fx
+        }
+        Event::OffersAsked(asked) => match asked {
+            Ok(ask) => {
+                state.offers_awaited = gateway_list::Awaited::Answer(ask);
+                Vec::new()
+            }
+            Err(err) => offers_refreshed(state, Err(err)),
+        },
         Event::Tick => {
             state.viewer_debounce.note_idle();
             let mut fx = Vec::new();
@@ -936,7 +965,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             let shown = state
                 .gateway_list
-                .shown(&readiness, state.offers_refreshing);
+                .shown(&readiness, state.offers_awaited.any());
             if let Some(picker) = &mut state.picker {
                 picker.gateway = shown;
                 let offers = match picker.set_readiness(readiness) {
@@ -1172,7 +1201,12 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
         }
         KernelMsg::RunEnded(end) => run_ended(state, end),
         KernelMsg::TeamworkInterviewed(outcome) => teamwork::interviewed(state, outcome),
-        KernelMsg::OffersRefreshed(listed) => offers_refreshed(state, listed),
+        KernelMsg::OffersRefreshed { ask, listed } => {
+            if !state.offers_awaited.take_answer(ask) {
+                return Vec::new();
+            }
+            offers_refreshed(state, listed)
+        }
         KernelMsg::OpenRouterListed(result) => openrouter::listed(state, result),
         KernelMsg::McpWait(on) => {
             let Some(g) = state.generating_mut() else {
@@ -2054,7 +2088,7 @@ pub fn open_picker(state: &mut UiState, filter: &str) -> Vec<Effect> {
 }
 
 fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<Effect> {
-    state.offers_refreshing = false;
+    state.offers_awaited = gateway_list::Awaited::Nothing;
     state.offers_wait_shown = false;
     state.offers_refreshed_at = state.gateway_list.answered(&listed).then_some(state.clock);
     if let Ok(json) = &listed {
