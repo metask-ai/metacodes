@@ -986,16 +986,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             state.transcript.scroll_to_bottom();
             vec![Effect::Redraw]
         }
-        Event::SessionCleared(result) => match result {
-            Ok(()) => Vec::new(),
-            Err(err) => {
-                state
-                    .transcript
-                    .push(CellKind::ResultDanger, &format!("/clear failed: {err}"));
-                state.transcript.scroll_to_bottom();
-                vec![Effect::Redraw]
-            }
-        },
+        Event::SessionCleared(answer) => commands::clear::answered(state, answer),
         Event::AllowRulePersisted(result) => {
             if let Ok(path) = result {
                 state
