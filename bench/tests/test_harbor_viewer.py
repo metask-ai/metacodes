@@ -948,6 +948,80 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(len(only21["suites"]), 2)
         self.assertEqual(only21["groups"][0]["suite"], "terminal-bench-2.1")
 
+    def test_task_traces_semantic_spans_and_behavior(self):
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root, True)
+        claude_job = _job(root, "claude-sem", "m1", planned=1)
+        _trial(claude_job, "fix-api__c1", reward=1.0, steps=[
+            {"step_id": 1, "source": "user", "message": "Fix the /health endpoint"},
+            {"step_id": 2, "source": "agent", "tool_calls": [
+                {"tool_call_id": "t1", "function_name": "TaskCreate", "arguments": {"subject": "Locate server"}},
+            ], "observation": {"results": [{"source_call_id": "t1", "content": "ok"}]}},
+            {"step_id": 3, "source": "agent", "tool_calls": [
+                {"tool_call_id": "t2", "function_name": "Read", "arguments": {"file_path": "/app/src/server.py"}},
+            ], "observation": {"results": [{"source_call_id": "t2", "content": "def health(): ..."}]}},
+            {"step_id": 4, "source": "agent", "tool_calls": [
+                {"tool_call_id": "t3", "function_name": "Edit", "arguments": {"file_path": "/app/src/server.py", "old_string": "500", "new_string": "200"}},
+            ], "observation": {"results": [{"source_call_id": "t3", "content": "updated"}]}},
+            {"step_id": 5, "source": "agent", "tool_calls": [
+                {"tool_call_id": "t4", "function_name": "Bash", "arguments": {"command": "pytest tests/test_server.py -q 2>&1 | tail -n 20"}},
+            ], "observation": {"results": [{"source_call_id": "t4", "content": "3 passed in 0.2s"}]}},
+        ])
+        codex_job = _job(root, "codex-sem", "m1", planned=1)
+        _trial(codex_job, "fix-api__x1", reward=0.0, steps=[
+            {"step_id": 1, "source": "agent", "tool_calls": [
+                {"tool_call_id": "c1", "function_name": "exec_command", "arguments": {"cmd": "cd /app && git -C /app status"}},
+            ], "observation": {"results": [{"source_call_id": "c1", "content": "On branch main"}]}},
+            {"step_id": 2, "source": "agent", "tool_calls": [
+                {"tool_call_id": "c2", "function_name": "exec_command", "arguments": {"cmd": "python3 -c 'assert 2 > 1'"}},
+            ], "observation": {"results": [{"source_call_id": "c2", "content": ""}]}},
+            {"step_id": 3, "source": "agent", "tool_calls": [
+                {"tool_call_id": "c3", "function_name": "exec_command", "arguments": {"cmd": "sed -i 's/old/new/g' /app/src/cfg.py"}},
+            ], "observation": {"results": [{"source_call_id": "c3", "is_error": True, "content": "sed: permission denied\nExit code: 1"}]}},
+            {"step_id": 4, "source": "agent", "tool_calls": [
+                {"tool_call_id": "c4", "function_name": "exec_command", "arguments": {"cmd": "sed -i 's/old/new/g' /app/src/cfg.py"}},
+            ], "observation": {"results": [{"source_call_id": "c4", "content": "ok"}]}},
+            {"step_id": 5, "source": "agent", "tool_calls": [
+                {"tool_call_id": "c5", "function_name": "exec_command", "arguments": {"cmd": "apply_patch <<'PATCH'\n*** Begin Patch\n*** Update File: /app/src/server.py\n@@\n-500\n+200\n*** End Patch\nPATCH"}},
+            ], "observation": {"results": [{"source_call_id": "c5", "content": "patched"}]}},
+            {"step_id": 6, "source": "agent", "tool_calls": [
+                {"tool_call_id": "c6", "function_name": "write_stdin", "arguments": {"chars": ""}},
+            ], "observation": {"results": [{"source_call_id": "c6", "content": ""}]}},
+        ])
+        wb = Workbench(data.Library([root]))
+        self.addCleanup(wb.close)
+        traces = wb.task_traces("fix-api")
+        by_job = {g["jobs"][0]: g["trials"][0] for g in traces["groups"]}
+
+        c_trial = by_job["claude-sem"]
+        self.assertEqual([sp["category"] for sp in c_trial["spans"]], ["user", "plan", "read", "edit", "test"])
+        self.assertEqual(c_trial["spans"][2]["summary"], "读 src/server.py")
+        self.assertEqual(c_trial["spans"][3]["summary"], "改 src/server.py")
+        self.assertEqual(c_trial["spans"][3]["files"], ["src/server.py"])
+        self.assertEqual(c_trial["spans"][4]["summary"], "pytest tests/test_server.py -q")
+        self.assertEqual(c_trial["spans"][4]["files"], [])
+        self.assertEqual(c_trial["behavior"]["edited_files"], ["src/server.py"])
+        self.assertEqual(c_trial["behavior"]["first_edit_step"], 4)
+        self.assertEqual(c_trial["behavior"]["first_test_step"], 5)
+
+        x_trial = by_job["codex-sem"]
+        self.assertEqual([sp["category"] for sp in x_trial["spans"]], ["read", "test", "edit", "edit", "edit", "exec"])
+        self.assertEqual(x_trial["spans"][0]["summary"], "git -C /app status")
+        self.assertEqual(x_trial["spans"][1]["files"], [])
+        self.assertEqual(x_trial["spans"][2]["summary"], "改 src/cfg.py")
+        self.assertEqual(x_trial["spans"][2]["files"], ["src/cfg.py"])
+        self.assertEqual(x_trial["spans"][2]["errors"], 1)
+        self.assertEqual(x_trial["spans"][2]["error_kind"], "command_exit")
+        self.assertTrue(x_trial["spans"][2]["recovered"])
+        self.assertEqual(x_trial["spans"][3]["redundant"], 1)
+        self.assertEqual(x_trial["spans"][4]["summary"], "补丁 src/server.py")
+        self.assertEqual(x_trial["spans"][4]["files"], ["src/server.py"])
+        self.assertEqual(x_trial["spans"][5]["summary"], "等待终端输出")
+        self.assertEqual(x_trial["behavior"]["edited_files"], ["src/cfg.py", "src/server.py"])
+        self.assertEqual(x_trial["behavior"]["error_steps"], 1)
+        self.assertEqual(x_trial["behavior"]["redundant_calls"], 1)
+        self.assertEqual(x_trial["behavior"]["first_error_step"], 3)
+
     def test_escapes_and_unknown_paths_are_404(self):
         for path in ("/api/job?name=..", "/api/trial?job=pilot&trial=..%2F..%2Fetc",
                      "/api/trial?job=..&trial=pilot", "/api/task-traces?task=..",
@@ -2152,6 +2226,143 @@ ctx.api = async () => {
         self.assertEqual(result["scrollAfterRedraw"], 800)
         self.assertEqual(result["fallbackLanes"], 1)
         self.assertEqual(result["replyLabels"], ["#1 回复"])
+
+    def test_trace_compare_semantic_analysis_filters_and_phases(self):
+        result = self._run_js("""
+(async () => {
+  Object.defineProperty(FakeNode.prototype, 'dataset', {
+    get() {
+      const out = {};
+      for (const [k, v] of Object.entries(this.attrs || {})) {
+        if (k.startsWith('data-')) {
+          const camel = k.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+          out[camel] = v;
+        }
+      }
+      return out;
+    },
+  });
+  const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+  FakeNode.prototype.querySelectorAll = function(sel) {
+    const all = walk(this);
+    if (sel === 'details[data-key]') return all.filter((n) => n.tagName === 'details' && 'data-key' in (n.attrs || {}));
+    if (sel === '[data-scroll-key]') return all.filter((n) => 'data-scroll-key' in (n.attrs || {}));
+    if (sel === '[data-focus-key]') return all.filter((n) => 'data-focus-key' in (n.attrs || {}));
+    if (sel === '.tc-steps[data-col-key]') return all.filter((n) => (n.className || '').split(' ').includes('tc-steps') && 'data-col-key' in (n.attrs || {}));
+    if (sel === '.tc-step[data-step-id]') return all.filter((n) => (n.className || '').split(' ').includes('tc-step') && 'data-step-id' in (n.attrs || {}));
+    if (sel === '.tc-mini-pill[data-step-id]') return all.filter((n) => (n.className || '').split(' ').includes('tc-mini-pill') && 'data-step-id' in (n.attrs || {}));
+    if (sel === '.tc-span[data-step-id]') return all.filter((n) => (n.className || '').split(' ').includes('tc-span') && 'data-step-id' in (n.attrs || {}));
+    if (sel === '.tc-phase[data-step-ids]') return all.filter((n) => (n.className || '').split(' ').includes('tc-phase') && 'data-step-ids' in (n.attrs || {}));
+    return [];
+  };
+
+  ctx.location.hash = '#/trace/task/fix-api';
+  ctx.api = async (url) => {
+    if (url.startsWith('/api/task-traces')) {
+      return {
+        task: 'fix-api',
+        tasks: ['fix-api'],
+        suites: [{ id: 'tb', name: 'TB' }],
+        groups: [
+          {
+            id: 'claude::m1::tb', label: 'claude-code', version_label: '2.1', model: 'm1', suite: 'tb', suite_name: 'TB',
+            jobs: ['j-claude'], passed: 1, valid: 1, total: 1,
+            trials: [{
+              job: 'j-claude', trial: 'fix-api__c1', attempt_number: 1, first_attempt: true, status: 'pass',
+              turns: 4, tool_calls: 4, total_tokens: 4000, cost_usd: 0.02, elapsed_s: 20, step_count: 4,
+              symptoms: [],
+              spans: [
+                { id: 1, source: 'agent', kind: 'tool', label: 'Read', category: 'read', summary: '读 src/server.py', target: '/app/src/server.py', files: [], read_files: ['src/server.py'], tools: ['Read'], tool_count: 1, errors: 0, redundant: 0, elapsed_ms: 40 },
+                { id: 2, source: 'agent', kind: 'tool', label: 'Grep', category: 'read', summary: '搜 health', target: 'health', files: [], read_files: [], tools: ['Grep'], tool_count: 1, errors: 0, redundant: 0, elapsed_ms: 30 },
+                { id: 3, source: 'agent', kind: 'tool', label: 'Edit', category: 'edit', summary: '改 src/server.py', target: '/app/src/server.py', files: ['src/server.py'], read_files: [], tools: ['Edit'], tool_count: 1, errors: 0, redundant: 0, elapsed_ms: 60 },
+                { id: 4, source: 'agent', kind: 'tool', label: 'Bash', category: 'test', summary: 'pytest -q', target: 'pytest -q', files: [], read_files: [], tools: ['Bash'], tool_count: 1, errors: 0, redundant: 0, elapsed_ms: 500 },
+              ],
+              behavior: { counts: { read: 2, edit: 1, test: 1, exec: 0, plan: 0, think: 0, user: 0 }, error_steps: 0, error_calls: 0, redundant_calls: 0, edited_files: ['src/server.py'], first_edit_step: 3, first_test_step: 4, first_error_step: null },
+            }],
+          },
+          {
+            id: 'codex::m1::tb', label: 'codex', version_label: '0.175', model: 'm1', suite: 'tb', suite_name: 'TB',
+            jobs: ['j-codex'], passed: 0, valid: 1, total: 1,
+            trials: [{
+              job: 'j-codex', trial: 'fix-api__x1', attempt_number: 1, first_attempt: true, status: 'fail',
+              turns: 3, tool_calls: 3, total_tokens: 6000, cost_usd: 0.03, elapsed_s: 35, step_count: 3,
+              symptoms: ['tool_loop'],
+              spans: [
+                { id: 1, source: 'agent', kind: 'tool', label: 'exec_command', category: 'read', summary: 'git status', target: 'git status', files: [], read_files: [], tools: ['exec_command'], tool_count: 1, errors: 0, redundant: 0, elapsed_ms: 50 },
+                { id: 2, source: 'agent', kind: 'error', label: 'exec_command', category: 'edit', summary: '补丁 src/server.py', target: 'apply_patch', files: ['src/server.py'], read_files: [], tools: ['exec_command'], tool_count: 1, errors: 1, error_kind: 'command_exit', redundant: 0, elapsed_ms: 80 },
+                { id: 3, source: 'agent', kind: 'tool', label: 'exec_command', category: 'edit', summary: '改 src/cfg.py', target: 'sed -i', files: ['src/cfg.py'], read_files: [], tools: ['exec_command'], tool_count: 1, errors: 0, redundant: 1, elapsed_ms: 70 },
+              ],
+              behavior: { counts: { read: 1, edit: 2, test: 0, exec: 0, plan: 0, think: 0, user: 0 }, error_steps: 1, error_calls: 1, redundant_calls: 1, edited_files: ['src/server.py', 'src/cfg.py'], first_edit_step: 2, first_test_step: null, first_error_step: 2 },
+            }],
+          },
+        ],
+      };
+    }
+    if (url.startsWith('/api/trial')) {
+      const isClaude = url.includes('j-claude');
+      return {
+        row: { task: 'fix-api', trial: isClaude ? 'fix-api__c1' : 'fix-api__x1', status: isClaude ? 'pass' : 'fail', turns: 3, tool_calls: 3, total_tokens: 4000, cost_usd: 0.02, elapsed_s: 20, phases: { agent: 15 } },
+        steps: [
+          { id: 1, source: 'agent', message: '', tool_calls: [{ id: 'c1', name: isClaude ? 'Read' : 'exec_command', arguments: '{}' }], observations: [{ call: 'c1', content: 'ok', is_error: false }] },
+          { id: 2, source: 'agent', message: '', tool_calls: [{ id: 'c2', name: isClaude ? 'Grep' : 'exec_command', arguments: '{}', is_error: !isClaude, error_kind: isClaude ? null : 'command_exit' }], observations: [{ call: 'c2', content: isClaude ? 'ok' : 'failed', is_error: !isClaude }] },
+        ],
+        tools: isClaude ? [['Read', 1], ['Edit', 1], ['Bash', 1]] : [['exec_command', 3]],
+        tests: { tests: [{ name: 'test_health', status: isClaude ? 'passed' : 'failed' }] },
+        requests: [], tool_timing: [], time_split: {},
+      };
+    }
+    throw new Error('unexpected url: ' + url);
+  };
+
+  const root = await vm.runInContext('renderTraceCompare(route())', ctx);
+  await new Promise((r) => setTimeout(r, 15));
+
+  const spanSummaries = walk(root).filter((n) => (n.className || '').split(' ').includes('tc-sp-sub')).map((n) => n.textContent);
+  const insightText = walk(root).filter((n) => (n.className || '').split(' ').includes('tc-insights')).map((n) => n.textContent).join(' ');
+  const dnaTexts = walk(root).filter((n) => (n.className || '').split(' ').includes('tc-lane-dna')).map((n) => n.textContent);
+
+  const editFilterBtn = walk(root).find((n) => n.tagName === 'button' && (n.className || '').includes('cat-edit'));
+  editFilterBtn.dispatch('click');
+  const matchedAfterEditFilter = walk(root).filter((n) => (n.className || '').split(' ').includes('tc-span') && (n.className || '').split(' ').includes('match')).length;
+  const dimmedAfterEditFilter = walk(root).filter((n) => (n.className || '').split(' ').includes('tc-span') && (n.className || '').split(' ').includes('dim')).length;
+  const matchCountText = walk(root).find((n) => (n.className || '').includes('tc-match-count'))?.textContent;
+
+  const clearBtn = walk(root).find((n) => n.tagName === 'button' && n.textContent === '清空筛选');
+  clearBtn.dispatch('click');
+  const fileChip = walk(root).find((n) => (n.className || '').includes('tc-file-chip') && n.textContent.includes('src/server.py'));
+  fileChip.dispatch('click');
+  const serverFileMatches = walk(root).filter((n) => (n.className || '').split(' ').includes('tc-span') && (n.className || '').split(' ').includes('match')).length;
+
+  const phaseBtn = walk(root).find((n) => n.tagName === 'button' && n.textContent === '按阶段全景');
+  phaseBtn.dispatch('click');
+  const phaseBlocks = walk(root).filter((n) => (n.className || '').split(' ').includes('tc-phase')).map((n) => n.textContent);
+
+  const testsTabBtn = walk(root).find((n) => n.tagName === 'button' && n.textContent === '单测 & 工具分布');
+  testsTabBtn.dispatch('click');
+  const testsPanelHeads = walk(root).filter((n) => n.tagName === 'h2').map((n) => n.textContent);
+
+  console.log(JSON.stringify({
+    spanSummaries, insightText, dnaTexts, matchedAfterEditFilter, dimmedAfterEditFilter, matchCountText, serverFileMatches, phaseBlocks, testsPanelHeads,
+  }));
+})();
+""")
+        self.assertIn("读 src/server.py", result["spanSummaries"])
+        self.assertIn("补丁 src/server.py", result["spanSummaries"])
+        self.assertIn("pytest -q", result["spanSummaries"])
+        self.assertIn("通过(1)", result["insightText"])
+        self.assertIn("失败(1)", result["insightText"])
+        self.assertIn("1 条失败轨迹未跑测试", result["insightText"])
+        self.assertTrue(any("读2" in d and "改1" in d and "测1" in d for d in result["dnaTexts"]))
+        self.assertTrue(any("错1" in d and "重1" in d for d in result["dnaTexts"]))
+        self.assertEqual(result["matchedAfterEditFilter"], 3)
+        self.assertEqual(result["dimmedAfterEditFilter"], 4)
+        self.assertEqual(result["matchCountText"], "命中 3/7")
+        self.assertEqual(result["serverFileMatches"], 3)
+        self.assertEqual(len(result["phaseBlocks"]), 5)
+        self.assertTrue(any("读×2" in p for p in result["phaseBlocks"]))
+        self.assertTrue(any("改×2" in p and "1错" in p for p in result["phaseBlocks"]))
+        self.assertTrue(any("跨 Harness 行为结构对比" in h for h in result["testsPanelHeads"]))
+        self.assertTrue(any("涉及文件改动对照" in h for h in result["testsPanelHeads"]))
 
     def test_tiered_suite_picker_and_cross_harness_leaderboard(self):
         result = self._run_js("""

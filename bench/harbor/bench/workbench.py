@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from bench.harbor import suites
 from bench.harbor.command import HARNESSES, harness_view
 from bench.harbor.suites import artificial_analysis, leaderboards
-from bench.harbor.bench import builds, data, datasets, executors, monitor, prices, primary_scores, results
+from bench.harbor.bench import builds, data, datasets, executors, monitor, prices, primary_scores, results, trace_analysis
 from bench.harbor.bench.harness_versions import HarnessVersions
 from bench.harbor.bench.profiles import (
     ITEM_DONE,
@@ -331,42 +331,7 @@ def _attach_profile(entry, by_id, by_job):
 
 
 def _lane_spans(detail: Dict[str, Any]) -> List[Dict[str, Any]]:
-    spans = []
-    for step in detail.get("steps") or []:
-        if not isinstance(step, dict):
-            continue
-        tool_calls = [c for c in (step.get("tool_calls") or []) if isinstance(c, dict)]
-        observations = [o for o in (step.get("observations") or []) if isinstance(o, dict)]
-        tool_names = [str(c.get("name") or "?") for c in tool_calls]
-        errors = sum(1 for o in observations if o.get("is_error"))
-        timed = [c["elapsed_ms"] for c in tool_calls if isinstance(c.get("elapsed_ms"), (int, float))]
-        elapsed_ms = sum(timed) if timed else None
-        source = step.get("source")
-        if errors:
-            kind = "error"
-        elif tool_names:
-            kind = "tool"
-        elif source == "user":
-            kind = "user"
-        else:
-            kind = "think"
-        if tool_names:
-            label = tool_names[0] if len(tool_names) == 1 else f"{tool_names[0]} ×{len(tool_names)}"
-        elif source == "user":
-            label = "任务"
-        else:
-            label = "思考" if step.get("reasoning") else "回复"
-        spans.append({
-            "id": step.get("id"),
-            "source": source,
-            "kind": kind,
-            "label": label,
-            "tools": tool_names,
-            "tool_count": len(tool_calls),
-            "errors": errors,
-            "elapsed_ms": elapsed_ms,
-        })
-    return spans
+    return trace_analysis.lane_spans(detail)
 
 
 def _latest_ranked_per_profile(jobs):
@@ -1418,6 +1383,7 @@ class Workbench:
             if job_name not in group["jobs"]:
                 group["jobs"].append(job_name)
             for _, row, detail in items:
+                spans = _lane_spans(detail)
                 group["trials"].append({
                     "job": job_name,
                     "trial": row["trial"],
@@ -1432,6 +1398,12 @@ class Workbench:
                     "tests": row.get("tests"),
                     "stop_reason": row.get("stop_reason"),
                     "empty_final": row.get("empty_final"),
+                    "symptoms": list(row.get("symptoms") or []),
+                    "verifier_errors": list(row.get("verifier_errors") or []),
+                    "redundant_tool_calls": row.get("redundant_tool_calls"),
+                    "tool_exec_errors": row.get("tool_exec_errors"),
+                    "tool_usage_errors": row.get("tool_usage_errors"),
+                    "tool_command_exit_errors": row.get("tool_command_exit_errors"),
                     "turns": row.get("turns"),
                     "tool_calls": row.get("tool_calls"),
                     "total_tokens": row.get("total_tokens"),
@@ -1447,7 +1419,8 @@ class Workbench:
                     "phases": row.get("phases"),
                     "lifecycle": row.get("lifecycle"),
                     "step_count": len(detail.get("steps") or []),
-                    "spans": _lane_spans(detail),
+                    "spans": spans,
+                    "behavior": trace_analysis.trace_behavior(spans),
                 })
 
         for job_name, run in receipts.items():
