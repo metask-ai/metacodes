@@ -170,6 +170,10 @@ pub fn run(
         std.debug.print("error: {s}\n", .{msg});
         return 1;
     }
+    if (app.transcript_meta_error) |err| {
+        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), @errorName(err) });
+        return 1;
+    }
     const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
     if (trimmed.len == 0 and images == null) {
         std.debug.print("error: empty prompt\n", .{});
@@ -705,6 +709,10 @@ pub fn resumeSuspended(
     }
     if (app.transcript_format_unsupported) |msg| {
         std.debug.print("error: {s}\n", .{msg});
+        return 1;
+    }
+    if (app.transcript_meta_error) |err| {
+        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), @errorName(err) });
         return 1;
     }
     const previous_no_interactive = enterNonInteractivePermissionBoundary(&app.permission_ctx);

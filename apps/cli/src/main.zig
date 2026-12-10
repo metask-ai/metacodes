@@ -320,6 +320,17 @@ const Terminal = struct {
                 std.process.exit(1);
             }
         }
+        if (app.transcript_meta_error) |err| {
+            const drop_startup = config.serve_port != null and config.serve_sessions != null and config.serve_sessions.? == 0;
+            if (!drop_startup) {
+                std.debug.print("error: cannot open session {s}: {s}\n", .{
+                    app.session_id.asSlice(),
+                    repl.resumeLoadFailure(err),
+                });
+                app.deinit();
+                std.process.exit(1);
+            }
+        }
         // U10-D:`serve [port]` daemon 模式 → 经 registry/host/app_driver 跑 session,SIGINT 优雅关停。
         // --sessions N(N ≥ 0)或 --uds → serveMulti(sessions under /s/<id>/*, created and
         // destroyed over HTTP, U10-C/#254)。
@@ -397,6 +408,15 @@ const Terminal = struct {
             std.debug.print("error: cannot open session {s}: {s}\n", .{
                 app.session_id.asSlice(),
                 msg,
+            });
+            app.deinit();
+            std.process.exit(1);
+        }
+        if (app.transcript_meta_error) |err| {
+            repl.stopSplash(self.splash);
+            std.debug.print("error: cannot open session {s}: {s}\n", .{
+                app.session_id.asSlice(),
+                repl.resumeLoadFailure(err),
             });
             app.deinit();
             std.process.exit(1);

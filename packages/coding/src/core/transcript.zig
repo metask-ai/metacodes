@@ -554,9 +554,12 @@ pub const Writer = struct {
 
     fn writeMeta(self: *Writer, conversation: *const Conversation) !void {
         const existing_meta = readMetaBytes(self.dir, self.allocator) catch |err| switch (err) {
-            error.OpenFailed => null,
+            error.NotFound => null,
             error.OutOfMemory => return error.OutOfMemory,
-            else => null,
+            error.MetaTooLarge => return error.MetaTooLarge,
+            error.OpenFailed => return error.OpenFailed,
+            error.ReadFailed => return error.ReadFailed,
+            else => return error.ReadFailed,
         };
         defer if (existing_meta) |bytes| self.allocator.free(bytes);
         if (existing_meta) |bytes| try checkWritableMetaBytes(bytes, self.allocator);
@@ -761,8 +764,14 @@ pub fn loadTranscriptForResume(conversation: *Conversation, session_dir: []const
 }
 
 fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator, persist_repairs: bool) !void {
+    var meta_unreadable = false;
     const format_info = readFormatInfo(session_dir, allocator) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.MetaTooLarge, error.OpenFailed, error.ReadFailed => blk: {
+            if (persist_repairs) return err;
+            meta_unreadable = true;
+            break :blk FormatInfo{};
+        },
         else => FormatInfo{},
     };
     defer format_info.deinit(allocator);
@@ -770,7 +779,7 @@ fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allo
 
     var lock: ?file_lock.Lock = null;
     defer if (lock) |*held| held.release();
-    if (persist_repairs or !format_info.isFutureFormat()) {
+    if (persist_repairs or (!format_info.isFutureFormat() and !meta_unreadable)) {
         var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const lock_path = try std.fmt.bufPrint(&pbuf, "{s}/transcript.jsonl", .{session_dir});
         lock = file_lock.acquire(lock_path, .{}) catch |err| switch (err) {
@@ -828,24 +837,24 @@ fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allo
 
         var repaired_line: ?[]u8 = null;
         defer if (repaired_line) |bytes| allocator.free(bytes);
-        const parsed: ?msg_mod.Message = parseMessageLine(line, allocator) catch |raw_err| blk: {
+        const parsed: msg_mod.Message = parseMessageLine(line, allocator) catch |raw_err| blk: {
             if (raw_err == error.OutOfMemory or raw_err == error.WithdrawnDocumentBlock) return raw_err;
             if (!persist_repairs and format_info.isFutureFormat() and raw_err == error.InvalidTranscript and isValidJsonObject(line, allocator)) {
-                break :blk null;
+                break :blk try makeUnknownFutureRecordMessage(line, allocator);
             }
             const candidate = try utf8.repairInvalidUtf8(allocator, line);
             repaired_line = candidate;
             break :blk parseMessageLine(candidate, allocator) catch |err| {
                 if (err == error.OutOfMemory or err == error.WithdrawnDocumentBlock) return err;
                 if (!persist_repairs and format_info.isFutureFormat() and err == error.InvalidTranscript and isValidJsonObject(candidate, allocator)) {
-                    break :blk null;
+                    break :blk try makeUnknownFutureRecordMessage(candidate, allocator);
                 }
                 log.warn("transcript", "invalid JSONL record line {d} at byte {d}: {s}", .{ line_number, record_start, @errorName(raw_err) });
                 return raw_err;
             };
         };
-        if (parsed) |msg_val| {
-            errdefer msg_val.deinit(allocator);
+        {
+            errdefer parsed.deinit(allocator);
             if (persist_repairs) {
                 if (repaired_line) |bytes| {
                     try repaired_file.appendSlice(allocator, parse_bytes[copied_until..record_start]);
@@ -853,7 +862,7 @@ fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allo
                     copied_until = nl;
                 }
             }
-            try staged.append(allocator, msg_val);
+            try staged.append(allocator, parsed);
         }
     }
 
@@ -871,9 +880,22 @@ fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allo
     };
 }
 
+fn makeUnknownFutureRecordMessage(raw_json: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}!msg_mod.Message {
+    const trimmed = std.mem.trim(u8, raw_json, " \t\r\n");
+    const wrapped = try std.fmt.allocPrint(allocator, "{{\"type\":\"unknown_record\",\"record\":{s}}}", .{trimmed});
+    errdefer allocator.free(wrapped);
+    const blocks = try allocator.alloc(msg_mod.Block, 1);
+    blocks[0] = .{ .unknown = wrapped };
+    return .{
+        .role = .assistant,
+        .origin = .host,
+        .blocks = blocks,
+    };
+}
+
 fn loadCompactStateFromMeta(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator, persist_repairs: bool) !void {
     var parsed = readMetaJson(session_dir, allocator, persist_repairs) catch |err| switch (err) {
-        error.OpenFailed => return,
+        error.NotFound, error.OpenFailed => return,
         else => return err,
     };
     defer parsed.deinit();
@@ -1420,7 +1442,7 @@ fn readMetaBytes(session_dir: []const u8, allocator: std.mem.Allocator) ![]u8 {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/meta.json\x00", .{session_dir});
     const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return error.OpenFailed;
+    if (fd < 0) return if (isNotFoundErrno()) error.NotFound else error.OpenFailed;
     defer _ = pfs.close(fd);
 
     var all = std.ArrayList(u8).empty;
@@ -1458,7 +1480,7 @@ pub fn parseFormatInfoFromBytes(bytes: []const u8, allocator: std.mem.Allocator)
 
 pub fn readFormatInfo(session_dir: []const u8, allocator: std.mem.Allocator) !FormatInfo {
     const bytes = readMetaBytes(session_dir, allocator) catch |err| switch (err) {
-        error.OpenFailed => return FormatInfo{},
+        error.NotFound => return FormatInfo{},
         else => return err,
     };
     defer allocator.free(bytes);
@@ -1474,10 +1496,14 @@ pub fn checkWritableMetaBytes(bytes: []const u8, allocator: std.mem.Allocator) e
     if (info.isFutureFormat()) return error.UnsupportedTranscriptFormat;
 }
 
-pub fn checkWritableFormat(session_dir: []const u8, allocator: std.mem.Allocator) error{ UnsupportedTranscriptFormat, OutOfMemory }!void {
+pub fn checkWritableFormat(session_dir: []const u8, allocator: std.mem.Allocator) error{ UnsupportedTranscriptFormat, MetaTooLarge, OpenFailed, ReadFailed, OutOfMemory }!void {
     const bytes = readMetaBytes(session_dir, allocator) catch |err| switch (err) {
+        error.NotFound => return,
         error.OutOfMemory => return error.OutOfMemory,
-        else => return,
+        error.MetaTooLarge => return error.MetaTooLarge,
+        error.OpenFailed => return error.OpenFailed,
+        error.ReadFailed => return error.ReadFailed,
+        else => return error.ReadFailed,
     };
     defer allocator.free(bytes);
     try checkWritableMetaBytes(bytes, allocator);
@@ -1572,7 +1598,7 @@ fn readMetaJson(session_dir: []const u8, allocator: std.mem.Allocator, persist_r
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/meta.json\x00", .{session_dir});
     const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return error.OpenFailed;
+    if (fd < 0) return if (isNotFoundErrno()) error.NotFound else error.OpenFailed;
     var source_open = true;
     defer {
         if (source_open) _ = pfs.close(fd);
@@ -1595,7 +1621,7 @@ fn readMetaJson(session_dir: []const u8, allocator: std.mem.Allocator, persist_r
     errdefer parsed.deinit();
     if (parsed.value != .object) return error.InvalidMeta;
     if (persist_repairs) {
-        const fmt_ver = parseFormatVersionValue(parsed.value.object.get("format_version")) catch FORMAT_VERSION;
+        const fmt_ver = parseFormatVersionValue(parsed.value.object.get("format_version")) catch return error.InvalidMeta;
         if (fmt_ver <= FORMAT_VERSION) {
             if (repaired) |bytes| {
                 _ = pfs.close(fd);

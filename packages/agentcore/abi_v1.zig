@@ -7384,6 +7384,7 @@ const AbsentTranscript = struct {
 
     fn read(ctx: *anyopaque, _: *core.conversation.Conversation) core.agent_session.RestoredSessionState.ReadError!void {
         const self: *const AbsentTranscript = @ptrCast(@alignCast(ctx));
+        try core.transcript.checkWritableFormat(self.dir, allocator);
         var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const lock_path = std.fmt.bufPrintZ(&lock_buf, "{s}/{s}", .{ self.dir, core.session_lock.FILE_NAME }) catch return error.PathTooLong;
         if (pfs.exists(lock_path.ptr)) {

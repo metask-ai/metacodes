@@ -171,7 +171,7 @@ pub fn readMessages(request_json: []const u8, failure: *Failure) Error![]u8 {
 
     var out = Writer.init();
     defer out.deinit();
-    writePage(&out, &conversation, request) catch return auth.outOfMemory(failure);
+    writePage(&out, arena, &conversation, request) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
 }
 
@@ -351,7 +351,7 @@ fn writeEntry(out: *Writer, entry: transcript.SessionListEntry) !void {
     try out.raw("}");
 }
 
-fn writePage(out: *Writer, conversation: *const Conversation, request: ReadRequest) !void {
+fn writePage(out: *Writer, arena: std.mem.Allocator, conversation: *const Conversation, request: ReadRequest) !void {
     const messages = conversation.messages.items;
     const start = @min(request.offset, messages.len);
     const end = @min(start + request.limit, messages.len);
@@ -370,12 +370,12 @@ fn writePage(out: *Writer, conversation: *const Conversation, request: ReadReque
     try out.raw(",\"messages\":[");
     for (messages[start..end], start..) |m, index| {
         if (index > start) try out.raw(",");
-        try writeMessage(out, m, index);
+        try writeMessage(out, arena, m, index);
     }
     try out.raw("]}");
 }
 
-fn writeMessage(out: *Writer, m: message.Message, index: usize) !void {
+fn writeMessage(out: *Writer, arena: std.mem.Allocator, m: message.Message, index: usize) !void {
     try out.raw("{\"index\":");
     try out.number(index);
     try out.raw(",\"role\":");
@@ -385,12 +385,14 @@ fn writeMessage(out: *Writer, m: message.Message, index: usize) !void {
     try out.raw(",\"blocks\":[");
     for (m.blocks, 0..) |block, block_index| {
         if (block_index > 0) try out.raw(",");
-        try writeBlock(out, m, block);
+        try writeBlock(out, arena, m, block, block_index);
     }
-    try out.raw("]}");
+    try out.raw("]");
+    try writeExtraMembers(out, arena, m.extra_json, &.{ "index", "role", "origin", "blocks" });
+    try out.raw("}");
 }
 
-fn writeBlock(out: *Writer, m: message.Message, block: message.Block) !void {
+fn writeBlock(out: *Writer, arena: std.mem.Allocator, m: message.Message, block: message.Block, block_index: usize) !void {
     switch (block) {
         .text => |text| {
             try out.raw("{\"type\":\"text\",\"text\":");
@@ -433,5 +435,54 @@ fn writeBlock(out: *Writer, m: message.Message, block: message.Block) !void {
             return;
         },
     }
+    const skip_keys: []const []const u8 = switch (block) {
+        .text => &.{ "type", "text", "host_injected" },
+        .tool_use => &.{ "type", "id", "name", "input" },
+        .tool_result => &.{ "type", "tool_use_id", "content", "is_error" },
+        .thinking => &.{ "type", "thinking" },
+        .image => &.{ "type", "media_type", "data" },
+        .reasoning_item => &.{ "type", "model" },
+        .unknown => &.{},
+    };
+    try writeExtraMembers(out, arena, m.blockExtraJson(block_index), skip_keys);
     try out.raw("}");
+}
+
+fn writeExtraMembers(out: *Writer, arena: std.mem.Allocator, raw_members: []const u8, skip_keys: []const []const u8) !void {
+    const trimmed = std.mem.trim(u8, raw_members, " \t\r\n");
+    if (trimmed.len == 0) return;
+    const wrapped = try std.fmt.allocPrint(arena, "{{{s}}}", .{trimmed});
+    var scanner = std.json.Scanner.initCompleteInput(arena, wrapped);
+    defer scanner.deinit();
+    if ((scanner.next() catch return) != .object_begin) return;
+    while (true) {
+        const next_type = scanner.peekNextTokenType() catch return;
+        if (next_type == .object_end) break;
+        if (next_type != .string) return;
+        const key_start = scanner.cursor;
+        const key_tok = scanner.nextAlloc(arena, .alloc_if_needed) catch return;
+        const key_end = scanner.cursor;
+        const key_raw = std.mem.trim(u8, wrapped[key_start..key_end], " \t\r\n");
+        const key_str: []const u8 = switch (key_tok) {
+            .string => |s| s,
+            .allocated_string => |s| s,
+            else => return,
+        };
+        var val_start = scanner.cursor;
+        while (val_start < wrapped.len and (wrapped[val_start] == ' ' or wrapped[val_start] == '\t' or wrapped[val_start] == '\r' or wrapped[val_start] == '\n' or wrapped[val_start] == ':')) : (val_start += 1) {}
+        scanner.skipValue() catch return;
+        const val_raw = std.mem.trim(u8, wrapped[val_start..scanner.cursor], " \t\r\n");
+        var skip = false;
+        for (skip_keys) |k| {
+            if (std.mem.eql(u8, key_str, k)) {
+                skip = true;
+                break;
+            }
+        }
+        if (skip) continue;
+        try out.raw(",");
+        try out.raw(key_raw);
+        try out.raw(":");
+        try out.raw(val_raw);
+    }
 }

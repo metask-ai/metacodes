@@ -74,15 +74,20 @@ pub const CollectError = error{ LockBusy, ReadFailed, FileTooLarge, OutOfMemory 
 const RawFiles = [session_files.len]?[]u8;
 
 fn readSessionFiles(gpa: std.mem.Allocator, session_dir: []const u8, raw: *RawFiles) CollectError!void {
+    var meta_unreadable = false;
     const format_info = transcript.readFormatInfo(session_dir, gpa) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.MetaTooLarge, error.OpenFailed, error.ReadFailed => blk: {
+            meta_unreadable = true;
+            break :blk transcript.FormatInfo{};
+        },
         else => transcript.FormatInfo{},
     };
     defer format_info.deinit(gpa);
 
     var lock: ?file_lock.Lock = null;
     defer if (lock) |*held| held.release();
-    if (!format_info.isFutureFormat()) {
+    if (!format_info.isFutureFormat() and !meta_unreadable) {
         var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const lock_path = std.fmt.bufPrint(&lock_buf, "{s}/{s}", .{ session_dir, transcript_name }) catch return error.ReadFailed;
         lock = file_lock.acquire(lock_path, .{}) catch |err| switch (err) {

@@ -1309,6 +1309,7 @@ pub const RestoredSessionState = struct {
         InvalidTranscript,
         WithdrawnDocumentBlock,
         UnsupportedTranscriptFormat,
+        MetaTooLarge,
         SyncFailed,
         RenameFailed,
         OverlappingItems,
