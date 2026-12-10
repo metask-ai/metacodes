@@ -47,7 +47,12 @@ and installs it beside the released one: the main checkout as `metacodes-dev`
 (`~/.local/opt/metacodes-dev`), a linked worktree as
 `metacodes-dev-<worktree directory>`, each with a state root of its own. An
 install is a copy, so rebuilding or removing the checkout leaves it running;
-`--dev --uninstall` removes it again. The build prints one line a step and
+`--dev --uninstall` removes it again. With `cargo` on `PATH` the build
+includes the Rust terminal interface (`bin/metacodes-tui`), which the
+install then starts by default as a release does. Without `cargo`, or when
+the Rust build fails, the script says so in one line, installs the rest and
+exits 0, and the install uses the built-in interface until a rerun whose
+Rust build works. The build prints one line a step and
 writes its output to `zig-out/dev-unit.log` in the checkout; a failed step
 prints the last 40 lines of that log, and `--verbose` shows the whole build.
 
@@ -448,7 +453,9 @@ the kernel scripts run under Git for Windows' bash, never WSL's. A release
 unit from source is `zig build kernels:stage --prefix <u>` followed by
 `zig build release:verify -Drelease-layout=true --prefix <u> $(python3
 scripts/kernel_pins.py <u>)`; `<u>/bin/metacodes install --prefix <dir>` then
-installs it. `scripts/install.sh --dev` does all three, plus the AgentCore SDK.
+installs it. `scripts/install.sh --dev` does all three, plus the AgentCore SDK
+and, with `cargo` on `PATH` and a Rust build that works, the Rust terminal
+interface (`-Dtui-bin` and `-Dtui-notices` on `release:verify`).
 
 The AgentCore bundle and its native consumption gates (`agentcore:test`,
 `agentcore:bundle`, `agentcore:gate`) are documented once, in

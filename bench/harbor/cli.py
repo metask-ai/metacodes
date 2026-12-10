@@ -546,7 +546,7 @@ def main(argv=None):
     parser.add_argument("--executor", help="执行机器名称（workbench.json 的 executors）")
     parser.add_argument("--run", metavar="NAME", help="sync：把这次 SSH 执行机器运行的结果同步回本机")
     parser.add_argument("--dry-run", action="store_true", help="setup：只检查并列出将执行的命令；pull：只检查哪些镜像还没拉取或构建")
-    parser.add_argument("--bundle-version", help="setup：下载这个发行版本的 Linux 包（X.Y.Z）")
+    parser.add_argument("--bundle-version", help="setup：下载这个发行版本的 Linux 包（agentcore-vX.Y.Z 或 X.Y.Z）")
     parser.add_argument("--ref", help="build：在执行机器（--executor，默认是默认执行机器）的 Docker 中编译这个 git 版本"
                                       "（提交、分支或 tag）的 Linux 包，供批次选择")
     parser.add_argument("--source", type=Path, help="setup：开发版从这个源码目录交叉编译 Linux 包")

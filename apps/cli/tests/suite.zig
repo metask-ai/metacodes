@@ -19,6 +19,7 @@ comptime {
     _ = @import("component/provider_key_login_test.zig");
     _ = @import("component/custom_providers_cli_test.zig");
     _ = @import("component/session_import_cli_test.zig");
+    _ = @import("component/session_occupancy_process_test.zig");
     _ = @import("component/runner_forward_test.zig");
     _ = @import("component/abi_session_test.zig");
     _ = @import("component/session_checkpoint_test.zig");

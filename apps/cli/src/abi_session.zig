@@ -195,7 +195,7 @@ pub const Usage = struct {
     }
 };
 
-pub const Error = checkpoint.Error || error{ CheckpointPersistenceUnavailable, LegacyGoalImportUnavailable, ConstraintsUnavailable };
+pub const Error = checkpoint.Error || error{ CheckpointPersistenceUnavailable, LegacyGoalImportUnavailable, ConstraintsUnavailable, SessionAlreadyOpen };
 
 pub const InputCounts = struct {
     accepted: u32 = 0,
@@ -817,6 +817,7 @@ pub const Session = struct {
         defer self.api.bufferRelease()(diagnostic);
         if (status == wire.STATUS_OK) return;
         refusal.set(if (diagnostic.ptr) |ptr| ptr[0..@intCast(diagnostic.len)] else "");
+        if (status == wire.STATUS_LOGICAL_SESSION_CONFLICT) return error.SessionAlreadyOpen;
         return error.Refused;
     }
 

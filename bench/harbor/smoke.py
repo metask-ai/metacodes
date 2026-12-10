@@ -52,7 +52,7 @@ def harbor_command(
     metrics_proxy: Optional[str] = None,
     metrics_ca: Optional[str] = None,
     metask_route: bool = False,
-    executable: str = "metacodes",
+    executable: str = cmd.DEFAULT_EXECUTABLE,
 ) -> List[str]:
     argv = [
         harbor,
@@ -131,7 +131,7 @@ def check_trial(trial_dir: Path) -> List[str]:
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--bundle", type=Path, required=True, help="Linux release-layout prefix")
-    parser.add_argument("--executable", default="metacodes", choices=("metacodes", "metacodes-runner"),
+    parser.add_argument("--executable", default=cmd.DEFAULT_EXECUTABLE, choices=cmd.EXECUTABLES,
                         help="the bundle executable the trial runs")
     parser.add_argument("--harbor", default=shutil.which("harbor") or "harbor")
     parser.add_argument("--bind", default=DEFAULT_BIND, help="address the scripted endpoint listens on")
@@ -143,7 +143,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         args.profile = True
         sp.SMOKE_MODEL = "glm-5.3-flash"
 
-    cmd.check_bundle(args.bundle)
+    cmd.check_bundle(args.bundle, args.executable)
     server = sp.SmokeServer(args.bind, 0, bearer=args.metask_route)
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True)
     thread.start()

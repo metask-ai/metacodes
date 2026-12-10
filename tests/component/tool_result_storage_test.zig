@@ -355,7 +355,9 @@ test "L2 transcript resume preserves artifact capability without embedding the r
     };
     projected_owned = false;
 
-    var writer = cc.transcript.Writer.openExisting(allocator, try allocator.dupe(u8, root), "fixture", 0);
+    const writer_dir = try allocator.dupe(u8, root);
+    errdefer allocator.free(writer_dir);
+    var writer = try cc.transcript.Writer.openExisting(allocator, writer_dir, "fixture", 0);
     writer.flush(&conversation);
     writer.deinit();
 
