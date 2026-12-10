@@ -824,6 +824,9 @@ jobs:
       - name: Python floor unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
         run: python3 -m unittest scripts.tests.test_python_floor -v
+      - name: Apple Terminal key probe unit tests
+        if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
+        run: python3 -m unittest scripts.tests.test_apple_terminal_keys -v
       # scripts/build_project_rule.py's own suite: no workflow ran it before
       # test_gate_manifest.py started requiring every scripts/tests module
       # to run somewhere.
