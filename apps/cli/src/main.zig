@@ -256,6 +256,7 @@ const Terminal = struct {
         var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
         kernel_runtime.start(.{
             .state_dir = config.state_root,
+            .sessions_dir = config.sessions_root,
             .release_layout = build_options.release_layout,
             .verbose = config.verbose,
             .quiet_stderr = quiet_stderr,
@@ -904,8 +905,9 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
         return 2;
     }
     const state_dir = hostStateRoot() catch return 2;
+    const sessions_dir = startup.hostSessionsRoot() catch return 2;
     if (!std.mem.eql(u8, cmd, "login") and !printsOnlyHelp(allocator, init, leading, cmd)) {
-        kernel_runtime.start(.{ .state_dir = state_dir, .release_layout = build_options.release_layout }) catch return 2;
+        kernel_runtime.start(.{ .state_dir = state_dir, .sessions_dir = sessions_dir, .release_layout = build_options.release_layout }) catch return 2;
     }
     if (std.mem.eql(u8, cmd, "mcp")) return @import("app/mcp_cli.zig").run(&args, allocator, init.io, state_dir, invokedCommand(allocator));
     if (std.mem.eql(u8, cmd, "providers")) return @import("app/providers_cli.zig").run(&args, allocator, init.io, state_dir, invokedCommand(allocator));
@@ -2410,9 +2412,11 @@ fn printHelp() void {
         \\  --openai-protocol <p> OpenAI wire protocol: chat_completions (default; alias "chat") | responses (env METACODES_OPENAI_PROTOCOL)
         \\  --auth-precedence <p> api-key-first | oauth-first
         \\  --record <dir>        Record requests + SSE responses to dir (cassette)
-        \\  --state-dir <dir>     State root for config, credentials, KG store, sessions (first
+        \\  --state-dir <dir>     State root for config, credentials, KG store, MCP config (leading
         \\                        argument to also apply to subcommands; else METACODES_HOME,
         \\                        <prefix>/etc/metacodes/install.json, ~/.metacodes)
+        \\  --sessions-dir <dir>  Root directory for saved sessions (transcripts, locks, journals,
+        \\                        spans, artifacts; else METACODES_SESSIONS_DIR, or the state root)
         \\  --no-theme            Disable colors
         \\  --zig-tui             Keep the built-in terminal interface instead of metacodes-tui beside this
         \\                        executable (env METACODES_TUI=zig); arguments metacodes-tui does not take

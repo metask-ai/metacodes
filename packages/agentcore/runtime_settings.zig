@@ -16,12 +16,14 @@ pub const Error = error{
     InvalidSettings,
     VerbatimLogFile,
     VerbatimStateDir,
+    VerbatimSessionsDir,
     VerbatimKgServiceExecutable,
     InvalidLogModules,
     InvalidModelPrice,
     InvalidWriterProduct,
     LogFileUnavailable,
     StateRootAlreadyResolved,
+    SessionsRootAlreadyResolved,
     SignalPolicyTooLate,
     InstallLayoutAlreadyResolved,
     SettingsAlreadyApplied,
@@ -33,12 +35,14 @@ pub fn message(err: Error) []const u8 {
         error.InvalidSettings => "invalid RuntimeSettingsV1",
         error.VerbatimLogFile => host_path.refusal("RuntimeSettingsV1.log_file"),
         error.VerbatimStateDir => host_path.refusal("RuntimeSettingsV1.state_dir"),
+        error.VerbatimSessionsDir => host_path.refusal("RuntimeSettingsV1.sessions_dir"),
         error.VerbatimKgServiceExecutable => host_path.refusal("RuntimeSettingsV1.kg_service_executable"),
         error.InvalidLogModules => "RuntimeSettingsV1.log_modules must be comma-separated module:level entries (debug, info, warn, error) and needs a log_level_code",
         error.InvalidModelPrice => "invalid ModelPriceV1: model must be non-empty UTF-8 within the limit and prices finite and non-negative",
         error.InvalidWriterProduct => "RuntimeSettingsV1.writer_product must be valid UTF-8 within the limit and contain no control characters",
         error.LogFileUnavailable => "RuntimeSettingsV1.log_file cannot be opened for appending",
         error.StateRootAlreadyResolved => "RuntimeSettingsV1.state_dir differs from the state root this process already resolved",
+        error.SessionsRootAlreadyResolved => "RuntimeSettingsV1.sessions_dir differs from the sessions root this process already resolved",
         error.SignalPolicyTooLate => "RuntimeSettingsV1.signal_policy_code SIGPIPE_IGNORED must reach the library before it creates any I/O; pass it on the first runtime->create",
         error.InstallLayoutAlreadyResolved => "RuntimeSettingsV1.install_layout_code differs from the layout this process already resolved",
         error.SettingsAlreadyApplied => "runtime settings are process-wide and were already applied with different values",
@@ -51,6 +55,7 @@ const Settings = struct {
     modules: []const log.ModuleFilter,
     log_file: []const u8,
     state_dir: []const u8,
+    sessions_dir: []const u8,
     kg_service_executable: []const u8,
     writer_product: []const u8,
     prices: []const pricing.ModelPrice,
@@ -63,6 +68,7 @@ const Settings = struct {
         if (a.level != b.level or a.stderr_enabled != b.stderr_enabled or a.layout != b.layout or
             a.sigpipe_ignored != b.sigpipe_ignored or a.telemetry != b.telemetry) return false;
         if (!std.mem.eql(u8, a.log_file, b.log_file) or !std.mem.eql(u8, a.state_dir, b.state_dir) or
+            !std.mem.eql(u8, a.sessions_dir, b.sessions_dir) or
             !std.mem.eql(u8, a.kg_service_executable, b.kg_service_executable) or
             !std.mem.eql(u8, a.writer_product, b.writer_product)) return false;
         if (a.modules.len != b.modules.len or a.prices.len != b.prices.len) return false;
@@ -98,8 +104,11 @@ pub fn apply(raw: *const wire.RuntimeSettingsV1) Error!void {
     const previous_layout = toolchain.currentLayout();
     toolchain.adoptLayout(settings.layout) catch return error.InstallLayoutAlreadyResolved;
     errdefer toolchain.adoptLayout(previous_layout) catch {};
-    if (settings.state_dir.len != 0)
-        state_root.adoptFlagOverride(settings.state_dir) catch return error.StateRootAlreadyResolved;
+    if (settings.state_dir.len != 0 or settings.sessions_dir.len != 0)
+        state_root.adoptFlagOverrides(settings.state_dir, settings.sessions_dir) catch |err| return switch (err) {
+            error.SessionsRootAlreadyResolved => error.SessionsRootAlreadyResolved,
+            else => error.StateRootAlreadyResolved,
+        };
     log.configure(.{
         .levels = if (settings.level) |level| .{ .default = level, .modules = settings.modules } else null,
         .file_fd = log_fd,
@@ -133,6 +142,13 @@ pub fn stateDirectoryOverride() []const u8 {
     defer _ = g_mutex.unlock();
     const applied = g_applied orelse return "";
     return applied.state_dir;
+}
+
+pub fn sessionsDirectoryOverride() []const u8 {
+    _ = g_mutex.lock();
+    defer _ = g_mutex.unlock();
+    const applied = g_applied orelse return "";
+    return applied.sessions_dir;
 }
 
 pub fn writerProduct() []const u8 {
@@ -177,6 +193,7 @@ fn decode(arena: std.mem.Allocator, raw: *const wire.RuntimeSettingsV1) Error!Se
     };
     const log_file = try absolutePath(arena, raw.log_file, error.VerbatimLogFile);
     const state_dir = try absolutePath(arena, raw.state_dir, error.VerbatimStateDir);
+    const sessions_dir = try absolutePath(arena, raw.sessions_dir, error.VerbatimSessionsDir);
     const kg_service_executable = try absolutePath(arena, raw.kg_service_executable, error.VerbatimKgServiceExecutable);
     const writer_product = try decodeWriterProduct(raw.writer_product);
     const stderr_enabled = switch (raw.log_stderr_code) {
@@ -204,6 +221,7 @@ fn decode(arena: std.mem.Allocator, raw: *const wire.RuntimeSettingsV1) Error!Se
         .modules = modules,
         .log_file = log_file,
         .state_dir = state_dir,
+        .sessions_dir = sessions_dir,
         .kg_service_executable = kg_service_executable,
         .writer_product = writer_product,
         .prices = try decodePrices(arena, raw),
@@ -250,6 +268,7 @@ fn persist(gpa: std.mem.Allocator, settings: Settings) Error!Settings {
     copy.prices = prices;
     copy.log_file = try gpa.dupe(u8, settings.log_file);
     copy.state_dir = try gpa.dupe(u8, settings.state_dir);
+    copy.sessions_dir = try gpa.dupe(u8, settings.sessions_dir);
     copy.kg_service_executable = try gpa.dupe(u8, settings.kg_service_executable);
     copy.writer_product = try gpa.dupe(u8, settings.writer_product);
     return copy;

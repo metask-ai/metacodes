@@ -4475,7 +4475,7 @@ test "L2 public MCP checkpoint restore facade preserves Conversation under narro
 
     var abi_revision_bytes: [4]u8 = undefined;
     @memcpy(&abi_revision_bytes, checkpoint.bytes.items[20..24]);
-    try std.testing.expectEqual(@as(u32, 33), wire.ABI_REVISION);
+    try std.testing.expectEqual(@as(u32, 34), wire.ABI_REVISION);
     // A Session without a prompt profile keeps the marker-8 envelope across
     // ABI revisions; the marker is independent of the table revision.
     try std.testing.expectEqual(
@@ -18300,7 +18300,7 @@ test "L2 invalid RuntimeSettingsV1 fails create and applies nothing" {
     unnamed.model = sdk.bytesView("");
 
     const Case = struct { settings: wire.RuntimeSettingsV1 };
-    var cases: [12]Case = undefined;
+    var cases: [13]Case = undefined;
     for (&cases) |*case| {
         case.settings = runtimeSettings();
         case.settings.install_layout_code = wire.INSTALL_LAYOUT_RELEASE;
@@ -18322,6 +18322,7 @@ test "L2 invalid RuntimeSettingsV1 fails create and applies nothing" {
     cases[9].settings.model_price_count = 1;
     cases[10].settings.log_stderr_code = 2;
     cases[11].settings.writer_product = sdk.bytesView("bad\nproduct");
+    cases[12].settings.sessions_dir = sdk.bytesView("relative/sessions");
     for (&cases) |*case| {
         try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(&case.settings, 0, &.{}));
         try std.testing.expectEqual(core.util_toolchain.Layout.development, core.util_toolchain.currentLayout());
@@ -29319,6 +29320,545 @@ test "L2 saved-session ABI contract: invalid meta fails closed before lock and w
 
     try std.testing.expectEqualStrings(valid_t, try readSessionFileBytes(arena, cap_dir, "transcript.jsonl"));
     try std.testing.expectEqualStrings(exact_meta, try readSessionFileBytes(arena, cap_dir, "meta.json"));
+}
+
+fn callRuntimeJsonHandle(
+    fixture: *AuthFixture,
+    rt: *wire.RuntimeHandle,
+    call: wire.JsonRequestFnV1,
+    request: []const u8,
+) !ProviderAnswer {
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    const code = call(rt, sdk.bytesView(request), &out, &diagnostic);
+    return .{ .code = code, .json = try fixture.take(&out), .diagnostic = try fixture.take(&diagnostic) };
+}
+
+fn callRuntimeAuthStatus(
+    fixture: *AuthFixture,
+    rt: *wire.RuntimeHandle,
+) !ProviderAnswer {
+    var out = std.mem.zeroes(wire.OwnedBytesV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    const code = fixture.api.auth().status()(rt, &out, &diagnostic);
+    return .{ .code = code, .json = try fixture.take(&out), .diagnostic = try fixture.take(&diagnostic) };
+}
+
+fn createRuntimeWithRoots(
+    api: sdk.Api,
+    state_dir: []const u8,
+    sessions_dir: []const u8,
+    writer_product: []const u8,
+) !*wire.RuntimeHandle {
+    return createRuntimeWithRootsAndBuiltins(api, state_dir, sessions_dir, writer_product, &.{});
+}
+
+fn createRuntimeWithRootsAndBuiltins(
+    api: sdk.Api,
+    state_dir: []const u8,
+    sessions_dir: []const u8,
+    writer_product: []const u8,
+    builtin_tools: []const wire.BytesViewV1,
+) !*wire.RuntimeHandle {
+    var settings = runtimeSettings();
+    settings.state_dir = sdk.bytesView(state_dir);
+    settings.sessions_dir = sdk.bytesView(sessions_dir);
+    settings.writer_product = sdk.bytesView(writer_product);
+    var cfg = std.mem.zeroes(wire.RuntimeConfigV1);
+    cfg.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    cfg.settings = &settings;
+    cfg.builtin_tools = if (builtin_tools.len == 0) null else builtin_tools.ptr;
+    cfg.builtin_tool_count = builtin_tools.len;
+    var rt: ?*wire.RuntimeHandle = null;
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diag);
+    try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&cfg, null, &rt, &diag));
+    return rt.?;
+}
+
+fn destroyRuntimeHandle(api: sdk.Api, rt: *wire.RuntimeHandle) void {
+    var diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diag);
+    std.debug.assert(api.runtime().destroy()(rt, &diag) == wire.STATUS_OK);
+}
+
+test "L2 RuntimeSettingsV1.sessions_dir separates saved sessions and artifacts from product state_dir" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const state_a = try std.fs.path.join(arena, &.{ fixture.settings.root, "product-a-state" });
+    const state_b = try std.fs.path.join(arena, &.{ fixture.settings.root, "product-b-state" });
+    const state_solo = try std.fs.path.join(arena, &.{ fixture.settings.root, "solo-state" });
+    const shared_sessions = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    const other_sessions = try std.fs.path.join(arena, &.{ fixture.settings.root, "other-sessions" });
+    for ([_][]const u8{ state_a, state_b, state_solo, shared_sessions, other_sessions }) |dir| {
+        try core.util_fs.mkdirParents(dir);
+    }
+
+    const workspace = try transcriptWorkspace(&fixture);
+    const cwd_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{try quoted(&fixture, workspace)});
+
+    const artifact_payload = "shared-session-artifact-sentinel-body-494\n";
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(artifact_payload, &digest, .{});
+    const digest_hex = std.fmt.bytesToHex(digest, .lower);
+    const read_artifact_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_ra\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"ra1\",\"name\":\"ReadArtifact\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"offset\\\":0,\\\"limit\\\":128}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{digest_hex},
+    );
+
+    var server = try harness.MockServer.startCassette(&.{
+        FINAL_SSE,
+        read_artifact_sse,
+        FINAL_SSE,
+        FINAL_SSE,
+        FINAL_SSE,
+    }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const sid_text = "a494a494a494a494a4940001";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const shared_session_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions }, workspace, sid);
+    const state_a_projects = try std.fs.path.join(arena, &.{ state_a, "projects" });
+    const state_b_projects = try std.fs.path.join(arena, &.{ state_b, "projects" });
+    const state_solo_projects = try std.fs.path.join(arena, &.{ state_solo, "projects" });
+    const read_artifact_tools = [_]wire.BytesViewV1{sdk.bytesView("ReadArtifact")};
+
+    {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+        const rt_a = try createRuntimeWithRoots(fixture.api, state_a, shared_sessions, "product-a");
+        defer destroyRuntimeHandle(fixture.api, rt_a);
+
+        var mismatched = runtimeSettings();
+        mismatched.state_dir = sdk.bytesView(state_a);
+        mismatched.sessions_dir = sdk.bytesView(other_sessions);
+        mismatched.writer_product = sdk.bytesView("product-a");
+        var mismatch_cfg = std.mem.zeroes(wire.RuntimeConfigV1);
+        mismatch_cfg.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        mismatch_cfg.settings = &mismatched;
+        var refused: ?*wire.RuntimeHandle = null;
+        var refused_diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&refused_diag);
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.runtime().create()(&mismatch_cfg, null, &refused, &refused_diag));
+        try std.testing.expect(refused == null);
+
+        const auth_a = try expectProviderOk(&fixture, try callRuntimeAuthStatus(&fixture, rt_a));
+        try std.testing.expectEqualStrings(state_a, auth_a.get("state_root").?.string);
+
+        _ = try expectProviderOk(&fixture, try callRuntimeJsonHandle(
+            &fixture,
+            rt_a,
+            fixture.api.mcp().editConfiguration(),
+            "{\"action\":\"add\",\"name\":\"mcp-only-a\",\"entry\":{\"type\":\"http\",\"url\":\"https://a.example.com/mcp\"}}",
+        ));
+
+        var session_a: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            try openTranscriptSessionWithIds(&fixture, rt_a, url, workspace, 1, "", sid_text, &read_artifact_tools, &session_a),
+        );
+        defer destroyTranscriptSession(&fixture, &session_a);
+        try runTranscriptText(&fixture, session_a, 1, "turn-from-product-a");
+        destroyTranscriptSession(&fixture, &session_a);
+
+        const receipt = try core.tool_result_artifact.persist(arena, shared_session_dir, artifact_payload);
+        try std.testing.expectEqualStrings(&digest_hex, &receipt.sha256);
+
+        try std.testing.expect(pathExists(try std.fs.path.join(arena, &.{ shared_session_dir, "meta.json" })));
+        try std.testing.expect(pathExists(try std.fs.path.join(arena, &.{ shared_session_dir, "transcript.jsonl" })));
+        try std.testing.expect(!pathExists(state_a_projects));
+
+        const listed_a = try expectProviderOk(&fixture, try callRuntimeJsonHandle(&fixture, rt_a, fixture.api.transcript().listSessions(), cwd_req));
+        const items_a = listed_a.get("sessions").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), items_a.len);
+        try std.testing.expectEqualStrings(sid_text, items_a[0].object.get("session_id").?.string);
+        try std.testing.expectEqualStrings("product-a", items_a[0].object.get("writer_product").?.string);
+    }
+
+    {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+        const rt_b = try createRuntimeWithRoots(fixture.api, state_b, shared_sessions, "product-b");
+        defer destroyRuntimeHandle(fixture.api, rt_b);
+
+        const auth_b = try expectProviderOk(&fixture, try callRuntimeAuthStatus(&fixture, rt_b));
+        try std.testing.expectEqualStrings(state_b, auth_b.get("state_root").?.string);
+
+        const mcp_b_before = try expectProviderOk(&fixture, try callRuntimeJsonHandle(&fixture, rt_b, fixture.api.mcp().listConfiguration(), "{}"));
+        try std.testing.expectEqual(@as(usize, 0), mcp_b_before.get("servers").?.array.items.len);
+        _ = try expectProviderOk(&fixture, try callRuntimeJsonHandle(
+            &fixture,
+            rt_b,
+            fixture.api.mcp().editConfiguration(),
+            "{\"action\":\"add\",\"name\":\"mcp-only-b\",\"entry\":{\"type\":\"http\",\"url\":\"https://b.example.com/mcp\"}}",
+        ));
+
+        const resolve_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"a494a494\"}}", .{try quoted(&fixture, workspace)});
+        const resolved_b = try expectProviderOk(&fixture, try callRuntimeJsonHandle(&fixture, rt_b, fixture.api.transcript().resolveSessionId(), resolve_req));
+        try std.testing.expectEqualStrings(sid_text, resolved_b.get("session_id").?.string);
+
+        const read_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"offset\":0,\"limit\":10}}", .{ try quoted(&fixture, workspace), sid_text });
+        const page_b = try expectProviderOk(&fixture, try callRuntimeJsonHandle(&fixture, rt_b, fixture.api.transcript().readMessages(), read_req));
+        try std.testing.expectEqual(@as(usize, 2), page_b.get("messages").?.array.items.len);
+
+        var session_b: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            try openTranscriptSessionWithTools(&fixture, rt_b, url, workspace, 1, sid_text, &read_artifact_tools, &session_b),
+        );
+        defer destroyTranscriptSession(&fixture, &session_b);
+        try runTranscriptText(&fixture, session_b, 1, "turn-from-product-b-read-artifact");
+        destroyTranscriptSession(&fixture, &session_b);
+
+        const req_b_first = server.requestAt(1).?.body();
+        try std.testing.expect(std.mem.indexOf(u8, req_b_first, "turn-from-product-a") != null);
+        try std.testing.expect(std.mem.indexOf(u8, req_b_first, "turn-from-product-b-read-artifact") != null);
+        const req_b_after_tool = server.requestAt(2).?.body();
+        try std.testing.expect(std.mem.indexOf(u8, req_b_after_tool, "shared-session-artifact-sentinel-body-494") != null);
+        try std.testing.expect(!pathExists(state_b_projects));
+
+        const export_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "exported-shared" });
+        try core.util_fs.mkdirParents(export_dir);
+        const export_req = try std.fmt.allocPrint(
+            arena,
+            "{{\"cwd\":{s},\"session_id\":\"{s}\",\"dest_dir\":{s}}}",
+            .{ try quoted(&fixture, workspace), sid_text, try quoted(&fixture, export_dir) },
+        );
+        _ = try expectProviderOk(&fixture, try callRuntimeJsonHandle(&fixture, rt_b, fixture.api.transcript().exportSession(), export_req));
+        try std.testing.expect(pathExists(try std.fs.path.join(arena, &.{ export_dir, "transcript.jsonl" })));
+        try std.testing.expect(pathExists(try std.fs.path.join(arena, &.{ export_dir, "meta.json" })));
+
+        const import_req = try std.fmt.allocPrint(
+            arena,
+            "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s}}}",
+            .{ try quoted(&fixture, workspace), try quoted(&fixture, try std.fs.path.join(arena, &.{ export_dir, "transcript.jsonl" })) },
+        );
+        const imported_b = try expectProviderOk(&fixture, try callRuntimeJsonHandle(&fixture, rt_b, fixture.api.transcript().importSession(), import_req));
+        const imported_sid = imported_b.get("session_id").?.string;
+        const del_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\"}}", .{ try quoted(&fixture, workspace), imported_sid });
+        _ = try expectProviderOk(&fixture, try callRuntimeJsonHandle(&fixture, rt_b, fixture.api.transcript().deleteSession(), del_req));
+        try std.testing.expect(!pathExists(state_b_projects));
+    }
+
+    {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+        const rt_a2 = try createRuntimeWithRoots(fixture.api, state_a, shared_sessions, "product-a");
+        defer destroyRuntimeHandle(fixture.api, rt_a2);
+
+        const mcp_a_after = try expectProviderOk(&fixture, try callRuntimeJsonHandle(&fixture, rt_a2, fixture.api.mcp().listConfiguration(), "{}"));
+        const servers_a = mcp_a_after.get("servers").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), servers_a.len);
+        try std.testing.expectEqualStrings("mcp-only-a", servers_a[0].object.get("name").?.string);
+
+        var session_a2: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            try openTranscriptSessionWithTools(&fixture, rt_a2, url, workspace, 1, sid_text, &read_artifact_tools, &session_a2),
+        );
+        defer destroyTranscriptSession(&fixture, &session_a2);
+        try runTranscriptText(&fixture, session_a2, 1, "turn-back-in-product-a");
+        destroyTranscriptSession(&fixture, &session_a2);
+
+        const req_a2 = server.requestAt(3).?.body();
+        try std.testing.expect(std.mem.indexOf(u8, req_a2, "turn-from-product-a") != null);
+        try std.testing.expect(std.mem.indexOf(u8, req_a2, "turn-from-product-b-read-artifact") != null);
+        try std.testing.expect(std.mem.indexOf(u8, req_a2, "turn-back-in-product-a") != null);
+        try std.testing.expect(!pathExists(state_a_projects));
+    }
+
+    {
+        abi.runtime_settings.resetForTest();
+        core.util_state_root.resetForTest();
+        const rt_solo = try createRuntimeWithRoots(fixture.api, state_solo, "", "solo-product");
+        defer destroyRuntimeHandle(fixture.api, rt_solo);
+
+        const listed_solo_before = try expectProviderOk(&fixture, try callRuntimeJsonHandle(&fixture, rt_solo, fixture.api.transcript().listSessions(), cwd_req));
+        try std.testing.expectEqual(@as(usize, 0), listed_solo_before.get("sessions").?.array.items.len);
+
+        const solo_sid = "b494b494b494b494b4940002";
+        var session_solo: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            try openTranscriptSessionWithIds(&fixture, rt_solo, url, workspace, 1, "", solo_sid, &.{}, &session_solo),
+        );
+        defer destroyTranscriptSession(&fixture, &session_solo);
+        try runTranscriptText(&fixture, session_solo, 1, "fallback-into-state-dir");
+        destroyTranscriptSession(&fixture, &session_solo);
+
+        try std.testing.expect(pathExists(state_solo_projects));
+        const listed_solo_after = try expectProviderOk(&fixture, try callRuntimeJsonHandle(&fixture, rt_solo, fixture.api.transcript().listSessions(), cwd_req));
+        try std.testing.expectEqual(@as(usize, 1), listed_solo_after.get("sessions").?.array.items.len);
+        try std.testing.expectEqualStrings(solo_sid, listed_solo_after.get("sessions").?.array.items[0].object.get("session_id").?.string);
+    }
+}
+
+test "L2 sessions_dir upgrade: restored session reads and greps legacy rev 33 tool-result blobs under state_dir while keeping other sessions isolated" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "upgrade-state" });
+    const sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "upgrade-sessions" });
+    try core.util_fs.mkdirParents(state_dir);
+    try core.util_fs.mkdirParents(sessions_dir);
+
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "c494c494c494c494c4940001";
+    const other_sid_text = "c494c494c494c494c4940002";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const saved_session_dir = try core.transcript.sessionDir(arena, .{ .path = sessions_dir }, workspace, sid);
+    const legacy_session_dir = try std.fs.path.join(arena, &.{ state_dir, "agentcore", "sessions", sid_text });
+    const other_legacy_session_dir = try std.fs.path.join(arena, &.{ state_dir, "agentcore", "sessions", other_sid_text });
+
+    const legacy_payload = "legacy-rev33-artifact-line-494\nsecond-line-494\n";
+    const other_payload = "other-session-secret-blob-494\n";
+    const legacy_receipt = try core.tool_result_artifact.persist(arena, legacy_session_dir, legacy_payload);
+    const other_receipt = try core.tool_result_artifact.persist(arena, other_legacy_session_dir, other_payload);
+
+    const read_legacy_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_rl\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"rl1\",\"name\":\"ReadArtifact\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"offset\\\":0,\\\"limit\\\":128}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{legacy_receipt.sha256},
+    );
+    const grep_legacy_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_gl\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"gl1\",\"name\":\"Grep\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"pattern\\\":\\\"legacy-rev33-artifact-line-494\\\"}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{legacy_receipt.sha256},
+    );
+    const read_other_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_ro\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"ro1\",\"name\":\"ReadArtifact\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"offset\\\":0,\\\"limit\\\":128}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{other_receipt.sha256},
+    );
+
+    var server = try harness.MockServer.startCassette(&.{
+        FINAL_SSE,
+        read_legacy_sse,
+        FINAL_SSE,
+        grep_legacy_sse,
+        FINAL_SSE,
+        read_other_sse,
+        FINAL_SSE,
+    }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    const builtin_tools = [_]wire.BytesViewV1{sdk.bytesView("Grep")};
+    const rt = try createRuntimeWithRootsAndBuiltins(fixture.api, state_dir, sessions_dir, "upgrade-product", &builtin_tools);
+    defer destroyRuntimeHandle(fixture.api, rt);
+
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("ReadArtifact"), sdk.bytesView("Grep") };
+    {
+        var session_seed: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            try openTranscriptSessionWithIds(&fixture, rt, url, workspace, 1, "", sid_text, &tools, &session_seed),
+        );
+        defer destroyTranscriptSession(&fixture, &session_seed);
+        try runTranscriptText(&fixture, session_seed, 1, "seed-legacy-session");
+        destroyTranscriptSession(&fixture, &session_seed);
+    }
+
+    try std.testing.expect(!pathExists(try std.fs.path.join(arena, &.{ saved_session_dir, "tool-results" })));
+
+    {
+        var session_restored: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            try openTranscriptSessionWithTools(&fixture, rt, url, workspace, 1, sid_text, &tools, &session_restored),
+        );
+        defer destroyTranscriptSession(&fixture, &session_restored);
+        try runTranscriptText(&fixture, session_restored, 1, "read-legacy-blob");
+        try runTranscriptText(&fixture, session_restored, 2, "grep-legacy-blob");
+        try runTranscriptText(&fixture, session_restored, 3, "read-other-session-blob");
+        destroyTranscriptSession(&fixture, &session_restored);
+    }
+
+    const req_after_read = server.requestAt(2).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, req_after_read, "legacy-rev33-artifact-line-494") != null);
+
+    const req_after_grep = server.requestAt(4).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, req_after_grep, "gl1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req_after_grep, "1:legacy-rev33-artifact-line-494") != null);
+
+    const req_after_other = server.requestAt(6).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, req_after_other, "other-session-secret-blob-494") == null);
+    try std.testing.expect(std.mem.indexOf(u8, req_after_other, "ArtifactNotFound") != null);
+    const copied_legacy_blob = try std.fmt.allocPrint(arena, "{s}/tool-results/sha256/{s}.blob", .{ saved_session_dir, legacy_receipt.sha256 });
+    try std.testing.expect(!pathExists(copied_legacy_blob));
+}
+
+test "L2 sessions_dir migration: cross-product runtime with different state_dir reads and greps migrated legacy rev 33 tool-result blobs" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const old_product_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "metawork-old-state" });
+    const other_product_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "cli-separate-state" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    try core.util_fs.mkdirParents(old_product_state_dir);
+    try core.util_fs.mkdirParents(other_product_state_dir);
+    try core.util_fs.mkdirParents(shared_sessions_dir);
+
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "c494c494c494c494c4940010";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const old_saved_dir = try core.transcript.sessionDir(arena, .{ .path = old_product_state_dir }, workspace, sid);
+    const migrated_saved_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, workspace, sid);
+    const old_legacy_artifact_root = try std.fs.path.join(arena, &.{ old_product_state_dir, "agentcore", "sessions", sid_text });
+
+    const migrated_payload = "migrated-legacy-rev33-blob-cross-product-494\nline-two-494\n";
+    const unmigrated_payload = "unmigrated-old-state-only-blob-494\n";
+    const migrated_receipt = try core.tool_result_artifact.persist(arena, old_legacy_artifact_root, migrated_payload);
+    const unmigrated_receipt = try core.tool_result_artifact.persist(arena, old_legacy_artifact_root, unmigrated_payload);
+
+    const read_migrated_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_rm\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"rm1\",\"name\":\"ReadArtifact\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"offset\\\":0,\\\"limit\\\":128}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{migrated_receipt.sha256},
+    );
+    const grep_migrated_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_gm\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"gm1\",\"name\":\"Grep\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"pattern\\\":\\\"migrated-legacy-rev33-blob-cross-product-494\\\"}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{migrated_receipt.sha256},
+    );
+    const read_unmigrated_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_ru\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"ru1\",\"name\":\"ReadArtifact\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"offset\\\":0,\\\"limit\\\":128}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{unmigrated_receipt.sha256},
+    );
+
+    var server = try harness.MockServer.startCassette(&.{
+        FINAL_SSE,
+        read_migrated_sse,
+        FINAL_SSE,
+        grep_migrated_sse,
+        FINAL_SSE,
+        read_unmigrated_sse,
+        FINAL_SSE,
+    }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const builtin_tools = [_]wire.BytesViewV1{sdk.bytesView("Grep")};
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("ReadArtifact"), sdk.bytesView("Grep") };
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    {
+        const old_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, old_product_state_dir, "", "metawork", &builtin_tools);
+        defer destroyRuntimeHandle(fixture.api, old_rt);
+
+        var seed_session: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            try openTranscriptSessionWithIds(&fixture, old_rt, url, workspace, 1, "", sid_text, &tools, &seed_session),
+        );
+        defer destroyTranscriptSession(&fixture, &seed_session);
+        try runTranscriptText(&fixture, seed_session, 1, "seed-pre-migration-metawork-session");
+        destroyTranscriptSession(&fixture, &seed_session);
+    }
+
+    const migrated_tool_results_dir = try std.fs.path.join(arena, &.{ migrated_saved_dir, "tool-results" });
+    const migrated_cas_dir = try std.fs.path.join(arena, &.{ migrated_tool_results_dir, "sha256" });
+    try core.util_fs.mkdirParents(migrated_cas_dir);
+    for ([_][]const u8{ "meta.json", "transcript.jsonl" }) |file_name| {
+        const src_path = try std.fs.path.join(arena, &.{ old_saved_dir, file_name });
+        const dst_path = try std.fs.path.join(arena, &.{ migrated_saved_dir, file_name });
+        const data = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, src_path, arena, .limited(1024 * 1024));
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = dst_path, .data = data });
+    }
+    const legacy_blob_src = try std.fmt.allocPrint(arena, "{s}/tool-results/sha256/{s}.blob", .{ old_legacy_artifact_root, migrated_receipt.sha256 });
+    const legacy_blob_dst = try std.fmt.allocPrint(arena, "{s}/{s}.blob", .{ migrated_cas_dir, migrated_receipt.sha256 });
+    const blob_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, legacy_blob_src, arena, .limited(1024 * 1024));
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = legacy_blob_dst, .data = blob_bytes });
+    if (@import("builtin").os.tag != .windows) {
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(try arena.dupeZ(u8, migrated_tool_results_dir), 0o700));
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(try arena.dupeZ(u8, migrated_cas_dir), 0o700));
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(try arena.dupeZ(u8, legacy_blob_dst), 0o600));
+    }
+
+    try std.testing.expect(!pathExists(try std.fs.path.join(arena, &.{ other_product_state_dir, "agentcore", "sessions", sid_text })));
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    {
+        const cli_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, other_product_state_dir, shared_sessions_dir, "metacodes", &builtin_tools);
+        defer destroyRuntimeHandle(fixture.api, cli_rt);
+
+        var resumed: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            try openTranscriptSessionWithTools(&fixture, cli_rt, url, workspace, 1, sid_text, &tools, &resumed),
+        );
+        defer destroyTranscriptSession(&fixture, &resumed);
+        try runTranscriptText(&fixture, resumed, 1, "read-migrated-legacy-blob");
+        try runTranscriptText(&fixture, resumed, 2, "grep-migrated-legacy-blob");
+        try runTranscriptText(&fixture, resumed, 3, "read-unmigrated-old-state-blob");
+        destroyTranscriptSession(&fixture, &resumed);
+    }
+
+    const req_after_read = server.requestAt(2).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, req_after_read, "migrated-legacy-rev33-blob-cross-product-494") != null);
+
+    const req_after_grep = server.requestAt(4).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, req_after_grep, "gm1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req_after_grep, "1:migrated-legacy-rev33-blob-cross-product-494") != null);
+
+    const req_after_unmigrated = server.requestAt(6).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, req_after_unmigrated, "unmigrated-old-state-only-blob-494") == null);
+    try std.testing.expect(std.mem.indexOf(u8, req_after_unmigrated, "ArtifactNotFound") != null);
 }
 
 const RestoreEntry = enum { initialize, restore };

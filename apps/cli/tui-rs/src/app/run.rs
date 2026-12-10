@@ -43,6 +43,7 @@ pub struct RunOptions {
     pub debug_keys: bool,
     pub verbose: bool,
     pub state_dir: Option<String>,
+    pub sessions_dir: Option<String>,
     pub state_root: Option<std::path::PathBuf>,
     pub preview: u64,
     pub no_theme: bool,
@@ -373,7 +374,15 @@ where
         && let Some(id) = kernel.resume_id()
     {
         let dim = crate::view::color::capability() != crate::view::color::ColorCapability::None;
-        eprint!("{}", resume_hint(&id, options.state_dir.as_deref(), dim));
+        eprint!(
+            "{}",
+            resume_hint(
+                &id,
+                options.state_dir.as_deref(),
+                options.sessions_dir.as_deref(),
+                dim,
+            )
+        );
     }
     Ok(())
 }
@@ -705,7 +714,12 @@ pub fn settle_variant(
     }
 }
 
-pub fn resume_hint(session_id: &str, state_dir: Option<&str>, dim: bool) -> String {
+pub fn resume_hint(
+    session_id: &str,
+    state_dir: Option<&str>,
+    sessions_dir: Option<&str>,
+    dim: bool,
+) -> String {
     let (on, off) = if dim {
         ("\x1b[2m", "\x1b[0m")
     } else {
@@ -714,6 +728,11 @@ pub fn resume_hint(session_id: &str, state_dir: Option<&str>, dim: bool) -> Stri
     let mut out = format!("\n{on}Resume this session with:{off}\n{on}metacodes ");
     if let Some(dir) = state_dir {
         out.push_str("--state-dir ");
+        out.push_str(&shell_word(dir));
+        out.push(' ');
+    }
+    if let Some(dir) = sessions_dir {
+        out.push_str("--sessions-dir ");
         out.push_str(&shell_word(dir));
         out.push(' ');
     }

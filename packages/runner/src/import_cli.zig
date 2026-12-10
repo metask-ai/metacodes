@@ -2,6 +2,7 @@ const std = @import("std");
 const pfs = @import("metacodes-internal").platform.fs;
 const util_fs = @import("metacodes-internal").util.fs;
 const session_import = @import("metacodes-internal").core.session_import;
+const resume_hint = @import("resume_hint.zig");
 
 pub const usage =
     \\usage: metacodes import <claude-code|codex|workbuddy|dsh> <session-file>
@@ -23,7 +24,14 @@ fn stdoutPrint(comptime fmt: []const u8, args: anytype) void {
     _ = pfs.writeAll(1, line);
 }
 
-pub fn run(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, state_dir: []const u8, command_name: []const u8) u8 {
+pub fn run(
+    args: *std.process.Args.Iterator,
+    allocator: std.mem.Allocator,
+    sessions_dir: []const u8,
+    explicit_state_dir: ?[]const u8,
+    explicit_sessions_dir: ?[]const u8,
+    command_name: []const u8,
+) u8 {
     const source_name = args.next() orelse {
         std.debug.print("{s}", .{usage});
         return 2;
@@ -51,7 +59,7 @@ pub fn run(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, state
     };
     defer allocator.free(cwd);
 
-    const imported = session_import.importFile(allocator, .{ .path = state_dir }, cwd, source, path) catch |err| {
+    const imported = session_import.importFile(allocator, .{ .path = sessions_dir }, cwd, source, path) catch |err| {
         const why = switch (err) {
             error.FileNotReadable => "the file cannot be read",
             error.SessionFileTooLarge => "the file is larger than 256 MiB",
@@ -64,6 +72,11 @@ pub fn run(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, state
         std.debug.print("error: cannot import {s} as a {s} session: {s}\n", .{ path, source.name(), why });
         return 1;
     };
-    stdoutPrint("imported {d} messages as session {s}\nresume it here with: {s} --resume {s}\n", .{ imported.message_count, imported.id.bytes[0..], command_name, imported.id.bytes[0..] });
+    var hint_buf: [std.fs.max_path_bytes * 4 + 256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&hint_buf);
+    w.print("imported {d} messages as session {s}\nresume it here with: ", .{ imported.message_count, imported.id.bytes[0..] }) catch return 0;
+    resume_hint.writeResumeCommand(&w, command_name, explicit_state_dir, explicit_sessions_dir, imported.id.bytes[0..], null) catch return 0;
+    w.writeByte('\n') catch return 0;
+    _ = pfs.writeAll(1, w.buffered());
     return 0;
 }

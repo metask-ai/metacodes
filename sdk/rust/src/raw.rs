@@ -6,7 +6,7 @@ pub const METASK_AGENTCORE_CALLBACK_FLAGS_ALL: u64 = 3;
 
 pub const METASK_AGENTCORE_ABI_V1: u32 = 1;
 pub const METASK_AGENTCORE_ABI_V1_EXTENSIONS: u32 = 65537;
-pub const METASK_AGENTCORE_ABI_REVISION: u32 = 33;
+pub const METASK_AGENTCORE_ABI_REVISION: u32 = 34;
 pub const METASK_AGENTCORE_STATUS_OK: u32 = 0;
 pub const METASK_AGENTCORE_STATUS_INVALID_ARGUMENT: u32 = 1;
 pub const METASK_AGENTCORE_STATUS_OUT_OF_MEMORY: u32 = 2;
@@ -907,11 +907,12 @@ pub struct metask_agentcore_runtime_settings_v1 {
     pub telemetry_code: u32,
     pub kg_service_executable: metask_agentcore_bytes_view_v1,
     pub writer_product: metask_agentcore_bytes_view_v1,
+    pub sessions_dir: metask_agentcore_bytes_view_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of metask_agentcore_runtime_settings_v1"]
-        [::std::mem::size_of::<metask_agentcore_runtime_settings_v1>() - 120usize];
+        [::std::mem::size_of::<metask_agentcore_runtime_settings_v1>() - 136usize];
     ["Alignment of metask_agentcore_runtime_settings_v1"]
         [::std::mem::align_of::<metask_agentcore_runtime_settings_v1>() - 8usize];
     ["Offset of field: metask_agentcore_runtime_settings_v1::struct_size"]
@@ -946,6 +947,8 @@ const _: () = {
     ) - 88usize];
     ["Offset of field: metask_agentcore_runtime_settings_v1::writer_product"]
         [::std::mem::offset_of!(metask_agentcore_runtime_settings_v1, writer_product) - 104usize];
+    ["Offset of field: metask_agentcore_runtime_settings_v1::sessions_dir"]
+        [::std::mem::offset_of!(metask_agentcore_runtime_settings_v1, sessions_dir) - 120usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

@@ -5,11 +5,11 @@
 /// semantics may change incompatibly between commits. Pin an exact bundle.
 pub const ABI_VERSION_V1: u32 = 1;
 pub const ABI_V1_EXTENSIONS: u32 = 0x00010001;
-pub const ABI_REVISION: u32 = 33;
+pub const ABI_REVISION: u32 = 34;
 
 comptime {
     if (@sizeOf(usize) != 8)
-        @compileError("AgentCore ABI v1 revision 33 requires a 64-bit pointer ABI");
+        @compileError("AgentCore ABI v1 revision 34 requires a 64-bit pointer ABI");
 }
 
 pub const Status = enum(u32) {
@@ -863,6 +863,7 @@ pub const RuntimeSettingsV1 = extern struct {
     telemetry_code: u32,
     kg_service_executable: BytesViewV1,
     writer_product: BytesViewV1,
+    sessions_dir: BytesViewV1,
 };
 
 /// Explicit executable authority supplied by the embedding Host. `root` is an
@@ -2097,7 +2098,7 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(RuntimeConfigV1, "preview"));
     try std.testing.expectEqual(@as(usize, 80), @offsetOf(RuntimeConfigV1, "progress_updates"));
     try std.testing.expectEqual(@as(usize, 88), @offsetOf(RuntimeConfigV1, "settings"));
-    try std.testing.expectEqual(@as(usize, 120), @sizeOf(RuntimeSettingsV1));
+    try std.testing.expectEqual(@as(usize, 136), @sizeOf(RuntimeSettingsV1));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(RuntimeSettingsV1, "log_modules"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RuntimeSettingsV1, "log_file"));
     try std.testing.expectEqual(@as(usize, 40), @offsetOf(RuntimeSettingsV1, "state_dir"));
@@ -2109,6 +2110,7 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 84), @offsetOf(RuntimeSettingsV1, "telemetry_code"));
     try std.testing.expectEqual(@as(usize, 88), @offsetOf(RuntimeSettingsV1, "kg_service_executable"));
     try std.testing.expectEqual(@as(usize, 104), @offsetOf(RuntimeSettingsV1, "writer_product"));
+    try std.testing.expectEqual(@as(usize, 120), @offsetOf(RuntimeSettingsV1, "sessions_dir"));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(ModelPriceV1));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(ModelPriceV1, "model"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(ModelPriceV1, "input_per_mtok"));
@@ -2283,9 +2285,9 @@ test "permission mode names parse to their codes" {
     try std.testing.expect(PermissionMode.fromCode(0) == null);
 }
 
-test "Revision 33 keeps MCP wire codes stable" {
+test "Revision 34 keeps MCP wire codes stable" {
     const std = @import("std");
-    try std.testing.expectEqual(@as(u32, 33), ABI_REVISION);
+    try std.testing.expectEqual(@as(u32, 34), ABI_REVISION);
     try std.testing.expectEqual(@as(u32, 1), MCP_NEGOTIATION_AUTO);
     try std.testing.expectEqual(@as(u32, 2), MCP_NEGOTIATION_MODERN_ONLY);
     try std.testing.expectEqual(@as(u32, 3), MCP_NEGOTIATION_LEGACY_ONLY);

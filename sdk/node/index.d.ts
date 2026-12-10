@@ -100,6 +100,7 @@ export interface SessionOptions {
   workspaceHome?: string;
   newSessionId?: string;
   initialGoalJson?: string;
+  persistTranscript?: boolean;
   diagnosticEvents?: boolean;
   extendedEvents?: boolean;
   hasPendingInput?: (run: { sessionId: string; runId: number }) => boolean;
@@ -171,7 +172,7 @@ export class Session {
 }
 
 export class Runtime {
-  constructor(options?: { tools?: string[]; hostTools?: Tool<any>[]; library?: string; preview?: boolean });
+  constructor(options?: { tools?: string[]; hostTools?: Tool<any>[]; library?: string; preview?: boolean; sessionsDir?: string });
   readonly tools: string[];
   readonly hostTools: Tool<any>[];
   session(model: string, options?: SessionOptions): Session;

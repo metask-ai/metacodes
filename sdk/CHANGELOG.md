@@ -17,6 +17,20 @@ empty `### Migration`.
 
 ### Added
 
+- Independent saved-session directory root (ABI v1 revision 34, #1327; see
+  [doc/SAVED_SESSION_CONTRACT.md](../doc/SAVED_SESSION_CONTRACT.md)):
+  - `RuntimeSettingsV1` grows from 120 to 136 bytes by appending `sessions_dir`
+    (`BytesViewV1` at offset 120). When non-empty, saved sessions
+    (`<sessions root>/projects/<cwd hash>/<session id>/`: `meta.json`,
+    `transcript.jsonl`, `session.lock`, `spans.jsonl`, active-run journal, and
+    session `tool-results/` artifacts read by `ReadArtifact`) live under
+    `sessions_dir` while product configuration, credentials, MCP settings,
+    `models.toml`, learned context caps, TinyKG, and memdir remain under
+    `state_dir`. When empty, the library resolves `METACODES_SESSIONS_DIR` and
+    otherwise falls back to the resolved state root.
+  - Zig (`RuntimeSettingsV1.sessions_dir`), Rust (`RuntimeSettingsV1.sessions_dir`),
+    Python (`Runtime(..., sessions_dir=...)`), and Node (`new Runtime({ sessionsDir })`)
+    bindings expose the setting.
 - Saved-session cross-version contract (ABI v1 revision 33; see
   [doc/SAVED_SESSION_CONTRACT.md](../doc/SAVED_SESSION_CONTRACT.md)):
   - `RuntimeSettingsV1` replaces its final `reserved[2]` words at offset 104
@@ -188,6 +202,13 @@ empty `### Migration`.
 
 ### Migration
 
+- **ABI v1 revision 34:** Rebuild against the updated header and SDK bindings
+  (`METASK_AGENTCORE_ABI_REVISION == 34`). `RuntimeSettingsV1` grows from 120 to
+  136 bytes by appending `sessions_dir` (`BytesViewV1` at offset 120). Update
+  `RuntimeSettingsV1.struct_size` to `sizeof(metask_agentcore_runtime_settings_v1)`
+  (`136`); a zero-filled `sessions_dir` resolves `METACODES_SESSIONS_DIR` and
+  otherwise falls back to the resolved state root. A revision-33 library rejects
+  a revision-34 Host at discovery and rejects a 136-byte `RuntimeSettingsV1`.
 - **ABI v1 revision 33:** Rebuild against the updated header and SDK bindings
   (`METASK_AGENTCORE_ABI_REVISION == 33`). A revision-32 library rejects a
   revision-33 Host at discovery (and rejects non-zero `writer_product` as a

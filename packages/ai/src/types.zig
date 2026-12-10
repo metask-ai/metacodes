@@ -394,6 +394,8 @@ pub const Config = struct {
     /// The resolved state root the host hands to every subsystem ("" = none,
     /// as with a missing $HOME). Set by apps/cli/src/main.zig, never by core code.
     state_root: []const u8 = "",
+    sessions_dir: ?[]const u8 = null,
+    sessions_root: []const u8 = "",
     /// Fall back to the built-in System-One advisor service
     /// (`jev/runtime.zig` `BUILTIN_DEFAULT`, plain HTTP to a public address)
     /// when neither the state root's config.json nor `METACODES_JEV_*` names

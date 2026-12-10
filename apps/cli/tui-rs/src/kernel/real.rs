@@ -300,6 +300,7 @@ impl ShellPolicy {
 #[derive(Debug, Clone)]
 pub struct RealConfig {
     pub state_dir: PathBuf,
+    pub sessions_dir: Option<PathBuf>,
     pub workspace_root: PathBuf,
     pub provider: Provider,
     pub base_url: String,
@@ -349,6 +350,7 @@ impl RealConfig {
         let tools: Vec<String> = DEFAULT_TOOLS.iter().map(|t| t.to_string()).collect();
         RealConfig {
             state_dir,
+            sessions_dir: None,
             workspace_root,
             provider: Provider::Anthropic,
             base_url,
@@ -1705,8 +1707,15 @@ impl RealKernel {
     }
 }
 
+pub const SUPPORTS_SESSIONS_DIR: bool = sys::SUPPORTS_SESSIONS_DIR;
+
 fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, KernelError> {
     let state_dir = config.state_dir.display().to_string();
+    let sessions_dir = config
+        .sessions_dir
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
     let mut settings: raw::metask_agentcore_runtime_settings_v1 = unsafe { std::mem::zeroed() };
     settings.struct_size = size_of::<raw::metask_agentcore_runtime_settings_v1>() as u32;
     let (level, stderr) = match config.kernel_log {
@@ -1732,6 +1741,14 @@ fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, K
         .unwrap_or_default();
     settings.kg_service_executable = view(&kg_service);
     settings.state_dir = view(&state_dir);
+    if !sys::set_runtime_settings_sessions_dir(&mut settings, view(&sessions_dir))
+        && config.sessions_dir.is_some()
+    {
+        return Err(KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
+            detail: "--sessions-dir requires AgentCore ABI revision 34 or newer".to_string(),
+        });
+    }
     settings.signal_policy_code = raw::METASK_AGENTCORE_SIGNAL_POLICY_SIGPIPE_IGNORED;
     settings.telemetry_code = raw::METASK_AGENTCORE_TELEMETRY_OFF;
     settings.install_layout_code = if config.install_layout {
@@ -2080,6 +2097,10 @@ impl Kernel for RealKernel {
 
     fn state_root(&self) -> Option<PathBuf> {
         Some(self.config.state_dir.clone())
+    }
+
+    fn sessions_root(&self) -> Option<PathBuf> {
+        self.config.sessions_dir.clone()
     }
 
     fn export_session(&mut self, dest_dir: &std::path::Path) -> Result<Option<String>, String> {

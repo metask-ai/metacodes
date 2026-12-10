@@ -7,3 +7,22 @@
 )]
 
 include!(concat!(env!("OUT_DIR"), "/agentcore_sdk.rs"));
+
+pub const SUPPORTS_SESSIONS_DIR: bool = cfg!(agentcore_has_sessions_dir);
+
+#[cfg(agentcore_has_sessions_dir)]
+pub fn set_runtime_settings_sessions_dir(
+    settings: &mut raw::metask_agentcore_runtime_settings_v1,
+    sessions_dir: raw::metask_agentcore_bytes_view_v1,
+) -> bool {
+    settings.sessions_dir = sessions_dir;
+    true
+}
+
+#[cfg(not(agentcore_has_sessions_dir))]
+pub fn set_runtime_settings_sessions_dir(
+    _settings: &mut raw::metask_agentcore_runtime_settings_v1,
+    _sessions_dir: raw::metask_agentcore_bytes_view_v1,
+) -> bool {
+    false
+}

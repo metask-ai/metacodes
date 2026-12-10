@@ -575,6 +575,7 @@ pub const Options = struct {
     /// Session directory that owns recoverable tool-result artifacts. The
     /// artifact envelope never exposes this path to the model.
     artifact_root: []const u8 = "",
+    earlier_artifact_root: []const u8 = "",
     /// When set to a Metask protocol name, each accepted gateway stream emits
     /// one billing-ledger record at completion. Null keeps synthetic/providers
     /// and legacy API-key sessions unchanged.

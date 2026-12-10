@@ -33,6 +33,7 @@ fn envNonEmpty(name: [*:0]const u8) ?[]const u8 {
 var home_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var temp_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var state_home_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
+var sessions_dir_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var codex_home_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var launcher_utf8: if (is_windows) [std.fs.max_path_bytes]u8 else void = undefined;
 var invoked_command_utf8: if (is_windows) [256]u8 else void = undefined;
@@ -63,6 +64,11 @@ pub fn homeDir() ?[]const u8 {
 pub fn metacodesHomeEnv() ?[]const u8 {
     if (is_windows) return envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral("METACODES_HOME"), &state_home_utf8);
     return envNonEmpty("METACODES_HOME");
+}
+
+pub fn metacodesSessionsDirEnv() ?[]const u8 {
+    if (is_windows) return envNonEmptyW(std.unicode.utf8ToUtf16LeStringLiteral("METACODES_SESSIONS_DIR"), &sessions_dir_utf8);
+    return envNonEmpty("METACODES_SESSIONS_DIR");
 }
 
 /// `CODEX_HOME`(Codex CLI 的配置根,缺省 `~/.codex`),UTF-8;空值=未设。只用于读取

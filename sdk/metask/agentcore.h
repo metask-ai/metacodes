@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #if !defined(UINTPTR_MAX) || !defined(UINT64_MAX) || UINTPTR_MAX != UINT64_MAX
-#error "AgentCore ABI v1 revision 33 requires a 64-bit pointer ABI"
+#error "AgentCore ABI v1 revision 34 requires a 64-bit pointer ABI"
 #endif
 
 #ifdef __cplusplus
@@ -13,12 +13,12 @@ extern "C" {
 #endif
 
 /* sdk/zig/types.zig is the normative fixed-layout schema. This header is its
- * Revision 33 C projection; sdk/rust/src/raw.rs is generated from this file.
+ * Revision 34 C projection; sdk/rust/src/raw.rs is generated from this file.
  * AgentCore ABI v1 remains experimental. Consumers pin an exact bundle and
  * must validate the exact root and mandatory child-table layouts together. */
 #define METASK_AGENTCORE_ABI_V1 1u
 #define METASK_AGENTCORE_ABI_V1_EXTENSIONS 0x00010001u
-#define METASK_AGENTCORE_ABI_REVISION 33u
+#define METASK_AGENTCORE_ABI_REVISION 34u
 
 #define METASK_AGENTCORE_STATUS_OK 0u
 #define METASK_AGENTCORE_STATUS_INVALID_ARGUMENT 1u
@@ -626,6 +626,10 @@ typedef struct {
  *   to stderr, as a Host that draws on the terminal needs.
  * - state_dir: empty resolves the state root from the environment; otherwise
  *   the absolute state root the library reads and writes.
+ * - sessions_dir: empty resolves the saved-session root from
+ *   METACODES_SESSIONS_DIR and falls back to the resolved state root;
+ *   otherwise the absolute root where saved sessions and their transcripts,
+ *   locks, journals, spans, and artifacts are stored.
  * - model_prices: the configured price table; zero entries install none.
  * - install_layout_code: INSTALL_LAYOUT_RELEASE resolves bundled executables
  *   (ripgrep) beside the executable before PATH.
@@ -656,6 +660,7 @@ typedef struct {
     uint32_t telemetry_code;
     metask_agentcore_bytes_view_v1 kg_service_executable;
     metask_agentcore_bytes_view_v1 writer_product;
+    metask_agentcore_bytes_view_v1 sessions_dir;
 } metask_agentcore_runtime_settings_v1;
 
 typedef struct {
@@ -1396,7 +1401,7 @@ typedef uint32_t (*metask_agentcore_json_keyed_request_fn_v1)(
 typedef void (*metask_agentcore_buffer_release_fn_v1)(
     metask_agentcore_owned_bytes_v1 *);
 
-/* Function-table order is fixed within Revision 33. No earlier revision layout
+/* Function-table order is fixed within Revision 34. No earlier revision layout
  * is accepted, probed, aliased, or dispatched. */
 typedef struct metask_agentcore_runtime_api_v1 {
     uint32_t struct_size;
@@ -1877,8 +1882,8 @@ metask_agentcore_owned_bytes_v1_release(
 #define METASK_AGENTCORE_ASSERT_OFFSET(type, field, offset) \
     METASK_AGENTCORE_STATIC_ASSERT(offsetof(type, field) == (offset), #type "." #field " offset")
 
-METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_ABI_REVISION == 33u,
-                               "AgentCore revision 33");
+METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_ABI_REVISION == 34u,
+                               "AgentCore revision 34");
 METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_MCP_NEGOTIATION_AUTO == 1u,
                                "MCP auto code");
 METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_MCP_NEGOTIATION_MODERN_ONLY == 2u,
@@ -1911,7 +1916,7 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_configuration_v1, 64);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_apply_report_v1, 64);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_catalog_limits_v1, 64);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_config_v1, 96);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_settings_v1, 120);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_settings_v1, 136);
 METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_PREVIEW_ALL ==
                                    (METASK_AGENTCORE_PREVIEW_EXECUTE_CODE | METASK_AGENTCORE_PREVIEW_TEAMWORK |
                                     METASK_AGENTCORE_PREVIEW_COMMENT_GUARD |
@@ -2016,6 +2021,7 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, signal_poli
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, telemetry_code, 84);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, kg_service_executable, 88);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, writer_product, 104);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_runtime_settings_v1, sessions_dir, 120);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_model_price_v1, model, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_model_price_v1, input_per_mtok, 24);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_model_price_v1, cache_write_per_mtok, 48);

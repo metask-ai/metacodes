@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const ABI_REVISION = 33;
+const ABI_REVISION = 34;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
@@ -266,10 +266,14 @@ class AgentCoreError extends Error {
 
 class Runtime {
   /**
-   * @param {{tools?: string[], hostTools?: object[], library?: string, preview?: boolean}} [options]
+   * @param {{tools?: string[], hostTools?: object[], library?: string, preview?: boolean, sessionsDir?: string}} [options]
    */
-  constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false } = {}) {
+  constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, sessionsDir } = {}) {
     if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
+    if (sessionsDir !== undefined && typeof sessionsDir !== 'string') {
+      throw new TypeError('sessionsDir must be a string');
+    }
+    const resolvedSessionsDir = sessionsDir ? path.resolve(sessionsDir) : '';
     if (preview) tools = [...new Set([...tools, 'ExecuteCode'])];
     const unknown = tools.filter((name) => !BUILTIN_TOOLS.includes(name));
     if (unknown.length) throw new Error(`unknown built-in tools: ${unknown.join(', ')}`);
@@ -284,7 +288,7 @@ class Runtime {
     }));
     this._handle = this._native.runtimeCreate(this.tools, specs, (kind, handle, index, args) => {
       this._dispatchTool(handle, index, args);
-    }, preview);
+    }, preview, resolvedSessionsDir);
   }
 
   _dispatchTool(handle, index, args) {
@@ -335,6 +339,7 @@ class Session {
       workspaceHome = '',
       newSessionId = '',
       initialGoalJson = '',
+      persistTranscript = false,
       diagnosticEvents = false,
       extendedEvents = false,
       hasPendingInput,
@@ -350,6 +355,9 @@ class Session {
       onUiRequest,
     } = options;
     const capabilities = copyCapabilities(modelCapabilities);
+    if (typeof persistTranscript !== 'boolean') {
+      throw new TypeError('persistTranscript must be a boolean');
+    }
     if (typeof diagnosticEvents !== 'boolean' || typeof extendedEvents !== 'boolean') {
       throw new TypeError('diagnosticEvents and extendedEvents must be booleans');
     }
@@ -402,6 +410,7 @@ class Session {
         workspaceHome: workspaceHome ? path.resolve(workspaceHome) : '',
         newSessionId,
         initialGoalJson,
+        persistTranscript: persistTranscript ? 1 : 0,
         callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0),
         pendingInputEnabled: hasPendingInput ? 1 : 0,
         model,

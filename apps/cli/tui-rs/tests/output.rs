@@ -619,15 +619,19 @@ fn resume_hint_matches_the_zig_exit_lines() {
     use metacodes_tui::app::run::resume_hint;
     let id = "019a2b3c4d5e6f7a8b9c0d1e";
     assert_eq!(
-        resume_hint(id, None, true),
+        resume_hint(id, None, None, true),
         "\n\x1b[2mResume this session with:\x1b[0m\n\x1b[2mmetacodes --resume 019a2b3c4d5e6f7a8b9c0d1e\x1b[0m\n"
     );
     assert_eq!(
-        resume_hint(id, Some("/srv/state"), false),
+        resume_hint(id, Some("/srv/state"), None, false),
         "\nResume this session with:\nmetacodes --state-dir /srv/state --resume 019a2b3c4d5e6f7a8b9c0d1e\n"
     );
     assert_eq!(
-        resume_hint(id, Some("/home/a b/it's $HOME"), false),
+        resume_hint(id, Some("/srv/state"), Some("/srv/shared sessions"), false),
+        "\nResume this session with:\nmetacodes --state-dir /srv/state --sessions-dir '/srv/shared sessions' --resume 019a2b3c4d5e6f7a8b9c0d1e\n"
+    );
+    assert_eq!(
+        resume_hint(id, Some("/home/a b/it's $HOME"), None, false),
         "\nResume this session with:\nmetacodes --state-dir '/home/a b/it'\\''s $HOME' --resume 019a2b3c4d5e6f7a8b9c0d1e\n"
     );
 }

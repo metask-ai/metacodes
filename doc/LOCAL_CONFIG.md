@@ -34,6 +34,15 @@ file is `.env` in it.
 | A build run from a checkout, or an install older than install records | `~/.metacodes/.env` |
 | `--state-dir <dir>`, or `METACODES_HOME=<dir>` | `<dir>/.env` |
 
+Saved sessions (`projects/<cwd hash>/<session id>/`, including `meta.json`,
+`transcript.jsonl`, `session.lock`, `spans.jsonl`, and session `tool-results/`
+artifacts) default to the resolved state root, and can be separated from
+product configuration and credentials with `--sessions-dir <dir>` or
+`METACODES_SESSIONS_DIR=<dir>` (CLI precedence: `--sessions-dir` >
+`METACODES_SESSIONS_DIR` > resolved state root). Credentials, `.env`,
+`config.json`, MCP configuration, `models.toml`, TinyKG (`kg/`), and `memory/`
+stay under the state root.
+
 Side-by-side installs keep separate files. MetaWork keeps its own state
 elsewhere; only the per-session tool-output files of its AgentCore host land
 in `~/.metacodes/agentcore/sessions/`.

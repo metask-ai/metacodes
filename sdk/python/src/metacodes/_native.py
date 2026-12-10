@@ -17,7 +17,7 @@ from typing import Optional
 
 ABI_V1 = 1
 ABI_V1_EXTENSIONS = 0x00010001
-ABI_REVISION = 33
+ABI_REVISION = 34
 
 # Status codes (METASK_AGENTCORE_STATUS_*).
 STATUS_NAMES = {
@@ -263,6 +263,7 @@ class RuntimeSettings(ctypes.Structure):
         ("telemetry_code", ctypes.c_uint32),
         ("kg_service_executable", BytesView),
         ("writer_product", BytesView),
+        ("sessions_dir", BytesView),
     ]
 
 

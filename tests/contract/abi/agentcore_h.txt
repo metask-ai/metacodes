@@ -1,4 +1,4 @@
-agentcore.h sha256 7f1e274b89f693d2e2e8537b48682ac96d86441ff899efdfef6f808e76a85a86
+agentcore.h sha256 6aec235f78d547274fd0ee458668543e3640eb7864e8dbddeaf95bcb25610dc4
 
 opaque metask_agentcore_runtime
 
@@ -172,7 +172,7 @@ struct metask_agentcore_model_price_v1 size 72 align 8
     48   8 cache_write_per_mtok: f64
     56  16 reserved: [2]u64
 
-struct metask_agentcore_runtime_settings_v1 size 120 align 8
+struct metask_agentcore_runtime_settings_v1 size 136 align 8
      0   4 struct_size: u32
      4   4 log_level_code: u32
      8  16 log_modules: metask_agentcore_bytes_view_v1
@@ -186,6 +186,7 @@ struct metask_agentcore_runtime_settings_v1 size 120 align 8
     84   4 telemetry_code: u32
     88  16 kg_service_executable: metask_agentcore_bytes_view_v1
    104  16 writer_product: metask_agentcore_bytes_view_v1
+   120  16 sessions_dir: metask_agentcore_bytes_view_v1
 
 struct metask_agentcore_runtime_config_v1 size 96 align 8
      0   4 struct_size: u32
@@ -873,7 +874,7 @@ fn metask_agentcore_owned_bytes_v1_release: fn ([*c]const metask_agentcore_api_v
 const METASK_AGENTCORE_H: *const [0]u8
 const METASK_AGENTCORE_ABI_V1 = 1
 const METASK_AGENTCORE_ABI_V1_EXTENSIONS = 65537
-const METASK_AGENTCORE_ABI_REVISION = 33
+const METASK_AGENTCORE_ABI_REVISION = 34
 const METASK_AGENTCORE_STATUS_OK = 0
 const METASK_AGENTCORE_STATUS_INVALID_ARGUMENT = 1
 const METASK_AGENTCORE_STATUS_OUT_OF_MEMORY = 2

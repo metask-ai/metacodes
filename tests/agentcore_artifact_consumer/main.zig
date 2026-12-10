@@ -21,7 +21,7 @@ fn readGoal(
 }
 
 comptime {
-    if (wire.ABI_REVISION != 33 or
+    if (wire.ABI_REVISION != 34 or
         wire.MAX_STREAM_RETRY_BUDGET_V1 != 8 or
         wire.MAX_CREDENTIAL_BYTES_V1 != 16 * 1024 or
         wire.MAX_SUBMITTED_INPUTS_V1 != 64 or
@@ -766,6 +766,8 @@ pub fn main(init: std.process.Init) !void {
     plugin_config.host_stream_tool_count = 1;
     const state_dir = try std.fs.path.join(a, &.{ workspace, "state" });
     try std.Io.Dir.cwd().createDirPath(init.io, state_dir);
+    const sessions_dir = try std.fs.path.join(a, &.{ workspace, "sessions" });
+    try std.Io.Dir.cwd().createDirPath(init.io, sessions_dir);
     const log_path = try std.fs.path.join(a, &.{ workspace, "agentcore.log" });
     var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
     settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
@@ -773,6 +775,7 @@ pub fn main(init: std.process.Init) !void {
     settings.log_file = sdk.bytesView(log_path);
     settings.log_stderr_code = wire.LOG_STDERR_SUPPRESSED;
     settings.state_dir = sdk.bytesView(state_dir);
+    settings.sessions_dir = sdk.bytesView(sessions_dir);
     settings.signal_policy_code = wire.SIGNAL_POLICY_SIGPIPE_IGNORED;
     runtime_config.settings = &settings;
     api.runtime().lockProcessSpawn()();
@@ -799,7 +802,7 @@ pub fn main(init: std.process.Init) !void {
     try exerciseAuth(a, api, runtime.?, state_dir);
     try exerciseProvider(a, api, runtime.?, state_dir);
     try exerciseManagement(a, api, runtime.?);
-    try exerciseHistory(a, init.io, api, runtime.?, workspace);
+    try exerciseHistory(a, init.io, api, runtime.?, workspace, state_dir, sessions_dir);
     var mcp_configuration = std.mem.zeroes(wire.McpConfigurationV1);
     mcp_configuration.struct_size = @sizeOf(wire.McpConfigurationV1);
     mcp_configuration.desired_revision = 1;
@@ -1392,7 +1395,7 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus(.ok, api.runtime().destroy()(runtime, &diagnostic), diagnostic);
     runtime = null;
 
-    std.debug.print("AgentCore source-free consumer: Revision 33 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions, knowledge graph status and teamwork snapshots, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
+    std.debug.print("AgentCore source-free consumer: Revision 34 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions, knowledge graph status and teamwork snapshots, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
 }
 
 /// Revision 25 (#336): one Session's provider credential, rotated twice
@@ -1670,7 +1673,15 @@ fn exerciseProvider(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.RuntimeHa
     if (!(try authJson(a, api, &out)).object.get("definition").?.bool) return error.CustomProviderNotRemoved;
 }
 
-fn exerciseHistory(a: std.mem.Allocator, io: std.Io, api: sdk.Api, runtime: *wire.RuntimeHandle, workspace: []const u8) !void {
+fn exerciseHistory(
+    a: std.mem.Allocator,
+    io: std.Io,
+    api: sdk.Api,
+    runtime: *wire.RuntimeHandle,
+    workspace: []const u8,
+    state_dir: []const u8,
+    sessions_dir: []const u8,
+) !void {
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
     defer api.bufferRelease()(&diagnostic);
     var out = std.mem.zeroes(wire.OwnedBytesV1);
@@ -1688,7 +1699,7 @@ fn exerciseHistory(a: std.mem.Allocator, io: std.Io, api: sdk.Api, runtime: *wir
     try expectStatus(.invalid_argument, api.transcript().deleteSession()(runtime, sdk.bytesView(delete_request.written()), &out, &diagnostic), diagnostic);
     const delete_missing = try authJson(a, api, &out);
     if (!std.mem.eql(u8, delete_missing.object.get("error").?.string, "session_not_found")) return error.TranscriptDeleteNotRefused;
-    try exerciseSessionBundle(a, io, api, runtime, workspace);
+    try exerciseSessionBundle(a, io, api, runtime, workspace, state_dir, sessions_dir);
     try expectStatus(.ok, api.kg().status()(runtime, sdk.bytesView(request.written()), &out, &diagnostic), diagnostic);
     const kg = try authJson(a, api, &out);
     if (kg.object.get("ready").? != .bool) return error.KgStatusMissing;
@@ -1728,7 +1739,15 @@ fn exerciseManagement(a: std.mem.Allocator, api: sdk.Api, runtime: *wire.Runtime
     api.bufferRelease()(&out);
 }
 
-fn exerciseSessionBundle(a: std.mem.Allocator, io: std.Io, api: sdk.Api, runtime: *wire.RuntimeHandle, workspace: []const u8) !void {
+fn exerciseSessionBundle(
+    a: std.mem.Allocator,
+    io: std.Io,
+    api: sdk.Api,
+    runtime: *wire.RuntimeHandle,
+    workspace: []const u8,
+    state_dir: []const u8,
+    sessions_dir: []const u8,
+) !void {
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
     defer api.bufferRelease()(&diagnostic);
     var out = std.mem.zeroes(wire.OwnedBytesV1);
@@ -1759,6 +1778,13 @@ fn exerciseSessionBundle(a: std.mem.Allocator, io: std.Io, api: sdk.Api, runtime
     if (!std.mem.eql(u8, imported.object.get("title").?.string, "[FB-20261205-CONSUMER] reproduce me")) return error.ImportedTitleMismatch;
     if (!std.mem.eql(u8, imported.object.get("model").?.string, "reported-model")) return error.ImportedModelMismatch;
     if (imported.object.get("message_count").?.integer != 2) return error.ImportedCountMismatch;
+
+    const sessions_projects = try std.fs.path.join(a, &.{ sessions_dir, "projects" });
+    std.Io.Dir.cwd().access(io, sessions_projects, .{}) catch return error.ImportedSessionMissingFromSessionsDir;
+    const state_projects = try std.fs.path.join(a, &.{ state_dir, "projects" });
+    if (std.Io.Dir.cwd().access(io, state_projects, .{})) |_| {
+        return error.ImportedSessionLeakedToStateDir;
+    } else |_| {}
 
     var read_request: std.Io.Writer.Allocating = .init(a);
     try read_request.writer.writeAll("{\"cwd\":");
