@@ -56,6 +56,7 @@ const state = { auto: true, countdown: POLL_S, timer: null, busy: false, overvie
   selfBoardSelection: new Map(),
   pillarMatrixModel: 'all', baselineExpanded: false,
   compareBaseline: null, compareFilter: 'all', compareSearch: '',
+  scheduleEditorOpen: false, scheduleDraft: null,
   traceState: {}, traceTrialCache: new Map(), traceSeq: 0 };
 
 function priceParam(isBoard) {
@@ -1117,19 +1118,26 @@ async function stopProfile(b, button) {
   catch (error) { button.disabled = false; setConnection(false, error.message); }
 }
 const ITEM_ACTIONS = {
+  start_now: { label: '立即开始', ask: null },
   cancel: { label: '取消', ask: '取消这个评测集？它不再运行，队列里的其他评测集照常运行。' },
   stop: { label: '停止', ask: '停止这个评测集？已经跑完的题保留结果，队列接着运行下一个评测集。' },
   resume: { label: '继续', ask: null },
   run: { label: '运行', ask: null },
 };
+function isFutureIso(iso) {
+  if (!iso) return false;
+  const ts = Date.parse(iso);
+  return !Number.isNaN(ts) && ts > Date.now();
+}
 function itemActions(b, index) {
   const item = b.items[index];
   const hasProgress = Boolean(item.run || item.resumed_runs?.length);
-  const names = item.status === 'pending' ? ['cancel'] : item.status === 'running' ? ['stop']
+  const names = item.status === 'pending' ? (isFutureIso(item.start_at) ? ['start_now', 'cancel'] : ['cancel'])
+    : item.status === 'running' ? ['stop']
     : (['cancelled', 'interrupted', 'failed'].includes(item.status) && hasProgress)
       || (item.status === 'skipped' && item.resumed_runs?.length) ? ['resume', 'run'] : ['run'];
   return names.map((name) => h('button', { type: 'button', class: 'button',
-    title: { resume: '只运行还没跑完的题', run: '把这个评测集的题全部再运行一次' }[name] || null,
+    title: { start_now: '取消预约等待，立即进入运行队列', resume: '只运行还没跑完的题', run: '把这个评测集的题全部再运行一次' }[name] || null,
     onclick: async (event) => {
       event.stopPropagation();
       const button = event.currentTarget;
@@ -1402,7 +1410,21 @@ const agentName = (p) => agentLabels.get(agentKey(p)) || p.harness?.name || prof
 const agentVersion = (p) => p.harness?.version || versionLabel(p) || profileName(p);
 const sliceKey = ({ p, model }) => JSON.stringify([p.id, model]);
 
-function agentQueue(pairs, compare, redraw, toggleComparison) {
+function profileStatusLabel(p, scheduleStatus) {
+  const items = p.items || [];
+  if (items.some((i) => i.status === 'running' && i.pause_requested)) return '正在暂停';
+  if (p.status === 'queued') {
+    const pending = items.filter((i) => i.status === 'pending');
+    const scheduled = pending.map((i) => i.start_at).filter(isFutureIso).sort();
+    if (pending.length && scheduled.length === pending.length) return `预约于 ${when(scheduled[0])}`;
+    if (scheduleStatus && !scheduleStatus.running_allowed) {
+      return scheduleStatus.mode === 'window_paused' ? '忙时暂停' : '已暂停';
+    }
+  }
+  return PROFILE_STATUS[p.status] || p.status || '未知';
+}
+
+function agentQueue(pairs, compare, redraw, toggleComparison, scheduleStatus) {
   const agents = new Map();
   for (const pair of pairs) {
     const key = agentKey(pair.p);
@@ -1439,6 +1461,10 @@ function agentQueue(pairs, compare, redraw, toggleComparison) {
       h('button', { class: 'home-link', onclick: () => open('all'), text: name }),
       h('small', { class: 'muted', text: versions.size + ' 个版本' })), picker);
     const active = profileActive(p);
+    const pausedLook = active && (
+      (p.items || []).some((i) => i.status === 'running' && i.pause_requested)
+      || (p.status === 'queued' && scheduleStatus && !scheduleStatus.running_allowed)
+    );
     const result = (suite, title, summary) => {
       const headline = suiteRateHeadline(summary);
       return h('button', { class: 'home-result', onclick: () => open(suite), title },
@@ -1453,7 +1479,7 @@ function agentQueue(pairs, compare, redraw, toggleComparison) {
     const summary = profileSliceSummary(p, model);
     if (!p.by_suite?.length && summary.trials > 0) scores.push(result('all', '有效通过率', summary));
     const node = h('article', { class: 'home-lane-row' }, identity,
-      h('div', { class: 'home-progress' }, h('span', { class: 'home-status' + (active ? ' acc' : ''), text: PROFILE_STATUS[p.status] || p.status || '未知' }),
+      h('div', { class: 'home-progress' }, h('span', { class: 'home-status' + (pausedLook ? ' paused' : active ? ' acc' : ''), text: profileStatusLabel(p, scheduleStatus) }),
         !active && running ? h('small', { class: 'muted', text: agentVersion(running.p) + ' 在队列中' }) : null,
         active && p.progress?.planned ? h('span', { class: 'mono', title: '当前版本所有模型的进度', text: progressText(p) }) : null,
         active && p.progress?.planned ? h('progress', { max: p.progress.planned, value: p.progress.done, 'aria-label': '当前版本已完成 trial' }) : null),
@@ -1473,7 +1499,7 @@ async function renderOverview() {
   navCurrent('overview');
   $('#title').textContent = 'Profiles';
   crumbs([]);
-  const { profiles, jobs, runs, can_run: canRun, pricing, concurrency_setting: concurrencySetting, global_auto_rerun: globalAutoRerun } = await api(withPrice('/api/jobs'));
+  const { profiles, jobs, runs, can_run: canRun, pricing, concurrency_setting: concurrencySetting, global_auto_rerun: globalAutoRerun, schedule_status: scheduleStatus } = await api(withPrice('/api/jobs'));
   state.live = profiles.some(profileActive) || jobs.some((j) => j.running) || runs.some((r) => ['queued', 'starting', 'running', 'cancelling'].includes(r.status));
   $('#create-run').hidden = !canRun;
   const knownIds = new Set(profiles.map((p) => p.id));
@@ -1555,6 +1581,7 @@ async function renderOverview() {
         ? '按模型分表 · 每项指标均给出判断与下一步，点击直达对应问题题'
         : `成本口径：${pricing?.label || PRICE_LABELS[state.priceSchedule]} · 点击任意指标或评测集直达问题题`,
     ) : null;
+    const schedPanel = scheduleStatus ? scheduleBar(scheduleStatus, canRun, redraw) : null;
     const concurrencyBar = concurrencySetting ? h('div', { class: 'concurrency-bar' }, h('span', { class: 'muted', text: '全局并发数' }),
       concurrencyControl(concurrencySetting, canRun, redraw),
       autoRerunControl(globalAutoRerun, canRun)) : null;
@@ -1592,7 +1619,7 @@ async function renderOverview() {
           if (checked) state.selected.add(id);
           else state.selected.delete(id);
           redraw();
-        }));
+        }, scheduleStatus));
         return;
       }
       const groups = activeModelKeys.map((modelKey) => ({
@@ -1769,7 +1796,7 @@ async function renderOverview() {
       }));
     }
     drawMatrix();
-    return [concurrencyBar, indexBar, legendStrip, dock, matrixWrap, legacy];
+    return [schedPanel, concurrencyBar, indexBar, legendStrip, dock, matrixWrap, legacy];
   });
 }
 
@@ -2272,11 +2299,18 @@ async function renderProfile(id) {
         statusPills),
       diagnostics);
 
+    const schedMeta = b.schedule_status ? scheduleMeta(b.schedule_status) : null;
+    const statusLabel = profileStatusLabel(b, b.schedule_status);
+    const showSchedTag = Boolean(schedMeta && (b.schedule_status.paused || b.schedule_status.schedule?.enabled)
+      && (!latestGroup || statusLabel !== schedMeta.label));
     const jobsStrip = h('section', { class: 'jobs-strip' },
       h('div', { class: 'jobs-strip-left' },
-        h('span', { class: profileActive(b) ? 'tag acc' : 'tag' },
-          profileActive(b) ? h('i', { class: 'live-dot' }) : null,
-          latestGroup ? `${latestGroup.label} · ${PROFILE_STATUS[b.status] || b.status}` : `${groups.length} 个作业`),
+        h('span', { class: profileActive(b) ? (b.schedule_status && !b.schedule_status.running_allowed ? 'tag warn' : 'tag acc') : 'tag',
+          title: schedMeta && latestGroup && statusLabel === schedMeta.label ? schedMeta.detail : null },
+          profileActive(b) && (!b.schedule_status || b.schedule_status.running_allowed) ? h('i', { class: 'live-dot' }) : null,
+          latestGroup ? `${latestGroup.label} · ${statusLabel}` : `${groups.length} 个作业`),
+        showSchedTag
+          ? h('span', { class: 'tag ' + schedMeta.cls, title: schedMeta.detail, text: schedMeta.label }) : null,
         ...activeProg,
         h('span', { class: 'muted', style: 'font-size:12px', text: [
           pendingItems ? `队列剩余 ${pendingItems} 项` : `共 ${groups.length} 个作业`,
@@ -2285,6 +2319,8 @@ async function renderProfile(id) {
           `自动重跑：${(b.global_auto_rerun || b.auto_rerun_invalid) ? '开' : '关'}`,
         ].filter(Boolean).join(' · ') })),
       h('div', { class: 'row-actions', style: 'flex-wrap:wrap' },
+        b.can_run && b.schedule_status && (profileActive(b) || !b.schedule_status.running_allowed)
+          ? scheduleActionButtons(b.schedule_status, b.can_run) : null,
         canRerunInvalid(b)
           ? h('button', { type: 'button', class: 'button sm', onclick: (event) => rerunInvalid(b, event.currentTarget) }, '重跑无效的题') : null,
         b.can_run ? h('button', { type: 'button', class: 'button primary sm', onclick: () => createProfileJob(b) }, '创建作业') : null,
@@ -2381,7 +2417,15 @@ async function renderProfile(id) {
               item.auto_rerun ? `自动重跑无效的题 第 ${item.auto_rerun} 轮` : null,
               skippedFeatures(b, item).length ? `本次未开启 ${skippedFeatures(b, item).join(', ')}` : null].filter(Boolean).join(' · ') })),
           h('td', { text: item.model || '—' }),
-          h('td', {}, h('span', { text: item.status === 'running' && item.cancel_requested ? '正在停止' : ITEM_STATUS[item.status] || item.status }), item.error ? h('span', { class: 'sub flag', text: item.error }) : null,
+          h('td', {},
+            h('span', { text: item.status === 'running' && item.cancel_requested ? '正在停止'
+              : item.status === 'running' && item.pause_requested ? '正在暂停'
+              : item.status === 'pending' && isFutureIso(item.start_at) ? '预约等待'
+              : item.status === 'pending' && b.schedule_status && !b.schedule_status.running_allowed
+                ? (b.schedule_status.mode === 'window_paused' ? '忙时暂停' : '已暂停')
+              : ITEM_STATUS[item.status] || item.status }),
+            item.status === 'pending' && isFutureIso(item.start_at) ? h('span', { class: 'sub', text: '预约于 ' + when(item.start_at) }) : null,
+            item.error ? h('span', { class: 'sub flag', text: item.error }) : null,
             item.auto_rerun_error ? h('span', { class: 'sub flag', text: item.auto_rerun_error }) : null),
           h('td', { class: 'num', text: js ? `${js.trials - js.counts.running} / ${j.planned}` : `0 / ${(item.tasks || []).length * (item.attempts || 1)}` }),
           h('td', {}, js ? outcomeBar(js.counts, js.trials) : dash()),
@@ -2396,6 +2440,8 @@ async function renderProfile(id) {
         h('tbody', {}, rows.length ? rows : h('tr', {}, h('td', { colspan: itemHeads.length, class: 'empty', text: empty })))));
       const submissions = panel('作业队列', groups.length + ' 个', h('div', {}, groups.map((group) => {
         const active = group.entries.some(({ item }) => ['pending', 'running'].includes(item.status));
+        const scheduledTimes = group.entries.filter(({ item }) => item.status === 'pending' && isFutureIso(item.start_at))
+          .map(({ item }) => item.start_at).sort();
         const controlFor = (action, label, question) => h('button', { type: 'button', class: 'button', onclick: async (event) => {
           if (question && !confirm(question)) return;
           const control = event.currentTarget;
@@ -2404,12 +2450,18 @@ async function renderProfile(id) {
           catch (error) { control.disabled = false; setConnection(false, error.message); }
         } }, label);
         const controls = b.can_run ? h('div', { class: 'row-actions' }, active
-          ? controlFor('cancel', '取消作业', '取消' + group.label + '里的所有等待中和运行中评测？')
+          ? [scheduledTimes.length ? controlFor('start_now', '立即开始') : null,
+            controlFor('cancel', '取消作业', '取消' + group.label + '里的所有等待中和运行中评测？')]
           : [controlFor('run', '重新运行作业'), controlFor('delete', '删除作业', '从 Profile 删除' + group.label + '及其全部评测记录？已有运行结果将保留。')]) : null;
         const first = group.entries[0].item;
         const batch = (b.batches || []).includes(group.id) ? link('#/batch/' + encodeURIComponent(group.id), '同批多 harness 对比 →') : null;
         return h('article', { class: 'submission' }, h('div', { class: 'panel-heading' },
-          h('h3', {}, group.label, h('small', { class: 'muted', text: [when(first.queued_at), first.executor, group.entries.length + ' 项评测'].filter(Boolean).join(' · ') })),
+          h('h3', {}, group.label, h('small', { class: 'muted', text: [
+            when(first.queued_at),
+            scheduledTimes.length ? '预约于 ' + when(scheduledTimes[0]) : null,
+            first.executor,
+            group.entries.length + ' 项评测',
+          ].filter(Boolean).join(' · ') })),
           h('div', { class: 'row-actions' }, batch, controls)), itemTable(group.entries.map(({ item, index }) => itemRow(item, index)), ''));
       })));
       return h('div', { class: 'profile-expanded' },
@@ -2592,6 +2644,204 @@ function autoRerunControl(enabled, canRun, profile) {
     } catch (error) { input.checked = !input.checked; input.disabled = false; feedback.textContent = error.message; }
   });
   return h('label', { class: 'check' }, input, h('span', { text: label }), feedback);
+}
+
+const WEEKDAY_LABELS = ['一', '二', '三', '四', '五', '六', '日'];
+const SCHEDULE_TIMEZONES = ['local', 'Asia/Shanghai', 'UTC', 'America/Los_Angeles', 'America/New_York', 'Europe/London'];
+const SCHEDULE_PRESETS = [
+  { label: '每晚闲时 22:00–08:00', windows: [{ days: [0, 1, 2, 3, 4, 5, 6], start: '22:00', end: '08:00' }] },
+  { label: '凌晨低谷 00:00–08:00', windows: [{ days: [0, 1, 2, 3, 4, 5, 6], start: '00:00', end: '08:00' }] },
+  { label: '工作日夜间 + 周末全天', windows: [
+    { days: [0, 1, 2, 3, 4], start: '22:00', end: '08:00' },
+    { days: [5, 6], start: '00:00', end: '24:00' },
+  ] },
+];
+
+function formatDays(days) {
+  const sorted = [...new Set(days || [])].sort((a, b) => a - b);
+  if (sorted.length === 7) return '每天';
+  if (sorted.join(',') === '0,1,2,3,4') return '工作日';
+  if (sorted.join(',') === '5,6') return '周末';
+  return '周' + sorted.map((d) => WEEKDAY_LABELS[d] || '').join('、');
+}
+
+function windowsSummary(sched) {
+  const list = sched?.windows || [];
+  if (!list.length) return '未设置时段';
+  return list.map((w) => {
+    const span = w.start === '00:00' && w.end === '24:00' ? '全天' : `${w.start}–${w.end}`;
+    return `${formatDays(w.days)} ${span}`;
+  }).join('；');
+}
+
+function scheduleMeta(ss) {
+  if (!ss) return { label: '队列运行中', cls: 'pos', detail: '' };
+  const tz = ss.resolved_timezone || ss.schedule?.timezone || 'local';
+  const summary = windowsSummary(ss.schedule);
+  if (ss.mode === 'paused') {
+    const schedPart = ss.schedule?.enabled ? ` · 闲时计划（${tz}）：${summary}` : '';
+    const extra = ss.schedule?.enabled && !ss.in_window && ss.next_resume_at
+      ? `（当前忙时，下次闲时 ${when(ss.next_resume_at)}）`
+      : '';
+    return { label: '已暂停', cls: 'warn', detail: `手动暂停中 · 已完成 trial 保留，点击「一键继续」从断点恢复${schedPart}${extra}` };
+  }
+  if (ss.mode === 'window_paused') {
+    const next = ss.next_resume_at ? `下次闲时恢复：${when(ss.next_resume_at)}` : '等待闲时窗口';
+    return { label: '忙时暂停', cls: 'warn', detail: `闲时计划（${tz}）：${summary} · ${next}` };
+  }
+  if (ss.mode === 'window_override') {
+    const until = ss.override_until ? `直到 ${when(ss.override_until)}` : '';
+    return { label: '临时继续中', cls: 'acc', detail: `当前临时突破忙时运行${until ? '，' + until : ''} · 之后自动恢复按闲时计划执行` };
+  }
+  if (ss.mode === 'window_open') {
+    const next = ss.next_pause_at ? ` · 下次忙时暂停：${when(ss.next_pause_at)}` : '';
+    return { label: '闲时运行中', cls: 'pos', detail: `闲时计划（${tz}）：${summary}${next}` };
+  }
+  return { label: '队列运行中', cls: 'pos', detail: '不限时段运行 · 支持一键暂停 / 继续与闲时自动调度' };
+}
+
+function scheduleActionButtons(ss, canRun) {
+  if (!canRun || !ss) return [];
+  const post = (endpoint, body) => async (event) => {
+    event.stopPropagation();
+    const button = event.currentTarget;
+    button.disabled = true;
+    try { await api(endpoint, body); await render(); }
+    catch (error) { button.disabled = false; setConnection(false, error.message); }
+  };
+  if (ss.mode === 'paused') {
+    if (ss.schedule?.enabled && !ss.in_window) {
+      return [
+        h('button', { type: 'button', class: 'button primary sm', title: '临时突破当前忙时立即继续，进入下次闲时后恢复按计划运行',
+          onclick: post('/api/resume', { override_window: true }) }, '临时立即继续'),
+        h('button', { type: 'button', class: 'button sm', title: '解除手动暂停，等待下次闲时窗口自动恢复',
+          onclick: post('/api/resume', { override_window: false }) }, '恢复闲时计划'),
+      ];
+    }
+    return [h('button', { type: 'button', class: 'button primary sm', onclick: post('/api/resume', {}) }, '一键继续')];
+  }
+  if (ss.mode === 'window_paused') {
+    return [
+      h('button', { type: 'button', class: 'button primary sm', title: '临时突破当前忙时立即运行，进入下次闲时后自动恢复按计划运行',
+        onclick: post('/api/resume', { override_window: true }) }, '临时立即继续'),
+      h('button', { type: 'button', class: 'button sm', title: '手动暂停，即使进入闲时也不会自动恢复',
+        onclick: post('/api/pause', {}) }, '手动暂停'),
+    ];
+  }
+  return [h('button', { type: 'button', class: 'button sm', title: '暂停新任务并优雅停止当前运行，已完成的 trial 自动保留',
+    onclick: post('/api/pause', {}) }, '暂停队列')];
+}
+
+function cloneScheduleDraft(sched) {
+  const source = sched || {};
+  const windows = (source.windows && source.windows.length ? source.windows : [{ days: [0, 1, 2, 3, 4, 5, 6], start: '22:00', end: '08:00' }])
+    .map((w) => ({ days: [...(w.days || [0, 1, 2, 3, 4, 5, 6])], start: w.start || '22:00', end: w.end || '08:00' }));
+  return { enabled: Boolean(source.enabled), timezone: source.timezone || 'local', windows };
+}
+
+function scheduleBar(ss, canRun, redraw) {
+  const meta = scheduleMeta(ss);
+  const toggleEditor = () => {
+    state.scheduleEditorOpen = !state.scheduleEditorOpen;
+    if (state.scheduleEditorOpen) {
+      state.scheduleDraft = cloneScheduleDraft(ss.schedule);
+      state.editing = true;
+    } else {
+      state.scheduleDraft = null;
+      state.editing = false;
+    }
+    redraw();
+  };
+  const head = h('div', { class: 'schedule-head' },
+    h('div', { class: 'schedule-status-wrap' },
+      h('span', { class: 'tag ' + meta.cls },
+        ss.running_allowed ? h('i', { class: 'live-dot' }) : null,
+        meta.label),
+      h('span', { class: 'schedule-detail', text: meta.detail })),
+    h('div', { class: 'row-actions', style: 'flex-wrap:wrap' },
+      ...scheduleActionButtons(ss, canRun),
+      h('button', { type: 'button', class: 'button sm', 'aria-expanded': String(state.scheduleEditorOpen), onclick: toggleEditor },
+        state.scheduleEditorOpen ? '收起闲时计划 ▴' : '闲时计划 ▾')));
+
+  if (!state.scheduleEditorOpen) return h('section', { class: 'schedule-bar' }, head);
+
+  const draft = state.scheduleDraft || (state.scheduleDraft = cloneScheduleDraft(ss.schedule));
+  const feedback = h('span', { class: 'muted', role: 'status' });
+  const enableBox = h('input', { type: 'checkbox', checked: draft.enabled, disabled: !canRun,
+    onchange: (e) => { draft.enabled = e.target.checked; } });
+  const tzOptions = [...new Set([...SCHEDULE_TIMEZONES, draft.timezone, ss.resolved_timezone].filter(Boolean))];
+  const tzSelect = h('select', { disabled: !canRun, 'aria-label': '闲时计划时区',
+    onchange: (e) => { draft.timezone = e.target.value; } },
+    tzOptions.map((tz) => h('option', { value: tz, selected: draft.timezone === tz,
+      text: tz === 'local' ? `本机时区（${ss.resolved_timezone || 'local'}）` : tz })));
+  const presetRow = canRun ? h('div', { class: 'schedule-presets' },
+    h('span', { class: 'muted', text: '快捷模板：' }),
+    ...SCHEDULE_PRESETS.map((preset) => h('button', { type: 'button', class: 'button sm', onclick: () => {
+      draft.enabled = true;
+      draft.windows = preset.windows.map((w) => ({ days: [...w.days], start: w.start, end: w.end }));
+      redraw();
+    } }, preset.label))) : null;
+
+  const windowRows = draft.windows.map((w, idx) => {
+    const allDay = w.start === '00:00' && w.end === '24:00';
+    const dayBtns = WEEKDAY_LABELS.map((label, day) => {
+      const on = w.days.includes(day);
+      return h('button', { type: 'button', class: 'chip', 'aria-pressed': String(on), disabled: !canRun, onclick: () => {
+        if (w.days.includes(day)) w.days = w.days.filter((d) => d !== day);
+        else w.days = [...w.days, day].sort((a, b) => a - b);
+        redraw();
+      } }, '周' + label);
+    });
+    const startInput = h('input', { type: 'time', value: w.start === '24:00' ? '00:00' : w.start, disabled: !canRun || allDay, 'aria-label': '开始时间',
+      onchange: (e) => { w.start = e.target.value || '00:00'; redraw(); } });
+    const endInput = h('input', { type: 'time', value: w.end === '24:00' ? '23:59' : w.end, disabled: !canRun || allDay, 'aria-label': '结束时间',
+      onchange: (e) => { w.end = e.target.value || '08:00'; redraw(); } });
+    const allDayInput = h('input', { type: 'checkbox', checked: allDay, disabled: !canRun, onchange: (e) => {
+      if (e.target.checked) { w.start = '00:00'; w.end = '24:00'; }
+      else { w.start = '22:00'; w.end = '08:00'; }
+      redraw();
+    } });
+    const overnight = !allDay && w.start && w.end && w.start > w.end;
+    return h('div', { class: 'schedule-window' },
+      h('div', { class: 'schedule-days' }, dayBtns),
+      h('div', { class: 'schedule-times' },
+        startInput, h('span', { class: 'muted', text: '至' }), endInput,
+        h('label', { class: 'check' }, allDayInput, h('span', { text: '全天' })),
+        overnight ? h('span', { class: 'tag acc', text: '跨午夜' }) : null,
+        canRun && draft.windows.length > 1 ? h('button', { type: 'button', class: 'button sm', onclick: () => {
+          draft.windows.splice(idx, 1);
+          redraw();
+        } }, '删除') : null));
+  });
+
+  const save = async (event) => {
+    event.preventDefault();
+    feedback.textContent = '正在保存…';
+    try {
+      await api('/api/schedule', { enabled: draft.enabled, timezone: draft.timezone, windows: draft.windows });
+      state.scheduleEditorOpen = false;
+      state.scheduleDraft = null;
+      state.editing = false;
+      await render();
+    } catch (error) {
+      feedback.textContent = error.message;
+    }
+  };
+  const editor = h('form', { class: 'schedule-editor', onsubmit: save },
+    h('div', { class: 'schedule-editor-top' },
+      h('label', { class: 'check' }, enableBox, h('span', { text: '启用闲时自动运行 / 忙时自动暂停' })),
+      h('label', { class: 'schedule-tz' }, h('span', { class: 'muted', text: '时区' }), tzSelect)),
+    presetRow,
+    h('div', { class: 'schedule-windows' }, windowRows),
+    h('div', { class: 'schedule-editor-foot' },
+      canRun && draft.windows.length < 14 ? h('button', { type: 'button', class: 'button sm', onclick: () => {
+        draft.windows.push({ days: [0, 1, 2, 3, 4, 5, 6], start: '22:00', end: '08:00' });
+        redraw();
+      } }, '+ 添加闲时时段') : null,
+      canRun ? h('button', { type: 'submit', class: 'button primary sm' }, '保存计划') : null,
+      h('button', { type: 'button', class: 'button sm', onclick: toggleEditor }, canRun ? '取消' : '关闭'),
+      feedback));
+  return h('section', { class: 'schedule-bar open' }, head, editor);
 }
 
 // The latest results of each model side by side, when the profile has several:
@@ -2910,6 +3160,54 @@ function runForm(c, refreshForm, dialog, close) {
   const concurrencyNote = '并发数是所有 Profile 共用的全局设置，在 Profiles 页面修改';
   const attempts = h('input', { name: 'attempts', type: 'number', inputmode: 'numeric', 'aria-label': '每题次数', value: draft.attempts ?? runDefaults.attempts, min: 1, max: 5, step: 1, required: true,
     oninput: () => { draft.attempts = attempts.value; } });
+  const toLocalInputValue = (date) => {
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  };
+  let startMode = draft.startMode === 'scheduled' ? 'scheduled' : 'now';
+  const defaultScheduled = () => {
+    const d = new Date(Date.now() + 60 * 60 * 1000);
+    d.setSeconds(0, 0);
+    return toLocalInputValue(d);
+  };
+  const startAtInput = h('input', { type: 'datetime-local', 'aria-label': '预约开始时间',
+    value: draft.startAtLocal || defaultScheduled(),
+    oninput: () => { draft.startAtLocal = startAtInput.value; syncSubmit(); } });
+  const setScheduledDate = (date) => {
+    startMode = 'scheduled';
+    draft.startMode = 'scheduled';
+    startAtInput.value = toLocalInputValue(date);
+    draft.startAtLocal = startAtInput.value;
+    syncStartControls();
+    syncSubmit();
+  };
+  const startNowBtn = h('button', { type: 'button', class: 'chip', onclick: () => {
+    startMode = 'now'; draft.startMode = 'now'; syncStartControls(); syncSubmit();
+  } }, '立即加入队列');
+  const startLaterBtn = h('button', { type: 'button', class: 'chip', onclick: () => {
+    startMode = 'scheduled'; draft.startMode = 'scheduled';
+    if (!startAtInput.value) { startAtInput.value = defaultScheduled(); draft.startAtLocal = startAtInput.value; }
+    syncStartControls(); syncSubmit();
+  } }, '预约时间开始');
+  const startQuickBtns = [
+    ['+30 分钟', () => new Date(Date.now() + 30 * 60 * 1000)],
+    ['+1 小时', () => new Date(Date.now() + 60 * 60 * 1000)],
+    ['今晚 22:00', () => { const d = new Date(); d.setHours(22, 0, 0, 0); if (d.getTime() <= Date.now()) d.setDate(d.getDate() + 1); return d; }],
+    ['次日 00:00', () => { const d = new Date(); d.setHours(24, 0, 0, 0); return d; }],
+  ];
+  if (c.schedule_status?.next_resume_at) {
+    startQuickBtns.push(['下次闲时', () => new Date(c.schedule_status.next_resume_at)]);
+  }
+  const startPickerWrap = h('div', { class: 'run-step-schedule-picker' },
+    startAtInput,
+    h('div', { class: 'chips' }, startQuickBtns.map(([label, makeDate]) =>
+      h('button', { type: 'button', class: 'button sm', onclick: () => setScheduledDate(makeDate()) }, label))));
+  function syncStartControls() {
+    startNowBtn.setAttribute('aria-pressed', String(startMode === 'now'));
+    startLaterBtn.setAttribute('aria-pressed', String(startMode === 'scheduled'));
+    startPickerWrap.hidden = startMode !== 'scheduled';
+  }
+  syncStartControls();
   const featureBoxes = (c.features || []).map((f) => ({ id: f.id, group: f.group,
     input: h('input', { type: 'checkbox', name: 'features', value: f.id, disabled: fixed,
       checked: (draft.features || c.default_features || []).includes(f.id),
@@ -2964,13 +3262,22 @@ function runForm(c, refreshForm, dialog, close) {
       modelNames.length ? [] : ['请至少选择一个模型']);
     markStep(suiteStep, `${picked.length} 个评测集 · ${total} 道题`, suiteIssues);
     markStep(attemptStep, `${attempts.value || '?'} 次`, []);
+    const startIssues = [];
+    let scheduledIso = null;
+    if (startMode === 'scheduled') {
+      const parsed = startAtInput.value ? new Date(startAtInput.value) : null;
+      if (!parsed || Number.isNaN(parsed.getTime())) startIssues.push('请选择预约开始时间');
+      else scheduledIso = parsed.toISOString();
+    }
+    markStep(startStep, scheduledIso ? `预约 ${when(scheduledIso)}` : '立即加入队列', startIssues);
     const reasons = [...(c.can_run ? [] : ['只读模式，不能发起评测']),
       ...steps.filter((s) => s.issues.length).map((s) => `第 ${s.number} 步：${s.issues.join('、')}`)];
     submit.disabled = close.disabled || reasons.length > 0;
     blocked.textContent = reasons.join('；');
     const trials = total * (Number(attempts.value) || 0) * harnessCount * chosenModels.size;
     facts.replaceChildren(...[[harnessCount, ' harness'], [chosenModels.size, ' 个模型'], [picked.length, ' 个评测集'],
-      [total, ' 题 × ' + (attempts.value || '?') + ' 次'], ['共 ', trials, ' 次 trial']]
+      [total, ' 题 × ' + (attempts.value || '?') + ' 次'], ['共 ', trials, ' 次 trial'],
+      ...(scheduledIso ? [['预约 ', when(scheduledIso)]] : [])]
       .map((parts) => h('span', {}, ...parts.map((x) => typeof x === 'number' ? h('b', { class: 'num', text: String(x) }) : x))));
   }
   function renderSuiteGroup(cat) {
@@ -3437,7 +3744,14 @@ function runForm(c, refreshForm, dialog, close) {
       c.reasoning_effort ? h('small', { text: '推理强度：' + c.reasoning_effort }) : null));
   const suiteStep = runStep('评测集与题目', '可多选', picker, boxes);
   const attemptStep = runStep('每题次数', concurrencyNote, h('div', { class: 'run-step-attempts' }, attempts));
-  const steps = [executorStep, harnessStep, modelStep, suiteStep, attemptStep].filter(Boolean);
+  const scheduleHint = c.schedule_status?.mode === 'window_paused' && c.schedule_status.next_resume_at
+    ? `当前为忙时暂停，立即加入队列的任务将在下次闲时（${when(c.schedule_status.next_resume_at)}）自动启动`
+    : '可立即排队，或预约在指定时间再开始执行（仍受全局暂停与闲时计划约束）';
+  const startStep = runStep('开始时间', scheduleHint,
+    h('div', { class: 'run-step-schedule' },
+      h('div', { class: 'chips', role: 'group', 'aria-label': '开始方式' }, startNowBtn, startLaterBtn),
+      startPickerWrap));
+  const steps = [executorStep, harnessStep, modelStep, suiteStep, attemptStep, startStep].filter(Boolean);
   form.append(...steps.map((s) => s.node),
     h('div', { class: 'form-submit' }, facts, blocked, feedback, submit));
   drawHarness();
@@ -3453,6 +3767,10 @@ function runForm(c, refreshForm, dialog, close) {
       const picked = models.filter((m) => chosenModels.has(m.id)).map((m) => m.id);
       const request = { ...(picked.length > 1 ? { models: picked } : { model: picked[0] }), attempts: Number(attempts.value),
         items: [...state.suitePick.entries()].map(([id, entry]) => ({ suite: id, tasks: entry.tasks.filter((t) => entry.selected.has(t)) })) };
+      if (startMode === 'scheduled' && startAtInput.value) {
+        const parsed = new Date(startAtInput.value);
+        if (!Number.isNaN(parsed.getTime())) request.start_at = parsed.toISOString();
+      }
       const chosen = targets();
       const chosenFeatures = featureBoxes.filter((f) => f.input.checked).map((f) => f.id);
       if (fixed) request.profile = draft.profile;
@@ -7040,7 +7358,7 @@ async function renderMonitor(name) {
 }
 
 // ------------------------------------------------------------ refresh loop
-function editing() { return Boolean(document.querySelector('.run-dialog[open]') || state.editing); }
+function editing() { return Boolean(document.querySelector('.run-dialog[open]') || document.querySelector('.schedule-bar.open') || state.editing); }
 function tick() {
   const label = $('#countdown');
   if (document.hidden) return;

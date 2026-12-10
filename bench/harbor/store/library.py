@@ -241,6 +241,9 @@ class StoreLibrary:
             self._version += 1
             self._changes.notify_all()
 
+    def notify(self) -> None:
+        self._announce()
+
     def change_version(self) -> int:
         with self._changes:
             return self._version

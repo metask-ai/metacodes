@@ -775,8 +775,10 @@ class Workbench:
         if manager is not None:
             manager.setup_running = self.setups.mutating
             if getattr(manager, "profiles", None) is None:
-                manager.profiles = ProfileManager(manager)
+                manager.profiles = ProfileManager(manager, on_change=self.library.notify)
         self.profiles = manager.profiles if manager is not None else None
+        if self.profiles is not None and self.profiles.on_change is None:
+            self.profiles.on_change = self.library.notify
 
     @property
     def can_launch(self) -> bool:
@@ -1026,6 +1028,7 @@ class Workbench:
         storage = self.library.storage()
         return {"jobs": shown, "job_total": len(jobs), "scope": scope, "profiles": profiles, "runs": runs,
                 "concurrency_setting": self.concurrency_setting(),
+                "schedule_status": self.schedule_status(),
                 "global_auto_rerun": bool(self.profiles and self.profiles.global_auto_rerun()),
                 "summary": data.merge_summaries(j["summary"] for j in shown),
                 "pricing": {"schedule": schedule, "label": prices.SCHEDULE_LABELS[schedule],
@@ -1559,6 +1562,7 @@ class Workbench:
         value["batches"] = sorted(shared & {item.get("submission") for item in value["items"]} - {None})
         value["global_auto_rerun"] = bool(self.profiles and self.profiles.global_auto_rerun())
         value["concurrency_setting"] = self.concurrency_setting()
+        value["schedule_status"] = self.schedule_status()
         return value
 
     def run(self, name, *, worker_log=False) -> Optional[Dict[str, Any]]:
@@ -1691,13 +1695,35 @@ class Workbench:
             return self.profiles.cancel_item(profile, index)
         if action == "stop":
             return self.profiles.stop_item(profile, index)
+        if action == "start_now":
+            return self.profiles.start_item_now(profile, index)
         if action not in ("resume", "run"):
-            raise ValueError("action 只能是 cancel、stop、resume 或 run")
+            raise ValueError("action 只能是 cancel、stop、start_now、resume 或 run")
         _, item = self.profiles.record_item(profile, index)
         if item["status"] not in ITEM_DONE:
             raise ValueError("这个评测集还在等待或运行")
         tasks = self._unfinished_tasks(item) if action == "resume" else list(item.get("tasks") or [])
         return self.profiles.requeue_item(profile, index, tasks, resume=action == "resume")
+
+    def schedule_status(self) -> Optional[Dict[str, Any]]:
+        if self.profiles is None:
+            return None
+        return self.profiles.schedule_status()
+
+    def pause_queue(self) -> Dict[str, Any]:
+        if not self.manager:
+            raise ValueError(READ_ONLY)
+        return self.profiles.pause()
+
+    def resume_queue(self, override_window=False) -> Dict[str, Any]:
+        if not self.manager:
+            raise ValueError(READ_ONLY)
+        return self.profiles.resume(override_window=override_window)
+
+    def set_schedule(self, payload) -> Dict[str, Any]:
+        if not self.manager:
+            raise ValueError(READ_ONLY)
+        return self.profiles.set_schedule(payload)
 
     def concurrency_setting(self) -> Optional[Dict[str, Any]]:
         if self.profiles is None:

@@ -1873,6 +1873,14 @@ update the workbench and run `metacodes-bench setup --executor <name>`.
 Already running Harbor processes keep their original arguments during
 driver hot upgrades, including runs whose saved specs use schema 1.
 
+#### Pausing, resuming and scheduled runs
+
+The Profiles queue supports global pause / one-click resume, recurring idle-hour run windows, and one-time scheduled starts (`bench/harbor/bench/schedule.py`). Global state lives in `<jobs_dir>/.bench-schedule.json` (rewritten atomically) and is evaluated dynamically by the scheduler thread (`ProfileManager._advance`), never copied into queued items or launch requests.
+
+- **Global pause & one-click resume** (`POST /api/pause`, `POST /api/resume`): Pausing stops new items from launching and gracefully cancels currently running profile items (`pause_requested`). When a paused run finishes stopping, `ProfileManager.settle` keeps any runs that already produced valid completed trials in `resumed_runs`, moves zero-progress runs to `previous_runs`, computes remaining unfinished tasks (`valid < attempts`), and requeues the item in place as `pending` (or marks it `finished` if all tasks finished before the stop). Clicking 一键继续 (`POST /api/resume`) immediately relaunches only the remaining tasks while preserving completed trial results. Explicit cancel/stop (`POST /api/profile/cancel`, `POST /api/profile/item` with `stop`, `POST /api/profile/submission` with `cancel`) always takes precedence over pause.
+- **Idle/busy recurring schedule** (`GET /api/schedule`, `POST /api/schedule`): Configure one or more weekly idle windows (`enabled`, `timezone` defaulting to `local`, `windows: [{days, start, end}]`, supporting overnight windows where `start > end` such as `22:00`–`08:00` and full-day `00:00`–`24:00`). Outside idle windows, the scheduler automatically pauses active runs and holds pending items (`mode: "window_paused"`), then automatically resumes when the next idle window opens. During a busy window, `POST /api/resume` with `{"override_window": true}` temporarily resumes running until the next idle window begins (`override_until`), after which normal window scheduling takes over again.
+- **One-time scheduled test start** (`start_at` on `POST /api/profiles/run`): Queue an item or multi-harness batch with an ISO-8601 timestamp (`start_at`, normalized to UTC on the queued item). The scheduler skips items whose `start_at` is still in the future without blocking other due items in the queue. Clicking 立即开始 (`action: "start_now"` on `POST /api/profile/item` or `POST /api/profile/submission`) clears `start_at` immediately.
+
 #### Other harnesses
 
 A profile can measure another harness instead of a metacodes bundle, so the
@@ -2744,7 +2752,7 @@ separate packages under `bench/harbor/`:
 | Layer | Files | Owns |
 |---|---|---|
 | Harbor agents | `metacodes_agent.py`, `harnesses.py` | the metacodes adapter, and Harbor's Claude Code, Codex and Pi routed through the run's relay |
-| Runtime | `bench/` | job projection (`data.py`), account models and keys (`account.py`), launch validation (`runner.py`), the durable worker (`worker.py`), the execution machine's monitor (`monitor.py` and the script it runs there, `monitor_probe.py`), the `Workbench` facade both presentations read (`workbench.py`) and its HTTP client (`client.py`) |
+| Runtime | `bench/` | job projection (`data.py`), account models and keys (`account.py`), launch validation (`runner.py`), queue scheduling and pause/resume (`schedule.py`, `profiles.py`), the durable worker (`worker.py`), the execution machine's monitor (`monitor.py` and the script it runs there, `monitor_probe.py`), the `Workbench` facade both presentations read (`workbench.py`) and its HTTP client (`client.py`) |
 | Web page | `viewer/server.py`, `viewer/static/` | HTTP routes, authorization, the page |
 | CLI | `cli.py` | arguments, service startup, terminal output |
 

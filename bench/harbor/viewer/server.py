@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import parse_qs, urlsplit
 
-from bench.harbor.bench import data
+from bench.harbor.bench import data, schedule
 from bench.harbor.bench.runner import RunManager, atomic_json
 from bench.harbor.bench.results import WorkerUnavailable
 from bench.harbor.bench.workbench import Workbench
@@ -152,6 +152,14 @@ def make_handler(workbench: Workbench, public_url=None):
                     self.send_json(workbench.profile_item(payload.get("id"), payload.get("index"), payload.get("action")))
                 elif path == "/api/concurrency" and isinstance(payload, dict):
                     self.send_json(workbench.set_concurrency(payload.get("concurrency"), payload.get("auto", False)))
+                elif path == "/api/pause" and payload == {}:
+                    self.send_json(workbench.pause_queue())
+                elif path == "/api/resume" and isinstance(payload, dict):
+                    if set(payload) - {"override_window"}:
+                        raise ValueError("只接受 override_window")
+                    self.send_json(workbench.resume_queue(payload.get("override_window", False)))
+                elif path == "/api/schedule" and isinstance(payload, dict):
+                    self.send_json(workbench.set_schedule(payload))
                 elif path == "/api/profile/rerun-invalid" and isinstance(payload, dict):
                     self.send_json(workbench.rerun_invalid(payload.get("id"), payload.get("model")))
                 elif path == "/api/auto-rerun" and isinstance(payload, dict):
@@ -228,7 +236,12 @@ def make_handler(workbench: Workbench, public_url=None):
                 name, mime = STATIC[path]
                 self.send_bytes((STATIC_DIR / name).read_bytes(), mime)
             elif path == "/api/workbench":
-                self.send_json({**workbench.catalog(), "can_run": self.authorized()})
+                self.send_json({**workbench.catalog(), "schedule_status": workbench.schedule_status(),
+                                "can_run": self.authorized()})
+            elif path == "/api/schedule":
+                status = workbench.schedule_status()
+                self.send_json({**(status if status is not None else schedule.evaluate(schedule.default_state())),
+                                "can_run": self.authorized()})
             elif path == "/api/suite":
                 try:
                     self.send_json(workbench.suite_tasks(query.get("id"), query.get("executor")))
