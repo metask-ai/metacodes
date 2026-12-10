@@ -436,10 +436,13 @@ and compares them with the backup it took first:
 It works on a temporary copy of the default profile (`metacodes-key-probe-…`)
 and leaves the profiles you have alone; `--base default` tests the default
 profile itself and is meant for a machine that is thrown away afterwards.
-Ctrl+C and SIGTERM end a run through the same undo. The undo removes every
-profile Terminal did not have before the run, and takes the selection of the
-default and startup profile back to the backup. `restore` does the same for a
-run that was killed; it closes no windows. A run closes a window only when
+Ctrl+C and SIGTERM end a run through the same undo. The undo deletes only
+the profiles the run brought in: the names it wrote down before each import,
+names with its prefix, and the numbered copies Terminal made of those
+(`Homebrew 1`). The default and startup selection is set back only while it
+points at one of them. Any other new profile or selection, such as one you
+made meanwhile, is left as it is and listed in the results. `restore` does
+the same for a run that was killed; it closes no windows. A run closes a window only when
 every tab in it is one it opened: with "Prefer tabs when opening documents"
 set to Always (System Settings › Desktop & Dock) its tabs join one of your
 windows, and they are then left open and listed. `--restart-terminal` asks

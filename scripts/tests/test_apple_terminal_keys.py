@@ -79,6 +79,16 @@ class ProfileTest(unittest.TestCase):
                                        "changed_selection": ["Default Window Settings"], "other_keys": ["NSWindow Frame"]})
         self.assertFalse(probe.profiles_restored(differences))
 
+    def test_only_recorded_names_the_prefix_and_their_numbered_copies_are_this_runs(self) -> None:
+        imports = ["Homebrew", "a.b (c)"]
+        for name in ("Homebrew", "Homebrew 1", "Homebrew 12", "Homebrew 1 2", "a.b (c)", "a.b (c) 3",
+                     "metacodes-key-probe-1f2e3d", "metacodes-key-probe-1f2e3d 1"):
+            self.assertTrue(probe.from_this_run(name, imports), name)
+        for name in ("Mine", "Homebrew copy", "Homebrew 1a", "Homebrew  1", "Homebrew1", "Homebrew 1 ", "My Homebrew 1",
+                     "aXb (c)", "Pro", "metacodes", ""):
+            self.assertFalse(probe.from_this_run(name, imports), name)
+        self.assertFalse(probe.from_this_run("Homebrew 1", []))
+
     def test_added_names_count_a_second_profile_of_the_same_name(self) -> None:
         self.assertEqual(probe.added_names(["Basic", "Pro"], ["Basic", "Pro", "Basic 1"]), ["Basic 1"])
         self.assertEqual(probe.added_names(["Basic"], ["Basic", "Basic"]), ["Basic"])
@@ -382,6 +392,10 @@ class FakeTerminal:
         self.quits = False
         self.quit_requests: List[str] = []
         self.stop_at_import: Optional[int] = None
+        self.user_adds_at_import: Optional[int] = None
+        self.user_startup_at_select: Optional[int] = None
+        self.select_fails_from: Optional[int] = None
+        self.selects = 0
         self.stop_with: BaseException = probe.Interrupted("stopped by SIGTERM")
         self.live: Dict[str, Dict[str, Any]] = {
             "Basic": {"name": "Basic", "look": "plain"}, "Pro": {"name": "Pro", "look": "dark"}}
@@ -447,6 +461,8 @@ class FakeTerminal:
                 name += " 1"
             self.live[name] = dict(profile, name=name)
             self.imports.append(name)
+            if self.user_adds_at_import == len(self.imports):
+                self.live["Mine"] = {"name": "Mine", "look": "own"}
             self.save()
             self.tab(name, False)
             if self.stop_at_import == len(self.imports):
@@ -501,10 +517,16 @@ class FakeTerminal:
         return self.answer(profile)
 
     def select(self, default: str, startup: str) -> probe.Answer:
+        self.selects += 1
+        if self.select_fails_from is not None and self.selects >= self.select_fails_from:
+            return probe.Answer(False, "", "Terminal got an error: can't set default settings (-10006)", 0.1, False, "agent")
         if self.automation:
             self.default, self.startup = default, startup
             self.startup_saved = True
             self.save_selection()
+            if self.user_startup_at_select == self.selects:
+                self.startup = "Pro"
+                self.saved["Startup Window Settings"] = "Pro"
         return self.answer(default + "\t" + startup)
 
     def save_selection(self) -> None:
@@ -722,18 +744,61 @@ class ReloadExperimentTest(unittest.TestCase):
             self.assertTrue(results["undo"]["profiles_restored"])
             self.assertIn("6 probe tab(s) left open in a window with other tabs", probe.render_table([results]).splitlines()[2])
 
-    def test_a_startup_key_the_run_added_is_taken_out_again(self) -> None:
+    def test_a_startup_key_left_pointing_at_this_runs_profile_is_taken_out(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
-            world, results, out = self.run_in(directory, "temp", startup_key=False)
-            self.assertEqual(results["routes"]["switch"]["selection_in_preferences"][1], results["routes"]["import"]["imported_name"])
-            self.assertEqual(results["undo"]["before_edit"]["changed_selection"], ["Startup Window Settings"])
+            world, results, out = self.run_in(directory, "temp", startup_key=False,
+                                              prepare=lambda made: setattr(made, "select_fails_from", 2))
+            imported = results["routes"]["import"]["imported_name"]
+            self.assertFalse(results["routes"]["switch"]["selection_restored"])
+            self.assertEqual(results["undo"]["before_edit"]["changed_selection"], ["Default Window Settings", "Startup Window Settings"])
+            self.assertEqual(results["routes"]["switch"]["selection_in_preferences"], [imported, imported])
+            self.assertEqual(world.saved["Default Window Settings"], "Basic")
+            self.assertEqual(sorted(world.saved), ["Default Window Settings", "Window Settings"])
+            self.assertEqual(results["undo"]["left_alone"]["selection"], {})
             self.assertTrue(results["undo"]["profiles_restored"])
-            self.assertEqual(sorted(world.saved), ["Default Window Settings", "Window Settings"])
-            again = self.experiment(out, world, "temp")
-            with mock.patch.object(probe, "time", Clock()):
-                undone = probe.restore(again, probe.read_json(out / "state.json"), again.export("before"))
-            self.assertTrue(undone["profiles_restored"])
-            self.assertEqual(sorted(world.saved), ["Default Window Settings", "Window Settings"])
+
+    def test_a_startup_key_pointing_at_the_users_profile_is_left_and_listed(self) -> None:
+        for at, value in ((None, "Basic"), (2, "Pro")):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as directory:
+                before: List[Dict[str, Any]] = []
+
+                def prepare(made: FakeTerminal) -> None:
+                    made.user_startup_at_select = at
+                    before.append(made.export(Path("before")))
+
+                world, results, out = self.run_in(directory, "temp", startup_key=False, prepare=prepare)
+                self.assertNotIn("Startup Window Settings", before[0])
+                self.assertEqual(world.saved["Startup Window Settings"], value)
+                self.assertEqual(world.startup, value)
+                self.assertEqual(results["undo"]["left_alone"]["selection"], {"Startup Window Settings": value})
+                self.assertNotIn("edited_preferences", results["undo"])
+                self.assertTrue(results["undo"]["profiles_restored"])
+                self.assertIn("not from this run, left alone: Startup Window Settings = `%s`; this run's changes are undone" % value,
+                              probe.render_table([results]).splitlines()[2])
+                selects = world.selects
+                again = self.experiment(out, world, "temp")
+                with mock.patch.object(probe, "time", Clock()):
+                    undone = probe.restore(again, probe.read_json(out / "state.json"), before[0])
+                self.assertTrue(undone["profiles_restored"])
+                self.assertEqual(undone["left_alone"]["selection"], {"Startup Window Settings": value})
+                self.assertEqual((world.saved["Startup Window Settings"], world.startup, world.selects), (value, value, selects))
+
+    def test_a_profile_the_user_made_during_the_run_is_left_and_listed(self) -> None:
+        for base in ("temp", "default"):
+            with self.subTest(base=base), tempfile.TemporaryDirectory() as directory:
+                world, results, out = self.run_in(directory, base, prepare=lambda made: setattr(made, "user_adds_at_import", 1))
+                imported = results["routes"]["import"]["imported_name"]
+                self.assertEqual(results["routes"]["switch"]["current_tab"], "1b0d")
+                self.assertEqual(results["undo"]["delete"][imported], "deleted")
+                self.assertNotIn("Mine", results["undo"]["delete"])
+                self.assertEqual((sorted(world.live), sorted(world.saved["Window Settings"])), (["Basic", "Mine", "Pro"],) * 2)
+                self.assertEqual(world.saved["Window Settings"]["Mine"], {"name": "Mine", "look": "own"})
+                alone = results["undo"]["left_alone"]
+                self.assertEqual((alone["profiles_in_terminal"], alone["profiles_in_preferences"]), (["Mine"], ["Mine"]))
+                self.assertEqual((results["undo"]["left_in_terminal"], results["undo"]["left_in_preferences"]), ([], []))
+                self.assertTrue(results["undo"]["profiles_restored"])
+                self.assertIn("not from this run, left alone: profile `Mine`; this run's changes are undone",
+                              probe.render_table([results]).splitlines()[2])
 
     def test_a_run_stopped_while_importing_takes_the_import_out(self) -> None:
         for base, expected in (("default", ["Basic 1"]), ("temp", None)):
@@ -753,21 +818,24 @@ class ReloadExperimentTest(unittest.TestCase):
             out = Path(directory) / "out"
             world = FakeTerminal(out / "session")
             world.stop_at_import = 1
+            world.user_adds_at_import = 1
             world.stop_with = Killed()
             first = self.experiment(out, world, "default")
             with mock.patch.object(probe, "time", Clock()), mock.patch.object(first, "wind_up", lambda: None):
                 with self.assertRaises(Killed):
                     first.run()
-            self.assertEqual((sorted(world.live), sorted(world.saved["Window Settings"])), (["Basic", "Basic 1", "Pro"],) * 2)
+            self.assertEqual((sorted(world.live), sorted(world.saved["Window Settings"])), (["Basic", "Basic 1", "Mine", "Pro"],) * 2)
             state = probe.read_json(out / "state.json")
-            self.assertEqual((state["importing"], state["initial_profiles"], state["created"]), ("Basic", ["Basic", "Pro"], []))
+            self.assertEqual((state["importing"], state["imports"], state["initial_profiles"], state["created"]),
+                             ("Basic", ["Basic"], ["Basic", "Pro"], []))
             tabs = dict(world.tabs)
             again = self.experiment(out, world, "default")
             with mock.patch.object(probe, "time", Clock()):
                 undone = probe.restore(again, state, first.before)
             self.assertEqual(undone["delete"], {"Basic 1": "deleted"})
             self.assertEqual((undone["left_in_terminal"], undone["left_in_preferences"], undone["profiles_restored"]), ([], [], True))
-            self.assertEqual((sorted(world.live), sorted(world.saved["Window Settings"])), (["Basic", "Pro"], ["Basic", "Pro"]))
+            self.assertEqual((undone["left_alone"]["profiles_in_terminal"], undone["left_alone"]["profiles_in_preferences"]), (["Mine"], ["Mine"]))
+            self.assertEqual((sorted(world.live), sorted(world.saved["Window Settings"])), (["Basic", "Mine", "Pro"],) * 2)
             self.assertEqual(world.saved["Window Settings"]["Basic"], {"name": "Basic", "look": "plain"})
             self.assertEqual(world.close_calls, [])
             self.assertEqual({tty: world.tabs.get(tty) for tty in tabs}, tabs)
@@ -780,14 +848,17 @@ class ReloadExperimentTest(unittest.TestCase):
             run = self.experiment(out, world, "temp")
             run.before = run.export("before")
             run.initial_profiles = ["Basic", "Pro"]
+            run.imports = ["Basic"]
             deleted: List[str] = []
-            listed = probe.Inventory("Basic", "Basic", ["Basic", "Pro", "Basic", "Basic 1"], {}, {})
+            listed = probe.Inventory("Basic", "Basic", ["Basic", "Pro", "Basic", "Basic 1", "Basic 1 2", "Basic copy", "Basically"], {}, {})
             with mock.patch.object(world, "inventory", lambda: listed), \
                     mock.patch.object(world, "delete", lambda name: deleted.append(name) or world.answer()):
                 undo: Dict[str, Any] = {}
                 run.delete_added(undo)
-            self.assertEqual(deleted, ["Basic 1"])
-            self.assertEqual(undo["delete"], {"Basic": "not deleted: a profile that was there before has the same name", "Basic 1": "deleted"})
+            self.assertEqual(deleted, ["Basic 1", "Basic 1 2"])
+            self.assertEqual(undo["delete"], {"Basic": "not deleted: a profile that was there before has the same name",
+                                              "Basic 1": "deleted", "Basic 1 2": "deleted"})
+            self.assertEqual(undo["left_alone"]["profiles_in_terminal"], ["Basic copy", "Basically"])
 
     def test_no_focus_leaves_the_window_order_alone(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

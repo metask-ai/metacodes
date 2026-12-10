@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import plistlib
+import re
 import secrets
 import select
 import shlex
@@ -179,6 +180,12 @@ def preference_differences(before: Dict[str, Any], after: Dict[str, Any]) -> Dic
         "other_keys": sorted(key for key in (set(before) | set(after)) - {PROFILES_KEY, DEFAULT_KEY, STARTUP_KEY}
                              if before.get(key) != after.get(key)),
     }
+
+
+def from_this_run(name: str, imports: Sequence[str]) -> bool:
+    if name.startswith(PROFILE_PREFIX):
+        return True
+    return any(name == original or re.fullmatch(re.escape(original) + r"( \d+)+", name) for original in imports)
 
 
 def mapped_profiles(settings: Dict[str, Any]) -> List[str]:
@@ -945,6 +952,7 @@ class ReloadExperiment:
         self.imported: Optional[str] = None
         self.initial_profiles: List[str] = []
         self.created: List[str] = []
+        self.imports: List[str] = []
         self.importing: Optional[str] = None
         self.tabs_before_import: List[str] = []
         self.restoring = False
@@ -962,7 +970,7 @@ class ReloadExperiment:
     def save_state(self) -> None:
         write_json(self.options.out / "state.json", {
             "default": self.default_name, "startup": self.startup_name, "created": self.created, "base": self.options.base,
-            "initial_profiles": self.initial_profiles, "importing": self.importing,
+            "initial_profiles": self.initial_profiles, "importing": self.importing, "imports": self.imports,
             "selection_changed": self.selection_changed, "preferences_edited": self.preferences_edited,
             "owned_ttys": self.session.owned(),
         })
@@ -1018,6 +1026,7 @@ class ReloadExperiment:
 
     def import_document(self, path: Path, known: Inventory) -> Tuple[Inventory, List[str], List[str]]:
         self.importing = path.stem
+        self.imports += [path.stem] if path.stem not in self.imports else []
         self.tabs_before_import = list(known.tabs)
         self.save_state()
         self.tools.open_in_terminal(path)
@@ -1030,7 +1039,7 @@ class ReloadExperiment:
                 time.sleep(1.5)
                 seen = self.control.inventory()
                 break
-        names = added_names(known.profiles, seen.profiles)
+        names = [name for name in added_names(known.profiles, seen.profiles) if self.ours(name)]
         ttys = [tty for tty in seen.tabs if tty not in known.tabs and seen.tabs[tty] in (names or [path.stem])]
         self.created += [name for name in names if name not in self.created and name not in self.initial_profiles]
         self.session.strays += ttys
@@ -1232,6 +1241,27 @@ class ReloadExperiment:
             time.sleep(1.0)
         return self.session.close_owned(self.control, [slot.tty for slot in self.session.slots.values()] + self.session.strays)
 
+    def ours(self, name: Any) -> bool:
+        return isinstance(name, str) and from_this_run(name, self.imports)
+
+    def ours_alone(self, name: Any) -> bool:
+        return self.ours(name) and name not in (self.before.get(PROFILES_KEY) or {}) and name not in self.initial_profiles
+
+    def restore_selection(self, undo: Dict[str, Any]) -> None:
+        try:
+            seen = self.control.inventory()
+        except ProbeError as error:
+            undo["selection_error"] = str(error)
+            return
+        default = self.default_name if self.ours_alone(seen.default) else seen.default
+        startup = self.startup_name if self.ours_alone(seen.startup) else seen.startup
+        if (default, startup) != (seen.default, seen.startup):
+            restored = self.control.select(default, startup)
+            undo["selection_restored"] = restored.ok
+            self.selection_changed = not restored.ok
+        else:
+            self.selection_changed = False
+
     def claim_interrupted_import(self) -> None:
         if self.importing is None:
             return
@@ -1239,7 +1269,7 @@ class ReloadExperiment:
             seen = self.control.inventory()
         except ProbeError:
             return
-        added = [name for name in added_names(self.initial_profiles, seen.profiles) if name not in self.initial_profiles]
+        added = [name for name in added_names(self.initial_profiles, seen.profiles) if self.ours_alone(name)]
         self.session.strays += [tty for tty, profile in seen.tabs.items()
                                 if tty not in self.tabs_before_import and tty not in self.session.owned() and profile in added]
 
@@ -1251,7 +1281,11 @@ class ReloadExperiment:
                 added = added_names(self.initial_profiles, self.control.inventory().profiles)
         except ProbeError as error:
             undo["inventory_error"] = str(error)
+        alone = undo.setdefault("left_alone", {})
+        alone["profiles_in_terminal"] = [name for name in added if not self.ours(name)]
         for name in added:
+            if not self.ours(name):
+                continue
             if name in self.initial_profiles:
                 undo["delete"][name] = "not deleted: a profile that was there before has the same name"
                 continue
@@ -1259,7 +1293,8 @@ class ReloadExperiment:
             undo["delete"][name] = "deleted" if answer.ok else answer.err
         try:
             left = self.control.inventory()
-            undo["left_in_terminal"] = added_names(self.initial_profiles, left.profiles) if self.initial_profiles else None
+            undo["left_in_terminal"] = ([name for name in added_names(self.initial_profiles, left.profiles) if self.ours(name)]
+                                        if self.initial_profiles else None)
             undo["selection_in_terminal"] = [left.default, left.startup]
         except ProbeError as error:
             undo["left_in_terminal"] = None
@@ -1271,10 +1306,7 @@ class ReloadExperiment:
         if not self.before:
             undo["nothing_started"] = True
             return
-        if self.selection_changed:
-            restored = self.control.select(self.default_name, self.startup_name)
-            undo["selection_restored"] = restored.ok
-            self.selection_changed = not restored.ok
+        self.restore_selection(undo)
         self.session.stop_recorders()
         if self.restoring:
             undo["windows"] = {tty: "left open: restore closes no windows" for tty in self.abandoned}
@@ -1286,31 +1318,43 @@ class ReloadExperiment:
             self.stored_profile(name, wanted=False)
         after = self.export("after-delete")
         differences = preference_differences(self.before, after)
-        undo["left_in_preferences"] = differences["added_profiles"]
+        undo["left_in_preferences"] = self.left_by_this_run(differences, after)["added_profiles"]
         final = after
         undo["mapping_lost"] = [name for name in mapped_profiles(self.before) if name not in mapped_profiles(after)]
-        if not profiles_restored(differences):
+        if not profiles_restored(self.left_by_this_run(differences, after)):
             undo["before_edit"] = differences
             profiles = after.setdefault(PROFILES_KEY, {})
             for name in differences["added_profiles"]:
-                del profiles[name]
+                if self.ours(name):
+                    del profiles[name]
             for name in differences["changed_profiles"] + differences["removed_profiles"]:
                 profiles[name] = self.before[PROFILES_KEY][name]
-            for key in (DEFAULT_KEY, STARTUP_KEY):
+            for key in differences["changed_selection"]:
+                if not self.ours_alone(after.get(key)):
+                    continue
                 if key in self.before:
                     after[key] = self.before[key]
                 else:
-                    after.pop(key, None)
+                    del after[key]
             self.preferences.replace(after, self.options.out / "preferences" / "undo-edit.plist")
             undo["edited_preferences"] = True
             final = self.export("after-undo")
             differences = preference_differences(self.before, final)
         undo["mapping_missing"] = [name for name in mapped_profiles(self.before) if name not in mapped_profiles(final)]
         self.preferences_edited = False
+        left = self.left_by_this_run(differences, final)
+        alone = undo.setdefault("left_alone", {})
+        alone["profiles_in_preferences"] = [name for name in differences["added_profiles"] if name not in left["added_profiles"]]
+        alone["selection"] = {key: final.get(key) for key in differences["changed_selection"] if key not in left["changed_selection"]}
         undo["differences"] = differences
-        undo["profiles_restored"] = profiles_restored(differences)
+        undo["profiles_restored"] = profiles_restored(left)
         self.save_state()
         self.note("undo", **undo)
+
+    def left_by_this_run(self, differences: Dict[str, List[str]], settings: Dict[str, Any]) -> Dict[str, List[str]]:
+        return dict(differences,
+                    added_profiles=[name for name in differences["added_profiles"] if self.ours(name)],
+                    changed_selection=[key for key in differences["changed_selection"] if self.ours_alone(settings.get(key))])
 
     def finish_session(self) -> None:
         said = self.session.stop_agent(self.control, QUIT_SCRIPT if self.options.restart_terminal else None)
@@ -1388,8 +1432,9 @@ class ReloadExperiment:
         self.default_name = state["default"]
         self.startup_name = state["startup"]
         self.created = list(state["created"])
+        self.imports = list(state.get("imports") or ([state["importing"]] if state.get("importing") else []))
         self.initial_profiles = list(state.get("initial_profiles") or [])
-        self.selection_changed = True
+        self.selection_changed = bool(state.get("selection_changed"))
         self.preferences_edited = bool(state.get("preferences_edited"))
         self.base = state["default"] if state["base"] == "default" else ""
         self.abandoned = list(state.get("owned_ttys") or [])
@@ -1469,7 +1514,16 @@ def undo_cell(name: str, result: Dict[str, Any]) -> str:
         said.append("that took the Shift+Return mapping out of %s" % ", ".join("`%s`" % other for other in undo["mapping_lost"]))
     if undo.get("mapping_missing"):
         said.append("Shift+Return mapping still missing in %s" % ", ".join("`%s`" % other for other in undo["mapping_missing"]))
-    said.append("saved profiles as before" if undo.get("profiles_restored") else "saved profiles differ")
+    alone = undo.get("left_alone") or {}
+    others = list(dict.fromkeys(alone.get("profiles_in_terminal", []) + alone.get("profiles_in_preferences", [])))
+    kept = ["profile `%s`" % other for other in others]
+    kept += ["%s = `%s`" % (key, value) for key, value in sorted((alone.get("selection") or {}).items())]
+    if kept:
+        said.append("not from this run, left alone: " + ", ".join(kept))
+    if not undo.get("profiles_restored"):
+        said.append("saved profiles differ")
+    else:
+        said.append("this run's changes are undone" if kept else "saved profiles as before")
     left = [tty for tty, how in (undo.get("windows") or {}).items() if how == SHARED_WINDOW]
     if left:
         said.append("%d probe tab(s) left open in a window with other tabs" % len(left))
