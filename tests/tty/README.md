@@ -43,6 +43,30 @@ TTY_SKIP_MODEL=1 python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-
 `TTY_SKIP_MODEL=1` 是离线跑法:打真实模型的用例(`test_e2e_*`、`test_generating`、
 `test_slash_menu` 的 T17/T19)经 `e2e_helpers.require_model()` 报 skip,不计为通过。
 
+**继承来的信号设置**:POSIX 上被测程序在 exec 之前,所有信号恢复默认处理、信号屏蔽字清空
+(`tty_driver.reset_inherited_signals`;`_run_posix` 和用例里自己 `pty.fork` 的 `_cli` 都调它),
+和从一个登录 shell 里启动一样。套件因此不随启动它的环境变:`nohup` 或某些 agent 起的命令继承到
+被忽略的 SIGHUP,metacodes 照 `nohup` 的语义不装处理器,关掉终端后它不退出,用例等满 15 秒才失败;
+继承到被屏蔽的 SIGCONT,程序收不到它,`fg` 之后终端留在 canonical 模式,输入框是空的。Python 自己
+在启动时忽略的 SIGPIPE、SIGXFSZ 也一并恢复默认。Windows 的 ConPTY 后端没有可继承的信号设置,不受影响。
+
+自检在 `cases/test_pty_driver.py`(另有一条在 `cases/test_custom_providers.py`,查两个 `_cli`):
+它们自己起一个忽略并屏蔽了一批信号的 Python 进程,再从里面跑驱动,平时的环境下就能跑:
+
+```bash
+python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug -k the_runner_inherited
+```
+
+要在这样的环境里跑别的用例或整套,用同样的办法包一层(这里是忽略 SIGHUP、屏蔽 SIGCONT):
+
+```bash
+python3 -c 'import os, signal, sys
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGCONT])
+os.execvp(sys.argv[1], sys.argv[1:])' \
+  python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug -k test_terminal_compat
+```
+
 **CI**:`.github/workflows/ci.yml` 的 `TTY (Linux)` 按上面的命令跑离线全套;`TTY (Windows)`
 跑 `zig build windows:tty -Dtarget=x86_64-windows-gnu`(ConPTY,需 `pip install pywinpty`)。
 在此之前套件不在任何 workflow 里,12 个 agent 树用例挂了几周没人发现(#218、#222)。
@@ -88,6 +112,8 @@ python3 tests/tty/coverage.py collect --bin zig-out/bin/metacodes-debug --jobs 4
   程序退出(读到 EOF 就返回,N 只是上限)。默认是等;只有 `test_terminal_setup_offer` 里先遇到提问或跑子命令的
   那几处、和 `test_pty_driver` 里测这个开关的一条传了 False。开关是显式参数而不是“第一个事件是 `wait:` 就不等”:
   现有用例几乎都以 `READY`(一个 `wait:`)开头,按事件猜会把它们的首帧检查一起去掉。
+  用例怎么结束,ConPTY 后端都会停掉它起的程序:正常返回、首帧超时、某个事件判用例失败、被打断,走的是同一处清理
+  (`_stop_console`),和 POSIX 后端结束时杀掉并回收子进程是一回事。
   **等待语义(事件+上限结合)**:`sleep:N` 是 settle 睡眠——至多 N 秒,输出流静默 0.8s 即提前返回
   (生成/工具执行期 spinner 每 100ms 重画,流不静默 → 静默 ⇔ turn 结束/等输入,N 只是最坏兜底);
   逐帧时序断言、"N 秒内不出现 X"类否定窗口必须用 `strictsleep:N`(睡满);已知等待内容时用
@@ -147,7 +173,7 @@ python3 tests/tty/coverage.py collect --bin zig-out/bin/metacodes-debug --jobs 4
 | T51-T53 kitty 问光标位置 | kitty(`KITTY_WINDOW_ID`)里改宽度后程序问一次 `CSI 6n`:应答和等应答时敲的键一起到,应答不进输入框、键不丢,只剩一个框(T51);不回答时等 200 ms 照常擦框、停稳后画回(T52);别的终端不问(T53)(POSIX;ConPTY 无 SIGWINCH,跳过) |
 | startup_splash | 启动动画原地重绘、定格字标在 banner 上方且只用 Metask Lab 的字母、任意键跳过且这个键进输入框、启动期间(动画中、动画后 App.init 还在等、不播动画时)敲的键按序进输入框、env/config 开关、窄终端不播(帧字节类断言 Windows 跳过:ConPTY 重编码) |
 | thinking_display 思考显示 | 回答前的思考在底部活区里暗色滚动(只留最后 3 行),回答或工具调用一开始收成一行暗字 `✻ Thought for Ns`,思考正文不进滚动区;思考、工具、再思考各留一行;只思考不回答也留一行;思考中断流重发:摘要、作废提示、重发那次的摘要和回答依次出现;Ctrl+X Ctrl+O 的对话记录里有思考全文;离线(slow mock server) |
-| startup_suggestion | 启动建议的 `git log` 卡住(工作目录的 `.git/HEAD` 是没人写的 FIFO)时首个输入框 1.5 s 内出来、不出建议;一次提交的仓库照常出 `suggestion: explain or improve <文件>`;80 列下整行放不下时只留文件名,文件名还放不下就截断加 `…`,不折到第二行(POSIX) |
+| startup_suggestion | 启动建议的 `git log` 卡住(工作目录的 `.git/HEAD` 是没人写的 FIFO)时首个输入框 1.5 s 内出来、不出建议;一次提交的仓库照常出 `suggestion: explain or improve <文件>`;80 列下整行放不下时只留文件名,文件名还放不下就截断加 `…`,不折到第二行;中文路径按原文显示、按列宽截断,不出八进制转义;git 仍加引号的路径(名字里有制表符等)也只留文件名,不切开转义(POSIX) |
 | e2e_metask_device(真模型) | Metask 设备码登录(程序化确认)→ 经网关请求真实模型 → 本地账本每请求带 X-Metask-Request-Id → `scripts/metask_reconcile.py` 与网关 /v1/usage 对账零差异;需 METASK_WEB_SESSION_TOKEN、METASK_SITE_URL、METASK_MODELS |
 | phase_ownership 阶段拥有 widget(#330) | 回复里打开的 agent 列表(`↓ to manage`)与 `?` help 不进入下一次提示:列表不吞下一次输入(#298 的症状),空闲 footer 不被 help 盖住;离线(slow mock server) |
 | redraw_coalesce 重画合并窗口(#328) | 突发流每行到齐且有序、帧数 < 行数/2;静默等待里 spinner 仍在动;回复中突发打字每键回显、帧数 < 键数/2;突发流中 resize、每步 2 列的连续拖动都只剩一个框、流出的行一行不少;中断后提示符回来、已流出的文本完整;突发后立刻 `/exit` 干净;WebSearch 结果行在卡离场前上屏。帧数断言只在 POSIX(ConPTY 重编码) |

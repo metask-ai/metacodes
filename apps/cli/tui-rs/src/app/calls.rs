@@ -37,6 +37,10 @@ pub enum Ask {
     LoopStatus,
     TeamworkInterview(String),
     Mode(Option<String>),
+    UseModel {
+        selector: crate::commands::model::Selector,
+        route: Option<crate::commands::model::RouteChannel>,
+    },
     Slot {
         purpose: super::reports::Purpose,
         slot: crate::kernel::Slot,
@@ -68,6 +72,10 @@ impl Ask {
             Ask::Mode(_) | Ask::Rebind { .. } => {
                 Call::Json(crate::kernel::Slot::Describe, "{}".into())
             }
+            Ask::UseModel { selector, route } => Call::Json(
+                crate::kernel::Slot::ResolveSelection,
+                selector.request(route.as_ref()),
+            ),
             Ask::Slot { slot, request, .. } => Call::Json(*slot, request.clone()),
         }
     }
@@ -112,6 +120,14 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
         return Event::KernelReply { ask, result };
     }
     let mut ask = ask;
+    if let Ask::UseModel { route, .. } = &mut ask {
+        *route = kernel
+            .route_summary()
+            .map(|on| crate::commands::model::RouteChannel {
+                provider: on.provider,
+                channel: on.channel,
+            });
+    }
     let mut call = ask.call();
     let result = kernel.call(&call);
     if let (
@@ -445,6 +461,15 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
             }
             Err(err) => result(state, CellKind::ResultDanger, &err),
         },
+        Ask::UseModel { selector, route } => crate::commands::model::resolved(
+            state,
+            selector,
+            route.as_ref(),
+            outcome.map(|reply| match reply {
+                Reply::Json(json) => json,
+                _ => String::new(),
+            }),
+        ),
         Ask::Slot { purpose, .. } | Ask::Rebind { purpose, .. } => {
             super::reports::reply(state, purpose, outcome)
         }

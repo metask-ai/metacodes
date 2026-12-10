@@ -21,7 +21,7 @@ pub mod macros;
 mod mcp;
 pub mod memory;
 mod mode;
-mod model;
+pub mod model;
 mod permissions;
 pub mod providers;
 mod resume;

@@ -2734,10 +2734,9 @@ impl RealKernel {
                 }
                 self.join_interview();
                 let (fresh, journal) = self.create_session(Some(id), None)?;
-                self.replace_session(fresh)?;
+                self.replace_with_prepared(fresh)?;
                 self.journal = journal;
                 self.reopen = Reopen::for_journal(journal);
-                self.prepare_session()?;
                 self.note_abandoned();
                 self.persisted = true;
                 self.config.resume_session_id = Some(id.clone());
@@ -2983,6 +2982,13 @@ impl RealKernel {
                     .models()
                     .list_offers()
                     .ok_or_else(|| Self::missing("models list_offers"))?,
+                request,
+            ),
+            Slot::ResolveSelection => self.runtime_json(
+                self.api
+                    .models()
+                    .resolve_selection()
+                    .ok_or_else(|| Self::missing("models resolve_selection"))?,
                 request,
             ),
             Slot::ProviderSetDefault => self.runtime_json(

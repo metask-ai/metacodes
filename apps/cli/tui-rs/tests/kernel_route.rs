@@ -1208,6 +1208,84 @@ fn a_session_started_on_another_provider_lists_metask_after_the_background_refre
     });
 }
 
+fn providers_refresh_says(
+    screen: &mut Screen,
+    s: &mut Started,
+) -> (metacodes_tui::transcript::CellKind, String) {
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::KeyModifiers;
+    screen.event(
+        s,
+        metacodes_tui::app::Event::Paste("/providers refresh".into()),
+    );
+    screen.event(
+        s,
+        metacodes_tui::app::Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+    );
+    let msg = s
+        .inbox
+        .wait_for(|m| matches!(m, KernelMsg::OffersRefreshed { .. }));
+    screen.event(s, metacodes_tui::app::Event::Kernel(msg));
+    let cell = screen.state.transcript.cells().last().expect("a cell");
+    (cell.kind, cell.text.clone())
+}
+
+#[test]
+fn providers_refresh_says_what_happened_to_the_metask_model_list() {
+    use metacodes_tui::transcript::CellKind;
+    locked(|| {
+        forget_the_gateway_list_this_process_holds();
+        let gateway = MockProvider::start(vec![
+            Step::Json(GATEWAY_MODELS.into()),
+            Step::Status(500, r#"{"error":"down"}"#.into()),
+        ]);
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
+            .start();
+        let mut screen = Screen::on(&mut s);
+        assert_eq!(
+            providers_refresh_says(&mut screen, &mut s),
+            (
+                CellKind::CommandResult,
+                "Refreshed Metask's model list; /model shows it.".to_string()
+            )
+        );
+        assert_eq!(model_list_requests(&gateway), 1);
+        assert!(!s.offers("metask").is_empty());
+
+        let (kind, text) = providers_refresh_says(&mut screen, &mut s);
+        assert_eq!(kind, CellKind::ResultWarn, "{text}");
+        assert!(
+            text.starts_with("Metask's model list did not refresh (")
+                && text.ends_with("); /providers refresh retries"),
+            "{text}"
+        );
+        assert!(model_list_requests(&gateway) >= 2);
+
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .start();
+        let mut screen = Screen::on(&mut s);
+        assert_eq!(
+            providers_refresh_says(&mut screen, &mut s),
+            (
+                CellKind::CommandResult,
+                "Metask's model list was not refreshed: Metask is not signed in (/login metask)."
+                    .to_string()
+            )
+        );
+        for cell in screen.state.transcript.cells() {
+            assert!(!cell.text.contains("catalog"), "{}", cell.text);
+        }
+    });
+}
+
 #[test]
 fn signing_out_of_metask_while_its_list_downloads_leaves_no_metask_models() {
     locked(|| {
@@ -2104,8 +2182,8 @@ fn a_providers_refresh_overtaken_by_the_sign_out_reports_the_list_asked_for_afte
             "{:?}",
             said(&screen)
         );
-        let refreshed = "Refreshed 1 provider catalog(s).";
-        let nothing = "No provider catalog to refresh: Metask is not signed in (/login metask).";
+        let refreshed = metacodes_tui::commands::providers::REFRESHED;
+        let nothing = metacodes_tui::commands::providers::NOT_SIGNED_IN;
         screen.gateway_answers(&mut s);
         let after_the_old_one = said(&screen);
         assert!(

@@ -20,7 +20,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from tty_driver import IS_WINDOWS, READY, WAIT_S, case_tmpdir, run, wait_for  # noqa: E402
+from tty_driver import IS_WINDOWS, READY, WAIT_S, case_tmpdir, reset_inherited_signals, run, wait_for  # noqa: E402
 from asserts import TTYAssert  # noqa: E402
 from e2e_helpers import SkipTest  # noqa: E402
 
@@ -214,6 +214,7 @@ def _cli(bin_path, args, env, answers, timeout=WAIT_S, before_exec=None):
     if pid == 0:
         os.environ.clear()
         os.environ.update(env)
+        reset_inherited_signals()
         if before_exec is not None:
             before_exec()
         os.execv(bin_path, [bin_path] + args)

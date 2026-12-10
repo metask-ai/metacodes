@@ -6,6 +6,8 @@ use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use metacodes_tui::app::Event;
 use metacodes_tui::app::model_picker::Status;
+use metacodes_tui::commands::providers::NOT_SIGNED_IN as NOTHING_TO_REFRESH;
+use metacodes_tui::commands::providers::REFRESHED;
 use metacodes_tui::kernel::MetaskCredential;
 use metacodes_tui::kernel::Readiness;
 use metacodes_tui::kernel::ReadinessCheck;
@@ -465,10 +467,6 @@ fn said(d: &Driver) -> Vec<String> {
 fn times_said(d: &Driver, line: &str) -> usize {
     said(d).iter().filter(|t| t.as_str() == line).count()
 }
-
-const REFRESHED: &str = "Refreshed 1 provider catalog(s).";
-const NOTHING_TO_REFRESH: &str =
-    "No provider catalog to refresh: Metask is not signed in (/login metask).";
 
 #[test]
 fn a_providers_refresh_overtaken_by_a_sign_out_reports_the_list_asked_for_afterwards() {

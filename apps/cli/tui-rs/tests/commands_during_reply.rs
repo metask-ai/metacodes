@@ -173,7 +173,15 @@ fn every_command_says_what_it_does_while_a_reply_is_being_generated() {
         ),
         ("memory", &[("", Now), ("edit project", AfterReply)]),
         ("mode", &[("", Now), ("acceptEdits", Now)]),
-        ("model", &[("", NextTurn), ("deep", NextTurn)]),
+        (
+            "model",
+            &[
+                ("", NextTurn),
+                ("deep", NextTurn),
+                ("use deepseek-flash", NextTurn),
+                ("deepseek-flash", NextTurn),
+            ],
+        ),
         ("permissions", &[("", Now)]),
         (
             "providers",
