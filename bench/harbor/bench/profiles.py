@@ -34,7 +34,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from bench.harbor import live_concurrency, suites
-from bench.harbor.command import ADVANCED_FEATURES, check_bundle, checked_harness, default_settings, harness_view
+from bench.harbor.command import (ADVANCED_FEATURES, DEFAULT_EXECUTABLE, bundle_version, check_bundle, checked_executable,
+                                    checked_harness, default_settings, harness_view, resolve_executable)
 from bench.harbor.store.ingest import PROFILES_DIR
 from bench.harbor.bench import builds, data, executors, setup
 from bench.harbor.bench.runner import (ACTIVE, DEFAULT_CONCURRENCY, DEFAULT_FEATURES, ExecutorUnreachable, atomic_json,
@@ -48,18 +49,25 @@ NAME_LIMIT = 80
 PROFILE_ACTIVE = ("queued", "running", "cancelling")
 LEGACY_BATCHES_DIR = ".bench-batches"
 ITEM_DONE = ("finished", "failed", "cancelled", "interrupted", "skipped")
-FINAL_RELEASE = re.compile(r"^v?\d+\.\d+\.\d+$")
-DEV_NAME = re.compile(r"^metacodes-dev-([0-9a-f]{7,40}|worktree)-")
+SEMVER_RELEASE = re.compile(r"^v?\d+\.\d+\.\d+$")
+FINAL_RELEASE = re.compile(r"^(?:agentcore-)?v?\d+\.\d+\.\d+$")
+DEV_NAME = re.compile(r"^(?:metask-agentcore|metacodes)-dev-([0-9a-f]{7,40}|worktree)-")
 CONCURRENCY_FILE = ".bench-concurrency"
 
 
 # ------------------------------------------------------------------ versions
 
 
+def _agentcore_release_tag(manifest: Dict[str, Any], version: Optional[str]) -> Optional[str]:
+    if manifest.get("name") == "agentcore" and version and SEMVER_RELEASE.match(version):
+        return f"agentcore-v{version.removeprefix('v')}"
+    return version
+
+
 def bundle_label(path: Path, manifest: Dict[str, Any], source: Optional[Dict[str, Any]] = None) -> str:
     """How the page names a metacodes bundle: a release version, or the
     checkout commit a development overlay was built from."""
-    release = (manifest.get("release") or {}).get("version") if isinstance(manifest.get("release"), dict) else None
+    release = bundle_version(manifest)
     info = builds.build_info(Path(path)) if builds.is_git_unit(path) else None
     if info and info.get("commit"):
         at = (info.get("committed_at") or "")[:16].replace("T", " ")
@@ -72,7 +80,7 @@ def bundle_label(path: Path, manifest: Dict[str, Any], source: Optional[Dict[str
         return f"dev {match.group(1)}" + (f"（基于 {release}）" if release else "")
     if isinstance(source, dict) and source.get("kind") == "release" and source.get("version"):
         return str(source["version"])
-    return str(release or Path(path).name)
+    return str(_agentcore_release_tag(manifest, release) or Path(path).name)
 
 
 def bundle_commit(path: Path, manifest: Dict[str, Any], source: Optional[Dict[str, Any]] = None) -> Optional[str]:
@@ -93,16 +101,16 @@ def bundle_release(path: Path, manifest: Dict[str, Any], source: Optional[Dict[s
     if isinstance(source, dict) and source.get("kind") == "release" and source.get("version"):
         version = str(source["version"])
     else:
-        release = manifest.get("release") if isinstance(manifest.get("release"), dict) else {}
-        version = str(release.get("version") or "")
+        version = _agentcore_release_tag(manifest, bundle_version(manifest)) or ""
     return version if FINAL_RELEASE.match(version) else None
 
 
-def bundle_choices(cfg: Dict[str, Any], config_path: Path) -> List[Dict[str, Any]]:
+def bundle_choices(cfg: Dict[str, Any], config_path: Path, executable: Optional[str] = None) -> List[Dict[str, Any]]:
     """The bundles a profile can freeze: the configured one first, then the
     releases published on GitHub and found under `<state>/bundles/`, newest
     first, each marked downloaded or not, then the bundles built here (never
     the frozen copies). A release not yet downloaded is fetched when used."""
+    selected = resolve_executable(executable)
     choices: List[Dict[str, Any]] = []
     seen = set()
 
@@ -114,10 +122,10 @@ def bundle_choices(cfg: Dict[str, Any], config_path: Path) -> List[Dict[str, Any
         if resolved in seen or any(c["id"] == resolved.name for c in choices):
             return
         try:
-            manifest = check_bundle(resolved)
+            manifest = check_bundle(resolved, selected)
         except ValueError:
             return
-        if not builds.selectable(resolved, cfg.get("source_repo")):
+        if not builds.selectable(resolved, cfg.get("source_repo"), executable=selected):
             return
         if builds.is_git_unit(resolved):
             source = None
@@ -127,7 +135,8 @@ def bundle_choices(cfg: Dict[str, Any], config_path: Path) -> List[Dict[str, Any
                         "label": bundle_label(resolved, manifest, source),
                         "commit": bundle_commit(resolved, manifest, source),
                         "source": source if isinstance(source, dict) else None,
-                        "kind": "release" if release else "build", "version": release, "downloaded": True})
+                        "kind": "release" if release else "build", "version": release,
+                        "executable": selected, "downloaded": True})
 
     if cfg.get("bundle"):
         add(cfg["bundle"], cfg.get("bundle_source"), True)
@@ -146,24 +155,27 @@ def bundle_choices(cfg: Dict[str, Any], config_path: Path) -> List[Dict[str, Any
         if version not in local and all(c["id"] != name for c in choices):
             choices.append({"id": name, "path": str(root / name), "current": False, "label": version,
                             "commit": None, "source": None, "kind": "release", "version": version,
-                            "downloaded": False})
+                            "executable": selected, "downloaded": False})
     return sorted(choices, key=lambda c: (not c["current"], c["kind"] != "release",
-                                          [-n for n in setup.version_key(c["version"] or "")]))
+                                          [-n for n in setup.version_key(c["version"] or "")],
+                                          not setup.AGENTCORE_RELEASE.fullmatch(c["version"] or "")))
 
 
-def current_metacodes(cfg: Dict[str, Any], used: Optional[str] = None) -> Optional[Dict[str, Any]]:
+def current_metacodes(cfg: Dict[str, Any], used: Optional[str] = None,
+                      executable: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """The bundle a run uses, unfrozen, as its record names it."""
     path = used or cfg.get("bundle")
     if not path:
         return None
+    selected = resolve_executable(executable)
     resolved = Path(path).expanduser().resolve()
     try:
-        manifest = check_bundle(resolved)
+        manifest = check_bundle(resolved, selected)
     except ValueError:
         return None
     source = None if builds.is_git_unit(resolved) else cfg.get("bundle_source")
     return {"label": bundle_label(resolved, manifest, source), "commit": bundle_commit(resolved, manifest, source),
-            "bundle": str(resolved), "frozen": False}
+            "bundle": str(resolved), "executable": selected, "frozen": False}
 
 
 def bundle_files(root: Path) -> List[str]:
@@ -174,9 +186,10 @@ def frozen_digest(root: Path) -> str:
     return executors.tree_digest(root, bundle_files(root))
 
 
-def freeze(choice: Dict[str, Any], config_path: Path) -> Dict[str, Any]:
+def freeze(choice: Dict[str, Any], config_path: Path, executable: Optional[str] = None) -> Dict[str, Any]:
     """Copy a bundle, once per content digest, to an immutable location and
     describe it. The copy is verified before it is published."""
+    selected = resolve_executable(executable or choice.get("executable"))
     source_path = Path(choice["path"])
     digest = frozen_digest(source_path)
     root = Path(config_path).parent / "bundles" / "frozen"
@@ -198,11 +211,10 @@ def freeze(choice: Dict[str, Any], config_path: Path) -> Dict[str, Any]:
         finally:
             if staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)
-    manifest = check_bundle(target)
-    binary = target / "bin" / "metacodes"
+    manifest = check_bundle(target, selected)
+    binary = target / "bin" / selected
     info = {"label": choice["label"], "commit": choice.get("commit"), "digest": digest, "bundle": str(target),
-            "source_bundle": str(source_path), "release": (manifest.get("release") or {}).get("version")
-            if isinstance(manifest.get("release"), dict) else None,
+            "source_bundle": str(source_path), "release": bundle_version(manifest), "executable": selected,
             "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest() if binary.is_file() else None,
             "frozen": True}
     if not marker.is_file():
@@ -256,8 +268,11 @@ def checked_items(request: Dict[str, Any]) -> List[Any]:
     return items
 
 
-def profile_id(digest: str, features: List[str]) -> str:
+def profile_id(digest: str, features: List[str], executable: str = DEFAULT_EXECUTABLE) -> str:
+    selected = checked_executable(executable)
     key = digest + "|" + ",".join(features)
+    if selected != DEFAULT_EXECUTABLE:
+        key += "|" + selected
     return "profile-" + hashlib.sha256(key.encode()).hexdigest()[:12]
 
 
@@ -451,20 +466,23 @@ class ProfileManager:
                 raise ValueError("其他 harness 的评测配置不选 metacodes 版本和高级功能")
             return {"id": None, "harness": harness, "features": []}
         features = chosen_features(request.get("features"))
+        selected = resolve_executable()
         cfg = settings(self.runs.config_path)
-        choices = bundle_choices(cfg, self.runs.config_path)
+        choices = bundle_choices(cfg, self.runs.config_path, executable=selected)
         wanted = request.get("bundle")
         choice = next((c for c in choices if c["id"] == wanted), None) if wanted else \
             next((c for c in choices if c["current"]), None)
         if choice is None:
             raise ValueError("请选择工作台列出的 metacodes 版本" if wanted else
-                             self.runs.run_bundle(cfg, None, None)[1] or "请先配置 metacodes 发行包（bench setup）")
+                             self.runs.run_bundle(cfg, None, None, executable=selected)[1]
+                             or "请先配置 metacodes 发行包（bench setup）")
         if not choice["downloaded"]:
             try:
-                path = setup.ensure_release(choice["version"], Path(self.runs.config_path).parent / "bundles")
+                path = setup.ensure_release(choice["version"], Path(self.runs.config_path).parent / "bundles",
+                                            executable=selected)
             except (setup.Failed, OSError, ValueError) as exc:
                 raise ValueError(f"下载 metacodes {choice['version']} 失败：{exc}") from None
-            choice = next((c for c in bundle_choices(cfg, self.runs.config_path)
+            choice = next((c for c in bundle_choices(cfg, self.runs.config_path, executable=selected)
                            if c["id"] == path.name and c["downloaded"]), None)
             if choice is None:
                 raise ValueError(f"下载的 metacodes {path.name} 不可用")
@@ -483,7 +501,8 @@ class ProfileManager:
             elif target["id"]:
                 checked = self.runs.launch(run_request, dry_run=True, frozen=target["metacodes"])
             else:
-                checked = self.runs.launch(run_request, dry_run=True, bundle=target["choice"]["path"])
+                checked = self.runs.launch(run_request, dry_run=True, bundle=target["choice"]["path"],
+                                           executable=target["choice"].get("executable"))
         except ValueError as exc:
             raise ValueError(f"{suite_name}：{exc}") from None
         run_request.update(suite=checked["suite"], tasks=checked["tasks"], executor=checked["executor"],
@@ -508,11 +527,11 @@ class ProfileManager:
         if target.get("harness"):
             return {"id": harness_profile_id(target["harness"]), "harness": target["harness"], "features": []}
         metacodes = freeze(target["choice"], self.runs.config_path)
-        git = builds.provenance(target["choice"]["path"])
+        git = builds.provenance(target["choice"]["path"], executable=metacodes["executable"])
         if git:
             metacodes["git"] = git
-        return {"id": profile_id(metacodes["digest"], target["features"]), "metacodes": metacodes,
-                "features": target["features"]}
+        return {"id": profile_id(metacodes["digest"], target["features"], metacodes["executable"]),
+                "metacodes": metacodes, "features": target["features"]}
 
     def _append(self, target, name, planned, submission=None) -> Dict[str, Any]:
         target = self.identified(target)
@@ -995,9 +1014,12 @@ class ProfileManager:
         self._thread = threading.Thread(target=loop, name="bench-profiles", daemon=True)
         self._thread.start()
 
-    def stop(self) -> None:
+    def request_stop(self) -> None:
         self._stop.set()
         self.wake()
+
+    def stop(self) -> None:
+        self.request_stop()
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
             thread.join(timeout=10.0)
@@ -1017,7 +1039,8 @@ class ProfileManager:
         with self.lock:
             for path, batch in sorted(batches, key=lambda pair: pair[1].get("created_at") or ""):
                 features = batch.get("features") or []
-                pid = profile_id(batch["metacodes"]["digest"], features)
+                pid = profile_id(batch["metacodes"]["digest"], features,
+                                 batch["metacodes"].get("executable") or DEFAULT_EXECUTABLE)
                 record = self.get(pid) or {
                     "id": pid, "name": batch.get("name"), "status": "finished", "created_at": batch.get("created_at"),
                     "started_at": None, "finished_at": None, "metacodes": batch["metacodes"], "features": features,

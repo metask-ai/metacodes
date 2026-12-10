@@ -3,6 +3,7 @@ projects/
 projects/<HEX16>/
 projects/<HEX16>/<HEX24>/
 projects/<HEX16>/<HEX24>/meta.json
+projects/<HEX16>/<HEX24>/session.lock
 projects/<HEX16>/<HEX24>/spans.jsonl
 projects/<HEX16>/<HEX24>/tool-observations.jsonl
 projects/<HEX16>/<HEX24>/transcript.jsonl

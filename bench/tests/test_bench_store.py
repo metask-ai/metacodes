@@ -1342,6 +1342,165 @@ class ChangeFeedTest(StoreCase):
         library.sync()
         self.assertEqual(loads, [None, None])
 
+    def test_refresh_projections_stops_between_trials_and_resumes(self):
+        frozen_time(self)
+        build_fixture(self.root)
+        expected = normal(file_outputs(self.root)["jobs"])
+        store = self.sqlite()
+        ingest.ingest_root(store, self.root)
+        shutil.rmtree(self.root)
+        with store.transaction() as tx:
+            tx.execute("UPDATE trials SET projection = 'old', row_json = '{}'")
+            tx.execute("UPDATE jobs SET projection = 'old'")
+        stop = threading.Event()
+        projected = []
+        real_project = ingest.project_trial
+
+        def stop_after_one(trial_dir):
+            projected.append(trial_dir.name)
+            stop.set()
+            return real_project(trial_dir)
+
+        with patch.object(ingest, "project_trial", side_effect=stop_after_one):
+            ingest.refresh_projections(store, stop=stop)
+        self.assertEqual(len(projected), 1)
+        ingest.refresh_projections(store)
+        library = StoreLibrary(store)
+        self.assertEqual(normal({n: library.job_view(n) for n in library.job_names()}), expected)
+
+    def test_ingest_root_stops_between_jobs_and_resumes(self):
+        frozen_time(self)
+        build_fixture(self.root)
+        expected = normal(file_outputs(self.root)["jobs"])
+        store = self.sqlite()
+        stop = threading.Event()
+        seen = []
+        real_ingest = ingest.ingest_job
+
+        def stop_after_first(target, job_dir, **kwargs):
+            seen.append(job_dir.name)
+            result = real_ingest(target, job_dir, **kwargs)
+            stop.set()
+            return result
+
+        with patch.object(ingest, "ingest_job", side_effect=stop_after_first):
+            ingest.ingest_root(store, self.root, stop=stop)
+        self.assertEqual(len(seen), 1)
+        ingest.ingest_root(store, self.root)
+        library = StoreLibrary(store)
+        self.assertEqual(normal({n: library.job_view(n) for n in library.job_names()}), expected)
+
+    def test_ingest_job_collects_replaced_blob_when_stopped_after_batch_commit(self):
+        job = _job(self.root, "replace-stop", "m", planned=1)
+        trial = _trial(job, "task__a", reward=1.0)
+        first_log = trial / "verifier" / "a.log"
+        second_log = trial / "verifier" / "b.log"
+        old_bytes = b"old verifier log content\n"
+        _write(first_log, old_bytes.decode())
+        _write(second_log, "second log v1\n")
+        store = self.sqlite()
+        ingest.ingest_job(store, job)
+        old_sha = ingest.sha256(old_bytes)
+        with store.read() as tx:
+            self.assertEqual(tx.one("SELECT COUNT(*) FROM blobs WHERE sha256 = ?", (old_sha,))[0], 1)
+
+        new_bytes = b"new verifier log content that replaces old\n"
+        _write(first_log, new_bytes.decode())
+        _write(second_log, "second log v2 updated\n")
+        stop = threading.Event()
+        real_collect = ingest.collect_garbage
+
+        def stop_on_gc(tx, digests):
+            real_collect(tx, digests)
+            stop.set()
+
+        with patch.object(ingest, "BATCH_BYTES", 1), patch.object(ingest, "collect_garbage", side_effect=stop_on_gc):
+            partial = ingest.ingest_job(store, job, stop=stop)
+        self.assertEqual(partial.files_written, 1)
+        self.assertTrue(stop.is_set())
+        with store.read() as tx:
+            self.assertEqual(tx.one("SELECT COUNT(*) FROM files WHERE sha256 = ?", (old_sha,))[0], 0)
+            self.assertEqual(tx.one("SELECT COUNT(*) FROM blobs WHERE sha256 = ?", (old_sha,))[0], 0)
+
+        resumed = ingest.ingest_job(store, job)
+        self.assertEqual(resumed.files_written, 1)
+        with store.read() as tx:
+            self.assertEqual(tx.one("SELECT COUNT(*) FROM blobs WHERE sha256 = ?", (old_sha,))[0], 0)
+            self.assertEqual(tx.one("SELECT COUNT(*) FROM blobs WHERE sha256 = ?", (ingest.sha256(new_bytes),))[0], 1)
+
+    def test_library_close_bounds_wait_when_sync_blocks_and_closes_ephemeral_after_active(self):
+        ephemeral = self.temp / "ephemeral-close"
+        ephemeral.mkdir()
+        store = Store(store_config.SqliteConfig(ephemeral / "bench.sqlite3"), ephemeral_dir=ephemeral)
+        library = StoreLibrary(store, [self.root], owns_store=True)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold():
+            with library._sync_lock, store.read() as tx:
+                tx.one("SELECT 1")
+                entered.set()
+                release.wait(10.0)
+
+        worker = threading.Thread(target=hold, daemon=True)
+        worker.start()
+        self.assertTrue(entered.wait(5.0))
+        started = time.monotonic()
+        library.close(timeout=0.05)
+        self.assertLess(time.monotonic() - started, 1.0)
+        self.assertTrue(ephemeral.exists())
+        with self.assertRaises(StoreError):
+            with store.read():
+                pass
+        release.set()
+        worker.join(5.0)
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(ephemeral.exists())
+        self.assertEqual(store._idle, [])
+
+    def test_server_shutdown_signals_sync_stop_and_releases_socket_during_projection_refresh(self):
+        build_fixture(self.root)
+        store = self.sqlite()
+        ingest.ingest_root(store, self.root)
+        with store.transaction() as tx:
+            tx.execute("UPDATE trials SET projection = 'old', row_json = '{}'")
+            tx.execute("UPDATE jobs SET projection = 'old'")
+        library = StoreLibrary(Store(store.config), [self.root], owns_store=True)
+        workbench = Workbench(library)
+        http = server.make_server(workbench, "127.0.0.1", 0)
+        entered = threading.Event()
+        release = threading.Event()
+        projected = []
+        real_project = ingest.project_trial
+
+        def slow_first(trial_dir):
+            projected.append(trial_dir.name)
+            if len(projected) == 1:
+                entered.set()
+                release.wait(5.0)
+            return real_project(trial_dir)
+
+        serving = threading.Thread(target=http.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        serving.start()
+        try:
+            with patch.object(ingest, "project_trial", side_effect=slow_first):
+                library.start_background(interval=60.0)
+                self.assertTrue(entered.wait(5.0))
+                http.request_shutdown()
+                self.assertTrue(library._stop.is_set())
+                release.set()
+                serving.join(5.0)
+                self.assertFalse(serving.is_alive())
+                started = time.monotonic()
+                http.server_close()
+                self.assertLess(time.monotonic() - started, 2.0)
+        finally:
+            release.set()
+            if http.socket.fileno() != -1:
+                http.server_close()
+        self.assertEqual(http.socket.fileno(), -1)
+        self.assertEqual(len(projected), 1)
+
 
 def wait_for(predicate, timeout=10.0):
     deadline = time.monotonic() + timeout

@@ -62,6 +62,7 @@ pub fn failureText(err: anyerror) []const u8 {
         error.SessionRunningInBackground => "this session is still running in the background; wait for it to finish or bring it back to the foreground first",
         error.InputRecoveryPending => "the input of the interrupted turn is still being recovered",
         error.BackgroundNotRequested => "the turn was not asked to move to the background",
+        error.SessionAlreadyOpen => "session is already open in another process; close that process and retry, or copy/fork the session to a new id",
         error.Busy => "the session is busy with another operation",
         error.OutOfMemory => "out of memory",
         error.Refused => "the session refused the request",

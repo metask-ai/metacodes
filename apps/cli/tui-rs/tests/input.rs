@@ -1022,6 +1022,7 @@ fn console_records(d: &mut Driver, text: &str, gap: std::time::Duration) {
     for ch in text.chars() {
         let (code, modifiers) = match ch {
             '\r' => (KeyCode::Enter, KeyModifiers::NONE),
+            '\n' => (KeyCode::Char('j'), KeyModifiers::CONTROL),
             c if c.is_ascii_uppercase() => (KeyCode::Char(c), KeyModifiers::SHIFT),
             c => (KeyCode::Char(c), KeyModifiers::NONE),
         };
@@ -1146,6 +1147,77 @@ fn an_explicit_paste_after_a_held_enter_keeps_the_burst_and_the_newline() {
     assert_eq!(d.state.composer.text(), "hello\nX");
     assert!(texts(&d, CellKind::User).is_empty());
     assert!(d.kernel.inputs.is_empty());
+}
+
+#[test]
+fn line_feeds_in_a_paste_without_markers_fill_the_draft_and_submit_nothing() {
+    let mut d = driver("");
+    console_records(
+        &mut d,
+        "one\ntwo\nthree\n",
+        std::time::Duration::from_micros(100),
+    );
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "one\ntwo\nthree\n");
+    assert!(texts(&d, CellKind::User).is_empty());
+    assert!(d.kernel.inputs.is_empty());
+
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.kernel.inputs, vec!["one\ntwo\nthree\n".to_string()]);
+    assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
+fn a_single_line_paste_ending_in_a_line_feed_stays_in_the_draft() {
+    let mut d = driver("");
+    console_records(
+        &mut d,
+        "hello world\n",
+        std::time::Duration::from_micros(100),
+    );
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "hello world\n");
+    assert!(texts(&d, CellKind::User).is_empty());
+    assert!(d.kernel.inputs.is_empty());
+    assert!(!d.state.composer.burst_pending());
+}
+
+#[test]
+fn a_line_feed_paste_that_arrives_slowly_is_not_submitted_partway() {
+    let mut d = driver("");
+    for chunk in ["one\n", "two\n", "three"] {
+        console_records(&mut d, chunk, std::time::Duration::from_micros(100));
+        d.state.clock += std::time::Duration::from_millis(100);
+        d.event(Event::Tick);
+    }
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "one\ntwo\nthree");
+    assert!(texts(&d, CellKind::User).is_empty());
+    assert!(d.kernel.inputs.is_empty());
+}
+
+#[test]
+fn single_character_lines_pasted_with_line_feeds_keep_their_order() {
+    let mut d = driver("");
+    console_records(&mut d, "a\nb\nc", std::time::Duration::from_micros(100));
+    settle_burst(&mut d);
+    assert_eq!(d.state.composer.text(), "a\nb\nc");
+    assert!(texts(&d, CellKind::User).is_empty());
+    assert!(d.kernel.inputs.is_empty());
+}
+
+#[test]
+fn a_typed_line_feed_between_two_letters_keeps_both_in_one_draft() {
+    let mut d = driver("");
+    for chunk in ["a", "\n", "b"] {
+        console_records(&mut d, chunk, std::time::Duration::from_micros(100));
+        settle_burst(&mut d);
+    }
+    assert_eq!(d.state.composer.text(), "a\nb");
+    assert!(d.kernel.inputs.is_empty());
+
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.kernel.inputs, vec!["a\nb".to_string()]);
 }
 
 #[test]

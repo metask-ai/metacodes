@@ -129,6 +129,8 @@ class Store:
         self.config = config
         self.dialect = config.backend
         self._idle: List[Any] = []
+        self._active = 0
+        self._closed = False
         self._lock = threading.Lock()
         self._ephemeral_dir = ephemeral_dir
         self._psycopg = None
@@ -169,24 +171,32 @@ class Store:
     @contextmanager
     def _connection(self) -> Iterator[Any]:
         with self._lock:
+            if self._closed:
+                raise StoreError("store is closed")
             connection = self._idle.pop() if self._idle else None
-        if connection is None:
-            connection = self._connect()
+            self._active += 1
         healthy = False
         try:
+            if connection is None:
+                connection = self._connect()
             yield connection
             healthy = True
         finally:
-            if healthy:
-                with self._lock:
-                    if len(self._idle) < MAX_IDLE:
-                        self._idle.append(connection)
-                        connection = None
+            remove_ephemeral = None
+            with self._lock:
+                self._active -= 1
+                if healthy and connection is not None and not self._closed and len(self._idle) < MAX_IDLE:
+                    self._idle.append(connection)
+                    connection = None
+                if self._closed and self._active == 0 and self._ephemeral_dir is not None:
+                    remove_ephemeral, self._ephemeral_dir = self._ephemeral_dir, None
             if connection is not None:
                 try:
                     connection.close()
                 except Exception:
                     pass
+            if remove_ephemeral is not None:
+                shutil.rmtree(remove_ephemeral, ignore_errors=True)
 
     @contextmanager
     def transaction(self, write: bool = True, snapshot: bool = False) -> Iterator[Tx]:
@@ -219,6 +229,9 @@ class Store:
             yield from self._watch_postgres(stop, interval)
 
     def _watch_sqlite(self, stop: threading.Event, interval: float) -> Iterator[Optional[FrozenSet[str]]]:
+        with self._lock:
+            if self._closed or stop.is_set():
+                return
         connection = self._connect()
         try:
             version = connection.execute("PRAGMA data_version").fetchone()[0]
@@ -232,6 +245,9 @@ class Store:
             connection.close()
 
     def _watch_postgres(self, stop: threading.Event, interval: float) -> Iterator[Optional[FrozenSet[str]]]:
+        with self._lock:
+            if self._closed or stop.is_set():
+                return
         connection = self._connect(keepalives=1, keepalives_idle=30, keepalives_interval=10, keepalives_count=3)
         try:
             connection.execute("LISTEN " + schema.CHANGE_CHANNEL)
@@ -251,16 +267,19 @@ class Store:
             connection.close()
 
     def close(self) -> None:
+        remove_ephemeral = None
         with self._lock:
+            self._closed = True
             idle, self._idle = self._idle, []
+            if self._active == 0 and self._ephemeral_dir is not None:
+                remove_ephemeral, self._ephemeral_dir = self._ephemeral_dir, None
         for connection in idle:
             try:
                 connection.close()
             except Exception:
                 pass
-        if self._ephemeral_dir is not None:
-            shutil.rmtree(self._ephemeral_dir, ignore_errors=True)
-            self._ephemeral_dir = None
+        if remove_ephemeral is not None:
+            shutil.rmtree(remove_ephemeral, ignore_errors=True)
 
     # ----------------------------------------------------------------- schema
 

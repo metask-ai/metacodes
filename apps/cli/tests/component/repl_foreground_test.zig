@@ -157,7 +157,7 @@ test "L2 REPL foreground control: Ctrl+B preserves the old Session on failed rep
     const old = frontend.session();
     try std.testing.expectEqual(@as(u64, 1), old.message_count);
     try std.testing.expectEqual(@as(usize, 0), server.requestCount());
-    try std.testing.expectError(error.Refused, frontend.handoff(try fixture.config(server, old.session_id), options(), ""));
+    try std.testing.expectError(error.SessionAlreadyOpen, frontend.handoff(try fixture.config(server, old.session_id), options(), ""));
     try std.testing.expectEqual(old, frontend.session());
     try std.testing.expectEqual(@as(usize, 0), frontend.backgroundCount());
     try std.testing.expectEqual(@as(u64, 1), old.message_count);
