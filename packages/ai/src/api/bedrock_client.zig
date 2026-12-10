@@ -121,6 +121,7 @@ pub const BedrockClient = struct {
     pub fn provider(self: *BedrockClient) provider_mod.Provider {
         return .{
             .ctx = @ptrCast(self),
+            .host_capabilities = &self.host_capabilities,
             .modelFn = &pModel,
             .sendStreamFn = &pSendStream,
             .sendStreamRetryFn = &pSendStreamRetry,
@@ -186,6 +187,7 @@ pub const BedrockClient = struct {
     }
     fn pMaxInputTokensFor(ctx: *anyopaque, model: []const u8) u32 {
         const self = cast(ctx);
+        if (self.host_capabilities.maxInputTokensFor(model)) |declared| return declared;
         if (self.model_context) |mc| if (mc.windowFor(model)) |w| return w;
         return self.context_window;
     }
@@ -267,6 +269,7 @@ pub const BedrockClient = struct {
 
     pub fn maxTokensFor(self: *const BedrockClient, model: []const u8) u32 {
         if (self.max_tokens_override) |value| return value;
+        if (self.host_capabilities.maxTokensFor(model)) |declared| return declared;
         return model_limits_table.limitsFor(bedrock_dialect.bareModel(model)).default;
     }
 

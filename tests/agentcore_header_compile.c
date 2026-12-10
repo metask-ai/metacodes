@@ -31,13 +31,20 @@ _Static_assert(offsetof(metask_agentcore_mcp_api_v1, logout) == 96 &&
                "MCP and Skill management slots moved");
 _Static_assert(METASK_AGENTCORE_MAX_JSON_REQUEST_BYTES_V1 == 65536ULL,
                "provider request byte limit changed");
-_Static_assert(METASK_AGENTCORE_STATUS_CONFIG_CONFLICT == 34u &&
-                   METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED == 35u,
-               "config conflict or transcript format status changed");
+_Static_assert(METASK_AGENTCORE_STATUS_CONFIG_CONFLICT == 34u,
+               "config conflict status changed");
+_Static_assert(METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED == 35u,
+               "checkpoint superseded status changed");
+_Static_assert(METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED == 36u,
+               "transcript format unsupported status changed");
 _Static_assert(METASK_AGENTCORE_MAX_WRITER_PRODUCT_BYTES_V1 == 128ULL &&
                    METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT == 8u &&
                    offsetof(metask_agentcore_runtime_settings_v1, writer_product) == 104,
                "RuntimeSettingsV1 writer_product or transcript error code changed");
+_Static_assert(offsetof(metask_agentcore_session_restore_config_v1, run_control_flags) == 32 &&
+                   offsetof(metask_agentcore_session_restore_config_v1, reserved1) == 36 &&
+                   offsetof(metask_agentcore_session_restore_config_v1, reserved) == 40,
+               "Session restore config layout changed");
 _Static_assert(offsetof(metask_agentcore_api_v1, auth) == 80,
                "AgentCore root auth table moved");
 _Static_assert(sizeof(metask_agentcore_auth_api_v1) == 80,
@@ -58,7 +65,9 @@ _Static_assert(offsetof(metask_agentcore_runtime_api_v1, lock_process_spawn) == 
                "Runtime table lock_process_spawn moved");
 _Static_assert(offsetof(metask_agentcore_runtime_api_v1, unlock_process_spawn) == 32,
                "Runtime table unlock_process_spawn moved");
-_Static_assert(sizeof(metask_agentcore_session_api_v1) == 80,
+_Static_assert(sizeof(metask_agentcore_session_api_v1) == 88 &&
+                   offsetof(metask_agentcore_session_api_v1, run_input_constrained) == 72 &&
+                   offsetof(metask_agentcore_session_api_v1, abort_shell) == 80,
                "Session table layout changed");
 _Static_assert(METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 == 16384ULL,
                "credential byte limit changed");
@@ -162,6 +171,11 @@ _Static_assert(METASK_AGENTCORE_MAX_MODEL_CAPABILITIES_V1 == 256ULL &&
                    METASK_AGENTCORE_MAX_MODEL_CAPABILITY_MODEL_BYTES_V1 == 256ULL,
                "model capability limits changed");
 _Static_assert(sizeof(metask_agentcore_model_capability_v1) == 40 &&
+                   sizeof(metask_agentcore_model_profile_v1) == 72 &&
+                   offsetof(metask_agentcore_model_capability_v1, profile) == 24 &&
+                   offsetof(metask_agentcore_model_capability_v1, reserved1) == 32 &&
+                   offsetof(metask_agentcore_model_profile_v1, max_input_tokens) == 8 &&
+                   offsetof(metask_agentcore_model_profile_v1, max_tokens) == 16 &&
                    sizeof(metask_agentcore_session_host_config_v1) == 168,
                "model capability layouts changed");
 _Static_assert(sizeof(metask_agentcore_prompt_section_v1) == 72 &&

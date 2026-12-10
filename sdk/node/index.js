@@ -40,6 +40,9 @@ function permissionModeCode(name) {
 }
 const SHELL_POLICIES = { disabled: 1, sandboxed: 2, unrestricted: 3 };
 const OPENAI_PROTOCOL_RESPONSES = 1;
+const CAPABILITY_SUPPORTED = 1;
+const CAPABILITY_UNSUPPORTED = 2;
+const MAX_MODEL_CAPABILITIES = 256;
 const STOP_REASONS = {
   1: 'end_turn', 2: 'max_turns', 3: 'aborted', 4: 'tool_error', 5: 'api_error',
   6: 'tool_loop', 7: 'checkpoint_budget_exhausted', 8: 'checkpoint_resource_limit',
@@ -123,6 +126,27 @@ function loadNative(explicit) {
 // handler's error: it must reach the rejection handler that completes the
 // pending call, not escape as an unhandled rejection that kills the host or
 // leaves AgentCore waiting for a call that never completes.
+function copyCapabilities(entries) {
+  if (!Array.isArray(entries) || entries.length > MAX_MODEL_CAPABILITIES) {
+    throw new RangeError(`modelCapabilities must be an array of at most ${MAX_MODEL_CAPABILITIES} models`);
+  }
+  return entries.map((entry) => {
+    const { model, imageInput, maxInputTokens = 0, maxTokens = 0 } = entry ?? {};
+    if (typeof model !== 'string' || model === '') throw new TypeError('model capability needs a non-empty model');
+    if (imageInput !== undefined && typeof imageInput !== 'boolean') throw new TypeError('imageInput must be a boolean');
+    for (const limit of [maxInputTokens, maxTokens]) {
+      if (!Number.isInteger(limit) || limit < 0 || limit > 0xffffffff) {
+        throw new RangeError('model token limits must be unsigned 32-bit integers');
+      }
+    }
+    if (imageInput === undefined && !maxInputTokens && !maxTokens) {
+      throw new TypeError('model capability requires imageInput or a nonzero token limit');
+    }
+    const imageCode = imageInput === undefined ? 0 : imageInput ? CAPABILITY_SUPPORTED : CAPABILITY_UNSUPPORTED;
+    return { model, imageInput: imageCode, maxInputTokens, maxTokens };
+  });
+}
+
 function toJson(value, what) {
   const text = JSON.stringify(value ?? null);
   if (typeof text !== 'string') throw new TypeError(`${what} is not JSON-serializable`);
@@ -321,9 +345,11 @@ class Session {
       allow = [],
       ask = [],
       deny = [],
+      modelCapabilities = [],
       onEvent,
       onUiRequest,
     } = options;
+    const capabilities = copyCapabilities(modelCapabilities);
     if (typeof diagnosticEvents !== 'boolean' || typeof extendedEvents !== 'boolean') {
       throw new TypeError('diagnosticEvents and extendedEvents must be booleans');
     }
@@ -383,6 +409,7 @@ class Session {
         allow,
         ask,
         deny,
+        modelCapabilities: capabilities,
       },
       (kind, a, b) => this._dispatch(kind, a, b),
     );
@@ -586,6 +613,10 @@ class Session {
   /** Ask the active Run to stop; it settles with stopReason 'aborted'. */
   abort() {
     if (this._active && this._handle) this._native.sessionAbort(this._handle, this._active.runId);
+  }
+
+  abortShell(operationId) {
+    this._native.sessionAbortShell(this._handle, operationId);
   }
 
   /** Hand the active Run more user text; returns its acceptance sequence. */

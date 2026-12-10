@@ -58,7 +58,7 @@ When a binary with `FORMAT_VERSION = N` encounters a saved session whose `meta.j
 
 - **Listing:** `transcript.listSessions`, `transcript->list_sessions`, and CLI `/resume` listing include the session and report its `format_version`, `writer_product`, and `kernel_version`.
 - **ID resolution:** `transcript->resolve_session_id` resolves the session normally.
-- **Read-only viewing:** `transcript.readTranscriptRaw` and `transcript->read_messages` return the stored messages (preserving unknown blocks and extensions as read-only payloads) without attempting repair or writes.
+- **Read-only viewing:** `transcript.loadTranscript` and `transcript->read_messages` return the stored messages (preserving unknown blocks, extensions, and unrecognized future-format JSON object records in position as read-only payloads) without attempting repair or writes.
 - **Export:** `session_bundle.exportSession` and `transcript->export_session` succeed so users can inspect, back up, or attach the session to a bug report.
 
 ### Writable, Resume, Restore, and Import Operations Fail Closed
@@ -67,16 +67,16 @@ Continuing writes or restoring a higher-version session returns a distinct upgra
 
 - **Core Zig error:** `error.UnsupportedTranscriptFormat` (`transcript.FlushError.unsupported_format`).
 - **AgentCore C ABI:**
-  - Status code: `METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED` (`35`).
+  - Status code: `METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED` (`36`).
   - Transcript flush error code: `METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT` (`8`, reported in `RunResultV1.transcript_error_code`, `CompactResultV1.transcript_error_code`, and `session_control->describe` as `"unsupported_format"`).
   - Structured JSON error kind on `transcript->import_session` (for `source: "metacodes"`): `"unsupported_transcript_format"`, accompanied by `format_version`, `max_supported_format_version`, `writer_product`, and `kernel_version`.
-- **CLI / Daemon / TUI:** `--resume`, `--session`, REPL `/resume`, daemon `POST /sessions/create` with `"resume": true`, and `metacodes feedback reproduce` exit/fail with an actionable message instructing the user to upgrade.
+- **CLI / Daemon / TUI:** `--resume`, `--session`, REPL `/resume`, daemon `POST /sessions/create` (returning HTTP `422 Unprocessable Content` with the upgrade diagnostic), and `metacodes feedback reproduce` exit/fail with an actionable message instructing the user to upgrade.
 
 ### Zero On-Disk Mutation Guarantee
 
-Before acquiring or creating `<session_dir>/session.lock`, opening `transcript.jsonl` for write, backing up `.corrupt` files, or creating temporary files, writable paths inspect `meta.json` read-only. If `format_version > FORMAT_VERSION`:
+Before acquiring or creating `<session_dir>/session.lock`, opening `transcript.jsonl` for write, backing up `.corrupt` files, or creating temporary files, writable paths inspect `meta.json` read-only. If `format_version > FORMAT_VERSION` (or `meta.json` is unreadable or exceeds the metadata size cap):
 
-- No `session.lock` file is created.
+- No `session.lock` or `transcript.jsonl.lock` file is created.
 - No `.corrupt` backup or `.tmp` file is created.
 - `meta.json` and `transcript.jsonl` remain byte-for-byte identical, and directory entry counts do not change.
 
@@ -88,7 +88,7 @@ Binaries released **before** this contract — specifically **MetaCodes CLI `<= 
 |---|---|
 | Reading a `format_version = 1` session that only adds optional `meta.json` fields (`format_version`, `writer_product`, `kernel_version`, or other extra keys) | **Reads successfully** (`ignore_unknown_fields = true`), **but drops all unknown `meta.json` fields** (including `format_version`, `writer_product`, and `kernel_version`) the next time it rewrites `meta.json`. |
 | Reading a `format_version = 1` session with extra fields on messages or known blocks | **Reads successfully**, **but drops those extra fields** if it rewrites `transcript.jsonl` (compaction, rollback/rewind, or `.corrupt` repair). |
-| Reading a `format_version = 1` session with an unknown `origin` value | **Degrades silently:** treats unknown `origin` as `"participant"` and loses the original value on rewrite. |
+| Reading a `format_version = 1` session with an unknown `origin` value | **Fails to parse** (`InvalidTranscript`) on load because the old parser only accepts `"participant"` and `"host"`; cannot resume the session. |
 | Reading a `format_version = 1` session containing an **unknown block `type`** | **Fails to parse** (`InvalidTranscript`) on load; cannot resume the session. |
 | Opening a **`format_version >= 2`** session for writing | **Does not check `format_version`:** attempts to parse and write as v1, risking parse failure, `.corrupt` rewrite, or silent loss of v2 fields. |
 

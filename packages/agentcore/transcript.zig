@@ -106,12 +106,21 @@ fn unsupportedImportRefused(arena: std.mem.Allocator, failure: *Failure, request
     else
         .{ .format_version = transcript.FORMAT_VERSION + 1 };
     const msg = transcript.formatUnsupportedDiagnostic(arena, info) catch "saved session uses a newer format version than this build supports; upgrade before continuing";
+    const fmt_ver = std.fmt.allocPrint(arena, "{d}", .{info.format_version}) catch "2";
+    const max_ver = std.fmt.allocPrint(arena, "{d}", .{transcript.FORMAT_VERSION}) catch "1";
     return provider.reject(
         failure,
         wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED,
         msg,
         "unsupported_transcript_format",
-        &.{ .{ .key = "source", .value = request.source }, .{ .key = "path", .value = request.path } },
+        &.{
+            .{ .key = "source", .value = request.source },
+            .{ .key = "path", .value = request.path },
+            .{ .key = "format_version", .value = fmt_ver },
+            .{ .key = "max_supported_format_version", .value = max_ver },
+            .{ .key = "writer_product", .value = info.writer_product },
+            .{ .key = "kernel_version", .value = info.kernel_version },
+        },
     );
 }
 
@@ -444,7 +453,9 @@ fn writeBlock(out: *Writer, arena: std.mem.Allocator, m: message.Message, block:
         .reasoning_item => &.{ "type", "model" },
         .unknown => &.{},
     };
-    try writeExtraMembers(out, arena, m.blockExtraJson(block_index), skip_keys);
+    if (m.blockExtraJson(block_index)) |extra| {
+        try writeExtraMembers(out, arena, extra, skip_keys);
+    }
     try out.raw("}");
 }
 

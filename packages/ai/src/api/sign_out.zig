@@ -24,6 +24,8 @@ const provider_ids = @import("../provider/ids.zig");
 const config_store = @import("../provider/config_store.zig");
 const selection_mod = @import("../provider/selection.zig");
 const registry_mod = @import("../provider/registry.zig");
+const metask_oauth = @import("metask_oauth.zig");
+const metask_listing = @import("metask_listing.zig");
 
 /// What was on disk and is gone.
 pub const Removed = struct {
@@ -59,8 +61,18 @@ pub fn removeMetaskSignIns(allocator: std.mem.Allocator, state_root: []const u8)
         };
         removed.browser = true;
     }
+    forgetSessionList(allocator, state_root);
     removed.device = try provider_oauth.Session.removeStored(allocator, state_root, provider_ids.Slug.lit("metask"));
     return removed;
+}
+
+fn forgetSessionList(allocator: std.mem.Allocator, state_root: []const u8) void {
+    var session = provider_oauth.Session.initHome(allocator, state_root, provider_ids.Slug.lit("metask")) catch return;
+    defer session.deinit();
+    if (!(session.load() catch false)) return;
+    const tokens = session.tokens orelse return;
+    const gateway = (metask_oauth.modelGateway(tokens.gateway_url) catch null) orelse return;
+    metask_listing.forgetKept(allocator, state_root, gateway);
 }
 
 /// Whether `selection` resolves, in `catalog`, to a Metask route. One that
@@ -123,4 +135,32 @@ test "signing out removes both Metask sign-ins and says which were there" {
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "oauth/metask.json", .data = "{}" });
     const device_only = try removeMetaskSignIns(a, root);
     try testing.expect(!device_only.browser and device_only.device);
+}
+
+test "signing out deletes the copy of the session's model list kept on this machine" {
+    if (std.c.getenv(auth.AUTH_FILE_ENV) != null or std.c.getenv("METACODES_OAUTH_DIR") != null or std.c.getenv("METASK_GATEWAY_URL") != null) return error.SkipZigTest;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const gateway = "http://127.0.0.1:9";
+    {
+        var session = try provider_oauth.Session.initHome(a, root, provider_ids.Slug.lit("metask"));
+        defer session.deinit();
+        try session.importOutcome(.{
+            .access_token = "at-sign-out",
+            .refresh_token = "rt-sign-out",
+            .expires_in_seconds = 3600,
+            .gateway_url = gateway,
+        }, @import("metacodes-base").util.time.nowUnix());
+    }
+    const route: metask_listing.Route = .{ .session = .{ .gateway = gateway, .bearer = "at-sign-out" } };
+    metask_listing.keep(a, root, route, "{\"data\":[{\"id\":\"glm-5\"}]}");
+    const before = metask_listing.kept(a, root, route) orelse return error.NotKept;
+    a.free(before);
+
+    const removed = try removeMetaskSignIns(a, root);
+    try testing.expect(removed.device);
+    try testing.expect(metask_listing.kept(a, root, route) == null);
 }

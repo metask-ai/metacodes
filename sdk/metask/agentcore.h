@@ -70,7 +70,8 @@ extern "C" {
 /* config.json moved past a provider request's expected_revision; nothing was
  * written. */
 #define METASK_AGENTCORE_STATUS_CONFIG_CONFLICT 34u
-#define METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED 35u
+#define METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED 35u
+#define METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED 36u
 
 #define METASK_AGENTCORE_PROVIDER_ANTHROPIC 1u
 #define METASK_AGENTCORE_PROVIDER_OPENAI 2u
@@ -251,8 +252,9 @@ extern "C" {
 #define METASK_AGENTCORE_RUN_INPUT_CONTINUE_HISTORY 5u
 #define METASK_AGENTCORE_RUN_INPUT_PART_TEXT 1u
 #define METASK_AGENTCORE_RUN_INPUT_PART_IMAGE 2u
-/* Revision 21 model_capability_v1.image_input_code. Zero is not a declaration;
- * leave a model out to make no statement. */
+/* Revision 21 model_capability_v1.image_input_code. From Revision 32 zero
+ * makes no statement about image input; the entry must then carry a profile
+ * with a nonzero limit. */
 #define METASK_AGENTCORE_CAPABILITY_SUPPORTED 1u
 #define METASK_AGENTCORE_CAPABILITY_UNSUPPORTED 2u
 /* Revision 22 run_options_v1.time_context_code: how the runtime tells the model
@@ -784,15 +786,25 @@ typedef struct {
     uint64_t reserved[4];
 } metask_agentcore_durable_budget_profile_v1;
 
-/* Revision 21: one Host statement about one model's image input. `model` is
- * non-empty UTF-8 of at most METASK_AGENTCORE_MAX_MODEL_CAPABILITY_MODEL_BYTES_V1
- * bytes, matched against the model a request names ignoring case. */
 typedef struct {
     uint32_t struct_size;
-    /* METASK_AGENTCORE_CAPABILITY_SUPPORTED or _UNSUPPORTED. */
+    uint32_t reserved0;
+    uint64_t max_input_tokens;
+    uint64_t max_tokens;
+    uint64_t reserved[6];
+} metask_agentcore_model_profile_v1;
+
+/* Revision 21: one Host statement about one model's image input; from
+ * Revision 32 also its token limits. `model` is non-empty UTF-8 of at most
+ * METASK_AGENTCORE_MAX_MODEL_CAPABILITY_MODEL_BYTES_V1 bytes, matched against
+ * the model a request names ignoring case. */
+typedef struct {
+    uint32_t struct_size;
+    /* Zero, METASK_AGENTCORE_CAPABILITY_SUPPORTED or _UNSUPPORTED. */
     uint32_t image_input_code;
     metask_agentcore_bytes_view_v1 model;
-    uint64_t reserved[2];
+    const metask_agentcore_model_profile_v1 *profile;
+    uint64_t reserved1;
 } metask_agentcore_model_capability_v1;
 
 /* Revision 24 (issue #277) team role codes for
@@ -855,7 +867,8 @@ typedef struct {
     /* Revision 21: borrowed for the call; null with a zero count makes no
      * statement. At most METASK_AGENTCORE_MAX_MODEL_CAPABILITIES_V1 entries,
      * each naming a distinct model. A declaration outranks the built-in model
-     * family table for the Session's model, every set_model target, and its
+     * family table, and its token limits outrank models.toml and the provider
+     * catalog, for the Session's model, every set_model target, and its
      * tool-scoped providers; restore uses the current Host's declarations. */
     const metask_agentcore_model_capability_v1 *model_capabilities;
     uint64_t model_capability_count;
@@ -1157,7 +1170,9 @@ typedef struct {
     const metask_agentcore_session_host_config_v1 *host;
     const metask_agentcore_checkpoint_source_v1 *source;
     const metask_agentcore_checkpoint_limits_v1 *limits;
-    uint64_t reserved[4];
+    uint32_t run_control_flags;
+    uint32_t reserved1;
+    uint64_t reserved[3];
 } metask_agentcore_session_restore_config_v1;
 
 typedef struct {
@@ -1360,6 +1375,8 @@ typedef uint32_t (*metask_agentcore_session_json_request_fn_v1)(
     metask_agentcore_owned_bytes_v1 *, metask_agentcore_owned_bytes_v1 *);
 typedef uint32_t (*metask_agentcore_session_request_background_fn_v1)(
     metask_agentcore_session *, uint64_t, metask_agentcore_owned_bytes_v1 *);
+typedef uint32_t (*metask_agentcore_session_abort_shell_fn_v1)(
+    metask_agentcore_session *, uint64_t, metask_agentcore_owned_bytes_v1 *);
 typedef uint32_t (*metask_agentcore_mcp_begin_login_fn_v1)(
     metask_agentcore_runtime *, metask_agentcore_bytes_view_v1,
     metask_agentcore_mcp_login **, metask_agentcore_owned_bytes_v1 *);
@@ -1379,7 +1396,7 @@ typedef uint32_t (*metask_agentcore_json_keyed_request_fn_v1)(
 typedef void (*metask_agentcore_buffer_release_fn_v1)(
     metask_agentcore_owned_bytes_v1 *);
 
-/* Function-table order is fixed within Revision 31. No earlier revision layout
+/* Function-table order is fixed within Revision 32. No earlier revision layout
  * is accepted, probed, aliased, or dispatched. */
 typedef struct metask_agentcore_runtime_api_v1 {
     uint32_t struct_size;
@@ -1430,6 +1447,7 @@ typedef struct metask_agentcore_session_api_v1 {
     metask_agentcore_session_json_request_fn_v1 run_shell;
     metask_agentcore_session_request_background_fn_v1 request_background;
     metask_agentcore_session_run_input_constrained_fn_v1 run_input_constrained;
+    metask_agentcore_session_abort_shell_fn_v1 abort_shell;
 } metask_agentcore_session_api_v1;
 
 typedef struct metask_agentcore_session_control_api_v1 {
@@ -1910,6 +1928,7 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_selector_v1, 80);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_mcp_selection_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_durable_budget_profile_v1, 112);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_host_config_v1, 168);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_model_profile_v1, 72);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_model_capability_v1, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_prompt_section_v1, 72);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_prompt_profile_v1, 56);
@@ -1932,11 +1951,14 @@ METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_source_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_export_config_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_checkpoint_export_result_v1, 96);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_restore_config_v1, 64);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_restore_config_v1, run_control_flags, 32);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_restore_config_v1, reserved, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_runtime_api_v1, 40);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_api_v1, 80);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_api_v1, 88);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_run_constraints_v1, 72);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_request_bound_v1, 24);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_api_v1, run_input_constrained, 72);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_api_v1, abort_shell, 80);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_constraints_v1, on_request, 32);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_session_control_api_v1, 176);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_control_api_v1, export_increment, 168);
@@ -2015,7 +2037,12 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_host_config_v1, model_ca
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_host_config_v1, team, 160);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_model_capability_v1, image_input_code, 4);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_model_capability_v1, model, 8);
-METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_model_capability_v1, reserved, 24);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_model_capability_v1, profile, 24);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_model_capability_v1, reserved1, 32);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_model_profile_v1, reserved0, 4);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_model_profile_v1, max_input_tokens, 8);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_model_profile_v1, max_tokens, 16);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_model_profile_v1, reserved, 24);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, host, 8);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, model, 16);
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_session_create_config_v1, prompt_profile, 32);

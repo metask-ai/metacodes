@@ -79,7 +79,8 @@ comptime {
         @intFromEnum(wire.Status.not_user_message) != 32 or
         @intFromEnum(wire.Status.message_position_compacted) != 33 or
         @intFromEnum(wire.Status.config_conflict) != 34 or
-        @intFromEnum(wire.Status.transcript_format_unsupported) != 35 or
+        @intFromEnum(wire.Status.checkpoint_superseded) != 35 or
+        @intFromEnum(wire.Status.transcript_format_unsupported) != 36 or
         wire.MAX_WRITER_PRODUCT_BYTES_V1 != 128 or
         wire.TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT != 8)
         @compileError("source-free Revision 23-32 codes must match the public contract");
@@ -656,9 +657,11 @@ pub fn main(init: std.process.Init) !void {
     if (api.raw.abi_revision != wire.ABI_REVISION) return error.UnexpectedRevision;
     const legacy = try sdk.Api.validate(sdk.metask_agentcore_get_api(wire.ABI_VERSION_V1));
     if (legacy.raw.session.?.struct_size != 72 or legacy.raw.session_control.?.struct_size != 144 or
-        legacy.session().runInputConstrained() != null or legacy.sessionControl().initialize() != null or
+        legacy.session().runInputConstrained() != null or legacy.session().abortShell() != null or
+        legacy.sessionControl().initialize() != null or
         legacy.sessionControl().exportState() != null) return error.UnexpectedLegacySurface;
-    if (api.session().runInputConstrained() == null or api.sessionControl().initialize() == null or api.sessionControl().exportState() == null)
+    if (api.raw.session.?.struct_size != 88 or api.session().runInputConstrained() == null or api.session().abortShell() == null or
+        api.sessionControl().initialize() == null or api.sessionControl().exportState() == null)
         return error.MissingExtensions;
     if (sdk.metask_agentcore_get_api(2) != null) return error.UnexpectedAbi;
     try verifyRevisionMismatchRejection(api);
@@ -1164,7 +1167,6 @@ pub fn main(init: std.process.Init) !void {
         .struct_size = @sizeOf(wire.ModelCapabilityV1),
         .image_input_code = wire.CAPABILITY_SUPPORTED,
         .model = sdk.bytesView("artifact-vision"),
-        .reserved = [_]u64{0} ** 2,
     }};
     session_host.model_capabilities = &restore_capabilities;
     session_host.model_capability_count = restore_capabilities.len;
@@ -1174,6 +1176,7 @@ pub fn main(init: std.process.Init) !void {
     restore_config.host = &session_host;
     restore_config.source = &checkpoint_source;
     restore_config.limits = &checkpoint_limits;
+    restore_config.run_control_flags = wire.RUN_CONTROL_ALL;
     var restore_report = std.mem.zeroes(wire.OwnedBytesV1);
     defer api.bufferRelease()(&restore_report);
     var initialize_config = std.mem.zeroes(wire.SessionInitializeConfigV1);
@@ -1196,6 +1199,8 @@ pub fn main(init: std.process.Init) !void {
     restored_catalog = null;
     session_host.skill_catalog = null;
     try probe.registerSession(session.?);
+    if (!std.meta.eql(try describeRunControl(a, api, session), .{ .project_rules = .enforced, .abandoned_run = .record_abandoned }))
+        return error.RestoredRunControlLost;
     {
         const encoded_report = try sdk.borrowedBytes(.{
             .ptr = restore_report.ptr,
@@ -1566,6 +1571,25 @@ fn describedMessageCount(a: std.mem.Allocator, api: sdk.Api, session: ?*wire.Ses
     }));
     defer decoded.deinit();
     return decoded.value.conversation.message_count;
+}
+
+const DescribedRunControl = struct {
+    project_rules: sdk.protocol.ProjectRules,
+    abandoned_run: sdk.protocol.AbandonedRun,
+};
+
+fn describeRunControl(a: std.mem.Allocator, api: sdk.Api, session: ?*wire.SessionHandle) !DescribedRunControl {
+    var diagnostic = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer api.bufferRelease()(&diagnostic);
+    var description = wire.OwnedBytesV1{ .ptr = null, .len = 0 };
+    defer api.bufferRelease()(&description);
+    try expectStatus(.ok, api.sessionControl().describe()(session, &description, &diagnostic), diagnostic);
+    const decoded = try sdk.decodeSessionDescription(a, try sdk.borrowedBytes(.{
+        .ptr = description.ptr,
+        .len = description.len,
+    }));
+    defer decoded.deinit();
+    return .{ .project_rules = decoded.value.run_control.project_rules, .abandoned_run = decoded.value.run_control.abandoned_run };
 }
 
 const DescribedPermission = struct {

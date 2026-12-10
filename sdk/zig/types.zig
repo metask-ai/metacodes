@@ -65,7 +65,8 @@ pub const Status = enum(u32) {
     /// Revision 30: `config.json` moved past the request's
     /// `expected_revision`. Nothing was written.
     config_conflict = 34,
-    transcript_format_unsupported = 35,
+    checkpoint_superseded = 35,
+    transcript_format_unsupported = 36,
 
     pub fn fromCode(code: u32) error{UnknownStatus}!Status {
         return switch (code) {
@@ -103,6 +104,7 @@ pub const Status = enum(u32) {
             @intFromEnum(Status.not_user_message) => .not_user_message,
             @intFromEnum(Status.message_position_compacted) => .message_position_compacted,
             @intFromEnum(Status.config_conflict) => .config_conflict,
+            @intFromEnum(Status.checkpoint_superseded) => .checkpoint_superseded,
             @intFromEnum(Status.transcript_format_unsupported) => .transcript_format_unsupported,
             else => error.UnknownStatus,
         };
@@ -143,6 +145,7 @@ pub const STATUS_MESSAGE_POSITION_OUT_OF_RANGE: u32 = @intFromEnum(Status.messag
 pub const STATUS_NOT_USER_MESSAGE: u32 = @intFromEnum(Status.not_user_message);
 pub const STATUS_MESSAGE_POSITION_COMPACTED: u32 = @intFromEnum(Status.message_position_compacted);
 pub const STATUS_CONFIG_CONFLICT: u32 = @intFromEnum(Status.config_conflict);
+pub const STATUS_CHECKPOINT_SUPERSEDED: u32 = @intFromEnum(Status.checkpoint_superseded);
 pub const STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED: u32 = @intFromEnum(Status.transcript_format_unsupported);
 
 pub const ProviderKind = enum(u32) {
@@ -414,8 +417,9 @@ pub const RUN_INPUT_CONTINUE_HISTORY: u32 = 5;
 
 pub const RUN_INPUT_PART_TEXT: u32 = 1;
 pub const RUN_INPUT_PART_IMAGE: u32 = 2;
-/// Revision 21 `ModelCapabilityV1.image_input_code` values. Zero is not a
-/// declaration and is refused; leave a model out to make no statement.
+/// Revision 21 `ModelCapabilityV1.image_input_code` values. From Revision 32
+/// zero makes no statement about image input; the entry must then carry a
+/// profile with a nonzero limit.
 pub const CAPABILITY_SUPPORTED: u32 = 1;
 pub const CAPABILITY_UNSUPPORTED: u32 = 2;
 /// Revision 22 `RunOptionsV1.time_context_code`: how the runtime tells the
@@ -1014,10 +1018,11 @@ pub const SessionHostConfigV1 = extern struct {
     run_journal_mode_code: u32,
     /// PROTOCOL_DEFAULT, or a protocol code defined for provider_kind_code.
     protocol_kind_code: u32,
-    /// Revision 21: what the Host knows about its models' image input,
-    /// borrowed for the call. Null with a zero count makes no statement.
-    /// Each entry names one model (matched ignoring case, at most once) and
-    /// outranks the built-in model-family table for the Session's model,
+    /// Revision 21: what the Host knows about its models' image input and,
+    /// from Revision 32, token limits, borrowed for the call. Null with a
+    /// zero count makes no statement. Each entry names one model (matched
+    /// ignoring case, at most once) and outranks the built-in model-family
+    /// table, models.toml and the provider catalog for the Session's model,
     /// every `set_model` target, and its tool-scoped providers.
     model_capabilities: ?[*]const ModelCapabilityV1,
     model_capability_count: u64,
@@ -1045,14 +1050,23 @@ pub const TeamConfigV1 = extern struct {
     reserved: [2]u64,
 };
 
+pub const ModelProfileV1 = extern struct {
+    struct_size: u32 = @sizeOf(ModelProfileV1),
+    reserved0: u32 = 0,
+    max_input_tokens: u64 = 0,
+    max_tokens: u64 = 0,
+    reserved: [6]u64 = @splat(0),
+};
+
 /// Revision 21: one Host statement about one model.
 pub const ModelCapabilityV1 = extern struct {
     struct_size: u32,
-    /// CAPABILITY_SUPPORTED or CAPABILITY_UNSUPPORTED.
+    /// Zero, CAPABILITY_SUPPORTED or CAPABILITY_UNSUPPORTED.
     image_input_code: u32,
     /// Non-empty UTF-8, at most MAX_MODEL_CAPABILITY_MODEL_BYTES_V1.
     model: BytesViewV1,
-    reserved: [2]u64,
+    profile: ?*const ModelProfileV1 = null,
+    reserved1: u64 = 0,
 };
 
 /// One edit of the kernel system-prompt sections (#184).
@@ -1366,7 +1380,9 @@ pub const SessionRestoreConfigV1 = extern struct {
     host: ?*const SessionHostConfigV1,
     source: ?*const CheckpointSourceV1,
     limits: ?*const CheckpointLimitsV1,
-    reserved: [4]u64,
+    run_control_flags: u32,
+    reserved1: u32,
+    reserved: [3]u64,
 };
 
 pub const SessionInitializeConfigV1 = extern struct {
@@ -1685,6 +1701,11 @@ pub const SessionRequestBackgroundFnV1 = *const fn (
     run_id: u64,
     out_diagnostic: ?*OwnedBytesV1,
 ) callconv(.c) u32;
+pub const SessionAbortShellFnV1 = *const fn (
+    session: ?*SessionHandle,
+    operation_id: u64,
+    out_diagnostic: ?*OwnedBytesV1,
+) callconv(.c) u32;
 pub const McpBeginLoginFnV1 = *const fn (
     runtime: ?*RuntimeHandle,
     request_json: BytesViewV1,
@@ -1740,6 +1761,7 @@ pub const SessionApiV1 = extern struct {
     run_shell: ?SessionJsonRequestFnV1,
     request_background: ?SessionRequestBackgroundFnV1,
     run_input_constrained: ?SessionRunInputConstrainedFnV1 = null,
+    abort_shell: ?SessionAbortShellFnV1 = null,
 };
 
 pub const REQUEST_GATE_DENY: u32 = 0;
@@ -1995,11 +2017,15 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 56), @sizeOf(CheckpointExportConfigV1));
     try std.testing.expectEqual(@as(usize, 96), @sizeOf(CheckpointExportResultV1));
     try std.testing.expectEqual(@as(usize, 64), @sizeOf(SessionRestoreConfigV1));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(SessionRestoreConfigV1, "run_control_flags"));
+    try std.testing.expectEqual(@as(usize, 36), @offsetOf(SessionRestoreConfigV1, "reserved1"));
+    try std.testing.expectEqual(@as(usize, 40), @offsetOf(SessionRestoreConfigV1, "reserved"));
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(RuntimeApiV1));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(RuntimeApiV1, "lock_process_spawn"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RuntimeApiV1, "unlock_process_spawn"));
-    try std.testing.expectEqual(@as(usize, 80), @sizeOf(SessionApiV1));
+    try std.testing.expectEqual(@as(usize, 88), @sizeOf(SessionApiV1));
     try std.testing.expectEqual(@as(usize, 72), @offsetOf(SessionApiV1, "run_input_constrained"));
+    try std.testing.expectEqual(@as(usize, 80), @offsetOf(SessionApiV1, "abort_shell"));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(RunConstraintsV1));
     try std.testing.expectEqual(@as(usize, 24), @sizeOf(RequestBoundV1));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(RunConstraintsV1, "on_request"));
@@ -2108,7 +2134,13 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 40), @sizeOf(ModelCapabilityV1));
     try std.testing.expectEqual(@as(usize, 4), @offsetOf(ModelCapabilityV1, "image_input_code"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(ModelCapabilityV1, "model"));
-    try std.testing.expectEqual(@as(usize, 24), @offsetOf(ModelCapabilityV1, "reserved"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(ModelCapabilityV1, "profile"));
+    try std.testing.expectEqual(@as(usize, 32), @offsetOf(ModelCapabilityV1, "reserved1"));
+    try std.testing.expectEqual(@as(usize, 72), @sizeOf(ModelProfileV1));
+    try std.testing.expectEqual(@as(usize, 4), @offsetOf(ModelProfileV1, "reserved0"));
+    try std.testing.expectEqual(@as(usize, 8), @offsetOf(ModelProfileV1, "max_input_tokens"));
+    try std.testing.expectEqual(@as(usize, 16), @offsetOf(ModelProfileV1, "max_tokens"));
+    try std.testing.expectEqual(@as(usize, 24), @offsetOf(ModelProfileV1, "reserved"));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(SessionCreateConfigV1, "host"));
     try std.testing.expectEqual(@as(usize, 16), @offsetOf(SessionCreateConfigV1, "model"));
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(SessionCreateConfigV1, "prompt_profile"));
@@ -2212,8 +2244,9 @@ test "typed status and stop reason validate every public code" {
     try std.testing.expectEqual(Status.not_user_message, try Status.fromCode(32));
     try std.testing.expectEqual(Status.message_position_compacted, try Status.fromCode(33));
     try std.testing.expectEqual(Status.config_conflict, try Status.fromCode(34));
-    try std.testing.expectEqual(Status.transcript_format_unsupported, try Status.fromCode(35));
-    try std.testing.expectError(error.UnknownStatus, Status.fromCode(36));
+    try std.testing.expectEqual(Status.checkpoint_superseded, try Status.fromCode(35));
+    try std.testing.expectEqual(Status.transcript_format_unsupported, try Status.fromCode(36));
+    try std.testing.expectError(error.UnknownStatus, Status.fromCode(37));
     try std.testing.expectError(error.UnknownStatus, Status.fromCode(std.math.maxInt(u32)));
     try std.testing.expectError(error.UnknownStopReason, StopReason.fromCode(0));
     try std.testing.expectEqual(StopReason.checkpoint_resource_limit, try StopReason.fromCode(8));

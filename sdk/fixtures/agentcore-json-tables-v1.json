@@ -219,6 +219,7 @@
         "availability": "available",
         "health": "unknown",
         "default": false,
+        "start_candidate": true,
         "limits": {
           "context_window": 1048576,
           "max_input_tokens": null,
@@ -721,6 +722,11 @@
     "result": "<tool result JSON>",
     "message_position": 1
   },
+  "session_run_shell_interrupted": {
+    "result": "{\"interrupted\":true}",
+    "message_position": 1,
+    "interrupted": true
+  },
   "session_set_reasoning_effort": {
     "reasoning_effort": "high"
   },
@@ -1122,6 +1128,8 @@
     "empty_command": [],
     "shell_unavailable": [],
     "shell_failed": [],
+    "invalid_operation_id": [],
+    "stale_operation_id": [],
     "invalid_run_id": [
       "run_id"
     ],
