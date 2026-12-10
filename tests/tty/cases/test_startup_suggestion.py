@@ -19,7 +19,7 @@ import sys
 import threading
 import time
 
-from screen import Screen
+from screen import Screen, str_width
 from tty_driver import READY, case_tmpdir, run
 
 try:
@@ -30,6 +30,7 @@ except Exception:  # noqa: BLE001
 
 PLACEHOLDER = 'Try "fix typecheck errors"'.encode()
 LEAD = "  suggestion: explain or improve "
+WIDE_NAME = "这是一个放不进八十列终端一行里的很长很长的中文文件名称.md"
 
 
 def _need_git():
@@ -71,8 +72,8 @@ def _one_commit_repo(path="src/recent_change.zig"):
     git = ["git", "-C", repo, "-c", "user.name=tty", "-c", "user.email=tty@example.invalid"]
     for args in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "one"]):
         subprocess.run(git + args, check=True, capture_output=True)
-    subprocess.run(["/usr/bin/env", "git", "log", "-1", "--name-only", "--pretty=format:"],
-                   cwd=repo, env={}, capture_output=True)
+    subprocess.run(["/usr/bin/env", "git", "-c", "core.quotePath=false", "log", "-1",
+                    "--name-only", "--pretty=format:"], cwd=repo, env={}, capture_output=True)
     return repo
 
 
@@ -155,3 +156,26 @@ def test_a_file_name_wider_than_the_row_is_cut_with_an_ellipsis(bin_path):
     assert below == "", f"the suggestion wrapped onto a second row: {row!r} / {below!r}"
     assert row == LEAD + name[:45] + "…", row
     assert len(row) == 79, len(row)
+
+
+def test_a_chinese_path_that_fits_the_row_is_printed_as_its_text(bin_path):
+    _need_git()
+    _, row, below = _suggestion_rows(bin_path, "文档/说明.md")
+    assert (row, below) == (LEAD + "文档/说明.md", ""), (row, below)
+
+
+def test_a_long_chinese_file_name_is_cut_by_columns_on_one_row(bin_path):
+    _need_git()
+    assert str_width(LEAD + "笔记/" + WIDE_NAME) > 80
+    _, row, below = _suggestion_rows(bin_path, "笔记/" + WIDE_NAME)
+    assert below == "", f"the suggestion wrapped onto a second row: {row!r} / {below!r}"
+    assert "\\" not in row, f"the row shows git's escapes: {row!r}"
+    assert row == LEAD + WIDE_NAME[:22] + "…", row
+    assert str_width(row) == 78, str_width(row)
+
+
+def test_a_path_git_still_quotes_gives_its_file_name_and_whole_escapes(bin_path):
+    _need_git()
+    _, row, below = _suggestion_rows(bin_path, "notes/x" + "\t" * 30 + ".zig")
+    assert below == "", f"the suggestion wrapped onto a second row: {row!r} / {below!r}"
+    assert row == LEAD + '"x' + "\\t" * 21 + "…", row

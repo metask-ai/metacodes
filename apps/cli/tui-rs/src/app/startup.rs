@@ -8,6 +8,7 @@ use ratatui::text::Span;
 
 use super::UiState;
 use crate::transcript::Cell;
+use crate::transcript::CellKind;
 use crate::transcript::Logical;
 use crate::transcript::Wrap;
 use crate::view::theme;
@@ -39,9 +40,9 @@ pub fn first_start_notice(state_root: Option<&Path>) -> String {
     out
 }
 
-pub fn suggestion_from_git(out: &str) -> Option<String> {
-    let file = out.lines().map(str::trim).find(|l| !l.is_empty())?;
-    Some(format!("  suggestion: explain or improve {file}"))
+pub fn suggested_file(git_out: &str) -> Option<&str> {
+    let file = git_out.lines().map(str::trim).find(|l| !l.is_empty())?;
+    (!file.chars().any(char::is_control)).then_some(file)
 }
 
 pub struct SuggestionGit {
@@ -78,7 +79,14 @@ impl SuggestionGit {
 
 fn git_last_files(cwd: &Path) -> Option<String> {
     let mut child = Command::new("git")
-        .args(["log", "-1", "--name-only", "--pretty=format:"])
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "log",
+            "-1",
+            "--name-only",
+            "--pretty=format:",
+        ])
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -127,10 +135,8 @@ pub fn push_first_start_notice(state: &mut UiState) {
 }
 
 pub fn push_suggestion(state: &mut UiState, git_out: &str) {
-    if let Some(text) = suggestion_from_git(git_out) {
-        let mut cell = Cell::lines(vec![dim_line(&text)]);
-        cell.text = text;
-        state.transcript.push_cell(cell);
+    if let Some(file) = suggested_file(git_out) {
+        state.transcript.push(CellKind::Suggestion, file);
     }
 }
 
