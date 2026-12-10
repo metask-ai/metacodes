@@ -4,6 +4,7 @@ import io
 import json
 import os
 import plistlib
+import signal
 import subprocess
 import sys
 import tempfile
@@ -11,7 +12,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Sequence
 from unittest import mock
 
 from scripts import apple_terminal_keys as probe
@@ -91,14 +92,15 @@ class ScriptTextTest(unittest.TestCase):
         self.assertEqual(probe.applescript_text("a\tb"), "(character id {97, 9, 98} as text)")
         for source in (probe.inventory_script(), probe.profile_look_script("中文"), probe.tab_look_script("/dev/ttys001"),
                        probe.new_window_script("exec 'x'", "中文"), probe.selection_script("a", "b"), probe.delete_script("a"),
-                       probe.dialogs_script(), probe.close_script(2), probe.QUIT_KEY_SCRIPT):
+                       probe.dialogs_script(), probe.close_script("/dev/ttys002", ["/dev/ttys002"]), probe.QUIT_SCRIPT):
             source.encode("ascii")
 
     def test_no_variable_takes_a_word_the_applications_define(self) -> None:
         taken = {"front", "back", "middle", "title", "name", "contents", "tab", "window", "index", "id", "selected", "history"}
         sources = (probe.inventory_script(), probe.profile_look_script("a"), probe.tab_look_script("/dev/ttys001"),
                    probe.new_window_script("x", "a"), probe.selection_script("a", "b"), probe.delete_script("a"),
-                   probe.dialogs_script(), probe.close_script(2), probe.QUIT_KEY_SCRIPT, probe.key_script(probe.KEYS["return"], 1))
+                   probe.dialogs_script(), probe.close_script("/dev/ttys002", ["/dev/ttys002"]), probe.QUIT_SCRIPT,
+                   probe.key_script(probe.KEYS["return"], 1))
         for source in sources:
             for line in source.splitlines():
                 words = line.split()
@@ -124,11 +126,37 @@ class ScriptTextTest(unittest.TestCase):
         self.assertIn('if (tty of tab i of w) is "/dev/ttys004" then', source)
         self.assertIn('\tset current settings of target to settings set "Basic 1"\nend tell\n', source)
 
+    def test_only_the_guarded_key_script_presses_keys(self) -> None:
+        self.assertFalse(hasattr(probe, "QUIT_KEY_SCRIPT"))
+        self.assertEqual(probe.QUIT_SCRIPT, 'tell application "Terminal" to quit\n')
+        sources = [probe.inventory_script(), probe.profile_look_script("a"), probe.tab_look_script("/dev/ttys001"),
+                   probe.new_window_script("x", "a"), probe.selection_script("a", "b"), probe.delete_script("a"),
+                   probe.dialogs_script(), probe.close_script("/dev/ttys002", ["/dev/ttys002"]), probe.QUIT_SCRIPT]
+        for source in sources:
+            self.assertNotIn("keystroke", source)
+            self.assertNotIn("key code", source)
+        pressed = probe.key_script(probe.KEYS["return"], 1)
+        self.assertNotIn("keystroke", pressed)
+        self.assertEqual(pressed.count("key code"), 1)
+
+    def test_a_window_is_closed_only_when_every_tab_in_it_is_the_probes(self) -> None:
+        lines = probe.close_script("/dev/ttys004", ["/dev/ttys004", "/dev/ttys007"]).splitlines()
+        self.assertIn('\tset mine to {"/dev/ttys004", "/dev/ttys007"}', lines)
+        check = lines.index('\t\tif mine does not contain there then return "shared"')
+        self.assertLess(lines.index("\trepeat with i from 1 to (count of tabs of window id wid)"), check)
+        self.assertLess(check, lines.index("\tclose window id wid"))
+        self.assertEqual([line for line in lines if "close" in line], ["\tclose window id wid", '\treturn "closed"'])
+
     def test_answers_are_parsed(self) -> None:
         found = probe.parse_inventory("default\tBasic\nstartup\tPro\nprofile\tBasic\nprofile\tPro\nprofile\tBasic\n"
                                       "tab\t12\t/dev/ttys001\tBasic\ntab\t14\t/dev/ttys002\tPro\nnoise\n")
         self.assertEqual((found.default, found.startup, found.profiles), ("Basic", "Pro", ["Basic", "Pro", "Basic"]))
         self.assertEqual(found.tabs, {"/dev/ttys001": "Basic", "/dev/ttys002": "Pro"})
+        self.assertEqual(found.windows, {"/dev/ttys001": "12", "/dev/ttys002": "14"})
+        self.assertFalse(found.shares_window("/dev/ttys001", ["/dev/ttys001"]))
+        merged = probe.parse_inventory("tab\t12\t/dev/ttys001\tBasic\ntab\t12\t/dev/ttys002\tPro\n")
+        self.assertTrue(merged.shares_window("/dev/ttys001", ["/dev/ttys001"]))
+        self.assertFalse(merged.shares_window("/dev/ttys001", ["/dev/ttys001", "/dev/ttys002"]))
         self.assertEqual(probe.parse_look("background color\t0,0,0\nfont name\tSF Mono\nnoise"),
                          {"background color": "0,0,0", "font name": "SF Mono"})
         self.assertEqual(probe.parse_dialogs("Terminal\tAXStandardWindow\t0\tboyang\nTerminal\tAXStandardWindow\t1\tboyang\n"
@@ -327,37 +355,58 @@ class Clock:
         self.now += seconds
 
 
+class Killed(BaseException):
+    pass
+
+
 class FakeTerminal:
     name = "fake"
     wait = 1.0
     terminal = Path("/nonexistent/Terminal.app")
     python = "python3"
     screencapture = "screencapture"
+    user_tty = "/dev/ttys900"
 
-    def __init__(self, session: Path, automation: bool = True, writes_back: bool = False) -> None:
+    def __init__(self, session: Path, automation: bool = True, writes_back: bool = False, tabbing: bool = False,
+                 startup_key: bool = True) -> None:
         self.session = session
         self.automation = automation
         self.writes_back = writes_back
+        self.tabbing = tabbing
+        self.startup_saved = startup_key
         self.presses = 0
         self.replaced = 0
         self.refuse_from: Optional[int] = None
         self.locked = False
+        self.running = True
+        self.quits = False
+        self.quit_requests: List[str] = []
+        self.stop_at_import: Optional[int] = None
+        self.stop_with: BaseException = probe.Interrupted("stopped by SIGTERM")
         self.live: Dict[str, Dict[str, Any]] = {
             "Basic": {"name": "Basic", "look": "plain"}, "Pro": {"name": "Pro", "look": "dark"}}
         self.default = "Basic"
         self.startup = "Basic"
         self.saved: Dict[str, Any] = {}
         self.tabs: Dict[str, str] = {}
+        self.windows: Dict[str, str] = {}
+        self.opened = 0
+        self.close_calls: List[str] = []
+        self.typed: Dict[str, List[str]] = {}
         self.recorders: Dict[str, Path] = {}
         self.focused: Optional[str] = None
         self.attempts: List[Dict[str, Any]] = []
         self.origins = ["agent", "harness"]
         self.imports: List[str] = []
+        if tabbing:
+            self.tabs[self.user_tty] = "Basic"
+            self.windows[self.user_tty] = "users"
         self.save()
 
     def save(self) -> None:
-        self.saved = {"Default Window Settings": self.default, "Startup Window Settings": self.startup,
-                      "Window Settings": json.loads(json.dumps(self.live))}
+        self.saved = {"Default Window Settings": self.default, "Window Settings": json.loads(json.dumps(self.live))}
+        if self.startup_saved:
+            self.saved["Startup Window Settings"] = self.startup
 
     def answer(self, out: str = "ok") -> probe.Answer:
         if not self.automation:
@@ -368,8 +417,10 @@ class FakeTerminal:
         self.answer().text()
 
     def tab(self, profile: str, recorder: bool) -> str:
-        tty = "/dev/ttys%03d" % (len(self.tabs) + 1)
+        self.opened += 1
+        tty = "/dev/ttys%03d" % self.opened
         self.tabs[tty] = profile
+        self.windows[tty] = "users" if self.tabbing else "window-%d" % self.opened
         self.focused = tty
         if recorder:
             self.record(tty)
@@ -382,7 +433,9 @@ class FakeTerminal:
         self.recorders[tty] = slot
 
     def open_in_terminal(self, path: Optional[Path]) -> None:
-        assert path is not None
+        self.running = True
+        if path is None:
+            return
         if path.name == "agent.command":
             probe.write_json(self.session / "agent.json", {"tty": self.tab(self.default, False), "pid": 1})
         elif path.suffix == ".command":
@@ -396,6 +449,14 @@ class FakeTerminal:
             self.imports.append(name)
             self.save()
             self.tab(name, False)
+            if self.stop_at_import == len(self.imports):
+                raise self.stop_with
+
+    def quit_terminal(self, path: Path) -> Dict[str, Any]:
+        self.quit_requests.append(path.read_text(encoding="ascii"))
+        if self.quits:
+            self.running = False
+        return {"ok": True, "out": "", "err": "", "seconds": 0.1, "timed_out": False}
 
     def as_xml(self, path: Path) -> bool:
         return False
@@ -410,7 +471,7 @@ class FakeTerminal:
         return {"macos": "27.3", "build": "x", "machine": "arm64", "terminal": "2.15 (489)"}
 
     def terminal_running(self) -> bool:
-        return True
+        return self.running
 
     def export(self, path: Path) -> Dict[str, Any]:
         return json.loads(json.dumps(self.saved))
@@ -421,15 +482,17 @@ class FakeTerminal:
 
     def inventory(self) -> probe.Inventory:
         self.require()
-        return probe.Inventory(self.default, self.startup, list(self.live), dict(self.tabs))
+        return probe.Inventory(self.default, self.startup, list(self.live), dict(self.tabs), dict(self.windows))
 
     def new_window(self, command: str, profile: Optional[str]) -> str:
         self.require()
         return self.tab(profile or self.default, "record" in command)
 
     def run_in_tab(self, tty: str, command: str) -> probe.Answer:
-        if self.automation and "record" in command:
-            self.record(tty)
+        if self.automation:
+            self.typed.setdefault(tty, []).append(command)
+            if "record" in command:
+                self.record(tty)
         return self.answer()
 
     def switch(self, tty: str, profile: str) -> probe.Answer:
@@ -440,6 +503,7 @@ class FakeTerminal:
     def select(self, default: str, startup: str) -> probe.Answer:
         if self.automation:
             self.default, self.startup = default, startup
+            self.startup_saved = True
             self.save_selection()
         return self.answer(default + "\t" + startup)
 
@@ -468,10 +532,17 @@ class FakeTerminal:
             self.focused = tty
         return self.answer()
 
-    def close(self, tty: str) -> probe.Answer:
-        if self.automation:
-            self.tabs.pop(tty, None)
-        return self.answer()
+    def close(self, tty: str, owned: Sequence[str]) -> probe.Answer:
+        if not self.automation:
+            return self.answer()
+        self.close_calls.append(tty)
+        together = [other for other, window in self.windows.items() if window == self.windows[tty]]
+        if any(other not in owned for other in together):
+            return self.answer("shared")
+        for other in together:
+            del self.tabs[other]
+            del self.windows[other]
+        return self.answer("closed")
 
     def press(self, key: probe.Key, slot: probe.Slot) -> str:
         self.presses += 1
@@ -489,18 +560,25 @@ class FakeTerminal:
 
 
 class ReloadExperimentTest(unittest.TestCase):
+    def experiment(self, out: Path, world: FakeTerminal, base: str, set_default: bool = True,
+                   restart: bool = False) -> probe.ReloadExperiment:
+        session = probe.Session(out / "session", world, world)
+        options = probe.Options(out=out, base=base, set_default=set_default, restart_terminal=restart)
+        return probe.ReloadExperiment(options, world, session, world, world, world, log=io.StringIO())
+
     def run_in(self, directory: str, base: str, automation: bool = True, set_default: bool = True,
-               outside_edit: bool = False, refuse_from: Optional[int] = None, locked: bool = False) -> tuple:
+               outside_edit: bool = False, refuse_from: Optional[int] = None, locked: bool = False,
+               restart: bool = False, prepare: Optional[Callable[[FakeTerminal], None]] = None, **world_options: Any) -> tuple:
         out = Path(directory) / "out"
-        world = FakeTerminal(out / "session", automation, writes_back=outside_edit)
+        world = FakeTerminal(out / "session", automation, writes_back=outside_edit, **world_options)
         world.refuse_from = refuse_from
         world.locked = locked
         if outside_edit:
             world.saved["Window Settings"]["Pro"]["keyMapBoundKeys"] = {"$000D": "\x1b\r"}
-        session = probe.Session(out / "session", world, world)
-        options = probe.Options(out=out, base=base, set_default=set_default)
+        if prepare is not None:
+            prepare(world)
         with mock.patch.object(probe, "time", Clock()):
-            results = probe.ReloadExperiment(options, world, session, world, world, world, log=io.StringIO()).run()
+            results = self.experiment(out, world, base, set_default, restart).run()
         return world, results, out
 
     def test_a_temporary_profile_goes_through_the_three_routes_and_leaves_nothing(self) -> None:
@@ -525,6 +603,9 @@ class ReloadExperimentTest(unittest.TestCase):
             self.assertTrue(routes["reimport"]["mapping_in_preferences"])
             self.assertEqual(results["undo"]["delete"], {base: "deleted", base + " 1": "deleted"})
             self.assertEqual((results["undo"]["mapping_lost"], results["undo"]["mapping_missing"]), ([], []))
+            self.assertEqual((set(results["undo"]["windows"].values()), len(results["undo"]["windows"])), ({"closed"}, 6))
+            self.assertEqual(results["undo"]["helper_window"], "closes itself")
+            self.assertEqual(list(world.typed.values()).count(["exit"]), 1)
             self.assertTrue(results["undo"]["profiles_restored"])
             self.assertEqual((sorted(world.live), world.default, world.startup), (["Basic", "Pro"], "Basic", "Basic"))
             self.assertEqual(sorted(world.saved["Window Settings"]), ["Basic", "Pro"])
@@ -605,7 +686,108 @@ class ReloadExperimentTest(unittest.TestCase):
             world, results, _ = self.run_in(directory, "temp", locked=True)
             self.assertIn("the screen is locked", results["error"])
             self.assertEqual((world.presses, world.imports, world.tabs, world.replaced), (0, [], {}, 0))
-            self.assertEqual(results["undo"], {"nothing_started": True})
+            self.assertEqual(results["undo"], {"nothing_started": True, "helper_window": "no helper window"})
+
+    def test_a_terminal_that_will_not_quit_is_reported_and_gets_no_key(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            plain, _, _ = self.run_in(directory + "/plain", "temp")
+            world, results, out = self.run_in(directory + "/restart", "temp", restart=True)
+            self.assertEqual(results["undo"]["after_restart"],
+                             {"quit": False, "note": "Terminal did not quit when asked; no key is sent to make it"})
+            self.assertEqual(world.quit_requests, [probe.QUIT_SCRIPT])
+            self.assertEqual((out / "session" / "close.applescript").read_text(encoding="ascii"), probe.QUIT_SCRIPT)
+            self.assertEqual((world.presses, world.running), (plain.presses, True))
+            for row in probe.render_table([results]).splitlines()[2:]:
+                self.assertIn("Terminal did not quit, so it was not reopened", row)
+
+    def test_a_terminal_that_quits_is_reopened_and_compared(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            world, results, _ = self.run_in(directory, "temp", restart=True, prepare=lambda made: setattr(made, "quits", True))
+            check = results["undo"]["after_restart"]
+            self.assertEqual((check["quit"], check["quit_again"], check["profiles_restored"]), (True, True, True))
+            self.assertEqual(world.quit_requests, [probe.QUIT_SCRIPT, probe.QUIT_SCRIPT])
+            self.assertIn("same after reopening Terminal", probe.render_table([results]).splitlines()[2])
+
+    def test_probe_tabs_that_joined_the_users_window_are_left_open(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            world, results, out = self.run_in(directory, "temp", tabbing=True)
+            self.assertEqual(results["routes"]["switch"]["current_tab"], "1b0d")
+            self.assertEqual(world.tabs[world.user_tty], "Basic")
+            self.assertEqual(world.close_calls, [])
+            self.assertNotIn(world.user_tty, world.typed)
+            self.assertEqual((set(results["undo"]["windows"].values()), len(results["undo"]["windows"])), ({probe.SHARED_WINDOW}, 6))
+            self.assertEqual(results["undo"]["helper_window"], probe.SHARED_WINDOW)
+            self.assertIn('if mine does not contain there then return "shared"',
+                          (out / "session" / "close.applescript").read_text(encoding="ascii"))
+            self.assertTrue(results["undo"]["profiles_restored"])
+            self.assertIn("6 probe tab(s) left open in a window with other tabs", probe.render_table([results]).splitlines()[2])
+
+    def test_a_startup_key_the_run_added_is_taken_out_again(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            world, results, out = self.run_in(directory, "temp", startup_key=False)
+            self.assertEqual(results["routes"]["switch"]["selection_in_preferences"][1], results["routes"]["import"]["imported_name"])
+            self.assertEqual(results["undo"]["before_edit"]["changed_selection"], ["Startup Window Settings"])
+            self.assertTrue(results["undo"]["profiles_restored"])
+            self.assertEqual(sorted(world.saved), ["Default Window Settings", "Window Settings"])
+            again = self.experiment(out, world, "temp")
+            with mock.patch.object(probe, "time", Clock()):
+                undone = probe.restore(again, probe.read_json(out / "state.json"), again.export("before"))
+            self.assertTrue(undone["profiles_restored"])
+            self.assertEqual(sorted(world.saved), ["Default Window Settings", "Window Settings"])
+
+    def test_a_run_stopped_while_importing_takes_the_import_out(self) -> None:
+        for base, expected in (("default", ["Basic 1"]), ("temp", None)):
+            with self.subTest(base=base), tempfile.TemporaryDirectory() as directory:
+                world, results, out = self.run_in(directory, base, prepare=lambda made: setattr(made, "stop_at_import", 1))
+                self.assertEqual(results["error"], "stopped by SIGTERM")
+                self.assertEqual(list(results["undo"]["delete"].values()), ["deleted"])
+                self.assertEqual(list(results["undo"]["delete"]), expected or world.imports)
+                self.assertEqual((sorted(world.live), sorted(world.saved["Window Settings"])), (["Basic", "Pro"], ["Basic", "Pro"]))
+                self.assertTrue(results["undo"]["profiles_restored"])
+                self.assertEqual(set(world.tabs.values()), {"Basic"})
+                self.assertEqual(set(results["undo"]["windows"].values()), {"closed"})
+                self.assertTrue((out / "results.json").exists())
+
+    def test_restore_after_a_killed_import_removes_what_the_backup_does_not_have(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "out"
+            world = FakeTerminal(out / "session")
+            world.stop_at_import = 1
+            world.stop_with = Killed()
+            first = self.experiment(out, world, "default")
+            with mock.patch.object(probe, "time", Clock()), mock.patch.object(first, "wind_up", lambda: None):
+                with self.assertRaises(Killed):
+                    first.run()
+            self.assertEqual((sorted(world.live), sorted(world.saved["Window Settings"])), (["Basic", "Basic 1", "Pro"],) * 2)
+            state = probe.read_json(out / "state.json")
+            self.assertEqual((state["importing"], state["initial_profiles"], state["created"]), ("Basic", ["Basic", "Pro"], []))
+            tabs = dict(world.tabs)
+            again = self.experiment(out, world, "default")
+            with mock.patch.object(probe, "time", Clock()):
+                undone = probe.restore(again, state, first.before)
+            self.assertEqual(undone["delete"], {"Basic 1": "deleted"})
+            self.assertEqual((undone["left_in_terminal"], undone["left_in_preferences"], undone["profiles_restored"]), ([], [], True))
+            self.assertEqual((sorted(world.live), sorted(world.saved["Window Settings"])), (["Basic", "Pro"], ["Basic", "Pro"]))
+            self.assertEqual(world.saved["Window Settings"]["Basic"], {"name": "Basic", "look": "plain"})
+            self.assertEqual(world.close_calls, [])
+            self.assertEqual({tty: world.tabs.get(tty) for tty in tabs}, tabs)
+            self.assertEqual(set(undone["windows"].values()), {"left open: restore closes no windows"})
+
+    def test_a_profile_added_under_an_existing_name_is_not_deleted_by_name(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "out"
+            world = FakeTerminal(out / "session")
+            run = self.experiment(out, world, "temp")
+            run.before = run.export("before")
+            run.initial_profiles = ["Basic", "Pro"]
+            deleted: List[str] = []
+            listed = probe.Inventory("Basic", "Basic", ["Basic", "Pro", "Basic", "Basic 1"], {}, {})
+            with mock.patch.object(world, "inventory", lambda: listed), \
+                    mock.patch.object(world, "delete", lambda name: deleted.append(name) or world.answer()):
+                undo: Dict[str, Any] = {}
+                run.delete_added(undo)
+            self.assertEqual(deleted, ["Basic 1"])
+            self.assertEqual(undo["delete"], {"Basic": "not deleted: a profile that was there before has the same name", "Basic 1": "deleted"})
 
     def test_no_focus_leaves_the_window_order_alone(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -632,6 +814,125 @@ class ReloadExperimentTest(unittest.TestCase):
                 self.assertIn("not run: Terminal did not run the AppleScript", row)
 
 
+class Windows:
+    def __init__(self, windows: Dict[str, str], says: str = "closed") -> None:
+        self.windows = windows
+        self.says = says
+        self.closed: List[tuple] = []
+
+    def inventory(self) -> probe.Inventory:
+        return probe.Inventory(tabs={tty: "Basic" for tty in self.windows}, windows=dict(self.windows))
+
+    def close(self, tty: str, owned: Sequence[str]) -> probe.Answer:
+        self.closed.append((tty, sorted(owned)))
+        return probe.Answer(True, self.says, "", 0.1, False, "agent")
+
+
+class CloseOwnedTest(unittest.TestCase):
+    def session(self, directory: str, slots: Sequence[str], agent: Optional[str] = None) -> probe.Session:
+        session = probe.Session(Path(directory), probe.Tools(), None)
+        session.slots = {at: probe.Slot(at, Path(directory) / ("slot-%d" % at), tty) for at, tty in enumerate(slots, 1)}
+        if agent is not None:
+            probe.write_json(Path(directory) / "agent.json", {"tty": agent, "pid": 1})
+        return session
+
+    def test_a_window_of_its_own_is_closed_and_a_shared_one_is_not(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            session = self.session(directory, ["/dev/a", "/dev/b", "/dev/c", "/dev/gone"])
+            control = Windows({"/dev/a": "1", "/dev/b": "2", "/dev/user": "2", "/dev/c": "3"})
+            self.assertEqual(session.close_owned(control, ["/dev/a", "/dev/b", "/dev/c", "/dev/gone"]),
+                             {"/dev/a": "closed", "/dev/b": probe.SHARED_WINDOW, "/dev/c": "closed", "/dev/gone": "already closed"})
+            owned = ["/dev/a", "/dev/b", "/dev/c", "/dev/gone"]
+            self.assertEqual(control.closed, [("/dev/a", owned), ("/dev/c", owned)])
+
+    def test_tabs_of_one_probe_window_close_together_once(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            session = self.session(directory, ["/dev/a", "/dev/b"])
+            control = Windows({"/dev/a": "1", "/dev/b": "1"})
+            self.assertEqual(session.close_owned(control, ["/dev/a", "/dev/b"]), {"/dev/a": "closed", "/dev/b": "closed"})
+            self.assertEqual([tty for tty, _ in control.closed], ["/dev/a"])
+
+    def test_a_tab_beside_the_helper_waits_for_the_helper_to_end(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            session = self.session(directory, ["/dev/a"], agent="/dev/helper")
+            control = Windows({"/dev/a": "1", "/dev/helper": "1"})
+            self.assertEqual(session.close_owned(control, ["/dev/a"]), {"/dev/a": "closes with the helper window"})
+            self.assertEqual(control.closed, [])
+            self.assertEqual(session.stop_agent(control), "closes itself")
+            self.assertIn('set mine to {"/dev/a", "/dev/helper"}', (Path(directory) / "close.applescript").read_text(encoding="ascii"))
+
+    def test_a_tab_that_gained_a_neighbour_since_the_listing_stays_open(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            session = self.session(directory, ["/dev/a"])
+            control = Windows({"/dev/a": "1"}, says="shared")
+            self.assertEqual(session.close_owned(control, ["/dev/a"]), {"/dev/a": probe.SHARED_WINDOW})
+
+
+class ProbeTest(unittest.TestCase):
+    def probe(self, directory: str, stop: Optional[BaseException] = None, **world_options: Any) -> tuple:
+        root = Path(directory) / "session"
+        world = FakeTerminal(root, **world_options)
+        if stop is not None:
+            world.press = mock.Mock(side_effect=stop)
+        session = probe.Session(root, world, world)
+        shown = io.StringIO()
+        with mock.patch.object(probe, "time", Clock()):
+            return world, session, probe.run_probe(session, world, world, ["shift-return", "return"], shown), shown.getvalue()
+
+    def test_the_window_is_closed_when_the_keys_were_read(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            world, session, result, shown = self.probe(directory)
+            self.assertEqual(result["keys"], {"shift-return": "0d", "return": "0d"})
+            self.assertEqual((result["windows"], result["helper_window"]), ({result["tty"]: "closed"}, "closes itself"))
+            self.assertEqual(list(world.tabs), [session.agent_tty()])
+            self.assertEqual(shown.splitlines(), ["shift-return 0d", "return       0d"])
+
+    def test_the_window_is_closed_when_the_run_is_stopped(self) -> None:
+        for stop, said in ((KeyboardInterrupt(), "stopped by SIGINT"), (probe.Interrupted("stopped by SIGTERM"), "stopped by SIGTERM")):
+            with self.subTest(stop=said), tempfile.TemporaryDirectory() as directory:
+                world, session, result, _ = self.probe(directory, stop=stop)
+                self.assertEqual((result["error"], result["keys"]), (said, {}))
+                self.assertEqual(result["windows"], {result["tty"]: "closed"})
+                self.assertEqual(list(world.tabs), [session.agent_tty()])
+
+    def test_the_window_is_closed_when_the_probe_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "session"
+            world = FakeTerminal(root)
+            world.press = mock.Mock(side_effect=RuntimeError("broken"))
+            session = probe.Session(root, world, world)
+            with mock.patch.object(probe, "time", Clock()), self.assertRaisesRegex(RuntimeError, "broken"):
+                probe.run_probe(session, world, world, ["return"], io.StringIO())
+            self.assertEqual((list(world.tabs), world.close_calls), ([session.agent_tty()], ["/dev/ttys001"]))
+
+    def test_a_probe_tab_in_the_users_window_is_left_open(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            world, _, result, _ = self.probe(directory, tabbing=True)
+            self.assertEqual((result["windows"], result["helper_window"]), ({result["tty"]: probe.SHARED_WINDOW}, probe.SHARED_WINDOW))
+            self.assertEqual((world.close_calls, world.tabs[world.user_tty]), ([], "Basic"))
+
+
+@unittest.skipUnless(POSIX, "signals are sent to this process")
+class SignalTest(unittest.TestCase):
+    def test_sigterm_and_sigint_become_an_interruption_and_cleanup_is_shielded(self) -> None:
+        before = {number: signal.getsignal(number) for number in probe.STOP_SIGNALS}
+        for number, name in ((signal.SIGTERM, "SIGTERM"), (signal.SIGINT, "SIGINT")):
+            with self.subTest(signal=name):
+                with self.assertRaisesRegex(probe.Interrupted, "stopped by " + name):
+                    with probe.interruptible():
+                        os.kill(os.getpid(), number)
+                        time.sleep(5)
+                reached = []
+                with probe.interruptible():
+                    with probe.shielded():
+                        os.kill(os.getpid(), number)
+                        time.sleep(0.05)
+                        reached.append("cleanup")
+                    reached.append("after")
+                self.assertEqual(reached, ["cleanup", "after"])
+        self.assertEqual({number: signal.getsignal(number) for number in probe.STOP_SIGNALS}, before)
+
+
 class TableTest(unittest.TestCase):
     def test_runs_are_listed_by_system_version_and_say_what_was_seen(self) -> None:
         def result(macos: str, **routes: Any) -> Dict[str, Any]:
@@ -640,7 +941,7 @@ class TableTest(unittest.TestCase):
                                    {"origin": "harness", "ok": True, "timed_out": False, "seconds": 0.42, "err": ""}],
                     "undo": {"delete": {"Basic 1": "Terminal got an error: can't delete (-10000)"}, "left_in_preferences": ["Basic 1"],
                              "differences": {}, "profiles_restored": False, "edited_preferences": True,
-                             "after_restart": {"profiles_restored": True}}}
+                             "after_restart": {"quit": True, "profiles_restored": True}}}
         newer = result("26.6", **{"import": {"current_tab": "0d", "new_window": "", "dialogs": ["Terminal: Import (sheet)"],
                                              "imported_name": None, "replaced_in_place": True,
                                              "visible_differences": ["font name"], "stored_differences": ["Font", "rowCount"]},

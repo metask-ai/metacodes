@@ -436,10 +436,18 @@ and compares them with the backup it took first:
 It works on a temporary copy of the default profile (`metacodes-key-probe-…`)
 and leaves the profiles you have alone; `--base default` tests the default
 profile itself and is meant for a machine that is thrown away afterwards.
-`restore` undoes a run that was interrupted. The `Apple Terminal key probe`
-workflow (`.github/workflows/apple-terminal-keys.yml`, started by hand) runs
-`probe` and both forms of the experiment on GitHub's macOS 15 and macOS 26
-runners and reopens Terminal at the end to see what it kept.
+Ctrl+C and SIGTERM end a run through the same undo. The undo removes every
+profile Terminal did not have before the run, and takes the selection of the
+default and startup profile back to the backup. `restore` does the same for a
+run that was killed; it closes no windows. A run closes a window only when
+every tab in it is one it opened: with "Prefer tabs when opening documents"
+set to Always (System Settings › Desktop & Dock) its tabs join one of your
+windows, and they are then left open and listed. `--restart-terminal` asks
+Terminal to quit by AppleScript; no key is sent to make it. The
+`Apple Terminal key probe` workflow
+(`.github/workflows/apple-terminal-keys.yml`, started by hand) runs `probe` and
+both forms of the experiment on GitHub's macOS 15 and macOS 26 runners and
+reopens Terminal at the end to see what it kept.
 
 "Current tab" and "New window" are the bytes Shift+Return sent right after the
 step, without reopening Terminal: `1b 0d` is the newline, `0d` a plain Return.

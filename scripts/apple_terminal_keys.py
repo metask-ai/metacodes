@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import copy
 import json
 import os
@@ -11,13 +12,14 @@ import plistlib
 import secrets
 import select
 import shlex
+import signal
 import subprocess
 import sys
 import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
 TERMINAL_APP = Path("/System/Applications/Utilities/Terminal.app")
 DOMAIN = "com.apple.Terminal"
@@ -47,6 +49,41 @@ class ProbeError(Exception):
 
 class KeysRefused(ProbeError):
     pass
+
+
+class Interrupted(BaseException):
+    pass
+
+
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM)
+SHARED_WINDOW = "left open: it is a tab of a window with tabs this run did not open"
+
+
+def raise_interrupted(number: int, frame: Any) -> None:
+    raise Interrupted("stopped by %s" % signal.Signals(number).name)
+
+
+@contextlib.contextmanager
+def handling(handler: Any) -> Iterator[None]:
+    saved = {}
+    try:
+        for number in STOP_SIGNALS:
+            saved[number] = signal.signal(number, handler)
+    except ValueError:
+        pass
+    try:
+        yield
+    finally:
+        for number, previous in saved.items():
+            signal.signal(number, previous)
+
+
+def interruptible() -> Any:
+    return handling(raise_interrupted)
+
+
+def shielded() -> Any:
+    return handling(signal.SIG_IGN)
 
 
 @dataclass(frozen=True)
@@ -306,23 +343,22 @@ def key_script(key: Key, slot: int) -> str:
     )
 
 
-QUIT_KEY_SCRIPT = script(
-    'tell application "System Events"',
-    '\ttell process "Terminal" to set frontmost to true',
-    "\tdelay 0.3",
-    '\tkeystroke "q" using {command down}',
-    "end tell",
-)
+QUIT_SCRIPT = script('tell application "Terminal" to quit')
 
 
-def close_script(slot: int) -> str:
-    return script(
-        'tell application "System Events"',
-        '\ttell process "Terminal"',
-        "\t\tset found to first window whose name contains %s" % applescript_text(window_title(slot)),
-        '\t\tclick (first button of found whose subrole is "AXCloseButton")',
-        "\tend tell",
-        "end tell",
+def close_script(tty: str, owned: Sequence[str]) -> str:
+    return tab_script(
+        tty,
+        "set mine to {%s}" % ", ".join(applescript_text(other) for other in owned),
+        "repeat with i from 1 to (count of tabs of window id wid)",
+        '\tset there to ""',
+        "\ttry",
+        "\t\tset there to tty of tab i of window id wid",
+        "\tend try",
+        '\tif mine does not contain there then return "shared"',
+        "end repeat",
+        "close window id wid",
+        'return "closed"',
     )
 
 
@@ -357,6 +393,10 @@ class Inventory:
     startup: str = ""
     profiles: List[str] = field(default_factory=list)
     tabs: Dict[str, str] = field(default_factory=dict)
+    windows: Dict[str, str] = field(default_factory=dict)
+
+    def shares_window(self, tty: str, owned: Sequence[str]) -> bool:
+        return any(window == self.windows.get(tty) and other not in owned for other, window in self.windows.items())
 
 
 def parse_inventory(text: str) -> Inventory:
@@ -371,6 +411,7 @@ def parse_inventory(text: str) -> Inventory:
             found.profiles.append(parts[1])
         elif parts[0] == "tab" and len(parts) == 4:
             found.tabs[parts[2]] = parts[3]
+            found.windows[parts[2]] = parts[1]
     return found
 
 
@@ -531,6 +572,9 @@ class Tools:
         users = root.get("IOConsoleUsers") or []
         return bool(root.get("IOConsoleLocked")) or any(user.get("CGSSessionScreenIsLocked") for user in users)
 
+    def quit_terminal(self, path: Path) -> Dict[str, Any]:
+        return run_script_file(self.osascript, path, 20.0)
+
     def as_xml(self, path: Path) -> bool:
         return subprocess.run([self.plutil, "-convert", "xml1", str(path)], capture_output=True).returncode == 0
 
@@ -666,8 +710,8 @@ class TerminalControl:
             "try", "\tset index of window id wid to 1", "end try",
             "try", "\tset frontmost of window id wid to true", "end try", 'return "ok"'))
 
-    def close(self, tty: str) -> Answer:
-        return self.scripts.ask("close", tab_script(tty, "close window id wid", 'return "ok"'))
+    def close(self, tty: str, owned: Sequence[str]) -> Answer:
+        return self.scripts.ask("close", close_script(tty, owned))
 
 
 class SystemEventsKeys:
@@ -696,10 +740,6 @@ class SystemEventsKeys:
         done = self.run("dialogs", dialogs_script())
         return parse_dialogs(done["out"]) if done["ok"] else None
 
-    def close(self, slot: "Slot") -> str:
-        done = self.run("close", close_script(slot.number))
-        return "" if done["ok"] else done["err"]
-
 
 class ManualKeys:
     name = "manual"
@@ -713,9 +753,6 @@ class ManualKeys:
 
     def dialogs(self) -> Optional[List[str]]:
         return None
-
-    def close(self, slot: "Slot") -> str:
-        return "left open: close the window titled \"%s\"" % window_title(slot.number)
 
 
 @dataclass
@@ -748,7 +785,74 @@ class Session:
         self.tools = tools
         self.keys = keys
         self.slots: Dict[int, Slot] = {}
+        self.strays: List[str] = []
         directory.mkdir(parents=True, exist_ok=True)
+
+    def agent_tty(self) -> Optional[str]:
+        ready = self.directory / "agent.json"
+        return read_json(ready).get("tty") if ready.exists() else None
+
+    def owned(self) -> List[str]:
+        agent = self.agent_tty()
+        return [slot.tty for slot in self.slots.values()] + self.strays + ([agent] if agent else [])
+
+    def start_agent(self, scripts: Any) -> bool:
+        if "agent" not in scripts.origins:
+            return False
+        ready = self.directory / "agent.json"
+        argv = [self.tools.python, str(Path(__file__).resolve()), "agent", "--session", str(self.directory)]
+        self.tools.open_in_terminal(self.command_file("agent", argv))
+        deadline = time.time() + 30
+        while time.time() < deadline and not ready.exists():
+            time.sleep(0.1)
+        if not ready.exists():
+            scripts.origins.remove("agent")
+        return ready.exists()
+
+    def close_owned(self, control: Any, ttys: Sequence[str]) -> Dict[str, str]:
+        owned = self.owned()
+        agent = self.agent_tty()
+        try:
+            seen = control.inventory()
+        except ProbeError as error:
+            return {tty: str(error) for tty in ttys}
+        closed: Dict[str, str] = {}
+        gone: List[str] = []
+        for tty in ttys:
+            window = seen.windows.get(tty)
+            if window is None:
+                closed[tty] = "already closed"
+            elif window in gone:
+                closed[tty] = "closed"
+            elif seen.shares_window(tty, owned):
+                closed[tty] = SHARED_WINDOW
+            elif agent is not None and tty != agent and seen.windows.get(agent) == window:
+                closed[tty] = "closes with the helper window"
+            else:
+                answer = control.close(tty, owned)
+                if not answer.ok:
+                    closed[tty] = answer.err
+                elif answer.out != "closed":
+                    closed[tty] = SHARED_WINDOW
+                else:
+                    closed[tty] = "closed"
+                    gone.append(window)
+        return closed
+
+    def stop_agent(self, control: Any, final: Optional[str] = None) -> str:
+        agent = self.agent_tty()
+        said = "no helper window"
+        if agent is not None:
+            owned = self.owned()
+            said = "closes itself"
+            try:
+                if control.inventory().shares_window(agent, owned):
+                    said = SHARED_WINDOW
+            except ProbeError as error:
+                said = "not checked: %s" % error
+            (self.directory / "close.applescript").write_text(final or close_script(agent, owned), encoding="ascii")
+        (self.directory / "stop").touch()
+        return said
 
     def recorder_argv(self) -> List[str]:
         return [self.tools.python, str(Path(__file__).resolve()), "record", "--session", str(self.directory)]
@@ -841,7 +945,10 @@ class ReloadExperiment:
         self.imported: Optional[str] = None
         self.initial_profiles: List[str] = []
         self.created: List[str] = []
-        self.stray_ttys: List[str] = []
+        self.importing: Optional[str] = None
+        self.tabs_before_import: List[str] = []
+        self.restoring = False
+        self.abandoned: List[str] = []
         self.selection_changed = False
         self.preferences_edited = False
         self.shots = 0
@@ -855,8 +962,9 @@ class ReloadExperiment:
     def save_state(self) -> None:
         write_json(self.options.out / "state.json", {
             "default": self.default_name, "startup": self.startup_name, "created": self.created, "base": self.options.base,
+            "initial_profiles": self.initial_profiles, "importing": self.importing,
             "selection_changed": self.selection_changed, "preferences_edited": self.preferences_edited,
-            "stray_ttys": self.stray_ttys, "slot_ttys": [slot.tty for slot in self.session.slots.values()],
+            "owned_ttys": self.session.owned(),
         })
 
     def shot(self, name: str) -> None:
@@ -909,6 +1017,9 @@ class ReloadExperiment:
         return self.scripted_window(profile)
 
     def import_document(self, path: Path, known: Inventory) -> Tuple[Inventory, List[str], List[str]]:
+        self.importing = path.stem
+        self.tabs_before_import = list(known.tabs)
+        self.save_state()
         self.tools.open_in_terminal(path)
         deadline = time.time() + 15
         seen = known
@@ -920,9 +1031,10 @@ class ReloadExperiment:
                 seen = self.control.inventory()
                 break
         names = added_names(known.profiles, seen.profiles)
-        ttys = [tty for tty in seen.tabs if tty not in known.tabs]
+        ttys = [tty for tty in seen.tabs if tty not in known.tabs and seen.tabs[tty] in (names or [path.stem])]
         self.created += [name for name in names if name not in self.created and name not in self.initial_profiles]
-        self.stray_ttys += ttys
+        self.session.strays += ttys
+        self.importing = None
         self.save_state()
         return seen, names, ttys
 
@@ -935,17 +1047,8 @@ class ReloadExperiment:
         return path
 
     def start_agent(self) -> None:
-        if "agent" not in self.scripts.origins:
-            return
-        ready = self.session.directory / "agent.json"
-        agent = [self.tools.python, str(Path(__file__).resolve()), "agent", "--session", str(self.session.directory)]
-        self.tools.open_in_terminal(self.session.command_file("agent", agent))
-        deadline = time.time() + 30
-        while time.time() < deadline and not ready.exists():
-            time.sleep(0.1)
-        if not ready.exists():
+        if "agent" in self.scripts.origins and not self.session.start_agent(self.scripts):
             self.note("agent", started=False)
-            self.scripts.origins.remove("agent")
 
     def saved_settings(self) -> Dict[str, Any]:
         settings = self.export("before")
@@ -977,6 +1080,7 @@ class ReloadExperiment:
         self.shot("start")
         known = self.control.inventory()
         self.initial_profiles = list(known.profiles)
+        self.save_state()
         self.note("inventory", default=known.default, startup=known.startup, profiles=known.profiles, tabs=len(known.tabs))
         source_name = self.options.source_profile or self.default_name
         source = (self.before[PROFILES_KEY]).get(source_name)
@@ -1038,7 +1142,7 @@ class ReloadExperiment:
         if ttys:
             route["new_window_profile"] = seen.tabs[ttys[0]]
             self.control.run_in_tab(ttys[0], self.session.recorder_command()).text()
-            self.stray_ttys.remove(ttys[0])
+            self.session.strays.remove(ttys[0])
             route["new_window"] = self.measure(self.session.new_slot())
             self.save_state()
         else:
@@ -1122,15 +1226,44 @@ class ReloadExperiment:
         route["mapping_survives"] = maps_shift_return(self.stored_profile(self.base))
 
     def close_windows(self) -> Dict[str, str]:
-        closed = {}
-        for tty in self.stray_ttys:
+        for tty in self.session.strays:
             self.control.run_in_tab(tty, "exit")
-        if self.stray_ttys:
+        if self.session.strays:
             time.sleep(1.0)
-        for tty in [slot.tty for slot in self.session.slots.values()] + self.stray_ttys:
-            answer = self.control.close(tty)
-            closed[tty] = "closed" if answer.ok else answer.err
-        return closed
+        return self.session.close_owned(self.control, [slot.tty for slot in self.session.slots.values()] + self.session.strays)
+
+    def claim_interrupted_import(self) -> None:
+        if self.importing is None:
+            return
+        try:
+            seen = self.control.inventory()
+        except ProbeError:
+            return
+        added = [name for name in added_names(self.initial_profiles, seen.profiles) if name not in self.initial_profiles]
+        self.session.strays += [tty for tty, profile in seen.tabs.items()
+                                if tty not in self.tabs_before_import and tty not in self.session.owned() and profile in added]
+
+    def delete_added(self, undo: Dict[str, Any]) -> None:
+        undo["delete"] = {}
+        added = list(dict.fromkeys(self.created))
+        try:
+            if self.initial_profiles:
+                added = added_names(self.initial_profiles, self.control.inventory().profiles)
+        except ProbeError as error:
+            undo["inventory_error"] = str(error)
+        for name in added:
+            if name in self.initial_profiles:
+                undo["delete"][name] = "not deleted: a profile that was there before has the same name"
+                continue
+            answer = self.control.delete(name)
+            undo["delete"][name] = "deleted" if answer.ok else answer.err
+        try:
+            left = self.control.inventory()
+            undo["left_in_terminal"] = added_names(self.initial_profiles, left.profiles) if self.initial_profiles else None
+            undo["selection_in_terminal"] = [left.default, left.startup]
+        except ProbeError as error:
+            undo["left_in_terminal"] = None
+            undo["inventory_error"] = str(error)
 
     def undo(self) -> None:
         undo: Dict[str, Any] = {}
@@ -1143,37 +1276,31 @@ class ReloadExperiment:
             undo["selection_restored"] = restored.ok
             self.selection_changed = not restored.ok
         self.session.stop_recorders()
-        undo["windows"] = self.close_windows()
-        undo["delete"] = {}
-        for name in dict.fromkeys(self.created):
-            for _ in range(self.created.count(name)):
-                answer = self.control.delete(name)
-                undo["delete"][name] = "deleted" if answer.ok else answer.err
-        try:
-            left = self.control.inventory()
-            undo["left_in_terminal"] = [name for name in self.created if name in left.profiles]
-            undo["selection_in_terminal"] = [left.default, left.startup]
-        except ProbeError as error:
-            undo["left_in_terminal"] = None
-            undo["inventory_error"] = str(error)
-        for name in self.created:
+        if self.restoring:
+            undo["windows"] = {tty: "left open: restore closes no windows" for tty in self.abandoned}
+        else:
+            self.claim_interrupted_import()
+            undo["windows"] = self.close_windows()
+        self.delete_added(undo)
+        for name in undo["delete"]:
             self.stored_profile(name, wanted=False)
         after = self.export("after-delete")
-        undo["left_in_preferences"] = [name for name in self.created if name in (after.get(PROFILES_KEY) or {})]
         differences = preference_differences(self.before, after)
+        undo["left_in_preferences"] = differences["added_profiles"]
         final = after
         undo["mapping_lost"] = [name for name in mapped_profiles(self.before) if name not in mapped_profiles(after)]
         if not profiles_restored(differences):
             undo["before_edit"] = differences
             profiles = after.setdefault(PROFILES_KEY, {})
             for name in differences["added_profiles"]:
-                if name in self.created or name.startswith(PROFILE_PREFIX):
-                    del profiles[name]
+                del profiles[name]
             for name in differences["changed_profiles"] + differences["removed_profiles"]:
                 profiles[name] = self.before[PROFILES_KEY][name]
             for key in (DEFAULT_KEY, STARTUP_KEY):
                 if key in self.before:
                     after[key] = self.before[key]
+                else:
+                    after.pop(key, None)
             self.preferences.replace(after, self.options.out / "preferences" / "undo-edit.plist")
             undo["edited_preferences"] = True
             final = self.export("after-undo")
@@ -1186,11 +1313,8 @@ class ReloadExperiment:
         self.note("undo", **undo)
 
     def finish_session(self) -> None:
-        agent = self.session.directory / "agent.json"
-        if agent.exists() and read_json(agent).get("tty"):
-            (self.session.directory / "close.applescript").write_text(
-                tab_script(read_json(agent)["tty"], "close window id wid", 'return "ok"'), encoding="ascii")
-        (self.session.directory / "stop").touch()
+        said = self.session.stop_agent(self.control, QUIT_SCRIPT if self.options.restart_terminal else None)
+        self.results.setdefault("undo", {})["helper_window"] = said
 
     def finish(self) -> None:
         self.finish_session()
@@ -1201,22 +1325,23 @@ class ReloadExperiment:
         write_json(self.options.out / "results.json", self.results)
         (self.options.out / "results.md").write_text(render_table([self.results]), encoding="utf-8")
 
-    def quit_terminal(self) -> bool:
-        for name, source in (("quit", 'tell application "Terminal" to quit\n'), ("quit-key", QUIT_KEY_SCRIPT)):
-            path = self.session.directory / "scripts" / (name + ".applescript")
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(source, encoding="ascii")
-            run_script_file(self.tools.osascript, path, 20.0)
-            deadline = time.time() + 15
-            while time.time() < deadline and self.tools.terminal_running():
-                time.sleep(0.3)
-            if not self.tools.terminal_running() or self.keys.name != "system-events":
-                break
+    def terminal_gone(self, timeout: float = 15.0) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline and self.tools.terminal_running():
+            time.sleep(0.3)
         return not self.tools.terminal_running()
 
+    def quit_terminal(self) -> bool:
+        path = self.session.directory / "scripts" / "quit.applescript"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(QUIT_SCRIPT, encoding="ascii")
+        self.tools.quit_terminal(path)
+        return self.terminal_gone()
+
     def restart_check(self) -> Dict[str, Any]:
-        check: Dict[str, Any] = {"quit": self.quit_terminal()}
+        check: Dict[str, Any] = {"quit": self.terminal_gone(8.0) or self.quit_terminal()}
         if not check["quit"]:
+            check["note"] = "Terminal did not quit when asked; no key is sent to make it"
             return check
         check["after_quit"] = preference_differences(self.before, self.export("after-quit"))
         self.tools.open_in_terminal(None)
@@ -1241,14 +1366,33 @@ class ReloadExperiment:
         except Exception as error:
             self.results["error"] = str(error) or repr(error)
             self.note("error", error=repr(error), trace=traceback.format_exc())
+        except (Interrupted, KeyboardInterrupt) as error:
+            self.results["error"] = str(error) or "stopped by SIGINT"
+            self.note("interrupted", error=self.results["error"])
         finally:
-            try:
-                self.undo()
-            except Exception as error:
-                self.results.setdefault("undo", {})["error"] = str(error) or repr(error)
-                self.note("undo-error", error=repr(error), trace=traceback.format_exc())
-            self.finish()
+            with shielded():
+                self.wind_up()
         return self.results
+
+    def wind_up(self) -> None:
+        try:
+            self.undo()
+        except Exception as error:
+            self.results.setdefault("undo", {})["error"] = str(error) or repr(error)
+            self.note("undo-error", error=repr(error), trace=traceback.format_exc())
+        self.finish()
+
+    def adopt(self, state: Dict[str, Any], before: Dict[str, Any]) -> None:
+        self.before = before
+        self.restoring = True
+        self.default_name = state["default"]
+        self.startup_name = state["startup"]
+        self.created = list(state["created"])
+        self.initial_profiles = list(state.get("initial_profiles") or [])
+        self.selection_changed = True
+        self.preferences_edited = bool(state.get("preferences_edited"))
+        self.base = state["default"] if state["base"] == "default" else ""
+        self.abandoned = list(state.get("owned_ttys") or [])
 
 
 def bytes_cell(value: Optional[str], note: str = "") -> str:
@@ -1326,8 +1470,13 @@ def undo_cell(name: str, result: Dict[str, Any]) -> str:
     if undo.get("mapping_missing"):
         said.append("Shift+Return mapping still missing in %s" % ", ".join("`%s`" % other for other in undo["mapping_missing"]))
     said.append("saved profiles as before" if undo.get("profiles_restored") else "saved profiles differ")
+    left = [tty for tty, how in (undo.get("windows") or {}).items() if how == SHARED_WINDOW]
+    if left:
+        said.append("%d probe tab(s) left open in a window with other tabs" % len(left))
     restart = undo.get("after_restart")
-    if restart is not None:
+    if restart is not None and not restart.get("quit"):
+        said.append("Terminal did not quit, so it was not reopened")
+    elif restart is not None:
         said.append("same after reopening Terminal" if restart.get("profiles_restored") else "differs after reopening Terminal")
     return "; ".join(said)
 
@@ -1362,32 +1511,47 @@ def require_macos() -> None:
         raise ProbeError("this drives Apple Terminal: it runs on macOS only")
 
 
+def run_probe(session: Session, control: Any, scripts: Any, wanted: Sequence[str], out: Any) -> Dict[str, Any]:
+    seen: Dict[str, str] = {}
+    result: Dict[str, Any] = {"keys": seen, "tty": None}
+    try:
+        slot = session.command_window()
+        result["tty"] = slot.tty
+        time.sleep(0.6)
+        for name in wanted:
+            found = session.measure(slot, name)
+            seen[name] = found.hex
+            out.write("%-12s %s%s\n" % (name, spaced_hex(found.hex) or "nothing arrived", "  (%s)" % found.error if found.error else ""))
+            if found.error:
+                break
+    except (Interrupted, KeyboardInterrupt) as error:
+        result["error"] = str(error) or "stopped by SIGINT"
+    finally:
+        with shielded():
+            session.stop_recorders()
+            if session.slots:
+                session.start_agent(scripts)
+            result["windows"] = session.close_owned(control, [slot.tty for slot in session.slots.values()])
+            result["helper_window"] = session.stop_agent(control)
+    return result
+
+
 def command_probe(args: argparse.Namespace) -> int:
     require_macos()
     tools = Tools()
     if tools.screen_locked():
         raise ProbeError("the screen is locked: keys cannot reach Terminal")
-    session = Session(args.out / "session", tools, make_keys(args.keys, args.out / "session", tools))
-    slot = session.command_window()
-    time.sleep(0.6)
-    seen = {}
+    directory = args.out / "session"
+    session = Session(directory, tools, make_keys(args.keys, directory, tools))
+    scripts = Scripts(directory, tools, ["agent"])
     wanted = args.key or ["shift-return", "return"]
-    try:
-        for name in wanted:
-            found = session.measure(slot, name)
-            seen[name] = found.hex
-            print("%-12s %s%s" % (name, spaced_hex(found.hex) or "nothing arrived", "  (%s)" % found.error if found.error else ""))
-            if found.error:
-                break
-    finally:
-        session.stop_recorders()
-        (session.directory / "stop").touch()
-    time.sleep(0.5)
-    left = session.keys.close(slot)
-    if left:
-        sys.stderr.write("apple_terminal_keys: the probe window was %s\n" % left)
-    write_json(args.out / "probe.json", {"system": tools.system(), "tty": slot.tty, "keys": seen})
-    return 0 if all(seen.get(name) for name in wanted) else 1
+    with interruptible():
+        result = run_probe(session, TerminalControl(scripts), scripts, wanted, sys.stdout)
+    for tty, how in result["windows"].items():
+        if how != "closed":
+            sys.stderr.write("apple_terminal_keys: the probe window on %s was not closed: %s\n" % (tty, how))
+    write_json(args.out / "probe.json", dict(result, system=tools.system()))
+    return 0 if "error" not in result and all(result["keys"].get(name) for name in wanted) else 1
 
 
 def experiment(args: argparse.Namespace) -> ReloadExperiment:
@@ -1411,9 +1575,26 @@ def command_reload(args: argparse.Namespace) -> int:
                          "--set-default changes the default profile for a moment: pass --real-terminal to go ahead")
     if args.base == "default" and not args.set_default:
         raise ProbeError("--base default edits the default profile: it needs --set-default as well")
-    results = experiment(args).run()
+    run = experiment(args)
+    with interruptible():
+        results = run.run()
     sys.stdout.write(render_table([results]))
     return 1 if "error" in results else 0
+
+
+def restore(run: ReloadExperiment, state: Dict[str, Any], before: Dict[str, Any]) -> Dict[str, Any]:
+    run.adopt(state, before)
+    for name in ("stop", "agent.json", "close.applescript"):
+        stale = run.session.directory / name
+        if stale.exists():
+            stale.unlink()
+    try:
+        run.start_agent()
+        run.undo()
+    finally:
+        with shielded():
+            run.finish_session()
+    return run.results["undo"]
 
 
 def command_restore(args: argparse.Namespace) -> int:
@@ -1427,26 +1608,10 @@ def command_restore(args: argparse.Namespace) -> int:
     args.no_other_keys = True
     args.no_focus = True
     run = experiment(args)
-    run.before = plistlib.loads((args.out / "preferences" / "before.plist").read_bytes())
-    run.default_name = state["default"]
-    run.startup_name = state["startup"]
-    run.created = state["created"]
-    run.stray_ttys = state["stray_ttys"]
-    run.selection_changed = True
-    run.preferences_edited = state["preferences_edited"]
-    run.base = state["default"] if state["base"] == "default" else ""
-    run.session.slots = {at: Slot(at, run.session.directory / ("slot-%d" % at), tty) for at, tty in enumerate(state["slot_ttys"], 1)}
-    stale = [run.session.directory / name for name in ("stop", "agent.json")]
-    for path in stale:
-        if path.exists():
-            path.unlink()
-    run.start_agent()
-    try:
-        run.undo()
-    finally:
-        run.finish_session()
-    print(json.dumps(run.results["undo"], indent=1, sort_keys=True))
-    return 0 if run.results["undo"].get("profiles_restored") else 1
+    with interruptible():
+        undo = restore(run, state, plistlib.loads((args.out / "preferences" / "before.plist").read_bytes()))
+    print(json.dumps(undo, indent=1, sort_keys=True))
+    return 0 if undo.get("profiles_restored") else 1
 
 
 def command_agent(args: argparse.Namespace) -> int:
@@ -1519,6 +1684,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except ProbeError as error:
         sys.stderr.write("apple_terminal_keys: %s\n" % error)
         return 2
+    except Interrupted as error:
+        sys.stderr.write("apple_terminal_keys: %s\n" % error)
+        return 130
 
 
 if __name__ == "__main__":
