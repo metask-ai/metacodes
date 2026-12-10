@@ -372,7 +372,9 @@ class InstallShTest(unittest.TestCase):
             (checkout / rel).parent.mkdir(parents=True, exist_ok=True)
             (checkout / rel).write_text("// fixture\n", encoding="utf-8")
         (checkout / "scripts").mkdir()
-        (checkout / "scripts" / "kernel_pins.py").write_text("", encoding="utf-8")
+        (checkout / "scripts" / "kernel_pins.py").write_text(
+            'print("-Dformal-kernel-sha256=formal-pin -Dproject-kernel-sha256=project-pin")\n', encoding="utf-8"
+        )
         if tui:
             release_build = checkout / "apps" / "cli" / "tui-rs" / "scripts" / "release-build.sh"
             release_build.parent.mkdir(parents=True)
@@ -515,6 +517,9 @@ class InstallShTest(unittest.TestCase):
                 archive = recorded["zig-agentcore:archive"]
                 self.assertEqual(archive[archive.index("--prefix") + 1], str(tui / "sdk"))
                 self.assertIn("-Dtarget=aarch64-macos", archive)
+                for step in (archive, recorded["zig-release:verify"]):
+                    self.assertIn("-Dformal-kernel-sha256=formal-pin", step)
+                    self.assertIn("-Dproject-kernel-sha256=project-pin", step)
                 verify = recorded["zig-release:verify"]
                 self.assertIn(f"-Dtui-bin={tui / 'metacodes-tui'}", verify)
                 self.assertIn(f"-Dtui-notices={tui / 'metacodes-tui-NOTICES.md'}", verify)
