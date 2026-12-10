@@ -222,13 +222,15 @@ pub fn restore(
     const sid = session_id.gen();
     const dir = try transcript.sessionDir(arena, state_root, cwd, sid);
     util_fs.mkdirParents(dir) catch return error.WriteFailed;
+    var held = @import("session_lock.zig").SessionLock.acquire(dir) catch return error.WriteFailed;
     errdefer transcript.deleteSession(gpa, state_root, cwd, sid) catch {};
+    defer held.release();
     try writeSessionFile(gpa, dir, transcript_name, bytes);
     try writeSessionFile(gpa, dir, meta_name, try restoredMeta(arena, meta, report_id, 0));
 
     var conversation = Conversation.init(gpa);
     defer conversation.deinit();
-    transcript.loadTranscript(&conversation, dir, gpa) catch |err| return switch (err) {
+    transcript.loadTranscriptForResume(&conversation, dir, gpa, &held) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.TranscriptTooLarge, error.TranscriptLineTooLarge => error.SessionTooLarge,
         error.OpenFailed, error.ReadFailed, error.LockBusy, error.AccessDenied, error.NoSpace => error.WriteFailed,

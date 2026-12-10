@@ -804,9 +804,15 @@ class Workbench:
     def wait_change(self, seen: int, timeout: float) -> int:
         return self.library.wait_change(seen, timeout)
 
-    def close(self) -> None:
+    def request_stop(self) -> None:
         if self.aa_sync:
             self.aa_sync.stop.set()
+        if self.profiles is not None:
+            self.profiles.request_stop()
+        self.library.request_stop()
+
+    def close(self) -> None:
+        self.request_stop()
         if self.profiles is not None:
             self.profiles.stop()
         self.library.close()

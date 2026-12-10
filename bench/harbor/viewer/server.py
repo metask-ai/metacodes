@@ -383,6 +383,8 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
     def request_shutdown(self):
         if not self.stopping.is_set():
             self.stopping.set()
+            if self.workbench is not None:
+                self.workbench.request_stop()
             threading.Thread(target=self.shutdown, daemon=True).start()
 
     def server_close(self):

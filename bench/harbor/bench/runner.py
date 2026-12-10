@@ -20,8 +20,9 @@ import uuid
 from pathlib import Path
 
 from bench.harbor import live_concurrency, suites
-from bench.harbor.command import (ADVANCED_FEATURES, HARNESSES, TEAMWORK, TEAMWORK_TIMEOUT_MULTIPLIER,
-                                        check_bundle, checked_harness, harness_label)
+from bench.harbor.command import (ADVANCED_FEATURES, DEFAULT_EXECUTABLE, HARNESSES, TEAMWORK,
+                                    TEAMWORK_TIMEOUT_MULTIPLIER, check_bundle, checked_executable, checked_harness,
+                                    harness_label, resolve_executable)
 from bench.harbor.profiling import harness_problem, route_problem
 from bench.harbor.store import config as store_config
 from bench.harbor.bench import builds, data, executors
@@ -543,8 +544,9 @@ class RunManager:
         reasons += problems
         global_reasons = list(reasons)
         # Every suite runs the Linux bundle.
-        choices = bundle_choices(cfg, self.config_path)
-        default_problem = None if choices or bundle_supplied else self.run_bundle(cfg, None, None)[1]
+        selected = resolve_executable()
+        choices = bundle_choices(cfg, self.config_path, executable=selected)
+        default_problem = None if choices or bundle_supplied else self.run_bundle(cfg, None, None, executable=selected)[1]
         harbor_reasons = [default_problem] if default_problem else []
         ctx = self.suite_context(cfg)
         # Registry suites on SSH executors are downloaded on this machine.
@@ -721,25 +723,32 @@ class RunManager:
             result.append(value)
         return sorted(result, key=lambda r: r.get("created_at", ""), reverse=True)
 
-    def bundle_problem(self, path, cfg):
+    def bundle_executable(self, frozen, executable=None):
+        if frozen:
+            return checked_executable(frozen.get("executable") or DEFAULT_EXECUTABLE)
+        return resolve_executable(executable)
+
+    def bundle_problem(self, path, cfg, executable=None):
+        selected = resolve_executable(executable)
         try:
-            check_bundle(Path(path or "/nonexistent-metacodes-bundle"))
+            check_bundle(Path(path or "/nonexistent-metacodes-bundle"), selected)
         except ValueError:
             return "请用 metacodes-bench --bundle <Linux发行包目录> 配置评测版本"
-        if not builds.selectable(path, cfg.get("source_repo")):
+        if not builds.selectable(path, cfg.get("source_repo"), executable=selected):
             return (f"metacodes 包 {Path(path).name} 由 Git 构建，当前 source_repo 没有验证它；"
                     "请用 metacodes-bench build --ref 重新验证，或换一个版本")
         return None
 
-    def run_bundle(self, cfg, frozen, bundle):
+    def run_bundle(self, cfg, frozen, bundle, executable=None):
         if frozen:
             return frozen["bundle"], builds.frozen_problem(frozen, cfg.get("source_repo"))
+        selected = resolve_executable(executable)
         path = bundle or cfg.get("bundle")
         resolved = str(Path(path).expanduser().resolve()) if path else None
-        return resolved, self.bundle_problem(resolved, cfg)
+        return resolved, self.bundle_problem(resolved, cfg, executable=selected)
 
     def launch(self, request, *, dry_run=False, frozen=None, profile=None, profile_item=None, pinned=None, bundle=None,
-               harness=None):
+               harness=None, executable=None):
         """Start one run. `dry_run` only validates (a profile checks every
         dataset before it queues them); `frozen` is a profile's frozen
         bundle, which replaces the configured one, and `profile` names that
@@ -851,8 +860,10 @@ class RunManager:
         max_tokens = request.get("max_tokens")
         if max_tokens is not None and (type(max_tokens) is not int or not 1024 <= max_tokens <= MAX_OUTPUT_TOKENS):
             raise ValueError(f"max_tokens 必须是 1024–{MAX_OUTPUT_TOKENS} 的整数")
+        selected_executable = None if harness else self.bundle_executable(frozen, executable)
         if dry_run:
-            problem = None if harness else self.run_bundle(settings(self.config_path), frozen, bundle)[1]
+            problem = None if harness else self.run_bundle(
+                settings(self.config_path), frozen, bundle, executable=selected_executable)[1]
             if problem:
                 raise ValueError(problem)
             return {"suite": suite.id, "tasks": tasks, "attempts": attempts, "concurrency": concurrency,
@@ -870,7 +881,8 @@ class RunManager:
             if self.setup_running():
                 raise ValueError("一键配置正在进行（可能重启 Docker），请等配置结束再启动评测")
             cfg = settings(self.config_path)
-            used_bundle, problem = (None, None) if harness else self.run_bundle(cfg, frozen, None)
+            used_bundle, problem = (None, None) if harness else self.run_bundle(
+                cfg, frozen, None, executable=selected_executable)
             if problem:
                 raise ValueError(problem)
             executor = executors.find(cfg, state["name"])
@@ -903,8 +915,9 @@ class RunManager:
                 record["harness"] = harness
             else:
                 metacodes = ({k: frozen.get(k) for k in ("label", "commit", "digest", "release", "frozen")}
-                             if frozen else current_metacodes(cfg, used_bundle))
+                             if frozen else current_metacodes(cfg, used_bundle, executable=selected_executable))
                 if metacodes:
+                    metacodes["executable"] = selected_executable
                     record["metacodes"] = metacodes
             if profile:
                 record["profile"] = profile
@@ -951,6 +964,8 @@ class RunManager:
                     "metrics_host": cfg.get("metrics_host"),
                     "executor": executor.spec(),
                     "store": store_config.for_workbench(cfg, self.config_path).to_json()}
+            if selected_executable:
+                spec["executable"] = selected_executable
             spec.update(harbor=facts.get("harbor") if executor.kind == "local" else None,
                         remote_harbor=facts.get("harbor") if executor.kind == "ssh" else None,
                         dataset_args=suites.harbor_dataset_args(suite, ctx),

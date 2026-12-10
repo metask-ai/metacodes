@@ -147,34 +147,45 @@ class StoreLibrary:
     def sync(self, *, verify: bool = False) -> List[ingest.RootResult]:
         """Ingest every watched jobs directory, then refresh stale projections."""
         with self._sync_lock:
+            if self._stop.is_set():
+                return []
             return self._sync(verify)
 
     def _sync(self, verify: bool) -> List[ingest.RootResult]:
         results = []
         for root in self.roots:
+            if self._stop.is_set():
+                return results
             try:
                 results.append(ingest.ingest_root(self.store, root, verify=verify, wait=False, log=self.log,
                                                   stored_runs=lambda: self.caches["runs"].get(self.store),
                                                   stored_profiles=lambda: self.caches["profiles"].get(self.store),
-                                                  written=self._written))
+                                                  written=self._written, stop=self._stop))
             except ValueError as exc:
                 self.log("bench store: " + str(exc))
-        for job in ingest.refresh_projections(self.store, self.log):
+        if self._stop.is_set():
+            return results
+        for job in ingest.refresh_projections(self.store, self.log, stop=self._stop):
             if job.changed_rows():
                 self._written("jobs", job.name)
-        self._last_sync = time.monotonic()
+        if not self._stop.is_set():
+            self._last_sync = time.monotonic()
         return results
 
     def maybe_sync(self) -> None:
         """Before a read: sync unless one ran moments ago or is running now."""
+        if self._stop.is_set():
+            return
         if self._last_sync is not None and time.monotonic() - self._last_sync < self.min_sync_interval:
             return
         if not self._sync_lock.acquire(blocking=False):
             return
         try:
-            self._sync(False)
+            if not self._stop.is_set():
+                self._sync(False)
         except Exception as exc:
-            self.log(f"bench store: sync failed: {type(exc).__name__}: {exc}")
+            if not self._stop.is_set():
+                self.log(f"bench store: sync failed: {type(exc).__name__}: {exc}")
         finally:
             self._sync_lock.release()
 
@@ -182,11 +193,12 @@ class StoreLibrary:
         """Sync now and every `interval` seconds on a daemon thread."""
 
         def loop() -> None:
-            while True:
+            while not self._stop.is_set():
                 try:
                     self.sync()
                 except Exception as exc:
-                    self.log(f"bench store: sync failed: {type(exc).__name__}: {exc}")
+                    if not self._stop.is_set():
+                        self.log(f"bench store: sync failed: {type(exc).__name__}: {exc}")
                 if self._stop.wait(interval):
                     return
 
@@ -205,7 +217,8 @@ class StoreLibrary:
                     for topics in store.watch(until):
                         self._changed(topics)
                 except Exception as exc:
-                    self.log(f"bench store: change feed lost: {type(exc).__name__}: {exc}")
+                    if not self._stop.is_set():
+                        self.log(f"bench store: change feed lost: {type(exc).__name__}: {exc}")
                 self._reset(False)
                 if not until.is_set():
                     self._stop.wait(retry)
@@ -257,14 +270,20 @@ class StoreLibrary:
         with self._watch_lock:
             self._watching.set()
 
-    def close(self) -> None:
+    def request_stop(self) -> None:
         self._stop.set()
         self._rewatch()
         self._announce()
+
+    def close(self, timeout: float = 5.0) -> None:
+        self.request_stop()
         if self.owns_store:
-            # A sync in flight finishes first; it owns pooled connections.
-            with self._sync_lock:
+            acquired = self._sync_lock.acquire(timeout=timeout)
+            try:
                 self.store.close()
+            finally:
+                if acquired:
+                    self._sync_lock.release()
 
     # ------------------------------------------------------------------- read
 

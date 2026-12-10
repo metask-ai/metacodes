@@ -54,7 +54,8 @@ if os.environ.get('FAKE_BUILD_FAIL'):
 for rel in {executables!r}:
     (out / rel).parent.mkdir(parents=True, exist_ok=True)
     (out / rel).write_text(commit)
-(out / 'manifest.json').write_text(json.dumps({{'target': {{'os': 'linux'}}, 'release': {{'version': '0.0.0-dev+' + commit[:12]}},
+(out / 'manifest.json').write_text(json.dumps({{'name': 'agentcore', 'version': '0.0.0-dev+' + commit[:12],
+                                              'target': {{'id': 'x86_64-linux-gnu', 'os': 'linux'}},
                                               'source': {{'commit': commit, 'dirty': False}}}}))
 """
 
@@ -206,8 +207,11 @@ class GitRefBuildTest(unittest.TestCase):
         first = self.git('rev-parse', 'HEAD')
         unit, info = self.build('main')
         self.assertEqual(unit, self.bench / 'bundles' / f'metacodes-git-{first[:12]}-x86_64-linux-gnu')
-        self.assertEqual((unit / 'bin' / 'metacodes').read_text(), first)
-        self.assertEqual((info['ref'], info['commit']), ('main', first))
+        self.assertEqual((unit / 'bin' / 'metacodes-runner').read_text(), first)
+        self.assertEqual((info['ref'], info['commit'], info['version']), ('main', first, '0.0.0-dev+' + first[:12]))
+        self.assertIn('zig build agentcore:bundle', builds.RELEASE_SCRIPT)
+        self.assertIn('formal_kernel_sha256', builds.RELEASE_SCRIPT)
+        self.assertIn('zig build release:verify', builds.RELEASE_SCRIPT)
         build = self.builds_run()[0]
         self.assertIn('COMMIT=' + first, build)
         self.assertIn(builds.image(), build)
@@ -229,8 +233,63 @@ class GitRefBuildTest(unittest.TestCase):
         self.assertEqual(len(self.builds_run()), 1)
         self.git('commit', '-q', '--allow-empty', '-m', 'two')
         second = self.git('rev-parse', 'HEAD')
-        self.assertEqual((self.build('main')[0] / 'bin' / 'metacodes').read_text(), second)
+        self.assertEqual((self.build('main')[0] / 'bin' / 'metacodes-runner').read_text(), second)
         self.assertEqual(len(self.builds_run()), 2)
+
+    def test_release_script_selects_agentcore_or_legacy_branch_by_build_graph(self):
+        fake_bin = self.root / 'script-bin'
+        fake_bin.mkdir()
+        log_file = self.root / 'script-zig.log'
+        zig = fake_bin / 'zig'
+        zig.write_text(
+            '#!/bin/sh\n'
+            'echo "$*" >> "$ZIG_LOG"\n'
+            'prev=""\n'
+            'prefix=""\n'
+            'for arg in "$@"; do\n'
+            '  if [ "$prev" = "--prefix" ]; then prefix="$arg"; fi\n'
+            '  prev="$arg"\n'
+            'done\n'
+            'if [ "$1" = "build" ] && [ "$2" = "agentcore:bundle" ]; then\n'
+            '  mkdir -p "$prefix/agentcore/metask-agentcore-dev/bin"\n'
+            '  touch "$prefix/agentcore/metask-agentcore-dev/bin/metacodes-runner"\n'
+            'fi\n',
+            encoding='utf-8',
+        )
+        zig.chmod(0o755)
+        py = fake_bin / 'python3'
+        py.write_text('#!/bin/sh\necho "-Dformal-kernel-sha256=aaa -Dproject-kernel-sha256=bbb"\n', encoding='utf-8')
+        py.chmod(0o755)
+
+        def run_case(name, agentcore_zig_text):
+            case = self.root / name
+            src = case / 'src'
+            out = case / 'out'
+            work = case / 'work'
+            src.mkdir(parents=True)
+            out.mkdir(parents=True)
+            work.mkdir(parents=True)
+            if agentcore_zig_text is not None:
+                (src / 'build').mkdir()
+                (src / 'build' / 'agentcore.zig').write_text(agentcore_zig_text, encoding='utf-8')
+            log_file.write_text('', encoding='utf-8')
+            script = builds.RELEASE_SCRIPT.replace('/out', str(out))
+            env = {**os.environ, 'PATH': f'{fake_bin}:{os.environ["PATH"]}', 'ZIG_LOG': str(log_file), 'work': str(work)}
+            done = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], cwd=src, env=env, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return log_file.read_text(encoding='utf-8').splitlines(), out
+
+        agentcore_calls, agentcore_out = run_case('case-agentcore', 'formal_kernel_sha256: ?[]const u8,\n')
+        self.assertTrue(any('agentcore:bundle' in line for line in agentcore_calls), agentcore_calls)
+        self.assertFalse(any('release:verify' in line for line in agentcore_calls), agentcore_calls)
+        self.assertTrue((agentcore_out / 'bin' / 'metacodes-runner').is_file())
+
+        legacy_calls, _ = run_case('case-legacy-agentcore', 'pub fn add() void {}\n')
+        self.assertTrue(any('release:verify' in line for line in legacy_calls), legacy_calls)
+        self.assertFalse(any('agentcore:bundle' in line for line in legacy_calls), legacy_calls)
+
+        ancient_calls, _ = run_case('case-no-agentcore', None)
+        self.assertTrue(any('release:verify' in line for line in ancient_calls), ancient_calls)
 
     def remote_executor(self):
         home = self.root / 'remote-home'
@@ -266,9 +325,9 @@ class GitRefBuildTest(unittest.TestCase):
         commit = self.git('rev-parse', 'HEAD')
         unit, info = builds.build_on(executor, 'main', self.bench, str(self.repo))
         remote_unit = builds.unit_path(self.root / 'remote-state' / 'bench', commit)
-        self.assertTrue((remote_unit / 'bin' / 'metacodes').is_file())
+        self.assertTrue((remote_unit / 'bin' / 'metacodes-runner').is_file())
         self.assertEqual(unit, builds.unit_path(self.bench, commit))
-        self.assertEqual((unit / 'bin' / 'metacodes').read_text(), commit)
+        self.assertEqual((unit / 'bin' / 'metacodes-runner').read_text(), commit)
         self.assertEqual(executors.tree_digest(unit, executors.tree_files(unit)),
                          executors.tree_digest(remote_unit, executors.tree_files(remote_unit)))
         self.assertEqual(info['commit'], commit)
@@ -285,7 +344,7 @@ class GitRefBuildTest(unittest.TestCase):
         write_python_tool(self.root / 'bin' / 'tar', FAKE_MACOS_TAR)
         commit = self.git('rev-parse', 'HEAD')
         unit, info = builds.build_on(executor, 'main', self.bench, str(self.repo))
-        self.assertEqual((unit / 'bin' / 'metacodes').read_text(), commit)
+        self.assertEqual((unit / 'bin' / 'metacodes-runner').read_text(), commit)
         self.assertEqual(info['commit'], commit)
         self.assertEqual([p for p in unit.rglob('*') if p.name.startswith('._')], [])
 
@@ -499,9 +558,9 @@ class GitRefBuildTest(unittest.TestCase):
                         'source_repo': str(self.repo), 'trust_policy': 1}):
             with self.subTest(legacy=sorted(legacy)):
                 record.write_text(json.dumps(legacy))
-                (unit / 'bin' / 'metacodes').write_text('planted')
+                (unit / 'bin' / 'metacodes-runner').write_text('planted')
                 self.build(commit)
-                self.assertEqual((unit / 'bin' / 'metacodes').read_text(), commit)
+                self.assertEqual((unit / 'bin' / 'metacodes-runner').read_text(), commit)
         self.assertEqual(len(self.builds_run()), 3)
 
     def test_failed_origin_switch_never_verifies_against_the_old_one(self):
