@@ -95,7 +95,7 @@ pub const CursorPosition = struct {
 pub fn pastedByte(key: Key) ?u8 {
     return switch (key) {
         .char => |c| c,
-        .enter => '\n',
+        .enter, .shift_enter => '\n',
         .tab => '\t',
         else => null,
     };
@@ -281,7 +281,7 @@ pub const KeyParser = struct {
         self.burst.lf_closes_newline = false;
         const outside_paste_markers = self.state == .normal and !self.in_bracketed_paste;
         const key = self.feedQueued(b, more_queued) orelse return null;
-        if (!outside_paste_markers or key != .enter or (b != '\r' and b != '\n')) return key;
+        if (!outside_paste_markers or (b != '\r' and b != '\n')) return key;
         if (b == '\n' and fast and lf_closes_newline) return null;
         const pasted = (fast and self.burst.newline_seen) or lookahead.moreInputAfter(b, paste_burst_gap_ms);
         self.burst.lf_closes_newline = b == '\r' and !lookahead.tookLf();
@@ -810,7 +810,8 @@ fn ctrlLetterKey(codepoint: u32) Key {
         47 => .ctrl_underscore,
         104, 72 => .backspace,
         105, 73 => .tab,
-        106, 74, 109, 77 => .enter,
+        106, 74 => .shift_enter,
+        109, 77 => .enter,
         91 => .esc,
         else => .unknown,
     };
@@ -854,7 +855,8 @@ fn tildeKey(number: u32) Key {
 
 fn byteToKey(b: u8) Key {
     return switch (b) {
-        '\r', '\n' => .enter,
+        '\r' => .enter,
+        '\n' => .shift_enter,
         0x09 => .tab,
         0x12 => .ctrl_r,
         0x14 => .ctrl_t,
@@ -1040,7 +1042,7 @@ pub fn mouseSelectionOn() bool {
 ///   `\x1b[>1u`  ENABLE_KITTY flags=1(disambiguate-only):歧义键(Shift/Ctrl+Enter、
 ///              Esc、功能键)编成 CSI-u,纯文本不编码 → Warp/iTerm/kitty/WezTerm/ghostty 用这条
 ///   `\x1b[>4;2m` ENABLE_MODIFY_OTHER_KEYS level 2:不支持 Kitty 的 xterm 系走这条
-/// 实测:Warp 收到 `\x1b[>1u` 后 Shift+Enter 才发 `\x1b[13;2u`(否则退回裸 \n,被当 Enter)。
+/// 实测:Warp 收到 `\x1b[>1u` 后 Shift+Enter 才发 `\x1b[13;2u`(否则退回裸 \n)。
 /// 不发协议的终端 Shift+Enter 发裸 \r/\n,换行改靠 backslash+return(见 LineEditor.handle .enter)。
 pub const kbd_enable_seq = "\x1b[<u" ++ "\x1b[>1u" ++ "\x1b[>4;2m";
 pub const kbd_disable_seq = "\x1b[<u" ++ "\x1b[>4m"; // DISABLE_KITTY(pop) + DISABLE_MODIFY_OTHER_KEYS
@@ -1906,7 +1908,8 @@ test "KeyParser: ASCII char" {
 
 test "KeyParser: enter + backspace + ctrl" {
     var p = KeyParser{};
-    try testing.expect(p.feed('\n').? == .enter);
+    try testing.expect(p.feed('\r').? == .enter);
+    try testing.expect(p.feed('\n').? == .shift_enter);
     try testing.expect(p.feed(0x7f).? == .backspace);
     try testing.expect(p.feed(0x03).? == .ctrl_c);
     try testing.expect(p.feed(0x04).? == .ctrl_d);
@@ -2480,6 +2483,9 @@ test "KeyParser: Ctrl+_, Shift+Backspace, Ctrl+H/I/J/M/[ and Shift+Space decode 
         .{ 32, 5, 0x00 },
     };
     for (cases) |c| try expectBothEncodings(c[0], c[1], byteToKey(c[2]));
+    try expectBothEncodings(106, 5, .shift_enter);
+    try expectBothEncodings(74, 5, .shift_enter);
+    try expectBothEncodings(109, 5, .enter);
     try expectBothEncodings(91, 5, .esc);
     var buf: [8]Key = undefined;
     try testing.expectEqualSlices(Key, &.{.esc}, parseAll("\x1b", &buf));
@@ -3419,7 +3425,7 @@ test "KeyParser: a stream of legacy, CSI u and modifyOtherKeys keys decodes the 
     const expected = [_]Key{ .{ .char = 'a' }, .home, .end, .home, .end, .up, .delete } ++
         [_]Key{.ctrl_underscore} ** 5 ++
         [_]Key{.backspace} ** 5 ++
-        [_]Key{ .enter, .enter, .tab, .tab, .esc } ++
+        [_]Key{ .shift_enter, .enter, .tab, .tab, .esc } ++
         [_]Key{.shift_enter} ** 3 ++ [_]Key{.{ .char = ' ' }} ** 2 ++
         [_]Key{ .shift_tab, .shift_tab, .ctrl_c, .alt_b, .alt_f, .esc, .down } ++
         [_]Key{ .paste_begin, .{ .char = 'x' }, .paste_end, .{ .cursor_position = .{ .row = 12, .col = 40 } }, .up, .unknown, .{ .char = 'z' } };
@@ -3550,10 +3556,21 @@ test "paste burst: a multi-line paste without bracketed paste markers gives line
 
 test "paste burst: one line written together with its Enter is sent, as a script or tmux send-keys writes it" {
     try expectTimedText(&.{.{ .bytes = "hello\r", .after_ms = 1000 }}, "hello\r");
-    try expectTimedText(&.{.{ .bytes = "hello\n", .after_ms = 1000 }}, "hello\r");
     try expectTimedText(&.{.{ .bytes = "hello\r\n", .after_ms = 1000 }}, "hello\r");
     try expectTimedText(&.{.{ .bytes = "a longer line of text, written at once\r", .after_ms = 1000 }}, "a longer line of text, written at once\r");
     try expectTimedText(&.{ .{ .bytes = "hello\r", .after_ms = 1000 }, .{ .bytes = "next\r", .after_ms = 300 } }, "hello\rnext\r");
+}
+
+test "paste burst: a line feed is a line break, typed as Ctrl+J or written with its line, and never submits" {
+    try expectTimedText(&.{.{ .bytes = "\n", .after_ms = 1000 }}, "\n");
+    try expectTimedText(&.{.{ .bytes = "hello\n", .after_ms = 1000 }}, "hello\n");
+    try expectTimedText(&.{ .{ .bytes = "a", .after_ms = 1000 }, .{ .bytes = "\n", .after_ms = 300 }, .{ .bytes = "b", .after_ms = 300 }, .{ .bytes = "\r", .after_ms = 300 } }, "a\nb\r");
+    try expectTimedText(&.{ .{ .bytes = "one\n", .after_ms = 1000 }, .{ .bytes = "two\n", .after_ms = 300 }, .{ .bytes = "\r", .after_ms = 300 } }, "one\ntwo\n\r");
+    try expectTimedText(&.{ .{ .bytes = "one\ntwo", .after_ms = 1000 }, .{ .bytes = "\r", .after_ms = 10 } }, "one\ntwo\n");
+    var buf: [4]Key = undefined;
+    try testing.expectEqualSlices(Key, &.{ .paste_begin, .shift_enter, .paste_end }, parseTimed(&.{.{ .bytes = "\x1b[200~\n\x1b[201~", .after_ms = 1000 }}, &buf));
+    try testing.expectEqual(@as(?u8, '\n'), pastedByte(.shift_enter));
+    try testing.expectEqual(@as(?u8, '\n'), pastedByte(.enter));
 }
 
 test "paste burst: a newline at the start of the terminal's next chunk is still a line break" {
@@ -3762,6 +3779,9 @@ test "feedRead: one line and its Enter written at once is sent, and a CR LF is o
     try testing.expect(pfs.writeAll(fds[1], "again\r\n"));
     try testing.expectEqualStrings("again\r", typedText(try readKeys(fds[0], &parser, 6, &buf), &text));
     @import("platform").sync.sleepMs(60);
+    try testing.expect(pfs.writeAll(fds[1], "wait\n"));
+    try testing.expectEqualStrings("wait\n", typedText(try readKeys(fds[0], &parser, 5, &buf), &text));
+    @import("platform").sync.sleepMs(60);
     try testing.expect(pfs.writeAll(fds[1], "\r"));
     try testing.expectEqual(Key.enter, try readEditorKey(fds[0], &parser));
     try testing.expectEqual(@as(i32, 0), platform_term.waitReadable(fds[0], 0));
@@ -3944,6 +3964,13 @@ test "KeyParser: a Shift+Enter key record is the key Kitty's CSI-u gives, an Ent
     const enter = parseRecords("\x1b[13;28;13;1;32;1_\x1b[13;28;13;0;32;1_", &buf);
     try testing.expectEqual(@as(usize, 1), enter.len);
     try testing.expect(enter[0] == .enter);
+}
+
+test "KeyParser: a Ctrl+J key record and a Ctrl+Enter key record start a new line, a Ctrl+M record submits" {
+    var buf: [8]Key = undefined;
+    try testing.expectEqualSlices(Key, &.{.shift_enter}, parseRecords("\x1b[17;29;0;1;8;1_\x1b[74;36;10;1;8;1_\x1b[74;36;10;0;8;1_\x1b[17;29;0;0;0;1_", &buf));
+    try testing.expectEqualSlices(Key, &.{.shift_enter}, parseRecords("\x1b[17;29;0;1;8;1_\x1b[13;28;10;1;8;1_\x1b[13;28;10;0;8;1_\x1b[17;29;0;0;0;1_", &buf));
+    try testing.expectEqualSlices(Key, &.{.enter}, parseRecords("\x1b[17;29;0;1;8;1_\x1b[77;50;13;1;8;1_\x1b[77;50;13;0;8;1_\x1b[17;29;0;0;0;1_", &buf));
 }
 
 test "KeyParser: Esc as key records waits for the read timeout like a VT Esc" {

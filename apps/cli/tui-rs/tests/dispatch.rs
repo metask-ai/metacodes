@@ -89,11 +89,19 @@ fn newline_keys_do_not_submit() {
 }
 
 #[test]
-fn ctrl_j_submits_like_enter() {
+fn ctrl_j_starts_a_new_line_and_ctrl_m_submits() {
     let mut d = driver("");
     d.event(Event::Paste("go".into()));
     d.event(ctrl('j'));
-    assert_eq!(last(&d), (CellKind::User, "go".into()));
+    assert_eq!(d.state.composer.text(), "go\n");
+    assert!(!d.state.is_generating());
+    assert!(d.kernel.inputs.is_empty());
+
+    d.event(Event::Paste("on".into()));
+    d.event(ctrl('m'));
+    assert_eq!(last(&d), (CellKind::User, "go\non".into()));
+    assert_eq!(d.kernel.inputs, vec!["go\non".to_string()]);
+    assert_eq!(d.state.composer.text(), "");
 }
 
 #[test]
