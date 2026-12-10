@@ -10,6 +10,48 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+## 0.18.1 — 2026-12-10
+
+A bug-fix release, with a few small additions. On Windows the default
+interface now scrolls back through the conversation with the mouse wheel,
+copies on a drag, pastes on a right-click and draws in colour, all of which
+0.18.0 lacked there. It also fixes the model picker briefly listing Claude
+models to a Metask sign-in, and several install, sign-in and Windows path
+problems. New: slash commands work while a reply is being generated, the
+copy notice says how much was copied, Shift+Enter inserts a newline inside
+tmux with extended-keys on, and the footer says when an MCP server failed.
+Vim mode is removed. Upgrade with `metacodes update` or by running the
+installer again.
+
+**中文摘要**
+
+0.18.1 以修复问题为主，也带来几项小的新功能。升级方法：运行 `metacodes update`，或重新运行一次安装脚本。
+
+**修复**
+
+- Windows：鼠标滚轮可以翻看之前的对话了；拖动选中文字会自动复制，右键直接粘贴。
+- Windows：界面有颜色了；调整窗口大小后会重新排版。
+- Windows：命令输出用的是 GBK 等中文编码时，模型现在能正确读到文字，不再收到一段 base64 编码。
+- `/model` 打开时不再先闪出几个 Claude 模型，直接显示网关提供的模型。
+- 从 0.17 之前的版本升级时，登录信息和历史会话会一起搬过来，不会再出现“升级后像被登出”的情况。
+- MCP 工具断开连接后，不再被当成可以重试的错误；同一轮里第三次出现这类故障时，这一轮会结束。
+
+**新增**
+
+- 模型回复的过程中，也能直接使用 `/model`、`/help` 等斜杠命令，不用等回复结束。
+- 复制成功的提示会显示复制了多少字，例如 `✓ Copied 2,207 chars`。
+- 在开启了 `extended-keys` 的 tmux 里，Shift+Enter 也能换行了。
+- MCP 服务器连接失败时，底部状态栏会给出提示。
+
+**调整**
+
+- 安装和更新时只显示必要的信息，想看详细过程可以加 `--verbose`（Windows 的 `install.ps1` 用 `-Verbose`）。
+- 对话里的图片超过上限时，会优先丢掉最早的、模型已经看过的图片，不会一直带着它们直到请求失败。
+
+**移除**
+
+- 去掉了 vim 编辑模式和 `/vim` 命令。
+
 ### Fixed
 
 - **Windows: the mouse wheel scrolls the conversation in the default
@@ -52,8 +94,8 @@ status, compatibility boundaries, and entry points are defined by
   the visible window rather than from the screen buffer the event reports,
   and checks the terminal size on every pass of its loop, so a size change
   that brings no event is laid out within half a second (#1283, #1322).
-- tui-rs: on Windows, keys that were already waiting in the console when
-  `metacodes` started no longer end the startup splash on its first frame.
+- **Windows: keys already waiting in the console when `metacodes` starts no
+  longer end the startup splash on its first frame.**
   On unix the startup probe reads them before the splash and the composer
   gets them as startup text; on Windows nothing read them, so the first one
   skipped the animation straight to the final Metask Lab wordmark. They are
@@ -105,30 +147,6 @@ status, compatibility boundaries, and entry points are defined by
   and `Ctrl+R` asks again. The built-in models are listed only when Metask
   also has an API key; API-key routes and OpenRouter are unchanged
   ([doc/API.md](doc/API.md), #1353).
-- **Shift+Enter inserts a newline in `metacodes-tui` inside tmux, and in an
-  xterm that answers the keyboard-protocol query.** The default interface
-  now turns on xterm modifyOtherKeys (`ESC [>4;2m`) together with the Kitty
-  keyboard protocol, where the built-in interface does, and turns it off
-  again on exit, on a signal and after a panic;
-  `METACODES_NO_KEYBOARD_ENHANCEMENT` keeps both off. It also reads the
-  `ESC [27;<modifiers>;<key>~` form those keys then arrive in, which the
-  terminal library dropped: tmux with `extended-keys on` and its default key
-  format, and xterm with modifyOtherKeys on, sent Shift+Enter that way and
-  it was lost. A stock xterm that does not answer the query at startup is
-  asked for neither protocol, so Shift+Enter still submits there: end the
-  line with `\` and press Enter. The library is now a patched copy of
-  crossterm 0.29.0 (`apps/cli/tui-rs/THIRD_PARTY.md`). `/doctor` says
-  `on (Kitty protocol, modifyOtherKeys)`
-  ([doc/TERMINAL_SETUP.md](doc/TERMINAL_SETUP.md#other-terminals), #1302,
-  #1334).
-- **The default interface's footer says when an MCP server failed.**
-  `metacodes-tui` showed MCP servers only in the spinner of a turn that
-  waited for them, so a server that failed or needed a login went unnoticed.
-  Its footer now reads `connecting to MCP servers (n/total)` while they
-  connect and then, like the built-in interface, `1 MCP server failed · /mcp`
-  or `1 MCP server needs auth · /mcp` until `/mcp` or the next turn;
-  `/mcp reconnect` shows the outcome again
-  ([doc/SKILLS_AND_MCP.md](doc/SKILLS_AND_MCP.md), #1302, #1330).
 - **Up and Down move through a wrapped line before they recall history.**
   In `metacodes-tui` a draft longer than the prompt is wide wraps onto
   several rows; Up and Down now move between those rows and recall history
@@ -290,7 +308,7 @@ status, compatibility boundaries, and entry points are defined by
   could not start `curl` keeps the cause for the test to print. What the
   model picker shows is unchanged (#1304, #1350).
 
-### Changed
+### Added
 
 - **Slash commands typed while a reply is being generated work right away
   in `metacodes-tui`.** The slash menu and `Tab` completion open during a
@@ -312,6 +330,45 @@ status, compatibility boundaries, and entry points are defined by
   one prompt at the end of the turn, so `/compact` typed next to a message
   reached the model as text. `/status` during a reply shows what the session
   last reported ([doc/API.md](doc/API.md#cli-surface), #1354).
+- **The drag-to-copy notice says how much was copied.** After a mouse drag
+  copies text, `metacodes-tui` and the built-in interface show `✓ Copied
+  2,207 chars` in the accent color instead of a dim `Copied to clipboard`,
+  and `✓ Sent 2,207 chars to the terminal's clipboard` when OSC 52 was the
+  only way. The count is in characters with thousands separators (`1 char`,
+  `中文` counts 2). Inside a tmux that drops OSC 52 the notice reads `! tmux
+  did not pass it on: set-clipboard on` in the warning color. A narrow
+  terminal gets a shorter form on the same row (`✓ Sent 2,207 chars`, then
+  `✓ 2,207 chars`). The monochrome theme writes `+` for `✓`; what is copied
+  and where it goes is unchanged
+  ([doc/TERMINAL_SETUP.md](doc/TERMINAL_SETUP.md), #1339).
+- **Shift+Enter now also inserts a newline in `metacodes-tui` inside tmux
+  with `extended-keys on`, and in an xterm that answers the keyboard-protocol
+  query.** The default interface
+  now turns on xterm modifyOtherKeys (`ESC [>4;2m`) together with the Kitty
+  keyboard protocol, where the built-in interface does, and turns it off
+  again on exit, on a signal and after a panic;
+  `METACODES_NO_KEYBOARD_ENHANCEMENT` keeps both off. It also reads the
+  `ESC [27;<modifiers>;<key>~` form those keys then arrive in, which the
+  terminal library dropped: tmux with `extended-keys on` and its default key
+  format, and xterm with modifyOtherKeys on, sent Shift+Enter that way and
+  it was lost. A stock xterm that does not answer the query at startup is
+  asked for neither protocol, so Shift+Enter still submits there: end the
+  line with `\` and press Enter. The library is now a patched copy of
+  crossterm 0.29.0 (`apps/cli/tui-rs/THIRD_PARTY.md`). `/doctor` says
+  `on (Kitty protocol, modifyOtherKeys)`
+  ([doc/TERMINAL_SETUP.md](doc/TERMINAL_SETUP.md#other-terminals), #1302,
+  #1334).
+- **The default interface's footer says when an MCP server failed.**
+  `metacodes-tui` showed MCP servers only in the spinner of a turn that
+  waited for them, so a server that failed or needed a login went unnoticed.
+  Its footer now reads `connecting to MCP servers (n/total)` while they
+  connect and then, like the built-in interface, `1 MCP server failed · /mcp`
+  or `1 MCP server needs auth · /mcp` until `/mcp` or the next turn;
+  `/mcp reconnect` shows the outcome again
+  ([doc/SKILLS_AND_MCP.md](doc/SKILLS_AND_MCP.md), #1302, #1330).
+
+### Changed
+
 - **A request over the image limit drops the oldest images the model has
   already seen, including ones the user pasted.** When the images in a
   conversation exceed the per-request limit (16 MiB by default), only image
@@ -328,17 +385,6 @@ status, compatibility boundaries, and entry points are defined by
   session does not bring the image back. An image that was left out of a
   request to a model without vision does not count as seen. Below the limit
   nothing changes ([doc/API.md](doc/API.md), #1316, #1336).
-- **The drag-to-copy notice says how much was copied.** After a mouse drag
-  copies text, `metacodes-tui` and the built-in interface show `✓ Copied
-  2,207 chars` in the accent color instead of a dim `Copied to clipboard`,
-  and `✓ Sent 2,207 chars to the terminal's clipboard` when OSC 52 was the
-  only way. The count is in characters with thousands separators (`1 char`,
-  `中文` counts 2). Inside a tmux that drops OSC 52 the notice reads `! tmux
-  did not pass it on: set-clipboard on` in the warning color. A narrow
-  terminal gets a shorter form on the same row (`✓ Sent 2,207 chars`, then
-  `✓ 2,207 chars`). The monochrome theme writes `+` for `✓`; what is copied
-  and where it goes is unchanged
-  ([doc/TERMINAL_SETUP.md](doc/TERMINAL_SETUP.md), #1339).
 - **Release installs and updates print only what you need.** `install.sh`
   without `--dev`, `install.ps1`, and `metacodes update` from a release or
   mirror print the installed version and how to run it, plus anything you
