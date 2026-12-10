@@ -611,6 +611,18 @@ def arrival_time(timeline, raw, needle, last=False):
     return None
 
 
+def reset_inherited_signals():
+    import signal
+    for sig in signal.valid_signals():
+        if sig in (signal.SIGKILL, signal.SIGSTOP):
+            continue
+        try:
+            signal.signal(sig, signal.SIG_DFL)
+        except (OSError, ValueError):
+            continue
+    signal.pthread_sigmask(signal.SIG_SETMASK, [])
+
+
 def _set_child_canonical(pid):
     """What a job-control shell may leave behind while the child is stopped:
     canonical input with signals, but no echo (so a test cannot mistake the
@@ -647,6 +659,7 @@ def _run_posix(bin_path, key_events, term_size, full_env,
             if base_url:
                 # 死端口兜底:即便 NO_PROBE 失效,网络调用也立即 refused 不 hang。
                 argv += ["--base-url", base_url]
+            reset_inherited_signals()
             os.execv(bin_path, argv)
         except OSError:
             os._exit(127)

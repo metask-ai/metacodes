@@ -96,6 +96,50 @@ result["fds_left_open"] = len(os.listdir("/dev/fd")) - before
 print(json.dumps(result))
 """
 
+INHERITED_IGNORED = ["SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM", "SIGPIPE", "SIGTSTP", "SIGTTIN", "SIGTTOU",
+                     "SIGALRM", "SIGUSR1", "SIGUSR2"]
+INHERITED_BLOCKED = ["SIGHUP", "SIGINT", "SIGQUIT", "SIGTERM", "SIGPIPE", "SIGCONT", "SIGTSTP", "SIGWINCH",
+                     "SIGCHLD", "SIGALRM", "SIGUSR1"]
+
+SIGNAL_PROBE = r"""
+import signal, sys
+ignored = [name for name in sys.argv[1:] if signal.getsignal(getattr(signal, name)) == signal.SIG_IGN]
+blocked = sorted(sig.name for sig in signal.pthread_sigmask(signal.SIG_BLOCK, []))
+print("ignored=%s blocked=%s probe-done" % (ignored, blocked), flush=True)
+"""
+
+UNDER_INHERITED_SIGNALS = r"""
+import json, os, signal, sys, time
+sys.path[:0] = [sys.argv[1], os.path.join(sys.argv[1], "cases")]
+import tty_driver
+what, subject, ignored, blocked = sys.argv[2], sys.argv[3], json.loads(sys.argv[4]), json.loads(sys.argv[5])
+for name in ignored:
+    signal.signal(getattr(signal, name), signal.SIG_IGN)
+signal.pthread_sigmask(signal.SIG_BLOCK, [getattr(signal, name) for name in blocked])
+result = {"outcome": "returned", "error": "", "output": ""}
+started = time.monotonic()
+try:
+    if what == "probe":
+        seen_by_python = [name for name in ignored if name != "SIGPIPE"]
+        dispositions = tty_driver.run(
+            sys.executable, ["waitbytes:probe-done:10"], startup_drain=0, permission=None, base_url=None,
+            extra_args=["-I", subject] + seen_by_python)
+        broken_pipe = tty_driver.run(
+            "/bin/sh", ["waitbytes:pipe-probe:10"], startup_drain=0, permission=None, base_url=None,
+            extra_args=["-c", "echo pipe-probe; kill -s PIPE $$; echo pipe=kept"])
+        result["output"] = (dispositions + broken_pipe).decode("latin-1")
+    elif what == "headless":
+        tty_driver.run(subject, [], extra_args=["-p", "hi"])
+    elif what == "sigcont":
+        import test_terminal_compat
+        test_terminal_compat.test_sigcont_restores_raw_input_after_shell_cooked_the_tty(subject)
+except (AssertionError, RuntimeError) as e:
+    result["outcome"] = "failed"
+    result["error"] = str(e)
+result["seconds"] = round(time.monotonic() - started, 1)
+print(json.dumps(result))
+"""
+
 
 def _program(mode):
     if IS_WINDOWS:
@@ -118,6 +162,26 @@ def _run_in_a_fresh_process(mode, events, arm="", alarm=0.0, wait_s=0.0):
         out = subprocess.run(argv, input=json.dumps(events), capture_output=True, text=True, timeout=DRIVER_LIMIT_S)
     except subprocess.TimeoutExpired:
         raise AssertionError(f"the driver hung: it did not return within {DRIVER_LIMIT_S}s (#569)") from None
+    assert out.returncode == 0, out.stderr
+    return json.loads(out.stdout)
+
+
+def _signal_probe():
+    script = os.path.join(case_tmpdir("cc-tty-signal-probe-"), "probe.py")
+    with open(script, "w", encoding="utf-8") as f:
+        f.write(SIGNAL_PROBE)
+    return script
+
+
+def _run_under_inherited_signals(what, subject):
+    if IS_WINDOWS:
+        raise SkipTest("signal dispositions and masks are inherited by POSIX children only")
+    argv = [sys.executable, "-I", "-c", UNDER_INHERITED_SIGNALS, TTY_DIR, what, subject,
+            json.dumps(INHERITED_IGNORED), json.dumps(INHERITED_BLOCKED)]
+    try:
+        out = subprocess.run(argv, capture_output=True, text=True, timeout=DRIVER_LIMIT_S)
+    except subprocess.TimeoutExpired:
+        raise AssertionError(f"the driver did not return within {DRIVER_LIMIT_S}s") from None
     assert out.returncode == 0, out.stderr
     return json.loads(out.stdout)
 
@@ -173,3 +237,20 @@ def test_input_marks_leave_the_output_and_are_found_when_split_across_reads(bin_
         assert marks.caught_up(345, (24, 60), 14), cut
         assert not marks.caught_up(346, (24, 60)) and not marks.caught_up(0, (24, 60), 15), cut
         assert not marks.caught_up(0, (24, 80)), cut
+
+
+def test_the_program_starts_with_default_signals_whatever_the_runner_inherited(bin_path):
+    result = _run_under_inherited_signals("probe", _signal_probe())
+    assert result["outcome"] == "returned", result
+    assert "ignored=[] blocked=[] probe-done" in result["output"], result["output"]
+    assert "pipe-probe" in result["output"] and "pipe=kept" not in result["output"], result["output"]
+
+
+def test_sigcont_reaches_the_program_when_the_runner_inherited_it_blocked(bin_path):
+    result = _run_under_inherited_signals("sigcont", os.path.abspath(bin_path))
+    assert result["outcome"] == "returned", result
+
+
+def test_closing_the_terminal_ends_a_headless_run_when_the_runner_inherited_sighup_ignored(bin_path):
+    result = _run_under_inherited_signals("headless", os.path.abspath(bin_path))
+    assert result["outcome"] == "returned", result

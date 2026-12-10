@@ -43,6 +43,30 @@ TTY_SKIP_MODEL=1 python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-
 `TTY_SKIP_MODEL=1` 是离线跑法:打真实模型的用例(`test_e2e_*`、`test_generating`、
 `test_slash_menu` 的 T17/T19)经 `e2e_helpers.require_model()` 报 skip,不计为通过。
 
+**继承来的信号设置**:POSIX 上被测程序在 exec 之前,所有信号恢复默认处理、信号屏蔽字清空
+(`tty_driver.reset_inherited_signals`;`_run_posix` 和用例里自己 `pty.fork` 的 `_cli` 都调它),
+和从一个登录 shell 里启动一样。套件因此不随启动它的环境变:`nohup` 或某些 agent 起的命令继承到
+被忽略的 SIGHUP,metacodes 照 `nohup` 的语义不装处理器,关掉终端后它不退出,用例等满 15 秒才失败;
+继承到被屏蔽的 SIGCONT,程序收不到它,`fg` 之后终端留在 canonical 模式,输入框是空的。Python 自己
+在启动时忽略的 SIGPIPE、SIGXFSZ 也一并恢复默认。Windows 的 ConPTY 后端没有可继承的信号设置,不受影响。
+
+自检在 `cases/test_pty_driver.py`(另有一条在 `cases/test_custom_providers.py`,查两个 `_cli`):
+它们自己起一个忽略并屏蔽了一批信号的 Python 进程,再从里面跑驱动,平时的环境下就能跑:
+
+```bash
+python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug -k the_runner_inherited
+```
+
+要在这样的环境里跑别的用例或整套,用同样的办法包一层(这里是忽略 SIGHUP、屏蔽 SIGCONT):
+
+```bash
+python3 -c 'import os, signal, sys
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGCONT])
+os.execvp(sys.argv[1], sys.argv[1:])' \
+  python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug -k test_terminal_compat
+```
+
 **CI**:`.github/workflows/ci.yml` 的 `TTY (Linux)` 按上面的命令跑离线全套;`TTY (Windows)`
 跑 `zig build windows:tty -Dtarget=x86_64-windows-gnu`(ConPTY,需 `pip install pywinpty`)。
 在此之前套件不在任何 workflow 里,12 个 agent 树用例挂了几周没人发现(#218、#222)。
