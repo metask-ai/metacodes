@@ -439,6 +439,9 @@
     "test_terminal_compat": {
       "kind": "tui"
     },
+    "test_terminal_setup_offer": {
+      "kind": "tui"
+    },
     "test_thinking_display": {
       "kind": "mixed",
       "kernel_tests": [
