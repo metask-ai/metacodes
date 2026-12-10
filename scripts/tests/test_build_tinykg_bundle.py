@@ -191,7 +191,7 @@ class BuildTinyKgBundleTest(unittest.TestCase):
 
             generated = json.loads((root / "vendor/tinykg/manifest.json").read_text(encoding="utf-8"))
             self.assertEqual("metacodes.tinykg-bundle/v2", generated["bundle_schema"])
-            self.assertEqual(10, len(generated["artifacts"]))
+            self.assertEqual(12, len(generated["artifacts"]))
             roles = {(entry["key"], entry["role"]) for entry in generated["artifacts"]}
             self.assertIn(("macos-aarch64", "cli"), roles)
             self.assertIn(("macos-x86_64-daemon", "daemon"), roles)

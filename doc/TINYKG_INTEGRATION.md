@@ -24,11 +24,12 @@ The bundle currently supports:
 | Linux x86_64 | `linux-x86_64` | static-musl ELF |
 | Linux arm64 | `linux-aarch64` | static-musl ELF |
 | Windows x86_64 | `windows-x86_64` | PE32+ console executable |
+| Windows arm64 | `windows-aarch64` | PE32+ console executable |
 
 The v2 bundle has a `cli` and `daemon` row for every target family. CLI assets
 are named `tinykg-*`; daemon assets are named `tinykgd-*`.
 
-Windows arm64 and other targets are not declared. A normal product build for an
+Other targets are not declared. A normal product build for an
 undeclared target still builds Metacodes without TinyKG; `tinykg:stage` fails with
 an explicit unsupported-target message.
 
@@ -45,7 +46,7 @@ Every stage verifies:
 3. complete SHA-256 of the asset;
 4. executable format and declared architectures: static ELF rejects dynamic
    program headers, Mach-O must be a macOS executable for its CPU, and
-   Windows requires an x86_64 PE32+ console subsystem;
+   Windows requires a PE32+ console executable for its CPU;
 5. an embedded exact `tinykg 0.3.0` marker, or `tinykgd 0.3.0` for a daemon artifact;
 6. target-family ownership;
 7. a second digest over the private staging temporary before atomic replacement,
@@ -117,7 +118,7 @@ The old manual checklist is retained as review guidance:
 2. In that separate repository, build stripped `ReleaseSafe` executables with the
    Zig version recorded in the new manifest. Build macOS arm64 and x86_64 as
    separate Mach-O executables; build Linux x86_64/arm64 as static musl;
-   build Windows x86_64 as PE32+. Use a fixed non-personal source root (the current
+   build Windows x86_64 and arm64 as PE32+. Use a fixed non-personal source root (the current
    v0.2.0 bundle used `/tmp/metacodes-tinykg-release-src-a0544788`) because C
    `__FILE__` strings can otherwise disclose a maintainer's absolute path.
 3. Run the native TinyKG release tests in its own repository. Execute version and

@@ -25,6 +25,8 @@ empty `### Migration`.
 
 - A macOS bundle's `vendor/tinykg/tinykg` and `tinykgd` are single-architecture
   executables instead of universal ones, 14–16 MB smaller in all.
+- An `aarch64-windows` bundle carries native ARM64 `tinykg.exe` and
+  `tinykgd.exe`. Without them `agentcore:runner-runtime` failed for that target.
 
 ### Fixed
 

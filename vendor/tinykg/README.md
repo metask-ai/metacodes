@@ -13,9 +13,10 @@ manifest):
 - `bin/tinykg-macos-aarch64`, `bin/tinykg-macos-x86_64`: macOS arm64, x86_64;
 - `bin/tinykg-linux-x86_64`: static-musl x86_64 Linux;
 - `bin/tinykg-linux-aarch64`: static-musl arm64 Linux;
-- `bin/tinykg-windows-x86_64.exe`: x86_64 Windows.
+- `bin/tinykg-windows-x86_64.exe`, `bin/tinykg-windows-aarch64.exe`: x86_64, arm64 Windows.
 - `bin/tinykgd-macos-aarch64`, `bin/tinykgd-macos-x86_64`, `bin/tinykgd-linux-x86_64`,
-  `bin/tinykgd-linux-aarch64`, and `bin/tinykgd-windows-x86_64.exe`: matching
+  `bin/tinykgd-linux-aarch64`, `bin/tinykgd-windows-x86_64.exe` and
+  `bin/tinykgd-windows-aarch64.exe`: matching
   `tinykgd` daemon assets.
 
 The default build selects exactly one target-compatible asset, verifies the

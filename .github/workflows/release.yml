@@ -614,8 +614,8 @@ jobs:
           version: 0.16.0
           use-cache: false
       # Compile and link consumers; never try to execute ARM64 code on X64.
-      # This is SDK coverage, not an ARM64 CLI release unit: TinyKG does not
-      # have an ARM64 Windows bundle. No unsupported unit is published.
+      # This is SDK coverage, not an ARM64 CLI release unit. No unsupported
+      # unit is published.
       - name: Windows ARM64 SDK compiles and links
         shell: cmd
         run: zig build agentcore:sdk-check -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe

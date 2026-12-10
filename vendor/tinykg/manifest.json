@@ -129,6 +129,32 @@
       "targets": [
         "x86_64-windows"
       ]
+    },
+    {
+      "architectures": [
+        "aarch64"
+      ],
+      "format": "pe",
+      "key": "windows-aarch64",
+      "path": "bin/tinykg-windows-aarch64.exe",
+      "role": "cli",
+      "sha256": "f5b5658f54a1d410a38054fb31c8aa516e5f97b6d9899ff9f7891fd3c8464fa6",
+      "targets": [
+        "aarch64-windows"
+      ]
+    },
+    {
+      "architectures": [
+        "aarch64"
+      ],
+      "format": "pe",
+      "key": "windows-aarch64-daemon",
+      "path": "bin/tinykgd-windows-aarch64.exe",
+      "role": "daemon",
+      "sha256": "5f7107d2de8993e077d7c77cc62c2ec488bcb7c44cea38266790fd810f39c994",
+      "targets": [
+        "aarch64-windows"
+      ]
     }
   ],
   "build": {

@@ -36,12 +36,14 @@ COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 ARTIFACT_FORMATS = {"elf-static", "mach-o", "pe"}
 ARCHITECTURES = {"aarch64", "x86_64"}
 MACH_O_CPU_TYPES = {0x01000007: "x86_64", 0x0100000C: "aarch64"}
+PE_MACHINES = {0x8664: "x86_64", 0xAA64: "aarch64"}
 TARGET_CONTRACTS = {
     "aarch64-linux": ("elf-static", "aarch64"),
     "x86_64-linux": ("elf-static", "x86_64"),
     "aarch64-macos": ("mach-o", "aarch64"),
     "x86_64-macos": ("mach-o", "x86_64"),
     "x86_64-windows": ("pe", "x86_64"),
+    "aarch64-windows": ("pe", "aarch64"),
 }
 
 
@@ -381,13 +383,13 @@ def _validate_mach_o(data: bytes, architectures: tuple[str, ...]) -> None:
 
 
 def _validate_pe(data: bytes, architectures: tuple[str, ...]) -> None:
-    if len(data) < 256 or data[:2] != b"MZ" or architectures != ("x86_64",):
-        raise StageError("TinyKG bundle expected an x86_64 Windows PE binary")
+    if len(data) < 256 or data[:2] != b"MZ" or len(architectures) != 1:
+        raise StageError("TinyKG bundle expected a Windows PE binary")
     pe_offset = struct.unpack("<I", data[0x3C:0x40])[0]
     if pe_offset + 26 > len(data) or data[pe_offset : pe_offset + 4] != b"PE\0\0":
         raise StageError("TinyKG Windows PE signature is invalid")
-    if struct.unpack("<H", data[pe_offset + 4 : pe_offset + 6])[0] != 0x8664:
-        raise StageError("TinyKG Windows PE architecture is not x86_64")
+    if PE_MACHINES.get(struct.unpack("<H", data[pe_offset + 4 : pe_offset + 6])[0]) != architectures[0]:
+        raise StageError("TinyKG Windows PE architecture does not match its manifest")
     section_count = struct.unpack("<H", data[pe_offset + 6 : pe_offset + 8])[0]
     optional_size = struct.unpack("<H", data[pe_offset + 20 : pe_offset + 22])[0]
     characteristics = struct.unpack("<H", data[pe_offset + 22 : pe_offset + 24])[0]
