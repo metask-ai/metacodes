@@ -454,8 +454,6 @@ class CheckedInTinyKgBundleTest(unittest.TestCase):
                 "macos-aarch64-daemon",
                 "macos-x86_64",
                 "macos-x86_64-daemon",
-                "windows-aarch64",
-                "windows-aarch64-daemon",
                 "windows-x86_64",
                 "windows-x86_64-daemon",
             },

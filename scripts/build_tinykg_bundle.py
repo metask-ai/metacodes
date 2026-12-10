@@ -34,7 +34,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 TARGETS = (
     "aarch64-macos", "x86_64-macos", "x86_64-linux-musl",
-    "aarch64-linux-musl", "x86_64-windows-gnu", "aarch64-windows-gnu",
+    "aarch64-linux-musl", "x86_64-windows-gnu",
 )
 FAMILIES = (
     ("macos-aarch64", "mach-o", ("aarch64",), ("aarch64-macos",)),
@@ -42,7 +42,6 @@ FAMILIES = (
     ("linux-x86_64", "elf-static", ("x86_64",), ("x86_64-linux",)),
     ("linux-aarch64", "elf-static", ("aarch64",), ("aarch64-linux",)),
     ("windows-x86_64", "pe", ("x86_64",), ("x86_64-windows",)),
-    ("windows-aarch64", "pe", ("aarch64",), ("aarch64-windows",)),
 )
 ROLES = (("cli", "tinykg"), ("daemon", "tinykgd"))
 BUILD_TABLE_BEGIN = "// tinykg-bundle-table:begin"
@@ -214,7 +213,7 @@ def build(args: argparse.Namespace) -> int:
         print("$ " + command((str(native_daemon), "--version")))
         print("# fresh temporary store: tinykg init <temp>/probe.kg; tinykg store-info <temp>/probe.kg")
         print("# require storage/schema " + contract.storage_format_version + "/" + contract.store_schema_version)
-        print("# validate all twelve formats/digests; write deterministic v2 manifest and version contract")
+        print("# validate all ten formats/digests; write deterministic v2 manifest and version contract")
         print("# publish validated artifacts to vendor/tinykg/bin; attest native CLI and daemon")
         print("# regenerate the build.zig tinykg-bundle-table digests")
         return 0

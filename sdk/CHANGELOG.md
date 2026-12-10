@@ -73,8 +73,6 @@ empty `### Migration`.
 
 - A macOS bundle's `vendor/tinykg/tinykg` and `tinykgd` are single-architecture
   executables instead of universal ones, 14–16 MB smaller in all.
-- An `aarch64-windows` bundle carries native ARM64 `tinykg.exe` and
-  `tinykgd.exe`. Without them `agentcore:runner-runtime` failed for that target.
 - The bundle's `bin/rg[.exe]` is ripgrep 16.0.0 (was 15.2.0), and
   `runtime_assets` names version `16.0.0`, revision `669cb4c755`. An
   `aarch64-windows` bundle gets ripgrep's native ARM64 `rg.exe`, which links
