@@ -1369,19 +1369,43 @@ impl RealKernel {
         &mut self,
         fresh: *mut raw::metask_agentcore_session,
     ) -> Result<(), KernelError> {
-        let previous = self.session;
         match self.destroy_session() {
             Ok(()) => {
                 self.session = fresh;
                 Ok(())
             }
             Err(err) => {
-                self.session = fresh;
-                let _ = self.destroy_session();
-                self.session = previous;
+                self.discard_session(fresh);
                 Err(err)
             }
         }
+    }
+
+    fn discard_session(&mut self, unused: *mut raw::metask_agentcore_session) {
+        let current = std::mem::replace(&mut self.session, unused);
+        let _ = self.destroy_session();
+        self.session = current;
+    }
+
+    fn replace_with_prepared(
+        &mut self,
+        fresh: *mut raw::metask_agentcore_session,
+    ) -> Result<(), KernelError> {
+        let hooks = self.hooks.clone();
+        let previous = std::mem::replace(&mut self.session, fresh);
+        let prepared = self.prepare_session();
+        self.session = previous;
+        let replaced = match prepared {
+            Ok(()) => self.replace_session(fresh),
+            Err(err) => {
+                self.discard_session(fresh);
+                Err(err)
+            }
+        };
+        if replaced.is_err() {
+            self.hooks = hooks;
+        }
+        replaced
     }
 
     fn forget_preset(&mut self) {
@@ -2687,10 +2711,9 @@ impl RealKernel {
                 }
                 self.join_interview();
                 let (fresh, journal) = self.create_session(Some(id), None)?;
-                self.replace_session(fresh)?;
+                self.replace_with_prepared(fresh)?;
                 self.journal = journal;
                 self.reopen = Reopen::for_journal(journal);
-                self.prepare_session()?;
                 self.note_abandoned();
                 self.persisted = true;
                 self.config.resume_session_id = Some(id.clone());
