@@ -19,6 +19,7 @@ pub const Error = error{
     VerbatimKgServiceExecutable,
     InvalidLogModules,
     InvalidModelPrice,
+    InvalidWriterProduct,
     LogFileUnavailable,
     StateRootAlreadyResolved,
     SignalPolicyTooLate,
@@ -35,6 +36,7 @@ pub fn message(err: Error) []const u8 {
         error.VerbatimKgServiceExecutable => host_path.refusal("RuntimeSettingsV1.kg_service_executable"),
         error.InvalidLogModules => "RuntimeSettingsV1.log_modules must be comma-separated module:level entries (debug, info, warn, error) and needs a log_level_code",
         error.InvalidModelPrice => "invalid ModelPriceV1: model must be non-empty UTF-8 within the limit and prices finite and non-negative",
+        error.InvalidWriterProduct => "RuntimeSettingsV1.writer_product must be valid UTF-8 within the limit and contain no control characters",
         error.LogFileUnavailable => "RuntimeSettingsV1.log_file cannot be opened for appending",
         error.StateRootAlreadyResolved => "RuntimeSettingsV1.state_dir differs from the state root this process already resolved",
         error.SignalPolicyTooLate => "RuntimeSettingsV1.signal_policy_code SIGPIPE_IGNORED must reach the library before it creates any I/O; pass it on the first runtime->create",
@@ -50,6 +52,7 @@ const Settings = struct {
     log_file: []const u8,
     state_dir: []const u8,
     kg_service_executable: []const u8,
+    writer_product: []const u8,
     prices: []const pricing.ModelPrice,
     stderr_enabled: bool,
     layout: toolchain.Layout,
@@ -60,7 +63,8 @@ const Settings = struct {
         if (a.level != b.level or a.stderr_enabled != b.stderr_enabled or a.layout != b.layout or
             a.sigpipe_ignored != b.sigpipe_ignored or a.telemetry != b.telemetry) return false;
         if (!std.mem.eql(u8, a.log_file, b.log_file) or !std.mem.eql(u8, a.state_dir, b.state_dir) or
-            !std.mem.eql(u8, a.kg_service_executable, b.kg_service_executable)) return false;
+            !std.mem.eql(u8, a.kg_service_executable, b.kg_service_executable) or
+            !std.mem.eql(u8, a.writer_product, b.writer_product)) return false;
         if (a.modules.len != b.modules.len or a.prices.len != b.prices.len) return false;
         for (a.modules, b.modules) |x, y| {
             if (x.level != y.level or !std.mem.eql(u8, x.name, y.name)) return false;
@@ -122,11 +126,20 @@ pub fn kgServiceExecutable() []const u8 {
     return applied.kg_service_executable;
 }
 
+pub const DEFAULT_WRITER_PRODUCT = "metacodes-agentcore";
+
 pub fn stateDirectoryOverride() []const u8 {
     _ = g_mutex.lock();
     defer _ = g_mutex.unlock();
     const applied = g_applied orelse return "";
     return applied.state_dir;
+}
+
+pub fn writerProduct() []const u8 {
+    _ = g_mutex.lock();
+    defer _ = g_mutex.unlock();
+    const applied = g_applied orelse return DEFAULT_WRITER_PRODUCT;
+    return if (applied.writer_product.len > 0) applied.writer_product else DEFAULT_WRITER_PRODUCT;
 }
 
 pub fn resetForTest() void {
@@ -147,7 +160,6 @@ fn openLogFile(path: []const u8) Error!pfs.Fd {
 
 fn decode(arena: std.mem.Allocator, raw: *const wire.RuntimeSettingsV1) Error!Settings {
     if (raw.struct_size != @sizeOf(wire.RuntimeSettingsV1)) return error.InvalidSettings;
-    for (raw.reserved) |word| if (word != 0) return error.InvalidSettings;
     const level: ?log.Level = switch (raw.log_level_code) {
         wire.LOG_LEVEL_FROM_ENVIRONMENT => null,
         wire.LOG_LEVEL_DEBUG => .debug,
@@ -166,6 +178,7 @@ fn decode(arena: std.mem.Allocator, raw: *const wire.RuntimeSettingsV1) Error!Se
     const log_file = try absolutePath(arena, raw.log_file, error.VerbatimLogFile);
     const state_dir = try absolutePath(arena, raw.state_dir, error.VerbatimStateDir);
     const kg_service_executable = try absolutePath(arena, raw.kg_service_executable, error.VerbatimKgServiceExecutable);
+    const writer_product = try decodeWriterProduct(raw.writer_product);
     const stderr_enabled = switch (raw.log_stderr_code) {
         wire.LOG_STDERR_ALLOWED => true,
         wire.LOG_STDERR_SUPPRESSED => false,
@@ -192,6 +205,7 @@ fn decode(arena: std.mem.Allocator, raw: *const wire.RuntimeSettingsV1) Error!Se
         .log_file = log_file,
         .state_dir = state_dir,
         .kg_service_executable = kg_service_executable,
+        .writer_product = writer_product,
         .prices = try decodePrices(arena, raw),
         .stderr_enabled = stderr_enabled,
         .layout = layout,
@@ -237,7 +251,19 @@ fn persist(gpa: std.mem.Allocator, settings: Settings) Error!Settings {
     copy.log_file = try gpa.dupe(u8, settings.log_file);
     copy.state_dir = try gpa.dupe(u8, settings.state_dir);
     copy.kg_service_executable = try gpa.dupe(u8, settings.kg_service_executable);
+    copy.writer_product = try gpa.dupe(u8, settings.writer_product);
     return copy;
+}
+
+fn decodeWriterProduct(v: wire.BytesViewV1) Error![]const u8 {
+    const raw = try bytes(v);
+    if (raw.len == 0) return "";
+    if (raw.len > wire.MAX_WRITER_PRODUCT_BYTES_V1 or !std.unicode.utf8ValidateSlice(raw))
+        return error.InvalidWriterProduct;
+    for (raw) |b| {
+        if (b < 0x20 or b == 0x7f) return error.InvalidWriterProduct;
+    }
+    return raw;
 }
 
 fn bytes(v: wire.BytesViewV1) Error![]const u8 {

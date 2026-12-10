@@ -74,15 +74,24 @@ pub const CollectError = error{ LockBusy, ReadFailed, FileTooLarge, OutOfMemory 
 const RawFiles = [session_files.len]?[]u8;
 
 fn readSessionFiles(gpa: std.mem.Allocator, session_dir: []const u8, raw: *RawFiles) CollectError!void {
-    var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const lock_path = std.fmt.bufPrint(&lock_buf, "{s}/{s}", .{ session_dir, transcript_name }) catch return error.ReadFailed;
-    var lock: ?file_lock.Lock = file_lock.acquire(lock_path, .{}) catch |err| switch (err) {
-        error.NoParentDir => return,
-        error.AccessDenied, error.NoSpace => null,
-        error.LockBusy => return error.LockBusy,
-        error.PathTooLong => return error.ReadFailed,
+    const format_info = transcript.readFormatInfo(session_dir, gpa) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => transcript.FormatInfo{},
     };
+    defer format_info.deinit(gpa);
+
+    var lock: ?file_lock.Lock = null;
     defer if (lock) |*held| held.release();
+    if (!format_info.isFutureFormat()) {
+        var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const lock_path = std.fmt.bufPrint(&lock_buf, "{s}/{s}", .{ session_dir, transcript_name }) catch return error.ReadFailed;
+        lock = file_lock.acquire(lock_path, .{}) catch |err| switch (err) {
+            error.NoParentDir => return,
+            error.AccessDenied, error.NoSpace => null,
+            error.LockBusy => return error.LockBusy,
+            error.PathTooLong => return error.ReadFailed,
+        };
+    }
     for (session_files, raw) |name, *slot| slot.* = try readPresent(gpa, session_dir, name, max_file_bytes);
 }
 
@@ -161,20 +170,65 @@ pub fn isReportId(text: []const u8) bool {
 }
 
 pub fn restoredMeta(arena: std.mem.Allocator, meta: ?[]const u8, report_id: ?[]const u8, message_count: usize) error{OutOfMemory}![]u8 {
+    return restoredMetaWithProduct(arena, meta, report_id, message_count, transcript.DEFAULT_WRITER_PRODUCT);
+}
+
+pub fn restoredMetaWithProduct(
+    arena: std.mem.Allocator,
+    meta: ?[]const u8,
+    report_id: ?[]const u8,
+    message_count: usize,
+    writer_product: []const u8,
+) error{OutOfMemory}![]u8 {
     var object: std.json.ObjectMap = .empty;
     if (meta) |bytes| {
         if (std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch null) |value| {
             if (value == .object) object = value.object;
         }
     }
-    if (report_id) |id| {
-        const title = if (object.get("title_guess")) |value| if (value == .string) value.string else "" else "";
-        try object.put(arena, "title_guess", .{ .string = try std.fmt.allocPrint(arena, "[{s}] {s}", .{ id, title }) });
+    const effective_product = if (writer_product.len > 0) writer_product else transcript.DEFAULT_WRITER_PRODUCT;
+    const model_str = if (object.get("model")) |v| if (v == .string) v.string else "" else "";
+    const existing_title = if (object.get("title_guess")) |v| if (v == .string) v.string else "" else "";
+    const title_str = if (report_id) |id|
+        try std.fmt.allocPrint(arena, "[{s}] {s}", .{ id, existing_title })
+    else
+        existing_title;
+    const compact_boundary: ?i64 = if (object.get("compact_boundary")) |v| if (v == .integer) v.integer else null else null;
+    const compact_summary: ?[]const u8 = if (object.get("compact_summary")) |v| if (v == .string) v.string else null else null;
+
+    var buf = std.ArrayList(u8).empty;
+    var w: std.Io.Writer.Allocating = .fromArrayList(arena, &buf);
+    defer buf = w.toArrayList();
+    w.writer.print(
+        "{{\"format_version\":{d},\"writer_product\":{f},\"kernel_version\":{f},\"model\":{f},\"last_modified_ns\":{d},\"message_count\":{d}",
+        .{
+            transcript.FORMAT_VERSION,
+            std.json.fmt(effective_product, .{}),
+            std.json.fmt(transcript.KERNEL_VERSION, .{}),
+            std.json.fmt(model_str, .{}),
+            util_time.nowWallNs(),
+            message_count,
+        },
+    ) catch return error.OutOfMemory;
+    if (report_id != null or object.get("title_guess") != null) {
+        w.writer.print(",\"title_guess\":{f}", .{std.json.fmt(title_str, .{})}) catch return error.OutOfMemory;
     }
-    try object.put(arena, "last_modified_ns", .{ .integer = @intCast(util_time.nowWallNs()) });
-    if (object.get("model") == null) try object.put(arena, "model", .{ .string = "" });
-    try object.put(arena, "message_count", .{ .integer = @intCast(message_count) });
-    return std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = object }, .{});
+    if (compact_boundary) |cb| {
+        w.writer.print(",\"compact_boundary\":{d}", .{cb}) catch return error.OutOfMemory;
+    }
+    if (compact_summary) |cs| {
+        w.writer.print(",\"compact_summary\":{f}", .{std.json.fmt(cs, .{})}) catch return error.OutOfMemory;
+    }
+    if (meta) |bytes| {
+        if (transcript.extractMetaExtrasJson(bytes, arena) catch null) |extras| {
+            if (extras.len > 0) {
+                w.writer.writeByte(',') catch return error.OutOfMemory;
+                w.writer.writeAll(extras) catch return error.OutOfMemory;
+            }
+        }
+    }
+    w.writer.writeByte('}') catch return error.OutOfMemory;
+    return w.toOwnedSlice();
 }
 
 pub const RestoreError = error{
@@ -184,6 +238,7 @@ pub const RestoreError = error{
     InvalidSession,
     EmptySession,
     SessionTooLarge,
+    UnsupportedTranscriptFormat,
     WriteFailed,
     OutOfMemory,
 };
@@ -204,6 +259,17 @@ pub fn restore(
     transcript_path: []const u8,
     report_id: ?[]const u8,
 ) RestoreError!session_import.Imported {
+    return restoreWithProduct(gpa, state_root, cwd, transcript_path, report_id, transcript.DEFAULT_WRITER_PRODUCT);
+}
+
+pub fn restoreWithProduct(
+    gpa: std.mem.Allocator,
+    state_root: transcript.StateRoot,
+    cwd: []const u8,
+    transcript_path: []const u8,
+    report_id: ?[]const u8,
+    writer_product: []const u8,
+) RestoreError!session_import.Imported {
     if (report_id) |id| if (!isReportId(id)) return error.InvalidReportId;
     const bytes = try session_import.readSessionFile(gpa, transcript_path);
     defer gpa.free(bytes);
@@ -214,6 +280,7 @@ pub fn restore(
         error.FileTooLarge => error.InvalidSession,
     };
     defer if (meta) |owned| gpa.free(owned);
+    if (meta) |meta_bytes| try transcript.checkWritableMetaBytes(meta_bytes, gpa);
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
@@ -226,19 +293,20 @@ pub fn restore(
     errdefer transcript.deleteSession(gpa, state_root, cwd, sid) catch {};
     defer held.release();
     try writeSessionFile(gpa, dir, transcript_name, bytes);
-    try writeSessionFile(gpa, dir, meta_name, try restoredMeta(arena, meta, report_id, 0));
+    try writeSessionFile(gpa, dir, meta_name, try restoredMetaWithProduct(arena, meta, report_id, 0, writer_product));
 
     var conversation = Conversation.init(gpa);
     defer conversation.deinit();
     transcript.loadTranscriptForResume(&conversation, dir, gpa, &held) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
+        error.UnsupportedTranscriptFormat => error.UnsupportedTranscriptFormat,
         error.TranscriptTooLarge, error.TranscriptLineTooLarge => error.SessionTooLarge,
         error.OpenFailed, error.ReadFailed, error.LockBusy, error.AccessDenied, error.NoSpace => error.WriteFailed,
         else => error.InvalidSession,
     };
     const message_count = conversation.messages.items.len;
     if (message_count == 0) return error.EmptySession;
-    try writeSessionFile(gpa, dir, meta_name, try restoredMeta(arena, meta, report_id, message_count));
+    try writeSessionFile(gpa, dir, meta_name, try restoredMetaWithProduct(arena, meta, report_id, message_count, writer_product));
     return .{ .id = sid, .message_count = message_count };
 }
 

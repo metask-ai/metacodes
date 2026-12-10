@@ -5,11 +5,11 @@
 /// semantics may change incompatibly between commits. Pin an exact bundle.
 pub const ABI_VERSION_V1: u32 = 1;
 pub const ABI_V1_EXTENSIONS: u32 = 0x00010001;
-pub const ABI_REVISION: u32 = 31;
+pub const ABI_REVISION: u32 = 32;
 
 comptime {
     if (@sizeOf(usize) != 8)
-        @compileError("AgentCore ABI v1 revision 31 requires a 64-bit pointer ABI");
+        @compileError("AgentCore ABI v1 revision 32 requires a 64-bit pointer ABI");
 }
 
 pub const Status = enum(u32) {
@@ -65,6 +65,7 @@ pub const Status = enum(u32) {
     /// Revision 30: `config.json` moved past the request's
     /// `expected_revision`. Nothing was written.
     config_conflict = 34,
+    transcript_format_unsupported = 35,
 
     pub fn fromCode(code: u32) error{UnknownStatus}!Status {
         return switch (code) {
@@ -102,6 +103,7 @@ pub const Status = enum(u32) {
             @intFromEnum(Status.not_user_message) => .not_user_message,
             @intFromEnum(Status.message_position_compacted) => .message_position_compacted,
             @intFromEnum(Status.config_conflict) => .config_conflict,
+            @intFromEnum(Status.transcript_format_unsupported) => .transcript_format_unsupported,
             else => error.UnknownStatus,
         };
     }
@@ -141,6 +143,7 @@ pub const STATUS_MESSAGE_POSITION_OUT_OF_RANGE: u32 = @intFromEnum(Status.messag
 pub const STATUS_NOT_USER_MESSAGE: u32 = @intFromEnum(Status.not_user_message);
 pub const STATUS_MESSAGE_POSITION_COMPACTED: u32 = @intFromEnum(Status.message_position_compacted);
 pub const STATUS_CONFIG_CONFLICT: u32 = @intFromEnum(Status.config_conflict);
+pub const STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED: u32 = @intFromEnum(Status.transcript_format_unsupported);
 
 pub const ProviderKind = enum(u32) {
     anthropic = 1,
@@ -340,6 +343,7 @@ pub const MAX_MODEL_CAPABILITY_MODEL_BYTES_V1: u64 = 256;
 pub const MAX_MODEL_PRICES_V1: u64 = 256;
 pub const MAX_MODEL_PRICE_MODEL_BYTES_V1: u64 = 256;
 pub const MAX_LOG_MODULES_BYTES_V1: u64 = 4096;
+pub const MAX_WRITER_PRODUCT_BYTES_V1: u64 = 128;
 pub const MAX_SKILL_CATALOG_SKILLS_V1: u64 = 1024;
 pub const MAX_SKILL_CATALOG_DESCRIPTOR_BYTES_V1: u64 = 4 * 1024 * 1024;
 pub const MAX_SKILL_FILE_CONTENT_BYTES_V1: u64 = 16 * 1024 * 1024;
@@ -476,6 +480,7 @@ pub const TRANSCRIPT_ERROR_PATH_TOO_LONG: u32 = 4;
 pub const TRANSCRIPT_ERROR_LOCK_BUSY: u32 = 5;
 pub const TRANSCRIPT_ERROR_OUT_OF_MEMORY: u32 = 6;
 pub const TRANSCRIPT_ERROR_IO: u32 = 7;
+pub const TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT: u32 = 8;
 
 pub const MCP_TRANSPORT_STDIO: u32 = 1;
 pub const MCP_TRANSPORT_STREAMABLE_HTTP: u32 = 2;
@@ -853,7 +858,7 @@ pub const RuntimeSettingsV1 = extern struct {
     signal_policy_code: u32,
     telemetry_code: u32,
     kg_service_executable: BytesViewV1,
-    reserved: [2]u64,
+    writer_product: BytesViewV1,
 };
 
 /// Explicit executable authority supplied by the embedding Host. `root` is an
@@ -2077,7 +2082,7 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 80), @offsetOf(RuntimeSettingsV1, "signal_policy_code"));
     try std.testing.expectEqual(@as(usize, 84), @offsetOf(RuntimeSettingsV1, "telemetry_code"));
     try std.testing.expectEqual(@as(usize, 88), @offsetOf(RuntimeSettingsV1, "kg_service_executable"));
-    try std.testing.expectEqual(@as(usize, 104), @offsetOf(RuntimeSettingsV1, "reserved"));
+    try std.testing.expectEqual(@as(usize, 104), @offsetOf(RuntimeSettingsV1, "writer_product"));
     try std.testing.expectEqual(@as(usize, 72), @sizeOf(ModelPriceV1));
     try std.testing.expectEqual(@as(usize, 8), @offsetOf(ModelPriceV1, "model"));
     try std.testing.expectEqual(@as(usize, 24), @offsetOf(ModelPriceV1, "input_per_mtok"));
@@ -2207,7 +2212,8 @@ test "typed status and stop reason validate every public code" {
     try std.testing.expectEqual(Status.not_user_message, try Status.fromCode(32));
     try std.testing.expectEqual(Status.message_position_compacted, try Status.fromCode(33));
     try std.testing.expectEqual(Status.config_conflict, try Status.fromCode(34));
-    try std.testing.expectError(error.UnknownStatus, Status.fromCode(35));
+    try std.testing.expectEqual(Status.transcript_format_unsupported, try Status.fromCode(35));
+    try std.testing.expectError(error.UnknownStatus, Status.fromCode(36));
     try std.testing.expectError(error.UnknownStatus, Status.fromCode(std.math.maxInt(u32)));
     try std.testing.expectError(error.UnknownStopReason, StopReason.fromCode(0));
     try std.testing.expectEqual(StopReason.checkpoint_resource_limit, try StopReason.fromCode(8));
@@ -2244,9 +2250,9 @@ test "permission mode names parse to their codes" {
     try std.testing.expect(PermissionMode.fromCode(0) == null);
 }
 
-test "Revision 31 keeps MCP wire codes stable" {
+test "Revision 32 keeps MCP wire codes stable" {
     const std = @import("std");
-    try std.testing.expectEqual(@as(u32, 31), ABI_REVISION);
+    try std.testing.expectEqual(@as(u32, 32), ABI_REVISION);
     try std.testing.expectEqual(@as(u32, 1), MCP_NEGOTIATION_AUTO);
     try std.testing.expectEqual(@as(u32, 2), MCP_NEGOTIATION_MODERN_ONLY);
     try std.testing.expectEqual(@as(u32, 3), MCP_NEGOTIATION_LEGACY_ONLY);

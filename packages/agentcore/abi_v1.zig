@@ -5722,6 +5722,7 @@ fn statusText(status: u32) []const u8 {
         wire.STATUS_NOT_USER_MESSAGE => "not a user message",
         wire.STATUS_MESSAGE_POSITION_COMPACTED => "message position compacted",
         wire.STATUS_CONFIG_CONFLICT => "config conflict",
+        wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED => "unsupported transcript format",
         wire.STATUS_OUT_OF_MEMORY => "out of memory",
         wire.STATUS_BUSY => "busy",
         wire.STATUS_STALE_RUN => "stale run",
@@ -5928,6 +5929,7 @@ fn sessionCreateErrorStatus(err: anyerror) u32 {
     return switch (err) {
         error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
         error.TranscriptNotFound, error.TranscriptExists => wire.STATUS_INVALID_ARGUMENT,
+        error.UnsupportedTranscriptFormat => wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED,
         error.SessionAlreadyOpen => wire.STATUS_LOGICAL_SESSION_CONFLICT,
         error.NotRefreshed => wire.STATUS_MCP_NOT_REFRESHED,
         error.InvalidMcpBinding, error.InvalidSelection => wire.STATUS_INVALID_MCP_SELECTION,
@@ -7370,6 +7372,7 @@ const SavedTranscriptRead = struct {
         var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{self.dir}) catch return error.TranscriptNotFound;
         if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
+        try core.transcript.checkWritableFormat(self.dir, allocator);
         self.session_lock = try core.session_lock.SessionLock.acquireWithHolder(self.dir, self.lock_holder_out);
         try core.transcript.loadTranscriptForResume(conversation, self.dir, allocator, &self.session_lock.?);
     }
@@ -7834,6 +7837,7 @@ fn buildAbiSession(
             saved_dir = null;
             break :blk writer;
         } else if (new_dir) |dir| blk: {
+            try core.transcript.checkWritableFormat(dir, allocator);
             try core.util_fs.mkdirParents(dir);
             var held_lock = try core.session_lock.SessionLock.acquireWithHolder(dir, config.lock_holder_out);
             errdefer held_lock.release();
@@ -7845,9 +7849,11 @@ fn buildAbiSession(
         } else core.transcript.Writer.initWithHolder(allocator, config.workspace.root, persistence.state_root, self.transcript_model, self.core_session.session_id, config.lock_holder_out) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (err == error.SessionAlreadyOpen) return error.SessionAlreadyOpen;
+            if (err == error.UnsupportedTranscriptFormat) return error.UnsupportedTranscriptFormat;
             if (config.restored != null) return error.TranscriptBindingFailed;
             return err;
         };
+        if (self.transcript_writer) |*writer| writer.setWriterProduct(runtime_settings.writerProduct());
         if (config.restored != null) self.transcript_writer.?.rewriteOnNextFlush();
     }
     self.core_session.recordSpansIn(if (self.transcript_writer) |*writer| writer.dir else null);
@@ -8673,6 +8679,17 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
             var msg_buf: [256]u8 = undefined;
             return fail(wire.STATUS_LOGICAL_SESSION_CONFLICT, core.session_lock.describeConflict(&msg_buf, lock_holder), out_error);
         }
+        if (err == error.UnsupportedTranscriptFormat) {
+            var diag_arena = std.heap.ArenaAllocator.init(allocator);
+            defer diag_arena.deinit();
+            const info: core.transcript.FormatInfo = if (transcript_persistence) |p| blk: {
+                const sid = p.saved_id orelse new_session_id orelse break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+                const dir = core.transcript.sessionDir(diag_arena.allocator(), p.state_root, workspace.root, sid) catch break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+                break :blk core.transcript.readFormatInfo(dir, diag_arena.allocator()) catch .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+            } else .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+            const msg = core.transcript.formatUnsupportedDiagnostic(diag_arena.allocator(), info) catch "saved session uses a newer format version than this build supports; upgrade before continuing";
+            return fail(wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED, msg, out_error);
+        }
         return failError(
             if (err == error.OutOfMemory)
                 wire.STATUS_OUT_OF_MEMORY
@@ -8887,6 +8904,17 @@ fn sessionRestoreWithState(
         if (err == error.SessionAlreadyOpen and lock_holder != .none) {
             var msg_buf: [256]u8 = undefined;
             return fail(wire.STATUS_LOGICAL_SESSION_CONFLICT, core.session_lock.describeConflict(&msg_buf, lock_holder), out_error);
+        }
+        if (err == error.UnsupportedTranscriptFormat) {
+            var diag_arena = std.heap.ArenaAllocator.init(allocator);
+            defer diag_arena.deinit();
+            const info: core.transcript.FormatInfo = if (transcript) |p| blk: {
+                const sid = p.saved_id orelse break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+                const dir = core.transcript.sessionDir(diag_arena.allocator(), p.state_root, workspace.root, sid) catch break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+                break :blk core.transcript.readFormatInfo(dir, diag_arena.allocator()) catch .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+            } else .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+            const msg = core.transcript.formatUnsupportedDiagnostic(diag_arena.allocator(), info) catch "saved session uses a newer format version than this build supports; upgrade before continuing";
+            return fail(wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED, msg, out_error);
         }
         return failError(switch (err) {
             error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
@@ -9854,6 +9882,7 @@ fn transcriptErrorCode(outcome: session_authority.TranscriptPersistOutcome) u32 
             .lock_busy => wire.TRANSCRIPT_ERROR_LOCK_BUSY,
             .out_of_memory => wire.TRANSCRIPT_ERROR_OUT_OF_MEMORY,
             .io_error => wire.TRANSCRIPT_ERROR_IO,
+            .unsupported_format => wire.TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT,
         },
     };
 }
@@ -11217,7 +11246,7 @@ test "ABI discovery is versioned" {
     try std.testing.expect(metask_agentcore_get_api(0) == null);
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
-    try std.testing.expectEqual(@as(u32, 31), api.abi_revision);
+    try std.testing.expectEqual(@as(u32, 32), api.abi_revision);
     try std.testing.expectEqual(@as(usize, 144), api.struct_size);
     try std.testing.expectEqual(@as(u32, 40), api.teamwork.?.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.team.?.struct_size);

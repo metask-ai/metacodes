@@ -17,6 +17,28 @@ empty `### Migration`.
 
 ### Added
 
+- Saved-session cross-version contract (ABI v1 revision 32; see
+  [doc/SAVED_SESSION_CONTRACT.md](../doc/SAVED_SESSION_CONTRACT.md)):
+  - `RuntimeSettingsV1` replaces its final `reserved[2]` words at offset 104
+    with `writer_product` (`BytesViewV1`, up to
+    `METASK_AGENTCORE_MAX_WRITER_PRODUCT_BYTES_V1` = 128 bytes of UTF-8 without
+    control characters; defaults to `"metacodes-agentcore"` when empty),
+    recorded in `meta.json` alongside `format_version` (`1`) and
+    `kernel_version`.
+  - `transcript->list_sessions` and `transcript->resolve_session_id` now return
+    `format_version`, `writer_product`, and `kernel_version` on each session
+    entry.
+  - Added `METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED` (`35`),
+    `METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT` (`8`), and
+    `transcript->import_session` error kind `"unsupported_transcript_format"`
+    when attempting to open for writing or import a saved session whose
+    `format_version` exceeds the kernel's supported maximum (`1`), leaving the
+    session directory untouched on disk while listing, read-only message reads,
+    and export remain allowed.
+  - Unknown `meta.json` fields, unknown message/block fields, unknown `origin`
+    values, and unknown block types (`Block.unknown`, checkpoint block tag `8`)
+    are preserved verbatim across append, compaction, and
+    `rewind_to_user_message` rewrites while filtered out of provider requests.
 - The negotiated Session Control table exposes `export_increment`. Hosts can
   reuse the previously committed message bytes across saves and stream the
   resulting full session into the existing restore API.
@@ -55,6 +77,14 @@ empty `### Migration`.
 
 ### Migration
 
+- **ABI v1 revision 32:** Rebuild against the updated header and SDK bindings
+  (`METASK_AGENTCORE_ABI_REVISION == 32`). `RuntimeSettingsV1` stays 120 bytes
+  and replaces `reserved[2]` at offset 104 with `writer_product` (a zero-filled
+  `BytesViewV1` selects the default `"metacodes-agentcore"`). Handle the new
+  status `METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED` (`35`) and
+  transcript error `METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT` (`8`)
+  with an upgrade prompt when opening or importing a session written by a newer
+  `format_version`.
 - A connector that answers `MCP_EXCHANGE_AUTH_ERROR`, `MCP_EXCHANGE_CHILD_EXIT`,
   `MCP_EXCHANGE_INDETERMINATE` or `MCP_EXCHANGE_FATAL` for a condition that
   clears by itself now ends the Run after the third such answer. Answer

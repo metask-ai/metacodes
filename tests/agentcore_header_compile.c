@@ -1,6 +1,6 @@
 #include <metask/agentcore.h>
 
-_Static_assert(METASK_AGENTCORE_ABI_REVISION == 31,
+_Static_assert(METASK_AGENTCORE_ABI_REVISION == 32,
                "AgentCore revision changed");
 _Static_assert(sizeof(metask_agentcore_runtime_config_v1) == 96,
                "RuntimeConfigV1 layout changed");
@@ -31,8 +31,13 @@ _Static_assert(offsetof(metask_agentcore_mcp_api_v1, logout) == 96 &&
                "MCP and Skill management slots moved");
 _Static_assert(METASK_AGENTCORE_MAX_JSON_REQUEST_BYTES_V1 == 65536ULL,
                "provider request byte limit changed");
-_Static_assert(METASK_AGENTCORE_STATUS_CONFIG_CONFLICT == 34u,
-               "config conflict status changed");
+_Static_assert(METASK_AGENTCORE_STATUS_CONFIG_CONFLICT == 34u &&
+                   METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED == 35u,
+               "config conflict or transcript format status changed");
+_Static_assert(METASK_AGENTCORE_MAX_WRITER_PRODUCT_BYTES_V1 == 128ULL &&
+                   METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT == 8u &&
+                   offsetof(metask_agentcore_runtime_settings_v1, writer_product) == 104,
+               "RuntimeSettingsV1 writer_product or transcript error code changed");
 _Static_assert(offsetof(metask_agentcore_api_v1, auth) == 80,
                "AgentCore root auth table moved");
 _Static_assert(sizeof(metask_agentcore_auth_api_v1) == 80,

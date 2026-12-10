@@ -601,6 +601,10 @@ fn measureMessage(item: message.Message, limits: Limits) Error!u64 {
                 size = try addEncodedString(size, reasoning.model, limits);
                 size = try addEncodedString(size, reasoning.json, limits);
             },
+            .unknown => |bytes| {
+                if (!std.unicode.utf8ValidateSlice(bytes)) return error.Corrupt;
+                size = try addEncodedString(size, bytes, limits);
+            },
         }
     }
     return size;
@@ -924,6 +928,10 @@ fn writeMessage(writer: *Writer, item: message.Message) Error!void {
             try writeString(writer, reasoning.model);
             try writeString(writer, reasoning.json);
         },
+        .unknown => |bytes| {
+            try writeInt(writer, u8, 8);
+            try writeString(writer, bytes);
+        },
     };
 }
 
@@ -1016,6 +1024,7 @@ fn readMessage(
                 const payload = try readString(reader, allocator, messages_end, limits);
                 break :reasoning_item .{ .reasoning_item = .{ .model = model, .json = payload } };
             },
+            8 => .{ .unknown = try readString(reader, allocator, messages_end, limits) },
             else => return error.Corrupt,
         };
     }

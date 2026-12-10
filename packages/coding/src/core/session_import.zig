@@ -553,6 +553,17 @@ pub fn importSession(
     source: Source,
     bytes: []const u8,
 ) !Imported {
+    return importSessionWithProduct(gpa, state_root, cwd, source, bytes, transcript.DEFAULT_WRITER_PRODUCT);
+}
+
+pub fn importSessionWithProduct(
+    gpa: std.mem.Allocator,
+    state_root: transcript.StateRoot,
+    cwd: []const u8,
+    source: Source,
+    bytes: []const u8,
+    writer_product: []const u8,
+) !Imported {
     const messages = try parse(gpa, source, bytes);
     defer gpa.free(messages);
     var conversation = Conversation.init(gpa);
@@ -568,6 +579,7 @@ pub fn importSession(
     const sid = session_id.gen();
     var writer = try transcript.Writer.init(gpa, cwd, state_root, label, sid);
     defer writer.deinit();
+    writer.setWriterProduct(writer_product);
     writer.flush(&conversation);
     if (writer.needs_repair) return error.WriteFailed;
     return .{ .id = sid, .message_count = messages.len };
@@ -600,9 +612,20 @@ pub fn importFile(
     source: Source,
     path: []const u8,
 ) !Imported {
+    return importFileWithProduct(gpa, state_root, cwd, source, path, transcript.DEFAULT_WRITER_PRODUCT);
+}
+
+pub fn importFileWithProduct(
+    gpa: std.mem.Allocator,
+    state_root: transcript.StateRoot,
+    cwd: []const u8,
+    source: Source,
+    path: []const u8,
+    writer_product: []const u8,
+) !Imported {
     const bytes = try readSessionFile(gpa, path);
     defer gpa.free(bytes);
-    return importSession(gpa, state_root, cwd, source, bytes);
+    return importSessionWithProduct(gpa, state_root, cwd, source, bytes, writer_product);
 }
 
 const testing = std.testing;

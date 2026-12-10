@@ -3,6 +3,7 @@ const wire = @import("metask_agentcore_types");
 const auth = @import("auth.zig");
 const provider = @import("provider.zig");
 const host_path = @import("host_path.zig");
+const runtime_settings = @import("runtime_settings.zig");
 const pfs = @import("platform").fs;
 const pdir = @import("platform").dir;
 const transcript = @import("metacodes-coding").core.transcript;
@@ -72,10 +73,11 @@ pub fn importSession(request_json: []const u8, failure: *Failure) Error![]u8 {
     if (request.path.len == 0 or !std.fs.path.isAbsolute(request.path))
         return provider.invalid(failure, "invalid_path", &.{.{ .key = "path", .value = request.path }});
     const root = try stateRoot(failure);
+    const writer_product = runtime_settings.writerProduct();
     const imported = (if (foreign) |source|
-        session_import.importFile(allocator, root, cwd, source, request.path)
+        session_import.importFileWithProduct(allocator, root, cwd, source, request.path, writer_product)
     else
-        session_bundle.restore(allocator, root, cwd, request.path, request.report_id)) catch |err| return switch (err) {
+        session_bundle.restoreWithProduct(allocator, root, cwd, request.path, request.report_id, writer_product)) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
         error.InvalidReportId => provider.invalid(failure, "invalid_report_id", &.{.{ .key = "report_id", .value = request.report_id orelse "" }}),
         error.FileNotReadable => importRefused(failure, "the session file cannot be read", "file_not_readable", request),
@@ -83,6 +85,7 @@ pub fn importSession(request_json: []const u8, failure: *Failure) Error![]u8 {
         error.InvalidSession => importRefused(failure, "the file is not a session this source writes", "not_a_session", request),
         error.EmptySession => importRefused(failure, "the session holds no messages", "empty_session", request),
         error.SessionTooLarge => importRefused(failure, "the session is larger than a saved session can be (16 MiB per message, 128 MiB in all)", "session_too_large", request),
+        error.UnsupportedTranscriptFormat => unsupportedImportRefused(arena, failure, request),
         else => provider.reject(failure, wire.STATUS_CORE_ERROR, "the imported session cannot be saved", "transcript_unwritable", &.{.{ .key = "cause", .value = @errorName(err) }}),
     };
     const sessions = transcript.listSessions(cwd, root, arena) catch return unreadable(failure);
@@ -95,6 +98,21 @@ pub fn importSession(request_json: []const u8, failure: *Failure) Error![]u8 {
 
 fn importRefused(failure: *Failure, text: []const u8, kind: []const u8, request: ImportRequest) Error {
     return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, text, kind, &.{ .{ .key = "source", .value = request.source }, .{ .key = "path", .value = request.path } });
+}
+
+fn unsupportedImportRefused(arena: std.mem.Allocator, failure: *Failure, request: ImportRequest) Error {
+    const info: transcript.FormatInfo = if (std.fs.path.dirname(request.path)) |dir|
+        transcript.readFormatInfo(dir, arena) catch .{ .format_version = transcript.FORMAT_VERSION + 1 }
+    else
+        .{ .format_version = transcript.FORMAT_VERSION + 1 };
+    const msg = transcript.formatUnsupportedDiagnostic(arena, info) catch "saved session uses a newer format version than this build supports; upgrade before continuing";
+    return provider.reject(
+        failure,
+        wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED,
+        msg,
+        "unsupported_transcript_format",
+        &.{ .{ .key = "source", .value = request.source }, .{ .key = "path", .value = request.path } },
+    );
 }
 
 pub fn listSessions(request_json: []const u8, failure: *Failure) Error![]u8 {
@@ -324,6 +342,12 @@ fn writeEntry(out: *Writer, entry: transcript.SessionListEntry) !void {
     try out.number(entry.last_modified_ns);
     try out.raw(",\"message_count\":");
     try out.number(entry.message_count);
+    try out.raw(",\"format_version\":");
+    try out.number(entry.format_version);
+    try out.raw(",\"writer_product\":");
+    try out.string(entry.writer_product);
+    try out.raw(",\"kernel_version\":");
+    try out.string(entry.kernel_version);
     try out.raw("}");
 }
 
@@ -357,7 +381,7 @@ fn writeMessage(out: *Writer, m: message.Message, index: usize) !void {
     try out.raw(",\"role\":");
     try out.string(@tagName(m.role));
     try out.raw(",\"origin\":");
-    try out.string(@tagName(m.origin));
+    try out.string(if (m.unknown_origin.len > 0) m.unknown_origin else @tagName(m.origin));
     try out.raw(",\"blocks\":[");
     for (m.blocks, 0..) |block, block_index| {
         if (block_index > 0) try out.raw(",");
@@ -403,6 +427,10 @@ fn writeBlock(out: *Writer, m: message.Message, block: message.Block) !void {
         .reasoning_item => |item| {
             try out.raw("{\"type\":\"reasoning_item\",\"model\":");
             try out.string(item.model);
+        },
+        .unknown => |raw| {
+            try out.raw(raw);
+            return;
         },
     }
     try out.raw("}");

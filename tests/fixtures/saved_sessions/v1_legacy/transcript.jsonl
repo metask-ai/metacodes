@@ -1,0 +1,4 @@
+{"role":"user","blocks":[{"type":"text","text":"Legacy saved session"}]}
+{"role":"assistant","origin":"participant","blocks":[{"type":"thinking","thinking":"Inspecting workspace"},{"type":"tool_use","id":"call_legacy_1","name":"Read","input":"{\"file_path\":\"README.md\"}"}]}
+{"role":"user","origin":"host","blocks":[{"type":"tool_result","tool_use_id":"call_legacy_1","content":"hello legacy","is_error":false},{"type":"text","text":"Host note","host_injected":true}]}
+{"role":"assistant","origin":"participant","blocks":[{"type":"text","text":"Legacy answer ready"}]}

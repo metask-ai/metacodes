@@ -764,7 +764,7 @@ metacodes-core.agent_session.RestoredSessionState.conversation: *Conversation
 metacodes-core.agent_session.RestoredSessionState.take_conversation: bool = false
 metacodes-core.agent_session.RestoredSessionState.read_after_register: ?struct { ctx: *anyopaque, read: *const fn (*anyopaque, *Conversation) ReadError!void, } = null
 metacodes-core.agent_session.RestoredSessionState.goal: ?*const goal_mod.Goal = null
-metacodes-core.agent_session.RestoredSessionState.ReadError: const = error{ OutOfMemory, TranscriptNotFound, TranscriptExists, SuspendedPermissionModeMismatch, SuspendedModelMismatch, WriteFailed, NoSpaceLeft, ReadFailed, Overflow, InvalidCharacter, LockBusy, SessionAlreadyOpen, SessionLockFailed, PathTooLong, NoParentDir, AccessDenied, NoSpace, OpenFailed, TranscriptTooLarge, TranscriptLineTooLarge, UnexpectedToken, InvalidNumber, InvalidEnumTag, DuplicateField, UnknownField, MissingField, LengthMismatch, SyntaxError, UnexpectedEndOfInput, BufferUnderrun, ValueTooLong, InvalidTranscript, WithdrawnDocumentBlock, SyncFailed, RenameFailed, OverlappingItems, }
+metacodes-core.agent_session.RestoredSessionState.ReadError: const = <625 bytes, sha256 2eeeb33c4480>
 metacodes-core.agent_session.CheckpointLease: struct
 metacodes-core.agent_session.CheckpointLease.session: ?*AgentSession
 metacodes-core.agent_session.CheckpointLease.session_id: SessionId
@@ -1320,8 +1320,12 @@ metacodes-core.message.Block.tool_result: ToolResult
 metacodes-core.message.Block.thinking: []const u8
 metacodes-core.message.Block.image: Image
 metacodes-core.message.Block.reasoning_item: ReasoningItem
+metacodes-core.message.Block.unknown: []const u8
 metacodes-core.message.Block.deinit: fn deinit(self: Block, allocator: std.mem.Allocator) void
 metacodes-core.message.Block.dupe: fn dupe(self: Block, dst: std.mem.Allocator) !Block
+metacodes-core.message.BlockExtra: struct
+metacodes-core.message.BlockExtra.block_index: usize
+metacodes-core.message.BlockExtra.extra_json: []const u8
 metacodes-core.message.ToolUse: struct
 metacodes-core.message.ToolUse.id: []const u8
 metacodes-core.message.ToolUse.name: []const u8
@@ -1342,9 +1346,13 @@ metacodes-core.message.Message.role: Role
 metacodes-core.message.Message.blocks: []Block
 metacodes-core.message.Message.delivered: bool = false
 metacodes-core.message.Message.origin: Origin = .participant
+metacodes-core.message.Message.unknown_origin: []const u8 = ""
+metacodes-core.message.Message.extra_json: []const u8 = ""
+metacodes-core.message.Message.block_extras: []const BlockExtra = &.{}
 metacodes-core.message.Message.Origin: enum
 metacodes-core.message.Message.Origin.participant
 metacodes-core.message.Message.Origin.host
+metacodes-core.message.Message.blockExtraJson: fn blockExtraJson(self: Message, block_index: usize) ?[]const u8
 metacodes-core.message.Message.deinit: fn deinit(self: Message, allocator: std.mem.Allocator) void
 metacodes-core.message.Message.dupe: fn dupe(self: Message, dst: std.mem.Allocator) !Message
 metacodes-core.message.textMessage: fn textMessage(role: Role, text: []const u8, allocator: std.mem.Allocator) !Message
@@ -4484,6 +4492,16 @@ metacodes-core.transcript.SessionId.fromSlice: fn fromSlice(s: []const u8) ?Sess
 metacodes-core.transcript.SessionId.single: const SessionId = .{ .bytes = .{'0'} ** 24 }
 metacodes-core.transcript.StateRoot: struct
 metacodes-core.transcript.StateRoot.path: []const u8
+metacodes-core.transcript.FORMAT_VERSION: const u32 = 1
+metacodes-core.transcript.DEFAULT_WRITER_PRODUCT: const []const u8 = "metacodes"
+metacodes-core.transcript.KERNEL_VERSION: const []const u8 = version.semver
+metacodes-core.transcript.FormatInfo: struct
+metacodes-core.transcript.FormatInfo.format_version: u32 = FORMAT_VERSION
+metacodes-core.transcript.FormatInfo.writer_product: []const u8 = ""
+metacodes-core.transcript.FormatInfo.kernel_version: []const u8 = ""
+metacodes-core.transcript.FormatInfo.deinit: fn deinit(self: FormatInfo, allocator: std.mem.Allocator) void
+metacodes-core.transcript.FormatInfo.isFutureFormat: fn isFutureFormat(self: FormatInfo) bool
+metacodes-core.transcript.formatUnsupportedDiagnostic: fn formatUnsupportedDiagnostic(allocator: std.mem.Allocator, info: FormatInfo) error{OutOfMemory}![]u8
 metacodes-core.transcript.genSessionId: fn genSessionId() SessionId
 metacodes-core.transcript.hashCwd: fn hashCwd(cwd: []const u8) [16]u8
 metacodes-core.transcript.projectDir: fn projectDir(allocator: std.mem.Allocator, state_root: StateRoot, cwd: []const u8) error{OutOfMemory}![]u8
@@ -4499,6 +4517,7 @@ metacodes-core.transcript.FlushError.no_space
 metacodes-core.transcript.FlushError.path_not_found
 metacodes-core.transcript.FlushError.path_too_long
 metacodes-core.transcript.FlushError.lock_busy
+metacodes-core.transcript.FlushError.unsupported_format
 metacodes-core.transcript.FlushError.out_of_memory
 metacodes-core.transcript.FlushError.io_error
 metacodes-core.transcript.FlushOutcome: union(enum)
@@ -4512,6 +4531,7 @@ metacodes-core.transcript.Writer.fd: pfs.Fd = FD_UNSET
 metacodes-core.transcript.Writer.flushed_count: usize = 0
 metacodes-core.transcript.Writer.seen_shrink_epoch: u64 = 0
 metacodes-core.transcript.Writer.model: []const u8
+metacodes-core.transcript.Writer.writer_product: []const u8 = DEFAULT_WRITER_PRODUCT
 metacodes-core.transcript.Writer.needs_repair: bool = false
 metacodes-core.transcript.Writer.flush_mutex: sync.Mutex = .{}
 metacodes-core.transcript.Writer.session_lock: session_lock.SessionLock = .{}
@@ -4519,6 +4539,7 @@ metacodes-core.transcript.Writer.init: fn init( allocator: std.mem.Allocator, cw
 metacodes-core.transcript.Writer.initWithHolder: fn initWithHolder( allocator: std.mem.Allocator, cwd: []const u8, state_root: StateRoot, model: []const u8, sid: SessionId, lock_holder_out: ?*session_lock.LockHolder, ) !Writer
 metacodes-core.transcript.Writer.openExisting: fn openExisting( allocator: std.mem.Allocator, dir_owned: []const u8, model: []const u8, already_flushed: usize, ) !Writer
 metacodes-core.transcript.Writer.openExistingWithHolder: fn openExistingWithHolder( allocator: std.mem.Allocator, dir_owned: []const u8, model: []const u8, already_flushed: usize, lock_holder_out: ?*session_lock.LockHolder, ) !Writer
+metacodes-core.transcript.Writer.setWriterProduct: fn setWriterProduct(self: *Writer, product: []const u8) void
 metacodes-core.transcript.Writer.openExistingWithLock: fn openExistingWithLock( allocator: std.mem.Allocator, dir_owned: []const u8, model: []const u8, already_flushed: usize, held_lock: session_lock.SessionLock, ) Writer
 metacodes-core.transcript.Writer.resetForResumed: fn resetForResumed(self: *Writer, model: []const u8, already_flushed: usize) void
 metacodes-core.transcript.Writer.deinit: fn deinit(self: *Writer) void
@@ -4537,7 +4558,15 @@ metacodes-core.transcript.SessionListEntry.title: []const u8
 metacodes-core.transcript.SessionListEntry.last_modified_ns: i128
 metacodes-core.transcript.SessionListEntry.message_count: usize
 metacodes-core.transcript.SessionListEntry.model: []const u8
+metacodes-core.transcript.SessionListEntry.format_version: u32 = FORMAT_VERSION
+metacodes-core.transcript.SessionListEntry.writer_product: []const u8 = ""
+metacodes-core.transcript.SessionListEntry.kernel_version: []const u8 = ""
 metacodes-core.transcript.listSessions: fn listSessions(cwd: []const u8, state_root: StateRoot, allocator: std.mem.Allocator) ![]SessionListEntry
+metacodes-core.transcript.parseFormatInfoFromBytes: fn parseFormatInfoFromBytes(bytes: []const u8, allocator: std.mem.Allocator) !FormatInfo
+metacodes-core.transcript.readFormatInfo: fn readFormatInfo(session_dir: []const u8, allocator: std.mem.Allocator) !FormatInfo
+metacodes-core.transcript.checkWritableMetaBytes: fn checkWritableMetaBytes(bytes: []const u8, allocator: std.mem.Allocator) error{ UnsupportedTranscriptFormat, OutOfMemory }!void
+metacodes-core.transcript.checkWritableFormat: fn checkWritableFormat(session_dir: []const u8, allocator: std.mem.Allocator) error{ UnsupportedTranscriptFormat, OutOfMemory }!void
+metacodes-core.transcript.extractMetaExtrasJson: fn extractMetaExtrasJson(meta_bytes: []const u8, allocator: std.mem.Allocator) ![]u8
 metacodes-core.transcript.findSession: fn findSession(list: []const SessionListEntry, query: []const u8) ?*const SessionListEntry
 metacodes-core.transcript.freeSessionList: fn freeSessionList(list: []SessionListEntry, allocator: std.mem.Allocator) void
 metacodes-core.transcript.deleteSession: fn deleteSession( allocator: std.mem.Allocator, state_root: StateRoot, cwd: []const u8, id: SessionId, ) DeleteError!void

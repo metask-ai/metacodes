@@ -96,6 +96,7 @@ fn describe(err: anyerror) []const u8 {
         error.TooLarge => "the report bundle is larger than metacodes accepts",
         error.NoSessionAttached => "the report has no session attached (files/transcript.jsonl)",
         error.InvalidSession => "the attached transcript is not a session metacodes can load; nothing was restored",
+        error.UnsupportedTranscriptFormat => "the attached session uses a newer saved-session format version than this build supports; upgrade metacodes before restoring it",
         error.EmptySession => "the attached session holds no messages; nothing was restored",
         error.SessionTooLarge, error.SessionFileTooLarge => "the attached session is larger than metacodes can load (16 MiB per message, 128 MiB in all)",
         error.FileNotReadable => "the attached session could not be read after extraction",

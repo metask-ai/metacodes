@@ -87,7 +87,7 @@ for inheritance, background ownership and the four SDK adapters.
 | CLI | `metacodes-<version>-<target-id>/bin/metacodes` (the release unit, `release/LAYOUT.md`; `zig-out/bin/metacodes` in a development tree) | pre-1.0 | flags may evolve with changelog notice; `manifest.json` records version, commit, target, contract numbers and every file's digest |
 | Provider control plane | `packages/ai/src/provider/` kernel API | experimental | schema-versioned documents and revisioned mutations |
 | Zig source API | `@import("metacodes-core")` | experimental | pin repository commit and Zig toolchain |
-| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 31 | exact root/child layouts and bundle manifest |
+| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 32 | exact root/child layouts and bundle manifest |
 | Python package | `import metacodes` ([sdk/python](../sdk/python/README.md)) | experimental, unpublished | speaks exactly the AgentCore ABI revision it was built for and refuses any other |
 | Node package | `require('metacodes')` ([sdk/node](../sdk/node/README.md)) | experimental, unpublished; macOS and Linux | same exact-revision rule; the addon is rebuilt per platform |
 | Process plugins | strict manifest + stdio protocol | versioned v1 | reject unknown fields and digest drift |
@@ -133,7 +133,7 @@ on this setting.
 
 Source embedders set `AgentRuntime.RuntimeConfig.preview`, a
 `preview.Features` value such as `.all` or `.{ .execute_code = true }`.
-AgentCore ABI revision 31 exposes `RuntimeConfigV1.preview` as one bit per
+AgentCore ABI revision 32 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
 `_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`; `_ALL` sets every
 bit; default 0); Python's `Runtime(preview=True)` and Node.js's
@@ -999,6 +999,18 @@ transcript is on disk exits (`/exit`, Ctrl+C or Ctrl+D twice, EOF), the REPL
 prints, dim, `Resume this session with:` and `metacodes --resume <id>` (with
 `--state-dir <dir>` when that flag chose the state root); a session that never
 persisted a turn, and a run whose stdin is not a terminal, print nothing.
+
+Saved session files (`meta.json` and `transcript.jsonl`) follow the cross-version
+contract in [doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md):
+`meta.json` records `format_version` (currently `1`; missing means `1`),
+`writer_product`, and `kernel_version`. Within `format_version = 1`, unknown
+metadata fields, unknown message/block fields, unknown `origin` strings, and
+unknown block types are preserved verbatim across append, compaction, and
+rollback/rewind while provider requests carry only recognizable blocks. When
+reading a session with `format_version > 1`, listing, read-only viewing, and
+export continue to work, whereas continuing writes, `--resume`, `--session`,
+and `metacodes` bundle restore fail with an upgrade error and leave the session
+directory untouched (including no `session.lock` creation).
 `metacodes import <claude-code|codex|workbuddy|dsh> <session-file>` copies a
 session another agent saved into a new session of the working directory and
 prints its id, for `--resume` and `/resume`
@@ -2413,7 +2425,7 @@ library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
 `metask_agentcore_get_api`: argument `METASK_AGENTCORE_ABI_V1` preserves the
 original table sizes; `METASK_AGENTCORE_ABI_V1_EXTENSIONS` negotiates optional
-table tails with fallback to the original profile. Both require ABI revision 31,
+table tails with fallback to the original profile. Both require ABI revision 32,
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
