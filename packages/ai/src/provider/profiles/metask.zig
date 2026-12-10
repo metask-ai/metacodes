@@ -123,6 +123,7 @@ pub const PROFILE = profile.ProviderProfile{
     .oauth_token_url = "https://www.metask-ai.com/api/oauth/token",
     .oauth_device_authorization_url = "https://www.metask-ai.com/api/oauth/device/code",
     .oauth_client_id = "metacodes",
+    .start_choice = .named_only,
 };
 
 test "metask profile keeps the historical endpoint and environment alias" {

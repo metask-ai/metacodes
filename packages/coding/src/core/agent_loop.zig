@@ -3367,7 +3367,7 @@ const TurnDriver = struct {
             // committed one or the two paths render differently. Resolved
             // against `model_override`, because a subagent shares its parent's
             // Provider and differs from it only by that field.
-            .result_budget = result_budget_mod.Budget.fromModel(provider.maxInputTokensFor(opts.model_override)),
+            .result_budget = toolResultBudget(provider, opts),
             .agents = opts.agents,
             .parent_model = opts.parent_model,
             // 本 run 真会命名的模型及其收图能力——Read 的图片门控按 model_override 判,
@@ -4897,7 +4897,7 @@ const TurnDriver = struct {
             // instead of against the floor the budget can never go under - and
             // against the window of the model this run will actually name, not
             // the parent's.
-            .result_budget = result_budget_mod.Budget.fromModel(provider.maxInputTokensFor(opts.model_override)),
+            .result_budget = toolResultBudget(provider, opts),
             .agents = opts.agents,
             .parent_model = opts.parent_model,
             // 本 run 真会命名的模型及其收图能力——Read 的图片门控按 model_override 判,
@@ -5197,7 +5197,7 @@ const TurnDriver = struct {
             }
             const suspended_projection_stats = try result_projection.project(allocator, suspended_items, .{
                 .session_root = opts.artifact_root,
-                .budget = result_budget_mod.Budget.fromModel(provider.maxInputTokensFor(opts.model_override)),
+                .budget = toolResultBudget(provider, opts),
                 .per_turn_image_bytes = opts.image_request_bytes_cap -| conversation.nonTrimmableImageBytes(),
             });
             if (opts.tool_result_metrics) |metrics| metrics.recordProjection(suspended_projection_stats);
@@ -5342,7 +5342,7 @@ const TurnDriver = struct {
         }
         const projection_stats = try result_projection.project(allocator, projection_items, .{
             .session_root = opts.artifact_root,
-            .budget = result_budget_mod.Budget.fromModel(provider.maxInputTokensFor(opts.model_override)),
+            .budget = toolResultBudget(provider, opts),
             .per_turn_image_bytes = opts.image_request_bytes_cap -| conversation.nonTrimmableImageBytes(),
         });
         if (opts.tool_result_metrics) |metrics| metrics.recordProjection(projection_stats);
@@ -6061,6 +6061,11 @@ fn serializeToolSchemasForCache(
     }
     try out.append(allocator, ']');
     return try out.toOwnedSlice(allocator);
+}
+
+fn toolResultBudget(provider: provider_mod.Provider, opts: Options) result_budget_mod.Budget {
+    const window = provider.maxInputTokensFor(opts.model_override);
+    return result_budget_mod.Budget.fromModel(context_caps.boundedInputTokens(window, provider, opts.model_override));
 }
 
 /// Pressure for the model a request will actually name, bounded by any wall

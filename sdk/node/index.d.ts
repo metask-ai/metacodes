@@ -84,6 +84,13 @@ export class AgentCoreError extends Error {
   readonly diagnostic: string;
 }
 
+export interface ModelCapability {
+  model: string;
+  imageInput?: boolean;
+  maxInputTokens?: number;
+  maxTokens?: number;
+}
+
 export interface SessionOptions {
   provider?: 'anthropic' | 'openai' | 'gemini' | 'bedrock';
   apiKey?: string;
@@ -103,6 +110,7 @@ export interface SessionOptions {
   allow?: string[];
   ask?: string[];
   deny?: string[];
+  modelCapabilities?: readonly ModelCapability[];
   onEvent?: (event: AgentEvent) => void;
   onUiRequest?: (request: UiRequest) => object | null | undefined | Promise<object | null | undefined>;
 }
@@ -142,6 +150,7 @@ export class Session {
   run(prompt: string, options?: RunOptions): Promise<RunResult>;
   stream(prompt: string, options?: RunOptions): EventStream;
   abort(): void;
+  abortShell(operationId: number): void;
   submit(text: string): number;
   /** Revision 25: replace the provider credential in place, also mid-Run. */
   updateCredential(apiKey: string): void;

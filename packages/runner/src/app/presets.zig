@@ -342,11 +342,23 @@ pub const LocalResolved = struct {
     reasoning_effort: ?types.ReasoningEffort = null,
 };
 
+pub const LocalOutcome = union(enum) {
+    resolved: LocalResolved,
+    model_unchosen: provider_startup.Slug,
+
+    pub fn providerId(self: LocalOutcome) provider_startup.Slug {
+        return switch (self) {
+            .resolved => |resolved| resolved.route.provider_id,
+            .model_unchosen => |provider| provider,
+        };
+    }
+};
+
 pub fn resolveLocal(
     arena: std.mem.Allocator,
     registry: *const registry_mod.ProviderRegistry,
     local: LocalRoute,
-) error{OutOfMemory}!?LocalResolved {
+) error{OutOfMemory}!?LocalOutcome {
     var lowered: types.Config = .{};
     const request: provider_startup.StartupRequest = switch (local) {
         .provider => |provider| .{ .provider = provider.name, .model = provider.model },
@@ -365,8 +377,11 @@ pub fn resolveLocal(
         },
     };
     return switch (try provider_startup.resolve(arena, registry, request)) {
-        .failure => null,
-        .route => |route| .{ .route = route, .reasoning_effort = lowered.reasoning_effort },
+        .failure => |failure| switch (failure) {
+            .model_unchosen => |provider| .{ .model_unchosen = provider },
+            else => null,
+        },
+        .route => |route| .{ .resolved = .{ .route = route, .reasoning_effort = lowered.reasoning_effort } },
     };
 }
 
@@ -628,12 +643,12 @@ test "the preset .env falls back to resolves as level 6 of a start does (#489)" 
 
     var auto = try config_doc.RuntimeSelection.auto("deepseek-v4-pro", .{}, .session);
     try auto.controls.set("reasoning_effort", try @import("metacodes-internal").provider.controls.Value.fromText("high"));
-    const plain = (try resolveLocal(arena, registry, .{ .preset = .{ .name = "fast", .selection = auto } })) orelse return error.TestUnexpectedResult;
+    const plain = ((try resolveLocal(arena, registry, .{ .preset = .{ .name = "fast", .selection = auto } })) orelse return error.TestUnexpectedResult).resolved;
     try testing.expect(plain.route.provider_id.eqlText("deepseek"));
     try testing.expectEqualStrings("deepseek-v4-pro", plain.route.request_model_id);
     try testing.expectEqual(@as(?types.ReasoningEffort, .high), plain.reasoning_effort);
 
-    const refined = (try resolveLocal(arena, registry, .{ .preset = .{ .name = "fast", .selection = auto, .model = "deepseek-flash" } })) orelse return error.TestUnexpectedResult;
+    const refined = ((try resolveLocal(arena, registry, .{ .preset = .{ .name = "fast", .selection = auto, .model = "deepseek-flash" } })) orelse return error.TestUnexpectedResult).resolved;
     try testing.expect(refined.route.provider_id.eqlText("deepseek"));
     try testing.expectEqualStrings("deepseek-flash", refined.route.request_model_id);
     try testing.expectEqual(@as(?types.ReasoningEffort, .high), refined.reasoning_effort);
@@ -644,19 +659,22 @@ test "the preset .env falls back to resolves as level 6 of a start does (#489)" 
         if (std.mem.eql(u8, offer.request_model_id, "deepseek-v4-pro")) break offer;
     } else return error.TestUnexpectedResult;
     const pinned = config_doc.RuntimeSelection.pinned(pro.offer_id, pro.offer_revision, .session);
-    const exact = (try resolveLocal(arena, registry, .{ .preset = .{ .name = "pinned", .selection = pinned } })) orelse return error.TestUnexpectedResult;
+    const exact = ((try resolveLocal(arena, registry, .{ .preset = .{ .name = "pinned", .selection = pinned } })) orelse return error.TestUnexpectedResult).resolved;
     try testing.expect(exact.route.offer_id.eql(pro.offer_id));
     try testing.expect(exact.reasoning_effort == null);
-    const given_way = (try resolveLocal(arena, registry, .{ .preset = .{ .name = "pinned", .selection = pinned, .model = "deepseek-flash" } })) orelse return error.TestUnexpectedResult;
+    const given_way = ((try resolveLocal(arena, registry, .{ .preset = .{ .name = "pinned", .selection = pinned, .model = "deepseek-flash" } })) orelse return error.TestUnexpectedResult).resolved;
     try testing.expectEqualStrings("deepseek-flash", given_way.route.request_model_id);
     try testing.expect(!given_way.route.offer_id.eql(pro.offer_id));
 
-    const by_provider = (try resolveLocal(arena, registry, .{ .provider = .{ .name = "deepseek", .model = "deepseek-flash" } })) orelse return error.TestUnexpectedResult;
+    const by_provider = ((try resolveLocal(arena, registry, .{ .provider = .{ .name = "deepseek", .model = "deepseek-flash" } })) orelse return error.TestUnexpectedResult).resolved;
     try testing.expectEqualStrings("deepseek-flash", by_provider.route.request_model_id);
     try testing.expect(by_provider.reasoning_effort == null);
 
     try testing.expect((try resolveLocal(arena, registry, .{ .preset = .{ .name = "gone", .selection = try config_doc.RuntimeSelection.auto("no-such-model-489", .{}, .session) } })) == null);
     try testing.expect((try resolveLocal(arena, registry, .{ .provider = .{ .name = "no-such-provider-489" } })) == null);
+    const metask = (try resolveLocal(arena, registry, .{ .provider = .{ .name = "metask" } })) orelse return error.TestUnexpectedResult;
+    try testing.expect(metask == .model_unchosen);
+    try testing.expect(metask.providerId().eqlText("metask"));
 }
 
 test "gather reads global_default from config.json, and from the lenient read when the document is unreadable (#489)" {

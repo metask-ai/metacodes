@@ -20,7 +20,7 @@
 //! **诚实登记——以下未做**:
 //!   - **非流式 pSend**:返回 error.NotImplemented → auto-compact summary 在 OpenAI 路径退化成
 //!     纯丢老消息(compact_summary.summarize catch 兜底,不崩)。
-//!   - **max_tokens/context_window**:output 保持原生 4096 默认(序列化器不发送该字段,所以不接 `--max-tokens` override,否则本地预算与服务端脱节);context window 按 ModelContext 解析,未命中以 128000 兜底。
+//!   - **max_tokens/context_window**:output 取 Host 声明(`host_capabilities`),未声明保持原生 4096 默认(序列化器不发送该字段,所以不接 `--max-tokens` 和 run policy 的 max_tokens override,否则本地预算与服务端脱节;Host 声明只进本地预算);context window 取 Host 声明,再按 ModelContext 解析,未命中以 128000 兜底。
 //!   - **keep_alive=false**(每请求新连接):牺牲连接池(省 TLS 握手)换稳定性;流式池化收益小。
 //!   - thinking/o1-reasoning、prompt cache、completion(非 chat)。
 //!
@@ -113,8 +113,9 @@ pub const OpenAIClient = struct {
     /// The provider's model catalog, when the caller has one (owned). Its
     /// image_input declarations override the family table (issue #273).
     catalog: ?catalog_mod.Catalog = null,
-    /// Host declarations about models' image input; they outrank the catalog
-    /// (issue #273). Owned; empty by default.
+    /// Host declarations about models' image input and token limits; they
+    /// outrank the catalog and models.toml (issue #273). Owned; empty by
+    /// default.
     host_capabilities: image_capability.Declarations = .{},
     server_request_id: [256]u8 = undefined,
     server_request_id_len: usize = 0,
@@ -165,6 +166,7 @@ pub const OpenAIClient = struct {
     pub fn provider(self: *OpenAIClient) provider_mod.Provider {
         return .{
             .ctx = @ptrCast(self),
+            .host_capabilities = &self.host_capabilities,
             .modelFn = &pModel,
             .sendStreamFn = &pSendStream,
             .sendStreamRetryFn = &pSendStreamRetry,
@@ -239,11 +241,12 @@ pub const OpenAIClient = struct {
     }
     fn pMaxTokensFor(ctx: *anyopaque, model: []const u8) u32 {
         const self = cast(ctx);
-        _ = model; // OpenAI does not serialize max_tokens; an override would desync local budgeting.
+        if (self.host_capabilities.maxTokensFor(model)) |declared| return declared;
         return self.max_tokens;
     }
     fn pMaxInputTokensFor(ctx: *anyopaque, model: []const u8) u32 {
         const self = cast(ctx);
+        if (self.host_capabilities.maxInputTokensFor(model)) |declared| return declared;
         if (self.model_context) |mc| if (mc.windowFor(model)) |w| return w;
         return self.context_window;
     }

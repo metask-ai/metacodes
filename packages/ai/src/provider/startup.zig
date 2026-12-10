@@ -94,6 +94,7 @@ pub const Failure = union(enum) {
     unsupported_protocol: []const u8,
     /// A stored selection no longer resolves against the current catalog.
     unresolved_selection: selection_mod.SelectionTarget,
+    model_unchosen: Slug,
     no_route,
 
     /// One line the CLI can print verbatim. Caller frees.
@@ -161,6 +162,11 @@ pub const Failure = union(enum) {
                     .{route.selector.slice()},
                 ),
             },
+            .model_unchosen => |provider| std.fmt.allocPrint(
+                allocator,
+                "no model is chosen for {s} and its model list is not available; pass --model or choose one with /model",
+                .{provider.slice()},
+            ),
             .no_route => allocator.dupe(u8, "the selected provider exposes no usable route"),
         };
     }
@@ -290,7 +296,7 @@ pub fn resolve(
             return .{ .failure = .{ .ambiguous_model = ambiguity } };
         }
         // Unlisted model: keep the user's exact string on a declared channel.
-        const base = try defaultOffer(&catalog, default_channel, channel_filter) orelse
+        const base = baseOffer(&catalog, default_channel, channel_filter) orelse
             return .{ .failure = .no_route };
         const owned = try ownOrFail(allocator, &catalog, profile, base, true);
         if (owned == .failure) return owned;
@@ -306,8 +312,9 @@ pub fn resolve(
         return .{ .route = route };
     }
 
-    const base = try defaultOffer(&catalog, default_channel, channel_filter) orelse
-        return .{ .failure = .no_route };
+    const start_choice = profile.startChoiceFor(provider_name);
+    const base = startOffer(&catalog, start_choice, default_channel, channel_filter) orelse
+        return .{ .failure = if (start_choice == .named_only) .{ .model_unchosen = profile.id } else .no_route };
     return ownOrFail(allocator, &catalog, profile, base, false);
 }
 
@@ -438,11 +445,23 @@ fn overrideRefusal(
     return null;
 }
 
-fn defaultOffer(
+fn startOffer(
+    catalog: *const registry_mod.OfferCatalog,
+    start_choice: profile_mod.StartChoice,
+    default_channel: ?profile_mod.ChannelDescriptor,
+    channel_filter: ?Slug,
+) ?*const offer_mod.ModelOffer {
+    return switch (start_choice) {
+        .first_offer => baseOffer(catalog, default_channel, channel_filter),
+        .named_only => null,
+    };
+}
+
+fn baseOffer(
     catalog: *const registry_mod.OfferCatalog,
     default_channel: ?profile_mod.ChannelDescriptor,
     channel_filter: ?Slug,
-) ResolveError!?*const offer_mod.ModelOffer {
+) ?*const offer_mod.ModelOffer {
     const wanted = channel_filter orelse
         (if (default_channel) |descriptor| descriptor.id else null);
     if (wanted) |id| {
@@ -726,11 +745,66 @@ test "the route outlives the catalog it was resolved from" {
     {
         var registry = try ProviderRegistry.initWithBuiltins(a);
         defer registry.deinit();
-        const outcome = try resolve(a, &registry, .{ .provider = "metask" });
+        const outcome = try resolve(a, &registry, .{ .provider = "metask", .model = "claude-opus-4-6" });
         route = outcome.route;
     }
     defer route.deinit();
     try std.testing.expectEqualStrings("https://napi.metask-ai.com/v1/messages", route.endpoint_url);
+}
+
+test "Metask with no model chosen binds none of its compiled entries and says the model is unchosen" {
+    const a = std.testing.allocator;
+    var registry = try ProviderRegistry.initWithBuiltins(a);
+    defer registry.deinit();
+    const outcome = try resolve(a, &registry, .{ .provider = "metask" });
+    try std.testing.expect(outcome == .failure);
+    try std.testing.expect(outcome.failure.model_unchosen.eqlText("metask"));
+    const text = try outcome.failure.message(a);
+    defer a.free(text);
+    try std.testing.expectEqualStrings(
+        "no model is chosen for metask and its model list is not available; pass --model or choose one with /model",
+        text,
+    );
+}
+
+test "the anthropic alias with no model chosen binds Metask's first compiled entry, on its default endpoint and on a --base-url" {
+    const a = std.testing.allocator;
+    var registry = try ProviderRegistry.initWithBuiltins(a);
+    defer registry.deinit();
+    for ([_]?[]const u8{ null, "https://relay.example.com" }) |base_url| {
+        const outcome = try resolve(a, &registry, .{ .provider = "anthropic", .base_url = base_url });
+        try std.testing.expect(outcome == .route);
+        var route = outcome.route;
+        defer route.deinit();
+        try std.testing.expectEqualStrings("claude-opus-4-6", route.request_model_id);
+        try std.testing.expect(route.provider_id.eqlText("metask"));
+        try std.testing.expect(!route.model_from_user);
+    }
+}
+
+test "a model named on Metask that no list has still routes on its default channel" {
+    const a = std.testing.allocator;
+    var registry = try ProviderRegistry.initWithBuiltins(a);
+    defer registry.deinit();
+    const outcome = try resolve(a, &registry, .{ .provider = "metask", .model = "glm-5" });
+    var route = outcome.route;
+    defer route.deinit();
+    try std.testing.expectEqualStrings("glm-5", route.request_model_id);
+    try std.testing.expectEqualStrings("https://napi.metask-ai.com/v1/messages", route.endpoint_url);
+    try std.testing.expect(route.model_from_user);
+}
+
+test "a provider whose profile supplies a start default still binds its first offer without a model" {
+    const a = std.testing.allocator;
+    var registry = try ProviderRegistry.initWithBuiltins(a);
+    defer registry.deinit();
+    var catalog = try registry.buildCatalog(a, .{ .only_provider = Slug.lit("deepseek") });
+    defer catalog.deinit();
+    const outcome = try resolve(a, &registry, .{ .provider = "deepseek" });
+    var route = outcome.route;
+    defer route.deinit();
+    try std.testing.expect(!route.model_from_user);
+    try std.testing.expectEqualStrings(catalog.items()[0].request_model_id, route.request_model_id);
 }
 
 test "a protocol with no built-in transport fails instead of falling back" {
@@ -784,7 +858,7 @@ test "a resolved route carries the region and plan setup output must show" {
     try std.testing.expectEqualStrings("openai_chat", route.protocol_id);
 
     // Providers without a region declare none rather than inventing one.
-    const metask = try resolve(a, &registry, .{ .provider = "metask" });
+    const metask = try resolve(a, &registry, .{ .provider = "metask", .model = "claude-opus-4-6" });
     var plain = metask.route;
     defer plain.deinit();
     try std.testing.expect(plain.region == null);
