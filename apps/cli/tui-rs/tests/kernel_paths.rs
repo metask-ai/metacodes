@@ -332,6 +332,16 @@ fn doctor_and_banner_show_the_counted_problems() {
             "{keyboard}"
         );
     }
+    assert_eq!(
+        report.text().lines().nth(5),
+        Some("Newline:          \\ + ⏎")
+    );
+    state.newline.handed = metacodes_tui::term::newline::Newline::parse("ctrl-j:tmux");
+    let report = metacodes_tui::app::reports::doctor_report(&state);
+    assert_eq!(
+        report.text().lines().nth(5),
+        Some("Newline:          ctrl + j · shift + ⏎ needs \"set -s extended-keys on\" in tmux")
+    );
 }
 
 #[test]

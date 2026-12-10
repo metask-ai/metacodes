@@ -186,15 +186,16 @@ rules are in [PROGRAMMATIC_TOOL_CALLING.md](PROGRAMMATIC_TOOL_CALLING.md).
 
 ## Provider selection surface
 
-The `metacodes-bench` command (installed with the `bench/` Python package;
-`metacodes bench` now only prints how to install it) starts/opens a Bench
+The `metacodes-bench` command (installed from the standalone
+[metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench)
+repository; `metacodes bench` now only prints how to install it) starts/opens a Bench
 workbench, inspects jobs and launches Harbor trials. Its command, JSON output, HTTP launch contract
 (`suite` and `executor` in `POST /api/runs`, `GET /api/suite`,
 `/api/setup`, `/api/login` and `/api/providers`), `bench setup`, `bench provider`,
 `bench prepare`, `bench pull`, `bench monitor` (and `GET /api/monitor`,
 `POST /api/monitor/mirrors`) and
 the `bench db` evaluation-database commands are documented in
-[Bench workbench](../bench/BENCH_WORKBENCH.md). Bench is a separate program;
+[Bench workbench](https://github.com/metask-ai/metacodes-bench/blob/main/bench/BENCH_WORKBENCH.md). Bench is a separate program;
 AgentCore ABI and SDK layouts are unchanged.
 
 ### Metask device OAuth and gateway
@@ -778,6 +779,10 @@ an unpinned kernel or daemon may be absent. `metacodes terminal-setup
 or a VS Code build's `keybindings.json` after a backup, and `--restore` undoes
 it; it exits 0 when the terminal is set up or needs nothing, 1 when it left the
 terminal alone or the change failed ([TERMINAL_SETUP.md](TERMINAL_SETUP.md)).
+In the interactive prompt of both interfaces Enter and Ctrl+M submit, and
+Shift+Enter (where the terminal reports it), Ctrl+J and a `\` before Enter
+start a new line; a line feed written to the terminal is a line break, not a
+submit. Piped input and a dumb terminal are read line by line.
 `METACODES_NO_KEYBOARD_ENHANCEMENT` (any value) keeps the interactive TUI from
 turning on the Kitty keyboard protocol and xterm modifyOtherKeys in any
 terminal, and from asking the terminal about them at startup

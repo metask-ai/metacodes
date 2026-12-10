@@ -158,6 +158,101 @@ mod windows {
         !path.to_string_lossy().starts_with(r"\\?\")
     }
 
+    fn ctrl_j_record(down: bool) -> windows_sys::Win32::System::Console::INPUT_RECORD {
+        use windows_sys::Win32::System::Console::INPUT_RECORD;
+        use windows_sys::Win32::System::Console::INPUT_RECORD_0;
+        use windows_sys::Win32::System::Console::KEY_EVENT;
+        use windows_sys::Win32::System::Console::KEY_EVENT_RECORD;
+        use windows_sys::Win32::System::Console::KEY_EVENT_RECORD_0;
+        use windows_sys::Win32::System::Console::LEFT_CTRL_PRESSED;
+        INPUT_RECORD {
+            EventType: KEY_EVENT as u16,
+            Event: INPUT_RECORD_0 {
+                KeyEvent: KEY_EVENT_RECORD {
+                    bKeyDown: i32::from(down),
+                    wRepeatCount: 1,
+                    wVirtualKeyCode: u16::from(b'J'),
+                    wVirtualScanCode: 0x24,
+                    uChar: KEY_EVENT_RECORD_0 { UnicodeChar: 0x0a },
+                    dwControlKeyState: LEFT_CTRL_PRESSED,
+                },
+            },
+        }
+    }
+
+    #[test]
+    fn a_ctrl_j_key_record_reads_as_ctrl_j_and_starts_a_new_line() {
+        use crossterm::event::KeyCode;
+        use crossterm::event::KeyEventKind;
+        use crossterm::event::KeyModifiers;
+        use metacodes_tui::app::Effect;
+        use metacodes_tui::app::Event;
+        use metacodes_tui::app::UiState;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::Foundation::GENERIC_READ;
+        use windows_sys::Win32::Foundation::GENERIC_WRITE;
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::CreateFileW;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+        use windows_sys::Win32::Storage::FileSystem::OPEN_EXISTING;
+        use windows_sys::Win32::System::Console::AllocConsole;
+        use windows_sys::Win32::System::Console::FlushConsoleInputBuffer;
+        use windows_sys::Win32::System::Console::WriteConsoleInputW;
+
+        unsafe { AllocConsole() };
+        let name: Vec<u16> = "CONIN$\0".encode_utf16().collect();
+        let input = unsafe {
+            CreateFileW(
+                name.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(input, INVALID_HANDLE_VALUE, "the test has no console input");
+        assert_ne!(unsafe { FlushConsoleInputBuffer(input) }, 0);
+        let records = [ctrl_j_record(true), ctrl_j_record(false)];
+        let mut written = 0u32;
+        assert_ne!(
+            unsafe { WriteConsoleInputW(input, records.as_ptr(), 2, &mut written) },
+            0
+        );
+        assert_eq!(written, 2);
+        let key = loop {
+            assert!(
+                crossterm::event::poll(std::time::Duration::from_secs(10)).expect("poll"),
+                "the key record never came back from the console"
+            );
+            if let crossterm::event::Event::Key(key) = crossterm::event::read().expect("read") {
+                break key;
+            }
+        };
+        unsafe { CloseHandle(input) };
+        assert_eq!(
+            (key.code, key.modifiers, key.kind),
+            (
+                KeyCode::Char('j'),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Press
+            )
+        );
+
+        let mut state = UiState::new(metacodes_tui::kernel::SessionInfo::default(), 80, 24);
+        let now = state.clock;
+        metacodes_tui::app::dispatch(&mut state, Event::Paste("a".into()), now);
+        let effects = metacodes_tui::app::dispatch(&mut state, Event::Key(key), now);
+        assert_eq!(state.composer.text(), "a\n");
+        assert!(
+            !effects.iter().any(|e| matches!(e, Effect::RunInput(_))),
+            "{effects:?}"
+        );
+        assert!(!state.is_generating());
+    }
+
     #[test]
     fn a_relative_install_state_root_joins_onto_a_plain_path_from_a_verbatim_exe() {
         let prefix = tempfile::tempdir().unwrap();

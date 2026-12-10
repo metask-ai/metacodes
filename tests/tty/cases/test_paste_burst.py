@@ -1,9 +1,11 @@
 import json
 import os
+import shutil
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from tty_driver import READY, run, wait_for  # noqa: E402
+from tty_driver import IS_WINDOWS, READY, _build_env, case_tmpdir, run, wait_for  # noqa: E402
 from asserts import TTYAssert  # noqa: E402
 from slow_mock_server import SlowMockServer, simple_text  # noqa: E402
 
@@ -61,6 +63,63 @@ def test_a_line_written_together_with_its_enter_is_sent(bin_path):
     texts = [_last_user_text(body) for body in requests]
     if len(texts) != 1 or texts[0].strip() != "ONE_LINE_AND_ENTER":
         a._fail(f"a line written with its Enter, as tmux send-keys writes it, was not sent: {texts}")
+
+
+def test_ctrl_j_between_two_letters_is_a_line_break_and_enter_sends_one_message(bin_path):
+    a, requests = _run(bin_path, ["type:a", "key:ctrl_j", "strictsleep:0.3", "type:b", "strictsleep:0.3", "key:enter",
+                                  wait_for(REPLY), "strictsleep:0.5"])
+    texts = [_last_user_text(body) for body in requests]
+    if len(texts) != 1 or texts[0].strip() != "a\nb":
+        a._fail(f"expected one message holding a and b on two lines: {texts}")
+
+
+def test_a_paste_with_line_feeds_and_no_markers_waits_for_enter(bin_path):
+    a, requests = _run(bin_path, [_raw(b"LF_ONE\nLF_TWO\nLF_THREE\n"), "strictsleep:1.0"])
+    if requests:
+        a._fail(f"the paste was sent before Enter: {[_last_user_text(body) for body in requests]}")
+    if _box_rows(a) != ["❯ LF_ONE", "LF_TWO", "LF_THREE", ""]:
+        a._fail(f"the box does not hold the three lines and the line after them: {_box_rows(a)}")
+
+
+def test_a_line_written_together_with_a_line_feed_waits_for_enter(bin_path):
+    a, requests = _run(bin_path, [_raw(b"ONE_LINE_AND_LF\n"), "strictsleep:1.0"])
+    if requests:
+        a._fail(f"a line feed sent the line: {[_last_user_text(body) for body in requests]}")
+    if _box_rows(a) != ["❯ ONE_LINE_AND_LF", ""]:
+        a._fail(f"the box does not hold the line and the line after it: {_box_rows(a)}")
+    a, requests = _run(bin_path, [_raw(b"ONE_LINE_AND_LF\n"), "strictsleep:0.5", "key:enter", wait_for(REPLY),
+                                  "strictsleep:0.5"])
+    texts = [_last_user_text(body) for body in requests]
+    if len(texts) != 1 or texts[0].strip() != "ONE_LINE_AND_LF":
+        a._fail(f"Enter after the line feed did not send the line once: {texts}")
+
+
+def test_a_piped_line_ending_in_a_line_feed_is_sent(bin_path):
+    with SlowMockServer([simple_text(REPLY)]) as srv:
+        full_env, home = _build_env(srv.url, None)
+        try:
+            proc = subprocess.run(
+                [os.path.abspath(bin_path), "--permission", "bypassPermissions", "--base-url", srv.url],
+                input=b"hi\n", capture_output=True, env=full_env, cwd=case_tmpdir("piped-line"), timeout=60,
+            )
+        finally:
+            if home:
+                shutil.rmtree(home, ignore_errors=True)
+        texts = [_last_user_text(body) for body in srv.requests]
+    out = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+    assert len(texts) == 1 and texts[0].strip() == "hi", (texts, out[-2000:])
+    assert REPLY in out, out[-2000:]
+
+
+def test_a_line_feed_ends_the_line_on_a_dumb_terminal(bin_path):
+    if IS_WINDOWS:
+        return
+    with SlowMockServer([simple_text(REPLY)]) as srv:
+        raw = run(bin_path, ["waitbytes:> :20", _raw(b"hi\n"), wait_for(REPLY), "strictsleep:0.5"], base_url=srv.url,
+                  env={"TERM": "dumb", "FORCE_COLOR": None})
+        texts = [_last_user_text(body) for body in srv.requests]
+    assert len(texts) == 1 and texts[0].strip() == "hi", texts
+    assert REPLY.encode() in raw
 
 
 def test_enter_150ms_after_an_ime_commit_still_submits(bin_path):

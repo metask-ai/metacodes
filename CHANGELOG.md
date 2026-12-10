@@ -10,6 +10,8 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+- **The Bench workbench (`bench/`) moved to its own repository, [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench).** Install `metacodes-bench` from `git+https://github.com/metask-ai/metacodes-bench.git`. `metacodes bench` prints the updated install instructions and exits with status 2; Bench CI jobs and build targets have moved out of this repository.
+
 ### Changed
 
 - **A macOS install carries TinyKG for its own CPU only.** The universal
@@ -767,14 +769,14 @@ installer again.
   final reply) for a person or a model to read; with `--explain` this
   machine's metacodes reads the cards against a fixed rubric and answers why
   each attempt ended as it did
-  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#analyzing-traces)).
+  ([bench/BENCH_WORKBENCH.md](https://github.com/metask-ai/metacodes-bench/blob/main/bench/BENCH_WORKBENCH.md#analyzing-traces)).
 - **Bench sets Pi's output limit per profile.** A Pi profile's Agent 设置
   has 单次回复最多输出 token (`max_tokens`), written as the model's
   `maxTokens` in the `models.json` Pi reads. Without it, Pi stops every reply
   from a custom endpoint at 16384 tokens, which GLM-5.3-Flash spent on
   reasoning before its first tool call in all 4 trials of
   `torch-tensor-parallelism`
-  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#other-harnesses)).
+  ([bench/BENCH_WORKBENCH.md](https://github.com/metask-ai/metacodes-bench/blob/main/bench/BENCH_WORKBENCH.md#other-harnesses)).
 - **AgentCore: a teammate in its own worktree has the lead's skills.** A
   Session opened in a git worktree of the lead's repository can bind the
   lead's Skill catalog. The lead's configured MCP
@@ -890,7 +892,7 @@ installer again.
   tool calls and reasoning up to then, and its turns, tool calls and tokens
   come from the events already streamed. Before, such a trial showed a single
   marker step with one turn and no tool calls
-  ([bench/harbor/README.md](bench/harbor/README.md)).
+  ([bench/harbor/README.md](https://github.com/metask-ai/metacodes-bench/blob/main/bench/harbor/README.md)).
 
 ## 0.16.0 — 2026-12-05
 
@@ -938,13 +940,13 @@ installer again.
   HTTP requests using the connection's authenticated sandbox identity;
   existing clients retain their default access. Gateway setup also preserves
   the container's system DNS resolver
-  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#sandbox-policies)).
+  ([bench/BENCH_WORKBENCH.md](https://github.com/metask-ai/metacodes-bench/blob/main/bench/BENCH_WORKBENCH.md#sandbox-policies)).
 
 - **Bench's TLS cache gateway accepts standard proxy authentication.**
   containerd and other Go proxy clients can use Basic authentication with
   the existing gateway token, while OpenSandbox keeps using Bearer.
   Both enter the same domain routing and private-address restrictions
-  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#opensandbox-sandboxes-through-the-gateway)).
+  ([bench/BENCH_WORKBENCH.md](https://github.com/metask-ai/metacodes-bench/blob/main/bench/BENCH_WORKBENCH.md#opensandbox-sandboxes-through-the-gateway)).
 
 - **`metacodes import` brings in sessions from other agents.**
   `metacodes import <claude-code|codex|workbuddy|dsh> <session-file>` turns a
@@ -1631,7 +1633,7 @@ installer again.
   suites, harness adapters, tests and documentation were under
   `scripts/eval/harbor`, `scripts/eval/tests` and `doc/`; they are now
   `bench/harbor`, `bench/tests` and
-  [bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md), and Python entry
+  [bench/BENCH_WORKBENCH.md](https://github.com/metask-ai/metacodes-bench/blob/main/bench/BENCH_WORKBENCH.md), and Python entry
   points are `python3 -m bench.harbor.<module>`. `metacodes bench`, its
   state directory and stored results are unchanged. A node now loads its
   agents from `bench.harbor`, so SSH executors need

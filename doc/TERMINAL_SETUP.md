@@ -3,22 +3,37 @@
 In the metacodes prompt, Enter submits and Shift+Enter starts a new line;
 Ctrl+Enter starts one too where the terminal reports it apart from Enter. A
 terminal can only report Shift+Enter when it tells it apart from Enter, and
-not every terminal does. When the footer says `\ + ⏎ for newline`, Shift+Enter
-submits in this terminal; ending a line with `\` and pressing Enter inserts the
-line break instead. `/terminal-setup` (or `metacodes terminal-setup`) fixes
-that where the terminal's own settings can. Further down: [selecting text with
+not every terminal does. Ctrl+J starts a new line with no setup: a terminal
+sends it as the line feed byte (`0a`), which is not the byte Enter sends
+(`0d`). Ctrl+M sends `0d` and submits. When the footer says
+`\ + ⏎ for newline`, Shift+Enter submits in this terminal; Ctrl+J inserts the
+line break, and so does ending a line with `\` and pressing Enter.
+`/terminal-setup` (or `metacodes terminal-setup`) makes Shift+Enter work where
+the terminal's own settings can. Further down: [selecting text with
 the mouse](#selecting-text-with-the-mouse) while metacodes runs,
 [multiplexers and remote sessions](#multiplexers-and-remote-sessions) (tmux,
 GNU screen, Zellij, mosh, SSH), and [stopping it and dumb
 terminals](#stopping-it-and-dumb-terminals).
 
-| Terminal | Shift+Enter without setup | What `/terminal-setup` does |
-| --- | --- | --- |
-| iTerm2, WezTerm, Ghostty, kitty, Warp | newline (metacodes turns on the Kitty keyboard protocol) | nothing; says so |
-| Other terminals that answer the keyboard-protocol query at startup | newline | nothing; says so (in the TUI, which has the answer) |
-| Apple Terminal | submits | maps Shift+Return in the default profile |
-| VS Code, Cursor, Windsurf, VSCodium, other VS Code builds | submits | adds a `keybindings.json` entry |
-| tmux, anything else | depends on the terminal | explains the manual setup; changes nothing |
+| Terminal | Shift+Enter without setup | Ctrl+J | What `/terminal-setup` does |
+| --- | --- | --- | --- |
+| iTerm2, WezTerm, Ghostty, kitty, Warp | newline (metacodes turns on the Kitty keyboard protocol) | newline | nothing; says so |
+| Other terminals that answer the keyboard-protocol query at startup | newline | newline | nothing; says so (in the TUI, which has the answer) |
+| Apple Terminal | submits | newline | maps Shift+Return in the default profile |
+| VS Code, Cursor, Windsurf, VSCodium, other VS Code builds | submits | newline where the editor passes the key on (see below) | adds a `keybindings.json` entry |
+| tmux, anything else | depends on the terminal | newline | explains the manual setup; changes nothing |
+
+A line feed reaches the prompt as a line break however it arrives: typed as
+Ctrl+J, sent by a terminal for Shift+Enter (Warp does without the keyboard
+protocol), or written to the terminal by a script. A script that drives the
+prompt ends a message with a carriage return (`\r`, what Enter sends), not
+with `\n`. Line input is unchanged: a piped line, and a line typed on a dumb
+terminal, still end at the line feed and are sent.
+
+VS Code binds Ctrl+J to View: Toggle Panel on Windows and Linux, and its
+terminal keeps the keys of that command for the editor, so there Ctrl+J may
+not reach metacodes until the binding is changed (inferred from VS Code's
+default settings, not measured).
 
 Both setups make Shift+Enter send Esc followed by Return (`ESC CR`, the bytes
 `1b 0d`), which metacodes reads as a newline. It is the sequence Claude Code's
@@ -162,7 +177,8 @@ quit Terminal and run `defaults import com.apple.Terminal <backup>`; for
 
 ## Other terminals
 
-Bind Shift+Enter in the terminal's own settings to send `ESC CR` (often written
+Ctrl+J starts a new line as it is. For Shift+Enter, bind it in
+the terminal's own settings to send `ESC CR` (often written
 `\e\r` or `\u001b\r`). For Alacritty (`alacritty.toml`):
 
 ```toml
@@ -177,7 +193,7 @@ keys: set `extended-keys on` (see [tmux](#tmux) below). metacodes reads both
 forms tmux sends them in, its default `ESC [27;2;13~` and the CSI u form
 `ESC [13;2u` of `extended-keys-format csi-u`. metacodes cannot see that
 setting, so inside tmux the footer says `\ + ⏎ for newline` even when tmux
-forwards the keys.
+forwards the keys. Ctrl+J needs none of this: tmux passes it on as it is.
 
 ## Turning the keyboard protocol off
 
