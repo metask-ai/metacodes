@@ -6,6 +6,7 @@ const util_time = @import("metacodes-internal").util.time;
 const platform = @import("metacodes-internal").platform;
 const feedback = @import("feedback.zig");
 const feedback_send = @import("feedback_send.zig");
+const resume_hint = @import("resume_hint.zig");
 
 const usage =
     \\usage: metacodes feedback reproduce <FB-id | report.zip> [--no-resume]
@@ -18,7 +19,16 @@ const usage =
     \\
 ;
 
-pub fn run(args: anytype, gpa: std.mem.Allocator, io: std.Io, state_root: []const u8, sessions_root: []const u8) u8 {
+pub fn run(
+    args: anytype,
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    state_root: []const u8,
+    sessions_root: []const u8,
+    explicit_state_dir: ?[]const u8,
+    explicit_sessions_dir: ?[]const u8,
+    command_name: []const u8,
+) u8 {
     const action = args.next() orelse {
         std.debug.print("{s}", .{usage});
         return 2;
@@ -68,7 +78,13 @@ pub fn run(args: anytype, gpa: std.mem.Allocator, io: std.Io, state_root: []cons
     std.debug.print("{s}", .{restored.summary});
     std.debug.print("Restored as session {s} in {s}\n", .{ restored.session_id, restored.session_dir });
     const json_path = restored_json orelse {
-        std.debug.print("Resume it with: metacodes --resume {s}\n", .{restored.session_id});
+        var hint_buf: [std.fs.max_path_bytes * 4 + 256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&hint_buf);
+        resume_hint.writeResumeCommand(&w, command_name, explicit_state_dir, explicit_sessions_dir, restored.session_id, null) catch {
+            std.debug.print("Resume it with: {s} --resume {s}\n", .{ command_name, restored.session_id });
+            return 0;
+        };
+        std.debug.print("Resume it with: {s}\n", .{w.buffered()});
         return 0;
     };
     const restored_line = std.json.Stringify.valueAlloc(arena, RestoredSession{

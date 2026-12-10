@@ -530,6 +530,7 @@ pub const ToolContext = struct {
     /// Empty means persistence/recovery is unavailable and projection must
     /// return an explicit non-recoverable fallback envelope.
     artifact_root: []const u8 = "",
+    earlier_artifact_root: []const u8 = "",
     /// This turn's byte budget for model-visible results, derived once by
     /// `agent_loop` from the provider context window and shared with
     /// `result_projection`. A tool that bounds its own output sizes it from

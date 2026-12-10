@@ -517,7 +517,12 @@ fn two_state_dirs_share_saved_sessions_via_sessions_dir() {
         .into_iter()
         .flatten()
         .flatten()
-        .any(|p| p.path().join(&session_id).join("transcript.jsonl").is_file());
+        .any(|p| {
+            p.path()
+                .join(&session_id)
+                .join("transcript.jsonl")
+                .is_file()
+        });
     assert!(!state_a_has_transcript);
 
     let mut spec_b = kernel_spawn(&provider, state_b.path(), Some(&session_id));
@@ -538,6 +543,11 @@ fn two_state_dirs_share_saved_sessions_via_sessions_dir() {
         .into_iter()
         .flatten()
         .flatten()
-        .any(|p| p.path().join(&session_id).join("transcript.jsonl").is_file());
+        .any(|p| {
+            p.path()
+                .join(&session_id)
+                .join("transcript.jsonl")
+                .is_file()
+        });
     assert!(!state_b_has_transcript);
 }

@@ -10,7 +10,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, TypedDict
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, TypedDict, Union
 
 from . import _native as n
 
@@ -343,9 +343,18 @@ class Runtime:
         host_tools: Sequence[Tool] = (),
         library: Optional[str] = None,
         preview: bool = False,
+        sessions_dir: Optional[Union[str, os.PathLike[str]]] = None,
     ) -> None:
         if not isinstance(preview, bool):
             raise TypeError("preview must be a boolean")
+        resolved_sessions_dir: Optional[str] = None
+        if sessions_dir is not None:
+            if isinstance(sessions_dir, os.PathLike):
+                sessions_dir = os.fspath(sessions_dir)
+            if not isinstance(sessions_dir, str):
+                raise TypeError("sessions_dir must be a string or path")
+            if sessions_dir:
+                resolved_sessions_dir = str(Path(sessions_dir).resolve())
         tools = tuple(dict.fromkeys((*tools, "ExecuteCode"))) if preview else tools
         unknown = [name for name in tools if name not in n.BUILTIN_TOOLS]
         if unknown:
@@ -382,6 +391,10 @@ class Runtime:
             array = self._arena.keep((n.HostTool * len(tool_structs))(*tool_structs))
             config.host_tools = array
             config.host_tool_count = len(tool_structs)
+        if resolved_sessions_dir is not None:
+            settings = n.RuntimeSettings(struct_size=ctypes.sizeof(n.RuntimeSettings))
+            settings.sessions_dir = self._arena.view(resolved_sessions_dir)
+            config.settings = ctypes.pointer(self._arena.keep(settings))
         handle = ctypes.c_void_p()
         diagnostic = n.OwnedBytes()
         status = self._lib.api.runtime.contents.create(
@@ -589,6 +602,7 @@ class Session:
         workspace_home: Optional[str] = None,
         new_session_id: str = "",
         initial_goal_json: str = "",
+        persist_transcript: bool = False,
         diagnostic_events: bool = False,
         extended_events: bool = False,
         has_pending_input: Optional[Callable[[Dict[str, Any]], bool]] = None,
@@ -603,6 +617,8 @@ class Session:
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_ui_request: Optional[Callable[[UiRequest], Optional[Dict[str, Any]]]] = None,
     ) -> None:
+        if not isinstance(persist_transcript, bool):
+            raise TypeError("persist_transcript must be a boolean")
         if not isinstance(diagnostic_events, bool) or not isinstance(extended_events, bool):
             raise TypeError("diagnostic_events and extended_events must be booleans")
         if has_pending_input is not None and not callable(has_pending_input):
@@ -678,6 +694,7 @@ class Session:
         config.host = ctypes.pointer(host)
         config.model = arena.view(model)
         config.new_session_id = arena.view(new_session_id)
+        config.persist_transcript = 1 if persist_transcript else 0
 
         self._event_fn = n.OnEventFn(self._event)
         self._ui_fn = n.OnUiRequestFn(self._ui_request)

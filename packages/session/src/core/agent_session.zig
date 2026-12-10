@@ -850,6 +850,16 @@ pub const ArtifactStoreConfig = union(enum) {
             .saved_session => |dir| transcript_mod.sessionDir(allocator, dir.state_root, dir.cwd, session_id),
         };
     }
+
+    fn resolveEarlierRoot(
+        self: ArtifactStoreConfig,
+        allocator: std.mem.Allocator,
+        workspace: workspace_mod.WorkspacePolicy,
+        session_id: SessionId,
+    ) ![]u8 {
+        if (self != .saved_session or workspace.state_root.len == 0) return allocator.dupe(u8, "");
+        return (ArtifactStoreConfig{ .session_under_workspace_home = {} }).resolve(allocator, workspace, session_id);
+    }
 };
 
 /// Optional active-Run durability for the embedded Session. Ephemeral is the
@@ -1980,6 +1990,7 @@ pub const AgentSession = struct {
     worktree_history: ?std.heap.ArenaAllocator = null,
     worktree_stack: std.ArrayList(WorktreeFrame) = .empty,
     artifact_root: []u8,
+    earlier_artifact_root: []u8,
     run_journal_root: []u8,
     /// `RunJournalConfig.resolveEarlierRoot`: a journal found there is settled
     /// and moved aside before a Run opens `run_journal_root`.
@@ -2389,6 +2400,8 @@ pub const AgentSession = struct {
         errdefer conversation.deinit();
         const artifact_root = try config.artifact_store.resolve(allocator, workspace, session_id);
         errdefer allocator.free(artifact_root);
+        const earlier_artifact_root = try config.artifact_store.resolveEarlierRoot(allocator, workspace, session_id);
+        errdefer allocator.free(earlier_artifact_root);
         const run_journal_root = try config.run_journal.resolve(allocator, workspace, session_id);
         errdefer allocator.free(run_journal_root);
         if (config.run_journal.enabled()) try util_fs.mkdirParents(run_journal_root);
@@ -2426,6 +2439,7 @@ pub const AgentSession = struct {
             .conversation = conversation,
             .workspace = workspace,
             .artifact_root = artifact_root,
+            .earlier_artifact_root = earlier_artifact_root,
             .metask_ledger = config.metask_ledger,
             .run_journal_root = run_journal_root,
             .earlier_run_journal_root = earlier_run_journal_root,
@@ -2786,6 +2800,7 @@ pub const AgentSession = struct {
         self.model_capabilities.deinit();
         if (self.last_prompt_manifest) |*manifest| manifest.deinit();
         allocator.free(self.artifact_root);
+        allocator.free(self.earlier_artifact_root);
         allocator.free(self.run_journal_root);
         allocator.free(self.earlier_run_journal_root);
         if (self.base_url) |url| allocator.free(url);
@@ -3665,6 +3680,7 @@ pub const AgentSession = struct {
             .jobs = registry,
             .session = self.session_id,
             .artifact_root = self.artifact_root,
+            .earlier_artifact_root = self.earlier_artifact_root,
             .result_budget = result_budget.Budget.fromModel(provider.maxInputTokens()),
             .tool_result_metrics = &self.tool_result_metrics,
             .cwd_abs = self.workingRoot(),
@@ -4679,6 +4695,7 @@ pub const AgentSession = struct {
             .home_dir = self.workspace.home,
             .state_root = self.workspace.state_root,
             .artifact_root = self.artifact_root,
+            .earlier_artifact_root = self.earlier_artifact_root,
             .tool_result_metrics = &self.tool_result_metrics,
             .sandbox = self.workspace.sandbox(),
             .parent_model = self.model,

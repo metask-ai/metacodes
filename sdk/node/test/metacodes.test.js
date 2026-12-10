@@ -804,3 +804,68 @@ test('run constraints background callbacks drain through asynchronous lifecycle'
   assert.throws(() => session.describe(), /lifecycle/);
   await closing;
 });
+
+test('sessionsDir option overrides METACODES_SESSIONS_DIR and persists transcripts under sessionsDir', { skip, timeout: TIMEOUT }, (t) => {
+  assert.throws(() => new metacodes.Runtime({ sessionsDir: 123 }), TypeError);
+
+  const root = workspace(t);
+  const stateDir = path.join(root, 'state');
+  const envSessions = path.join(root, 'env-sessions');
+  const explicitSessions = path.join(root, 'explicit-sessions');
+  const otherSessions = path.join(root, 'other-sessions');
+  const workDir = path.join(root, 'work');
+  fs.mkdirSync(workDir, { recursive: true });
+
+  const childScript = [
+    "const assert = require('node:assert/strict');",
+    `const metacodes = require(${JSON.stringify(path.resolve(__dirname, '..'))});`,
+    `const { startMockProvider } = require(${JSON.stringify(path.resolve(__dirname, 'mock_provider.js'))});`,
+    '(async () => {',
+    "  const provider = await startMockProvider([['text', 'persisted under explicit sessionsDir']]);",
+    '  try {',
+    '    const runtime = new metacodes.Runtime({ tools: [], sessionsDir: process.env.TEST_EXPLICIT_SESSIONS });',
+    '    try {',
+    "      const session = runtime.session('mock-model', {",
+    "        baseUrl: provider.baseUrl, apiKey: 'test-key', workspace: process.env.TEST_WORKSPACE, persistTranscript: true,",
+    '      });',
+    "      const result = await session.run('hello explicit sessions');",
+    "      assert.equal(result.text, 'persisted under explicit sessionsDir');",
+    "      assert.equal(result.transcriptOutcome, 'written');",
+    '      assert.throws(() => new metacodes.Runtime({ tools: [], sessionsDir: process.env.TEST_OTHER_SESSIONS }), /INVALID_ARGUMENT/);',
+    '    } finally {',
+    '      runtime.close();',
+    '    }',
+    '  } finally {',
+    '    await provider.close();',
+    '  }',
+    '})().catch((err) => { console.error(err); process.exit(1); });',
+  ].join('\n');
+
+  const res = spawnSync(process.execPath, ['-e', childScript], {
+    env: {
+      ...process.env,
+      METACODES_HOME: stateDir,
+      METACODES_SESSIONS_DIR: envSessions,
+      TEST_EXPLICIT_SESSIONS: explicitSessions,
+      TEST_OTHER_SESSIONS: otherSessions,
+      TEST_WORKSPACE: workDir,
+    },
+    encoding: 'utf8',
+    timeout: TIMEOUT,
+  });
+  assert.equal(res.status, 0, `stdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+
+  const findTranscripts = (dir) => {
+    if (!fs.existsSync(dir)) return [];
+    const found = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) found.push(...findTranscripts(full));
+      else if (entry.name === 'transcript.jsonl') found.push(full);
+    }
+    return found;
+  };
+  assert.equal(findTranscripts(path.join(explicitSessions, 'projects')).length, 1);
+  assert.equal(fs.existsSync(path.join(envSessions, 'projects')), false);
+  assert.equal(fs.existsSync(path.join(stateDir, 'projects')), false);
+});

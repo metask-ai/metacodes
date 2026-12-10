@@ -1644,6 +1644,9 @@ pub const App = struct {
 
     fn appendTeammateArgs(ctx: *anyopaque, arena: std.mem.Allocator, out: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
         const app: *App = @ptrCast(@alignCast(ctx));
+        if (app.sessionsRoot().len > 0) {
+            try out.appendSlice(arena, &.{ "--sessions-dir", try arena.dupe(u8, app.sessionsRoot()) });
+        }
         return app.appendTeammateRouteArgs(arena, out);
     }
 

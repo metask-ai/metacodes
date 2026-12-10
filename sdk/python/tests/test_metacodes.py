@@ -1136,6 +1136,68 @@ class PythonSdkTest(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             _native.load("/nonexistent/libmetask_agentcore.so")
 
+    def test_sessions_dir_option_overrides_env_and_persists_transcripts(self) -> None:
+        with self.assertRaises(TypeError):
+            metacodes.Runtime(sessions_dir=123)  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory(prefix="metacodes-py-sessions-") as raw_tmp:
+            tmp = Path(raw_tmp).resolve()
+            state_dir = tmp / "state"
+            env_sessions = tmp / "env-sessions"
+            explicit_sessions = tmp / "explicit-sessions"
+            other_sessions = tmp / "other-sessions"
+            workspace = tmp / "workspace"
+            workspace.mkdir()
+
+            script = "\n".join([
+                "import os, sys",
+                "from pathlib import Path",
+                "if os.environ.get('METACODES_PY_SDK_TEST_INSTALLED') != '1':",
+                f"    sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'src')!r})",
+                f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})",
+                "import metacodes",
+                "from mock_provider import MockProvider",
+                "explicit_sessions = Path(os.environ['TEST_EXPLICIT_SESSIONS'])",
+                "other_sessions = Path(os.environ['TEST_OTHER_SESSIONS'])",
+                "workspace = os.environ['TEST_WORKSPACE']",
+                "with MockProvider([('text', 'persisted under explicit sessions_dir')]) as provider:",
+                "    with metacodes.Runtime(tools=(), sessions_dir=explicit_sessions) as runtime:",
+                "        session = runtime.session(",
+                "            'mock-model',",
+                "            base_url=provider.base_url,",
+                "            api_key='test-key',",
+                "            workspace=workspace,",
+                "            persist_transcript=True,",
+                "        )",
+                "        result = session.run('hello explicit sessions')",
+                "        assert result.text == 'persisted under explicit sessions_dir', result",
+                "        assert result.transcript_outcome == 'written', result.transcript_outcome",
+                "        try:",
+                "            metacodes.Runtime(tools=(), sessions_dir=other_sessions)",
+                "            raise AssertionError('conflicting sessions_dir should fail')",
+                "        except metacodes.AgentCoreError:",
+                "            pass",
+            ])
+            env = os.environ.copy()
+            env["METACODES_HOME"] = str(state_dir)
+            env["METACODES_SESSIONS_DIR"] = str(env_sessions)
+            env["TEST_EXPLICIT_SESSIONS"] = str(explicit_sessions)
+            env["TEST_OTHER_SESSIONS"] = str(other_sessions)
+            env["TEST_WORKSPACE"] = str(workspace)
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+            transcripts = list((explicit_sessions / "projects").rglob("transcript.jsonl"))
+            self.assertEqual(len(transcripts), 1)
+            self.assertFalse((env_sessions / "projects").exists())
+            self.assertFalse((state_dir / "projects").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

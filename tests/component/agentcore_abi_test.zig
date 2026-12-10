@@ -29350,6 +29350,16 @@ fn createRuntimeWithRoots(
     sessions_dir: []const u8,
     writer_product: []const u8,
 ) !*wire.RuntimeHandle {
+    return createRuntimeWithRootsAndBuiltins(api, state_dir, sessions_dir, writer_product, &.{});
+}
+
+fn createRuntimeWithRootsAndBuiltins(
+    api: sdk.Api,
+    state_dir: []const u8,
+    sessions_dir: []const u8,
+    writer_product: []const u8,
+    builtin_tools: []const wire.BytesViewV1,
+) !*wire.RuntimeHandle {
     var settings = runtimeSettings();
     settings.state_dir = sdk.bytesView(state_dir);
     settings.sessions_dir = sdk.bytesView(sessions_dir);
@@ -29357,6 +29367,8 @@ fn createRuntimeWithRoots(
     var cfg = std.mem.zeroes(wire.RuntimeConfigV1);
     cfg.struct_size = @sizeOf(wire.RuntimeConfigV1);
     cfg.settings = &settings;
+    cfg.builtin_tools = if (builtin_tools.len == 0) null else builtin_tools.ptr;
+    cfg.builtin_tool_count = builtin_tools.len;
     var rt: ?*wire.RuntimeHandle = null;
     var diag = std.mem.zeroes(wire.OwnedBytesV1);
     defer api.bufferRelease()(&diag);
@@ -29591,6 +29603,122 @@ test "L2 RuntimeSettingsV1.sessions_dir separates saved sessions and artifacts f
         try std.testing.expectEqual(@as(usize, 1), listed_solo_after.get("sessions").?.array.items.len);
         try std.testing.expectEqualStrings(solo_sid, listed_solo_after.get("sessions").?.array.items[0].object.get("session_id").?.string);
     }
+}
+
+test "L2 sessions_dir upgrade: restored session reads and greps legacy rev 33 tool-result blobs under state_dir while keeping other sessions isolated" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "upgrade-state" });
+    const sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "upgrade-sessions" });
+    try core.util_fs.mkdirParents(state_dir);
+    try core.util_fs.mkdirParents(sessions_dir);
+
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "c494c494c494c494c4940001";
+    const other_sid_text = "c494c494c494c494c4940002";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const saved_session_dir = try core.transcript.sessionDir(arena, .{ .path = sessions_dir }, workspace, sid);
+    const legacy_session_dir = try std.fs.path.join(arena, &.{ state_dir, "agentcore", "sessions", sid_text });
+    const other_legacy_session_dir = try std.fs.path.join(arena, &.{ state_dir, "agentcore", "sessions", other_sid_text });
+
+    const legacy_payload = "legacy-rev33-artifact-line-494\nsecond-line-494\n";
+    const other_payload = "other-session-secret-blob-494\n";
+    const legacy_receipt = try core.tool_result_artifact.persist(arena, legacy_session_dir, legacy_payload);
+    const other_receipt = try core.tool_result_artifact.persist(arena, other_legacy_session_dir, other_payload);
+
+    const read_legacy_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_rl\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"rl1\",\"name\":\"ReadArtifact\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"offset\\\":0,\\\"limit\\\":128}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{legacy_receipt.sha256},
+    );
+    const grep_legacy_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_gl\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"gl1\",\"name\":\"Grep\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"pattern\\\":\\\"legacy-rev33-artifact-line-494\\\"}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{legacy_receipt.sha256},
+    );
+    const read_other_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_ro\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"ro1\",\"name\":\"ReadArtifact\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"offset\\\":0,\\\"limit\\\":128}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{other_receipt.sha256},
+    );
+
+    var server = try harness.MockServer.startCassette(&.{
+        FINAL_SSE,
+        read_legacy_sse,
+        FINAL_SSE,
+        grep_legacy_sse,
+        FINAL_SSE,
+        read_other_sse,
+        FINAL_SSE,
+    }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    const builtin_tools = [_]wire.BytesViewV1{sdk.bytesView("Grep")};
+    const rt = try createRuntimeWithRootsAndBuiltins(fixture.api, state_dir, sessions_dir, "upgrade-product", &builtin_tools);
+    defer destroyRuntimeHandle(fixture.api, rt);
+
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("ReadArtifact"), sdk.bytesView("Grep") };
+    {
+        var session_seed: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            try openTranscriptSessionWithIds(&fixture, rt, url, workspace, 1, "", sid_text, &tools, &session_seed),
+        );
+        defer destroyTranscriptSession(&fixture, &session_seed);
+        try runTranscriptText(&fixture, session_seed, 1, "seed-legacy-session");
+        destroyTranscriptSession(&fixture, &session_seed);
+    }
+
+    try std.testing.expect(!pathExists(try std.fs.path.join(arena, &.{ saved_session_dir, "tool-results" })));
+
+    {
+        var session_restored: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            try openTranscriptSessionWithTools(&fixture, rt, url, workspace, 1, sid_text, &tools, &session_restored),
+        );
+        defer destroyTranscriptSession(&fixture, &session_restored);
+        try runTranscriptText(&fixture, session_restored, 1, "read-legacy-blob");
+        try runTranscriptText(&fixture, session_restored, 2, "grep-legacy-blob");
+        try runTranscriptText(&fixture, session_restored, 3, "read-other-session-blob");
+        destroyTranscriptSession(&fixture, &session_restored);
+    }
+
+    const req_after_read = server.requestAt(2).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, req_after_read, "legacy-rev33-artifact-line-494") != null);
+
+    const req_after_grep = server.requestAt(4).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, req_after_grep, "gl1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req_after_grep, "1:legacy-rev33-artifact-line-494") != null);
+
+    const req_after_other = server.requestAt(6).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, req_after_other, "other-session-secret-blob-494") == null);
+    try std.testing.expect(std.mem.indexOf(u8, req_after_other, "ArtifactNotFound") != null);
+    const copied_legacy_blob = try std.fmt.allocPrint(arena, "{s}/tool-results/sha256/{s}.blob", .{ saved_session_dir, legacy_receipt.sha256 });
+    try std.testing.expect(!pathExists(copied_legacy_blob));
 }
 
 const RestoreEntry = enum { initialize, restore };

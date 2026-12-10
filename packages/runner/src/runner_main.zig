@@ -46,7 +46,7 @@ pub fn main(init: std.process.Init) !void {
     startup.recordForwardedCommand(allocator);
     @import("feedback.zig").build = .{ .commit = build_options.commit, .dirty = build_options.dirty };
     const leading_state_dir = startup.begin(init, allocator);
-    if (kernel_commands.run(init, allocator, leading_state_dir.consumed, startKernelForCommand)) |code| {
+    if (kernel_commands.run(init, allocator, leading_state_dir, startKernelForCommand)) |code| {
         std.process.exit(code);
     }
     var headless: Headless = .{};

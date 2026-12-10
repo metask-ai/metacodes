@@ -375,6 +375,7 @@ metacodes-core.agent_loop.Options.path_aliases: []const tools_common.PathAlias =
 metacodes-core.agent_loop.Options.home_dir: []const u8 = ""
 metacodes-core.agent_loop.Options.state_root: []const u8 = ""
 metacodes-core.agent_loop.Options.artifact_root: []const u8 = ""
+metacodes-core.agent_loop.Options.earlier_artifact_root: []const u8 = ""
 metacodes-core.agent_loop.Options.metask_ledger_protocol: ?[]const u8 = null
 metacodes-core.agent_loop.Options.tool_result_metrics: ?*@import("tool_result_metrics.zig").Metrics = null
 metacodes-core.agent_loop.Options.output_ledger: ?*@import("output_semantics.zig").Ledger = null
@@ -841,6 +842,7 @@ metacodes-core.agent_session.AgentSession.working_root: std.atomic.Value(?*const
 metacodes-core.agent_session.AgentSession.worktree_history: ?std.heap.ArenaAllocator = null
 metacodes-core.agent_session.AgentSession.worktree_stack: std.ArrayList(WorktreeFrame) = .empty
 metacodes-core.agent_session.AgentSession.artifact_root: []u8
+metacodes-core.agent_session.AgentSession.earlier_artifact_root: []u8
 metacodes-core.agent_session.AgentSession.run_journal_root: []u8
 metacodes-core.agent_session.AgentSession.earlier_run_journal_root: []u8
 metacodes-core.agent_session.AgentSession.run_control: RunControlConfig
@@ -1413,6 +1415,7 @@ metacodes-core.subagent.ChildEnvironment.home_dir: []const u8 = ""
 metacodes-core.subagent.ChildEnvironment.additional_dirs: []const []const u8 = &.{}
 metacodes-core.subagent.ChildEnvironment.state_root: []const u8 = ""
 metacodes-core.subagent.ChildEnvironment.artifact_root: []const u8 = ""
+metacodes-core.subagent.ChildEnvironment.earlier_artifact_root: []const u8 = ""
 metacodes-core.subagent.ChildEnvironment.tool_result_metrics: ?*@import("tool_result_metrics.zig").Metrics = null
 metacodes-core.subagent.ChildEnvironment.file_change_journal: ?*@import("file_change.zig").Journal = null
 metacodes-core.subagent.ChildEnvironment.kg: ?*@import("client.zig").KgClient = null
@@ -9836,6 +9839,7 @@ metacodes-core.tools.ToolContext.additional_dirs: []const []const u8 = &.{}
 metacodes-core.tools.ToolContext.home_dir: []const u8 = ""
 metacodes-core.tools.ToolContext.state_root: []const u8 = ""
 metacodes-core.tools.ToolContext.artifact_root: []const u8 = ""
+metacodes-core.tools.ToolContext.earlier_artifact_root: []const u8 = ""
 metacodes-core.tools.ToolContext.result_budget: @import("result_budget.zig").Budget = .floor
 metacodes-core.tools.ToolContext.tool_result_metrics: ?*@import("tool_result_metrics.zig").Metrics = null
 metacodes-core.tools.ToolContext.file_change_journal: ?*@import("file_change.zig").Journal = null

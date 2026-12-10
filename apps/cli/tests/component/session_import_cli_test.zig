@@ -136,7 +136,34 @@ test "metacodes import run under another command name names that command in the 
     };
     const list = try core.transcript.listSessions(case.work, .{ .path = case.state }, a);
     try testing.expectEqual(@as(usize, 1), list.len);
-    const hint = try std.fmt.allocPrint(a, "resume it here with: mc --resume {s}\n", .{list[0].id});
+    const hint = try std.fmt.allocPrint(a, "resume it here with: mc --state-dir {s} --resume {s}\n", .{ case.state, list[0].id });
+    try testing.expect(std.mem.indexOf(u8, out.stdout, hint) != null);
+}
+
+test "metacodes --sessions-dir import writes to sessions dir and prints shell-quoted resume hint" {
+    var case: Case = undefined;
+    if (!try case.init()) return error.SkipZigTest;
+    defer case.deinit();
+    const a = case.arena_state.allocator();
+    try case.tmp.dir.writeFile(testing.io, .{ .sub_path = "rollout.jsonl", .data = CODEX_ROLLOUT });
+    const rollout = try std.fs.path.join(a, &.{ case.root, "rollout.jsonl" });
+    try case.tmp.dir.createDirPath(testing.io, "shared sessions");
+    const sessions = try std.fs.path.join(a, &.{ case.root, "shared sessions" });
+
+    const out = try case.run(&.{ "--sessions-dir", sessions, "import", "codex", rollout });
+    testing.expectEqual(@as(i32, 0), out.exit_code) catch |err| {
+        std.debug.print("stdout:\n{s}\nstderr:\n{s}\n", .{ out.stdout, out.stderr });
+        return err;
+    };
+    const in_sessions = try core.transcript.listSessions(case.work, .{ .path = sessions }, a);
+    try testing.expectEqual(@as(usize, 1), in_sessions.len);
+    const in_state = try core.transcript.listSessions(case.work, .{ .path = case.state }, a);
+    try testing.expectEqual(@as(usize, 0), in_state.len);
+    const hint = try std.fmt.allocPrint(
+        a,
+        "resume it here with: metacodes --state-dir {s} --sessions-dir '{s}' --resume {s}\n",
+        .{ case.state, sessions, in_sessions[0].id },
+    );
     try testing.expect(std.mem.indexOf(u8, out.stdout, hint) != null);
 }
 
