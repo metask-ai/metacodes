@@ -10,6 +10,14 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+A bug-fix release, mainly for Windows. In 0.18.0 the default interface on
+Windows could not scroll back through the conversation with the mouse wheel
+and drew without colour; both are fixed, and a drag copies and a right-click
+pastes there as well. It also fixes the model picker briefly listing Claude
+models to a Metask sign-in, slash commands typed during a reply waiting for
+it to end, and several install and Windows path problems, and removes vim
+mode. Upgrade with `metacodes update` or by running the installer again.
+
 ### Fixed
 
 - **Windows: the mouse wheel scrolls the conversation in the default
@@ -105,8 +113,9 @@ status, compatibility boundaries, and entry points are defined by
   and `Ctrl+R` asks again. The built-in models are listed only when Metask
   also has an API key; API-key routes and OpenRouter are unchanged
   ([doc/API.md](doc/API.md), #1353).
-- **Shift+Enter inserts a newline in `metacodes-tui` inside tmux, and in an
-  xterm that answers the keyboard-protocol query.** The default interface
+- **Shift+Enter now also inserts a newline in `metacodes-tui` inside tmux
+  with `extended-keys on`, and in an xterm that answers the keyboard-protocol
+  query.** The default interface
   now turns on xterm modifyOtherKeys (`ESC [>4;2m`) together with the Kitty
   keyboard protocol, where the built-in interface does, and turns it off
   again on exit, on a signal and after a panic;
