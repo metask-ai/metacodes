@@ -20578,16 +20578,20 @@ test "L2 transcript: Run, compact and rewind report transcript write success, in
 
     const is_windows = @import("builtin").os.tag == .windows;
     const use_readonly = !is_windows and std.c.geteuid() != 0;
-    const expected_error_code = if (use_readonly) wire.TRANSCRIPT_ERROR_PERMISSION_DENIED else wire.TRANSCRIPT_ERROR_PATH_NOT_FOUND;
-    const expected_error_name = if (use_readonly) "permission_denied" else "path_not_found";
+    const expected_error_code = if (use_readonly or is_windows) wire.TRANSCRIPT_ERROR_PERMISSION_DENIED else wire.TRANSCRIPT_ERROR_IO;
+    const expected_error_name = if (use_readonly or is_windows) "permission_denied" else "io_error";
     const dir_z = try arena.dupeZ(u8, dir);
+    const meta_tmp = try std.fmt.allocPrint(arena, "{s}/meta.json.tmp", .{dir});
+    const meta_tmp_z = try arena.dupeZ(u8, meta_tmp);
     if (use_readonly) {
         try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(dir_z.ptr, 0o555));
     } else {
-        try core.transcript.deleteSession(arena, .{ .path = fixture.settings.root }, root, sid);
+        try std.testing.expectEqual(@as(c_int, 0), pfs.mkdir(meta_tmp_z.ptr, 0o700));
     }
     defer if (use_readonly) {
         _ = pfs.chmod(dir_z.ptr, 0o700);
+    } else {
+        _ = pfs.rmdir(meta_tmp_z.ptr);
     };
 
     const fail_result = try runTranscriptTextResult(&fixture, session, 2, "turn two fails write");
@@ -20618,7 +20622,7 @@ test "L2 transcript: Run, compact and rewind report transcript write success, in
     if (use_readonly) {
         try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(dir_z.ptr, 0o700));
     } else {
-        try std.Io.Dir.cwd().createDirPath(std.testing.io, dir);
+        try std.testing.expectEqual(@as(c_int, 0), pfs.rmdir(meta_tmp_z.ptr));
     }
 
     const recover_result = try runTranscriptTextResult(&fixture, session, 4, "turn three recovered");

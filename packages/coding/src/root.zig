@@ -88,6 +88,7 @@ pub const core = struct {
     pub const suspend_state = @import("core/suspend_state.zig");
     pub const session_bundle = @import("core/session_bundle.zig");
     pub const session_import = @import("core/session_import.zig");
+    pub const session_lock = @import("core/session_lock.zig");
     pub const system_prompt = @import("core/system_prompt.zig");
     pub const task_store = @import("core/task_store.zig");
     pub const tee_backend = @import("core/tee_backend.zig");

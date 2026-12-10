@@ -84,7 +84,9 @@ test "L2 transcript: openExisting resume 续写不重复已刷盘消息" {
 
     // resume:openExisting(already_flushed=2),再追加 1 条,flush 只写新增
     try conv.appendText(.user, "msg B");
-    var w2 = transcript.Writer.openExisting(a, try a.dupe(u8, dir), "m", 2);
+    const w2_dir = try a.dupe(u8, dir);
+    errdefer a.free(w2_dir);
+    var w2 = try transcript.Writer.openExisting(a, w2_dir, "m", 2);
     w2.flush(&conv);
     w2.deinit();
 
@@ -145,11 +147,12 @@ test "L2 transcript: legacy invalid UTF-8 JSONL is repaired before resume" {
     const raw = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"prev\xe4`\"}]}\n";
     try std.testing.expectEqual(@as(isize, raw.len), pfs.write(fd, raw));
     _ = pfs.close(fd);
-    writer.deinit();
+    defer writer.deinit();
 
     var loaded = Conversation.init(a);
     defer loaded.deinit();
-    try transcript.loadTranscript(&loaded, dir, a);
+    try std.testing.expectError(error.SessionLockFailed, transcript.loadTranscriptForResume(&loaded, home, a, &writer.session_lock));
+    try transcript.loadTranscriptForResume(&loaded, dir, a, &writer.session_lock);
     try std.testing.expectEqualStrings("prev�`", firstText(loaded.messages.items[0]));
 
     // The repaired file is durable: a second load must not depend on the
@@ -213,11 +216,11 @@ test "L2 transcript: torn final JSONL record is atomically discarded" {
     try std.testing.expectEqual(@as(isize, complete.len), pfs.write(fd, complete));
     try std.testing.expectEqual(@as(isize, torn.len), pfs.write(fd, torn));
     _ = pfs.close(fd);
-    writer.deinit();
+    defer writer.deinit();
 
     var loaded = Conversation.init(a);
     defer loaded.deinit();
-    try transcript.loadTranscript(&loaded, dir, a);
+    try transcript.loadTranscriptForResume(&loaded, dir, a, &writer.session_lock);
     try std.testing.expectEqual(@as(usize, 1), loaded.len());
     try std.testing.expectEqualStrings("kept", firstText(loaded.messages.items[0]));
 

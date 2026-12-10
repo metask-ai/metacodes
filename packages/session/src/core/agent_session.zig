@@ -1286,6 +1286,8 @@ pub const RestoredSessionState = struct {
         Overflow,
         InvalidCharacter,
         LockBusy,
+        SessionAlreadyOpen,
+        SessionLockFailed,
         PathTooLong,
         NoParentDir,
         AccessDenied,

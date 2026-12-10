@@ -279,6 +279,7 @@ const DefaultRunHost = struct {
 
     fn open(app: *cc.app_module.App, saved: bool) !DefaultRunHost {
         const a = std.testing.allocator;
+        app.releaseTranscriptWriterForAbi();
         const resources = try cc.web_abi_host.OwnedBackend.create(a);
         resources.backend.abort = &app.abort;
         const session = try openDefaultRunSession(app, saved, resources.callbacks());
