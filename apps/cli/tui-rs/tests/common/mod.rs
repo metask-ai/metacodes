@@ -115,6 +115,12 @@ impl Session {
         cmd.env("LC_ALL", "en_US.UTF-8");
         cmd.env("RUST_BACKTRACE", "0");
         cmd.env("BROWSER", "true");
+        #[cfg(windows)]
+        for name in ["SystemRoot", "windir", "TEMP", "TMP", "ComSpec", "PATHEXT"] {
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
         if !spec.env.iter().any(|(k, _)| k == PLAY_SPLASH) {
             cmd.env("METACODES_NO_STARTUP_ANIMATION", "1");
         }
@@ -186,6 +192,10 @@ impl Session {
                 if self.answers.kitty {
                     replies.extend_from_slice(b"\x1b[?0u");
                 }
+                i += 4;
+                consumed = i;
+            } else if cfg!(windows) && rest.starts_with(b"\x1b[6n") {
+                replies.extend_from_slice(b"\x1b[1;1R");
                 i += 4;
                 consumed = i;
             } else if rest.starts_with(b"\x1b[c") {
@@ -374,6 +384,7 @@ impl Session {
         self.child.process_id()
     }
 
+    #[cfg(unix)]
     pub fn termios_lflag(&self) -> Option<libc::tcflag_t> {
         let fd = self.master.as_raw_fd()?;
         let mut t: libc::termios = unsafe { std::mem::zeroed() };
@@ -613,6 +624,20 @@ impl Driver {
                     let fx = metacodes_tui::app::dispatch(
                         &mut self.state,
                         metacodes_tui::app::Event::TerminalSetupDone(result),
+                        now,
+                    );
+                    self.apply(fx);
+                }
+                Effect::AskNewlineState => {
+                    let root = metacodes_tui::kernel::Kernel::state_root(&self.kernel);
+                    let answer = metacodes_tui::commands::terminal_setup::newline_state(
+                        &mut self.kernel,
+                        root.as_deref(),
+                    );
+                    let now = self.state.clock;
+                    let fx = metacodes_tui::app::dispatch(
+                        &mut self.state,
+                        metacodes_tui::app::Event::NewlineState(answer),
                         now,
                     );
                     self.apply(fx);

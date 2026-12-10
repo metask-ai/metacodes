@@ -1,0 +1,82 @@
+#![cfg(windows)]
+
+mod common;
+
+use std::time::Duration;
+
+use common::*;
+use metacodes_tui::term::newline::NEWLINE_ENV;
+
+const FIRST_FRAME: Duration = Duration::from_secs(12);
+const TYPING_PAUSE: Duration = Duration::from_millis(300);
+const A_KEY: [&str; 2] = ["65;30;97;1;0;1", "65;30;97;0;0;1"];
+const B_KEY: [&str; 2] = ["66;48;98;1;0;1", "66;48;98;0;0;1"];
+const SHIFT_ENTER: [&str; 4] = [
+    "16;42;0;1;16;1",
+    "13;28;13;1;16;1",
+    "13;28;13;0;16;1",
+    "16;42;0;0;0;1",
+];
+const PLAIN_ENTER: [&str; 2] = ["13;28;13;1;0;1", "13;28;13;0;0;1"];
+
+fn key_records(records: &[&str]) -> Vec<u8> {
+    records
+        .iter()
+        .flat_map(|record| format!("\x1b[{record}_").into_bytes())
+        .collect()
+}
+
+fn launch(env: &[(&str, &str)]) -> Session {
+    let (mut spec, dir) = Spawn::demo("await-input\nassistant hello\nend\n", 100, 30);
+    for (name, value) in env {
+        spec.env.push((name.to_string(), value.to_string()));
+    }
+    let mut s = Session::start(spec, dir);
+    assert!(
+        s.try_wait_for(FIRST_FRAME, |s| s.draft_lines() == [""]),
+        "no input box\n{}",
+        s.dump()
+    );
+    s
+}
+
+fn newline_lines(s: &Session) -> Vec<String> {
+    s.lines()
+        .iter()
+        .filter(|l| l.contains("for newline"))
+        .map(|l| l.trim().to_string())
+        .collect()
+}
+
+fn sent_messages(s: &Session) -> Vec<String> {
+    let lines = s.lines();
+    let (first_draft_row, _) = s.input_rows();
+    lines[..first_draft_row.saturating_sub(1)]
+        .iter()
+        .filter(|l| l.starts_with("❯ "))
+        .cloned()
+        .collect()
+}
+
+fn press(s: &mut Session, records: &[&str], draft: &[&str]) {
+    s.send(&key_records(records));
+    let want: Vec<String> = draft.iter().map(|l| l.to_string()).collect();
+    s.wait_for("draft", move |s| s.draft_lines() == want);
+    s.settle(TYPING_PAUSE);
+}
+
+#[test]
+fn a_shift_enter_key_record_is_a_newline_and_moves_the_footer() {
+    let mut s = launch(&[(NEWLINE_ENV, "ctrl-j")]);
+    assert_eq!(newline_lines(&s), ["ctrl + j for newline"], "{}", s.dump());
+    press(&mut s, &A_KEY, &["a"]);
+    press(&mut s, &SHIFT_ENTER, &["a", ""]);
+    press(&mut s, &B_KEY, &["a", "b"]);
+    let hints = newline_lines(&s);
+    assert_eq!(hints.len(), 1, "{}", s.dump());
+    assert!(hints[0].starts_with("shift + "), "{}", s.dump());
+    assert_eq!(sent_messages(&s), Vec::<String>::new(), "{}", s.dump());
+
+    s.send(&key_records(&PLAIN_ENTER));
+    s.wait_for("the message is sent", |s| sent_messages(s) == ["❯ a"]);
+}

@@ -111,6 +111,55 @@ fn keyboard_policy_follows_the_terminal_and_the_multiplexer() {
 }
 
 #[test]
+fn the_handed_newline_state_is_a_key_and_an_optional_reason() {
+    use metacodes_tui::term::newline::Fallback;
+    use metacodes_tui::term::newline::Newline;
+    use metacodes_tui::term::newline::NewlineHint;
+    use metacodes_tui::term::newline::Reason;
+    assert_eq!(Newline::parse("shift-enter"), Some(Newline::ShiftEnter));
+    assert_eq!(
+        Newline::parse("ctrl-j"),
+        Some(Newline::Fallback(Fallback::CtrlJ, None))
+    );
+    assert_eq!(
+        Newline::parse("backslash"),
+        Some(Newline::Fallback(Fallback::Backslash, None))
+    );
+    for (word, reason) in [
+        ("setup-available", Reason::SetupAvailable),
+        ("restart-terminal", Reason::RestartTerminal),
+        ("vscode-remote", Reason::VscodeRemote),
+        ("tmux", Reason::Tmux),
+    ] {
+        assert_eq!(
+            Newline::parse(&format!("ctrl-j:{word}")),
+            Some(Newline::Fallback(Fallback::CtrlJ, Some(reason)))
+        );
+        assert_eq!(
+            Newline::parse(&format!("backslash:{word}")),
+            Some(Newline::Fallback(Fallback::Backslash, Some(reason)))
+        );
+    }
+    assert_eq!(
+        Newline::parse("ctrl-j:a-reason-from-a-newer-launcher"),
+        Some(Newline::Fallback(Fallback::CtrlJ, None))
+    );
+    assert_eq!(
+        Newline::parse("shift-enter:tmux"),
+        Some(Newline::ShiftEnter)
+    );
+    for unknown in ["", "enter", "Ctrl-J", "ctrl-j ", ":tmux"] {
+        assert_eq!(Newline::parse(unknown), None, "{unknown:?}");
+    }
+    let unset = NewlineHint::default();
+    assert_eq!(
+        unset.current(),
+        Newline::Fallback(Fallback::Backslash, None)
+    );
+    assert_eq!(unset.before_first_message(), None);
+}
+
+#[test]
 fn inside_tmux_shift_enter_is_not_promised_as_a_newline() {
     let plain = env_of(&[("TERM", "xterm-kitty")]);
     assert!(plain.shift_enter_newline(true));
