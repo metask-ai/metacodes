@@ -101,6 +101,10 @@ fn runtime_reads_pass_beside_an_active_run_and_session_changes_stay_busy() {
             (Slot::Agents, root.clone()),
             (Slot::McpConfiguration, root.clone()),
             (Slot::Offers, "{}".to_string()),
+            (
+                Slot::ResolveSelection,
+                json!({ "input": "mock-model", "provider": null }).to_string(),
+            ),
             (Slot::KgStatus, cwd.clone()),
         ] {
             let reply = kernel.call(&Call::Json(slot, request));

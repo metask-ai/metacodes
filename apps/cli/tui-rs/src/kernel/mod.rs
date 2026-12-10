@@ -275,6 +275,7 @@ pub enum Slot {
     TeamworkStart,
     ProviderDescribe,
     Offers,
+    ResolveSelection,
     ProviderRemove,
     ProviderSetDefault,
     LoginBegin,
@@ -299,6 +300,7 @@ impl Slot {
                 | Slot::SkillOverrides
                 | Slot::TeamworkSnapshot
                 | Slot::Offers
+                | Slot::ResolveSelection
         )
     }
 }
