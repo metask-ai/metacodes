@@ -25,6 +25,7 @@ from bench.harbor.bench.profiles import (
     authoritative_map,
     current_runs,
     forget_profile_run,
+    item_request_tasks,
     item_runs,
     public as public_profile,
     runs_of,
@@ -206,7 +207,7 @@ def _merge_run(item, name, is_last, views, latest, history=None, pinned=None):
     recorded = item["status"] if is_last else statuses.get(name)
     stopped = (recorded in ("cancelled", "interrupted", "failed", "skipped")
                or view.get("execution_status") in ("cancelled", "interrupted", "failed")
-               or (not is_last and name in resumed))
+               or (not recorded and name in resumed))
     by_task = {}
     for row in view.get("rows") or []:
         by_task.setdefault(row["task"], []).append(row)
@@ -246,12 +247,15 @@ def _item_job(item, views):
         return job
     merged = {}
     _merge_item_runs(item, names, views, merged)
+    active = item["status"] in ("pending", "running")
+    if active:
+        retrying = set(item_request_tasks(item))
+        merged = {key: entry for key, entry in merged.items() if key[2] not in retrying or entry[1] == item.get("run")}
     summary = group_summary({key: group for key, (_, _, group) in merged.items()})
     summary = {k: v for k, v in summary.items() if k not in INTERNAL_SUMMARY_FIELDS}
     last = active_views[-1]
     wall_values = [v["wall_s"] for v in active_views if v.get("wall_s") is not None]
     planned = len(item.get("tasks") or []) * int(item.get("attempts") or 1)
-    active = item["status"] in ("pending", "running")
     return {
         "name": last["name"],
         "planned": planned or last.get("planned"),
@@ -977,8 +981,8 @@ class Workbench:
     def profile_summary(self, record, views) -> Dict[str, Any]:
         value = public_profile(record)
         done, planned = 0, 0
-        for item in value["items"]:
-            job = _item_job(item, views)
+        for item, source in zip(value["items"], record["items"]):
+            job = _item_job(source, views)
             if item.get("resumed_runs") or item.get("previous_runs"):
                 item["result_jobs"] = [
                     {**{k: view.get(k) for k in ("name", "planned", "running", "started_at")},
@@ -1057,6 +1061,7 @@ class Workbench:
         storage = self.library.storage()
         return {"jobs": shown, "job_total": len(jobs), "scope": scope, "profiles": profiles, "runs": runs,
                 "concurrency_setting": self.concurrency_setting(),
+                "global_auto_rerun": bool(self.profiles and self.profiles.global_auto_rerun()),
                 "summary": data.merge_summaries(j["summary"] for j in shown),
                 "pricing": {"schedule": schedule, "label": prices.SCHEDULE_LABELS[schedule],
                             "schedules": list(prices.SCHEDULES)},
@@ -1565,6 +1570,7 @@ class Workbench:
         shared = {item.get("submission") for other in records if other["id"] != record["id"]
                   for item in other.get("items") or []}
         value["batches"] = sorted(shared & {item.get("submission") for item in value["items"]} - {None})
+        value["global_auto_rerun"] = bool(self.profiles and self.profiles.global_auto_rerun())
         value["concurrency_setting"] = self.concurrency_setting()
         return value
 
@@ -1634,6 +1640,39 @@ class Workbench:
         if not self.manager:
             raise ValueError(READ_ONLY)
         return self.profiles.submission_action(profile, submission, action)
+
+    def rerun_invalid(self, profile, model):
+        if not self.manager:
+            raise ValueError(READ_ONLY)
+        self.library.maybe_sync()
+        with self.profiles.lock:
+            record = self.profiles.get(profile)
+            if record is None:
+                raise ValueError("评测配置不存在")
+            names = [name for item in record["items"] if item.get("model") == model for name in item_runs(item)]
+            views = self.aggregate_views(names, self.result_records())
+            latest, _ = latest_results(record, {view["name"]: view for view in views})
+            selected = {}
+            for (_, _, task), (item, _, rows) in latest.items():
+                invalid = rows["counts"]["invalid"] if isinstance(rows, dict) else any(r["status"] == "invalid" for r in rows)
+                if invalid and item["status"] in ITEM_DONE:
+                    selected.setdefault(item["index"], []).append(task)
+            if not selected:
+                raise ValueError("当前模型已结束的评测中没有可重跑的无效题")
+            for item in record["items"]:
+                if item["index"] in selected:
+                    chosen = set(selected[item["index"]])
+                    ordered = [task for task in item.get("tasks") or [] if task in chosen]
+                    ordered += [task for task in selected[item["index"]] if task not in ordered]
+                    self.profiles.prepare_requeue(record, item, ordered, resume=True)
+            self.profiles.save(record)
+        self.profiles.wake()
+        return public_profile(record)
+
+    def set_global_auto_rerun(self, enabled):
+        if not self.manager:
+            raise ValueError(READ_ONLY)
+        return self.profiles.set_global_auto_rerun(enabled)
 
     def _unfinished_tasks(self, item):
         tasks = list(item.get("tasks") or [])

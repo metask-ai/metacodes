@@ -3159,6 +3159,83 @@ ctx.api = async (url) => (String(url).startsWith('/api/profile') ? profilePayloa
         self.assertTrue(result["afterTtftClick"]["expanded"])
         self.assertEqual(result["afterWasteRadar"], {"filter": "timeout", "sort": "tokens-desc"})
 
+    def test_in_place_rerun_runs_stay_owned_in_overview_and_open_in_history(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const summary = {
+  counts: { pass: 1, partial: 0, fail: 0, timeout: 0, invalid: 0, running: 0 },
+  trials: 1, valid: 1, first_valid: 1, one_shot_pass_rate: 1.0,
+};
+const profile = {
+  id: 'p-inplace', name: 'inplace', status: 'running', can_run: true,
+  last_run_at: '2026-12-10T01:00:00Z', profile_version_label: 'v0.18.1',
+  models: ['m1'], features: [], global_auto_rerun: false,
+  summary, by_model: [{ model: 'm1', summary }],
+  by_suite: [{ suite: 'tb', suite_name: 'TB 2.1', summary, by_model: [{ model: 'm1', summary }] }],
+  items: [
+    {
+      index: 0, submission: 's1', suite: 'tb', suite_name: 'TB 2.1', model: 'm1',
+      status: 'pending', run: null, resumed_runs: ['run-resumed'], previous_runs: ['run-prev'],
+      tasks: ['fix-git'],
+    },
+  ],
+};
+const jobsPayload = {
+  can_run: true,
+  global_auto_rerun: false,
+  concurrency_setting: { concurrency: 4, auto: false },
+  profiles: [profile],
+  jobs: [
+    { name: 'run-resumed', model: 'm1', suite_name: 'TB 2.1', running: false },
+    { name: 'run-prev', model: 'm1', suite_name: 'TB 2.1', running: false },
+  ],
+  runs: [
+    { name: 'run-resumed', model: 'm1', suite_name: 'TB 2.1', status: 'finished' },
+    { name: 'run-prev', model: 'm1', suite_name: 'TB 2.1', status: 'finished' },
+  ],
+};
+const posted = [];
+ctx.api = async (url, opt) => {
+  if (url === '/api/jobs' || url.startsWith('/api/jobs?')) return jobsPayload;
+  if (url === '/api/auto-rerun') {
+    posted.push(JSON.parse(JSON.stringify(opt)));
+    jobsPayload.global_auto_rerun = Boolean(opt.enabled);
+    return { global_auto_rerun: jobsPayload.global_auto_rerun };
+  }
+  if (url.startsWith('/api/job?name=')) {
+    const name = decodeURIComponent(url.split('name=')[1].split('&')[0]);
+    return { name, rows: [{ task: 'fix-git', attempt_number: 1, trial: name + '__1', status: 'invalid' }] };
+  }
+  throw new Error('unexpected url: ' + url);
+};
+ctx.render = async () => {};
+(async () => {
+  const root = await vm.runInContext('renderOverview', ctx)();
+  const hasLegacy = walk(root).some((n) => (n.className || '').split(' ').includes('legacy-panel'));
+  const label = walk(root).find((n) => n.tagName === 'label' && n.textContent && n.textContent.includes('全局自动重跑无效的题'));
+  const checkbox = walk(label).find((n) => n.tagName === 'input' && n.attrs && n.attrs.type === 'checkbox');
+  checkbox.checked = true;
+  checkbox.dispatch('change');
+  await new Promise((r) => setTimeout(r, 20));
+  const resumedGroup = await vm.runInContext('historyGroup', ctx)(profile, 'run-resumed', 'fix-git');
+  const prevGroup = await vm.runInContext('historyGroup', ctx)(profile, 'run-prev', 'fix-git');
+  console.log(JSON.stringify({
+    hasLegacy,
+    posted,
+    resumedJob: resumedGroup && resumedGroup.job,
+    resumedAttempts: resumedGroup && resumedGroup.attempts.length,
+    prevJob: prevGroup && prevGroup.job,
+    prevAttempts: prevGroup && prevGroup.attempts.length,
+  }));
+})();
+""")
+        self.assertFalse(result["hasLegacy"])
+        self.assertEqual(result["posted"], [{"enabled": True}])
+        self.assertEqual(result["resumedJob"], "run-resumed")
+        self.assertEqual(result["resumedAttempts"], 1)
+        self.assertEqual(result["prevJob"], "run-prev")
+        self.assertEqual(result["prevAttempts"], 1)
+
 
 class PillarMatrixAndSecurityMetricsTest(unittest.TestCase):
     def setUp(self):
