@@ -1149,7 +1149,7 @@ def rehearse(root: Path, target: str, work: Path, zig: str = "zig", optimize: st
             raise CutError("the rehearsed release was refused:\n  " + "\n  ".join(findings))
         bundle_archives = [p for p in assets_in(dist) if p.name.startswith("metask-agentcore-")]
         if len(bundle_archives) == 1:
-            bundle_root = unpack_locked(bundle_archives[0], lock_of(bundle_archives[0]), work / "unpacked")
+            bundle_root = unpack_locked(bundle_archives[0], lock_of(bundle_archives[0], REPOSITORY), work / "unpacked")
             doctor_findings = verify_install_prefix.run_doctor(bundle_root, release=True, executable="metacodes-runner")
             if doctor_findings:
                 raise CutError("the rehearsed AgentCore runner failed doctor:\n  " + "\n  ".join(doctor_findings))

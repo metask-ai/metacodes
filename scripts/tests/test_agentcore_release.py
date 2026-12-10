@@ -1203,12 +1203,13 @@ class RehearseTest(Tree):
             mock.patch.object(release, "package_languages", return_value=[]),
             mock.patch.object(release, "verify_dist", return_value=[]),
             mock.patch.object(release, "assets_in", return_value=[archive_stub]),
-            mock.patch.object(release, "lock_of", return_value=mock.sentinel.lock),
+            mock.patch.object(release, "lock_of", wraps=lambda archive, repo: mock.sentinel.lock) as lock_mock,
             mock.patch.object(release, "unpack_locked", return_value=unpacked_stub),
             mock.patch.object(release.verify_install_prefix, "run_doctor", return_value=["doctor: formal_kernel match is False"]) as doctor_mock,
         ):
             with self.assertRaisesRegex(common.CutError, "failed doctor"):
                 release.rehearse(self.root, TARGET, work)
+            lock_mock.assert_called_once_with(archive_stub, release.REPOSITORY)
             doctor_mock.assert_called_once_with(unpacked_stub, release=True, executable="metacodes-runner")
 
     def test_lean_kernel_and_runtime_license_changes_move_input_digest(self) -> None:
