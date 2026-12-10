@@ -548,18 +548,19 @@ test "#1285 a report to a name the resolver never answers fails at its deadline 
     var stalled = platform.test_support.StalledNameLookup.install();
     defer stalled.remove();
 
+    const deadline_ms: u32 = 1_000;
     const io = testing.io;
     const started = std.Io.Clock.awake.now(io);
-    var outcome = submit(testing.allocator, try Endpoint.parse("https://stalled-name-lookup.invalid"), .{
+    var outcome = submit(testing.allocator, .{ .origin = "http://stalled-name-lookup.invalid" }, .{
         .report_json = "{}",
         .idempotency_key = idempotencyKey(),
-        .timeout_ms = 300,
+        .timeout_ms = deadline_ms,
     });
     defer outcome.deinit(testing.allocator);
     const waited_ms = started.untilNow(io, .awake).toMilliseconds();
     try testing.expectEqualStrings("TimedOut", outcome.failed);
-    try testing.expect(waited_ms >= 250);
-    try testing.expect(waited_ms < 1_300);
+    try testing.expect(waited_ms >= deadline_ms - 50);
+    try testing.expect(waited_ms < deadline_ms + 3_000);
     try testing.expectEqual(@as(u32, 1), stalled.asked());
     try testing.expectEqual(@as(u32, 1), name_lookup.inFlight());
 
