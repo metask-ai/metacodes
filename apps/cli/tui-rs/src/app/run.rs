@@ -179,6 +179,7 @@ where
     state.transcript_on = kernel.state_root().is_some();
     state.kitty = guard.kitty_enabled();
     state.mouse = guard.mouse_enabled();
+    state.right_click_pastes = guard.mouse_enabled() && term_env.pastes_natively();
     state.debug_keys = options.debug_keys;
     state.verbose = options.verbose;
     state.in_tmux = term_env.inside_tmux();
@@ -270,7 +271,9 @@ where
             while !batch.is_empty() {
                 for incoming in std::mem::take(&mut batch) {
                     let (event, at) = match incoming {
-                        Incoming::Term(ev, read_at) => (translate(ev), Some(read_at)),
+                        Incoming::Term(ev, read_at) => {
+                            (translate(ev, crossterm::terminal::size), Some(read_at))
+                        }
                         Incoming::Kernel(msg) => (Some(Event::Kernel(msg)), None),
                         Incoming::Advance => {
                             kernel.debug_advance();
@@ -310,16 +313,12 @@ where
                     let fx = dispatch(&mut state, event, Instant::now());
                     apply_all(&mut state, fx, &mut kernel, &mut pending);
                 }
-                if let Ok((w, h)) = crossterm::terminal::size()
-                    && (w, h) != (state.width, state.height)
-                {
-                    let fx = dispatch(&mut state, Event::Resize(w, h), Instant::now());
-                    apply_all(&mut state, fx, &mut kernel, &mut pending);
-                }
+                follow_size(&mut state, &mut kernel, &mut pending);
                 pending.dirty = true;
                 pending.urgent = true;
                 pending.clear = true;
             }
+            follow_size(&mut state, &mut kernel, &mut pending);
             if !pending.quit && frame_due(&pending, state.is_generating(), last_frame.elapsed()) {
                 titles.update(&mut terminal, &state)?;
                 draw(&mut terminal, &state, pending.clear, &mut marks, &kernel)?;
@@ -477,7 +476,21 @@ fn run_line_mode<K: Kernel>(
     state.theme = crate::view::theme::Theme::new(variant, cap);
     let mut out = io::stdout().lock();
     let mut input = line_input()?;
+    let mut queue = match super::answer_queue::AnswerQueue::from_env(std::env::var_os(
+        super::answer_queue::ENV,
+    )) {
+        Some(Ok(queue)) => Some(queue),
+        Some(Err(why)) => {
+            eprintln!("warning: {why}");
+            None
+        }
+        None => None,
+    };
+    let mut notes = io::stderr();
     let mut mode = super::lines::LineMode::new(&mut state, &mut kernel, width);
+    if let Some(queue) = queue.as_mut() {
+        mode = mode.answering(queue, &mut notes);
+    }
     mode.banner(stdout_tty, &mut out)?;
     let mut recv = |wait: Duration| {
         if crate::term::take_interrupt() {
@@ -824,8 +837,8 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
             return Some(Event::InputSubmitted { local, input_id });
         }
         Effect::SetPermissionMode(mode) => {
-            let result = kernel.set_permission_mode(&mode).map(|()| mode);
-            return Some(Event::PermissionModeSet(result));
+            let result = kernel.set_permission_mode(&mode);
+            return Some(Event::PermissionModeSet { mode, result });
         }
         Effect::PersistAllowRule { places, rule } => {
             let result = super::settings::add_allow_rule(&places, &rule)
@@ -900,7 +913,8 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
         Effect::Suspend
         | Effect::ExternalEdit { .. }
         | Effect::CopySelection(_)
-        | Effect::CopyText(_) => jobs.push(effect),
+        | Effect::CopyText(_)
+        | Effect::PasteClipboard => jobs.push(effect),
     }
     None
 }
@@ -967,12 +981,32 @@ fn draw<K: Kernel>(
     terminal.backend_mut().flush()
 }
 
-fn translate(ev: crossterm::event::Event) -> Option<Event> {
+fn follow_size<K: Kernel>(state: &mut UiState, kernel: &mut K, pending: &mut Pending) {
+    let Ok((w, h)) = crossterm::terminal::size() else {
+        return;
+    };
+    if w == 0 || h == 0 || (w, h) == (state.width, state.height) {
+        return;
+    }
+    let fx = dispatch(state, Event::Resize(w, h), Instant::now());
+    apply_all(state, fx, kernel, pending);
+}
+
+pub fn translate(
+    ev: crossterm::event::Event,
+    window: impl FnOnce() -> io::Result<(u16, u16)>,
+) -> Option<Event> {
     use crossterm::event::Event as Ce;
     match ev {
         Ce::Key(key) => Some(Event::Key(key)),
         Ce::Paste(text) => Some(Event::Paste(text)),
-        Ce::Resize(w, h) => Some(Event::Resize(w, h)),
+        Ce::Resize(w, h) => {
+            let (w, h) = window()
+                .ok()
+                .filter(|&(w, h)| w > 0 && h > 0)
+                .unwrap_or((w, h));
+            Some(Event::Resize(w, h))
+        }
         Ce::Mouse(m) => Some(Event::Mouse(m)),
         Ce::FocusGained | Ce::FocusLost => None,
     }
@@ -1022,7 +1056,7 @@ fn run_terminal_job(
         }
         Effect::CopyText(text) => {
             let notice = crate::term::clipboard::copy(&text, env, terminal.backend_mut());
-            Ok(Some(Event::Copied(Some(notice))))
+            Ok(Some(Event::Copied(notice)))
         }
         Effect::CopySelection(sel) => {
             let Some(buffer) = &marks.snapshot else {
@@ -1033,8 +1067,11 @@ fn run_terminal_job(
                 return Ok(None);
             }
             let notice = crate::term::clipboard::copy(&text, env, terminal.backend_mut());
-            Ok(Some(Event::Copied(Some(notice))))
+            Ok(Some(Event::Copied(notice)))
         }
+        Effect::PasteClipboard => Ok(crate::term::clipboard::read_text()
+            .filter(|text| !text.is_empty())
+            .map(Event::Paste)),
         _ => Ok(None),
     }
 }

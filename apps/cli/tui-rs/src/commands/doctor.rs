@@ -8,6 +8,7 @@ pub const COMMAND: Command = Command {
     description: "Diagnose the installation and configuration",
     takes_args: false,
     run,
+    during_reply: super::now,
 };
 
 fn run(state: &mut UiState, _args: &str) -> Vec<Effect> {

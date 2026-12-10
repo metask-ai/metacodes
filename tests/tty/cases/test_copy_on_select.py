@@ -26,7 +26,7 @@ def test_dragging_over_text_copies_it_to_the_clipboard(bin_path):
         return
     raw = run(bin_path, [
         READY, "type:!echo SELECTME-42", "key:enter", "waitline:⎿  SELECTME-42:30",
-        "select:SELECTME-42:20", wait_for("Sent to the terminal's clipboard", 10),
+        "select:SELECTME-42:20", wait_for("Sent 11 chars to the terminal's clipboard", 10),
     ], env=_mouse_on(ENV))
     assert MOUSE_ON in raw
     assert _osc52("SELECTME-42") in raw, raw[-2000:]
@@ -53,8 +53,8 @@ def _fake_tmux(set_clipboard):
 def test_inside_a_tmux_that_drops_osc_52_the_copy_notice_says_how_to_let_it_through(bin_path):
     if IS_WINDOWS:
         return
-    for set_clipboard, notice in (("external", "tmux did not pass it on: set-clipboard on"),
-                                  ("on", "Sent to the terminal's clipboard")):
+    for set_clipboard, notice in (("external", "! tmux did not pass it on: set-clipboard on"),
+                                  ("on", "Sent 11 chars to the terminal's clipboard")):
         raw = run(bin_path, [
             READY, "type:!echo SELECTME-43", "key:enter", "waitline:⎿  SELECTME-43:30",
             "select:SELECTME-43:20", wait_for(notice, 10),

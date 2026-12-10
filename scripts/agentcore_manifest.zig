@@ -101,12 +101,20 @@ pub fn main(init: std.process.Init) !void {
     const strip_text = args.next() orelse return usage();
     const library_file = args.next() orelse return usage();
     const shared_file = args.next() orelse return usage();
+    const formal_kernel_sha256 = args.next();
+    const project_kernel_sha256 = if (formal_kernel_sha256 != null)
+        args.next() orelse return usage()
+    else
+        null;
     if (args.next() != null) return usage();
 
     if (bundle_root.len == 0 or resolved_target.len == 0 or architecture.len == 0 or
         os.len == 0 or abi.len == 0 or optimize.len == 0 or library_file.len == 0 or
         shared_file.len == 0)
         return error.EmptyMetadata;
+    const has_lean_kernels = formal_kernel_sha256 != null;
+    if (formal_kernel_sha256) |pin| if (!isLowerSha256(pin)) return error.InvalidKernelPin;
+    if (project_kernel_sha256) |pin| if (!isLowerSha256(pin)) return error.InvalidKernelPin;
     const strip = parseBool(strip_text) orelse return error.InvalidBoolean;
 
     const source = try common.sourceIdentity(allocator, init.io, "AgentCore manifest");
@@ -141,6 +149,7 @@ pub fn main(init: std.process.Init) !void {
         ripgrep_rel,
         ripgrep_pin.upstream_release,
         shared_file,
+        has_lean_kernels,
     );
     const zon = try renderZon(allocator, version);
     const cargo = try renderCargoToml(allocator, version);
@@ -170,12 +179,18 @@ pub fn main(init: std.process.Init) !void {
     try relative_paths.appendSlice(allocator, &target_paths);
     try relative_paths.appendSlice(allocator, &contract.fixed_artifact_files);
     try relative_paths.appendSlice(allocator, contract.runnerRuntimeFiles(os));
+    if (has_lean_kernels) try relative_paths.appendSlice(allocator, contract.leanKernelFiles(os));
     const digests = try allocator.alloc([64]u8, relative_paths.items.len);
     const files = try allocator.alloc(FileEntry, relative_paths.items.len);
     for (relative_paths.items, 0..) |relative_path, index| {
         const installed_path = try std.fs.path.join(allocator, &.{ bundle_root, relative_path });
         digests[index] = std.fmt.bytesToHex(try common.fileSha256(init.io, installed_path), .lower);
         files[index] = .{ .path = relative_path, .sha256 = &digests[index] };
+    }
+    if (has_lean_kernels) {
+        const lean_files = contract.leanKernelFiles(os);
+        try verifyPinnedKernel(allocator, init.io, bundle_root, files, lean_files[0], lean_files[1], formal_kernel_sha256.?);
+        try verifyPinnedKernel(allocator, init.io, bundle_root, files, lean_files[3], lean_files[4], project_kernel_sha256.?);
     }
 
     const manifest = Manifest{
@@ -244,10 +259,41 @@ const GeneratedFile = enum {
 
 fn usage() error{InvalidArguments} {
     std.debug.print(
-        "usage: agentcore-manifest <bundle-root> <target> <arch> <os> <abi> <optimize> <strip> <library-file> <shared-library-file>\n",
+        "usage: agentcore-manifest <bundle-root> <target> <arch> <os> <abi> <optimize> <strip> <library-file> <shared-library-file> [<formal-kernel-sha256> <project-kernel-sha256>]\n",
         .{},
     );
     return error.InvalidArguments;
+}
+
+fn isLowerSha256(value: []const u8) bool {
+    if (value.len != 64) return false;
+    for (value) |byte| {
+        if (!std.ascii.isDigit(byte) and !(byte >= 'a' and byte <= 'f')) return false;
+    }
+    return true;
+}
+
+fn verifyPinnedKernel(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    bundle_root: []const u8,
+    files: []const FileEntry,
+    binary_rel: []const u8,
+    provenance_rel: []const u8,
+    expected_sha256: []const u8,
+) !void {
+    const actual_sha256 = for (files) |entry| {
+        if (std.mem.eql(u8, entry.path, binary_rel)) break entry.sha256;
+    } else return error.MissingKernelFile;
+    if (!std.mem.eql(u8, actual_sha256, expected_sha256)) return error.KernelDigestMismatch;
+    const provenance_path = try std.fs.path.join(allocator, &.{ bundle_root, provenance_rel });
+    const provenance_bytes = try std.Io.Dir.cwd().readFileAlloc(io, provenance_path, allocator, .limited(64 * 1024));
+    const parsed = try std.json.parseFromSliceLeaky(struct {
+        binary_sha256: []const u8,
+    }, allocator, provenance_bytes, .{
+        .ignore_unknown_fields = true,
+    });
+    if (!std.mem.eql(u8, parsed.binary_sha256, expected_sha256)) return error.InvalidKernelProvenance;
 }
 
 fn parseBool(value: []const u8) ?bool {
@@ -323,7 +369,12 @@ fn renderReadme(
     ripgrep_rel: []const u8,
     ripgrep_version: []const u8,
     shared_file: []const u8,
+    has_lean_kernels: bool,
 ) ![]const u8 {
+    const lean_kernel_note = if (has_lean_kernels)
+        "The Lean governance checkers (`libexec/metacodes/metacodes-formal-kernel`\nand `libexec/metacodes/metacodes-project-kernel`, `.exe` on Windows) ship\nwith this bundle alongside their provenance sidecars and runtime licenses\nunder `licenses/`, pinned into `bin/metacodes-runner` and `files`."
+    else
+        "The Lean governance checkers are separate optional executables, as for\nother AgentCore hosts; this SDK bundle does not include them.";
     return std.fmt.allocPrint(allocator,
         \\# metask-agentcore {s}
         \\
@@ -357,8 +408,7 @@ fn renderReadme(
         \\layout: its TinyKG client, daemon and provenance receipts are under
         \\`vendor/tinykg`, with their license under `licenses`. Linux and Windows
         \\also carry the pinned BusyBox beside the runner and its license.
-        \\The Lean governance checkers are separate optional executables, as for
-        \\other AgentCore hosts; this SDK bundle does not include them.
+        \\{s}
         \\
         \\The ABI is experimental and requires an exact revision match. Ownership, lifetime, concurrency,
         \\and failure contracts are defined by `doc/AGENTCORE_BINARY_ABI.md` at the source commit above.
@@ -381,6 +431,7 @@ fn renderReadme(
         shared_file,
         ripgrep_rel,
         ripgrep_version,
+        lean_kernel_note,
         abi_types.ABI_REVISION,
         abi_types.ABI_VERSION_V1,
         @sizeOf(abi_types.ApiV1),
@@ -482,7 +533,7 @@ test "ripgrep pin parses the vendor manifest identity and rejects empty fields" 
 
 test "the bundle README states the current ABI revision, root size and tables" {
     const allocator = std.testing.allocator;
-    const readme = try renderReadme(allocator, "1.2.3", "t", "zt", "rt", "c", "bin/rg", "15", "lib.so");
+    const readme = try renderReadme(allocator, "1.2.3", "t", "zt", "rt", "c", "bin/rg", "15", "lib.so", true);
     defer allocator.free(readme);
     const revision_line = try std.fmt.allocPrint(allocator, "Revision {d} of ABI v{d} exposes one {d}-byte root plus {d} mandatory tables", .{
         abi_types.ABI_REVISION,
@@ -492,8 +543,13 @@ test "the bundle README states the current ABI revision, root size and tables" {
     });
     defer allocator.free(revision_line);
     try std.testing.expect(std.mem.indexOf(u8, readme, revision_line) != null);
+    try std.testing.expect(std.mem.indexOf(u8, readme, "libexec/metacodes/metacodes-formal-kernel") != null);
     for ([_][]const u8{ "`runtime`", "`session`", "`session_control`", "`skill`", "`mcp`", "`goal`", "`team`" }) |table|
         try std.testing.expect(std.mem.indexOf(u8, readme, table) != null);
+
+    const readme_without_lean = try renderReadme(allocator, "1.2.3", "t", "zt", "rt", "c", "bin/rg", "15", "lib.so", false);
+    defer allocator.free(readme_without_lean);
+    try std.testing.expect(std.mem.indexOf(u8, readme_without_lean, "libexec/metacodes/metacodes-formal-kernel") == null);
 }
 
 test "strict boolean parser" {

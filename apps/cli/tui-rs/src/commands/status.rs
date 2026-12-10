@@ -10,6 +10,7 @@ pub const COMMAND: Command = Command {
     description: "Show the model, route, credential and context in use",
     takes_args: false,
     run,
+    during_reply: super::now,
 };
 
 pub fn request() -> Effect {

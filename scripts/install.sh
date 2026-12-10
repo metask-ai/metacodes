@@ -285,7 +285,8 @@ build_from_source() { # <checkout> <unit-dir> <target>
   build_step "building and verifying metacodes" "$1" zig build release:verify -Drelease-layout=true -Doptimize=ReleaseSafe --prefix "$2" $pins
   if [ -z "$sdk" ] && [ "$want_sdk" = 1 ]; then
     mkdir -p "$work/sdk-dist"
-    build_step "building the AgentCore SDK" "$1" zig build agentcore:archive -Dtarget="$3" -Doptimize=ReleaseSafe -Dagentcore-archive-dir="$work/sdk-dist"
+    # shellcheck disable=SC2086
+    build_step "building the AgentCore SDK" "$1" zig build agentcore:archive -Dtarget="$3" -Doptimize=ReleaseSafe -Dagentcore-archive-dir="$work/sdk-dist" $pins
     for candidate in "$work"/sdk-dist/metask-agentcore-*-"$3".tar.gz; do
       [ -f "$candidate" ] && sdk=$candidate
     done

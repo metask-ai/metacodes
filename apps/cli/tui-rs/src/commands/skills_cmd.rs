@@ -11,6 +11,7 @@ pub const COMMAND: Command = Command {
     description: "List available skills",
     takes_args: false,
     run,
+    during_reply: super::now,
 };
 
 fn run(state: &mut UiState, _args: &str) -> Vec<Effect> {

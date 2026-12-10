@@ -86,6 +86,38 @@ empty `### Migration`.
   (output limit only), the Host declaration, `models.toml`, the provider's
   listing, then the route's default.
 
+### Fixed
+
+- A Host path in the Windows verbatim form (`\\?\C:\work`,
+  `\\?\UNC\srv\share\work`) is used, and reported back, under its plain
+  spelling (`C:\work`, `\\srv\share\work`) instead of failing later with
+  `MkdirFailed`. This covers `RuntimeSettingsV1.state_dir`, `log_file` and
+  `kg_service_executable`, `ProcessPluginSourceV1.root`, `SkillSourceV1.root`,
+  the `workspace_root` and `workspace_home` of `SkillCatalogQueryV1` and
+  `SessionHostConfigV1`, the path members of the JSON control requests, and a
+  `METACODES_HOME` the library resolves the state root from. A verbatim path
+  with no equivalent plain spelling (a volume GUID or other device path, a
+  missing root, server or share, an empty, `.`, `..`, dot- or space-terminated
+  or `/`-carrying component, a DOS device name such as `CON` or `COM1.txt`,
+  or a plain spelling longer than `MAX_PATH`) is
+  `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT`, and the diagnostic names the
+  field. This fix leaves the ABI layout unchanged (#1273).
+- An MCP Tool call that fails in a way the Run cannot recover from now reaches
+  the model as `system_error` with `recoverable: false` and counts toward the
+  environment-fault stop: each one is an `environment_fault` event (with
+  `CALLBACK_FLAG_EXTENDED_EVENTS`) and the third one in a Run ends it with
+  `tool_loop`. This covers the diagnostic codes `instance_unavailable` (the
+  instance was retired, for example after `MCP_EXCHANGE_FATAL`, or replaced),
+  `indeterminate`, `auth_error` and `child_exit`. Before, every MCP failure
+  read `recoverable: true`, so an unattended Run kept calling a retired
+  instance until it was cancelled. `timeout`, `network_error`, `server_error`,
+  `resource_limit` and protocol diagnostics stay recoverable, and a result the
+  server marks `isError` is unchanged. The diagnostic JSON in `detail` (`code`,
+  `phase`, `rpc_code`) is unchanged; the outer `code` of the four
+  non-recoverable results changes from `other` to `capability_unsupported`
+  (`instance_unavailable`, `auth_error`) or `io_error` (`indeterminate`,
+  `child_exit`). This fix leaves the ABI layout unchanged (#1319).
+
 ### Migration
 
 - ABI revision 32. Revision 31 shipped in 0.21.0 and 0.21.1, and a library
@@ -128,23 +160,12 @@ empty `### Migration`.
   same message stream; a `rewind_to_user_message`, a compaction or changed
   limits since the last published save make the next `export_increment` a new
   baseline (`reused_bytes` 0), so a Host must not keep the old stream past it.
-
-### Fixed
-
-- A Host path in the Windows verbatim form (`\\?\C:\work`,
-  `\\?\UNC\srv\share\work`) is used, and reported back, under its plain
-  spelling (`C:\work`, `\\srv\share\work`) instead of failing later with
-  `MkdirFailed`. This covers `RuntimeSettingsV1.state_dir`, `log_file` and
-  `kg_service_executable`, `ProcessPluginSourceV1.root`, `SkillSourceV1.root`,
-  the `workspace_root` and `workspace_home` of `SkillCatalogQueryV1` and
-  `SessionHostConfigV1`, the path members of the JSON control requests, and a
-  `METACODES_HOME` the library resolves the state root from. A verbatim path
-  with no equivalent plain spelling (a volume GUID or other device path, a
-  missing root, server or share, an empty, `.`, `..`, dot- or space-terminated
-  or `/`-carrying component, a DOS device name such as `CON` or `COM1.txt`,
-  or a plain spelling longer than `MAX_PATH`) is
-  `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT`, and the diagnostic names the
-  field. The ABI layout is unchanged (ABI v1 revision 31) (#1273).
+- A connector that answers `MCP_EXCHANGE_AUTH_ERROR`, `MCP_EXCHANGE_CHILD_EXIT`,
+  `MCP_EXCHANGE_INDETERMINATE` or `MCP_EXCHANGE_FATAL` for a condition that
+  clears by itself now ends the Run after the third such answer. Answer
+  `MCP_EXCHANGE_TIMEOUT`, `MCP_EXCHANGE_NETWORK_ERROR` or
+  `MCP_EXCHANGE_SERVER_ERROR` for a transient failure. A Host that restarts a
+  server publishes the replacement through a catalog refresh or Apply (#1319).
 
 ## 0.21.1 — 2026-12-09
 

@@ -49,6 +49,7 @@ const agent_job_registry_mod = @import("metacodes-internal").core.agent_job_regi
 const msg_queue_mod = @import("msg_queue.zig");
 const test_hooks = @import("test_hooks.zig");
 const tui_term_root = @import("tui/term.zig");
+const color_probe = @import("tui/color_probe.zig");
 const tui_theme = @import("tui/theme.zig");
 const session_theme = @import("tui/session_theme.zig");
 const providers_cli = @import("../app/providers_cli.zig");
@@ -205,7 +206,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     // TTY 会话只拥有一个 Renderer。输入期、生成期和队列续发共享同一份固定区状态
     // (区高、光标所在区内行、UiState),各期之间不再新建 region。
     var tui_region: ?render_region_mod.RenderRegion = if (tty)
-        render_region_mod.RenderRegion.init(allocator, 2, session_theme.theme, tui_term_root.detectFromEnv(1))
+        render_region_mod.RenderRegion.init(allocator, 2, session_theme.theme, color_probe.detect(1))
     else
         null;
     defer if (tui_region) |*r| r.deinit();
@@ -783,7 +784,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     try runTurnAbi(&turn_host, .macro, .{ .text = &.{session_service.REVIEW_PROMPT} });
                     continue;
                 },
-                .vim, .@"task-test", .@"task-test-done", .@"agent-test", .@"agent-test-multi", .@"agent-churn-test", .@"md-test", .@"compact-stress-test" => unreachable,
+                .@"task-test", .@"task-test-done", .@"agent-test", .@"agent-test-multi", .@"agent-churn-test", .@"md-test", .@"compact-stress-test" => unreachable,
             }
         }
 
@@ -1919,8 +1920,8 @@ fn leaveGenerationRegion(app: *app_mod.App, region: *render_region_mod.RenderReg
 }
 
 /// End the input phase of the shared region (idempotent). Everything the read
-/// opened closes with it (#330); a picker still open (vim NORMAL Enter submits
-/// past it) is handed to the next phase the same way a reply hands it off.
+/// opened closes with it (#330); a picker still open is handed to the next
+/// phase the same way a reply hands it off.
 fn endInputRegion(app: *app_mod.App, region: *render_region_mod.RenderRegion) void {
     if (region.ui.phase != .input) return;
     if (region.pickerOpen()) app.pending_overlay = .model_picker_kept;
@@ -2222,11 +2223,6 @@ fn readLineRaw(
 
     var parser = input.KeyParser{};
 
-    // vim 模式状态(仅 app.config.vim_mode 时生效)。默认 INSERT,Esc 进 NORMAL。
-    const vim = @import("vim.zig");
-    var vim_state = vim.VimState.init(allocator);
-    defer vim_state.deinit();
-
     // 共享 region 跨整个会话:`/theme` 换的是 session_theme.theme,每次读取开始时同步进来,
     // 否则输入框/footer 仍画旧主题。
     region.syncTheme(session_theme.theme);
@@ -2373,8 +2369,6 @@ fn readLineRaw(
             if (rc > 0) break; // 有字节可读
         };
 
-        const vim_keys = vimOwnsKeys(app.config.vim_mode, region);
-
         // 取键:合成键(孤立 ESC 超时兑现)优先;否则读一字节喂 parser。
         // parser.feed 返 null = 序列未完成(如刚收 ESC / CSI 中段)→ 回头继续读。
         const key = if (synthetic_key) |sk| sk else blk: {
@@ -2385,8 +2379,7 @@ fn readLineRaw(
             }
             if (n == 0) return error.Eof;
 
-            const editor_takes_text = !region.overlayTakesKeys() and (!vim_keys or vim_state.mode == .insert);
-            break :blk (if (editor_takes_text) parser.feedEditorRead(fd, b[0]) else parser.feedRead(fd, b[0])) orelse continue;
+            break :blk (if (!region.overlayTakesKeys()) parser.feedEditorRead(fd, b[0]) else parser.feedRead(fd, b[0])) orelse continue;
         };
 
         if (key == .cursor_position and region.takeCursorReport(key.cursor_position.row)) {
@@ -2404,32 +2397,6 @@ fn readLineRaw(
             },
         }
 
-        if (vim_keys) {
-            region.setInput(editor.view(), editor.cursor);
-            switch (vimRoute(vim_state.mode, key, key == .esc and region.escapeClosesOverlay())) {
-                .dispatch => vim_state.cancelPending(),
-                .normal_mode => {
-                    region.cancelCtrlXPrefix();
-                    vim_state.mode = .normal;
-                    if (editor.cursor > 0) editor.cursor -= 1; // vim 习惯:Esc 后光标左移一格
-                    redraw(region, &editor, app);
-                    continue;
-                },
-                .command => |command| {
-                    region.cancelCtrlXPrefix();
-                    if (command.after_esc) vim_state.cancelPending();
-                    if (vim.handleNormal(&vim_state, &editor.buf, &editor.cursor, allocator, command.byte) catch false) redraw(region, &editor, app);
-                    continue;
-                },
-                .submit => {
-                    region.setInput("", 0);
-                    region.clear();
-                    region.emitTerminal("\n");
-                    return try allocator.dupe(u8, editor.view());
-                },
-            }
-        }
-
         // 括号粘贴：收集到 paste_end，决定内联还是外部存储 + 占位符
         if (key == .paste_begin) {
             try handlePaste(fd, pasteTarget(app, region, &editor), &parser, allocator, app.stateRoot());
@@ -2443,7 +2410,7 @@ fn readLineRaw(
             region.setInput(editor.view(), editor.cursor);
             const eff = region.applyEvent(app, .{ .key = .{ .key = key, .now_ms = util_time.nowMs(), .pasted = parser.pasting() } });
             switch (eff.action) {
-                .pass_to_editor => if (vim_keys and vim_state.mode != .insert) continue,
+                .pass_to_editor => {},
                 .none, .commit, .cancel, .exit => continue, // overlay 消费了(已重画),不喂 editor
                 .exit_prompt => return error.ExitRequested,
                 .discard_draft => {
@@ -2759,39 +2726,6 @@ fn readLineRaw(
             .none => {},
         }
     }
-}
-
-fn vimOwnsKeys(vim_mode: bool, region: *render_region_mod.RenderRegion) bool {
-    return vim_mode and !region.pickerOpen();
-}
-
-const VimRoute = union(enum) {
-    dispatch,
-    normal_mode,
-    submit,
-    command: VimCommand,
-};
-
-const VimCommand = struct {
-    byte: u8,
-    after_esc: bool = false,
-};
-
-fn vimRoute(mode: @import("vim.zig").Mode, key: input.Key, esc_closes_overlay: bool) VimRoute {
-    if (key == .esc and esc_closes_overlay) return .dispatch;
-    if (mode == .insert) return if (key == .esc) .normal_mode else .dispatch;
-    return switch (key) {
-        .char => |byte| .{ .command = .{ .byte = byte } },
-        .esc => .{ .command = .{ .byte = 0x1b } },
-        .left => .{ .command = .{ .byte = 'h' } },
-        .down => .{ .command = .{ .byte = 'j' } },
-        .up => .{ .command = .{ .byte = 'k' } },
-        .right => .{ .command = .{ .byte = 'l' } },
-        .alt_b => .{ .command = .{ .byte = 'b', .after_esc = true } },
-        .alt_f => .{ .command = .{ .byte = 'f', .after_esc = true } },
-        .enter => .submit,
-        else => .dispatch,
-    };
 }
 
 /// TAB 补全：算候选，唯一则补全，多个则列出 + 补到公共前缀。
@@ -5808,7 +5742,7 @@ fn splashPlan(allocator: std.mem.Allocator, state_root: []const u8) ?splash_play
 }
 
 fn splashStyle(variant: tui_theme.Variant) @import("tui/splash.zig").Style {
-    return splash_player.styleFor(variant, tui_term_root.detectFromEnv(1));
+    return splash_player.styleFor(variant, color_probe.detect(1));
 }
 
 fn splashSeed() u64 {
@@ -6323,53 +6257,4 @@ test "/loop command parser covers user input command surface" {
     try std.testing.expectEqual(@as(std.meta.Tag(LoopCommand), .invalid), std.meta.activeTag(parseLoopCommand("on 0")));
     try std.testing.expectEqual(@as(std.meta.Tag(LoopCommand), .invalid), std.meta.activeTag(parseLoopCommand("on nope")));
     try std.testing.expectEqual(@as(std.meta.Tag(LoopCommand), .invalid), std.meta.activeTag(parseLoopCommand("forever")));
-}
-
-test "vim leaves the keys to an open /model picker, and takes them back when it closes (#606)" {
-    var region = render_region_mod.RenderRegion.init(std.testing.allocator, 2, tui_theme.monochrome, .none);
-    defer region.deinit();
-    region.beginInput(.builtin);
-    try std.testing.expect(vimOwnsKeys(true, &region));
-    try std.testing.expect(!vimOwnsKeys(false, &region));
-
-    region.ui.interaction().?.picker_open = true;
-    try std.testing.expect(!vimOwnsKeys(true, &region));
-    try std.testing.expect(!vimOwnsKeys(false, &region));
-
-    region.ui.interaction().?.picker_open = false;
-    try std.testing.expect(vimOwnsKeys(true, &region));
-}
-
-test "vim INSERT mode dispatches every key but its Esc; NORMAL mode runs vim's keys and dispatches the rest (#660)" {
-    const Mode = @import("vim.zig").Mode;
-    try std.testing.expect(vimRoute(.insert, .esc, false) == .normal_mode);
-    try std.testing.expect(vimRoute(.insert, .esc, true) == .dispatch);
-    for ([_]input.Key{ .shift_tab, .ctrl_o, .ctrl_r, .ctrl_t, .ctrl_g, .ctrl_x, .ctrl_c, .ctrl_d, .up, .down, .left, .right, .enter, .tab, .{ .char = '?' }, .{ .char = '/' }, .{ .char = '@' } }) |key| {
-        try std.testing.expect(vimRoute(.insert, key, false) == .dispatch);
-    }
-
-    const Command = struct { key: input.Key, byte: u8, after_esc: bool = false };
-    for ([_]Command{
-        .{ .key = .left, .byte = 'h' },
-        .{ .key = .down, .byte = 'j' },
-        .{ .key = .up, .byte = 'k' },
-        .{ .key = .right, .byte = 'l' },
-        .{ .key = .{ .char = 'D' }, .byte = 'D' },
-        .{ .key = .{ .char = '?' }, .byte = '?' },
-        .{ .key = .esc, .byte = 0x1b },
-        .{ .key = .alt_b, .byte = 'b', .after_esc = true },
-        .{ .key = .alt_f, .byte = 'f', .after_esc = true },
-    }) |want| {
-        for ([_]Mode{ .normal, .visual, .visual_line }) |mode| {
-            const route = vimRoute(mode, want.key, false);
-            try std.testing.expect(route == .command);
-            try std.testing.expectEqual(want.byte, route.command.byte);
-            try std.testing.expectEqual(want.after_esc, route.command.after_esc);
-        }
-    }
-    try std.testing.expect(vimRoute(.normal, .enter, false) == .submit);
-    try std.testing.expect(vimRoute(.normal, .esc, true) == .dispatch);
-    for ([_]input.Key{ .ctrl_c, .ctrl_d, .shift_tab, .ctrl_o, .ctrl_r, .ctrl_t, .ctrl_g, .ctrl_x, .ctrl_k, .ctrl_l, .tab, .backspace, .shift_enter, .paste_begin }) |key| {
-        try std.testing.expect(vimRoute(.normal, key, false) == .dispatch);
-    }
 }

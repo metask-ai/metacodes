@@ -251,11 +251,11 @@ def evaluate_kernels(by_name: dict, prefix: Path, release: bool = False) -> list
     return findings
 
 
-def run_doctor(prefix: Path, release: bool = False) -> list[str]:
+def run_doctor(prefix: Path, release: bool = False, executable: str = "metacodes") -> list[str]:
     """Run the installed executable's doctor and evaluate its report."""
     # doctor runs from a neutral directory, so a relative prefix must be
     # resolved before the chdir.
-    exe = (prefix / "bin" / ("metacodes.exe" if os.name == "nt" else "metacodes")).resolve()
+    exe = (prefix / "bin" / (f"{executable}.exe" if os.name == "nt" else executable)).resolve()
     env = {key: value for key, value in os.environ.items() if key not in DOCTOR_ENV_OVERRIDES}
     with tempfile.TemporaryDirectory() as neutral_cwd:
         completed = subprocess.run(

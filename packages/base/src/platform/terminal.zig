@@ -129,8 +129,8 @@ var g_conin_pos: usize = 0;
 // Shift+Enter is not Enter; the console then sends every key as a record.
 // Every reader of the console reads through readInput/waitReadable, and these
 // decode the records there (win32_input.zig): the permission dialog, the
-// question dialog, the pager and vim's normal mode read the bytes they read
-// without the mode, not the records. Once on it stays on: records already
+// question dialog and the pager read the bytes they read without the mode,
+// not the records. Once on it stays on: records already
 // queued when the mode goes off are still to be read, and the decoder passes
 // every byte that is no record as it came.
 const win32_input = @import("win32_input.zig");

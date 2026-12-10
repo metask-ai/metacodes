@@ -29,6 +29,7 @@ use ratatui::buffer::CellWidth;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::app::NoticeTone;
 use crate::app::Phase;
 use crate::app::UiState;
 use crate::composer::complete;
@@ -107,7 +108,7 @@ pub fn layout(state: &UiState) -> Areas {
             dialog: Rect::new(0, transcript_h, width, dialog_h),
         };
     }
-    let input_width = width.saturating_sub(2).max(1);
+    let input_width = input_width(width);
     let wanted = state
         .composer
         .desired_height(input_width)
@@ -153,6 +154,10 @@ pub fn layout(state: &UiState) -> Areas {
         status,
         dialog: Rect::new(0, height, width, 0),
     }
+}
+
+pub fn input_width(width: u16) -> u16 {
+    width.saturating_sub(2).max(1)
 }
 
 fn transcript_rows(state: &UiState, available: u16) -> u16 {
@@ -290,9 +295,14 @@ fn render_body(state: &UiState, frame: &mut Frame) {
     if let Some(notice) = state.above_box_notice() {
         let rect = areas.notice.intersection(area);
         if rect.height > 0 {
-            let w = notice.width() as u16;
+            let w = notice.text.width() as u16;
             let x = rect.width.saturating_sub(w);
-            buf.set_stringn(x, rect.y, notice, rect.width as usize, theme::dim());
+            let style = match notice.tone {
+                NoticeTone::Dim => theme::dim(),
+                NoticeTone::Accent => theme::accent(),
+                NoticeTone::Warn => theme::warn(),
+            };
+            buf.set_stringn(x, rect.y, &notice.text, rect.width as usize, style);
         }
     }
     let rule_width = rule_width(state.width);
@@ -802,6 +812,13 @@ fn mode_title(mode: &str) -> &'static str {
     }
 }
 
+fn mode_title_or_default(mode: &str) -> &'static str {
+    match mode_title(mode) {
+        "" => "default",
+        title => title,
+    }
+}
+
 pub fn newline_hint(state: &UiState) -> &'static str {
     if state.shift_newline {
         "shift + ⏎ for newline"
@@ -822,11 +839,19 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
     let draft = draft_text.as_str();
     let paste_placeholder =
         !state.is_generating() && draft.contains(crate::composer::paste::MARKER);
-    let show_mode = !title.is_empty() && !paste_placeholder;
-    let mode_plain = if show_mode {
-        format!(" ⏵⏵ {title} on (shift+tab to cycle)")
-    } else {
-        String::new()
+    let pending = state.pending_mode.as_deref();
+    let show_mode = (!title.is_empty() || pending.is_some()) && !paste_placeholder;
+    let mode_plain = match pending {
+        _ if !show_mode => String::new(),
+        Some(next) => {
+            let symbol = if title.is_empty() { "" } else { "⏵⏵ " };
+            format!(
+                " {symbol}{} → {} once this turn ends",
+                mode_title_or_default(mode),
+                mode_title_or_default(next)
+            )
+        }
+        None => format!(" ⏵⏵ {title} on (shift+tab to cycle)"),
     };
     let any_agents = !state.agents.is_empty();
     let running_agents = state.agents.iter().any(|a| a.running());
@@ -858,11 +883,24 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
     let mode_shown = truncate_to_width(&mode_plain, room).to_string();
     let left = room.saturating_sub(mode_shown.width());
     let hint_shown = truncate_to_width(&hint, left).to_string();
+    let used = mode_shown.width() + hint_shown.width();
     let mut spans = Vec::new();
     if show_mode {
         spans.push(Span::styled(mode_shown, theme::mode(mode)));
     }
     spans.push(Span::styled(hint_shown, theme::dim()));
+    if let Some(notice) = state.mcp.notice() {
+        let lead = if used == 0 { " " } else { " · " };
+        if used + lead.width() + notice.text.width() < state.width as usize {
+            let style = match notice.tone {
+                crate::app::mcp::Tone::Progress => theme::dim(),
+                crate::app::mcp::Tone::Warning => theme::warn(),
+                crate::app::mcp::Tone::Failure => theme::danger(),
+            };
+            spans.push(Span::styled(lead, theme::dim()));
+            spans.push(Span::styled(notice.text, style));
+        }
+    }
     Line::from(spans)
 }
 

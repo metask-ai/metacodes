@@ -1,5 +1,8 @@
 #[cfg(feature = "kernel")]
 mod kernel_support;
+#[cfg(feature = "kernel")]
+#[path = "common/runnable.rs"]
+mod runnable;
 
 use std::process::Command;
 use std::process::Stdio;
@@ -106,6 +109,32 @@ fn flag_values_are_checked_with_the_zig_wording() {
 }
 
 #[test]
+fn a_flag_without_its_value_is_refused_and_not_ignored() {
+    for flag in [
+        "--model",
+        "--base-url",
+        "--api-key",
+        "--settings",
+        "--allowedTools",
+        "--allowed-tools",
+        "--disallowedTools",
+        "--disallowed-tools",
+        "--add-dir",
+    ] {
+        for args in [vec!["--demo", flag], vec![flag]] {
+            let (code, out, err) = run(&args);
+            assert_eq!(code, 2, "{args:?}: {out}{err}");
+            assert_eq!(
+                err,
+                format!("error: missing value for {flag} (use --help to list supported flags)\n"),
+                "{args:?}"
+            );
+            assert_eq!(out, "", "{args:?}");
+        }
+    }
+}
+
+#[test]
 fn help_lists_the_zig_flags() {
     let (code, out, _) = run(&["--help"]);
     assert_eq!(code, 0);
@@ -176,7 +205,10 @@ fn an_installed_binary_keeps_its_state_where_install_json_says() {
     let bin = prefix.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let program = bin.join("metacodes-tui");
-    std::fs::copy(env!("CARGO_BIN_EXE_metacodes-tui"), &program).unwrap();
+    runnable::copy(
+        std::path::Path::new(env!("CARGO_BIN_EXE_metacodes-tui")),
+        &program,
+    );
     let manifest = prefix.path().join("etc/metacodes/install.json");
     std::fs::create_dir_all(manifest.parent().unwrap()).unwrap();
     std::fs::write(

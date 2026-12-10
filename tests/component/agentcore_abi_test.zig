@@ -1451,6 +1451,7 @@ const PublicMcpProbe = struct {
     required_task: bool = false,
     dialect_matrix: bool = false,
     business_error: bool = false,
+    call_exchange_status: ?u32 = null,
     successful_call_padding_bytes: usize = 0,
     tool_count: u8 = 1,
     numbered_tools: u8 = 0,
@@ -1659,6 +1660,7 @@ const PublicMcpProbe = struct {
             );
         } else if (std.mem.indexOf(u8, encoded, "tools/call") != null) blk: {
             self.call_requests += 1;
+            if (self.call_exchange_status) |status| return status;
             if (!self.business_error) return wire.MCP_EXCHANGE_FATAL;
             self.saw_schema_mismatch_arguments =
                 std.mem.indexOf(u8, encoded, "\"city\":7") != null;
@@ -2103,6 +2105,66 @@ const PublicMcpToolErrorProbe = struct {
             else => {},
         }
         return wire.EVENT_CONTINUE;
+    }
+};
+
+const PublicMcpFailureProbe = struct {
+    const ErrorEnvelope = struct {
+        @"error": struct {
+            code: []const u8,
+            category: []const u8,
+            detail: []const u8,
+            recoverable: bool,
+        },
+    };
+
+    results: [8]?[]u8 = [_]?[]u8{null} ** 8,
+    result_count: usize = 0,
+    result_errors: usize = 0,
+    faults: u32 = 0,
+    last_fault_count: u32 = 0,
+    last_fault_limit: u32 = 0,
+    faults_after_their_result: bool = true,
+
+    fn deinit(self: *@This()) void {
+        for (self.results[0..self.result_count]) |maybe| if (maybe) |bytes| std.heap.c_allocator.free(bytes);
+    }
+
+    fn event(
+        raw: ?*anyopaque,
+        _: ?*const wire.RunContextV1,
+        event_json: wire.BytesViewV1,
+    ) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+        const bytes = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+        const parsed = sdk.decodeCoreEvent(std.heap.c_allocator, bytes) catch
+            return wire.EVENT_FATAL;
+        defer parsed.deinit();
+        const event_value = switch (parsed.value) {
+            .known => |known| known,
+            .unknown => return wire.EVENT_CONTINUE,
+        };
+        switch (event_value) {
+            .tool_result => |result| {
+                if (self.result_count == self.results.len) return wire.EVENT_FATAL;
+                self.results[self.result_count] = std.heap.c_allocator.dupe(u8, result.content) catch
+                    return wire.EVENT_FATAL;
+                self.result_count += 1;
+                if (result.is_error) self.result_errors += 1;
+            },
+            .environment_fault => |fault| {
+                self.faults += 1;
+                self.last_fault_count = fault.count;
+                self.last_fault_limit = fault.limit;
+                if (self.faults != self.result_count) self.faults_after_their_result = false;
+            },
+            else => {},
+        }
+        return wire.EVENT_CONTINUE;
+    }
+
+    fn envelope(self: *const @This(), allocator: std.mem.Allocator, index: usize) !std.json.Parsed(ErrorEnvelope) {
+        return std.json.parseFromSlice(ErrorEnvelope, allocator, self.results[index].?, .{});
     }
 };
 
@@ -3112,6 +3174,286 @@ test "L2 MCP server schema Tool error crosses Session and ABI intact" {
     try std.testing.expect(mcp_probe.saw_schema_mismatch_arguments);
     try std.testing.expect(event_probe.saw_error);
     try std.testing.expect(event_probe.preserved_content);
+}
+
+test "L2 MCP call failures that cannot recover within the Run stop it as environment faults; transient and tool-level failures stay recoverable (#1319)" {
+    const a = std.testing.allocator;
+    const Expected = struct {
+        category: []const u8,
+        recoverable: bool,
+        diagnostic: []const u8,
+    };
+    const cases = [_]struct {
+        name: []const u8,
+        call_exchange_status: ?u32 = null,
+        business_error: bool = false,
+        results: []const Expected,
+        stop_reason_code: u32,
+        faults: u32,
+        mcp_calls: u32,
+    }{
+        .{
+            .name = "connector fatal retires the instance",
+            .call_exchange_status = wire.MCP_EXCHANGE_FATAL,
+            .results = &.{
+                .{ .category = "system_error", .recoverable = false, .diagnostic = "\"code\":\"indeterminate\"" },
+                .{ .category = "system_error", .recoverable = false, .diagnostic = "\"code\":\"instance_unavailable\"" },
+                .{ .category = "system_error", .recoverable = false, .diagnostic = "\"code\":\"instance_unavailable\"" },
+            },
+            .stop_reason_code = wire.STOP_TOOL_LOOP,
+            .faults = 3,
+            .mcp_calls = 1,
+        },
+        .{
+            .name = "server process exited",
+            .call_exchange_status = wire.MCP_EXCHANGE_CHILD_EXIT,
+            .results = &.{
+                .{ .category = "system_error", .recoverable = false, .diagnostic = "\"code\":\"child_exit\"" },
+                .{ .category = "system_error", .recoverable = false, .diagnostic = "\"code\":\"child_exit\"" },
+                .{ .category = "system_error", .recoverable = false, .diagnostic = "\"code\":\"child_exit\"" },
+            },
+            .stop_reason_code = wire.STOP_TOOL_LOOP,
+            .faults = 3,
+            .mcp_calls = 3,
+        },
+        .{
+            .name = "server refuses the credentials",
+            .call_exchange_status = wire.MCP_EXCHANGE_AUTH_ERROR,
+            .results = &.{
+                .{ .category = "system_error", .recoverable = false, .diagnostic = "\"code\":\"auth_error\"" },
+                .{ .category = "system_error", .recoverable = false, .diagnostic = "\"code\":\"auth_error\"" },
+                .{ .category = "system_error", .recoverable = false, .diagnostic = "\"code\":\"auth_error\"" },
+            },
+            .stop_reason_code = wire.STOP_TOOL_LOOP,
+            .faults = 3,
+            .mcp_calls = 3,
+        },
+        .{
+            .name = "connector reports an uncertain delivery",
+            .call_exchange_status = wire.MCP_EXCHANGE_INDETERMINATE,
+            .results = &.{
+                .{ .category = "system_error", .recoverable = false, .diagnostic = "\"code\":\"indeterminate\"" },
+                .{ .category = "system_error", .recoverable = false, .diagnostic = "\"code\":\"indeterminate\"" },
+                .{ .category = "system_error", .recoverable = false, .diagnostic = "\"code\":\"indeterminate\"" },
+            },
+            .stop_reason_code = wire.STOP_TOOL_LOOP,
+            .faults = 3,
+            .mcp_calls = 3,
+        },
+        .{
+            .name = "connector reports a network error",
+            .call_exchange_status = wire.MCP_EXCHANGE_NETWORK_ERROR,
+            .results = &.{
+                .{ .category = "system_error", .recoverable = true, .diagnostic = "\"code\":\"network_error\"" },
+                .{ .category = "system_error", .recoverable = true, .diagnostic = "\"code\":\"network_error\"" },
+                .{ .category = "system_error", .recoverable = true, .diagnostic = "\"code\":\"network_error\"" },
+                .{ .category = "system_error", .recoverable = true, .diagnostic = "\"code\":\"network_error\"" },
+            },
+            .stop_reason_code = wire.STOP_END_TURN,
+            .faults = 0,
+            .mcp_calls = 4,
+        },
+        .{
+            .name = "request timed out",
+            .call_exchange_status = wire.MCP_EXCHANGE_TIMEOUT,
+            .results = &.{
+                .{ .category = "system_error", .recoverable = true, .diagnostic = "\"code\":\"timeout\"" },
+                .{ .category = "system_error", .recoverable = true, .diagnostic = "\"code\":\"timeout\"" },
+                .{ .category = "system_error", .recoverable = true, .diagnostic = "\"code\":\"timeout\"" },
+                .{ .category = "system_error", .recoverable = true, .diagnostic = "\"code\":\"timeout\"" },
+            },
+            .stop_reason_code = wire.STOP_END_TURN,
+            .faults = 0,
+            .mcp_calls = 4,
+        },
+        .{
+            .name = "server answered 5xx",
+            .call_exchange_status = wire.MCP_EXCHANGE_SERVER_ERROR,
+            .results = &.{
+                .{ .category = "system_error", .recoverable = true, .diagnostic = "\"code\":\"server_error\"" },
+                .{ .category = "system_error", .recoverable = true, .diagnostic = "\"code\":\"server_error\"" },
+                .{ .category = "system_error", .recoverable = true, .diagnostic = "\"code\":\"server_error\"" },
+                .{ .category = "system_error", .recoverable = true, .diagnostic = "\"code\":\"server_error\"" },
+            },
+            .stop_reason_code = wire.STOP_END_TURN,
+            .faults = 0,
+            .mcp_calls = 4,
+        },
+        .{
+            .name = "tool answered isError",
+            .business_error = true,
+            .results = &.{},
+            .stop_reason_code = wire.STOP_END_TURN,
+            .faults = 0,
+            .mcp_calls = 4,
+        },
+    };
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse
+        return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+
+    for (cases, 0..) |case, index| {
+        errdefer std.debug.print("MCP failure case: {s}\n", .{case.name});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const root = try rootPath(&tmp, &root_buffer);
+        var provider_bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE };
+        var provider = try harness.MockServer.startCassette(&provider_bodies, 0);
+        defer provider.stop();
+        const base_url = try provider.urlOwned(a);
+        defer a.free(base_url);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer api.bufferRelease()(&diagnostic);
+
+        var mcp_probe = PublicMcpProbe{
+            .business_error = case.business_error,
+            .call_exchange_status = case.call_exchange_status,
+        };
+        var mcp_server = std.mem.zeroes(wire.McpServerV1);
+        mcp_server.struct_size = @sizeOf(wire.McpServerV1);
+        mcp_server.transport_code = wire.MCP_TRANSPORT_STDIO;
+        mcp_server.negotiation_policy_code = wire.MCP_NEGOTIATION_AUTO;
+        mcp_server.server_binding_identity = [_]u8{@intCast(0x91 + index)} ** 32;
+        mcp_server.configuration_fingerprint = mcp_server.server_binding_identity;
+        mcp_server.namespace = sdk.bytesView("failing");
+        mcp_server.client_name = sdk.bytesView("agentcore-component-test");
+        mcp_server.client_version = sdk.bytesView("9");
+        mcp_server.timeout_ms = 1000;
+        mcp_server.connector = mcp_probe.connector();
+        const servers = [_]wire.McpServerV1{mcp_server};
+        var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+        runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        runtime_config.mcp_servers = &servers;
+        runtime_config.mcp_server_count = servers.len;
+        var runtime: ?*wire.RuntimeHandle = null;
+        var session: ?*wire.SessionHandle = null;
+        defer {
+            if (session) |handle| {
+                _ = api.session().destroy()(handle, &diagnostic);
+                session = null;
+                api.bufferRelease()(&diagnostic);
+            }
+            if (runtime) |handle| {
+                _ = api.runtime().destroy()(handle, &diagnostic);
+                runtime = null;
+                api.bufferRelease()(&diagnostic);
+            }
+        }
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            api.runtime().create()(&runtime_config, null, &runtime, &diagnostic),
+        );
+        var generation: u64 = 0;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            api.mcp().refresh()(runtime, &generation, &diagnostic),
+        );
+
+        var selector = std.mem.zeroes(wire.McpSelectorV1);
+        selector.struct_size = @sizeOf(wire.McpSelectorV1);
+        selector.server_binding_identity = mcp_server.server_binding_identity;
+        selector.tool_name = sdk.bytesView("weather");
+        const selectors = [_]wire.McpSelectorV1{selector};
+        var selection = std.mem.zeroes(wire.McpSelectionV1);
+        selection.struct_size = @sizeOf(wire.McpSelectionV1);
+        selection.selectors = &selectors;
+        selection.selector_count = selectors.len;
+        var host = std.mem.zeroes(wire.SessionHostConfigV1);
+        host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+        host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+        host.shell_policy_code = wire.SHELL_DISABLED;
+        host.api_key = sdk.bytesView("test-key");
+        host.base_url = sdk.bytesView(base_url);
+        host.workspace_root = sdk.bytesView(root);
+        host.workspace_home = sdk.bytesView(root);
+        host.mcp_selection = &selection;
+        var create_config = sessionCreateConfig(&host, "test-model");
+        var event_probe = PublicMcpFailureProbe{};
+        defer event_probe.deinit();
+        var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+        callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+        callbacks.ctx = &event_probe;
+        callbacks.on_event = PublicMcpFailureProbe.event;
+        callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            api.session().create()(runtime, &create_config, &callbacks, &session, &diagnostic),
+        );
+
+        var session_description = std.mem.zeroes(wire.OwnedBytesV1);
+        defer api.bufferRelease()(&session_description);
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            api.sessionControl().describe()(session, &session_description, &diagnostic),
+        );
+        const decoded_description = try sdk.decodeSessionDescription(a, try sdk.borrowedBytes(.{
+            .ptr = session_description.ptr,
+            .len = session_description.len,
+        }));
+        defer decoded_description.deinit();
+        try std.testing.expectEqual(@as(usize, 1), decoded_description.value.mcp.tools.len);
+        const model_name = decoded_description.value.mcp.tools[0].model_name;
+        var tool_bodies: [4][]u8 = undefined;
+        var tool_body_count: usize = 0;
+        defer for (tool_bodies[0..tool_body_count]) |body| a.free(body);
+        for (&tool_bodies, 0..) |*body, turn| {
+            body.* = try std.fmt.allocPrint(
+                a,
+                "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_mcp_failure_{d}\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+                    "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_mcp_failure_{d}\",\"name\":\"{s}\",\"input\":{{}}}}}}\n\n" ++
+                    "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"city\\\":\\\"city {d}\\\"}}\"}}}}\n\n" ++
+                    "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+                    "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+                    "data: {{\"type\":\"message_stop\"}}\n\n",
+                .{ turn, turn, model_name, turn },
+            );
+            tool_body_count += 1;
+            provider_bodies[turn] = body.*;
+        }
+
+        var options = std.mem.zeroes(wire.RunOptionsV1);
+        options.struct_size = @sizeOf(wire.RunOptionsV1);
+        options.max_turns = 8;
+        var result = std.mem.zeroes(wire.RunResultV1);
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            api.session().runText(
+                session,
+                1,
+                sdk.bytesView("call the MCP weather Tool"),
+                &options,
+                &result,
+                &diagnostic,
+            ),
+        );
+
+        const stopped = case.stop_reason_code == wire.STOP_TOOL_LOOP;
+        const expected_calls: usize = if (stopped) 3 else 4;
+        try std.testing.expectEqual(case.stop_reason_code, result.stop_reason_code);
+        try std.testing.expectEqual(expected_calls + @intFromBool(!stopped), provider.requestCount());
+        try std.testing.expectEqual(expected_calls, event_probe.result_count);
+        try std.testing.expectEqual(expected_calls, event_probe.result_errors);
+        try std.testing.expectEqual(case.mcp_calls, mcp_probe.call_requests);
+        try std.testing.expectEqual(case.faults, event_probe.faults);
+        try std.testing.expect(event_probe.faults_after_their_result);
+        if (stopped) {
+            try std.testing.expectEqual(@as(u32, 3), event_probe.last_fault_count);
+            try std.testing.expectEqual(@as(u32, 3), event_probe.last_fault_limit);
+        }
+        for (case.results, 0..) |expected, call| {
+            const parsed = try event_probe.envelope(a, call);
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings(expected.category, parsed.value.@"error".category);
+            try std.testing.expectEqual(expected.recoverable, parsed.value.@"error".recoverable);
+            try std.testing.expect(std.mem.indexOf(u8, parsed.value.@"error".detail, expected.diagnostic) != null);
+            try std.testing.expect(std.mem.indexOf(u8, parsed.value.@"error".detail, "\"phase\":") != null);
+            try std.testing.expect(std.mem.indexOf(u8, parsed.value.@"error".detail, "\"rpc_code\":") != null);
+        }
+        if (case.business_error) for (event_probe.results[0..event_probe.result_count]) |content|
+            try std.testing.expect(std.mem.indexOf(u8, content.?, "city must be string") != null);
+    }
 }
 
 test "L2 Revision 12 public MCP connector streams 17MiB response into recoverable artifact" {

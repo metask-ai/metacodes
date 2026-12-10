@@ -536,6 +536,14 @@ pub fn adopt_states(state: &mut super::UiState, json: &str) {
 pub const DISABLED_TAIL: &str =
     "Re-enable it in /skills or remove the override from your settings to run it.";
 
+pub fn invocable(state: &super::UiState, name: &str) -> bool {
+    state
+        .skill_catalog
+        .as_ref()
+        .and_then(|catalog| catalog.find(name))
+        .is_some_and(|skill| skill.user_invocable)
+}
+
 pub fn dispatch(state: &mut super::UiState, line: &str) -> Option<Vec<super::Effect>> {
     let crate::commands::Slash {
         line: trimmed,

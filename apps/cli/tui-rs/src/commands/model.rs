@@ -7,6 +7,7 @@ pub const COMMAND: Command = Command {
     description: "Choose the model",
     takes_args: true,
     run,
+    during_reply: super::next_turn,
 };
 
 fn run(state: &mut UiState, args: &str) -> Vec<Effect> {

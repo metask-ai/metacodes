@@ -139,6 +139,29 @@ pub fn run(args: *std.process.Args.Iterator, gpa: std.mem.Allocator, io: std.Io,
     return logout(arena, here, name, command);
 }
 
+pub fn printsOnlyHelp(arena: std.mem.Allocator, args: []const []const u8) bool {
+    if (args.len == 0) return false;
+    const sub = args[0];
+    const rest = args[1..];
+    if (isHelp(sub)) return true;
+    if (std.mem.eql(u8, sub, "list")) {
+        for (rest) |arg| {
+            if (std.mem.eql(u8, arg, "--no-check")) continue;
+            return isHelp(arg);
+        }
+        return false;
+    }
+    const parsed = if (std.mem.eql(u8, sub, "add"))
+        parseAdd(arena, rest)
+    else if (std.mem.eql(u8, sub, "add-json"))
+        parseAddJson(arena, rest)
+    else if (std.mem.eql(u8, sub, "remove"))
+        parseRemove(arena, rest)
+    else
+        return false;
+    return (parsed catch return false) == .help;
+}
+
 fn isHelp(arg: []const u8) bool {
     return std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h");
 }
@@ -1080,6 +1103,23 @@ test "parseAdd: Claude Code's and Codex's spellings mean the same server" {
     try testing.expectEqualStrings("cli", oauth.spec.entry.url.oauth_client_id.?);
     try testing.expectEqual(@as(?u16, 8765), oauth.spec.entry.url.oauth_callback_port);
     try testing.expect((try parseAdd(a, &.{ "suno", "--help" })) == .help);
+}
+
+test "mcp help is known before the kernel starts, the way run answers it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expect(printsOnlyHelp(a, &.{"--help"}));
+    try testing.expect(printsOnlyHelp(a, &.{"-h"}));
+    try testing.expect(printsOnlyHelp(a, &.{ "add", "--help" }));
+    try testing.expect(printsOnlyHelp(a, &.{ "add-json", "--help" }));
+    try testing.expect(printsOnlyHelp(a, &.{ "remove", "--help" }));
+    try testing.expect(printsOnlyHelp(a, &.{ "list", "--no-check", "--help" }));
+    try testing.expect(!printsOnlyHelp(a, &.{}));
+    try testing.expect(!printsOnlyHelp(a, &.{"list"}));
+    try testing.expect(!printsOnlyHelp(a, &.{ "list", "--bogus", "--help" }));
+    try testing.expect(!printsOnlyHelp(a, &.{ "add", "fs", "--", "npx", "--help" }));
+    try testing.expect(!printsOnlyHelp(a, &.{ "login", "--help" }));
 }
 
 test "parseAdd: a stdio server takes everything after -- as its command, --help included" {
