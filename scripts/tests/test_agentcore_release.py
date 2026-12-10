@@ -820,6 +820,20 @@ class DoorTest(Tree):
                 out.addfile(info, io.BytesIO(data))
         self.assertIn("dirty tree", self.findings())
 
+    def test_an_archive_without_lean_kernels_is_refused(self) -> None:
+        self.replace_sdk(include_lean_kernels=False)
+        found = self.findings()
+        self.assertIn("missing Lean governance kernel asset libexec/metacodes/metacodes-formal-kernel", found)
+        self.assertIn("missing Lean governance kernel asset libexec/metacodes/metacodes-project-kernel", found)
+        self.assertIn("missing Lean governance kernel asset licenses/lean4-LICENSE", found)
+
+    def test_an_archive_with_mismatched_kernel_provenance_is_refused(self) -> None:
+        self.replace_sdk(overrides={
+            "libexec/metacodes/metacodes-formal-kernel.provenance.json": json.dumps({"binary_sha256": "0" * 64}) + "\n",
+        })
+        found = self.findings()
+        self.assertIn("metacodes-formal-kernel.provenance.json records binary_sha256=", found)
+
     def test_no_agentcore_archive_is_refused(self) -> None:
         for path in self.dist.glob("metask-agentcore-*"):
             path.unlink()
@@ -1130,8 +1144,48 @@ class SumsTest(unittest.TestCase):
 
 
 class RehearseTest(Tree):
-    def run_rehearse(self) -> str:
+    def run_rehearse(self, zig_calls: list[list[str]] | None = None) -> str:
         work = Path(self._tmp.name) / "work"
+        work.mkdir(exist_ok=True)
+        real_run = subprocess.run
+
+        def fake_run(argv, *args, **kwargs):
+            if argv and argv[0] == "zig":
+                if zig_calls is not None:
+                    zig_calls.append(list(argv))
+                return subprocess.CompletedProcess(argv, 0)
+            return real_run(argv, *args, **kwargs)
+
+        fake_pins = [f"-Dformal-kernel-sha256={'a' * 64}", f"-Dproject-kernel-sha256={'b' * 64}"]
+        with (
+            mock.patch.object(release.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(release.kernel_pins, "pins", return_value=fake_pins),
+            mock.patch.object(release, "package_languages", return_value=[]),
+            mock.patch.object(release, "verify_dist", return_value=[]),
+            mock.patch.object(release, "assets_in", return_value=[Path("a"), Path("b")]),
+        ):
+            return release.rehearse(self.root, TARGET, work)
+
+    def test_rehearse_stages_lean_kernels_and_pins_agentcore_archive(self) -> None:
+        self.release_built()
+        rc.apply_version(self.root, "0.10.1-dev")
+        (self.root / "src" / "lib.zig").write_text("pub const x = 2;\n", encoding="utf-8")
+        self.commit("fix: internal change")
+        calls: list[list[str]] = []
+        outcome = self.run_rehearse(zig_calls=calls)
+        self.assertIn("rehearsed a formal AgentCore 0.13.1", outcome)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][:4], ["zig", "build", "kernels:stage", "-Dlean-kernels=on"])
+        self.assertEqual(calls[1][:3], ["zig", "build", "agentcore:archive"])
+        self.assertIn(f"-Dformal-kernel-sha256={'a' * 64}", calls[1])
+        self.assertIn(f"-Dproject-kernel-sha256={'b' * 64}", calls[1])
+
+    def test_rehearse_runs_strict_doctor_on_unpacked_bundle(self) -> None:
+        self.release_built()
+        rc.apply_version(self.root, "0.10.1-dev")
+        (self.root / "src" / "lib.zig").write_text("pub const x = 2;\n", encoding="utf-8")
+        self.commit("fix: internal change")
+        work = Path(self._tmp.name) / "work-doctor"
         work.mkdir(exist_ok=True)
         real_run = subprocess.run
 
@@ -1140,13 +1194,36 @@ class RehearseTest(Tree):
                 return subprocess.CompletedProcess(argv, 0)
             return real_run(argv, *args, **kwargs)
 
+        fake_pins = [f"-Dformal-kernel-sha256={'a' * 64}", f"-Dproject-kernel-sha256={'b' * 64}"]
+        archive_stub = work / "dist" / f"metask-agentcore-0.13.1-{TARGET}.tar.gz"
+        unpacked_stub = work / "unpacked" / f"metask-agentcore-0.13.1-{TARGET}"
         with (
             mock.patch.object(release.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(release.kernel_pins, "pins", return_value=fake_pins),
             mock.patch.object(release, "package_languages", return_value=[]),
             mock.patch.object(release, "verify_dist", return_value=[]),
-            mock.patch.object(release, "assets_in", return_value=[Path("a"), Path("b")]),
+            mock.patch.object(release, "assets_in", return_value=[archive_stub]),
+            mock.patch.object(release, "lock_of", return_value=mock.sentinel.lock),
+            mock.patch.object(release, "unpack_locked", return_value=unpacked_stub),
+            mock.patch.object(release.verify_install_prefix, "run_doctor", return_value=["doctor: formal_kernel match is False"]) as doctor_mock,
         ):
-            return release.rehearse(self.root, TARGET, work)
+            with self.assertRaisesRegex(common.CutError, "failed doctor"):
+                release.rehearse(self.root, TARGET, work)
+            doctor_mock.assert_called_once_with(unpacked_stub, release=True, executable="metacodes-runner")
+
+    def test_lean_kernel_and_runtime_license_changes_move_input_digest(self) -> None:
+        before = release.input_digest(self.root)
+        lean_file = self.root / "control-plane" / "lean" / "Kernel.lean"
+        lean_file.parent.mkdir(parents=True, exist_ok=True)
+        lean_file.write_text("def x := 1\n", encoding="utf-8")
+        self.commit("feat: lean source")
+        after_lean = release.input_digest(self.root)
+        self.assertNotEqual(before, after_lean)
+        license_file = self.root / "vendor" / "lean-runtime" / "lean4-LICENSE"
+        license_file.parent.mkdir(parents=True, exist_ok=True)
+        license_file.write_text("Apache-2.0\n", encoding="utf-8")
+        self.commit("chore: lean runtime license")
+        self.assertNotEqual(after_lean, release.input_digest(self.root))
 
     def test_empty_unreleased_changelog_rehearses_without_relaxing_apply_cut(self) -> None:
         self.release_built()
@@ -1240,6 +1317,10 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(self.text.count('-Dagentcore-archive-dir="$RUNNER_TEMP/tui-sdk-dist"'), 2)
         self.assertNotIn("fetch-reused", self.text)
         self.assertIn('verify-dist --product "$RELEASE_PRODUCT"', self.text)
+        self.assertIn("zig build agentcore:gate -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --test-timeout 5m $KERNEL_PINS", self.text)
+        self.assertIn('zig build agentcore:archive -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/dist" $KERNEL_PINS', self.text)
+        self.assertIn("zig build agentcore:gate -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --test-timeout 5m %KERNEL_PINS%", self.text)
+        self.assertIn('zig build agentcore:archive -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\\dist" %KERNEL_PINS%', self.text)
         self.assertIn('npm_publish.py stage --product "$RELEASE_PRODUCT"', self.text)
 
     def test_an_agentcore_draft_never_becomes_the_latest_release(self) -> None:
@@ -1596,8 +1677,11 @@ class DevelopmentWorkflowTest(unittest.TestCase):
         names = [step.get("name", step.get("uses", "")) for step in steps]
         tools = next(i for i, step in enumerate(steps) if step.get("with", {}).get("path") == ".agentcore-tools")
         self.assertEqual(steps[tools]["with"]["ref"], "${{ github.event.repository.default_branch }}")
+        self.assertLess(names.index("Build the Lean kernels and their pins"), names.index("Build the AgentCore archive"))
         self.assertLess(names.index("Build the AgentCore archive"), tools)
         self.assertLess(tools, names.index("Lock entry"))
+        archive_step = steps[names.index("Build the AgentCore archive")]
+        self.assertIn("$KERNEL_PINS", archive_step["run"])
 
 
 class IntelReleaseWorkflowTest(unittest.TestCase):
