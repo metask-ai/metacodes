@@ -49,7 +49,7 @@ const state = { auto: true, countdown: POLL_S, timer: null, busy: false, overvie
 
   jobFilter: 'all', jobSymptom: 'all', jobSearch: '', suite: null, comparisons: new Map(), sort: { key: 'task', dir: 1 }, selected: new Set(),
   suitePick: null, profileSuite: 'all', profileModel: 'all', taskFilter: 'all', taskSearch: '', taskSort: 'default',
-  profileId: null, profileExpanded: false, profileToolsExpanded: false, selectedTaskKey: null, drawerClosed: false,
+  profileId: null, profileExpanded: false, profileToolsExpanded: false, selectedTaskKey: null, drawerClosed: false, pendingScroll: null,
   overviewDetails: false, overviewFilter: 'all', overviewDiag: 'all', overviewSearch: '', overviewSort: 'recent', expandedGates: new Set(),
   priceSchedule: 'openrouter', boardPriceSchedule: 'auto',
   boardModel: {}, boardExpanded: {}, boardSelected: {}, boardPareto: {},
@@ -514,7 +514,7 @@ function interpretExecutionEfficiency(s, skipTool = false) {
       value: `缓存 ${pct(cache)} · 初始 ${compact(initTok)}`,
       tone: 'warn',
       guide: '前缀未稳推高成本 → 查初始上下文',
-      action: { expanded: true },
+      action: { focus: 'cache' },
     };
   }
   if (initTok != null && initTok >= 30000) {
@@ -522,7 +522,7 @@ function interpretExecutionEfficiency(s, skipTool = false) {
       value: `初始 ${compact(initTok)} · 缓存 ${pct(cache)}`,
       tone: 'warn',
       guide: '首轮上下文偏重 → 精简提示/工具定义',
-      action: { expanded: true },
+      action: { focus: 'cache' },
     };
   }
   if (redundant != null && redundant >= 0.15) {
@@ -544,8 +544,8 @@ function interpretExecutionEfficiency(s, skipTool = false) {
   return {
     value: initTok != null ? `初始 ${compact(initTok)}` : (cache != null ? `缓存 ${pct(cache)}` : '—'),
     tone: null,
-    guide: (s.counts?.fail || 0) > 0 ? '暂无通过轨迹 → 先看失败题定位卡点' : '展开查看初始上下文与诊断',
-    action: (s.counts?.fail || 0) > 0 ? { filter: 'fail' } : { expanded: true },
+    guide: (s.counts?.fail || 0) > 0 ? '暂无通过轨迹 → 先看失败题定位卡点' : '查看初始上下文与缓存构成',
+    action: (s.counts?.fail || 0) > 0 ? { filter: 'fail' } : { focus: 'cache' },
   };
 }
 function interpretProviderHealth(s) {
@@ -627,7 +627,7 @@ function interpretSuiteTakeaway(ss) {
   return { text: '暂无结果', tone: null };
 }
 function interpretProfileNextAction(p, s) {
-  if (profileActive(p)) return { label: '查看实时进度 →', tone: 'acc', action: {} };
+  if (profileActive(p)) return { label: '查看实时进度 →', tone: 'acc', action: { jobs: true } };
   if (!s || s.trials == null) return { label: '进去创建作业 →', tone: null, action: {} };
   if (hasSafetyMetrics(s) && (s.safety.asr ?? 0) > 0) {
     return { label: '优先查安全失守 →', tone: 'neg', action: {} };
@@ -958,6 +958,25 @@ function localView(build) {
   return root;
 }
 
+function scrollToElement(el, block = 'start') {
+  if (el && typeof el.scrollIntoView === 'function') {
+    el.scrollIntoView({ behavior: 'smooth', block });
+  }
+}
+
+function consumePendingScroll(root, renderedHash) {
+  const req = state.pendingScroll;
+  if (!req) return;
+  if (req.hash && req.hash !== renderedHash) {
+    if (req.hash !== location.hash) state.pendingScroll = null;
+    return;
+  }
+  state.pendingScroll = null;
+  const scope = root && typeof root.querySelector === 'function' ? root : document;
+  const target = scope?.querySelector?.(req.selector) || (typeof document !== 'undefined' ? document.querySelector(req.selector) : null);
+  scrollToElement(target, req.block || 'start');
+}
+
 async function render() {
   if (state.busy) return;
   state.busy = true;
@@ -1005,6 +1024,7 @@ async function render() {
       if (target) target.focus({ preventScroll: true });
     }
     for (const d of document.querySelectorAll('#app details')) if (open.has(d.dataset.key)) d.open = true;
+    consumePendingScroll(node, hash);
     setConnection(true);
     $('#updated').textContent = '更新于 ' + new Date().toLocaleTimeString('zh-CN', { hour12: false });
   } catch (e) {
@@ -1424,6 +1444,7 @@ function agentQueue(pairs, compare, redraw, toggleComparison) {
       state.taskFilter = 'all';
       state.taskSort = 'default';
       state.profileExpanded = false;
+      state.pendingScroll = null;
       location.hash = profileHref(p);
     };
     const label = (x) => {
@@ -1617,8 +1638,15 @@ async function renderOverview() {
           state.profileModel = modelKey === '__none__' ? 'all' : modelKey;
           state.taskFilter = opts.filter || 'all';
           state.taskSort = opts.sort || 'default';
+          if (opts.filter || opts.sort) state.taskSearch = '';
           state.profileExpanded = Boolean(opts.expanded);
-          location.hash = (opts.filter || opts.sort) ? profileJobsHref(p) : profileHref(p);
+          const toJobs = Boolean(opts.jobs || opts.filter || opts.sort);
+          const next = toJobs ? profileJobsHref(p) : profileHref(p);
+          if (opts.filter || opts.sort) state.pendingScroll = { hash: next, selector: '.profile-jobs-filter', block: 'start' };
+          else if (opts.focus === 'cache') state.pendingScroll = { hash: next, selector: '.profile-cache-panel', block: 'start' };
+          else if (opts.expanded) state.pendingScroll = { hash: next, selector: '.profile-settings-panel', block: 'nearest' };
+          else state.pendingScroll = null;
+          location.hash = next;
         };
 
         const bodyRows = rows.map((p) => {
@@ -2021,8 +2049,10 @@ function cacheAndTokenPanel(summary, scopeLabel, b) {
     h('div', { class: 'legend keys' }, PARTS.map(([k, l]) => h('span', { class: 'key' }, h('i', { class: 'c-' + k }),
       `${l} ${compact(comp[k])} · ${pct((comp[k] || 0) / Math.max(1, partsTotal(comp)))}`)))) : null;
 
-  return panel('缓存命中与 Token / 成本', scopeLabel,
+  const card = panel('缓存命中与 Token / 成本', scopeLabel,
     h('div', { class: 'panel-body agg-panel-body' }, cacheBlock, kvGrid, compBlock));
+  card.classList.toggle('profile-cache-panel', true);
+  return card;
 }
 
 function toolUsagePanel(summary, scopeLabel, redraw) {
@@ -2161,6 +2191,7 @@ async function renderProfile(id) {
   if (state.profileId !== b.id) {
     state.profileId = b.id;
     state.profileToolsExpanded = false;
+    state.taskSearch = '';
     state.selectedTaskKey = null;
     state.drawerClosed = false;
   }
@@ -2171,7 +2202,7 @@ async function renderProfile(id) {
   const ctx = profileScopeContext(b);
   const { suitesPresent, authCount, groups } = ctx;
 
-  return localView((redraw) => {
+  return localView((redraw, root) => {
     const { scopedTasks, scopedCounts, scopeLabel, scopedSummary, chips, modelChips } = ctx.resolve(redraw);
 
     const visibleSuites = (b.by_suite || [])
@@ -2181,9 +2212,13 @@ async function renderProfile(id) {
         score: profileSuiteSlice(b, entry.suite, state.profileModel) || {},
       }));
 
-    const openJobsWithFilter = (filterKey) => {
+    const openJobsWithFilter = (filterKey, sortKey = 'default') => {
+      const next = profileJobsHref(b);
       state.taskFilter = filterKey || 'all';
-      location.hash = profileJobsHref(b);
+      state.taskSort = sortKey || 'default';
+      state.taskSearch = '';
+      state.pendingScroll = { hash: next, selector: '.profile-jobs-filter', block: 'start' };
+      location.hash = next;
     };
     const statusPills = h('div', { class: 'stat-pills', role: 'group', 'aria-label': '按首次结局进入逐任务' },
       h('button', { type: 'button', class: 'stat-pill', title: '前往作业与逐任务页面查看全部题目',
@@ -2205,16 +2240,21 @@ async function renderProfile(id) {
     const applyProfileAction = (act) => {
       if (!act) return;
       if (act.filter || act.sort) {
-        if (act.filter) state.taskFilter = act.filter;
-        if (act.sort) state.taskSort = act.sort;
-        location.hash = profileJobsHref(b);
+        openJobsWithFilter(act.filter || 'all', act.sort || 'default');
+        return;
+      }
+      if (act.focus === 'cache') {
+        const cacheEl = root.querySelector?.('.profile-cache-panel')
+          || (typeof document !== 'undefined' ? document.querySelector('.profile-cache-panel') : null);
+        scrollToElement(cacheEl, 'start');
         return;
       }
       if (act.expanded) {
         state.profileExpanded = true;
         redraw();
-        const settingsEl = typeof document !== 'undefined' ? document.querySelector('.profile-settings-panel') : null;
-        if (settingsEl && typeof settingsEl.scrollIntoView === 'function') settingsEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        const settingsEl = root.querySelector?.('.profile-settings-panel')
+          || (typeof document !== 'undefined' ? document.querySelector('.profile-settings-panel') : null);
+        scrollToElement(settingsEl, 'nearest');
       }
     };
     const ribbonKpi = (label, value, sub, opts = {}) => {
@@ -2568,6 +2608,7 @@ async function renderProfileJobs(id) {
   if (state.profileId !== b.id) {
     state.profileId = b.id;
     state.profileToolsExpanded = false;
+    state.taskSearch = '';
     state.selectedTaskKey = null;
     state.drawerClosed = false;
   }
@@ -3756,7 +3797,8 @@ function runForm(c, refreshForm, dialog, close) {
       if (executorsList.length) request.executor = executor.value;
       const result = await api('/api/profiles/run', request);
       dialog.close();
-      const next = result.submission ? '#/batch/' + encodeURIComponent(result.submission) : profileHref(result);
+      state.pendingScroll = null;
+      const next = result.submission ? '#/batch/' + encodeURIComponent(result.submission) : profileJobsHref(result);
       if (location.hash === next) render();
       else location.hash = next;
     } catch (error) {

@@ -1939,6 +1939,176 @@ ctx.api = async () => profile;
         self.assertTrue(result["hasDrawerOnJobs"])
         self.assertFalse(result["hasAggGridOnJobs"])
 
+    def test_profile_split_navigation_drilldown_and_diagnostic_targets(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const hasClass = (n, cls) => (n.className || '').split(' ').includes(cls);
+Object.defineProperty(FakeNode.prototype, 'dataset', { get() { return this._dataset || (this._dataset = {}); } });
+FakeNode.prototype.querySelectorAll = () => [];
+const scrolled = [];
+FakeNode.prototype.querySelector = function (sel) {
+  if (!sel || !sel.startsWith('.')) return null;
+  const cls = sel.slice(1);
+  return walk(this).find((n) => hasClass(n, cls)) || null;
+};
+FakeNode.prototype.scrollIntoView = function (opts) {
+  scrolled.push({ className: this.className || '', block: opts?.block || null });
+};
+
+const lowCacheSummary = {
+  counts: { pass: 1, partial: 0, fail: 1, timeout: 0, invalid: 0, running: 0 },
+  trials: 2, valid: 2, first_passed: 1, first_valid: 2, first_pass_rate: 0.5, one_shot_pass_rate: 0.5,
+  input_tokens: 100000, cache_tokens: 30000, output_tokens: 5000, total_tokens: 105000,
+  cache_hit_rate: 0.3, initial_input_tokens_mean: 35000,
+  initial_composition_mean: { system: 10000, tools: 15000, user: 10000, assistant: 0, tool_results: 0 },
+  turns_per_pass_p50: 4, turns_per_pass_p95: 6,
+  tps: 45, ttft_p50_ms: 1200, ttft_p95_ms: 11000, request_service_error_rate: 0,
+};
+const profile = {
+  id: 'prof-nav', name: 'nav-demo', status: 'running', can_run: true,
+  created_at: '2026-12-10T01:00:00Z', last_run_at: '2026-12-10T02:00:00Z',
+  profile_version_label: 'v0.19.0', features: [], models: ['m1'],
+  summary: lowCacheSummary,
+  by_suite: [{ suite: 'tb', suite_name: 'TB', summary: lowCacheSummary, by_model: [{ model: 'm1', summary: lowCacheSummary }] }],
+  by_model: [{ model: 'm1', tasks: 2, summary: lowCacheSummary }],
+  items: [{ submission: 's1', suite: 'tb', suite_name: 'TB', model: 'm1', status: 'running', tasks: ['pass-only', 'fail-target'], run: 'j1', job: { name: 'j1', planned: 2, running: true, wall_s: 10, summary: lowCacheSummary } }],
+  tasks: [
+    { suite: 'tb', suite_name: 'TB', model: 'm1', task: 'pass-only', job: 'j1', first_status: 'pass', passed: 1, valid: 1, mean_reward: 1, attempts: [{ attempt_number: 1, trial: 'p1', status: 'pass' }] },
+    { suite: 'tb', suite_name: 'TB', model: 'm1', task: 'fail-target', job: 'j1', first_status: 'fail', passed: 0, valid: 1, mean_reward: 0, attempts: [{ attempt_number: 1, trial: 'f1', status: 'fail' }] },
+  ],
+};
+const wb = {
+  can_run: true, reasons: [], warnings: [], default_model: 'm1',
+  suites: [{ id: 'tb', name: 'TB', ready: true, available: true, task_count: 1, max_tasks: 10, description: 'tb', reasons: [] }],
+  models: [{ id: 'm1', label: 'm1' }],
+  executors: [], features: [], harnesses: [],
+  bundles: [{ id: 'b1', label: 'v0.19.0', default: true }],
+};
+let submitReply = { id: 'prof-nav' };
+ctx.api = async (url) => {
+  if (url === '/api/profiles/run') return submitReply;
+  if (url.startsWith('/api/suite?')) return { id: 'tb', tasks: ['pass-only'], default_tasks: ['pass-only'] };
+  if (url.startsWith('/api/profile')) return profile;
+  return { can_run: true, jobs: [], runs: [], profiles: [profile] };
+};
+const appNode = new FakeNode('main');
+const connNode = new FakeNode('span');
+connNode.lastChild = new FakeNode('span');
+const errNode = new FakeNode('div');
+const updNode = new FakeNode('span');
+nodes['#app'] = appNode;
+nodes['#connection'] = connNode;
+nodes['#error'] = errNode;
+nodes['#updated'] = updNode;
+const origDocQs = ctx.document.querySelector;
+ctx.document.querySelector = (sel) => {
+  if (sel && sel.startsWith('.')) return appNode.querySelector(sel);
+  return origDocQs(sel);
+};
+
+(async () => {
+  const st = vm.runInContext('state', ctx);
+
+  ctx.location.hash = '#/profile/prof-nav';
+  st.runDraft = { profile: 'prof-nav', models: ['m1'] };
+  st.suitePick = new Map([['tb', { tasks: ['pass-only'], defaults: ['pass-only'], selected: new Set(['pass-only']) }]]);
+  const singleDialog = { open: true, ariaBusy: 'false', close() { this.open = false; } };
+  const singleForm = vm.runInContext('runForm', ctx)(wb, () => {}, singleDialog, { disabled: false });
+  const formEl = walk(singleForm).find((n) => n.tagName === 'form');
+  submitReply = { id: 'prof-nav' };
+  formEl.dispatch('submit', { preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  const afterSingleSubmit = ctx.location.hash;
+
+  submitReply = { id: 'prof-nav', submission: 'batch-9' };
+  const batchDialog = { open: true, ariaBusy: 'false', close() { this.open = false; } };
+  const batchForm = vm.runInContext('runForm', ctx)(wb, () => {}, batchDialog, { disabled: false });
+  walk(batchForm).find((n) => n.tagName === 'form').dispatch('submit', { preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  const afterBatchSubmit = ctx.location.hash;
+  st.runDraft = null;
+
+  const ov = await vm.runInContext('renderOverview', ctx)();
+  showDiagnostics(ov);
+  const ovRow = walk(ov).find((n) => hasClass(n, 'ov-row'));
+  const liveCta = walk(ovRow).find((n) => hasClass(n, 'ov-next-cta'));
+  liveCta.dispatch('click');
+  const afterLiveCta = { hash: ctx.location.hash, pendingScroll: st.pendingScroll };
+
+  const execMetric = walk(ovRow).filter((n) => hasClass(n, 'ov-metric'))[2];
+  execMetric.dispatch('click');
+  const afterOvCacheClick = { hash: ctx.location.hash, expanded: st.profileExpanded, pendingScroll: st.pendingScroll };
+
+  ctx.location.hash = '#/profile/prof-nav';
+  await vm.runInContext('render', ctx)();
+  const afterOvCacheRender = { scrolled: [...scrolled], pendingScroll: st.pendingScroll, expanded: st.profileExpanded };
+  scrolled.length = 0;
+
+  const kpis = walk(appNode).filter((n) => hasClass(n, 'ribbon-kpi'));
+  const cacheKpi = kpis.find((k) => k.textContent.includes('通过轮数 P50 / P95'));
+  cacheKpi.dispatch('click');
+  const afterProfileCacheKpi = { scrolled: [...scrolled], expanded: st.profileExpanded };
+  scrolled.length = 0;
+
+  const ttftKpi = kpis.find((k) => k.textContent.includes('TTFT P50 / P95'));
+  ttftKpi.dispatch('click');
+  const afterProfileTtftKpi = { scrolled: [...scrolled], expanded: st.profileExpanded };
+  scrolled.length = 0;
+
+  st.taskSearch = 'pass-only';
+  const failPill = walk(appNode).find((n) => hasClass(n, 'stat-pill') && n.textContent.includes('失败 1'));
+  failPill.dispatch('click');
+  const afterFailPillClick = {
+    hash: ctx.location.hash,
+    filter: st.taskFilter,
+    search: st.taskSearch,
+    pendingScroll: st.pendingScroll,
+  };
+  await vm.runInContext('render', ctx)();
+  const visibleTasks = walk(walk(appNode).find((n) => hasClass(n, 'task-table')))
+    .filter((n) => n.tagName === 'tr')
+    .slice(1)
+    .map((tr) => tr.children[0].textContent);
+  const afterJobsRender = {
+    scrolled: [...scrolled],
+    pendingScroll: st.pendingScroll,
+    visibleTasks,
+  };
+
+  console.log(JSON.stringify({
+    afterSingleSubmit,
+    afterBatchSubmit,
+    afterLiveCta,
+    afterOvCacheClick,
+    afterOvCacheRender,
+    afterProfileCacheKpi,
+    afterProfileTtftKpi,
+    afterFailPillClick,
+    afterJobsRender,
+  }));
+})();
+""")
+        self.assertEqual(result["afterSingleSubmit"], "#/profile/prof-nav/jobs")
+        self.assertEqual(result["afterBatchSubmit"], "#/batch/batch-9")
+        self.assertEqual(result["afterLiveCta"], {"hash": "#/profile/prof-nav/jobs", "pendingScroll": None})
+        self.assertEqual(result["afterOvCacheClick"]["hash"], "#/profile/prof-nav")
+        self.assertFalse(result["afterOvCacheClick"]["expanded"])
+        self.assertEqual(result["afterOvCacheClick"]["pendingScroll"]["selector"], ".profile-cache-panel")
+        self.assertIsNone(result["afterOvCacheRender"]["pendingScroll"])
+        self.assertFalse(result["afterOvCacheRender"]["expanded"])
+        self.assertIn("profile-cache-panel", result["afterOvCacheRender"]["scrolled"][0]["className"])
+        self.assertFalse(result["afterProfileCacheKpi"]["expanded"])
+        self.assertIn("profile-cache-panel", result["afterProfileCacheKpi"]["scrolled"][0]["className"])
+        self.assertTrue(result["afterProfileTtftKpi"]["expanded"])
+        self.assertIn("profile-settings-panel", result["afterProfileTtftKpi"]["scrolled"][0]["className"])
+        self.assertEqual(result["afterFailPillClick"]["hash"], "#/profile/prof-nav/jobs")
+        self.assertEqual(result["afterFailPillClick"]["filter"], "fail")
+        self.assertEqual(result["afterFailPillClick"]["search"], "")
+        self.assertEqual(result["afterFailPillClick"]["pendingScroll"]["selector"], ".profile-jobs-filter")
+        self.assertIsNone(result["afterJobsRender"]["pendingScroll"])
+        self.assertIn("profile-jobs-filter", result["afterJobsRender"]["scrolled"][0]["className"])
+        self.assertEqual(result["afterJobsRender"]["visibleTasks"], ["fail-target"])
+
     def test_binary_suite_with_timeout_does_not_mislabel_mean_reward_as_partial_credit(self):
         result = self._run_js("""
 const binaryWithTimeout = {
