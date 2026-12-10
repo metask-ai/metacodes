@@ -684,7 +684,7 @@ pub fn wireTinyKgdTestInput(run: *std.Build.Step.Run, staged: ?StagedTinyKgd) vo
 /// `auto` does so whenever a native Lean toolchain (`lake`) is found, so a
 /// machine with elan runs every kernel-gated test with no configuration; `on`
 /// fails the build instead of skipping when it is not; `off` never builds them.
-const LeanKernelsMode = enum { auto, on, off };
+pub const LeanKernelsMode = enum { auto, on, off };
 
 const StagedLeanKernel = struct {
     install_step: *std.Build.Step,
@@ -695,9 +695,19 @@ const StagedLeanKernel = struct {
     path_variable: []const u8,
 };
 
+pub const StagedLeanKernelArtifacts = struct {
+    formal_bin: std.Build.LazyPath,
+    formal_provenance: std.Build.LazyPath,
+    formal_receipt: std.Build.LazyPath,
+    project_bin: std.Build.LazyPath,
+    project_provenance: std.Build.LazyPath,
+};
+
 pub const StagedLeanKernels = struct {
     formal: ?StagedLeanKernel = null,
     project: ?StagedLeanKernel = null,
+    artifacts: ?StagedLeanKernelArtifacts = null,
+    unavailable_reason: ?[]const u8 = null,
 };
 
 pub fn wireLeanKernelTestInputs(run: *std.Build.Step.Run, staged: StagedLeanKernels) void {
@@ -783,14 +793,18 @@ fn findBash(b: *std.Build) ?[]const u8 {
 /// stdin: the elan `lake` proxy failed with "The handle is invalid (os error
 /// 6)" or "The request is not supported (os error 50)", and MSYS tools with
 /// EBADF (#180).
-fn addKernelScript(b: *std.Build, bash: []const u8, name: []const u8, script: []const u8, lake: []const u8) *std.Build.Step.Run {
+fn addKernelScript(b: *std.Build, bash: []const u8, name: []const u8, home_name: []const u8, script: []const u8, lake: []const u8) *std.Build.Step.Run {
     const run = b.addSystemCommand(&.{bash});
     run.setName(name);
     run.setStdIn(.{ .bytes = "" });
+    agentcore.isolateStagingHome(run, home_name);
+    const env = &b.graph.environ_map;
+    if (env.get("ELAN_HOME")) |elan_home| {
+        if (elan_home.len != 0) run.setEnvironmentVariable("ELAN_HOME", elan_home);
+    } else if (env.get("HOME") orelse (if (b.graph.host.result.os.tag == .windows) env.get("USERPROFILE") else null)) |user_home| {
+        if (user_home.len != 0) run.setEnvironmentVariable("ELAN_HOME", b.pathJoin(&.{ user_home, ".elan" }));
+    }
     run.addFileArg(b.path(script));
-    // An argument, not setEnvironmentVariable: setting one variable copies the
-    // whole environment into the cache key, and the kernels (with their
-    // timestamped receipt) would rebuild whenever any variable changed.
     run.addArgs(&.{ "--lake", lake });
     return run;
 }
@@ -833,7 +847,7 @@ fn stageLeanKernels(
 ) StagedLeanKernels {
     if (mode == .off) {
         stage_step.dependOn(&b.addFail("kernels:stage is disabled by -Dlean-kernels=off").step);
-        return .{};
+        return .{ .unavailable_reason = "disabled by -Dlean-kernels=off" };
     }
     const host = b.graph.host.result;
     const unavailable: ?[]const u8 = if (target.result.os.tag != host.os.tag or target.result.cpu.arch != host.cpu.arch)
@@ -847,7 +861,7 @@ fn stageLeanKernels(
     if (unavailable) |reason| {
         const fail = &b.addFail(b.fmt("kernels:stage: {s}", .{reason})).step;
         stage_step.dependOn(fail);
-        if (mode == .auto) return .{};
+        if (mode == .auto) return .{ .unavailable_reason = reason };
         // -Dlean-kernels=on: every wired test run that would have needed a
         // staged kernel inherits the failure instead of skipping.
         const env = &b.graph.environ_map;
@@ -862,6 +876,7 @@ fn stageLeanKernels(
                 .installed_path = "",
                 .path_variable = "METACODES_TEST_PROJECT_KERNEL_PATH",
             },
+            .unavailable_reason = reason,
         };
     }
     const lake = findLake(b).?;
@@ -873,13 +888,13 @@ fn stageLeanKernels(
     const formal_name = b.fmt("metacodes-formal-kernel{s}", .{exe_suffix});
     const project_name = b.fmt("metacodes-project-kernel{s}", .{exe_suffix});
 
-    const formal = addKernelScript(b, bash, "build formal kernel", "scripts/build-formal-kernel.sh", lake);
+    const formal = addKernelScript(b, bash, "build formal kernel", "lean-formal-kernel", "scripts/build-formal-kernel.sh", lake);
     const formal_bin = formal.addOutputFileArg(formal_name);
     const formal_provenance = formal.addOutputFileArg(b.fmt("{s}.provenance.json", .{formal_name}));
     const formal_receipt = formal.addOutputFileArg(b.fmt("{s}.build-receipt.json", .{formal_name}));
     addLeanSourceInputs(b, formal);
 
-    const project = addKernelScript(b, bash, "build project kernel", "scripts/build-project-harness-kernel.sh", lake);
+    const project = addKernelScript(b, bash, "build project kernel", "lean-project-kernel", "scripts/build-project-harness-kernel.sh", lake);
     const project_bin = project.addOutputFileArg(project_name);
     const project_provenance = project.addOutputFileArg(b.fmt("{s}.provenance.json", .{project_name}));
     addLeanSourceInputs(b, project);
@@ -908,6 +923,13 @@ fn stageLeanKernels(
             .install_step = &install_project.step,
             .installed_path = b.getInstallPath(dir, project_name),
             .path_variable = "METACODES_TEST_PROJECT_KERNEL_PATH",
+        },
+        .artifacts = .{
+            .formal_bin = formal_bin,
+            .formal_provenance = formal_provenance,
+            .formal_receipt = formal_receipt,
+            .project_bin = project_bin,
+            .project_provenance = project_provenance,
         },
     };
 }
@@ -1989,6 +2011,10 @@ pub fn build(b: *std.Build) void {
         .http_status_gate_step = http_status_gate_step,
         .tinykg = staged_tinykg,
         .tinykgd = staged_tinykgd,
+        .lean_kernels_mode = lean_kernels_mode,
+        .lean_kernels = staged_lean_kernels,
+        .formal_kernel_sha256 = g_formal_kernel_sha256,
+        .project_kernel_sha256 = g_project_kernel_sha256,
     });
     const agentcore_manifest_types_mod = agentcore_outputs.agentcore_manifest_types_mod;
     const agentcore_abi_test_mod = agentcore_outputs.agentcore_abi_test_mod;

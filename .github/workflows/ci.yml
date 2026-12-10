@@ -1119,6 +1119,20 @@ jobs:
           path: .zig-cache
           key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
           restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
+      - name: Restore Lean toolchain and build products
+        if: env.WARM_CACHE != 'true' && env.SDK != 'false'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            control-plane/lean/.lake
+          key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('control-plane/lean/lean-toolchain', 'control-plane/lean/lakefile.toml', 'control-plane/lean/lake-manifest.json', 'control-plane/lean/**/*.lean') }}
+          restore-keys: |
+            lean-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install pinned elan
+        if: env.SDK != 'false'
+        shell: bash
+        run: bash scripts/ci/install-elan.sh
       - name: SDK bindings
         if: env.SDK != 'false'
         shell: bash

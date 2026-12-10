@@ -25,6 +25,10 @@ pub const Inputs = struct {
     http_status_gate_step: *std.Build.Step,
     tinykg: ?root.StagedTinyKg,
     tinykgd: ?root.StagedTinyKgd,
+    lean_kernels_mode: root.LeanKernelsMode,
+    lean_kernels: root.StagedLeanKernels,
+    formal_kernel_sha256: ?[]const u8,
+    project_kernel_sha256: ?[]const u8,
 };
 
 pub const Outputs = struct {
@@ -345,6 +349,48 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     } else runner_runtime_step.dependOn(&b.addFail("AgentCore runner needs the validated TinyKG daemon for its target").step);
     const tinykg_license = b.addInstallFileWithDir(b.path("vendor/tinykg/LICENSE"), .prefix, b.fmt("{s}/licenses/tinykg-LICENSE", .{agentcore_bundle_rel}));
     runner_runtime_step.dependOn(&tinykg_license.step);
+    const has_formal_pin = inputs.formal_kernel_sha256 != null;
+    const has_project_pin = inputs.project_kernel_sha256 != null;
+    const has_lean_kernel_pins = has_formal_pin and has_project_pin;
+    if (has_formal_pin != has_project_pin) {
+        runner_runtime_step.dependOn(&b.addFail(
+            "AgentCore bundle requires both -Dformal-kernel-sha256 and -Dproject-kernel-sha256 together",
+        ).step);
+    } else if (has_lean_kernel_pins) {
+        if (inputs.lean_kernels.artifacts) |artifacts| {
+            const formal_name = b.fmt("metacodes-formal-kernel{s}", .{exe_suffix});
+            const project_name = b.fmt("metacodes-project-kernel{s}", .{exe_suffix});
+            const install_formal = b.addInstallFileWithDir(artifacts.formal_bin, .prefix, b.fmt("{s}/libexec/metacodes/{s}", .{ agentcore_bundle_rel, formal_name }));
+            const install_formal_provenance = b.addInstallFileWithDir(artifacts.formal_provenance, .prefix, b.fmt("{s}/libexec/metacodes/{s}.provenance.json", .{ agentcore_bundle_rel, formal_name }));
+            const install_formal_receipt = b.addInstallFileWithDir(artifacts.formal_receipt, .prefix, b.fmt("{s}/libexec/metacodes/{s}.build-receipt.json", .{ agentcore_bundle_rel, formal_name }));
+            const install_project = b.addInstallFileWithDir(artifacts.project_bin, .prefix, b.fmt("{s}/libexec/metacodes/{s}", .{ agentcore_bundle_rel, project_name }));
+            const install_project_provenance = b.addInstallFileWithDir(artifacts.project_provenance, .prefix, b.fmt("{s}/libexec/metacodes/{s}.provenance.json", .{ agentcore_bundle_rel, project_name }));
+            runner_runtime_step.dependOn(&install_formal.step);
+            runner_runtime_step.dependOn(&install_formal_provenance.step);
+            runner_runtime_step.dependOn(&install_formal_receipt.step);
+            runner_runtime_step.dependOn(&install_project.step);
+            runner_runtime_step.dependOn(&install_project_provenance.step);
+            for (manifest_contract.lean_runtime_license_files) |license_rel| {
+                const name = std.fs.path.basename(license_rel);
+                const install_license = b.addInstallFileWithDir(
+                    b.path(b.fmt("vendor/lean-runtime/{s}", .{name})),
+                    .prefix,
+                    b.fmt("{s}/{s}", .{ agentcore_bundle_rel, license_rel }),
+                );
+                runner_runtime_step.dependOn(&install_license.step);
+            }
+        } else {
+            const reason = inputs.lean_kernels.unavailable_reason orelse "Lean governance kernels are unavailable";
+            runner_runtime_step.dependOn(&b.addFail(b.fmt(
+                "AgentCore bundle pinned Lean governance kernels, but they could not be staged: {s}",
+                .{reason},
+            )).step);
+        }
+    } else if (inputs.lean_kernels_mode == .on) {
+        runner_runtime_step.dependOn(&b.addFail(
+            "AgentCore bundle with -Dlean-kernels=on requires both -Dformal-kernel-sha256 and -Dproject-kernel-sha256: build them first (`zig build kernels:stage --prefix <dir>`) and pass their digests, e.g. `$(python3 scripts/kernel_pins.py <dir>)`",
+        ).step);
+    }
     if (target.result.os.tag == .linux or target.result.os.tag == .windows) {
         const busybox = b.addSystemCommand(&.{
             if (@import("builtin").os.tag == .windows) "python" else "python3",
@@ -401,6 +447,12 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         agentcore_library_file,
         agentcore_shared_file,
     });
+    if (has_lean_kernel_pins) {
+        manifest_cmd.addArgs(&.{
+            inputs.formal_kernel_sha256.?,
+            inputs.project_kernel_sha256.?,
+        });
+    }
     manifest_cmd.setCwd(b.path("."));
     isolateHome(manifest_cmd, "agentcore-manifest");
     if (missing_agentcore_target) |failure| manifest_cmd.step.dependOn(&failure.step);
@@ -424,6 +476,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         b.fmt("-Dlibrary-file={s}", .{agentcore_library_file}),
         b.fmt("-Dshared-library-file={s}", .{agentcore_shared_file}),
         b.fmt("-Dexpected-strip={s}", .{if (agentcore_strip) "true" else "false"}),
+        b.fmt("-Dexpect-lean-kernels={s}", .{if (has_lean_kernel_pins) "true" else "false"}),
     });
     consumer_link_cmd.setCwd(b.path("."));
     consumer_link_cmd.step.dependOn(&manifest_cmd.step);
@@ -514,6 +567,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         b.fmt("-Dlibrary-file={s}", .{agentcore_library_file}),
         b.fmt("-Dshared-library-file={s}", .{agentcore_shared_file}),
         b.fmt("-Dexpected-strip={s}", .{if (agentcore_strip) "true" else "false"}),
+        b.fmt("-Dexpect-lean-kernels={s}", .{if (has_lean_kernel_pins) "true" else "false"}),
     });
     consumer_cmd.setCwd(b.path("."));
     isolateHome(consumer_cmd, "agentcore-consumer");
@@ -542,11 +596,23 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         ))
     else
         null;
+    const runner_doctor_cmd: ?*std.Build.Step.Run = if (native_agentcore_failure == null and has_lean_kernel_pins) blk: {
+        const cmd = b.addSystemCommand(&.{
+            b.pathJoin(&.{ agentcore_install_root, "bin", b.fmt("metacodes-runner{s}", .{exe_suffix}) }),
+            "doctor",
+            "--strict",
+        });
+        cmd.setCwd(b.path("."));
+        isolateStagingHome(cmd, "agentcore-runner-doctor");
+        cmd.step.dependOn(&manifest_cmd.step);
+        break :blk cmd;
+    } else null;
     if (native_agentcore_failure) |failure|
         agentcore_consumer_step.dependOn(&failure.step)
     else {
         agentcore_consumer_step.dependOn(&consumer_cmd.step);
         agentcore_consumer_step.dependOn(&zig_package_check_cmd.step);
+        if (runner_doctor_cmd) |cmd| agentcore_consumer_step.dependOn(&cmd.step);
     }
 
     const agentcore_gate_step = b.step("agentcore:gate", "Build, link and run the native source-free AgentCore delivery gate");
@@ -556,6 +622,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         agentcore_gate_step.dependOn(agentcore_test_step);
         agentcore_gate_step.dependOn(&consumer_cmd.step);
         agentcore_gate_step.dependOn(&zig_package_check_cmd.step);
+        if (runner_doctor_cmd) |cmd| agentcore_gate_step.dependOn(&cmd.step);
         if (agentcoreRustTarget(target.result)) |rust_target| {
             const rust_native_cmd = b.addSystemCommand(&.{ "cargo", "run", "--locked", "--example", "link_probe" });
             rust_native_cmd.addArgs(&.{
@@ -646,7 +713,7 @@ const IsolatedHome = struct {
 
 const staging_temporary_dir = "tmp";
 const staging_temporary_variables = [_][]const u8{ "TMPDIR", "TEMP", "TMP" };
-const staging_kept_variables = [_][]const u8{ "PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PROCESSOR_ARCHITECTURE", "LANG", "LC_ALL", "LC_CTYPE" };
+const staging_kept_variables = [_][]const u8{ "PATH", "ELAN_HOME", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "PROCESSOR_ARCHITECTURE", "LANG", "LC_ALL", "LC_CTYPE" };
 
 pub fn isolateStagingHome(run: *std.Build.Step.Run, name: []const u8) void {
     const b = run.step.owner;
