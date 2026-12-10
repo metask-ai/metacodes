@@ -34,11 +34,7 @@ TARGET_CONTRACTS = {
     "x86_64-linux": ("elf-static", "x86_64"),
     "aarch64-linux": ("elf-static", "aarch64"),
     "x86_64-windows": ("pe", "x86_64"),
-    # Upstream publishes no aarch64-windows binary; Windows-on-ARM runs the
-    # x86_64 executable through the OS's built-in x64 emulation. The vendor
-    # manifest declares this mapping explicitly instead of leaving ARM64
-    # Windows bundles without a working rg.
-    "aarch64-windows": ("pe", "x86_64"),
+    "aarch64-windows": ("pe", "aarch64"),
 }
 MACHO_MAGIC_64 = 0xFEEDFACF
 MACHO_CPUTYPES = {"aarch64": 0x0100000C, "x86_64": 0x01000007}

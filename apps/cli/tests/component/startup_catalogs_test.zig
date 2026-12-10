@@ -173,10 +173,7 @@ const Fixture = struct {
     }
 
     fn keptMetaskList(self: *Fixture, gateway: []const u8) ?[]u8 {
-        const list = cc.app_module.metask_session_list_mod;
-        const url = list.modelsUrl(std.testing.allocator, gateway) catch return null;
-        defer std.testing.allocator.free(url);
-        return list.kept(std.testing.allocator, self.state, url);
+        return cc.app_module.metask_listing_mod.kept(std.testing.allocator, self.state, .{ .session = .{ .gateway = gateway, .bearer = "" } });
     }
 
     fn expectNoKeptCopyHolds(self: *Fixture, secret: []const u8) !void {
@@ -573,12 +570,7 @@ test "L2 #1230 a start on another provider lists the stored Metask sign-in: the 
     defer a.free(deepseek_origin);
 
     try fx.storeMetaskSession(gateway, SIGN_IN_ACCESS);
-    {
-        const list = cc.app_module.metask_session_list_mod;
-        const url = try list.modelsUrl(a, gateway);
-        defer a.free(url);
-        list.keep(a, fx.state, url, GATEWAY_LIST);
-    }
+    cc.app_module.metask_listing_mod.keep(a, fx.state, .{ .session = .{ .gateway = gateway, .bearer = "" } }, GATEWAY_LIST);
 
     const app = try startOnDeepSeek(&fx, deepseek_origin);
     defer app.deinit();
@@ -639,12 +631,7 @@ test "L2 #1230 a Metask model from the kept list is refused once another process
     defer a.free(deepseek_origin);
 
     try fx.storeMetaskSession(listed_gateway, SIGN_IN_ACCESS);
-    {
-        const list = cc.app_module.metask_session_list_mod;
-        const url = try list.modelsUrl(a, listed_gateway);
-        defer a.free(url);
-        list.keep(a, fx.state, url, GATEWAY_LIST);
-    }
+    cc.app_module.metask_listing_mod.keep(a, fx.state, .{ .session = .{ .gateway = listed_gateway, .bearer = "" } }, GATEWAY_LIST);
     const app = try startOnDeepSeek(&fx, deepseek_origin);
     defer app.deinit();
     const started_offer = (try app.providerHost()).kernel.currentOfferId();
@@ -719,12 +706,7 @@ test "L2 #1230 after another process signs Metask in to another gateway, a faile
     defer a.free(deepseek_origin);
 
     try fx.storeMetaskSession(listed_gateway, SIGN_IN_ACCESS);
-    {
-        const list = cc.app_module.metask_session_list_mod;
-        const url = try list.modelsUrl(a, listed_gateway);
-        defer a.free(url);
-        list.keep(a, fx.state, url, GATEWAY_LIST);
-    }
+    cc.app_module.metask_listing_mod.keep(a, fx.state, .{ .session = .{ .gateway = listed_gateway, .bearer = "" } }, GATEWAY_LIST);
     const app = try startOnDeepSeek(&fx, deepseek_origin);
     defer app.deinit();
     const host = try app.providerHost();

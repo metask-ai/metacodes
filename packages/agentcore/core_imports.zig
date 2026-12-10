@@ -8,6 +8,7 @@ pub const api_request = @import("metacodes-ai").api.request;
 pub const api_stream = @import("metacodes-ai").api.stream;
 pub const compact_kernel = @import("metacodes-coding").core.compact_kernel;
 pub const compaction_control = @import("metacodes-coding").core.compaction_control;
+pub const context_caps = @import("metacodes-coding").core.context_caps;
 pub const context_blocks = @import("metacodes-coding").core.context_blocks;
 pub const conversation = @import("metacodes-kernel").conversation;
 pub const file_change = @import("metacodes-guard").core.file_change;

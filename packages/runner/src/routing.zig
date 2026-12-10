@@ -17,7 +17,6 @@ const state_env_mod = @import("app/state_env.zig");
 const startup_order = @import("app/startup_order.zig");
 
 const presets_mod = @import("app/presets.zig");
-const metask_session_list = @import("app/metask_session_list.zig");
 
 pub const StoredDefault = startup_order.StoredDefault;
 
@@ -53,11 +52,7 @@ const util_time = @import("metacodes-internal").util.time;
 
 const models_cache = @import("metacodes-internal").api.models_cache;
 
-pub fn metaskGatewayOrigin(messages_url: []const u8) ?[]const u8 {
-    const suffix = "/v1/messages";
-    if (!std.mem.endsWith(u8, messages_url, suffix)) return null;
-    return messages_url[0 .. messages_url.len - suffix.len];
-}
+const metask_listing = @import("metacodes-internal").api.metask_listing;
 
 /// 据 model 名前缀推断 provider 协议(纯函数,无 env)。gpt*/o1*/o3* → openai,gemini* → gemini,
 /// 其余 anthropic。env METACODES_PROVIDER 在 main 里显式覆盖此推断。
@@ -72,8 +67,22 @@ pub fn applyProviderRoute(
     allocator: std.mem.Allocator,
     profile_name: ?[]const u8,
 ) void {
-    applyStartRoute(config, allocator, profile_name, .from_config);
+    switch (applyStartRoute(config, allocator, profile_name, .from_config)) {
+        .bound => {},
+        .model_unchosen => |provider| failStartupRoute(allocator, .{ .model_unchosen = provider }),
+    }
 }
+
+pub const StartRoute = union(enum) {
+    bound,
+    model_unchosen: provider_ids_mod.Slug,
+};
+
+pub const StartListing = struct {
+    gateway: []const u8,
+    body: []const u8,
+    wires: provider_host.Host.MetaskWires,
+};
 
 pub const StartKey = enum {
     from_config,
@@ -89,13 +98,26 @@ pub fn applyStartRoute(
     allocator: std.mem.Allocator,
     profile_name: ?[]const u8,
     start_key: StartKey,
-) void {
+) StartRoute {
+    return applyListedStartRoute(config, allocator, profile_name, start_key, null);
+}
+
+pub fn applyListedStartRoute(
+    config: *types.Config,
+    allocator: std.mem.Allocator,
+    profile_name: ?[]const u8,
+    start_key: StartKey,
+    listing: ?StartListing,
+) StartRoute {
     const startup = @import("metacodes-internal").provider.startup;
     const host = buildProviderHost(allocator) orelse {
         std.debug.print("error: provider registry initialization failed\n", .{});
         std.process.exit(2);
     };
     defer host.destroy();
+    if (listing) |listed| host.ingestMetask(listed.gateway, listed.body, listed.wires) catch |err| {
+        @import("metacodes-internal").util.log.warn("catalog", "Metask's model list was not taken at start: {s}", .{@errorName(err)});
+    };
     const registry = &host.registry;
 
     const key_region = switch (start_key) {
@@ -116,8 +138,18 @@ pub fn applyStartRoute(
         std.debug.print("error: out of memory while resolving the provider route\n", .{});
         std.process.exit(2);
     };
-
+    switch (outcome) {
+        .failure => |failure| if (failure == .model_unchosen) return .{ .model_unchosen = failure.model_unchosen },
+        .route => {},
+    }
     applyStartupOutcome(config, allocator, outcome);
+    return .bound;
+}
+
+pub fn failStartupRoute(allocator: std.mem.Allocator, failure: provider_startup.Failure) noreturn {
+    const text = failure.message(allocator) catch "provider route resolution failed";
+    std.debug.print("error: {s}\n", .{text});
+    std.process.exit(2);
 }
 
 pub const MetaskSearch = struct {
@@ -204,8 +236,7 @@ pub fn keptMetaskList(arena: std.mem.Allocator, state_root: []const u8) ?MetaskL
     const tokens = session.tokens orelse return null;
     const stored_gateway = (metask_oauth_mod.modelGateway(tokens.gateway_url) catch null) orelse return null;
     const gateway = arena.dupe(u8, stored_gateway) catch return null;
-    const url = metask_session_list.modelsUrl(arena, gateway) catch return null;
-    return .{ .gateway = gateway, .body = metask_session_list.kept(arena, state_root, url) orelse return null };
+    return .{ .gateway = gateway, .body = metask_listing.kept(arena, state_root, .{ .session = .{ .gateway = gateway, .bearer = "" } }) orelse return null };
 }
 
 pub fn routeLabel(arena: std.mem.Allocator, host: *provider_host.Host, selection: provider_selection.RuntimeSelection) ?[]const u8 {
@@ -313,7 +344,7 @@ pub fn lookInMetask(allocator: std.mem.Allocator, host: *provider_host.Host, sta
     const stored_gateway = (metask_oauth_mod.modelGateway(tokens.gateway_url) catch null) orelse
         return .{ .missing = .{ .why = "the Metask session names no model gateway", .sign_in_again = .metask } };
     const gateway = allocator.dupe(u8, stored_gateway) catch return .{ .missing = .{ .why = "out of memory" } };
-    const url = metask_session_list.modelsUrl(allocator, gateway) catch return .{ .missing = .{ .why = "out of memory" } };
+    const url = metask_listing.modelsUrl(allocator, gateway) catch return .{ .missing = .{ .why = "out of memory" } };
     const unfetched: PinMissing = switch (fetchCurrentMetaskList(allocator, session, search.io, url)) {
         .body => |body| listed: {
             host.ingestMetask(gateway, body, .messages_and_chat) catch break :listed .{ .why = "its answer was not a model list" };
@@ -322,7 +353,7 @@ pub fn lookInMetask(allocator: std.mem.Allocator, host: *provider_host.Host, sta
         },
         .failed => |missing| missing,
     };
-    const kept = metask_session_list.kept(allocator, state_root, url) orelse return .{ .missing = .{
+    const kept = metask_listing.kept(allocator, state_root, .{ .session = .{ .gateway = gateway, .bearer = "" } }) orelse return .{ .missing = .{
         .why = std.fmt.allocPrint(allocator, "Metask's model list could not be fetched ({s}), and none is kept on this machine", .{unfetched.why}) catch unfetched.why,
         .sign_in_again = unfetched.sign_in_again,
     } };
@@ -372,7 +403,7 @@ pub fn failUnavailableDefault(allocator: std.mem.Allocator, unavailable: StoredD
     std.process.exit(2);
 }
 
-pub fn unavailableDefaultAlert(arena: std.mem.Allocator, unavailable: StoredDefault.Unavailable, instead: ?StartRoute) ?[]const u8 {
+pub fn unavailableDefaultAlert(arena: std.mem.Allocator, unavailable: StoredDefault.Unavailable, instead: ?RouteInstead) ?[]const u8 {
     const next = if (unavailable.sign_in_again) |sign_in|
         std.fmt.allocPrint(arena, "sign in again with {s}, or choose another default with /model", .{sign_in.slashCommand()}) catch return null
     else
@@ -793,7 +824,7 @@ pub fn browserSignInKey(arena: std.mem.Allocator, state_root: []const u8) ?[]u8 
 }
 
 /// What this start uses instead of a passed-over default, for the notice.
-pub const StartRoute = struct {
+pub const RouteInstead = struct {
     model: []const u8,
     origin: route_state_mod.CredentialOrigin,
 };
@@ -801,7 +832,7 @@ pub const StartRoute = struct {
 /// `The default model, DeepSeek · deepseek-v4-pro, has no key or sign-in;
 /// this session uses glm-5 · Metask.` (#485, 第四节第 2 级). `instead` is
 /// null when nothing else is set up either. In `arena`.
-pub fn skippedDefaultNotice(arena: std.mem.Allocator, label: []const u8, instead: ?StartRoute) ?[]const u8 {
+pub fn skippedDefaultNotice(arena: std.mem.Allocator, label: []const u8, instead: ?RouteInstead) ?[]const u8 {
     const route = instead orelse return std.fmt.allocPrint(arena, "The default model, {s}, has no key or sign-in, and nothing else is set up.", .{label}) catch null;
     var buf: [256]u8 = undefined;
     const line = route_state_mod.modelLine(&buf, .{ .bound = route.origin }, route.model);
@@ -850,7 +881,7 @@ pub fn applyMetaskWire(config: *types.Config, allocator: std.mem.Allocator, comm
         std.debug.print("error: Metask gateway route has no endpoint; run `{s} login --provider metask`\n", .{command_name(allocator)});
         std.process.exit(2);
     };
-    const origin = metaskGatewayOrigin(current) orelse current;
+    const origin = metask_listing.gatewayOrigin(current) orelse current;
     config.base_url = try std.fmt.allocPrint(allocator, "{s}/v1/chat/completions", .{origin});
     allocator.free(current);
     config.provider_kind = .openai;
@@ -920,7 +951,11 @@ pub fn shadowedLocalNotice(arena: std.mem.Allocator, local: presets_mod.LocalRou
                 const host = buildProviderHost(arena) orelse break :label "";
                 defer host.destroy();
                 const resolved = (presets_mod.resolveLocal(arena, &host.registry, local) catch null) orelse break :label "";
-                const route = resolved.route;
+                if (resolved.providerId().eqlText("metask")) return null;
+                const route = switch (resolved) {
+                    .resolved => |found| found.route,
+                    .model_unchosen => break :label "",
+                };
                 if (route.provider_id.eqlText("metask")) return null;
                 const provider_name = if (host.registry.findById(route.provider_id)) |profile| profile.display_name else route.provider_id.slice();
                 break :label std.fmt.allocPrint(arena, " ({s} · {s})", .{ provider_name, route.request_model_id }) catch "";
@@ -953,7 +988,7 @@ pub fn localPresetOnMetask(allocator: std.mem.Allocator, presets: *const presets
     const host = buildProviderHost(allocator) orelse return false;
     defer host.destroy();
     const resolved = (presets_mod.resolveLocal(allocator, &host.registry, .{ .preset = .{ .name = name, .selection = selection.* } }) catch return false) orelse return false;
-    return resolved.route.provider_id.eqlText("metask");
+    return resolved.providerId().eqlText("metask");
 }
 
 /// An environment variable's value, with an empty one treated as unset.
@@ -969,11 +1004,7 @@ pub fn applyStartupOutcome(
     outcome: provider_startup.Outcome,
 ) void {
     switch (outcome) {
-        .failure => |failure| {
-            const text = failure.message(allocator) catch "provider route resolution failed";
-            std.debug.print("error: {s}\n", .{text});
-            std.process.exit(2);
-        },
+        .failure => |failure| failStartupRoute(allocator, failure),
         .route => |resolved| {
             var route = resolved;
             config.provider_kind = route.transport;
