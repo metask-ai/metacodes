@@ -14,13 +14,6 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
-- **A macOS install carries TinyKG for its own CPU only.** The universal
-  `tinykg` and `tinykgd` are replaced by separate arm64 and x86_64
-  executables, the same bytes as the universal files' slices, so a macOS
-  release unit and `@metask-labs/metacodes-darwin-*` package is 14–16 MB
-  smaller. Their digests change, so a knowledge-graph service still running
-  the old files needs one restart after the upgrade
-  ([doc/TINYKG_INTEGRATION.md](doc/TINYKG_INTEGRATION.md#a-stale-pin)).
 - **The bundled `rg` is ripgrep 16.0.0.** Every release unit and AgentCore
   bundle carried ripgrep 15.2.0; the 16.0.0 release binaries replace it on
   every target, each archive checked against its published `.sha256` and the
