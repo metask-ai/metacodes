@@ -1620,3 +1620,46 @@ fn signing_out_while_the_model_list_downloads_waits_for_it_first() {
     let fx = logout(&mut d);
     assert!(fx.iter().any(is_logout), "{fx:?}");
 }
+
+#[test]
+fn a_session_left_unbound_has_no_offer_in_use() {
+    use metacodes_tui::app::calls::Ask;
+    use metacodes_tui::app::reports::Purpose;
+    use metacodes_tui::kernel::Reply;
+    let offers = r#"{"offers":[{"offer_id":"o-d","offer_revision":1,"provider":"deepseek","channel":"default","model":"deepseek-flash","display_name":"DeepSeek Flash","protocol":"openai_chat"}]}"#;
+    let left_unbound_by = |purpose: Purpose, provider: &str, result: Result<Reply, String>| {
+        let mut d = driver("");
+        d.kernel.json.insert(Slot::Offers, Ok(offers.into()));
+        d.state.offer_in_use = Some("o-d".into());
+        reports::adopt_offers(&mut d.state, offers);
+        send(&mut d, "/providers");
+        let listed = texts(&d).pop().unwrap_or_default();
+        assert!(listed.starts_with("* deepseek/default"), "{listed}");
+        d.event(Event::KernelReply {
+            ask: Ask::Rebind {
+                purpose,
+                provider: provider.into(),
+                model: None,
+                effort: None,
+            },
+            result,
+        });
+        assert!(d.state.info.unbound.is_some(), "{:?}", texts(&d));
+        assert_eq!(d.state.offer_in_use, None);
+        send(&mut d, "/providers");
+        let listed = texts(&d).pop().unwrap_or_default();
+        assert!(listed.starts_with("  deepseek/default"), "{listed}");
+    };
+    left_unbound_by(
+        Purpose::MetaskSignedOut,
+        "metask",
+        Ok(Reply::Json(
+            r#"{"unbound":"Signed out of Metask: no model is set up now."}"#.into(),
+        )),
+    );
+    left_unbound_by(
+        Purpose::LoggedOut("deepseek".into()),
+        "deepseek",
+        Err("MissingCredential".into()),
+    );
+}
