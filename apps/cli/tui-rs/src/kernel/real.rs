@@ -2980,6 +2980,13 @@ impl RealKernel {
                     .ok_or_else(|| Self::missing("models list_offers"))?,
                 request,
             ),
+            Slot::ResolveSelection => self.runtime_json(
+                self.api
+                    .models()
+                    .resolve_selection()
+                    .ok_or_else(|| Self::missing("models resolve_selection"))?,
+                request,
+            ),
             Slot::ProviderSetDefault => self.runtime_json(
                 self.api
                     .provider()

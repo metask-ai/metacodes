@@ -366,7 +366,19 @@ one of a run does, and a later one once the answer is a minute old): until
 the gateway answers the picker says `loading models…`, or lists the other
 providers under a line saying Metask is being asked; a gateway that does not
 answer is said with its reason and `Ctrl+R` asks again; the Metask profile's
-built-in models are listed only when Metask has an API key; `/providers` lists routes
+built-in models are listed only when Metask has an API key; `/model use
+<model>` switches without the picker, where `<model>` is a model id, a
+`provider/model` pair, an offer id or a tier name (`low`, `mid`, `high`): the
+kernel resolves it (`models->resolve_selection`) among the session provider's
+models first and in the whole catalog when that provider has none; a model on
+several routes takes the route on the session's channel, or is listed with
+its offer ids when no single route is; a tier switches to the model
+`model_tiers` gives it, without applying the tier's `effort`; a name that
+matches nothing, or a tier without a model, says so and leaves the route as
+it is; `/model <id>` does the same for one word that reads as a model id (it
+holds a `-`, or starts with `claude-`, `gpt`, `o1`, `o3` or `gemini`) when it
+names one model, and opens the picker filtered by it otherwise, as any other
+word after `/model` does; `/providers` lists routes
 and takes `refresh`, `enable <id>`, `disable <id>`, `remove <id>`; `/alias`
 names a route (`pin`, `float`, `use`, `remove`); `/models` still selects the
 account key of a key route; `/login` alone runs the Metask browser sign-in
@@ -1013,7 +1025,7 @@ removable by running uninstall again), and 2 means a usage error.
   | During a reply | Commands |
   |---|---|
   | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` and `/config` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/cost`, `/doctor`, `/permissions`, `/transcript`, `/theme [name]`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/kg`, `/kg plan`, `/providers`, `/providers refresh`, `/alias` (list, `pin`, `float`, `remove`), `/memory` (list), `/resume` and `/edit` without arguments (lists), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/loop off` and `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, a command that only prints its usage, and an unknown command (`Unknown command: ...`) |
-  | Runs at once, takes effect when the reply ends | `/model [filter]` (the picker opens; the choice prints `→ <model> once this reply finishes` and is committed then; a commit that fails then prints `switch to <model> failed (<reason>); the previous route is still active`), `/alias use <name>` (the same), `/effort <level>` (`→ reasoning effort <level> once this reply finishes`), `/skills` (the dialog opens and reads the catalog; changes made in it print `→ <n> skill overrides once this reply finishes` and are written to `skillOverrides` then, never while the turn runs), `/mcp reconnect [server]` (connecting starts; the running turn keeps the tools it started with) |
+  | Runs at once, takes effect when the reply ends | `/model [filter]` (the picker opens; the choice prints `→ <model> once this reply finishes` and is committed then; a commit that fails then prints `switch to <model> failed (<reason>); the previous route is still active`), `/model use <model>` and `/model <id>` (resolved at once; the model found is committed the same way), `/alias use <name>` (the same), `/effort <level>` (`→ reasoning effort <level> once this reply finishes`), `/skills` (the dialog opens and reads the catalog; changes made in it print `→ <n> skill overrides once this reply finishes` and are written to `skillOverrides` then, never while the turn runs), `/mcp reconnect [server]` (connecting starts; the running turn keeps the tools it started with) |
   | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/edit <n> <text>`, `/commit`, `/init`, `/review`, `/resume <id>`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/kg sync`, `/providers remove <id>`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), `/loop`, `/loop status`, `/loop on`, and a skill's `/<name>` |
 
   What a command prints during a reply stays where it was typed: the rest
