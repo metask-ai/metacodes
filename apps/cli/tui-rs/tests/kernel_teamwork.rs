@@ -126,6 +126,41 @@ fn teamwork_needs_the_runtime_preview_bit() {
 }
 
 #[test]
+fn a_request_that_begins_with_status_reaches_prepare_and_a_run_id_reaches_status() {
+    kernel_support::run_on_big_stack(|| {
+        let (_sandbox, mut kernel, _inbox, mut state) = start(0);
+        let fx = metacodes_tui::commands::dispatch(&mut state, "/teamwork status 把状态页重写一遍")
+            .unwrap();
+        pump(&mut state, &mut kernel, fx);
+        let (kind, text) = last(&state);
+        assert_eq!(kind, CellKind::ResultDanger, "{text}");
+        assert!(
+            text.starts_with("/teamwork failed: ") && text.contains("teamwork preview"),
+            "{text}"
+        );
+
+        let fx =
+            metacodes_tui::commands::dispatch(&mut state, "/teamwork status run-none").unwrap();
+        pump(&mut state, &mut kernel, fx);
+        let (kind, text) = last(&state);
+        assert_eq!(kind, CellKind::ResultDanger, "{text}");
+        assert!(
+            text.starts_with("/teamwork status run-none: ")
+                && text.contains("no teamwork run with this id"),
+            "{text}"
+        );
+
+        let fx = metacodes_tui::commands::dispatch(&mut state, "/teamwork status Bad").unwrap();
+        pump(&mut state, &mut kernel, fx);
+        assert_eq!(
+            last(&state),
+            (CellKind::ResultDanger, "Invalid run id: Bad".to_string())
+        );
+        assert!(state.teamwork.is_none());
+    });
+}
+
+#[test]
 fn teamwork_skip_interview_runs_on_a_worker_thread_and_reject_starts_nothing() {
     if kernel_support::skip_without_teamwork_host() {
         return;

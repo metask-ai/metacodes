@@ -1163,17 +1163,34 @@ fn providers_lists_routes_and_checks_its_verbs() {
             )
         );
     }
+}
+
+#[test]
+fn providers_refresh_says_what_happened_to_the_metask_model_list() {
+    let mut d = driver("");
+    d.kernel.refreshed_offers =
+        Some(r#"{"refresh":{"provider":"metask","outcome":"not_signed_in"},"offers":[]}"#.into());
     send(&mut d, "/providers refresh");
     assert_eq!(d.kernel.refreshes, 1);
     assert_eq!(
-        last(&d).1,
-        metacodes_tui::commands::providers::NOT_SIGNED_IN
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "Metask's model list was not refreshed: Metask is not signed in (/login metask)."
+                .into()
+        )
     );
     d.kernel.refreshed_offers =
         Some(r#"{"refresh":{"provider":"metask","outcome":"listed"},"offers":[]}"#.into());
     send(&mut d, "/providers refresh");
     assert_eq!(d.kernel.refreshes, 2);
-    assert_eq!(last(&d).1, "Refreshed 1 provider catalog(s).");
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "Refreshed Metask's model list; /model shows it.".into()
+        )
+    );
     d.kernel.refreshed_offers = Some(
         r#"{"refresh":{"provider":"metask","outcome":"failed","reason":"gateway_unreachable"},"offers":[]}"#.into(),
     );
@@ -1182,7 +1199,32 @@ fn providers_lists_routes_and_checks_its_verbs() {
         last(&d),
         (
             CellKind::ResultWarn,
-            "one or more catalogs did not refresh (gateway_unreachable); the previous catalog is still in use".into()
+            "Metask's model list did not refresh (gateway_unreachable); /providers refresh retries"
+                .into()
+        )
+    );
+    d.kernel.refreshed_offers = Some(r#"{"refresh":null,"offers":[]}"#.into());
+    send(&mut d, "/providers refresh");
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "Metask's model list was not refreshed: the kernel did not ask Metask for it.".into()
+        )
+    );
+    for cell in d.state.transcript.cells() {
+        assert!(!cell.text.contains("catalog"), "{}", cell.text);
+    }
+
+    let mut d = driver("");
+    d.kernel.offers_error = "CoreError: list_offers".into();
+    send(&mut d, "/providers refresh");
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultDanger,
+            "Metask's model list did not refresh (CoreError: list_offers); /providers refresh retries"
+                .into()
         )
     );
 }

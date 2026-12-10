@@ -92,6 +92,115 @@ fn teamwork_status_reads_the_run_and_a_new_run_needs_the_preview() {
     assert!(!names.contains(&"/teamwork"), "{names:?}");
 }
 
+fn snapshot_calls(d: &Driver) -> Vec<String> {
+    d.kernel
+        .calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Json(Slot::TeamworkSnapshot, request) => Some(request.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn prepare_calls(d: &Driver) -> Vec<String> {
+    d.kernel
+        .calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Json(Slot::TeamworkPrepare, request) => Some(request.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_request_that_begins_with_status_is_a_request_and_a_run_id_is_still_a_query() {
+    for request in [
+        "status 把状态页重写一遍",
+        "status the status page needs a rewrite",
+    ] {
+        let (mut d, _home) = previewed();
+        send(&mut d, &format!("/teamwork {request}"));
+        assert_eq!(snapshot_calls(&d), Vec::<String>::new(), "{request}");
+        assert_eq!(
+            prepare_calls(&d),
+            vec![serde_json::json!({ "request": request }).to_string()],
+            "{request}"
+        );
+        assert_eq!(d.state.transcript.cells().last().unwrap().text, PREPARING);
+    }
+
+    let mut d = Driver::new("", 100, 30, Path::new("/work/project"));
+    send(&mut d, "/teamwork status 把状态页重写一遍");
+    assert_eq!(last(&d), (CellKind::ResultDanger, PREVIEW_OFF.into()));
+    assert_eq!(snapshot_calls(&d), Vec::<String>::new());
+
+    let (mut d, _home) = previewed();
+    d.kernel.json.insert(
+        Slot::TeamworkSnapshot,
+        Ok("{\"run_id\":\"run-1\",\"state\":\"running\"}\n".into()),
+    );
+    for (line, id) in [
+        ("/teamwork status run-1", "run-1"),
+        ("/teamwork status  r_2-x ", "r_2-x"),
+        ("/teamwork status Bad", "Bad"),
+        ("/teamwork status run.1", "run.1"),
+    ] {
+        send(&mut d, line);
+        assert_eq!(
+            snapshot_calls(&d).last(),
+            Some(&serde_json::json!({ "run_id": id }).to_string()),
+            "{line}"
+        );
+    }
+    assert_eq!(prepare_calls(&d), Vec::<String>::new());
+    assert!(d.state.teamwork.is_none());
+}
+
+#[test]
+fn teamwork_arguments_are_a_session_status_a_run_status_or_a_request() {
+    use metacodes_tui::commands::teamwork::Invocation;
+    use metacodes_tui::commands::teamwork::parse;
+    for (args, expected) in [
+        ("status", Invocation::SessionStatus),
+        ("status \t ", Invocation::SessionStatus),
+        ("status\trun-1", Invocation::RunStatus("run-1")),
+        ("status run-1", Invocation::RunStatus("run-1")),
+        ("status run 1", Invocation::Request("status run 1")),
+        ("status\t状态页", Invocation::Request("status\t状态页")),
+        ("status\nrun-1", Invocation::Request("status\nrun-1")),
+        ("statuses run-1", Invocation::Request("statuses run-1")),
+        (
+            "fix the flaky test",
+            Invocation::Request("fix the flaky test"),
+        ),
+        ("", Invocation::Request("")),
+    ] {
+        assert_eq!(parse(args), expected, "{args:?}");
+    }
+}
+
+#[test]
+fn during_a_reply_a_status_request_waits_and_a_status_query_runs_at_once() {
+    use metacodes_tui::app::during_reply;
+    use metacodes_tui::commands::DuringReply;
+    let (d, _home) = previewed();
+    for (line, expected) in [
+        ("/teamwork status", DuringReply::Now),
+        ("/teamwork status run-1", DuringReply::Now),
+        ("/teamwork status Bad", DuringReply::Now),
+        ("/teamwork status 把状态页重写一遍", DuringReply::AfterReply),
+        (
+            "/teamwork status the status page needs a rewrite",
+            DuringReply::AfterReply,
+        ),
+        ("/teamwork statusbar is wrong", DuringReply::AfterReply),
+    ] {
+        assert_eq!(during_reply(&d.state, line), Some(expected), "{line}");
+    }
+}
+
 fn key(d: &mut Driver, code: KeyCode, modifiers: KeyModifiers) {
     d.event(Event::Key(KeyEvent::new(code, modifiers)));
 }

@@ -636,7 +636,11 @@ per seat with its harness and status (`queued`, `working`, `needs_you`,
 `waiting`, `done`, `failed`); the interviewer is `needs_you` while the
 approval prompt waits. `/teamwork status` prints that progress summary for
 the session's run; `/teamwork status <id>` prints the same JSON as
-`teamwork status`. One run per REPL session at a time; leaving the REPL
+`teamwork status`. In `metacodes-tui` the text after `status` names a run
+only when it is one word of printable ASCII; anything else, such as
+`/teamwork status page needs a rewrite`, is a request that begins with the
+word `status` (the built-in interface reads all of it as a run id). One run
+per REPL session at a time; leaving the REPL
 cancels an unfinished run, which `teamwork resume <id> --approve` continues
 under the same permission mode and sandbox settings. `[skip-interview]` skips
 the interviewer: the same prompt shows the request text itself for approval.
