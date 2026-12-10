@@ -13,15 +13,7 @@ Scopes, narrowest first:
   manifest run; suites and TTY do not. Independent doc_references and
   release_docs outputs select protocol path/pin validation and the real
   documents-only release copy/verification steps, respectively.
-- `bench`: every changed path is documentation or a file of the standalone
-  Bench package (`bench/**`). Only the Bench/Harbor Python unit suites, lint
-  and basic doc/version checks run; when Bench runtime code or the CLI smoke
-  changes, `bench_smoke=true` also runs `bench_cli_smoke.py` on POSIX: the
-  pip-installed package against the pinned metacodes release bundle, with no
-  Zig build. Unrelated unit, integration, product, release, Lean, TTY and SDK
-  suites are skipped. In every other scope a changed Bench file sets the same
-  two flags, since the evaluation suites no longer run the Bench suites.
-- `eval`: every changed path is documentation, Bench or the Python evaluation
+- `eval`: every changed path is documentation or the Python evaluation
   harness (`scripts/eval/**`, `evals/**`). The gates run in full, since
   `zig build test` runs the harness's suites and smokes against the built
   binary; the TTY suites, which drive the interactive binary and read
@@ -106,10 +98,6 @@ DIFF_EVENTS = ("pull_request", "merge_group", "local")
 # same manifest as build.zig, including licence files outside the doc tree.
 RELEASE_DOCS = ("README.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md")
 PROTOCOL = "evals/plugin-v1/protocol.json"
-BENCH_PREFIXES = ("bench/",)
-BENCH_TEST_PREFIX = "bench/tests/"
-BENCH_NO_SMOKE_PREFIXES = ("bench/harbor/viewer/static/",)
-BENCH_NO_SMOKE_FILES = ("bench/bench_ui_smoke.py",)
 EVAL_PREFIXES = ("scripts/eval/", "evals/")
 LAYERS = "layers.zon"
 LAYER_BASELINE = "layer_baseline.zon"
@@ -228,7 +216,7 @@ TEST_BINARIES = {
 TEST_ENVIRONMENT = {"METACODES_TEST_CLI_BIN": TTY_BINARY, "METACODES_TEST_RUNNER_BIN": RUNNER_BINARY}
 SKIP_FILES_ENV = "METACODES_TEST_SKIP_FILES"
 TEST_SELECTION_ENV = "METACODES_TEST_SELECTION"
-UNRELATED_TO_SUITES = ("bench", "docs", "script-test", "tty-test", "rust-tui")
+UNRELATED_TO_SUITES = ("docs", "script-test", "tty-test", "rust-tui")
 OTHER_SUITE_INPUTS = ("tests/tty/", "tests/contract/", "tests/test_ids/")
 SCOPE_CHECK_FAILED = "full scope: the scope check failed"
 SHOWN = 5
@@ -240,26 +228,6 @@ def is_docs(path: str, release_sources: Sequence[str] = RELEASE_DOCS) -> bool:
     if path.startswith("doc/"):
         return True
     return "/" not in path and path.endswith(".md")
-
-
-def is_bench_test(path: str) -> bool:
-    return path.startswith(BENCH_TEST_PREFIX)
-
-
-def is_bench(path: str) -> bool:
-    return path.startswith(BENCH_PREFIXES)
-
-
-def bench_needs_smoke(status: str, path: str) -> bool:
-    if is_bench_test(path):
-        return False
-    if path.startswith(BENCH_PREFIXES) and path.endswith(".md"):
-        return False
-    if status == "D":
-        return True
-    if path.startswith(BENCH_NO_SMOKE_PREFIXES) or path in BENCH_NO_SMOKE_FILES:
-        return False
-    return True
 
 
 def is_eval(path: str) -> bool:
@@ -545,7 +513,7 @@ def workflow_requirement(before: str, after: str) -> Optional[Requirement]:
                     condition = step_condition(step)
                     if condition is not None:
                         steps.append(StepRun(step_name(step), condition, matrix_rows(header), scope_env(header)))
-        elif job in GATE_JOBS or (job == "bench-checks" and job in aliasing):
+        elif job in GATE_JOBS:
             continue
         elif job in JOB_LEGS:
             legs |= set(JOB_LEGS[job])
@@ -708,11 +676,9 @@ def load_layout(read: Callable[[str], str], build_parts: Sequence[str] = ()) -> 
 
 def path_kind(path: str, layout: Optional[Layout], release_sources: Sequence[str] = RELEASE_DOCS,
               document_protocol: bool = False) -> str:
-    """docs, bench, eval, script-test, ci, rust-tui, tty-test, suite-test, package or full."""
+    """docs, eval, script-test, ci, rust-tui, tty-test, suite-test, package or full."""
     if is_docs(path, release_sources) or (path == PROTOCOL and document_protocol):
         return "docs"
-    if is_bench(path):
-        return "bench"
     if is_eval(path):
         return "eval"
     if path.startswith(SCRIPT_TESTS):
@@ -755,10 +721,7 @@ def classify(paths: Sequence[str], deleted: Sequence[str] = (), *,
         return (scope, reason) if scope == "full" else ("ci", f"{runs}; the rest is the {reason}")
     if all(kind == "docs" for kind in kinds.values()):
         return "docs", f"docs scope: only documents or their protocol paths changed ({_shown(paths)}); references and release documents are checked independently"
-    outside_bench = [path for path in paths if kinds[path] not in ("docs", "bench")]
-    if not outside_bench:
-        return "bench", f"bench scope: only bench platform files and documentation changed ({_shown(paths)}); unrelated suites and TTY are skipped"
-    outside = [path for path in paths if kinds[path] not in ("docs", "bench", "eval")]
+    outside = [path for path in paths if kinds[path] not in ("docs", "eval")]
     if not outside:
         return "eval", "eval scope: only documentation and the evaluation harness changed; the TTY suites are skipped"
     unknown = [path for path in outside if kinds[path] == "full"]
@@ -1058,8 +1021,6 @@ class Selection:
     tty_cases: Tuple[str, ...] = ()
     skip_tests: Tuple[str, ...] = ()
     offline_eval: bool = True
-    bench_tests: bool = False
-    bench_smoke: bool = False
     inline_tests: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
     inline_note: str = ""
 
@@ -1084,7 +1045,7 @@ def path_tty_domains(
     tty_domains: Optional[TtyDomains],
     binary: Optional[zig_closure.Closure] = None,
 ) -> Optional[Tuple[str, ...]]:
-    if kind in ("docs", "script-test", "bench", "rust-tui"):
+    if kind in ("docs", "script-test", "rust-tui"):
         return ()
     if kind == "tty-test":
         if status != "D" and tty_domains is not None:
@@ -1178,30 +1139,12 @@ def with_requirement(chosen: Selection, requirement: FrozenSet[str]) -> Selectio
     return replace(merged, script_tests=()) if merged.complete else merged
 
 
-def bench_selection(changes: Sequence["Change"]) -> Tuple[bool, bool]:
-    if not changes:
-        return True, True
-    bench = [(status, path) for status, path in changes if is_bench(path)]
-    return bool(bench), any(bench_needs_smoke(status, path) for status, path in bench)
-
-
 def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout] = None,
            release_sources: Sequence[str] = RELEASE_DOCS,
            tty_domains: Optional[TtyDomains] = None,
            requirement: Optional[Requirement] = None,
            graph: Optional[SuiteGraph] = None,
            tty_coverage: Optional[TtyCoverage] = None) -> Selection:
-    chosen = suite_selection(scope, changes, layout, release_sources, tty_domains, requirement, graph, tty_coverage)
-    if scope == "docs":
-        return chosen
-    tests, smoke = bench_selection(changes)
-    return replace(chosen, bench_tests=chosen.bench_tests or tests, bench_smoke=chosen.bench_smoke or smoke)
-
-
-def suite_selection(scope: str, changes: Sequence["Change"], layout: Optional[Layout],
-                    release_sources: Sequence[str], tty_domains: Optional[TtyDomains],
-                    requirement: Optional[Requirement], graph: Optional[SuiteGraph],
-                    tty_coverage: Optional[TtyCoverage]) -> Selection:
     if scope == "ci" and requirement is not None:
         rest = [(status, path) for status, path in changes if not is_ci(path)]
         if not rest:
@@ -1213,16 +1156,13 @@ def suite_selection(scope: str, changes: Sequence["Change"], layout: Optional[La
     if scope == "docs":
         return Selection(suites=False, tty=False, sdk=False, units=False,
                          integration=False, product=False, release=False, offline_eval=False)
-    if scope == "bench":
-        return Selection(suites=False, tty=False, sdk=False, units=False,
-                         integration=False, product=False, release=False, offline_eval=False)
     if scope == "eval":
         return Selection(suites=True, tty=False, sdk=False, units=True,
                          integration=True, product=True, release=True)
     if scope not in ("tests", "packages") or layout is None:
         return Selection(suites=True, tty=True, sdk=True, units=True,
                          integration=True, product=True, release=True,
-                         packages=layout.products if layout else (), bench_tests=scope != "products", bench_smoke=scope != "products")
+                         packages=layout.products if layout else ())
     kinds = {path: path_kind(path, layout, release_sources) for _, path in changes}
     modules = {"scripts.tests." + PurePosixPath(path).stem
                for status, path in changes if status != "D" and kinds[path] == "script-test"}
@@ -1251,7 +1191,7 @@ def suite_selection(scope: str, changes: Sequence["Change"], layout: Optional[La
                            integration=cli_affected, product=cli_affected, release=cli_affected,
                            packages=affected, package_tests=package_tests, inline_tests=inline, inline_note=note)
     offline_eval = chosen.product and any(
-        kind not in ("docs", "bench", "script-test", "tty-test", "rust-tui") and not path.startswith(("apps/cli/src/repl/tui/", "apps/cli/tests/"))
+        kind not in ("docs", "script-test", "tty-test", "rust-tui") and not path.startswith(("apps/cli/src/repl/tui/", "apps/cli/tests/"))
         for path, kind in kinds.items()
     )
     chosen = replace(chosen, offline_eval=offline_eval,
@@ -1275,8 +1215,7 @@ def scope_outputs(scope: str, selection: Selection, doc_references: bool = True,
         "sdk": flag(selection.sdk),
         "units": flag(selection.units), "integration": flag(selection.integration),
         "product": flag(selection.product), "release": flag(selection.release),
-        "offline_eval": flag(selection.offline_eval), "bench_tests": flag(selection.bench_tests),
-        "bench_smoke": flag(selection.bench_smoke),
+        "offline_eval": flag(selection.offline_eval),
         "replay": flag(selection.replay),
         "packages": ",".join(selection.packages), "package_tests": " ".join(selection.package_tests),
         "test_selection": selection.test_selection,
@@ -1327,7 +1266,7 @@ def protocol_documents_only(before: dict, after: dict, release_sources: Sequence
 
 
 def document_checks(scope: str, changes: Sequence[Change], inputs: DocumentInputs) -> Tuple[bool, bool]:
-    if scope not in ("docs", "bench"):
+    if scope != "docs":
         return True, True
     paths = {path for _, path in changes}
     return (PROTOCOL in paths or bool(paths & inputs.protocol_paths), bool(paths & inputs.release_sources))
@@ -1396,7 +1335,7 @@ def decide(
                              and all(path == PROTOCOL or is_docs(path, release_sources) for path in paths)
                              and protocol_change(base, candidate))
         needs_layout = layout is not None and any(
-            not (is_docs(path, release_sources) or is_bench(path) or is_eval(path) or is_ci(path)) for path in paths
+            not (is_docs(path, release_sources) or is_eval(path) or is_ci(path)) for path in paths
         )
         needed = requirement(found) if requirement is not None and any(is_ci(path) for path in paths) else None
         loaded = layout() if needs_layout else None
@@ -1453,8 +1392,6 @@ def write_summary(destination: str, event: str, base: str, candidate: str,
              f"| Product suite | {run(chosen.suites and chosen.product)} |",
              f"| Release layout | {run(chosen.suites and chosen.release)} |",
              f"| Offline evaluation | {run(chosen.offline_eval)} |",
-             f"| Bench unit suites | {run(chosen.bench_tests)} |",
-             f"| Bench CLI smoke | {run(chosen.bench_smoke)} |",
              f"| Changed script suites | {cell(' '.join(chosen.script_tests)) or 'None'} |",
              f"| Component and integration test files the change cannot reach (skipped) | {len(chosen.skip_tests)} |",
              f"| TTY | {tty_label} |",
@@ -1485,18 +1422,12 @@ def local_commands(scope: str, selection: Selection, zig: str = "zig", windows: 
     every changed script suite, which CI runs on a checks-leg step of its own
     when build.zig does not. The rest of the AGENTS.md checklist runs on its
     own."""
-    bench = [
-        [sys.executable, "-m", "unittest", "scripts.tests.test_bench_feature_contract", "scripts.tests.test_bench_boundary_discipline"],
-        [sys.executable, "bench/tests/run.py", "--jobs", "4", "-v"],
-    ] if selection.bench_tests else []
-    if selection.bench_smoke and not windows:
-        bench.append([sys.executable, "bench/bench_cli_smoke.py"])
     if not selection.suites:
-        return bench
+        return []
     scripts = tuple(scripts) + ((CI_SCOPE_TESTS,) if selection.replay and CI_SCOPE_TESTS not in scripts else ())
     unittest = [[sys.executable, "-m", "unittest", *scripts]] if scripts else []
     if scope in ("full", "products", "eval"):
-        return [[zig, "build", "test"], *unittest, *bench]
+        return [[zig, "build", "test"], *unittest]
     steps = []
     if selection.units:
         steps.extend(list(selection.package_tests) or ["test:units"])
@@ -1516,7 +1447,7 @@ def local_commands(scope: str, selection: Selection, zig: str = "zig", windows: 
         if selection.tty_cases:
             tty_cmd.extend(["--cases", ",".join(selection.tty_cases)])
         commands.append(tty_cmd)
-    return commands + bench
+    return commands
 
 
 def run_local(root: Path, scope: str, selection: Selection, zig: str, scripts: Sequence[str] = ()) -> int:
@@ -1695,8 +1626,8 @@ def replay_report(rows: Sequence[Tuple[str, str, str, Tuple[str, ...], str]], ti
     if not rows:
         return "\n".join(lines + ["No commits in the window.", ""])
     lines.extend(["| Scope | Commits | Share |", "|---|---|---|"])
-    for scope in ("docs", "bench", "eval", "tests", "ci", "packages", "products", "full") + tuple(
-            extra for extra in ("fast-path", "unknown") if counts[extra]):
+    for scope in ("docs", "eval", "tests", "ci", "packages", "products", "full") + tuple(
+            extra for extra in ("bench", "fast-path", "unknown") if counts[extra]):
         lines.append(f"| {scope} | {counts[scope]} | {100 * counts[scope] / len(rows):.0f}% |")
     lines.extend(["", "| Commit | PR | Scope | Packages | Reason |", "|---|---|---|---|---|"])
     for commit, subject, scope, packages, reason in rows:
