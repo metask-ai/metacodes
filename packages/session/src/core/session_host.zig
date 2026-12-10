@@ -1053,9 +1053,11 @@ const HostRestore = struct {
         if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
         if (hosted.host.options.transcripts) {
             self.session_lock = try session_lock.SessionLock.acquire(dir);
+            try transcript.loadTranscriptForResume(conversation, dir, hosted.gpa, &self.session_lock.?);
+        } else {
+            try transcript.loadTranscript(conversation, dir, hosted.gpa);
+            return;
         }
-        try transcript.loadTranscript(conversation, dir, hosted.gpa);
-        if (!hosted.host.options.transcripts) return;
         self.record = hosted.loadRequestRecord(self.arena, dir);
         const record = self.record orelse return;
         if (callState(conversation, record.tool_use_id) != .waiting) return;

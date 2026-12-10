@@ -3632,6 +3632,8 @@ of such a child). On Windows the handle is non-inheritable and the OS
 releases the lock on close or process exit. Read-only `transcript` operations (`list_sessions`,
 `resolve_session_id`, `read_messages`, `export_session`) and `import_session`
 (which copies into a new session id) remain allowed while a session is open.
+Listing and message reads recover legacy text and incomplete tails in memory.
+A writable resume holds the session lock while backing up and repairing the files.
 
 A non-empty `new_session_id` creates a fresh Session under that id instead of
 a generated one, with or without `persist_transcript`; it is checked like

@@ -641,6 +641,15 @@ pub fn ensureLoadable(gpa: std.mem.Allocator, messages: []const msg_mod.Message)
 /// 从 session 目录加载 transcript，把所有 message append 到 conversation。
 /// 失败则 conversation 保持调用前状态。
 pub fn loadTranscript(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator) !void {
+    try loadTranscriptImpl(conversation, session_dir, allocator, false);
+}
+
+pub fn loadTranscriptForResume(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator, held: *const session_lock.SessionLock) !void {
+    if (!held.isHeldFor(session_dir)) return error.SessionLockFailed;
+    try loadTranscriptImpl(conversation, session_dir, allocator, true);
+}
+
+fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator, persist_repairs: bool) !void {
     var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const lock_path = try std.fmt.bufPrint(&pbuf, "{s}/transcript.jsonl", .{session_dir});
     var lock = try file_lock.acquire(lock_path, .{});
@@ -693,8 +702,9 @@ pub fn loadTranscript(conversation: *Conversation, session_dir: []const u8, allo
 
     var line_start: usize = 0;
     var line_number: usize = 0;
-    var repaired_file: ?std.ArrayList(u8) = null;
-    defer if (repaired_file) |*r| r.deinit(allocator);
+    var repaired_file: std.ArrayList(u8) = .empty;
+    defer repaired_file.deinit(allocator);
+    var copied_until: usize = 0;
     while (line_start < parse_bytes.len) {
         const record_start = line_start;
         const nl = std.mem.indexOfScalarPos(u8, parse_bytes, record_start, '\n') orelse parse_bytes.len;
@@ -704,47 +714,34 @@ pub fn loadTranscript(conversation: *Conversation, session_dir: []const u8, allo
         if (line.len == 0) continue;
         if (line.len > MAX_TRANSCRIPT_LINE_BYTES) return error.TranscriptLineTooLarge;
 
-        var parse_line = line;
         var repaired_line: ?[]u8 = null;
-        const parsed = parseMessageLine(parse_line, allocator) catch |raw_err| blk: {
-            // Older releases wrote arbitrary command bytes directly through
-            // std.json.Stringify. If the only defect is invalid UTF-8, repair
-            // that record and continue; malformed JSON structure remains a
-            // hard failure.
+        defer if (repaired_line) |bytes| allocator.free(bytes);
+        const parsed = parseMessageLine(line, allocator) catch |raw_err| blk: {
+            if (raw_err == error.OutOfMemory) return raw_err;
             const candidate = try utf8.repairInvalidUtf8(allocator, line);
-            errdefer allocator.free(candidate);
-            parse_line = candidate;
-            const recovered = parseMessageLine(candidate, allocator) catch {
+            repaired_line = candidate;
+            break :blk parseMessageLine(candidate, allocator) catch |err| {
+                if (err == error.OutOfMemory) return err;
                 log.warn("transcript", "invalid JSONL record line {d} at byte {d}: {s}", .{ line_number, record_start, @errorName(raw_err) });
                 return raw_err;
             };
-            repaired_line = candidate;
-            if (repaired_file == null) repaired_file = .empty;
-            // Preserve the complete valid prefix exactly; only the damaged
-            // record and subsequent records are rewritten on successful load.
-            if (repaired_file.?.items.len == 0) try repaired_file.?.appendSlice(allocator, parse_bytes[0..record_start]);
-            break :blk recovered;
         };
-        if (repaired_file) |*r| {
-            try r.appendSlice(allocator, parse_line);
-            try r.append(allocator, '\n');
-        }
-        if (repaired_line) |r| allocator.free(r);
         errdefer parsed.deinit(allocator);
+        if (persist_repairs) {
+            if (repaired_line) |bytes| {
+                try repaired_file.appendSlice(allocator, parse_bytes[copied_until..record_start]);
+                try repaired_file.appendSlice(allocator, bytes);
+                copied_until = nl;
+            }
+        }
         try staged.append(allocator, parsed);
     }
 
-    if (repaired_file) |*r| {
-        // Windows cannot replace a pathname while the source descriptor is
-        // open. POSIX permits it, but keeping this close explicit gives both
-        // platforms the same atomic-repair behavior.
+    if (persist_repairs and (copied_until != 0 or tail_dropped)) {
+        if (copied_until != 0) try repaired_file.appendSlice(allocator, parse_bytes[copied_until..]);
         _ = pfs.close(fd);
         source_open = false;
-        try replaceTranscriptFile(session_dir, original_bytes, r.items);
-    } else if (tail_dropped) {
-        _ = pfs.close(fd);
-        source_open = false;
-        try replaceTranscriptFile(session_dir, original_bytes, parse_bytes);
+        try replaceTranscriptFile(session_dir, original_bytes, if (copied_until != 0) repaired_file.items else parse_bytes);
     }
     // 批量接管:预留成功后逐条追加不可能失败,所以要么一条不进、要么全进。
     // 逐条 append 在第 k>0 条扩容失败时会让前 k 条同时归 conversation 和上面的
@@ -753,34 +750,19 @@ pub fn loadTranscript(conversation: *Conversation, session_dir: []const u8, allo
     staged.clearRetainingCapacity(); // 所有权已转移给 conversation
 
     // A:恢复投影状态(compact_boundary/summary)。失败非致命——退回全量重放(旧行为),不阻断 resume。
-    loadCompactStateFromMeta(conversation, session_dir, allocator) catch |err| {
+    loadCompactStateFromMeta(conversation, session_dir, allocator, persist_repairs) catch |err| {
         log.warn("transcript", "compact state restore skipped: {s}", .{@errorName(err)});
     };
 }
 
 /// 从 meta.json 恢复 compact_boundary + compact_summary 到 conversation(A:投影持久化)。
 /// meta 不存在/无这些字段(旧 session)→ boundary=0/summary=null(无投影,全量重放,与旧行为一致)。
-fn loadCompactStateFromMeta(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator) !void {
-    var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const path = try std.fmt.bufPrint(&pbuf, "{s}/meta.json\x00", .{session_dir});
-    const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return; // 无 meta → 无投影状态,静默(旧 session 兼容)
-    defer _ = pfs.close(fd);
-
-    var all = std.ArrayList(u8).empty;
-    defer all.deinit(allocator);
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const n = try readChunk(fd, &buf);
-        if (n == 0) break;
-        const count: usize = @intCast(n);
-        if (all.items.len > MAX_META_BYTES - count) return error.MetaTooLarge;
-        try all.appendSlice(allocator, buf[0..count]);
-    }
-
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, all.items, .{}) catch return;
+fn loadCompactStateFromMeta(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator, persist_repairs: bool) !void {
+    var parsed = readMetaJson(session_dir, allocator, persist_repairs) catch |err| switch (err) {
+        error.OpenFailed => return,
+        else => return err,
+    };
     defer parsed.deinit();
-    if (parsed.value != .object) return;
     const boundary_v = parsed.value.object.get("compact_boundary");
     const boundary: usize = if (boundary_v) |bv| (if (bv == .integer) std.math.cast(usize, bv.integer) orelse 0 else 0) else 0;
     const summary: ?[]const u8 = blk: {
@@ -1028,6 +1010,24 @@ fn readMeta(session_dir: []const u8, allocator: std.mem.Allocator) !struct {
     const lock_path = try std.fmt.bufPrint(&pbuf, "{s}/transcript.jsonl", .{session_dir});
     var lock = try file_lock.acquire(lock_path, .{});
     defer lock.release();
+    var parsed = try readMetaJson(session_dir, allocator, false);
+    defer parsed.deinit();
+    const root = parsed.value;
+    const title_v = root.object.get("title_guess") orelse std.json.Value{ .string = "" };
+    const model_v = root.object.get("model") orelse std.json.Value{ .string = "" };
+    const lm_v = root.object.get("last_modified_ns") orelse std.json.Value{ .integer = 0 };
+    const mc_v = root.object.get("message_count") orelse std.json.Value{ .integer = 0 };
+
+    const message_count = if (mc_v == .integer) std.math.cast(usize, mc_v.integer) orelse return error.InvalidMeta else 0;
+    return .{
+        .title = try allocator.dupe(u8, if (title_v == .string) title_v.string else ""),
+        .model = try allocator.dupe(u8, if (model_v == .string) model_v.string else ""),
+        .last_modified_ns = if (lm_v == .integer) lm_v.integer else 0,
+        .message_count = message_count,
+    };
+}
+
+fn readMetaJson(session_dir: []const u8, allocator: std.mem.Allocator, persist_repairs: bool) !std.json.Parsed(std.json.Value) {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/meta.json\x00", .{session_dir});
     const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
@@ -1048,54 +1048,21 @@ fn readMeta(session_dir: []const u8, allocator: std.mem.Allocator) !struct {
         try all.appendSlice(allocator, buf[0..count]);
     }
 
-    var repaired_json: ?[]u8 = null;
-    var parsed: std.json.Parsed(std.json.Value) = undefined;
-    if (!std.unicode.utf8ValidateSlice(all.items)) {
-        // JSON scanners may accept raw high bytes inside a string. Validate
-        // the byte stream independently so `/resume` never lists malformed
-        // title/model text, then persist the repaired representation.
-        const candidate = try utf8.repairInvalidUtf8(allocator, all.items);
-        errdefer allocator.free(candidate);
-        parsed = std.json.parseFromSlice(std.json.Value, allocator, candidate, .{}) catch return error.InvalidMeta;
-        repaired_json = candidate;
-    } else {
-        parsed = try std.json.parseFromSlice(std.json.Value, allocator, all.items, .{});
+    const repaired = if (std.unicode.utf8ValidateSlice(all.items)) null else try utf8.repairInvalidUtf8(allocator, all.items);
+    defer if (repaired) |bytes| allocator.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, repaired orelse all.items, .{ .allocate = .alloc_always });
+    errdefer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidMeta;
+    if (persist_repairs) {
+        if (repaired) |bytes| {
+            _ = pfs.close(fd);
+            source_open = false;
+            replaceMetaFile(session_dir, all.items, bytes) catch |err| {
+                log.warn("transcript", "could not persist repaired meta.json in {s}: {s}", .{ session_dir, @errorName(err) });
+            };
+        }
     }
-    // Register this before any durable replacement can fail; otherwise a
-    // failed repair would leak the candidate buffer on the error path.
-    defer {
-        if (repaired_json) |repaired| allocator.free(repaired);
-    }
-    // Register after the candidate cleanup so parsed's borrowed strings stay
-    // valid until its backing allocation is released.
-    defer parsed.deinit();
-    const root = parsed.value;
-    if (root != .object) return error.InvalidMeta;
-
-    const title_v = root.object.get("title_guess") orelse std.json.Value{ .string = "" };
-    const model_v = root.object.get("model") orelse std.json.Value{ .string = "" };
-    const lm_v = root.object.get("last_modified_ns") orelse std.json.Value{ .integer = 0 };
-    const mc_v = root.object.get("message_count") orelse std.json.Value{ .integer = 0 };
-
-    const message_count = if (mc_v == .integer) std.math.cast(usize, mc_v.integer) orelse return error.InvalidMeta else 0;
-    if (repaired_json) |repaired| {
-        _ = pfs.close(fd);
-        source_open = false;
-        replaceMetaFile(session_dir, all.items, repaired) catch |err| {
-            // The in-memory candidate is already valid and can safely power
-            // `/resume`; a read-only or concurrently replaced directory must
-            // not make an otherwise recoverable session disappear. Retry the
-            // durable repair on the next listing and leave an audit trail.
-            log.warn("transcript", "could not persist repaired meta.json in {s}: {s}", .{ session_dir, @errorName(err) });
-        };
-    }
-
-    return .{
-        .title = try allocator.dupe(u8, if (title_v == .string) title_v.string else ""),
-        .model = try allocator.dupe(u8, if (model_v == .string) model_v.string else ""),
-        .last_modified_ns = if (lm_v == .integer) lm_v.integer else 0,
-        .message_count = message_count,
-    };
+    return parsed;
 }
 
 /// The session `/resume <id>` and `--resume <id>` name: the first entry of

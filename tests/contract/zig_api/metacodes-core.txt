@@ -4518,6 +4518,7 @@ metacodes-core.transcript.Writer.flushWithOutcome: fn flushWithOutcome(self: *Wr
 metacodes-core.transcript.Writer.renderMessageJson: fn renderMessageJson(w: *std.Io.Writer, m: *const msg_mod.Message) !void
 metacodes-core.transcript.ensureLoadable: fn ensureLoadable(gpa: std.mem.Allocator, messages: []const msg_mod.Message) error{ SessionTooLarge, OutOfMemory }!void
 metacodes-core.transcript.loadTranscript: fn loadTranscript(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator) !void
+metacodes-core.transcript.loadTranscriptForResume: fn loadTranscriptForResume(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator, held: *const session_lock.SessionLock) !void
 metacodes-core.transcript.parseMessageJson: fn parseMessageJson(json: []const u8, allocator: std.mem.Allocator) !msg_mod.Message
 metacodes-core.transcript.SessionListEntry: struct
 metacodes-core.transcript.SessionListEntry.id: []const u8
@@ -4542,8 +4543,10 @@ metacodes-core.session_lock.describeConflict: fn describeConflict(buf: []u8, hol
 metacodes-core.session_lock.SessionLock: struct
 metacodes-core.session_lock.SessionLock.fd: pfs.Fd = pfs.invalid_fd
 metacodes-core.session_lock.SessionLock.owner_pid: i32 = 0
+metacodes-core.session_lock.SessionLock.directory_digest: [32]u8 = @splat(0)
 metacodes-core.session_lock.SessionLock.acquire: fn acquire(session_dir: []const u8) AcquireError!SessionLock
 metacodes-core.session_lock.SessionLock.acquireWithHolder: fn acquireWithHolder(session_dir: []const u8, holder_out: ?*LockHolder) AcquireError!SessionLock
+metacodes-core.session_lock.SessionLock.isHeldFor: fn isHeldFor(self: *const SessionLock, session_dir: []const u8) bool
 metacodes-core.session_lock.SessionLock.isHeld: fn isHeld(self: SessionLock) bool
 metacodes-core.session_lock.SessionLock.release: fn release(self: *SessionLock) void
 metacodes-core.session_lock.RemovalLock: struct

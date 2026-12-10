@@ -64,6 +64,7 @@ pub fn describeConflict(buf: []u8, holder: LockHolder) []const u8 {
 pub const SessionLock = struct {
     fd: pfs.Fd = pfs.invalid_fd,
     owner_pid: i32 = 0,
+    directory_digest: [32]u8 = @splat(0),
 
     pub fn acquire(session_dir: []const u8) AcquireError!SessionLock {
         return acquireWithHolder(session_dir, null);
@@ -105,7 +106,7 @@ pub const SessionLock = struct {
                 _ = pfs.close(fd);
                 return error.SessionLockFailed;
             };
-            var held = owned(fd);
+            var held = owned(fd, session_dir);
             const same = namesFile(path.ptr, fd) catch |err| {
                 held.release();
                 return err;
@@ -125,8 +126,19 @@ pub const SessionLock = struct {
         return error.SessionAlreadyOpen;
     }
 
-    fn owned(fd: pfs.Fd) SessionLock {
-        return .{ .fd = fd, .owner_pid = platform_process.currentPid() };
+    fn directoryDigest(session_dir: []const u8) [32]u8 {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(session_dir, &digest, .{});
+        return digest;
+    }
+
+    fn owned(fd: pfs.Fd, session_dir: []const u8) SessionLock {
+        return .{ .fd = fd, .owner_pid = platform_process.currentPid(), .directory_digest = directoryDigest(session_dir) };
+    }
+
+    pub fn isHeldFor(self: *const SessionLock, session_dir: []const u8) bool {
+        return self.isHeld() and self.owner_pid == platform_process.currentPid() and
+            std.mem.eql(u8, &self.directory_digest, &directoryDigest(session_dir));
     }
 
     pub fn isHeld(self: SessionLock) bool {
@@ -175,7 +187,7 @@ pub const RemovalLock = struct {
                     _ = pfs.close(created_fd);
                     return if (err == error.WouldBlock) error.SessionAlreadyOpen else error.SessionLockFailed;
                 };
-                var held = SessionLock.owned(created_fd);
+                var held = SessionLock.owned(created_fd, session_dir);
                 const same = namesFile(path.ptr, created_fd) catch |err| {
                     held.release();
                     return err;
@@ -222,7 +234,7 @@ pub const RemovalLock = struct {
                 _ = pfs.close(existing_fd);
                 return if (err == error.WouldBlock) error.SessionAlreadyOpen else error.SessionLockFailed;
             };
-            var held = SessionLock.owned(existing_fd);
+            var held = SessionLock.owned(existing_fd, session_dir);
             const same = namesFile(path.ptr, existing_fd) catch |err| {
                 held.release();
                 return err;

@@ -704,10 +704,12 @@ pub fn resumeSuspended(
 
     const suspend_state = @import("metacodes-internal").core.suspend_state;
     const transcript = @import("metacodes-internal").core.transcript;
-    const dir = app.sessionDir() orelse {
+    const writer = if (app.transcript_writer) |*w| w else {
         std.debug.print("error: resuming needs a session directory (--session, or a saved transcript)\n", .{});
         return 1;
     };
+
+    const dir = writer.dir;
 
     // 读挂起点(tool_use_id/kind/completed_results)。缺 suspend.json = 无挂起可恢复。
     const state = suspend_state.read(dir, allocator) catch |e| {
@@ -718,7 +720,7 @@ pub fn resumeSuspended(
 
     // 重建对话(挂起前的完整历史;transcript 是持久真相)。app.conversation 由 init 已建空,
     // loadTranscript 追加历史消息。
-    transcript.loadTranscript(&app.conversation, dir, allocator) catch |e| {
+    transcript.loadTranscriptForResume(&app.conversation, dir, allocator, &writer.session_lock) catch |e| {
         // 同 REPL:撤回的 document 块要给出可行动的提示,而不是一个错误名。
         // loadTranscript 是原子的,失败时 app.conversation 仍是空的。
         if (e == error.WithdrawnDocumentBlock) {

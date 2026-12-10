@@ -7371,7 +7371,7 @@ const SavedTranscriptRead = struct {
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{self.dir}) catch return error.TranscriptNotFound;
         if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
         self.session_lock = try core.session_lock.SessionLock.acquireWithHolder(self.dir, self.lock_holder_out);
-        try core.transcript.loadTranscript(conversation, self.dir, allocator);
+        try core.transcript.loadTranscriptForResume(conversation, self.dir, allocator, &self.session_lock.?);
     }
 };
 

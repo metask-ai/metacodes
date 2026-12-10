@@ -4795,7 +4795,7 @@ pub const App = struct {
 
         var staged = Conversation.init(app.allocator);
         errdefer staged.deinit();
-        try transcript.loadTranscript(&staged, writer.dir, app.allocator);
+        try transcript.loadTranscriptForResume(&staged, writer.dir, app.allocator, &writer.session_lock);
         app.conversation.deinit();
         app.conversation = staged;
         writer.resetForResumed(app.activeModel(), app.conversation.len());

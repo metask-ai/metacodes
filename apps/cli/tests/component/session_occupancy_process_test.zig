@@ -746,11 +746,45 @@ test "L2 independent processes enforce idle occupancy between CLI and AgentCore 
     try std.testing.expect(blocked_handle == null);
     try std.testing.expect(std.mem.indexOf(u8, AbiPair.diagSlice(&blocked_diag), daemon_pid_needle) != null);
 
+    const io = std.testing.io;
+    var saved = try std.Io.Dir.openDirAbsolute(io, dir_b, .{});
+    defer saved.close(io);
+    const legacy_meta = "{\"title_guess\":\"old\xe4!\"}\n";
+    const complete = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"last complete message\"}]}\n";
+    const torn = complete ++ "{\"role\":";
+    try saved.writeFile(io, .{ .sub_path = "meta.json", .data = legacy_meta });
+    try saved.writeFile(io, .{ .sub_path = "transcript.jsonl", .data = torn });
+    {
+        const req = try std.json.Stringify.valueAlloc(scratch, .{ .cwd = case.work }, .{});
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        defer api.bufferRelease()(&out);
+        var diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer api.bufferRelease()(&diag);
+        try std.testing.expectEqual(wire.STATUS_OK, api.transcript().listSessions()(rt.?, sdk.bytesView(req), &out, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, AbiPair.diagSlice(&out), "old�!") != null);
+    }
+    {
+        const req = try std.json.Stringify.valueAlloc(scratch, .{ .cwd = case.work, .session_id = sid_b }, .{});
+        var out = std.mem.zeroes(wire.OwnedBytesV1);
+        defer api.bufferRelease()(&out);
+        var diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer api.bufferRelease()(&diag);
+        try std.testing.expectEqual(wire.STATUS_OK, api.transcript().readMessages()(rt.?, sdk.bytesView(req), &out, &diag));
+        try std.testing.expect(std.mem.indexOf(u8, AbiPair.diagSlice(&out), "last complete message") != null);
+    }
+    try std.testing.expectEqualStrings(legacy_meta, try saved.readFileAlloc(io, "meta.json", scratch, .limited(4096)));
+    try std.testing.expectEqualStrings(torn, try saved.readFileAlloc(io, "transcript.jsonl", scratch, .limited(4096)));
+    for ([_][]const u8{ "meta.json.corrupt", "transcript.jsonl.corrupt" }) |name| {
+        try std.testing.expectError(error.FileNotFound, saved.access(io, name, .{}));
+    }
+
     try std.posix.kill(daemon_pid, .INT);
     const exit_code = try CliProcessCase.waitChildExit(daemon_pid, 15_000);
     daemon_reaped = true;
     try std.testing.expectEqual(@as(i32, 0), exit_code);
 
+    cfg_b.new_session_id = sdk.bytesView("");
+    cfg_b.saved_session_id = sdk.bytesView(sid_b);
     var reopened: ?*wire.SessionHandle = null;
     var reopen_diag = std.mem.zeroes(wire.OwnedBytesV1);
     defer api.bufferRelease()(&reopen_diag);
@@ -760,7 +794,11 @@ test "L2 independent processes enforce idle occupancy between CLI and AgentCore 
     );
     var destroy_diag = std.mem.zeroes(wire.OwnedBytesV1);
     defer api.bufferRelease()(&destroy_diag);
-    try std.testing.expectEqual(wire.STATUS_OK, api.session().destroy()(reopened.?, &destroy_diag));
+    defer std.testing.expectEqual(wire.STATUS_OK, api.session().destroy()(reopened.?, &destroy_diag)) catch unreachable;
+    try std.testing.expectEqualStrings(legacy_meta, try saved.readFileAlloc(io, "meta.json.corrupt", scratch, .limited(4096)));
+    try std.testing.expectEqualStrings(torn, try saved.readFileAlloc(io, "transcript.jsonl.corrupt", scratch, .limited(4096)));
+    try std.testing.expectEqualStrings(complete, try saved.readFileAlloc(io, "transcript.jsonl", scratch, .limited(4096)));
+    try std.testing.expectEqualStrings("{\"title_guess\":\"old�!\"}\n", try saved.readFileAlloc(io, "meta.json", scratch, .limited(4096)));
 }
 
 test "L2 SIGKILL crash releases session lock automatically for next process" {
