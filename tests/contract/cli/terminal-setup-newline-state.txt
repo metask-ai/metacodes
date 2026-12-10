@@ -1,0 +1,5 @@
+$ metacodes --state-dir <ROOT>/state terminal-setup --newline-state
+exit: 0
+--- stdout
+backslash
+--- stderr

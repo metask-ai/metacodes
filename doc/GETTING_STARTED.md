@@ -342,8 +342,9 @@ or DeepSeek Harness, run `metacodes import <claude-code|codex|workbuddy|dsh>
 
 In the prompt, Enter submits and Shift+Enter starts a new line where the
 terminal can tell the two apart. Ctrl+J starts a new line without setup.
-When the footer says `\ + ⏎ for newline`, press Ctrl+J, or end
-the line with `\` and press Enter, or run `/terminal-setup` once: in
+When the footer says `ctrl + j for newline` or `\ + ⏎ for newline`, use the
+key it names, or end the line with `\` and press Enter, or run
+`/terminal-setup` once: in
 Apple Terminal and in VS Code (and its forks) it binds Shift+Enter in the
 terminal's own settings, after a backup, and `/terminal-setup restore` undoes
 it ([Terminal setup](TERMINAL_SETUP.md)).

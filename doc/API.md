@@ -788,7 +788,25 @@ terminal alone or the change failed ([TERMINAL_SETUP.md](TERMINAL_SETUP.md)).
 In the interactive prompt of both interfaces Enter and Ctrl+M submit, and
 Shift+Enter (where the terminal reports it), Ctrl+J and a `\` before Enter
 start a new line; a line feed written to the terminal is a line break, not a
-submit. Piped input and a dumb terminal are read line by line.
+submit. Piped input and a dumb terminal are read line by line. The footer of
+both interfaces names the newline key that works in this terminal:
+`shift + ⏎ for newline` where Shift+Enter arrives as its own key, otherwise
+`ctrl + j for newline`, and `\ + ⏎ for newline` only where Ctrl+J cannot be
+counted on either ([TERMINAL_SETUP.md](TERMINAL_SETUP.md#the-footer-hint)).
+`metacodes terminal-setup --newline-state` changes nothing and prints one line,
+`<key>[:<reason>]`: the key that inserts a newline in this terminal going by its
+settings (`shift-enter`, `ctrl-j` or `backslash`) and, for the last two, what
+stands between it and Shift+Enter when something does (`setup-available`,
+`restart-terminal`, `vscode-remote`, `tmux`); with `METACODES_NO_PROBE` set or
+without a state directory it prints `backslash`. On Windows the line ends in
+CR LF, as the subcommands' standard output does there (it goes through the C
+runtime in text mode), so a reader trims it. `metacodes terminal-setup
+--ask-again` removes `<state root>/terminal-setup/offer.json`, the answers to
+the terminal setup question asked at startup. Either takes no other argument.
+That question is asked once per terminal, before the interface starts, where
+setup has something to add (Apple Terminal, a local VS Code build);
+`METACODES_NO_TERMINAL_SETUP_OFFER` (any value) turns it off
+([TERMINAL_SETUP.md](TERMINAL_SETUP.md#the-first-start-question)).
 `METACODES_NO_KEYBOARD_ENHANCEMENT` (any value) keeps the interactive TUI from
 turning on the Kitty keyboard protocol and xterm modifyOtherKeys in any
 terminal, and from asking the terminal about them at startup
@@ -927,9 +945,22 @@ removable by running uninstall again), and 2 means a usage error.
   `<state root>/update-check.json`: `1` runs `update` and exits, `3` skips
   that version. `METACODES_NO_UPDATE_CHECK` or `METACODES_NO_PROBE` turns both
   off (doc/UPDATE_DESIGN.md §13).
+- **Terminal setup question:** after the update notice, an interactive start
+  in Apple Terminal or a local VS Code build where Shift+Enter is not set up
+  yet asks whether to set it up: `1` or Enter runs `terminal-setup`, `2` asks
+  once more at the next start, `3` never again. The answers are kept per
+  terminal in `<state root>/terminal-setup/offer.json`; running
+  `terminal-setup` by hand records `yes`, `--restore` records `never`, and
+  `terminal-setup --ask-again` removes the file. It is not asked, and nothing
+  is printed, unless standard input, output and error are all terminals, or
+  when `TERM` is `dumb`, in an SSH session, or with `METACODES_NO_PROBE` or
+  `METACODES_NO_TERMINAL_SETUP_OFFER` set (any value)
+  ([TERMINAL_SETUP.md](TERMINAL_SETUP.md#the-first-start-question)).
 - **Terminal interface:** an interactive start hands the terminal to
   `metacodes-tui` when that executable sits beside `metacodes`, with the
-  same arguments and the command name in `METACODES_INVOKED_COMMAND`.
+  same arguments, the command name in `METACODES_INVOKED_COMMAND` and the
+  newline key in `METACODES_TUI_NEWLINE` (what `metacodes terminal-setup
+  --newline-state` prints; a value the variable already held is replaced).
   `--zig-tui` (any position), `METACODES_TUI=zig` or a key passed on
   `METACODES_API_KEY_FD` (which only the built-in interface reads) keeps the
   built-in interface. On Windows `metacodes` gives the console its code page
@@ -940,9 +971,10 @@ removable by running uninstall again), and 2 means a usage error.
   `--rsi`, `--lsp`, `--plugin-dir`, `--verifier`, ...) hands the session
   back: it prints `note: metacodes-tui does not take '<argument>'; using the
   built-in interface` and starts the `metacodes` beside it with the same
-  arguments and `METACODES_TUI=zig` (and `METACODES_NO_UPDATE_CHECK=1` when
-  `metacodes` handed it over, which already offered the update), whose exit
-  code it exits with. `METACODES_OPENAI_PROTOCOL`, `METACODES_RECORD_DIR`
+  arguments and `METACODES_TUI=zig` (and `METACODES_NO_UPDATE_CHECK=1` and
+  `METACODES_NO_TERMINAL_SETUP_OFFER=1` when `metacodes` handed it over,
+  which already offered the update and asked about terminal setup), whose
+  exit code it exits with. `METACODES_OPENAI_PROTOCOL`, `METACODES_RECORD_DIR`
   and `METACODES_LONG_HORIZON_ARM`, which only the built-in interface reads,
   hand the session back the same way when set (even to an empty value), with
   `note: metacodes-tui does not read <name>; using the built-in interface`.
@@ -966,7 +998,11 @@ removable by running uninstall again), and 2 means a usage error.
   prompt, and what a typed line does depends on what it is. Plain text goes
   to the running turn (`session_submit_input`); it is echoed when the model
   takes it and becomes the next turn when the reply ends first. A `!cmd`
-  shell line waits for the reply to end. A slash command is never sent to
+  shell line waits for the reply to end. A line is a slash command by the
+  idle prompt's rule: without the blanks around it, it is `/`, a name
+  (letters, digits and `_`, with `:` or `-` after the first character), and
+  then a blank or the end of the line. `/usr/bin is missing` is plain text,
+  and `/tmp is full` is an unknown command. A slash command is never sent to
   the model; each one is in one of three classes, by what it touches in the
   kernel:
 
@@ -978,6 +1014,18 @@ removable by running uninstall again), and 2 means a usage error.
 
   What a command prints during a reply stays where it was typed: the rest
   of the reply continues below it.
+  The second class keeps one choice of each kind until the reply ends: a
+  later `/model` or `/alias use` choice replaces the earlier one, a later
+  `/effort <level>` the earlier level, and a later `/skills` change the
+  earlier change to the same skill. When the reply ends, however it ends,
+  the model choice is committed first, then the effort level is set, then
+  the skill overrides are written, whatever order they were typed in. The
+  level is therefore set on the model the session has after the switch, and
+  a model that takes no reasoning level answers `/effort failed: ...`. The
+  `/skills` dialog shows what is saved, not the changes that are waiting:
+  opened again in the same reply it cannot take a waiting change back, and
+  closing it unchanged prints `No changes` while the waiting changes are
+  still written.
   A command that waits prints `<command> will run when this reply finishes
   · Esc interrupts the reply and cancels it` and shows under the spinner
   with the other waiting input. When the reply ends, waiting input runs in
@@ -986,7 +1034,9 @@ removable by running uninstall again), and 2 means a usage error.
   holds what follows it. `Esc` and `Ctrl+C` interrupt the reply as before
   (with the menu open too); an interrupted reply drops the commands that
   were waiting (`<command> was cancelled`, still in the input history) and
-  keeps waiting plain text and shell lines, which run next.
+  keeps waiting plain text and shell lines, which run next. An `Esc` that
+  arrives after the reply has ended on its own interrupts nothing, and the
+  waiting commands run.
 `metacodes --resume <id>` starts the interactive REPL as a stored session of
 the working directory (an id or id prefix, the rule `/resume <id>` uses) with
 its conversation, goal and model route restored, and appends to the same
