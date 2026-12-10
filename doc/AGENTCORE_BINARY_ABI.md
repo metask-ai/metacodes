@@ -9,7 +9,7 @@ ABI v1 is an experimental in-process embedding contract for synchronous,
 stateful AgentSession execution. It does not expose or define a host product
 model.
 
-**Status: experimental.** Revision 32 is one exact hard-cut Agent Runtime wire
+**Status: experimental.** Revision 33 is one exact hard-cut Agent Runtime wire
 shape. It keeps the existing checkpoint/restore, durable budget, MCP
 Runtime/Session seams, Workspace Skill source/identity/policy binding,
 hash-pinned process-tool packages, Host/MCP byte-zero Tool Result streaming,
@@ -98,14 +98,14 @@ journal"). It also reports shared-session transcript persistence outcomes in
 48/52), `CompactResultV1` (offsets 72/76) and `describe.transcript`, and grows
 the Transcript table from 40 to 56 bytes with `delete_session` and
 `export_session`; `import_session` also takes the `metacodes` source, the
-files `export_session` and the CLI's `/bug` write. Revision 32 adds the
+files `export_session` and the CLI's `/bug` write. Revision 33 adds the
 saved-session cross-version contract ([doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md)):
 `RuntimeSettingsV1` replaces its final `reserved[2]` words at offset 104 with
 `writer_product` (up to `MAX_WRITER_PRODUCT_BYTES_V1`, 128 bytes; defaults to
 `"metacodes-agentcore"`), `meta.json` and `transcript->list_sessions` /
 `resolve_session_id` carry `format_version`, `writer_product`, and
 `kernel_version`, unknown v1 fields/blocks are preserved verbatim across
-append/compaction/rewind/checkpoint (checkpoint block tag 8) while omitted from
+append/compaction/rewind/checkpoint (checkpoint block tag 11) while omitted from
 provider payloads, and sessions with `format_version > 1` remain readable
 (`list_sessions`, `resolve_session_id`, `read_messages`, `export_session`)
 while writable opens and `metacodes` bundle imports fail closed with status 36
@@ -141,7 +141,7 @@ and treat a different revision as incompatible. Layouts, numeric values,
 function-table order, and semantics may change only through another explicit
 revision cut while v1 remains experimental.
 
-The current experimental bundle is **ABI v1 revision 32**. Revision 32 is a
+The current experimental bundle is **ABI v1 revision 33**. Revision 33 is a
 hard-cut replacement for every earlier revision. The root is no longer a
 capability-tagged flat table. It is a 144-byte exact layout containing the
 stable 16-byte discovery prefix, `buffer_release`, and fifteen non-null typed
@@ -149,7 +149,7 @@ table pointers. Every table is mandatory at discovery; consumers simply avoid
 calling domains they do not use. There is no `query_interface`, string ID,
 optional-capability negotiation, or compatibility shim:
 
-- `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 32`;
+- `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 33`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
   40, 72, 144, 40, 112, 40, 48, 80, 56, 40, 16, 56, 56, 32, and 40 bytes;
@@ -251,11 +251,11 @@ optional-capability negotiation, or compatibility shim:
   bytes (see "Model capabilities");
 - `GoalSetV1` and `GoalUpdateV1` are respectively 56 and 64 bytes;
 - `TeamConfigV1` is 88 bytes; `TeamApiV1` is 40 bytes;
-- `manifest.json` keeps schema version 1 and records revision 32 and root size
+- `manifest.json` keeps schema version 1 and records revision 33 and root size
   144. Child-table validation belongs to ABI discovery and is not duplicated in
   bundle metadata.
 
-Revision 32 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
+Revision 33 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
 table layout. Consumers update the header, SDK, manifest, and library
 atomically, validate the stable
 `struct_size`/`abi_version` prefix before reading later fields, then validate
@@ -264,16 +264,16 @@ per-Run callback validates and copies any retained `RunContext`
 fields during the callback, and Host registries bind/compare `session_id`
 atomically under their per-Session lock.
 
-Revision 32 deliberately exposes explicit process-package sources, their
+Revision 33 deliberately exposes explicit process-package sources, their
 namespaced `host_tool` contributions, and explicit Host stream-tool
 descriptors. It does not expose the generic
 data/static plugin grouping model or `metacodes.plugin-inventory/v1`; those
 remain available through the source-level Zig Runtime plus CLI/Web JSON Host
 interfaces. Projecting generic inventory into this binary table requires a
-later explicit ABI revision. A revision-32 consumer must not infer plugin
+later explicit ABI revision. A revision-33 consumer must not infer plugin
 identity from tool or Skill names, and every reserved field remains zero.
 
-### Revision 32 table topology
+### Revision 33 table topology
 
 The root layout is exact on the required 64-bit pointer ABI:
 
@@ -281,7 +281,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 |---:|---|---|
 | 0 | `struct_size` | exactly 144 |
 | 4 | `abi_version` | exactly 1 |
-| 8 | `abi_revision` | exactly 32 |
+| 8 | `abi_revision` | exactly 33 |
 | 12 | `reserved0` | zero |
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
@@ -329,7 +329,7 @@ or any null slot reject the entire discovery. The 280-byte Revision 13 root and
 the 64-byte Revision 14 through 22 roots and the 72-byte Revision 23 root
 therefore fail at root size without an out-of-bounds read. The 80-byte
 Revision 24 through 28 roots and a reference layout of the same size fail at
-the revision check, since none carries 32; a Revision 24 Session table is also
+the revision check, since none carries 33; a Revision 24 Session table is also
 8 bytes short of the 56 of Revisions 25 through 29, as a Revision 19 Session
 table was of the 48 of Revisions 20 through 24, and a Revision 26 Session
 Control table is 8 bytes short of the 88 of Revisions 27 through 29, which ends
@@ -355,7 +355,11 @@ root is 144 bytes like Revision 32's and fails at the revision check; a
 Revision 31 library also rejects a nonzero
 `SessionRestoreConfigV1.run_control_flags` or `ModelCapabilityV1.profile` as
 nonzero reserved words, and its extension-profile Session table is 8 bytes
-short of Revision 32's 88, which ends with `abort_shell`. Equal
+short of Revision 32's 88, which ends with `abort_shell`. A Revision 32
+root is 144 bytes like Revision 33's and fails at the revision check; a
+Revision 32 library rejects a nonzero `RuntimeSettingsV1.writer_product`
+as nonzero reserved words and does not implement the saved-session
+format contract or `METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED`. Equal
 sizes never waive the exact revision check.
 
 A future stability freeze first requires closure of the open items tracked in
@@ -915,9 +919,9 @@ unobserved, or unavailable executions do not emit write-class references.
 ## Contract
 
 `metask_agentcore_get_api` is the only discovery symbol. Argument 1 preserves
-the original Revision 32 tables, including the exact 72-byte Session table.
+the original Revision 33 tables, including the exact 72-byte Session table.
 Argument `METASK_AGENTCORE_ABI_V1_EXTENSIONS` (`0x00010001`) explicitly requests
-optional table tails. Both roots retain ABI version 1 and revision 32. A new SDK
+optional table tails. Both roots retain ABI version 1 and revision 33. A new SDK
 tries the extension profile first, then falls back to argument 1 if unavailable;
 an unmodified older SDK continues to discover argument 1 and run normally.
 ABI v1 exposes
@@ -1069,7 +1073,7 @@ version, pinned executable SHA-256, global tool name and validated reserialized
 input schema.
 The binding—not the display name alone—enters Permission provenance and
 checkpoint authority resolution. Process tools deliberately have no
-`allow_session`/`deny_session` candidate in revision 32, so a Host may answer
+`allow_session`/`deny_session` candidate in revision 33, so a Host may answer
 only the offered one-shot choices unless an independent native rule decides
 first. Changing executable/package/schema authority invalidates a restored
 binding instead of silently reauthorizing the new implementation.
@@ -2166,7 +2170,7 @@ or another Host running the same saved session, refuses only this Run:
 since when (`Another metacodes process (pid N) has been running a turn in this
 session since …`), no provider request made and the Session still usable; the
 next Run after that process finishes goes ahead;
-revision 32 does **not** expose in-place active-Run resume, automatic
+revision 33 does **not** expose in-place active-Run resume, automatic
 tool replay, or exactly-once external effects. It provides durable evidence
 and deterministic recovery classification for a later explicit recovery API,
 not authority to guess whether an external side effect occurred.
@@ -2863,7 +2867,7 @@ Tools to the current catalog's, and the permission section's grants restore
 only where their binding names that connection. MCP grants in checkpoints
 exported before #389 carry the earlier connection-free binding, so restore
 invalidates them.
-The outer AgentCore ABI Revision 32 remains the sole compatibility boundary.
+The outer AgentCore ABI Revision 33 remains the sole compatibility boundary.
 
 ### Model-visible MCP diagnostics
 
@@ -3040,7 +3044,7 @@ needed.
   (`disableBypassPermissionsMode`, `disableAutoMode`) would also return
   `INVALID_ARGUMENT`, diagnostic `PermissionModeDisabled`; a Session's
   settings are the Host-imported rules, which cannot disable a mode, so this
-  does not occur in revision 32. None of these changes anything.
+  does not occur in revision 33. None of these changes anything.
 - **Effective point.** The first permission decision after the call returns
   `OK`: the first Tool call of the next Run, or, during a Run, the next Tool
   call that Run decides. A Tool call already decided runs to completion under
@@ -5063,7 +5067,7 @@ reliable automatic classification.
 ### ABI evolution
 
 All v1 POD descriptors and the API table require their exact documented
-`struct_size`; every reserved field must be zero. While Revision 32 remains
+`struct_size`; every reserved field must be zero. While Revision 33 remains
 unreleased and experimental, an explicitly approved hard cut may replace its
 wire shape in place only when the library, headers, SDKs, consumers, tests, and
 documentation move atomically; the replaced bundle is void and no compatibility
@@ -5093,11 +5097,11 @@ names the script or test enforcing each rule):
 - A consumer's locked minor `X.Y` receives patch fixes on a `release/X.Y`
   branch (§4 of the release design).
 
-Revision 32's published POD offsets and sizes require a 64-bit pointer ABI.
+Revision 33's published POD offsets and sizes require a 64-bit pointer ABI.
 The header rejects 32-bit consumers at compile time; a future 32-bit contract
 would need separately specified layouts and consumer gates.
 
-Revision 32 has no root capability mask. The fifteen typed table pointers and
+Revision 33 has no root capability mask. The fifteen typed table pointers and
 their exact layouts are the complete ABI surface and are all mandatory.
 Concrete Runtime and Session configuration still determines which tools and
 callbacks are active; that configuration is not ABI capability negotiation.

@@ -96,7 +96,7 @@ pub fn formatUnsupportedDiagnostic(allocator: std.mem.Allocator, info: FormatInf
 /// fail-closed parser limit, not a prompt/output limit.
 const MAX_TRANSCRIPT_BYTES: usize = 128 * 1024 * 1024;
 const MAX_TRANSCRIPT_LINE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_META_BYTES: usize = 1 * 1024 * 1024;
+pub const MAX_META_BYTES: usize = 1 * 1024 * 1024;
 
 /// genSessionId 是 session_id.gen 的兼容别名(保留供既有调用方;新代码直接用 session_id.gen)。
 pub fn genSessionId() SessionId {
@@ -362,7 +362,10 @@ pub const Writer = struct {
     }
 
     fn flushImpl(self: *Writer, conversation: *const Conversation) !void {
-        try checkWritableFormat(self.dir, self.allocator);
+        const fields = metaFields(self.model, conversation);
+        const pre_meta = try prepareMetaBytes(self.allocator, self.dir, fields, self.writer_product, false);
+        self.allocator.free(pre_meta);
+
         var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const lock_path = try std.fmt.bufPrint(&lock_buf, "{s}/transcript.jsonl", .{self.dir});
         var lock = try file_lock.acquire(lock_path, .{});
@@ -371,6 +374,8 @@ pub const Writer = struct {
             _ = pfs.close(self.fd);
             self.fd = FD_UNSET;
         };
+        const locked_meta = try prepareMetaBytes(self.allocator, self.dir, fields, self.writer_product, false);
+        defer self.allocator.free(locked_meta);
         // A previous flush may have opened the old inode. Another process can
         // atomically replace the pathname while this writer is idle; reopen
         // under the inter-process lock so appends always target the current
@@ -423,7 +428,7 @@ pub const Writer = struct {
         // replacing meta.json, so a visible session entry never advertises a
         // message that is still only in the kernel page cache.
         pfs.fsyncChecked(self.fd) catch return errnoSyncError();
-        try self.writeMeta(conversation);
+        try writePreparedMetaFile(self.dir, locked_meta);
     }
 
     fn rewriteAll(self: *Writer, conversation: *const Conversation) !void {
@@ -552,10 +557,6 @@ pub const Writer = struct {
         try w.writeAll("}");
     }
 
-    fn writeMeta(self: *Writer, conversation: *const Conversation) !void {
-        try writeMetaFile(self.allocator, self.dir, metaFields(self.model, conversation), self.writer_product);
-    }
-
     pub fn markFlushed(self: *Writer, conversation: *const Conversation) void {
         self.flush_mutex.lock();
         defer self.flush_mutex.unlock();
@@ -662,7 +663,13 @@ fn renderMeta(
     try w.writeAll("}\n");
 }
 
-fn writeMetaFile(allocator: std.mem.Allocator, dir: []const u8, fields: MetaFields, writer_product: []const u8) !void {
+fn prepareMetaBytes(
+    allocator: std.mem.Allocator,
+    dir: []const u8,
+    fields: MetaFields,
+    writer_product: []const u8,
+    allow_truncated_restore: bool,
+) ![]u8 {
     const existing_meta = readMetaBytes(dir, allocator) catch |err| switch (err) {
         error.NotFound => null,
         error.OutOfMemory => return error.OutOfMemory,
@@ -672,7 +679,13 @@ fn writeMetaFile(allocator: std.mem.Allocator, dir: []const u8, fields: MetaFiel
         else => return error.ReadFailed,
     };
     defer if (existing_meta) |bytes| allocator.free(bytes);
-    if (existing_meta) |bytes| try checkWritableMetaBytes(bytes, allocator);
+    if (existing_meta) |bytes| {
+        if (allow_truncated_restore) {
+            try checkRestorableMetaBytes(bytes, allocator);
+        } else {
+            try checkWritableMetaBytes(bytes, allocator);
+        }
+    }
     const preserved_extras = if (existing_meta) |bytes|
         extractMetaExtrasJson(bytes, allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -683,16 +696,19 @@ fn writeMetaFile(allocator: std.mem.Allocator, dir: []const u8, fields: MetaFiel
     defer if (preserved_extras) |bytes| allocator.free(bytes);
 
     var aw: std.Io.Writer.Allocating = .init(allocator);
-    defer aw.deinit();
+    errdefer aw.deinit();
     try renderMeta(&aw.writer, fields, util_time.nowWallNs(), writer_product, preserved_extras);
+    if (aw.written().len > MAX_META_BYTES) return error.MetaTooLarge;
+    return aw.toOwnedSlice();
+}
 
-    // 原子替换：写到 meta.json.tmp 再 rename
+fn writePreparedMetaFile(dir: []const u8, bytes: []const u8) !void {
+    if (bytes.len > MAX_META_BYTES) return error.MetaTooLarge;
     var tpath_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const tpath = try std.fmt.bufPrint(&tpath_buf, "{s}/meta.json.tmp\x00", .{dir});
     const tfd = pfs.open(@ptrCast(tpath.ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
     if (tfd < 0) return errnoOpenError();
 
-    const bytes = aw.written();
     var write_err: ?anyerror = null;
     var written: usize = 0;
     while (written < bytes.len) {
@@ -751,6 +767,7 @@ pub const Claim = struct {
     }
 
     fn acquireWith(allocator: std.mem.Allocator, session_dir: []const u8, options: file_lock.Options) !Claim {
+        try checkRestorableFormat(session_dir, allocator);
         const dir = try allocator.dupe(u8, session_dir);
         errdefer allocator.free(dir);
         try util_fs.mkdirParents(dir);
@@ -767,6 +784,7 @@ pub const Claim = struct {
     }
 
     pub fn inspect(self: *const Claim, allocator: std.mem.Allocator) !Inspected {
+        try checkRestorableFormat(self.dir, allocator);
         var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const path = try std.fmt.bufPrint(&path_buf, "{s}/transcript.jsonl\x00", .{self.dir});
         const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
@@ -826,7 +844,7 @@ pub const Claim = struct {
             else => return error.ReadFailed,
         };
         defer allocator.free(bytes);
-        try checkWritableMetaBytes(bytes, allocator);
+        try checkRestorableMetaBytes(bytes, allocator);
         const repaired: ?[]u8 = if (std.unicode.utf8ValidateSlice(bytes)) null else try utf8.repairInvalidUtf8(allocator, bytes);
         defer if (repaired) |r| allocator.free(r);
         var parsed = std.json.parseFromSlice(std.json.Value, allocator, repaired orelse bytes, .{}) catch |err| return switch (err) {
@@ -860,6 +878,8 @@ pub const Claim = struct {
     }
 
     pub fn writeInitial(self: *Claim, model: []const u8, conversation: *const Conversation) !void {
+        const prepared_meta = try prepareMetaBytes(self.allocator, self.dir, metaFields(model, conversation), self.writer_product, true);
+        defer self.allocator.free(prepared_meta);
         var writer: Writer = .{ .allocator = self.allocator, .dir = self.dir, .model = model };
         writer.rewriteAll(conversation) catch |err| {
             var tmp_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
@@ -868,10 +888,12 @@ pub const Claim = struct {
             } else |_| {}
             return err;
         };
-        try self.writeMeta(model, conversation);
+        try writePreparedMetaFile(self.dir, prepared_meta);
     }
 
     pub fn appendMissing(self: *Claim, model: []const u8, conversation: *const Conversation, on_disk: usize) !void {
+        const prepared_meta = try prepareMetaBytes(self.allocator, self.dir, metaFields(model, conversation), self.writer_product, true);
+        defer self.allocator.free(prepared_meta);
         var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const path = try std.fmt.bufPrint(&path_buf, "{s}/transcript.jsonl\x00", .{self.dir});
         const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .WRONLY, .APPEND = true }, @as(std.c.mode_t, 0));
@@ -884,7 +906,7 @@ pub const Claim = struct {
             pfs.fsync(fd);
             return err;
         };
-        try self.writeMeta(model, conversation);
+        try writePreparedMetaFile(self.dir, prepared_meta);
     }
 
     fn appendRecords(writer: *Writer, messages: []const msg_mod.Message) !void {
@@ -893,7 +915,9 @@ pub const Claim = struct {
     }
 
     pub fn writeMeta(self: *Claim, model: []const u8, conversation: *const Conversation) !void {
-        try writeMetaFile(self.allocator, self.dir, metaFields(model, conversation), self.writer_product);
+        const prepared_meta = try prepareMetaBytes(self.allocator, self.dir, metaFields(model, conversation), self.writer_product, true);
+        defer self.allocator.free(prepared_meta);
+        try writePreparedMetaFile(self.dir, prepared_meta);
     }
 };
 
@@ -1013,7 +1037,14 @@ fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allo
             meta_unreadable = true;
             break :blk FormatInfo{};
         },
-        else => FormatInfo{},
+        else => blk: {
+            if (persist_repairs) {
+                try checkWritableFormat(session_dir, allocator);
+                return error.InvalidMeta;
+            }
+            meta_unreadable = true;
+            break :blk FormatInfo{};
+        },
     };
     defer format_info.deinit(allocator);
     if (persist_repairs and format_info.isFutureFormat()) return error.UnsupportedTranscriptFormat;
@@ -1728,16 +1759,89 @@ pub fn readFormatInfo(session_dir: []const u8, allocator: std.mem.Allocator) !Fo
     return parseFormatInfoFromBytes(bytes, allocator);
 }
 
-pub fn checkWritableMetaBytes(bytes: []const u8, allocator: std.mem.Allocator) error{ UnsupportedTranscriptFormat, OutOfMemory }!void {
+const PartialFormatScan = enum { future, invalid, truncated_object };
+
+fn parsePositiveFormatVersionDigits(raw: []const u8) ?u32 {
+    if (raw.len == 0) return null;
+    for (raw) |c| if (c < '0' or c > '9') return null;
+    const parsed = std.fmt.parseInt(u64, raw, 10) catch {
+        for (raw) |c| if (c != '0') return std.math.maxInt(u32);
+        return null;
+    };
+    if (parsed == 0) return null;
+    return std.math.cast(u32, parsed) orelse std.math.maxInt(u32);
+}
+
+fn scanPartialFormatVersion(bytes: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}!PartialFormatScan {
+    const repaired = if (std.unicode.utf8ValidateSlice(bytes)) null else try utf8.repairInvalidUtf8(allocator, bytes);
+    defer if (repaired) |owned| allocator.free(owned);
+    const input = repaired orelse bytes;
+
+    var scanner = std.json.Scanner.initCompleteInput(allocator, input);
+    defer scanner.deinit();
+    const first = scanner.next() catch return .invalid;
+    if (first != .object_begin) return .invalid;
+
+    var saw_future = false;
+    while (true) {
+        const key_tok = scanner.nextAlloc(allocator, .alloc_if_needed) catch |err| {
+            if (saw_future) return .future;
+            return if (err == error.UnexpectedEndOfInput) .truncated_object else .invalid;
+        };
+        defer freeJsonToken(allocator, key_tok);
+        if (key_tok == .object_end) {
+            return if (saw_future) .future else .invalid;
+        }
+        const key = tokenAsString(key_tok) orelse return .invalid;
+        if (std.mem.eql(u8, key, "format_version")) {
+            const val_tok = scanner.nextAlloc(allocator, .alloc_if_needed) catch return .invalid;
+            defer freeJsonToken(allocator, val_tok);
+            const raw_num = switch (val_tok) {
+                .number, .allocated_number => |s| s,
+                else => return .invalid,
+            };
+            if (parsePositiveFormatVersionDigits(raw_num)) |ver| {
+                if (ver > FORMAT_VERSION) saw_future = true;
+            } else {
+                return .invalid;
+            }
+        } else {
+            scanner.skipValue() catch |err| {
+                if (saw_future) return .future;
+                return if (err == error.UnexpectedEndOfInput) .truncated_object else .invalid;
+            };
+        }
+    }
+}
+
+pub fn checkWritableMetaBytes(bytes: []const u8, allocator: std.mem.Allocator) error{ UnsupportedTranscriptFormat, InvalidMeta, OutOfMemory }!void {
     const info = parseFormatInfoFromBytes(bytes, allocator) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return,
+        error.InvalidMeta => return error.InvalidMeta,
+        else => return switch (try scanPartialFormatVersion(bytes, allocator)) {
+            .future => error.UnsupportedTranscriptFormat,
+            .invalid, .truncated_object => error.InvalidMeta,
+        },
     };
     defer info.deinit(allocator);
     if (info.isFutureFormat()) return error.UnsupportedTranscriptFormat;
 }
 
-pub fn checkWritableFormat(session_dir: []const u8, allocator: std.mem.Allocator) error{ UnsupportedTranscriptFormat, MetaTooLarge, OpenFailed, ReadFailed, OutOfMemory }!void {
+pub fn checkRestorableMetaBytes(bytes: []const u8, allocator: std.mem.Allocator) error{ UnsupportedTranscriptFormat, InvalidMeta, OutOfMemory }!void {
+    const info = parseFormatInfoFromBytes(bytes, allocator) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidMeta => return error.InvalidMeta,
+        else => return switch (try scanPartialFormatVersion(bytes, allocator)) {
+            .future => error.UnsupportedTranscriptFormat,
+            .invalid => error.InvalidMeta,
+            .truncated_object => {},
+        },
+    };
+    defer info.deinit(allocator);
+    if (info.isFutureFormat()) return error.UnsupportedTranscriptFormat;
+}
+
+pub fn checkWritableFormat(session_dir: []const u8, allocator: std.mem.Allocator) error{ UnsupportedTranscriptFormat, MetaTooLarge, InvalidMeta, OpenFailed, ReadFailed, OutOfMemory }!void {
     const bytes = readMetaBytes(session_dir, allocator) catch |err| switch (err) {
         error.NotFound => return,
         error.OutOfMemory => return error.OutOfMemory,
@@ -1748,6 +1852,19 @@ pub fn checkWritableFormat(session_dir: []const u8, allocator: std.mem.Allocator
     };
     defer allocator.free(bytes);
     try checkWritableMetaBytes(bytes, allocator);
+}
+
+pub fn checkRestorableFormat(session_dir: []const u8, allocator: std.mem.Allocator) error{ UnsupportedTranscriptFormat, MetaTooLarge, InvalidMeta, OpenFailed, ReadFailed, OutOfMemory }!void {
+    const bytes = readMetaBytes(session_dir, allocator) catch |err| switch (err) {
+        error.NotFound => return,
+        error.OutOfMemory => return error.OutOfMemory,
+        error.MetaTooLarge => return error.MetaTooLarge,
+        error.OpenFailed => return error.OpenFailed,
+        error.ReadFailed => return error.ReadFailed,
+        else => return error.ReadFailed,
+    };
+    defer allocator.free(bytes);
+    try checkRestorableMetaBytes(bytes, allocator);
 }
 
 fn isKnownMetaKey(key: []const u8) bool {
@@ -1864,13 +1981,13 @@ fn readMetaJson(session_dir: []const u8, allocator: std.mem.Allocator, persist_r
     if (persist_repairs) {
         const fmt_ver = parseFormatVersionValue(parsed.value.object.get("format_version")) catch return error.InvalidMeta;
         if (fmt_ver <= FORMAT_VERSION) {
-            if (repaired) |bytes| {
+            if (repaired) |bytes| if (bytes.len <= MAX_META_BYTES) {
                 _ = pfs.close(fd);
                 source_open = false;
                 replaceMetaFile(session_dir, all.items, bytes) catch |err| {
                     log.warn("transcript", "could not persist repaired meta.json in {s}: {s}", .{ session_dir, @errorName(err) });
                 };
-            }
+            };
         }
     }
     return parsed;
@@ -2383,9 +2500,9 @@ test "title_guess: 纯图首条不锁死标题,后续 user text 胜出;全程无
     }
 }
 
-fn readMetaForTest(allocator: std.mem.Allocator, session_dir: []const u8) ![]u8 {
+fn readFileForTest(allocator: std.mem.Allocator, session_dir: []const u8, name: []const u8) ![]u8 {
     var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const path = try std.fmt.bufPrint(&pbuf, "{s}/meta.json\x00", .{session_dir});
+    const path = try std.fmt.bufPrint(&pbuf, "{s}/{s}\x00", .{ session_dir, name });
     const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
     if (fd < 0) return error.OpenFailed;
     defer _ = pfs.close(fd);
@@ -2399,6 +2516,10 @@ fn readMetaForTest(allocator: std.mem.Allocator, session_dir: []const u8) ![]u8 
         try all.appendSlice(allocator, buf[0..@intCast(n)]);
     }
     return all.toOwnedSlice(allocator);
+}
+
+fn readMetaForTest(allocator: std.mem.Allocator, session_dir: []const u8) ![]u8 {
+    return readFileForTest(allocator, session_dir, "meta.json");
 }
 
 test "旧的含 PDF 会话:明确拒绝,且绝不半读(撤回兼容策略)" {
@@ -2666,15 +2787,166 @@ test "oversized meta.json fails closed across writable paths with zero disk muta
         try std.testing.expectError(error.MetaTooLarge, loadTranscriptForResume(&conv, dir, a, &lock));
         try std.testing.expectEqual(@as(usize, 0), conv.len());
     }
-    {
-        var claim = try Claim.acquire(a, dir);
-        defer claim.release();
-        try std.testing.expectError(error.MetaTooLarge, claim.inspect(a));
-    }
+    try std.testing.expectError(error.MetaTooLarge, Claim.acquire(a, dir));
+    try std.testing.expect(!pfs.exists(@ptrCast(tlock_path.ptr)));
 
     const meta_after = try readMetaForTest(a, dir);
     defer a.free(meta_after);
     try std.testing.expectEqualStrings(oversized_meta, meta_after);
+}
+
+test "malformed and corrupted v2 meta.json fail closed before lock across all writable entry points" {
+    const a = std.testing.allocator;
+    const tmp_home = blk_home: {
+        var _tb: [512]u8 = undefined;
+        break :blk_home try std.fmt.allocPrint(a, "{s}/cc-zig-transcript-corrupt-meta-{d}", .{ @import("metacodes-base").tools.test_tmp.dir(&_tb), util_time.nowMs() });
+    };
+    defer {
+        util_fs.testing.rmrfBestEffort(tmp_home);
+        a.free(tmp_home);
+    }
+    const transcript_body = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"hello\"}]}\n";
+
+    const Case = struct {
+        meta: []const u8,
+        writable_err: anyerror,
+        restorable_err: ?anyerror,
+    };
+    const cases = [_]Case{
+        .{ .meta = "{\"format_version\":0,\"model\":\"m\"}\n", .writable_err = error.InvalidMeta, .restorable_err = error.InvalidMeta },
+        .{ .meta = "{\"format_version\":2,\"writer_product\":\"future-cli\",\"broken", .writable_err = error.UnsupportedTranscriptFormat, .restorable_err = error.UnsupportedTranscriptFormat },
+        .{ .meta = "{\"model\":oops}\n", .writable_err = error.InvalidMeta, .restorable_err = error.InvalidMeta },
+        .{ .meta = "{\"model\":\"m\",\"title_gu", .writable_err = error.InvalidMeta, .restorable_err = null },
+    };
+
+    for (cases) |c| {
+        const sid = genSessionId();
+        const dir = try sessionDir(a, .{ .path = tmp_home }, "/dummy", sid);
+        defer a.free(dir);
+        try util_fs.mkdirParents(dir);
+        try writeTestFile(a, dir, "meta.json", c.meta);
+        try writeTestFile(a, dir, "transcript.jsonl", transcript_body);
+
+        try std.testing.expectError(c.writable_err, checkWritableFormat(dir, a));
+        try std.testing.expectError(c.writable_err, Writer.init(a, "/dummy", .{ .path = tmp_home }, "m", sid));
+        const open_dir = try a.dupe(u8, dir);
+        errdefer a.free(open_dir);
+        try std.testing.expectError(c.writable_err, Writer.openExisting(a, open_dir, "m", 1));
+        a.free(open_dir);
+
+        if (c.restorable_err) |rerr| {
+            try std.testing.expectError(rerr, checkRestorableFormat(dir, a));
+            try std.testing.expectError(rerr, Claim.acquire(a, dir));
+        } else {
+            try checkRestorableFormat(dir, a);
+        }
+
+        {
+            var conv = Conversation.init(a);
+            defer conv.deinit();
+            try loadTranscript(&conv, dir, a);
+            try std.testing.expectEqual(@as(usize, 1), conv.len());
+        }
+
+        const lock_path = try std.fmt.allocPrint(a, "{s}/session.lock\x00", .{dir});
+        defer a.free(lock_path);
+        try std.testing.expect(!pfs.exists(@ptrCast(lock_path.ptr)));
+        const tlock_path = try std.fmt.allocPrint(a, "{s}/transcript.jsonl.lock\x00", .{dir});
+        defer a.free(tlock_path);
+        try std.testing.expect(!pfs.exists(@ptrCast(tlock_path.ptr)));
+
+        {
+            var lock = try session_lock.SessionLock.acquire(dir);
+            defer lock.release();
+            var conv = Conversation.init(a);
+            defer conv.deinit();
+            try std.testing.expectError(c.writable_err, loadTranscriptForResume(&conv, dir, a, &lock));
+            try std.testing.expectEqual(@as(usize, 0), conv.len());
+        }
+
+        const meta_after = try readMetaForTest(a, dir);
+        defer a.free(meta_after);
+        try std.testing.expectEqualStrings(c.meta, meta_after);
+    }
+
+    const absent_sid = genSessionId();
+    const absent_dir = try sessionDir(a, .{ .path = tmp_home }, "/dummy", absent_sid);
+    defer a.free(absent_dir);
+    try util_fs.mkdirParents(absent_dir);
+    try checkWritableFormat(absent_dir, a);
+    try checkRestorableFormat(absent_dir, a);
+    try writeTestFile(a, absent_dir, "meta.json", "{\"model\":\"m\",\"message_count\":1}\n");
+    try checkWritableFormat(absent_dir, a);
+    try checkRestorableFormat(absent_dir, a);
+}
+
+test "writer and claim refuse to emit meta.json exceeding MAX_META_BYTES without mutating transcript.jsonl" {
+    const a = std.testing.allocator;
+    const tmp_home = blk_home: {
+        var _tb: [512]u8 = undefined;
+        break :blk_home try std.fmt.allocPrint(a, "{s}/cc-zig-transcript-meta-cap-{d}", .{ @import("metacodes-base").tools.test_tmp.dir(&_tb), util_time.nowMs() });
+    };
+    defer {
+        util_fs.testing.rmrfBestEffort(tmp_home);
+        a.free(tmp_home);
+    }
+
+    const prefix = "{\"format_version\":1,\"writer_product\":\"a\",\"kernel_version\":\"0.1.0\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":1,\"title_guess\":\"hi\",\"compact_boundary\":0,\"compact_summary\":null,\"extra_pad\":\"";
+    const suffix = "\"}\n";
+    const pad_len = MAX_META_BYTES - prefix.len - suffix.len;
+    const exact_meta = try a.alloc(u8, MAX_META_BYTES);
+    defer a.free(exact_meta);
+    @memcpy(exact_meta[0..prefix.len], prefix);
+    @memset(exact_meta[prefix.len .. prefix.len + pad_len], 'x');
+    @memcpy(exact_meta[prefix.len + pad_len ..], suffix);
+
+    const long_product = "p" ** 128;
+    const initial_transcript = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"hi\"}]}\n";
+
+    const sid = genSessionId();
+    const dir = try sessionDir(a, .{ .path = tmp_home }, "/dummy", sid);
+    defer a.free(dir);
+    try util_fs.mkdirParents(dir);
+    try writeTestFile(a, dir, "meta.json", exact_meta);
+    try writeTestFile(a, dir, "transcript.jsonl", initial_transcript);
+
+    try checkWritableFormat(dir, a);
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "hi");
+    try conv.appendText(.assistant, "must not be written");
+
+    {
+        var writer = try Writer.init(a, "/dummy", .{ .path = tmp_home }, "m", sid);
+        defer writer.deinit();
+        writer.setWriterProduct(long_product);
+        writer.flushed_count = 1;
+        try std.testing.expectEqual(FlushOutcome{ .failed = .io_error }, writer.flushWithOutcome(&conv));
+    }
+
+    const t_after_writer = try readFileForTest(a, dir, "transcript.jsonl");
+    defer a.free(t_after_writer);
+    try std.testing.expectEqualStrings(initial_transcript, t_after_writer);
+    const m_after_writer = try readMetaForTest(a, dir);
+    defer a.free(m_after_writer);
+    try std.testing.expectEqualStrings(exact_meta, m_after_writer);
+
+    {
+        var claim = try Claim.acquire(a, dir);
+        defer claim.release();
+        claim.setWriterProduct(long_product);
+        try std.testing.expectError(error.MetaTooLarge, claim.writeMeta("m", &conv));
+        try std.testing.expectError(error.MetaTooLarge, claim.appendMissing("m", &conv, 1));
+        try std.testing.expectError(error.MetaTooLarge, claim.writeInitial("m", &conv));
+    }
+
+    const t_after_claim = try readFileForTest(a, dir, "transcript.jsonl");
+    defer a.free(t_after_claim);
+    try std.testing.expectEqualStrings(initial_transcript, t_after_claim);
+    const m_after_claim = try readMetaForTest(a, dir);
+    defer a.free(m_after_claim);
+    try std.testing.expectEqualStrings(exact_meta, m_after_claim);
 }
 
 test "future format read-only load preserves unrecognized JSON object records in position" {

@@ -8034,7 +8034,7 @@ fn restoreCheckpointReporting(
         const session_id = decoded.descriptor.session_id;
         if (!(try runtime.core_runtime.tryReserveSessionId(session_id))) return error.SessionAlreadyOpen;
         runtime.core_runtime.releaseSessionIdReservation(session_id);
-        core.transcript.checkWritableFormat(dir, allocator) catch |err| return switch (err) {
+        core.transcript.checkRestorableFormat(dir, allocator) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.UnsupportedTranscriptFormat => error.UnsupportedTranscriptFormat,
             else => error.TranscriptBindingFailed,
@@ -8047,6 +8047,7 @@ fn restoreCheckpointReporting(
         claim = core.transcript.Claim.acquire(allocator, dir) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.LockBusy => error.LockBusy,
+            error.UnsupportedTranscriptFormat => error.UnsupportedTranscriptFormat,
             else => error.TranscriptBindingFailed,
         };
         const checkpoint_messages = decoded.conversation.len();
@@ -11487,7 +11488,7 @@ test "ABI discovery is versioned" {
     try std.testing.expect(metask_agentcore_get_api(0) == null);
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
-    try std.testing.expectEqual(@as(u32, 32), api.abi_revision);
+    try std.testing.expectEqual(@as(u32, 33), api.abi_revision);
     try std.testing.expectEqual(@as(usize, 144), api.struct_size);
     try std.testing.expectEqual(@as(u32, 40), api.teamwork.?.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.team.?.struct_size);

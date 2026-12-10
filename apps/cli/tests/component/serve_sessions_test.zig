@@ -1188,6 +1188,36 @@ test "L2 daemon POST /sessions/create returns 422 with upgrade diagnostic and ze
     const transcript_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, tp, a, .limited(1 << 20));
     defer a.free(transcript_after);
     try std.testing.expectEqualStrings(transcript_bytes, transcript_after);
+
+    const v0_meta = "{\"format_version\":0,\"model\":\"m\"}\n";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = mp, .data = v0_meta });
+    for ([_][]const u8{
+        "{\"session_id\":\"" ++ future_id_str ++ "\",\"resume\":true}",
+        "{\"session_id\":\"" ++ future_id_str ++ "\"}",
+    }) |req_body| {
+        const resp = try fx.call("POST", "/sessions/create", req_body);
+        defer a.free(resp);
+        try expectStatus(resp, "500");
+    }
+    try fx.expectHealth(0);
+    const v0_meta_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, mp, a, .limited(1 << 20));
+    defer a.free(v0_meta_after);
+    try std.testing.expectEqualStrings(v0_meta, v0_meta_after);
+
+    const v2_corrupt_meta = "{\"format_version\":2,\"writer_product\":\"metacodes-future\",\"broken";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = mp, .data = v2_corrupt_meta });
+    for ([_][]const u8{
+        "{\"session_id\":\"" ++ future_id_str ++ "\",\"resume\":true}",
+        "{\"session_id\":\"" ++ future_id_str ++ "\"}",
+    }) |req_body| {
+        const resp = try fx.call("POST", "/sessions/create", req_body);
+        defer a.free(resp);
+        try expectStatus(resp, "422");
+    }
+    try fx.expectHealth(0);
+    const v2c_meta_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, mp, a, .limited(1 << 20));
+    defer a.free(v2c_meta_after);
+    try std.testing.expectEqualStrings(v2_corrupt_meta, v2c_meta_after);
 }
 
 // ── access ──────────────────────────────────────────────────────────────────

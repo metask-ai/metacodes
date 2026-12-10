@@ -24,8 +24,8 @@ status, compatibility boundaries, and entry points are defined by
   AgentCore session open/restore, and `metacodes` bundle import) return a
   distinguishable upgrade error without modifying the session directory
   ([doc/SAVED_SESSION_CONTRACT.md](doc/SAVED_SESSION_CONTRACT.md), #1326).
-- **AgentCore ABI v1 revision 32:** Adds `RuntimeSettingsV1.writer_product`
-  (offset 104, up to 128 bytes), `STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED` (35),
+- **AgentCore ABI v1 revision 33:** Adds `RuntimeSettingsV1.writer_product`
+  (offset 104, up to 128 bytes), `STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED` (36),
   `TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT` (8), and `format_version` /
   `writer_product` / `kernel_version` on transcript listings (#1326).
 

@@ -17,7 +17,7 @@ empty `### Migration`.
 
 ### Added
 
-- Saved-session cross-version contract (ABI v1 revision 32; see
+- Saved-session cross-version contract (ABI v1 revision 33; see
   [doc/SAVED_SESSION_CONTRACT.md](../doc/SAVED_SESSION_CONTRACT.md)):
   - `RuntimeSettingsV1` replaces its final `reserved[2]` words at offset 104
     with `writer_product` (`BytesViewV1`, up to
@@ -143,9 +143,11 @@ empty `### Migration`.
 
 ### Migration
 
-- **ABI v1 revision 32:** Rebuild against the updated header and SDK bindings
-  (`METASK_AGENTCORE_ABI_REVISION == 32`). `RuntimeSettingsV1` stays 120 bytes
-  and replaces `reserved[2]` at offset 104 with `writer_product` (a zero-filled
+- **ABI v1 revision 33:** Rebuild against the updated header and SDK bindings
+  (`METASK_AGENTCORE_ABI_REVISION == 33`). A revision-32 library rejects a
+  revision-33 Host at discovery (and rejects non-zero `writer_product` as a
+  reserved word). `RuntimeSettingsV1` stays 120 bytes and replaces
+  `reserved[2]` at offset 104 with `writer_product` (a zero-filled
   `BytesViewV1` selects the default `"metacodes-agentcore"`). Handle the new
   status `METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED` (`36`) and
   transcript error `METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT` (`8`)

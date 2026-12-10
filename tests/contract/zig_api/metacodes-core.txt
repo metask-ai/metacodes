@@ -4515,6 +4515,7 @@ metacodes-core.transcript.FormatInfo.kernel_version: []const u8 = ""
 metacodes-core.transcript.FormatInfo.deinit: fn deinit(self: FormatInfo, allocator: std.mem.Allocator) void
 metacodes-core.transcript.FormatInfo.isFutureFormat: fn isFutureFormat(self: FormatInfo) bool
 metacodes-core.transcript.formatUnsupportedDiagnostic: fn formatUnsupportedDiagnostic(allocator: std.mem.Allocator, info: FormatInfo) error{OutOfMemory}![]u8
+metacodes-core.transcript.MAX_META_BYTES: const usize = 1 * 1024 * 1024
 metacodes-core.transcript.genSessionId: fn genSessionId() SessionId
 metacodes-core.transcript.hashCwd: fn hashCwd(cwd: []const u8) [16]u8
 metacodes-core.transcript.projectDir: fn projectDir(allocator: std.mem.Allocator, state_root: StateRoot, cwd: []const u8) error{OutOfMemory}![]u8
@@ -4606,8 +4607,10 @@ metacodes-core.transcript.SessionListEntry.kernel_version: []const u8 = ""
 metacodes-core.transcript.listSessions: fn listSessions(cwd: []const u8, state_root: StateRoot, allocator: std.mem.Allocator) ![]SessionListEntry
 metacodes-core.transcript.parseFormatInfoFromBytes: fn parseFormatInfoFromBytes(bytes: []const u8, allocator: std.mem.Allocator) !FormatInfo
 metacodes-core.transcript.readFormatInfo: fn readFormatInfo(session_dir: []const u8, allocator: std.mem.Allocator) !FormatInfo
-metacodes-core.transcript.checkWritableMetaBytes: fn checkWritableMetaBytes(bytes: []const u8, allocator: std.mem.Allocator) error{ UnsupportedTranscriptFormat, OutOfMemory }!void
-metacodes-core.transcript.checkWritableFormat: fn checkWritableFormat(session_dir: []const u8, allocator: std.mem.Allocator) error{ UnsupportedTranscriptFormat, MetaTooLarge, OpenFailed, ReadFailed, OutOfMemory }!void
+metacodes-core.transcript.checkWritableMetaBytes: fn checkWritableMetaBytes(bytes: []const u8, allocator: std.mem.Allocator) error{ UnsupportedTranscriptFormat, InvalidMeta, OutOfMemory }!void
+metacodes-core.transcript.checkRestorableMetaBytes: fn checkRestorableMetaBytes(bytes: []const u8, allocator: std.mem.Allocator) error{ UnsupportedTranscriptFormat, InvalidMeta, OutOfMemory }!void
+metacodes-core.transcript.checkWritableFormat: fn checkWritableFormat(session_dir: []const u8, allocator: std.mem.Allocator) error{ UnsupportedTranscriptFormat, MetaTooLarge, InvalidMeta, OpenFailed, ReadFailed, OutOfMemory }!void
+metacodes-core.transcript.checkRestorableFormat: fn checkRestorableFormat(session_dir: []const u8, allocator: std.mem.Allocator) error{ UnsupportedTranscriptFormat, MetaTooLarge, InvalidMeta, OpenFailed, ReadFailed, OutOfMemory }!void
 metacodes-core.transcript.extractMetaExtrasJson: fn extractMetaExtrasJson(meta_bytes: []const u8, allocator: std.mem.Allocator) ![]u8
 metacodes-core.transcript.findSession: fn findSession(list: []const SessionListEntry, query: []const u8) ?*const SessionListEntry
 metacodes-core.transcript.freeSessionList: fn freeSessionList(list: []SessionListEntry, allocator: std.mem.Allocator) void

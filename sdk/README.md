@@ -1,7 +1,7 @@
 # AgentCore SDK
 
 This directory contains source-free host bindings for the experimental AgentCore
-C ABI v1 revision 32.
+C ABI v1 revision 33.
 
 The negotiated Session Control table is 176 bytes. Its optional `initialize` slot takes a
 separate 48-byte SessionInitializeConfigV1 referencing exactly one existing
@@ -104,7 +104,7 @@ accepts it only at the locked SHA-256, ABI revision, target and commit or
 version, and unpacks it. A patch version keeps the ABI revision, a minor may
 move it with migration notes, and while ABI v1 is experimental the match is
 exact ([doc/RELEASE_AUTOMATION_DESIGN.md](../doc/RELEASE_AUTOMATION_DESIGN.md)
-§2b, §4). Revision 32 is
+§2b, §4). Revision 33 is
 the Agent Runtime surface; it does not expose an independent Completion client.
 `RuntimeConfigV1.settings` (Revision 30) hands the library the process settings
 a Host resolves at startup: log level, module filter, log file and whether the

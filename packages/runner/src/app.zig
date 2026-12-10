@@ -4799,7 +4799,7 @@ pub const App = struct {
                     defer info.deinit(app.allocator);
                     break :blk transcript.formatUnsupportedDiagnostic(app.allocator, info) catch null;
                 };
-            } else if (err == error.MetaTooLarge or err == error.OpenFailed or err == error.ReadFailed) {
+            } else if (err == error.MetaTooLarge or err == error.InvalidMeta or err == error.OpenFailed or err == error.ReadFailed) {
                 app.transcript_meta_error = err;
             }
             return err;
@@ -4815,7 +4815,7 @@ pub const App = struct {
                     defer info.deinit(app.allocator);
                     break :blk transcript.formatUnsupportedDiagnostic(app.allocator, info) catch null;
                 };
-            } else if (err == error.MetaTooLarge or err == error.OpenFailed or err == error.ReadFailed) {
+            } else if (err == error.MetaTooLarge or err == error.InvalidMeta or err == error.OpenFailed or err == error.ReadFailed) {
                 app.transcript_meta_error = err;
             }
             return err;

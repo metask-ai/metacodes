@@ -82,9 +82,9 @@ Before acquiring or creating `<session_dir>/session.lock`, opening `transcript.j
 
 ## 6. Compatibility Boundary of Already-Released Old Binaries
 
-Binaries released **before** this contract — specifically **MetaCodes CLI `<= 0.18.1`** and **AgentCore `<= 0.21.1` (ABI v1 revision `<= 31`)** — do **not** implement sections 3–5 above. Their exact behavior against newer files is:
+Binaries released **before** this contract — specifically **MetaCodes CLI `<= 0.18.1`** and **AgentCore `<= 0.21.1` (and any pre-contract ABI v1 revision `<= 32`)** — do **not** implement sections 3–5 above. Their exact behavior against newer files is:
 
-| Scenario | Old binary (`CLI <= 0.18.1`, `AgentCore <= 0.21.1`) behavior |
+| Scenario | Old binary (`CLI <= 0.18.1`, `AgentCore <= 0.21.1` / ABI revision `<= 32`) behavior |
 |---|---|
 | Reading a `format_version = 1` session that only adds optional `meta.json` fields (`format_version`, `writer_product`, `kernel_version`, or other extra keys) | **Reads successfully** (`ignore_unknown_fields = true`), **but drops all unknown `meta.json` fields** (including `format_version`, `writer_product`, and `kernel_version`) the next time it rewrites `meta.json`. |
 | Reading a `format_version = 1` session with extra fields on messages or known blocks | **Reads successfully**, **but drops those extra fields** if it rewrites `transcript.jsonl` (compaction, rollback/rewind, or `.corrupt` repair). |
@@ -92,13 +92,13 @@ Binaries released **before** this contract — specifically **MetaCodes CLI `<= 
 | Reading a `format_version = 1` session containing an **unknown block `type`** | **Fails to parse** (`InvalidTranscript`) on load; cannot resume the session. |
 | Opening a **`format_version >= 2`** session for writing | **Does not check `format_version`:** attempts to parse and write as v1, risking parse failure, `.corrupt` rewrite, or silent loss of v2 fields. |
 
-Conversely, contract-aware binaries (`CLI > 0.18.1`, `AgentCore > 0.21.1` / ABI revision `>= 32`) are **fully backward-compatible** with sessions written by all released older binaries (`<= 0.18.1` / `<= 0.21.1`).
+Conversely, contract-aware binaries (`CLI > 0.18.1`, `AgentCore` ABI v1 revision `>= 33`) are **fully backward-compatible** with sessions written by all released older binaries (`<= 0.18.1` / `<= 0.21.1` / ABI revision `<= 32`).
 
 ## 7. Minimum Conditions for Default Shared Session Directories
 
 Multiple versions or products may share the same session directory (`~/.metacodes`, `METACODES_HOME`, `--state-dir`, or `RuntimeSettingsV1.state_dir`) **by default** only when **all** of the following conditions hold:
 
-1. **Contract-aware floor:** Every binary sharing the directory implements this saved-session contract (**CLI `> 0.18.1`** and **AgentCore ABI v1 revision `>= 32`**). Older released binaries (`CLI <= 0.18.1`, `AgentCore <= 0.21.1`) must use a separate state directory (or be upgraded first) before sharing a directory with binaries that emit v1 extensions or `format_version >= 2` sessions.
+1. **Contract-aware floor:** Every binary sharing the directory implements this saved-session contract (**CLI `> 0.18.1`** and **AgentCore ABI v1 revision `>= 33`**). Older binaries (`CLI <= 0.18.1`, `AgentCore <= 0.21.1`, or pre-contract ABI revision `<= 32`) must use a separate state directory (or be upgraded first) before sharing a directory with binaries that emit v1 extensions or `format_version >= 2` sessions.
 2. **Exclusive lock discipline:** Every writer respects the per-session `<session_dir>/session.lock` exclusive occupancy contract ([doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md#saved-sessions)) so two processes or products never write the same session concurrently.
 3. **Additive v1 evolution:** All writers targeting `format_version = 1` follow Section 2 (additive optional fields only, unchanged semantics for existing fields) and Section 4 (verbatim preservation on append, compact, and rewind; filtered model projection).
 4. **Upgrade barrier for future format versions:** Any breaking storage change increments `FORMAT_VERSION`. Older contract-aware binaries may continue sharing the directory safely (listing, viewing, and exporting higher-version sessions without mutating them), while continuing writes to a `format_version >= 2` session requires upgrading that writer to a kernel supporting that `format_version`.

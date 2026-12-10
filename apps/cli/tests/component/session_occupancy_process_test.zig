@@ -1057,4 +1057,59 @@ test "L2 CLI saved-session cross-version contract: legacy restore, v1 extension 
     const future_t_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ future_dir, "transcript.jsonl" }), scratch, .limited(65536));
     try std.testing.expectEqualStrings(future_meta, future_meta_after);
     try std.testing.expectEqualStrings(future_transcript, future_t_after);
+
+    const v0_sid = "11223344556677889900bb01";
+    const v0_meta = "{\"format_version\":0,\"model\":\"test-model\"}\n";
+    const v0_dir = try seedSavedSession(scratch, case.state_root, case.workspace, v0_sid, v0_meta, future_transcript);
+    const v0_resume = try case.runWithStdin(&.{
+        "--resume",
+        v0_sid,
+        "--model",
+        "test-model",
+        "--base-url",
+        url,
+    }, "must not resume invalid v0\n");
+    try std.testing.expectEqual(@as(i32, 1), v0_resume.exit_code);
+    const v0_headless = try case.run(&.{
+        "--session",
+        v0_sid,
+        "--model",
+        "test-model",
+        "--base-url",
+        url,
+        "-p",
+        "must not mutate invalid v0",
+    });
+    try std.testing.expectEqual(@as(i32, 1), v0_headless.exit_code);
+    try std.testing.expectEqual(@as(usize, 2), try countSessionDirEntries(v0_dir));
+    try std.testing.expectEqualStrings(v0_meta, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ v0_dir, "meta.json" }), scratch, .limited(65536)));
+
+    const v2c_sid = "11223344556677889900bb02";
+    const v2c_meta = "{\"format_version\":2,\"writer_product\":\"future-cli\",\"broken";
+    const v2c_dir = try seedSavedSession(scratch, case.state_root, case.workspace, v2c_sid, v2c_meta, future_transcript);
+    const v2c_resume = try case.runWithStdin(&.{
+        "--resume",
+        v2c_sid,
+        "--model",
+        "test-model",
+        "--base-url",
+        url,
+    }, "must not resume corrupt v2\n");
+    try std.testing.expectEqual(@as(i32, 1), v2c_resume.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, v2c_resume.stderr, "upgrade") != null);
+    const v2c_headless = try case.run(&.{
+        "--session",
+        v2c_sid,
+        "--model",
+        "test-model",
+        "--base-url",
+        url,
+        "-p",
+        "must not mutate corrupt v2",
+    });
+    try std.testing.expectEqual(@as(i32, 1), v2c_headless.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, v2c_headless.stderr, "upgrade") != null);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try std.testing.expectEqual(@as(usize, 2), try countSessionDirEntries(v2c_dir));
+    try std.testing.expectEqualStrings(v2c_meta, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ v2c_dir, "meta.json" }), scratch, .limited(65536)));
 }

@@ -662,7 +662,7 @@ pub const MultiDaemon = struct {
                 md.fillUnsupportedFormatDiag(id, null, diag);
                 return error.UnsupportedTranscriptFormat;
             },
-            error.MetaTooLarge, error.OpenFailed, error.ReadFailed => return if (restore) error.RestoreFailed else error.CreateFailed,
+            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => return if (restore) error.RestoreFailed else error.CreateFailed,
             error.OutOfMemory => return error.CreateFailed,
         };
     }
