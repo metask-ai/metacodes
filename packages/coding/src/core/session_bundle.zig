@@ -299,7 +299,16 @@ pub fn restoreWithProduct(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const initial_meta = restoredMetaWithProduct(arena, meta, report_id, 0, writer_product) catch |err| return switch (err) {
+    const validated = transcript.prepareTranscriptImport(bytes, gpa) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TranscriptTooLarge, error.TranscriptLineTooLarge => error.SessionTooLarge,
+        else => error.InvalidSession,
+    };
+    defer if (validated.repaired_bytes) |owned| gpa.free(owned);
+    const message_count = validated.message_count;
+    if (message_count == 0) return error.EmptySession;
+
+    const final_meta = restoredMetaWithProduct(arena, meta, report_id, message_count, writer_product) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.MetaTooLarge => error.SessionTooLarge,
     };
@@ -310,24 +319,7 @@ pub fn restoreWithProduct(
     var held = @import("session_lock.zig").SessionLock.acquire(dir) catch return error.WriteFailed;
     errdefer transcript.deleteSession(gpa, state_root, cwd, sid) catch {};
     defer held.release();
-    try writeSessionFile(gpa, dir, transcript_name, bytes);
-    try writeSessionFile(gpa, dir, meta_name, initial_meta);
-
-    var conversation = Conversation.init(gpa);
-    defer conversation.deinit();
-    transcript.loadTranscriptForResume(&conversation, dir, gpa, &held) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.UnsupportedTranscriptFormat => error.UnsupportedTranscriptFormat,
-        error.TranscriptTooLarge, error.TranscriptLineTooLarge => error.SessionTooLarge,
-        error.OpenFailed, error.ReadFailed, error.LockBusy, error.AccessDenied, error.NoSpace => error.WriteFailed,
-        else => error.InvalidSession,
-    };
-    const message_count = conversation.messages.items.len;
-    if (message_count == 0) return error.EmptySession;
-    const final_meta = restoredMetaWithProduct(arena, meta, report_id, message_count, writer_product) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.MetaTooLarge => error.SessionTooLarge,
-    };
+    try writeSessionFile(gpa, dir, transcript_name, validated.repaired_bytes orelse bytes);
     try writeSessionFile(gpa, dir, meta_name, final_meta);
     return .{ .id = sid, .message_count = message_count };
 }
@@ -543,10 +535,9 @@ test "restore refuses a file that is not a saved session, an empty one and a bad
     try testing.expectEqual(@as(usize, 0), list.len);
     const project_dir = try transcript.projectDir(testing.allocator, state.stateRoot(), "/work/project");
     defer testing.allocator.free(project_dir);
-    var project = try std.Io.Dir.cwd().openDir(testing.io, project_dir, .{ .iterate = true });
-    defer project.close(testing.io);
-    var entries = project.iterate();
-    try testing.expectEqual(@as(?std.Io.Dir.Entry, null), try entries.next(testing.io));
+    const project_dir_z = try testing.allocator.dupeZ(u8, project_dir);
+    defer testing.allocator.free(project_dir_z);
+    try testing.expect(!pfs.exists(project_dir_z.ptr));
 }
 
 test "the restored meta keeps the reported model and summary, and names the report" {
@@ -611,6 +602,49 @@ test "restore refuses invalid meta, corrupted v2 meta, and oversized rendered me
     const cap_path = try std.fmt.allocPrint(testing.allocator, "{s}/cap/transcript.jsonl", .{state.root()});
     defer testing.allocator.free(cap_path);
     try testing.expectError(error.SessionTooLarge, restoreWithProduct(testing.allocator, state.stateRoot(), "/work/project", cap_path, "FB-9", "p" ** 128));
+
+    var ten_lines: std.ArrayList(u8) = .empty;
+    defer ten_lines.deinit(testing.allocator);
+    for (0..10) |_| try ten_lines.appendSlice(testing.allocator, valid_t);
+    var measure_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer measure_arena.deinit();
+    const base_meta_src = "{\"format_version\":1,\"model\":\"m\",\"title_guess\":\"hi\",\"compact_boundary\":0,\"compact_summary\":null,\"extra_pad\":\"\"}";
+    const base_zero = try restoredMetaWithProduct(measure_arena.allocator(), base_meta_src, null, 0, "p");
+    const pad_for_zero_cap = max_meta_bytes - base_zero.len;
+    const edge_prefix = "{\"format_version\":1,\"model\":\"m\",\"title_guess\":\"hi\",\"compact_boundary\":0,\"compact_summary\":null,\"extra_pad\":\"";
+    const edge_suffix = "\"}";
+    const edge_meta = try testing.allocator.alloc(u8, edge_prefix.len + pad_for_zero_cap + edge_suffix.len);
+    defer testing.allocator.free(edge_meta);
+    @memcpy(edge_meta[0..edge_prefix.len], edge_prefix);
+    @memset(edge_meta[edge_prefix.len .. edge_prefix.len + pad_for_zero_cap], 'x');
+    @memcpy(edge_meta[edge_prefix.len + pad_for_zero_cap ..], edge_suffix);
+
+    try state.tmp.dir.createDirPath(testing.io, "ten_over");
+    try state.tmp.dir.writeFile(testing.io, .{ .sub_path = "ten_over/transcript.jsonl", .data = ten_lines.items });
+    try state.tmp.dir.writeFile(testing.io, .{ .sub_path = "ten_over/meta.json", .data = edge_meta });
+    const ten_over_path = try std.fmt.allocPrint(testing.allocator, "{s}/ten_over/transcript.jsonl", .{state.root()});
+    defer testing.allocator.free(ten_over_path);
+    try testing.expectError(error.SessionTooLarge, restoreWithProduct(testing.allocator, state.stateRoot(), "/work/project", ten_over_path, null, "p"));
+
+    const project_dir = try transcript.projectDir(testing.allocator, state.stateRoot(), "/work/project");
+    defer testing.allocator.free(project_dir);
+    const project_dir_z = try testing.allocator.dupeZ(u8, project_dir);
+    defer testing.allocator.free(project_dir_z);
+    try testing.expect(!pfs.exists(project_dir_z.ptr));
+
+    const fit_pad = pad_for_zero_cap - 1;
+    const fit_meta = try testing.allocator.alloc(u8, edge_prefix.len + fit_pad + edge_suffix.len);
+    defer testing.allocator.free(fit_meta);
+    @memcpy(fit_meta[0..edge_prefix.len], edge_prefix);
+    @memset(fit_meta[edge_prefix.len .. edge_prefix.len + fit_pad], 'x');
+    @memcpy(fit_meta[edge_prefix.len + fit_pad ..], edge_suffix);
+    try state.tmp.dir.createDirPath(testing.io, "ten_fit");
+    try state.tmp.dir.writeFile(testing.io, .{ .sub_path = "ten_fit/transcript.jsonl", .data = ten_lines.items });
+    try state.tmp.dir.writeFile(testing.io, .{ .sub_path = "ten_fit/meta.json", .data = fit_meta });
+    const ten_fit_path = try std.fmt.allocPrint(testing.allocator, "{s}/ten_fit/transcript.jsonl", .{state.root()});
+    defer testing.allocator.free(ten_fit_path);
+    const imported_fit = try restoreWithProduct(testing.allocator, state.stateRoot(), "/fit/project", ten_fit_path, null, "p");
+    try testing.expectEqual(@as(usize, 10), imported_fit.message_count);
 
     const list = try transcript.listSessions("/work/project", state.stateRoot(), testing.allocator);
     defer transcript.freeSessionList(list, testing.allocator);

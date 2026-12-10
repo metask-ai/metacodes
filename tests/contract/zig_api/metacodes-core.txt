@@ -4592,6 +4592,10 @@ metacodes-core.transcript.Claim.appendMissing: fn appendMissing(self: *Claim, mo
 metacodes-core.transcript.Claim.writeMeta: fn writeMeta(self: *Claim, model: []const u8, conversation: *const Conversation) !void
 metacodes-core.transcript.ensureLoadable: fn ensureLoadable(gpa: std.mem.Allocator, messages: []const msg_mod.Message) error{ SessionTooLarge, OutOfMemory }!void
 metacodes-core.transcript.loadTranscript: fn loadTranscript(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator) !void
+metacodes-core.transcript.PreparedImport: struct
+metacodes-core.transcript.PreparedImport.message_count: usize
+metacodes-core.transcript.PreparedImport.repaired_bytes: ?[]u8
+metacodes-core.transcript.prepareTranscriptImport: fn prepareTranscriptImport(bytes: []const u8, allocator: std.mem.Allocator) !PreparedImport
 metacodes-core.transcript.loadTranscriptForResume: fn loadTranscriptForResume(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator, held: *const session_lock.SessionLock) !void
 metacodes-core.transcript.parseMessageJson: fn parseMessageJson(json: []const u8, allocator: std.mem.Allocator) !msg_mod.Message
 metacodes-core.transcript.SessionListEntry: struct

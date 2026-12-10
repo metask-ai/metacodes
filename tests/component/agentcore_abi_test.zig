@@ -29153,13 +29153,20 @@ test "L2 saved-session ABI contract: checkpoint export and recording restore pre
     try std.testing.expectEqual(@as(usize, 2), try countCompatDirEntries(seeded.dir));
     try std.testing.expectEqualStrings(corrupted_v2_meta, try readSessionFileBytes(arena, seeded.dir, "meta.json"));
 
-    const v0_meta = "{\"format_version\":0,\"model\":\"m\"}\n";
-    try writeCompatFile(arena, seeded.dir, "meta.json", v0_meta);
-    try std.testing.expectEqual(wire.STATUS_CHECKPOINT_IO, try rig.open(.initialize, .{}, &refused));
-    try std.testing.expect(refused == null);
-    try std.testing.expectEqual(@as(usize, 2), try countCompatDirEntries(seeded.dir));
-    try std.testing.expectEqualStrings(v0_meta, try readSessionFileBytes(arena, seeded.dir, "meta.json"));
-    try std.testing.expectEqualStrings(v2_transcript, try readSessionFileBytes(arena, seeded.dir, "transcript.jsonl"));
+    for ([_][]const u8{
+        "{\"format_version\":0,\"model\":\"m\"}\n",
+        "{\"model\":\"m\",\"format_vers",
+        "{\"model\":\"m\",\"title_gu",
+        "{\"format_version\":1",
+        "{\"format_version\":1,\"format_vers",
+    }) |bad_meta| {
+        try writeCompatFile(arena, seeded.dir, "meta.json", bad_meta);
+        try std.testing.expectEqual(wire.STATUS_CHECKPOINT_IO, try rig.open(.initialize, .{}, &refused));
+        try std.testing.expect(refused == null);
+        try std.testing.expectEqual(@as(usize, 2), try countCompatDirEntries(seeded.dir));
+        try std.testing.expectEqualStrings(bad_meta, try readSessionFileBytes(arena, seeded.dir, "meta.json"));
+        try std.testing.expectEqualStrings(v2_transcript, try readSessionFileBytes(arena, seeded.dir, "transcript.jsonl"));
+    }
 }
 
 test "L2 saved-session ABI contract: invalid meta fails closed before lock and writer/import enforce MAX_META_BYTES before mutating transcript" {
@@ -29248,6 +29255,39 @@ test "L2 saved-session ABI contract: invalid meta fails closed before lock and w
     const cap_tpath = try std.fs.path.join(arena, &.{ cap_dir, "transcript.jsonl" });
     const cap_import_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s},\"report_id\":\"FB-9\"}}", .{ try quoted(&fixture, workspace), try quoted(&fixture, cap_tpath) });
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), cap_import_req), wire.STATUS_INVALID_ARGUMENT, "session_too_large");
+
+    const probe_src_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "ten_msg_probe_src" });
+    try core.util_fs.mkdirParents(probe_src_dir);
+    const base_meta_src = "{\"format_version\":1,\"model\":\"m\",\"title_guess\":\"hi\",\"compact_boundary\":0,\"compact_summary\":null,\"extra_pad\":\"\"}";
+    try writeCompatFile(arena, probe_src_dir, "transcript.jsonl", valid_t);
+    try writeCompatFile(arena, probe_src_dir, "meta.json", base_meta_src);
+    const probe_tpath = try std.fs.path.join(arena, &.{ probe_src_dir, "transcript.jsonl" });
+    const probe_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s}}}", .{ try quoted(&fixture, workspace), try quoted(&fixture, probe_tpath) });
+    const probe_ok = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), probe_req));
+    const probe_sid = core.session_id.SessionId.fromSlice(probe_ok.get("session_id").?.string).?;
+    const probe_dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, workspace, probe_sid);
+    const probe_meta_bytes = try readSessionFileBytes(arena, probe_dir, "meta.json");
+
+    const ten_src_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "ten_msg_import_src" });
+    try core.util_fs.mkdirParents(ten_src_dir);
+    var ten_t: std.ArrayList(u8) = .empty;
+    for (0..10) |_| try ten_t.appendSlice(arena, valid_t);
+    const pad_for_zero_cap = core.transcript.MAX_META_BYTES - probe_meta_bytes.len;
+    const edge_prefix = "{\"format_version\":1,\"model\":\"m\",\"title_guess\":\"hi\",\"compact_boundary\":0,\"compact_summary\":null,\"extra_pad\":\"";
+    const edge_suffix = "\"}";
+    const edge_meta = try arena.alloc(u8, edge_prefix.len + pad_for_zero_cap + edge_suffix.len);
+    @memcpy(edge_meta[0..edge_prefix.len], edge_prefix);
+    @memset(edge_meta[edge_prefix.len .. edge_prefix.len + pad_for_zero_cap], 'x');
+    @memcpy(edge_meta[edge_prefix.len + pad_for_zero_cap ..], edge_suffix);
+    try writeCompatFile(arena, ten_src_dir, "transcript.jsonl", ten_t.items);
+    try writeCompatFile(arena, ten_src_dir, "meta.json", edge_meta);
+    const ten_tpath = try std.fs.path.join(arena, &.{ ten_src_dir, "transcript.jsonl" });
+    const fresh_import_cwd = try std.fs.path.join(arena, &.{ workspace, "fresh_import_project" });
+    try core.util_fs.mkdirParents(fresh_import_cwd);
+    const fresh_project_dir = try core.transcript.projectDir(arena, .{ .path = fixture.settings.root }, fresh_import_cwd);
+    const ten_import_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s}}}", .{ try quoted(&fixture, fresh_import_cwd), try quoted(&fixture, ten_tpath) });
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), ten_import_req), wire.STATUS_INVALID_ARGUMENT, "session_too_large");
+    try std.testing.expect(!pathExists(fresh_project_dir));
 
     var cap_session: ?*wire.SessionHandle = null;
     try std.testing.expectEqual(

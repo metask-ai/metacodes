@@ -1023,6 +1023,65 @@ pub fn loadTranscript(conversation: *Conversation, session_dir: []const u8, allo
     try loadTranscriptImpl(conversation, session_dir, allocator, false);
 }
 
+pub const PreparedImport = struct {
+    message_count: usize,
+    repaired_bytes: ?[]u8,
+};
+
+pub fn prepareTranscriptImport(bytes: []const u8, allocator: std.mem.Allocator) !PreparedImport {
+    if (bytes.len > MAX_TRANSCRIPT_BYTES) return error.TranscriptTooLarge;
+
+    var complete_len = bytes.len;
+    if (bytes.len > 0 and bytes[bytes.len - 1] != '\n') {
+        complete_len = if (std.mem.lastIndexOfScalar(u8, bytes, '\n')) |idx| idx + 1 else 0;
+    }
+    const parse_bytes = bytes[0..complete_len];
+    const tail_dropped = parse_bytes.len != bytes.len;
+
+    var line_start: usize = 0;
+    var message_count: usize = 0;
+    var repaired_file: std.ArrayList(u8) = .empty;
+    defer repaired_file.deinit(allocator);
+    var copied_until: usize = 0;
+
+    while (line_start < parse_bytes.len) {
+        const record_start = line_start;
+        const nl = std.mem.indexOfScalarPos(u8, parse_bytes, record_start, '\n') orelse parse_bytes.len;
+        const line = parse_bytes[record_start..nl];
+        line_start = nl + 1;
+        if (line.len == 0) continue;
+        if (line.len > MAX_TRANSCRIPT_LINE_BYTES) return error.TranscriptLineTooLarge;
+
+        var repaired_line: ?[]u8 = null;
+        defer if (repaired_line) |owned| allocator.free(owned);
+        const parsed: msg_mod.Message = parseMessageLine(line, allocator) catch |raw_err| blk: {
+            if (raw_err == error.OutOfMemory or raw_err == error.WithdrawnDocumentBlock) return raw_err;
+            const candidate = try utf8.repairInvalidUtf8(allocator, line);
+            repaired_line = candidate;
+            break :blk parseMessageLine(candidate, allocator) catch |err| {
+                if (err == error.OutOfMemory or err == error.WithdrawnDocumentBlock) return err;
+                return raw_err;
+            };
+        };
+        parsed.deinit(allocator);
+        if (repaired_line) |owned| {
+            try repaired_file.appendSlice(allocator, parse_bytes[copied_until..record_start]);
+            try repaired_file.appendSlice(allocator, owned);
+            copied_until = nl;
+        }
+        message_count += 1;
+    }
+
+    if (copied_until != 0) {
+        try repaired_file.appendSlice(allocator, parse_bytes[copied_until..]);
+        return .{ .message_count = message_count, .repaired_bytes = try repaired_file.toOwnedSlice(allocator) };
+    }
+    if (tail_dropped) {
+        return .{ .message_count = message_count, .repaired_bytes = try allocator.dupe(u8, parse_bytes) };
+    }
+    return .{ .message_count = message_count, .repaired_bytes = null };
+}
+
 pub fn loadTranscriptForResume(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator, held: *const session_lock.SessionLock) !void {
     if (!held.isHeldFor(session_dir)) return error.SessionLockFailed;
     try loadTranscriptImpl(conversation, session_dir, allocator, true);
@@ -1759,7 +1818,7 @@ pub fn readFormatInfo(session_dir: []const u8, allocator: std.mem.Allocator) !Fo
     return parseFormatInfoFromBytes(bytes, allocator);
 }
 
-const PartialFormatScan = enum { future, invalid, truncated_object };
+const PartialFormatScan = enum { future, invalid, truncated_v1 };
 
 fn parsePositiveFormatVersionDigits(raw: []const u8) ?u32 {
     if (raw.len == 0) return null;
@@ -1770,6 +1829,27 @@ fn parsePositiveFormatVersionDigits(raw: []const u8) ?u32 {
     };
     if (parsed == 0) return null;
     return std.math.cast(u32, parsed) orelse std.math.maxInt(u32);
+}
+
+fn isJsonDelimiter(c: u8) bool {
+    return c == ',' or c == '}' or c == ' ' or c == '\t' or c == '\r' or c == '\n';
+}
+
+fn trailingKeyCouldBeFormatVersion(tail: []const u8) bool {
+    var rest = std.mem.trimStart(u8, tail, " \t\r\n");
+    if (rest.len == 0) return false;
+    if (rest[0] == ',') {
+        rest = std.mem.trimStart(u8, rest[1..], " \t\r\n");
+        if (rest.len == 0) return false;
+    }
+    if (rest[0] != '"') return false;
+    const partial = rest[1..];
+    if (partial.len == 0) return false;
+    if (std.mem.indexOfScalar(u8, partial, '\\') != null) return true;
+    const end = std.mem.indexOfScalar(u8, partial, '"') orelse partial.len;
+    const key_prefix = partial[0..end];
+    if (key_prefix.len == 0) return false;
+    return std.mem.startsWith(u8, "format_version", key_prefix);
 }
 
 fn scanPartialFormatVersion(bytes: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}!PartialFormatScan {
@@ -1783,10 +1863,15 @@ fn scanPartialFormatVersion(bytes: []const u8, allocator: std.mem.Allocator) err
     if (first != .object_begin) return .invalid;
 
     var saw_future = false;
+    var saw_confirmed_v1 = false;
     while (true) {
+        const key_start = scanner.cursor;
         const key_tok = scanner.nextAlloc(allocator, .alloc_if_needed) catch |err| {
             if (saw_future) return .future;
-            return if (err == error.UnexpectedEndOfInput) .truncated_object else .invalid;
+            if (err == error.UnexpectedEndOfInput and saw_confirmed_v1 and !trailingKeyCouldBeFormatVersion(input[key_start..])) {
+                return .truncated_v1;
+            }
+            return .invalid;
         };
         defer freeJsonToken(allocator, key_tok);
         if (key_tok == .object_end) {
@@ -1794,21 +1879,27 @@ fn scanPartialFormatVersion(bytes: []const u8, allocator: std.mem.Allocator) err
         }
         const key = tokenAsString(key_tok) orelse return .invalid;
         if (std.mem.eql(u8, key, "format_version")) {
-            const val_tok = scanner.nextAlloc(allocator, .alloc_if_needed) catch return .invalid;
+            const val_tok = scanner.nextAlloc(allocator, .alloc_if_needed) catch return if (saw_future) .future else .invalid;
             defer freeJsonToken(allocator, val_tok);
             const raw_num = switch (val_tok) {
                 .number, .allocated_number => |s| s,
-                else => return .invalid,
+                else => return if (saw_future) .future else .invalid,
             };
             if (parsePositiveFormatVersionDigits(raw_num)) |ver| {
-                if (ver > FORMAT_VERSION) saw_future = true;
+                if (ver > FORMAT_VERSION) {
+                    saw_future = true;
+                } else if (scanner.cursor < input.len and isJsonDelimiter(input[scanner.cursor])) {
+                    saw_confirmed_v1 = true;
+                } else {
+                    return if (saw_future) .future else .invalid;
+                }
             } else {
-                return .invalid;
+                return if (saw_future) .future else .invalid;
             }
         } else {
             scanner.skipValue() catch |err| {
                 if (saw_future) return .future;
-                return if (err == error.UnexpectedEndOfInput) .truncated_object else .invalid;
+                return if (err == error.UnexpectedEndOfInput and saw_confirmed_v1) .truncated_v1 else .invalid;
             };
         }
     }
@@ -1820,7 +1911,7 @@ pub fn checkWritableMetaBytes(bytes: []const u8, allocator: std.mem.Allocator) e
         error.InvalidMeta => return error.InvalidMeta,
         else => return switch (try scanPartialFormatVersion(bytes, allocator)) {
             .future => error.UnsupportedTranscriptFormat,
-            .invalid, .truncated_object => error.InvalidMeta,
+            .invalid, .truncated_v1 => error.InvalidMeta,
         },
     };
     defer info.deinit(allocator);
@@ -1834,7 +1925,7 @@ pub fn checkRestorableMetaBytes(bytes: []const u8, allocator: std.mem.Allocator)
         else => return switch (try scanPartialFormatVersion(bytes, allocator)) {
             .future => error.UnsupportedTranscriptFormat,
             .invalid => error.InvalidMeta,
-            .truncated_object => {},
+            .truncated_v1 => {},
         },
     };
     defer info.deinit(allocator);
@@ -2815,8 +2906,14 @@ test "malformed and corrupted v2 meta.json fail closed before lock across all wr
     const cases = [_]Case{
         .{ .meta = "{\"format_version\":0,\"model\":\"m\"}\n", .writable_err = error.InvalidMeta, .restorable_err = error.InvalidMeta },
         .{ .meta = "{\"format_version\":2,\"writer_product\":\"future-cli\",\"broken", .writable_err = error.UnsupportedTranscriptFormat, .restorable_err = error.UnsupportedTranscriptFormat },
+        .{ .meta = "{\"model\":\"m\",\"format_version\":2", .writable_err = error.UnsupportedTranscriptFormat, .restorable_err = error.UnsupportedTranscriptFormat },
         .{ .meta = "{\"model\":oops}\n", .writable_err = error.InvalidMeta, .restorable_err = error.InvalidMeta },
-        .{ .meta = "{\"model\":\"m\",\"title_gu", .writable_err = error.InvalidMeta, .restorable_err = null },
+        .{ .meta = "{\"model\":\"m\",\"format_vers", .writable_err = error.InvalidMeta, .restorable_err = error.InvalidMeta },
+        .{ .meta = "{\"model\":\"m\",\"title_gu", .writable_err = error.InvalidMeta, .restorable_err = error.InvalidMeta },
+        .{ .meta = "{\"model\":\"m\",", .writable_err = error.InvalidMeta, .restorable_err = error.InvalidMeta },
+        .{ .meta = "{\"format_version\":1", .writable_err = error.InvalidMeta, .restorable_err = error.InvalidMeta },
+        .{ .meta = "{\"format_version\":1,\"format_vers", .writable_err = error.InvalidMeta, .restorable_err = error.InvalidMeta },
+        .{ .meta = "{\"format_version\":1,\"model\":\"m\",\"title_gu", .writable_err = error.InvalidMeta, .restorable_err = null },
     };
 
     for (cases) |c| {
@@ -3553,7 +3650,17 @@ test "Claim.inspect reads the transcript and meta.json and writes nothing, whate
     try expectSameSnapshot(before_damaged, after_damaged);
 
     try writeTestFile(a, dir, "transcript.jsonl", rendered.written()[0 .. rendered.written().len - "{\"role\":\"user\",\"blo".len]);
-    try writeTestFile(a, dir, "meta.json", "{\"model\":\"m\",\"message_count\":2,\"title_gu");
+    for ([_][]const u8{ "{\"model\":\"m\",\"message_count\":2,\"title_gu", "{\"model\":\"m\",\"format_vers" }) |ambiguous_meta| {
+        try writeTestFile(a, dir, "meta.json", ambiguous_meta);
+        const before_ambiguous = try snapshotDirectory(a, dir);
+        defer freeSnapshot(a, before_ambiguous);
+        try std.testing.expectError(error.InvalidMeta, claim.inspect(a));
+        const after_ambiguous = try snapshotDirectory(a, dir);
+        defer freeSnapshot(a, after_ambiguous);
+        try expectSameSnapshot(before_ambiguous, after_ambiguous);
+    }
+
+    try writeTestFile(a, dir, "meta.json", "{\"format_version\":1,\"model\":\"m\",\"message_count\":2,\"title_gu");
     var damaged_meta = try inspectUnchanged(a, &claim);
     defer damaged_meta.deinit(a);
     try std.testing.expect(damaged_meta.present.complete);

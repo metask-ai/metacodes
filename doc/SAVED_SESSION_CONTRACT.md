@@ -74,7 +74,7 @@ Continuing writes or restoring a higher-version session returns a distinct upgra
 
 ### Zero On-Disk Mutation Guarantee
 
-Before acquiring or creating `<session_dir>/session.lock`, opening `transcript.jsonl` for write, backing up `.corrupt` files, or creating temporary files, writable paths inspect `meta.json` read-only. If `format_version > FORMAT_VERSION` (or `meta.json` is unreadable or exceeds the metadata size cap):
+Before acquiring or creating `<session_dir>/session.lock`, opening `transcript.jsonl` for write, backing up `.corrupt` files, or creating temporary files, writable paths inspect `meta.json` read-only. If `format_version > FORMAT_VERSION`, `format_version == 0`, or `meta.json` is unreadable, corrupted/truncated (checkpoint restore only permits rewriting a truncated `meta.json` that already contains a complete, delimited `"format_version": 1`), or exceeds the metadata size cap (`1 MiB`), or if rendering the final `meta.json` (including on bundle import with the actual message count) would exceed `1 MiB`:
 
 - No `session.lock` or `transcript.jsonl.lock` file is created.
 - No `.corrupt` backup or `.tmp` file is created.
