@@ -33,6 +33,7 @@ const utf8 = @import("metacodes-base").util.utf8;
 const util_fs = @import("metacodes-base").util.fs;
 const util_time = @import("metacodes-base").util.time;
 const file_lock = @import("metacodes-base").util.file_lock;
+const session_lock = @import("session_lock.zig");
 const run_journal = @import("metacodes-guard").core.tool_observation_journal;
 const log = @import("metacodes-base").util.log;
 const sync = @import("platform").sync;
@@ -177,6 +178,7 @@ pub const Writer = struct {
     /// must replace the file from the in-memory conversation before appending.
     needs_repair: bool = false,
     flush_mutex: sync.Mutex = .{},
+    session_lock: session_lock.SessionLock = .{},
 
     /// "fd 未打开" 哨兵值。POSIX 约定负 fd 无效。
     const FD_UNSET: pfs.Fd = -1;
@@ -190,11 +192,24 @@ pub const Writer = struct {
         /// 会话 id(由 App 传入,统一 App.session_id 与 transcript 目录名)。
         sid: SessionId,
     ) !Writer {
+        return initWithHolder(allocator, cwd, state_root, model, sid, null);
+    }
+
+    pub fn initWithHolder(
+        allocator: std.mem.Allocator,
+        cwd: []const u8,
+        state_root: StateRoot,
+        model: []const u8,
+        sid: SessionId,
+        lock_holder_out: ?*session_lock.LockHolder,
+    ) !Writer {
         const dir = try sessionDir(allocator, state_root, cwd, sid);
         errdefer allocator.free(dir);
 
         // mkdir -p 递归
         try util_fs.mkdirParents(dir);
+
+        const held_lock = try session_lock.SessionLock.acquireWithHolder(dir, lock_holder_out);
 
         log.info("transcript", "session dir={s}", .{dir});
         return .{
@@ -203,17 +218,36 @@ pub const Writer = struct {
             .model = model,
             .fd = FD_UNSET,
             .flushed_count = 0,
+            .session_lock = held_lock,
         };
     }
 
-    /// 从已存在的 session 目录恢复 writer。用于 /resume 后继续追加。
-    /// `already_flushed` 告诉 writer 这个目录里的 transcript 已有多少条 message，
-    /// 下次 flush 会跳过它们。`dir` 必须是 caller 拥有的 slice，Writer 取走所有权。
     pub fn openExisting(
         allocator: std.mem.Allocator,
         dir_owned: []const u8,
         model: []const u8,
         already_flushed: usize,
+    ) !Writer {
+        return openExistingWithHolder(allocator, dir_owned, model, already_flushed, null);
+    }
+
+    pub fn openExistingWithHolder(
+        allocator: std.mem.Allocator,
+        dir_owned: []const u8,
+        model: []const u8,
+        already_flushed: usize,
+        lock_holder_out: ?*session_lock.LockHolder,
+    ) !Writer {
+        const held_lock = try session_lock.SessionLock.acquireWithHolder(dir_owned, lock_holder_out);
+        return openExistingWithLock(allocator, dir_owned, model, already_flushed, held_lock);
+    }
+
+    pub fn openExistingWithLock(
+        allocator: std.mem.Allocator,
+        dir_owned: []const u8,
+        model: []const u8,
+        already_flushed: usize,
+        held_lock: session_lock.SessionLock,
     ) Writer {
         return .{
             .allocator = allocator,
@@ -221,11 +255,26 @@ pub const Writer = struct {
             .model = model,
             .fd = FD_UNSET,
             .flushed_count = already_flushed,
+            .session_lock = held_lock,
         };
+    }
+
+    pub fn resetForResumed(self: *Writer, model: []const u8, already_flushed: usize) void {
+        self.flush_mutex.lock();
+        defer self.flush_mutex.unlock();
+        if (self.fd != FD_UNSET) {
+            _ = pfs.close(self.fd);
+            self.fd = FD_UNSET;
+        }
+        self.model = model;
+        self.flushed_count = already_flushed;
+        self.seen_shrink_epoch = 0;
+        self.needs_repair = false;
     }
 
     pub fn deinit(self: *Writer) void {
         if (self.fd != FD_UNSET) _ = pfs.close(self.fd);
+        self.session_lock.release();
         self.allocator.free(self.dir);
     }
 
@@ -415,72 +464,15 @@ pub const Writer = struct {
     }
 
     fn writeMeta(self: *Writer, conversation: *const Conversation) !void {
-        const messages = conversation.messages.items;
-        // title_guess：首条 user text 的前 80 字节
-        var title: []const u8 = "";
-        for (messages) |m| {
-            if (m.role != .user) continue;
-            for (m.blocks) |b| if (b == .text) {
-                title = utf8.pagePrefix(b.text, 80);
-                break;
-            };
-            if (title.len > 0) break;
-        }
-        // 纯图会话兜底:整个扫描找不到任何 user text(--image 允许空 prompt)才落
-        // "[image]" 标签——首条是图、后续消息有 text 时,text 仍然胜出(不因图占位
-        // 而永远锁死 /resume 列表标题)。
-        if (title.len == 0) {
-            outer: for (messages) |m| {
-                if (m.role != .user) continue;
-                for (m.blocks) |b| if (b == .image) {
-                    title = "[image]";
-                    break :outer;
-                };
-            }
-        }
+        try writeMetaFile(self.allocator, self.dir, metaFields(self.model, conversation));
+    }
 
-        var aw: std.Io.Writer.Allocating = .init(self.allocator);
-        defer aw.deinit();
-        try aw.writer.writeAll("{\"model\":");
-        try util_json.writeJsonString(&aw.writer, self.model);
-        try aw.writer.print(",\"last_modified_ns\":{d},\"message_count\":{d},\"title_guess\":", .{ util_time.nowWallNs(), messages.len });
-        try util_json.writeJsonString(&aw.writer, title);
-        // A(P1.5 投影持久化):存 compact_boundary + compact_summary,resume 时恢复投影窗口,
-        // 避免重放全量历史 + 首个请求重复压缩(对齐 cc 的 compact boundary 持久化)。
-        try aw.writer.print(",\"compact_boundary\":{d},\"compact_summary\":", .{conversation.compact_boundary});
-        if (conversation.compact_summary) |s| {
-            try util_json.writeJsonString(&aw.writer, s);
-        } else {
-            try aw.writer.writeAll("null");
-        }
-        try aw.writer.writeAll("}\n");
-
-        // 原子替换：写到 meta.json.tmp 再 rename
-        var tpath_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-        const tpath = try std.fmt.bufPrint(&tpath_buf, "{s}/meta.json.tmp\x00", .{self.dir});
-        const tfd = pfs.open(@ptrCast(tpath.ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
-        if (tfd < 0) return errnoOpenError();
-
-        const bytes = aw.written();
-        var write_err: ?anyerror = null;
-        var written: usize = 0;
-        while (written < bytes.len) {
-            const n = pfs.write(tfd, bytes[written..]);
-            if (n <= 0) {
-                write_err = errnoWriteError();
-                break;
-            }
-            written += @intCast(n);
-        }
-        if (write_err == null) pfs.fsyncChecked(tfd) catch {
-            write_err = errnoSyncError();
-        };
-        pfs.close(tfd);
-        if (write_err) |err| return err;
-
-        var fpath_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-        const fpath = try std.fmt.bufPrint(&fpath_buf, "{s}/meta.json\x00", .{self.dir});
-        if (pfs.renameReplace(@ptrCast(tpath.ptr), @ptrCast(fpath.ptr)) != 0) return errnoRenameError();
+    pub fn markFlushed(self: *Writer, conversation: *const Conversation) void {
+        self.flush_mutex.lock();
+        defer self.flush_mutex.unlock();
+        self.flushed_count = conversation.messages.items.len;
+        self.seen_shrink_epoch = conversation.shrink_epoch;
+        self.needs_repair = false;
     }
 
     fn writeAllFd(fd: pfs.Fd, bytes: []const u8) !void {
@@ -490,6 +482,296 @@ pub const Writer = struct {
             if (n <= 0) return errnoWriteError();
             written += @intCast(n);
         }
+    }
+};
+
+pub const MetaFields = struct {
+    model: []const u8,
+    message_count: usize,
+    title_guess: []const u8,
+    compact_boundary: usize,
+    compact_summary: ?[]const u8,
+
+    pub fn eql(a: MetaFields, b: MetaFields) bool {
+        return std.mem.eql(u8, a.model, b.model) and
+            a.message_count == b.message_count and
+            std.mem.eql(u8, a.title_guess, b.title_guess) and
+            a.compact_boundary == b.compact_boundary and
+            optionalBytesEql(a.compact_summary, b.compact_summary);
+    }
+
+    fn deinit(self: MetaFields, allocator: std.mem.Allocator) void {
+        allocator.free(self.model);
+        allocator.free(self.title_guess);
+        if (self.compact_summary) |summary| allocator.free(summary);
+    }
+};
+
+fn optionalBytesEql(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null or b == null) return a == null and b == null;
+    return std.mem.eql(u8, a.?, b.?);
+}
+
+pub fn metaFields(model: []const u8, conversation: *const Conversation) MetaFields {
+    return .{
+        .model = model,
+        .message_count = conversation.messages.items.len,
+        .title_guess = titleGuess(conversation.messages.items),
+        .compact_boundary = conversation.compact_boundary,
+        .compact_summary = conversation.compact_summary,
+    };
+}
+
+fn titleGuess(messages: []const msg_mod.Message) []const u8 {
+    // title_guess：首条 user text 的前 80 字节
+    for (messages) |m| {
+        if (m.role != .user) continue;
+        for (m.blocks) |b| if (b == .text) {
+            const title = utf8.pagePrefix(b.text, 80);
+            if (title.len > 0) return title;
+            break;
+        };
+    }
+    // 纯图会话兜底:整个扫描找不到任何 user text(--image 允许空 prompt)才落
+    // "[image]" 标签——首条是图、后续消息有 text 时,text 仍然胜出(不因图占位
+    // 而永远锁死 /resume 列表标题)。
+    for (messages) |m| {
+        if (m.role != .user) continue;
+        for (m.blocks) |b| if (b == .image) return "[image]";
+    }
+    return "";
+}
+
+fn renderMeta(w: *std.Io.Writer, fields: MetaFields, last_modified_ns: i128) !void {
+    try w.writeAll("{\"model\":");
+    try util_json.writeJsonString(w, fields.model);
+    try w.print(",\"last_modified_ns\":{d},\"message_count\":{d},\"title_guess\":", .{ last_modified_ns, fields.message_count });
+    try util_json.writeJsonString(w, fields.title_guess);
+    // A(P1.5 投影持久化):存 compact_boundary + compact_summary,resume 时恢复投影窗口,
+    // 避免重放全量历史 + 首个请求重复压缩(对齐 cc 的 compact boundary 持久化)。
+    try w.print(",\"compact_boundary\":{d},\"compact_summary\":", .{fields.compact_boundary});
+    if (fields.compact_summary) |summary| {
+        try util_json.writeJsonString(w, summary);
+    } else {
+        try w.writeAll("null");
+    }
+    try w.writeAll("}\n");
+}
+
+fn writeMetaFile(allocator: std.mem.Allocator, dir: []const u8, fields: MetaFields) !void {
+    var aw: std.Io.Writer.Allocating = .init(allocator);
+    defer aw.deinit();
+    try renderMeta(&aw.writer, fields, util_time.nowWallNs());
+
+    // 原子替换：写到 meta.json.tmp 再 rename
+    var tpath_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const tpath = try std.fmt.bufPrint(&tpath_buf, "{s}/meta.json.tmp\x00", .{dir});
+    const tfd = pfs.open(@ptrCast(tpath.ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    if (tfd < 0) return errnoOpenError();
+
+    const bytes = aw.written();
+    var write_err: ?anyerror = null;
+    var written: usize = 0;
+    while (written < bytes.len) {
+        const n = pfs.write(tfd, bytes[written..]);
+        if (n <= 0) {
+            write_err = errnoWriteError();
+            break;
+        }
+        written += @intCast(n);
+    }
+    if (write_err == null) pfs.fsyncChecked(tfd) catch {
+        write_err = errnoSyncError();
+    };
+    pfs.close(tfd);
+    if (write_err) |err| return err;
+
+    var fpath_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    const fpath = try std.fmt.bufPrint(&fpath_buf, "{s}/meta.json\x00", .{dir});
+    if (pfs.renameReplace(@ptrCast(tpath.ptr), @ptrCast(fpath.ptr)) != 0) return errnoRenameError();
+}
+
+pub const Inspected = union(enum) {
+    absent,
+    present: Present,
+
+    pub const Present = struct {
+        conversation: Conversation,
+        complete: bool,
+        meta: ?MetaFields,
+    };
+
+    pub fn deinit(self: *Inspected, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .absent => {},
+            .present => |*present| {
+                present.conversation.deinit();
+                if (present.meta) |meta| meta.deinit(allocator);
+            },
+        }
+        self.* = .absent;
+    }
+};
+
+pub const Claim = struct {
+    allocator: std.mem.Allocator,
+    dir: []const u8,
+    lock: file_lock.Lock,
+
+    pub fn acquire(allocator: std.mem.Allocator, session_dir: []const u8) !Claim {
+        return acquireWith(allocator, session_dir, .{});
+    }
+
+    fn acquireWith(allocator: std.mem.Allocator, session_dir: []const u8, options: file_lock.Options) !Claim {
+        const dir = try allocator.dupe(u8, session_dir);
+        errdefer allocator.free(dir);
+        try util_fs.mkdirParents(dir);
+        var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const lock_path = try std.fmt.bufPrint(&lock_buf, "{s}/transcript.jsonl", .{dir});
+        const lock = try file_lock.acquire(lock_path, options);
+        return .{ .allocator = allocator, .dir = dir, .lock = lock };
+    }
+
+    pub fn release(self: *Claim) void {
+        self.lock.release();
+        self.allocator.free(self.dir);
+        self.dir = &.{};
+    }
+
+    pub fn inspect(self: *const Claim, allocator: std.mem.Allocator) !Inspected {
+        var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "{s}/transcript.jsonl\x00", .{self.dir});
+        const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        if (fd < 0) {
+            if (pfs.lastErrnoIs(.NOENT)) return .absent;
+            return error.OpenFailed;
+        }
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(allocator);
+        {
+            defer _ = pfs.close(fd);
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const n = try readChunk(fd, &buf);
+                if (n == 0) break;
+                if (bytes.items.len > MAX_TRANSCRIPT_BYTES - n) return error.TranscriptTooLarge;
+                try bytes.appendSlice(allocator, buf[0..n]);
+            }
+        }
+        const complete_len = if (std.mem.lastIndexOfScalar(u8, bytes.items, '\n')) |idx| idx + 1 else 0;
+        var conversation = Conversation.init(allocator);
+        errdefer conversation.deinit();
+        var staged: std.ArrayList(msg_mod.Message) = .empty;
+        defer staged.deinit(allocator);
+        errdefer for (staged.items) |m| m.deinit(allocator);
+        var lines = std.mem.splitScalar(u8, bytes.items[0..complete_len], '\n');
+        while (lines.next()) |line| {
+            if (line.len == 0) continue;
+            if (line.len > MAX_TRANSCRIPT_LINE_BYTES) return error.TranscriptLineTooLarge;
+            if (!std.unicode.utf8ValidateSlice(line)) return error.UnparsableRecord;
+            const parsed = parseMessageLine(line, allocator) catch |err| return switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.UnparsableRecord,
+            };
+            staged.append(allocator, parsed) catch |err| {
+                parsed.deinit(allocator);
+                return err;
+            };
+        }
+        try conversation.appendAllOwned(staged.items);
+        staged.clearRetainingCapacity();
+        const meta = try self.inspectMeta(allocator);
+        return .{ .present = .{
+            .conversation = conversation,
+            .complete = complete_len == bytes.items.len,
+            .meta = meta,
+        } };
+    }
+
+    fn inspectMeta(self: *const Claim, allocator: std.mem.Allocator) !?MetaFields {
+        var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "{s}/meta.json\x00", .{self.dir});
+        const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        if (fd < 0) return null;
+        var bytes: std.ArrayList(u8) = .empty;
+        defer bytes.deinit(allocator);
+        {
+            defer _ = pfs.close(fd);
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const n = try readChunk(fd, &buf);
+                if (n == 0) break;
+                if (bytes.items.len > MAX_META_BYTES - n) return null;
+                try bytes.appendSlice(allocator, buf[0..n]);
+            }
+        }
+        const repaired: ?[]u8 = if (std.unicode.utf8ValidateSlice(bytes.items)) null else try utf8.repairInvalidUtf8(allocator, bytes.items);
+        defer if (repaired) |r| allocator.free(r);
+        var parsed = std.json.parseFromSlice(std.json.Value, allocator, repaired orelse bytes.items, .{}) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => null,
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) return null;
+        const object = parsed.value.object;
+        const model = object.get("model") orelse return null;
+        const message_count = object.get("message_count") orelse return null;
+        const title_guess = object.get("title_guess") orelse return null;
+        const compact_boundary = object.get("compact_boundary") orelse return null;
+        const compact_summary = object.get("compact_summary") orelse return null;
+        if (model != .string or title_guess != .string or message_count != .integer or compact_boundary != .integer) return null;
+        if (compact_summary != .string and compact_summary != .null) return null;
+        const count = std.math.cast(usize, message_count.integer) orelse return null;
+        const boundary = std.math.cast(usize, compact_boundary.integer) orelse return null;
+        const model_owned = try allocator.dupe(u8, model.string);
+        errdefer allocator.free(model_owned);
+        const title_owned = try allocator.dupe(u8, title_guess.string);
+        errdefer allocator.free(title_owned);
+        const summary_owned: ?[]u8 = if (compact_summary == .string) try allocator.dupe(u8, compact_summary.string) else null;
+        return .{
+            .model = model_owned,
+            .message_count = count,
+            .title_guess = title_owned,
+            .compact_boundary = boundary,
+            .compact_summary = summary_owned,
+        };
+    }
+
+    pub fn writeInitial(self: *Claim, model: []const u8, conversation: *const Conversation) !void {
+        var writer: Writer = .{ .allocator = self.allocator, .dir = self.dir, .model = model };
+        writer.rewriteAll(conversation) catch |err| {
+            var tmp_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+            if (std.fmt.bufPrint(&tmp_buf, "{s}/transcript.jsonl.tmp\x00", .{self.dir})) |tmp_path| {
+                pfs.unlinkPath(@ptrCast(tmp_path.ptr)) catch {};
+            } else |_| {}
+            return err;
+        };
+        try self.writeMeta(model, conversation);
+    }
+
+    pub fn appendMissing(self: *Claim, model: []const u8, conversation: *const Conversation, on_disk: usize) !void {
+        var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, "{s}/transcript.jsonl\x00", .{self.dir});
+        const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .WRONLY, .APPEND = true }, @as(std.c.mode_t, 0));
+        if (fd < 0) return errnoOpenError();
+        defer _ = pfs.close(fd);
+        const original = (pfs.fileInfo(fd) catch return error.WriteFailed).size;
+        var writer: Writer = .{ .allocator = self.allocator, .dir = self.dir, .model = model, .fd = fd };
+        appendRecords(&writer, conversation.messages.items[on_disk..]) catch |err| {
+            pfs.setSize(fd, original) catch {};
+            pfs.fsync(fd);
+            return err;
+        };
+        try self.writeMeta(model, conversation);
+    }
+
+    fn appendRecords(writer: *Writer, messages: []const msg_mod.Message) !void {
+        for (messages) |*m| try writer.writeMessage(m);
+        pfs.fsyncChecked(writer.fd) catch return errnoSyncError();
+    }
+
+    pub fn writeMeta(self: *Claim, model: []const u8, conversation: *const Conversation) !void {
+        try writeMetaFile(self.allocator, self.dir, metaFields(model, conversation));
     }
 };
 
@@ -592,6 +874,15 @@ pub fn ensureLoadable(gpa: std.mem.Allocator, messages: []const msg_mod.Message)
 /// 从 session 目录加载 transcript，把所有 message append 到 conversation。
 /// 失败则 conversation 保持调用前状态。
 pub fn loadTranscript(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator) !void {
+    try loadTranscriptImpl(conversation, session_dir, allocator, false);
+}
+
+pub fn loadTranscriptForResume(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator, held: *const session_lock.SessionLock) !void {
+    if (!held.isHeldFor(session_dir)) return error.SessionLockFailed;
+    try loadTranscriptImpl(conversation, session_dir, allocator, true);
+}
+
+fn loadTranscriptImpl(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator, persist_repairs: bool) !void {
     var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const lock_path = try std.fmt.bufPrint(&pbuf, "{s}/transcript.jsonl", .{session_dir});
     var lock = try file_lock.acquire(lock_path, .{});
@@ -644,8 +935,9 @@ pub fn loadTranscript(conversation: *Conversation, session_dir: []const u8, allo
 
     var line_start: usize = 0;
     var line_number: usize = 0;
-    var repaired_file: ?std.ArrayList(u8) = null;
-    defer if (repaired_file) |*r| r.deinit(allocator);
+    var repaired_file: std.ArrayList(u8) = .empty;
+    defer repaired_file.deinit(allocator);
+    var copied_until: usize = 0;
     while (line_start < parse_bytes.len) {
         const record_start = line_start;
         const nl = std.mem.indexOfScalarPos(u8, parse_bytes, record_start, '\n') orelse parse_bytes.len;
@@ -655,47 +947,34 @@ pub fn loadTranscript(conversation: *Conversation, session_dir: []const u8, allo
         if (line.len == 0) continue;
         if (line.len > MAX_TRANSCRIPT_LINE_BYTES) return error.TranscriptLineTooLarge;
 
-        var parse_line = line;
         var repaired_line: ?[]u8 = null;
-        const parsed = parseMessageLine(parse_line, allocator) catch |raw_err| blk: {
-            // Older releases wrote arbitrary command bytes directly through
-            // std.json.Stringify. If the only defect is invalid UTF-8, repair
-            // that record and continue; malformed JSON structure remains a
-            // hard failure.
+        defer if (repaired_line) |bytes| allocator.free(bytes);
+        const parsed = parseMessageLine(line, allocator) catch |raw_err| blk: {
+            if (raw_err == error.OutOfMemory) return raw_err;
             const candidate = try utf8.repairInvalidUtf8(allocator, line);
-            errdefer allocator.free(candidate);
-            parse_line = candidate;
-            const recovered = parseMessageLine(candidate, allocator) catch {
+            repaired_line = candidate;
+            break :blk parseMessageLine(candidate, allocator) catch |err| {
+                if (err == error.OutOfMemory) return err;
                 log.warn("transcript", "invalid JSONL record line {d} at byte {d}: {s}", .{ line_number, record_start, @errorName(raw_err) });
                 return raw_err;
             };
-            repaired_line = candidate;
-            if (repaired_file == null) repaired_file = .empty;
-            // Preserve the complete valid prefix exactly; only the damaged
-            // record and subsequent records are rewritten on successful load.
-            if (repaired_file.?.items.len == 0) try repaired_file.?.appendSlice(allocator, parse_bytes[0..record_start]);
-            break :blk recovered;
         };
-        if (repaired_file) |*r| {
-            try r.appendSlice(allocator, parse_line);
-            try r.append(allocator, '\n');
-        }
-        if (repaired_line) |r| allocator.free(r);
         errdefer parsed.deinit(allocator);
+        if (persist_repairs) {
+            if (repaired_line) |bytes| {
+                try repaired_file.appendSlice(allocator, parse_bytes[copied_until..record_start]);
+                try repaired_file.appendSlice(allocator, bytes);
+                copied_until = nl;
+            }
+        }
         try staged.append(allocator, parsed);
     }
 
-    if (repaired_file) |*r| {
-        // Windows cannot replace a pathname while the source descriptor is
-        // open. POSIX permits it, but keeping this close explicit gives both
-        // platforms the same atomic-repair behavior.
+    if (persist_repairs and (copied_until != 0 or tail_dropped)) {
+        if (copied_until != 0) try repaired_file.appendSlice(allocator, parse_bytes[copied_until..]);
         _ = pfs.close(fd);
         source_open = false;
-        try replaceTranscriptFile(session_dir, original_bytes, r.items);
-    } else if (tail_dropped) {
-        _ = pfs.close(fd);
-        source_open = false;
-        try replaceTranscriptFile(session_dir, original_bytes, parse_bytes);
+        try replaceTranscriptFile(session_dir, original_bytes, if (copied_until != 0) repaired_file.items else parse_bytes);
     }
     // 批量接管:预留成功后逐条追加不可能失败,所以要么一条不进、要么全进。
     // 逐条 append 在第 k>0 条扩容失败时会让前 k 条同时归 conversation 和上面的
@@ -704,34 +983,19 @@ pub fn loadTranscript(conversation: *Conversation, session_dir: []const u8, allo
     staged.clearRetainingCapacity(); // 所有权已转移给 conversation
 
     // A:恢复投影状态(compact_boundary/summary)。失败非致命——退回全量重放(旧行为),不阻断 resume。
-    loadCompactStateFromMeta(conversation, session_dir, allocator) catch |err| {
+    loadCompactStateFromMeta(conversation, session_dir, allocator, persist_repairs) catch |err| {
         log.warn("transcript", "compact state restore skipped: {s}", .{@errorName(err)});
     };
 }
 
 /// 从 meta.json 恢复 compact_boundary + compact_summary 到 conversation(A:投影持久化)。
 /// meta 不存在/无这些字段(旧 session)→ boundary=0/summary=null(无投影,全量重放,与旧行为一致)。
-fn loadCompactStateFromMeta(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator) !void {
-    var pbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const path = try std.fmt.bufPrint(&pbuf, "{s}/meta.json\x00", .{session_dir});
-    const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return; // 无 meta → 无投影状态,静默(旧 session 兼容)
-    defer _ = pfs.close(fd);
-
-    var all = std.ArrayList(u8).empty;
-    defer all.deinit(allocator);
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const n = try readChunk(fd, &buf);
-        if (n == 0) break;
-        const count: usize = @intCast(n);
-        if (all.items.len > MAX_META_BYTES - count) return error.MetaTooLarge;
-        try all.appendSlice(allocator, buf[0..count]);
-    }
-
-    var parsed = std.json.parseFromSlice(std.json.Value, allocator, all.items, .{}) catch return;
+fn loadCompactStateFromMeta(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator, persist_repairs: bool) !void {
+    var parsed = readMetaJson(session_dir, allocator, persist_repairs) catch |err| switch (err) {
+        error.OpenFailed => return,
+        else => return err,
+    };
     defer parsed.deinit();
-    if (parsed.value != .object) return;
     const boundary_v = parsed.value.object.get("compact_boundary");
     const boundary: usize = if (boundary_v) |bv| (if (bv == .integer) std.math.cast(usize, bv.integer) orelse 0 else 0) else 0;
     const summary: ?[]const u8 = blk: {
@@ -979,6 +1243,24 @@ fn readMeta(session_dir: []const u8, allocator: std.mem.Allocator) !struct {
     const lock_path = try std.fmt.bufPrint(&pbuf, "{s}/transcript.jsonl", .{session_dir});
     var lock = try file_lock.acquire(lock_path, .{});
     defer lock.release();
+    var parsed = try readMetaJson(session_dir, allocator, false);
+    defer parsed.deinit();
+    const root = parsed.value;
+    const title_v = root.object.get("title_guess") orelse std.json.Value{ .string = "" };
+    const model_v = root.object.get("model") orelse std.json.Value{ .string = "" };
+    const lm_v = root.object.get("last_modified_ns") orelse std.json.Value{ .integer = 0 };
+    const mc_v = root.object.get("message_count") orelse std.json.Value{ .integer = 0 };
+
+    const message_count = if (mc_v == .integer) std.math.cast(usize, mc_v.integer) orelse return error.InvalidMeta else 0;
+    return .{
+        .title = try allocator.dupe(u8, if (title_v == .string) title_v.string else ""),
+        .model = try allocator.dupe(u8, if (model_v == .string) model_v.string else ""),
+        .last_modified_ns = if (lm_v == .integer) lm_v.integer else 0,
+        .message_count = message_count,
+    };
+}
+
+fn readMetaJson(session_dir: []const u8, allocator: std.mem.Allocator, persist_repairs: bool) !std.json.Parsed(std.json.Value) {
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buf, "{s}/meta.json\x00", .{session_dir});
     const fd = pfs.open(@ptrCast(path.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
@@ -999,54 +1281,21 @@ fn readMeta(session_dir: []const u8, allocator: std.mem.Allocator) !struct {
         try all.appendSlice(allocator, buf[0..count]);
     }
 
-    var repaired_json: ?[]u8 = null;
-    var parsed: std.json.Parsed(std.json.Value) = undefined;
-    if (!std.unicode.utf8ValidateSlice(all.items)) {
-        // JSON scanners may accept raw high bytes inside a string. Validate
-        // the byte stream independently so `/resume` never lists malformed
-        // title/model text, then persist the repaired representation.
-        const candidate = try utf8.repairInvalidUtf8(allocator, all.items);
-        errdefer allocator.free(candidate);
-        parsed = std.json.parseFromSlice(std.json.Value, allocator, candidate, .{}) catch return error.InvalidMeta;
-        repaired_json = candidate;
-    } else {
-        parsed = try std.json.parseFromSlice(std.json.Value, allocator, all.items, .{});
+    const repaired = if (std.unicode.utf8ValidateSlice(all.items)) null else try utf8.repairInvalidUtf8(allocator, all.items);
+    defer if (repaired) |bytes| allocator.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, repaired orelse all.items, .{ .allocate = .alloc_always });
+    errdefer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidMeta;
+    if (persist_repairs) {
+        if (repaired) |bytes| {
+            _ = pfs.close(fd);
+            source_open = false;
+            replaceMetaFile(session_dir, all.items, bytes) catch |err| {
+                log.warn("transcript", "could not persist repaired meta.json in {s}: {s}", .{ session_dir, @errorName(err) });
+            };
+        }
     }
-    // Register this before any durable replacement can fail; otherwise a
-    // failed repair would leak the candidate buffer on the error path.
-    defer {
-        if (repaired_json) |repaired| allocator.free(repaired);
-    }
-    // Register after the candidate cleanup so parsed's borrowed strings stay
-    // valid until its backing allocation is released.
-    defer parsed.deinit();
-    const root = parsed.value;
-    if (root != .object) return error.InvalidMeta;
-
-    const title_v = root.object.get("title_guess") orelse std.json.Value{ .string = "" };
-    const model_v = root.object.get("model") orelse std.json.Value{ .string = "" };
-    const lm_v = root.object.get("last_modified_ns") orelse std.json.Value{ .integer = 0 };
-    const mc_v = root.object.get("message_count") orelse std.json.Value{ .integer = 0 };
-
-    const message_count = if (mc_v == .integer) std.math.cast(usize, mc_v.integer) orelse return error.InvalidMeta else 0;
-    if (repaired_json) |repaired| {
-        _ = pfs.close(fd);
-        source_open = false;
-        replaceMetaFile(session_dir, all.items, repaired) catch |err| {
-            // The in-memory candidate is already valid and can safely power
-            // `/resume`; a read-only or concurrently replaced directory must
-            // not make an otherwise recoverable session disappear. Retry the
-            // durable repair on the next listing and leave an audit trail.
-            log.warn("transcript", "could not persist repaired meta.json in {s}: {s}", .{ session_dir, @errorName(err) });
-        };
-    }
-
-    return .{
-        .title = try allocator.dupe(u8, if (title_v == .string) title_v.string else ""),
-        .model = try allocator.dupe(u8, if (model_v == .string) model_v.string else ""),
-        .last_modified_ns = if (lm_v == .integer) lm_v.integer else 0,
-        .message_count = message_count,
-    };
+    return parsed;
 }
 
 /// The session `/resume <id>` and `--resume <id>` name: the first entry of
@@ -1114,6 +1363,16 @@ pub fn deleteSession(
     const tomb = try std.fmt.allocPrintSentinel(allocator, "{s}/.{s}" ++ tombstone_infix ++ "{s}", .{ parent, id.asSlice(), genSessionId().asSlice() }, 0);
     defer allocator.free(tomb);
 
+    var writer_lock = session_lock.RemovalLock.acquireForRemoval(allocator, dir) catch |err| return switch (err) {
+        error.SessionAlreadyOpen => error.SessionOpen,
+        error.NoParentDir => error.NotFound,
+        error.AccessDenied => error.AccessDenied,
+        error.PathTooLong => error.PathTooLong,
+        error.OutOfMemory => error.OutOfMemory,
+        error.SessionLockFailed => error.DeleteFailed,
+    };
+    defer writer_lock.deinit();
+
     var lease = run_journal.holdForRemoval(allocator, dir) catch |err| return switch (err) {
         error.JournalBusy => error.SessionOpen,
         error.NameTooLong => error.PathTooLong,
@@ -1122,10 +1381,14 @@ pub fn deleteSession(
     };
     defer lease.deinit();
 
-    if (@import("builtin").os.tag == .windows) lease.giveUp();
+    if (@import("builtin").os.tag == .windows) {
+        lease.giveUp();
+        writer_lock.giveUp();
+    }
     if (@import("builtin").is_test) if (testing_hooks.before_rename) |hook| hook(dir, tomb);
     if (pfs.renameReplace(dir_z.ptr, tomb.ptr) != 0) return error.DeleteFailed;
     lease.close();
+    writer_lock.disown();
     lock.disown();
 
     removeTombstones(allocator, parent);
@@ -1837,9 +2100,43 @@ test "flushWithOutcome reports written, permission_denied, path_not_found, and r
         try std.testing.expectEqual(Writer.FD_UNSET, writer.fd);
     }
 
+    try std.testing.expectError(error.SessionOpen, deleteSession(a, root, "/dummy/cwd", sid));
+    writer.session_lock.release();
     try deleteSession(a, root, "/dummy/cwd", sid);
     try conv.appendText(.user, "after delete");
     try std.testing.expectEqual(FlushOutcome{ .failed = .path_not_found }, writer.flushWithOutcome(&conv));
+}
+
+test "deleteSession refuses an idle open writer, keeps the session intact, and deletes it once the writer closes" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const root: StateRoot = .{ .path = root_buf[0..root_len] };
+
+    const sid = genSessionId();
+    var writer = try Writer.init(a, "/dummy/cwd", root, "m", sid);
+    var writer_open = true;
+    defer if (writer_open) writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "idle open writer");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+
+    const dir_copy = try a.dupe(u8, writer.dir);
+    defer a.free(dir_copy);
+    const transcript_path = try std.fmt.allocPrintSentinel(a, "{s}/transcript.jsonl", .{dir_copy}, 0);
+    defer a.free(transcript_path);
+
+    try std.testing.expectError(error.SessionOpen, deleteSession(a, root, "/dummy/cwd", sid));
+    try std.testing.expect(pfs.exists(transcript_path.ptr));
+
+    writer.deinit();
+    writer_open = false;
+
+    try deleteSession(a, root, "/dummy/cwd", sid);
+    try std.testing.expect(!pfs.exists(transcript_path.ptr));
 }
 
 test "deleteSession refuses a session whose Run lease another holder has, keeps it whole, and deletes it without a trace once the lease is released" {
@@ -1867,6 +2164,9 @@ test "deleteSession refuses a session whose Run lease another holder has, keeps 
     try std.testing.expect(pfs.exists(transcript_path.ptr));
     try conv.appendText(.assistant, "the turn ends");
     try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+
+    writer.session_lock.release();
+    try std.testing.expectError(error.SessionOpen, deleteSession(a, root, "/dummy/cwd", sid));
 
     try journal.finishRun("end_turn");
     try journal.releaseFinishedRun();
@@ -1966,6 +2266,7 @@ test "deleteSession leaves a writer blocked on the transcript lock no session to
     Flusher.target = &writer;
     Flusher.source = &conv;
     Flusher.thread = null;
+    writer.session_lock.release();
     testing_hooks.before_rename = Flusher.startWhileTheDeleteHoldsTheLock;
     defer testing_hooks.before_rename = null;
 
@@ -2109,13 +2410,15 @@ test "deleteSession removes saved session and refuses missing or symlink" {
     const root: StateRoot = .{ .path = root_buf[0..root_len] };
 
     const sid = genSessionId();
-    var writer = try Writer.init(a, "/dummy/cwd", root, "m", sid);
-    defer writer.deinit();
-    var conv = Conversation.init(a);
-    defer conv.deinit();
-    try conv.appendText(.user, "delete me");
-    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
-    try std.testing.expectEqual(Writer.FD_UNSET, writer.fd);
+    {
+        var writer = try Writer.init(a, "/dummy/cwd", root, "m", sid);
+        defer writer.deinit();
+        var conv = Conversation.init(a);
+        defer conv.deinit();
+        try conv.appendText(.user, "delete me");
+        try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+        try std.testing.expectEqual(Writer.FD_UNSET, writer.fd);
+    }
 
     const before = try listSessions("/dummy/cwd", root, a);
     defer freeSessionList(before, a);
@@ -2140,4 +2443,208 @@ test "deleteSession removes saved session and refuses missing or symlink" {
         defer a.free(outside_z);
         try std.testing.expect(pfs.exists(outside_z.ptr));
     }
+}
+
+const FileSnapshot = struct {
+    name: []u8,
+    bytes: []u8,
+    inode: u64,
+    modified_wall_ns: i128,
+};
+
+fn snapshotDirectory(a: std.mem.Allocator, dir: []const u8) ![]FileSnapshot {
+    const dir_z = try a.dupeZ(u8, dir);
+    defer a.free(dir_z);
+    var files: std.ArrayList(FileSnapshot) = .empty;
+    errdefer {
+        for (files.items) |file| {
+            a.free(file.name);
+            a.free(file.bytes);
+        }
+        files.deinit(a);
+    }
+    var it = pdir.open(dir_z.ptr) orelse return error.OpenFailed;
+    defer pdir.close(&it);
+    while (pdir.next(&it)) |entry| {
+        if (std.mem.eql(u8, entry.name, ".") or std.mem.eql(u8, entry.name, "..")) continue;
+        const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, entry.name }, 0);
+        defer a.free(path);
+        const fd = pfs.open(path.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        if (fd < 0) return error.OpenFailed;
+        defer _ = pfs.close(fd);
+        const info = try pfs.fileInfo(fd);
+        var bytes: std.ArrayList(u8) = .empty;
+        errdefer bytes.deinit(a);
+        var buf: [4096]u8 = undefined;
+        while (true) {
+            const n = try readChunk(fd, &buf);
+            if (n == 0) break;
+            try bytes.appendSlice(a, buf[0..n]);
+        }
+        const name = try a.dupe(u8, entry.name);
+        errdefer a.free(name);
+        const owned = try bytes.toOwnedSlice(a);
+        errdefer a.free(owned);
+        try files.append(a, .{ .name = name, .bytes = owned, .inode = info.inode, .modified_wall_ns = info.modified_wall_ns });
+    }
+    const out = try files.toOwnedSlice(a);
+    std.sort.heap(FileSnapshot, out, {}, struct {
+        fn lt(_: void, x: FileSnapshot, y: FileSnapshot) bool {
+            return std.mem.lessThan(u8, x.name, y.name);
+        }
+    }.lt);
+    return out;
+}
+
+fn freeSnapshot(a: std.mem.Allocator, files: []FileSnapshot) void {
+    for (files) |file| {
+        a.free(file.name);
+        a.free(file.bytes);
+    }
+    a.free(files);
+}
+
+fn expectSameSnapshot(expected: []const FileSnapshot, actual: []const FileSnapshot) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |x, y| {
+        try std.testing.expectEqualStrings(x.name, y.name);
+        try std.testing.expectEqualStrings(x.bytes, y.bytes);
+        try std.testing.expectEqual(x.inode, y.inode);
+        try std.testing.expectEqual(x.modified_wall_ns, y.modified_wall_ns);
+    }
+}
+
+fn writeTestFile(a: std.mem.Allocator, dir: []const u8, name: []const u8, bytes: []const u8) !void {
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, name }, 0);
+    defer a.free(path);
+    try writeDurableFile(path, bytes);
+}
+
+fn inspectUnchanged(a: std.mem.Allocator, claim: *const Claim) !Inspected {
+    const before = try snapshotDirectory(a, claim.dir);
+    defer freeSnapshot(a, before);
+    var inspected = try claim.inspect(a);
+    errdefer inspected.deinit(a);
+    const after = try snapshotDirectory(a, claim.dir);
+    defer freeSnapshot(a, after);
+    try expectSameSnapshot(before, after);
+    return inspected;
+}
+
+test "Claim.inspect reads the transcript and meta.json and writes nothing, whatever it finds" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const dir = try sessionDir(a, .{ .path = root_buf[0..root_len] }, "/dummy/cwd", genSessionId());
+    defer a.free(dir);
+    var claim = try Claim.acquire(a, dir);
+    defer claim.release();
+
+    var absent = try inspectUnchanged(a, &claim);
+    defer absent.deinit(a);
+    try std.testing.expect(absent == .absent);
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "hello");
+    try conv.appendText(.assistant, "hi there");
+    try claim.writeInitial("m", &conv);
+
+    var complete = try inspectUnchanged(a, &claim);
+    defer complete.deinit(a);
+    try std.testing.expect(complete.present.complete);
+    try std.testing.expectEqual(@as(usize, 2), complete.present.conversation.len());
+    try std.testing.expectEqualStrings("hi there", complete.present.conversation.messages.items[1].blocks[0].text);
+    try std.testing.expect(complete.present.meta.?.eql(metaFields("m", &conv)));
+
+    var rendered: std.Io.Writer.Allocating = .init(a);
+    defer rendered.deinit();
+    for (conv.messages.items) |*m| {
+        try Writer.renderMessageJson(&rendered.writer, m);
+        try rendered.writer.writeByte('\n');
+    }
+    try rendered.writer.writeAll("{\"role\":\"user\",\"blo");
+    try writeTestFile(a, dir, "transcript.jsonl", rendered.written());
+    var tail = try inspectUnchanged(a, &claim);
+    defer tail.deinit(a);
+    try std.testing.expect(!tail.present.complete);
+    try std.testing.expectEqual(@as(usize, 2), tail.present.conversation.len());
+
+    try writeTestFile(a, dir, "transcript.jsonl", "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"bad \xff byte\"}]}\n");
+    const before_damaged = try snapshotDirectory(a, dir);
+    defer freeSnapshot(a, before_damaged);
+    try std.testing.expectError(error.UnparsableRecord, claim.inspect(a));
+    const after_damaged = try snapshotDirectory(a, dir);
+    defer freeSnapshot(a, after_damaged);
+    try expectSameSnapshot(before_damaged, after_damaged);
+
+    try writeTestFile(a, dir, "transcript.jsonl", rendered.written()[0 .. rendered.written().len - "{\"role\":\"user\",\"blo".len]);
+    try writeTestFile(a, dir, "meta.json", "{\"model\":\"m\",\"message_count\":2,\"title_gu");
+    var damaged_meta = try inspectUnchanged(a, &claim);
+    defer damaged_meta.deinit(a);
+    try std.testing.expect(damaged_meta.present.complete);
+    try std.testing.expect(damaged_meta.present.meta == null);
+
+    try writeTestFile(a, dir, "meta.json", "{\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":2,\"title_guess\":\"hello\",\"compact_boundary\":0}");
+    var partial_meta = try inspectUnchanged(a, &claim);
+    defer partial_meta.deinit(a);
+    try std.testing.expect(partial_meta.present.meta == null);
+
+    const meta_path = try std.fmt.allocPrintSentinel(a, "{s}/meta.json", .{dir}, 0);
+    defer a.free(meta_path);
+    try pfs.unlinkPath(meta_path.ptr);
+    var missing_meta = try inspectUnchanged(a, &claim);
+    defer missing_meta.deinit(a);
+    try std.testing.expect(missing_meta.present.complete);
+    try std.testing.expect(missing_meta.present.meta == null);
+}
+
+test "metaFields is what writeMeta renders, apart from last_modified_ns" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    var writer = try Writer.init(a, "/dummy/cwd", .{ .path = root_buf[0..root_len] }, "model-a", genSessionId());
+    defer writer.deinit();
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.assistant, "before any user text");
+    try conv.appendText(.user, "the \"first\" user line\nwith a break");
+    try conv.appendText(.assistant, "reply");
+    try conv.restoreCompactState(1, "summary \"quoted\"");
+    try std.testing.expectEqual(FlushOutcome.written, writer.flushWithOutcome(&conv));
+
+    var claim = try Claim.acquire(a, writer.dir);
+    defer claim.release();
+    var inspected = try claim.inspect(a);
+    defer inspected.deinit(a);
+    const expected = metaFields("model-a", &conv);
+    try std.testing.expect(inspected.present.meta.?.eql(expected));
+    try std.testing.expectEqual(@as(usize, 3), expected.message_count);
+    try std.testing.expectEqual(@as(usize, 1), expected.compact_boundary);
+
+    var rendered: std.Io.Writer.Allocating = .init(a);
+    defer rendered.deinit();
+    try renderMeta(&rendered.writer, expected, 0);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, rendered.written(), .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 6), parsed.value.object.count());
+}
+
+test "Claim.acquire while another holder has the transcript lock is LockBusy" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root_buf);
+    const dir = try sessionDir(a, .{ .path = root_buf[0..root_len] }, "/dummy/cwd", genSessionId());
+    defer a.free(dir);
+    var held = try Claim.acquire(a, dir);
+    try std.testing.expectError(error.LockBusy, Claim.acquireWith(a, dir, .{ .retries = 2, .min_backoff_ms = 1, .max_backoff_ms = 2 }));
+    held.release();
+    var next = try Claim.acquireWith(a, dir, .{ .retries = 2, .min_backoff_ms = 1, .max_backoff_ms = 2 });
+    next.release();
 }

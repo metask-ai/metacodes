@@ -267,6 +267,28 @@ pub const SpoolSpawnOut = struct {
     }
 };
 
+const SPOOL_POLL_MS: u64 = 25;
+
+const ExitWait = struct {
+    next_ms: u64 = FIRST_MS,
+
+    const FIRST_MS: u64 = 1;
+    const MAX_MS: u64 = SPOOL_POLL_MS;
+
+    fn take(self: *ExitWait) u64 {
+        const wait_ms = self.next_ms;
+        self.next_ms = @min(wait_ms * 2, MAX_MS);
+        return wait_ms;
+    }
+};
+
+const ExitWaitHook = struct {
+    ctx: *anyopaque,
+    on_wait: *const fn (ctx: *anyopaque, proc: process.ProcHandle, wait_ms: u64) void,
+};
+
+threadlocal var test_exit_wait_hook: ?ExitWaitHook = null;
+
 /// Spawn a finite native producer with stdout/stderr redirected into private
 /// Session captures. This is the common byte-zero seam for Grep, Glob and
 /// WebFetch. It preserves abort, timeout, progress ticks, process-group kill,
@@ -317,6 +339,7 @@ pub fn spawnCaptureToSpoolTimed(
     var last_tick = started;
     var exit_code: i32 = 0;
     var capture_complete = true;
+    var exit_wait: ExitWait = .{};
     while (true) {
         if (abort) |signal| if (signal.isAborted()) {
             process.killJob(proc);
@@ -359,7 +382,9 @@ pub fn spawnCaptureToSpoolTimed(
             exit_code = -9;
             break;
         }
-        util_time.sleepMs(25);
+        const wait_ms = exit_wait.take();
+        if (@import("builtin").is_test) if (test_exit_wait_hook) |hook| hook.on_wait(hook.ctx, proc, wait_ms);
+        util_time.sleepMs(wait_ms);
     }
 
     const stdout_complete = try stdout.sealExternal();
@@ -790,4 +815,103 @@ test "spawnCaptureToSpoolTimed kills an unbounded producer and seals a partial r
     try std.testing.expect(!captured.capture_complete);
     try std.testing.expect(captured.stdout.bytes <= 32 * 1024);
     try std.testing.expect(captured.stdout.bytes > 0);
+}
+
+const ExitHold = struct {
+    waits: [32]u64 = undefined,
+    len: usize = 0,
+    proc: ?process.ProcHandle = null,
+    release_dir: ?std.Io.Dir = null,
+    released: bool = false,
+
+    const RELEASE_AFTER_WAITS = 8;
+    const RELEASE_FILE = "release";
+
+    fn hook(self: *ExitHold) ExitWaitHook {
+        return .{ .ctx = self, .on_wait = onWait };
+    }
+
+    fn onWait(ctx: *anyopaque, proc: process.ProcHandle, wait_ms: u64) void {
+        const self: *ExitHold = @ptrCast(@alignCast(ctx));
+        self.proc = proc;
+        if (self.len < self.waits.len) {
+            self.waits[self.len] = wait_ms;
+            self.len += 1;
+        }
+        const dir = self.release_dir orelse return;
+        if (self.released or self.len < RELEASE_AFTER_WAITS) return;
+        dir.writeFile(std.testing.io, .{ .sub_path = RELEASE_FILE, .data = "" }) catch return;
+        self.released = true;
+    }
+
+    fn recorded(self: *const ExitHold) []const u64 {
+        return self.waits[0..self.len];
+    }
+};
+
+test "spawnCaptureToSpoolTimed polls a running child for exit with a doubling wait" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var hold = ExitHold{ .release_dir = tmp.dir };
+    test_exit_wait_hook = hold.hook();
+    defer test_exit_wait_hook = null;
+    var argv = [_]?[*:0]const u8{ "/bin/sh", "-c", "printf held; while [ ! -e " ++ ExitHold.RELEASE_FILE ++ " ]; do /bin/sleep 0.01; done", null };
+    var captured = try spawnCaptureToSpoolTimed(
+        &argv,
+        allocator,
+        root,
+        null,
+        10_000,
+        null,
+        64 * 1024,
+        8 * 1024,
+        root,
+    );
+    defer captured.deinit();
+    try std.testing.expect(captured.capture_complete);
+    try std.testing.expectEqual(@as(i32, 0), captured.exit_code);
+    const stdout = try captured.stdout.readRangeAlloc(allocator, 0, @intCast(captured.stdout.bytes));
+    defer allocator.free(stdout);
+    try std.testing.expectEqualStrings("held", stdout);
+    const waits = hold.recorded();
+    try std.testing.expect(waits.len >= ExitHold.RELEASE_AFTER_WAITS);
+    try std.testing.expectEqualSlices(u64, &.{ 1, 2, 4, 8, 16, 25, 25, 25 }, waits[0..ExitHold.RELEASE_AFTER_WAITS]);
+    for (waits[ExitHold.RELEASE_AFTER_WAITS..]) |wait_ms| try std.testing.expectEqual(@as(u64, 25), wait_ms);
+}
+
+test "spawnCaptureToSpoolTimed stops and reaps a child that closed its output and keeps running" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var hold = ExitHold{};
+    test_exit_wait_hook = hold.hook();
+    defer test_exit_wait_hook = null;
+    var argv = [_]?[*:0]const u8{ "/bin/sh", "-c", "exec >&- 2>&-; exec /bin/sleep 30", null };
+    const began = nowMs();
+    try std.testing.expectError(error.Timeout, spawnCaptureToSpoolTimed(
+        &argv,
+        std.testing.allocator,
+        root,
+        null,
+        400,
+        null,
+        64 * 1024,
+        8 * 1024,
+        null,
+    ));
+    const elapsed = nowMs() - began;
+    try std.testing.expect(elapsed >= 400);
+    try std.testing.expect(elapsed < 5000);
+    try std.testing.expect(hold.len > 0);
+    const pid = hold.proc.?;
+    try std.testing.expectEqual(@as(c_int, -1), std.c.kill(pid, @enumFromInt(0)));
+    try std.testing.expect(pfs.lastErrnoIs(.SRCH));
+    try std.testing.expectEqual(@as(c_int, -1), std.c.kill(-pid, @enumFromInt(0)));
+    try std.testing.expect(pfs.lastErrnoIs(.SRCH));
 }

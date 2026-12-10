@@ -1,8 +1,10 @@
 pub const NO_KEYBOARD_ENHANCEMENT_ENV: &str = "METACODES_NO_KEYBOARD_ENHANCEMENT";
 pub const NO_MOUSE_ENV: &str = "METACODES_NO_MOUSE";
 pub const SSH_VARIABLES: [&str; 3] = ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"];
+pub const WINDOWS_TERMINAL_VARIABLE: &str = "WT_SESSION";
 
-const KITTY_DENY_TERM_PROGRAMS: [&str; 3] = ["Apple_Terminal", "vscode", "Hyper"];
+const VSCODE_TERM_PROGRAM: &str = "vscode";
+const KITTY_DENY_TERM_PROGRAMS: [&str; 3] = ["Apple_Terminal", VSCODE_TERM_PROGRAM, "Hyper"];
 const KITTY_TERM_PROGRAMS: [&str; 4] = ["iTerm.app", "WezTerm", "ghostty", "WarpTerminal"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -14,6 +16,7 @@ pub struct TerminalEnv {
     pub sty: bool,
     pub zellij: bool,
     pub ssh: bool,
+    pub windows_terminal: bool,
     pub no_keyboard_enhancement: bool,
     pub no_mouse: bool,
     pub windows: bool,
@@ -50,6 +53,7 @@ impl TerminalEnv {
             sty: non_empty("STY"),
             zellij: get("ZELLIJ").is_some(),
             ssh: SSH_VARIABLES.iter().any(|name| non_empty(name)),
+            windows_terminal: non_empty(WINDOWS_TERMINAL_VARIABLE),
             no_keyboard_enhancement: get(NO_KEYBOARD_ENHANCEMENT_ENV).is_some(),
             no_mouse: get(NO_MOUSE_ENV).is_some(),
             windows: cfg!(windows),
@@ -115,7 +119,14 @@ impl TerminalEnv {
     }
 
     pub fn shift_enter_newline(&self, kitty: bool) -> bool {
-        kitty && !self.inside_tmux()
+        (kitty && !self.inside_tmux()) || self.hosted_by_windows_terminal()
+    }
+
+    pub fn hosted_by_windows_terminal(&self) -> bool {
+        self.windows
+            && self.windows_terminal
+            && !self.ssh
+            && self.term_program.as_deref() != Some(VSCODE_TERM_PROGRAM)
     }
 
     pub fn mouse_allowed(&self) -> bool {

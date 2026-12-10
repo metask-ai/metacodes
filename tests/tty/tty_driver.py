@@ -117,6 +117,7 @@ SPECIAL = {
     "enter": b"\r",
     "shift_enter": b"\x1b[13;2u",  # CSI u
     "ctrl_enter": b"\x1b[13;5u",
+    "ctrl_j": b"\n",
     "backspace": b"\x7f",
     "ctrl_h": b"\x08",
     "left": b"\x1b[D",
@@ -408,6 +409,7 @@ def _build_env(base_url, env):
     # 启动动画(tui/splash.zig)会在 banner 前占 ~1.5s 并原地重绘数十帧;布局类用例断言的是
     # 它之后的画面。默认关,test_startup_splash 经 env 参数传 None 打开。
     full_env["METACODES_NO_STARTUP_ANIMATION"] = "1"
+    full_env["METACODES_NO_TERMINAL_SETUP_OFFER"] = "1"
     if INPUT_MARKS:
         full_env["METACODES_TTY_INPUT_MARKS"] = "1"
     # Offline UI tests use a dead base_url and never send a real model request.
@@ -546,7 +548,8 @@ def _drag_over(cap, write, text, timeout):
 
 def run(bin_path, key_events, term_size=(24, 80), env=None,
         startup_drain=0.8, per_key_drain=0.25, base_url="http://127.0.0.1:1/v1/messages",
-        permission="bypassPermissions", cwd=None, extra_args=None, timeline=None, resizes=None):
+        permission="bypassPermissions", cwd=None, extra_args=None, timeline=None, resizes=None,
+        await_first_frame=True):
     """fork pty,设窗口,exec bin,按 key_events 喂键,返回合并原始字节流。
 
     base_url: 默认指死端口(连接立即 refused,probeModels/请求不 hang)——离线渲染测试用。
@@ -558,6 +561,9 @@ def run(bin_path, key_events, term_size=(24, 80), env=None,
               断言"某段字节在某时刻之前已上屏"(POSIX;ConPTY 重合成流,时序不可断言)。
     resizes: 传一个 list,记起始尺寸和每个 resize:/resize-now: 落在输出流的位置 [(字节偏移, rows, cols)];
              交给 TTYAssert(resizes=) 按终端重排回放(否则整条流按最终尺寸回放,看不到重排)。
+    await_first_frame: ConPTY 后端在处理第一个事件之前,先等界面画出第一帧输入框(至多 10s,等不到判失败);
+             POSIX 后端没有这一步。程序不画界面(子命令、-p)或先停在启动器的提问上时传 False,
+             由用例的第一个事件自己等该等的东西(wait:、strictsleep: 到程序退出)。
 
     key_events 元素(字符串):
       "type:文本"        逐 codepoint 写(模拟打字,每字单独 drain → 暴露逐帧 bug)
@@ -587,7 +593,7 @@ def run(bin_path, key_events, term_size=(24, 80), env=None,
         if IS_WINDOWS:
             return _run_windows(bin_path, key_events, (rows, cols), full_env,
                                 permission, base_url, cwd, startup_drain, per_key_drain, extra_args=extra_args,
-                                resizes=resizes)
+                                resizes=resizes, await_first_frame=await_first_frame)
         return _run_posix(bin_path, key_events, (rows, cols), full_env,
                           permission, base_url, cwd, startup_drain, per_key_drain, extra_args=extra_args,
                           timeline=timeline, resizes=resizes)
@@ -781,7 +787,8 @@ def _reap(pid, timeout):
 
 
 def _run_windows(bin_path, key_events, term_size, full_env,
-                 permission, base_url, cwd, startup_drain, per_key_drain, extra_args=None, resizes=None):
+                 permission, base_url, cwd, startup_drain, per_key_drain, extra_args=None, resizes=None,
+                 await_first_frame=True):
     """ConPTY 后端。与 POSIX run() 相同的键序列/drain 语义,返回原始字节流(UTF-8)。
 
     走 pywinpty 高层 PtyProcess(argv 列表 + env dict,它负责 which/cmdline/env 块拼装
@@ -837,11 +844,12 @@ def _run_windows(bin_path, key_events, term_size, full_env,
     # 抓到 0 字节假失败。自适应:未见首个完整帧(show-cursor 标记)就继续等,上限 10s。
     # renderFrameInner 每画完一帧输入框都发 ESC[?25h,而欢迎横幅(也含 `╭`)在进 raw
     # 模式之前就打印,不能当就绪信号。
-    deadline = time.time() + 10.0
-    while b"\x1b[?25h" not in cap.out and time.time() < deadline:
-        cap.drain(0.3)
-    if b"\x1b[?25h" not in cap.out:
-        raise AssertionError("TUI 首帧在 10s 内未出现(可能被网络/MCP/KG 初始化阻塞)")
+    if await_first_frame:
+        deadline = time.time() + 10.0
+        while b"\x1b[?25h" not in cap.out and time.time() < deadline:
+            cap.drain(0.3)
+        if b"\x1b[?25h" not in cap.out:
+            raise AssertionError("TUI 首帧在 10s 内未出现(可能被网络/MCP/KG 初始化阻塞)")
     # 键间 drain 同理放宽下限(0.25s 在 ConPTY 下常抓不到该键引发的重画)。
     _drive(key_events, write, cap, set_size, max(per_key_drain, 0.4))
 

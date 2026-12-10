@@ -37,6 +37,9 @@ const message = @import("metacodes-internal").core.message;
 const agent_loop = @import("metacodes-internal").core.agent_loop;
 const harnessmm = @import("metacodes-internal").core.harnessmm;
 const models_cache = @import("metacodes-internal").api.models_cache;
+const metask_listing = @import("metacodes-internal").api.metask_listing;
+const metask_oauth = @import("metacodes-internal").api.metask_oauth;
+const provider_host = @import("metacodes-internal").provider.host;
 const swarm_context = @import("metacodes-internal").swarm.context;
 const swarm_teammate_process = @import("metacodes-internal").swarm.teammate_process;
 const platform_fs = @import("metacodes-internal").platform.fs;
@@ -412,8 +415,15 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
     // takes the browser sign-in's key (`browserSignInKey`).
     var stored_default_applied = false;
     const start_key = routing.StartKey.at(startup_decision);
+    var pending_model: ?provider_ids_mod.Slug = null;
     if (config.provider_profile) |profile_name| {
-        routing.applyStartRoute(&config, allocator, profile_name, start_key);
+        switch (routing.applyStartRoute(&config, allocator, profile_name, start_key)) {
+            .bound => {},
+            .model_unchosen => |provider| {
+                pending_model = provider;
+                config.resolved_provider_id = try allocator.dupe(u8, provider.slice());
+            },
+        }
     } else if (config.provider_offer != null) {
         // An offer id names its own provider; requiring `--provider` beside it
         // would make a copied offer id unusable on its own.
@@ -625,7 +635,7 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
     // asks for the OpenAI Chat wire, switch the transport to the authenticated
     // catalog's chat endpoint; App.init will then construct OpenAIClient and
     // catalog ingestion below can pin the dynamic OpenAI offer.
-    if (teammate_key == null) try applyMetaskWire(&config, allocator);
+    if (teammate_key == null and pending_model == null) try applyMetaskWire(&config, allocator);
 
     // Level 7 of the startup order (#484): with no credential at all, the
     // interactive TUI opens unbound — no model, nothing sent, a reminder of
@@ -657,6 +667,27 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
             log.debug("auth", "stored model selection unavailable: {s}", .{@errorName(err)});
         };
     }
+    var metask_start_listing: app_mod.App.MetaskStartListing = .not_needed;
+    if (pending_model) |provider| if (unbound == null and !introspection_only) {
+        const start_secret: ?[]const u8 = if (provider_secret) |secret| secret else if (resolved_credential) |credential| credential.bearer_token else null;
+        if (config.model_explicit) {
+            bindPendingModel(&config, allocator, start_key, null);
+        } else if (start_secret) |secret| {
+            const listed = listMetaskAtStart(allocator, init.io, &config, if (startup_metask) |*session| session else null, secret);
+            metask_start_listing = listed.handed;
+            switch (listed.handed) {
+                .live => |live| bindPendingModel(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = live.body, .wires = listed.wires }),
+                .kept => |body| bindPendingModel(&config, allocator, start_key, .{ .gateway = listed.gateway, .body = body, .wires = listed.wires }),
+                .failed => |why| {
+                    log.info("catalog", "no model is chosen and Metask's model list is not available: {s}", .{why});
+                    if (!may_open_unbound) routing.failStartupRoute(allocator, .{ .model_unchosen = provider });
+                    unbound = .{ .metask_model_unchosen = why };
+                },
+                .not_needed => unreachable,
+            }
+        }
+        if (unbound == null and teammate_key == null) try applyMetaskWire(&config, allocator);
+    };
     if (metask_scope) if (resolved_credential) |credential| if (!isUsableConfiguredSession(config, credential.source)) {
         // A sign-in without a key and model to run: the TUI opens unbound
         // (the reminder says so; `/login` finishes it), anything else stops.
@@ -743,6 +774,7 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
 
     const init_options: app_mod.App.InitOptions = .{
         .metask_session = &startup_metask,
+        .metask_start_listing = metask_start_listing,
         .models_cache = interactive_tui,
         .route_state = if (unbound) |why| .{ .unbound = why } else .{ .bound = credential_origin },
         .unchosen_local_providers = switch (local_choice) {
@@ -1378,6 +1410,74 @@ pub fn resolveProviderScopedCredential(
 
 pub const providerSignInToken = configuration.providerSignInToken;
 const providerSignInStored = configuration.providerSignInStored;
+
+fn bindPendingModel(config: *types.Config, allocator: std.mem.Allocator, start_key: routing.StartKey, listing: ?routing.StartListing) void {
+    switch (routing.applyListedStartRoute(config, allocator, config.provider_profile, start_key, listing)) {
+        .bound => {},
+        .model_unchosen => |provider| routing.failStartupRoute(allocator, .{ .model_unchosen = provider }),
+    }
+}
+
+const ListedAtStart = struct {
+    handed: app_mod.App.MetaskStartListing,
+    gateway: []const u8 = "",
+    wires: provider_host.Host.MetaskWires = .messages,
+};
+
+const listing_not_kept = "METACODES_NO_PROBE is set and no copy is kept on this machine";
+
+fn listMetaskAtStart(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    config: *const types.Config,
+    session: ?*const provider_oauth_mod.Session,
+    secret: []const u8,
+) ListedAtStart {
+    var messages_buffer: [1024]u8 = undefined;
+    const route: metask_listing.Route, const gateway: []const u8, const wires: provider_host.Host.MetaskWires = if (config.metask_oauth_selected) session_route: {
+        const tokens = (session orelse return .{ .handed = .{ .failed = "the Metask session holds no token" } }).tokens orelse
+            return .{ .handed = .{ .failed = "the Metask session holds no token" } };
+        const requested = if (config.base_url) |base_url|
+            metask_listing.requestGateway(&messages_buffer, base_url) orelse return .{ .handed = .{ .failed = "the Metask address is not valid" } }
+        else
+            (metask_oauth.modelGateway(tokens.gateway_url) catch null) orelse return .{ .handed = .{ .failed = "the Metask session names no model gateway" } };
+        const gateway = allocator.dupe(u8, requested) catch return .{ .handed = .{ .failed = "out of memory" } };
+        break :session_route .{ .{ .session = .{ .gateway = gateway, .bearer = secret } }, gateway, .messages_and_chat };
+    } else key_route: {
+        const messages_url = metask_listing.keyMessagesUrl(&messages_buffer, config.base_url) catch
+            return .{ .handed = .{ .failed = "the Metask address is not valid" } };
+        const origin = metask_listing.gatewayOrigin(messages_url) orelse
+            return .{ .handed = .{ .failed = "the Metask address is not a Messages endpoint" } };
+        const gateway = allocator.dupe(u8, origin) catch return .{ .handed = .{ .failed = "out of memory" } };
+        break :key_route .{ .{ .key = .{ .messages_url = messages_url, .api_key = secret } }, gateway, .messages };
+    };
+    var why: []const u8 = listing_not_kept;
+    if (std.c.getenv("METACODES_NO_PROBE") == null) switch (metask_listing.fetch(allocator, io, route, metask_listing.LISTING_DEADLINE_MS)) {
+        .body => |body| if (listingIngests(allocator, gateway, body, wires)) {
+            metask_listing.keep(allocator, config.state_root, route, body);
+            return .{ .handed = .{ .live = .{ .body = body, .at_ms = @import("metacodes-internal").util.time.nowMs() } }, .gateway = gateway, .wires = wires };
+        } else {
+            why = "its answer was not a model list";
+        },
+        .refused => why = switch (route) {
+            .session => "the Metask sign-in was refused",
+            .key => "the Metask key was refused",
+        },
+        .failed => |reason| why = reason,
+    };
+    if (metask_listing.kept(allocator, config.state_root, route)) |body| if (listingIngests(allocator, gateway, body, wires)) {
+        @import("metacodes-internal").util.log.warn("catalog", "Metask's model list is the one kept from an earlier answer ({s})", .{why});
+        return .{ .handed = .{ .kept = body }, .gateway = gateway, .wires = wires };
+    };
+    return .{ .handed = .{ .failed = why } };
+}
+
+fn listingIngests(allocator: std.mem.Allocator, gateway: []const u8, body: []const u8, wires: provider_host.Host.MetaskWires) bool {
+    const probe = provider_host.Host.create(allocator) catch return false;
+    defer probe.destroy();
+    probe.ingestMetask(gateway, body, wires) catch return false;
+    return true;
+}
 
 fn isUsableConfiguredSession(config: types.Config, source: auth.CredentialSource) bool {
     return switch (source) {

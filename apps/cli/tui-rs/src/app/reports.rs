@@ -888,6 +888,10 @@ pub fn doctor_report(state: &UiState) -> Styled {
     };
     out.plain(&format!("Keyboard:         {keyboard}"));
     out.plain(&format!(
+        "Newline:          {}",
+        crate::view::newline_report(&state.newline)
+    ));
+    out.plain(&format!(
         "Home:             {}",
         crate::kernel::home_dir().map_or_else(|| "unset".into(), |h| h.display().to_string())
     ));

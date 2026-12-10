@@ -292,6 +292,7 @@ pub enum Event {
     },
     ShellDone(Result<String, String>),
     TerminalSetupDone(Result<String, String>),
+    NewlineState(Option<crate::term::newline::Newline>),
     Feedback(feedback::Done),
     PermissionModeSet {
         mode: String,
@@ -310,6 +311,7 @@ pub enum Event {
     SessionCleared(Result<(), String>),
     BackgroundKilled(Result<usize, String>),
     CronDue(Result<Vec<String>, String>),
+    WakeupStopped(Result<crate::kernel::WakeupStop, String>),
     PermissionRulesUpdated(Result<(), String>),
     Offers(Result<String, String>, crate::kernel::ReadinessCheck),
     OpenRouterStarted(openrouter::Trigger, Result<bool, String>),
@@ -337,6 +339,7 @@ pub enum Effect {
     },
     RunShell(String),
     TerminalSetup(Vec<String>),
+    AskNewlineState,
     Feedback(feedback::Job),
     SetPermissionMode(String),
     PersistAllowRule {
@@ -350,6 +353,7 @@ pub enum Effect {
     },
     KillBackground,
     TakeDue,
+    StopWakeup,
     RefreshOffers,
     RefreshOpenRouter(openrouter::Trigger),
     MarkUnbound(String),
@@ -404,6 +408,7 @@ pub struct UiState {
     pub cron_poll: bool,
     pub cron_checked: Option<Instant>,
     pub pending_cron: std::collections::VecDeque<String>,
+    pub wakeup_stop_owed: bool,
     pub providers_refresh: bool,
     pub listing: Option<openrouter::ListNote>,
     pub listing_trigger: Option<openrouter::Trigger>,
@@ -414,7 +419,7 @@ pub struct UiState {
     pub queued: Vec<Queued>,
     pub next_local: u64,
     pub debug_keys: bool,
-    pub shift_newline: bool,
+    pub newline: crate::term::newline::NewlineHint,
     pub segment_cell: Option<usize>,
     pub continue_cell: Option<usize>,
     pub tool_cells: HashMap<String, usize>,
@@ -509,6 +514,7 @@ impl UiState {
             cron_poll: false,
             cron_checked: None,
             pending_cron: std::collections::VecDeque::new(),
+            wakeup_stop_owed: false,
             providers_refresh: false,
             listing: None,
             listing_trigger: None,
@@ -519,7 +525,7 @@ impl UiState {
             queued: Vec::new(),
             next_local: 1,
             debug_keys: false,
-            shift_newline: false,
+            newline: crate::term::newline::NewlineHint::default(),
             segment_cell: None,
             continue_cell: None,
             tool_cells: HashMap::new(),
@@ -646,7 +652,11 @@ impl UiState {
         } else if self.paste_hint && !self.is_generating() {
             Some(Notice::dim("Ctrl+Y to paste deleted text", width))
         } else {
-            None
+            let (key, reason) = self.newline.before_first_message()?;
+            Some(Notice {
+                text: Cow::Owned(fit_notice(view::newline_notice(key, reason), width)),
+                tone: NoticeTone::Dim,
+            })
         }
     }
 
@@ -676,6 +686,7 @@ impl UiState {
             verb
         };
         self.mcp.acknowledge();
+        self.newline.first_message_sent = true;
         self.phase = Phase::Generating(Generating {
             started: self.clock,
             verb,
@@ -785,6 +796,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         Event::Key(key) => {
             if key.kind != KeyEventKind::Release {
                 state.copied = None;
+                if key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::SHIFT) {
+                    state.newline.shift_enter_works = true;
+                }
             }
             dispatch_key(state, key, now)
         }
@@ -855,14 +869,17 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 && state.dialog.is_none()
                 && state.info.unbound.is_none()
                 && state.queued.is_empty();
-            if idle && let Some(prompt) = state.pending_cron.pop_front() {
+            let poll_due = state
+                .cron_checked
+                .is_none_or(|at| now.saturating_duration_since(at) >= CRON_POLL);
+            if state.wakeup_stop_owed {
+                if !state.is_generating() && poll_due {
+                    state.cron_checked = Some(now);
+                    fx.push(Effect::StopWakeup);
+                }
+            } else if idle && let Some(prompt) = state.pending_cron.pop_front() {
                 fx.extend(fire_cron(state, prompt));
-            } else if state.cron_poll
-                && idle
-                && state
-                    .cron_checked
-                    .is_none_or(|at| now.saturating_duration_since(at) >= CRON_POLL)
-            {
+            } else if state.cron_poll && idle && poll_due {
                 state.cron_checked = Some(now);
                 fx.push(Effect::TakeDue);
             }
@@ -961,6 +978,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             fire_cron(state, prompt)
         }
+        Event::WakeupStopped(result) => goal::wakeup_stopped(state, result),
         Event::BackgroundKilled(result) => {
             let (kind, text) = match result {
                 Ok(n) => (
@@ -976,16 +994,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             state.transcript.scroll_to_bottom();
             vec![Effect::Redraw]
         }
-        Event::SessionCleared(result) => match result {
-            Ok(()) => Vec::new(),
-            Err(err) => {
-                state
-                    .transcript
-                    .push(CellKind::ResultDanger, &format!("/clear failed: {err}"));
-                state.transcript.scroll_to_bottom();
-                vec![Effect::Redraw]
-            }
-        },
+        Event::SessionCleared(answer) => commands::clear::answered(state, answer),
         Event::AllowRulePersisted(result) => {
             if let Ok(path) = result {
                 state
@@ -1033,6 +1042,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         Event::Feedback(done) => feedback::done(state, done),
         Event::TerminalSetupDone(result) => {
             let kitty = state.kitty;
+            let succeeded = result.is_ok();
             let (kind, text) = match result {
                 Ok(text) => (
                     CellKind::CommandResult,
@@ -1048,6 +1058,16 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             };
             state.transcript.push(kind, text);
             state.transcript.scroll_to_bottom();
+            if succeeded {
+                vec![Effect::AskNewlineState, Effect::Redraw]
+            } else {
+                vec![Effect::Redraw]
+            }
+        }
+        Event::NewlineState(answer) => {
+            if let Some(newline) = answer {
+                state.newline.handed = Some(newline);
+            }
             vec![Effect::Redraw]
         }
         Event::ShellDone(result) => {
@@ -1589,6 +1609,9 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     }
     if let Some(mode) = state.pending_mode.take() {
         fx.push(Effect::SetPermissionMode(mode));
+    }
+    if state.wakeup_stop_owed {
+        fx.push(Effect::StopWakeup);
     }
     let aborted = end.outcome == RunOutcome::Aborted;
     if aborted {

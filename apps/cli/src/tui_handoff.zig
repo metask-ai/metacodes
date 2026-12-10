@@ -8,6 +8,7 @@ const terminal = @import("platform").terminal;
 pub const tui_file = if (builtin.os.tag == .windows) "metacodes-tui.exe" else "metacodes-tui";
 pub const choice_env_name = "METACODES_TUI";
 pub const key_fd_env_name = "METACODES_API_KEY_FD";
+pub const newline_env_name = "METACODES_TUI_NEWLINE";
 pub const zig_flag = "--zig-tui";
 
 pub const Choice = enum { rust, zig };
@@ -74,13 +75,15 @@ pub fn target(arena: std.mem.Allocator) ?[:0]const u8 {
     return if (pfs.exists(tui)) tui else null;
 }
 
-pub fn handOver(arena: std.mem.Allocator, tui: [:0]const u8, command_name: []const u8) void {
+pub fn handOver(arena: std.mem.Allocator, tui: [:0]const u8, command_name: []const u8, newline_state: [:0]const u8) void {
     const name_z = arena.dupeZ(u8, command_name) catch return;
     paths.setEnv(paths.invoked_command_env_name, name_z.ptr);
+    paths.setEnv(newline_env_name, newline_state.ptr);
     const args = if (saved_argv.len > 0) saved_argv[1..] else saved_argv;
     const argv = childArgv(arena, tui, args) catch return;
     terminal.restoreConsoleCp();
     const err = process.execReplacing(argv);
+    paths.unsetEnv(newline_env_name);
     terminal.initConsoleUtf8();
     var code_buf: [32]u8 = undefined;
     const why = if (process.takeLastSpawnFailure()) |failure| failure.describeCode(&code_buf) else @errorName(err);

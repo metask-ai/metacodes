@@ -19,6 +19,7 @@ const process = @import("platform").process;
 const shutdown = @import("../host_shutdown.zig");
 const bg_probe = @import("tui/bg_probe.zig");
 const util_time = @import("metacodes-base").util.time;
+const newline = @import("../app/terminal_setup/newline.zig");
 
 // ============================================================================
 // Key 抽象
@@ -95,7 +96,7 @@ pub const CursorPosition = struct {
 pub fn pastedByte(key: Key) ?u8 {
     return switch (key) {
         .char => |c| c,
-        .enter => '\n',
+        .enter, .shift_enter => '\n',
         .tab => '\t',
         else => null,
     };
@@ -281,7 +282,7 @@ pub const KeyParser = struct {
         self.burst.lf_closes_newline = false;
         const outside_paste_markers = self.state == .normal and !self.in_bracketed_paste;
         const key = self.feedQueued(b, more_queued) orelse return null;
-        if (!outside_paste_markers or key != .enter or (b != '\r' and b != '\n')) return key;
+        if (!outside_paste_markers or (b != '\r' and b != '\n')) return key;
         if (b == '\n' and fast and lf_closes_newline) return null;
         const pasted = (fast and self.burst.newline_seen) or lookahead.moreInputAfter(b, paste_burst_gap_ms);
         self.burst.lf_closes_newline = b == '\r' and !lookahead.tookLf();
@@ -810,7 +811,8 @@ fn ctrlLetterKey(codepoint: u32) Key {
         47 => .ctrl_underscore,
         104, 72 => .backspace,
         105, 73 => .tab,
-        106, 74, 109, 77 => .enter,
+        106, 74 => .shift_enter,
+        109, 77 => .enter,
         91 => .esc,
         else => .unknown,
     };
@@ -854,7 +856,8 @@ fn tildeKey(number: u32) Key {
 
 fn byteToKey(b: u8) Key {
     return switch (b) {
-        '\r', '\n' => .enter,
+        '\r' => .enter,
+        '\n' => .shift_enter,
         0x09 => .tab,
         0x12 => .ctrl_r,
         0x14 => .ctrl_t,
@@ -1040,7 +1043,7 @@ pub fn mouseSelectionOn() bool {
 ///   `\x1b[>1u`  ENABLE_KITTY flags=1(disambiguate-only):歧义键(Shift/Ctrl+Enter、
 ///              Esc、功能键)编成 CSI-u,纯文本不编码 → Warp/iTerm/kitty/WezTerm/ghostty 用这条
 ///   `\x1b[>4;2m` ENABLE_MODIFY_OTHER_KEYS level 2:不支持 Kitty 的 xterm 系走这条
-/// 实测:Warp 收到 `\x1b[>1u` 后 Shift+Enter 才发 `\x1b[13;2u`(否则退回裸 \n,被当 Enter)。
+/// 实测:Warp 收到 `\x1b[>1u` 后 Shift+Enter 才发 `\x1b[13;2u`(否则退回裸 \n)。
 /// 不发协议的终端 Shift+Enter 发裸 \r/\n,换行改靠 backslash+return(见 LineEditor.handle .enter)。
 pub const kbd_enable_seq = "\x1b[<u" ++ "\x1b[>1u" ++ "\x1b[>4;2m";
 pub const kbd_disable_seq = "\x1b[<u" ++ "\x1b[>4m"; // DISABLE_KITTY(pop) + DISABLE_MODIFY_OTHER_KEYS
@@ -1195,18 +1198,25 @@ fn emitLateKeyboardEnable(fd: c_int) void {
 /// 当前终端的换行方式提示(对齐真 cc getNewlineInstructions,但按 cc-zig 实际能力):
 /// - 发了 Kitty 协议(认得出的终端、或探测答了)→ Shift+Enter 真换行 → "shift + ⏎ for newline";
 ///   tmux 里照发,但 tmux 默认不转发 extended keys,Shift+Enter 到这里仍是 \r,所以不算
-/// - 没发(deny-list 的 Apple Terminal 等、探测说不支持或没答,Shift+Enter 发裸 \r=Enter 会提交)
-///   → "\ + ⏎ for newline"(cc-zig 无 macOS 原生 modifier 检测,故 Apple Terminal 只能靠
-///   backslash 续行,不能照抄真 cc 对 Apple 的 "shift+⏎" 文案——那会误导)。
 /// - Windows 控制台:开了 win32-input-mode,且有按键记录打出过字(platform_term.keyRecordsTypeText:
 ///   宿主送的是键盘上真实的按键,修饰键状态在里面)→ "shift + ⏎"。只发 VT 字节的终端经 ConPTY
 ///   时,单独的 CR/ESC 也被做成记录,但字从来不是,那里 Shift+Enter 照旧提交。提示只在输入框多于
 ///   一行时出现,那时用户已经敲过字,所以这条判据不会晚。
-/// - 终端自己把 Shift+Enter 绑成了 ESC CR(/terminal-setup,#386;recordNewlineBinding)→ 也是 shift。
+/// - 其余按启动时记下的换行键(recordNewlineKey,取自 terminal_setup.newlineState):终端自己把
+///   Shift+Enter 绑成了 ESC CR(/terminal-setup,#386)→ shift;Shift+Enter 不行或说不准 →
+///   "ctrl + j for newline";没记过(METACODES_NO_PROBE、没有状态目录)→ "\ + ⏎ for newline"。
 pub fn newlineHint() []const u8 {
     const protocol_newline = shouldEnableKittyKeyboard() and !insideTmux();
-    const shift_newline = protocol_newline or platform_term.keyRecordsTypeText() or g_newline_binding.load(.acquire);
-    return if (shift_newline) "shift + \xe2\x8f\x8e for newline" else "\\ + \xe2\x8f\x8e for newline";
+    if (protocol_newline or platform_term.keyRecordsTypeText()) return newlineHintFor(.shift_enter);
+    return newlineHintFor(g_newline_key.load(.acquire));
+}
+
+fn newlineHintFor(key: newline.Key) []const u8 {
+    return switch (key) {
+        .shift_enter => "shift + \xe2\x8f\x8e for newline",
+        .ctrl_j => "ctrl + j for newline",
+        .backslash => "\\ + \xe2\x8f\x8e for newline",
+    };
 }
 
 pub fn keyboardSummary() []const u8 {
@@ -1215,13 +1225,12 @@ pub fn keyboardSummary() []const u8 {
     return "off";
 }
 
-/// 终端配置里的 Shift+Enter 绑定(发 ESC CR,KeyParser 读成 .shift_enter)此刻生效与否:启动时据
-/// terminal_setup.bindingLive 写一次,/terminal-setup 装上 / 撤销后再写(VS Code 当场生效;Apple Terminal
-/// 要重开,本进程不改)。
-var g_newline_binding = std.atomic.Value(bool).init(false);
+/// 不靠键盘协议时这个终端里换行用哪个键:启动时据 terminal_setup.newlineState 写一次,
+/// /terminal-setup 装上 / 撤销后再写(VS Code 当场生效;Apple Terminal 要重开,这期间是 ctrl_j)。
+var g_newline_key = std.atomic.Value(newline.Key).init(.backslash);
 
-pub fn recordNewlineBinding(live: bool) void {
-    g_newline_binding.store(live, .release);
+pub fn recordNewlineKey(key: newline.Key) void {
+    g_newline_key.store(key, .release);
 }
 
 /// 进程第一次进 raw mode 之前,终端收到的都是启动期间敲的键(探测之后、启动动画期间、
@@ -1906,7 +1915,8 @@ test "KeyParser: ASCII char" {
 
 test "KeyParser: enter + backspace + ctrl" {
     var p = KeyParser{};
-    try testing.expect(p.feed('\n').? == .enter);
+    try testing.expect(p.feed('\r').? == .enter);
+    try testing.expect(p.feed('\n').? == .shift_enter);
     try testing.expect(p.feed(0x7f).? == .backspace);
     try testing.expect(p.feed(0x03).? == .ctrl_c);
     try testing.expect(p.feed(0x04).? == .ctrl_d);
@@ -2480,6 +2490,9 @@ test "KeyParser: Ctrl+_, Shift+Backspace, Ctrl+H/I/J/M/[ and Shift+Space decode 
         .{ 32, 5, 0x00 },
     };
     for (cases) |c| try expectBothEncodings(c[0], c[1], byteToKey(c[2]));
+    try expectBothEncodings(106, 5, .shift_enter);
+    try expectBothEncodings(74, 5, .shift_enter);
+    try expectBothEncodings(109, 5, .enter);
     try expectBothEncodings(91, 5, .esc);
     var buf: [8]Key = undefined;
     try testing.expectEqualSlices(Key, &.{.esc}, parseAll("\x1b", &buf));
@@ -2926,12 +2939,15 @@ test "LineEditor: 同批的 ESC CR 经 KeyParser 插换行,单独的 CR 提交" 
     try testing.expectEqual(Action.commit, last);
 }
 
-test "newlineHint:终端里装了 Shift+Enter 绑定(recordNewlineBinding)就提示 Shift+Enter" {
-    defer recordNewlineBinding(false);
-    recordNewlineBinding(true);
+test "newlineHint:按记下的换行键(recordNewlineKey)提示 Shift+Enter、Ctrl+J 或反斜杠" {
+    defer recordNewlineKey(.backslash);
+    recordNewlineKey(.shift_enter);
     try testing.expectEqualStrings("shift + \xe2\x8f\x8e for newline", newlineHint());
-    recordNewlineBinding(false);
-    if (!shouldEnableKittyKeyboard()) try testing.expectEqualStrings("\\ + \xe2\x8f\x8e for newline", newlineHint());
+    const upgraded = (shouldEnableKittyKeyboard() and !insideTmux()) or platform_term.keyRecordsTypeText();
+    recordNewlineKey(.ctrl_j);
+    try testing.expectEqualStrings(if (upgraded) "shift + \xe2\x8f\x8e for newline" else "ctrl + j for newline", newlineHint());
+    recordNewlineKey(.backslash);
+    try testing.expectEqualStrings(if (upgraded) "shift + \xe2\x8f\x8e for newline" else "\\ + \xe2\x8f\x8e for newline", newlineHint());
 }
 
 test "enterRawMode on non-tty returns null or restores cleanly" {
@@ -3072,9 +3088,9 @@ test "classifyKittyKeyboard:deny-list / 认得出 / 探测 分流矩阵" {
     }
 }
 
-test "keyboardPolicy: inside GNU screen an allow-listed outer terminal keeps the protocol off, and the hint is \\ + ⏎" {
-    defer recordNewlineBinding(false);
-    recordNewlineBinding(false);
+test "keyboardPolicy: inside GNU screen an allow-listed outer terminal keeps the protocol off, and the hint is the recorded key, ctrl + j" {
+    defer recordNewlineKey(.backslash);
+    recordNewlineKey(.ctrl_j);
     const envs = [_]SavedEnv{
         try SavedEnv.set("STY", "4242.pts-1.host"),
         try SavedEnv.set("TMUX", null),
@@ -3088,6 +3104,8 @@ test "keyboardPolicy: inside GNU screen an allow-listed outer terminal keeps the
     try testing.expectEqual(KeyboardPolicy.disable, keyboardPolicy());
     try testing.expect(!shouldEnableKittyKeyboard());
     if (platform_term.keyRecordsTypeText()) return;
+    try testing.expectEqualStrings("ctrl + j for newline", newlineHint());
+    recordNewlineKey(.backslash);
     try testing.expectEqualStrings("\\ + \xe2\x8f\x8e for newline", newlineHint());
 }
 
@@ -3184,8 +3202,8 @@ test "adoptLateKeyboardAnswer: a late Kitty answer turns the protocol on once, w
     defer recordMouseSelection(was_mouse);
     const was_answered = g_kitty_answered.load(.acquire);
     defer recordKeyboardProbe(was_answered);
-    const was_binding = g_newline_binding.load(.acquire);
-    defer recordNewlineBinding(was_binding);
+    const was_newline_key = g_newline_key.load(.acquire);
+    defer recordNewlineKey(was_newline_key);
     defer g_late_keyboard_answer.store(.none, .release);
     defer disarmRescue();
     const envs = try unknownTerminalForTest();
@@ -3200,7 +3218,7 @@ test "adoptLateKeyboardAnswer: a late Kitty answer turns the protocol on once, w
     const typed_text = platform_term.keyRecordsTypeText();
 
     recordMouseSelection(false);
-    recordNewlineBinding(false);
+    recordNewlineKey(.backslash);
     recordKeyboardProbe(false);
     takeProbeKeyboard(.unknown);
     armRescue(fds[1], std.mem.zeroes(platform_term.SavedMode));
@@ -3272,9 +3290,9 @@ const SavedEnv = struct {
     }
 };
 
-test "newlineHint: inside tmux the keyboard protocol stays on, but the hint is \\ + ⏎: tmux sends Shift+Enter as Enter unless extended-keys forwards it" {
-    defer recordNewlineBinding(false);
-    recordNewlineBinding(false);
+test "newlineHint: inside tmux the keyboard protocol stays on, but the hint is the recorded key, ctrl + j: tmux sends Shift+Enter as Enter unless extended-keys forwards it" {
+    defer recordNewlineKey(.backslash);
+    recordNewlineKey(.ctrl_j);
     const envs = [_]SavedEnv{
         try SavedEnv.set("TMUX", "/tmp/tmux-0/default,1,0"),
         try SavedEnv.set("TERM", "xterm-256color"),
@@ -3283,6 +3301,8 @@ test "newlineHint: inside tmux the keyboard protocol stays on, but the hint is \
     defer for (envs) |saved| saved.restore();
     try testing.expect(shouldEnableKittyKeyboard());
     if (platform_term.keyRecordsTypeText()) return;
+    try testing.expectEqualStrings("ctrl + j for newline", newlineHint());
+    recordNewlineKey(.backslash);
     try testing.expectEqualStrings("\\ + \xe2\x8f\x8e for newline", newlineHint());
 }
 
@@ -3419,7 +3439,7 @@ test "KeyParser: a stream of legacy, CSI u and modifyOtherKeys keys decodes the 
     const expected = [_]Key{ .{ .char = 'a' }, .home, .end, .home, .end, .up, .delete } ++
         [_]Key{.ctrl_underscore} ** 5 ++
         [_]Key{.backspace} ** 5 ++
-        [_]Key{ .enter, .enter, .tab, .tab, .esc } ++
+        [_]Key{ .shift_enter, .enter, .tab, .tab, .esc } ++
         [_]Key{.shift_enter} ** 3 ++ [_]Key{.{ .char = ' ' }} ** 2 ++
         [_]Key{ .shift_tab, .shift_tab, .ctrl_c, .alt_b, .alt_f, .esc, .down } ++
         [_]Key{ .paste_begin, .{ .char = 'x' }, .paste_end, .{ .cursor_position = .{ .row = 12, .col = 40 } }, .up, .unknown, .{ .char = 'z' } };
@@ -3550,10 +3570,21 @@ test "paste burst: a multi-line paste without bracketed paste markers gives line
 
 test "paste burst: one line written together with its Enter is sent, as a script or tmux send-keys writes it" {
     try expectTimedText(&.{.{ .bytes = "hello\r", .after_ms = 1000 }}, "hello\r");
-    try expectTimedText(&.{.{ .bytes = "hello\n", .after_ms = 1000 }}, "hello\r");
     try expectTimedText(&.{.{ .bytes = "hello\r\n", .after_ms = 1000 }}, "hello\r");
     try expectTimedText(&.{.{ .bytes = "a longer line of text, written at once\r", .after_ms = 1000 }}, "a longer line of text, written at once\r");
     try expectTimedText(&.{ .{ .bytes = "hello\r", .after_ms = 1000 }, .{ .bytes = "next\r", .after_ms = 300 } }, "hello\rnext\r");
+}
+
+test "paste burst: a line feed is a line break, typed as Ctrl+J or written with its line, and never submits" {
+    try expectTimedText(&.{.{ .bytes = "\n", .after_ms = 1000 }}, "\n");
+    try expectTimedText(&.{.{ .bytes = "hello\n", .after_ms = 1000 }}, "hello\n");
+    try expectTimedText(&.{ .{ .bytes = "a", .after_ms = 1000 }, .{ .bytes = "\n", .after_ms = 300 }, .{ .bytes = "b", .after_ms = 300 }, .{ .bytes = "\r", .after_ms = 300 } }, "a\nb\r");
+    try expectTimedText(&.{ .{ .bytes = "one\n", .after_ms = 1000 }, .{ .bytes = "two\n", .after_ms = 300 }, .{ .bytes = "\r", .after_ms = 300 } }, "one\ntwo\n\r");
+    try expectTimedText(&.{ .{ .bytes = "one\ntwo", .after_ms = 1000 }, .{ .bytes = "\r", .after_ms = 10 } }, "one\ntwo\n");
+    var buf: [4]Key = undefined;
+    try testing.expectEqualSlices(Key, &.{ .paste_begin, .shift_enter, .paste_end }, parseTimed(&.{.{ .bytes = "\x1b[200~\n\x1b[201~", .after_ms = 1000 }}, &buf));
+    try testing.expectEqual(@as(?u8, '\n'), pastedByte(.shift_enter));
+    try testing.expectEqual(@as(?u8, '\n'), pastedByte(.enter));
 }
 
 test "paste burst: a newline at the start of the terminal's next chunk is still a line break" {
@@ -3762,6 +3793,9 @@ test "feedRead: one line and its Enter written at once is sent, and a CR LF is o
     try testing.expect(pfs.writeAll(fds[1], "again\r\n"));
     try testing.expectEqualStrings("again\r", typedText(try readKeys(fds[0], &parser, 6, &buf), &text));
     @import("platform").sync.sleepMs(60);
+    try testing.expect(pfs.writeAll(fds[1], "wait\n"));
+    try testing.expectEqualStrings("wait\n", typedText(try readKeys(fds[0], &parser, 5, &buf), &text));
+    @import("platform").sync.sleepMs(60);
     try testing.expect(pfs.writeAll(fds[1], "\r"));
     try testing.expectEqual(Key.enter, try readEditorKey(fds[0], &parser));
     try testing.expectEqual(@as(i32, 0), platform_term.waitReadable(fds[0], 0));
@@ -3944,6 +3978,13 @@ test "KeyParser: a Shift+Enter key record is the key Kitty's CSI-u gives, an Ent
     const enter = parseRecords("\x1b[13;28;13;1;32;1_\x1b[13;28;13;0;32;1_", &buf);
     try testing.expectEqual(@as(usize, 1), enter.len);
     try testing.expect(enter[0] == .enter);
+}
+
+test "KeyParser: a Ctrl+J key record and a Ctrl+Enter key record start a new line, a Ctrl+M record submits" {
+    var buf: [8]Key = undefined;
+    try testing.expectEqualSlices(Key, &.{.shift_enter}, parseRecords("\x1b[17;29;0;1;8;1_\x1b[74;36;10;1;8;1_\x1b[74;36;10;0;8;1_\x1b[17;29;0;0;0;1_", &buf));
+    try testing.expectEqualSlices(Key, &.{.shift_enter}, parseRecords("\x1b[17;29;0;1;8;1_\x1b[13;28;10;1;8;1_\x1b[13;28;10;0;8;1_\x1b[17;29;0;0;0;1_", &buf));
+    try testing.expectEqualSlices(Key, &.{.enter}, parseRecords("\x1b[17;29;0;1;8;1_\x1b[77;50;13;1;8;1_\x1b[77;50;13;0;8;1_\x1b[17;29;0;0;0;1_", &buf));
 }
 
 test "KeyParser: Esc as key records waits for the read timeout like a VT Esc" {

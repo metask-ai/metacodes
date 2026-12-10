@@ -1,7 +1,7 @@
 # vendored ripgrep(manifest-pinned 跨平台二进制)
 
 - 上游:https://github.com/BurntSushi/ripgrep
-- 版本:15.2.0 (rev e89fff89ac)(`rg --version` 可验)
+- 版本:16.0.0 (rev 669cb4c755)(`rg --version` 可验)
 - 许可:双许可 MIT OR Unlicense,见同目录 `LICENSE-MIT`(再分发所需)。
 - 清单:`manifest.json`(`metacodes.ripgrep-bundle/v1`)按 target 钉每个二进制的
   SHA-256;`scripts/verify_ripgrep_binary.py` 做 fail-closed 校验(哈希、格式
@@ -9,20 +9,21 @@
 
 ## 二进制来源(全部为上游官方 release 资产,未修改)
 
-| bin/ 文件 | 上游资产(release 15.2.0) | 资产 SHA256 |
+| bin/ 文件 | 上游资产(release 16.0.0) | 资产 SHA256 |
 |---|---|---|
-| `rg-macos-aarch64` | `ripgrep-15.2.0-aarch64-apple-darwin.tar.gz` | `3750b2e93f37e0c692657da574d7019a101c0084da05a790c83fd335bad973e4` |
-| `rg-macos-x86_64` | `ripgrep-15.2.0-x86_64-apple-darwin.tar.gz` | `af7825fcc69a2afc7a7aea55fc9af90e26421d8f20fe59df32e233c0b8a231c1` |
-| `rg-linux-x86_64` | `ripgrep-15.2.0-x86_64-unknown-linux-musl.tar.gz`(static-pie) | `33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c` |
-| `rg-linux-aarch64` | `ripgrep-15.2.0-aarch64-unknown-linux-musl.tar.gz`(static-pie,15.x 起上游才提供 aarch64 musl,#86) | `800b1e7206afe799dfb5a6901f23147cfaabe0e52210538100f61e86e1740915` |
-| `rg-windows-x86_64.exe` | `ripgrep-15.2.0-x86_64-pc-windows-msvc.zip` | `71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5`(rg.exe 本体 SHA256 见 manifest) |
+| `rg-macos-aarch64` | `ripgrep-16.0.0-aarch64-apple-darwin.tar.gz` | `5a145656d5067144001bfce6648767fd3254599aa736f1ffdb7fb907760b8ca1` |
+| `rg-macos-x86_64` | `ripgrep-16.0.0-x86_64-apple-darwin.tar.gz` | `aa9183b0e0bfac03c5818895ad18b75001c402d230063898abfe5a58cd413caa` |
+| `rg-linux-x86_64` | `ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz`(static-pie) | `54268ab4643c00a290a29b0086066d64b3f56236dd805ec64629a86f9bd29fd0` |
+| `rg-linux-aarch64` | `ripgrep-16.0.0-aarch64-unknown-linux-musl.tar.gz`(静态链接) | `374f1886be881e8e8683d7107278f7af1b6017fda75eb97de71f5783f42b0110` |
+| `rg-windows-x86_64.exe` | `ripgrep-16.0.0-x86_64-pc-windows-msvc.zip` | `f418ae83e63046a94a7b5f3a44bf3a169f66e689164856ecee02547131c73931` |
+| `rg-windows-aarch64.exe` | `ripgrep-16.0.0-aarch64-pc-windows-msvc.zip` | `3302ede09745d33ca2b287bf3c6434c54cb35c3b408a7d3a265939961add5a1a` |
 
 资产 SHA256 逐一对照上游 release 的 `.sha256` 伴随文件与 GitHub Releases API 公布的 digest 核验后落库;二进制本体的
 SHA-256 钉在 `manifest.json`。
 
-上游没有 aarch64-windows 二进制:manifest 显式把 `rg-windows-x86_64.exe` 声明给
-`aarch64-windows` target——Windows-on-ARM 经系统内建 x64 仿真执行它(功能完整,
-性能次优),而不是让 ARM64 Windows bundle 缺少可用的 rg。
+两个 Windows 二进制都静态链接 C 运行库,不依赖 Visual C++ Redistributable(`VCRUNTIME140.dll`)。
+上游从 15.0.0 起就发布 `aarch64-pc-windows-msvc`,但 15.x 的这个包动态链接 C 运行库,
+在没装运行库的 Windows 上起不来;16.0.0 修正了这一点(BurntSushi/ripgrep#3607)。
 
 ## 用途
 
@@ -31,7 +32,7 @@ SHA-256 钉在 `manifest.json`。
    staging 为 bundle 内 `bin/rg[.exe]`,并进入 bundle manifest 的 `files`
    allowlist 与 `runtime_assets` 声明——命令行搜索程序随包分发,
    宿主部署时放到自身可执行文件旁(或以 `RG_BIN` 指向)即可。
-2. **开发/CI fallback**:`src/util/toolchain.zig` 的 fallback 路径按编译
+2. **开发/CI fallback**:`packages/base/src/util/toolchain.zig` 的 fallback 路径按编译
    target 指向本目录对应二进制——机器无系统 rg 时 依赖 rg 的测试
    仍可用。
 

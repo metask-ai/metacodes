@@ -419,6 +419,8 @@ pub fn defaultClassifyError(status: u16, body: []const u8) ErrorClass {
 
 // ── the profile ──────────────────────────────────────────────────────────────
 
+pub const StartChoice = enum { first_offer, named_only };
+
 pub const ProviderProfile = struct {
     /// Configured instance identity. Two instances may share one
     /// implementation while keeping distinct credentials and channels.
@@ -499,6 +501,7 @@ pub const ProviderProfile = struct {
     /// `serve`, a resumed suspension, the REPL reading a pipe) says so once
     /// on stderr. It never refuses: the terms are the vendor's to enforce.
     subscription_plan: bool = false,
+    start_choice: StartChoice = .first_offer,
 
     /// The key page for a channel's region, else the first page.
     pub fn defaultKeyPage(self: ProviderProfile, channel_id: ?Slug) ?KeyPage {
@@ -536,6 +539,12 @@ pub const ProviderProfile = struct {
     pub fn declaresInteractiveOAuth(self: ProviderProfile) bool {
         return self.oauth_token_url != null and
             (self.oauth_authorize_url != null or self.oauth_device_authorization_url != null);
+    }
+
+    pub fn startChoiceFor(self: ProviderProfile, named: ?[]const u8) StartChoice {
+        const name = named orelse return self.start_choice;
+        if (self.id.eqlText(name) or !self.matchesName(name)) return self.start_choice;
+        return .first_offer;
     }
 
     pub fn matchesName(self: ProviderProfile, name: []const u8) bool {

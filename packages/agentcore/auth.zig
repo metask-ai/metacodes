@@ -831,7 +831,10 @@ pub fn completeLogin(login: *Login, request_json: []const u8, failure: *Failure)
 
 fn rememberLoginModels(login: *Login) void {
     const worker = login.stage.metask;
-    if (worker.gateway) |gateway| if (worker.models_json) |models| offer_catalog.rememberMetask(login.root, gateway, models);
+    if (worker.gateway) |gateway| if (worker.models_json) |models| {
+        offer_catalog.rememberMetask(login.root, gateway, models);
+        offer_catalog.keepSessionListing(login.root, gateway, models);
+    };
 }
 
 fn finishCompletion(outcome: metask_oauth.ReplacedOutcome, forgotten: DefaultForgotten, failure: *Failure) Error![]u8 {
@@ -981,7 +984,7 @@ pub fn logout(request_json: []const u8, failure: *Failure) Error![]u8 {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request = try parseRequest(ProviderRequest, arena, request_json, failure);
-    const host = (try offer_catalog.build(failure, root, false)).host;
+    const host = (try offer_catalog.build(failure, root, .{ .remembered = false })).host;
     defer host.destroy();
     var out = Writer.init();
     defer out.deinit();

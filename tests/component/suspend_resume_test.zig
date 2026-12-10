@@ -111,7 +111,9 @@ test "L3: 挂起 → 跨进程 loadTranscript 恢复 → 续跑到 end_turn(L2 c
         try std.testing.expect(!hasToolResult(&conv, "tu_dyn1"));
 
         // 落盘:transcript + suspend.json(模拟生产路径)。
-        var writer = cc.transcript.Writer.openExisting(a, try a.dupe(u8, session_dir), "claude-sonnet-4-20250514", 0);
+        const writer_dir = try a.dupe(u8, session_dir);
+        errdefer a.free(writer_dir);
+        var writer = try cc.transcript.Writer.openExisting(a, writer_dir, "claude-sonnet-4-20250514", 0);
         defer writer.deinit();
         writer.flush(&conv);
         try suspend_state.write(session_dir, .{ .tool_use_id = si.tool_use_id, .kind = si.kind, .payload_json = si.payload_json }, a);

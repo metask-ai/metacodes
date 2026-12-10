@@ -4,6 +4,7 @@ exit: 0
 usage: metacodes terminal-setup [--dry-run | --restore]
            [--terminal apple-terminal|vscode|vscode-insiders|cursor|windsurf|vscodium]
            [--keybindings <keybindings.json>]
+       metacodes terminal-setup --newline-state | --ask-again
 
 Makes Shift+Enter insert a newline in a terminal that cannot report it on its own,
 by binding it in the terminal's own settings, after a backup:
@@ -13,4 +14,8 @@ Without --terminal it sets up the terminal it runs in.
   --dry-run       say what would change, change nothing
   --restore       undo what terminal-setup changed (all of it, or the --terminal / --keybindings named)
   --keybindings   the keybindings.json to edit (a custom --user-data-dir, a profile)
+  --newline-state print which key inserts a newline here, going by the terminal's settings alone:
+                  shift-enter, ctrl-j or backslash, and after a colon what stands between it and
+                  Shift+Enter (setup-available, restart-terminal, vscode-remote, tmux). Changes nothing
+  --ask-again     forget the answers to the terminal setup question asked at startup
 --- stderr

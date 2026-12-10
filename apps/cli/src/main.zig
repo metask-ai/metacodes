@@ -281,9 +281,10 @@ const Terminal = struct {
         const variant = session_theme.resolveInteractiveTerminal(allocator, config.no_theme, config.state_root);
         self.theme_variant = variant;
         if (quiet_stderr or !platform_term.isatty(2)) self.splash = repl.startSplash(gpa, variant, config.state_root);
-        // A Shift+Enter binding `/terminal-setup` put into the terminal (or one
-        // that sends the same newline) turns the footer's hint to Shift+Enter.
-        @import("repl/input.zig").recordNewlineBinding(@import("app/terminal_setup/setup.zig").bindingLiveHere(gpa, config.state_root));
+        // The footer's newline hint starts from what the terminal's settings
+        // give: Shift+Enter once `/terminal-setup` (or a binding that sends the
+        // same newline) is in effect, else Ctrl+J.
+        @import("repl/input.zig").recordNewlineKey(@import("app/terminal_setup/setup.zig").newlineStateHere(gpa, config.state_root).key());
     }
 
     fn afterApp(ctx: *anyopaque, gpa: std.mem.Allocator, app: *app_mod.App, config: *const Config) void {
@@ -297,6 +298,18 @@ const Terminal = struct {
 
     fn host(_: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const Config, api_key: []const u8, running_version: []const u8) void {
         const log = @import("metacodes-base").util.log;
+        if (app.transcript_conflict != null) {
+            const drop_startup = config.serve_port != null and config.serve_sessions != null and config.serve_sessions.? == 0;
+            if (!drop_startup) {
+                var msg_buf: [256]u8 = undefined;
+                std.debug.print("error: cannot open session {s}: {s}\n", .{
+                    app.session_id.asSlice(),
+                    app.describeTranscriptConflict(&msg_buf),
+                });
+                app.deinit();
+                std.process.exit(1);
+            }
+        }
         // U10-D:`serve [port]` daemon 模式 → 经 registry/host/app_driver 跑 session,SIGINT 优雅关停。
         // --sessions N(N ≥ 0)或 --uds → serveMulti(sessions under /s/<id>/*, created and
         // destroyed over HTTP, U10-C/#254)。
@@ -339,13 +352,31 @@ const Terminal = struct {
         const resumed: ?app_mod.App.ResumedConversation = if (config.resume_session != null)
             app.resumePersistedConversation() catch |err| {
                 repl.stopSplash(self.splash);
-                std.debug.print("error: cannot resume session {s}: {s}\n", .{ app.session_id.asSlice(), repl.resumeLoadFailure(err) });
+                if (err == error.SessionAlreadyOpen) {
+                    var msg_buf: [256]u8 = undefined;
+                    std.debug.print("error: cannot resume session {s}: {s}\n", .{
+                        app.session_id.asSlice(),
+                        app.describeTranscriptConflict(&msg_buf),
+                    });
+                } else {
+                    std.debug.print("error: cannot resume session {s}: {s}\n", .{ app.session_id.asSlice(), repl.resumeLoadFailure(err) });
+                }
                 app.deinit();
                 std.process.exit(1);
             }
         else
             null;
 
+        if (app.transcript_conflict != null) {
+            repl.stopSplash(self.splash);
+            var msg_buf: [256]u8 = undefined;
+            std.debug.print("error: cannot open session {s}: {s}\n", .{
+                app.session_id.asSlice(),
+                app.describeTranscriptConflict(&msg_buf),
+            });
+            app.deinit();
+            std.process.exit(1);
+        }
         // (stderr 日志 gate 已提前到 App.init 之前——见 interactive_tui;init 期日志同样不得上屏。)
         try repl.run(app, gpa, .{ .resumed = resumed, .splash = self.splash });
     }
@@ -689,7 +720,27 @@ fn runUninstall(args: *std.process.Args.Iterator, init: std.process.Init, alloca
 fn offerUpdateThenHandOver(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void {
     const tui = tui_handoff.target(allocator);
     offerUpdate(init, allocator, state_root, tui != null);
-    if (tui) |path| tui_handoff.handOver(allocator, path, startup.invokedCommand(allocator));
+    const newline_state = offerTerminalSetup(init, allocator, state_root, tui != null) orelse return;
+    const path = tui orelse return;
+    tui_handoff.handOver(allocator, path, startup.invokedCommand(allocator), newline_state.text());
+}
+
+fn offerTerminalSetup(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8, handing_over: bool) ?@import("app/terminal_setup/newline.zig").State {
+    const offer = @import("app/terminal_setup/offer.zig");
+    const launch: offer.Launch = .{
+        .start = .{
+            .repl_session = true,
+            .stdin_tty = platform_term.isatty(0),
+            .stdout_tty = platform_term.isatty(1),
+            .term = if (std.c.getenv("TERM")) |term| std.mem.span(term) else null,
+        },
+        .stderr_tty = platform_term.isatty(2),
+        .ssh_session = terminal_prompt.sshSession(),
+        .opted_out = std.c.getenv(offer.opt_out_env) != null,
+    };
+    if (!handing_over and !offer.wanted(launch)) return null;
+    const session = offer.Session.here(allocator, init.io, state_root, startup.invokedCommand(allocator)) catch return .{ .backslash = null };
+    return offer.atStart(allocator, launch, session, .{}).state;
 }
 
 fn offerUpdate(init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8, handing_over: bool) void {
@@ -783,9 +834,9 @@ fn absolutePath(allocator: std.mem.Allocator, path: []const u8) ?[]const u8 {
 const bench_moved =
     \\Bench is now its own program, metacodes-bench, and no longer part of metacodes.
     \\Install it with
-    \\  python3 -m pip install "git+https://github.com/metask-ai/metacodes.git#subdirectory=bench"
+    \\  python3 -m pip install "git+https://github.com/metask-ai/metacodes-bench.git"
     \\then run metacodes-bench (same actions and options as metacodes bench had).
-    \\See bench/BENCH_WORKBENCH.md.
+    \\See https://github.com/metask-ai/metacodes-bench.
     \\
 ;
 
@@ -1055,7 +1106,7 @@ fn printsOnlyHelp(allocator: std.mem.Allocator, init: std.process.Init, leading:
     while (args.next()) |arg| rest.append(allocator, arg) catch return false;
     if (std.mem.eql(u8, cmd, "mcp")) return @import("app/mcp_cli.zig").printsOnlyHelp(allocator, rest.items);
     if (std.mem.eql(u8, cmd, "providers")) return @import("app/providers_cli.zig").printsOnlyHelp(rest.items);
-    if (std.mem.eql(u8, cmd, "terminal-setup")) return (@import("app/terminal_setup/cli.zig").parse(allocator, rest.items) catch return false) == .help;
+    if (std.mem.eql(u8, cmd, "terminal-setup")) return (@import("app/terminal_setup/cli.zig").parse(allocator, rest.items) catch return false) != .run;
     return false;
 }
 
@@ -2431,6 +2482,9 @@ test {
     _ = &@import("app/terminal_setup/files.zig");
     _ = &@import("app/terminal_setup/vscode.zig");
     _ = &@import("app/terminal_setup/apple_terminal.zig");
+    _ = &@import("app/terminal_setup/newline.zig");
+    _ = &@import("app/terminal_setup/offer.zig");
+    _ = &@import("app/terminal_setup/plist_xml.zig");
     _ = &@import("app/terminal_setup/setup.zig");
     _ = &@import("app/terminal_setup/cli.zig");
     _ = &@import("session_service.zig");

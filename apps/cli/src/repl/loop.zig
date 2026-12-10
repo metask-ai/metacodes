@@ -264,6 +264,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         allocator.free(abi_start.policy_json);
         abi_start.policy_json = try session_open.runPolicyJson(app, allocator, .{ .configured_mcp = false });
     };
+    app.releaseTranscriptWriterForAbi();
     var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice });
     defer frontend.close() catch {};
     var team: teammates.Team = .{ .gpa = allocator, .api = kernel.api, .runtime = kernel.runtime };
@@ -984,6 +985,7 @@ fn syncAbiRoute(host: *const TurnHost) bool {
             host.route_notice.say("This route's authentication setting is too long to pass to the session; it stays on its previous model.", .{});
             return false;
         };
+        host.app.releaseTranscriptWriterForAbi();
         host.frontend.replace(config) catch {
             host.route_notice.say("The session for the selected model could not be opened ({s}); it is retried before the next turn.", .{host.frontend.lastFailure()});
             return false;
@@ -4352,7 +4354,7 @@ fn handleDoctor(app: *app_mod.App, allocator: std.mem.Allocator) !void {
     const th = session_theme.theme;
     var problems_buf: [160]u8 = undefined;
     const problems = formatConfigProblems(&problems_buf, app.configProblems());
-    cmd_output.print("Transcript:       {s}\n", .{if (app.transcript_writer != null) "on" else "off"});
+    cmd_output.print("Transcript:       {s}\n", .{if (app.sessionDir() != null) "on" else "off"});
     cmd_output.print("Background jobs:  {s}\n", .{if (app.jobs != null) "on" else "off"});
     cmd_output.print("Permission rules: {d}\n", .{if (app.rule_set) |r| r.rules.items.len else 0});
     if (problems.len != 0) {
@@ -5491,8 +5493,9 @@ fn handleTheme(app: *app_mod.App, rest: []const u8) void {
 
 /// `/terminal-setup [restore | status]` (#386): bind Shift+Enter to a newline
 /// in this terminal's own settings (`app/terminal_setup/setup.zig`), undo it,
-/// or say what it would change. A VS Code binding takes effect at once, so the
-/// footer hint follows the result; Apple Terminal's waits for a restart.
+/// or say what it would change. The footer hint follows the result: a VS Code
+/// binding takes effect at once; Apple Terminal's waits for a restart, and the
+/// hint says Ctrl+J until then.
 fn handleTerminalSetup(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) void {
     const terminal_setup = @import("../app/terminal_setup/setup.zig");
     const action: terminal_setup.Action = if (rest.len == 0)
@@ -5513,7 +5516,7 @@ fn handleTerminalSetup(app: *app_mod.App, allocator: std.mem.Allocator, rest: []
     };
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
-    const report = terminal_setup.run(allocator, .{
+    _ = terminal_setup.run(allocator, .{
         .env = env,
         .state_root = app.stateRoot(),
         .now_unix = util_time.nowUnix(),
@@ -5522,7 +5525,7 @@ fn handleTerminalSetup(app: *app_mod.App, allocator: std.mem.Allocator, rest: []
         .restore_hint = "/terminal-setup restore (or metacodes terminal-setup --restore)",
     }, .{ .action = action }, &out.writer);
     cmd_output.print("{s}", .{out.written()});
-    if (report.binding_live) |live| input.recordNewlineBinding(live);
+    if (action != .preview) input.recordNewlineKey(terminal_setup.newlineStateHere(allocator, app.stateRoot()).key());
 }
 
 /// libc system(3)(0.16 std.c 无绑定):fork + /bin/sh -c + waitpid,stdio 继承父进程。
@@ -5683,12 +5686,7 @@ fn printBanner(app: *const app_mod.App) void {
     const th = session_theme.theme;
     var problems_buf: [160]u8 = undefined;
     const problems = formatConfigProblems(&problems_buf, app.configProblems());
-    const cols: usize = blk: {
-        if (platform_term.windowSize(1)) |sz| {
-            if (sz.cols > 0) break :blk sz.cols;
-        }
-        break :blk 80;
-    };
+    const cols = startupCols();
     // welcome 框宽度对齐输入分隔线:框总宽 = box_tl + inner×box_h + box_tr = inner+2,
     // 须等于输入分隔线宽 inner_w = cols-1(见 render_region.innerWidth)→ inner = cols-3。
     // 去掉旧的 64 封顶——宽窗口下旧版框 64 列、分隔线满宽,两条线不等长(用户实测割裂)。
@@ -5793,9 +5791,71 @@ fn printStartupSuggestion(git: *StartupSuggestionGit) void {
     while (it.next()) |line| {
         const f = std.mem.trim(u8, line, " \t\r");
         if (f.len == 0) continue;
-        cmd_output.print("\x1b[2m  suggestion: explain or improve {s}\x1b[0m\n\n", .{f});
+        const file = startupSuggestionFile(f, startupCols()) orelse return;
+        cmd_output.print("\x1b[2m" ++ STARTUP_SUGGESTION_LEAD ++ "{s}{s}\x1b[0m\n\n", .{ file.shown, if (file.cut) "…" else "" });
         return;
     }
+}
+
+fn startupCols() usize {
+    if (platform_term.windowSize(1)) |sz| {
+        if (sz.cols > 0) return sz.cols;
+    }
+    return 80;
+}
+
+const STARTUP_SUGGESTION_LEAD = "  suggestion: explain or improve ";
+
+const StartupSuggestionFile = struct {
+    shown: []const u8,
+    cut: bool,
+};
+
+fn startupSuggestionFile(file: []const u8, cols: usize) ?StartupSuggestionFile {
+    const room = cols -| (1 + displayWidthAscii(STARTUP_SUGGESTION_LEAD));
+    if (displayWidthAscii(file) <= room) return .{ .shown = file, .cut = false };
+    if (room < 2) return null;
+    const name = if (std.mem.startsWith(u8, file, "\"")) file else std.fs.path.basenamePosix(file);
+    const end = render_region_mod.truncateToWidth(name, room);
+    return .{ .shown = name[0..end], .cut = end < name.len };
+}
+
+test "the startup suggestion names the whole path when the row holds it, else the file name, cut with an ellipsis when that is too wide" {
+    const lead_cols = displayWidthAscii(STARTUP_SUGGESTION_LEAD);
+    try std.testing.expectEqual(@as(usize, 33), lead_cols);
+
+    const short = startupSuggestionFile("src/recent_change.zig", 80).?;
+    try std.testing.expectEqualStrings("src/recent_change.zig", short.shown);
+    try std.testing.expect(!short.cut);
+
+    const fills_the_row = "dir/" ++ "a" ** 42;
+    try std.testing.expectEqual(@as(usize, 79), lead_cols + fills_the_row.len);
+    try std.testing.expectEqualStrings(fills_the_row, startupSuggestionFile(fills_the_row, 80).?.shown);
+
+    const one_column_over = "dir/" ++ "a" ** 43;
+    const name_alone = startupSuggestionFile(one_column_over, 80).?;
+    try std.testing.expectEqualStrings("a" ** 43, name_alone.shown);
+    try std.testing.expect(!name_alone.cut);
+
+    const long_path = "apps/cli/src/app/terminal_setup/apple_terminal.zig";
+    try std.testing.expectEqualStrings("apple_terminal.zig", startupSuggestionFile(long_path, 80).?.shown);
+    try std.testing.expectEqualStrings(long_path, startupSuggestionFile(long_path, 120).?.shown);
+
+    const long_name = startupSuggestionFile("notes/" ++ "b" ** 60, 80).?;
+    try std.testing.expectEqualStrings("b" ** 45, long_name.shown);
+    try std.testing.expect(long_name.cut);
+
+    const wide_name = startupSuggestionFile("notes/" ++ "文" ** 30 ++ ".zig", 80).?;
+    try std.testing.expectEqualStrings("文" ** 22, wide_name.shown);
+    try std.testing.expect(wide_name.cut);
+
+    const quoted = startupSuggestionFile("\"notes/" ++ "\\346\\226\\207" ** 10 ++ ".zig\"", 80).?;
+    try std.testing.expectEqualStrings("\"notes/" ++ "\\346\\226\\207" ** 3 ++ "\\3", quoted.shown);
+    try std.testing.expect(quoted.cut);
+
+    try std.testing.expectEqualStrings("r", startupSuggestionFile("src/recent_change.zig", 36).?.shown);
+    try std.testing.expect(startupSuggestionFile("src/recent_change.zig", 35) == null);
+    try std.testing.expect(startupSuggestionFile("src/recent_change.zig", 0) == null);
 }
 
 /// How long the first prompt waits for the startup suggestion's `git log`,
@@ -6042,6 +6102,7 @@ fn replayConversation(app: *app_mod.App, allocator: std.mem.Allocator, region: *
 pub fn resumeLoadFailure(err: anyerror) []const u8 {
     if (err == error.WithdrawnDocumentBlock) return "this session contains a PDF document block from the withdrawn " ++
         "first-class document input; it cannot be resumed faithfully by this build";
+    if (err == error.SessionAlreadyOpen) return "session is already open in another process; close that process and retry, or copy/fork the session to a new id";
     return @errorName(err);
 }
 

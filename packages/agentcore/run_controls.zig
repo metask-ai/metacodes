@@ -304,6 +304,7 @@ fn writeTier(out: *Writer, spec: model_tiers.TierSpec) !void {
 
 const ShellRequest = struct {
     command: []const u8,
+    operation_id: ?u64 = null,
 };
 
 pub const ShellOutcome = struct {
@@ -324,8 +325,13 @@ pub fn runShell(session: *agent_session.AgentSession, request_json: []const u8, 
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const request = try provider.parse(ShellRequest, arena_state.allocator(), request_json, failure);
-    const tool_result = session.runShell(allocator, request.command) catch |err| return switch (err) {
+    const operation: agent_session.AgentSession.ShellOperation = if (request.operation_id) |id| blk: {
+        if (id == 0) return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "operation_id must be nonzero", "invalid_operation_id", &.{});
+        break :blk .{ .id = id };
+    } else .unaddressed;
+    const tool_result = session.runShell(allocator, request.command, operation) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
+        error.StaleOperation => provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, "operation_id is not greater than every operation_id this session has admitted", "stale_operation_id", &.{}),
         error.EmptyCommand => provider.invalid(failure, "empty_command", &.{}),
         error.ShellUnavailable => provider.reject(failure, wire.STATUS_INVALID_STATE, "the session has no shell tool", "shell_unavailable", &.{}),
         error.ShellFailed => provider.reject(failure, wire.STATUS_CORE_ERROR, "the shell command could not be started", "shell_failed", &.{}),
@@ -336,17 +342,21 @@ pub fn runShell(session: *agent_session.AgentSession, request_json: []const u8, 
     errdefer session.discardShellRecord(tool_result) catch {};
     var out = Writer.init();
     defer out.deinit();
-    writeShell(&out, tool_result.result_json, tool_result.message_count_before + 1) catch return auth.outOfMemory(failure);
+    writeShell(&out, tool_result.result_json, tool_result.message_count_before + 1, tool_result.outcome) catch return auth.outOfMemory(failure);
     const encoded = out.finish() catch return auth.outOfMemory(failure);
     allocator.free(tool_result.result_json);
-    return .{ .record = .{ .result_json = encoded, .message_count_before = tool_result.message_count_before } };
+    return .{ .record = .{ .result_json = encoded, .message_count_before = tool_result.message_count_before, .outcome = tool_result.outcome } };
 }
 
-fn writeShell(out: *Writer, result_json: []const u8, message_position: usize) !void {
+fn writeShell(out: *Writer, result_json: []const u8, message_position: usize, outcome: agent_session.AgentSession.ShellOutcome) !void {
     try out.raw("{\"result\":");
     try out.string(result_json);
     try out.raw(",\"message_position\":");
     try out.number(message_position);
+    switch (outcome) {
+        .completed => {},
+        .interrupted => try out.raw(",\"interrupted\":true"),
+    }
     try out.raw("}");
 }
 

@@ -298,6 +298,8 @@ test "L2 REPL Ctrl+B cancels the scheduled tasks of the Session it sends to the 
     try std.testing.expectEqual(wire.STOP_BACKGROUNDED, stopped.stop_reason_code);
     try frontend.handoff(try fixture.config(server, "model-first", cleared_id, ""), options(), "");
     try std.testing.expectEqual(@as(usize, 1), frontend.backgroundCount());
+    try waitBackground(&frontend);
+    try std.testing.expect(frontend.background(0) == .completed);
     try std.testing.expectEqual(@as(usize, 0), try scheduledCount(old));
     try std.testing.expectEqual(@as(usize, 0), try scheduledCount(frontend.session()));
 }

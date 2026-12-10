@@ -39,6 +39,7 @@ pub const api = struct {
     pub const last_error = @import("api/last_error.zig");
     pub const liveness_reader = @import("api/liveness_reader.zig");
     pub const login_worker = @import("api/login_worker.zig");
+    pub const metask_listing = @import("api/metask_listing.zig");
     pub const metask_oauth = @import("api/metask_oauth.zig");
     pub const metask_sign_in = @import("api/metask_sign_in.zig");
     pub const model_adapter = @import("api/model_adapter.zig");

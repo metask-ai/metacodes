@@ -48,6 +48,7 @@ pub struct RunOptions {
     pub no_theme: bool,
     pub cli_permissions: super::settings::CliPermissions,
     pub add_dirs: Vec<String>,
+    pub newline: Option<crate::term::newline::Newline>,
 }
 
 enum Incoming {
@@ -184,7 +185,11 @@ where
     state.verbose = options.verbose;
     state.in_tmux = term_env.inside_tmux();
     state.hyperlinks = true;
-    state.shift_newline = term_env.shift_enter_newline(guard.kitty_enabled());
+    state.newline = crate::term::newline::NewlineHint {
+        handed: options.newline,
+        shift_enter_works: term_env.shift_enter_newline(guard.kitty_enabled()),
+        first_message_sent: false,
+    };
     state.verb_seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -880,10 +885,19 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
             let result = crate::kernel::run_cli(kernel, &full, root.as_deref());
             return Some(Event::TerminalSetupDone(result));
         }
+        Effect::AskNewlineState => {
+            let root = kernel.state_root();
+            return Some(Event::NewlineState(
+                crate::commands::terminal_setup::newline_state(kernel, root.as_deref()),
+            ));
+        }
         Effect::Abort => kernel.abort(),
         Effect::Answer(response) => kernel.answer(response),
         Effect::NewSession => return Some(Event::SessionCleared(kernel.new_session())),
         Effect::TakeDue => return Some(Event::CronDue(kernel.take_due())),
+        Effect::StopWakeup => {
+            return Some(Event::WakeupStopped(crate::kernel::stop_wakeup(kernel)));
+        }
         Effect::MarkUnbound(why) => kernel.mark_unbound(&why),
         Effect::OpenUrl(url) => super::terminal::open_url(&url),
         Effect::RunFinished => return super::calls::finish_run(kernel),
