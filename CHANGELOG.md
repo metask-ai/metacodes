@@ -10,6 +10,16 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+### Changed
+
+- **A macOS install carries TinyKG for its own CPU only.** The universal
+  `tinykg` and `tinykgd` are replaced by separate arm64 and x86_64
+  executables, the same bytes as the universal files' slices, so a macOS
+  release unit and `@metask-labs/metacodes-darwin-*` package is 14–16 MB
+  smaller. Their digests change, so a knowledge-graph service still running
+  the old files needs one restart after the upgrade
+  ([doc/TINYKG_INTEGRATION.md](doc/TINYKG_INTEGRATION.md#a-stale-pin)).
+
 ## 0.18.1 — 2026-12-10
 
 A bug-fix release, with a few small additions. On Windows the default

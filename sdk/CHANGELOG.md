@@ -21,6 +21,11 @@ empty `### Migration`.
   reuse the previously committed message bytes across saves and stream the
   resulting full session into the existing restore API.
 
+### Changed
+
+- A macOS bundle's `vendor/tinykg/tinykg` and `tinykgd` are single-architecture
+  executables instead of universal ones, 14–16 MB smaller in all.
+
 ### Fixed
 
 - A Host path in the Windows verbatim form (`\\?\C:\work`,

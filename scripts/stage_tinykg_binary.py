@@ -33,13 +33,14 @@ BUNDLE_SCHEMAS = {"metacodes.tinykg-bundle/v1", BUNDLE_SCHEMA}
 RECEIPT_SCHEMA = "metacodes.tinykg-binary-receipt/v2"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
-ARTIFACT_FORMATS = {"elf-static", "mach-o-universal", "pe"}
+ARTIFACT_FORMATS = {"elf-static", "mach-o", "pe"}
 ARCHITECTURES = {"aarch64", "x86_64"}
+MACH_O_CPU_TYPES = {0x01000007: "x86_64", 0x0100000C: "aarch64"}
 TARGET_CONTRACTS = {
     "aarch64-linux": ("elf-static", "aarch64"),
     "x86_64-linux": ("elf-static", "x86_64"),
-    "aarch64-macos": ("mach-o-universal", "aarch64"),
-    "x86_64-macos": ("mach-o-universal", "x86_64"),
+    "aarch64-macos": ("mach-o", "aarch64"),
+    "x86_64-macos": ("mach-o", "x86_64"),
     "x86_64-windows": ("pe", "x86_64"),
 }
 
@@ -350,72 +351,33 @@ def _validate_elf(data: bytes, architectures: tuple[str, ...]) -> None:
         raise StageError("TinyKG Linux bundle contains no loadable program segment")
 
 
-def _validate_mach_o_universal(
-    data: bytes,
-    architectures: tuple[str, ...],
-) -> tuple[tuple[int, int], ...]:
-    if len(data) < 48 or data[:4] != b"\xca\xfe\xba\xbe":
-        raise StageError("TinyKG bundle expected a universal Mach-O binary")
-    count = struct.unpack(">I", data[4:8])[0]
-    if count == 0 or 8 + count * 20 > len(data):
-        raise StageError("TinyKG universal Mach-O header is invalid")
-    cpu_names = {0x01000007: "x86_64", 0x0100000C: "aarch64"}
-    observed: set[str] = set()
-    slices: list[tuple[int, int]] = []
-    for index in range(count):
-        entry = 8 + index * 20
-        cpu = struct.unpack(">I", data[entry : entry + 4])[0]
-        slice_offset, slice_size = struct.unpack(">II", data[entry + 8 : entry + 16])
-        alignment = struct.unpack(">I", data[entry + 16 : entry + 20])[0]
-        if (
-            cpu not in cpu_names
-            or slice_size < 32
-            or slice_offset + slice_size > len(data)
-            or alignment > 30
-            or slice_offset % (1 << alignment) != 0
-        ):
-            raise StageError("TinyKG universal Mach-O slice is invalid")
-        if data[slice_offset : slice_offset + 4] != b"\xcf\xfa\xed\xfe":
-            raise StageError("TinyKG universal Mach-O slice is not a 64-bit Mach-O")
-        if struct.unpack("<I", data[slice_offset + 4 : slice_offset + 8])[0] != cpu:
-            raise StageError("TinyKG universal Mach-O slice CPU disagrees with its fat table")
-        if struct.unpack("<I", data[slice_offset + 12 : slice_offset + 16])[0] != 2:
-            raise StageError("TinyKG universal Mach-O slice is not an executable")
-        command_count = struct.unpack(
-            "<I", data[slice_offset + 16 : slice_offset + 20]
-        )[0]
-        command_bytes = struct.unpack(
-            "<I", data[slice_offset + 20 : slice_offset + 24]
-        )[0]
-        command_start = slice_offset + 32
-        command_end = command_start + command_bytes
-        if command_count == 0 or command_end > slice_offset + slice_size:
-            raise StageError("TinyKG universal Mach-O load-command table is invalid")
-        cursor = command_start
-        macos_build = False
-        for _ in range(command_count):
-            if cursor + 8 > command_end:
-                raise StageError("TinyKG universal Mach-O load command is truncated")
-            command, command_size = struct.unpack("<II", data[cursor : cursor + 8])
-            if command_size < 8 or command_size % 8 != 0 or cursor + command_size > command_end:
-                raise StageError("TinyKG universal Mach-O load command is invalid")
-            if command == 0x32:
-                if command_size < 24 or struct.unpack(
-                    "<I", data[cursor + 8 : cursor + 12]
-                )[0] != 1:
-                    raise StageError("TinyKG universal Mach-O build target is not macOS")
-                macos_build = True
-            cursor += command_size
-        if cursor != command_end or not macos_build:
-            raise StageError("TinyKG universal Mach-O lacks a canonical macOS build command")
-        observed.add(cpu_names[cpu])
-        slices.append((slice_offset, slice_offset + slice_size))
-    slices.sort()
-    if any(left[1] > right[0] for left, right in zip(slices, slices[1:])):
-        raise StageError("TinyKG universal Mach-O slices overlap")
-    if observed != set(architectures) or count != len(architectures):
-        raise StageError("TinyKG universal Mach-O architectures do not match its manifest")
-    return tuple(slices)
+def _validate_mach_o(data: bytes, architectures: tuple[str, ...]) -> None:
+    if len(data) < 32 or data[:4] != b"\xcf\xfa\xed\xfe":
+        raise StageError("TinyKG bundle expected a 64-bit Mach-O binary")
+    cpu = struct.unpack("<I", data[4:8])[0]
+    if len(architectures) != 1 or MACH_O_CPU_TYPES.get(cpu) != architectures[0]:
+        raise StageError("TinyKG Mach-O CPU does not match its manifest")
+    if struct.unpack("<I", data[12:16])[0] != 2:
+        raise StageError("TinyKG Mach-O binary is not an executable")
+    command_count, command_bytes = struct.unpack("<II", data[16:24])
+    command_end = 32 + command_bytes
+    if command_count == 0 or command_end > len(data):
+        raise StageError("TinyKG Mach-O load-command table is invalid")
+    cursor = 32
+    macos_build = False
+    for _ in range(command_count):
+        if cursor + 8 > command_end:
+            raise StageError("TinyKG Mach-O load command is truncated")
+        command, command_size = struct.unpack("<II", data[cursor : cursor + 8])
+        if command_size < 8 or command_size % 8 != 0 or cursor + command_size > command_end:
+            raise StageError("TinyKG Mach-O load command is invalid")
+        if command == 0x32:
+            if command_size < 24 or struct.unpack("<I", data[cursor + 8 : cursor + 12])[0] != 1:
+                raise StageError("TinyKG Mach-O build target is not macOS")
+            macos_build = True
+        cursor += command_size
+    if cursor != command_end or not macos_build:
+        raise StageError("TinyKG Mach-O lacks a canonical macOS build command")
 
 
 def _validate_pe(data: bytes, architectures: tuple[str, ...]) -> None:
@@ -454,22 +416,16 @@ def validate_bundle_bytes(
         data = binary.read_bytes()
     except OSError as exc:
         raise StageError(f"cannot read TinyKG bundle binary: {exc}") from exc
-    mach_slices: tuple[tuple[int, int], ...] = ()
     if artifact.binary_format == "elf-static":
         _validate_elf(data, artifact.architectures)
-    elif artifact.binary_format == "mach-o-universal":
-        mach_slices = _validate_mach_o_universal(data, artifact.architectures)
+    elif artifact.binary_format == "mach-o":
+        _validate_mach_o(data, artifact.architectures)
     elif artifact.binary_format == "pe":
         _validate_pe(data, artifact.architectures)
     else:  # TinyKgBundle.load makes this state unrepresentable.
         raise AssertionError(artifact.binary_format)
     version_line = f"tinykg {contract.tinykg_version}" if artifact.role == "cli" else f"tinykgd {contract.tinykg_version}"
-    version_marker = version_line.encode("utf-8")
-    if mach_slices and any(
-        version_marker not in data[start:end] for start, end in mach_slices
-    ):
-        raise StageError(f"TinyKG version marker is missing from a Mach-O slice: {version_line}")
-    if not mach_slices and version_marker not in data:
+    if version_line.encode("utf-8") not in data:
         raise StageError(f"TinyKG version marker is missing: {version_line}")
     return BinaryIdentity(binary, artifact.sha256, version_line)
 
