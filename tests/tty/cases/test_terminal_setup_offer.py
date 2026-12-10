@@ -20,6 +20,7 @@ DONE = "Done. Shift+Enter inserts a newline in this terminal now."
 ASKED_WORDS = ("Shift+Enter does not insert", "metacodes can add", "ndo with:", "Set it up", "Not now",
                "Don't ask again", "Choice [", "Done.", "not asking again")
 SHIFT_HINT = "shift + ⏎ for newline"
+UNBOUND_HINT = "ctrl + j for newline" if sys.platform == "darwin" else "\\ + ⏎ for newline"
 HOST = "vscode:cursor"
 UNSET = ("TMUX", "STY", "ZELLIJ", "LC_TERMINAL", "KITTY_WINDOW_ID", "XTERM_VERSION", "TERM_PROGRAM_VERSION",
          "VSCODE_PORTABLE", "VSCODE_GIT_ASKPASS_MAIN", "__CFBundleIdentifier", "CODESPACES", "REMOTE_CONTAINERS",
@@ -103,8 +104,7 @@ def _assert_asked_then_set_up(cursor, raw):
     assert cursor.bound(), "keybindings.json on disk should hold the Shift+Enter binding"
     answer = cursor.answer()
     assert answer and answer["answer"] == "yes" and answer["asked"] == 1, f"offer.json should record yes: {answer!r}"
-    if not IS_WINDOWS:
-        assert SHIFT_HINT in screen, f"the interface that follows should name shift + enter:\n{screen}"
+    assert SHIFT_HINT in screen, f"the interface that follows should name shift + enter:\n{screen}"
 
 
 def _assert_quiet_start(cursor, bin_path, what):
@@ -130,9 +130,10 @@ def test_a_bare_enter_is_answer_1(bin_path):
 
 def test_answer_3_changes_nothing_records_never_and_is_not_asked_again(bin_path):
     cursor = Cursor()
-    raw = cursor.start(bin_path, [wait_for(CHOICE), "raw:3\\x0d", READY])
+    raw = cursor.start(bin_path, [wait_for(CHOICE), "raw:3\\x0d", READY, *DRAFT])
     screen = _screen(raw)
     assert QUESTION in screen and "not asking again" in screen, screen
+    assert UNBOUND_HINT in screen and SHIFT_HINT not in screen, f"without the binding the footer names {UNBOUND_HINT!r}:\n{screen}"
     assert not os.path.exists(cursor.keybindings), "answer 3 must not create keybindings.json"
     answer = cursor.answer()
     assert answer and answer["answer"] == "never" and answer["asked"] == 1, f"offer.json should record never: {answer!r}"
