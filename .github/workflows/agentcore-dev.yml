@@ -78,11 +78,15 @@ jobs:
       - name: Build the Lean kernels and their pins
         if: steps.version.outputs.build == 'true'
         run: |
+          set -euo pipefail
           zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/kernels"
-          echo "KERNEL_PINS=$(${{ matrix.python }} scripts/kernel_pins.py "$RUNNER_TEMP/kernels")" >> "$GITHUB_ENV"
+          pins=$(${{ matrix.python }} scripts/kernel_pins.py "$RUNNER_TEMP/kernels")
+          pins=${pins%$'\r'}
+          test -n "$pins"
+          echo "KERNEL_PINS=$pins" >> "$GITHUB_ENV"
       - name: Build the AgentCore archive
         if: steps.version.outputs.build == 'true'
-        run: zig build agentcore:archive -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/dist" $KERNEL_PINS
+        run: zig build agentcore:archive -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/dist" -Dlean-kernels=on $KERNEL_PINS
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: steps.version.outputs.build == 'true'
         with:

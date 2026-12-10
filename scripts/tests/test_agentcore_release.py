@@ -5,6 +5,7 @@ archives; no release is cut and nothing is pushed.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import io
 import json
 import os
@@ -1682,7 +1683,89 @@ class DevelopmentWorkflowTest(unittest.TestCase):
         self.assertLess(names.index("Build the AgentCore archive"), tools)
         self.assertLess(tools, names.index("Lock entry"))
         archive_step = steps[names.index("Build the AgentCore archive")]
+        self.assertIn("-Dlean-kernels=on", archive_step["run"])
         self.assertIn("$KERNEL_PINS", archive_step["run"])
+        pins_step = steps[names.index("Build the Lean kernels and their pins")]
+        self.assertIn("set -euo pipefail", pins_step["run"])
+        self.assertIn("pins=$(", pins_step["run"])
+        self.assertNotIn("KERNEL_PINS=$(", pins_step["run"])
+
+    @unittest.skipIf(os.name == "nt", "bash workflow step check runs on POSIX")
+    def test_kernel_pins_step_fails_closed_when_kernels_are_missing_or_mismatched(self) -> None:
+        pins_step = next(
+            step for step in self.job["steps"]
+            if step.get("name") == "Build the Lean kernels and their pins"
+        )
+        script = pins_step["run"].replace("${{ matrix.python }}", sys.executable)
+        with tempfile.TemporaryDirectory() as directory:
+            tmp = Path(directory)
+            fake_bin = tmp / "bin"
+            fake_bin.mkdir()
+            zig_stub = fake_bin / "zig"
+            zig_stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            zig_stub.chmod(0o755)
+            runner_temp = tmp / "runner-temp"
+            runner_temp.mkdir()
+            github_env = tmp / "github-env"
+            env = dict(
+                os.environ,
+                PATH=f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+                RUNNER_TEMP=str(runner_temp),
+                GITHUB_ENV=str(github_env),
+            )
+            missing = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", script],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertFalse(github_env.exists() and github_env.read_text(encoding="utf-8").strip())
+
+            libexec = runner_temp / "kernels" / "libexec" / "metacodes"
+            libexec.mkdir(parents=True)
+            expected_pins = []
+            for option, stem in (("formal-kernel-sha256", "metacodes-formal-kernel"), ("project-kernel-sha256", "metacodes-project-kernel")):
+                binary = libexec / stem
+                payload = f"payload-{stem}\n".encode("utf-8")
+                binary.write_bytes(payload)
+                digest = hashlib.sha256(payload).hexdigest()
+                (libexec / f"{stem}.provenance.json").write_text(
+                    json.dumps({"binary_sha256": digest}),
+                    encoding="utf-8",
+                )
+                expected_pins.append(f"-D{option}={digest}")
+
+            bad_sidecar = libexec / "metacodes-project-kernel.provenance.json"
+            good_sidecar_text = bad_sidecar.read_text(encoding="utf-8")
+            bad_sidecar.write_text(json.dumps({"binary_sha256": "0" * 64}), encoding="utf-8")
+            mismatched = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", script],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(mismatched.returncode, 0)
+            self.assertFalse(github_env.exists() and github_env.read_text(encoding="utf-8").strip())
+
+            bad_sidecar.write_text(good_sidecar_text, encoding="utf-8")
+            valid = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", script],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(valid.returncode, 0, valid.stderr)
+            self.assertEqual(
+                github_env.read_text(encoding="utf-8").strip(),
+                f"KERNEL_PINS={' '.join(expected_pins)}",
+            )
 
 
 class IntelReleaseWorkflowTest(unittest.TestCase):
