@@ -279,6 +279,9 @@ pub struct FakeKernel {
     pub cancelled: Vec<String>,
     pub background_shells: usize,
     pub due: Vec<String>,
+    pub wakeup: Result<super::Wakeup, String>,
+    pub refuse_wakeup_cancel: Option<String>,
+    pub cancelled_wakeups: Vec<String>,
     pub refreshes: usize,
     pub unbound_marks: Vec<String>,
     pub refreshed_offers: Option<String>,
@@ -353,6 +356,9 @@ impl FakeKernel {
             cancelled: Vec::new(),
             background_shells: 0,
             due: Vec::new(),
+            wakeup: Ok(super::Wakeup::Absent),
+            refuse_wakeup_cancel: None,
+            cancelled_wakeups: Vec::new(),
             refreshes: 0,
             unbound_marks: Vec::new(),
             refreshed_offers: None,
@@ -974,6 +980,25 @@ impl Kernel for FakeKernel {
             return Ok(Vec::new());
         }
         Ok(vec![self.due.remove(0)])
+    }
+
+    fn pending_wakeup(&mut self) -> Result<super::Wakeup, String> {
+        if self.run_active {
+            return Ok(super::Wakeup::Unlisted);
+        }
+        self.wakeup.clone()
+    }
+
+    fn cancel_wakeup(&mut self, wakeup: &super::ScheduledWakeup) -> Result<(), String> {
+        if self.run_active {
+            return Err("Busy".to_string());
+        }
+        if let Some(why) = &self.refuse_wakeup_cancel {
+            return Err(why.clone());
+        }
+        self.cancelled_wakeups.push(wakeup.id.clone());
+        self.wakeup = Ok(super::Wakeup::Absent);
+        Ok(())
     }
 
     fn kill_background_shells(&mut self) -> Result<usize, String> {

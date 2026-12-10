@@ -6,6 +6,7 @@ use super::calls::Ask;
 use crate::kernel::GoalAction;
 use crate::kernel::GoalCall;
 use crate::kernel::Reply;
+use crate::kernel::WakeupStop;
 use crate::transcript::Cell;
 use crate::transcript::CellKind;
 use crate::transcript::Logical;
@@ -212,13 +213,36 @@ pub fn command(state: &mut UiState, args: &str) -> Vec<Effect> {
         GoalCommand::Complete => GoalCall::Action(GoalAction::Complete),
         GoalCommand::Blocked => GoalCall::Action(GoalAction::Block),
         GoalCommand::Run(n) => return vec![Effect::Kernel(Ask::GoalRun(n))],
-        GoalCommand::Stop => {
-            state.loop_remaining = None;
-            return say(state, CellKind::CommandResult, "Loop continuation stopped.");
-        }
+        GoalCommand::Stop => return stop_loop(state),
         GoalCommand::Invalid => return say(state, CellKind::CommandResult, USAGE),
     };
     vec![Effect::Kernel(Ask::Goal(call))]
+}
+
+pub const WAKEUP_CANCELLED: &str = "[scheduled wakeup cancelled]";
+
+pub fn stop_loop(state: &mut UiState) -> Vec<Effect> {
+    state.loop_remaining = None;
+    let mut fx = say(state, CellKind::CommandResult, "Loop continuation stopped.");
+    if state.is_generating() {
+        state.wakeup_stop_owed = true;
+    } else {
+        fx.push(Effect::StopWakeup);
+    }
+    fx
+}
+
+pub fn wakeup_stopped(state: &mut UiState, result: Result<WakeupStop, String>) -> Vec<Effect> {
+    state.wakeup_stop_owed = matches!(result, Ok(WakeupStop::Unlisted));
+    match result {
+        Ok(WakeupStop::Unlisted | WakeupStop::Absent) => Vec::new(),
+        Ok(WakeupStop::Cancelled) => say(state, CellKind::ResultDim, WAKEUP_CANCELLED),
+        Err(err) => say(
+            state,
+            CellKind::ResultDanger,
+            &format!("could not cancel the scheduled wakeup: {err}"),
+        ),
+    }
 }
 
 fn show(state: &mut UiState, text: &str) -> Vec<Effect> {

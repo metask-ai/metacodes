@@ -1008,7 +1008,7 @@ removable by running uninstall again), and 2 means a usage error.
 
   | During a reply | Commands |
   |---|---|
-  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` and `/config` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/cost`, `/doctor`, `/permissions`, `/transcript`, `/theme [name]`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/kg`, `/kg plan`, `/providers`, `/providers refresh`, `/alias` (list, `pin`, `float`, `remove`), `/memory` (list), `/resume` and `/edit` without arguments (lists), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/loop off`, `/goal stop`, `/goal help`, a command that only prints its usage, and an unknown command (`Unknown command: ...`) |
+  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` and `/config` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/cost`, `/doctor`, `/permissions`, `/transcript`, `/theme [name]`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/kg`, `/kg plan`, `/providers`, `/providers refresh`, `/alias` (list, `pin`, `float`, `remove`), `/memory` (list), `/resume` and `/edit` without arguments (lists), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/loop off` and `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, a command that only prints its usage, and an unknown command (`Unknown command: ...`) |
   | Runs at once, takes effect when the reply ends | `/model [filter]` (the picker opens; the choice prints `→ <model> once this reply finishes` and is committed then; a commit that fails then prints `switch to <model> failed (<reason>); the previous route is still active`), `/alias use <name>` (the same), `/effort <level>` (`→ reasoning effort <level> once this reply finishes`), `/skills` (the dialog opens and reads the catalog; changes made in it print `→ <n> skill overrides once this reply finishes` and are written to `skillOverrides` then, never while the turn runs), `/mcp reconnect [server]` (connecting starts; the running turn keeps the tools it started with) |
   | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/edit <n> <text>`, `/commit`, `/init`, `/review`, `/resume <id>`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/kg sync`, `/providers remove <id>`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), `/loop`, `/loop status`, `/loop on`, and a skill's `/<name>` |
 
@@ -2610,7 +2610,9 @@ member Sessions carry a `SessionHostConfigV1.team`, delegation records a spawn
 request the Host fulfils, and the `team` table's `describe` and `poll` read the
 roster and take a teammate's reply. The CLI's `/goal` uses the same rules;
 `/goal run [n]` continues toward the goal for up to n turns and `/goal stop`
-ends that (`/loop on [n]` and `/loop off` still do the same). Every CLI entry
+ends that (`/loop on [n]` and `/loop off` still do the same). Stopping also
+cancels the wakeup the model scheduled with `ScheduleWakeup`, so no turn
+starts when it would have come due; other scheduled jobs stay. Every CLI entry
 point - REPL, web, daemon, forked Skills, headless - charges the App's goal
 through `session_service.buildRunOptions` and writes goal.json when it
 changes.

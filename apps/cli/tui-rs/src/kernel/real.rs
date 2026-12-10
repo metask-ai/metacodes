@@ -2329,6 +2329,25 @@ impl Kernel for RealKernel {
             .collect())
     }
 
+    fn pending_wakeup(&mut self) -> Result<super::Wakeup, String> {
+        let list = self
+            .api
+            .jobs()
+            .list()
+            .ok_or_else(|| Self::missing("jobs list").to_string())?;
+        super::wakeup_in(&self.json_call(list, "{}")?)
+    }
+
+    fn cancel_wakeup(&mut self, wakeup: &super::ScheduledWakeup) -> Result<(), String> {
+        let cancel = self
+            .api
+            .jobs()
+            .cancel()
+            .ok_or_else(|| Self::missing("jobs cancel").to_string())?;
+        let request = serde_json::json!({"kind": "scheduled", "id": wakeup.id}).to_string();
+        self.json_call(cancel, &request).map(|_| ())
+    }
+
     fn kill_background_shells(&mut self) -> Result<usize, String> {
         let list = self
             .api
