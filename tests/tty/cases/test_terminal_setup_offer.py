@@ -28,6 +28,9 @@ UNSET = ("TMUX", "STY", "ZELLIJ", "LC_TERMINAL", "KITTY_WINDOW_ID", "XTERM_VERSI
          "METACODES_TUI")
 DRAFT = ["type:a\\", "raw:\\x0d", "type:b", "sleep:0.3"]
 DEAD_PORT = "http://127.0.0.1:1/v1/messages"
+PLACEHOLDER = 'Try "fix typecheck errors"'
+SIZE = (50, 160)
+EXITED = "strictsleep:30"
 TAKEN = '[{"key": "shift+enter", "command": "other", "when": "terminalFocus"}]'
 
 
@@ -50,11 +53,17 @@ class Cursor:
         return env
 
     def start(self, bin_path, events, extra=None):
-        return run(bin_path, events, env=self.env(extra), cwd=self.cwd)
+        return run(bin_path, events, term_size=SIZE, env=self.env(extra), cwd=self.cwd)
+
+    def start_without_interface(self, bin_path, events, extra=None):
+        return run(bin_path, events, term_size=SIZE, env=self.env(extra), cwd=self.cwd, await_first_frame=False)
+
+    def at_the_question(self, bin_path, events, extra=None):
+        return self.start_without_interface(bin_path, [wait_for(CHOICE), *events], extra)
 
     def command(self, bin_path, args, extra=None):
-        return run(bin_path, ["sleep:3"], env=self.env(extra), cwd=self.cwd, permission=None, base_url=None,
-                   extra_args=args)
+        return run(bin_path, [EXITED], term_size=SIZE, env=self.env(extra), cwd=self.cwd, permission=None,
+                   base_url=None, extra_args=args, await_first_frame=False)
 
     def piped(self, bin_path, args, extra=None, typed=b""):
         full_env, ephemeral_home = _build_env(DEAD_PORT, self.env(extra))
@@ -81,7 +90,7 @@ class Cursor:
 
 
 def _screen(raw):
-    sc = Screen(24, 80)
+    sc = Screen(*SIZE)
     sc.feed(raw)
     return "\n".join(sc.line_text(r) for r in range(sc.rows))
 
@@ -105,17 +114,18 @@ def _assert_asked_then_set_up(cursor, raw):
     answer = cursor.answer()
     assert answer and answer["answer"] == "yes" and answer["asked"] == 1, f"offer.json should record yes: {answer!r}"
     assert SHIFT_HINT in screen, f"the interface that follows should name shift + enter:\n{screen}"
+    assert "❯ a" in screen, f"the draft should start on the prompt's first line, nothing left over from the answer:\n{screen}"
 
 
 def _assert_quiet_start(cursor, bin_path, what):
     raw = cursor.start(bin_path, [READY])
     _assert_not_asked(raw, what)
-    assert 'Try "fix typecheck errors"' in _screen(raw), f"{what}: the interface should start:\n{_screen(raw)}"
+    assert PLACEHOLDER in _screen(raw), f"{what}: the interface should start:\n{_screen(raw)}"
 
 
 def test_answer_1_adds_the_binding_records_yes_and_is_not_asked_again(bin_path):
     cursor = Cursor()
-    raw = cursor.start(bin_path, [wait_for(CHOICE), "raw:1\\x0d", READY, *DRAFT])
+    raw = cursor.at_the_question(bin_path, ["raw:1\\x0d", READY, *DRAFT])
     _assert_asked_then_set_up(cursor, raw)
     _assert_quiet_start(cursor, bin_path, "the second start")
     assert cursor.answer()["asked"] == 1
@@ -123,16 +133,17 @@ def test_answer_1_adds_the_binding_records_yes_and_is_not_asked_again(bin_path):
 
 def test_a_bare_enter_is_answer_1(bin_path):
     cursor = Cursor()
-    raw = cursor.start(bin_path, [wait_for(CHOICE), "raw:\\x0d", READY, *DRAFT])
+    raw = cursor.at_the_question(bin_path, ["raw:\\x0d", READY, *DRAFT])
     _assert_asked_then_set_up(cursor, raw)
     _assert_quiet_start(cursor, bin_path, "the second start")
 
 
 def test_answer_3_changes_nothing_records_never_and_is_not_asked_again(bin_path):
     cursor = Cursor()
-    raw = cursor.start(bin_path, [wait_for(CHOICE), "raw:3\\x0d", READY, *DRAFT])
+    raw = cursor.at_the_question(bin_path, ["raw:3\\x0d", READY, *DRAFT])
     screen = _screen(raw)
     assert QUESTION in screen and "not asking again" in screen, screen
+    assert "❯ a" in screen, f"the draft should start on the prompt's first line:\n{screen}"
     assert UNBOUND_HINT in screen and SHIFT_HINT not in screen, f"without the binding the footer names {UNBOUND_HINT!r}:\n{screen}"
     assert not os.path.exists(cursor.keybindings), "answer 3 must not create keybindings.json"
     answer = cursor.answer()
@@ -144,9 +155,10 @@ def test_answer_3_changes_nothing_records_never_and_is_not_asked_again(bin_path)
 def test_answer_2_is_asked_once_more_and_then_no_more(bin_path):
     cursor = Cursor()
     for asked in (1, 2):
-        raw = cursor.start(bin_path, [wait_for(CHOICE), "raw:2\\x0d", READY])
+        raw = cursor.at_the_question(bin_path, ["raw:2\\x0d", READY])
         screen = _screen(raw)
         assert QUESTION in screen, f"start {asked} should ask:\n{screen}"
+        assert PLACEHOLDER in screen, f"start {asked}: the prompt should be empty after the answer:\n{screen}"
         assert "Done." not in screen and "not asking again" not in screen, screen
         answer = cursor.answer()
         assert answer and answer["answer"] == "later" and answer["asked"] == asked, f"start {asked}: {answer!r}"
@@ -157,7 +169,7 @@ def test_answer_2_is_asked_once_more_and_then_no_more(bin_path):
 
 def test_closing_the_terminal_at_the_question_counts_as_not_now(bin_path):
     cursor = Cursor()
-    raw = cursor.start(bin_path, [wait_for(CHOICE)])
+    raw = cursor.at_the_question(bin_path, [])
     assert QUESTION in _screen(raw), _screen(raw)
     answer = cursor.answer()
     assert answer and answer["answer"] == "later" and answer["asked"] == 1, f"{answer!r}"
@@ -168,9 +180,10 @@ def test_a_setup_that_is_refused_says_why_and_is_not_asked_again(bin_path):
     cursor = Cursor()
     with open(cursor.keybindings, "w", encoding="utf-8") as f:
         f.write(TAKEN)
-    raw = cursor.start(bin_path, [wait_for(CHOICE), "raw:1\\x0d", READY])
+    raw = cursor.at_the_question(bin_path, ["raw:1\\x0d", READY])
     screen = _screen(raw)
     assert QUESTION in screen and "Left unchanged." in screen, screen
+    assert PLACEHOLDER in screen, f"the prompt should be empty after the answer:\n{screen}"
     assert DONE not in screen, screen
     with open(cursor.keybindings, encoding="utf-8") as f:
         assert f.read() == TAKEN
@@ -193,7 +206,7 @@ def test_sessions_that_are_not_asked_start_as_they_do_with_the_question_switched
         assert cursor.untouched(), f"{what}: nothing may be written"
         off = cursor.start(bin_path, [READY], {**extra, "METACODES_NO_TERMINAL_SETUP_OFFER": "1"})
         assert _screen(raw) == _screen(off), f"{what}: the screen differs from a start with the question off:\n{_screen(raw)}\n---\n{_screen(off)}"
-        assert 'Try "fix typecheck errors"' in _screen(raw), _screen(raw)
+        assert PLACEHOLDER in _screen(raw), _screen(raw)
 
 
 def test_a_dumb_terminal_is_not_asked(bin_path):
@@ -221,10 +234,9 @@ def test_subcommands_are_not_asked_and_print_what_they_print_with_the_question_o
 
 
 def test_doctor_and_print_mode_are_not_asked(bin_path):
-    key = {"METASK_API_KEY": "tty-dummy-key"}
-    for args in (["doctor"], ["-p", "hi", "--base-url", DEAD_PORT], ["--print", "hi", "--base-url", DEAD_PORT]):
+    for args in (["doctor"], ["-p", "hi", "--provider", "nobody"], ["--print", "hi", "--provider", "nobody"]):
         cursor = Cursor()
-        raw = cursor.command(bin_path, args, key)
+        raw = cursor.command(bin_path, args)
         _assert_not_asked(raw, " ".join(args))
         assert cursor.untouched(), f"{' '.join(args)}: nothing may be written"
         assert _screen(raw).strip(), f"{' '.join(args)}: the command should print something"
@@ -312,7 +324,7 @@ def test_terminal_setup_run_by_hand_settles_the_question(bin_path):
 
 def test_restore_records_never_and_ask_again_brings_the_question_back(bin_path):
     cursor = Cursor()
-    raw = cursor.start(bin_path, [wait_for(CHOICE), "raw:1\\x0d", READY])
+    raw = cursor.at_the_question(bin_path, ["raw:1\\x0d", READY])
     assert cursor.bound(), _screen(raw)
     cursor.command(bin_path, ["terminal-setup", "--restore"])
     assert not cursor.bound(), "--restore should take the binding out"
@@ -324,7 +336,7 @@ def test_restore_records_never_and_ask_again_brings_the_question_back(bin_path):
     assert "Startup question: switched off for this terminal." in status, status
     cursor.command(bin_path, ["terminal-setup", "--ask-again"])
     assert cursor.answer() is None
-    raw = cursor.start(bin_path, [wait_for(CHOICE), "raw:2\\x0d", READY])
+    raw = cursor.at_the_question(bin_path, ["raw:2\\x0d", READY])
     assert QUESTION in _screen(raw), f"after --ask-again the question comes back:\n{_screen(raw)}"
 
 
@@ -339,7 +351,7 @@ def test_the_new_interface_is_handed_the_state_the_answer_left(bin_path):
     shutil.copy2(stub, os.path.join(install, "metacodes-tui.exe" if IS_WINDOWS else "metacodes-tui"))
     log = os.path.join(install, "tui.log")
     handed = {"METACODES_TUI_STUB_LOG": log, "METACODES_TUI_STUB_NEWLINE": "1", "METACODES_TUI_STUB_EXIT": "0"}
-    raw = cursor.start(launcher, [wait_for(CHOICE), "raw:1\\x0d", wait_for(DONE), "sleep:2"], handed)
+    raw = cursor.at_the_question(launcher, ["raw:1\\x0d", wait_for(DONE), EXITED], handed)
     assert DONE in _screen(raw), _screen(raw)
     assert cursor.bound()
     with open(log, encoding="utf-8") as f:
@@ -347,7 +359,7 @@ def test_the_new_interface_is_handed_the_state_the_answer_left(bin_path):
     assert len(lines) == 1 and " newline=shift-enter " in lines[0] + " ", f"the interface was handed: {lines!r}"
 
     os.remove(log)
-    raw = cursor.start(launcher, ["sleep:2"], handed)
+    raw = cursor.start_without_interface(launcher, [EXITED], handed)
     _assert_not_asked(raw, "the second start")
     with open(log, encoding="utf-8") as f:
         assert " newline=shift-enter " in f.read().splitlines()[0] + " "
