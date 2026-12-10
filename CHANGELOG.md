@@ -17,9 +17,9 @@ copies on a drag, pastes on a right-click and draws in colour, all of which
 models to a Metask sign-in, and several install, sign-in and Windows path
 problems. New: slash commands work while a reply is being generated, the
 copy notice says how much was copied, Shift+Enter inserts a newline inside
-tmux and xterm too, and the footer says when an MCP server failed. Vim mode
-is removed. Upgrade with `metacodes update` or by running the installer
-again.
+tmux with extended-keys on, and the footer says when an MCP server failed.
+Vim mode is removed. Upgrade with `metacodes update` or by running the
+installer again.
 
 **中文摘要**
 
@@ -29,21 +29,21 @@ again.
 
 - Windows：鼠标滚轮可以翻看之前的对话了；拖动选中文字会自动复制，右键直接粘贴。
 - Windows：界面有颜色了；调整窗口大小后会重新排版。
-- Windows：命令输出用的是 GBK 等中文编码时，模型现在能正确读到文字，不再收到一串乱码。
+- Windows：命令输出用的是 GBK 等中文编码时，模型现在能正确读到文字，不再收到一段 base64 编码。
 - `/model` 打开时不再先闪出几个 Claude 模型，直接显示网关提供的模型。
 - 从 0.17 之前的版本升级时，登录信息和历史会话会一起搬过来，不会再出现“升级后像被登出”的情况。
-- MCP 工具断开连接时，会停下来说明原因，不再反复重试。
+- MCP 工具断开连接后，不再被当成可以重试的错误；同一轮里第三次出现这类故障时，这一轮会结束。
 
 **新增**
 
 - 模型回复的过程中，也能直接使用 `/model`、`/help` 等斜杠命令，不用等回复结束。
 - 复制成功的提示会显示复制了多少字，例如 `✓ Copied 2,207 chars`。
-- 在 tmux（需开启 `extended-keys`）和 xterm 里，Shift+Enter 也能换行了。
+- 在开启了 `extended-keys` 的 tmux 里，Shift+Enter 也能换行了。
 - MCP 服务器连接失败时，底部状态栏会给出提示。
 
 **调整**
 
-- 安装和更新时只显示必要的信息，想看详细过程可以加 `--verbose`。
+- 安装和更新时只显示必要的信息，想看详细过程可以加 `--verbose`（Windows 的 `install.ps1` 用 `-Verbose`）。
 - 对话里的图片超过上限时，会优先丢掉最早的、模型已经看过的图片，不会一直带着它们直到请求失败。
 
 **移除**
