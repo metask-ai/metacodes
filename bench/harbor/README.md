@@ -52,14 +52,15 @@ Contract tests: `bench/tests/test_harbor_adapter.py` (part of
 
 ## The bundle
 
-Use a published Linux AgentCore bundle (`metask-agentcore-<version>-x86_64-linux-gnu`)
-or a published Linux CLI release that ships `bin/metacodes-runner`: its glibc
-floor is low (`metacodes-runner` needs glibc 2.31 or earlier, the kernels 2.14).
-Images built on musl (Alpine) cannot run it.
+Use a published Linux AgentCore bundle (`agentcore-v0.21.2` or later,
+`metask-agentcore-<version>-x86_64-linux-gnu`) or a published Linux CLI release
+that ships `bin/metacodes-runner` (for example `0.18.1`): its glibc floor is
+low (`metacodes-runner` needs glibc 2.31 or earlier, the kernels 2.14). Images
+built on musl (Alpine) cannot run it.
 
 ```sh
-gh release download agentcore-v0.19.0 -R metask-ai/metacodes -p 'metask-agentcore-0.19.0-x86_64-linux-gnu.tar.gz'
-tar xzf metask-agentcore-0.19.0-x86_64-linux-gnu.tar.gz
+gh release download 0.18.1 -R metask-ai/metacodes -p 'metacodes-0.18.1-x86_64-linux-gnu.tar.gz'
+tar xzf metacodes-0.18.1-x86_64-linux-gnu.tar.gz
 ```
 
 ## Running a benchmark
@@ -72,7 +73,7 @@ PYTHONPATH=. harbor run \
   -d terminal-bench/terminal-bench-2-1 \
   -a bench.harbor.metacodes_agent:MetacodesAgent \
   -m deepseek/deepseek-v4-flash \
-  --ak bundle=/path/to/metask-agentcore-0.19.0-x86_64-linux-gnu \
+  --ak bundle=/path/to/metacodes-0.18.1-x86_64-linux-gnu \
   --ae 'DEEPSEEK_API_KEY=${DEEPSEEK_API_KEY}' \
   -k 5 -n 4
 ```

@@ -59,7 +59,7 @@ from bench.harbor.profiling import GATEWAY_CA, TRUST_BUNDLE, routed_config
 
 # Set instead of `--ak bundle=...` when every trial of a job uses one bundle.
 BUNDLE_ENV = "METACODES_HARBOR_BUNDLE"
-EXECUTABLE_ENV = "METACODES_HARBOR_EXECUTABLE"
+EXECUTABLE_ENV = cmd.EXECUTABLE_ENV
 
 live_concurrency.install(TrialQueue)
 
@@ -133,9 +133,7 @@ class MetacodesAgent(BaseInstalledAgent):
                 f"or set {BUNDLE_ENV}"
             )
         self._bundle = Path(bundle_path).expanduser().resolve()
-        self._executable = cmd.checked_executable(
-            executable or os.environ.get(EXECUTABLE_ENV) or cmd.DEFAULT_EXECUTABLE
-        )
+        self._executable = cmd.resolve_executable(executable)
         self._binary = cmd.remote_binary(self._executable)
         manifest = cmd.check_bundle(self._bundle, self._executable)
         self._bundle_version = cmd.bundle_version(manifest) or ""

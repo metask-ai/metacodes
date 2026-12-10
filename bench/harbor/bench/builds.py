@@ -35,7 +35,8 @@ except ImportError:
     fcntl = None
 
 from bench.harbor.bench import executors
-from bench.harbor.command import BundleError, bundle_version, check_bundle
+from bench.harbor.command import (BundleError, DEFAULT_EXECUTABLE, bundle_version, check_bundle, checked_executable,
+                                    resolve_executable)
 
 DEFAULT_REPO = "https://github.com/metask-ai/metacodes.git"
 TARGET = "x86_64-linux-gnu"
@@ -117,12 +118,18 @@ git checkout -q --detach "$COMMIT"
 
 RELEASE_SCRIPT = r"""
 export PATH="/opt/zig:/opt/lean/bin:$PATH"
-zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$work/kernels"
-pins=$(python3 scripts/kernel_pins.py "$work/kernels")
-zig build agentcore:bundle -Drelease-layout=true -Dtarget=x86_64-linux-gnu.2.31 -Doptimize=ReleaseSafe -Dlean-kernels=on $pins --prefix "$work/sdk"
-bundle=$(find "$work/sdk/agentcore" -mindepth 1 -maxdepth 1 -type d | head -n 1)
-test -n "$bundle"
-cp -a "$bundle/." /out/
+if [ -f build/agentcore.zig ] && grep -q "formal_kernel_sha256" build/agentcore.zig; then
+  zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$work/kernels"
+  pins=$(python3 scripts/kernel_pins.py "$work/kernels")
+  zig build agentcore:bundle -Drelease-layout=true -Dtarget=x86_64-linux-gnu.2.31 -Doptimize=ReleaseSafe -Dlean-kernels=on $pins --prefix "$work/sdk"
+  bundle=$(find "$work/sdk/agentcore" -mindepth 1 -maxdepth 1 -type d | head -n 1)
+  test -n "$bundle"
+  cp -a "$bundle/." /out/
+else
+  zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix /out
+  pins=$(python3 scripts/kernel_pins.py /out)
+  zig build release:verify -Drelease-layout=true -Doptimize=ReleaseSafe --prefix /out $pins -Dtarget=x86_64-linux-gnu.2.31
+fi
 """
 
 
@@ -152,9 +159,9 @@ def _record_path(unit):
     return unit.parent / (unit.name + ".json")
 
 
-def build_info(unit):
+def build_info(unit, executable=None):
     try:
-        check_bundle(unit)
+        check_bundle(unit, resolve_executable(executable))
         info = json.loads(_record_path(unit).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
@@ -177,15 +184,16 @@ def is_git_unit(path):
     return Path(path).name.startswith("metacodes-git-")
 
 
-def selectable(path, repo=None):
+def selectable(path, repo=None, executable=None):
     unit = Path(path)
     if not is_git_unit(unit):
         return True
-    info = build_info(unit)
+    selected = resolve_executable(executable)
+    info = build_info(unit, executable=selected)
     if not info or unit != unit_path(unit.parent.parent, info["commit"] or ""):
         return False
     try:
-        source = check_bundle(unit).get("source")
+        source = check_bundle(unit, selected).get("source")
     except BundleError:
         return False
     if not isinstance(source, dict) or source.get("commit") != info["commit"]:
@@ -193,10 +201,10 @@ def selectable(path, repo=None):
     return _verified_by(info, info["commit"], repo or DEFAULT_REPO)
 
 
-def provenance(path):
+def provenance(path, executable=None):
     if not is_git_unit(path):
         return None
-    info = build_info(Path(path))
+    info = build_info(Path(path), executable=executable)
     return {key: info[key] for key in ("commit", "source_id", "trust_policy")} if info else None
 
 
@@ -209,7 +217,8 @@ def frozen_problem(frozen, repo=None):
             or git.get("source_id") != source_id(repo or DEFAULT_REPO):
         return refusal
     try:
-        source = check_bundle(Path(frozen["bundle"])).get("source")
+        selected = checked_executable(frozen.get("executable") or DEFAULT_EXECUTABLE)
+        source = check_bundle(Path(frozen["bundle"]), selected).get("source")
     except ValueError:
         return refusal
     if not isinstance(source, dict) or source.get("commit") != git.get("commit"):
@@ -465,7 +474,7 @@ def _build(ref, bench_dir, cache_dir, repo, cancelled):
         if _run(argv + [image(), "bash", "-c", CHECKOUT_SCRIPT + RELEASE_SCRIPT], cancelled, name=name)[0]:
             raise BuildError(f"git 版本 {ref}（{commit[:12]}）编译失败，详见上方日志")
         try:
-            manifest = check_bundle(out)
+            manifest = check_bundle(out, resolve_executable())
         except ValueError as exc:
             raise BuildError(f"git 版本 {ref} 的产物不能用于 Bench：{exc}") from None
         _, committed_at = _git("show", "-s", "--format=%cI", commit, cwd=mirror)
@@ -593,7 +602,7 @@ def _fetch_unit(executor, remote_unit, unit, commit, repo, cancelled, popen):
         if process.wait():
             raise BuildError(f"从执行机器 {executor.name} 复制包失败：" + _last_line(stderr, repo))
         try:
-            manifest = check_bundle(staged / name)
+            manifest = check_bundle(staged / name, resolve_executable())
             info = json.loads((staged / record).read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise BuildError(f"执行机器 {executor.name} 上的包不能用于 Bench：{exc}") from None

@@ -10,6 +10,7 @@ Harbor's ``BaseInstalledAgent``.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 from pathlib import Path
@@ -21,6 +22,7 @@ from bench.harbor.profiling import channel_base
 # Where the bundle lands in the task container.  Outside the task's own tree
 # (`/app`, `/workspace`, ...) so a verifier diff never sees it.
 REMOTE_BUNDLE = "/opt/metacodes"
+EXECUTABLE_ENV = "METACODES_HARBOR_EXECUTABLE"
 EXECUTABLES = ("metacodes-runner", "metacodes")
 DEFAULT_EXECUTABLE = "metacodes-runner"
 REMOTE_BINARY = REMOTE_BUNDLE + "/bin/" + DEFAULT_EXECUTABLE
@@ -259,6 +261,11 @@ def checked_executable(name: str) -> str:
     if name not in EXECUTABLES:
         raise ValueError(f"unknown metacodes executable {name!r}: use one of {', '.join(EXECUTABLES)}")
     return name
+
+
+def resolve_executable(executable: Optional[str] = None, env: Optional[Mapping[str, str]] = None) -> str:
+    source = os.environ if env is None else env
+    return checked_executable(executable or source.get(EXECUTABLE_ENV) or DEFAULT_EXECUTABLE)
 
 
 def bundle_executables(executable: str = DEFAULT_EXECUTABLE) -> Tuple[str, ...]:

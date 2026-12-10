@@ -38,7 +38,7 @@ from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Optional
 
 from bench.harbor import gateway as gateway_script
-from bench.harbor.command import check_bundle
+from bench.harbor.command import DEFAULT_EXECUTABLE, check_bundle, resolve_executable
 from bench.harbor.bench import data, executors
 from bench.harbor.bench.executors import LocalExecutor, SshExecutor, display, shell_argv
 from bench import workbuddy
@@ -56,6 +56,7 @@ CROSS_TARGET = "x86_64-linux-gnu.2.31"     # its cli_target: glibc baseline
 SEMVER = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
 RELEASE = re.compile(rf"^{SEMVER}$")
 AGENTCORE_RELEASE = re.compile(rf"^agentcore-v({SEMVER})$")
+MIN_AGENTCORE_RELEASE = (0, 21, 2)
 ROSETTA = "${METACODES_BENCH_ROSETTA_DIR:-/Library/Apple/usr/libexec/oah/RosettaLinux}"
 COLIMA_DEFAULTS = {"emulation": "rosetta", "cpu": 4, "memory": 8, "disk": 100}
 # Docker on Colima: containers reach the Mac's loopback through the VM's
@@ -654,13 +655,14 @@ def release_base(s: Setup):
     return (s.options.get("release_base") or os.environ.get("METACODES_RELEASE_BASE") or RELEASE_BASE).rstrip("/")
 
 
-def download_release(s: Setup, version, bundles):
+def download_release(s: Setup, version, bundles, executable=None):
     """The verified Linux x86_64 release unit for `version`, unpacked."""
+    selected = resolve_executable(executable)
     name = release_name(version)
     final = bundles / name
     if final.is_dir():
         try:
-            check_bundle(final)
+            check_bundle(final, selected)
             s.log("已下载过 " + str(final))
             return final, None
         except ValueError:
@@ -670,7 +672,7 @@ def download_release(s: Setup, version, bundles):
     s.note_action(f"GET {base}/download/{version}/{name}.tar.gz，用 SHA256SUMS 校验后解压到 {final}")
     if s.dry_run:
         return final, None
-    return fetch_release(base, version, bundles, s.log)
+    return fetch_release(base, version, bundles, s.log, executable=selected)
 
 
 def is_release_tag(version):
@@ -684,7 +686,8 @@ def release_name(version):
     return f"metacodes-{version}-{LINUX_TARGET}"
 
 
-def fetch_release(base, version, bundles, log=lambda text: None):
+def fetch_release(base, version, bundles, log=lambda text: None, executable=None):
+    selected = resolve_executable(executable)
     name = release_name(version)
     final = bundles / name
     sums_url = f"{base}/download/{version}/metacodes-{version}-SHA256SUMS"
@@ -705,7 +708,7 @@ def fetch_release(base, version, bundles, log=lambda text: None):
         log(f"SHA-256 校验通过：{actual}")
         safe_extract(archive, work / "unpacked")
         root = unit_root(work / "unpacked")
-        manifest = check_bundle(root)
+        manifest = check_bundle(root, selected)
         target = manifest.get("target") or {}
         if target.get("id") != LINUX_TARGET:
             raise Failed("发行包目标不是 " + LINUX_TARGET)
@@ -721,16 +724,17 @@ _published_lock = threading.Lock()
 _published = {"url": None, "at": 0.0, "versions": []}
 
 
-def ensure_release(version, bundles):
+def ensure_release(version, bundles, executable=None):
+    selected = resolve_executable(executable)
     with _download_lock:
         final = bundles / release_name(version)
         try:
-            check_bundle(final)
+            check_bundle(final, selected)
             return final
         except ValueError:
             pass
         base = (os.environ.get("METACODES_RELEASE_BASE") or RELEASE_BASE).rstrip("/")
-        return fetch_release(base, version, bundles)[0]
+        return fetch_release(base, version, bundles, executable=selected)[0]
 
 
 def version_key(version):
@@ -738,9 +742,16 @@ def version_key(version):
     return tuple(int(part) for part in version.split(".")) if RELEASE.fullmatch(version) else ()
 
 
+def is_bench_agentcore_release(version):
+    return bool(isinstance(version, str) and AGENTCORE_RELEASE.fullmatch(version)
+                and version_key(version) >= MIN_AGENTCORE_RELEASE)
+
+
 def linux_release(release):
     tag = release["tag_name"]
     if release.get("draft") or release.get("prerelease") or not is_release_tag(tag):
+        return False
+    if AGENTCORE_RELEASE.fullmatch(tag) and not is_bench_agentcore_release(tag):
         return False
     return release_name(tag) + ".tar.gz" in {asset.get("name") for asset in release.get("assets") or []}
 
@@ -759,6 +770,10 @@ def published_releases() -> List[str]:
             versions = _published["versions"] if _published["url"] == url else []
         _published.update(url=url, at=time.monotonic(), versions=versions)
         return list(versions)
+
+
+def latest_agentcore_release() -> Optional[str]:
+    return next((version for version in published_releases() if is_bench_agentcore_release(version)), None)
 
 
 CHECKOUT_MARKER = "packages/runner/src/runner_main.zig"
@@ -810,6 +825,9 @@ def latest_release(s: Setup):
     override = s.options.get("base_release")
     if override:
         return override
+    agentcore = latest_agentcore_release()
+    if agentcore:
+        return agentcore
     s.log("GET " + RELEASE_API)
     try:
         tag = json.loads(fetch(RELEASE_API, timeout=30))["tag_name"]
@@ -825,7 +843,7 @@ def build_overlay(s: Setup, checkout, bundles):
     checkout's headless runner for Linux on top of the newest verified release
     unit, whose Lean kernels (built natively in CI) the runner pins."""
     base_version = latest_release(s)
-    base, _ = download_release(s, base_version, bundles)
+    base, _ = download_release(s, base_version, bundles, executable=DEFAULT_EXECUTABLE)
     # The checkout is on the workbench's machine, whatever the executor.
     try:
         done = s.run(["git", "-C", str(checkout), "rev-parse", "--short=12", "HEAD"], mutate=False)
@@ -855,25 +873,35 @@ def build_overlay(s: Setup, checkout, bundles):
     if done.returncode != 0:
         shutil.rmtree(staging, ignore_errors=True)
         raise Failed("交叉编译 Linux 发行包失败")
-    check_bundle(staging)
+    check_bundle(staging, DEFAULT_EXECUTABLE)
     shutil.rmtree(final, ignore_errors=True)
     staging.replace(final)
     return final, {"kind": "checkout-overlay", "base_release": base_version, "commit": commit}
 
 
 def step_bundle(s: Setup):
+    selected = resolve_executable()
     current = s.cfg.get("bundle")
     if current:
         try:
-            manifest = check_bundle(Path(current))
+            manifest = check_bundle(Path(current), selected)
             target = (manifest.get("target") or {}).get("id", "linux")
             return "ok", f"{current}（{target}）"
         except ValueError as exc:
             s.log("当前 bundle 不可用：" + str(exc))
     bundles = s.config_path.parent / "bundles"
-    version = (s.options.get("bundle_version") or (s.cfg.get("metacodes") or {}).get("version") or "").split("+")[0]
+    explicit = (s.options.get("bundle_version") or "").split("+")[0]
+    local_version = ((s.cfg.get("metacodes") or {}).get("version") or "").split("+")[0]
+    if explicit:
+        version = explicit
+    elif s.options.get("source"):
+        version = ""
+    elif local_version and not is_release_tag(local_version) and find_checkout(s) is not None:
+        version = ""
+    else:
+        version = latest_agentcore_release() or local_version
     if is_release_tag(version):
-        path, digest = download_release(s, version, bundles)
+        path, digest = download_release(s, version, bundles, executable=selected)
         source = {"kind": "release", "version": version, "target": LINUX_TARGET, "sha256": digest,
                   "url": f"{release_base(s)}/download/{version}/{release_name(version)}.tar.gz"}
     else:

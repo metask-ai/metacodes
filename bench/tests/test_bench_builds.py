@@ -210,7 +210,8 @@ class GitRefBuildTest(unittest.TestCase):
         self.assertEqual((unit / 'bin' / 'metacodes-runner').read_text(), first)
         self.assertEqual((info['ref'], info['commit'], info['version']), ('main', first, '0.0.0-dev+' + first[:12]))
         self.assertIn('zig build agentcore:bundle', builds.RELEASE_SCRIPT)
-        self.assertNotIn('release:verify', builds.RELEASE_SCRIPT)
+        self.assertIn('formal_kernel_sha256', builds.RELEASE_SCRIPT)
+        self.assertIn('zig build release:verify', builds.RELEASE_SCRIPT)
         build = self.builds_run()[0]
         self.assertIn('COMMIT=' + first, build)
         self.assertIn(builds.image(), build)
@@ -234,6 +235,61 @@ class GitRefBuildTest(unittest.TestCase):
         second = self.git('rev-parse', 'HEAD')
         self.assertEqual((self.build('main')[0] / 'bin' / 'metacodes-runner').read_text(), second)
         self.assertEqual(len(self.builds_run()), 2)
+
+    def test_release_script_selects_agentcore_or_legacy_branch_by_build_graph(self):
+        fake_bin = self.root / 'script-bin'
+        fake_bin.mkdir()
+        log_file = self.root / 'script-zig.log'
+        zig = fake_bin / 'zig'
+        zig.write_text(
+            '#!/bin/sh\n'
+            'echo "$*" >> "$ZIG_LOG"\n'
+            'prev=""\n'
+            'prefix=""\n'
+            'for arg in "$@"; do\n'
+            '  if [ "$prev" = "--prefix" ]; then prefix="$arg"; fi\n'
+            '  prev="$arg"\n'
+            'done\n'
+            'if [ "$1" = "build" ] && [ "$2" = "agentcore:bundle" ]; then\n'
+            '  mkdir -p "$prefix/agentcore/metask-agentcore-dev/bin"\n'
+            '  touch "$prefix/agentcore/metask-agentcore-dev/bin/metacodes-runner"\n'
+            'fi\n',
+            encoding='utf-8',
+        )
+        zig.chmod(0o755)
+        py = fake_bin / 'python3'
+        py.write_text('#!/bin/sh\necho "-Dformal-kernel-sha256=aaa -Dproject-kernel-sha256=bbb"\n', encoding='utf-8')
+        py.chmod(0o755)
+
+        def run_case(name, agentcore_zig_text):
+            case = self.root / name
+            src = case / 'src'
+            out = case / 'out'
+            work = case / 'work'
+            src.mkdir(parents=True)
+            out.mkdir(parents=True)
+            work.mkdir(parents=True)
+            if agentcore_zig_text is not None:
+                (src / 'build').mkdir()
+                (src / 'build' / 'agentcore.zig').write_text(agentcore_zig_text, encoding='utf-8')
+            log_file.write_text('', encoding='utf-8')
+            script = builds.RELEASE_SCRIPT.replace('/out', str(out))
+            env = {**os.environ, 'PATH': f'{fake_bin}:{os.environ["PATH"]}', 'ZIG_LOG': str(log_file), 'work': str(work)}
+            done = subprocess.run(['bash', '-euo', 'pipefail', '-c', script], cwd=src, env=env, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return log_file.read_text(encoding='utf-8').splitlines(), out
+
+        agentcore_calls, agentcore_out = run_case('case-agentcore', 'formal_kernel_sha256: ?[]const u8,\n')
+        self.assertTrue(any('agentcore:bundle' in line for line in agentcore_calls), agentcore_calls)
+        self.assertFalse(any('release:verify' in line for line in agentcore_calls), agentcore_calls)
+        self.assertTrue((agentcore_out / 'bin' / 'metacodes-runner').is_file())
+
+        legacy_calls, _ = run_case('case-legacy-agentcore', 'pub fn add() void {}\n')
+        self.assertTrue(any('release:verify' in line for line in legacy_calls), legacy_calls)
+        self.assertFalse(any('agentcore:bundle' in line for line in legacy_calls), legacy_calls)
+
+        ancient_calls, _ = run_case('case-no-agentcore', None)
+        self.assertTrue(any('release:verify' in line for line in ancient_calls), ancient_calls)
 
     def remote_executor(self):
         home = self.root / 'remote-home'

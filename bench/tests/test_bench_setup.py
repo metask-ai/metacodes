@@ -692,6 +692,47 @@ class LocalSetupTest(SetupFixture):
         self.assertEqual(cfg["bundle_source"]["sha256"], digest)
         self.assertTrue(cfg["bundle_source"]["url"].endswith("/download/agentcore-v9.9.9/metask-agentcore-9.9.9-x86_64-linux-gnu.tar.gz"))
 
+    def test_release_admission_filters_pre_kernel_agentcore_and_prefers_kernel_agentcore_by_default(self):
+        self.assertFalse(setup.linux_release({
+            "tag_name": "agentcore-v0.21.1",
+            "assets": [{"name": "metask-agentcore-0.21.1-x86_64-linux-gnu.tar.gz"}],
+        }))
+        self.assertTrue(setup.linux_release({
+            "tag_name": "agentcore-v0.21.2",
+            "assets": [{"name": "metask-agentcore-0.21.2-x86_64-linux-gnu.tar.gz"}],
+        }))
+        agentcore_release, digest = release_fixture(self.root / "agentcore-default", version="agentcore-v0.21.2")
+        self.addCleanup(agentcore_release.server_close)
+        self.addCleanup(agentcore_release.shutdown)
+        base = f"http://127.0.0.1:{agentcore_release.server_port}"
+        (self.root / "agentcore-default" / "site" / "releases.json").write_text(json.dumps([
+            {"tag_name": "agentcore-v0.21.2", "assets": [{"name": "metask-agentcore-0.21.2-x86_64-linux-gnu.tar.gz"}]},
+            {"tag_name": "agentcore-v0.21.1", "assets": [{"name": "metask-agentcore-0.21.1-x86_64-linux-gnu.tar.gz"}]},
+            {"tag_name": "0.18.1", "assets": [{"name": "metacodes-0.18.1-x86_64-linux-gnu.tar.gz"}]},
+        ]))
+        with patch.dict(os.environ, {"METACODES_RELEASES_API": base + "/releases.json",
+                                     "METACODES_RELEASE_BASE": base}):
+            self.assertEqual(setup.published_releases(), ["agentcore-v0.21.2", "0.18.1"])
+            self.assertEqual(setup.latest_release(types.SimpleNamespace(options={}, log=lambda _text: None)),
+                             "agentcore-v0.21.2")
+            progress = setup.run_setup(self.config)
+        self.assertEqual(self.step(progress, "bundle")["status"], "done", self.step(progress, "bundle"))
+        cfg = self.cfg()
+        self.assertEqual(Path(cfg["bundle"]), self.state / "bench/bundles/metask-agentcore-0.21.2-x86_64-linux-gnu")
+        self.assertEqual(cfg["bundle_source"]["version"], "agentcore-v0.21.2")
+        self.assertEqual(cfg["bundle_source"]["sha256"], digest)
+
+    def test_remote_spec_carries_pinned_executable(self):
+        relay = executors.parse({"kind": "ssh", "name": "gpu", "host": "gpu", "user": "dev"})
+        spec = {"name": "r", "model": "tokenjoy/test-model", "bundle": "/tmp/bundle", "executable": "metacodes",
+                "jobs_dir": str(self.root / "jobs"), "dataset_args": ["-d", "terminal-bench@2.1"], "tasks": ["fix-git"],
+                "key_env": "METASK_API_KEY", "attempts": 1, "concurrency": 1, "executor": relay.spec()}
+        run = executors.RemoteRun(spec, log=lambda _text: None)
+        argv = run.remote_spec()["argv"]
+        self.assertIn("executable=metacodes", argv)
+        default_run = executors.RemoteRun({k: v for k, v in spec.items() if k != "executable"}, log=lambda _text: None)
+        self.assertIn("executable=metacodes-runner", default_run.remote_spec()["argv"])
+
     def test_mac_vm_without_nested_virtualization_fails_before_installing(self):
         os.environ["FAKE_HV_SUPPORT"] = "0"
         progress = setup.run_setup(self.config)

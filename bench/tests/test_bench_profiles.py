@@ -1362,6 +1362,7 @@ class ProfileTest(unittest.TestCase):
         asset = {'name': 'metask-agentcore-9.9.9-x86_64-linux-gnu.tar.gz'}
         (self.root / 'agentcore-release' / 'site' / 'releases.json').write_text(json.dumps([
             {'tag_name': 'agentcore-v9.9.9', 'assets': [asset]},
+            {'tag_name': 'agentcore-v0.21.1', 'assets': [{'name': 'metask-agentcore-0.21.1-x86_64-linux-gnu.tar.gz'}]},
             {'tag_name': 'agentcore-v9.9.8', 'assets': [{'name': 'metask-agentcore-9.9.8-aarch64-macos.tar.gz'}]}]))
         env = patch.dict(os.environ, {'METACODES_RELEASES_API': base + '/releases.json',
                                       'METACODES_RELEASE_BASE': base})
@@ -1374,15 +1375,62 @@ class ProfileTest(unittest.TestCase):
                     for b in self.client.request('api/workbench')['bundles']]
 
         self.assertIn((name, 'agentcore-v9.9.9', 'release', 'agentcore-v9.9.9', False), listed())
+        self.assertNotIn('metask-agentcore-0.21.1-x86_64-linux-gnu', [entry[0] for entry in listed()])
         created = self.client.request('api/profiles/run', self.request(bundle=name))
         frozen = Path(created['metacodes']['bundle'])
         self.assertEqual(created['metacodes']['source_bundle'], str(self.root / 'bundles' / name))
         self.assertEqual(created['metacodes']['release'], '9.9.9')
+        self.assertEqual(created['metacodes']['executable'], 'metacodes-runner')
         self.assertEqual(created['metacodes']['binary_sha256'],
                          hashlib.sha256((frozen / 'bin' / 'metacodes-runner').read_bytes()).hexdigest())
         self.assertFalse((frozen / 'bin' / 'metacodes').exists())
         self.assertIn((name, 'agentcore-v9.9.9', 'release', 'agentcore-v9.9.9', True), listed())
         self.assertEqual(sum(1 for entry in listed() if entry[0] == name), 1)
+
+    def test_profile_executable_pinning_matches_frozen_digest_and_harbor_argv(self):
+        self.manager.profiles.stop()
+        self.manager.profiles._thread.join(5)
+        dual = self.root / 'bundles' / 'metacodes-0.18.1-x86_64-linux-gnu'
+        shutil.copytree(self.root / 'bundle', dual)
+        (dual / 'bin' / 'metacodes-runner').write_bytes(b'#!/bin/sh\necho runner-binary\n')
+        (dual / 'bin' / 'metacodes-runner').chmod(0o755)
+        (dual / 'bin' / 'metacodes').write_bytes(b'#!/bin/sh\necho cli-binary\n')
+        (dual / 'bin' / 'metacodes').chmod(0o755)
+        runner_profile = self.client.request('api/profiles/run', self.request(bundle=dual.name))
+        self.assertEqual(runner_profile['metacodes']['executable'], 'metacodes-runner')
+        self.assertEqual(runner_profile['metacodes']['binary_sha256'],
+                         hashlib.sha256((dual / 'bin' / 'metacodes-runner').read_bytes()).hexdigest())
+        with patch.dict(os.environ, {'METACODES_HARBOR_EXECUTABLE': 'metacodes'}):
+            cli_profile = self.client.request('api/profiles/run', self.request(bundle=dual.name))
+            self.assertNotEqual(cli_profile['id'], runner_profile['id'])
+            self.assertEqual(cli_profile['metacodes']['executable'], 'metacodes')
+            self.assertEqual(cli_profile['metacodes']['binary_sha256'],
+                             hashlib.sha256((dual / 'bin' / 'metacodes').read_bytes()).hexdigest())
+            self.manager.profiles.advance()
+        runner_done = self.wait_profile(runner_profile['id'])
+        cli_done = self.wait_profile(cli_profile['id'])
+        for item in runner_done['items']:
+            argv = json.loads((self.manager.jobs_dir / item['run'] / 'argv.json').read_text())
+            self.assertIn('executable=metacodes-runner', argv)
+        for item in cli_done['items']:
+            argv = json.loads((self.manager.jobs_dir / item['run'] / 'argv.json').read_text())
+            self.assertIn('executable=metacodes', argv)
+
+        cli_only = self.root / 'bundles' / 'metacodes-0.15.0-x86_64-linux-gnu'
+        shutil.copytree(dual, cli_only)
+        (cli_only / 'bin' / 'metacodes-runner').unlink()
+        self.assertNotIn(cli_only.name, [b['id'] for b in self.client.request('api/workbench')['bundles']])
+        with patch.dict(os.environ, {'METACODES_HARBOR_EXECUTABLE': 'metacodes'}):
+            self.assertIn(cli_only.name, [b['id'] for b in self.client.request('api/workbench')['bundles']])
+            created = self.client.request('api/profiles/run', self.request(bundle=cli_only.name))
+        self.assertEqual(created['metacodes']['executable'], 'metacodes')
+        self.assertEqual(created['metacodes']['binary_sha256'],
+                         hashlib.sha256((cli_only / 'bin' / 'metacodes').read_bytes()).hexdigest())
+        done = self.wait_profile(created['id'])
+        self.assertEqual(done['status'], 'finished', done)
+        for item in done['items']:
+            argv = json.loads((self.manager.jobs_dir / item['run'] / 'argv.json').read_text())
+            self.assertIn('executable=metacodes', argv)
 
     def test_git_bundle_is_offered_only_while_its_repository_is_configured(self):
         unit = self.git_unit('a' * 40, 'https://example.com/fork.git')
@@ -1439,8 +1487,8 @@ class ProfileTest(unittest.TestCase):
         original = self.root / 'bundles' / unit
         build_info = builds.build_info
 
-        def archive_after_read(path):
-            info = build_info(path)
+        def archive_after_read(path, *args, **kwargs):
+            info = build_info(path, *args, **kwargs)
             if path == original and info:
                 original.rename(archive / unit)
                 record = original.with_suffix('.json')
