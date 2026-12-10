@@ -778,6 +778,10 @@ an unpinned kernel or daemon may be absent. `metacodes terminal-setup
 or a VS Code build's `keybindings.json` after a backup, and `--restore` undoes
 it; it exits 0 when the terminal is set up or needs nothing, 1 when it left the
 terminal alone or the change failed ([TERMINAL_SETUP.md](TERMINAL_SETUP.md)).
+In the interactive prompt of both interfaces Enter and Ctrl+M submit, and
+Shift+Enter (where the terminal reports it), Ctrl+J and a `\` before Enter
+start a new line; a line feed written to the terminal is a line break, not a
+submit. Piped input and a dumb terminal are read line by line.
 `METACODES_NO_KEYBOARD_ENHANCEMENT` (any value) keeps the interactive TUI from
 turning on the Kitty keyboard protocol and xterm modifyOtherKeys in any
 terminal, and from asking the terminal about them at startup

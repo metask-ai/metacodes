@@ -581,6 +581,30 @@ fn check7_multiline_paste_arrives_in_one_piece() {
     assert_eq!(s.draft_lines(), [""]);
 }
 
+#[test]
+fn check7_line_feeds_pasted_without_markers_stay_one_draft() {
+    let mut s = start("user hi\n", 80, 24);
+    s.send(b"lf alpha\nlf beta\nlf gamma\n");
+    s.wait_for("unbracketed line feeds", |s| s.draft_lines().len() == 4);
+    s.settle(Duration::from_millis(150));
+    assert_eq!(s.draft_lines(), ["lf alpha", "lf beta", "lf gamma", ""]);
+    assert!(
+        !transcript_rows(&s).iter().any(|l| l.starts_with("❯ lf")),
+        "{}",
+        s.dump()
+    );
+
+    s.send(ENTER);
+    s.wait_for("submitted as one message", |s| {
+        transcript_rows(s).iter().any(|l| l == "❯ lf alpha")
+    });
+    let lines = transcript_rows(&s);
+    let at = lines.iter().position(|l| l == "❯ lf alpha").unwrap();
+    assert_eq!(lines[at + 1], "  lf beta");
+    assert_eq!(lines[at + 2], "  lf gamma");
+    assert_eq!(s.draft_lines(), [""]);
+}
+
 fn strip_escapes(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut i = 0;
