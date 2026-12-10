@@ -10,6 +10,8 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+## 0.18.1 — 2026-12-10
+
 A bug-fix release, with a few small additions. On Windows the default
 interface now scrolls back through the conversation with the mouse wheel,
 copies on a drag, pastes on a right-click and draws in colour, all of which
