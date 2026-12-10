@@ -670,6 +670,8 @@ pub const App = struct {
     lsp_service: ?*@import("metacodes-internal").lsp.service.Service = null,
     /// Session transcript writer；失败初始化则保持 null（日志落盘 fallback）
     transcript_writer: ?transcript.Writer = null,
+    borrowed_session_dir: ?[]u8 = null,
+    transcript_conflict: ?@import("metacodes-internal").core.session_lock.LockHolder = null,
     /// `sessionDir()` published for other threads (web `GET /spans`); kept in
     /// step with `transcript_writer` by `publishSessionDir`.
     session_dir_cell: @import("metacodes-internal").telemetry.store.DirCell = .{},
@@ -1267,7 +1269,11 @@ pub const App = struct {
         // A new unbound session makes no session directory (#484): nothing
         // can happen in it worth keeping until a route binds, which opens the
         // writer then (`adoptBoundRoute`). A resumed one reopens its own.
-        if (bound or config.session_id != null) app.initTranscriptWriter() catch |err| {
+        if (config.teammate_name.len > 0) {
+            app.initBorrowedSessionDir() catch |err| {
+                @import("metacodes-internal").util.log.warn("transcript", "borrowed session dir failed: {s}", .{@errorName(err)});
+            };
+        } else if (bound or config.session_id != null) app.initTranscriptWriter() catch |err| {
             @import("metacodes-internal").util.log.warn("transcript", "init failed: {s} (session will not persist)", .{@errorName(err)});
         };
 
@@ -1699,7 +1705,7 @@ pub const App = struct {
     /// a session-scoped choice and the first turn have somewhere to persist.
     fn adoptBoundRoute(app: *App, origin: route_state_mod.CredentialOrigin) void {
         app.route_state = .{ .bound = origin };
-        if (app.transcript_writer == null) app.initTranscriptWriter() catch |err| {
+        if (app.transcript_writer == null and app.borrowed_session_dir == null) app.initTranscriptWriter() catch |err| {
             @import("metacodes-internal").util.log.warn("transcript", "init failed: {s} (session will not persist)", .{@errorName(err)});
         };
     }
@@ -2743,6 +2749,8 @@ pub const App = struct {
         // Swarm:abort+join 全 teammate → free（必须早于共享资源释放，同 agent_jobs 理由）。
         app.swarm.deinit();
         if (app.transcript_writer) |*w| w.deinit();
+        if (app.borrowed_session_dir) |dir| app.allocator.free(dir);
+        app.borrowed_session_dir = null;
         app.handed_off_sessions.deinit(app.allocator);
         app.api_client.deinit();
         app.resetApiKeyCatalog(.off);
@@ -3974,8 +3982,8 @@ pub const App = struct {
     /// where there is nothing to resume into.
     fn sessionSelectionStore(app: *App) ?provider_config_store.Store {
         if (app.session_selection_dir) |dir| return provider_config_store.Store.initSessionFile(app.allocator, dir) catch null;
-        const writer = app.transcript_writer orelse return null;
-        return provider_config_store.Store.initSessionFile(app.allocator, writer.dir) catch null;
+        const dir = app.sessionDir() orelse return null;
+        return provider_config_store.Store.initSessionFile(app.allocator, dir) catch null;
     }
 
     pub fn setSessionSelectionDir(app: *App, dir: []const u8) error{OutOfMemory}!void {
@@ -4641,6 +4649,9 @@ pub const App = struct {
         app.swarm.session = app.session_id;
         if (app.transcript_writer) |*w| w.deinit();
         app.transcript_writer = null;
+        if (app.borrowed_session_dir) |dir| app.allocator.free(dir);
+        app.borrowed_session_dir = null;
+        app.transcript_conflict = null;
         app.publishSessionDir();
         // An unbound session opens its directory when a route binds (#484).
         if (app.route_state == .bound) app.initTranscriptWriter() catch |err| {
@@ -4717,18 +4728,47 @@ pub const App = struct {
     /// known, so close that writer and reopen the exact parent directory before
     /// the first turn is persisted.
     pub fn adoptSessionIdentity(app: *App, session: @import("metacodes-internal").core.session_id.SessionId) !void {
-        if (std.mem.eql(u8, app.session_id.asSlice(), session.asSlice())) return;
+        if (std.mem.eql(u8, app.session_id.asSlice(), session.asSlice()) and app.transcript_writer == null) return;
         if (app.transcript_writer) |*w| w.deinit();
         app.transcript_writer = null;
+        if (app.borrowed_session_dir) |dir| app.allocator.free(dir);
+        app.borrowed_session_dir = null;
+        app.transcript_conflict = null;
         app.publishSessionDir();
         app.resetSessionToolState();
         app.session_id = session;
         app.permission_ctx.session = session;
         app.swarm.session = session;
-        app.initTranscriptWriter() catch |err| {
-            @import("metacodes-internal").util.log.warn("transcript", "adopt session writer failed: {s}", .{@errorName(err)});
+        app.initBorrowedSessionDir() catch |err| {
+            @import("metacodes-internal").util.log.warn("transcript", "adopt session dir failed: {s}", .{@errorName(err)});
             return err;
         };
+    }
+
+    pub fn releaseTranscriptWriterForAbi(app: *App) void {
+        if (app.transcript_writer) |*w| {
+            const copied = app.allocator.dupe(u8, w.dir) catch null;
+            w.deinit();
+            app.transcript_writer = null;
+            if (app.borrowed_session_dir) |prev| app.allocator.free(prev);
+            app.borrowed_session_dir = copied;
+            app.publishSessionDir();
+        }
+    }
+
+    fn initBorrowedSessionDir(app: *App) !void {
+        const state_dir = app.stateRoot();
+        if (state_dir.len == 0) return error.NoHome;
+
+        const cwd = try @import("metacodes-internal").util.fs.getCwd(app.allocator);
+        defer app.allocator.free(cwd);
+
+        const dir = try transcript.sessionDir(app.allocator, .{ .path = state_dir }, cwd, app.session_id);
+        errdefer app.allocator.free(dir);
+        try @import("metacodes-internal").util.fs.mkdirParents(dir);
+        if (app.borrowed_session_dir) |prev| app.allocator.free(prev);
+        app.borrowed_session_dir = dir;
+        app.publishSessionDir();
     }
 
     fn initTranscriptWriter(app: *App) !void {
@@ -4738,10 +4778,20 @@ pub const App = struct {
         const cwd = try @import("metacodes-internal").util.fs.getCwd(app.allocator);
         defer app.allocator.free(cwd);
 
-        // session_id 传入,使 transcript 目录名 == App.session_id(统一,不再两个独立 gen)。
-        const w = try transcript.Writer.init(app.allocator, cwd, .{ .path = state_dir }, app.activeModel(), app.session_id);
+        var holder: @import("metacodes-internal").core.session_lock.LockHolder = .none;
+        const w = transcript.Writer.initWithHolder(app.allocator, cwd, .{ .path = state_dir }, app.activeModel(), app.session_id, &holder) catch |err| {
+            if (err == error.SessionAlreadyOpen) app.transcript_conflict = holder;
+            return err;
+        };
+        if (app.borrowed_session_dir) |prev| app.allocator.free(prev);
+        app.borrowed_session_dir = null;
+        app.transcript_conflict = null;
         app.transcript_writer = w;
         app.publishSessionDir();
+    }
+
+    pub fn describeTranscriptConflict(app: *const App, buf: []u8) []const u8 {
+        return @import("metacodes-internal").core.session_lock.describeConflict(buf, app.transcript_conflict orelse .none);
     }
 
     /// Copy `sessionDir()` into `session_dir_cell`. Call after every change
@@ -4789,19 +4839,17 @@ pub const App = struct {
     /// prints the result, as `/resume` does). Leaves the App unchanged on error.
     pub fn resumePersistedConversation(app: *App) !ResumedConversation {
         std.debug.assert(app.conversation.len() == 0);
+        if (app.transcript_conflict != null) return error.SessionAlreadyOpen;
         const writer = if (app.transcript_writer) |*w| w else return error.NoSessionDir;
         if (!app.hasPersistedTranscript()) return error.TranscriptNotFound;
 
         var staged = Conversation.init(app.allocator);
         errdefer staged.deinit();
-        try transcript.loadTranscript(&staged, writer.dir, app.allocator);
-        const dir_owned = try app.allocator.dupe(u8, writer.dir);
-        // Nothing below fails: switch to the restored conversation and its writer.
+        try transcript.loadTranscriptForResume(&staged, writer.dir, app.allocator, &writer.session_lock);
         app.conversation.deinit();
         app.conversation = staged;
-        writer.deinit();
-        writer.* = transcript.Writer.openExisting(app.allocator, dir_owned, app.activeModel(), app.conversation.len());
-        app.loadGoalFromSessionDir(dir_owned);
+        writer.resetForResumed(app.activeModel(), app.conversation.len());
+        app.loadGoalFromSessionDir(writer.dir);
         const route = app.restoreSessionRoute();
         if (route == .unavailable) {
             @import("metacodes-internal").util.log.warn("session", "stored model route of session {s} is unavailable ({s}); the current route is kept", .{ app.session_id.asSlice(), @errorName(route.unavailable) });
@@ -4873,7 +4921,7 @@ pub const App = struct {
     /// 当前 session 目录(transcript.jsonl / suspend.json 所在)。无 writer → null。
     pub fn sessionDir(app: *App) ?[]const u8 {
         if (app.transcript_writer) |*w| return w.dir;
-        return null;
+        return app.borrowed_session_dir;
     }
 
     /// 计算本 session 的 memdir 绝对路径(通道 B)+ mkdir + 挂权限豁免。

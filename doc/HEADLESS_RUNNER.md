@@ -38,9 +38,10 @@ code.
 ([release/LAYOUT.md](../release/LAYOUT.md)); `release:verify` checks that its
 `--version --json` is byte-identical to the CLI's.
 
-Bench selects it per job: `--ak executable=metacodes-runner` on the Harbor
-agent, or `METACODES_HARBOR_EXECUTABLE=metacodes-runner`; the default is
-still `metacodes`. The adapter smoke takes the same choice,
+Bench defaults to `metacodes-runner` (AgentCore bundle or CLI release bundle)
+and still allows selecting `metacodes` per job via `--ak executable=metacodes`
+on the Harbor agent or `METACODES_HARBOR_EXECUTABLE=metacodes`. The adapter
+smoke takes the same choice,
 `python3 -m bench.harbor.smoke --bundle <prefix> --executable metacodes-runner`.
 
 ## Command line

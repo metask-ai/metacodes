@@ -764,7 +764,7 @@ metacodes-core.agent_session.RestoredSessionState.conversation: *Conversation
 metacodes-core.agent_session.RestoredSessionState.take_conversation: bool = false
 metacodes-core.agent_session.RestoredSessionState.read_after_register: ?struct { ctx: *anyopaque, read: *const fn (*anyopaque, *Conversation) ReadError!void, } = null
 metacodes-core.agent_session.RestoredSessionState.goal: ?*const goal_mod.Goal = null
-metacodes-core.agent_session.RestoredSessionState.ReadError: const = error{ OutOfMemory, TranscriptNotFound, TranscriptExists, SuspendedPermissionModeMismatch, SuspendedModelMismatch, WriteFailed, NoSpaceLeft, ReadFailed, Overflow, InvalidCharacter, LockBusy, PathTooLong, NoParentDir, AccessDenied, NoSpace, OpenFailed, TranscriptTooLarge, TranscriptLineTooLarge, UnexpectedToken, InvalidNumber, InvalidEnumTag, DuplicateField, UnknownField, MissingField, LengthMismatch, SyntaxError, UnexpectedEndOfInput, BufferUnderrun, ValueTooLong, InvalidTranscript, WithdrawnDocumentBlock, SyncFailed, RenameFailed, OverlappingItems, }
+metacodes-core.agent_session.RestoredSessionState.ReadError: const = error{ OutOfMemory, TranscriptNotFound, TranscriptExists, SuspendedPermissionModeMismatch, SuspendedModelMismatch, WriteFailed, NoSpaceLeft, ReadFailed, Overflow, InvalidCharacter, LockBusy, SessionAlreadyOpen, SessionLockFailed, PathTooLong, NoParentDir, AccessDenied, NoSpace, OpenFailed, TranscriptTooLarge, TranscriptLineTooLarge, UnexpectedToken, InvalidNumber, InvalidEnumTag, DuplicateField, UnknownField, MissingField, LengthMismatch, SyntaxError, UnexpectedEndOfInput, BufferUnderrun, ValueTooLong, InvalidTranscript, WithdrawnDocumentBlock, SyncFailed, RenameFailed, OverlappingItems, }
 metacodes-core.agent_session.CheckpointLease: struct
 metacodes-core.agent_session.CheckpointLease.session: ?*AgentSession
 metacodes-core.agent_session.CheckpointLease.session_id: SessionId
@@ -4527,8 +4527,13 @@ metacodes-core.transcript.Writer.seen_shrink_epoch: u64 = 0
 metacodes-core.transcript.Writer.model: []const u8
 metacodes-core.transcript.Writer.needs_repair: bool = false
 metacodes-core.transcript.Writer.flush_mutex: sync.Mutex = .{}
+metacodes-core.transcript.Writer.session_lock: session_lock.SessionLock = .{}
 metacodes-core.transcript.Writer.init: fn init( allocator: std.mem.Allocator, cwd: []const u8, state_root: StateRoot, model: []const u8, sid: SessionId, ) !Writer
-metacodes-core.transcript.Writer.openExisting: fn openExisting( allocator: std.mem.Allocator, dir_owned: []const u8, model: []const u8, already_flushed: usize, ) Writer
+metacodes-core.transcript.Writer.initWithHolder: fn initWithHolder( allocator: std.mem.Allocator, cwd: []const u8, state_root: StateRoot, model: []const u8, sid: SessionId, lock_holder_out: ?*session_lock.LockHolder, ) !Writer
+metacodes-core.transcript.Writer.openExisting: fn openExisting( allocator: std.mem.Allocator, dir_owned: []const u8, model: []const u8, already_flushed: usize, ) !Writer
+metacodes-core.transcript.Writer.openExistingWithHolder: fn openExistingWithHolder( allocator: std.mem.Allocator, dir_owned: []const u8, model: []const u8, already_flushed: usize, lock_holder_out: ?*session_lock.LockHolder, ) !Writer
+metacodes-core.transcript.Writer.openExistingWithLock: fn openExistingWithLock( allocator: std.mem.Allocator, dir_owned: []const u8, model: []const u8, already_flushed: usize, held_lock: session_lock.SessionLock, ) Writer
+metacodes-core.transcript.Writer.resetForResumed: fn resetForResumed(self: *Writer, model: []const u8, already_flushed: usize) void
 metacodes-core.transcript.Writer.deinit: fn deinit(self: *Writer) void
 metacodes-core.transcript.Writer.rewriteOnNextFlush: fn rewriteOnNextFlush(self: *Writer) void
 metacodes-core.transcript.Writer.flush: fn flush(self: *Writer, conversation: *const Conversation) void
@@ -4563,6 +4568,7 @@ metacodes-core.transcript.Claim.appendMissing: fn appendMissing(self: *Claim, mo
 metacodes-core.transcript.Claim.writeMeta: fn writeMeta(self: *Claim, model: []const u8, conversation: *const Conversation) !void
 metacodes-core.transcript.ensureLoadable: fn ensureLoadable(gpa: std.mem.Allocator, messages: []const msg_mod.Message) error{ SessionTooLarge, OutOfMemory }!void
 metacodes-core.transcript.loadTranscript: fn loadTranscript(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator) !void
+metacodes-core.transcript.loadTranscriptForResume: fn loadTranscriptForResume(conversation: *Conversation, session_dir: []const u8, allocator: std.mem.Allocator, held: *const session_lock.SessionLock) !void
 metacodes-core.transcript.parseMessageJson: fn parseMessageJson(json: []const u8, allocator: std.mem.Allocator) !msg_mod.Message
 metacodes-core.transcript.SessionListEntry: struct
 metacodes-core.transcript.SessionListEntry.id: []const u8
@@ -4575,6 +4581,33 @@ metacodes-core.transcript.listSessions: fn listSessions(cwd: []const u8, state_r
 metacodes-core.transcript.findSession: fn findSession(list: []const SessionListEntry, query: []const u8) ?*const SessionListEntry
 metacodes-core.transcript.freeSessionList: fn freeSessionList(list: []SessionListEntry, allocator: std.mem.Allocator) void
 metacodes-core.transcript.deleteSession: fn deleteSession( allocator: std.mem.Allocator, state_root: StateRoot, cwd: []const u8, id: SessionId, ) DeleteError!void
+metacodes-core.session_lock: file
+metacodes-core.session_lock.FILE_NAME: const = "session.lock"
+metacodes-core.session_lock.AcquireError: const = error{ SessionAlreadyOpen, SessionLockFailed, PathTooLong, NoParentDir, AccessDenied, }
+metacodes-core.session_lock.RemovalError: const = AcquireError || error{OutOfMemory}
+metacodes-core.session_lock.LockHolder: union(enum)
+metacodes-core.session_lock.LockHolder.none
+metacodes-core.session_lock.LockHolder.unknown
+metacodes-core.session_lock.LockHolder.process: struct { pid: i64, acquired_wall_ns: i128, }
+metacodes-core.session_lock.describeConflict: fn describeConflict(buf: []u8, holder: LockHolder) []const u8
+metacodes-core.session_lock.SessionLock: struct
+metacodes-core.session_lock.SessionLock.fd: pfs.Fd = pfs.invalid_fd
+metacodes-core.session_lock.SessionLock.owner_pid: i32 = 0
+metacodes-core.session_lock.SessionLock.directory_digest: [32]u8 = @splat(0)
+metacodes-core.session_lock.SessionLock.acquire: fn acquire(session_dir: []const u8) AcquireError!SessionLock
+metacodes-core.session_lock.SessionLock.acquireWithHolder: fn acquireWithHolder(session_dir: []const u8, holder_out: ?*LockHolder) AcquireError!SessionLock
+metacodes-core.session_lock.SessionLock.isHeldFor: fn isHeldFor(self: *const SessionLock, session_dir: []const u8) bool
+metacodes-core.session_lock.SessionLock.isHeld: fn isHeld(self: SessionLock) bool
+metacodes-core.session_lock.SessionLock.release: fn release(self: *SessionLock) void
+metacodes-core.session_lock.RemovalLock: struct
+metacodes-core.session_lock.RemovalLock.lock: SessionLock
+metacodes-core.session_lock.RemovalLock.path: [:0]u8
+metacodes-core.session_lock.RemovalLock.allocator: std.mem.Allocator
+metacodes-core.session_lock.RemovalLock.created: bool
+metacodes-core.session_lock.RemovalLock.acquireForRemoval: fn acquireForRemoval(allocator: std.mem.Allocator, session_dir: []const u8) RemovalError!RemovalLock
+metacodes-core.session_lock.RemovalLock.giveUp: fn giveUp(self: *RemovalLock) void
+metacodes-core.session_lock.RemovalLock.disown: fn disown(self: *RemovalLock) void
+metacodes-core.session_lock.RemovalLock.deinit: fn deinit(self: *RemovalLock) void
 metacodes-core.event_journal: file
 metacodes-core.event_journal.DEFAULT_MAX_LINES: const usize = 20_000
 metacodes-core.event_journal.DEFAULT_MAX_BYTES: const usize = 16 * 1024 * 1024

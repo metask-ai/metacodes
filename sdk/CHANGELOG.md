@@ -135,7 +135,10 @@ empty `### Migration`.
 - A recording restore (`initialize` with `restore_config` and
   `restore_transcript = 1`) can now answer `BUSY`: another process held the
   saved session's transcript lock past the retries. Nothing was written;
-  retry later. `STATUS_CHECKPOINT_SUPERSEDED` (35) is new: the saved
+  retry later. It answers `LOGICAL_SESSION_CONFLICT`, naming the holder's
+  process, when the session is open elsewhere (another process or Runtime
+  holds its exclusive session lock), before it reads or writes the
+  transcript; close the session there and retry. `STATUS_CHECKPOINT_SUPERSEDED` (35) is new: the saved
   transcript is neither the checkpoint's conversation nor a prefix of it,
   usually because the session went on after the checkpoint (more turns, a
   rewind and a turn, a compaction), or because its last record is incomplete

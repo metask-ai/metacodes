@@ -336,7 +336,10 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
    `sh <checkout>/scripts/install.sh --dev --source <checkout> --prefix
    <prefix> --no-link [--no-sdk] [--allow-downgrade] [--verbose]`, with stdin
    closed, output relayed, and the environment inherited (it needs `zig`,
-   `python3` and `elan` on `PATH`, as `--dev` always has). The script prints
+   `python3` and `elan` on `PATH`, as `--dev` always has; with `cargo` on
+   `PATH` it builds the Rust interface into the unit too, and without it,
+   or when that build fails, says in one line that the rebuilt install has
+   only the built-in interface and still exits 0). The script prints
    one line a build step and writes the build output to
    `<checkout>/zig-out/dev-unit.log`; a failed step prints the last 40 lines
    of that log and its path, and the script's exit code is the step's.

@@ -20823,16 +20823,20 @@ test "L2 transcript: Run, compact and rewind report transcript write success, in
 
     const is_windows = @import("builtin").os.tag == .windows;
     const use_readonly = !is_windows and std.c.geteuid() != 0;
-    const expected_error_code = if (use_readonly) wire.TRANSCRIPT_ERROR_PERMISSION_DENIED else wire.TRANSCRIPT_ERROR_PATH_NOT_FOUND;
-    const expected_error_name = if (use_readonly) "permission_denied" else "path_not_found";
+    const expected_error_code = if (use_readonly or is_windows) wire.TRANSCRIPT_ERROR_PERMISSION_DENIED else wire.TRANSCRIPT_ERROR_IO;
+    const expected_error_name = if (use_readonly or is_windows) "permission_denied" else "io_error";
     const dir_z = try arena.dupeZ(u8, dir);
+    const meta_tmp = try std.fmt.allocPrint(arena, "{s}/meta.json.tmp", .{dir});
+    const meta_tmp_z = try arena.dupeZ(u8, meta_tmp);
     if (use_readonly) {
         try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(dir_z.ptr, 0o555));
     } else {
-        try core.transcript.deleteSession(arena, .{ .path = fixture.settings.root }, root, sid);
+        try std.testing.expectEqual(@as(c_int, 0), pfs.mkdir(meta_tmp_z.ptr, 0o700));
     }
     defer if (use_readonly) {
         _ = pfs.chmod(dir_z.ptr, 0o700);
+    } else {
+        _ = pfs.rmdir(meta_tmp_z.ptr);
     };
 
     const fail_result = try runTranscriptTextResult(&fixture, session, 2, "turn two fails write");
@@ -20863,7 +20867,7 @@ test "L2 transcript: Run, compact and rewind report transcript write success, in
     if (use_readonly) {
         try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(dir_z.ptr, 0o700));
     } else {
-        try std.Io.Dir.cwd().createDirPath(std.testing.io, dir);
+        try std.testing.expectEqual(@as(c_int, 0), pfs.rmdir(meta_tmp_z.ptr));
     }
 
     const recover_result = try runTranscriptTextResult(&fixture, session, 4, "turn three recovered");
@@ -28872,6 +28876,7 @@ const RestoreRig = struct {
         defer dir.close(std.testing.io);
         var it = dir.iterate();
         while (try it.next(std.testing.io)) |entry| {
+            if (std.mem.eql(u8, entry.name, core.session_lock.FILE_NAME)) continue;
             var file = RestoredFile{ .name = try arena.dupe(u8, entry.name), .bytes = "", .inode = 0, .modified_wall_ns = 0 };
             if (entry.kind == .file) {
                 file.bytes = try self.read(entry.name);
@@ -29145,6 +29150,50 @@ test "L2 restore run controls: invalid run controls and reserved words are INVAL
             try std.testing.expect(!pathExists(rig.journal_dir));
         }
     }
+}
+
+test "L2 restore session lock: a recording restore of a session open elsewhere is LOGICAL_SESSION_CONFLICT before it reads or writes the transcript, a plain restore is not affected, and it restores once the session is closed" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    var rig = RestoreRig.init(&fixture, try server.urlOwned(fixture.arena()), try transcriptWorkspace(&fixture));
+    defer rig.deinit();
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.create(&session, "");
+    try rig.run(session, "first input");
+    try rig.save(session);
+    destroyTranscriptSession(&fixture, &session);
+
+    {
+        var elsewhere = try core.session_lock.SessionLock.acquire(rig.dir);
+        defer elsewhere.release();
+        const before = try rig.files();
+        try std.testing.expectEqual(wire.STATUS_LOGICAL_SESSION_CONFLICT, try rig.open(.initialize, .{}, &session));
+        try std.testing.expect(std.mem.indexOf(u8, rig.diagnostic, "already open") != null);
+        try rig.expectFiles(before);
+        try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.restore, .{}, &session));
+        destroyTranscriptSession(&fixture, &session);
+        try rig.expectFiles(before);
+    }
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{ .flags = wire.RUN_CONTROL_ALL }, &session));
+    try expectRunControl(&fixture, session, .enforced, .record_abandoned);
+    destroyTranscriptSession(&fixture, &session);
+
+    try std.testing.expectEqual(wire.STATUS_OK, try openTranscriptSession(&fixture, rig.url, rig.root, 1, rig.id, &session));
+    try runTranscriptText(&fixture, session, 1, "a turn after the checkpoint");
+    destroyTranscriptSession(&fixture, &session);
+    const moved_on = try rig.files();
+    {
+        var elsewhere = try core.session_lock.SessionLock.acquire(rig.dir);
+        defer elsewhere.release();
+        try std.testing.expectEqual(wire.STATUS_LOGICAL_SESSION_CONFLICT, try rig.open(.initialize, .{}, &session));
+        try rig.expectFiles(moved_on);
+    }
+    try std.testing.expectEqual(wire.STATUS_CHECKPOINT_SUPERSEDED, try rig.open(.initialize, .{}, &session));
+    try rig.expectFiles(moved_on);
 }
 
 test "L2 restore superseded: turns a saved_session_id resume added after the checkpoint refuse the recording restore, and every file stays as it was" {

@@ -3762,25 +3762,44 @@ compact or rewind:
   `compact`, and `run_input` alike. A
 non-empty `saved_session_id` (which needs `persist_transcript = 1`) makes
 `session->create` open that saved Session instead of a fresh one: the
-Session takes the saved id, its Conversation and compact state are read from
-the transcript, and later Runs append to it. An id that is not a session id,
-or names no saved session for that `workspace_root`, is `INVALID_ARGUMENT`;
-one a live Session already holds is `LOGICAL_SESSION_CONFLICT`. Other values
-of `persist_transcript` are `INVALID_ARGUMENT`. `persist_transcript = 0`
-(the default) saves nothing, as before.
+Session takes the saved id, acquires the OS-level exclusive lock on
+`<session_dir>/session.lock` before loading the transcript, reads its
+Conversation and compact state from the transcript, and appends later Runs to
+it. An id that is not a session id, or names no saved session for that
+`workspace_root`, is `INVALID_ARGUMENT`; one a live Session already holds —
+in this Runtime, another Runtime, or another process, including while idle
+between Runs — is `LOGICAL_SESSION_CONFLICT` with the holding process ID in
+`out_error` when available. Other values of `persist_transcript` are
+`INVALID_ARGUMENT`. `persist_transcript = 0` (the default) saves nothing and
+takes no session lock, as before.
+
+Every persisted Session (`persist_transcript = 1`, whether opened via
+`saved_session_id`, `new_session_id`, a generated id, or
+`session_control->initialize` with `restore_transcript = 1`) holds its
+`<session_dir>/session.lock` handle non-blockingly for the full open-to-close
+lifetime (`session->destroy`). On POSIX, the owner explicitly unlocks before closing so a child
+between fork and exec cannot delay normal handoff. After a crash, the OS
+releases the lock when the last descriptor closes (including on exec or exit
+of such a child). On Windows the handle is non-inheritable and the OS
+releases the lock on close or process exit. Read-only `transcript` operations (`list_sessions`,
+`resolve_session_id`, `read_messages`, `export_session`) and `import_session`
+(which copies into a new session id) remain allowed while a session is open.
+Listing and message reads recover legacy text and incomplete tails in memory.
+A writable resume holds the session lock while backing up and repairing the files.
 
 A non-empty `new_session_id` creates a fresh Session under that id instead of
 a generated one, with or without `persist_transcript`; it is checked like
 `saved_session_id`, and giving both is `INVALID_ARGUMENT`. An id a live
 Session of this Runtime already holds is `LOGICAL_SESSION_CONFLICT`, and the
 Host picks the id again rather than the Runtime. With
-`persist_transcript = 1` the id is registered first and the transcript
-directory read after, in the order `saved_session_id` uses: an id that already
-has a `transcript.jsonl` for that `workspace_root` is `INVALID_ARGUMENT`, and
-a refused create leaves no registration and no directory behind. For one id
-with a transcript and no live holder, exactly one of `new_session_id` and
-`saved_session_id` succeeds. Registration serializes creates within one
-Runtime; checking a shared state root is not atomic across processes.
+`persist_transcript = 1` the id is registered first and
+`<session_dir>/session.lock` is acquired exclusively before checking the
+transcript directory, in the order `saved_session_id` uses: an id already
+occupied by another Runtime or process is `LOGICAL_SESSION_CONFLICT`, an id
+that already has a `transcript.jsonl` for that `workspace_root` is
+`INVALID_ARGUMENT`, and a refused create leaves no registration and no
+session directory behind. For one id with a transcript and no live holder,
+exactly one of `new_session_id` and `saved_session_id` succeeds.
 A checkpoint `session_control->restore`
 does not save a transcript; it restores the checkpoint's own state.
 
@@ -3799,23 +3818,22 @@ id, is `session_not_found`, so an id can never construct a path). If a live
 Session in this Runtime currently holds `session_id`, `delete_session` refuses
 with `LOGICAL_SESSION_CONFLICT` (`session_open`) and removes nothing; while the
 deletion runs, concurrent Session creation on the same id in this Runtime is
-also refused with `LOGICAL_SESSION_CONFLICT`. It takes the saved session's Run
-lease as a Run does, so while another Runtime or process is running a turn in
-that session it refuses the same way (`session_open`) and removes nothing. With
-the transcript lock and the lease held it moves the session directory aside
-under a name `list_sessions` never shows, so a writer waiting on the lock
-cannot recreate a partial session. On Windows a directory cannot be moved
-while a file in it is open, so the lease is closed just before the move: a Run
-that takes the lease in that moment keeps the session, and the delete fails
-with `CORE_ERROR` (`transcript_delete_failed`), having removed nothing. If the
-move fails for any reason, the session stays whole and listed, and no lease or
-lock file the delete created is left behind. Once the directory is moved, the
-session is deleted: the call reports `"deleted":true` even if removing the
-moved directory fails part way (a file another process holds open, a
-permission change inside it), and the next `delete_session` in the same `cwd`
-removes whatever it left. The lease is held only for a Run: a Session another
-process keeps open between Runs is not seen, and its next write fails. When no
-saved session directory
+also refused with `LOGICAL_SESSION_CONFLICT`. It also takes the saved
+session's `<session_dir>/session.lock` exclusive lock non-blockingly, so
+while another Runtime or process holds the session open — including while
+idle between Runs — it refuses the same way (`session_open`) and removes
+nothing. With the transcript lock and `session.lock` held it moves the
+session directory aside under a name `list_sessions` never shows, so another
+writer cannot recreate a partial session. On Windows a directory cannot be
+moved while a file in it is open, so the handles are closed just before the
+move: another process that opens the session in that moment keeps it, and the
+delete fails with `CORE_ERROR` (`transcript_delete_failed`), having removed
+nothing. If the move fails for any reason, the session stays whole and
+listed, and no lock file the delete created is left behind. Once the
+directory is moved, the session is deleted: the call reports `"deleted":true`
+even if removing the moved directory fails part way (a file another process
+holds open, a permission change inside it), and the next `delete_session` in
+the same `cwd` removes whatever it left. When no saved session directory
 exists for that id in `cwd`, it returns `INVALID_ARGUMENT`
 (`session_not_found`); filesystem errors or a non-directory entry (including a
 symlink, which is never followed) return `CORE_ERROR`
@@ -3970,8 +3988,13 @@ a caller can retry with a fresh checkpoint source. No alternative ID is tried.
 
 Recording binds the restored committed Conversation, logical Session ID and
 compact/rewind positions to the existing Writer and transcript paging service.
-Before it builds the Session, restore takes the saved session's transcript
-lock once and reads `transcript.jsonl` and `meta.json` without writing either.
+Before it builds the Session, restore takes the saved session's exclusive
+session lock (`session.lock`, the one every process that opens the session
+holds) and then the transcript lock once, and reads `transcript.jsonl` and
+`meta.json` without writing either. When the session is open elsewhere, in
+another process or another Runtime, restore is `LOGICAL_SESSION_CONFLICT`,
+naming the holder's process, before it reads or writes the transcript; the
+Session it builds keeps the session lock for its life.
 It compares only what a checkpoint keeps: the message count, each message's
 role and blocks in order (text, tool use id/name/input, tool result
 id/content/error flag, thinking, image media type and data, reasoning item
@@ -4000,15 +4023,17 @@ same checkpoint completes it. `meta.json` is written after the records: when
 it fails, the restore is `CHECKPOINT_IO` with the records of `transcript.jsonl`
 already on disk, and a retry with the same checkpoint finds them equal and
 writes only `meta.json`. A recording restore of a session with no saved
-directory creates that directory before it inspects it (the transcript lock
-lives there); a check that fails after that, such as an unsupported prompt
-profile, permission or MCP state, or run controls without a durable Run
-journal, leaves the empty directory behind. After a successful restore an idle close loses
+directory creates that directory before it inspects it (the session and
+transcript locks live there); a check that fails after that, such as an
+unsupported prompt profile, permission or MCP state, or run controls without
+a durable Run journal, leaves the directory behind with only its
+`session.lock`. After a successful restore an idle close loses
 no pending records. Later Runs append to that same service: two original messages followed
 by another ordinary Run produce four, with no extra model request or input.
 Writer flush errors keep its existing warning/`needs_repair` retry behavior;
 they do not turn executed tools into rolled-back effects. Transcript/meta writes
-are not a cross-file transaction or a cross-process recording lock.
+are not a cross-file transaction; cross-process exclusive occupancy is enforced
+by `<session_dir>/session.lock` for the Session's open-to-close lifetime.
 
 Full checkpoint export still refuses active background work. Initialization,
 reading and saving do not stop other Sessions' work. A Host closing an active

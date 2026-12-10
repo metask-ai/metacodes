@@ -1651,19 +1651,21 @@ const profile = {
 };
 const itemActions = vm.runInContext('itemActions', ctx);
 const actionLabels = profile.items.map((_, idx) => itemActions(profile, idx).map((btn) => btn.textContent));
-vm.runInContext('state.profileExpanded = true', ctx);
 ctx.api = async () => profile;
 (async () => {
-  const root = await vm.runInContext('renderProfile', ctx)('prof-1');
+  const aggRoot = await vm.runInContext('renderProfile', ctx)('prof-1');
+  const jobsRoot = await vm.runInContext('renderProfileJobs', ctx)('prof-1');
   const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
-  const rows = walk(root).filter((n) => n.tagName === 'article' && n.className === 'submission')
+  const aggSubmissions = walk(aggRoot).filter((n) => n.tagName === 'article' && n.className === 'submission').length;
+  const rows = walk(jobsRoot).filter((n) => n.tagName === 'article' && n.className === 'submission')
     .flatMap((article) => walk(article).filter((n) => n.tagName === 'tbody').flatMap((tb) => tb.children));
   const firstRowText = rows[0].children.map((td) => td.textContent);
   const firstRowButtons = walk(rows[0]).filter((n) => n.tagName === 'button').map((b) => b.textContent);
-  console.log(JSON.stringify({ actionLabels, firstRowText, firstRowButtons }));
+  console.log(JSON.stringify({ actionLabels, aggSubmissions, firstRowText, firstRowButtons }));
 })();
 """)
         self.assertEqual(result["actionLabels"], [["取消"], ["继续", "运行"], ["运行"]])
+        self.assertEqual(result["aggSubmissions"], 0)
         self.assertIn("继续剩余 1 道题", result["firstRowText"][0])
         self.assertEqual(result["firstRowText"][3], "10 / 12")
         self.assertEqual(result["firstRowButtons"], ["取消"])
@@ -1773,16 +1775,19 @@ const profile = {
 let fetches = 0;
 ctx.api = async () => {
   fetches += 1;
-  if (fetches > 1) throw new TypeError('Failed to fetch');
+  if (fetches > 2) throw new TypeError('Failed to fetch');
   return profile;
 };
 const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
 (async () => {
   const root = await vm.runInContext('renderProfile', ctx)('prof-live');
   vm.runInContext('state.busy = true', ctx);
-  const expandBtn = () => walk(root).find((n) => n.tagName === 'button' && n.attrs['aria-expanded'] !== undefined);
-  const hasExpanded = () => walk(root).some((n) => n.className === 'profile-expanded');
-  const before = { expanded: hasExpanded(), aria: expandBtn().attrs['aria-expanded'], label: expandBtn().textContent };
+  const hasJobsOnAgg = {
+    queue: walk(root).some((n) => n.textContent.includes('作业队列')),
+    taskTable: walk(root).some((n) => n.className === 'task-table'),
+    settings: walk(root).some((n) => n.textContent.includes('Profile 设置与冻结信息')),
+    subnavTabs: walk(root).filter((n) => (n.className || '').split(' ').includes('profile-subnav-tab')).map((n) => ({ text: n.textContent, href: n.attrs.href, current: n.attrs['aria-current'] || null })),
+  };
   const scores = () => walk(root).filter((n) => (n.className || '').split(' ').includes('profile-suite-score')).map((n) => ({
     name: n.attrs['aria-label'],
     values: walk(n).filter((c) => c.tagName === 'strong').map((c) => c.textContent),
@@ -1794,39 +1799,42 @@ const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) w
   const suiteScores = scores();
   suiteChip('全部 ').dispatch('click');
 
-  expandBtn().dispatch('click');
-  const opened = {
-    expanded: hasExpanded(),
-    aria: expandBtn().attrs['aria-expanded'],
-    label: expandBtn().textContent,
-    hasQueue: walk(root).some((n) => n.textContent.includes('作业队列')),
-    hasSettings: walk(root).some((n) => n.textContent.includes('Profile 设置与冻结信息')),
-  };
-
-  const failPill = walk(root).find((n) => n.tagName === 'button' && (n.className || '').includes('stat-pill') && n.textContent.includes('失败'));
-  failPill.dispatch('click');
-  const failRows = walk(walk(root).find((n) => n.className === 'task-table')).filter((n) => n.tagName === 'tr').slice(1).map((tr) => tr.textContent);
-
   const modelChip = walk(root).find((n) => n.tagName === 'button' && n.className === 'chip' && n.textContent === 'model-a');
   modelChip.dispatch('click');
   const afterModelChip = vm.runInContext('state.profileModel', ctx);
   const modelScores = scores();
+  walk(root).find((n) => n.tagName === 'button' && n.className === 'chip' && n.textContent === '全部模型').dispatch('click');
 
-  expandBtn().dispatch('click');
-  const closed = { expanded: hasExpanded(), aria: expandBtn().attrs['aria-expanded'], label: expandBtn().textContent };
+  const failPillAgg = walk(root).find((n) => n.tagName === 'button' && (n.className || '').includes('stat-pill') && n.textContent.includes('失败'));
+  failPillAgg.dispatch('click');
+  const afterFailPillAgg = { hash: ctx.location.hash, filter: vm.runInContext('state.taskFilter', ctx) };
+  const fetchesAfterAgg = fetches;
 
-  console.log(JSON.stringify({ fetches, before, opened, failRows, afterModelChip, closed, allScores, suiteScores, modelScores }));
+  vm.runInContext("state.taskFilter = 'all'", ctx);
+  const jobsRoot = await vm.runInContext('renderProfileJobs', ctx)('prof-live');
+  const hasOnJobs = {
+    queue: walk(jobsRoot).some((n) => n.textContent.includes('作业队列')),
+    taskTable: walk(jobsRoot).some((n) => n.className === 'task-table'),
+    subnavTabs: walk(jobsRoot).filter((n) => (n.className || '').split(' ').includes('profile-subnav-tab')).map((n) => ({ text: n.textContent, href: n.attrs.href, current: n.attrs['aria-current'] || null })),
+  };
+  const failPillJobs = walk(jobsRoot).find((n) => n.tagName === 'button' && (n.className || '').includes('stat-pill') && n.textContent.includes('失败'));
+  failPillJobs.dispatch('click');
+  const failRows = walk(walk(jobsRoot).find((n) => n.className === 'task-table')).filter((n) => n.tagName === 'tr').slice(1).map((tr) => tr.textContent);
+
+  console.log(JSON.stringify({ fetches, fetchesAfterAgg, hasJobsOnAgg, hasOnJobs, afterFailPillAgg, failRows, afterModelChip, allScores, suiteScores, modelScores }));
 })();
 """)
-        self.assertEqual(result["fetches"], 1)
-        self.assertFalse(result["before"]["expanded"])
-        self.assertEqual(result["before"]["aria"], "false")
-        self.assertIn("展开作业 (2)", result["before"]["label"])
-        self.assertTrue(result["opened"]["expanded"])
-        self.assertEqual(result["opened"]["aria"], "true")
-        self.assertIn("收起作业", result["opened"]["label"])
-        self.assertTrue(result["opened"]["hasQueue"])
-        self.assertTrue(result["opened"]["hasSettings"])
+        self.assertEqual(result["fetchesAfterAgg"], 1)
+        self.assertEqual(result["fetches"], 2)
+        self.assertFalse(result["hasJobsOnAgg"]["queue"])
+        self.assertFalse(result["hasJobsOnAgg"]["taskTable"])
+        self.assertTrue(result["hasJobsOnAgg"]["settings"])
+        self.assertEqual([t["href"] for t in result["hasJobsOnAgg"]["subnavTabs"]], ["#/profile/prof-live", "#/profile/prof-live/jobs"])
+        self.assertEqual([t["current"] for t in result["hasJobsOnAgg"]["subnavTabs"]], ["page", None])
+        self.assertTrue(result["hasOnJobs"]["queue"])
+        self.assertTrue(result["hasOnJobs"]["taskTable"])
+        self.assertEqual([t["current"] for t in result["hasOnJobs"]["subnavTabs"]], [None, "page"])
+        self.assertEqual(result["afterFailPillAgg"], {"hash": "#/profile/prof-live/jobs", "filter": "fail"})
         self.assertEqual(len(result["failRows"]), 1)
         self.assertIn("t2", result["failRows"][0])
         self.assertEqual(result["afterModelChip"], "model-a")
@@ -1836,8 +1844,270 @@ const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) w
         self.assertIn("满分 0%", result["allScores"][1]["text"])
         self.assertEqual([s["name"] for s in result["suiteScores"]], ["Suite B"])
         self.assertEqual([s["values"][0] for s in result["modelScores"]], ["100%", "—"])
-        self.assertFalse(result["closed"]["expanded"])
-        self.assertEqual(result["closed"]["aria"], "false")
+
+    def test_profile_aggregate_view_displays_cache_and_tool_usage_without_jobs_or_tasks(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const manyTools = {
+  Read: { calls: 120, errors: 0, usage_errors: 0, command_exit_errors: 0 },
+  Bash: { calls: 80, errors: 12, usage_errors: 2, command_exit_errors: 10 },
+  Edit: { calls: 45, errors: 5, usage_errors: 5, command_exit_errors: 0 },
+  Grep: { calls: 30, errors: 0, usage_errors: 0, command_exit_errors: 0 },
+  Glob: { calls: 24, errors: 0, usage_errors: 0, command_exit_errors: 0 },
+  Write: { calls: 18, errors: 1, usage_errors: 1, command_exit_errors: 0 },
+  Skill: { calls: 12, errors: 0, usage_errors: 0, command_exit_errors: 0 },
+  Todo: { calls: 10, errors: 0, usage_errors: 0, command_exit_errors: 0 },
+  WebSearch: { calls: 8, errors: 0, usage_errors: 0, command_exit_errors: 0 },
+  WebFetch: { calls: 6, errors: 0, usage_errors: 0, command_exit_errors: 0 },
+  ExtraTool: { calls: 4, errors: 0, usage_errors: 0, command_exit_errors: 0 },
+};
+const summary = {
+  counts: { pass: 8, partial: 0, fail: 2, timeout: 0, invalid: 0, running: 0 },
+  trials: 10, valid: 10, one_shot_pass_rate: 0.8, first_passed: 8, first_valid: 10, first_pass_rate: 0.8,
+  input_tokens: 500000, cache_tokens: 410000, output_tokens: 40000, total_tokens: 540000,
+  tokens_per_task: 54000, cache_hit_rate: 0.82, initial_input_tokens_mean: 12000,
+  initial_composition_mean: { system: 3000, tools: 4000, user: 2000, assistant: 1500, tool_results: 1500 },
+  cost_usd: 3.2, cost_per_task: 0.32, cost_per_pass: 0.4, non_pass_cost_share: 0.25,
+  tool_exec_total: 357, tool_exec_errors: 18, tool_usage_errors: 8, tool_command_exit_errors: 10,
+  tool_success_rate: 339 / 357, tool_accuracy_rate: 349 / 357,
+  trajectory_tool_calls: 357, redundant_tool_call_rate: 0.04,
+  tool_error_recovery_rate: 0.75, error_to_pass_rate: 0.6,
+  tool_calls_per_pass_p50: 28, tool_calls_per_pass_p95: 46,
+  turns_per_pass_p50: 9, turns_per_pass_p95: 15,
+  tool_stats_by_name: manyTools,
+  tool_error_top: [
+    { name: 'Edit', calls: 45, errors: 5, error_rate: 5 / 45, usage_errors: 5, command_exit_errors: 0 },
+    { name: 'Bash', calls: 80, errors: 12, error_rate: 12 / 80, usage_errors: 2, command_exit_errors: 10 },
+  ],
+  tps: 55.0, ttft_ms: 900, ttft_p50_ms: 850, ttft_p95_ms: 1700,
+  requests: 80, profiled_requests: 80, request_service_error_rate: 0,
+};
+const profile = {
+  id: 'prof-agg', name: 'agg-demo', status: 'finished', can_run: true,
+  created_at: '2026-12-10T01:00:00Z', last_run_at: '2026-12-10T02:00:00Z',
+  profile_version_label: 'v0.19.0', features: [], models: ['model-a'],
+  summary,
+  by_suite: [{ suite: 'tb', suite_name: 'TB 2.1', summary, by_model: [{ model: 'model-a', summary }] }],
+  by_model: [{ model: 'model-a', tasks: 1, summary }],
+  items: [{ submission: 's1', suite: 'tb', suite_name: 'TB 2.1', model: 'model-a', status: 'finished', tasks: ['t1'], run: 'j1', job: { name: 'j1', planned: 1, running: false, wall_s: 12, summary } }],
+  tasks: [{ suite: 'tb', suite_name: 'TB 2.1', model: 'model-a', task: 't1', job: 'j1', first_status: 'pass', passed: 1, valid: 1, mean_reward: 1, attempts: [{ attempt_number: 1, trial: 't1__1', status: 'pass' }] }],
+};
+ctx.api = async () => profile;
+(async () => {
+  ctx.location.hash = '#/profile/prof-agg';
+  const rProfile = vm.runInContext('route()', ctx);
+  ctx.location.hash = '#/profile/prof-agg/jobs';
+  const rJobs = vm.runInContext('route()', ctx);
+
+  const aggRoot = await vm.runInContext('renderProfile', ctx)('prof-agg');
+  const aggText = aggRoot.textContent;
+  const toolRowsCollapsed = walk(walk(aggRoot).find((n) => n.className === 'tool-usage-table')).filter((n) => n.tagName === 'tr').slice(1).map((tr) => tr.children[0].textContent);
+  const moreBtn = walk(aggRoot).find((n) => n.tagName === 'button' && n.textContent.includes('展开全部 11 个工具'));
+  moreBtn.dispatch('click');
+  const toolRowsExpanded = walk(walk(aggRoot).find((n) => n.className === 'tool-usage-table')).filter((n) => n.tagName === 'tr').slice(1).map((tr) => tr.children[0].textContent);
+
+  const hasJobsStripOnAgg = walk(aggRoot).some((n) => n.className === 'jobs-strip');
+  const hasDrawerOnAgg = walk(aggRoot).some((n) => n.className === 'task-drawer');
+
+  const jobsRoot = await vm.runInContext('renderProfileJobs', ctx)('prof-agg');
+  const hasJobsStripOnJobs = walk(jobsRoot).some((n) => n.className === 'jobs-strip');
+  const hasDrawerOnJobs = walk(jobsRoot).some((n) => n.className === 'task-drawer');
+  const hasAggGridOnJobs = walk(jobsRoot).some((n) => n.className === 'profile-agg-grid');
+
+  console.log(JSON.stringify({
+    rProfile, rJobs, aggText, toolRowsCollapsed, toolRowsExpanded,
+    hasJobsStripOnAgg, hasDrawerOnAgg, hasJobsStripOnJobs, hasDrawerOnJobs, hasAggGridOnJobs,
+  }));
+})();
+""")
+        self.assertEqual(result["rProfile"], {"view": "profile", "profile": "prof-agg"})
+        self.assertEqual(result["rJobs"], {"view": "profile-jobs", "profile": "prof-agg"})
+        self.assertIn("缓存命中与 Token / 成本", result["aggText"])
+        self.assertIn("82%", result["aggText"])
+        self.assertIn("410.0k", result["aggText"])
+        self.assertIn("工具使用情况", result["aggText"])
+        self.assertIn("初始上下文窗口组成", result["aggText"])
+        self.assertEqual(len(result["toolRowsCollapsed"]), 10)
+        self.assertEqual(result["toolRowsCollapsed"][0], "Read")
+        self.assertEqual(result["toolRowsCollapsed"][1], "Bash")
+        self.assertNotIn("ExtraTool", result["toolRowsCollapsed"])
+        self.assertEqual(len(result["toolRowsExpanded"]), 11)
+        self.assertEqual(result["toolRowsExpanded"][-1], "ExtraTool")
+        self.assertFalse(result["hasJobsStripOnAgg"])
+        self.assertFalse(result["hasDrawerOnAgg"])
+        self.assertTrue(result["hasJobsStripOnJobs"])
+        self.assertTrue(result["hasDrawerOnJobs"])
+        self.assertFalse(result["hasAggGridOnJobs"])
+
+    def test_profile_split_navigation_drilldown_and_diagnostic_targets(self):
+        result = self._run_js("""
+const walk = (n, acc = []) => { acc.push(n); for (const c of n.children || []) walk(c, acc); return acc; };
+const hasClass = (n, cls) => (n.className || '').split(' ').includes(cls);
+Object.defineProperty(FakeNode.prototype, 'dataset', { get() { return this._dataset || (this._dataset = {}); } });
+FakeNode.prototype.querySelectorAll = () => [];
+const scrolled = [];
+FakeNode.prototype.querySelector = function (sel) {
+  if (!sel || !sel.startsWith('.')) return null;
+  const cls = sel.slice(1);
+  return walk(this).find((n) => hasClass(n, cls)) || null;
+};
+FakeNode.prototype.scrollIntoView = function (opts) {
+  scrolled.push({ className: this.className || '', block: opts?.block || null });
+};
+
+const lowCacheSummary = {
+  counts: { pass: 1, partial: 0, fail: 1, timeout: 0, invalid: 0, running: 0 },
+  trials: 2, valid: 2, first_passed: 1, first_valid: 2, first_pass_rate: 0.5, one_shot_pass_rate: 0.5,
+  input_tokens: 100000, cache_tokens: 30000, output_tokens: 5000, total_tokens: 105000,
+  cache_hit_rate: 0.3, initial_input_tokens_mean: 35000,
+  initial_composition_mean: { system: 10000, tools: 15000, user: 10000, assistant: 0, tool_results: 0 },
+  turns_per_pass_p50: 4, turns_per_pass_p95: 6,
+  tps: 45, ttft_p50_ms: 1200, ttft_p95_ms: 11000, request_service_error_rate: 0,
+};
+const profile = {
+  id: 'prof-nav', name: 'nav-demo', status: 'running', can_run: true,
+  created_at: '2026-12-10T01:00:00Z', last_run_at: '2026-12-10T02:00:00Z',
+  profile_version_label: 'v0.19.0', features: [], models: ['m1'],
+  summary: lowCacheSummary,
+  by_suite: [{ suite: 'tb', suite_name: 'TB', summary: lowCacheSummary, by_model: [{ model: 'm1', summary: lowCacheSummary }] }],
+  by_model: [{ model: 'm1', tasks: 2, summary: lowCacheSummary }],
+  items: [{ submission: 's1', suite: 'tb', suite_name: 'TB', model: 'm1', status: 'running', tasks: ['pass-only', 'fail-target'], run: 'j1', job: { name: 'j1', planned: 2, running: true, wall_s: 10, summary: lowCacheSummary } }],
+  tasks: [
+    { suite: 'tb', suite_name: 'TB', model: 'm1', task: 'pass-only', job: 'j1', first_status: 'pass', passed: 1, valid: 1, mean_reward: 1, attempts: [{ attempt_number: 1, trial: 'p1', status: 'pass' }] },
+    { suite: 'tb', suite_name: 'TB', model: 'm1', task: 'fail-target', job: 'j1', first_status: 'fail', passed: 0, valid: 1, mean_reward: 0, attempts: [{ attempt_number: 1, trial: 'f1', status: 'fail' }] },
+  ],
+};
+const wb = {
+  can_run: true, reasons: [], warnings: [], default_model: 'm1',
+  suites: [{ id: 'tb', name: 'TB', ready: true, available: true, task_count: 1, max_tasks: 10, description: 'tb', reasons: [] }],
+  models: [{ id: 'm1', label: 'm1' }],
+  executors: [], features: [], harnesses: [],
+  bundles: [{ id: 'b1', label: 'v0.19.0', default: true }],
+};
+let submitReply = { id: 'prof-nav' };
+ctx.api = async (url) => {
+  if (url === '/api/profiles/run') return submitReply;
+  if (url.startsWith('/api/suite?')) return { id: 'tb', tasks: ['pass-only'], default_tasks: ['pass-only'] };
+  if (url.startsWith('/api/profile')) return profile;
+  return { can_run: true, jobs: [], runs: [], profiles: [profile] };
+};
+const appNode = new FakeNode('main');
+const connNode = new FakeNode('span');
+connNode.lastChild = new FakeNode('span');
+const errNode = new FakeNode('div');
+const updNode = new FakeNode('span');
+nodes['#app'] = appNode;
+nodes['#connection'] = connNode;
+nodes['#error'] = errNode;
+nodes['#updated'] = updNode;
+const origDocQs = ctx.document.querySelector;
+ctx.document.querySelector = (sel) => {
+  if (sel && sel.startsWith('.')) return appNode.querySelector(sel);
+  return origDocQs(sel);
+};
+
+(async () => {
+  const st = vm.runInContext('state', ctx);
+
+  ctx.location.hash = '#/profile/prof-nav';
+  st.runDraft = { profile: 'prof-nav', models: ['m1'] };
+  st.suitePick = new Map([['tb', { tasks: ['pass-only'], defaults: ['pass-only'], selected: new Set(['pass-only']) }]]);
+  const singleDialog = { open: true, ariaBusy: 'false', close() { this.open = false; } };
+  const singleForm = vm.runInContext('runForm', ctx)(wb, () => {}, singleDialog, { disabled: false });
+  const formEl = walk(singleForm).find((n) => n.tagName === 'form');
+  submitReply = { id: 'prof-nav' };
+  formEl.dispatch('submit', { preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  const afterSingleSubmit = ctx.location.hash;
+
+  submitReply = { id: 'prof-nav', submission: 'batch-9' };
+  const batchDialog = { open: true, ariaBusy: 'false', close() { this.open = false; } };
+  const batchForm = vm.runInContext('runForm', ctx)(wb, () => {}, batchDialog, { disabled: false });
+  walk(batchForm).find((n) => n.tagName === 'form').dispatch('submit', { preventDefault() {} });
+  await new Promise((r) => setTimeout(r, 20));
+  const afterBatchSubmit = ctx.location.hash;
+  st.runDraft = null;
+
+  const ov = await vm.runInContext('renderOverview', ctx)();
+  showDiagnostics(ov);
+  const ovRow = walk(ov).find((n) => hasClass(n, 'ov-row'));
+  const liveCta = walk(ovRow).find((n) => hasClass(n, 'ov-next-cta'));
+  liveCta.dispatch('click');
+  const afterLiveCta = { hash: ctx.location.hash, pendingScroll: st.pendingScroll };
+
+  const execMetric = walk(ovRow).filter((n) => hasClass(n, 'ov-metric'))[2];
+  execMetric.dispatch('click');
+  const afterOvCacheClick = { hash: ctx.location.hash, expanded: st.profileExpanded, pendingScroll: st.pendingScroll };
+
+  ctx.location.hash = '#/profile/prof-nav';
+  await vm.runInContext('render', ctx)();
+  const afterOvCacheRender = { scrolled: [...scrolled], pendingScroll: st.pendingScroll, expanded: st.profileExpanded };
+  scrolled.length = 0;
+
+  const kpis = walk(appNode).filter((n) => hasClass(n, 'ribbon-kpi'));
+  const cacheKpi = kpis.find((k) => k.textContent.includes('通过轮数 P50 / P95'));
+  cacheKpi.dispatch('click');
+  const afterProfileCacheKpi = { scrolled: [...scrolled], expanded: st.profileExpanded };
+  scrolled.length = 0;
+
+  const ttftKpi = kpis.find((k) => k.textContent.includes('TTFT P50 / P95'));
+  ttftKpi.dispatch('click');
+  const afterProfileTtftKpi = { scrolled: [...scrolled], expanded: st.profileExpanded };
+  scrolled.length = 0;
+
+  st.taskSearch = 'pass-only';
+  const failPill = walk(appNode).find((n) => hasClass(n, 'stat-pill') && n.textContent.includes('失败 1'));
+  failPill.dispatch('click');
+  const afterFailPillClick = {
+    hash: ctx.location.hash,
+    filter: st.taskFilter,
+    search: st.taskSearch,
+    pendingScroll: st.pendingScroll,
+  };
+  await vm.runInContext('render', ctx)();
+  const visibleTasks = walk(walk(appNode).find((n) => hasClass(n, 'task-table')))
+    .filter((n) => n.tagName === 'tr')
+    .slice(1)
+    .map((tr) => tr.children[0].textContent);
+  const afterJobsRender = {
+    scrolled: [...scrolled],
+    pendingScroll: st.pendingScroll,
+    visibleTasks,
+  };
+
+  console.log(JSON.stringify({
+    afterSingleSubmit,
+    afterBatchSubmit,
+    afterLiveCta,
+    afterOvCacheClick,
+    afterOvCacheRender,
+    afterProfileCacheKpi,
+    afterProfileTtftKpi,
+    afterFailPillClick,
+    afterJobsRender,
+  }));
+})();
+""")
+        self.assertEqual(result["afterSingleSubmit"], "#/profile/prof-nav/jobs")
+        self.assertEqual(result["afterBatchSubmit"], "#/batch/batch-9")
+        self.assertEqual(result["afterLiveCta"], {"hash": "#/profile/prof-nav/jobs", "pendingScroll": None})
+        self.assertEqual(result["afterOvCacheClick"]["hash"], "#/profile/prof-nav")
+        self.assertFalse(result["afterOvCacheClick"]["expanded"])
+        self.assertEqual(result["afterOvCacheClick"]["pendingScroll"]["selector"], ".profile-cache-panel")
+        self.assertIsNone(result["afterOvCacheRender"]["pendingScroll"])
+        self.assertFalse(result["afterOvCacheRender"]["expanded"])
+        self.assertIn("profile-cache-panel", result["afterOvCacheRender"]["scrolled"][0]["className"])
+        self.assertFalse(result["afterProfileCacheKpi"]["expanded"])
+        self.assertIn("profile-cache-panel", result["afterProfileCacheKpi"]["scrolled"][0]["className"])
+        self.assertTrue(result["afterProfileTtftKpi"]["expanded"])
+        self.assertIn("profile-settings-panel", result["afterProfileTtftKpi"]["scrolled"][0]["className"])
+        self.assertEqual(result["afterFailPillClick"]["hash"], "#/profile/prof-nav/jobs")
+        self.assertEqual(result["afterFailPillClick"]["filter"], "fail")
+        self.assertEqual(result["afterFailPillClick"]["search"], "")
+        self.assertEqual(result["afterFailPillClick"]["pendingScroll"]["selector"], ".profile-jobs-filter")
+        self.assertIsNone(result["afterJobsRender"]["pendingScroll"])
+        self.assertIn("profile-jobs-filter", result["afterJobsRender"]["scrolled"][0]["className"])
+        self.assertEqual(result["afterJobsRender"]["visibleTasks"], ["fail-target"])
 
     def test_binary_suite_with_timeout_does_not_mislabel_mean_reward_as_partial_credit(self):
         result = self._run_js("""
@@ -3167,14 +3437,16 @@ ctx.api = async () => cur;
   const hasHotspot = walk(rootBad).some((n) => n.className === 'tool-hotspot-grid');
   const invCard = walk(rootBad).find((n) => isRadarCard(n) && n.textContent.includes('无效样本偏高'));
   invCard.dispatch('click');
-  const filteredTasks = walk(walk(rootBad).find((n) => n.className === 'task-table')).filter((n) => n.tagName === 'tr').slice(1).map((tr) => tr.textContent);
+  const afterInvClick = { hash: ctx.location.hash, filter: vm.runInContext('state.taskFilter', ctx) };
+  const rootBadJobs = await vm.runInContext('renderProfileJobs', ctx)('prof-radar');
+  const filteredTasks = walk(walk(rootBadJobs).find((n) => n.className === 'task-table')).filter((n) => n.tagName === 'tr').slice(1).map((tr) => tr.textContent);
 
   cur = healthyProfile;
   const rootOk = await vm.runInContext('renderProfile', ctx)('prof-ok');
-  const okBannerText = walk(rootOk).find((n) => n.className === 'profile-banner').textContent;
+  const okRootText = rootOk.textContent;
   const okHasHotspot = walk(rootOk).some((n) => n.className === 'tool-hotspot-grid');
   const okRadarCards = walk(rootOk).filter(isRadarCard).map((n) => n.textContent);
-  console.log(JSON.stringify({ badBannerText, radarCards, hasHotspot, filteredTasks, okBannerText, okHasHotspot, okRadarCards }));
+  console.log(JSON.stringify({ badBannerText, radarCards, hasHotspot, afterInvClick, filteredTasks, okRootText, okHasHotspot, okRadarCards }));
 })();
 """)
         self.assertNotIn("需多次尝试", result["badBannerText"])
@@ -3187,10 +3459,11 @@ ctx.api = async () => cur;
         self.assertTrue(any("未通过成本浪费" in c for c in result["radarCards"]))
         self.assertTrue(any("Agent 超时集中" in c for c in result["radarCards"]))
         self.assertTrue(result["hasHotspot"])
+        self.assertEqual(result["afterInvClick"], {"hash": "#/profile/prof-radar/jobs", "filter": "invalid"})
         self.assertEqual(len(result["filteredTasks"]), 1)
         self.assertIn("task-inv", result["filteredTasks"][0])
-        self.assertIn("pass@2 100%", result["okBannerText"])
-        self.assertIn("非干净通过 1", result["okBannerText"])
+        self.assertIn("pass@2 100%", result["okRootText"])
+        self.assertIn("非干净通过 1", result["okRootText"])
         self.assertFalse(result["okHasHotspot"])
         self.assertEqual(len(result["okRadarCards"]), 1)
         self.assertIn("非干净通过", result["okRadarCards"][0])
@@ -3586,7 +3859,7 @@ ctx.api = async (url) => (String(url).startsWith('/api/profile') ? profilePayloa
 
   const wasteRadar = walk(prof).find((n) => (n.className || '').split(' ').includes('radar-card') && textOf(n).includes('未通过成本浪费'));
   wasteRadar.dispatch('click');
-  const afterWasteRadar = { filter: st.taskFilter, sort: st.taskSort };
+  const afterWasteRadar = { filter: st.taskFilter, sort: st.taskSort, hash: ctx.location.hash };
 
   console.log(JSON.stringify({
     badMetricsText: badMetrics.map((m) => textOf(m)),
@@ -3617,11 +3890,11 @@ ctx.api = async (url) => (String(url).startsWith('/api/profile') ? profilePayloa
         self.assertIn("全通过", result["okSuiteHint"])
         self.assertEqual(
             result["afterCostClick"],
-            {"filter": "timeout", "sort": "tokens-desc", "expanded": False, "hash": "#/profile/p-bad"},
+            {"filter": "timeout", "sort": "tokens-desc", "expanded": False, "hash": "#/profile/p-bad/jobs"},
         )
         self.assertEqual(
             result["afterCtaClick"],
-            {"filter": "invalid", "sort": "default", "expanded": False, "hash": "#/profile/p-bad"},
+            {"filter": "invalid", "sort": "default", "expanded": False, "hash": "#/profile/p-bad/jobs"},
         )
         self.assertEqual(
             result["afterNormalClick"],
@@ -3636,7 +3909,7 @@ ctx.api = async (url) => (String(url).startsWith('/api/profile') ? profilePayloa
         self.assertIn("参数/Schema 误用为主", result["hotspotAdvices"][0])
         self.assertIn("调试命令非零退出", result["hotspotAdvices"][1])
         self.assertTrue(result["afterTtftClick"]["expanded"])
-        self.assertEqual(result["afterWasteRadar"], {"filter": "timeout", "sort": "tokens-desc"})
+        self.assertEqual(result["afterWasteRadar"], {"filter": "timeout", "sort": "tokens-desc", "hash": "#/profile/p-bad/jobs"})
 
     def test_in_place_rerun_runs_stay_owned_in_overview_and_open_in_history(self):
         result = self._run_js("""

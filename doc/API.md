@@ -1710,12 +1710,17 @@ When a restore reads its conversation from mutable storage, Zig hosts can supply
 `RestoredSessionState.read_after_register`. The callback loads the caller-owned
 conversation once the runtime holds its ID, before team membership is published.
 It returns `RestoredSessionState.ReadError`: `OutOfMemory`, `TranscriptNotFound`,
+`SessionAlreadyOpen`, `SessionLockFailed`,
 what reading a transcript can fail with, and SessionHost's
 `SuspendedPermissionModeMismatch` and `SuspendedModelMismatch`. A read error
 releases the ID and fails the open. SessionHost's `open(.resume)` reads this way
-so that an ID another Session of the runtime has open is `SessionAlreadyOpen`
-before anything is read: no read races the transcript and `ui_requests.json`
-that Session is writing, and no mismatch is reported from them. A team member
+and acquires `<session_dir>/session.lock` exclusively before reading persisted
+state, so that an ID another Session in the same runtime, another runtime, or
+another process holds open (including while idle between turns) fails
+immediately with `SessionAlreadyOpen` before anything is read: no read races
+the transcript and `ui_requests.json` that Session is writing, and no mismatch
+is reported from them. Read-only transcript inspection and copy/fork to a new
+session ID remain allowed while the original session is occupied. A team member
 whose suspended request refuses the reopen fails before it joins its team's
 roster, so a refused member is never listed there.
 
