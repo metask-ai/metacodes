@@ -12,7 +12,8 @@ import time
 from pathlib import Path
 
 from bench.harbor import live_concurrency
-from bench.harbor.command import HARNESSES, harness_agent_kwargs, split_model, without_host_credentials
+from bench.harbor.command import (DEFAULT_EXECUTABLE, HARNESSES, checked_executable, harness_agent_kwargs,
+                                    split_model, without_host_credentials)
 from bench.harbor.bench.runner import acquire_worker_lock, atomic_json, now, release_worker_lock, runtime_env
 from bench.harbor.profiling import (JUDGE_TOKEN_ENV, TimingRelay, auth_for, placeholder, relay_wiring,
                                     route_problem, upstream_for)
@@ -36,7 +37,8 @@ def agent_args(spec, path_arg=path_argument):
                 argv += ["--ak", key + "=" + text]
         return argv
     argv = ["-a", "bench.harbor.metacodes_agent:MetacodesAgent", "-m", spec["model"],
-            "--ak", path_arg(spec["bundle"], "bundle=")]
+            "--ak", path_arg(spec["bundle"], "bundle="),
+            "--ak", "executable=" + checked_executable(spec.get("executable") or DEFAULT_EXECUTABLE)]
     if spec.get("provider_config"):
         argv += ["--ak", path_arg(spec["provider_config"], "config=")]
     if spec.get("auth_mode") == "metask" and spec.get("account_gateway"):

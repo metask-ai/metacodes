@@ -1,4 +1,4 @@
-"""Harbor installed-agent adapter for the metacodes CLI.
+"""Harbor installed-agent adapter for AgentCore (`metacodes-runner`) and metacodes CLI.
 
 Load it with ``harbor run --agent-import-path
 bench.harbor.metacodes_agent:MetacodesAgent`` from the repository root
@@ -6,13 +6,13 @@ bench.harbor.metacodes_agent:MetacodesAgent`` from the repository root
 
 One trial:
 
-1. ``install`` uploads a Linux release-layout bundle (``bin/metacodes``,
-   TinyKG, ripgrep, both Lean kernels) to ``/opt/metacodes`` and checks that
-   ``metacodes --version --json`` runs there, so a glibc the task image lacks
-   fails at install, not as a silent zero-reward trial.
-2. ``run`` uploads the instruction and runs metacodes headless with its own
+1. ``install`` uploads a Linux bundle (``bin/metacodes-runner``, TinyKG,
+   ripgrep, both Lean kernels) to ``/opt/metacodes`` and checks that
+   ``metacodes-runner --version --json`` runs there, so a glibc the task
+   image lacks fails at install, not as a silent zero-reward trial.
+2. ``run`` uploads the instruction and runs metacodes-runner headless with its own
    ``--state-dir``; see ``command.run_command`` for the script. With the
-   ``teamwork`` feature it runs the task through ``metacodes teamwork run``
+   ``teamwork`` feature it runs the task through ``metacodes-runner teamwork run``
    instead (``command.teamwork_run_command``), with a dollar cap by the task's
    difficulty, and a run that never dispatched work fails the trial.
 3. ``populate_context_post_run`` turns the NDJSON output and the session
@@ -59,7 +59,7 @@ from bench.harbor.profiling import GATEWAY_CA, TRUST_BUNDLE, routed_config
 
 # Set instead of `--ak bundle=...` when every trial of a job uses one bundle.
 BUNDLE_ENV = "METACODES_HARBOR_BUNDLE"
-EXECUTABLE_ENV = "METACODES_HARBOR_EXECUTABLE"
+EXECUTABLE_ENV = cmd.EXECUTABLE_ENV
 
 live_concurrency.install(TrialQueue)
 
@@ -133,12 +133,10 @@ class MetacodesAgent(BaseInstalledAgent):
                 f"or set {BUNDLE_ENV}"
             )
         self._bundle = Path(bundle_path).expanduser().resolve()
-        self._executable = cmd.checked_executable(
-            executable or os.environ.get(EXECUTABLE_ENV) or cmd.DEFAULT_EXECUTABLE
-        )
+        self._executable = cmd.resolve_executable(executable)
         self._binary = cmd.remote_binary(self._executable)
         manifest = cmd.check_bundle(self._bundle, self._executable)
-        self._bundle_version = str(manifest.get("version") or "")
+        self._bundle_version = cmd.bundle_version(manifest) or ""
         self._binary_sha256 = _sha256(self._bundle / "bin" / self._executable)
         self._reasoning_effort = reasoning_effort
         self._max_tokens = int(max_tokens) if max_tokens is not None else None
@@ -191,9 +189,12 @@ class MetacodesAgent(BaseInstalledAgent):
         remote = shlex.quote(cmd.REMOTE_BUNDLE)
         await self.exec_as_root(environment, command=f"rm -rf {remote} && mkdir -p {remote}")
         await environment.upload_dir(self._bundle, cmd.REMOTE_BUNDLE)
+        present_optional = tuple(
+            rel for rel in cmd.OPTIONAL_BUNDLE_EXECUTABLES if (self._bundle / rel).is_file()
+        )
         executables = " ".join(
             shlex.quote(f"{cmd.REMOTE_BUNDLE}/{rel}")
-            for rel in dict.fromkeys(cmd.BUNDLE_EXECUTABLES + (f"bin/{self._executable}",))
+            for rel in cmd.bundle_executables(self._executable) + present_optional
         )
         binary = shlex.quote(self._binary)
         await self.exec_as_root(

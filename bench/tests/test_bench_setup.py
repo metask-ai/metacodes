@@ -310,9 +310,9 @@ elif name == "sysctl":
 elif name == "zig":
     if args[:1] == ["version"]:
         print("0.16.0")
-    elif args[:2] == ["build", "install"]:
+    elif args[:2] == ["build", "runner"]:
         prefix = Path(args[args.index("--prefix") + 1])
-        (prefix / "bin/metacodes").write_text("cross-compiled overlay")
+        (prefix / "bin/metacodes-runner").write_text("cross-compiled overlay")
 elif name == "metacodes":
     print("METASK_VERIFICATION_URI=https://example.invalid/device", file=sys.stderr, flush=True)
     print("METASK_USER_CODE=ABCD-1234", file=sys.stderr, flush=True)
@@ -329,16 +329,26 @@ LOWEST_EPHEMERAL_PORT = 32768
 
 def release_fixture(root, version="9.9.9", corrupt=False):
     """A release directory laid out like GitHub's download URLs."""
-    name = f"metacodes-{version}-x86_64-linux-gnu"
+    name = setup.release_name(version)
     unit = root / "unit" / name
     for file in BUNDLE_EXECUTABLES:
         path = unit / file
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"release " + file.encode())
         path.chmod(0o755)
-    atomic_json(unit / "manifest.json", {"target": {"id": "x86_64-linux-gnu", "os": "linux"},
-                                         "release": {"version": version},
-                                         "source": {"commit": "feedfacecafe", "dirty": False}})
+    agentcore_match = setup.AGENTCORE_RELEASE.fullmatch(version)
+    if agentcore_match:
+        manifest = {"schema_version": 1, "vendor": "metask", "name": "agentcore",
+                    "version": agentcore_match.group(1),
+                    "target": {"id": "x86_64-linux-gnu", "os": "linux"},
+                    "source": {"commit": "feedfacecafe", "dirty": False}}
+    else:
+        (unit / "bin/metacodes").write_bytes(b"release bin/metacodes")
+        (unit / "bin/metacodes").chmod(0o755)
+        manifest = {"target": {"id": "x86_64-linux-gnu", "os": "linux"},
+                    "release": {"version": version},
+                    "source": {"commit": "feedfacecafe", "dirty": False}}
+    atomic_json(unit / "manifest.json", manifest)
     download = root / "site" / "download" / version
     download.mkdir(parents=True)
     archive = download / (name + ".tar.gz")
@@ -608,7 +618,7 @@ class LocalSetupTest(SetupFixture):
         bundle = Path(cfg["bundle"])
         self.assertEqual(bundle, self.state / "bench/bundles/metacodes-9.9.9-x86_64-linux-gnu")
         self.assertEqual(check_bundle(bundle)["target"]["id"], "x86_64-linux-gnu")
-        self.assertTrue(os.access(bundle / "bin/metacodes", os.X_OK))
+        self.assertTrue(os.access(bundle / "bin/metacodes-runner", os.X_OK))
         self.assertEqual(cfg["bundle_source"]["sha256"], self.release_digest)
         self.assertEqual((cfg["metrics_bind"], cfg["metrics_host"]), ("127.0.0.1", "192.168.5.2"))
         docker_config = json.loads((self.home / ".docker/config.json").read_text())
@@ -656,14 +666,72 @@ class LocalSetupTest(SetupFixture):
         atomic_json(self.config, cfg)
         progress = setup.run_setup(self.config, options={"source": str(checkout), "base_release": "9.9.9"})
         self.assertEqual(self.step(progress, "bundle")["status"], "done", self.step(progress, "bundle"))
-        build = next(c[1] for c in self.calls("zig") if c[1][:2] == ["build", "install"])
+        build = next(c[1] for c in self.calls("zig") if c[1][:2] == ["build", "runner"])
         self.assertIn("-Dtarget=x86_64-linux-gnu.2.31", build)
         kernel = hashlib.sha256(b"release libexec/metacodes/metacodes-formal-kernel").hexdigest()
         self.assertIn("-Dformal-kernel-sha256=" + kernel, build)
         bundle = Path(self.cfg()["bundle"])
         self.assertTrue(bundle.name.startswith("metacodes-dev-") and bundle.name.endswith("-x86_64-linux-gnu"))
-        self.assertEqual((bundle / "bin/metacodes").read_text(), "cross-compiled overlay")
+        self.assertEqual((bundle / "bin/metacodes-runner").read_text(), "cross-compiled overlay")
+        self.assertFalse((bundle / "bin/metacodes").exists())
         self.assertEqual(self.cfg()["bundle_source"]["base_release"], "9.9.9")
+
+    def test_agentcore_release_tag_downloads_and_verifies_bundle(self):
+        agentcore_release, digest = release_fixture(self.root / "agentcore", version="agentcore-v9.9.9")
+        self.addCleanup(agentcore_release.server_close)
+        self.addCleanup(agentcore_release.shutdown)
+        os.environ["METACODES_RELEASE_BASE"] = f"http://127.0.0.1:{agentcore_release.server_port}"
+        progress = setup.run_setup(self.config, options={"bundle_version": "agentcore-v9.9.9"})
+        self.assertEqual(self.step(progress, "bundle")["status"], "done", self.step(progress, "bundle"))
+        cfg = self.cfg()
+        bundle = Path(cfg["bundle"])
+        self.assertEqual(bundle, self.state / "bench/bundles/metask-agentcore-9.9.9-x86_64-linux-gnu")
+        self.assertFalse((bundle / "bin/metacodes").exists())
+        self.assertTrue(os.access(bundle / "bin/metacodes-runner", os.X_OK))
+        self.assertEqual(cfg["bundle_source"]["version"], "agentcore-v9.9.9")
+        self.assertEqual(cfg["bundle_source"]["sha256"], digest)
+        self.assertTrue(cfg["bundle_source"]["url"].endswith("/download/agentcore-v9.9.9/metask-agentcore-9.9.9-x86_64-linux-gnu.tar.gz"))
+
+    def test_release_admission_filters_pre_kernel_agentcore_and_prefers_kernel_agentcore_by_default(self):
+        self.assertFalse(setup.linux_release({
+            "tag_name": "agentcore-v0.21.1",
+            "assets": [{"name": "metask-agentcore-0.21.1-x86_64-linux-gnu.tar.gz"}],
+        }))
+        self.assertTrue(setup.linux_release({
+            "tag_name": "agentcore-v0.21.2",
+            "assets": [{"name": "metask-agentcore-0.21.2-x86_64-linux-gnu.tar.gz"}],
+        }))
+        agentcore_release, digest = release_fixture(self.root / "agentcore-default", version="agentcore-v0.21.2")
+        self.addCleanup(agentcore_release.server_close)
+        self.addCleanup(agentcore_release.shutdown)
+        base = f"http://127.0.0.1:{agentcore_release.server_port}"
+        (self.root / "agentcore-default" / "site" / "releases.json").write_text(json.dumps([
+            {"tag_name": "agentcore-v0.21.2", "assets": [{"name": "metask-agentcore-0.21.2-x86_64-linux-gnu.tar.gz"}]},
+            {"tag_name": "agentcore-v0.21.1", "assets": [{"name": "metask-agentcore-0.21.1-x86_64-linux-gnu.tar.gz"}]},
+            {"tag_name": "0.18.1", "assets": [{"name": "metacodes-0.18.1-x86_64-linux-gnu.tar.gz"}]},
+        ]))
+        with patch.dict(os.environ, {"METACODES_RELEASES_API": base + "/releases.json",
+                                     "METACODES_RELEASE_BASE": base}):
+            self.assertEqual(setup.published_releases(), ["agentcore-v0.21.2", "0.18.1"])
+            self.assertEqual(setup.latest_release(types.SimpleNamespace(options={}, log=lambda _text: None)),
+                             "agentcore-v0.21.2")
+            progress = setup.run_setup(self.config)
+        self.assertEqual(self.step(progress, "bundle")["status"], "done", self.step(progress, "bundle"))
+        cfg = self.cfg()
+        self.assertEqual(Path(cfg["bundle"]), self.state / "bench/bundles/metask-agentcore-0.21.2-x86_64-linux-gnu")
+        self.assertEqual(cfg["bundle_source"]["version"], "agentcore-v0.21.2")
+        self.assertEqual(cfg["bundle_source"]["sha256"], digest)
+
+    def test_remote_spec_carries_pinned_executable(self):
+        relay = executors.parse({"kind": "ssh", "name": "gpu", "host": "gpu", "user": "dev"})
+        spec = {"name": "r", "model": "tokenjoy/test-model", "bundle": "/tmp/bundle", "executable": "metacodes",
+                "jobs_dir": str(self.root / "jobs"), "dataset_args": ["-d", "terminal-bench@2.1"], "tasks": ["fix-git"],
+                "key_env": "METASK_API_KEY", "attempts": 1, "concurrency": 1, "executor": relay.spec()}
+        run = executors.RemoteRun(spec, log=lambda _text: None)
+        argv = run.remote_spec()["argv"]
+        self.assertIn("executable=metacodes", argv)
+        default_run = executors.RemoteRun({k: v for k, v in spec.items() if k != "executable"}, log=lambda _text: None)
+        self.assertIn("executable=metacodes-runner", default_run.remote_spec()["argv"])
 
     def test_mac_vm_without_nested_virtualization_fails_before_installing(self):
         os.environ["FAKE_HV_SUPPORT"] = "0"
