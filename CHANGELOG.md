@@ -29,6 +29,21 @@ status, compatibility boundaries, and entry points are defined by
   `TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT` (8), and `format_version` /
   `writer_product` / `kernel_version` on transcript listings (#1326).
 
+### Changed
+
+- **The bundled `rg` is ripgrep 16.0.0.** Every release unit and AgentCore
+  bundle carried ripgrep 15.2.0; the 16.0.0 release binaries replace it on
+  every target, each archive checked against its published `.sha256` and the
+  GitHub Releases API. Upstream lists bug fixes and new flags
+  (`-G/--glob-not`, `--in`, `--max-bytes`) and no incompatible change. The
+  fixes a search can notice are more exact `.gitignore` parsing, glob
+  character classes that no longer match `/`, multiline matches found past
+  the look-ahead window, and control characters stripped from printed paths.
+  An `aarch64-windows` bundle now gets ripgrep's own ARM64 `rg.exe` instead
+  of the x86_64 one through Windows' x64 emulation: ripgrep has published
+  that build since 15.0.0, but only 16.0.0 links its C runtime statically, so
+  it starts without the Visual C++ Redistributable (BurntSushi/ripgrep#3607).
+
 ## 0.18.1 — 2026-12-10
 
 A bug-fix release, with a few small additions. On Windows the default

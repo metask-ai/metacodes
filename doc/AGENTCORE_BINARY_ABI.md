@@ -456,9 +456,9 @@ SHA-256 verified at staging), records it in the manifest `files` whitelist, and
 declares it under `runtime_assets` (name, upstream version and revision, path,
 license, role); the MIT license text ships beside it as
 `bin/ripgrep-LICENSE-MIT`. A target with no vendored ripgrep artifact fails
-bundle assembly instead of shipping tools that cannot execute;
-`aarch64-windows` deliberately maps to the x86_64 executable, which
-Windows-on-ARM runs through its built-in x64 emulation. Hosts deploy the file
+bundle assembly instead of shipping tools that cannot execute. Every target,
+`aarch64-windows` included, gets an executable for its own architecture, and a
+Windows `rg.exe` links the C runtime statically. Hosts deploy the file
 next to their own executable (that location is probed automatically) or point
 `RG_BIN` at it.
 

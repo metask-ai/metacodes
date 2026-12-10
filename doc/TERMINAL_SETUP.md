@@ -6,8 +6,10 @@ terminal can only report Shift+Enter when it tells it apart from Enter, and
 not every terminal does. Ctrl+J starts a new line with no setup: a terminal
 sends it as the line feed byte (`0a`), which is not the byte Enter sends
 (`0d`). Ctrl+M sends `0d` and submits. When the footer says
-`\ + ⏎ for newline`, Shift+Enter submits in this terminal; Ctrl+J inserts the
-line break, and so does ending a line with `\` and pressing Enter.
+`ctrl + j for newline` or `\ + ⏎ for newline`, Shift+Enter submits in this
+terminal; the footer names the key that inserts the line break instead
+([the footer hint](#the-footer-hint)), and ending a line with `\` and pressing
+Enter always does.
 `/terminal-setup` (or `metacodes terminal-setup`) makes Shift+Enter work where
 the terminal's own settings can. Further down: [selecting text with
 the mouse](#selecting-text-with-the-mouse) while metacodes runs,
@@ -60,6 +62,8 @@ them as `ESC CR`, a newline, instead of Esc followed by Enter.
 metacodes terminal-setup [--dry-run | --restore]
                          [--terminal apple-terminal|vscode|vscode-insiders|cursor|windsurf|vscodium]
                          [--keybindings <keybindings.json>]
+metacodes terminal-setup --newline-state   # print the newline key for this terminal (see "The footer hint")
+metacodes terminal-setup --ask-again       # forget the answers to the terminal setup question asked at startup
 ```
 
 Without `--terminal`, the command sets up the terminal it runs in (from
@@ -76,7 +80,7 @@ settings changes.
 
 - **Restart Terminal afterwards.** Terminal reads its profiles when it starts:
   until you quit it (⌘Q) and open it again, this window and any new one still
-  send a plain Return. The footer keeps saying `\ + ⏎` until then.
+  send a plain Return. The footer says `ctrl + j for newline` until then.
 - **A profile without its own key map gets a copy of the built-in one.** A
   profile's key map replaces Terminal's built-in map as a whole, so a map
   holding only Shift+Return would turn off F1–F20, Shift+arrows and
@@ -152,7 +156,10 @@ Each change is backed up first, into `<state root>/terminal-setup/`
 (`metacodes doctor` shows the state root): the whole of Terminal's settings as
 `apple-terminal-<UTC time>.plist`, the `keybindings.json` as it was as
 `<build>-keybindings-<UTC time>.json`. The same directory holds
-`installed.json`, the record of what the command changed.
+`installed.json`, the record of what the command changed. The record names
+each backup by its file name, so the paths the command prints follow the state
+directory when it moves; a record that kept whole paths (0.18.1 and earlier) is
+read the same way, by the file name alone.
 
 The record is written before the change and kept in step with it. If it cannot
 be read, nothing is changed (it would otherwise be saved over) until it is
@@ -175,6 +182,95 @@ The backups stay. To put back all of Terminal's settings exactly as they were,
 quit Terminal and run `defaults import com.apple.Terminal <backup>`; for
 `keybindings.json`, copy the backup over it.
 
+## The first-start question
+
+In a terminal it can set up, `metacodes` asks once whether to do it. It asks
+before the interface starts, after the update notice when there is one, so in
+Apple Terminal you can quit and reopen Terminal with no session to lose:
+
+```
+Shift+Enter does not insert a newline in Apple Terminal yet.
+metacodes can map Shift+Return in your default profile "Basic".
+Terminal's settings are backed up first; undo with: metacodes terminal-setup --restore
+  1. Set it up
+  2. Not now
+  3. Don't ask again
+Choice [1]:
+```
+
+In a VS Code build the second line names the `keybindings.json` the binding
+goes into.
+
+It is asked only when all of these hold; otherwise nothing is asked and
+nothing is printed:
+
+- An interactive session is starting: no subcommand (`login`, `update`,
+  `terminal-setup`, `doctor`, ...), no `-p` / `--print`, no other headless
+  mode.
+- Standard input, output and error are all terminals, and `TERM` is not
+  `dumb`.
+- It is not an SSH session (`SSH_CONNECTION` and `SSH_TTY` are unset or
+  empty).
+- Neither `METACODES_NO_PROBE` nor `METACODES_NO_TERMINAL_SETUP_OFFER` is
+  set.
+- The terminal is Apple Terminal or a local VS Code build, and setup has
+  something to add there: `metacodes terminal-setup --newline-state` ends in
+  `:setup-available`. A VS Code window on another machine and a session inside
+  tmux are not asked.
+- This terminal has no answer on record that ends the asking (below).
+
+| Answer | What it does | Recorded as | Asked again |
+| --- | --- | --- | --- |
+| `1`, or Enter alone | runs what `/terminal-setup` runs, with the same backup and the same record | `yes` | no |
+| `2`, anything else, or closing the terminal at the question | nothing | `later` | at the next start, once; after the second time, no more |
+| `3` | nothing | `never` | no |
+
+After `1`, Apple Terminal answers `Done. Quit Terminal (Cmd+Q) and open it
+again: Shift+Enter then inserts a newline.` and `In this window, Ctrl+J inserts
+a newline.`; a VS Code build answers `Done. Shift+Enter inserts a newline in
+this terminal now.` When setup leaves the terminal alone or fails (Shift+Enter
+is bound to something else already, a file cannot be written), it prints what
+`/terminal-setup` prints for that, the session starts, and the question is not
+asked again. The interface that starts next gets the newline key as the answer
+left it ([the footer hint](#the-footer-hint)): `shift-enter` in a VS Code
+build, `ctrl-j:restart-terminal` in Apple Terminal until it is reopened.
+
+The answers are in `<state root>/terminal-setup/offer.json`, beside
+`installed.json`, one entry per terminal: `apple-terminal`, and `vscode:<build>`
+for each VS Code build (`vscode:code`, `vscode:cursor`, ...). An answer in Apple
+Terminal does not answer for VS Code.
+
+```json
+{
+  "schema": 1,
+  "hosts": {
+    "apple-terminal": { "answer": "yes", "asked": 1, "version": "0.18.2" },
+    "vscode:cursor": { "answer": "never", "asked": 1, "version": "0.18.2" }
+  }
+}
+```
+
+`asked` counts how often the question was shown and `version` is the metacodes
+that wrote the entry. The entry is written as `later` before the question is
+shown, which is why closing the terminal counts as "Not now". A record that
+cannot be read or written means no question.
+
+Running the command yourself settles the question too. `/terminal-setup` or
+`metacodes terminal-setup` records `yes` for the terminal it was run for,
+whether it set it up or left it alone. `/terminal-setup restore` or
+`--restore` records `never`, for the terminals it undid and, without
+`--terminal`, for the one it ran in: you just undid it. A dry run records
+nothing; for Apple Terminal and VS Code builds, `/terminal-setup status` ends
+with a `Startup question:` line that says where that terminal stands.
+
+To be asked again, run `metacodes terminal-setup --ask-again`: it deletes
+`offer.json`, and with it every terminal's answer.
+
+`METACODES_NO_TERMINAL_SETUP_OFFER` (any value) turns the question off and
+changes nothing else: the footer hint and `/terminal-setup` work as before.
+`metacodes-tui` sets it for the built-in interface when it hands back a
+session that `metacodes` handed to it, because `metacodes` has asked by then.
+
 ## Other terminals
 
 Ctrl+J starts a new line as it is. For Shift+Enter, bind it in
@@ -192,8 +288,10 @@ Inside tmux, Shift+Enter reaches metacodes only when tmux forwards modified
 keys: set `extended-keys on` (see [tmux](#tmux) below). metacodes reads both
 forms tmux sends them in, its default `ESC [27;2;13~` and the CSI u form
 `ESC [13;2u` of `extended-keys-format csi-u`. metacodes cannot see that
-setting, so inside tmux the footer says `\ + ⏎ for newline` even when tmux
-forwards the keys. Ctrl+J needs none of this: tmux passes it on as it is.
+setting, so inside tmux the footer says `ctrl + j for newline` even when tmux
+forwards the keys; the default interface changes it to `shift + ⏎ for newline`
+once a Shift+Enter arrives. Ctrl+J needs none of this: tmux passes it on as it
+is.
 
 ## Turning the keyboard protocol off
 
@@ -205,20 +303,60 @@ startup. Leaving, handing the terminal to `$EDITOR`, and being stopped and
 continued (`kill -STOP`, then `kill -CONT`) then send nothing for them either.
 Use it when keys come out garbled, or not at all, with the protocol on, as
 they can in some terminals or behind a multiplexer that rewrites them.
-Shift+Enter then submits in the terminals of the table's first two rows: end a
-line with `\` and press Enter, or bind Shift+Enter to `ESC CR` as above. The
-footer says `\ + ⏎ for newline`, `/doctor` shows the protocol as off and why,
-and `/terminal-setup` says the variable is set.
+Shift+Enter then submits in the terminals of the table's first two rows: press
+Ctrl+J, end a line with `\` and press Enter, or bind Shift+Enter to `ESC CR` as
+above. The footer says `ctrl + j for newline`, `/doctor` shows the protocol as
+off and why, and `/terminal-setup` says the variable is set.
 
 ## The footer hint
 
-The footer says `shift + ⏎ for newline` when Shift+Enter inserts a newline: the
+The footer names the key that inserts a newline in this terminal. It says
+`shift + ⏎ for newline` when Shift+Enter does: the
 terminal speaks the keyboard protocol (outside tmux, see above); VS Code's `keybindings.json` holds the
 binding (whoever added it), and so does that of every profile with shortcuts of
 its own; or `/terminal-setup` mapped it in Apple Terminal, the Terminal running
 now is not the one that was running at setup (setup records it even when run
 from another terminal), and the mapping is still in one of the profiles it
 changed.
+
+Otherwise it says `ctrl + j for newline`, and `\ + ⏎ for newline` where Ctrl+J
+cannot be counted on either: in a VS Code build on Windows or Linux without
+the binding (inferred, not measured: VS Code binds Ctrl+J to its panel there),
+in a VS Code window on another machine whatever system metacodes runs on
+(whether Ctrl+J gets through is up to the machine that shows the window, which
+cannot be seen from here), with `METACODES_NO_PROBE` set, without a state
+directory, and in `metacodes-tui` started on its own, without `metacodes`.
+
+Both interfaces start from the same answer and only ever move it to
+`shift + ⏎`. The default interface also does so once a Shift+Enter key arrives
+and, on Windows, from the start in Windows Terminal outside VS Code and SSH;
+until the first message it shows a line above the input box with the key and
+what would make Shift+Enter work. The built-in interface (`--zig-tui`) does so
+on a Windows console whose key records type text.
+
+`metacodes terminal-setup --newline-state` prints the part of that answer the
+terminal's settings give, as one word, and changes nothing. The keyboard
+protocol is not in it: only a running session knows whether the terminal
+answered. In Apple Terminal the answer comes from `plutil` reading Terminal's
+settings, at every start. That read gets two seconds; when it takes longer it
+is stopped, the answer is `ctrl-j`, and the first-start question is not asked.
+`/terminal-setup` itself keeps its longer limit.
+
+| Output | When |
+| --- | --- |
+| `shift-enter` | a Shift+Enter binding in the terminal's settings is in effect (the VS Code and Apple Terminal cases above) |
+| `ctrl-j:setup-available`, `backslash:setup-available` | Apple Terminal or a local VS Code build without the binding: `/terminal-setup` adds it (`backslash` in a VS Code build on Windows or Linux) |
+| `ctrl-j:restart-terminal` | Apple Terminal has the mapping, and the Terminal running now was running when it went in: quit it (⌘Q) and open it again |
+| `backslash:vscode-remote` | a VS Code window on another machine: the binding belongs on the machine that shows the window, and so does the answer to whether Ctrl+J gets through, so the key is `backslash` on every system |
+| `ctrl-j:tmux` | inside tmux, which forwards Shift+Enter only with `extended-keys on` |
+| `ctrl-j` | any other terminal; Apple Terminal with the mapping but no record of setup, with a record that cannot be read, outside Terminal's process tree, or when its settings could not be read within two seconds |
+| `backslash` | `METACODES_NO_PROBE` is set or there is no state directory: nothing is looked up |
+
+`metacodes` works this out before it hands the terminal to `metacodes-tui` and
+passes it on in `METACODES_TUI_NEWLINE`, in the same spelling; whatever the
+variable held before is replaced. `metacodes-tui` reads the variable and takes
+it out of its environment, and after `/terminal-setup` changes something it
+asks `metacodes terminal-setup --newline-state` again.
 
 ## Selecting text with the mouse
 
@@ -370,7 +508,7 @@ the terminal about the keyboard protocol at startup instead of knowing it by
 name; the question goes through SSH to the terminal you see. On a slow link
 the answer can come after metacodes stopped waiting for it at startup
 (120 ms); the protocol is turned on when it arrives, and until then
-Shift+Enter submits and the footer says `\ + ⏎ for newline`. Drag-to-copy
+Shift+Enter submits and the footer says `ctrl + j for newline`. Drag-to-copy
 reaches your clipboard only through OSC 52 (see above).
 
 ## Stopping it and dumb terminals

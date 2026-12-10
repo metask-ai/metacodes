@@ -35,6 +35,7 @@ pub const ContextWindowNumbers = struct {
     input_limit: ?u64 = null,
     /// Upper bound on prompt + completion tokens.
     total_limit: ?u64 = null,
+    unspecified_limit: ?u64 = null,
     /// The rejected request's prompt (input) tokens, when reported.
     input_actual: ?u64 = null,
     /// The rejected request's prompt + completion tokens, when reported.
@@ -43,16 +44,17 @@ pub const ContextWindowNumbers = struct {
     completion: ?u64 = null,
 
     pub fn isEmpty(self: ContextWindowNumbers) bool {
-        return self.input_limit == null and self.total_limit == null and
+        return self.input_limit == null and self.total_limit == null and self.unspecified_limit == null and
             self.input_actual == null and self.total_actual == null and self.completion == null;
     }
 
-    /// The largest prompt the server will take. A total-form message needs the
-    /// completion reservation; when the message did not state one, the caller
-    /// passes what it sent as `max_tokens`.
+    /// The largest prompt the server will take. A total-form message, and one
+    /// that states a limit without saying which kind, needs the completion
+    /// reservation; when the message did not state one, the caller passes what
+    /// it sent as `max_tokens`.
     pub fn inputCap(self: ContextWindowNumbers, assumed_completion: u64) ?u64 {
         if (self.input_limit) |limit| return limit;
-        const total = self.total_limit orelse return null;
+        const total = self.total_limit orelse self.unspecified_limit orelse return null;
         const completion = self.completion orelse assumed_completion;
         return total -| completion;
     }
@@ -109,6 +111,15 @@ pub fn parseContextWindowNumbers(body: []const u8) ContextWindowNumbers {
         // "longer than the model's context length (1048576 tokens)"
         if (numberAfter(body, at + "context length".len)) |limit| out.total_limit = limit.value;
     }
+    const exceeds = "input exceeds the context limit";
+    if (indexOfIgnoreCase(body, 0, exceeds)) |at| {
+        const tail = std.mem.trimStart(u8, body[at + exceeds.len ..], " \t");
+        if (tail.len > 0 and tail[0] == '(') {
+            if (readDigits(tail, 1)) |n| {
+                if (std.ascii.startsWithIgnoreCase(tail[n.end..], " tokens)")) out.unspecified_limit = n.value;
+            }
+        }
+    }
     for ([_][]const u8{ "from the input messages", "in the messages" }) |phrase| {
         if (indexOfIgnoreCase(body, 0, phrase)) |at| {
             if (numberBefore(body, at)) |v| out.input_actual = out.input_actual orelse v;
@@ -135,18 +146,19 @@ fn indexOfGreaterThan(body: []const u8, from: usize) ?usize {
 
 const Number = struct { value: u64, end: usize };
 
-/// Skip at most a few non-digit bytes (" of ", " is ", " (", " a total of ")
-/// and read one digit run. Thousands separators (`,` / `_`) inside the run are
-/// tolerated; anything further away is another sentence.
+/// Read the digit run that follows `from` after blanks, `:` or `(` and at most
+/// one of the words a server puts before a count (" of ", " is ", " about ",
+/// " a total of "). Thousands separators (`,` / `_`) inside the run are
+/// tolerated; any other text in between means the number is not this count.
 fn numberAfter(body: []const u8, from: usize) ?Number {
-    const MAX_SKIP = 24;
-    var i = from;
-    var skipped: usize = 0;
-    while (i < body.len and !std.ascii.isDigit(body[i])) : (i += 1) {
-        skipped += 1;
-        if (skipped > MAX_SKIP) return null;
+    var tail = std.mem.trimStart(u8, body[from..], " \t:(");
+    for ([_][]const u8{ "a total of ", "about ", "is ", "of " }) |prefix| {
+        if (std.ascii.startsWithIgnoreCase(tail, prefix)) {
+            tail = std.mem.trimStart(u8, tail[prefix.len..], " \t(");
+            break;
+        }
     }
-    return readDigits(body, i);
+    return readDigits(body, body.len - tail.len);
 }
 
 /// Walk back over at most a few non-digit bytes ("tokens ", " (") to the digit
@@ -290,4 +302,49 @@ test "overflow numbers: thousands separators and unknown wording" {
     // A digit run far from the keyword is another sentence, not a limit.
     const far = parseContextWindowNumbers("maximum context length reached for this deployment; contact support, ticket 12345678");
     try std.testing.expectEqual(@as(?u64, null), far.total_limit);
+}
+
+test "overflow numbers: a number that is not stated as the limit is not read as one" {
+    for ([_][]const u8{
+        "context length exceeded. Request ID: 987654",
+        "maximum context length exceeded. Request ID: 987654",
+        "Input exceeds the context limit. Request ID: 987654",
+        "Input exceeds the context limit (987654 request ID)",
+        "{\"error\":{\"message\":\"context length exceeded\",\"request_id\":\"987654\"}}",
+        "maximum context length reached, trace 4096",
+    }) |message| {
+        try std.testing.expect(isContextWindowExceeded(message));
+        const numbers = parseContextWindowNumbers(message);
+        try std.testing.expect(numbers.isEmpty());
+        try std.testing.expectEqual(@as(?u64, null), numbers.inputCap(32_000));
+    }
+    const stated = parseContextWindowNumbers("This model's maximum context length is 128000 tokens. Request ID: 987654");
+    try std.testing.expectEqual(@as(?u64, 128000), stated.total_limit);
+    try std.testing.expectEqual(@as(?u64, null), stated.total_actual);
+    const colon = parseContextWindowNumbers("maximum context length: 8192");
+    try std.testing.expectEqual(@as(?u64, 8192), colon.total_limit);
+}
+
+test "overflow numbers: context limit states its value without a window kind and is read as a total" {
+    for ([_][]const u8{
+        "Input exceeds the context limit (1048568 tokens).",
+        "Input exceeds the context limit (1048568 tokens). Request ID: 987654",
+        "{\"error\":{\"message\":\"input exceeds the context limit (1,048,568 tokens)\"}}",
+    }) |message| {
+        try std.testing.expect(isContextWindowExceeded(message));
+        const numbers = parseContextWindowNumbers(message);
+        try std.testing.expectEqual(@as(?u64, 1048568), numbers.unspecified_limit);
+        try std.testing.expectEqual(@as(?u64, null), numbers.input_limit);
+        try std.testing.expectEqual(@as(?u64, null), numbers.total_limit);
+        try std.testing.expect(!numbers.isEmpty());
+        try std.testing.expectEqual(@as(?u64, 1048568 - 32_000), numbers.inputCap(32_000));
+        try std.testing.expectEqual(@as(?u64, null), numbers.inputActual(32_000));
+    }
+}
+
+test "overflow numbers: OpenRouter states an approximate request size after the limit" {
+    const n = parseContextWindowNumbers("{\"error\":{\"message\":\"This endpoint's maximum context length is 200000 tokens. However, you requested about 222956 tokens (208956 of text input, 14000 in the output). Please reduce the length of either one.\",\"code\":400}}");
+    try std.testing.expectEqual(@as(?u64, 200000), n.total_limit);
+    try std.testing.expectEqual(@as(?u64, 222956), n.total_actual);
+    try std.testing.expectEqual(@as(?u64, 200000 - 14000), n.inputCap(14000));
 }
