@@ -48,11 +48,10 @@ const prompt_profile_section_count: u32 = 7;
 const goal_section_count: u32 = 8;
 const flag_has_compact_summary: u32 = 1 << 0;
 const role_ext_flag: u8 = 0x80;
-const ext_flag_origin_host: u8 = 1 << 0;
-const ext_flag_unknown_origin: u8 = 1 << 1;
-const ext_flag_extra_json: u8 = 1 << 2;
-const ext_flag_block_extras: u8 = 1 << 3;
-const ext_flags_mask: u8 = ext_flag_origin_host | ext_flag_unknown_origin | ext_flag_extra_json | ext_flag_block_extras;
+const ext_flag_unknown_origin: u8 = 1 << 0;
+const ext_flag_extra_json: u8 = 1 << 1;
+const ext_flag_block_extras: u8 = 1 << 2;
+const ext_flags_mask: u8 = ext_flag_unknown_origin | ext_flag_extra_json | ext_flag_block_extras;
 
 pub const Error = error{
     OutOfMemory,
@@ -581,8 +580,7 @@ fn boundedSection(bytes: []const u8, limits: Limits) Error!u64 {
 }
 
 fn messageNeedsTrailer(item: message.Message) bool {
-    return item.origin != .participant or
-        item.unknown_origin.len > 0 or
+    return item.unknown_origin.len > 0 or
         item.extra_json.len > 0 or
         item.block_extras.len > 0;
 }
@@ -966,7 +964,6 @@ pub fn representableEqual(a: []const message.Message, b: []const message.Message
     if (a.len != b.len) return false;
     for (a, b) |left, right| {
         if (left.role != right.role or
-            left.origin != right.origin or
             !std.mem.eql(u8, left.unknown_origin, right.unknown_origin) or
             !std.mem.eql(u8, left.extra_json, right.extra_json) or
             !blockExtrasEqual(left.block_extras, right.block_extras) or
@@ -1049,7 +1046,6 @@ fn writeMessage(writer: *Writer, item: message.Message) Error!void {
     };
     if (needs_trailer) {
         var ext_flags: u8 = 0;
-        if (item.origin == .host) ext_flags |= ext_flag_origin_host;
         if (item.unknown_origin.len > 0) ext_flags |= ext_flag_unknown_origin;
         if (item.extra_json.len > 0) ext_flags |= ext_flag_extra_json;
         if (item.block_extras.len > 0) ext_flags |= ext_flag_block_extras;
@@ -1180,7 +1176,6 @@ fn readMessage(
         reader.message_extensions_seen = true;
         const ext_flags = try readInt(reader, u8, messages_end);
         if (ext_flags == 0 or (ext_flags & ~ext_flags_mask) != 0) return error.Corrupt;
-        if ((ext_flags & ext_flag_origin_host) != 0) origin = .host;
         if ((ext_flags & ext_flag_unknown_origin) != 0) {
             const raw = try readString(reader, allocator, messages_end, limits);
             if (raw.len == 0) {
@@ -1188,6 +1183,7 @@ fn readMessage(
                 return error.Corrupt;
             }
             unknown_origin = raw;
+            origin = .host;
         }
         if ((ext_flags & ext_flag_extra_json) != 0) {
             const raw = try readString(reader, allocator, messages_end, limits);
@@ -1997,7 +1993,6 @@ const RepresentableVariant = enum {
     base,
     unrepresented,
     role,
-    origin,
     unknown_origin,
     extra_json,
     block_extra_index,
@@ -2060,7 +2055,7 @@ fn representableFixture(allocator: std.mem.Allocator, variant: RepresentableVari
             .role = if (variant == .role) .assistant else .user,
             .blocks = &first,
             .delivered = variant == .unrepresented,
-            .origin = if (variant == .origin) .host else .participant,
+            .origin = if (variant == .unrepresented) .host else .participant,
             .unknown_origin = if (variant == .unknown_origin) "plugin" else "",
             .extra_json = if (variant == .extra_json) "\"k\":2" else "\"k\":1",
             .block_extras = &first_extras,
@@ -2200,4 +2195,124 @@ test "incremental checkpoint exports the same suffix for short and long historie
         source.offset = 0;
         try std.testing.expectError(error.Corrupt, decodeFromSource(a, .{ .ctx = &source, .read_fn = TestSource.read }, limits));
     }
+}
+
+test "checkpoint preserves message extensions across full and incremental export while keeping plain checkpoints on legacy marker" {
+    const a = std.testing.allocator;
+    const limits: Limits = .{ .hard_bytes = 4 * 1024 * 1024 };
+
+    var plain_conv = Conversation.init(a);
+    defer plain_conv.deinit();
+    try plain_conv.appendText(.user, "plain");
+    const plain_snap: Snapshot = .{
+        .session_id = core.session_id.gen(),
+        .checkpoint_generation = 1,
+        .last_run_id = 1,
+        .last_compact_id = 0,
+        .terminal_id = 1,
+        .terminal_kind = .run,
+        .model = "plain-model",
+        .conversation = &plain_conv,
+        .conversation_mode = .full,
+    };
+    var plain_sink: TestSink = .{ .allocator = a };
+    defer plain_sink.deinit();
+    _ = try exportToSink(plain_snap, limits, .{ .ctx = &plain_sink, .write_fn = TestSink.write });
+    try std.testing.expectEqual(CHECKPOINT_COMPATIBILITY_MARKER, getInt(plain_sink.bytes.items[0..HEADER_BYTES], 20, u32));
+
+    var ext_conv = Conversation.init(a);
+    defer ext_conv.deinit();
+    var b0 = [_]message.Block{
+        .{ .text = "hi" },
+        .{ .unknown = "{\"type\":\"audio_clip\",\"ms\":420}" },
+    };
+    var be0 = [_]message.BlockExtra{.{ .block_index = 0, .extra_json = "\"citation\":{\"line\":7}" }};
+    const m0 = try (message.Message{
+        .role = .user,
+        .blocks = &b0,
+        .origin = .host,
+        .extra_json = "\"trace_id\":\"tr-ckpt\"",
+        .block_extras = &be0,
+    }).dupe(a);
+    try ext_conv.append(m0);
+
+    var b1 = [_]message.Block{.{ .text = "auto" }};
+    const m1 = try (message.Message{
+        .role = .assistant,
+        .blocks = &b1,
+        .origin = .participant,
+        .unknown_origin = "automation_bot",
+        .extra_json = "\"server_hint\":{\"tier\":\"fast\"}",
+    }).dupe(a);
+    try ext_conv.append(m1);
+
+    var ext_snap: Snapshot = .{
+        .session_id = core.session_id.gen(),
+        .checkpoint_generation = 1,
+        .last_run_id = 1,
+        .last_compact_id = 0,
+        .terminal_id = 1,
+        .terminal_kind = .run,
+        .model = "ext-model",
+        .conversation = &ext_conv,
+        .conversation_mode = .full,
+    };
+    var full_sink: TestSink = .{ .allocator = a };
+    defer full_sink.deinit();
+    _ = try exportToSink(ext_snap, limits, .{ .ctx = &full_sink, .write_fn = TestSink.write });
+    try std.testing.expectEqual(MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER, getInt(full_sink.bytes.items[0..HEADER_BYTES], 20, u32));
+    var decoded_full = try decodeFixture(a, full_sink.bytes.items);
+    defer decoded_full.deinit();
+    try std.testing.expect(representableEqual(ext_conv.messages.items, decoded_full.conversation.messages.items));
+    try std.testing.expectEqualStrings("\"trace_id\":\"tr-ckpt\"", decoded_full.conversation.messages.items[0].extra_json);
+    try std.testing.expectEqualStrings("\"citation\":{\"line\":7}", decoded_full.conversation.messages.items[0].blockExtraJson(0).?);
+    try std.testing.expectEqualStrings("{\"type\":\"audio_clip\",\"ms\":420}", decoded_full.conversation.messages.items[0].blocks[1].unknown);
+    try std.testing.expectEqual(message.Message.Origin.host, decoded_full.conversation.messages.items[1].origin);
+    try std.testing.expectEqualStrings("automation_bot", decoded_full.conversation.messages.items[1].unknown_origin);
+    try std.testing.expectEqualStrings("\"server_hint\":{\"tier\":\"fast\"}", decoded_full.conversation.messages.items[1].extra_json);
+
+    var meta_sink: TestSink = .{ .allocator = a };
+    defer meta_sink.deinit();
+    var log_sink: TestSink = .{ .allocator = a };
+    defer log_sink.deinit();
+    const base_inc = try exportIncrement(
+        ext_snap,
+        limits,
+        .{ .ctx = &meta_sink, .write_fn = TestSink.write },
+        .{ .ctx = &log_sink, .write_fn = TestSink.write },
+        .{},
+    );
+    ext_snap.checkpoint_generation += 1;
+    var b2 = [_]message.Block{.{ .unknown = "{\"type\":\"citation_card\",\"id\":9}" }};
+    const m2 = try (message.Message{
+        .role = .assistant,
+        .blocks = &b2,
+        .unknown_origin = "plugin_v2",
+    }).dupe(a);
+    try ext_conv.append(m2);
+    meta_sink.bytes.clearRetainingCapacity();
+    const next_inc = try exportIncrement(
+        ext_snap,
+        limits,
+        .{ .ctx = &meta_sink, .write_fn = TestSink.write },
+        .{ .ctx = &log_sink, .write_fn = TestSink.write },
+        base_inc.messages,
+    );
+    try std.testing.expectEqual(MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER, getInt(meta_sink.bytes.items[0..HEADER_BYTES], 20, u32));
+    try meta_sink.bytes.appendSlice(a, log_sink.bytes.items);
+    try meta_sink.bytes.appendSlice(a, &next_inc.report.digest);
+    var decoded_inc = try decodeFixture(a, meta_sink.bytes.items);
+    defer decoded_inc.deinit();
+    try std.testing.expect(representableEqual(ext_conv.messages.items, decoded_inc.conversation.messages.items));
+
+    var tampered = try a.dupe(u8, full_sink.bytes.items);
+    defer a.free(tampered);
+    putInt(tampered[0..HEADER_BYTES], 20, u32, CHECKPOINT_COMPATIBILITY_MARKER);
+    putInt(tampered[0..HEADER_BYTES], 28, u32, section_count);
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(tampered[0 .. tampered.len - DIGEST_BYTES]);
+    var digest: [DIGEST_BYTES]u8 = undefined;
+    h.final(&digest);
+    @memcpy(tampered[tampered.len - DIGEST_BYTES ..], &digest);
+    try std.testing.expectError(error.Corrupt, decodeFixture(a, tampered));
 }

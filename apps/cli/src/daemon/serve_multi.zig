@@ -465,12 +465,12 @@ pub const MultiDaemon = struct {
             defer md.mutex.unlock();
             try md.checkClosingLocked(id);
         }
+        try md.checkSessionFormatForCreate(id, restore, diag);
         const persisted = md.hasTranscript(id);
         if (restore and !persisted) return error.TranscriptNotFound;
         // A fresh conversation would be appended to, or overwrite, the
         // persisted one: restoring it is the caller's explicit choice.
         if (!restore and persisted) return error.TranscriptExists;
-        try md.checkSessionFormatForCreate(id, restore, diag);
 
         const slot = md.buildSlot(id, restore) catch |err| {
             log.err("daemon", "session {s}: App construction failed: {s}", .{ id.asSlice(), @errorName(err) });

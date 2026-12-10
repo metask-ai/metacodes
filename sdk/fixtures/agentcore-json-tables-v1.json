@@ -1046,7 +1046,11 @@
     ],
     "unsupported_transcript_format": [
       "source",
-      "path"
+      "path",
+      "format_version",
+      "max_supported_format_version",
+      "writer_product",
+      "kernel_version"
     ],
     "session_open": [
       "session_id"

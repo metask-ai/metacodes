@@ -2597,6 +2597,133 @@ test "findSession: an exact id or a prefix, newest match first; nothing for an e
     try std.testing.expect(findSession(&list, "0188ffffffffffffffffffff0") == null);
 }
 
+test "oversized meta.json fails closed across writable paths with zero disk mutations and read-only skips lock" {
+    const a = std.testing.allocator;
+    const tmp_home = blk_home: {
+        var _tb: [512]u8 = undefined;
+        break :blk_home try std.fmt.allocPrint(a, "{s}/cc-zig-transcript-oversized-meta-{d}", .{ @import("metacodes-base").tools.test_tmp.dir(&_tb), util_time.nowMs() });
+    };
+    defer {
+        util_fs.testing.rmrfBestEffort(tmp_home);
+        a.free(tmp_home);
+    }
+    const sid = genSessionId();
+    const dir = try sessionDir(a, .{ .path = tmp_home }, "/dummy", sid);
+    defer a.free(dir);
+    try util_fs.mkdirParents(dir);
+
+    const pad = try a.alloc(u8, MAX_META_BYTES + 128);
+    defer a.free(pad);
+    @memset(pad, 'x');
+    const oversized_meta = try std.fmt.allocPrint(a, "{{\"format_version\":2,\"writer_product\":\"future-cli\",\"pad\":\"{s}\"}}\n", .{pad});
+    defer a.free(oversized_meta);
+    const transcript_body = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"hello\"}]}\n";
+
+    {
+        const mpath = try std.fmt.allocPrint(a, "{s}/meta.json\x00", .{dir});
+        defer a.free(mpath);
+        const fd = pfs.open(@ptrCast(mpath.ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        if (fd < 0) return error.OpenFailed;
+        defer _ = pfs.close(fd);
+        var off: usize = 0;
+        while (off < oversized_meta.len) {
+            const n = pfs.write(fd, oversized_meta[off..]);
+            if (n <= 0) return error.WriteFailed;
+            off += @intCast(n);
+        }
+    }
+    {
+        const tpath = try std.fmt.allocPrint(a, "{s}/transcript.jsonl\x00", .{dir});
+        defer a.free(tpath);
+        const fd = pfs.open(@ptrCast(tpath.ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        if (fd < 0) return error.OpenFailed;
+        defer _ = pfs.close(fd);
+        _ = pfs.write(fd, transcript_body);
+    }
+
+    try std.testing.expectError(error.MetaTooLarge, checkWritableFormat(dir, a));
+    try std.testing.expectError(error.MetaTooLarge, Writer.init(a, "/dummy", .{ .path = tmp_home }, "m", sid));
+
+    {
+        var conv = Conversation.init(a);
+        defer conv.deinit();
+        try loadTranscript(&conv, dir, a);
+        try std.testing.expectEqual(@as(usize, 1), conv.len());
+    }
+
+    const lock_path = try std.fmt.allocPrint(a, "{s}/session.lock\x00", .{dir});
+    defer a.free(lock_path);
+    try std.testing.expect(!pfs.exists(@ptrCast(lock_path.ptr)));
+    const tlock_path = try std.fmt.allocPrint(a, "{s}/transcript.jsonl.lock\x00", .{dir});
+    defer a.free(tlock_path);
+    try std.testing.expect(!pfs.exists(@ptrCast(tlock_path.ptr)));
+
+    {
+        var lock = try session_lock.SessionLock.acquire(dir);
+        defer lock.release();
+        var conv = Conversation.init(a);
+        defer conv.deinit();
+        try std.testing.expectError(error.MetaTooLarge, loadTranscriptForResume(&conv, dir, a, &lock));
+        try std.testing.expectEqual(@as(usize, 0), conv.len());
+    }
+    {
+        var claim = try Claim.acquire(a, dir);
+        defer claim.release();
+        try std.testing.expectError(error.MetaTooLarge, claim.inspect(a));
+    }
+
+    const meta_after = try readMetaForTest(a, dir);
+    defer a.free(meta_after);
+    try std.testing.expectEqualStrings(oversized_meta, meta_after);
+}
+
+test "future format read-only load preserves unrecognized JSON object records in position" {
+    const a = std.testing.allocator;
+    const tmp_home = blk_home: {
+        var _tb: [512]u8 = undefined;
+        break :blk_home try std.fmt.allocPrint(a, "{s}/cc-zig-transcript-future-rec-{d}", .{ @import("metacodes-base").tools.test_tmp.dir(&_tb), util_time.nowMs() });
+    };
+    defer {
+        util_fs.testing.rmrfBestEffort(tmp_home);
+        a.free(tmp_home);
+    }
+    const dir = try sessionDir(a, .{ .path = tmp_home }, "/dummy", genSessionId());
+    defer a.free(dir);
+    try util_fs.mkdirParents(dir);
+
+    const meta_body = "{\"format_version\":2,\"writer_product\":\"metacodes\",\"kernel_version\":\"2.0.0\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":3,\"title_guess\":\"hi\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const transcript_body =
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"first\"}]}\n" ++
+        "{\"kind\":\"future_event\",\"seq\":2,\"payload\":{\"x\":1}}\n" ++
+        "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"third\"}]}\n";
+    {
+        const mpath = try std.fmt.allocPrint(a, "{s}/meta.json\x00", .{dir});
+        defer a.free(mpath);
+        const fd = pfs.open(@ptrCast(mpath.ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        if (fd < 0) return error.OpenFailed;
+        defer _ = pfs.close(fd);
+        _ = pfs.write(fd, meta_body);
+    }
+    {
+        const tpath = try std.fmt.allocPrint(a, "{s}/transcript.jsonl\x00", .{dir});
+        defer a.free(tpath);
+        const fd = pfs.open(@ptrCast(tpath.ptr), .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+        if (fd < 0) return error.OpenFailed;
+        defer _ = pfs.close(fd);
+        _ = pfs.write(fd, transcript_body);
+    }
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try loadTranscript(&conv, dir, a);
+    try std.testing.expectEqual(@as(usize, 3), conv.len());
+    try std.testing.expectEqualStrings("first", conv.messages.items[0].blocks[0].text);
+    try std.testing.expectEqual(@as(usize, 1), conv.messages.items[1].blocks.len);
+    try std.testing.expect(conv.messages.items[1].blocks[0] == .unknown);
+    try std.testing.expectEqualStrings("{\"type\":\"unknown_record\",\"record\":{\"kind\":\"future_event\",\"seq\":2,\"payload\":{\"x\":1}}}", conv.messages.items[1].blocks[0].unknown);
+    try std.testing.expectEqualStrings("third", conv.messages.items[2].blocks[0].text);
+}
+
 test "origin round-trip: a host message keeps its origin, older and participant records load as participant" {
     const a = std.testing.allocator;
     var home_buf: [512]u8 = undefined;
@@ -3201,10 +3328,10 @@ test "metaFields is what writeMeta renders, apart from last_modified_ns" {
 
     var rendered: std.Io.Writer.Allocating = .init(a);
     defer rendered.deinit();
-    try renderMeta(&rendered.writer, expected, 0);
+    try renderMeta(&rendered.writer, expected, 0, DEFAULT_WRITER_PRODUCT, null);
     var parsed = try std.json.parseFromSlice(std.json.Value, a, rendered.written(), .{});
     defer parsed.deinit();
-    try std.testing.expectEqual(@as(usize, 6), parsed.value.object.count());
+    try std.testing.expectEqual(@as(usize, 9), parsed.value.object.count());
 }
 
 test "Claim.acquire while another holder has the transcript lock is LockBusy" {

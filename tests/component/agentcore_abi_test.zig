@@ -28988,7 +28988,11 @@ test "L2 saved-session ABI contract: future format_version supports list, resolv
 
     const exported_transcript = try std.fs.path.join(arena, &.{ export_dir, "transcript.jsonl" });
     const import_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s},\"report_id\":\"rep-v2\"}}", .{ try quoted(&fixture, workspace), try quoted(&fixture, exported_transcript) });
-    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), import_req), wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED, "unsupported_transcript_format");
+    const import_refusal = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), import_req), wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED, "unsupported_transcript_format");
+    try std.testing.expectEqualStrings("2", import_refusal.get("format_version").?.string);
+    try std.testing.expectEqualStrings("1", import_refusal.get("max_supported_format_version").?.string);
+    try std.testing.expectEqualStrings("metacodes", import_refusal.get("writer_product").?.string);
+    try std.testing.expectEqualStrings("2.0.0", import_refusal.get("kernel_version").?.string);
 
     var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
     defer server.stop();
@@ -29027,6 +29031,120 @@ test "L2 saved-session ABI contract: future format_version supports list, resolv
     try std.testing.expectEqual(@as(usize, 2), try countCompatDirEntries(dir));
     try std.testing.expectEqualStrings(seeded.meta, try readSessionFileBytes(arena, dir, "meta.json"));
     try std.testing.expectEqualStrings(seeded.transcript, try readSessionFileBytes(arena, dir, "transcript.jsonl"));
+}
+
+test "L2 saved-session ABI contract: read_messages exposes extensions and preserves unrecognized v2 records in pagination" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const workspace = try transcriptWorkspace(&fixture);
+
+    const ext_sid = "11223344556677889900aabb";
+    _ = try seedCompatSession(arena, fixture.settings.root, workspace, ext_sid, "v1_extensions");
+    const ext_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"offset\":0,\"limit\":10}}", .{ try quoted(&fixture, workspace), ext_sid });
+    const ext_page = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), ext_req));
+    const ext_msgs = ext_page.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), ext_msgs.len);
+    try std.testing.expectEqualStrings("tr-v1-01", ext_msgs[0].object.get("trace_id").?.string);
+    const b0_citation = ext_msgs[0].object.get("blocks").?.array.items[0].object.get("citation").?.object;
+    try std.testing.expectEqualStrings("doc.md", b0_citation.get("source").?.string);
+    try std.testing.expectEqual(@as(i64, 12), b0_citation.get("line").?.integer);
+    try std.testing.expectEqualStrings("audio_clip", ext_msgs[0].object.get("blocks").?.array.items[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("automation_bot", ext_msgs[1].object.get("origin").?.string);
+    try std.testing.expectEqualStrings("fast", ext_msgs[1].object.get("server_hint").?.object.get("tier").?.string);
+    try std.testing.expectEqualStrings("citation_card", ext_msgs[1].object.get("blocks").?.array.items[1].object.get("type").?.string);
+
+    const v2_sid = "aabbccddeeff001122334455";
+    const v2_dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, workspace, core.session_id.SessionId.fromSlice(v2_sid).?);
+    try core.util_fs.mkdirParents(v2_dir);
+    try writeCompatFile(arena, v2_dir, "meta.json", "{\"format_version\":2,\"writer_product\":\"metacodes\",\"kernel_version\":\"2.0.0\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":3,\"title_guess\":\"hi\",\"compact_boundary\":0,\"compact_summary\":null}\n");
+    try writeCompatFile(
+        arena,
+        v2_dir,
+        "transcript.jsonl",
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"first\"}]}\n" ++
+            "{\"kind\":\"future_record\",\"seq\":2}\n" ++
+            "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"third\"}]}\n",
+    );
+
+    const page1_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"offset\":0,\"limit\":2}}", .{ try quoted(&fixture, workspace), v2_sid });
+    const page1 = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), page1_req));
+    try std.testing.expectEqual(@as(i64, 3), page1.get("total").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), page1.get("next_offset").?.integer);
+    const p1_msgs = page1.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), p1_msgs.len);
+    try std.testing.expectEqual(@as(i64, 0), p1_msgs[0].object.get("index").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), p1_msgs[1].object.get("index").?.integer);
+    const p1_unknown_block = p1_msgs[1].object.get("blocks").?.array.items[0].object;
+    try std.testing.expectEqualStrings("unknown_record", p1_unknown_block.get("type").?.string);
+    try std.testing.expectEqualStrings("future_record", p1_unknown_block.get("record").?.object.get("kind").?.string);
+
+    const page2_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"offset\":2,\"limit\":2}}", .{ try quoted(&fixture, workspace), v2_sid });
+    const page2 = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), page2_req));
+    const p2_msgs = page2.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), p2_msgs.len);
+    try std.testing.expectEqual(@as(i64, 2), p2_msgs[0].object.get("index").?.integer);
+    try std.testing.expectEqualStrings("third", p2_msgs[0].object.get("blocks").?.array.items[0].object.get("text").?.string);
+}
+
+test "L2 saved-session ABI contract: checkpoint export and recording restore preserve extensions and refuse v2 targets" {
+    const a = std.testing.allocator;
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "5566778899aabbccddeeff01";
+    const seeded = try seedCompatSession(arena, fixture.settings.root, workspace, sid_text, "v1_extensions");
+
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        try openTranscriptSession(&fixture, url, workspace, 1, sid_text, &session),
+    );
+    defer if (session != null) destroyTranscriptSession(&fixture, &session);
+
+    var rig = RestoreRig.init(&fixture, url, workspace);
+    defer rig.deinit();
+    try rig.save(session);
+    destroyTranscriptSession(&fixture, &session);
+
+    try std.Io.Dir.cwd().deleteTree(std.testing.io, seeded.dir);
+
+    var restored: ?*wire.SessionHandle = null;
+    defer if (restored != null) destroyTranscriptSession(&fixture, &restored);
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &restored));
+    destroyTranscriptSession(&fixture, &restored);
+
+    const disk_t = try readSessionFileBytes(arena, seeded.dir, "transcript.jsonl");
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"trace_id\":\"tr-v1-01\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"citation\":{\"source\":\"doc.md\",\"line\":12}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"audio_clip\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"origin\":\"automation_bot\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"citation_card\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"server_hint\":{\"tier\":\"fast\"}") != null);
+
+    const v2_meta = try readSavedSessionFixture(arena, "v2_future", "meta.json");
+    const v2_transcript = try readSavedSessionFixture(arena, "v2_future", "transcript.jsonl");
+    try std.Io.Dir.cwd().deleteTree(std.testing.io, seeded.dir);
+    try core.util_fs.mkdirParents(seeded.dir);
+    try writeCompatFile(arena, seeded.dir, "meta.json", v2_meta);
+    try writeCompatFile(arena, seeded.dir, "transcript.jsonl", v2_transcript);
+
+    var refused: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED, try rig.open(.initialize, .{}, &refused));
+    try std.testing.expect(refused == null);
+    try std.testing.expect(std.mem.indexOf(u8, rig.diagnostic, "format_version 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rig.diagnostic, "upgrade") != null);
+    try std.testing.expectEqual(@as(usize, 2), try countCompatDirEntries(seeded.dir));
+    try std.testing.expectEqualStrings(v2_meta, try readSessionFileBytes(arena, seeded.dir, "meta.json"));
+    try std.testing.expectEqualStrings(v2_transcript, try readSessionFileBytes(arena, seeded.dir, "transcript.jsonl"));
 }
 
 const RestoreEntry = enum { initialize, restore };
