@@ -173,3 +173,97 @@ def test_input_marks_leave_the_output_and_are_found_when_split_across_reads(bin_
         assert marks.caught_up(345, (24, 60), 14), cut
         assert not marks.caught_up(346, (24, 60)) and not marks.caught_up(0, (24, 60), 15), cut
         assert not marks.caught_up(0, (24, 80)), cut
+
+
+ASKS_BEFORE_ANY_FRAME = r"""
+import sys
+sys.stdout.write("Choice [1]: ")
+sys.stdout.flush()
+sys.stdin.readline()
+sys.stdout.write("answered\r\n")
+sys.stdout.flush()
+"""
+
+DRAWS_A_FRAME_THEN_ASKS = r"""
+import sys
+sys.stdout.write("\x1b[?25l> \x1b[?25h")
+sys.stdout.flush()
+sys.stdin.readline()
+sys.stdout.write("answered\r\n")
+sys.stdout.flush()
+"""
+
+
+class _SocketConsole:
+    started = []
+
+    def __init__(self, argv, cwd, env):
+        import socket
+        self.fileobj, program_end = socket.socketpair()
+        self.program = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=program_end, stderr=subprocess.DEVNULL,
+                                        cwd=cwd, env=env)
+        program_end.close()
+        self.started.append(self)
+
+    @classmethod
+    def spawn(cls, argv, cwd=None, env=None, dimensions=None):
+        return cls(argv, cwd, env)
+
+    def write(self, text):
+        self.program.stdin.write(text.encode("utf-8"))
+        self.program.stdin.flush()
+
+    def setwinsize(self, rows, cols):
+        pass
+
+    def terminate(self, force=False):
+        self.program.kill()
+        self.program.wait()
+        self.program.stdin.close()
+        self.fileobj.close()
+
+
+def _through_the_conpty_backend(program, events, **options):
+    import time
+    import types
+
+    import tty_driver
+    fake = types.ModuleType("winpty.ptyprocess")
+    fake.PtyProcess = _SocketConsole
+    saved = {name: sys.modules.get(name) for name in ("winpty", "winpty.ptyprocess")}
+    sys.modules["winpty"] = types.ModuleType("winpty")
+    sys.modules["winpty.ptyprocess"] = fake
+    began = time.monotonic()
+    try:
+        raw = tty_driver._run_windows(sys.executable, events, (24, 80), dict(os.environ), None, None, None, 0.2, 0.05,
+                                      extra_args=["-c", program], **options)
+    finally:
+        while _SocketConsole.started:
+            _SocketConsole.started.pop().terminate(force=True)
+        for name, module in saved.items():
+            if module is None:
+                del sys.modules[name]
+            else:
+                sys.modules[name] = module
+    return raw, time.monotonic() - began
+
+
+def test_the_conpty_backend_waits_for_the_first_frame_unless_the_case_says_none_comes_first(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("stands a socket in for the pseudo console to run the ConPTY backend's waits where there is none")
+    answer = ["wait:Choice [1]:10", "raw:1\\x0a", "wait:answered:10"]
+
+    raw, took = _through_the_conpty_backend(ASKS_BEFORE_ANY_FRAME, answer, await_first_frame=False)
+    assert b"Choice [1]: " in raw and b"answered" in raw, raw
+    assert took < 8, f"without the first-frame wait the answer should not take the 10 s limit, took {took:.1f}s"
+
+    raw, took = _through_the_conpty_backend(DRAWS_A_FRAME_THEN_ASKS, ["raw:1\\x0a", "wait:answered:10"])
+    assert b"answered" in raw, raw
+    assert took < 8, f"a program that draws its first frame is driven at once, took {took:.1f}s"
+
+    try:
+        _through_the_conpty_backend(ASKS_BEFORE_ANY_FRAME, answer)
+    except AssertionError as failure:
+        assert "TUI 首帧在 10s 内未出现" in str(failure), failure
+    else:
+        raise AssertionError("by default a program that draws no frame fails the case after 10 s")

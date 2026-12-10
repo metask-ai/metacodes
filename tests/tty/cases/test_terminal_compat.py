@@ -218,6 +218,9 @@ SHIFT_ENTER_BINDING = (
 )
 
 
+LOCAL_WINDOW_PATH = {} if sys.platform == "win32" else {"PATH": "/usr/bin:/bin"}
+
+
 def _footer_from_settings(bin_path, env, before_draft=()):
     events = [READY, *before_draft, "type:a\\", "raw:\\x0d", "type:b", "sleep:0.3"]
     unset = ("TMUX", "STY", "ZELLIJ", "LC_TERMINAL", "KITTY_WINDOW_ID", "XTERM_VERSION", "TERM_PROGRAM_VERSION",
@@ -231,8 +234,6 @@ def _footer_from_settings(bin_path, env, before_draft=()):
 
 
 def test_newline_hint_is_ctrl_j_where_shift_enter_is_not_set_up(bin_path):
-    if sys.platform == "win32":
-        raise SkipTest("on a Windows console the hint comes from its key records")
     for term_program in ("Apple_Terminal", "Hyper"):
         footer = _footer_from_settings(bin_path, {"TERM_PROGRAM": term_program})
         assert CTRL_J_HINT in footer, f"{term_program}: the footer should name ctrl + j, got {footer!r}"
@@ -243,12 +244,10 @@ def test_newline_hint_is_ctrl_j_where_shift_enter_is_not_set_up(bin_path):
 
 
 def test_newline_hint_follows_a_vscode_shift_enter_binding(bin_path):
-    if sys.platform == "win32":
-        raise SkipTest("on a Windows console the hint comes from its key records")
     data = case_tmpdir("cc-tty-vscode-data-")
     user = os.path.join(data, "Code", "User")
     os.makedirs(user)
-    env = {"TERM_PROGRAM": "vscode", "VSCODE_APPDATA": data, "PATH": "/usr/bin:/bin"}
+    env = {"TERM_PROGRAM": "vscode", "VSCODE_APPDATA": data, **LOCAL_WINDOW_PATH}
     unbound = _footer_from_settings(bin_path, env)
     fallback = CTRL_J_HINT if sys.platform == "darwin" else BACKSLASH_HINT
     assert fallback in unbound, f"VS Code without the binding should show {fallback!r}, got {unbound!r}"
@@ -259,12 +258,10 @@ def test_newline_hint_follows_a_vscode_shift_enter_binding(bin_path):
 
 
 def test_terminal_setup_in_vscode_turns_the_newline_hint_to_shift_enter_at_once(bin_path):
-    if sys.platform == "win32":
-        raise SkipTest("on a Windows console the hint comes from its key records")
     data = case_tmpdir("cc-tty-vscode-data-")
     user = os.path.join(data, "Code", "User")
     os.makedirs(user)
-    env = {"TERM_PROGRAM": "vscode", "VSCODE_APPDATA": data, "PATH": "/usr/bin:/bin",
+    env = {"TERM_PROGRAM": "vscode", "VSCODE_APPDATA": data, **LOCAL_WINDOW_PATH,
            "HOME": case_tmpdir("cc-tty-vscode-home-")}
     set_up = ["type:/terminal-setup", "key:enter", wait_for("Undo: /terminal-setup restore", 15)]
     footer = _footer_from_settings(bin_path, env, before_draft=set_up)
