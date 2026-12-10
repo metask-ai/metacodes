@@ -336,8 +336,9 @@ or DeepSeek Harness, run `metacodes import <claude-code|codex|workbuddy|dsh>
 `metacodes import --help` lists where each agent keeps its sessions.
 
 In the prompt, Enter submits and Shift+Enter starts a new line where the
-terminal can tell the two apart. When the footer says `\ + ⏎ for newline`, end
-the line with `\` and press Enter instead, or run `/terminal-setup` once: in
+terminal can tell the two apart. Ctrl+J starts a new line without setup.
+When the footer says `\ + ⏎ for newline`, press Ctrl+J, or end
+the line with `\` and press Enter, or run `/terminal-setup` once: in
 Apple Terminal and in VS Code (and its forks) it binds Shift+Enter in the
 terminal's own settings, after a backup, and `/terminal-setup restore` undoes
 it ([Terminal setup](TERMINAL_SETUP.md)).

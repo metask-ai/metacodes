@@ -259,6 +259,77 @@ fn clear_starts_a_new_kernel_session() {
     assert!(!texts.iter().any(|t| t.contains("pineapple")), "{texts:#?}");
 }
 
+#[test]
+fn a_line_feed_between_two_letters_is_a_line_break_and_enter_sends_one_message() {
+    let state = tempfile::tempdir().expect("state");
+    let dir = tempfile::tempdir().expect("workspace");
+    let provider = MockProvider::start(vec![Step::Text("两行都到了".into())]);
+    let mut s = Session::start(kernel_spawn(&provider, state.path(), None), dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    s.send_slowly(&[b"a", b"\n", b"b"]);
+    s.wait_for("two-line draft", |s| s.draft_lines() == ["a", "b"]);
+    assert!(provider.bodies().is_empty(), "{}", s.dump());
+    s.send(ENTER);
+    s.wait_for("answer", |s| screen_has(s, "⏺ 两行都到了"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    quit(&mut s);
+
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 1);
+    let texts = kernel_support::user_texts(&bodies[0]);
+    assert!(texts.iter().any(|t| t == "a\nb"), "{texts:#?}");
+}
+
+#[test]
+fn a_piped_line_ending_in_a_line_feed_is_sent_as_one_message() {
+    use std::io::Write;
+    let state = tempfile::tempdir().expect("state");
+    let home = tempfile::tempdir().expect("home");
+    let work = tempfile::tempdir().expect("workspace");
+    let provider = MockProvider::start(vec![Step::Text("piped reply".into())]);
+    let mut child = std::process::Command::new(BIN)
+        .args([
+            "--provider",
+            "anthropic",
+            "--base-url",
+            &provider.url,
+            "--model",
+            "mock-model",
+            "--api-key",
+            "test-key",
+            "--state-dir",
+            &state.path().display().to_string(),
+        ])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("TERM", "xterm-256color")
+        .envs(kernel_support::bundle_tools_env())
+        .current_dir(work.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    child
+        .stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"hi\n")
+        .expect("write");
+    let out = child.wait_with_output().expect("run");
+    let shown = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "{shown}");
+    assert!(shown.contains("piped reply"), "{shown}");
+    let bodies = provider.bodies();
+    assert_eq!(bodies.len(), 1, "{shown}");
+    let texts = kernel_support::user_texts(&bodies[0]);
+    assert!(texts.iter().any(|t| t == "hi"), "{texts:#?}");
+}
+
 fn bin_layout(with_rg: bool) -> (tempfile::TempDir, String) {
     bin_layout_with(with_rg, false)
 }

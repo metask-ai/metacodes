@@ -112,13 +112,23 @@ def test_alt_enter_in_both_encodings_starts_a_new_line(bin_path):
     a.assert_line_contains(top + 3, "line3")
 
 
-def test_ctrl_j_and_ctrl_m_in_both_encodings_submit(bin_path):
-    for enter in ("raw:\\x1b[106;5u", "raw:\\x1b[27;5;106~", "raw:\\x1b[109;5u", "raw:\\x1b[27;5;109~"):
+def test_ctrl_m_in_both_encodings_submits(bin_path):
+    for enter in ("raw:\\x1b[109;5u", "raw:\\x1b[27;5;109~"):
         raw = run(bin_path, [READY, "type:/task-test:widget", enter, wait_for("◼", 5), "sleep:0.3"],
                   per_key_drain=0.15)
         final, a = _final_text(raw)
         assert "◼" in final, f"{enter} did not submit /task-test:\n" + final
         a.assert_box_present()
+
+
+def test_ctrl_j_in_both_encodings_starts_a_new_line(bin_path):
+    for newline in ("raw:\\x1b[106;5u", "raw:\\x1b[27;5;106~"):
+        raw = run(bin_path, [READY, "type:line1", newline, "type:line2", "sleep:0.3"], per_key_drain=0.15)
+        a = TTYAssert(raw)
+        a.assert_box_height(2)
+        top = a.box_top_row()
+        a.assert_line_contains(top + 1, "line1")
+        a.assert_line_contains(top + 2, "line2")
 
 
 def test_ctrl_bracket_in_both_encodings_is_esc(bin_path):
