@@ -250,7 +250,10 @@ pub const MultiDaemon = struct {
                 releaseMainApp(app); // --sessions 0: no session adopts it
             }
         }
-        while (md.live.load(.acquire) < options.initial) _ = try md.createSession(.{ .fresh = null });
+        while (md.live.load(.acquire) < options.initial) {
+            var startup_diag: server_mod.CreateDiagnostic = .{};
+            _ = try md.createSession(.{ .fresh = null }, &startup_diag);
+        }
 
         md.srv = try WebServer.start(gpa, options.surface, .{
             .journal = &md.placeholder.journal,
@@ -447,7 +450,7 @@ pub const MultiDaemon = struct {
 
     /// Create a session (`POST /sessions/create`, and the startup sessions).
     /// A refused request leaves nothing behind: no App, no session directory.
-    fn createSession(md: *MultiDaemon, request: server_mod.CreateRequest) CreateError!server_mod.Created {
+    fn createSession(md: *MultiDaemon, request: server_mod.CreateRequest, diag: *server_mod.CreateDiagnostic) CreateError!server_mod.Created {
         const id: SessionId, const restore: bool = switch (request) {
             .fresh => |wanted| .{ wanted orelse session_id_mod.gen(), false },
             .restore => |wanted| .{ wanted, true },
@@ -462,6 +465,7 @@ pub const MultiDaemon = struct {
             defer md.mutex.unlock();
             try md.checkClosingLocked(id);
         }
+        try md.checkSessionFormatForCreate(id, restore, diag);
         const persisted = md.hasTranscript(id);
         if (restore and !persisted) return error.TranscriptNotFound;
         // A fresh conversation would be appended to, or overwrite, the
@@ -474,8 +478,12 @@ pub const MultiDaemon = struct {
         };
         md.wire(slot) catch |err| {
             log.err("daemon", "session {s}: driver start failed: {s}", .{ id.asSlice(), @errorName(err) });
+            if (err == error.UnsupportedTranscriptFormat) {
+                md.fillUnsupportedFormatDiag(id, slot.app.transcript_format_unsupported, diag);
+            }
             md.discardSlot(slot);
             if (err == error.SessionAlreadyOpen) return error.SessionLive;
+            if (err == error.UnsupportedTranscriptFormat) return error.UnsupportedTranscriptFormat;
             return if (restore) error.RestoreFailed else error.CreateFailed;
         };
         const messages: usize = if (restore) @intCast(slot.abi.session.message_count) else 0;
@@ -511,6 +519,7 @@ pub const MultiDaemon = struct {
         md.wire(slot) catch |err| {
             md.discardSlot(slot);
             if (err == error.SessionAlreadyOpen) return error.SessionLive;
+            if (err == error.UnsupportedTranscriptFormat) return error.UnsupportedTranscriptFormat;
             return error.CreateFailed;
         };
         md.publish(slot) catch |err| {
@@ -640,6 +649,40 @@ pub const MultiDaemon = struct {
         var buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
         const path = std.fmt.bufPrintZ(&buffer, "{s}/transcript.jsonl", .{dir}) catch return false;
         return pfs.exists(path.ptr);
+    }
+
+    fn checkSessionFormatForCreate(md: *MultiDaemon, id: SessionId, restore: bool, diag: *server_mod.CreateDiagnostic) CreateError!void {
+        if (md.state_root.len == 0) return;
+        const cwd = util_fs.getCwd(md.gpa) catch return;
+        defer md.gpa.free(cwd);
+        const dir = transcript.sessionDir(md.gpa, .{ .path = md.state_root }, cwd, id) catch return;
+        defer md.gpa.free(dir);
+        transcript.checkWritableFormat(dir, md.gpa) catch |err| switch (err) {
+            error.UnsupportedTranscriptFormat => {
+                md.fillUnsupportedFormatDiag(id, null, diag);
+                return error.UnsupportedTranscriptFormat;
+            },
+            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => return if (restore) error.RestoreFailed else error.CreateFailed,
+            error.OutOfMemory => return error.CreateFailed,
+        };
+    }
+
+    fn fillUnsupportedFormatDiag(md: *MultiDaemon, id: SessionId, existing: ?[]const u8, diag: *server_mod.CreateDiagnostic) void {
+        if (existing) |msg| if (msg.len > 0) {
+            diag.set(msg);
+            return;
+        };
+        if (md.state_root.len == 0) return;
+        const cwd = util_fs.getCwd(md.gpa) catch return;
+        defer md.gpa.free(cwd);
+        const dir = transcript.sessionDir(md.gpa, .{ .path = md.state_root }, cwd, id) catch return;
+        defer md.gpa.free(dir);
+        const info: transcript.FormatInfo = transcript.readFormatInfo(dir, md.gpa) catch .{ .format_version = transcript.FORMAT_VERSION + 1 };
+        defer info.deinit(md.gpa);
+        if (transcript.formatUnsupportedDiagnostic(md.gpa, info)) |msg| {
+            defer md.gpa.free(msg);
+            diag.set(msg);
+        } else |_| {}
     }
 
     // ── slots ────────────────────────────────────────────────────────────────
@@ -791,8 +834,8 @@ fn releaseLease(ctx: *anyopaque) void {
     std.debug.assert(before > 0);
 }
 
-fn createThunk(ctx: *anyopaque, request: server_mod.CreateRequest) CreateError!server_mod.Created {
-    return daemonOf(ctx).createSession(request);
+fn createThunk(ctx: *anyopaque, request: server_mod.CreateRequest, diag: *server_mod.CreateDiagnostic) CreateError!server_mod.Created {
+    return daemonOf(ctx).createSession(request, diag);
 }
 
 fn isLiveThunk(ctx: *anyopaque, id: SessionId) bool {

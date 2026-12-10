@@ -4475,7 +4475,7 @@ test "L2 public MCP checkpoint restore facade preserves Conversation under narro
 
     var abi_revision_bytes: [4]u8 = undefined;
     @memcpy(&abi_revision_bytes, checkpoint.bytes.items[20..24]);
-    try std.testing.expectEqual(@as(u32, 32), wire.ABI_REVISION);
+    try std.testing.expectEqual(@as(u32, 33), wire.ABI_REVISION);
     // A Session without a prompt profile keeps the marker-8 envelope across
     // ABI revisions; the marker is independent of the table revision.
     try std.testing.expectEqual(
@@ -18321,7 +18321,7 @@ test "L2 invalid RuntimeSettingsV1 fails create and applies nothing" {
     cases[9].settings.model_prices = @ptrCast(&unnamed);
     cases[9].settings.model_price_count = 1;
     cases[10].settings.log_stderr_code = 2;
-    cases[11].settings.reserved[0] = 1;
+    cases[11].settings.writer_product = sdk.bytesView("bad\nproduct");
     for (&cases) |*case| {
         try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, try createWithSettings(&case.settings, 0, &.{}));
         try std.testing.expectEqual(core.util_toolchain.Layout.development, core.util_toolchain.currentLayout());
@@ -28745,6 +28745,580 @@ test "L2 Metask renewal: a key the Host passed on the Metask gateway that is not
     try expectRenewalRequest(server, 0, "/v1/messages", RENEWAL_HOST_KEY);
     try std.testing.expect(try renewalStoreHolds(&fixture, RENEWAL_ACCESS_1));
     try std.testing.expect(!try renewalStoreHolds(&fixture, RENEWAL_ACCESS_2));
+}
+
+fn readSavedSessionFixture(arena: std.mem.Allocator, fixture_name: []const u8, file_name: []const u8) ![]u8 {
+    const path = try std.fmt.allocPrint(arena, "tests/fixtures/saved_sessions/{s}/{s}", .{ fixture_name, file_name });
+    return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, arena, .limited(1024 * 1024));
+}
+
+fn writeCompatFile(arena: std.mem.Allocator, dir: []const u8, name: []const u8, bytes: []const u8) !void {
+    const path = try std.fmt.allocPrintSentinel(arena, "{s}/{s}", .{ dir, name }, 0);
+    const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(fd >= 0);
+    defer _ = pfs.close(fd);
+    try std.testing.expectEqual(@as(isize, @intCast(bytes.len)), pfs.write(fd, bytes));
+}
+
+fn seedCompatSession(
+    arena: std.mem.Allocator,
+    state_root_path: []const u8,
+    workspace: []const u8,
+    sid_text: []const u8,
+    fixture_name: []const u8,
+) !struct { dir: []const u8, meta: []u8, transcript: []u8 } {
+    const meta_bytes = try readSavedSessionFixture(arena, fixture_name, "meta.json");
+    const transcript_bytes = try readSavedSessionFixture(arena, fixture_name, "transcript.jsonl");
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const dir = try core.transcript.sessionDir(arena, .{ .path = state_root_path }, workspace, sid);
+    try core.util_fs.mkdirParents(dir);
+    try writeCompatFile(arena, dir, "meta.json", meta_bytes);
+    try writeCompatFile(arena, dir, "transcript.jsonl", transcript_bytes);
+    return .{ .dir = dir, .meta = meta_bytes, .transcript = transcript_bytes };
+}
+
+fn readSessionFileBytes(arena: std.mem.Allocator, dir: []const u8, name: []const u8) ![]u8 {
+    const path = try std.fs.path.join(arena, &.{ dir, name });
+    return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, arena, .limited(2 * 1024 * 1024));
+}
+
+fn countCompatDirEntries(dir_path: []const u8) !usize {
+    var d = try std.Io.Dir.openDirAbsolute(std.testing.io, dir_path, .{ .iterate = true });
+    defer d.close(std.testing.io);
+    var it = d.iterate();
+    var count: usize = 0;
+    while (try it.next(std.testing.io)) |_| count += 1;
+    return count;
+}
+
+test "L2 saved-session ABI contract: RuntimeSettingsV1.writer_product validation, custom product tagging, and legacy v1 restoration" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    {
+        var too_long_buf: [wire.MAX_WRITER_PRODUCT_BYTES_V1 + 1]u8 = undefined;
+        @memset(&too_long_buf, 'a');
+        var settings = runtimeSettings();
+        settings.state_dir = sdk.bytesView(fixture.settings.root);
+        settings.writer_product = sdk.bytesView(&too_long_buf);
+        var config = std.mem.zeroes(wire.RuntimeConfigV1);
+        config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        config.settings = &settings;
+        var rt: ?*wire.RuntimeHandle = null;
+        var diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diag);
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.runtime().create()(&config, null, &rt, &diag));
+        try std.testing.expect(rt == null);
+    }
+
+    {
+        var settings = runtimeSettings();
+        settings.state_dir = sdk.bytesView(fixture.settings.root);
+        settings.writer_product = sdk.bytesView("bad\nproduct");
+        var config = std.mem.zeroes(wire.RuntimeConfigV1);
+        config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        config.settings = &settings;
+        var rt: ?*wire.RuntimeHandle = null;
+        var diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diag);
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, fixture.api.runtime().create()(&config, null, &rt, &diag));
+        try std.testing.expect(rt == null);
+    }
+
+    abi.runtime_settings.resetForTest();
+    var custom_settings = runtimeSettings();
+    custom_settings.state_dir = sdk.bytesView(fixture.settings.root);
+    custom_settings.writer_product = sdk.bytesView("custom-host-app");
+    var custom_cfg = std.mem.zeroes(wire.RuntimeConfigV1);
+    custom_cfg.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    custom_cfg.settings = &custom_settings;
+    var custom_rt: ?*wire.RuntimeHandle = null;
+    var custom_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&custom_diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&custom_cfg, null, &custom_rt, &custom_diag));
+    defer {
+        var d = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&d);
+        _ = fixture.api.runtime().destroy()(custom_rt.?, &d);
+    }
+
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "0102030405060708090a0b0c";
+    _ = try seedCompatSession(arena, fixture.settings.root, workspace, sid_text, "v1_legacy");
+
+    const cwd_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{try quoted(&fixture, workspace)});
+    const listed_before = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().listSessions(), cwd_req));
+    const sessions_before = listed_before.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), sessions_before.len);
+    try std.testing.expectEqual(@as(i64, 1), sessions_before[0].object.get("format_version").?.integer);
+    try std.testing.expectEqualStrings("", sessions_before[0].object.get("writer_product").?.string);
+    try std.testing.expectEqualStrings("", sessions_before[0].object.get("kernel_version").?.string);
+
+    const resolve_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"01020304\"}}", .{try quoted(&fixture, workspace)});
+    const resolved_before = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().resolveSessionId(), resolve_req));
+    try std.testing.expectEqual(@as(i64, 1), resolved_before.get("format_version").?.integer);
+
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        try openTranscriptSessionWithTools(&fixture, custom_rt.?, url, workspace, 1, sid_text, &.{}, &session),
+    );
+    defer destroyTranscriptSession(&fixture, &session);
+    try runTranscriptText(&fixture, session, 1, "continue legacy session");
+    destroyTranscriptSession(&fixture, &session);
+
+    const listed_after = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().listSessions(), cwd_req));
+    const entry = listed_after.get("sessions").?.array.items[0].object;
+    try std.testing.expectEqual(@as(i64, 1), entry.get("format_version").?.integer);
+    try std.testing.expectEqualStrings("custom-host-app", entry.get("writer_product").?.string);
+    try std.testing.expectEqualStrings(core.VERSION, entry.get("kernel_version").?.string);
+}
+
+test "L2 saved-session ABI contract: v1 extensions survive provider run, compaction, and rewind while filtering unknown blocks from model requests" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "2233445566778899aabbccdd";
+    const seeded = try seedCompatSession(arena, fixture.settings.root, workspace, sid_text, "v1_extensions");
+    const dir = seeded.dir;
+
+    const read_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"offset\":0,\"limit\":10}}", .{ try quoted(&fixture, workspace), sid_text });
+    const page = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), read_req));
+    const msgs = page.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), msgs.len);
+    try std.testing.expectEqualStrings("automation_bot", msgs[1].object.get("origin").?.string);
+    try std.testing.expectEqualStrings("audio_clip", msgs[0].object.get("blocks").?.array.items[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("citation_card", msgs[1].object.get("blocks").?.array.items[1].object.get("type").?.string);
+
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        try openTranscriptSession(&fixture, url, workspace, 1, sid_text, &session),
+    );
+    defer destroyTranscriptSession(&fixture, &session);
+
+    try runTranscriptText(&fixture, session, 1, "turn after extensions");
+    const first_req = server.requestAt(0).?;
+    const first_body = first_req.body();
+    try std.testing.expect(std.mem.indexOf(u8, first_body, "Session with v1 extensions") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first_body, "First extended answer") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first_body, "audio_clip") == null);
+    try std.testing.expect(std.mem.indexOf(u8, first_body, "citation_card") == null);
+    try std.testing.expect(std.mem.indexOf(u8, first_body, "telemetry_badge") == null);
+    try std.testing.expect(std.mem.indexOf(u8, first_body, "trace_id") == null);
+    try std.testing.expect(std.mem.indexOf(u8, first_body, "server_hint") == null);
+
+    var compact_result = std.mem.zeroes(wire.CompactResultV1);
+    var compact_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&compact_diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().compact()(session, 2, &compact_result, &compact_diag));
+
+    var rewind_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&rewind_diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().rewindToUserMessage()(session, 3, &rewind_diag));
+    try runTranscriptText(&fixture, session, 3, "edited second turn");
+    destroyTranscriptSession(&fixture, &session);
+
+    const disk_t = try readSessionFileBytes(arena, dir, "transcript.jsonl");
+    const disk_m = try readSessionFileBytes(arena, dir, "meta.json");
+    try std.testing.expect(std.mem.indexOf(u8, disk_m, "\"format_version\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_m, "\"writer_product\":\"metacodes-agentcore\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_m, "\"workspace_label\":\"demo-ws\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_m, "\"future_meta\":{\"flags\":[true,false],\"rev\":7}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"trace_id\":\"tr-v1-01\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"citation\":{\"source\":\"doc.md\",\"line\":12}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"audio_clip\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"origin\":\"automation_bot\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"citation_card\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"server_hint\":{\"tier\":\"fast\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"client_seq\":2") == null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"telemetry_badge\"") == null);
+}
+
+test "L2 saved-session ABI contract: future format_version supports list, resolve, read, and export while refusing continue and import with zero disk mutations" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "99887766554433221100ffaa";
+    const seeded = try seedCompatSession(arena, fixture.settings.root, workspace, sid_text, "v2_future");
+    const dir = seeded.dir;
+
+    const cwd_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s}}}", .{try quoted(&fixture, workspace)});
+    const listed = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().listSessions(), cwd_req));
+    const sessions = listed.get("sessions").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), sessions.len);
+    try std.testing.expectEqual(@as(i64, 2), sessions[0].object.get("format_version").?.integer);
+    try std.testing.expectEqualStrings("metacodes", sessions[0].object.get("writer_product").?.string);
+    try std.testing.expectEqualStrings("2.0.0", sessions[0].object.get("kernel_version").?.string);
+
+    const resolve_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"query\":\"99887766\"}}", .{try quoted(&fixture, workspace)});
+    const resolved = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().resolveSessionId(), resolve_req));
+    try std.testing.expectEqual(@as(i64, 2), resolved.get("format_version").?.integer);
+
+    const read_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"offset\":0,\"limit\":10}}", .{ try quoted(&fixture, workspace), sid_text });
+    const page = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), read_req));
+    try std.testing.expectEqual(@as(usize, 2), page.get("messages").?.array.items.len);
+
+    const export_dir = try std.fs.path.join(arena, &.{ workspace, "exported-v2" });
+    try core.util_fs.mkdirParents(export_dir);
+    const export_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"dest_dir\":{s}}}", .{ try quoted(&fixture, workspace), sid_text, try quoted(&fixture, export_dir) });
+    const exported = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().exportSession(), export_req));
+    try std.testing.expectEqualStrings(sid_text, exported.get("session_id").?.string);
+
+    const exported_transcript = try std.fs.path.join(arena, &.{ export_dir, "transcript.jsonl" });
+    const import_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s},\"report_id\":\"rep-v2\"}}", .{ try quoted(&fixture, workspace), try quoted(&fixture, exported_transcript) });
+    const import_refusal = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), import_req), wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED, "unsupported_transcript_format");
+    try std.testing.expectEqualStrings("2", import_refusal.get("format_version").?.string);
+    try std.testing.expectEqualStrings("1", import_refusal.get("max_supported_format_version").?.string);
+    try std.testing.expectEqualStrings("metacodes", import_refusal.get("writer_product").?.string);
+    try std.testing.expectEqualStrings("2.0.0", import_refusal.get("kernel_version").?.string);
+
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    {
+        var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+        host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+        host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+        host_config.shell_policy_code = wire.SHELL_DISABLED;
+        host_config.api_key = sdk.bytesView("test-key");
+        host_config.base_url = sdk.bytesView(url);
+        host_config.workspace_root = sdk.bytesView(workspace);
+        host_config.workspace_home = sdk.bytesView(workspace);
+        var config = sessionCreateConfig(&host_config, "test-model");
+        config.persist_transcript = 1;
+        config.saved_session_id = sdk.bytesView(sid_text);
+        var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+        callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+        callbacks.on_event = acceptEvent;
+        var session: ?*wire.SessionHandle = null;
+        var diag = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diag);
+        try std.testing.expectEqual(
+            wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED,
+            fixture.api.session().create()(fixture.runtime, &config, &callbacks, &session, &diag),
+        );
+        try std.testing.expect(session == null);
+        const diag_text = if (diag.ptr != null and diag.len > 0) diag.ptr.?[0..@intCast(diag.len)] else "";
+        try std.testing.expect(std.mem.indexOf(u8, diag_text, "format_version 2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, diag_text, "upgrade") != null);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), try countCompatDirEntries(dir));
+    try std.testing.expectEqualStrings(seeded.meta, try readSessionFileBytes(arena, dir, "meta.json"));
+    try std.testing.expectEqualStrings(seeded.transcript, try readSessionFileBytes(arena, dir, "transcript.jsonl"));
+}
+
+test "L2 saved-session ABI contract: read_messages exposes extensions and preserves unrecognized v2 records in pagination" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const workspace = try transcriptWorkspace(&fixture);
+
+    const ext_sid = "11223344556677889900aabb";
+    _ = try seedCompatSession(arena, fixture.settings.root, workspace, ext_sid, "v1_extensions");
+    const ext_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"offset\":0,\"limit\":10}}", .{ try quoted(&fixture, workspace), ext_sid });
+    const ext_page = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), ext_req));
+    const ext_msgs = ext_page.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 4), ext_msgs.len);
+    try std.testing.expectEqualStrings("tr-v1-01", ext_msgs[0].object.get("trace_id").?.string);
+    const b0_citation = ext_msgs[0].object.get("blocks").?.array.items[0].object.get("citation").?.object;
+    try std.testing.expectEqualStrings("doc.md", b0_citation.get("source").?.string);
+    try std.testing.expectEqual(@as(i64, 12), b0_citation.get("line").?.integer);
+    try std.testing.expectEqualStrings("audio_clip", ext_msgs[0].object.get("blocks").?.array.items[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("automation_bot", ext_msgs[1].object.get("origin").?.string);
+    try std.testing.expectEqualStrings("fast", ext_msgs[1].object.get("server_hint").?.object.get("tier").?.string);
+    try std.testing.expectEqualStrings("citation_card", ext_msgs[1].object.get("blocks").?.array.items[1].object.get("type").?.string);
+
+    const v2_sid = "aabbccddeeff001122334455";
+    const v2_dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, workspace, core.session_id.SessionId.fromSlice(v2_sid).?);
+    try core.util_fs.mkdirParents(v2_dir);
+    try writeCompatFile(arena, v2_dir, "meta.json", "{\"format_version\":2,\"writer_product\":\"metacodes\",\"kernel_version\":\"2.0.0\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":3,\"title_guess\":\"hi\",\"compact_boundary\":0,\"compact_summary\":null}\n");
+    try writeCompatFile(
+        arena,
+        v2_dir,
+        "transcript.jsonl",
+        "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"first\"}]}\n" ++
+            "{\"kind\":\"future_record\",\"seq\":2}\n" ++
+            "{\"role\":\"assistant\",\"blocks\":[{\"type\":\"text\",\"text\":\"third\"}]}\n",
+    );
+
+    const page1_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"offset\":0,\"limit\":2}}", .{ try quoted(&fixture, workspace), v2_sid });
+    const page1 = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), page1_req));
+    try std.testing.expectEqual(@as(i64, 3), page1.get("total").?.integer);
+    try std.testing.expectEqual(@as(i64, 2), page1.get("next_offset").?.integer);
+    const p1_msgs = page1.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), p1_msgs.len);
+    try std.testing.expectEqual(@as(i64, 0), p1_msgs[0].object.get("index").?.integer);
+    try std.testing.expectEqual(@as(i64, 1), p1_msgs[1].object.get("index").?.integer);
+    const p1_unknown_block = p1_msgs[1].object.get("blocks").?.array.items[0].object;
+    try std.testing.expectEqualStrings("unknown_record", p1_unknown_block.get("type").?.string);
+    try std.testing.expectEqualStrings("future_record", p1_unknown_block.get("record").?.object.get("kind").?.string);
+
+    const page2_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"session_id\":\"{s}\",\"offset\":2,\"limit\":2}}", .{ try quoted(&fixture, workspace), v2_sid });
+    const page2 = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().readMessages(), page2_req));
+    const p2_msgs = page2.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), p2_msgs.len);
+    try std.testing.expectEqual(@as(i64, 2), p2_msgs[0].object.get("index").?.integer);
+    try std.testing.expectEqualStrings("third", p2_msgs[0].object.get("blocks").?.array.items[0].object.get("text").?.string);
+}
+
+test "L2 saved-session ABI contract: checkpoint export and recording restore preserve extensions and refuse v2 targets" {
+    const a = std.testing.allocator;
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "5566778899aabbccddeeff01";
+    const seeded = try seedCompatSession(arena, fixture.settings.root, workspace, sid_text, "v1_extensions");
+
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        try openTranscriptSession(&fixture, url, workspace, 1, sid_text, &session),
+    );
+    defer if (session != null) destroyTranscriptSession(&fixture, &session);
+
+    var rig = RestoreRig.init(&fixture, url, workspace);
+    defer rig.deinit();
+    try rig.save(session);
+    destroyTranscriptSession(&fixture, &session);
+
+    try std.Io.Dir.cwd().deleteTree(std.testing.io, seeded.dir);
+
+    var restored: ?*wire.SessionHandle = null;
+    defer if (restored != null) destroyTranscriptSession(&fixture, &restored);
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &restored));
+    destroyTranscriptSession(&fixture, &restored);
+
+    const disk_t = try readSessionFileBytes(arena, seeded.dir, "transcript.jsonl");
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"trace_id\":\"tr-v1-01\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"citation\":{\"source\":\"doc.md\",\"line\":12}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"audio_clip\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"origin\":\"automation_bot\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"citation_card\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, disk_t, "\"server_hint\":{\"tier\":\"fast\"}") != null);
+
+    const v2_meta = try readSavedSessionFixture(arena, "v2_future", "meta.json");
+    const v2_transcript = try readSavedSessionFixture(arena, "v2_future", "transcript.jsonl");
+    try std.Io.Dir.cwd().deleteTree(std.testing.io, seeded.dir);
+    try core.util_fs.mkdirParents(seeded.dir);
+    try writeCompatFile(arena, seeded.dir, "meta.json", v2_meta);
+    try writeCompatFile(arena, seeded.dir, "transcript.jsonl", v2_transcript);
+
+    var refused: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED, try rig.open(.initialize, .{}, &refused));
+    try std.testing.expect(refused == null);
+    try std.testing.expect(std.mem.indexOf(u8, rig.diagnostic, "format_version 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rig.diagnostic, "upgrade") != null);
+    try std.testing.expectEqual(@as(usize, 2), try countCompatDirEntries(seeded.dir));
+    try std.testing.expectEqualStrings(v2_meta, try readSessionFileBytes(arena, seeded.dir, "meta.json"));
+    try std.testing.expectEqualStrings(v2_transcript, try readSessionFileBytes(arena, seeded.dir, "transcript.jsonl"));
+
+    const corrupted_v2_meta = "{\"format_version\":2,\"writer_product\":\"future-cli\",\"broken";
+    try writeCompatFile(arena, seeded.dir, "meta.json", corrupted_v2_meta);
+    try std.testing.expectEqual(wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED, try rig.open(.initialize, .{}, &refused));
+    try std.testing.expect(refused == null);
+    try std.testing.expectEqual(@as(usize, 2), try countCompatDirEntries(seeded.dir));
+    try std.testing.expectEqualStrings(corrupted_v2_meta, try readSessionFileBytes(arena, seeded.dir, "meta.json"));
+
+    for ([_][]const u8{
+        "{\"format_version\":0,\"model\":\"m\"}\n",
+        "{\"model\":\"m\",\"format_vers",
+        "{\"model\":\"m\",\"title_gu",
+        "{\"format_version\":1",
+        "{\"format_version\":1,\"format_vers",
+    }) |bad_meta| {
+        try writeCompatFile(arena, seeded.dir, "meta.json", bad_meta);
+        try std.testing.expectEqual(wire.STATUS_CHECKPOINT_IO, try rig.open(.initialize, .{}, &refused));
+        try std.testing.expect(refused == null);
+        try std.testing.expectEqual(@as(usize, 2), try countCompatDirEntries(seeded.dir));
+        try std.testing.expectEqualStrings(bad_meta, try readSessionFileBytes(arena, seeded.dir, "meta.json"));
+        try std.testing.expectEqualStrings(v2_transcript, try readSessionFileBytes(arena, seeded.dir, "transcript.jsonl"));
+    }
+}
+
+test "L2 saved-session ABI contract: invalid meta fails closed before lock and writer/import enforce MAX_META_BYTES before mutating transcript" {
+    const a = std.testing.allocator;
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+    const workspace = try transcriptWorkspace(&fixture);
+    const valid_t = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"hello\"}]}\n";
+
+    const v0_sid = "11223344556677889900aa01";
+    const v0_dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, workspace, core.session_id.SessionId.fromSlice(v0_sid).?);
+    try core.util_fs.mkdirParents(v0_dir);
+    const v0_meta = "{\"format_version\":0,\"model\":\"m\"}\n";
+    try writeCompatFile(arena, v0_dir, "meta.json", v0_meta);
+    try writeCompatFile(arena, v0_dir, "transcript.jsonl", valid_t);
+
+    var s_v0: ?*wire.SessionHandle = null;
+    try std.testing.expect(try openTranscriptSession(&fixture, url, workspace, 1, v0_sid, &s_v0) != wire.STATUS_OK);
+    try std.testing.expect(s_v0 == null);
+    try std.testing.expectEqual(@as(usize, 2), try countCompatDirEntries(v0_dir));
+    try std.testing.expectEqualStrings(v0_meta, try readSessionFileBytes(arena, v0_dir, "meta.json"));
+
+    const v2c_sid = "11223344556677889900aa02";
+    const v2c_dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, workspace, core.session_id.SessionId.fromSlice(v2c_sid).?);
+    try core.util_fs.mkdirParents(v2c_dir);
+    const v2c_meta = "{\"format_version\":2,\"writer_product\":\"future-cli\",\"broken";
+    try writeCompatFile(arena, v2c_dir, "meta.json", v2c_meta);
+    try writeCompatFile(arena, v2c_dir, "transcript.jsonl", valid_t);
+
+    var s_v2c: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED,
+        try openTranscriptSession(&fixture, url, workspace, 1, v2c_sid, &s_v2c),
+    );
+    try std.testing.expect(s_v2c == null);
+    try std.testing.expectEqual(@as(usize, 2), try countCompatDirEntries(v2c_dir));
+    try std.testing.expectEqualStrings(v2c_meta, try readSessionFileBytes(arena, v2c_dir, "meta.json"));
+
+    const v0_tpath = try std.fs.path.join(arena, &.{ v0_dir, "transcript.jsonl" });
+    const v0_import_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s}}}", .{ try quoted(&fixture, workspace), try quoted(&fixture, v0_tpath) });
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), v0_import_req), wire.STATUS_INVALID_ARGUMENT, "not_a_session");
+
+    const v2c_tpath = try std.fs.path.join(arena, &.{ v2c_dir, "transcript.jsonl" });
+    const v2c_import_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s}}}", .{ try quoted(&fixture, workspace), try quoted(&fixture, v2c_tpath) });
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), v2c_import_req), wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED, "unsupported_transcript_format");
+
+    const long_product = "p" ** 128;
+    abi.runtime_settings.resetForTest();
+    var custom_settings = runtimeSettings();
+    custom_settings.state_dir = sdk.bytesView(fixture.settings.root);
+    custom_settings.writer_product = sdk.bytesView(long_product);
+    var custom_cfg = std.mem.zeroes(wire.RuntimeConfigV1);
+    custom_cfg.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    custom_cfg.settings = &custom_settings;
+    var custom_rt: ?*wire.RuntimeHandle = null;
+    var custom_diag = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&custom_diag);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.runtime().create()(&custom_cfg, null, &custom_rt, &custom_diag));
+    defer {
+        var d = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&d);
+        _ = fixture.api.runtime().destroy()(custom_rt.?, &d);
+    }
+
+    const prefix = "{\"format_version\":1,\"writer_product\":\"a\",\"kernel_version\":\"0.1.0\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":1,\"title_guess\":\"hello\",\"compact_boundary\":0,\"compact_summary\":null,\"extra_pad\":\"";
+    const suffix = "\"}\n";
+    const pad_len = core.transcript.MAX_META_BYTES - prefix.len - suffix.len;
+    const exact_meta = try arena.alloc(u8, core.transcript.MAX_META_BYTES);
+    @memcpy(exact_meta[0..prefix.len], prefix);
+    @memset(exact_meta[prefix.len .. prefix.len + pad_len], 'x');
+    @memcpy(exact_meta[prefix.len + pad_len ..], suffix);
+
+    const cap_sid = "11223344556677889900aa03";
+    const cap_dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, workspace, core.session_id.SessionId.fromSlice(cap_sid).?);
+    try core.util_fs.mkdirParents(cap_dir);
+    try writeCompatFile(arena, cap_dir, "meta.json", exact_meta);
+    try writeCompatFile(arena, cap_dir, "transcript.jsonl", valid_t);
+
+    const cap_tpath = try std.fs.path.join(arena, &.{ cap_dir, "transcript.jsonl" });
+    const cap_import_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s},\"report_id\":\"FB-9\"}}", .{ try quoted(&fixture, workspace), try quoted(&fixture, cap_tpath) });
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), cap_import_req), wire.STATUS_INVALID_ARGUMENT, "session_too_large");
+
+    const probe_src_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "ten_msg_probe_src" });
+    try core.util_fs.mkdirParents(probe_src_dir);
+    const base_meta_src = "{\"format_version\":1,\"model\":\"m\",\"title_guess\":\"hi\",\"compact_boundary\":0,\"compact_summary\":null,\"extra_pad\":\"\"}";
+    try writeCompatFile(arena, probe_src_dir, "transcript.jsonl", valid_t);
+    try writeCompatFile(arena, probe_src_dir, "meta.json", base_meta_src);
+    const probe_tpath = try std.fs.path.join(arena, &.{ probe_src_dir, "transcript.jsonl" });
+    const probe_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s}}}", .{ try quoted(&fixture, workspace), try quoted(&fixture, probe_tpath) });
+    const probe_ok = try expectProviderOk(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), probe_req));
+    const probe_sid = core.session_id.SessionId.fromSlice(probe_ok.get("session_id").?.string).?;
+    const probe_dir = try core.transcript.sessionDir(arena, .{ .path = fixture.settings.root }, workspace, probe_sid);
+    const probe_meta_bytes = try readSessionFileBytes(arena, probe_dir, "meta.json");
+
+    const ten_src_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "ten_msg_import_src" });
+    try core.util_fs.mkdirParents(ten_src_dir);
+    var ten_t: std.ArrayList(u8) = .empty;
+    for (0..10) |_| try ten_t.appendSlice(arena, valid_t);
+    const pad_for_zero_cap = core.transcript.MAX_META_BYTES - probe_meta_bytes.len;
+    const edge_prefix = "{\"format_version\":1,\"model\":\"m\",\"title_guess\":\"hi\",\"compact_boundary\":0,\"compact_summary\":null,\"extra_pad\":\"";
+    const edge_suffix = "\"}";
+    const edge_meta = try arena.alloc(u8, edge_prefix.len + pad_for_zero_cap + edge_suffix.len);
+    @memcpy(edge_meta[0..edge_prefix.len], edge_prefix);
+    @memset(edge_meta[edge_prefix.len .. edge_prefix.len + pad_for_zero_cap], 'x');
+    @memcpy(edge_meta[edge_prefix.len + pad_for_zero_cap ..], edge_suffix);
+    try writeCompatFile(arena, ten_src_dir, "transcript.jsonl", ten_t.items);
+    try writeCompatFile(arena, ten_src_dir, "meta.json", edge_meta);
+    const ten_tpath = try std.fs.path.join(arena, &.{ ten_src_dir, "transcript.jsonl" });
+    const fresh_import_cwd = try std.fs.path.join(arena, &.{ workspace, "fresh_import_project" });
+    try core.util_fs.mkdirParents(fresh_import_cwd);
+    const fresh_project_dir = try core.transcript.projectDir(arena, .{ .path = fixture.settings.root }, fresh_import_cwd);
+    const ten_import_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s}}}", .{ try quoted(&fixture, fresh_import_cwd), try quoted(&fixture, ten_tpath) });
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), ten_import_req), wire.STATUS_INVALID_ARGUMENT, "session_too_large");
+    try std.testing.expect(!pathExists(fresh_project_dir));
+
+    const repair_src_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "utf8_repair_over_src" });
+    try core.util_fs.mkdirParents(repair_src_dir);
+    const repair_prefix = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"";
+    const repair_suffix = "\"}]}\n";
+    const repair_line_len: usize = 16 * 1024 * 1024;
+    const repair_line = try arena.alloc(u8, repair_line_len + 1);
+    const repair_payload_len = repair_line_len - repair_prefix.len - (repair_suffix.len - 1);
+    @memcpy(repair_line[0..repair_prefix.len], repair_prefix);
+    @memset(repair_line[repair_prefix.len .. repair_prefix.len + repair_payload_len - 1], 'a');
+    repair_line[repair_prefix.len + repair_payload_len - 1] = 0x80;
+    @memcpy(repair_line[repair_prefix.len + repair_payload_len ..], repair_suffix);
+    try writeCompatFile(arena, repair_src_dir, "transcript.jsonl", repair_line);
+    const repair_tpath = try std.fs.path.join(arena, &.{ repair_src_dir, "transcript.jsonl" });
+    const repair_import_req = try std.fmt.allocPrint(arena, "{{\"cwd\":{s},\"source\":\"metacodes\",\"path\":{s}}}", .{ try quoted(&fixture, fresh_import_cwd), try quoted(&fixture, repair_tpath) });
+    _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, fixture.api.transcript().importSession(), repair_import_req), wire.STATUS_INVALID_ARGUMENT, "session_too_large");
+    try std.testing.expect(!pathExists(fresh_project_dir));
+
+    var cap_session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        try openTranscriptSessionWithTools(&fixture, custom_rt.?, url, workspace, 1, cap_sid, &.{}, &cap_session),
+    );
+    defer if (cap_session != null) destroyTranscriptSession(&fixture, &cap_session);
+    try runTranscriptText(&fixture, cap_session, 1, "must not mutate transcript");
+    const td = try describeTranscript(&fixture, cap_session);
+    try std.testing.expectEqualStrings("failed", td.get("last_outcome").?.string);
+    destroyTranscriptSession(&fixture, &cap_session);
+
+    try std.testing.expectEqualStrings(valid_t, try readSessionFileBytes(arena, cap_dir, "transcript.jsonl"));
+    try std.testing.expectEqualStrings(exact_meta, try readSessionFileBytes(arena, cap_dir, "meta.json"));
 }
 
 const RestoreEntry = enum { initialize, restore };

@@ -58,6 +58,7 @@ pub fn run(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, state
             error.InvalidSession => "it is not a session file this source writes",
             error.EmptySession => "it holds no messages",
             error.SessionTooLarge => "it is larger than a session metacodes can load (16 MiB per message, 128 MiB in all)",
+            error.UnsupportedTranscriptFormat => "the target session uses a newer saved-session format version than this build supports; upgrade before continuing",
             else => @errorName(err),
         };
         std.debug.print("error: cannot import {s} as a {s} session: {s}\n", .{ path, source.name(), why });

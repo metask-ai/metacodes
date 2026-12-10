@@ -1,0 +1,2 @@
+{"role":"user","origin":"participant","blocks":[{"type":"text","text":"future v2 question"},{"type":"v2_attachment","digest":"sha256:abcd"}],"v2_epoch":9}
+{"role":"assistant","origin":"participant","blocks":[{"type":"text","text":"future v2 answer"}]}

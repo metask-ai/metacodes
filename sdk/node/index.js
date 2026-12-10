@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const ABI_REVISION = 32;
+const ABI_REVISION = 33;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
@@ -52,6 +52,7 @@ const TRANSCRIPT_OUTCOMES = { 0: 'none', 1: 'written', 2: 'failed' };
 const TRANSCRIPT_ERRORS = {
   0: null, 1: 'permission_denied', 2: 'no_space', 3: 'path_not_found',
   4: 'path_too_long', 5: 'lock_busy', 6: 'out_of_memory', 7: 'io_error',
+  8: 'unsupported_format',
 };
 const API_KEY_ENV = {
   anthropic: ['ANTHROPIC_API_KEY'],

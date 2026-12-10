@@ -466,7 +466,10 @@
         "title": "fix the flaky test",
         "model": "claude-sonnet-4-5",
         "last_modified_ns": 1767225600000000000,
-        "message_count": 4
+        "message_count": 4,
+        "format_version": 1,
+        "writer_product": "metacodes",
+        "kernel_version": "0.18.2-dev"
       }
     ]
   },
@@ -475,14 +478,20 @@
     "title": "fix the flaky test",
     "model": "claude-sonnet-4-5",
     "last_modified_ns": 1767225600000000000,
-    "message_count": 4
+    "message_count": 4,
+    "format_version": 1,
+    "writer_product": "metacodes",
+    "kernel_version": "0.18.2-dev"
   },
   "transcript_import_session": {
     "session_id": "0196b2c0a1f2000000000002",
     "title": "rename the flag",
     "model": "imported:codex",
     "last_modified_ns": 1767225600000000000,
-    "message_count": 4
+    "message_count": 4,
+    "format_version": 1,
+    "writer_product": "metacodes",
+    "kernel_version": "0.18.2-dev"
   },
   "transcript_delete_session": {
     "session_id": "0196b2c0a1f2000000000001",
@@ -1034,6 +1043,14 @@
     ],
     "transcript_unwritable": [
       "cause"
+    ],
+    "unsupported_transcript_format": [
+      "source",
+      "path",
+      "format_version",
+      "max_supported_format_version",
+      "writer_product",
+      "kernel_version"
     ],
     "session_open": [
       "session_id"

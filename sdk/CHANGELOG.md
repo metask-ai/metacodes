@@ -17,6 +17,29 @@ empty `### Migration`.
 
 ### Added
 
+- Saved-session cross-version contract (ABI v1 revision 33; see
+  [doc/SAVED_SESSION_CONTRACT.md](../doc/SAVED_SESSION_CONTRACT.md)):
+  - `RuntimeSettingsV1` replaces its final `reserved[2]` words at offset 104
+    with `writer_product` (`BytesViewV1`, up to
+    `METASK_AGENTCORE_MAX_WRITER_PRODUCT_BYTES_V1` = 128 bytes of UTF-8 without
+    control characters; defaults to `"metacodes-agentcore"` when empty),
+    recorded in `meta.json` alongside `format_version` (`1`) and
+    `kernel_version`.
+  - `transcript->list_sessions` and `transcript->resolve_session_id` now return
+    `format_version`, `writer_product`, and `kernel_version` on each session
+    entry.
+  - Added `METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED` (`36`),
+    `METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT` (`8`), and
+    `transcript->import_session` error kind `"unsupported_transcript_format"`
+    when attempting to open for writing or import a saved session whose
+    `format_version` exceeds the kernel's supported maximum (`1`), leaving the
+    session directory untouched on disk while listing, read-only message reads,
+    and export remain allowed.
+  - Unknown `meta.json` fields, unknown message/block fields, unknown `origin`
+    values, and unknown block types (`Block.unknown`, checkpoint block tag `8`,
+    checkpoint compatibility marker `11`) are preserved verbatim across append,
+    compaction, `rewind_to_user_message` rewrites, and checkpoint export/restore
+    while filtered out of provider requests.
 - `SessionRestoreConfigV1.run_control_flags` (offset 32, from a reserved
   word; the struct stays 64 bytes) chooses a restored Session's
   `RUN_CONTROL_*` run controls, for `restore` and for `initialize` with
@@ -165,6 +188,16 @@ empty `### Migration`.
 
 ### Migration
 
+- **ABI v1 revision 33:** Rebuild against the updated header and SDK bindings
+  (`METASK_AGENTCORE_ABI_REVISION == 33`). A revision-32 library rejects a
+  revision-33 Host at discovery (and rejects non-zero `writer_product` as a
+  reserved word). `RuntimeSettingsV1` stays 120 bytes and replaces
+  `reserved[2]` at offset 104 with `writer_product` (a zero-filled
+  `BytesViewV1` selects the default `"metacodes-agentcore"`). Handle the new
+  status `METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED` (`36`) and
+  transcript error `METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT` (`8`)
+  with an upgrade prompt when opening or importing a session written by a newer
+  `format_version`.
 - ABI revision 32. Revision 31 shipped in 0.21.0 and 0.21.1, and a library
   of either rejects a revision-32 Host at discovery: `abi_revision` is 32 in
   the header (`METASK_AGENTCORE_ABI_REVISION`), the Zig, Rust, Python and Node

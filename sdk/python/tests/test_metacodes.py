@@ -103,6 +103,7 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(_native.RuntimeSettings.signal_policy_code.offset, 80)
         self.assertEqual(_native.RuntimeSettings.telemetry_code.offset, 84)
         self.assertEqual(_native.RuntimeSettings.kg_service_executable.offset, 88)
+        self.assertEqual(_native.RuntimeSettings.writer_product.offset, 104)
         self.assertEqual(ctypes.sizeof(_native.ModelPrice), 72)
         self.assertEqual(_native.PREVIEW_ALL, 0x1F)
         self.assertEqual(metacodes.permission_mode_code("accept-edits"), 2)

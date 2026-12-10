@@ -71,8 +71,8 @@ pub fn summarizeWithModel(
                 transcript_buf.appendSlice(allocator, "]") catch return null;
             },
             .thinking => {},
-            // provider 私有的加密推理续传状态:不可读,也不属于会话内容。
             .reasoning_item => {},
+            .unknown => {},
             .image => |img| {
                 // 总结输入的占位标记(被压缩前缀整体替换为摘要,非 model-visible 会话内容)。
                 transcript_buf.appendSlice(allocator, "[image ") catch return null;
@@ -155,8 +155,8 @@ pub fn summarizeAbortableWithGate(
                 transcript_buf.appendSlice(allocator, "]") catch return null;
             },
             .thinking => {},
-            // provider 私有的加密推理续传状态:不可读,也不属于会话内容。
             .reasoning_item => {},
+            .unknown => {},
             .image => |img| {
                 // 总结输入的占位标记(被压缩前缀整体替换为摘要,非 model-visible 会话内容)。
                 transcript_buf.appendSlice(allocator, "[image ") catch return null;

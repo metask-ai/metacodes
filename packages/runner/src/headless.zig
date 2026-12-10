@@ -166,6 +166,14 @@ pub fn run(
         std.debug.print("error: {s}\n", .{session_lock.describeConflict(&msg_buf, conflict)});
         return 1;
     }
+    if (app.transcript_format_unsupported) |msg| {
+        std.debug.print("error: {s}\n", .{msg});
+        return 1;
+    }
+    if (app.transcript_meta_error) |err| {
+        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), @errorName(err) });
+        return 1;
+    }
     const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
     if (trimmed.len == 0 and images == null) {
         std.debug.print("error: empty prompt\n", .{});
@@ -699,6 +707,14 @@ pub fn resumeSuspended(
         std.debug.print("error: {s}\n", .{session_lock.describeConflict(&msg_buf, conflict)});
         return 1;
     }
+    if (app.transcript_format_unsupported) |msg| {
+        std.debug.print("error: {s}\n", .{msg});
+        return 1;
+    }
+    if (app.transcript_meta_error) |err| {
+        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), @errorName(err) });
+        return 1;
+    }
     const previous_no_interactive = enterNonInteractivePermissionBoundary(&app.permission_ctx);
     defer restoreInteractivePermissionBoundary(&app.permission_ctx, previous_no_interactive);
 
@@ -729,6 +745,15 @@ pub fn resumeSuspended(
                     "first-class document input; it cannot be resumed by this build\n",
                 .{},
             );
+        } else if (e == error.UnsupportedTranscriptFormat) {
+            const info: transcript.FormatInfo = transcript.readFormatInfo(dir, allocator) catch .{ .format_version = transcript.FORMAT_VERSION + 1 };
+            defer info.deinit(allocator);
+            if (transcript.formatUnsupportedDiagnostic(allocator, info)) |msg| {
+                defer allocator.free(msg);
+                std.debug.print("error: {s}\n", .{msg});
+            } else |_| {
+                std.debug.print("error: saved session uses a newer format version than this build supports; upgrade before continuing\n", .{});
+            }
         } else {
             std.debug.print("error: could not load the transcript ({s})\n", .{@errorName(e)});
         }

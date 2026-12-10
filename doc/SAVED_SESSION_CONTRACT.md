@@ -1,0 +1,120 @@
+# Saved Session Cross-Version Contract
+
+Status: normative contract for persisted sessions (`meta.json` and `transcript.jsonl`) shared across MetaCodes CLI, daemon/TUI, and AgentCore ABI hosts.
+
+## 1. Scope and Storage Layout
+
+A persisted session lives under `<state root>/projects/<cwd hash>/<session id>/` and contains:
+
+- `meta.json` — session metadata, compaction state, and format/writer provenance.
+- `transcript.jsonl` — newline-delimited JSON records, one `Message` per line.
+- `session.lock` — advisory exclusive lock held only while a writable session or delete holds the directory (never created by read-only operations or refused higher-version opens).
+
+Current format constant: `FORMAT_VERSION = 1` (`packages/coding/src/core/transcript.zig`).
+
+## 2. Same-Version Evolution Rules (`format_version = 1`)
+
+Within the same `format_version`:
+
+1. **Additive optional fields only.** New capabilities may only add optional fields to `meta.json`, message records, or block objects, or introduce new block `type` tags or `origin` values.
+2. **Stable field semantics.** Existing fields keep their original wire names, types, and meanings. Breaking changes to an existing field's type or semantics require bumping `FORMAT_VERSION`.
+3. **Legacy files without `format_version`.** Persisted sessions written before this contract lack `format_version`, `writer_product`, and `kernel_version` in `meta.json`. Readers treat missing `format_version` as `1`. When a contract-aware writer updates such a session, it populates `format_version: 1`, `writer_product`, and `kernel_version` while preserving all existing fields and history.
+
+## 3. Metadata Provenance (`meta.json`)
+
+Every contract-aware write records three provenance fields at the top level of `meta.json`:
+
+| Field | Type | Contract |
+|---|---|---|
+| `format_version` | unsigned integer (`u32`) | Format generation of the session directory. Current value is `1`. Missing on disk means `1`. `0` is invalid. |
+| `writer_product` | string | Identifier of the **last product that wrote** the session: `"metacodes"` for CLI/TUI/runner, `"metacodes-agentcore"` by default for AgentCore ABI hosts, or the host's configured `RuntimeSettingsV1.writer_product` (up to `METASK_AGENTCORE_MAX_WRITER_PRODUCT_BYTES_V1` = 128 bytes of UTF-8 without control characters). |
+| `kernel_version` | string | SemVer of the MetaCodes kernel that last wrote the session (`packages/base/src/version.zig` / `build.zig.zon`). |
+
+Listing and session resolution (`transcript->list_sessions`, `transcript->resolve_session_id`, `transcript.listSessions`) expose `format_version`, `writer_product`, and `kernel_version` on each session entry (and `writer_product` / `kernel_version` may be empty strings for legacy files that predate this contract).
+
+## 4. Verbatim Preservation of Unknown Extensions
+
+Contract-aware readers and writers MUST preserve extensions they do not recognize:
+
+- **`meta.json` unknown fields:** Any top-level keys beyond the known metadata schema are retained as raw JSON entries and re-emitted verbatim whenever `meta.json` is rewritten.
+- **`transcript.jsonl` unknown message fields:** Extra top-level keys on a message record (`Message.extra_json`) are retained in memory and re-emitted verbatim when rewriting the transcript.
+- **Unknown `origin` values:** A message `origin` string outside the built-in set (`"participant"`, `"host"`) is preserved in `Message.unknown_origin` and written back unchanged instead of being collapsed to `"participant"`.
+- **Unknown block types:** A block object whose `"type"` is not recognized by the reader is stored verbatim as `Block.unknown` (raw JSON object text) and re-emitted unchanged on rewrite and AgentCore checkpoint save/restore (checkpoint block tag `8`).
+- **Unknown fields on known blocks:** Extra keys on a recognized block object (`Message.block_extras`) are preserved verbatim and re-emitted on that block when the message is rewritten.
+
+### Model Projection and History Rewrites
+
+- **Model projection filters unknown content.** Only recognizable blocks (`text`, `thinking`, `tool_use`, `tool_result`, `image`, `reasoning_item`) are sent to LLM providers (`packages/kernel/src/loop.zig:appendHistoryMessage`). `Block.unknown`, `Message.extra_json`, `Message.block_extras`, and unknown `origin` values are never forwarded in provider API requests.
+- **Append, compaction, and rollback/rewind preserve retained extensions.**
+  - Appending new turns never rewrites or strips earlier lines of `transcript.jsonl` and preserves unknown `meta.json` fields.
+  - Compaction updates `compact_boundary` and `compact_summary` while preserving unknown `meta.json` fields and all retained `transcript.jsonl` extensions (including messages before and after the boundary).
+  - Rollback/rewind rewrites `transcript.jsonl` and `meta.json` to the retained prefix without dropping any unknown meta fields, message fields, block fields, unknown origins, or unknown blocks belonging to retained messages.
+
+## 5. Handling Higher Format Versions (`format_version > FORMAT_VERSION`)
+
+When a binary with `FORMAT_VERSION = N` encounters a saved session whose `meta.json` declares `format_version = M > N`:
+
+### Read-Only Operations Succeed
+
+- **Listing:** `transcript.listSessions`, `transcript->list_sessions`, and CLI `/resume` listing include the session and report its `format_version`, `writer_product`, and `kernel_version`.
+- **ID resolution:** `transcript->resolve_session_id` resolves the session normally.
+- **Read-only viewing:** `transcript.loadTranscript` and `transcript->read_messages` return the stored messages (preserving unknown blocks, extensions, and unrecognized future-format JSON object records in position as read-only payloads) without attempting repair or writes.
+- **Export:** `session_bundle.exportSession` and `transcript->export_session` succeed so users can inspect, back up, or attach the session to a bug report.
+
+### Writable, Resume, Restore, and Import Operations Fail Closed
+
+Continuing writes or restoring a higher-version session returns a distinct upgrade error naming the detected `format_version`, the maximum supported version, and (when present) the `writer_product` and `kernel_version`:
+
+- **Core Zig error:** `error.UnsupportedTranscriptFormat` (`transcript.FlushError.unsupported_format`).
+- **AgentCore C ABI:**
+  - Status code: `METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED` (`36`).
+  - Transcript flush error code: `METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT` (`8`, reported in `RunResultV1.transcript_error_code`, `CompactResultV1.transcript_error_code`, and `session_control->describe` as `"unsupported_format"`).
+  - Structured JSON error kind on `transcript->import_session` (for `source: "metacodes"`): `"unsupported_transcript_format"`, accompanied by `format_version`, `max_supported_format_version`, `writer_product`, and `kernel_version`.
+- **CLI / Daemon / TUI:** `--resume`, `--session`, REPL `/resume`, daemon `POST /sessions/create` (returning HTTP `422 Unprocessable Content` with the upgrade diagnostic), and `metacodes feedback reproduce` exit/fail with an actionable message instructing the user to upgrade.
+
+### Zero On-Disk Mutation Guarantee
+
+Before acquiring or creating `<session_dir>/session.lock`, opening `transcript.jsonl` for write, backing up `.corrupt` files, or creating temporary files, writable paths inspect `meta.json` read-only. If `format_version > FORMAT_VERSION`, `format_version == 0`, or `meta.json` is unreadable, corrupted/truncated (checkpoint restore only permits rewriting a truncated `meta.json` that already contains a complete, delimited `"format_version": 1`), or exceeds the metadata size cap (`1 MiB`), or if rendering the final `meta.json` (including on bundle import with the actual message count) would exceed `1 MiB`:
+
+- No `session.lock` or `transcript.jsonl.lock` file is created.
+- No `.corrupt` backup or `.tmp` file is created.
+- `meta.json` and `transcript.jsonl` remain byte-for-byte identical, and directory entry counts do not change.
+
+## 6. Compatibility Boundary of Already-Released Old Binaries
+
+Binaries released **before** this contract — specifically **MetaCodes CLI `<= 0.18.1`** and **AgentCore `<= 0.21.1` (and any pre-contract ABI v1 revision `<= 32`)** — do **not** implement sections 3–5 above. Their exact behavior against newer files is:
+
+| Scenario | Old binary (`CLI <= 0.18.1`, `AgentCore <= 0.21.1` / ABI revision `<= 32`) behavior |
+|---|---|
+| Reading a `format_version = 1` session that only adds optional `meta.json` fields (`format_version`, `writer_product`, `kernel_version`, or other extra keys) | **Reads successfully** (`ignore_unknown_fields = true`), **but drops all unknown `meta.json` fields** (including `format_version`, `writer_product`, and `kernel_version`) the next time it rewrites `meta.json`. |
+| Reading a `format_version = 1` session with extra fields on messages or known blocks | **Reads successfully**, **but drops those extra fields** if it rewrites `transcript.jsonl` (compaction, rollback/rewind, or `.corrupt` repair). |
+| Reading a `format_version = 1` session with an unknown `origin` value | **Fails to parse** (`InvalidTranscript`) on load because the old parser only accepts `"participant"` and `"host"`; cannot resume the session. |
+| Reading a `format_version = 1` session containing an **unknown block `type`** | **Fails to parse** (`InvalidTranscript`) on load; cannot resume the session. |
+| Opening a **`format_version >= 2`** session for writing | **Does not check `format_version`:** attempts to parse and write as v1, risking parse failure, `.corrupt` rewrite, or silent loss of v2 fields. |
+
+Conversely, contract-aware binaries (`CLI > 0.18.1`, `AgentCore` ABI v1 revision `>= 33`) are **fully backward-compatible** with sessions written by all released older binaries (`<= 0.18.1` / `<= 0.21.1` / ABI revision `<= 32`).
+
+## 7. Minimum Conditions for Default Shared Session Directories
+
+Multiple versions or products may share the same session directory (`~/.metacodes`, `METACODES_HOME`, `--state-dir`, or `RuntimeSettingsV1.state_dir`) **by default** only when **all** of the following conditions hold:
+
+1. **Contract-aware floor:** Every binary sharing the directory implements this saved-session contract (**CLI `> 0.18.1`** and **AgentCore ABI v1 revision `>= 33`**). Older binaries (`CLI <= 0.18.1`, `AgentCore <= 0.21.1`, or pre-contract ABI revision `<= 32`) must use a separate state directory (or be upgraded first) before sharing a directory with binaries that emit v1 extensions or `format_version >= 2` sessions.
+2. **Exclusive lock discipline:** Every writer respects the per-session `<session_dir>/session.lock` exclusive occupancy contract ([doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md#saved-sessions)) so two processes or products never write the same session concurrently.
+3. **Additive v1 evolution:** All writers targeting `format_version = 1` follow Section 2 (additive optional fields only, unchanged semantics for existing fields) and Section 4 (verbatim preservation on append, compact, and rewind; filtered model projection).
+4. **Upgrade barrier for future format versions:** Any breaking storage change increments `FORMAT_VERSION`. Older contract-aware binaries may continue sharing the directory safely (listing, viewing, and exporting higher-version sessions without mutating them), while continuing writes to a `format_version >= 2` session requires upgrading that writer to a kernel supporting that `format_version`.
+
+## 8. Sample Fixtures and Verification Matrix
+
+Checked-in fixtures live under `tests/fixtures/saved_sessions/`:
+
+- `tests/fixtures/saved_sessions/v1_legacy/` — pre-contract v1 session without `format_version`, `writer_product`, or `kernel_version`.
+- `tests/fixtures/saved_sessions/v1_extensions/` — `format_version = 1` session containing unknown `meta.json` keys, unknown message fields, unknown `origin`, unknown block types (`audio_clip`, `citation_card`, `telemetry_badge`), and unknown fields on known blocks.
+- `tests/fixtures/saved_sessions/v2_future/` — `format_version = 2` future session.
+
+Each released format bump must add a new checked-in sample fixture directory under `tests/fixtures/saved_sessions/` and keep all prior fixtures intact.
+
+Cross-version compatibility is verified across three layers:
+
+1. **Core transcript and loop projection:** `tests/component/transcript_roundtrip_test.zig` (`L2 saved-session ...`) — legacy restore, v1 extension preservation across append/compaction/rewind, provider projection filtering, and `v2_future` read-only vs refusal with zero disk mutations.
+2. **Public AgentCore C ABI:** `tests/component/agentcore_abi_test.zig` (`L2 saved-session ...`) — `RuntimeSettingsV1.writer_product` validation and propagation, legacy restore, v1 extension preservation across real `MockServer` run + `compact` + `rewind_to_user_message`, and `v2_future` read-only (`list_sessions`, `resolve_session_id`, `read_messages`, `export_session`) vs refusal (`STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED`, `"unsupported_transcript_format"`) on `session->create` and `transcript->import_session` with zero disk mutations.
+3. **Compiled CLI binary:** `apps/cli/tests/component/session_occupancy_process_test.zig` (`L2 CLI saved-session ...`) — real `metacodes` process resuming `v1_legacy` and `v1_extensions` (verifying filtered provider requests and verbatim on-disk preservation) and refusing `v2_future` on `--resume` and `--session` with upgrade diagnostics and zero disk mutations.
