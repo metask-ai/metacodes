@@ -32,6 +32,7 @@ def run_capture():
     if pid == 0:
         os.environ["METACODES_LOG"] = "*:warn"
         os.environ["METACODES_NO_STARTUP_ANIMATION"] = "1"  # 只测输入框,跳过启动动画
+        os.environ["METACODES_NO_TERMINAL_SETUP_OFFER"] = "1"
         try:
             os.execv(BIN, [BIN, "--permission", "bypassPermissions"])
         except OSError:

@@ -24,7 +24,9 @@ const builtin = @import("builtin");
 const process = @import("platform").process;
 const process_scan = @import("platform").process_scan;
 const log = @import("metacodes-base").util.log;
+const util_time = @import("metacodes-base").util.time;
 const files = @import("files.zig");
+const plist_xml = @import("plist_xml.zig");
 const setup = @import("setup.zig");
 
 pub const default_domain = "com.apple.Terminal";
@@ -48,12 +50,49 @@ pub const Error = error{ OutOfMemory, ToolFailed, NoBuiltInMap };
 
 const Ran = struct { ok: bool, code: i32, out: []const u8, err: []const u8 };
 
+const tool_limit_ms = 30_000;
+
+pub const Reader = struct {
+    plutil: []const u8 = plutil,
+    limit_ms: u64 = tool_limit_ms,
+
+    pub const at_startup: Reader = .{ .limit_ms = 2_000 };
+
+    pub fn begin(self: Reader) Reading {
+        return .{ .plutil = self.plutil, .give_up_at_ms = util_time.nowMs() + @as(util_time.Millis, @intCast(self.limit_ms)) };
+    }
+};
+
+pub const Reading = struct {
+    plutil: []const u8,
+    give_up_at_ms: util_time.Millis,
+
+    fn run(self: Reading, arena: std.mem.Allocator, args: []const []const u8) (Error || ReadError)!Ran {
+        const left_ms = self.give_up_at_ms - util_time.nowMs();
+        if (left_ms <= 0) return error.TimedOut;
+        const argv = try arena.alloc([]const u8, args.len + 1);
+        argv[0] = self.plutil;
+        @memcpy(argv[1..], args);
+        return runWithin(arena, argv, @intCast(left_ms));
+    }
+};
+
+pub const ReadError = error{TimedOut};
+
 fn run(arena: std.mem.Allocator, argv: []const []const u8) Error!Ran {
+    return runWithin(arena, argv, tool_limit_ms) catch |err| switch (err) {
+        error.TimedOut => error.ToolFailed,
+        error.OutOfMemory, error.ToolFailed, error.NoBuiltInMap => |same| same,
+    };
+}
+
+fn runWithin(arena: std.mem.Allocator, argv: []const []const u8, timeout_ms: u64) (Error || ReadError)!Ran {
     const z = try arena.alloc(?[*:0]const u8, argv.len + 1);
     for (argv, 0..) |arg, i| z[i] = (try arena.dupeZ(u8, arg)).ptr;
     z[argv.len] = null;
-    const captured = process.capture(z, arena, .{ .timeout_ms = 30_000, .inherit_env = true }) catch |err| switch (err) {
+    const captured = process.capture(z, arena, .{ .timeout_ms = timeout_ms, .inherit_env = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.Timeout => return error.TimedOut,
         else => return error.ToolFailed,
     };
     return .{ .ok = captured.exit_code == 0 and captured.capture_complete, .code = captured.exit_code, .out = captured.stdout, .err = captured.stderr };
@@ -352,13 +391,85 @@ pub fn restore(prefs: *const Prefs, installed: []const Installed) Error![]const 
 /// read straight from a preferences file (one plutil run per profile, until
 /// one does). For the footer hint, which cannot afford an export.
 pub fn mapped(arena: std.mem.Allocator, prefs_file: []const u8, profiles: []const []const u8) bool {
-    const prefs: Prefs = .{ .arena = arena, .store = .{}, .path = prefs_file };
+    return mappedWithin(arena, (Reader{}).begin(), prefs_file, profiles) catch false;
+}
+
+pub fn mappedWithin(arena: std.mem.Allocator, reading: Reading, prefs_file: []const u8, profiles: []const []const u8) ReadError!bool {
     for (profiles) |name| {
         const key = (profileKeypath(arena, name, ".keyMapBoundKeys." ++ shift_return) catch return false) orelse continue;
-        const r = run(arena, &.{ plutil, "-extract", key, "raw", "-o", "-", prefs.path }) catch return false;
+        const r = reading.run(arena, &.{ "-extract", key, "raw", "-o", "-", prefs_file }) catch |err| return gaveUp(err);
         if (r.ok and std.mem.eql(u8, std.mem.trimEnd(u8, r.out, "\n"), setup.newline_sequence)) return true;
     }
     return false;
+}
+
+fn gaveUp(err: (Error || ReadError)) ReadError!bool {
+    return switch (err) {
+        error.TimedOut => error.TimedOut,
+        error.OutOfMemory, error.ToolFailed, error.NoBuiltInMap => false,
+    };
+}
+
+pub fn defaultProfilesMapped(arena: std.mem.Allocator, prefs_file: []const u8) bool {
+    return defaultProfilesMappedWithin(arena, (Reader{}).begin(), prefs_file) catch false;
+}
+
+pub fn defaultProfilesMappedWithin(arena: std.mem.Allocator, reading: Reading, prefs_file: []const u8) ReadError!bool {
+    if (!files.exists(prefs_file)) return false;
+    return try defaultProfilesMappedAtOnce(arena, reading, prefs_file) orelse defaultProfilesMappedByKey(arena, reading, prefs_file);
+}
+
+const DefaultProfiles = struct {
+    names: [settings.len][]const u8 = undefined,
+    count: usize = 0,
+
+    const settings = [_][]const u8{ "Default Window Settings", "Startup Window Settings" };
+
+    fn add(self: *DefaultProfiles, value: []const u8) void {
+        const name = std.mem.trimEnd(u8, value, "\n");
+        if (name.len == 0) return;
+        for (self.names[0..self.count]) |seen| if (std.mem.eql(u8, seen, name)) return;
+        self.names[self.count] = name;
+        self.count += 1;
+    }
+
+    fn all(self: *const DefaultProfiles) []const []const u8 {
+        return self.names[0..self.count];
+    }
+};
+
+fn defaultProfilesMappedAtOnce(arena: std.mem.Allocator, reading: Reading, prefs_file: []const u8) ReadError!?bool {
+    const r = reading.run(arena, &.{ "-convert", "xml1", "-o", "-", prefs_file }) catch |err| switch (err) {
+        error.TimedOut => return error.TimedOut,
+        error.OutOfMemory, error.ToolFailed, error.NoBuiltInMap => return null,
+    };
+    if (!r.ok) return null;
+    const prefs = plist_xml.parse(arena, r.out) catch return null;
+    if (prefs != .dict) return null;
+    var profiles: DefaultProfiles = .{};
+    for (DefaultProfiles.settings) |key| {
+        const value = prefs.get(key) orelse continue;
+        if (value != .string) return null;
+        profiles.add(value.string);
+    }
+    if (profiles.count == 0) return false;
+    for (profiles.all()) |name| {
+        if ((keypathComponent(arena, name) catch return null) == null) return false;
+        const sent = prefs.stringAt(&.{ "Window Settings", name, "keyMapBoundKeys", shift_return }) orelse return false;
+        if (!std.mem.eql(u8, std.mem.trimEnd(u8, sent, "\n"), setup.newline_sequence)) return false;
+    }
+    return true;
+}
+
+fn defaultProfilesMappedByKey(arena: std.mem.Allocator, reading: Reading, prefs_file: []const u8) ReadError!bool {
+    var profiles: DefaultProfiles = .{};
+    for (DefaultProfiles.settings) |key| {
+        const r = reading.run(arena, &.{ "-extract", key, "raw", "-o", "-", prefs_file }) catch |err| return gaveUp(err);
+        if (r.ok) profiles.add(r.out);
+    }
+    if (profiles.count == 0) return false;
+    for (profiles.all()) |name| if (!try mappedWithin(arena, reading, prefs_file, &.{name})) return false;
+    return true;
 }
 
 // ── The Terminal process ───────────────────────────────────────────────────
@@ -694,6 +805,70 @@ test "apple terminal: mapped reads a preferences file directly" {
     const file = (try f.snapshot()).path;
     try testing.expect(mapped(arena, file, &.{ "Pro", "Basic" }));
     try testing.expect(!mapped(arena, file, &.{"Pro"}));
+}
+
+test "apple terminal: defaultProfilesMapped wants Shift+Return in the default and the startup profile" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const f = try Fixture.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    try testing.expect(!defaultProfilesMapped(arena, try f.path("none.plist")));
+    try f.seed(
+        \\{"Default Window Settings":"Basic","Startup Window Settings":"Pro","Window Settings":{"Basic":{"name":"Basic"},"Pro":{"name":"Pro"}}}
+    );
+    const prefs = try f.snapshot();
+    try testing.expect(!defaultProfilesMapped(arena, prefs.path));
+    const steps = (try plan(&prefs)).ready.steps;
+    try testing.expectEqual(@as(usize, 2), steps.len);
+    try apply(&prefs, steps[0..1]);
+    try testing.expect(!defaultProfilesMapped(arena, (try f.snapshot()).path));
+    const half = try f.snapshot();
+    try apply(&half, (try plan(&half)).ready.steps);
+    try testing.expect(defaultProfilesMapped(arena, (try f.snapshot()).path));
+    try testing.expect(defaultProfilesMapped(arena, try std.fmt.allocPrint(arena, "{s}.plist", .{f.store.domain})));
+}
+
+test "apple terminal: one plutil run reads the default profiles the way the per-key reading does" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const f = try Fixture.init();
+    defer f.deinit();
+    const arena = f.arena_state.allocator();
+    const file = try std.fmt.allocPrint(arena, "{s}.plist", .{f.store.domain});
+    const cases = [_]struct { mapped: bool, prefs: []const u8 }{
+        .{ .mapped = false, .prefs = fresh_profiles },
+        .{ .mapped = true, .prefs =
+        \\{"Default Window Settings":"名字 & <a>.b","Startup Window Settings":"名字 & <a>.b","Window Settings":{"名字 & <a>.b":{"keyMapBoundKeys":{"$000D":"\u001b\r","F704":"\u001bOP"}}}}
+        },
+        .{ .mapped = true, .prefs =
+        \\{"Default Window Settings":"Basic","Startup Window Settings":"Pro","Window Settings":{"Basic":{"keyMapBoundKeys":{"$000D":"\u001b\r"}},"Pro":{"keyMapBoundKeys":{"$000D":"\u001b\r"}}}}
+        },
+        .{ .mapped = false, .prefs =
+        \\{"Default Window Settings":"Basic","Startup Window Settings":"Pro","Window Settings":{"Basic":{"keyMapBoundKeys":{"$000D":"\u001b\r"}},"Pro":{"keyMapBoundKeys":{"$000D":"\u001b[13;2u"}}}}
+        },
+        .{ .mapped = false, .prefs =
+        \\{"Default Window Settings":"Basic","Window Settings":{"Basic":{"keyMapBoundKeys":{"F704":"\u001bOP"}}}}
+        },
+        .{ .mapped = false, .prefs =
+        \\{"Default Window Settings":"a\\b","Window Settings":{"a\\b":{"keyMapBoundKeys":{"$000D":"\u001b\r"}}}}
+        },
+        .{ .mapped = false, .prefs =
+        \\{"Default Window Settings":"Gone","Window Settings":{"Basic":{"keyMapBoundKeys":{"$000D":"\u001b\r"}}}}
+        },
+        .{ .mapped = false, .prefs =
+        \\{"Window Settings":{"Basic":{"keyMapBoundKeys":{"$000D":"\u001b\r"}}}}
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("preferences: {s}\n", .{case.prefs});
+        try f.seed(case.prefs);
+        try testing.expectEqual(@as(?bool, case.mapped), try defaultProfilesMappedAtOnce(arena, (Reader{}).begin(), file));
+        try testing.expectEqual(case.mapped, try defaultProfilesMappedByKey(arena, (Reader{}).begin(), file));
+        try testing.expectEqual(case.mapped, defaultProfilesMapped(arena, file));
+    }
+    try f.tmp.dir.writeFile(testing.io, .{ .sub_path = "broken.plist", .data = "not a property list" });
+    const broken = try std.fs.path.join(arena, &.{ f.root, "broken.plist" });
+    try testing.expect(try defaultProfilesMappedAtOnce(arena, (Reader{}).begin(), broken) == null);
+    try testing.expect(!defaultProfilesMapped(arena, broken));
 }
 
 test "apple terminal: terminalPid walks the real process tree" {

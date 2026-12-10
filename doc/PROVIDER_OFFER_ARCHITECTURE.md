@@ -655,8 +655,14 @@ submission) therefore builds its `std.http.Client` on
 its own and lets the caller leave: the wait for the answer is a cancelation
 point, the query owns a copy of the name and the place for the addresses, and
 a late answer is dropped with it. At most `max_in_flight` (8) lookups run at
-once; a further one waits for a slot, and that wait ends at the caller's
-deadline too. An address literal is never looked up, and on Linux, where std
+once in the process; a further one waits for a slot, and that wait ends at
+the caller's deadline too. A lookup its caller has left keeps its slot until
+the system resolver answers or gives up. The provider client's model requests
+on the Anthropic route resolve through the same slots, and their connection
+setup has no deadline: with all 8 slots held by lookups that hang, such a
+request waits until one of them returns its slot. That wait has no time limit
+of its own, any number of requests can be waiting, and a waiting one starts
+no thread. An address literal is never looked up, and on Linux, where std
 resolves over its own sockets and already stops when canceled, the lookup
 runs as before. The renewal then sends the current token, a waiting pick or
 sign-in change goes ahead, and callers waiting on the same session's single

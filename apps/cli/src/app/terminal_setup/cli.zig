@@ -9,11 +9,13 @@ const util_time = @import("metacodes-base").util.time;
 const setup = @import("setup.zig");
 const vscode = @import("vscode.zig");
 const apple = @import("apple_terminal.zig");
+const offer = @import("offer.zig");
 
 pub const usage =
     \\usage: metacodes terminal-setup [--dry-run | --restore]
     \\           [--terminal apple-terminal|vscode|vscode-insiders|cursor|windsurf|vscodium]
     \\           [--keybindings <keybindings.json>]
+    \\       metacodes terminal-setup --newline-state | --ask-again
     \\
     \\Makes Shift+Enter insert a newline in a terminal that cannot report it on its own,
     \\by binding it in the terminal's own settings, after a backup:
@@ -23,6 +25,10 @@ pub const usage =
     \\  --dry-run       say what would change, change nothing
     \\  --restore       undo what terminal-setup changed (all of it, or the --terminal / --keybindings named)
     \\  --keybindings   the keybindings.json to edit (a custom --user-data-dir, a profile)
+    \\  --newline-state print which key inserts a newline here, going by the terminal's settings alone:
+    \\                  shift-enter, ctrl-j or backslash, and after a colon what stands between it and
+    \\                  Shift+Enter (setup-available, restart-terminal, vscode-remote, tmux). Changes nothing
+    \\  --ask-again     forget the answers to the terminal setup question asked at startup
     \\
 ;
 
@@ -46,8 +52,15 @@ fn parseTerminal(name: []const u8) ?setup.Target {
 
 pub const Parsed = union(enum) {
     run: setup.Request,
+    newline_state,
+    ask_again,
     help,
     usage_error: []const u8,
+};
+
+const alone = [_]struct { []const u8, Parsed }{
+    .{ "--newline-state", .newline_state },
+    .{ "--ask-again", .ask_again },
 };
 
 pub fn parse(arena: std.mem.Allocator, args: []const []const u8) error{OutOfMemory}!Parsed {
@@ -56,6 +69,11 @@ pub fn parse(arena: std.mem.Allocator, args: []const []const u8) error{OutOfMemo
     while (i < args.len) : (i += 1) {
         const arg = args[i];
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) return .help;
+        for (alone) |entry| {
+            if (!std.mem.eql(u8, arg, entry[0])) continue;
+            if (args.len != 1) return .{ .usage_error = try std.fmt.allocPrint(arena, "{s} takes no other argument", .{arg}) };
+            return entry[1];
+        }
         if (std.mem.eql(u8, arg, "--dry-run") or std.mem.eql(u8, arg, "--restore")) {
             const action: setup.Action = if (arg[2] == 'd') .preview else .restore;
             if (req.action != .install and req.action != action) return .{ .usage_error = "--dry-run and --restore exclude each other" };
@@ -96,6 +114,12 @@ pub fn run(args: *std.process.Args.Iterator, gpa: std.mem.Allocator, io: std.Io,
             std.debug.print("error: {s}\n{s}", .{ why, usage });
             return 2;
         },
+        .newline_state => {
+            stdoutWrite(setup.newlineStateHere(gpa, state_root).text());
+            stdoutWrite("\n");
+            return 0;
+        },
+        .ask_again => return askAgain(arena, state_root),
         .run => |r| r,
     };
     if (req.target) |t| if (t == .keybindings and !std.fs.path.isAbsolute(t.keybindings)) {
@@ -121,6 +145,18 @@ pub fn run(args: *std.process.Args.Iterator, gpa: std.mem.Allocator, io: std.Io,
     };
 }
 
+fn askAgain(arena: std.mem.Allocator, state_root: []const u8) u8 {
+    switch (offer.forget(arena, state_root) catch return 1) {
+        .forgotten => stdoutWrite("Forgotten: metacodes asks about terminal setup again at its next start in a terminal it can set up.\n"),
+        .nothing_recorded => stdoutWrite("No answer to the terminal setup question is recorded: nothing to forget.\n"),
+        .still_there => {
+            std.debug.print("error: could not remove {s}\n", .{offer.path(arena, state_root) catch "terminal-setup/offer.json"});
+            return 1;
+        },
+    }
+    return 0;
+}
+
 const testing = std.testing;
 
 test "parse: actions, targets, and what is refused" {
@@ -143,4 +179,8 @@ test "parse: actions, targets, and what is refused" {
     try testing.expect(try parse(arena, &.{"--terminal"}) == .usage_error);
     try testing.expect(try parse(arena, &.{ "--terminal", "vscode", "--keybindings", "k.json" }) == .usage_error);
     try testing.expect(try parse(arena, &.{"--yes"}) == .usage_error);
+    try testing.expect(try parse(arena, &.{"--newline-state"}) == .newline_state);
+    try testing.expect(try parse(arena, &.{"--ask-again"}) == .ask_again);
+    try testing.expectEqualStrings("--newline-state takes no other argument", (try parse(arena, &.{ "--newline-state", "--terminal", "vscode" })).usage_error);
+    try testing.expectEqualStrings("--ask-again takes no other argument", (try parse(arena, &.{ "--restore", "--ask-again" })).usage_error);
 }

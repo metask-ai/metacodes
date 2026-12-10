@@ -27,6 +27,8 @@ const util_time = @import("metacodes-base").util.time;
 const files = @import("files.zig");
 const vscode = @import("vscode.zig");
 const apple = @import("apple_terminal.zig");
+pub const newline = @import("newline.zig");
+const offer = @import("offer.zig");
 const input = @import("../../repl/input.zig");
 const TerminalEnv = @import("../../repl/tui/term.zig").TerminalEnv;
 
@@ -52,6 +54,7 @@ pub const Env = struct {
     xdg_config_home: ?[]const u8 = null,
     home: ?[]const u8 = null,
     no_keyboard_enhancement: bool = false,
+    no_probe: bool = false,
     os: Os = switch (builtin.os.tag) {
         .macos => .macos,
         .windows => .windows,
@@ -74,6 +77,15 @@ pub const Env = struct {
                 }
                 return null;
             }
+            fn has(self: @This(), name: []const u8) bool {
+                for (self.vars) |entry| {
+                    const eq = std.mem.indexOfScalar(u8, entry, '=') orelse continue;
+                    if (eq == 0) continue;
+                    const key = entry[0..eq];
+                    if (if (builtin.os.tag == .windows) std.ascii.eqlIgnoreCase(key, name) else std.mem.eql(u8, key, name)) return true;
+                }
+                return false;
+            }
         };
         const env: Lookup = .{ .vars = vars };
         return .{
@@ -90,6 +102,7 @@ pub const Env = struct {
             .xdg_config_home = env.get("XDG_CONFIG_HOME"),
             .home = paths.homeDir(),
             .no_keyboard_enhancement = input.keyboardEnhancementOptedOut(),
+            .no_probe = env.has("METACODES_NO_PROBE"),
         };
     }
 };
@@ -158,7 +171,8 @@ pub const Record = struct {
         /// The build's user-data folder (`Code`, `Cursor`, …); null for a file
         /// named with `--keybindings`.
         product: ?[]const u8 = null,
-        /// The file before the binding went in; null when there was no file.
+        /// The file before the binding went in, by its name in
+        /// `<state root>/terminal-setup/` (`backupPath`); null when there was no file.
         backup: ?[]const u8 = null,
     };
 };
@@ -171,11 +185,37 @@ fn recordPath(arena: std.mem.Allocator, state_root: []const u8) error{OutOfMemor
     return std.fs.path.join(arena, &.{ state_root, "terminal-setup", "installed.json" });
 }
 
+fn backupName(recorded: []const u8) []const u8 {
+    const cut = std.mem.lastIndexOfAny(u8, recorded, "/\\") orelse return recorded;
+    return recorded[cut + 1 ..];
+}
+
+fn backupPath(arena: std.mem.Allocator, state_root: []const u8, name: []const u8) error{OutOfMemory}![]const u8 {
+    return std.fs.path.join(arena, &.{ state_root, "terminal-setup", backupName(name) });
+}
+
+fn withBackupNames(arena: std.mem.Allocator, record: Record) error{OutOfMemory}!Record {
+    var named = record;
+    if (named.apple_terminal) |*entry| {
+        const names = try arena.alloc([]const u8, entry.backups.len);
+        for (entry.backups, names) |recorded, *name| name.* = backupName(recorded);
+        entry.backups = names;
+    }
+    const entries = try arena.alloc(Record.VscodeEntry, record.vscode.len);
+    for (record.vscode, entries) |recorded, *entry| {
+        entry.* = recorded;
+        if (recorded.backup) |backup| entry.backup = backupName(backup);
+    }
+    named.vscode = entries;
+    return named;
+}
+
 pub const RecordError = error{ OutOfMemory, RecordUnreadable };
 
 /// The record under `state_root`, empty when there is none. A record file that
 /// cannot be read or parsed is `error.RecordUnreadable`: saving over it would
-/// drop what it lists, so nothing changes until it is fixed.
+/// drop what it lists, so nothing changes until it is fixed. Backups come back
+/// as names, whatever path an older record kept them under.
 pub fn loadRecord(arena: std.mem.Allocator, state_root: []const u8) RecordError!Record {
     if (state_root.len == 0) return .{};
     const path = try recordPath(arena, state_root);
@@ -184,10 +224,11 @@ pub fn loadRecord(arena: std.mem.Allocator, state_root: []const u8) RecordError!
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.RecordUnreadable,
     };
-    return std.json.parseFromSliceLeaky(Record, arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.RecordUnreadable,
+    const record = std.json.parseFromSliceLeaky(Record, arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.RecordUnreadable,
     };
+    return withBackupNames(arena, record);
 }
 
 /// `loadRecord`, saying why it stops when the record cannot be read.
@@ -252,10 +293,6 @@ pub const Outcome = enum { changed, unchanged, refused, failed };
 
 pub const Report = struct {
     outcome: Outcome,
-    /// What the footer's newline hint should say from now on, when this run
-    /// settles it: a VS Code binding takes effect at once; an Apple Terminal
-    /// mapping only once Terminal is reopened, so it leaves the hint (null).
-    binding_live: ?bool = null,
 };
 
 fn say(out: *std.Io.Writer, comptime fmt: []const u8, args: anytype) void {
@@ -307,7 +344,7 @@ fn runIn(arena: std.mem.Allocator, ctx: Context, req: Request, out: *std.Io.Writ
         },
         .native => |name| {
             if (ctx.env.no_keyboard_enhancement) {
-                say(out, "Terminal: {s}. With the protocol off, Shift+Enter arrives as a plain Return and submits: unset the variable for a newline from Shift+Enter, or end a line with \\ and press Enter.", .{name});
+                say(out, "Terminal: {s}. With the protocol off, Shift+Enter arrives as a plain Return and submits: unset the variable for a newline from Shift+Enter, or press Ctrl+J, or end a line with \\ and press Enter.", .{name});
                 return .{ .outcome = .unchanged };
             }
             say(out, "Terminal: {s}. It reports Shift+Enter distinctly and metacodes turns its keyboard protocol on there: Shift+Enter already inserts a newline. Nothing to set up.", .{name});
@@ -316,7 +353,7 @@ fn runIn(arena: std.mem.Allocator, ctx: Context, req: Request, out: *std.Io.Writ
         .tmux => {
             say(out, "Terminal: tmux. metacodes cannot configure tmux, and the terminal around it is not visible from here.", .{});
             say(out, "Run /terminal-setup in that terminal outside tmux if it needs setup. For Shift+Enter inside tmux, tmux must forward extended keys in CSI u form (see `extended-keys` and `extended-keys-format` in tmux(1)).", .{});
-            say(out, "Without it, end a line with \\ and press Enter for a newline.", .{});
+            say(out, "Without it, press Ctrl+J for a newline, or end a line with \\ and press Enter.", .{});
             return .{ .outcome = .refused };
         },
         .other => |name| {
@@ -328,7 +365,7 @@ fn runIn(arena: std.mem.Allocator, ctx: Context, req: Request, out: *std.Io.Writ
             say(out, "To get a newline from Shift+Enter, bind Shift+Enter in the terminal's own settings to send Esc followed by Return (the bytes 1b 0d, often written \\e\\r or \\u001b\\r); metacodes reads that as a newline.", .{});
             say(out, "  Alacritty (alacritty.toml): [[keyboard.bindings]] key = \"Return\", mods = \"Shift\", chars = \"\\u001b\\r\"", .{});
             say(out, "Apple Terminal and VS Code (or Cursor, Windsurf, VSCodium) can be set up from here: metacodes terminal-setup --terminal apple-terminal|vscode|cursor|windsurf|vscodium.", .{});
-            say(out, "Until then, end a line with \\ and press Enter for a newline.", .{});
+            say(out, "Until then, press Ctrl+J for a newline, or end a line with \\ and press Enter.", .{});
             return .{ .outcome = .unchanged };
         },
     };
@@ -336,17 +373,41 @@ fn runIn(arena: std.mem.Allocator, ctx: Context, req: Request, out: *std.Io.Writ
         say(out, "Terminal setup needs metacodes' state directory for its backup and record, and none is set (--state-dir / METACODES_HOME / HOME).", .{});
         return .{ .outcome = .refused };
     }
-    return switch (target) {
-        .apple_terminal => installApple(arena, ctx, req.action == .preview, out),
+    const report: Report = switch (target) {
+        .apple_terminal => try installApple(arena, ctx, req.action == .preview, out),
         .vscode => |p| blk: {
             const path = try vscode.keybindingsPath(arena, ctx.env, p) orelse {
                 say(out, "Terminal: {s}. No home directory to find its keybindings.json under; pass it with --keybindings <file>.", .{p.display});
                 break :blk .{ .outcome = .refused };
             };
-            break :blk installVscode(arena, ctx, p.display, p.data_folder, path, req.action == .preview, out);
+            break :blk try installVscode(arena, ctx, p.display, p.data_folder, path, req.action == .preview, out);
         },
-        .keybindings => |path| installVscode(arena, ctx, "VS Code", null, path, req.action == .preview, out),
+        .keybindings => |path| try installVscode(arena, ctx, "VS Code", null, path, req.action == .preview, out),
     };
+    if (try offer.targetKey(arena, ctx.env, target)) |host| {
+        if (req.action == .preview) {
+            say(out, "{s}", .{try offer.status(arena, ctx.state_root, host)});
+        } else {
+            offer.settle(arena, ctx.state_root, host, .yes);
+        }
+    }
+    return report;
+}
+
+pub fn appleProfilesToMap(arena: std.mem.Allocator, ctx: Context) []const []const u8 {
+    if (builtin.os.tag != .macos or ctx.state_root.len == 0) return &.{};
+    const dir = setupDir(arena, ctx.state_root) catch return &.{};
+    util_fs.mkdirParents(dir) catch return &.{};
+    const work = workPath(arena, dir, "ask") catch return &.{};
+    defer files.remove(work);
+    const prefs = apple.Prefs.exportTo(arena, ctx.apple, work) catch return &.{};
+    const ready = switch (apple.plan(&prefs) catch return &.{}) {
+        .ready => |ready| ready,
+        .conflict, .not_saved, .unaddressable, .missing_profile => return &.{},
+    };
+    const names = arena.alloc([]const u8, ready.steps.len) catch return &.{};
+    for (ready.steps, names) |step, *name| name.* = step.profile;
+    return names;
 }
 
 /// The file a configuration path stands for: itself, or the file a link
@@ -457,7 +518,7 @@ fn installVscode(arena: std.mem.Allocator, ctx: Context, display: []const u8, pr
         .installed => {
             say(out, "Already set up: {s} makes Shift+Enter send Esc+Return in the terminal, which metacodes reads as a newline. Nothing changed.", .{real});
             sayProfiles(arena, out, ctx.env.os, display, profiles);
-            return .{ .outcome = .unchanged, .binding_live = inEveryProfile(arena, true, profiles) };
+            return .{ .outcome = .unchanged };
         },
         .conflict => |text| {
             say(out, "{s} already binds Shift+Enter in the terminal:", .{real});
@@ -488,7 +549,7 @@ fn installVscode(arena: std.mem.Allocator, ctx: Context, display: []const u8, pr
     const before = record;
     var entries: std.ArrayList(Record.VscodeEntry) = .empty;
     for (record.vscode) |e| if (!std.mem.eql(u8, e.keybindings, path)) try entries.append(arena, e);
-    try entries.append(arena, .{ .keybindings = path, .product = product, .backup = backup });
+    try entries.append(arena, .{ .keybindings = path, .product = product, .backup = if (backup) |b| backupName(b) else null });
     record.vscode = entries.items;
     saveRecord(arena, ctx.state_root, record) catch |err| {
         say(out, "Could not save the install record ({s}): left unchanged.", .{@errorName(err)});
@@ -514,7 +575,7 @@ fn installVscode(arena: std.mem.Allocator, ctx: Context, display: []const u8, pr
     }
     say(out, "{s}", .{effect_note});
     say(out, "Undo: {s}", .{ctx.restore_hint});
-    return .{ .outcome = .changed, .binding_live = everywhere };
+    return .{ .outcome = .changed };
 }
 
 const Status = vscode.Status;
@@ -615,7 +676,7 @@ fn installApple(arena: std.mem.Allocator, ctx: Context, preview: bool, out: *std
             }
         } else try installed.append(arena, .{ .profile = step.profile, .seeded = step.seed });
     }
-    try backups.append(arena, backup);
+    try backups.append(arena, backupName(backup));
     record.apple_terminal = .{ .domain = ctx.apple.domain, .profiles = installed.items, .terminal_pid = ctx.terminal_pid, .backups = backups.items };
     saveRecord(arena, ctx.state_root, record) catch |err| {
         say(out, "Could not save the install record ({s}): left unchanged.", .{@errorName(err)});
@@ -642,7 +703,7 @@ fn installApple(arena: std.mem.Allocator, ctx: Context, preview: bool, out: *std
 
     say(out, "Done. Quit Terminal (Cmd+Q) and open it again: it reads its profiles when it starts, so its windows keep sending a plain Return until then.", .{});
     say(out, "{s}", .{effect_note});
-    say(out, "Undo: {s}. To put back all of Terminal's settings as they were: defaults import {s} {s} (with Terminal quit).", .{ ctx.restore_hint, ctx.apple.domain, try shellArg(arena, .macos, backups.items[0]) });
+    say(out, "Undo: {s}. To put back all of Terminal's settings as they were: defaults import {s} {s} (with Terminal quit).", .{ ctx.restore_hint, ctx.apple.domain, try shellArg(arena, .macos, try backupPath(arena, ctx.state_root, backups.items[0])) });
     return .{ .outcome = .changed };
 }
 
@@ -685,6 +746,7 @@ fn restoreAll(arena: std.mem.Allocator, ctx: Context, target: ?Target, out: *std
     for (record.vscode) |entry| {
         if (try entryMatches(arena, ctx, entry, target)) matched += 1;
     }
+    try stopAsking(arena, ctx, target, record, has_apple);
     if (!has_apple and matched == 0) {
         const where = if (ctx.state_root.len > 0) try recordPath(arena, ctx.state_root) else "(no state directory)";
         if (target) |t| {
@@ -701,7 +763,6 @@ fn restoreAll(arena: std.mem.Allocator, ctx: Context, target: ?Target, out: *std
         return .{ .outcome = .unchanged };
     }
     var outcome: Outcome = .unchanged;
-    var binding_live: ?bool = null;
 
     if (has_apple) apple_blk: {
         const entry = record.apple_terminal.?;
@@ -721,7 +782,7 @@ fn restoreAll(arena: std.mem.Allocator, ctx: Context, target: ?Target, out: *std
         } orelse {
             say(out, "  Could not change Terminal's settings: left as they are. {s}", .{apple.lastFailure()});
             if (entry.backups.len > 0) {
-                say(out, "  The settings from before setup: defaults import {s} {s}", .{ entry.domain, try shellArg(arena, .macos, entry.backups[0]) });
+                say(out, "  The settings from before setup: defaults import {s} {s}", .{ entry.domain, try shellArg(arena, .macos, try backupPath(arena, ctx.state_root, entry.backups[0])) });
             } else say(out, "  No backup of the settings from before setup is recorded.", .{});
             outcome = .failed;
             break :apple_blk;
@@ -789,16 +850,25 @@ fn restoreAll(arena: std.mem.Allocator, ctx: Context, target: ?Target, out: *std
             continue;
         };
         say(out, "{s}: the Shift+Enter binding setup added is removed.", .{real});
-        if (entry.backup) |b| say(out, "  The file as it was before setup: {s}", .{b});
+        if (entry.backup) |b| say(out, "  The file as it was before setup: {s}", .{try backupPath(arena, ctx.state_root, b)});
         if (outcome != .failed) outcome = .changed;
-        binding_live = false;
     }
     record.vscode = kept.items;
     if (ctx.state_root.len > 0) saveRecord(arena, ctx.state_root, record) catch |err| {
         say(out, "Could not update the install record ({s}).", .{@errorName(err)});
         outcome = .failed;
     };
-    return .{ .outcome = outcome, .binding_live = binding_live };
+    return .{ .outcome = outcome };
+}
+
+fn stopAsking(arena: std.mem.Allocator, ctx: Context, target: ?Target, record: Record, has_apple: bool) error{OutOfMemory}!void {
+    const named = if (target) |t| try offer.targetKey(arena, ctx.env, t) else try offer.hostKey(arena, ctx.env);
+    if (named) |host| offer.settle(arena, ctx.state_root, host, .never);
+    if (has_apple) offer.settle(arena, ctx.state_root, offer.apple_terminal_key, .never);
+    for (record.vscode) |entry| {
+        const folder = entry.product orelse continue;
+        if (try entryMatches(arena, ctx, entry, target)) offer.settle(arena, ctx.state_root, try offer.productKey(arena, folder), .never);
+    }
 }
 
 fn profileNames(arena: std.mem.Allocator, profiles: []const apple.Installed) error{OutOfMemory}![]const []const u8 {
@@ -807,49 +877,73 @@ fn profileNames(arena: std.mem.Allocator, profiles: []const apple.Installed) err
     return names;
 }
 
-// ── The footer hint ────────────────────────────────────────────────────────
+// ── The newline key ────────────────────────────────────────────────────────
 
-/// Whether Shift+Enter reaches this session as a newline through a terminal
-/// binding, so the footer can say so (`input.recordNewlineBinding`):
-/// - VS Code: its `keybindings.json` binds Shift+Enter to the newline sequence
-///   (whoever wrote it), and so does that of every profile with shortcuts of
-///   its own, since which profile this window uses is not visible from here;
-/// - Apple Terminal: this command recorded a mapping, the Terminal running now
-///   is not the one that was running then (it reads profiles at launch), and
-///   the mapping is still in its preferences (one plutil run, paid only by
-///   sessions that ran setup). Which profile this window uses is not visible
-///   either: one of the recorded ones (the default and startup profiles) is
-///   assumed.
-pub fn bindingLive(gpa: std.mem.Allocator, env: Env, state_root: []const u8) bool {
+pub const NewlineQuery = struct {
+    env: Env,
+    state_root: []const u8,
+    apple: apple.Store = .{},
+    terminal_pid: ?i32 = null,
+    reader: apple.Reader = .{},
+
+    pub fn here(arena: std.mem.Allocator, state_root: []const u8) error{OutOfMemory}!NewlineQuery {
+        return .{ .env = try Env.fromProcess(arena), .state_root = state_root, .terminal_pid = apple.terminalPid(), .reader = .at_startup };
+    }
+};
+
+pub fn newlineState(gpa: std.mem.Allocator, query: NewlineQuery) newline.State {
+    if (query.env.no_probe or query.state_root.len == 0) return .{ .backslash = null };
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    switch (detect(env)) {
-        .vscode => {
-            const path = (vscode.keybindingsPath(arena, env, vscode.product(arena, env)) catch return false) orelse return false;
-            const src = files.read(arena, path) catch return false;
-            const installed = (vscode.classify(arena, src) catch return false) == .installed;
-            const user_dir = std.fs.path.dirname(path) orelse return false;
-            const profiles = vscode.ownShortcutProfiles(arena, user_dir) catch return false;
-            return inEveryProfile(arena, installed, profiles);
-        },
-        .apple_terminal => {
-            if (builtin.os.tag != .macos) return false;
-            const record = loadRecord(arena, state_root) catch return false;
-            const entry = record.apple_terminal orelse return false;
-            return appleLive(arena, entry, apple.terminalPid(), env.home);
-        },
-        else => return false,
-    }
+    return switch (detect(query.env)) {
+        .vscode => if (vscodeBound(arena, query.env)) .shift_enter else unboundState(query.env.os, .setup_available),
+        .vscode_remote => .{ .backslash = .vscode_remote },
+        .apple_terminal => appleNewlineState(arena, query),
+        .tmux => .{ .ctrl_j = .tmux },
+        .native, .other => .{ .ctrl_j = null },
+    };
 }
 
-/// `bindingLive` for this process's environment. Cheap when the terminal is
-/// neither VS Code nor Apple Terminal: one look at the environment.
-pub fn bindingLiveHere(gpa: std.mem.Allocator, state_root: []const u8) bool {
+pub fn newlineStateHere(gpa: std.mem.Allocator, state_root: []const u8) newline.State {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
-    const env = Env.fromProcess(arena_state.allocator()) catch return false;
-    return bindingLive(gpa, env, state_root);
+    const query = NewlineQuery.here(arena_state.allocator(), state_root) catch return .{ .backslash = null };
+    return newlineState(gpa, query);
+}
+
+fn unboundState(os: Env.Os, reason: newline.Reason) newline.State {
+    return switch (os) {
+        .macos => .{ .ctrl_j = reason },
+        .windows, .other => .{ .backslash = reason },
+    };
+}
+
+fn vscodeBound(arena: std.mem.Allocator, env: Env) bool {
+    const path = (vscode.keybindingsPath(arena, env, vscode.product(arena, env)) catch return false) orelse return false;
+    const src = files.read(arena, path) catch return false;
+    const installed = (vscode.classify(arena, src) catch return false) == .installed;
+    const user_dir = std.fs.path.dirname(path) orelse return false;
+    const profiles = vscode.ownShortcutProfiles(arena, user_dir) catch return false;
+    return inEveryProfile(arena, installed, profiles);
+}
+
+fn appleNewlineState(arena: std.mem.Allocator, query: NewlineQuery) newline.State {
+    const unknown: newline.State = .{ .ctrl_j = null };
+    if (builtin.os.tag != .macos) return unknown;
+    const reading = query.reader.begin();
+    const record = loadRecord(arena, query.state_root) catch return unknown;
+    if (record.apple_terminal) |entry| recorded: {
+        const file = (prefsFile(arena, entry.domain, query.env.home) catch return unknown) orelse break :recorded;
+        const names = profileNames(arena, entry.profiles) catch return unknown;
+        if (!(apple.mappedWithin(arena, reading, file, names) catch return unknown)) break :recorded;
+        const pid = query.terminal_pid orelse return unknown;
+        if (entry.terminal_pid) |running_then| if (running_then == pid) return .{ .ctrl_j = .restart_terminal };
+        return .shift_enter;
+    }
+    const file = (prefsFile(arena, query.apple.domain, query.env.home) catch return unknown) orelse return unknown;
+    const mapped = apple.defaultProfilesMappedWithin(arena, reading, file) catch return unknown;
+    return if (mapped) unknown else .{ .ctrl_j = .setup_available };
 }
 
 /// The preferences file behind a `defaults` domain: an absolute domain is a
@@ -860,20 +954,13 @@ fn prefsFile(arena: std.mem.Allocator, domain: []const u8, home: ?[]const u8) er
     return try std.fs.path.join(arena, &.{ h, "Library", "Preferences", try std.fmt.allocPrint(arena, "{s}.plist", .{domain}) });
 }
 
-fn appleLive(arena: std.mem.Allocator, entry: Record.AppleEntry, terminal_pid: ?i32, home: ?[]const u8) bool {
-    // Not under Terminal, or under the very Terminal that was running when the
-    // mapping went in: it sends a plain Return still. No Terminal running then
-    // (null): any Terminal now has read the mapping.
-    const pid = terminal_pid orelse return false;
-    if (entry.terminal_pid) |running_then| if (running_then == pid) return false;
-    const file = (prefsFile(arena, entry.domain, home) catch return false) orelse return false;
-    const names = profileNames(arena, entry.profiles) catch return false;
-    return apple.mapped(arena, file, names);
-}
-
 // ── Tests ──────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+
+fn expectState(want: newline.State, got: newline.State) !void {
+    try testing.expectEqualStrings(want.text(), got.text());
+}
 
 test "the newline sequence is what KeyParser reads as Shift+Enter" {
     var parser: input.KeyParser = .{};
@@ -1020,6 +1107,10 @@ const Harness = struct {
         return h.out.written();
     }
 
+    fn state(_: *Harness, in: Context) newline.State {
+        return newlineState(testing.allocator, .{ .env = in.env, .state_root = in.state_root, .apple = in.apple, .terminal_pid = in.terminal_pid });
+    }
+
     fn reset(h: *Harness) void {
         h.out.clearRetainingCapacity();
     }
@@ -1035,11 +1126,10 @@ test "run vscode: a missing file is created, a second run changes nothing, resto
 
     const first = run(testing.allocator, ctx, .{}, &h.out.writer);
     try testing.expectEqual(Outcome.changed, first.outcome);
-    try testing.expectEqual(@as(?bool, true), first.binding_live);
     try testing.expect(std.mem.indexOf(u8, h.report(), "(a new file)") != null);
     // No file before, so no backup.
     try testing.expect(std.mem.indexOf(u8, h.report(), "Backup:") == null);
-    try testing.expect(bindingLive(testing.allocator, env, ctx.state_root));
+    try expectState(.shift_enter, h.state(ctx));
     const written = try files.read(h.arena_state.allocator(), file);
     try testing.expectEqual(Status.installed, try vscode.classify(testing.allocator, written));
 
@@ -1050,10 +1140,9 @@ test "run vscode: a missing file is created, a second run changes nothing, resto
     h.reset();
     const undo = run(testing.allocator, ctx, .{ .action = .restore }, &h.out.writer);
     try testing.expectEqual(Outcome.changed, undo.outcome);
-    try testing.expectEqual(@as(?bool, false), undo.binding_live);
     const after = try files.read(h.arena_state.allocator(), file);
     try testing.expectEqual(Status.absent, try vscode.classify(testing.allocator, after));
-    try testing.expect(!bindingLive(testing.allocator, env, ctx.state_root));
+    try expectState(.{ .backslash = .setup_available }, h.state(ctx));
     // The record is gone with the last entry.
     try testing.expect((try loadRecord(h.arena_state.allocator(), ctx.state_root)).vscode.len == 0);
     h.reset();
@@ -1114,8 +1203,11 @@ test "run vscode: a conflicting binding and a broken file are left alone, withou
     try testing.expect(std.mem.indexOf(u8, h.report(), "already binds Shift+Enter") != null);
     try testing.expect(std.mem.indexOf(u8, h.report(), "\"text\": \"\\n\"") != null);
     try testing.expectEqualStrings(conflicting, try files.read(h.arena_state.allocator(), file));
-    try testing.expect(!files.exists(try h.join(&.{ "state", "terminal-setup" })));
-    try testing.expect(!bindingLive(testing.allocator, env, ctx.state_root));
+    var kept = try h.tmp.dir.openDir(testing.io, "state/terminal-setup", .{ .iterate = true });
+    defer kept.close(testing.io);
+    var kept_files = kept.iterate();
+    while (try kept_files.next(testing.io)) |entry| try testing.expectEqualStrings("offer.json", entry.name);
+    try expectState(.{ .ctrl_j = .setup_available }, h.state(ctx));
 
     h.reset();
     try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "home/Library/Application Support/Code/User/keybindings.json", .data = "[{" });
@@ -1200,7 +1292,7 @@ test "run vscode: a keybindings.json that cannot be written is left alone, and t
     try testing.expectEqualStrings(original, try files.read(arena, try h.join(&.{ "cfg", "Code", "User", "keybindings.json" })));
     // Cursor's entry and nothing for Code, byte for byte as before.
     try testing.expectEqualStrings(record_before, try files.read(arena, record_file));
-    try testing.expect(!bindingLive(testing.allocator, code_env, (try h.ctx(code_env)).state_root));
+    try expectState(.{ .backslash = .setup_available }, h.state(try h.ctx(code_env)));
 }
 
 test "run vscode: a link to a file that cannot be written says to add the binding where it is managed" {
@@ -1361,20 +1453,18 @@ test "run vscode: profiles with their own shortcuts are named, and the footer wa
 
     const first = run(testing.allocator, ctx, .{}, &h.out.writer);
     try testing.expectEqual(Outcome.changed, first.outcome);
-    try testing.expectEqual(@as(?bool, false), first.binding_live);
     try testing.expect(std.mem.indexOf(u8, h.report(), "Done for windows that use the Default profile") != null);
     try testing.expect(std.mem.indexOf(u8, h.report(), profile_file) != null);
     // The profile that shares the Default's shortcuts is not listed.
     try testing.expect(std.mem.indexOf(u8, h.report(), "\"shared\"") == null);
-    try testing.expect(!bindingLive(testing.allocator, env, ctx.state_root));
+    try expectState(.{ .backslash = .setup_available }, h.state(ctx));
 
     // Setting up the profile's own file as told; now every window has it.
     h.reset();
     try testing.expectEqual(Outcome.changed, run(testing.allocator, ctx, .{ .target = .{ .keybindings = profile_file } }, &h.out.writer).outcome);
-    try testing.expect(bindingLive(testing.allocator, env, ctx.state_root));
+    try expectState(.shift_enter, h.state(ctx));
     h.reset();
-    const again = run(testing.allocator, ctx, .{}, &h.out.writer);
-    try testing.expectEqual(@as(?bool, true), again.binding_live);
+    try testing.expectEqual(Outcome.unchanged, run(testing.allocator, ctx, .{}, &h.out.writer).outcome);
     try testing.expect(std.mem.indexOf(u8, h.report(), "set up already") != null);
     try testing.expectEqual(@as(usize, 2), (try loadRecord(arena, ctx.state_root)).vscode.len);
 }
@@ -1435,16 +1525,11 @@ test "Env.fromProcess reads METACODES_NO_KEYBOARD_ENHANCEMENT the way the REPL d
     }
 }
 
-test "appleLive: only a Terminal reopened since setup, with the mapping still there" {
+test "prefsFile: a named domain lives in the home's preferences, a path domain is its own file" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const entry: Record.AppleEntry = .{ .domain = "/nonexistent/terminal", .profiles = &.{.{ .profile = "Basic", .seeded = true }}, .terminal_pid = 100 };
-    // Not under Terminal, or under the one that was running at setup.
-    try testing.expect(!appleLive(arena, entry, null, null));
-    try testing.expect(!appleLive(arena, entry, 100, null));
-    // Reopened, but the preferences do not have the mapping (here: no file).
-    try testing.expect(!appleLive(arena, entry, 200, null));
+    try testing.expectEqualStrings("/nonexistent/terminal.plist", (try prefsFile(arena, "/nonexistent/terminal", null)).?);
     const want = try std.fs.path.join(arena, &.{ "/Users/a", "Library", "Preferences", "com.apple.Terminal.plist" });
     try testing.expectEqualStrings(want, (try prefsFile(arena, "com.apple.Terminal", "/Users/a")).?);
     try testing.expect((try prefsFile(arena, "com.apple.Terminal", null)) == null);
@@ -1465,6 +1550,7 @@ test "record: round trip, and an empty record removes the file" {
     try testing.expect(back.apple_terminal.?.profiles[0].seeded);
     try testing.expectEqual(@as(?i32, 4064), back.apple_terminal.?.terminal_pid);
     try testing.expectEqualStrings("/k.json", back.vscode[0].keybindings);
+    try testing.expectEqualStrings("apple-terminal-1.plist", back.apple_terminal.?.backups[0]);
     try saveRecord(arena, root, .{});
     try testing.expect(!files.exists(try recordPath(arena, root)));
     // A record that cannot be read is an error, never an empty record a save would overwrite.
@@ -1519,15 +1605,20 @@ test "run apple terminal (macOS): set up, a dry run, a second run, the record, r
     var ctx = try h.ctx(.{ .terminal = .{ .term_program = "Apple_Terminal" }, .home = h.root });
     ctx.apple = store;
     ctx.terminal_pid = 4242;
+    var reopened = ctx;
+    reopened.terminal_pid = 4343;
+    var elsewhere = ctx;
+    elsewhere.terminal_pid = null;
 
     try testing.expectEqual(Outcome.unchanged, run(testing.allocator, ctx, .{ .action = .preview }, &h.out.writer).outcome);
     try testing.expect(std.mem.indexOf(u8, h.report(), "copy of Terminal's built-in one") != null);
     try testing.expect((try loadRecord(arena, ctx.state_root)).apple_terminal == null);
+    try expectState(.{ .ctrl_j = .setup_available }, h.state(ctx));
+    try expectState(.{ .ctrl_j = .setup_available }, h.state(elsewhere));
 
     h.reset();
     const r = run(testing.allocator, ctx, .{}, &h.out.writer);
     try testing.expectEqual(Outcome.changed, r.outcome);
-    try testing.expectEqual(@as(?bool, null), r.binding_live);
     try testing.expect(std.mem.indexOf(u8, h.report(), "Quit Terminal") != null);
     const backup = try h.join(&.{ "state", "terminal-setup", "apple-terminal-20261029-021534.plist" });
     try testing.expect(files.exists(backup));
@@ -1538,9 +1629,27 @@ test "run apple terminal (macOS): set up, a dry run, a second run, the record, r
     // No work files left behind.
     try testing.expect(!files.exists(try workPath(arena, try setupDir(arena, ctx.state_root), "work")));
 
-    // The footer: the same Terminal still sends Return; a reopened one maps it.
-    try testing.expect(!appleLive(arena, rec, 4242, h.root));
-    try testing.expect(appleLive(arena, rec, 4343, h.root));
+    try testing.expectEqualStrings("apple-terminal-20261029-021534.plist", rec.backups[0]);
+    try testing.expect(std.mem.indexOf(u8, h.report(), try std.fmt.allocPrint(arena, "defaults import {s} '{s}'", .{ store.domain, backup })) != null);
+
+    // The same Terminal still sends Return; a reopened one maps it; outside
+    // Terminal's process tree there is no telling.
+    try expectState(.{ .ctrl_j = .restart_terminal }, h.state(ctx));
+    try expectState(.shift_enter, h.state(reopened));
+    try expectState(.{ .ctrl_j = null }, h.state(elsewhere));
+    var no_probe = reopened;
+    no_probe.env.no_probe = true;
+    try expectState(.{ .backslash = null }, h.state(no_probe));
+    var stateless = reopened;
+    stateless.state_root = "";
+    try expectState(.{ .backslash = null }, h.state(stateless));
+
+    const record_file = try recordPath(arena, ctx.state_root);
+    const record_bytes = try files.read(arena, record_file);
+    files.remove(record_file);
+    try expectState(.{ .ctrl_j = null }, h.state(reopened));
+    try files.writeAtomic(record_file, record_bytes, false);
+    try expectState(.shift_enter, h.state(reopened));
 
     h.reset();
     try testing.expectEqual(Outcome.unchanged, run(testing.allocator, ctx, .{}, &h.out.writer).outcome);
@@ -1551,7 +1660,7 @@ test "run apple terminal (macOS): set up, a dry run, a second run, the record, r
     try testing.expectEqual(Outcome.changed, run(testing.allocator, ctx, .{ .action = .restore }, &h.out.writer).outcome);
     try testing.expect(std.mem.indexOf(u8, h.report(), "built-in one again") != null);
     try testing.expect((try loadRecord(arena, ctx.state_root)).apple_terminal == null);
-    try testing.expect(!appleLive(arena, rec, 4343, h.root));
+    try expectState(.{ .ctrl_j = .setup_available }, h.state(reopened));
     try testing.expect(files.exists(backup));
 }
 
@@ -1598,4 +1707,147 @@ test "run apple terminal (macOS): a change that does not take is rolled back, an
     try testing.expect(std.mem.indexOf(u8, h.report(), "/usr/bin/defaults import") == null);
     try testing.expectEqualStrings(record_before, try files.read(arena, record_file));
     try testing.expectEqualStrings(prefs_before, try exportDomain(h, store.domain));
+}
+
+test "newlineState vscode: the binding gives shift-enter, a profile without it takes that back, by OS" {
+    const h = try Harness.init();
+    defer h.deinit();
+    try h.tmp.dir.createDirPath(testing.io, "data/Code/User/globalStorage");
+    try h.tmp.dir.createDirPath(testing.io, "data/Code/User/profiles/1d77a59e");
+    var env: Env = .{ .terminal = .{ .term_program = "vscode" }, .os = .macos, .home = h.root, .vscode_appdata = try h.join(&.{"data"}) };
+    const ctx = try h.ctx(env);
+
+    try expectState(.{ .ctrl_j = .setup_available }, h.state(ctx));
+    env.os = .windows;
+    try expectState(.{ .backslash = .setup_available }, h.state(try h.ctx(env)));
+    env.os = .other;
+    try expectState(.{ .backslash = .setup_available }, h.state(try h.ctx(env)));
+
+    try testing.expectEqual(Outcome.changed, run(testing.allocator, ctx, .{}, &h.out.writer).outcome);
+    for ([_]Env.Os{ .macos, .windows, .other }) |os| {
+        env.os = os;
+        try expectState(.shift_enter, h.state(try h.ctx(env)));
+    }
+    var no_probe = env;
+    no_probe.no_probe = true;
+    try expectState(.{ .backslash = null }, h.state(try h.ctx(no_probe)));
+
+    try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "data/Code/User/globalStorage/storage.json", .data =
+        \\{"userDataProfiles":[{"location":"1d77a59e","name":"tsprobe"}]}
+    });
+    env.os = .macos;
+    try expectState(.{ .ctrl_j = .setup_available }, h.state(try h.ctx(env)));
+    env.os = .other;
+    try expectState(.{ .backslash = .setup_available }, h.state(try h.ctx(env)));
+
+    h.reset();
+    const profile_file = try h.join(&.{ "data", "Code", "User", "profiles", "1d77a59e", "keybindings.json" });
+    try testing.expectEqual(Outcome.changed, run(testing.allocator, ctx, .{ .target = .{ .keybindings = profile_file } }, &h.out.writer).outcome);
+    try expectState(.shift_enter, h.state(try h.ctx(env)));
+}
+
+test "newlineState: a remote VS Code window, tmux, and terminals with no setup" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const remote: Env = .{ .terminal = .{ .term_program = "vscode" }, .remote_session = true, .os = .other, .home = h.root };
+    for ([_]Env.Os{ .macos, .windows, .other }) |remote_os| {
+        var on = remote;
+        on.os = remote_os;
+        try expectState(.{ .backslash = .vscode_remote }, h.state(try h.ctx(on)));
+    }
+    try expectState(.{ .ctrl_j = .tmux }, h.state(try h.ctx(.{ .terminal = .{ .term_program = "Apple_Terminal", .tmux = true } })));
+    try expectState(.{ .ctrl_j = null }, h.state(try h.ctx(.{ .terminal = .{ .term_program = "iTerm.app" } })));
+    try expectState(.{ .ctrl_j = null }, h.state(try h.ctx(.{ .terminal = .{ .term_program = "Hyper" } })));
+    try expectState(.{ .ctrl_j = null }, h.state(try h.ctx(.{ .terminal = .{ .sty = true, .term = "screen-256color" } })));
+    try expectState(.{ .ctrl_j = null }, h.state(try h.ctx(.{})));
+    try expectState(.{ .backslash = null }, h.state(try h.ctx(.{ .terminal = .{ .term_program = "Hyper" }, .no_probe = true })));
+    var stateless = try h.ctx(.{ .terminal = .{ .term_program = "Hyper" } });
+    stateless.state_root = "";
+    try expectState(.{ .backslash = null }, h.state(stateless));
+    if (builtin.os.tag != .macos) try expectState(.{ .ctrl_j = null }, h.state(try h.ctx(.{ .terminal = .{ .term_program = "Apple_Terminal" }, .home = h.root })));
+}
+
+test "newlineState apple terminal (macOS): no saved settings and an unreadable record" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const h = try Harness.init();
+    defer h.deinit();
+    var ctx = try h.ctx(.{ .terminal = .{ .term_program = "Apple_Terminal" }, .home = h.root });
+    ctx.terminal_pid = 4242;
+    try expectState(.{ .ctrl_j = .setup_available }, h.state(ctx));
+    try h.tmp.dir.createDirPath(testing.io, "state/terminal-setup");
+    try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "state/terminal-setup/installed.json", .data = "{nope" });
+    try expectState(.{ .ctrl_j = null }, h.state(ctx));
+}
+
+test "Env.fromProcess reads METACODES_NO_PROBE as the rest of startup does: set, even to nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const name = "METACODES_NO_PROBE";
+    const previous = if (std.c.getenv(name)) |raw| try arena.dupeZ(u8, std.mem.span(raw)) else null;
+    defer if (previous) |value| paths.setEnv(name, value.ptr) else paths.unsetEnv(name);
+    const values: []const ?[*:0]const u8 = if (builtin.os.tag == .windows) &.{ null, "1", "0" } else &.{ null, "1", "0", "" };
+    for (values) |value| {
+        if (value) |v| paths.setEnv(name, v) else paths.unsetEnv(name);
+        try testing.expectEqual(value != null, (try Env.fromProcess(arena)).no_probe);
+        try testing.expectEqual(std.c.getenv(name) != null, (try Env.fromProcess(arena)).no_probe);
+    }
+}
+
+test "record: a backup recorded by its path under another state directory is found in this one" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const arena = h.arena_state.allocator();
+    try h.tmp.dir.createDirPath(testing.io, "cfg/Code/User");
+    try h.tmp.dir.createDirPath(testing.io, "state/terminal-setup");
+    const env: Env = .{ .terminal = .{ .term_program = "vscode" }, .os = .other, .home = h.root, .xdg_config_home = try h.join(&.{"cfg"}) };
+    const ctx = try h.ctx(env);
+    const file = try h.join(&.{ "cfg", "Code", "User", "keybindings.json" });
+    try files.writeAtomic(file, try vscode.withBinding(arena, "[\n]\n"), false);
+    const name = "Code-keybindings-20261029-021534.json";
+    try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "state/terminal-setup/" ++ name, .data = "[\n]\n" });
+    const old_dir = try h.join(&.{ "opt", "metacodes", "state", "terminal-setup" });
+    const legacy = try std.json.Stringify.valueAlloc(arena, .{
+        .schema = 1,
+        .apple_terminal = .{ .domain = "com.apple.Terminal", .profiles = .{.{ .profile = "Basic", .seeded = true }}, .terminal_pid = 4064, .backups = .{try std.fs.path.join(arena, &.{ old_dir, "apple-terminal-20261029-021534.plist" })} },
+        .vscode = .{.{ .keybindings = file, .product = "Code", .backup = try std.fs.path.join(arena, &.{ old_dir, name }) }},
+    }, .{});
+    try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "state/terminal-setup/installed.json", .data = legacy });
+
+    const loaded = try loadRecord(arena, ctx.state_root);
+    try testing.expectEqualStrings(name, loaded.vscode[0].backup.?);
+    try testing.expectEqualStrings("apple-terminal-20261029-021534.plist", loaded.apple_terminal.?.backups[0]);
+
+    const undo = run(testing.allocator, ctx, .{ .action = .restore, .target = .{ .vscode = vscode.vscode } }, &h.out.writer);
+    try testing.expectEqual(Outcome.changed, undo.outcome);
+    const here = try h.join(&.{ "state", "terminal-setup", name });
+    try testing.expect(std.mem.indexOf(u8, h.report(), try std.fmt.allocPrint(arena, "The file as it was before setup: {s}\n", .{here})) != null);
+    try testing.expect(std.mem.indexOf(u8, h.report(), old_dir) == null);
+    try testing.expect(files.exists(here));
+    const rewritten = try files.read(arena, try recordPath(arena, ctx.state_root));
+    try testing.expect(std.mem.indexOf(u8, rewritten, "\"apple-terminal-20261029-021534.plist\"") != null);
+}
+
+test "record: backups made here are recorded by name and follow the state directory when it moves" {
+    const h = try Harness.init();
+    defer h.deinit();
+    const arena = h.arena_state.allocator();
+    try h.tmp.dir.createDirPath(testing.io, "cfg/Code/User");
+    try h.tmp.dir.writeFile(testing.io, .{ .sub_path = "cfg/Code/User/keybindings.json", .data = "// mine\n[\n]\n" });
+    const env: Env = .{ .terminal = .{ .term_program = "vscode" }, .os = .other, .home = h.root, .xdg_config_home = try h.join(&.{"cfg"}) };
+    const ctx = try h.ctx(env);
+    try testing.expectEqual(Outcome.changed, run(testing.allocator, ctx, .{}, &h.out.writer).outcome);
+    const name = "Code-keybindings-20261029-021534.json";
+    try testing.expectEqualStrings(name, (try loadRecord(arena, ctx.state_root)).vscode[0].backup.?);
+    const on_disk = try files.read(arena, try recordPath(arena, ctx.state_root));
+    try testing.expect(std.mem.indexOf(u8, on_disk, "\"backup\": \"" ++ name ++ "\"") != null);
+
+    try h.tmp.dir.rename("state", h.tmp.dir, "moved", testing.io);
+    var moved = ctx;
+    moved.state_root = try h.join(&.{"moved"});
+    h.reset();
+    try testing.expectEqual(Outcome.changed, run(testing.allocator, moved, .{ .action = .restore }, &h.out.writer).outcome);
+    const there = try h.join(&.{ "moved", "terminal-setup", name });
+    try testing.expect(std.mem.indexOf(u8, h.report(), try std.fmt.allocPrint(arena, "The file as it was before setup: {s}\n", .{there})) != null);
+    try testing.expectEqualStrings("// mine\n[\n]\n", try files.read(arena, there));
 }
