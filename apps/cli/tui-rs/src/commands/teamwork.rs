@@ -1,4 +1,5 @@
 use super::Command;
+use super::DuringReply;
 use crate::app::Effect;
 use crate::app::UiState;
 use crate::app::reports;
@@ -11,6 +12,7 @@ pub const COMMAND: Command = Command {
     description: "Interview, approve and run a teamwork task (preview)",
     takes_args: true,
     run,
+    during_reply,
 };
 
 pub const USAGE: &str = "Usage: /teamwork [skip-interview] [seats=<role>:<harness>[:<model>],...] <request>\n       /teamwork status [<run id>]";
@@ -70,5 +72,14 @@ pub fn status_report(
             CellKind::ResultDanger,
             &format!("/teamwork status {id}: {err}"),
         ),
+    }
+}
+
+fn during_reply(args: &str) -> DuringReply {
+    let status = args == "status" || args.starts_with("status ") || args.starts_with("status\t");
+    if status || args.is_empty() {
+        DuringReply::Now
+    } else {
+        DuringReply::AfterReply
     }
 }

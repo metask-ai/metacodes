@@ -152,6 +152,10 @@ def make_handler(workbench: Workbench, public_url=None):
                     self.send_json(workbench.profile_item(payload.get("id"), payload.get("index"), payload.get("action")))
                 elif path == "/api/concurrency" and isinstance(payload, dict):
                     self.send_json(workbench.set_concurrency(payload.get("concurrency"), payload.get("auto", False)))
+                elif path == "/api/profile/rerun-invalid" and isinstance(payload, dict):
+                    self.send_json(workbench.rerun_invalid(payload.get("id"), payload.get("model")))
+                elif path == "/api/auto-rerun" and isinstance(payload, dict):
+                    self.send_json(workbench.set_global_auto_rerun(payload.get("enabled")))
                 elif path == "/api/profile/auto-rerun" and isinstance(payload, dict):
                     self.send_json(workbench.set_profile_auto_rerun(payload.get("id"), payload.get("enabled")))
                 elif path == "/api/profile/authoritative" and isinstance(payload, dict):

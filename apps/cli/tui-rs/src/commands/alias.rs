@@ -1,4 +1,5 @@
 use super::Command;
+use super::DuringReply;
 use crate::app::Effect;
 use crate::app::UiState;
 use crate::app::model_picker;
@@ -17,6 +18,7 @@ pub const COMMAND: Command = Command {
     description: "Name a route: pin, float, use, or remove",
     takes_args: true,
     run,
+    during_reply,
 };
 
 pub const HELP: &str = "usage:
@@ -268,5 +270,13 @@ pub fn used(state: &mut UiState, name: &str, offers: Result<String, String>) -> 
             }
             fx
         }
+    }
+}
+
+fn during_reply(args: &str) -> DuringReply {
+    if args.split(' ').find(|p| !p.is_empty()) == Some("use") {
+        DuringReply::NextTurn
+    } else {
+        DuringReply::Now
     }
 }

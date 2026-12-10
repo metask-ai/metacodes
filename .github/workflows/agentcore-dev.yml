@@ -62,9 +62,31 @@ jobs:
           path: .zig-cache
           key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-${{ matrix.cache }}-run-
           restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-${{ matrix.cache }}-run-
+      - name: Restore Lean toolchain and build products
+        if: steps.version.outputs.build == 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            control-plane/lean/.lake
+          key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('control-plane/lean/lean-toolchain', 'control-plane/lean/lakefile.toml', 'control-plane/lean/lake-manifest.json', 'control-plane/lean/**/*.lean') }}
+          restore-keys: |
+            lean-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install pinned elan
+        if: steps.version.outputs.build == 'true'
+        run: bash scripts/ci/install-elan.sh
+      - name: Build the Lean kernels and their pins
+        if: steps.version.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          zig build kernels:stage -Dlean-kernels=on -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/kernels"
+          pins=$(${{ matrix.python }} scripts/kernel_pins.py "$RUNNER_TEMP/kernels")
+          pins=${pins%$'\r'}
+          test -n "$pins"
+          echo "KERNEL_PINS=$pins" >> "$GITHUB_ENV"
       - name: Build the AgentCore archive
         if: steps.version.outputs.build == 'true'
-        run: zig build agentcore:archive -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/dist"
+        run: zig build agentcore:archive -Dtarget=${{ matrix.target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/dist" -Dlean-kernels=on $KERNEL_PINS
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         if: steps.version.outputs.build == 'true'
         with:

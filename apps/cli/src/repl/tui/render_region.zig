@@ -690,13 +690,6 @@ pub const RenderRegion = struct {
         return self.pickerOpenLocked() or self.agentView() != .closed;
     }
 
-    pub fn cancelCtrlXPrefix(self: *RenderRegion) void {
-        self.lock();
-        defer self.unlock();
-        const ix = self.ui.interaction() orelse return;
-        ix.ctrl_x_armed = false;
-    }
-
     fn helpOpen(self: *const RenderRegion) bool {
         const ix = self.ui.interactionConst() orelse return false;
         return ix.help_open;
@@ -742,7 +735,7 @@ pub const RenderRegion = struct {
         return ui_mod.exitHint(&self.ui);
     }
 
-    fn aboveBoxNotice(self: *const RenderRegion) ?[]const u8 {
+    fn aboveBoxNotice(self: *const RenderRegion) ?ui_mod.AboveBoxNotice {
         return ui_mod.aboveBoxNotice(&self.ui);
     }
 
@@ -1230,17 +1223,7 @@ pub const RenderRegion = struct {
         new_rows += task_tab_rows;
 
         // -- 框上方右对齐提示(对齐 cc):`Esc again to clear` / DIFF#9 `Ctrl+Y to paste deleted text`--
-        if (self.aboveBoxNotice()) |hint| {
-            w.writeAll(ansi.clear.line) catch {};
-            const hw = displayWidth(hint);
-            if (self.cols > hw) {
-                var g: usize = 0;
-                while (g < self.cols - hw) : (g += 1) w.writeAll(" ") catch {};
-            }
-            w.print("{s}{s}{s}", .{ self.theme.dim, hint, self.theme.reset }) catch {};
-            w.writeAll("\r\n") catch {};
-            new_rows += 1;
-        }
+        new_rows += self.drawAboveBoxNotice(w);
 
         // -- 上边框 --
         w.writeAll(ansi.clear.line) catch {};
@@ -1463,6 +1446,21 @@ pub const RenderRegion = struct {
             rows += 1;
         }
         return rows;
+    }
+
+    fn drawAboveBoxNotice(self: *RenderRegion, w: *std.Io.Writer) u16 {
+        const notice = self.aboveBoxNotice() orelse return 0;
+        var notice_buf: ui_mod.NoticeBuf = undefined;
+        const hint = ui_mod.noticeLine(&notice_buf, self.theme, notice, self.cols);
+        w.writeAll(ansi.clear.line) catch {};
+        const hw = displayWidth(hint.text);
+        if (self.cols > hw) {
+            var g: usize = 0;
+            while (g < self.cols - hw) : (g += 1) w.writeAll(" ") catch {};
+        }
+        w.print("{s}{s}{s}", .{ hint.style, hint.text, self.theme.reset }) catch {};
+        w.writeAll("\r\n") catch {};
+        return 1;
     }
 
     pub fn modelsMenuOpen(self: *RenderRegion, line: []const u8) bool {
@@ -3297,19 +3295,6 @@ test "escapeClosesOverlay holds exactly where Esc does not reach the prompt's ow
     }
 }
 
-test "cancelCtrlXPrefix ends a pending Ctrl+X the way any key through dispatch does (#660)" {
-    var r = RenderRegion.init(std.testing.allocator, 2, theme_mod.select(.dark, .basic_16), .basic_16);
-    defer r.deinit();
-    r.beginInput(.builtin);
-    defer r.endInput();
-    _ = ui_mod.dispatch(&r.ui, .{ .key = .{ .key = .ctrl_x } });
-    try std.testing.expect(r.ui.interaction().?.ctrl_x_armed);
-    r.cancelCtrlXPrefix();
-    try std.testing.expect(!r.ui.interaction().?.ctrl_x_armed);
-    const after = ui_mod.dispatch(&r.ui, .{ .key = .{ .key = .ctrl_k } });
-    try std.testing.expectEqual(event_mod.LoopAction.pass_to_editor, after.action);
-}
-
 test "input box border is a full-width rule without corners" {
     var r = RenderRegion.init(std.testing.allocator, 2, theme_mod.select(.dark, .none), .none);
     defer r.deinit();
@@ -3782,6 +3767,32 @@ test "slash menu: skills appear, the window follows the selection, rows fit the 
         // Strip the clear-line escape and measure the visible part.
         const visible = if (std.mem.lastIndexOfScalar(u8, line, 'K')) |k| line[k + 1 ..] else line;
         try std.testing.expect(displayWidth(visible) <= 40);
+    }
+}
+
+test "the copy notice fits a narrow terminal on one row" {
+    for ([_]struct { cols: u16, texts: [3][]const u8 }{
+        .{ .cols = 40, .texts = .{ "✓ Copied 2,207 chars", "✓ Sent 2,207 chars", "! tmux: set-clipboard on" } },
+        .{ .cols = 20, .texts = .{ "✓ Copied 2,207 chars", "✓ Sent 2,207 chars", "! set-clipboard on" } },
+    }) |case| {
+        const notices = [_]ui_state_mod.CopyNotice{ .{ .system_clipboard = 2207 }, .{ .terminal_clipboard = 2207 }, .tmux_dropped };
+        for (notices, case.texts) |notice, text| {
+            var r = RenderRegion.init(std.testing.allocator, 2, theme_mod.select(.dark, .none), .none);
+            defer r.deinit();
+            r.cols = case.cols;
+            r.beginInput(.builtin);
+            r.ui.phase.input.copied = notice;
+            var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer out.deinit();
+            try std.testing.expectEqual(@as(u16, 1), r.drawAboveBoxNotice(&out.writer));
+            const line = out.written();
+            try std.testing.expect(std.mem.endsWith(u8, line, "\r\n"));
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, line, "\r\n"));
+            const visible = line[ansi.clear.line.len .. line.len - 2];
+            try std.testing.expect(std.mem.endsWith(u8, visible, text));
+            try std.testing.expectEqual(@as(usize, case.cols), displayWidth(visible));
+            r.endInput();
+        }
     }
 }
 

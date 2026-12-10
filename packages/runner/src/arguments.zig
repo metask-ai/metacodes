@@ -144,10 +144,12 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         } else if (std.mem.eql(u8, arg, "--version")) {
             config.show_version = true;
         } else if (std.mem.eql(u8, arg, "--model")) {
-            if (args.next()) |m| {
-                config.model = allocator.dupe(u8, m) catch m;
-                config.model_explicit = true;
-            }
+            const m = args.next() orelse {
+                setParseError(config, allocator, "missing value for --model", .{});
+                return;
+            };
+            config.model = allocator.dupe(u8, m) catch m;
+            config.model_explicit = true;
         } else if (std.mem.eql(u8, arg, "--model-display-name")) {
             if (args.next()) |name| {
                 config.model_display_name = allocator.dupe(u8, name) catch name;
@@ -193,7 +195,11 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 }
             }
         } else if (std.mem.eql(u8, arg, "--api-key")) {
-            if (args.next()) |k| config.api_key = allocator.dupe(u8, k) catch k;
+            const k = args.next() orelse {
+                setParseError(config, allocator, "missing value for --api-key", .{});
+                return;
+            };
+            config.api_key = allocator.dupe(u8, k) catch k;
         } else if (std.mem.eql(u8, arg, "--permission") or std.mem.eql(u8, arg, "--permission-mode")) {
             // 词表外的 mode 曾静默落 .default(最严档)——评估 harness 传
             // bypassPermissions 拼错时,付费 arm 会在错误权限档下跑完全程。
@@ -206,11 +212,23 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 return;
             };
         } else if (std.mem.eql(u8, arg, "--settings")) {
-            if (args.next()) |s| config.settings_path = allocator.dupe(u8, s) catch s;
+            const s = args.next() orelse {
+                setParseError(config, allocator, "missing value for --settings", .{});
+                return;
+            };
+            config.settings_path = allocator.dupe(u8, s) catch s;
         } else if (std.mem.eql(u8, arg, "--allowedTools") or std.mem.eql(u8, arg, "--allowed-tools")) {
-            if (args.next()) |s| config.allowed_tools = allocator.dupe(u8, s) catch s;
+            const s = args.next() orelse {
+                setParseError(config, allocator, "missing value for {s}", .{arg});
+                return;
+            };
+            config.allowed_tools = allocator.dupe(u8, s) catch s;
         } else if (std.mem.eql(u8, arg, "--disallowedTools") or std.mem.eql(u8, arg, "--disallowed-tools")) {
-            if (args.next()) |s| config.disallowed_tools = allocator.dupe(u8, s) catch s;
+            const s = args.next() orelse {
+                setParseError(config, allocator, "missing value for {s}", .{arg});
+                return;
+            };
+            config.disallowed_tools = allocator.dupe(u8, s) catch s;
         } else if (config.preview.applyArg(arg) catch {
             setParseError(config, allocator, "unknown preview feature in '{s}'", .{arg});
             return;
@@ -321,7 +339,11 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             config.delivery_cadence_first = first;
             config.delivery_cadence_second = second;
         } else if (std.mem.eql(u8, arg, "--add-dir")) {
-            if (args.next()) |s| config.add_dirs = appendNulList(allocator, config.add_dirs, s);
+            const s = args.next() orelse {
+                setParseError(config, allocator, "missing value for --add-dir", .{});
+                return;
+            };
+            config.add_dirs = appendNulList(allocator, config.add_dirs, s);
         } else if (std.mem.eql(u8, arg, "--image")) {
             // headless 多模态输入(issue #10):可重复,顺序保留。路径在 headless.run
             // 读取校验(MIME 白名单/大小上限),这里只收集。
@@ -345,7 +367,11 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         } else if (std.mem.eql(u8, arg, "--answers-file")) {
             if (args.next()) |s| config.answers_file = allocator.dupe(u8, s) catch s;
         } else if (std.mem.eql(u8, arg, "--base-url")) {
-            if (args.next()) |s| config.base_url = allocator.dupe(u8, s) catch s;
+            const s = args.next() orelse {
+                setParseError(config, allocator, "missing value for --base-url", .{});
+                return;
+            };
+            config.base_url = allocator.dupe(u8, s) catch s;
         } else if (std.mem.eql(u8, arg, "--check-providers")) {
             config.check_providers = true;
         } else if (std.mem.eql(u8, arg, "--provider")) {

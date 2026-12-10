@@ -5,6 +5,7 @@ use ratatui::style::Color;
 use ratatui::style::Style;
 
 use super::Command;
+use super::DuringReply;
 use crate::app::Effect;
 use crate::app::UiState;
 use crate::app::reports::Styled;
@@ -15,6 +16,7 @@ pub const COMMAND: Command = Command {
     description: "List or edit memory files",
     takes_args: true,
     run,
+    during_reply,
 };
 
 pub fn slots(home: Option<&Path>, cwd: &str) -> Vec<(&'static str, PathBuf, &'static str)> {
@@ -104,4 +106,12 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
         }];
     }
     listing(home.as_deref(), &cwd).push(state)
+}
+
+fn during_reply(args: &str) -> DuringReply {
+    if args == "edit" || args.starts_with("edit ") {
+        DuringReply::AfterReply
+    } else {
+        DuringReply::Now
+    }
 }

@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use super::Event;
 use super::UiState;
+use super::answer_queue::AnswerQueue;
 use super::dispatch;
 use super::run::Pending;
 use crate::kernel::Kernel;
@@ -303,6 +304,7 @@ pub struct LineMode<'a, K: Kernel> {
     pub kernel: &'a mut K,
     pub width: u16,
     printed: usize,
+    answers: Option<(&'a mut AnswerQueue, &'a mut dyn Write)>,
 }
 
 impl<'a, K: Kernel> LineMode<'a, K> {
@@ -313,7 +315,13 @@ impl<'a, K: Kernel> LineMode<'a, K> {
             kernel,
             width,
             printed,
+            answers: None,
         }
+    }
+
+    pub fn answering(mut self, queue: &'a mut AnswerQueue, notes: &'a mut dyn Write) -> Self {
+        self.answers = Some((queue, notes));
+        self
     }
 
     pub fn banner(&self, stdout_tty: bool, out: &mut dyn Write) -> io::Result<()> {
@@ -413,7 +421,7 @@ impl<'a, K: Kernel> LineMode<'a, K> {
         let fx = super::submit(self.state, text);
         self.apply(fx, &mut pending);
         loop {
-            self.refuse_dialog(&mut pending);
+            self.answer_dialog(&mut pending);
             if pending.quit || !self.state.is_generating() {
                 return pending.quit;
             }
@@ -435,11 +443,20 @@ impl<'a, K: Kernel> LineMode<'a, K> {
         }
     }
 
-    fn refuse_dialog(&mut self, pending: &mut Pending) {
+    fn answer_dialog(&mut self, pending: &mut Pending) {
         let Some(dialog) = self.state.dialog.take() else {
             return;
         };
-        let response = dialog.cancel_response();
+        let response = match &mut self.answers {
+            Some((queue, notes)) => {
+                let answered = queue.answer(&dialog);
+                if let Some(note) = answered.note {
+                    let _ = writeln!(notes, "{note}").and_then(|()| notes.flush());
+                }
+                answered.response
+            }
+            None => dialog.cancel_response(),
+        };
         super::run::apply_all(
             self.state,
             vec![super::Effect::Answer(response)],

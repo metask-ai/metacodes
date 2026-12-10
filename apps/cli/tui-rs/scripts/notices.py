@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 
 CRATE = Path(__file__).resolve().parent.parent
+VENDORED = CRATE / "third_party"
 LICENSE_PREFIXES = ("license", "licence", "copying", "notice", "unlicense")
 
 
@@ -22,8 +23,20 @@ def runtime_packages(metadata: dict) -> list[dict]:
         for dep in nodes[current]["deps"]:
             if any(kind["kind"] is None for kind in dep["dep_kinds"]):
                 pending.append(dep["pkg"])
-    chosen = [packages[package_id] for package_id in seen if packages[package_id].get("source")]
+    chosen = [packages[package_id] for package_id in seen if packages[package_id].get("source") or vendored(packages[package_id])]
     return sorted(chosen, key=lambda package: (package["name"], package["version"]))
+
+
+def vendored(package: dict) -> bool:
+    return VENDORED.resolve() in Path(package["manifest_path"]).resolve().parents
+
+
+def license_cell(package: dict) -> str:
+    licence = package.get("license") or "see below"
+    if package.get("source") is None:
+        where = Path(package["manifest_path"]).resolve().parent.relative_to(CRATE.resolve()).as_posix()
+        return f"{licence}; vendored with a patch in `{where}` (see {package['name']} above)"
+    return licence
 
 
 def license_texts(package: dict) -> list[tuple[str, str]]:
@@ -64,7 +77,7 @@ def render(packages: list[dict]) -> tuple[str, list[str]]:
         "| Crate | Version | License |",
         "|---|---|---|",
     ]
-    parts.extend(f"| {package['name']} | {package['version']} | {package.get('license') or 'see below'} |" for package in packages)
+    parts.extend(f"| {package['name']} | {package['version']} | {license_cell(package)} |" for package in packages)
     printed: dict[str, str] = {}
     for package in packages:
         texts = license_texts(package)

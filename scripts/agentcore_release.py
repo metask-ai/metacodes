@@ -43,8 +43,10 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tupl
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agentcore_contract as contract  # noqa: E402  (same directory, stdlib only)
+import kernel_pins  # noqa: E402
 import release_archive  # noqa: E402
 import release_common as common  # noqa: E402
+import verify_install_prefix  # noqa: E402
 from release_common import CutError  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,6 +62,10 @@ INPUT_FILES = {
     "scripts/agentcore_binary.zig",
     "scripts/agentcore_manifest.zig",
     "scripts/agentcore_symbol_gate.zig",
+    "scripts/build-formal-kernel.sh",
+    "scripts/build-project-harness-kernel.sh",
+    "scripts/check_kernel_self_contained.py",
+    "scripts/kernel_pins.py",
     "scripts/manifest_common.zig",
     "scripts/package_agentcore.py",
     "scripts/release_archive.py",
@@ -70,7 +76,27 @@ INPUT_FILES = {
     "scripts/stage_busybox_binary.py",
     "tests/agentcore_artifact_consumer/manifest_contract.zig",
 }
-INPUT_PREFIXES = ("build/", "src/", "packages/", "lib/", "sdk/", "vendor/ripgrep/", "vendor/quickjs/", "vendor/tinykg/", "vendor/busybox/", "deps/")
+INPUT_PREFIXES = ("build/", "src/", "packages/", "lib/", "sdk/", "control-plane/lean/", "vendor/ripgrep/", "vendor/quickjs/", "vendor/tinykg/", "vendor/busybox/", "vendor/lean-runtime/", "deps/")
+LEAN_RUNTIME_LICENSES = (
+    "licenses/lean4-LICENSE",
+    "licenses/gmp-COPYINGv2",
+    "licenses/gmp-COPYINGv3",
+    "licenses/gmp-COPYING.LESSERv3",
+    "licenses/libuv-LICENSE",
+    "licenses/libuv-LICENSE-extra",
+)
+
+
+def lean_kernel_files(target_os: str) -> Tuple[str, ...]:
+    suffix = ".exe" if target_os == "windows" else ""
+    return (
+        f"libexec/metacodes/metacodes-formal-kernel{suffix}",
+        f"libexec/metacodes/metacodes-formal-kernel{suffix}.provenance.json",
+        f"libexec/metacodes/metacodes-formal-kernel{suffix}.build-receipt.json",
+        f"libexec/metacodes/metacodes-project-kernel{suffix}",
+        f"libexec/metacodes/metacodes-project-kernel{suffix}.provenance.json",
+        *LEAN_RUNTIME_LICENSES,
+    )
 # What moves on every release without changing what AgentCore is: its own version
 # records, documents that ship nowhere, the package tests, and the main project's
 # version mirror, which the library compiles but no ABI call reports.
@@ -763,6 +789,8 @@ def consumer_link_argv(bundle: Path, zig: str = "zig", root: Path = ROOT) -> Lis
     static = [item["path"] for item in manifest["files"] if item["path"].startswith("lib/") and item["path"] != shared]
     if len(static) != 1:
         raise CutError(f"{bundle.name} pins {len(static)} static libraries beside {shared}, not one")
+    present_files = {item["path"] for item in manifest["files"]}
+    has_lean = set(lean_kernel_files(manifest["target"]["os"])).issubset(present_files)
     return [
         zig,
         "build",
@@ -775,6 +803,7 @@ def consumer_link_argv(bundle: Path, zig: str = "zig", root: Path = ROOT) -> Lis
         f"-Dlibrary-file={PurePosixPath(static[0]).name}",
         f"-Dshared-library-file={PurePosixPath(shared).name}",
         f"-Dexpected-strip={'true' if manifest['build']['strip'] is True else 'false'}",
+        f"-Dexpect-lean-kernels={'true' if has_lean else 'false'}",
     ]
 
 
@@ -841,6 +870,25 @@ def _check_agentcore_archive(path: Path, entry: contract.Release, expected_commi
         data = members.get(f"{coordinate}/{item['path']}")
         if data is None or sha256_bytes(data) != item["sha256"]:
             findings.append(f"{path.name}: {item['path']} is not the file its manifest pins")
+    target_os = manifest["target"]["os"]
+    files_by_path = {item["path"]: item["sha256"] for item in manifest["files"]}
+    for rel in lean_kernel_files(target_os):
+        if rel not in files_by_path:
+            findings.append(f"{path.name}: missing Lean governance kernel asset {rel}")
+    exe_suffix = ".exe" if target_os == "windows" else ""
+    for stem in ("metacodes-formal-kernel", "metacodes-project-kernel"):
+        binary_rel = f"libexec/metacodes/{stem}{exe_suffix}"
+        prov_rel = f"{binary_rel}.provenance.json"
+        if binary_rel in files_by_path and prov_rel in files_by_path:
+            prov_bytes = members.get(f"{coordinate}/{prov_rel}")
+            try:
+                recorded = json.loads(prov_bytes.decode("utf-8")).get("binary_sha256") if prov_bytes is not None else None
+            except (UnicodeDecodeError, ValueError):
+                recorded = None
+            if recorded != files_by_path[binary_rel]:
+                findings.append(
+                    f"{path.name}: {prov_rel} records binary_sha256={recorded!r}, expected {files_by_path[binary_rel]}"
+                )
     if manifest["version"] != entry.version:
         findings.append(f"{path.name} carries version {manifest['version']}, but the ledger says AgentCore {entry.version}")
     if f"metask-agentcore-{manifest['version']}-{manifest['target']['id']}" != coordinate:
@@ -1078,8 +1126,15 @@ def rehearse(root: Path, target: str, work: Path, zig: str = "zig", optimize: st
         tag = contract.release_tag(plan.version)
         common.run(["git", "tag", tag], tree)
         prefix = work / "sdk"
+        kernels_prefix = work / "kernels"
         subprocess.run(
-            [zig, "build", "agentcore:archive", f"-Dtarget={target}", f"-Doptimize={optimize}", "--prefix", str(prefix), f"-Dagentcore-archive-dir={dist}"],
+            [zig, "build", "kernels:stage", "-Dlean-kernels=on", f"-Doptimize={optimize}", "--prefix", str(kernels_prefix)],
+            cwd=str(tree),
+            check=True,
+        )
+        pins = kernel_pins.pins(kernels_prefix)
+        subprocess.run(
+            [zig, "build", "agentcore:archive", f"-Dtarget={target}", f"-Doptimize={optimize}", "--prefix", str(prefix), f"-Dagentcore-archive-dir={dist}", *pins],
             cwd=str(tree),
             check=True,
         )
@@ -1092,6 +1147,12 @@ def rehearse(root: Path, target: str, work: Path, zig: str = "zig", optimize: st
         )
         if findings:
             raise CutError("the rehearsed release was refused:\n  " + "\n  ".join(findings))
+        bundle_archives = [p for p in assets_in(dist) if p.name.startswith("metask-agentcore-")]
+        if len(bundle_archives) == 1:
+            bundle_root = unpack_locked(bundle_archives[0], lock_of(bundle_archives[0], REPOSITORY), work / "unpacked")
+            doctor_findings = verify_install_prefix.run_doctor(bundle_root, release=True, executable="metacodes-runner")
+            if doctor_findings:
+                raise CutError("the rehearsed AgentCore runner failed doctor:\n  " + "\n  ".join(doctor_findings))
         return f"rehearsed a formal AgentCore {plan.version} for {target}: {len(assets_in(dist))} deliverables passed"
     finally:
         subprocess.run(["git", "-C", str(root), "worktree", "remove", "--force", str(tree)], capture_output=True, check=False)

@@ -24,9 +24,9 @@
 //! encoding/next_offset,stderr 的两个实际会发却没写——见 `writeChannel` 调用处)。
 //!   {
 //!     "job_id":"...","status":"running|exited|killed","exit_code":N?,
-//!     "stdout":"...","stdout_encoding":"utf-8"|"base64",
+//!     "stdout":"...","stdout_encoding":"utf-8"|"base64","stdout_source_encoding":"cpN"?,
 //!     "stdout_total_bytes":N,"stdout_next_offset":N,"stdout_truncated":bool,
-//!     "stderr":"...","stderr_encoding":"utf-8"|"base64",
+//!     "stderr":"...","stderr_encoding":"utf-8"|"base64","stderr_source_encoding":"cpN"?,
 //!     "stderr_total_bytes":N,"stderr_next_offset":N,"stderr_truncated":bool,
 //!     "waited_ms":N,
 //!     "returned_on":"snapshot|exit|output|quiet|pattern|backlog|deadline",
@@ -50,12 +50,14 @@
 //! `truncated=true` 表示本次没读完,继续从 `*_next_offset` 读即可;提高 `max_bytes`
 //! 只在预算允许时有用,并不能替代游标。
 //! `*_encoding` 按通道各自判定:该通道本次展示的字节不是合法 UTF-8 就发 base64
-//! (`stdout` 与 `stderr` 可以一个 base64 一个 utf-8)。
+//! (`stdout` 与 `stderr` 可以一个 base64 一个 utf-8)。Windows 上先按 ANSI、再按 OEM
+//! 代码页解码,解出的文本以 utf-8 发出并由 `*_source_encoding` 标明代码页。
 
 const std = @import("std");
 const builtin = @import("builtin");
 const time = @import("metacodes-base").util.time;
 const pfs = @import("platform").fs;
+const codepage = @import("platform").codepage;
 const common = @import("metacodes-guard").tools.common;
 const ToolContext = @import("context.zig").ToolContext;
 const result_budget = @import("metacodes-kernel").result_budget;
@@ -453,26 +455,25 @@ pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
     // Bash envelope has always picked per channel and said which; this one
     // wrote everything as text. Budget, cut and render all read the same flag,
     // for the reason the completed path learned the hard way.
-    const stdout_base64 = !std.unicode.utf8ValidateSlice(stdout_chunk.data);
-    const stderr_base64 = !std.unicode.utf8ValidateSlice(stderr_chunk.data);
-    const shares = result_budget.splitPair(
-        allowance,
-        result_budget.encodedCost(stdout_chunk.data, stdout_base64),
-        result_budget.encodedCost(stderr_chunk.data, stderr_base64),
-    );
-    const stdout_shown = result_budget.headCut(stdout_chunk.data, shares.first, stdout_base64);
-    const stderr_shown = result_budget.headCut(stderr_chunk.data, shares.second, stderr_base64);
-    const stdout_next_offset: u64 = @as(u64, @intCast(stdout_since)) + stdout_shown.raw();
-    const stderr_next_offset: u64 = @as(u64, @intCast(stderr_since)) + stderr_shown.raw();
-    const stdout_truncated = stdout_chunk.truncated or stdout_shown.raw() < stdout_chunk.data.len;
-    const stderr_truncated = stderr_chunk.truncated or stderr_shown.raw() < stderr_chunk.data.len;
+    const decoder = codepage.systemOutput();
+    var stdout_page = try PageText.of(allocator, decoder, stdout_chunk, job.status);
+    defer stdout_page.deinit(allocator);
+    var stderr_page = try PageText.of(allocator, decoder, stderr_chunk, job.status);
+    defer stderr_page.deinit(allocator);
+    const shares = result_budget.splitPair(allowance, stdout_page.demand(), stderr_page.demand());
+    const stdout_shown = try stdout_page.show(allocator, decoder, shares.first);
+    const stderr_shown = try stderr_page.show(allocator, decoder, shares.second);
+    const stdout_next_offset: u64 = @as(u64, @intCast(stdout_since)) + stdout_shown.source_bytes;
+    const stderr_next_offset: u64 = @as(u64, @intCast(stderr_since)) + stderr_shown.source_bytes;
+    const stdout_truncated = stdout_shown.source_bytes + stdout_page.held < stdout_chunk.available;
+    const stderr_truncated = stderr_shown.source_bytes + stderr_page.held < stderr_chunk.available;
     const page_full = (want_stdout and stdout_truncated) or (want_stderr and stderr_truncated);
     if (want_stdout) {
-        try writeChannel(&aw.writer, allocator, "stdout", stdout_shown.head(stdout_chunk.data), stdout_base64);
+        try writeChannel(&aw.writer, allocator, "stdout", stdout_shown);
         try writeChannelCursor(&aw.writer, .stdout, stdout_chunk.total_bytes, stdout_next_offset, stdout_truncated);
     }
     if (want_stderr) {
-        try writeChannel(&aw.writer, allocator, "stderr", stderr_shown.head(stderr_chunk.data), stderr_base64);
+        try writeChannel(&aw.writer, allocator, "stderr", stderr_shown);
         try writeChannelCursor(&aw.writer, .stderr, stderr_chunk.total_bytes, stderr_next_offset, stderr_truncated);
     }
     try writeWaitFields(&aw.writer, wait);
@@ -486,7 +487,7 @@ pub fn execute(ctx: *const ToolContext, args_json: []const u8) anyerror![]u8 {
         if (want_stdout) stdout_next_offset else null,
         if (want_stderr) stderr_next_offset else null,
     );
-    const shown_bytes: u64 = (if (want_stdout) stdout_shown.raw() else 0) + (if (want_stderr) stderr_shown.raw() else 0);
+    const shown_bytes: u64 = (if (want_stdout) stdout_shown.source_bytes else 0) + (if (want_stderr) stderr_shown.source_bytes else 0);
     if (streakUpdate(job.status, wait.returned_on, guard != null, page_full, shown_bytes)) |update| switch (update) {
         .reset => registry.resetPollStreak(job_id),
         .extend => registry.extendPollStreak(job_id, call_started, time.nowMs(), POLL_GUARD_IDLE_RESET_MS),
@@ -945,11 +946,14 @@ const PatternWatch = struct {
 
 const Chunk = struct {
     data: []const u8 = &.{},
+    read: []const u8 = &.{},
+    limit: usize = 0,
+    available: u64 = 0,
     total_bytes: u64 = 0, // 文件整体大小（不只是本次读到的）
     truncated: bool = false, // 还没读完（文件还有剩）
 
     fn deinit(self: *Chunk, allocator: std.mem.Allocator) void {
-        if (self.data.len > 0) allocator.free(@constCast(self.data));
+        if (self.read.len > 0) allocator.free(@constCast(self.read));
     }
 };
 
@@ -966,7 +970,7 @@ fn readFileRange(path: []const u8, since: usize, max: usize, allocator: std.mem.
     if (total < 0) return error.SeekFailed;
     const total_u: u64 = @intCast(total);
 
-    if (since >= total_u) return .{ .total_bytes = total_u };
+    if (since >= total_u) return .{ .limit = max, .total_bytes = total_u };
 
     _ = pfs.lseek(fd, @intCast(since), .set);
 
@@ -998,9 +1002,12 @@ fn readFileRange(path: []const u8, since: usize, max: usize, allocator: std.mem.
     else
         out.items[0..@min(out.items.len, max)];
     const page_len = page.len;
-    out.items.len = page_len;
+    const read = try out.toOwnedSlice(allocator);
     return .{
-        .data = try out.toOwnedSlice(allocator),
+        .data = read[0..page_len],
+        .read = read,
+        .limit = max,
+        .available = available,
         .total_bytes = total_u,
         .truncated = page_len < available,
     };
@@ -1041,25 +1048,97 @@ fn validateCursor(path: []const u8, since: usize) !void {
 /// bounded by a budget rather than by 64 KiB, that gap became the common case:
 /// a 100 KB log showed 24 KB and lost 75 KB with `truncated: true` and no
 /// usable position to continue from.
-fn writeChannel(
-    writer: *std.Io.Writer,
-    allocator: std.mem.Allocator,
-    label: []const u8,
-    data: []const u8,
-    base64: bool,
-) !void {
+fn writeChannel(writer: *std.Io.Writer, allocator: std.mem.Allocator, label: []const u8, shown: Shown) !void {
     try writer.print(",\"{s}\":", .{label});
-    if (base64) {
+    if (shown.base64) {
         const encoder = std.base64.standard.Encoder;
-        const encoded = try allocator.alloc(u8, encoder.calcSize(data.len));
+        const encoded = try allocator.alloc(u8, encoder.calcSize(shown.text.len));
         defer allocator.free(encoded);
-        _ = encoder.encode(encoded, data);
+        _ = encoder.encode(encoded, shown.text);
         try util_json.writeJsonString(writer, encoded);
     } else {
-        try util_json.writeJsonString(writer, data);
+        try util_json.writeJsonString(writer, shown.text);
     }
-    try writer.print(",\"{s}_encoding\":\"{s}\"", .{ label, if (base64) "base64" else "utf-8" });
+    try writer.print(",\"{s}_encoding\":\"{s}\"", .{ label, if (shown.base64) "base64" else "utf-8" });
+    if (shown.code_page) |code_page| try writer.print(",\"{s}_source_encoding\":\"cp{d}\"", .{ label, code_page.number() });
 }
+
+const Shown = struct {
+    text: []const u8,
+    base64: bool,
+    code_page: ?codepage.CodePage,
+    source_bytes: u64,
+};
+
+const SOURCE_ENCODING_FIELD_BYTES: result_budget.Encoded = .of((",\"stdout_source_encoding\":\"cp" ++ "4294967295" ++ "\"").len);
+
+const PageText = struct {
+    form: Form,
+    held: u64,
+
+    const Form = union(enum) {
+        raw: struct { data: []const u8, base64: bool },
+        decoded: struct { prefix: codepage.Prefix, bytes: []const u8 },
+    };
+
+    const SourceLimit = struct {
+        max: usize,
+        pub fn fits(self: SourceLimit, _: []const u8, source_len: usize) bool {
+            return source_len <= self.max;
+        }
+    };
+
+    const Share = struct {
+        allowance: result_budget.Encoded,
+        pub fn fits(self: Share, text: []const u8, _: usize) bool {
+            return result_budget.encodedCost(text, false).lte(self.allowance);
+        }
+    };
+
+    fn of(allocator: std.mem.Allocator, decoder: codepage.Decoder, chunk: Chunk, status: job_registry.JobStatus) !PageText {
+        const raw: PageText = .{ .form = .{ .raw = .{ .data = chunk.data, .base64 = !std.unicode.utf8ValidateSlice(chunk.data) } }, .held = 0 };
+        if (!decoder.hasCandidates()) return raw;
+        const reaches_end = chunk.read.len == chunk.available;
+        const tail: codepage.Tail = if (!reaches_end or status == .running) .open else .complete;
+        if (tail == .open) if (codepage.utf8PendingStart(chunk.read)) |start| return .{
+            .form = .{ .raw = .{ .data = utf8.pagePrefix(chunk.read[0..start], chunk.limit), .base64 = false } },
+            .held = if (reaches_end) chunk.read.len - start else 0,
+        };
+        const prefix = try decoder.decodePrefix(allocator, chunk.read, tail) orelse return raw;
+        const held: u64 = if (reaches_end) chunk.read.len - prefix.source_len else 0;
+        const page = decoder.shrinkPrefix(allocator, prefix, chunk.read, SourceLimit{ .max = chunk.limit }) catch |err| {
+            allocator.free(prefix.text);
+            return err;
+        };
+        return .{ .form = .{ .decoded = .{ .prefix = page, .bytes = chunk.read } }, .held = held };
+    }
+
+    fn deinit(self: *PageText, allocator: std.mem.Allocator) void {
+        if (self.form == .decoded) allocator.free(self.form.decoded.prefix.text);
+        self.* = undefined;
+    }
+
+    fn demand(self: PageText) result_budget.Encoded {
+        return switch (self.form) {
+            .raw => |raw| result_budget.encodedCost(raw.data, raw.base64),
+            .decoded => |decoded| result_budget.encodedCost(decoded.prefix.text, false).plus(SOURCE_ENCODING_FIELD_BYTES),
+        };
+    }
+
+    fn show(self: *PageText, allocator: std.mem.Allocator, decoder: codepage.Decoder, share: result_budget.Encoded) !Shown {
+        switch (self.form) {
+            .raw => |raw| {
+                const cut = result_budget.headCut(raw.data, share, raw.base64);
+                return .{ .text = cut.head(raw.data), .base64 = raw.base64, .code_page = null, .source_bytes = cut.raw() };
+            },
+            .decoded => |decoded| {
+                const kept = try decoder.shrinkPrefix(allocator, decoded.prefix, decoded.bytes, Share{ .allowance = share.minus(SOURCE_ENCODING_FIELD_BYTES) });
+                self.form = .{ .decoded = .{ .prefix = kept, .bytes = decoded.bytes } };
+                return .{ .text = kept.text, .base64 = false, .code_page = kept.code_page, .source_bytes = kept.source_len };
+            },
+        }
+    }
+};
 
 fn waitForSpoolBytes(registry: *@import("../core/job_registry.zig").JobRegistry, id: []const u8, want: u64) !void {
     var attempts: usize = 0;
@@ -1085,6 +1164,187 @@ fn waitForExit(registry: *@import("../core/job_registry.zig").JobRegistry, id: [
 
 fn parseEnvelope(allocator: std.mem.Allocator, bytes: []const u8) !std.json.Parsed(std.json.Value) {
     return std.json.parseFromSlice(std.json.Value, allocator, bytes, .{});
+}
+
+const gbk_decoder: codepage.Decoder = .{
+    .candidates = .{ codepage.testing.cp936, codepage.testing.cp437 },
+    .convert = codepage.testing.gbkSubset,
+};
+
+fn readGbkJob(a: std.mem.Allocator, registry: *JobRegistry, id: []const u8, extra: []const u8) !std.json.Parsed(std.json.Value) {
+    const ctx = ToolContext{ .allocator = a, .jobs = registry };
+    const args = try std.fmt.allocPrint(a, "{{\"job_id\":\"{s}\",\"wait_ms\":0{s}}}", .{ id, extra });
+    defer a.free(args);
+    const result = try execute(&ctx, args);
+    defer a.free(result);
+    return parseEnvelope(a, result);
+}
+
+test "BashOutput decodes code-page output like a completed Bash result (#1292)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var r = try JobRegistry.init(a);
+    defer r.deinit();
+    codepage.test_system_output = gbk_decoder;
+    defer codepage.test_system_output = null;
+    const j = try r.spawnBackground("printf 'city \\261\\261\\276\\251\\n'; exit 0", null);
+    try waitForExit(&r, j.idSlice());
+    const parsed = try readGbkJob(a, &r, j.idSlice(), "");
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("city 北京\n", obj.get("stdout").?.string);
+    try std.testing.expectEqualStrings("utf-8", obj.get("stdout_encoding").?.string);
+    try std.testing.expectEqualStrings("cp936", obj.get("stdout_source_encoding").?.string);
+    try std.testing.expectEqual(@as(i64, 10), obj.get("stdout_next_offset").?.integer);
+    try std.testing.expect(!obj.get("stdout_truncated").?.bool);
+    try std.testing.expect(obj.get("stderr_source_encoding") == null);
+}
+
+test "BashOutput carries a code-page character split by max_bytes to the next read (#1292)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var r = try JobRegistry.init(a);
+    defer r.deinit();
+    codepage.test_system_output = gbk_decoder;
+    defer codepage.test_system_output = null;
+    const j = try r.spawnBackground("printf '\\261\\261\\276\\251'; exit 0", null);
+    try waitForExit(&r, j.idSlice());
+    const first = try readGbkJob(a, &r, j.idSlice(), ",\"max_bytes\":3");
+    defer first.deinit();
+    try std.testing.expectEqualStrings("北", first.value.object.get("stdout").?.string);
+    try std.testing.expectEqualStrings("cp936", first.value.object.get("stdout_source_encoding").?.string);
+    try std.testing.expectEqual(@as(i64, 2), first.value.object.get("stdout_next_offset").?.integer);
+    try std.testing.expect(first.value.object.get("stdout_truncated").?.bool);
+    const second = try readGbkJob(a, &r, j.idSlice(), ",\"max_bytes\":3");
+    defer second.deinit();
+    try std.testing.expectEqualStrings("京", second.value.object.get("stdout").?.string);
+    try std.testing.expectEqual(@as(i64, 4), second.value.object.get("stdout_next_offset").?.integer);
+    try std.testing.expect(!second.value.object.get("stdout_truncated").?.bool);
+}
+
+test "BashOutput holds back a lead byte only while more output can follow (#1292)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var r = try JobRegistry.init(a);
+    defer r.deinit();
+    codepage.test_system_output = gbk_decoder;
+    defer codepage.test_system_output = null;
+    const running = try r.spawnBackground("printf '\\261\\261\\276'; sleep 30", null);
+    defer r.kill(running.idSlice()) catch {};
+    try waitForSpoolBytes(&r, running.idSlice(), 3);
+    const open = try readGbkJob(a, &r, running.idSlice(), "");
+    defer open.deinit();
+    try std.testing.expectEqualStrings("running", open.value.object.get("status").?.string);
+    try std.testing.expectEqualStrings("北", open.value.object.get("stdout").?.string);
+    try std.testing.expectEqual(@as(i64, 2), open.value.object.get("stdout_next_offset").?.integer);
+    try std.testing.expect(!open.value.object.get("stdout_truncated").?.bool);
+
+    const exited = try r.spawnBackground("printf '\\261\\261\\276'; exit 0", null);
+    try waitForExit(&r, exited.idSlice());
+    const complete = try readGbkJob(a, &r, exited.idSlice(), "");
+    defer complete.deinit();
+    try std.testing.expectEqualStrings("sbG+", complete.value.object.get("stdout").?.string);
+    try std.testing.expectEqualStrings("base64", complete.value.object.get("stdout_encoding").?.string);
+    try std.testing.expectEqual(@as(i64, 3), complete.value.object.get("stdout_next_offset").?.integer);
+}
+
+test "BashOutput max_bytes=1 still makes progress through code-page output of an exited job (#1292)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var r = try JobRegistry.init(a);
+    defer r.deinit();
+    codepage.test_system_output = gbk_decoder;
+    defer codepage.test_system_output = null;
+    const j = try r.spawnBackground("printf '\\261\\261\\276\\251'; exit 0", null);
+    try waitForExit(&r, j.idSlice());
+    const first = try readGbkJob(a, &r, j.idSlice(), ",\"max_bytes\":1");
+    defer first.deinit();
+    try std.testing.expectEqualStrings("北", first.value.object.get("stdout").?.string);
+    try std.testing.expectEqual(@as(i64, 2), first.value.object.get("stdout_next_offset").?.integer);
+    try std.testing.expect(first.value.object.get("stdout_truncated").?.bool);
+    const second = try readGbkJob(a, &r, j.idSlice(), ",\"max_bytes\":1");
+    defer second.deinit();
+    try std.testing.expectEqualStrings("京", second.value.object.get("stdout").?.string);
+    try std.testing.expectEqual(@as(i64, 4), second.value.object.get("stdout_next_offset").?.integer);
+    try std.testing.expect(!second.value.object.get("stdout_truncated").?.bool);
+}
+
+test "BashOutput max_bytes=1 still makes progress through code-page output of a running job (#1292)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var r = try JobRegistry.init(a);
+    defer r.deinit();
+    codepage.test_system_output = gbk_decoder;
+    defer codepage.test_system_output = null;
+    const j = try r.spawnBackground("printf '\\261\\261\\276\\251'; sleep 30", null);
+    defer r.kill(j.idSlice()) catch {};
+    try waitForSpoolBytes(&r, j.idSlice(), 4);
+    const first = try readGbkJob(a, &r, j.idSlice(), ",\"max_bytes\":1");
+    defer first.deinit();
+    try std.testing.expectEqualStrings("running", first.value.object.get("status").?.string);
+    try std.testing.expectEqualStrings("北", first.value.object.get("stdout").?.string);
+    try std.testing.expectEqual(@as(i64, 2), first.value.object.get("stdout_next_offset").?.integer);
+    try std.testing.expect(first.value.object.get("stdout_truncated").?.bool);
+    const second = try readGbkJob(a, &r, j.idSlice(), ",\"max_bytes\":1");
+    defer second.deinit();
+    try std.testing.expectEqualStrings("京", second.value.object.get("stdout").?.string);
+    try std.testing.expectEqual(@as(i64, 4), second.value.object.get("stdout_next_offset").?.integer);
+    try std.testing.expect(!second.value.object.get("stdout_truncated").?.bool);
+}
+
+test "BashOutput reads a GBK lead byte that looks like a UTF-8 lead as GBK (#1292)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var r = try JobRegistry.init(a);
+    defer r.deinit();
+    codepage.test_system_output = gbk_decoder;
+    defer codepage.test_system_output = null;
+    const exited = try r.spawnBackground("printf '\\326\\320'; exit 0", null);
+    try waitForExit(&r, exited.idSlice());
+    const whole = try readGbkJob(a, &r, exited.idSlice(), ",\"max_bytes\":1");
+    defer whole.deinit();
+    try std.testing.expectEqualStrings("中", whole.value.object.get("stdout").?.string);
+    try std.testing.expectEqualStrings("cp936", whole.value.object.get("stdout_source_encoding").?.string);
+    try std.testing.expectEqual(@as(i64, 2), whole.value.object.get("stdout_next_offset").?.integer);
+
+    const running = try r.spawnBackground("printf 'abc\\326'; sleep 2; printf '\\320'; sleep 30", null);
+    defer r.kill(running.idSlice()) catch {};
+    try waitForSpoolBytes(&r, running.idSlice(), 4);
+    const before = try readGbkJob(a, &r, running.idSlice(), "");
+    defer before.deinit();
+    try std.testing.expectEqualStrings("abc", before.value.object.get("stdout").?.string);
+    try std.testing.expectEqualStrings("utf-8", before.value.object.get("stdout_encoding").?.string);
+    try std.testing.expectEqual(@as(i64, 3), before.value.object.get("stdout_next_offset").?.integer);
+    try std.testing.expect(!before.value.object.get("stdout_truncated").?.bool);
+    try waitForSpoolBytes(&r, running.idSlice(), 5);
+    const after = try readGbkJob(a, &r, running.idSlice(), "");
+    defer after.deinit();
+    try std.testing.expectEqualStrings("中", after.value.object.get("stdout").?.string);
+    try std.testing.expectEqualStrings("cp936", after.value.object.get("stdout_source_encoding").?.string);
+    try std.testing.expectEqual(@as(i64, 5), after.value.object.get("stdout_next_offset").?.integer);
+}
+
+test "BashOutput keeps a UTF-8 character split at a running spool's end as UTF-8 (#1292)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var r = try JobRegistry.init(a);
+    defer r.deinit();
+    codepage.test_system_output = gbk_decoder;
+    defer codepage.test_system_output = null;
+    const j = try r.spawnBackground("printf 'ab\\344\\270'; sleep 2; printf '\\255'; sleep 30", null);
+    defer r.kill(j.idSlice()) catch {};
+    try waitForSpoolBytes(&r, j.idSlice(), 4);
+    const before = try readGbkJob(a, &r, j.idSlice(), "");
+    defer before.deinit();
+    try std.testing.expectEqualStrings("ab", before.value.object.get("stdout").?.string);
+    try std.testing.expectEqual(@as(i64, 2), before.value.object.get("stdout_next_offset").?.integer);
+    try waitForSpoolBytes(&r, j.idSlice(), 5);
+    const after = try readGbkJob(a, &r, j.idSlice(), "");
+    defer after.deinit();
+    try std.testing.expectEqualStrings("中", after.value.object.get("stdout").?.string);
+    try std.testing.expectEqualStrings("utf-8", after.value.object.get("stdout_encoding").?.string);
+    try std.testing.expect(after.value.object.get("stdout_source_encoding") == null);
+    try std.testing.expectEqual(@as(i64, 5), after.value.object.get("stdout_next_offset").?.integer);
 }
 
 test "BashOutput on nonexistent job" {
@@ -2055,19 +2315,23 @@ test "BashOutput envelope reservations cover their worst case" {
         .{ .returned_on = .exit, .waited_ms = max, .pattern = .{ .match = .{ .channel = .stderr, .offset = max } } },
         .{ .returned_on = .exit, .waited_ms = max, .pattern = .{ .searched_to = .{ .stdout = max, .stderr = max } } },
     };
-    for (pattern_fields) |wait| {
+    const channel_forms = [_]Shown{
+        .{ .text = "\xff", .base64 = true, .code_page = null, .source_bytes = 1 },
+        .{ .text = "\x7f\x7f\x7f\x7f", .base64 = false, .code_page = @enumFromInt(std.math.maxInt(u32)), .source_bytes = 4 },
+    };
+    for (pattern_fields) |wait| for (channel_forms) |shown| {
         var base: std.Io.Writer.Allocating = .init(a);
         defer base.deinit();
         try base.writer.writeAll("{\"job_id\":\"0123456789ab\",\"status\":\"running\",\"exit_code\":-2147483648");
         inline for (.{ Channel.stdout, Channel.stderr }) |channel| {
-            try writeChannel(&base.writer, a, @tagName(channel), "ÿ", true);
+            try writeChannel(&base.writer, a, @tagName(channel), shown);
             try writeChannelCursor(&base.writer, channel, max, max, true);
         }
         try writeWaitFields(&base.writer, wait);
         try base.writer.writeAll("}");
-        // writeChannel above rendered one byte of payload per channel ("/w==").
-        try std.testing.expect(base.written().len - 2 * 4 <= ENVELOPE_OVERHEAD_BYTES.raw());
-    }
+        const charged_to_channels = 2 * (4 + if (shown.code_page != null) SOURCE_ENCODING_FIELD_BYTES.raw() else 0);
+        try std.testing.expect(base.written().len - charged_to_channels <= ENVELOPE_OVERHEAD_BYTES.raw());
+    };
 
     var guard: std.Io.Writer.Allocating = .init(a);
     defer guard.deinit();
@@ -2641,7 +2905,7 @@ fn renderGuardedPoll(a: std.mem.Allocator, stdout: []const u8, wait: Wait, strea
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
     try out.writer.writeAll("{\"job_id\":\"0123456789ab\",\"status\":\"running\"");
-    try writeChannel(&out.writer, a, "stdout", stdout, false);
+    try writeChannel(&out.writer, a, "stdout", .{ .text = stdout, .base64 = false, .code_page = null, .source_bytes = stdout.len });
     try writeChannelCursor(&out.writer, .stdout, 64 + stdout.len, 64 + stdout.len, false);
     try writeWaitFields(&out.writer, wait);
     try writeGuardFields(&out.writer, .{ .streak = streak, .min_wait_ms = guardWaitMs(streak) }, until, true);

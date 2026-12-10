@@ -1321,6 +1321,15 @@ test "update: a mirror that answers a missing file with 200 and its fallback pag
 
 // ── the contract with future releases ────────────────────────────────────────
 
+fn pinnedRipgrep() !?[]const u8 {
+    const path = std.mem.span(std.c.getenv("METACODES_TEST_PINNED_RG") orelse return error.PinnedRipgrepNotWired);
+    if (std.mem.eql(u8, path, "unavailable")) return null;
+    const want = std.mem.span(std.c.getenv("METACODES_TEST_PINNED_RG_SHA256") orelse return error.PinnedRipgrepNotWired);
+    const got = try install.fileDigest(testing.io, path);
+    try testing.expectEqualStrings(want, &got);
+    return path;
+}
+
 fn stageRealUnit(env: *Env) ![]const u8 {
     const a = env.arena();
     var sources: std.ArrayList([2][]const u8) = .empty;
@@ -1333,6 +1342,7 @@ fn stageRealUnit(env: *Env) ![]const u8 {
         const path = std.c.getenv(try a.dupeZ(u8, entry[1])) orelse return error.SkipZigTest;
         try sources.append(a, .{ entry[0], std.mem.span(path) });
     }
+    if (try pinnedRipgrep()) |ripgrep| try sources.append(a, .{ "bin/rg", ripgrep });
     const unit = try std.fs.path.join(a, &.{ env.root, "unit" });
     var files: std.ArrayList(install.FileEntry) = .empty;
     for (sources.items) |source| {
@@ -1365,9 +1375,23 @@ fn runReal(env: *Env, home: []const u8, argv: []const []const u8) ![]const u8 {
     });
     if (result.term != .exited or result.term.exited != 0) {
         std.debug.print("{s} {s} failed:\n{s}{s}\n", .{ argv[1], argv[2], result.stdout, result.stderr });
+        for ([_][]const u8{ result.stdout, result.stderr }) |output| printSelfCheckReport(a, output);
         return error.TestUnexpectedResult;
     }
     return std.mem.concat(a, u8, &.{ result.stdout, result.stderr });
+}
+
+const SELF_CHECK_REPORT_NOTICE = "failed its self-check; the details are in ";
+
+fn printSelfCheckReport(a: std.mem.Allocator, output: []const u8) void {
+    const start = (std.mem.indexOf(u8, output, SELF_CHECK_REPORT_NOTICE) orelse return) + SELF_CHECK_REPORT_NOTICE.len;
+    const end = std.mem.indexOfAnyPos(u8, output, start, "\r\n") orelse output.len;
+    const path = output[start..end];
+    const report = std.Io.Dir.cwd().readFileAlloc(testing.io, path, a, .limited(1 << 20)) catch |err| {
+        std.debug.print("{s} could not be read: {s}\n", .{ path, @errorName(err) });
+        return;
+    };
+    std.debug.print("{s}:\n{s}\n", .{ path, report });
 }
 
 test "install: install --help and an install to another state root leave the home state root alone" {

@@ -7,6 +7,7 @@ pub const COMMAND: Command = Command {
     description: "Exit metacodes",
     takes_args: false,
     run,
+    during_reply: super::after_reply,
 };
 
 fn run(state: &mut UiState, _args: &str) -> Vec<Effect> {

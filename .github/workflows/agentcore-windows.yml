@@ -23,22 +23,13 @@ env:
   WARM_CACHE: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') }}
 
 jobs:
-  native-windows-gate:
-    # GitHub-hosted Windows runner (organization policy keeps public
-    # repositories off the self-hosted fleet). The image ships rustup with a
-    # stable toolchain, which the AgentCore gate's Rust link probe needs.
-    # 45 minutes: a cold Zig cache compiles the whole tree in ReleaseSafe on
-    # 4 cores; warm runs (setup-zig cache hit) are far shorter.
-    runs-on: windows-latest
-    timeout-minutes: 45
+  scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      relevant: ${{ steps.scope.outputs.relevant }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      # The job reports on every pull request so that it can be required;
-      # the old `on.pull_request.paths`
-      # filter left doc-only / evals-only PRs permanently BLOCKED (#134). The
-      # expensive steps still run only when a path that can affect the native
-      # gate changed; other PRs report success from this step alone. A merge
-      # queue group is judged by its whole diff against the group's base.
       - name: Decide whether the change can affect the native gate
         id: scope
         shell: bash
@@ -50,7 +41,7 @@ jobs:
             *) echo "relevant=true" >> "$GITHUB_OUTPUT"; exit 0 ;;
           esac
           git fetch -q --depth=1 origin "$base"
-          changed=$(git diff --name-only "$base" HEAD)
+          changed=$(git diff --no-renames --name-only "$base" HEAD)
           pattern='^build(\.zig$|/)|^scripts/agentcore_manifest\.zig|^packages/agentcore/.*|^packages/[^/]+/src/(core/|root\.zig$)|^packages/kernel/|^packages/lsp/|^packages/base/src/platform/.*|^sdk/.*|^tests/component/agentcore_abi_test\.zig|^tests/agentcore_artifact_consumer/.*|^\.github/workflows/agentcore-windows\.yml'
           if grep -Eq "$pattern" <<<"$changed"; then
             echo "relevant=true" >> "$GITHUB_OUTPUT"
@@ -61,20 +52,31 @@ jobs:
           printf 'changed files:\n%s\n' "$changed"
       # See ci.yml `gates` for the caches: restored from what main's warm run
       # saved, saved only by that run.
+
+  native-windows-tests:
+    needs: scope
+    if: needs.scope.outputs.relevant == 'true'
+    # GitHub-hosted Windows runner (organization policy keeps public
+    # repositories off the self-hosted fleet). The image ships rustup with a
+    # stable toolchain, which the AgentCore gate's Rust link probe needs.
+    # 45 minutes: a cold Zig cache compiles the whole tree in ReleaseSafe on
+    # 4 cores; warm runs (setup-zig cache hit) are far shorter.
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        if: steps.scope.outputs.relevant == 'true'
         with:
           version: 0.16.0
           use-cache: false
       - name: Restore the Zig cache main saved
-        if: env.WARM_CACHE != 'true' && steps.scope.outputs.relevant == 'true'
+        if: env.WARM_CACHE != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .zig-cache
           key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-agentcore-gate-run-
           restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-agentcore-gate-run-
       - name: Rust toolchain (Windows)
-        if: steps.scope.outputs.relevant == 'true'
         shell: cmd
         env:
           # Fail loudly if the image ever drops rustup instead of letting
@@ -99,13 +101,11 @@ jobs:
       # 33186110733, 33229667443, 33229697275; all green on rerun); the
       # wider window only delays reporting of a genuinely wedged test.
       - name: Native AgentCore delivery gate
-        if: steps.scope.outputs.relevant == 'true'
         shell: cmd
         run: |
           zig version
           zig build agentcore:gate -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --test-timeout 5m
       - name: Native AgentCore gate preserves the release source
-        if: steps.scope.outputs.relevant == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -116,12 +116,29 @@ jobs:
             exit 1
           fi
       - name: Native Windows platform gate
-        if: steps.scope.outputs.relevant == 'true'
         shell: cmd
         run: zig build windows:gate -Dtarget=x86_64-windows-gnu --test-timeout 5m
       - name: Save the Zig cache for pull requests
-        if: env.WARM_CACHE == 'true' && steps.scope.outputs.relevant == 'true'
+        if: env.WARM_CACHE == 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .zig-cache
           key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-agentcore-gate-run-${{ github.run_id }}-${{ github.run_attempt }}
+
+  native-windows-gate:
+    needs: [scope, native-windows-tests]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the selected native gate
+        env:
+          SCOPE_RESULT: ${{ needs.scope.result }}
+          RELEVANT: ${{ needs.scope.outputs.relevant }}
+          RESULT: ${{ needs.native-windows-tests.result }}
+        run: |
+          test "$SCOPE_RESULT" = success || exit 1
+          case "$RELEVANT/$RESULT" in
+            true/success|false/skipped) exit 0 ;;
+            *) exit 1 ;;
+          esac

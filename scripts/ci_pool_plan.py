@@ -325,6 +325,14 @@ def verdict(needs: Dict[str, dict], platform: Platform, *,
             pool_conclusion: Optional[str] = None, hosted_id: Optional[str] = None) -> Tuple[bool, str]:
     """The required `Gates (<OS>)` check over the plan, the watch and the
     hosted legs (never the pool job itself)."""
+    scope = needs.get("scope", {})
+    selected = scope.get("outputs", {}).get("scope")
+    if scope.get("result") != "success" or not selected:
+        return False, "missing change scope"
+    if selected == "bench":
+        jobs = (PLAN_JOB, platform.watch_id, hosted_id or platform.hosted_id)
+        passed = all(needs.get(job, {}).get("result") == "skipped" for job in jobs)
+        return passed, "bench scope: plan, watch and hosted tests skipped"
     plan = needs.get(PLAN_JOB) or {}
     outputs = plan.get("outputs") or {}
     mode = outputs.get(f"{platform.name}_mode", "") if plan.get("result") == "success" else ""

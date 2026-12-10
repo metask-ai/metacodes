@@ -3,7 +3,7 @@ const cmd_output = @import("cmd_output.zig");
 const msg_queue_mod = @import("msg_queue.zig");
 const render_region_mod = @import("tui/render_region.zig");
 const session_theme = @import("tui/session_theme.zig");
-const tui_term_root = @import("tui/term.zig");
+const color_probe = @import("tui/color_probe.zig");
 const abi_panels = @import("abi_panels.zig");
 const abi_session = @import("../abi_session.zig");
 const util_time = @import("metacodes-base").util.time;
@@ -48,7 +48,7 @@ pub fn handle(app: anytype, allocator: std.mem.Allocator, msg_queue: *msg_queue_
         return true;
     }
     if (std.mem.eql(u8, line, "/agent-churn-test") and tty) {
-        var creg = render_region_mod.RenderRegion.init(allocator, 2, session_theme.theme, tui_term_root.detectFromEnv(1));
+        var creg = render_region_mod.RenderRegion.init(allocator, 2, session_theme.theme, color_probe.detect(1));
         defer creg.deinit();
         creg.panel_source = panels.source();
         var added: usize = 0;
