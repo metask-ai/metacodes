@@ -379,6 +379,11 @@ fn a_real_start_with_sessions_dir_keeps_state_files_in_state_dir() {
             sessions.to_str().unwrap(),
         ],
     );
+    if !metacodes_tui::kernel::real::SUPPORTS_SESSIONS_DIR {
+        assert_ne!(code, 0, "{out}{err}");
+        assert!(err.contains("--sessions-dir"), "{out}{err}");
+        return;
+    }
     assert_eq!(code, 0, "{out}{err}");
     assert!(state.join("models.toml").is_file(), "{out}{err}");
     assert!(!sessions.join("models.toml").exists(), "{out}{err}");

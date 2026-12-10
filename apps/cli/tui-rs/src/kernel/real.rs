@@ -1707,6 +1707,8 @@ impl RealKernel {
     }
 }
 
+pub const SUPPORTS_SESSIONS_DIR: bool = sys::SUPPORTS_SESSIONS_DIR;
+
 fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, KernelError> {
     let state_dir = config.state_dir.display().to_string();
     let sessions_dir = config
@@ -1739,7 +1741,14 @@ fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, K
         .unwrap_or_default();
     settings.kg_service_executable = view(&kg_service);
     settings.state_dir = view(&state_dir);
-    settings.sessions_dir = view(&sessions_dir);
+    if !sys::set_runtime_settings_sessions_dir(&mut settings, view(&sessions_dir))
+        && config.sessions_dir.is_some()
+    {
+        return Err(KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
+            detail: "--sessions-dir requires AgentCore ABI revision 34 or newer".to_string(),
+        });
+    }
     settings.signal_policy_code = raw::METASK_AGENTCORE_SIGNAL_POLICY_SIGPIPE_IGNORED;
     settings.telemetry_code = raw::METASK_AGENTCORE_TELEMETRY_OFF;
     settings.install_layout_code = if config.install_layout {

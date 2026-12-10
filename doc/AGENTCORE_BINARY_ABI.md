@@ -3769,7 +3769,16 @@ resolved state root `RuntimeSettingsV1.state_dir` / `METACODES_HOME`; none is
 `INVALID_STATE`). Saved sessions also store their tool-result artifacts under
 `<session dir>/tool-results/sha256/` so another product with a separate
 `state_dir` sharing the same `sessions_dir` can resume the session and read
-its tool-result artifacts via `ReadArtifact`. It writes the committed Conversation after every Run,
+its tool-result artifacts via `ReadArtifact` and `Grep`. Sessions upgraded in
+place from ABI revision `<= 33` under the same `state_dir` fall back read-only
+to `<state root>/agentcore/sessions/<session id>/tool-results/sha256/` on
+`ArtifactNotFound`; when migrating pre-rev-34 sessions into a shared
+`sessions_dir` for cross-product use with a different `state_dir`, copy/merge
+those legacy blobs as regular single-link files into
+`<session dir>/tool-results/sha256/` (preserving private POSIX permissions
+`0700` on `tool-results/` and `tool-results/sha256/` and `0600` on each
+`<hex>.blob`) as part of the
+migration ([doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md#product-onboarding-and-migration-prerequisites-metawork--multi-host-rollout)). It writes the committed Conversation after every Run,
 compact and `rewind_to_user_message`, also while a background job it started
 is still running, and a `set_model` changes the model the
 listing shows; a Session the CLI saved and one a Host saved are the same kind

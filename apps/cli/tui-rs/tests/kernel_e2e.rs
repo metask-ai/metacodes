@@ -476,6 +476,9 @@ fn a_development_build_takes_the_rg_on_path_first() {
 
 #[test]
 fn two_state_dirs_share_saved_sessions_via_sessions_dir() {
+    if !metacodes_tui::kernel::real::SUPPORTS_SESSIONS_DIR {
+        return;
+    }
     let dir = tempfile::tempdir().expect("workspace");
     let state_a = tempfile::tempdir().expect("state_a");
     let state_b = tempfile::tempdir().expect("state_b");

@@ -29721,6 +29721,146 @@ test "L2 sessions_dir upgrade: restored session reads and greps legacy rev 33 to
     try std.testing.expect(!pathExists(copied_legacy_blob));
 }
 
+test "L2 sessions_dir migration: cross-product runtime with different state_dir reads and greps migrated legacy rev 33 tool-result blobs" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const old_product_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "metawork-old-state" });
+    const other_product_state_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "cli-separate-state" });
+    const shared_sessions_dir = try std.fs.path.join(arena, &.{ fixture.settings.root, "shared-sessions" });
+    try core.util_fs.mkdirParents(old_product_state_dir);
+    try core.util_fs.mkdirParents(other_product_state_dir);
+    try core.util_fs.mkdirParents(shared_sessions_dir);
+
+    const workspace = try transcriptWorkspace(&fixture);
+    const sid_text = "c494c494c494c494c4940010";
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const old_saved_dir = try core.transcript.sessionDir(arena, .{ .path = old_product_state_dir }, workspace, sid);
+    const migrated_saved_dir = try core.transcript.sessionDir(arena, .{ .path = shared_sessions_dir }, workspace, sid);
+    const old_legacy_artifact_root = try std.fs.path.join(arena, &.{ old_product_state_dir, "agentcore", "sessions", sid_text });
+
+    const migrated_payload = "migrated-legacy-rev33-blob-cross-product-494\nline-two-494\n";
+    const unmigrated_payload = "unmigrated-old-state-only-blob-494\n";
+    const migrated_receipt = try core.tool_result_artifact.persist(arena, old_legacy_artifact_root, migrated_payload);
+    const unmigrated_receipt = try core.tool_result_artifact.persist(arena, old_legacy_artifact_root, unmigrated_payload);
+
+    const read_migrated_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_rm\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"rm1\",\"name\":\"ReadArtifact\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"offset\\\":0,\\\"limit\\\":128}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{migrated_receipt.sha256},
+    );
+    const grep_migrated_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_gm\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"gm1\",\"name\":\"Grep\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"pattern\\\":\\\"migrated-legacy-rev33-blob-cross-product-494\\\"}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{migrated_receipt.sha256},
+    );
+    const read_unmigrated_sse = try std.fmt.allocPrint(
+        arena,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_ru\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"ru1\",\"name\":\"ReadArtifact\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"offset\\\":0,\\\"limit\\\":128}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{unmigrated_receipt.sha256},
+    );
+
+    var server = try harness.MockServer.startCassette(&.{
+        FINAL_SSE,
+        read_migrated_sse,
+        FINAL_SSE,
+        grep_migrated_sse,
+        FINAL_SSE,
+        read_unmigrated_sse,
+        FINAL_SSE,
+    }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const builtin_tools = [_]wire.BytesViewV1{sdk.bytesView("Grep")};
+    const tools = [_]wire.BytesViewV1{ sdk.bytesView("ReadArtifact"), sdk.bytesView("Grep") };
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    {
+        const old_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, old_product_state_dir, "", "metawork", &builtin_tools);
+        defer destroyRuntimeHandle(fixture.api, old_rt);
+
+        var seed_session: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            try openTranscriptSessionWithIds(&fixture, old_rt, url, workspace, 1, "", sid_text, &tools, &seed_session),
+        );
+        defer destroyTranscriptSession(&fixture, &seed_session);
+        try runTranscriptText(&fixture, seed_session, 1, "seed-pre-migration-metawork-session");
+        destroyTranscriptSession(&fixture, &seed_session);
+    }
+
+    const migrated_tool_results_dir = try std.fs.path.join(arena, &.{ migrated_saved_dir, "tool-results" });
+    const migrated_cas_dir = try std.fs.path.join(arena, &.{ migrated_tool_results_dir, "sha256" });
+    try core.util_fs.mkdirParents(migrated_cas_dir);
+    for ([_][]const u8{ "meta.json", "transcript.jsonl" }) |file_name| {
+        const src_path = try std.fs.path.join(arena, &.{ old_saved_dir, file_name });
+        const dst_path = try std.fs.path.join(arena, &.{ migrated_saved_dir, file_name });
+        const data = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, src_path, arena, .limited(1024 * 1024));
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = dst_path, .data = data });
+    }
+    const legacy_blob_src = try std.fmt.allocPrint(arena, "{s}/tool-results/sha256/{s}.blob", .{ old_legacy_artifact_root, migrated_receipt.sha256 });
+    const legacy_blob_dst = try std.fmt.allocPrint(arena, "{s}/{s}.blob", .{ migrated_cas_dir, migrated_receipt.sha256 });
+    const blob_bytes = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, legacy_blob_src, arena, .limited(1024 * 1024));
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = legacy_blob_dst, .data = blob_bytes });
+    if (@import("builtin").os.tag != .windows) {
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(try arena.dupeZ(u8, migrated_tool_results_dir), 0o700));
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(try arena.dupeZ(u8, migrated_cas_dir), 0o700));
+        try std.testing.expectEqual(@as(c_int, 0), pfs.chmod(try arena.dupeZ(u8, legacy_blob_dst), 0o600));
+    }
+
+    try std.testing.expect(!pathExists(try std.fs.path.join(arena, &.{ other_product_state_dir, "agentcore", "sessions", sid_text })));
+
+    abi.runtime_settings.resetForTest();
+    core.util_state_root.resetForTest();
+    {
+        const cli_rt = try createRuntimeWithRootsAndBuiltins(fixture.api, other_product_state_dir, shared_sessions_dir, "metacodes", &builtin_tools);
+        defer destroyRuntimeHandle(fixture.api, cli_rt);
+
+        var resumed: ?*wire.SessionHandle = null;
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            try openTranscriptSessionWithTools(&fixture, cli_rt, url, workspace, 1, sid_text, &tools, &resumed),
+        );
+        defer destroyTranscriptSession(&fixture, &resumed);
+        try runTranscriptText(&fixture, resumed, 1, "read-migrated-legacy-blob");
+        try runTranscriptText(&fixture, resumed, 2, "grep-migrated-legacy-blob");
+        try runTranscriptText(&fixture, resumed, 3, "read-unmigrated-old-state-blob");
+        destroyTranscriptSession(&fixture, &resumed);
+    }
+
+    const req_after_read = server.requestAt(2).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, req_after_read, "migrated-legacy-rev33-blob-cross-product-494") != null);
+
+    const req_after_grep = server.requestAt(4).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, req_after_grep, "gm1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, req_after_grep, "1:migrated-legacy-rev33-blob-cross-product-494") != null);
+
+    const req_after_unmigrated = server.requestAt(6).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, req_after_unmigrated, "unmigrated-old-state-only-blob-494") == null);
+    try std.testing.expect(std.mem.indexOf(u8, req_after_unmigrated, "ArtifactNotFound") != null);
+}
+
 const RestoreEntry = enum { initialize, restore };
 
 const RestoreTweak = struct {
