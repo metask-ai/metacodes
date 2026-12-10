@@ -813,9 +813,9 @@ fn absolutePath(allocator: std.mem.Allocator, path: []const u8) ?[]const u8 {
 const bench_moved =
     \\Bench is now its own program, metacodes-bench, and no longer part of metacodes.
     \\Install it with
-    \\  python3 -m pip install "git+https://github.com/metask-ai/metacodes.git#subdirectory=bench"
+    \\  python3 -m pip install "git+https://github.com/metask-ai/metacodes-bench.git"
     \\then run metacodes-bench (same actions and options as metacodes bench had).
-    \\See bench/BENCH_WORKBENCH.md.
+    \\See https://github.com/metask-ai/metacodes-bench.
     \\
 ;
 

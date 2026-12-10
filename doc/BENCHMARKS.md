@@ -253,7 +253,7 @@ compared because the judges differ. No stronger claim is made.
 
 ### Upstream Harbor benchmarks (Terminal-Bench, DeepSWE)
 
-[bench/harbor/README.md](../bench/harbor/README.md) runs a
+[bench/harbor/README.md](https://github.com/metask-ai/metacodes-bench/blob/main/bench/harbor/README.md) runs a
 metacodes Linux release as an installed agent of upstream Harbor (0.26), the
 runner behind Terminal-Bench 2.x and later, DeepSWE and the Harbor Hub
 datasets. Each trial gets its own state dir and an exclusive TinyKG store.

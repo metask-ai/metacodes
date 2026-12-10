@@ -92,7 +92,7 @@ Run `zig build gate:pr` to execute the single AGENTS.md pre-submit checklist.
 
 ## Benchmarks and evaluation
 
-- [Bench workbench](../bench/BENCH_WORKBENCH.md) — `metacodes-bench`: launch the
+- [Bench workbench](https://github.com/metask-ai/metacodes-bench/blob/main/bench/BENCH_WORKBENCH.md) — `metacodes-bench` (standalone repository [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench)): launch the
   browser workbench, run selected Harbor tasks, and inspect results.
 - [Benchmarks](BENCHMARKS.md) — performance gates, internal paired evidence,
   and the external WorkBuddy-Bench mainline with current ladder status.
