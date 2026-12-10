@@ -176,6 +176,13 @@ fn expectNewlineHandedOver(install: *Install, want: []const u8) !void {
     try testing.expectEqualStrings(want, rest[0 .. std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len]);
 }
 
+fn expectOneLine(want: []const u8, stdout: []const u8) !void {
+    errdefer std.debug.print("stdout: {f}\n", .{std.zig.fmtString(stdout)});
+    try testing.expect(std.mem.endsWith(u8, stdout, "\n"));
+    const line = stdout[0 .. stdout.len - 1];
+    try testing.expectEqualStrings(want, if (std.mem.endsWith(u8, line, "\r")) line[0 .. line.len - 1] else line);
+}
+
 fn newlineStub(install: *Install, terminal: []const [2][]const u8) ![]const [2][]const u8 {
     const a = install.arena_state.allocator();
     var env: std.ArrayList([2][]const u8) = .empty;
@@ -216,7 +223,7 @@ test "the TUI is handed what the terminal's settings give: a VS Code binding mad
     const setup = try install.runProbing(vscode, &.{"terminal-setup"});
     errdefer std.debug.print("terminal-setup exit {d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ setup.code, setup.stdout, setup.stderr });
     try testing.expectEqual(@as(u8, 0), setup.code);
-    try testing.expectEqualStrings("shift-enter\n", (try install.runProbing(vscode, &.{ "terminal-setup", "--newline-state" })).stdout);
+    try expectOneLine("shift-enter", (try install.runProbing(vscode, &.{ "terminal-setup", "--newline-state" })).stdout);
 
     const after = try install.runProbing(vscode, &.{"--harnessmm"});
     try testing.expectEqual(@as(u8, 7), after.code);
@@ -224,7 +231,7 @@ test "the TUI is handed what the terminal's settings give: a VS Code binding mad
 
     const undo = try install.runProbing(vscode, &.{ "terminal-setup", "--restore" });
     try testing.expectEqual(@as(u8, 0), undo.code);
-    try testing.expectEqualStrings(unbound ++ "\n", (try install.runProbing(vscode, &.{ "terminal-setup", "--newline-state" })).stdout);
+    try expectOneLine(unbound, (try install.runProbing(vscode, &.{ "terminal-setup", "--newline-state" })).stdout);
 }
 
 fn expectAnswer(install: *Install, host: []const u8, answer: []const u8, asked: u32) !void {
