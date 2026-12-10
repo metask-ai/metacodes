@@ -235,10 +235,35 @@ existing authenticated home state directory.
   release before the installer) is refused rather than executed: its
   executable would read `install` as a prompt;
 - **a checkout** (`--dev`, or `--source <dir>` when piped): kernels,
-  `kernel_pins.py`, `release:verify` and `agentcore:archive`, ReleaseSafe as
-  release.yml builds them, into `<checkout>/zig-out/dev-unit`. The build
-  prints one line a step and writes its output to
-  `<checkout>/zig-out/dev-unit.log`; a failed step prints the last 40 lines
+  `kernel_pins.py`, `agentcore:archive`, the Rust interface and
+  `release:verify`, ReleaseSafe as release.yml builds them, into
+  `<checkout>/zig-out/dev-unit`. The Rust interface is built when `cargo` is
+  on `PATH`: `apps/cli/tui-rs/scripts/release-build.sh` for the host's
+  release target, against the AgentCore bundle just staged, into
+  `<checkout>/zig-out/dev-unit-tui`, and `release:verify` takes it with
+  `-Dtui-bin` and `-Dtui-notices`, so the unit carries `bin/metacodes-tui`
+  as a published one does. Without `cargo` the script says in one line that
+  this install comes without the Rust interface and uses the built-in one,
+  and installs the rest. A Rust build that fails does the same: one line
+  names the build log, the failed build's output stays in that log, the
+  rest of the unit is installed and the exit code is 0. Rerunning
+  `install.sh --dev` once the build works, or the next `metacodes update`
+  that rebuilds the checkout, adds the interface. The script removes the
+  `dev-unit` and `dev-unit.log` of an earlier build and builds into
+  `<checkout>/zig-out`, so before it deletes or builds anything it checks
+  that directory, creating it when it is absent: it must be a plain
+  directory of the checkout, not a symlink and not a file, whose physical
+  path is the checkout's `zig-out`. Otherwise `--dev` refuses with one line
+  that names the path and says to make it a plain directory or remove it,
+  exits 1, and has deleted and written nothing, there or where a symlink
+  points. The script also clears the bundle an earlier build staged under
+  `zig-out/dev-unit-tui`, so it builds the interface only when that path
+  is a plain directory of the checkout too; when it is a symlink or a file
+  the script deletes and writes nothing there, says so in one line and
+  installs without the interface, and an SDK it still has to build is
+  staged in the run's temporary directory. Every other step that fails
+  stops the install. The build prints one line a step and writes its
+  output to `<checkout>/zig-out/dev-unit.log`; such a step prints the last 40 lines
   of that log and its path, and `install.sh` exits with the step's exit code.
   `--verbose` sends the whole build output to the terminal instead, and
   passes `--verbose` on to a unit whose `install --help` names it

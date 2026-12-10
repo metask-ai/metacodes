@@ -188,7 +188,7 @@ pub fn deleteSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
         error.SessionOpen => provider.reject(
             failure,
             wire.STATUS_LOGICAL_SESSION_CONFLICT,
-            "another process is running a turn in the session",
+            "the session is currently open in another process",
             "session_open",
             &.{.{ .key = "session_id", .value = request.session_id }},
         ),

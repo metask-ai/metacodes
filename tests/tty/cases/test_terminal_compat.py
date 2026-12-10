@@ -309,6 +309,20 @@ def test_windows_console_shift_enter_record_is_a_newline(bin_path):
     assert sc.find_last_row("❯ aa") is not None, "Enter 记录应提交,❯ aa 进对话区"
 
 
+def test_windows_console_ctrl_j_record_is_a_newline(bin_path):
+    if sys.platform != "win32":
+        raise SkipTest("win32-input-mode 只在 Windows 控制台上开")
+    a_key = _win32_records("65;30;97;1;32;1", "65;30;97;0;32;1")
+    b_key = _win32_records("66;48;98;1;32;1", "66;48;98;0;32;1")
+    ctrl_j = _win32_records("17;29;0;1;8;1", "74;36;10;1;8;1", "74;36;10;0;8;1", "17;29;0;0;0;1")
+    raw = run(bin_path, [READY, a_key, a_key, ctrl_j, b_key, b_key, "sleep:0.6"])
+    a = TTYAssert(raw)
+    a.assert_box_height(2)
+    top = a.box_top_row()
+    a.assert_line_contains(top + 1, "aa")
+    a.assert_line_contains(top + 2, "bb")
+
+
 def test_colorless_conpty_keeps_unicode_frame(bin_path):
     """A terminal without color must keep the Unicode TUI glyphs."""
     raw = run(

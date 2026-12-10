@@ -111,6 +111,80 @@ fn keyboard_policy_follows_the_terminal_and_the_multiplexer() {
 }
 
 #[test]
+fn windows_terminal_is_taken_to_report_shift_enter() {
+    let on_windows = |pairs: &[(&str, &str)]| {
+        let mut env = env_of(pairs);
+        env.windows = true;
+        env
+    };
+    let terminal = [("WT_SESSION", "7f1e8a52-1b0c-4a55-9d0e-3f0c5a8d2b61")];
+    assert!(on_windows(&terminal).shift_enter_newline(false));
+    assert!(!env_of(&terminal).shift_enter_newline(false));
+    assert!(!on_windows(&[]).shift_enter_newline(false));
+    assert!(!on_windows(&[("WT_SESSION", "")]).shift_enter_newline(false));
+    assert!(
+        !on_windows(&[terminal[0], ("TERM_PROGRAM", "vscode")]).shift_enter_newline(false),
+        "a VS Code terminal started from Windows Terminal inherits the variable"
+    );
+    for name in metacodes_tui::term::env::SSH_VARIABLES {
+        assert!(
+            !on_windows(&[terminal[0], (name, "10.0.0.2 50000 10.0.0.3 22")])
+                .shift_enter_newline(false),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn the_handed_newline_state_is_a_key_and_an_optional_reason() {
+    use metacodes_tui::term::newline::Fallback;
+    use metacodes_tui::term::newline::Newline;
+    use metacodes_tui::term::newline::NewlineHint;
+    use metacodes_tui::term::newline::Reason;
+    assert_eq!(Newline::parse("shift-enter"), Some(Newline::ShiftEnter));
+    assert_eq!(
+        Newline::parse("ctrl-j"),
+        Some(Newline::Fallback(Fallback::CtrlJ, None))
+    );
+    assert_eq!(
+        Newline::parse("backslash"),
+        Some(Newline::Fallback(Fallback::Backslash, None))
+    );
+    for (word, reason) in [
+        ("setup-available", Reason::SetupAvailable),
+        ("restart-terminal", Reason::RestartTerminal),
+        ("vscode-remote", Reason::VscodeRemote),
+        ("tmux", Reason::Tmux),
+    ] {
+        assert_eq!(
+            Newline::parse(&format!("ctrl-j:{word}")),
+            Some(Newline::Fallback(Fallback::CtrlJ, Some(reason)))
+        );
+        assert_eq!(
+            Newline::parse(&format!("backslash:{word}")),
+            Some(Newline::Fallback(Fallback::Backslash, Some(reason)))
+        );
+    }
+    assert_eq!(
+        Newline::parse("ctrl-j:a-reason-from-a-newer-launcher"),
+        Some(Newline::Fallback(Fallback::CtrlJ, None))
+    );
+    assert_eq!(
+        Newline::parse("shift-enter:tmux"),
+        Some(Newline::ShiftEnter)
+    );
+    for unknown in ["", "enter", "Ctrl-J", "ctrl-j ", ":tmux"] {
+        assert_eq!(Newline::parse(unknown), None, "{unknown:?}");
+    }
+    let unset = NewlineHint::default();
+    assert_eq!(
+        unset.current(),
+        Newline::Fallback(Fallback::Backslash, None)
+    );
+    assert_eq!(unset.before_first_message(), None);
+}
+
+#[test]
 fn inside_tmux_shift_enter_is_not_promised_as_a_newline() {
     let plain = env_of(&[("TERM", "xterm-kitty")]);
     assert!(plain.shift_enter_newline(true));

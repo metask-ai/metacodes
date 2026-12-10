@@ -475,6 +475,7 @@ pub const MultiDaemon = struct {
         md.wire(slot) catch |err| {
             log.err("daemon", "session {s}: driver start failed: {s}", .{ id.asSlice(), @errorName(err) });
             md.discardSlot(slot);
+            if (err == error.SessionAlreadyOpen) return error.SessionLive;
             return if (restore) error.RestoreFailed else error.CreateFailed;
         };
         const messages: usize = if (restore) @intCast(slot.abi.session.message_count) else 0;
@@ -507,8 +508,9 @@ pub const MultiDaemon = struct {
             return error.CreateFailed;
         };
         slot.* = .{ .id = id, .id_text = id.bytes, .io_rt = null, .app = app };
-        md.wire(slot) catch {
+        md.wire(slot) catch |err| {
             md.discardSlot(slot);
+            if (err == error.SessionAlreadyOpen) return error.SessionLive;
             return error.CreateFailed;
         };
         md.publish(slot) catch |err| {

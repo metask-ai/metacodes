@@ -32,29 +32,19 @@ def test_T05b_ctrl_enter_starts_a_new_line_like_shift_enter(bin_path):
     a.assert_box_at_bottom()
 
 
-def test_T05c_bare_newline_does_not_exit(bin_path):
-    # 回归(Warp bug):Warp plain 模式下 shift+enter 发裸 \n(非 CSI-u 13;2u)。
-    # 旧 bug:裸 \n → 提交空/草稿 → 主循环把空提交当 EOF → 打印 Goodbye! 退出整个程序。
-    # 修后:裸 \n 提交后留在 REPL,后续输入仍被接收。用 raw:\x0a 绕过 key:shift_enter 的 CSI-u 捷径。
-    raw = run(bin_path, ["sleep:0.8", "type:line1", "raw:\\x0a", "sleep:0.3", "type:line2", "sleep:0.3"])
+def test_T05c_bare_newline_starts_a_new_line_and_does_not_exit(bin_path):
+    raw = run(bin_path, ["sleep:0.8", "type:line1", "key:ctrl_j", "sleep:0.3", "type:line2", "sleep:0.3"])
     assert b"Goodbye" not in raw, "裸 \\n 不应触发 Goodbye!/退出"
-    from screen import Screen
-    sc = Screen(24, 80)
-    sc.feed(raw)
-    # 提交 line1 后 REPL 仍活,line2 进了输入框(或 scrollback)。
-    # Windows/ConPTY:提交触发的请求失败重渲染与 line2 键入在 conhost 输入翻译层下时序
-    # 不稳定(line2 可能尚在 pending 未回显)。核心回归护栏是"不退出"(上面 Goodbye 断言,
-    # 三端全跑);回显断言仅 POSIX-pty 保留。
-    # 已排除自因(review-2):readInput/ReadConsoleW 缓冲全站点收敛后复验,line2 仍不可见
-    # 且不退出——非本仓输入缓冲扣字节,确为 ConPTY 层时序。
-    import sys as _sys
-    if _sys.platform != "win32":
-        assert any("line2" in sc.line_text(r) for r in range(sc.rows)), "裸 \\n 提交后 REPL 应仍接收 line2"
+    a = TTYAssert(raw)
+    a.assert_box_height(2)
+    top = a.box_top_row()
+    a.assert_line_contains(top + 1, "line1")
+    a.assert_line_contains(top + 2, "line2")
+    a.assert_box_at_bottom()
 
 
 def test_T05d_empty_submit_does_not_exit(bin_path):
-    # 回归(Bug B 直接):空 buffer 时裸 \n(空提交)→ 不退出,留 REPL 接收后续 after。
-    raw = run(bin_path, ["sleep:0.8", "raw:\\x0a", "sleep:0.3", "type:after", "sleep:0.3"])
+    raw = run(bin_path, ["sleep:0.8", "key:enter", "sleep:0.3", "type:after", "sleep:0.3"])
     assert b"Goodbye" not in raw, "空提交不应触发 Goodbye!/退出"
     from screen import Screen
     sc = Screen(24, 80)

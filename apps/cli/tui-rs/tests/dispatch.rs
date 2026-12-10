@@ -20,6 +20,7 @@ use metacodes_tui::kernel::StopReason;
 use metacodes_tui::kernel::UiResponse;
 use metacodes_tui::kernel::event::ASK_CHAT_SENTINEL;
 use metacodes_tui::kernel::event::PermissionChoice;
+use metacodes_tui::term::newline::Newline;
 use metacodes_tui::transcript::CellKind;
 use metacodes_tui::view;
 
@@ -89,11 +90,19 @@ fn newline_keys_do_not_submit() {
 }
 
 #[test]
-fn ctrl_j_submits_like_enter() {
+fn ctrl_j_starts_a_new_line_and_ctrl_m_submits() {
     let mut d = driver("");
     d.event(Event::Paste("go".into()));
     d.event(ctrl('j'));
-    assert_eq!(last(&d), (CellKind::User, "go".into()));
+    assert_eq!(d.state.composer.text(), "go\n");
+    assert!(!d.state.is_generating());
+    assert!(d.kernel.inputs.is_empty());
+
+    d.event(Event::Paste("on".into()));
+    d.event(ctrl('m'));
+    assert_eq!(last(&d), (CellKind::User, "go\non".into()));
+    assert_eq!(d.kernel.inputs, vec!["go\non".to_string()]);
+    assert_eq!(d.state.composer.text(), "");
 }
 
 #[test]
@@ -349,7 +358,23 @@ fn footer_follows_the_phase_and_the_draft() {
         view::footer_line(&d.state).to_string(),
         "  \\ + ⏎ for newline"
     );
-    d.state.shift_newline = true;
+    d.state.newline.handed = Newline::parse("ctrl-j:restart-terminal");
+    assert_eq!(
+        view::footer_line(&d.state).to_string(),
+        "  ctrl + j for newline"
+    );
+    d.state.newline.handed = Newline::parse("backslash:setup-available");
+    assert_eq!(
+        view::footer_line(&d.state).to_string(),
+        "  \\ + ⏎ for newline"
+    );
+    d.state.newline.handed = Newline::parse("shift-enter");
+    assert_eq!(
+        view::footer_line(&d.state).to_string(),
+        "  shift + ⏎ for newline"
+    );
+    d.state.newline.handed = Newline::parse("ctrl-j");
+    d.state.newline.shift_enter_works = true;
     assert_eq!(
         view::footer_line(&d.state).to_string(),
         "  shift + ⏎ for newline"
@@ -364,6 +389,106 @@ fn footer_follows_the_phase_and_the_draft() {
         view::footer_line(&d.state).to_string(),
         " ⏵⏵ accept edits on (shift+tab to cycle) · esc to interrupt"
     );
+}
+
+fn shift(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::SHIFT))
+}
+
+#[test]
+fn the_line_above_the_box_names_the_newline_key_until_the_first_message() {
+    let notice_for = |handed: &str, width: u16| {
+        let mut d = Driver::new("", width, 24, Path::new("/work/project"));
+        d.state.newline.handed = Newline::parse(handed);
+        d.notice()
+    };
+    let wide = |handed: &str| notice_for(handed, 100);
+    assert_eq!(
+        wide("ctrl-j:setup-available").as_deref(),
+        Some("ctrl + j for newline · /terminal-setup makes shift + ⏎ work here")
+    );
+    assert_eq!(
+        wide("ctrl-j:restart-terminal").as_deref(),
+        Some("ctrl + j for newline · shift + ⏎ works after you quit Terminal (⌘Q) and reopen it")
+    );
+    assert_eq!(
+        wide("backslash:vscode-remote").as_deref(),
+        Some(
+            "\\ + ⏎ for newline · shift + ⏎ needs a key binding on your local machine: /terminal-setup"
+        )
+    );
+    assert_eq!(
+        wide("ctrl-j:tmux").as_deref(),
+        Some("ctrl + j for newline · shift + ⏎ needs \"set -s extended-keys on\" in tmux")
+    );
+    assert_eq!(
+        wide("backslash:setup-available").as_deref(),
+        Some("\\ + ⏎ for newline · /terminal-setup makes shift + ⏎ work here")
+    );
+    assert_eq!(wide("ctrl-j").as_deref(), Some("ctrl + j for newline"));
+    assert_eq!(wide("backslash").as_deref(), Some("\\ + ⏎ for newline"));
+    assert_eq!(wide("shift-enter"), None);
+    assert_eq!(wide("no-such-key"), None);
+    assert_eq!(
+        notice_for("ctrl-j:restart-terminal", 80).as_deref(),
+        Some("ctrl + j for newline · quit Terminal (⌘Q) and reopen it for shift + ⏎")
+    );
+    assert_eq!(
+        notice_for("backslash:vscode-remote", 80).as_deref(),
+        Some("\\ + ⏎ for newline · shift + ⏎ needs a local key binding: /terminal-setup")
+    );
+    assert_eq!(
+        notice_for("ctrl-j:setup-available", 40).as_deref(),
+        Some("ctrl + j for newline")
+    );
+
+    let mut d = driver("");
+    assert_eq!(d.notice(), None);
+    d.state.newline.handed = Newline::parse("ctrl-j:tmux");
+    assert!(d.notice().is_some());
+    d.event(Event::Paste("hello".into()));
+    assert!(d.notice().is_some(), "typing keeps the line");
+    d.event(key(KeyCode::Enter));
+    assert_eq!(last(&d), (CellKind::User, "hello".into()));
+    assert_eq!(d.notice(), None, "gone with the first message");
+    d.event(Event::Kernel(KernelMsg::RunEnded(RunEnd::new(
+        RunOutcome::Completed,
+        None,
+    ))));
+    assert!(!d.state.is_generating());
+    assert_eq!(d.notice(), None, "and it stays gone");
+}
+
+#[test]
+fn a_shift_enter_that_arrives_proves_shift_enter_works() {
+    let mut d = driver("");
+    d.state.newline.handed = Newline::parse("ctrl-j:tmux");
+    d.event(Event::Paste("a".into()));
+    d.event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)));
+    assert_eq!(d.state.composer.text(), "a\n");
+    assert_eq!(
+        view::footer_line(&d.state).to_string(),
+        "  ctrl + j for newline"
+    );
+    assert!(d.notice().is_some());
+    d.event(Event::Key(KeyEvent::new_with_kind(
+        KeyCode::Enter,
+        KeyModifiers::SHIFT,
+        crossterm::event::KeyEventKind::Release,
+    )));
+    assert_eq!(
+        view::footer_line(&d.state).to_string(),
+        "  ctrl + j for newline",
+        "a release is not a key press"
+    );
+    d.event(shift(KeyCode::Enter));
+    assert_eq!(d.state.composer.text(), "a\n\n");
+    assert!(!d.state.is_generating());
+    assert_eq!(
+        view::footer_line(&d.state).to_string(),
+        "  shift + ⏎ for newline"
+    );
+    assert_eq!(d.notice(), None);
 }
 
 #[test]

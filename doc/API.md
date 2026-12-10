@@ -186,15 +186,16 @@ rules are in [PROGRAMMATIC_TOOL_CALLING.md](PROGRAMMATIC_TOOL_CALLING.md).
 
 ## Provider selection surface
 
-The `metacodes-bench` command (installed with the `bench/` Python package;
-`metacodes bench` now only prints how to install it) starts/opens a Bench
+The `metacodes-bench` command (installed from the standalone
+[metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench)
+repository; `metacodes bench` now only prints how to install it) starts/opens a Bench
 workbench, inspects jobs and launches Harbor trials. Its command, JSON output, HTTP launch contract
 (`suite` and `executor` in `POST /api/runs`, `GET /api/suite`,
 `/api/setup`, `/api/login` and `/api/providers`), `bench setup`, `bench provider`,
 `bench prepare`, `bench pull`, `bench monitor` (and `GET /api/monitor`,
 `POST /api/monitor/mirrors`) and
 the `bench db` evaluation-database commands are documented in
-[Bench workbench](../bench/BENCH_WORKBENCH.md). Bench is a separate program;
+[Bench workbench](https://github.com/metask-ai/metacodes-bench/blob/main/bench/BENCH_WORKBENCH.md). Bench is a separate program;
 AgentCore ABI and SDK layouts are unchanged.
 
 ### Metask device OAuth and gateway
@@ -778,16 +779,22 @@ an unpinned kernel or daemon may be absent. `metacodes terminal-setup
 or a VS Code build's `keybindings.json` after a backup, and `--restore` undoes
 it; it exits 0 when the terminal is set up or needs nothing, 1 when it left the
 terminal alone or the change failed ([TERMINAL_SETUP.md](TERMINAL_SETUP.md)).
+In the interactive prompt of both interfaces Enter and Ctrl+M submit, and
+Shift+Enter (where the terminal reports it), Ctrl+J and a `\` before Enter
+start a new line; a line feed written to the terminal is a line break, not a
+submit. Piped input and a dumb terminal are read line by line. The footer of
+both interfaces names the newline key that works in this terminal:
+`shift + ⏎ for newline` where Shift+Enter arrives as its own key, otherwise
+`ctrl + j for newline`, and `\ + ⏎ for newline` only where Ctrl+J cannot be
+counted on either ([TERMINAL_SETUP.md](TERMINAL_SETUP.md#the-footer-hint)).
 `metacodes terminal-setup --newline-state` changes nothing and prints one line,
 `<key>[:<reason>]`: the key that inserts a newline in this terminal going by its
 settings (`shift-enter`, `ctrl-j` or `backslash`) and, for the last two, what
 stands between it and Shift+Enter when something does (`setup-available`,
 `restart-terminal`, `vscode-remote`, `tmux`); with `METACODES_NO_PROBE` set or
-without a state directory it prints `backslash`
-([TERMINAL_SETUP.md](TERMINAL_SETUP.md#the-footer-hint)). `metacodes
-terminal-setup --ask-again` removes `<state root>/terminal-setup/offer.json`,
-the answers to the terminal setup question asked at startup. Either takes no
-other argument.
+without a state directory it prints `backslash`. `metacodes terminal-setup
+--ask-again` removes `<state root>/terminal-setup/offer.json`, the answers to
+the terminal setup question asked at startup. Either takes no other argument.
 `METACODES_NO_KEYBOARD_ENHANCEMENT` (any value) keeps the interactive TUI from
 turning on the Kitty keyboard protocol and xterm modifyOtherKeys in any
 terminal, and from asking the terminal about them at startup
@@ -1707,12 +1714,17 @@ When a restore reads its conversation from mutable storage, Zig hosts can supply
 `RestoredSessionState.read_after_register`. The callback loads the caller-owned
 conversation once the runtime holds its ID, before team membership is published.
 It returns `RestoredSessionState.ReadError`: `OutOfMemory`, `TranscriptNotFound`,
+`SessionAlreadyOpen`, `SessionLockFailed`,
 what reading a transcript can fail with, and SessionHost's
 `SuspendedPermissionModeMismatch` and `SuspendedModelMismatch`. A read error
 releases the ID and fails the open. SessionHost's `open(.resume)` reads this way
-so that an ID another Session of the runtime has open is `SessionAlreadyOpen`
-before anything is read: no read races the transcript and `ui_requests.json`
-that Session is writing, and no mismatch is reported from them. A team member
+and acquires `<session_dir>/session.lock` exclusively before reading persisted
+state, so that an ID another Session in the same runtime, another runtime, or
+another process holds open (including while idle between turns) fails
+immediately with `SessionAlreadyOpen` before anything is read: no read races
+the transcript and `ui_requests.json` that Session is writing, and no mismatch
+is reported from them. Read-only transcript inspection and copy/fork to a new
+session ID remain allowed while the original session is occupied. A team member
 whose suspended request refuses the reopen fails before it joins its team's
 roster, so a refused member is never listed there.
 

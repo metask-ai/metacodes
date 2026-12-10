@@ -13,6 +13,9 @@ use metacodes_tui::kernel::Call;
 use metacodes_tui::kernel::Slot;
 use metacodes_tui::kernel::event::SavedBlock;
 use metacodes_tui::kernel::event::SavedMessage;
+use metacodes_tui::term::newline::Fallback;
+use metacodes_tui::term::newline::Newline;
+use metacodes_tui::term::newline::Reason;
 use metacodes_tui::transcript::CellKind;
 
 fn driver(script: &str) -> Driver {
@@ -618,11 +621,25 @@ fn doctor_reports_the_local_setup() {
     assert_eq!(lines[2], "Permission rules: 0");
     assert_eq!(lines[3], "Config problems:  none");
     assert!(lines[4].starts_with("Keyboard:         "));
-    assert_eq!(lines[6], "Working dir:      /work/project");
+    assert_eq!(lines[5], "Newline:          \\ + ⏎");
+    assert_eq!(lines[7], "Working dir:      /work/project");
     assert_eq!(
-        lines[7],
+        lines[8],
         "Run `metacodes doctor` in a shell for the full installation check."
     );
+    let newline_line = |d: &mut common::Driver| {
+        send(d, "/doctor");
+        last(d).1.lines().nth(5).unwrap().to_string()
+    };
+    d.state.newline.handed = Newline::parse("ctrl-j:restart-terminal");
+    assert_eq!(
+        newline_line(&mut d),
+        "Newline:          ctrl + j · shift + ⏎ works after you quit Terminal (⌘Q) and reopen it"
+    );
+    d.state.newline.handed = Newline::parse("ctrl-j");
+    assert_eq!(newline_line(&mut d), "Newline:          ctrl + j");
+    d.state.newline.shift_enter_works = true;
+    assert_eq!(newline_line(&mut d), "Newline:          shift + ⏎");
 }
 
 #[test]
@@ -723,8 +740,10 @@ fn terminal_setup_runs_the_cli_subcommand() {
     let script = dir.path().join("fake-metacodes");
     common::runnable::script(
         &script,
-        "echo \"args: $*\"\necho \"home: $METACODES_HOME\"\n[ \"$2\" = \"--restore\" ] && { echo nothing to restore >&2; exit 1; }\nexit 0\n",
+        "[ \"$2\" = \"--newline-state\" ] && { cat \"$0.newline\"; exit 0; }\necho \"args: $*\"\necho \"home: $METACODES_HOME\"\n[ \"$2\" = \"--restore\" ] && { echo nothing to restore >&2; exit 1; }\nexit 0\n",
     );
+    let answer = dir.path().join("fake-metacodes.newline");
+    std::fs::write(&answer, "ctrl-j:restart-terminal\n").unwrap();
     unsafe { std::env::set_var(metacodes_tui::kernel::CLI_BIN_ENV, &script) };
     let mut d = driver("");
     d.kernel.state_root = Some(dir.path().join("state"));
@@ -739,11 +758,33 @@ fn terminal_setup_runs_the_cli_subcommand() {
             )
         )
     );
+    assert_eq!(
+        d.state.newline.handed,
+        Some(Newline::Fallback(
+            Fallback::CtrlJ,
+            Some(Reason::RestartTerminal)
+        ))
+    );
+    std::fs::write(&answer, "shift-enter\n").unwrap();
     send(&mut d, "/terminal-setup");
     assert!(last(&d).1.starts_with("args: terminal-setup\n"));
+    assert_eq!(d.state.newline.handed, Some(Newline::ShiftEnter));
+    std::fs::write(&answer, "ctrl-j:setup-available\n").unwrap();
     send(&mut d, "/terminal-setup restore");
     assert_eq!(last(&d).0, CellKind::ResultDanger);
     assert!(last(&d).1.ends_with("nothing to restore"));
+    assert_eq!(
+        d.state.newline.handed,
+        Some(Newline::ShiftEnter),
+        "a run that failed changed nothing to ask about"
+    );
+    std::fs::write(&answer, "usage: metacodes terminal-setup\n").unwrap();
+    send(&mut d, "/terminal-setup status");
+    assert_eq!(
+        d.state.newline.handed,
+        Some(Newline::ShiftEnter),
+        "an answer that is not a state is not taken"
+    );
     send(&mut d, "/terminal-setup now");
     assert_eq!(last(&d).1, "Usage: /terminal-setup [restore | status]");
     let missing = dir.path().join("no-such-metacodes");

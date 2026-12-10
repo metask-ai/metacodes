@@ -153,6 +153,7 @@ pub const core = struct {
     pub const task_store = @import("metacodes-coding").core.task_store;
     pub const session_bundle = @import("metacodes-coding").core.session_bundle;
     pub const session_import = @import("metacodes-coding").core.session_import;
+    pub const session_lock = @import("metacodes-coding").core.session_lock;
     pub const tee_backend = @import("metacodes-coding").core.tee_backend;
     pub const test_integrity = @import("metacodes-coding").core.test_integrity;
     pub const time_context = @import("metacodes-coding").core.time_context;
