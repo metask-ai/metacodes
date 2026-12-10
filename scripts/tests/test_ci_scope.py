@@ -1495,6 +1495,29 @@ class PackageScopeMainTest(unittest.TestCase):
         self.assertIn("| Component and integration test files | 1 of 2 (50%) |", report)
         self.assertIn("| #9 | packages | 1/2 |", report)
 
+    def test_replay_preserves_pre_split_bench_classification(self) -> None:
+        self.write_suite()
+        (self.repo / "tests/tty/cases/test_sample.py").write_text("def test_x(b): pass\n", encoding="utf-8")
+        self.commit("add tty case")
+        (self.repo / "bench/harbor/store/ingest.py").parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / "bench/harbor/store/ingest.py").write_text("x = 1\n", encoding="utf-8")
+        self.commit("bench only (#1372)")
+        bench_only = self.git("rev-parse", "HEAD").strip()
+        (self.repo / "bench/harbor/store/ingest.py").write_text("x = 2\n", encoding="utf-8")
+        self.edit("README.md")
+        self.commit("bench and docs (#1373)")
+        bench_docs = self.git("rev-parse", "HEAD").strip()
+
+        rows = ci_scope.replay(self.repo, [bench_only, bench_docs], None, False)
+        self.assertEqual([scope for _, _, scope, _, _ in rows], ["bench", "bench"])
+        replayed = ci_scope.replay_tests(self.repo, [bench_only, bench_docs], None, True)
+        self.assertEqual(
+            [(row.scope, row.suite_tests, row.suite_total, row.tty_cases, row.tty_total) for row in replayed],
+            [("bench", 0, 2, 0, 1), ("bench", 0, 2, 0, 1)],
+        )
+        live = self.run_main("--event", "pull_request", "--base", "HEAD^1")
+        self.assertEqual(live["scope"], "full")
+
     def test_tty_domains_output_and_malformed_manifest_fail_open(self) -> None:
         (self.repo / "tests/tty/cases/test_mcp_startup.py").write_text("def test_x(b): pass\n", encoding="utf-8")
         (self.repo / ci_scope.TTY_DOMAINS).write_text(json.dumps({

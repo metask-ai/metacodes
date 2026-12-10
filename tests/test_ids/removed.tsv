@@ -707,7 +707,7 @@ zig:U2 S1: toggleVim 翻转 config.vim_mode 返回新值	/vim and the REPL's vim
 py:BenchBoundaryTest.test_bench_and_the_rest_of_the_repository_do_not_reach_into_each_other	bench/ moved to its own repository (metask-ai/metacodes-bench); the Bench boundary guard and CI scope no longer live in metacodes.
 py:BenchBoundaryTest.test_bench_cannot_read_kernel_source_through_path_literals	bench/ moved to its own repository (metask-ai/metacodes-bench); the Bench boundary guard and CI scope no longer live in metacodes.
 py:BenchBoundaryTest.test_every_crossing_is_found	bench/ moved to its own repository (metask-ai/metacodes-bench); the Bench boundary guard and CI scope no longer live in metacodes.
-py:BenchFeatureContractTest.test_every_feature_flag_is_one_metacodes_parses	bench/ moved to its own repository (metask-ai/metacodes-bench); the Bench feature contract test moved with it.
+py:BenchFeatureContractTest.test_every_feature_flag_is_one_metacodes_parses	bench/ moved to metask-ai/metacodes-bench; replaced by BenchConsumerContractTest against tests/contract/bench_consumer.json.
 py:VerdictTest.test_bench_skips_each_platform_only_on_an_explicit_scope	bench/ moved to its own repository (metask-ai/metacodes-bench); the bench CI scope was removed from ci_scope.py and ci_pool_plan.py.
 py:ClassifyTest.test_the_bench_platform_is_the_bench_scope	bench/ moved to its own repository (metask-ai/metacodes-bench); the bench CI scope was removed from ci_scope.py.
 py:ClassifyTest.test_a_bench_change_runs_the_bench_suites_in_every_scope	bench/ moved to its own repository (metask-ai/metacodes-bench); the bench CI scope was removed from ci_scope.py.

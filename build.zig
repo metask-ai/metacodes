@@ -2552,6 +2552,7 @@ pub fn build(b: *std.Build) void {
     const http_answer_test_cmd = checks_outputs.http_answer_test_cmd;
     const keep_server_open_test_cmd = checks_outputs.keep_server_open_test_cmd;
     const tty_kernel_equivalents_test_cmd = checks_outputs.tty_kernel_equivalents_test_cmd;
+    const bench_consumer_contract_test_cmd = checks_outputs.bench_consumer_contract_test_cmd;
     const model_name_test_cmd = checks_outputs.model_name_test_cmd;
     const test_ids_check_cmd = checks_outputs.test_ids_check_cmd;
     const gate_fmt = b.addFmt(.{ .paths = &.{ "build.zig", "build", "src", "apps", "packages", "tests" }, .check = true });
@@ -2595,6 +2596,7 @@ pub fn build(b: *std.Build) void {
     gate_static_step.dependOn(&http_answer_test_cmd.step);
     gate_static_step.dependOn(&keep_server_open_test_cmd.step);
     gate_static_step.dependOn(&tty_kernel_equivalents_test_cmd.step);
+    gate_static_step.dependOn(&bench_consumer_contract_test_cmd.step);
     gate_static_step.dependOn(&model_name_test_cmd.step);
     gate_static_step.dependOn(&test_ids_check_cmd.step);
     gate_static_step.dependOn(&gate_diff_check.step);

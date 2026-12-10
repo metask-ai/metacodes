@@ -1471,6 +1471,7 @@ def run_local(root: Path, scope: str, selection: Selection, zig: str, scripts: S
 
 
 SUBJECT_PR = re.compile(r"\(#(\d+)\)\s*$")
+REPLAY_BENCH_PREFIX = "bench/"
 
 
 def _replay_decision(root: Path, commit: str, rules: Optional[str], cleared: bool, release_sources: Sequence[str]
@@ -1482,10 +1483,17 @@ def _replay_decision(root: Path, commit: str, rules: Optional[str], cleared: boo
         found = load_layout(read, parts)
         return found.cleared() if cleared else found
 
+    all_changes: List[Change] = []
+    bench_changes: List[Change] = []
     observed: List[Change] = []
 
     def changes(base: str, candidate: Optional[str]) -> Sequence[Change]:
-        observed.extend(changed_paths(root, base, candidate))
+        all_changes.extend(changed_paths(root, base, candidate))
+        for change in all_changes:
+            if change[1].startswith(REPLAY_BENCH_PREFIX):
+                bench_changes.append(change)
+            else:
+                observed.append(change)
         return observed
 
     def protocol_change(base: str, candidate: Optional[str]) -> bool:
@@ -1501,6 +1509,27 @@ def _replay_decision(root: Path, commit: str, rules: Optional[str], cleared: boo
 
     scope, reason = decide("merge_group", f"{commit}^1", commit, changes, protocol_change, release_sources, layout,
                            requirement=requirement)
+    if bench_changes:
+        if any(status not in ("A", "M", "D") for status, _ in bench_changes):
+            return ("full", "full scope: a path changed type or has an unknown Git status", all_changes, layout, None)
+        if not observed:
+            shown = _shown([path for _, path in all_changes])
+            return (
+                "bench",
+                f"bench scope: only pre-split bench platform files changed ({shown}); unrelated suites and TTY are skipped",
+                all_changes,
+                layout,
+                None,
+            )
+        if scope == "docs":
+            shown = _shown([path for _, path in all_changes])
+            return (
+                "bench",
+                f"bench scope: only pre-split bench platform files and documentation changed ({shown}); unrelated suites and TTY are skipped",
+                all_changes,
+                layout,
+                None,
+            )
     return scope, reason, observed, layout, needed[-1] if needed else None
 
 
@@ -1558,8 +1587,12 @@ def tests_run(root: Path, commit: str, scope: str, observed: Sequence[Change], l
         coverage = read_optional_tty_coverage(root, commit, coverage_rev) if narrowed else None
     except Exception:
         coverage = None
-    chosen = select(scope, observed, found, release_sources, tty_domains if narrowed else None, requirement,
-                    graph if closures else None, coverage)
+    if scope == "bench":
+        chosen = Selection(suites=False, tty=False, sdk=False, units=False,
+                           integration=False, product=False, release=False, offline_eval=False)
+    else:
+        chosen = select(scope, observed, found, release_sources, tty_domains if narrowed else None, requirement,
+                        graph if closures else None, coverage)
     inline_total, inline_tests = inline_test_counts(graph, chosen) if graph else (0, 0)
     skipped = set(chosen.skip_tests)
     suite_tests = sum(len([test for test in inventories.get(suite, ()) if test not in skipped])
