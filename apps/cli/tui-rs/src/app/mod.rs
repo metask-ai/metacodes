@@ -758,12 +758,13 @@ fn changes_metask_sign_in(effect: &Effect) -> bool {
 }
 
 fn settle_offers_first(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
-    if fx.iter().any(|e| matches!(e, Effect::RefreshOffers)) {
-        state.offers_refreshing = true;
-    }
-    if fx.iter().any(changes_metask_sign_in) {
-        state.gateway_list.sign_in_changed();
-        state.offers_refreshed_at = None;
+    for effect in &fx {
+        if matches!(effect, Effect::RefreshOffers) {
+            state.offers_refreshing = true;
+        } else if changes_metask_sign_in(effect) {
+            state.gateway_list.sign_in_changed(state.offers_refreshing);
+            state.offers_refreshed_at = None;
+        }
     }
     if !state.offers_refreshing || state.offers_wait_shown || !fx.iter().any(waits_for_offers) {
         return fx;

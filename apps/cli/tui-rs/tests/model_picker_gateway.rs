@@ -352,3 +352,93 @@ fn signing_out_of_another_provider_keeps_the_gateways_list() {
     assert_eq!(status(&d), Status::Ready);
     assert!(again.contains("glm-5.3"), "{again}");
 }
+
+const SIGNED_OUT: &str = r#"{"provider":"metask","known":true,"removed":{"session":true,"auth_file":false,"key":false},"revocation":"revoked","default_cleared":false,"api_key_env":false}"#;
+
+#[test]
+fn a_list_that_arrives_after_the_sign_out_does_not_stand_for_a_later_sign_in() {
+    let (mut d, _dir) = driver(&["metask"], SIGN_IN);
+    d.kernel.offers = Some(listing(None, &[built_in()]));
+    d.kernel.refreshed_offers = Some(listing(Some(("listed", None)), &[from_gateway()]));
+    open_model(&mut d);
+    until_the_gateway_answers(&mut d, key(KeyCode::Esc));
+    d.kernel
+        .json
+        .insert(Slot::AuthLogout, Ok(SIGNED_OUT.into()));
+    until_the_gateway_answers(&mut d, Event::Paste("/logout".into()));
+    until_the_gateway_answers(&mut d, key(KeyCode::Enter));
+    assert_eq!(d.kernel.refreshes, 1);
+    gateway_answers(&mut d);
+    let before = d.kernel.refreshes;
+    let again = open_model(&mut d);
+    assert_eq!(d.kernel.refreshes, before + 1, "{again}");
+    assert_eq!(status(&d), Status::Loading);
+    assert!(!again.contains("Claude"), "{again}");
+    let listed = gateway_answers(&mut d);
+    assert!(listed.contains("glm-5.3"), "{listed}");
+    d.event(key(KeyCode::Esc));
+    let held = open_model(&mut d);
+    assert_eq!(d.kernel.refreshes, before + 1);
+    assert!(held.contains("glm-5.3"), "{held}");
+}
+
+const NOT_SIGNED_IN: &str = "not signed in";
+
+#[test]
+fn a_sign_in_the_kernel_answers_not_signed_in_for_is_said_instead_of_the_built_in_models() {
+    let (mut d, _dir) = driver(&["metask", "deepseek"], SIGN_IN);
+    d.kernel.offers = Some(listing(None, &[built_in(), deepseek()]));
+    d.kernel.refreshed_offers = Some(listing(
+        Some(("not_signed_in", None)),
+        &[built_in(), deepseek()],
+    ));
+    open_model(&mut d);
+    let unread = gateway_answers(&mut d);
+    assert_eq!(status(&d), Status::Ready);
+    assert!(unread.contains("DeepSeek Flash"), "{unread}");
+    assert!(!unread.contains("Claude"), "{unread}");
+    let said = unread.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        said.contains(&format!(
+            "Metask's model list could not be read ({NOT_SIGNED_IN}) · ctrl+r retries"
+        )),
+        "{unread}"
+    );
+}
+
+#[test]
+fn with_only_a_sign_in_the_kernel_answers_not_signed_in_for_the_picker_says_so() {
+    let (mut d, _dir) = driver(&["metask"], SIGN_IN);
+    d.kernel.offers = Some(listing(None, &[built_in()]));
+    d.kernel.refreshed_offers = Some(listing(Some(("not_signed_in", None)), &[built_in()]));
+    open_model(&mut d);
+    let unread = gateway_answers(&mut d);
+    assert_eq!(status(&d), Status::Failed);
+    assert_eq!(
+        unread.lines().collect::<Vec<_>>(),
+        vec![
+            "  Model (catalog unavailable)".to_string(),
+            "  the model list could not be read".to_string(),
+            format!("  Metask did not list its models: {NOT_SIGNED_IN}"),
+            "  ctrl+r retry · esc cancel".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn not_signed_in_beside_a_metask_key_lists_the_keys_models_and_says_so() {
+    let (mut d, _dir) = driver(&["metask"], SIGN_IN_AND_KEY);
+    d.kernel.offers = Some(listing(None, &[built_in()]));
+    d.kernel.refreshed_offers = Some(listing(Some(("not_signed_in", None)), &[built_in()]));
+    open_model(&mut d);
+    let unread = gateway_answers(&mut d);
+    assert_eq!(status(&d), Status::Ready);
+    assert!(unread.contains("Claude Opus 4.6"), "{unread}");
+    let said = unread.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        said.contains(&format!(
+            "Metask's model list could not be read ({NOT_SIGNED_IN}); the built-in one is shown · ctrl+r retries"
+        )),
+        "{unread}"
+    );
+}

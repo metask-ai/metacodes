@@ -1660,6 +1660,29 @@ impl Screen {
     fn event(&mut self, s: &mut Started, event: metacodes_tui::app::Event) {
         let fx = metacodes_tui::app::dispatch(&mut self.state, event, Instant::now());
         metacodes_tui::app::run::apply_all(&mut self.state, fx, s.kernel(), &mut self.pending);
+        while !self.pending.after_frame.is_empty() {
+            let held = std::mem::take(&mut self.pending.after_frame);
+            metacodes_tui::app::run::apply_all(
+                &mut self.state,
+                held,
+                s.kernel(),
+                &mut self.pending,
+            );
+        }
+    }
+
+    fn key(&mut self, s: &mut Started, code: crossterm::event::KeyCode) {
+        use crossterm::event::KeyEvent;
+        use crossterm::event::KeyModifiers;
+        self.event(
+            s,
+            metacodes_tui::app::Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+        );
+    }
+
+    fn submit(&mut self, s: &mut Started, line: &str) {
+        self.event(s, metacodes_tui::app::Event::Paste(line.into()));
+        self.key(s, crossterm::event::KeyCode::Enter);
     }
 
     fn open_model(&mut self, s: &mut Started) -> String {
@@ -1811,5 +1834,120 @@ fn a_metask_api_key_without_a_sign_in_lists_its_built_in_models_at_once() {
         assert!(after.contains("Claude Opus 4.6"), "{after}");
         assert!(!after.contains("could not be read"), "{after}");
         no_secret_in(&format!("{at_once}{after}"));
+    });
+}
+
+fn until_the_list_is_asked_of(gateway: &MockProvider) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while model_list_requests(gateway) == 0 {
+        assert!(Instant::now() < deadline, "the list download never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_gateway_list_that_arrives_after_the_sign_out_does_not_stand_for_a_later_sign_in() {
+    locked(|| {
+        forget_the_gateway_list_this_process_holds();
+        let first = MockProvider::start(vec![Step::LateJson(
+            Duration::from_millis(1500),
+            GATEWAY_MODELS.into(),
+        )]);
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .file("oauth/metask.json", &signed_in_to(&first).to_string())
+            .start();
+        let mut screen = Screen::on(&mut s);
+        screen.open_model(&mut s);
+        until_the_list_is_asked_of(&first);
+        screen.key(&mut s, crossterm::event::KeyCode::Esc);
+        screen.submit(&mut s, "/logout");
+        let late = screen.gateway_answers(&mut s);
+        assert_eq!(late, "");
+        assert!(!s.boot.sandbox.state.join("oauth/metask.json").exists());
+        let second = MockProvider::start(vec![Step::LateJson(
+            Duration::from_millis(1500),
+            GATEWAY_MODELS.into(),
+        )]);
+        write(
+            &s.boot.sandbox.state.join("oauth/metask.json"),
+            &signed_in_to(&second).to_string(),
+        );
+        let waiting = screen.open_model(&mut s);
+        assert!(!waiting.contains(BUILT_IN_METASK_MODEL), "{waiting}");
+        assert!(
+            waiting.contains("Asking Metask for the models your account can use…"),
+            "{waiting}"
+        );
+        let listed = screen.gateway_answers(&mut s);
+        assert_eq!(model_list_requests(&second), 1);
+        assert!(listed.contains("glm-5.3"), "{listed}");
+        assert!(!listed.contains(BUILT_IN_METASK_MODEL), "{listed}");
+        no_secret_in(&format!("{waiting}{listed}"));
+    });
+}
+
+const NOT_SIGNED_IN: &str = "not signed in";
+
+#[test]
+fn a_session_file_the_kernel_answers_not_signed_in_for_is_said_instead_of_the_built_in_models() {
+    locked(|| {
+        forget_the_gateway_list_this_process_holds();
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .file(
+                "oauth/metask.json",
+                &json!({"access_token": "tok-session-8888"}).to_string(),
+            )
+            .start();
+        let mut screen = Screen::on(&mut s);
+        let waiting = screen.open_model(&mut s);
+        assert!(!waiting.contains(BUILT_IN_METASK_MODEL), "{waiting}");
+        let unread = screen.gateway_answers(&mut s);
+        assert!(unread.contains("deepseek"), "{unread}");
+        assert!(!unread.contains(BUILT_IN_METASK_MODEL), "{unread}");
+        let said = unread.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            said.contains(&format!(
+                "Metask's model list could not be read ({NOT_SIGNED_IN}) · ctrl+r retries"
+            )),
+            "{unread}"
+        );
+        no_secret_in(&format!("{waiting}{unread}"));
+    });
+}
+
+#[test]
+fn a_metask_gateway_that_never_answers_its_tls_handshake_ends_the_pickers_wait() {
+    locked(|| {
+        forget_the_gateway_list_this_process_holds();
+        let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = silent.local_addr().expect("address").port();
+        let mut session = signed_in_to(&MockProvider::start(Vec::new()));
+        session["gateway_url"] = json!(format!("https://127.0.0.1:{port}"));
+        let mut s = Boot::new()
+            .file("oauth/metask.json", &session.to_string())
+            .file(
+                "auth.json",
+                &json!({"selected_model": "glm-5.3"}).to_string(),
+            )
+            .start();
+        let mut screen = Screen::on(&mut s);
+        let waiting = screen.open_model(&mut s);
+        assert!(waiting.contains("loading models…"), "{waiting}");
+        let asked = Instant::now();
+        let failed = screen.gateway_answers(&mut s);
+        assert!(asked.elapsed() < Duration::from_secs(15), "{failed}");
+        assert!(
+            failed.contains("Metask did not list its models: no answer in time"),
+            "{failed}"
+        );
+        assert!(failed.contains("ctrl+r retry"), "{failed}");
+        assert!(!failed.contains(BUILT_IN_METASK_MODEL), "{failed}");
+        drop(silent);
     });
 }
