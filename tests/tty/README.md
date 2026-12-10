@@ -43,6 +43,30 @@ TTY_SKIP_MODEL=1 python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-
 `TTY_SKIP_MODEL=1` 是离线跑法:打真实模型的用例(`test_e2e_*`、`test_generating`、
 `test_slash_menu` 的 T17/T19)经 `e2e_helpers.require_model()` 报 skip,不计为通过。
 
+**继承来的信号设置**:POSIX 上被测程序在 exec 之前,所有信号恢复默认处理、信号屏蔽字清空
+(`tty_driver.reset_inherited_signals`;`_run_posix` 和用例里自己 `pty.fork` 的 `_cli` 都调它),
+和从一个登录 shell 里启动一样。套件因此不随启动它的环境变:`nohup` 或某些 agent 起的命令继承到
+被忽略的 SIGHUP,metacodes 照 `nohup` 的语义不装处理器,关掉终端后它不退出,用例等满 15 秒才失败;
+继承到被屏蔽的 SIGCONT,程序收不到它,`fg` 之后终端留在 canonical 模式,输入框是空的。Python 自己
+在启动时忽略的 SIGPIPE、SIGXFSZ 也一并恢复默认。Windows 的 ConPTY 后端没有可继承的信号设置,不受影响。
+
+自检在 `cases/test_pty_driver.py`(另有一条在 `cases/test_custom_providers.py`,查两个 `_cli`):
+它们自己起一个忽略并屏蔽了一批信号的 Python 进程,再从里面跑驱动,平时的环境下就能跑:
+
+```bash
+python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug -k the_runner_inherited
+```
+
+要在这样的环境里跑别的用例或整套,用同样的办法包一层(这里是忽略 SIGHUP、屏蔽 SIGCONT):
+
+```bash
+python3 -c 'import os, signal, sys
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGCONT])
+os.execvp(sys.argv[1], sys.argv[1:])' \
+  python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug -k test_terminal_compat
+```
+
 **CI**:`.github/workflows/ci.yml` 的 `TTY (Linux)` 按上面的命令跑离线全套;`TTY (Windows)`
 跑 `zig build windows:tty -Dtarget=x86_64-windows-gnu`(ConPTY,需 `pip install pywinpty`)。
 在此之前套件不在任何 workflow 里,12 个 agent 树用例挂了几周没人发现(#218、#222)。
@@ -88,6 +112,8 @@ python3 tests/tty/coverage.py collect --bin zig-out/bin/metacodes-debug --jobs 4
   程序退出(读到 EOF 就返回,N 只是上限)。默认是等;只有 `test_terminal_setup_offer` 里先遇到提问或跑子命令的
   那几处、和 `test_pty_driver` 里测这个开关的一条传了 False。开关是显式参数而不是“第一个事件是 `wait:` 就不等”:
   现有用例几乎都以 `READY`(一个 `wait:`)开头,按事件猜会把它们的首帧检查一起去掉。
+  用例怎么结束,ConPTY 后端都会停掉它起的程序:正常返回、首帧超时、某个事件判用例失败、被打断,走的是同一处清理
+  (`_stop_console`),和 POSIX 后端结束时杀掉并回收子进程是一回事。
   **等待语义(事件+上限结合)**:`sleep:N` 是 settle 睡眠——至多 N 秒,输出流静默 0.8s 即提前返回
   (生成/工具执行期 spinner 每 100ms 重画,流不静默 → 静默 ⇔ turn 结束/等输入,N 只是最坏兜底);
   逐帧时序断言、"N 秒内不出现 X"类否定窗口必须用 `strictsleep:N`(睡满);已知等待内容时用

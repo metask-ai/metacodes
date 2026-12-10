@@ -78,6 +78,7 @@ KEY_GAP = 0.03
 # 用例里等屏幕条件的上限。成功路径命中即返回,上限给足不增加耗时;只有失败路径等满,
 # 然后由用例的断言给出屏幕 diff。
 WAIT_S = 20
+FIRST_FRAME_S = 10.0
 
 
 def wait_for(pattern, timeout=WAIT_S):
@@ -581,7 +582,8 @@ def run(bin_path, key_events, term_size=(24, 80), env=None,
                          程序的 DSR 6n;N 秒内 TEXT 没上屏或程序没发查询则抛 AssertionError
       "resize-now:RxC"   改窗口后只收 20ms(resize: 收 0.2s):把 resize 塞进一个按键序列的字节之间
       "signal:stopcont"  POSIX-only: stop and continue the child process
-      "signal:stopcont:cooked"  同上,停住期间把 pty 改回 canonical(像 shell 那样)
+      "signal:stopcont:cooked"  同上,停住期间把 pty 改回 canonical(像 shell 那样);SIGCONT 之后等到
+                         程序把 pty 改出 canonical 才返回,WAIT_S 秒内没改则抛 AssertionError
       "signal:NAME"      POSIX-only: send SIGNAME (HUP, TERM, KILL) to the child;
                          "signal:HUP+0.02+HUP" sends several, sleeping the given seconds between
     """
@@ -616,24 +618,39 @@ def arrival_time(timeline, raw, needle, last=False):
     return None
 
 
-def _set_child_canonical(pid):
-    """What a job-control shell may leave behind while the child is stopped:
-    canonical input with signals, but no echo (so a test cannot mistake the
-    line discipline's own echo for the application's redraw)."""
-    import termios
+def reset_inherited_signals():
+    import signal
+    for sig in signal.valid_signals():
+        if sig in (signal.SIGKILL, signal.SIGSTOP):
+            continue
+        try:
+            signal.signal(sig, signal.SIG_DFL)
+        except (OSError, ValueError):
+            continue
+    signal.pthread_sigmask(signal.SIG_SETMASK, [])
+
+
+def _open_child_terminal(pid):
     name = subprocess.run(["ps", "-o", "tty=", "-p", str(pid)],
                           capture_output=True, text=True, check=True).stdout.strip()
     if not name or name in ("?", "??"):
         raise RuntimeError(f"child {pid} has no controlling terminal")
-    slave = os.open("/dev/" + name, os.O_RDWR | os.O_NOCTTY)
-    try:
-        attrs = termios.tcgetattr(slave)
-        attrs[0] |= termios.ICRNL
-        attrs[3] |= termios.ICANON | termios.ISIG | termios.IEXTEN
-        attrs[3] &= ~termios.ECHO
-        termios.tcsetattr(slave, termios.TCSANOW, attrs)
-    finally:
-        os.close(slave)
+    return os.open("/dev/" + name, os.O_RDWR | os.O_NOCTTY)
+
+
+def _set_canonical(terminal):
+    """What a job-control shell may leave behind while the child is stopped:
+    canonical input with signals, but no echo (so a test cannot mistake the
+    line discipline's own echo for the application's redraw)."""
+    attrs = termios.tcgetattr(terminal)
+    attrs[0] |= termios.ICRNL
+    attrs[3] |= termios.ICANON | termios.ISIG | termios.IEXTEN
+    attrs[3] &= ~termios.ECHO
+    termios.tcsetattr(terminal, termios.TCSANOW, attrs)
+
+
+def _is_canonical(terminal):
+    return bool(termios.tcgetattr(terminal)[3] & termios.ICANON)
 
 
 def _run_posix(bin_path, key_events, term_size, full_env,
@@ -652,6 +669,7 @@ def _run_posix(bin_path, key_events, term_size, full_env,
             if base_url:
                 # 死端口兜底:即便 NO_PROBE 失效,网络调用也立即 refused 不 hang。
                 argv += ["--base-url", base_url]
+            reset_inherited_signals()
             os.execv(bin_path, argv)
         except OSError:
             os._exit(127)
@@ -718,9 +736,21 @@ def _run_posix(bin_path, key_events, term_size, full_env,
         stopped, status = os.waitpid(pid, os.WUNTRACED)
         if stopped != pid or not os.WIFSTOPPED(status):
             raise RuntimeError("child did not stop for signal:stopcont")
-        if cooked:
-            _set_child_canonical(pid)
-        os.kill(pid, signal.SIGCONT)
+        if not cooked:
+            os.kill(pid, signal.SIGCONT)
+            return
+        terminal = _open_child_terminal(pid)
+        try:
+            _set_canonical(terminal)
+            os.kill(pid, signal.SIGCONT)
+            deadline = time.monotonic() + WAIT_S
+            while _is_canonical(terminal):
+                if cap.eof or time.monotonic() >= deadline:
+                    raise AssertionError(
+                        f"the program left its terminal in canonical mode for {WAIT_S}s after SIGCONT")
+                cap._pump(0.02)
+        finally:
+            os.close(terminal)
 
     def send_signal(spec):
         import signal
@@ -786,6 +816,17 @@ def _reap(pid, timeout):
         time.sleep(0.05)
 
 
+def _stop_console(proc):
+    try:
+        if proc.terminate(force=True):
+            return
+        deadline = time.monotonic() + EXIT_GRACE
+        while proc.isalive() and time.monotonic() < deadline:
+            time.sleep(0.05)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _run_windows(bin_path, key_events, term_size, full_env,
                  permission, base_url, cwd, startup_drain, per_key_drain, extra_args=None, resizes=None,
                  await_first_frame=True):
@@ -804,59 +845,58 @@ def _run_windows(bin_path, key_events, term_size, full_env,
         argv += ["--base-url", base_url]
 
     proc = PtyProcess.spawn(argv, cwd=(cwd or None), env=full_env, dimensions=(rows, cols))
-    sock = proc.fileobj
-    kfilter = _KeepaliveFilter()
-
-    def read_once(slice_s):
-        r, _, _ = _select.select([sock], [], [], slice_s)
-        if not r:
-            return b""
-        try:
-            data = sock.recv(8192)
-        except OSError:
-            return None
-        if not data:
-            return None
-        return kfilter.feed(data)  # 整片是 keepalive 时返回 b"" → 不算新字节,不打破静默
-
-    cap = _Capture(read_once, rows, cols, resizes=resizes)
-
-    def write(b):
-        # PtyProcess.write 收 str(内部 utf-8 编码)。type: 的 CJK 字节按 utf-8 还原;
-        # SPECIAL/raw 是 ASCII/ESC 字节,latin-1 兜底。
-        try:
-            s = b.decode("utf-8")
-        except UnicodeDecodeError:
-            s = b.decode("latin-1")
-        try:
-            proc.write(s)
-        except Exception:  # noqa: BLE001
-            pass
-
-    def set_size(r2, c2):
-        try:
-            proc.setwinsize(r2, c2)
-        except Exception:  # noqa: BLE001
-            pass
-
-    cap.drain(startup_drain)
-    # ConPTY + debug 二进制启动明显慢于 POSIX(实测首帧 ~2-3s):固定 startup_drain 会
-    # 抓到 0 字节假失败。自适应:未见首个完整帧(show-cursor 标记)就继续等,上限 10s。
-    # renderFrameInner 每画完一帧输入框都发 ESC[?25h,而欢迎横幅(也含 `╭`)在进 raw
-    # 模式之前就打印,不能当就绪信号。
-    if await_first_frame:
-        deadline = time.time() + 10.0
-        while b"\x1b[?25h" not in cap.out and time.time() < deadline:
-            cap.drain(0.3)
-        if b"\x1b[?25h" not in cap.out:
-            raise AssertionError("TUI 首帧在 10s 内未出现(可能被网络/MCP/KG 初始化阻塞)")
-    # 键间 drain 同理放宽下限(0.25s 在 ConPTY 下常抓不到该键引发的重画)。
-    _drive(key_events, write, cap, set_size, max(per_key_drain, 0.4))
-
-    cap.finish()
-    cap.out.extend(kfilter.flush())
     try:
-        proc.terminate(force=True)
-    except Exception:  # noqa: BLE001
-        pass
-    return bytes(cap.out)
+        sock = proc.fileobj
+        kfilter = _KeepaliveFilter()
+
+        def read_once(slice_s):
+            r, _, _ = _select.select([sock], [], [], slice_s)
+            if not r:
+                return b""
+            try:
+                data = sock.recv(8192)
+            except OSError:
+                return None
+            if not data:
+                return None
+            return kfilter.feed(data)  # 整片是 keepalive 时返回 b"" → 不算新字节,不打破静默
+
+        cap = _Capture(read_once, rows, cols, resizes=resizes)
+
+        def write(b):
+            # PtyProcess.write 收 str(内部 utf-8 编码)。type: 的 CJK 字节按 utf-8 还原;
+            # SPECIAL/raw 是 ASCII/ESC 字节,latin-1 兜底。
+            try:
+                s = b.decode("utf-8")
+            except UnicodeDecodeError:
+                s = b.decode("latin-1")
+            try:
+                proc.write(s)
+            except Exception:  # noqa: BLE001
+                pass
+
+        def set_size(r2, c2):
+            try:
+                proc.setwinsize(r2, c2)
+            except Exception:  # noqa: BLE001
+                pass
+
+        cap.drain(startup_drain)
+        # ConPTY + debug 二进制启动明显慢于 POSIX(实测首帧 ~2-3s):固定 startup_drain 会
+        # 抓到 0 字节假失败。自适应:未见首个完整帧(show-cursor 标记)就继续等,上限 FIRST_FRAME_S。
+        # renderFrameInner 每画完一帧输入框都发 ESC[?25h,而欢迎横幅(也含 `╭`)在进 raw
+        # 模式之前就打印,不能当就绪信号。
+        if await_first_frame:
+            deadline = time.time() + FIRST_FRAME_S
+            while b"\x1b[?25h" not in cap.out and time.time() < deadline:
+                cap.drain(0.3)
+            if b"\x1b[?25h" not in cap.out:
+                raise AssertionError(f"TUI 首帧在 {FIRST_FRAME_S:g}s 内未出现(可能被网络/MCP/KG 初始化阻塞)")
+        # 键间 drain 同理放宽下限(0.25s 在 ConPTY 下常抓不到该键引发的重画)。
+        _drive(key_events, write, cap, set_size, max(per_key_drain, 0.4))
+
+        cap.finish()
+        cap.out.extend(kfilter.flush())
+        return bytes(cap.out)
+    finally:
+        _stop_console(proc)

@@ -27,7 +27,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from tty_driver import IS_WINDOWS, READY, WAIT_S, case_tmpdir, run, wait_for  # noqa: E402
+from tty_driver import IS_WINDOWS, READY, WAIT_S, case_tmpdir, reset_inherited_signals, run, wait_for  # noqa: E402
 from asserts import TTYAssert  # noqa: E402
 from e2e_helpers import SkipTest  # noqa: E402
 
@@ -164,6 +164,7 @@ def _cli(bin_path, args, env, answers, timeout=WAIT_S):
     if pid == 0:
         os.environ.clear()
         os.environ.update(env)
+        reset_inherited_signals()
         os.execv(bin_path, [bin_path] + args)
     out = b""
     pending = list(answers)
@@ -397,6 +398,26 @@ def test_cli_helper_reports_an_exit_0_with_the_whole_output(bin_path):
     code, out = _cli(*_python("print('helper says ok')"), [])
     assert code == 0, f"exit {code}: {out!r}"
     assert b"helper says ok" in out, out
+
+
+def test_cli_helpers_start_the_child_with_default_signals_whatever_the_runner_inherited(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("_cli drives a POSIX pty")
+    import test_key_login
+    probe = _python(
+        "import signal\n"
+        "print('hup-ignored=%s blocked=%s' % (signal.getsignal(signal.SIGHUP) == signal.SIG_IGN,\n"
+        "                                    sorted(signal.pthread_sigmask(signal.SIG_BLOCK, []))))\n")
+    disposition = signal.signal(signal.SIGHUP, signal.SIG_IGN)
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGUSR1])
+    try:
+        for helper in (_cli, test_key_login._cli):
+            code, out = helper(*probe, [])
+            assert code == 0, f"exit {code}: {out!r}"
+            assert b"hup-ignored=False blocked=[]" in out, out
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        signal.signal(signal.SIGHUP, disposition)
 
 
 def test_cli_helper_reports_a_nonzero_exit_that_comes_after_the_last_line(bin_path):
