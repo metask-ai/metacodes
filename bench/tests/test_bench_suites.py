@@ -587,7 +587,7 @@ class McpForwardingTest(unittest.TestCase):
             agent.__dict__.update(
                 logs_dir=Path("/tmp/trial-x/agent"), mcp_servers=[types.SimpleNamespace(
                     name="are", transport="streamable-http", url="http://are-sidecar:8000/mcp", headers={})],
-                config_source=None, _flags=["--model", "m"], _binary="/opt/metacodes/bin/metacodes", _provider=None, _metrics_proxy=None, _teamwork=False,
+                config_source=None, _flags=["--model", "m"], _binary="/opt/metacodes/bin/metacodes-runner", _provider=None, _metrics_proxy=None, _teamwork=False,
                 _model_prices=None,
                 _account_gateway=None)
             environment = CapturingEnvironment()
@@ -601,7 +601,7 @@ class McpForwardingTest(unittest.TestCase):
         with stubbed_harbor() as agent_module:
             agent = agent_module.MetacodesAgent.__new__(agent_module.MetacodesAgent)
             agent.__dict__.update(
-                logs_dir=Path("/tmp/trial-x/agent"), mcp_servers=[], config_source=None, _flags=["--model", "m"], _binary="/opt/metacodes/bin/metacodes",
+                logs_dir=Path("/tmp/trial-x/agent"), mcp_servers=[], config_source=None, _flags=["--model", "m"], _binary="/opt/metacodes/bin/metacodes-runner",
                 _provider=None, _metrics_proxy=None, _teamwork=False, _account_gateway=None,
                 _model_prices={"m": {"input": 0.15, "output": 0.6}})
             environment = CapturingEnvironment()
@@ -614,7 +614,7 @@ class McpForwardingTest(unittest.TestCase):
             agent = agent_module.MetacodesAgent.__new__(agent_module.MetacodesAgent)
             agent.__dict__.update(
                 logs_dir=Path(tmp) / "trial-x" / "agent", mcp_servers=[], config_source=None,
-                _flags=["--model", "m"], _binary="/opt/metacodes/bin/metacodes", _provider=None, _metrics_proxy=None, _teamwork=True, _account_gateway=None,
+                _flags=["--model", "m"], _binary="/opt/metacodes/bin/metacodes-runner", _provider=None, _metrics_proxy=None, _teamwork=True, _account_gateway=None,
                 _model_prices=None)
 
             async def killed(environment, command):
@@ -628,6 +628,35 @@ class McpForwardingTest(unittest.TestCase):
         self.assertEqual(len(kept), 1)
         self.assertIn("--exclude=worktree", kept[0])
 
+    def test_agent_install_chmods_runner_and_present_optional_helpers_without_cli(self):
+        with stubbed_harbor() as agent_module, tempfile.TemporaryDirectory() as tmp:
+            bundle = linux_bundle(Path(tmp) / "agentcore")
+            (bundle / "bin" / "metacodes-fs-helper").write_bytes(b"\x7fELFhelper")
+            (bundle / "bin" / "busybox").write_bytes(b"\x7fELFbusybox")
+            atomic_json(bundle / "manifest.json", {
+                "name": "agentcore",
+                "version": "0.19.0",
+                "target": {"id": "x86_64-linux-gnu", "os": "linux"},
+            })
+            agent = agent_module.MetacodesAgent.__new__(agent_module.MetacodesAgent)
+            agent.__dict__.update(
+                _bundle=bundle,
+                _executable="metacodes-runner",
+                _binary="/opt/metacodes/bin/metacodes-runner",
+                _bundle_version="0.19.0",
+                _binary_sha256=agent_module._sha256(bundle / "bin" / "metacodes-runner"),
+                _metrics_ca=None,
+                _teamwork=False,
+            )
+            environment = CapturingEnvironment()
+            asyncio.run(agent.install(environment))
+        chmod_cmd = next(c for c in environment.agent_commands if "chmod 0755" in c)
+        self.assertIn("/opt/metacodes/bin/metacodes-runner", chmod_cmd)
+        self.assertIn("/opt/metacodes/bin/metacodes-fs-helper", chmod_cmd)
+        self.assertIn("/opt/metacodes/bin/busybox", chmod_cmd)
+        self.assertNotIn("/opt/metacodes/bin/metacodes ", chmod_cmd)
+        self.assertEqual(agent._version, "0.19.0")
+
 
 class CapturingEnvironment:
     def __init__(self):
@@ -635,6 +664,9 @@ class CapturingEnvironment:
 
     async def upload_file(self, source, target):
         self.uploads.append((str(target), Path(source).read_bytes()))
+
+    async def upload_dir(self, source, target):
+        self.uploads.append((str(target), str(source)))
 
     async def exec(self, command, cwd=None, env=None, timeout_sec=None, user=None):
         self.root_commands.append(command)
@@ -654,9 +686,11 @@ def stubbed_harbor():
     class BaseInstalledAgent:
         async def exec_as_root(self, environment, command):
             environment.agent_commands.append(command)
+            return types.SimpleNamespace(return_code=0, stdout="", stderr="")
 
         async def exec_as_agent(self, environment, command):
             environment.agent_commands.append(command)
+            return types.SimpleNamespace(return_code=0, stdout="", stderr="")
 
     modules["harbor.agents.installed.base"].BaseInstalledAgent = BaseInstalledAgent
     modules["harbor.agents.installed.base"].with_prompt_template = lambda f: f
