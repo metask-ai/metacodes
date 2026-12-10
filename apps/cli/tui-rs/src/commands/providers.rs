@@ -9,7 +9,7 @@ use crate::transcript::CellKind;
 
 pub const COMMAND: Command = Command {
     name: "providers",
-    description: "List routes; refresh or remove one",
+    description: "List routes; refresh model lists; remove a provider",
     takes_args: true,
     run,
     during_reply,
@@ -66,39 +66,53 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
     )]
 }
 
+pub const REFRESHED: &str = "Refreshed Metask's model list; /model shows it.";
+
 pub const NOT_SIGNED_IN: &str =
-    "No provider catalog to refresh: Metask is not signed in (/login metask).";
+    "Metask's model list was not refreshed: Metask is not signed in (/login metask).";
+
+pub const NOT_ASKED: &str =
+    "Metask's model list was not refreshed: the kernel did not ask Metask for it.";
+
+pub fn not_refreshed_text(reason: &str) -> String {
+    format!("Metask's model list did not refresh ({reason}); /providers refresh retries")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetaskRefresh {
+    Listed,
+    Failed(String),
+    NotSignedIn,
+    NotAsked,
+}
+
+impl MetaskRefresh {
+    pub fn read(json: &str) -> MetaskRefresh {
+        let v: serde_json::Value = serde_json::from_str(json).unwrap_or_default();
+        let refresh = &v["refresh"];
+        match refresh["outcome"].as_str() {
+            Some("listed") => MetaskRefresh::Listed,
+            Some("failed") => {
+                MetaskRefresh::Failed(refresh["reason"].as_str().unwrap_or("failed").to_string())
+            }
+            Some("not_signed_in") => MetaskRefresh::NotSignedIn,
+            _ => MetaskRefresh::NotAsked,
+        }
+    }
+}
 
 pub fn refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<Effect> {
     let json = match listed {
         Ok(json) => json,
         Err(err) => {
-            return say(
-                state,
-                CellKind::ResultDanger,
-                &format!("catalog refresh failed: {err}"),
-            );
+            return say(state, CellKind::ResultDanger, &not_refreshed_text(&err));
         }
     };
-    let v: serde_json::Value = serde_json::from_str(&json).unwrap_or_default();
-    let refresh = &v["refresh"];
-    match refresh["outcome"].as_str() {
-        Some("listed") => say(
-            state,
-            CellKind::CommandResult,
-            "Refreshed 1 provider catalog(s).",
-        ),
-        Some("failed") => {
-            let why = refresh["reason"].as_str().unwrap_or("failed");
-            say(
-                state,
-                CellKind::ResultWarn,
-                &format!(
-                    "one or more catalogs did not refresh ({why}); the previous catalog is still in use"
-                ),
-            )
-        }
-        _ => say(state, CellKind::CommandResult, NOT_SIGNED_IN),
+    match MetaskRefresh::read(&json) {
+        MetaskRefresh::Listed => say(state, CellKind::CommandResult, REFRESHED),
+        MetaskRefresh::Failed(why) => say(state, CellKind::ResultWarn, &not_refreshed_text(&why)),
+        MetaskRefresh::NotSignedIn => say(state, CellKind::CommandResult, NOT_SIGNED_IN),
+        MetaskRefresh::NotAsked => say(state, CellKind::CommandResult, NOT_ASKED),
     }
 }
 

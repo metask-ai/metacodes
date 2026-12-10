@@ -25,10 +25,32 @@ fn say(state: &mut UiState, kind: CellKind, text: &str) -> Vec<Effect> {
     vec![Effect::Redraw]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Invocation<'a> {
+    SessionStatus,
+    RunStatus(&'a str),
+    Request(&'a str),
+}
+
+pub fn parse(args: &str) -> Invocation<'_> {
+    let named = match args.strip_prefix("status") {
+        Some(rest) if rest.is_empty() || rest.starts_with([' ', '\t']) => {
+            rest.trim_matches([' ', '\t'])
+        }
+        _ => return Invocation::Request(args),
+    };
+    if named.is_empty() {
+        Invocation::SessionStatus
+    } else if named.bytes().all(|b| b.is_ascii_graphic()) {
+        Invocation::RunStatus(named)
+    } else {
+        Invocation::Request(args)
+    }
+}
+
 fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
-    if args == "status" || args.starts_with("status ") || args.starts_with("status\t") {
-        let id = args["status".len()..].trim_matches([' ', '\t']);
-        if id.is_empty() {
+    match parse(args) {
+        Invocation::SessionStatus => {
             if let Some(fx) = crate::app::teamwork::board_status(state) {
                 return fx;
             }
@@ -39,11 +61,11 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
                     &format!("No teamwork run in this session. {USAGE}"),
                 );
             };
-            return status_ask(&id);
+            status_ask(&id)
         }
-        return status_ask(id);
+        Invocation::RunStatus(id) => status_ask(id),
+        Invocation::Request(request) => crate::app::teamwork::begin(state, request),
     }
-    crate::app::teamwork::begin(state, args)
 }
 
 fn status_ask(id: &str) -> Vec<Effect> {
@@ -76,10 +98,9 @@ pub fn status_report(
 }
 
 fn during_reply(args: &str) -> DuringReply {
-    let status = args == "status" || args.starts_with("status ") || args.starts_with("status\t");
-    if status || args.is_empty() {
-        DuringReply::Now
-    } else {
-        DuringReply::AfterReply
+    match parse(args) {
+        Invocation::SessionStatus | Invocation::RunStatus(_) => DuringReply::Now,
+        Invocation::Request("") => DuringReply::Now,
+        Invocation::Request(_) => DuringReply::AfterReply,
     }
 }
