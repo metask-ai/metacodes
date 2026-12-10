@@ -1130,6 +1130,96 @@ test "#254 create {resume:true} restores the persisted conversation; /sessions/<
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, content, "remember the word PELICAN"));
 }
 
+test "L2 daemon POST /sessions/create returns 422 with upgrade diagnostic and zero disk mutations on future format_version" {
+    const a = std.testing.allocator;
+    var fx: Fixture = undefined;
+    try fx.setup(.{ .initial = 0 });
+    defer fx.deinit();
+
+    const future_id_str = "fedcba9876543210fedcba98";
+    const future_id = SessionId.fromSlice(future_id_str).?;
+    const cwd = try core.util_fs.getCwd(a);
+    defer a.free(cwd);
+    const dir = try core.transcript.sessionDir(a, .{ .path = fx.state_root }, cwd, future_id);
+    defer a.free(dir);
+    try core.util_fs.mkdirParents(dir);
+
+    const meta_bytes = "{\"format_version\":2,\"writer_product\":\"metacodes-future\",\"kernel_version\":\"2.0.0\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":1,\"title_guess\":\"hi\",\"compact_boundary\":0,\"compact_summary\":null}\n";
+    const transcript_bytes = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"future\"}]}\n";
+    {
+        const mp = try std.fs.path.join(a, &.{ dir, "meta.json" });
+        defer a.free(mp);
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = mp, .data = meta_bytes });
+        const tp = try std.fs.path.join(a, &.{ dir, "transcript.jsonl" });
+        defer a.free(tp);
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = tp, .data = transcript_bytes });
+    }
+
+    for ([_][]const u8{
+        "{\"session_id\":\"" ++ future_id_str ++ "\",\"resume\":true}",
+        "{\"session_id\":\"" ++ future_id_str ++ "\"}",
+    }) |req_body| {
+        const resp = try fx.call("POST", "/sessions/create", req_body);
+        defer a.free(resp);
+        try expectStatus(resp, "422");
+        const body = bodyOf(resp);
+        try std.testing.expect(std.mem.indexOf(u8, body, "format_version 2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "metacodes-future") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "2.0.0") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "upgrade") != null);
+    }
+
+    try fx.expectHealth(0);
+
+    var opened = try std.Io.Dir.openDirAbsolute(std.testing.io, dir, .{ .iterate = true });
+    defer opened.close(std.testing.io);
+    var it = opened.iterate();
+    var entry_count: usize = 0;
+    while (try it.next(std.testing.io)) |_| entry_count += 1;
+    try std.testing.expectEqual(@as(usize, 2), entry_count);
+
+    const mp = try std.fs.path.join(a, &.{ dir, "meta.json" });
+    defer a.free(mp);
+    const meta_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, mp, a, .limited(1 << 20));
+    defer a.free(meta_after);
+    try std.testing.expectEqualStrings(meta_bytes, meta_after);
+    const tp = try std.fs.path.join(a, &.{ dir, "transcript.jsonl" });
+    defer a.free(tp);
+    const transcript_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, tp, a, .limited(1 << 20));
+    defer a.free(transcript_after);
+    try std.testing.expectEqualStrings(transcript_bytes, transcript_after);
+
+    const v0_meta = "{\"format_version\":0,\"model\":\"m\"}\n";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = mp, .data = v0_meta });
+    for ([_][]const u8{
+        "{\"session_id\":\"" ++ future_id_str ++ "\",\"resume\":true}",
+        "{\"session_id\":\"" ++ future_id_str ++ "\"}",
+    }) |req_body| {
+        const resp = try fx.call("POST", "/sessions/create", req_body);
+        defer a.free(resp);
+        try expectStatus(resp, "500");
+    }
+    try fx.expectHealth(0);
+    const v0_meta_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, mp, a, .limited(1 << 20));
+    defer a.free(v0_meta_after);
+    try std.testing.expectEqualStrings(v0_meta, v0_meta_after);
+
+    const v2_corrupt_meta = "{\"format_version\":2,\"writer_product\":\"metacodes-future\",\"broken";
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = mp, .data = v2_corrupt_meta });
+    for ([_][]const u8{
+        "{\"session_id\":\"" ++ future_id_str ++ "\",\"resume\":true}",
+        "{\"session_id\":\"" ++ future_id_str ++ "\"}",
+    }) |req_body| {
+        const resp = try fx.call("POST", "/sessions/create", req_body);
+        defer a.free(resp);
+        try expectStatus(resp, "422");
+    }
+    try fx.expectHealth(0);
+    const v2c_meta_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, mp, a, .limited(1 << 20));
+    defer a.free(v2c_meta_after);
+    try std.testing.expectEqualStrings(v2_corrupt_meta, v2c_meta_after);
+}
+
 // ── access ──────────────────────────────────────────────────────────────────
 
 test "#254 with a token the /sessions routes need it; a refused create builds nothing" {

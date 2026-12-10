@@ -195,7 +195,7 @@ pub const Usage = struct {
     }
 };
 
-pub const Error = checkpoint.Error || error{ CheckpointPersistenceUnavailable, LegacyGoalImportUnavailable, ConstraintsUnavailable, SessionAlreadyOpen };
+pub const Error = checkpoint.Error || error{ CheckpointPersistenceUnavailable, LegacyGoalImportUnavailable, ConstraintsUnavailable, SessionAlreadyOpen, UnsupportedTranscriptFormat };
 
 pub const InputCounts = struct {
     accepted: u32 = 0,
@@ -818,6 +818,7 @@ pub const Session = struct {
         if (status == wire.STATUS_OK) return;
         refusal.set(if (diagnostic.ptr) |ptr| ptr[0..@intCast(diagnostic.len)] else "");
         if (status == wire.STATUS_LOGICAL_SESSION_CONFLICT) return error.SessionAlreadyOpen;
+        if (status == wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED) return error.UnsupportedTranscriptFormat;
         return error.Refused;
     }
 

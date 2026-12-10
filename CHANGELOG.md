@@ -11,6 +11,23 @@ status, compatibility boundaries, and entry points are defined by
 ## Unreleased
 
 - **The Bench workbench (`bench/`) moved to its own repository, [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench).** Install `metacodes-bench` from `git+https://github.com/metask-ai/metacodes-bench.git`. `metacodes bench` prints the updated install instructions and exits with status 2; Bench CI jobs and build targets have moved out of this repository.
+### Added
+
+- **Saved-session cross-version contract (`format_version = 1`):** Persisted
+  `meta.json` now records `format_version`, `writer_product`, and
+  `kernel_version` (legacy files without `format_version` are read as `1`).
+  Readers preserve unknown metadata fields, unknown message/block fields,
+  unknown `origin` values, and unknown block types verbatim across append,
+  compaction, and rollback/rewind while projecting only recognizable content to
+  models. Sessions with `format_version > 1` remain listable, viewable
+  read-only, and exportable, while continuing writes (`--resume`, `--session`,
+  AgentCore session open/restore, and `metacodes` bundle import) return a
+  distinguishable upgrade error without modifying the session directory
+  ([doc/SAVED_SESSION_CONTRACT.md](doc/SAVED_SESSION_CONTRACT.md), #1326).
+- **AgentCore ABI v1 revision 33:** Adds `RuntimeSettingsV1.writer_product`
+  (offset 104, up to 128 bytes), `STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED` (36),
+  `TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT` (8), and `format_version` /
+  `writer_product` / `kernel_version` on transcript listings (#1326).
 
 ### Changed
 

@@ -1052,6 +1052,7 @@ const HostRestore = struct {
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{dir}) catch return error.TranscriptNotFound;
         if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
         if (hosted.host.options.transcripts) {
+            try transcript.checkWritableFormat(dir, hosted.gpa);
             self.session_lock = try session_lock.SessionLock.acquire(dir);
             try transcript.loadTranscriptForResume(conversation, dir, hosted.gpa, &self.session_lock.?);
         } else {

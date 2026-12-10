@@ -21,7 +21,7 @@ fn readGoal(
 }
 
 comptime {
-    if (wire.ABI_REVISION != 32 or
+    if (wire.ABI_REVISION != 33 or
         wire.MAX_STREAM_RETRY_BUDGET_V1 != 8 or
         wire.MAX_CREDENTIAL_BYTES_V1 != 16 * 1024 or
         wire.MAX_SUBMITTED_INPUTS_V1 != 64 or
@@ -79,8 +79,11 @@ comptime {
         @intFromEnum(wire.Status.not_user_message) != 32 or
         @intFromEnum(wire.Status.message_position_compacted) != 33 or
         @intFromEnum(wire.Status.config_conflict) != 34 or
-        @intFromEnum(wire.Status.checkpoint_superseded) != 35)
-        @compileError("source-free Revision 23-27 codes must match the public contract");
+        @intFromEnum(wire.Status.checkpoint_superseded) != 35 or
+        @intFromEnum(wire.Status.transcript_format_unsupported) != 36 or
+        wire.MAX_WRITER_PRODUCT_BYTES_V1 != 128 or
+        wire.TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT != 8)
+        @compileError("source-free Revision 23-32 codes must match the public contract");
     if (@hasDecl(wire, "SessionRefreshSkillCatalogFnV1") or
         @hasField(wire.ApiV1, "session_refresh_skill_catalog"))
         @compileError("revision 24 must not expose the removed catalog refresh entry");
@@ -1389,7 +1392,7 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus(.ok, api.runtime().destroy()(runtime, &diagnostic), diagnostic);
     runtime = null;
 
-    std.debug.print("AgentCore source-free consumer: Revision 32 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions, knowledge graph status and teamwork snapshots, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
+    std.debug.print("AgentCore source-free consumer: Revision 33 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions, knowledge graph status and teamwork snapshots, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
 }
 
 /// Revision 25 (#336): one Session's provider credential, rotated twice

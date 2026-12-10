@@ -1,6 +1,6 @@
 #include <metask/agentcore.h>
 
-_Static_assert(METASK_AGENTCORE_ABI_REVISION == 32,
+_Static_assert(METASK_AGENTCORE_ABI_REVISION == 33,
                "AgentCore revision changed");
 _Static_assert(sizeof(metask_agentcore_runtime_config_v1) == 96,
                "RuntimeConfigV1 layout changed");
@@ -35,6 +35,12 @@ _Static_assert(METASK_AGENTCORE_STATUS_CONFIG_CONFLICT == 34u,
                "config conflict status changed");
 _Static_assert(METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED == 35u,
                "checkpoint superseded status changed");
+_Static_assert(METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED == 36u,
+               "transcript format unsupported status changed");
+_Static_assert(METASK_AGENTCORE_MAX_WRITER_PRODUCT_BYTES_V1 == 128ULL &&
+                   METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT == 8u &&
+                   offsetof(metask_agentcore_runtime_settings_v1, writer_product) == 104,
+               "RuntimeSettingsV1 writer_product or transcript error code changed");
 _Static_assert(offsetof(metask_agentcore_session_restore_config_v1, run_control_flags) == 32 &&
                    offsetof(metask_agentcore_session_restore_config_v1, reserved1) == 36 &&
                    offsetof(metask_agentcore_session_restore_config_v1, reserved) == 40,

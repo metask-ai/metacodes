@@ -1,0 +1,4 @@
+{"role":"user","origin":"participant","blocks":[{"type":"text","text":"Session with v1 extensions","citation":{"source":"doc.md","line":12}},{"type":"audio_clip","mime":"audio/opus","duration_ms":1200,"nested":{"channels":2}}],"trace_id":"tr-v1-01","ext_tags":["alpha","beta"]}
+{"role":"assistant","origin":"automation_bot","blocks":[{"type":"text","text":"First extended answer"},{"type":"citation_card","url":"https://example.invalid/spec","score":0.95}],"server_hint":{"tier":"fast"}}
+{"role":"user","origin":"participant","blocks":[{"type":"text","text":"second turn prompt"}],"client_seq":2}
+{"role":"assistant","origin":"participant","blocks":[{"type":"text","text":"second turn answer"},{"type":"telemetry_badge","latency_ms":42}]}

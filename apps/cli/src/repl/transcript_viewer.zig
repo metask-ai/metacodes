@@ -132,7 +132,7 @@ fn renderMessages(allocator: std.mem.Allocator, messages: anytype, th: @import("
                 },
                 // provider 私有的加密推理续传项:不可读也不是会话内容,transcript
                 // 视图不显示它(显示密文只会污染 Ctrl+O 的"渲染等效"契约)。
-                .reasoning_item => {},
+                .reasoning_item, .unknown => {},
             }
         }
         try lines.append(allocator, try allocator.dupe(u8, "")); // 空行分隔

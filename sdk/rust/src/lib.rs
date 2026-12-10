@@ -1455,7 +1455,7 @@ mod tests {
 
     #[test]
     fn revision_fifteen_layout_codes_and_host_buffer_helpers_are_exact() {
-        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 32);
+        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 33);
         assert_eq!(raw::METASK_AGENTCORE_PREVIEW_ALL, 31);
         assert_eq!(
             std::mem::size_of::<raw::metask_agentcore_runtime_settings_v1>(),
@@ -1507,6 +1507,19 @@ mod tests {
         assert_eq!(raw::METASK_AGENTCORE_STATUS_MESSAGE_POSITION_COMPACTED, 33);
         assert_eq!(raw::METASK_AGENTCORE_STATUS_CONFIG_CONFLICT, 34);
         assert_eq!(raw::METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED, 35);
+        assert_eq!(
+            raw::METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED,
+            36
+        );
+        assert_eq!(raw::METASK_AGENTCORE_MAX_WRITER_PRODUCT_BYTES_V1, 128);
+        assert_eq!(
+            raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT,
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_runtime_settings_v1, writer_product),
+            104
+        );
         assert_eq!(raw::METASK_AGENTCORE_CAPABILITY_SUPPORTED, 1);
         assert_eq!(raw::METASK_AGENTCORE_CAPABILITY_UNSUPPORTED, 2);
         assert_eq!(raw::METASK_AGENTCORE_MAX_MODEL_CAPABILITIES_V1, 256);

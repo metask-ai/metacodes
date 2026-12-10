@@ -5813,6 +5813,7 @@ fn estimateNextRequestTokens(
 fn estimateMessageTokens(m: msg.Message) usize {
     var total: usize = 8; // message 信封(role/content 括号)
     for (m.blocks) |b| {
+        if (b == .unknown) continue;
         total += 12; // block 信封(type/id 等字段)
         switch (b) {
             .text => |t| total += Conversation.estimateTokens(t),
@@ -5830,6 +5831,7 @@ fn estimateMessageTokens(m: msg.Message) usize {
             // 按密文字节。密文没有可本地推断的 token 数,取保守常量高估——
             // auto-compact 宁可早触发,绝不因低估爆窗口(与图像同一取向)。
             .reasoning_item => total += conversation_mod.REASONING_ITEM_TOKEN_ESTIMATE,
+            .unknown => unreachable,
         }
     }
     return total;

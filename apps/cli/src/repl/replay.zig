@@ -78,7 +78,7 @@ pub fn planStored(arena: std.mem.Allocator, messages: []const transcript.Message
             .image => |image| try blocks.append(arena, .{ .image = .{ .media_type = image.media_type, .data = image.data } }),
             .tool_use => |tool| try blocks.append(arena, .{ .tool_use = .{ .id = tool.id, .name = tool.name, .input = tool.input } }),
             .tool_result => |result| try blocks.append(arena, .{ .tool_result = .{ .tool_use_id = result.tool_use_id, .content = result.content, .is_error = result.is_error } }),
-            .reasoning_item => {},
+            .reasoning_item, .unknown => {},
         };
         view.* = .{
             .role = switch (message.role) {
