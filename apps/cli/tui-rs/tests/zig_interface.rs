@@ -43,11 +43,12 @@ fn the_zig_interface_is_the_metacodes_beside_the_tui_with_the_same_arguments() {
     let envs = envs(&command);
     assert!(envs.contains(&("METACODES_TUI".into(), Some("zig".into()))));
     assert!(envs.contains(&("METACODES_NO_UPDATE_CHECK".into(), Some("1".into()))));
+    assert!(envs.contains(&("METACODES_NO_TERMINAL_SETUP_OFFER".into(), Some("1".into()))));
     assert_eq!(back.command_name(), Some("metacodes-dev"));
 }
 
 #[test]
-fn a_tui_started_by_hand_still_lets_the_zig_interface_offer_its_update() {
+fn a_tui_started_by_hand_still_lets_the_zig_interface_ask_its_questions() {
     let back = HandBack::beside(Path::new("/p"), Vec::new(), None);
     let envs = envs(&back.command());
     assert_eq!(envs, vec![("METACODES_TUI".into(), Some("zig".into()))]);
@@ -98,7 +99,7 @@ fn install(with_zig: bool) -> Install {
 #[cfg(unix)]
 fn write_zig_stub(path: &Path, seen: &Path) {
     let script = format!(
-        "{{ for a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done; printf 'tui=%s\\n' \"$METACODES_TUI\"; printf 'update=%s\\n' \"$METACODES_NO_UPDATE_CHECK\"; printf 'invoked=%s\\n' \"$METACODES_INVOKED_COMMAND\"; }} > '{}'\necho zig-interface-ran\nexit 7\n",
+        "{{ for a in \"$@\"; do printf 'arg=%s\\n' \"$a\"; done; printf 'tui=%s\\n' \"$METACODES_TUI\"; printf 'update=%s\\n' \"$METACODES_NO_UPDATE_CHECK\"; printf 'setup=%s\\n' \"$METACODES_NO_TERMINAL_SETUP_OFFER\"; printf 'invoked=%s\\n' \"$METACODES_INVOKED_COMMAND\"; }} > '{}'\necho zig-interface-ran\nexit 7\n",
         seen.display()
     );
     runnable::script(path, &script);
@@ -156,18 +157,18 @@ fn an_unsupported_flag_hands_the_session_back_to_the_zig_interface_beside_the_tu
     let seen = std::fs::read_to_string(install.bin.join("seen")).unwrap();
     assert_eq!(
         seen,
-        "arg=--model\narg=m\narg=--harnessmm\narg=--lsp\narg=two words\ntui=zig\nupdate=1\ninvoked=metacodes-dev\n"
+        "arg=--model\narg=m\narg=--harnessmm\narg=--lsp\narg=two words\ntui=zig\nupdate=1\nsetup=1\ninvoked=metacodes-dev\n"
     );
 }
 
 #[cfg(unix)]
 #[test]
-fn a_tui_started_by_hand_hands_back_and_leaves_the_update_offer_on() {
+fn a_tui_started_by_hand_hands_back_and_leaves_the_launcher_questions_on() {
     let install = install(true);
     let (code, _, err) = run(&install.tui, &["--rsi"], &[]);
     assert_eq!(code, 7, "{err}");
     let seen = std::fs::read_to_string(install.bin.join("seen")).unwrap();
-    assert_eq!(seen, "arg=--rsi\ntui=zig\nupdate=\ninvoked=\n");
+    assert_eq!(seen, "arg=--rsi\ntui=zig\nupdate=\nsetup=\ninvoked=\n");
 }
 
 #[cfg(unix)]
@@ -213,7 +214,10 @@ fn an_environment_setting_only_the_zig_interface_reads_hands_the_session_back_li
                 format!("note: metacodes-tui does not read {name}; using the built-in interface\n")
             );
             let seen = std::fs::read_to_string(install.bin.join("seen")).unwrap();
-            assert_eq!(seen, "arg=--model\narg=m\ntui=zig\nupdate=\ninvoked=\n");
+            assert_eq!(
+                seen,
+                "arg=--model\narg=m\ntui=zig\nupdate=\nsetup=\ninvoked=\n"
+            );
         }
     }
 }
