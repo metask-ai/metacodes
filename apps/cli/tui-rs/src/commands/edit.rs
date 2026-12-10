@@ -7,6 +7,7 @@ pub const COMMAND: Command = Command {
     description: "Edit one of your messages and rerun from it",
     takes_args: true,
     run,
+    during_reply: super::now_without_args,
 };
 
 fn run(state: &mut UiState, args: &str) -> Vec<Effect> {

@@ -16,6 +16,7 @@ pub const COMMAND: Command = Command {
     description: "Sign in to Metask, or to a provider: /login <provider>",
     takes_args: true,
     run,
+    during_reply: super::after_reply,
 };
 
 fn say(state: &mut UiState, kind: CellKind, text: &str) -> Vec<Effect> {

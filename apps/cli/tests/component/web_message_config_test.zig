@@ -1238,6 +1238,47 @@ test "L2 web ABI session: a configured MCP server is connected through the Sessi
     try std.testing.expect(fx.providerSaw("mcp__webmock__"));
 }
 
+test "parity: /vim is no verb, so web/daemon answer it as unsupported and nothing changes" {
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var host = try DefaultRunHost.open(fx.app, false);
+    defer host.close() catch unreachable;
+    const wb = &host.resources.backend;
+    const a = std.testing.allocator;
+    const session_intent = cc.session_intent;
+
+    for (session_intent.BUILTIN_VERBS) |spec| try std.testing.expect(!std.mem.eql(u8, spec.name, "vim"));
+    const intent = session_intent.parse("/vim");
+    try std.testing.expect(intent == .skill);
+    try std.testing.expectEqualStrings("vim", intent.skill.head);
+
+    const session = host.abi.session;
+    try session.refresh();
+    const messages_before = session.message_count;
+    const cursor = wb.journal.count();
+    var svc = cc.session_service.SessionService.init(fx.app);
+    const outcome = cc.session_service.configOutcome(&svc, fx.arena.allocator(), intent);
+    try std.testing.expectEqual(cc.session_service.CommandOutcome.Kind.unhandled, outcome.kind);
+    var batch: cc.web_session.CommandBatch = .{};
+    defer batch.deinit(a);
+    cc.web_session.execAbiCommand(fx.app, &host.abi, wb, a, "/vim", &batch);
+    try std.testing.expect(!batch.run_planned);
+    try std.testing.expectEqual(@as(usize, 0), batch.inputs.items.len);
+    try session.refresh();
+    try std.testing.expectEqual(messages_before, session.message_count);
+    try std.testing.expectEqual(@as(usize, 0), fx.mock.requestCount());
+
+    const lines = (try wb.journal.waitSince(a, cursor, 1)) orelse return error.NoJournal;
+    defer {
+        for (lines) |line| a.free(line);
+        a.free(lines);
+    }
+    const unsupported = "{\"v\":1,\"type\":\"command_result\",\"data\":{\"command\":\"vim\",\"ok\":false,\"error_name\":\"CommandUnsupported\",\"message\":\"unsupported here: /vim\"}}";
+    try std.testing.expectEqual(@as(usize, 1), lines.len);
+    try std.testing.expectEqualStrings(unsupported, lines[0]);
+}
+
 test "L2 web ABI commands: edit rewinds the real history and a refused edit starts no run" {
     const a = std.testing.allocator;
     var fx: AppFixture = undefined;

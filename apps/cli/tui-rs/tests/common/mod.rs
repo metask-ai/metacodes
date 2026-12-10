@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod runnable;
+
 use std::io::Read;
 use std::io::Write;
 use std::path::Path;
@@ -583,11 +585,11 @@ impl Driver {
                     self.apply(fx);
                 }
                 Effect::SetPermissionMode(mode) => {
-                    let result = self.kernel.set_permission_mode(&mode).map(|()| mode);
+                    let result = self.kernel.set_permission_mode(&mode);
                     let now = self.state.clock;
                     let fx = metacodes_tui::app::dispatch(
                         &mut self.state,
-                        metacodes_tui::app::Event::PermissionModeSet(result),
+                        metacodes_tui::app::Event::PermissionModeSet { mode, result },
                         now,
                     );
                     self.apply(fx);
@@ -792,6 +794,7 @@ impl Driver {
                 | Effect::ExternalEdit { .. }
                 | Effect::CopySelection(_)
                 | Effect::CopyText(_)
+                | Effect::PasteClipboard
                 | Effect::OpenUrl(_) => self.terminal.push(effect),
                 Effect::Redraw
                 | Effect::RedrawNow
@@ -800,6 +803,10 @@ impl Driver {
                 | Effect::Panic => {}
             }
         }
+    }
+
+    pub fn notice(&self) -> Option<String> {
+        self.state.above_box_notice().map(|n| n.text.into_owned())
     }
 
     pub fn rows(&self) -> Vec<String> {

@@ -369,11 +369,12 @@ repository may carry, and the flow is PKCE for a public client.
   parallel). Tool calls are unbounded unless a tool timeout is configured
   (Codex entries default to 300 s); an expired call is cancelled with
   `notifications/cancelled`.
-- **Startup.** The interactive REPL shows its prompt while the servers
-  connect; the footer reads `connecting to MCP servers (n/total)`. The first
-  thing that sends a request (a message, a `/skill`, `/init` and the other
-  prompt commands, `/btw`, `/recap`, cron and `/loop` turns) waits until every
-  server has reported (the spinner reads `Connecting to MCP servers`; Esc or
+- **Startup.** Both interactive interfaces (`metacodes-tui` and the
+  built-in REPL) show the prompt while the servers connect; the footer
+  reads `connecting to MCP servers (n/total)`. The first thing that sends a
+  request (a message, a `/skill`, `/init` and the other prompt commands,
+  `/btw`, `/recap`, cron and `/loop` turns) waits until every server has
+  reported (the spinner reads `Connecting to MCP servers`; Esc or
   Ctrl+C stops waiting and the turn does not start), and only then are the
   tools registered and the tool list and system prompt built — once, so what
   the model sees never depends on how fast a server answered. Leaving the

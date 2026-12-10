@@ -7,6 +7,7 @@ pub const COMMAND: Command = Command {
     description: "Browse the conversation (Ctrl+X Ctrl+O)",
     takes_args: false,
     run,
+    during_reply: super::now,
 };
 
 fn run(state: &mut UiState, _args: &str) -> Vec<Effect> {

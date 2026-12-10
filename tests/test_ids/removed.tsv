@@ -685,6 +685,25 @@ py:ReuseTest.test_every_artifact_comes_from_that_release_with_its_digest	AgentCo
 py:ReuseTest.test_the_mode_names_the_release_that_built_it	AgentCore is released on its own under agentcore-vX.Y.Z tags, so a main-project release no longer reuses an unchanged AgentCore's artifacts; an unchanged AgentCore is not released again (PlanTest/ApplyCutTest/CutCommandTest test_*nothing_to_release).
 py:VerifyBumpTest.test_a_cut_that_reuses_agentcore_is_a_bump	a main-project cut no longer touches AgentCore, so there is no reused AgentCore to regenerate; VerifyBumpTest.test_a_generated_cut_is_a_bump covers the main cut and test_a_generated_agentcore_cut_and_reopen_are_bumps AgentCore's.
 py:VerifyBumpTest.test_a_cut_without_agentcore_takes_the_full_path	a main-project cut without AgentCore is now the generated cut itself; test_a_main_cut_leaves_agentcore_files_alone holds that it may not edit AgentCore's files and test_a_bump_of_both_products_takes_the_full_path that it may not move sdk/VERSION.
+zig:vim: h/l move cursor	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+zig:vim: 0 and $ line bounds	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+zig:vim: w/b/e word motion	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+zig:vim: x deletes char	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+zig:vim: dd deletes line	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+zig:vim: D deletes to the end of the cursor's line and keeps the lines below it (#660)	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+zig:vim: cancelPending drops a pending operator and a pending find (#660)	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+zig:vim: dw deletes word	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+zig:vim: i enters insert mode	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+zig:vim: A appends at line end + insert	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+zig:vim: yy + p duplicates	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+zig:vim: f finds char	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+zig:vim: gg goes to top, G to bottom	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+zig:vim: cw changes word + insert mode	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+zig:vim leaves the keys to an open /model picker, and takes them back when it closes (#606)	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+zig:vim INSERT mode dispatches every key but its Esc; NORMAL mode runs vim's keys and dispatches the rest (#660)	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+zig:cancelCtrlXPrefix ends a pending Ctrl+X the way any key through dispatch does (#660)	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+zig:SessionService: vim toggle → vim_changed + render	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+zig:U2 S1: toggleVim 翻转 config.vim_mode 返回新值	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
 zig:U11 parity: run Options 装配单源(web 只比 canonical 多 ui_requester)	web/session.zig webHostedOptions is deleted: web and daemon run through AgentCore ABI Sessions since #1204 and no host assembled a Run from it. What the canonical App assembly leaves to hosts is still held by "U11 parity: 过程义务门是宿主契约字段,canonical 不带(delivery_cadence 显式排除)", now against the runner's hosted_run.buildRunOptions.
 zig:U11: execLine 管线 —— prompt/宏 append + RunPlan;失败前零 mutation	The App RunPlan was removed. Real session inputs and macro blocks are covered by L2 web ABI commands: prompts and macros keep their original blocks in one request.
 zig:U11: /retry 回卷到最后一条 user;空对话 err 零 mutation	L2 web ABI commands: retry reruns the last user message without the answer it replaces, and refuses an empty history. The compact boundary regression now runs in Conversation.

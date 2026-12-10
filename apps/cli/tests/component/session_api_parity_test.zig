@@ -156,7 +156,7 @@ test "parity: web/daemon 对终端命令 /status 回答 unsupported,不当作 Sk
     }
 }
 
-test "U11 parity: execLine 在真 App 上的 config mutation 语义(mode/vim/compact)" {
+test "U11 parity: execLine 在真 App 上的 config mutation 语义(mode/compact)" {
     var fx: AppFixture = undefined;
     try fx.setup();
     defer fx.deinit();
@@ -175,11 +175,6 @@ test "U11 parity: execLine 在真 App 上的 config mutation 语义(mode/vim/com
     const bad = session_service.configOutcome(&svc, alloc, session_intent.parse("/mode not-a-mode"));
     try std.testing.expectEqual(session_service.CommandOutcome.Kind.err, bad.kind);
     try std.testing.expectEqual(core.types_mod.PermissionMode.accept_edits, app.permMode()); // 未变
-
-    // /vim 翻转(TUI 渲染留终端,状态变更单源)。
-    const vim_before = app.config.vim_mode;
-    try std.testing.expectEqual(session_service.CommandOutcome.Kind.vim_changed, session_service.configOutcome(&svc, alloc, session_intent.parse("/vim")).kind);
-    try std.testing.expect(app.config.vim_mode != vim_before);
 
     // /compact 结构化载荷(TUI/web 各自渲染同一份数据)。
     const d_compact = session_service.configOutcome(&svc, alloc, session_intent.parse("/compact"));

@@ -2,8 +2,10 @@ use std::sync::atomic::AtomicBool;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering;
 
+use windows_sys::Wdk::System::SystemServices::RtlGetVersion;
 use windows_sys::Win32::System::Console::ENABLE_PROCESSED_OUTPUT;
 use windows_sys::Win32::System::Console::ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+use windows_sys::Win32::System::Console::ENABLE_WINDOW_INPUT;
 use windows_sys::Win32::System::Console::GetConsoleCP;
 use windows_sys::Win32::System::Console::GetConsoleMode;
 use windows_sys::Win32::System::Console::GetConsoleOutputCP;
@@ -14,6 +16,10 @@ use windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE;
 use windows_sys::Win32::System::Console::SetConsoleCP;
 use windows_sys::Win32::System::Console::SetConsoleMode;
 use windows_sys::Win32::System::Console::SetConsoleOutputCP;
+use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+
+use super::console_mouse;
+use super::console_mouse::InputMode;
 
 pub const UTF8: u32 = 65001;
 
@@ -48,6 +54,35 @@ static INPUT_CP: Kept = Kept::new();
 static OUTPUT_CP: Kept = Kept::new();
 static INPUT_MODE: Kept = Kept::new();
 static OUTPUT_MODE: Kept = Kept::new();
+static MOUSE_MODE: Kept = Kept::new();
+
+struct StdinMode;
+
+impl InputMode for StdinMode {
+    fn mode(&self) -> Option<u32> {
+        mode_of(STD_INPUT_HANDLE)
+    }
+
+    fn set_mode(&mut self, mode: u32) -> bool {
+        set_mode(STD_INPUT_HANDLE, mode)
+    }
+}
+
+pub fn report_mouse() -> bool {
+    match console_mouse::begin(&mut StdinMode) {
+        Some(before) => {
+            MOUSE_MODE.keep(before);
+            true
+        }
+        None => false,
+    }
+}
+
+pub fn release_mouse() {
+    if let Some(before) = MOUSE_MODE.take() {
+        console_mouse::end(&mut StdinMode, before);
+    }
+}
 
 pub struct Session(());
 
@@ -67,6 +102,12 @@ pub fn begin() -> Session {
 
 pub fn vt() -> bool {
     VT.load(Ordering::Acquire)
+}
+
+pub fn build() -> Option<u32> {
+    let mut info: OSVERSIONINFOW = unsafe { std::mem::zeroed() };
+    info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+    (unsafe { RtlGetVersion(&mut info) } == 0).then_some(info.dwBuildNumber)
 }
 
 fn mode_of(which: STD_HANDLE) -> Option<u32> {
@@ -92,6 +133,7 @@ fn take_over() {
     }
     if let Some(mode) = mode_of(STD_INPUT_HANDLE) {
         INPUT_MODE.keep(mode);
+        set_mode(STD_INPUT_HANDLE, mode | ENABLE_WINDOW_INPUT);
     }
     if let Some(mode) = mode_of(STD_OUTPUT_HANDLE) {
         OUTPUT_MODE.keep(mode);
@@ -106,6 +148,7 @@ pub fn restore() {
         set_mode(STD_OUTPUT_HANDLE, mode);
     }
     if let Some(mode) = INPUT_MODE.take() {
+        MOUSE_MODE.take();
         set_mode(STD_INPUT_HANDLE, mode);
     }
     if let Some(cp) = OUTPUT_CP.take() {

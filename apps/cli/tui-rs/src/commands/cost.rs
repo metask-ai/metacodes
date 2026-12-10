@@ -8,6 +8,7 @@ pub const COMMAND: Command = Command {
     description: "Show token usage and cost",
     takes_args: false,
     run,
+    during_reply: super::now,
 };
 
 pub fn session_cost(state: &UiState) -> f64 {

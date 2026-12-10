@@ -472,3 +472,31 @@ test "banner: every kind together names each command once" {
         try fx.banner(),
     );
 }
+
+test "a saved config and settings that still carry the removed vim setting start quietly, and the rest of the file still applies" {
+    const saved_config = "{\"theme\":\"light\",\"vim_mode\":true,\"vim\":true,\"editorMode\":\"vim\"}";
+    var fx: Fixture = undefined;
+    try fx.setup(&.{
+        .{ .path = "home/.metacodes/config.json", .data = saved_config },
+        .{ .path = "home/.claude/settings.json", .data = "{\"editorMode\":\"vim\",\"vim_mode\":true}" },
+        .{ .path = "repo/.claude/settings.json", .data = "{\"vim\":true}" },
+    });
+    defer fx.deinit();
+
+    const state_root = fx.app.stateRoot();
+    try std.testing.expect(std.mem.startsWith(u8, state_root, fx.home) and std.mem.endsWith(u8, state_root, ".metacodes"));
+    try std.testing.expectEqualStrings("", try fx.banner());
+    try std.testing.expectEqual(@as(usize, 0), fx.app.configProblems().total());
+
+    const theme_before = cc.session_theme.theme;
+    const variant_before = cc.session_theme.variant;
+    defer {
+        cc.session_theme.theme = theme_before;
+        cc.session_theme.variant = variant_before;
+    }
+    const a = std.testing.allocator;
+    try std.testing.expectEqual(cc.tui_theme.Variant.light, cc.session_theme.resolveInteractiveTerminal(a, false, state_root));
+
+    try std.testing.expect(try cc.session_theme.set(.dark, state_root));
+    try std.testing.expectEqual(cc.tui_theme.Variant.dark, cc.session_theme.resolveInteractiveTerminal(a, false, state_root));
+}

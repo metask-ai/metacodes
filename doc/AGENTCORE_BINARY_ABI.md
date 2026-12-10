@@ -451,8 +451,8 @@ on Windows) and `needed`, the libraries the loader must find, read from the
 built image. Bundle assembly refuses a shared library that exports anything
 else or needs anything a clean installation of its OS lacks, with one
 exception: an MSVC-ABI DLL needs the Visual C++ runtime (`VCRUNTIME140.dll`),
-which its Host provides (Python ships it); the `x86_64-windows-gnu` release
-bundle needs only Windows system DLLs. The native gate runs the C consumer a
+which its Host provides (Python ships it). Windows x64 SDK releases after
+0.21.1 use the MSVC ABI. The native gate runs the C consumer a
 second time against the shared library through `dlopen`/`LoadLibraryEx`, with
 no AgentCore link input, from discovery through a complete Run.
 `agentcore:consumer` additionally runs the resulting programs, while
@@ -2765,6 +2765,28 @@ MCP Tool failures currently reach the model as compact JSON with `code`,
 on their spelling or use them to broaden Tool authority. The current uncertain
 delivery code is `indeterminate`. Stabilizing this vocabulary requires a later
 explicit contract decision rather than treating leaked enum names as wire API.
+
+The diagnostic is the `detail` of the tool error the model reads; the error
+around it says whether calling again within the Run can help. A failure the
+Run cannot recover from is a `system_error` with `recoverable: false`:
+
+| Diagnostic `code` | What happened | `recoverable` |
+|---|---|---|
+| `instance_unavailable` | The instance was retired (a connector answered `MCP_EXCHANGE_FATAL`, or the instance was replaced or removed). Nothing is sent until the Host publishes a replacement through a catalog refresh or Apply | `false` |
+| `indeterminate` | The request left and no answer came (`MCP_EXCHANGE_INDETERMINATE`, or the `MCP_EXCHANGE_FATAL` that retires the instance). The server may have executed the call | `false` |
+| `auth_error` | The server or the connector refused the credentials (`MCP_EXCHANGE_AUTH_ERROR`, HTTP 401 or 403) | `false` |
+| `child_exit` | The server process exited (`MCP_EXCHANGE_CHILD_EXIT`) | `false` |
+| `timeout`, `network_error`, `server_error`, `resource_limit`, `cancelled`, or a protocol diagnostic such as `invalid_field` | The next call may succeed | `true` |
+
+A result the server itself marks `isError` is the tool's answer, not a failure
+of the call: the model reads its content unchanged.
+
+Each `recoverable: false` result counts toward the environment-fault stop. It
+is reported as an `environment_fault` event (with
+`CALLBACK_FLAG_EXTENDED_EVENTS`), and the third one in a Run ends it with
+`tool_loop` after the results are in the Conversation, so an unattended Run
+does not keep calling a server it has lost. Before #1319 every MCP failure
+reached the model as `recoverable: true` and none of them counted.
 
 ### Permission rules
 

@@ -1,6 +1,7 @@
 mod common;
 
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Duration;
 
@@ -140,14 +141,26 @@ fn multiplexer_layers_are_told_apart() {
 }
 
 #[test]
-fn mouse_selection_is_off_under_gnu_screen_windows_and_the_env_switch() {
+fn mouse_selection_is_off_under_gnu_screen_and_the_env_switch() {
     assert!(env_of(&[("TERM", "xterm")]).mouse_allowed());
     assert!(!env_of(&[("TERM", "screen")]).mouse_allowed());
     assert!(!env_of(&[("TERM", "xterm"), ("STY", "1.pts")]).mouse_allowed());
     assert!(!env_of(&[("TERM", "xterm"), ("METACODES_NO_MOUSE", "")]).mouse_allowed());
-    let mut windows = env_of(&[("TERM", "xterm")]);
-    windows.windows = true;
-    assert!(!windows.mouse_allowed());
+}
+
+#[test]
+fn the_mouse_is_reported_on_windows_too_unless_the_env_switch_is_set() {
+    let windows = |pairs: &[(&str, &str)]| {
+        let mut env = env_of(pairs);
+        env.windows = true;
+        env
+    };
+    assert!(windows(&[]).mouse_allowed());
+    assert!(windows(&[("TERM", "xterm-256color")]).mouse_allowed());
+    assert!(windows(&[("WT_SESSION", "1")]).mouse_allowed());
+    assert!(!windows(&[("METACODES_NO_MOUSE", "")]).mouse_allowed());
+    assert!(!windows(&[("METACODES_NO_MOUSE", "0")]).mouse_allowed());
+    assert!(!windows(&[("TERM", "screen")]).mouse_allowed());
 }
 
 #[test]
@@ -242,26 +255,31 @@ fn copy_sends_osc52_and_the_notice_says_where_it_went() {
         clipboard::tmux_clipboard("invalid option: set-clipboard"),
         TmuxClipboard::Unknown
     );
+    let two = NonZeroUsize::new(2).unwrap();
     assert_eq!(
-        clipboard::notice_for(true, TmuxClipboard::Drops),
-        CopyNotice::SystemClipboard
+        clipboard::notice_for(true, TmuxClipboard::Drops, two),
+        CopyNotice::SystemClipboard { chars: two }
     );
     assert_eq!(
-        clipboard::notice_for(false, TmuxClipboard::Unknown),
-        CopyNotice::TerminalClipboard
+        clipboard::notice_for(false, TmuxClipboard::Unknown, two),
+        CopyNotice::TerminalClipboard { chars: two }
     );
     assert_eq!(
-        clipboard::notice_for(false, TmuxClipboard::Drops),
+        clipboard::notice_for(false, TmuxClipboard::Drops, two),
         CopyNotice::TmuxDropped
     );
-    assert_eq!(CopyNotice::SystemClipboard.text(), "Copied to clipboard");
+    let chars = NonZeroUsize::new(2_207).unwrap();
     assert_eq!(
-        CopyNotice::TerminalClipboard.text(),
-        "Sent to the terminal's clipboard"
+        CopyNotice::SystemClipboard { chars }.text(),
+        "✓ Copied 2,207 chars"
+    );
+    assert_eq!(
+        CopyNotice::TerminalClipboard { chars }.text(),
+        "✓ Sent 2,207 chars to the terminal's clipboard"
     );
     assert_eq!(
         CopyNotice::TmuxDropped.text(),
-        "tmux did not pass it on: set-clipboard on"
+        "! tmux did not pass it on: set-clipboard on"
     );
     assert!(clipboard::pipe_to(Path::new("/usr/bin/true"), "x"));
     assert!(!clipboard::pipe_to(Path::new("/usr/bin/false"), "x"));
@@ -269,7 +287,39 @@ fn copy_sends_osc52_and_the_notice_says_where_it_went() {
     let mut out = Vec::new();
     let notice = clipboard::copy("hi", &env_of(&[("SSH_TTY", "/dev/x")]), &mut out);
     assert_eq!(out, b"\x1b]52;c;aGk=\x07");
-    assert_eq!(notice, CopyNotice::TerminalClipboard);
+    assert_eq!(notice, Some(CopyNotice::TerminalClipboard { chars: two }));
+    let mut out = Vec::new();
+    let notice = clipboard::copy("中文", &env_of(&[("SSH_TTY", "/dev/x")]), &mut out);
+    assert_eq!(out, clipboard::osc52("中文").as_bytes());
+    assert_eq!(notice, Some(CopyNotice::TerminalClipboard { chars: two }));
+    let mut out = Vec::new();
+    let notice = clipboard::copy("", &env_of(&[("SSH_TTY", "/dev/x")]), &mut out);
+    assert_eq!(out, b"\x1b]52;c;\x07");
+    assert_eq!(notice, None);
+}
+
+#[test]
+fn the_copy_notice_counts_characters_with_thousands_separators() {
+    let count = |n: usize| clipboard::char_count(NonZeroUsize::new(n).unwrap());
+    assert_eq!(count(1), "1 char");
+    assert_eq!(count(2), "2 chars");
+    assert_eq!(count(999), "999 chars");
+    assert_eq!(count(1_000), "1,000 chars");
+    assert_eq!(count(2_207), "2,207 chars");
+    assert_eq!(count(999_999), "999,999 chars");
+    assert_eq!(count(1_234_567), "1,234,567 chars");
+    let mut out = Vec::new();
+    let notice = clipboard::copy("中文字符", &env_of(&[("SSH_TTY", "/dev/x")]), &mut out);
+    assert_eq!(
+        notice.unwrap().text(),
+        "✓ Sent 4 chars to the terminal's clipboard"
+    );
+    let mut out = Vec::new();
+    let notice = clipboard::copy("x", &env_of(&[("SSH_TTY", "/dev/x")]), &mut out);
+    assert_eq!(
+        notice.unwrap().text(),
+        "✓ Sent 1 char to the terminal's clipboard"
+    );
 }
 
 #[test]
@@ -682,10 +732,54 @@ fn wheel_scrolls_one_line_per_notch_and_a_drag_copies_on_release() {
     d.event(mouse(MouseEventKind::Down(MouseButton::Left), 4, 4));
     d.event(mouse(MouseEventKind::Up(MouseButton::Left), 4, 4));
     assert_eq!(d.terminal.len(), 1, "a click without a drag copies nothing");
-    d.event(Event::Copied(Some(CopyNotice::SystemClipboard)));
-    assert_eq!(d.state.above_box_notice(), Some("Copied to clipboard"));
+    d.event(Event::Copied(Some(CopyNotice::SystemClipboard {
+        chars: NonZeroUsize::new(2_207).unwrap(),
+    })));
+    assert_eq!(d.notice().as_deref(), Some("✓ Copied 2,207 chars"));
     d.event(key(KeyCode::Char('a')));
     assert_eq!(d.state.above_box_notice(), None);
+}
+
+#[test]
+fn a_right_click_asks_for_the_clipboard_and_the_text_lands_as_one_paste() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new(&common::stream_script(3), 80, 24, dir.path());
+    d.state.mouse = true;
+    d.event(mouse(MouseEventKind::Down(MouseButton::Right), 5, 5));
+    assert!(
+        d.terminal.is_empty(),
+        "off where the terminal pastes itself"
+    );
+    d.state.right_click_pastes = true;
+    d.event(mouse(MouseEventKind::Down(MouseButton::Right), 5, 5));
+    d.event(mouse(MouseEventKind::Up(MouseButton::Right), 5, 5));
+    assert_eq!(d.terminal, vec![Effect::PasteClipboard]);
+    d.event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 1));
+    d.event(mouse(MouseEventKind::Down(MouseButton::Right), 5, 5));
+    assert_eq!(d.terminal.len(), 1, "a drag in progress is not pasted into");
+    d.event(mouse(MouseEventKind::Up(MouseButton::Left), 2, 1));
+    let cells = d.state.transcript.cells().len();
+    d.event(Event::Paste("first line\r\nsecond line\r\n".into()));
+    assert_eq!(d.state.composer.text(), "first line\nsecond line\n");
+    assert_eq!(
+        d.state.transcript.cells().len(),
+        cells,
+        "the pasted newlines submit nothing"
+    );
+    d.state.mouse = false;
+    d.event(mouse(MouseEventKind::Down(MouseButton::Right), 5, 5));
+    assert_eq!(d.terminal.len(), 1);
+}
+
+#[test]
+fn only_a_local_windows_console_pastes_on_a_right_click() {
+    let mut local = env_of(&[]);
+    local.windows = true;
+    assert!(local.pastes_natively());
+    let mut remote = env_of(&[("SSH_CONNECTION", "1")]);
+    remote.windows = true;
+    assert!(!remote.pastes_natively());
+    assert!(!env_of(&[("TERM", "xterm")]).pastes_natively());
 }
 
 #[test]
@@ -753,4 +847,21 @@ fn a_sign_in_address_wider_than_the_screen_is_shown_whole_and_copies_as_one_line
         metacodes_tui::app::terminal::selected_text(&buf, &sel, &joints),
         url
     );
+}
+
+#[test]
+fn a_resize_takes_the_window_size_not_the_size_the_event_reports() {
+    use crossterm::event::Event as Ce;
+    use metacodes_tui::app::run::translate;
+    let window = translate(Ce::Resize(121, 9001), || Ok((120, 30)));
+    assert!(matches!(window, Some(Event::Resize(120, 30))), "{window:?}");
+    let unknown = translate(Ce::Resize(81, 25), || {
+        Err(std::io::Error::other("no console"))
+    });
+    assert!(
+        matches!(unknown, Some(Event::Resize(81, 25))),
+        "{unknown:?}"
+    );
+    let empty = translate(Ce::Resize(81, 25), || Ok((0, 0)));
+    assert!(matches!(empty, Some(Event::Resize(81, 25))), "{empty:?}");
 }

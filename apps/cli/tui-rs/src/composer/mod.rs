@@ -148,6 +148,10 @@ impl Composer {
         self.textarea.desired_height(width)
     }
 
+    pub fn cursor_row(&self, width: u16) -> (usize, usize) {
+        self.textarea.cursor_visual_row(width)
+    }
+
     pub fn render(&self, area: Rect, buf: &mut Buffer) {
         let mut state = self.state.get();
         StatefulWidgetRef::render_ref(&(&self.textarea), area, buf, &mut state);

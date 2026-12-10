@@ -10,6 +10,11 @@ use crate::kernel::is_command_name;
 pub const CHOICE_ENV: &str = "METACODES_TUI";
 pub const ZIG_CHOICE: &str = "zig";
 pub const UPDATE_CHECK_OFF_ENV: &str = "METACODES_NO_UPDATE_CHECK";
+pub const ZIG_ONLY_ENVS: [&str; 3] = [
+    "METACODES_OPENAI_PROTOCOL",
+    "METACODES_RECORD_DIR",
+    "METACODES_LONG_HORIZON_ARM",
+];
 
 pub struct HandBack {
     pub program: PathBuf,
@@ -58,6 +63,14 @@ impl HandBack {
 
 pub fn note(unsupported: &str) -> String {
     format!("note: metacodes-tui does not take '{unsupported}'; using the built-in interface")
+}
+
+pub fn zig_only_env(set: impl Fn(&str) -> bool) -> Option<&'static str> {
+    ZIG_ONLY_ENVS.into_iter().find(|name| set(name))
+}
+
+pub fn env_note(name: &str) -> String {
+    format!("note: metacodes-tui does not read {name}; using the built-in interface")
 }
 
 #[cfg(unix)]

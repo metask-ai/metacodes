@@ -102,8 +102,8 @@ if os.environ.get('FAKE_JUDGE_REQUEST'):
    ve[k] = os.environ[v[2:-1]] if v.startswith('${{') and v.endswith('}}') else v
  (root / 'verifier-env.json').write_text(json.dumps(ve))
  judge_model = ve.get('JUDGE_MODEL') or ve['WORKBUDDY_VERIFIER_LLM_MODEL']
- judge_key = ve.get('OPENAI_API_KEY') or ve['WORKBUDDY_VERIFIER_LLM_API_KEY']
- judge_url = ve.get('OPENAI_BASE_URL') or ve['WORKBUDDY_VERIFIER_LLM_BASE_URL']
+ judge_key = ve.get('JUDGE_API_KEY') or ve.get('OPENAI_API_KEY') or ve['WORKBUDDY_VERIFIER_LLM_API_KEY']
+ judge_url = ve.get('JUDGE_BASE_URL') or ve.get('OPENAI_BASE_URL') or ve['WORKBUDDY_VERIFIER_LLM_BASE_URL']
  body = json.dumps({{'model': judge_model, 'messages': [{{'role': 'user', 'content': 'grade'}}]}}).encode()
  statuses = {{}}
  for label, token in (('judge', judge_key), ('agent-token', os.environ[key_env])):
@@ -1076,6 +1076,49 @@ class WorkbenchTest(unittest.TestCase):
         view = self.client.request('api/job?name=' + run['name'])
         self.assertEqual(view['judge'], {'model': 'glm-5.3-flash', 'via': 'metask'})
 
+    def test_suite_judge_picker_routes_custom_atlas_and_detects_old_dataset(self):
+        from bench.harbor.adapters import swe_atlas_aa as atlas
+        state, upstream, calls = session_fixture(self.root)
+        self.addCleanup(upstream.server_close)
+        self.addCleanup(upstream.shutdown)
+        dataset = self.root / 'atlas'
+        task = dataset / 'sample'
+        (task / 'tests').mkdir(parents=True)
+        (task / 'task.toml').touch()
+        cfg = json.loads(self.manager.config_path.read_text())
+        cfg.update(auth_mode='metask', account_state_dir=str(state), metrics_bind='127.0.0.1',
+                   datasets={atlas.SUITE_ID: str(dataset)}, judges={'gaia2-cli': {'model': 'glm-5.3-flash'}})
+        atomic_json(self.manager.config_path, cfg)
+        with patch.dict(os.environ, {'METASK_SITE_URL': f'http://127.0.0.1:{upstream.server_port}',
+                                     'FAKE_JUDGE_REQUEST': '1'}):
+            catalog = self.client.request('api/workbench')
+            self.assertEqual({s['id'] for s in catalog['suites'] if s['judge_config']},
+                             {atlas.SUITE_ID, 'gaia2-cli', 'workbuddy-web', 'workbuddy-office'})
+            choices = [m['id'] for m in catalog['judge_models']]
+            self.assertNotIn('metask/gpt-6-luna', choices)
+            self.assertIn('metask/video-model', choices)
+            self.assertNotIn('metask/video-model', [m['id'] for m in catalog['models']])
+            choice = {'suite': atlas.SUITE_ID, 'model': 'metask/video-model'}
+            with self.assertRaisesRegex(ValueError, '无需评委'):
+                self.client.request('api/judges/config', {**choice, 'suite': catalog['default_suite']})
+            self.client.request('api/judges/config', choice)
+            judges = json.loads(self.manager.config_path.read_text())['judges']
+            self.assertEqual(judges, {atlas.SUITE_ID: {'model': choice['model']}, 'gaia2-cli': {'model': 'glm-5.3-flash'}})
+            launch = {'suite': atlas.SUITE_ID, 'model': 'metask/session-model', 'tasks': [task.name]}
+            grader = task / 'tests/grade.py'
+            grader.write_text('raise ValueError("requires the published judge model")')
+            with self.assertRaisesRegex(ValueError, '重新准备数据集'):
+                self.client.request('api/runs', launch)
+            grader.write_bytes(atlas.GRADER.read_bytes())
+            run = self.client.request('api/runs', launch)
+            final = wait_run(self.manager, run['name'])
+            self.assertEqual(final['status'], 'finished', final)
+            self.assertEqual(final['model'], launch['model'])
+            self.assertEqual(final['judge'], {'model': 'video-model', 'via': 'metask', 'custom_judge': True})
+            self.assertEqual([c[2]['model'] for c in calls if c[0] == 'judge-request'], ['video-model'])
+            self.client.request('api/judges/config', {**choice, 'model': None})
+            self.assertEqual(json.loads(self.manager.config_path.read_text())['judges'], cfg['judges'])
+
     def test_gaia2_judge_model_is_configurable_and_must_be_in_the_account(self):
         state, upstream, calls = session_fixture(self.root)
         self.addCleanup(upstream.server_close)
@@ -1095,11 +1138,8 @@ class WorkbenchTest(unittest.TestCase):
             self.assertEqual(verifier['JUDGE_MODEL'], 'video-model')  # the gateway's bare id
             cfg['judges'] = {'gaia2-cli': {'model': 'no-such-judge'}}
             atomic_json(self.manager.config_path, cfg)
-            run = self.client.request('api/runs', request)
-            final = wait_run(self.manager, run['name'])
-            self.assertEqual(final['status'], 'failed')
-            self.assertIn('评委模型 no-such-judge 不在当前 Metask 账号的模型目录中', final['error'])
-            self.assertFalse((self.manager.jobs_dir / run['name']).exists())  # Harbor never started
+            with self.assertRaisesRegex(ValueError, '评委模型 no-such-judge 不在当前 Metask 账号的评委目录中'):
+                self.client.request('api/runs', request)
             cfg['judges'] = {'gaia2-cli': {'model': 'bad model'}}
             atomic_json(self.manager.config_path, cfg)
             entry = next(s for s in self.client.request('api/workbench')['suites'] if s['id'] == 'gaia2-cli')

@@ -1378,16 +1378,6 @@ pub fn truncateLargeToolResults(conversation: *Conversation, max_bytes: usize) T
     return out;
 }
 
-/// Keep the base64 bytes of active images under `cap` before a request.
-/// The total counts image tool results *and* first-class `.image` blocks
-/// (user inputs — never cleared, but they consume the allowance). Clears
-/// (stubs, with the usual sha256 commitment) image result blocks whose
-/// block-level watermark says the provider received the picture natively,
-/// oldest first. Nothing else is ever cleared: an undelivered result (the
-/// turn about to be sent, a placeholder-only picture, or a resumed record
-/// whose persisted flag is false) is exactly what the watermark protects.
-/// Envelopes and stubs are not images and are not counted. Returns what
-/// was cleared and how far the non-trimmable remainder still exceeds the cap.
 pub fn trimDeliveredImageBytes(conversation: *Conversation, cap: usize) Conversation.ImageTrim {
     conversation.lockSnapshot();
     defer conversation.unlockSnapshot();
@@ -1401,16 +1391,28 @@ pub fn trimDeliveredImageBytes(conversation: *Conversation, cap: usize) Conversa
         if (m.role != .user) continue;
         for (m.blocks, 0..) |b, bi| {
             if (total <= cap) break;
-            if (b != .tool_result) continue;
-            const tr = b.tool_result;
-            if (!tr.delivered or !isImageResult(tr.content)) continue;
-            if (hasRecoverableArtifact(tr.content)) continue;
-            const before = tr.content.len;
-            const after = conversation.clearToolResultLocked(mi, bi) orelse continue;
-            out.reduction.cleared += 1;
-            out.reduction.bytes_before += before;
-            out.reduction.bytes_after += after;
-            total -= before;
+            switch (b) {
+                .tool_result => |tr| {
+                    if (!tr.delivered or !isImageResult(tr.content)) continue;
+                    if (hasRecoverableArtifact(tr.content)) continue;
+                    const before = tr.content.len;
+                    const after = conversation.clearToolResultLocked(mi, bi) orelse continue;
+                    out.reduction.cleared += 1;
+                    out.reduction.bytes_before += before;
+                    out.reduction.bytes_after += after;
+                    total -= before;
+                },
+                .image => |img| {
+                    if (!m.delivered) continue;
+                    const before = img.data.len;
+                    const after = conversation.clearUserImageLocked(mi, bi) orelse continue;
+                    out.reduction.cleared += 1;
+                    out.reduction.bytes_before += before;
+                    out.reduction.bytes_after += after;
+                    total -= before;
+                },
+                else => continue,
+            }
         }
     }
     out.remaining_over_cap = total -| cap;

@@ -32,6 +32,7 @@ const LOG_ENV = "METACODES_UPDATE_PROBE_LOG";
 const EXIT_ENV = "METACODES_UPDATE_PROBE_EXIT";
 const HELP_ENV = "METACODES_UPDATE_PROBE_HELP";
 const CURL_EXIT_ENV = "METACODES_UPDATE_PROBE_CURL_EXIT";
+const KG_EXIT_ENV = "METACODES_UPDATE_PROBE_KG_EXIT";
 
 // ── the mirror ───────────────────────────────────────────────────────────────
 
@@ -196,6 +197,7 @@ const Env = struct {
         platform.paths.unsetEnv(EXIT_ENV);
         platform.paths.unsetEnv(HELP_ENV);
         platform.paths.unsetEnv(CURL_EXIT_ENV);
+        platform.paths.unsetEnv(KG_EXIT_ENV);
     }
 
     fn deinit(self: *Env) void {
@@ -203,6 +205,7 @@ const Env = struct {
         platform.paths.unsetEnv(EXIT_ENV);
         platform.paths.unsetEnv(HELP_ENV);
         platform.paths.unsetEnv(CURL_EXIT_ENV);
+        platform.paths.unsetEnv(KG_EXIT_ENV);
         self.mirror.stop();
         self.tmp.cleanup();
         self.arena_state.deinit();
@@ -333,6 +336,13 @@ const Env = struct {
             "{s}\t{s}/metacodes-{s}-{s}{s}\t" ++ h ++ "\n", .{ version, files, update.hostTargetId(), files, version, update.hostTargetId(), EXT }) });
     }
 
+    fn sideSession(self: *Env) ![]const u8 {
+        const path = try std.fs.path.join(self.arena(), &.{ self.prefix, "sessions", EXE });
+        try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = self.probe, .flags = .{ .permissions = .executable_file } });
+        return path;
+    }
+
     fn curlStandIn(self: *Env) ![]const u8 {
         const path = try std.fs.path.join(self.arena(), &.{ self.root, if (is_windows) "curl.exe" else "curl" });
         try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = self.probe, .flags = .{ .permissions = .executable_file } });
@@ -348,6 +358,7 @@ const Env = struct {
         allow_downgrade: bool = false,
         no_sdk: bool = false,
         ignore_running: bool = false,
+        verbose: bool = false,
         curl: ?[]const u8 = null,
     };
 
@@ -362,6 +373,7 @@ const Env = struct {
             .allow_downgrade = options.allow_downgrade,
             .no_sdk = options.no_sdk,
             .ignore_running = options.ignore_running,
+            .verbose = options.verbose,
             .hooks = .{ .curl = options.curl },
         }, &self.log.writer);
     }
@@ -595,6 +607,98 @@ test "update: changed TinyKG binaries repin a provisioned TinyKG service" {
     try expectLine(env.probeLog(), &.{ "kg", "install" });
 }
 
+test "update: the TinyKG repin prints nothing when it succeeds and all it printed when it fails" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.publish(.{ .version = "1.1.0", .tinykgd = .{ .text = "tinykgd-2" } }, false);
+    try env.setLatest("1.1.0");
+    const kg_dir = try std.fs.path.join(env.arena(), &.{ env.prefix, "state", "kg" });
+
+    for ([_][:0]const u8{ "0", "1" }) |code| {
+        try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+        try std.Io.Dir.cwd().createDirPath(testing.io, kg_dir);
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(env.arena(), &.{ kg_dir, "daemon.json" }), .data = "{}" });
+        platform.paths.setEnv(KG_EXIT_ENV, code);
+        const outcome = try env.run(.{});
+        const log = env.log.written();
+        try testing.expect(std.mem.indexOf(u8, log, "repinning the TinyKG service (") == null);
+        if (std.mem.eql(u8, code, "0")) {
+            try testing.expect(std.mem.indexOf(u8, log, "TinyKG configured.") == null);
+            try testing.expect(std.mem.indexOf(u8, log, "kg install diagnostic") == null);
+            try testing.expectEqual(@as(usize, 0), outcome.notes.len);
+        } else {
+            try testing.expect(std.mem.indexOf(u8, log, "TinyKG configured.\n  store:   /probe/kg/store\n") != null);
+            try testing.expect(std.mem.indexOf(u8, log, "kg install diagnostic") != null);
+            try testing.expectEqual(@as(usize, 1), outcome.notes.len);
+            try testing.expect(std.mem.indexOf(u8, outcome.notes[0], "repinning the TinyKG service failed") != null);
+        }
+    }
+}
+
+test "update: a release update prints the new version and how to run it; --verbose the details" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.publish(.{ .version = "1.1.0" }, false);
+    try env.setLatest("1.1.0");
+
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    _ = try env.run(.{});
+    try testing.expectEqualStrings(try std.fmt.allocPrint(env.arena(), "update: metacodes 1.0.0 → 1.1.0\nmetacodes 1.1.0 is updated.\n  run: {s}\n", .{try std.fs.path.join(env.arena(), &.{ env.prefix, "bin", EXE })}), env.log.written());
+
+    _ = try env.run(.{});
+    try testing.expectEqualStrings("update: metacodes 1.1.0 is up to date\n", env.log.written());
+
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    _ = try env.run(.{ .verbose = true });
+    const verbose = env.log.written();
+    for ([_][]const u8{ "checking ", "downloading metacodes-1.1.0-", "SHA-256 matches the release", "metacodes 1.1.0 is installed at " }) |line| {
+        try testing.expect(std.mem.indexOf(u8, verbose, line) != null);
+    }
+    try testing.expect(std.mem.indexOf(u8, verbose, "is updated.") == null);
+
+    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+    platform.paths.setEnv(EXIT_ENV, "4");
+    try testing.expectError(error.InstallFailed, env.run(.{}));
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "the installer exited with 4") != null);
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "error: install failed (ProbeExit)\n") != null);
+}
+
+test "update: --verbose reaches a release unit whose installer names it, and only then" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.publish(.{ .version = "1.1.0" }, false);
+    try env.setLatest("1.1.0");
+    const verbose_help =
+        \\usage: metacodes install --prefix <dir> [--sdk <agentcore-bundle-dir>]
+        \\                         [--upgrade] [--allow-downgrade] [--force]
+        \\                         [--release-base <url> | --checkout <dir>] [--verbose]
+        \\
+    ;
+    const cases = [_]struct { help: ?[:0]const u8, verbose: bool, passed: bool }{
+        .{ .help = verbose_help, .verbose = true, .passed = true },
+        .{ .help = verbose_help, .verbose = false, .passed = false },
+        .{ .help = null, .verbose = true, .passed = false },
+    };
+    for (cases) |case| {
+        try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
+        if (case.help) |help| platform.paths.setEnv(HELP_ENV, help) else platform.paths.unsetEnv(HELP_ENV);
+        env.clearProbeLog();
+        const outcome = try env.run(.{ .verbose = case.verbose });
+        try testing.expectEqual(update.Action.upgrade, outcome.action);
+        const base = try env.base();
+        var lines = std.mem.splitScalar(u8, env.probeLog(), '\n');
+        var install_line: []const u8 = "";
+        while (lines.next()) |line| if (std.mem.startsWith(u8, line, "install\t--prefix")) {
+            install_line = line;
+        };
+        try testing.expect(std.mem.indexOf(u8, install_line, base) != null);
+        try testing.expectEqual(case.passed, std.mem.endsWith(u8, std.mem.trimEnd(u8, install_line, "\r"), "\t--verbose"));
+    }
+}
+
 test "update: options that do not fit the source, and a development install without a checkout, refuse before any request" {
     var env: Env = undefined;
     try env.init();
@@ -612,6 +716,131 @@ test "update: options that do not fit the source, and a development install with
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = manifest_path, .data = try std.mem.replaceOwned(u8, env.arena(), manifest, "\"stable\"", "\"pre\"") });
     try testing.expectError(error.NoCheckoutRecorded, env.run(.{}));
     try testing.expectEqual(@as(usize, 0), env.mirror.requestCount());
+}
+
+test "install: a session running from the prefix keeps the legacy state root this time; a TinyKG service alone is stopped and the state moved (#1238)" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    try env.installDirect(.{ .version = "1.0.0", .tinykgd = .probe }, null);
+    const legacy = try std.fs.path.join(a, &.{ env.prefix, "state" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ legacy, "auth.json" }), .data = "auth" });
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    const shared = try std.fs.path.join(a, &.{ home, ".metacodes" });
+    const staged = try env.stage(.{ .version = "1.1.0", .tinykgd = .probe });
+    const exe = try std.fs.path.join(a, &.{ env.prefix, "bin", EXE });
+    const options: install.Options = .{ .prefix = env.prefix, .upgrade = true, .shared_state = true, .home = home, .self_check = false, .blocks_migration = update.blocksMigration };
+
+    {
+        var session = try std.process.spawn(testing.io, .{ .argv = &.{ try env.sideSession(), "wait-stdin" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+        defer session.kill(testing.io);
+        try waitForProcesses(&env, 1);
+        env.log.clearRetainingCapacity();
+        const kept = try install.run(a, testing.io, staged.dir, options, &env.log.writer);
+        try testing.expectEqualStrings("1.1.0", kept.version);
+        try testing.expectEqualStrings(legacy, kept.state_root);
+        try testing.expectEqualStrings("auth", try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(a, &.{ legacy, "auth.json" }), a, .limited(64)));
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ shared, "auth.json" }), .{}));
+        try testing.expect(std.mem.indexOf(u8, env.log.written(), "metacodes is running") != null);
+    }
+    try waitForProcesses(&env, 0);
+
+    var service = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "kgd" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    defer service.kill(testing.io);
+    try waitForProcesses(&env, 2);
+    env.log.clearRetainingCapacity();
+    const moved = try install.run(a, testing.io, staged.dir, options, &env.log.writer);
+    try testing.expectEqualStrings(shared, moved.state_root);
+    try testing.expectEqualStrings("auth", try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(a, &.{ shared, "auth.json" }), a, .limited(64)));
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "moved your settings, sign-in and sessions") != null);
+}
+
+test "install: a TinyKG service running from the prefix is stopped before the files are replaced" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    try env.installDirect(.{ .version = "1.0.0", .tinykgd = .probe }, null);
+    const staged = try env.stage(.{ .version = "1.1.0", .tinykgd = .probe });
+    const exe = try std.fs.path.join(a, &.{ env.prefix, "bin", EXE });
+    var service = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "kgd" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    defer service.kill(testing.io);
+    try waitForProcesses(&env, 2);
+
+    env.log.clearRetainingCapacity();
+    const outcome = try install.run(a, testing.io, staged.dir, .{ .prefix = env.prefix, .upgrade = true, .self_check = false, .blocks_migration = update.blocksMigration }, &env.log.writer);
+    try testing.expectEqualStrings("1.1.0", outcome.version);
+    try testing.expectEqualStrings(try std.fs.path.join(a, &.{ env.prefix, "state" }), outcome.state_root);
+    try testing.expectEqual(@as(usize, 0), (try platform.process_scan.listUnder(a, testing.io, env.prefix)).len);
+    try testing.expect((try install.measure(a, testing.io, env.prefix)).intact());
+}
+
+test "install: on Windows a session running the installed executable makes the install refuse in plain words" {
+    if (!is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    try env.installDirect(.{ .version = "1.0.0" }, null);
+    const staged = try env.stage(.{ .version = "1.1.0" });
+    const exe = try std.fs.path.join(a, &.{ env.prefix, "bin", EXE });
+    var session = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "wait-stdin" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    defer session.kill(testing.io);
+    try waitForProcesses(&env, 1);
+    try testing.expectError(error.ReplaceRefused, install.run(a, testing.io, staged.dir, .{ .prefix = env.prefix, .upgrade = true, .self_check = false }, &env.log.writer));
+}
+
+var late_session_exe: []const u8 = "";
+var late_session_prefix: []const u8 = "";
+var late_session: ?std.process.Child = null;
+
+fn startLateSession() void {
+    late_session = std.process.spawn(testing.io, .{ .argv = &.{ late_session_exe, "wait-stdin" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore }) catch return;
+    var tries: usize = 0;
+    while (tries < 200) : (tries += 1) {
+        var scratch = std.heap.ArenaAllocator.init(testing.allocator);
+        defer scratch.deinit();
+        const found = platform.process_scan.listUnder(scratch.allocator(), testing.io, late_session_prefix) catch return;
+        if (found.len > 0) return;
+        std.Io.sleep(testing.io, .fromMilliseconds(25), .awake) catch return;
+    }
+}
+
+test "install: a session that starts while the TinyKG service stops still keeps the legacy state root (#1238)" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    try env.installDirect(.{ .version = "1.0.0", .tinykgd = .probe }, null);
+    const legacy = try std.fs.path.join(a, &.{ env.prefix, "state" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ legacy, "auth.json" }), .data = "auth" });
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    const staged = try env.stage(.{ .version = "1.1.0", .tinykgd = .probe });
+    const exe = try std.fs.path.join(a, &.{ env.prefix, "bin", EXE });
+    late_session_exe = try env.sideSession();
+    late_session_prefix = env.prefix;
+    defer if (late_session) |*session| {
+        session.kill(testing.io);
+        late_session = null;
+    };
+
+    var service = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "kgd" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
+    defer service.kill(testing.io);
+    try waitForProcesses(&env, 2);
+    env.log.clearRetainingCapacity();
+    const outcome = try install.run(a, testing.io, staged.dir, .{
+        .prefix = env.prefix,
+        .upgrade = true,
+        .shared_state = true,
+        .home = home,
+        .self_check = false,
+        .blocks_migration = update.migrationBlocker(startLateSession),
+    }, &env.log.writer);
+    try testing.expect(late_session != null);
+    try testing.expectEqualStrings(legacy, outcome.state_root);
+    try testing.expectEqualStrings("auth", try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(a, &.{ legacy, "auth.json" }), a, .limited(64)));
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "metacodes is running") != null);
 }
 
 test "update: a session running from the install refuses the update; this install's TinyKG service is stopped" {
@@ -852,6 +1081,39 @@ test "update: a development install is rebuilt from its checkout only when the c
     try testing.expectError(error.CheckWithPull, env.run(.{ .check = true, .pull = true }));
 }
 
+test "update: --verbose reaches a checkout installer whose help names it, and only then" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const checkout = try Checkout.create(&env, "1.0.1-dev");
+    const first = try checkout.head(&env);
+    try checkout.installed(&env, first, true, "1.0.1-dev+abc");
+    const script = try std.fs.path.join(env.arena(), &.{ checkout.dir, "scripts", "install.sh" });
+
+    _ = try env.run(.{ .verbose = true });
+    const without = checkout.argsLog(&env);
+    try testing.expect(std.mem.indexOf(u8, without, try std.fmt.allocPrint(env.arena(), "{s}\t--help\t\n", .{script})) != null);
+    try testing.expect(std.mem.endsWith(u8, without, "--no-link\t--no-sdk\t\n"));
+
+    const original = try std.Io.Dir.cwd().readFileAlloc(testing.io, script, env.arena(), .limited(1 << 20));
+    try std.Io.Dir.cwd().writeFile(testing.io, .{
+        .sub_path = script,
+        .data = try std.fmt.allocPrint(env.arena(), "#!/bin/sh\nif [ \"$1\" = --help ]; then echo '  --verbose  print the whole build'; exit 0; fi\n{s}", .{original["#!/bin/sh\n".len..]}),
+    });
+    try std.Io.Dir.cwd().deleteFile(testing.io, checkout.args_log);
+    _ = try env.run(.{ .verbose = true });
+    try testing.expectEqualStrings(
+        try std.fmt.allocPrint(env.arena(), "{s}\t--dev\t--source\t{s}\t--prefix\t{s}\t--no-link\t--no-sdk\t--verbose\t\n", .{ script, checkout.dir, env.prefix }),
+        checkout.argsLog(&env),
+    );
+
+    try std.Io.Dir.cwd().deleteFile(testing.io, checkout.args_log);
+    _ = try env.run(.{});
+    try testing.expect(std.mem.endsWith(u8, checkout.argsLog(&env), "--no-link\t--no-sdk\t\n"));
+    try testing.expect(std.mem.indexOf(u8, checkout.argsLog(&env), "--help") == null);
+}
+
 test "update: a development install whose checkout is gone, or on Windows, is refused" {
     var env: Env = undefined;
     try env.init();
@@ -864,6 +1126,42 @@ test "update: a development install whose checkout is gone, or on Windows, is re
     }
     try testing.expectError(error.CheckoutMissing, env.run(.{}));
     try testing.expect(std.mem.indexOf(u8, env.log.written(), gone) != null);
+}
+
+test "update: a stable release installed by hand over a development install updates from releases, not its checkout" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const checkout = try Checkout.create(&env, "1.0.1-dev");
+    try checkout.installed(&env, try checkout.head(&env), false, "1.0.1-dev+abc");
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(env.arena(), &.{ checkout.dir, "build.zig" }), .data = "// moved\n" });
+    try checkout.commitAll(&env);
+    const before = try env.run(.{ .check = true });
+    try testing.expectEqual(update.SourceKind.checkout, before.source);
+    try testing.expectEqual(update.Action.rebuild, before.action);
+
+    try env.installDirect(.{ .version = "1.0.1" }, null);
+    try testing.expect((try install.measure(env.arena(), testing.io, env.prefix)).record.update_source == .default_release);
+
+    const curl = try env.curlStandIn();
+    try testing.expectError(error.NoLatestTag, env.run(.{ .check = true, .curl = curl }));
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.default_release_base ++ "/latest\n") != null);
+    try testing.expectEqualStrings("", checkout.argsLog(&env));
+
+    try env.publish(.{ .version = "1.0.2" }, false);
+    try env.setLatest("1.0.2");
+    const after = try env.run(.{ .check = true, .release_base = try env.base() });
+    try testing.expectEqual(update.SourceKind.release, after.source);
+    try testing.expectEqual(update.Action.upgrade, after.action);
+    try testing.expect(std.mem.indexOf(u8, try jsonOf(&env, after), "\"source\":\"release\"") != null);
+    try testing.expectEqualStrings("", checkout.argsLog(&env));
+
+    try env.installDirect(.{ .version = "1.0.1" }, try release_source.parseCheckout(env.arena(), checkout.dir));
+    try testing.expect((try install.measure(env.arena(), testing.io, env.prefix)).record.update_source.eql(try release_source.parseCheckout(env.arena(), checkout.dir)));
+    const dev_again = try env.run(.{ .check = true, .allow_downgrade = true });
+    try testing.expectEqual(update.SourceKind.checkout, dev_again.source);
+    try testing.expectEqual(update.Action.rebuild, dev_again.action);
 }
 
 test "update: a CloudBase install moves to the version latest.txt names and to a --version, never asking for /latest" {
@@ -1022,6 +1320,131 @@ test "update: a mirror that answers a missing file with 200 and its fallback pag
 }
 
 // ── the contract with future releases ────────────────────────────────────────
+
+fn pinnedRipgrep() !?[]const u8 {
+    const path = std.mem.span(std.c.getenv("METACODES_TEST_PINNED_RG") orelse return error.PinnedRipgrepNotWired);
+    if (std.mem.eql(u8, path, "unavailable")) return null;
+    const want = std.mem.span(std.c.getenv("METACODES_TEST_PINNED_RG_SHA256") orelse return error.PinnedRipgrepNotWired);
+    const got = try install.fileDigest(testing.io, path);
+    try testing.expectEqualStrings(want, &got);
+    return path;
+}
+
+fn stageRealUnit(env: *Env) ![]const u8 {
+    const a = env.arena();
+    var sources: std.ArrayList([2][]const u8) = .empty;
+    for ([_][2][]const u8{
+        .{ "bin/metacodes", "METACODES_TEST_CLI_BIN" },
+        .{ "bin/metacodes-runner", "METACODES_TEST_RUNNER_BIN" },
+        .{ "vendor/tinykg/tinykg", "METACODES_TEST_TINYKG_BIN" },
+        .{ "vendor/tinykg/tinykgd", "METACODES_TEST_TINYKGD_BIN" },
+    }) |entry| {
+        const path = std.c.getenv(try a.dupeZ(u8, entry[1])) orelse return error.SkipZigTest;
+        try sources.append(a, .{ entry[0], std.mem.span(path) });
+    }
+    if (try pinnedRipgrep()) |ripgrep| try sources.append(a, .{ "bin/rg", ripgrep });
+    const unit = try std.fs.path.join(a, &.{ env.root, "unit" });
+    var files: std.ArrayList(install.FileEntry) = .empty;
+    for (sources.items) |source| {
+        const destination = try std.fs.path.join(a, &.{ unit, source[0] });
+        try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(destination).?);
+        try std.Io.Dir.cwd().copyFile(source[1], std.Io.Dir.cwd(), destination, testing.io, .{});
+        const digest = try install.fileDigest(testing.io, destination);
+        try files.append(a, .{ .path = source[0], .sha256 = try a.dupe(u8, &digest) });
+    }
+    const manifest = try std.json.Stringify.valueAlloc(a, .{
+        .schema_version = 2,
+        .name = "metacodes-cli",
+        .release = .{ .version = "1.0.0", .channel = "stable" },
+        .files = files.items,
+    }, .{ .whitespace = .indent_2 });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ unit, "manifest.json" }), .data = manifest });
+    return std.fs.path.join(a, &.{ unit, "bin", "metacodes" });
+}
+
+fn runReal(env: *Env, home: []const u8, argv: []const []const u8) ![]const u8 {
+    const a = env.arena();
+    var map: std.process.Environ.Map = .init(a);
+    try map.put("PATH", "/usr/bin:/bin");
+    try map.put("HOME", home);
+    try map.put("TTY_SKIP_MODEL", "1");
+    const result = try std.process.run(a, testing.io, .{
+        .argv = argv,
+        .environ_map = &map,
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(180), .clock = .awake } },
+    });
+    if (result.term != .exited or result.term.exited != 0) {
+        std.debug.print("{s} {s} failed:\n{s}{s}\n", .{ argv[1], argv[2], result.stdout, result.stderr });
+        for ([_][]const u8{ result.stdout, result.stderr }) |output| printSelfCheckReport(a, output);
+        return error.TestUnexpectedResult;
+    }
+    return std.mem.concat(a, u8, &.{ result.stdout, result.stderr });
+}
+
+const SELF_CHECK_REPORT_NOTICE = "failed its self-check; the details are in ";
+
+fn printSelfCheckReport(a: std.mem.Allocator, output: []const u8) void {
+    const start = (std.mem.indexOf(u8, output, SELF_CHECK_REPORT_NOTICE) orelse return) + SELF_CHECK_REPORT_NOTICE.len;
+    const end = std.mem.indexOfAnyPos(u8, output, start, "\r\n") orelse output.len;
+    const path = output[start..end];
+    const report = std.Io.Dir.cwd().readFileAlloc(testing.io, path, a, .limited(1 << 20)) catch |err| {
+        std.debug.print("{s} could not be read: {s}\n", .{ path, @errorName(err) });
+        return;
+    };
+    std.debug.print("{s}:\n{s}\n", .{ path, report });
+}
+
+test "install: install --help and an install to another state root leave the home state root alone" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const exe = try stageRealUnit(&env);
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, home);
+    const elsewhere = try std.fs.path.join(a, &.{ env.root, "elsewhere" });
+    const runs = [_][]const []const u8{
+        &.{ exe, "install", "--help" },
+        &.{ exe, "install", "--prefix", try std.fs.path.join(a, &.{ env.root, "opt", "mc" }), "--state-dir", elsewhere },
+    };
+    for (runs) |argv| {
+        _ = try runReal(&env, home, argv);
+        try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ home, ".metacodes" }), .{}));
+    }
+    try std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ elsewhere, ".env.example" }), .{});
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ elsewhere, "models.toml" }), .{}));
+}
+
+test "install: --shared-state after install --help moves the legacy state, also past a home root holding only the bundled models.toml (#1238)" {
+    if (is_windows) return error.SkipZigTest;
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const exe = try stageRealUnit(&env);
+    for ([_]bool{ false, true }) |bundled_at_home| {
+        const case = if (bundled_at_home) "bundled" else "empty";
+        const home = try std.fs.path.join(a, &.{ env.root, case, "home" });
+        const prefix = try std.fs.path.join(a, &.{ env.root, case, "opt", "mc" });
+        const shared = try std.fs.path.join(a, &.{ home, ".metacodes" });
+        try std.Io.Dir.cwd().createDirPath(testing.io, home);
+        _ = try runReal(&env, home, &.{ exe, "install", "--prefix", prefix });
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ prefix, "state", "auth.json" }), .data = "{}" });
+        if (bundled_at_home) {
+            try std.Io.Dir.cwd().createDirPath(testing.io, shared);
+            try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ shared, "models.toml" }), .data = cc.app_state_env.bundled_models_toml });
+        }
+
+        _ = try runReal(&env, home, &.{ exe, "install", "--help" });
+        const output = try runReal(&env, home, &.{ exe, "install", "--prefix", prefix, "--upgrade", "--shared-state" });
+        if (std.mem.indexOf(u8, output, "moved your settings, sign-in and sessions") == null) {
+            std.debug.print("{s} home: {s}\n", .{ case, output });
+            return error.TestUnexpectedResult;
+        }
+        try testing.expectEqualStrings("{}", try std.Io.Dir.cwd().readFileAlloc(testing.io, try std.fs.path.join(a, &.{ shared, "auth.json" }), a, .limited(1 << 10)));
+    }
+}
 
 test "update: the real installer names every option update passes to a release unit" {
     const cli = std.mem.span(std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest);

@@ -36,7 +36,6 @@ pub const CommandOutcome = struct {
         mode_changed,
         dirs_changed,
         theme_changed,
-        vim_changed,
         reasoning_changed,
         compacted,
         /// 非本命令面负责（纯展示命令 / 未知动词）→ caller 自渲染/兜底。
@@ -55,7 +54,6 @@ pub const CommandOutcome = struct {
         compact: app_mod.App.CompactResult,
         dir: []const u8, // 新增目录
         theme: struct { variant: theme_mod.Variant, persisted: bool },
-        vim: bool,
         err_name: []const u8, // 错误名（借 @errorName，静态）
         text: []const u8, // 通用静态串（提示/回显）
     };
@@ -76,7 +74,6 @@ pub const CommandOutcome = struct {
             .compact => |c| std.fmt.bufPrint(buf, "compacted {d} messages ({d} → {d} active)", .{ c.dropped, c.before, c.after }) catch "compacted",
             .dir => |d| std.fmt.bufPrint(buf, "added directory: {s}", .{d}) catch "directory added",
             .theme => |t| std.fmt.bufPrint(buf, "theme → {s}", .{theme_mod.variantName(t.variant)}) catch "theme changed",
-            .vim => |on| if (on) "editor mode → vim" else "editor mode → emacs",
             .err_name => |e| std.fmt.bufPrint(buf, "error: {s}", .{e}) catch "error",
             .text => |t| t,
         };
@@ -121,7 +118,6 @@ pub const SessionService = struct {
             if (args.len == 0) return .{ .kind = .unhandled, .ok = true }; // 无参=列变体(展示)→caller
             return self.setTheme(args);
         }
-        if (eql(u8, verb, "vim")) return self.toggleVim();
         return .{ .kind = .unhandled, .ok = true };
     }
 
@@ -252,11 +248,6 @@ pub const SessionService = struct {
             return .{ .kind = .theme_changed, .ok = false, .data = .{ .err_name = @errorName(e) } };
         };
         return .{ .kind = .theme_changed, .ok = true, .data = .{ .theme = .{ .variant = variant, .persisted = persisted } } };
-    }
-
-    pub fn toggleVim(self: *SessionService) CommandOutcome {
-        const on = self.app.toggleVim();
-        return .{ .kind = .vim_changed, .ok = true, .data = .{ .vim = on } };
     }
 };
 
@@ -400,18 +391,6 @@ test "SessionService.exec: 未知动词 → unhandled(caller 兜底)" {
     var svc = SessionService.init(&app);
     const o = svc.exec(testing.allocator, "doctor", "");
     try testing.expectEqual(CommandOutcome.Kind.unhandled, o.kind);
-}
-
-test "SessionService: vim toggle → vim_changed + render" {
-    var app: app_mod.App = undefined;
-    app.config = types.Config{};
-    var svc = SessionService.init(&app);
-    const o = svc.exec(testing.allocator, "vim", "");
-    try testing.expectEqual(CommandOutcome.Kind.vim_changed, o.kind);
-    try testing.expect(o.ok);
-    try testing.expect(o.data.vim); // false→true
-    var buf: [64]u8 = undefined;
-    try testing.expectEqualStrings("editor mode → vim", o.render(&buf));
 }
 
 test "SessionService: compact → compacted + 结构化 data + render" {

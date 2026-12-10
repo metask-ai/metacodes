@@ -21,7 +21,6 @@ pub const APPROVE_PROMPT: &str = "Approve and start? [y]es / [e]dit / [n]o: ";
 pub const EDIT_PROMPT: &str = "Type the task statement to approve instead:";
 pub const CANCEL_PENDING: &str =
     "The interview cannot be stopped early; it is cancelled once the interviewer returns.";
-pub const ESCAPED_REQUEST: &str = "The interviewer cannot read a request with quotes, backslashes or line breaks yet. Rephrase it, or put [skip-interview] in front to approve it as typed.";
 pub const STILL_INTERVIEWING: &str =
     "The interviewer is still drafting the task; send this once it returns.";
 pub const BOARD_POLL: Duration = Duration::from_secs(2);
@@ -46,12 +45,6 @@ pub struct Pending {
     pub edit: String,
     pub cancelled: bool,
     pub approved: Option<String>,
-    pub skip_interview: bool,
-    pub escaped: bool,
-}
-
-pub fn needs_escape(text: &str) -> bool {
-    serde_json::to_string(text).is_ok_and(|json| json.contains('\\'))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -165,8 +158,6 @@ pub fn begin(state: &mut UiState, args: &str) -> Vec<Effect> {
         edit: String::new(),
         cancelled: false,
         approved: None,
-        skip_interview: false,
-        escaped: needs_escape(args),
     });
     let mut fx = say(state, CellKind::CommandResult, PREPARING);
     fx.push(ask(
@@ -193,12 +184,6 @@ pub fn prepared(state: &mut UiState, outcome: Result<String, String>) -> Vec<Eff
     p.terms = v["terms"].as_str().unwrap_or("").to_string();
     if let Some(request) = v["request"].as_str() {
         p.request = request.to_string();
-    }
-    p.skip_interview = v["skip_interview"].as_bool().unwrap_or(false);
-    if p.escaped && !p.skip_interview {
-        p.stage = Stage::Deciding;
-        state.transcript.push(CellKind::ResultWarn, ESCAPED_REQUEST);
-        return decide(state, "reject", None);
     }
     p.stage = Stage::Interviewing;
     let goal = p.request.clone();
@@ -231,11 +216,6 @@ fn decide(state: &mut UiState, decision: &str, text: Option<String>) -> Vec<Effe
     };
     p.stage = Stage::Starting;
     let approve = decision == "approve";
-    let text = match text {
-        Some(text) => Some(text),
-        None if approve && p.skip_interview && p.escaped => Some(p.request.clone()),
-        None => None,
-    };
     p.approved = approve.then(|| text.clone().unwrap_or(p.proposal.clone()));
     let mut request = json!({
         "run_id": p.run_id,
@@ -272,11 +252,7 @@ pub fn interviewed(state: &mut UiState, outcome: Result<String, String>) -> Vec<
             let Some(p) = &mut state.teamwork else {
                 return Vec::new();
             };
-            let proposal = if p.skip_interview {
-                p.request.clone()
-            } else {
-                v["proposal"].as_str().unwrap_or("").to_string()
-            };
+            let proposal = v["proposal"].as_str().unwrap_or("").to_string();
             p.proposal = proposal.clone();
             p.stage = Stage::Deciding;
             let terms = p.terms.clone();

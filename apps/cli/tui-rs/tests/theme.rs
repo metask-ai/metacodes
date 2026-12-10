@@ -1,5 +1,6 @@
 mod common;
 
+use std::num::NonZeroUsize;
 use std::path::Path;
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use metacodes_tui::app::dispatch;
 use metacodes_tui::app::run::settle_variant;
 use metacodes_tui::app::run::startup_variant;
 use metacodes_tui::app::run::wants_background_probe;
+use metacodes_tui::term::clipboard::CopyNotice;
 use metacodes_tui::term::probe;
 use metacodes_tui::view;
 use metacodes_tui::view::color::ColorCapability;
@@ -148,6 +150,53 @@ fn light_swaps_cyan_and_blue_and_uses_the_light_syntax_colors() {
     assert_eq!(buf[(0, 0)].fg, Color::Rgb(175, 0, 219));
     assert_eq!(buf[(1, 0)].bg, Color::Indexed(194));
     assert_eq!(buf[(2, 0)].fg, Color::Cyan);
+}
+
+#[test]
+fn copy_notices_take_the_accent_or_warn_color_and_fold_to_ascii_on_monochrome() {
+    let chars = NonZeroUsize::new(2_207).unwrap();
+    let copied = "✓ Copied 2,207 chars";
+    let sent = "✓ Sent 2,207 chars to the terminal's clipboard";
+    let tmux = "! tmux did not pass it on: set-clipboard on";
+    let cases = [
+        (CopyNotice::SystemClipboard { chars }, copied, Color::Cyan),
+        (CopyNotice::TerminalClipboard { chars }, sent, Color::Cyan),
+        (CopyNotice::TmuxDropped, tmux, Color::Yellow),
+    ];
+    for (notice, text, dark) in cases {
+        let ascii = text.replace('✓', "+");
+        let light = if dark == Color::Cyan {
+            Color::Blue
+        } else {
+            dark
+        };
+        for (variant, cap, shown, fg) in [
+            (Variant::Dark, ColorCapability::Truecolor, text, dark),
+            (Variant::Light, ColorCapability::Truecolor, text, light),
+            (Variant::Dark, ColorCapability::None, text, Color::Reset),
+            (
+                Variant::Monochrome,
+                ColorCapability::Truecolor,
+                ascii.as_str(),
+                Color::Reset,
+            ),
+        ] {
+            let mut d = with_theme(variant, cap);
+            d.event(Event::Copied(Some(notice)));
+            let buf = buffer(&d);
+            let y = view::layout(&d.state).notice.y;
+            let width = d.state.width;
+            let row: String = (0..width).map(|x| buf[(x, y)].symbol()).collect();
+            assert!(
+                row.ends_with(shown) && row.starts_with(' '),
+                "{variant:?} {cap:?}: {row:?}"
+            );
+            let start = width - shown.chars().count() as u16;
+            for x in start..width {
+                assert_eq!(buf[(x, y)].fg, fg, "{variant:?} {cap:?} column {x}");
+            }
+        }
+    }
 }
 
 #[test]

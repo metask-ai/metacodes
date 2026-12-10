@@ -1,4 +1,5 @@
 use super::Command;
+use super::DuringReply;
 use crate::app::Effect;
 use crate::app::UiState;
 use crate::app::reports;
@@ -11,6 +12,7 @@ pub const COMMAND: Command = Command {
     description: "List routes; refresh or remove one",
     takes_args: true,
     run,
+    during_reply,
 };
 
 const SLUG_MAX: usize = 64;
@@ -97,5 +99,13 @@ pub fn refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<Eff
             )
         }
         _ => say(state, CellKind::CommandResult, NOT_SIGNED_IN),
+    }
+}
+
+fn during_reply(args: &str) -> DuringReply {
+    if args.split_whitespace().next() == Some("remove") {
+        DuringReply::AfterReply
+    } else {
+        DuringReply::Now
     }
 }

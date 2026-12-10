@@ -13,7 +13,7 @@ Source paths are relative to the metacode-rust root.
 |---|---|---|
 | `src/text/wrapping.rs` | `metacode-rs/tui/src/wrapping.rs` | Import path of `push_owned_lines`; removed the `tracing::warn!` call in `map_owned_wrapped_line_to_range`; replaced `url::Url::parse` in `is_absolute_url_like` with a plain `scheme://host` split (no `url` dependency); tests: dropped `itertools` and `pretty_assertions`, join via `Vec` |
 | `src/text/line_utils.rs` | `metacode-rs/tui/src/render/line_utils.rs` | None |
-| `src/composer/textarea.rs` | `metacode-rs/tui/src/bottom_pane/textarea.rs` | Import paths (`key_hint`, `text_element`, `wrapping`); removed the `debug-logs` tracing call in the unhandled-key arm; tests: removed the `rand`-based fuzz test and its helper, `pretty_assertions` replaced by `std` `assert_eq!` |
+| `src/composer/textarea.rs` | `metacode-rs/tui/src/bottom_pane/textarea.rs` | Import paths (`key_hint`, `text_element`, `wrapping`); removed the `debug-logs` tracing call in the unhandled-key arm; `cursor_visual_row`, and Up/Down onto a soft-wrapped row stop before its last grapheme (`visual_row_end`); tests: removed the `rand`-based fuzz test and its helper, `pretty_assertions` replaced by `std` `assert_eq!` |
 | `src/composer/paste_burst.rs` | `metacode-rs/tui/src/bottom_pane/paste_burst.rs` | Tests use `std` `assert_eq!` instead of `pretty_assertions` |
 | `src/composer/key_hint.rs` | `metacode-rs/tui/src/key_hint.rs` | Only `has_ctrl_or_alt` and `is_altgr` kept |
 | `src/composer/text_element.rs` | `metacode-rs/protocol/src/user_input.rs` | Only `TextElement` (fields and `new`) and `ByteRange` kept; serde/schemars derives and doc comments removed |
@@ -29,3 +29,28 @@ Source paths are relative to the metacode-rust root.
 it reads the bundle root from `METASK_AGENTCORE_BUNDLE_DIR` only and, instead of
 building the bundle's crate, includes the bundle's `bindings/rust/src` files at
 build time. Nothing from the bundle is checked in here.
+
+## crossterm
+
+`third_party/crossterm/` is crossterm 0.29.0 from crates.io (MIT, license text
+in `third_party/crossterm/LICENSE`), the `.crate` whose SHA-256 is
+`d8b9f2e4c67f833b660cdb0a3523065869fb35570177239812ed4c905aeff87b` (the
+checksum `Cargo.lock` recorded for it), upstream commit
+`36d95b26a26e64b0f8c12edfe11f410a6d56a812`
+(`third_party/crossterm/.cargo_vcs_info.json`). `Cargo.toml` puts it in place
+of the registry crate with `[patch.crates-io]`, so ratatui uses it too. The
+files are those of the 0.29.0 `.crate` with line endings normalized to LF
+(upstream ships most of them with CRLF), less the upstream repository files
+`.github/`, `.gitignore`, `.travis.yml`, `docs/`, `README.md`, `CHANGELOG.md`
+and `examples/README.md`, plus one three-line patch:
+
+- `src/event/sys/unix/parse.rs`, `parse_csi_special_key_code`: a sequence
+  `CSI 27 ; <modifiers> ; <code> ~` (xterm modifyOtherKeys, and tmux's
+  default `extended-keys-format`) is parsed as the CSI u sequence
+  `CSI <code> ; <modifiers> u`, so Shift+Enter (`CSI 27;2;13~`) and Ctrl+letter
+  (`CSI 27;5;99~`) become key events; crossterm 0.29.0 rejects it and drops
+  the bytes. Three lines, before `let mut split`.
+
+Drop the directory and the `[patch.crates-io]` entry when an upgrade to a
+crossterm that parses this form on its own lands;
+`tests/single_screen.rs` (`check5_*`) shows whether it does.

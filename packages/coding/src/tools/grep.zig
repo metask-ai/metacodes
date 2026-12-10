@@ -10,6 +10,7 @@ const read_state = @import("../core/read_state.zig");
 const ToolResultBody = @import("context.zig").ToolResultBody;
 const artifact_store = @import("metacodes-guard").core.tool_result_artifact;
 const result_spool = @import("result_spool.zig");
+const read_artifact = @import("read_artifact.zig");
 const util_json = @import("metacodes-base").util.json;
 
 const STDERR_CAPTURE_BYTES: usize = 64 * 1024;
@@ -54,7 +55,8 @@ fn executeBodyInto(out: *ToolResultBody, ctx: *const ToolContext, args: []const 
             return error.GrepTargetConflict;
         }
         break :blk artifact_store.resolveSearchPath(allocator, ctx.artifact_root, id) catch |err| {
-            common.setErrorDetail(ctx.error_detail, allocator, "artifact '{s}' is not searchable: {s}", .{ id, @errorName(err) });
+            if (!read_artifact.explainStoreFailure(ctx, id, err))
+                common.setErrorDetail(ctx.error_detail, allocator, "artifact '{s}' is not searchable: {s}", .{ id, @errorName(err) });
             return err;
         };
     } else try path_mod.normalizeChecked(allocator, path_arg orelse ".", .{
@@ -1232,6 +1234,53 @@ test "Grep searches a recovered artifact without leaking the store path" {
     defer count_rendered.deinit(a);
     try std.testing.expect(std.mem.indexOf(u8, count_rendered.bytes, "1") != null);
     try std.testing.expect(std.mem.indexOf(u8, count_rendered.bytes, root) == null);
+}
+
+test "Grep artifact search tells a store it cannot use from an ID the store does not hold" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const id = "sha256:" ++ ("b" ** 64);
+    const args = "{\"pattern\":\"needle\",\"artifact_id\":\"" ++ id ++ "\"}";
+
+    var detail: ?[]const u8 = null;
+    defer if (detail) |text| a.free(text);
+    var ctx = ToolContext{ .allocator = a, .artifact_root = root, .error_detail = &detail };
+    try std.testing.expectError(error.ArtifactNotFound, executeBody(&ctx, args));
+    try std.testing.expectEqualStrings("artifact '" ++ id ++ "' is not searchable: ArtifactNotFound", detail.?);
+    a.free(detail.?);
+    detail = null;
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "tool-results", .data = "not a directory" });
+    try std.testing.expectError(error.ArtifactDirectoryUnsafe, executeBody(&ctx, args));
+    try std.testing.expectEqualStrings(
+        "The artifact store failed a safety check (ArtifactDirectoryUnsafe), so " ++ id ++ " was not read and it is unknown whether it is stored. This is a storage fault, not a missing artifact. Do not retry; use the preview in the original result and tell the user the artifact store needs attention.",
+        detail.?,
+    );
+}
+
+test "Grep artifact search refuses an entry whose bytes no longer match its ID" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const receipt = try artifact_store.persist(a, root, "needle here");
+    var blob_buffer: [128]u8 = undefined;
+    const blob = try std.fmt.bufPrint(&blob_buffer, "tool-results/sha256/{s}.blob", .{receipt.sha256[0..]});
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = blob, .data = "needle gone" });
+
+    const args = try std.fmt.allocPrint(a, "{{\"pattern\":\"needle\",\"artifact_id\":\"{s}\"}}", .{receipt.id()});
+    defer a.free(args);
+    var detail: ?[]const u8 = null;
+    defer if (detail) |text| a.free(text);
+    var ctx = ToolContext{ .allocator = a, .artifact_root = root, .error_detail = &detail };
+    try std.testing.expectError(error.ArtifactHashMismatch, executeBody(&ctx, args));
+    const expected = try std.fmt.allocPrint(a, "The stored copy of {s} is damaged (ArtifactHashMismatch), so none of it was returned. The artifact is stored, not missing, but its bytes cannot be trusted. Do not retry this ID; use the preview in the original result or run the tool that produced it again.", .{receipt.id()});
+    defer a.free(expected);
+    try std.testing.expectEqualStrings(expected, detail.?);
 }
 
 test "Grep artifact search refuses ambiguous or path-shaped requests" {

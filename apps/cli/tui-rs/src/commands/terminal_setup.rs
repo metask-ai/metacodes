@@ -7,6 +7,7 @@ pub const COMMAND: Command = Command {
     description: "Make Shift+Enter insert a newline in this terminal",
     takes_args: true,
     run,
+    during_reply: super::now,
 };
 
 pub const USAGE: &str = "Usage: /terminal-setup [restore | status]";

@@ -217,7 +217,11 @@ pub const MenuDismissal = struct {
     }
 };
 
-pub const CopyNotice = enum { system_clipboard, terminal_clipboard, tmux_dropped };
+pub const CopyNotice = union(enum) {
+    system_clipboard: usize,
+    terminal_clipboard: usize,
+    tmux_dropped,
+};
 
 /// 每个交互阶段(input 与 generating)各自拥有一份、进入阶段时重建的交互状态。
 /// 键盘分发两期共用这一份语义,所以它是两个阶段 payload 的公共部分,而不是会话状态。

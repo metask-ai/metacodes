@@ -436,6 +436,7 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
         Ask::Mode(Some(mode)) => match outcome {
             Ok(_) => {
                 state.info.permission_mode = super::reports::internal_mode(&mode).to_string();
+                state.pending_mode = None;
                 let text = format!(
                     "permission mode → {}",
                     super::reports::canonical_mode(&mode)

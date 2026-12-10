@@ -37,11 +37,56 @@ use crate::app::Effect;
 use crate::app::UiState;
 use crate::transcript::CellKind;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuringReply {
+    Now,
+    NextTurn,
+    AfterReply,
+}
+
 pub struct Command {
     pub name: &'static str,
     pub description: &'static str,
     pub takes_args: bool,
     pub run: fn(&mut UiState, &str) -> Vec<Effect>,
+    pub during_reply: fn(&str) -> DuringReply,
+}
+
+pub fn now(_args: &str) -> DuringReply {
+    DuringReply::Now
+}
+
+pub fn next_turn(_args: &str) -> DuringReply {
+    DuringReply::NextTurn
+}
+
+pub fn after_reply(_args: &str) -> DuringReply {
+    DuringReply::AfterReply
+}
+
+pub fn now_without_args(args: &str) -> DuringReply {
+    if args.is_empty() {
+        DuringReply::Now
+    } else {
+        DuringReply::AfterReply
+    }
+}
+
+pub fn during_reply(line: &str, is_skill: impl FnOnce(&str) -> bool) -> Option<DuringReply> {
+    let trimmed = trim_line(line);
+    if trimmed == "exit" {
+        return Some(DuringReply::AfterReply);
+    }
+    if trimmed == "?" {
+        return Some(DuringReply::Now);
+    }
+    let Slash { name, args, .. } = slash(trimmed)?;
+    Some(match find(name) {
+        Some(command) if !command.takes_args && !args.is_empty() => DuringReply::Now,
+        Some(command) => (command.during_reply)(args),
+        None if is_skill(name) => DuringReply::AfterReply,
+        None => DuringReply::Now,
+    })
 }
 
 pub const REGISTRY: &[Command] = &[
