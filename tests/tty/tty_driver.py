@@ -576,7 +576,8 @@ def run(bin_path, key_events, term_size=(24, 80), env=None,
                          程序的 DSR 6n;N 秒内 TEXT 没上屏或程序没发查询则抛 AssertionError
       "resize-now:RxC"   改窗口后只收 20ms(resize: 收 0.2s):把 resize 塞进一个按键序列的字节之间
       "signal:stopcont"  POSIX-only: stop and continue the child process
-      "signal:stopcont:cooked"  同上,停住期间把 pty 改回 canonical(像 shell 那样)
+      "signal:stopcont:cooked"  同上,停住期间把 pty 改回 canonical(像 shell 那样);SIGCONT 之后等到
+                         程序把 pty 改出 canonical 才返回,WAIT_S 秒内没改则抛 AssertionError
       "signal:NAME"      POSIX-only: send SIGNAME (HUP, TERM, KILL) to the child;
                          "signal:HUP+0.02+HUP" sends several, sleeping the given seconds between
     """
@@ -623,24 +624,27 @@ def reset_inherited_signals():
     signal.pthread_sigmask(signal.SIG_SETMASK, [])
 
 
-def _set_child_canonical(pid):
-    """What a job-control shell may leave behind while the child is stopped:
-    canonical input with signals, but no echo (so a test cannot mistake the
-    line discipline's own echo for the application's redraw)."""
-    import termios
+def _open_child_terminal(pid):
     name = subprocess.run(["ps", "-o", "tty=", "-p", str(pid)],
                           capture_output=True, text=True, check=True).stdout.strip()
     if not name or name in ("?", "??"):
         raise RuntimeError(f"child {pid} has no controlling terminal")
-    slave = os.open("/dev/" + name, os.O_RDWR | os.O_NOCTTY)
-    try:
-        attrs = termios.tcgetattr(slave)
-        attrs[0] |= termios.ICRNL
-        attrs[3] |= termios.ICANON | termios.ISIG | termios.IEXTEN
-        attrs[3] &= ~termios.ECHO
-        termios.tcsetattr(slave, termios.TCSANOW, attrs)
-    finally:
-        os.close(slave)
+    return os.open("/dev/" + name, os.O_RDWR | os.O_NOCTTY)
+
+
+def _set_canonical(terminal):
+    """What a job-control shell may leave behind while the child is stopped:
+    canonical input with signals, but no echo (so a test cannot mistake the
+    line discipline's own echo for the application's redraw)."""
+    attrs = termios.tcgetattr(terminal)
+    attrs[0] |= termios.ICRNL
+    attrs[3] |= termios.ICANON | termios.ISIG | termios.IEXTEN
+    attrs[3] &= ~termios.ECHO
+    termios.tcsetattr(terminal, termios.TCSANOW, attrs)
+
+
+def _is_canonical(terminal):
+    return bool(termios.tcgetattr(terminal)[3] & termios.ICANON)
 
 
 def _run_posix(bin_path, key_events, term_size, full_env,
@@ -726,9 +730,21 @@ def _run_posix(bin_path, key_events, term_size, full_env,
         stopped, status = os.waitpid(pid, os.WUNTRACED)
         if stopped != pid or not os.WIFSTOPPED(status):
             raise RuntimeError("child did not stop for signal:stopcont")
-        if cooked:
-            _set_child_canonical(pid)
-        os.kill(pid, signal.SIGCONT)
+        if not cooked:
+            os.kill(pid, signal.SIGCONT)
+            return
+        terminal = _open_child_terminal(pid)
+        try:
+            _set_canonical(terminal)
+            os.kill(pid, signal.SIGCONT)
+            deadline = time.monotonic() + WAIT_S
+            while _is_canonical(terminal):
+                if cap.eof or time.monotonic() >= deadline:
+                    raise AssertionError(
+                        f"the program left its terminal in canonical mode for {WAIT_S}s after SIGCONT")
+                cap._pump(0.02)
+        finally:
+            os.close(terminal)
 
     def send_signal(spec):
         import signal
