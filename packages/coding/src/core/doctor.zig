@@ -1296,7 +1296,7 @@ test "doctor receipt: vouches only for the file it describes" {
     const digest = try hashFile(binary);
 
     const Case = struct { receipt: ?[]const u8, want: ?bool };
-    const good_fmt = "{{\"receipt_schema\":\"{s}\",\"contract_schema\":\"{s}\",\"binary_sha256\":\"{s}\",\"binary_version\":\"tinykgd 0.3.0\",\"distribution\":\"bundled\",\"source_repository\":\"https://github.com/metask-ai/tinykg\",\"storage_format_version\":\"3\",\"store_schema_version\":\"3\",\"role\":\"{s}\",\"source_commit\":\"{s}\",\"bundle_key\":\"macos-universal-daemon\",\"license\":\"Apache-2.0\",\"target\":\"aarch64-macos\"}}";
+    const good_fmt = "{{\"receipt_schema\":\"{s}\",\"contract_schema\":\"{s}\",\"binary_sha256\":\"{s}\",\"binary_version\":\"tinykgd 0.3.0\",\"distribution\":\"bundled\",\"source_repository\":\"https://github.com/metask-ai/tinykg\",\"storage_format_version\":\"3\",\"store_schema_version\":\"3\",\"role\":\"{s}\",\"source_commit\":\"{s}\",\"bundle_key\":\"macos-aarch64-daemon\",\"license\":\"Apache-2.0\",\"target\":\"aarch64-macos\"}}";
     const commit = "0b04014ba8d0bcb1f9f73c63c12e49f3c2ee1ece";
     const good = try std.fmt.allocPrint(allocator, good_fmt, .{ RECEIPT_SCHEMA, TINYKG_CONTRACT_SCHEMA, digest, "daemon", commit });
     defer allocator.free(good);
