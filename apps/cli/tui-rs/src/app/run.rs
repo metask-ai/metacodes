@@ -902,11 +902,7 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
             let started = kernel.refresh_openrouter(trigger.when());
             return Some(Event::OpenRouterStarted(trigger, started));
         }
-        Effect::RefreshOffers => {
-            if let Err(err) = kernel.refresh_offers() {
-                return Some(Event::Kernel(KernelMsg::OffersRefreshed(Err(err))));
-            }
-        }
+        Effect::RefreshOffers => return Some(Event::OffersAsked(kernel.refresh_offers())),
         Effect::KillBackground => {
             return Some(Event::BackgroundKilled(kernel.kill_background_shells()));
         }

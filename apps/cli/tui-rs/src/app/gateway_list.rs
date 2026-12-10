@@ -1,6 +1,7 @@
 use serde_json::Value;
 
 use crate::kernel::MetaskCredential;
+use crate::kernel::OffersAsk;
 use crate::kernel::ReadinessCheck;
 use crate::route::start::METASK;
 
@@ -83,6 +84,34 @@ pub fn still_asking_text() -> String {
 
 pub const NOT_SIGNED_IN: &str = "not signed in";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Awaited {
+    #[default]
+    Nothing,
+    Request,
+    Answer(OffersAsk),
+}
+
+impl Awaited {
+    pub fn any(self) -> bool {
+        self != Awaited::Nothing
+    }
+
+    pub fn request(&mut self) {
+        if *self == Awaited::Nothing {
+            *self = Awaited::Request;
+        }
+    }
+
+    pub fn take_answer(&mut self, ask: OffersAsk) -> bool {
+        if *self != Awaited::Answer(ask) {
+            return false;
+        }
+        *self = Awaited::Nothing;
+        true
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 enum Answer {
     #[default]
@@ -95,14 +124,10 @@ enum Answer {
 pub struct GatewayList {
     held: bool,
     last: Answer,
-    outlived: bool,
 }
 
 impl GatewayList {
     pub fn answered(&mut self, listed: &Result<String, String>) -> bool {
-        if std::mem::take(&mut self.outlived) {
-            return false;
-        }
         let json = match listed {
             Ok(json) => json,
             Err(err) => {
@@ -135,11 +160,8 @@ impl GatewayList {
         }
     }
 
-    pub fn sign_in_changed(&mut self, asking: bool) {
-        *self = Self {
-            outlived: asking,
-            ..Self::default()
-        };
+    pub fn sign_in_changed(&mut self) {
+        *self = Self::default();
     }
 
     pub fn listed_by_sign_in(&mut self) {
@@ -220,7 +242,7 @@ mod tests {
         assert_eq!(list.shown(&ready(true, false), false), Shown::AsListed);
         assert_eq!(list.shown(&ready(true, false), true), Shown::AsListed);
         assert_eq!(providers(Shown::AsListed), vec!["metask", "deepseek"]);
-        list.sign_in_changed(false);
+        list.sign_in_changed();
         assert_eq!(list.shown(&ready(true, false), true), Shown::Asked);
         list.listed_by_sign_in();
         assert_eq!(list.shown(&ready(true, false), true), Shown::AsListed);
@@ -279,22 +301,22 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_asked_for_before_the_sign_in_changed_says_nothing_about_the_new_one() {
-        let mut list = GatewayList::default();
-        list.sign_in_changed(true);
-        assert!(!list.answered(&refreshed("listed", "")));
-        assert_eq!(list.shown(&ready(true, false), true), Shown::Asked);
-        assert_eq!(list.shown(&ready(true, false), false), Shown::AsListed);
-        assert!(list.answered(&refreshed("listed", "")));
-        assert_eq!(list.shown(&ready(true, false), true), Shown::AsListed);
-        list.sign_in_changed(true);
-        assert!(!list.answered(&refreshed("failed", "no connection")));
-        assert_eq!(list.shown(&ready(true, false), false), Shown::AsListed);
-        list.sign_in_changed(true);
-        list.listed_by_sign_in();
-        assert!(!list.answered(&refreshed("not_signed_in", "")));
-        assert_eq!(list.shown(&ready(true, false), true), Shown::AsListed);
-        assert_eq!(list.shown(&ready(true, false), false), Shown::AsListed);
+    fn only_the_answer_to_the_refresh_asked_for_last_is_taken() {
+        let mut awaited = Awaited::default();
+        assert!(!awaited.any());
+        assert!(!awaited.take_answer(OffersAsk(1)));
+        awaited.request();
+        assert_eq!(awaited, Awaited::Request);
+        assert!(!awaited.take_answer(OffersAsk(1)));
+        awaited = Awaited::Answer(OffersAsk(1));
+        awaited.request();
+        assert_eq!(awaited, Awaited::Answer(OffersAsk(1)));
+        awaited = Awaited::Answer(OffersAsk(2));
+        assert!(!awaited.take_answer(OffersAsk(1)));
+        assert!(awaited.any());
+        assert!(awaited.take_answer(OffersAsk(2)));
+        assert!(!awaited.any());
+        assert!(!awaited.take_answer(OffersAsk(2)));
     }
 
     #[test]

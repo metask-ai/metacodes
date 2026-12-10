@@ -272,6 +272,8 @@ pub struct FakeKernel {
     pub background_shells: usize,
     pub due: Vec<String>,
     pub refreshes: usize,
+    pub refresh_under_way: bool,
+    pub offers_asked: u64,
     pub unbound_marks: Vec<String>,
     pub refreshed_offers: Option<String>,
     pub listing: FakeListing,
@@ -345,6 +347,8 @@ impl FakeKernel {
             background_shells: 0,
             due: Vec::new(),
             refreshes: 0,
+            refresh_under_way: false,
+            offers_asked: 0,
             unbound_marks: Vec::new(),
             refreshed_offers: None,
             listing: FakeListing::NoKey,
@@ -995,8 +999,13 @@ impl Kernel for FakeKernel {
         }
     }
 
-    fn refresh_offers(&mut self) -> Result<(), String> {
+    fn refresh_offers(&mut self) -> Result<super::OffersAsk, String> {
         self.refreshes += 1;
+        if self.refresh_under_way && self.offers_asked > 0 {
+            return Ok(super::OffersAsk(self.offers_asked));
+        }
+        self.offers_asked += 1;
+        let ask = super::OffersAsk(self.offers_asked);
         let listed = match (
             &self.refreshed_offers,
             self.json.get(&super::Slot::Offers),
@@ -1010,8 +1019,8 @@ impl Kernel for FakeKernel {
         if let (Some(json), Ok(_)) = (&self.refreshed_offers, &listed) {
             self.offers = Some(json.clone());
         }
-        self.send(KernelMsg::OffersRefreshed(listed));
-        Ok(())
+        self.send(KernelMsg::OffersRefreshed { ask, listed });
+        Ok(ask)
     }
 
     fn cancel_agent(&mut self, id: &str) -> Result<(), String> {

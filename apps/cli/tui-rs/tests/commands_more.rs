@@ -1534,6 +1534,8 @@ fn signing_out_while_the_model_list_downloads_waits_for_it_first() {
     let ctrl_o = Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
     let fx = metacodes_tui::app::dispatch(&mut d.state, ctrl_o, now);
     assert!(fx.iter().any(|e| matches!(e, Effect::RefreshOffers)));
+    let ask = metacodes_tui::kernel::OffersAsk(1);
+    metacodes_tui::app::dispatch(&mut d.state, Event::OffersAsked(Ok(ask)), now);
     let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     metacodes_tui::app::dispatch(&mut d.state, esc, now);
     let logout = |d: &mut Driver| {
@@ -1566,7 +1568,10 @@ fn signing_out_while_the_model_list_downloads_waits_for_it_first() {
     );
     let fx = metacodes_tui::app::dispatch(
         &mut d.state,
-        Event::Kernel(KernelMsg::OffersRefreshed(Ok(r#"{"offers":[]}"#.into()))),
+        Event::Kernel(KernelMsg::OffersRefreshed {
+            ask,
+            listed: Ok(r#"{"offers":[]}"#.into()),
+        }),
         now,
     );
     assert!(!fx.iter().any(|e| matches!(e, Effect::AfterFrame(_))));

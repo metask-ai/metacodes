@@ -764,7 +764,8 @@ pub struct RealKernel {
     interview: Option<JoinHandle<()>>,
     once: Option<OnceRoute>,
     failure_route: Option<crate::app::next_step::Route>,
-    refresher: Option<JoinHandle<()>>,
+    refresher: Option<(super::OffersAsk, JoinHandle<()>)>,
+    offers_asked: u64,
     listing: Option<JoinHandle<()>>,
     binding: Option<Binding>,
     hooks: Option<Result<String, String>>,
@@ -820,6 +821,7 @@ impl RealKernel {
             once: None,
             failure_route: None,
             refresher: None,
+            offers_asked: 0,
             listing: None,
             binding: None,
             hooks: None,
@@ -2180,13 +2182,13 @@ impl Kernel for RealKernel {
         result
     }
 
-    fn refresh_offers(&mut self) -> Result<(), String> {
-        if self.refresher.as_ref().is_some_and(|h| !h.is_finished()) {
-            return Ok(());
+    fn refresh_offers(&mut self) -> Result<super::OffersAsk, String> {
+        if let Some((ask, handle)) = &self.refresher
+            && !handle.is_finished()
+        {
+            return Ok(*ask);
         }
-        if let Some(handle) = self.refresher.take() {
-            let _ = handle.join();
-        }
+        self.settle_refresh();
         let call = self
             .api
             .models()
@@ -2195,6 +2197,7 @@ impl Kernel for RealKernel {
         let api = Shared(self.api);
         let runtime = Shared(self.runtime.raw);
         let sink = self.bridge.sink.clone();
+        let ask = super::OffersAsk(self.offers_asked + 1);
         let handle = std::thread::Builder::new()
             .name("agentcore-offers-refresh".into())
             .stack_size(RUN_STACK_BYTES)
@@ -2211,14 +2214,15 @@ impl Kernel for RealKernel {
                         error.as_mut_ptr(),
                     )
                 };
-                let result = check(status, &error)
+                let listed = check(status, &error)
                     .map(|()| buffer_text(&out))
                     .map_err(|err| err.to_string());
-                sink(KernelMsg::OffersRefreshed(result));
+                sink(KernelMsg::OffersRefreshed { ask, listed });
             })
             .map_err(|err| err.to_string())?;
-        self.refresher = Some(handle);
-        Ok(())
+        self.offers_asked = ask.0;
+        self.refresher = Some((ask, handle));
+        Ok(ask)
     }
 
     fn refresh_openrouter(
@@ -2440,7 +2444,7 @@ impl Drop for RealKernel {
         let _ = self.abort_run();
         self.bridge.cancel_pending();
         self.join_worker();
-        if let Some(handle) = self.refresher.take() {
+        if let Some((_, handle)) = self.refresher.take() {
             if handle.is_finished() {
                 let _ = handle.join();
             } else {
@@ -3186,7 +3190,7 @@ impl RealKernel {
     }
 
     fn settle_refresh(&mut self) {
-        if let Some(handle) = self.refresher.take() {
+        if let Some((_, handle)) = self.refresher.take() {
             let _ = handle.join();
         }
     }

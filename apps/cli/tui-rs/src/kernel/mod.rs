@@ -117,6 +117,9 @@ pub enum ScriptAction {
     Panic,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OffersAsk(pub u64);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KernelMsg {
     Event(CoreEvent),
@@ -124,7 +127,10 @@ pub enum KernelMsg {
     RunEnded(RunEnd),
     Script(ScriptAction),
     TeamworkInterviewed(Result<String, String>),
-    OffersRefreshed(Result<String, String>),
+    OffersRefreshed {
+        ask: OffersAsk,
+        listed: Result<String, String>,
+    },
     OpenRouterListed(Result<usize, crate::route::openrouter_listing::Failure>),
     Warning(String),
     McpWait(bool),
@@ -400,7 +406,7 @@ pub trait Kernel {
     fn take_due(&mut self) -> Result<Vec<String>, String> {
         Ok(Vec::new())
     }
-    fn refresh_offers(&mut self) -> Result<(), String> {
+    fn refresh_offers(&mut self) -> Result<OffersAsk, String> {
         Err("Unsupported".to_string())
     }
     fn refresh_openrouter(
