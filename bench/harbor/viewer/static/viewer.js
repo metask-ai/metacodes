@@ -1027,15 +1027,25 @@ const harnessSettingsText = (harness) => harness.settings_view
   : '未记录（创建于 agent 设置之前）';
 const skippedFeatures = (b, item) => item.features ? (b.features || []).filter((name) => !item.features.includes(name)) : [];
 
-// Fills the run form for another run on profile `b` with one model (the
-// page's model filter, else the last run's): that model's suites and tasks
-// from the task rows (on the profile page) or the queued datasets, or only
-// the tasks whose latest attempts include an invalid one.
 const hasInvalid = (t) => t.attempts.some((a) => a.status === 'invalid');
 function runModel(b) {
   return b.tasks && state.profileModel && state.profileModel !== 'all' ? state.profileModel : b.items[b.items.length - 1]?.model;
 }
-function runAgain(b, onlyInvalid) {
+function canRerunInvalid(b) {
+  if (!b.can_run || !b.tasks || b.status === 'cancelling') return false;
+  const model = runModel(b);
+  const finished = new Set(b.items.filter((item) => item.model === model && !['running', 'pending'].includes(item.status))
+    .flatMap((item) => [item.run, ...(item.resumed_runs || []), ...(item.previous_runs || [])]));
+  return b.tasks.some((t) => t.model === model && t.job && finished.has(t.job) && hasInvalid(t));
+}
+async function rerunInvalid(b, button) {
+  const model = runModel(b);
+  if (!confirm(`在原作业中重跑 ${model} 已结束评测的无效题？`)) return;
+  button.disabled = true;
+  try { await api('/api/profile/rerun-invalid', { id: b.id, model }); await render(); }
+  catch (error) { button.disabled = false; setConnection(false, error.message); }
+}
+function createProfileJob(b) {
   const last = b.items[b.items.length - 1] || {};
   const model = runModel(b);
   const lastOfModel = [...b.items].reverse().find((i) => i.model === model) || last;
@@ -1045,7 +1055,7 @@ function runAgain(b, onlyInvalid) {
   const wanted = new Map();
   const add = (suite, task) => { if (!wanted.has(suite)) wanted.set(suite, []); if (!wanted.get(suite).includes(task)) wanted.get(suite).push(task); };
   if (b.tasks) {
-    for (const t of b.tasks.filter((x) => x.model === model)) if (!onlyInvalid || hasInvalid(t)) add(t.suite, t.task);
+    for (const t of b.tasks.filter((x) => x.model === model)) add(t.suite, t.task);
   } else {
     for (const item of b.items.filter((i) => i.model === model)) for (const task of item.tasks || []) add(item.suite, task);
   }
@@ -1114,8 +1124,8 @@ function itemActions(b, index) {
 function profileActions(b) {
   const keep = (handler) => (event) => { event.stopPropagation(); handler(event.currentTarget); };
   return [
-    b.tasks && b.tasks.some((t) => t.model === runModel(b) && hasInvalid(t))
-      ? h('button', { type: 'button', class: 'button', title: '只选最新结果里有无效尝试的题（网络波动、环境故障等导致）', onclick: keep(() => runAgain(b, true)) }, '重跑无效的题') : null,
+    canRerunInvalid(b)
+      ? h('button', { type: 'button', class: 'button', title: '只选最新结果里有无效尝试的题（网络波动、环境故障等导致）', onclick: keep((button) => rerunInvalid(b, button)) }, '重跑无效的题') : null,
     profileActive(b)
       ? h('button', { type: 'button', class: 'button', onclick: keep((button) => stopProfile(b, button)) }, '停止队列')
       : deleteProfileButton(b),
@@ -1446,7 +1456,7 @@ async function renderOverview() {
   navCurrent('overview');
   $('#title').textContent = 'Profiles';
   crumbs([]);
-  const { profiles, jobs, runs, can_run: canRun, pricing, concurrency_setting: concurrencySetting } = await api(withPrice('/api/jobs'));
+  const { profiles, jobs, runs, can_run: canRun, pricing, concurrency_setting: concurrencySetting, global_auto_rerun: globalAutoRerun } = await api(withPrice('/api/jobs'));
   state.live = profiles.some(profileActive) || jobs.some((j) => j.running) || runs.some((r) => ['queued', 'starting', 'running', 'cancelling'].includes(r.status));
   $('#create-run').hidden = !canRun;
   const knownIds = new Set(profiles.map((p) => p.id));
@@ -1529,7 +1539,8 @@ async function renderOverview() {
         : `成本口径：${pricing?.label || PRICE_LABELS[state.priceSchedule]} · 点击任意指标或评测集直达问题题`,
     ) : null;
     const concurrencyBar = concurrencySetting ? h('div', { class: 'concurrency-bar' }, h('span', { class: 'muted', text: '全局并发数' }),
-      concurrencyControl(concurrencySetting, canRun, redraw)) : null;
+      concurrencyControl(concurrencySetting, canRun, redraw),
+      autoRerunControl(globalAutoRerun, canRun)) : null;
     const dock = chosen.length >= 2 ? multiProfileCompareDock(chosen, redraw) : null;
     const matrixWrap = h('div', { class: 'ov-matrix-wrap' });
 
@@ -2254,12 +2265,12 @@ async function renderProfile(id) {
           pendingItems ? `队列剩余 ${pendingItems} 项` : `共 ${groups.length} 个作业`,
           authCount ? `已设 ${authCount} 项权威` : null,
           b.concurrency_setting ? '全局' + concurrencyText(b.concurrency_setting.concurrency, b.concurrency_setting.auto_concurrency) : null,
-          `自动重跑：${b.auto_rerun_invalid ? '开' : '关'}`,
+          `自动重跑：${(b.global_auto_rerun || b.auto_rerun_invalid) ? '开' : '关'}`,
         ].filter(Boolean).join(' · ') })),
       h('div', { class: 'row-actions', style: 'flex-wrap:wrap' },
-        b.can_run && b.tasks.some((t) => t.model === runModel(b) && hasInvalid(t))
-          ? h('button', { type: 'button', class: 'button sm', onclick: () => runAgain(b, true) }, '重跑无效的题') : null,
-        b.can_run ? h('button', { type: 'button', class: 'button primary sm', onclick: () => runAgain(b, false) }, '创建作业') : null,
+        canRerunInvalid(b)
+          ? h('button', { type: 'button', class: 'button sm', onclick: (event) => rerunInvalid(b, event.currentTarget) }, '重跑无效的题') : null,
+        b.can_run ? h('button', { type: 'button', class: 'button primary sm', onclick: () => createProfileJob(b) }, '创建作业') : null,
         h('button', { type: 'button', class: 'button sm', 'aria-expanded': String(state.profileExpanded),
           onclick: () => { state.profileExpanded = !state.profileExpanded; redraw(); } },
           state.profileExpanded ? '收起作业 / 设置 / 诊断 ▴' : `展开作业 (${groups.length}) / 设置 / 诊断 ▾`)));
@@ -2287,7 +2298,7 @@ async function renderProfile(id) {
         h('dl', { class: 'kv' },
           h('dt', { text: '名称' }), h('dd', {}, nameRow, renameForm),
           h('dt', { text: '全局并发数' }), h('dd', {}, concurrencyControl(b.concurrency_setting, b.can_run, redraw)),
-          h('dt', { text: '自动重跑' }), h('dd', {}, autoRerunControl(b)),
+          h('dt', { text: '自动重跑' }), h('dd', {}, b.global_auto_rerun ? '全局已开启' : autoRerunControl(b.auto_rerun_invalid, b.can_run, b.id)),
           h('dt', { text: '编号' }), h('dd', { class: 'mono', text: b.id }),
           ...(b.harness ? [
             h('dt', { text: 'Harness' }), h('dd', {}, h('b', { class: 'mono', text: b.harness.label }),
@@ -2550,19 +2561,20 @@ function concurrencyControl(setting, canRun, onChange = render) {
   return form;
 }
 
-function autoRerunControl(b) {
-  const text = '评测集跑完后，自动把有无效尝试的题再排队运行，每个评测集最多重跑 2 轮';
-  const input = h('input', { type: 'checkbox', checked: !!b.auto_rerun_invalid, disabled: !b.can_run, 'aria-label': '自动重跑无效的题' });
+function autoRerunControl(enabled, canRun, profile) {
+  const label = profile ? '自动重跑无效的题' : '全局自动重跑无效的题';
+  const text = profile ? '每项评测最多重跑 2 轮' : '开启后适用于所有 Profile，每项评测最多 2 轮。关闭后沿用各 Profile 设置。';
+  const input = h('input', { type: 'checkbox', checked: !!enabled, disabled: !canRun, 'aria-label': label });
   const feedback = h('span', { class: 'muted', role: 'status', text });
   input.addEventListener('change', async () => {
     input.disabled = true;
     feedback.textContent = '正在保存…';
     try {
-      await api('/api/profile/auto-rerun', { id: b.id, enabled: input.checked });
+      await api(profile ? '/api/profile/auto-rerun' : '/api/auto-rerun', { id: profile, enabled: input.checked });
       render();
     } catch (error) { input.checked = !input.checked; input.disabled = false; feedback.textContent = error.message; }
   });
-  return h('label', { class: 'check' }, input, h('span', { text: '自动重跑无效的题' }), feedback);
+  return h('label', { class: 'check' }, input, h('span', { text: label }), feedback);
 }
 
 // The latest results of each model side by side, when the profile has several:

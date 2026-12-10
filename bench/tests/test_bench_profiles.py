@@ -640,32 +640,71 @@ class ProfileTest(unittest.TestCase):
             self.client.request('api/profile/item', {'id': created['id'], 'index': 0, 'action': 'resume'})
 
     def test_auto_rerun_queues_invalid_tasks_of_a_finished_dataset_at_most_twice(self):
+        self.manager.profiles.stop()
+        self.manager.profiles._thread.join()
         created = self.client.request('api/profiles/run', self.request(items=[{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}]))
         with self.assertRaisesRegex(ValueError, 'true 或 false'):
-            self.client.request('api/profile/auto-rerun', {'id': created['id'], 'enabled': 1})
-        changed = self.client.request('api/profile/auto-rerun', {'id': created['id'], 'enabled': True})
-        self.assertEqual(changed, {'id': created['id'], 'auto_rerun_invalid': True})
+            self.client.request('api/auto-rerun', {'enabled': 1})
+        changed = self.client.request('api/auto-rerun', {'enabled': True})
+        self.assertEqual(changed, {'global_auto_rerun': True})
+        before_launch = []
+        launch = self.manager.profiles.launch_item
+
+        def check_queued(record, item, concurrency, auto):
+            persisted = self.manager.profiles.get(record['id'])['items'][0]
+            before_launch.append((persisted['status'], persisted.get('auto_rerun', 0)))
+            return launch(record, item, concurrency, auto)
+
         with patch.object(self.manager.profiles, 'invalid_tasks', return_value=['fix-git']) as invalid:
-            record = self.wait_profile(created['id'])
-        self.assertEqual([(i['status'], i.get('auto_rerun'), i['tasks']) for i in record['items']],
-                         [('finished', None, ['fix-git']), ('finished', 1, ['fix-git']), ('finished', 2, ['fix-git'])])
+            with patch.object(self.manager.profiles, 'launch_item', side_effect=check_queued):
+                record = self.wait_profile(created['id'])
+        self.assertEqual(before_launch, [('pending', 0), ('pending', 1), ('pending', 2)])
+        self.assertEqual(len(record['items']), 1)
+        item = record['items'][0]
+        self.assertEqual((item['status'], item['auto_rerun'], item['submission']),
+                         ('finished', 2, created['items'][0]['submission']))
+        self.assertEqual(len(item['resumed_runs']), 2)
         self.assertEqual(invalid.call_count, 2)
-        prior_run = record['items'][2]['run']
-        self.client.request('api/profile/item', {'id': created['id'], 'index': 2, 'action': 'run'})
-        self.client.request('api/profile/auto-rerun', {'id': created['id'], 'enabled': False})
+        history = [*item['resumed_runs'], item['run']]
+        self.client.request('api/profile/item', {'id': created['id'], 'index': 0, 'action': 'run'})
+        self.client.request('api/auto-rerun', {'enabled': False})
         with patch.object(self.manager.profiles, 'invalid_tasks', return_value=['fix-git']) as invalid:
             record = self.wait_profile(created['id'])
-        self.assertEqual(len(record['items']), 3)
-        self.assertNotIn('auto_rerun', record['items'][2])
-        self.assertEqual(record['items'][2]['previous_runs'], [prior_run])
+        self.assertEqual(len(record['items']), 1)
+        self.assertNotIn('auto_rerun', record['items'][0])
+        self.assertEqual(record['items'][0]['previous_runs'], history)
         invalid.assert_not_called()
 
+    def test_manual_invalid_retry_reuses_only_the_finished_row_with_invalid_attempts(self):
+        self.manager.profiles.stop()
+        self.manager.profiles._thread.join()
+        record = self.wait_profile(self.client.request('api/profiles/run', self.request())['id'])
+        left, right = record['items']
+        trial = self.manager.jobs_dir / left['run'] / 'fix-git__fake' / 'result.json'
+        result = json.loads(trial.read_text())
+        del result['verifier_result']
+        _write(trial, result)
+        self.workbench.library.sync(verify=True)
+        request = {'id': record['id'], 'model': left['model']}
+        replay = self.client.request('api/profile/rerun-invalid', request)
+        self.assertEqual([(i['index'], i['submission'], i['status']) for i in replay['items']],
+                         [(0, left['submission'], 'pending'), (1, right['submission'], 'finished')])
+        self.assertEqual(replay['items'][0]['resumed_runs'], [left['run']])
+        with self.assertRaisesRegex(ValueError, '没有可重跑'):
+            self.client.request('api/profile/rerun-invalid', request)
+        finished = self.wait_profile(record['id'])
+        self.assertEqual(finished['items'][1]['run'], right['run'])
+        self.assertNotEqual(finished['items'][0]['run'], left['run'])
+
     def test_an_unreadable_result_skips_the_auto_rerun_and_the_queue_goes_on(self):
+        self.manager.profiles.stop()
+        self.manager.profiles._thread.join()
         first = self.client.request('api/profiles/run', self.request(items=[{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}]))
-        self.client.request('api/profile/auto-rerun', {'id': first['id'], 'enabled': True})
+        self.client.request('api/auto-rerun', {'enabled': True})
+        self.assertTrue(self.client.request('api/jobs')['global_auto_rerun'])
         second = self.client.request('api/profiles/run', self.request(items=[{'suite': 'terminal-bench-2.1', 'tasks': ['fix-git']}],
                                                                        features=['execute_code']))
-        self.client.request('api/profile/auto-rerun', {'id': second['id'], 'enabled': True})
+        self.assertTrue(self.client.request('api/profile?id=' + second['id'])['global_auto_rerun'])
         self.assertNotEqual(first['id'], second['id'])
         errors = {first['id']: PermissionError('denied'), second['id']: AttributeError('malformed result')}
 
@@ -1509,11 +1548,10 @@ class ProfileTest(unittest.TestCase):
         self.assertEqual((again['items'][1]['submission'], again['items'][1]['status']), (group, 'pending'))
         self.wait_profile(pid)
         replay = self.client.request('api/profile/submission', {**command, 'action': 'run'})
-        self.assertEqual(len(replay['items']), 6)
-        left, right = replay['items'][-2:]
-        self.assertEqual(left['submission'], right['submission'])
-        self.assertNotIn(left['submission'], {group, ended['items'][2]['submission']})
-        self.assertEqual([i['suite'] for i in replay['items'][-2:]], [i['suite'] for i in first['items']])
+        self.assertEqual([(i['index'], i['submission'], i['status']) for i in replay['items']],
+                         [(0, group, 'pending'), (1, group, 'pending'),
+                          (2, ended['items'][2]['submission'], 'finished'), (3, ended['items'][3]['submission'], 'finished')])
+        self.assertEqual(replay['items'][0]['previous_runs'], [ended['items'][0]['run']])
 
     def test_requeuing_the_first_row_leaves_the_waiting_dataset_first(self):
         self.manager.profiles.stop()
@@ -1569,7 +1607,7 @@ class ProfileTest(unittest.TestCase):
         pending_view = self.client.request('api/profile?id=' + pid)
         self.assertEqual(pending_view['items'][0]['job']['planned'], 2)
         self.assertEqual(pending_view['items'][0]['job']['summary']['counts']['pass'], 1)
-        self.assertEqual(pending_view['progress'], {'done': 2, 'planned': 2})
+        self.assertEqual(pending_view['progress'], {'done': 1, 'planned': 2})
 
         self.client.request('api/profile/item', {'id': pid, 'index': 0, 'action': 'cancel'})
         cancelled = self.manager.profiles.get(pid)['items'][0]
@@ -1800,7 +1838,7 @@ class ProfileTest(unittest.TestCase):
         stopped = self.client.request('api/profile/submission', {**command, 'action': 'cancel'})
         self.assertEqual([i['status'] for i in stopped['items']], ['finished', 'skipped', 'pending', 'skipped'])
         replay = self.client.request('api/profile/submission', {**command, 'action': 'run'})
-        self.assertEqual([i['suite'] for i in replay['items'][4:]], [first['suite'], waiting['suite']])
+        self.assertEqual([i['status'] for i in replay['items']], ['pending', 'pending', 'pending', 'skipped'])
 
     def test_models_that_ran_different_tasks_are_also_compared_on_the_common_ones(self):
         def entry(status):
@@ -2019,8 +2057,9 @@ class ProfileTest(unittest.TestCase):
         reruns = iter([['cancel-async-tasks']])
         with patch.object(self.manager.profiles, 'invalid_tasks', side_effect=lambda _run: next(reruns, [])):
             records = {profile: self.wait_profile(profile) for profile in (metacodes, harness)}
-        first, retry = (item['run'] for item in records[metacodes]['items'])
-        self.assertEqual(records[metacodes]['items'][1]['tasks'], ['cancel-async-tasks'])
+        item, = records[metacodes]['items']
+        first, retry = *item['resumed_runs'], item['run']
+        self.assertEqual(item['request']['tasks'], ['cancel-async-tasks'])
 
         def trials(run, rewards):
             job = self.manager.jobs_dir / run

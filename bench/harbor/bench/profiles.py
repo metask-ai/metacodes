@@ -570,6 +570,16 @@ class ProfileManager:
             return result
         return {**result, "run": warnings[0]["run"], "warning": "；".join(w["warning"] for w in warnings)}
 
+    def global_auto_rerun(self) -> bool:
+        return data.read_json(self.runs.jobs_dir / ".bench-auto-rerun") is True
+
+    def set_global_auto_rerun(self, enabled: Any) -> Dict[str, Any]:
+        if type(enabled) is not bool:
+            raise ValueError("enabled 必须是 true 或 false")
+        with self.lock:
+            atomic_json(self.runs.jobs_dir / ".bench-auto-rerun", enabled)
+        return {"global_auto_rerun": enabled}
+
     def set_auto_rerun(self, profile: Any, enabled: Any) -> Dict[str, Any]:
         if type(enabled) is not bool:
             raise ValueError("enabled 必须是 true 或 false")
@@ -686,10 +696,9 @@ class ProfileManager:
                 if any(item["status"] not in ITEM_DONE for item in items):
                     raise ValueError("作业还在等待或运行")
                 originals = [item for item in items if not item.get("retry")]
-                if any(not isinstance(item.get("request"), dict) for item in originals):
-                    raise ValueError("旧记录缺少启动参数，请从 Profile 创建作业")
-                planned = [rerun(item, item["tasks"], 0) for item in originals]
-                record = self._append({"id": profile}, None, planned)
+                for item in originals:
+                    self.prepare_requeue(record, item, item["tasks"])
+                self.save(record)
             else:
                 raise ValueError("作业操作只能是 cancel、run 或 delete")
         self.wake()
@@ -728,40 +737,36 @@ class ProfileManager:
     def requeue_item(self, profile: Any, index: Any, tasks: List[str], *, resume: bool = False) -> Dict[str, Any]:
         with self.lock:
             record, item = self.record_item(profile, index)
-            if record["status"] == "cancelling":
-                raise ValueError("评测配置正在停止，请等它停止后再运行")
-            if item["status"] not in ITEM_DONE:
-                raise ValueError("这个评测集还在等待或运行")
-            if not isinstance(item.get("request"), dict):
-                raise ValueError("这个评测集是早期版本排的，请在评测配置上重新运行")
-            if not tasks:
-                raise ValueError("这个评测集没有要运行的题")
-            if isinstance(item.get("run"), str) and item["run"]:
-                item.setdefault("run_statuses", {})[item["run"]] = item["status"]
-            if resume:
-                resumed = current_runs(item)
-                if resumed:
-                    item["resumed_runs"] = resumed
-                else:
-                    item.pop("resumed_runs", None)
-            else:
-                previous = item_runs(item)
-                if previous:
-                    item["previous_runs"] = previous
-                else:
-                    item.pop("previous_runs", None)
-                item.pop("resumed_runs", None)
-            for key in ("waiting", "auto_rerun", "auto_rerun_error", "cancel_requested", "concurrency", "pinned_concurrency"):
-                item.pop(key, None)
-            request = {key: value for key, value in item["request"].items() if key != "concurrency"}
-            request["tasks"] = list(tasks)
-            item.update(request=request, status="pending", run=None, error=None, started_at=None, finished_at=None)
-            item["queued_at"] = now()
-            if record["status"] not in PROFILE_ACTIVE:
-                record.update(status="queued", cancel_requested=False, finished_at=None)
+            self.prepare_requeue(record, item, tasks, resume=resume)
             self.save(record)
         self.wake()
         return public(record)
+
+    @staticmethod
+    def prepare_requeue(record, item, tasks, *, resume=False):
+        if record["status"] == "cancelling":
+            raise ValueError("评测配置正在停止，请等它停止后再运行")
+        if item["status"] not in ITEM_DONE:
+            raise ValueError("这个评测集还在等待或运行")
+        if not isinstance(item.get("request"), dict):
+            raise ValueError("这个评测集是早期版本排的，请在评测配置上重新运行")
+        if not tasks:
+            raise ValueError("这个评测集没有要运行的题")
+        if isinstance(item.get("run"), str) and item["run"]:
+            item.setdefault("run_statuses", {})[item["run"]] = item["status"]
+        if resume:
+            item["resumed_runs"] = current_runs(item)
+        else:
+            item["previous_runs"] = item_runs(item)
+            item.pop("resumed_runs", None)
+        for key in ("waiting", "auto_rerun", "auto_rerun_error", "cancel_requested", "concurrency", "pinned_concurrency"):
+            item.pop(key, None)
+        request = {key: value for key, value in item["request"].items() if key != "concurrency"}
+        request["tasks"] = list(tasks)
+        item.update(request=request, status="pending", run=None, error=None, started_at=None, finished_at=None)
+        item["queued_at"] = now()
+        if record["status"] not in PROFILE_ACTIVE:
+            record.update(status="queued", cancel_requested=False, finished_at=None)
 
     def invalid_tasks(self, run: str) -> List[str]:
         receipt = data.read_json(self.runs.records / (run + ".json")) or {}
@@ -775,10 +780,10 @@ class ProfileManager:
         return sorted({row["task"] for row in rows if row["status"] == "invalid"})
 
     def queue_invalid_rerun(self, record: Dict[str, Any], item: Dict[str, Any]) -> None:
-        """With the profile's auto rerun on, queue the tasks of a finished
-        dataset that had invalid trials, at most MAX_AUTO_RERUNS rounds."""
         next_round = item.get("auto_rerun", 0) + 1
-        if not record.get("auto_rerun_invalid") or item["status"] != "finished" or next_round > MAX_AUTO_RERUNS:
+        if item["status"] != "finished" or next_round > MAX_AUTO_RERUNS:
+            return
+        if not (record.get("auto_rerun_invalid") or self.global_auto_rerun()):
             return
         if not item.get("run") or not isinstance(item.get("request"), dict):
             return
@@ -788,9 +793,9 @@ class ProfileManager:
             item["auto_rerun_error"] = f"读取结果失败，没有自动重跑无效的题：{exc}"
             return
         if tasks:
-            again = rerun(item, tasks, next_round)
-            record["items"].append({**again, "queued_at": now(), "retry": True,
-                                    "submission": item["submission"]})
+            self.prepare_requeue(record, item, tasks, resume=True)
+            item["auto_rerun"] = next_round
+            self.save(record)
 
     # -------------------------------------------------------------- scheduler
 
@@ -1111,19 +1116,6 @@ def forget_item_run(item: Dict[str, Any], name: str) -> bool:
                 item.pop(field, None)
             changed = True
     return changed
-
-
-def rerun(item: Dict[str, Any], tasks: List[str], auto_round: int) -> Dict[str, Any]:
-    again = {key: value for key, value in item.items()
-             if key not in ("index", "waiting", "auto_rerun", "auto_rerun_error", "cancel_requested", "retry",
-                            "concurrency", "pinned_concurrency", "resumed_runs", "previous_runs", "run_seqs",
-                            "run_statuses")}
-    request = {key: value for key, value in item["request"].items() if key != "concurrency"}
-    again.update(request={**request, "tasks": list(tasks)}, tasks=list(tasks), status="pending",
-                 run=None, error=None, started_at=None, finished_at=None)
-    if auto_round:
-        again["auto_rerun"] = auto_round
-    return again
 
 
 def queued_since(record: Dict[str, Any]) -> str:
