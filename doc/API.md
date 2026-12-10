@@ -966,7 +966,11 @@ removable by running uninstall again), and 2 means a usage error.
   prompt, and what a typed line does depends on what it is. Plain text goes
   to the running turn (`session_submit_input`); it is echoed when the model
   takes it and becomes the next turn when the reply ends first. A `!cmd`
-  shell line waits for the reply to end. A slash command is never sent to
+  shell line waits for the reply to end. A line is a slash command by the
+  idle prompt's rule: without the blanks around it, it is `/`, a name
+  (letters, digits and `_`, with `:` or `-` after the first character), and
+  then a blank or the end of the line. `/usr/bin is missing` is plain text,
+  and `/tmp is full` is an unknown command. A slash command is never sent to
   the model; each one is in one of three classes, by what it touches in the
   kernel:
 
@@ -978,6 +982,18 @@ removable by running uninstall again), and 2 means a usage error.
 
   What a command prints during a reply stays where it was typed: the rest
   of the reply continues below it.
+  The second class keeps one choice of each kind until the reply ends: a
+  later `/model` or `/alias use` choice replaces the earlier one, a later
+  `/effort <level>` the earlier level, and a later `/skills` change the
+  earlier change to the same skill. When the reply ends, however it ends,
+  the model choice is committed first, then the effort level is set, then
+  the skill overrides are written, whatever order they were typed in. The
+  level is therefore set on the model the session has after the switch, and
+  a model that takes no reasoning level answers `/effort failed: ...`. The
+  `/skills` dialog shows what is saved, not the changes that are waiting:
+  opened again in the same reply it cannot take a waiting change back, and
+  closing it unchanged prints `No changes` while the waiting changes are
+  still written.
   A command that waits prints `<command> will run when this reply finishes
   · Esc interrupts the reply and cancels it` and shows under the spinner
   with the other waiting input. When the reply ends, waiting input runs in
@@ -986,7 +1002,9 @@ removable by running uninstall again), and 2 means a usage error.
   holds what follows it. `Esc` and `Ctrl+C` interrupt the reply as before
   (with the menu open too); an interrupted reply drops the commands that
   were waiting (`<command> was cancelled`, still in the input history) and
-  keeps waiting plain text and shell lines, which run next.
+  keeps waiting plain text and shell lines, which run next. An `Esc` that
+  arrives after the reply has ended on its own interrupts nothing, and the
+  waiting commands run.
 `metacodes --resume <id>` starts the interactive REPL as a stored session of
 the working directory (an id or id prefix, the rule `/resume <id>` uses) with
 its conversation, goal and model route restored, and appends to the same

@@ -71,6 +71,19 @@ empty `### Migration`.
 
 ### Changed
 
+- The Windows x64 SDK is built for the MSVC ABI; 0.21.1 and earlier were
+  built for the GNU (MinGW) ABI (#1341). The archive is
+  `metask-agentcore-<version>-x86_64-windows-msvc.zip` (was
+  `-x86_64-windows-gnu.zip`), the manifest's `target.id` is
+  `x86_64-windows-msvc`, and the Node addon archive is
+  `metacodes-node-<version>-x86_64-windows-msvc.tgz`; development bundles
+  follow. `lib/metask_agentcore.lib` holds MSVC-ABI objects, and
+  `lib/metask_agentcore.dll` needs the Visual C++ runtime
+  (`VCRUNTIME140.dll`) besides Windows system DLLs, as the manifest's
+  `shared_library.needed` lists. The C API, the ABI revision, the Node API
+  and the npm names are unchanged: `@metask-labs/agentcore` still installs
+  `@metask-labs/agentcore-win32-x64`, whose addon and DLL are now the MSVC
+  builds.
 - The bundle's `bin/rg[.exe]` is ripgrep 16.0.0 (was 15.2.0), and
   `runtime_assets` names version `16.0.0`, revision `669cb4c755`. An
   `aarch64-windows` bundle gets ripgrep's native ARM64 `rg.exe`, which links
@@ -212,6 +225,18 @@ empty `### Migration`.
   `MCP_EXCHANGE_TIMEOUT`, `MCP_EXCHANGE_NETWORK_ERROR` or
   `MCP_EXCHANGE_SERVER_ERROR` for a transient failure. A Host that restarts a
   server publishes the replacement through a catalog refresh or Apply (#1319).
+- A Windows x64 Host fetches
+  `metask-agentcore-<version>-x86_64-windows-msvc.zip` and names
+  `x86_64-windows-msvc` as its lock's `target`; no `x86_64-windows-gnu` SDK
+  archive is published from this release on. A Host that links
+  `lib/metask_agentcore.lib` builds for the MSVC ABI: the Rust crate's build
+  script refuses a Cargo `TARGET` other than `x86_64-pc-windows-msvc`, and
+  the Zig package refuses a consumer that is not `x86_64-windows-msvc`. A
+  Host that loads `lib/metask_agentcore.dll` keeps its code, and its process
+  must be able to load `VCRUNTIME140.dll`: Python ships it, and another Host
+  needs the Visual C++ Redistributable on the machine or its own copy of the
+  DLL. An npm user keeps installing `@metask-labs/agentcore`; the Node
+  process loads the same DLL, so the same requirement holds for it (#1341).
 
 ## 0.21.1 — 2026-12-09
 
