@@ -129,9 +129,20 @@ empty `### Migration`.
   (u32, offset 32) and `reserved1` (u32, offset 36, zero); `reserved` is
   three words at offset 40. A revision-31 library rejects a nonzero
   `run_control_flags` as a nonzero reserved word. A Host that zeroes the
-  struct keeps today's run controls. `STATUS_CHECKPOINT_SUPERSEDED` (35) is
-  new: a Host that restores with `restore_transcript = 1` handles it as a
-  refused restore that wrote nothing.
+  struct keeps today's run controls. A Zig Host that writes the struct as a
+  literal names `run_control_flags` and `reserved1` and gives `reserved`
+  three words: `SessionRestoreConfigV1` has no field defaults.
+- A recording restore (`initialize` with `restore_config` and
+  `restore_transcript = 1`) can now answer `BUSY`: another process held the
+  saved session's transcript lock past the retries. Nothing was written;
+  retry later. `STATUS_CHECKPOINT_SUPERSEDED` (35) is new: the saved
+  transcript is neither the checkpoint's conversation nor a prefix of it,
+  usually because the session went on after the checkpoint (more turns, a
+  rewind and a turn, a compaction), or because its last record is incomplete
+  or a record does not parse. The restore wrote nothing. Open the saved
+  session instead (`session->create` with `saved_session_id`), or restore
+  the checkpoint without recording (`restore_transcript = 0`), which leaves
+  the transcript alone.
 - The extension-profile Session table is 88 bytes and appends `abort_shell`
   at offset 80; `run_input_constrained` stays at offset 72, and discovery
   argument 1 still returns 72 bytes. A binding checks each optional Session

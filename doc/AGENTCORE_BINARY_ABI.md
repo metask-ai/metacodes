@@ -3996,7 +3996,14 @@ Session, no report, and nothing is written to the transcript, `meta.json`,
 the Run journal or the checkpoint. Another process holding the transcript
 lock past its retries is `BUSY`; a write that fails is `CHECKPOINT_IO`, and
 an append that fails leaves the transcript as it was, so a retry with the
-same checkpoint completes it. After a successful restore an idle close loses
+same checkpoint completes it. `meta.json` is written after the records: when
+it fails, the restore is `CHECKPOINT_IO` with the records of `transcript.jsonl`
+already on disk, and a retry with the same checkpoint finds them equal and
+writes only `meta.json`. A recording restore of a session with no saved
+directory creates that directory before it inspects it (the transcript lock
+lives there); a check that fails after that, such as an unsupported prompt
+profile, permission or MCP state, or run controls without a durable Run
+journal, leaves the empty directory behind. After a successful restore an idle close loses
 no pending records. Later Runs append to that same service: two original messages followed
 by another ordinary Run produce four, with no extra model request or input.
 Writer flush errors keep its existing warning/`needs_repair` retry behavior;

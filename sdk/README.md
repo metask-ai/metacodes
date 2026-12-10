@@ -280,4 +280,7 @@ thread with `abort_shell(operation_id)`; its result then carries
 so show the `run_shell` result, not the abort status. Zig:
 `api.session().abortShell()`; Rust: `api.session().abort_shell()`; Python:
 `session.abort_shell(operation_id)`; Node: `session.abortShell(operationId)`.
+The Python and Node clients do not bind `run_shell` yet, so they cannot send
+a command with an `operation_id`, and their `abort_shell` has nothing to stop
+until they do; the Zig and Rust bindings expose both.
 See the [binary contract](../doc/AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
