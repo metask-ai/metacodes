@@ -5412,12 +5412,6 @@ pub const App = struct {
         app.setPermMode(nextPermMode(app.permMode()));
     }
 
-    /// 翻转 editor vim 模式,返回新值。U2 S1:抽出原 loop.zig /vim 内联翻转。
-    pub fn toggleVim(app: *App) bool {
-        app.config.vim_mode = !app.config.vim_mode;
-        return app.config.vim_mode;
-    }
-
     pub const CompactResult = struct { dropped: usize, before: usize, after: usize, context_tokens: usize, threshold: usize };
 
     /// 压缩上下文窗口(投影语义:原始消息不删,推进 boundary)。返回结构化结果供各 UI 渲染。
@@ -7473,16 +7467,6 @@ test "U5 B3(判别性): 确定性证明读序**必须** seq→cache——正序�
         // 逆序下 m_idx(3)+1=4 < seq(6) → 缺口成立。断言"逆序确实撕出缺口"(证读序 load-bearing)。
         try std.testing.expect(m_idx + 1 < seq);
     }
-}
-
-test "U2 S1: toggleVim 翻转 config.vim_mode 返回新值" {
-    var app: App = undefined;
-    app.config = types.Config{}; // 默认 vim_mode=false
-    try std.testing.expect(!app.config.vim_mode);
-    try std.testing.expect(app.toggleVim()); // → true
-    try std.testing.expect(app.config.vim_mode);
-    try std.testing.expect(!app.toggleVim()); // → false
-    try std.testing.expect(!app.config.vim_mode);
 }
 
 test "U2 S1: compactWindow 结构化返回 {dropped,before,after}(loop/web 共用)" {

@@ -1,4 +1,5 @@
 use super::Command;
+use super::DuringReply;
 use crate::app::Effect;
 use crate::app::UiState;
 use crate::app::calls::Ask;
@@ -8,6 +9,7 @@ pub const COMMAND: Command = Command {
     description: "Same as /goal run and /goal stop: on [n], off, status",
     takes_args: true,
     run,
+    during_reply,
 };
 
 pub const USAGE: &str = "usage: /loop [status|on [max-continuations]|off]";
@@ -40,4 +42,13 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
     }
     state.push_result(USAGE);
     vec![Effect::Redraw]
+}
+
+fn during_reply(args: &str) -> DuringReply {
+    let rest = args.trim_matches([' ', '\t']);
+    if rest.is_empty() || rest == "status" || rest == "on" || rest.starts_with("on ") {
+        DuringReply::AfterReply
+    } else {
+        DuringReply::Now
+    }
 }

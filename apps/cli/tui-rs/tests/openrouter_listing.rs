@@ -7,10 +7,23 @@ use std::process::Command;
 use std::time::Duration;
 
 use listing::Failure;
+use listing::Fault;
 use listing::Kept;
 use metacodes_tui::route::openrouter_listing as listing;
 
+#[cfg(unix)]
+#[path = "common/runnable.rs"]
+mod runnable;
+
 const URL: &str = "https://openrouter.ai/api/v1/models/user";
+
+#[track_caller]
+fn assert_fails<T: std::fmt::Debug>(result: Result<T, Fault>, expected: Failure) {
+    match &result {
+        Err(fault) if fault.failure() == expected => {}
+        _ => panic!("expected {expected:?}, got {result:?}"),
+    }
+}
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -241,6 +254,33 @@ fn every_failure_reads_as_zig_writes_it() {
 }
 
 #[test]
+fn a_fault_is_shown_as_the_failure_it_belongs_to() {
+    let pipe = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+    assert_eq!(Fault::Spawn(pipe()).failure(), Failure::Other);
+    assert_eq!(Fault::Config(pipe()).failure(), Failure::Other);
+    assert_eq!(Fault::Wait(pipe()).failure(), Failure::Other);
+    assert_eq!(Fault::Read(pipe()).failure(), Failure::Interrupted);
+    assert_eq!(Fault::TooLarge.failure(), Failure::TooLarge);
+    assert_eq!(Fault::Answer(Failure::Busy).failure(), Failure::Busy);
+    assert_eq!(
+        Fault::Answer(Failure::NotAList).failure(),
+        Failure::NotAList
+    );
+}
+
+#[test]
+fn a_curl_that_cannot_start_says_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let absent = dir.path().join("absent").display().to_string();
+    let fault = listing::fetch_once(Command::spawn, &absent, URL, "k").expect_err("no program");
+    assert_eq!(fault.failure(), Failure::Other);
+    match fault {
+        Fault::Spawn(err) => assert_eq!(err.kind(), std::io::ErrorKind::NotFound),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 fn the_key_reaches_curl_on_its_standard_input_not_its_arguments() {
     let config = listing::curl_config(URL, "sk-or-v1-abc\"\\x");
     assert_eq!(
@@ -254,10 +294,8 @@ mod fake_curl {
     use super::*;
 
     pub fn script(dir: &Path, body: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
         let path = dir.join("curl");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        runnable::script(&path, body);
         path.display().to_string()
     }
 
@@ -315,23 +353,22 @@ mod fake_curl {
             ),
         );
         let state = dir.path().join("state");
-        assert_eq!(
-            listing::refresh(
-                Command::spawn,
-                &program,
-                &state,
-                URL,
-                "k",
-                Duration::ZERO,
-                || 5
-            ),
-            Ok(2)
-        );
+        let listed = listing::refresh(
+            Command::spawn,
+            &program,
+            &state,
+            URL,
+            "k",
+            Duration::ZERO,
+            || 5,
+        )
+        .expect("listed on the second try");
+        assert_eq!(listed, 2);
         assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 2);
 
         let refused = script(dir.path(), "cat > /dev/null\nprintf 'no\\n401'");
         let empty = dir.path().join("empty");
-        assert_eq!(
+        assert_fails(
             listing::refresh(
                 Command::spawn,
                 &refused,
@@ -339,9 +376,9 @@ mod fake_curl {
                 URL,
                 "k",
                 Duration::ZERO,
-                || 5
+                || 5,
             ),
-            Err(Failure::Refused)
+            Failure::Refused,
         );
         assert_eq!(listing::kept(&empty, URL, 5), Kept::None);
 
@@ -350,7 +387,7 @@ mod fake_curl {
             dir.path(),
             &format!("cat > /dev/null\necho x >> '{}'\nexit 7", count.display()),
         );
-        assert_eq!(
+        assert_fails(
             listing::refresh(
                 Command::spawn,
                 &down,
@@ -358,9 +395,9 @@ mod fake_curl {
                 URL,
                 "k",
                 Duration::ZERO,
-                || 5
+                || 5,
             ),
-            Err(Failure::Connection)
+            Failure::Connection,
         );
         assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 2);
 
@@ -369,7 +406,7 @@ mod fake_curl {
             dir.path(),
             &format!("cat > /dev/null\necho x >> '{}'\nexit 28", count.display()),
         );
-        assert_eq!(
+        assert_fails(
             listing::refresh(
                 Command::spawn,
                 &stalled,
@@ -377,20 +414,70 @@ mod fake_curl {
                 URL,
                 "k",
                 Duration::ZERO,
-                || 5
+                || 5,
             ),
-            Err(Failure::Stalled)
+            Failure::Stalled,
         );
         assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn a_script_starts_while_every_file_the_test_wrote_is_open_for_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = script(dir.path(), "cat > /dev/null\nprintf 'ok\\n200'");
+        let held: Vec<std::fs::File> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| entry.file_type().unwrap().is_file())
+            .map(|entry| {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(entry.path())
+                    .unwrap()
+            })
+            .collect();
+        assert!(!held.is_empty());
+        let body = listing::fetch_once(Command::spawn, &program, URL, "k").expect("started");
+        assert_eq!(body, b"ok");
+        drop(held);
+    }
+
+    #[test]
+    fn an_unexpected_end_keeps_what_curl_did() {
+        use std::os::unix::process::ExitStatusExt;
+        let dir = tempfile::tempdir().unwrap();
+
+        let odd = script(dir.path(), "cat > /dev/null\nexit 2");
+        let fault = listing::fetch_once(Command::spawn, &odd, URL, "k").expect_err("exit 2");
+        assert_eq!(fault.failure(), Failure::Other);
+        match fault {
+            Fault::Exit(status) => assert_eq!(status.code(), Some(2)),
+            other => panic!("{other:?}"),
+        }
+
+        let killed = script(dir.path(), "cat > /dev/null\nkill -KILL $$");
+        let fault = listing::fetch_once(Command::spawn, &killed, URL, "k").expect_err("killed");
+        assert_eq!(fault.failure(), Failure::Other);
+        match fault {
+            Fault::Exit(status) => assert_eq!(status.signal(), Some(9)),
+            other => panic!("{other:?}"),
+        }
+
+        let bare = script(dir.path(), "cat > /dev/null\nprintf 200");
+        let fault = listing::fetch_once(Command::spawn, &bare, URL, "k").expect_err("no body");
+        assert!(matches!(fault, Fault::Answer(Failure::Other)), "{fault:?}");
+
+        let dropped = std::process::ExitStatus::from_raw(7 << 8);
+        assert_eq!(Fault::Exit(dropped).failure(), Failure::Connection);
     }
 
     #[test]
     fn an_answer_past_eight_mib_is_too_large() {
         let dir = tempfile::tempdir().unwrap();
         let program = script(dir.path(), "cat > /dev/null\nhead -c 9000000 /dev/zero");
-        assert_eq!(
+        assert_fails(
             listing::fetch_once(Command::spawn, &program, URL, "k"),
-            Err(Failure::TooLarge)
+            Failure::TooLarge,
         );
     }
 }
@@ -452,9 +539,9 @@ fn the_system_curl_sends_the_key_as_a_bearer_and_reads_the_list() {
 
     let (origin, server) = serve_once(answer("401 Unauthorized", "{}"));
     let url = listing::listing_url_from(Some(&origin));
-    assert_eq!(
+    assert_fails(
         listing::fetch_once(Command::spawn, listing::CURL, &url, "sk-or-local"),
-        Err(Failure::Refused)
+        Failure::Refused,
     );
     server.join().unwrap();
 
@@ -462,22 +549,22 @@ fn the_system_curl_sends_the_key_as_a_bearer_and_reads_the_list() {
         "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:1/elsewhere\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".into(),
     );
     let url = listing::listing_url_from(Some(&origin));
-    assert_eq!(
+    assert_fails(
         listing::fetch_once(Command::spawn, listing::CURL, &url, "sk-or-local"),
-        Err(Failure::ServerError)
+        Failure::ServerError,
     );
     server.join().unwrap();
 
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let closed = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
-    assert_eq!(
+    assert_fails(
         listing::fetch_once(
             Command::spawn,
             listing::CURL,
             &listing::listing_url_from(Some(&closed)),
-            "k"
+            "k",
         ),
-        Err(Failure::Connection)
+        Failure::Connection,
     );
 }

@@ -324,7 +324,8 @@ build_from_source() { # <checkout> <unit-dir> <target>
   fi
   if [ "$want_tui" = 1 ] || [ "$build_sdk" = 1 ]; then
     mkdir -p "$work/sdk-dist"
-    build_step "building the AgentCore SDK" "$1" zig build agentcore:archive -Dtarget="$3" -Doptimize=ReleaseSafe --prefix "$sdk_stage" -Dagentcore-archive-dir="$work/sdk-dist"
+    # shellcheck disable=SC2086
+    build_step "building the AgentCore SDK" "$1" zig build agentcore:archive -Dtarget="$3" -Doptimize=ReleaseSafe --prefix "$sdk_stage" -Dagentcore-archive-dir="$work/sdk-dist" $pins
   fi
   if [ "$build_sdk" = 1 ]; then
     for candidate in "$work"/sdk-dist/metask-agentcore-*-"$3".tar.gz; do

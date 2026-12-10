@@ -241,7 +241,8 @@ class StandDownTest(unittest.TestCase):
 
 
 def needs(platform, mode="", plan_result="success", hosted="", watch="", fallback="", vm=""):
-    value = {plan.PLAN_JOB: {"result": plan_result, "outputs": {f"{platform.name}_mode": mode} if mode else {}},
+    value = {"scope": {"result": "success", "outputs": {"scope": "full"}},
+             plan.PLAN_JOB: {"result": plan_result, "outputs": {f"{platform.name}_mode": mode} if mode else {}},
              platform.hosted_id: {"result": hosted, "outputs": {}},
              platform.watch_id: {"result": watch, "outputs": {}}}
     if fallback or vm:
@@ -279,6 +280,19 @@ class VerdictTest(unittest.TestCase):
         # One platform's outputs never decide the other's check.
         self.assertFalse(plan.verdict(needs(MACOS, "self-hosted", hosted="skipped", watch="success",
                                             fallback="false", vm="success"), WINDOWS)[0])
+
+    def test_bench_skips_each_platform_only_on_an_explicit_scope(self) -> None:
+        for platform in plan.PLATFORMS.values():
+            value = needs(platform, plan_result="skipped", hosted="skipped", watch="skipped")
+            value["scope"]["outputs"]["scope"] = "bench"
+            self.assertTrue(plan.verdict(value, platform)[0])
+            for job in (plan.PLAN_JOB, platform.hosted_id, platform.watch_id):
+                for result in ("failure", "cancelled", "success"):
+                    with self.subTest(job=job, result=result):
+                        changed = {**value, job: {"result": result}}
+                        self.assertFalse(plan.verdict(changed, platform)[0])
+            value["scope"]["outputs"] = {}
+            self.assertFalse(plan.verdict(value, platform)[0])
 
     def test_the_sdk_bindings_pass_where_they_ran(self) -> None:
         def n(mode, sdk, gates="skipped", **watch):
@@ -553,7 +567,7 @@ class WorkflowTest(unittest.TestCase):
     def test_the_plan_job_decides_both_platforms(self) -> None:
         spec = self.jobs[plan.PLAN_JOB]
         self.assertEqual(spec["needs"], ["release-fast-path", "scope"])
-        self.assertEqual(spec["if"], "${{ !cancelled() }}")
+        self.assertEqual(spec["if"], "${{ !cancelled() && needs.scope.outputs.scope != 'bench' }}")
         step = next(s for s in spec["steps"] if s.get("id") == "plan")
         self.assertTrue(step["run"].startswith("python3 scripts/ci_pool_plan.py plan "))
         self.assertEqual(step["env"]["FAST_PATH"], "${{ needs.release-fast-path.outputs.fast }}")
@@ -623,7 +637,7 @@ class WorkflowTest(unittest.TestCase):
             with self.subTest(platform=name):
                 spec = self.jobs[hosted_id]
                 self.assertEqual(sorted(spec["needs"]), sorted([watch_id, "runner-plan", "release-fast-path", "scope"]))
-                self.assertEqual(spec["if"], "${{ !cancelled() && (needs.runner-plan.outputs.%s_mode != 'self-hosted' "
+                self.assertEqual(spec["if"], "${{ !cancelled() && needs.scope.outputs.scope != 'bench' && (needs.runner-plan.outputs.%s_mode != 'self-hosted' "
                                              "|| needs.%s.outputs.fallback == 'true') }}" % (name, watch_id))
 
     def test_the_required_checks_never_wait_for_a_pool_job(self) -> None:
@@ -631,7 +645,7 @@ class WorkflowTest(unittest.TestCase):
             with self.subTest(platform=name):
                 spec = self.jobs[result_id]
                 self.assertEqual(spec["name"], check)
-                self.assertEqual(spec["needs"], ["runner-plan", watch_id, hosted_id])
+                self.assertEqual(spec["needs"], ["scope", "runner-plan", watch_id, hosted_id])
                 self.assertEqual(spec["if"], "${{ always() }}")
                 self.assertEqual(spec["steps"][-1]["run"], f"python3 scripts/ci_pool_plan.py verdict --platform {name}")
                 self.assertEqual(spec["steps"][-1]["env"]["GH_TOKEN"], "${{ github.token }}")
@@ -651,13 +665,13 @@ class WorkflowTest(unittest.TestCase):
             self.assertNotIn("SDK_ON_POOL", self.jobs[job_id].get("env", {}))
         hosted = self.jobs[SDK_HOSTED]
         self.assertEqual(sorted(hosted["needs"]), ["gates-macos-watch", "runner-plan", "scope"])
-        self.assertEqual(hosted["if"], "${{ !cancelled() && (needs.runner-plan.outputs.macos_mode != 'self-hosted' "
+        self.assertEqual(hosted["if"], "${{ !cancelled() && needs.scope.outputs.scope != 'bench' && (needs.runner-plan.outputs.macos_mode != 'self-hosted' "
                                        "|| needs.gates-macos-watch.outputs.fallback == 'true') }}")
         self.assertEqual(hosted["steps"], self.jobs["sdk-bindings"]["steps"])
         self.assertNotIn("macOS", {row["os"] for row in self.jobs["sdk-bindings"]["strategy"]["matrix"]["include"]})
         result = self.jobs["sdk-bindings-macos-result"]
         self.assertEqual(result["name"], "SDK bindings (macOS)")
-        self.assertEqual(result["needs"], ["runner-plan", "gates-macos-watch", SDK_HOSTED])
+        self.assertEqual(result["needs"], ["scope", "runner-plan", "gates-macos-watch", SDK_HOSTED])
         self.assertEqual(result["if"], "${{ always() }}")
         self.assertEqual(result["steps"][-1]["run"],
                          f"python3 scripts/ci_pool_plan.py verdict --platform macos --hosted-job {SDK_HOSTED}")

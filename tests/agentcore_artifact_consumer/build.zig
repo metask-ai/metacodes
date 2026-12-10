@@ -15,6 +15,19 @@ fn verifySha256(b: *std.Build, path: []const u8, expected: []const u8) void {
     if (!std.mem.eql(u8, &actual, expected)) @panic("AgentCore bundle SHA-256 mismatch");
 }
 
+fn verifyKernelProvenance(b: *std.Build, provenance_path: []const u8, expected_sha256: []const u8) void {
+    const bytes = std.Io.Dir.cwd().readFileAlloc(b.graph.io, provenance_path, b.allocator, .limited(64 * 1024)) catch
+        @panic("cannot read AgentCore Lean kernel provenance");
+    const parsed = std.json.parseFromSlice(struct {
+        binary_sha256: []const u8,
+    }, b.allocator, bytes, .{
+        .ignore_unknown_fields = true,
+    }) catch @panic("invalid AgentCore Lean kernel provenance");
+    defer parsed.deinit();
+    if (!std.mem.eql(u8, parsed.value.binary_sha256, expected_sha256))
+        @panic("AgentCore Lean kernel provenance SHA-256 mismatch");
+}
+
 fn verifyTextArtifact(b: *std.Build, path: []const u8, expected_sha256: []const u8) void {
     verifySha256(b, path, expected_sha256);
     const bytes = std.Io.Dir.cwd().readFileAlloc(b.graph.io, path, b.allocator, .limited(16 * 1024 * 1024)) catch
@@ -88,6 +101,7 @@ pub fn build(b: *std.Build) void {
         @panic("-Dshared-library-file is required");
     const expected_strip = b.option(bool, "expected-strip", "Expected AgentCore strip setting") orelse
         @panic("-Dexpected-strip is required");
+    const expect_lean_kernels = b.option(bool, "expect-lean-kernels", "Expected Lean governance kernel presence in the bundle");
     const library_rel_path = b.fmt("lib/{s}", .{library_file});
     const lib_path = b.pathJoin(&.{ bundle_root, "lib", library_file });
     const shared_library_rel_path = b.fmt("lib/{s}", .{shared_library_file});
@@ -146,6 +160,27 @@ pub fn build(b: *std.Build) void {
     }
     for (manifest_contract.runnerRuntimeFiles(os)) |relative| {
         verifySha256(b, b.pathJoin(&.{ bundle_root, relative }), manifest_contract.fileSha256(manifest.value.files, relative).?);
+    }
+    const has_lean_kernels = manifest_contract.hasLeanKernelFiles(manifest.value.files, os);
+    if (expect_lean_kernels) |expected| {
+        if (has_lean_kernels != expected)
+            std.debug.panic("AgentCore bundle Lean kernel presence mismatch: expected {}, got {}", .{ expected, has_lean_kernels });
+    }
+    if (has_lean_kernels) {
+        const lean_files = manifest_contract.leanKernelFiles(os);
+        for (lean_files) |relative| {
+            verifySha256(b, b.pathJoin(&.{ bundle_root, relative }), manifest_contract.fileSha256(manifest.value.files, relative).?);
+        }
+        verifyKernelProvenance(
+            b,
+            b.pathJoin(&.{ bundle_root, lean_files[1] }),
+            manifest_contract.fileSha256(manifest.value.files, lean_files[0]).?,
+        );
+        verifyKernelProvenance(
+            b,
+            b.pathJoin(&.{ bundle_root, lean_files[4] }),
+            manifest_contract.fileSha256(manifest.value.files, lean_files[3]).?,
+        );
     }
     verifyPackageProjection(
         b,

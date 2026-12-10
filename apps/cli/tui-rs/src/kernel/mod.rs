@@ -225,6 +225,24 @@ pub enum Call {
     Json(Slot, String),
 }
 
+fn changes_skill_overrides(request: &str) -> bool {
+    match serde_json::from_str::<serde_json::Value>(request) {
+        Ok(v) => v["changes"].as_array().is_some_and(|c| !c.is_empty()),
+        Err(_) => true,
+    }
+}
+
+impl Call {
+    pub fn overlaps_run(&self) -> bool {
+        match self {
+            Call::Conversation | Call::ListSessions => true,
+            Call::Json(Slot::SkillOverrides, request) => !changes_skill_overrides(request),
+            Call::Json(slot, _) => slot.overlaps_run(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillRun {
     pub skill_id: String,
@@ -266,6 +284,25 @@ pub enum Slot {
     LoginCancel,
 }
 
+impl Slot {
+    fn overlaps_run(self) -> bool {
+        matches!(
+            self,
+            Slot::Agents
+                | Slot::ReloadHooks
+                | Slot::McpDescribe
+                | Slot::McpConfiguration
+                | Slot::McpConnect
+                | Slot::KgStatus
+                | Slot::KgPlan
+                | Slot::SkillCatalog
+                | Slot::SkillOverrides
+                | Slot::TeamworkSnapshot
+                | Slot::Offers
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompactReport {
     pub outcome: CompactOutcome,
@@ -295,10 +332,17 @@ pub enum Reply {
 
 pub type KernelSink = Arc<dyn Fn(KernelMsg) + Send + Sync>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MetaskCredential {
+    pub sign_in: bool,
+    pub key: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Readiness {
     pub providers: Vec<String>,
     pub local_config: Option<String>,
+    pub metask: MetaskCredential,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

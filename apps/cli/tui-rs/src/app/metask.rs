@@ -960,6 +960,9 @@ pub fn completed(state: &mut UiState, outcome: Result<String, String>) -> Vec<Ef
         return fx;
     }
     state.metask_refused = false;
+    if dialog.chosen_model().is_some() {
+        state.gateway_list.listed_by_sign_in();
+    }
     let answer: Value = outcome
         .ok()
         .and_then(|json| serde_json::from_str(&json).ok())

@@ -35,7 +35,6 @@ pub const BUILTIN_VERBS = [_]VerbSpec{
     .{ .name = "compact", .class = .service },
     .{ .name = "add-dir", .class = .service, .takes_args = true },
     .{ .name = "theme", .class = .service, .takes_args = true },
-    .{ .name = "vim", .class = .service, .terminal = false },
     .{ .name = "effort", .class = .service, .takes_args = true },
     .{ .name = "retry", .class = .service },
     .{ .name = "edit", .class = .service, .takes_args = true }, // edit user message n and rerun from it (issue #432)

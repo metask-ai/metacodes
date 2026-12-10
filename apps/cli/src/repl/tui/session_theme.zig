@@ -1,6 +1,7 @@
 const std = @import("std");
 const theme_mod = @import("theme.zig");
 const term = @import("term.zig");
+const color_probe = @import("color_probe.zig");
 const config = @import("config.zig");
 const bg_probe = @import("bg_probe.zig");
 const input = @import("../input.zig");
@@ -10,7 +11,7 @@ pub var variant: theme_mod.Variant = .auto;
 
 pub fn use(chosen: theme_mod.Variant) void {
     variant = chosen;
-    theme = theme_mod.select(chosen, term.detectFromEnv(1));
+    theme = theme_mod.select(chosen, color_probe.detect(1));
 }
 
 pub fn set(chosen: theme_mod.Variant, state_root: []const u8) !bool {
@@ -41,7 +42,7 @@ pub fn resolveInteractiveTerminal(allocator: std.mem.Allocator, no_theme: bool, 
     const resolved: theme_mod.Variant = if (no_theme) .monochrome else persisted orelse .auto;
     if (std.c.getenv("METACODES_NO_PROBE") != null) return resolved;
     const want: bg_probe.Want = .{
-        .background = resolved == .auto and term.detectFromEnv(1) != .none,
+        .background = resolved == .auto and color_probe.detect(1) != .none,
         .keyboard = input.keyboardPolicy() == .probe,
         .identity = term.reflowNeedsProbe(),
     };

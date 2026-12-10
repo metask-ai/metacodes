@@ -8,6 +8,7 @@ pub const FEEDBACK: Command = Command {
     description: "Send us a suggestion, optionally with this session attached",
     takes_args: true,
     run: suggestion,
+    during_reply: super::after_reply,
 };
 
 pub const BUG: Command = Command {
@@ -15,6 +16,7 @@ pub const BUG: Command = Command {
     description: "Report a bug, optionally with this session attached",
     takes_args: true,
     run: bug,
+    during_reply: super::after_reply,
 };
 
 fn suggestion(state: &mut UiState, args: &str) -> Vec<Effect> {

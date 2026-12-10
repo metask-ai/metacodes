@@ -9,6 +9,7 @@ pub const COMMAND: Command = Command {
     description: "Show or set the permission mode: /mode [name]",
     takes_args: true,
     run,
+    during_reply: super::now,
 };
 
 pub const UNKNOWN: &str =

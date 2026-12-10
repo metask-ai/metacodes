@@ -2113,7 +2113,7 @@ its original evaluations together (`POST /api/profile/submission` with `id`,
 `submission` and `action` of `cancel`, `run` or `delete`). Deleting an ended submission removes
 its evaluations and retries from the profile and preserves stored run results.
 Item controls use the evaluation’s returned `index` across deletions. Rerunning a whole job
-creates a new job on its recorded executor. Resuming (`resume`) or rerunning (`run`) an ended
+requeues its original evaluation rows on their recorded executors under the same submission ID. Resuming (`resume`) or rerunning (`run`) an ended
 evaluation updates that evaluation row in place in its original job rather than appending a new
 row: `resume` keeps the earlier run's finished tasks on that row and runs only the unfinished
 ones, while `run` resets the row to run all of its tasks again while keeping prior runs in task
@@ -2210,11 +2210,14 @@ or the selection is changed or cleared. Deleting that run or its
 submission clears the authoritative selection automatically. 创建作业 and 重跑无效的题 use one model: the
 page's model filter, else the last run's. The profile page's 创建作业 opens the launch
 page on that profile with its datasets, tasks and last parameters, and
-重跑无效的题 keeps only the tasks whose latest attempts include an invalid one
+重跑无效的题 queues those tasks in their original completed evaluation rows
+(`POST /api/profile/rerun-invalid` with `id` and `model`) when their latest attempts include an invalid one
 (an infrastructure failure such as a network error, not a failed answer).
-With 自动重跑 on (`POST /api/profile/auto-rerun` with `id` and `enabled`,
+Enable global automatic retries on the Profiles page (`POST /api/auto-rerun`
+with boolean `enabled`) to apply them to existing and future profiles. With the
+global switch off, each profile uses its own setting. With 自动重跑 on (`POST /api/profile/auto-rerun` with `id` and `enabled`,
 the 自动重跑无效的题 checkbox on its page), a dataset that finishes with invalid
-trials is queued again at the end of the profile's queue with only those
+trials is queued again in the same row at the end of the queue with only those
 tasks, at most twice per dataset (the item's `auto_rerun` counts the round).
 A dataset that was stopped, cancelled or failed is not rerun automatically;
 when its results cannot be read, the item records why (`auto_rerun_error`)

@@ -106,19 +106,23 @@ fn a_message_typed_during_a_reply_is_handed_to_the_run_and_echoed_when_adopted()
 }
 
 #[test]
-fn commands_and_shell_lines_wait_for_the_run_to_end_and_hold_later_messages() {
+fn shell_lines_wait_for_the_run_to_end_run_alone_and_hold_later_messages() {
     let mut d = driver("user q\nassistant a\nadopt\nend\n");
     d.advance(2);
-    type_and_enter(&mut d, "/cost");
+    type_and_enter(&mut d, "!ls");
     type_and_enter(&mut d, "after the command");
     assert!(d.state.queued.iter().all(|q| !q.sent));
     assert!(d.kernel.submitted.is_empty());
     d.advance(2);
+    assert_eq!(d.kernel.shell, vec!["ls".to_string()]);
+    assert_eq!(texts(&d, CellKind::User).last().unwrap(), "!ls");
+    d.event(Event::Tick);
     assert!(d.state.queued.is_empty());
     assert_eq!(
         texts(&d, CellKind::User).last().unwrap(),
-        "/cost\n\nafter the command"
+        "after the command"
     );
+    assert_eq!(d.kernel.inputs.last().unwrap(), "after the command");
 }
 
 #[test]
@@ -318,14 +322,15 @@ fn at_opens_the_file_menu_and_enter_inserts_the_selected_path() {
 }
 
 #[test]
-fn menus_stay_shut_while_a_reply_streams_and_tab_is_swallowed() {
+fn menus_open_while_a_reply_streams_and_tab_completes() {
     let dir = project();
     let mut d = Driver::new("user q\nassistant a\n", 80, 24, dir.path());
     d.advance(2);
     typed(&mut d, "/co");
-    assert!(menu_rows(&d).is_empty());
+    let names: Vec<&str> = d.state.slash_menu().iter().map(|c| c.name).collect();
+    assert_eq!(names, vec!["/commit", "/compact", "/cost"]);
     d.event(key(KeyCode::Tab));
-    assert_eq!(d.state.composer.text(), "/co");
+    assert_eq!(d.state.composer.text(), "/commit");
 }
 
 #[test]
@@ -400,10 +405,7 @@ fn killing_text_shows_the_ctrl_y_hint_until_the_next_typed_character() {
         KeyModifiers::CONTROL,
     )));
     assert_eq!(d.state.composer.text(), "hello ");
-    assert_eq!(
-        d.state.above_box_notice(),
-        Some("Ctrl+Y to paste deleted text")
-    );
+    assert_eq!(d.notice().as_deref(), Some("Ctrl+Y to paste deleted text"));
     let rows = d.rows();
     assert!(
         rows.iter()
@@ -645,6 +647,60 @@ fn shift_tab_cycles_default_and_accept_edits_during_a_reply_too() {
     assert_eq!(next_permission_mode("auto"), "default");
     assert_eq!(next_permission_mode("full_access"), "default");
     assert_eq!(next_permission_mode("prompt"), "accept_edits");
+}
+
+#[test]
+fn shift_tab_while_the_kernel_is_busy_waits_for_the_turn_to_end() {
+    let mut d = driver("user q\nassistant a\nend\n");
+    d.advance(2);
+    assert!(d.state.is_generating());
+    d.kernel.refuse_mode = Some("Busy: Session has an active facade call".into());
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(d.state.info.permission_mode, "default");
+    assert!(d.kernel.modes.is_empty());
+    assert_eq!(
+        d.rows().last().unwrap(),
+        " default → accept edits once this turn ends · esc to interrupt"
+    );
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(d.state.pending_mode, None);
+    assert_eq!(d.rows().last().unwrap(), " esc to interrupt");
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(d.state.pending_mode.as_deref(), Some("accept_edits"));
+    d.kernel.refuse_mode = None;
+    d.advance(1);
+    assert!(!d.state.is_generating());
+    assert_eq!(d.kernel.modes, vec!["accept_edits".to_string()]);
+    assert_eq!(d.state.info.permission_mode, "accept_edits");
+    assert_eq!(d.state.pending_mode, None);
+    assert_eq!(
+        d.rows().last().unwrap(),
+        " ⏵⏵ accept edits on (shift+tab to cycle)"
+    );
+}
+
+#[test]
+fn shift_tab_pending_from_a_mode_shows_both_and_a_refusal_is_said() {
+    let mut d = driver("user q\nassistant a\nend\n");
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(d.state.info.permission_mode, "accept_edits");
+    d.advance(2);
+    d.kernel.refuse_mode = Some("Busy".into());
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(
+        d.rows().last().unwrap(),
+        " ⏵⏵ accept edits → default once this turn ends · esc to interrupt"
+    );
+    d.kernel.refuse_mode = Some("InvalidArgument: unknown permission mode".into());
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(d.state.pending_mode, None);
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultWarn,
+            "Permission mode not changed: InvalidArgument: unknown permission mode".into()
+        )
+    );
 }
 
 fn ctrl_key(c: char) -> Event {

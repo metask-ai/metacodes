@@ -186,7 +186,7 @@ fn interview_done(state: &mut UiState, kernel: &mut RealKernel, inbox: &mut kern
 }
 
 #[test]
-fn the_kept_request_reaches_the_proposal_and_the_interviewer_intact() {
+fn the_request_reaches_the_proposal_and_the_interviewer_intact() {
     if kernel_support::skip_without_teamwork_host() {
         return;
     }
@@ -249,6 +249,88 @@ fn the_kept_request_reaches_the_proposal_and_the_interviewer_intact() {
             "{seen:#?}"
         );
         assert!(!seen.iter().any(|(_, t)| t.contains('\0')), "{seen:#?}");
+    });
+}
+
+const ESCAPED: &str = "say \"hi\" in C:\\work\nthen stop";
+
+fn run_files(kernel: &RealKernel, run_id: &str) -> Vec<(std::path::PathBuf, String)> {
+    let root = kernel.state_root().unwrap().join("teamwork").join(run_id);
+    let mut seen = Vec::new();
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Ok(text) = std::fs::read_to_string(&path) {
+                seen.push((path, text));
+            }
+        }
+    }
+    seen
+}
+
+#[test]
+fn a_request_with_quotes_a_backslash_and_a_newline_comes_back_as_typed() {
+    if kernel_support::skip_without_teamwork_host() {
+        return;
+    }
+    kernel_support::run_on_big_stack(|| {
+        let (_sandbox, mut kernel, mut inbox, mut state, _provider) =
+            start_with(preview::TEAMWORK, vec![]);
+        let fx = metacodes_tui::commands::dispatch(
+            &mut state,
+            &format!("/teamwork [skip-interview] {ESCAPED}"),
+        )
+        .unwrap();
+        pump(&mut state, &mut kernel, fx);
+        assert_eq!(
+            state.teamwork.as_ref().map(|p| p.request.as_str()),
+            Some(ESCAPED),
+            "{:?}",
+            last(&state)
+        );
+        interview_done(&mut state, &mut kernel, &mut inbox);
+        assert_eq!(
+            state.teamwork.as_ref().map(|p| p.proposal.as_str()),
+            Some(ESCAPED)
+        );
+        let (kind, text) = last(&state);
+        assert_eq!(kind, CellKind::CommandResult);
+        assert!(
+            text.starts_with(&format!("Proposed task\n\n{ESCAPED}\n\n")),
+            "{text:?}"
+        );
+        let now = state.clock;
+        let fx = metacodes_tui::app::dispatch(
+            &mut state,
+            Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
+            now,
+        );
+        pump(&mut state, &mut kernel, fx);
+        assert!(last(&state).1.starts_with("Rejected."));
+
+        let fx =
+            metacodes_tui::commands::dispatch(&mut state, &format!("/teamwork {ESCAPED}")).unwrap();
+        pump(&mut state, &mut kernel, fx);
+        let run_id = state
+            .teamwork
+            .as_ref()
+            .map(|p| p.run_id.clone())
+            .unwrap_or_default();
+        assert!(!run_id.is_empty(), "{:?}", last(&state));
+        assert_eq!(
+            state.teamwork.as_ref().map(|p| p.request.as_str()),
+            Some(ESCAPED)
+        );
+        interview_done(&mut state, &mut kernel, &mut inbox);
+        let seen = run_files(&kernel, &run_id);
+        assert!(
+            seen.iter()
+                .any(|(_, t)| t.ends_with(&format!("## Request\n\n{ESCAPED}"))),
+            "{seen:#?}"
+        );
     });
 }
 

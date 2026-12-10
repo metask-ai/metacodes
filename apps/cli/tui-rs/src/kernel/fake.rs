@@ -285,6 +285,7 @@ pub struct FakeKernel {
     pub refuse_new_session: Option<String>,
     pub refuse_cancel: Option<String>,
     pub refuse_agent_output: Option<String>,
+    pub refuse_mode: Option<String>,
     pub banner_alerts: Vec<String>,
     pub preset: Option<String>,
     pub config_problems: super::ConfigProblems,
@@ -357,6 +358,7 @@ impl FakeKernel {
             refuse_new_session: None,
             refuse_cancel: None,
             refuse_agent_output: None,
+            refuse_mode: None,
             banner_alerts: Vec::new(),
             preset: None,
             config_problems: super::ConfigProblems::default(),
@@ -850,7 +852,7 @@ impl Kernel for FakeKernel {
         use super::Call;
         use super::Reply;
         self.calls.push(call.clone());
-        if self.run_active && *call != Call::Conversation {
+        if self.run_active && !call.overlaps_run() {
             return Err("Busy".into());
         }
         match call {
@@ -1089,6 +1091,9 @@ impl Kernel for FakeKernel {
     }
 
     fn set_permission_mode(&mut self, mode: &str) -> Result<(), String> {
+        if let Some(why) = &self.refuse_mode {
+            return Err(why.clone());
+        }
         self.modes.push(mode.to_string());
         Ok(())
     }

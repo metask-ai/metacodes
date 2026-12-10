@@ -59,7 +59,10 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const requested_limit = (try parseOptionalU64(args, "limit")) orelse read_limit.raw();
     if (requested_limit == 0 or requested_limit > artifact.MAX_READ_BYTES) return error.InvalidReadLimit;
     const limit = @min(requested_limit, read_limit.raw());
-    var chunk = try artifact.readChunk(ctx.allocator, ctx.artifact_root, artifact_id, offset, @intCast(limit));
+    var chunk = artifact.readChunk(ctx.allocator, ctx.artifact_root, artifact_id, offset, @intCast(limit)) catch |err| {
+        _ = explainStoreFailure(ctx, artifact_id, err);
+        return err;
+    };
     defer chunk.deinit();
 
     // The chunk is JSON-escaped - or base64'd - into `data`, so `limit` bounds
@@ -100,6 +103,22 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     }
     try writer.writeAll("}");
     return out.toOwnedSlice();
+}
+
+const STORE_UNREADABLE_DETAIL = "The artifact store could not be read ({s}), so it is unknown whether {s} is stored. This is a storage fault, not a missing artifact. Retry once; if it fails again, use the preview in the original result or run the tool that produced it again.";
+const STORE_UNTRUSTED_DETAIL = "The artifact store failed a safety check ({s}), so {s} was not read and it is unknown whether it is stored. This is a storage fault, not a missing artifact. Do not retry; use the preview in the original result and tell the user the artifact store needs attention.";
+const ARTIFACT_DAMAGED_DETAIL = "The stored copy of {s} is damaged ({s}), so none of it was returned. The artifact is stored, not missing, but its bytes cannot be trusted. Do not retry this ID; use the preview in the original result or run the tool that produced it again.";
+
+pub fn explainStoreFailure(ctx: *const ToolContext, artifact_id: []const u8, err: artifact.ReadError) bool {
+    const failure = artifact.ReadFailure.of(err) orelse return false;
+    const cause = @errorName(err);
+    switch (failure) {
+        .not_stored => return false,
+        .unreadable => common.setErrorDetail(ctx.error_detail, ctx.allocator, STORE_UNREADABLE_DETAIL, .{ cause, artifact_id }),
+        .untrusted => common.setErrorDetail(ctx.error_detail, ctx.allocator, STORE_UNTRUSTED_DETAIL, .{ cause, artifact_id }),
+        .damaged => common.setErrorDetail(ctx.error_detail, ctx.allocator, ARTIFACT_DAMAGED_DETAIL, .{ artifact_id, cause }),
+    }
+    return true;
 }
 
 fn parseOptionalU64(args: []const u8, key: []const u8) !?u64 {

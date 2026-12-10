@@ -19,6 +19,7 @@ use metacodes_tui::view;
 use metacodes_tui::view::color;
 use metacodes_tui::view::color::ColorCapability;
 use metacodes_tui::view::color::ColorEnv;
+use metacodes_tui::view::color::WindowsConsole;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
@@ -1107,4 +1108,88 @@ fn every_running_command_gets_a_card_and_a_finished_one_stops_turning() {
     assert_eq!(d.state.live_cards.len(), 7);
     assert!(!d.state.live_cards.iter().any(|c| c.id == "b0"));
     assert!(plain(&d).iter().any(|l| l.contains("Ran 1 shell command")));
+}
+
+#[test]
+fn windows_consoles_get_colour_by_host_and_build_and_no_color_still_wins() {
+    let conhost = |build: Option<u32>| WindowsConsole { vt: true, build };
+    let on = |vars: &[(&str, &str)], console: Option<WindowsConsole>| {
+        let vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        color::detect(&ColorEnv::from_lookup(
+            true,
+            |k| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()),
+            console,
+        ))
+    };
+    let recent = Some(conhost(Some(22631)));
+    assert_eq!(
+        on(&[("WT_SESSION", "8f1c")], Some(conhost(None))),
+        ColorCapability::Truecolor
+    );
+    assert_eq!(
+        on(&[("TERM_PROGRAM", "vscode")], Some(conhost(Some(14393)))),
+        ColorCapability::Truecolor
+    );
+    assert_eq!(
+        on(&[("ConEmuANSI", "ON")], Some(conhost(Some(14393)))),
+        ColorCapability::Extended256
+    );
+    assert_eq!(on(&[], recent), ColorCapability::Truecolor);
+    assert_eq!(
+        on(&[], Some(conhost(Some(color::TRUECOLOR_CONHOST_BUILD)))),
+        ColorCapability::Truecolor
+    );
+    assert_eq!(
+        on(&[], Some(conhost(Some(14393)))),
+        ColorCapability::Basic16
+    );
+    assert_eq!(on(&[], Some(conhost(None))), ColorCapability::Basic16);
+    assert_eq!(
+        on(
+            &[("WT_SESSION", "8f1c")],
+            Some(WindowsConsole {
+                vt: false,
+                build: Some(22631)
+            })
+        ),
+        ColorCapability::None
+    );
+    assert_eq!(
+        on(&[("WT_SESSION", "8f1c"), ("NO_COLOR", "1")], recent),
+        ColorCapability::None
+    );
+    assert_eq!(
+        on(&[("WT_SESSION", "8f1c"), ("TERM", "dumb")], recent),
+        ColorCapability::None
+    );
+    assert_eq!(
+        on(&[("WT_SESSION", "8f1c"), ("FORCE_COLOR", "1")], recent),
+        ColorCapability::Basic16
+    );
+    assert_eq!(
+        on(&[("TERM", "xterm-256color")], recent),
+        ColorCapability::Extended256
+    );
+    assert_eq!(
+        color::detect(&ColorEnv::from_lookup(
+            false,
+            |k| (k == "WT_SESSION").then(|| "8f1c".to_string()),
+            recent
+        )),
+        ColorCapability::None
+    );
+    assert_eq!(
+        on(
+            &[
+                ("WT_SESSION", "8f1c"),
+                ("TERM_PROGRAM", "vscode"),
+                ("ConEmuANSI", "ON")
+            ],
+            None
+        ),
+        ColorCapability::None
+    );
 }
