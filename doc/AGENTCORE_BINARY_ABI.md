@@ -3556,8 +3556,7 @@ names a route takes only that route's list, and forgets one of the other
 route this process holds; each fetch is bounded by one 5 s deadline for the
 whole list, pages included (a name lookup that hangs ends at the deadline
 too, #1285). Without `metask`, a call reads the last Metask list this process
-has, falling back to the stored Metask session's list kept on this machine when
-the process holds none, and a session `refresh` also keeps its answer on this
+has, as before, and a session `refresh` also keeps its answer on this
 machine.
 
 Every offer object, in `list_offers` and in the `offer`, `resolved` and

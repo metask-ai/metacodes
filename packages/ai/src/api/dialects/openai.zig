@@ -83,7 +83,7 @@ const Native = struct {
     fn serializeThinking(ctx: *anyopaque, p: ModelProfile, effort: ?ReasoningEffort, out: *std.ArrayList(u8), a: std.mem.Allocator) anyerror!void {
         _ = ctx;
         _ = p;
-        if (effort) |e| if (e.active()) {
+        if (effort) |e| if (e != .none and e != .minimal) {
             try out.appendSlice(a, ",\"reasoning_effort\":");
             try util_json.serializeString(e.name(), out, a);
         };
@@ -118,7 +118,7 @@ test "OpenAI 原生: effort 原样透传,不发 thinking 对象" {
     try std.testing.expectEqualStrings(",\"reasoning_effort\":\"high\"", out.items);
     out.clearRetainingCapacity();
     try d.serializeThinking(.{}, .minimal, &out, a);
-    try std.testing.expectEqualStrings(",\"reasoning_effort\":\"minimal\"", out.items);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
     out.clearRetainingCapacity();
     try d.serializeThinking(.{}, .none, &out, a);
     try std.testing.expectEqual(@as(usize, 0), out.items.len);

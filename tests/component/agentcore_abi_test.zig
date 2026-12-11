@@ -20759,22 +20759,6 @@ test "L2 models: list_offers emits gateway reasoning controls and defaults for a
     }
 }
 
-test "L2 models: cold list_offers({}) falls back to disk-cached Metask session listing" {
-    var fixture: AuthFixture = undefined;
-    try fixture.init();
-    defer fixture.deinit();
-    const a = fixture.arena();
-    const origin = "http://127.0.0.1:9456";
-    const imported = try fixture.importToken("{\"provider\":\"metask\"}", try fixture.tokenJson(origin, AUTH_ACCESS));
-    try std.testing.expectEqual(wire.STATUS_OK, imported.code);
-    core.api_metask_listing.keep(a, fixture.settings.root, .{ .session = .{ .gateway = origin, .bearer = "" } }, AUTH_MODELS);
-
-    const models = fixture.api.models();
-    const cold = try expectProviderOk(&fixture, try tableCall(&fixture, models.listOffers(), "{}"));
-    try std.testing.expect(offerOf(cold, "metask", "glm-5") != null);
-    try std.testing.expect(offerOf(cold, "metask", "claude-opus-4-6") == null);
-}
-
 test "L2 provider: set_default, list and describe read OpenRouter's kept listing as the models table does, and an offer id outside the named provider resolves to nothing" {
     var fixture: AuthFixture = undefined;
     try fixture.init();

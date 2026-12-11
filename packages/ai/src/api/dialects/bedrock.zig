@@ -359,11 +359,11 @@ pub const Plan = struct {
     forced_tool: bool = true,
 };
 
-/// Claude's `additionalModelRequestFields` members for one request.
 fn isOff(effort: ReasoningEffort) bool {
     return effort == .none or effort == .minimal;
 }
 
+/// Claude's `additionalModelRequestFields` members for one request.
 pub fn claudeFields(version: ClaudeVersion, effort: ?ReasoningEffort, shape: RequestShape, out: *std.ArrayList(u8), a: std.mem.Allocator) !Plan {
     const conflict = shape.sampling or shape.forced_tool;
     switch (version.generation) {

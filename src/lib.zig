@@ -167,6 +167,7 @@ pub const api_gemini = @import("metacodes-ai").api.gemini_client; // 第三 prov
 pub const api_bedrock = @import("metacodes-ai").api.bedrock_client; // Bedrock Converse + AWS event stream
 pub const api_aws_event_stream = @import("metacodes-ai").api.aws_event_stream;
 pub const provider_metask_catalog = @import("metacodes-ai").provider.metask_catalog;
+pub const provider_metask_reasoning = @import("metacodes-ai").provider.metask_reasoning;
 pub const provider_metask_ledger = @import("metacodes-ai").provider.metask_ledger;
 pub const api_dialect = @import("metacodes-ai").api.dialect; // 方言 vtable(模型 wire 格式适配)
 pub const api_request = @import("metacodes-ai").api.request; // Anthropic 请求序列化

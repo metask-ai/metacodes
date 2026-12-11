@@ -146,7 +146,7 @@ pub fn build(failure: *Failure, root: []const u8, listing: Listing) Error!Built 
     const outcome: Refresh = switch (listing) {
         .remembered => |refresh| remembered: {
             const outcome: Refresh = if (refresh) refreshSession(root) else .not_asked;
-            if (!adoptRemembered(host, root, null, null)) adoptKeptSession(host, root);
+            _ = adoptRemembered(host, root, null, null);
             break :remembered outcome;
         },
         .session => |refresh| listSession(host, root, refresh),
@@ -232,14 +232,6 @@ fn listSession(host: *provider_host.Host, root: []const u8, refresh: bool) Refre
     return outcome;
 }
 
-fn adoptKeptSession(host: *provider_host.Host, root: []const u8) void {
-    const gateway = sessionGateway(root) orelse return;
-    defer allocator.free(gateway);
-    const kept = metask_listing_mod.kept(allocator, root, .{ .session = .{ .gateway = gateway, .bearer = "" } }) orelse return;
-    defer allocator.free(kept);
-    _ = adoptListed(host, root, .session, gateway, kept);
-}
-
 fn sessionGateway(root: []const u8) ?[]u8 {
     var session = provider_oauth.Session.initHome(allocator, root, Slug.lit("metask")) catch return null;
     defer session.deinit();
@@ -281,35 +273,4 @@ fn ingests(gateway: []const u8, body: []const u8, wires: provider_host.Host.Meta
     defer probe.destroy();
     probe.ingestMetask(gateway, body, wires) catch return false;
     return true;
-}
-
-test "cold remembered catalog build falls back to disk-cached Metask session listing" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
-    const gateway = "http://127.0.0.1:9123";
-    var session = try provider_oauth.Session.initHome(std.testing.allocator, root, Slug.lit("metask"));
-    defer session.deinit();
-    try session.importOutcome(.{
-        .access_token = "at-cold-fallback",
-        .refresh_token = "rt-cold-fallback",
-        .expires_in_seconds = 3600,
-        .gateway_url = gateway,
-    }, time.nowUnix());
-    keepSessionListing(root, gateway, "{\"object\":\"list\",\"data\":[{\"id\":\"hy4-flash\",\"display_name\":\"HY4 Flash\"}]}");
-    forgetMetask();
-    defer forgetMetask();
-
-    var failure = Failure{ .status = 0, .message = "" };
-    defer if (failure.result) |r| allocator.free(r);
-    const built = try build(&failure, root, .{ .remembered = false });
-    defer built.host.destroy();
-    var found = false;
-    for (built.host.kernel.catalogSnapshot().items()) |item| {
-        if (!item.provider_id.eqlText("metask")) continue;
-        try std.testing.expectEqualStrings("hy4-flash", item.request_model_id);
-        found = true;
-    }
-    try std.testing.expect(found);
 }

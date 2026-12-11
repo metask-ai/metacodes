@@ -9034,6 +9034,13 @@ metacodes-core.api_aws_event_stream.readFrame: fn readFrame(reader: *std.Io.Read
 metacodes-core.api_aws_event_stream.encode: fn encode(allocator: std.mem.Allocator, headers: []const [2][]const u8, payload: []const u8) ![]u8
 metacodes-core.api_aws_event_stream.encodeEvent: fn encodeEvent(allocator: std.mem.Allocator, event_type: []const u8, json: []const u8) ![]u8
 metacodes-core.provider_metask_catalog: file
+metacodes-core.provider_metask_catalog.RawReasoning: struct
+metacodes-core.provider_metask_catalog.RawReasoning.present: bool = false
+metacodes-core.provider_metask_catalog.RawReasoning.supported: ?bool = null
+metacodes-core.provider_metask_catalog.RawReasoning.translated: ?bool = null
+metacodes-core.provider_metask_catalog.RawReasoning.efforts: EffortsField = .missing
+metacodes-core.provider_metask_catalog.RawReasoning.default_effort: ?types.ReasoningEffort = null
+metacodes-core.provider_metask_catalog.RawReasoning.disable_supported: bool = false
 metacodes-core.provider_metask_catalog.Model: struct
 metacodes-core.provider_metask_catalog.Model.id: []const u8
 metacodes-core.provider_metask_catalog.Model.display_name: []const u8
@@ -9046,12 +9053,70 @@ metacodes-core.provider_metask_catalog.Model.chat_completions: offer.Tri = .unkn
 metacodes-core.provider_metask_catalog.Model.efforts: []const []const u8 = &.{}
 metacodes-core.provider_metask_catalog.Model.default_effort: ?[]const u8 = null
 metacodes-core.provider_metask_catalog.Model.thinking_off_or_on: bool = false
-metacodes-core.provider_metask_catalog.Model.raw_reasoning: metask_reasoning.RawReasoning = .{}
+metacodes-core.provider_metask_catalog.Model.raw_reasoning: RawReasoning = .{}
 metacodes-core.provider_metask_catalog.Catalog: struct
 metacodes-core.provider_metask_catalog.Catalog.arena: std.heap.ArenaAllocator
 metacodes-core.provider_metask_catalog.Catalog.models: std.ArrayList(Model)
 metacodes-core.provider_metask_catalog.Catalog.deinit: fn deinit(self: *Catalog) void
 metacodes-core.provider_metask_catalog.parseModels: fn parseModels(allocator: std.mem.Allocator, body: []const u8) !Catalog
+metacodes-core.provider_metask_reasoning: file
+metacodes-core.provider_metask_reasoning.WireProtocol: enum
+metacodes-core.provider_metask_reasoning.WireProtocol.anthropic_messages
+metacodes-core.provider_metask_reasoning.WireProtocol.openai_chat_completions
+metacodes-core.provider_metask_reasoning.WireProtocol.openai_responses
+metacodes-core.provider_metask_reasoning.MAX_POSITIVE_EFFORTS: const usize = 6
+metacodes-core.provider_metask_reasoning.EffortsField: union(enum)
+metacodes-core.provider_metask_reasoning.EffortsField.missing
+metacodes-core.provider_metask_reasoning.EffortsField.empty
+metacodes-core.provider_metask_reasoning.EffortsField.levels: Levels
+metacodes-core.provider_metask_reasoning.EffortsField.Levels: struct
+metacodes-core.provider_metask_reasoning.EffortsField.Levels.buf: [MAX_POSITIVE_EFFORTS]types.ReasoningEffort = undefined
+metacodes-core.provider_metask_reasoning.EffortsField.Levels.len: u8 = 0
+metacodes-core.provider_metask_reasoning.EffortsField.Levels.slice: fn slice(self: *const Levels) []const types.ReasoningEffort
+metacodes-core.provider_metask_reasoning.RawReasoning = metacodes-core.provider_metask_catalog.RawReasoning
+metacodes-core.provider_metask_reasoning.UserChoice: union(enum)
+metacodes-core.provider_metask_reasoning.UserChoice.default
+metacodes-core.provider_metask_reasoning.UserChoice.off
+metacodes-core.provider_metask_reasoning.UserChoice.on
+metacodes-core.provider_metask_reasoning.UserChoice.level: types.ReasoningEffort
+metacodes-core.provider_metask_reasoning.OptionItem: union(enum)
+metacodes-core.provider_metask_reasoning.OptionItem.default
+metacodes-core.provider_metask_reasoning.OptionItem.off
+metacodes-core.provider_metask_reasoning.OptionItem.on
+metacodes-core.provider_metask_reasoning.OptionItem.level: types.ReasoningEffort
+metacodes-core.provider_metask_reasoning.OptionItem.eql: fn eql(self: OptionItem, other: OptionItem) bool
+metacodes-core.provider_metask_reasoning.RequestFields: union(enum)
+metacodes-core.provider_metask_reasoning.RequestFields.omit
+metacodes-core.provider_metask_reasoning.RequestFields.anthropic_messages: AnthropicMessages
+metacodes-core.provider_metask_reasoning.RequestFields.openai_chat_completions: OpenAIChatCompletions
+metacodes-core.provider_metask_reasoning.RequestFields.openai_responses: OpenAIResponses
+metacodes-core.provider_metask_reasoning.RequestFields.AnthropicMessages: union(enum)
+metacodes-core.provider_metask_reasoning.RequestFields.AnthropicMessages.disable
+metacodes-core.provider_metask_reasoning.RequestFields.AnthropicMessages.effort: types.ReasoningEffort
+metacodes-core.provider_metask_reasoning.RequestFields.OpenAIChatCompletions: struct
+metacodes-core.provider_metask_reasoning.RequestFields.OpenAIChatCompletions.reasoning_effort: types.ReasoningEffort
+metacodes-core.provider_metask_reasoning.RequestFields.OpenAIResponses: struct
+metacodes-core.provider_metask_reasoning.RequestFields.OpenAIResponses.effort: types.ReasoningEffort
+metacodes-core.provider_metask_reasoning.Evaluation: struct
+metacodes-core.provider_metask_reasoning.Evaluation.visible: bool = false
+metacodes-core.provider_metask_reasoning.Evaluation.always_on_hint: bool = false
+metacodes-core.provider_metask_reasoning.Evaluation.options_buf: [8]OptionItem = undefined
+metacodes-core.provider_metask_reasoning.Evaluation.options_len: u8 = 0
+metacodes-core.provider_metask_reasoning.Evaluation.current: ?OptionItem = null
+metacodes-core.provider_metask_reasoning.Evaluation.effective_choice: ?UserChoice = null
+metacodes-core.provider_metask_reasoning.Evaluation.request: RequestFields = .omit
+metacodes-core.provider_metask_reasoning.Evaluation.options: fn options(self: *const Evaluation) []const OptionItem
+metacodes-core.provider_metask_reasoning.AppliedReasoning: union(enum)
+metacodes-core.provider_metask_reasoning.AppliedReasoning.default
+metacodes-core.provider_metask_reasoning.AppliedReasoning.level: types.ReasoningEffort
+metacodes-core.provider_metask_reasoning.HeaderTranslation: struct
+metacodes-core.provider_metask_reasoning.HeaderTranslation.requested_buf: [16]u8 = undefined
+metacodes-core.provider_metask_reasoning.HeaderTranslation.requested_len: u8 = 0
+metacodes-core.provider_metask_reasoning.HeaderTranslation.applied: AppliedReasoning
+metacodes-core.provider_metask_reasoning.HeaderTranslation.requested: fn requested(self: *const HeaderTranslation) []const u8
+metacodes-core.provider_metask_reasoning.parseRawReasoning: fn parseRawReasoning(capabilities_obj: ?std.json.ObjectMap) RawReasoning
+metacodes-core.provider_metask_reasoning.evaluate: fn evaluate(raw: RawReasoning, remembered: ?UserChoice, wire: WireProtocol) Evaluation
+metacodes-core.provider_metask_reasoning.parseResponseHeader: fn parseResponseHeader(raw_head_bytes: []const u8) ?HeaderTranslation
 metacodes-core.provider_metask_ledger: file
 metacodes-core.provider_metask_ledger.Record: struct
 metacodes-core.provider_metask_ledger.Record.schema_version: u32 = 1

@@ -16,6 +16,8 @@ const std = @import("std");
 const offer = @import("offer.zig");
 const metask_reasoning = @import("metask_reasoning.zig");
 
+pub const RawReasoning = metask_reasoning.RawReasoning;
+
 pub const Model = struct {
     id: []const u8,
     display_name: []const u8,
@@ -28,7 +30,7 @@ pub const Model = struct {
     efforts: []const []const u8 = &.{},
     default_effort: ?[]const u8 = null,
     thinking_off_or_on: bool = false,
-    raw_reasoning: metask_reasoning.RawReasoning = .{},
+    raw_reasoning: RawReasoning = .{},
 };
 
 pub const Catalog = struct {
