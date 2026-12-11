@@ -228,6 +228,49 @@ fn light_background_pairs_meet_the_wcag_aa_contrast_ratio() {
 }
 
 #[test]
+fn link_cells_take_the_accent_and_keep_the_underline_on_every_look() {
+    let cases = [
+        (
+            ColorCapability::Truecolor,
+            Look::Dark,
+            Color::Rgb(168, 148, 246),
+        ),
+        (
+            ColorCapability::Truecolor,
+            Look::Light,
+            Color::Rgb(91, 70, 184),
+        ),
+        (
+            ColorCapability::Extended256,
+            Look::Dark,
+            Color::Indexed(141),
+        ),
+        (
+            ColorCapability::Extended256,
+            Look::Light,
+            Color::Indexed(61),
+        ),
+        (ColorCapability::Basic16, Look::Dark, Color::Magenta),
+        (ColorCapability::Basic16, Look::Light, Color::Magenta),
+        (ColorCapability::Truecolor, Look::Monochrome, Color::Reset),
+        (ColorCapability::None, Look::NoColor, Color::Reset),
+    ];
+    for (cap, look, fg) in cases {
+        let mut buf = Buffer::empty(ratatui::layout::Rect::new(0, 0, 1, 1));
+        buf[(0, 0)].set_style(view::color::syntax_for(cap).link);
+        let area = buf.area;
+        view::theme::apply(&mut buf, area, look);
+        let cell = &buf[(0, 0)];
+        assert_eq!(cell.fg, fg, "{cap:?} {look:?}");
+        assert!(
+            cell.modifier.contains(Modifier::UNDERLINED),
+            "{cap:?} {look:?}"
+        );
+        assert_ne!(cell.fg, Color::Blue, "{cap:?} {look:?}");
+    }
+}
+
+#[test]
 fn copy_notices_take_the_accent_or_warn_color_and_fold_to_ascii_on_monochrome() {
     let chars = NonZeroUsize::new(2_207).unwrap();
     let copied = "✓ Copied 2,207 chars";

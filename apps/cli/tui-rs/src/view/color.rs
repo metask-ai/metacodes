@@ -200,7 +200,7 @@ pub fn syntax_for(cap: ColorCapability) -> Syntax {
         number: fg(Color::Yellow),
         comment: None,
         heading: fg(accent_color(cap)),
-        link: fg(Color::Blue),
+        link: fg(accent_color(cap)).add_modifier(Modifier::UNDERLINED),
         code: fg(Color::DarkGray),
     };
     match cap {
