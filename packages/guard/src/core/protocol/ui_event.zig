@@ -164,7 +164,7 @@ pub const EventReporter = struct {
 ///
 /// JSON 序列化:union(enum) 默认有 tag,所有 payload 字段均为值/slice,可直接
 /// `std.json.stringify`。slice 是 borrow——序列化时拷贝字节,进程内直传时同步消费。
-pub const CoreEvent = union(enum) {
+pub const CoreEvent = union(@import("metacodes-base").wire_v1.EventTag) {
     /// assistant 文本流(进 scrollback)。borrow slice。
     text_chunk: []const u8,
 
