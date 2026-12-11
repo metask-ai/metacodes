@@ -2,6 +2,7 @@ use super::Command;
 use super::DuringReply;
 use crate::app::Effect;
 use crate::app::EffortSetting;
+use crate::app::PendingEffort;
 use crate::app::UiState;
 use crate::app::model_picker;
 use crate::app::reports;
@@ -30,33 +31,41 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
         ));
         return vec![Effect::Redraw];
     }
+    if state.is_generating() {
+        let raw = args.trim();
+        state.pending_effort = Some(PendingEffort::Queued(raw.to_string()));
+        state.transcript.push(
+            CellKind::Notice,
+            &format!("→ reasoning effort {raw} once this reply finishes"),
+        );
+        state.transcript.scroll_to_bottom();
+        return vec![Effect::Redraw];
+    }
+    apply(state, args, false)
+}
+
+pub fn apply(state: &mut UiState, args: &str, deferred: bool) -> Vec<Effect> {
     if state.effort_levels.as_ref().is_some_and(|l| l.is_empty()) {
         state.transcript.push(
             CellKind::ResultDanger,
             "/effort failed: the current model takes no reasoning level to choose",
         );
-        return vec![Effect::Redraw];
-    }
-    let Some(setting) = reports::parse_effort_for(state, args) else {
-        state
-            .transcript
-            .push(CellKind::ResultDanger, &format!("invalid effort '{args}'"));
-        state.push_result(&reports::effort_choices_for(state));
-        return vec![Effect::Redraw];
-    };
-    if state.is_generating() {
-        let label = match &setting {
-            EffortSetting::Default => "default".to_string(),
-            EffortSetting::Level(level) => level.clone(),
-        };
-        state.pending_effort = Some(setting);
-        state.transcript.push(
-            CellKind::Notice,
-            &format!("→ reasoning effort {label} once this reply finishes"),
-        );
         state.transcript.scroll_to_bottom();
         return vec![Effect::Redraw];
     }
+    let Some(setting) = reports::parse_effort_for(state, args) else {
+        let msg = if reports::is_known_effort_token(args) {
+            format!("/effort failed: '{args}' is not supported by the current model")
+        } else if deferred {
+            format!("/effort failed: invalid effort '{args}'")
+        } else {
+            format!("invalid effort '{args}'")
+        };
+        state.transcript.push(CellKind::ResultDanger, &msg);
+        state.push_result(&reports::effort_choices_for(state));
+        state.transcript.scroll_to_bottom();
+        return vec![Effect::Redraw];
+    };
     match setting {
         EffortSetting::Default => vec![reports::effort_request(None)],
         EffortSetting::Level(effort) => vec![reports::effort_request(Some(&effort))],

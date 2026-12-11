@@ -861,6 +861,7 @@ pub fn chat_bound(
     match outcome {
         Ok(json) => {
             let reload = super::reports::adopt_route(state, &json);
+            super::reports::sync_remembered_effort(state);
             let request = json!({
                 "provider": "metask",
                 "model": model,
@@ -914,14 +915,18 @@ pub fn bound(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effect
         return Vec::new();
     }
     match outcome {
-        Ok(json) => vec![
-            super::reports::adopt_route(state, &json),
-            ask(
-                Purpose::MetaskCompleted,
-                Slot::LoginComplete,
-                json!({"action": "finish"}).to_string(),
-            ),
-        ],
+        Ok(json) => {
+            let reload = super::reports::adopt_route(state, &json);
+            super::reports::sync_remembered_effort(state);
+            vec![
+                reload,
+                ask(
+                    Purpose::MetaskCompleted,
+                    Slot::LoginComplete,
+                    json!({"action": "finish"}).to_string(),
+                ),
+            ]
+        }
         Err(why) => vec![ask(
             Purpose::MetaskRolledBack(why),
             Slot::LoginComplete,

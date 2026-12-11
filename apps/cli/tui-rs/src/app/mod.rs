@@ -396,6 +396,21 @@ pub enum EffortSetting {
     Level(String),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingEffort {
+    Queued(String),
+    AfterSwitch(String),
+    AfterSwitchOffers(String),
+}
+
+impl PendingEffort {
+    pub fn into_raw(self) -> String {
+        match self {
+            Self::Queued(raw) | Self::AfterSwitch(raw) | Self::AfterSwitchOffers(raw) => raw,
+        }
+    }
+}
+
 pub struct UiState {
     pub transcript: Transcript,
     pub composer: Composer,
@@ -480,7 +495,7 @@ pub struct UiState {
     pub remembered_efforts: BTreeMap<model_picker::ModelKey, String>,
     pub current_offer: Option<model_picker::Offer>,
     pub queued_commit: Option<model_picker::Commit>,
-    pub pending_effort: Option<EffortSetting>,
+    pub pending_effort: Option<PendingEffort>,
     pub pending_skill_changes: Vec<(String, skills::SkillState)>,
     pub credential_label: Option<String>,
     pub metask_sign_in: bool,
@@ -683,6 +698,13 @@ impl UiState {
 
     pub fn is_generating(&self) -> bool {
         matches!(self.phase, Phase::Generating(_))
+    }
+
+    pub fn awaiting_post_switch_effort(&self) -> bool {
+        matches!(
+            self.pending_effort,
+            Some(PendingEffort::AfterSwitch(_) | PendingEffort::AfterSwitchOffers(_))
+        )
     }
 
     pub fn press_active(&self, kind: PressKind) -> bool {
@@ -1042,7 +1064,21 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                     nothing_to_pick(state, local.as_deref());
                 }
             }
-            vec![Effect::Redraw]
+            let mut fx = vec![Effect::Redraw];
+            if let Some(PendingEffort::AfterSwitchOffers(raw)) = state
+                .pending_effort
+                .take_if(|p| matches!(p, PendingEffort::AfterSwitchOffers(_)))
+            {
+                if state.is_generating() {
+                    state.pending_effort = Some(PendingEffort::Queued(raw));
+                } else {
+                    fx.extend(commands::effort::apply(state, &raw, true));
+                    if takes_queued(state) {
+                        fx.extend(submit_next_queued(state));
+                    }
+                }
+            }
+            fx
         }
         Event::OpenRouterStarted(trigger, result) => openrouter::started(state, trigger, result),
         Event::ModelSelected { commit, result } => model_selected(state, commit, result),
@@ -1690,13 +1726,12 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     fx.extend(reported);
     if let Some(commit) = state.queued_commit.take() {
         fx.push(Effect::SelectOffer(commit));
-    }
-    if let Some(effort) = state.pending_effort.take() {
-        let level = match &effort {
-            EffortSetting::Default => None,
-            EffortSetting::Level(v) => Some(v.as_str()),
-        };
-        fx.push(reports::effort_request(level));
+        if let Some(pending) = state.pending_effort.take() {
+            state.pending_effort = Some(PendingEffort::AfterSwitch(pending.into_raw()));
+        }
+    } else if let Some(pending) = state.pending_effort.take() {
+        let raw = pending.into_raw();
+        fx.extend(commands::effort::apply(state, &raw, true));
     }
     let skill_changes = std::mem::take(&mut state.pending_skill_changes);
     if !skill_changes.is_empty() {
@@ -1723,7 +1758,9 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     } else {
         state.loop_remaining = None;
     }
-    fx.extend(submit_next_queued(state));
+    if !state.awaiting_post_switch_effort() {
+        fx.extend(submit_next_queued(state));
+    }
     fx
 }
 
@@ -1786,6 +1823,7 @@ fn runs_alone(text: &str) -> bool {
 fn takes_queued(state: &UiState) -> bool {
     !state.queued.is_empty()
         && !state.is_generating()
+        && !state.awaiting_post_switch_effort()
         && state.dialog.is_none()
         && state.picker.is_none()
         && state.help_dialog.is_none()
@@ -2260,6 +2298,7 @@ fn model_selected(
     result: Result<String, String>,
 ) -> Vec<Effect> {
     let mut reload = None;
+    let mut extra = Vec::new();
     match result {
         Ok(route) => {
             let picker_key = state.picker.as_ref().and_then(|p| {
@@ -2271,6 +2310,12 @@ fn model_selected(
             state.picker = None;
             reload = Some(reports::adopt_route(state, &route));
             state.offer_in_use = Some(commit.offer_id.clone());
+            if state.current_offer.as_ref().map(|o| o.offer_id.as_str())
+                != state.offer_in_use.as_deref()
+            {
+                state.current_offer = None;
+                state.effort_levels = None;
+            }
             state.info.model = commit.display_name.clone();
             if let Some(key) = state.route_model.clone().or(picker_key) {
                 state.route_model = Some(key.clone());
@@ -2306,6 +2351,12 @@ fn model_selected(
             };
             state.transcript.push(CellKind::Notice, &text);
             state.transcript.scroll_to_bottom();
+            if let Some(PendingEffort::AfterSwitch(raw)) = state
+                .pending_effort
+                .take_if(|p| matches!(p, PendingEffort::AfterSwitch(_)))
+            {
+                state.pending_effort = Some(PendingEffort::AfterSwitchOffers(raw));
+            }
         }
         Err(why) if why.starts_with("Busy") && state.is_generating() => {
             state.picker = None;
@@ -2316,27 +2367,48 @@ fn model_selected(
             );
             state.transcript.scroll_to_bottom();
             state.queued_commit = Some(commit);
+            if let Some(PendingEffort::AfterSwitch(raw)) = state
+                .pending_effort
+                .take_if(|p| matches!(p, PendingEffort::AfterSwitch(_)))
+            {
+                state.pending_effort = Some(PendingEffort::Queued(raw));
+            }
         }
-        Err(why) => match &mut state.picker {
-            Some(picker) => {
-                picker.notice = Some(format!(
-                    "switch failed ({why}); the previous route is still active"
-                ));
+        Err(why) => {
+            match &mut state.picker {
+                Some(picker) => {
+                    picker.notice = Some(format!(
+                        "switch failed ({why}); the previous route is still active"
+                    ));
+                }
+                None => {
+                    state.close_segment();
+                    state.transcript.push(
+                        CellKind::ResultDanger,
+                        &format!(
+                            "switch to {} failed ({why}); the previous route is still active",
+                            commit.display_name
+                        ),
+                    );
+                    state.transcript.scroll_to_bottom();
+                }
             }
-            None => {
-                state.close_segment();
-                state.transcript.push(
-                    CellKind::ResultDanger,
-                    &format!(
-                        "switch to {} failed ({why}); the previous route is still active",
-                        commit.display_name
-                    ),
-                );
-                state.transcript.scroll_to_bottom();
+            if let Some(PendingEffort::AfterSwitch(raw)) = state
+                .pending_effort
+                .take_if(|p| matches!(p, PendingEffort::AfterSwitch(_)))
+            {
+                extra.extend(commands::effort::apply(state, &raw, true));
+                if takes_queued(state) {
+                    extra.extend(submit_next_queued(state));
+                }
             }
-        },
+        }
     }
-    reload.into_iter().chain([Effect::Redraw]).collect()
+    reload
+        .into_iter()
+        .chain([Effect::Redraw])
+        .chain(extra)
+        .collect()
 }
 
 fn selected_agent(state: &UiState) -> Option<&AgentJob> {

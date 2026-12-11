@@ -1143,6 +1143,22 @@ impl Kernel for FakeKernel {
             model.map(str::to_string),
             effort.map(str::to_string),
         ));
+        if let Some(route) = self.route.as_mut() {
+            route.provider = provider.to_string();
+            if let Some(model) = model {
+                route.model = model.to_string();
+            }
+            route.effort = effort.map(str::to_string);
+            if let Some(offers_json) = &self.offers
+                && let Some(offer) = crate::app::model_picker::parse_offers(offers_json)
+                    .into_iter()
+                    .find(|o| o.provider == route.provider && o.model == route.model)
+            {
+                route.offer_id = Some(offer.offer_id.clone());
+                route.channel = offer.channel;
+                self.offer_in_use = Some(offer.offer_id);
+            }
+        }
         self.unbound = None;
         self.preset = None;
         Ok(())

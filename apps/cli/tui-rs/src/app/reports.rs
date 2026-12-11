@@ -94,6 +94,11 @@ pub fn parse_effort(text: &str) -> Option<&'static str> {
     }
 }
 
+pub fn is_known_effort_token(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower == "default" || lower == "on" || parse_effort(&lower).is_some()
+}
+
 pub fn parse_effort_for(state: &UiState, text: &str) -> Option<super::EffortSetting> {
     let lower = text.trim().to_ascii_lowercase();
     if lower == "default" {
@@ -177,6 +182,10 @@ pub fn adopt_route(state: &mut UiState, json: &str) -> Effect {
         state.info.model_line = line.to_string();
     }
     state.offer_in_use = v["offer"].as_str().map(str::to_string);
+    if state.current_offer.as_ref().map(|o| o.offer_id.as_str()) != state.offer_in_use.as_deref() {
+        state.current_offer = None;
+        state.effort_levels = None;
+    }
     state.route_provider = v["provider"].as_str().map(str::to_string);
     state.route_model = match (
         v["provider_id"].as_str().filter(|s| !s.is_empty()),
@@ -197,6 +206,20 @@ pub fn adopt_route(state: &mut UiState, json: &str) -> Effect {
     state.set_unbound(None);
     state.info.first_start = false;
     Effect::LoadOffers
+}
+
+pub fn sync_remembered_effort(state: &mut UiState) {
+    let Some(key) = state.route_model.clone() else {
+        return;
+    };
+    match &state.effort {
+        Some(effort) => {
+            state.remembered_efforts.insert(key, effort.clone());
+        }
+        None => {
+            state.remembered_efforts.remove(&key);
+        }
+    }
 }
 
 pub fn effort_request(effort: Option<&str>) -> Effect {
@@ -1526,6 +1549,7 @@ fn metask_signed_out(state: &mut UiState, outcome: Result<String, String>) -> Ve
     let mut fx = Vec::new();
     if let Some(label) = v["switched"].as_str() {
         fx.push(adopt_route(state, v["route"].as_str().unwrap_or_default()));
+        sync_remembered_effort(state);
         out.line(vec![s(format!("Switched to {label}"))]);
     } else if let Some(text) = v["unbound"].as_str() {
         state.set_unbound(Some(text.to_string()));
@@ -1539,7 +1563,11 @@ fn metask_signed_out(state: &mut UiState, outcome: Result<String, String>) -> Ve
 
 fn logged_out(state: &mut UiState, provider: &str, outcome: Result<String, String>) -> Vec<Effect> {
     match outcome {
-        Ok(json) if !json.is_empty() => vec![adopt_route(state, &json), Effect::Redraw],
+        Ok(json) if !json.is_empty() => {
+            let reload = adopt_route(state, &json);
+            sync_remembered_effort(state);
+            vec![reload, Effect::Redraw]
+        }
         Ok(_) => Vec::new(),
         Err(_) => {
             let on_it = state

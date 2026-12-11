@@ -6,14 +6,17 @@ use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use metacodes_tui::app::Effect;
 use metacodes_tui::app::Event;
+use metacodes_tui::app::calls::Ask;
 use metacodes_tui::app::model_picker::Key;
 use metacodes_tui::app::model_picker::ModelKey;
 use metacodes_tui::app::model_picker::Outcome;
 use metacodes_tui::app::model_picker::Picker;
 use metacodes_tui::app::model_picker::parse_offers;
 use metacodes_tui::app::reports;
+use metacodes_tui::app::reports::Purpose;
 use metacodes_tui::app::startup_effects;
 use metacodes_tui::kernel::Call;
+use metacodes_tui::kernel::Reply;
 use metacodes_tui::kernel::Slot;
 use metacodes_tui::route::RouteSummary;
 use metacodes_tui::route::credentials::Origin;
@@ -620,4 +623,459 @@ fn effort_default_during_reply_queues_and_clears_effort_after_reply() {
             .remembered_efforts
             .contains_key(&ModelKey::new("metask", "hy4-flash"))
     );
+}
+
+fn streaming_driver(dir: &std::path::Path, offer_id: &str, model: &str) -> Driver {
+    let mut d = Driver::new("user q\nassistant a\nend\n", 100, 30, dir);
+    let catalog = five_class_catalog();
+    d.kernel.offers = Some(catalog.clone());
+    d.kernel.offer_in_use = Some(offer_id.into());
+    d.kernel.route = Some(RouteSummary {
+        provider: "metask".into(),
+        provider_name: "Metask".into(),
+        channel: "default".into(),
+        offer_id: Some(offer_id.into()),
+        model: model.into(),
+        endpoint: "http://127.0.0.1:9/v1/messages".into(),
+        origin: Origin::Environment,
+        effort: None,
+    });
+    d.state.offer_in_use = Some(offer_id.into());
+    d.state.route_model = Some(ModelKey::new("metask", model));
+    reports::adopt_offers(&mut d.state, &catalog);
+    d.advance(2);
+    assert!(d.state.is_generating());
+    d.kernel.refuse_selection = Some("Busy".into());
+    d
+}
+
+fn queue_model_pick(d: &mut Driver, filter: &str) {
+    send(d, "/model");
+    d.event(Event::Paste(filter.into()));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+}
+
+#[test]
+fn streaming_model_and_effort_in_both_orders_reject_no_controls_target() {
+    for model_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = streaming_driver(dir.path(), "o-hy4", "hy4-flash");
+        d.kernel.json.insert(
+            Slot::SetReasoningEffort,
+            Ok(r#"{"reasoning_effort":"high"}"#.into()),
+        );
+        if model_first {
+            queue_model_pick(&mut d, "Gemini 3.8");
+            send(&mut d, "/effort high");
+        } else {
+            send(&mut d, "/effort high");
+            queue_model_pick(&mut d, "Gemini 3.8");
+        }
+        assert!(effort_calls(&d).is_empty());
+        d.kernel.refuse_selection = None;
+        d.advance(1);
+        assert!(!d.state.is_generating());
+        assert_eq!(d.state.offer_in_use.as_deref(), Some("o-gemini"));
+        assert_eq!(d.state.effort, None);
+        assert!(d.state.pending_effort.is_none());
+        assert!(
+            effort_calls(&d).is_empty(),
+            "model_first={model_first} sent incompatible effort: {:?}",
+            effort_calls(&d)
+        );
+        assert!(
+            d.state.transcript.cells().iter().any(|c| {
+                c.kind == CellKind::ResultDanger && c.text.starts_with("/effort failed:")
+            }),
+            "model_first={model_first} missing /effort failed cell"
+        );
+    }
+}
+
+#[test]
+fn streaming_model_and_effort_in_both_orders_reject_unsupported_level() {
+    for model_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = streaming_driver(dir.path(), "o-hy4", "hy4-flash");
+        d.kernel.json.insert(
+            Slot::SetReasoningEffort,
+            Ok(r#"{"reasoning_effort":"none"}"#.into()),
+        );
+        if model_first {
+            queue_model_pick(&mut d, "GLM 5.3");
+            send(&mut d, "/effort off");
+        } else {
+            send(&mut d, "/effort off");
+            queue_model_pick(&mut d, "GLM 5.3");
+        }
+        assert!(effort_calls(&d).is_empty());
+        d.kernel.refuse_selection = None;
+        d.advance(1);
+        assert!(!d.state.is_generating());
+        assert_eq!(d.state.offer_in_use.as_deref(), Some("o-glm"));
+        assert_eq!(d.state.effort, None);
+        assert!(d.state.pending_effort.is_none());
+        assert!(
+            effort_calls(&d).is_empty(),
+            "model_first={model_first} sent incompatible effort: {:?}",
+            effort_calls(&d)
+        );
+        assert!(
+            d.state.transcript.cells().iter().any(|c| {
+                c.kind == CellKind::ResultDanger && c.text.starts_with("/effort failed:")
+            }),
+            "model_first={model_first} missing /effort failed cell"
+        );
+    }
+}
+
+#[test]
+fn streaming_model_and_effort_in_both_orders_succeed_on_post_switch_model() {
+    for model_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = streaming_driver(dir.path(), "o-gemini", "gemini-3.8-flash");
+        d.kernel.json.insert(
+            Slot::SetReasoningEffort,
+            Ok(r#"{"reasoning_effort":"low"}"#.into()),
+        );
+        if model_first {
+            queue_model_pick(&mut d, "HY4");
+            send(&mut d, "/effort low");
+        } else {
+            send(&mut d, "/effort low");
+            queue_model_pick(&mut d, "HY4");
+        }
+        assert!(effort_calls(&d).is_empty());
+        d.kernel.refuse_selection = None;
+        d.advance(1);
+        assert!(!d.state.is_generating());
+        assert_eq!(d.state.offer_in_use.as_deref(), Some("o-hy4"));
+        assert_eq!(
+            effort_calls(&d),
+            vec![json!({"reasoning_effort": "low"})],
+            "model_first={model_first}"
+        );
+        assert_eq!(d.state.effort.as_deref(), Some("low"));
+        assert_eq!(
+            d.state
+                .remembered_efforts
+                .get(&ModelKey::new("metask", "hy4-flash"))
+                .map(String::as_str),
+            Some("low")
+        );
+        assert!(d.state.pending_effort.is_none());
+    }
+
+    for model_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = streaming_driver(dir.path(), "o-glm", "glm-5.3-flash");
+        d.kernel.json.insert(
+            Slot::SetReasoningEffort,
+            Ok(r#"{"reasoning_effort":"medium"}"#.into()),
+        );
+        if model_first {
+            queue_model_pick(&mut d, "MiMo v2.6 Pro");
+            send(&mut d, "/effort on");
+        } else {
+            send(&mut d, "/effort on");
+            queue_model_pick(&mut d, "MiMo v2.6 Pro");
+        }
+        assert!(effort_calls(&d).is_empty());
+        d.kernel.refuse_selection = None;
+        d.advance(1);
+        assert!(!d.state.is_generating());
+        assert_eq!(d.state.offer_in_use.as_deref(), Some("o-mimo-pro"));
+        assert_eq!(
+            effort_calls(&d),
+            vec![json!({"reasoning_effort": "medium"})],
+            "model_first={model_first}"
+        );
+        assert_eq!(d.state.effort.as_deref(), Some("medium"));
+        assert_eq!(
+            d.state
+                .remembered_efforts
+                .get(&ModelKey::new("metask", "mimo-v2.6-pro"))
+                .map(String::as_str),
+            Some("medium")
+        );
+        assert!(d.state.pending_effort.is_none());
+    }
+
+    for model_first in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = streaming_driver(dir.path(), "o-gemini", "gemini-3.8-flash");
+        d.state
+            .remembered_efforts
+            .insert(ModelKey::new("metask", "hy4-flash"), "high".into());
+        d.kernel.json.insert(
+            Slot::SetReasoningEffort,
+            Ok(r#"{"reasoning_effort":null}"#.into()),
+        );
+        if model_first {
+            queue_model_pick(&mut d, "HY4");
+            send(&mut d, "/effort default");
+        } else {
+            send(&mut d, "/effort default");
+            queue_model_pick(&mut d, "HY4");
+        }
+        d.kernel.refuse_selection = None;
+        d.advance(1);
+        assert_eq!(d.state.offer_in_use.as_deref(), Some("o-hy4"));
+        assert_eq!(
+            effort_calls(&d),
+            vec![json!({"reasoning_effort": null})],
+            "model_first={model_first}"
+        );
+        assert_eq!(d.state.effort, None);
+        assert!(
+            !d.state
+                .remembered_efforts
+                .contains_key(&ModelKey::new("metask", "hy4-flash"))
+        );
+    }
+}
+
+fn open_metask_login_dialog(d: &mut Driver) {
+    d.kernel.json.insert(
+        Slot::AuthStatus,
+        Ok(r#"{"metask":{"session":null},"providers":[{"id":"metask","label":"Metask","aliases":[],"key":null,"oauth":true,"oauth_support":"documented","key_grant":null,"key_setup":null,"methods":["device_code"]}]}"#.into()),
+    );
+    d.kernel.json.insert(Slot::LoginBegin, Ok("{}".into()));
+    d.kernel.json.insert(Slot::LoginCancel, Ok("{}".into()));
+    d.kernel.json.insert(
+        Slot::LoginComplete,
+        Ok(r#"{"replaced":"nothing_replaced","default_forgotten":false}"#.into()),
+    );
+    d.kernel
+        .json
+        .insert(Slot::ProviderSetDefault, Ok("{}".into()));
+    send(d, "/login metask");
+    d.kernel.json.insert(
+        Slot::LoginPoll,
+        Ok(r#"{"state":"awaiting_completion","transcript":"","models":[{"id":"hy4-flash","max_input_tokens":200000,"max_output_tokens":8192,"efforts":["none","low","high"],"effort_vocabulary":"neutral"}]}"#.into()),
+    );
+    d.event(Event::Tick);
+    assert!(d.state.metask_dialog.is_some());
+}
+
+fn metask_bound_route_json(offer_id: &str, model: &str, effort: Option<&str>) -> String {
+    json!({
+        "model": model,
+        "model_line": format!("{model} · Metask"),
+        "offer": offer_id,
+        "provider": "Metask",
+        "provider_id": "metask",
+        "model_id": model,
+        "endpoint": "https://gw.example/v1/messages",
+        "credential": "Metask",
+        "metask_sign_in": true,
+        "effort": effort,
+    })
+    .to_string()
+}
+
+#[test]
+fn metask_login_bound_syncs_remembered_efforts_on_some_and_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 30, dir.path());
+    d.kernel.offers = Some(five_class_catalog());
+    d.kernel.route = Some(RouteSummary {
+        provider: "metask".into(),
+        provider_name: "Metask".into(),
+        channel: "default".into(),
+        offer_id: Some("o-hy4".into()),
+        model: "hy4-flash".into(),
+        endpoint: "https://gw.example/v1/messages".into(),
+        origin: Origin::MetaskSignIn,
+        effort: Some("low".into()),
+    });
+    open_metask_login_dialog(&mut d);
+    d.event(Event::KernelReply {
+        ask: Ask::Rebind {
+            purpose: Purpose::MetaskBound,
+            provider: "metask".into(),
+            model: Some("hy4-flash".into()),
+            effort: Some("low".into()),
+        },
+        result: Ok(Reply::Json(metask_bound_route_json(
+            "o-hy4",
+            "hy4-flash",
+            Some("low"),
+        ))),
+    });
+    assert_eq!(d.state.effort.as_deref(), Some("low"));
+    assert_eq!(
+        d.state
+            .remembered_efforts
+            .get(&ModelKey::new("metask", "hy4-flash"))
+            .map(String::as_str),
+        Some("low")
+    );
+    queue_model_pick(&mut d, "GLM 5.3");
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o-glm"));
+    queue_model_pick(&mut d, "HY4");
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o-hy4"));
+    assert_eq!(
+        d.kernel.selections.last().unwrap().controls,
+        vec![("reasoning_effort".into(), "low".into())]
+    );
+    assert_eq!(d.state.effort.as_deref(), Some("low"));
+
+    open_metask_login_dialog(&mut d);
+    d.event(Event::KernelReply {
+        ask: Ask::Rebind {
+            purpose: Purpose::MetaskBound,
+            provider: "metask".into(),
+            model: Some("hy4-flash".into()),
+            effort: None,
+        },
+        result: Ok(Reply::Json(metask_bound_route_json(
+            "o-hy4",
+            "hy4-flash",
+            None,
+        ))),
+    });
+    assert_eq!(d.state.effort, None);
+    assert!(
+        !d.state
+            .remembered_efforts
+            .contains_key(&ModelKey::new("metask", "hy4-flash"))
+    );
+    send(&mut d, "/model");
+    let picker = d.state.picker.as_ref().expect("picker");
+    assert_eq!(
+        picker.effective_value(&picker.focused_offer().unwrap().controls[0]),
+        Some("high")
+    );
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert!(d.kernel.selections.last().unwrap().controls.is_empty());
+}
+
+#[test]
+fn metask_login_chat_bound_syncs_remembered_efforts_on_some_and_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 30, dir.path());
+    d.kernel.offers = Some(five_class_catalog());
+    d.kernel.route = Some(RouteSummary {
+        provider: "metask".into(),
+        provider_name: "Metask".into(),
+        channel: "default".into(),
+        offer_id: Some("o-hy4".into()),
+        model: "hy4-flash".into(),
+        endpoint: "https://gw.example/v1/messages".into(),
+        origin: Origin::MetaskSignIn,
+        effort: Some("low".into()),
+    });
+    open_metask_login_dialog(&mut d);
+    d.event(Event::KernelReply {
+        ask: Ask::Rebind {
+            purpose: Purpose::MetaskChatBound(
+                r#"{"replaced":"nothing_replaced","default_forgotten":false}"#.into(),
+            ),
+            provider: "metask".into(),
+            model: Some("hy4-flash".into()),
+            effort: Some("low".into()),
+        },
+        result: Ok(Reply::Json(metask_bound_route_json(
+            "o-hy4",
+            "hy4-flash",
+            Some("low"),
+        ))),
+    });
+    assert_eq!(d.state.effort.as_deref(), Some("low"));
+    assert_eq!(
+        d.state
+            .remembered_efforts
+            .get(&ModelKey::new("metask", "hy4-flash"))
+            .map(String::as_str),
+        Some("low")
+    );
+    queue_model_pick(&mut d, "GLM 5.3");
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o-glm"));
+    queue_model_pick(&mut d, "HY4");
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o-hy4"));
+    assert_eq!(
+        d.kernel.selections.last().unwrap().controls,
+        vec![("reasoning_effort".into(), "low".into())]
+    );
+    assert_eq!(d.state.effort.as_deref(), Some("low"));
+
+    open_metask_login_dialog(&mut d);
+    d.event(Event::KernelReply {
+        ask: Ask::Rebind {
+            purpose: Purpose::MetaskChatBound(
+                r#"{"replaced":"nothing_replaced","default_forgotten":false}"#.into(),
+            ),
+            provider: "metask".into(),
+            model: Some("hy4-flash".into()),
+            effort: None,
+        },
+        result: Ok(Reply::Json(metask_bound_route_json(
+            "o-hy4",
+            "hy4-flash",
+            None,
+        ))),
+    });
+    assert_eq!(d.state.effort, None);
+    assert!(
+        !d.state
+            .remembered_efforts
+            .contains_key(&ModelKey::new("metask", "hy4-flash"))
+    );
+    send(&mut d, "/model");
+    let picker = d.state.picker.as_ref().expect("picker");
+    assert_eq!(
+        picker.effective_value(&picker.focused_offer().unwrap().controls[0]),
+        Some("high")
+    );
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert!(d.kernel.selections.last().unwrap().controls.is_empty());
+}
+
+#[test]
+fn streaming_effort_without_model_switch_validates_on_run_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = streaming_driver(dir.path(), "o-gemini", "gemini-3.8-flash");
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":"high"}"#.into()),
+    );
+    send(&mut d, "/effort high");
+    assert!(effort_calls(&d).is_empty());
+    d.advance(1);
+    assert!(!d.state.is_generating());
+    assert!(effort_calls(&d).is_empty());
+    assert!(d.state.pending_effort.is_none());
+    assert!(d.state.transcript.cells().iter().any(|c| {
+        c.kind == CellKind::ResultDanger
+            && c.text == "/effort failed: the current model takes no reasoning level to choose"
+    }));
+}
+
+#[test]
+fn streaming_failed_model_switch_applies_pending_effort_to_previous_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = streaming_driver(dir.path(), "o-hy4", "hy4-flash");
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":"low"}"#.into()),
+    );
+    queue_model_pick(&mut d, "Gemini 3.8");
+    send(&mut d, "/effort low");
+    d.kernel.refuse_selection = Some("NoCredential".into());
+    d.advance(1);
+    assert!(!d.state.is_generating());
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o-hy4"));
+    assert_eq!(effort_calls(&d), vec![json!({"reasoning_effort": "low"})]);
+    assert_eq!(d.state.effort.as_deref(), Some("low"));
+    assert!(d.state.pending_effort.is_none());
 }
