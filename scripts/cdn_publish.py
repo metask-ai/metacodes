@@ -22,7 +22,6 @@ REPO = "metask-ai/metacodes"
 WORKFLOW = "release.yml"
 ARTIFACT_PREFIX = "metacodes-cdn-"
 SITE_SLUG = "shuzuan-org/metacode-site"
-SITE_REPO_DEFAULT = "/Users/boyang/orca/metacode-site"
 SITE_ORIGIN = "https://metacode.metask-ai.com/"
 LIVE_BASE = SITE_ORIGIN + "metacodes"
 DOWNLOADS_BASE = "https://downloads.metask-ai.com/metacodes"
@@ -312,14 +311,30 @@ def tag_commit(version: str) -> str:
     return sha
 
 
+def fetch_status(url: str) -> Tuple[int, bytes]:
+    argv = ["curl", "-q", "-sSL", "--retry", "3", "--connect-timeout", "30", "--max-time", "900", "-w", "\n%{http_code}"]
+    if urlparse(url).hostname in LOOPBACK_HOSTS:
+        argv += ["--noproxy", "*"]
+    proc = subprocess.run(argv + [url], capture_output=True, check=False)
+    if proc.returncode != 0:
+        raise PublishError(f"GET {url} failed (curl exit {proc.returncode})")
+    body, _, code = proc.stdout.rpartition(b"\n")
+    if not code.isdigit():
+        raise PublishError(f"GET {url} returned no HTTP status")
+    return int(code), body
+
+
 def live_version(bootstrap: bool) -> Optional[str]:
-    try:
-        text = fetch(f"{LIVE_BASE}/latest.txt?t={int(time.time())}").decode("utf-8", errors="replace")
-        return live_version_of(text)
-    except PublishError as error:
+    url = f"{LIVE_BASE}/latest.txt?t={int(time.time())}"
+    status, body = fetch_status(url)
+    fallback = body.lstrip()[:1] == b"<"
+    if status == 200 and not fallback:
+        return live_version_of(body.decode("utf-8", errors="replace"))
+    if status == 404 or (status == 200 and fallback):
         if bootstrap:
             return None
-        raise PublishError(f"cannot read the live CDN latest.txt: {error}; --bootstrap allows a first publish") from None
+        raise PublishError(f"the live CDN latest.txt is missing or an HTML fallback page ({url}); pass --bootstrap for a first publish")
+    raise PublishError(f"cannot read the live CDN latest.txt: HTTP {status} from {url}")
 
 
 def check_monotonic(version: str, live: Optional[str], allow_rollback: bool) -> None:
@@ -332,7 +347,7 @@ def check_monotonic(version: str, live: Optional[str], allow_rollback: bool) -> 
         )
 
 
-def release_assets(version: str, work: Path) -> Tuple[Path, Dict[str, bytes]]:
+def release_assets(version: str, commit: str, work: Path) -> Tuple[Path, Dict[str, bytes]]:
     names = [archive_name(version, target) for target in ARCHIVE_TARGETS]
     names += [name + ".sha256" for name in names] + [sums_name(version)]
     dest = work / "release"
@@ -344,7 +359,7 @@ def release_assets(version: str, work: Path) -> Tuple[Path, Dict[str, bytes]]:
     for name in names:
         require_file(dest / name, f"GitHub Release asset {name}")
     installers = {
-        name: gh("api", "-H", "Accept: application/vnd.github.raw", f"repos/{REPO}/contents/scripts/{name}?ref={version}")
+        name: gh("api", "-H", "Accept: application/vnd.github.raw", f"repos/{REPO}/contents/scripts/{name}?ref={commit}")
         for name in INSTALLERS
     }
     return dest, installers
@@ -422,7 +437,41 @@ class SitePlan:
     latest_text: str
 
 
-def plan_site(site: Path, version: str, published: str, latest_text: str) -> SitePlan:
+def fetch_origin(site: Path) -> None:
+    proc = subprocess.run(["git", "-C", str(site), "fetch", "--quiet", "origin"], capture_output=True, check=False)
+    if proc.returncode != 0:
+        raise PublishError("cannot fetch origin for the site checkout: " + proc.stderr.decode("utf-8", errors="replace").strip())
+
+
+def mask_markers(text: str) -> str:
+    text = VERSION_MARK.sub(lambda match: match.group(1) + "?" + match.group(2), text)
+    text = DATE_MARK.sub(lambda match: match.group(1) + "?" + match.group(2) + "?" + match.group(3), text)
+    return LINK_MARK.sub(lambda match: match.group(1) + "?" + match.group(2), text)
+
+
+def live_drift(site: Path) -> List[str]:
+    drift: List[str] = []
+    for name in SITE_FILES:
+        if name == "metacodes/latest.txt":
+            continue
+        try:
+            status, live = fetch_status(f"{SITE_ORIGIN}{name}?t={int(time.time())}")
+        except PublishError as error:
+            drift.append(f"{name} ({error})")
+            continue
+        if status != 200:
+            drift.append(f"{name} (HTTP {status})")
+            continue
+        if name == "index.html":
+            same = mask_markers(read_text(site / name)) == mask_markers(live.decode("utf-8", errors="replace"))
+        else:
+            same = (site / name).read_bytes() == live
+        if not same:
+            drift.append(name)
+    return drift
+
+
+def plan_site(site: Path, version: str, published: str, latest_text: str, allow_drift: bool) -> SitePlan:
     if not site.is_dir():
         raise PublishError(f"site repository not found: {site}")
     rc, top = git_probe(site, "rev-parse", "--show-toplevel")
@@ -434,6 +483,17 @@ def plan_site(site: Path, version: str, published: str, latest_text: str) -> Sit
             "the site checkout is not clean; commit or stash these changes first:\n"
             + "\n".join(status.splitlines()[:10])
         )
+    fetch_origin(site)
+    head = git(site, "rev-parse", "HEAD").strip()
+    rc, origin_main = git_probe(site, "rev-parse", "--verify", "-q", "refs/remotes/origin/main")
+    origin_main = origin_main.strip()
+    if rc != 0 or head != origin_main:
+        raise PublishError(
+            f"the site checkout is at {head[:12]} but origin/main is at {origin_main[:12] or 'nothing'}; "
+            "publish only from a checkout that equals origin/main. Update it first: "
+            f"git -C {site} checkout main && git -C {site} pull --ff-only "
+            "(if a cdn-publish branch is waiting for its PR, push and merge it first), then rerun"
+        )
     for name in SITE_FILES:
         require_file(site / name, f"site file {name}")
     rc, _ = git_probe(site, "check-ignore", "-q", ".release/staging/index.html")
@@ -443,6 +503,16 @@ def plan_site(site: Path, version: str, published: str, latest_text: str) -> Sit
     app = config.get("app", {})
     if config.get("envId") != ENV_ID or app.get("serviceName") != SITE_SERVICE or app.get("deployPath") != SITE_DEPLOY_PATH:
         raise PublishError(f"cloudbaserc.json is not the metacode app at {SITE_DEPLOY_PATH} in {ENV_ID}")
+    if app.get("root") != ".release/staging" or app.get("outputDir") != "." or app.get("installCommand") != "" or app.get("buildCommand") != "":
+        raise PublishError("cloudbaserc.json app must have root .release/staging, outputDir ., and empty installCommand and buildCommand")
+    drift = live_drift(site)
+    if drift:
+        if not allow_drift:
+            raise PublishError(
+                "the live site differs from the checkout in " + ", ".join(drift)
+                + "; deploying would overwrite those files. Bring the checkout up to the live site, or pass --allow-site-drift to deploy anyway"
+            )
+        print("warning: deploying over live differences in " + ", ".join(drift), file=sys.stderr)
     index = read_text(site / "index.html")
     new_index = apply_markers(index, version, published)
     current_latest = read_text(site / "metacodes" / "latest.txt")
@@ -592,7 +662,7 @@ def publish(args: argparse.Namespace) -> int:
     check_monotonic(version, live, args.allow_rollback)
     with tempfile.TemporaryDirectory(prefix=f"cdn-publish-{version}-") as scratch:
         work = Path(scratch)
-        release_dir, installers = release_assets(version, work)
+        release_dir, installers = release_assets(version, commit, work)
         if args.from_release:
             bundle_root = work / "bundle"
             stage_bundle(version, release_dir, installers, bundle_root, release["published"])
@@ -601,7 +671,7 @@ def publish(args: argparse.Namespace) -> int:
             verify_bundle(bundle_root, version)
         check_against_release(version, bundle_root, release_dir, installers)
         latest_text = finalize_latest(version, release["published"], bundle_root)
-        plan = plan_site(site, version, release["published"], latest_text)
+        plan = plan_site(site, version, release["published"], latest_text, args.allow_site_drift)
         if args.dry_run:
             print_plan(version, live, bundle_root, plan, site)
             return 0
@@ -647,7 +717,8 @@ def build_parser() -> argparse.ArgumentParser:
     publishing.add_argument("--allow-rollback", action="store_true")
     publishing.add_argument("--bootstrap", action="store_true")
     publishing.add_argument("--from-release", action="store_true")
-    publishing.add_argument("--site-repo", default=SITE_REPO_DEFAULT)
+    publishing.add_argument("--site-repo", required=True, metavar="SITE_REPO", help="a checkout of shuzuan-org/metacode-site")
+    publishing.add_argument("--allow-site-drift", action="store_true")
     return parser
 
 

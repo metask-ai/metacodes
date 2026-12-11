@@ -568,15 +568,15 @@ For the CLI, `--tag X.Y.Z` and `--product metacodes`.
 The release job's summary prints the owner's one-line command. The owner publishes the GitHub draft first, then runs, from a metacodes checkout:
 
 ```sh
-python3 scripts/cdn_publish.py publish 0.18.2
+python3 scripts/cdn_publish.py publish 0.18.2 --site-repo <checkout of metacode-site>
 ```
 
-Options: `--dry-run` (checks and prints the plan, runs nothing), `--allow-rollback`, `--bootstrap` (first publish when the live CDN has no `latest.txt`), `--from-release` (rebuild the bundle from the published assets when the CI artifact has expired), `--site-repo` (default `/Users/boyang/orca/metacode-site`). Each step fails closed:
+Options: `--site-repo <checkout of metacode-site>` (required; there is no default path), `--dry-run` (checks and prints the plan, runs nothing), `--allow-rollback`, `--bootstrap` (accepted only when the live `latest.txt` is missing (404) or an HTML fallback page; any other fetch error still stops), `--from-release` (rebuild the bundle from the published assets when the CI artifact has expired), `--allow-site-drift` (deploy even though the live site differs from the checkout outside the markers). Each step fails closed:
 
 1. **GitHub**: the Release for the tag exists, is neither a draft nor a prerelease, its tag is the version, and the tag peels to a commit.
 2. **Live CDN**: `metacode.metask-ai.com/metacodes/latest.txt` is `format=1`. A version older than the live one is refused (`OlderThanLiveCdn`) unless `--allow-rollback`; the same version is an idempotent rerun.
 3. **Bundle**: the artifact of a `release.yml` run on that commit (or `--from-release`). Every archive, `SHA256SUMS`, sidecar and installer must match the published Release's assets and the tag's `scripts/install.{sh,ps1}`. `latest.txt` takes the Release's UTC publish date.
-4. **Site checkout**: a clean git checkout with `.release/` git-ignored. When a change is needed, no `cdn-publish/<version>` branch may already exist.
+4. **Site checkout**, before anything is uploaded: a clean git checkout with `.release/` git-ignored, whose HEAD equals `origin/main` after a read-only `git fetch origin` (otherwise it refuses and says how to update). The `cloudbaserc.json` of the site must be the metacode app with `app.root` `.release/staging`, `outputDir` `.`, and empty `installCommand` and `buildCommand`. The 17 files that will be deployed must equal the live site, file by file, except `metacodes/latest.txt` (excluded) and the three `data-release` markers of `index.html` (masked); any other difference refuses unless `--allow-site-drift`. When a change is needed, no `cdn-publish/<version>` branch may already exist.
 5. **Phase 1, CDN downloads**: `npx -y -p @cloudbase/cli@3.8.3 tcb hosting deploy` uploads `v<version>/` to `downloads/metacodes/v<version>`. Every file is then read back from `downloads.metask-ai.com` and must match byte for byte; an HTML fallback page or any mismatch stops here, before `latest.txt` is touched.
 6. **Phase 2, `latest.txt` last**: `metacodes/latest.txt` and the `data-release` version, date and link markers of `index.html` are committed on a new local branch `cdn-publish/<version>` (`data-release-notes` is left alone; the Chinese 本次更新 text is written by a person). The 17 files of `metacode-site/scripts/deploy.ps1` are staged under `.release/staging` and deployed with `tcb --config-file <site>/cloudbaserc.json app deploy --cwd . --force --yes`. The live `latest.txt`, homepage and installers are then checked, three tries five seconds apart.
 

@@ -163,7 +163,10 @@ def make_site(root: Path) -> Path:
     (site / "index.html").write_bytes(INDEX_HTML.encode("utf-8"))
     (site / "metacodes" / "latest.txt").write_bytes(PREVIOUS_LATEST.encode("utf-8"))
     (site / "cloudbaserc.json").write_text(
-        json.dumps({"envId": ENV_ID, "app": {"serviceName": "metacode", "deployPath": "/metacode"}}),
+        json.dumps({"envId": ENV_ID, "app": {
+            "serviceName": "metacode", "deployPath": "/metacode", "root": ".release/staging",
+            "framework": "custom", "installCommand": "", "buildCommand": "", "outputDir": ".",
+        }}),
         encoding="utf-8",
     )
     (site / "changelog.json").write_text(json.dumps([{"version": "0.3.1"}]), encoding="utf-8")
@@ -261,6 +264,7 @@ class PublishTests(unittest.TestCase):
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), LoopbackHandler)
         self.server.root = self.fake_root
         self.server.fallback = False
+        self.server.forced = {}
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -278,6 +282,10 @@ class PublishTests(unittest.TestCase):
         self.ci_out = self.tmp / "ci-artifact"
         cdn.stage_bundle(VERSION, self.dist, INSTALLERS, self.ci_out, CI_PUBLISHED)
         self.site = make_site(self.tmp)
+        self.origin = self.tmp / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)], check=True, capture_output=True)
+        git(self.site, "remote", "add", "origin", str(self.origin))
+        git(self.site, "push", "-q", "origin", "main")
         self.seed_fixtures()
         self.seed_live_site()
 
@@ -330,6 +338,17 @@ class PublishTests(unittest.TestCase):
     def site_clean(self) -> bool:
         return git(self.site, "status", "--porcelain=v1", "--untracked-files=all") == ""
 
+    def merge_site_into_origin(self) -> None:
+        git(self.site, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+    def commit_cloudbaserc(self, **app_changes: str) -> None:
+        path = self.site / "cloudbaserc.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["app"].update(app_changes)
+        path.write_text(json.dumps(config), encoding="utf-8")
+        git(self.site, "commit", "-qam", "change cloudbaserc")
+        git(self.site, "push", "-q", "origin", "HEAD:refs/heads/main")
+
     def live_latest(self) -> str:
         return (self.fake_root / "site" / "metacodes" / "latest.txt").read_text(encoding="utf-8")
 
@@ -339,6 +358,9 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.tcb_kinds(), ["hosting", "app"])
         self.assertTrue(all(call["ci"] == "true" for call in self.calls("npx")))
+        contents = [call for call in self.calls("gh") if "/contents/scripts/" in call["argv"][-1]]
+        self.assertEqual(len(contents), 2)
+        self.assertTrue(all(call["argv"][-1].endswith(f"?ref={COMMIT}") for call in contents), contents)
         for call in self.calls("gh"):
             kind = ("api",) if call["argv"][0] == "api" else tuple(call["argv"][:2])
             self.assertIn(kind, READ_ONLY_GH, call["argv"])
@@ -360,6 +382,10 @@ class PublishTests(unittest.TestCase):
 
     def test_rerun_is_idempotent(self) -> None:
         self.assertEqual(self.publish()[0], 0)
+        code, _, err = self.publish()
+        self.assertEqual(code, 1)
+        self.assertIn("origin/main", err)
+        self.merge_site_into_origin()
         first_head = self.site_head()
         code, _, err = self.publish()
         self.assertEqual(code, 0, err)
@@ -484,6 +510,7 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(self.live_latest(), PREVIOUS_LATEST)
         self.assertEqual(git(self.site, "rev-parse", "--abbrev-ref", "HEAD").strip(), f"cdn-publish/{VERSION}")
         head = self.site_head()
+        self.merge_site_into_origin()
         os.environ["FAKE_TCB_MODE"] = ""
         code, _, err = self.publish()
         self.assertEqual(code, 0, err)
@@ -504,6 +531,99 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(self.live_latest(), PREVIOUS_LATEST)
         branches = git(self.site, "branch", "--format=%(refname:short)").split()
         self.assertNotIn(f"cdn-publish/{VERSION}", branches)
+
+    def test_publish_requires_an_explicit_site_repo(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as caught:
+            cdn.main(["publish", VERSION])
+        self.assertEqual(caught.exception.code, 2)
+        self.assertEqual(self.calls("npx"), [])
+
+    def test_site_behind_origin_is_refused_before_any_upload(self) -> None:
+        other = self.tmp / "other"
+        git(self.tmp, "clone", "-q", str(self.origin), str(other))
+        (other / "ahead.txt").write_text("ahead\n", encoding="utf-8")
+        git(other, "add", "-A")
+        git(other, "commit", "-qm", "ahead")
+        git(other, "push", "-q", "origin", "HEAD:refs/heads/main")
+        before = self.site_head()
+        code, _, err = self.publish()
+        self.assertEqual(code, 1)
+        self.assertIn("origin/main", err)
+        self.assertEqual(self.calls("npx"), [])
+        self.assertEqual(self.site_head(), before)
+
+    def test_site_diverged_from_origin_is_refused(self) -> None:
+        (self.site / "local.txt").write_text("local only\n", encoding="utf-8")
+        git(self.site, "add", "-A")
+        git(self.site, "commit", "-qm", "local only")
+        code, _, err = self.publish()
+        self.assertEqual(code, 1)
+        self.assertIn("origin/main", err)
+        self.assertEqual(self.calls("npx"), [])
+
+    def test_live_drift_outside_the_markers_is_refused_unless_allowed(self) -> None:
+        (self.fake_root / "site" / "legacy" / "0.2.33" / "install.sh").write_bytes(b"#!/bin/sh\necho someone else\n")
+        before = self.site_head()
+        code, _, err = self.publish()
+        self.assertEqual(code, 1)
+        self.assertIn("legacy/0.2.33/install.sh", err)
+        self.assertEqual(self.calls("npx"), [])
+        self.assertEqual(self.site_head(), before)
+        code, _, err = self.publish("--allow-site-drift")
+        self.assertEqual(code, 0, err)
+
+    def test_live_homepage_markers_may_differ_from_the_checkout(self) -> None:
+        live_index = self.fake_root / "site" / "index.html"
+        text = live_index.read_text(encoding="utf-8")
+        text = text.replace('data-release="version">0.18.1<', 'data-release="version">0.17.0<')
+        text = text.replace('datetime="2026-12-10">2026.12.10', 'datetime="2026-01-01">2026.01.01')
+        text = text.replace("releases/tag/0.18.1", "releases/tag/0.17.0")
+        live_index.write_text(text, encoding="utf-8")
+        code, _, err = self.publish()
+        self.assertEqual(code, 0, err)
+
+    def test_cloudbaserc_root_must_be_the_staging_path(self) -> None:
+        self.commit_cloudbaserc(root=".release/other")
+        code, _, err = self.publish()
+        self.assertEqual(code, 1)
+        self.assertIn("cloudbaserc", err)
+        self.assertEqual(self.calls("npx"), [])
+
+    def test_cloudbaserc_output_dir_must_be_the_root(self) -> None:
+        self.commit_cloudbaserc(outputDir="dist")
+        code, _, err = self.publish()
+        self.assertEqual(code, 1)
+        self.assertIn("cloudbaserc", err)
+        self.assertEqual(self.calls("npx"), [])
+
+    def test_cloudbaserc_install_command_must_be_empty(self) -> None:
+        self.commit_cloudbaserc(installCommand="npm ci")
+        code, _, err = self.publish()
+        self.assertEqual(code, 1)
+        self.assertIn("cloudbaserc", err)
+        self.assertEqual(self.calls("npx"), [])
+
+    def test_bootstrap_covers_only_a_missing_live_latest(self) -> None:
+        (self.fake_root / "site" / "metacodes" / "latest.txt").unlink()
+        code, _, err = self.publish()
+        self.assertEqual(code, 1)
+        self.assertIn("--bootstrap", err)
+        self.assertEqual(self.calls("npx"), [])
+        code, _, err = self.publish("--bootstrap")
+        self.assertEqual(code, 0, err)
+
+    def test_bootstrap_accepts_an_html_fallback_for_the_live_latest(self) -> None:
+        (self.fake_root / "site" / "metacodes" / "latest.txt").unlink()
+        self.server.fallback = True
+        code, _, err = self.publish("--bootstrap")
+        self.assertEqual(code, 0, err)
+
+    def test_bootstrap_does_not_accept_a_server_error(self) -> None:
+        self.server.forced = {"site/metacodes/latest.txt": 503}
+        code, _, err = self.publish("--bootstrap")
+        self.assertEqual(code, 1)
+        self.assertIn("503", err)
+        self.assertEqual(self.calls("npx"), [])
 
     def test_existing_site_branch_is_refused(self) -> None:
         git(self.site, "branch", f"cdn-publish/{VERSION}")
@@ -528,7 +648,9 @@ class LoopbackHandler(http.server.BaseHTTPRequestHandler):
         if relative == "" or relative.endswith("/"):
             relative += "index.html"
         target = self.server.root / relative
-        if target.is_file():
+        if relative in self.server.forced:
+            status, body = self.server.forced[relative], b"unavailable"
+        elif target.is_file():
             status, body = 200, target.read_bytes()
         elif self.server.fallback:
             status, body = 200, b"<!DOCTYPE html><html>tcb-spa-fallback</html>"

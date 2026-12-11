@@ -775,7 +775,7 @@ jobs:
             echo "2. On the Mac, from a metacodes checkout, run this one command (it needs gh, npx and a CloudBase login):"
             echo
             echo '```sh'
-            echo "python3 scripts/cdn_publish.py publish ${RELEASE_REF}"
+            echo "python3 scripts/cdn_publish.py publish ${RELEASE_REF} --site-repo <checkout of metacode-site>"
             echo '```'
             echo
             echo "Users do not get ${RELEASE_REF} until step 2 has finished: \`metacodes update\` and install.sh read the CloudBase CDN, which still names the previous release until then."
