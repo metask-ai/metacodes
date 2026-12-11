@@ -199,6 +199,15 @@ empty `### Migration`.
   accepts, keeps its learned limit; before, every rejection on such a model
   was answered from scratch. This fix leaves the ABI layout unchanged
   (#1296).
+- A Session with no `RuntimeSettingsV1.state_dir` keeps its per-Session files
+  (tool-output artifacts, run journal, team, agents, memdir, user `AGENTS.md`)
+  under `METACODES_HOME` when the process root was resolved from that variable,
+  and under `<workspace_home>/.metacodes` otherwise (#1291). Before this change
+  they went to `<workspace_home>/.metacodes` even with `METACODES_HOME` set. A
+  `METACODES_HOME` that the process cannot resolve (a relative path, or a
+  Windows verbatim path) refuses session creation and restore with
+  `STATUS_INVALID_STATE`, and the message names `METACODES_HOME`; it no longer
+  falls back silently.
 
 ### Migration
 
@@ -291,18 +300,6 @@ empty `### Migration`.
   needs the Visual C++ Redistributable on the machine or its own copy of the
   DLL. An npm user keeps installing `@metask-labs/agentcore`; the Node
   process loads the same DLL, so the same requirement holds for it (#1341).
-- A Session with no `RuntimeSettingsV1.state_dir` keeps its per-Session files
-  (tool-output artifacts, run journal, team, agents, memdir, user `AGENTS.md`)
-  under `METACODES_HOME` when the process root was resolved from that variable,
-  and under `<workspace_home>/.metacodes` otherwise (#1291). Before this change
-  they went to `<workspace_home>/.metacodes` even with `METACODES_HOME` set. A
-  `METACODES_HOME` that the process cannot resolve (a relative path, or a
-  Windows verbatim path) refuses session creation and restore with
-  `STATUS_INVALID_STATE`, and the message names `METACODES_HOME`; it no longer
-  falls back silently.
-
-### Migration
-
 - A Host that sets `METACODES_HOME` and no `RuntimeSettingsV1.state_dir` finds
   its per-Session files under `METACODES_HOME` after this release. Files it
   wrote earlier under `<workspace_home>/.metacodes` are not read. To keep the
