@@ -510,6 +510,8 @@ const Standalone = struct {
     }
 };
 
+const NO_REQUEST_CASSETTE: []const []const u8 = &.{"data: [DONE]\n\n"};
+
 fn standalone(allocator: std.mem.Allocator, s: *Standalone, responses: []const []const u8) !void {
     s.server = try harness.MockServer.startCassette(responses, 0);
     s.url = try s.server.urlOwned(allocator);
@@ -608,7 +610,7 @@ test "L2 isolated verifier: standalone verify with no snapshot is unavailable, n
     try fixture.init();
     defer fixture.deinit();
     var s: Standalone = undefined;
-    try standalone(a, &s, &.{});
+    try standalone(a, &s, NO_REQUEST_CASSETTE);
     defer s.deinit(a);
     // No state root: the snapshot cannot be built, and no request is made.
     var result = try iv.verify(a, s.deps(""), .{
