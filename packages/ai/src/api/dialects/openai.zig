@@ -117,6 +117,9 @@ test "OpenAI 原生: effort 原样透传,不发 thinking 对象" {
     try d.serializeThinking(.{}, .high, &out, a);
     try std.testing.expectEqualStrings(",\"reasoning_effort\":\"high\"", out.items);
     out.clearRetainingCapacity();
+    try d.serializeThinking(.{}, .minimal, &out, a);
+    try std.testing.expectEqualStrings(",\"reasoning_effort\":\"minimal\"", out.items);
+    out.clearRetainingCapacity();
     try d.serializeThinking(.{}, .none, &out, a);
     try std.testing.expectEqual(@as(usize, 0), out.items.len);
     out.clearRetainingCapacity();

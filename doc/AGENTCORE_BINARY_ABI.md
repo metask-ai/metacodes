@@ -3526,8 +3526,13 @@ running Session's model; this table only reads and checks.
 names (`search`), protocol and a capability every offer must support
 (`tools`, `vision`, `reasoning`, …), and pages with `offset` and `limit` (0 is
 no limit; `truncated` says more remain). `default` marks the offer of the
-stored `/model` default. The reasoning efforts an offer takes are its
-`reasoning_effort` control's `values`. `refresh: true` asks Metask's gateway
+stored `/model` default. The reasoning efforts an offer takes are its `reasoning_effort` control's
+`values` (and `default`, when declared and allowed); for Metask gateway models
+the control is emitted only when `capabilities.reasoning` has both
+`supported: true` and `translated: true` (an empty `efforts: []` with
+`disable.supported: true` yields `label: "Thinking"` with `values: ["none", "medium"]`,
+and a missing `efforts` field with `disable.supported: true` yields `values: ["none"]`).
+`refresh: true` asks Metask's gateway
 for its models with the stored sign-in first, renewing it when it is stale;
 `refresh.outcome` is `listed`, `not_signed_in` or `failed`, and a failed
 refresh still lists everything else.
@@ -3551,7 +3556,8 @@ names a route takes only that route's list, and forgets one of the other
 route this process holds; each fetch is bounded by one 5 s deadline for the
 whole list, pages included (a name lookup that hangs ends at the deadline
 too, #1285). Without `metask`, a call reads the last Metask list this process
-has, as before, and a session `refresh` also keeps its answer on this
+has, falling back to the stored Metask session's list kept on this machine when
+the process holds none, and a session `refresh` also keeps its answer on this
 machine.
 
 Every offer object, in `list_offers` and in the `offer`, `resolved` and

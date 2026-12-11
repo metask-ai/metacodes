@@ -1979,12 +1979,8 @@ pub fn serializeOpenAIResponsesRequestProfiled(
     // than the one chosen. Which levels a model takes is its offer's control
     // vocabulary, so the picker never offers one the model refuses.
     if (overrides.reasoning_effort) |e| if (e.active()) {
-        const effort: []const u8 = switch (e) {
-            .none, .minimal => "minimal", // excluded by active(); the lowest level
-            .low, .medium, .high, .xhigh, .max => e.name(),
-        };
         try out.appendSlice(allocator, ",\"reasoning\":{\"effort\":");
-        try util_json.serializeString(effort, &out, allocator);
+        try util_json.serializeString(e.name(), &out, allocator);
         try out.append(allocator, '}');
     };
     // 通用采样参数(同 chat)。

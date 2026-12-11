@@ -39,7 +39,7 @@ const GATEWAY_MODELS =
 const DEV_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"dev-model\",\"max_tokens\":8192}]}";
 const ON_OFF_GATEWAY_MODELS =
     \\{"object":"list","data":[
-    \\{"id":"hy4","display_name":"hy4","max_input_tokens":1048576,"max_tokens":65536,"capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"disable":{"supported":true},"supported":true,"translated":true},"thinking":{"types":{"enabled":{"supported":true},"adaptive":{"supported":false}},"supported":true}}},
+    \\{"id":"hy4","display_name":"hy4","max_input_tokens":1048576,"max_tokens":65536,"capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"disable":{"supported":true},"efforts":[],"supported":true,"translated":true},"thinking":{"types":{"enabled":{"supported":true},"adaptive":{"supported":false}},"supported":true}}},
     \\{"id":"glm-5.3-flash","display_name":"glm-5.3-flash","max_input_tokens":1048576,"max_tokens":131072,"capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"disable":{"supported":false},"efforts":["low","high","max"],"supported":true,"translated":true},"thinking":{"types":{"enabled":{"supported":true},"adaptive":{"supported":false}},"supported":true}}}
     \\]}
 ;
@@ -300,7 +300,7 @@ test "L2 metask api-key route: a model the gateway only switches on and off is o
     _ = picker.onKey(.right);
     try std.testing.expectEqualStrings("none", picker.effectiveValue(spec).?);
     _ = picker.onKey(.right);
-    try std.testing.expectEqualStrings("high", picker.effectiveValue(spec).?);
+    try std.testing.expectEqualStrings("medium", picker.effectiveValue(spec).?);
     const outcome = picker.onKey(.enter);
     try std.testing.expect(outcome == .commit);
     try std.testing.expect(try app.commitModelSelection(outcome.commit) == .committed);

@@ -18923,7 +18923,7 @@ test "L2 Host and kernel create child processes at the same time without leaking
 }
 
 const AUTH_DEVICE_GRANT = "{\"device_code\":\"dev-334\",\"user_code\":\"CODE-334\",\"verification_uri\":\"http://127.0.0.1:9/device\",\"expires_in\":60,\"interval\":1}";
-const AUTH_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"reasoning\":{\"efforts\":[\"low\",\"high\"]}}},{\"id\":\"img-1\",\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":false}}}}]}";
+const AUTH_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"high\"]}}},{\"id\":\"img-1\",\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":false}}}}]}";
 const AUTH_USERINFO = "{\"name\":\"Ada\"}";
 const AUTH_ACCESS = "at-auth-abi-one";
 const AUTH_NEXT_ACCESS = "at-auth-abi-two";
@@ -20692,6 +20692,87 @@ test "L2 #1276 models: a key gateway that accepts and never answers fails the li
     try std.testing.expectEqualStrings("no answer in time", listed.get("refresh").?.object.get("reason").?.string);
     try std.testing.expect(took < 5_000 + 1_000);
     try expectEveryCandidate(metaskOffers(listed), false);
+}
+
+test "L2 models: list_offers emits gateway reasoning controls and defaults for all five model classes plus missing and untranslated cases" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    const catalog_body =
+        \\{"object":"list","data":[
+        \\ {"id":"hy4-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true,"status":"supported"}}}},
+        \\ {"id":"DeepSeek-V4.1-Flash-1017","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high","max"],"default_effort":"high","disable":{"supported":true}}}},
+        \\ {"id":"glm-5.3-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high","max"],"default_effort":"max","disable":{"supported":false}}}},
+        \\ {"id":"mimo-v2.6-pro","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"none","disable":{"supported":true}}}},
+        \\ {"id":"mimo-v2.6-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":false}}}},
+        \\ {"id":"gemini-3.8-flash","capabilities":{"endpoints":{"messages":{"supported":true}}}},
+        \\ {"id":"untranslated","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":false,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true}}}},
+        \\ {"id":"missing-efforts","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"disable":{"supported":true}}}},
+        \\ {"id":"missing-default","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["minimal","low","high","xhigh","max"],"disable":{"supported":true}}}}
+        \\]}
+    ;
+    var gateway = try harness.MockServer.startHttpCassette(&.{catalog_body}, &.{"HTTP/1.1 200 OK"});
+    defer gateway.stop();
+    const origin = try authOrigin(a, gateway);
+    const models = fixture.api.models();
+    const request = try std.fmt.allocPrint(a, "{{\"provider\":\"metask\",\"refresh\":true,\"metask\":{{\"via\":\"key\",\"api_key\":\"{s}\",\"base_url\":\"{s}\"}}}}", .{ METASK_KEY_1276, origin });
+    const listed = try expectProviderOk(&fixture, try tableCall(&fixture, models.listOffers(), request));
+
+    const expectControl = struct {
+        fn check(root: std.json.ObjectMap, model_id: []const u8, label: []const u8, values: []const []const u8, default_val: ?[]const u8) !void {
+            const offer = offerOf(root, "metask", model_id) orelse return error.OfferMissing;
+            const controls = offer.get("controls").?.array.items;
+            try std.testing.expectEqual(@as(usize, 1), controls.len);
+            const c = controls[0].object;
+            try std.testing.expectEqualStrings("reasoning_effort", c.get("id").?.string);
+            try std.testing.expectEqualStrings(label, c.get("label").?.string);
+            const got_vals = c.get("values").?.array.items;
+            try std.testing.expectEqual(values.len, got_vals.len);
+            for (values, got_vals) |want, got| try std.testing.expectEqualStrings(want, got.string);
+            if (default_val) |want_def| {
+                try std.testing.expectEqualStrings(want_def, c.get("default").?.string);
+            } else {
+                try std.testing.expect(c.get("default").? == .null);
+            }
+        }
+    }.check;
+
+    try expectControl(listed, "hy4-flash", "Reasoning effort", &.{ "none", "low", "high" }, "high");
+    try expectControl(listed, "DeepSeek-V4.1-Flash-1017", "Reasoning effort", &.{ "none", "low", "high", "max" }, "high");
+    try expectControl(listed, "glm-5.3-flash", "Reasoning effort", &.{ "low", "high", "max" }, "max");
+    try expectControl(listed, "mimo-v2.6-pro", "Thinking", &.{ "none", "medium" }, "none");
+    try expectControl(listed, "missing-efforts", "Thinking", &.{"none"}, null);
+    try expectControl(listed, "missing-default", "Reasoning effort", &.{ "none", "minimal", "low", "high", "xhigh", "max" }, null);
+
+    for ([_][]const u8{ "mimo-v2.6-flash", "gemini-3.8-flash", "untranslated" }) |hidden| {
+        const offer = offerOf(listed, "metask", hidden) orelse return error.OfferMissing;
+        try std.testing.expectEqual(@as(usize, 0), offer.get("controls").?.array.items.len);
+    }
+}
+
+test "L2 models: cold list_offers({}) falls back to disk-cached Metask session listing" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    const origin = "http://127.0.0.1:9456";
+    const imported = try fixture.importToken("{\"provider\":\"metask\"}", try fixture.tokenJson(origin, AUTH_ACCESS));
+    try std.testing.expectEqual(wire.STATUS_OK, imported.code);
+    core.api_metask_listing.keep(a, fixture.settings.root, .{ .session = .{ .gateway = origin, .bearer = "" } }, AUTH_MODELS);
+
+    const models = fixture.api.models();
+    const cold = try expectProviderOk(&fixture, try tableCall(&fixture, models.listOffers(), "{}"));
+    try std.testing.expect(offerOf(cold, "metask", "glm-5") != null);
+    try std.testing.expect(offerOf(cold, "metask", "claude-opus-4-6") == null);
 }
 
 test "L2 provider: set_default, list and describe read OpenRouter's kept listing as the models table does, and an offer id outside the named provider resolves to nothing" {

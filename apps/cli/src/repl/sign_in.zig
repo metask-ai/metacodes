@@ -282,5 +282,5 @@ test "login progress decodes reasoning levels into the shared label types" {
     const model = parsed.value.models.?[0];
     try std.testing.expectEqualStrings("max", effortLabel(model.effort_vocabulary, model.efforts[2]));
     try std.testing.expectEqualStrings("off", effortLabel(.on_off, model.efforts[0]));
-    try std.testing.expectEqualStrings("off", effortLabel(.on_off, model.efforts[1]));
+    try std.testing.expectEqualStrings("on", effortLabel(.on_off, model.efforts[1]));
 }

@@ -9044,7 +9044,9 @@ metacodes-core.provider_metask_catalog.Model.vision: offer.Tri
 metacodes-core.provider_metask_catalog.Model.messages: offer.Tri = .unknown
 metacodes-core.provider_metask_catalog.Model.chat_completions: offer.Tri = .unknown
 metacodes-core.provider_metask_catalog.Model.efforts: []const []const u8 = &.{}
+metacodes-core.provider_metask_catalog.Model.default_effort: ?[]const u8 = null
 metacodes-core.provider_metask_catalog.Model.thinking_off_or_on: bool = false
+metacodes-core.provider_metask_catalog.Model.raw_reasoning: metask_reasoning.RawReasoning = .{}
 metacodes-core.provider_metask_catalog.Catalog: struct
 metacodes-core.provider_metask_catalog.Catalog.arena: std.heap.ArenaAllocator
 metacodes-core.provider_metask_catalog.Catalog.models: std.ArrayList(Model)

@@ -154,7 +154,7 @@ fn profile(ctx: *anyopaque, kind: ProviderKind, model: []const u8) ModelProfile 
 /// M3 的思考开关:none / minimal 关,其余(含未指定)adaptive。
 pub fn m3ThinkingType(effort: ?ReasoningEffort) []const u8 {
     const e = effort orelse return "adaptive";
-    return if (e.active()) "adaptive" else "disabled";
+    return if (e != .none and e != .minimal) "adaptive" else "disabled";
 }
 
 /// M3.1 的档位:none / minimal 不被接受,取最低的 low。
@@ -298,6 +298,8 @@ test "MiniMax M3: disabled / adaptive 两态,不发档位" {
     try bytes("MiniMax-M3", .low, &out);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"type\":\"adaptive\"") != null);
     try bytes("MiniMax-M3", .none, &out);
+    try std.testing.expectEqualStrings(",\"thinking\":{\"type\":\"disabled\"},\"reasoning_split\":true", out.items);
+    try bytes("MiniMax-M3", .minimal, &out);
     try std.testing.expectEqualStrings(",\"thinking\":{\"type\":\"disabled\"},\"reasoning_split\":true", out.items);
     try std.testing.expect(std.mem.indexOf(u8, out.items, "reasoning_effort") == null);
 }

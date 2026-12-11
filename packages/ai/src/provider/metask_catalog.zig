@@ -14,7 +14,7 @@
 
 const std = @import("std");
 const offer = @import("offer.zig");
-const types = @import("../types.zig");
+const metask_reasoning = @import("metask_reasoning.zig");
 
 pub const Model = struct {
     id: []const u8,
@@ -25,12 +25,10 @@ pub const Model = struct {
     vision: offer.Tri,
     messages: offer.Tri = .unknown,
     chat_completions: offer.Tri = .unknown,
-    /// The reasoning levels the gateway names for the model, in its own
-    /// words and order (`low`, `medium`, `high`, `max`, …), with `none` first
-    /// when thinking can be switched off. Only words metacodes can send
-    /// (`types.ReasoningEffort.parse`); empty when it names none.
     efforts: []const []const u8 = &.{},
+    default_effort: ?[]const u8 = null,
     thinking_off_or_on: bool = false,
+    raw_reasoning: metask_reasoning.RawReasoning = .{},
 };
 
 pub const Catalog = struct {
@@ -57,7 +55,10 @@ pub fn parseModels(allocator: std.mem.Allocator, body: []const u8) !Catalog {
         const id = jsonString(item.object.get("id")) orelse continue;
         const display = jsonString(item.object.get("display_name")) orelse id;
         const thinking = capability(item, "thinking");
-        const efforts = try reasoningEfforts(arena, item);
+        const caps_obj: ?std.json.ObjectMap = if (item.object.get("capabilities")) |c| (if (c == .object) c.object else null) else null;
+        const raw_reasoning = metask_reasoning.parseRawReasoning(caps_obj);
+        const eval = metask_reasoning.evaluate(raw_reasoning, null, .anthropic_messages);
+        const efforts = try evaluatedEfforts(arena, eval);
         try result.models.append(arena, .{
             .id = id,
             .display_name = display,
@@ -68,7 +69,9 @@ pub fn parseModels(allocator: std.mem.Allocator, body: []const u8) !Catalog {
             .messages = endpoint(item, "messages"),
             .chat_completions = endpoint(item, "chat_completions"),
             .efforts = efforts,
-            .thinking_off_or_on = thinkingOffOrOn(item, efforts),
+            .default_effort = evaluatedDefault(eval),
+            .thinking_off_or_on = eval.visible and raw_reasoning.efforts == .empty and raw_reasoning.disable_supported,
+            .raw_reasoning = raw_reasoning,
         });
     }
     return result;
@@ -90,62 +93,30 @@ fn endpoint(model: std.json.Value, name: []const u8) offer.Tri {
     };
 }
 
-/// `capabilities.reasoning.efforts`, kept in the gateway's words and order,
-/// with `none` first when `reasoning.disable.supported` says thinking can be
-/// switched off. A word metacodes cannot send is left out; a word named twice
-/// is kept once.
-fn reasoningEfforts(arena: std.mem.Allocator, model: std.json.Value) ![]const []const u8 {
-    const caps = model.object.get("capabilities") orelse return &.{};
-    if (caps != .object) return &.{};
-    const reasoning = caps.object.get("reasoning") orelse return &.{};
-    if (reasoning != .object) return &.{};
-    const efforts = reasoning.object.get("efforts") orelse return &.{};
-    if (efforts != .array) return &.{};
+fn evaluatedEfforts(arena: std.mem.Allocator, eval: metask_reasoning.Evaluation) ![]const []const u8 {
+    if (!eval.visible) return &.{};
     var out: std.ArrayList([]const u8) = .empty;
-    if (reasoning.object.get("disable")) |disable| {
-        if (disable == .object) if (disable.object.get("supported")) |yes| {
-            if (yes == .bool and yes.bool) try out.append(arena, "none");
+    for (eval.options()) |item| {
+        const word: []const u8 = switch (item) {
+            .default => continue,
+            .off => "none",
+            .on => "medium",
+            .level => |effort| effort.name(),
         };
-    }
-    for (efforts.array.items) |value| {
-        const word = jsonString(value) orelse continue;
-        const effort = types.ReasoningEffort.parse(word) orelse continue;
-        if (effort == .none) continue; // `disable` decides that one
-        const name = effort.name();
-        const seen = for (out.items) |kept| {
-            if (std.mem.eql(u8, kept, name)) break true;
-        } else false;
-        if (!seen) try out.append(arena, name);
+        try out.append(arena, word);
     }
     return out.toOwnedSlice(arena);
 }
 
-fn thinkingOffOrOn(model: std.json.Value, efforts: []const []const u8) bool {
-    for (efforts) |word| {
-        if (!std.mem.eql(u8, word, "none")) return false;
-    }
-    const caps = objectIn(model, "capabilities") orelse return false;
-    if (objectIn(caps, "effort")) |effort| {
-        for ([_][]const u8{ "low", "medium", "high", "xhigh", "max" }) |level| {
-            if (supportedIn(effort, level)) return false;
-        }
-    }
-    const reasoning = objectIn(caps, "reasoning") orelse return false;
-    const thinking = objectIn(caps, "thinking") orelse return false;
-    const kinds = objectIn(thinking, "types") orelse return false;
-    return supportedIn(reasoning, "disable") and supportedIn(kinds, "enabled");
-}
-
-fn objectIn(value: std.json.Value, name: []const u8) ?std.json.Value {
-    if (value != .object) return null;
-    const field = value.object.get(name) orelse return null;
-    return if (field == .object) field else null;
-}
-
-fn supportedIn(parent: std.json.Value, name: []const u8) bool {
-    const field = objectIn(parent, name) orelse return false;
-    const yes = field.object.get("supported") orelse return false;
-    return yes == .bool and yes.bool;
+fn evaluatedDefault(eval: metask_reasoning.Evaluation) ?[]const u8 {
+    if (!eval.visible) return null;
+    const current = eval.current orelse return null;
+    return switch (current) {
+        .default => null,
+        .off => "none",
+        .on => "medium",
+        .level => |effort| effort.name(),
+    };
 }
 
 fn jsonString(value: ?std.json.Value) ?[]const u8 {
@@ -200,7 +171,7 @@ test "the www gateway's catalog: each model keeps what its endpoints say, levels
         \\ {"id":"seedance-2.0","capabilities":{"endpoints":{"messages":{"supported":false},"videos":{"supported":true}},
         \\   "reasoning":{"supported":false,"efforts":[]}}},
         \\ {"id":"hy4","capabilities":{"endpoints":{"messages":{"supported":true}},
-        \\   "reasoning":{"supported":true,"disable":{"supported":true},"efforts":["low","high","high","ultra"]}}},
+        \\   "reasoning":{"supported":true,"translated":true,"disable":{"supported":true},"efforts":["low","high","high","ultra"],"default_effort":"high"}}},
         \\ {"id":"says-nothing"}
         \\]}
     );
@@ -230,6 +201,7 @@ test "the www gateway's catalog: each model keeps what its endpoints say, levels
     try std.testing.expectEqualStrings("none", models[2].efforts[0]);
     try std.testing.expectEqualStrings("low", models[2].efforts[1]);
     try std.testing.expectEqualStrings("high", models[2].efforts[2]);
+    try std.testing.expectEqualStrings("high", models[2].default_effort.?);
     try std.testing.expectEqual(offer.Tri.unknown, models[3].reasoning);
     try std.testing.expectEqual(@as(usize, 0), models[3].efforts.len);
 }
@@ -252,33 +224,44 @@ test "the www gateway's catalog: a model served only on Chat Completions is kept
 test "the www gateway's catalog: a model that names no level but switches thinking off and on is marked so" {
     var parsed = try parseModels(std.testing.allocator,
         \\{"object":"list","data":[
-        \\ {"id":"hy4","capabilities":{"endpoints":{"messages":{"supported":true}},
-        \\   "reasoning":{"disable":{"supported":true},"supported":true,"translated":true},
-        \\   "thinking":{"types":{"enabled":{"supported":true},"adaptive":{"supported":false}},"supported":true}}},
-        \\ {"id":"listed-empty","capabilities":{"reasoning":{"disable":{"supported":true},"efforts":[],"supported":true},
-        \\   "thinking":{"types":{"enabled":{"supported":true}}}}},
-        \\ {"id":"glm-5.3","capabilities":{"reasoning":{"disable":{"supported":false},"efforts":["low","high"],"supported":true},
-        \\   "thinking":{"types":{"enabled":{"supported":true}}}}},
-        \\ {"id":"levels-and-off","capabilities":{"reasoning":{"disable":{"supported":true},"efforts":["low","high"],"supported":true},
-        \\   "thinking":{"types":{"enabled":{"supported":true}}}}},
-        \\ {"id":"no-enabled","capabilities":{"reasoning":{"disable":{"supported":true},"supported":true},
-        \\   "thinking":{"types":{"enabled":{"supported":false}}}}},
-        \\ {"id":"always-on","capabilities":{"reasoning":{"disable":{"supported":false},"supported":true},
-        \\   "thinking":{"types":{"enabled":{"supported":true}}}}},
-        \\ {"id":"levels-in-effort-block","capabilities":{"effort":{"high":{"supported":true},"supported":true},
-        \\   "reasoning":{"disable":{"supported":true},"supported":true},"thinking":{"types":{"enabled":{"supported":true}}}}},
-        \\ {"id":"all-false-effort-block","capabilities":{"effort":{"high":{"supported":false},"supported":false},
-        \\   "reasoning":{"disable":{"supported":true},"supported":true},"thinking":{"types":{"enabled":{"supported":true}}}}}
+        \\ {"id":"mimo-v2.6-pro","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"disable":{"supported":true},"efforts":[],"default_effort":"none","supported":true,"translated":true}}},
+        \\ {"id":"mimo-v2.6-pro-on","capabilities":{"reasoning":{"disable":{"supported":true},"efforts":[],"default_effort":"medium","supported":true,"translated":true}}},
+        \\ {"id":"glm-5.3-flash","capabilities":{"reasoning":{"disable":{"supported":false},"efforts":["low","high","max"],"default_effort":"max","supported":true,"translated":true}}},
+        \\ {"id":"levels-and-off","capabilities":{"reasoning":{"disable":{"supported":true},"efforts":["low","high"],"supported":true,"translated":true}}},
+        \\ {"id":"missing-efforts-can-disable","capabilities":{"reasoning":{"disable":{"supported":true},"supported":true,"translated":true}}},
+        \\ {"id":"mimo-v2.6-flash","capabilities":{"reasoning":{"disable":{"supported":false},"efforts":[],"default_effort":"medium","supported":true,"translated":true}}},
+        \\ {"id":"untranslated","capabilities":{"reasoning":{"disable":{"supported":true},"efforts":[],"supported":true,"translated":false}}},
+        \\ {"id":"untranslated-levels","capabilities":{"reasoning":{"disable":{"supported":true},"efforts":["low","high"],"supported":true}}}
         \\]}
     );
     defer parsed.deinit();
     const models = parsed.models.items;
     try std.testing.expectEqual(@as(usize, 8), models.len);
-    try std.testing.expect(!models[6].thinking_off_or_on);
-    try std.testing.expect(models[7].thinking_off_or_on);
     try std.testing.expect(models[0].thinking_off_or_on);
-    try std.testing.expectEqual(@as(usize, 0), models[0].efforts.len);
+    try std.testing.expectEqual(@as(usize, 2), models[0].efforts.len);
+    try std.testing.expectEqualStrings("none", models[0].efforts[0]);
+    try std.testing.expectEqualStrings("medium", models[0].efforts[1]);
+    try std.testing.expectEqualStrings("none", models[0].default_effort.?);
+
     try std.testing.expect(models[1].thinking_off_or_on);
-    for (models[2..6]) |model| try std.testing.expect(!model.thinking_off_or_on);
+    try std.testing.expectEqualStrings("medium", models[1].default_effort.?);
+
+    try std.testing.expect(!models[2].thinking_off_or_on);
+    try std.testing.expectEqualStrings("max", models[2].default_effort.?);
+
+    try std.testing.expect(!models[3].thinking_off_or_on);
     try std.testing.expectEqual(@as(usize, 3), models[3].efforts.len);
+    try std.testing.expect(models[3].default_effort == null);
+
+    try std.testing.expect(!models[4].thinking_off_or_on);
+    try std.testing.expectEqual(@as(usize, 1), models[4].efforts.len);
+    try std.testing.expectEqualStrings("none", models[4].efforts[0]);
+    try std.testing.expect(models[4].default_effort == null);
+
+    for (models[5..8]) |model| {
+        try std.testing.expect(!model.thinking_off_or_on);
+        try std.testing.expectEqual(@as(usize, 0), model.efforts.len);
+        try std.testing.expect(model.default_effort == null);
+    }
 }

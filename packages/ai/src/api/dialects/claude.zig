@@ -86,7 +86,7 @@ pub const wire = Dialect{
 fn serializeThinking(ctx: *anyopaque, p: ModelProfile, effort: ?ReasoningEffort, out: *std.ArrayList(u8), a: std.mem.Allocator) anyerror!void {
     _ = ctx;
     const e = effort orelse return;
-    if (!e.active()) {
+    if (e == .none or e == .minimal) {
         if (p.thinking_switch != .family) try out.appendSlice(a, ",\"thinking\":{\"type\":\"disabled\"}");
         return;
     }
@@ -165,6 +165,9 @@ test "Claude: 选了档位才发 adaptive + output_config;xhigh→max,其余原�
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"effort\":\"medium\"") != null);
     out.clearRetainingCapacity();
     try d.serializeThinking(.{}, null, &out, allocator);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+    out.clearRetainingCapacity();
+    try d.serializeThinking(.{}, .minimal, &out, allocator);
     try std.testing.expectEqual(@as(usize, 0), out.items.len);
 }
 

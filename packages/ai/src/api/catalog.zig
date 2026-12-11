@@ -26,12 +26,13 @@ const log = @import("metacodes-base").util.log;
 const types = @import("../types.zig");
 const model_name = @import("metacodes-base").api.model_name;
 const model_adapter = @import("model_adapter.zig");
+const metask_reasoning = @import("../provider/metask_reasoning.zig");
 
 const effort_labels = @import("metacodes-base").util.reasoning_effort;
 pub const EffortVocabulary = effort_labels.EffortVocabulary;
 pub const effortLabel = effort_labels.effortLabel;
 
-pub const switched_on_level: types.ReasoningEffort = .high;
+pub const switched_on_level: types.ReasoningEffort = .medium;
 
 pub const Catalog = struct {
     allocator: std.mem.Allocator,
@@ -126,6 +127,9 @@ pub const Catalog = struct {
             return;
         };
 
+        var scratch = std.heap.ArenaAllocator.init(self.allocator);
+        defer scratch.deinit();
+
         var pos: usize = 1; // 跳开头 '['
         while (pos < data_arr.len) {
             while (pos < data_arr.len and (isJsonWs(data_arr[pos]) or data_arr[pos] == ',')) : (pos += 1) {}
@@ -140,11 +144,14 @@ pub const Catalog = struct {
             // /v1/models 文档示例里 max_input_tokens 常为占位 0 的情况)。
             const mt = nonZero(extractUintField(obj, "max_tokens"));
             const mit = nonZero(extractUintField(obj, "max_input_tokens"));
-            const reasoning_mask = extractReasoningMask(obj);
-            const effort_vocabulary = extractEffortVocabulary(obj);
+            _ = scratch.reset(.retain_capacity);
+            const caps = findObjectField(obj, "capabilities");
+            const gateway = if (caps) |c| gatewayReasoning(scratch.allocator(), c) else null;
+            const reasoning_mask = if (gateway) |g| g.mask else if (caps) |c| effortBlockMask(c) else 0;
+            const effort_vocabulary = if (gateway) |g| g.vocabulary else if (caps) |c| effortBlockVocabulary(c) else .neutral;
             const image_input = extractImageInput(obj);
             const messages = extractMessagesEndpoint(obj);
-            const thinking_switch = extractThinkingSwitch(obj);
+            const thinking_switch = if (gateway) |g| g.thinking_switch else .family;
 
             const id_owned = try self.allocator.dupe(u8, id);
             errdefer self.allocator.free(id_owned);
@@ -274,8 +281,7 @@ pub fn reasoningBit(effort: types.ReasoningEffort) u8 {
 /// `capabilities.reasoning.disable.supported` false, #527).
 pub const none_withheld: u8 = 1 << 7;
 
-/// `none` first, then every level `mask` declares, low to max.
-pub const ReasoningOptions = [6]types.ReasoningEffort;
+pub const ReasoningOptions = [7]types.ReasoningEffort;
 
 pub const ReasoningLevels = struct {
     buffer: ReasoningOptions,
@@ -286,11 +292,8 @@ pub const ReasoningLevels = struct {
     }
 };
 
-/// The reasoning menu for a model (`/models`, `/login`, `metacodes login`):
-/// `none` unless the catalog withholds it, then each level its catalog entry
-/// declares, in order.
 pub fn reasoningOptions(mask: u8, buf: *ReasoningOptions) []const types.ReasoningEffort {
-    const ordered = [_]types.ReasoningEffort{ .low, .medium, .high, .xhigh, .max };
+    const ordered = [_]types.ReasoningEffort{ .minimal, .low, .medium, .high, .xhigh, .max };
     var n: usize = 0;
     if ((mask & none_withheld) == 0) {
         buf[0] = .none;
@@ -306,7 +309,7 @@ pub fn reasoningOptions(mask: u8, buf: *ReasoningOptions) []const types.Reasonin
 }
 
 pub fn defaultReasoningForMask(mask: u8) ?types.ReasoningEffort {
-    const ordered = [_]types.ReasoningEffort{ .low, .medium, .high, .xhigh, .max };
+    const ordered = [_]types.ReasoningEffort{ .minimal, .low, .medium, .high, .xhigh, .max };
     var supported: [ordered.len]types.ReasoningEffort = undefined;
     var n: usize = 0;
     for (ordered) |effort| {
@@ -329,91 +332,55 @@ fn nonZero(v: ?u64) ?u32 {
     return null;
 }
 
-fn extractReasoningMask(obj: []const u8) u8 {
-    const caps = findObjectField(obj, "capabilities") orelse return 0;
-    // The gateway's own list outranks the Anthropic-shaped `effort` block it
-    // sends beside it, all false, for every chat model (#527).
-    if (gatewayReasoning(caps)) |gateway| return gateway.mask;
-    return effortBlockMask(caps);
-}
-
 fn effortBlockMask(caps: []const u8) u8 {
     const effort = findObjectField(caps, "effort") orelse return 0;
     var mask: u8 = 0;
+    if (capSupported(effort, "minimal")) mask |= reasoningBit(.minimal);
     if (capSupported(effort, "low")) mask |= reasoningBit(.low);
     if (capSupported(effort, "medium")) mask |= reasoningBit(.medium);
     if (capSupported(effort, "high")) mask |= reasoningBit(.high);
-    // A catalog that names only `max` calls its top level that (GLM): the
-    // neutral top `.xhigh`, labelled "max". One that names both (OpenAI's
-    // GPT-6 levels) has two distinct levels.
     const has_xhigh = capSupported(effort, "xhigh");
     if (has_xhigh) mask |= reasoningBit(.xhigh);
     if (capSupported(effort, "max")) mask |= reasoningBit(if (has_xhigh) .max else .xhigh);
     return mask;
 }
 
-/// What Metask's gateway says of a model's reasoning when it names the levels
-/// (#527): `capabilities.reasoning.efforts`, e.g. `["low","high","max"]`, read
-/// the way `capabilities.effort` is (a list with `max` and no `xhigh` calls its
-/// top level that), and `reasoning.disable.supported`, whether `none` turns the
-/// reasoning off. A model that names no level but can be switched off, and on
-/// (`thinking.types.enabled`), is offered off and on. Null when the catalog
-/// says neither.
 const GatewayReasoning = struct { mask: u8, vocabulary: EffortVocabulary, thinking_switch: model_adapter.ThinkingSwitch };
 
 const switched_on_or_off = GatewayReasoning{ .mask = reasoningBit(switched_on_level), .vocabulary = .on_off, .thinking_switch = .off_or_on };
 
-fn gatewayReasoning(caps: []const u8) ?GatewayReasoning {
-    const reasoning = findObjectField(caps, "reasoning") orelse return null;
-    const can_disable = if (findObjectField(reasoning, "disable")) |disable| supportedTrue(disable) else false;
-    const can_switch = can_disable and thinkingTypeSupported(caps, "enabled") and effortBlockMask(caps) == 0;
-    const efforts = findObjectField(reasoning, "efforts") orelse return if (can_switch) switched_on_or_off else null;
-    var mask: u8 = 0;
-    if (listNames(efforts, "low")) mask |= reasoningBit(.low);
-    if (listNames(efforts, "medium")) mask |= reasoningBit(.medium);
-    if (listNames(efforts, "high")) mask |= reasoningBit(.high);
-    const has_xhigh = listNames(efforts, "xhigh");
-    if (has_xhigh) mask |= reasoningBit(.xhigh);
-    const has_max = listNames(efforts, "max");
-    if (has_max) mask |= reasoningBit(if (has_xhigh) .max else .xhigh);
-    if (mask == 0 and can_switch) return switched_on_or_off;
-    // A model whose reasoning cannot be turned off gets no `none`, which
-    // would not turn it off. Kept when the model names no level, as it is
-    // then all there is to choose.
-    if (mask != 0 and !can_disable) mask |= none_withheld;
-    return .{
-        .mask = mask,
-        .vocabulary = if (!has_xhigh and has_max) .max else .neutral,
-        .thinking_switch = if (mask != 0 and can_disable) .off_or_levels else .family,
+fn gatewayReasoning(arena: std.mem.Allocator, caps: []const u8) ?GatewayReasoning {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, caps, .{}) catch return null;
+    if (parsed != .object) return null;
+    const raw = metask_reasoning.parseRawReasoning(parsed.object);
+    if (!raw.present) return null;
+    const eval = metask_reasoning.evaluate(raw, null, .anthropic_messages);
+    if (!eval.visible) return .{ .mask = 0, .vocabulary = .neutral, .thinking_switch = .family };
+    return switch (raw.efforts) {
+        .levels => |lv| blk: {
+            var mask: u8 = 0;
+            for (lv.slice()) |effort| mask |= reasoningBit(effort);
+            if (mask != 0 and !raw.disable_supported) mask |= none_withheld;
+            break :blk .{
+                .mask = mask,
+                .vocabulary = .neutral,
+                .thinking_switch = if (mask != 0 and raw.disable_supported) .off_or_levels else .family,
+            };
+        },
+        .empty => switched_on_or_off,
+        .missing => .{
+            .mask = 0,
+            .vocabulary = .neutral,
+            .thinking_switch = if (raw.disable_supported) .off_or_levels else .family,
+        },
     };
 }
 
-fn thinkingTypeSupported(caps: []const u8, type_name: []const u8) bool {
-    const thinking = findObjectField(caps, "thinking") orelse return false;
-    const kinds = findObjectField(thinking, "types") orelse return false;
-    const kind = findObjectField(kinds, type_name) orelse return false;
-    return supportedTrue(kind);
-}
-
-fn extractThinkingSwitch(obj: []const u8) model_adapter.ThinkingSwitch {
-    const caps = findObjectField(obj, "capabilities") orelse return .family;
-    const gateway = gatewayReasoning(caps) orelse return .family;
-    return gateway.thinking_switch;
-}
-
-/// `"supported": true` in an object of the gateway's capabilities.
-fn supportedTrue(obj: []const u8) bool {
-    const value_start = findFieldValueStart(obj, "supported") orelse return false;
-    return std.mem.startsWith(u8, obj[value_start..], "true");
-}
-
-/// Whether the JSON array `list` holds the string `name`.
-fn listNames(list: []const u8, name: []const u8) bool {
-    var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, list, pos, name)) |at| : (pos = at + 1) {
-        if (at > 0 and at + name.len < list.len and list[at - 1] == '"' and list[at + name.len] == '"') return true;
-    }
-    return false;
+fn effortBlockVocabulary(caps: []const u8) EffortVocabulary {
+    const effort = findObjectField(caps, "effort") orelse return .neutral;
+    if (capSupported(effort, "xhigh")) return .neutral;
+    if (capSupported(effort, "max")) return .max;
+    return .neutral;
 }
 
 /// `capabilities.endpoints.messages.supported`, as `extractImageInput` reads
@@ -427,16 +394,6 @@ fn extractMessagesEndpoint(obj: []const u8) ?bool {
     if (std.mem.startsWith(u8, rest, "true")) return true;
     if (std.mem.startsWith(u8, rest, "false")) return false;
     return null;
-}
-
-/// 目录顶档词汇:声明了 xhigh → neutral(OpenAI 叫法);只声明 max → max;都没有 → neutral。
-fn extractEffortVocabulary(obj: []const u8) EffortVocabulary {
-    const caps = findObjectField(obj, "capabilities") orelse return .neutral;
-    if (gatewayReasoning(caps)) |gateway| return gateway.vocabulary;
-    const effort = findObjectField(caps, "effort") orelse return .neutral;
-    if (capSupported(effort, "xhigh")) return .neutral;
-    if (capSupported(effort, "max")) return .max;
-    return .neutral;
 }
 
 /// `capabilities.image_input.supported` 三态:缺 capabilities / 缺 image_input / 缺
@@ -806,40 +763,34 @@ test "Catalog: empty/invalid json no crash" {
 }
 
 test "Metask's gateway catalog as it answers: the levels it names outrank the all-false effort block beside them, and none only where reasoning turns off (#527)" {
-    // Three entries of www.metask-ai.com's `/v1/models` as it answered on
-    // 2026-11-23, trimmed to these fields. Every chat model carries an
-    // Anthropic-shaped `effort` block, all false; the levels are in
-    // `reasoning.efforts`. Read the other way round, GLM offered `none` alone.
     var catalog = Catalog.init(std.testing.allocator);
     defer catalog.deinit();
     try catalog.loadFromModelsListJson(
         \\{"object":"list","data":[
         \\{"id":"glm-5.3","capabilities":{"endpoints":{"messages":{"supported":true}},"effort":{"low":{"supported":false},"max":{"supported":false},"high":{"supported":false},"medium":{"supported":false},"supported":false},"reasoning":{"disable":{"supported":false},"efforts":["low","medium","high","max"],"supported":true,"translated":true},"thinking":{"types":{"enabled":{"supported":true},"adaptive":{"supported":false}},"supported":true}}},
         \\{"id":"glm-5.3-flash","capabilities":{"endpoints":{"messages":{"supported":true}},"effort":{"low":{"supported":false},"max":{"supported":false},"high":{"supported":false},"medium":{"supported":false},"supported":false},"reasoning":{"disable":{"supported":false},"efforts":["low","high","max"],"supported":true,"translated":true},"thinking":{"types":{"enabled":{"supported":true},"adaptive":{"supported":false}},"supported":true}}},
-        \\{"id":"kimi-k3.1-pro","capabilities":{"endpoints":{"messages":{"supported":true}},"effort":{"low":{"supported":false},"max":{"supported":false},"high":{"supported":false},"medium":{"supported":false},"supported":false},"reasoning":{"disable":{"supported":true},"supported":true,"translated":true},"thinking":{"types":{"enabled":{"supported":true},"adaptive":{"supported":false}},"supported":true}}}
+        \\{"id":"kimi-k3.1-pro","capabilities":{"endpoints":{"messages":{"supported":true}},"effort":{"low":{"supported":false},"max":{"supported":false},"high":{"supported":false},"medium":{"supported":false},"supported":false},"reasoning":{"disable":{"supported":true},"efforts":[],"supported":true,"translated":true},"thinking":{"types":{"enabled":{"supported":true},"adaptive":{"supported":false}},"supported":true}}}
         \\]}
     );
     try std.testing.expectEqual(@as(usize, 3), catalog.entries.items.len);
     var buf: ReasoningOptions = undefined;
 
-    // GLM cannot turn reasoning off (`disable.supported` false): its levels,
-    // and no `none`, which would not turn it off.
     const glm = catalog.entries.items[0];
-    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{ .low, .medium, .high, .xhigh }, reasoningOptions(glm.reasoning_mask, &buf));
-    try std.testing.expectEqual(EffortVocabulary.max, glm.effort_vocabulary);
-    try std.testing.expectEqualStrings("max", effortLabel(glm.effort_vocabulary, .xhigh));
+    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{ .low, .medium, .high, .max }, reasoningOptions(glm.reasoning_mask, &buf));
+    try std.testing.expectEqual(EffortVocabulary.neutral, glm.effort_vocabulary);
+    try std.testing.expectEqualStrings("max", effortLabel(glm.effort_vocabulary, .max));
     try std.testing.expectEqual(@as(?types.ReasoningEffort, .medium), defaultReasoningForMask(glm.reasoning_mask));
     const flash = catalog.entries.items[1];
-    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{ .low, .high, .xhigh }, reasoningOptions(flash.reasoning_mask, &buf));
+    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{ .low, .high, .max }, reasoningOptions(flash.reasoning_mask, &buf));
     try std.testing.expectEqual(model_adapter.ThinkingSwitch.family, glm.thinking_switch);
     try std.testing.expectEqual(model_adapter.ThinkingSwitch.family, flash.thinking_switch);
 
     const kimi = catalog.entries.items[2];
-    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{ .none, .high }, reasoningOptions(kimi.reasoning_mask, &buf));
+    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{ .none, .medium }, reasoningOptions(kimi.reasoning_mask, &buf));
     try std.testing.expectEqual(EffortVocabulary.on_off, kimi.effort_vocabulary);
     try std.testing.expectEqualStrings("off", effortLabel(kimi.effort_vocabulary, .none));
-    try std.testing.expectEqualStrings("on", effortLabel(kimi.effort_vocabulary, .high));
-    try std.testing.expectEqual(@as(?types.ReasoningEffort, .high), defaultReasoningForMask(kimi.reasoning_mask));
+    try std.testing.expectEqualStrings("on", effortLabel(kimi.effort_vocabulary, .medium));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .medium), defaultReasoningForMask(kimi.reasoning_mask));
     try std.testing.expectEqual(model_adapter.ThinkingSwitch.off_or_on, kimi.thinking_switch);
 }
 
@@ -847,7 +798,7 @@ test "a gateway model whose reasoning turns off is offered none before its level
     var catalog = Catalog.init(std.testing.allocator);
     defer catalog.deinit();
     try catalog.loadFromModelsListJson(
-        \\{"data":[{"id":"m","capabilities":{"reasoning":{"disable":{"supported":true},"efforts":["low","high"],"supported":true}}}]}
+        \\{"data":[{"id":"m","capabilities":{"reasoning":{"disable":{"supported":true},"efforts":["low","high"],"supported":true,"translated":true}}}]}
     );
     var buf: ReasoningOptions = undefined;
     try std.testing.expectEqualSlices(types.ReasoningEffort, &.{ .none, .low, .high }, reasoningOptions(catalog.entries.items[0].reasoning_mask, &buf));
@@ -870,9 +821,8 @@ test "Metask's gateway catalog: reasoning levels from capabilities.reasoning.eff
     const glm = catalog.entries.items[0];
     try std.testing.expectEqual(@as(?bool, true), glm.messages);
     try std.testing.expect(glm.supportsReasoning(.low) and glm.supportsReasoning(.medium) and glm.supportsReasoning(.high));
-    // `max` without `xhigh`: the neutral top level, labelled max.
-    try std.testing.expect(glm.supportsReasoning(.xhigh) and !glm.supportsReasoning(.max));
-    try std.testing.expectEqual(EffortVocabulary.max, glm.effort_vocabulary);
+    try std.testing.expect(glm.supportsReasoning(.max) and !glm.supportsReasoning(.xhigh));
+    try std.testing.expectEqual(EffortVocabulary.neutral, glm.effort_vocabulary);
     try std.testing.expectEqual(@as(?bool, false), catalog.entries.items[1].messages);
     try std.testing.expectEqual(@as(u8, 0), catalog.entries.items[1].reasoning_mask);
     try std.testing.expectEqual(@as(?bool, null), catalog.entries.items[2].messages);
@@ -883,12 +833,12 @@ test "a gateway model that names no level is offered off and on only where the c
     defer catalog.deinit();
     try catalog.loadFromModelsListJson(
         \\{"data":[
-        \\{"id":"switches","capabilities":{"context_management":{"clear_thinking_20251015":{"supported":false}},"reasoning":{"disable":{"supported":true},"supported":true},"thinking":{"types":{"enabled":{"supported":true},"adaptive":{"supported":false}},"supported":true}}},
-        \\{"id":"empty-list","capabilities":{"reasoning":{"disable":{"supported":true},"efforts":[],"supported":true},"thinking":{"types":{"enabled":{"supported":true}}}}},
-        \\{"id":"no-enabled","capabilities":{"reasoning":{"disable":{"supported":true},"supported":true},"thinking":{"types":{"enabled":{"supported":false},"adaptive":{"supported":true}}}}},
-        \\{"id":"always-on","capabilities":{"reasoning":{"disable":{"supported":false},"supported":true},"thinking":{"types":{"enabled":{"supported":true}}}}},
-        \\{"id":"clear-thinking-only","capabilities":{"context_management":{"clear_thinking_20251015":{"supported":true}},"reasoning":{"disable":{"supported":true},"supported":true}}},
-        \\{"id":"levels-in-effort-block","capabilities":{"effort":{"high":{"supported":true},"max":{"supported":true},"supported":true},"reasoning":{"disable":{"supported":true},"supported":true},"thinking":{"types":{"enabled":{"supported":true}}}}}
+        \\{"id":"switches","capabilities":{"reasoning":{"disable":{"supported":true},"efforts":[],"supported":true,"translated":true}}},
+        \\{"id":"empty-list","capabilities":{"reasoning":{"disable":{"supported":true},"efforts":[],"supported":true,"translated":true},"thinking":{"types":{"enabled":{"supported":false}}}}},
+        \\{"id":"missing-efforts-can-disable","capabilities":{"reasoning":{"disable":{"supported":true},"supported":true,"translated":true}}},
+        \\{"id":"always-on","capabilities":{"reasoning":{"disable":{"supported":false},"efforts":[],"supported":true,"translated":true}}},
+        \\{"id":"untranslated","capabilities":{"reasoning":{"disable":{"supported":true},"efforts":[],"supported":true,"translated":false}}},
+        \\{"id":"levels-in-effort-block","capabilities":{"effort":{"high":{"supported":true},"max":{"supported":true},"supported":true}}}
         \\]}
     );
     var buf: ReasoningOptions = undefined;
@@ -897,21 +847,44 @@ test "a gateway model that names no level is offered off and on only where the c
         try std.testing.expectEqual(model_adapter.ThinkingSwitch.off_or_on, switched.thinking_switch);
         try std.testing.expectEqual(EffortVocabulary.on_off, switched.effort_vocabulary);
     }
-    const effort_block = catalog.entries.items[5];
-    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{ .none, .high, .xhigh }, reasoningOptions(effort_block.reasoning_mask, &buf));
-    try std.testing.expectEqual(model_adapter.ThinkingSwitch.family, effort_block.thinking_switch);
-    for (catalog.entries.items[2..5]) |unswitched| {
+    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.none}, reasoningOptions(catalog.entries.items[2].reasoning_mask, &buf));
+    try std.testing.expectEqual(model_adapter.ThinkingSwitch.off_or_levels, catalog.entries.items[2].thinking_switch);
+    for (catalog.entries.items[3..5]) |unswitched| {
         try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.none}, reasoningOptions(unswitched.reasoning_mask, &buf));
         try std.testing.expectEqual(model_adapter.ThinkingSwitch.family, unswitched.thinking_switch);
         try std.testing.expectEqualStrings("none", effortLabel(unswitched.effort_vocabulary, .none));
     }
+    const effort_block = catalog.entries.items[5];
+    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{ .none, .high, .xhigh }, reasoningOptions(effort_block.reasoning_mask, &buf));
+    try std.testing.expectEqual(model_adapter.ThinkingSwitch.family, effort_block.thinking_switch);
     try std.testing.expectEqual(model_adapter.ThinkingSwitch.off_or_on, catalog.thinkingSwitchFor("SWITCHES"));
     try std.testing.expectEqual(model_adapter.ThinkingSwitch.family, catalog.thinkingSwitchFor("not-listed"));
     try std.testing.expectEqualStrings("on", catalog.effortLabelFor("switches", .medium));
-    try std.testing.expectEqualStrings("off", catalog.effortLabelFor("switches", .minimal));
+    try std.testing.expectEqualStrings("on", catalog.effortLabelFor("switches", .minimal));
+    try std.testing.expectEqualStrings("off", catalog.effortLabelFor("switches", .none));
 
     var copy = try catalog.clone(std.testing.allocator);
     defer copy.deinit();
     try std.testing.expectEqual(model_adapter.ThinkingSwitch.off_or_on, copy.thinkingSwitchFor("switches"));
     try std.testing.expectEqualStrings("on", copy.effortLabelFor("switches", .high));
+}
+
+test "Catalog gateway reasoning includes minimal, preserves max, requires translated, and switches on at medium" {
+    var catalog = Catalog.init(std.testing.allocator);
+    defer catalog.deinit();
+    try catalog.loadFromModelsListJson(
+        \\{"data":[
+        \\ {"id":"all-levels","capabilities":{"reasoning":{"supported":true,"translated":true,"disable":{"supported":true},"efforts":["minimal","low","medium","high","xhigh","max"]}}},
+        \\ {"id":"switch-only","capabilities":{"reasoning":{"supported":true,"translated":true,"disable":{"supported":true},"efforts":[]}}},
+        \\ {"id":"untranslated","capabilities":{"reasoning":{"supported":true,"translated":false,"disable":{"supported":true},"efforts":["low","high"]}}}
+        \\]}
+    );
+    var buf: ReasoningOptions = undefined;
+    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{ .none, .minimal, .low, .medium, .high, .xhigh, .max }, reasoningOptions(catalog.entries.items[0].reasoning_mask, &buf));
+    try std.testing.expectEqual(EffortVocabulary.neutral, catalog.entries.items[0].effort_vocabulary);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .medium), defaultReasoningForMask(catalog.entries.items[0].reasoning_mask));
+    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{ .none, .medium }, reasoningOptions(catalog.entries.items[1].reasoning_mask, &buf));
+    try std.testing.expectEqual(model_adapter.ThinkingSwitch.off_or_on, catalog.entries.items[1].thinking_switch);
+    try std.testing.expectEqual(@as(u8, 0), catalog.entries.items[2].reasoning_mask);
+    try std.testing.expectEqual(types.ReasoningEffort.medium, switched_on_level);
 }
