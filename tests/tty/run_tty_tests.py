@@ -458,7 +458,7 @@ def _selection_note(domains, modules):
 
 
 def reset_inherited_ignores():
-    for name, handler in (("SIGINT", signal.default_int_handler), ("SIGHUP", signal.SIG_DFL)):
+    for name, handler in (("SIGINT", signal.default_int_handler),):
         sig = getattr(signal, name, None)
         if sig is not None and signal.getsignal(sig) == signal.SIG_IGN:
             signal.signal(sig, handler)
