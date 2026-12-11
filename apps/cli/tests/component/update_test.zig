@@ -178,7 +178,6 @@ const Env = struct {
     mirror: *Mirror,
     units: usize = 0,
     log: std.Io.Writer.Allocating,
-    /// The base an update without `--release-base` reads; null is the mirror.
     default_base: ?[]const u8 = null,
 
     fn init(self: *Env) !void {
@@ -323,7 +322,6 @@ const Env = struct {
         return std.Io.Dir.cwd().readFileAlloc(testing.io, path, self.arena(), .limited(64 << 10));
     }
 
-    /// Adds `"update_source": member` to the record, which must name none yet.
     fn setRecordSource(self: *Env, member: []const u8) !void {
         const a = self.arena();
         const path = try std.fs.path.join(a, &.{ self.prefix, "etc", "metacodes", "install.json" });
@@ -440,7 +438,6 @@ test "update: a release install moves to the latest release from the default bas
     try env.publish(.{ .version = "1.1.0", .tinykgd = .{ .text = "tinykgd-1" } }, false);
     try env.setLatest("1.1.0");
 
-    // No --release-base: the record names GitHub, and the default base is read.
     const outcome = try env.run(.{});
     try testing.expectEqual(update.Action.upgrade, outcome.action);
     try testing.expectEqualStrings("1.0.0", outcome.from);
@@ -739,13 +736,11 @@ test "update: --verbose reaches a release unit whose installer names it, and onl
         env.clearProbeLog();
         const outcome = try env.run(.{ .verbose = case.verbose });
         try testing.expectEqual(update.Action.upgrade, outcome.action);
-        var lines = std.mem.splitScalar(u8, env.probeLog(), '\n');
-        var install_line: []const u8 = "";
-        while (lines.next()) |line| if (std.mem.startsWith(u8, line, "install\t--prefix")) {
-            install_line = line;
-        };
-        try testing.expect(std.mem.indexOf(u8, install_line, "--release-base") == null);
-        try testing.expectEqual(case.passed, std.mem.endsWith(u8, std.mem.trimEnd(u8, install_line, "\r"), "\t--verbose"));
+        if (case.passed) {
+            try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade", "--verbose" });
+        } else {
+            try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade" });
+        }
     }
 }
 
@@ -1415,6 +1410,29 @@ test "install: a clean home state root is taken over without a reuse notice" {
     try testing.expect(std.mem.indexOf(u8, log, "already in ") == null);
     try testing.expect(std.mem.indexOf(u8, log, "--state-dir") == null);
     try testing.expectEqualStrings(shared, (try install.readRecord(a, testing.io, env.prefix)).state_root);
+}
+
+test "install: a rerun that finds an interrupted move's files in the shared root names only the entries this install did not move" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    const shared = try std.fs.path.join(a, &.{ home, ".metacodes" });
+    const legacy = try std.fs.path.join(a, &.{ env.prefix, "state" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, shared);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ shared, "auth.json" }), .data = "{}\n" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ shared, "config.json" }), .data = "{}\n" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ shared, ".metacodes-migration" }), .data = try std.fmt.allocPrint(a, "{s}\nconfig.json\n", .{legacy}) });
+
+    const unit = try env.stage(.{ .version = "1.0.0" });
+    var first: std.Io.Writer.Allocating = .init(a);
+    _ = try install.run(a, testing.io, unit.dir, .{ .prefix = env.prefix, .self_check = false, .home = home }, &first.writer);
+    var log: std.Io.Writer.Allocating = .init(a);
+    _ = try install.run(a, testing.io, unit.dir, .{ .prefix = env.prefix, .shared_state = true, .self_check = false, .home = home }, &log.writer);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "using the settings and sign-in already in {s} (auth.json), which this install did not write. To start over, move that folder aside and run the installer again. To keep this install's own state instead, run it again with --state-dir {s}\n", .{ shared, legacy }), log.written());
+    try testing.expectEqualStrings(shared, (try install.readRecord(a, testing.io, env.prefix)).state_root);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ shared, ".metacodes-migration" }), .{}));
 }
 
 test "uninstall: removes its own install, launcher and inside state root" {

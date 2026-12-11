@@ -1,10 +1,3 @@
-//! Where an install's updates come from (doc/UPDATE_DESIGN.md §3): published
-//! releases at the default base or at a mirror, or the checkout that built a
-//! development install. The installer records it in
-//! `etc/metacodes/install.json` as the optional `update_source` member;
-//! `metacodes update` reads it back. Both sides validate it here, so a base
-//! that one of them accepts the other can use.
-
 const std = @import("std");
 
 pub const github_release_base = "https://github.com/metask-ai/metacodes/releases";
@@ -29,15 +22,6 @@ pub const UpdateSource = union(enum) {
             .default_release => b == .default_release,
             .mirror => |base| b == .mirror and std.mem.eql(u8, base, b.mirror),
             .checkout => |path| b == .checkout and std.mem.eql(u8, path, b.checkout),
-        };
-    }
-
-    /// The release base to download from; null for a checkout.
-    pub fn releaseBase(source: UpdateSource) ?[]const u8 {
-        return switch (source) {
-            .default_release => default_release_base,
-            .mirror => |base| base,
-            .checkout => null,
         };
     }
 };

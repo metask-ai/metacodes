@@ -589,10 +589,6 @@ main() {
   if [ "$verbose" = 1 ]; then
     case "$unit_help" in *--verbose*) set -- "$@" --verbose ;; esac
   fi
-  # `metacodes update` needs the checkout that built a --dev unit and nothing
-  # else: a published release records no source. The base named on the command
-  # line goes to a unit that can record it (one that predates CloudBase as the
-  # default).
   if [ "$unit_sources" = 1 ]; then
     if [ "$dev" = 1 ]; then
       set -- "$@" --checkout "$source_dir"

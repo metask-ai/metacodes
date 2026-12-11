@@ -28,6 +28,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -315,6 +316,28 @@ class InstallShTest(unittest.TestCase):
                     self.assertEqual(argv[argv.index("--release-base") + 1], mirror.base)
                 else:
                     self.assertNotIn("--release-base", argv)  # it would reject it as unknown
+                self.assertTrue(mirror.served("/latest"))
+
+    def test_a_published_release_without_a_base_hands_no_base_to_the_unit(self):
+        """install.sh's default base is GitHub's releases page; a curl on PATH
+        sends that base to a loopback mirror, so no request leaves the machine."""
+        github = "https://github.com/metask-ai/metacodes/releases"
+        for sources in (True, False):
+            with self.subTest(sources=sources), ReleaseMirror(self, "0.8.0", "x86_64-linux-gnu", sources) as mirror:
+                host = Path(self.host("Linux", "x86_64"))
+                shim = host / "curl"
+                shim.write_text(
+                    f"#!{sys.executable}\n"
+                    "import os, sys\n"
+                    f"args = [a.replace({github!r}, {mirror.base!r}, 1) if a.startswith({github!r}) else a for a in sys.argv[1:]]\n"
+                    f"os.execv({shutil.which('curl')!r}, [{shutil.which('curl')!r}, *args])\n",
+                    encoding="utf-8",
+                )
+                shim.chmod(0o755)
+                code, err, argv = self.install(None, self.prefix(None), host=host)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(argv[:4], ["install", "--prefix", str(self.tmp / "opt" / "metacodes"), "--upgrade"])
+                self.assertNotIn("--release-base", argv)
                 self.assertTrue(mirror.served("/latest"))
 
     def test_a_published_release_is_the_archive_of_the_hosts_target(self):

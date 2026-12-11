@@ -39,7 +39,6 @@ pub const Options = struct {
     version: ?[]const u8 = null,
     /// `--release-base URL`, as given; serves this run only.
     release_base: ?[]const u8 = null,
-    /// `--pull`, which is refused: a checkout is rebuilt by its own installer.
     pull: bool = false,
     allow_downgrade: bool = false,
     no_sdk: bool = false,
@@ -64,7 +63,6 @@ pub const Hooks = struct {
     curl: ?[]const u8 = null,
     /// How long a stopped TinyKG service may take to exit.
     stop_wait_ms: u64 = 10_000,
-    /// The release base an update without `--release-base` reads.
     release_base: []const u8 = release_source.default_release_base,
 };
 
@@ -131,7 +129,6 @@ pub const Error = error{
     InvalidInstallRecord,
     /// The record's `update_source` is not a valid source.
     InvalidUpdateSource,
-    /// `--pull`: a checkout is rebuilt by `scripts/install.sh --dev`.
     PullNotSupported,
     InvalidVersion,
     InvalidReleaseBase,
@@ -139,8 +136,7 @@ pub const Error = error{
     SessionsRunning,
     IgnoreRunningUnsupported,
     ServiceDidNotStop,
-    /// `--version` names an older release, or the checkout carries an older
-    /// version, and `--allow-downgrade` is absent.
+    /// `--version` names an older release, and `--allow-downgrade` is absent.
     DowngradeRefused,
     /// The staged unit is not the release it was downloaded as.
     StagedUnitMismatch,
@@ -150,8 +146,6 @@ pub const Error = error{
 
 // ── plans (pure) ─────────────────────────────────────────────────────────────
 
-/// The first release whose installer records nothing for a release base; an
-/// older unit records the base it is given, so it is given CloudBase.
 const first_unrecorded_base_release = "0.18.2";
 
 const Order = enum { older, same, newer };
@@ -170,9 +164,7 @@ fn order(a: []const u8, b: []const u8) Order {
 
 pub const ReleasePlan = struct { action: Action, tag: []const u8 };
 
-/// doc/UPDATE_DESIGN.md §4.2 step 3. A development install moves to the
-/// target whatever its number, since `main` runs ahead of the last release
-/// (§3.3).
+/// doc/UPDATE_DESIGN.md §4.2 step 3.
 pub fn planRelease(installed: []const u8, intact: bool, target: []const u8, explicit: bool, allow_downgrade: bool, from_development: bool) ReleasePlan {
     if (from_development) return .{ .action = .upgrade, .tag = target };
     return switch (order(target, installed)) {
@@ -466,8 +458,6 @@ fn sourceName(measurement: install.Measurement) []const u8 {
     };
 }
 
-/// How to get back to a development build of this install: the checkout's
-/// own installer when the record names it.
 fn returnCommand(arena: std.mem.Allocator, measurement: install.Measurement, prefix: []const u8) ![]const u8 {
     return switch (measurement.record.update_source) {
         .checkout => |path| std.fmt.allocPrint(arena, "sh {s}/scripts/install.sh --dev --prefix {s}", .{ path, prefix }),
@@ -677,8 +667,8 @@ pub fn stopServices(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, se
     return stopped.items;
 }
 
-/// Run an installer: with the console inherited for a development install or
-/// --verbose, else with its output captured and shown only when it fails. On
+/// Run an installer: with the console inherited under --verbose, else with its
+/// output captured and shown only when it fails. On
 /// Windows the running executable is renamed aside first, and back if the
 /// installer failed before replacing it.
 fn delegate(arena: std.mem.Allocator, io: std.Io, prefix: []const u8, argv: []const []const u8, log: Log) !void {

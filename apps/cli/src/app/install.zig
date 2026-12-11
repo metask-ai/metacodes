@@ -233,9 +233,15 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
     // same version may retry without --force.
     const previous_root = if (options.state_dir == null) try previousStateRoot(arena, io, prefix) else null;
     const chosen_root = try chooseStateRoot(arena, options, previous_root, options.home orelse @import("platform").paths.homeDir());
-    const adopts_home = options.state_dir == null and options.shared_state and !(if (previous_root) |root| std.mem.eql(u8, root, chosen_root) else false);
-    const reused_entries: []const []const u8 = if (adopts_home) try heldEntries(arena, io, chosen_root, options.bundled_models, &.{}) else &.{};
     const legacy_root = try std.fs.path.join(arena, &.{ prefix, "state" });
+    const adopts_home = options.state_dir == null and options.shared_state and !(if (previous_root) |root| std.mem.eql(u8, root, chosen_root) else false);
+    const journaled: []const []const u8 = journal: {
+        if (!adopts_home) break :journal &.{};
+        const marker = try std.fs.path.join(arena, &.{ chosen_root, migration_marker });
+        const record = readJournal(arena, io, marker, legacy_root) orelse break :journal &.{};
+        break :journal record.names;
+    };
+    const reused_entries: []const []const u8 = if (adopts_home) try heldEntries(arena, io, chosen_root, options.bundled_models, journaled) else &.{};
     const migration: Migration = if (options.shared_state and std.mem.eql(u8, previous_root orelse "", "state"))
         try migrateLegacyState(arena, io, legacy_root, chosen_root, options.bundled_models, sessions_running)
     else
@@ -319,7 +325,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         .kept_running => try log.print("metacodes is running, so your settings, sign-in and sessions stay in {s} this time; close it and run the installer again to move them\n", .{legacy_root}),
         .kept_split => try log.print("moving your settings, sign-in and sessions from {s} to {s} stopped part way, so each folder holds part of them; run the installer again to finish the move\n", .{ legacy_root, chosen_root }),
     }
-    if (reused_entries.len > 0 and std.mem.eql(u8, recorded_root, chosen_root)) {
+    if (reused_entries.len > 0 and migration.adoptsHome()) {
         try log.print("using the settings and sign-in already in {s} ({s}), which this install did not write. To start over, move that folder aside and run the installer again. To keep this install's own state instead, run it again with --state-dir {s}\n", .{ chosen_root, try std.mem.join(arena, ", ", reused_entries), legacy_root });
     }
     return outcome;
@@ -346,6 +352,13 @@ const Migration = union(enum) {
         return switch (self) {
             .kept_occupied, .kept_failed, .kept_left_behind, .kept_running, .kept_split => true,
             .not_switching, .nothing_to_move, .moved => false,
+        };
+    }
+
+    fn adoptsHome(self: Migration) bool {
+        return switch (self) {
+            .not_switching, .nothing_to_move => true,
+            .moved, .kept_occupied, .kept_failed, .kept_left_behind, .kept_running, .kept_split => false,
         };
     }
 };
@@ -433,8 +446,6 @@ fn firstHeldEntry(arena: std.mem.Allocator, io: std.Io, path: []const u8, bundle
     return if (held.len > 0) held[0] else null;
 }
 
-/// The entries of a state root that are the user's: not disposable, not the
-/// bundled models.toml, not one of the `listed` names.
 fn heldEntries(arena: std.mem.Allocator, io: std.Io, path: []const u8, bundled_models: ?[]const u8, listed: []const []const u8) ![]const []const u8 {
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return &.{},
@@ -450,7 +461,12 @@ fn heldEntries(arena: std.mem.Allocator, io: std.Io, path: []const u8, bundled_m
         for (listed) |name| if (sameEntryName(entry.name, name)) continue :entries;
         try held.append(arena, try arena.dupe(u8, entry.name));
     }
+    std.mem.sort([]const u8, held.items, {}, nameLessThan);
     return held.items;
+}
+
+fn nameLessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
 }
 
 fn isDisposableStateEntry(name: []const u8) bool {
@@ -631,9 +647,6 @@ fn keepUpdateSource(previous: UpdateSource, channel: []const u8) UpdateSource {
     };
 }
 
-/// Only a checkout is recorded: `metacodes update` reads the default release
-/// base whatever base an installer was given, so a `--release-base` serves
-/// this run and is not kept.
 fn recordedSource(chosen: UpdateSource) UpdateSource {
     return switch (chosen) {
         .checkout => chosen,
@@ -1668,6 +1681,7 @@ test "a rerun after every entry was moved removes the marker that names the lega
     try testing.expectEqualStrings(legacy.shared, outcome.state_root);
     try testing.expectEqualStrings("auth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/auth.json")));
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try legacy.fixture.path(arena, "home/.metacodes/.metacodes-migration"), .{}));
+    try testing.expectEqualStrings("", log.written());
 }
 
 test "the marker lists each entry before it is moved (#1238)" {
@@ -1716,7 +1730,7 @@ test "a move interrupted part way is finished by the next run (#1238)" {
     try testing.expectEqualStrings("oauth", try read(arena, try legacy.fixture.path(arena, "home/.metacodes/oauth/metask.json")));
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, legacy.legacy, .{}));
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try legacy.fixture.path(arena, "home/.metacodes/.metacodes-migration"), .{}));
-    try testing.expect(std.mem.indexOf(u8, log.written(), "moved your settings, sign-in and sessions") != null);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(arena, "moved your settings, sign-in and sessions from {s} to {s}\n", .{ legacy.legacy, legacy.shared }), log.written());
 }
 
 test "a failed move after the bundled models.toml was set aside puts it back (#1238)" {
@@ -1828,20 +1842,17 @@ test "the record names its update source: set, kept across reinstalls, replaced 
     try testing.expect(std.mem.indexOf(u8, try read(arena, try fixture.path(arena, "opt/mc/etc/metacodes/install.json")), "update_source") == null);
     try testing.expect((try readRecord(arena, testing.io, prefix)).update_source == .default_release);
 
-    // --release-base names a mirror for this run only: nothing is recorded.
     const mirror = try release_source.parseBase(arena, "https://mirror.example/metacodes/releases/");
     const named = try run(arena, testing.io, unit, .{ .prefix = prefix, .update_source = .{ .set = mirror }, .self_check = false }, &log.writer);
     try testing.expect(named.update_source == .default_release);
     try testing.expect(std.mem.indexOf(u8, try read(arena, try fixture.path(arena, "opt/mc/etc/metacodes/install.json")), "update_source") == null);
     const kept = try run(arena, testing.io, unit, .{ .prefix = prefix, .self_check = false }, &log.writer);
     try testing.expect(kept.update_source == .default_release);
-    // An upgrade keeps nothing either.
     try fixture.tmp.dir.deleteTree(testing.io, "unit");
     const newer = try fixture.unit(arena, "0.4.0", &unit_files);
     _ = try run(arena, testing.io, newer, .{ .prefix = prefix, .upgrade = true, .self_check = false }, &log.writer);
     try testing.expect((try readRecord(arena, testing.io, prefix)).update_source == .default_release);
 
-    // A checkout is recorded, and a stable unit installed over it clears it.
     const checkout = try release_source.parseCheckout(arena, "/home/me/src/metacodes");
     _ = try run(arena, testing.io, newer, .{ .prefix = prefix, .update_source = .{ .set = checkout }, .self_check = false }, &log.writer);
     try testing.expect((try readRecord(arena, testing.io, prefix)).update_source.eql(checkout));

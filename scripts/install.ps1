@@ -44,8 +44,6 @@ param(
     [switch]$NoPath,
     # Let a rerun replace a newer install with this older version.
     [switch]$AllowDowngrade,
-    # Accepted for compatibility: a unit older than 0.18.2 records the base it
-    # is given. `metacodes update` reads CloudBase whatever is named here.
     [string]$ReleaseBase,
     # Replace a different version or foreign files at -Prefix.
     [switch]$Force

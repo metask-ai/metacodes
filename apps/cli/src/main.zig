@@ -834,7 +834,7 @@ fn updateHint(err: anyerror) []const u8 {
     return switch (err) {
         error.NotAnInstall => "this executable has no install record beside it (etc/metacodes/install.json); install with scripts/install.sh, or `metacodes install --prefix <dir>` from a release unit",
         error.InvalidInstallRecord => "the install record is unreadable; reinstall with scripts/install.sh over the same prefix (its state is kept)",
-        error.InvalidUpdateSource => "the install record's update_source is not a valid source; reinstall with scripts/install.sh (--release-base <base>, or --dev from the checkout) to rewrite it",
+        error.InvalidUpdateSource => "the install record's update_source is not a valid source; reinstall with scripts/install.sh (or --dev from the checkout) to rewrite it",
         error.PullNotSupported => "--pull is no longer supported: metacodes update installs published releases from CloudBase; to rebuild a checkout, run `git -C <checkout> pull --ff-only` and then `sh <checkout>/scripts/install.sh --dev`",
         error.InvalidVersion => "--version takes a bare published release, X.Y.Z",
         error.InvalidReleaseBase => "--release-base must be an https:// URL (http:// only to a loopback host) without user-info, query or fragment",
@@ -2431,6 +2431,12 @@ fn printHelp() void {
 
 test "basic" {
     try std.testing.expect(true);
+}
+
+test "update names the installer that rewrites an invalid update source, without a release base to record" {
+    const hint = updateHint(error.InvalidUpdateSource);
+    try std.testing.expect(std.mem.indexOf(u8, hint, "scripts/install.sh") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hint, "--release-base") == null);
 }
 
 test "Metask login dispatch uses JSON device flow except token import" {

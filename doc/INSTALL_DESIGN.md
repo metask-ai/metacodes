@@ -52,8 +52,8 @@ Resolution policy (host layer only, `packages/base/src/util/state_root.zig`, pur
 3. `<prefix>/etc/metacodes/install.json` beside the physical executable:
    `{"schema_version":"metacodes-install-v1","version":"…","state_root":"state"}`,
    a relative root being relative to `<prefix>` so the whole install can move
-   (an optional `update_source` member says where `metacodes update` looks:
-   [UPDATE_DESIGN.md](UPDATE_DESIGN.md) §3);
+   (an optional `update_source` member, written only for a development
+   install, names its checkout: [UPDATE_DESIGN.md](UPDATE_DESIGN.md) §3);
 4. `$HOME/.metacodes` (development builds; installs predating this design).
 
 A present but invalid `install.json`, or a relative override, stops the CLI
@@ -252,8 +252,8 @@ existing authenticated home state directory.
   and installs the rest. A Rust build that fails does the same: one line
   names the build log, the failed build's output stays in that log, the
   rest of the unit is installed and the exit code is 0. Rerunning
-  `install.sh --dev` once the build works, or the next `metacodes update`
-  that rebuilds the checkout, adds the interface. The script removes the
+  `install.sh --dev` once the build works adds the interface; `metacodes
+  update` does not rebuild a checkout ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §15). The script removes the
   `dev-unit` and `dev-unit.log` of an earlier build and builds into
   `<checkout>/zig-out`, so before it deletes or builds anything it checks
   that directory, creating it when it is absent: it must be a plain
