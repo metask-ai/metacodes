@@ -52,9 +52,9 @@ TTY_SKIP_MODEL=1 python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-
 继承到被屏蔽的 SIGCONT,程序收不到它,`fg` 之后终端留在 canonical 模式,输入框是空的。Python 自己
 在启动时忽略的 SIGPIPE、SIGXFSZ 也一并恢复默认。Windows 的 ConPTY 后端没有可继承的信号设置,不受影响。
 不经 pty 的 `subprocess.Popen`(如 `test_feedback` 的 Ctrl+C 用例)没有这层复位,所以 runner 启动时先把
-继承来的被忽略的 SIGINT、SIGHUP 改回默认(SIGINT 换成 Python 的 `default_int_handler`,runner 自己的
-Ctrl+C 仍是 KeyboardInterrupt),之后起的子进程都继承默认。要忽略这些信号的用例自己显式设置忽略
-(`test_run_lease` 的 `nohup` 用例即如此)。
+继承来的被忽略的 SIGINT 改回默认(换成 Python 的 `default_int_handler`,runner 自己的 Ctrl+C 仍是
+KeyboardInterrupt),之后起的子进程都继承默认。runner 只复位 SIGINT,其他被继承的处置原样保留;要忽略
+其他信号的用例自己显式设置忽略(`test_run_lease` 的 `nohup` 用例即如此)。
 
 自检在 `cases/test_pty_driver.py`(另有一条在 `cases/test_custom_providers.py`,查两个 `_cli`):
 它们自己起一个忽略并屏蔽了一批信号的 Python 进程,再从里面跑驱动,平时的环境下就能跑:
