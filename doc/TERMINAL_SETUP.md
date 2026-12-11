@@ -617,8 +617,20 @@ else, because they reset Terminal's automation grant or read and drive
 Terminal on the machine they run on). `fresh-probe` reads the saved settings
 and the profiles that ship inside Terminal.app before anything changes them.
 `tcc-probe` resets Terminal's Apple events grant and times the first AppleScript
-sent from inside Terminal, with a 5 second limit. `focus-probe` sends keys
-while Terminal opens an imported profile and reports which window got them.
+sent from inside Terminal, with a 5 second limit. It refuses to run while
+Terminal is already open, so the dialogs it sees are its own, and it records the
+output directories that were there before it ran (`siblings_at_start`); the
+workflow runs it before any other probe opens Terminal. `focus-probe` sends its
+AppleScript from inside Terminal, gives up after about 15 seconds per call when
+no answer comes back, and sends keys while Terminal opens an imported profile to
+report which window got them. Its description file and windows are removed
+even when its first call is refused.
+A `closed` answer from AppleScript's `close window` does not prove that the window
+is gone: a window whose shell is still running a process stays open behind a
+confirmation sheet, and the answer is still `closed` (seen on the runner). After
+the import window is closed, read Terminal's tab list again to check that the tab
+is gone; the probes take the list as the check, not the answer.
+
 `product-check` runs `metacodes terminal-setup` in a Terminal tab, with its
 state under the output directory (`--state-dir`), and checks the result; with
 `--reopen` it quits and reopens Terminal before the undo. It reports `not wired`

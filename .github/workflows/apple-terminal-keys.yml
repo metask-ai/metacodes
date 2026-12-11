@@ -51,6 +51,20 @@ jobs:
           query="select service, client, auth_value, coalesce(indirect_object_identifier, '') from access where service in ('kTCCServiceAppleEvents', 'kTCCServiceAccessibility', 'kTCCServicePostEvent') order by 1, 2, 4"
           sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "$query" | tee "$RUNNER_TEMP/apple-terminal-keys/grants-before.txt" || true
           sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "$query" | tee "$RUNNER_TEMP/apple-terminal-keys/system-grants-before.txt" || true
+      - name: TCC on a clean grant
+        if: ${{ !cancelled() }}
+        run: python3 scripts/apple_terminal_keys.py tcc-probe --real-terminal --out "$RUNNER_TEMP/apple-terminal-keys/tcc"
+      - name: Clean grant result
+        if: ${{ !cancelled() }}
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          {
+            echo "### $RUNNER_LABEL, first AppleScript on a clean grant"
+            echo '```json'
+            cat "$RUNNER_TEMP/apple-terminal-keys/tcc/tcc.json" 2>/dev/null || echo "not run"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Keys in an untouched Terminal
         run: python3 scripts/apple_terminal_keys.py probe --key shift-return --key return --key f5 --key shift-right --key option-left --out "$RUNNER_TEMP/apple-terminal-keys/probe"
       - name: Reload experiment on a temporary profile
@@ -127,20 +141,6 @@ jobs:
             echo "### $RUNNER_LABEL, settings and built-in profiles before any change"
             echo '```json'
             cat "$RUNNER_TEMP/apple-terminal-keys/fresh/fresh.json" 2>/dev/null || echo "not run"
-            echo '```'
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: TCC on a clean grant
-        if: ${{ !cancelled() }}
-        run: python3 scripts/apple_terminal_keys.py tcc-probe --real-terminal --out "$RUNNER_TEMP/apple-terminal-keys/tcc"
-      - name: Clean grant result
-        if: ${{ !cancelled() }}
-        env:
-          RUNNER_LABEL: ${{ matrix.runner }}
-        run: |
-          {
-            echo "### $RUNNER_LABEL, first AppleScript on a clean grant"
-            echo '```json'
-            cat "$RUNNER_TEMP/apple-terminal-keys/tcc/tcc.json" 2>/dev/null || echo "not run"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

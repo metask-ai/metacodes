@@ -1707,6 +1707,8 @@ RUNNER_ONLY = (
 )
 FIRST_CALL = 5.0
 CALL = 20.0
+FOCUS_LIMIT = 15.0
+FOCUS_GRACE = 5.0
 PLAIN_HEX = "0d"
 NEWLINE_HEX = NEWLINE_SEQUENCE.encode().hex()
 ROUTE2_LINE = "Adds a profile to Terminal"
@@ -1794,8 +1796,13 @@ def command_tcc(args: argparse.Namespace) -> int:
     require_runner()
     require_real(args)
     tools = Tools()
+    if tools.terminal_running():
+        raise ProbeError("Terminal is already running: tcc-probe needs a Terminal that it starts itself, "
+                         "so the dialogs it sees are its own")
+    siblings = sorted(path.name for path in args.out.parent.iterdir()) if args.out.parent.is_dir() else []
+    facts: Dict[str, Any] = {"terminal_running_at_start": False, "siblings_at_start": siblings}
     reset = subprocess.run(["/usr/bin/tccutil", "reset", "AppleEvents", DOMAIN], capture_output=True, text=True)
-    facts: Dict[str, Any] = {"reset": {"rc": reset.returncode, "out": (reset.stdout + reset.stderr).strip()}}
+    facts["reset"] = {"rc": reset.returncode, "out": (reset.stdout + reset.stderr).strip()}
     directory = args.out / "session"
     session = Session(directory, tools, SystemEventsKeys(directory, tools))
     scripts = Scripts(directory, tools, ["agent"])
@@ -1900,10 +1907,13 @@ def run_focus(out: Path, tools: Tools, session: Session, control: Any, prefs: An
     try:
         with interruptible():
             window = shell_window(session)
-            control.focus(window.tty, window_title(window.number))
+            write_document(document, renamed(source, name), tools)
+            focus = control.focus(window.tty, window_title(window.number))
+            facts["focus"] = answer_facts(focus)
+            if not focus.ok:
+                raise ProbeError("Terminal would not bring the probe window forward: %s" % (focus.err or "no answer"))
             time.sleep(0.5)
             mark = len(window.lines())
-            write_document(document, renamed(source, name), tools)
             tools.open_in_terminal(document)
             facts["typing"] = session.keys.run("type", typing_script(markers, 0.4), 30.0)
             import_tty = wait_for_tab(control, name, 10.0)
@@ -1939,8 +1949,14 @@ def command_focus(args: argparse.Namespace) -> int:
     tools = Tools()
     directory = args.out / "session"
     session = Session(directory, tools, SystemEventsKeys(directory, tools))
-    control = TerminalControl(Scripts(directory, tools, ["harness"]))
-    facts = run_focus(args.out, tools, session, control, Preferences(tools))
+    scripts = Scripts(directory, tools, ["agent", "harness"], first_timeout=FOCUS_LIMIT, timeout=FOCUS_LIMIT, grace=FOCUS_GRACE)
+    control = TerminalControl(scripts)
+    try:
+        session.start_agent(scripts)
+        facts = run_focus(args.out, tools, session, control, Preferences(tools))
+    finally:
+        with shielded():
+            session.stop_agent(control)
     sys.stdout.write(json.dumps(facts, indent=1, sort_keys=True, default=str) + "\n")
     return 0
 

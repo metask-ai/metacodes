@@ -1329,6 +1329,7 @@ class ProductTerminal:
         self.fail_type = False
         self.fail_delete = False
         self.refuse_restore = False
+        self.refuse_focus = False
         self.refuse_select = False
         self.refuse_export: set = set()
         self.counter = 0
@@ -1556,6 +1557,8 @@ class ProductControl:
         return self.fake.inventory()
 
     def focus(self, tty: str, title: str) -> probe.Answer:
+        if self.fake.refuse_focus:
+            return probe.Answer(False, "", "refused for the test", 0.0, False, "harness")
         self.fake.front = tty
         return probe.Answer(True, "ok", "", 0.0, False, "harness")
 
@@ -1762,6 +1765,55 @@ class ProductFlowTest(unittest.TestCase):
         self.assertEqual(len(self.prefs.replaced), 1)
         self.assertIn("rolled back with defaults import", "\n".join(facts["problems"]))
 
+    def test_the_focus_probe_asks_terminal_from_inside_it_within_a_bounded_time(self) -> None:
+        calls: List[str] = []
+        captured: Dict[str, Any] = {}
+
+        def fake_start(self_session: Any, scripts: Any) -> bool:
+            calls.append("start_agent")
+            captured["scripts"] = scripts
+            return True
+
+        def fake_run(out: Path, tools: Any, session: Any, control: Any, prefs: Any) -> Dict[str, Any]:
+            calls.append("run_focus")
+            captured["control"] = control
+            return {}
+
+        def fake_stop(self_session: Any, control: Any, final: Any = None) -> str:
+            calls.append("stop_agent")
+            return "closes itself"
+
+        self.build(ROUTE_DRY)
+        with mock.patch.object(probe, "require_macos"), mock.patch.object(probe, "require_runner"), \
+                mock.patch.object(probe, "require_real"), mock.patch.object(probe, "Tools", lambda: self.tools), \
+                mock.patch.object(probe.Session, "start_agent", fake_start), \
+                mock.patch.object(probe.Session, "stop_agent", fake_stop), \
+                mock.patch.object(probe, "run_focus", fake_run), mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(probe.main(["focus-probe", "--real-terminal", "--out", str(self.out)]), 0)
+        self.assertEqual(calls, ["start_agent", "run_focus", "stop_agent"])
+        scripts = captured["control"].scripts
+        self.assertEqual(scripts.origins, ["agent", "harness"])
+        self.assertLessEqual(scripts.first_timeout + scripts.grace, probe.FOCUS_LIMIT + probe.FOCUS_GRACE)
+
+    def test_a_focus_refused_on_its_first_call_removes_its_description_file_and_window(self) -> None:
+        self.build(ROUTE_DRY)
+        self.fake.refuse_focus = True
+        written: List[Path] = []
+        original = probe.write_document
+
+        def recording(path: Path, profile: Dict[str, Any], tools: Any) -> None:
+            original(path, profile, tools)
+            written.append(path)
+
+        with mock.patch.object(probe, "write_document", recording):
+            with self.assertRaisesRegex(probe.ProbeError, "would not bring the probe window forward"):
+                probe.run_focus(self.out, self.tools, self.session, self.control, self.prefs)
+        self.assertEqual(len(written), 1)
+        self.assertFalse(written[0].exists())
+        self.assertEqual(sorted(self.fake.profiles), ["Basic"])
+        self.assert_no_tabs_open()
+        self.assertTrue((self.out / "focus.json").exists())
+
     def test_focus_probe_leaves_no_window_profile_or_document_when_the_run_fails(self) -> None:
         self.build(ROUTE_DRY)
         self.fake.fail_type = True
@@ -1774,6 +1826,51 @@ class ProductFlowTest(unittest.TestCase):
 
 
 PLAIN_HEX_FOR_TEST = "0d"
+
+
+class TccOrderTest(unittest.TestCase):
+    def test_the_tcc_probe_refuses_to_run_while_terminal_is_already_running(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "bin").mkdir()
+            fake = ProductTerminal(root / "bin", root / "out", LEGACY_DRY)
+            fake.running = True
+            with mock.patch.object(probe, "require_macos"), mock.patch.object(probe, "require_runner"), \
+                    mock.patch.object(probe, "Tools", lambda: ProductTools(fake)), \
+                    mock.patch.object(probe.subprocess, "run") as run:
+                self.assertEqual(probe.main(["tcc-probe", "--real-terminal", "--out", str(root / "out" / "tcc")]), 2)
+            run.assert_not_called()
+
+    def test_the_tcc_probe_records_the_steps_that_ran_before_it(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "fresh").mkdir()
+            (root / "bin").mkdir()
+            fake = ProductTerminal(root / "bin", root / "out", LEGACY_DRY)
+            fake.running = False
+            done = subprocess.CompletedProcess([], 0, "Successfully reset", "")
+
+            def tccutil_only(argv: Any, **kwargs: Any) -> Any:
+                if argv[0] != "/usr/bin/tccutil":
+                    raise AssertionError("only tccutil may run here: %r" % (argv,))
+                return done
+
+            with mock.patch.object(probe, "require_macos"), mock.patch.object(probe, "require_runner"), \
+                    mock.patch.object(probe, "Tools", lambda: ProductTools(fake)), \
+                    mock.patch.object(probe.Session, "start_agent", lambda self, scripts: False), \
+                    mock.patch.object(probe.subprocess, "run", tccutil_only), \
+                    mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(probe.main(["tcc-probe", "--real-terminal", "--out", str(root / "tcc")]), 0)
+            recorded = read_json_file(root / "tcc" / "tcc.json")
+            self.assertEqual(recorded["siblings_at_start"], ["bin", "fresh"])
+            self.assertFalse(recorded["terminal_running_at_start"])
+            self.assertEqual(recorded["reset"]["rc"], 0)
+
+    def test_the_workflow_runs_the_tcc_probe_before_any_other_probe_opens_terminal(self) -> None:
+        text = (Path(probe.__file__).resolve().parents[1] / ".github" / "workflows" / "apple-terminal-keys.yml").read_text(encoding="utf-8")
+        tcc = text.index("tcc-probe --real-terminal")
+        for launcher in ("probe --key", "reload-experiment", "focus-probe", "product-check"):
+            self.assertLess(tcc, text.index(launcher), launcher)
 
 
 class RollbackProblemTest(unittest.TestCase):
