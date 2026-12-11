@@ -373,7 +373,7 @@ repository may carry, and the flow is PKCE for a public client.
   built-in REPL) show the prompt while the servers connect; the footer
   reads `connecting to MCP servers (n/total)`. The first thing that sends a
   request (a message, a `/skill`, `/init` and the other prompt commands,
-  `/btw`, `/recap` (built-in interface only), cron and `/loop` turns) waits until every server has
+  `/btw`, `/recap` (not in `metacodes-tui`), cron and `/loop` turns) waits until every server has
   reported (the spinner reads `Connecting to MCP servers`; Esc or
   Ctrl+C stops waiting and the turn does not start), and only then are the
   tools registered and the tool list and system prompt built — once, so what
