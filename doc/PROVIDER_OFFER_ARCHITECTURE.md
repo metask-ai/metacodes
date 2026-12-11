@@ -1517,9 +1517,11 @@ omission — and none of them is an acceptance criterion of the issue.
 
 - **Defined providers while a session runs.** The host reads
   `custom_providers` once, when it starts; `metacodes providers` changes apply
-  from the next start, and `/providers refresh` re-reads only `provider_catalogs` in the built-in interface (`metacodes-tui` re-reads Metask's and OpenRouter's lists)
-  `provider_catalogs`. Re-adopting definitions live would free strings a
-  running route may still borrow.
+  from the next start, and `/providers refresh` never re-reads
+  `custom_providers`: in the built-in interface it re-reads OpenRouter's list
+  and `provider_catalogs`, in `metacodes-tui` Metask's and OpenRouter's lists.
+  Re-adopting definitions live would free strings a running route may still
+  borrow.
 
 - **Reviewed protocol extensions (P2).** A genuinely novel wire format needs a
   signed adapter reference, which needs review and signing infrastructure. The
