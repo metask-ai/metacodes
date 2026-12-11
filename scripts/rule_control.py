@@ -1350,7 +1350,7 @@ def observe_build_test_throughput(repo: Path) -> Observation:
             marker in sources["runner"]
             for marker in (
                 "std.testing.allocator_instance = .{}",
-                "std.testing.io_instance = .init",
+                'std.testing.io_instance = @import("platform").signal.threadedIo',
                 "std.testing.io_instance.deinit()",
                 "std.testing.allocator_instance.deinit() == .leak",
             )

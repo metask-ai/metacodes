@@ -44,7 +44,6 @@ GENERATED_TREES = {
 SKIPPED_DIRS = THIRD_PARTY_DIRS | GENERATED_DIRS
 # Also catches `const Threaded = std.Io.Threaded;` followed by `Threaded.init(`.
 DIRECT_INIT = re.compile(r"\bThreaded\s*\.\s*init\s*\(")
-# The test runners assign their per-test instance with a result-location `.init`.
 TEST_INSTANCE_INIT = re.compile(r"\bio_instance\s*=\s*\.init\s*\(")
 
 
