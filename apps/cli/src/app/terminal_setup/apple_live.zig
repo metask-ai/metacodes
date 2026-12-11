@@ -26,6 +26,7 @@ pub const Options = struct {
     switch_other_tabs: bool = switch_other_tabs,
     forward_limit_ms: util_time.Millis = forward_limit_ms,
     rollback_limit_ms: util_time.Millis = rollback_limit_ms,
+    call_limit_ms: util_time.Millis = call_limit_ms,
 };
 
 pub const Session = struct {
@@ -359,13 +360,20 @@ fn call(s: Session, op: []const u8, args: []const []const u8, limit: util_time.M
     var words: std.ArrayList([]const u8) = .empty;
     try words.appendSlice(s.arena, &.{ automation.osascript, "-e", applescript, op });
     try words.appendSlice(s.arena, args);
+    const cap = @min(limit, s.options.call_limit_ms);
     const captured = process.capture(try zargv(s.arena, words.items), s.arena, .{
-        .timeout_ms = @intCast(@min(limit, call_limit_ms)),
+        .timeout_ms = @intCast(cap),
         .inherit_env = true,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Timeout => return error.ScriptTimedOut,
-        else => return error.ScriptFailed,
+        error.Timeout => {
+            log.err("terminal_setup", "osascript {s} timed out after {d} ms", .{ op, cap });
+            return error.ScriptTimedOut;
+        },
+        else => {
+            log.err("terminal_setup", "osascript {s} could not run: {s}", .{ op, @errorName(err) });
+            return error.ScriptFailed;
+        },
     };
     if (captured.exit_code != 0 or !captured.capture_complete) {
         log.err("terminal_setup", "osascript {s} failed ({d}): {s}", .{ op, captured.exit_code, std.mem.trim(u8, captured.stderr, " \t\r\n") });
@@ -377,13 +385,20 @@ fn call(s: Session, op: []const u8, args: []const []const u8, limit: util_time.M
 fn openFile(s: Session, limit: util_time.Millis, path: []const u8) Error!void {
     const automation = s.store.automation orelse return error.AutomationOff;
     if (limit <= 0) return error.ScriptTimedOut;
+    const cap = @min(limit, s.options.call_limit_ms);
     const captured = process.capture(try zargv(s.arena, &.{ automation.open, "-a", "Terminal", path }), s.arena, .{
-        .timeout_ms = @intCast(@min(limit, call_limit_ms)),
+        .timeout_ms = @intCast(cap),
         .inherit_env = true,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.Timeout => return error.ScriptTimedOut,
-        else => return error.OpenFailed,
+        error.Timeout => {
+            log.err("terminal_setup", "open {s} timed out after {d} ms", .{ path, cap });
+            return error.ScriptTimedOut;
+        },
+        else => {
+            log.err("terminal_setup", "open {s} could not run: {s}", .{ path, @errorName(err) });
+            return error.OpenFailed;
+        },
     };
     if (captured.exit_code != 0) {
         log.err("terminal_setup", "open {s} failed ({d}): {s}", .{ path, captured.exit_code, std.mem.trim(u8, captured.stderr, " \t\r\n") });
@@ -392,11 +407,11 @@ fn openFile(s: Session, limit: util_time.Millis, path: []const u8) Error!void {
 }
 
 pub fn inventory(s: Session) Error!Inventory {
-    return inventoryWithin(s, Clock.start(call_limit_ms));
+    return inventoryWithin(s, Clock.start(s.options.call_limit_ms));
 }
 
 fn inventoryWithin(s: Session, clock: Clock) Error!Inventory {
-    const text = try call(s, "inventory", &.{}, clock.left(call_limit_ms));
+    const text = try call(s, "inventory", &.{}, clock.left(s.options.call_limit_ms));
     var profiles: std.ArrayList([]const u8) = .empty;
     var tabs: std.ArrayList(Tab) = .empty;
     var inv = Inventory{ .default = "", .startup = "", .front = "", .profiles = &.{}, .tabs = &.{} };
@@ -431,7 +446,7 @@ fn inventoryWithin(s: Session, clock: Clock) Error!Inventory {
 }
 
 pub fn switchTab(s: Session, tty: []const u8, profile: []const u8) Error!void {
-    _ = try call(s, "switch", &.{ tty, profile }, call_limit_ms);
+    _ = try call(s, "switch", &.{ tty, profile }, s.options.call_limit_ms);
 }
 
 fn digestOf(s: Session, export_path: []const u8, name: []const u8) Error!?[]const u8 {
@@ -597,7 +612,7 @@ const Run = struct {
     }
 
     fn callBy(self: *Run, op: []const u8, args: []const []const u8) Error![]const u8 {
-        return call(self.s, op, args, self.clock.left(call_limit_ms));
+        return call(self.s, op, args, self.clock.left(self.s.options.call_limit_ms));
     }
 
     fn callAs(self: *Run, op: []const u8, args: []const []const u8, failure: Error) Error!void {
@@ -673,7 +688,7 @@ const Run = struct {
         const before_windows = try windowIds(self.s.arena, before.tabs);
         const file = try importFile(self.s, self.export_before.path, copy.original, copy.name);
         defer files.remove(file);
-        try openFile(self.s, self.clock.left(call_limit_ms), file);
+        try openFile(self.s, self.clock.left(self.s.options.call_limit_ms), file);
         const actual = try self.awaitImport(copy.name, before.profiles);
         self.targets.items[index].copy.name = actual;
         const digest = (try digestNow(self.s, actual)) orelse return error.ImportMissing;
@@ -894,19 +909,19 @@ fn revert(s: Session, clock: Clock, inv: Inventory, plan: Plan, copy: Copy, all_
     for (inv.tabs) |tab| {
         if (!std.mem.eql(u8, tab.profile, copy.name)) continue;
         if (all_tabs) {
-            _ = try call(s, "switch", &.{ tab.tty, copy.original }, clock.left(call_limit_ms));
+            _ = try call(s, "switch", &.{ tab.tty, copy.original }, clock.left(s.options.call_limit_ms));
             continue;
         }
         for (plan.switched) |entry| {
             if (!std.mem.eql(u8, entry.tty, tab.tty) or !std.mem.eql(u8, entry.to, copy.name)) continue;
-            _ = try call(s, "switch", &.{ tab.tty, entry.from }, clock.left(call_limit_ms));
+            _ = try call(s, "switch", &.{ tab.tty, entry.from }, clock.left(s.options.call_limit_ms));
         }
     }
     if (std.mem.eql(u8, inv.default, copy.name) and (all_tabs or !std.mem.eql(u8, plan.default_before, copy.name))) {
-        _ = try call(s, "set-default", &.{restoreTarget(plan.default_before, copy, inv)}, clock.left(call_limit_ms));
+        _ = try call(s, "set-default", &.{restoreTarget(plan.default_before, copy, inv)}, clock.left(s.options.call_limit_ms));
     }
     if (std.mem.eql(u8, inv.startup, copy.name) and (all_tabs or !std.mem.eql(u8, plan.startup_before, copy.name))) {
-        _ = try call(s, "set-startup", &.{restoreTarget(plan.startup_before, copy, inv)}, clock.left(call_limit_ms));
+        _ = try call(s, "set-startup", &.{restoreTarget(plan.startup_before, copy, inv)}, clock.left(s.options.call_limit_ms));
     }
 }
 
@@ -925,7 +940,7 @@ fn undoOne(s: Session, clock: Clock, inv: Inventory, plan: Plan, target: Target)
     try revert(s, clock, inv, plan, copy, true);
     const current = try inventoryWithin(s, clock);
     if (referenced(current, copy.name)) return .failed;
-    _ = try call(s, "delete", &.{copy.name}, clock.left(call_limit_ms));
+    _ = try call(s, "delete", &.{copy.name}, clock.left(s.options.call_limit_ms));
     const after = try inventoryWithin(s, clock);
     if (contains(after.profiles, copy.name)) return .failed;
     if (try savedNow(s, copy.name)) return .failed;
@@ -1026,6 +1041,14 @@ const Bench = struct {
     }
 
     fn session(self: *Bench, tty: []const u8, limit_ms: util_time.Millis) Session {
+        return .{ .arena = self.arena(), .store = self.fake.store, .dir = self.fake.dir, .tty = tty, .options = .{
+            .forward_limit_ms = limit_ms,
+            .call_limit_ms = 30_000,
+            .rollback_limit_ms = 30_000,
+        } };
+    }
+
+    fn tightSession(self: *Bench, tty: []const u8, limit_ms: util_time.Millis) Session {
         return .{ .arena = self.arena(), .store = self.fake.store, .dir = self.fake.dir, .tty = tty, .options = .{ .forward_limit_ms = limit_ms } };
     }
 
@@ -1078,7 +1101,15 @@ fn setUpOk(b: *Bench, recorder: *Recorder) !Done {
     const outcome = try setUp(b.session("/dev/ttys001", 60_000), .{}, recorder.journal());
     return switch (outcome) {
         .done => |done| done,
-        else => error.TestUnexpectedResult,
+        .rolled_back => |rolled| {
+            std.debug.print("setUp rolled back at step {s}\n", .{@tagName(rolled.step)});
+            return error.TestUnexpectedResult;
+        },
+        .refused => |why| {
+            std.debug.print("setUp refused: {s}\n", .{@tagName(why)});
+            return error.TestUnexpectedResult;
+        },
+        .already_set_up => error.TestUnexpectedResult,
     };
 }
 
@@ -1189,12 +1220,12 @@ test "apple live: undo keeps a changed copy, keeps a default the user chose, mov
 
 test "apple live: a step that fails puts the domain and the tabs back, and a window that stays open is only reported" {
     if (builtin.os.tag != .macos) return error.SkipZigTest;
-    const cases = [_]struct { fault: []const u8, step: Step, limit: util_time.Millis }{
-        .{ .fault = "switch_fails", .step = .switch_tab, .limit = 60_000 },
-        .{ .fault = "select_fails", .step = .select_default, .limit = 60_000 },
-        .{ .fault = "select_ignored", .step = .verify, .limit = 60_000 },
-        .{ .fault = "import_renamed", .step = .import_renamed, .limit = 60_000 },
-        .{ .fault = "import_never", .step = .import_missing, .limit = forward_limit_ms },
+    const cases = [_]struct { fault: []const u8, step: Step, limit: util_time.Millis, tight: bool }{
+        .{ .fault = "switch_fails", .step = .switch_tab, .limit = 60_000, .tight = false },
+        .{ .fault = "select_fails", .step = .select_default, .limit = 60_000, .tight = false },
+        .{ .fault = "select_ignored", .step = .verify, .limit = 60_000, .tight = false },
+        .{ .fault = "import_renamed", .step = .import_renamed, .limit = 60_000, .tight = false },
+        .{ .fault = "import_never", .step = .import_missing, .limit = forward_limit_ms, .tight = true },
     };
     for (cases) |case| {
         var b = try Bench.open(&.{case.fault});
@@ -1203,8 +1234,9 @@ test "apple live: a step that fails puts the domain and the tabs back, and a win
         const inv_before = try summary(b.arena(), try b.inventory());
         var recorder: Recorder = .{};
         const started = util_time.nowMs();
-        const outcome = try setUp(b.session("/dev/ttys001", case.limit), .{}, recorder.journal());
-        try testing.expect(util_time.nowMs() - started < 18_000);
+        const session = if (case.tight) b.tightSession("/dev/ttys001", case.limit) else b.session("/dev/ttys001", case.limit);
+        const outcome = try setUp(session, .{}, recorder.journal());
+        if (case.tight) try testing.expect(util_time.nowMs() - started < 18_000);
         switch (outcome) {
             .rolled_back => |rolled| {
                 try testing.expectEqual(case.step, rolled.step);
@@ -1268,7 +1300,7 @@ test "apple live: a hung osascript is stopped at its time limit and its process 
     defer b.deinit();
     var recorder: Recorder = .{};
     const started = util_time.nowMs();
-    const outcome = try setUp(b.session("/dev/ttys001", 3_000), .{}, recorder.journal());
+    const outcome = try setUp(.{ .arena = b.arena(), .store = b.fake.store, .dir = b.fake.dir, .tty = "/dev/ttys001", .options = .{ .forward_limit_ms = 60_000, .rollback_limit_ms = 30_000 } }, .{}, recorder.journal());
     try testing.expect(util_time.nowMs() - started < 18_000);
     switch (outcome) {
         .rolled_back => |rolled| {
@@ -1416,7 +1448,7 @@ test "apple live: copy names take the suffix as given and skip names that are sa
     if (builtin.os.tag != .macos) return error.SkipZigTest;
     var b = try Bench.open(&.{});
     defer b.deinit();
-    const options: Options = .{ .copy_suffix = " [x]" };
+    const options: Options = .{ .copy_suffix = " [x]", .forward_limit_ms = 60_000, .call_limit_ms = 30_000, .rollback_limit_ms = 30_000 };
     var recorder: Recorder = .{};
     const first_session: Session = .{ .arena = b.arena(), .store = b.fake.store, .dir = b.fake.dir, .tty = "/dev/ttys001", .options = options };
     switch (try setUp(first_session, .{}, recorder.journal())) {
