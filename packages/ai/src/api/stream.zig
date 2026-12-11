@@ -723,12 +723,7 @@ pub const WebSearchResultEvent = struct {
     content_json: []u8, // owned(原始 content 数组字符串,可能为 "[]")
 };
 
-pub const UsageDelta = struct {
-    input_tokens: u64 = 0,
-    output_tokens: u64 = 0,
-    cache_read_input_tokens: u64 = 0,
-    cache_creation_input_tokens: u64 = 0,
-};
+pub const UsageDelta = @import("metacodes-base").util.token_counts.UsageDelta;
 
 pub const UsageReport = struct {
     input_tokens: u64 = 0,

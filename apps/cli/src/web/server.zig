@@ -58,7 +58,7 @@ const net = @import("platform").net;
 const web_surface = @import("metacodes-base").util.http_surface;
 const http = @import("metacodes-base").util.http;
 const util_json = @import("metacodes-base").util.json;
-const SessionId = @import("metacodes-internal").core.session_id.SessionId;
+const SessionId = @import("metacodes-base").util.session_id.SessionId;
 const wire = @import("metacodes-internal").core.protocol.wire;
 
 const EventJournal = journal_mod.EventJournal;
