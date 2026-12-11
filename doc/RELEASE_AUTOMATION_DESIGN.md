@@ -561,6 +561,36 @@ python3 scripts/npm_publish.py publish --packages /tmp/npm-out --manual
 
 For the CLI, `--tag X.Y.Z` and `--product metacodes`.
 
+### Stage C″ — CDN publish (`scripts/cdn_publish.py`, run by the owner)
+
+`release.yml` stages the CloudBase bundle in the `publish` job, after `release_sums.py` and before the draft is created. `cdn_publish.py stage` checks the five CLI archives, their `.sha256` sidecars and `SHA256SUMS`, copies `scripts/install.sh` and `scripts/install.ps1` at the tag (LF only), writes `v<version>/` (exactly 13 files) and `metacodes/latest.txt`, and uploads both as the workflow artifact `metacodes-cdn-<version>` (90 days). The `npm-stage` job runs the same staging on every `metacodes` run (`release_sums.py` first), so a dry run rehearses it. GitHub holds no cloud credential; the upload happens only on the owner's Mac.
+
+The release job's summary prints the owner's one-line command. The owner publishes the GitHub draft first, then runs, from a metacodes checkout:
+
+```sh
+python3 scripts/cdn_publish.py publish 0.18.2
+```
+
+Options: `--dry-run` (checks and prints the plan, runs nothing), `--allow-rollback`, `--bootstrap` (first publish when the live CDN has no `latest.txt`), `--from-release` (rebuild the bundle from the published assets when the CI artifact has expired), `--site-repo` (default `/Users/boyang/orca/metacode-site`). Each step fails closed:
+
+1. **GitHub**: the Release for the tag exists, is neither a draft nor a prerelease, its tag is the version, and the tag peels to a commit.
+2. **Live CDN**: `metacode.metask-ai.com/metacodes/latest.txt` is `format=1`. A version older than the live one is refused (`OlderThanLiveCdn`) unless `--allow-rollback`; the same version is an idempotent rerun.
+3. **Bundle**: the artifact of a `release.yml` run on that commit (or `--from-release`). Every archive, `SHA256SUMS`, sidecar and installer must match the published Release's assets and the tag's `scripts/install.{sh,ps1}`. `latest.txt` takes the Release's UTC publish date.
+4. **Site checkout**: a clean git checkout with `.release/` git-ignored. When a change is needed, no `cdn-publish/<version>` branch may already exist.
+5. **Phase 1, CDN downloads**: `npx -y -p @cloudbase/cli@3.8.3 tcb hosting deploy` uploads `v<version>/` to `downloads/metacodes/v<version>`. Every file is then read back from `downloads.metask-ai.com` and must match byte for byte; an HTML fallback page or any mismatch stops here, before `latest.txt` is touched.
+6. **Phase 2, `latest.txt` last**: `metacodes/latest.txt` and the `data-release` version, date and link markers of `index.html` are committed on a new local branch `cdn-publish/<version>` (`data-release-notes` is left alone; the Chinese 本次更新 text is written by a person). The 17 files of `metacode-site/scripts/deploy.ps1` are staged under `.release/staging` and deployed with `tcb --config-file <site>/cloudbaserc.json app deploy --cwd . --force --yes`. The live `latest.txt`, homepage and installers are then checked, three tries five seconds apart.
+
+The script never pushes the site repository. It prints the next steps: push `cdn-publish/<version>`, open the PR to `shuzuan-org/metacode-site`, and write the 本次更新 text. A rerun after any failure is safe: an unchanged site makes no commit, and the uploads are overwritten with the same bytes.
+
+**Release checklist (owner):**
+
+- [ ] `release.yml` finished for the tag, and its summary shows the publish command.
+- [ ] A person published the GitHub draft release `<version>`.
+- [ ] `python3 scripts/cdn_publish.py publish <version> --dry-run` printed the expected plan.
+- [ ] `python3 scripts/cdn_publish.py publish <version>` finished and printed the verified line.
+- [ ] The printed `cdn-publish/<version>` branch is pushed and its PR to `shuzuan-org/metacode-site` is open, with the 本次更新 text.
+- [ ] A release is **not out for users** until the publish command has finished: `metacodes update`, the startup notice and `install.sh` read the CloudBase CDN, which names the previous release until then.
+
 ### Stage D — reopen development (`scripts/release_cut.py --reopen`)
 
 For the same recursion-guard reason as stage A, the reopen PR is opened by the
@@ -755,6 +785,10 @@ further PRs. The branch is kept, not deleted, so its commits stay reachable.
 | `.github/workflows/agentcore-dev.yml` (new, §2b) | a development bundle for every `main` and `release/X.Y` commit, fetched back by its lock and linked |
 | `scripts/release_cut.py --maintenance` (§4) | open a `release/X.Y` maintenance line, reopened and carrying `agentcore-dev.yml` |
 | `scripts/agentcore_release.py` `lock`, `fetch-bundle` (§2b) | the lock entry; download, verify and unpack a locked bundle, then optionally link the consumer fixture |
+| `scripts/cdn_publish.py` (new, Stage C″) | `stage` (in `release.yml`: the CloudBase bundle and its artifact) and `publish` (the owner's command: GitHub and live checks, two upload phases, the site commit) |
+| `scripts/tests/test_cdn_publish.py` (new) | stage determinism and refusals; `publish` against a loopback CDN and a temporary site repository, with fake `npx` and `gh` on PATH (refusals, hash mismatches, phase-1 failure, idempotent rerun); `test:cdn-publish` in `test:units` |
+| `.github/workflows/release.yml` | `publish` stages and uploads `metacodes-cdn-<version>` and summarises the owner's command; `npm-stage` rehearses the staging |
+| `build/checks.zig` | `test:cdn-publish` step, a dependency of `test:units` |
 
 ## 9. Gaps in the current mechanism this design closes
 

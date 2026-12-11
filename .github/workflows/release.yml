@@ -643,6 +643,12 @@ jobs:
         run: python3 scripts/npm_publish.py stage --product "$RELEASE_PRODUCT" --dist "$RUNNER_TEMP/dist" --work "$RUNNER_TEMP/npm-work" --out "$RUNNER_TEMP/npm"
       - name: npm checks every package without publishing
         run: python3 scripts/npm_publish.py publish --packages "$RUNNER_TEMP/npm" --dry-run
+      - name: CDN bundle rehearsal (metacodes)
+        if: needs.release-source.outputs.product == 'metacodes'
+        run: |
+          set -euo pipefail
+          python3 scripts/release_sums.py "$RUNNER_TEMP/dist" "$RELEASE_REF"
+          python3 scripts/cdn_publish.py stage --version "$RELEASE_REF" --dist "$RUNNER_TEMP/dist" --repo-root . --out "$RUNNER_TEMP/cdn"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: npm-packages
@@ -711,6 +717,18 @@ jobs:
         run: python3 scripts/agentcore_release.py verify-dist --product "$RELEASE_PRODUCT" --dist "$RUNNER_TEMP/dist" --published-sums "$RUNNER_TEMP/published"
       - name: SHA256SUMS over every archive
         run: python3 scripts/release_sums.py "$RUNNER_TEMP/dist" "$RELEASE_REF"
+      - name: CDN bundle for the owner's publish command
+        if: env.RELEASE_PRODUCT == 'metacodes'
+        run: python3 scripts/cdn_publish.py stage --version "$RELEASE_REF" --dist "$RUNNER_TEMP/dist" --repo-root . --out "$RUNNER_TEMP/cdn"
+      - name: Upload the CDN bundle
+        if: env.RELEASE_PRODUCT == 'metacodes'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: metacodes-cdn-${{ env.RELEASE_REF }}
+          path: ${{ runner.temp }}/cdn/*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
       - name: Release notes from CHANGELOG.md (sdk/CHANGELOG.md for AgentCore)
         run: python3 scripts/release_notes.py "$RELEASE_REF" > "$RUNNER_TEMP/notes.md"
       - name: Release title
@@ -745,6 +763,23 @@ jobs:
               --notes-file "$RUNNER_TEMP/notes.md" \
               "$RUNNER_TEMP"/dist/*
           fi
+      - name: The owner's CDN publish command
+        if: env.RELEASE_PRODUCT == 'metacodes'
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "### Owner: publish ${RELEASE_REF} to the CDN"
+            echo
+            echo "1. Publish the GitHub draft release \`${RELEASE_REF}\` (Publish release on the draft)."
+            echo "2. On the Mac, from a metacodes checkout, run this one command (it needs gh, npx and a CloudBase login):"
+            echo
+            echo '```sh'
+            echo "python3 scripts/cdn_publish.py publish ${RELEASE_REF}"
+            echo '```'
+            echo
+            echo "Users do not get ${RELEASE_REF} until step 2 has finished: \`metacodes update\` and install.sh read the CloudBase CDN, which still names the previous release until then."
+          } >> "$GITHUB_STEP_SUMMARY"
 
   npm:
     name: Publish npm packages
