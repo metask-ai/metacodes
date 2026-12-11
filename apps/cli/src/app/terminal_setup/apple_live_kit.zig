@@ -164,7 +164,7 @@ pub const fake_source =
     \\            number += 1
     \\        name = "%s %d" % (name, number)
     \\    if "import_renamed" in active:
-    \\        name = name + " renamed"
+    \\        name = "Renamed copy"
     \\    settings["name"] = name
     \\    data["Window Settings"][name] = settings
     \\    write_domain(state, data)

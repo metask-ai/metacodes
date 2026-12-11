@@ -193,6 +193,16 @@ pub const Record = struct {
     copies: []const Copy,
 };
 
+pub const Prior = struct {
+    copies: []const Copy = &.{},
+    default_before: []const u8 = "",
+    startup_before: []const u8 = "",
+};
+
+pub fn priorOf(record: Record) Prior {
+    return .{ .copies = record.copies, .default_before = record.default_before, .startup_before = record.startup_before };
+}
+
 pub const Journal = struct {
     context: *anyopaque,
     write_fn: *const fn (context: *anyopaque, record: Record) error{JournalFailed}!void,
@@ -464,8 +474,12 @@ fn addressable(name: []const u8) bool {
 }
 
 fn copyName(s: Session, original: []const u8, n: usize) Error![]const u8 {
-    if (n == 1) return std.fmt.allocPrint(s.arena, "{s}{s}", .{ original, s.options.copy_suffix });
-    return std.fmt.allocPrint(s.arena, "{s}{s} {d}", .{ original, s.options.copy_suffix, n });
+    const suffix = s.options.copy_suffix;
+    if (n == 1) return std.fmt.allocPrint(s.arena, "{s}{s}", .{ original, suffix });
+    if (suffix.len > 0 and suffix[suffix.len - 1] == ')') {
+        return std.fmt.allocPrint(s.arena, "{s}{s} {d})", .{ original, suffix[0 .. suffix.len - 1], n });
+    }
+    return std.fmt.allocPrint(s.arena, "{s}{s} {d}", .{ original, suffix, n });
 }
 
 fn freeCopyName(s: Session, inv: Inventory, prefs: apple.Prefs, prior: []const Copy, original: []const u8) Error![]const u8 {
@@ -567,6 +581,8 @@ const Run = struct {
     last: Inventory,
     default_before: []const u8,
     startup_before: []const u8,
+    default_record: []const u8,
+    startup_record: []const u8,
     changes: []const Change,
     targets: std.ArrayList(Target),
     untouched: []const Copy,
@@ -602,8 +618,8 @@ const Run = struct {
         try self.journal.write(.{
             .complete = complete,
             .tab_tty = self.s.tty,
-            .default_before = self.default_before,
-            .startup_before = self.startup_before,
+            .default_before = self.default_record,
+            .startup_before = self.startup_record,
             .copies = try self.allCopies(),
         });
     }
@@ -659,8 +675,9 @@ const Run = struct {
         defer files.remove(file);
         try openFile(self.s, self.clock.left(call_limit_ms), file);
         const actual = try self.awaitImport(copy.name, before.profiles);
+        self.targets.items[index].copy.name = actual;
         const digest = (try digestNow(self.s, actual)) orelse return error.ImportMissing;
-        self.targets.items[index].copy = .{ .name = actual, .original = copy.original, .digest = digest };
+        self.targets.items[index].copy.digest = digest;
         try self.writeJournal(false);
         try self.closeImported(actual, before_windows);
         try self.raiseOurs();
@@ -743,8 +760,9 @@ fn stepOf(err: Error) Step {
     };
 }
 
-pub fn setUp(s: Session, prior: []const Copy, journal: Journal) Error!Outcome {
+pub fn setUp(s: Session, prior_state: Prior, journal: Journal) Error!Outcome {
     if (s.store.automation == null) return .{ .refused = .automation_off };
+    const prior = prior_state.copies;
     const clock = Clock.start(s.options.forward_limit_ms);
     try util_fs.mkdirParents(try std.fmt.allocPrint(s.arena, "{s}/{s}", .{ s.dir, import_dir }));
     const inv = inventoryWithin(s, clock) catch |err| switch (err) {
@@ -798,6 +816,8 @@ pub fn setUp(s: Session, prior: []const Copy, journal: Journal) Error!Outcome {
         .last = inv,
         .default_before = inv.default,
         .startup_before = inv.startup,
+        .default_record = persisted(inv.default, prior, prior_state.default_before),
+        .startup_record = persisted(inv.startup, prior, prior_state.startup_before),
         .changes = changes.items,
         .targets = targets,
         .untouched = untouched.items,
@@ -815,12 +835,19 @@ pub fn setUp(s: Session, prior: []const Copy, journal: Journal) Error!Outcome {
         .record = .{
             .complete = true,
             .tab_tty = s.tty,
-            .default_before = inv.default,
-            .startup_before = inv.startup,
+            .default_before = run.default_record,
+            .startup_before = run.startup_record,
             .copies = try run.allCopies(),
         },
         .window_left_open = run.left_open,
     } };
+}
+
+fn persisted(current: []const u8, copies: []const Copy, before: []const u8) []const u8 {
+    for (copies) |copy| {
+        if (std.mem.eql(u8, copy.name, current)) return if (before.len > 0) before else copy.original;
+    }
+    return current;
 }
 
 fn rollback(s: Session, run: *Run, step: Step) Error!RolledBack {
@@ -837,17 +864,30 @@ fn rollback(s: Session, run: *Run, step: Step) Error!RolledBack {
     const journal_kept = if (run.journal.write(.{
         .complete = false,
         .tab_tty = s.tty,
-        .default_before = run.default_before,
-        .startup_before = run.startup_before,
+        .default_before = run.default_record,
+        .startup_before = run.startup_record,
         .copies = copies.items,
     })) |_| true else |_| false;
     return .{ .step = step, .undo = report, .journal_kept = journal_kept };
+}
+
+fn referenced(inv: Inventory, name: []const u8) bool {
+    if (std.mem.eql(u8, inv.default, name) or std.mem.eql(u8, inv.startup, name)) return true;
+    for (inv.tabs) |tab| {
+        if (std.mem.eql(u8, tab.profile, name)) return true;
+    }
+    return false;
 }
 
 fn modified(s: Session, copy: Copy) Error!bool {
     const stored = copy.digest orelse return false;
     const now = (try digestNow(s, copy.name)) orelse return true;
     return !std.mem.eql(u8, now, stored);
+}
+
+fn restoreTarget(before: []const u8, copy: Copy, inv: Inventory) []const u8 {
+    if (before.len > 0 and !std.mem.eql(u8, before, copy.name) and contains(inv.profiles, before)) return before;
+    return copy.original;
 }
 
 fn revert(s: Session, clock: Clock, inv: Inventory, plan: Plan, copy: Copy, all_tabs: bool) Error!void {
@@ -862,11 +902,11 @@ fn revert(s: Session, clock: Clock, inv: Inventory, plan: Plan, copy: Copy, all_
             _ = try call(s, "switch", &.{ tab.tty, entry.from }, clock.left(call_limit_ms));
         }
     }
-    if (std.mem.eql(u8, inv.default, copy.name) and plan.default_before.len > 0 and !std.mem.eql(u8, plan.default_before, copy.name)) {
-        _ = try call(s, "set-default", &.{plan.default_before}, clock.left(call_limit_ms));
+    if (std.mem.eql(u8, inv.default, copy.name) and (all_tabs or !std.mem.eql(u8, plan.default_before, copy.name))) {
+        _ = try call(s, "set-default", &.{restoreTarget(plan.default_before, copy, inv)}, clock.left(call_limit_ms));
     }
-    if (std.mem.eql(u8, inv.startup, copy.name) and plan.startup_before.len > 0 and !std.mem.eql(u8, plan.startup_before, copy.name)) {
-        _ = try call(s, "set-startup", &.{plan.startup_before}, clock.left(call_limit_ms));
+    if (std.mem.eql(u8, inv.startup, copy.name) and (all_tabs or !std.mem.eql(u8, plan.startup_before, copy.name))) {
+        _ = try call(s, "set-startup", &.{restoreTarget(plan.startup_before, copy, inv)}, clock.left(call_limit_ms));
     }
 }
 
@@ -883,6 +923,8 @@ fn undoOne(s: Session, clock: Clock, inv: Inventory, plan: Plan, target: Target)
         return if (changed) .kept_changed else .kept_no_original;
     }
     try revert(s, clock, inv, plan, copy, true);
+    const current = try inventoryWithin(s, clock);
+    if (referenced(current, copy.name)) return .failed;
     _ = try call(s, "delete", &.{copy.name}, clock.left(call_limit_ms));
     const after = try inventoryWithin(s, clock);
     if (contains(after.profiles, copy.name)) return .failed;
@@ -937,7 +979,7 @@ test "apple live: the default store refuses before anything can start osascript"
     const session: Session = .{ .arena = b.arena(), .store = .{ .domain = b.fake.domain }, .dir = b.fake.dir, .tty = "/dev/ttys001" };
     try testing.expectError(error.AutomationOff, inventory(session));
     var recorder: Recorder = .{};
-    const outcome = try setUp(session, &.{}, recorder.journal());
+    const outcome = try setUp(session, .{}, recorder.journal());
     try testing.expectEqual(Refusal.automation_off, outcome.refused);
     try testing.expectEqual(@as(usize, 0), recorder.writes);
     try testing.expect(!b.fake.callsExist(b.arena()));
@@ -1033,7 +1075,7 @@ fn tabProfile(inv: Inventory, tty: []const u8) []const u8 {
 const copy_name = "Basic (metacodes)";
 
 fn setUpOk(b: *Bench, recorder: *Recorder) !Done {
-    const outcome = try setUp(b.session("/dev/ttys001", 60_000), &.{}, recorder.journal());
+    const outcome = try setUp(b.session("/dev/ttys001", 60_000), .{}, recorder.journal());
     return switch (outcome) {
         .done => |done| done,
         else => error.TestUnexpectedResult,
@@ -1161,7 +1203,7 @@ test "apple live: a step that fails puts the domain and the tabs back, and a win
         const inv_before = try summary(b.arena(), try b.inventory());
         var recorder: Recorder = .{};
         const started = util_time.nowMs();
-        const outcome = try setUp(b.session("/dev/ttys001", case.limit), &.{}, recorder.journal());
+        const outcome = try setUp(b.session("/dev/ttys001", case.limit), .{}, recorder.journal());
         try testing.expect(util_time.nowMs() - started < 18_000);
         switch (outcome) {
             .rolled_back => |rolled| {
@@ -1206,7 +1248,7 @@ test "apple live: a merged import is put back when a later step fails" {
     var b = try Bench.open(&.{ "import_merges", "switch_fails_once" });
     defer b.deinit();
     var recorder: Recorder = .{};
-    const outcome = try setUp(b.session("/dev/ttys001", 60_000), &.{}, recorder.journal());
+    const outcome = try setUp(b.session("/dev/ttys001", 60_000), .{}, recorder.journal());
     switch (outcome) {
         .rolled_back => |rolled| {
             try testing.expectEqual(Step.switch_tab, rolled.step);
@@ -1226,7 +1268,7 @@ test "apple live: a hung osascript is stopped at its time limit and its process 
     defer b.deinit();
     var recorder: Recorder = .{};
     const started = util_time.nowMs();
-    const outcome = try setUp(b.session("/dev/ttys001", 3_000), &.{}, recorder.journal());
+    const outcome = try setUp(b.session("/dev/ttys001", 3_000), .{}, recorder.journal());
     try testing.expect(util_time.nowMs() - started < 18_000);
     switch (outcome) {
         .rolled_back => |rolled| {
@@ -1245,7 +1287,7 @@ test "apple live: an inventory that refuses changes nothing" {
     defer b.deinit();
     const domain_before = try b.fake.exportBytes(b.arena());
     var recorder: Recorder = .{};
-    const outcome = try setUp(b.session("/dev/ttys001", 60_000), &.{}, recorder.journal());
+    const outcome = try setUp(b.session("/dev/ttys001", 60_000), .{}, recorder.journal());
     try testing.expectEqual(Refusal.no_answer, outcome.refused);
     try testing.expectEqual(@as(usize, 0), recorder.writes);
     try testing.expectEqualStrings(domain_before, try b.fake.exportBytes(b.arena()));
@@ -1256,7 +1298,7 @@ test "apple live: a copy that cannot be deleted stays and the journal keeps it" 
     var b = try Bench.open(&.{ "switch_fails", "delete_fails" });
     defer b.deinit();
     var recorder: Recorder = .{};
-    const outcome = try setUp(b.session("/dev/ttys001", 60_000), &.{}, recorder.journal());
+    const outcome = try setUp(b.session("/dev/ttys001", 60_000), .{}, recorder.journal());
     switch (outcome) {
         .rolled_back => |rolled| {
             try testing.expectEqual(@as(usize, 1), rolled.undo.remaining.len);
@@ -1288,7 +1330,7 @@ test "apple live: a copy reused from an earlier run is never undone by a later r
     var recorder: Recorder = .{};
     const first = try setUpOk(&b, &recorder);
     try b.setFaults(&.{"switch_fails_once"});
-    const outcome = try setUp(b.session("/dev/ttys002", 60_000), first.record.copies, recorder.journal());
+    const outcome = try setUp(b.session("/dev/ttys002", 60_000), priorOf(first.record), recorder.journal());
     switch (outcome) {
         .rolled_back => |rolled| {
             try testing.expectEqual(Step.switch_tab, rolled.step);
@@ -1313,7 +1355,7 @@ test "apple live: a later set-up keeps copies it did not touch in the record" {
     const first = try setUpOk(&b, &recorder);
     try b.edit(&.{ "-replace", "Default Window Settings", "-string", "Pro" });
     try b.edit(&.{ "-replace", "Startup Window Settings", "-string", "Pro" });
-    switch (try setUp(b.session("/dev/ttys001", 60_000), first.record.copies, recorder.journal())) {
+    switch (try setUp(b.session("/dev/ttys001", 60_000), priorOf(first.record), recorder.journal())) {
         .done => |done| {
             try testing.expectEqual(@as(usize, 2), done.record.copies.len);
             try testing.expect(priorNamed(done.record.copies, copy_name));
@@ -1331,12 +1373,12 @@ test "apple live: a copy whose Shift+Return mapping was removed is not reused" {
     const first = try setUpOk(&b, &recorder);
     const key = (try apple.profileKeypath(b.arena(), copy_name, ".keyMapBoundKeys." ++ apple.shift_return)).?;
     try b.edit(&.{ "-remove", key });
-    const outcome = try setUp(b.session("/dev/ttys002", 60_000), first.record.copies, recorder.journal());
+    const outcome = try setUp(b.session("/dev/ttys002", 60_000), priorOf(first.record), recorder.journal());
     switch (outcome) {
         .done => |done| {
             const tab = tabProfile(try b.inventory(), "/dev/ttys002");
             try testing.expect(!std.mem.eql(u8, tab, copy_name));
-            try testing.expectEqualStrings("Basic (metacodes) 2", tab);
+            try testing.expectEqualStrings("Basic (metacodes 2)", tab);
             try testing.expectEqual(@as(usize, 3), done.record.copies.len);
         },
         else => return error.TestUnexpectedResult,
@@ -1363,7 +1405,7 @@ test "apple live: the command and run-as-shell settings decide whether a profile
     try testing.expectEqual(true, try commandSet(s, prefs, "Basic"));
 
     var recorder: Recorder = .{};
-    const outcome = try setUp(s, &.{}, recorder.journal());
+    const outcome = try setUp(s, .{}, recorder.journal());
     switch (outcome) {
         .refused => |why| try testing.expectEqual(Refusal.start_command, why),
         else => return error.TestUnexpectedResult,
@@ -1377,12 +1419,12 @@ test "apple live: copy names take the suffix as given and skip names that are sa
     const options: Options = .{ .copy_suffix = " [x]" };
     var recorder: Recorder = .{};
     const first_session: Session = .{ .arena = b.arena(), .store = b.fake.store, .dir = b.fake.dir, .tty = "/dev/ttys001", .options = options };
-    switch (try setUp(first_session, &.{}, recorder.journal())) {
+    switch (try setUp(first_session, .{}, recorder.journal())) {
         .done => |done| try testing.expectEqualStrings("Basic [x]", done.record.copies[0].name),
         else => return error.TestUnexpectedResult,
     }
     const second_session: Session = .{ .arena = b.arena(), .store = b.fake.store, .dir = b.fake.dir, .tty = "/dev/ttys002", .options = options };
-    switch (try setUp(second_session, &.{}, recorder.journal())) {
+    switch (try setUp(second_session, .{}, recorder.journal())) {
         .done => |done| try testing.expectEqualStrings("Basic [x] 2", done.record.copies[done.record.copies.len - 1].name),
         else => return error.TestUnexpectedResult,
     }
@@ -1399,7 +1441,7 @@ test "apple live: a name already saved in the preferences is not handed out agai
     _ = try setUpOk(&b, &recorder);
     const prefs = try b.exportTo("after-first");
     const empty: Inventory = .{ .default = "", .startup = "", .front = "", .profiles = &.{}, .tabs = &.{} };
-    try testing.expectEqualStrings("Basic (metacodes) 2", try freeCopyName(b.session("/dev/ttys001", 60_000), empty, prefs, &.{}, "Basic"));
+    try testing.expectEqualStrings("Basic (metacodes 2)", try freeCopyName(b.session("/dev/ttys001", 60_000), empty, prefs, &.{}, "Basic"));
 }
 
 test "apple live: names and ttys reach osascript as argv and never as script text" {
@@ -1411,4 +1453,84 @@ test "apple live: names and ttys reach osascript as argv and never as script tex
     try testing.expect(std.mem.indexOf(u8, applescript, "Basic") == null);
     try testing.expectError(error.ScriptFailed, switchTab(b.session("/dev/ttys001", 60_000), "/dev/ttys001", weird));
     try testing.expect(try b.fake.sawCall(b.arena(), "osascript", "switch", &.{ "/dev/ttys001", weird }));
+}
+
+test "apple live: a second set-up in another tab keeps the original defaults, so undo restores them and the domain is unchanged" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var b = try Bench.open(&.{});
+    defer b.deinit();
+    const domain_before = try b.fake.exportBytes(b.arena());
+    var recorder: Recorder = .{};
+    const first = try setUpOk(&b, &recorder);
+    switch (try setUp(b.session("/dev/ttys002", 60_000), priorOf(first.record), recorder.journal())) {
+        .done => |done| {
+            try testing.expectEqualStrings("Basic", done.record.default_before);
+            try testing.expectEqualStrings("Basic", done.record.startup_before);
+            const report = try undo(b.session("/dev/ttys001", 60_000), try restorePlan(b.arena(), done.record), Clock.start(60_000));
+            try testing.expectEqual(@as(usize, 0), report.remaining.len);
+        },
+        else => return error.TestUnexpectedResult,
+    }
+    const inv = try b.inventory();
+    try testing.expectEqualStrings("Basic", inv.default);
+    try testing.expectEqualStrings("Basic", inv.startup);
+    try testing.expectEqualStrings("Basic", tabProfile(inv, "/dev/ttys001"));
+    try testing.expectEqualStrings("Basic", tabProfile(inv, "/dev/ttys002"));
+    try testing.expectEqualStrings(domain_before, try b.fake.exportBytes(b.arena()));
+}
+
+test "apple live: a second set-up that rolls back leaves a journal whose undo restores the original defaults" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var b = try Bench.open(&.{});
+    defer b.deinit();
+    const domain_before = try b.fake.exportBytes(b.arena());
+    var recorder: Recorder = .{};
+    const first = try setUpOk(&b, &recorder);
+    try b.setFaults(&.{"switch_fails_once"});
+    switch (try setUp(b.session("/dev/ttys002", 60_000), priorOf(first.record), recorder.journal())) {
+        .rolled_back => |rolled| try testing.expectEqual(Step.switch_tab, rolled.step),
+        else => return error.TestUnexpectedResult,
+    }
+    const journal = recorder.last.?;
+    try testing.expect(!journal.complete);
+    try testing.expectEqualStrings("Basic", journal.default_before);
+    try testing.expectEqualStrings("Basic", journal.startup_before);
+    const report = try undo(b.session("/dev/ttys001", 60_000), try restorePlan(b.arena(), journal), Clock.start(60_000));
+    try testing.expectEqual(@as(usize, 0), report.remaining.len);
+    const inv = try b.inventory();
+    try testing.expectEqualStrings("Basic", inv.default);
+    try testing.expectEqualStrings("Basic", inv.startup);
+    try testing.expectEqualStrings(domain_before, try b.fake.exportBytes(b.arena()));
+}
+
+test "apple live: a copy still referenced by a tab or a default is not deleted" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var b = try Bench.open(&.{});
+    defer b.deinit();
+    var recorder: Recorder = .{};
+    const done = try setUpOk(&b, &recorder);
+    try b.setFaults(&.{"switch_fails"});
+    const report = try undo(b.session("/dev/ttys001", 60_000), try restorePlan(b.arena(), done.record), Clock.start(60_000));
+    try testing.expectEqual(CopyUndo.failed, report.outcomes[0]);
+    try testing.expectEqual(@as(usize, 1), report.remaining.len);
+    try testing.expect(contains((try b.inventory()).profiles, copy_name));
+}
+
+test "apple live: removing a copy restores the original when the recorded default is missing or is the copy itself" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const befores = [_][]const u8{ copy_name, "Gone" };
+    for (befores) |before| {
+        var b = try Bench.open(&.{});
+        defer b.deinit();
+        var recorder: Recorder = .{};
+        const done = try setUpOk(&b, &recorder);
+        var plan = try restorePlan(b.arena(), done.record);
+        plan.default_before = before;
+        plan.startup_before = before;
+        const report = try undo(b.session("/dev/ttys001", 60_000), plan, Clock.start(60_000));
+        try testing.expectEqual(CopyUndo.removed, report.outcomes[0]);
+        const inv = try b.inventory();
+        try testing.expectEqualStrings("Basic", inv.default);
+        try testing.expectEqualStrings("Basic", inv.startup);
+    }
 }
