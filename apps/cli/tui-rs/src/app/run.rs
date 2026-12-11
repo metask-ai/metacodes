@@ -422,11 +422,22 @@ fn prepare_state<K: Kernel>(
         state.credential_label = Some(route.origin.label().to_string());
         state.metask_sign_in = route.origin == crate::route::credentials::Origin::MetaskSignIn;
         state.effort = route.effort.clone();
+        let key = super::model_picker::ModelKey::new(route.provider, route.model);
+        if let Some(effort) = &route.effort {
+            state.remembered_efforts.insert(key.clone(), effort.clone());
+        }
+        state.route_model = Some(key);
     }
     if let Ok(json) = kernel.model_offers() {
         super::reports::adopt_offers(&mut state, &json);
     }
     super::openrouter::at_start(&mut state, kernel);
+    let startup_fx = super::startup_effects(&state);
+    if !startup_fx.is_empty() {
+        let fx = super::prepare_startup_effects(&mut state, startup_fx);
+        let mut ignored = Pending::default();
+        apply_all(&mut state, fx, kernel, &mut ignored);
+    }
     if let Ok(crate::kernel::Reply::Json(status)) = kernel.call(&crate::kernel::Call::Json(
         crate::kernel::Slot::AuthStatus,
         String::new(),

@@ -94,11 +94,43 @@ pub fn parse_effort(text: &str) -> Option<&'static str> {
     }
 }
 
+pub fn parse_effort_for(state: &UiState, text: &str) -> Option<super::EffortSetting> {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower == "default" {
+        return Some(super::EffortSetting::Default);
+    }
+    if lower == "on" {
+        return state
+            .current_effort_control()
+            .filter(|spec| super::model_picker::is_thinking_switch(spec))
+            .map(|_| super::EffortSetting::Level("medium".to_string()));
+    }
+    let parsed = parse_effort(&lower)?;
+    if let Some(allowed) = &state.effort_levels {
+        let matched = allowed.iter().find(|v| v.eq_ignore_ascii_case(parsed))?;
+        return Some(super::EffortSetting::Level(matched.clone()));
+    }
+    Some(super::EffortSetting::Level(parsed.to_string()))
+}
+
 pub fn effort_choices(levels: &[String]) -> String {
     if levels.is_empty() {
         return "The current model takes no reasoning level to choose.".to_string();
     }
     format!("Usage: /effort <{}>", levels.join("|"))
+}
+
+pub fn effort_choices_for(state: &UiState) -> String {
+    if let Some(spec) = state.current_effort_control() {
+        if super::model_picker::is_thinking_switch(spec) {
+            return "Usage: /effort <default|off|on>".to_string();
+        }
+        if super::model_picker::is_disable_only(spec) {
+            return "Usage: /effort <default|off>".to_string();
+        }
+        return effort_choices(&spec.values);
+    }
+    effort_choices(&effort_levels(state))
 }
 
 pub fn effort_levels(state: &UiState) -> Vec<String> {
@@ -127,6 +159,11 @@ pub fn adopt_offers(state: &mut UiState, json: &str) {
             .map(|c| c.values.clone())
             .unwrap_or_default()
     });
+    if state.route_model.is_none()
+        && let Some(offer) = &current
+    {
+        state.route_model = Some(super::model_picker::ModelKey::of(offer));
+    }
     state.current_offer = current;
 }
 
@@ -141,12 +178,20 @@ pub fn adopt_route(state: &mut UiState, json: &str) -> Effect {
     }
     state.offer_in_use = v["offer"].as_str().map(str::to_string);
     state.route_provider = v["provider"].as_str().map(str::to_string);
+    state.route_model = match (
+        v["provider_id"].as_str().filter(|s| !s.is_empty()),
+        v["model_id"].as_str().filter(|s| !s.is_empty()),
+    ) {
+        (Some(provider), Some(model)) => Some(super::model_picker::ModelKey::new(provider, model)),
+        _ => None,
+    };
     state.route_endpoint = v["endpoint"].as_str().map(str::to_string);
     state.credential_label = v["credential"].as_str().map(str::to_string);
     state.metask_sign_in = v["metask_sign_in"].as_bool().unwrap_or(false);
-    if let Some(effort) = v["effort"].as_str() {
-        state.effort = Some(effort.to_string());
-    }
+    state.effort = v["effort"]
+        .as_str()
+        .filter(|e| !e.is_empty())
+        .map(str::to_string);
     state.info.preset = v["preset"].as_str().map(str::to_string);
     state.failure_route = serde_json::from_value(v["failure_route"].clone()).ok();
     state.set_unbound(None);
@@ -154,9 +199,9 @@ pub fn adopt_route(state: &mut UiState, json: &str) -> Effect {
     Effect::LoadOffers
 }
 
-pub fn effort_request(effort: &str) -> Effect {
+pub fn effort_request(effort: Option<&str>) -> Effect {
     ask(
-        Purpose::Effort(Some(effort.to_string())),
+        Purpose::Effort(effort.map(str::to_string)),
         Slot::SetReasoningEffort,
         serde_json::json!({ "reasoning_effort": effort }).to_string(),
     )
@@ -1044,10 +1089,20 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
         Purpose::Effort(level) => match json {
             Ok(_) => {
                 state.effort = level.clone();
-                let text = format!(
-                    "reasoning effort set to {}",
-                    level.as_deref().unwrap_or("none")
-                );
+                if let Some(key) = state.current_model_key() {
+                    match &level {
+                        Some(value) => {
+                            state.remembered_efforts.insert(key, value.clone());
+                        }
+                        None => {
+                            state.remembered_efforts.remove(&key);
+                        }
+                    }
+                }
+                let text = match level.as_deref() {
+                    Some(value) => format!("reasoning effort set to {value}"),
+                    None => "reasoning effort reset to model default".to_string(),
+                };
                 say(state, CellKind::CommandResult, &text)
             }
             Err(err) => {
@@ -1061,8 +1116,9 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                     CellKind::ResultDanger,
                     &format!("/effort failed: {why}"),
                 );
-                if let Some(levels) = state.effort_levels.clone().filter(|l| !l.is_empty()) {
-                    fx = say(state, CellKind::CommandResult, &effort_choices(&levels));
+                if state.effort_levels.as_ref().is_some_and(|l| !l.is_empty()) {
+                    let choices = effort_choices_for(state);
+                    fx = say(state, CellKind::CommandResult, &choices);
                 }
                 fx
             }

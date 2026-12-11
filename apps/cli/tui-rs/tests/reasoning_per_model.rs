@@ -1,0 +1,623 @@
+mod common;
+
+use common::Driver;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
+use metacodes_tui::app::Effect;
+use metacodes_tui::app::Event;
+use metacodes_tui::app::model_picker::Key;
+use metacodes_tui::app::model_picker::ModelKey;
+use metacodes_tui::app::model_picker::Outcome;
+use metacodes_tui::app::model_picker::Picker;
+use metacodes_tui::app::model_picker::parse_offers;
+use metacodes_tui::app::reports;
+use metacodes_tui::app::startup_effects;
+use metacodes_tui::kernel::Call;
+use metacodes_tui::kernel::Slot;
+use metacodes_tui::route::RouteSummary;
+use metacodes_tui::route::credentials::Origin;
+use metacodes_tui::transcript::CellKind;
+use metacodes_tui::view;
+use serde_json::json;
+
+fn offer(id: &str, provider: &str, model: &str, name: &str, controls: serde_json::Value) -> String {
+    json!({
+        "offer_id": id,
+        "offer_revision": 1,
+        "provider": provider,
+        "channel": "default",
+        "model": model,
+        "display_name": name,
+        "protocol": "anthropic_messages",
+        "limits": {"context_window": 200_000},
+        "controls": controls,
+    })
+    .to_string()
+}
+
+fn five_class_catalog() -> String {
+    let offers = [
+        offer(
+            "o-hy4",
+            "metask",
+            "hy4-flash",
+            "HY4 Flash",
+            json!([{
+                "id": "reasoning_effort",
+                "label": "Reasoning effort",
+                "kind": "enumeration",
+                "values": ["none", "low", "high"],
+                "default": "high",
+            }]),
+        ),
+        offer(
+            "o-glm",
+            "metask",
+            "glm-5.3-flash",
+            "GLM 5.3 Flash",
+            json!([{
+                "id": "reasoning_effort",
+                "label": "Reasoning effort",
+                "kind": "enumeration",
+                "values": ["low", "high", "max"],
+                "default": "max",
+            }]),
+        ),
+        offer(
+            "o-mimo-pro",
+            "metask",
+            "mimo-v2.6-pro",
+            "MiMo v2.6 Pro",
+            json!([{
+                "id": "reasoning_effort",
+                "label": "Thinking",
+                "kind": "enumeration",
+                "values": ["none", "medium"],
+                "default": "none",
+            }]),
+        ),
+        offer(
+            "o-mimo-flash",
+            "metask",
+            "mimo-v2.6-flash",
+            "MiMo v2.6 Flash",
+            json!([]),
+        ),
+        offer(
+            "o-gemini",
+            "metask",
+            "gemini-3.8-flash",
+            "Gemini 3.8 Flash",
+            json!([]),
+        ),
+        offer(
+            "o-disable-none",
+            "metask",
+            "disable-default-none",
+            "Disable Default None",
+            json!([{
+                "id": "reasoning_effort",
+                "label": "Thinking",
+                "kind": "enumeration",
+                "values": ["none"],
+                "default": "none",
+            }]),
+        ),
+        offer(
+            "o-disable-unset",
+            "metask",
+            "disable-default-null",
+            "Disable Default Null",
+            json!([{
+                "id": "reasoning_effort",
+                "label": "Thinking",
+                "kind": "enumeration",
+                "values": ["none"],
+                "default": null,
+            }]),
+        ),
+    ];
+    format!(r#"{{"offers":[{}]}}"#, offers.join(","))
+}
+
+fn picker_lines(picker: &Picker) -> Vec<String> {
+    view::model_picker::lines(picker, 120, false)
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect()
+}
+
+fn send(d: &mut Driver, text: &str) {
+    d.event(Event::Paste(text.into()));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+}
+
+fn effort_calls(d: &Driver) -> Vec<serde_json::Value> {
+    d.kernel
+        .calls
+        .iter()
+        .filter_map(|call| match call {
+            Call::Json(Slot::SetReasoningEffort, body) => {
+                Some(serde_json::from_str(body).expect("json"))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn adopt_route_clears_effort_when_null_or_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 30, dir.path());
+    d.state.effort = Some("high".into());
+    let _ = reports::adopt_route(
+        &mut d.state,
+        &json!({"model": "gemini-3.8-flash", "effort": null}).to_string(),
+    );
+    assert_eq!(d.state.effort, None);
+    d.state.effort = Some("low".into());
+    let _ = reports::adopt_route(
+        &mut d.state,
+        &json!({"model": "mimo-v2.6-flash"}).to_string(),
+    );
+    assert_eq!(d.state.effort, None);
+}
+
+#[test]
+fn unchosen_model_highlights_default_but_commits_no_reasoning_control() {
+    let mut p = Picker::open(Some("o-hy4".into()), None);
+    p.adopt(Ok(parse_offers(&five_class_catalog())));
+    let hy4 = p.focused_offer().unwrap().clone();
+    assert_eq!(p.effective_value(&hy4.controls[0]), Some("high"));
+    let lines = picker_lines(&p);
+    assert!(
+        lines.iter().any(|l| l.contains("none")
+            && l.contains("low")
+            && l.contains("[high]")
+            && !l.contains("default")),
+        "{lines:#?}"
+    );
+    let Outcome::Commit(commit) = p.on_key(Key::Enter) else {
+        panic!("enter commits");
+    };
+    assert_eq!(commit.offer_id, "o-hy4");
+    assert!(commit.controls.is_empty(), "{:?}", commit.controls);
+}
+
+#[test]
+fn per_model_choice_does_not_bleed_across_models_and_is_remembered_on_return() {
+    let mut p = Picker::open(Some("o-hy4".into()), None);
+    p.adopt(Ok(parse_offers(&five_class_catalog())));
+    p.on_key(Key::Left);
+    let hy4 = p.focused_offer().unwrap().clone();
+    assert_eq!(p.effective_value(&hy4.controls[0]), Some("low"));
+    p.on_key(Key::Down);
+    let glm = p.focused_offer().unwrap().clone();
+    assert_eq!(glm.offer_id, "o-glm");
+    assert_eq!(p.effective_value(&glm.controls[0]), Some("max"));
+    let Outcome::Commit(glm_commit) = p.on_key(Key::Enter) else {
+        panic!("enter commits");
+    };
+    assert!(glm_commit.controls.is_empty(), "{:?}", glm_commit.controls);
+    p.on_key(Key::Up);
+    let back = p.focused_offer().unwrap().clone();
+    assert_eq!(back.offer_id, "o-hy4");
+    assert_eq!(p.effective_value(&back.controls[0]), Some("low"));
+    let Outcome::Commit(hy4_commit) = p.on_key(Key::Enter) else {
+        panic!("enter commits");
+    };
+    assert_eq!(
+        hy4_commit.controls,
+        vec![("reasoning_effort".into(), "low".into())]
+    );
+}
+
+#[test]
+fn explicitly_selecting_default_level_commits_that_level() {
+    let mut p = Picker::open(Some("o-hy4".into()), None);
+    p.adopt(Ok(parse_offers(&five_class_catalog())));
+    p.on_key(Key::Left);
+    p.on_key(Key::Right);
+    let Outcome::Commit(commit) = p.on_key(Key::Enter) else {
+        panic!("enter commits");
+    };
+    assert_eq!(
+        commit.controls,
+        vec![("reasoning_effort".into(), "high".into())]
+    );
+}
+
+#[test]
+fn catalog_refresh_removing_remembered_effort_falls_back_to_default_and_none() {
+    let initial = format!(
+        r#"{{"offers":[{}]}}"#,
+        offer(
+            "o-hy4",
+            "metask",
+            "hy4-flash",
+            "HY4 Flash",
+            json!([{
+                "id": "reasoning_effort",
+                "label": "Reasoning effort",
+                "kind": "enumeration",
+                "values": ["none", "low", "medium", "high"],
+                "default": "high",
+            }]),
+        )
+    );
+    let updated = format!(
+        r#"{{"offers":[{}]}}"#,
+        offer(
+            "o-hy4",
+            "metask",
+            "hy4-flash",
+            "HY4 Flash",
+            json!([{
+                "id": "reasoning_effort",
+                "label": "Reasoning effort",
+                "kind": "enumeration",
+                "values": ["none", "low", "high"],
+                "default": "high",
+            }]),
+        )
+    );
+    let mut p = Picker::open(Some("o-hy4".into()), None);
+    p.adopt(Ok(parse_offers(&initial)));
+    p.on_key(Key::Left);
+    assert_eq!(
+        p.effective_value(&p.focused_offer().unwrap().controls[0]),
+        Some("medium")
+    );
+    p.adopt(Ok(parse_offers(&updated)));
+    assert_eq!(
+        p.effective_value(&p.focused_offer().unwrap().controls[0]),
+        Some("high")
+    );
+    let Outcome::Commit(commit) = p.on_key(Key::Enter) else {
+        panic!("enter commits");
+    };
+    assert!(commit.controls.is_empty(), "{:?}", commit.controls);
+}
+
+#[test]
+fn thinking_switch_displays_off_and_on_and_effort_command_supports_on_off_default() {
+    let mut p = Picker::open(Some("o-mimo-pro".into()), None);
+    p.adopt(Ok(parse_offers(&five_class_catalog())));
+    let lines = picker_lines(&p);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Thinking") && l.contains("[off]") && l.contains("on")),
+        "{lines:#?}"
+    );
+    let Outcome::Commit(unchosen) = p.on_key(Key::Enter) else {
+        panic!("enter commits");
+    };
+    assert!(unchosen.controls.is_empty(), "{:?}", unchosen.controls);
+    p.on_key(Key::Right);
+    let lines = picker_lines(&p);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Thinking") && l.contains("off") && l.contains("[on]")),
+        "{lines:#?}"
+    );
+    let Outcome::Commit(on_commit) = p.on_key(Key::Enter) else {
+        panic!("enter commits");
+    };
+    assert_eq!(
+        on_commit.controls,
+        vec![("reasoning_effort".into(), "medium".into())]
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 30, dir.path());
+    d.state.offer_in_use = Some("o-mimo-pro".into());
+    reports::adopt_offers(&mut d.state, &five_class_catalog());
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":"medium"}"#.into()),
+    );
+    send(&mut d, "/effort on");
+    assert_eq!(d.state.effort.as_deref(), Some("medium"));
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":"none"}"#.into()),
+    );
+    send(&mut d, "/effort off");
+    assert_eq!(d.state.effort.as_deref(), Some("none"));
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":null}"#.into()),
+    );
+    send(&mut d, "/effort default");
+    assert_eq!(d.state.effort, None);
+    assert_eq!(
+        effort_calls(&d),
+        vec![
+            json!({"reasoning_effort": "medium"}),
+            json!({"reasoning_effort": "none"}),
+            json!({"reasoning_effort": null}),
+        ]
+    );
+}
+
+#[test]
+fn disable_only_models_offer_default_and_off_with_proper_highlight() {
+    let mut p = Picker::open(Some("o-disable-none".into()), None);
+    p.adopt(Ok(parse_offers(&five_class_catalog())));
+    let lines = picker_lines(&p);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("default") && l.contains("[off]")),
+        "{lines:#?}"
+    );
+    let Outcome::Commit(unchosen) = p.on_key(Key::Enter) else {
+        panic!("enter commits");
+    };
+    assert!(unchosen.controls.is_empty(), "{:?}", unchosen.controls);
+    p.on_key(Key::Left);
+    let lines = picker_lines(&p);
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("[default]") && l.contains("off")),
+        "{lines:#?}"
+    );
+    p.on_key(Key::Right);
+    let Outcome::Commit(explicit_off) = p.on_key(Key::Enter) else {
+        panic!("enter commits");
+    };
+    assert_eq!(
+        explicit_off.controls,
+        vec![("reasoning_effort".into(), "none".into())]
+    );
+
+    let mut p2 = Picker::open(Some("o-disable-unset".into()), None);
+    p2.adopt(Ok(parse_offers(&five_class_catalog())));
+    let lines2 = picker_lines(&p2);
+    assert!(
+        lines2
+            .iter()
+            .any(|l| l.contains("[default]") && l.contains("off")),
+        "{lines2:#?}"
+    );
+}
+
+#[test]
+fn empty_controls_model_rejects_effort_command_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 30, dir.path());
+    d.state.offer_in_use = Some("o-gemini".into());
+    reports::adopt_offers(&mut d.state, &five_class_catalog());
+    for cmd in [
+        "/effort high",
+        "/effort on",
+        "/effort off",
+        "/effort default",
+    ] {
+        send(&mut d, cmd);
+        let cell = d.state.transcript.cells().last().unwrap();
+        assert_eq!(cell.kind, CellKind::ResultDanger, "{cmd}");
+        assert!(
+            cell.text.contains("takes no reasoning level to choose"),
+            "{cmd}: {}",
+            cell.text
+        );
+    }
+    assert!(effort_calls(&d).is_empty());
+}
+
+#[test]
+fn effort_command_rejects_unsupported_levels_for_model_shape() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 30, dir.path());
+    d.state.offer_in_use = Some("o-glm".into());
+    reports::adopt_offers(&mut d.state, &five_class_catalog());
+    send(&mut d, "/effort off");
+    assert!(effort_calls(&d).is_empty());
+    send(&mut d, "/effort on");
+    assert!(effort_calls(&d).is_empty());
+
+    d.state.offer_in_use = Some("o-mimo-pro".into());
+    reports::adopt_offers(&mut d.state, &five_class_catalog());
+    send(&mut d, "/effort high");
+    assert!(effort_calls(&d).is_empty());
+}
+
+#[test]
+fn driver_switch_preserves_per_model_effort_without_bleeding_across_models() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 30, dir.path());
+    d.kernel.offers = Some(five_class_catalog());
+    d.kernel.offer_in_use = Some("o-hy4".into());
+    d.kernel.route = Some(RouteSummary {
+        provider: "metask".into(),
+        provider_name: "Metask".into(),
+        channel: "default".into(),
+        offer_id: Some("o-hy4".into()),
+        model: "hy4-flash".into(),
+        endpoint: "http://127.0.0.1:9/v1/messages".into(),
+        origin: Origin::Environment,
+        effort: None,
+    });
+    d.state.offer_in_use = Some("o-hy4".into());
+    d.state.route_model = Some(ModelKey::new("metask", "hy4-flash"));
+    reports::adopt_offers(&mut d.state, &five_class_catalog());
+
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":"low"}"#.into()),
+    );
+    send(&mut d, "/effort low");
+    assert_eq!(d.state.effort.as_deref(), Some("low"));
+    assert_eq!(
+        d.state
+            .remembered_efforts
+            .get(&ModelKey::new("metask", "hy4-flash"))
+            .map(String::as_str),
+        Some("low")
+    );
+
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('o'),
+        KeyModifiers::CONTROL,
+    )));
+    d.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(d.kernel.selections.last().unwrap().offer_id, "o-glm");
+    assert!(d.kernel.selections.last().unwrap().controls.is_empty());
+    assert_eq!(d.state.effort, None);
+
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('o'),
+        KeyModifiers::CONTROL,
+    )));
+    d.event(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(d.kernel.selections.last().unwrap().offer_id, "o-hy4");
+    assert_eq!(
+        d.kernel.selections.last().unwrap().controls,
+        vec![("reasoning_effort".into(), "low".into())]
+    );
+    assert_eq!(d.state.effort.as_deref(), Some("low"));
+
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('o'),
+        KeyModifiers::CONTROL,
+    )));
+    for _ in 0..4 {
+        d.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+    }
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(d.kernel.selections.last().unwrap().offer_id, "o-gemini");
+    assert!(d.kernel.selections.last().unwrap().controls.is_empty());
+    assert_eq!(d.state.effort, None);
+}
+
+#[test]
+fn remembered_efforts_isolate_providers_and_share_channels() {
+    let offers_json = format!(
+        r#"{{"offers":[{},{},{}]}}"#,
+        json!({
+            "offer_id": "m-msg",
+            "offer_revision": 1,
+            "provider": "metask",
+            "channel": "default",
+            "region": "messages",
+            "model": "glm-5",
+            "display_name": "GLM 5",
+            "protocol": "anthropic_messages",
+            "limits": {"context_window": 200_000},
+            "controls": [{"id": "reasoning_effort", "label": "Reasoning effort", "kind": "enumeration", "values": ["none", "low", "high"], "default": "high"}],
+        }),
+        json!({
+            "offer_id": "m-chat",
+            "offer_revision": 1,
+            "provider": "metask",
+            "channel": "chat-completions",
+            "region": "chat",
+            "model": "glm-5",
+            "display_name": "GLM 5",
+            "protocol": "openai_chat",
+            "limits": {"context_window": 200_000},
+            "controls": [{"id": "reasoning_effort", "label": "Reasoning effort", "kind": "enumeration", "values": ["none", "low", "high"], "default": "high"}],
+        }),
+        json!({
+            "offer_id": "d-direct",
+            "offer_revision": 1,
+            "provider": "deepseek",
+            "channel": "default",
+            "model": "glm-5",
+            "display_name": "GLM 5",
+            "protocol": "openai_chat",
+            "limits": {"context_window": 200_000},
+            "controls": [{"id": "reasoning_effort", "label": "Reasoning effort", "kind": "enumeration", "values": ["low", "high"], "default": "high"}],
+        }),
+    );
+    let mut p = Picker::open(Some("m-msg".into()), None);
+    p.adopt(Ok(parse_offers(&offers_json)));
+    p.on_key(Key::Left);
+    assert_eq!(
+        p.effective_value(&p.focused_offer().unwrap().controls[0]),
+        Some("low")
+    );
+    p.on_key(Key::Down);
+    p.on_key(Key::Down);
+    assert_eq!(p.focused_offer().unwrap().offer_id, "m-chat");
+    assert_eq!(
+        p.effective_value(&p.focused_offer().unwrap().controls[0]),
+        Some("low")
+    );
+    p.on_key(Key::Down);
+    assert_eq!(p.focused_offer().unwrap().offer_id, "d-direct");
+    assert_eq!(
+        p.effective_value(&p.focused_offer().unwrap().controls[0]),
+        Some("high")
+    );
+    let Outcome::Commit(direct_commit) = p.on_key(Key::Enter) else {
+        panic!("enter commits");
+    };
+    assert!(direct_commit.controls.is_empty());
+}
+
+#[test]
+fn startup_effects_triggers_refresh_only_on_metask_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 30, dir.path());
+    assert!(startup_effects(&d.state).is_empty());
+
+    d.state.route_model = Some(ModelKey::new("deepseek", "deepseek-chat"));
+    assert!(startup_effects(&d.state).is_empty());
+
+    d.state.route_model = Some(ModelKey::new("metask", "hy4-flash"));
+    assert_eq!(startup_effects(&d.state), vec![Effect::RefreshOffers]);
+
+    d.state.route_model = None;
+    d.state.metask_sign_in = true;
+    assert_eq!(startup_effects(&d.state), vec![Effect::RefreshOffers]);
+}
+
+#[test]
+fn effort_default_during_reply_queues_and_clears_effort_after_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("user q\nassistant a\nend\n", 100, 30, dir.path());
+    d.state.offer_in_use = Some("o-hy4".into());
+    d.state.route_model = Some(ModelKey::new("metask", "hy4-flash"));
+    d.state.effort = Some("low".into());
+    d.state
+        .remembered_efforts
+        .insert(ModelKey::new("metask", "hy4-flash"), "low".into());
+    reports::adopt_offers(&mut d.state, &five_class_catalog());
+    d.advance(2);
+    assert!(d.state.is_generating());
+    send(&mut d, "/effort default");
+    assert!(effort_calls(&d).is_empty());
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":null}"#.into()),
+    );
+    d.advance(1);
+    assert!(!d.state.is_generating());
+    assert_eq!(effort_calls(&d), vec![json!({"reasoning_effort": null})]);
+    assert_eq!(d.state.effort, None);
+    assert!(
+        !d.state
+            .remembered_efforts
+            .contains_key(&ModelKey::new("metask", "hy4-flash"))
+    );
+}

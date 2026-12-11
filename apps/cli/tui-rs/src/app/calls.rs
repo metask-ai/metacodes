@@ -174,6 +174,8 @@ pub fn bound_route<K: Kernel + ?Sized>(kernel: &K) -> String {
         "model_line": info.model_line,
         "offer": kernel.current_offer(),
         "provider": route.as_ref().map(|r| r.provider_name.clone()),
+        "provider_id": route.as_ref().map(|r| r.provider.clone()),
+        "model_id": route.as_ref().map(|r| r.model.clone()),
         "endpoint": route.as_ref().map(|r| r.endpoint.clone()),
         "credential": route.as_ref().map(|r| r.origin.label()),
         "metask_sign_in": route.as_ref().is_some_and(|r| r.origin == Origin::MetaskSignIn),

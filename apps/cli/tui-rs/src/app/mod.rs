@@ -29,6 +29,7 @@ pub mod terminal;
 pub mod viewer;
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::time::Duration;
 use std::time::Instant;
@@ -389,6 +390,12 @@ pub enum Effect {
     PasteClipboard,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffortSetting {
+    Default,
+    Level(String),
+}
+
 pub struct UiState {
     pub transcript: Transcript,
     pub composer: Composer,
@@ -470,14 +477,16 @@ pub struct UiState {
     pub model_prices: Vec<pricing::ModelPrice>,
     pub effort: Option<String>,
     pub effort_levels: Option<Vec<String>>,
+    pub remembered_efforts: BTreeMap<model_picker::ModelKey, String>,
     pub current_offer: Option<model_picker::Offer>,
     pub queued_commit: Option<model_picker::Commit>,
-    pub pending_effort: Option<String>,
+    pub pending_effort: Option<EffortSetting>,
     pub pending_skill_changes: Vec<(String, skills::SkillState)>,
     pub credential_label: Option<String>,
     pub metask_sign_in: bool,
     pub metask_refused: bool,
     pub route_provider: Option<String>,
+    pub route_model: Option<model_picker::ModelKey>,
     pub route_endpoint: Option<String>,
     pub context_tokens: u64,
     pub skill_count: Option<usize>,
@@ -576,6 +585,7 @@ impl UiState {
             model_prices: Vec::new(),
             effort: None,
             effort_levels: None,
+            remembered_efforts: BTreeMap::new(),
             current_offer: None,
             queued_commit: None,
             pending_effort: None,
@@ -584,6 +594,7 @@ impl UiState {
             metask_sign_in: false,
             metask_refused: false,
             route_provider: None,
+            route_model: None,
             route_endpoint: None,
             context_tokens: 0,
             skill_count: None,
@@ -613,14 +624,50 @@ impl UiState {
     fn forget_route(&mut self) {
         self.offer_in_use = None;
         self.current_offer = None;
+        self.effort = None;
         self.effort_levels = None;
+        self.pending_effort = None;
         self.route_provider = None;
+        self.route_model = None;
         self.route_endpoint = None;
         self.credential_label = None;
         self.metask_sign_in = false;
         self.failure_route = None;
         self.info.model.clear();
         self.info.model_line = startup::NOT_SET_LINE.to_string();
+    }
+
+    pub fn current_model_key(&self) -> Option<model_picker::ModelKey> {
+        self.route_model
+            .clone()
+            .or_else(|| self.current_offer.as_ref().map(model_picker::ModelKey::of))
+    }
+
+    pub fn is_metask_route(&self) -> bool {
+        self.route_model
+            .as_ref()
+            .is_some_and(|k| k.provider.eq_ignore_ascii_case(crate::route::start::METASK))
+            || self.metask_sign_in
+    }
+
+    pub fn current_effort_control(&self) -> Option<&model_picker::Control> {
+        self.current_offer.as_ref().and_then(|offer| {
+            offer
+                .controls
+                .iter()
+                .find(|c| c.id == "reasoning_effort" && !c.values.is_empty())
+        })
+    }
+
+    pub fn remembered_effort_for_offer(&self, offer: &model_picker::Offer) -> Option<String> {
+        let wanted = self
+            .remembered_efforts
+            .get(&model_picker::ModelKey::of(offer))?;
+        let spec = offer.controls.iter().find(|c| c.id == "reasoning_effort")?;
+        spec.values
+            .iter()
+            .find(|v| v.eq_ignore_ascii_case(wanted))
+            .cloned()
     }
 
     pub fn push_banner(&mut self) {
@@ -1645,7 +1692,11 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
         fx.push(Effect::SelectOffer(commit));
     }
     if let Some(effort) = state.pending_effort.take() {
-        fx.push(reports::effort_request(&effort));
+        let level = match &effort {
+            EffortSetting::Default => None,
+            EffortSetting::Level(v) => Some(v.as_str()),
+        };
+        fx.push(reports::effort_request(level));
     }
     let skill_changes = std::mem::take(&mut state.pending_skill_changes);
     if !skill_changes.is_empty() {
@@ -2086,8 +2137,25 @@ pub fn steerable(text: &str) -> bool {
     !trimmed.starts_with('/') || trimmed == "/"
 }
 
+pub fn startup_effects(state: &UiState) -> Vec<Effect> {
+    if state.is_metask_route() {
+        vec![Effect::RefreshOffers]
+    } else {
+        Vec::new()
+    }
+}
+
+pub fn prepare_startup_effects(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
+    settle_offers_first(state, fx)
+}
+
 pub fn open_picker(state: &mut UiState, filter: &str) -> Vec<Effect> {
-    let mut picker = model_picker::Picker::open(state.offer_in_use.clone(), None);
+    let mut remembered = state.remembered_efforts.clone();
+    if let (Some(key), Some(effort)) = (state.current_model_key(), state.effort.as_deref()) {
+        remembered.entry(key).or_insert_with(|| effort.to_string());
+    }
+    let mut picker =
+        model_picker::Picker::open_with_remembered(state.offer_in_use.clone(), &remembered);
     picker.set_page_rows(crate::view::model_picker::page_rows(state.height));
     if !filter.is_empty() {
         picker.on_paste(filter);
@@ -2194,10 +2262,34 @@ fn model_selected(
     let mut reload = None;
     match result {
         Ok(route) => {
+            let picker_key = state.picker.as_ref().and_then(|p| {
+                p.offers
+                    .iter()
+                    .find(|o| o.offer_id == commit.offer_id)
+                    .map(model_picker::ModelKey::of)
+            });
             state.picker = None;
             reload = Some(reports::adopt_route(state, &route));
             state.offer_in_use = Some(commit.offer_id.clone());
             state.info.model = commit.display_name.clone();
+            if let Some(key) = state.route_model.clone().or(picker_key) {
+                state.route_model = Some(key.clone());
+                if commit.scope != model_picker::Scope::Once {
+                    match commit
+                        .controls
+                        .iter()
+                        .find(|(id, _)| id == "reasoning_effort")
+                        .map(|(_, v)| v.clone())
+                    {
+                        Some(effort) => {
+                            state.remembered_efforts.insert(key, effort);
+                        }
+                        None => {
+                            state.remembered_efforts.remove(&key);
+                        }
+                    }
+                }
+            }
             let level = commit
                 .controls
                 .iter()

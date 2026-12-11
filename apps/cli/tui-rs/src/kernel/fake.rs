@@ -1089,6 +1089,23 @@ impl Kernel for FakeKernel {
         }
         self.selections.push(commit.clone());
         self.offer_in_use = Some(commit.offer_id.clone());
+        if let Some(route) = self.route.as_mut() {
+            route.offer_id = Some(commit.offer_id.clone());
+            route.effort = commit
+                .controls
+                .iter()
+                .find(|(id, _)| id == "reasoning_effort")
+                .map(|(_, v)| v.clone());
+            if let Some(offers_json) = &self.offers
+                && let Some(offer) = crate::app::model_picker::parse_offers(offers_json)
+                    .into_iter()
+                    .find(|o| o.offer_id == commit.offer_id)
+            {
+                route.provider = offer.provider;
+                route.model = offer.model;
+                route.channel = offer.channel;
+            }
+        }
         self.unbound = None;
         self.preset = None;
         Ok(())

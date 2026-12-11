@@ -1,7 +1,9 @@
 use super::Command;
 use super::DuringReply;
 use crate::app::Effect;
+use crate::app::EffortSetting;
 use crate::app::UiState;
+use crate::app::model_picker;
 use crate::app::reports;
 use crate::transcript::CellKind;
 
@@ -14,25 +16,20 @@ pub const COMMAND: Command = Command {
 };
 
 fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
-    let levels = reports::effort_levels(state);
     if args.is_empty() {
-        let current = state
-            .effort
-            .clone()
-            .unwrap_or_else(|| "not set (the route's default)".to_string());
+        let current = match state.effort.as_deref() {
+            Some(value) => state
+                .current_effort_control()
+                .map(|spec| model_picker::control_value_label(spec, value).to_string())
+                .unwrap_or_else(|| value.to_string()),
+            None => "not set (the route's default)".to_string(),
+        };
         state.push_result(&format!(
             "Current reasoning effort: {current}\n{}",
-            reports::effort_choices(&levels)
+            reports::effort_choices_for(state)
         ));
         return vec![Effect::Redraw];
     }
-    let Some(effort) = reports::parse_effort(args) else {
-        state
-            .transcript
-            .push(CellKind::ResultDanger, &format!("invalid effort '{args}'"));
-        state.push_result(&reports::effort_choices(&levels));
-        return vec![Effect::Redraw];
-    };
     if state.effort_levels.as_ref().is_some_and(|l| l.is_empty()) {
         state.transcript.push(
             CellKind::ResultDanger,
@@ -40,16 +37,30 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
         );
         return vec![Effect::Redraw];
     }
+    let Some(setting) = reports::parse_effort_for(state, args) else {
+        state
+            .transcript
+            .push(CellKind::ResultDanger, &format!("invalid effort '{args}'"));
+        state.push_result(&reports::effort_choices_for(state));
+        return vec![Effect::Redraw];
+    };
     if state.is_generating() {
-        state.pending_effort = Some(effort.to_string());
+        let label = match &setting {
+            EffortSetting::Default => "default".to_string(),
+            EffortSetting::Level(level) => level.clone(),
+        };
+        state.pending_effort = Some(setting);
         state.transcript.push(
             CellKind::Notice,
-            &format!("→ reasoning effort {effort} once this reply finishes"),
+            &format!("→ reasoning effort {label} once this reply finishes"),
         );
         state.transcript.scroll_to_bottom();
         return vec![Effect::Redraw];
     }
-    vec![reports::effort_request(effort)]
+    match setting {
+        EffortSetting::Default => vec![reports::effort_request(None)],
+        EffortSetting::Level(effort) => vec![reports::effort_request(Some(&effort))],
+    }
 }
 
 fn during_reply(args: &str) -> DuringReply {

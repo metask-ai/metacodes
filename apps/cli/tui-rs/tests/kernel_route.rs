@@ -2326,3 +2326,97 @@ fn after_a_logout_leaves_no_route_nothing_acts_on_its_offer_and_a_new_choice_bri
         no_secret_in(&said(&screen).join("\n"));
     });
 }
+
+#[test]
+fn switching_to_a_route_without_effort_clears_kernel_reasoning_effort() {
+    locked(|| {
+        let mut boot = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222");
+        boot.flags.reasoning_effort = Some("high".into());
+        let mut s = boot.start();
+        let (_, first_body) = s.first_request();
+        assert_eq!(
+            first_body["output_config"]["effort"], "high",
+            "{first_body}"
+        );
+
+        let offers = s.offers("metask");
+        let next = offers
+            .iter()
+            .find(|o| o["offer_id"].as_str() != s.kernel().current_offer().as_deref())
+            .cloned()
+            .expect("second metask offer");
+        let commit = pick(&next);
+        assert!(commit.controls.is_empty());
+        s.kernel().select_offer(&commit).expect("switch");
+        assert_eq!(s.kernel().route_summary().expect("route").effort, None);
+
+        let (_, second_body) = s.first_request();
+        assert!(
+            second_body.get("output_config").is_none(),
+            "effort leaked into next model request: {second_body}"
+        );
+        assert!(
+            second_body.get("thinking").is_none(),
+            "thinking leaked into next model request: {second_body}"
+        );
+
+        s.kernel()
+            .call(&Call::Json(
+                Slot::SetReasoningEffort,
+                json!({"reasoning_effort": "low"}).to_string(),
+            ))
+            .expect("set effort");
+        assert_eq!(
+            s.kernel().route_summary().expect("route").effort.as_deref(),
+            Some("low")
+        );
+        let first_offer = offers[0].clone();
+        s.kernel()
+            .select_offer(&pick(&first_offer))
+            .expect("switch back without effort");
+        assert_eq!(s.kernel().route_summary().expect("route").effort, None);
+        let (_, third_body) = s.first_request();
+        assert!(
+            third_body.get("output_config").is_none(),
+            "effort from /effort leaked after switch: {third_body}"
+        );
+        shows_no_secret(s.kernel());
+    });
+}
+
+#[test]
+fn metask_api_key_route_refreshes_models_from_loopback_gateway_with_key_via() {
+    locked(|| {
+        let mut boot = Boot::new().env("METASK_API_KEY", "sk-shell-metask-2222");
+        boot.provider = MockProvider::start(vec![Step::Json(GATEWAY_MODELS.into())]);
+        let origin = boot.provider.origin();
+        boot = boot.env("METACODES_BASE_URL", &origin);
+        let mut s = boot.start();
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "metask");
+        assert_eq!(route.origin, Origin::Metask);
+
+        let listed = refresh(&mut s);
+        assert_eq!(listed["refresh"]["outcome"], "listed", "{listed}");
+        assert_eq!(model_list_requests(&s.boot.provider), 1);
+        let seen = s.boot.provider.seen();
+        let models_head = seen
+            .iter()
+            .find(|h| h.path.ends_with("/v1/models"))
+            .expect("models request");
+        assert!(
+            carries(models_head, "sk-shell-metask-2222"),
+            "{models_head:?}"
+        );
+        let models: Vec<String> = s
+            .offers("metask")
+            .iter()
+            .filter_map(|o| o["model"].as_str().map(str::to_string))
+            .collect();
+        assert!(models.iter().any(|m| m == "glm-5.3"), "{models:?}");
+        shows_no_secret(s.kernel());
+        no_secret_in(&listed.to_string());
+    });
+}
