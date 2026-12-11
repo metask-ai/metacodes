@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
@@ -172,7 +173,7 @@ const Session = struct {
     fn run(self: *Session, prompt: []const u8) !void {
         const app = self.app;
         try app.conversation.appendText(.user, prompt);
-        var options = cc.session_service.buildRunOptions(app, null);
+        var options = hosted_run.buildRunOptions(app, null);
         options.max_turns = 6;
         var render = core.writer_backend.WriterBackend.initNull();
         const backend = render.backend();

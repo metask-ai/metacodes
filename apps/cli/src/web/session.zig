@@ -1,7 +1,7 @@
 //! Web 会话驱动 —— `metacodes --web [port]` 的主循环。
 //!
 //! 角色对照:repl/loop.zig 的 web 等价物,但**只做编排不做表达**:
-//!   等 inbox 消息(POST /message 入队)→ startSubmission(应用该消息的 model/
+//!   等 inbox 消息(POST /message 入队)→ startAbiSubmission(应用该消息的 model/
 //!   permission_mode → beginRun + journal 回显 user_message)→
 //!   经 AgentCore ABI Session 运行(web/abi_host.zig 把 ABI 事件写进 journal,UI 请求走
 //!   WebBackend 对话框;ABI Session 自己存 transcript)→ journal 通告 run_done(endRun)→ 回到等待。
@@ -39,6 +39,7 @@ const submission_mod = @import("submission.zig");
 const log = @import("metacodes-base").util.log;
 const util_json = @import("metacodes-base").util.json;
 const wire = @import("metacodes-internal").core.protocol.wire;
+const permission_names = @import("../permission_names.zig");
 const model_error = @import("metacodes-internal").api.model_error;
 
 const EventJournal = journal_mod.EventJournal;
@@ -255,7 +256,7 @@ pub const StateSource = struct {
 
     /// 斜杠命令入口(HTTP 连接线程调)。**只入队,绝不碰 App**:命令要改 conversation/
     /// config/allocator,而这些非线程安全,唯一安全 toucher 是 driver 线程。commandFn 把
-    /// 命令 push 进 inbox,driver 在空闲点(它独占 conversation/allocator 时)执行 execCommand,
+    /// 命令 push 进 inbox,driver 在空闲点(它独占 conversation/allocator 时)执行 execAbiCommand,
     /// 结果经 journal command_result 事件异步回浏览器。返回 202 ack。
     ///
     /// **为什么不在 HTTP 线程执行**:generating flag 只保护一轮运行(HostedSession.run),不保护 driver
@@ -277,7 +278,7 @@ pub const CommandBatch = struct {
     /// At least one line planned a Run.
     run_planned: bool = false,
     /// Its `user_message` lines, in order, owned by the allocator given to
-    /// `execCommand`: a prompt or an `/edit` echoes its text; a macro
+    /// `execAbiCommand`: a prompt or an `/edit` echoes its text; a macro
     /// (`/commit`, `/review`, `/init`) or `/retry` does not, as in the TUI.
     echoes: std.ArrayList(Echo) = .empty,
     inputs: std.ArrayList([]const u8) = .empty,
@@ -310,71 +311,27 @@ pub const CommandBatch = struct {
     }
 };
 
-/// Driver thread: begins the Run a batch of `/command` lines planned and
-/// journals its `user_message` lines. The caller runs it and ends it with
-/// `announceRunFinished` or `announceRunFailed`.
-pub fn beginPlannedRun(wb: *WebBackend, batch: *const CommandBatch) void {
-    std.debug.assert(batch.run_planned);
-    const run_id = wb.beginRun();
-    journalPlannedRun(wb, batch, run_id);
-}
-
 fn journalPlannedRun(wb: *WebBackend, batch: *const CommandBatch, run_id: u64) void {
     for (batch.echoes.items) |echo| {
         wb.journalHost(.{ .user_message = .{ .run_id = run_id, .text = echo.text, .replaces = echo.replaces } });
     }
 }
 
-/// driver 线程执行一个命令(独占 conversation/config/app.allocator,无并发)。
-/// 结果经 journal 的 `command_result` 行发回浏览器(异步)。
-///
-/// U2 S3 → U11:**不再有独立命令实现,也不再有独立解析**——整行进共享
-/// SessionService.execLine(session_intent.parse → dispatch,与 loop.zig 同一命令面/
-/// 同一解析)。web 由此白捡 /commit /review /init /retry /mode 与 `!cmd`(带 run 计划,
-/// caller 提交)。终端表达类动词(/help /tools…)按设计返回 unsupported 文案。
-/// 返回 dispatch 的 run 计划:非 null 时它已记进 `batch`(含要回显的 user_message),
-/// caller(driver 循环)跑完这一批命令后 beginPlannedRun,再跑一轮 agent_loop。
-pub fn execCommand(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.Allocator, cmd: []const u8, batch: *CommandBatch) ?session_service_mod.RunPlan {
-    const trimmed = std.mem.trim(u8, cmd, " \t\r\n");
+pub fn execConfigCommand(app: *app_mod.App, wb: *WebBackend, trimmed: []const u8, intent: session_service_mod.service_intent.InputIntent) void {
     var svc = session_service_mod.SessionService.init(app);
-    // `!cmd` shell 车道单独走:业务核仍是 service.shellExec(执行 + 输出进对话上下文),
-    // 但 web/daemon 用户看不到对话内的追加,故把 stdout/stderr 摘录放进 command_result
-    // (对齐 TUI 的"渲染归各 UI":TUI 打终端,这里进 journal)。
-    const intent = session_service_mod.service_intent.parse(trimmed);
-    if (intent == .shell and intent.shell.len > 0) {
-        shellCommandResult(&svc, wb, web_alloc, intent.shell);
-        return null;
-    }
-    const d = session_service_mod.execLine(&svc, app.allocator, trimmed);
-    if (d.run) |plan| {
-        batch.run_planned = true;
-        switch (plan.kind) {
-            // prompt 经 /command 提交时补 user_message 回显——与 POST /message 的回显对齐,
-            // 否则 attach/重放的 SSE 客户端只见 assistant 回合,可见 transcript 与 conversation 脱节。
-            .user_prompt => batch.addEcho(web_alloc, trimmed, null),
-            // `/edit <n> <text>` (issue #432): the edited text is the turn's input and
-            // `replaces` the position it took over; everything from there was dropped.
-            .edited_prompt => if (session_service_mod.EditArgs.parse(intent.command.args)) |edit| {
-                batch.addEcho(web_alloc, edit.text, edit.position.ordinal());
-            } else |_| {}, // not reached: the plan exists only for args that parsed
-            // 宏注入(/commit 等)与 /retry 不回显,对齐 TUI。
-            .injected_macro, .retry => {},
-        }
-    }
+    const outcome = session_service_mod.configOutcome(&svc, app.allocator, intent);
     var buf: [256]u8 = undefined;
-    const message: []const u8 = switch (d.outcome.kind) {
-        .unhandled => std.fmt.bufPrint(&buf, "unsupported here: {s}", .{trimmed}) catch "unsupported command",
-        .noop => if (d.run != null) "queued for run" else d.outcome.render(&buf),
-        else => d.outcome.render(&buf),
-    };
-    const ok = d.outcome.ok and d.outcome.kind != .unhandled;
+    const message = if (outcome.kind == .unhandled)
+        std.fmt.bufPrint(&buf, "unsupported here: {s}", .{trimmed}) catch "unsupported command"
+    else
+        outcome.render(&buf);
+    const ok = outcome.ok and outcome.kind != .unhandled;
     wb.journalHost(.{ .command_result = .{
         .command = commandName(intent),
         .ok = ok,
-        .error_name = if (ok) null else refusalName(d.outcome),
+        .error_name = if (ok) null else refusalName(outcome),
         .message = if (message.len > 0) message else null,
     } });
-    return d.run;
 }
 const session_service_mod = @import("../session_service.zig");
 
@@ -403,48 +360,13 @@ fn refusalName(outcome: session_service_mod.CommandOutcome) []const u8 {
     };
 }
 
-/// Driver-thread start of one queued message (`POST /message`, UDS `message`):
-/// apply its configuration, put its text into the conversation and begin its
-/// Run. true = the caller runs the Run now and ends it with
-/// `announceRunFinished` or `announceRunFailed`. The web `run()` loop and the
-/// daemon driver (daemon/app_driver.zig) both take messages through here.
-///
-/// Journal order for one message (wire v1 lines):
-///   `config_changed{model}` (if `model` was given) → `config_changed{mode}`
-///   (if `permission_mode` was given) → `user_message` (the Run's first line,
-///   with its `run_id`) → the Run's events.
-/// A given field is announced even when its value was already in force, so a
-/// client sees what the turn runs with.
-///
-/// Both fields are checked before anything changes: the mode must not be one
-/// the settings disable (`disableBypassPermissionsMode`, `disableAutoMode`),
-/// and the model must resolve (tier names) and be usable with the current
-/// provider. If either is refused, neither is applied, the text stays out of
-/// the conversation, no Run begins, and `message_rejected` takes the place of
-/// `user_message`. The model is switched for the session only: the login's
-/// saved selection, which `/model` writes, is left alone
-/// (SessionService.setTurnModel).
-pub fn startSubmission(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission) bool {
-    if (!applySubmissionConfig(app, wb, web_alloc, submission, null)) return false;
-    var svc = session_service_mod.SessionService.init(app);
-    var reason_buf: [256]u8 = undefined;
-    const d = svc.submitPrompt(submission.text);
-    if (d.run == null) {
-        journalRejected(wb, submission, if (d.outcome.ok) "empty message" else d.outcome.render(&reason_buf));
-        return false;
-    }
-    const run_id = wb.beginRun();
-    wb.journalHost(.{ .user_message = .{ .run_id = run_id, .text = submission.text } });
-    return true;
-}
-
-fn applySubmissionConfig(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission, abi: ?*WebAbi) bool {
+fn applySubmissionConfig(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission, abi: *WebAbi) bool {
     var svc = session_service_mod.SessionService.init(app);
     var reason_buf: [256]u8 = undefined;
     // Check the mode before switching the model: a refusal found after setTurnModel would
     // leave the model switched for a message that is then refused.
     if (submission.permission_mode) |mode| {
-        if (svc.checkPermMode(mode)) |refusal| {
+        if (svc.checkPermMode(permission_names.toKernel(mode))) |refusal| {
             journalRejected(wb, submission, refusal.render(&reason_buf));
             return false;
         }
@@ -459,18 +381,10 @@ fn applySubmissionConfig(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.
     if (submission.permission_mode) |mode| {
         // Allowed by the check above; nothing between it and here reloads settings. Should
         // that ever change, refuse the turn rather than run it in a mode the settings forbid.
-        if (abi) |session| {
-            session.setPermissionMode(app, wb, mode) catch {
-                journalRejected(wb, submission, session.session.lastRefusal());
-                return false;
-            };
-            return true;
-        }
-        const applied = svc.setPermMode(mode);
-        if (!applied.ok) {
-            journalRejected(wb, submission, applied.render(&reason_buf));
+        abi.setPermissionMode(app, wb, mode) catch {
+            journalRejected(wb, submission, abi.session.lastRefusal());
             return false;
-        }
+        };
     }
     return true;
 }
@@ -484,19 +398,8 @@ fn journalRejected(wb: *WebBackend, submission: *const Submission, message: []co
         .message = message,
         .text = submission.text,
         .model = submission.model,
-        .permission_mode = if (submission.permission_mode) |m| @tagName(m) else null,
+        .permission_mode = if (submission.permission_mode) |m| @tagName(permission_names.toKernel(m)) else null,
     } });
-}
-
-/// `!cmd` 的 journal 渲染:执行(service 业务核)→ stdout/stderr 摘录进 command_result。
-/// 摘录上限 2 KiB/流(完整输出已在对话上下文里,模型可见;这里只为浏览器用户回显)。
-fn shellCommandResult(svc: *session_service_mod.SessionService, wb: *WebBackend, web_alloc: std.mem.Allocator, command: []const u8) void {
-    const result = session_service_mod.shellExecImpl(svc, web_alloc, command) catch |e| {
-        wb.journalHost(.{ .command_result = .{ .command = "shell", .ok = false, .error_name = @errorName(e) } });
-        return;
-    };
-    defer web_alloc.free(result);
-    journalShellResult(wb, web_alloc, command, result);
 }
 
 fn journalShellResult(wb: *WebBackend, web_alloc: std.mem.Allocator, command: []const u8, result: []const u8) void {
@@ -523,21 +426,6 @@ fn journalShellResult(wb: *WebBackend, web_alloc: std.mem.Allocator, command: []
         }
     }
     wb.journalHost(.{ .command_result = .{ .command = "shell", .ok = true, .message = msg_buf.items } });
-}
-
-/// **U10-D → U11**:构造 web/daemon session 的运行参数(web run() 与 daemon
-/// app_driver 共用)。字段装配走 canonical session_service.buildHostedOptions,只补 web
-/// 宿主专属的 ui_requester(WebBackend 对话框)和有人在看时才接的过程门。
-pub fn webHostedOptions(app: *app_mod.App, wb: *WebBackend, scoped_recall: ?[]const u8) session_service_mod.RunOptions {
-    var options = session_service_mod.buildHostedOptions(app, scoped_recall);
-    options.ui_requester = wb.requester();
-    // 进度更新义务(#114):web 会话有人在看,与 REPL 主 run 同样接上(宿主契约字段,canonical 不带)。
-    options.gates.progress_updates = app.config.progress_updates;
-    options.gates.progress_updates_observe = app.config.progress_updates_observe;
-    // Stall gate: a person resumes the web session with one message, so a run
-    // that keeps getting nothing new back is stopped like in the REPL.
-    options.gates.stall_gate = @import("metacodes-internal").core.stall_gate.modeFor(app.config.stall_gate, .interactive);
-    return options;
 }
 
 const Directories = struct { directories: []const []const u8 };
@@ -633,9 +521,9 @@ pub const WebAbi = struct {
         try self.publish();
     }
 
-    fn setPermissionMode(self: *WebAbi, app: *app_mod.App, wb: *WebBackend, mode: std.meta.Child(@FieldType(Submission, "permission_mode"))) abi_session.Error!void {
-        const unchanged = permissionCode(mode) == modeCode(self.session.permission_mode);
-        try self.session.setPermissionMode(permissionCode(mode));
+    fn setPermissionMode(self: *WebAbi, app: *app_mod.App, wb: *WebBackend, mode: sdk.types.PermissionMode) abi_session.Error!void {
+        const unchanged = @intFromEnum(mode) == modeCode(self.session.permission_mode);
+        try self.session.setPermissionMode(@intFromEnum(mode));
         app.setPermMode(nativeMode(self.session.permission_mode));
         if (unchanged) wb.journalEvent(.{ .config_changed = .{ .mode = app.permMode() } });
         try self.publish();
@@ -814,7 +702,7 @@ fn modeName(mode: sdk.protocol.PermissionMode) []const u8 {
     };
 }
 
-fn nativeMode(mode: sdk.protocol.PermissionMode) std.meta.Child(@FieldType(Submission, "permission_mode")) {
+fn nativeMode(mode: sdk.protocol.PermissionMode) permission_names.NativeMode {
     return switch (mode) {
         .default => .default,
         .accept_edits => .accept_edits,
@@ -975,7 +863,8 @@ pub fn startAbiSubmission(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_
 
 pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocator, cmd: []const u8, batch: *CommandBatch) void {
     const trimmed = std.mem.trim(u8, cmd, " \t\r\n");
-    switch (session_service_mod.service_intent.parse(trimmed)) {
+    const intent = session_service_mod.service_intent.parse(trimmed);
+    switch (intent) {
         .shell => |command| if (command.len > 0) {
             batch.appendInputs(abi.session, web_alloc) catch |err| {
                 abiCommandFailed(abi, wb, "shell", err);
@@ -1018,11 +907,11 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
                     wb.journalHost(.{ .command_result = .{ .command = "mode", .ok = true, .message = shown.render(&shown_buffer) } });
                     return;
                 }
-                const mode: std.meta.Child(@FieldType(Submission, "permission_mode")) = @import("../permission_names.zig").parseName(command.args) orelse {
-                    _ = execCommand(app, wb, web_alloc, trimmed, batch);
+                const mode: sdk.types.PermissionMode = sdk.types.PermissionMode.parseName(command.args) orelse {
+                    execConfigCommand(app, wb, trimmed, intent);
                     return;
                 };
-                const outcome = svc.checkPermMode(mode) orelse blk: {
+                const outcome = svc.checkPermMode(permission_names.toKernel(mode)) orelse blk: {
                     abi.setPermissionMode(app, wb, mode) catch |err| {
                         abiCommandFailed(abi, wb, "mode", err);
                         return;
@@ -1038,7 +927,7 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
                 return;
             }
             if (std.mem.eql(u8, command.verb, "effort") and command.args.len > 0) {
-                const Effort = std.meta.Child(@FieldType(ui_event.ConfigChange, "reasoning"));
+                const Effort = @import("metacodes-base").util.reasoning_effort.ReasoningEffort;
                 const effort = Effort.parse(command.args) orelse {
                     wb.journalHost(.{ .command_result = .{ .command = "effort", .ok = false, .message = "invalid effort (none|minimal|low|medium|high|xhigh)" } });
                     return;
@@ -1091,7 +980,7 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
         },
         else => {},
     }
-    _ = execCommand(app, wb, web_alloc, trimmed, batch);
+    execConfigCommand(app, wb, trimmed, intent);
     abi.follow(app) catch |err| log.err("web", "the ABI session did not follow {s}: {s}: {s}", .{ trimmed, @errorName(err), abi.session.lastRefusal() });
 }
 
@@ -1521,7 +1410,7 @@ test "#444 /command lines: command_result first, then the planned Run's user_mes
     var wb = WebBackend.init(a, &journal);
     defer wb.deinit();
 
-    // What execCommand records for a batch: a prompt and an edit plan one Run.
+    // What execAbiCommand records for a batch: a prompt and an edit plan one Run.
     var batch: CommandBatch = .{};
     defer batch.deinit(a);
     batch.run_planned = true;
@@ -1529,7 +1418,8 @@ test "#444 /command lines: command_result first, then the planned Run's user_mes
     wb.journalHost(.{ .command_result = .{ .command = "prompt", .ok = true, .message = "queued for run" } });
     batch.addEcho(a, "second, edited", 3);
     wb.journalHost(.{ .command_result = .{ .command = "edit", .ok = true, .message = "queued for run" } });
-    beginPlannedRun(&wb, &batch);
+    wb.beginRunAt(1);
+    journalPlannedRun(&wb, &batch, 1);
     wb.journalEvent(.stream_done);
     announceRunFinished(&wb, "end_turn", null);
     wb.journalEvent(.stream_done); // between Runs: no run_id
@@ -1556,7 +1446,7 @@ test "#444 /command lines: command_result first, then the planned Run's user_mes
 test "U6 A4: /state 快照含 agent roster(attach 见已 spawn 的 agent)" {
     const a = std.testing.allocator;
     const RegT = @import("metacodes-internal").core.agent_job_registry.AgentJobRegistry;
-    const session_id = @import("metacodes-internal").core.session_id;
+    const session_id = @import("metacodes-base").util.session_id;
 
     var journal = EventJournal.init(a);
     defer journal.deinit();

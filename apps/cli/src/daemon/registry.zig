@@ -30,7 +30,7 @@ const std = @import("std");
 const sync = @import("platform").sync;
 const time = @import("metacodes-base").util.time;
 const abort = @import("metacodes-base").util.abort;
-const SessionId = @import("metacodes-internal").core.session_id.SessionId;
+const SessionId = @import("metacodes-base").util.session_id.SessionId;
 const EventJournal = @import("metacodes-base").util.event_journal.EventJournal;
 const SubmissionQueue = @import("../web/submission.zig").SubmissionQueue;
 

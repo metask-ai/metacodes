@@ -44,8 +44,11 @@ product configuration and credentials with `--sessions-dir <dir>` or
 stay under the state root.
 
 Side-by-side installs keep separate files. MetaWork keeps its own state
-elsewhere; only the per-session tool-output files of its AgentCore host land
-in `~/.metacodes/agentcore/sessions/`.
+elsewhere. An AgentCore host that sets `METACODES_HOME` before its process first
+resolves the state root, and no `RuntimeSettingsV1.state_dir`, keeps its
+per-session tool-output files under `METACODES_HOME` (#1291). A host that sets
+neither, or sets `METACODES_HOME` only after the first resolution, keeps them
+under `<workspace_home>/.metacodes/agentcore/sessions/`, as before.
 
 Up to 0.16 the standard release kept its state in `<prefix>/state`. Since
 0.17.0, rerunning `scripts/install.sh` or `scripts/install.ps1` over such an
@@ -53,7 +56,7 @@ install (default prefix, and on macOS/Linux the launcher name `metacodes`,
 no `--state-dir`) moves `<prefix>/state` into `~/.metacodes` and records
 that instead: `config.json`, `auth.json`, `oauth/`, `.env`, sessions, the
 TinyKG memory store (`kg/`) and `models.toml` move, and a directory both
-sides have (MetaWork's `agentcore/`, `cache/`, `logs/`) is merged entry by
+sides have (such as `agentcore/`, `cache/` or `logs/`) is merged entry by
 entry without replacing anything already there. A `models.toml` in
 `~/.metacodes` that is exactly the bundled default is replaced by the moved
 one. A `~/.metacodes` that already holds anything besides those three

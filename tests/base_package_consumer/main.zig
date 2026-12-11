@@ -27,4 +27,8 @@ pub fn main(init: std.process.Init) !void {
         len += n;
     }
     if (std.mem.indexOf(u8, buf[0..len], message) == null) return error.LogLineMissing;
+
+    var highlights = try base.highlight.hl_adapter.highlightFileByName(arena, "pub const answer = 42;\n", "zig");
+    defer highlights.deinit();
+    if (highlights.spansForLine(1).len == 0) return error.HighlightSpansMissing;
 }

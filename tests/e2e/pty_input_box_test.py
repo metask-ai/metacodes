@@ -14,9 +14,12 @@
 退出码:0 = 全部通过;1 = 有断言失败(打印失败详情);2 = 运行/环境错误。
 
 用法:pty_input_box_test.py [BIN]
+      pty_input_box_test.py --self-test   (子进程启动失败的自检,不需要二进制)
 """
 import os
 import pty
+import signal
+import termios
 import sys
 import time
 import select
@@ -24,53 +27,149 @@ import re
 
 BIN = sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/metacodes-debug"
 KEYS = "abc"  # 打字 3 个普通字符触发 3 次重画(跳动会在这阶段暴露)
+ENV = {
+    "METACODES_LOG": "*:warn",
+    "METACODES_NO_STARTUP_ANIMATION": "1",  # 只测输入框,跳过启动动画
+    "METACODES_NO_TERMINAL_SETUP_OFFER": "1",
+}
 
 
-def run_capture():
-    """起 pty 跑二进制,喂键,返回捕获的原始字节。"""
+def drain_terminal(fd):
+    def ignore(signum, frame):
+        pass
+    signal.signal(signal.SIGALRM, ignore)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGALRM])
+    signal.setitimer(signal.ITIMER_REAL, 0.5)
+    try:
+        termios.tcdrain(fd)
+    except (termios.error, OSError):
+        pass
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+
+
+def start(program, argv, env):
     pid, fd = pty.fork()
     if pid == 0:
-        os.environ["METACODES_LOG"] = "*:warn"
-        os.environ["METACODES_NO_STARTUP_ANIMATION"] = "1"  # 只测输入框,跳过启动动画
-        os.environ["METACODES_NO_TERMINAL_SETUP_OFFER"] = "1"
         try:
-            os.execv(BIN, [BIN, "--permission", "bypassPermissions"])
-        except OSError:
-            os._exit(127)
-        os._exit(127)
+            os.environ.update(env)
+            os.execv(program, argv)
+        except BaseException as e:
+            try:
+                os.write(1, f"cannot start {program}: {e}\n".encode("utf-8", "replace"))
+                drain_terminal(1)
+            finally:
+                os._exit(127)
+    return pid, fd
 
+
+def send(fd, data):
+    try:
+        os.write(fd, data)
+    except OSError:
+        return False
+    return True
+
+
+def read_for(fd, seconds):
     out = bytearray()
+    end = time.time() + seconds
+    while time.time() < end:
+        if select.select([fd], [], [], 0.05)[0]:
+            try:
+                data = os.read(fd, 4096)
+            except OSError:
+                data = b""
+            if not data:
+                time.sleep(0.05)
+            out.extend(data)
+    return bytes(out)
 
-    def drain(timeout):
-        end = time.time() + timeout
-        while time.time() < end:
-            r, _, _ = select.select([fd], [], [], 0.1)
-            if r:
-                try:
-                    data = os.read(fd, 4096)
-                except OSError:
-                    return
-                if not data:
-                    return
+
+def read_to_close(fd, pid, limit):
+    out = bytearray()
+    status = None
+    closed = False
+    empty = 0
+    end = time.time() + limit
+    while time.time() < end:
+        if status is None:
+            done, st = os.waitpid(pid, os.WNOHANG)
+            if done:
+                status = st
+        if select.select([fd], [], [], 0.05)[0]:
+            try:
+                data = os.read(fd, 4096)
+            except OSError:
+                data = b""
+            if data:
                 out.extend(data)
+                empty = 0
+                continue
+            closed = True
+        if closed:
+            empty += 1
+        if closed and status is not None and empty >= 3:
+            break
+        if closed:
+            time.sleep(0.05)
+    return bytes(out), status, closed
 
-    drain(0.8)                 # banner + 初始输入框
-    for ch in KEYS:            # 逐字符打字(跳动 bug 在此阶段暴露)
-        os.write(fd, ch.encode())
-        drain(0.3)
-    os.write(fd, b"\x15")      # Ctrl+U 清行(不提交,省 model 调用)
-    drain(0.3)
-    os.write(fd, b"/exit\r")   # 退出
-    drain(0.8)
+
+def finish(pid, fd, limit=5):
+    rest, status, closed = read_to_close(fd, pid, limit)
+    if status is None:
+        os.kill(pid, signal.SIGKILL)
+        status = os.waitpid(pid, 0)[1]
     try:
         os.close(fd)
     except OSError:
         pass
+    return rest, status, closed
+
+
+def run_capture(program, keys, gap):
+    pid, fd = start(program, [program, "--permission", "bypassPermissions"], ENV)
+    out = bytearray()
     try:
-        os.waitpid(pid, 0)
-    except OSError:
+        out.extend(read_for(fd, 0.8))  # banner + 初始输入框
+        # 逐字符打字(跳动 bug 在此阶段暴露)
+        # Ctrl+U 清行(不提交,省 model 调用);/exit 退出
+        steps = [(ch.encode(), gap) for ch in keys] + [(b"\x15", 0.3), (b"/exit\r", 0.8)]
+        for data, wait in steps:
+            if not send(fd, data):
+                break
+            out.extend(read_for(fd, wait))
+    finally:
+        rest, status, closed = finish(pid, fd)
+        out.extend(rest)
+    return bytes(out), status, closed
+
+
+def visible(raw):
+    return raw.replace(b"\x1b", b"<ESC>").decode("utf-8", "replace")
+
+
+def exec_failed(status):
+    return os.WIFEXITED(status) and os.WEXITSTATUS(status) == 127
+
+
+def test_missing_binary_reports_the_error_and_exits_127():
+    missing = "/nonexistent/metacodes-missing-binary"
+    fds_before = sorted(os.listdir("/dev/fd"))
+    raw, status, closed = run_capture(missing, KEYS, 0.3)
+    text = raw.decode("utf-8", "replace")
+    assert f"cannot start {missing}: " in text, text
+    assert "No such file or directory" in text, text
+    assert exec_failed(status), status
+    assert closed, "the terminal stayed open: a process from the failed start kept running"
+    assert sorted(os.listdir("/dev/fd")) == fds_before, "the pty descriptor was not closed"
+    try:
+        os.waitpid(-1, os.WNOHANG)
+    except ChildProcessError:
         pass
-    return bytes(out)
+    else:
+        raise AssertionError("a child of the failed start was left unreaped")
 
 
 def main():
@@ -78,9 +177,13 @@ def main():
         print(f"[SKIP] 二进制不存在/不可执行: {BIN}", file=sys.stderr)
         return 2
     try:
-        raw = run_capture()
+        raw, status, _ = run_capture(BIN, KEYS, 0.3)
     except Exception as e:  # noqa: BLE001
         print(f"[ERROR] PTY 运行失败: {e}", file=sys.stderr)
+        return 2
+    shown = visible(raw)
+    if exec_failed(status):
+        print(f"[ERROR] 子进程启动失败(退出码 127),已读到的输出:\n{shown}", file=sys.stderr)
         return 2
 
     failures = []
@@ -91,7 +194,8 @@ def main():
     n_ptr = raw.count("❯".encode())
     n_foot = raw.count(b"? for shortcuts")
     if n_top == 0 or n_ptr == 0:
-        print(f"[ERROR] 未检测到输入框渲染(╭={n_top} ❯={n_ptr})——pty 可能没驱动到 tty 路径", file=sys.stderr)
+        print(f"[ERROR] 未检测到输入框渲染(╭={n_top} ❯={n_ptr})——pty 可能没驱动到 tty 路径,已读到的输出:\n{shown}",
+              file=sys.stderr)
         return 2
 
     # 断言 1:每帧框元素齐全(上=下边框数,且 ❯/footer 与边框同数)
@@ -124,6 +228,7 @@ def main():
         for f in failures:
             print("  ✗ " + f)
         print(f"  (cursor-up 序列={ups})")
+        print(f"  已读到的输出:\n{shown}")
         return 1
 
     print("=== PTY 输入框测试 PASS ===")
@@ -132,4 +237,8 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--self-test"]:
+        test_missing_binary_reports_the_error_and_exits_127()
+        print("=== PTY 子进程启动失败测试 PASS ===")
+        sys.exit(0)
     sys.exit(main())

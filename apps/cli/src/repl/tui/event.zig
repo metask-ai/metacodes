@@ -4,7 +4,7 @@
 //! 各事件源(键盘/工具/tick/resize/usage)产生 Event;ui.dispatch(state, event) → Effect。
 
 const std = @import("std");
-const types = @import("metacodes-internal").types;
+const PermissionMode = @import("agentcore-sdk").protocol.PermissionMode;
 const input = @import("../input.zig");
 const ui_state = @import("ui_state.zig");
 
@@ -104,7 +104,7 @@ pub const UsageEvent = struct {
     cost_usd: f64 = 0,
     bg_count: usize = 0,
     cron_count: usize = 0,
-    mode: types.PermissionMode = .default,
+    mode: PermissionMode = .default,
 };
 pub const TextChunkEvent = struct { text: []const u8 };
 pub const SetToolEvent = struct { name: []const u8, start_ms: i64 };

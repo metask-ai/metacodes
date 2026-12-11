@@ -27,17 +27,9 @@ const types = @import("../types.zig");
 const model_name = @import("metacodes-base").api.model_name;
 const model_adapter = @import("model_adapter.zig");
 
-/// 顶档(内部 `.xhigh`)在某条路由上的叫法,或只能开关的路由叫 on / off。neutral = 目录没说、或用 OpenAI 词汇 xhigh。
-pub const EffortVocabulary = enum { neutral, max, on_off };
-
-/// 给人看的档位标签:顶档按路由词汇,其余档位各家叫法一致;只能开关的路由叫 on / off。
-pub fn effortLabel(vocabulary: EffortVocabulary, effort: types.ReasoningEffort) []const u8 {
-    return switch (vocabulary) {
-        .on_off => if (effort.active()) "on" else "off",
-        .max => if (effort == .xhigh) "max" else effort.name(),
-        .neutral => effort.name(),
-    };
-}
+const effort_labels = @import("metacodes-base").util.reasoning_effort;
+pub const EffortVocabulary = effort_labels.EffortVocabulary;
+pub const effortLabel = effort_labels.effortLabel;
 
 pub const switched_on_level: types.ReasoningEffort = .high;
 

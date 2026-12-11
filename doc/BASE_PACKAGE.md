@@ -53,16 +53,52 @@ dependency's source path back to its path in the repository, so a module
 rooted in `packages/base` is checked against `layers.zon` whichever builder
 created it.
 
-## 2. The out-of-repo consumer
+## 2. The out-of-repo consumer and publishable archive
 
 `tests/base_package_consumer` is a program outside the repository's build: it
 declares `packages/base` as its dependency, sets `METACODES_LOG_FILE` with
-`platform.paths.setEnv`, logs one line through `util.log`, and reads the file
-back through `platform.fs`. `zig build test:base` (part of `test:units`)
-copies three directories into a fresh build directory, `packages/base`,
-`lib/highlight-zig` and the consumer, and runs `zig build run` there. Nothing
-else of the repository is present, so a base file that reaches outside the
-package, or a dependency the package does not declare, fails the step.
+`platform.paths.setEnv`, logs one line through `util.log`, reads the file
+back through `platform.fs`, and runs `base.highlight.hl_adapter` through `hl`.
+`zig build test:base` (part of `test:units`) copies three directories into a
+fresh build directory, `packages/base`, `lib/highlight-zig` and the consumer,
+and runs `zig build run` there. Nothing else of the repository is present, so a
+base file that reaches outside the package, or a dependency the package does not
+declare, fails the step.
+
+Because Zig forbids a `.path` dependency that escapes a fetched package root,
+in-tree `packages/base/build.zig.zon` cannot be fetched directly by URL while
+`.hl` points to `../../lib/highlight-zig`. For out-of-repo consumption,
+`scripts/agentcore_release.py package-base` emits a self-contained, reproducible
+tarball named `metacodes_base-<agentcore-version>.tar.gz` (plus `.sha256`
+sidecar):
+
+- it includes the root `LICENSE` and tracked files from `packages/base/` except
+  `packages/base/src/code/` (`code_runtime`);
+- it vendors tracked files from `lib/highlight-zig/` (excluding `.gitignore`)
+  under `vendor/highlight-zig/`;
+- it rewrites `.hl` in the packaged `build.zig.zon` to
+  `.{ .path = "vendor/highlight-zig" }`, adds `"LICENSE"` and
+  `"vendor/highlight-zig"` to `.paths`, and rejects any remaining
+  parent-escaping or absolute `.path` dependency.
+
+Passing `--verify-consumer` runs `zig fetch` on the archive, serves it over
+loopback HTTP, and builds and runs `tests/base_package_consumer` from a fresh
+Zig global cache with `.url` + `.hash`:
+
+```zig
+.dependencies = .{
+    .metacodes_base = .{
+        .url = "https://github.com/metask-ai/metacodes/releases/download/agentcore-v0.22.0/metacodes_base-0.22.0.tar.gz",
+        .hash = "<output of zig fetch>",
+    },
+},
+```
+
+Formal `agentcore-vX.Y.Z` releases publish `metacodes_base-X.Y.Z.tar.gz` alongside
+the AgentCore SDK archives and language packages, and `verify-dist` verifies its
+presence and byte-for-byte contents against the tagged tree. Every `main` and
+maintenance push builds and verifies a development archive under
+`agentcore-dev.yml` (`metacodes_base-dev-<sha>`).
 
 ## 3. Version
 
@@ -111,7 +147,7 @@ at `4e673974`). They fall into three groups:
 | File | State | Who sets it, who reads it | Group | ABI today |
 |---|---|---|---|---|
 | `util/log.zig` | default level, module filters, log file fd, `g_stderr_enabled`, request-id seed and counter, write mutex | Level and file come from `METACODES_LOG` and `METACODES_LOG_FILE` on the first log call in each copy. Startup (`packages/runner/src/startup.zig`) also calls `enableVerbose()` (`--verbose`) and `setStderrEnabled(false)` while the TUI owns the terminal, and the CLI passes both to the library (`apps/cli/src/kernel_runtime.zig`). Kernel packages and `packages/agentcore` log through it. | Kernel reads a host setting | Handled since ABI revision 30: `RuntimeSettingsV1` carries the level and module filters (`log_level_code`, `log_modules`), the log file (`log_file`) and whether stderr may be written (`log_stderr_code`). Without the last, a kernel copy that never sees `setStderrEnabled(false)` writes its log lines to stderr, into the TUI's screen. |
-| `util/state_root.zig` | `--state-dir` override, cached resolution | Startup (`packages/runner/src/startup.zig`) calls `setFlagOverride` and `resolve()` and passes the root down; the CLI hands the same root to the library (`apps/cli/src/kernel_runtime.zig`). Core modules never call `resolve()`; they take `state_root` explicitly. In the library, `packages/agentcore` resolves it for the tables that read the user's files (`auth`, `provider`, `models`, `agents`, `mcp`, `transcript`, `kg`). | Kernel reads a host setting | Partial. Since ABI revision 30, `RuntimeSettingsV1.state_dir` sets the library copy's root (`adoptFlagOverride`). A Session still keeps its state at `<workspace_home>/.metacodes` (`legacyDefault`): Session configuration has no state root, so a root chosen by `--state-dir`, `METACODES_HOME` or an install's `etc/metacodes/install.json` does not reach it. |
+| `util/state_root.zig` | `--state-dir` override, cached resolution | Startup (`packages/runner/src/startup.zig`) calls `setFlagOverride` and `resolve()` and passes the root down; the CLI hands the same root to the library (`apps/cli/src/kernel_runtime.zig`). Core modules never call `resolve()`; they take `state_root` explicitly. In the library, `packages/agentcore` resolves it for the tables that read the user's files (`auth`, `provider`, `models`, `agents`, `mcp`, `transcript`, `kg`). | Kernel reads a host setting | Partial. Since ABI revision 30, `RuntimeSettingsV1.state_dir` sets the library copy's root (`adoptFlagOverride`). Since #1291 a Session's state root is `state_dir` when set, else `METACODES_HOME` when the process root was resolved from it, else `<workspace_home>/.metacodes` (`legacyDefault`). A root from `--state-dir` or an install's `etc/metacodes/install.json` reaches a Session only through `state_dir`. |
 | `util/pricing.zig` | the configured model price table | `packages/runner/src/app.zig` installs `model_prices` from the state root's `config.json`; the CLI passes no prices to the library (`apps/cli/src/kernel_runtime.zig`). `effectiveRates` is read by `agent_loop`, `usage`, `isolated_verifier` and `evaluation_backend` in `packages/coding`. | Kernel reads a host setting | Handled since ABI revision 30: `RuntimeSettingsV1.model_prices` (`ModelPriceV1` entries), which the library installs in its copy (`installConfigured`). Without it the kernel's costs use the built-in rates while the TUI shows the configured ones. |
 | `util/toolchain.zig` | layout (`development`/`release`), cached ripgrep and kernel-binary paths | The CLI passes its build's layout to the library (`apps/cli/src/kernel_runtime.zig`); `metacodes-runner` calls `setLayout` (`packages/runner/src/runner_main.zig`). The kernel's grep, glob, code map and find-symbol tools call `ripgrepPath`. | Kernel reads a host setting | Handled since ABI revision 30: `RuntimeSettingsV1.install_layout_code`, which the library adopts for its copy (`adoptLayout`). The layout only orders the ripgrep lookup. Without it the library's copy stays at `development` (`RG_BIN`, beside the library, `PATH`, beside the executable, fixed fallbacks), so where no ripgrep sits beside the library it takes one from `PATH` before the release's pinned one beside the executable. The cached paths are per copy and need nothing. |
 | `platform/signal.zig` | `g_keep_broken_pipe_ignored`, `g_io_restores_broken_pipe` | The CLI calls `ignoreBrokenPipe()`; every `threadedIo` in the same copy then keeps SIGPIPE at `SIG_IGN`. The CLI also declares SIGPIPE ignored to the library (`apps/cli/src/kernel_runtime.zig`). The kernel creates `std.Io.Threaded` through `threadedIo` (AI clients, sandbox admission). | Kernel reads a host setting | Handled since ABI revision 30: `RuntimeSettingsV1.signal_policy_code` (`SIGNAL_POLICY_SIGPIPE_IGNORED`), which the library applies to its copy (`ignoreBrokenPipe`). It must come with the first `runtime->create`: once that copy has created I/O without it (`g_io_restores_broken_pipe`), the declaration is `INVALID_ARGUMENT`. Without it, each `threadedIo` the library's copy creates installs std's empty SIGPIPE handler for the whole process: the EINTR on blocked `recv`/`poll`/`waitpid` that the flag exists to prevent. |
@@ -125,8 +161,10 @@ at `4e673974`). They fall into three groups:
 So the runtime configuration needed five additions before the TUI moves onto
 the ABI: log settings, an explicit state root, the model price table, the
 install layout and the SIGPIPE declaration. Revision 30 added them as
-`RuntimeSettingsV1`; a Session still keeps its state under
-`<workspace_home>/.metacodes` (the `util/state_root.zig` row). `process.zig`
+`RuntimeSettingsV1`; a Session's state root follows `state_dir`, then
+`METACODES_HOME` when the process root came from it, and otherwise stays
+`<workspace_home>/.metacodes` (the
+`util/state_root.zig` row, #1291). `process.zig`
 needed a code change, not a field: the shared serial lock above. The same
 analysis, with the state outside `base` that travels the same way
 (`packages/coding/src/core/context_caps.zig`'s `configureStateRoot`, which
