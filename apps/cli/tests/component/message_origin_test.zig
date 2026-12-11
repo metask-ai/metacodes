@@ -46,7 +46,10 @@ test "L2 message origin: a max-token continuation request is the host's, reaches
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = harness.normalizeSlashes(root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)]);
+    const tmp_path = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    var workspace = try core.workspace_policy.WorkspacePolicy.init(a, .{ .root = tmp_path, .home = tmp_path });
+    defer workspace.deinit();
+    const root = workspace.root;
 
     const cut = try textSseAlloc(a, "m1", "first half ", "max_tokens");
     defer a.free(cut);
