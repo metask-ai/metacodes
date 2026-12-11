@@ -66,6 +66,7 @@ pub const Catalog = struct {
         /// endpoint. null = the catalog did not say.
         messages: ?bool = null,
         thinking_switch: model_adapter.ThinkingSwitch = .family,
+        allows_default_effort: bool = false,
 
         pub fn supportsReasoning(self: Entry, effort: types.ReasoningEffort) bool {
             return (self.reasoning_mask & reasoningBit(effort)) != 0;
@@ -88,7 +89,7 @@ pub const Catalog = struct {
         for (self.entries.items) |entry| {
             const id = try allocator.dupe(u8, entry.model_id);
             errdefer allocator.free(id);
-            try copy.entries.append(allocator, .{ .model_id = id, .max_tokens = entry.max_tokens, .max_input_tokens = entry.max_input_tokens, .reasoning_mask = entry.reasoning_mask, .image_input = entry.image_input, .effort_vocabulary = entry.effort_vocabulary, .messages = entry.messages, .thinking_switch = entry.thinking_switch });
+            try copy.entries.append(allocator, .{ .model_id = id, .max_tokens = entry.max_tokens, .max_input_tokens = entry.max_input_tokens, .reasoning_mask = entry.reasoning_mask, .image_input = entry.image_input, .effort_vocabulary = entry.effort_vocabulary, .messages = entry.messages, .thinking_switch = entry.thinking_switch, .allows_default_effort = entry.allows_default_effort });
         }
         return copy;
     }
@@ -152,6 +153,7 @@ pub const Catalog = struct {
             const image_input = extractImageInput(obj);
             const messages = extractMessagesEndpoint(obj);
             const thinking_switch = if (gateway) |g| g.thinking_switch else .family;
+            const allows_default_effort = if (gateway) |g| g.allows_default_effort else false;
 
             const id_owned = try self.allocator.dupe(u8, id);
             errdefer self.allocator.free(id_owned);
@@ -164,6 +166,7 @@ pub const Catalog = struct {
                 .effort_vocabulary = effort_vocabulary,
                 .messages = messages,
                 .thinking_switch = thinking_switch,
+                .allows_default_effort = allows_default_effort,
             });
             log.debug("catalog", "model {s}: max_tokens={?d} max_input_tokens={?d} image_input={?}", .{ id, mt, mit, image_input });
         }
@@ -345,7 +348,7 @@ fn effortBlockMask(caps: []const u8) u8 {
     return mask;
 }
 
-const GatewayReasoning = struct { mask: u8, vocabulary: EffortVocabulary, thinking_switch: model_adapter.ThinkingSwitch };
+const GatewayReasoning = struct { mask: u8, vocabulary: EffortVocabulary, thinking_switch: model_adapter.ThinkingSwitch, allows_default_effort: bool = false };
 
 const switched_on_or_off = GatewayReasoning{ .mask = reasoningBit(switched_on_level), .vocabulary = .on_off, .thinking_switch = .off_or_on };
 
@@ -370,8 +373,9 @@ fn gatewayReasoning(arena: std.mem.Allocator, caps: []const u8) ?GatewayReasonin
         .empty => switched_on_or_off,
         .missing => .{
             .mask = 0,
-            .vocabulary = .neutral,
+            .vocabulary = if (raw.disable_supported) .on_off else .neutral,
             .thinking_switch = if (raw.disable_supported) .off_or_levels else .family,
+            .allows_default_effort = raw.disable_supported,
         },
     };
 }
@@ -846,12 +850,19 @@ test "a gateway model that names no level is offered off and on only where the c
         try std.testing.expectEqualSlices(types.ReasoningEffort, &.{ .none, switched_on_level }, reasoningOptions(switched.reasoning_mask, &buf));
         try std.testing.expectEqual(model_adapter.ThinkingSwitch.off_or_on, switched.thinking_switch);
         try std.testing.expectEqual(EffortVocabulary.on_off, switched.effort_vocabulary);
+        try std.testing.expect(!switched.allows_default_effort);
     }
-    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.none}, reasoningOptions(catalog.entries.items[2].reasoning_mask, &buf));
-    try std.testing.expectEqual(model_adapter.ThinkingSwitch.off_or_levels, catalog.entries.items[2].thinking_switch);
+    const missing_efforts = catalog.entries.items[2];
+    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.none}, reasoningOptions(missing_efforts.reasoning_mask, &buf));
+    try std.testing.expectEqual(model_adapter.ThinkingSwitch.off_or_levels, missing_efforts.thinking_switch);
+    try std.testing.expectEqual(EffortVocabulary.on_off, missing_efforts.effort_vocabulary);
+    try std.testing.expect(missing_efforts.allows_default_effort);
+    try std.testing.expectEqualStrings("off", effortLabel(missing_efforts.effort_vocabulary, .none));
     for (catalog.entries.items[3..5]) |unswitched| {
         try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.none}, reasoningOptions(unswitched.reasoning_mask, &buf));
         try std.testing.expectEqual(model_adapter.ThinkingSwitch.family, unswitched.thinking_switch);
+        try std.testing.expectEqual(EffortVocabulary.neutral, unswitched.effort_vocabulary);
+        try std.testing.expect(!unswitched.allows_default_effort);
         try std.testing.expectEqualStrings("none", effortLabel(unswitched.effort_vocabulary, .none));
     }
     const effort_block = catalog.entries.items[5];
@@ -867,6 +878,8 @@ test "a gateway model that names no level is offered off and on only where the c
     defer copy.deinit();
     try std.testing.expectEqual(model_adapter.ThinkingSwitch.off_or_on, copy.thinkingSwitchFor("switches"));
     try std.testing.expectEqualStrings("on", copy.effortLabelFor("switches", .high));
+    try std.testing.expect(copy.entries.items[2].allows_default_effort);
+    try std.testing.expectEqual(EffortVocabulary.on_off, copy.entries.items[2].effort_vocabulary);
 }
 
 test "Catalog gateway reasoning includes minimal, preserves max, requires translated, and switches on at medium" {

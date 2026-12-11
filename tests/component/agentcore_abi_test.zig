@@ -20757,6 +20757,13 @@ test "L2 models: list_offers emits gateway reasoning controls and defaults for a
         const offer = offerOf(listed, "metask", hidden) orelse return error.OfferMissing;
         try std.testing.expectEqual(@as(usize, 0), offer.get("controls").?.array.items.len);
     }
+
+    const default_verdict = try expectProviderOk(&fixture, try tableCall(&fixture, models.validateSelection(), "{\"provider\":\"metask\",\"model\":\"missing-efforts\"}"));
+    try std.testing.expect(default_verdict.get("valid").?.bool);
+    const off_verdict = try expectProviderOk(&fixture, try tableCall(&fixture, models.validateSelection(), "{\"provider\":\"metask\",\"model\":\"missing-efforts\",\"effort\":\"none\"}"));
+    try std.testing.expect(off_verdict.get("valid").?.bool);
+    const invalid_verdict = try expectProviderOk(&fixture, try tableCall(&fixture, models.validateSelection(), "{\"provider\":\"metask\",\"model\":\"missing-efforts\",\"effort\":\"high\"}"));
+    try std.testing.expect(!invalid_verdict.get("valid").?.bool);
 }
 
 test "L2 provider: set_default, list and describe read OpenRouter's kept listing as the models table does, and an offer id outside the named provider resolves to nothing" {

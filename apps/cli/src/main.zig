@@ -1250,7 +1250,7 @@ fn printReplacedNote(replaced: auth_sdk.AuthReplaced) void {
     std.debug.print("{s}{s}\n", .{ if (note.warn) "warning: " else "", note.text });
 }
 
-const ModelChoice = struct { model: MetaskModel, effort: sign_in.Effort };
+const ModelChoice = struct { model: MetaskModel, effort: ?sign_in.Effort };
 
 /// The model and reasoning level, chosen line by line from `models`.
 fn promptModelAndEffort(allocator: std.mem.Allocator, models: []const MetaskModel) !ModelChoice {
@@ -1264,16 +1264,20 @@ fn promptModelAndEffort(allocator: std.mem.Allocator, models: []const MetaskMode
         std.debug.print("\n", .{});
     }
     const model = models[try promptChoice(allocator, models.len)];
-    const efforts = model.efforts;
-    if (efforts.len == 1) {
-        std.debug.print("\nReasoning effort: {s} (the only choice {s} offers)\n", .{ sign_in.effortLabel(model.effort_vocabulary, efforts[0]), model.id });
-        return .{ .model = model, .effort = efforts[0] };
+    const choices_buf = sign_in.effortChoices(model);
+    const choices = choices_buf.slice();
+    if (choices.len == 0) {
+        return .{ .model = model, .effort = null };
+    }
+    if (choices.len == 1) {
+        std.debug.print("\nReasoning effort: {s} (the only choice {s} offers)\n", .{ choices[0].label, model.id });
+        return .{ .model = model, .effort = choices[0].effort };
     }
     std.debug.print("\nSelect reasoning effort:\n", .{});
-    for (efforts, 0..) |effort, i| {
-        std.debug.print("  {d}. {s}\n", .{ i + 1, sign_in.effortLabel(model.effort_vocabulary, effort) });
+    for (choices, 0..) |choice, i| {
+        std.debug.print("  {d}. {s}\n", .{ i + 1, choice.label });
     }
-    return .{ .model = model, .effort = efforts[try promptChoice(allocator, efforts.len)] };
+    return .{ .model = model, .effort = choices[try promptChoice(allocator, choices.len)].effort };
 }
 
 const MetaskBegin = struct {
@@ -1362,7 +1366,8 @@ fn finishMetaskSignIn(allocator: std.mem.Allocator, login: kernel_auth.Login, se
         std.debug.print("Login setup failed: {s}; nothing was stored.\n", .{@errorName(err)});
         return 1;
     };
-    var answer = login.complete(allocator, .{ .model = choice.model.id, .effort = choice.effort.name() }) catch |err| {
+    const effort_name: ?[]const u8 = if (choice.effort) |effort| effort.name() else null;
+    var answer = login.complete(allocator, .{ .model = choice.model.id, .effort = effort_name }) catch |err| {
         std.debug.print("The sign-in was not stored: {s}\n", .{@errorName(err)});
         return 1;
     };
@@ -1379,12 +1384,13 @@ fn finishMetaskSignIn(allocator: std.mem.Allocator, login: kernel_auth.Login, se
         return 1;
     }
     const completion = answer.decode(Completion) catch Completion{};
+    const effort_text = if (choice.effort) |effort| sign_in.effortLabel(choice.model.effort_vocabulary, effort) else "default";
     std.debug.print("{s}{s}{s}. Model {s}, reasoning {s}. Secrets were not printed.\n", .{
         done,
         if (poll.account != null) " as " else "",
         poll.account orelse "",
         choice.model.id,
-        sign_in.effortLabel(choice.model.effort_vocabulary, choice.effort),
+        effort_text,
     });
     printReplacedNote(completion.replaced);
     if (completion.default_error) |why| {
@@ -1525,7 +1531,8 @@ fn runMetaskKeyLogin(allocator: std.mem.Allocator, key: []const u8) u8 {
         std.debug.print("Login setup failed after API key import: {s}\n", .{@errorName(err)});
         return 1;
     };
-    var answer = login.complete(allocator, .{ .model = choice.model.id, .effort = choice.effort.name() }) catch |err| {
+    const effort_name: ?[]const u8 = if (choice.effort) |effort| effort.name() else null;
+    var answer = login.complete(allocator, .{ .model = choice.model.id, .effort = effort_name }) catch |err| {
         std.debug.print("error: {s}\n", .{@errorName(err)});
         return 1;
     };

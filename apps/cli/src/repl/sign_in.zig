@@ -164,6 +164,57 @@ pub fn settled(login: kernel_auth.Login) bool {
     return !polled.poll.is("running");
 }
 
+pub const EffortChoice = struct {
+    label: []const u8,
+    effort: ?Effort,
+};
+
+pub const EffortChoices = struct {
+    buffer: [8]EffortChoice = undefined,
+    len: usize = 0,
+
+    pub fn slice(self: *const EffortChoices) []const EffortChoice {
+        return self.buffer[0..self.len];
+    }
+};
+
+pub fn allowsDefaultEffort(model: Model) bool {
+    return model.effort_vocabulary == .on_off and model.efforts.len == 1 and model.efforts[0] == .none;
+}
+
+pub fn effortChoices(model: Model) EffortChoices {
+    var out = EffortChoices{};
+    if (allowsDefaultEffort(model)) {
+        out.buffer[0] = .{ .label = "default", .effort = null };
+        out.buffer[1] = .{ .label = effortLabel(model.effort_vocabulary, .none), .effort = .none };
+        out.len = 2;
+        return out;
+    }
+    for (model.efforts) |effort| {
+        if (out.len >= out.buffer.len) break;
+        out.buffer[out.len] = .{
+            .label = effortLabel(model.effort_vocabulary, effort),
+            .effort = effort,
+        };
+        out.len += 1;
+    }
+    return out;
+}
+
+pub fn defaultChoiceIndex(choices: []const EffortChoice) usize {
+    var active: [8]usize = undefined;
+    var count: usize = 0;
+    for (choices, 0..) |choice, index| {
+        const effort = choice.effort orelse continue;
+        if (!effort.active()) continue;
+        if (count == active.len) break;
+        active[count] = index;
+        count += 1;
+    }
+    if (count == 0) return 0;
+    return active[(count - 1) / 2];
+}
+
 pub fn middleLevel(efforts: []const Effort) ?usize {
     var active: [8]usize = undefined;
     var count: usize = 0;
@@ -283,4 +334,39 @@ test "login progress decodes reasoning levels into the shared label types" {
     try std.testing.expectEqualStrings("max", effortLabel(model.effort_vocabulary, model.efforts[2]));
     try std.testing.expectEqualStrings("off", effortLabel(.on_off, model.efforts[0]));
     try std.testing.expectEqualStrings("on", effortLabel(.on_off, model.efforts[1]));
+}
+
+test "effortChoices separates default-or-off, on-off, single-choice, and leveled models" {
+    const missing_efforts = Model{ .id = "kimi-k3.1-pro", .efforts = &.{.none}, .effort_vocabulary = .on_off };
+    try std.testing.expect(allowsDefaultEffort(missing_efforts));
+    const missing_choices = effortChoices(missing_efforts);
+    try std.testing.expectEqual(@as(usize, 2), missing_choices.slice().len);
+    try std.testing.expectEqualStrings("default", missing_choices.slice()[0].label);
+    try std.testing.expect(missing_choices.slice()[0].effort == null);
+    try std.testing.expectEqualStrings("off", missing_choices.slice()[1].label);
+    try std.testing.expectEqual(@as(?Effort, .none), missing_choices.slice()[1].effort);
+    try std.testing.expectEqual(@as(usize, 0), defaultChoiceIndex(missing_choices.slice()));
+
+    const empty_efforts = Model{ .id = "mimo-v2.6-pro", .efforts = &.{ .none, .medium }, .effort_vocabulary = .on_off };
+    try std.testing.expect(!allowsDefaultEffort(empty_efforts));
+    const empty_choices = effortChoices(empty_efforts);
+    try std.testing.expectEqual(@as(usize, 2), empty_choices.slice().len);
+    try std.testing.expectEqualStrings("off", empty_choices.slice()[0].label);
+    try std.testing.expectEqual(@as(?Effort, .none), empty_choices.slice()[0].effort);
+    try std.testing.expectEqualStrings("on", empty_choices.slice()[1].label);
+    try std.testing.expectEqual(@as(?Effort, .medium), empty_choices.slice()[1].effort);
+    try std.testing.expectEqual(@as(usize, 1), defaultChoiceIndex(empty_choices.slice()));
+
+    const no_reasoning = Model{ .id = "glm-5-air", .efforts = &.{.none}, .effort_vocabulary = .neutral };
+    try std.testing.expect(!allowsDefaultEffort(no_reasoning));
+    const single_choices = effortChoices(no_reasoning);
+    try std.testing.expectEqual(@as(usize, 1), single_choices.slice().len);
+    try std.testing.expectEqualStrings("none", single_choices.slice()[0].label);
+    try std.testing.expectEqual(@as(?Effort, .none), single_choices.slice()[0].effort);
+
+    const leveled = Model{ .id = "hy4-flash", .efforts = &.{ .none, .low, .high }, .effort_vocabulary = .neutral };
+    try std.testing.expect(!allowsDefaultEffort(leveled));
+    const leveled_choices = effortChoices(leveled);
+    try std.testing.expectEqual(@as(usize, 3), leveled_choices.slice().len);
+    try std.testing.expectEqual(@as(usize, 1), defaultChoiceIndex(leveled_choices.slice()));
 }

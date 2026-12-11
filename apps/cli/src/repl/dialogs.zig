@@ -1744,33 +1744,33 @@ pub const MetaskSignInDialog = struct {
         self.stage = .failed;
     }
 
-    fn efforts(self: *const MetaskSignInDialog) []const sign_in.Effort {
-        if (self.model_index >= self.models.len) return &.{};
-        return self.models[self.model_index].efforts;
+    fn effortChoices(self: *const MetaskSignInDialog) sign_in.EffortChoices {
+        if (self.model_index >= self.models.len) return .{};
+        return sign_in.effortChoices(self.models[self.model_index]);
     }
 
     /// How many choices the current stage lists.
     fn choiceCount(self: *const MetaskSignInDialog) usize {
         return switch (self.stage) {
             .choose_model => self.models.len,
-            .choose_effort => self.efforts().len,
+            .choose_effort => self.effortChoices().len,
             else => 0,
         };
     }
 
     fn chooseModel(self: *MetaskSignInDialog, index: usize) Step {
         self.model_index = index;
-        const levels = self.efforts();
-        if (levels.len == 1) return self.chooseEffort(0);
+        const choices = self.effortChoices();
+        if (choices.len == 1) return self.chooseEffort(0);
         self.stage = .choose_effort;
-        // The level a model declares in the middle, as `/models` starts on.
-        self.sel = sign_in.middleLevel(levels) orelse 0;
+        self.sel = sign_in.defaultChoiceIndex(choices.slice());
         return .redraw;
     }
 
     fn chooseEffort(self: *MetaskSignInDialog, index: usize) Step {
-        const levels = self.efforts();
-        self.effort = if (index < levels.len) levels[index] else null;
+        const choices = self.effortChoices();
+        const slice = choices.slice();
+        self.effort = if (index < slice.len) slice[index].effort else null;
         self.outcome = .chosen;
         return .done;
     }
@@ -1854,7 +1854,10 @@ pub const MetaskSignInDialog = struct {
                         "";
                     try p.option(i + 1, i == self.sel, entry.id, detail);
                 },
-                else => try p.option(i + 1, i == self.sel, sign_in.effortLabel(self.chosenVocabulary(), self.efforts()[i]), ""),
+                else => {
+                    const choices = self.effortChoices();
+                    try p.option(i + 1, i == self.sel, choices.slice()[i].label, "");
+                },
             }
         }
         if (last < count) try p.dim("  ↓ more");
@@ -2726,6 +2729,33 @@ test "metask sign-in: a model the gateway only switches on and off offers off an
     try testing.expectEqual(Step.done, dialog.key(.{ .char = '2' }));
     try testing.expectEqual(MetaskSignInDialog.Outcome.chosen, dialog.outcome);
     try testing.expectEqualStrings("glm-5-air", dialog.chosenModel().?);
+    try testing.expectEqual(sign_in.Effort.none, dialog.effort.?);
+}
+
+test "metask sign-in: missing efforts with disable offers default and off without forcing none" {
+    var dialog = MetaskSignInDialog.init(testing.allocator);
+    defer dialog.deinit();
+    const models = [_]sign_in.Model{
+        .{ .id = "kimi-k3.1-pro", .efforts = &.{.none}, .effort_vocabulary = .on_off },
+    };
+    dialog.models = &models;
+    dialog.stage = .choose_model;
+    try testing.expectEqual(Step.redraw, dialog.key(.{ .char = '1' }));
+    try testing.expectEqual(MetaskSignInDialog.Stage.choose_effort, dialog.stage);
+    const plain = try renderPlain(&dialog, 120);
+    defer testing.allocator.free(plain);
+    try testing.expect(std.mem.indexOf(u8, plain, "1. default") != null);
+    try testing.expect(std.mem.indexOf(u8, plain, "2. off") != null);
+    try testing.expectEqual(@as(usize, 0), dialog.sel);
+    try testing.expectEqual(Step.done, dialog.key(.enter));
+    try testing.expectEqual(MetaskSignInDialog.Outcome.chosen, dialog.outcome);
+    try testing.expect(dialog.effort == null);
+
+    dialog.stage = .choose_model;
+    dialog.outcome = .cancelled;
+    try testing.expectEqual(Step.redraw, dialog.key(.{ .char = '1' }));
+    try testing.expectEqual(Step.done, dialog.key(.{ .char = '2' }));
+    try testing.expectEqual(MetaskSignInDialog.Outcome.chosen, dialog.outcome);
     try testing.expectEqual(sign_in.Effort.none, dialog.effort.?);
 }
 
