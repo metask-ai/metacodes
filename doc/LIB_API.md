@@ -225,7 +225,7 @@ Spool 在固定内存中增量计算 SHA-256、保存 1152-byte head 与 384-byt
 `ArtifactStoreConfig` 明确区分 `disabled`、`exact_root` 与
 `session_under_workspace_home`。启用 artifact store 的 `AgentSession` 会从首方 kernel
 插件自动选择 `ReadArtifact`；不会回退或放宽到其他全局 built-in。AgentCore 固定使用
-`<workspace.home|root>/.metacodes/agentcore/sessions/<logical_session_id>`，restore 复用
+`<state root>/agentcore/sessions/<logical_session_id>`（状态根：`RuntimeSettingsV1.state_dir`，否则 `METACODES_HOME`，否则 `<workspace.home|root>/.metacodes`），restore 复用
 同一路径，因此模型收到的恢复指令在 Host-only、MCP 和 process-plugin 会话中都闭合。
 
 ### 候选响应边界

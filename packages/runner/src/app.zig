@@ -5662,7 +5662,7 @@ pub const App = struct {
         renamed: []const u8,
     };
 
-    /// 每轮 run 装配前调一次(`session_service.buildRunOptions` 是唯一装配点)。
+    /// 每轮 run 装配前调一次。
     ///
     /// 事故 2026-09-22:agent 把自己的 cwd 改名后,记录的字符串失效,之后每次 Bash 都在
     /// 子进程里 chdir 失败,模型在 exit 127 里空转到 400 轮上限。子进程报告通道让那次失败

@@ -1,25 +1,25 @@
 const std = @import("std");
 const sdk = @import("agentcore-sdk");
-const types = @import("metacodes-internal").types;
+pub const NativeMode = @import("metacodes-internal").types.PermissionMode;
 
-pub fn parseName(name: []const u8) ?types.PermissionMode {
+pub fn parseName(name: []const u8) ?NativeMode {
     return toKernel(sdk.types.PermissionMode.parseName(name) orelse return null);
 }
 
-pub fn parseStrict(name: []const u8) ?types.PermissionMode {
+pub fn parseStrict(name: []const u8) ?NativeMode {
     if (std.mem.indexOfScalar(u8, name, '-') != null) return null;
     return parseName(name);
 }
 
-pub fn parse(name: []const u8) types.PermissionMode {
+pub fn parse(name: []const u8) NativeMode {
     return parseStrict(name) orelse .default;
 }
 
-pub fn canonicalName(mode: types.PermissionMode) []const u8 {
+pub fn canonicalName(mode: NativeMode) []const u8 {
     return fromKernel(mode).canonicalName();
 }
 
-fn toKernel(mode: sdk.types.PermissionMode) types.PermissionMode {
+pub fn toKernel(mode: sdk.types.PermissionMode) NativeMode {
     return switch (mode) {
         .default => .default,
         .accept_edits => .accept_edits,
@@ -29,7 +29,7 @@ fn toKernel(mode: sdk.types.PermissionMode) types.PermissionMode {
     };
 }
 
-fn fromKernel(mode: types.PermissionMode) sdk.types.PermissionMode {
+fn fromKernel(mode: NativeMode) sdk.types.PermissionMode {
     return switch (mode) {
         .default, .prompt => .default,
         .accept_edits => .accept_edits,

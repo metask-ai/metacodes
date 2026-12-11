@@ -382,6 +382,9 @@ jobs:
       - name: Language packages (Python wheel, Node package)
         if: env.RELEASE_PRODUCT != 'metacodes'
         run: python3 scripts/agentcore_release.py package-languages --sdk-prefix "$RUNNER_TEMP/sdk" --dist "$RUNNER_TEMP/dist" --node
+      - name: Base package source archive
+        if: env.RELEASE_PRODUCT != 'metacodes' && matrix.zig_target == 'x86_64-linux-gnu'
+        run: python3 scripts/agentcore_release.py package-base --sdk-prefix "$RUNNER_TEMP/sdk" --dist "$RUNNER_TEMP/dist" --verify-consumer
       # The unit's archive and, on Linux, its symbols archive.
       - name: Archives are reproducible
         if: env.RELEASE_PRODUCT != 'agentcore'
@@ -700,6 +703,13 @@ jobs:
               exit 1
             fi
           done
+          if [ "$RELEASE_PRODUCT" = agentcore ]; then
+            base_archive="metacodes_base-${RELEASE_REF#agentcore-v}.tar.gz"
+            if [[ ! -f "$RUNNER_TEMP/dist/$base_archive" ]]; then
+              echo "::error::Missing release archive: $base_archive"
+              exit 1
+            fi
+          fi
       # Refuses a development version, a package around another library, a
       # version or ABI that disagrees anywhere, and any asset whose name a
       # published release already holds with other bytes.

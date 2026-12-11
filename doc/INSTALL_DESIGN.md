@@ -173,10 +173,10 @@ home directory's `.metacodes` instead. Other fresh installs use
 (`install.zig` `migrateLegacyState`) moves `<prefix>/state` into
 `~/.metacodes` with renames: an entry the shared root lacks is moved, a
 directory both have is merged the same way, and nothing already in the
-shared root is replaced. Only `.env.example`, `agentcore/` (where MetaWork's
-AgentCore host writes tool-output artifacts), `cache/` and `logs/` may
-already be there, and a `models.toml` byte for byte the bundled default
-(`model_context.BUNDLED`), which any metacodes run without an install record
+shared root is replaced. Only `.env.example`, `agentcore/` (per-session
+tool-output artifacts that an AgentCore host writes there), `cache/` and
+`logs/` may already be there, and a `models.toml` byte for byte the bundled
+default (`model_context.BUNDLED`), which any metacodes run without an install record
 writes; the legacy root's own `models.toml` replaces that one. A shared root
 holding anything else, such as an older development build's sign-in or an
 edited `models.toml`, is left alone and the install keeps `state`. When the
@@ -220,7 +220,47 @@ the recorded root: the two upgrade paths disagree for an install whose
 record still names `state`, and only a rerun of the script moves it.
 Whether they should agree is open
 ([#1238](https://github.com/metask-ai/metacodes/issues/1238)); units up to
-0.16 have no `--shared-state`, which arrived in 0.17.0 (fe5a8358). CI runs both scripts on the verified release unit, and
+0.16 have no `--shared-state`, which arrived in 0.17.0 (fe5a8358).
+
+For a 0.16 default install (default prefix, record `state_root` `state`, no
+`--state-dir`), the two paths end in different places:
+
+- A rerun of `scripts/install.sh` or `install.ps1` passes `--shared-state`
+  only at the default prefix (and, on macOS/Linux, with the launcher name
+  `metacodes` and not `--dev`), so the unit chooses `~/.metacodes`
+  (`chooseStateRoot`). Then:
+  - when `<prefix>/state` is empty or holds only disposable entries
+    (`.env.example`, `agentcore/`, `cache/`, `logs/`, the migration journal,
+    the bundled `models.toml`), nothing is moved (`nothing_to_move`) and the
+    record names `~/.metacodes` without checking what it holds;
+  - otherwise the entries are moved into `~/.metacodes` (`migrateLegacyState`)
+    when it holds nothing but those disposable entries, and the record then
+    names `~/.metacodes`. When it holds anything else, or a session runs from
+    the install, nothing is moved and the record keeps `state`. When a move
+    fails, the moves before it are undone and the record keeps `state`; if
+    that undo fails too, the installer says each folder holds part of the
+    state and asks for a rerun (`kept_split`).
+- `metacodes update` runs the new unit's `install --upgrade` without
+  `--shared-state`. `chooseStateRoot` keeps the recorded `state`, no migration
+  runs, and the settings, sign-in and sessions stay in `<prefix>/state`
+  until a rerun of the script moves them.
+
+An isolated 0.16 install gets neither `--shared-state` nor a `--state-dir`,
+so both paths keep `state`. On macOS/Linux that is an install with another
+prefix, a `--dev` install, or the default prefix under another launcher name
+(`scripts/install.sh:577-580`). On Windows it is an install with another
+prefix: `scripts/install.ps1:191-194` checks only the prefix and the launcher
+name does not matter, and the script has no `--dev`.
+
+`metacodes update` has no prefix or launcher-name flag. A leading
+`--state-dir` (`metacodes --state-dir <dir> update`, read by
+`main.zig:665`) only reaches the TinyKG repin (`update.zig:764`), not
+`install --upgrade` (`update.zig:461`), so it cannot name or record a root,
+and a `--state-dir` placed after `update` is an unknown argument
+(`main.zig:661`). Only the installer's `--state-dir`
+(`-StateDir` on Windows) names and records one.
+
+CI runs both scripts on the verified release unit, and
 release.yml on the archives it publishes. For an isolated install with no
 local config or stored credentials, `install.sh` suggests how to reuse an
 existing authenticated home state directory.
