@@ -635,6 +635,25 @@ test "remove takes the definition, its settings, its stored key and a default on
     const shipped = try case.run(&.{}, &.{ "providers", "remove", "deepseek" });
     try shipped.expectExit(2);
     try expectContains(shipped.stderr, "a provider metacodes ships and cannot be removed");
+    try expectContains(shipped.stderr, "logout --provider deepseek` forgets its key.");
+    try expectAbsent(shipped.stderr, "/providers");
+}
+
+test "list marks a disabled provider of one's own without naming a command" {
+    var case: Case = undefined;
+    if (!try case.init()) return error.SkipZigTest;
+    defer case.deinit();
+    try (try case.run(&.{}, &.{ "providers", "add", "relay", "--base-url", "https://relay.example.com/v1", "--protocol", "openai_chat", "--model", "glm-4.6" })).expectExit(0);
+    {
+        var store = try core.provider_config_store.Store.initHome(testing.allocator, case.state);
+        defer store.deinit();
+        _ = try core.provider_config_store.setProviderEnabled(&store, Slug.lit("relay"), false, null);
+    }
+
+    const listed = try case.run(&.{}, &.{ "providers", "list" });
+    try listed.expectExit(0);
+    try expectContains(listed.stdout, "relay  (disabled)\n");
+    try expectAbsent(listed.stdout, "/providers");
 }
 
 test "remove takes a stored login that outlived the definition, the settings and the key" {
