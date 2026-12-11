@@ -220,23 +220,33 @@ Whether they should agree is open
 For a 0.16 default install (default prefix, record `state_root` `state`, no
 `--state-dir`), the two paths end in different places:
 
-- A rerun of `scripts/install.sh` passes `--shared-state` only with the
-  default prefix, the launcher name `metacodes` and no `--dev`; `install.ps1`
-  passes it with the default prefix. The unit then takes `~/.metacodes`
-  (`chooseStateRoot`) and moves `<prefix>/state` there (`migrateLegacyState`)
-  when `~/.metacodes` holds nothing but the entries listed above. The record
-  then names `~/.metacodes`. When it holds anything else, or a session runs
-  from the install, nothing is moved and the record keeps `state`. When a
-  move fails, the moves before it are undone and the record keeps `state`; if
-  that undo fails too, the installer says each folder holds part of the state
-  and asks for a rerun (`kept_split`).
+- A rerun of `scripts/install.sh` or `install.ps1` passes `--shared-state`
+  only at the default prefix (and, on macOS/Linux, with the launcher name
+  `metacodes` and not `--dev`), so the unit chooses `~/.metacodes`
+  (`chooseStateRoot`). Then:
+  - when `<prefix>/state` is empty or holds only disposable entries
+    (`.env.example`, `agentcore/`, `cache/`, `logs/`, the migration journal,
+    the bundled `models.toml`), nothing is moved (`nothing_to_move`) and the
+    record names `~/.metacodes` without checking what it holds;
+  - otherwise the entries are moved into `~/.metacodes` (`migrateLegacyState`)
+    when it holds nothing but those disposable entries, and the record then
+    names `~/.metacodes`. When it holds anything else, or a session runs from
+    the install, nothing is moved and the record keeps `state`. When a move
+    fails, the moves before it are undone and the record keeps `state`; if
+    that undo fails too, the installer says each folder holds part of the
+    state and asks for a rerun (`kept_split`).
 - `metacodes update` runs the new unit's `install --upgrade` without
   `--shared-state`. `chooseStateRoot` keeps the recorded `state`, no migration
   runs, and the settings, sign-in and sessions stay in `<prefix>/state`
   until a rerun of the script moves them.
 
-A rerun with another prefix or another launcher name keeps `state` on both
-paths; `--state-dir` names the root explicitly on both.
+An isolated 0.16 install (another prefix, a `--dev` install, or the default
+prefix under another launcher name) gets neither `--shared-state` nor a
+`--state-dir`, so both paths keep `state`. `metacodes update` has no prefix
+or launcher-name flag, and its `--state-dir` only reaches the TinyKG repin
+(`update.zig:764`), not `install --upgrade` (`update.zig:461`), so it cannot
+name or record a root. Only the installer's `--state-dir` (`-StateDir` on
+Windows) names and records one.
 
 CI runs both scripts on the verified release unit, and
 release.yml on the archives it publishes. For an isolated install with no
