@@ -118,8 +118,8 @@ Rerunning `scripts/install.sh` or `scripts/install.ps1` over it moves that
 state (config, sign-in, `.env`, sessions, the TinyKG memory store,
 `models.toml`) into `~/.metacodes` and switches to it. When `~/.metacodes`
 already holds another sign-in, configuration or sessions, for example an
-older development build's, the install stays on `<prefix>/state` and
-touches neither directory; when the move fails part way, it is undone and
+older development build's, the install stays on `<prefix>/state` and moves
+nothing; when the move fails part way, it is undone and
 the install stays there too. `metacodes update` does not switch, so an install
 upgraded only with it stays on `<prefix>/state`; whether the two should
 agree is open in [#1238](https://github.com/metask-ai/metacodes/issues/1238).
