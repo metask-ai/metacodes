@@ -36,14 +36,14 @@ An unoffered tool returns `unknown_tool` before asking for permission, including
 A sealed Skill gateway forwards remote tool calls to the client, whose tool
 directory and permission rules remain authoritative.
 
-The CLI's `/tools` listing uses the session's teams, TinyKG and preview
+Tool offers use the session's teams, TinyKG and preview
 switches. Zig callers can use `tools.ToolEntry.offeredIn(tools.ToolOffer)`
 to apply these built-in offer gates, including platform registration.
 ToolSearch additionally applies the request, policy and provider capability
 filters; name resolution keeps teams and TinyKG names available.
 
-Zig source callers share the CLI's `/btw` and `/recap` construction from an
-idle Conversation through `ephemeral_query.buildPrompt`: a
+Zig source callers share the built-in interface's `/btw` and `/recap`
+construction (`metacodes-tui` answers neither yet) from an idle Conversation through `ephemeral_query.buildPrompt`: a
 `Query.side_question` carries its question,
 and `Query.recap` requires at least two Conversation records. The returned
 prompt labels injected user-role text as `Host` and preserves the CLI's bytes.
@@ -327,7 +327,7 @@ normative model; the entry points are:
 | `METACODES_MODEL` | the model, as `--model` gives it (the flag wins) |
 | `--preset <name>` / `METACODES_PRESET` | a named setup from `config.json` `presets` (#489; [LOCAL_CONFIG.md](LOCAL_CONFIG.md#presets)), applied as the flags naming its route would: `--model`, `--channel` and `--reasoning-effort` replace one field for that run, `--provider`/`--offer` set it aside, nothing is written back. Below a preset named at start comes the one `directory_presets` remembers for the working directory (its git worktree root, else the directory), then the `/model` default. A name `config.json` does not define stops `-p`, `serve` and `--web` with exit 2, listing the presets; the TUI starts without it and says so under its banner. With `"global_default": false` in `config.json` nothing below the directory's preset applies (the `/model` default, a Metask sign-in, `.env`'s choice; `--api-key` still does): in a directory that remembers none the TUI opens without a model, and `-p`, `serve` and `--web` stop with exit 2 before any request |
 | `<state root>/.env` | the install's local configuration ([LOCAL_CONFIG.md](LOCAL_CONFIG.md)), read once at start and never `setenv`: a layer below the process environment for the names it may set — every registered profile's `env_aliases`, the variables `config.json` names (`providers.<id>.credentials[].env`, `provider_catalogs.<id>.credential_env`), `METACODES_PROVIDER`, `METACODES_MODEL`, `METACODES_PRESET`; a provider's aliases are read from it only when the environment sets none of them. Request addresses (`METACODES_BASE_URL`, `METASK_GATEWAY_URL`, `METASK_SITE_URL`, `METACODES_KEY_CHECK_URL`, `METACODES_KG_URL`, any `*_URL`) are refused; other names are ignored with one warning listing them. Its `METACODES_PRESET`, else its `METACODES_PROVIDER` (else the one provider whose key it holds), applies only when no flag or environment variable names a provider or a preset, the working directory remembers no preset, no `global_selection` is stored and no Metask sign-in exists (`--api-key`, `METASK_API_KEY`, a key or older sign-in in `auth.json`, the Metask session `oauth/metask.json`); keys of several providers and no name choose none, and the run lists them. A `.env` anywhere else, the working directory included, is never read. `metacodes install` writes `<state root>/.env.example` on every install and upgrade and never touches `.env` |
-| no credential at all | the interactive TUI opens without a model (#484): its banner reads `not set — /login, or configure .env`; a prompt, `/retry`, `/edit <n>`, `/init`, `/commit`, `/review`, `/btw`, `/recap` and a Skill are refused with a note before any request is assembled; nothing is probed; no session directory is made until a route binds (`/model`, `/login`). A Metask sign-in in `auth.json` older than #527 with no key and model chosen opens it the same way, and so does a provider named by `--provider`, `--offer`, `METACODES_PROVIDER`, a preset or `.env` that has no credential: the note names that provider's variables, and no other provider is used in its place (#485). `-p`, `-`, `serve`, `--web` and a REPL whose input is a pipe exit non-zero with the sign-in hint (or the named provider's help) instead. The banner names where a bound route's credential came from (`· Metask`, `· from .env`, `· from shell`, `· saved key`, `· signed in`, `· --api-key`) |
+| no credential at all | the interactive TUI opens without a model (#484): its banner reads `not set — /login, or configure .env`; a prompt, `/retry`, `/edit <n>`, `/init`, `/commit`, `/review` and a Skill are refused with a note before any request is assembled (`/btw` and `/recap` too in the built-in interface); nothing is probed; no session directory is made until a route binds (`/model`, `/login`). A Metask sign-in in `auth.json` older than #527 with no key and model chosen opens it the same way, and so does a provider named by `--provider`, `--offer`, `METACODES_PROVIDER`, a preset or `.env` that has no credential: the note names that provider's variables, and no other provider is used in its place (#485). `-p`, `-`, `serve`, `--web` and a REPL whose input is a pipe exit non-zero with the sign-in hint (or the named provider's help) instead. The banner names where a bound route's credential came from (`· Metask`, `· from .env`, `· from shell`, `· saved key`, `· signed in`, `· --api-key`) |
 | Metask credential, no chosen model | a start that uses the Metask session or names Metask (`--provider metask`, `METACODES_PROVIDER=metask`, `.env`'s provider) with no `--model`, `METACODES_MODEL`, `.env` `METACODES_MODEL`, `auth.json` `selected_model` or stored `global_selection` binds none of the compiled Claude entries (#1276). After the credential resolves it lists the models of that credential's gateway (`GET <gateway>/v1/models`, where the start's requests go: the session's gateway with the session token, or the Metask address `--base-url` routes to, with the session token or the key), within one 5 s deadline for the whole list, pages included (a name lookup that hangs ends at the deadline too, #1285); the list is kept on this machine (`<state root>/cache/models/`, never the credential), and with no answer the copy kept from an earlier start is used. The start binds the first model listed. With neither, the interactive TUI opens without a model, its banner reads `not set — /model chooses one`, and a prompt gets `No model is chosen: Metask's model list could not be read (<why>).`; `-p`, `-`, `serve`, `--web`, teammates and a REPL whose input is a pipe exit 2 with `no model is chosen for metask and its model list is not available; pass --model or choose one with /model`. `METACODES_NO_PROBE` skips the request and uses only the kept copy. A key used without naming Metask (`--api-key`, or `METASK_API_KEY` alone) is not changed yet and still starts on the CLI default model. A start that names the `anthropic` alias rather than `metask` (`--provider anthropic`, `METACODES_PROVIDER=anthropic`) with no model keeps the earlier behavior: it binds the first compiled entry, `claude-opus-4-6`, and lists nothing |
 | stored default without a credential | a `global_selection` whose provider has no credential (a Metask one: no Metask session, no Metask key and no key in `auth.json`; a stored Metask route the session authenticates runs at the session's gateway, never at the compiled endpoint with the session's token, #527) is passed over for the levels below it, with one notice: `The default model, <provider> · <model>, has no key or sign-in; this session uses <model> · <origin>.` (under the TUI's banner, else on stderr) (#485) |
 | `metacodes logout` | revokes the Metask session at `$METASK_SITE_URL/api/oauth/revoke` (bounded; a failure is reported and the local sign-out goes on), removes both Metask sign-ins (`auth.json`, `oauth/metask.json` with its refresh token) and a key stored with `login --provider metask`, forgets a stored default that resolves to Metask (one on a model the Metask gateway serves is found in the copy of its list kept on this machine, else in the list it serves, before the session is revoked), deletes the copy of the session's model list kept on this machine, and says which it removed; `METASK_API_KEY` left in the shell or `.env` is named, never removed. `logout --provider metask` is the same (#499) |
@@ -382,9 +382,8 @@ it is; `/model <id>` does the same for one word that reads as a model id (it
 holds a `-`, or starts with `claude-`, `gpt`, `o1`, `o3` or `gemini`) when it
 names one model, and opens the picker filtered by it otherwise, as any other
 word after `/model` does; `/providers` lists routes
-and takes `refresh`, `enable <id>`, `disable <id>`, `remove <id>`; `/alias`
-names a route (`pin`, `float`, `use`, `remove`); `/models` still selects the
-account key of a key route; `/login` alone runs the Metask browser sign-in
+and takes `refresh` and `remove <id>` (`refresh` re-reads Metask's and OpenRouter's model lists; the built-in interface also re-reads `provider_catalogs`; `enable <id>` and `disable <id>` are built-in only); `/alias`
+names a route (`pin`, `float`, `use`, `remove`); `/models` (the account key of a key route) is built-in only; `/login` alone runs the Metask browser sign-in
 `metacodes login` runs (authorization code + PKCE at
 `https://www.metask-ai.com` as the client `metacodes`, scope
 `read model:invoke`, on a loopback `/auth/metask/callback`; `--no-browser`
@@ -448,8 +447,7 @@ mode, the number of Skills and MCP servers, and the path of `config.json`
 follow either way. `/config` prints the same; `/config path` prints only the
 path.
 
-The `/` menu, `/help` and the "Did you mean" suggestion leave out `/tools`,
-`/providers`, `/alias`, `/config` and `/loop`; typed in full, each is listed
+The `/` menu, `/help` and the "Did you mean" suggestion leave out `/providers`, `/alias`, `/config` and `/loop`; typed in full, each is listed
 and runs as before. `/teamwork` is listed only while the `teamwork` preview
 feature is on.
 
@@ -503,8 +501,7 @@ share one input pipeline (`apps/cli/src/session_intent.zig` + `apps/cli/src/sess
   prompt and `!cmd` submission; `/mode` alone reports the mode in force and
   changes nothing. Web/daemon reach them via `POST /command`
   (queued to the driver thread; result arrives as a `command_result` journal
-  event, run-producing commands then execute a normal agent run). Display-only verbs (`/help`,
-  `/tools`, …) are terminal-rendered; web/daemon report them as unsupported.
+  event, run-producing commands then execute a normal agent run). Display-only verbs (`/help`, …) are terminal-rendered; web/daemon report them as unsupported.
   There is no vim editing mode: `/vim` is not a verb, so web/daemon answer it
   as an unsupported command (`CommandUnsupported`) and change nothing.
   `/add-dir` takes an existing directory (a relative path is read from the
@@ -985,7 +982,7 @@ removable by running uninstall again), and 2 means a usage error.
   built-in interface. On Windows `metacodes` gives the console its code page
   back before the hand-over. `metacodes-tui --resume <id>` takes an id or id
   prefix of a stored session of the working directory, by the rule
-  `metacodes --resume` uses, and stops with `error: no session matching
+  `metacodes --resume` uses (a prefix several sessions start with takes the newest), and stops with `error: no session matching
   '<id>' in <dir> (/resume lists them)` when none matches. An argument `metacodes-tui` does not take (`--harnessmm`,
   `--rsi`, `--lsp`, `--plugin-dir`, `--verifier`, ...) hands the session
   back: it prints `note: metacodes-tui does not take '<argument>'; using the
@@ -1012,6 +1009,7 @@ removable by running uninstall again), and 2 means a usage error.
   answers run out a permission request is denied and a question takes its
   first option. A file it cannot read is a warning on stderr; without the
   variable it refuses every request.
+- **Built-in only:** `metacodes-tui` does not run `/btw` or `/recap`, `/providers enable|disable <id>`, the `/kg` subcommands `mem`, `projects` and `refs`, or `/memory edit auto`; each answers `Unknown command` or its usage there. The built-in interface (`--zig-tui`) runs them, and only there does `/providers refresh` re-read `provider_catalogs`.
 - **Input during a reply (`metacodes-tui`):** while a reply is being
   generated the slash menu and `Tab` completion work as they do at the idle
   prompt, and what a typed line does depends on what it is. Plain text goes
@@ -1057,7 +1055,7 @@ removable by running uninstall again), and 2 means a usage error.
   arrives after the reply has ended on its own interrupts nothing, and the
   waiting commands run.
 `metacodes --resume <id>` starts the interactive REPL as a stored session of
-the working directory (an id or id prefix, the rule `/resume <id>` uses) with
+the working directory (an id or id prefix, the rule `/resume <id>` uses: a prefix several sessions start with takes the newest) with
 its conversation, goal and model route restored, and appends to the same
 transcript. Under the banner, the REPL writes the conversation back as its
 turns were shown live (`apps/cli/src/repl/replay.zig`: prompts, replies and tool cards
