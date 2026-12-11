@@ -7684,6 +7684,29 @@ fn usesMetaskGateway(base_url: ?[]const u8) bool {
     return @import("metacodes-ai").api.metask_oauth.usesGateway(allocator, root.path, base_url);
 }
 
+fn sessionStateRoot(state_dir: []const u8) core.state_root.Error![]const u8 {
+    if (state_dir.len != 0) return state_dir;
+    if (@import("platform").paths.metacodesHomeEnv() == null) return "";
+    const resolved = try core.state_root.resolve();
+    if (resolved.source != .env) return "";
+    return resolved.path;
+}
+
+fn refuseUnresolvableMetacodesHome(out_error: ?*wire.OwnedBytesV1) ?u32 {
+    if (runtime_settings.stateDirectoryOverride().len != 0) return null;
+    if (@import("platform").paths.metacodesHomeEnv() == null) return null;
+    _ = core.state_root.resolve() catch |err| return fail(wire.STATUS_INVALID_STATE, metacodesHomeRefusal(err), out_error);
+    return null;
+}
+
+fn metacodesHomeRefusal(err: core.state_root.Error) []const u8 {
+    return switch (err) {
+        error.StateRootNotAbsolute => "the state root (METACODES_HOME) must be an absolute path: pass RuntimeSettingsV1.state_dir or fix METACODES_HOME",
+        error.StateRootVerbatimUnsupported => host_path.refusal("the state root (METACODES_HOME)"),
+        else => "the state root (METACODES_HOME) cannot be resolved: pass RuntimeSettingsV1.state_dir or fix METACODES_HOME",
+    };
+}
+
 /// Construct a facade only from canonical, already-bounded inputs. The caller
 /// retains `skill_binding` on failure and transfers it on success.
 fn buildAbiSession(
@@ -7826,7 +7849,7 @@ fn buildAbiSession(
         config.protocol_kind_code,
     ) orelse return error.InvalidProviderProtocol;
     var workspace = config.workspace;
-    if (workspace.state_root.len == 0) workspace.state_root = runtime_settings.stateDirectoryOverride();
+    if (workspace.state_root.len == 0) workspace.state_root = try sessionStateRoot(runtime_settings.stateDirectoryOverride());
     const core_config = core.agent_session.SessionConfig{
         .provider_kind = config.provider_kind,
         .openai_protocol = openai_protocol,
@@ -8761,6 +8784,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
     const raw_home = text(host.workspace_home) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
     if (api_key.len == 0 or model.len == 0 or raw_root.len == 0) return fail(wire.STATUS_INVALID_ARGUMENT, "api_key, model and workspace_root are required", out_error);
     if (refuseInvalidCredential(api_key, out_error)) |status| return status;
+    if (refuseUnresolvableMetacodesHome(out_error)) |status| return status;
     const transcript_persistence = switch (sessionTranscript(config, out_error)) {
         .refused => |status| return status,
         .chosen => |chosen| chosen,
@@ -8952,6 +8976,7 @@ fn sessionRestoreWithState(
         return fail(wire.STATUS_INVALID_ARGUMENT, "out_session is required", out_error);
     const report_out = out_report orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "out_restore_report_json is required", out_error);
+    if (refuseUnresolvableMetacodesHome(out_error)) |status| return status;
     if (config.struct_size != @sizeOf(wire.SessionRestoreConfigV1) or
         config.reserved0 != 0 or config.reserved1 != 0 or !allZero(config.reserved) or
         host.struct_size != @sizeOf(wire.SessionHostConfigV1) or
@@ -9188,6 +9213,7 @@ fn sessionInitialize(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const w
     const status = if (config.create_config) |create_config|
         sessionCreateWithState(runtime_handle, create_config, callbacks, &session, out_error, goal)
     else blk: {
+        if (refuseUnresolvableMetacodesHome(out_error)) |status| break :blk status;
         const transcript: ?TranscriptPersistence = if (config.restore_transcript == 1) persistence: {
             const root = core.state_root.resolveSessionsRoot() catch |err| return fail(
                 wire.STATUS_INVALID_STATE,
