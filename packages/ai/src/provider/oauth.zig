@@ -938,9 +938,6 @@ const testing = std.testing;
 const FakeExchange = struct {
     calls: usize = 0,
     mutex: sync.Mutex = .{},
-    /// Simulated network time, so the single-flight window is real rather than
-    /// instantaneous.
-    delay_ms: u64 = 0,
     /// Hold the exchange until this many callers wait on the session's
     /// in-flight refresh, so a test's racers are one cohort however late the
     /// runner schedules a thread. A fixed delay is not: on a loaded CI runner
@@ -967,7 +964,6 @@ const FakeExchange = struct {
         const len = @min(refresh_token.len, self.last_presented.len);
         @memcpy(self.last_presented[0..len], refresh_token[0..len]);
         self.last_presented_len = len;
-        const delay = self.delay_ms;
         const hold = self.hold_until_waiters;
         const failure = self.fail;
         const rotate = self.rotate;
@@ -985,7 +981,6 @@ const FakeExchange = struct {
                 sync.sleepMs(1);
             }
         }
-        if (delay > 0) sync.sleepMs(delay);
         if (failure) |err| return err;
 
         return .{
@@ -1496,8 +1491,7 @@ test "concurrent expiry performs exactly one refresh" {
     defer removeSession(&session);
     try seed(a, &session, 0);
 
-    // A real window, so the racers genuinely overlap.
-    var fake = FakeExchange{ .delay_ms = 60 };
+    var fake = FakeExchange{ .hold_until_waiters = .{ .session = &session, .count = 7 } };
     const Worker = struct {
         session: *Session,
         exchange: Exchange,
@@ -1537,7 +1531,7 @@ test "concurrent expiry performs exactly one refresh" {
     // the threads merely ran in sequence, each finding a token the previous one
     // had already refreshed — an outcome a broken implementation produces just
     // as happily. Verified by probe: serializing the spawns fails this line.
-    try testing.expect(session.waited_count > 0);
+    try testing.expect(session.waited_count >= 7);
 }
 
 test "concurrent stale-token refresh performs exactly one exchange" {
