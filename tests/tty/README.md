@@ -44,8 +44,10 @@ TTY_SKIP_MODEL=1 python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-
 `test_slash_menu` 的 T17/T19)经 `e2e_helpers.require_model()` 报 skip,不计为通过。
 
 **继承来的信号设置**:POSIX 上被测程序在 exec 之前,所有信号恢复默认处理、信号屏蔽字清空
-(`tty_driver.reset_inherited_signals`;`_run_posix` 和用例里自己 `pty.fork` 的 `_cli` 都调它),
-和从一个登录 shell 里启动一样。套件因此不随启动它的环境变:`nohup` 或某些 agent 起的命令继承到
+(`tty_driver.reset_inherited_signals`;`_run_posix` 和用例里自己 `pty.fork` 的 `_cli` 都经
+`tty_driver.exec_child` 调它),和从一个登录 shell 里启动一样。`exec_child` 在子进程里的任何失败
+(设环境、切目录、用例的 `before_exec`、exec 本身)都把错误写进 pty 并以 127 退出,不回到测试框架里
+继续跑;父进程从输出里能看到 `cannot start …` 这行。套件因此不随启动它的环境变:`nohup` 或某些 agent 起的命令继承到
 被忽略的 SIGHUP,metacodes 照 `nohup` 的语义不装处理器,关掉终端后它不退出,用例等满 15 秒才失败;
 继承到被屏蔽的 SIGCONT,程序收不到它,`fg` 之后终端留在 canonical 模式,输入框是空的。Python 自己
 在启动时忽略的 SIGPIPE、SIGXFSZ 也一并恢复默认。Windows 的 ConPTY 后端没有可继承的信号设置,不受影响。

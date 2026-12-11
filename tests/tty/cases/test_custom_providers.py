@@ -27,7 +27,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from tty_driver import IS_WINDOWS, READY, WAIT_S, case_tmpdir, reset_inherited_signals, run, wait_for  # noqa: E402
+from tty_driver import IS_WINDOWS, READY, WAIT_S, case_tmpdir, exec_child, run, wait_for  # noqa: E402
 from asserts import TTYAssert  # noqa: E402
 from e2e_helpers import SkipTest  # noqa: E402
 
@@ -162,10 +162,7 @@ def _cli(bin_path, args, env, answers, timeout=WAIT_S):
 
     pid, fd = pty.fork()
     if pid == 0:
-        os.environ.clear()
-        os.environ.update(env)
-        reset_inherited_signals()
-        os.execv(bin_path, [bin_path] + args)
+        exec_child([bin_path] + args, env)
     out = b""
     pending = list(answers)
     deadline = time.monotonic() + timeout
@@ -469,3 +466,14 @@ def test_cli_helper_fails_a_child_still_running_at_the_deadline_and_reaps_it(bin
     except ChildProcessError:
         left = None
     assert left is None, f"the killed child was not reaped: waitpid gave {left}"
+
+
+def test_cli_helper_ends_a_child_whose_binary_cannot_start_and_reports_why(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("_cli drives a POSIX pty")
+    missing = os.path.join(case_tmpdir("cli-missing-"), "no-such-metacodes")
+    code, out = _cli(missing, [], {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}, [])
+    lines = out.replace(b"\r\n", b"\n").splitlines()
+    assert code == 127, f"exit {code}: {out!r}"
+    assert len(lines) == 1 and lines[0].startswith(b"cannot start ") and b"No such file or directory" in lines[0], \
+        f"the child wrote more than its exec error, so it went on running the harness: {out!r}"

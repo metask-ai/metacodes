@@ -20,7 +20,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from tty_driver import IS_WINDOWS, READY, WAIT_S, case_tmpdir, reset_inherited_signals, run, wait_for  # noqa: E402
+from tty_driver import IS_WINDOWS, READY, WAIT_S, case_tmpdir, exec_child, run, wait_for  # noqa: E402
 from asserts import TTYAssert  # noqa: E402
 from e2e_helpers import SkipTest  # noqa: E402
 
@@ -212,12 +212,7 @@ def _cli(bin_path, args, env, answers, timeout=WAIT_S, before_exec=None):
 
     pid, fd = pty.fork()
     if pid == 0:
-        os.environ.clear()
-        os.environ.update(env)
-        reset_inherited_signals()
-        if before_exec is not None:
-            before_exec()
-        os.execv(bin_path, [bin_path] + args)
+        exec_child([bin_path] + args, env, before_exec=before_exec)
     out = b""
     pending = list(answers)
     deadline = time.monotonic() + timeout
@@ -467,3 +462,17 @@ def test_login_dialog_says_a_shell_key_is_read_before_the_key_it_stored(bin_path
                                 "unset it to use the key you just stored.")
         assert shell_key.encode() not in raw and GOOD_KEY.encode() not in raw, "a key value reached the terminal"
         case.assert_stored(GOOD_KEY, kind="api_key")
+
+
+def test_cli_helper_ends_a_child_whose_setup_fails_before_exec_and_reports_why(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("_cli drives a POSIX pty")
+
+    def refuse():
+        raise RuntimeError("setup refused")
+    code, out = _cli(sys.executable, ["-I", "-c", "print('ran')"], {"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                     [], before_exec=refuse)
+    lines = out.replace(b"\r\n", b"\n").splitlines()
+    assert code == 127, f"exit {code}: {out!r}"
+    assert lines == [f"cannot start {sys.executable}: setup refused".encode()], \
+        f"the child went on past its failed setup: {out!r}"

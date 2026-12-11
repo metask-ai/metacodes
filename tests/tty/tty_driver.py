@@ -630,6 +630,30 @@ def reset_inherited_signals():
     signal.pthread_sigmask(signal.SIG_SETMASK, [])
 
 
+CHILD_EXEC_FAILED = 127
+
+
+def exec_child(argv, env, cwd=None, before_exec=None):
+    try:
+        os.environ.clear()
+        os.environ.update(env)
+        if cwd:
+            os.chdir(cwd)
+        reset_inherited_signals()
+        if before_exec is not None:
+            before_exec()
+        os.execv(argv[0], argv)
+    except BaseException as failure:
+        _exit_child(argv[0], failure)
+
+
+def _exit_child(program, failure):
+    try:
+        os.write(2, f"cannot start {program}: {failure}\n".encode("utf-8", "replace"))
+    finally:
+        os._exit(CHILD_EXEC_FAILED)
+
+
 def _open_child_terminal(pid):
     name = subprocess.run(["ps", "-o", "tty=", "-p", str(pid)],
                           capture_output=True, text=True, check=True).stdout.strip()
@@ -657,23 +681,14 @@ def _run_posix(bin_path, key_events, term_size, full_env,
                permission, base_url, cwd, startup_drain, per_key_drain, extra_args=None, timeline=None,
                resizes=None):
     rows, cols = term_size
+    argv = [bin_path] + (["--permission", permission] if permission else []) + list(extra_args or [])
+    if base_url:
+        # 死端口兜底:即便 NO_PROBE 失效,网络调用也立即 refused 不 hang。
+        argv += ["--base-url", base_url]
     pid, fd = pty.fork()
     if pid == 0:
         # 子进程
-        try:
-            os.environ.clear()
-            os.environ.update(full_env)
-            if cwd:
-                os.chdir(cwd)
-            argv = [bin_path] + (["--permission", permission] if permission else []) + list(extra_args or [])
-            if base_url:
-                # 死端口兜底:即便 NO_PROBE 失效,网络调用也立即 refused 不 hang。
-                argv += ["--base-url", base_url]
-            reset_inherited_signals()
-            os.execv(bin_path, argv)
-        except OSError:
-            os._exit(127)
-        os._exit(127)
+        exec_child(argv, full_env, cwd)
 
     # 父进程
     try:
