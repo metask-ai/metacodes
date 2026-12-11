@@ -590,6 +590,11 @@ and compares them with the backup it took first:
 It works on a temporary copy of the default profile (`metacodes-key-probe-…`)
 and leaves the profiles you have alone; `--base default` tests the default
 profile itself and is meant for a machine that is thrown away afterwards.
+While a run is going, do not change, add or remove an existing Terminal
+profile yourself: Terminal can write its profiles back to the saved settings
+when one changes (see "Terminal saves its own copy over an outside change"
+below), and the undo then puts the saved copy from before the run back, which
+drops your change.
 Ctrl+C and SIGTERM end a run through the same undo. The undo deletes only
 the profiles the run brought in: the names it wrote down before each import,
 names with its prefix, and the numbered copies Terminal made of those
@@ -604,7 +609,8 @@ Terminal to quit by AppleScript; no key is sent to make it. The
 `Apple Terminal key probe` workflow
 (`.github/workflows/apple-terminal-keys.yml`, started by hand) runs `probe` and
 both forms of the experiment on GitHub's macOS 15 and macOS 26 runners and
-reopens Terminal at the end to see what it kept.
+reopens Terminal at the end to see what it kept. Its `runners` input takes
+`macos-15`, `macos-26` or `both`.
 
 "Current tab" and "New window" are the bytes Shift+Return sent right after the
 step, without reopening Terminal: `1b 0d` is the newline, `0d` a plain Return.
@@ -613,8 +619,13 @@ Apple silicon runners (run 48596716609, at `1ae26db4`): macOS 15.8.2 with
 Terminal 2.14 (455.1), whose default profile is Basic, and macOS 26.7.2 with
 Terminal 2.15 (470.2), whose default profile is Clear Dark. They show the run
 on the default profile itself (`--base default`); the run on a temporary copy
-gave the same in every cell, with `metacodes-key-probe-… 1` as the name and
-0.1 s and 0.5 s for the AppleScript answer.
+gave the same in every cell except the name, the timing and route 3's undo
+cell. That cell says the mapping went with the temporary profile, which the
+undo deleted. The default-profile run's cell says the mapping was gone from the
+saved settings once Terminal saved its profiles, and that its undo ran no
+`defaults import`, because the saved settings already matched the start. Its
+name was `metacodes-key-probe-… 1`, and the AppleScript answers took 0.1 s and
+0.5 s.
 
 | macOS | Route | Current tab | New window | Authorization prompt | Colours and font | Name given | Undo |
 | --- | --- | --- | --- | --- | --- | --- | --- |
