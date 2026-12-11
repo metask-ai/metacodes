@@ -1,7 +1,7 @@
 pub mod add_dir;
 mod agents_cmd;
 pub mod alias;
-mod clear;
+pub mod clear;
 mod compact;
 mod config;
 pub mod cost;
@@ -21,7 +21,7 @@ pub mod macros;
 mod mcp;
 pub mod memory;
 mod mode;
-mod model;
+pub mod model;
 mod permissions;
 pub mod providers;
 mod resume;
@@ -237,7 +237,7 @@ pub fn dispatch(state: &mut UiState, line: &str) -> Option<Vec<Effect>> {
         return Some(run(state, trimmed, exit::COMMAND.run, ""));
     }
     if trimmed == "?" {
-        let report = crate::view::shortcut_lines(state.width).join("\n");
+        let report = crate::view::shortcut_lines(state.newline.current(), state.width).join("\n");
         state.echo_user(trimmed);
         state.push_result(&report);
         return Some(vec![Effect::Redraw]);

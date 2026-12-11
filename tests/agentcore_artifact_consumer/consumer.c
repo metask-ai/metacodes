@@ -9,7 +9,7 @@
 #error "revision 28 must not retain historical callback aliases"
 #endif
 
-#if METASK_AGENTCORE_ABI_REVISION != 31u || \
+#if METASK_AGENTCORE_ABI_REVISION != 34u || \
     METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 != 16384u || \
     METASK_AGENTCORE_MAX_SUBMITTED_INPUTS_V1 != 64u || \
     METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1 != 16777216u || \
@@ -65,6 +65,9 @@
     METASK_AGENTCORE_STATUS_NOT_USER_MESSAGE != 32u || \
     METASK_AGENTCORE_STATUS_MESSAGE_POSITION_COMPACTED != 33u || \
     METASK_AGENTCORE_STATUS_CONFIG_CONFLICT != 34u || \
+    METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED != 35u || \
+    METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED != 36u || \
+    METASK_AGENTCORE_MAX_WRITER_PRODUCT_BYTES_V1 != 128u || \
     METASK_AGENTCORE_MAX_STREAM_RETRY_BUDGET_V1 != 8u || \
     METASK_AGENTCORE_TRANSCRIPT_OUTCOME_NONE != 0u || \
     METASK_AGENTCORE_TRANSCRIPT_OUTCOME_WRITTEN != 1u || \
@@ -76,8 +79,9 @@
     METASK_AGENTCORE_TRANSCRIPT_ERROR_PATH_TOO_LONG != 4u || \
     METASK_AGENTCORE_TRANSCRIPT_ERROR_LOCK_BUSY != 5u || \
     METASK_AGENTCORE_TRANSCRIPT_ERROR_OUT_OF_MEMORY != 6u || \
-    METASK_AGENTCORE_TRANSCRIPT_ERROR_IO != 7u
-#error "source-free Revision 23-31 codes must match the public contract"
+    METASK_AGENTCORE_TRANSCRIPT_ERROR_IO != 7u || \
+    METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT != 8u
+#error "source-free Revision 23-32 codes must match the public contract"
 #endif
 
 #ifdef _WIN32
@@ -720,6 +724,84 @@ static void host_stream_release(void *ctx,
     if (detail != NULL) *detail = (metask_agentcore_owned_bytes_v1){0};
 }
 
+static int shell_abort(const metask_agentcore_api_v1 *api, const char *cwd) {
+    if (api->session->struct_size != 88 ||
+        offsetof(metask_agentcore_session_api_v1, run_input_constrained) != 72 ||
+        offsetof(metask_agentcore_session_api_v1, abort_shell) != 80 ||
+        api->session->abort_shell == NULL) {
+        return 90;
+    }
+    metask_agentcore_owned_bytes_v1 diagnostic = {0};
+    metask_agentcore_bytes_view_v1 builtin[] = {view("Bash")};
+    metask_agentcore_runtime_config_v1 runtime_config = {0};
+    runtime_config.struct_size = sizeof(runtime_config);
+    runtime_config.builtin_tools = builtin;
+    runtime_config.builtin_tool_count = 1;
+    metask_agentcore_runtime *runtime = NULL;
+    if (api->runtime->create(&runtime_config, NULL, &runtime, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_OK ||
+        runtime == NULL) {
+        return release_error(api, &diagnostic, 91);
+    }
+    metask_agentcore_session_host_config_v1 host = {0};
+    host.struct_size = sizeof(host);
+    host.provider_kind_code = METASK_AGENTCORE_PROVIDER_ANTHROPIC;
+    host.protocol_kind_code = METASK_AGENTCORE_PROTOCOL_DEFAULT;
+    host.permission_mode_code = METASK_AGENTCORE_PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = METASK_AGENTCORE_SHELL_UNRESTRICTED;
+    host.api_key = view("c-consumer-key");
+    host.base_url = view("http://127.0.0.1:9/v1/messages");
+    host.workspace_root = view(cwd);
+    host.workspace_home = view(cwd);
+    host.allowed_tools = builtin;
+    host.allowed_tool_count = 1;
+    metask_agentcore_session_create_config_v1 config = {0};
+    config.struct_size = sizeof(config);
+    config.host = &host;
+    config.model = view("c-consumer-model");
+    metask_agentcore_session_callbacks_v1 callbacks = {0};
+    callbacks.struct_size = sizeof(callbacks);
+    callbacks.on_event = on_event;
+    metask_agentcore_session *session = NULL;
+    if (api->session->create(runtime, &config, &callbacks, &session, &diagnostic) !=
+            METASK_AGENTCORE_STATUS_OK ||
+        session == NULL) {
+        api->buffer_release(&diagnostic);
+        api->runtime->destroy(runtime, &diagnostic);
+        return release_error(api, &diagnostic, 92);
+    }
+    int code = 0;
+    metask_agentcore_owned_bytes_v1 output = {0};
+    if (api->session->abort_shell(session, 0, &diagnostic) !=
+        METASK_AGENTCORE_STATUS_INVALID_ARGUMENT) {
+        code = 93;
+    } else if ((api->buffer_release(&diagnostic),
+                api->session->abort_shell(session, 9, &diagnostic)) !=
+               METASK_AGENTCORE_STATUS_INVALID_STATE) {
+        code = 94;
+    } else if ((api->buffer_release(&diagnostic),
+                api->session->run_shell(session,
+                                        view("{\"command\":\"echo ok\",\"operation_id\":1}"),
+                                        &output, &diagnostic)) != METASK_AGENTCORE_STATUS_OK ||
+               !owned_contains(&output, "\"message_position\":1") ||
+               owned_contains(&output, "\"interrupted\"")) {
+        code = 95;
+    } else if ((api->buffer_release(&diagnostic),
+                api->session->abort_shell(session, 1, &diagnostic)) !=
+               METASK_AGENTCORE_STATUS_TOO_LATE) {
+        code = 96;
+    }
+    api->buffer_release(&output);
+    api->buffer_release(&diagnostic);
+    if (api->session->destroy(session, &diagnostic) != METASK_AGENTCORE_STATUS_OK && code == 0)
+        code = 97;
+    api->buffer_release(&diagnostic);
+    if (api->runtime->destroy(runtime, &diagnostic) != METASK_AGENTCORE_STATUS_OK && code == 0)
+        code = 98;
+    api->buffer_release(&diagnostic);
+    return code;
+}
+
 /* Revision 25 (#336): one Session's provider credential, rotated twice
  * against a loopback provider that records each request's authorization
  * header. The Run's first request carries the creation key; its Host stream
@@ -1123,7 +1205,7 @@ int main(int argc, char **argv) {
     /* Revision 21: the Host's own knowledge of its models' image input. The
      * vision model's name is in no built-in family; the Claude name is, and
      * the Host's "unsupported" outranks that family. */
-    metask_agentcore_model_capability_v1 model_capabilities[2];
+    metask_agentcore_model_capability_v1 model_capabilities[3];
     memset(model_capabilities, 0, sizeof(model_capabilities));
     model_capabilities[0].struct_size = (uint32_t)sizeof(model_capabilities[0]);
     model_capabilities[0].image_input_code = METASK_AGENTCORE_CAPABILITY_SUPPORTED;
@@ -1131,8 +1213,15 @@ int main(int argc, char **argv) {
     model_capabilities[1].struct_size = (uint32_t)sizeof(model_capabilities[1]);
     model_capabilities[1].image_input_code = METASK_AGENTCORE_CAPABILITY_UNSUPPORTED;
     model_capabilities[1].model = view("claude-c-consumer");
+    metask_agentcore_model_profile_v1 model_profile = {0};
+    model_profile.struct_size = (uint32_t)sizeof(model_profile);
+    model_profile.max_input_tokens = 300000u;
+    model_profile.max_tokens = 52000u;
+    model_capabilities[2].struct_size = (uint32_t)sizeof(model_capabilities[2]);
+    model_capabilities[2].model = view("c-consumer-model-v2");
+    model_capabilities[2].profile = &model_profile;
     session_host.model_capabilities = model_capabilities;
-    session_host.model_capability_count = 2;
+    session_host.model_capability_count = 3;
     /* A Host persona: replace the kernel identity, add one Host section. */
     metask_agentcore_prompt_section_v1 prompt_sections[2];
     memset(prompt_sections, 0, sizeof(prompt_sections));
@@ -1173,6 +1262,14 @@ int main(int argc, char **argv) {
         api->session->destroy(session, &diagnostic);
         api->runtime->destroy(runtime, &diagnostic);
         return release_error(api, &diagnostic, 16);
+    }
+    if (!description_contains(api, session, "\"window_tokens\":300000") ||
+        !description_contains(api, session, "\"max_input_tokens\":300000") ||
+        !description_contains(api, session, "\"max_tokens\":52000")) {
+        stop_server(&server);
+        api->session->destroy(session, &diagnostic);
+        api->runtime->destroy(runtime, &diagnostic);
+        return release_error(api, &diagnostic, 82);
     }
     metask_agentcore_permission_rule_set_v1 empty_rules = {0};
     empty_rules.struct_size = sizeof(empty_rules);
@@ -1616,6 +1713,10 @@ int main(int argc, char **argv) {
         return release_error(api, &diagnostic, 20);
     }
     api->buffer_release(&diagnostic);
-    puts("AgentCore source-free C consumer: ABI table, callback, active-Run input, multimodal input, stream retry budget, rewind to a user message, goal, host-scheduled team, credential rotation and lifecycle OK");
+    {
+        int aborted = shell_abort(api, cwd);
+        if (aborted != 0) return aborted;
+    }
+    puts("AgentCore source-free C consumer: ABI table, callback, active-Run input, multimodal input, stream retry budget, rewind to a user message, goal, host-scheduled team, credential rotation, shell abort and lifecycle OK");
     return 0;
 }

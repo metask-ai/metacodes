@@ -117,6 +117,9 @@ pub enum ScriptAction {
     Panic,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OffersAsk(pub u64);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KernelMsg {
     Event(CoreEvent),
@@ -124,7 +127,10 @@ pub enum KernelMsg {
     RunEnded(RunEnd),
     Script(ScriptAction),
     TeamworkInterviewed(Result<String, String>),
-    OffersRefreshed(Result<String, String>),
+    OffersRefreshed {
+        ask: OffersAsk,
+        listed: Result<String, String>,
+    },
     OpenRouterListed(Result<usize, crate::route::openrouter_listing::Failure>),
     Warning(String),
     McpWait(bool),
@@ -275,6 +281,7 @@ pub enum Slot {
     TeamworkStart,
     ProviderDescribe,
     Offers,
+    ResolveSelection,
     ProviderRemove,
     ProviderSetDefault,
     LoginBegin,
@@ -299,6 +306,7 @@ impl Slot {
                 | Slot::SkillOverrides
                 | Slot::TeamworkSnapshot
                 | Slot::Offers
+                | Slot::ResolveSelection
         )
     }
 }
@@ -328,6 +336,73 @@ pub enum Reply {
     Json(String),
     Messages(Vec<event::SavedMessage>),
     Compact(CompactReport),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduledWakeup {
+    pub id: String,
+    pub next_fire_unix: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wakeup {
+    Unlisted,
+    Absent,
+    Pending(ScheduledWakeup),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeupStop {
+    Unlisted,
+    Absent,
+    Cancelled,
+}
+
+#[derive(serde::Deserialize)]
+struct JobListing {
+    scheduled: Option<Vec<ScheduledJob>>,
+}
+
+#[derive(serde::Deserialize)]
+struct ScheduledJob {
+    id: String,
+    next_fire_unix: i64,
+    dynamic_wakeup: Option<bool>,
+}
+
+pub fn wakeup_in(listing: &str) -> Result<Wakeup, String> {
+    let listing: JobListing =
+        serde_json::from_str(listing).map_err(|_| "InvalidResponse".to_string())?;
+    let Some(jobs) = listing.scheduled else {
+        return Ok(Wakeup::Unlisted);
+    };
+    let mut pending = None;
+    for job in jobs {
+        let dynamic = job
+            .dynamic_wakeup
+            .ok_or_else(|| "WakeupIdentityUnavailable".to_string())?;
+        if !dynamic {
+            continue;
+        }
+        if pending.is_some() {
+            return Err("InvalidResponse".to_string());
+        }
+        pending = Some(ScheduledWakeup {
+            id: job.id,
+            next_fire_unix: job.next_fire_unix,
+        });
+    }
+    Ok(pending.map_or(Wakeup::Absent, Wakeup::Pending))
+}
+
+pub fn stop_wakeup<K: Kernel + ?Sized>(kernel: &mut K) -> Result<WakeupStop, String> {
+    match kernel.pending_wakeup()? {
+        Wakeup::Unlisted => Ok(WakeupStop::Unlisted),
+        Wakeup::Absent => Ok(WakeupStop::Absent),
+        Wakeup::Pending(wakeup) => kernel
+            .cancel_wakeup(&wakeup)
+            .map(|()| WakeupStop::Cancelled),
+    }
 }
 
 pub type KernelSink = Arc<dyn Fn(KernelMsg) + Send + Sync>;
@@ -400,7 +475,13 @@ pub trait Kernel {
     fn take_due(&mut self) -> Result<Vec<String>, String> {
         Ok(Vec::new())
     }
-    fn refresh_offers(&mut self) -> Result<(), String> {
+    fn pending_wakeup(&mut self) -> Result<Wakeup, String> {
+        Ok(Wakeup::Absent)
+    }
+    fn cancel_wakeup(&mut self, _wakeup: &ScheduledWakeup) -> Result<(), String> {
+        Err("Unsupported".to_string())
+    }
+    fn refresh_offers(&mut self) -> Result<OffersAsk, String> {
         Err("Unsupported".to_string())
     }
     fn refresh_openrouter(
@@ -458,6 +539,9 @@ pub trait Kernel {
         Err("Unsupported".to_string())
     }
     fn state_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+    fn sessions_root(&self) -> Option<std::path::PathBuf> {
         None
     }
     fn export_session(&mut self, _dest_dir: &std::path::Path) -> Result<Option<String>, String> {
@@ -526,6 +610,8 @@ pub fn install_dir_of(exe: &std::path::Path) -> Option<std::path::PathBuf> {
 
 pub const STATE_ENV: &str = "METACODES_HOME";
 
+pub const SESSIONS_ENV: &str = "METACODES_SESSIONS_DIR";
+
 pub const INSTALL_MANIFEST: &str = "etc/metacodes/install.json";
 
 pub const INSTALL_SCHEMA: &str = "metacodes-install-v1";
@@ -592,6 +678,43 @@ pub fn resolve_state_root(
         std::path::Path::new(&home).join(DEFAULT_STATE_DIR)
     };
     Ok(trim_trailing_separators(without_verbatim(root)))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionsRootError {
+    NotAbsolute,
+}
+
+impl SessionsRootError {
+    pub fn message(self) -> String {
+        match self {
+            SessionsRootError::NotAbsolute => format!(
+                "error: the sessions root must be an absolute path (--sessions-dir / {SESSIONS_ENV})"
+            ),
+        }
+    }
+}
+
+pub fn resolve_sessions_root(
+    flag: Option<&std::path::Path>,
+    env: Option<std::ffi::OsString>,
+) -> Result<Option<std::path::PathBuf>, SessionsRootError> {
+    let given = |v: Option<std::ffi::OsString>| v.filter(|d| !d.is_empty());
+    let root = if let Some(dir) = flag.filter(|d| !d.as_os_str().is_empty()) {
+        if !dir.is_absolute() {
+            return Err(SessionsRootError::NotAbsolute);
+        }
+        dir.to_path_buf()
+    } else if let Some(dir) = given(env) {
+        let dir = std::path::PathBuf::from(dir);
+        if !dir.is_absolute() {
+            return Err(SessionsRootError::NotAbsolute);
+        }
+        dir
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(trim_trailing_separators(without_verbatim(root))))
 }
 
 fn manifest_root(prefix: &std::path::Path) -> Result<Option<std::path::PathBuf>, StateRootError> {
@@ -685,12 +808,16 @@ pub const FEEDBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 fn cli_command(
     args: &[String],
     state_root: Option<&std::path::Path>,
+    sessions_root: Option<&std::path::Path>,
 ) -> (std::ffi::OsString, std::process::Command) {
     let program = cli_program_in(std::env::var_os(CLI_BIN_ENV), install_dir().as_deref());
     let mut command = std::process::Command::new(&program);
     command.args(args).stdin(std::process::Stdio::null());
     if let Some(root) = state_root {
-        command.env("METACODES_HOME", root);
+        command.env(STATE_ENV, root);
+    }
+    if let Some(root) = sessions_root {
+        command.env(SESSIONS_ENV, root);
     }
     (program, command)
 }
@@ -701,7 +828,8 @@ fn cli_output<K: Kernel + ?Sized>(
     state_root: Option<&std::path::Path>,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, String> {
-    let (program, mut command) = cli_command(args, state_root);
+    let sessions_root = kernel.sessions_root();
+    let (program, mut command) = cli_command(args, state_root, sessions_root.as_deref());
     command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -761,7 +889,8 @@ pub fn spawn_cli<K: Kernel + ?Sized>(
     args: &[String],
     state_root: Option<&std::path::Path>,
 ) -> Result<(), String> {
-    let (program, mut command) = cli_command(args, state_root);
+    let sessions_root = kernel.sessions_root();
+    let (program, mut command) = cli_command(args, state_root, sessions_root.as_deref());
     command
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());

@@ -317,6 +317,7 @@ const cli_cases = [_]CliCase{
     .{ .name = "providers-help", .args = &.{ "providers", "--help" } },
     .{ .name = "teamwork-help", .args = &.{ "teamwork", "--help" } },
     .{ .name = "terminal-setup-help", .args = &.{ "terminal-setup", "--help" } },
+    .{ .name = "terminal-setup-newline-state", .args = &.{ "terminal-setup", "--newline-state" } },
     .{ .name = "update-help", .args = &.{ "update", "--help" } },
     .{ .name = "uninstall-help", .args = &.{ "uninstall", "--help" } },
     .{ .name = "error-unknown-flag", .args = &.{"--no-such-flag"} },

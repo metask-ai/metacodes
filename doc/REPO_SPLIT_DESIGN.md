@@ -1,6 +1,6 @@
 # 拆成内核、呈现态、bench 三个仓库：方案、TUI 引用归类和 ABI 缺口
 
-状态：方案已确认，第 0 步（本文档）。其余步骤按 §8 的分解推进，本文不含任何代码迁移。
+状态：方案已确认，第 0 步（本文档）与第 1 步（`bench/` 独立为 [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench) 仓库并从主仓移除）已完成；其余步骤按 §8 的分解推进。
 
 metacodes 现在是一个仓库，里面耦合着三样东西：内核（agent 运行时和对外的 C
 ABI）、呈现态（TUI、web）和 bench（评测工作台）。目标是拆成三个仓库：内核有自己的版本和发布节奏，TUI

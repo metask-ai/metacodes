@@ -14,7 +14,7 @@ pub const transcript_name = "transcript.jsonl";
 pub const meta_name = "meta.json";
 pub const session_files = [_][]const u8{ transcript_name, meta_name, "spans.jsonl" };
 pub const max_file_bytes: usize = 128 * 1024 * 1024;
-pub const max_meta_bytes: usize = 1024 * 1024;
+pub const max_meta_bytes: usize = transcript.MAX_META_BYTES;
 pub const max_report_id_bytes: usize = 128;
 
 pub const File = struct {
@@ -74,15 +74,32 @@ pub const CollectError = error{ LockBusy, ReadFailed, FileTooLarge, OutOfMemory 
 const RawFiles = [session_files.len]?[]u8;
 
 fn readSessionFiles(gpa: std.mem.Allocator, session_dir: []const u8, raw: *RawFiles) CollectError!void {
-    var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    const lock_path = std.fmt.bufPrint(&lock_buf, "{s}/{s}", .{ session_dir, transcript_name }) catch return error.ReadFailed;
-    var lock: ?file_lock.Lock = file_lock.acquire(lock_path, .{}) catch |err| switch (err) {
-        error.NoParentDir => return,
-        error.AccessDenied, error.NoSpace => null,
-        error.LockBusy => return error.LockBusy,
-        error.PathTooLong => return error.ReadFailed,
+    var meta_unreadable = false;
+    const format_info = transcript.readFormatInfo(session_dir, gpa) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.MetaTooLarge, error.OpenFailed, error.ReadFailed => blk: {
+            meta_unreadable = true;
+            break :blk transcript.FormatInfo{};
+        },
+        else => blk: {
+            meta_unreadable = true;
+            break :blk transcript.FormatInfo{};
+        },
     };
+    defer format_info.deinit(gpa);
+
+    var lock: ?file_lock.Lock = null;
     defer if (lock) |*held| held.release();
+    if (!format_info.isFutureFormat() and !meta_unreadable) {
+        var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const lock_path = std.fmt.bufPrint(&lock_buf, "{s}/{s}", .{ session_dir, transcript_name }) catch return error.ReadFailed;
+        lock = file_lock.acquire(lock_path, .{}) catch |err| switch (err) {
+            error.NoParentDir => return,
+            error.AccessDenied, error.NoSpace => null,
+            error.LockBusy => return error.LockBusy,
+            error.PathTooLong => return error.ReadFailed,
+        };
+    }
     for (session_files, raw) |name, *slot| slot.* = try readPresent(gpa, session_dir, name, max_file_bytes);
 }
 
@@ -160,21 +177,67 @@ pub fn isReportId(text: []const u8) bool {
     return true;
 }
 
-pub fn restoredMeta(arena: std.mem.Allocator, meta: ?[]const u8, report_id: ?[]const u8, message_count: usize) error{OutOfMemory}![]u8 {
+pub fn restoredMeta(arena: std.mem.Allocator, meta: ?[]const u8, report_id: ?[]const u8, message_count: usize) error{ MetaTooLarge, OutOfMemory }![]u8 {
+    return restoredMetaWithProduct(arena, meta, report_id, message_count, transcript.DEFAULT_WRITER_PRODUCT);
+}
+
+pub fn restoredMetaWithProduct(
+    arena: std.mem.Allocator,
+    meta: ?[]const u8,
+    report_id: ?[]const u8,
+    message_count: usize,
+    writer_product: []const u8,
+) error{ MetaTooLarge, OutOfMemory }![]u8 {
     var object: std.json.ObjectMap = .empty;
     if (meta) |bytes| {
         if (std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch null) |value| {
             if (value == .object) object = value.object;
         }
     }
-    if (report_id) |id| {
-        const title = if (object.get("title_guess")) |value| if (value == .string) value.string else "" else "";
-        try object.put(arena, "title_guess", .{ .string = try std.fmt.allocPrint(arena, "[{s}] {s}", .{ id, title }) });
+    const effective_product = if (writer_product.len > 0) writer_product else transcript.DEFAULT_WRITER_PRODUCT;
+    const model_str = if (object.get("model")) |v| if (v == .string) v.string else "" else "";
+    const existing_title = if (object.get("title_guess")) |v| if (v == .string) v.string else "" else "";
+    const title_str = if (report_id) |id|
+        try std.fmt.allocPrint(arena, "[{s}] {s}", .{ id, existing_title })
+    else
+        existing_title;
+    const compact_boundary: ?i64 = if (object.get("compact_boundary")) |v| if (v == .integer) v.integer else null else null;
+    const compact_summary: ?[]const u8 = if (object.get("compact_summary")) |v| if (v == .string) v.string else null else null;
+
+    var buf = std.ArrayList(u8).empty;
+    var w: std.Io.Writer.Allocating = .fromArrayList(arena, &buf);
+    defer buf = w.toArrayList();
+    w.writer.print(
+        "{{\"format_version\":{d},\"writer_product\":{f},\"kernel_version\":{f},\"model\":{f},\"last_modified_ns\":{d},\"message_count\":{d}",
+        .{
+            transcript.FORMAT_VERSION,
+            std.json.fmt(effective_product, .{}),
+            std.json.fmt(transcript.KERNEL_VERSION, .{}),
+            std.json.fmt(model_str, .{}),
+            util_time.nowWallNs(),
+            message_count,
+        },
+    ) catch return error.OutOfMemory;
+    if (report_id != null or object.get("title_guess") != null) {
+        w.writer.print(",\"title_guess\":{f}", .{std.json.fmt(title_str, .{})}) catch return error.OutOfMemory;
     }
-    try object.put(arena, "last_modified_ns", .{ .integer = @intCast(util_time.nowWallNs()) });
-    if (object.get("model") == null) try object.put(arena, "model", .{ .string = "" });
-    try object.put(arena, "message_count", .{ .integer = @intCast(message_count) });
-    return std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = object }, .{});
+    if (compact_boundary) |cb| {
+        w.writer.print(",\"compact_boundary\":{d}", .{cb}) catch return error.OutOfMemory;
+    }
+    if (compact_summary) |cs| {
+        w.writer.print(",\"compact_summary\":{f}", .{std.json.fmt(cs, .{})}) catch return error.OutOfMemory;
+    }
+    if (meta) |bytes| {
+        if (transcript.extractMetaExtrasJson(bytes, arena) catch null) |extras| {
+            if (extras.len > 0) {
+                w.writer.writeByte(',') catch return error.OutOfMemory;
+                w.writer.writeAll(extras) catch return error.OutOfMemory;
+            }
+        }
+    }
+    w.writer.writeByte('}') catch return error.OutOfMemory;
+    if (w.written().len > transcript.MAX_META_BYTES) return error.MetaTooLarge;
+    return w.toOwnedSlice();
 }
 
 pub const RestoreError = error{
@@ -184,6 +247,7 @@ pub const RestoreError = error{
     InvalidSession,
     EmptySession,
     SessionTooLarge,
+    UnsupportedTranscriptFormat,
     WriteFailed,
     OutOfMemory,
 };
@@ -204,6 +268,17 @@ pub fn restore(
     transcript_path: []const u8,
     report_id: ?[]const u8,
 ) RestoreError!session_import.Imported {
+    return restoreWithProduct(gpa, state_root, cwd, transcript_path, report_id, transcript.DEFAULT_WRITER_PRODUCT);
+}
+
+pub fn restoreWithProduct(
+    gpa: std.mem.Allocator,
+    state_root: transcript.StateRoot,
+    cwd: []const u8,
+    transcript_path: []const u8,
+    report_id: ?[]const u8,
+    writer_product: []const u8,
+) RestoreError!session_import.Imported {
     if (report_id) |id| if (!isReportId(id)) return error.InvalidReportId;
     const bytes = try session_import.readSessionFile(gpa, transcript_path);
     defer gpa.free(bytes);
@@ -214,29 +289,38 @@ pub fn restore(
         error.FileTooLarge => error.InvalidSession,
     };
     defer if (meta) |owned| gpa.free(owned);
+    if (meta) |meta_bytes| transcript.checkWritableMetaBytes(meta_bytes, gpa) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.UnsupportedTranscriptFormat => error.UnsupportedTranscriptFormat,
+        error.InvalidMeta => error.InvalidSession,
+    };
 
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    const validated = transcript.prepareTranscriptImport(bytes, gpa) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TranscriptTooLarge, error.TranscriptLineTooLarge => error.SessionTooLarge,
+        else => error.InvalidSession,
+    };
+    defer if (validated.repaired_bytes) |owned| gpa.free(owned);
+    const message_count = validated.message_count;
+    if (message_count == 0) return error.EmptySession;
+
+    const final_meta = restoredMetaWithProduct(arena, meta, report_id, message_count, writer_product) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.MetaTooLarge => error.SessionTooLarge,
+    };
+
     const sid = session_id.gen();
     const dir = try transcript.sessionDir(arena, state_root, cwd, sid);
     util_fs.mkdirParents(dir) catch return error.WriteFailed;
+    var held = @import("session_lock.zig").SessionLock.acquire(dir) catch return error.WriteFailed;
     errdefer transcript.deleteSession(gpa, state_root, cwd, sid) catch {};
-    try writeSessionFile(gpa, dir, transcript_name, bytes);
-    try writeSessionFile(gpa, dir, meta_name, try restoredMeta(arena, meta, report_id, 0));
-
-    var conversation = Conversation.init(gpa);
-    defer conversation.deinit();
-    transcript.loadTranscript(&conversation, dir, gpa) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.TranscriptTooLarge, error.TranscriptLineTooLarge => error.SessionTooLarge,
-        error.OpenFailed, error.ReadFailed, error.LockBusy, error.AccessDenied, error.NoSpace => error.WriteFailed,
-        else => error.InvalidSession,
-    };
-    const message_count = conversation.messages.items.len;
-    if (message_count == 0) return error.EmptySession;
-    try writeSessionFile(gpa, dir, meta_name, try restoredMeta(arena, meta, report_id, message_count));
+    defer held.release();
+    try writeSessionFile(gpa, dir, transcript_name, validated.repaired_bytes orelse bytes);
+    try writeSessionFile(gpa, dir, meta_name, final_meta);
     return .{ .id = sid, .message_count = message_count };
 }
 
@@ -451,10 +535,9 @@ test "restore refuses a file that is not a saved session, an empty one and a bad
     try testing.expectEqual(@as(usize, 0), list.len);
     const project_dir = try transcript.projectDir(testing.allocator, state.stateRoot(), "/work/project");
     defer testing.allocator.free(project_dir);
-    var project = try std.Io.Dir.cwd().openDir(testing.io, project_dir, .{ .iterate = true });
-    defer project.close(testing.io);
-    var entries = project.iterate();
-    try testing.expectEqual(@as(?std.Io.Dir.Entry, null), try entries.next(testing.io));
+    const project_dir_z = try testing.allocator.dupeZ(u8, project_dir);
+    defer testing.allocator.free(project_dir_z);
+    try testing.expect(!pfs.exists(project_dir_z.ptr));
 }
 
 test "the restored meta keeps the reported model and summary, and names the report" {
@@ -475,4 +558,133 @@ test "the restored meta keeps the reported model and summary, and names the repo
     try testing.expectEqualStrings("", bare_parsed.object.get("model").?.string);
     try testing.expectEqual(@as(i64, 1), bare_parsed.object.get("message_count").?.integer);
     try testing.expect(bare_parsed.object.get("title_guess") == null);
+}
+
+test "restore refuses invalid meta, corrupted v2 meta, and oversized rendered meta without leaving a session" {
+    var state: TestState = .{ .tmp = undefined };
+    try state.init();
+    defer state.deinit();
+    const valid_t = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"hello\"}]}\n";
+
+    try state.tmp.dir.createDirPath(testing.io, "v0");
+    try state.tmp.dir.writeFile(testing.io, .{ .sub_path = "v0/transcript.jsonl", .data = valid_t });
+    try state.tmp.dir.writeFile(testing.io, .{ .sub_path = "v0/meta.json", .data = "{\"format_version\":0,\"model\":\"m\"}\n" });
+    const v0_path = try std.fmt.allocPrint(testing.allocator, "{s}/v0/transcript.jsonl", .{state.root()});
+    defer testing.allocator.free(v0_path);
+    const v0_dir = try std.fmt.allocPrint(testing.allocator, "{s}/v0", .{state.root()});
+    defer testing.allocator.free(v0_dir);
+    try testing.expectError(error.InvalidSession, restore(testing.allocator, state.stateRoot(), "/work/project", v0_path, null));
+    var collected = try collect(testing.allocator, v0_dir);
+    defer collected.deinit(testing.allocator);
+    const v0_tlock = try std.fmt.allocPrint(testing.allocator, "{s}/transcript.jsonl.lock\x00", .{v0_dir});
+    defer testing.allocator.free(v0_tlock);
+    try testing.expect(!pfs.exists(@ptrCast(v0_tlock.ptr)));
+
+    try state.tmp.dir.createDirPath(testing.io, "v2corrupt");
+    try state.tmp.dir.writeFile(testing.io, .{ .sub_path = "v2corrupt/transcript.jsonl", .data = valid_t });
+    try state.tmp.dir.writeFile(testing.io, .{ .sub_path = "v2corrupt/meta.json", .data = "{\"format_version\":2,\"writer_product\":\"future\",\"broken" });
+    const v2_path = try std.fmt.allocPrint(testing.allocator, "{s}/v2corrupt/transcript.jsonl", .{state.root()});
+    defer testing.allocator.free(v2_path);
+    try testing.expectError(error.UnsupportedTranscriptFormat, restore(testing.allocator, state.stateRoot(), "/work/project", v2_path, null));
+
+    const prefix = "{\"format_version\":1,\"writer_product\":\"a\",\"kernel_version\":\"0.1.0\",\"model\":\"m\",\"last_modified_ns\":1,\"message_count\":1,\"title_guess\":\"hi\",\"compact_boundary\":0,\"compact_summary\":null,\"extra_pad\":\"";
+    const suffix = "\"}\n";
+    const pad_len = max_meta_bytes - prefix.len - suffix.len;
+    const exact_meta = try testing.allocator.alloc(u8, max_meta_bytes);
+    defer testing.allocator.free(exact_meta);
+    @memcpy(exact_meta[0..prefix.len], prefix);
+    @memset(exact_meta[prefix.len .. prefix.len + pad_len], 'x');
+    @memcpy(exact_meta[prefix.len + pad_len ..], suffix);
+
+    try state.tmp.dir.createDirPath(testing.io, "cap");
+    try state.tmp.dir.writeFile(testing.io, .{ .sub_path = "cap/transcript.jsonl", .data = valid_t });
+    try state.tmp.dir.writeFile(testing.io, .{ .sub_path = "cap/meta.json", .data = exact_meta });
+    const cap_path = try std.fmt.allocPrint(testing.allocator, "{s}/cap/transcript.jsonl", .{state.root()});
+    defer testing.allocator.free(cap_path);
+    try testing.expectError(error.SessionTooLarge, restoreWithProduct(testing.allocator, state.stateRoot(), "/work/project", cap_path, "FB-9", "p" ** 128));
+
+    var ten_lines: std.ArrayList(u8) = .empty;
+    defer ten_lines.deinit(testing.allocator);
+    for (0..10) |_| try ten_lines.appendSlice(testing.allocator, valid_t);
+    var measure_arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer measure_arena.deinit();
+    const base_meta_src = "{\"format_version\":1,\"model\":\"m\",\"title_guess\":\"hi\",\"compact_boundary\":0,\"compact_summary\":null,\"extra_pad\":\"\"}";
+    const base_zero = try restoredMetaWithProduct(measure_arena.allocator(), base_meta_src, null, 0, "p");
+    const pad_for_zero_cap = max_meta_bytes - base_zero.len;
+    const edge_prefix = "{\"format_version\":1,\"model\":\"m\",\"title_guess\":\"hi\",\"compact_boundary\":0,\"compact_summary\":null,\"extra_pad\":\"";
+    const edge_suffix = "\"}";
+    const edge_meta = try testing.allocator.alloc(u8, edge_prefix.len + pad_for_zero_cap + edge_suffix.len);
+    defer testing.allocator.free(edge_meta);
+    @memcpy(edge_meta[0..edge_prefix.len], edge_prefix);
+    @memset(edge_meta[edge_prefix.len .. edge_prefix.len + pad_for_zero_cap], 'x');
+    @memcpy(edge_meta[edge_prefix.len + pad_for_zero_cap ..], edge_suffix);
+
+    try state.tmp.dir.createDirPath(testing.io, "ten_over");
+    try state.tmp.dir.writeFile(testing.io, .{ .sub_path = "ten_over/transcript.jsonl", .data = ten_lines.items });
+    try state.tmp.dir.writeFile(testing.io, .{ .sub_path = "ten_over/meta.json", .data = edge_meta });
+    const ten_over_path = try std.fmt.allocPrint(testing.allocator, "{s}/ten_over/transcript.jsonl", .{state.root()});
+    defer testing.allocator.free(ten_over_path);
+    try testing.expectError(error.SessionTooLarge, restoreWithProduct(testing.allocator, state.stateRoot(), "/work/project", ten_over_path, null, "p"));
+
+    const repair_prefix = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"";
+    const repair_suffix = "\"}]}\n";
+    const repair_line_len: usize = 16 * 1024 * 1024;
+    const repair_line = try testing.allocator.alloc(u8, repair_line_len + 1);
+    defer testing.allocator.free(repair_line);
+    const repair_payload_len = repair_line_len - repair_prefix.len - (repair_suffix.len - 1);
+    @memcpy(repair_line[0..repair_prefix.len], repair_prefix);
+    @memset(repair_line[repair_prefix.len .. repair_prefix.len + repair_payload_len - 1], 'a');
+    repair_line[repair_prefix.len + repair_payload_len - 1] = 0x80;
+    @memcpy(repair_line[repair_prefix.len + repair_payload_len ..], repair_suffix);
+
+    try state.tmp.dir.createDirPath(testing.io, "utf8_line_over");
+    try state.tmp.dir.writeFile(testing.io, .{ .sub_path = "utf8_line_over/transcript.jsonl", .data = repair_line });
+    const utf8_line_over_path = try std.fmt.allocPrint(testing.allocator, "{s}/utf8_line_over/transcript.jsonl", .{state.root()});
+    defer testing.allocator.free(utf8_line_over_path);
+    try testing.expectError(error.SessionTooLarge, restoreWithProduct(testing.allocator, state.stateRoot(), "/work/project", utf8_line_over_path, null, "p"));
+
+    const project_dir = try transcript.projectDir(testing.allocator, state.stateRoot(), "/work/project");
+    defer testing.allocator.free(project_dir);
+    const project_dir_z = try testing.allocator.dupeZ(u8, project_dir);
+    defer testing.allocator.free(project_dir_z);
+    try testing.expect(!pfs.exists(project_dir_z.ptr));
+
+    const repair_fit_len: usize = repair_line_len - 2;
+    const repair_fit_line = try testing.allocator.alloc(u8, repair_fit_len + 1);
+    defer testing.allocator.free(repair_fit_line);
+    const repair_fit_payload = repair_fit_len - repair_prefix.len - (repair_suffix.len - 1);
+    @memcpy(repair_fit_line[0..repair_prefix.len], repair_prefix);
+    @memset(repair_fit_line[repair_prefix.len .. repair_prefix.len + repair_fit_payload - 1], 'a');
+    repair_fit_line[repair_prefix.len + repair_fit_payload - 1] = 0x80;
+    @memcpy(repair_fit_line[repair_prefix.len + repair_fit_payload ..], repair_suffix);
+    try state.tmp.dir.createDirPath(testing.io, "utf8_line_fit");
+    try state.tmp.dir.writeFile(testing.io, .{ .sub_path = "utf8_line_fit/transcript.jsonl", .data = repair_fit_line });
+    const utf8_line_fit_path = try std.fmt.allocPrint(testing.allocator, "{s}/utf8_line_fit/transcript.jsonl", .{state.root()});
+    defer testing.allocator.free(utf8_line_fit_path);
+    const imported_utf8_fit = try restoreWithProduct(testing.allocator, state.stateRoot(), "/fit/project", utf8_line_fit_path, null, "p");
+    try testing.expectEqual(@as(usize, 1), imported_utf8_fit.message_count);
+    var reloaded_utf8 = Conversation.init(testing.allocator);
+    defer reloaded_utf8.deinit();
+    const fit_dir = try transcript.sessionDir(testing.allocator, state.stateRoot(), "/fit/project", imported_utf8_fit.id);
+    defer testing.allocator.free(fit_dir);
+    try transcript.loadTranscript(&reloaded_utf8, fit_dir, testing.allocator);
+    try testing.expectEqual(@as(usize, 1), reloaded_utf8.len());
+
+    const fit_pad = pad_for_zero_cap - 1;
+    const fit_meta = try testing.allocator.alloc(u8, edge_prefix.len + fit_pad + edge_suffix.len);
+    defer testing.allocator.free(fit_meta);
+    @memcpy(fit_meta[0..edge_prefix.len], edge_prefix);
+    @memset(fit_meta[edge_prefix.len .. edge_prefix.len + fit_pad], 'x');
+    @memcpy(fit_meta[edge_prefix.len + fit_pad ..], edge_suffix);
+    try state.tmp.dir.createDirPath(testing.io, "ten_fit");
+    try state.tmp.dir.writeFile(testing.io, .{ .sub_path = "ten_fit/transcript.jsonl", .data = ten_lines.items });
+    try state.tmp.dir.writeFile(testing.io, .{ .sub_path = "ten_fit/meta.json", .data = fit_meta });
+    const ten_fit_path = try std.fmt.allocPrint(testing.allocator, "{s}/ten_fit/transcript.jsonl", .{state.root()});
+    defer testing.allocator.free(ten_fit_path);
+    const imported_fit = try restoreWithProduct(testing.allocator, state.stateRoot(), "/fit/project", ten_fit_path, null, "p");
+    try testing.expectEqual(@as(usize, 10), imported_fit.message_count);
+
+    const list = try transcript.listSessions("/work/project", state.stateRoot(), testing.allocator);
+    defer transcript.freeSessionList(list, testing.allocator);
+    try testing.expectEqual(@as(usize, 0), list.len);
 }

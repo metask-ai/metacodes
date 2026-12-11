@@ -222,19 +222,6 @@ all ([doc/API.md](doc/API.md#preview-features)). When you add a preview feature:
   order (`packages/agentcore/abi_v1.zig` fails to compile otherwise). Adding a
   feature adds its bit to the header and every SDK, which is an ABI revision.
 
-## Bench workbench
-
-- Bench code reads a task's `task.toml` and compose files only through the
-  shared task reader in `bench/harbor/bench/`. Pre-pull, egress, the
-  ghcr mirror and container mirrors must agree on which images and services a
-  task has, so a new form or field is added there with a test, never as
-  another regex or parser beside it.
-- Bench workbench state: a setting the user can change after queueing
-  (concurrency, auto-rerun) is stored once, on the record that owns it, and
-  resolved when a queued item launches. Do not copy it into queued items or
-  their launch requests; copy only what must stay fixed once queued (the
-  route, the features, the frozen bundle).
-
 ## PR review and repair workflow
 
 Submit PRs to **metask-ai/metacodes**, including when `origin` is a fork.

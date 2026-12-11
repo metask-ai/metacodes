@@ -1,7 +1,7 @@
 # AgentCore SDK
 
 This directory contains source-free host bindings for the experimental AgentCore
-C ABI v1 revision 31.
+C ABI v1 revision 34.
 
 The negotiated Session Control table is 176 bytes. Its optional `initialize` slot takes a
 separate 48-byte SessionInitializeConfigV1 referencing exactly one existing
@@ -104,7 +104,7 @@ accepts it only at the locked SHA-256, ABI revision, target and commit or
 version, and unpacks it. A patch version keeps the ABI revision, a minor may
 move it with migration notes, and while ABI v1 is experimental the match is
 exact ([doc/RELEASE_AUTOMATION_DESIGN.md](../doc/RELEASE_AUTOMATION_DESIGN.md)
-§2b, §4). Revision 31 is
+§2b, §4). Revision 33 is
 the Agent Runtime surface; it does not expose an independent Completion client.
 `RuntimeConfigV1.settings` (Revision 30) hands the library the process settings
 a Host resolves at startup: log level, module filter, log file and whether the
@@ -203,9 +203,12 @@ supplies its own `currentDate` block or sets `RunOptionsV1.time_context_code`
 to `TIME_CONTEXT_OFF`; `TIME_CONTEXT_UTC_OFFSET` dates the Run in
 `utc_offset_minutes` instead of the process's zone.
 `SessionHostConfigV1.model_capabilities` lets the Host declare which of its
-models take image input; a declaration outranks the built-in model-family
-table, holds across `set_model` and restore, and `describe` reports the answer
-with its source. An image Run for a model nothing covers is refused as
+models take image input and, through `ModelCapabilityV1.profile`
+(`ModelProfileV1`, Revision 32), each model's input window and output limit; a
+declaration outranks the built-in model-family table, its limits outrank
+`<state root>/models.toml` and the provider's listing, it holds across
+`set_model`, `set_route` and restore, and `describe` reports the answer with
+its source and the limits in effect. An image Run for a model nothing covers is refused as
 `IMAGE_INPUT_CAPABILITY_UNKNOWN` (29), distinct from `IMAGE_INPUT_UNSUPPORTED`
 (28).
 The `goal` table gives a Session one objective with an optional token budget:
@@ -259,7 +262,25 @@ before closing the Runtime, allowing JS to answer callbacks during join.
 Zig `RequestGateLease` and Rust `RunConstraints::with_request_gate` retain a
 heap/Arc context for background children; release/drop the caller's owner after
 the synchronous entry returns. A raw C context must live until its paired
-release. See the [binary contract](../doc/AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-31)
+release. See the [binary contract](../doc/AGENTCORE_BINARY_ABI.md#per-run-constraints-revision-32)
 for exact field, validation and thread semantics. Sources and evaluation budget
 accounting remain Host choices; the kernel applies the existing request gate
 and tool ceilings at their original execution boundaries.
+
+## Stopping a shell command
+
+Revision 32's extension profile appends a second optional Session slot,
+`session.abort_shell`, at offset 80 (the table is 88 bytes; discovery argument
+1 still returns the 72-byte table). Each binding reads an optional slot only
+when the table reaches that slot's end offset (80 for
+`run_input_constrained`, 88 for `abort_shell`) and the slot is non-null. A
+`run_shell` request that carries `"operation_id"` can be stopped from another
+thread with `abort_shell(operation_id)`; its result then carries
+`"interrupted":true`. `OK` only means the signal reached the running command,
+so show the `run_shell` result, not the abort status. Zig:
+`api.session().abortShell()`; Rust: `api.session().abort_shell()`; Python:
+`session.abort_shell(operation_id)`; Node: `session.abortShell(operationId)`.
+The Python and Node clients do not bind `run_shell` yet, so they cannot send
+a command with an `operation_id`, and their `abort_shell` has nothing to stop
+until they do; the Zig and Rust bindings expose both.
+See the [binary contract](../doc/AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).

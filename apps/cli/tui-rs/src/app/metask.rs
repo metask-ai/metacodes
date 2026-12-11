@@ -860,18 +860,21 @@ pub fn chat_bound(
     let effort = dialog.effort.clone();
     match outcome {
         Ok(json) => {
-            super::reports::adopt_route(state, &json);
+            let reload = super::reports::adopt_route(state, &json);
             let request = json!({
                 "provider": "metask",
                 "model": model,
                 "effort": effort,
             })
             .to_string();
-            vec![ask(
-                Purpose::MetaskChatDefault(answer),
-                Slot::ProviderSetDefault,
-                request,
-            )]
+            vec![
+                reload,
+                ask(
+                    Purpose::MetaskChatDefault(answer),
+                    Slot::ProviderSetDefault,
+                    request,
+                ),
+            ]
         }
         Err(why) => {
             let mut fx = completed(state, Ok(answer));
@@ -911,14 +914,14 @@ pub fn bound(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effect
         return Vec::new();
     }
     match outcome {
-        Ok(json) => {
-            super::reports::adopt_route(state, &json);
-            vec![ask(
+        Ok(json) => vec![
+            super::reports::adopt_route(state, &json),
+            ask(
                 Purpose::MetaskCompleted,
                 Slot::LoginComplete,
                 json!({"action": "finish"}).to_string(),
-            )]
-        }
+            ),
+        ],
         Err(why) => vec![ask(
             Purpose::MetaskRolledBack(why),
             Slot::LoginComplete,

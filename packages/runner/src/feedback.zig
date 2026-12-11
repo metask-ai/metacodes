@@ -360,7 +360,7 @@ fn discardLate(args: deadline_race.Args(exchangeNow), late: deadline_race.Answer
 
 fn exchangeNow(gpa: std.mem.Allocator, io: std.Io, request: Exchange) ExchangeError!Fetched {
     const uri = std.Uri.parse(request.url) catch return error.InvalidUrl;
-    var http_client = std.http.Client{ .allocator = gpa, .io = io };
+    var http_client = std.http.Client{ .allocator = gpa, .io = platform.name_lookup.cancelable(io) };
     defer http_client.deinit();
     var http_request = http_client.request(request.method, uri, .{
         .extra_headers = request.headers,
@@ -541,4 +541,34 @@ test "the server's answer becomes an id, a size refusal or a refusal with its re
     var odd = outcomeOf(testing.allocator, 200, "not json");
     defer odd.deinit(testing.allocator);
     try testing.expectEqualStrings("MalformedResponse", odd.failed);
+}
+
+test "#1285 a report to a name the resolver never answers fails at its deadline and leaves nothing" {
+    const name_lookup = platform.name_lookup;
+    var stalled = platform.test_support.StalledNameLookup.install();
+    defer stalled.remove();
+
+    const deadline_ms: u32 = 1_000;
+    const io = testing.io;
+    const started = std.Io.Clock.awake.now(io);
+    var outcome = submit(testing.allocator, .{ .origin = "http://stalled-name-lookup.invalid" }, .{
+        .report_json = "{}",
+        .idempotency_key = idempotencyKey(),
+        .timeout_ms = deadline_ms,
+    });
+    defer outcome.deinit(testing.allocator);
+    const waited_ms = started.untilNow(io, .awake).toMilliseconds();
+    try testing.expectEqualStrings("TimedOut", outcome.failed);
+    try testing.expect(waited_ms >= deadline_ms - 50);
+    try testing.expect(waited_ms < deadline_ms + 3_000);
+    try stalled.awaitAsked(io, 1);
+    try testing.expectEqual(@as(u32, 1), stalled.asked());
+    try testing.expectEqual(@as(u32, 1), name_lookup.inFlight());
+
+    stalled.release();
+    var settled_ms: u32 = 0;
+    while (name_lookup.inFlight() != 0) : (settled_ms += 5) {
+        if (settled_ms >= 10_000) return error.TestUnexpectedResult;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
 }

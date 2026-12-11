@@ -303,7 +303,7 @@ const NamedStart = struct { base_url: []const u8, secret: []u8 };
 fn namedStartOnDescriptor(case: *Case, argv: []const [*:0]const u8, provider: [:0]const u8) !NamedStart {
     const arena = case.arena.allocator();
     var config = try case.config(argv);
-    cc.applyStartRoute(&config, arena, provider, cc.StartKey.at(.named));
+    try std.testing.expect(cc.applyStartRoute(&config, arena, provider, cc.StartKey.at(.named)) == .bound);
     var runtime = try core.core_auth.resolveRuntimeCredential(arena, config.state_root, config.api_key, config.auth_precedence);
     defer runtime.deinit(arena);
     try std.testing.expectEqual(core.core_auth.CredentialSource.fd_api_key, runtime.source);
@@ -345,7 +345,7 @@ test "L2 #1250 a key on METACODES_API_KEY_FD is the credential, so the stored ke
     try storeKey(&case, "kimi", "sk-moonshot-global", "global");
     try case.setEnv(core.core_auth.RUNTIME_API_KEY_FD_ENV, null);
     var stored_start = try case.config(&plain);
-    cc.applyStartRoute(&stored_start, case.arena.allocator(), "kimi", cc.StartKey.at(.named));
+    try std.testing.expect(cc.applyStartRoute(&stored_start, case.arena.allocator(), "kimi", cc.StartKey.at(.named)) == .bound);
     try std.testing.expectEqualStrings("https://api.moonshot.ai/v1/chat/completions", stored_start.base_url.?);
 }
 

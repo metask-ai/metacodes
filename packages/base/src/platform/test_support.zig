@@ -11,6 +11,7 @@
 //!   在任何宿主上确定性复现 Windows 早醒,给截止时长的下界做单测。
 //! - `PrivateConsole`:Windows 上测试自己的控制台(伪控制台 + 一个不读输入的子进程)。造出来的键盘
 //!   记录走真实的 `terminal.readInput` / `waitReadable`,不受 ConPTY 管道时序影响。
+//! - `StalledNameLookup`:释放之前不应答的系统域名解析替身(#1285);`give_up_ms` 后自行放弃,回归时用例失败而不是挂死。
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -112,6 +113,63 @@ pub const TickServicedClock = struct {
         // NT 至少等 100 ns,时钟总会前进。
         const due = @divFloor(self.now_ns, tick_ns) * tick_ns + @max(interval, 100);
         self.now_ns = (std.math.divCeil(i96, due, tick_ns) catch unreachable) * tick_ns;
+    }
+};
+
+pub const StalledNameLookup = struct {
+    const name_lookup = @import("name_lookup.zig");
+    const Io = std.Io;
+    const HostName = Io.net.HostName;
+
+    pub const give_up_ms: i64 = 30_000;
+
+    var g_generation: std.atomic.Value(u32) = .init(0);
+    var g_asked: std.atomic.Value(u32) = .init(0);
+
+    pub fn install() StalledNameLookup {
+        g_asked.store(0, .release);
+        name_lookup.replaceSystemLookupForTest(never);
+        return .{};
+    }
+
+    pub fn remove(stalled: *StalledNameLookup) void {
+        stalled.release();
+        name_lookup.replaceSystemLookupForTest(null);
+    }
+
+    pub fn release(_: *StalledNameLookup) void {
+        _ = g_generation.fetchAdd(1, .acq_rel);
+        Io.Threaded.global_single_threaded.io().futexWake(u32, &g_generation.raw, std.math.maxInt(u32));
+    }
+
+    pub fn asked(_: *const StalledNameLookup) u32 {
+        return g_asked.load(.acquire);
+    }
+
+    pub fn awaitAsked(stalled: *const StalledNameLookup, io: Io, count: u32) !void {
+        var waited_ms: u32 = 0;
+        while (stalled.asked() < count) : (waited_ms += 5) {
+            if (waited_ms >= 10_000) return error.TestUnexpectedResult;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+    }
+
+    fn never(
+        _: HostName,
+        io: Io,
+        answers: *name_lookup.Answers,
+        _: HostName.LookupOptions,
+    ) HostName.LookupError!void {
+        defer answers.close(io);
+        const entered = g_generation.load(.acquire);
+        _ = g_asked.fetchAdd(1, .acq_rel);
+        const started = Io.Clock.awake.now(io);
+        while (g_generation.load(.acquire) == entered and started.untilNow(io, .awake).toMilliseconds() < give_up_ms) {
+            io.futexWaitTimeout(u32, &g_generation.raw, entered, .{
+                .duration = .{ .raw = .fromMilliseconds(250), .clock = .awake },
+            }) catch {};
+        }
+        return error.UnknownHostName;
     }
 };
 

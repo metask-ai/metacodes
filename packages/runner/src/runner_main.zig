@@ -11,19 +11,19 @@ const help =
     \\metacodes-runner: run one prompt without a terminal UI, then exit.
     \\
     \\Usage:
-    \\  metacodes-runner [--state-dir <dir>] [options] -p <prompt>
-    \\  metacodes-runner [--state-dir <dir>] [options] - < <prompt-file>
-    \\  metacodes-runner [--state-dir <dir>] [options] --resume-response <json>
-    \\  metacodes-runner [--state-dir <dir>] --preview=teamwork teamwork run --request-file <file> --approve [...]
-    \\  metacodes-runner [--state-dir <dir>] teamwork status <id> [--json] | teamwork resume <id> --approve
-    \\  metacodes-runner [--state-dir <dir>] doctor [--json | --plain] [--strict]
-    \\  metacodes-runner [--state-dir <dir>] feedback reproduce <FB-id | report.zip>
-    \\  metacodes-runner [--state-dir <dir>] feedback send | export [...]
-    \\  metacodes-runner [--state-dir <dir>] import <claude-code|codex|workbuddy|dsh> <session-file>
-    \\  metacodes-runner [--state-dir <dir>] kg install [--config <path>] [--store <path>] [--port <port>]
-    \\  metacodes-runner [--state-dir <dir>] kgd [--config <path>] [--store <path>]
-    \\  metacodes-runner [--state-dir <dir>] ledger metask
-    \\  metacodes-runner [--state-dir <dir>] sealed <install|list|bind|unbind|ledger|serve> [...]
+    \\  metacodes-runner [--state-dir <dir>] [--sessions-dir <dir>] [options] -p <prompt>
+    \\  metacodes-runner [--state-dir <dir>] [--sessions-dir <dir>] [options] - < <prompt-file>
+    \\  metacodes-runner [--state-dir <dir>] [--sessions-dir <dir>] [options] --resume-response <json>
+    \\  metacodes-runner [--state-dir <dir>] [--sessions-dir <dir>] --preview=teamwork teamwork run --request-file <file> --approve [...]
+    \\  metacodes-runner [--state-dir <dir>] [--sessions-dir <dir>] teamwork status <id> [--json] | teamwork resume <id> --approve
+    \\  metacodes-runner [--state-dir <dir>] [--sessions-dir <dir>] doctor [--json | --plain] [--strict]
+    \\  metacodes-runner [--state-dir <dir>] [--sessions-dir <dir>] feedback reproduce <FB-id | report.zip>
+    \\  metacodes-runner [--state-dir <dir>] [--sessions-dir <dir>] feedback send | export [...]
+    \\  metacodes-runner [--state-dir <dir>] [--sessions-dir <dir>] import <claude-code|codex|workbuddy|dsh> <session-file>
+    \\  metacodes-runner [--state-dir <dir>] [--sessions-dir <dir>] kg install [--config <path>] [--store <path>] [--port <port>]
+    \\  metacodes-runner [--state-dir <dir>] [--sessions-dir <dir>] kgd [--config <path>] [--store <path>]
+    \\  metacodes-runner [--state-dir <dir>] [--sessions-dir <dir>] ledger metask
+    \\  metacodes-runner [--state-dir <dir>] [--sessions-dir <dir>] sealed <install|list|bind|unbind|ledger|serve> [...]
     \\  metacodes-runner --version [--json]
     \\
     \\It takes the print-mode options of `metacodes`, among them --provider,
@@ -46,7 +46,7 @@ pub fn main(init: std.process.Init) !void {
     startup.recordForwardedCommand(allocator);
     @import("feedback.zig").build = .{ .commit = build_options.commit, .dirty = build_options.dirty };
     const leading_state_dir = startup.begin(init, allocator);
-    if (kernel_commands.run(init, allocator, leading_state_dir.consumed, startKernelForCommand)) |code| {
+    if (kernel_commands.run(init, allocator, leading_state_dir, startKernelForCommand)) |code| {
         std.process.exit(code);
     }
     var headless: Headless = .{};

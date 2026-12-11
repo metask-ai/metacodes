@@ -140,6 +140,24 @@ pub fn stateRootRefusal(err: state_root.Error) []const u8 {
     };
 }
 
+pub fn resolvedSessionsRoot(failure: *Failure) Error![]const u8 {
+    const resolved = state_root.resolveSessionsRoot() catch |err| return refuse(failure, wire.STATUS_INVALID_STATE, sessionsRootRefusal(err));
+    return resolved.path;
+}
+
+pub fn sessionsRootRefusal(err: state_root.Error) []const u8 {
+    return switch (err) {
+        error.StateRootVerbatimUnsupported => if (platform.paths.metacodesSessionsDirEnv()) |env|
+            if (env.len != 0)
+                @import("host_path.zig").refusal("the sessions root (METACODES_SESSIONS_DIR)")
+            else
+                @import("host_path.zig").refusal("the state root (METACODES_HOME)")
+        else
+            @import("host_path.zig").refusal("the state root (METACODES_HOME)"),
+        else => "no sessions root: pass RuntimeSettingsV1.sessions_dir, set METACODES_SESSIONS_DIR, pass RuntimeSettingsV1.state_dir, or set METACODES_HOME",
+    };
+}
+
 pub fn parseRequest(comptime T: type, arena: std.mem.Allocator, bytes: []const u8, failure: *Failure) Error!T {
     if (bytes.len == 0) return .{};
     return std.json.parseFromSliceLeaky(T, arena, bytes, .{}) catch |err| switch (err) {
@@ -831,7 +849,10 @@ pub fn completeLogin(login: *Login, request_json: []const u8, failure: *Failure)
 
 fn rememberLoginModels(login: *Login) void {
     const worker = login.stage.metask;
-    if (worker.gateway) |gateway| if (worker.models_json) |models| offer_catalog.rememberMetask(login.root, gateway, models);
+    if (worker.gateway) |gateway| if (worker.models_json) |models| {
+        offer_catalog.rememberMetask(login.root, gateway, models);
+        offer_catalog.keepSessionListing(login.root, gateway, models);
+    };
 }
 
 fn finishCompletion(outcome: metask_oauth.ReplacedOutcome, forgotten: DefaultForgotten, failure: *Failure) Error![]u8 {
@@ -981,7 +1002,7 @@ pub fn logout(request_json: []const u8, failure: *Failure) Error![]u8 {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request = try parseRequest(ProviderRequest, arena, request_json, failure);
-    const host = (try offer_catalog.build(failure, root, false)).host;
+    const host = (try offer_catalog.build(failure, root, .{ .remembered = false })).host;
     defer host.destroy();
     var out = Writer.init();
     defer out.deinit();

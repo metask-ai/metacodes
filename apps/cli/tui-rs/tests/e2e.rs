@@ -127,6 +127,57 @@ fn full_conversation_from_start_to_exit() {
     assert!(!text.contains("Permission required"), "{text}");
 }
 
+const REFUSED_CLEAR: &str = "pace instant
+refuse-new-session Busy
+await-input
+assistant 记住了
+end
+";
+
+fn type_line(s: &mut Session, text: &str) {
+    let keys: Vec<Vec<u8>> = text.chars().map(|c| c.to_string().into_bytes()).collect();
+    let refs: Vec<&[u8]> = keys.iter().map(|k| k.as_slice()).collect();
+    s.send_slowly(&refs);
+    s.wait_for("draft", |s| s.draft_lines().concat() == text);
+    s.send(ENTER);
+}
+
+#[test]
+fn a_refused_clear_keeps_the_conversation_on_the_terminal() {
+    let (spec, dir) = Spawn::demo(REFUSED_CLEAR, 80, 24);
+    let mut s = Session::start(spec, dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    type_line(&mut s, "pineapple");
+    s.wait_for("answer", |s| screen_has(s, "⏺ 记住了"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    type_line(&mut s, "/clear");
+    s.wait_for("reason", |s| screen_has(s, "/clear failed: Busy"));
+    s.settle(Duration::from_millis(60));
+
+    let text = s.screen().contents();
+    let order = [
+        "metacodes v",
+        "❯ pineapple",
+        "⏺ 记住了",
+        "❯ /clear",
+        "/clear failed: Busy",
+    ];
+    let mut from = 0;
+    for needle in order {
+        let at = text[from..]
+            .find(needle)
+            .unwrap_or_else(|| panic!("`{needle}` missing or out of order in\n{text}"));
+        from += at + needle.len();
+    }
+
+    s.send(CTRL_C);
+    s.wait_for("exit hint", |s| {
+        s.footer().contains("Press Ctrl-C again to exit")
+    });
+    s.send(CTRL_C);
+    assert_eq!(s.wait_exit(), 0);
+}
+
 #[test]
 fn terminal_title_can_be_turned_off() {
     let (mut spec, dir) = Spawn::demo("await-input\nend\n", 80, 24);

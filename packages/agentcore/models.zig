@@ -15,6 +15,8 @@ const offer_mod = ai.provider.offer;
 const ids = ai.provider.ids;
 const model_tiers = ai.api.model_tiers;
 const codex_usage = ai.api.codex_usage;
+const metask_listing = ai.api.metask_listing;
+const credential_cell = ai.api.credential_cell;
 const types = ai.types;
 
 const allocator = std.heap.c_allocator;
@@ -34,7 +36,67 @@ const ListRequest = struct {
     offset: usize = 0,
     limit: usize = 0,
     refresh: bool = false,
+    metask: ?MetaskRoute = null,
 };
+
+const MetaskRoute = struct {
+    via: enum { session, key },
+    api_key: ?[]const u8 = null,
+    base_url: ?[]const u8 = null,
+};
+
+var wiping_context: u8 = 0;
+
+const wiping_allocator: std.mem.Allocator = .{ .ptr = &wiping_context, .vtable = &.{
+    .alloc = wipingAlloc,
+    .resize = wipingResize,
+    .remap = std.mem.Allocator.noRemap,
+    .free = wipingFree,
+} };
+
+fn wipingAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+    return allocator.rawAlloc(len, alignment, ret_addr);
+}
+
+fn wipingResize(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+    if (new_len < memory.len) std.crypto.secureZero(u8, memory[new_len..]);
+    return allocator.rawResize(memory, alignment, new_len, ret_addr);
+}
+
+fn wipingFree(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+    std.crypto.secureZero(u8, memory);
+    allocator.rawFree(memory, alignment, ret_addr);
+}
+
+fn secureFree(bytes: []u8) void {
+    std.crypto.secureZero(u8, bytes);
+    allocator.free(bytes);
+}
+
+const metask_key_refusal = "metask.api_key must be a key of 1 to MAX_CREDENTIAL_BYTES_V1 printable bytes";
+
+fn metaskListing(request: ListRequest, owned_key: *?[]u8, messages_buffer: []u8, failure: *Failure) Error!catalog_mod.Listing {
+    const metask = request.metask orelse return .{ .remembered = request.refresh };
+    switch (metask.via) {
+        .session => {
+            if (metask.api_key != null or metask.base_url != null) return auth.refuse(failure, wire.STATUS_INVALID_ARGUMENT, "metask via session takes no api_key or base_url");
+            return .{ .session = request.refresh };
+        },
+        .key => {
+            const key = metask.api_key orelse return auth.refuse(failure, wire.STATUS_INVALID_ARGUMENT, metask_key_refusal);
+            credential_cell.validate(key) catch return auth.refuse(failure, wire.STATUS_INVALID_ARGUMENT, metask_key_refusal);
+            const messages_url = metask_listing.keyMessagesUrl(messages_buffer, metask.base_url) catch |err|
+                return provider.invalid(failure, "invalid_base_url", &.{ .{ .key = "base_url", .value = metask.base_url }, .{ .key = "problem", .value = @errorName(err) } });
+            owned_key.* = allocator.dupe(u8, key) catch return auth.outOfMemory(failure);
+            return .{ .key = .{ .api_key = owned_key.*.?, .messages_url = messages_url, .refresh = request.refresh } };
+        },
+    }
+}
+
+fn startCandidate(host: *provider_host.Host, provider_id: Slug, named: ?[]const u8) bool {
+    const profile = host.registry.findById(provider_id) orelse return true;
+    return profile.startChoiceFor(named) == .first_offer;
+}
 
 const ValidateRequest = struct {
     provider: []const u8,
@@ -58,9 +120,9 @@ const Catalog = struct {
     host: *provider_host.Host,
     refresh: catalog_mod.Refresh,
 
-    fn init(failure: *Failure, refresh: bool) Error!Catalog {
+    fn init(failure: *Failure, listing: catalog_mod.Listing) Error!Catalog {
         const root = try auth.resolvedRoot(failure);
-        const built = try catalog_mod.build(failure, root, refresh);
+        const built = try catalog_mod.build(failure, root, listing);
         return .{ .root = root, .host = built.host, .refresh = built.refresh };
     }
 
@@ -76,7 +138,7 @@ const Catalog = struct {
 };
 
 pub fn listOffers(request_json: []const u8, failure: *Failure) Error![]u8 {
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    var arena_state = std.heap.ArenaAllocator.init(wiping_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request = try provider.parse(ListRequest, arena, request_json, failure);
@@ -84,7 +146,11 @@ pub fn listOffers(request_json: []const u8, failure: *Failure) Error![]u8 {
         std.meta.stringToEnum(offer_mod.Capability, name) orelse return provider.invalid(failure, "unknown_capability", &.{.{ .key = "capability", .value = name }})
     else
         null;
-    var catalog = try Catalog.init(failure, request.refresh);
+    var owned_key: ?[]u8 = null;
+    defer if (owned_key) |key| secureFree(key);
+    var messages_buffer: [1024]u8 = undefined;
+    const listing = try metaskListing(request, &owned_key, &messages_buffer, failure);
+    var catalog = try Catalog.init(failure, listing);
     defer catalog.deinit();
     const provider_id: ?Slug = if (request.provider) |name|
         (catalog.host.registry.find(name) orelse return provider.invalid(failure, "unknown_provider", &.{.{ .key = "provider", .value = name }})).id
@@ -104,11 +170,11 @@ pub fn listOffers(request_json: []const u8, failure: *Failure) Error![]u8 {
     };
     var out = Writer.init();
     defer out.deinit();
-    writeList(&out, &catalog, page) catch return auth.outOfMemory(failure);
+    writeList(&out, &catalog, page, request.provider) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
 }
 
-fn writeList(out: *Writer, catalog: *Catalog, page: control_plane.ListPage) !void {
+fn writeList(out: *Writer, catalog: *Catalog, page: control_plane.ListPage, named: ?[]const u8) !void {
     try auth.writeHostNotices(out, catalog.host);
     try out.raw("\"catalog_revision\":");
     try out.number(@intFromEnum(page.meta.catalog_revision));
@@ -132,12 +198,12 @@ fn writeList(out: *Writer, catalog: *Catalog, page: control_plane.ListPage) !voi
     for (page.offers, 0..) |*summary, index| {
         if (index > 0) try out.raw(",");
         const is_default = if (stored) |offer| offer.offer_id.eql(summary.offer_id) else false;
-        try writeOffer(out, summary, is_default);
+        try writeOffer(out, summary, is_default, startCandidate(catalog.host, summary.provider_id, named));
     }
     try out.raw("]}");
 }
 
-fn writeOffer(out: *Writer, offer: *const control_plane.OfferSummary, is_default: bool) !void {
+fn writeOffer(out: *Writer, offer: *const control_plane.OfferSummary, is_default: bool, start_candidate: bool) !void {
     const rendered = offer.offer_id.render();
     try out.raw("{\"offer_id\":");
     try out.string(&rendered);
@@ -169,6 +235,8 @@ fn writeOffer(out: *Writer, offer: *const control_plane.OfferSummary, is_default
     try out.string(@tagName(offer.health.status));
     try out.raw(",\"default\":");
     try out.boolean(is_default);
+    try out.raw(",\"start_candidate\":");
+    try out.boolean(start_candidate);
     try out.raw(",\"limits\":{\"context_window\":");
     try out.optionalNumber(offer.limits.context_window);
     try out.raw(",\"max_input_tokens\":");
@@ -251,14 +319,14 @@ pub fn validateSelection(request_json: []const u8, failure: *Failure) Error![]u8
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const request = try provider.parse(ValidateRequest, arena, request_json, failure);
-    var catalog = try Catalog.init(failure, false);
+    var catalog = try Catalog.init(failure, .{ .remembered = false });
     defer catalog.deinit();
     const profile = catalog.host.registry.find(request.provider) orelse
         return provider.invalid(failure, "unknown_provider", &.{.{ .key = "provider", .value = request.provider }});
     var out = Writer.init();
     defer out.deinit();
     const offer = provider.findOffer(catalog.host, profile.id, request.model) orelse {
-        writeVerdict(&out, null, false, "unknown_model", null, null) catch return auth.outOfMemory(failure);
+        writeVerdict(&out, catalog.host, request.provider, null, false, "unknown_model", null, null) catch return auth.outOfMemory(failure);
         return out.finish() catch auth.outOfMemory(failure);
     };
     var candidate = selection_mod.RuntimeSelection.pinned(offer.offer_id, offer.offer_revision, .session);
@@ -268,15 +336,17 @@ pub fn validateSelection(request_json: []const u8, failure: *Failure) Error![]u8
     }
     const summary = control_plane.OfferSummary.from(offer, false);
     switch (catalog.host.kernel.selectionValidate(candidate)) {
-        .ok => |accepted| writeVerdict(&out, &summary, true, null, null, &accepted) catch return auth.outOfMemory(failure),
-        .unavailable => |err| writeVerdict(&out, &summary, false, @errorName(err), null, null) catch return auth.outOfMemory(failure),
-        .control_rejected => |rejection| writeVerdict(&out, &summary, false, @tagName(rejection.reason), rejection.control_id.slice(), null) catch return auth.outOfMemory(failure),
+        .ok => |accepted| writeVerdict(&out, catalog.host, request.provider, &summary, true, null, null, &accepted) catch return auth.outOfMemory(failure),
+        .unavailable => |err| writeVerdict(&out, catalog.host, request.provider, &summary, false, @errorName(err), null, null) catch return auth.outOfMemory(failure),
+        .control_rejected => |rejection| writeVerdict(&out, catalog.host, request.provider, &summary, false, @tagName(rejection.reason), rejection.control_id.slice(), null) catch return auth.outOfMemory(failure),
     }
     return out.finish() catch auth.outOfMemory(failure);
 }
 
 fn writeVerdict(
     out: *Writer,
+    host: *provider_host.Host,
+    named: ?[]const u8,
     offer: ?*const control_plane.OfferSummary,
     valid: bool,
     reason: ?[]const u8,
@@ -290,7 +360,7 @@ fn writeVerdict(
     try out.raw(",\"control\":");
     try out.optionalString(control);
     try out.raw(",\"offer\":");
-    if (offer) |found| try writeOffer(out, found, false) else try out.raw("null");
+    if (offer) |found| try writeOffer(out, found, false, startCandidate(host, found.provider_id, named)) else try out.raw("null");
     try out.raw(",\"effective_controls\":{");
     if (accepted) |value| for (value.effective_controls.items(), 0..) |entry, index| {
         if (index > 0) try out.raw(",");
@@ -320,7 +390,7 @@ pub fn resolveSelection(request_json: []const u8, failure: *Failure) Error![]u8 
     const request = try provider.parse(ResolveRequest, arena, request_json, failure);
     const input = std.mem.trim(u8, request.input, " \t");
     if (input.len == 0) return provider.invalid(failure, "empty_input", &.{});
-    var catalog = try Catalog.init(failure, false);
+    var catalog = try Catalog.init(failure, .{ .remembered = false });
     defer catalog.deinit();
     const profile = if (request.provider) |name|
         catalog.host.registry.find(name) orelse return provider.invalid(failure, "unknown_provider", &.{.{ .key = "provider", .value = name }})
@@ -352,7 +422,7 @@ pub fn resolveSelection(request_json: []const u8, failure: *Failure) Error![]u8 
 
     var out = Writer.init();
     defer out.deinit();
-    writeResolution(&out, input, tier, named, matches.items) catch return auth.outOfMemory(failure);
+    writeResolution(&out, catalog.host, request.provider, input, tier, named, matches.items) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
 }
 
@@ -376,7 +446,7 @@ fn kindOf(profile: *const ai.provider.profile.ProviderProfile) ?types.ProviderKi
     return null;
 }
 
-fn writeResolution(out: *Writer, input: []const u8, tier: ?model_tiers.Tier, named: model_tiers.Resolved, matches: []const *const ModelOffer) !void {
+fn writeResolution(out: *Writer, host: *provider_host.Host, provider_name: ?[]const u8, input: []const u8, tier: ?model_tiers.Tier, named: model_tiers.Resolved, matches: []const *const ModelOffer) !void {
     try out.raw("{\"input\":");
     try out.string(input);
     try out.raw(",\"tier\":");
@@ -388,7 +458,7 @@ fn writeResolution(out: *Writer, input: []const u8, tier: ?model_tiers.Tier, nam
     try out.raw(",\"resolved\":");
     if (matches.len == 1) {
         const summary = control_plane.OfferSummary.from(matches[0], false);
-        try writeOffer(out, &summary, false);
+        try writeOffer(out, &summary, false, startCandidate(host, summary.provider_id, provider_name));
     } else try out.raw("null");
     try out.raw(",\"ambiguous\":");
     try out.boolean(matches.len > 1);
@@ -396,7 +466,7 @@ fn writeResolution(out: *Writer, input: []const u8, tier: ?model_tiers.Tier, nam
     for (matches, 0..) |offer, index| {
         if (index > 0) try out.raw(",");
         const summary = control_plane.OfferSummary.from(offer, false);
-        try writeOffer(out, &summary, false);
+        try writeOffer(out, &summary, false, startCandidate(host, summary.provider_id, provider_name));
     }
     try out.raw("]}");
 }

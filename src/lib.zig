@@ -81,6 +81,7 @@ pub const agent_job_registry = @import("metacodes-coding").core.agent_job_regist
 pub const cron_registry = @import("metacodes-coding").core.cron_registry;
 pub const cache_break = @import("metacodes-coding").core.cache_break;
 pub const transcript = @import("metacodes-coding").core.transcript;
+pub const session_lock = @import("metacodes-coding").core.session_lock;
 pub const event_journal = @import("metacodes-base").util.event_journal; // bounded seq+epoch event log for SSE-style replay
 pub const session_host = @import("metacodes-session").core.session_host; // multi-session service over AgentSession for network Hosts
 pub const typed_submission = @import("metacodes-coding").core.typed_submission; // a submission's source/kind/key/attributes and its template (#447)

@@ -147,7 +147,7 @@ pub fn validateManifest(manifest: Manifest, expected: Expected) Error!void {
     if (!std.mem.eql(u8, manifest.build.optimize, expected.optimize)) return error.OptimizeMismatch;
     if (manifest.build.strip != expected.strip) return error.StripMismatch;
     if (manifest.contract.binary_abi_version != 1 or
-        manifest.contract.binary_abi_revision != 31 or
+        manifest.contract.binary_abi_revision != 34 or
         manifest.contract.binary_abi_table_size != 144)
         return error.AbiMismatch;
     if (!std.mem.eql(u8, manifest.contract.binary_abi_status, "experimental")) return error.AbiStatusMismatch;
@@ -181,7 +181,12 @@ pub fn validateManifestFiles(
     shared_library_path: []const u8,
     ripgrep_path: []const u8,
 ) Error!void {
-    var seen = [_]bool{false} ** (fixed_artifact_files.len + 4 + runnerRuntimeFiles("windows").len);
+    const os = libraryOs(shared_library_path);
+    const runner_files = runnerRuntimeFiles(os);
+    const lean_files = leanKernelFiles(os);
+    const base_count = fixed_artifact_files.len + 4 + runner_files.len;
+    const max_count = comptime fixed_artifact_files.len + 4 + runnerRuntimeFiles("windows").len + lean_kernel_file_count;
+    var seen = [_]bool{false} ** max_count;
     for (files) |file| {
         const index = artifactFileIndex(file.path, library_path, shared_library_path, ripgrep_path) orelse
             return error.UnexpectedFile;
@@ -189,8 +194,44 @@ pub fn validateManifestFiles(
         if (file.sha256.len != 64 or !isLowerHex(file.sha256)) return error.InvalidSha256;
         seen[index] = true;
     }
-    const count = fixed_artifact_files.len + 4 + runnerRuntimeFiles(libraryOs(shared_library_path)).len;
-    for (seen[0..count]) |present| if (!present) return error.MissingFile;
+    for (seen[0..base_count]) |present| if (!present) return error.MissingFile;
+    var lean_present_count: usize = 0;
+    for (seen[base_count .. base_count + lean_files.len]) |present| {
+        if (present) lean_present_count += 1;
+    }
+    if (lean_present_count != 0 and lean_present_count != lean_files.len) return error.MissingFile;
+}
+
+pub const lean_runtime_license_files = [_][]const u8{
+    "licenses/lean4-LICENSE",
+    "licenses/gmp-COPYINGv2",
+    "licenses/gmp-COPYINGv3",
+    "licenses/gmp-COPYING.LESSERv3",
+    "licenses/libuv-LICENSE",
+    "licenses/libuv-LICENSE-extra",
+};
+
+pub const lean_kernel_file_count = 5 + lean_runtime_license_files.len;
+
+pub fn leanKernelFiles(os: []const u8) []const []const u8 {
+    if (std.mem.eql(u8, os, "windows")) return &([_][]const u8{
+        "libexec/metacodes/metacodes-formal-kernel.exe",
+        "libexec/metacodes/metacodes-formal-kernel.exe.provenance.json",
+        "libexec/metacodes/metacodes-formal-kernel.exe.build-receipt.json",
+        "libexec/metacodes/metacodes-project-kernel.exe",
+        "libexec/metacodes/metacodes-project-kernel.exe.provenance.json",
+    } ++ lean_runtime_license_files);
+    return &([_][]const u8{
+        "libexec/metacodes/metacodes-formal-kernel",
+        "libexec/metacodes/metacodes-formal-kernel.provenance.json",
+        "libexec/metacodes/metacodes-formal-kernel.build-receipt.json",
+        "libexec/metacodes/metacodes-project-kernel",
+        "libexec/metacodes/metacodes-project-kernel.provenance.json",
+    } ++ lean_runtime_license_files);
+}
+
+pub fn hasLeanKernelFiles(files: []const FileEntry, os: []const u8) bool {
+    return fileSha256(files, leanKernelFiles(os)[0]) != null;
 }
 
 pub fn runnerRuntimeFiles(os: []const u8) []const []const u8 {
@@ -290,8 +331,13 @@ fn artifactFileIndex(
     const helper = if (std.mem.endsWith(u8, ripgrep_path, ".exe")) "bin/metacodes-fs-helper.exe" else "bin/metacodes-fs-helper";
     if (std.mem.eql(u8, path, helper)) return 3;
     if (findFixed(&fixed_artifact_files, path)) |index| return index + 4;
-    for (runnerRuntimeFiles(libraryOs(shared_library_path)), 0..) |candidate, index| {
+    const os = libraryOs(shared_library_path);
+    const runner_files = runnerRuntimeFiles(os);
+    for (runner_files, 0..) |candidate, index| {
         if (std.mem.eql(u8, candidate, path)) return index + 4 + fixed_artifact_files.len;
+    }
+    for (leanKernelFiles(os), 0..) |candidate, index| {
+        if (std.mem.eql(u8, candidate, path)) return index + 4 + fixed_artifact_files.len + runner_files.len;
     }
     return null;
 }
@@ -370,7 +416,7 @@ fn validManifest() Manifest {
         .contract = .{
             .binary_abi_status = "experimental",
             .binary_abi_version = 1,
-            .binary_abi_revision = 31,
+            .binary_abi_revision = 34,
             .binary_abi_table_size = 144,
         },
         .shared_library = valid_shared_library,
@@ -549,6 +595,33 @@ test "runner and every required runtime payload must be pinned on each platform"
         files[3].path = if (windows) "bin/metacodes-fs-helper.exe" else "bin/metacodes-fs-helper";
         try validateManifestFiles(&files, files[0].path, files[1].path, files[2].path);
         for (runnerRuntimeFiles(os)) |required| {
+            var missing: [files.len - 1]FileEntry = undefined;
+            var index: usize = 0;
+            for (files) |file| {
+                if (std.mem.eql(u8, file.path, required)) continue;
+                missing[index] = file;
+                index += 1;
+            }
+            try std.testing.expectError(error.MissingFile, validateManifestFiles(&missing, files[0].path, files[1].path, files[2].path));
+        }
+    }
+}
+
+test "lean governance kernels and runtime licenses are all-or-nothing per platform" {
+    inline for (.{ "macos", "linux", "windows" }) |os| {
+        const base = makeValidFiles(os);
+        const lean = leanKernelFiles(os);
+        var files: [base.len + lean_kernel_file_count]FileEntry = undefined;
+        @memcpy(files[0..base.len], &base);
+        const windows = std.mem.eql(u8, os, "windows");
+        files[1].path = if (windows) "lib/metask_agentcore.dll" else if (std.mem.eql(u8, os, "linux")) "lib/libmetask_agentcore.so" else macos_shared_path;
+        files[2].path = if (windows) windows_ripgrep_path else posix_ripgrep_path;
+        files[3].path = if (windows) "bin/metacodes-fs-helper.exe" else "bin/metacodes-fs-helper";
+        for (lean, 0..) |path, index| files[base.len + index] = .{ .path = path, .sha256 = hash };
+        try validateManifestFiles(&files, files[0].path, files[1].path, files[2].path);
+        try std.testing.expect(hasLeanKernelFiles(&files, os));
+        try std.testing.expect(!hasLeanKernelFiles(files[0..base.len], os));
+        for (lean) |required| {
             var missing: [files.len - 1]FileEntry = undefined;
             var index: usize = 0;
             for (files) |file| {

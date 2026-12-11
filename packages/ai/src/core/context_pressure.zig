@@ -68,7 +68,7 @@ pub const ContextPressure = struct {
         current_context_tokens: usize,
         learned_input_cap: ?usize,
     ) ContextPressure {
-        // 输出预留必须按实际请求的 max_tokens **全额**预留(下限 20K 作余量):
+        // 输出预留必须按实际请求的 max_tokens **全额**预留(下限 20K 作余量,窗口不足 40K 时下限取窗口的一半):
         // 服务端普遍校验 input + max_tokens ≤ context window(Anthropic "prompt is
         // 服务端普遍校验 input + max_tokens ≤ context window（Anthropic 报 "prompt is
         // too long"；glm-5.2/metask 在 2026-07-06 曾实测 198758 input + 64000 completion
@@ -78,7 +78,7 @@ pub const ContextPressure = struct {
         // 公式与具体窗口无关。旧公式 @min(max_output, 20K) 只留 20K，glm-5.2
         // （窗口 262144、max_tokens 64000）算出 auto 阈值 229144 高于真实输入上限
         // 198144，压缩永远来不及，长会话必撞 400——这是 "auto compact 失效" 的主因。
-        const output_reserve = @max(max_output_tokens, OUTPUT_RESERVE_TOKENS);
+        const output_reserve = @max(max_output_tokens, @min(OUTPUT_RESERVE_TOKENS, raw_context_window / 2));
         const catalog_effective = raw_context_window -| output_reserve;
         const effective = if (learned_input_cap) |cap| @min(catalog_effective, cap) else catalog_effective;
         const formula_auto = effective -| scaledBuffer(AUTOCOMPACT_BUFFER_TOKENS, effective);
@@ -90,7 +90,7 @@ pub const ContextPressure = struct {
             .effective_context_window = effective,
             .auto_compact_threshold = auto,
             .warning_threshold = effective -| scaledBuffer(TOKEN_WARNING_BUFFER_TOKENS, effective),
-            .blocking_limit = effective -| scaledBuffer(BLOCKING_LIMIT_BUFFER_TOKENS, effective),
+            .blocking_limit = effective - @min(scaledBuffer(BLOCKING_LIMIT_BUFFER_TOKENS, effective), effective / 2),
             .current_context_tokens = current_context_tokens,
         };
     }
@@ -114,6 +114,36 @@ pub const ContextPressure = struct {
         return .low;
     }
 };
+
+test "ContextPressure keeps small model windows usable while reserving the actual output" {
+    const small = ContextPressure.fromModel(8192, 1024, null, 512);
+    try std.testing.expect(!small.isAtBlockingLimit());
+    try std.testing.expect(small.blocking_limit < 8192 - 1024);
+    try std.testing.expect(ContextPressure.fromModel(8192, 8192, null, 1).isAtBlockingLimit());
+    const limited = ContextPressure.fromModelWithCap(200_000, 32_000, null, 10, 100);
+    try std.testing.expect(!limited.isAtBlockingLimit());
+    try std.testing.expect(limited.blocking_limit <= 100);
+}
+
+test "ContextPressure leaves input room in every window the output request fits in" {
+    const Case = struct { window: usize, max_output: usize, effective: usize, blocking_limit: usize };
+    for ([_]Case{
+        .{ .window = 16_384, .max_output = 4_096, .effective = 8_192, .blocking_limit = 5_192 },
+        .{ .window = 20_000, .max_output = 4_096, .effective = 10_000, .blocking_limit = 7_000 },
+        .{ .window = 24_576, .max_output = 4_096, .effective = 12_288, .blocking_limit = 9_288 },
+        .{ .window = 32_768, .max_output = 4_096, .effective = 16_384, .blocking_limit = 13_384 },
+        .{ .window = 49_152, .max_output = 8_192, .effective = 29_152, .blocking_limit = 26_152 },
+        .{ .window = 65_536, .max_output = 8_192, .effective = 45_536, .blocking_limit = 42_536 },
+        .{ .window = 4_096, .max_output = 2_048, .effective = 2_048, .blocking_limit = 1_024 },
+    }) |case| {
+        const p = ContextPressure.fromModel(case.window, case.max_output, null, 0);
+        try std.testing.expectEqual(case.effective, p.effective_context_window);
+        try std.testing.expectEqual(case.blocking_limit, p.blocking_limit);
+        try std.testing.expect(p.effective_context_window + case.max_output <= case.window);
+        try std.testing.expect(p.auto_compact_threshold <= p.blocking_limit);
+        try std.testing.expect(!p.isAtBlockingLimit());
+    }
+}
 
 test "ContextPressure reserves full max_output_tokens" {
     // 200K 窗口 + 32K 输出:effective = 200K-32K = 168K(服务端校验 in+max_tokens ≤ window)。

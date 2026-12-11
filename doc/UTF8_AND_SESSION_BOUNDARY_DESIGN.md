@@ -77,17 +77,22 @@ The implementation keeps the current transcript format for compatibility but
 hardens it: serialize complete records, serialize flushes under a writer lock,
 handle short writes, fsync before advancing durable counters, require a final
 newline, and report line/byte diagnostics. A failed append marks the writer for
-full rebuild before retry, so a partial write cannot be duplicated. A torn final
-tail is treated as uncommitted; after the complete prefix validates, the source
-is replaced atomically and the original bytes are retained as
-`transcript.jsonl.corrupt`. Legacy records containing only invalid UTF-8 are
-repaired with U+FFFD using the same atomic replacement. Metadata reads are
-bounded and repair invalid UTF-8 before publishing the `/resume` index. Middle
+full rebuild before retry, so a partial write cannot be duplicated. Readers ignore a torn final tail and display U+FFFD for malformed UTF-8 in
+legacy messages and titles. Listing and viewing recover the data in memory.
+On writable resume, the session lock holder saves the original bytes in
+`transcript.jsonl.corrupt` or `meta.json.corrupt` and atomically replaces
+the affected file after parsing succeeds. Middle
 JSON structure corruption remains a hard, actionable error.
 
 A future framed segment/manifest journal can strengthen torn-write guarantees;
 it is deliberately separate from the UTF-8 fix so this change does not alter
 the public transcript format without a migration.
+
+Cross-version format metadata (`format_version`, `writer_product`,
+`kernel_version`), verbatim preservation of unknown fields/blocks across append,
+compaction, and rewind, higher-`format_version` read-only vs fail-closed write
+rules, and shared-directory compatibility boundaries are governed by
+[doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md).
 
 ## Session propagation
 

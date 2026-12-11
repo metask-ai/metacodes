@@ -1,4 +1,5 @@
 mod cell;
+mod suggestion;
 pub mod tool_card;
 
 use std::cell::RefCell;

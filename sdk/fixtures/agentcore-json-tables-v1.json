@@ -219,6 +219,7 @@
         "availability": "available",
         "health": "unknown",
         "default": false,
+        "start_candidate": true,
         "limits": {
           "context_window": 1048576,
           "max_input_tokens": null,
@@ -465,7 +466,10 @@
         "title": "fix the flaky test",
         "model": "claude-sonnet-4-5",
         "last_modified_ns": 1767225600000000000,
-        "message_count": 4
+        "message_count": 4,
+        "format_version": 1,
+        "writer_product": "metacodes",
+        "kernel_version": "0.18.2-dev"
       }
     ]
   },
@@ -474,14 +478,20 @@
     "title": "fix the flaky test",
     "model": "claude-sonnet-4-5",
     "last_modified_ns": 1767225600000000000,
-    "message_count": 4
+    "message_count": 4,
+    "format_version": 1,
+    "writer_product": "metacodes",
+    "kernel_version": "0.18.2-dev"
   },
   "transcript_import_session": {
     "session_id": "0196b2c0a1f2000000000002",
     "title": "rename the flag",
     "model": "imported:codex",
     "last_modified_ns": 1767225600000000000,
-    "message_count": 4
+    "message_count": 4,
+    "format_version": 1,
+    "writer_product": "metacodes",
+    "kernel_version": "0.18.2-dev"
   },
   "transcript_delete_session": {
     "session_id": "0196b2c0a1f2000000000001",
@@ -711,6 +721,11 @@
   "session_run_shell": {
     "result": "<tool result JSON>",
     "message_position": 1
+  },
+  "session_run_shell_interrupted": {
+    "result": "{\"interrupted\":true}",
+    "message_position": 1,
+    "interrupted": true
   },
   "session_set_reasoning_effort": {
     "reasoning_effort": "high"
@@ -1029,6 +1044,14 @@
     "transcript_unwritable": [
       "cause"
     ],
+    "unsupported_transcript_format": [
+      "source",
+      "path",
+      "format_version",
+      "max_supported_format_version",
+      "writer_product",
+      "kernel_version"
+    ],
     "session_open": [
       "session_id"
     ],
@@ -1109,6 +1132,8 @@
     "empty_command": [],
     "shell_unavailable": [],
     "shell_failed": [],
+    "invalid_operation_id": [],
+    "stale_operation_id": [],
     "invalid_run_id": [
       "run_id"
     ],

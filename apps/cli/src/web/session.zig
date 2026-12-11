@@ -835,6 +835,7 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
         .team = &team,
         .policy_json = policy,
     });
+    app.releaseTranscriptWriterForAbi();
     transferred = true;
     return abi_session.Session.open(gpa, kernel.api, kernel.runtime, config, host) catch |err| {
         if (refusal.len > 0) log.err("web", "the agent kernel gave this reason for refusing the session: {s}", .{refusal.text()});

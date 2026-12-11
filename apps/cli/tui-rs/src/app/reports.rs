@@ -130,7 +130,8 @@ pub fn adopt_offers(state: &mut UiState, json: &str) {
     state.current_offer = current;
 }
 
-pub fn adopt_route(state: &mut UiState, json: &str) {
+#[must_use]
+pub fn adopt_route(state: &mut UiState, json: &str) -> Effect {
     let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
     if let Some(model) = v["model"].as_str() {
         state.info.model = model.to_string();
@@ -150,6 +151,7 @@ pub fn adopt_route(state: &mut UiState, json: &str) {
     state.failure_route = serde_json::from_value(v["failure_route"].clone()).ok();
     state.set_unbound(None);
     state.info.first_start = false;
+    Effect::LoadOffers
 }
 
 pub fn effort_request(effort: &str) -> Effect {
@@ -888,6 +890,10 @@ pub fn doctor_report(state: &UiState) -> Styled {
     };
     out.plain(&format!("Keyboard:         {keyboard}"));
     out.plain(&format!(
+        "Newline:          {}",
+        crate::view::newline_report(&state.newline)
+    ));
+    out.plain(&format!(
         "Home:             {}",
         crate::kernel::home_dir().map_or_else(|| "unset".into(), |h| h.display().to_string())
     ));
@@ -1464,8 +1470,9 @@ fn metask_signed_out(state: &mut UiState, outcome: Result<String, String>) -> Ve
     };
     let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
     let mut out = Styled::default();
+    let mut fx = Vec::new();
     if let Some(label) = v["switched"].as_str() {
-        adopt_route(state, v["route"].as_str().unwrap_or_default());
+        fx.push(adopt_route(state, v["route"].as_str().unwrap_or_default()));
         out.line(vec![s(format!("Switched to {label}"))]);
     } else if let Some(text) = v["unbound"].as_str() {
         state.set_unbound(Some(text.to_string()));
@@ -1473,15 +1480,13 @@ fn metask_signed_out(state: &mut UiState, outcome: Result<String, String>) -> Ve
     } else {
         return Vec::new();
     }
-    out.push(state)
+    fx.extend(out.push(state));
+    fx
 }
 
 fn logged_out(state: &mut UiState, provider: &str, outcome: Result<String, String>) -> Vec<Effect> {
     match outcome {
-        Ok(json) if !json.is_empty() => {
-            adopt_route(state, &json);
-            vec![Effect::Redraw]
-        }
+        Ok(json) if !json.is_empty() => vec![adopt_route(state, &json), Effect::Redraw],
         Ok(_) => Vec::new(),
         Err(_) => {
             let on_it = state

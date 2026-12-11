@@ -1,0 +1,86 @@
+name: Apple Terminal key probe
+
+on:
+  workflow_dispatch:
+    inputs:
+      runners:
+        description: macOS runner label to run on, or both
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+          - both
+        required: true
+        default: both
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apple-terminal-keys-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    name: Terminal.app keys (${{ matrix.runner }})
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ inputs.runners == 'both' && fromJSON('["macos-15","macos-26"]') || fromJSON(format('["{0}"]', inputs.runners)) }}
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: System
+        run: |
+          sw_vers
+          uname -m
+          python3 --version
+          mkdir -p "$RUNNER_TEMP/apple-terminal-keys"
+      - name: Unit tests
+        run: python3 -m unittest scripts.tests.test_apple_terminal_keys -v
+      - name: Automation grants before
+        run: |
+          query="select service, client, auth_value, coalesce(indirect_object_identifier, '') from access where service in ('kTCCServiceAppleEvents', 'kTCCServiceAccessibility', 'kTCCServicePostEvent') order by 1, 2, 4"
+          sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "$query" | tee "$RUNNER_TEMP/apple-terminal-keys/grants-before.txt" || true
+          sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "$query" | tee "$RUNNER_TEMP/apple-terminal-keys/system-grants-before.txt" || true
+      - name: Keys in an untouched Terminal
+        run: python3 scripts/apple_terminal_keys.py probe --key shift-return --key return --key f5 --key shift-right --key option-left --out "$RUNNER_TEMP/apple-terminal-keys/probe"
+      - name: Reload experiment on a temporary profile
+        if: ${{ !cancelled() }}
+        run: python3 scripts/apple_terminal_keys.py reload-experiment --real-terminal --base temp --set-default --restart-terminal --screenshots --out "$RUNNER_TEMP/apple-terminal-keys/temp"
+      - name: Reload experiment on the default profile
+        if: ${{ !cancelled() }}
+        run: python3 scripts/apple_terminal_keys.py reload-experiment --real-terminal --base default --set-default --restart-terminal --screenshots --out "$RUNNER_TEMP/apple-terminal-keys/default"
+      - name: Automation grants after
+        if: ${{ !cancelled() }}
+        run: |
+          query="select service, client, auth_value, coalesce(indirect_object_identifier, '') from access where service in ('kTCCServiceAppleEvents', 'kTCCServiceAccessibility', 'kTCCServicePostEvent') order by 1, 2, 4"
+          sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "$query" > "$RUNNER_TEMP/apple-terminal-keys/grants-after.txt" || true
+          diff "$RUNNER_TEMP/apple-terminal-keys/grants-before.txt" "$RUNNER_TEMP/apple-terminal-keys/grants-after.txt" || true
+      - name: Result tables
+        if: ${{ !cancelled() }}
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          for base in temp default; do
+            results="$RUNNER_TEMP/apple-terminal-keys/$base/results.json"
+            if [ -f "$results" ]; then
+              {
+                echo "### $RUNNER_LABEL, $base profile"
+                echo
+                python3 scripts/apple_terminal_keys.py table "$results"
+                echo
+              } | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() }}
+        with:
+          name: apple-terminal-keys-${{ matrix.runner }}
+          path: ${{ runner.temp }}/apple-terminal-keys

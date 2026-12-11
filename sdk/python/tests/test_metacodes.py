@@ -93,16 +93,18 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(library.api.abi_revision, metacodes.ABI_REVISION)
         self.assertEqual(library.api.struct_size, 144)
 
-    def test_revision_31_layouts_and_permission_mode_names(self) -> None:
+    def test_revision_32_layouts_and_permission_mode_names(self) -> None:
         self.assertEqual(ctypes.sizeof(_native.SessionCreateConfig), 80)
         self.assertEqual(_native.SessionCreateConfig.new_session_id.offset, 64)
         self.assertEqual(ctypes.sizeof(_native.RuntimeConfig), 96)
         self.assertEqual(_native.RuntimeConfig.progress_updates.offset, 80)
         self.assertEqual(_native.RuntimeConfig.settings.offset, 88)
-        self.assertEqual(ctypes.sizeof(_native.RuntimeSettings), 120)
+        self.assertEqual(ctypes.sizeof(_native.RuntimeSettings), 136)
         self.assertEqual(_native.RuntimeSettings.signal_policy_code.offset, 80)
         self.assertEqual(_native.RuntimeSettings.telemetry_code.offset, 84)
         self.assertEqual(_native.RuntimeSettings.kg_service_executable.offset, 88)
+        self.assertEqual(_native.RuntimeSettings.writer_product.offset, 104)
+        self.assertEqual(_native.RuntimeSettings.sessions_dir.offset, 120)
         self.assertEqual(ctypes.sizeof(_native.ModelPrice), 72)
         self.assertEqual(_native.PREVIEW_ALL, 0x1F)
         self.assertEqual(metacodes.permission_mode_code("accept-edits"), 2)
@@ -205,6 +207,76 @@ class PythonSdkTest(unittest.TestCase):
                 self.assertEqual(session.describe()["last_run_id"], 0)
                 self.assertEqual(provider.requests, [])
                 self.assertEqual(session.run("ordinary").text, "still usable")
+
+    def test_each_optional_session_tail_is_read_at_its_own_end_offset(self):
+        library = _native.load()
+
+        def tables(size, abort_shell=True):
+            api = _native.ApiV1.from_buffer_copy(library.api)
+            table = _native.SessionApi.from_buffer_copy(library.api.session.contents)
+            table.struct_size = size
+            if not abort_shell:
+                table.abort_shell = _native.SessionAbortShellFn()
+            api.session = ctypes.pointer(table)
+            return api
+
+        self.assertEqual(library.api.session.contents.struct_size, 88)
+        with MockProvider([("text", "allowed")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                with mock.patch.object(session._lib, "api", tables(72)):
+                    with self.assertRaisesRegex(RuntimeError, "no per-Run constraints extension"):
+                        session.run("refused", constraints={})
+                    with self.assertRaisesRegex(RuntimeError, "no shell abort extension"):
+                        session.abort_shell(1)
+                with mock.patch.object(session._lib, "api", tables(80)):
+                    self.assertEqual(session.run("ordinary", constraints={}).text, "allowed")
+                    with self.assertRaisesRegex(RuntimeError, "no shell abort extension"):
+                        session.abort_shell(1)
+                without_slot = tables(88, abort_shell=False)
+                with mock.patch.object(session._lib, "api", without_slot):
+                    with self.assertRaisesRegex(RuntimeError, "no shell abort extension"):
+                        session.abort_shell(1)
+                probe = _native.Library.__new__(_native.Library)
+                probe.path = library.path
+                probe.api = without_slot
+                probe._validate()
+                with self.assertRaises(metacodes.AgentCoreError) as refused:
+                    session.abort_shell(9)
+                self.assertEqual(refused.exception.status_name, "INVALID_STATE")
+                with self.assertRaises(metacodes.AgentCoreError) as zero:
+                    session.abort_shell(0)
+                self.assertEqual(zero.exception.status_name, "INVALID_ARGUMENT")
+
+    def test_host_model_limits_reach_describe_the_request_and_set_model(self) -> None:
+        with MockProvider([("text", "one"), ("text", "two")]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                for fields in ({}, {"max_tokens": 1 << 32}, {"max_input_tokens": -1}, {"max_tokens": 0.5}, {"image_input": 1}):
+                    with self.assertRaises((TypeError, ValueError)):
+                        self.session(runtime, provider, model_capabilities=[{"model": "other", **fields}])
+                with self.assertRaises(metacodes.AgentCoreError) as duplicate:
+                    self.session(runtime, provider, model_capabilities=[
+                        {"model": "m", "image_input": True},
+                        {"model": "M", "max_tokens": 5},
+                    ])
+                self.assertEqual(duplicate.exception.status_name, "INVALID_ARGUMENT")
+                session = self.session(runtime, provider, model_capabilities=[
+                    {"model": "MOCK-MODEL", "max_input_tokens": 300000, "max_tokens": 52000},
+                    {"model": "other", "image_input": True},
+                ])
+                described = session.describe()
+                self.assertEqual(described["context"]["window_tokens"], 300000)
+                self.assertEqual(described["context"]["manual_compact_threshold"], 150000)
+                self.assertEqual(described["max_input_tokens"], 300000)
+                self.assertEqual(described["max_tokens"], 52000)
+                self.assertEqual(session.run("one").text, "one")
+                self.assertEqual(provider.requests[0]["max_tokens"], 52000)
+                session.set_model("other")
+                described = session.describe()
+                self.assertEqual(described["context"]["window_tokens"], 200000)
+                self.assertEqual(described["image_input"], {"supported": True, "source": "host"})
+                self.assertEqual(session.run("two").text, "two")
+                self.assertEqual(provider.requests[1]["max_tokens"], 32000)
 
     def test_host_selects_a_new_session_id(self) -> None:
         session_id = "1234567890abcdef12345678"
@@ -1063,6 +1135,68 @@ class PythonSdkTest(unittest.TestCase):
     def test_missing_library_path_is_reported(self) -> None:
         with self.assertRaises(FileNotFoundError):
             _native.load("/nonexistent/libmetask_agentcore.so")
+
+    def test_sessions_dir_option_overrides_env_and_persists_transcripts(self) -> None:
+        with self.assertRaises(TypeError):
+            metacodes.Runtime(sessions_dir=123)  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory(prefix="metacodes-py-sessions-") as raw_tmp:
+            tmp = Path(raw_tmp).resolve()
+            state_dir = tmp / "state"
+            env_sessions = tmp / "env-sessions"
+            explicit_sessions = tmp / "explicit-sessions"
+            other_sessions = tmp / "other-sessions"
+            workspace = tmp / "workspace"
+            workspace.mkdir()
+
+            script = "\n".join([
+                "import os, sys",
+                "from pathlib import Path",
+                "if os.environ.get('METACODES_PY_SDK_TEST_INSTALLED') != '1':",
+                f"    sys.path.insert(0, {str(Path(__file__).resolve().parents[1] / 'src')!r})",
+                f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})",
+                "import metacodes",
+                "from mock_provider import MockProvider",
+                "explicit_sessions = Path(os.environ['TEST_EXPLICIT_SESSIONS'])",
+                "other_sessions = Path(os.environ['TEST_OTHER_SESSIONS'])",
+                "workspace = os.environ['TEST_WORKSPACE']",
+                "with MockProvider([('text', 'persisted under explicit sessions_dir')]) as provider:",
+                "    with metacodes.Runtime(tools=(), sessions_dir=explicit_sessions) as runtime:",
+                "        session = runtime.session(",
+                "            'mock-model',",
+                "            base_url=provider.base_url,",
+                "            api_key='test-key',",
+                "            workspace=workspace,",
+                "            persist_transcript=True,",
+                "        )",
+                "        result = session.run('hello explicit sessions')",
+                "        assert result.text == 'persisted under explicit sessions_dir', result",
+                "        assert result.transcript_outcome == 'written', result.transcript_outcome",
+                "        try:",
+                "            metacodes.Runtime(tools=(), sessions_dir=other_sessions)",
+                "            raise AssertionError('conflicting sessions_dir should fail')",
+                "        except metacodes.AgentCoreError:",
+                "            pass",
+            ])
+            env = os.environ.copy()
+            env["METACODES_HOME"] = str(state_dir)
+            env["METACODES_SESSIONS_DIR"] = str(env_sessions)
+            env["TEST_EXPLICIT_SESSIONS"] = str(explicit_sessions)
+            env["TEST_OTHER_SESSIONS"] = str(other_sessions)
+            env["TEST_WORKSPACE"] = str(workspace)
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+            transcripts = list((explicit_sessions / "projects").rglob("transcript.jsonl"))
+            self.assertEqual(len(transcripts), 1)
+            self.assertFalse((env_sessions / "projects").exists())
+            self.assertFalse((state_dir / "projects").exists())
 
 
 if __name__ == "__main__":

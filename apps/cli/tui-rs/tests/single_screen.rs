@@ -581,6 +581,30 @@ fn check7_multiline_paste_arrives_in_one_piece() {
     assert_eq!(s.draft_lines(), [""]);
 }
 
+#[test]
+fn check7_line_feeds_pasted_without_markers_stay_one_draft() {
+    let mut s = start("user hi\n", 80, 24);
+    s.send(b"lf alpha\nlf beta\nlf gamma\n");
+    s.wait_for("unbracketed line feeds", |s| s.draft_lines().len() == 4);
+    s.settle(Duration::from_millis(150));
+    assert_eq!(s.draft_lines(), ["lf alpha", "lf beta", "lf gamma", ""]);
+    assert!(
+        !transcript_rows(&s).iter().any(|l| l.starts_with("❯ lf")),
+        "{}",
+        s.dump()
+    );
+
+    s.send(ENTER);
+    s.wait_for("submitted as one message", |s| {
+        transcript_rows(s).iter().any(|l| l == "❯ lf alpha")
+    });
+    let lines = transcript_rows(&s);
+    let at = lines.iter().position(|l| l == "❯ lf alpha").unwrap();
+    assert_eq!(lines[at + 1], "  lf beta");
+    assert_eq!(lines[at + 2], "  lf gamma");
+    assert_eq!(s.draft_lines(), [""]);
+}
+
 fn strip_escapes(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -642,48 +666,19 @@ fn python_replay(
         .arg("-c")
         .arg(code)
         .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).to_string();
+        .expect("start Python screen replay");
+    assert!(
+        out.status.success(),
+        "Python screen replay exited with {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::str::from_utf8(&out.stdout).expect("UTF-8 screen replay output");
     let mut it = text.lines();
-    let first = it.next()?;
-    let lines = parse_json_strings(first);
+    let first = it.next().expect("screen replay produced no rows");
+    let rows: Vec<String> = serde_json::from_str(first).expect("JSON array of screen rows");
+    let lines = rows.iter().map(|row| row.trim_end().to_owned()).collect();
     Some((lines, it.collect::<Vec<_>>().join("\n")))
-}
-
-fn parse_json_strings(s: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '"' {
-            continue;
-        }
-        let mut cur = String::new();
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => break,
-                '\\' => match chars.next() {
-                    Some('u') => {
-                        let hex: String = (0..4).filter_map(|_| chars.next()).collect();
-                        let mut code = u32::from_str_radix(&hex, 16).unwrap_or(0xfffd);
-                        if (0xd800..0xdc00).contains(&code) {
-                            chars.next();
-                            chars.next();
-                            let lo: String = (0..4).filter_map(|_| chars.next()).collect();
-                            let lo = u32::from_str_radix(&lo, 16).unwrap_or(0xdc00);
-                            code = 0x10000 + ((code - 0xd800) << 10) + (lo - 0xdc00);
-                        }
-                        cur.push(char::from_u32(code).unwrap_or('\u{fffd}'));
-                    }
-                    Some('n') => cur.push('\n'),
-                    Some(other) => cur.push(other),
-                    None => {}
-                },
-                other => cur.push(other),
-            }
-        }
-        out.push(cur.trim_end().to_string());
-    }
-    out
 }
 
 const NO_EMOJI: &str = r"user 同步输出测试
@@ -743,6 +738,10 @@ fn check8_every_frame_is_synchronized_and_hides_cursor_first() {
     let vt = s.lines();
     let dir = tempfile::tempdir().unwrap();
     let Some((py, resize_note)) = python_replay(&raw, 24, 80, dir.path()) else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI screen replay requires python3 and tests/tty/screen.py"
+        );
         println!("python3 or tests/tty/screen.py not available; replay skipped");
         return;
     };

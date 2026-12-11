@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const ABI_REVISION = 31;
+const ABI_REVISION = 34;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
@@ -40,6 +40,9 @@ function permissionModeCode(name) {
 }
 const SHELL_POLICIES = { disabled: 1, sandboxed: 2, unrestricted: 3 };
 const OPENAI_PROTOCOL_RESPONSES = 1;
+const CAPABILITY_SUPPORTED = 1;
+const CAPABILITY_UNSUPPORTED = 2;
+const MAX_MODEL_CAPABILITIES = 256;
 const STOP_REASONS = {
   1: 'end_turn', 2: 'max_turns', 3: 'aborted', 4: 'tool_error', 5: 'api_error',
   6: 'tool_loop', 7: 'checkpoint_budget_exhausted', 8: 'checkpoint_resource_limit',
@@ -49,6 +52,7 @@ const TRANSCRIPT_OUTCOMES = { 0: 'none', 1: 'written', 2: 'failed' };
 const TRANSCRIPT_ERRORS = {
   0: null, 1: 'permission_denied', 2: 'no_space', 3: 'path_not_found',
   4: 'path_too_long', 5: 'lock_busy', 6: 'out_of_memory', 7: 'io_error',
+  8: 'unsupported_format',
 };
 const API_KEY_ENV = {
   anthropic: ['ANTHROPIC_API_KEY'],
@@ -122,6 +126,27 @@ function loadNative(explicit) {
 // handler's error: it must reach the rejection handler that completes the
 // pending call, not escape as an unhandled rejection that kills the host or
 // leaves AgentCore waiting for a call that never completes.
+function copyCapabilities(entries) {
+  if (!Array.isArray(entries) || entries.length > MAX_MODEL_CAPABILITIES) {
+    throw new RangeError(`modelCapabilities must be an array of at most ${MAX_MODEL_CAPABILITIES} models`);
+  }
+  return entries.map((entry) => {
+    const { model, imageInput, maxInputTokens = 0, maxTokens = 0 } = entry ?? {};
+    if (typeof model !== 'string' || model === '') throw new TypeError('model capability needs a non-empty model');
+    if (imageInput !== undefined && typeof imageInput !== 'boolean') throw new TypeError('imageInput must be a boolean');
+    for (const limit of [maxInputTokens, maxTokens]) {
+      if (!Number.isInteger(limit) || limit < 0 || limit > 0xffffffff) {
+        throw new RangeError('model token limits must be unsigned 32-bit integers');
+      }
+    }
+    if (imageInput === undefined && !maxInputTokens && !maxTokens) {
+      throw new TypeError('model capability requires imageInput or a nonzero token limit');
+    }
+    const imageCode = imageInput === undefined ? 0 : imageInput ? CAPABILITY_SUPPORTED : CAPABILITY_UNSUPPORTED;
+    return { model, imageInput: imageCode, maxInputTokens, maxTokens };
+  });
+}
+
 function toJson(value, what) {
   const text = JSON.stringify(value ?? null);
   if (typeof text !== 'string') throw new TypeError(`${what} is not JSON-serializable`);
@@ -241,10 +266,14 @@ class AgentCoreError extends Error {
 
 class Runtime {
   /**
-   * @param {{tools?: string[], hostTools?: object[], library?: string, preview?: boolean}} [options]
+   * @param {{tools?: string[], hostTools?: object[], library?: string, preview?: boolean, sessionsDir?: string}} [options]
    */
-  constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false } = {}) {
+  constructor({ tools = DEFAULT_TOOLS, hostTools = [], library, preview = false, sessionsDir } = {}) {
     if (typeof preview !== 'boolean') throw new TypeError('preview must be a boolean');
+    if (sessionsDir !== undefined && typeof sessionsDir !== 'string') {
+      throw new TypeError('sessionsDir must be a string');
+    }
+    const resolvedSessionsDir = sessionsDir ? path.resolve(sessionsDir) : '';
     if (preview) tools = [...new Set([...tools, 'ExecuteCode'])];
     const unknown = tools.filter((name) => !BUILTIN_TOOLS.includes(name));
     if (unknown.length) throw new Error(`unknown built-in tools: ${unknown.join(', ')}`);
@@ -259,7 +288,7 @@ class Runtime {
     }));
     this._handle = this._native.runtimeCreate(this.tools, specs, (kind, handle, index, args) => {
       this._dispatchTool(handle, index, args);
-    }, preview);
+    }, preview, resolvedSessionsDir);
   }
 
   _dispatchTool(handle, index, args) {
@@ -310,6 +339,7 @@ class Session {
       workspaceHome = '',
       newSessionId = '',
       initialGoalJson = '',
+      persistTranscript = false,
       diagnosticEvents = false,
       extendedEvents = false,
       hasPendingInput,
@@ -320,9 +350,14 @@ class Session {
       allow = [],
       ask = [],
       deny = [],
+      modelCapabilities = [],
       onEvent,
       onUiRequest,
     } = options;
+    const capabilities = copyCapabilities(modelCapabilities);
+    if (typeof persistTranscript !== 'boolean') {
+      throw new TypeError('persistTranscript must be a boolean');
+    }
     if (typeof diagnosticEvents !== 'boolean' || typeof extendedEvents !== 'boolean') {
       throw new TypeError('diagnosticEvents and extendedEvents must be booleans');
     }
@@ -375,6 +410,7 @@ class Session {
         workspaceHome: workspaceHome ? path.resolve(workspaceHome) : '',
         newSessionId,
         initialGoalJson,
+        persistTranscript: persistTranscript ? 1 : 0,
         callbackFlags: (diagnosticEvents ? 1 : 0) | (extendedEvents ? 2 : 0),
         pendingInputEnabled: hasPendingInput ? 1 : 0,
         model,
@@ -382,6 +418,7 @@ class Session {
         allow,
         ask,
         deny,
+        modelCapabilities: capabilities,
       },
       (kind, a, b) => this._dispatch(kind, a, b),
     );
@@ -585,6 +622,10 @@ class Session {
   /** Ask the active Run to stop; it settles with stopReason 'aborted'. */
   abort() {
     if (this._active && this._handle) this._native.sessionAbort(this._handle, this._active.runId);
+  }
+
+  abortShell(operationId) {
+    this._native.sessionAbortShell(this._handle, operationId);
   }
 
   /** Hand the active Run more user text; returns its acceptance sequence. */

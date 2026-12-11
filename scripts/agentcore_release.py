@@ -27,14 +27,20 @@ Tests: scripts/tests/test_agentcore_release.py.
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
+import http.server
 import json
+import os
+import posixpath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import zipfile
 from dataclasses import dataclass
@@ -43,8 +49,10 @@ from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tupl
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agentcore_contract as contract  # noqa: E402  (same directory, stdlib only)
+import kernel_pins  # noqa: E402
 import release_archive  # noqa: E402
 import release_common as common  # noqa: E402
+import verify_install_prefix  # noqa: E402
 from release_common import CutError  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -60,6 +68,10 @@ INPUT_FILES = {
     "scripts/agentcore_binary.zig",
     "scripts/agentcore_manifest.zig",
     "scripts/agentcore_symbol_gate.zig",
+    "scripts/build-formal-kernel.sh",
+    "scripts/build-project-harness-kernel.sh",
+    "scripts/check_kernel_self_contained.py",
+    "scripts/kernel_pins.py",
     "scripts/manifest_common.zig",
     "scripts/package_agentcore.py",
     "scripts/release_archive.py",
@@ -70,7 +82,27 @@ INPUT_FILES = {
     "scripts/stage_busybox_binary.py",
     "tests/agentcore_artifact_consumer/manifest_contract.zig",
 }
-INPUT_PREFIXES = ("build/", "src/", "packages/", "lib/", "sdk/", "vendor/ripgrep/", "vendor/quickjs/", "vendor/tinykg/", "vendor/busybox/", "deps/")
+INPUT_PREFIXES = ("build/", "src/", "packages/", "lib/", "sdk/", "control-plane/lean/", "vendor/ripgrep/", "vendor/quickjs/", "vendor/tinykg/", "vendor/busybox/", "vendor/lean-runtime/", "deps/")
+LEAN_RUNTIME_LICENSES = (
+    "licenses/lean4-LICENSE",
+    "licenses/gmp-COPYINGv2",
+    "licenses/gmp-COPYINGv3",
+    "licenses/gmp-COPYING.LESSERv3",
+    "licenses/libuv-LICENSE",
+    "licenses/libuv-LICENSE-extra",
+)
+
+
+def lean_kernel_files(target_os: str) -> Tuple[str, ...]:
+    suffix = ".exe" if target_os == "windows" else ""
+    return (
+        f"libexec/metacodes/metacodes-formal-kernel{suffix}",
+        f"libexec/metacodes/metacodes-formal-kernel{suffix}.provenance.json",
+        f"libexec/metacodes/metacodes-formal-kernel{suffix}.build-receipt.json",
+        f"libexec/metacodes/metacodes-project-kernel{suffix}",
+        f"libexec/metacodes/metacodes-project-kernel{suffix}.provenance.json",
+        *LEAN_RUNTIME_LICENSES,
+    )
 # What moves on every release without changing what AgentCore is: its own version
 # records, documents that ship nowhere, the package tests, and the main project's
 # version mirror, which the library compiles but no ABI call reports.
@@ -88,6 +120,18 @@ MIGRATION_HEADING = "### Migration"
 PRODUCTS = ("agentcore", "metacodes")
 
 CHECKSUM_SUFFIX = ".sha256"
+BASE_ARCHIVE_PREFIX = "metacodes_base-"
+BASE_PACKAGE_ROOT = "packages/base"
+BASE_ROOT_LICENSE = "LICENSE"
+BASE_VENDOR_HL = "vendor/highlight-zig"
+BASE_CONSUMER_DIR = "tests/base_package_consumer"
+BASE_EXCLUDED_PREFIXES = ("packages/base/src/code/",)
+BASE_HL_ROOT = "lib/highlight-zig"
+BASE_HL_EXCLUDED = {"lib/highlight-zig/.gitignore"}
+BASE_HL_DEP_RE = re.compile(r'(\.hl\s*=\s*\.\{\s*\.path\s*=\s*")\.\./\.\./lib/highlight-zig("\s*,?\s*\})')
+BASE_PATHS_BLOCK_RE = re.compile(r'(\.paths\s*=\s*\.\{)(.*?)(\},)', re.DOTALL)
+BASE_CONSUMER_DEP_RE = re.compile(r'\.metacodes_base\s*=\s*\.\{\s*\.path\s*=\s*"[^"]+"\s*,?\s*\},')
+ZON_PATH_DEP_RE = re.compile(r'\.path\s*=\s*"([^"]+)"')
 
 
 # ---------------------------------------------------------------- inputs
@@ -438,6 +482,212 @@ def package_languages(sdk_prefix: Path, dist: Path, node: bool, formal: bool, ro
     return made
 
 
+def base_archive_name(version: str) -> str:
+    return f"{BASE_ARCHIVE_PREFIX}{version}.tar.gz"
+
+
+def dev_base_artifact_name(commit: str) -> str:
+    return f"{BASE_ARCHIVE_PREFIX}dev-{commit}"
+
+
+def _escaping_zon_paths(zon: str) -> List[str]:
+    bad: List[str] = []
+    for match in ZON_PATH_DEP_RE.finditer(zon):
+        dep_path = match.group(1)
+        parts = PurePosixPath(dep_path).parts
+        if PurePosixPath(dep_path).is_absolute() or re.match(r"^[A-Za-z]:", dep_path) or "\\" in dep_path or ".." in parts:
+            bad.append(dep_path)
+    return bad
+
+
+def rewrite_base_zon(zon: str) -> str:
+    rewritten, count = BASE_HL_DEP_RE.subn(rf"\g<1>{BASE_VENDOR_HL}\g<2>", zon, count=1)
+    if count != 1:
+        raise CutError("packages/base/build.zig.zon: expected one .hl path dependency on ../../lib/highlight-zig")
+    paths_match = BASE_PATHS_BLOCK_RE.search(rewritten)
+    if paths_match is None:
+        raise CutError("packages/base/build.zig.zon: missing .paths block")
+    body = paths_match.group(2)
+    existing_paths = set(re.findall(r'"([^"]*)"', body))
+    missing_paths = [item for item in (BASE_ROOT_LICENSE, BASE_VENDOR_HL) if item not in existing_paths]
+    if missing_paths:
+        indent = "        "
+        for line in body.splitlines():
+            stripped = line.lstrip()
+            if stripped.startswith('"'):
+                indent = line[: len(line) - len(stripped)]
+                break
+        head = body.rstrip(" \t")
+        tail = body[len(head) :]
+        if not head.endswith("\n"):
+            head = head + "\n"
+        added = "".join(f'{indent}"{item}",\n' for item in missing_paths)
+        updated_body = f"{head}{added}{tail}"
+        rewritten = rewritten[: paths_match.start(2)] + updated_body + rewritten[paths_match.end(2) :]
+    bad = _escaping_zon_paths(rewritten)
+    if bad:
+        raise CutError(f"packages/base/build.zig.zon still has non-self-contained .path dependencies: {', '.join(bad)}")
+    return rewritten
+
+
+def base_package_entries(root: Path) -> List[Tuple[str, bytes]]:
+    tracked = sorted(tracked_files(root))
+    base_prefix = f"{BASE_PACKAGE_ROOT}/"
+    hl_prefix = f"{BASE_HL_ROOT}/"
+    entries: Dict[str, bytes] = {}
+    for rel in tracked:
+        if rel == BASE_ROOT_LICENSE:
+            member = BASE_ROOT_LICENSE
+        elif rel.startswith(base_prefix):
+            if rel.startswith(BASE_EXCLUDED_PREFIXES):
+                continue
+            member = rel[len(base_prefix) :]
+        elif rel.startswith(hl_prefix):
+            if rel in BASE_HL_EXCLUDED:
+                continue
+            member = f"{BASE_VENDOR_HL}/{rel[len(hl_prefix) :]}"
+        else:
+            continue
+        if member in entries:
+            raise CutError(f"base package has duplicate member path {member} (from {rel})")
+        source = root / rel
+        if source.is_symlink():
+            raise CutError(f"base package cannot archive symlink {rel}")
+        data = source.read_bytes()
+        if b"\0" not in data:
+            data = data.replace(b"\r\n", b"\n")
+        if rel == f"{BASE_PACKAGE_ROOT}/build.zig.zon":
+            data = rewrite_base_zon(data.decode("utf-8")).encode("utf-8")
+        entries[member] = data
+    required = (BASE_ROOT_LICENSE, "build.zig", "build.zig.zon", f"{BASE_VENDOR_HL}/build.zig.zon")
+    for rel in required:
+        if rel not in entries:
+            raise CutError(f"base package is missing required file {rel}")
+    hl_zon = entries[f"{BASE_VENDOR_HL}/build.zig.zon"].decode("utf-8")
+    bad_hl = _escaping_zon_paths(hl_zon)
+    if bad_hl:
+        raise CutError(f"{BASE_HL_ROOT}/build.zig.zon has non-self-contained .path dependencies: {', '.join(bad_hl)}")
+    return sorted(entries.items())
+
+
+def base_package_version(root: Path, sdk_prefix: Optional[Path] = None, version: Optional[str] = None) -> str:
+    if version is not None:
+        return version
+    if sdk_prefix is not None:
+        manifest = json.loads((single_bundle(sdk_prefix) / "manifest.json").read_text(encoding="utf-8"))
+        return manifest["version"]
+    sdk_ver = contract.sdk_version(root)
+    if contract.is_dev(sdk_ver):
+        head = common.run(["git", "rev-parse", "HEAD"], root).strip()
+        return f"{sdk_ver}+{head[:12]}"
+    return sdk_ver
+
+
+def package_base(root: Path, dist: Path, sdk_prefix: Optional[Path] = None, version: Optional[str] = None) -> Path:
+    archive_version = base_package_version(root, sdk_prefix=sdk_prefix, version=version)
+    coordinate = f"{BASE_ARCHIVE_PREFIX}{archive_version}"
+    entries = base_package_entries(root)
+    with tempfile.TemporaryDirectory() as scratch:
+        staging = Path(scratch)
+        members: List[Tuple[Path, str]] = []
+        for rel, data in entries:
+            staged = staging / rel
+            staged.parent.mkdir(parents=True, exist_ok=True)
+            staged.write_bytes(data)
+            members.append((staged, rel))
+        archive, _ = release_archive.write_immutable(dist, coordinate, members, as_zip=False, file_mode=0o644)
+    return archive
+
+
+class _QuietArchiveHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+
+def verify_base_consumer(root: Path, archive: Path, work: Path, zig: str = "zig") -> str:
+    if not archive.is_file():
+        raise CutError(f"base package archive does not exist: {archive}")
+    consumer_source = root / BASE_CONSUMER_DIR
+    if not consumer_source.is_dir():
+        raise CutError(f"base package consumer directory does not exist: {consumer_source}")
+    if work.exists():
+        shutil.rmtree(work)
+    serve_dir = work / "serve"
+    consumer_dir = work / "consumer"
+    fetch_work = work / "fetch-work"
+    fetch_cache = work / "fetch-cache"
+    consumer_cache = work / "consumer-cache"
+    local_cache = work / "local-cache"
+    serve_dir.mkdir(parents=True, exist_ok=True)
+    fetch_work.mkdir(parents=True, exist_ok=True)
+    (fetch_work / "build.zig").write_text("", encoding="utf-8")
+    served_archive = serve_dir / archive.name
+    shutil.copyfile(archive, served_archive)
+    fetched = subprocess.run(
+        [zig, "fetch", "--global-cache-dir", str(fetch_cache), str(served_archive)],
+        cwd=str(fetch_work),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    lines = [line.strip() for line in fetched.stdout.splitlines() if line.strip()]
+    if not lines or not lines[-1].startswith(BASE_ARCHIVE_PREFIX):
+        raise CutError(f"unexpected zig fetch hash for {archive.name}: {fetched.stdout!r}")
+    package_hash = lines[-1]
+    cached_license = next(
+        (
+            candidate
+            for candidate in (
+                fetch_work / "zig-pkg" / package_hash / BASE_ROOT_LICENSE,
+                fetch_cache / "p" / package_hash / BASE_ROOT_LICENSE,
+            )
+            if candidate.is_file()
+        ),
+        None,
+    )
+    expected_license = (root / BASE_ROOT_LICENSE).read_bytes().replace(b"\r\n", b"\n")
+    if cached_license is None or cached_license.read_bytes().replace(b"\r\n", b"\n") != expected_license:
+        raise CutError(f"zig fetch did not retain root {BASE_ROOT_LICENSE} for {archive.name}")
+    shutil.copytree(consumer_source, consumer_dir)
+    handler = functools.partial(_QuietArchiveHandler, directory=str(serve_dir))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{port}/{archive.name}"
+        zon_path = consumer_dir / "build.zig.zon"
+        zon = zon_path.read_text(encoding="utf-8")
+        replacement = (
+            ".metacodes_base = .{\n"
+            f'            .url = "{url}",\n'
+            f'            .hash = "{package_hash}",\n'
+            "        },"
+        )
+        rewritten, count = BASE_CONSUMER_DEP_RE.subn(lambda _: replacement, zon, count=1)
+        if count != 1:
+            raise CutError(f"{BASE_CONSUMER_DIR}/build.zig.zon: expected one .metacodes_base path dependency")
+        zon_path.write_text(rewritten, encoding="utf-8")
+        env = {
+            key: value
+            for key, value in os.environ.items()
+            if key.lower() not in {"http_proxy", "https_proxy", "all_proxy"}
+        }
+        env["NO_PROXY"] = "127.0.0.1,localhost"
+        env["no_proxy"] = "127.0.0.1,localhost"
+        subprocess.run(
+            [zig, "build", "run", "--global-cache-dir", str(consumer_cache), "--cache-dir", str(local_cache)],
+            cwd=str(consumer_dir),
+            env=env,
+            check=True,
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    return package_hash
+
+
 # ---------------------------------------------------------------- published releases
 
 
@@ -763,6 +1013,8 @@ def consumer_link_argv(bundle: Path, zig: str = "zig", root: Path = ROOT) -> Lis
     static = [item["path"] for item in manifest["files"] if item["path"].startswith("lib/") and item["path"] != shared]
     if len(static) != 1:
         raise CutError(f"{bundle.name} pins {len(static)} static libraries beside {shared}, not one")
+    present_files = {item["path"] for item in manifest["files"]}
+    has_lean = set(lean_kernel_files(manifest["target"]["os"])).issubset(present_files)
     return [
         zig,
         "build",
@@ -775,25 +1027,74 @@ def consumer_link_argv(bundle: Path, zig: str = "zig", root: Path = ROOT) -> Lis
         f"-Dlibrary-file={PurePosixPath(static[0]).name}",
         f"-Dshared-library-file={PurePosixPath(shared).name}",
         f"-Dexpected-strip={'true' if manifest['build']['strip'] is True else 'false'}",
+        f"-Dexpect-lean-kernels={'true' if has_lean else 'false'}",
     ]
 
 
 # ---------------------------------------------------------------- the door
 
 
+def _inspect_archive(path: Path, allow_dirs: bool = True) -> Tuple[Dict[str, bytes], List[str]]:
+    members: Dict[str, bytes] = {}
+    problems: List[str] = []
+    seen: Set[str] = set()
+    seen_canonical: Set[str] = set()
+    try:
+        if path.name.endswith((".zip", ".whl")):
+            with zipfile.ZipFile(path) as archive:
+                for info in archive.infolist():
+                    name = info.filename
+                    canonical = posixpath.normpath(name.replace("\\", "/"))
+                    mode = info.external_attr >> 16
+                    file_type = stat.S_IFMT(mode)
+                    is_dir = info.is_dir() or file_type == stat.S_IFDIR
+                    if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+                        problems.append(f"{path.name}: unexpected zip member {name!r} (mode {oct(mode)})")
+                    elif is_dir and not allow_dirs:
+                        problems.append(f"{path.name}: unexpected directory member {name!r}")
+                    if name in seen or canonical in seen_canonical:
+                        problems.append(f"{path.name}: duplicate member {name!r}")
+                    seen.add(name)
+                    seen_canonical.add(canonical)
+                    if not allow_dirs and (
+                        name != canonical or name.startswith("/") or "\\" in name or ".." in PurePosixPath(name).parts
+                    ):
+                        problems.append(f"{path.name}: non-canonical member path {name!r}")
+                    if not is_dir and file_type in (0, stat.S_IFREG) and name not in members:
+                        members[name] = archive.read(info)
+            return members, problems
+        with tarfile.open(path, "r:gz") as archive:
+            for member in archive.getmembers():
+                name = member.name
+                canonical = posixpath.normpath(name.replace("\\", "/"))
+                is_reg = member.isreg()
+                is_dir = member.isdir()
+                if not is_reg and not (allow_dirs and is_dir):
+                    problems.append(f"{path.name}: unexpected tar member {name!r} (type {member.type!r})")
+                if name in seen or canonical in seen_canonical:
+                    problems.append(f"{path.name}: duplicate member {name!r}")
+                seen.add(name)
+                seen_canonical.add(canonical)
+                if not allow_dirs and (
+                    name != canonical or name.startswith("/") or "\\" in name or ".." in PurePosixPath(name).parts
+                ):
+                    problems.append(f"{path.name}: non-canonical member path {name!r}")
+                if is_reg and name not in members:
+                    extracted = archive.extractfile(member)
+                    if extracted is None:
+                        problems.append(f"{path.name}: cannot read tar member {name!r}")
+                    else:
+                        members[name] = extracted.read()
+    except (tarfile.TarError, zipfile.BadZipFile, OSError) as exc:
+        problems.append(f"{path.name}: unreadable archive ({exc})")
+    return members, problems
+
+
 def read_archive(path: Path) -> Dict[str, bytes]:
     """Every regular member by name; nothing is written to disk."""
-    members: Dict[str, bytes] = {}
-    if path.name.endswith((".zip", ".whl")):
-        with zipfile.ZipFile(path) as archive:
-            for info in archive.infolist():
-                if not info.is_dir():
-                    members[info.filename] = archive.read(info)
-        return members
-    with tarfile.open(path, "r:gz") as archive:
-        for member in archive.getmembers():
-            if member.isfile():
-                members[member.name] = archive.extractfile(member).read()
+    members, problems = _inspect_archive(path, allow_dirs=True)
+    if problems:
+        raise CutError("; ".join(problems))
     return members
 
 
@@ -824,7 +1125,9 @@ def _check_agentcore_archive(path: Path, entry: contract.Release, expected_commi
     findings: List[str] = []
     suffix = ".zip" if path.name.endswith(".zip") else ".tar.gz"
     coordinate = path.name[: -len(suffix)]
-    members = read_archive(path)
+    members, archive_problems = _inspect_archive(path, allow_dirs=True)
+    if archive_problems:
+        return {}, members, archive_problems
     manifest_bytes = members.get(f"{coordinate}/manifest.json")
     if manifest_bytes is None:
         return {}, members, [f"{path.name} has no manifest.json at its root"]
@@ -841,6 +1144,25 @@ def _check_agentcore_archive(path: Path, entry: contract.Release, expected_commi
         data = members.get(f"{coordinate}/{item['path']}")
         if data is None or sha256_bytes(data) != item["sha256"]:
             findings.append(f"{path.name}: {item['path']} is not the file its manifest pins")
+    target_os = manifest["target"]["os"]
+    files_by_path = {item["path"]: item["sha256"] for item in manifest["files"]}
+    for rel in lean_kernel_files(target_os):
+        if rel not in files_by_path:
+            findings.append(f"{path.name}: missing Lean governance kernel asset {rel}")
+    exe_suffix = ".exe" if target_os == "windows" else ""
+    for stem in ("metacodes-formal-kernel", "metacodes-project-kernel"):
+        binary_rel = f"libexec/metacodes/{stem}{exe_suffix}"
+        prov_rel = f"{binary_rel}.provenance.json"
+        if binary_rel in files_by_path and prov_rel in files_by_path:
+            prov_bytes = members.get(f"{coordinate}/{prov_rel}")
+            try:
+                recorded = json.loads(prov_bytes.decode("utf-8")).get("binary_sha256") if prov_bytes is not None else None
+            except (UnicodeDecodeError, ValueError):
+                recorded = None
+            if recorded != files_by_path[binary_rel]:
+                findings.append(
+                    f"{path.name}: {prov_rel} records binary_sha256={recorded!r}, expected {files_by_path[binary_rel]}"
+                )
     if manifest["version"] != entry.version:
         findings.append(f"{path.name} carries version {manifest['version']}, but the ledger says AgentCore {entry.version}")
     if f"metask-agentcore-{manifest['version']}-{manifest['target']['id']}" != coordinate:
@@ -866,7 +1188,9 @@ def _check_wheel(path: Path, entry: contract.Release, libraries: Dict[str, str])
     if not path.name.startswith(prefix) or not path.name.endswith(".whl"):
         return [f"{path.name} is not a wheel of AgentCore {entry.version} ({expected})"]
     tag = path.name[len(prefix) : -len(".whl")]
-    members = read_archive(path)
+    members, archive_problems = _inspect_archive(path, allow_dirs=True)
+    if archive_problems:
+        return archive_problems
     findings = []
     metadata = contract.text_of(members.get(f"metacodes-{expected}.dist-info/METADATA", b""))
     if f"\nVersion: {expected}\n" not in metadata:
@@ -888,7 +1212,9 @@ def _check_node(path: Path, entry: contract.Release, libraries: Dict[str, str]) 
     if not path.name.startswith(prefix):
         return [f"{path.name} is not a Node package of AgentCore {entry.version}"]
     target_id = path.name[len(prefix) : -len(".tgz")]
-    members = read_archive(path)
+    members, archive_problems = _inspect_archive(path, allow_dirs=True)
+    if archive_problems:
+        return archive_problems
     findings = []
     try:
         declared = json.loads(members["package/package.json"].decode("utf-8"))["version"]
@@ -914,8 +1240,43 @@ def _check_packaged_library(asset: str, members: Dict[str, bytes], prefix: str, 
     return []
 
 
+def _check_base_archive(path: Path, root: Path, entry: contract.Release) -> List[str]:
+    expected_name = base_archive_name(entry.version)
+    if path.name != expected_name:
+        return [f"{path.name}: expected {expected_name} for AgentCore {entry.version}"]
+    coordinate = f"{BASE_ARCHIVE_PREFIX}{entry.version}"
+    prefix = f"{coordinate}/"
+    members, archive_problems = _inspect_archive(path, allow_dirs=False)
+    findings: List[str] = list(archive_problems)
+    actual: Dict[str, bytes] = {}
+    for name, data in members.items():
+        if not name.startswith(prefix):
+            findings.append(f"{path.name}: member {name!r} is outside {prefix}")
+            continue
+        actual[name[len(prefix) :]] = data
+    try:
+        expected = dict(base_package_entries(root))
+    except CutError as exc:
+        return [f"{path.name}: {exc}"]
+    for rel in sorted(set(actual) - set(expected)):
+        findings.append(f"{path.name}: unexpected member {rel}")
+    for rel in sorted(set(expected) - set(actual)):
+        findings.append(f"{path.name}: missing member {rel}")
+    for rel in sorted(set(actual) & set(expected)):
+        if actual[rel] != expected[rel]:
+            findings.append(f"{path.name}: member {rel} does not match the tagged tree")
+    for zon_rel in ("build.zig.zon", f"{BASE_VENDOR_HL}/build.zig.zon"):
+        zon_bytes = actual.get(zon_rel)
+        if zon_bytes is None:
+            continue
+        bad = _escaping_zon_paths(zon_bytes.decode("utf-8", "replace"))
+        if bad:
+            findings.append(f"{path.name}: {zon_rel} has non-self-contained .path dependencies: {', '.join(bad)}")
+    return findings
+
+
 def is_agentcore_asset(path: Path) -> bool:
-    return path.name.startswith(("metask-agentcore-", "metacodes-node-")) or path.name.endswith(".whl")
+    return path.name.startswith(("metask-agentcore-", "metacodes-node-", BASE_ARCHIVE_PREFIX)) or path.name.endswith(".whl")
 
 
 def verify_dist(
@@ -979,6 +1340,11 @@ def verify_dist(
     node_targets = {p.name[len(f"metacodes-node-{entry.version}-") : -len(".tgz")] for p in nodes}
     for target in sorted(sdk_targets - node_targets):
         findings.append(f"this release has no Node package for {target}")
+    base_archives = [p for p in assets if p.name.startswith(BASE_ARCHIVE_PREFIX)]
+    if len(base_archives) != 1:
+        findings.append(f"this release must carry exactly one {BASE_ARCHIVE_PREFIX}<version>.tar.gz archive, found {len(base_archives)}")
+    else:
+        findings.extend(_check_base_archive(base_archives[0], root, entry))
     findings.extend(check_published(dist, published_sums))
     return findings
 
@@ -1000,7 +1366,11 @@ def verify_main_dist(root: Path, dist: Path, main_version: str, published_sums: 
         findings.append(f"this release has no metacodes {main_version} unit")
     for path in units:
         coordinate = path.name[: -len(".zip" if path.name.endswith(".zip") else ".tar.gz")]
-        manifest_bytes = read_archive(path).get(f"{coordinate}/manifest.json")
+        members, archive_problems = _inspect_archive(path, allow_dirs=True)
+        if archive_problems:
+            findings.extend(archive_problems)
+            continue
+        manifest_bytes = members.get(f"{coordinate}/manifest.json")
         if manifest_bytes is None:
             findings.append(f"{path.name} has no manifest.json at its root")
             continue
@@ -1078,12 +1448,20 @@ def rehearse(root: Path, target: str, work: Path, zig: str = "zig", optimize: st
         tag = contract.release_tag(plan.version)
         common.run(["git", "tag", tag], tree)
         prefix = work / "sdk"
+        kernels_prefix = work / "kernels"
         subprocess.run(
-            [zig, "build", "agentcore:archive", f"-Dtarget={target}", f"-Doptimize={optimize}", "--prefix", str(prefix), f"-Dagentcore-archive-dir={dist}"],
+            [zig, "build", "kernels:stage", "-Dlean-kernels=on", f"-Doptimize={optimize}", "--prefix", str(kernels_prefix)],
+            cwd=str(tree),
+            check=True,
+        )
+        pins = kernel_pins.pins(kernels_prefix)
+        subprocess.run(
+            [zig, "build", "agentcore:archive", f"-Dtarget={target}", f"-Doptimize={optimize}", "--prefix", str(prefix), f"-Dagentcore-archive-dir={dist}", *pins],
             cwd=str(tree),
             check=True,
         )
         package_languages(prefix, dist, node=True, formal=True, root=tree)
+        package_base(tree, dist, version=plan.version)
         findings = verify_dist(
             tree,
             dist,
@@ -1092,6 +1470,15 @@ def rehearse(root: Path, target: str, work: Path, zig: str = "zig", optimize: st
         )
         if findings:
             raise CutError("the rehearsed release was refused:\n  " + "\n  ".join(findings))
+        bundle_archives = [p for p in assets_in(dist) if p.name.startswith("metask-agentcore-")]
+        if len(bundle_archives) == 1:
+            bundle_root = unpack_locked(bundle_archives[0], lock_of(bundle_archives[0], REPOSITORY), work / "unpacked")
+            doctor_findings = verify_install_prefix.run_doctor(bundle_root, release=True, executable="metacodes-runner")
+            if doctor_findings:
+                raise CutError("the rehearsed AgentCore runner failed doctor:\n  " + "\n  ".join(doctor_findings))
+        base_archives = [p for p in assets_in(dist) if p.name.startswith(BASE_ARCHIVE_PREFIX)]
+        if len(base_archives) == 1:
+            verify_base_consumer(tree, base_archives[0], work / "base-consumer", zig=zig)
         return f"rehearsed a formal AgentCore {plan.version} for {target}: {len(assets_in(dist))} deliverables passed"
     finally:
         subprocess.run(["git", "-C", str(root), "worktree", "remove", "--force", str(tree)], capture_output=True, check=False)
@@ -1117,6 +1504,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     package.add_argument("--sdk-prefix", type=Path, required=True)
     package.add_argument("--dist", type=Path, required=True)
     package.add_argument("--node", action="store_true")
+    base_pkg = commands.add_parser("package-base")
+    base_pkg.add_argument("--dist", type=Path, required=True)
+    base_pkg.add_argument("--sdk-prefix", type=Path)
+    base_pkg.add_argument("--version")
+    base_pkg.add_argument("--verify-consumer", action="store_true")
+    base_pkg.add_argument("--zig", default="zig")
     sums = commands.add_parser("fetch-published-sums")
     sums.add_argument("--out", type=Path, required=True)
     sums.add_argument("--skip", required=True, help="the tag being released, whose draft is not yet published")
@@ -1161,6 +1554,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             formal = not contract.is_dev(contract.sdk_version(root))
             for path in package_languages(args.sdk_prefix, args.dist, args.node, formal=formal, root=root):
                 print(path)
+        elif args.command == "package-base":
+            args.dist.mkdir(parents=True, exist_ok=True)
+            archive = package_base(root, args.dist, sdk_prefix=args.sdk_prefix, version=args.version)
+            print(archive)
+            if args.verify_consumer:
+                with tempfile.TemporaryDirectory() as scratch:
+                    package_hash = verify_base_consumer(root, archive, Path(scratch) / "base-consumer", zig=args.zig)
+                print(package_hash)
         elif args.command == "fetch-published-sums":
             for path in fetch_published_sums(args.out, args.skip):
                 print(path)

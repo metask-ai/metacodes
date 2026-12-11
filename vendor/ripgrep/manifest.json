@@ -7,7 +7,7 @@
       "format": "mach-o",
       "key": "macos-aarch64",
       "path": "bin/rg-macos-aarch64",
-      "sha256": "a326a1fb48074202e9ad41e4cd1e389eeea372c8c6f7d7e80da81176d5d9430e",
+      "sha256": "de3a7aa933fb5f2ddfcbf6043b4276fe59d0df08bc91d9003e64050e834e4b24",
       "targets": [
         "aarch64-macos"
       ]
@@ -19,7 +19,7 @@
       "format": "mach-o",
       "key": "macos-x86_64",
       "path": "bin/rg-macos-x86_64",
-      "sha256": "0c9a0066db0d26b640777db88045b0ccdd58509a746700e43e1c4ff8707a5ed0",
+      "sha256": "dabb6baa856f1c84690d87485618f536d13412fab097057390cce46988832cb4",
       "targets": [
         "x86_64-macos"
       ]
@@ -31,7 +31,7 @@
       "format": "elf-static",
       "key": "linux-x86_64",
       "path": "bin/rg-linux-x86_64",
-      "sha256": "e62198eb19b136b88c330af83647b5a962cb99b6b1f066758568f12de1974849",
+      "sha256": "a60f4ad2206cb0234c077d9789231fd8a0f9895ff2e2dbbb3d2c944dc14b2613",
       "targets": [
         "x86_64-linux"
       ]
@@ -43,7 +43,7 @@
       "format": "elf-static",
       "key": "linux-aarch64",
       "path": "bin/rg-linux-aarch64",
-      "sha256": "c14cdb389f34e504d69e386cfc67d5c5d9a730a990de03ca6910b2a15e30386a",
+      "sha256": "f2d163ba909715818890c754b4faef6cff0d67025b503577a4700f8177b8dc12",
       "targets": [
         "aarch64-linux"
       ]
@@ -55,16 +55,27 @@
       "format": "pe",
       "key": "windows-x86_64",
       "path": "bin/rg-windows-x86_64.exe",
-      "sha256": "14231169855ec5205cf5a1b6f1db358ff4aed4247c86b69ce8aae647c77f6680",
+      "sha256": "a140ac0ec5346e6aa59e13bdb09f001237632bafcede54c13b885e08efcecf64",
       "targets": [
-        "aarch64-windows",
         "x86_64-windows"
+      ]
+    },
+    {
+      "architectures": [
+        "aarch64"
+      ],
+      "format": "pe",
+      "key": "windows-aarch64",
+      "path": "bin/rg-windows-aarch64.exe",
+      "sha256": "ce4647f65e8b7470eff4915df928d4a1760b5f6ed0a35e24d3b1e28b5db61eb9",
+      "targets": [
+        "aarch64-windows"
       ]
     }
   ],
   "bundle_schema": "metacodes.ripgrep-bundle/v1",
   "license": "MIT OR Unlicense",
   "source_repository": "https://github.com/BurntSushi/ripgrep",
-  "upstream_release": "15.2.0",
-  "upstream_revision": "e89fff89ac"
+  "upstream_release": "16.0.0",
+  "upstream_revision": "669cb4c755"
 }

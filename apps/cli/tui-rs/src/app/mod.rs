@@ -292,6 +292,7 @@ pub enum Event {
     },
     ShellDone(Result<String, String>),
     TerminalSetupDone(Result<String, String>),
+    NewlineState(Option<crate::term::newline::Newline>),
     Feedback(feedback::Done),
     PermissionModeSet {
         mode: String,
@@ -310,8 +311,10 @@ pub enum Event {
     SessionCleared(Result<(), String>),
     BackgroundKilled(Result<usize, String>),
     CronDue(Result<Vec<String>, String>),
+    WakeupStopped(Result<crate::kernel::WakeupStop, String>),
     PermissionRulesUpdated(Result<(), String>),
     Offers(Result<String, String>, crate::kernel::ReadinessCheck),
+    OffersAsked(Result<crate::kernel::OffersAsk, String>),
     OpenRouterStarted(openrouter::Trigger, Result<bool, String>),
     ModelSelected {
         commit: model_picker::Commit,
@@ -337,6 +340,7 @@ pub enum Effect {
     },
     RunShell(String),
     TerminalSetup(Vec<String>),
+    AskNewlineState,
     Feedback(feedback::Job),
     SetPermissionMode(String),
     PersistAllowRule {
@@ -350,6 +354,7 @@ pub enum Effect {
     },
     KillBackground,
     TakeDue,
+    StopWakeup,
     RefreshOffers,
     RefreshOpenRouter(openrouter::Trigger),
     MarkUnbound(String),
@@ -404,17 +409,18 @@ pub struct UiState {
     pub cron_poll: bool,
     pub cron_checked: Option<Instant>,
     pub pending_cron: std::collections::VecDeque<String>,
+    pub wakeup_stop_owed: bool,
     pub providers_refresh: bool,
     pub listing: Option<openrouter::ListNote>,
     pub listing_trigger: Option<openrouter::Trigger>,
-    pub offers_refreshing: bool,
+    pub offers_awaited: gateway_list::Awaited,
     pub offers_wait_shown: bool,
     pub offers_refreshed_at: Option<Instant>,
     pub gateway_list: gateway_list::GatewayList,
     pub queued: Vec<Queued>,
     pub next_local: u64,
     pub debug_keys: bool,
-    pub shift_newline: bool,
+    pub newline: crate::term::newline::NewlineHint,
     pub segment_cell: Option<usize>,
     pub continue_cell: Option<usize>,
     pub tool_cells: HashMap<String, usize>,
@@ -509,17 +515,18 @@ impl UiState {
             cron_poll: false,
             cron_checked: None,
             pending_cron: std::collections::VecDeque::new(),
+            wakeup_stop_owed: false,
             providers_refresh: false,
             listing: None,
             listing_trigger: None,
-            offers_refreshing: false,
+            offers_awaited: gateway_list::Awaited::Nothing,
             offers_wait_shown: false,
             offers_refreshed_at: None,
             gateway_list: gateway_list::GatewayList::default(),
             queued: Vec::new(),
             next_local: 1,
             debug_keys: false,
-            shift_newline: false,
+            newline: crate::term::newline::NewlineHint::default(),
             segment_cell: None,
             continue_cell: None,
             tool_cells: HashMap::new(),
@@ -596,8 +603,24 @@ impl UiState {
     }
 
     pub fn set_unbound(&mut self, reminder: Option<String>) {
+        if reminder.is_some() {
+            self.forget_route();
+        }
         self.info.unbound = reminder;
         self.info.started_without_metask_sign_in = false;
+    }
+
+    fn forget_route(&mut self) {
+        self.offer_in_use = None;
+        self.current_offer = None;
+        self.effort_levels = None;
+        self.route_provider = None;
+        self.route_endpoint = None;
+        self.credential_label = None;
+        self.metask_sign_in = false;
+        self.failure_route = None;
+        self.info.model.clear();
+        self.info.model_line = startup::NOT_SET_LINE.to_string();
     }
 
     pub fn push_banner(&mut self) {
@@ -646,7 +669,11 @@ impl UiState {
         } else if self.paste_hint && !self.is_generating() {
             Some(Notice::dim("Ctrl+Y to paste deleted text", width))
         } else {
-            None
+            let (key, reason) = self.newline.before_first_message()?;
+            Some(Notice {
+                text: Cow::Owned(fit_notice(view::newline_notice(key, reason), width)),
+                tone: NoticeTone::Dim,
+            })
         }
     }
 
@@ -676,6 +703,7 @@ impl UiState {
             verb
         };
         self.mcp.acknowledge();
+        self.newline.first_message_sent = true;
         self.phase = Phase::Generating(Generating {
             started: self.clock,
             verb,
@@ -735,9 +763,9 @@ fn waits_for_offers(effect: &Effect) -> bool {
     )
 }
 
-fn changes_metask_sign_in(effect: &Effect) -> bool {
+fn changes_metask_sign_in(ask: &calls::Ask) -> bool {
     use crate::kernel::Slot;
-    let Effect::Kernel(calls::Ask::Slot { slot, request, .. }) = effect else {
+    let calls::Ask::Slot { slot, request, .. } = ask else {
         return false;
     };
     match slot {
@@ -750,15 +778,28 @@ fn changes_metask_sign_in(effect: &Effect) -> bool {
     }
 }
 
+fn metask_sign_in_changed(state: &mut UiState) -> Vec<Effect> {
+    state.gateway_list.sign_in_changed();
+    state.offers_refreshed_at = None;
+    state.offers_wait_shown = false;
+    if !std::mem::take(&mut state.offers_awaited).any() {
+        return Vec::new();
+    }
+    let mut fx = Vec::new();
+    if state.picker.is_some() {
+        fx.push(Effect::LoadOffers);
+    }
+    if state.picker.is_some() || state.providers_refresh {
+        fx.push(Effect::RefreshOffers);
+    }
+    fx
+}
+
 fn settle_offers_first(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
     if fx.iter().any(|e| matches!(e, Effect::RefreshOffers)) {
-        state.offers_refreshing = true;
+        state.offers_awaited.request();
     }
-    if fx.iter().any(changes_metask_sign_in) {
-        state.gateway_list.sign_in_changed();
-        state.offers_refreshed_at = None;
-    }
-    if !state.offers_refreshing || state.offers_wait_shown || !fx.iter().any(waits_for_offers) {
+    if !state.offers_awaited.any() || state.offers_wait_shown || !fx.iter().any(waits_for_offers) {
         return fx;
     }
     state.offers_wait_shown = true;
@@ -785,6 +826,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         Event::Key(key) => {
             if key.kind != KeyEventKind::Release {
                 state.copied = None;
+                if key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::SHIFT) {
+                    state.newline.shift_enter_works = true;
+                }
             }
             dispatch_key(state, key, now)
         }
@@ -836,7 +880,22 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             vec![Effect::Redraw]
         }
-        Event::KernelReply { ask, result } => calls::reply(state, ask, result),
+        Event::KernelReply { ask, result } => {
+            let mut fx = if changes_metask_sign_in(&ask) {
+                metask_sign_in_changed(state)
+            } else {
+                Vec::new()
+            };
+            fx.extend(calls::reply(state, ask, result));
+            fx
+        }
+        Event::OffersAsked(asked) => match asked {
+            Ok(ask) => {
+                state.offers_awaited = gateway_list::Awaited::Answer(ask);
+                Vec::new()
+            }
+            Err(err) => offers_refreshed(state, Err(err)),
+        },
         Event::Tick => {
             state.viewer_debounce.note_idle();
             let mut fx = Vec::new();
@@ -855,14 +914,17 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 && state.dialog.is_none()
                 && state.info.unbound.is_none()
                 && state.queued.is_empty();
-            if idle && let Some(prompt) = state.pending_cron.pop_front() {
+            let poll_due = state
+                .cron_checked
+                .is_none_or(|at| now.saturating_duration_since(at) >= CRON_POLL);
+            if state.wakeup_stop_owed {
+                if !state.is_generating() && poll_due {
+                    state.cron_checked = Some(now);
+                    fx.push(Effect::StopWakeup);
+                }
+            } else if idle && let Some(prompt) = state.pending_cron.pop_front() {
                 fx.extend(fire_cron(state, prompt));
-            } else if state.cron_poll
-                && idle
-                && state
-                    .cron_checked
-                    .is_none_or(|at| now.saturating_duration_since(at) >= CRON_POLL)
-            {
+            } else if state.cron_poll && idle && poll_due {
                 state.cron_checked = Some(now);
                 fx.push(Effect::TakeDue);
             }
@@ -919,7 +981,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             let shown = state
                 .gateway_list
-                .shown(&readiness, state.offers_refreshing);
+                .shown(&readiness, state.offers_awaited.any());
             if let Some(picker) = &mut state.picker {
                 picker.gateway = shown;
                 let offers = match picker.set_readiness(readiness) {
@@ -961,6 +1023,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             fire_cron(state, prompt)
         }
+        Event::WakeupStopped(result) => goal::wakeup_stopped(state, result),
         Event::BackgroundKilled(result) => {
             let (kind, text) = match result {
                 Ok(n) => (
@@ -976,16 +1039,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             state.transcript.scroll_to_bottom();
             vec![Effect::Redraw]
         }
-        Event::SessionCleared(result) => match result {
-            Ok(()) => Vec::new(),
-            Err(err) => {
-                state
-                    .transcript
-                    .push(CellKind::ResultDanger, &format!("/clear failed: {err}"));
-                state.transcript.scroll_to_bottom();
-                vec![Effect::Redraw]
-            }
-        },
+        Event::SessionCleared(answer) => commands::clear::answered(state, answer),
         Event::AllowRulePersisted(result) => {
             if let Ok(path) = result {
                 state
@@ -1033,6 +1087,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         Event::Feedback(done) => feedback::done(state, done),
         Event::TerminalSetupDone(result) => {
             let kitty = state.kitty;
+            let succeeded = result.is_ok();
             let (kind, text) = match result {
                 Ok(text) => (
                     CellKind::CommandResult,
@@ -1048,6 +1103,16 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             };
             state.transcript.push(kind, text);
             state.transcript.scroll_to_bottom();
+            if succeeded {
+                vec![Effect::AskNewlineState, Effect::Redraw]
+            } else {
+                vec![Effect::Redraw]
+            }
+        }
+        Event::NewlineState(answer) => {
+            if let Some(newline) = answer {
+                state.newline.handed = Some(newline);
+            }
             vec![Effect::Redraw]
         }
         Event::ShellDone(result) => {
@@ -1152,7 +1217,12 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
         }
         KernelMsg::RunEnded(end) => run_ended(state, end),
         KernelMsg::TeamworkInterviewed(outcome) => teamwork::interviewed(state, outcome),
-        KernelMsg::OffersRefreshed(listed) => offers_refreshed(state, listed),
+        KernelMsg::OffersRefreshed { ask, listed } => {
+            if !state.offers_awaited.take_answer(ask) {
+                return Vec::new();
+            }
+            offers_refreshed(state, listed)
+        }
         KernelMsg::OpenRouterListed(result) => openrouter::listed(state, result),
         KernelMsg::McpWait(on) => {
             let Some(g) = state.generating_mut() else {
@@ -1589,6 +1659,9 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     }
     if let Some(mode) = state.pending_mode.take() {
         fx.push(Effect::SetPermissionMode(mode));
+    }
+    if state.wakeup_stop_owed {
+        fx.push(Effect::StopWakeup);
     }
     let aborted = end.outcome == RunOutcome::Aborted;
     if aborted {
@@ -2031,7 +2104,7 @@ pub fn open_picker(state: &mut UiState, filter: &str) -> Vec<Effect> {
 }
 
 fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<Effect> {
-    state.offers_refreshing = false;
+    state.offers_awaited = gateway_list::Awaited::Nothing;
     state.offers_wait_shown = false;
     state.offers_refreshed_at = state.gateway_list.answered(&listed).then_some(state.clock);
     if let Ok(json) = &listed {
@@ -2118,10 +2191,11 @@ fn model_selected(
     commit: model_picker::Commit,
     result: Result<String, String>,
 ) -> Vec<Effect> {
+    let mut reload = None;
     match result {
         Ok(route) => {
             state.picker = None;
-            reports::adopt_route(state, &route);
+            reload = Some(reports::adopt_route(state, &route));
             state.offer_in_use = Some(commit.offer_id.clone());
             state.info.model = commit.display_name.clone();
             let level = commit
@@ -2170,7 +2244,7 @@ fn model_selected(
             }
         },
     }
-    vec![Effect::Redraw]
+    reload.into_iter().chain([Effect::Redraw]).collect()
 }
 
 fn selected_agent(state: &UiState) -> Option<&AgentJob> {

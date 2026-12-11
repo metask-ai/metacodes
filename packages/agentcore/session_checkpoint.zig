@@ -30,6 +30,7 @@ pub const PROMPT_PROFILE_COMPATIBILITY_MARKER: u32 = 9;
 /// Session without a goal keeps the marker-8 or marker-9 envelope byte for
 /// byte; one with a goal is refused by earlier libraries as incompatible.
 pub const GOAL_COMPATIBILITY_MARKER: u32 = 10;
+pub const MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER: u32 = 11;
 pub const HEADER_BYTES: usize = 192;
 pub const DIGEST_BYTES: usize = 32;
 pub const MIN_CHECKPOINT_BUDGET: u64 = HEADER_BYTES + DIGEST_BYTES + 1;
@@ -46,6 +47,11 @@ const section_count: u32 = 6;
 const prompt_profile_section_count: u32 = 7;
 const goal_section_count: u32 = 8;
 const flag_has_compact_summary: u32 = 1 << 0;
+const role_ext_flag: u8 = 0x80;
+const ext_flag_unknown_origin: u8 = 1 << 0;
+const ext_flag_extra_json: u8 = 1 << 1;
+const ext_flag_block_extras: u8 = 1 << 2;
+const ext_flags_mask: u8 = ext_flag_unknown_origin | ext_flag_extra_json | ext_flag_block_extras;
 
 pub const Error = error{
     OutOfMemory,
@@ -196,6 +202,7 @@ const Measurement = struct {
     prompt_bytes: u64,
     goal_bytes: u64,
     flags: u32,
+    has_message_extensions: bool = false,
 };
 
 pub fn exportToSink(snapshot: Snapshot, limits: Limits, sink: Sink) Error!ExportReport {
@@ -234,6 +241,7 @@ pub const MessagePrefix = struct {
     count: usize = 0,
     bytes: u64 = 0,
     hasher: Sha256 = Sha256.init(.{}),
+    has_message_extensions: bool = false,
 };
 
 pub const Increment = struct {
@@ -258,7 +266,12 @@ pub fn exportIncrement(snapshot: Snapshot, limits: Limits, prefix_sink: Sink, me
     var message_hash = writer.hasher;
     metadata_hash.update(&message_hash.finalResult());
     return .{
-        .messages = .{ .count = messages.len, .bytes = measured.message_bytes, .hasher = writer.hasher },
+        .messages = .{
+            .count = messages.len,
+            .bytes = measured.message_bytes,
+            .hasher = writer.hasher,
+            .has_message_extensions = measured.has_message_extensions,
+        },
         .report = .{ .generation = snapshot.checkpoint_generation, .total_bytes = measured.total_bytes, .chunk_count = writer.chunk_count, .digest = metadata_hash.finalResult() },
     };
 }
@@ -389,6 +402,7 @@ pub fn decodeFromSource(
             allocator,
             parsed.messages_end,
             limits,
+            parsed.measurement.has_message_extensions,
         );
         if (message_index + 1 == parsed.measurement.compact_boundary) inactive_bytes = reader.position - message_start;
         conversation.append(item) catch |err| switch (err) {
@@ -399,6 +413,7 @@ pub fn decodeFromSource(
         };
     }
     if (reader.position != parsed.messages_end) return error.Corrupt;
+    if (parsed.measurement.has_message_extensions and !reader.message_extensions_seen) return error.Corrupt;
     if (parsed.descriptor.conversation_mode == .full)
         try conversation.restoreCompactState(@intCast(parsed.measurement.compact_boundary), summary);
 
@@ -429,7 +444,12 @@ pub fn decodeFromSource(
         .allocator = allocator,
         .descriptor = parsed.descriptor,
         .saved = if (split) .{
-            .messages = .{ .count = conversation.len(), .bytes = parsed.measurement.message_bytes, .hasher = message_hasher },
+            .messages = .{
+                .count = conversation.len(),
+                .bytes = parsed.measurement.message_bytes,
+                .hasher = message_hasher,
+                .has_message_extensions = parsed.measurement.has_message_extensions,
+            },
             .inactive_bytes = inactive_bytes,
             .digest = actual_digest,
         } else null,
@@ -482,8 +502,11 @@ fn measureWithPrefix(snapshot: Snapshot, limits: Limits, saved: MessagePrefix) E
     if (compact_boundary > message_count) return error.Corrupt;
     if (saved.count > active_messages.len) return error.Corrupt;
     var message_bytes = saved.bytes;
-    for (active_messages[saved.count..]) |item|
+    var has_message_extensions = saved.has_message_extensions;
+    for (active_messages[saved.count..]) |item| {
+        if (messageHasExtensions(item)) has_message_extensions = true;
         message_bytes = try checkedAdd(message_bytes, try measureMessage(item, limits));
+    }
     if (message_bytes > limits.max_section_bytes) return error.ResourceLimit;
     var payload_bytes = try checkedAdd(model_bytes, summary_bytes);
     payload_bytes = try checkedAdd(payload_bytes, skill_bytes);
@@ -513,6 +536,7 @@ fn measureWithPrefix(snapshot: Snapshot, limits: Limits, saved: MessagePrefix) E
             flag_has_compact_summary
         else
             0,
+        .has_message_extensions = has_message_extensions,
     };
 }
 
@@ -553,6 +577,20 @@ fn boundedSection(bytes: []const u8, limits: Limits) Error!u64 {
     const value: u64 = @intCast(bytes.len);
     if (value > limits.max_section_bytes) return error.ResourceLimit;
     return value;
+}
+
+fn messageNeedsTrailer(item: message.Message) bool {
+    return item.unknown_origin.len > 0 or
+        item.extra_json.len > 0 or
+        item.block_extras.len > 0;
+}
+
+fn messageHasExtensions(item: message.Message) bool {
+    if (messageNeedsTrailer(item)) return true;
+    for (item.blocks) |block| {
+        if (block == .unknown) return true;
+    }
+    return false;
 }
 
 fn measureMessage(item: message.Message, limits: Limits) Error!u64 {
@@ -601,6 +639,34 @@ fn measureMessage(item: message.Message, limits: Limits) Error!u64 {
                 size = try addEncodedString(size, reasoning.model, limits);
                 size = try addEncodedString(size, reasoning.json, limits);
             },
+            .unknown => |bytes| {
+                if (!std.unicode.utf8ValidateSlice(bytes)) return error.Corrupt;
+                size = try addEncodedString(size, bytes, limits);
+            },
+        }
+    }
+    if (messageNeedsTrailer(item)) {
+        size = try checkedAdd(size, 1);
+        if (item.unknown_origin.len > 0) {
+            if (!std.unicode.utf8ValidateSlice(item.unknown_origin)) return error.Corrupt;
+            size = try addEncodedString(size, item.unknown_origin, limits);
+        }
+        if (item.extra_json.len > 0) {
+            if (!std.unicode.utf8ValidateSlice(item.extra_json)) return error.Corrupt;
+            size = try addEncodedString(size, item.extra_json, limits);
+        }
+        if (item.block_extras.len > 0) {
+            if (item.block_extras.len > item.blocks.len) return error.Corrupt;
+            size = try checkedAdd(size, 4);
+            var prev_index: ?usize = null;
+            for (item.block_extras) |be| {
+                if (be.block_index >= item.blocks.len or be.extra_json.len == 0) return error.Corrupt;
+                if (prev_index) |prev| if (be.block_index <= prev) return error.Corrupt;
+                prev_index = be.block_index;
+                if (!std.unicode.utf8ValidateSlice(be.extra_json)) return error.Corrupt;
+                size = try checkedAdd(size, 4);
+                size = try addEncodedString(size, be.extra_json, limits);
+            }
         }
     }
     return size;
@@ -617,14 +683,17 @@ fn encodeHeader(snapshot: Snapshot, measured: Measurement) [HEADER_BYTES]u8 {
     putInt(&out, 16, u32, if (snapshot.conversation_mode == .full) FULL_STATE_SCHEMA_REVISION else STATE_SCHEMA_REVISION);
     const has_prompt_profile = measured.prompt_bytes != 0;
     const has_goal = measured.goal_bytes != 0;
-    putInt(&out, 20, u32, if (has_goal)
+    const has_message_extensions = measured.has_message_extensions;
+    putInt(&out, 20, u32, if (has_message_extensions)
+        MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER
+    else if (has_goal)
         GOAL_COMPATIBILITY_MARKER
     else if (has_prompt_profile)
         PROMPT_PROFILE_COMPATIBILITY_MARKER
     else
         CHECKPOINT_COMPATIBILITY_MARKER);
     putInt(&out, 24, u32, measured.flags);
-    putInt(&out, 28, u32, if (has_goal)
+    putInt(&out, 28, u32, if (has_message_extensions or has_goal)
         goal_section_count
     else if (has_prompt_profile)
         prompt_profile_section_count
@@ -668,7 +737,11 @@ fn parseHeader(header: *const [HEADER_BYTES]u8, limits: Limits) Error!ParsedHead
     };
     const marker = getInt(header, 20, u32);
     switch (marker) {
-        CHECKPOINT_COMPATIBILITY_MARKER, PROMPT_PROFILE_COMPATIBILITY_MARKER, GOAL_COMPATIBILITY_MARKER => {},
+        CHECKPOINT_COMPATIBILITY_MARKER,
+        PROMPT_PROFILE_COMPATIBILITY_MARKER,
+        GOAL_COMPATIBILITY_MARKER,
+        MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER,
+        => {},
         else => return error.IncompatibleAbi,
     }
     const flags = getInt(header, 24, u32);
@@ -681,11 +754,10 @@ fn parseHeader(header: *const [HEADER_BYTES]u8, limits: Limits) Error!ParsedHead
     };
     if ((flags & ~flag_has_compact_summary) != 0 or
         getInt(header, 28, u32) != expected_sections or
-        // A marker-9 envelope exists only to carry a non-empty profile, a
-        // marker-10 one only to carry a goal; the spare bytes are a goal's.
         (marker == PROMPT_PROFILE_COMPATIBILITY_MARKER and prompt_bytes == 0) or
         (marker == CHECKPOINT_COMPATIBILITY_MARKER and prompt_bytes != 0) or
-        (goal_bytes != 0) != (marker == GOAL_COMPATIBILITY_MARKER))
+        ((marker == CHECKPOINT_COMPATIBILITY_MARKER or marker == PROMPT_PROFILE_COMPATIBILITY_MARKER) and goal_bytes != 0) or
+        (marker == GOAL_COMPATIBILITY_MARKER and goal_bytes == 0))
         return error.Corrupt;
     const total_bytes = getInt(header, 64, u64);
     const message_bytes = getInt(header, 72, u64);
@@ -773,6 +845,7 @@ fn parseHeader(header: *const [HEADER_BYTES]u8, limits: Limits) Error!ParsedHead
             .prompt_bytes = prompt_bytes,
             .goal_bytes = goal_bytes,
             .flags = flags,
+            .has_message_extensions = marker == MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER,
         },
         .messages_end = messages_end,
         .payload_end = messages_end,
@@ -834,6 +907,7 @@ const Reader = struct {
     /// Revision-16 document blocks (tag 7) stepped over so far. Their schema
     /// verdict is delivered by `decodeFromSource` only after the digest verifies.
     withdrawn_blocks: u64 = 0,
+    message_extensions_seen: bool = false,
 
     fn init(source: Source, limits: Limits) Reader {
         return .{
@@ -886,12 +960,53 @@ const Reader = struct {
     }
 };
 
+pub fn representableEqual(a: []const message.Message, b: []const message.Message) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |left, right| {
+        if (left.role != right.role or
+            !std.mem.eql(u8, left.unknown_origin, right.unknown_origin) or
+            !std.mem.eql(u8, left.extra_json, right.extra_json) or
+            !blockExtrasEqual(left.block_extras, right.block_extras) or
+            left.blocks.len != right.blocks.len) return false;
+        for (left.blocks, right.blocks) |x, y| if (!representableBlockEqual(x, y)) return false;
+    }
+    return true;
+}
+
+fn blockExtrasEqual(a: []const message.BlockExtra, b: []const message.BlockExtra) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (x.block_index != y.block_index or !std.mem.eql(u8, x.extra_json, y.extra_json)) return false;
+    }
+    return true;
+}
+
+fn representableBlockEqual(a: message.Block, b: message.Block) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .text => |bytes| std.mem.eql(u8, bytes, b.text),
+        .tool_use => |tool| std.mem.eql(u8, tool.id, b.tool_use.id) and
+            std.mem.eql(u8, tool.name, b.tool_use.name) and
+            std.mem.eql(u8, tool.input, b.tool_use.input),
+        .tool_result => |result| std.mem.eql(u8, result.tool_use_id, b.tool_result.tool_use_id) and
+            std.mem.eql(u8, result.content, b.tool_result.content) and
+            result.is_error == b.tool_result.is_error,
+        .thinking => |bytes| std.mem.eql(u8, bytes, b.thinking),
+        .image => |image| std.mem.eql(u8, image.media_type, b.image.media_type) and
+            std.mem.eql(u8, image.data, b.image.data),
+        .reasoning_item => |item| std.mem.eql(u8, item.model, b.reasoning_item.model) and
+            std.mem.eql(u8, item.json, b.reasoning_item.json),
+        .unknown => |bytes| std.mem.eql(u8, bytes, b.unknown),
+    };
+}
+
 fn writeMessage(writer: *Writer, item: message.Message) Error!void {
-    const role: u8 = switch (item.role) {
+    const needs_trailer = messageNeedsTrailer(item);
+    const base_role: u8 = switch (item.role) {
         .user => 1,
         .assistant => 2,
     };
-    try writeInt(writer, u8, role);
+    try writeInt(writer, u8, if (needs_trailer) (base_role | role_ext_flag) else base_role);
     try writeInt(writer, u32, @intCast(item.blocks.len));
     for (item.blocks) |block| switch (block) {
         .text => |bytes| {
@@ -924,7 +1039,27 @@ fn writeMessage(writer: *Writer, item: message.Message) Error!void {
             try writeString(writer, reasoning.model);
             try writeString(writer, reasoning.json);
         },
+        .unknown => |bytes| {
+            try writeInt(writer, u8, 8);
+            try writeString(writer, bytes);
+        },
     };
+    if (needs_trailer) {
+        var ext_flags: u8 = 0;
+        if (item.unknown_origin.len > 0) ext_flags |= ext_flag_unknown_origin;
+        if (item.extra_json.len > 0) ext_flags |= ext_flag_extra_json;
+        if (item.block_extras.len > 0) ext_flags |= ext_flag_block_extras;
+        try writeInt(writer, u8, ext_flags);
+        if (item.unknown_origin.len > 0) try writeString(writer, item.unknown_origin);
+        if (item.extra_json.len > 0) try writeString(writer, item.extra_json);
+        if (item.block_extras.len > 0) {
+            try writeInt(writer, u32, @intCast(item.block_extras.len));
+            for (item.block_extras) |be| {
+                try writeInt(writer, u32, @intCast(be.block_index));
+                try writeString(writer, be.extra_json);
+            }
+        }
+    }
 }
 
 fn readMessage(
@@ -932,9 +1067,12 @@ fn readMessage(
     allocator: std.mem.Allocator,
     messages_end: u64,
     limits: Limits,
+    allow_message_extensions: bool,
 ) Error!message.Message {
     const role_value = try readInt(reader, u8, messages_end);
-    const role: message.Role = switch (role_value) {
+    const has_trailer = (role_value & role_ext_flag) != 0;
+    if (has_trailer and !allow_message_extensions) return error.Corrupt;
+    const role: message.Role = switch (role_value & ~role_ext_flag) {
         1 => .user,
         2 => .assistant,
         else => return error.Corrupt,
@@ -1016,10 +1154,76 @@ fn readMessage(
                 const payload = try readString(reader, allocator, messages_end, limits);
                 break :reasoning_item .{ .reasoning_item = .{ .model = model, .json = payload } };
             },
+            8 => unknown_blk: {
+                if (!allow_message_extensions) return error.Corrupt;
+                reader.message_extensions_seen = true;
+                break :unknown_blk .{ .unknown = try readString(reader, allocator, messages_end, limits) };
+            },
             else => return error.Corrupt,
         };
     }
-    return .{ .role = role, .blocks = blocks };
+    var origin: message.Message.Origin = .participant;
+    var unknown_origin: []const u8 = "";
+    errdefer if (unknown_origin.len > 0) allocator.free(unknown_origin);
+    var extra_json: []const u8 = "";
+    errdefer if (extra_json.len > 0) allocator.free(extra_json);
+    var block_extras: []const message.BlockExtra = &.{};
+    errdefer if (block_extras.len > 0) {
+        for (block_extras) |be| allocator.free(be.extra_json);
+        allocator.free(block_extras);
+    };
+    if (has_trailer) {
+        reader.message_extensions_seen = true;
+        const ext_flags = try readInt(reader, u8, messages_end);
+        if (ext_flags == 0 or (ext_flags & ~ext_flags_mask) != 0) return error.Corrupt;
+        if ((ext_flags & ext_flag_unknown_origin) != 0) {
+            const raw = try readString(reader, allocator, messages_end, limits);
+            if (raw.len == 0) {
+                allocator.free(raw);
+                return error.Corrupt;
+            }
+            unknown_origin = raw;
+            origin = .host;
+        }
+        if ((ext_flags & ext_flag_extra_json) != 0) {
+            const raw = try readString(reader, allocator, messages_end, limits);
+            if (raw.len == 0) {
+                allocator.free(raw);
+                return error.Corrupt;
+            }
+            extra_json = raw;
+        }
+        if ((ext_flags & ext_flag_block_extras) != 0) {
+            const extra_count = try readInt(reader, u32, messages_end);
+            if (extra_count == 0 or extra_count > blocks.len) return error.Corrupt;
+            const list = allocator.alloc(message.BlockExtra, extra_count) catch return error.OutOfMemory;
+            errdefer allocator.free(list);
+            var extras_init: usize = 0;
+            errdefer for (list[0..extras_init]) |be| allocator.free(be.extra_json);
+            var prev_index: ?usize = null;
+            while (extras_init < list.len) : (extras_init += 1) {
+                const idx = try readInt(reader, u32, messages_end);
+                if (idx >= blocks.len) return error.Corrupt;
+                if (prev_index) |prev| if (idx <= prev) return error.Corrupt;
+                prev_index = idx;
+                const raw = try readString(reader, allocator, messages_end, limits);
+                if (raw.len == 0) {
+                    allocator.free(raw);
+                    return error.Corrupt;
+                }
+                list[extras_init] = .{ .block_index = idx, .extra_json = raw };
+            }
+            block_extras = list;
+        }
+    }
+    return .{
+        .role = role,
+        .origin = origin,
+        .unknown_origin = unknown_origin,
+        .blocks = blocks,
+        .extra_json = extra_json,
+        .block_extras = block_extras,
+    };
 }
 
 fn writeString(writer: *Writer, bytes: []const u8) Error!void {
@@ -1489,15 +1693,17 @@ test "a goal section rides marker 10, and the marker and the goal must agree (#2
         const tampers: []const Tamper = if (case.goal.len != 0) &.{
             .{ .marker = PROMPT_PROFILE_COMPATIBILITY_MARKER, .expected = error.Corrupt },
             .{ .marker = CHECKPOINT_COMPATIBILITY_MARKER, .expected = error.Corrupt },
-            .{ .marker = GOAL_COMPATIBILITY_MARKER + 1, .expected = error.IncompatibleAbi },
+            .{ .marker = MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER, .expected = error.Corrupt },
+            .{ .marker = MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER + 1, .expected = error.IncompatibleAbi },
         } else &.{
             .{ .marker = GOAL_COMPATIBILITY_MARKER, .expected = error.Corrupt },
+            .{ .marker = MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER, .expected = error.Corrupt },
         };
         for (tampers) |tamper| {
             const bytes = try allocator.dupe(u8, sink.bytes.items);
             defer allocator.free(bytes);
             std.mem.writeInt(u32, bytes[20..24], tamper.marker, .little);
-            if (tamper.marker == GOAL_COMPATIBILITY_MARKER)
+            if (tamper.marker == GOAL_COMPATIBILITY_MARKER or tamper.marker == MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER)
                 std.mem.writeInt(u32, bytes[28..32], goal_section_count, .little);
             if (tamper.marker == PROMPT_PROFILE_COMPATIBILITY_MARKER)
                 std.mem.writeInt(u32, bytes[28..32], prompt_profile_section_count, .little);
@@ -1783,6 +1989,120 @@ test "tag-7 块内的非法 UTF-8 → Corrupt(与 rev-16 解码器一致,不冒�
     try std.testing.expectError(error.Corrupt, decodeFixture(allocator, fixture));
 }
 
+const RepresentableVariant = enum {
+    base,
+    unrepresented,
+    role,
+    unknown_origin,
+    extra_json,
+    block_extra_index,
+    block_extra_json,
+    block_count,
+    tag,
+    text,
+    tool_use_id,
+    tool_name,
+    tool_input,
+    result_id,
+    result_content,
+    result_error,
+    thinking,
+    image_type,
+    image_data,
+    reasoning_model,
+    reasoning_json,
+    unknown_block,
+    message_count,
+};
+
+fn representableFixture(allocator: std.mem.Allocator, variant: RepresentableVariant) !Conversation {
+    var conversation = Conversation.init(allocator);
+    errdefer conversation.deinit();
+    var first = [_]message.Block{
+        .{ .text = if (variant == .text) "hellO" else "hello" },
+        .{ .unknown = if (variant == .unknown_block) "{\"type\":\"future\",\"v\":2}" else "{\"type\":\"future\",\"v\":1}" },
+    };
+    var first_extras = [_]message.BlockExtra{.{
+        .block_index = if (variant == .block_extra_index) 1 else 0,
+        .extra_json = if (variant == .block_extra_json) "\"b\":2" else "\"b\":1",
+    }};
+    var second = [_]message.Block{
+        if (variant == .tag) .{ .text = "reasoning" } else .{ .thinking = if (variant == .thinking) "reasoninG" else "reasoning" },
+        .{ .tool_use = .{
+            .id = if (variant == .tool_use_id) "call-2" else "call-1",
+            .name = if (variant == .tool_name) "Write" else "Read",
+            .input = if (variant == .tool_input) "{\"path\":\"b\"}" else "{\"path\":\"a\"}",
+        } },
+        .{ .reasoning_item = .{
+            .model = if (variant == .reasoning_model) "model-b" else "model-a",
+            .json = if (variant == .reasoning_json) "{\"id\":2}" else "{\"id\":1}",
+        } },
+    };
+    var third = [_]message.Block{
+        .{ .tool_result = .{
+            .tool_use_id = if (variant == .result_id) "call-2" else "call-1",
+            .content = if (variant == .result_content) "fail" else "ok",
+            .is_error = variant == .result_error,
+            .delivered = variant == .unrepresented,
+        } },
+        .{ .image = .{
+            .media_type = if (variant == .image_type) "image/jpeg" else "image/png",
+            .data = if (variant == .image_data) "QkFE" else "R09P",
+        } },
+    };
+    const items = [_]message.Message{
+        .{
+            .role = if (variant == .role) .assistant else .user,
+            .blocks = &first,
+            .delivered = variant == .unrepresented,
+            .origin = if (variant == .unrepresented) .host else .participant,
+            .unknown_origin = if (variant == .unknown_origin) "plugin" else "",
+            .extra_json = if (variant == .extra_json) "\"k\":2" else "\"k\":1",
+            .block_extras = &first_extras,
+        },
+        .{ .role = .assistant, .blocks = if (variant == .block_count) second[0..2] else &second, .delivered = variant == .unrepresented },
+        .{ .role = .user, .blocks = &third },
+    };
+    for (items[0..if (variant == .message_count) 2 else 3]) |item| {
+        const owned = try item.dupe(allocator);
+        conversation.append(owned) catch |err| {
+            owned.deinit(allocator);
+            return err;
+        };
+    }
+    return conversation;
+}
+
+test "representableEqual ignores what the checkpoint codec drops and compares everything it keeps" {
+    const allocator = std.testing.allocator;
+    var base = try representableFixture(allocator, .base);
+    defer base.deinit();
+    for (std.enums.values(RepresentableVariant)) |variant| {
+        var other = try representableFixture(allocator, variant);
+        defer other.deinit();
+        const expect_equal = variant == .base or variant == .unrepresented;
+        try std.testing.expectEqual(expect_equal, representableEqual(base.messages.items, other.messages.items));
+        try std.testing.expectEqual(expect_equal, representableEqual(other.messages.items, base.messages.items));
+    }
+}
+
+test "representableEqual covers every field of the types the checkpoint codec writes" {
+    const Expect = struct {
+        fn fields(comptime T: type, comptime names: []const []const u8) !void {
+            const actual = std.meta.fieldNames(T);
+            try std.testing.expectEqual(names.len, actual.len);
+            inline for (names, actual) |name, field| try std.testing.expectEqualStrings(name, field);
+        }
+    };
+    try Expect.fields(message.Message, &.{ "role", "blocks", "delivered", "origin", "unknown_origin", "extra_json", "block_extras" });
+    try Expect.fields(message.Block, &.{ "text", "tool_use", "tool_result", "thinking", "image", "reasoning_item", "unknown" });
+    try Expect.fields(message.BlockExtra, &.{ "block_index", "extra_json" });
+    try Expect.fields(message.ToolUse, &.{ "id", "name", "input" });
+    try Expect.fields(message.ToolResult, &.{ "tool_use_id", "content", "is_error", "delivered" });
+    try Expect.fields(message.Image, &.{ "media_type", "data" });
+    try Expect.fields(message.ReasoningItem, &.{ "model", "json" });
+}
+
 test "cleared user image drops durable checkpoint usage and roundtrips as text placeholder" {
     const allocator = std.testing.allocator;
     var conversation = Conversation.init(allocator);
@@ -1875,4 +2195,124 @@ test "incremental checkpoint exports the same suffix for short and long historie
         source.offset = 0;
         try std.testing.expectError(error.Corrupt, decodeFromSource(a, .{ .ctx = &source, .read_fn = TestSource.read }, limits));
     }
+}
+
+test "checkpoint preserves message extensions across full and incremental export while keeping plain checkpoints on legacy marker" {
+    const a = std.testing.allocator;
+    const limits: Limits = .{ .hard_bytes = 4 * 1024 * 1024 };
+
+    var plain_conv = Conversation.init(a);
+    defer plain_conv.deinit();
+    try plain_conv.appendText(.user, "plain");
+    const plain_snap: Snapshot = .{
+        .session_id = core.session_id.gen(),
+        .checkpoint_generation = 1,
+        .last_run_id = 1,
+        .last_compact_id = 0,
+        .terminal_id = 1,
+        .terminal_kind = .run,
+        .model = "plain-model",
+        .conversation = &plain_conv,
+        .conversation_mode = .full,
+    };
+    var plain_sink: TestSink = .{ .allocator = a };
+    defer plain_sink.deinit();
+    _ = try exportToSink(plain_snap, limits, .{ .ctx = &plain_sink, .write_fn = TestSink.write });
+    try std.testing.expectEqual(CHECKPOINT_COMPATIBILITY_MARKER, getInt(plain_sink.bytes.items[0..HEADER_BYTES], 20, u32));
+
+    var ext_conv = Conversation.init(a);
+    defer ext_conv.deinit();
+    var b0 = [_]message.Block{
+        .{ .text = "hi" },
+        .{ .unknown = "{\"type\":\"audio_clip\",\"ms\":420}" },
+    };
+    var be0 = [_]message.BlockExtra{.{ .block_index = 0, .extra_json = "\"citation\":{\"line\":7}" }};
+    const m0 = try (message.Message{
+        .role = .user,
+        .blocks = &b0,
+        .origin = .host,
+        .extra_json = "\"trace_id\":\"tr-ckpt\"",
+        .block_extras = &be0,
+    }).dupe(a);
+    try ext_conv.append(m0);
+
+    var b1 = [_]message.Block{.{ .text = "auto" }};
+    const m1 = try (message.Message{
+        .role = .assistant,
+        .blocks = &b1,
+        .origin = .participant,
+        .unknown_origin = "automation_bot",
+        .extra_json = "\"server_hint\":{\"tier\":\"fast\"}",
+    }).dupe(a);
+    try ext_conv.append(m1);
+
+    var ext_snap: Snapshot = .{
+        .session_id = core.session_id.gen(),
+        .checkpoint_generation = 1,
+        .last_run_id = 1,
+        .last_compact_id = 0,
+        .terminal_id = 1,
+        .terminal_kind = .run,
+        .model = "ext-model",
+        .conversation = &ext_conv,
+        .conversation_mode = .full,
+    };
+    var full_sink: TestSink = .{ .allocator = a };
+    defer full_sink.deinit();
+    _ = try exportToSink(ext_snap, limits, .{ .ctx = &full_sink, .write_fn = TestSink.write });
+    try std.testing.expectEqual(MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER, getInt(full_sink.bytes.items[0..HEADER_BYTES], 20, u32));
+    var decoded_full = try decodeFixture(a, full_sink.bytes.items);
+    defer decoded_full.deinit();
+    try std.testing.expect(representableEqual(ext_conv.messages.items, decoded_full.conversation.messages.items));
+    try std.testing.expectEqualStrings("\"trace_id\":\"tr-ckpt\"", decoded_full.conversation.messages.items[0].extra_json);
+    try std.testing.expectEqualStrings("\"citation\":{\"line\":7}", decoded_full.conversation.messages.items[0].blockExtraJson(0).?);
+    try std.testing.expectEqualStrings("{\"type\":\"audio_clip\",\"ms\":420}", decoded_full.conversation.messages.items[0].blocks[1].unknown);
+    try std.testing.expectEqual(message.Message.Origin.host, decoded_full.conversation.messages.items[1].origin);
+    try std.testing.expectEqualStrings("automation_bot", decoded_full.conversation.messages.items[1].unknown_origin);
+    try std.testing.expectEqualStrings("\"server_hint\":{\"tier\":\"fast\"}", decoded_full.conversation.messages.items[1].extra_json);
+
+    var meta_sink: TestSink = .{ .allocator = a };
+    defer meta_sink.deinit();
+    var log_sink: TestSink = .{ .allocator = a };
+    defer log_sink.deinit();
+    const base_inc = try exportIncrement(
+        ext_snap,
+        limits,
+        .{ .ctx = &meta_sink, .write_fn = TestSink.write },
+        .{ .ctx = &log_sink, .write_fn = TestSink.write },
+        .{},
+    );
+    ext_snap.checkpoint_generation += 1;
+    var b2 = [_]message.Block{.{ .unknown = "{\"type\":\"citation_card\",\"id\":9}" }};
+    const m2 = try (message.Message{
+        .role = .assistant,
+        .blocks = &b2,
+        .unknown_origin = "plugin_v2",
+    }).dupe(a);
+    try ext_conv.append(m2);
+    meta_sink.bytes.clearRetainingCapacity();
+    const next_inc = try exportIncrement(
+        ext_snap,
+        limits,
+        .{ .ctx = &meta_sink, .write_fn = TestSink.write },
+        .{ .ctx = &log_sink, .write_fn = TestSink.write },
+        base_inc.messages,
+    );
+    try std.testing.expectEqual(MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER, getInt(meta_sink.bytes.items[0..HEADER_BYTES], 20, u32));
+    try meta_sink.bytes.appendSlice(a, log_sink.bytes.items);
+    try meta_sink.bytes.appendSlice(a, &next_inc.report.digest);
+    var decoded_inc = try decodeFixture(a, meta_sink.bytes.items);
+    defer decoded_inc.deinit();
+    try std.testing.expect(representableEqual(ext_conv.messages.items, decoded_inc.conversation.messages.items));
+
+    var tampered = try a.dupe(u8, full_sink.bytes.items);
+    defer a.free(tampered);
+    putInt(tampered[0..HEADER_BYTES], 20, u32, CHECKPOINT_COMPATIBILITY_MARKER);
+    putInt(tampered[0..HEADER_BYTES], 28, u32, section_count);
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(tampered[0 .. tampered.len - DIGEST_BYTES]);
+    var digest: [DIGEST_BYTES]u8 = undefined;
+    h.final(&digest);
+    @memcpy(tampered[tampered.len - DIGEST_BYTES ..], &digest);
+    try std.testing.expectError(error.Corrupt, decodeFixture(a, tampered));
 }

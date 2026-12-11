@@ -861,7 +861,7 @@ class WorkBuddyTraceTest(unittest.TestCase):
             if line.startswith("pub const FORMAL_BATCH_SCHEMA_VERSION ="):
                 emitted = line.split('"')[1]
         root = Path(__file__).resolve().parents[3]
-        for relative in ("scripts/eval/workbuddy/trace.py", "bench/workbuddy/trace.py"):
+        for relative in ("scripts/eval/workbuddy/trace.py",):
             with self.subTest(trace=relative):
                 tree = ast.parse((root / relative).read_text(encoding="utf-8"))
                 assignments = {
@@ -906,7 +906,7 @@ class WorkBuddyTraceTest(unittest.TestCase):
             ("tool_observation_journal.zig", "SCHEMA_VERSION"), constants
         )
         self.assertIn(("observation.zig", "SCHEMA_VERSION"), constants)
-        for relative in ("scripts/eval/workbuddy/trace.py", "bench/workbuddy/trace.py"):
+        for relative in ("scripts/eval/workbuddy/trace.py",):
             with self.subTest(trace=relative):
                 tree = ast.parse((root / relative).read_text(encoding="utf-8"))
                 literals = {node.value for node in ast.walk(tree)

@@ -13,10 +13,11 @@ use metacodes_tui::kernel::fake::Script;
 use metacodes_tui::kernel::protections::StallGate;
 use metacodes_tui::route::Secret;
 use metacodes_tui::route::start::Flags;
+use metacodes_tui::term::newline::Newline;
 use metacodes_tui::zig_interface;
 use metacodes_tui::zig_interface::HandBack;
 
-const USAGE: &str = "usage: metacodes-tui [--provider <id>] [--channel <id>] [--offer <id>] [--preset <name>] [--model <name>] [--base-url <url>] [--api-key <key>] [--reasoning-effort <level>] [--temperature <n>] [--top-p <n>] [--max-tokens <n>] [--permission <mode>] [--settings <file>] [--allowedTools <rules>] [--disallowedTools <rules>] [--add-dir <dir>] [--state-dir <dir>] [--resume <session id>] [--stall-gate | --stall-gate-observe | --no-stall-gate] [--preview | --no-preview | --preview=<list> | --no-preview=<list>] [--no-kitty] [--no-theme] [--verbose]
+const USAGE: &str = "usage: metacodes-tui [--provider <id>] [--channel <id>] [--offer <id>] [--preset <name>] [--model <name>] [--base-url <url>] [--api-key <key>] [--reasoning-effort <level>] [--temperature <n>] [--top-p <n>] [--max-tokens <n>] [--permission <mode>] [--settings <file>] [--allowedTools <rules>] [--disallowedTools <rules>] [--add-dir <dir>] [--state-dir <dir>] [--sessions-dir <dir>] [--resume <session id>] [--stall-gate | --stall-gate-observe | --no-stall-gate] [--preview | --no-preview | --preview=<list> | --no-preview=<list>] [--no-kitty] [--no-theme] [--verbose]
        metacodes-tui --version
        metacodes-tui (--demo | --fake-script <file>) [--pace manual|instant|auto:<ms>] [--state-dir <dir>]";
 
@@ -47,6 +48,7 @@ struct Args {
     no_theme: bool,
     flags: Flags,
     state_dir: Option<String>,
+    sessions_dir: Option<String>,
     permission_mode: Option<String>,
     resume: Option<String>,
     permissions: CliPermissions,
@@ -106,6 +108,13 @@ fn parse(argv: Vec<String>) -> Parsed {
                 return Parsed::Refused("empty value for --state-dir".into());
             }
             a.state_dir = Some(value.to_string());
+            continue;
+        }
+        if let Some(value) = arg.strip_prefix("--sessions-dir=") {
+            if value.is_empty() {
+                return Parsed::Refused("empty value for --sessions-dir".into());
+            }
+            a.sessions_dir = Some(value.to_string());
             continue;
         }
         let missing = || Parsed::Refused(format!("missing value for {arg}"));
@@ -207,6 +216,13 @@ fn parse(argv: Vec<String>) -> Parsed {
                 Some(v) => a.state_dir = Some(v),
                 None => return missing(),
             },
+            "--sessions-dir" => match args.next() {
+                Some(v) if v.is_empty() => {
+                    return Parsed::Refused("empty value for --sessions-dir".into());
+                }
+                Some(v) => a.sessions_dir = Some(v),
+                None => return missing(),
+            },
             "--resume" => match args.next() {
                 Some(v) if !v.is_empty() && !v.starts_with('-') => a.resume = Some(v),
                 _ => return Parsed::Refused("missing session id for --resume".into()),
@@ -268,6 +284,7 @@ fn hand_back(unsupported: Unsupported, argv: Vec<OsString>) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    let newline = metacodes_tui::term::newline::take_from_process();
     let argv: Vec<OsString> = std::env::args_os().skip(1).collect();
     let args = match parse_os(&argv) {
         Parsed::Run(args) => args,
@@ -293,9 +310,9 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     let code = if !args.demo && args.script_path.is_none() {
-        run_kernel(*args)
+        run_kernel(*args, newline)
     } else {
-        run_fake(*args)
+        run_fake(*args, newline)
     };
     if let Some(sig) = metacodes_tui::term::ended_by() {
         metacodes_tui::term::end_like(sig);
@@ -304,7 +321,7 @@ fn main() -> ExitCode {
     code
 }
 
-fn run_fake(args: Args) -> ExitCode {
+fn run_fake(args: Args, newline: Option<Newline>) -> ExitCode {
     let (script, default_pace) = match &args.script_path {
         Some(path) => match std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
@@ -330,6 +347,7 @@ fn run_fake(args: Args) -> ExitCode {
             debug_keys: true,
             verbose: args.verbose,
             state_dir: None,
+            sessions_dir: None,
             state_root: args.state_dir.as_ref().map(PathBuf::from),
             preview: metacodes_tui::app::preview::resolve(
                 args.preview,
@@ -338,6 +356,7 @@ fn run_fake(args: Args) -> ExitCode {
             no_theme: args.no_theme,
             cli_permissions: args.permissions,
             add_dirs: Vec::new(),
+            newline,
         },
         move |sink| {
             if let Some(wait) = script.startup {
@@ -355,7 +374,7 @@ fn run_fake(args: Args) -> ExitCode {
 }
 
 #[cfg(not(feature = "kernel"))]
-fn run_kernel(_: Args) -> ExitCode {
+fn run_kernel(_: Args, _: Option<Newline>) -> ExitCode {
     eprintln!(
         "metacodes-tui: built without the kernel feature; use --demo or --fake-script <file>"
     );
@@ -363,7 +382,7 @@ fn run_kernel(_: Args) -> ExitCode {
 }
 
 #[cfg(feature = "kernel")]
-fn run_kernel(args: Args) -> ExitCode {
+fn run_kernel(args: Args, newline: Option<Newline>) -> ExitCode {
     use metacodes_tui::kernel::real::RealConfig;
     use metacodes_tui::kernel::real::RealKernel;
     use metacodes_tui::route::credentials::Env;
@@ -378,7 +397,9 @@ fn run_kernel(args: Args) -> ExitCode {
         }
     };
     let hint_state_dir = args.state_dir.clone();
+    let hint_sessions_dir = args.sessions_dir.clone();
     let flag = args.state_dir.as_ref().map(|d| workspace.join(d));
+    let sessions_flag = args.sessions_dir.as_ref().map(|d| workspace.join(d));
     let exe = std::env::current_exe()
         .ok()
         .and_then(|e| metacodes_tui::kernel::real_path(&e).ok());
@@ -387,6 +408,16 @@ fn run_kernel(args: Args) -> ExitCode {
         std::env::var_os(metacodes_tui::kernel::STATE_ENV),
         exe.as_deref(),
         metacodes_tui::kernel::home_dir().map(Into::into),
+    ) {
+        Ok(dir) => dir,
+        Err(err) => {
+            eprintln!("{}", err.message());
+            return ExitCode::from(2);
+        }
+    };
+    let sessions_dir = match metacodes_tui::kernel::resolve_sessions_root(
+        sessions_flag.as_deref(),
+        std::env::var_os(metacodes_tui::kernel::SESSIONS_ENV),
     ) {
         Ok(dir) => dir,
         Err(err) => {
@@ -407,6 +438,7 @@ fn run_kernel(args: Args) -> ExitCode {
         now: metacodes_tui::route::start::now_seconds(),
     };
     let mut config = RealConfig::startup(state_dir.clone(), workspace, input);
+    config.sessions_dir = sessions_dir;
     if let Some(mode) = args.permission_mode {
         config.permission_mode = mode;
     }
@@ -442,11 +474,13 @@ fn run_kernel(args: Args) -> ExitCode {
             debug_keys: false,
             verbose: args.verbose,
             state_dir: hint_state_dir,
+            sessions_dir: hint_sessions_dir,
             state_root: Some(state_dir),
             preview: preview_bits,
             no_theme: args.no_theme,
             cli_permissions: args.permissions,
             add_dirs,
+            newline,
         },
         |sink| {
             RealKernel::start(config, sink).map_err(|e| {

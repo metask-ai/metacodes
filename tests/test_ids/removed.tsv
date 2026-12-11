@@ -704,6 +704,18 @@ zig:vim INSERT mode dispatches every key but its Esc; NORMAL mode runs vim's key
 zig:cancelCtrlXPrefix ends a pending Ctrl+X the way any key through dispatch does (#660)	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
 zig:SessionService: vim toggle → vim_changed + render	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
 zig:U2 S1: toggleVim 翻转 config.vim_mode 返回新值	/vim and the REPL's vim editing mode are removed (#1302); the code these tests covered is gone.
+py:BenchBoundaryTest.test_bench_and_the_rest_of_the_repository_do_not_reach_into_each_other	bench/ moved to its own repository (metask-ai/metacodes-bench); the Bench boundary guard and CI scope no longer live in metacodes.
+py:BenchBoundaryTest.test_bench_cannot_read_kernel_source_through_path_literals	bench/ moved to its own repository (metask-ai/metacodes-bench); the Bench boundary guard and CI scope no longer live in metacodes.
+py:BenchBoundaryTest.test_every_crossing_is_found	bench/ moved to its own repository (metask-ai/metacodes-bench); the Bench boundary guard and CI scope no longer live in metacodes.
+py:BenchFeatureContractTest.test_every_feature_flag_is_one_metacodes_parses	bench/ moved to metask-ai/metacodes-bench; replaced by BenchConsumerContractTest against tests/contract/bench_consumer.json.
+py:VerdictTest.test_bench_skips_each_platform_only_on_an_explicit_scope	bench/ moved to its own repository (metask-ai/metacodes-bench); the bench CI scope was removed from ci_scope.py and ci_pool_plan.py.
+py:ClassifyTest.test_the_bench_platform_is_the_bench_scope	bench/ moved to its own repository (metask-ai/metacodes-bench); the bench CI scope was removed from ci_scope.py.
+py:ClassifyTest.test_a_bench_change_runs_the_bench_suites_in_every_scope	bench/ moved to its own repository (metask-ai/metacodes-bench); the bench CI scope was removed from ci_scope.py.
+py:ClassifyTest.test_bench_smoke_selection_splits_static_and_runtime_changes	bench/ moved to its own repository (metask-ai/metacodes-bench); the bench CI scope was removed from ci_scope.py.
+py:MainTest.test_a_bench_change_emits_bench_outputs_and_splits_smoke	bench/ moved to its own repository (metask-ai/metacodes-bench); the bench CI scope was removed from ci_scope.py.
+py:WorkflowTest.test_bench_switches_run_only_bench_checks_and_skip_unrelated_builds	bench/ moved to its own repository (metask-ai/metacodes-bench); the bench CI jobs were removed from ci.yml.
+py:WorkflowTest.test_bench_only_invalid_feature_fails_before_the_bench_runner	bench/ moved to its own repository (metask-ai/metacodes-bench); the bench CI jobs were removed from ci.yml.
+py:WorkflowTest.test_bench_result_requires_explicit_scope_and_selected_workers	bench/ moved to its own repository (metask-ai/metacodes-bench); the bench CI jobs were removed from ci.yml.
 zig:U11 parity: run Options 装配单源(web 只比 canonical 多 ui_requester)	web/session.zig webHostedOptions is deleted: web and daemon run through AgentCore ABI Sessions since #1204 and no host assembled a Run from it. What the canonical App assembly leaves to hosts is still held by "U11 parity: 过程义务门是宿主契约字段,canonical 不带(delivery_cadence 显式排除)", now against the runner's hosted_run.buildRunOptions.
 zig:U11: execLine 管线 —— prompt/宏 append + RunPlan;失败前零 mutation	The App RunPlan was removed. Real session inputs and macro blocks are covered by L2 web ABI commands: prompts and macros keep their original blocks in one request.
 zig:U11: /retry 回卷到最后一条 user;空对话 err 零 mutation	L2 web ABI commands: retry reruns the last user message without the answer it replaces, and refuses an empty history. The compact boundary regression now runs in Conversation.

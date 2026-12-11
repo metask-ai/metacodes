@@ -88,6 +88,11 @@ impl Boot {
     }
 
     fn start(self) -> Started {
+        forget_the_gateway_list_this_process_holds();
+        self.start_with_what_this_process_holds()
+    }
+
+    fn start_with_what_this_process_holds(self) -> Started {
         let state = &self.sandbox.state;
         for name in ["config.json", ".env", ".env.example", "auth.json"] {
             let _ = std::fs::remove_file(state.join(name));
@@ -1140,8 +1145,11 @@ fn refresh(s: &mut Started) -> Value {
     s.kernel().refresh_offers().expect("refresh");
     let msg = s
         .inbox
-        .wait_for(|m| matches!(m, KernelMsg::OffersRefreshed(_)));
-    let KernelMsg::OffersRefreshed(Ok(json)) = msg else {
+        .wait_for(|m| matches!(m, KernelMsg::OffersRefreshed { .. }));
+    let KernelMsg::OffersRefreshed {
+        listed: Ok(json), ..
+    } = msg
+    else {
         panic!("refresh failed: {msg:?}")
     };
     serde_json::from_str(&json).expect("offers json")
@@ -1200,6 +1208,84 @@ fn a_session_started_on_another_provider_lists_metask_after_the_background_refre
     });
 }
 
+fn providers_refresh_says(
+    screen: &mut Screen,
+    s: &mut Started,
+) -> (metacodes_tui::transcript::CellKind, String) {
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::KeyModifiers;
+    screen.event(
+        s,
+        metacodes_tui::app::Event::Paste("/providers refresh".into()),
+    );
+    screen.event(
+        s,
+        metacodes_tui::app::Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+    );
+    let msg = s
+        .inbox
+        .wait_for(|m| matches!(m, KernelMsg::OffersRefreshed { .. }));
+    screen.event(s, metacodes_tui::app::Event::Kernel(msg));
+    let cell = screen.state.transcript.cells().last().expect("a cell");
+    (cell.kind, cell.text.clone())
+}
+
+#[test]
+fn providers_refresh_says_what_happened_to_the_metask_model_list() {
+    use metacodes_tui::transcript::CellKind;
+    locked(|| {
+        forget_the_gateway_list_this_process_holds();
+        let gateway = MockProvider::start(vec![
+            Step::Json(GATEWAY_MODELS.into()),
+            Step::Status(500, r#"{"error":"down"}"#.into()),
+        ]);
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
+            .start();
+        let mut screen = Screen::on(&mut s);
+        assert_eq!(
+            providers_refresh_says(&mut screen, &mut s),
+            (
+                CellKind::CommandResult,
+                "Refreshed Metask's model list; /model shows it.".to_string()
+            )
+        );
+        assert_eq!(model_list_requests(&gateway), 1);
+        assert!(!s.offers("metask").is_empty());
+
+        let (kind, text) = providers_refresh_says(&mut screen, &mut s);
+        assert_eq!(kind, CellKind::ResultWarn, "{text}");
+        assert!(
+            text.starts_with("Metask's model list did not refresh (")
+                && text.ends_with("); /providers refresh retries"),
+            "{text}"
+        );
+        assert!(model_list_requests(&gateway) >= 2);
+
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .start();
+        let mut screen = Screen::on(&mut s);
+        assert_eq!(
+            providers_refresh_says(&mut screen, &mut s),
+            (
+                CellKind::CommandResult,
+                "Metask's model list was not refreshed: Metask is not signed in (/login metask)."
+                    .to_string()
+            )
+        );
+        for cell in screen.state.transcript.cells() {
+            assert!(!cell.text.contains("catalog"), "{}", cell.text);
+        }
+    });
+}
+
 #[test]
 fn signing_out_of_metask_while_its_list_downloads_leaves_no_metask_models() {
     locked(|| {
@@ -1226,7 +1312,7 @@ fn signing_out_of_metask_while_its_list_downloads_leaves_no_metask_models() {
             ))
             .expect("logout");
         s.inbox
-            .wait_for(|m| matches!(m, KernelMsg::OffersRefreshed(_)));
+            .wait_for(|m| matches!(m, KernelMsg::OffersRefreshed { .. }));
         let downloaded: Vec<String> = s
             .offers("metask")
             .iter()
@@ -1660,6 +1746,29 @@ impl Screen {
     fn event(&mut self, s: &mut Started, event: metacodes_tui::app::Event) {
         let fx = metacodes_tui::app::dispatch(&mut self.state, event, Instant::now());
         metacodes_tui::app::run::apply_all(&mut self.state, fx, s.kernel(), &mut self.pending);
+        while !self.pending.after_frame.is_empty() {
+            let held = std::mem::take(&mut self.pending.after_frame);
+            metacodes_tui::app::run::apply_all(
+                &mut self.state,
+                held,
+                s.kernel(),
+                &mut self.pending,
+            );
+        }
+    }
+
+    fn key(&mut self, s: &mut Started, code: crossterm::event::KeyCode) {
+        use crossterm::event::KeyEvent;
+        use crossterm::event::KeyModifiers;
+        self.event(
+            s,
+            metacodes_tui::app::Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+        );
+    }
+
+    fn submit(&mut self, s: &mut Started, line: &str) {
+        self.event(s, metacodes_tui::app::Event::Paste(line.into()));
+        self.key(s, crossterm::event::KeyCode::Enter);
     }
 
     fn open_model(&mut self, s: &mut Started) -> String {
@@ -1677,7 +1786,7 @@ impl Screen {
     fn gateway_answers(&mut self, s: &mut Started) -> String {
         let msg = s
             .inbox
-            .wait_for(|m| matches!(m, KernelMsg::OffersRefreshed(_)));
+            .wait_for(|m| matches!(m, KernelMsg::OffersRefreshed { .. }));
         self.event(s, metacodes_tui::app::Event::Kernel(msg));
         picker_frame(&self.state)
     }
@@ -1690,7 +1799,7 @@ fn forget_the_gateway_list_this_process_holds() {
         .aimed_at_mock()
         .env("METACODES_PROVIDER", "deepseek")
         .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
-        .start();
+        .start_with_what_this_process_holds();
     s.kernel()
         .call(&Call::Json(
             Slot::AuthLogout,
@@ -1702,7 +1811,6 @@ fn forget_the_gateway_list_this_process_holds() {
 #[test]
 fn the_picker_on_a_metask_sign_in_waits_for_the_gateway_and_never_lists_the_built_in_models() {
     locked(|| {
-        forget_the_gateway_list_this_process_holds();
         let gateway = MockProvider::start(vec![Step::LateJson(
             Duration::from_millis(1500),
             GATEWAY_MODELS.into(),
@@ -1734,7 +1842,6 @@ fn the_picker_on_a_metask_sign_in_waits_for_the_gateway_and_never_lists_the_buil
 #[test]
 fn the_picker_lists_another_providers_models_at_once_while_the_metask_gateway_is_asked() {
     locked(|| {
-        forget_the_gateway_list_this_process_holds();
         let gateway = MockProvider::start(vec![Step::LateJson(
             Duration::from_millis(1500),
             GATEWAY_MODELS.into(),
@@ -1766,7 +1873,6 @@ fn the_picker_lists_another_providers_models_at_once_while_the_metask_gateway_is
 #[test]
 fn a_metask_gateway_that_cannot_be_reached_is_said_in_the_picker_without_the_built_in_models() {
     locked(|| {
-        forget_the_gateway_list_this_process_holds();
         let mut session = signed_in_to(&MockProvider::start(Vec::new()));
         session["gateway_url"] = json!("http://127.0.0.1:1");
         let mut s = Boot::new()
@@ -1811,5 +1917,412 @@ fn a_metask_api_key_without_a_sign_in_lists_its_built_in_models_at_once() {
         assert!(after.contains("Claude Opus 4.6"), "{after}");
         assert!(!after.contains("could not be read"), "{after}");
         no_secret_in(&format!("{at_once}{after}"));
+    });
+}
+
+fn until_the_list_is_asked_of(gateway: &MockProvider) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while model_list_requests(gateway) == 0 {
+        assert!(Instant::now() < deadline, "the list download never started");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_gateway_list_that_arrives_after_the_sign_out_does_not_stand_for_a_later_sign_in() {
+    locked(|| {
+        let first = MockProvider::start(vec![Step::LateJson(
+            Duration::from_millis(1500),
+            GATEWAY_MODELS.into(),
+        )]);
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .file("oauth/metask.json", &signed_in_to(&first).to_string())
+            .start();
+        let mut screen = Screen::on(&mut s);
+        screen.open_model(&mut s);
+        until_the_list_is_asked_of(&first);
+        screen.key(&mut s, crossterm::event::KeyCode::Esc);
+        screen.submit(&mut s, "/logout");
+        let late = screen.gateway_answers(&mut s);
+        assert_eq!(late, "");
+        assert!(!s.boot.sandbox.state.join("oauth/metask.json").exists());
+        let second = MockProvider::start(vec![Step::LateJson(
+            Duration::from_millis(1500),
+            GATEWAY_MODELS.into(),
+        )]);
+        write(
+            &s.boot.sandbox.state.join("oauth/metask.json"),
+            &signed_in_to(&second).to_string(),
+        );
+        let waiting = screen.open_model(&mut s);
+        assert!(!waiting.contains(BUILT_IN_METASK_MODEL), "{waiting}");
+        assert!(
+            waiting.contains("Asking Metask for the models your account can use…"),
+            "{waiting}"
+        );
+        let listed = screen.gateway_answers(&mut s);
+        assert_eq!(model_list_requests(&second), 1);
+        assert!(listed.contains("glm-5.3"), "{listed}");
+        assert!(!listed.contains(BUILT_IN_METASK_MODEL), "{listed}");
+        no_secret_in(&format!("{waiting}{listed}"));
+    });
+}
+
+const NOT_SIGNED_IN: &str = "not signed in";
+
+#[test]
+fn a_session_file_the_kernel_answers_not_signed_in_for_is_said_instead_of_the_built_in_models() {
+    locked(|| {
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .file(
+                "oauth/metask.json",
+                &json!({"access_token": "tok-session-8888"}).to_string(),
+            )
+            .start();
+        let mut screen = Screen::on(&mut s);
+        let waiting = screen.open_model(&mut s);
+        assert!(!waiting.contains(BUILT_IN_METASK_MODEL), "{waiting}");
+        let unread = screen.gateway_answers(&mut s);
+        assert!(unread.contains("deepseek"), "{unread}");
+        assert!(!unread.contains(BUILT_IN_METASK_MODEL), "{unread}");
+        let said = unread.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            said.contains(&format!(
+                "Metask's model list could not be read ({NOT_SIGNED_IN}) · ctrl+r retries"
+            )),
+            "{unread}"
+        );
+        no_secret_in(&format!("{waiting}{unread}"));
+    });
+}
+
+#[test]
+fn a_metask_gateway_that_never_answers_its_tls_handshake_ends_the_pickers_wait() {
+    locked(|| {
+        let silent = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let port = silent.local_addr().expect("address").port();
+        let mut session = signed_in_to(&MockProvider::start(Vec::new()));
+        session["gateway_url"] = json!(format!("https://127.0.0.1:{port}"));
+        let mut s = Boot::new()
+            .file("oauth/metask.json", &session.to_string())
+            .file(
+                "auth.json",
+                &json!({"selected_model": "glm-5.3"}).to_string(),
+            )
+            .start();
+        let mut screen = Screen::on(&mut s);
+        let waiting = screen.open_model(&mut s);
+        assert!(waiting.contains("loading models…"), "{waiting}");
+        let asked = Instant::now();
+        let failed = screen.gateway_answers(&mut s);
+        assert!(asked.elapsed() < Duration::from_secs(15), "{failed}");
+        assert!(
+            failed.contains("Metask did not list its models: no answer in time"),
+            "{failed}"
+        );
+        assert!(failed.contains("ctrl+r retry"), "{failed}");
+        assert!(!failed.contains(BUILT_IN_METASK_MODEL), "{failed}");
+        drop(silent);
+    });
+}
+
+fn said(screen: &Screen) -> Vec<String> {
+    screen
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .map(|c| c.text.clone())
+        .collect()
+}
+
+#[test]
+fn a_list_asked_for_before_the_sign_out_that_arrives_after_the_next_ask_is_not_its_answer() {
+    locked(|| {
+        let first = MockProvider::start(vec![Step::LateJson(
+            Duration::from_millis(1500),
+            GATEWAY_MODELS.into(),
+        )]);
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .file("oauth/metask.json", &signed_in_to(&first).to_string())
+            .start();
+        let mut screen = Screen::on(&mut s);
+        screen.open_model(&mut s);
+        until_the_list_is_asked_of(&first);
+        screen.key(&mut s, crossterm::event::KeyCode::Esc);
+        screen.submit(&mut s, "/logout");
+        let second = MockProvider::start(vec![Step::LateJson(
+            Duration::from_millis(1500),
+            GATEWAY_MODELS.into(),
+        )]);
+        write(
+            &s.boot.sandbox.state.join("oauth/metask.json"),
+            &signed_in_to(&second).to_string(),
+        );
+        let asking = screen.open_model(&mut s);
+        until_the_list_is_asked_of(&second);
+        assert!(
+            asking.contains("Asking Metask for the models your account can use…"),
+            "{asking}"
+        );
+        let after_the_old_one = screen.gateway_answers(&mut s);
+        assert_eq!(model_list_requests(&first), 1);
+        assert!(
+            after_the_old_one.contains("Asking Metask for the models your account can use…"),
+            "{after_the_old_one}"
+        );
+        assert!(
+            !after_the_old_one.contains(BUILT_IN_METASK_MODEL),
+            "{after_the_old_one}"
+        );
+        assert!(
+            !after_the_old_one.contains("glm-5.3"),
+            "{after_the_old_one}"
+        );
+        let listed = screen.gateway_answers(&mut s);
+        assert_eq!(model_list_requests(&second), 1);
+        assert!(listed.contains("glm-5.3"), "{listed}");
+        assert!(!listed.contains(BUILT_IN_METASK_MODEL), "{listed}");
+        assert!(!listed.contains("Asking Metask"), "{listed}");
+    });
+}
+
+#[test]
+fn an_answer_that_arrives_after_ctrl_r_asked_again_is_not_the_retrys_answer() {
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyEvent;
+    use crossterm::event::KeyModifiers;
+    locked(|| {
+        let gateway = MockProvider::start(vec![
+            Step::Status(500, r#"{"error":"down"}"#.into()),
+            Step::LateJson(Duration::from_millis(1500), GATEWAY_MODELS.into()),
+        ]);
+        let mut s = Boot::new()
+            .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
+            .file(
+                "auth.json",
+                &json!({"selected_model": "glm-5.3"}).to_string(),
+            )
+            .start();
+        let mut screen = Screen::on(&mut s);
+        let waiting = screen.open_model(&mut s);
+        assert!(waiting.contains("loading models…"), "{waiting}");
+        let first = s
+            .inbox
+            .wait_for(|m| matches!(m, KernelMsg::OffersRefreshed { .. }));
+        let KernelMsg::OffersRefreshed {
+            listed: Ok(json), ..
+        } = &first
+        else {
+            panic!("the first refresh did not answer: {first:?}")
+        };
+        let answer: Value = serde_json::from_str(json).expect("offers json");
+        assert_eq!(answer["refresh"]["outcome"], "failed", "{answer}");
+        std::thread::sleep(Duration::from_millis(300));
+        let before = model_list_requests(&gateway);
+        screen.event(
+            &mut s,
+            metacodes_tui::app::Event::Key(KeyEvent::new(
+                KeyCode::Char('r'),
+                KeyModifiers::CONTROL,
+            )),
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while model_list_requests(&gateway) == before {
+            assert!(Instant::now() < deadline, "the retry asked nothing");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        screen.event(&mut s, metacodes_tui::app::Event::Kernel(first));
+        let after_the_old_one = picker_frame(&screen.state);
+        assert!(
+            after_the_old_one.contains("loading models…"),
+            "{after_the_old_one}"
+        );
+        assert!(
+            !after_the_old_one.contains("did not list"),
+            "{after_the_old_one}"
+        );
+        let listed = screen.gateway_answers(&mut s);
+        assert!(listed.contains("glm-5.3"), "{listed}");
+        assert!(!listed.contains("loading"), "{listed}");
+        assert!(!listed.contains(BUILT_IN_METASK_MODEL), "{listed}");
+    });
+}
+
+#[test]
+fn a_providers_refresh_overtaken_by_the_sign_out_reports_the_list_asked_for_afterwards() {
+    locked(|| {
+        let gateway = MockProvider::start(vec![Step::LateJson(
+            Duration::from_millis(1500),
+            GATEWAY_MODELS.into(),
+        )]);
+        let mut s = Boot::new()
+            .aimed_at_mock()
+            .env("METACODES_PROVIDER", "deepseek")
+            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
+            .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
+            .start();
+        let mut screen = Screen::on(&mut s);
+        screen.submit(&mut s, "/providers refresh");
+        until_the_list_is_asked_of(&gateway);
+        screen.submit(&mut s, "/logout");
+        assert!(
+            said(&screen)
+                .iter()
+                .any(|t| t.starts_with("Signed out of Metask")),
+            "{:?}",
+            said(&screen)
+        );
+        let refreshed = metacodes_tui::commands::providers::REFRESHED;
+        let nothing = metacodes_tui::commands::providers::NOT_SIGNED_IN;
+        screen.gateway_answers(&mut s);
+        let after_the_old_one = said(&screen);
+        assert!(
+            !after_the_old_one.iter().any(|t| t == refreshed),
+            "{after_the_old_one:?}"
+        );
+        assert!(s.offers("metask").iter().all(|o| o["model"] != "glm-5.3"));
+        screen.gateway_answers(&mut s);
+        let reported = said(&screen);
+        assert!(!reported.iter().any(|t| t == refreshed), "{reported:?}");
+        assert_eq!(
+            reported.iter().filter(|t| t.as_str() == nothing).count(),
+            1,
+            "{reported:?}"
+        );
+        assert_eq!(model_list_requests(&gateway), 1);
+        no_secret_in(&reported.join("\n"));
+    });
+}
+
+#[test]
+fn a_session_left_unbound_by_a_logout_has_no_offer_in_use() {
+    locked(|| {
+        let mut boot = Boot::new()
+            .aimed_at_mock()
+            .file("keys/deepseek.json", r#"{"key":"sk-stored-old-6666"}"#);
+        boot.flags.provider = Some("deepseek".into());
+        let mut s = boot.start();
+        let offer = s.kernel().current_offer().expect("an offer in use");
+        let mut screen = Screen::on(&mut s);
+        screen.open_model(&mut s);
+        screen.gateway_answers(&mut s);
+        screen.key(&mut s, crossterm::event::KeyCode::Esc);
+        assert_eq!(screen.state.offer_in_use.as_deref(), Some(offer.as_str()));
+        screen.submit(&mut s, "/providers");
+        let listed = said(&screen).pop().unwrap_or_default();
+        assert_eq!(
+            listed.lines().filter(|l| l.starts_with("* ")).count(),
+            1,
+            "{listed}"
+        );
+        screen.submit(&mut s, "/logout deepseek");
+        assert!(screen.state.info.unbound.is_some(), "{:?}", said(&screen));
+        assert_eq!(s.kernel().route_summary(), None);
+        assert_eq!(s.kernel().current_offer(), None);
+        screen.submit(&mut s, "/providers");
+        let listed = said(&screen).pop().unwrap_or_default();
+        assert!(listed.contains("deepseek/"), "{listed}");
+        assert_eq!(
+            listed.lines().filter(|l| l.starts_with("* ")).count(),
+            0,
+            "{listed}"
+        );
+        assert_eq!(screen.state.offer_in_use, None);
+        no_secret_in(&said(&screen).join("\n"));
+    });
+}
+
+#[test]
+fn after_a_logout_leaves_no_route_nothing_acts_on_its_offer_and_a_new_choice_brings_its_own() {
+    locked(|| {
+        let mut boot = Boot::new()
+            .aimed_at_mock()
+            .file("keys/deepseek.json", r#"{"key":"sk-stored-old-6666"}"#);
+        boot.flags.provider = Some("deepseek".into());
+        let mut s = boot.start();
+        let mut screen = Screen::on(&mut s);
+        screen.state.state_root = Some(s.boot.sandbox.state.clone());
+        screen.open_model(&mut s);
+        screen.gateway_answers(&mut s);
+        screen.key(&mut s, crossterm::event::KeyCode::Esc);
+        assert_eq!(
+            screen
+                .state
+                .current_offer
+                .as_ref()
+                .map(|o| o.provider.as_str()),
+            Some("deepseek")
+        );
+
+        let was_using =
+            "This session was using it: no model is set up now (/model, or /login deepseek).";
+        let times =
+            |screen: &Screen, line: &str| said(screen).iter().filter(|t| *t == line).count();
+        screen.submit(&mut s, "/logout deepseek");
+        assert!(screen.state.info.unbound.is_some(), "{:?}", said(&screen));
+        assert_eq!(times(&screen, was_using), 1, "{:?}", said(&screen));
+        assert_eq!(screen.state.current_offer, None);
+        assert_eq!(screen.state.route_provider, None);
+
+        screen.submit(&mut s, "/logout deepseek");
+        assert_eq!(times(&screen, was_using), 1, "{:?}", said(&screen));
+
+        screen.submit(&mut s, "/alias pin work");
+        assert_eq!(
+            said(&screen).last().map(String::as_str),
+            Some(metacodes_tui::commands::alias::NO_OFFER)
+        );
+        let config =
+            std::fs::read_to_string(s.boot.sandbox.state.join("config.json")).unwrap_or_default();
+        assert!(!config.contains("work"), "{config}");
+
+        screen.submit(&mut s, "/providers remove deepseek");
+        let all = said(&screen);
+        assert!(
+            all.last().is_some_and(|t| t.starts_with("Removed ")),
+            "{all:?}"
+        );
+        assert!(
+            !all.iter().any(|t| t.contains("still routed through it")),
+            "{all:?}"
+        );
+
+        write(
+            &s.boot.sandbox.state.join("keys/deepseek.json"),
+            r#"{"key":"sk-stored-new-7777"}"#,
+        );
+        screen.open_model(&mut s);
+        screen.gateway_answers(&mut s);
+        screen.key(&mut s, crossterm::event::KeyCode::Enter);
+        assert_eq!(screen.state.info.unbound, None, "{:?}", said(&screen));
+        let in_use = s.kernel().current_offer().expect("an offer in use");
+        assert_eq!(screen.state.offer_in_use.as_deref(), Some(in_use.as_str()));
+        assert_eq!(
+            screen
+                .state
+                .current_offer
+                .as_ref()
+                .map(|o| o.offer_id.as_str()),
+            Some(in_use.as_str())
+        );
+        assert!(screen.state.route_provider.is_some());
+        screen.submit(&mut s, "/providers");
+        let listed = said(&screen).pop().unwrap_or_default();
+        assert_eq!(
+            listed.lines().filter(|l| l.starts_with("* ")).count(),
+            1,
+            "{listed}"
+        );
+        no_secret_in(&said(&screen).join("\n"));
     });
 }

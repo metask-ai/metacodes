@@ -243,8 +243,7 @@ pub fn rebound(
     if let Ok(json) = outcome
         && !json.is_empty()
     {
-        super::reports::adopt_route(state, &json);
-        return vec![Effect::Redraw];
+        return vec![super::reports::adopt_route(state, &json), Effect::Redraw];
     }
     Vec::new()
 }

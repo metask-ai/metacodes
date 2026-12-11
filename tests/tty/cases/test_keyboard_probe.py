@@ -24,7 +24,7 @@ except Exception:  # noqa: BLE001
 KITTY_QUERY = b"\x1b[?u"
 KITTY_ENABLE = b"\x1b[>1u"
 SHIFT_HINT = "shift + \u23ce for newline"
-BACKSLASH_HINT = "\\ + \u23ce for newline"
+CTRL_J_HINT = "ctrl + j for newline"
 # 等查询:DA1 是每轮的最后一个查询,它出现时整轮查询都已写出。
 QUERY_SENT = "waitbytes:\\x1b[c:10"
 LATE_ENABLE_SENT = "waitbytes:\\x1b[>1u:5"
@@ -105,12 +105,12 @@ def test_probe_negative_keeps_kitty_off(bin_path):
         "raw:\\x1b[?61;4;6;7;14;21;22;23;24;28;32;42;52c",
         wait_for('Try "fix typecheck errors"'),
         "type:x", "key:shift_enter", "type:y",
-        wait_for(BACKSLASH_HINT),
+        wait_for(CTRL_J_HINT),
     ], _unknown_terminal())
     assert KITTY_QUERY in raw, "认不出的终端应被问 Kitty flags"
     assert KITTY_ENABLE not in raw, "DA1 先到、没有 Kitty 应答 → 不应发 Kitty enable"
     _, screen = _screen(raw)
-    assert BACKSLASH_HINT in screen, "没发 Kitty 协议,多行提示应是 \\+⏎:\n" + screen
+    assert CTRL_J_HINT in screen, "没发 Kitty 协议,多行提示应是 ctrl + j:\n" + screen
     assert "52c" not in screen and "61;4" not in screen, "DA1 漏进了屏幕:\n" + screen
 
 
@@ -120,11 +120,11 @@ def test_probe_timeout_without_an_answer_keeps_kitty_off(bin_path):
         QUERY_SENT,
         wait_for('Try "fix typecheck errors"'),
         "type:z", "key:shift_enter", "type:w",
-        wait_for(BACKSLASH_HINT),
+        wait_for(CTRL_J_HINT),
     ], _unknown_terminal())
     assert KITTY_ENABLE not in raw, "超时没有答案 → 不应发 Kitty enable"
     a, screen = _screen(raw)
-    assert BACKSLASH_HINT in screen, "没发 Kitty 协议,多行提示应是 \\+⏎:\n" + screen
+    assert CTRL_J_HINT in screen, "没发 Kitty 协议,多行提示应是 ctrl + j:\n" + screen
     top = a.box_top_row()
     a.assert_line_contains(top + 1, "z")
     a.assert_line_contains(top + 2, "w")
@@ -197,14 +197,14 @@ def test_tmux_is_not_asked_and_keeps_kitty(bin_path):
     assert KITTY_ENABLE in raw, "tmux 照旧应收到 Kitty enable"
 
 
-def test_tmux_multiline_hint_is_backslash_though_kitty_stays_on(bin_path):
+def test_tmux_multiline_hint_is_ctrl_j_though_kitty_stays_on(bin_path):
     _posix_only()
-    raw = _run(bin_path, [READY, "type:a\\", "raw:\\x0d", "type:b", wait_for(BACKSLASH_HINT, 5), "sleep:0.3"],
+    raw = _run(bin_path, [READY, "type:a\\", "raw:\\x0d", "type:b", wait_for(CTRL_J_HINT, 5), "sleep:0.3"],
                _unknown_terminal(TMUX="/tmp/tmux-0/default,1,0"))
     a, screen = _screen(raw)
     assert KITTY_ENABLE in raw, "tmux should still get the Kitty enable"
-    assert BACKSLASH_HINT in screen and SHIFT_HINT not in screen, \
-        "in tmux Shift+Enter is a plain Enter unless extended-keys forwards it, so the hint must be \\+⏎:\n" + screen
+    assert CTRL_J_HINT in screen and SHIFT_HINT not in screen, \
+        "in tmux Shift+Enter is a plain Enter unless extended-keys forwards it, so the hint must be ctrl + j:\n" + screen
 
 
 def test_no_probe_env_skips_the_question(bin_path):
@@ -221,12 +221,12 @@ def test_no_keyboard_enhancement_env_skips_the_question_and_keeps_kitty_off(bin_
         "raw:\\x1b[?1u\\x1b[?62c",
         wait_for('Try "fix typecheck errors"'),
         "type:x", "key:shift_enter", "type:y",
-        wait_for(BACKSLASH_HINT),
+        wait_for(CTRL_J_HINT),
     ], _unknown_terminal(METACODES_NO_KEYBOARD_ENHANCEMENT="1"))
     assert KITTY_QUERY not in raw, "METACODES_NO_KEYBOARD_ENHANCEMENT should skip the Kitty question"
     assert KITTY_ENABLE not in raw, "METACODES_NO_KEYBOARD_ENHANCEMENT should keep Kitty off even when the terminal answers"
     _, screen = _screen(raw)
-    assert BACKSLASH_HINT in screen, "with the protocol off the multi-line hint should be \\+⏎:\n" + screen
+    assert CTRL_J_HINT in screen, "with the protocol off the multi-line hint should be ctrl + j:\n" + screen
 
 
 # A full answer set, arriving after the probe stopped waiting (a slow link).

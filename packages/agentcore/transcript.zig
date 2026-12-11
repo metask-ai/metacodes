@@ -3,6 +3,7 @@ const wire = @import("metask_agentcore_types");
 const auth = @import("auth.zig");
 const provider = @import("provider.zig");
 const host_path = @import("host_path.zig");
+const runtime_settings = @import("runtime_settings.zig");
 const pfs = @import("platform").fs;
 const pdir = @import("platform").dir;
 const transcript = @import("metacodes-coding").core.transcript;
@@ -72,10 +73,11 @@ pub fn importSession(request_json: []const u8, failure: *Failure) Error![]u8 {
     if (request.path.len == 0 or !std.fs.path.isAbsolute(request.path))
         return provider.invalid(failure, "invalid_path", &.{.{ .key = "path", .value = request.path }});
     const root = try stateRoot(failure);
+    const writer_product = runtime_settings.writerProduct();
     const imported = (if (foreign) |source|
-        session_import.importFile(allocator, root, cwd, source, request.path)
+        session_import.importFileWithProduct(allocator, root, cwd, source, request.path, writer_product)
     else
-        session_bundle.restore(allocator, root, cwd, request.path, request.report_id)) catch |err| return switch (err) {
+        session_bundle.restoreWithProduct(allocator, root, cwd, request.path, request.report_id, writer_product)) catch |err| return switch (err) {
         error.OutOfMemory => auth.outOfMemory(failure),
         error.InvalidReportId => provider.invalid(failure, "invalid_report_id", &.{.{ .key = "report_id", .value = request.report_id orelse "" }}),
         error.FileNotReadable => importRefused(failure, "the session file cannot be read", "file_not_readable", request),
@@ -83,6 +85,7 @@ pub fn importSession(request_json: []const u8, failure: *Failure) Error![]u8 {
         error.InvalidSession => importRefused(failure, "the file is not a session this source writes", "not_a_session", request),
         error.EmptySession => importRefused(failure, "the session holds no messages", "empty_session", request),
         error.SessionTooLarge => importRefused(failure, "the session is larger than a saved session can be (16 MiB per message, 128 MiB in all)", "session_too_large", request),
+        error.UnsupportedTranscriptFormat => unsupportedImportRefused(arena, failure, request),
         else => provider.reject(failure, wire.STATUS_CORE_ERROR, "the imported session cannot be saved", "transcript_unwritable", &.{.{ .key = "cause", .value = @errorName(err) }}),
     };
     const sessions = transcript.listSessions(cwd, root, arena) catch return unreadable(failure);
@@ -95,6 +98,30 @@ pub fn importSession(request_json: []const u8, failure: *Failure) Error![]u8 {
 
 fn importRefused(failure: *Failure, text: []const u8, kind: []const u8, request: ImportRequest) Error {
     return provider.reject(failure, wire.STATUS_INVALID_ARGUMENT, text, kind, &.{ .{ .key = "source", .value = request.source }, .{ .key = "path", .value = request.path } });
+}
+
+fn unsupportedImportRefused(arena: std.mem.Allocator, failure: *Failure, request: ImportRequest) Error {
+    const info: transcript.FormatInfo = if (std.fs.path.dirname(request.path)) |dir|
+        transcript.readFormatInfo(dir, arena) catch .{ .format_version = transcript.FORMAT_VERSION + 1 }
+    else
+        .{ .format_version = transcript.FORMAT_VERSION + 1 };
+    const msg = transcript.formatUnsupportedDiagnostic(arena, info) catch "saved session uses a newer format version than this build supports; upgrade before continuing";
+    const fmt_ver = std.fmt.allocPrint(arena, "{d}", .{info.format_version}) catch "2";
+    const max_ver = std.fmt.allocPrint(arena, "{d}", .{transcript.FORMAT_VERSION}) catch "1";
+    return provider.reject(
+        failure,
+        wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED,
+        msg,
+        "unsupported_transcript_format",
+        &.{
+            .{ .key = "source", .value = request.source },
+            .{ .key = "path", .value = request.path },
+            .{ .key = "format_version", .value = fmt_ver },
+            .{ .key = "max_supported_format_version", .value = max_ver },
+            .{ .key = "writer_product", .value = info.writer_product },
+            .{ .key = "kernel_version", .value = info.kernel_version },
+        },
+    );
 }
 
 pub fn listSessions(request_json: []const u8, failure: *Failure) Error![]u8 {
@@ -153,7 +180,7 @@ pub fn readMessages(request_json: []const u8, failure: *Failure) Error![]u8 {
 
     var out = Writer.init();
     defer out.deinit();
-    writePage(&out, &conversation, request) catch return auth.outOfMemory(failure);
+    writePage(&out, arena, &conversation, request) catch return auth.outOfMemory(failure);
     return out.finish() catch auth.outOfMemory(failure);
 }
 
@@ -188,7 +215,7 @@ pub fn deleteSession(core_runtime: *AgentRuntime, request_json: []const u8, fail
         error.SessionOpen => provider.reject(
             failure,
             wire.STATUS_LOGICAL_SESSION_CONFLICT,
-            "another process is running a turn in the session",
+            "the session is currently open in another process",
             "session_open",
             &.{.{ .key = "session_id", .value = request.session_id }},
         ),
@@ -270,7 +297,7 @@ fn writeExported(out: *Writer, request: ExportRequest, bundle: *const session_bu
 }
 
 fn stateRoot(failure: *Failure) Error!transcript.StateRoot {
-    return .{ .path = try auth.resolvedRoot(failure) };
+    return .{ .path = try auth.resolvedSessionsRoot(failure) };
 }
 
 fn canonicalCwd(arena: std.mem.Allocator, host_cwd: []const u8, failure: *Failure) Error![]const u8 {
@@ -324,10 +351,16 @@ fn writeEntry(out: *Writer, entry: transcript.SessionListEntry) !void {
     try out.number(entry.last_modified_ns);
     try out.raw(",\"message_count\":");
     try out.number(entry.message_count);
+    try out.raw(",\"format_version\":");
+    try out.number(entry.format_version);
+    try out.raw(",\"writer_product\":");
+    try out.string(entry.writer_product);
+    try out.raw(",\"kernel_version\":");
+    try out.string(entry.kernel_version);
     try out.raw("}");
 }
 
-fn writePage(out: *Writer, conversation: *const Conversation, request: ReadRequest) !void {
+fn writePage(out: *Writer, arena: std.mem.Allocator, conversation: *const Conversation, request: ReadRequest) !void {
     const messages = conversation.messages.items;
     const start = @min(request.offset, messages.len);
     const end = @min(start + request.limit, messages.len);
@@ -346,27 +379,29 @@ fn writePage(out: *Writer, conversation: *const Conversation, request: ReadReque
     try out.raw(",\"messages\":[");
     for (messages[start..end], start..) |m, index| {
         if (index > start) try out.raw(",");
-        try writeMessage(out, m, index);
+        try writeMessage(out, arena, m, index);
     }
     try out.raw("]}");
 }
 
-fn writeMessage(out: *Writer, m: message.Message, index: usize) !void {
+fn writeMessage(out: *Writer, arena: std.mem.Allocator, m: message.Message, index: usize) !void {
     try out.raw("{\"index\":");
     try out.number(index);
     try out.raw(",\"role\":");
     try out.string(@tagName(m.role));
     try out.raw(",\"origin\":");
-    try out.string(@tagName(m.origin));
+    try out.string(if (m.unknown_origin.len > 0) m.unknown_origin else @tagName(m.origin));
     try out.raw(",\"blocks\":[");
     for (m.blocks, 0..) |block, block_index| {
         if (block_index > 0) try out.raw(",");
-        try writeBlock(out, m, block);
+        try writeBlock(out, arena, m, block, block_index);
     }
-    try out.raw("]}");
+    try out.raw("]");
+    try writeExtraMembers(out, arena, m.extra_json, &.{ "index", "role", "origin", "blocks" });
+    try out.raw("}");
 }
 
-fn writeBlock(out: *Writer, m: message.Message, block: message.Block) !void {
+fn writeBlock(out: *Writer, arena: std.mem.Allocator, m: message.Message, block: message.Block, block_index: usize) !void {
     switch (block) {
         .text => |text| {
             try out.raw("{\"type\":\"text\",\"text\":");
@@ -404,6 +439,61 @@ fn writeBlock(out: *Writer, m: message.Message, block: message.Block) !void {
             try out.raw("{\"type\":\"reasoning_item\",\"model\":");
             try out.string(item.model);
         },
+        .unknown => |raw| {
+            try out.raw(raw);
+            return;
+        },
+    }
+    const skip_keys: []const []const u8 = switch (block) {
+        .text => &.{ "type", "text", "host_injected" },
+        .tool_use => &.{ "type", "id", "name", "input" },
+        .tool_result => &.{ "type", "tool_use_id", "content", "is_error" },
+        .thinking => &.{ "type", "thinking" },
+        .image => &.{ "type", "media_type", "data" },
+        .reasoning_item => &.{ "type", "model" },
+        .unknown => &.{},
+    };
+    if (m.blockExtraJson(block_index)) |extra| {
+        try writeExtraMembers(out, arena, extra, skip_keys);
     }
     try out.raw("}");
+}
+
+fn writeExtraMembers(out: *Writer, arena: std.mem.Allocator, raw_members: []const u8, skip_keys: []const []const u8) !void {
+    const trimmed = std.mem.trim(u8, raw_members, " \t\r\n");
+    if (trimmed.len == 0) return;
+    const wrapped = try std.fmt.allocPrint(arena, "{{{s}}}", .{trimmed});
+    var scanner = std.json.Scanner.initCompleteInput(arena, wrapped);
+    defer scanner.deinit();
+    if ((scanner.next() catch return) != .object_begin) return;
+    while (true) {
+        const next_type = scanner.peekNextTokenType() catch return;
+        if (next_type == .object_end) break;
+        if (next_type != .string) return;
+        const key_start = scanner.cursor;
+        const key_tok = scanner.nextAlloc(arena, .alloc_if_needed) catch return;
+        const key_end = scanner.cursor;
+        const key_raw = std.mem.trim(u8, wrapped[key_start..key_end], " \t\r\n");
+        const key_str: []const u8 = switch (key_tok) {
+            .string => |s| s,
+            .allocated_string => |s| s,
+            else => return,
+        };
+        var val_start = scanner.cursor;
+        while (val_start < wrapped.len and (wrapped[val_start] == ' ' or wrapped[val_start] == '\t' or wrapped[val_start] == '\r' or wrapped[val_start] == '\n' or wrapped[val_start] == ':')) : (val_start += 1) {}
+        scanner.skipValue() catch return;
+        const val_raw = std.mem.trim(u8, wrapped[val_start..scanner.cursor], " \t\r\n");
+        var skip = false;
+        for (skip_keys) |k| {
+            if (std.mem.eql(u8, key_str, k)) {
+                skip = true;
+                break;
+            }
+        }
+        if (skip) continue;
+        try out.raw(",");
+        try out.raw(key_raw);
+        try out.raw(":");
+        try out.raw(val_raw);
+    }
 }

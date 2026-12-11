@@ -173,10 +173,10 @@ home directory's `.metacodes` instead. Other fresh installs use
 (`install.zig` `migrateLegacyState`) moves `<prefix>/state` into
 `~/.metacodes` with renames: an entry the shared root lacks is moved, a
 directory both have is merged the same way, and nothing already in the
-shared root is replaced. Only `.env.example`, `agentcore/` (where MetaWork's
-AgentCore host writes tool-output artifacts), `cache/` and `logs/` may
-already be there, and a `models.toml` byte for byte the bundled default
-(`model_context.BUNDLED`), which any metacodes run without an install record
+shared root is replaced. Only `.env.example`, `agentcore/` (per-session
+tool-output artifacts that an AgentCore host writes there), `cache/` and
+`logs/` may already be there, and a `models.toml` byte for byte the bundled
+default (`model_context.BUNDLED`), which any metacodes run without an install record
 writes; the legacy root's own `models.toml` replaces that one. A shared root
 holding anything else, such as an older development build's sign-in or an
 edited `models.toml`, is left alone and the install keeps `state`.
@@ -215,7 +215,47 @@ the recorded root: the two upgrade paths disagree for an install whose
 record still names `state`, and only a rerun of the script moves it.
 Whether they should agree is open
 ([#1238](https://github.com/metask-ai/metacodes/issues/1238)); units up to
-0.16 have no `--shared-state`, which arrived in 0.17.0 (fe5a8358). CI runs both scripts on the verified release unit, and
+0.16 have no `--shared-state`, which arrived in 0.17.0 (fe5a8358).
+
+For a 0.16 default install (default prefix, record `state_root` `state`, no
+`--state-dir`), the two paths end in different places:
+
+- A rerun of `scripts/install.sh` or `install.ps1` passes `--shared-state`
+  only at the default prefix (and, on macOS/Linux, with the launcher name
+  `metacodes` and not `--dev`), so the unit chooses `~/.metacodes`
+  (`chooseStateRoot`). Then:
+  - when `<prefix>/state` is empty or holds only disposable entries
+    (`.env.example`, `agentcore/`, `cache/`, `logs/`, the migration journal,
+    the bundled `models.toml`), nothing is moved (`nothing_to_move`) and the
+    record names `~/.metacodes` without checking what it holds;
+  - otherwise the entries are moved into `~/.metacodes` (`migrateLegacyState`)
+    when it holds nothing but those disposable entries, and the record then
+    names `~/.metacodes`. When it holds anything else, or a session runs from
+    the install, nothing is moved and the record keeps `state`. When a move
+    fails, the moves before it are undone and the record keeps `state`; if
+    that undo fails too, the installer says each folder holds part of the
+    state and asks for a rerun (`kept_split`).
+- `metacodes update` runs the new unit's `install --upgrade` without
+  `--shared-state`. `chooseStateRoot` keeps the recorded `state`, no migration
+  runs, and the settings, sign-in and sessions stay in `<prefix>/state`
+  until a rerun of the script moves them.
+
+An isolated 0.16 install gets neither `--shared-state` nor a `--state-dir`,
+so both paths keep `state`. On macOS/Linux that is an install with another
+prefix, a `--dev` install, or the default prefix under another launcher name
+(`scripts/install.sh:577-580`). On Windows it is an install with another
+prefix: `scripts/install.ps1:191-194` checks only the prefix and the launcher
+name does not matter, and the script has no `--dev`.
+
+`metacodes update` has no prefix or launcher-name flag. A leading
+`--state-dir` (`metacodes --state-dir <dir> update`, read by
+`main.zig:665`) only reaches the TinyKG repin (`update.zig:764`), not
+`install --upgrade` (`update.zig:461`), so it cannot name or record a root,
+and a `--state-dir` placed after `update` is an unknown argument
+(`main.zig:661`). Only the installer's `--state-dir`
+(`-StateDir` on Windows) names and records one.
+
+CI runs both scripts on the verified release unit, and
 release.yml on the archives it publishes. For an isolated install with no
 local config or stored credentials, `install.sh` suggests how to reuse an
 existing authenticated home state directory.
@@ -235,10 +275,35 @@ existing authenticated home state directory.
   release before the installer) is refused rather than executed: its
   executable would read `install` as a prompt;
 - **a checkout** (`--dev`, or `--source <dir>` when piped): kernels,
-  `kernel_pins.py`, `release:verify` and `agentcore:archive`, ReleaseSafe as
-  release.yml builds them, into `<checkout>/zig-out/dev-unit`. The build
-  prints one line a step and writes its output to
-  `<checkout>/zig-out/dev-unit.log`; a failed step prints the last 40 lines
+  `kernel_pins.py`, `agentcore:archive`, the Rust interface and
+  `release:verify`, ReleaseSafe as release.yml builds them, into
+  `<checkout>/zig-out/dev-unit`. The Rust interface is built when `cargo` is
+  on `PATH`: `apps/cli/tui-rs/scripts/release-build.sh` for the host's
+  release target, against the AgentCore bundle just staged, into
+  `<checkout>/zig-out/dev-unit-tui`, and `release:verify` takes it with
+  `-Dtui-bin` and `-Dtui-notices`, so the unit carries `bin/metacodes-tui`
+  as a published one does. Without `cargo` the script says in one line that
+  this install comes without the Rust interface and uses the built-in one,
+  and installs the rest. A Rust build that fails does the same: one line
+  names the build log, the failed build's output stays in that log, the
+  rest of the unit is installed and the exit code is 0. Rerunning
+  `install.sh --dev` once the build works, or the next `metacodes update`
+  that rebuilds the checkout, adds the interface. The script removes the
+  `dev-unit` and `dev-unit.log` of an earlier build and builds into
+  `<checkout>/zig-out`, so before it deletes or builds anything it checks
+  that directory, creating it when it is absent: it must be a plain
+  directory of the checkout, not a symlink and not a file, whose physical
+  path is the checkout's `zig-out`. Otherwise `--dev` refuses with one line
+  that names the path and says to make it a plain directory or remove it,
+  exits 1, and has deleted and written nothing, there or where a symlink
+  points. The script also clears the bundle an earlier build staged under
+  `zig-out/dev-unit-tui`, so it builds the interface only when that path
+  is a plain directory of the checkout too; when it is a symlink or a file
+  the script deletes and writes nothing there, says so in one line and
+  installs without the interface, and an SDK it still has to build is
+  staged in the run's temporary directory. Every other step that fails
+  stops the install. The build prints one line a step and writes its
+  output to `<checkout>/zig-out/dev-unit.log`; such a step prints the last 40 lines
   of that log and its path, and `install.sh` exits with the step's exit code.
   `--verbose` sends the whole build output to the terminal instead, and
   passes `--verbose` on to a unit whose `install --help` names it

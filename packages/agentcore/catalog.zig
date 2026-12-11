@@ -7,8 +7,8 @@ const provider_host = ai.provider.host;
 const provider_oauth = ai.provider.oauth;
 const Slug = ai.provider.ids.Slug;
 const openrouter_catalog = ai.api.openrouter_catalog;
-const catalog_fetch = ai.api.catalog_fetch;
 const metask_oauth = ai.api.metask_oauth;
+const metask_listing_mod = ai.api.metask_listing;
 const oauth_exchange = ai.api.oauth_exchange;
 const models_cache = ai.api.models_cache;
 
@@ -23,12 +23,47 @@ pub const Refresh = union(enum) {
     failed: []const u8,
 };
 
-const Listing = struct {
+pub const KeyListing = struct {
+    api_key: []const u8,
+    messages_url: []const u8,
+    refresh: bool,
+};
+
+pub const Listing = union(enum) {
+    remembered: bool,
+    session: bool,
+    key: KeyListing,
+};
+
+const ListingRoute = union(enum) {
+    session,
+    key: models_cache.Key,
+
+    fn eql(self: ListingRoute, other: ListingRoute) bool {
+        return switch (self) {
+            .session => other == .session,
+            .key => |key| switch (other) {
+                .session => false,
+                .key => |other_key| key.eql(other_key),
+            },
+        };
+    }
+
+    fn wires(self: ListingRoute) provider_host.Host.MetaskWires {
+        return switch (self) {
+            .session => .messages_and_chat,
+            .key => .messages,
+        };
+    }
+};
+
+const Remembered = struct {
     root: []u8,
+    route: ListingRoute,
     gateway: []u8,
     body: []u8,
 
-    fn free(self: Listing) void {
+    fn free(self: Remembered) void {
         allocator.free(self.root);
         allocator.free(self.gateway);
         allocator.free(self.body);
@@ -36,9 +71,13 @@ const Listing = struct {
 };
 
 var metask_mutex: platform.sync.Mutex = .{};
-var metask_listing: ?Listing = null;
+var metask_listing: ?Remembered = null;
 
 pub fn rememberMetask(root: []const u8, gateway: []const u8, body: []const u8) void {
+    remember(root, .session, gateway, body);
+}
+
+fn remember(root: []const u8, route: ListingRoute, gateway: []const u8, body: []const u8) void {
     const owned_root = allocator.dupe(u8, root) catch return;
     const owned_gateway = allocator.dupe(u8, gateway) catch {
         allocator.free(owned_root);
@@ -52,7 +91,11 @@ pub fn rememberMetask(root: []const u8, gateway: []const u8, body: []const u8) v
     _ = metask_mutex.lock();
     defer _ = metask_mutex.unlock();
     if (metask_listing) |old| old.free();
-    metask_listing = .{ .root = owned_root, .gateway = owned_gateway, .body = owned_body };
+    metask_listing = .{ .root = owned_root, .route = route, .gateway = owned_gateway, .body = owned_body };
+}
+
+pub fn keepSessionListing(root: []const u8, gateway: []const u8, body: []const u8) void {
+    metask_listing_mod.keep(allocator, root, .{ .session = .{ .gateway = gateway, .bearer = "" } }, body);
 }
 
 pub fn forgetMetask() void {
@@ -62,12 +105,34 @@ pub fn forgetMetask() void {
     metask_listing = null;
 }
 
-fn adoptMetask(host: *provider_host.Host, root: []const u8) void {
+fn adoptRemembered(host: *provider_host.Host, root: []const u8, wanted: ?ListingRoute, gateway: ?[]const u8) bool {
+    _ = metask_mutex.lock();
+    defer _ = metask_mutex.unlock();
+    const listing = metask_listing orelse return false;
+    if (!std.mem.eql(u8, listing.root, root)) return false;
+    if (gateway) |expected| if (!std.mem.eql(u8, listing.gateway, expected)) return false;
+    if (wanted) |route| if (!route.eql(listing.route)) {
+        listing.free();
+        metask_listing = null;
+        return false;
+    };
+    host.ingestMetask(listing.gateway, listing.body, listing.route.wires()) catch return false;
+    return true;
+}
+
+fn adoptListed(host: *provider_host.Host, root: []const u8, route: ListingRoute, gateway: []const u8, body: []const u8) bool {
+    host.ingestMetask(gateway, body, route.wires()) catch return false;
+    remember(root, route, gateway, body);
+    return true;
+}
+
+fn forgetOtherRoute(root: []const u8, route: ListingRoute) void {
     _ = metask_mutex.lock();
     defer _ = metask_mutex.unlock();
     const listing = metask_listing orelse return;
-    if (!std.mem.eql(u8, listing.root, root)) return;
-    host.ingestMetask(listing.gateway, listing.body, .messages_and_chat) catch {};
+    if (!std.mem.eql(u8, listing.root, root) or listing.route.eql(route)) return;
+    listing.free();
+    metask_listing = null;
 }
 
 pub const Built = struct {
@@ -75,42 +140,137 @@ pub const Built = struct {
     refresh: Refresh = .not_asked,
 };
 
-pub fn build(failure: *Failure, root: []const u8, refresh: bool) Error!Built {
+pub fn build(failure: *Failure, root: []const u8, listing: Listing) Error!Built {
     const host = try auth.createHost(failure, root);
     _ = openrouter_catalog.adoptKept(host, allocator, root);
-    const outcome: Refresh = if (refresh) refreshMetask(root) else .not_asked;
-    adoptMetask(host, root);
+    const outcome: Refresh = switch (listing) {
+        .remembered => |refresh| remembered: {
+            const outcome: Refresh = if (refresh) refreshSession(root) else .not_asked;
+            _ = adoptRemembered(host, root, null, null);
+            break :remembered outcome;
+        },
+        .session => |refresh| listSession(host, root, refresh),
+        .key => |key| listKey(host, root, key),
+    };
     return .{ .host = host, .refresh = outcome };
 }
 
-fn refreshMetask(root: []const u8) Refresh {
-    var session = provider_oauth.Session.initHome(allocator, root, Slug.lit("metask")) catch return .not_signed_in;
+const SessionListed = union(enum) {
+    listed: struct { gateway: []u8, body: []u8 },
+    outcome: Refresh,
+};
+
+fn refreshSession(root: []const u8) Refresh {
+    return switch (fetchSession(root)) {
+        .listed => |listed| {
+            defer allocator.free(listed.gateway);
+            defer allocator.free(listed.body);
+            remember(root, .session, listed.gateway, listed.body);
+            return .listed;
+        },
+        .outcome => |outcome| outcome,
+    };
+}
+
+fn fetchSession(root: []const u8) SessionListed {
+    var session = provider_oauth.Session.initHome(allocator, root, Slug.lit("metask")) catch return .{ .outcome = .not_signed_in };
     defer session.deinit();
-    const loaded = session.load() catch return .not_signed_in;
-    if (!loaded or session.tokens == null) return .not_signed_in;
+    const loaded = session.load() catch return .{ .outcome = .not_signed_in };
+    if (!loaded or session.tokens == null) return .{ .outcome = .not_signed_in };
     const io = auth.processIo();
-    const bearer = oauth_exchange.metaskAccessToken(&session, io, time.nowUnix(), oauth_exchange.EXCHANGE_TIMEOUT_MS) catch return .{ .failed = "the Metask sign-in could not be renewed" };
+    const bearer = oauth_exchange.metaskAccessToken(&session, io, time.nowUnix(), oauth_exchange.EXCHANGE_TIMEOUT_MS) catch return .{ .outcome = .{ .failed = "the Metask sign-in could not be renewed" } };
     defer provider_oauth.secureFree(allocator, bearer);
-    const stored = (metask_oauth.modelGateway(session.tokens.?.gateway_url) catch null) orelse return .{ .failed = "the Metask session names no model gateway" };
-    const gateway = allocator.dupe(u8, stored) catch return .{ .failed = "out of memory" };
+    const stored = (metask_oauth.modelGateway(session.tokens.?.gateway_url) catch null) orelse return .{ .outcome = .{ .failed = "the Metask session names no model gateway" } };
+    const gateway = allocator.dupe(u8, stored) catch return .{ .outcome = .{ .failed = "out of memory" } };
+    const route: metask_listing_mod.Route = .{ .session = .{ .gateway = gateway, .bearer = bearer } };
+    const body = switch (metask_listing_mod.fetch(allocator, io, route, metask_listing_mod.LISTING_DEADLINE_MS)) {
+        .body => |body| body,
+        .refused => {
+            allocator.free(gateway);
+            return .{ .outcome = .{ .failed = "the Metask sign-in was refused" } };
+        },
+        .failed => |reason| {
+            allocator.free(gateway);
+            return .{ .outcome = .{ .failed = reason } };
+        },
+    };
+    if (!ingests(gateway, body, .messages_and_chat)) {
+        allocator.free(gateway);
+        allocator.free(body);
+        return .{ .outcome = .{ .failed = "the answer was not a model list" } };
+    }
+    metask_listing_mod.keep(allocator, root, route, body);
+    return .{ .listed = .{ .gateway = gateway, .body = body } };
+}
+
+fn listSession(host: *provider_host.Host, root: []const u8, refresh: bool) Refresh {
+    var outcome: Refresh = .not_asked;
+    if (refresh) switch (fetchSession(root)) {
+        .listed => |listed| {
+            defer allocator.free(listed.gateway);
+            defer allocator.free(listed.body);
+            if (adoptListed(host, root, .session, listed.gateway, listed.body)) return .listed;
+            outcome = .{ .failed = "the answer was not a model list" };
+        },
+        .outcome => |failed| {
+            if (failed == .not_signed_in) {
+                forgetOtherRoute(root, .session);
+                return failed;
+            }
+            outcome = failed;
+        },
+    };
+    const gateway = sessionGateway(root) orelse {
+        forgetOtherRoute(root, .session);
+        return if (refresh) .not_signed_in else outcome;
+    };
     defer allocator.free(gateway);
-    const url = std.fmt.allocPrint(allocator, "{s}/v1/models", .{gateway}) catch return .{ .failed = "out of memory" };
-    defer allocator.free(url);
-    const fetched = catalog_fetch.fetchModelPages(allocator, io, .{
-        .url = url,
-        .bearer = bearer,
-        .timeout_ms = models_cache.STARTUP_WAIT_MS,
-    }) catch |err| return .{ .failed = switch (err) {
-        error.Unauthorized => "the Metask sign-in was refused",
-        error.RateLimited => "rate limited",
-        error.TimedOut => "no answer in time",
-        error.TooLarge => "the list is too large",
-        else => "no connection",
-    } };
-    defer allocator.free(fetched.body);
-    const probe = provider_host.Host.create(allocator) catch return .{ .failed = "out of memory" };
+    if (adoptRemembered(host, root, .session, gateway)) return outcome;
+    const kept = metask_listing_mod.kept(allocator, root, .{ .session = .{ .gateway = gateway, .bearer = "" } }) orelse return outcome;
+    defer allocator.free(kept);
+    _ = adoptListed(host, root, .session, gateway, kept);
+    return outcome;
+}
+
+fn sessionGateway(root: []const u8) ?[]u8 {
+    var session = provider_oauth.Session.initHome(allocator, root, Slug.lit("metask")) catch return null;
+    defer session.deinit();
+    if (!(session.load() catch false)) return null;
+    const tokens = session.tokens orelse return null;
+    const stored = (metask_oauth.modelGateway(tokens.gateway_url) catch null) orelse return null;
+    return allocator.dupe(u8, stored) catch null;
+}
+
+fn listKey(host: *provider_host.Host, root: []const u8, key: KeyListing) Refresh {
+    const route: metask_listing_mod.Route = .{ .key = .{ .messages_url = key.messages_url, .api_key = key.api_key } };
+    const remembered_route: ListingRoute = .{ .key = metask_listing_mod.keptKey(route) };
+    const gateway = metask_listing_mod.gatewayOrigin(key.messages_url) orelse return .{ .failed = "the Metask address is not a Messages endpoint" };
+    var outcome: Refresh = .not_asked;
+    if (key.refresh) switch (metask_listing_mod.fetch(allocator, auth.processIo(), route, metask_listing_mod.LISTING_DEADLINE_MS)) {
+        .body => |body| {
+            defer allocator.free(body);
+            if (adoptListed(host, root, remembered_route, gateway, body)) {
+                metask_listing_mod.keep(allocator, root, route, body);
+                return .listed;
+            }
+            outcome = .{ .failed = "the answer was not a model list" };
+        },
+        .refused => outcome = .{ .failed = "the Metask key was refused" },
+        .failed => |reason| outcome = .{ .failed = reason },
+    };
+    if (adoptRemembered(host, root, remembered_route, gateway)) return outcome;
+    const kept = metask_listing_mod.kept(allocator, root, route) orelse {
+        forgetOtherRoute(root, remembered_route);
+        return outcome;
+    };
+    defer allocator.free(kept);
+    _ = adoptListed(host, root, remembered_route, gateway, kept);
+    return outcome;
+}
+
+fn ingests(gateway: []const u8, body: []const u8, wires: provider_host.Host.MetaskWires) bool {
+    const probe = provider_host.Host.create(allocator) catch return false;
     defer probe.destroy();
-    probe.ingestMetask(gateway, fetched.body, .messages_and_chat) catch return .{ .failed = "the answer was not a model list" };
-    rememberMetask(root, gateway, fetched.body);
-    return .listed;
+    probe.ingestMetask(gateway, body, wires) catch return false;
+    return true;
 }

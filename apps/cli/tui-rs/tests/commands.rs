@@ -492,6 +492,100 @@ fn resume_lists_sessions_and_loads_one_by_number_or_prefix() {
     );
 }
 
+const ONE_SAVED_SESSION: &str = r#"{"project_dir":"/p","sessions":[
+    {"session_id":"aaaa00000000000000000001","title":"fix the build","model":"m1","last_modified_ns":2,"message_count":2}]}"#;
+
+#[test]
+fn a_refused_resume_leaves_the_conversation_on_screen_with_the_reason_under_it() {
+    let mut d = driver("await-input\nassistant 记住了\nend\n");
+    send(&mut d, "pineapple");
+    d.advance(2);
+    assert!(!d.state.is_generating());
+    d.state.loop_remaining = Some(3);
+    d.state.goal_status = Some("active".into());
+    d.kernel.sessions_json = Some(ONE_SAVED_SESSION.into());
+    let shown = |d: &Driver| -> Vec<(CellKind, String)> {
+        d.state
+            .transcript
+            .cells()
+            .iter()
+            .map(|c| (c.kind, c.text.clone()))
+            .collect()
+    };
+    let mut expected = shown(&d);
+    send(&mut d, "/resume aaaa");
+
+    assert!(
+        d.kernel
+            .calls
+            .contains(&Call::Resume("aaaa00000000000000000001".into()))
+    );
+    expected.push((CellKind::User, "/resume aaaa".into()));
+    expected.push((
+        CellKind::CommandResult,
+        "load failed: InvalidArgument (session state unchanged)".into(),
+    ));
+    assert_eq!(shown(&d), expected);
+    assert_eq!(d.state.loop_remaining, Some(3));
+    assert_eq!(d.state.goal_status.as_deref(), Some("active"));
+    assert_eq!(d.kernel.history.len(), 2, "{:#?}", d.kernel.history);
+
+    let rows = d.rows();
+    let row = |needle: &str| {
+        rows.iter()
+            .position(|r| r.contains(needle))
+            .unwrap_or_else(|| panic!("no row with {needle:?} in {rows:#?}"))
+    };
+    let asked = row("pineapple");
+    let answered = row("记住了");
+    let command = row("/resume aaaa");
+    let reason = row("load failed: InvalidArgument (session state unchanged)");
+    assert!(
+        asked < answered && answered < command && command < reason,
+        "{rows:#?}"
+    );
+}
+
+#[test]
+fn only_an_accepted_resume_erases_the_terminal() {
+    use metacodes_tui::app::UiState;
+    use metacodes_tui::app::run::Pending;
+    use metacodes_tui::app::run::apply_all;
+    use metacodes_tui::kernel::Kernel;
+    use metacodes_tui::kernel::fake::FakeKernel;
+    use metacodes_tui::kernel::fake::Pace;
+    use metacodes_tui::kernel::fake::Script;
+
+    for accepted in [false, true] {
+        let mut kernel = FakeKernel::new(
+            Script::parse("").unwrap(),
+            Pace::Manual,
+            std::sync::Arc::new(|_| {}),
+        );
+        kernel.sessions_json = Some(ONE_SAVED_SESSION.into());
+        if accepted {
+            kernel.saved_sessions.insert(
+                "aaaa00000000000000000001".into(),
+                vec![
+                    saved("user", "old question"),
+                    saved("assistant", "old answer"),
+                ],
+            );
+        }
+        let mut state = UiState::new(kernel.session_info(), 100, 30);
+        state.push_banner();
+        state.echo_user("pineapple");
+        let mut pending = Pending::default();
+        let fx = metacodes_tui::app::submit(&mut state, "/resume 1".into());
+        apply_all(&mut state, fx, &mut kernel, &mut pending);
+        assert_eq!(pending.clear, accepted, "accepted={accepted}");
+        assert!(pending.dirty, "accepted={accepted}");
+        let has = |text: &str| state.transcript.cells().iter().any(|c| c.text == text);
+        assert_eq!(has("pineapple"), !accepted, "accepted={accepted}");
+        assert_eq!(has("old question"), accepted, "accepted={accepted}");
+    }
+}
+
 #[test]
 fn goal_set_view_budget_actions_and_clear() {
     let mut d = driver("");

@@ -1,4 +1,4 @@
-agentcore.h sha256 1889b23013c19679641a2b150994440f9c14b058500e6ff7a80dc47869dd391a
+agentcore.h sha256 6aec235f78d547274fd0ee458668543e3640eb7864e8dbddeaf95bcb25610dc4
 
 opaque metask_agentcore_runtime
 
@@ -172,7 +172,7 @@ struct metask_agentcore_model_price_v1 size 72 align 8
     48   8 cache_write_per_mtok: f64
     56  16 reserved: [2]u64
 
-struct metask_agentcore_runtime_settings_v1 size 120 align 8
+struct metask_agentcore_runtime_settings_v1 size 136 align 8
      0   4 struct_size: u32
      4   4 log_level_code: u32
      8  16 log_modules: metask_agentcore_bytes_view_v1
@@ -185,7 +185,8 @@ struct metask_agentcore_runtime_settings_v1 size 120 align 8
     80   4 signal_policy_code: u32
     84   4 telemetry_code: u32
     88  16 kg_service_executable: metask_agentcore_bytes_view_v1
-   104  16 reserved: [2]u64
+   104  16 writer_product: metask_agentcore_bytes_view_v1
+   120  16 sessions_dir: metask_agentcore_bytes_view_v1
 
 struct metask_agentcore_runtime_config_v1 size 96 align 8
      0   4 struct_size: u32
@@ -283,11 +284,19 @@ struct metask_agentcore_durable_budget_profile_v1 size 112 align 8
     72   8 terminal_reserve_bytes: u64
     80  32 reserved: [4]u64
 
+struct metask_agentcore_model_profile_v1 size 72 align 8
+     0   4 struct_size: u32
+     4   4 reserved0: u32
+     8   8 max_input_tokens: u64
+    16   8 max_tokens: u64
+    24  48 reserved: [6]u64
+
 struct metask_agentcore_model_capability_v1 size 40 align 8
      0   4 struct_size: u32
      4   4 image_input_code: u32
      8  16 model: metask_agentcore_bytes_view_v1
-    24  16 reserved: [2]u64
+    24   8 profile: [*c]const metask_agentcore_model_profile_v1
+    32   8 reserved1: u64
 
 struct metask_agentcore_team_config_v1 size 88 align 8
      0   4 struct_size: u32
@@ -514,7 +523,9 @@ struct metask_agentcore_session_restore_config_v1 size 64 align 8
      8   8 host: [*c]const metask_agentcore_session_host_config_v1
     16   8 source: [*c]const metask_agentcore_checkpoint_source_v1
     24   8 limits: [*c]const metask_agentcore_checkpoint_limits_v1
-    32  32 reserved: [4]u64
+    32   4 run_control_flags: u32
+    36   4 reserved1: u32
+    40  24 reserved: [3]u64
 
 struct metask_agentcore_session_initialize_config_v1 size 48 align 8
      0   4 struct_size: u32
@@ -627,6 +638,8 @@ typedef metask_agentcore_session_json_request_fn_v1 = ?*const fn (?*metask_agent
 
 typedef metask_agentcore_session_request_background_fn_v1 = ?*const fn (?*metask_agentcore_session, u64, [*c]metask_agentcore_owned_bytes_v1) u32
 
+typedef metask_agentcore_session_abort_shell_fn_v1 = ?*const fn (?*metask_agentcore_session, u64, [*c]metask_agentcore_owned_bytes_v1) u32
+
 typedef metask_agentcore_mcp_begin_login_fn_v1 = ?*const fn (?*metask_agentcore_runtime, metask_agentcore_bytes_view_v1, [*c]?*metask_agentcore_mcp_login, [*c]metask_agentcore_owned_bytes_v1) u32
 
 typedef metask_agentcore_mcp_poll_login_fn_v1 = ?*const fn (?*metask_agentcore_mcp_login, [*c]metask_agentcore_owned_bytes_v1, [*c]metask_agentcore_owned_bytes_v1) u32
@@ -673,7 +686,7 @@ struct metask_agentcore_run_constraints_v1 size 72 align 8
 
 typedef metask_agentcore_session_run_input_constrained_fn_v1 = ?*const fn (?*metask_agentcore_session, u64, [*c]const metask_agentcore_run_input_v1, [*c]const metask_agentcore_run_options_v1, [*c]const metask_agentcore_run_constraints_v1, [*c]metask_agentcore_run_result_v1, [*c]metask_agentcore_owned_bytes_v1) u32
 
-struct metask_agentcore_session_api_v1 size 80 align 8
+struct metask_agentcore_session_api_v1 size 88 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 create: metask_agentcore_session_create_fn_v1
@@ -685,6 +698,7 @@ struct metask_agentcore_session_api_v1 size 80 align 8
     56   8 run_shell: metask_agentcore_session_json_request_fn_v1
     64   8 request_background: metask_agentcore_session_abort_compact_fn_v1
     72   8 run_input_constrained: metask_agentcore_session_run_input_constrained_fn_v1
+    80   8 abort_shell: metask_agentcore_session_abort_compact_fn_v1
 
 struct metask_agentcore_session_control_api_v1 size 176 align 8
      0   4 struct_size: u32
@@ -860,7 +874,7 @@ fn metask_agentcore_owned_bytes_v1_release: fn ([*c]const metask_agentcore_api_v
 const METASK_AGENTCORE_H: *const [0]u8
 const METASK_AGENTCORE_ABI_V1 = 1
 const METASK_AGENTCORE_ABI_V1_EXTENSIONS = 65537
-const METASK_AGENTCORE_ABI_REVISION = 31
+const METASK_AGENTCORE_ABI_REVISION = 34
 const METASK_AGENTCORE_STATUS_OK = 0
 const METASK_AGENTCORE_STATUS_INVALID_ARGUMENT = 1
 const METASK_AGENTCORE_STATUS_OUT_OF_MEMORY = 2
@@ -895,6 +909,8 @@ const METASK_AGENTCORE_STATUS_MESSAGE_POSITION_OUT_OF_RANGE = 31
 const METASK_AGENTCORE_STATUS_NOT_USER_MESSAGE = 32
 const METASK_AGENTCORE_STATUS_MESSAGE_POSITION_COMPACTED = 33
 const METASK_AGENTCORE_STATUS_CONFIG_CONFLICT = 34
+const METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED = 35
+const METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED = 36
 const METASK_AGENTCORE_PROVIDER_ANTHROPIC = 1
 const METASK_AGENTCORE_PROVIDER_OPENAI = 2
 const METASK_AGENTCORE_PROVIDER_GEMINI = 3
@@ -976,6 +992,7 @@ const METASK_AGENTCORE_MAX_MODEL_CAPABILITY_MODEL_BYTES_V1 = 256
 const METASK_AGENTCORE_MAX_MODEL_PRICES_V1 = 256
 const METASK_AGENTCORE_MAX_MODEL_PRICE_MODEL_BYTES_V1 = 256
 const METASK_AGENTCORE_MAX_LOG_MODULES_BYTES_V1 = 4096
+const METASK_AGENTCORE_MAX_WRITER_PRODUCT_BYTES_V1 = 128
 const METASK_AGENTCORE_MAX_SKILL_CATALOG_SKILLS_V1 = 1024
 const METASK_AGENTCORE_MAX_SKILL_CATALOG_DESCRIPTOR_BYTES_V1 = 4194304
 const METASK_AGENTCORE_MAX_SKILL_FILE_CONTENT_BYTES_V1 = 16777216
@@ -1076,6 +1093,7 @@ const METASK_AGENTCORE_TRANSCRIPT_ERROR_PATH_TOO_LONG = 4
 const METASK_AGENTCORE_TRANSCRIPT_ERROR_LOCK_BUSY = 5
 const METASK_AGENTCORE_TRANSCRIPT_ERROR_OUT_OF_MEMORY = 6
 const METASK_AGENTCORE_TRANSCRIPT_ERROR_IO = 7
+const METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT = 8
 const METASK_AGENTCORE_MCP_TRANSPORT_STDIO = 1
 const METASK_AGENTCORE_MCP_TRANSPORT_STREAMABLE_HTTP = 2
 const METASK_AGENTCORE_MCP_NEGOTIATION_AUTO = 1

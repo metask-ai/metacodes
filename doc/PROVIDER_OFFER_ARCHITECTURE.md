@@ -643,8 +643,28 @@ every exchange ends at a deadline: `HttpExchange` and `MetaskHttpExchange` race
 their POST against `EXCHANGE_TIMEOUT_MS` (30 s, the limit MCP's OAuth requests
 use) in `packages/ai/src/api/deadline_race.zig`, so a token endpoint that accepts the
 connection and never answers, or never finishes the TLS handshake, fails the
-refresh (`RefreshFailed`) when that time is up. Connect, head and body share
-the one deadline. The renewal then sends the current token, a waiting pick or
+refresh (`RefreshFailed`) when that time is up. Name resolution, connect, head
+and body share the one deadline. Name resolution needs help to be part of it:
+on macOS and Windows Zig 0.16 asks the system resolver (`getaddrinfo`,
+`DnsQueryEx`) and cannot interrupt it, and a race waits for the task it
+cancels, so a resolver that never answered used to hold the call past its
+deadline (#1285). Every deadline-raced exchange (this one, the model and key
+listings, the provider client's `/v1/models` pages and the feedback
+submission) therefore builds its `std.http.Client` on
+`platform.name_lookup.cancelable(io)`, which runs the lookup on threads of
+its own and lets the caller leave: the wait for the answer is a cancelation
+point, the query owns a copy of the name and the place for the addresses, and
+a late answer is dropped with it. At most `max_in_flight` (8) lookups run at
+once in the process; a further one waits for a slot, and that wait ends at
+the caller's deadline too. A lookup its caller has left keeps its slot until
+the system resolver answers or gives up. The provider client's model requests
+on the Anthropic route resolve through the same slots, and their connection
+setup has no deadline: with all 8 slots held by lookups that hang, such a
+request waits until one of them returns its slot. That wait has no time limit
+of its own, any number of requests can be waiting, and a waiting one starts
+no thread. An address literal is never looked up, and on Linux, where std
+resolves over its own sockets and already stops when canceled, the lookup
+runs as before. The renewal then sends the current token, a waiting pick or
 sign-in change goes ahead, and callers waiting on the same session's single
 flight get the same failure. The race covers only the HTTP exchange: the new
 tokens are persisted after it returns, never by the task the deadline
@@ -1051,7 +1071,7 @@ one. Everything else about it is ordinary — the picker, `model.list`,
 `quote.estimate`, and token admission treat it exactly like a built-in offer.
 
 The lifecycle is reachable through the control plane, not only by editing the
-file: `/providers` lists routes, `/providers enable|disable <id>` toggles an
+file: `/providers` lists routes, `/providers enable|disable <id>` (not in `metacodes-tui`) toggles an
 instance, and `/providers remove <id>` deletes its configuration. Disabling
 preserves the instance's configuration and credential references — that is the
 whole difference from removing it — and excludes it from the *catalog*, so
@@ -1211,7 +1231,7 @@ string, because an event payload carries ids and enums only.
 Catalogs are named by `provider_catalogs` in `config.json` and may be read from
 disk (`models_file`, `endpoint_files`) or fetched (`models_url`,
 `endpoint_urls`, with an optional `credential_env` for an authenticated
-endpoint). `/providers refresh` performs the fetch. The parsing, offer
+endpoint). `/providers refresh` performs the fetch; `metacodes-tui` does not re-read `provider_catalogs`. The parsing, offer
 construction, and events are identical either way — the host cannot fetch,
 because a transport dependency there would break the isolation gate, so
 `api/catalog_fetch.zig` does the GET and hands the bytes in. A refresh that
@@ -1333,7 +1353,7 @@ inventory at the default gateway therefore listed routes the session could not
 use and none it could. `App.MetaskKeyRoute` records the route at startup, and
 every `/v1/models` answer from that gateway — the startup probe (fetched, read
 from the `/v1/models` cache, or refreshed in the background) and a `/models`
-key switch — goes through one seam (`App.adoptMetaskKeyModels`) into
+key switch (not in `metacodes-tui`) — goes through one seam (`App.adoptMetaskKeyModels`) into
 `Host.ingestMetask(..., .messages)`: one Messages offer per listed model at the
 session's own endpoint, no Chat Completions offer (the session's transport is
 Messages, the key was never shown to serve Chat, and two wires per model would
@@ -1342,7 +1362,7 @@ document when it is built, and a document that arrives after that re-ingests at
 once. The running model's offer on that endpoint is seeded as the session
 selection, so the picker, `/providers`, and `/alias pin` see the current route.
 A commit onto a Metask offer there binds the session's own key — picked in
-`/models`, else the one the session started with, stored login included —
+`/models` (not in `metacodes-tui`), else the one the session started with, stored login included —
 ahead of the environment, as every turn on that route already does. With no
 answer from the gateway the compiled inventory stays. A Metask session login
 ingests its authenticated gateway's catalog with both wires, as before. Each
@@ -1497,9 +1517,11 @@ omission — and none of them is an acceptance criterion of the issue.
 
 - **Defined providers while a session runs.** The host reads
   `custom_providers` once, when it starts; `metacodes providers` changes apply
-  from the next start, and `/providers refresh` re-reads only
-  `provider_catalogs`. Re-adopting definitions live would free strings a
-  running route may still borrow.
+  from the next start, and `/providers refresh` never re-reads
+  `custom_providers`: in the built-in interface it re-reads OpenRouter's list
+  and `provider_catalogs`, in `metacodes-tui` Metask's and OpenRouter's lists.
+  Re-adopting definitions live would free strings a running route may still
+  borrow.
 
 - **Reviewed protocol extensions (P2).** A genuinely novel wire format needs a
   signed adapter reference, which needs review and signing infrastructure. The

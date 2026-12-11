@@ -348,7 +348,7 @@ jobs:
           zig build tinykg:stage -Dtarget=aarch64-linux-musl
           zig build install -Dtarget=aarch64-linux-musl -Drelease-layout=true --prefix "$RUNNER_TEMP/stage-aarch64-linux"
       - name: AgentCore gate for the native target
-        run: zig build agentcore:gate -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --test-timeout 5m
+        run: zig build agentcore:gate -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --test-timeout 5m $KERNEL_PINS
       - *check-release-tree
       - name: Archive (CLI unit)
         if: env.RELEASE_PRODUCT != 'agentcore'
@@ -378,10 +378,13 @@ jobs:
       # (doc/RELEASE_AUTOMATION_DESIGN.md §2a); a main-project tag carries none of it.
       - name: Archive (AgentCore SDK)
         if: env.RELEASE_PRODUCT != 'metacodes'
-        run: zig build agentcore:archive -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/dist"
+        run: zig build agentcore:archive -Dtarget=${{ matrix.zig_target }} -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/sdk" -Dagentcore-archive-dir="$RUNNER_TEMP/dist" $KERNEL_PINS
       - name: Language packages (Python wheel, Node package)
         if: env.RELEASE_PRODUCT != 'metacodes'
         run: python3 scripts/agentcore_release.py package-languages --sdk-prefix "$RUNNER_TEMP/sdk" --dist "$RUNNER_TEMP/dist" --node
+      - name: Base package source archive
+        if: env.RELEASE_PRODUCT != 'metacodes' && matrix.zig_target == 'x86_64-linux-gnu'
+        run: python3 scripts/agentcore_release.py package-base --sdk-prefix "$RUNNER_TEMP/sdk" --dist "$RUNNER_TEMP/dist" --verify-consumer
       # The unit's archive and, on Linux, its symbols archive.
       - name: Archives are reproducible
         if: env.RELEASE_PRODUCT != 'agentcore'
@@ -549,7 +552,7 @@ jobs:
         run: python scripts\verify_install_prefix.py "%RUNNER_TEMP%\release" --release --doctor
       - name: AgentCore gate for the native target
         shell: cmd
-        run: zig build agentcore:gate -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --test-timeout 5m
+        run: zig build agentcore:gate -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --test-timeout 5m %KERNEL_PINS%
       - *check-release-tree
       - name: Archive (CLI unit)
         if: env.RELEASE_PRODUCT != 'agentcore'
@@ -574,7 +577,7 @@ jobs:
       - name: Archive (AgentCore SDK)
         if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd
-        run: zig build agentcore:archive -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\dist"
+        run: zig build agentcore:archive -Dtarget=x86_64-windows-msvc -Doptimize=ReleaseSafe --prefix "%RUNNER_TEMP%\sdk" -Dagentcore-archive-dir="%RUNNER_TEMP%\dist" %KERNEL_PINS%
       - name: Node-API headers
         if: env.RELEASE_PRODUCT != 'metacodes'
         shell: cmd
@@ -700,6 +703,13 @@ jobs:
               exit 1
             fi
           done
+          if [ "$RELEASE_PRODUCT" = agentcore ]; then
+            base_archive="metacodes_base-${RELEASE_REF#agentcore-v}.tar.gz"
+            if [[ ! -f "$RUNNER_TEMP/dist/$base_archive" ]]; then
+              echo "::error::Missing release archive: $base_archive"
+              exit 1
+            fi
+          fi
       # Refuses a development version, a package around another library, a
       # version or ABI that disagrees anywhere, and any asset whose name a
       # published release already holds with other bytes.

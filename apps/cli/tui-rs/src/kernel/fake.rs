@@ -76,6 +76,7 @@ pub struct Script {
     pub pace: Option<Pace>,
     pub cycle: bool,
     pub startup: Option<Duration>,
+    pub refuse_new_session: Option<String>,
 }
 
 impl Script {
@@ -83,6 +84,7 @@ impl Script {
         let mut steps = Vec::new();
         let mut pace = None;
         let mut startup = None;
+        let mut refuse_new_session = None;
         for (no, raw) in source.lines().enumerate() {
             let line = raw.trim_end_matches('\r');
             if line.trim().is_empty() || line.starts_with('#') {
@@ -98,6 +100,10 @@ impl Script {
                 "startup" => {
                     let ms = rest.trim().parse().map_err(|_| err("bad startup"))?;
                     startup = Some(Duration::from_millis(ms));
+                    continue;
+                }
+                "refuse-new-session" => {
+                    refuse_new_session = Some(unescape(rest));
                     continue;
                 }
                 "user" => Step::User(unescape(rest)),
@@ -182,6 +188,7 @@ impl Script {
             pace,
             cycle: false,
             startup,
+            refuse_new_session,
         })
     }
 
@@ -191,6 +198,7 @@ impl Script {
             pace: None,
             cycle: false,
             startup: None,
+            refuse_new_session: None,
         });
         script.cycle = true;
         script
@@ -271,7 +279,12 @@ pub struct FakeKernel {
     pub cancelled: Vec<String>,
     pub background_shells: usize,
     pub due: Vec<String>,
+    pub wakeup: Result<super::Wakeup, String>,
+    pub refuse_wakeup_cancel: Option<String>,
+    pub cancelled_wakeups: Vec<String>,
     pub refreshes: usize,
+    pub refresh_under_way: bool,
+    pub offers_asked: u64,
     pub unbound_marks: Vec<String>,
     pub refreshed_offers: Option<String>,
     pub listing: FakeListing,
@@ -296,6 +309,7 @@ pub struct FakeKernel {
     pub refuse_selection: Option<String>,
     pub unbound: Option<String>,
     pub rebinds: Vec<(String, Option<String>, Option<String>)>,
+    pub route: Option<crate::route::RouteSummary>,
     pub refuse_rebind: Option<String>,
     pub refuse_adopt: Option<String>,
     next_input_id: u64,
@@ -318,6 +332,7 @@ pub struct FakeKernel {
 
 impl FakeKernel {
     pub fn new(script: Script, pace: Pace, sink: KernelSink) -> Self {
+        let refuse_new_session = script.refuse_new_session.clone();
         let mut kernel = Self {
             script,
             next: 0,
@@ -344,7 +359,12 @@ impl FakeKernel {
             cancelled: Vec::new(),
             background_shells: 0,
             due: Vec::new(),
+            wakeup: Ok(super::Wakeup::Absent),
+            refuse_wakeup_cancel: None,
+            cancelled_wakeups: Vec::new(),
             refreshes: 0,
+            refresh_under_way: false,
+            offers_asked: 0,
             unbound_marks: Vec::new(),
             refreshed_offers: None,
             listing: FakeListing::NoKey,
@@ -355,7 +375,7 @@ impl FakeKernel {
             readiness: super::ReadinessCheck::Unsupported,
             offers_error: "Unsupported".to_string(),
             refuse_run: None,
-            refuse_new_session: None,
+            refuse_new_session,
             refuse_cancel: None,
             refuse_agent_output: None,
             refuse_mode: None,
@@ -369,6 +389,7 @@ impl FakeKernel {
             refuse_selection: None,
             unbound: None,
             rebinds: Vec::new(),
+            route: None,
             refuse_rebind: None,
             refuse_adopt: None,
             next_input_id: 1,
@@ -967,6 +988,25 @@ impl Kernel for FakeKernel {
         Ok(vec![self.due.remove(0)])
     }
 
+    fn pending_wakeup(&mut self) -> Result<super::Wakeup, String> {
+        if self.run_active {
+            return Ok(super::Wakeup::Unlisted);
+        }
+        self.wakeup.clone()
+    }
+
+    fn cancel_wakeup(&mut self, wakeup: &super::ScheduledWakeup) -> Result<(), String> {
+        if self.run_active {
+            return Err("Busy".to_string());
+        }
+        if let Some(why) = &self.refuse_wakeup_cancel {
+            return Err(why.clone());
+        }
+        self.cancelled_wakeups.push(wakeup.id.clone());
+        self.wakeup = Ok(super::Wakeup::Absent);
+        Ok(())
+    }
+
     fn kill_background_shells(&mut self) -> Result<usize, String> {
         Ok(std::mem::take(&mut self.background_shells))
     }
@@ -995,8 +1035,13 @@ impl Kernel for FakeKernel {
         }
     }
 
-    fn refresh_offers(&mut self) -> Result<(), String> {
+    fn refresh_offers(&mut self) -> Result<super::OffersAsk, String> {
         self.refreshes += 1;
+        if self.refresh_under_way && self.offers_asked > 0 {
+            return Ok(super::OffersAsk(self.offers_asked));
+        }
+        self.offers_asked += 1;
+        let ask = super::OffersAsk(self.offers_asked);
         let listed = match (
             &self.refreshed_offers,
             self.json.get(&super::Slot::Offers),
@@ -1010,8 +1055,8 @@ impl Kernel for FakeKernel {
         if let (Some(json), Ok(_)) = (&self.refreshed_offers, &listed) {
             self.offers = Some(json.clone());
         }
-        self.send(KernelMsg::OffersRefreshed(listed));
-        Ok(())
+        self.send(KernelMsg::OffersRefreshed { ask, listed });
+        Ok(ask)
     }
 
     fn cancel_agent(&mut self, id: &str) -> Result<(), String> {
@@ -1032,6 +1077,10 @@ impl Kernel for FakeKernel {
 
     fn current_offer(&self) -> Option<String> {
         self.offer_in_use.clone()
+    }
+
+    fn route_summary(&self) -> Option<crate::route::RouteSummary> {
+        self.route.clone()
     }
 
     fn select_offer(&mut self, commit: &crate::app::model_picker::Commit) -> Result<(), String> {

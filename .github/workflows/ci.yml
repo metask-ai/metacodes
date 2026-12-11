@@ -126,8 +126,6 @@ jobs:
       product: ${{ steps.decide.outputs.product }}
       release: ${{ steps.decide.outputs.release }}
       offline_eval: ${{ steps.decide.outputs.offline_eval }}
-      bench_tests: ${{ steps.decide.outputs.bench_tests }}
-      bench_smoke: ${{ steps.decide.outputs.bench_smoke }}
       replay: ${{ steps.decide.outputs.replay }}
       packages: ${{ steps.decide.outputs.packages }}
       package_tests: ${{ steps.decide.outputs.package_tests }}
@@ -179,7 +177,7 @@ jobs:
   runner-plan:
     name: Runner plan
     needs: [release-fast-path, scope]
-    if: ${{ !cancelled() && needs.scope.outputs.scope != 'bench' }}
+    if: ${{ !cancelled() }}
     timeout-minutes: 5
     runs-on: ubuntu-latest
     outputs:
@@ -239,8 +237,8 @@ jobs:
     needs: [release-fast-path, scope]
     # A failed decision leaves FAST_PATH and SUITES empty: run in full rather
     # than skip.
-    if: ${{ !cancelled() && needs.scope.outputs.scope != 'bench' }}
-    env: &posix-gate-env
+    if: ${{ !cancelled() }}
+    env:
       FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
       # 'false' only for a documentation-only change: the steps that also run
       # then are the checkout, the version state gate and the documentation
@@ -258,7 +256,6 @@ jobs:
       PRODUCT: ${{ needs.scope.outputs.product }}
       RELEASE: ${{ needs.scope.outputs.release }}
       OFFLINE_EVAL: ${{ needs.scope.outputs.offline_eval }}
-      BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
       METACODES_TEST_SKIP_FILES: ${{ needs.scope.outputs.skip_tests }}
       METACODES_TEST_SELECTION: ${{ needs.scope.outputs.test_selection }}
@@ -798,10 +795,10 @@ jobs:
         if: matrix.checks && env.FAST_PATH != 'true'
         run: python3 -m unittest scripts.tests.test_gate_manifest -v
       - name: Install linters
-        if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && (env.SUITES != 'false' || env.BENCH_TESTS == 'true')
+        if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false'
         run: python3 -m pip install --break-system-packages -r requirements-lint.txt
       - name: Lint
-        if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && (env.SUITES != 'false' || env.BENCH_TESTS == 'true')
+        if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false'
         run: python3 scripts/lint.py
       - name: Lint unit tests
         if: matrix.checks && runner.os == 'Linux' && env.FAST_PATH != 'true' && env.SUITES != 'false'
@@ -824,6 +821,9 @@ jobs:
       - name: Python floor unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
         run: python3 -m unittest scripts.tests.test_python_floor -v
+      - name: Apple Terminal key probe unit tests
+        if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
+        run: python3 -m unittest scripts.tests.test_apple_terminal_keys -v
       # scripts/build_project_rule.py's own suite: no workflow ran it before
       # test_gate_manifest.py started requiring every scripts/tests module
       # to run somewhere.
@@ -892,57 +892,6 @@ jobs:
           path: .zig-cache
           key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-gates-${{ matrix.leg }}-run-${{ github.run_id }}-${{ github.run_attempt }}
 
-  bench-checks:
-    name: Repository checks (${{ matrix.runner }})
-    needs: [release-fast-path, scope]
-    if: needs.scope.outputs.scope == 'bench'
-    strategy:
-      fail-fast: false
-      matrix:
-        units: [false]
-        product: [false]
-        release: [false]
-        checks: [true]
-        leg: [checks]
-        runner: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 15
-    env: *posix-gate-env
-    steps: *gates-steps
-
-  bench:
-    name: Bench (${{ matrix.runner }})
-    needs: [release-fast-path, scope]
-    if: ${{ !cancelled() && needs.release-fast-path.outputs.fast != 'true' && needs.scope.outputs.bench_tests != 'false' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    env:
-      PYTHON: ${{ matrix.runner == 'windows-latest' && 'python' || 'python3' }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-      - name: Normalize Windows checkout
-        if: runner.os == 'Windows'
-        shell: cmd
-        run: |
-          git config core.autocrlf false && git rm -q --cached -r . && git reset -q --hard || exit /b 1
-          git ls-files --eol | findstr /R "w/crlf w/mixed" && exit /b 1
-          exit /b 0
-      - name: Install Python development dependencies
-        shell: bash
-        run: '"$PYTHON" -m pip install --break-system-packages -r requirements-dev.txt'
-      - name: Bench unit suites
-        shell: bash
-        run: '"$PYTHON" -m unittest scripts.tests.test_bench_feature_contract scripts.tests.test_bench_boundary_discipline && "$PYTHON" bench/tests/run.py --jobs 4 -v'
-      - name: Bench CLI smoke
-        if: runner.os != 'Windows' && needs.scope.outputs.bench_smoke != 'false'
-        run: python3 bench/bench_cli_smoke.py
-
   # The same steps (the YAML alias of `gates-linux`'s list) on three hosted
   # macOS runners: units and integration with the checks, product, and
   # release. Each waits on its own LLVM builds (the integration suite on the
@@ -973,7 +922,7 @@ jobs:
             release: true
     runs-on: ${{ !matrix.checks && (needs.release-fast-path.outputs.fast == 'true' || needs.scope.outputs.suites == 'false') && 'ubuntu-latest' || 'macos-latest' }}
     needs: [release-fast-path, scope, runner-plan, gates-macos-watch]
-    if: ${{ !cancelled() && needs.scope.outputs.scope != 'bench' && (needs.runner-plan.outputs.macos_mode != 'self-hosted' || needs.gates-macos-watch.outputs.fallback == 'true') }}
+    if: ${{ !cancelled() && (needs.runner-plan.outputs.macos_mode != 'self-hosted' || needs.gates-macos-watch.outputs.fallback == 'true') }}
     env:
       FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
       SUITES: ${{ needs.scope.outputs.suites }}
@@ -984,7 +933,6 @@ jobs:
       PRODUCT: ${{ needs.scope.outputs.product }}
       RELEASE: ${{ needs.scope.outputs.release }}
       OFFLINE_EVAL: ${{ needs.scope.outputs.offline_eval }}
-      BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
       METACODES_TEST_SKIP_FILES: ${{ needs.scope.outputs.skip_tests }}
       METACODES_TEST_SELECTION: ${{ needs.scope.outputs.test_selection }}
@@ -1029,7 +977,6 @@ jobs:
       PRODUCT: ${{ needs.scope.outputs.product }}
       RELEASE: ${{ needs.scope.outputs.release }}
       OFFLINE_EVAL: ${{ needs.scope.outputs.offline_eval }}
-      BENCH_TESTS: ${{ needs.scope.outputs.bench_tests }}
       PACKAGE_TESTS: ${{ needs.scope.outputs.package_tests }}
       METACODES_TEST_SKIP_FILES: ${{ needs.scope.outputs.skip_tests }}
       METACODES_TEST_SELECTION: ${{ needs.scope.outputs.test_selection }}
@@ -1084,7 +1031,7 @@ jobs:
     # without holding documentation-only PRs.
     # With nothing to run, `sdk-bindings-macos` reports from Linux.
     needs: scope
-    if: ${{ !cancelled() && needs.scope.outputs.scope != 'bench' }}
+    if: ${{ !cancelled() }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -1119,6 +1066,20 @@ jobs:
           path: .zig-cache
           key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
           restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
+      - name: Restore Lean toolchain and build products
+        if: env.WARM_CACHE != 'true' && env.SDK != 'false'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            control-plane/lean/.lake
+          key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('control-plane/lean/lean-toolchain', 'control-plane/lean/lakefile.toml', 'control-plane/lean/lake-manifest.json', 'control-plane/lean/**/*.lean') }}
+          restore-keys: |
+            lean-${{ runner.os }}-${{ runner.arch }}-
+      - name: Install pinned elan
+        if: env.SDK != 'false'
+        shell: bash
+        run: bash scripts/ci/install-elan.sh
       - name: SDK bindings
         if: env.SDK != 'false'
         shell: bash
@@ -1133,7 +1094,7 @@ jobs:
   sdk-bindings-macos:
     name: SDK bindings (macOS) / hosted
     needs: [scope, runner-plan, gates-macos-watch]
-    if: ${{ !cancelled() && needs.scope.outputs.scope != 'bench' && (needs.runner-plan.outputs.macos_mode != 'self-hosted' || needs.gates-macos-watch.outputs.fallback == 'true') }}
+    if: ${{ !cancelled() && (needs.runner-plan.outputs.macos_mode != 'self-hosted' || needs.gates-macos-watch.outputs.fallback == 'true') }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -1295,7 +1256,7 @@ jobs:
     needs: [release-fast-path, scope, runner-plan, windows-gates-watch]
     # A failed decision leaves FAST_PATH and SUITES empty: run in full rather
     # than skip.
-    if: ${{ !cancelled() && needs.scope.outputs.scope != 'bench' && (needs.runner-plan.outputs.windows_mode != 'self-hosted' || needs.windows-gates-watch.outputs.fallback == 'true') }}
+    if: ${{ !cancelled() && (needs.runner-plan.outputs.windows_mode != 'self-hosted' || needs.windows-gates-watch.outputs.fallback == 'true') }}
     env:
       FAST_PATH: ${{ needs.release-fast-path.outputs.fast }}
       # 'false' only for a documentation-only change; the version state gate
@@ -1654,7 +1615,7 @@ jobs:
   # the same way so that it can become required.
   gates-linux-result:
     name: Gates (Linux)
-    needs: [release-fast-path, scope, gates-linux, test-ids, bench, bench-checks]
+    needs: [release-fast-path, scope, gates-linux, test-ids]
     if: ${{ always() }}
     timeout-minutes: 5
     runs-on: ubuntu-latest
@@ -1665,13 +1626,9 @@ jobs:
           VERDICT: |
             .scope.outputs as $s | .["release-fast-path"].outputs.fast as $fast |
             .scope.result == "success" and .["release-fast-path"].result == "success" and
-            ([$fast, $s.suites, $s.sdk, $s.tty, $s.bench_tests, $s.bench_smoke] | all(. == "true" or . == "false")) and
+            ([$fast, $s.suites, $s.sdk, $s.tty] | all(. == "true" or . == "false")) and
             ($s.scope | type == "string" and length > 0) and
-            (.bench.result == (if $fast == "false" and $s.bench_tests == "true" then "success" else "skipped" end)) and
-            (if $s.scope == "bench" then
-              $s.suites == "false" and $s.tty == "false" and $s.sdk == "false" and $s.bench_tests == "true" and
-              .["gates-linux"].result == "skipped" and .["bench-checks"].result == "success"
-            else .["gates-linux"].result == "success" and .["bench-checks"].result == "skipped" end) and
+            .["gates-linux"].result == "success" and
             (.["test-ids"].result == "success" or .["test-ids"].result == "skipped")
         run: jq -e "$VERDICT" <<< "$NEEDS"
 
@@ -1872,7 +1829,7 @@ jobs:
     name: Full PR evidence
     # macOS and Windows through their result jobs: the pool job or the hosted
     # legs, wherever the gates ran (§6).
-    needs: [release-fast-path, scope, bench, gates-linux-result, gates-macos-result, gates-windows-result, tty-linux, tty-windows, sdk-bindings, sdk-bindings-macos-result]
+    needs: [release-fast-path, scope, gates-linux-result, gates-macos-result, gates-windows-result, tty-linux, tty-windows, sdk-bindings, sdk-bindings-macos-result]
     if: ${{ always() && github.event_name == 'pull_request' && needs.scope.outputs.scope == 'full' && needs.release-fast-path.outputs.fast == 'false' }}
     timeout-minutes: 5
     runs-on: ubuntu-latest
@@ -1880,7 +1837,7 @@ jobs:
       - name: Every full-suite job passed
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: echo "$NEEDS" | jq -e 'length == 10 and all(.[]; .result == "success")' > /dev/null
+        run: echo "$NEEDS" | jq -e 'length == 9 and all(.[]; .result == "success")' > /dev/null
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 2

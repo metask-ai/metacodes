@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 
+from screen import Screen, str_width
 from tty_driver import READY, case_tmpdir, run
 
 try:
@@ -28,6 +29,8 @@ except Exception:  # noqa: BLE001
         pass
 
 PLACEHOLDER = 'Try "fix typecheck errors"'.encode()
+LEAD = "  suggestion: explain or improve "
+WIDE_NAME = "这是一个放不进八十列终端一行里的很长很长的中文文件名称.md"
 
 
 def _need_git():
@@ -57,16 +60,31 @@ def _git_waits_at(repo):
     return True
 
 
-def _one_commit_repo():
-    """A repository whose last commit touched src/recent_change.zig."""
+def _one_commit_repo(path="src/recent_change.zig"):
+    """A repository whose last commit touched `path`, and whose git has answered the
+    REPL's own call once: a cold Xcode shim (macOS) answers in time only once it has
+    run to the end."""
     repo = case_tmpdir("cc-tty-git-answers-")
-    os.makedirs(os.path.join(repo, "src"))
-    with open(os.path.join(repo, "src", "recent_change.zig"), "w", encoding="utf-8") as f:
+    file = os.path.join(repo, *path.split("/"))
+    os.makedirs(os.path.dirname(file), exist_ok=True)
+    with open(file, "w", encoding="utf-8") as f:
         f.write("// one\n")
     git = ["git", "-C", repo, "-c", "user.name=tty", "-c", "user.email=tty@example.invalid"]
     for args in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "one"]):
         subprocess.run(git + args, check=True, capture_output=True)
+    subprocess.run(["/usr/bin/env", "git", "-c", "core.quotePath=false", "log", "-1",
+                    "--name-only", "--pretty=format:"], cwd=repo, env={}, capture_output=True)
     return repo
+
+
+def _suggestion_rows(bin_path, path, cols=80):
+    raw = run(bin_path, [READY], cwd=_one_commit_repo(path), term_size=(24, cols))
+    screen = Screen(24, cols, autowrap=True)
+    screen.feed(raw)
+    rows = [screen.line_text(r).rstrip() for r in range(24)]
+    at = next((r for r, text in enumerate(rows) if text.startswith(LEAD)), None)
+    assert at is not None, "the suggestion is missing"
+    return raw, rows[at], rows[at + 1]
 
 
 def _start(bin_path, cwd, events=()):
@@ -108,11 +126,56 @@ def test_a_git_still_waiting_is_stopped_when_the_repl_ends(bin_path):
 
 def test_a_git_that_answers_in_time_still_gives_the_suggestion(bin_path):
     _need_git()
-    repo = _one_commit_repo()
-    # The REPL's own call, once, beforehand: a cold Xcode shim (macOS) answers in time
-    # only once it has run to the end.
-    subprocess.run(["/usr/bin/env", "git", "log", "-1", "--name-only", "--pretty=format:"],
-                   cwd=repo, env={}, capture_output=True)
-    raw, _ = _start(bin_path, repo)
+    raw, _ = _start(bin_path, _one_commit_repo())
     assert b"suggestion: explain or improve src/recent_change.zig" in raw, \
         "the suggestion from git's answer is missing"
+
+
+def test_a_path_that_fits_the_row_is_printed_whole(bin_path):
+    _need_git()
+    raw, row, below = _suggestion_rows(bin_path, "src/recent_change.zig")
+    assert b"\x1b[2m  suggestion: explain or improve src/recent_change.zig\x1b[0m\r\n\r\n" in raw, \
+        "a path that fits is no longer printed as it was"
+    assert (row, below) == (LEAD + "src/recent_change.zig", ""), (row, below)
+
+
+def test_a_path_wider_than_the_row_gives_the_file_name_alone(bin_path):
+    _need_git()
+    path = "apps/cli/src/app/terminal_setup/apple_terminal.zig"
+    assert len(LEAD + path) > 80
+    _, row, below = _suggestion_rows(bin_path, path)
+    assert below == "", f"the suggestion wrapped onto a second row: {row!r} / {below!r}"
+    assert row == LEAD + "apple_terminal.zig", row
+
+
+def test_a_file_name_wider_than_the_row_is_cut_with_an_ellipsis(bin_path):
+    _need_git()
+    name = "a_file_name_far_too_long_for_one_row_of_an_eighty_column_terminal.zig"
+    assert len(LEAD + name) > 80
+    _, row, below = _suggestion_rows(bin_path, "notes/" + name)
+    assert below == "", f"the suggestion wrapped onto a second row: {row!r} / {below!r}"
+    assert row == LEAD + name[:45] + "…", row
+    assert len(row) == 79, len(row)
+
+
+def test_a_chinese_path_that_fits_the_row_is_printed_as_its_text(bin_path):
+    _need_git()
+    _, row, below = _suggestion_rows(bin_path, "文档/说明.md")
+    assert (row, below) == (LEAD + "文档/说明.md", ""), (row, below)
+
+
+def test_a_long_chinese_file_name_is_cut_by_columns_on_one_row(bin_path):
+    _need_git()
+    assert str_width(LEAD + "笔记/" + WIDE_NAME) > 80
+    _, row, below = _suggestion_rows(bin_path, "笔记/" + WIDE_NAME)
+    assert below == "", f"the suggestion wrapped onto a second row: {row!r} / {below!r}"
+    assert "\\" not in row, f"the row shows git's escapes: {row!r}"
+    assert row == LEAD + WIDE_NAME[:22] + "…", row
+    assert str_width(row) == 78, str_width(row)
+
+
+def test_a_path_git_still_quotes_gives_its_file_name_and_whole_escapes(bin_path):
+    _need_git()
+    _, row, below = _suggestion_rows(bin_path, "notes/x" + "\t" * 30 + ".zig")
+    assert below == "", f"the suggestion wrapped onto a second row: {row!r} / {below!r}"
+    assert row == LEAD + '"x' + "\\t" * 21 + "…", row

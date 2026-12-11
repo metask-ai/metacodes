@@ -83,6 +83,7 @@ impl Route {
         RouteSummary {
             provider: self.provider.clone(),
             provider_name: self.provider_name.clone(),
+            channel: self.channel.clone(),
             offer_id: self.offer_id.clone(),
             model: self.model.clone(),
             endpoint: self.base_url.clone(),
@@ -96,6 +97,7 @@ impl Route {
 pub struct RouteSummary {
     pub provider: String,
     pub provider_name: String,
+    pub channel: String,
     pub offer_id: Option<String>,
     pub model: String,
     pub endpoint: String,

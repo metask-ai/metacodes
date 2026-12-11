@@ -160,6 +160,20 @@ pub fn run(
     json_output: bool,
     model_error_out: ?*?@import("metacodes-internal").api.model_error.Detail,
 ) !u8 {
+    if (app.transcript_conflict) |conflict| {
+        const session_lock = @import("metacodes-internal").core.session_lock;
+        var msg_buf: [256]u8 = undefined;
+        std.debug.print("error: {s}\n", .{session_lock.describeConflict(&msg_buf, conflict)});
+        return 1;
+    }
+    if (app.transcript_format_unsupported) |msg| {
+        std.debug.print("error: {s}\n", .{msg});
+        return 1;
+    }
+    if (app.transcript_meta_error) |err| {
+        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), @errorName(err) });
+        return 1;
+    }
     const trimmed = std.mem.trim(u8, prompt, " \t\r\n");
     if (trimmed.len == 0 and images == null) {
         std.debug.print("error: empty prompt\n", .{});
@@ -687,15 +701,31 @@ pub fn resumeSuspended(
     response_json: []const u8,
     json_output: bool,
 ) !u8 {
+    if (app.transcript_conflict) |conflict| {
+        const session_lock = @import("metacodes-internal").core.session_lock;
+        var msg_buf: [256]u8 = undefined;
+        std.debug.print("error: {s}\n", .{session_lock.describeConflict(&msg_buf, conflict)});
+        return 1;
+    }
+    if (app.transcript_format_unsupported) |msg| {
+        std.debug.print("error: {s}\n", .{msg});
+        return 1;
+    }
+    if (app.transcript_meta_error) |err| {
+        std.debug.print("error: cannot open session {s}: {s}\n", .{ app.session_id.asSlice(), @errorName(err) });
+        return 1;
+    }
     const previous_no_interactive = enterNonInteractivePermissionBoundary(&app.permission_ctx);
     defer restoreInteractivePermissionBoundary(&app.permission_ctx, previous_no_interactive);
 
     const suspend_state = @import("metacodes-internal").core.suspend_state;
     const transcript = @import("metacodes-internal").core.transcript;
-    const dir = app.sessionDir() orelse {
+    const writer = if (app.transcript_writer) |*w| w else {
         std.debug.print("error: resuming needs a session directory (--session, or a saved transcript)\n", .{});
         return 1;
     };
+
+    const dir = writer.dir;
 
     // 读挂起点(tool_use_id/kind/completed_results)。缺 suspend.json = 无挂起可恢复。
     const state = suspend_state.read(dir, allocator) catch |e| {
@@ -706,7 +736,7 @@ pub fn resumeSuspended(
 
     // 重建对话(挂起前的完整历史;transcript 是持久真相)。app.conversation 由 init 已建空,
     // loadTranscript 追加历史消息。
-    transcript.loadTranscript(&app.conversation, dir, allocator) catch |e| {
+    transcript.loadTranscriptForResume(&app.conversation, dir, allocator, &writer.session_lock) catch |e| {
         // 同 REPL:撤回的 document 块要给出可行动的提示,而不是一个错误名。
         // loadTranscript 是原子的,失败时 app.conversation 仍是空的。
         if (e == error.WithdrawnDocumentBlock) {
@@ -715,6 +745,15 @@ pub fn resumeSuspended(
                     "first-class document input; it cannot be resumed by this build\n",
                 .{},
             );
+        } else if (e == error.UnsupportedTranscriptFormat) {
+            const info: transcript.FormatInfo = transcript.readFormatInfo(dir, allocator) catch .{ .format_version = transcript.FORMAT_VERSION + 1 };
+            defer info.deinit(allocator);
+            if (transcript.formatUnsupportedDiagnostic(allocator, info)) |msg| {
+                defer allocator.free(msg);
+                std.debug.print("error: {s}\n", .{msg});
+            } else |_| {
+                std.debug.print("error: saved session uses a newer format version than this build supports; upgrade before continuing\n", .{});
+            }
         } else {
             std.debug.print("error: could not load the transcript ({s})\n", .{@errorName(e)});
         }

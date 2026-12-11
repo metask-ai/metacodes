@@ -2,6 +2,7 @@ use ratatui::style::Style;
 use ratatui::text::Span;
 use unicode_width::UnicodeWidthStr;
 
+use super::suggestion;
 use super::tool_card;
 use crate::text::markdown;
 use crate::text::markdown::Spans;
@@ -25,6 +26,7 @@ pub enum CellKind {
     ResultDim,
     ResultDanger,
     Lines,
+    Suggestion,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +158,7 @@ impl Cell {
             CellKind::ResultDim => gutter(&self.text, theme::dim()),
             CellKind::ResultDanger => gutter(&self.text, theme::danger()),
             CellKind::Lines => self.lines.clone(),
+            CellKind::Suggestion => suggestion::lines(&self.text, width),
             CellKind::Tool => self.tool_lines(width),
             CellKind::Banner => self.banner_lines(width),
         }

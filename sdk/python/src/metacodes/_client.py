@@ -10,9 +10,20 @@ import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, TypedDict, Union
 
 from . import _native as n
+
+
+class _ModelCapabilityName(TypedDict):
+    model: str
+
+
+class ModelCapability(_ModelCapabilityName, total=False):
+    image_input: bool
+    max_input_tokens: int
+    max_tokens: int
+
 
 DEFAULT_TOOLS = ("Read",)
 # The CLI agent loop's own default (packages/coding/src/core/agent_loop.zig Options.max_turns).
@@ -332,9 +343,18 @@ class Runtime:
         host_tools: Sequence[Tool] = (),
         library: Optional[str] = None,
         preview: bool = False,
+        sessions_dir: Optional[Union[str, os.PathLike[str]]] = None,
     ) -> None:
         if not isinstance(preview, bool):
             raise TypeError("preview must be a boolean")
+        resolved_sessions_dir: Optional[str] = None
+        if sessions_dir is not None:
+            if isinstance(sessions_dir, os.PathLike):
+                sessions_dir = os.fspath(sessions_dir)
+            if not isinstance(sessions_dir, str):
+                raise TypeError("sessions_dir must be a string or path")
+            if sessions_dir:
+                resolved_sessions_dir = str(Path(sessions_dir).resolve())
         tools = tuple(dict.fromkeys((*tools, "ExecuteCode"))) if preview else tools
         unknown = [name for name in tools if name not in n.BUILTIN_TOOLS]
         if unknown:
@@ -371,6 +391,10 @@ class Runtime:
             array = self._arena.keep((n.HostTool * len(tool_structs))(*tool_structs))
             config.host_tools = array
             config.host_tool_count = len(tool_structs)
+        if resolved_sessions_dir is not None:
+            settings = n.RuntimeSettings(struct_size=ctypes.sizeof(n.RuntimeSettings))
+            settings.sessions_dir = self._arena.view(resolved_sessions_dir)
+            config.settings = ctypes.pointer(self._arena.keep(settings))
         handle = ctypes.c_void_p()
         diagnostic = n.OwnedBytes()
         status = self._lib.api.runtime.contents.create(
@@ -522,6 +546,35 @@ class _ConstraintBridge:
             return 2
 
 
+def _model_capabilities(arena: n.ViewArena, entries: Sequence[ModelCapability]):
+    if len(entries) > n.MAX_MODEL_CAPABILITIES:
+        raise ValueError("model_capabilities allows up to %d models" % n.MAX_MODEL_CAPABILITIES)
+    models = arena.keep((n.ModelCapability * len(entries))())
+    for target, source in zip(models, entries):
+        model = source.get("model")
+        if not isinstance(model, str) or not model:
+            raise TypeError("model must be a non-empty string")
+        target.struct_size = ctypes.sizeof(n.ModelCapability)
+        target.model = arena.view(model)
+        if "image_input" in source:
+            if type(source["image_input"]) is not bool:
+                raise TypeError("image_input must be a bool")
+            target.image_input_code = n.CAPABILITY_SUPPORTED if source["image_input"] else n.CAPABILITY_UNSUPPORTED
+        input_limit = source.get("max_input_tokens", 0)
+        output_limit = source.get("max_tokens", 0)
+        for limit in (input_limit, output_limit):
+            if type(limit) is not int or not 0 <= limit < (1 << 32):
+                raise ValueError("model token limits must be unsigned 32-bit integers")
+        if input_limit or output_limit:
+            profile = n.ModelProfile(
+                struct_size=ctypes.sizeof(n.ModelProfile), max_input_tokens=input_limit, max_tokens=output_limit
+            )
+            target.profile = ctypes.pointer(arena.keep(profile))
+        elif not target.image_input_code:
+            raise ValueError("model capability requires image_input or a nonzero token limit")
+    return models, len(models)
+
+
 class Session:
     """One agent conversation. Runs are synchronous and one at a time.
 
@@ -549,6 +602,7 @@ class Session:
         workspace_home: Optional[str] = None,
         new_session_id: str = "",
         initial_goal_json: str = "",
+        persist_transcript: bool = False,
         diagnostic_events: bool = False,
         extended_events: bool = False,
         has_pending_input: Optional[Callable[[Dict[str, Any]], bool]] = None,
@@ -559,9 +613,12 @@ class Session:
         allow: Sequence[str] = (),
         ask: Sequence[str] = (),
         deny: Sequence[str] = (),
+        model_capabilities: Sequence[ModelCapability] = (),
         on_event: Optional[Callable[[Dict[str, Any]], None]] = None,
         on_ui_request: Optional[Callable[[UiRequest], Optional[Dict[str, Any]]]] = None,
     ) -> None:
+        if not isinstance(persist_transcript, bool):
+            raise TypeError("persist_transcript must be a boolean")
         if not isinstance(diagnostic_events, bool) or not isinstance(extended_events, bool):
             raise TypeError("diagnostic_events and extended_events must be booleans")
         if has_pending_input is not None and not callable(has_pending_input):
@@ -631,10 +688,13 @@ class Session:
             rules.ask, rules.ask_count = arena.views(ask)
             rules.deny, rules.deny_count = arena.views(deny)
             host.permission_rules = ctypes.pointer(arena.keep(rules))
+        if model_capabilities:
+            host.model_capabilities, host.model_capability_count = _model_capabilities(arena, model_capabilities)
         config = n.SessionCreateConfig(struct_size=ctypes.sizeof(n.SessionCreateConfig))
         config.host = ctypes.pointer(host)
         config.model = arena.view(model)
         config.new_session_id = arena.view(new_session_id)
+        config.persist_transcript = 1 if persist_transcript else 0
 
         self._event_fn = n.OnEventFn(self._event)
         self._ui_fn = n.OnUiRequestFn(self._ui_request)
@@ -834,7 +894,7 @@ class Session:
             bridge = None
             if constraints is not None or request_gate is not None:
                 table = self._lib.api.session.contents
-                if table.struct_size < ctypes.sizeof(n.SessionApi) or not table.run_input_constrained:
+                if table.struct_size < 80 or not table.run_input_constrained:
                     raise RuntimeError("the AgentCore library has no per-Run constraints extension")
                 if constraints is not None and not isinstance(constraints, dict):
                     raise TypeError("constraints must be a dict")
@@ -921,6 +981,14 @@ class Session:
     def abort(self) -> None:
         """Ask the active Run to stop; it returns with stop_reason 'aborted'."""
         self._abort_active()
+
+    def abort_shell(self, operation_id: int) -> None:
+        table = self._lib.api.session.contents
+        if table.struct_size < 88 or not table.abort_shell:
+            raise RuntimeError("the AgentCore library has no shell abort extension")
+        diagnostic = n.OwnedBytes()
+        status = table.abort_shell(self._handle, int(operation_id), ctypes.byref(diagnostic))
+        self._lib.check("session.abort_shell", status, diagnostic)
 
     def submit(self, text: str) -> int:
         """Hand the active Run more user text; returns its acceptance sequence."""

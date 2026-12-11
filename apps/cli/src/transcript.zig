@@ -8,6 +8,7 @@ pub const Block = union(enum) {
     tool_use: struct { id: []const u8, name: []const u8, input: []const u8 },
     tool_result: struct { tool_use_id: []const u8, content: []const u8, is_error: bool },
     reasoning_item: struct { model: []const u8 },
+    unknown: []const u8,
 };
 
 pub const Message = struct {
@@ -74,7 +75,7 @@ pub const Snapshot = struct {
                 try messages.append(scratch, .{
                     .index = message.index,
                     .role = message.role,
-                    .origin = message.origin,
+                    .origin = if (std.mem.eql(u8, message.origin, "host")) .host else .participant,
                     .blocks = blocks,
                 });
             }
@@ -123,7 +124,7 @@ pub fn skillInvocationLine(arena: std.mem.Allocator, text: []const u8) error{Out
 }
 
 const RawBlock = struct {
-    type: enum { text, thinking, image, tool_use, tool_result, reasoning_item },
+    type: []const u8,
     text: ?[]const u8 = null,
     host_injected: ?bool = null,
     thinking: ?[]const u8 = null,
@@ -138,14 +139,25 @@ const RawBlock = struct {
     model: ?[]const u8 = null,
 
     fn decode(self: RawBlock) Error!Block {
-        return switch (self.type) {
-            .text => .{ .text = .{ .text = self.text orelse return error.InvalidTranscript, .host_injected = self.host_injected orelse return error.InvalidTranscript } },
-            .thinking => .{ .thinking = self.thinking orelse return error.InvalidTranscript },
-            .image => .{ .image = .{ .media_type = self.media_type orelse return error.InvalidTranscript, .data = self.data orelse return error.InvalidTranscript } },
-            .tool_use => .{ .tool_use = .{ .id = self.id orelse return error.InvalidTranscript, .name = self.name orelse return error.InvalidTranscript, .input = self.input orelse return error.InvalidTranscript } },
-            .tool_result => .{ .tool_result = .{ .tool_use_id = self.tool_use_id orelse return error.InvalidTranscript, .content = self.content orelse return error.InvalidTranscript, .is_error = self.is_error orelse return error.InvalidTranscript } },
-            .reasoning_item => .{ .reasoning_item = .{ .model = self.model orelse return error.InvalidTranscript } },
-        };
+        if (std.mem.eql(u8, self.type, "text")) {
+            return .{ .text = .{ .text = self.text orelse return error.InvalidTranscript, .host_injected = self.host_injected orelse return error.InvalidTranscript } };
+        }
+        if (std.mem.eql(u8, self.type, "thinking")) {
+            return .{ .thinking = self.thinking orelse return error.InvalidTranscript };
+        }
+        if (std.mem.eql(u8, self.type, "image")) {
+            return .{ .image = .{ .media_type = self.media_type orelse return error.InvalidTranscript, .data = self.data orelse return error.InvalidTranscript } };
+        }
+        if (std.mem.eql(u8, self.type, "tool_use")) {
+            return .{ .tool_use = .{ .id = self.id orelse return error.InvalidTranscript, .name = self.name orelse return error.InvalidTranscript, .input = self.input orelse return error.InvalidTranscript } };
+        }
+        if (std.mem.eql(u8, self.type, "tool_result")) {
+            return .{ .tool_result = .{ .tool_use_id = self.tool_use_id orelse return error.InvalidTranscript, .content = self.content orelse return error.InvalidTranscript, .is_error = self.is_error orelse return error.InvalidTranscript } };
+        }
+        if (std.mem.eql(u8, self.type, "reasoning_item")) {
+            return .{ .reasoning_item = .{ .model = self.model orelse return error.InvalidTranscript } };
+        }
+        return .{ .unknown = self.type };
     }
 };
 
@@ -159,7 +171,7 @@ const Page = struct {
     messages: []const struct {
         index: usize,
         role: @FieldType(Message, "role"),
-        origin: @FieldType(Message, "origin"),
+        origin: []const u8,
         blocks: []const RawBlock,
     },
 };
@@ -193,7 +205,7 @@ test "abi_session transcript rejects missing, repeated and changing pages" {
         .next_offset = 1,
         .compact_boundary = 0,
         .compact_summary = null,
-        .messages = &.{.{ .index = 0, .role = .user, .origin = .participant, .blocks = &.{} }},
+        .messages = &.{.{ .index = 0, .role = .user, .origin = "participant", .blocks = &.{} }},
     };
     try validatePage(null, first, "session", 0, 1);
     try a.expectError(error.InvalidTranscript, validatePage(first, first, "session", 1, 1));

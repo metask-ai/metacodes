@@ -84,7 +84,9 @@ test "L2 transcript: openExisting resume 续写不重复已刷盘消息" {
 
     // resume:openExisting(already_flushed=2),再追加 1 条,flush 只写新增
     try conv.appendText(.user, "msg B");
-    var w2 = transcript.Writer.openExisting(a, try a.dupe(u8, dir), "m", 2);
+    const w2_dir = try a.dupe(u8, dir);
+    errdefer a.free(w2_dir);
+    var w2 = try transcript.Writer.openExisting(a, w2_dir, "m", 2);
     w2.flush(&conv);
     w2.deinit();
 
@@ -145,11 +147,12 @@ test "L2 transcript: legacy invalid UTF-8 JSONL is repaired before resume" {
     const raw = "{\"role\":\"user\",\"blocks\":[{\"type\":\"text\",\"text\":\"prev\xe4`\"}]}\n";
     try std.testing.expectEqual(@as(isize, raw.len), pfs.write(fd, raw));
     _ = pfs.close(fd);
-    writer.deinit();
+    defer writer.deinit();
 
     var loaded = Conversation.init(a);
     defer loaded.deinit();
-    try transcript.loadTranscript(&loaded, dir, a);
+    try std.testing.expectError(error.SessionLockFailed, transcript.loadTranscriptForResume(&loaded, home, a, &writer.session_lock));
+    try transcript.loadTranscriptForResume(&loaded, dir, a, &writer.session_lock);
     try std.testing.expectEqualStrings("prev�`", firstText(loaded.messages.items[0]));
 
     // The repaired file is durable: a second load must not depend on the
@@ -213,11 +216,11 @@ test "L2 transcript: torn final JSONL record is atomically discarded" {
     try std.testing.expectEqual(@as(isize, complete.len), pfs.write(fd, complete));
     try std.testing.expectEqual(@as(isize, torn.len), pfs.write(fd, torn));
     _ = pfs.close(fd);
-    writer.deinit();
+    defer writer.deinit();
 
     var loaded = Conversation.init(a);
     defer loaded.deinit();
-    try transcript.loadTranscript(&loaded, dir, a);
+    try transcript.loadTranscriptForResume(&loaded, dir, a, &writer.session_lock);
     try std.testing.expectEqual(@as(usize, 1), loaded.len());
     try std.testing.expectEqualStrings("kept", firstText(loaded.messages.items[0]));
 
@@ -284,4 +287,251 @@ test "L2 transcript R2/F1回归: /retry 回卷后 flush 全量重写,resume 不�
     var pbuf: [512]u8 = undefined;
     pfs.unlinkPath((std.fmt.bufPrintZ(&pbuf, "{s}/transcript.jsonl", .{dir}) catch return).ptr) catch {};
     pfs.unlinkPath((std.fmt.bufPrintZ(&pbuf, "{s}/meta.json", .{dir}) catch return).ptr) catch {};
+}
+
+const FIXTURE_V1_LEGACY_META = @embedFile("../fixtures/saved_sessions/v1_legacy/meta.json");
+const FIXTURE_V1_LEGACY_TRANSCRIPT = @embedFile("../fixtures/saved_sessions/v1_legacy/transcript.jsonl");
+const FIXTURE_V1_EXT_META = @embedFile("../fixtures/saved_sessions/v1_extensions/meta.json");
+const FIXTURE_V1_EXT_TRANSCRIPT = @embedFile("../fixtures/saved_sessions/v1_extensions/transcript.jsonl");
+const FIXTURE_V2_FUTURE_META = @embedFile("../fixtures/saved_sessions/v2_future/meta.json");
+const FIXTURE_V2_FUTURE_TRANSCRIPT = @embedFile("../fixtures/saved_sessions/v2_future/transcript.jsonl");
+
+fn writeSessionFixture(a: std.mem.Allocator, dir: []const u8, meta_bytes: []const u8, transcript_bytes: []const u8) !void {
+    try cc.util_fs.mkdirParents(dir);
+    const meta_path = try std.fmt.allocPrintSentinel(a, "{s}/meta.json", .{dir}, 0);
+    defer a.free(meta_path);
+    const transcript_path = try std.fmt.allocPrintSentinel(a, "{s}/transcript.jsonl", .{dir}, 0);
+    defer a.free(transcript_path);
+    const mfd = pfs.open(meta_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(mfd >= 0);
+    defer _ = pfs.close(mfd);
+    try std.testing.expectEqual(@as(isize, @intCast(meta_bytes.len)), pfs.write(mfd, meta_bytes));
+    const tfd = pfs.open(transcript_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(tfd >= 0);
+    defer _ = pfs.close(tfd);
+    try std.testing.expectEqual(@as(isize, @intCast(transcript_bytes.len)), pfs.write(tfd, transcript_bytes));
+}
+
+fn readFileExact(a: std.mem.Allocator, dir: []const u8, name: []const u8) ![]u8 {
+    const path = try std.fmt.allocPrint(a, "{s}/{s}", .{ dir, name });
+    defer a.free(path);
+    return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, a, .limited(1024 * 1024));
+}
+
+fn countDirEntries(dir_path: []const u8) !usize {
+    var d = try std.Io.Dir.openDirAbsolute(std.testing.io, dir_path, .{ .iterate = true });
+    defer d.close(std.testing.io);
+    var it = d.iterate();
+    var count: usize = 0;
+    while (try it.next(std.testing.io)) |_| count += 1;
+    return count;
+}
+
+test "L2 saved-session contract: legacy pre-format_version fixture restores as format 1 and records version metadata on write" {
+    const a = std.testing.allocator;
+    var home_buf: [512]u8 = undefined;
+    const home = cc.util_fs.testing.perPidDir(&home_buf, "cc-zig-compat-legacy");
+    _ = pfs.mkdir(home.ptr, 0o755);
+    defer cc.util_fs.testing.rmrfBestEffort(home);
+
+    const cwd = "/compat/legacy-ws";
+    const sid = cc.session_id.SessionId.fromSlice("aa11bb22cc33dd44ee55ff66").?;
+    const dir = try transcript.sessionDir(a, .{ .path = home }, cwd, sid);
+    defer a.free(dir);
+    try writeSessionFixture(a, dir, FIXTURE_V1_LEGACY_META, FIXTURE_V1_LEGACY_TRANSCRIPT);
+
+    const info = try transcript.readFormatInfo(dir, a);
+    defer info.deinit(a);
+    try std.testing.expectEqual(@as(u32, 1), info.format_version);
+    try std.testing.expectEqualStrings("", info.writer_product);
+    try std.testing.expectEqualStrings("", info.kernel_version);
+
+    const listed = try transcript.listSessions(cwd, .{ .path = home }, a);
+    defer transcript.freeSessionList(listed, a);
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqual(@as(u32, 1), listed[0].format_version);
+    try std.testing.expectEqualStrings("Legacy saved session", listed[0].title);
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try transcript.loadTranscript(&conv, dir, a);
+    try std.testing.expectEqual(@as(usize, 4), conv.len());
+    try std.testing.expect(conv.messages.items[0].origin == .participant);
+    try std.testing.expect(conv.messages.items[2].origin == .host);
+    try std.testing.expectEqualStrings("Legacy answer ready", firstText(conv.messages.items[3]));
+
+    const writer_dir = try a.dupe(u8, dir);
+    var writer = try transcript.Writer.openExisting(a, writer_dir, "claude-sonnet-4-20250514", conv.len());
+    defer writer.deinit();
+    try conv.appendText(.user, "new turn after legacy restore");
+    writer.flush(&conv);
+
+    const updated_info = try transcript.readFormatInfo(dir, a);
+    defer updated_info.deinit(a);
+    try std.testing.expectEqual(transcript.FORMAT_VERSION, updated_info.format_version);
+    try std.testing.expectEqualStrings("metacodes", updated_info.writer_product);
+    try std.testing.expectEqualStrings(cc.version.semver, updated_info.kernel_version);
+
+    var reloaded = Conversation.init(a);
+    defer reloaded.deinit();
+    try transcript.loadTranscript(&reloaded, dir, a);
+    try std.testing.expectEqual(@as(usize, 5), reloaded.len());
+    try std.testing.expectEqualStrings("new turn after legacy restore", firstText(reloaded.messages.items[4]));
+}
+
+test "L2 saved-session contract: v1 extensions survive append, compaction, and rewind while provider projection filters unknown blocks" {
+    const a = std.testing.allocator;
+    var home_buf: [512]u8 = undefined;
+    const home = cc.util_fs.testing.perPidDir(&home_buf, "cc-zig-compat-ext");
+    _ = pfs.mkdir(home.ptr, 0o755);
+    defer cc.util_fs.testing.rmrfBestEffort(home);
+
+    const cwd = "/compat/ext-ws";
+    const sid = cc.session_id.SessionId.fromSlice("11223344556677889900aabb").?;
+    const dir = try transcript.sessionDir(a, .{ .path = home }, cwd, sid);
+    defer a.free(dir);
+    try writeSessionFixture(a, dir, FIXTURE_V1_EXT_META, FIXTURE_V1_EXT_TRANSCRIPT);
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try transcript.loadTranscript(&conv, dir, a);
+    try std.testing.expectEqual(@as(usize, 4), conv.len());
+    try std.testing.expectEqualStrings("automation_bot", conv.messages.items[1].unknown_origin);
+
+    var api_arena = std.heap.ArenaAllocator.init(a);
+    defer api_arena.deinit();
+    var api_msgs = std.ArrayList(cc.types_mod.ApiMessage).empty;
+    for (conv.messages.items) |m| try cc.kernel_loop.appendHistoryMessage(&api_msgs, api_arena.allocator(), m);
+    try std.testing.expectEqual(@as(usize, 4), api_msgs.items.len);
+    try std.testing.expectEqual(@as(usize, 1), api_msgs.items[0].content.len);
+    try std.testing.expectEqual(@as(usize, 1), api_msgs.items[1].content.len);
+    try std.testing.expectEqual(@as(usize, 1), api_msgs.items[3].content.len);
+
+    const writer_dir = try a.dupe(u8, dir);
+    var writer = try transcript.Writer.openExisting(a, writer_dir, "claude-sonnet-4-20250514", conv.len());
+    defer writer.deinit();
+
+    try conv.appendText(.user, "appended question");
+    try conv.appendText(.assistant, "appended answer");
+    writer.flush(&conv);
+
+    {
+        const raw_t = try readFileExact(a, dir, "transcript.jsonl");
+        defer a.free(raw_t);
+        const raw_m = try readFileExact(a, dir, "meta.json");
+        defer a.free(raw_m);
+        try std.testing.expect(std.mem.indexOf(u8, raw_m, "\"workspace_label\":\"demo-ws\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_m, "\"future_meta\":{\"flags\":[true,false],\"rev\":7}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_m, "\"writer_product\":\"metacodes\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_t, "\"trace_id\":\"tr-v1-01\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_t, "\"audio_clip\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_t, "\"citation\":{\"source\":\"doc.md\",\"line\":12}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_t, "\"origin\":\"automation_bot\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_t, "\"citation_card\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_t, "\"telemetry_badge\"") != null);
+    }
+
+    try conv.restoreCompactState(2, "compacted v1 summary");
+    writer.flush(&conv);
+
+    {
+        const raw_t = try readFileExact(a, dir, "transcript.jsonl");
+        defer a.free(raw_t);
+        const raw_m = try readFileExact(a, dir, "meta.json");
+        defer a.free(raw_m);
+        try std.testing.expect(std.mem.indexOf(u8, raw_m, "\"compact_boundary\":2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_m, "\"workspace_label\":\"demo-ws\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_m, "\"future_meta\":{\"flags\":[true,false],\"rev\":7}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_t, "\"audio_clip\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_t, "\"citation_card\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_t, "\"telemetry_badge\"") != null);
+    }
+
+    conv.rollbackForRetry(2);
+    try conv.appendText(.assistant, "rewound replacement");
+    writer.flush(&conv);
+
+    {
+        const raw_t = try readFileExact(a, dir, "transcript.jsonl");
+        defer a.free(raw_t);
+        const raw_m = try readFileExact(a, dir, "meta.json");
+        defer a.free(raw_m);
+        try std.testing.expect(std.mem.indexOf(u8, raw_m, "\"workspace_label\":\"demo-ws\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_m, "\"future_meta\":{\"flags\":[true,false],\"rev\":7}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_t, "\"trace_id\":\"tr-v1-01\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_t, "\"ext_tags\":[\"alpha\",\"beta\"]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_t, "\"citation\":{\"source\":\"doc.md\",\"line\":12}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_t, "\"audio_clip\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_t, "\"origin\":\"automation_bot\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_t, "\"citation_card\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_t, "\"server_hint\":{\"tier\":\"fast\"}") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_t, "\"client_seq\":2") != null);
+        try std.testing.expect(std.mem.indexOf(u8, raw_t, "\"telemetry_badge\"") == null);
+    }
+
+    var reloaded = Conversation.init(a);
+    defer reloaded.deinit();
+    try transcript.loadTranscript(&reloaded, dir, a);
+    try std.testing.expectEqual(@as(usize, 4), reloaded.len());
+    try std.testing.expectEqualStrings("automation_bot", reloaded.messages.items[1].unknown_origin);
+    try std.testing.expectEqualStrings("rewound replacement", firstText(reloaded.messages.items[3]));
+}
+
+test "L2 saved-session contract: future format_version allows list, read, and export while refusing write with zero disk mutations" {
+    const a = std.testing.allocator;
+    var home_buf: [512]u8 = undefined;
+    const home = cc.util_fs.testing.perPidDir(&home_buf, "cc-zig-compat-future");
+    _ = pfs.mkdir(home.ptr, 0o755);
+    defer cc.util_fs.testing.rmrfBestEffort(home);
+
+    const cwd = "/compat/future-ws";
+    const sid = cc.session_id.SessionId.fromSlice("fedcba9876543210fedcba98").?;
+    const dir = try transcript.sessionDir(a, .{ .path = home }, cwd, sid);
+    defer a.free(dir);
+    try writeSessionFixture(a, dir, FIXTURE_V2_FUTURE_META, FIXTURE_V2_FUTURE_TRANSCRIPT);
+
+    const listed = try transcript.listSessions(cwd, .{ .path = home }, a);
+    defer transcript.freeSessionList(listed, a);
+    try std.testing.expectEqual(@as(usize, 1), listed.len);
+    try std.testing.expectEqual(@as(u32, 2), listed[0].format_version);
+    try std.testing.expectEqualStrings("metacodes", listed[0].writer_product);
+    try std.testing.expectEqualStrings("2.0.0", listed[0].kernel_version);
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    try transcript.loadTranscript(&conv, dir, a);
+    try std.testing.expectEqual(@as(usize, 2), conv.len());
+    try std.testing.expectEqualStrings("future v2 question", firstText(conv.messages.items[0]));
+
+    var bundle = try cc.session_bundle.collect(a, dir);
+    defer bundle.deinit(a);
+    try std.testing.expect(bundle.has(cc.session_bundle.meta_name));
+    try std.testing.expect(bundle.has(cc.session_bundle.transcript_name));
+
+    try std.testing.expectError(
+        error.UnsupportedTranscriptFormat,
+        transcript.Writer.init(a, cwd, .{ .path = home }, "m", sid),
+    );
+    const open_dir = try a.dupe(u8, dir);
+    errdefer a.free(open_dir);
+    try std.testing.expectError(
+        error.UnsupportedTranscriptFormat,
+        transcript.Writer.openExisting(a, open_dir, "m", 2),
+    );
+    a.free(open_dir);
+
+    const t_path = try std.fmt.allocPrint(a, "{s}/transcript.jsonl", .{dir});
+    defer a.free(t_path);
+    try std.testing.expectError(
+        error.UnsupportedTranscriptFormat,
+        cc.session_bundle.restore(a, .{ .path = home }, cwd, t_path, "rep-v2"),
+    );
+
+    try std.testing.expectEqual(@as(usize, 2), try countDirEntries(dir));
+    const after_meta = try readFileExact(a, dir, "meta.json");
+    defer a.free(after_meta);
+    const after_transcript = try readFileExact(a, dir, "transcript.jsonl");
+    defer a.free(after_transcript);
+    try std.testing.expectEqualStrings(FIXTURE_V2_FUTURE_META, after_meta);
+    try std.testing.expectEqualStrings(FIXTURE_V2_FUTURE_TRANSCRIPT, after_transcript);
 }

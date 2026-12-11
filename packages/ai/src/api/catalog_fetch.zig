@@ -16,6 +16,8 @@ const http_connection = @import("http_connection.zig");
 const models_pages = @import("models_pages.zig");
 const auth_header = @import("auth_header.zig");
 const deadline_race = @import("deadline_race.zig");
+const util_time = @import("metacodes-base").util.time;
+const name_lookup = @import("platform").name_lookup;
 
 pub const FetchError = error{
     OutOfMemory,
@@ -59,6 +61,7 @@ pub const Request = struct {
     extra_headers: []const std.http.Header = &.{},
     progress: ?*std.atomic.Value(u64) = null,
     timeout_ms: u32 = DEFAULT_TIMEOUT_MS,
+    deadline_ms: ?u32 = null,
 
     /// The credential the request carries, whichever field holds it.
     fn carried(self: Request) ?Credential {
@@ -133,7 +136,7 @@ fn exchange(
 ) FetchError!Answer {
     const uri = std.Uri.parse(request.url) catch return error.InvalidUrl;
 
-    var client = std.http.Client{ .allocator = allocator, .io = io };
+    var client = std.http.Client{ .allocator = allocator, .io = name_lookup.cancelable(io) };
     defer client.deinit();
 
     const credential = request.carried();
@@ -238,7 +241,8 @@ pub fn fetchModelPages(
     io: std.Io,
     request: Request,
 ) FetchError!Response {
-    const first = try fetch(allocator, io, request);
+    const started_ms = util_time.nowMs();
+    const first = try fetch(allocator, io, pageRequest(request, request.url, started_ms) orelse return error.TimedOut);
     var pages: std.ArrayList([]u8) = .empty;
     defer {
         for (pages.items) |page| allocator.free(page);
@@ -253,7 +257,8 @@ pub fn fetchModelPages(
         defer allocator.free(cursor);
         const url = try models_pages.continuationUrl(allocator, request.url, cursor);
         defer allocator.free(url);
-        const next = fetch(allocator, io, .{ .url = url, .bearer = request.bearer, .credential = request.credential, .extra_headers = request.extra_headers, .timeout_ms = request.timeout_ms }) catch break;
+        const page = pageRequest(request, url, started_ms) orelse break;
+        const next = fetch(allocator, io, .{ .url = page.url, .bearer = page.bearer, .credential = page.credential, .extra_headers = page.extra_headers, .timeout_ms = page.timeout_ms }) catch break;
         pages.append(allocator, next.body) catch {
             allocator.free(next.body);
             return error.OutOfMemory;
@@ -265,4 +270,14 @@ pub fn fetchModelPages(
         return .{ .body = only };
     }
     return .{ .body = try models_pages.merge(allocator, pages.items) };
+}
+
+fn pageRequest(request: Request, url: []const u8, started_ms: i64) ?Request {
+    var page = request;
+    page.url = url;
+    const budget = request.deadline_ms orelse return page;
+    const elapsed = util_time.nowMs() - started_ms;
+    if (elapsed >= budget) return null;
+    page.timeout_ms = @intCast(@as(i64, budget) - elapsed);
+    return page;
 }

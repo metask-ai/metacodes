@@ -8,6 +8,7 @@ comptime {
 
 pub const Input = struct {
     state_dir: []const u8 = "",
+    sessions_dir: []const u8 = "",
     release_layout: bool,
     verbose: bool = false,
     quiet_stderr: bool = false,
@@ -17,6 +18,7 @@ pub const Input = struct {
     progress_updates: bool = false,
     telemetry_on: bool = false,
     kg_service_executable: []const u8 = "",
+    writer_product: []const u8 = "metacodes",
     model_prices: []const sdk.types.ModelPriceV1 = &.{},
 };
 
@@ -52,7 +54,8 @@ pub fn start(input: Input) StartError!void {
         .signal_policy_code = sdk.types.SIGNAL_POLICY_SIGPIPE_IGNORED,
         .telemetry_code = if (input.telemetry_on) sdk.types.TELEMETRY_ON else sdk.types.TELEMETRY_OFF,
         .kg_service_executable = view(input.kg_service_executable),
-        .reserved = .{ 0, 0 },
+        .writer_product = view(input.writer_product),
+        .sessions_dir = view(input.sessions_dir),
     };
     var tool_views: [max_builtin_tools]sdk.types.BytesViewV1 = undefined;
     if (input.builtin_tools.len > tool_views.len) return error.RuntimeRefused;

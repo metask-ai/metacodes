@@ -10,6 +10,51 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
+- **The Bench workbench (`bench/`) moved to its own repository, [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench).** Install `metacodes-bench` from `git+https://github.com/metask-ai/metacodes-bench.git`. `metacodes bench` prints the updated install instructions and exits with status 2; Bench CI jobs and build targets have moved out of this repository.
+### Added
+
+- **Independent saved-session directory (`--sessions-dir`, `METACODES_SESSIONS_DIR`, AgentCore ABI v1 revision 34):**
+  Saved sessions (`<sessions root>/projects/<cwd hash>/<session id>/`, including
+  `meta.json`, `transcript.jsonl`, `session.lock`, `spans.jsonl`, active-run
+  journals, and `tool-results/` artifacts for `ReadArtifact`) can now be placed
+  in a separate root from product configuration and state (`--state-dir` /
+  `METACODES_HOME`), allowing MetaWork and MetaCodes CLI to share saved sessions
+  while isolating credentials, `config.json`, MCP settings, `models.toml`,
+  TinyKG, and memdir. Omitting the override falls back to the resolved state
+  root. `RuntimeSettingsV1` grows from 120 to 136 bytes by appending
+  `sessions_dir` at offset 120 ([doc/SAVED_SESSION_CONTRACT.md](doc/SAVED_SESSION_CONTRACT.md),
+  #1327).
+- **Saved-session cross-version contract (`format_version = 1`):** Persisted
+  `meta.json` now records `format_version`, `writer_product`, and
+  `kernel_version` (legacy files without `format_version` are read as `1`).
+  Readers preserve unknown metadata fields, unknown message/block fields,
+  unknown `origin` values, and unknown block types verbatim across append,
+  compaction, and rollback/rewind while projecting only recognizable content to
+  models. Sessions with `format_version > 1` remain listable, viewable
+  read-only, and exportable, while continuing writes (`--resume`, `--session`,
+  AgentCore session open/restore, and `metacodes` bundle import) return a
+  distinguishable upgrade error without modifying the session directory
+  ([doc/SAVED_SESSION_CONTRACT.md](doc/SAVED_SESSION_CONTRACT.md), #1326).
+- **AgentCore ABI v1 revision 33:** Adds `RuntimeSettingsV1.writer_product`
+  (offset 104, up to 128 bytes), `STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED` (36),
+  `TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT` (8), and `format_version` /
+  `writer_product` / `kernel_version` on transcript listings (#1326).
+
+### Changed
+
+- **The bundled `rg` is ripgrep 16.0.0.** Every release unit and AgentCore
+  bundle carried ripgrep 15.2.0; the 16.0.0 release binaries replace it on
+  every target, each archive checked against its published `.sha256` and the
+  GitHub Releases API. Upstream lists bug fixes and new flags
+  (`-G/--glob-not`, `--in`, `--max-bytes`) and no incompatible change. The
+  fixes a search can notice are more exact `.gitignore` parsing, glob
+  character classes that no longer match `/`, multiline matches found past
+  the look-ahead window, and control characters stripped from printed paths.
+  An `aarch64-windows` bundle now gets ripgrep's own ARM64 `rg.exe` instead
+  of the x86_64 one through Windows' x64 emulation: ripgrep has published
+  that build since 15.0.0, but only 16.0.0 links its C runtime statically, so
+  it starts without the Visual C++ Redistributable (BurntSushi/ripgrep#3607).
+
 ## 0.18.1 — 2026-12-10
 
 A bug-fix release, with a few small additions. On Windows the default
@@ -757,14 +802,14 @@ installer again.
   final reply) for a person or a model to read; with `--explain` this
   machine's metacodes reads the cards against a fixed rubric and answers why
   each attempt ended as it did
-  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#analyzing-traces)).
+  ([bench/BENCH_WORKBENCH.md](https://github.com/metask-ai/metacodes-bench/blob/main/bench/BENCH_WORKBENCH.md#analyzing-traces)).
 - **Bench sets Pi's output limit per profile.** A Pi profile's Agent 设置
   has 单次回复最多输出 token (`max_tokens`), written as the model's
   `maxTokens` in the `models.json` Pi reads. Without it, Pi stops every reply
   from a custom endpoint at 16384 tokens, which GLM-5.3-Flash spent on
   reasoning before its first tool call in all 4 trials of
   `torch-tensor-parallelism`
-  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#other-harnesses)).
+  ([bench/BENCH_WORKBENCH.md](https://github.com/metask-ai/metacodes-bench/blob/main/bench/BENCH_WORKBENCH.md#other-harnesses)).
 - **AgentCore: a teammate in its own worktree has the lead's skills.** A
   Session opened in a git worktree of the lead's repository can bind the
   lead's Skill catalog. The lead's configured MCP
@@ -880,7 +925,7 @@ installer again.
   tool calls and reasoning up to then, and its turns, tool calls and tokens
   come from the events already streamed. Before, such a trial showed a single
   marker step with one turn and no tool calls
-  ([bench/harbor/README.md](bench/harbor/README.md)).
+  ([bench/harbor/README.md](https://github.com/metask-ai/metacodes-bench/blob/main/bench/harbor/README.md)).
 
 ## 0.16.0 — 2026-12-05
 
@@ -928,13 +973,13 @@ installer again.
   HTTP requests using the connection's authenticated sandbox identity;
   existing clients retain their default access. Gateway setup also preserves
   the container's system DNS resolver
-  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#sandbox-policies)).
+  ([bench/BENCH_WORKBENCH.md](https://github.com/metask-ai/metacodes-bench/blob/main/bench/BENCH_WORKBENCH.md#sandbox-policies)).
 
 - **Bench's TLS cache gateway accepts standard proxy authentication.**
   containerd and other Go proxy clients can use Basic authentication with
   the existing gateway token, while OpenSandbox keeps using Bearer.
   Both enter the same domain routing and private-address restrictions
-  ([bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md#opensandbox-sandboxes-through-the-gateway)).
+  ([bench/BENCH_WORKBENCH.md](https://github.com/metask-ai/metacodes-bench/blob/main/bench/BENCH_WORKBENCH.md#opensandbox-sandboxes-through-the-gateway)).
 
 - **`metacodes import` brings in sessions from other agents.**
   `metacodes import <claude-code|codex|workbuddy|dsh> <session-file>` turns a
@@ -1621,7 +1666,7 @@ installer again.
   suites, harness adapters, tests and documentation were under
   `scripts/eval/harbor`, `scripts/eval/tests` and `doc/`; they are now
   `bench/harbor`, `bench/tests` and
-  [bench/BENCH_WORKBENCH.md](bench/BENCH_WORKBENCH.md), and Python entry
+  [bench/BENCH_WORKBENCH.md](https://github.com/metask-ai/metacodes-bench/blob/main/bench/BENCH_WORKBENCH.md), and Python entry
   points are `python3 -m bench.harbor.<module>`. `metacodes bench`, its
   state directory and stored results are unchanged. A node now loads its
   agents from `bench.harbor`, so SSH executors need

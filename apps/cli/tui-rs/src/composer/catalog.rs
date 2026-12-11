@@ -246,7 +246,7 @@ pub const TABLE: &[SlashCmd] = &[
     },
     SlashCmd {
         name: "/providers",
-        desc: "List routes; refresh or remove one",
+        desc: "List routes; refresh model lists; remove a provider",
         hint: "",
         takes_args: false,
         hidden: true,

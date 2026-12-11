@@ -259,6 +259,12 @@ impl SessionApi {
         }
         unsafe { (*self.raw.as_ptr()).run_input_constrained }
     }
+    pub fn abort_shell(self) -> raw::metask_agentcore_session_abort_shell_fn_v1 {
+        if self.table().struct_size < 88 {
+            return None;
+        }
+        unsafe { (*self.raw.as_ptr()).abort_shell }
+    }
     pub fn run_input(self) -> raw::metask_agentcore_session_run_input_fn_v1 {
         self.table().run_input
     }
@@ -1380,6 +1386,31 @@ mod tests {
         let legacy = unsafe { Api::from_raw(&root) }.unwrap();
         assert!(legacy.session().run_input().is_some());
         assert!(legacy.session().run_input_constrained().is_none());
+        assert!(legacy.session().abort_shell().is_none());
+    }
+
+    #[test]
+    fn each_optional_session_tail_is_read_at_its_own_end_offset() {
+        let api = Api::discover().unwrap();
+        let full = unsafe { ptr::read((*api.as_raw()).session) };
+        assert_eq!(full.struct_size, 88);
+        assert!(api.session().abort_shell().is_some());
+
+        let mut eighty = full;
+        eighty.struct_size = 80;
+        let mut root = unsafe { *api.as_raw() };
+        root.session = &eighty;
+        let older = unsafe { Api::from_raw(&root) }.unwrap();
+        assert!(older.session().run_input_constrained().is_some());
+        assert!(older.session().abort_shell().is_none());
+
+        let mut null_slot = full;
+        null_slot.abort_shell = None;
+        let mut root = unsafe { *api.as_raw() };
+        root.session = &null_slot;
+        let without = unsafe { Api::from_raw(&root) }.unwrap();
+        assert!(without.session().run_input_constrained().is_some());
+        assert!(without.session().abort_shell().is_none());
     }
 
     #[test]
@@ -1424,11 +1455,11 @@ mod tests {
 
     #[test]
     fn revision_fifteen_layout_codes_and_host_buffer_helpers_are_exact() {
-        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 31);
+        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 34);
         assert_eq!(raw::METASK_AGENTCORE_PREVIEW_ALL, 31);
         assert_eq!(
             std::mem::size_of::<raw::metask_agentcore_runtime_settings_v1>(),
-            120
+            136
         );
         assert_eq!(
             std::mem::size_of::<raw::metask_agentcore_model_price_v1>(),
@@ -1475,6 +1506,24 @@ mod tests {
         assert_eq!(raw::METASK_AGENTCORE_STATUS_NOT_USER_MESSAGE, 32);
         assert_eq!(raw::METASK_AGENTCORE_STATUS_MESSAGE_POSITION_COMPACTED, 33);
         assert_eq!(raw::METASK_AGENTCORE_STATUS_CONFIG_CONFLICT, 34);
+        assert_eq!(raw::METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED, 35);
+        assert_eq!(
+            raw::METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED,
+            36
+        );
+        assert_eq!(raw::METASK_AGENTCORE_MAX_WRITER_PRODUCT_BYTES_V1, 128);
+        assert_eq!(
+            raw::METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT,
+            8
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_runtime_settings_v1, writer_product),
+            104
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_runtime_settings_v1, sessions_dir),
+            120
+        );
         assert_eq!(raw::METASK_AGENTCORE_CAPABILITY_SUPPORTED, 1);
         assert_eq!(raw::METASK_AGENTCORE_CAPABILITY_UNSUPPORTED, 2);
         assert_eq!(raw::METASK_AGENTCORE_MAX_MODEL_CAPABILITIES_V1, 256);
@@ -1483,6 +1532,7 @@ mod tests {
             256
         );
         assert_eq!(size_of::<raw::metask_agentcore_model_capability_v1>(), 40);
+        assert_eq!(size_of::<raw::metask_agentcore_model_profile_v1>(), 72);
         assert_eq!(
             size_of::<raw::metask_agentcore_session_host_config_v1>(),
             168
@@ -1510,12 +1560,16 @@ mod tests {
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_SUPERSEDED, 2);
         assert_eq!(raw::METASK_AGENTCORE_MCP_APPLY_REJECTED, 3);
         assert_eq!(size_of::<raw::metask_agentcore_runtime_api_v1>(), 40);
-        assert_eq!(size_of::<raw::metask_agentcore_session_api_v1>(), 80);
+        assert_eq!(size_of::<raw::metask_agentcore_session_api_v1>(), 88);
         assert_eq!(size_of::<raw::metask_agentcore_run_constraints_v1>(), 72);
         assert_eq!(size_of::<raw::metask_agentcore_request_bound_v1>(), 24);
         assert_eq!(
             std::mem::offset_of!(raw::metask_agentcore_session_api_v1, run_input_constrained),
             72
+        );
+        assert_eq!(
+            std::mem::offset_of!(raw::metask_agentcore_session_api_v1, abort_shell),
+            80
         );
         assert_eq!(
             std::mem::offset_of!(raw::metask_agentcore_run_constraints_v1, on_request),

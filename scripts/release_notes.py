@@ -59,6 +59,7 @@ def agentcore_notes(root: Path, version: str) -> str:
         "",
         f"AgentCore **{entry.version}** is the C ABI library, binary ABI v{entry.abi_version} revision {entry.abi_revision}: "
         f"the `metask-agentcore-{entry.version}-*` archives (library, `metask/agentcore.h` and the Zig and Rust bindings) for C, C++, Zig and Rust, "
+        f"the self-contained `metacodes_base-{entry.version}.tar.gz` Zig source package, "
         f"`metacodes` {agentcore_contract.python_version(entry.version)} on Python and `metacodes` {agentcore_contract.node_version(entry.version)} on Node.",
         "",
     ]

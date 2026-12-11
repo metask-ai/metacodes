@@ -128,10 +128,6 @@
         {
           "file": "doc/AGENTCORE_BINARY_ABI.md",
           "regex": "`RuntimeSettingsV1` \\((\\d+) bytes\\)"
-        },
-        {
-          "file": "sdk/CHANGELOG.md",
-          "regex": "`RuntimeSettingsV1` \\((\\d+) bytes\\)"
         }
       ]
     },
@@ -520,10 +516,6 @@
         {
           "file": "doc/AGENTCORE_BINARY_ABI.md",
           "regex": "\\| 32 \\| `session` \\| non-null 72-byte default table; (\\d+)-byte negotiated extension \\|"
-        },
-        {
-          "file": "sdk/CHANGELOG.md",
-          "regex": "The Session table \\((\\d+) bytes"
         }
       ]
     },
