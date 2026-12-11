@@ -5,6 +5,7 @@ import io
 import json
 import os
 import plistlib
+import shlex
 import signal
 import subprocess
 import sys
@@ -1244,7 +1245,7 @@ class ProductProblemsTest(unittest.TestCase):
         for part in ("after setup, Shift+Return in the probe tab", "after setup, f5 in the probe tab",
                      "terminal-setup exit code", "--newline-state in the probe tab", "setup should add one profile",
                      "import opened a window", "front window after setup", "after restore, Shift+Return in the new window",
-                     "saved profiles after restore differ", "did not answer in 30 s"):
+                     "saved profiles after restore still differ from before setup", "did not answer in 30 s"):
             self.assertIn(part, problems)
 
     def test_a_reopen_must_keep_the_copy_and_its_session_id(self) -> None:
@@ -1270,24 +1271,26 @@ COPY_NAME = "Basic (metacodes)"
 OTHER_HEX = {"return": "0d", "f5": "1b5b31353a7e", "shift-right": "1b5b313b3243", "option-left": "1b62"}
 FAKE_BINARY = """#!/bin/sh
 here=$(dirname "$0")
+dir=""
+if [ "$1" = --state-dir ]; then dir="$2"; shift 2; fi
 [ "$1" = terminal-setup ] || exit 2
 shift
 mode=apply
-dir=""
 while [ $# -gt 0 ]; do
   case "$1" in
-    --state-dir) dir="$2"; shift ;;
     --dry-run) mode=dry ;;
     --restore) mode=restore ;;
     --newline-state) mode=newline ;;
-    *) echo "unknown argument $1" >&2; exit 2 ;;
+    *) echo "unknown terminal-setup argument $1" >&2; exit 2 ;;
   esac
   shift
 done
-[ -n "$dir" ] || { echo "terminal-setup needs --state-dir" >&2; exit 2; }
+[ -n "$dir" ] || { echo "terminal-setup needs --state-dir before the command" >&2; exit 2; }
 mkdir -p "$dir"
 case $mode in
-  dry) cat "$here/dry.txt" ;;
+  dry)
+    if [ -f "$here/dry-fail" ]; then echo "dry run failed" >&2; exit 1; fi
+    cat "$here/dry.txt" ;;
   newline) if [ -f "$dir/applied" ]; then echo shift-enter; else echo ctrl-j; fi ;;
   apply)
     if [ ! -f "$here/noop-apply" ]; then touch "$dir/applied"; fi
@@ -1303,7 +1306,6 @@ esac
 
 class ProductTerminal:
     def __init__(self, root: Path, out: Path, dry: str, *flags: str) -> None:
-        self.session = out / "session"
         self.state = out / "state"
         self.binary = root / "metacodes"
         self.binary.write_text(FAKE_BINARY, encoding="utf-8")
@@ -1316,6 +1318,7 @@ class ProductTerminal:
         self.startup = "Basic"
         self.tabs: Dict[str, Dict[str, Any]] = {}
         self.recorders: Dict[str, Path] = {}
+        self.helper: Optional[str] = None
         self.events: List[str] = []
         self.violations: List[str] = []
         self.tab_lines: List[tuple] = []
@@ -1324,6 +1327,7 @@ class ProductTerminal:
         self.at_quit: List[str] = []
         self.fail_setup = False
         self.fail_type = False
+        self.fail_delete = False
         self.counter = 0
 
     def new_tab(self, profile: str) -> str:
@@ -1332,19 +1336,26 @@ class ProductTerminal:
         self.tabs[tty] = {"profile": profile, "closed": False}
         return tty
 
-    def new_recorder(self, tty: str) -> None:
-        number = len(list(self.session.glob("slot-*"))) + 1
-        path = self.session / ("slot-%d" % number)
+    def new_recorder(self, tty: str, session: Path) -> None:
+        number = len(list(session.glob("slot-*"))) + 1
+        path = session / ("slot-%d" % number)
         path.mkdir(parents=True)
         (path / "keys.jsonl").touch()
         probe.write_json(path / "ready.json", {"slot": number, "tty": tty, "pid": 0})
         self.recorders[tty] = path
-        threading.Thread(target=self.record_until_stopped, args=(path,), daemon=True).start()
+        threading.Thread(target=self.record_until_stopped, args=(path, session), daemon=True).start()
 
-    def record_until_stopped(self, path: Path) -> None:
-        while not ((path / "stop").exists() or (self.session / "stop-recorders").exists()):
+    def record_until_stopped(self, path: Path, session: Path) -> None:
+        while not ((path / "stop").exists() or probe.recorders_stopped(session)):
             time.sleep(0.02)
         probe.write_json(path / "done.json", {"at": time.time()})
+
+    def helper_closes_when_stopped(self, tty: str, session: Path) -> None:
+        while not (session / "stop").exists():
+            time.sleep(0.02)
+        time.sleep(0.8)
+        self.tabs[tty]["closed"] = True
+        self.events.append("helper closed")
 
     def open(self, path: Optional[Path]) -> None:
         if path is None:
@@ -1359,13 +1370,16 @@ class ProductTerminal:
             self.new_tab(name)
             self.events.append("import %s" % name)
             return
+        session = path.parent
         if "agent --session" in path.read_text(encoding="utf-8"):
             tty = self.new_tab(self.default)
-            probe.write_json(self.session / "agent.json", {"tty": tty, "pid": 0})
-            self.events.append("agent")
+            probe.write_json(session / "agent.json", {"tty": tty, "pid": 0})
+            self.helper = tty
+            threading.Thread(target=self.helper_closes_when_stopped, args=(tty, session), daemon=True).start()
+            self.events.append("helper")
             return
         tty = self.new_tab(self.default)
-        self.new_recorder(tty)
+        self.new_recorder(tty, session)
         self.events.append("window %s" % tty)
 
     def settings(self) -> Dict[str, Any]:
@@ -1394,7 +1408,8 @@ class ProductTerminal:
             if self.fail_setup and not any(flag in line for flag in ("--dry-run", "--restore", "--newline-state")):
                 return probe.Answer(False, "", "refused for the test", 0.0, False, "harness")
         if "record --session" in line:
-            self.new_recorder(tty)
+            argv = shlex.split(line)
+            self.new_recorder(tty, Path(argv[argv.index("--session") + 1]))
             return probe.Answer(True, "ok", "", 0.0, False, "harness")
         subprocess.run(["/bin/sh", "-c", line], capture_output=True, text=True,
                        env=dict(os.environ, TERM_SESSION_ID="fake-session"))
@@ -1428,16 +1443,32 @@ class ProductTerminal:
             self.events.append("close %s" % tty)
         return probe.Answer(True, "closed", "", 0.0, False, "harness")
 
+    def switch(self, tty: str, profile: str) -> probe.Answer:
+        tab = self.tabs.get(tty)
+        if tab is None or tab["closed"]:
+            return probe.Answer(False, "", "no such tab", 0.0, False, "harness")
+        tab["profile"] = profile
+        self.events.append("switch %s" % profile)
+        return probe.Answer(True, profile, "", 0.0, False, "harness")
+
+    def select(self, default: str, startup: str) -> probe.Answer:
+        if default not in self.profiles or startup not in self.profiles:
+            return probe.Answer(False, "", "no such profile", 0.0, False, "harness")
+        self.default, self.startup = default, startup
+        self.events.append("select %s" % default)
+        return probe.Answer(True, "%s\t%s" % (default, startup), "", 0.0, False, "harness")
+
     def delete(self, name: str) -> probe.Answer:
+        if self.fail_delete:
+            raise probe.ProbeError("delete refused for the test")
         self.profiles.pop(name, None)
         self.events.append("delete %s" % name)
         return probe.Answer(True, "ok", "", 0.0, False, "harness")
 
     def quit(self) -> Dict[str, Any]:
-        agent_file = self.session / "agent.json"
-        if agent_file.exists() and (self.session / "stop").exists():
-            self.tabs[probe.read_json(agent_file)["tty"]]["closed"] = True
-        self.at_quit = [tab["profile"] for tab in self.tabs.values() if not tab["closed"]]
+        if self.helper is not None and not self.tabs[self.helper]["closed"]:
+            self.violations.append("quit while the helper window was open")
+        self.at_quit = [tab["profile"] for tty, tab in self.tabs.items() if not tab["closed"] and tty != self.helper]
         for tty, tab in self.tabs.items():
             recorder = self.recorders.get(tty)
             if not tab["closed"] and recorder is not None and not (recorder / "done.json").exists():
@@ -1529,6 +1560,12 @@ class ProductControl:
     def close(self, tty: str, owned: Sequence[str]) -> probe.Answer:
         return self.fake.close(tty, owned)
 
+    def switch(self, tty: str, profile: str) -> probe.Answer:
+        return self.fake.switch(tty, profile)
+
+    def select(self, default: str, startup: str) -> probe.Answer:
+        return self.fake.select(default, startup)
+
     def delete(self, name: str) -> probe.Answer:
         return self.fake.delete(name)
 
@@ -1543,6 +1580,7 @@ class ProductPrefs:
 
     def replace(self, settings: Dict[str, Any], path: Path) -> None:
         self.replaced.append(copy.deepcopy(settings))
+        self.fake.events.append("defaults import")
         self.fake.load(settings)
 
 
@@ -1585,11 +1623,19 @@ class ProductFlowTest(unittest.TestCase):
         self.assertEqual(probe.product_exit(facts), 0)
         setup_lines = [line for _, line in self.fake.tab_lines if "terminal-setup" in line]
         self.assertTrue(setup_lines)
+        self.assertTrue(all(line.index("--state-dir") < line.index("terminal-setup") for line in setup_lines), setup_lines)
         self.assertTrue(all(str(self.out / "state") in line for line in setup_lines))
         self.assertEqual(facts["seen"]["after"]["probe"]["shift-return"], "1b0d")
         self.assertEqual(facts["seen"]["restored"]["probe"], "0d")
         self.assertEqual(sorted(self.fake.profiles), ["Basic"])
         self.assertEqual(self.fake.violations, [])
+
+    def test_a_dry_run_that_exits_non_zero_is_a_problem_not_not_wired(self) -> None:
+        self.build(ROUTE_DRY, "dry-fail")
+        facts = self.product()
+        self.assertEqual(probe.product_exit(facts), 1)
+        self.assertIn("terminal-setup --dry-run exited 1", "\n".join(facts["problems"]))
+        self.assertFalse(facts["status"].startswith("not wired"), facts["status"])
 
     def test_a_check_that_finds_a_defect_exits_with_1(self) -> None:
         self.build(ROUTE_DRY, "noop-apply")
@@ -1608,6 +1654,28 @@ class ProductFlowTest(unittest.TestCase):
         self.assertTrue(facts["seen"]["reopen"]["restored_tab"])
         self.assertEqual(self.fake.violations, [])
         self.assertEqual([tty for tty, tab in self.fake.tabs.items() if not tab["closed"]], [])
+
+    def test_a_failed_restore_is_undone_inside_terminal_before_the_saved_settings_are_put_back(self) -> None:
+        self.build(ROUTE_DRY, "fail-restore")
+        facts = self.product()
+        self.assertEqual([tab["profile"] for tab in self.fake.tabs.values() if not tab["closed"]].count(COPY_NAME), 0)
+        self.assertEqual(sorted(self.fake.profiles), ["Basic"])
+        self.assertEqual((self.fake.default, self.fake.startup), ("Basic", "Basic"))
+        last_switch = max(index for index, event in enumerate(self.fake.events) if event.startswith("switch "))
+        self.assertLess(last_switch, self.fake.events.index("defaults import"))
+        self.assertEqual(facts["seen"]["rollback"]["errors"], [])
+        self.assertEqual(self.prefs.replaced[0], {probe.DEFAULT_KEY: "Basic", probe.STARTUP_KEY: "Basic",
+                                                  probe.PROFILES_KEY: {"Basic": {"name": "Basic"}}})
+
+    def test_a_rollback_step_that_fails_is_recorded_and_the_rest_still_runs(self) -> None:
+        self.build(ROUTE_DRY, "fail-restore")
+        self.fake.fail_delete = True
+        facts = self.product()
+        rollback = facts["seen"]["rollback"]
+        self.assertIn("delete refused for the test", "\n".join(rollback["errors"]))
+        self.assertTrue(any(event.startswith("switch ") for event in self.fake.events))
+        self.assertIn("defaults import", self.fake.events)
+        self.assertEqual([tab["profile"] for tab in self.fake.tabs.values() if not tab["closed"]].count(COPY_NAME), 0)
 
     def test_a_setup_that_stops_halfway_gets_a_cleanup_restore_in_a_stopped_window(self) -> None:
         self.build(ROUTE_DRY, "fail-apply")

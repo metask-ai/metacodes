@@ -2026,7 +2026,7 @@ class Round:
         self.restore_ok = False
 
     def cmd(self, *args: str) -> List[str]:
-        return self.binary + ["terminal-setup", *args, "--state-dir", str(self.state)]
+        return self.binary + ["--state-dir", str(self.state), "terminal-setup", *args]
 
     def press(self, slot: Slot, key: str) -> str:
         seen = self.session.measure(slot, key, focuser(self.control))
@@ -2062,7 +2062,11 @@ class Round:
         tab = self.probe.tty
         stop_slot(self.probe)
         self.seen["dry_run"] = run_in_window(self.control, tab, self.cmd("--dry-run"), self.out / "dry-run.txt")
-        self.seen["wired"] = self.seen["dry_run"]["rc"] == 0 and ROUTE2_LINE in self.seen["dry_run"]["out"]
+        if self.seen["dry_run"]["rc"] != 0:
+            self.seen["errors"].append("terminal-setup --dry-run exited %d in the probe tab: %s"
+                                       % (self.seen["dry_run"]["rc"], self.seen["dry_run"]["out"]))
+            return
+        self.seen["wired"] = ROUTE2_LINE in self.seen["dry_run"]["out"]
         if not self.seen["wired"]:
             return
         self.probe = resume_recorder(self.session, self.control, tab)
@@ -2095,9 +2099,44 @@ class Round:
             return
         self.seen["rollback"] = self.rollback()
 
+    def step(self, report: Dict[str, Any], label: str, action: Any, *args: Any) -> Optional[bool]:
+        try:
+            answer = action(*args)
+        except ProbeError as error:
+            report["errors"].append("%s: %s" % (label, error))
+            return None
+        if not answer.ok:
+            report["errors"].append("%s: %s" % (label, answer.err or "failed"))
+        return answer.ok
+
     def rollback(self) -> Dict[str, Any]:
-        self.prefs.replace(self.before, self.out / "preferences" / "rollback.plist")
-        return {"diff": preference_differences(self.before, self.prefs.export(self.out / "preferences" / "after-rollback.plist"))}
+        report: Dict[str, Any] = {"errors": [], "switched": {}, "deleted": {}, "selected": None}
+        base_default = self.before.get(DEFAULT_KEY)
+        base_startup = self.before.get(STARTUP_KEY) or base_default
+        known = set(self.before.get(PROFILES_KEY) or {})
+        try:
+            seen = self.harness.inventory()
+        except ProbeError as error:
+            report["errors"].append("inventory: %s" % error)
+            seen = None
+        if seen is not None:
+            added = [name for name in seen.profiles if name not in known]
+            for tty, profile in seen.tabs.items():
+                if profile in added:
+                    report["switched"][tty] = self.step(report, "switch %s" % tty, self.harness.switch, tty, base_default)
+            if (seen.default, seen.startup) != (base_default, base_startup):
+                report["selected"] = self.step(report, "select", self.harness.select, base_default, base_startup)
+            for name in added:
+                report["deleted"][name] = self.step(report, "delete %s" % name, self.harness.delete, name)
+        try:
+            self.prefs.replace(self.before, self.out / "preferences" / "rollback.plist")
+        except ProbeError as error:
+            report["errors"].append("defaults import: %s" % error)
+        try:
+            report["diff"] = preference_differences(self.before, self.prefs.export(self.out / "preferences" / "after-rollback.plist"))
+        except ProbeError as error:
+            report["errors"].append("export after rollback: %s" % error)
+        return report
 
     def restore_check(self, tab: str) -> None:
         assert self.probe is not None and self.new_window is not None and self.untouched is not None
@@ -2116,7 +2155,24 @@ class Round:
         stop_all_slots(self.session)
         self.seen["closed_before_quit"] = self.session.close_owned(self.control, [self.untouched.tty, self.new_window.tty])
         self.seen["helper_before_quit"] = self.session.stop_agent(self.control)
-        time.sleep(1.0)
+        self.wait_for_helper_to_close()
+
+    def wait_for_helper_to_close(self, timeout: float = 10.0) -> None:
+        helper = self.session.agent_tty()
+        gone = helper is None
+        deadline = time.time() + timeout
+        while not gone and time.time() < deadline:
+            gone = helper not in self.harness.inventory().tabs
+            if not gone:
+                time.sleep(0.3)
+        if not gone:
+            raise ProbeError("the helper window did not close in %d s: Terminal would wait on it when it quits" % timeout)
+        time.sleep(1.5)
+
+    def next_session(self, name: str) -> Session:
+        following = Session(self.out / name, self.tools, self.session.keys)
+        following.strays = list(self.session.strays)
+        return following
 
     def reopen_check(self, copies: List[str]) -> None:
         assert self.probe is not None
@@ -2135,6 +2191,7 @@ class Round:
         if not self.seen["quit"]:
             raise ProbeError("Terminal did not quit and reopen: the check stops here")
         self.control = self.harness
+        self.session = self.next_session("session-after-reopen")
         after_reopen = self.prefs.export(self.out / "preferences" / "after-reopen.plist")
         self.seen["reopen"] = {
             "diff_after_reopen": preference_differences(self.before, after_reopen),
@@ -2190,10 +2247,7 @@ class Round:
             return {"error": str(error)}
 
 
-def not_wired_status(seen: Dict[str, Any]) -> str:
-    dry = seen["dry_run"]
-    if dry["rc"] != 0:
-        return "not wired: terminal-setup --dry-run exited %d in the tab; nothing was changed" % dry["rc"]
+def not_wired_status() -> str:
     return ("not wired: terminal-setup --dry-run in the tab printed no %r line, so this binary does not take route 2; "
             "nothing was changed" % ROUTE2_LINE)
 
@@ -2241,7 +2295,7 @@ def product_problems(seen: Dict[str, Any]) -> List[str]:
         for label, hexed in restored.items():
             expect("after restore, Shift+Return in the %s" % label.replace("_", " "), hexed, PLAIN_HEX)
     if "diff_after_restore" in seen:
-        expect("saved profiles after restore differ from before setup", profiles_restored(seen["diff_after_restore"]), True)
+        expect("saved profiles after restore still differ from before setup", profiles_restored(seen["diff_after_restore"]), True)
     if "rollback" in seen:
         problems.append("terminal-setup --restore did not return the saved settings: they were rolled back with defaults import")
     cleanup = seen.get("cleanup_restore")
@@ -2271,7 +2325,9 @@ def product_facts(binary: Path, out: Path, tools: Tools, reopen: bool, session: 
     facts["seen"] = seen
     facts["problems"] = product_problems(seen)
     if seen.get("wired") is False:
-        facts["status"] = not_wired_status(seen)
+        facts["status"] = not_wired_status()
+    elif "dry_run" in seen and "wired" not in seen:
+        facts["status"] = "dry run failed: nothing was changed"
     elif "wired" not in seen:
         facts["status"] = "not checked"
     else:
