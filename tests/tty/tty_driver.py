@@ -663,10 +663,11 @@ def _drain_terminal(fd):
     def ignore(signum, frame):
         pass
     signal.signal(signal.SIGALRM, ignore)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGALRM])
     signal.setitimer(signal.ITIMER_REAL, CHILD_DRAIN_S)
     try:
         termios.tcdrain(fd)
-    except OSError:
+    except (termios.error, OSError):
         pass
     finally:
         signal.setitimer(signal.ITIMER_REAL, 0)

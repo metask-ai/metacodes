@@ -38,11 +38,14 @@ def drain_terminal(fd):
     def ignore(signum, frame):
         pass
     signal.signal(signal.SIGALRM, ignore)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGALRM])
     signal.setitimer(signal.ITIMER_REAL, 0.5)
     try:
         termios.tcdrain(fd)
-    except OSError:
+    except (termios.error, OSError):
         pass
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 def start(program, argv, env):

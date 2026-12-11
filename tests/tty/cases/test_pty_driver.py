@@ -1,8 +1,10 @@
 import json
 import os
+import pty
 import shlex
 import subprocess
 import sys
+import time
 
 from tty_driver import IS_WINDOWS, case_tmpdir, run
 
@@ -413,3 +415,34 @@ def test_an_empty_argv_still_writes_the_exec_error_and_exits_127(bin_path):
     assert out.returncode == 127, f"exit {out.returncode}: {out.stderr}"
     assert out.stdout == "", f"the harness went on after the failed exec: {out.stdout!r}"
     assert out.stderr.startswith("cannot start "), out.stderr
+
+
+BLOCKED_ALARM_FAILED_EXEC = r"""
+import signal, sys
+sys.path.insert(0, sys.argv[1])
+import tty_driver
+signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGALRM])
+tty_driver._exit_child("no-such-program", OSError("probe"))
+"""
+
+
+def test_a_blocked_sigalrm_does_not_hold_a_failed_child_in_the_terminal_drain(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("the POSIX pty child")
+    master, slave = pty.openpty()
+    try:
+        started = time.monotonic()
+        proc = subprocess.Popen([sys.executable, "-I", "-c", BLOCKED_ALARM_FAILED_EXEC, TTY_DIR],
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=slave)
+        try:
+            code = proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+            raise AssertionError("the failed child stayed in the terminal drain: SIGALRM was blocked")
+        elapsed = time.monotonic() - started
+    finally:
+        os.close(slave)
+        os.close(master)
+    assert code == 127, f"exit {code}"
+    assert elapsed < 2.0, f"the drain was not bounded: {elapsed:.2f}s"
