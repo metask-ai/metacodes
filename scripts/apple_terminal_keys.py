@@ -1821,7 +1821,11 @@ def command_tcc(args: argparse.Namespace) -> int:
 
 
 def typing_script(texts: Sequence[str], gap: float) -> str:
-    lines = ['tell application "System Events"']
+    lines = [
+        'tell application "System Events"',
+        "\tset frontName to name of first application process whose frontmost is true",
+        '\tif frontName is not "Terminal" then error "refused: the frontmost application is " & frontName & ", not Terminal"',
+    ]
     for text in texts:
         lines += ["\tkeystroke %s" % applescript_text(text), "\tdelay %s" % gap]
     lines.append("end tell")
@@ -1855,28 +1859,50 @@ def write_document(path: Path, profile: Dict[str, Any], tools: Tools) -> None:
     tools.as_xml(path)
 
 
-def command_focus(args: argparse.Namespace) -> int:
-    require_macos()
-    require_runner()
-    require_real(args)
-    tools = Tools()
-    directory = args.out / "session"
-    session = Session(directory, tools, SystemEventsKeys(directory, tools))
-    control = TerminalControl(Scripts(directory, tools, ["harness"]))
-    before = Preferences(tools).export(args.out / "preferences" / "before.plist")
+def stop_all_slots(session: Session) -> None:
+    for slot in session.slots.values():
+        if not (slot.path / "done.json").exists():
+            stop_slot(slot)
+
+
+def focus_cleanup(control: Any, session: Session, name: str, document: Path, window: Optional[Slot]) -> Dict[str, Any]:
+    report: Dict[str, Any] = {}
+    try:
+        leftover = [tty for tty, profile in control.inventory().tabs.items() if profile == name]
+    except ProbeError as error:
+        leftover = []
+        report["inventory_error"] = str(error)
+    report["closed"] = {}
+    for tty in leftover:
+        answer = control.close(tty, [tty])
+        report["closed"][tty] = answer.out if answer.ok else answer.err
+    report["deleted"] = answer_facts(control.delete(name))
+    document.unlink(missing_ok=True)
+    try:
+        stop_all_slots(session)
+    except ProbeError as error:
+        report["stop_error"] = str(error)
+    if window is not None:
+        report["probe_window"] = session.close_owned(control, [window.tty])
+    return report
+
+
+def run_focus(out: Path, tools: Tools, session: Session, control: Any, prefs: Any) -> Dict[str, Any]:
+    before = prefs.export(out / "preferences" / "before.plist")
     source = (before.get(PROFILES_KEY) or {}).get(before.get(DEFAULT_KEY) or "")
     if source is None:
         raise ProbeError("Terminal's default profile is not in its saved settings")
     name = PROFILE_PREFIX + "focus-" + secrets.token_hex(3)
     markers = ["mkf%d" % number for number in range(1, 5)]
+    document = out / "import" / (name + ".terminal")
     facts: Dict[str, Any] = {"profile": name, "markers": {}}
+    window: Optional[Slot] = None
     try:
         with interruptible():
             window = shell_window(session)
             control.focus(window.tty, window_title(window.number))
             time.sleep(0.5)
             mark = len(window.lines())
-            document = args.out / "import" / (name + ".terminal")
             write_document(document, renamed(source, name), tools)
             tools.open_in_terminal(document)
             facts["typing"] = session.keys.run("type", typing_script(markers, 0.4), 30.0)
@@ -1895,15 +1921,26 @@ def command_focus(args: argparse.Namespace) -> int:
             if import_tty:
                 facts["import_close"] = answer_facts(control.close(import_tty, [import_tty]))
                 facts["dialogs_after_close"] = session.keys.dialogs()
-            facts["delete"] = answer_facts(control.delete(name))
-            session.stop_recorders()
-            facts["probe_window"] = session.close_owned(control, [window.tty])
-            after = Preferences(tools).export(args.out / "preferences" / "after.plist")
-            facts["settings_differences"] = preference_differences(before, after)
     finally:
         with shielded():
-            session.stop_recorders()
-            write_json(args.out / "focus.json", facts)
+            facts["cleanup"] = focus_cleanup(control, session, name, document, window)
+            try:
+                facts["settings_differences"] = preference_differences(before, prefs.export(out / "preferences" / "after.plist"))
+            except ProbeError as error:
+                facts["settings_error"] = str(error)
+            write_json(out / "focus.json", facts)
+    return facts
+
+
+def command_focus(args: argparse.Namespace) -> int:
+    require_macos()
+    require_runner()
+    require_real(args)
+    tools = Tools()
+    directory = args.out / "session"
+    session = Session(directory, tools, SystemEventsKeys(directory, tools))
+    control = TerminalControl(Scripts(directory, tools, ["harness"]))
+    facts = run_focus(args.out, tools, session, control, Preferences(tools))
     sys.stdout.write(json.dumps(facts, indent=1, sort_keys=True, default=str) + "\n")
     return 0
 
@@ -1969,19 +2006,27 @@ def quit_and_reopen(tools: Tools, directory: Path) -> bool:
 
 
 class Round:
-    def __init__(self, binary: Path, out: Path, tools: Tools) -> None:
+    def __init__(self, binary: Path, out: Path, tools: Tools, session: Any = None, control: Any = None,
+                 prefs: Any = None) -> None:
         self.binary = [str(binary)]
         self.out = out
+        self.state = out / "state"
         self.tools = tools
-        self.session = Session(out / "session", tools, SystemEventsKeys(out / "session", tools))
+        self.session = session if session is not None else Session(out / "session", tools, SystemEventsKeys(out / "session", tools))
         self.scripts = Scripts(out / "session", tools, ["agent", "harness"])
-        self.control: Any = TerminalControl(self.scripts)
-        self.prefs = Preferences(tools)
+        self.harness: Any = control if control is not None else TerminalControl(Scripts(out / "session", tools, ["harness"]))
+        self.control: Any = control if control is not None else TerminalControl(self.scripts)
+        self.prefs = prefs if prefs is not None else Preferences(tools)
         self.before: Dict[str, Any] = {}
         self.seen: Dict[str, Any] = {"errors": []}
         self.probe: Optional[Slot] = None
         self.untouched: Optional[Slot] = None
         self.new_window: Optional[Slot] = None
+        self.setup_started = False
+        self.restore_ok = False
+
+    def cmd(self, *args: str) -> List[str]:
+        return self.binary + ["terminal-setup", *args, "--state-dir", str(self.state)]
 
     def press(self, slot: Slot, key: str) -> str:
         seen = self.session.measure(slot, key, focuser(self.control))
@@ -1994,14 +2039,17 @@ class Round:
 
     def run(self, reopen: bool) -> Dict[str, Any]:
         self.before = self.prefs.export(self.out / "preferences" / "before.plist")
-        if mapped_profiles(self.before):
+        mapped = mapped_profiles(self.before)
+        if mapped:
             raise ProbeError("a profile already maps Shift+Return (%s): the check needs a Terminal that was not set up"
-                             % ", ".join(mapped_profiles(self.before)))
+                             % ", ".join(mapped))
         try:
             with interruptible():
                 self.body(reopen)
         except (ProbeError, Interrupted) as error:
             self.seen["errors"].append(str(error))
+        except Exception as error:
+            self.seen["errors"].append("%s: %s" % (type(error).__name__, error))
         finally:
             with shielded():
                 self.wind_up()
@@ -2011,12 +2059,21 @@ class Round:
         self.session.start_agent(self.scripts)
         self.untouched = self.session.command_window()
         self.probe = shell_window(self.session)
-        self.seen["before"] = {"probe": self.keys_of(self.probe), "untouched": self.press(self.untouched, "shift-return")}
         tab = self.probe.tty
         stop_slot(self.probe)
-        self.seen["setup"] = run_in_window(self.control, tab, self.binary + ["terminal-setup"], self.out / "setup.txt")
-        self.seen["newline_state"] = run_in_window(self.control, tab, self.binary + ["terminal-setup", "--newline-state"],
-                                                   self.out / "newline.txt")["out"]
+        self.seen["dry_run"] = run_in_window(self.control, tab, self.cmd("--dry-run"), self.out / "dry-run.txt")
+        self.seen["wired"] = self.seen["dry_run"]["rc"] == 0 and ROUTE2_LINE in self.seen["dry_run"]["out"]
+        if not self.seen["wired"]:
+            return
+        self.probe = resume_recorder(self.session, self.control, tab)
+        self.seen["before"] = {"untouched": self.press(self.untouched, "shift-return"), "probe": self.keys_of(self.probe)}
+        stop_slot(self.probe)
+        self.setup_started = True
+        self.seen["setup"] = run_in_window(self.control, tab, self.cmd(), self.out / "setup.txt")
+        if self.seen["setup"]["rc"] != 0:
+            raise ProbeError("terminal-setup exited %d in the probe tab" % self.seen["setup"]["rc"])
+        self.seen["newline_state"] = run_in_window(self.control, tab, self.cmd("--newline-state"), self.out / "newline.txt")["out"]
+        self.seen["front_is_probe"] = self.control.scripts.ask("front", FRONT_SCRIPT).text().strip() == tab
         diff = preference_differences(self.before, self.prefs.export(self.out / "preferences" / "after-setup.plist"))
         self.seen["diff_after_setup"] = diff
         copies = diff["added_profiles"]
@@ -2024,25 +2081,42 @@ class Round:
         self.new_window = self.session.command_window()
         self.seen["after"] = {"probe": self.keys_of(self.probe), "new_window": self.press(self.new_window, "shift-return"),
                               "untouched": self.press(self.untouched, "shift-return")}
-        self.seen["front_is_probe"] = self.control.scripts.ask("front", FRONT_SCRIPT).text().strip() == tab
         known = self.control.inventory()
         self.seen["left_import_windows"] = [other for other, profile in known.tabs.items()
                                             if profile in copies and other not in (tab, self.new_window.tty)]
         if reopen:
             self.reopen_check(copies)
         else:
-            self.restore_check(tab, copies)
+            self.restore_check(tab)
 
-    def restore_check(self, tab: str, copies: List[str]) -> None:
+    def settle_restore(self, result: Dict[str, Any], diff: Dict[str, Any]) -> None:
+        if result["rc"] == 0 and profiles_restored(diff):
+            self.restore_ok = True
+            return
+        self.seen["rollback"] = self.rollback()
+
+    def rollback(self) -> Dict[str, Any]:
+        self.prefs.replace(self.before, self.out / "preferences" / "rollback.plist")
+        return {"diff": preference_differences(self.before, self.prefs.export(self.out / "preferences" / "after-rollback.plist"))}
+
+    def restore_check(self, tab: str) -> None:
         assert self.probe is not None and self.new_window is not None and self.untouched is not None
         stop_slot(self.probe)
-        self.seen["restore"] = run_in_window(self.control, tab, self.binary + ["terminal-setup", "--restore"], self.out / "restore.txt")
+        self.seen["restore"] = run_in_window(self.control, tab, self.cmd("--restore"), self.out / "restore.txt")
         self.probe = resume_recorder(self.session, self.control, tab)
         self.seen["restored"] = {"probe": self.press(self.probe, "shift-return"),
                                  "new_window": self.press(self.new_window, "shift-return"),
                                  "untouched": self.press(self.untouched, "shift-return")}
-        self.seen["diff_after_restore"] = preference_differences(
-            self.before, self.prefs.export(self.out / "preferences" / "after-restore.plist"))
+        diff = preference_differences(self.before, self.prefs.export(self.out / "preferences" / "after-restore.plist"))
+        self.seen["diff_after_restore"] = diff
+        self.settle_restore(self.seen["restore"], diff)
+
+    def quiet_for_quit(self) -> None:
+        assert self.untouched is not None and self.new_window is not None
+        stop_all_slots(self.session)
+        self.seen["closed_before_quit"] = self.session.close_owned(self.control, [self.untouched.tty, self.new_window.tty])
+        self.seen["helper_before_quit"] = self.session.stop_agent(self.control)
+        time.sleep(1.0)
 
     def reopen_check(self, copies: List[str]) -> None:
         assert self.probe is not None
@@ -2053,12 +2127,14 @@ class Round:
         stop_slot(self.probe)
         session_ids: Dict[str, Any] = {"before": run_in_window(self.control, tab, SESSION_ID_COMMAND,
                                                                self.out / "session-id-before.txt")["out"]}
+        self.seen["session_id"] = session_ids
         before_quit = self.prefs.export(self.out / "preferences" / "before-quit.plist")
         summary_before = summary_of(profile_named(before_quit, name))
+        self.quiet_for_quit()
         self.seen["quit"] = quit_and_reopen(self.tools, self.session.directory)
         if not self.seen["quit"]:
             raise ProbeError("Terminal did not quit and reopen: the check stops here")
-        self.control = TerminalControl(Scripts(self.session.directory, self.tools, ["harness"]))
+        self.control = self.harness
         after_reopen = self.prefs.export(self.out / "preferences" / "after-reopen.plist")
         self.seen["reopen"] = {
             "diff_after_reopen": preference_differences(self.before, after_reopen),
@@ -2066,67 +2142,90 @@ class Round:
             "profile_same": profile_named(after_reopen, name) == profile_named(before_quit, name),
         }
         restored = [other for other, profile in self.control.inventory().tabs.items() if profile == name]
+        self.session.strays += restored
         self.seen["reopen"]["restored_tab"] = bool(restored)
         if restored:
             session_ids["after"] = run_in_window(self.control, restored[0], SESSION_ID_COMMAND,
                                                  self.out / "session-id-after.txt")["out"]
-        self.seen["session_id"] = session_ids
         self.new_window = shell_window(self.session)
         self.seen["reopen"]["new_window"] = self.press(self.new_window, "shift-return")
         stop_slot(self.new_window)
-        self.seen["restore"] = run_in_window(self.control, self.new_window.tty, self.binary + ["terminal-setup", "--restore"],
+        self.seen["restore"] = run_in_window(self.control, self.new_window.tty, self.cmd("--restore"),
                                              self.out / "restore-after-reopen.txt")
         self.new_window = resume_recorder(self.session, self.control, self.new_window.tty)
         self.seen["restored"] = {"new_window": self.press(self.new_window, "shift-return")}
-        self.seen["diff_after_restore"] = preference_differences(
-            self.before, self.prefs.export(self.out / "preferences" / "after-restore.plist"))
+        diff = preference_differences(self.before, self.prefs.export(self.out / "preferences" / "after-restore.plist"))
+        self.seen["diff_after_restore"] = diff
+        self.settle_restore(self.seen["restore"], diff)
 
     def wind_up(self) -> None:
-        self.session.stop_recorders()
+        if self.seen["errors"]:
+            for owner in (self.control, self.harness):
+                owner.scripts.abort()
         try:
-            self.seen["windows"] = self.session.close_owned(self.control, [slot.tty for slot in self.session.slots.values()])
+            stop_all_slots(self.session)
+        except ProbeError as error:
+            self.seen["errors"].append("cleanup: %s" % error)
+        try:
+            ttys = [slot.tty for slot in self.session.slots.values()] + self.session.strays
+            self.seen["windows"] = self.session.close_owned(self.control, ttys)
             self.seen["helper_window"] = self.session.stop_agent(self.control)
         except ProbeError as error:
             self.seen["errors"].append("cleanup: %s" % error)
-        if self.seen.get("setup", {}).get("rc") == 0 and "diff_after_restore" not in self.seen:
+        if self.setup_started and not self.restore_ok:
             self.seen["cleanup_restore"] = self.cleanup_restore()
 
     def cleanup_restore(self) -> Dict[str, Any]:
-        control = TerminalControl(Scripts(self.session.directory, self.tools, ["harness"]))
         try:
             window = shell_window(self.session)
-            result = run_in_window(control, window.tty, self.binary + ["terminal-setup", "--restore"], self.out / "cleanup-restore.txt")
-            result["diff"] = preference_differences(self.before, self.prefs.export(self.out / "preferences" / "after-cleanup.plist"))
-            self.session.stop_recorders()
-            self.session.close_owned(control, [window.tty])
-            return result
+            stop_slot(window)
+            result = run_in_window(self.harness, window.tty, self.cmd("--restore"), self.out / "cleanup-restore.txt")
+            diff = preference_differences(self.before, self.prefs.export(self.out / "preferences" / "after-cleanup.plist"))
+            report: Dict[str, Any] = {"restore": result, "diff": diff}
+            if result["rc"] != 0 or not profiles_restored(diff):
+                report["rollback"] = self.rollback()
+            self.session.close_owned(self.harness, [window.tty])
+            return report
         except ProbeError as error:
             return {"error": str(error)}
 
 
+def not_wired_status(seen: Dict[str, Any]) -> str:
+    dry = seen["dry_run"]
+    if dry["rc"] != 0:
+        return "not wired: terminal-setup --dry-run exited %d in the tab; nothing was changed" % dry["rc"]
+    return ("not wired: terminal-setup --dry-run in the tab printed no %r line, so this binary does not take route 2; "
+            "nothing was changed" % ROUTE2_LINE)
+
+
 def product_problems(seen: Dict[str, Any]) -> List[str]:
     problems = list(seen.get("errors", []))
+    if seen.get("wired") is False:
+        return problems
 
     def expect(label: str, got: Any, want: Any) -> None:
         if got != want:
             problems.append("%s: got %r, expected %r" % (label, got, want))
 
     before = seen.get("before")
+    after = seen.get("after")
     if before is None:
         problems.append("nothing was measured before the setup")
     else:
-        expect("before setup, Shift+Return in the probe tab", before["probe"]["shift-return"], PLAIN_HEX)
         expect("before setup, Shift+Return in the untouched window", before["untouched"], PLAIN_HEX)
-    after = seen.get("after")
+        expect("before setup, Shift+Return in the probe tab", before["probe"]["shift-return"], PLAIN_HEX)
     if after is not None and before is not None:
         for key in OTHER_KEYS:
-            expect("after setup, %s in the probe tab (as before)" % key, after["probe"][key], before["probe"][key])
+            expect("after setup, %s in the probe tab" % key, after["probe"][key], before["probe"][key])
         expect("after setup, Shift+Return in the probe tab", after["probe"]["shift-return"], NEWLINE_HEX)
-        expect("after setup, Shift+Return in a new window", after["new_window"], NEWLINE_HEX)
+        expect("after setup, Shift+Return in the new window", after["new_window"], NEWLINE_HEX)
         expect("after setup, Shift+Return in the untouched window", after["untouched"], PLAIN_HEX)
     if "setup" in seen:
         expect("terminal-setup exit code", seen["setup"]["rc"], 0)
-    expect("--newline-state in the probe tab", seen.get("newline_state"), "shift-enter")
+    if "newline_state" in seen:
+        expect("--newline-state in the probe tab", seen["newline_state"], "shift-enter")
+    if "front_is_probe" in seen:
+        expect("the front window after setup is the probe tab", seen["front_is_probe"], True)
     diff = seen.get("diff_after_setup")
     if diff is not None:
         if len(diff["added_profiles"]) != 1:
@@ -2135,25 +2234,54 @@ def product_problems(seen: Dict[str, Any]) -> List[str]:
         expect("selection changed by setup", diff["changed_selection"], [DEFAULT_KEY, STARTUP_KEY])
     if seen.get("left_import_windows"):
         problems.append("the import opened a window that is still open: %r" % seen["left_import_windows"])
-    expect("the front window after setup is the probe tab", seen.get("front_is_probe"), True)
     if "restore" in seen:
         expect("terminal-setup --restore exit code", seen["restore"]["rc"], 0)
     restored = seen.get("restored")
     if restored is not None:
         for label, hexed in restored.items():
-            expect("after restore, Shift+Return in %s" % label, hexed, PLAIN_HEX)
+            expect("after restore, Shift+Return in the %s" % label.replace("_", " "), hexed, PLAIN_HEX)
     if "diff_after_restore" in seen:
-        after_restore = seen["diff_after_restore"]
-        expect("saved profiles after restore differ from before setup", profiles_restored(after_restore), True)
+        expect("saved profiles after restore differ from before setup", profiles_restored(seen["diff_after_restore"]), True)
+    if "rollback" in seen:
+        problems.append("terminal-setup --restore did not return the saved settings: they were rolled back with defaults import")
+    cleanup = seen.get("cleanup_restore")
+    if cleanup is not None:
+        if "error" in cleanup:
+            problems.append("the cleanup restore did not run: %s" % cleanup["error"])
+        elif "rollback" in cleanup or not profiles_restored(cleanup["diff"]):
+            problems.append("the cleanup restore left the saved settings changed")
     reopen = seen.get("reopen")
     if reopen is not None:
         expect("the copy's saved summary after reopening Terminal", reopen["summary_same"], True)
-        expect("after reopening Terminal, the copy's saved profile", reopen["profile_same"], True)
-        expect("after reopening, Shift+Return in a new window", reopen["new_window"], NEWLINE_HEX)
+        expect("the copy's saved profile after reopening Terminal", reopen["profile_same"], True)
+        expect("after reopening Terminal, Shift+Return in a new window (the copy is still the default)", reopen["new_window"], NEWLINE_HEX)
     session_id = seen.get("session_id", {})
     if "after" in session_id:
-        expect("TERM_SESSION_ID after reopening", session_id["after"], session_id.get("before"))
+        expect("TERM_SESSION_ID of the restored tab after reopening Terminal", session_id["after"], session_id.get("before"))
     return problems
+
+
+def product_facts(binary: Path, out: Path, tools: Tools, reopen: bool, session: Any = None, control: Any = None,
+                  prefs: Any = None) -> Dict[str, Any]:
+    facts: Dict[str, Any] = {"binary": str(binary), "reopen": reopen}
+    try:
+        seen = Round(binary, out, tools, session, control, prefs).run(reopen)
+    except ProbeError as error:
+        seen = {"errors": [str(error)]}
+    facts["seen"] = seen
+    facts["problems"] = product_problems(seen)
+    if seen.get("wired") is False:
+        facts["status"] = not_wired_status(seen)
+    elif "wired" not in seen:
+        facts["status"] = "not checked"
+    else:
+        facts["status"] = "wired: %d problem(s)" % len(facts["problems"])
+        facts["system"] = tools.system()
+    return facts
+
+
+def product_exit(facts: Dict[str, Any]) -> int:
+    return 1 if facts["problems"] else 0
 
 
 def product_table(facts: Dict[str, Any]) -> str:
@@ -2163,41 +2291,18 @@ def product_table(facts: Dict[str, Any]) -> str:
     return "\n".join(rows) + "\n"
 
 
-def run_binary(binary: Path, argv: Sequence[str], timeout: float) -> Dict[str, Any]:
-    try:
-        done = subprocess.run([str(binary), *argv], capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        return {"rc": None, "out": "", "err": "no exit in %d s" % timeout}
-    return {"rc": done.returncode, "out": done.stdout.strip(), "err": done.stderr.strip()}
-
-
 def command_product(args: argparse.Namespace) -> int:
     require_macos()
     require_runner()
     require_real(args)
     if not args.binary.is_file() or not os.access(args.binary, os.X_OK):
         raise ProbeError("--binary is not an executable file: %s" % args.binary)
-    facts: Dict[str, Any] = {"binary": str(args.binary), "reopen": args.reopen}
-    dry = run_binary(args.binary, ["terminal-setup", "--dry-run"], 60.0)
-    facts["dry_run"] = dry
-    if ROUTE2_LINE not in dry["out"]:
-        facts["status"] = ("not wired: terminal-setup --dry-run prints no %r line, so this binary does not take route 2; "
-                           "nothing was changed" % ROUTE2_LINE)
-    else:
-        tools = Tools()
-        facts["system"] = tools.system()
-        facts["status"] = "wired"
-        try:
-            facts["seen"] = Round(args.binary, args.out, tools).run(args.reopen)
-        except ProbeError as error:
-            facts["seen"] = {"errors": [str(error)]}
-        facts["problems"] = product_problems(facts["seen"])
-        facts["status"] = "checked: %d problem(s)" % len(facts["problems"])
+    facts = product_facts(args.binary, args.out, Tools(), args.reopen)
     write_json(args.out / "product.json", facts)
     table = product_table(facts)
     (args.out / "product.md").write_text(table, encoding="utf-8")
     sys.stdout.write(table)
-    return 0
+    return product_exit(facts)
 
 
 def parser() -> argparse.ArgumentParser:

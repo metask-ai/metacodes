@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import io
 import json
 import os
@@ -1242,7 +1243,7 @@ class ProductProblemsTest(unittest.TestCase):
         problems = "\n".join(probe.product_problems(seen))
         for part in ("after setup, Shift+Return in the probe tab", "after setup, f5 in the probe tab",
                      "terminal-setup exit code", "--newline-state in the probe tab", "setup should add one profile",
-                     "import opened a window", "front window after setup", "after restore, Shift+Return in new_window",
+                     "import opened a window", "front window after setup", "after restore, Shift+Return in the new window",
                      "saved profiles after restore differ", "did not answer in 30 s"):
             self.assertIn(part, problems)
 
@@ -1252,31 +1253,403 @@ class ProductProblemsTest(unittest.TestCase):
         seen["session_id"] = {"before": "A", "after": "B"}
         problems = "\n".join(probe.product_problems(seen))
         self.assertIn("summary after reopening", problems)
-        self.assertIn("TERM_SESSION_ID after reopening", problems)
+        self.assertIn("TERM_SESSION_ID of the restored tab after reopening", problems)
 
     def test_a_check_that_measured_nothing_says_so(self) -> None:
         self.assertIn("nothing was measured before the setup", "\n".join(probe.product_problems({"errors": []})))
 
 
-class ProductNotWiredTest(unittest.TestCase):
-    @unittest.skipUnless(POSIX, "a shell script stands in for the binary")
-    def test_a_binary_without_route_two_is_reported_as_not_wired_and_changes_nothing(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            binary = root / "metacodes"
-            binary.write_text("#!/bin/sh\necho 'Terminal: Apple Terminal.'\necho 'Dry run: nothing changed.'\n", encoding="utf-8")
-            binary.chmod(0o755)
-            out = root / "out"
-            stdout = io.StringIO()
-            with mock.patch.object(probe, "require_macos"), mock.patch.object(probe, "require_runner"), \
-                    mock.patch("sys.stdout", stdout):
-                code = probe.main(["product-check", "--real-terminal", "--binary", str(binary), "--out", str(out)])
-            self.assertEqual(code, 0)
-            facts = read_json_file(out / "product.json")
-            self.assertTrue(facts["status"].startswith("not wired"), facts["status"])
-            self.assertEqual(facts["dry_run"]["rc"], 0)
-            self.assertIn("| Status | not wired", (out / "product.md").read_text(encoding="utf-8"))
-            self.assertIn("| Status | not wired", stdout.getvalue())
+ROUTE_DRY = (
+    "Terminal: Apple Terminal.\n"
+    "Adds a profile to Terminal and changes which profile this tab and new windows use:\n"
+    '  "Basic (metacodes)": a copy of "Basic" with Shift+Return -> Esc+Return in its key map\n'
+    "Dry run: nothing changed.\n"
+)
+LEGACY_DRY = "Terminal: Apple Terminal.\nDry run: nothing changed.\n"
+COPY_NAME = "Basic (metacodes)"
+OTHER_HEX = {"return": "0d", "f5": "1b5b31353a7e", "shift-right": "1b5b313b3243", "option-left": "1b62"}
+FAKE_BINARY = """#!/bin/sh
+here=$(dirname "$0")
+[ "$1" = terminal-setup ] || exit 2
+shift
+mode=apply
+dir=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --state-dir) dir="$2"; shift ;;
+    --dry-run) mode=dry ;;
+    --restore) mode=restore ;;
+    --newline-state) mode=newline ;;
+    *) echo "unknown argument $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+[ -n "$dir" ] || { echo "terminal-setup needs --state-dir" >&2; exit 2; }
+mkdir -p "$dir"
+case $mode in
+  dry) cat "$here/dry.txt" ;;
+  newline) if [ -f "$dir/applied" ]; then echo shift-enter; else echo ctrl-j; fi ;;
+  apply)
+    if [ ! -f "$here/noop-apply" ]; then touch "$dir/applied"; fi
+    if [ -f "$here/fail-apply" ]; then echo "apply failed" >&2; exit 1; fi
+    echo "Done." ;;
+  restore)
+    if [ -f "$here/fail-restore" ]; then echo "restore failed" >&2; exit 1; fi
+    rm -f "$dir/applied"
+    echo "Undone." ;;
+esac
+"""
+
+
+class ProductTerminal:
+    def __init__(self, root: Path, out: Path, dry: str, *flags: str) -> None:
+        self.session = out / "session"
+        self.state = out / "state"
+        self.binary = root / "metacodes"
+        self.binary.write_text(FAKE_BINARY, encoding="utf-8")
+        self.binary.chmod(0o755)
+        (root / "dry.txt").write_text(dry, encoding="utf-8")
+        for flag in flags:
+            (root / flag).touch()
+        self.profiles: Dict[str, Dict[str, Any]] = {"Basic": {"name": "Basic"}}
+        self.default = "Basic"
+        self.startup = "Basic"
+        self.tabs: Dict[str, Dict[str, Any]] = {}
+        self.recorders: Dict[str, Path] = {}
+        self.events: List[str] = []
+        self.violations: List[str] = []
+        self.tab_lines: List[tuple] = []
+        self.running = True
+        self.front: Optional[str] = None
+        self.at_quit: List[str] = []
+        self.fail_setup = False
+        self.fail_type = False
+        self.counter = 0
+
+    def new_tab(self, profile: str) -> str:
+        self.counter += 1
+        tty = "/dev/ttyfake%d" % self.counter
+        self.tabs[tty] = {"profile": profile, "closed": False}
+        return tty
+
+    def new_recorder(self, tty: str) -> None:
+        number = len(list(self.session.glob("slot-*"))) + 1
+        path = self.session / ("slot-%d" % number)
+        path.mkdir(parents=True)
+        (path / "keys.jsonl").touch()
+        probe.write_json(path / "ready.json", {"slot": number, "tty": tty, "pid": 0})
+        self.recorders[tty] = path
+        threading.Thread(target=self.record_until_stopped, args=(path,), daemon=True).start()
+
+    def record_until_stopped(self, path: Path) -> None:
+        while not ((path / "stop").exists() or (self.session / "stop-recorders").exists()):
+            time.sleep(0.02)
+        probe.write_json(path / "done.json", {"at": time.time()})
+
+    def open(self, path: Optional[Path]) -> None:
+        if path is None:
+            self.running = True
+            self.events.append("reopen")
+            for profile in self.at_quit or [self.default]:
+                self.new_tab(profile)
+            return
+        if path.suffix == ".terminal":
+            name = path.stem
+            self.profiles[name] = {"name": name}
+            self.new_tab(name)
+            self.events.append("import %s" % name)
+            return
+        if "agent --session" in path.read_text(encoding="utf-8"):
+            tty = self.new_tab(self.default)
+            probe.write_json(self.session / "agent.json", {"tty": tty, "pid": 0})
+            self.events.append("agent")
+            return
+        tty = self.new_tab(self.default)
+        self.new_recorder(tty)
+        self.events.append("window %s" % tty)
+
+    def settings(self) -> Dict[str, Any]:
+        return {probe.DEFAULT_KEY: self.default, probe.STARTUP_KEY: self.startup,
+                probe.PROFILES_KEY: copy.deepcopy(self.profiles)}
+
+    def load(self, settings: Dict[str, Any]) -> None:
+        self.profiles = copy.deepcopy(settings[probe.PROFILES_KEY])
+        self.default = settings[probe.DEFAULT_KEY]
+        self.startup = settings[probe.STARTUP_KEY]
+
+    def inventory(self) -> probe.Inventory:
+        tabs = {tty: tab["profile"] for tty, tab in self.tabs.items() if not tab["closed"]}
+        return probe.Inventory(default=self.default, startup=self.startup, profiles=sorted(self.profiles),
+                               tabs=tabs, windows={tty: tty for tty in tabs})
+
+    def run_in_tab(self, tty: str, line: str) -> probe.Answer:
+        tab = self.tabs.get(tty)
+        if tab is None or tab["closed"]:
+            return probe.Answer(False, "", "no such tab", 0.0, False, "harness")
+        self.tab_lines.append((tty, line))
+        if "terminal-setup" in line:
+            recorder = self.recorders.get(tty)
+            if recorder is not None and not (recorder / "done.json").exists():
+                self.violations.append("terminal-setup ran in %s while its recorder was running" % tty)
+            if self.fail_setup and not any(flag in line for flag in ("--dry-run", "--restore", "--newline-state")):
+                return probe.Answer(False, "", "refused for the test", 0.0, False, "harness")
+        if "record --session" in line:
+            self.new_recorder(tty)
+            return probe.Answer(True, "ok", "", 0.0, False, "harness")
+        subprocess.run(["/bin/sh", "-c", line], capture_output=True, text=True,
+                       env=dict(os.environ, TERM_SESSION_ID="fake-session"))
+        if "terminal-setup" in line:
+            self.after_binary(tty, line)
+        return probe.Answer(True, "ok", "", 0.0, False, "harness")
+
+    def after_binary(self, tty: str, line: str) -> None:
+        if "--dry-run" in line or "--newline-state" in line:
+            return
+        applied = (self.state / "applied").exists()
+        if "--restore" in line:
+            if not applied:
+                self.profiles.pop(COPY_NAME, None)
+                self.default = self.startup = "Basic"
+                for other in self.tabs.values():
+                    if other["profile"] == COPY_NAME:
+                        other["profile"] = "Basic"
+                self.events.append("restore")
+            return
+        if applied:
+            self.profiles[COPY_NAME] = {"name": COPY_NAME, probe.KEY_MAP: {probe.SHIFT_RETURN: probe.NEWLINE_SEQUENCE}}
+            self.default = self.startup = COPY_NAME
+            self.tabs[tty]["profile"] = COPY_NAME
+            self.events.append("apply")
+
+    def close(self, tty: str, owned: Sequence[str]) -> probe.Answer:
+        tab = self.tabs.get(tty)
+        if tab is not None and not tab["closed"]:
+            tab["closed"] = True
+            self.events.append("close %s" % tty)
+        return probe.Answer(True, "closed", "", 0.0, False, "harness")
+
+    def delete(self, name: str) -> probe.Answer:
+        self.profiles.pop(name, None)
+        self.events.append("delete %s" % name)
+        return probe.Answer(True, "ok", "", 0.0, False, "harness")
+
+    def quit(self) -> Dict[str, Any]:
+        agent_file = self.session / "agent.json"
+        if agent_file.exists() and (self.session / "stop").exists():
+            self.tabs[probe.read_json(agent_file)["tty"]]["closed"] = True
+        self.at_quit = [tab["profile"] for tab in self.tabs.values() if not tab["closed"]]
+        for tty, tab in self.tabs.items():
+            recorder = self.recorders.get(tty)
+            if not tab["closed"] and recorder is not None and not (recorder / "done.json").exists():
+                self.violations.append("quit while the recorder in %s was running" % tty)
+            tab["closed"] = True
+        self.running = False
+        self.events.append("quit")
+        return {"ok": True, "out": "", "err": "", "seconds": 0.0, "timed_out": False}
+
+
+class ProductTools(probe.Tools):
+    def __init__(self, fake: ProductTerminal) -> None:
+        super().__init__()
+        self.fake = fake
+
+    def open_in_terminal(self, path: Optional[Path]) -> None:
+        self.fake.open(path)
+
+    def as_xml(self, path: Path) -> bool:
+        return True
+
+    def system(self) -> Dict[str, str]:
+        return {"macos": "15.0", "build": "fake", "machine": "arm64", "terminal": "fake"}
+
+    def terminal_running(self) -> bool:
+        return self.fake.running
+
+    def quit_terminal(self, path: Path) -> Dict[str, Any]:
+        return self.fake.quit()
+
+
+class ProductKeys:
+    name = "fake"
+    wait = 0.05
+
+    def __init__(self, fake: ProductTerminal) -> None:
+        self.fake = fake
+
+    def press(self, key: Any, slot: Any) -> str:
+        names = {value: name for name, value in probe.KEYS.items()}
+        if (slot.path / "done.json").exists():
+            return ""
+        tab = self.fake.tabs.get(slot.tty, {})
+        if names[key] == "shift-return":
+            hexed = "1b0d" if tab.get("profile") == COPY_NAME else "0d"
+        else:
+            hexed = OTHER_HEX[names[key]]
+        with (slot.path / "keys.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"at": time.time(), "hex": hexed}) + "\n")
+        return ""
+
+    def dialogs(self) -> List[str]:
+        return []
+
+    def run(self, name: str, source: str, timeout: float = 20.0) -> Dict[str, Any]:
+        if self.fake.fail_type:
+            raise probe.ProbeError("typing refused for the test")
+        return {"ok": True, "out": "", "err": "", "seconds": 0.0, "timed_out": False}
+
+
+class ProductScripts:
+    def __init__(self, fake: ProductTerminal) -> None:
+        self.fake = fake
+        self.aborting = False
+
+    def abort(self) -> None:
+        self.aborting = True
+
+    def ask(self, name: str, source: str) -> probe.Answer:
+        text = (self.fake.front or "") if name == "front" else ""
+        return probe.Answer(True, text, "", 0.0, False, "harness")
+
+
+class ProductControl:
+    def __init__(self, fake: ProductTerminal) -> None:
+        self.fake = fake
+        self.scripts = ProductScripts(fake)
+
+    def inventory(self) -> probe.Inventory:
+        return self.fake.inventory()
+
+    def focus(self, tty: str, title: str) -> probe.Answer:
+        self.fake.front = tty
+        return probe.Answer(True, "ok", "", 0.0, False, "harness")
+
+    def run_in_tab(self, tty: str, line: str) -> probe.Answer:
+        return self.fake.run_in_tab(tty, line)
+
+    def close(self, tty: str, owned: Sequence[str]) -> probe.Answer:
+        return self.fake.close(tty, owned)
+
+    def delete(self, name: str) -> probe.Answer:
+        return self.fake.delete(name)
+
+
+class ProductPrefs:
+    def __init__(self, fake: ProductTerminal) -> None:
+        self.fake = fake
+        self.replaced: List[Dict[str, Any]] = []
+
+    def export(self, path: Path) -> Dict[str, Any]:
+        return self.fake.settings()
+
+    def replace(self, settings: Dict[str, Any], path: Path) -> None:
+        self.replaced.append(copy.deepcopy(settings))
+        self.fake.load(settings)
+
+
+class ProductFlowTest(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.out = self.root / "out"
+        self.out.mkdir()
+
+    def build(self, dry: str, *flags: str) -> None:
+        (self.root / "bin").mkdir()
+        self.fake = ProductTerminal(self.root / "bin", self.out, dry, *flags)
+        self.tools = ProductTools(self.fake)
+        self.session = probe.Session(self.out / "session", self.tools, ProductKeys(self.fake))
+        self.control = ProductControl(self.fake)
+        self.prefs = ProductPrefs(self.fake)
+
+    def product(self, reopen: bool = False) -> Dict[str, Any]:
+        return probe.product_facts(self.fake.binary, self.out, self.tools, reopen, self.session, self.control, self.prefs)
+
+    def test_the_dry_run_runs_in_a_tab_with_its_own_state_dir_and_reports_not_wired(self) -> None:
+        self.build(LEGACY_DRY)
+        facts = self.product()
+        self.assertTrue(facts["status"].startswith("not wired"), facts["status"])
+        self.assertEqual((facts["problems"], probe.product_exit(facts)), ([], 0))
+        dry = [line for _, line in self.fake.tab_lines if "--dry-run" in line]
+        self.assertEqual(len(dry), 1)
+        self.assertIn(str(self.out / "state"), dry[0])
+        self.assertIn("Dry run: nothing changed", facts["seen"]["dry_run"]["out"])
+        self.assertEqual(sorted(self.fake.profiles), ["Basic"])
+        self.assertEqual(self.fake.violations, [])
+
+    def test_a_route_two_binary_is_checked_through_the_tab_and_leaves_nothing_behind(self) -> None:
+        self.build(ROUTE_DRY)
+        facts = self.product()
+        self.assertEqual(facts["problems"], [], facts["problems"])
+        self.assertEqual(facts["status"], "wired: 0 problem(s)")
+        self.assertEqual(probe.product_exit(facts), 0)
+        setup_lines = [line for _, line in self.fake.tab_lines if "terminal-setup" in line]
+        self.assertTrue(setup_lines)
+        self.assertTrue(all(str(self.out / "state") in line for line in setup_lines))
+        self.assertEqual(facts["seen"]["after"]["probe"]["shift-return"], "1b0d")
+        self.assertEqual(facts["seen"]["restored"]["probe"], "0d")
+        self.assertEqual(sorted(self.fake.profiles), ["Basic"])
+        self.assertEqual(self.fake.violations, [])
+
+    def test_a_check_that_finds_a_defect_exits_with_1(self) -> None:
+        self.build(ROUTE_DRY, "noop-apply")
+        facts = self.product()
+        self.assertEqual(probe.product_exit(facts), 1)
+        text = "\n".join(facts["problems"])
+        self.assertIn("after setup, Shift+Return in the probe tab", text)
+        self.assertIn("--newline-state in the probe tab", text)
+
+    def test_reopen_stops_recorders_and_closes_windows_before_quitting_and_closes_the_restored_tab(self) -> None:
+        self.build(ROUTE_DRY)
+        facts = self.product(reopen=True)
+        self.assertEqual(facts["problems"], [], facts["problems"])
+        quit_at = self.fake.events.index("quit")
+        self.assertTrue(any(event.startswith("close ") for event in self.fake.events[:quit_at]))
+        self.assertTrue(facts["seen"]["reopen"]["restored_tab"])
+        self.assertEqual(self.fake.violations, [])
+        self.assertEqual([tty for tty, tab in self.fake.tabs.items() if not tab["closed"]], [])
+
+    def test_a_setup_that_stops_halfway_gets_a_cleanup_restore_in_a_stopped_window(self) -> None:
+        self.build(ROUTE_DRY, "fail-apply")
+        facts = self.product()
+        self.assertIn("terminal-setup exited 1 in the probe tab", "\n".join(facts["problems"]))
+        self.assertEqual(facts["seen"]["cleanup_restore"]["restore"]["rc"], 0)
+        self.assertEqual(sorted(self.fake.profiles), ["Basic"])
+        self.assertEqual(self.fake.violations, [])
+
+    def test_a_failed_restore_is_rolled_back_to_the_saved_settings(self) -> None:
+        self.build(ROUTE_DRY, "fail-restore")
+        facts = self.product()
+        initial = {probe.DEFAULT_KEY: "Basic", probe.STARTUP_KEY: "Basic", probe.PROFILES_KEY: {"Basic": {"name": "Basic"}}}
+        self.assertEqual(self.prefs.replaced[0], initial)
+        self.assertEqual(sorted(self.fake.profiles), ["Basic"])
+        text = "\n".join(facts["problems"])
+        self.assertIn("rolled back with defaults import", text)
+        self.assertIn("terminal-setup --restore exit code", text)
+
+    def test_wind_up_tells_every_script_channel_to_abort_after_an_error(self) -> None:
+        self.build(ROUTE_DRY)
+        self.fake.fail_setup = True
+        facts = self.product()
+        self.assertIn("refused for the test", "\n".join(facts["problems"]))
+        self.assertTrue(self.control.scripts.aborting)
+        self.assertEqual(sorted(self.fake.profiles), ["Basic"])
+
+    def test_focus_probe_leaves_no_window_profile_or_document_when_the_run_fails(self) -> None:
+        self.build(ROUTE_DRY)
+        self.fake.fail_type = True
+        with self.assertRaises(probe.ProbeError):
+            probe.run_focus(self.out, self.tools, self.session, self.control, self.prefs)
+        self.assertEqual(sorted(self.fake.profiles), ["Basic"])
+        self.assertEqual([tty for tty, tab in self.fake.tabs.items() if not tab["closed"]], [])
+        self.assertEqual(list((self.out / "import").glob("*.terminal")), [])
+        self.assertTrue((self.out / "focus.json").exists())
+
+
+class TypingScriptFrontTest(unittest.TestCase):
+    def test_the_front_application_is_checked_before_the_first_key(self) -> None:
+        text = probe.typing_script(["mkf1"], 0.4)
+        self.assertLess(text.index('frontName is not "Terminal"'), text.index("keystroke"))
 
 
 @unittest.skipUnless(POSIX, "a shell stands in for the tab")

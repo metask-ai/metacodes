@@ -612,17 +612,18 @@ both forms of the experiment on GitHub's macOS 15 and macOS 26 runners and
 reopens Terminal at the end to see what it kept. Its `runners` input takes
 `macos-15`, `macos-26` or `both`.
 
-Five more commands run only on a GitHub macOS runner (they refuse anywhere
+Four more commands run only on a GitHub macOS runner (they refuse anywhere
 else, because they reset Terminal's automation grant or read and drive
 Terminal on the machine they run on). `fresh-probe` reads the saved settings
 and the profiles that ship inside Terminal.app before anything changes them.
 `tcc-probe` resets Terminal's Apple events grant and times the first AppleScript
 sent from inside Terminal, with a 5 second limit. `focus-probe` sends keys
 while Terminal opens an imported profile and reports which window got them.
-`product-check` runs `metacodes terminal-setup` in a Terminal tab and checks
-the result; with `--reopen` it quits and reopens Terminal before the undo. It
-reports `not wired` and changes nothing when the binary's
-`terminal-setup --dry-run` does not print its profile-copy line.
+`product-check` runs `metacodes terminal-setup` in a Terminal tab, with its
+state under the output directory (`--state-dir`), and checks the result; with
+`--reopen` it quits and reopens Terminal before the undo. It reports `not wired`
+and changes nothing when the binary's `terminal-setup --dry-run` does not print
+its profile-copy line, and exits 1 when a check fails.
 
 "Current tab" and "New window" are the bytes Shift+Return sent right after the
 step, without reopening Terminal: `1b 0d` is the newline, `0d` a plain Return.
