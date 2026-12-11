@@ -94,36 +94,17 @@ pub const StateSource = struct {
     journal: *EventJournal, // U5 B1:快照带 seq(锁内 count())供附着握手
     /// 生成期标志(driver 维护;web run 持有自己的,daemon 指 host.generating)。
     generating: *std.atomic.Value(bool),
-    abi: ?*WebAbi = null,
+    abi: *WebAbi,
 
-    /// **U5 B1:附着快照**（HTTP 线程调）。核心：
-    /// - **seq = journal.count()（锁内，Linus ① 定死）**：语义=下界，客户端订阅 `?since=seq` 严格续接。
-    /// - **slice 字段(model/dirs) 经 app.snapshotSlices 锁内 dup 读**：避免撞 driver free 的 UAF(§1.4)。
-    /// - 标量(mode/usage/generating)直读(值语义良性 skew)。
     pub fn spans(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
         const self: *StateSource = @ptrCast(@alignCast(ctx));
-        if (self.abi) |abi| return abi.readSpans(allocator);
-        const store = @import("metacodes-base").util.span_store;
-        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const dir = self.app.session_dir_cell.copy(&dir_buf) orelse "";
-        return store.readAsRequest(allocator, dir, @import("metacodes-base").version.semver);
+        return self.abi.readSpans(allocator);
     }
 
     pub fn snapshot(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
         const self: *StateSource = @ptrCast(@alignCast(ctx));
         const seq = self.journal.count(); // 锁内取（Linus ①：seq 定序 + 跨线程可见性）
         const epoch = self.journal.epochHex(); // seq 所属的 journal(重连游标 ?since=seq&epoch=epoch)
-        const slices: ?app_mod.SnapshotSlices = if (self.abi == null) try self.app.snapshotSlices(allocator) else null;
-        defer if (slices) |legacy| {
-            allocator.free(legacy.model);
-            for (legacy.dirs) |d| allocator.free(d);
-            allocator.free(legacy.dirs);
-        };
-        // **U6 A4:附着 agent roster**。attach 客户端据此见 attach 前已 spawn 的 agent(之后靠
-        // agent_lifecycle SSE 增量)。snapshotJobs **线程安全**(registry mutex 内 dup 值语义),
-        // 比 U5 model/dirs 更省心(JobSnapshot 本就是 owned 值拷贝,非裸跨线程 slice)。
-        // **task#19 已修**:TaskStore 加 mutex 后,task 列表进快照(下方 snapshotTasks 锁内 dup 读)。
-        // attach 客户端由此见 mid-session 已有 task(完整 attach),不再只靠 tasks_changed 增量近似。
         const AgentView = struct {
             id: []const u8,
             agent_type: []const u8,
@@ -132,71 +113,30 @@ pub const StateSource = struct {
             tool_calls: u32,
             foreground: bool,
         };
-        const RegT = @import("metacodes-internal").core.agent_job_registry.AgentJobRegistry;
-        var job_snaps: []RegT.JobSnapshot = &.{};
-        var agent_views: []AgentView = &.{};
-        const abi_jobs_json: ?[]u8 = if (self.abi) |abi| try abi.readJobs(allocator) else null;
-        defer if (abi_jobs_json) |json| allocator.free(json);
+        const jobs_json = try self.abi.readJobs(allocator);
+        defer allocator.free(jobs_json);
         const AbiJob = struct { id: []const u8, agent_type: []const u8, status: []const u8, turns: u32, tool_calls: u32, foreground: bool };
-        const AbiJobs = struct { agent: []const AbiJob };
-        var abi_jobs: ?std.json.Parsed(AbiJobs) = if (abi_jobs_json) |json|
-            try std.json.parseFromSlice(AbiJobs, allocator, json, .{ .ignore_unknown_fields = true })
-        else
-            null;
-        defer if (abi_jobs) |*parsed| parsed.deinit();
-        if (abi_jobs) |parsed| {
-            agent_views = try allocator.alloc(AgentView, parsed.value.agent.len);
-            for (agent_views, parsed.value.agent) |*view, job| view.* = .{
-                .id = job.id,
-                .agent_type = job.agent_type,
-                .state = job.status,
-                .turns = job.turns,
-                .tool_calls = job.tool_calls,
-                .foreground = job.foreground,
-            };
-        } else if (self.app.agentJobsPtr()) |reg| {
-            job_snaps = reg.snapshotJobsForSession(allocator, self.app.session_id) catch &.{};
-            agent_views = allocator.alloc(AgentView, job_snaps.len) catch &.{};
-            for (job_snaps, 0..) |js, i| {
-                if (i >= agent_views.len) break; // alloc 失败降级(agent_views 空)
-                agent_views[i] = .{
-                    .id = js.id,
-                    .agent_type = js.agent_type,
-                    .state = @tagName(js.status), // JobStatus tagName(静态串)
-                    .turns = js.turns,
-                    .tool_calls = js.tool_calls,
-                    .foreground = js.foreground,
-                };
-            }
-        }
-        defer {
-            if (agent_views.len > 0) allocator.free(agent_views);
-            if (job_snaps.len > 0) RegT.freeSnapshots(allocator, job_snaps);
-        }
-        // **task#19:附着快照带 task 列表**。TaskStore 加 mutex 后 HTTP 线程可安全读(snapshotTasks
-        // 锁内 dup 值语义)。attach 客户端由此见 attach 前 mid-session 已有 task,不再只靠 tasks_changed 增量。
-        const TaskView = struct { id: []const u8, subject: []const u8, state: []const u8 };
-        const raw_tasks = if (self.abi == null) self.app.tasks.snapshotTasks(allocator) catch &.{} else &.{};
-        defer @import("metacodes-internal").core.task_store.TaskStore.freeTaskViews(allocator, raw_tasks);
-        const abi_tasks_json: ?[]u8 = if (self.abi) |abi| try abi.readTasks(allocator) else null;
-        defer if (abi_tasks_json) |json| allocator.free(json);
+        const jobs = try std.json.parseFromSlice(struct { agent: []const AbiJob }, allocator, jobs_json, .{ .ignore_unknown_fields = true });
+        defer jobs.deinit();
+        const agent_views = try allocator.alloc(AgentView, jobs.value.agent.len);
+        defer allocator.free(agent_views);
+        for (agent_views, jobs.value.agent) |*view, job| view.* = .{
+            .id = job.id,
+            .agent_type = job.agent_type,
+            .state = job.status,
+            .turns = job.turns,
+            .tool_calls = job.tool_calls,
+            .foreground = job.foreground,
+        };
+        const tasks_json = try self.abi.readTasks(allocator);
+        defer allocator.free(tasks_json);
         const AbiTask = struct { id: []const u8, subject: []const u8, status: []const u8 };
-        const AbiTasks = struct { tasks: []const AbiTask };
-        var abi_tasks = if (abi_tasks_json) |json|
-            try std.json.parseFromSlice(AbiTasks, allocator, json, .{ .ignore_unknown_fields = true })
-        else
-            null;
-        defer if (abi_tasks) |*parsed| parsed.deinit();
-        var task_views: []TaskView = &.{};
-        if (abi_tasks) |tasks| {
-            task_views = try allocator.alloc(TaskView, tasks.value.tasks.len);
-            for (task_views, tasks.value.tasks) |*view, task| view.* = .{ .id = task.id, .subject = task.subject, .state = task.status };
-        } else if (raw_tasks.len > 0) task_views = allocator.alloc(TaskView, raw_tasks.len) catch &.{};
-        defer if (task_views.len > 0) allocator.free(task_views);
-        for (raw_tasks, 0..) |t, i| {
-            if (i >= task_views.len) break;
-            task_views[i] = .{ .id = t.id, .subject = t.subject, .state = t.status.toString() };
-        }
+        const tasks = try std.json.parseFromSlice(struct { tasks: []const AbiTask }, allocator, tasks_json, .{ .ignore_unknown_fields = true });
+        defer tasks.deinit();
+        const TaskView = struct { id: []const u8, subject: []const u8, state: []const u8 };
+        const task_views = try allocator.alloc(TaskView, tasks.value.tasks.len);
+        defer allocator.free(task_views);
+        for (task_views, tasks.value.tasks) |*view, task| view.* = .{ .id = task.id, .subject = task.subject, .state = task.status };
 
         const plugin_inventory_json = try self.app.describePlugins(allocator);
         defer allocator.free(plugin_inventory_json);
@@ -218,31 +158,21 @@ pub const StateSource = struct {
             null;
         defer if (capabilities) |*parsed| parsed.deinit();
 
-        const abi_view: ?WebAbi.View = if (self.abi) |abi| try abi.view(allocator) else null;
-        defer if (abi_view) |v| v.deinit(allocator);
-        var abi_directories = if (abi_view) |v|
-            try std.json.parseFromSlice(Directories, allocator, v.directories_json, .{})
-        else
-            null;
-        defer if (abi_directories) |*dirs| dirs.deinit();
-        const model = if (abi_view) |v| v.model else slices.?.model;
-        const u = &self.app.usage; // u64 无锁读，良性 skew（poll-based）
-        const tokens: abi_session.Usage = if (self.abi) |abi| abi.session.usageTotals() else .{
-            .input_tokens = u.input_tokens,
-            .output_tokens = u.output_tokens,
-            .cache_read_input_tokens = u.cache_read_input_tokens,
-            .cache_creation_input_tokens = u.cache_creation_input_tokens,
-        };
+        const view = try self.abi.view(allocator);
+        defer view.deinit(allocator);
+        const directories = try std.json.parseFromSlice(Directories, allocator, view.directories_json, .{});
+        defer directories.deinit();
+        const tokens = self.abi.session.usageTotals();
         return stringifyJson(allocator, .{
             .seq = seq,
             .epoch = @as([]const u8, &epoch),
-            .session_id = if (abi_view) |v| v.session_id else self.app.session_id.asSlice(),
-            .model = model,
-            .additional_dirs = if (abi_directories) |dirs| dirs.value.directories else slices.?.dirs,
-            .permission_mode = if (abi_view) |v| v.permission_mode else @tagName(self.app.permMode()),
+            .session_id = view.session_id,
+            .model = view.model,
+            .additional_dirs = directories.value.directories,
+            .permission_mode = view.permission_mode,
             .input_tokens = tokens.input_tokens,
             .output_tokens = tokens.output_tokens,
-            .cost_usd = tokens.costUsd(model),
+            .cost_usd = tokens.costUsd(view.model),
             .generating = self.generating.load(.acquire),
             .pending_request_id = self.wb.pendingId(),
             .queued = self.inbox.len(),
@@ -1441,59 +1371,4 @@ test "#444 /command lines: command_result first, then the planned Run's user_mes
     try std.testing.expectEqual(expected.len, lines.len);
     for (expected, lines) |want, got| try std.testing.expectEqualStrings(want, got);
     try std.testing.expectEqual(@as(u64, 0), wb.runId());
-}
-
-test "U6 A4: /state 快照含 agent roster(attach 见已 spawn 的 agent)" {
-    const a = std.testing.allocator;
-    const RegT = @import("metacodes-internal").core.agent_job_registry.AgentJobRegistry;
-    const session_id = @import("metacodes-base").util.session_id;
-
-    var journal = EventJournal.init(a);
-    defer journal.deinit();
-    var wb = WebBackend.init(a, &journal);
-    defer wb.deinit();
-
-    // 最小 App(undefined trick):只初始化 snapshot() 触及的字段。
-    var app: app_mod.App = undefined;
-    app.allocator = a;
-    app.config = @import("metacodes-internal").types.Config{}; // provider_kind=.anthropic(activeModel 读它)
-    app.snapshot_cache = null; // → snapshotSlices 走 activeModel/additionalDirs 直读
-    app.additional_dirs_abs = null;
-    app.plugin_snapshot = null;
-    app.usage = .{};
-    app.session_id = session_id.SessionId.single;
-    app.permission_ctx = @import("metacodes-internal").permission_root.createContext(.default, a);
-    var io_rt = @import("platform").signal.threadedIo(a, .{});
-    defer io_rt.deinit();
-    app.api_client = @import("metacodes-internal").client.Client.initWithBaseUrl(a, io_rt.io(), "k", "m", null);
-    defer app.api_client.deinit();
-    // agent_jobs:直接赋值(勿经 copied local——registry 含 mutex/ArrayList,值拷会双释)。
-    app.agent_jobs = try RegT.init(a, "k", null, "m", .anthropic);
-    defer app.agent_jobs.?.deinit();
-    try app.agent_jobs.?.pushTestEntryFull(app.session_id, "Explore", "scan files", 3, 100, "Grep", "{}", .running);
-    // tasks 必须真 init:snapshot() 走 snapshotTasks 要拿 mutex。undefined 的 mutex 在
-    // POSIX 侥幸不崩(pthread 返回错误码被吞),Windows SRW 顺垃圾指针走 → 段错误。
-    app.tasks = @import("metacodes-internal").core.task_store.TaskStore.init(a);
-    defer app.tasks.deinit();
-
-    var inbox = SubmissionQueue.init(a);
-    defer inbox.deinit();
-    var generating_flag = std.atomic.Value(bool).init(false);
-    var src = StateSource{ .app = &app, .wb = &wb, .inbox = &inbox, .journal = &journal, .generating = &generating_flag };
-
-    const json = try StateSource.snapshot(@ptrCast(&src), a);
-    defer a.free(json);
-
-    // roster 里那条 Explore agent(agent_type/state 投影)。
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"agents\":") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"agent_type\":\"Explore\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"state\":\"running\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"tool_calls\":3") != null);
-    // seq 与它所属的 journal epoch 也在(附着握手:?since=seq&epoch=epoch)。
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"seq\":") != null);
-    var epoch_buf: [40]u8 = undefined;
-    const epoch_field = try std.fmt.bufPrint(&epoch_buf, "\"epoch\":\"{s}\"", .{&journal.epochHex()});
-    try std.testing.expect(std.mem.indexOf(u8, json, epoch_field) != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"plugin_inventory\":") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "metacodes.plugin-inventory/v1") != null);
 }

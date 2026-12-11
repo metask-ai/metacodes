@@ -529,7 +529,7 @@ jobs:
         env:
           METACODES_PROC_TEST: "1"
           METACODES_TEST_ROOT: packages/base/src/platform
-        run: zig test packages/base/src/platform/platform.zig -lc --test-runner scripts/recording_test_runner.zig --name native-platform
+        run: zig test --dep platform=root -Mroot=packages/base/src/platform/platform.zig -lc --test-runner scripts/recording_test_runner.zig --name native-platform
       # The installed-adapter WorkBuddy suites (scripts/eval/tests/
       # test_workbuddy_adapter.py) run the overlay inside the real pinned
       # WorkBuddy-Bench, against its locked environment; without a checkout

@@ -820,7 +820,7 @@ test "ABI daemon: rejected final destroy retains the callback owner and id until
         defer if (held_out) held.release();
         const view = held.view;
         const state: *cc.web_session.StateSource = @ptrCast(@alignCast(view.state_ctx));
-        const session = state.abi.?.session;
+        const session = state.abi.session;
         gate.install(session.api, refusal);
         defer gate.status = sdk.types.STATUS_OK;
         session.api = try gate.api();
@@ -860,7 +860,7 @@ test "ABI daemon: a create waiting behind a rejected destroy cannot reuse its id
     const id = try fx.create(body);
     const held = fx.md.resolve(id.asSlice()) orelse return error.NotResolvable;
     const state: *cc.web_session.StateSource = @ptrCast(@alignCast(held.view.state_ctx));
-    const session = state.abi.?.session;
+    const session = state.abi.session;
     gate.install(session.api, sdk.types.STATUS_BUSY);
     defer gate.status = sdk.types.STATUS_OK;
     session.api = try gate.api();
@@ -930,7 +930,7 @@ test "ABI daemon: refused background stop is retried before closing a leased ses
     var held_out = true;
     defer if (held_out) held.release();
     const state: *cc.web_session.StateSource = @ptrCast(@alignCast(held.view.state_ctx));
-    const session = state.abi.?.session;
+    const session = state.abi.session;
     gate.install(session.api, sdk.types.STATUS_OK);
     gate.stop_status = sdk.types.STATUS_BUSY;
     defer gate.stop_status = null;

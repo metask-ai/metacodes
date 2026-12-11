@@ -311,6 +311,11 @@ fn selectInlineTests(b: *std.Build, run: *std.Build.Step.Run, package: []const u
 
 pub fn addRecordedTest(b: *std.Build, options: std.Build.TestOptions) *std.Build.Step.Compile {
     var recorded = options;
+    const is_platform_root = if (sourcePath(b, recorded.root_module)) |root|
+        std.mem.eql(u8, root, "packages/base/src/platform/platform.zig")
+    else
+        false;
+    if (is_platform_root) recorded.root_module.addImport("platform", recorded.root_module) else addPlatform(b, recorded.root_module);
     recorded.test_runner = .{ .path = b.path("scripts/recording_test_runner.zig"), .mode = .server };
     return b.addTest(recorded);
 }
@@ -2204,12 +2209,14 @@ pub fn build(b: *std.Build) void {
         core_test_monolithic_step.dependOn(&core_monolithic_run.step);
     }
 
+    const shard_runner_module = b.createModule(.{
+        .root_source_file = b.path("scripts/sharded_test_runner.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    addPlatform(b, shard_runner_module);
     const shard_runner_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("scripts/sharded_test_runner.zig"),
-            .target = b.graph.host,
-            .optimize = .ReleaseSafe,
-        }),
+        .root_module = shard_runner_module,
     });
     const shard_reporter_tests = addRecordedTest(b, .{
         .root_module = b.createModule(.{

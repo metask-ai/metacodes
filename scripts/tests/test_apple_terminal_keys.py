@@ -169,9 +169,9 @@ class ScriptTextTest(unittest.TestCase):
         self.assertFalse(merged.shares_window("/dev/ttys001", ["/dev/ttys001", "/dev/ttys002"]))
         self.assertEqual(probe.parse_look("background color\t0,0,0\nfont name\tSF Mono\nnoise"),
                          {"background color": "0,0,0", "font name": "SF Mono"})
-        self.assertEqual(probe.parse_dialogs("Terminal\tAXStandardWindow\t0\tboyang\nTerminal\tAXStandardWindow\t1\tboyang\n"
+        self.assertEqual(probe.parse_dialogs("Terminal\tAXStandardWindow\t0\tProbe Window\nTerminal\tAXStandardWindow\t1\tProbe Window\n"
                                              "Terminal\tAXDialog\t0\tImport\nUserNotificationCenter\tAXSystemDialog\t0\t\n"),
-                         ["Terminal: boyang (sheet)", "Terminal: Import", "UserNotificationCenter: AXSystemDialog"])
+                         ["Terminal: Probe Window (sheet)", "Terminal: Import", "UserNotificationCenter: AXSystemDialog"])
 
 
 def fake_osascript(directory: Path, body: str) -> str:

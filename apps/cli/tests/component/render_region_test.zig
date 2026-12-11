@@ -46,22 +46,35 @@ test "L2 TUI: spinner frames unicode/ascii 不越界" {
 
 // ---- TaskTab(阶段 4)纯函数核心 ----
 
+fn expectActiveTaskLabel(tasks: *const core.core_task_store.TaskStore, expected: ?[]const u8) !void {
+    var row: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer row.deinit();
+    _ = cc.repl_loop.task_panel.widget.draw(&row.writer, tasks.tasks.items, 0, 1, 80, cc.tui_theme.monochrome, false);
+    const marker = "[*] ";
+    const position = std.mem.indexOf(u8, row.written(), marker);
+    if (expected) |label| {
+        const start = (position orelse return error.NoLabel) + marker.len;
+        try std.testing.expectEqualStrings(label, std.mem.trimEnd(u8, row.written()[start..], "\r\n"));
+    } else {
+        try std.testing.expect(position == null);
+    }
+}
+
 test "L2 TUI TaskTab: 选 in_progress 的 active_form(无则 subject)" {
     const a = std.testing.allocator;
     var store = core.core_task_store.TaskStore.init(a);
     defer store.deinit();
 
     // 无 in_progress → null
-    try std.testing.expect(cc.tui_render_region.taskTabLabel(&store) == null);
+    try expectActiveTaskLabel(&store, null);
 
     // 建两个:第一个 pending,第二个 in_progress(带 active_form)
     _ = try store.create("first subject", "d", null);
     const t2 = try store.create("second subject", "d", "running second");
-    try std.testing.expect(cc.tui_render_region.taskTabLabel(&store) == null); // 都还 pending
+    try expectActiveTaskLabel(&store, null); // 都还 pending
 
     try store.updateStatus(t2.id, .in_progress);
-    const label = cc.tui_render_region.taskTabLabel(&store) orelse return error.NoLabel;
-    try std.testing.expectEqualStrings("running second", label); // active_form 优先
+    try expectActiveTaskLabel(&store, "running second"); // active_form 优先
 }
 
 test "L2 TUI TaskTab: 多个 in_progress 时显示最近认领的,不是最早开的僵尸任务" {
@@ -72,9 +85,9 @@ test "L2 TUI TaskTab: 多个 in_progress 时显示最近认领的,不是最早�
     const current = try store.create("v277 当前", "d", null);
     try store.updateStatus(zombie.id, .in_progress);
     try store.updateStatus(current.id, .in_progress);
-    try std.testing.expectEqualStrings("v277 当前", cc.tui_render_region.taskTabLabel(&store) orelse return error.NoLabel);
+    try expectActiveTaskLabel(&store, "v277 当前");
     try store.updateStatus(zombie.id, .in_progress); // 重新认领旧任务 → 它才是当前任务
-    try std.testing.expectEqualStrings("v189 旧思路", cc.tui_render_region.taskTabLabel(&store) orelse return error.NoLabel);
+    try expectActiveTaskLabel(&store, "v189 旧思路");
 }
 
 test "L2 TUI 任务清单:放不下时保留最近认领的进行中任务,其余按 待办>刚完成 补位,按清单序画" {
@@ -114,8 +127,7 @@ test "L2 TUI TaskTab: 无 active_form 回退 subject" {
     defer store.deinit();
     const t = try store.create("do the thing", "d", null);
     try store.updateStatus(t.id, .in_progress);
-    const label = cc.tui_render_region.taskTabLabel(&store) orelse return error.NoLabel;
-    try std.testing.expectEqualStrings("do the thing", label);
+    try expectActiveTaskLabel(&store, "do the thing");
 }
 
 test "L2 TUI TaskTab: truncateToWidth CJK 安全截断" {
