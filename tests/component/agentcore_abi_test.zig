@@ -3839,6 +3839,27 @@ test "L2 #1291 an unresolvable METACODES_HOME refuses the Session and never fall
     try std.testing.expect(session == null);
     try std.testing.expect(std.mem.indexOf(u8, message, "METACODES_HOME") != null);
     try expectWorkspaceHomeEmpty(workspace_home);
+
+    const ext_raw = abi.metask_agentcore_get_api(wire.ABI_V1_EXTENSIONS) orelse return error.MissingApi;
+    const ext_api = try sdk.Api.validate(@ptrCast(@alignCast(ext_raw)));
+    for ([_]u32{ 1, 0 }) |restore_transcript| {
+        var restore = std.mem.zeroes(wire.SessionRestoreConfigV1);
+        restore.struct_size = @sizeOf(wire.SessionRestoreConfigV1);
+        var initialize_config = std.mem.zeroes(wire.SessionInitializeConfigV1);
+        initialize_config.struct_size = @sizeOf(wire.SessionInitializeConfigV1);
+        initialize_config.restore_config = &restore;
+        initialize_config.restore_transcript = restore_transcript;
+        var restored: ?*wire.SessionHandle = null;
+        var report = std.mem.zeroes(wire.OwnedBytesV1);
+        var restore_diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        const restore_code = ext_api.sessionControl().initialize().?(runtime, &initialize_config, &callbacks, &restored, &report, &restore_diagnostic);
+        const restore_message = try sdk.borrowedBytes(.{ .ptr = restore_diagnostic.ptr, .len = restore_diagnostic.len });
+        try std.testing.expectEqual(wire.STATUS_INVALID_STATE, restore_code);
+        try std.testing.expect(restored == null);
+        try std.testing.expect(std.mem.indexOf(u8, restore_message, "METACODES_HOME") != null);
+        api.bufferRelease()(&report);
+        api.bufferRelease()(&restore_diagnostic);
+    }
 }
 
 test "L2 public MCP catalog preserves heterogeneous multi-server tool windows" {

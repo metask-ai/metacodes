@@ -9212,6 +9212,7 @@ fn sessionInitialize(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const w
     const status = if (config.create_config) |create_config|
         sessionCreateWithState(runtime_handle, create_config, callbacks, &session, out_error, goal)
     else blk: {
+        if (refuseUnresolvableMetacodesHome(out_error)) |status| break :blk status;
         const transcript: ?TranscriptPersistence = if (config.restore_transcript == 1) persistence: {
             const root = core.state_root.resolveSessionsRoot() catch |err| return fail(
                 wire.STATUS_INVALID_STATE,
