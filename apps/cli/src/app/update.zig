@@ -1,14 +1,13 @@
 //! `metacodes update`: bring the install the running executable belongs to up
-//! to date from where it came from (doc/UPDATE_DESIGN.md).
+//! to date from the release base (doc/UPDATE_DESIGN.md §3): CloudBase, or the
+//! base `--release-base` names for this run. Every install takes that route,
+//! a source (checkout) install included, which the published release replaces.
 //!
-//! - A release install (`update_source` absent or a mirror) moves to the
-//!   release its base names as the latest (`<base>/latest`, or `latest.txt`
-//!   for a CloudBase layout), or `--version`: the archive is downloaded,
-//!   checked against the release's SHA256SUMS, unpacked by the restricted
-//!   extractor, verified against its own manifest, and then installed by
-//!   *its own* `bin/metacodes install --upgrade`.
-//! - A development install (`update_source.kind = checkout`) is rebuilt by the
-//!   checkout's own `scripts/install.sh --dev`.
+//! The release is the latest one its base names (`latest.txt`, or `<base>/latest`
+//! for a GitHub releases page), or `--version`: the archive is downloaded,
+//! checked against the release's SHA256SUMS, unpacked by the restricted
+//! extractor, verified against its own manifest, and then installed by *its
+//! own* `bin/metacodes install --upgrade`.
 //!
 //! Update orchestrates; it never copies a file of the install itself. The
 //! installer of the version being installed is the one that knows its layout
@@ -38,8 +37,9 @@ pub const Options = struct {
     check: bool = false,
     /// `--version X.Y.Z`.
     version: ?[]const u8 = null,
-    /// `--release-base URL`, as given.
+    /// `--release-base URL`, as given; serves this run only.
     release_base: ?[]const u8 = null,
+    /// `--pull`, which is refused: a checkout is rebuilt by its own installer.
     pull: bool = false,
     allow_downgrade: bool = false,
     no_sdk: bool = false,
@@ -64,10 +64,8 @@ pub const Hooks = struct {
     curl: ?[]const u8 = null,
     /// How long a stopped TinyKG service may take to exit.
     stop_wait_ms: u64 = 10_000,
-    /// `git`; null looks it up on PATH.
-    git: ?[]const u8 = null,
-    /// `sh` for the checkout's installer.
-    shell: []const u8 = "/bin/sh",
+    /// The release base an update without `--release-base` reads.
+    release_base: []const u8 = release_source.default_release_base,
 };
 
 pub const Action = enum {
@@ -77,21 +75,16 @@ pub const Action = enum {
     upgrade,
     downgrade,
     repair,
-    rebuild,
     refused,
 };
 
-pub const SourceKind = enum { release, checkout };
-
 pub const Outcome = struct {
     action: Action,
-    source: SourceKind,
     from: []const u8,
-    /// The version (release) or commit (checkout) the install has after the
-    /// run, or would have (`--check`).
+    /// The version the install has after the run, or would have (`--check`).
     to: []const u8,
     prefix: []const u8,
-    /// The release base or checkout used.
+    /// The release base used.
     origin: []const u8,
     /// An SDK was installed with the update.
     sdk: bool = false,
@@ -107,7 +100,7 @@ pub const Outcome = struct {
     /// Whether this run changed, or (`--check`) would change, the install.
     pub fn changes(self: Outcome) bool {
         return switch (self.action) {
-            .upgrade, .downgrade, .repair, .rebuild => true,
+            .upgrade, .downgrade, .repair => true,
             .up_to_date, .newer_installed, .refused => false,
         };
     }
@@ -115,7 +108,7 @@ pub const Outcome = struct {
     pub fn writeJson(self: Outcome, w: *std.Io.Writer) !void {
         try std.json.Stringify.value(.{
             .action = @tagName(self.action),
-            .source = @tagName(self.source),
+            .source = "release",
             .from = self.from,
             .to = self.to,
             .prefix = self.prefix,
@@ -138,20 +131,11 @@ pub const Error = error{
     InvalidInstallRecord,
     /// The record's `update_source` is not a valid source.
     InvalidUpdateSource,
-    /// A development install that records no checkout.
-    NoCheckoutRecorded,
-    /// `--pull` on a release install, `--version`/`--release-base` on a
-    /// development one.
-    OptionNotForSource,
-    /// `--check` changes nothing, so it cannot `--pull`.
-    CheckWithPull,
+    /// `--pull`: a checkout is rebuilt by `scripts/install.sh --dev`.
+    PullNotSupported,
     InvalidVersion,
     InvalidReleaseBase,
     UpdateInProgress,
-    CheckoutMissing,
-    CheckoutUnsupportedOnWindows,
-    GitUnavailable,
-    PullFailed,
     SessionsRunning,
     IgnoreRunningUnsupported,
     ServiceDidNotStop,
@@ -165,6 +149,10 @@ pub const Error = error{
 };
 
 // ── plans (pure) ─────────────────────────────────────────────────────────────
+
+/// The first release whose installer records nothing for a release base; an
+/// older unit records the base it is given, so it is given CloudBase.
+const first_unrecorded_base_release = "0.18.2";
 
 const Order = enum { older, same, newer };
 
@@ -182,8 +170,11 @@ fn order(a: []const u8, b: []const u8) Order {
 
 pub const ReleasePlan = struct { action: Action, tag: []const u8 };
 
-/// doc/UPDATE_DESIGN.md §4.2 step 3.
-pub fn planRelease(installed: []const u8, intact: bool, target: []const u8, explicit: bool, allow_downgrade: bool) ReleasePlan {
+/// doc/UPDATE_DESIGN.md §4.2 step 3. A development install moves to the
+/// target whatever its number, since `main` runs ahead of the last release
+/// (§3.3).
+pub fn planRelease(installed: []const u8, intact: bool, target: []const u8, explicit: bool, allow_downgrade: bool, from_development: bool) ReleasePlan {
+    if (from_development) return .{ .action = .upgrade, .tag = target };
     return switch (order(target, installed)) {
         .same => .{ .action = if (intact) .up_to_date else .repair, .tag = target },
         .newer => .{ .action = .upgrade, .tag = target },
@@ -194,20 +185,6 @@ pub fn planRelease(installed: []const u8, intact: bool, target: []const u8, expl
         else
             .{ .action = .repair, .tag = installed },
     };
-}
-
-pub const CheckoutState = struct {
-    commit: []const u8,
-    dirty: bool,
-    version: []const u8,
-};
-
-/// doc/UPDATE_DESIGN.md §4.3 step 3.
-pub fn planCheckout(installed: CheckoutState, intact: bool, head: CheckoutState, allow_downgrade: bool) Action {
-    if (order(head.version, installed.version) == .older and !allow_downgrade) return .refused;
-    if (std.mem.eql(u8, head.commit, installed.commit) and !head.dirty and !installed.dirty)
-        return if (intact) .up_to_date else .repair;
-    return .rebuild;
 }
 
 pub const Classified = struct {
@@ -298,24 +275,16 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
         else => err,
     };
     if (measurement.record.invalid_update_source) return error.InvalidUpdateSource;
-    const log: Log = .{ .w = out, .full = options.verbose or measurement.record.update_source == .checkout };
+    const log: Log = .{ .w = out, .full = options.verbose };
 
-    const channel = if (measurement.manifest) |manifest| manifest.release.channel else "";
-    switch (measurement.record.update_source) {
-        .checkout => {
-            if (options.version != null or options.release_base != null) return error.OptionNotForSource;
-            if (is_windows) return error.CheckoutUnsupportedOnWindows;
-        },
-        .default_release, .mirror => {
-            if (options.pull) return error.OptionNotForSource;
-            // A development install from before `update_source` existed:
-            // updating it from a release would replace the build it is.
-            if (std.mem.eql(u8, channel, "pre") and measurement.record.update_source == .default_release and options.release_base == null)
-                return error.NoCheckoutRecorded;
-        },
+    if (options.pull) {
+        switch (measurement.record.update_source) {
+            .checkout => |path| log.note("to rebuild the checkout at {s}, run: git -C {s} pull --ff-only && sh {s}/scripts/install.sh --dev", .{ path, path, path }),
+            .default_release, .mirror => {},
+        }
+        return error.PullNotSupported;
     }
     if (options.ignore_running and is_windows) return error.IgnoreRunningUnsupported;
-    if (options.check and options.pull) return error.CheckWithPull;
     if (options.version) |v| if (!release_fetch.isStableVersion(v)) return error.InvalidVersion;
 
     // One update of a prefix at a time. The lock is the OS's, so a crashed
@@ -334,10 +303,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
     removeLeftovers(arena, io, prefix, update_dir);
 
     const self_pid: Pid = options.hooks.self_pid orelse @intCast(pprocess.currentPid());
-    return switch (measurement.record.update_source) {
-        .checkout => |checkout| runCheckout(arena, io, options, measurement, checkout, update_dir, self_pid, log),
-        .default_release, .mirror => runRelease(arena, io, options, measurement, update_dir, self_pid, log),
-    };
+    return runRelease(arena, io, options, measurement, update_dir, self_pid, log);
 }
 
 /// Staging of runs that crashed, and (Windows) executables renamed aside by
@@ -382,16 +348,11 @@ fn runRelease(
     log: Log,
 ) !Outcome {
     const prefix = options.prefix;
-    const source: release_source.UpdateSource = if (options.release_base) |raw|
-        release_source.parseBase(arena, raw) catch |err| return switch (err) {
-            error.OutOfMemory => |e| e,
-            else => error.InvalidReleaseBase,
-        }
-    else
-        measurement.record.update_source;
-    const base = source.releaseBase().?;
+    const base = if (options.release_base) |raw| release_source.checkBase(raw) catch return error.InvalidReleaseBase else options.hooks.release_base;
     const installed = measurement.installedVersion();
-    var outcome: Outcome = .{ .action = .up_to_date, .source = .release, .from = installed, .to = installed, .prefix = prefix, .origin = base };
+    const channel = if (measurement.manifest) |manifest| manifest.release.channel else "";
+    const from_development = measurement.record.update_source == .checkout or std.mem.eql(u8, channel, "pre");
+    var outcome: Outcome = .{ .action = .up_to_date, .from = installed, .to = installed, .prefix = prefix, .origin = base };
 
     const fetcher = try release_fetch.Fetcher.init(arena, base, user_agent, options.hooks.curl);
     var report: release_fetch.Report = .{};
@@ -402,7 +363,7 @@ fn runRelease(
         break :blk try fetcher.latest(arena, base, &report);
     } else null;
     const target = options.version orelse latest.?.tag;
-    const plan = planRelease(installed, measurement.intact(), target, options.version != null, options.allow_downgrade);
+    const plan = planRelease(installed, measurement.intact(), target, options.version != null, options.allow_downgrade, from_development);
     outcome.action = plan.action;
     outcome.to = plan.tag;
     switch (plan.action) {
@@ -420,10 +381,19 @@ fn runRelease(
             return error.DowngradeRefused;
         },
         .repair => log.note("{s}; reinstalling metacodes {s}", .{ measurement.problem orelse "the install is not intact", plan.tag }),
-        .upgrade, .downgrade => log.note("metacodes {s} → {s}", .{ installed, plan.tag }),
-        .rebuild => unreachable,
+        .upgrade, .downgrade => switch (measurement.record.update_source) {
+            .checkout => |path| log.note("metacodes {s} (source build from {s}) → {s}", .{ installed, path, plan.tag }),
+            .default_release, .mirror => if (from_development)
+                log.note("metacodes {s} (development build) → {s}", .{ installed, plan.tag })
+            else
+                log.note("metacodes {s} → {s}", .{ installed, plan.tag }),
+        },
     }
-    if (options.check) return checkedOnly(arena, io, prefix, self_pid, options.ignore_running, log, outcome);
+    const return_command = try returnCommand(arena, measurement, prefix);
+    if (options.check) {
+        if (from_development) log.note("a real run replaces the {s} with release {s}; to return to a dev build, run:\n  {s}", .{ sourceName(measurement), plan.tag, return_command });
+        return checkedOnly(arena, io, prefix, self_pid, options.ignore_running, log, outcome);
+    }
     var running = try checkSessions(arena, io, prefix, self_pid, options.ignore_running, log);
 
     // Download, verify and unpack everything before anything changes.
@@ -460,14 +430,12 @@ fn runRelease(
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(arena, &.{ unit_exe, "install", "--prefix", prefix, "--upgrade" });
     if (sdk_root) |root| try argv.appendSlice(arena, &.{ "--sdk", root });
-    if (std.mem.indexOf(u8, help, "--release-base") != null) {
-        try argv.appendSlice(arena, &.{ "--release-base", base });
-    } else if (source == .mirror) {
-        log.note("metacodes {s} cannot record a mirror; the next update reads the default base unless --release-base is given", .{plan.tag});
-    }
-    if (plan.action == .downgrade and std.mem.indexOf(u8, help, "--allow-downgrade") != null) try argv.append(arena, "--allow-downgrade");
+    if (install.isOlder(plan.tag, first_unrecorded_base_release) and std.mem.indexOf(u8, help, "--release-base") != null)
+        try argv.appendSlice(arena, &.{ "--release-base", release_source.cloudbase_release_base });
+    const older_than_installed = install.isOlder(plan.tag, installed);
+    if (older_than_installed and std.mem.indexOf(u8, help, "--allow-downgrade") != null) try argv.append(arena, "--allow-downgrade");
     if (options.verbose and std.mem.indexOf(u8, help, "--verbose") != null) try argv.append(arena, "--verbose");
-    if (plan.action == .downgrade and std.mem.indexOf(u8, try commandHelp(arena, unit_exe, &.{"--help"}), "  update") == null) {
+    if (older_than_installed and std.mem.indexOf(u8, try commandHelp(arena, unit_exe, &.{"--help"}), "  update") == null) {
         log.note("metacodes {s} has no `update`; coming back needs scripts/install.sh", .{plan.tag});
     }
 
@@ -486,8 +454,25 @@ fn runRelease(
         log.w.print("metacodes {s} is updated.\n  run: {s}\n", .{ plan.tag, command }) catch {};
         log.w.flush() catch {};
     }
+    if (from_development) log.note("replaced the {s} with release {s}; to return to a dev build, run:\n  {s}", .{ sourceName(measurement), plan.tag, return_command });
     if (running.len > 0) log.note("{d} session(s) still run the previous version; restart them", .{running.len});
     return outcome;
+}
+
+fn sourceName(measurement: install.Measurement) []const u8 {
+    return switch (measurement.record.update_source) {
+        .checkout => "source build",
+        .default_release, .mirror => "development build",
+    };
+}
+
+/// How to get back to a development build of this install: the checkout's
+/// own installer when the record names it.
+fn returnCommand(arena: std.mem.Allocator, measurement: install.Measurement, prefix: []const u8) ![]const u8 {
+    return switch (measurement.record.update_source) {
+        .checkout => |path| std.fmt.allocPrint(arena, "sh {s}/scripts/install.sh --dev --prefix {s}", .{ path, prefix }),
+        .default_release, .mirror => std.fmt.allocPrint(arena, "scripts/install.sh --dev --prefix {s}", .{prefix}),
+    };
 }
 
 pub const blocksMigration = migrationBlocker(struct {
@@ -817,119 +802,11 @@ fn envSet(environ: ?*const std.process.Environ.Map, name: []const u8) bool {
     return envValue(environ, name) != null;
 }
 
-fn runCheckout(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    options: Options,
-    measurement: install.Measurement,
-    checkout: []const u8,
-    update_dir: []const u8,
-    self_pid: Pid,
-    log: Log,
-) !Outcome {
-    _ = update_dir;
-    const prefix = options.prefix;
-    const manifest_state: CheckoutState = if (measurement.manifest) |manifest|
-        .{ .commit = manifest.source.commit, .dirty = manifest.source.dirty, .version = manifest.release.version }
-    else
-        .{ .commit = "", .dirty = true, .version = measurement.record.version };
-    var outcome: Outcome = .{
-        .action = .up_to_date,
-        .source = .checkout,
-        .from = manifest_state.commit,
-        .to = manifest_state.commit,
-        .prefix = prefix,
-        .origin = checkout,
-    };
-
-    for ([_][]const u8{ "build.zig", "release/manifest_contract.zig", "scripts/kernel_pins.py", "scripts/install.sh" }) |rel| {
-        std.Io.Dir.cwd().access(io, try std.fs.path.join(arena, &.{ checkout, rel }), .{}) catch {
-            log.note("{s} is no longer a metacodes checkout (no {s}); reinstall from a checkout with scripts/install.sh --dev", .{ checkout, rel });
-            return error.CheckoutMissing;
-        };
-    }
-    var git_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const git = options.hooks.git orelse (platform.exe_lookup.lookup("git", &git_buf) orelse return error.GitUnavailable);
-
-    if (options.pull) {
-        log.note("git pull --ff-only in {s}", .{checkout});
-        const argv = try zArgv(arena, &.{ git, "-C", checkout, "pull", "--ff-only" });
-        const code = pprocess.runInherit(argv, true) catch -1;
-        if (code != 0) return error.PullFailed;
-    }
-    const head_commit = std.mem.trim(u8, try gitOutput(arena, git, checkout, &.{ "rev-parse", "HEAD" }), " \r\n");
-    const head_dirty = std.mem.trim(u8, try gitOutput(arena, git, checkout, &.{ "status", "--porcelain" }), " \r\n").len > 0;
-    const head_version = try checkoutVersion(arena, io, checkout);
-    const head: CheckoutState = .{ .commit = head_commit, .dirty = head_dirty, .version = head_version };
-    const action = planCheckout(manifest_state, measurement.intact(), head, options.allow_downgrade);
-    outcome.action = action;
-    outcome.to = head_commit;
-    switch (action) {
-        .up_to_date => {
-            log.note("the install is the build of {s} at {s}; nothing to do", .{ checkout, shortCommit(head_commit) });
-            return outcome;
-        },
-        .refused => {
-            log.note("{s} carries metacodes {s}, older than the installed {s}; pass --allow-downgrade to build it", .{ checkout, head_version, manifest_state.version });
-            return error.DowngradeRefused;
-        },
-        .repair => log.note("{s}; rebuilding {s} at {s}", .{ measurement.problem orelse "the install is not intact", checkout, shortCommit(head_commit) }),
-        .rebuild => log.note("rebuilding {s} at {s}{s} (installed: {s}{s})", .{ checkout, shortCommit(head_commit), if (head_dirty) " with local changes" else "", shortCommit(manifest_state.commit), if (manifest_state.dirty) " with local changes" else "" }),
-        else => unreachable,
-    }
-    if (options.check) return checkedOnly(arena, io, prefix, self_pid, options.ignore_running, log, outcome);
-    var running = try checkSessions(arena, io, prefix, self_pid, options.ignore_running, log);
-    outcome.stopped_services = try stopServices(arena, io, prefix, self_pid, options.hooks.stop_wait_ms, log, next_session_note);
-    running = try checkSessions(arena, io, prefix, self_pid, options.ignore_running, log);
-    outcome.running_sessions = running;
-
-    var argv: std.ArrayList([]const u8) = .empty;
-    const script = try std.fs.path.join(arena, &.{ checkout, "scripts", "install.sh" });
-    try argv.appendSlice(arena, &.{ options.hooks.shell, script, "--dev", "--source", checkout, "--prefix", prefix, "--no-link" });
-    if (measurement.sdk == null or options.no_sdk) try argv.append(arena, "--no-sdk");
-    if (options.allow_downgrade) try argv.append(arena, "--allow-downgrade");
-    if (options.verbose and std.mem.indexOf(u8, try commandHelp(arena, options.hooks.shell, &.{ script, "--help" }), "--verbose") != null)
-        try argv.append(arena, "--verbose");
-    try delegate(arena, io, prefix, argv.items, log);
-    outcome.sdk = measurement.sdk != null and !options.no_sdk;
-    const new_manifest = install.readUnitManifest(arena, io, prefix) catch null;
-    if (new_manifest) |manifest| try repinTinyKg(arena, io, options, measurement.manifest, manifest, log, &outcome);
-    if (running.len > 0) log.note("{d} session(s) still run the previous build; restart them", .{running.len});
-    return outcome;
-}
-
-fn shortCommit(commit: []const u8) []const u8 {
-    return if (commit.len > 12) commit[0..12] else if (commit.len == 0) "?" else commit;
-}
-
 fn zArgv(arena: std.mem.Allocator, argv: []const []const u8) ![]const ?[*:0]const u8 {
     const out = try arena.alloc(?[*:0]const u8, argv.len + 1);
     for (argv, 0..) |arg, i| out[i] = (try arena.dupeZ(u8, arg)).ptr;
     out[argv.len] = null;
     return out;
-}
-
-fn gitOutput(arena: std.mem.Allocator, git: []const u8, checkout: []const u8, args: []const []const u8) ![]const u8 {
-    var argv: std.ArrayList([]const u8) = .empty;
-    try argv.appendSlice(arena, &.{ git, "-C", checkout });
-    try argv.appendSlice(arena, args);
-    const captured = pprocess.capture(try zArgv(arena, argv.items), arena, .{ .timeout_ms = 60_000, .inherit_env = true, .want_stderr = false }) catch
-        return error.GitUnavailable;
-    if (captured.exit_code != 0) return error.GitUnavailable;
-    return captured.stdout;
-}
-
-/// `.version = "X"` from the checkout's `build.zig.zon`.
-fn checkoutVersion(arena: std.mem.Allocator, io: std.Io, checkout: []const u8) ![]const u8 {
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, try std.fs.path.join(arena, &.{ checkout, "build.zig.zon" }), arena, .limited(1 << 20)) catch return "";
-    return zonVersion(bytes) orelse "";
-}
-
-fn zonVersion(bytes: []const u8) ?[]const u8 {
-    const key = std.mem.indexOf(u8, bytes, ".version") orelse return null;
-    const open = std.mem.indexOfScalarPos(u8, bytes, key, '"') orelse return null;
-    const close = std.mem.indexOfScalarPos(u8, bytes, open + 1, '"') orelse return null;
-    return bytes[open + 1 .. close];
 }
 
 // ── tests ────────────────────────────────────────────────────────────────────
@@ -939,7 +816,7 @@ const testing = std.testing;
 test "update planRelease: up to date, repair, upgrade, newer installed, downgrade" {
     const t = struct {
         fn plan(installed: []const u8, intact: bool, target: []const u8, explicit: bool, allow: bool) ReleasePlan {
-            return planRelease(installed, intact, target, explicit, allow);
+            return planRelease(installed, intact, target, explicit, allow, false);
         }
     };
     try testing.expectEqual(Action.up_to_date, t.plan("0.8.0", true, "0.8.0", false, false).action);
@@ -963,15 +840,11 @@ test "update planRelease: up to date, repair, upgrade, newer installed, downgrad
     try testing.expectEqual(Action.upgrade, t.plan("garbage", false, "0.9.0", false, false).action);
 }
 
-test "update planCheckout: the same clean commit, a dirty tree, another commit, an older branch" {
-    const installed: CheckoutState = .{ .commit = "aaaa", .dirty = false, .version = "0.8.1-dev+aaaa" };
-    try testing.expectEqual(Action.up_to_date, planCheckout(installed, true, .{ .commit = "aaaa", .dirty = false, .version = "0.8.1-dev" }, false));
-    try testing.expectEqual(Action.repair, planCheckout(installed, false, .{ .commit = "aaaa", .dirty = false, .version = "0.8.1-dev" }, false));
-    try testing.expectEqual(Action.rebuild, planCheckout(installed, true, .{ .commit = "aaaa", .dirty = true, .version = "0.8.1-dev" }, false));
-    try testing.expectEqual(Action.rebuild, planCheckout(.{ .commit = "aaaa", .dirty = true, .version = "0.8.1-dev" }, true, .{ .commit = "aaaa", .dirty = false, .version = "0.8.1-dev" }, false));
-    try testing.expectEqual(Action.rebuild, planCheckout(installed, true, .{ .commit = "bbbb", .dirty = false, .version = "0.8.1-dev" }, false));
-    try testing.expectEqual(Action.refused, planCheckout(installed, true, .{ .commit = "cccc", .dirty = false, .version = "0.7.1-dev" }, false));
-    try testing.expectEqual(Action.rebuild, planCheckout(installed, true, .{ .commit = "cccc", .dirty = false, .version = "0.7.1-dev" }, true));
+test "update planRelease: a development install moves to the release whatever its number, and never reports itself up to date" {
+    try testing.expectEqual(Action.upgrade, planRelease("0.9.1-dev+abc", true, "0.9.0", false, false, true).action);
+    try testing.expectEqualStrings("0.9.0", planRelease("0.9.1-dev+abc", true, "0.9.0", false, false, true).tag);
+    try testing.expectEqual(Action.upgrade, planRelease("0.9.0", true, "0.9.0", false, false, true).action);
+    try testing.expectEqual(Action.upgrade, planRelease("0.9.1-dev+abc", true, "0.8.0", true, false, true).action);
 }
 
 test "update classify: the service is tinykgd, the process that hosts it and on Windows the kgd waiting on that host; an ancestor REPL stays a session" {
@@ -1013,9 +886,11 @@ test "update classify: the service is tinykgd, the process that hosts it and on 
     try testing.expectEqualSlices(Pid, sessions, session_pids[0..classes.sessions.len]);
 }
 
-test "update zonVersion and hostTargetId" {
-    try testing.expectEqualStrings("0.8.0-dev", zonVersion(".{\n    .name = .metacodes,\n    .version = \"0.8.0-dev\",\n}").?);
-    try testing.expect(zonVersion(".{ .name = .x }") == null);
+test "update hostTargetId" {
     const id = hostTargetId();
     try testing.expect(std.mem.indexOf(u8, id, @tagName(builtin.cpu.arch)) != null);
+}
+
+test "update: with no --release-base, every install reads CloudBase" {
+    try testing.expectEqualStrings(release_source.cloudbase_release_base, (Hooks{}).release_base);
 }

@@ -12,14 +12,14 @@ install.sh runs end to end against a stand-in release unit whose executable
 records its arguments; install.ps1 is checked through its order function only
 (its stand-in would have to be a Windows executable).
 
-The same stand-in shows where install.sh tells a unit it came from, for
-`metacodes update` (doc/UPDATE_DESIGN.md §3): a published release, served from a
-loopback mirror, is installed with `--release-base <base>` when the unit's
-`install --help` names that option and without it otherwise; an archive or unit
-named on the command line is installed with the `--release-base` it was given
-(the CloudBase installer names its base this way), and without one with
-neither, so the install keeps the source it had (a stable unit over a checkout
-source takes the default release base instead).
+The same stand-in shows what install.sh tells a unit about where it came from,
+for `metacodes update` (doc/UPDATE_DESIGN.md §3): a --dev unit is installed with
+`--checkout <dir>`; a unit given `--release-base <base>` (a published release
+fetched from a loopback mirror, or an archive named with the base, as the
+CloudBase installer names it) is installed with that base when the unit's
+`install --help` names that option; and a unit given neither is installed
+without one, since `metacodes update` reads CloudBase whatever the install
+records.
 """
 import hashlib
 import http.server
@@ -275,7 +275,7 @@ class InstallShTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(argv[:4], ["install", "--prefix", str(prefix), "--upgrade"])
 
-    def test_a_unit_named_on_the_command_line_records_no_source(self):
+    def test_a_unit_named_on_the_command_line_hands_no_source_to_the_installer(self):
         code, err, argv = self.install(self.unit("0.8.0", True, sources=True), self.prefix(None))
         self.assertEqual(code, 0, err)
         self.assertNotIn("--release-base", argv)
@@ -287,7 +287,7 @@ class InstallShTest(unittest.TestCase):
             tar.add(unit, arcname=name)
         return path
 
-    def test_an_archive_named_with_a_release_base_records_that_base(self):
+    def test_an_archive_named_with_a_release_base_hands_that_base_to_the_unit(self):
         cloudbase = "https://metacode.metask-ai.com/metacodes"
         for sources in (True, False):
             with self.subTest(sources=sources):
@@ -301,7 +301,7 @@ class InstallShTest(unittest.TestCase):
                     self.assertNotIn("--release-base", argv)
                 self.assertNotIn("--checkout", argv)
 
-    def test_a_published_release_records_the_mirror_it_came_from(self):
+    def test_a_published_release_given_a_base_hands_that_base_to_the_unit(self):
         # Any host with a release does; this one is fixed so the test runs on
         # every POSIX machine (the next test covers the others).
         host = self.host("Linux", "x86_64")

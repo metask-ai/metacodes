@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const platform = @import("platform");
 const install = @import("install.zig");
 const release_fetch = @import("release_fetch.zig");
+const release_source = @import("release_source.zig");
 const update = @import("update.zig");
 const files = @import("terminal_setup/files.zig");
 const state_root_mod = @import("metacodes-base").util.state_root;
@@ -39,8 +40,8 @@ pub fn releaseInstall(arena: std.mem.Allocator, io: std.Io) ?ReleaseInstall {
 pub fn releaseInstallAt(arena: std.mem.Allocator, io: std.Io, prefix: []const u8) ?ReleaseInstall {
     const record = install.readRecord(arena, io, prefix) catch return null;
     if (record.invalid_update_source or !release_fetch.isStableVersion(record.version)) return null;
-    const base = record.update_source.releaseBase() orelse return null;
-    return .{ .prefix = prefix, .version = record.version, .base = base };
+    if (record.update_source == .checkout) return null;
+    return .{ .prefix = prefix, .version = record.version, .base = release_source.default_release_base };
 }
 
 pub fn offered(found: ReleaseInstall, cache: Cache) ?[]const u8 {
@@ -254,4 +255,32 @@ test "a check that cannot reach the releases keeps what another terminal found a
     try testing.expectEqualStrings("0.15.0", after.latest);
     try testing.expectEqualStrings("0.15.0", after.skipped);
     try testing.expect(offered(install_at, after) == null);
+}
+
+test "releaseInstallAt: a release install checks CloudBase whatever its record names; a checkout and a -dev install are not offered" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const cases = [_]struct { version: []const u8, source: []const u8, base: ?[]const u8 }{
+        .{ .version = "1.2.3", .source = "", .base = release_source.cloudbase_release_base },
+        .{ .version = "1.2.3", .source = ",\"update_source\":{\"kind\":\"release\",\"base\":\"https://github.com/metask-ai/metacodes/releases\"}", .base = release_source.cloudbase_release_base },
+        .{ .version = "1.2.3", .source = ",\"update_source\":{\"kind\":\"checkout\",\"path\":\"/src/metacodes\"}", .base = null },
+        .{ .version = "1.2.4-dev+abc", .source = "", .base = null },
+    };
+    for (cases, 0..) |case, i| {
+        const prefix = try std.fmt.allocPrint(arena, "{s}/p{d}", .{ root, i });
+        try tmp.dir.createDirPath(testing.io, try std.fmt.allocPrint(arena, "p{d}/etc/metacodes", .{i}));
+        const record = try std.fmt.allocPrint(arena, "{{\"schema_version\":\"{s}\",\"version\":\"{s}\",\"state_root\":\"state\"{s}}}\n", .{ state_root_mod.manifest_schema, case.version, case.source });
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = try std.fmt.allocPrint(arena, "p{d}/etc/metacodes/install.json", .{i}), .data = record });
+        const found = releaseInstallAt(arena, testing.io, prefix);
+        if (case.base) |base| {
+            try testing.expectEqualStrings(base, found.?.base);
+        } else {
+            try testing.expect(found == null);
+        }
+    }
 }

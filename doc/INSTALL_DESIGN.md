@@ -108,11 +108,11 @@ run from an extracted release unit or one staged from source (`release:verify`):
 2. writes the chosen state root into `etc/metacodes/install.json` and creates
    the state root (0700), first, so a copy that fails half way can be
    retried without `--force`. A reinstall or upgrade keeps the existing root
-   by default. The same holds for the update source: `--release-base` (a releases mirror) or
-   `--checkout` (the checkout that built a development unit) records one, and
-   without either the record keeps what it had, except that a stable unit
-   over a checkout source updates from the default release base
-   ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §3);
+   by default. The update source is recorded only for a development unit:
+   `--checkout` (the checkout that built it) records the checkout, and a stable
+   unit installed over a checkout clears it. `--release-base` is checked and not
+   recorded, since every install updates from CloudBase
+   ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §3, §15);
 3. copies every file the unit's `manifest.json` lists and re-hashes it at the
    destination (a damaged unit fails on the first mismatch); when it replaces
    another version, removes the files the old manifest listed and the new one
@@ -179,7 +179,12 @@ already be there, and a `models.toml` byte for byte the bundled default
 (`model_context.BUNDLED`), which any metacodes run without an install record
 writes; the legacy root's own `models.toml` replaces that one. A shared root
 holding anything else, such as an older development build's sign-in or an
-edited `models.toml`, is left alone and the install keeps `state`.
+edited `models.toml`, is left alone and the install keeps `state`. When the
+install takes over a shared root that already holds a sign-in or settings
+this install did not write (an empty `<prefix>/state` is moved nowhere, so
+this is the usual case), the installer prints which files it will use, how to
+start over (move that folder aside and rerun), and the `--state-dir
+<prefix>/state` that keeps this install's own state instead.
 A failed rename undoes the renames before it, a replaced default
 `models.toml` included, and keeps `state` too, and so does an entry that
 could not be moved: when the merge leaves anything but disposable entries in
@@ -289,12 +294,10 @@ removing a worktree never disturbs a running install. An upgrade lets a
 session that is still running the old executable keep running, but not keep
 working fully: the Lean kernels are re-hashed against the old executable's
 pins on every use, so its next formal check fails closed until it restarts
-([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §6.1). `install.sh` records where it
-got the unit — `--release-base <the base it downloaded from>`, the
-`--release-base` given with an archive (the CloudBase installer names
-`https://metacode.metask-ai.com/metacodes`), or with `--dev`
-`--checkout <checkout>` — for a unit whose installer knows the options, and
-`metacodes update` then brings the install up to date from there.
+([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §6.1). `install.sh --dev` records its
+checkout (`--checkout <checkout>`), and `metacodes update` then brings every
+install up to date from CloudBase, whatever it was installed from
+([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §15).
 
 `metacodes uninstall` removes the install the running executable belongs to.
 `install.sh --uninstall` (with the same `--dev`/`--prefix`/`--link-name`

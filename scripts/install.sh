@@ -63,21 +63,22 @@ Where it goes:
                       report and, with --dev, the whole build output (without
                       it --dev writes the build to zig-out/dev-unit.log in the
                       checkout and prints its last 40 lines only when it fails)
-  --release-base URL  mirror of https://github.com/metask-ai/metacodes/releases;
-                      the install records it and `metacodes update` keeps using it.
-                      With an ARCHIVE nothing is downloaded from it, it is only
-                      recorded (e.g. https://metacode.metask-ai.com/metacodes,
-                      which `metacodes update` reads through its latest.txt)
+  --release-base URL  releases base to download from (default
+                      https://github.com/metask-ai/metacodes/releases), or, with an
+                      ARCHIVE, the base an older unit (before 0.18.2) records. Nothing
+                      is recorded for `metacodes update`, which reads CloudBase
+                      (https://metacode.metask-ai.com/metacodes) unless it is given
+                      --release-base itself
   -h, --help          this text
 
 Rerunning over an install of this product replaces its version and keeps its
 state root, but never with an older version unless --allow-downgrade; foreign
 files and other launchers are never replaced without --force.
 
-Once installed, `metacodes update` brings the install up to date from where it
-came from: the release mirror it was downloaded from, or for --dev the checkout
-that built it. A release installed over a --dev install updates from releases
-again, from --release-base when given (doc/UPDATE_DESIGN.md).
+Once installed, `metacodes update` brings the install up to date from CloudBase
+(doc/UPDATE_DESIGN.md), whatever it was installed from. A --dev install is
+replaced by the published release; `sh <checkout>/scripts/install.sh --dev`
+brings the development build back.
 EOF
 }
 
@@ -437,7 +438,6 @@ main() {
   dev=0
   uninstall=0
   source_dir=""
-  from_release=0
   base_given=0
   verbose=0
   base="https://github.com/$repo/releases"
@@ -515,7 +515,6 @@ main() {
     unit="$source_dir/zig-out/dev-unit"
     build_from_source "$source_dir" "$unit" "$target"
   elif [ -z "$unit" ]; then
-    from_release=1
     target=$(host_target)
     if [ -z "$version" ]; then
       version=$(latest_tag "$base") || die "could not find the latest release at $base (pass --version X.Y.Z)"
@@ -590,16 +589,14 @@ main() {
   if [ "$verbose" = 1 ]; then
     case "$unit_help" in *--verbose*) set -- "$@" --verbose ;; esac
   fi
-  # Where `metacodes update` will look next: the checkout that built a --dev
-  # unit, or the base a published release came from. An archive or unit named
-  # on the command line records the --release-base it was given (the CloudBase
-  # installer names its own), and without one nothing, so the install keeps
-  # what it had, except that a stable unit replaces a checkout with the
-  # default release base.
+  # `metacodes update` needs the checkout that built a --dev unit and nothing
+  # else: a published release records no source. The base named on the command
+  # line goes to a unit that can record it (one that predates CloudBase as the
+  # default).
   if [ "$unit_sources" = 1 ]; then
     if [ "$dev" = 1 ]; then
       set -- "$@" --checkout "$source_dir"
-    elif [ "$from_release" = 1 ] || [ "$base_given" = 1 ]; then
+    elif [ "$base_given" = 1 ]; then
       set -- "$@" --release-base "$base"
     fi
   fi

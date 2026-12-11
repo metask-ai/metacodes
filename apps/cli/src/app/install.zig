@@ -76,13 +76,11 @@ pub const Options = struct {
 
 pub const SourceChoice = union(enum) {
     /// The previous record's source (`--release-base` and `--checkout` both
-    /// absent): an archive installed by hand over a mirrored install keeps
-    /// updating from the mirror. A stable unit installed over a development
-    /// install updates from the default release base instead of the checkout.
-    /// A fresh install gets the default.
+    /// absent): a pre unit keeps the checkout it was built from, and anything
+    /// else records the default release base. A fresh install gets the default.
     keep,
-    /// `--release-base` (`release_source.parseBase`) or `--checkout`
-    /// (`release_source.parseCheckout`).
+    /// `--release-base` (checked by `release_source.parseBase`, never recorded)
+    /// or `--checkout` (`release_source.parseCheckout`).
     set: UpdateSource,
 };
 
@@ -235,6 +233,8 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
     // same version may retry without --force.
     const previous_root = if (options.state_dir == null) try previousStateRoot(arena, io, prefix) else null;
     const chosen_root = try chooseStateRoot(arena, options, previous_root, options.home orelse @import("platform").paths.homeDir());
+    const adopts_home = options.state_dir == null and options.shared_state and !(if (previous_root) |root| std.mem.eql(u8, root, chosen_root) else false);
+    const reused_entries: []const []const u8 = if (adopts_home) try heldEntries(arena, io, chosen_root, options.bundled_models, &.{}) else &.{};
     const legacy_root = try std.fs.path.join(arena, &.{ prefix, "state" });
     const migration: Migration = if (options.shared_state and std.mem.eql(u8, previous_root orelse "", "state"))
         try migrateLegacyState(arena, io, legacy_root, chosen_root, options.bundled_models, sessions_running)
@@ -244,7 +244,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
     const resolved_root = if (std.fs.path.isAbsolute(recorded_root)) recorded_root else try std.fs.path.join(arena, &.{ prefix, recorded_root });
     try util_fs.mkdirParents(resolved_root);
     const update_source: UpdateSource = switch (options.update_source) {
-        .set => |chosen| chosen,
+        .set => |chosen| recordedSource(chosen),
         .keep => keepUpdateSource(try previousUpdateSource(arena, io, prefix, log), manifest.release.channel),
     };
     const detail: Detail = if (options.verbose) .verbose else if (update_source == .checkout) .full else .brief;
@@ -292,8 +292,7 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         try detail_log.print("local configuration: {s}{c}.env (template: {s})\n", .{ resolved_root, std.fs.path.sep, example });
     }
     switch (update_source) {
-        .default_release => try detail_log.print("updates from: {s}\n", .{release_source.default_release_base}),
-        .mirror => |base| try detail_log.print("updates from: {s} (a mirror)\n", .{base}),
+        .default_release, .mirror => try detail_log.print("updates from: {s}\n", .{release_source.default_release_base}),
         .checkout => |path| try detail_log.print("updates from: the checkout {s}\n", .{path}),
     }
 
@@ -319,6 +318,9 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, source_root: []const u8, option
         .kept_left_behind => |name| try log.print("kept your settings, sign-in and sessions in {s}: {s} could not be moved to {s}\n", .{ legacy_root, name, chosen_root }),
         .kept_running => try log.print("metacodes is running, so your settings, sign-in and sessions stay in {s} this time; close it and run the installer again to move them\n", .{legacy_root}),
         .kept_split => try log.print("moving your settings, sign-in and sessions from {s} to {s} stopped part way, so each folder holds part of them; run the installer again to finish the move\n", .{ legacy_root, chosen_root }),
+    }
+    if (reused_entries.len > 0 and std.mem.eql(u8, recorded_root, chosen_root)) {
+        try log.print("using the settings and sign-in already in {s} ({s}), which this install did not write. To start over, move that folder aside and run the installer again. To keep this install's own state instead, run it again with --state-dir {s}\n", .{ chosen_root, try std.mem.join(arena, ", ", reused_entries), legacy_root });
     }
     return outcome;
 }
@@ -427,20 +429,28 @@ const Journal = struct {
 };
 
 fn firstHeldEntry(arena: std.mem.Allocator, io: std.Io, path: []const u8, bundled_models: ?[]const u8, listed: []const []const u8) !?[]const u8 {
+    const held = try heldEntries(arena, io, path, bundled_models, listed);
+    return if (held.len > 0) held[0] else null;
+}
+
+/// The entries of a state root that are the user's: not disposable, not the
+/// bundled models.toml, not one of the `listed` names.
+fn heldEntries(arena: std.mem.Allocator, io: std.Io, path: []const u8, bundled_models: ?[]const u8, listed: []const []const u8) ![]const []const u8 {
     var dir = std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true }) catch |err| switch (err) {
-        error.FileNotFound, error.NotDir => return null,
+        error.FileNotFound, error.NotDir => return &.{},
         else => return err,
     };
     defer dir.close(io);
+    var held: std.ArrayList([]const u8) = .empty;
     var iterator = dir.iterate();
     entries: while (try iterator.next(io)) |entry| {
         if (isDisposableStateEntry(entry.name)) continue;
         if (entry.kind == .file and sameEntryName(entry.name, models_file) and
             isBundledModels(arena, io, try std.fs.path.join(arena, &.{ path, entry.name }), bundled_models)) continue;
         for (listed) |name| if (sameEntryName(entry.name, name)) continue :entries;
-        return try arena.dupe(u8, entry.name);
+        try held.append(arena, try arena.dupe(u8, entry.name));
     }
-    return null;
+    return held.items;
 }
 
 fn isDisposableStateEntry(name: []const u8) bool {
@@ -617,7 +627,17 @@ const Channel = enum { stable, pre };
 fn keepUpdateSource(previous: UpdateSource, channel: []const u8) UpdateSource {
     return switch (previous) {
         .checkout => if (std.meta.stringToEnum(Channel, channel) == .stable) .default_release else previous,
-        .default_release, .mirror => previous,
+        .default_release, .mirror => .default_release,
+    };
+}
+
+/// Only a checkout is recorded: `metacodes update` reads the default release
+/// base whatever base an installer was given, so a `--release-base` serves
+/// this run and is not kept.
+fn recordedSource(chosen: UpdateSource) UpdateSource {
+    return switch (chosen) {
+        .checkout => chosen,
+        .default_release, .mirror => .default_release,
     };
 }
 
@@ -1808,29 +1828,30 @@ test "the record names its update source: set, kept across reinstalls, replaced 
     try testing.expect(std.mem.indexOf(u8, try read(arena, try fixture.path(arena, "opt/mc/etc/metacodes/install.json")), "update_source") == null);
     try testing.expect((try readRecord(arena, testing.io, prefix)).update_source == .default_release);
 
-    // --release-base records the mirror, and a reinstall without it keeps it.
+    // --release-base names a mirror for this run only: nothing is recorded.
     const mirror = try release_source.parseBase(arena, "https://mirror.example/metacodes/releases/");
-    _ = try run(arena, testing.io, unit, .{ .prefix = prefix, .update_source = .{ .set = mirror }, .self_check = false }, &log.writer);
-    try testing.expect((try readRecord(arena, testing.io, prefix)).update_source.eql(mirror));
+    const named = try run(arena, testing.io, unit, .{ .prefix = prefix, .update_source = .{ .set = mirror }, .self_check = false }, &log.writer);
+    try testing.expect(named.update_source == .default_release);
+    try testing.expect(std.mem.indexOf(u8, try read(arena, try fixture.path(arena, "opt/mc/etc/metacodes/install.json")), "update_source") == null);
     const kept = try run(arena, testing.io, unit, .{ .prefix = prefix, .self_check = false }, &log.writer);
-    try testing.expect(kept.update_source.eql(mirror));
-    try testing.expect((try readRecord(arena, testing.io, prefix)).update_source.eql(mirror));
-    // An upgrade keeps it too.
+    try testing.expect(kept.update_source == .default_release);
+    // An upgrade keeps nothing either.
     try fixture.tmp.dir.deleteTree(testing.io, "unit");
     const newer = try fixture.unit(arena, "0.4.0", &unit_files);
     _ = try run(arena, testing.io, newer, .{ .prefix = prefix, .upgrade = true, .self_check = false }, &log.writer);
-    try testing.expect((try readRecord(arena, testing.io, prefix)).update_source.eql(mirror));
+    try testing.expect((try readRecord(arena, testing.io, prefix)).update_source == .default_release);
 
-    // A checkout replaces it; naming the default base clears any source.
+    // A checkout is recorded, and a stable unit installed over it clears it.
     const checkout = try release_source.parseCheckout(arena, "/home/me/src/metacodes");
     _ = try run(arena, testing.io, newer, .{ .prefix = prefix, .update_source = .{ .set = checkout }, .self_check = false }, &log.writer);
     try testing.expect((try readRecord(arena, testing.io, prefix)).update_source.eql(checkout));
-    _ = try run(arena, testing.io, newer, .{ .prefix = prefix, .update_source = .{ .set = try release_source.parseBase(arena, release_source.default_release_base) }, .self_check = false }, &log.writer);
+    const stable_again = try fixture.channelUnit(arena, "0.4.0", .stable, &unit_files);
+    _ = try run(arena, testing.io, stable_again, .{ .prefix = prefix, .self_check = false }, &log.writer);
     try testing.expect((try readRecord(arena, testing.io, prefix)).update_source == .default_release);
     try testing.expect(std.mem.indexOf(u8, try read(arena, try fixture.path(arena, "opt/mc/etc/metacodes/install.json")), "update_source") == null);
 }
 
-test "a stable unit over a development install updates from the default base; --release-base, --checkout and a pre unit keep their choice" {
+test "a stable unit over a development install updates from the default base; --checkout and a pre unit keep their choice; --release-base records nothing" {
     if (is_windows) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -1866,10 +1887,8 @@ test "a stable unit over a development install updates from the default base; --
 
     const mirror = try release_source.parseBase(arena, "https://mirror.example/metacodes/releases");
     const named = try run(arena, testing.io, stable, .{ .prefix = prefix, .update_source = .{ .set = mirror }, .self_check = false }, &log.writer);
-    try testing.expect(named.update_source.eql(mirror));
-    const mirror_kept = try run(arena, testing.io, stable, .{ .prefix = prefix, .self_check = false }, &log.writer);
-    try testing.expect(mirror_kept.update_source.eql(mirror));
-    try testing.expect((try readRecord(arena, testing.io, prefix)).update_source.eql(mirror));
+    try testing.expect(named.update_source == .default_release);
+    try testing.expect((try readRecord(arena, testing.io, prefix)).update_source == .default_release);
 }
 
 test "a malformed update_source is dropped with a note and never costs the state root" {
