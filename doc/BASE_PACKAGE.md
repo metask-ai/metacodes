@@ -53,16 +53,52 @@ dependency's source path back to its path in the repository, so a module
 rooted in `packages/base` is checked against `layers.zon` whichever builder
 created it.
 
-## 2. The out-of-repo consumer
+## 2. The out-of-repo consumer and publishable archive
 
 `tests/base_package_consumer` is a program outside the repository's build: it
 declares `packages/base` as its dependency, sets `METACODES_LOG_FILE` with
-`platform.paths.setEnv`, logs one line through `util.log`, and reads the file
-back through `platform.fs`. `zig build test:base` (part of `test:units`)
-copies three directories into a fresh build directory, `packages/base`,
-`lib/highlight-zig` and the consumer, and runs `zig build run` there. Nothing
-else of the repository is present, so a base file that reaches outside the
-package, or a dependency the package does not declare, fails the step.
+`platform.paths.setEnv`, logs one line through `util.log`, reads the file
+back through `platform.fs`, and runs `base.highlight.hl_adapter` through `hl`.
+`zig build test:base` (part of `test:units`) copies three directories into a
+fresh build directory, `packages/base`, `lib/highlight-zig` and the consumer,
+and runs `zig build run` there. Nothing else of the repository is present, so a
+base file that reaches outside the package, or a dependency the package does not
+declare, fails the step.
+
+Because Zig forbids a `.path` dependency that escapes a fetched package root,
+in-tree `packages/base/build.zig.zon` cannot be fetched directly by URL while
+`.hl` points to `../../lib/highlight-zig`. For out-of-repo consumption,
+`scripts/agentcore_release.py package-base` emits a self-contained, reproducible
+tarball named `metacodes_base-<agentcore-version>.tar.gz` (plus `.sha256`
+sidecar):
+
+- it includes tracked files from `packages/base/` except `packages/base/src/code/`
+  (`code_runtime`);
+- it vendors tracked files from `lib/highlight-zig/` (excluding `.gitignore`)
+  under `vendor/highlight-zig/`;
+- it rewrites `.hl` in the packaged `build.zig.zon` to
+  `.{ .path = "vendor/highlight-zig" }`, adds `"vendor/highlight-zig"` to
+  `.paths`, and rejects any remaining parent-escaping or absolute `.path`
+  dependency.
+
+Passing `--verify-consumer` runs `zig fetch` on the archive, serves it over
+loopback HTTP, and builds and runs `tests/base_package_consumer` from a fresh
+Zig global cache with `.url` + `.hash`:
+
+```zig
+.dependencies = .{
+    .metacodes_base = .{
+        .url = "https://github.com/metask-ai/metacodes/releases/download/agentcore-v0.22.0/metacodes_base-0.22.0.tar.gz",
+        .hash = "<output of zig fetch>",
+    },
+},
+```
+
+Formal `agentcore-vX.Y.Z` releases publish `metacodes_base-X.Y.Z.tar.gz` alongside
+the AgentCore SDK archives and language packages, and `verify-dist` verifies its
+presence and byte-for-byte contents against the tagged tree. Every `main` and
+maintenance push builds and verifies a development archive under
+`agentcore-dev.yml` (`metacodes_base-dev-<sha>`).
 
 ## 3. Version
 
