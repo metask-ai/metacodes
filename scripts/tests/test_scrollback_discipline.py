@@ -54,6 +54,7 @@ ALLOWED_SINKS = {
     (Path("apps/cli/src/repl/cmd_output.zig"), "flushEcho"): "command echo, region erased",
     (Path("apps/cli/src/repl/cmd_output.zig"), "end"): "command result block, region erased",
     (Path("apps/cli/src/repl/cmd_output.zig"), "print"): "command result text, region erased",
+    (Path("apps/cli/src/repl/cmd_output.zig"), "stdoutLine"): "raw stdout for redirected output or a session without a terminal renderer",
     (Path("apps/cli/src/repl/cmd_output.zig"), "notice"): "command notice, region erased",
     (Path("apps/cli/src/repl/loop.zig"), "printResumeHint"): "exit hint, after the last read",
     # Command dialogs drawn in the region's place after readLineRaw erased it,

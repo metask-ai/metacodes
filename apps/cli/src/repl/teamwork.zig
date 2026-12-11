@@ -1,4 +1,6 @@
 const std = @import("std");
+const sdk = @import("agentcore-sdk");
+const kernel_auth = @import("../kernel_auth.zig");
 const app_mod = @import("metacodes-runner").app_root;
 const cmd_output = @import("cmd_output.zig");
 const command = @import("metacodes-internal").teamwork.command;
@@ -41,7 +43,7 @@ pub const usage =
 pub fn handle(app: *app_mod.App, allocator: std.mem.Allocator, session: *Session, args: []const u8, reader: LineReader) void {
     const theme = session_theme.theme;
     if (std.mem.eql(u8, args, "status") or std.mem.startsWith(u8, args, "status ")) {
-        showStatus(app, allocator, session, std.mem.trim(u8, args["status".len..], " \t"));
+        showStatus(allocator, session, std.mem.trim(u8, args["status".len..], " \t"));
         return;
     }
     if (!app.config.preview.features().teamwork) {
@@ -92,28 +94,52 @@ fn ended(app: *app_mod.App, what: []const u8, id: types.RunId) void {
     cmd_output.print("{s} Nothing was started. Any interview spend is recorded in {s}/teamwork/{s}/budget.jsonl.\n", .{ what, app.stateRoot(), id.slice() });
 }
 
-fn showStatus(app: *app_mod.App, allocator: std.mem.Allocator, session: *Session, explicit: []const u8) void {
+fn showStatus(allocator: std.mem.Allocator, session: *Session, explicit: []const u8) void {
     if (explicit.len == 0 and session.job != null) {
         if (showProgress(allocator, &session.board)) {
             showResumeHint(session.job.?);
             return;
         }
     }
-    const id = if (explicit.len != 0)
-        types.RunId.parse(explicit) catch {
-            cmd_output.print("{s}Invalid run id: {s}{s}\n", .{ session_theme.theme.danger, explicit, session_theme.theme.reset });
-            return;
-        }
-    else if (session.job) |job| job.id else {
+    const id = if (explicit.len != 0) explicit else if (session.job) |job| job.id.slice() else {
         cmd_output.print("No teamwork run in this session. {s}", .{usage});
         return;
     };
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    cmd_output.end();
-    command.status(arena_state.allocator(), app.stateRoot(), id) catch |err| {
-        cmd_output.print("{s}/teamwork status {s}: {s}{s}\n", .{ session_theme.theme.danger, id.slice(), @errorName(err), session_theme.theme.reset });
+    printStoredStatus(allocator, id) catch |err| {
+        cmd_output.end();
+        cmd_output.print("{s}/teamwork status {s}: {s}{s}\n", .{ session_theme.theme.danger, id, @errorName(err), session_theme.theme.reset });
     };
+}
+
+fn printStoredStatus(gpa: std.mem.Allocator, id: []const u8) !void {
+    const kernel = try kernel_auth.started();
+    const request = try kernel_auth.encode(gpa, .{ .run_id = id });
+    defer gpa.free(request);
+    var out: kernel_auth.Out = .{};
+    const code = kernel.api.teamwork().snapshot()(kernel.runtime, sdk.bytesView(request), &out.result, &out.diagnostic);
+    if (code != sdk.types.STATUS_OK) {
+        var answer = try kernel_auth.finish(gpa, kernel.api, code, &out);
+        defer answer.deinit();
+        const theme = session_theme.theme;
+        const refusal = answer.decode(struct { @"error": []const u8, cause: ?[]const u8 = null }) catch |err| {
+            cmd_output.end();
+            cmd_output.print("{s}/teamwork status {s}: {s}{s}\n", .{ theme.danger, id, if (answer.diagnostic.len != 0) answer.diagnostic else @errorName(err), theme.reset });
+            return;
+        };
+        if (std.mem.eql(u8, refusal.@"error", "invalid_run_id")) {
+            cmd_output.print("{s}Invalid run id: {s}{s}\n", .{ theme.danger, id, theme.reset });
+            return;
+        }
+        const reason = if (std.mem.eql(u8, refusal.@"error", "run_not_found")) "RunNotFound" else refusal.cause orelse refusal.@"error";
+        cmd_output.end();
+        cmd_output.print("{s}/teamwork status {s}: {s}{s}\n", .{ theme.danger, id, reason, theme.reset });
+        return;
+    }
+    defer kernel.api.bufferRelease()(&out.result);
+    defer kernel.api.bufferRelease()(&out.diagnostic);
+    const ptr = out.result.ptr orelse return error.InvalidResponse;
+    cmd_output.end();
+    try cmd_output.stdoutLine(ptr[0..@intCast(out.result.len)]);
 }
 
 fn showResumeHint(job: *command.Background) void {
