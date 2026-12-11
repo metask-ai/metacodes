@@ -6,6 +6,8 @@ const ppaths = @import("platform").paths;
 const net = @import("platform").net;
 
 const testing = std.testing;
+
+const NO_REQUEST_CASSETTE: []const []const u8 = &.{"data: [DONE]\n\n"};
 const oauth_login = core.api_oauth_login;
 const provider_login = core.api_provider_login;
 const openrouter_login = core.api_openrouter_login;
@@ -382,7 +384,7 @@ test "L2 OpenRouter: over SSH the browser sign-in names the ssh -L forward for t
     try case.init();
     defer case.deinit();
     const a = case.arena.allocator();
-    var server = try harness.MockServer.startCassette(&.{}, 0);
+    var server = try harness.MockServer.startCassette(NO_REQUEST_CASSETTE, 0);
     defer server.stop();
     const origin = try case.openRouterAt(server);
     try case.setEnv("SSH_CONNECTION", "192.0.2.10 50022 192.0.2.20 22");
