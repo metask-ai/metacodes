@@ -110,3 +110,4 @@ py:CutCommandTest.test_the_second_cut_of_an_unchanged_agentcore_reuses_it	py:Cut
 py:ArchiveTests.test_a_development_sdk_refuses_a_release_tag	py:ArchiveTests.test_a_development_sdk_refuses_an_agentcore_release_tag
 py:ArchiveTests.test_stable_sdk_archives_only_from_the_main_release_that_builds_it	py:ArchiveTests.test_stable_sdk_archives_only_at_its_own_tag
 zig:U11 parity: execLine 在真 App 上的 config mutation 语义(mode/vim/compact)	zig:U11 parity: execLine 在真 App 上的 config mutation 语义(mode/compact)
+zig:L2 dialect: on the Metask gateway a child or teammate on glm-5.2 keeps GLM's dialect, not the lead's Claude entry's	zig:L2 dialect: on the Metask gateway a child or teammate on glm-5.2 uses the Metask dialect, not GLM inference

@@ -1568,10 +1568,11 @@ and lets the dialect decide (issues #421, #437):
 
 - A dialect whose profile sets `ModelProfile.echoes_reasoning_content` gets it
   back: DeepSeek, Kimi and MiniMax M3 and later on the OpenAI chat wire,
-  OpenRouter routes, and a route declaring DeepSeek on the Anthropic Messages
-  wire. OpenAI chat sends the message's thinking text as `reasoning_content` on
-  the assistant message (after `content`, before `tool_calls`); Anthropic
-  Messages sends the non-empty `thinking` blocks in their original position.
+  Metask gateway routes on the OpenAI chat wire, OpenRouter routes, and a route
+  declaring DeepSeek on the Anthropic Messages wire. OpenAI chat sends the
+  message's thinking text as `reasoning_content` on the assistant message
+  (after `content`, before `tool_calls`); Anthropic Messages sends the
+  non-empty `thinking` blocks in their original position.
 - The Mistral dialect's reasoning models (Small 2603, Medium 3.5, Large 4,
   Magistral; `ModelProfile.content_chunks = .read_and_echo`) get it back as
   ThinkChunks on the OpenAI chat wire: an assistant message with non-empty

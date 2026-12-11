@@ -437,9 +437,9 @@ pub const Host = struct {
             .messages => 1,
             .messages_and_chat => 2,
         });
-        routes[0] = .{ .protocol = .anthropic_messages };
+        routes[0] = .{ .protocol = .anthropic_messages, .dialect = .metask };
         if (wires == .messages_and_chat) {
-            routes[1] = .{ .protocol = .openai_chat, .path_suffix = "/v1/chat/completions" };
+            routes[1] = .{ .protocol = .openai_chat, .path_suffix = "/v1/chat/completions", .dialect = .metask };
         }
         channel.routes = routes;
         channel.models = models.items;
@@ -2032,4 +2032,31 @@ test "ingestMetask maps all five gateway reasoning model classes, missing fields
         try std.testing.expectEqualStrings("max", spec.allowed_values[5]);
         try std.testing.expect(spec.default_value == null);
     }
+    for (snap.items()) |item| {
+        if (!item.provider_id.eqlText("metask")) continue;
+        try std.testing.expectEqual(@import("vendor.zig").Vendor.metask, item.dialect.route.?);
+        try std.testing.expect(item.dialect.model == null);
+    }
+}
+
+test "ingestMetask binds .metask dialect on both messages and chat routes" {
+    const a = std.testing.allocator;
+    const host = try Host.create(a);
+    defer host.destroy();
+    try host.ingestMetask(
+        "https://www.metask-ai.com",
+        \\{"object":"list","data":[{"id":"glm-5.3-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}}]}
+    ,
+        .messages_and_chat,
+    );
+    var saw_messages = false;
+    var saw_chat = false;
+    for (host.kernel.catalogSnapshot().items()) |item| {
+        if (!item.provider_id.eqlText("metask")) continue;
+        try std.testing.expectEqual(@import("vendor.zig").Vendor.metask, item.dialect.route.?);
+        try std.testing.expect(item.dialect.model == null);
+        if (std.mem.eql(u8, item.protocol, "anthropic_messages")) saw_messages = true;
+        if (std.mem.eql(u8, item.protocol, "openai_chat")) saw_chat = true;
+    }
+    try std.testing.expect(saw_messages and saw_chat);
 }
