@@ -110,11 +110,12 @@ fn markdown_styles_headings_inline_marks_and_code() {
     let title = &lines[0].spans;
     assert!(title.iter().any(|s| s.content.contains("Title")
         && s.style.add_modifier.contains(Modifier::BOLD)
-        && s.style.fg == Some(Color::Cyan)));
+        && s.style.fg == Some(Color::Magenta)));
     let inline = &lines[1].spans;
     let find = |t: &str| inline.iter().find(|s| s.content == t).unwrap().style;
     assert!(find("b").add_modifier.contains(Modifier::BOLD));
     assert!(find("l").add_modifier.contains(Modifier::UNDERLINED));
+    assert_eq!(find("l").fg, Some(Color::Magenta));
     assert!(find("c").add_modifier.contains(Modifier::DIM));
     let code = lines
         .iter()
@@ -273,6 +274,28 @@ fn result_bodies_follow_the_tool_policy() {
         )),
         vec!["⏺ WebFetch(https://a.b)"]
     );
+}
+
+#[test]
+fn markdown_links_are_the_accent_underlined_at_every_color_level() {
+    for cap in [
+        ColorCapability::Truecolor,
+        ColorCapability::Extended256,
+        ColorCapability::Basic16,
+        ColorCapability::None,
+    ] {
+        let lines =
+            markdown::render_assistant("[l](https://x.y)", 40, false, &color::syntax_for(cap));
+        let link = lines[0]
+            .spans
+            .iter()
+            .find(|s| s.content == "l")
+            .unwrap_or_else(|| panic!("{cap:?}: no link span"))
+            .style;
+        assert_eq!(link.fg, Some(color::accent_color(cap)), "{cap:?}");
+        assert!(link.add_modifier.contains(Modifier::UNDERLINED), "{cap:?}");
+        assert_ne!(link.fg, Some(Color::Blue), "{cap:?}");
+    }
 }
 
 #[test]

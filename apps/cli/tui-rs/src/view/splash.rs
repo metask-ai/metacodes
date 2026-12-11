@@ -260,20 +260,20 @@ const MONO_MIN_TIER: u8 = 5;
 type Rgb = [u8; 3];
 
 const GRADIENT_DARK: [(f32, [f32; 3]); 6] = [
-    (0.00, [16.0, 22.0, 46.0]),
-    (0.22, [26.0, 44.0, 98.0]),
-    (0.45, [38.0, 124.0, 196.0]),
-    (0.70, [58.0, 202.0, 226.0]),
-    (0.88, [172.0, 238.0, 246.0]),
+    (0.00, [22.0, 16.0, 46.0]),
+    (0.22, [48.0, 34.0, 98.0]),
+    (0.45, [96.0, 74.0, 176.0]),
+    (0.70, [168.0, 148.0, 246.0]),
+    (0.88, [226.0, 216.0, 252.0]),
     (1.00, [250.0, 253.0, 255.0]),
 ];
 const GRADIENT_LIGHT: [(f32, [f32; 3]); 6] = [
-    (0.00, [206.0, 214.0, 230.0]),
-    (0.22, [160.0, 182.0, 214.0]),
-    (0.45, [70.0, 124.0, 186.0]),
-    (0.70, [26.0, 86.0, 152.0]),
-    (0.88, [14.0, 54.0, 104.0]),
-    (1.00, [6.0, 26.0, 56.0]),
+    (0.00, [206.0, 204.0, 230.0]),
+    (0.22, [170.0, 164.0, 210.0]),
+    (0.45, [118.0, 100.0, 186.0]),
+    (0.70, [91.0, 70.0, 184.0]),
+    (0.88, [52.0, 36.0, 118.0]),
+    (1.00, [24.0, 14.0, 60.0]),
 ];
 
 fn sample_gradient(stops: &[(f32, [f32; 3])], x: f32) -> Rgb {
@@ -340,16 +340,15 @@ pub fn tier_index(bg: Background, tier: u8) -> u8 {
 fn basic_tier(bg: Background, tier: u8) -> (bool, Color) {
     match bg {
         Background::Dark => match tier {
-            0..=2 => (true, Color::Blue),
-            3..=4 => (false, Color::Blue),
-            5..=7 => (false, Color::Cyan),
-            8..=10 => (false, Color::LightCyan),
+            0..=2 => (true, Color::Magenta),
+            3..=7 => (false, Color::Magenta),
+            8..=10 => (false, Color::LightMagenta),
             _ => (false, Color::White),
         },
         Background::Light => match tier {
-            0..=2 => (true, Color::Cyan),
-            3..=5 => (false, Color::Cyan),
-            6..=9 => (false, Color::Blue),
+            0..=2 => (true, Color::LightMagenta),
+            3..=5 => (false, Color::LightMagenta),
+            6..=9 => (false, Color::Magenta),
             _ => (false, Color::Black),
         },
     }
@@ -962,4 +961,54 @@ pub fn decide(g: Gate) -> Result<Layout, Skip> {
     }
     let (cols, rows) = g.size.ok_or(Skip::TooSmall)?;
     layout_for(cols, rows).ok_or(Skip::TooSmall)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_gradients_pass_through_the_accent() {
+        assert_eq!(sample_gradient(&GRADIENT_DARK, 0.70), [168, 148, 246]);
+        assert_eq!(sample_gradient(&GRADIENT_LIGHT, 0.70), [91, 70, 184]);
+    }
+
+    #[test]
+    fn the_256_color_index_of_the_dark_accent_is_141() {
+        assert_eq!(nearest256([168, 148, 246]), 141);
+        assert_eq!(nearest256([91, 70, 184]), 61);
+    }
+
+    #[test]
+    fn basic_tiers_step_through_magenta_and_never_use_blue_or_cyan() {
+        assert_eq!(basic_tier(Background::Dark, 1), (true, Color::Magenta));
+        assert_eq!(basic_tier(Background::Dark, 4), (false, Color::Magenta));
+        assert_eq!(
+            basic_tier(Background::Dark, 9),
+            (false, Color::LightMagenta)
+        );
+        assert_eq!(basic_tier(Background::Dark, TIERS), (false, Color::White));
+        assert_eq!(
+            basic_tier(Background::Light, 1),
+            (true, Color::LightMagenta)
+        );
+        assert_eq!(
+            basic_tier(Background::Light, 4),
+            (false, Color::LightMagenta)
+        );
+        assert_eq!(basic_tier(Background::Light, 7), (false, Color::Magenta));
+        assert_eq!(basic_tier(Background::Light, TIERS), (false, Color::Black));
+        for bg in [Background::Dark, Background::Light] {
+            for tier in 0..=TIERS {
+                let (_, color) = basic_tier(bg, tier);
+                assert!(
+                    !matches!(
+                        color,
+                        Color::Blue | Color::LightBlue | Color::Cyan | Color::LightCyan
+                    ),
+                    "{bg:?} tier {tier}: {color:?}"
+                );
+            }
+        }
+    }
 }

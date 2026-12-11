@@ -284,11 +284,8 @@ fn warn(text: impl Into<String>) -> (String, Style) {
     (text.into(), theme::warn())
 }
 
-fn cyan(text: impl Into<String>) -> (String, Style) {
-    (
-        text.into(),
-        Style::default().fg(ratatui::style::Color::Cyan),
-    )
+fn accented(text: impl Into<String>) -> (String, Style) {
+    (text.into(), theme::accent())
 }
 
 fn colored(text: impl Into<String>, color: ratatui::style::Color) -> (String, Style) {
@@ -329,10 +326,10 @@ pub fn agents_report(json: &str) -> Styled {
     ))]);
     let origins = [
         ("builtin", "Built-in", Color::Yellow),
-        ("personal", "Personal", Color::Cyan),
+        ("personal", "Personal", Color::Reset),
         ("project", "Project", Color::Green),
         ("plugin", "Plugin", Color::Magenta),
-        ("cli", "CLI", Color::Blue),
+        ("cli", "CLI", Color::LightRed),
     ];
     for (tag, label, color) in origins {
         let mut first = true;
@@ -484,7 +481,7 @@ pub fn hooks_report(json: &str, sources: &[std::path::PathBuf]) -> Styled {
             if entries.is_empty() {
                 continue;
             }
-            out.line(vec![s("  "), cyan(*event)]);
+            out.line(vec![s("  "), accented(*event)]);
             let tool_event = *event == "PreToolUse" || *event == "PostToolUse";
             for entry in entries {
                 let head = if tool_event {
@@ -578,7 +575,7 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
                 s("  "),
                 colored("●", Color::Green),
                 s(" "),
-                cyan(name),
+                accented(name),
                 s(format!(
                     "  {} tools as mcp__{name}__*  ",
                     status["tool_count"].as_u64().unwrap_or(0)
@@ -589,7 +586,7 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
                 s("  "),
                 colored("✗", Color::Red),
                 s(" "),
-                cyan(name),
+                accented(name),
                 s(format!("  {detail}  ")),
                 dim(format!("({label})")),
             ],
@@ -597,7 +594,7 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
                 s("  "),
                 warn("!"),
                 s(" "),
-                cyan(name),
+                accented(name),
                 s(format!("  needs authentication: {detail}  ")),
                 dim(format!("({label})")),
             ],
@@ -605,7 +602,7 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
                 s("  "),
                 dim("◌"),
                 s(" "),
-                cyan(name),
+                accented(name),
                 s("  connecting…  "),
                 dim(format!("({label})")),
             ],
@@ -613,7 +610,7 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
                 s("  "),
                 warn("○"),
                 s(" "),
-                cyan(name),
+                accented(name),
                 s(format!(
                     "  {}  ",
                     if detail.is_empty() {
@@ -651,7 +648,7 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
                 s("  "),
                 warn("○"),
                 s(" "),
-                cyan(name),
+                accented(name),
                 s(format!(
                     "  awaiting approval (project {}); add \"{name}\" to \"enabledMcpjsonServers\" in {state_root}/config.json",
                     str_of(p, "origin_path")

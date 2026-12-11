@@ -3,7 +3,7 @@ const sdk = @import("agentcore-sdk");
 const app_mod = @import("metacodes-runner").app_root;
 const permission = @import("metacodes-internal").permission;
 const permission_settings = permission.settings;
-const PermissionChoice = @import("metacodes-internal").core.protocol.permission_choice.PermissionChoice;
+pub const response = @import("permission_choice.zig").response;
 const log = @import("metacodes-base").util.log;
 
 pub const Error = permission_settings.RuleSetError;
@@ -13,20 +13,6 @@ pub const Lists = struct {
     ask: []const []const u8 = &.{},
     deny: []const []const u8 = &.{},
 };
-
-fn offered(request: sdk.protocol.PermissionRequest, choice: sdk.protocol.PermissionChoice) bool {
-    return std.mem.indexOfScalar(sdk.protocol.PermissionChoice, request.responses, choice) != null;
-}
-
-pub fn response(request: sdk.protocol.PermissionRequest, choice: PermissionChoice) sdk.protocol.PermissionResponse {
-    const selected: sdk.protocol.PermissionChoice = switch (choice) {
-        .allow_once => .allow_once,
-        .deny_once => .deny_once,
-        .allow_always => if (offered(request, .allow_tool)) .allow_tool else .allow_once,
-        .deny_tool_session => if (offered(request, .deny_tool)) .deny_tool else .deny_once,
-    };
-    return .{ .permission = selected, .request_id = request.request_id, .policy_generation = request.policy_generation };
-}
 
 pub fn rememberAllow(app: *app_mod.App, tool: []const u8) void {
     app.session_rules.rememberAllow(tool);

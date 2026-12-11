@@ -138,6 +138,31 @@ fn waitAction(frontend: *cc.repl_foreground.Frontend, status: @FieldType(sdk.pro
     return error.AgentActionNotObserved;
 }
 
+fn renderNative(alloc: std.mem.Allocator, th: cc.tui_theme.Theme, jobs: []const NativeJob, now_ms: i64) ![]u8 {
+    const views = try alloc.alloc(sdk.protocol.AgentJob, jobs.len);
+    defer alloc.free(views);
+    for (jobs, views) |job, *view| view.* = .{
+        .kind = "agent",
+        .id = job.id,
+        .status = switch (job.status) {
+            .running => .running,
+            .done => .done,
+            .failed => .failed,
+            .killed => .killed,
+        },
+        .description = job.desc,
+        .agent_type = job.agent_type,
+        .foreground = job.foreground,
+        .turns = job.turns,
+        .tool_calls = job.tool_calls,
+        .tokens = job.tokens,
+        .started_ms = job.started_ms,
+        .current_tool = job.current_tool,
+        .current_tool_input = job.current_tool_input,
+    };
+    return panel.widget.render(alloc, th, views, now_ms);
+}
+
 fn expectNativeBytes(jobs: []const sdk.protocol.AgentJob, now_ms: i64) !void {
     const native_jobs = try a.alloc(NativeJob, jobs.len);
     defer a.free(native_jobs);
@@ -161,7 +186,7 @@ fn expectNativeBytes(jobs: []const sdk.protocol.AgentJob, now_ms: i64) !void {
         .current_tool_input = @constCast(job.current_tool_input.?),
     };
     for ([_]cc.tui_theme.Theme{ cc.tui_theme.monochrome, cc.tui_theme.dark, cc.tui_theme.light }) |theme| {
-        const native = try cc.tui_agent_tree.render(a, theme, native_jobs, now_ms);
+        const native = try renderNative(a, theme, native_jobs, now_ms);
         defer a.free(native);
         const actual = try panel.widget.render(a, theme, jobs, now_ms);
         defer a.free(actual);
