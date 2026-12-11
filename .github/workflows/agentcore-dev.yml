@@ -116,3 +116,55 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: ${{ matrix.python }} .agentcore-tools/scripts/agentcore_release.py --repo-root . fetch-bundle --lock "$RUNNER_TEMP/agentcore.lock.json" --out "$RUNNER_TEMP/fetched" --link-consumer --wait-published 60
+
+  base-package:
+    name: metacodes_base source archive
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      ARTIFACT: metacodes_base-dev-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Development version
+        id: version
+        run: |
+          set -euo pipefail
+          version=$(tr -d '\r\n' < sdk/VERSION)
+          if [[ "$version" == *-dev ]] && [[ -f packages/base/build.zig.zon ]]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            echo "skipping metacodes_base dev archive (sdk/VERSION=$version)"
+          fi
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        if: steps.version.outputs.build == 'true'
+        with:
+          version: 0.16.0
+          use-cache: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.version.outputs.build == 'true'
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          path: .agentcore-tools
+          sparse-checkout: scripts
+      - name: Package and verify metacodes_base
+        if: steps.version.outputs.build == 'true'
+        run: |
+          set -euo pipefail
+          python3 .agentcore-tools/scripts/agentcore_release.py --repo-root . package-base --dist "$RUNNER_TEMP/base-dist" --verify-consumer | tee "$RUNNER_TEMP/base-package.txt"
+          {
+            echo '```text'
+            cat "$RUNNER_TEMP/base-package.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: steps.version.outputs.build == 'true'
+        with:
+          name: ${{ env.ARTIFACT }}
+          path: ${{ runner.temp }}/base-dist/
+          if-no-files-found: error
+          retention-days: 90
+          compression-level: 0

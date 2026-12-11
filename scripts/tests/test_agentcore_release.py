@@ -64,6 +64,37 @@ def write_tree(root: Path, version: str = "0.13.0-dev", revision: int = 26, main
         "sdk/node/index.js": f"const ABI_REVISION = {revision};\n",
         "LICENSE": "MIT\n",
         "src/lib.zig": "pub const x = 1;\n",
+        "packages/base/build.zig": "pub fn build() void {}\n",
+        "packages/base/build.zig.zon": (
+            ".{\n"
+            "    .name = .metacodes_base,\n"
+            '    .version = "0.1.0",\n'
+            "    .paths = .{\n"
+            '        "build.zig",\n'
+            '        "build.zig.zon",\n'
+            '        "src",\n'
+            "    },\n"
+            "    .dependencies = .{\n"
+            '        .hl = .{ .path = "../../lib/highlight-zig" },\n'
+            "    },\n"
+            "}\n"
+        ),
+        "packages/base/src/root.zig": "pub const base_ok = true;\n",
+        "packages/base/src/code/runtime.zig": "pub const quickjs_only = true;\n",
+        "lib/highlight-zig/build.zig": "pub fn build() void {}\n",
+        "lib/highlight-zig/build.zig.zon": (
+            ".{\n"
+            "    .name = .hl,\n"
+            '    .version = "0.1.0",\n'
+            "    .paths = .{\n"
+            '        "build.zig",\n'
+            '        "build.zig.zon",\n'
+            '        "src",\n'
+            "    },\n"
+            "}\n"
+        ),
+        "lib/highlight-zig/src/hl.zig": "pub const hl_ok = true;\n",
+        "lib/highlight-zig/.gitignore": ".zig-cache/\n",
         common.VERSION_ZIG: f'pub const semver = "{main_version}";\n',
         common.ZON: f'.{{\n    .version = "{main_version}",\n}}\n',
         "doc/note.md": "not an input\n",
@@ -719,6 +750,7 @@ class DoorTest(Tree):
         self.library = self.make_sdk()
         wheel_fixture(self.dist, "0.13.0", self.library)
         node_fixture(self.dist, "0.13.0", self.library)
+        release.package_base(self.root, self.dist, version="0.13.0")
 
     def make_sdk(self, version: str = "0.13.0", target: str = TARGET, **fixture) -> bytes:
         options = {"commit": self.head, "architecture": "riscv64"}
@@ -827,6 +859,143 @@ class DoorTest(Tree):
         self.assertIn("missing Lean governance kernel asset libexec/metacodes/metacodes-formal-kernel", found)
         self.assertIn("missing Lean governance kernel asset libexec/metacodes/metacodes-project-kernel", found)
         self.assertIn("missing Lean governance kernel asset licenses/lean4-LICENSE", found)
+
+    def test_a_missing_base_archive_is_refused(self) -> None:
+        for path in self.dist.glob("metacodes_base-*"):
+            path.unlink()
+        self.assertIn("must carry exactly one metacodes_base-<version>.tar.gz archive, found 0", self.findings())
+
+    def test_a_wrong_version_base_archive_is_refused(self) -> None:
+        for path in self.dist.glob("metacodes_base-*"):
+            path.unlink()
+        release.package_base(self.root, self.dist, version="0.13.1")
+        self.assertIn("expected metacodes_base-0.13.0.tar.gz for AgentCore 0.13.0", self.findings())
+
+    def test_a_tampered_base_archive_member_is_refused(self) -> None:
+        archive = next(self.dist.glob("metacodes_base-*.tar.gz"))
+        members = release.read_archive(archive)
+        members["metacodes_base-0.13.0/src/root.zig"] = b"pub const base_ok = false;\n"
+        with tarfile.open(archive, "w:gz") as out:
+            for key, data in members.items():
+                info = tarfile.TarInfo(key)
+                info.size = len(data)
+                out.addfile(info, io.BytesIO(data))
+        self.assertIn("member src/root.zig does not match the tagged tree", self.findings())
+
+    def test_a_base_archive_with_leaked_code_runtime_is_refused(self) -> None:
+        archive = next(self.dist.glob("metacodes_base-*.tar.gz"))
+        members = release.read_archive(archive)
+        members["metacodes_base-0.13.0/src/code/runtime.zig"] = b"pub const leaked = true;\n"
+        with tarfile.open(archive, "w:gz") as out:
+            for key, data in members.items():
+                info = tarfile.TarInfo(key)
+                info.size = len(data)
+                out.addfile(info, io.BytesIO(data))
+        self.assertIn("unexpected member src/code/runtime.zig", self.findings())
+
+    def test_a_base_archive_with_escaping_path_dependency_is_refused(self) -> None:
+        archive = next(self.dist.glob("metacodes_base-*.tar.gz"))
+        members = release.read_archive(archive)
+        members["metacodes_base-0.13.0/build.zig.zon"] = (self.root / "packages/base/build.zig.zon").read_bytes()
+        with tarfile.open(archive, "w:gz") as out:
+            for key, data in members.items():
+                info = tarfile.TarInfo(key)
+                info.size = len(data)
+                out.addfile(info, io.BytesIO(data))
+        found = self.findings()
+        self.assertIn("non-self-contained .path dependencies", found)
+        self.assertIn("../../lib/highlight-zig", found)
+
+    def test_a_base_archive_without_root_license_is_refused(self) -> None:
+        archive = next(self.dist.glob("metacodes_base-*.tar.gz"))
+        members = release.read_archive(archive)
+        del members["metacodes_base-0.13.0/LICENSE"]
+        with tarfile.open(archive, "w:gz") as out:
+            for key, data in members.items():
+                info = tarfile.TarInfo(key)
+                info.size = len(data)
+                out.addfile(info, io.BytesIO(data))
+        self.assertIn("missing member LICENSE", self.findings())
+
+    def test_a_base_archive_with_duplicate_tar_members_is_refused(self) -> None:
+        archive = next(self.dist.glob("metacodes_base-*.tar.gz"))
+        members = release.read_archive(archive)
+        target = "metacodes_base-0.13.0/src/root.zig"
+        with tarfile.open(archive, "w:gz") as out:
+            bad = tarfile.TarInfo(target)
+            bad_bytes = b"pub const base_ok = false;\n"
+            bad.size = len(bad_bytes)
+            out.addfile(bad, io.BytesIO(bad_bytes))
+            for key, data in members.items():
+                info = tarfile.TarInfo(key)
+                info.size = len(data)
+                out.addfile(info, io.BytesIO(data))
+        self.assertIn(f"duplicate member {target!r}", self.findings())
+
+        with tarfile.open(archive, "w:gz") as out:
+            dot_prefixed = tarfile.TarInfo(f"./{target}")
+            dot_bytes = b"pub const base_ok = false;\n"
+            dot_prefixed.size = len(dot_bytes)
+            out.addfile(dot_prefixed, io.BytesIO(dot_bytes))
+            for key, data in members.items():
+                info = tarfile.TarInfo(key)
+                info.size = len(data)
+                out.addfile(info, io.BytesIO(data))
+        self.assertIn(f"duplicate member {target!r}", self.findings())
+
+    def test_a_base_archive_with_unexpected_tar_member_type_is_refused(self) -> None:
+        archive = next(self.dist.glob("metacodes_base-*.tar.gz"))
+        members = release.read_archive(archive)
+
+        def repack_with(extra: tarfile.TarInfo) -> None:
+            with tarfile.open(archive, "w:gz") as out:
+                for key, data in members.items():
+                    info = tarfile.TarInfo(key)
+                    info.size = len(data)
+                    out.addfile(info, io.BytesIO(data))
+                out.addfile(extra)
+
+        sym = tarfile.TarInfo("metacodes_base-0.13.0/src/escape.zig")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "../../etc/passwd"
+        repack_with(sym)
+        self.assertIn("unexpected tar member 'metacodes_base-0.13.0/src/escape.zig'", self.findings())
+
+        lnk = tarfile.TarInfo("metacodes_base-0.13.0/src/hard.zig")
+        lnk.type = tarfile.LNKTYPE
+        lnk.linkname = "metacodes_base-0.13.0/src/root.zig"
+        repack_with(lnk)
+        self.assertIn("unexpected tar member 'metacodes_base-0.13.0/src/hard.zig'", self.findings())
+
+        directory = tarfile.TarInfo("metacodes_base-0.13.0/src")
+        directory.type = tarfile.DIRTYPE
+        repack_with(directory)
+        self.assertIn("unexpected tar member 'metacodes_base-0.13.0/src'", self.findings())
+
+    def test_an_agentcore_archive_with_duplicate_member_or_symlink_is_refused(self) -> None:
+        archive = next(self.dist.glob("metask-agentcore-*.tar.gz"))
+        members = release.read_archive(archive)
+        manifest_key = f"metask-agentcore-0.13.0-{TARGET}/manifest.json"
+        with tarfile.open(archive, "w:gz") as out:
+            bad = tarfile.TarInfo(manifest_key)
+            bad.size = 2
+            out.addfile(bad, io.BytesIO(b"{}"))
+            for key, data in members.items():
+                info = tarfile.TarInfo(key)
+                info.size = len(data)
+                out.addfile(info, io.BytesIO(data))
+        self.assertIn(f"duplicate member {manifest_key!r}", self.findings())
+
+        with tarfile.open(archive, "w:gz") as out:
+            for key, data in members.items():
+                info = tarfile.TarInfo(key)
+                info.size = len(data)
+                out.addfile(info, io.BytesIO(data))
+            sym = tarfile.TarInfo(f"metask-agentcore-0.13.0-{TARGET}/link")
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = "manifest.json"
+            out.addfile(sym)
+        self.assertIn("unexpected tar member", self.findings())
 
     def test_an_archive_with_mismatched_kernel_provenance_is_refused(self) -> None:
         self.replace_sdk(overrides={
@@ -963,8 +1132,9 @@ class MainDoorTest(Tree):
         release_archive.write_archive(bundle, self.dist, "agentcore", release_archive.GitFacts(head_tag="0.10.0"))
         wheel_fixture(self.dist, "0.13.0", b"library")
         node_fixture(self.dist, "0.13.0", b"library")
+        release.package_base(self.root, self.dist, version="0.13.0")
         found = self.findings()
-        self.assertEqual(found.count("AgentCore is released under its own tag"), 3)
+        self.assertEqual(found.count("AgentCore is released under its own tag"), 4)
 
     def test_another_versions_file_is_refused(self) -> None:
         (self.dist / "metacodes-0.9.0-x.tar.gz").write_bytes(b"x")
@@ -975,6 +1145,20 @@ class MainDoorTest(Tree):
         published = Path(self._tmp.name) / "metacodes-0.9.0-SHA256SUMS"
         published.write_text(f"{'0' * 64}  {unit.name}\n", encoding="ascii")
         self.assertIn("never replaced", self.findings(published=[published]))
+
+    def test_a_unit_with_duplicate_tar_members_is_refused(self) -> None:
+        unit = next(self.dist.glob("metacodes-0.10.0-*.tar.gz"))
+        members = release.read_archive(unit)
+        manifest_key = f"metacodes-0.10.0-{TARGET}/manifest.json"
+        with tarfile.open(unit, "w:gz") as out:
+            bad = tarfile.TarInfo(manifest_key)
+            bad.size = 2
+            out.addfile(bad, io.BytesIO(b"{}"))
+            for key, data in members.items():
+                info = tarfile.TarInfo(key)
+                info.size = len(data)
+                out.addfile(info, io.BytesIO(data))
+        self.assertIn(f"duplicate member {manifest_key!r}", self.findings())
 
 
 class PublishedSumsTest(unittest.TestCase):
@@ -1018,6 +1202,7 @@ class NotesTest(Tree):
         notes = release_notes.release_notes(self.root, "agentcore-v0.13.0")
         self.assertTrue(notes.startswith("## AgentCore 0.13.0\n"))
         self.assertIn("the C ABI library, binary ABI v1 revision 26", notes)
+        self.assertIn("`metacodes_base-0.13.0.tar.gz`", notes)
         self.assertIn("`metacodes` 0.13.0 on Python", notes)
         self.assertIn("#### Added", notes)
         self.assertIn("- a Host-visible feature.", notes)
@@ -1134,14 +1319,17 @@ class SumsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             dist = Path(tmp) / "dist"
             dist.mkdir()
-            for name in ("metacodes-0.13.0-py3-none-x.whl", "metacodes-node-0.13.0-t.tgz"):
+            for name in ("metacodes-0.13.0-py3-none-x.whl", "metacodes-node-0.13.0-t.tgz", "metacodes_base-0.13.0.tar.gz"):
                 (dist / name).write_bytes(b"x")
             with self.assertRaisesRegex(ValueError, "without a .sha256"):
                 release_sums.write_sums(dist, "0.10.0", Path(tmp) / "out")
             for path in list(dist.iterdir()):
                 release.write_sidecar(path)
             target = release_sums.write_sums(dist, "0.10.0", Path(tmp) / "out")
-            self.assertEqual(sorted(release.parse_sums(target.read_text(encoding="ascii"))), ["metacodes-0.13.0-py3-none-x.whl", "metacodes-node-0.13.0-t.tgz"])
+            self.assertEqual(
+                sorted(release.parse_sums(target.read_text(encoding="ascii"))),
+                ["metacodes-0.13.0-py3-none-x.whl", "metacodes-node-0.13.0-t.tgz", "metacodes_base-0.13.0.tar.gz"],
+            )
 
 
 class RehearseTest(Tree):
@@ -1212,6 +1400,36 @@ class RehearseTest(Tree):
                 release.rehearse(self.root, TARGET, work)
             lock_mock.assert_called_once_with(archive_stub, release.REPOSITORY)
             doctor_mock.assert_called_once_with(unpacked_stub, release=True, executable="metacodes-runner")
+
+    def test_rehearse_packages_and_verifies_base_consumer(self) -> None:
+        self.release_built()
+        rc.apply_version(self.root, "0.10.1-dev")
+        (self.root / "src" / "lib.zig").write_text("pub const x = 2;\n", encoding="utf-8")
+        self.commit("fix: internal change")
+        work = Path(self._tmp.name) / "work-base"
+        work.mkdir(exist_ok=True)
+        real_run = subprocess.run
+
+        def fake_run(argv, *args, **kwargs):
+            if argv and argv[0] == "zig":
+                return subprocess.CompletedProcess(argv, 0)
+            return real_run(argv, *args, **kwargs)
+
+        fake_pins = [f"-Dformal-kernel-sha256={'a' * 64}", f"-Dproject-kernel-sha256={'b' * 64}"]
+        base_stub = work / "dist" / "metacodes_base-0.13.1.tar.gz"
+        with (
+            mock.patch.object(release.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(release.kernel_pins, "pins", return_value=fake_pins),
+            mock.patch.object(release, "package_languages", return_value=[]),
+            mock.patch.object(release, "verify_dist", return_value=[]),
+            mock.patch.object(release, "assets_in", return_value=[base_stub]),
+            mock.patch.object(release, "verify_base_consumer", return_value="metacodes_base-0.1.0-fake") as verify_mock,
+        ):
+            outcome = release.rehearse(self.root, TARGET, work)
+        self.assertIn("rehearsed a formal AgentCore 0.13.1", outcome)
+        self.assertTrue(base_stub.is_file())
+        self.assertTrue((work / "dist" / "metacodes_base-0.13.1.tar.gz.sha256").is_file())
+        verify_mock.assert_called_once_with(work / "tree", base_stub, work / "base-consumer", zig="zig")
 
     def test_lean_kernel_and_runtime_license_changes_move_input_digest(self) -> None:
         before = release.input_digest(self.root)
@@ -1313,8 +1531,11 @@ class WorkflowTest(unittest.TestCase):
 
     def test_each_tag_builds_only_its_product(self) -> None:
         self.assertIn('tags: ["[0-9]+.[0-9]+.[0-9]+", "agentcore-v[0-9]+.[0-9]+.[0-9]+"]', self.text)
-        self.assertEqual(self.text.count("if: env.RELEASE_PRODUCT != 'metacodes'"), 5)
+        self.assertEqual(self.text.count("if: env.RELEASE_PRODUCT != 'metacodes'"), 6)
         self.assertEqual(self.text.count("agentcore_release.py package-languages"), 2)
+        self.assertEqual(self.text.count("agentcore_release.py package-base"), 1)
+        self.assertIn('agentcore_release.py package-base --sdk-prefix "$RUNNER_TEMP/sdk" --dist "$RUNNER_TEMP/dist" --verify-consumer', self.text)
+        self.assertIn('base_archive="metacodes_base-${RELEASE_REF#agentcore-v}.tar.gz"', self.text)
         self.assertEqual(self.text.count("agentcore:archive -Dtarget"), 4)
         self.assertEqual(self.text.count('-Dagentcore-archive-dir="$RUNNER_TEMP/tui-sdk-dist"'), 2)
         self.assertNotIn("fetch-reused", self.text)
@@ -1690,6 +1911,21 @@ class DevelopmentWorkflowTest(unittest.TestCase):
         self.assertIn("pins=$(", pins_step["run"])
         self.assertNotIn("KERNEL_PINS=$(", pins_step["run"])
 
+    def test_base_package_job_packages_and_verifies_dev_archive(self) -> None:
+        job = self.workflow["jobs"]["base-package"]
+        self.assertEqual(job["runs-on"], "ubuntu-latest")
+        self.assertEqual(job["env"]["ARTIFACT"], "metacodes_base-dev-${{ github.sha }}")
+        self.assertEqual(release.dev_base_artifact_name("${{ github.sha }}"), job["env"]["ARTIFACT"])
+        steps = job["steps"]
+        version_step = next(step for step in steps if step.get("name") == "Development version")
+        self.assertIn("packages/base/build.zig.zon", version_step["run"])
+        package_step = next(step for step in steps if step.get("name") == "Package and verify metacodes_base")
+        self.assertIn(".agentcore-tools/scripts/agentcore_release.py --repo-root . package-base", package_step["run"])
+        self.assertIn("--verify-consumer", package_step["run"])
+        upload = next(step for step in steps if str(step.get("uses", "")).startswith("actions/upload-artifact@"))
+        self.assertEqual(upload["with"]["name"], "${{ env.ARTIFACT }}")
+        self.assertEqual(upload["with"]["retention-days"], 90)
+
     @unittest.skipIf(os.name == "nt", "bash workflow step check runs on POSIX")
     def test_kernel_pins_step_fails_closed_when_kernels_are_missing_or_mismatched(self) -> None:
         pins_step = next(
@@ -1891,6 +2127,8 @@ class IntelReleaseWorkflowTest(unittest.TestCase):
                 archives = [dist / f"{prefix}-{target}" for target in targets]
                 abi = "msvc" if product == "agentcore" else "gnu"
                 archives.append(dist / f"{prefix}-x86_64-windows-{abi}.zip")
+                if product == "agentcore":
+                    archives.append(dist / "metacodes_base-0.19.0.tar.gz")
                 for archive in archives:
                     archive.write_bytes(b"archive")
                 subprocess.run(["bash", "-c", check["run"]], env=env, check=True)
@@ -2250,6 +2488,100 @@ class InstalledTuiStartsWorkflowTest(unittest.TestCase):
     def test_the_windows_step_requires_the_release_version(self) -> None:
         script = "$ErrorActionPreference = 'stop'\n" + self.step("build-windows")["run"]
         self.check(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], "metacodes-tui.exe")
+
+
+class BasePackageArchiveTest(Tree):
+    def test_rewrite_base_zon_vendors_hl_and_rejects_escaping_paths(self) -> None:
+        original = (self.root / "packages/base/build.zig.zon").read_text(encoding="utf-8")
+        rewritten = release.rewrite_base_zon(original)
+        self.assertIn('.hl = .{ .path = "vendor/highlight-zig" }', rewritten)
+        self.assertIn('"LICENSE",', rewritten)
+        self.assertIn('"vendor/highlight-zig",', rewritten)
+        self.assertNotIn("../../lib/highlight-zig", rewritten)
+
+        with self.assertRaisesRegex(common.CutError, "expected one .hl path dependency"):
+            release.rewrite_base_zon('.{ .paths = .{ "build.zig" }, .dependencies = .{} }\n')
+
+        extra_escape = original.replace(
+            '.hl = .{ .path = "../../lib/highlight-zig" },',
+            '.hl = .{ .path = "../../lib/highlight-zig" },\n        .other = .{ .path = "../other" },',
+        )
+        with self.assertRaisesRegex(common.CutError, "non-self-contained .path dependencies"):
+            release.rewrite_base_zon(extra_escape)
+
+        abs_escape = original.replace(
+            '.hl = .{ .path = "../../lib/highlight-zig" },',
+            '.hl = .{ .path = "../../lib/highlight-zig" },\n        .other = .{ .path = "/tmp/other" },',
+        )
+        with self.assertRaisesRegex(common.CutError, "non-self-contained .path dependencies"):
+            release.rewrite_base_zon(abs_escape)
+
+    def test_package_base_layout_normalizes_text_keeps_binary_and_is_reproducible(self) -> None:
+        (self.root / "packages/base/src/root.zig").write_bytes(b"pub const base_ok = true;\r\n")
+        (self.root / "lib/highlight-zig/src/blob.bin").write_bytes(b"\x00\r\n\x01")
+        self.commit("test: crlf text and binary blob")
+
+        dist1 = Path(self._tmp.name) / "dist1"
+        dist2 = Path(self._tmp.name) / "dist2"
+        a1 = release.package_base(self.root, dist1, version="0.13.0")
+        a2 = release.package_base(self.root, dist2, version="0.13.0")
+        self.assertEqual(a1.name, "metacodes_base-0.13.0.tar.gz")
+        self.assertEqual(a1.read_bytes(), a2.read_bytes())
+        self.assertEqual((dist1 / f"{a1.name}.sha256").read_bytes(), (dist2 / f"{a2.name}.sha256").read_bytes())
+
+        members = release.read_archive(a1)
+        prefix = "metacodes_base-0.13.0/"
+        self.assertEqual(members[f"{prefix}LICENSE"], b"MIT\n")
+        self.assertEqual(members[f"{prefix}src/root.zig"], b"pub const base_ok = true;\n")
+        self.assertEqual(members[f"{prefix}vendor/highlight-zig/src/blob.bin"], b"\x00\r\n\x01")
+        self.assertIn(f"{prefix}vendor/highlight-zig/build.zig.zon", members)
+        self.assertNotIn(f"{prefix}src/code/runtime.zig", members)
+        self.assertNotIn(f"{prefix}vendor/highlight-zig/.gitignore", members)
+        zon_text = members[f"{prefix}build.zig.zon"].decode("utf-8")
+        self.assertIn('"LICENSE"', zon_text)
+        self.assertIn('"vendor/highlight-zig"', zon_text)
+
+    def test_package_base_default_version_uses_dev_commit_and_sdk_manifest(self) -> None:
+        head = git(self.root, "rev-parse", "HEAD")
+        dist = Path(self._tmp.name) / "dist-dev"
+        archive = release.package_base(self.root, dist)
+        self.assertEqual(archive.name, f"metacodes_base-0.13.0-dev+{head[:12]}.tar.gz")
+
+        sdk_prefix = Path(self._tmp.name) / "sdk"
+        bundle_dir = sdk_prefix / "agentcore" / "bundle"
+        bundle_dir.mkdir(parents=True)
+        (bundle_dir / "manifest.json").write_text(json.dumps({"version": "0.13.0"}), encoding="utf-8")
+        dist_sdk = Path(self._tmp.name) / "dist-sdk"
+        archive_sdk = release.package_base(self.root, dist_sdk, sdk_prefix=sdk_prefix)
+        self.assertEqual(archive_sdk.name, "metacodes_base-0.13.0.tar.gz")
+
+    def test_package_base_refuses_missing_root_license(self) -> None:
+        git(self.root, "rm", "LICENSE")
+        self.commit("test: drop root license")
+        with self.assertRaisesRegex(common.CutError, "missing required file LICENSE"):
+            release.package_base(self.root, Path(self._tmp.name) / "dist-nolicense", version="0.13.0")
+
+    @unittest.skipIf(os.name == "nt", "symlink test runs on POSIX")
+    def test_package_base_refuses_symlinks(self) -> None:
+        link = self.root / "packages/base/src/escape.zig"
+        link.symlink_to(self.root / "LICENSE")
+        self.commit("test: symlink in base")
+        with self.assertRaisesRegex(common.CutError, "cannot archive symlink"):
+            release.package_base(self.root, Path(self._tmp.name) / "dist-sym", version="0.13.0")
+
+    def test_real_repo_base_archive_fetches_and_runs_consumer(self) -> None:
+        zig = shutil.which("zig")
+        if zig is None:
+            self.skipTest("zig is not installed")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            dist = tmp_path / "dist"
+            archive = release.package_base(ROOT, dist, version="0.0.0-test")
+            had_zig_pkg = (ROOT / "zig-pkg").exists()
+            package_hash = release.verify_base_consumer(ROOT, archive, tmp_path / "consumer", zig=zig)
+            self.assertTrue(package_hash.startswith("metacodes_base-"), package_hash)
+            if not had_zig_pkg:
+                self.assertFalse((ROOT / "zig-pkg").exists())
 
 
 if __name__ == "__main__":
