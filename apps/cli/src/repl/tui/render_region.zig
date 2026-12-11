@@ -40,8 +40,6 @@ const footer_widget = @import("widget/footer.zig");
 const teamwork_board = @import("../teamwork_board.zig");
 const abi_panels = @import("../abi_panels.zig");
 const agent_panel = @import("../agent_panel.zig");
-const task_panel = @import("../task_panel.zig");
-const task_store = @import("metacodes-internal").core.task_store;
 const ui_mod = @import("ui.zig");
 const frame_scheduler = @import("frame_scheduler.zig");
 const model_picker_view = @import("../model_picker_view.zig");
@@ -3048,13 +3046,6 @@ fn drawOutputWindow(w: *std.Io.Writer, buf: []const u8, top: usize, view_rows: u
 
 pub const completedWithinTtl = task_list.completedWithinTtl;
 pub const pickTaskRows = task_list.pickRows;
-
-/// TaskTab 文本选择(纯函数,可单测):最近认领的 in_progress 任务的 active_form(无则 subject)。
-/// 不取首个:开了没关的旧任务总在清单最前。无 in_progress → null。
-pub fn taskTabLabel(tasks: *const task_store.TaskStore) ?[]const u8 {
-    const t = tasks.latestInProgress() orelse return null;
-    return t.active_form orelse t.subject;
-}
 
 /// 把 text 截断到不超过 max_w 显示列(CJK=2),为省略号留 1 列。返回 byte 终点。
 /// 整体宽度 ≤ max_w 时返回 text.len(不截)。纯函数,可单测。
