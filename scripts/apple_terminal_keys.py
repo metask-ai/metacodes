@@ -37,6 +37,7 @@ VISIBLE_TEXTS = ("font name", "font size")
 STANDARD_WINDOW = "AXStandardWindow"
 DIALOG_PROCESSES = ("Terminal", "UserNotificationCenter", "CoreServicesUIAgent", "SecurityAgent")
 ROUTES = ("import", "switch", "reimport")
+ABORTED_WAIT = 5.0
 ROUTE_TITLES = {
     "import": "1. `open` an exported profile with the mapping",
     "switch": "2. then switch the tab to it by AppleScript, make it default and startup",
@@ -633,6 +634,7 @@ class Scripts:
         self.timeout = timeout
         self.grace = grace
         self.chosen: Optional[str] = None
+        self.aborting = False
         self.attempts: List[Dict[str, Any]] = []
         self.count = 0
 
@@ -654,6 +656,8 @@ class Scripts:
         write_json(request, {"script": str(path), "timeout": timeout})
         answer = self.session / "answers" / request.name
         waited = timeout + self.grace
+        if self.aborting:
+            waited = min(waited, ABORTED_WAIT)
         deadline = time.time() + waited
         while time.time() < deadline:
             if answer.exists():
@@ -662,9 +666,16 @@ class Scripts:
         return {"ok": False, "out": "", "err": "the window that sends AppleScript did not answer in %d s" % waited,
                 "seconds": waited, "timed_out": True}
 
+    def abort(self) -> None:
+        self.aborting = True
+
     def ask(self, name: str, source: str) -> Answer:
         if self.chosen is not None:
-            return self.send(self.chosen, name, source, self.timeout)
+            answer = self.send(self.chosen, name, source, self.timeout)
+            if answer.ok or not (self.aborting and answer.timed_out):
+                return answer
+            self.origins.remove(self.chosen)
+            self.chosen = None
         last: Optional[Answer] = None
         for origin in list(self.origins):
             last = self.send(origin, name, source, self.first_timeout)
@@ -1419,6 +1430,8 @@ class ReloadExperiment:
         return self.results
 
     def wind_up(self) -> None:
+        if "error" in self.results:
+            self.scripts.abort()
         try:
             self.undo()
         except Exception as error:
@@ -1492,8 +1505,12 @@ def undo_cell(name: str, result: Dict[str, Any]) -> str:
     said = []
     base = result.get("base") or {}
     if name == "reimport":
-        said.append("the mapping went with the temporary profile" if base.get("mode") == "temp"
-                    else "mapping taken out with `defaults import`")
+        if base.get("mode") == "temp":
+            said.append("the mapping went with the temporary profile")
+        elif undo.get("edited_preferences"):
+            said.append("mapping taken out with `defaults import`")
+        else:
+            said.append("undo ran no `defaults import`")
     else:
         imported = route.get("imported_name") or result["routes"].get("import", {}).get("imported_name")
         outcome = (undo.get("delete") or {}).get(imported)
@@ -1511,7 +1528,7 @@ def undo_cell(name: str, result: Dict[str, Any]) -> str:
     if rewritten:
         said.append("Terminal had rewritten %s, put back with `defaults import`" % ", ".join("`%s`" % other for other in rewritten))
     if undo.get("mapping_lost"):
-        said.append("that took the Shift+Return mapping out of %s" % ", ".join("`%s`" % other for other in undo["mapping_lost"]))
+        said.append("the Shift+Return mapping was missing from %s after the delete" % ", ".join("`%s`" % other for other in undo["mapping_lost"]))
     if undo.get("mapping_missing"):
         said.append("Shift+Return mapping still missing in %s" % ", ".join("`%s`" % other for other in undo["mapping_missing"]))
     alone = undo.get("left_alone") or {}
@@ -1580,6 +1597,10 @@ def run_probe(session: Session, control: Any, scripts: Any, wanted: Sequence[str
                 break
     except (Interrupted, KeyboardInterrupt) as error:
         result["error"] = str(error) or "stopped by SIGINT"
+        scripts.abort()
+    except ProbeError:
+        scripts.abort()
+        raise
     finally:
         with shielded():
             session.stop_recorders()
