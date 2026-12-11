@@ -212,7 +212,7 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
     defer output.deinit();
     region.sink = &output.writer;
     region.cols = 80;
-    try cc.repl_replay.replayStored(a, .{ .region = &region, .theme = &cc.tui_theme.monochrome, .verbose = false }, &snapshot);
+    try cc.repl_replay.replayStored(a, .{ .region = &region, .theme = &cc.tui_theme.monochrome, .verbose = false }, snapshot.messages);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "hello") != null);
     try std.testing.expect(std.mem.indexOf(u8, output.written(), "done") != null);
     try std.testing.expectError(error.Refused, cc.transcript.Snapshot.read(a, api, runtime.?, root, "222222222222222222222222", 1));
@@ -281,7 +281,11 @@ test "L2 abi_session: stored replay respects kernel host markers and joins a tru
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const messages: []const cc.transcript.Message = &.{
-        .{ .index = 0, .role = .user, .origin = .participant, .blocks = &.{.{ .text = .{ .text = "a question", .host_injected = false } }} },
+        .{ .index = 0, .role = .user, .origin = .participant, .blocks = &.{
+            .{ .unknown = "future block" },
+            .{ .text = .{ .text = "a question", .host_injected = false } },
+            .{ .text = .{ .text = "hidden context", .host_injected = true } },
+        } },
         .{ .index = 1, .role = .user, .origin = .participant, .blocks = &.{.{ .text = .{ .text = "hidden by the kernel", .host_injected = true } }} },
         .{ .index = 2, .role = .assistant, .origin = .participant, .blocks = &.{.{ .text = .{ .text = "The answer", .host_injected = false } }} },
         .{ .index = 3, .role = .user, .origin = .host, .blocks = &.{.{ .text = .{ .text = "Your previous response was cut off by the token limit. Continue exactly where you left off, without repeating.", .host_injected = true } }} },
@@ -290,7 +294,8 @@ test "L2 abi_session: stored replay respects kernel host markers and joins a tru
     const steps = try cc.repl_replay.planStored(arena.allocator(), messages);
     try std.testing.expectEqual(@as(usize, 4), steps.len);
     try std.testing.expect(steps[0] == .prompt);
-    try std.testing.expectEqualStrings("a question", steps[0].prompt[0].text);
+    try std.testing.expectEqual(@as(usize, 1), steps[0].prompt.len);
+    try std.testing.expectEqualStrings("a question", steps[0].prompt[0].text.text);
     try std.testing.expect(steps[1] == .stream);
     try std.testing.expect(steps[2] == .continuation);
     try std.testing.expect(steps[3] == .stream);

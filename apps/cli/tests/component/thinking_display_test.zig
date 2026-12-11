@@ -310,15 +310,13 @@ test "a resumed session replays its thinking as one summary line without seconds
     defer fx.destroy();
     const t = try region_harness.Term.create(gpa, .{ .rows = 24, .cols = 60 });
     defer t.destroy();
-    var conv = core.conversation.Conversation.init(gpa);
-    defer conv.deinit();
-    try conv.appendText(.user, "fix it");
-    const blocks = try gpa.alloc(core.message.Block, 2);
-    blocks[0] = .{ .thinking = try gpa.dupe(u8, "the private reasoning") };
-    blocks[1] = .{ .text = try gpa.dupe(u8, "Fixed it.") };
-    try conv.append(.{ .role = .assistant, .blocks = blocks });
-
-    try cc.repl_replay.replay(gpa, .{ .region = &t.region, .theme = &t.region.theme, .verbose = false }, &conv);
+    try cc.repl_replay.replayStored(gpa, .{ .region = &t.region, .theme = &t.region.theme, .verbose = false }, &.{
+        .{ .index = 0, .role = .user, .origin = .participant, .blocks = &.{.{ .text = .{ .text = "fix it", .host_injected = false } }} },
+        .{ .index = 1, .role = .assistant, .origin = .participant, .blocks = &.{
+            .{ .thinking = "the private reasoning" },
+            .{ .text = .{ .text = "Fixed it.", .host_injected = false } },
+        } },
+    });
     const screen = try t.transcriptAlloc(.{});
     defer gpa.free(screen);
     const summary = try expectLine(screen, "✻ Thought");
@@ -368,16 +366,14 @@ test "a resumed reply whose thinking follows a text block without a newline repl
     defer fx.destroy();
     const t = try region_harness.Term.create(gpa, .{ .rows = 24, .cols = 60 });
     defer t.destroy();
-    var conv = core.conversation.Conversation.init(gpa);
-    defer conv.deinit();
-    try conv.appendText(.user, "fix it");
-    const blocks = try gpa.alloc(core.message.Block, 3);
-    blocks[0] = .{ .text = try gpa.dupe(u8, "Reading it.") };
-    blocks[1] = .{ .thinking = try gpa.dupe(u8, "the private reasoning") };
-    blocks[2] = .{ .text = try gpa.dupe(u8, "Done.") };
-    try conv.append(.{ .role = .assistant, .blocks = blocks });
-
-    try cc.repl_replay.replay(gpa, .{ .region = &t.region, .theme = &t.region.theme, .verbose = false }, &conv);
+    try cc.repl_replay.replayStored(gpa, .{ .region = &t.region, .theme = &t.region.theme, .verbose = false }, &.{
+        .{ .index = 0, .role = .user, .origin = .participant, .blocks = &.{.{ .text = .{ .text = "fix it", .host_injected = false } }} },
+        .{ .index = 1, .role = .assistant, .origin = .participant, .blocks = &.{
+            .{ .text = .{ .text = "Reading it.", .host_injected = false } },
+            .{ .thinking = "the private reasoning" },
+            .{ .text = .{ .text = "Done.", .host_injected = false } },
+        } },
+    });
     const screen = try t.transcriptAlloc(.{});
     defer gpa.free(screen);
     const reading = try expectLine(screen, "⏺ Reading it.");
