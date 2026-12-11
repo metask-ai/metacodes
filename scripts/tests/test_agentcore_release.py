@@ -906,6 +906,97 @@ class DoorTest(Tree):
         self.assertIn("non-self-contained .path dependencies", found)
         self.assertIn("../../lib/highlight-zig", found)
 
+    def test_a_base_archive_without_root_license_is_refused(self) -> None:
+        archive = next(self.dist.glob("metacodes_base-*.tar.gz"))
+        members = release.read_archive(archive)
+        del members["metacodes_base-0.13.0/LICENSE"]
+        with tarfile.open(archive, "w:gz") as out:
+            for key, data in members.items():
+                info = tarfile.TarInfo(key)
+                info.size = len(data)
+                out.addfile(info, io.BytesIO(data))
+        self.assertIn("missing member LICENSE", self.findings())
+
+    def test_a_base_archive_with_duplicate_tar_members_is_refused(self) -> None:
+        archive = next(self.dist.glob("metacodes_base-*.tar.gz"))
+        members = release.read_archive(archive)
+        target = "metacodes_base-0.13.0/src/root.zig"
+        with tarfile.open(archive, "w:gz") as out:
+            bad = tarfile.TarInfo(target)
+            bad_bytes = b"pub const base_ok = false;\n"
+            bad.size = len(bad_bytes)
+            out.addfile(bad, io.BytesIO(bad_bytes))
+            for key, data in members.items():
+                info = tarfile.TarInfo(key)
+                info.size = len(data)
+                out.addfile(info, io.BytesIO(data))
+        self.assertIn(f"duplicate member {target!r}", self.findings())
+
+        with tarfile.open(archive, "w:gz") as out:
+            dot_prefixed = tarfile.TarInfo(f"./{target}")
+            dot_bytes = b"pub const base_ok = false;\n"
+            dot_prefixed.size = len(dot_bytes)
+            out.addfile(dot_prefixed, io.BytesIO(dot_bytes))
+            for key, data in members.items():
+                info = tarfile.TarInfo(key)
+                info.size = len(data)
+                out.addfile(info, io.BytesIO(data))
+        self.assertIn(f"duplicate member {target!r}", self.findings())
+
+    def test_a_base_archive_with_unexpected_tar_member_type_is_refused(self) -> None:
+        archive = next(self.dist.glob("metacodes_base-*.tar.gz"))
+        members = release.read_archive(archive)
+
+        def repack_with(extra: tarfile.TarInfo) -> None:
+            with tarfile.open(archive, "w:gz") as out:
+                for key, data in members.items():
+                    info = tarfile.TarInfo(key)
+                    info.size = len(data)
+                    out.addfile(info, io.BytesIO(data))
+                out.addfile(extra)
+
+        sym = tarfile.TarInfo("metacodes_base-0.13.0/src/escape.zig")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "../../etc/passwd"
+        repack_with(sym)
+        self.assertIn("unexpected tar member 'metacodes_base-0.13.0/src/escape.zig'", self.findings())
+
+        lnk = tarfile.TarInfo("metacodes_base-0.13.0/src/hard.zig")
+        lnk.type = tarfile.LNKTYPE
+        lnk.linkname = "metacodes_base-0.13.0/src/root.zig"
+        repack_with(lnk)
+        self.assertIn("unexpected tar member 'metacodes_base-0.13.0/src/hard.zig'", self.findings())
+
+        directory = tarfile.TarInfo("metacodes_base-0.13.0/src")
+        directory.type = tarfile.DIRTYPE
+        repack_with(directory)
+        self.assertIn("unexpected tar member 'metacodes_base-0.13.0/src'", self.findings())
+
+    def test_an_agentcore_archive_with_duplicate_member_or_symlink_is_refused(self) -> None:
+        archive = next(self.dist.glob("metask-agentcore-*.tar.gz"))
+        members = release.read_archive(archive)
+        manifest_key = f"metask-agentcore-0.13.0-{TARGET}/manifest.json"
+        with tarfile.open(archive, "w:gz") as out:
+            bad = tarfile.TarInfo(manifest_key)
+            bad.size = 2
+            out.addfile(bad, io.BytesIO(b"{}"))
+            for key, data in members.items():
+                info = tarfile.TarInfo(key)
+                info.size = len(data)
+                out.addfile(info, io.BytesIO(data))
+        self.assertIn(f"duplicate member {manifest_key!r}", self.findings())
+
+        with tarfile.open(archive, "w:gz") as out:
+            for key, data in members.items():
+                info = tarfile.TarInfo(key)
+                info.size = len(data)
+                out.addfile(info, io.BytesIO(data))
+            sym = tarfile.TarInfo(f"metask-agentcore-0.13.0-{TARGET}/link")
+            sym.type = tarfile.SYMTYPE
+            sym.linkname = "manifest.json"
+            out.addfile(sym)
+        self.assertIn("unexpected tar member", self.findings())
+
     def test_an_archive_with_mismatched_kernel_provenance_is_refused(self) -> None:
         self.replace_sdk(overrides={
             "libexec/metacodes/metacodes-formal-kernel.provenance.json": json.dumps({"binary_sha256": "0" * 64}) + "\n",
@@ -1054,6 +1145,20 @@ class MainDoorTest(Tree):
         published = Path(self._tmp.name) / "metacodes-0.9.0-SHA256SUMS"
         published.write_text(f"{'0' * 64}  {unit.name}\n", encoding="ascii")
         self.assertIn("never replaced", self.findings(published=[published]))
+
+    def test_a_unit_with_duplicate_tar_members_is_refused(self) -> None:
+        unit = next(self.dist.glob("metacodes-0.10.0-*.tar.gz"))
+        members = release.read_archive(unit)
+        manifest_key = f"metacodes-0.10.0-{TARGET}/manifest.json"
+        with tarfile.open(unit, "w:gz") as out:
+            bad = tarfile.TarInfo(manifest_key)
+            bad.size = 2
+            out.addfile(bad, io.BytesIO(b"{}"))
+            for key, data in members.items():
+                info = tarfile.TarInfo(key)
+                info.size = len(data)
+                out.addfile(info, io.BytesIO(data))
+        self.assertIn(f"duplicate member {manifest_key!r}", self.findings())
 
 
 class PublishedSumsTest(unittest.TestCase):
@@ -2390,6 +2495,7 @@ class BasePackageArchiveTest(Tree):
         original = (self.root / "packages/base/build.zig.zon").read_text(encoding="utf-8")
         rewritten = release.rewrite_base_zon(original)
         self.assertIn('.hl = .{ .path = "vendor/highlight-zig" }', rewritten)
+        self.assertIn('"LICENSE",', rewritten)
         self.assertIn('"vendor/highlight-zig",', rewritten)
         self.assertNotIn("../../lib/highlight-zig", rewritten)
 
@@ -2425,12 +2531,15 @@ class BasePackageArchiveTest(Tree):
 
         members = release.read_archive(a1)
         prefix = "metacodes_base-0.13.0/"
+        self.assertEqual(members[f"{prefix}LICENSE"], b"MIT\n")
         self.assertEqual(members[f"{prefix}src/root.zig"], b"pub const base_ok = true;\n")
         self.assertEqual(members[f"{prefix}vendor/highlight-zig/src/blob.bin"], b"\x00\r\n\x01")
         self.assertIn(f"{prefix}vendor/highlight-zig/build.zig.zon", members)
         self.assertNotIn(f"{prefix}src/code/runtime.zig", members)
         self.assertNotIn(f"{prefix}vendor/highlight-zig/.gitignore", members)
-        self.assertIn('"vendor/highlight-zig"', members[f"{prefix}build.zig.zon"].decode("utf-8"))
+        zon_text = members[f"{prefix}build.zig.zon"].decode("utf-8")
+        self.assertIn('"LICENSE"', zon_text)
+        self.assertIn('"vendor/highlight-zig"', zon_text)
 
     def test_package_base_default_version_uses_dev_commit_and_sdk_manifest(self) -> None:
         head = git(self.root, "rev-parse", "HEAD")
@@ -2445,6 +2554,12 @@ class BasePackageArchiveTest(Tree):
         dist_sdk = Path(self._tmp.name) / "dist-sdk"
         archive_sdk = release.package_base(self.root, dist_sdk, sdk_prefix=sdk_prefix)
         self.assertEqual(archive_sdk.name, "metacodes_base-0.13.0.tar.gz")
+
+    def test_package_base_refuses_missing_root_license(self) -> None:
+        git(self.root, "rm", "LICENSE")
+        self.commit("test: drop root license")
+        with self.assertRaisesRegex(common.CutError, "missing required file LICENSE"):
+            release.package_base(self.root, Path(self._tmp.name) / "dist-nolicense", version="0.13.0")
 
     @unittest.skipIf(os.name == "nt", "symlink test runs on POSIX")
     def test_package_base_refuses_symlinks(self) -> None:

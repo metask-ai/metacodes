@@ -72,14 +72,14 @@ in-tree `packages/base/build.zig.zon` cannot be fetched directly by URL while
 tarball named `metacodes_base-<agentcore-version>.tar.gz` (plus `.sha256`
 sidecar):
 
-- it includes tracked files from `packages/base/` except `packages/base/src/code/`
-  (`code_runtime`);
+- it includes the root `LICENSE` and tracked files from `packages/base/` except
+  `packages/base/src/code/` (`code_runtime`);
 - it vendors tracked files from `lib/highlight-zig/` (excluding `.gitignore`)
   under `vendor/highlight-zig/`;
 - it rewrites `.hl` in the packaged `build.zig.zon` to
-  `.{ .path = "vendor/highlight-zig" }`, adds `"vendor/highlight-zig"` to
-  `.paths`, and rejects any remaining parent-escaping or absolute `.path`
-  dependency.
+  `.{ .path = "vendor/highlight-zig" }`, adds `"LICENSE"` and
+  `"vendor/highlight-zig"` to `.paths`, and rejects any remaining
+  parent-escaping or absolute `.path` dependency.
 
 Passing `--verify-consumer` runs `zig fetch` on the archive, serves it over
 loopback HTTP, and builds and runs `tests/base_package_consumer` from a fresh

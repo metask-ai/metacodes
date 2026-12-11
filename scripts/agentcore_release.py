@@ -32,8 +32,10 @@ import hashlib
 import http.server
 import json
 import os
+import posixpath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -120,6 +122,7 @@ PRODUCTS = ("agentcore", "metacodes")
 CHECKSUM_SUFFIX = ".sha256"
 BASE_ARCHIVE_PREFIX = "metacodes_base-"
 BASE_PACKAGE_ROOT = "packages/base"
+BASE_ROOT_LICENSE = "LICENSE"
 BASE_VENDOR_HL = "vendor/highlight-zig"
 BASE_CONSUMER_DIR = "tests/base_package_consumer"
 BASE_EXCLUDED_PREFIXES = ("packages/base/src/code/",)
@@ -505,7 +508,9 @@ def rewrite_base_zon(zon: str) -> str:
     if paths_match is None:
         raise CutError("packages/base/build.zig.zon: missing .paths block")
     body = paths_match.group(2)
-    if f'"{BASE_VENDOR_HL}"' not in body:
+    existing_paths = set(re.findall(r'"([^"]*)"', body))
+    missing_paths = [item for item in (BASE_ROOT_LICENSE, BASE_VENDOR_HL) if item not in existing_paths]
+    if missing_paths:
         indent = "        "
         for line in body.splitlines():
             stripped = line.lstrip()
@@ -516,7 +521,8 @@ def rewrite_base_zon(zon: str) -> str:
         tail = body[len(head) :]
         if not head.endswith("\n"):
             head = head + "\n"
-        updated_body = f'{head}{indent}"{BASE_VENDOR_HL}",\n{tail}'
+        added = "".join(f'{indent}"{item}",\n' for item in missing_paths)
+        updated_body = f"{head}{added}{tail}"
         rewritten = rewritten[: paths_match.start(2)] + updated_body + rewritten[paths_match.end(2) :]
     bad = _escaping_zon_paths(rewritten)
     if bad:
@@ -530,7 +536,9 @@ def base_package_entries(root: Path) -> List[Tuple[str, bytes]]:
     hl_prefix = f"{BASE_HL_ROOT}/"
     entries: Dict[str, bytes] = {}
     for rel in tracked:
-        if rel.startswith(base_prefix):
+        if rel == BASE_ROOT_LICENSE:
+            member = BASE_ROOT_LICENSE
+        elif rel.startswith(base_prefix):
             if rel.startswith(BASE_EXCLUDED_PREFIXES):
                 continue
             member = rel[len(base_prefix) :]
@@ -540,6 +548,8 @@ def base_package_entries(root: Path) -> List[Tuple[str, bytes]]:
             member = f"{BASE_VENDOR_HL}/{rel[len(hl_prefix) :]}"
         else:
             continue
+        if member in entries:
+            raise CutError(f"base package has duplicate member path {member} (from {rel})")
         source = root / rel
         if source.is_symlink():
             raise CutError(f"base package cannot archive symlink {rel}")
@@ -549,7 +559,7 @@ def base_package_entries(root: Path) -> List[Tuple[str, bytes]]:
         if rel == f"{BASE_PACKAGE_ROOT}/build.zig.zon":
             data = rewrite_base_zon(data.decode("utf-8")).encode("utf-8")
         entries[member] = data
-    required = ("build.zig", "build.zig.zon", f"{BASE_VENDOR_HL}/build.zig.zon")
+    required = (BASE_ROOT_LICENSE, "build.zig", "build.zig.zon", f"{BASE_VENDOR_HL}/build.zig.zon")
     for rel in required:
         if rel not in entries:
             raise CutError(f"base package is missing required file {rel}")
@@ -624,6 +634,20 @@ def verify_base_consumer(root: Path, archive: Path, work: Path, zig: str = "zig"
     if not lines or not lines[-1].startswith(BASE_ARCHIVE_PREFIX):
         raise CutError(f"unexpected zig fetch hash for {archive.name}: {fetched.stdout!r}")
     package_hash = lines[-1]
+    cached_license = next(
+        (
+            candidate
+            for candidate in (
+                fetch_work / "zig-pkg" / package_hash / BASE_ROOT_LICENSE,
+                fetch_cache / "p" / package_hash / BASE_ROOT_LICENSE,
+            )
+            if candidate.is_file()
+        ),
+        None,
+    )
+    expected_license = (root / BASE_ROOT_LICENSE).read_bytes().replace(b"\r\n", b"\n")
+    if cached_license is None or cached_license.read_bytes().replace(b"\r\n", b"\n") != expected_license:
+        raise CutError(f"zig fetch did not retain root {BASE_ROOT_LICENSE} for {archive.name}")
     shutil.copytree(consumer_source, consumer_dir)
     handler = functools.partial(_QuietArchiveHandler, directory=str(serve_dir))
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -1010,19 +1034,67 @@ def consumer_link_argv(bundle: Path, zig: str = "zig", root: Path = ROOT) -> Lis
 # ---------------------------------------------------------------- the door
 
 
+def _inspect_archive(path: Path, allow_dirs: bool = True) -> Tuple[Dict[str, bytes], List[str]]:
+    members: Dict[str, bytes] = {}
+    problems: List[str] = []
+    seen: Set[str] = set()
+    seen_canonical: Set[str] = set()
+    try:
+        if path.name.endswith((".zip", ".whl")):
+            with zipfile.ZipFile(path) as archive:
+                for info in archive.infolist():
+                    name = info.filename
+                    canonical = posixpath.normpath(name.replace("\\", "/"))
+                    mode = info.external_attr >> 16
+                    file_type = stat.S_IFMT(mode)
+                    is_dir = info.is_dir() or file_type == stat.S_IFDIR
+                    if file_type not in (0, stat.S_IFREG, stat.S_IFDIR):
+                        problems.append(f"{path.name}: unexpected zip member {name!r} (mode {oct(mode)})")
+                    elif is_dir and not allow_dirs:
+                        problems.append(f"{path.name}: unexpected directory member {name!r}")
+                    if name in seen or canonical in seen_canonical:
+                        problems.append(f"{path.name}: duplicate member {name!r}")
+                    seen.add(name)
+                    seen_canonical.add(canonical)
+                    if not allow_dirs and (
+                        name != canonical or name.startswith("/") or "\\" in name or ".." in PurePosixPath(name).parts
+                    ):
+                        problems.append(f"{path.name}: non-canonical member path {name!r}")
+                    if not is_dir and file_type in (0, stat.S_IFREG) and name not in members:
+                        members[name] = archive.read(info)
+            return members, problems
+        with tarfile.open(path, "r:gz") as archive:
+            for member in archive.getmembers():
+                name = member.name
+                canonical = posixpath.normpath(name.replace("\\", "/"))
+                is_reg = member.isreg()
+                is_dir = member.isdir()
+                if not is_reg and not (allow_dirs and is_dir):
+                    problems.append(f"{path.name}: unexpected tar member {name!r} (type {member.type!r})")
+                if name in seen or canonical in seen_canonical:
+                    problems.append(f"{path.name}: duplicate member {name!r}")
+                seen.add(name)
+                seen_canonical.add(canonical)
+                if not allow_dirs and (
+                    name != canonical or name.startswith("/") or "\\" in name or ".." in PurePosixPath(name).parts
+                ):
+                    problems.append(f"{path.name}: non-canonical member path {name!r}")
+                if is_reg and name not in members:
+                    extracted = archive.extractfile(member)
+                    if extracted is None:
+                        problems.append(f"{path.name}: cannot read tar member {name!r}")
+                    else:
+                        members[name] = extracted.read()
+    except (tarfile.TarError, zipfile.BadZipFile, OSError) as exc:
+        problems.append(f"{path.name}: unreadable archive ({exc})")
+    return members, problems
+
+
 def read_archive(path: Path) -> Dict[str, bytes]:
     """Every regular member by name; nothing is written to disk."""
-    members: Dict[str, bytes] = {}
-    if path.name.endswith((".zip", ".whl")):
-        with zipfile.ZipFile(path) as archive:
-            for info in archive.infolist():
-                if not info.is_dir():
-                    members[info.filename] = archive.read(info)
-        return members
-    with tarfile.open(path, "r:gz") as archive:
-        for member in archive.getmembers():
-            if member.isfile():
-                members[member.name] = archive.extractfile(member).read()
+    members, problems = _inspect_archive(path, allow_dirs=True)
+    if problems:
+        raise CutError("; ".join(problems))
     return members
 
 
@@ -1053,7 +1125,9 @@ def _check_agentcore_archive(path: Path, entry: contract.Release, expected_commi
     findings: List[str] = []
     suffix = ".zip" if path.name.endswith(".zip") else ".tar.gz"
     coordinate = path.name[: -len(suffix)]
-    members = read_archive(path)
+    members, archive_problems = _inspect_archive(path, allow_dirs=True)
+    if archive_problems:
+        return {}, members, archive_problems
     manifest_bytes = members.get(f"{coordinate}/manifest.json")
     if manifest_bytes is None:
         return {}, members, [f"{path.name} has no manifest.json at its root"]
@@ -1114,7 +1188,9 @@ def _check_wheel(path: Path, entry: contract.Release, libraries: Dict[str, str])
     if not path.name.startswith(prefix) or not path.name.endswith(".whl"):
         return [f"{path.name} is not a wheel of AgentCore {entry.version} ({expected})"]
     tag = path.name[len(prefix) : -len(".whl")]
-    members = read_archive(path)
+    members, archive_problems = _inspect_archive(path, allow_dirs=True)
+    if archive_problems:
+        return archive_problems
     findings = []
     metadata = contract.text_of(members.get(f"metacodes-{expected}.dist-info/METADATA", b""))
     if f"\nVersion: {expected}\n" not in metadata:
@@ -1136,7 +1212,9 @@ def _check_node(path: Path, entry: contract.Release, libraries: Dict[str, str]) 
     if not path.name.startswith(prefix):
         return [f"{path.name} is not a Node package of AgentCore {entry.version}"]
     target_id = path.name[len(prefix) : -len(".tgz")]
-    members = read_archive(path)
+    members, archive_problems = _inspect_archive(path, allow_dirs=True)
+    if archive_problems:
+        return archive_problems
     findings = []
     try:
         declared = json.loads(members["package/package.json"].decode("utf-8"))["version"]
@@ -1168,8 +1246,8 @@ def _check_base_archive(path: Path, root: Path, entry: contract.Release) -> List
         return [f"{path.name}: expected {expected_name} for AgentCore {entry.version}"]
     coordinate = f"{BASE_ARCHIVE_PREFIX}{entry.version}"
     prefix = f"{coordinate}/"
-    members = read_archive(path)
-    findings: List[str] = []
+    members, archive_problems = _inspect_archive(path, allow_dirs=False)
+    findings: List[str] = list(archive_problems)
     actual: Dict[str, bytes] = {}
     for name, data in members.items():
         if not name.startswith(prefix):
@@ -1288,7 +1366,11 @@ def verify_main_dist(root: Path, dist: Path, main_version: str, published_sums: 
         findings.append(f"this release has no metacodes {main_version} unit")
     for path in units:
         coordinate = path.name[: -len(".zip" if path.name.endswith(".zip") else ".tar.gz")]
-        manifest_bytes = read_archive(path).get(f"{coordinate}/manifest.json")
+        members, archive_problems = _inspect_archive(path, allow_dirs=True)
+        if archive_problems:
+            findings.extend(archive_problems)
+            continue
+        manifest_bytes = members.get(f"{coordinate}/manifest.json")
         if manifest_bytes is None:
             findings.append(f"{path.name} has no manifest.json at its root")
             continue
