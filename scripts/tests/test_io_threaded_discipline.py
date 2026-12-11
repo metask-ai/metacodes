@@ -44,6 +44,7 @@ GENERATED_TREES = {
 SKIPPED_DIRS = THIRD_PARTY_DIRS | GENERATED_DIRS
 # Also catches `const Threaded = std.Io.Threaded;` followed by `Threaded.init(`.
 DIRECT_INIT = re.compile(r"\bThreaded\s*\.\s*init\s*\(")
+TEST_INSTANCE_INIT = re.compile(r"\bio_instance\s*=\s*\.init\s*\(")
 
 
 def _tolerate_vanished(error: OSError) -> None:
@@ -84,7 +85,7 @@ def violations(root: Path) -> list[str]:
             continue  # deleted between the directory listing and the read
         for number, line in enumerate(text.splitlines(), 1):
             code = line.split("//", 1)[0]
-            if DIRECT_INIT.search(code):
+            if DIRECT_INIT.search(code) or TEST_INSTANCE_INIT.search(code):
                 found.append(f"{relative.as_posix()}:{number}")
     return found
 
@@ -115,11 +116,23 @@ class IoThreadedDisciplineTest(unittest.TestCase):
                 "const single = std.Io.Threaded.init_single_threaded;\n",
                 encoding="utf-8",
             )
+            (root / "scripts").mkdir()
+            (root / "scripts" / "runner.zig").write_text(
+                "std.testing.io_instance = .init(std.testing.allocator, .{});\n",
+                encoding="utf-8",
+            )
+            (root / "scripts" / "runner_wrapped.zig").write_text(
+                "std.testing.io_instance = @import(\"platform\").signal.threadedIo(std.testing.allocator, .{});\n",
+                encoding="utf-8",
+            )
             (root / "vendor").mkdir()
             (root / "vendor" / "third_party.zig").write_text(
                 "var io = std.Io.Threaded.init(gpa, .{});\n", encoding="utf-8"
             )
-            self.assertEqual(violations(root), ["src/aliased.zig:2", "src/direct.zig:1"])
+            self.assertEqual(
+                violations(root),
+                ["scripts/runner.zig:1", "src/aliased.zig:2", "src/direct.zig:1"],
+            )
 
     def test_walk_covers_every_tracked_first_party_zig_file(self):
         # Pruning generated directories must never hide tracked source.

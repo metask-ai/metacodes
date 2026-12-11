@@ -43,6 +43,8 @@ pub const util = struct {
     pub const usage = @import("util/usage.zig");
     pub const utf8 = @import("util/utf8.zig");
 };
+pub const wire_v1 = @import("wire_v1.zig");
+pub const transcript_continuation = "Your previous response was cut off by the token limit. Continue exactly where you left off, without repeating.";
 pub const kernel_command = @import("kernel_command.zig");
 pub const version = @import("version.zig");
 pub const version_info = @import("version_info.zig");

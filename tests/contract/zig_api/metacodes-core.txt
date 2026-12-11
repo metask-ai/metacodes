@@ -12965,7 +12965,7 @@ metacodes-core.sandbox_exec.linkedWorktreeGitDir: fn linkedWorktreeGitDir(alloc:
 metacodes-core.sandbox_exec.checkoutGitDir: fn checkoutGitDir(alloc: std.mem.Allocator, dir: []const u8) ?[]u8
 metacodes-core.protocol: struct
 metacodes-core.protocol.ui_backend: file
-metacodes-core.protocol.ui_backend.CoreEvent: union(enum)
+metacodes-core.protocol.ui_backend.CoreEvent: union(@import("wire_v1.zig").EventTag)
 metacodes-core.protocol.ui_backend.CoreEvent.text_chunk: []const u8
 metacodes-core.protocol.ui_backend.CoreEvent.notification: struct { message: []const u8, }
 metacodes-core.protocol.ui_backend.CoreEvent.thinking_chunk: []const u8
