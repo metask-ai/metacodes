@@ -4,9 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       runners:
-        description: macOS runner labels, as a JSON list
+        description: macOS runner label to run on, or both
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+          - both
         required: true
-        default: '["macos-15", "macos-26"]'
+        default: both
 
 permissions:
   contents: read
@@ -22,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: ${{ fromJSON(inputs.runners) }}
+        runner: ${{ inputs.runners == 'both' && fromJSON('["macos-15","macos-26"]') || fromJSON(format('["{0}"]', inputs.runners)) }}
     runs-on: ${{ matrix.runner }}
     defaults:
       run:
@@ -60,12 +65,14 @@ jobs:
           diff "$RUNNER_TEMP/apple-terminal-keys/grants-before.txt" "$RUNNER_TEMP/apple-terminal-keys/grants-after.txt" || true
       - name: Result tables
         if: ${{ !cancelled() }}
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
         run: |
           for base in temp default; do
             results="$RUNNER_TEMP/apple-terminal-keys/$base/results.json"
             if [ -f "$results" ]; then
               {
-                echo "### ${{ matrix.runner }}, $base profile"
+                echo "### $RUNNER_LABEL, $base profile"
                 echo
                 python3 scripts/apple_terminal_keys.py table "$results"
                 echo
