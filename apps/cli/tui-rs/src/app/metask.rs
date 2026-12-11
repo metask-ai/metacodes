@@ -30,7 +30,14 @@ pub struct Model {
     pub max_input_tokens: Option<u64>,
     pub efforts: Vec<String>,
     pub vocabulary: String,
+    pub default_effort: Option<String>,
     pub chat_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffortOption {
+    pub value: Option<String>,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +155,12 @@ pub fn effort_label(vocabulary: &str, effort: &str) -> String {
     }
 }
 
+pub fn is_disable_only_model(model: &Model) -> bool {
+    model.vocabulary == "on_off"
+        && model.efforts.len() == 1
+        && model.efforts[0].eq_ignore_ascii_case("none")
+}
+
 pub fn middle_level(efforts: &[String]) -> Option<usize> {
     let active: Vec<usize> = efforts
         .iter()
@@ -177,18 +190,26 @@ pub fn parse_models(state: &Value) -> Vec<Model> {
         if !chat || messages || models.iter().any(|m| m.id == id) {
             continue;
         }
+        let reasoning = &entry["capabilities"]["reasoning"];
+        let mut efforts: Vec<String> = reasoning["efforts"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|e| e.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let disable_only =
+            efforts.is_empty() && reasoning["disable"]["supported"].as_bool() == Some(true);
+        if disable_only {
+            efforts.push("none".to_string());
+        }
         models.push(Model {
             id: id.to_string(),
             max_input_tokens: entry["max_input_tokens"].as_u64(),
-            efforts: entry["capabilities"]["reasoning"]["efforts"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|e| e.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            vocabulary: "neutral".to_string(),
+            efforts,
+            vocabulary: if disable_only { "on_off" } else { "neutral" }.to_string(),
+            default_effort: reasoning["default_effort"].as_str().map(str::to_string),
             chat_only: true,
         });
     }
@@ -217,6 +238,7 @@ fn served_on_messages(state: &Value) -> Vec<Model> {
                             .as_str()
                             .unwrap_or("neutral")
                             .to_string(),
+                        default_effort: m["default_effort"].as_str().map(str::to_string),
                         chat_only: false,
                     })
                 })
@@ -299,10 +321,36 @@ impl MetaskDialog {
             .unwrap_or(&[])
     }
 
+    pub fn effort_options(&self) -> Vec<EffortOption> {
+        let Some(model) = self.chosen_model() else {
+            return Vec::new();
+        };
+        if is_disable_only_model(model) {
+            return vec![
+                EffortOption {
+                    value: None,
+                    label: "default".to_string(),
+                },
+                EffortOption {
+                    value: Some(model.efforts[0].clone()),
+                    label: "off".to_string(),
+                },
+            ];
+        }
+        model
+            .efforts
+            .iter()
+            .map(|e| EffortOption {
+                value: Some(e.clone()),
+                label: effort_label(&model.vocabulary, e),
+            })
+            .collect()
+    }
+
     pub fn choice_count(&self) -> usize {
         match self.stage {
             Stage::ChooseModel => self.models.len(),
-            Stage::ChooseEffort => self.efforts().len(),
+            Stage::ChooseEffort => self.effort_options().len(),
             _ => 0,
         }
     }
@@ -330,17 +378,34 @@ impl MetaskDialog {
 
     fn choose_model(&mut self, index: usize) -> Action {
         self.model_index = index;
-        if self.efforts().len() == 1 {
+        if self.effort_options().len() == 1 {
             return self.choose_effort(0);
         }
         self.stage = Stage::ChooseEffort;
         self.typed = 0;
-        self.sel = middle_level(self.efforts()).unwrap_or(0);
+        if let Some(model) = self.chosen_model()
+            && is_disable_only_model(model)
+        {
+            self.sel = if model
+                .default_effort
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case("none"))
+            {
+                1
+            } else {
+                0
+            };
+        } else {
+            self.sel = middle_level(self.efforts()).unwrap_or(0);
+        }
         Action::Redraw
     }
 
     fn choose_effort(&mut self, index: usize) -> Action {
-        self.effort = self.efforts().get(index).cloned();
+        self.effort = self
+            .effort_options()
+            .get(index)
+            .and_then(|o| o.value.clone());
         self.chosen = true;
         self.completing = true;
         Action::Complete

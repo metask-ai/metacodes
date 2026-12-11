@@ -11,7 +11,6 @@ use crate::app::metask::KeptBox;
 use crate::app::metask::MetaskDialog;
 use crate::app::metask::Stage;
 use crate::app::metask::Standing;
-use crate::app::metask::effort_label;
 
 pub fn kept_lines(k: &KeptBox, cols: u16) -> Vec<Line<'static>> {
     let mut p = Pane::new(cols as usize);
@@ -142,10 +141,11 @@ fn choices(p: &mut Pane, d: &MetaskDialog, rows: u16) {
     if first > 0 {
         p.dim(&format!("  ↑ {first} more"));
     }
-    let vocabulary = d
-        .chosen_model()
-        .map(|m| m.vocabulary.as_str())
-        .unwrap_or("neutral");
+    let effort_options = if d.stage == Stage::ChooseEffort {
+        d.effort_options()
+    } else {
+        Vec::new()
+    };
     let rows: Vec<Row> = (0..count)
         .map(|i| {
             let (label, detail) = if d.stage == Stage::ChooseModel {
@@ -156,7 +156,7 @@ fn choices(p: &mut Pane, d: &MetaskDialog, rows: u16) {
                     .unwrap_or_default();
                 (model.id.clone(), detail)
             } else {
-                (effort_label(vocabulary, &d.efforts()[i]), String::new())
+                (effort_options[i].label.clone(), String::new())
             };
             Row {
                 number: i + 1,

@@ -8,6 +8,7 @@ use metacodes_tui::app::Effect;
 use metacodes_tui::app::Event;
 use metacodes_tui::app::calls::Ask;
 use metacodes_tui::app::dispatch;
+use metacodes_tui::app::metask::Stage;
 use metacodes_tui::app::model_picker::Key;
 use metacodes_tui::app::model_picker::ModelKey;
 use metacodes_tui::app::model_picker::Outcome;
@@ -1471,4 +1472,247 @@ fn aborted_run_clears_loop_remaining_immediately_while_awaiting_post_switch_effo
     assert_eq!(d.state.effort.as_deref(), Some("low"));
     assert!(d.state.pending_effort.is_none());
     assert_eq!(d.state.loop_remaining, None);
+}
+
+fn open_metask_login_with_models(d: &mut Driver, models_json: &str) {
+    d.kernel.json.insert(
+        Slot::AuthStatus,
+        Ok(r#"{"metask":{"session":null},"providers":[{"id":"metask","label":"Metask","aliases":[],"key":null,"oauth":true,"oauth_support":"documented","key_grant":null,"key_setup":null,"methods":["device_code"]}]}"#.into()),
+    );
+    d.kernel.json.insert(Slot::LoginBegin, Ok("{}".into()));
+    d.kernel.json.insert(Slot::LoginCancel, Ok("{}".into()));
+    d.kernel.json.insert(
+        Slot::LoginComplete,
+        Ok(r#"{"replaced":"nothing_replaced","default_forgotten":false}"#.into()),
+    );
+    send(d, "/login metask");
+    d.kernel.json.insert(
+        Slot::LoginPoll,
+        Ok(format!(
+            r#"{{"state":"awaiting_completion","transcript":"","models":{models_json}}}"#
+        )),
+    );
+    d.event(Event::Tick);
+    assert_eq!(
+        d.state.metask_dialog.as_ref().map(|m| m.stage),
+        Some(Stage::ChooseModel)
+    );
+}
+
+#[test]
+fn metask_login_disable_only_on_off_offers_default_and_off_instead_of_auto_picking_none() {
+    let models = r#"[
+        {"id":"disable-only","max_input_tokens":128000,"max_output_tokens":8192,"efforts":["none"],"effort_vocabulary":"on_off"},
+        {"id":"disable-only-default-none","max_input_tokens":128000,"max_output_tokens":8192,"efforts":["none"],"effort_vocabulary":"on_off","default_effort":"none"},
+        {"id":"single-high","max_input_tokens":128000,"max_output_tokens":8192,"efforts":["high"],"effort_vocabulary":"on_off"}
+    ]"#;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 40, dir.path());
+    open_metask_login_with_models(&mut d, models);
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('1'),
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(
+        d.state.metask_dialog.as_ref().map(|m| m.stage),
+        Some(Stage::ChooseEffort)
+    );
+    assert!(d.kernel.rebinds.is_empty());
+    let rows = d.rows().join("\n");
+    assert!(rows.contains("❯ 1. default"), "{rows}");
+    assert!(rows.contains("2. off"), "{rows}");
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert!(d.state.metask_dialog.is_none());
+    assert_eq!(
+        d.kernel.rebinds,
+        vec![("metask".to_string(), Some("disable-only".to_string()), None)]
+    );
+    assert!(d.state.transcript.cells().iter().any(|c| {
+        c.kind == CellKind::CommandResult && c.text == "Signed in to Metask · disable-only"
+    }));
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut d2 = Driver::new("", 100, 40, dir2.path());
+    open_metask_login_with_models(&mut d2, models);
+    d2.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('1'),
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(
+        d2.state.metask_dialog.as_ref().map(|m| m.stage),
+        Some(Stage::ChooseEffort)
+    );
+    d2.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('2'),
+        KeyModifiers::NONE,
+    )));
+    assert!(d2.state.metask_dialog.is_none());
+    assert_eq!(
+        d2.kernel.rebinds,
+        vec![(
+            "metask".to_string(),
+            Some("disable-only".to_string()),
+            Some("none".to_string()),
+        )]
+    );
+    assert!(d2.state.transcript.cells().iter().any(|c| {
+        c.kind == CellKind::CommandResult
+            && c.text == "Signed in to Metask · disable-only · reasoning off"
+    }));
+
+    let dir3 = tempfile::tempdir().unwrap();
+    let mut d3 = Driver::new("", 100, 40, dir3.path());
+    open_metask_login_with_models(&mut d3, models);
+    d3.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('2'),
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(
+        d3.state.metask_dialog.as_ref().map(|m| m.stage),
+        Some(Stage::ChooseEffort)
+    );
+    let rows3 = d3.rows().join("\n");
+    assert!(rows3.contains("1. default"), "{rows3}");
+    assert!(rows3.contains("❯ 2. off"), "{rows3}");
+    d3.event(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)));
+    d3.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(
+        d3.kernel.rebinds,
+        vec![(
+            "metask".to_string(),
+            Some("disable-only-default-none".to_string()),
+            None,
+        )]
+    );
+
+    let dir4 = tempfile::tempdir().unwrap();
+    let mut d4 = Driver::new("", 100, 40, dir4.path());
+    open_metask_login_with_models(&mut d4, models);
+    d4.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('3'),
+        KeyModifiers::NONE,
+    )));
+    assert!(d4.state.metask_dialog.is_none());
+    assert_eq!(
+        d4.kernel.rebinds,
+        vec![(
+            "metask".to_string(),
+            Some("single-high".to_string()),
+            Some("high".to_string()),
+        )]
+    );
+}
+
+#[test]
+fn disable_only_model_with_default_none_picker_and_driver_reset_cycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 30, dir.path());
+    let catalog = five_class_catalog();
+    d.kernel.offers = Some(catalog.clone());
+    d.kernel.offer_in_use = Some("o-disable-none".into());
+    d.kernel.route = Some(RouteSummary {
+        provider: "metask".into(),
+        provider_name: "Metask".into(),
+        channel: "default".into(),
+        offer_id: Some("o-disable-none".into()),
+        model: "disable-default-none".into(),
+        endpoint: "http://127.0.0.1:9/v1/messages".into(),
+        origin: Origin::Environment,
+        effort: None,
+    });
+    d.state.offer_in_use = Some("o-disable-none".into());
+    d.state.route_model = Some(ModelKey::new("metask", "disable-default-none"));
+    reports::adopt_offers(&mut d.state, &catalog);
+
+    send(&mut d, "/model");
+    let lines = picker_lines(d.state.picker.as_ref().expect("picker"));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Thinking") && l.contains("default") && l.contains("[off]")),
+        "{lines:#?}"
+    );
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert!(d.kernel.selections.last().unwrap().controls.is_empty());
+    assert_eq!(d.state.effort, None);
+    assert!(
+        !d.state
+            .remembered_efforts
+            .contains_key(&ModelKey::new("metask", "disable-default-none"))
+    );
+
+    send(&mut d, "/model");
+    d.event(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Right,
+        KeyModifiers::NONE,
+    )));
+    let lines = picker_lines(d.state.picker.as_ref().expect("picker"));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Thinking") && l.contains("default") && l.contains("[off]")),
+        "{lines:#?}"
+    );
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(
+        d.kernel.selections.last().unwrap().controls,
+        vec![("reasoning_effort".into(), "none".into())]
+    );
+    assert_eq!(d.state.effort.as_deref(), Some("none"));
+    assert_eq!(
+        d.state
+            .remembered_efforts
+            .get(&ModelKey::new("metask", "disable-default-none"))
+            .map(String::as_str),
+        Some("none")
+    );
+
+    send(&mut d, "/model");
+    d.event(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)));
+    let lines = picker_lines(d.state.picker.as_ref().expect("picker"));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Thinking") && l.contains("[default]") && l.contains("off")),
+        "{lines:#?}"
+    );
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert!(d.kernel.selections.last().unwrap().controls.is_empty());
+    assert_eq!(d.state.effort, None);
+    assert!(
+        !d.state
+            .remembered_efforts
+            .contains_key(&ModelKey::new("metask", "disable-default-none"))
+    );
+
+    send(&mut d, "/model");
+    let lines = picker_lines(d.state.picker.as_ref().expect("picker"));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Thinking") && l.contains("default") && l.contains("[off]")),
+        "{lines:#?}"
+    );
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert!(d.kernel.selections.last().unwrap().controls.is_empty());
 }
