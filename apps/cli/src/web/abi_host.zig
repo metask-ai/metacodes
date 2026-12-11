@@ -133,7 +133,7 @@ fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, event_json
         });
     }
     switch (event.*) {
-        .model_error, .permission_provenance, .run_state, .prompt_manifest => return,
+        .model_error, .permission_provenance, .run_state, .prompt_manifest, .teamwork_progress => return,
         else => {},
     }
     const line = wire_line.fromAbiEvent(backend.allocator, if (run_id == 0) null else run_id, event_json) catch {

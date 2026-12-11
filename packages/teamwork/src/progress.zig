@@ -147,7 +147,7 @@ pub fn writeSnapshotLine(w: *std.Io.Writer, snapshot: Snapshot) std.Io.Writer.Er
 }
 
 pub fn writeEventLine(w: *std.Io.Writer, event: *const Event) std.Io.Writer.Error!void {
-    try writeLine(w, event_line_type, .{ .change = event.change, .snapshot = event.snapshot });
+    try writeLine(w, event_line_type, event);
 }
 
 fn writeLine(w: *std.Io.Writer, line_type: []const u8, data: anytype) std.Io.Writer.Error!void {

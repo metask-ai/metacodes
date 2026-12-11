@@ -2504,6 +2504,26 @@ test "#447 the daemon's queue bound is SessionHost's max_queued" {
 /// How a journal line's `type` stands in the wire grammar.
 const LineClass = enum { core, host, other };
 
+test "the shared web and daemon ABI host keeps teamwork progress out of the v1 journal" {
+    const a = std.testing.allocator;
+    const resources = try cc.web_abi_host.OwnedBackend.create(a);
+    const owned = resources.callbacks();
+    const host = owned.callbacks;
+    defer owned.release(host.ctx);
+
+    const json =
+        \\{"teamwork_progress":{"change":{"kind":"seat","seat":"interviewer-1","from":null,"to":"working"},"snapshot":{"run_id":"run-7","goal":"Add feature.txt","phase":"interviewing","done":0,"total":1,"seats":[{"id":"interviewer-1","role":"interviewer","harness":"metacodes","status":"working"}],"budget":{"cap_usd":5,"spent_usd":0},"audit":{"used":0,"max":2,"last":null},"candidates":[]}}}
+    ;
+    const decoded = try sdk.protocol.decodeCoreEvent(a, json);
+    defer decoded.deinit();
+    try std.testing.expect(decoded.value == .known);
+    try std.testing.expect(decoded.value.known == .teamwork_progress);
+    host.on_event(host.ctx, 0, &decoded.value.known, json);
+    try std.testing.expectEqual(@as(usize, 0), resources.backend.journal.count());
+    host.on_event(host.ctx, 1, &.{ .text_chunk = "hello" }, "{\"text_chunk\":\"hello\"}");
+    try std.testing.expectEqual(@as(usize, 1), resources.backend.journal.count());
+}
+
 fn classOf(type_name: []const u8) LineClass {
     inline for (std.meta.fields(core.ui_event.CoreEvent)) |field| {
         if (std.mem.eql(u8, field.name, type_name)) return .core;

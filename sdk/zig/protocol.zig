@@ -427,6 +427,18 @@ pub const PromptProfileSection = struct {
 
 pub const MAX_PROMPT_PROFILE_SECTIONS_V1: usize = 64;
 
+pub const TeamworkSnapshot = struct {
+    run_id: []const u8,
+    goal: []const u8,
+    phase: []const u8,
+    done: u32,
+    total: u32,
+    seats: []const struct { id: []const u8, role: []const u8, harness: []const u8, status: []const u8 },
+    budget: struct { cap_usd: f64, spent_usd: f64 },
+    audit: struct { used: u32, max: u32, last: ?[]const u8 },
+    candidates: []const struct { candidate: u32, status: []const u8 },
+};
+
 pub const CoreEvent = union(enum) {
     text_chunk: []const u8,
     thinking_chunk: []const u8,
@@ -589,6 +601,10 @@ pub const CoreEvent = union(enum) {
         name: []const u8,
     },
     stream_done,
+    teamwork_progress: struct {
+        change: struct { kind: []const u8, seat: ?[]const u8 = null, from: ?[]const u8, to: []const u8 },
+        snapshot: TeamworkSnapshot,
+    },
 };
 
 /// A valid, single-tag observation event added after this SDK was shipped.
@@ -2101,6 +2117,7 @@ test "CoreEvent decoder covers every ABI v1 tag" {
         "{\"goal_updated\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"ship it\",\"status\":\"budget_limited\",\"token_budget\":100,\"tokens_used\":120,\"time_used_ms\":5,\"created_at_ms\":1,\"updated_at_ms\":2}}",
         "{\"notification\":{\"message\":\"done\"}}",
         "{\"stream_done\":{}}",
+        "{\"teamwork_progress\":{\"change\":{\"kind\":\"phase\",\"from\":\"approved\",\"to\":\"implementing\"},\"snapshot\":{\"run_id\":\"run-7\",\"goal\":\"Add feature.txt\",\"phase\":\"implementing\",\"done\":0,\"total\":0,\"seats\":[],\"budget\":{\"cap_usd\":5,\"spent_usd\":0},\"audit\":{\"used\":0,\"max\":2,\"last\":null},\"candidates\":[]}}}",
         "{\"stream_begin\":null}",
         "{\"set_current_tool\":{\"name\":\"Read\"}}",
         "{\"clear_current_tool\":null}",
