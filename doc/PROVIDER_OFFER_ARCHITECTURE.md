@@ -1071,7 +1071,7 @@ one. Everything else about it is ordinary — the picker, `model.list`,
 `quote.estimate`, and token admission treat it exactly like a built-in offer.
 
 The lifecycle is reachable through the control plane, not only by editing the
-file: `/providers` lists routes, `/providers enable|disable <id>` (built-in interface only) toggles an
+file: `/providers` lists routes, `/providers enable|disable <id>` (not in `metacodes-tui`) toggles an
 instance, and `/providers remove <id>` deletes its configuration. Disabling
 preserves the instance's configuration and credential references — that is the
 whole difference from removing it — and excludes it from the *catalog*, so
@@ -1231,7 +1231,7 @@ string, because an event payload carries ids and enums only.
 Catalogs are named by `provider_catalogs` in `config.json` and may be read from
 disk (`models_file`, `endpoint_files`) or fetched (`models_url`,
 `endpoint_urls`, with an optional `credential_env` for an authenticated
-endpoint). `/providers refresh` performs the fetch in the built-in interface (`metacodes-tui` does not re-read `provider_catalogs` yet). The parsing, offer
+endpoint). `/providers refresh` performs the fetch; `metacodes-tui` does not re-read `provider_catalogs`. The parsing, offer
 construction, and events are identical either way — the host cannot fetch,
 because a transport dependency there would break the isolation gate, so
 `api/catalog_fetch.zig` does the GET and hands the bytes in. A refresh that
@@ -1353,7 +1353,7 @@ inventory at the default gateway therefore listed routes the session could not
 use and none it could. `App.MetaskKeyRoute` records the route at startup, and
 every `/v1/models` answer from that gateway — the startup probe (fetched, read
 from the `/v1/models` cache, or refreshed in the background) and a `/models`
-key switch (built-in interface only) — goes through one seam (`App.adoptMetaskKeyModels`) into
+key switch (not in `metacodes-tui`) — goes through one seam (`App.adoptMetaskKeyModels`) into
 `Host.ingestMetask(..., .messages)`: one Messages offer per listed model at the
 session's own endpoint, no Chat Completions offer (the session's transport is
 Messages, the key was never shown to serve Chat, and two wires per model would
@@ -1362,7 +1362,7 @@ document when it is built, and a document that arrives after that re-ingests at
 once. The running model's offer on that endpoint is seeded as the session
 selection, so the picker, `/providers`, and `/alias pin` see the current route.
 A commit onto a Metask offer there binds the session's own key — picked in
-the built-in `/models`, else the one the session started with, stored login included —
+`/models` (not in `metacodes-tui`), else the one the session started with, stored login included —
 ahead of the environment, as every turn on that route already does. With no
 answer from the gateway the compiled inventory stays. A Metask session login
 ingests its authenticated gateway's catalog with both wires, as before. Each
@@ -1517,7 +1517,7 @@ omission — and none of them is an acceptance criterion of the issue.
 
 - **Defined providers while a session runs.** The host reads
   `custom_providers` once, when it starts; `metacodes providers` changes apply
-  from the next start, and `/providers refresh` (built-in interface) re-reads only
+  from the next start, and `/providers refresh` re-reads only `provider_catalogs` in the built-in interface (`metacodes-tui` re-reads Metask's and OpenRouter's lists)
   `provider_catalogs`. Re-adopting definitions live would free strings a
   running route may still borrow.
 
