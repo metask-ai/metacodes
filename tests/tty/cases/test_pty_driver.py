@@ -1,6 +1,5 @@
 import json
 import os
-import pty
 import shlex
 import subprocess
 import sys
@@ -429,6 +428,7 @@ tty_driver._exit_child("no-such-program", OSError("probe"))
 def test_a_blocked_sigalrm_does_not_hold_a_failed_child_in_the_terminal_drain(bin_path):
     if IS_WINDOWS:
         raise SkipTest("the POSIX pty child")
+    import pty
     master, slave = pty.openpty()
     try:
         started = time.monotonic()
