@@ -465,11 +465,12 @@ test "otel: exporter sends protobuf by default and includes content when capture
     try TestCollector.start(testing.allocator, &collector);
     defer collector.deinit();
     const exp = try startFor(&collector, .http_protobuf, true, 5_000);
+    defer exp.shutdown();
     const attrs = [_]span_mod.Attribute{span_mod.Attribute.text("gen_ai.tool.call.result", "visible-result")};
     const s = testSpan("execute_tool Bash", &attrs);
     exp.enqueue(&s);
-    // shutdown flushes what is queued.
-    exp.shutdown();
+    try testing.expect(exp.forceFlush(5_000));
+    try testing.expectEqual(@as(u64, 1), exp.snapshotStats().exported);
     try testing.expectEqual(@as(usize, 1), collector.count());
     try testing.expectEqualStrings("application/x-protobuf", collector.content_types.items[0]);
     try testing.expect(std.mem.indexOf(u8, collector.bodies.items[0], "visible-result") != null);
