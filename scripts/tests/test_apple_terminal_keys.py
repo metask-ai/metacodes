@@ -248,6 +248,21 @@ class RecorderTest(unittest.TestCase):
             session.stop_recorders(timeout=10)
             self.assertEqual(second.wait(timeout=10), 0)
 
+    def test_a_slot_stops_on_its_own_stop_file_and_the_others_keep_recording(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            session = probe.Session(Path(directory), probe.Tools(), None)
+            _, first, _ = self.start(session.directory)
+            one = session.new_slot(timeout=20)
+            _, second, _ = self.start(session.directory)
+            two = session.new_slot(timeout=20)
+            (one.path / "stop").touch()
+            self.assertEqual(first.wait(timeout=10), 0)
+            self.assertTrue((one.path / "done.json").exists())
+            self.assertIsNone(second.poll())
+            session.stop_recorders(timeout=10)
+            self.assertEqual(second.wait(timeout=10), 0)
+            self.assertEqual(two.number, 2)
+
 
 class PressInto:
     name = "fake"
@@ -1112,6 +1127,184 @@ class CommandLineTest(unittest.TestCase):
             done = self.run_script("table", str(path))
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertEqual(done.stdout.count("not run: stopped early"), 3)
+
+
+DEFAULT_KEY, STARTUP_KEY, PROFILES_KEY = probe.DEFAULT_KEY, probe.STARTUP_KEY, probe.PROFILES_KEY
+KEY_MAP, SHIFT_RETURN, NEWLINE_SEQUENCE = probe.KEY_MAP, probe.SHIFT_RETURN, probe.NEWLINE_SEQUENCE
+
+
+class RunnerOnlyTest(unittest.TestCase):
+    def test_the_runner_commands_refuse_anywhere_but_a_github_macos_runner(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(probe.ProbeError, "GitHub macOS runner"):
+                probe.require_runner()
+        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "RUNNER_OS": "Linux"}, clear=True):
+            with self.assertRaises(probe.ProbeError):
+                probe.require_runner()
+        with mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "RUNNER_OS": "macOS"}, clear=True):
+            probe.require_runner()
+
+    def test_a_runner_command_runs_nothing_on_this_machine(self) -> None:
+        for argv in (["tcc-probe", "--real-terminal"], ["focus-probe", "--real-terminal"], ["fresh-probe"],
+                     ["product-check", "--real-terminal", "--binary", sys.executable]):
+            with self.subTest(command=argv[0]), tempfile.TemporaryDirectory() as directory:
+                with mock.patch.object(probe, "require_macos"), mock.patch.dict(os.environ, {}, clear=True), \
+                        mock.patch.object(probe.subprocess, "run") as run, mock.patch.object(probe.subprocess, "Popen") as popen:
+                    self.assertEqual(probe.main([argv[0], "--out", str(Path(directory) / "out"), *argv[1:]]), 2)
+                run.assert_not_called()
+                popen.assert_not_called()
+
+
+class FreshFactsTest(unittest.TestCase):
+    def test_the_saved_and_the_built_in_profiles_are_described_without_guessing(self) -> None:
+        settings = {DEFAULT_KEY: "Basic", STARTUP_KEY: "Basic",
+                    PROFILES_KEY: {"Basic": {"name": "Basic"}, "Pro": {"name": "Pro", KEY_MAP: {SHIFT_RETURN: NEWLINE_SEQUENCE}}}}
+        bundled = [{"file": "Basic.terminal", "name": "Basic", "maps_shift_return": False,
+                    "RunCommandAsShell": None, "CommandString": None}]
+        facts = probe.fresh_facts(settings, bundled)
+        self.assertEqual(facts["saved_profiles"], ["Basic", "Pro"])
+        self.assertTrue(facts["default_saved"])
+        self.assertFalse(facts["default_maps_shift_return"])
+        self.assertTrue(facts["bundled_has_default_name"])
+        empty = probe.fresh_facts({}, [])
+        self.assertEqual((empty["saved_profiles"], empty["default_saved"], empty["bundled_has_default_name"]), ([], False, False))
+
+    def test_bundled_terminal_files_are_read_in_either_plist_format(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Contents" / "Resources").mkdir(parents=True)
+            profile = {"name": "Basic", KEY_MAP: {SHIFT_RETURN: NEWLINE_SEQUENCE}, "RunCommandAsShell": False}
+            with (root / "Contents" / "Resources" / "Basic.terminal").open("wb") as handle:
+                plistlib.dump(profile, handle, fmt=plistlib.FMT_BINARY)
+            (root / "Contents" / "Resources" / "Broken.terminal").write_text("not a plist", encoding="utf-8")
+            found = {item["file"]: item for item in probe.bundled_profiles(root)}
+            self.assertEqual(found["Contents/Resources/Basic.terminal"]["name"], "Basic")
+            self.assertTrue(found["Contents/Resources/Basic.terminal"]["maps_shift_return"])
+            self.assertIn("unreadable", found["Contents/Resources/Broken.terminal"])
+
+
+class SummaryTest(unittest.TestCase):
+    def test_a_profile_has_the_same_summary_however_its_keys_were_written(self) -> None:
+        first = {"name": "Basic (metacodes)", "font": b"\x00\x01", KEY_MAP: {SHIFT_RETURN: NEWLINE_SEQUENCE}}
+        second = {KEY_MAP: {SHIFT_RETURN: NEWLINE_SEQUENCE}, "font": b"\x00\x01", "name": "Basic (metacodes)"}
+        self.assertEqual(probe.summary_of(first), probe.summary_of(second))
+        changed = dict(first, name="Pro (metacodes)")
+        self.assertNotEqual(probe.summary_of(first), probe.summary_of(changed))
+        self.assertIsNone(probe.summary_of(None))
+
+
+class TccOutcomeTest(unittest.TestCase):
+    def test_the_first_call_says_whether_it_was_answered_refused_or_left_hanging(self) -> None:
+        self.assertEqual(probe.tcc_outcome({"ok": True, "seconds": 0.5, "timed_out": False, "err": ""}),
+                         "no prompt: answered in 0.50 s")
+        self.assertIn("no answer in 5 s", probe.tcc_outcome({"ok": False, "seconds": 5.0, "timed_out": True, "err": "x"}))
+        self.assertEqual(probe.tcc_outcome({"ok": False, "seconds": 0.1, "timed_out": False, "err": "Not authorized (-1743)"}),
+                         "refused: Not authorized (-1743)")
+
+
+class ProductProblemsTest(unittest.TestCase):
+    OTHER = {"return": "0d", "f5": "1b5b31353a7e", "shift-right": "1b5b313b3243", "option-left": "1b62"}
+
+    def good(self) -> dict:
+        probe_before = dict(self.OTHER, **{"shift-return": "0d"})
+        probe_after = dict(self.OTHER, **{"shift-return": "1b0d"})
+        return {
+            "errors": [],
+            "before": {"probe": probe_before, "untouched": "0d"},
+            "setup": {"rc": 0, "out": "", "err": ""},
+            "newline_state": "shift-enter",
+            "diff_after_setup": {"added_profiles": ["Basic (metacodes)"], "removed_profiles": [], "changed_profiles": [],
+                                 "changed_selection": [probe.DEFAULT_KEY, probe.STARTUP_KEY], "other_keys": []},
+            "after": {"probe": probe_after, "new_window": "1b0d", "untouched": "0d"},
+            "front_is_probe": True,
+            "left_import_windows": [],
+            "restore": {"rc": 0, "out": "", "err": ""},
+            "restored": {"probe": "0d", "new_window": "0d", "untouched": "0d"},
+            "diff_after_restore": {"added_profiles": [], "removed_profiles": [], "changed_profiles": [],
+                                   "changed_selection": [], "other_keys": []},
+        }
+
+    def test_a_correct_run_has_no_problems(self) -> None:
+        self.assertEqual(probe.product_problems(self.good()), [])
+
+    def test_each_broken_expectation_is_named(self) -> None:
+        seen = self.good()
+        seen["after"]["probe"]["shift-return"] = "0d"
+        seen["after"]["probe"]["f5"] = "00"
+        seen["setup"]["rc"] = 1
+        seen["newline_state"] = "ctrl-j"
+        seen["diff_after_setup"]["added_profiles"] = []
+        seen["left_import_windows"] = ["/dev/ttys009"]
+        seen["front_is_probe"] = False
+        seen["restored"]["new_window"] = "1b0d"
+        seen["diff_after_restore"]["changed_profiles"] = ["Basic"]
+        seen["errors"] = ["the window that sends AppleScript did not answer in 30 s"]
+        problems = "\n".join(probe.product_problems(seen))
+        for part in ("after setup, Shift+Return in the probe tab", "after setup, f5 in the probe tab",
+                     "terminal-setup exit code", "--newline-state in the probe tab", "setup should add one profile",
+                     "import opened a window", "front window after setup", "after restore, Shift+Return in new_window",
+                     "saved profiles after restore differ", "did not answer in 30 s"):
+            self.assertIn(part, problems)
+
+    def test_a_reopen_must_keep_the_copy_and_its_session_id(self) -> None:
+        seen = self.good()
+        seen["reopen"] = {"summary_same": False, "profile_same": True, "new_window": "1b0d"}
+        seen["session_id"] = {"before": "A", "after": "B"}
+        problems = "\n".join(probe.product_problems(seen))
+        self.assertIn("summary after reopening", problems)
+        self.assertIn("TERM_SESSION_ID after reopening", problems)
+
+    def test_a_check_that_measured_nothing_says_so(self) -> None:
+        self.assertIn("nothing was measured before the setup", "\n".join(probe.product_problems({"errors": []})))
+
+
+class ProductNotWiredTest(unittest.TestCase):
+    @unittest.skipUnless(POSIX, "a shell script stands in for the binary")
+    def test_a_binary_without_route_two_is_reported_as_not_wired_and_changes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            binary = root / "metacodes"
+            binary.write_text("#!/bin/sh\necho 'Terminal: Apple Terminal.'\necho 'Dry run: nothing changed.'\n", encoding="utf-8")
+            binary.chmod(0o755)
+            out = root / "out"
+            stdout = io.StringIO()
+            with mock.patch.object(probe, "require_macos"), mock.patch.object(probe, "require_runner"), \
+                    mock.patch("sys.stdout", stdout):
+                code = probe.main(["product-check", "--real-terminal", "--binary", str(binary), "--out", str(out)])
+            self.assertEqual(code, 0)
+            facts = read_json_file(out / "product.json")
+            self.assertTrue(facts["status"].startswith("not wired"), facts["status"])
+            self.assertEqual(facts["dry_run"]["rc"], 0)
+            self.assertIn("| Status | not wired", (out / "product.md").read_text(encoding="utf-8"))
+            self.assertIn("| Status | not wired", stdout.getvalue())
+
+
+@unittest.skipUnless(POSIX, "a shell stands in for the tab")
+class RunInWindowTest(unittest.TestCase):
+    class ShellTab:
+        def run_in_tab(self, tty: str, line: str) -> probe.Answer:
+            done = subprocess.run(["/bin/sh", "-c", line], capture_output=True, text=True)
+            return probe.Answer(done.returncode == 0, "ok", done.stderr, 0.0, False, "harness")
+
+    def test_the_exit_code_and_the_output_come_back_through_the_tab(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "run" / "result.txt"
+            result = probe.run_in_window(self.ShellTab(), "/dev/ttys001", ["/bin/sh", "-c", "echo 'a b'; exit 3"], out, timeout=20)
+            self.assertEqual(result, {"rc": 3, "out": "a b"})
+            self.assertEqual(probe.run_in_window(self.ShellTab(), "/dev/ttys001", ["/bin/sh", "-c", "true"], out, timeout=20)["rc"], 0)
+
+
+class TypingScriptTest(unittest.TestCase):
+    def test_each_marker_is_typed_as_quoted_text_with_a_pause(self) -> None:
+        text = probe.typing_script(["mkf1", 'a"b\\c'], 0.4)
+        self.assertIn('tell application "System Events"', text)
+        self.assertIn('keystroke "mkf1"', text)
+        self.assertIn('keystroke "a\\"b\\\\c"', text)
+        self.assertEqual(text.count("delay 0.4"), 2)
+
+
+def read_json_file(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
