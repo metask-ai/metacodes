@@ -44,7 +44,7 @@ const ui_backend = @import("metacodes-internal").core.protocol.ui_backend;
 const ui_event = @import("metacodes-internal").core.protocol.ui_event;
 pub const ui_request = @import("metacodes-internal").core.protocol.ui_request;
 const abort_mod = @import("metacodes-base").util.abort;
-const usage_mod = @import("metacodes-internal").core.usage;
+const usage_mod = @import("metacodes-base").util.usage;
 const journal_mod = @import("metacodes-base").util.event_journal;
 const log = @import("metacodes-base").util.log;
 const util_time = @import("metacodes-base").util.time;
@@ -59,7 +59,7 @@ const UiRequest = ui_request.UiRequest;
 const UiResponse = ui_request.UiResponse;
 const RequestOutcome = ui_request.RequestOutcome;
 const UiRequester = ui_request.UiRequester;
-pub const PermissionChoice = @import("metacodes-internal").core.protocol.permission_choice.PermissionChoice;
+pub const PermissionChoice = ui_request.PermissionChoice;
 const EventJournal = journal_mod.EventJournal;
 
 /// The last UI request id this process handed out, on any WebBackend.
@@ -162,6 +162,16 @@ pub const WebBackend = struct {
         try self.capabilities.install(self.allocator, accepted.declaration, accepted.line);
         self.journal.append(reply);
         return reply;
+    }
+
+    pub const CapabilityReply = struct { accepted: bool, line: []u8 };
+
+    pub fn capabilityReply(self: *WebBackend, frame: []const u8) error{OutOfMemory}!CapabilityReply {
+        const line = self.declareCapabilities(frame) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => |reason| return .{ .accepted = false, .line = try wire.writeCapabilitiesRefused(self.allocator, reason) },
+        };
+        return .{ .accepted = true, .line = line };
     }
 
     /// GET /state:当前生效的 capabilities_accepted 行(owned by allocator),未声明 → null。

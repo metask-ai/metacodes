@@ -16,7 +16,7 @@ const std = @import("std");
 const sync = @import("platform").sync;
 const screen_mirror = @import("screen_mirror.zig");
 const app_mod = @import("metacodes-runner").app_root;
-const types = @import("metacodes-internal").types;
+const PermissionMode = @import("agentcore-sdk").protocol.PermissionMode;
 const ansi = @import("ansi.zig");
 const term = @import("term.zig");
 const remote = @import("remote.zig");
@@ -69,8 +69,8 @@ pub const PanelSource = abi_panels.Source;
 
 pub const ModeSource = struct {
     ctx: *anyopaque,
-    read: *const fn (ctx: *anyopaque) types.PermissionMode,
-    pending: *const fn (ctx: *anyopaque) ?types.PermissionMode,
+    read: *const fn (ctx: *anyopaque) PermissionMode,
+    pending: *const fn (ctx: *anyopaque) ?PermissionMode,
     cycle: *const fn (ctx: *anyopaque) void,
 };
 
@@ -1206,7 +1206,7 @@ pub const RenderRegion = struct {
         const rows_start = self.scratch.writer.end;
 
         const inner_w: usize = self.innerWidth();
-        const border_color = self.borderColor(self.permissionMode(app));
+        const border_color = self.theme.accent;
 
         // shell 模式(对齐 cc DIFF#3):buffer 以 `!` 开头 → 前缀 `!`(替 ❯),内容去掉 `!`、footer
         // 变 `! for shell mode`、placeholder 变。`! ` 与 `❯ ` 同宽(2 列),layout 用 body 不偏移。
@@ -1341,13 +1341,16 @@ pub const RenderRegion = struct {
         }
     }
 
-    /// 边框色:恒 accent(bash 模式留待 → danger)。
-    pub fn permissionMode(self: *const RenderRegion, app: *const app_mod.App) types.PermissionMode {
-        if (self.mode_source) |source| return source.read(source.ctx);
-        return app.permMode();
+    fn footerMode(self: *const RenderRegion, app: *const app_mod.App) PermissionMode {
+        if (self.mode_source) |source| {
+            const mode = source.read(source.ctx);
+            return if (mode == .default) self.ui.footer.mode else mode;
+        }
+        const live = app.permMode();
+        return if (live == .default) self.ui.footer.mode else footer_widget.nativeMode(live);
     }
 
-    pub fn pendingPermissionMode(self: *const RenderRegion) ?types.PermissionMode {
+    pub fn pendingPermissionMode(self: *const RenderRegion) ?PermissionMode {
         const source = self.mode_source orelse return null;
         return source.pending(source.ctx);
     }
@@ -1355,13 +1358,6 @@ pub const RenderRegion = struct {
     pub fn cyclePermissionMode(self: *RenderRegion, app: *app_mod.App) void {
         if (self.mode_source) |source| return source.cycle(source.ctx);
         app.cyclePermMode();
-    }
-
-    fn borderColor(self: *RenderRegion, mode: types.PermissionMode) []const u8 {
-        // cc 输入框边框色恒为 promptBorder,不随 permission mode 变(仅 bash 模式例外,cc-zig 暂无)。
-        // mode 的视觉区分全交给 footer 的 mode part(drawFooter + status_bar.modeColor)。
-        _ = mode;
-        return self.theme.accent;
     }
 
     /// 画一条横边框线。对齐 cc 2.1.x:输入框是上下两条**全宽水平线**(无圆角、无左右竖线),
@@ -1661,8 +1657,7 @@ pub const RenderRegion = struct {
             });
             return;
         }
-        const live = self.permissionMode(app);
-        const mode = if (live != .default) footer_widget.nativeMode(live) else self.ui.footer.mode;
+        const mode = self.footerMode(app);
         var agents: footer_widget.Agents = .{ .running = 0, .total = 0 };
         if (self.readAgents()) |snapshot| {
             var owned = snapshot;
@@ -1683,7 +1678,7 @@ pub const RenderRegion = struct {
             .exit_hint = null,
             .agents = agents,
             .newline_hint = input.newlineHint(),
-            .pending_mode = if (self.pendingPermissionMode()) |pending| footer_widget.nativeMode(pending) else null,
+            .pending_mode = self.pendingPermissionMode(),
             .notice = if (notice) |n| .{ .text = n.text, .tone = switch (n.tone) {
                 .progress => .progress,
                 .warning => .warning,
@@ -2690,7 +2685,7 @@ pub const RenderRegion = struct {
         const rows_start = self.scratch.writer.end;
 
         const inner_w: usize = self.innerWidth();
-        const border_color = self.borderColor(self.permissionMode(app));
+        const border_color = self.theme.accent;
         const content = g.interaction.editor.view;
 
         var vlines = VisualLines.init();

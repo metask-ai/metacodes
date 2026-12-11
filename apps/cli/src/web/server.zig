@@ -58,8 +58,7 @@ const net = @import("platform").net;
 const web_surface = @import("metacodes-base").util.http_surface;
 const http = @import("metacodes-base").util.http;
 const util_json = @import("metacodes-base").util.json;
-const SessionId = @import("metacodes-internal").core.session_id.SessionId;
-const wire = @import("metacodes-internal").core.protocol.wire;
+const SessionId = @import("metacodes-base").util.session_id.SessionId;
 
 const EventJournal = journal_mod.EventJournal;
 const WebBackend = backend_mod.WebBackend;
@@ -588,23 +587,14 @@ pub const WebServer = struct {
         }
         if (std.mem.eql(u8, line.method, "POST") and std.mem.eql(u8, eff_path, "/capabilities")) {
             const wb = sv.web_backend;
-            const accepted = wb.declareCapabilities(body) catch |err| switch (err) {
-                error.OutOfMemory => {
-                    writeSimple(fd, "500 Internal Server Error", "application/json", "{\"error\":\"out of memory\"}");
-                    return;
-                },
-                else => |refusal| {
-                    const refused = wire.writeCapabilitiesRefused(self.allocator, refusal) catch {
-                        writeSimple(fd, "500 Internal Server Error", "application/json", "{\"error\":\"out of memory\"}");
-                        return;
-                    };
-                    defer self.allocator.free(refused);
-                    writeSimple(fd, "400 Bad Request", "application/json", refused);
-                    return;
-                },
+            const reply = wb.capabilityReply(body) catch {
+                writeSimple(fd, "500 Internal Server Error", "application/json", "{\"error\":\"out of memory\"}");
+                return;
             };
-            defer wb.allocator.free(accepted);
-            writeSimple(fd, "200 OK", "application/json", accepted);
+            defer wb.allocator.free(reply.line);
+            if (reply.accepted) {
+                writeSimple(fd, "200 OK", "application/json", reply.line);
+            } else writeSimple(fd, "400 Bad Request", "application/json", reply.line);
             return;
         }
         if (std.mem.eql(u8, line.method, "POST") and std.mem.eql(u8, eff_path, "/command")) {

@@ -1,5 +1,5 @@
-const catalog = @import("metacodes-internal").api.catalog;
+const reasoning = @import("metacodes-base").util.reasoning_effort;
 
-pub const Effort = @TypeOf(catalog.switched_on_level);
-pub const Vocabulary = catalog.EffortVocabulary;
-pub const label = catalog.effortLabel;
+pub const Effort = reasoning.ReasoningEffort;
+pub const Vocabulary = reasoning.EffortVocabulary;
+pub const label = reasoning.effortLabel;

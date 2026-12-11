@@ -581,13 +581,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 },
                 .cost => {
                     const session = frontend.session();
-                    const used = session.usageTotals();
-                    const u: @import("metacodes-internal").core.usage.UsageTotals = .{
-                        .input_tokens = used.input_tokens,
-                        .output_tokens = used.output_tokens,
-                        .cache_read_input_tokens = used.cache_read_input_tokens,
-                        .cache_creation_input_tokens = used.cache_creation_input_tokens,
-                    };
+                    const u = session.usageTotals();
                     cmd_output.print(
                         \\Total cost:  ${d:.4}
                         \\Usage:       {d} input, {d} output, {d} cache read, {d} cache write
@@ -1043,19 +1037,19 @@ const AbiMode = struct {
     }
 
     fn read(self: *AbiMode) types_mod.PermissionMode {
-        return pendingMode(self) orelse effective(self);
+        return internalMode(pendingMode(self) orelse effective(self));
     }
 
-    fn effective(ctx: *anyopaque) types_mod.PermissionMode {
+    fn effective(ctx: *anyopaque) sdk.protocol.PermissionMode {
         const self: *AbiMode = @ptrCast(@alignCast(ctx));
-        return internalMode(self.frontend.session().permission_mode);
+        return self.frontend.session().permission_mode;
     }
 
-    fn pendingMode(ctx: *anyopaque) ?types_mod.PermissionMode {
+    fn pendingMode(ctx: *anyopaque) ?sdk.protocol.PermissionMode {
         const self: *AbiMode = @ptrCast(@alignCast(ctx));
         const pending = self.pending.load(.acquire);
         if (pending == none) return null;
-        return internalMode(@enumFromInt(pending));
+        return @enumFromInt(pending);
     }
 
     fn cycle(ctx: *anyopaque) void {
@@ -6088,7 +6082,7 @@ fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
     // state. A hand-created/legacy directory with a malformed id must never
     // leave the writer pointed at one session while routing/permissions still
     // use another.
-    const target_sid = @import("metacodes-internal").core.session_id.SessionId.fromSlice(target_id orelse "") orelse {
+    const target_sid = @import("metacodes-base").util.session_id.SessionId.fromSlice(target_id orelse "") orelse {
         cmd_output.print("load failed: invalid session id (session state unchanged)\n", .{});
         return null;
     };

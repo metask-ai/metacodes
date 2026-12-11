@@ -22,8 +22,7 @@
 const std = @import("std");
 const host_queue = @import("metacodes-internal").core.host_queue;
 const sync = @import("platform").sync;
-const types = @import("metacodes-internal").types;
-const permission_names = @import("../permission_names.zig");
+const PermissionMode = @import("agentcore-sdk").types.PermissionMode;
 
 /// One queued message. Slices are owned by the queue's allocator once popped.
 pub const Submission = struct {
@@ -33,7 +32,7 @@ pub const Submission = struct {
     /// resolves on the driver). null = keep the active model.
     model: ?[]u8 = null,
     /// Permission mode for this and later turns. null = keep the active mode.
-    permission_mode: ?types.PermissionMode = null,
+    permission_mode: ?PermissionMode = null,
 
     pub fn deinit(self: *Submission, allocator: std.mem.Allocator) void {
         allocator.free(self.text);
@@ -46,7 +45,7 @@ pub const Submission = struct {
 pub const Request = struct {
     text: []const u8,
     model: ?[]const u8 = null,
-    permission_mode: ?types.PermissionMode = null,
+    permission_mode: ?PermissionMode = null,
 };
 
 pub const ParseError = error{
@@ -55,7 +54,7 @@ pub const ParseError = error{
     /// `model` is present but not a non-empty string.
     InvalidModel,
     /// `permission_mode` is present but not a mode name
-    /// `permission_names.parseName` accepts.
+    /// `PermissionMode.parseName` accepts.
     InvalidPermissionMode,
     /// `idempotency_key` is present and not null: this host cannot honor it.
     UnsupportedIdempotencyKey,
@@ -106,7 +105,7 @@ pub fn parseObject(object: std.json.ObjectMap) ParseError!Request {
     };
     if (object.get("permission_mode")) |value| switch (value) {
         .null => {},
-        .string => |name| request.permission_mode = permission_names.parseName(name) orelse return error.InvalidPermissionMode,
+        .string => |name| request.permission_mode = PermissionMode.parseName(name) orelse return error.InvalidPermissionMode,
         else => return error.InvalidPermissionMode,
     };
     return request;
@@ -227,10 +226,10 @@ test "parseHttpBody: omitted or null configuration keeps what is in force" {
     defer arena.deinit();
     const bare = try parseForTest(&arena, "{\"text\":\"go\"}");
     try testing.expectEqual(@as(?[]const u8, null), bare.model);
-    try testing.expectEqual(@as(?types.PermissionMode, null), bare.permission_mode);
+    try testing.expectEqual(@as(?PermissionMode, null), bare.permission_mode);
     const nulls = try parseForTest(&arena, "{\"text\":\"go\",\"model\":null,\"permission_mode\":null}");
     try testing.expectEqual(@as(?[]const u8, null), nulls.model);
-    try testing.expectEqual(@as(?types.PermissionMode, null), nulls.permission_mode);
+    try testing.expectEqual(@as(?PermissionMode, null), nulls.permission_mode);
     // Plain text never carries configuration.
     const plain = try parseForTest(&arena, "model: x");
     try testing.expectEqual(@as(?[]const u8, null), plain.model);
@@ -242,10 +241,10 @@ test "parseHttpBody: model and permission_mode read and validated" {
     const full = try parseForTest(&arena, "{\"text\":\"go\",\"model\":\" claude-opus-4-6 \",\"permission_mode\":\"acceptEdits\",\"extra\":true}");
     try testing.expectEqualStrings("go", full.text);
     try testing.expectEqualStrings("claude-opus-4-6", full.model.?);
-    try testing.expectEqual(types.PermissionMode.accept_edits, full.permission_mode.?);
+    try testing.expectEqual(PermissionMode.accept_edits, full.permission_mode.?);
     // The spellings `/mode` accepts (one parser: permission/mode.zig parseName).
-    try testing.expectEqual(types.PermissionMode.accept_edits, (try parseForTest(&arena, "{\"text\":\"go\",\"permission_mode\":\"accept-edits\"}")).permission_mode.?);
-    try testing.expectEqual(types.PermissionMode.bypass_permissions, (try parseForTest(&arena, "{\"text\":\"go\",\"permission_mode\":\"bypass_permissions\"}")).permission_mode.?);
+    try testing.expectEqual(PermissionMode.accept_edits, (try parseForTest(&arena, "{\"text\":\"go\",\"permission_mode\":\"accept-edits\"}")).permission_mode.?);
+    try testing.expectEqual(PermissionMode.full_access, (try parseForTest(&arena, "{\"text\":\"go\",\"permission_mode\":\"bypass_permissions\"}")).permission_mode.?);
     try testing.expectError(error.InvalidPermissionMode, parseForTest(&arena, "{\"text\":\"go\",\"permission_mode\":\"plan\"}"));
     try testing.expectError(error.InvalidPermissionMode, parseForTest(&arena, "{\"text\":\"go\",\"permission_mode\":\"\"}"));
     try testing.expectError(error.InvalidPermissionMode, parseForTest(&arena, "{\"text\":\"go\",\"permission_mode\":1}"));
@@ -284,7 +283,7 @@ test "SubmissionQueue: FIFO, owned copies, leftovers freed by deinit" {
     defer a.deinit(testing.allocator);
     try testing.expectEqualStrings("first", a.text);
     try testing.expectEqualStrings("m", a.model.?);
-    try testing.expectEqual(types.PermissionMode.auto, a.permission_mode.?);
+    try testing.expectEqual(PermissionMode.auto, a.permission_mode.?);
     var b = q.popFront().?;
     defer b.deinit(testing.allocator);
     try testing.expectEqualStrings("second", b.text);

@@ -6,11 +6,6 @@
 //!   经 AgentCore ABI Session 运行(web/abi_host.zig 把 ABI 事件写进 journal,UI 请求走
 //!   WebBackend 对话框;ABI Session 自己存 transcript)→ journal 通告 run_done(endRun)→ 回到等待。
 //!
-//! journal 的每一行都经 core/protocol/wire.zig 写成 v1 行(doc/WIRE_PROTOCOL.md):host 行
-//! (user_message/run_done/command_result/message_rejected)经 WebBackend.journalHost/endRun,
-//! 内核事件与 config_changed 经 WebBackend.journalEvent(Run 内带 run_id),session_lifecycle
-//! 经 wire.writeEvent。本文件不手写任何 journal 行。
-//!
 //! 生成期入队的消息天然排队(inbox 是 SubmissionQueue,线程安全),本轮结束逐条续跑——
 //! 对齐 TUI 的 commandQueue 语义,但不需要 watcher 线程:HTTP 线程就是输入线程。
 //!
@@ -38,7 +33,8 @@ const server_mod = @import("server.zig");
 const submission_mod = @import("submission.zig");
 const log = @import("metacodes-base").util.log;
 const util_json = @import("metacodes-base").util.json;
-const wire = @import("metacodes-internal").core.protocol.wire;
+const wire_line = @import("../wire_line.zig");
+const permission_names = @import("../permission_names.zig");
 const model_error = @import("metacodes-internal").api.model_error;
 
 const EventJournal = journal_mod.EventJournal;
@@ -77,8 +73,8 @@ pub const WebConfigSink = struct { // U10-D:daemon app_driver 复用
 /// U5 B2:把一条 session_lifecycle 事件以 wire v1 行写进 journal（进 seq 流，附着重放可见
 /// session 边界）。created 挂 journal init 后（seq 0），closed 挂 journal.close 前。不属于
 /// 任何 Run,故无 run_id。best-effort（OOM 静默丢）。
-pub fn journalSessionLifecycle(journal: *EventJournal, alloc: std.mem.Allocator, ev: ui_event.SessionLifecycle) void { // U10-D 复用
-    const line = wire.writeEvent(alloc, .{ .session_lifecycle = ev }) catch return;
+pub fn journalSessionLifecycle(journal: *EventJournal, alloc: std.mem.Allocator, ev: @FieldType(sdk.CoreEvent, "session_lifecycle")) void { // U10-D 复用
+    const line = stringifyJson(alloc, .{ .v = wire_line.schema_version, .type = "session_lifecycle", .data = ev }) catch return;
     defer alloc.free(line);
     journal.append(line);
 }
@@ -365,7 +361,7 @@ fn applySubmissionConfig(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.
     // Check the mode before switching the model: a refusal found after setTurnModel would
     // leave the model switched for a message that is then refused.
     if (submission.permission_mode) |mode| {
-        if (svc.checkPermMode(mode)) |refusal| {
+        if (svc.checkPermMode(permission_names.toKernel(mode))) |refusal| {
             journalRejected(wb, submission, refusal.render(&reason_buf));
             return false;
         }
@@ -397,7 +393,7 @@ fn journalRejected(wb: *WebBackend, submission: *const Submission, message: []co
         .message = message,
         .text = submission.text,
         .model = submission.model,
-        .permission_mode = if (submission.permission_mode) |m| @tagName(m) else null,
+        .permission_mode = if (submission.permission_mode) |m| @tagName(permission_names.toKernel(m)) else null,
     } });
 }
 
@@ -520,9 +516,9 @@ pub const WebAbi = struct {
         try self.publish();
     }
 
-    fn setPermissionMode(self: *WebAbi, app: *app_mod.App, wb: *WebBackend, mode: std.meta.Child(@FieldType(Submission, "permission_mode"))) abi_session.Error!void {
-        const unchanged = permissionCode(mode) == modeCode(self.session.permission_mode);
-        try self.session.setPermissionMode(permissionCode(mode));
+    fn setPermissionMode(self: *WebAbi, app: *app_mod.App, wb: *WebBackend, mode: sdk.types.PermissionMode) abi_session.Error!void {
+        const unchanged = @intFromEnum(mode) == modeCode(self.session.permission_mode);
+        try self.session.setPermissionMode(@intFromEnum(mode));
         app.setPermMode(nativeMode(self.session.permission_mode));
         if (unchanged) wb.journalEvent(.{ .config_changed = .{ .mode = app.permMode() } });
         try self.publish();
@@ -701,7 +697,7 @@ fn modeName(mode: sdk.protocol.PermissionMode) []const u8 {
     };
 }
 
-fn nativeMode(mode: sdk.protocol.PermissionMode) std.meta.Child(@FieldType(Submission, "permission_mode")) {
+fn nativeMode(mode: sdk.protocol.PermissionMode) permission_names.NativeMode {
     return switch (mode) {
         .default => .default,
         .accept_edits => .accept_edits,
@@ -906,11 +902,11 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
                     wb.journalHost(.{ .command_result = .{ .command = "mode", .ok = true, .message = shown.render(&shown_buffer) } });
                     return;
                 }
-                const mode: std.meta.Child(@FieldType(Submission, "permission_mode")) = @import("../permission_names.zig").parseName(command.args) orelse {
+                const mode: sdk.types.PermissionMode = sdk.types.PermissionMode.parseName(command.args) orelse {
                     execConfigCommand(app, wb, trimmed, intent);
                     return;
                 };
-                const outcome = svc.checkPermMode(mode) orelse blk: {
+                const outcome = svc.checkPermMode(permission_names.toKernel(mode)) orelse blk: {
                     abi.setPermissionMode(app, wb, mode) catch |err| {
                         abiCommandFailed(abi, wb, "mode", err);
                         return;
@@ -926,7 +922,7 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
                 return;
             }
             if (std.mem.eql(u8, command.verb, "effort") and command.args.len > 0) {
-                const Effort = std.meta.Child(@FieldType(ui_event.ConfigChange, "reasoning"));
+                const Effort = @import("metacodes-base").util.reasoning_effort.ReasoningEffort;
                 const effort = Effort.parse(command.args) orelse {
                     wb.journalHost(.{ .command_result = .{ .command = "effort", .ok = false, .message = "invalid effort (none|minimal|low|medium|high|xhigh)" } });
                     return;
@@ -1445,7 +1441,7 @@ test "#444 /command lines: command_result first, then the planned Run's user_mes
 test "U6 A4: /state 快照含 agent roster(attach 见已 spawn 的 agent)" {
     const a = std.testing.allocator;
     const RegT = @import("metacodes-internal").core.agent_job_registry.AgentJobRegistry;
-    const session_id = @import("metacodes-internal").core.session_id;
+    const session_id = @import("metacodes-base").util.session_id;
 
     var journal = EventJournal.init(a);
     defer journal.deinit();
