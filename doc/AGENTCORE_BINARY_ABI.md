@@ -998,6 +998,10 @@ Sessions use the same override. Without it, a Session workspace's state root is
 to), and otherwise `workspace_home/.metacodes`. The install record and
 `$HOME/.metacodes` fallbacks of the process root do not reach a Session: a Host
 that wants a Session root other than these sets `RuntimeSettingsV1.state_dir`.
+When `METACODES_HOME` is set but does not resolve to a state root (a relative
+path, or a Windows verbatim path), Session creation and restore are refused with
+`STATUS_INVALID_STATE`, and the message names `METACODES_HOME` and the cause. No
+Session falls back to `workspace_home/.metacodes` in that case.
 
 After applying settings the library writes one `info` line for module
 `agentcore`, `runtime settings applied`, so a Host can see its log

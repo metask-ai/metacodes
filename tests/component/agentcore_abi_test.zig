@@ -3770,6 +3770,77 @@ test "L2 #1291 without METACODES_HOME or state_dir per-Session files stay under 
     } else |_| {}
 }
 
+test "L2 #1291 an unresolvable METACODES_HOME refuses the Session and never falls back to workspace_home" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = try rootPath(&tmp, &root_buffer);
+    const workspace_home = try std.fs.path.join(a, &.{ tmp_root, "home" });
+    defer a.free(workspace_home);
+    const workspace_root = try std.fs.path.join(a, &.{ tmp_root, "work" });
+    defer a.free(workspace_root);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_home);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_root);
+    var home_env = try EnvOverride.set("METACODES_HOME", "relative-metacodes-home");
+    defer home_env.restore();
+    var sessions_env = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+    defer sessions_env.restore();
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    abi.runtime_settings.resetForTest();
+    defer abi.runtime_settings.resetForTest();
+
+    var provider = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer provider.stop();
+    const base_url = try provider.urlOwned(a);
+    defer a.free(base_url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse
+        return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.runtime().create()(&runtime_config, null, &runtime, &diagnostic),
+    );
+    defer {
+        var destroy_diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        if (runtime) |handle| _ = api.runtime().destroy()(handle, &destroy_diagnostic);
+        api.bufferRelease()(&destroy_diagnostic);
+    }
+
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(base_url);
+    host.workspace_root = sdk.bytesView(workspace_root);
+    host.workspace_home = sdk.bytesView(workspace_home);
+    var create_config = sessionCreateConfig(&host, "test-model");
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var session: ?*wire.SessionHandle = null;
+    defer {
+        var destroy_diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        if (session) |handle| _ = api.session().destroy()(handle, &destroy_diagnostic);
+        api.bufferRelease()(&destroy_diagnostic);
+    }
+    const code = api.session().create()(runtime, &create_config, &callbacks, &session, &diagnostic);
+    const message = try sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len });
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, code);
+    try std.testing.expect(session == null);
+    try std.testing.expect(std.mem.indexOf(u8, message, "METACODES_HOME") != null);
+    try expectWorkspaceHomeEmpty(workspace_home);
+}
+
 test "L2 public MCP catalog preserves heterogeneous multi-server tool windows" {
     const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse
         return error.MissingApi;
