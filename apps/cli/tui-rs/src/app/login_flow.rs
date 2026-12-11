@@ -245,7 +245,7 @@ pub fn rebound(
     {
         let reload = super::reports::adopt_route(state, &json);
         if !provider.is_empty() {
-            super::reports::sync_remembered_effort(state);
+            super::reports::adopt_fallback_remembered_effort(state);
         }
         return vec![reload, Effect::Redraw];
     }

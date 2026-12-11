@@ -496,6 +496,7 @@ pub struct UiState {
     pub current_offer: Option<model_picker::Offer>,
     pub queued_commit: Option<model_picker::Commit>,
     pub pending_effort: Option<PendingEffort>,
+    pub deferred_goal_after_run: Option<bool>,
     pub pending_skill_changes: Vec<(String, skills::SkillState)>,
     pub credential_label: Option<String>,
     pub metask_sign_in: bool,
@@ -604,6 +605,7 @@ impl UiState {
             current_offer: None,
             queued_commit: None,
             pending_effort: None,
+            deferred_goal_after_run: None,
             pending_skill_changes: Vec::new(),
             credential_label: None,
             metask_sign_in: false,
@@ -642,6 +644,7 @@ impl UiState {
         self.effort = None;
         self.effort_levels = None;
         self.pending_effort = None;
+        self.deferred_goal_after_run = None;
         self.route_provider = None;
         self.route_model = None;
         self.route_endpoint = None;
@@ -980,6 +983,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 fx.extend(submit_next_queued(state));
             }
             let idle = !state.is_generating()
+                && !state.awaiting_post_switch_effort()
                 && state.dialog.is_none()
                 && state.info.unbound.is_none()
                 && state.queued.is_empty();
@@ -1071,11 +1075,10 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             {
                 if state.is_generating() {
                     state.pending_effort = Some(PendingEffort::Queued(raw));
+                    state.deferred_goal_after_run = None;
                 } else {
                     fx.extend(commands::effort::apply(state, &raw, true));
-                    if takes_queued(state) {
-                        fx.extend(submit_next_queued(state));
-                    }
+                    fx.extend(finish_post_switch_turn(state));
                 }
             }
             fx
@@ -1100,7 +1103,11 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             let Some(prompt) = prompts.into_iter().next() else {
                 return Vec::new();
             };
-            if state.is_generating() || state.dialog.is_some() || !state.queued.is_empty() {
+            if state.is_generating()
+                || state.awaiting_post_switch_effort()
+                || state.dialog.is_some()
+                || !state.queued.is_empty()
+            {
                 state.pending_cron.push_back(prompt);
                 return Vec::new();
             }
@@ -1749,19 +1756,47 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     if state.wakeup_stop_owed {
         fx.push(Effect::StopWakeup);
     }
+    state.deferred_goal_after_run = None;
     let aborted = end.outcome == RunOutcome::Aborted;
     if aborted {
         cancel_held_commands(state);
     }
-    if state.queued.is_empty() {
-        fx.extend(goal::after_run(state, aborted));
+    if state.awaiting_post_switch_effort() {
+        if aborted {
+            if state.queued.is_empty() {
+                fx.extend(goal::after_run(state, true));
+            } else {
+                state.loop_remaining = None;
+            }
+        } else if state.queued.is_empty() {
+            state.deferred_goal_after_run = Some(false);
+        } else {
+            state.loop_remaining = None;
+        }
     } else {
-        state.loop_remaining = None;
-    }
-    if !state.awaiting_post_switch_effort() {
+        if state.queued.is_empty() {
+            fx.extend(goal::after_run(state, aborted));
+        } else {
+            state.loop_remaining = None;
+        }
         fx.extend(submit_next_queued(state));
     }
     fx
+}
+
+fn finish_post_switch_turn(state: &mut UiState) -> Vec<Effect> {
+    let deferred_goal = state.deferred_goal_after_run.take();
+    if takes_queued(state) {
+        state.loop_remaining = None;
+        return submit_next_queued(state);
+    }
+    if let Some(aborted) = deferred_goal
+        && state.queued.is_empty()
+        && !state.is_generating()
+    {
+        return goal::after_run(state, aborted);
+    }
+    Vec::new()
 }
 
 pub const HELD_COMMAND_NOTE: &str =
@@ -2372,6 +2407,7 @@ fn model_selected(
                 .take_if(|p| matches!(p, PendingEffort::AfterSwitch(_)))
             {
                 state.pending_effort = Some(PendingEffort::Queued(raw));
+                state.deferred_goal_after_run = None;
             }
         }
         Err(why) => {
@@ -2398,9 +2434,7 @@ fn model_selected(
                 .take_if(|p| matches!(p, PendingEffort::AfterSwitch(_)))
             {
                 extra.extend(commands::effort::apply(state, &raw, true));
-                if takes_queued(state) {
-                    extra.extend(submit_next_queued(state));
-                }
+                extra.extend(finish_post_switch_turn(state));
             }
         }
     }

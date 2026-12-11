@@ -7,6 +7,7 @@ use crossterm::event::KeyModifiers;
 use metacodes_tui::app::Effect;
 use metacodes_tui::app::Event;
 use metacodes_tui::app::calls::Ask;
+use metacodes_tui::app::dispatch;
 use metacodes_tui::app::model_picker::Key;
 use metacodes_tui::app::model_picker::ModelKey;
 use metacodes_tui::app::model_picker::Outcome;
@@ -14,9 +15,15 @@ use metacodes_tui::app::model_picker::Picker;
 use metacodes_tui::app::model_picker::parse_offers;
 use metacodes_tui::app::reports;
 use metacodes_tui::app::reports::Purpose;
+use metacodes_tui::app::run::Pending;
+use metacodes_tui::app::run::apply_all;
 use metacodes_tui::app::startup_effects;
 use metacodes_tui::kernel::Call;
+use metacodes_tui::kernel::Kernel;
+use metacodes_tui::kernel::KernelMsg;
 use metacodes_tui::kernel::Reply;
+use metacodes_tui::kernel::RunEnd;
+use metacodes_tui::kernel::RunOutcome;
 use metacodes_tui::kernel::Slot;
 use metacodes_tui::route::RouteSummary;
 use metacodes_tui::route::credentials::Origin;
@@ -1078,4 +1085,390 @@ fn streaming_failed_model_switch_applies_pending_effort_to_previous_route() {
     assert_eq!(effort_calls(&d), vec![json!({"reasoning_effort": "low"})]);
     assert_eq!(d.state.effort.as_deref(), Some("low"));
     assert!(d.state.pending_effort.is_none());
+}
+
+fn fallback_route_json(provider_id: &str, model_id: &str, effort: Option<&str>) -> String {
+    json!({
+        "model": model_id,
+        "model_line": format!("{model_id} · {provider_id}"),
+        "offer": format!("o-{model_id}"),
+        "provider": provider_id,
+        "provider_id": provider_id,
+        "model_id": model_id,
+        "endpoint": "https://api.example/v1/chat/completions",
+        "credential": provider_id,
+        "metask_sign_in": false,
+        "effort": effort,
+    })
+    .to_string()
+}
+
+#[test]
+fn sign_out_logout_and_provider_removed_purge_remembered_efforts_case_insensitively() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 30, dir.path());
+    d.state
+        .remembered_efforts
+        .insert(ModelKey::new("Metask", "hy4-flash"), "low".into());
+    d.state
+        .remembered_efforts
+        .insert(ModelKey::new("deepseek", "deepseek-chat"), "high".into());
+    let _ = reports::reply(
+        &mut d.state,
+        Purpose::MetaskSignedOut,
+        Ok(Reply::Json(json!({"unbound": "Signed out"}).to_string())),
+    );
+    assert!(
+        !d.state
+            .remembered_efforts
+            .contains_key(&ModelKey::new("Metask", "hy4-flash"))
+    );
+    assert_eq!(
+        d.state
+            .remembered_efforts
+            .get(&ModelKey::new("deepseek", "deepseek-chat"))
+            .map(String::as_str),
+        Some("high")
+    );
+
+    d.state
+        .remembered_efforts
+        .insert(ModelKey::new("METASK", "glm-5"), "medium".into());
+    let switched = json!({
+        "switched": "DeepSeek · deepseek-chat",
+        "route": fallback_route_json("deepseek", "deepseek-chat", None),
+    })
+    .to_string();
+    let _ = reports::reply(
+        &mut d.state,
+        Purpose::MetaskSignedOut,
+        Ok(Reply::Json(switched)),
+    );
+    assert!(
+        !d.state
+            .remembered_efforts
+            .contains_key(&ModelKey::new("METASK", "glm-5"))
+    );
+    assert_eq!(
+        d.state
+            .remembered_efforts
+            .get(&ModelKey::new("deepseek", "deepseek-chat"))
+            .map(String::as_str),
+        Some("high")
+    );
+
+    d.state.route_model = Some(ModelKey::new("deepseek", "deepseek-chat"));
+    d.state
+        .remembered_efforts
+        .insert(ModelKey::new("OpenAI", "gpt-5"), "high".into());
+    let _ = reports::reply(
+        &mut d.state,
+        Purpose::Logout,
+        Ok(Reply::Json(
+            json!({
+                "provider": "openai",
+                "known": true,
+                "label": "OpenAI",
+                "removed": {"key": true, "sign_in": false},
+            })
+            .to_string(),
+        )),
+    );
+    assert!(
+        !d.state
+            .remembered_efforts
+            .contains_key(&ModelKey::new("OpenAI", "gpt-5"))
+    );
+    assert_eq!(
+        d.state
+            .remembered_efforts
+            .get(&ModelKey::new("deepseek", "deepseek-chat"))
+            .map(String::as_str),
+        Some("high")
+    );
+
+    d.state
+        .remembered_efforts
+        .insert(ModelKey::new("OpenRouter", "claude"), "medium".into());
+    let _ = reports::reply(
+        &mut d.state,
+        Purpose::LoggedOut("openrouter".into()),
+        Err("NoCredential".into()),
+    );
+    assert!(
+        !d.state
+            .remembered_efforts
+            .contains_key(&ModelKey::new("OpenRouter", "claude"))
+    );
+    assert_eq!(
+        d.state
+            .remembered_efforts
+            .get(&ModelKey::new("deepseek", "deepseek-chat"))
+            .map(String::as_str),
+        Some("high")
+    );
+
+    d.state
+        .remembered_efforts
+        .insert(ModelKey::new("CustomGW", "m1"), "high".into());
+    let _ = reports::reply(
+        &mut d.state,
+        Purpose::ProviderRemoved("customgw".into()),
+        Ok(Reply::Json(json!({"definition": true}).to_string())),
+    );
+    assert!(
+        !d.state
+            .remembered_efforts
+            .contains_key(&ModelKey::new("CustomGW", "m1"))
+    );
+    assert_eq!(
+        d.state
+            .remembered_efforts
+            .get(&ModelKey::new("deepseek", "deepseek-chat"))
+            .map(String::as_str),
+        Some("high")
+    );
+}
+
+#[test]
+fn metask_signed_out_switched_preserves_none_and_updates_some_on_fallback_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 30, dir.path());
+    d.state
+        .remembered_efforts
+        .insert(ModelKey::new("metask", "hy4-flash"), "low".into());
+    d.state
+        .remembered_efforts
+        .insert(ModelKey::new("deepseek", "deepseek-chat"), "high".into());
+    let _ = reports::reply(
+        &mut d.state,
+        Purpose::MetaskSignedOut,
+        Ok(Reply::Json(
+            json!({
+                "switched": "DeepSeek · deepseek-chat",
+                "route": fallback_route_json("deepseek", "deepseek-chat", None),
+            })
+            .to_string(),
+        )),
+    );
+    assert!(
+        !d.state
+            .remembered_efforts
+            .contains_key(&ModelKey::new("metask", "hy4-flash"))
+    );
+    assert_eq!(d.state.effort, None);
+    assert_eq!(
+        d.state
+            .remembered_efforts
+            .get(&ModelKey::new("deepseek", "deepseek-chat"))
+            .map(String::as_str),
+        Some("high")
+    );
+
+    d.state
+        .remembered_efforts
+        .insert(ModelKey::new("metask", "hy4-flash"), "low".into());
+    let _ = reports::reply(
+        &mut d.state,
+        Purpose::MetaskSignedOut,
+        Ok(Reply::Json(
+            json!({
+                "switched": "DeepSeek · deepseek-chat",
+                "route": fallback_route_json("deepseek", "deepseek-chat", Some("medium")),
+            })
+            .to_string(),
+        )),
+    );
+    assert!(
+        !d.state
+            .remembered_efforts
+            .contains_key(&ModelKey::new("metask", "hy4-flash"))
+    );
+    assert_eq!(d.state.effort.as_deref(), Some("medium"));
+    assert_eq!(
+        d.state
+            .remembered_efforts
+            .get(&ModelKey::new("deepseek", "deepseek-chat"))
+            .map(String::as_str),
+        Some("medium")
+    );
+}
+
+#[test]
+fn loop_continuation_waits_for_post_switch_effort_before_starting_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = streaming_driver(dir.path(), "o-gemini", "gemini-3.8-flash");
+    d.kernel.goal = Some(json!({"status": "active"}));
+    d.state.goal_status = Some("active".into());
+    d.state.loop_remaining = Some(2);
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":"low"}"#.into()),
+    );
+    queue_model_pick(&mut d, "HY4");
+    send(&mut d, "/effort low");
+    d.kernel.refuse_selection = None;
+    d.kernel.debug_advance();
+
+    let now = d.state.clock;
+    let fx = dispatch(
+        &mut d.state,
+        Event::Kernel(KernelMsg::RunEnded(RunEnd::new(
+            RunOutcome::Completed,
+            None,
+        ))),
+        now,
+    );
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e, Effect::Kernel(Ask::GoalContinue))),
+        "GoalContinue emitted before post-switch effort settled: {fx:?}"
+    );
+    assert_eq!(d.state.loop_remaining, Some(2));
+
+    let mut pending = Pending::default();
+    apply_all(&mut d.state, fx, &mut d.kernel, &mut pending);
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o-hy4"));
+    assert_eq!(d.state.effort.as_deref(), Some("low"));
+    assert!(d.state.pending_effort.is_none());
+    assert_eq!(d.state.loop_remaining, Some(1));
+    let effort_pos = d
+        .kernel
+        .calls
+        .iter()
+        .position(|c| matches!(c, Call::Json(Slot::SetReasoningEffort, _)))
+        .expect("effort call");
+    let continue_pos = d
+        .kernel
+        .calls
+        .iter()
+        .position(|c| *c == Call::GoalContinue)
+        .expect("goal continue call");
+    assert!(effort_pos < continue_pos, "{:?}", d.kernel.calls);
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut d2 = streaming_driver(dir2.path(), "o-hy4", "hy4-flash");
+    d2.kernel.goal = Some(json!({"status": "active"}));
+    d2.state.goal_status = Some("active".into());
+    d2.state.loop_remaining = Some(2);
+    d2.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":"high"}"#.into()),
+    );
+    queue_model_pick(&mut d2, "Gemini 3.8");
+    send(&mut d2, "/effort high");
+    d2.kernel.refuse_selection = None;
+    d2.kernel.debug_advance();
+    let now2 = d2.state.clock;
+    let fx2 = dispatch(
+        &mut d2.state,
+        Event::Kernel(KernelMsg::RunEnded(RunEnd::new(
+            RunOutcome::Completed,
+            None,
+        ))),
+        now2,
+    );
+    assert!(
+        !fx2.iter()
+            .any(|e| matches!(e, Effect::Kernel(Ask::GoalContinue))),
+        "{fx2:?}"
+    );
+    let mut pending2 = Pending::default();
+    apply_all(&mut d2.state, fx2, &mut d2.kernel, &mut pending2);
+    assert_eq!(d2.state.offer_in_use.as_deref(), Some("o-gemini"));
+    assert!(effort_calls(&d2).is_empty());
+    assert!(d2.state.pending_effort.is_none());
+    assert_eq!(d2.state.loop_remaining, Some(1));
+    assert!(d2.kernel.calls.contains(&Call::GoalContinue));
+    assert!(
+        d2.state
+            .transcript
+            .cells()
+            .iter()
+            .any(|c| { c.kind == CellKind::ResultDanger && c.text.starts_with("/effort failed:") })
+    );
+}
+
+#[test]
+fn loop_continuation_runs_after_failed_switch_with_pending_effort() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = streaming_driver(dir.path(), "o-hy4", "hy4-flash");
+    d.kernel.goal = Some(json!({"status": "active"}));
+    d.state.goal_status = Some("active".into());
+    d.state.loop_remaining = Some(2);
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":"low"}"#.into()),
+    );
+    queue_model_pick(&mut d, "Gemini 3.8");
+    send(&mut d, "/effort low");
+    d.kernel.refuse_selection = Some("NoCredential".into());
+    d.kernel.debug_advance();
+
+    let now = d.state.clock;
+    let fx = dispatch(
+        &mut d.state,
+        Event::Kernel(KernelMsg::RunEnded(RunEnd::new(
+            RunOutcome::Completed,
+            None,
+        ))),
+        now,
+    );
+    assert!(
+        !fx.iter()
+            .any(|e| matches!(e, Effect::Kernel(Ask::GoalContinue))),
+        "{fx:?}"
+    );
+    let mut pending = Pending::default();
+    apply_all(&mut d.state, fx, &mut d.kernel, &mut pending);
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o-hy4"));
+    assert_eq!(d.state.effort.as_deref(), Some("low"));
+    assert!(d.state.pending_effort.is_none());
+    assert_eq!(d.state.loop_remaining, Some(1));
+    let effort_pos = d
+        .kernel
+        .calls
+        .iter()
+        .position(|c| matches!(c, Call::Json(Slot::SetReasoningEffort, _)))
+        .expect("effort call");
+    let continue_pos = d
+        .kernel
+        .calls
+        .iter()
+        .position(|c| *c == Call::GoalContinue)
+        .expect("goal continue call");
+    assert!(effort_pos < continue_pos, "{:?}", d.kernel.calls);
+}
+
+#[test]
+fn aborted_run_clears_loop_remaining_immediately_while_awaiting_post_switch_effort() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = streaming_driver(dir.path(), "o-hy4", "hy4-flash");
+    d.kernel.goal = Some(json!({"status": "active"}));
+    d.state.goal_status = Some("active".into());
+    d.state.loop_remaining = Some(2);
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":"low"}"#.into()),
+    );
+    queue_model_pick(&mut d, "GLM 5.3");
+    send(&mut d, "/effort low");
+    d.kernel.refuse_selection = None;
+    d.kernel.abort();
+
+    let now = d.state.clock;
+    let fx = dispatch(
+        &mut d.state,
+        Event::Kernel(KernelMsg::RunEnded(RunEnd::new(RunOutcome::Aborted, None))),
+        now,
+    );
+    assert_eq!(d.state.loop_remaining, None);
+    assert!(d.state.awaiting_post_switch_effort());
+    let mut pending = Pending::default();
+    apply_all(&mut d.state, fx, &mut d.kernel, &mut pending);
+    assert!(!d.kernel.calls.contains(&Call::GoalContinue));
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o-glm"));
+    assert_eq!(d.state.effort.as_deref(), Some("low"));
+    assert!(d.state.pending_effort.is_none());
+    assert_eq!(d.state.loop_remaining, None);
 }

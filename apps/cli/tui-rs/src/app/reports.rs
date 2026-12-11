@@ -222,6 +222,24 @@ pub fn sync_remembered_effort(state: &mut UiState) {
     }
 }
 
+pub fn adopt_fallback_remembered_effort(state: &mut UiState) {
+    let Some(key) = state.route_model.clone() else {
+        return;
+    };
+    if let Some(effort) = state.effort.clone() {
+        state.remembered_efforts.insert(key, effort);
+    }
+}
+
+pub fn purge_remembered_efforts_for_provider(state: &mut UiState, provider: &str) {
+    if provider.is_empty() {
+        return;
+    }
+    state
+        .remembered_efforts
+        .retain(|key, _| !key.provider.eq_ignore_ascii_case(provider));
+}
+
 pub fn effort_request(effort: Option<&str>) -> Effect {
     ask(
         Purpose::Effort(effort.map(str::to_string)),
@@ -1237,6 +1255,19 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
                 let mut out = logout_report(&v);
                 let provider = str_of(&v, "provider").to_string();
+                let removed_any = v["removed"].is_null()
+                    || ["session", "auth_file", "key", "sign_in"]
+                        .iter()
+                        .any(|k| v["removed"][*k].as_bool().unwrap_or(false));
+                let on_provider = state
+                    .current_model_key()
+                    .is_some_and(|k| k.provider.eq_ignore_ascii_case(&provider));
+                if !provider.is_empty()
+                    && v["known"].as_bool() != Some(false)
+                    && (removed_any || !on_provider)
+                {
+                    purge_remembered_efforts_for_provider(state, &provider);
+                }
                 if provider == "metask"
                     && let Some(path) = local_variable_path(state, &["METASK_API_KEY".to_string()])
                 {
@@ -1310,11 +1341,12 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
         },
         Purpose::ProviderRemoved(id) => match json {
             Ok(json) => {
+                purge_remembered_efforts_for_provider(state, &id);
                 let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
                 let in_use = state
                     .current_offer
                     .as_ref()
-                    .is_some_and(|o| o.provider == id);
+                    .is_some_and(|o| o.provider.eq_ignore_ascii_case(&id));
                 provider_removed_report(&v, &id, in_use).push(state)
             }
             Err(err) if err.contains("builtin_id") || err.contains("not_defined") => {
@@ -1324,10 +1356,11 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 };
                 match removed {
                     Ok(_) => {
+                        purge_remembered_efforts_for_provider(state, &id);
                         let in_use = state
                             .current_offer
                             .as_ref()
-                            .is_some_and(|o| o.provider == id);
+                            .is_some_and(|o| o.provider.eq_ignore_ascii_case(&id));
                         provider_removed_report(&Value::Null, &id, in_use).push(state)
                     }
                     Err(why) => say(
@@ -1548,10 +1581,12 @@ fn metask_signed_out(state: &mut UiState, outcome: Result<String, String>) -> Ve
     let mut out = Styled::default();
     let mut fx = Vec::new();
     if let Some(label) = v["switched"].as_str() {
+        purge_remembered_efforts_for_provider(state, crate::route::start::METASK);
         fx.push(adopt_route(state, v["route"].as_str().unwrap_or_default()));
-        sync_remembered_effort(state);
+        adopt_fallback_remembered_effort(state);
         out.line(vec![s(format!("Switched to {label}"))]);
     } else if let Some(text) = v["unbound"].as_str() {
+        purge_remembered_efforts_for_provider(state, crate::route::start::METASK);
         state.set_unbound(Some(text.to_string()));
         out.line(vec![warn(text.to_string())]);
     } else {
@@ -1565,15 +1600,16 @@ fn logged_out(state: &mut UiState, provider: &str, outcome: Result<String, Strin
     match outcome {
         Ok(json) if !json.is_empty() => {
             let reload = adopt_route(state, &json);
-            sync_remembered_effort(state);
+            adopt_fallback_remembered_effort(state);
             vec![reload, Effect::Redraw]
         }
         Ok(_) => Vec::new(),
         Err(_) => {
+            purge_remembered_efforts_for_provider(state, provider);
             let on_it = state
                 .current_offer
                 .as_ref()
-                .is_some_and(|o| o.provider == provider);
+                .is_some_and(|o| o.provider.eq_ignore_ascii_case(provider));
             if !on_it {
                 return Vec::new();
             }
