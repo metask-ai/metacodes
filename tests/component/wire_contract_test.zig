@@ -395,4 +395,20 @@ test "wire_contract: teamwork snapshot and event lines, every change kind, are p
         written += 1;
     }
     try compareOrDump(a, &lines, TEAMWORK_FIXTURE, "teamwork.jsonl");
+    const fixture = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, "sdk/fixtures/agentcore-teamwork-events-v1.jsonl", a, .limited(8192));
+    defer a.free(fixture);
+    var expected = std.mem.tokenizeScalar(u8, fixture, '\n');
+    for (lines, 0..) |line, index| {
+        const observation: progress.Observation = if (index == 0)
+            .{ .teamwork_snapshot = snapshot }
+        else
+            .{ .teamwork_event = .{ .change = teamwork_changes[index - 1], .snapshot = snapshot } };
+        const encoded = try std.json.Stringify.valueAlloc(a, observation, .{});
+        defer a.free(encoded);
+        try std.testing.expectEqualStrings(std.mem.trimEnd(u8, expected.next() orelse return error.MissingObservation, "\r"), encoded);
+        const data = std.mem.indexOf(u8, line, "\"data\":") orelse return error.MissingData;
+        const payload = std.mem.indexOfScalar(u8, encoded, ':') orelse return error.MissingPayload;
+        try std.testing.expectEqualStrings(line[data + "\"data\":".len ..], encoded[payload + 1 ..]);
+    }
+    try std.testing.expectEqual(@as(?[]const u8, null), expected.next());
 }
