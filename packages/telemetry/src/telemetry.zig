@@ -242,7 +242,9 @@ test "otel: OTEL_* environment starts the process exporter and a Run's spans rea
     const tid: [12]u8 = "000000000002".*;
     be.emit(be.ctx, .single, .{ .diag_run_end = .{ .trace_id = tid, .depth = 0, .turns = 0, .tool_calls = 0, .stop_reason_name = "end_turn" } });
     tracing.deinit();
-    // The last release flushes before it returns.
+    const exp = processExporter() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(exp.forceFlush(5_000));
+    try std.testing.expectEqual(@as(u64, 1), exp.snapshotStats().exported);
     release();
     released = true;
     try std.testing.expect(processExporter() == null);
