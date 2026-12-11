@@ -5,6 +5,7 @@
 import os
 import pty
 import signal
+import termios
 import sys
 import time
 import select
@@ -19,6 +20,17 @@ ENV = {
 }
 
 
+def drain_terminal(fd):
+    def ignore(signum, frame):
+        pass
+    signal.signal(signal.SIGALRM, ignore)
+    signal.setitimer(signal.ITIMER_REAL, 0.5)
+    try:
+        termios.tcdrain(fd)
+    except OSError:
+        pass
+
+
 def start(program, argv, env):
     pid, fd = pty.fork()
     if pid == 0:
@@ -28,6 +40,7 @@ def start(program, argv, env):
         except BaseException as e:
             try:
                 os.write(1, f"cannot start {program}: {e}\n".encode("utf-8", "replace"))
+                drain_terminal(1)
             finally:
                 os._exit(127)
     return pid, fd

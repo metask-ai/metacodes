@@ -42,6 +42,7 @@ import atexit
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -631,6 +632,7 @@ def reset_inherited_signals():
 
 
 CHILD_EXEC_FAILED = 127
+CHILD_DRAIN_S = 0.5
 
 
 def exec_child(argv, env, cwd=None, before_exec=None):
@@ -651,8 +653,23 @@ def exec_child(argv, env, cwd=None, before_exec=None):
 def _exit_child(program, failure):
     try:
         os.write(2, f"cannot start {program}: {failure}\n".encode("utf-8", "replace"))
+        if not IS_WINDOWS:
+            _drain_terminal(2)
     finally:
         os._exit(CHILD_EXEC_FAILED)
+
+
+def _drain_terminal(fd):
+    def ignore(signum, frame):
+        pass
+    signal.signal(signal.SIGALRM, ignore)
+    signal.setitimer(signal.ITIMER_REAL, CHILD_DRAIN_S)
+    try:
+        termios.tcdrain(fd)
+    except OSError:
+        pass
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
 
 
 def _open_child_terminal(pid):
