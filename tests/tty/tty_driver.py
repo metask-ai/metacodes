@@ -634,6 +634,7 @@ CHILD_EXEC_FAILED = 127
 
 
 def exec_child(argv, env, cwd=None, before_exec=None):
+    program = argv[0] if argv else ""
     try:
         os.environ.clear()
         os.environ.update(env)
@@ -642,9 +643,9 @@ def exec_child(argv, env, cwd=None, before_exec=None):
         reset_inherited_signals()
         if before_exec is not None:
             before_exec()
-        os.execv(argv[0], argv)
+        os.execv(program, argv)
     except BaseException as failure:
-        _exit_child(argv[0], failure)
+        _exit_child(program, failure)
 
 
 def _exit_child(program, failure):

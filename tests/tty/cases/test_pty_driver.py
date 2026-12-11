@@ -394,3 +394,22 @@ def test_a_binary_that_cannot_start_ends_the_run_and_says_why(bin_path):
     lines = raw.replace(b"\r\n", b"\n").splitlines()
     assert len(lines) == 1 and lines[0].startswith(b"cannot start ") and b"No such file or directory" in lines[0], \
         f"the run did not end with the exec error: {raw!r}"
+
+
+EMPTY_ARGV_EXEC = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import tty_driver
+tty_driver.exec_child([], {})
+print("the harness went on after the failed exec", flush=True)
+"""
+
+
+def test_an_empty_argv_still_writes_the_exec_error_and_exits_127(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("exec_child is the POSIX pty child")
+    out = subprocess.run([sys.executable, "-I", "-c", EMPTY_ARGV_EXEC, TTY_DIR],
+                         capture_output=True, text=True, timeout=DRIVER_LIMIT_S)
+    assert out.returncode == 127, f"exit {out.returncode}: {out.stderr}"
+    assert out.stdout == "", f"the harness went on after the failed exec: {out.stdout!r}"
+    assert out.stderr.startswith("cannot start "), out.stderr
