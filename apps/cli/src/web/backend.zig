@@ -48,7 +48,8 @@ const usage_mod = @import("metacodes-base").util.usage;
 const journal_mod = @import("metacodes-base").util.event_journal;
 const log = @import("metacodes-base").util.log;
 const util_time = @import("metacodes-base").util.time;
-const wire = @import("metacodes-internal").core.protocol.wire;
+const wire = @import("metacodes-base").wire_v1;
+const event_wire = @import("metacodes-internal").core.protocol.wire;
 const frontend_capabilities = @import("metacodes-internal").core.protocol.frontend_capabilities;
 
 const CoreEvent = ui_event.CoreEvent;
@@ -210,23 +211,23 @@ pub const WebBackend = struct {
         const run_id = self.current_run.load(.acquire);
         std.debug.assert(run_id != 0);
         defer self.current_run.store(0, .release);
-        var done = wire.HostEvent{ .run_done = .{
+        var done = event_wire.HostEvent{ .run_done = .{
             .run_id = run_id,
             .stop_reason = end.stop_reason,
             .error_name = end.error_name,
             .model_error = end.model_error,
         } };
-        if (self.appendLine(wire.writeHostEvent(self.allocator, done))) return;
+        if (self.appendLine(event_wire.writeHostEvent(self.allocator, done))) return;
         // The notification matters more than its detail.
         done.run_done.model_error = null;
-        if (!self.appendLine(wire.writeHostEvent(self.allocator, done)))
+        if (!self.appendLine(event_wire.writeHostEvent(self.allocator, done)))
             log.warn("web", "dropped run_done of run {d} (serialize OOM)", .{run_id});
     }
 
     /// Journals a host event (`user_message`, `command_result`,
     /// `message_rejected`; `run_done` goes through `endRun`).
-    pub fn journalHost(self: *WebBackend, event: wire.HostEvent) void {
-        if (!self.appendLine(wire.writeHostEvent(self.allocator, event)))
+    pub fn journalHost(self: *WebBackend, event: event_wire.HostEvent) void {
+        if (!self.appendLine(event_wire.writeHostEvent(self.allocator, event)))
             log.warn("web", "dropped host event .{s} (serialize OOM)", .{@tagName(event)});
     }
 
@@ -236,9 +237,9 @@ pub const WebBackend = struct {
         const run_id = self.current_run.load(.acquire);
         // borrow slice 契约:序列化即拷贝,返回前完成消费。
         const line = if (run_id != 0)
-            wire.writeRunEvent(self.allocator, .{ .run_id = run_id }, ev)
+            event_wire.writeRunEvent(self.allocator, .{ .run_id = run_id }, ev)
         else
-            wire.writeEvent(self.allocator, ev);
+            event_wire.writeEvent(self.allocator, ev);
         if (!self.appendLine(line)) log.warn("web", "dropped CoreEvent .{s} (serialize OOM)", .{@tagName(ev)});
     }
 
