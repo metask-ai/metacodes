@@ -7688,6 +7688,7 @@ fn sessionStateRoot(state_dir: []const u8) core.state_root.Error![]const u8 {
     if (state_dir.len != 0) return state_dir;
     if (@import("platform").paths.metacodesHomeEnv() == null) return "";
     const resolved = try core.state_root.resolve();
+    if (resolved.source != .env) return "";
     return resolved.path;
 }
 
@@ -8975,6 +8976,7 @@ fn sessionRestoreWithState(
         return fail(wire.STATUS_INVALID_ARGUMENT, "out_session is required", out_error);
     const report_out = out_report orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "out_restore_report_json is required", out_error);
+    if (refuseUnresolvableMetacodesHome(out_error)) |status| return status;
     if (config.struct_size != @sizeOf(wire.SessionRestoreConfigV1) or
         config.reserved0 != 0 or config.reserved1 != 0 or !allZero(config.reserved) or
         host.struct_size != @sizeOf(wire.SessionHostConfigV1) or
@@ -9023,7 +9025,6 @@ fn sessionRestoreWithState(
     if (api_key.len == 0 or raw_root.len == 0)
         return fail(wire.STATUS_INVALID_ARGUMENT, "api_key and workspace_root are required", out_error);
     if (refuseInvalidCredential(api_key, out_error)) |status| return status;
-    if (refuseUnresolvableMetacodesHome(out_error)) |status| return status;
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const root = host_path.plain(scratch.allocator(), raw_root) catch |err|

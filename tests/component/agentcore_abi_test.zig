@@ -3580,7 +3580,7 @@ test "L2 Revision 12 public MCP connector streams 17MiB response into recoverabl
     try std.testing.expect(std.mem.indexOf(u8, body, "jsonrpc") == null);
 }
 
-fn runSessionSpillingArtifact(a: std.mem.Allocator, workspace_root: []const u8, workspace_home: []const u8) ![]u8 {
+fn runSessionSpillingArtifact(a: std.mem.Allocator, workspace_root: []const u8, workspace_home: []const u8, state_dir: ?[]const u8) ![]u8 {
     var provider_bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE };
     var provider = try harness.MockServer.startCassette(&provider_bodies, 0);
     defer provider.stop();
@@ -3609,6 +3609,11 @@ fn runSessionSpillingArtifact(a: std.mem.Allocator, workspace_root: []const u8, 
     runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
     runtime_config.mcp_servers = &servers;
     runtime_config.mcp_server_count = servers.len;
+    var settings = runtimeSettings();
+    if (state_dir) |dir| {
+        settings.state_dir = sdk.bytesView(dir);
+        runtime_config.settings = &settings;
+    }
     var runtime: ?*wire.RuntimeHandle = null;
     var session: ?*wire.SessionHandle = null;
     defer {
@@ -3727,7 +3732,7 @@ test "L2 #1291 METACODES_HOME without RuntimeSettingsV1.state_dir keeps every pe
     abi.runtime_settings.resetForTest();
     defer abi.runtime_settings.resetForTest();
 
-    const sid = try runSessionSpillingArtifact(a, workspace_root, workspace_home);
+    const sid = try runSessionSpillingArtifact(a, workspace_root, workspace_home, null);
     defer a.free(sid);
 
     try expectWorkspaceHomeEmpty(workspace_home);
@@ -3757,7 +3762,7 @@ test "L2 #1291 without METACODES_HOME or state_dir per-Session files stay under 
     abi.runtime_settings.resetForTest();
     defer abi.runtime_settings.resetForTest();
 
-    const sid = try runSessionSpillingArtifact(a, workspace_root, workspace_home);
+    const sid = try runSessionSpillingArtifact(a, workspace_root, workspace_home, null);
     defer a.free(sid);
 
     const legacy_artifacts = try std.fs.path.join(a, &.{ workspace_home, ".metacodes", "agentcore", "sessions", sid, "tool-results", "sha256" });
@@ -3860,6 +3865,170 @@ test "L2 #1291 an unresolvable METACODES_HOME refuses the Session and never fall
         api.bufferRelease()(&report);
         api.bufferRelease()(&restore_diagnostic);
     }
+}
+
+fn expectDirMissingOrEmpty(dir_path: []const u8) !void {
+    var dir = std.Io.Dir.openDirAbsolute(std.testing.io, dir_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound => return,
+        else => return err,
+    };
+    defer dir.close(std.testing.io);
+    var it = dir.iterate();
+    if (try it.next(std.testing.io)) |entry| try std.testing.expectEqualStrings("", entry.name);
+}
+
+test "L2 #1291 a Session follows METACODES_HOME only when the process root was resolved from it" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = try rootPath(&tmp, &root_buffer);
+    const product_root = try std.fs.path.join(a, &.{ tmp_root, "product" });
+    defer a.free(product_root);
+    const workspace_home = try std.fs.path.join(a, &.{ tmp_root, "home" });
+    defer a.free(workspace_home);
+    const workspace_root = try std.fs.path.join(a, &.{ tmp_root, "work" });
+    defer a.free(workspace_root);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_home);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_root);
+    var clear_env = try EnvOverride.clear("METACODES_HOME");
+    defer clear_env.restore();
+    var sessions_env = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+    defer sessions_env.restore();
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    abi.runtime_settings.resetForTest();
+    defer abi.runtime_settings.resetForTest();
+
+    const cached = try core.util_state_root.resolve();
+    try std.testing.expect(cached.source != .env);
+    const cached_root = try a.dupe(u8, cached.path);
+    defer a.free(cached_root);
+    const product_z = try a.dupeZ(u8, product_root);
+    defer a.free(product_z);
+    var home_env = try EnvOverride.set("METACODES_HOME", product_z);
+    defer home_env.restore();
+
+    const sid = try runSessionSpillingArtifact(a, workspace_root, workspace_home, null);
+    defer a.free(sid);
+
+    const legacy_artifacts = try std.fs.path.join(a, &.{ workspace_home, ".metacodes", "agentcore", "sessions", sid, "tool-results", "sha256" });
+    defer a.free(legacy_artifacts);
+    try std.testing.expect(pathExists(legacy_artifacts));
+    const cached_session = try std.fs.path.join(a, &.{ cached_root, "agentcore", "sessions", sid });
+    defer a.free(cached_session);
+    try std.testing.expect(!pathExists(cached_session));
+    try expectDirMissingOrEmpty(product_root);
+}
+
+test "L2 #1291 session_control restore refuses an unresolvable METACODES_HOME before decoding the checkpoint" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = try rootPath(&tmp, &root_buffer);
+    const workspace_home = try std.fs.path.join(a, &.{ tmp_root, "home" });
+    defer a.free(workspace_home);
+    const workspace_root = try std.fs.path.join(a, &.{ tmp_root, "work" });
+    defer a.free(workspace_root);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_home);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_root);
+    var home_env = try EnvOverride.set("METACODES_HOME", "relative-metacodes-home");
+    defer home_env.restore();
+    var sessions_env = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+    defer sessions_env.restore();
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    abi.runtime_settings.resetForTest();
+    defer abi.runtime_settings.resetForTest();
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_V1_EXTENSIONS) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.runtime().create()(&runtime_config, null, &runtime, &diagnostic),
+    );
+    defer {
+        var destroy_diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        if (runtime) |handle| _ = api.runtime().destroy()(handle, &destroy_diagnostic);
+        api.bufferRelease()(&destroy_diagnostic);
+    }
+
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView("http://127.0.0.1:9");
+    host.workspace_root = sdk.bytesView(workspace_root);
+    host.workspace_home = sdk.bytesView(workspace_home);
+    var source = std.mem.zeroes(wire.CheckpointSourceV1);
+    source.struct_size = @sizeOf(wire.CheckpointSourceV1);
+    var limits = std.mem.zeroes(wire.CheckpointLimitsV1);
+    limits.struct_size = @sizeOf(wire.CheckpointLimitsV1);
+    var restore_config = std.mem.zeroes(wire.SessionRestoreConfigV1);
+    restore_config.struct_size = @sizeOf(wire.SessionRestoreConfigV1);
+    restore_config.host = &host;
+    restore_config.source = &source;
+    restore_config.limits = &limits;
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    var session: ?*wire.SessionHandle = null;
+    var report = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&report);
+    const code = api.sessionControl().restore()(runtime, &restore_config, &callbacks, &session, &report, &diagnostic);
+    const message = try sdk.borrowedBytes(.{ .ptr = diagnostic.ptr, .len = diagnostic.len });
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, code);
+    try std.testing.expect(session == null);
+    try std.testing.expect(std.mem.indexOf(u8, message, "METACODES_HOME") != null);
+    try expectWorkspaceHomeEmpty(workspace_home);
+}
+
+test "L2 #1291 RuntimeSettingsV1.state_dir wins over METACODES_HOME, absolute or relative, and is never refused" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = try rootPath(&tmp, &root_buffer);
+    const state_dir = try std.fs.path.join(a, &.{ tmp_root, "state" });
+    defer a.free(state_dir);
+    const product_root = try std.fs.path.join(a, &.{ tmp_root, "product" });
+    defer a.free(product_root);
+    const workspace_home = try std.fs.path.join(a, &.{ tmp_root, "home" });
+    defer a.free(workspace_home);
+    const workspace_root = try std.fs.path.join(a, &.{ tmp_root, "work" });
+    defer a.free(workspace_root);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_home);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_root);
+    var sessions_env = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+    defer sessions_env.restore();
+
+    const cases = [_][]const u8{ "relative-metacodes-home", product_root };
+    for (cases) |metacodes_home| {
+        const home_z = try a.dupeZ(u8, metacodes_home);
+        defer a.free(home_z);
+        var home_env = try EnvOverride.set("METACODES_HOME", home_z);
+        defer home_env.restore();
+        core.util_state_root.resetForTest();
+        abi.runtime_settings.resetForTest();
+
+        const sid = try runSessionSpillingArtifact(a, workspace_root, workspace_home, state_dir);
+        defer a.free(sid);
+        const state_artifacts = try std.fs.path.join(a, &.{ state_dir, "agentcore", "sessions", sid, "tool-results", "sha256" });
+        defer a.free(state_artifacts);
+        try std.testing.expect(pathExists(state_artifacts));
+        try expectWorkspaceHomeEmpty(workspace_home);
+        try expectDirMissingOrEmpty(product_root);
+    }
+    core.util_state_root.resetForTest();
+    abi.runtime_settings.resetForTest();
 }
 
 test "L2 public MCP catalog preserves heterogeneous multi-server tool windows" {
