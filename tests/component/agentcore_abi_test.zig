@@ -3580,6 +3580,196 @@ test "L2 Revision 12 public MCP connector streams 17MiB response into recoverabl
     try std.testing.expect(std.mem.indexOf(u8, body, "jsonrpc") == null);
 }
 
+fn runSessionSpillingArtifact(a: std.mem.Allocator, workspace_root: []const u8, workspace_home: []const u8) ![]u8 {
+    var provider_bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE };
+    var provider = try harness.MockServer.startCassette(&provider_bodies, 0);
+    defer provider.stop();
+    const base_url = try provider.urlOwned(a);
+    defer a.free(base_url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse
+        return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    var mcp_probe = PublicMcpProbe{ .successful_call_padding_bytes = 256 * 1024 };
+    var mcp_server = std.mem.zeroes(wire.McpServerV1);
+    mcp_server.struct_size = @sizeOf(wire.McpServerV1);
+    mcp_server.transport_code = wire.MCP_TRANSPORT_STDIO;
+    mcp_server.negotiation_policy_code = wire.MCP_NEGOTIATION_AUTO;
+    mcp_server.server_binding_identity = [_]u8{0x91} ** 32;
+    mcp_server.configuration_fingerprint = mcp_server.server_binding_identity;
+    mcp_server.namespace = sdk.bytesView("artifactmcp");
+    mcp_server.client_name = sdk.bytesView("agentcore-component-test");
+    mcp_server.client_version = sdk.bytesView("1291");
+    mcp_server.timeout_ms = 1000;
+    mcp_server.connector = mcp_probe.connector();
+    const servers = [_]wire.McpServerV1{mcp_server};
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.mcp_servers = &servers;
+    runtime_config.mcp_server_count = servers.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    var session: ?*wire.SessionHandle = null;
+    defer {
+        if (session) |handle| _ = api.session().destroy()(handle, &diagnostic);
+        if (runtime) |handle| _ = api.runtime().destroy()(handle, &diagnostic);
+    }
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.runtime().create()(&runtime_config, null, &runtime, &diagnostic),
+    );
+    var generation: u64 = 0;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.mcp().refresh()(runtime, &generation, &diagnostic),
+    );
+
+    var selector = std.mem.zeroes(wire.McpSelectorV1);
+    selector.struct_size = @sizeOf(wire.McpSelectorV1);
+    selector.server_binding_identity = mcp_server.server_binding_identity;
+    selector.tool_name = sdk.bytesView("weather");
+    const selectors = [_]wire.McpSelectorV1{selector};
+    var selection = std.mem.zeroes(wire.McpSelectionV1);
+    selection.struct_size = @sizeOf(wire.McpSelectionV1);
+    selection.selectors = &selectors;
+    selection.selector_count = selectors.len;
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(base_url);
+    host.workspace_root = sdk.bytesView(workspace_root);
+    host.workspace_home = sdk.bytesView(workspace_home);
+    host.mcp_selection = &selection;
+    var create_config = sessionCreateConfig(&host, "test-model");
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.on_event = acceptEvent;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.session().create()(runtime, &create_config, &callbacks, &session, &diagnostic),
+    );
+
+    var description = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&description);
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.sessionControl().describe()(session, &description, &diagnostic),
+    );
+    const decoded = try sdk.decodeSessionDescription(a, try sdk.borrowedBytes(.{
+        .ptr = description.ptr,
+        .len = description.len,
+    }));
+    defer decoded.deinit();
+    const sid = try a.dupe(u8, decoded.value.session_id);
+    errdefer a.free(sid);
+    const model_name = decoded.value.mcp.tools[0].model_name;
+    const tool_sse = try std.fmt.allocPrint(
+        a,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"msg_artifact_root\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{{\"input_tokens\":1,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"tu_artifact_root\",\"name\":\"{s}\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"city\\\":\\\"Paris\\\"}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{model_name},
+    );
+    defer a.free(tool_sse);
+    provider_bodies[0] = tool_sse;
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 2;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(
+        session,
+        1,
+        sdk.bytesView("call the MCP weather Tool"),
+        &options,
+        &result,
+        &diagnostic,
+    ));
+    try std.testing.expectEqual(@as(u32, 1), result.tool_calls);
+    return sid;
+}
+
+fn expectWorkspaceHomeEmpty(workspace_home: []const u8) !void {
+    var home_dir = try std.Io.Dir.openDirAbsolute(std.testing.io, workspace_home, .{ .iterate = true });
+    defer home_dir.close(std.testing.io);
+    var home_entries = home_dir.iterate();
+    if (try home_entries.next(std.testing.io)) |entry| try std.testing.expectEqualStrings("", entry.name);
+}
+
+test "L2 #1291 METACODES_HOME without RuntimeSettingsV1.state_dir keeps every per-Session file under it, none under workspace_home" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = try rootPath(&tmp, &root_buffer);
+    const product_root = try std.fs.path.join(a, &.{ tmp_root, "product" });
+    defer a.free(product_root);
+    const workspace_home = try std.fs.path.join(a, &.{ tmp_root, "home" });
+    defer a.free(workspace_home);
+    const workspace_root = try std.fs.path.join(a, &.{ tmp_root, "work" });
+    defer a.free(workspace_root);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_home);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_root);
+    const product_z = try a.dupeZ(u8, product_root);
+    defer a.free(product_z);
+    var home_env = try EnvOverride.set("METACODES_HOME", product_z);
+    defer home_env.restore();
+    var sessions_env = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+    defer sessions_env.restore();
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    abi.runtime_settings.resetForTest();
+    defer abi.runtime_settings.resetForTest();
+
+    const sid = try runSessionSpillingArtifact(a, workspace_root, workspace_home);
+    defer a.free(sid);
+
+    try expectWorkspaceHomeEmpty(workspace_home);
+    const product_artifacts = try std.fs.path.join(a, &.{ product_root, "agentcore", "sessions", sid, "tool-results", "sha256" });
+    defer a.free(product_artifacts);
+    try std.testing.expect(pathExists(product_artifacts));
+}
+
+test "L2 #1291 without METACODES_HOME or state_dir per-Session files stay under <workspace_home>/.metacodes" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = try rootPath(&tmp, &root_buffer);
+    const workspace_home = try std.fs.path.join(a, &.{ tmp_root, "home" });
+    defer a.free(workspace_home);
+    const workspace_root = try std.fs.path.join(a, &.{ tmp_root, "work" });
+    defer a.free(workspace_root);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_home);
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, workspace_root);
+    var home_env = try EnvOverride.clear("METACODES_HOME");
+    defer home_env.restore();
+    var sessions_env = try EnvOverride.clear("METACODES_SESSIONS_DIR");
+    defer sessions_env.restore();
+    core.util_state_root.resetForTest();
+    defer core.util_state_root.resetForTest();
+    abi.runtime_settings.resetForTest();
+    defer abi.runtime_settings.resetForTest();
+
+    const sid = try runSessionSpillingArtifact(a, workspace_root, workspace_home);
+    defer a.free(sid);
+
+    const legacy_artifacts = try std.fs.path.join(a, &.{ workspace_home, ".metacodes", "agentcore", "sessions", sid, "tool-results", "sha256" });
+    defer a.free(legacy_artifacts);
+    try std.testing.expect(pathExists(legacy_artifacts));
+    if (core.util_state_root.resolve()) |process_root| {
+        const process_artifacts = try std.fs.path.join(a, &.{ process_root.path, "agentcore", "sessions", sid });
+        defer a.free(process_artifacts);
+        try std.testing.expect(!pathExists(process_artifacts));
+    } else |_| {}
+}
+
 test "L2 public MCP catalog preserves heterogeneous multi-server tool windows" {
     const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse
         return error.MissingApi;

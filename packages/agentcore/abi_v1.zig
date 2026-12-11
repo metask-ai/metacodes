@@ -7684,6 +7684,13 @@ fn usesMetaskGateway(base_url: ?[]const u8) bool {
     return @import("metacodes-ai").api.metask_oauth.usesGateway(allocator, root.path, base_url);
 }
 
+fn sessionStateRoot(state_dir: []const u8) []const u8 {
+    if (state_dir.len != 0) return state_dir;
+    if (@import("platform").paths.metacodesHomeEnv() == null) return "";
+    const resolved = core.state_root.resolve() catch return "";
+    return resolved.path;
+}
+
 /// Construct a facade only from canonical, already-bounded inputs. The caller
 /// retains `skill_binding` on failure and transfers it on success.
 fn buildAbiSession(
@@ -7826,7 +7833,7 @@ fn buildAbiSession(
         config.protocol_kind_code,
     ) orelse return error.InvalidProviderProtocol;
     var workspace = config.workspace;
-    if (workspace.state_root.len == 0) workspace.state_root = runtime_settings.stateDirectoryOverride();
+    if (workspace.state_root.len == 0) workspace.state_root = sessionStateRoot(runtime_settings.stateDirectoryOverride());
     const core_config = core.agent_session.SessionConfig{
         .provider_kind = config.provider_kind,
         .openai_protocol = openai_protocol,
