@@ -24174,6 +24174,11 @@ const TeamworkHost = struct {
     repo: []const u8,
 
     fn init(self: *TeamworkHost, fixture: *AuthFixture, home_tmp: *std.testing.TmpDir) !void {
+        const callbacks = eventCallbacks(null, acceptEvent);
+        return self.initWithCallbacks(fixture, home_tmp, &callbacks);
+    }
+
+    fn initWithCallbacks(self: *TeamworkHost, fixture: *AuthFixture, home_tmp: *std.testing.TmpDir, callbacks: *const wire.SessionCallbacksV1) !void {
         const arena = fixture.arena();
         const state = fixture.settings.root;
         var home_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -24213,8 +24218,7 @@ const TeamworkHost = struct {
         host_config.workspace_root = sdk.bytesView(repo);
         host_config.workspace_home = sdk.bytesView(home);
         var config_view = sessionCreateConfig(&host_config, "test-model");
-        const callbacks = eventCallbacks(null, acceptEvent);
-        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(self.runtime, &config_view, &callbacks, &self.session, &diagnostic));
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(self.runtime, &config_view, callbacks, &self.session, &diagnostic));
     }
 
     fn deinit(self: *TeamworkHost) void {
@@ -24257,6 +24261,81 @@ const TeamworkHost = struct {
 fn pathExists(path: []const u8) bool {
     std.Io.Dir.cwd().access(std.testing.io, path, .{}) catch return false;
     return true;
+}
+
+const TeamworkProgressProbe = struct {
+    owner: std.Thread.Id,
+    polling: bool = false,
+    run_id: []const u8 = "",
+    interviews: usize = 0,
+    snapshots: usize = 0,
+    changes: usize = 0,
+
+    fn event(raw: ?*anyopaque, run: ?*const wire.RunContextV1, input: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        if (std.Thread.getCurrentId() != self.owner or run != null) return wire.EVENT_FATAL;
+        const json = sdk.borrowedBytes(input) catch return wire.EVENT_FATAL;
+        const decoded = sdk.decodeCoreEvent(std.heap.c_allocator, json) catch return wire.EVENT_FATAL;
+        defer decoded.deinit();
+        if (decoded.value != .known) return wire.EVENT_FATAL;
+        switch (decoded.value.known) {
+            .teamwork_snapshot => |snapshot| {
+                if (!self.polling or self.snapshots != 0 or self.changes != 0 or
+                    !std.mem.eql(u8, snapshot.run_id, self.run_id) or !std.mem.eql(u8, snapshot.phase, "approved")) return wire.EVENT_FATAL;
+                self.snapshots += 1;
+            },
+            .teamwork_event => |change| {
+                if (!std.mem.eql(u8, change.snapshot.run_id, self.run_id)) return wire.EVENT_FATAL;
+                if (std.mem.eql(u8, change.snapshot.phase, "interviewing")) {
+                    if (self.polling) return wire.EVENT_FATAL;
+                    self.interviews += 1;
+                } else {
+                    if (!self.polling or self.snapshots != 1) return wire.EVENT_FATAL;
+                    self.changes += 1;
+                }
+            },
+            else => {},
+        }
+        return wire.EVENT_CONTINUE;
+    }
+};
+
+test "L2 teamwork observations: interview calls back synchronously and poll delivers the initial snapshot before background changes" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var home_tmp = std.testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    var probe: TeamworkProgressProbe = .{ .owner = std.Thread.getCurrentId() };
+    var callbacks = eventCallbacks(&probe, TeamworkProgressProbe.event);
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+    var host: TeamworkHost = undefined;
+    try host.initWithCallbacks(&fixture, &home_tmp, &callbacks);
+    defer host.deinit();
+    const teamwork = fixture.api.teamwork();
+    const prepared = try host.call(teamwork.prepare(), "{\"request\":\"Add feature.txt\"}");
+    if (prepared.code != wire.STATUS_OK and std.mem.indexOf(u8, prepared.json, "teamwork_unavailable") != null) return error.SkipZigTest;
+    probe.run_id = (try expectProviderOk(&fixture, prepared)).get("run_id").?.string;
+    const arena = fixture.arena();
+    const request = try std.json.Stringify.valueAlloc(arena, .{ .run_id = probe.run_id }, .{});
+    _ = try expectProviderOk(&fixture, try host.call(teamwork.interview(), request));
+    try std.testing.expect(probe.interviews > 0);
+    const approve = try std.json.Stringify.valueAlloc(arena, .{ .run_id = probe.run_id, .decision = "approve" }, .{});
+    _ = try expectProviderOk(&fixture, try host.call(teamwork.start(), approve));
+    try std.testing.expectEqual(@as(usize, 0), probe.snapshots);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    const deadline = core.util_time.nowMs() + 10_000;
+    while (probe.changes == 0 and core.util_time.nowMs() < deadline) {
+        probe.polling = true;
+        const status = fixture.api.sessionControl().pollEvents()(host.session, &diagnostic);
+        probe.polling = false;
+        try std.testing.expectEqual(wire.STATUS_OK, status);
+        if (probe.changes == 0) sync.sleepMs(10);
+    }
+    try std.testing.expectEqual(@as(usize, 1), probe.snapshots);
+    try std.testing.expect(probe.changes > 0);
 }
 
 test "L2 teamwork prepare: replacing an interviewed proposal settles the abandoned interviewer" {
@@ -24362,7 +24441,10 @@ test "L2 teamwork prepare: a skip-interview request needs no interviewer, and a 
     var home_tmp = std.testing.tmpDir(.{});
     defer home_tmp.cleanup();
     var host: TeamworkHost = undefined;
-    try host.init(&fixture, &home_tmp);
+    var probe: TeamworkProgressProbe = .{ .owner = std.Thread.getCurrentId() };
+    var extended = eventCallbacks(&probe, TeamworkProgressProbe.event);
+    extended.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+    try host.initWithCallbacks(&fixture, &home_tmp, &extended);
     defer host.deinit();
     const teamwork = fixture.api.teamwork();
     const arena = fixture.arena();
@@ -24372,11 +24454,21 @@ test "L2 teamwork prepare: a skip-interview request needs no interviewer, and a 
     const prepared = try expectProviderOk(&fixture, first);
     try std.testing.expect(prepared.get("skip_interview").?.bool);
     const run_id = try arena.dupe(u8, prepared.get("run_id").?.string);
+    probe.run_id = run_id;
     const drafted = try expectProviderOk(&fixture, try host.call(teamwork.interview(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\"}}", .{run_id})));
     try std.testing.expectEqualStrings("Add feature.txt", drafted.get("proposal").?.string);
     try std.testing.expect(!pathExists(try host.runPath(run_id, "seats/interviewer-1")));
     const started = try expectProviderOk(&fixture, try host.call(teamwork.start(), try std.fmt.allocPrint(arena, "{{\"run_id\":\"{s}\",\"decision\":\"approve\"}}", .{run_id})));
     try std.testing.expectEqualStrings("started", started.get("outcome").?.string);
+    try std.testing.expectEqual(@as(usize, 0), probe.interviews);
+    try std.testing.expectEqual(@as(usize, 0), probe.snapshots);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.jobs().stopAll()(host.session, &diagnostic));
+    probe.polling = true;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().pollEvents()(host.session, &diagnostic));
+    probe.polling = false;
+    try std.testing.expectEqual(@as(usize, 1), probe.snapshots);
     const saved = try std.json.parseFromSliceLeaky(std.json.Value, arena, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try host.runPath(run_id, "run.json"), arena, .limited(1 << 20)), .{});
     try std.testing.expectEqualStrings("skip_interview", saved.object.get("request_source").?.string);
 

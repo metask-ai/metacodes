@@ -601,7 +601,8 @@ pub const CoreEvent = union(enum) {
         name: []const u8,
     },
     stream_done,
-    teamwork_progress: struct {
+    teamwork_snapshot: TeamworkSnapshot,
+    teamwork_event: struct {
         change: struct { kind: []const u8, seat: ?[]const u8 = null, from: ?[]const u8, to: []const u8 },
         snapshot: TeamworkSnapshot,
     },
@@ -2117,7 +2118,8 @@ test "CoreEvent decoder covers every ABI v1 tag" {
         "{\"goal_updated\":{\"id\":\"0123456789abcdef01234567\",\"objective\":\"ship it\",\"status\":\"budget_limited\",\"token_budget\":100,\"tokens_used\":120,\"time_used_ms\":5,\"created_at_ms\":1,\"updated_at_ms\":2}}",
         "{\"notification\":{\"message\":\"done\"}}",
         "{\"stream_done\":{}}",
-        "{\"teamwork_progress\":{\"change\":{\"kind\":\"phase\",\"from\":\"approved\",\"to\":\"implementing\"},\"snapshot\":{\"run_id\":\"run-7\",\"goal\":\"Add feature.txt\",\"phase\":\"implementing\",\"done\":0,\"total\":0,\"seats\":[],\"budget\":{\"cap_usd\":5,\"spent_usd\":0},\"audit\":{\"used\":0,\"max\":2,\"last\":null},\"candidates\":[]}}}",
+        "{\"teamwork_snapshot\":{\"run_id\":\"run-7\",\"goal\":\"Add feature.txt\",\"phase\":\"implementing\",\"done\":0,\"total\":0,\"seats\":[],\"budget\":{\"cap_usd\":5,\"spent_usd\":0},\"audit\":{\"used\":0,\"max\":2,\"last\":null},\"candidates\":[]}}",
+        "{\"teamwork_event\":{\"change\":{\"kind\":\"phase\",\"from\":\"approved\",\"to\":\"implementing\"},\"snapshot\":{\"run_id\":\"run-7\",\"goal\":\"Add feature.txt\",\"phase\":\"implementing\",\"done\":0,\"total\":0,\"seats\":[],\"budget\":{\"cap_usd\":5,\"spent_usd\":0},\"audit\":{\"used\":0,\"max\":2,\"last\":null},\"candidates\":[]}}}",
         "{\"stream_begin\":null}",
         "{\"set_current_tool\":{\"name\":\"Read\"}}",
         "{\"clear_current_tool\":null}",

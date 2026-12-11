@@ -1971,7 +1971,46 @@ const AbiSession = struct {
         self.facade_poisoned.store(true, .release);
     }
 
+    fn deliverTeamwork(self: *AbiSession, json: []const u8) error{CallbackFailed}!void {
+        const callback = self.callbacks.on_event orelse return;
+        self.core_session.callback_mutex.lock();
+        defer self.core_session.callback_mutex.unlock();
+        if (self.facade_poisoned.load(.acquire)) return error.CallbackFailed;
+        if (callback(self.callbacks.ctx, null, view(json)) != wire.EVENT_CONTINUE)
+            return error.CallbackFailed;
+    }
+
+    fn interviewProgress(raw: *anyopaque, observation: teamwork_session.progress.Observation) teamwork_session.progress.ObservationSink.Error!void {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        if (self.facade_poisoned.load(.acquire)) return error.CallbackFailed;
+        errdefer |err| {
+            const status: u32 = if (err == error.OutOfMemory) wire.STATUS_OUT_OF_MEMORY else wire.STATUS_CALLBACK_FAILED;
+            self.recordCallbackStatus(status);
+            self.teamwork.observation_status = status;
+            self.facade_poisoned.store(true, .release);
+            self.teamwork.abort.abort(.user_ctrl_c);
+        }
+        const json = stringifyJson(allocator, observation) catch return error.OutOfMemory;
+        defer allocator.free(json);
+        try self.deliverTeamwork(json);
+    }
+
+    fn backgroundProgress(raw: *anyopaque, observation: teamwork_session.progress.Observation) teamwork_session.progress.ObservationSink.Error!void {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        const json = stringifyJson(allocator, observation) catch {
+            self.teamwork.pending.fail(error.OutOfMemory);
+            return error.OutOfMemory;
+        };
+        errdefer allocator.free(json);
+        try self.teamwork.pending.append(observation.runId(), json);
+    }
+
     fn pollEvents(self: *AbiSession) !void {
+        if (self.teamwork.observers != null) {
+            var items = try self.teamwork.pending.take();
+            defer teamwork_session.ProgressQueue.release(&items);
+            for (items.items) |item| try self.deliverTeamwork(item.json);
+        }
         var ledger = try self.core_session.tasks.snapshotLedger(allocator);
         defer ledger.deinit();
         const encoded = try std.json.Stringify.valueAlloc(allocator, ledger.tasks, .{});
@@ -9288,6 +9327,7 @@ fn sessionPollEvents(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV
     if ((self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) == 0) return wire.STATUS_OK;
     self.pollEvents() catch |err| {
         if (err == error.OutOfMemory) self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
+        if (err == error.ResourceLimit) self.recordCallbackStatus(wire.STATUS_RESOURCE_LIMIT);
         return self.failOnRecordedCallbackFailure(out_error);
     };
     return wire.STATUS_OK;
@@ -9305,7 +9345,7 @@ fn sessionStopBackground(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBy
     defer self.finishMutation();
     self.core_session.stopBackgroundWork() catch |err|
         return failError(if (err == error.SessionBusy) wire.STATUS_BUSY else wire.STATUS_INVALID_STATE, err, out_error);
-    self.teamwork.deinit();
+    self.teamwork.stopBackground();
     return wire.STATUS_OK;
 }
 
@@ -10785,6 +10825,14 @@ fn teamworkPrepare(self: *AbiSession, request: []const u8, failure: *auth_login.
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    if (self.teamwork.observers == null and self.core_session.runtime.preview.teamwork and
+        self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS != 0)
+    {
+        self.teamwork.observers = .{
+            .interview = .{ .ctx = self, .publish = AbiSession.interviewProgress },
+            .background = .{ .ctx = self, .publish = AbiSession.backgroundProgress },
+        };
+    }
     return teamwork_session.prepare(self.core_session, &self.teamwork, request, failure);
 }
 

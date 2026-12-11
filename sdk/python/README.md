@@ -75,6 +75,11 @@ for event in session.stream("Fix the failing test"):
         print(payload, end="", flush=True)
 ```
 
+With teamwork preview and `extended_events=True`, the Session's `on_event`
+listener can redraw a board from `event["teamwork_snapshot"]` on startup or
+`event["teamwork_event"]["snapshot"]` after a change. Call
+`session.poll_events()` while idle to deliver worker changes in order.
+
 `session.run(prompt, on_event=callback)` delivers the same events to a
 callback. `RunResult.text` is the final answer rebuilt from the
 `output_segment_*` events (commentary and discarded output are excluded); the

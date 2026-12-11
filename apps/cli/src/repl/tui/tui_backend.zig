@@ -451,7 +451,7 @@ pub const TuiBackend = struct {
             .stream_done => self.endStream(),
             .run_state => |state| self.noteRunState(state),
             .progress, .usage, .file_changes, .thinking_discarded, .input_adopted, .model_error, .permission_provenance, .prompt_manifest, .goal_updated, .notification => {},
-            .stream_begin, .ui_request_pending, .ui_request_resolved, .config_changed, .session_lifecycle, .agent_lifecycle, .tasks_changed, .teamwork_progress => {},
+            .stream_begin, .ui_request_pending, .ui_request_resolved, .config_changed, .session_lifecycle, .agent_lifecycle, .tasks_changed, .teamwork_snapshot, .teamwork_event => {},
             .diag_turn_begin, .diag_turn_end, .diag_model_request, .diag_compact_request, .diag_compact_begin, .diag_compact_end, .diag_tool_stage, .diag_breaker_tripped, .diag_cache_break, .diag_continuation, .context_projection, .policy_decision, .diag_run_end => {},
         }
     }

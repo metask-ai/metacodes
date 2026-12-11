@@ -120,6 +120,34 @@ pub const Event = struct {
     snapshot: Snapshot,
 };
 
+pub const Observation = union(enum) {
+    teamwork_snapshot: Snapshot,
+    teamwork_event: Event,
+
+    pub fn runId(self: Observation) types.RunId {
+        return switch (self) {
+            .teamwork_snapshot => |snapshot| snapshot.run_id,
+            .teamwork_event => |event| event.snapshot.run_id,
+        };
+    }
+};
+
+pub const ObservationSink = struct {
+    ctx: *anyopaque,
+    publish: *const fn (*anyopaque, Observation) Error!void,
+
+    pub const Error = error{ OutOfMemory, ResourceLimit, CallbackFailed };
+
+    pub fn changes(self: *ObservationSink) Observer {
+        return .{ .ctx = self, .notifyFn = change };
+    }
+
+    fn change(ctx: *anyopaque, event: *const Event) void {
+        const self: *ObservationSink = @ptrCast(@alignCast(ctx));
+        self.publish(self.ctx, .{ .teamwork_event = event.* }) catch return;
+    }
+};
+
 pub const Observer = struct {
     ctx: *anyopaque,
     notifyFn: *const fn (ctx: *anyopaque, event: *const Event) void,

@@ -6317,6 +6317,15 @@ metacodes-core.teamwork_progress.Change.jsonStringify: fn jsonStringify(self: Ch
 metacodes-core.teamwork_progress.Event: struct
 metacodes-core.teamwork_progress.Event.change: Change
 metacodes-core.teamwork_progress.Event.snapshot: Snapshot
+metacodes-core.teamwork_progress.Observation: union(enum)
+metacodes-core.teamwork_progress.Observation.teamwork_snapshot: Snapshot
+metacodes-core.teamwork_progress.Observation.teamwork_event: Event
+metacodes-core.teamwork_progress.Observation.runId: fn runId(self: Observation) types.RunId
+metacodes-core.teamwork_progress.ObservationSink: struct
+metacodes-core.teamwork_progress.ObservationSink.ctx: *anyopaque
+metacodes-core.teamwork_progress.ObservationSink.publish: *const fn (*anyopaque, Observation) Error!void
+metacodes-core.teamwork_progress.ObservationSink.Error: const = error{ OutOfMemory, ResourceLimit, CallbackFailed }
+metacodes-core.teamwork_progress.ObservationSink.changes: fn changes(self: *ObservationSink) Observer
 metacodes-core.teamwork_progress.Observer: struct
 metacodes-core.teamwork_progress.Observer.ctx: *anyopaque
 metacodes-core.teamwork_progress.Observer.notifyFn: *const fn (ctx: *anyopaque, event: *const Event) void
