@@ -42,6 +42,7 @@ const log = @import("metacodes-base").util.log;
 const time = @import("metacodes-base").util.time;
 const server_mod = @import("../web/server.zig");
 const submission_mod = @import("../web/submission.zig");
+const wire = @import("metacodes-internal").core.protocol.wire;
 const SessionView = server_mod.SessionView;
 const Lease = server_mod.Lease;
 
@@ -272,12 +273,23 @@ pub const UdsServer = struct {
             // (which `declareCapabilities` also journals, so every attached reader sees
             // the declaration take effect) or `capabilities_refused`. A refused frame
             // installs nothing.
-            const reply = sv.web_backend.capabilityReply(line) catch {
-                _ = self.writeLine(conn, "{\"ok\":false,\"error\":\"out of memory\"}");
-                return false;
+            const accepted = sv.web_backend.declareCapabilities(line) catch |err| switch (err) {
+                error.OutOfMemory => {
+                    _ = self.writeLine(conn, "{\"ok\":false,\"error\":\"out of memory\"}");
+                    return false;
+                },
+                else => |refusal| {
+                    const refused = wire.writeCapabilitiesRefused(self.allocator, refusal) catch {
+                        _ = self.writeLine(conn, "{\"ok\":false,\"error\":\"out of memory\"}");
+                        return false;
+                    };
+                    defer self.allocator.free(refused);
+                    _ = self.writeLine(conn, refused);
+                    return false;
+                },
             };
-            defer sv.web_backend.allocator.free(reply.line);
-            _ = self.writeLine(conn, reply.line);
+            defer sv.web_backend.allocator.free(accepted);
+            _ = self.writeLine(conn, accepted);
             return false;
         }
         if (std.mem.eql(u8, op, "attach")) {

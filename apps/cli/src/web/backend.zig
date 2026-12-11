@@ -164,16 +164,6 @@ pub const WebBackend = struct {
         return reply;
     }
 
-    pub const CapabilityReply = struct { accepted: bool, line: []u8 };
-
-    pub fn capabilityReply(self: *WebBackend, frame: []const u8) error{OutOfMemory}!CapabilityReply {
-        const line = self.declareCapabilities(frame) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => |reason| return .{ .accepted = false, .line = try wire.writeCapabilitiesRefused(self.allocator, reason) },
-        };
-        return .{ .accepted = true, .line = line };
-    }
-
     /// GET /state:当前生效的 capabilities_accepted 行(owned by allocator),未声明 → null。
     pub fn acceptedCapabilities(self: *WebBackend, allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
         return self.capabilities.acceptedLine(allocator);
