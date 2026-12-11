@@ -855,7 +855,7 @@ const Cli = struct {
             w.print("{s}", .{provider.id}) catch {};
             if (!std.mem.eql(u8, provider.display_name, provider.id)) w.print("  {s}", .{provider.display_name}) catch {};
             if (provider.subscription_plan) w.print("  (subscription plan)", .{}) catch {};
-            if (!provider.enabled) w.print("  (disabled: /providers enable {s})", .{provider.id}) catch {};
+            if (!provider.enabled) w.print("  (disabled)", .{}) catch {};
             w.print("\n", .{}) catch {};
             for (provider.channels) |channel| {
                 const protocol = if (channel.routes.len > 0) channel.routes[0].protocol else "";
@@ -916,7 +916,7 @@ const Cli = struct {
                         return 2;
                     },
                     .builtin_id => {
-                        std.debug.print("error: {s} is a provider metacodes ships and cannot be removed. `/providers disable {s}` hides it; `{s} logout --provider {s}` forgets its key.\n", .{ refusal.builtin orelse id, id, self.command, id });
+                        std.debug.print("error: {s} is a provider metacodes ships and cannot be removed. `{s} logout --provider {s}` forgets its key.\n", .{ refusal.builtin orelse id, self.command, id });
                         return 2;
                     },
                     .not_configured => {
