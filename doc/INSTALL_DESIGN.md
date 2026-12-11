@@ -240,13 +240,20 @@ For a 0.16 default install (default prefix, record `state_root` `state`, no
   runs, and the settings, sign-in and sessions stay in `<prefix>/state`
   until a rerun of the script moves them.
 
-An isolated 0.16 install (another prefix, a `--dev` install, or the default
-prefix under another launcher name) gets neither `--shared-state` nor a
-`--state-dir`, so both paths keep `state`. `metacodes update` has no prefix
-or launcher-name flag, and its `--state-dir` only reaches the TinyKG repin
-(`update.zig:764`), not `install --upgrade` (`update.zig:461`), so it cannot
-name or record a root. Only the installer's `--state-dir` (`-StateDir` on
-Windows) names and records one.
+An isolated 0.16 install gets neither `--shared-state` nor a `--state-dir`,
+so both paths keep `state`. On macOS/Linux that is an install with another
+prefix, a `--dev` install, or the default prefix under another launcher name
+(`scripts/install.sh:577-580`). On Windows it is an install with another
+prefix: `scripts/install.ps1:191-194` checks only the prefix and the launcher
+name does not matter, and the script has no `--dev`.
+
+`metacodes update` has no prefix or launcher-name flag. A leading
+`--state-dir` (`metacodes --state-dir <dir> update`, read by
+`main.zig:665`) only reaches the TinyKG repin (`update.zig:764`), not
+`install --upgrade` (`update.zig:461`), so it cannot name or record a root,
+and a `--state-dir` placed after `update` is an unknown argument
+(`main.zig:661`). Only the installer's `--state-dir`
+(`-StateDir` on Windows) names and records one.
 
 CI runs both scripts on the verified release unit, and
 release.yml on the archives it publishes. For an isolated install with no
