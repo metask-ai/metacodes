@@ -457,7 +457,15 @@ def _selection_note(domains, modules):
     return note + (f",用例文件 {','.join(modules)}" if modules else "")
 
 
+def reset_inherited_ignores():
+    for name, handler in (("SIGINT", signal.default_int_handler), ("SIGHUP", signal.SIG_DFL)):
+        sig = getattr(signal, name, None)
+        if sig is not None and signal.getsignal(sig) == signal.SIG_IGN:
+            signal.signal(sig, handler)
+
+
 def main():
+    reset_inherited_ignores()
     args = sys.argv[1:]
     bin_path = "zig-out/bin/metacodes-debug"
     kfilter = None

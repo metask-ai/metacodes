@@ -14,9 +14,11 @@
 退出码:0 = 全部通过;1 = 有断言失败(打印失败详情);2 = 运行/环境错误。
 
 用法:pty_input_box_test.py [BIN]
+      pty_input_box_test.py --self-test   (子进程启动失败的自检,不需要二进制)
 """
 import os
 import pty
+import signal
 import sys
 import time
 import select
@@ -26,18 +28,56 @@ BIN = sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/metacodes-debug"
 KEYS = "abc"  # 打字 3 个普通字符触发 3 次重画(跳动会在这阶段暴露)
 
 
-def run_capture():
-    """起 pty 跑二进制,喂键,返回捕获的原始字节。"""
+def start(program, argv, env):
     pid, fd = pty.fork()
     if pid == 0:
-        os.environ["METACODES_LOG"] = "*:warn"
-        os.environ["METACODES_NO_STARTUP_ANIMATION"] = "1"  # 只测输入框,跳过启动动画
-        os.environ["METACODES_NO_TERMINAL_SETUP_OFFER"] = "1"
         try:
-            os.execv(BIN, [BIN, "--permission", "bypassPermissions"])
-        except OSError:
-            os._exit(127)
-        os._exit(127)
+            os.environ.update(env)
+            os.execv(program, argv)
+        except BaseException as e:
+            try:
+                os.write(1, f"cannot start {program}: {e}\n".encode())
+            finally:
+                os._exit(127)
+    return pid, fd
+
+
+def read_until_closed(fd, limit):
+    out = bytearray()
+    end = time.time() + limit
+    while time.time() < end:
+        if select.select([fd], [], [], 0.1)[0]:
+            try:
+                data = os.read(fd, 4096)
+            except OSError:
+                return bytes(out), True
+            if not data:
+                return bytes(out), True
+            out.extend(data)
+    return bytes(out), False
+
+
+def test_missing_binary_reports_the_error_and_exits_127():
+    missing = "/nonexistent/metacodes-missing-binary"
+    pid, fd = start(missing, [missing], {})
+    raw, closed = read_until_closed(fd, 10)
+    if not closed:
+        os.kill(pid, signal.SIGKILL)
+    _, status = os.waitpid(pid, 0)
+    os.close(fd)
+    text = raw.decode("utf-8", "replace")
+    assert f"cannot start {missing}: " in text, text
+    assert closed, "the terminal stayed open: a process from the failed start kept running"
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 127, status
+
+
+def run_capture():
+    """起 pty 跑二进制,喂键,返回捕获的原始字节。"""
+    pid, fd = start(BIN, [BIN, "--permission", "bypassPermissions"], {
+        "METACODES_LOG": "*:warn",
+        "METACODES_NO_STARTUP_ANIMATION": "1",  # 只测输入框,跳过启动动画
+        "METACODES_NO_TERMINAL_SETUP_OFFER": "1",
+    })
 
     out = bytearray()
 
@@ -132,4 +172,8 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--self-test"]:
+        test_missing_binary_reports_the_error_and_exits_127()
+        print("=== PTY 子进程启动失败测试 PASS ===")
+        sys.exit(0)
     sys.exit(main())

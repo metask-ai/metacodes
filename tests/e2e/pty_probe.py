@@ -4,6 +4,7 @@
 # 喂几个字符 + /exit,捕获原始 ANSI 输出,打印可读化(转义可见)供核查跳动。
 import os
 import pty
+import signal
 import sys
 import time
 import select
@@ -12,15 +13,57 @@ import re
 BIN = sys.argv[1] if len(sys.argv) > 1 else "zig-out/bin/metacodes-debug"
 keys = sys.argv[2] if len(sys.argv) > 2 else "hi"
 
-def main():
+
+def start(program, argv, env):
     pid, fd = pty.fork()
     if pid == 0:
-        # 子进程:exec 二进制(继承 pty 作为 stdin/stdout/stderr → isatty 真)
-        os.environ["METACODES_LOG"] = "*:warn"
-        os.environ["METACODES_NO_STARTUP_ANIMATION"] = "1"  # 只测输入框,跳过启动动画
-        os.environ["METACODES_NO_TERMINAL_SETUP_OFFER"] = "1"
-        os.execv(BIN, [BIN, "--permission", "bypassPermissions"])
-        os._exit(127)
+        try:
+            os.environ.update(env)
+            os.execv(program, argv)
+        except BaseException as e:
+            try:
+                os.write(1, f"cannot start {program}: {e}\n".encode())
+            finally:
+                os._exit(127)
+    return pid, fd
+
+
+def read_until_closed(fd, limit):
+    out = bytearray()
+    end = time.time() + limit
+    while time.time() < end:
+        if select.select([fd], [], [], 0.1)[0]:
+            try:
+                data = os.read(fd, 4096)
+            except OSError:
+                return bytes(out), True
+            if not data:
+                return bytes(out), True
+            out.extend(data)
+    return bytes(out), False
+
+
+def test_missing_binary_reports_the_error_and_exits_127():
+    missing = "/nonexistent/metacodes-missing-binary"
+    pid, fd = start(missing, [missing], {})
+    raw, closed = read_until_closed(fd, 10)
+    if not closed:
+        os.kill(pid, signal.SIGKILL)
+    _, status = os.waitpid(pid, 0)
+    os.close(fd)
+    text = raw.decode("utf-8", "replace")
+    assert f"cannot start {missing}: " in text, text
+    assert closed, "the terminal stayed open: a process from the failed start kept running"
+    assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 127, status
+
+
+def main():
+    # 子进程:exec 二进制(继承 pty 作为 stdin/stdout/stderr → isatty 真)
+    pid, fd = start(BIN, [BIN, "--permission", "bypassPermissions"], {
+        "METACODES_LOG": "*:warn",
+        "METACODES_NO_STARTUP_ANIMATION": "1",  # 只测输入框,跳过启动动画
+        "METACODES_NO_TERMINAL_SETUP_OFFER": "1",
+    })
 
     # 父进程:喂输入 + 收输出
     out = bytearray()
@@ -68,4 +111,9 @@ def main():
     print("footer '? for shortcuts' 次数:", raw.count(b"? for shortcuts"))
     print("含 \\x1b[2J(全屏清,应为 0):", raw.count(b"\x1b[2J"))
 
+
+if sys.argv[1:2] == ["--self-test"]:
+    test_missing_binary_reports_the_error_and_exits_127()
+    print("=== PTY 子进程启动失败测试 PASS ===")
+    sys.exit(0)
 main()

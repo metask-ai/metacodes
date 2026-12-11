@@ -51,6 +51,10 @@ TTY_SKIP_MODEL=1 python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-
 被忽略的 SIGHUP,metacodes 照 `nohup` 的语义不装处理器,关掉终端后它不退出,用例等满 15 秒才失败;
 继承到被屏蔽的 SIGCONT,程序收不到它,`fg` 之后终端留在 canonical 模式,输入框是空的。Python 自己
 在启动时忽略的 SIGPIPE、SIGXFSZ 也一并恢复默认。Windows 的 ConPTY 后端没有可继承的信号设置,不受影响。
+不经 pty 的 `subprocess.Popen`(如 `test_feedback` 的 Ctrl+C 用例)没有这层复位,所以 runner 启动时先把
+继承来的被忽略的 SIGINT、SIGHUP 改回默认(SIGINT 换成 Python 的 `default_int_handler`,runner 自己的
+Ctrl+C 仍是 KeyboardInterrupt),之后起的子进程都继承默认。要忽略这些信号的用例自己显式设置忽略
+(`test_run_lease` 的 `nohup` 用例即如此)。
 
 自检在 `cases/test_pty_driver.py`(另有一条在 `cases/test_custom_providers.py`,查两个 `_cli`):
 它们自己起一个忽略并屏蔽了一批信号的 Python 进程,再从里面跑驱动,平时的环境下就能跑:
@@ -59,14 +63,15 @@ TTY_SKIP_MODEL=1 python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-
 python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug -k the_runner_inherited
 ```
 
-要在这样的环境里跑别的用例或整套,用同样的办法包一层(这里是忽略 SIGHUP、屏蔽 SIGCONT):
+要模拟继承来的信号处置,用同样的办法包一层(这里是忽略 SIGINT、屏蔽 SIGCONT)。runner 把 SIGINT 改回默认后,
+`test_feedback` 的 Ctrl+C 用例照样通过:
 
 ```bash
 python3 -c 'import os, signal, sys
-signal.signal(signal.SIGHUP, signal.SIG_IGN)
+signal.signal(signal.SIGINT, signal.SIG_IGN)
 signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGCONT])
 os.execvp(sys.argv[1], sys.argv[1:])' \
-  python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug -k test_terminal_compat
+  python3 tests/tty/run_tty_tests.py --bin zig-out/bin/metacodes-debug -k test_ctrl_c_while_reproduce
 ```
 
 **CI**:`.github/workflows/ci.yml` 的 `TTY (Linux)` 按上面的命令跑离线全套;`TTY (Windows)`
