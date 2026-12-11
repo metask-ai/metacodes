@@ -49,6 +49,7 @@ pub const Vendor = enum {
     mistral,
     /// OpenRouter's normalized request surface, whatever the upstream model.
     openrouter,
+    metask,
 
     pub fn parse(text: []const u8) ?Vendor {
         inline for (@typeInfo(Vendor).@"enum".fields) |field| {
@@ -123,6 +124,7 @@ test "Declaration: a route's request profile covers every model on it" {
 test "Vendor.parse accepts exactly the tag names" {
     try std.testing.expectEqual(Vendor.deepseek, Vendor.parse("deepseek").?);
     try std.testing.expectEqual(Vendor.openrouter, Vendor.parse("openrouter").?);
+    try std.testing.expectEqual(Vendor.metask, Vendor.parse("metask").?);
     try std.testing.expect(Vendor.parse("DeepSeek") == null);
     try std.testing.expect(Vendor.parse("") == null);
     inline for (@typeInfo(Vendor).@"enum".fields) |field| {

@@ -6,8 +6,8 @@
 //!
 //! ## 接入点
 //!
-//! - Provider:`packages/ai/src/provider/profiles/metask.zig`(默认路径,`https://napi.metask-ai.com`,
-//!   Anthropic messages)。环境变量 `METASK_API_KEY`。
+//! - 直连 Anthropic 兼容路由的兜底方言；Metask 网关（`packages/ai/src/provider/profiles/metask.zig`）
+//!   使用专属统一网关方言 `packages/ai/src/api/dialects/metask.zig`。
 //! - 其它厂商的 Anthropic 兼容渠道(DeepSeek、Kimi、Qwen、MiniMax、Z.AI)在各自 profile 里,
 //!   路由声明各自的方言,这几家在 Anthropic wire 上都有专属方言;没声明方言、名字也认不出
 //!   厂商的 Anthropic 路由用本方言。

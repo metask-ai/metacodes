@@ -9110,6 +9110,7 @@ metacodes-core.api_dialect.Vendor.qwen
 metacodes-core.api_dialect.Vendor.minimax
 metacodes-core.api_dialect.Vendor.mistral
 metacodes-core.api_dialect.Vendor.openrouter
+metacodes-core.api_dialect.Vendor.metask
 metacodes-core.api_dialect.Vendor.parse: fn parse(text: []const u8) ?Vendor
 metacodes-core.api_dialect.Vendor.name: fn name(self: Vendor) []const u8
 metacodes-core.api_dialect.DialectDeclaration: struct

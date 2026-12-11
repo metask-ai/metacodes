@@ -254,7 +254,9 @@ pub const OpenAIClient = struct {
         return cast(ctx).reasoning_effort;
     }
     fn pSetReasoningEffort(ctx: *anyopaque, effort: ?types.ReasoningEffort) void {
-        cast(ctx).reasoning_effort = effort;
+        const self = cast(ctx);
+        self.reasoning_effort = effort;
+        self.overrides.reasoning_effort = effort;
     }
     fn pSupports(ctx: *anyopaque, cap: provider_mod.Capability) bool {
         return cast(ctx).supportsForModel(cap, cast(ctx).model);
@@ -3592,4 +3594,24 @@ test "OpenAI direct and compat fallback omit reasoning fields for minimal while 
     try std.testing.expectEqualStrings(resp_none, resp_minimal);
     try std.testing.expect(std.mem.indexOf(u8, resp_minimal, "\"reasoning\":") == null);
     try std.testing.expect(std.mem.indexOf(u8, resp_low, "\"reasoning\":{\"effort\":\"low\"}") != null);
+}
+
+test "OpenAIClient setReasoningEffort syncs overrides.reasoning_effort across none and null" {
+    const a = std.testing.allocator;
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = OpenAIClient.init(a, io_rt.io(), "sk-loopback-test-only", "glm-5.3-flash", "http://127.0.0.1:1/v1");
+    defer client.deinit();
+    const provider = client.provider();
+    try provider.setReasoningEffort(.high);
+    const mirrored = provider.requestOverrides();
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .high), mirrored.reasoning_effort);
+    try provider.setRequestOverrides(mirrored);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .high), client.overrides.reasoning_effort);
+    try provider.setReasoningEffort(.none);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .none), client.reasoning_effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .none), client.overrides.reasoning_effort);
+    try provider.setReasoningEffort(null);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), client.reasoning_effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), client.overrides.reasoning_effort);
 }

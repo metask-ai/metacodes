@@ -53,7 +53,7 @@ const HI = [_]core.types_mod.ApiMessage{
 const STRICT_SKILL = core.api_capability_activation.STRICT_SKILL_SECTION_MARKER;
 const SKILLS_SYSTEM = "base\n\n" ++ core.api_capability_activation.SKILLS_SECTION_MARKER ++ "\n- verify: bounded review";
 
-test "L2 dialect: on the Metask gateway a child or teammate on glm-5.2 keeps GLM's dialect, not the lead's Claude entry's" {
+test "L2 dialect: on the Metask gateway a child or teammate on glm-5.2 uses the Metask dialect, not GLM inference" {
     const a = std.testing.allocator;
     var server = try harness.MockServer.startCassette(&.{ ANTHROPIC_END_TURN_SSE, ANTHROPIC_END_TURN_SSE, ANTHROPIC_END_TURN_SSE }, 0);
     defer server.stop();
@@ -71,13 +71,9 @@ test "L2 dialect: on the Metask gateway a child or teammate on glm-5.2 keeps GLM
     try std.testing.expect(outcome == .route);
     var route = outcome.route;
     defer route.deinit();
-    // Metask declares Claude on its Claude entries, not on the route: the
-    // gateway serves other vendors' models over the same wire.
-    try std.testing.expectEqual(Vendor.claude, route.dialect.model.?);
-    try std.testing.expect(route.dialect.route == null);
+    try std.testing.expectEqual(Vendor.metask, route.dialect.route.?);
+    try std.testing.expect(route.dialect.model == null);
 
-    // Child agents: a provider bound to the lead's model, the child's model
-    // per call.
     var jobs = try core.agent_job_registry.AgentJobRegistry.init(a, "metask-key", route.endpoint_url, route.request_model_id, route.transport);
     defer jobs.deinit();
     try jobs.setRoute(.{
@@ -95,14 +91,11 @@ test "L2 dialect: on the Metask gateway a child or teammate on glm-5.2 keeps GLM
     const lead_model = (server.lastRequest() orelse return error.NoRequestCaptured).body();
     try std.testing.expect(std.mem.indexOf(u8, lead_model, "\"model\":\"claude-sonnet-4-6\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, lead_model, STRICT_SKILL) == null);
-    // A child whose definition names glm-5.2: GLM's strict Skill section, as
-    // the name gave it before routes could declare.
     try drainAs(std.heap.c_allocator, child.provider(), &HI, SKILLS_SYSTEM, "glm-5.2");
     const child_glm = (server.lastRequest() orelse return error.NoRequestCaptured).body();
     try std.testing.expect(std.mem.indexOf(u8, child_glm, "\"model\":\"glm-5.2\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, child_glm, STRICT_SKILL) != null);
+    try std.testing.expect(std.mem.indexOf(u8, child_glm, STRICT_SKILL) == null);
 
-    // A teammate: its provider is bound to the teammate's own model.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -116,6 +109,49 @@ test "L2 dialect: on the Metask gateway a child or teammate on glm-5.2 keeps GLM
     try drainAs(std.heap.c_allocator, mate.provider(), &HI, SKILLS_SYSTEM, null);
     const mate_glm = (server.lastRequest() orelse return error.NoRequestCaptured).body();
     try std.testing.expect(std.mem.indexOf(u8, mate_glm, "\"model\":\"glm-5.2\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mate_glm, STRICT_SKILL) == null);
+}
+
+test "L2 dialect: a model-only declaration covers its own model and lets a child or teammate on glm-5.2 keep GLM inference" {
+    const a = std.testing.allocator;
+    var server = try harness.MockServer.startCassette(&.{ ANTHROPIC_END_TURN_SSE, ANTHROPIC_END_TURN_SSE, ANTHROPIC_END_TURN_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const model_only = core.api_dialect.DialectDeclaration{ .model = .claude };
+    var jobs = try core.agent_job_registry.AgentJobRegistry.init(a, "relay-key", url, "claude-sonnet-4-6", .anthropic);
+    defer jobs.deinit();
+    try jobs.setRoute(.{
+        .credential = .{ .fixed = "relay-key" },
+        .base_url = url,
+        .model = "claude-sonnet-4-6",
+        .provider_kind = .anthropic,
+        .openai_protocol = .chat_completions,
+        .auth_scheme = .bearer,
+        .dialect = model_only,
+    });
+    var child = try jobs.makeProvider();
+    defer child.deinit();
+    try drainAs(std.heap.c_allocator, child.provider(), &HI, SKILLS_SYSTEM, null);
+    const lead_model = (server.lastRequest() orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.indexOf(u8, lead_model, STRICT_SKILL) == null);
+    try drainAs(std.heap.c_allocator, child.provider(), &HI, SKILLS_SYSTEM, "glm-5.2");
+    const child_glm = (server.lastRequest() orelse return error.NoRequestCaptured).body();
+    try std.testing.expect(std.mem.indexOf(u8, child_glm, STRICT_SKILL) != null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    var teammates = try core.swarm_teammate.TeammateRegistry.initWithDialectResolver(a, "relay-key", url, "claude-sonnet-4-6", .anthropic, .chat_completions, root, .builtin());
+    defer teammates.deinit();
+    teammates.auth_scheme = .bearer;
+    teammates.dialect = model_only;
+    var mate = try teammates.makeProvider("glm-5.2");
+    defer mate.deinit();
+    try drainAs(std.heap.c_allocator, mate.provider(), &HI, SKILLS_SYSTEM, null);
+    const mate_glm = (server.lastRequest() orelse return error.NoRequestCaptured).body();
     try std.testing.expect(std.mem.indexOf(u8, mate_glm, STRICT_SKILL) != null);
 }
 

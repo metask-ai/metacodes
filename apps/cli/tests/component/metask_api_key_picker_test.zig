@@ -308,8 +308,8 @@ test "L2 metask api-key route: a model the gateway only switches on and off is o
 
     const captured = try sendOneTurn(app, server);
     try std.testing.expectEqualStrings("\"hy4\"", captured.jsonField("model").?);
-    try std.testing.expectEqualStrings("{\"type\":\"enabled\"}", captured.jsonField("thinking").?);
-    try std.testing.expect(captured.jsonField("output_config") == null);
+    try std.testing.expectEqualStrings("{\"type\":\"adaptive\"}", captured.jsonField("thinking").?);
+    try std.testing.expectEqualStrings("{\"effort\":\"medium\"}", captured.jsonField("output_config").?);
 }
 
 test "L2 metask api-key route: every page of a paginated /v1/models becomes the inventory" {

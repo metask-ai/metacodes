@@ -1,8 +1,7 @@
 //! Metask provider profile — the historical default path.
 //!
-//! Integration notes for the Claude models it lists live in
-//! `packages/ai/src/api/dialects/claude.zig`; other models on the gateway keep model-name
-//! inference (see `ModelEntry.dialect` below).
+//! Integration notes for the Metask gateway unified dialect live in
+//! `packages/ai/src/api/dialects/metask.zig`.
 //!
 //! Preserves today's behaviour exactly: the Anthropic messages wire protocol
 //! against `napi.metask-ai.com`, `METASK_API_KEY` as the environment alias, and
@@ -76,10 +75,6 @@ fn claudeEntry(
             .with(.reasoning, .supported)
             .with(.vision, .supported),
         .quote = claudeQuote(request_model_id),
-        // The gateway also serves other vendors' models over the same wire,
-        // so the dialect is the model's, not the route's: a model the user
-        // names that is not listed here keeps model-name inference.
-        .dialect = .claude,
     };
 }
 
@@ -93,7 +88,7 @@ const MODELS = [_]profile.ModelEntry{
 };
 
 const ROUTES = [_]profile.ProtocolRoute{
-    .{ .protocol = .anthropic_messages },
+    .{ .protocol = .anthropic_messages, .dialect = .metask },
 };
 
 const CHANNELS = [_]profile.ChannelDescriptor{.{
@@ -142,6 +137,10 @@ test "metask legacy profile keeps the historical messages route" {
         try CHANNELS[0].endpointFor(PROFILE.endpoint_policy, .anthropic_messages, null, &buffer),
     );
     try std.testing.expect(CHANNELS[0].route(.openai_chat) == null);
+    try std.testing.expectEqual(@import("../vendor.zig").Vendor.metask, ROUTES[0].dialect.?);
+    for (MODELS) |entry| {
+        try std.testing.expect(entry.dialect == null);
+    }
 }
 
 test "metask model limits come from the shared output-limit table" {
