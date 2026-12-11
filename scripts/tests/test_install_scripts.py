@@ -319,8 +319,6 @@ class InstallShTest(unittest.TestCase):
                 self.assertTrue(mirror.served("/latest"))
 
     def test_a_published_release_without_a_base_hands_no_base_to_the_unit(self):
-        """install.sh's default base is GitHub's releases page; a curl on PATH
-        sends that base to a loopback mirror, so no request leaves the machine."""
         github = "https://github.com/metask-ai/metacodes/releases"
         for sources in (True, False):
             with self.subTest(sources=sources), ReleaseMirror(self, "0.8.0", "x86_64-linux-gnu", sources) as mirror:
