@@ -6112,7 +6112,7 @@ fn replayConversation(app: *app_mod.App, allocator: std.mem.Allocator, region: *
         return;
     };
     defer snapshot.deinit();
-    replay.replayStored(allocator, .{ .region = region, .theme = &session_theme.theme, .verbose = app.config.verbose }, &snapshot) catch |err| {
+    replay.replayStored(allocator, .{ .region = region, .theme = &session_theme.theme, .verbose = app.config.verbose }, snapshot.messages) catch |err| {
         cmd_output.print("{s}(conversation not shown: {s}){s}\n", .{ session_theme.theme.dim, @errorName(err), session_theme.theme.reset });
     };
 }

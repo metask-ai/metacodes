@@ -1239,6 +1239,50 @@ test "L2 web ABI session: a configured MCP server is connected through the Sessi
     try std.testing.expect(fx.providerSaw("mcp__webmock__"));
 }
 
+test "U6 A4: /state 快照含 agent roster(attach 见已 spawn 的 agent)" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var host = try DefaultRunHost.open(fx.app, false);
+    defer host.close() catch unreachable;
+    try host.abi.publish();
+    const session = host.abi.session;
+    const original_api = session.api;
+    var jobs = original_api.jobs().raw.*;
+    jobs.list = struct {
+        fn list(_: ?*sdk.types.SessionHandle, _: sdk.types.BytesViewV1, out: ?*sdk.types.OwnedBytesV1, _: ?*sdk.types.OwnedBytesV1) callconv(.c) u32 {
+            const json = std.heap.c_allocator.dupe(u8,
+                \\{"agent":[{"id":"agent_1","agent_type":"Explore","status":"running","turns":1,"tool_calls":3,"foreground":false}]}
+            ) catch return sdk.types.STATUS_OUT_OF_MEMORY;
+            out.?.* = .{ .ptr = json.ptr, .len = json.len };
+            return sdk.types.STATUS_OK;
+        }
+    }.list;
+    var table = original_api.raw.*;
+    table.jobs = &jobs;
+    session.api = try sdk.Api.validate(&table);
+    defer session.api = original_api;
+    const wb = &host.resources.backend;
+    var inbox = cc.web_submission.SubmissionQueue.init(a);
+    defer inbox.deinit();
+    var generating = std.atomic.Value(bool).init(false);
+    var src: cc.web_session.StateSource = .{ .app = fx.app, .wb = wb, .inbox = &inbox, .journal = wb.journal, .generating = &generating, .abi = &host.abi };
+    const json = try cc.web_session.StateSource.snapshot(&src, a);
+    defer a.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"agents\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"agent_type\":\"Explore\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"state\":\"running\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"tool_calls\":3") != null);
+    // seq 与它所属的 journal epoch 也在(附着握手:?since=seq&epoch=epoch)。
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"seq\":") != null);
+    var epoch_buf: [40]u8 = undefined;
+    const epoch_field = try std.fmt.bufPrint(&epoch_buf, "\"epoch\":\"{s}\"", .{&wb.journal.epochHex()});
+    try std.testing.expect(std.mem.indexOf(u8, json, epoch_field) != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"plugin_inventory\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "metacodes.plugin-inventory/v1") != null);
+}
+
 test "parity: /vim is no verb, so web/daemon answer it as unsupported and nothing changes" {
     var fx: AppFixture = undefined;
     try fx.setup(&.{TEXT_SSE});
