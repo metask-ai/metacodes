@@ -232,7 +232,11 @@ For a 0.16 default install (default prefix, record `state_root` `state`, no
   - when `<prefix>/state` is empty or holds only disposable entries
     (`.env.example`, `agentcore/`, `cache/`, `logs/`, the migration journal,
     the bundled `models.toml`), nothing is moved (`nothing_to_move`) and the
-    record names `~/.metacodes` without checking what it holds;
+    record names `~/.metacodes`. When that folder already holds a sign-in or
+    settings this install did not write, the installer prints which files it
+    will use, how to start over, and the `--state-dir <prefix>/state` that keeps
+    the install's own state. Files an earlier interrupted move recorded in its
+    journal are not listed;
   - otherwise the entries are moved into `~/.metacodes` (`migrateLegacyState`)
     when it holds nothing but those disposable entries, and the record then
     names `~/.metacodes`. When it holds anything else, or a session runs from
@@ -248,14 +252,14 @@ For a 0.16 default install (default prefix, record `state_root` `state`, no
 An isolated 0.16 install gets neither `--shared-state` nor a `--state-dir`,
 so both paths keep `state`. On macOS/Linux that is an install with another
 prefix, a `--dev` install, or the default prefix under another launcher name
-(`scripts/install.sh:577-580`). On Windows it is an install with another
-prefix: `scripts/install.ps1:191-194` checks only the prefix and the launcher
+(`scripts/install.sh:578-579`). On Windows it is an install with another
+prefix: `scripts/install.ps1:190-192` checks only the prefix and the launcher
 name does not matter, and the script has no `--dev`.
 
 `metacodes update` has no prefix or launcher-name flag. A leading
 `--state-dir` (`metacodes --state-dir <dir> update`, read by
-`main.zig:665`) only reaches the TinyKG repin (`update.zig:764`), not
-`install --upgrade` (`update.zig:461`), so it cannot name or record a root,
+`main.zig:665`) only reaches the TinyKG repin (`update.zig:730`), not
+`install --upgrade` (`update.zig:423`), so it cannot name or record a root,
 and a `--state-dir` placed after `update` is an unknown argument
 (`main.zig:661`). Only the installer's `--state-dir`
 (`-StateDir` on Windows) names and records one.
