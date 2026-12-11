@@ -82,6 +82,7 @@ const SUBSYSTEMS = [_]Subsystem{
         .modules = &.{ "std", "builtin", "platform" },
         .reaches = &.{
             "packages/ai/src/types.zig",
+            "packages/base/src/util/reasoning_effort.zig",
             "packages/base/src/util/model.zig",
             "packages/base/src/util/pricing.zig",
             "packages/base/src/util/fs.zig",
@@ -191,6 +192,7 @@ const SUBSYSTEMS = [_]Subsystem{
             "packages/ai/src/api/request.zig",
             "packages/ai/src/api/request_overrides.zig",
             "packages/ai/src/api/stream.zig",
+            "packages/base/src/util/token_counts.zig",
             "packages/ai/src/core/auth.zig",
             "packages/guard/src/core/execution_effect.zig",
             "packages/ai/src/core/recorder.zig",
@@ -212,6 +214,7 @@ const SUBSYSTEMS = [_]Subsystem{
             "packages/guard/src/tools/observation.zig",
             "packages/base/src/tools/test_tmp.zig",
             "packages/ai/src/types.zig",
+            "packages/base/src/util/reasoning_effort.zig",
             "packages/base/src/util/abort.zig",
             "packages/base/src/util/fs.zig",
             "packages/base/src/util/json.zig",

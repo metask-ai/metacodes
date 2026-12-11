@@ -44,8 +44,11 @@ product configuration and credentials with `--sessions-dir <dir>` or
 stay under the state root.
 
 Side-by-side installs keep separate files. MetaWork keeps its own state
-elsewhere; only the per-session tool-output files of its AgentCore host land
-in `~/.metacodes/agentcore/sessions/`.
+elsewhere. An AgentCore host that sets `METACODES_HOME` before its process first
+resolves the state root, and no `RuntimeSettingsV1.state_dir`, keeps its
+per-session tool-output files under `METACODES_HOME` (#1291). A host that sets
+neither, or sets `METACODES_HOME` only after the first resolution, keeps them
+under `<workspace_home>/.metacodes/agentcore/sessions/`, as before.
 
 Up to 0.16 the standard release kept its state in `<prefix>/state`. Since
 0.17.0, rerunning `scripts/install.sh` or `scripts/install.ps1` over such an

@@ -1421,7 +1421,7 @@ test "#277 an idle daemon lead takes a teammate's reply as its next turn, withou
     try std.testing.expectEqual(@as(usize, 3), fx.provider.requestCount());
 }
 
-const swarm_lead_poll_ms: u64 = @intCast(cc.session_service.LeadMail.POLL_MS);
+const swarm_lead_poll_ms: u64 = core.session_host.lead_inbox_poll_ms;
 
 test "ABI daemon --agent-teams: a Task with a name starts the teammate, and its answer is the lead's next turn" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;

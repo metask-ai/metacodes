@@ -587,7 +587,7 @@ pub fn buildOptions(
         // 并发 headless 进程共享 KG store 时租约互相碰撞)。
         .session = app.session_id,
         .preview = app.config.preview.features(),
-        // Span recording, as session_service.buildRunOptions does for the other frontends.
+        // Span recording.
         .telemetry = @import("metacodes-internal").telemetry.telemetry.forSession(app.sessionDir()),
         // task#20:--suspendable 时装恒 .pending requester → headless 遇 UI 工具挂起而非 NotATty。
         .ui_requester = if (app.config.suspendable)

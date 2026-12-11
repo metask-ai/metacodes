@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
@@ -176,7 +177,7 @@ const Session = struct {
     fn turn(self: *Session, host: *Host) !core.agent_loop.StopReason {
         const app = self.app;
         try app.conversation.appendText(.user, "carry on with the task");
-        var options = cc.session_service.buildRunOptions(app, null);
+        var options = hosted_run.buildRunOptions(app, null);
         options.max_turns = 5;
         options.ui_requester = host.requester();
         app.permission_ctx.ui_requester = host.requester();
