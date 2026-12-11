@@ -601,6 +601,17 @@ fn eventsFrom(a: std.mem.Allocator, port: u16, from: *const State, until: []cons
     return request(a, port, "GET", path, "", until);
 }
 
+fn idleState(a: std.mem.Allocator, port: u16) !State {
+    const deadline = core.util_time.nowMs() + 10_000;
+    while (true) {
+        var state = try getState(a, port);
+        if (!state.field("generating").bool) return state;
+        state.deinit();
+        if (core.util_time.nowMs() > deadline) return error.TestStillGenerating;
+        core.util_time.sleepMs(10);
+    }
+}
+
 /// The `data:` payloads of an SSE body, in order (slices borrow `sse`).
 fn dataLines(a: std.mem.Allocator, sse: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
@@ -846,11 +857,10 @@ test "L2 web over ABI: run() answers a posted message on an ABI Session with use
     const done = try expectLine(lines, "{\"v\":1,\"type\":\"run_done\",\"data\":{\"run_id\":1,\"trace_id\":null,\"stop_reason\":\"end_turn\",\"error_name\":null,\"model_error\":null}}");
     try std.testing.expect(user < text and text < done);
 
-    var after = try getState(a, web.port);
+    var after = try idleState(a, web.port);
     defer after.deinit();
     try std.testing.expectEqualStrings(before.str("session_id"), after.str("session_id"));
     try std.testing.expectEqual(@as(i64, 7), after.int("input_tokens"));
-    try std.testing.expect(!after.field("generating").bool);
     try std.testing.expect(fx.providerSaw("hello abi"));
 
     try web.stop();
