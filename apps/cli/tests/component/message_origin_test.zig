@@ -11,6 +11,10 @@ const harness = @import("harness");
 const cc = @import("cc");
 const core = @import("test_core");
 
+const abi = @import("agentcore-abi");
+const sdk = @import("agentcore-sdk");
+const wire = sdk.types;
+
 const Origin = core.message.Message.Origin;
 const CONTINUATION_PREFIX = "Your previous response was cut off by the token limit.";
 
@@ -90,7 +94,8 @@ test "L2 message origin: a max-token continuation request is the host's, reaches
     try std.testing.expect(std.mem.indexOf(u8, second.body(), "origin") == null);
 
     // It survives the transcript...
-    var writer = try core.transcript.Writer.init(a, root, .{ .path = root }, "model", core.session_id.gen());
+    const session_id = core.session_id.gen();
+    var writer = try core.transcript.Writer.init(a, root, .{ .path = root }, "model", session_id);
     defer writer.deinit();
     writer.flush(&conversation);
     var resumed = core.conversation.Conversation.init(a);
@@ -101,11 +106,32 @@ test "L2 message origin: a max-token continuation request is the host's, reaches
 
     // ...and the resumed session's replay shows the prompt and both halves
     // of the answer as one reply, never the host's request in the user's voice.
-    const steps = try cc.repl_replay.plan(a, resumed.messages.items);
-    defer a.free(steps);
+    const state_root = @import("metacodes-base").util.state_root;
+    state_root.resetForTest();
+    defer state_root.resetForTest();
+    abi.runtime_settings.resetForTest();
+    defer abi.runtime_settings.resetForTest();
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var settings = std.mem.zeroes(wire.RuntimeSettingsV1);
+    settings.struct_size = @sizeOf(wire.RuntimeSettingsV1);
+    settings.state_dir = sdk.bytesView(root);
+    var config = std.mem.zeroes(wire.RuntimeConfigV1);
+    config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    config.settings = &settings;
+    var runtime: ?*wire.RuntimeHandle = null;
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&config, null, &runtime, &diagnostic));
+    defer _ = api.runtime().destroy()(runtime, &diagnostic);
+    var snapshot = try cc.transcript.Snapshot.read(a, api, runtime.?, root, session_id.asSlice(), 2);
+    defer snapshot.deinit();
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const steps = try cc.repl_replay.planStored(arena.allocator(), snapshot.messages);
     try std.testing.expectEqual(@as(usize, 4), steps.len);
-    try std.testing.expectEqualStrings("do the work", steps[0].prompt[0].text);
-    try std.testing.expectEqualStrings("first half ", steps[1].stream[0].text);
+    try std.testing.expectEqualStrings("do the work", steps[0].prompt[0].text.text);
+    try std.testing.expectEqualStrings("first half ", steps[1].stream[0].text.text);
     try std.testing.expect(steps[2] == .continuation);
-    try std.testing.expectEqualStrings("second half", steps[3].stream[0].text);
+    try std.testing.expectEqualStrings("second half", steps[3].stream[0].text.text);
 }
