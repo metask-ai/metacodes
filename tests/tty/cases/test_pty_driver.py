@@ -4,7 +4,7 @@ import shlex
 import subprocess
 import sys
 
-from tty_driver import IS_WINDOWS, case_tmpdir
+from tty_driver import IS_WINDOWS, case_tmpdir, run
 
 try:
     from e2e_helpers import SkipTest
@@ -384,3 +384,13 @@ def test_the_conpty_backend_stops_the_program_when_an_event_fails_the_case(bin_p
     else:
         raise AssertionError("an event that is not met fails the case")
     assert _SocketConsole.left_running_by_the_driver == [], "the driver failed the case and left its program running"
+
+
+def test_a_binary_that_cannot_start_ends_the_run_and_says_why(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("run() forks a pty here; the ConPTY backend has no fork")
+    missing = os.path.join(case_tmpdir("run-missing-"), "no-such-metacodes")
+    raw = run(missing, [], startup_drain=0.3)
+    lines = raw.replace(b"\r\n", b"\n").splitlines()
+    assert len(lines) == 1 and lines[0].startswith(b"cannot start ") and b"No such file or directory" in lines[0], \
+        f"the run did not end with the exec error: {raw!r}"
