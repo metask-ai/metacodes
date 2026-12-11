@@ -53,7 +53,7 @@ install (default prefix, and on macOS/Linux the launcher name `metacodes`,
 no `--state-dir`) moves `<prefix>/state` into `~/.metacodes` and records
 that instead: `config.json`, `auth.json`, `oauth/`, `.env`, sessions, the
 TinyKG memory store (`kg/`) and `models.toml` move, and a directory both
-sides have (MetaWork's `agentcore/`, `cache/`, `logs/`) is merged entry by
+sides have (such as `agentcore/`, `cache/` or `logs/`) is merged entry by
 entry without replacing anything already there. A `models.toml` in
 `~/.metacodes` that is exactly the bundled default is replaced by the moved
 one. A `~/.metacodes` that already holds anything besides those three

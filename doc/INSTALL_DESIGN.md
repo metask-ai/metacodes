@@ -173,10 +173,10 @@ home directory's `.metacodes` instead. Other fresh installs use
 (`install.zig` `migrateLegacyState`) moves `<prefix>/state` into
 `~/.metacodes` with renames: an entry the shared root lacks is moved, a
 directory both have is merged the same way, and nothing already in the
-shared root is replaced. Only `.env.example`, `agentcore/` (where MetaWork's
-AgentCore host writes tool-output artifacts), `cache/` and `logs/` may
-already be there, and a `models.toml` byte for byte the bundled default
-(`model_context.BUNDLED`), which any metacodes run without an install record
+shared root is replaced. Only `.env.example`, `agentcore/` (per-session
+tool-output artifacts that an AgentCore host writes there), `cache/` and
+`logs/` may already be there, and a `models.toml` byte for byte the bundled
+default (`model_context.BUNDLED`), which any metacodes run without an install record
 writes; the legacy root's own `models.toml` replaces that one. A shared root
 holding anything else, such as an older development build's sign-in or an
 edited `models.toml`, is left alone and the install keeps `state`.
@@ -215,7 +215,30 @@ the recorded root: the two upgrade paths disagree for an install whose
 record still names `state`, and only a rerun of the script moves it.
 Whether they should agree is open
 ([#1238](https://github.com/metask-ai/metacodes/issues/1238)); units up to
-0.16 have no `--shared-state`, which arrived in 0.17.0 (fe5a8358). CI runs both scripts on the verified release unit, and
+0.16 have no `--shared-state`, which arrived in 0.17.0 (fe5a8358).
+
+For a 0.16 default install (default prefix, record `state_root` `state`, no
+`--state-dir`), the two paths end in different places:
+
+- A rerun of `scripts/install.sh` passes `--shared-state` only with the
+  default prefix, the launcher name `metacodes` and no `--dev`; `install.ps1`
+  passes it with the default prefix. The unit then takes `~/.metacodes`
+  (`chooseStateRoot`) and moves `<prefix>/state` there (`migrateLegacyState`)
+  when `~/.metacodes` holds nothing but the entries listed above. The record
+  then names `~/.metacodes`. When it holds anything else, or a session runs
+  from the install, nothing is moved and the record keeps `state`. When a
+  move fails, the moves before it are undone and the record keeps `state`; if
+  that undo fails too, the installer says each folder holds part of the state
+  and asks for a rerun (`kept_split`).
+- `metacodes update` runs the new unit's `install --upgrade` without
+  `--shared-state`. `chooseStateRoot` keeps the recorded `state`, no migration
+  runs, and the settings, sign-in and sessions stay in `<prefix>/state`
+  until a rerun of the script moves them.
+
+A rerun with another prefix or another launcher name keeps `state` on both
+paths; `--state-dir` names the root explicitly on both.
+
+CI runs both scripts on the verified release unit, and
 release.yml on the archives it publishes. For an isolated install with no
 local config or stored credentials, `install.sh` suggests how to reuse an
 existing authenticated home state directory.
