@@ -2110,7 +2110,12 @@ class Round:
         return answer.ok
 
     def rollback(self) -> Dict[str, Any]:
-        report: Dict[str, Any] = {"errors": [], "switched": {}, "deleted": {}, "selected": None}
+        report: Dict[str, Any] = {"errors": [], "switched": {}, "deleted": {}, "selected": None, "needed": False, "in_terminal": False}
+        try:
+            report["needed"] = not profiles_restored(
+                preference_differences(self.before, self.prefs.export(self.out / "preferences" / "before-rollback.plist")))
+        except ProbeError as error:
+            report["errors"].append("export before rollback: %s" % error)
         base_default = self.before.get(DEFAULT_KEY)
         base_startup = self.before.get(STARTUP_KEY) or base_default
         known = set(self.before.get(PROFILES_KEY) or {})
@@ -2128,6 +2133,11 @@ class Round:
                 report["selected"] = self.step(report, "select", self.harness.select, base_default, base_startup)
             for name in added:
                 report["deleted"][name] = self.step(report, "delete %s" % name, self.harness.delete, name)
+        try:
+            report["in_terminal"] = profiles_restored(
+                preference_differences(self.before, self.prefs.export(self.out / "preferences" / "after-rollback-in-terminal.plist")))
+        except ProbeError as error:
+            report["errors"].append("export after the steps inside Terminal: %s" % error)
         try:
             self.prefs.replace(self.before, self.out / "preferences" / "rollback.plist")
         except ProbeError as error:
@@ -2229,27 +2239,60 @@ class Round:
             self.seen["helper_window"] = self.session.stop_agent(self.control)
         except ProbeError as error:
             self.seen["errors"].append("cleanup: %s" % error)
-        if self.setup_started and not self.restore_ok:
+        if self.setup_started and not self.restore_ok and "rollback" not in self.seen:
             self.seen["cleanup_restore"] = self.cleanup_restore()
 
     def cleanup_restore(self) -> Dict[str, Any]:
+        report: Dict[str, Any] = {}
+        window: Optional[Slot] = None
+        restored = False
         try:
             window = shell_window(self.session)
             stop_slot(window)
-            result = run_in_window(self.harness, window.tty, self.cmd("--restore"), self.out / "cleanup-restore.txt")
-            diff = preference_differences(self.before, self.prefs.export(self.out / "preferences" / "after-cleanup.plist"))
-            report: Dict[str, Any] = {"restore": result, "diff": diff}
-            if result["rc"] != 0 or not profiles_restored(diff):
-                report["rollback"] = self.rollback()
-            self.session.close_owned(self.harness, [window.tty])
-            return report
+            report["restore"] = run_in_window(self.harness, window.tty, self.cmd("--restore"), self.out / "cleanup-restore.txt")
+            report["diff"] = preference_differences(self.before, self.prefs.export(self.out / "preferences" / "after-cleanup.plist"))
+            restored = report["restore"]["rc"] == 0 and profiles_restored(report["diff"])
         except ProbeError as error:
-            return {"error": str(error)}
+            report["error"] = str(error)
+        finally:
+            with shielded():
+                report["window"] = self.close_cleanup_window(window)
+        if not restored:
+            report["rollback"] = self.rollback()
+        return report
+
+    def close_cleanup_window(self, window: Optional[Slot]) -> Dict[str, str]:
+        if window is None:
+            return {}
+        try:
+            stop_slot(window)
+        except ProbeError as error:
+            report = {window.tty: "recorder did not stop: %s" % error}
+        else:
+            report = {}
+        try:
+            closed = self.session.close_owned(self.harness, [window.tty])
+        except ProbeError as error:
+            closed = {window.tty: str(error)}
+        report.update(closed)
+        return report
 
 
 def not_wired_status() -> str:
     return ("not wired: terminal-setup --dry-run in the tab printed no %r line, so this binary does not take route 2; "
             "nothing was changed" % ROUTE2_LINE)
+
+
+def describe_rollback(problems: List[str], label: str, rollback: Dict[str, Any]) -> None:
+    diff = rollback.get("diff")
+    if diff is None or not profiles_restored(diff):
+        problems.append("%s: the saved settings still differ from before setup after the rollback" % label)
+    elif not rollback.get("needed"):
+        return
+    elif rollback.get("in_terminal"):
+        problems.append("%s did not return the saved settings: they were put back inside Terminal" % label)
+    else:
+        problems.append("%s did not return the saved settings: they were rolled back with defaults import" % label)
 
 
 def product_problems(seen: Dict[str, Any]) -> List[str]:
@@ -2297,13 +2340,18 @@ def product_problems(seen: Dict[str, Any]) -> List[str]:
     if "diff_after_restore" in seen:
         expect("saved profiles after restore still differ from before setup", profiles_restored(seen["diff_after_restore"]), True)
     if "rollback" in seen:
-        problems.append("terminal-setup --restore did not return the saved settings: they were rolled back with defaults import")
+        describe_rollback(problems, "terminal-setup --restore", seen["rollback"])
     cleanup = seen.get("cleanup_restore")
     if cleanup is not None:
         if "error" in cleanup:
-            problems.append("the cleanup restore did not run: %s" % cleanup["error"])
-        elif "rollback" in cleanup or not profiles_restored(cleanup["diff"]):
-            problems.append("the cleanup restore left the saved settings changed")
+            problems.append("the cleanup restore did not finish: %s" % cleanup["error"])
+        elif cleanup["restore"]["rc"] != 0:
+            problems.append("the cleanup restore exited %d" % cleanup["restore"]["rc"])
+        if "rollback" in cleanup:
+            describe_rollback(problems, "the cleanup restore", cleanup["rollback"])
+        for tty, outcome in cleanup.get("window", {}).items():
+            if outcome != "closed":
+                problems.append("the cleanup window on %s did not close: %s" % (tty, outcome))
     reopen = seen.get("reopen")
     if reopen is not None:
         expect("the copy's saved summary after reopening Terminal", reopen["summary_same"], True)

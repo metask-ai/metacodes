@@ -1328,6 +1328,9 @@ class ProductTerminal:
         self.fail_setup = False
         self.fail_type = False
         self.fail_delete = False
+        self.refuse_restore = False
+        self.refuse_select = False
+        self.refuse_export: set = set()
         self.counter = 0
 
     def new_tab(self, profile: str) -> str:
@@ -1401,6 +1404,8 @@ class ProductTerminal:
         if tab is None or tab["closed"]:
             return probe.Answer(False, "", "no such tab", 0.0, False, "harness")
         self.tab_lines.append((tty, line))
+        if "--restore" in line and self.refuse_restore:
+            return probe.Answer(False, "", "refused for the test", 0.0, False, "harness")
         if "terminal-setup" in line:
             recorder = self.recorders.get(tty)
             if recorder is not None and not (recorder / "done.json").exists():
@@ -1452,7 +1457,7 @@ class ProductTerminal:
         return probe.Answer(True, profile, "", 0.0, False, "harness")
 
     def select(self, default: str, startup: str) -> probe.Answer:
-        if default not in self.profiles or startup not in self.profiles:
+        if self.refuse_select or default not in self.profiles or startup not in self.profiles:
             return probe.Answer(False, "", "no such profile", 0.0, False, "harness")
         self.default, self.startup = default, startup
         self.events.append("select %s" % default)
@@ -1576,6 +1581,8 @@ class ProductPrefs:
         self.replaced: List[Dict[str, Any]] = []
 
     def export(self, path: Path) -> Dict[str, Any]:
+        if path.name in self.fake.refuse_export:
+            raise probe.ProbeError("export refused for the test")
         return self.fake.settings()
 
     def replace(self, settings: Dict[str, Any], path: Path) -> None:
@@ -1602,6 +1609,12 @@ class ProductFlowTest(unittest.TestCase):
 
     def product(self, reopen: bool = False) -> Dict[str, Any]:
         return probe.product_facts(self.fake.binary, self.out, self.tools, reopen, self.session, self.control, self.prefs)
+
+    def assert_no_tabs_open(self) -> None:
+        deadline = time.time() + 5.0
+        while time.time() < deadline and any(not tab["closed"] for tab in self.fake.tabs.values()):
+            time.sleep(0.05)
+        self.assertEqual([tty for tty, tab in self.fake.tabs.items() if not tab["closed"]], [])
 
     def test_the_dry_run_runs_in_a_tab_with_its_own_state_dir_and_reports_not_wired(self) -> None:
         self.build(LEGACY_DRY)
@@ -1664,6 +1677,7 @@ class ProductFlowTest(unittest.TestCase):
         last_switch = max(index for index, event in enumerate(self.fake.events) if event.startswith("switch "))
         self.assertLess(last_switch, self.fake.events.index("defaults import"))
         self.assertEqual(facts["seen"]["rollback"]["errors"], [])
+        self.assertTrue(facts["seen"]["rollback"]["in_terminal"])
         self.assertEqual(self.prefs.replaced[0], {probe.DEFAULT_KEY: "Basic", probe.STARTUP_KEY: "Basic",
                                                   probe.PROFILES_KEY: {"Basic": {"name": "Basic"}}})
 
@@ -1675,6 +1689,8 @@ class ProductFlowTest(unittest.TestCase):
         self.assertIn("delete refused for the test", "\n".join(rollback["errors"]))
         self.assertTrue(any(event.startswith("switch ") for event in self.fake.events))
         self.assertIn("defaults import", self.fake.events)
+        self.assertFalse(rollback["in_terminal"])
+        self.assertIn("rolled back with defaults import", "\n".join(facts["problems"]))
         self.assertEqual([tab["profile"] for tab in self.fake.tabs.values() if not tab["closed"]].count(COPY_NAME), 0)
 
     def test_a_setup_that_stops_halfway_gets_a_cleanup_restore_in_a_stopped_window(self) -> None:
@@ -1682,6 +1698,7 @@ class ProductFlowTest(unittest.TestCase):
         facts = self.product()
         self.assertIn("terminal-setup exited 1 in the probe tab", "\n".join(facts["problems"]))
         self.assertEqual(facts["seen"]["cleanup_restore"]["restore"]["rc"], 0)
+        self.assertNotIn("rollback", facts["seen"]["cleanup_restore"])
         self.assertEqual(sorted(self.fake.profiles), ["Basic"])
         self.assertEqual(self.fake.violations, [])
 
@@ -1692,8 +1709,10 @@ class ProductFlowTest(unittest.TestCase):
         self.assertEqual(self.prefs.replaced[0], initial)
         self.assertEqual(sorted(self.fake.profiles), ["Basic"])
         text = "\n".join(facts["problems"])
-        self.assertIn("rolled back with defaults import", text)
+        self.assertIn("they were put back inside Terminal", text)
         self.assertIn("terminal-setup --restore exit code", text)
+        self.assertNotIn("cleanup_restore", facts["seen"])
+        self.assertEqual(len(self.prefs.replaced), 1)
 
     def test_wind_up_tells_every_script_channel_to_abort_after_an_error(self) -> None:
         self.build(ROUTE_DRY)
@@ -1702,6 +1721,46 @@ class ProductFlowTest(unittest.TestCase):
         self.assertIn("refused for the test", "\n".join(facts["problems"]))
         self.assertTrue(self.control.scripts.aborting)
         self.assertEqual(sorted(self.fake.profiles), ["Basic"])
+
+    def test_a_cleanup_restore_that_fails_still_rolls_back_and_closes_its_window(self) -> None:
+        self.build(ROUTE_DRY)
+        self.fake.fail_setup = True
+        self.fake.refuse_restore = True
+        facts = self.product()
+        cleanup = facts["seen"]["cleanup_restore"]
+        self.assertIn("refused for the test", cleanup["error"])
+        self.assertIn("rollback", cleanup)
+        self.assertTrue(cleanup["window"])
+        self.assertEqual(set(cleanup["window"].values()), {"closed"})
+        self.assert_no_tabs_open()
+        self.assertTrue(all((path / "done.json").exists() for path in self.fake.recorders.values()))
+        text = "\n".join(facts["problems"])
+        self.assertIn("the cleanup restore did not finish:", text)
+        self.assertIn("refused for the test", text)
+        self.assertNotIn("left the saved settings changed", text)
+
+    def test_a_cleanup_restore_whose_export_fails_still_rolls_back_and_closes_its_window(self) -> None:
+        self.build(ROUTE_DRY)
+        self.fake.fail_setup = True
+        self.fake.refuse_export = {"after-cleanup.plist"}
+        facts = self.product()
+        cleanup = facts["seen"]["cleanup_restore"]
+        self.assertIn("export refused for the test", cleanup["error"])
+        self.assertIn("rollback", cleanup)
+        self.assertEqual(set(cleanup["window"].values()), {"closed"})
+        self.assert_no_tabs_open()
+        self.assertEqual(sorted(self.fake.profiles), ["Basic"])
+
+    def test_a_rollback_whose_steps_fail_inside_terminal_is_finished_with_defaults_import(self) -> None:
+        self.build(ROUTE_DRY, "fail-restore")
+        self.fake.refuse_select = True
+        facts = self.product()
+        rollback = facts["seen"]["rollback"]
+        self.assertFalse(rollback["in_terminal"])
+        self.assertTrue(rollback["needed"])
+        self.assertIn("select", "\n".join(rollback["errors"]))
+        self.assertEqual(len(self.prefs.replaced), 1)
+        self.assertIn("rolled back with defaults import", "\n".join(facts["problems"]))
 
     def test_focus_probe_leaves_no_window_profile_or_document_when_the_run_fails(self) -> None:
         self.build(ROUTE_DRY)
@@ -1712,6 +1771,46 @@ class ProductFlowTest(unittest.TestCase):
         self.assertEqual([tty for tty, tab in self.fake.tabs.items() if not tab["closed"]], [])
         self.assertEqual(list((self.out / "import").glob("*.terminal")), [])
         self.assertTrue((self.out / "focus.json").exists())
+
+
+PLAIN_HEX_FOR_TEST = "0d"
+
+
+class RollbackProblemTest(unittest.TestCase):
+    RESTORED = {"added_profiles": [], "removed_profiles": [], "changed_profiles": [], "changed_selection": [], "other_keys": []}
+    STILL = {"added_profiles": ["Basic (metacodes)"], "removed_profiles": [], "changed_profiles": [],
+             "changed_selection": [probe.DEFAULT_KEY], "other_keys": []}
+    BEFORE = {"untouched": PLAIN_HEX_FOR_TEST, "probe": {"shift-return": PLAIN_HEX_FOR_TEST, "return": PLAIN_HEX_FOR_TEST,
+                                                       "f5": "1b5b31353a7e", "shift-right": "1b5b313b3243", "option-left": "1b62"}}
+
+    def test_settings_put_back_inside_terminal_are_reported_as_such(self) -> None:
+        seen = {"errors": [], "wired": True, "before": self.BEFORE, "rollback": {"diff": self.RESTORED, "needed": True, "in_terminal": True}}
+        self.assertIn("they were put back inside Terminal", "\n".join(probe.product_problems(seen)))
+
+    def test_settings_that_needed_defaults_import_are_reported_as_such(self) -> None:
+        seen = {"errors": [], "wired": True, "before": self.BEFORE, "rollback": {"diff": self.RESTORED, "needed": True, "in_terminal": False}}
+        self.assertIn("they were rolled back with defaults import", "\n".join(probe.product_problems(seen)))
+
+    def test_settings_still_different_after_the_rollback_are_reported_as_such(self) -> None:
+        seen = {"errors": [], "wired": True, "before": self.BEFORE, "rollback": {"diff": self.STILL, "needed": True, "in_terminal": False}}
+        self.assertIn("still differ from before setup after the rollback", "\n".join(probe.product_problems(seen)))
+
+    def test_a_rollback_that_changed_nothing_adds_no_message_of_its_own(self) -> None:
+        seen = {"errors": [], "wired": True, "before": self.BEFORE, "rollback": {"diff": self.RESTORED, "needed": False, "in_terminal": True}}
+        self.assertEqual(probe.product_problems(seen), [])
+
+    def test_a_cleanup_that_restored_the_settings_is_not_reported(self) -> None:
+        seen = {"errors": [], "wired": True, "before": self.BEFORE, "cleanup_restore": {"restore": {"rc": 0}, "diff": self.RESTORED, "window": {}}}
+        self.assertEqual(probe.product_problems(seen), [])
+
+    def test_a_cleanup_that_failed_and_rolled_back_says_so_once_and_names_the_window(self) -> None:
+        seen = {"errors": [], "wired": True, "before": self.BEFORE,
+                "cleanup_restore": {"error": "refused for the test", "window": {"/dev/ttys009": "timed out"},
+                                    "rollback": {"diff": self.RESTORED, "needed": True, "in_terminal": True}}}
+        text = "\n".join(probe.product_problems(seen))
+        self.assertIn("the cleanup restore did not finish: refused for the test", text)
+        self.assertIn("the cleanup window on /dev/ttys009 did not close: timed out", text)
+        self.assertNotIn("left the saved settings changed", text)
 
 
 class TypingScriptFrontTest(unittest.TestCase):
