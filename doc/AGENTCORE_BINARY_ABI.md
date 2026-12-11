@@ -994,12 +994,15 @@ also against a model named with a leading `provider/` segment, as
 An explicit `state_dir` also supplies the Session workspace's state root,
 including team files and workspace-scoped durable stores. New and restored
 Sessions use the same override. Without it, a Session workspace's state root is
-`METACODES_HOME` when that variable is set (the same root the process resolves
-to), and otherwise `workspace_home/.metacodes`. The install record and
-`$HOME/.metacodes` fallbacks of the process root do not reach a Session: a Host
+`METACODES_HOME` only when the process root was itself resolved from
+`METACODES_HOME`: the process resolves its root once, on first use, and a Session
+does not re-read the variable. Otherwise, including when `METACODES_HOME` was set
+after that first resolution, it is `workspace_home/.metacodes`. The install record
+and `$HOME/.metacodes` fallbacks of the process root do not reach a Session: a Host
 that wants a Session root other than these sets `RuntimeSettingsV1.state_dir`.
-When `METACODES_HOME` is set but does not resolve to a state root (a relative
-path, or a Windows verbatim path), Session creation and restore are refused with
+When `METACODES_HOME` is set and the process cannot resolve its state root from it
+(a relative path, or a Windows verbatim path), Session creation and restore are
+refused with
 `STATUS_INVALID_STATE`, and the message names `METACODES_HOME` and the cause. No
 Session falls back to `workspace_home/.metacodes` in that case.
 
@@ -2158,7 +2161,7 @@ wire contract and accepts only:
 - `METASK_AGENTCORE_RUN_JOURNAL_DURABLE_WORKSPACE` (`1`): append and fsync the
   unified journal under `<workspace state root>/agentcore/sessions/<session_id>/`.
   The root is `RuntimeSettingsV1.state_dir` when set; otherwise `METACODES_HOME`
-  when that variable is set; otherwise `<workspace_home>/.metacodes`. A saved Session
+  when the process root was resolved from it; otherwise `<workspace_home>/.metacodes`. A saved Session
   (`persist_transcript = 1`) keeps it, from Revision 31, in the saved
   session's own directory, `<sessions root>/projects/<hash>/<session_id>/`
   (where `<sessions root>` is `RuntimeSettingsV1.sessions_dir`, else
@@ -5047,8 +5050,8 @@ completed-buffer cap.
 
 Every AgentCore Session stores artifacts under
 `<state root>/agentcore/sessions/<logical_session_id>`, where the state root is
-`RuntimeSettingsV1.state_dir` when set, else `METACODES_HOME` when set, else
-`<workspace.home|root>/.metacodes`. A saved Session (`persist_transcript = 1`)
+`RuntimeSettingsV1.state_dir` when set, else `METACODES_HOME` when the process
+root was resolved from it, else `<workspace.home|root>/.metacodes`. A saved Session (`persist_transcript = 1`)
 stores them in its saved-session directory instead.
 Checkpoint restore preserves the logical Session ID and therefore resolves the
 same CAS. `ReadArtifact` is frozen into the provider-visible tool directory
