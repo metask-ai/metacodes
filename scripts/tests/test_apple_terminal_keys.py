@@ -342,6 +342,39 @@ class ScriptsTest(unittest.TestCase):
             self.assertEqual([(attempt["origin"], attempt["ok"], attempt["timed_out"]) for attempt in scripts.attempts],
                              [("agent", False, True), ("harness", True, False)])
 
+    def test_an_abort_stops_waiting_for_an_agent_that_does_not_answer(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            osascript = fake_osascript(root, "echo ok\n")
+            clock = Clock()
+            with mock.patch.object(probe, "time", clock):
+                waiting = probe.Scripts(root / "waiting", probe.Tools(osascript=osascript), ["agent", "harness"])
+                started = clock.now
+                self.assertEqual(waiting.ask("inventory", "x\n").origin, "harness")
+                self.assertGreater(clock.now - started, 39.0)
+                scripts = probe.Scripts(root / "session", probe.Tools(osascript=osascript), ["agent", "harness"])
+                scripts.abort()
+                started = clock.now
+                first = scripts.ask("inventory", "x\n")
+                second = scripts.ask("inventory", "x\n")
+                self.assertEqual((first.ok, first.origin, second.origin), (True, "harness", "harness"))
+                self.assertLess(clock.now - started, probe.ABORTED_WAIT + 1)
+                self.assertEqual(scripts.origins, ["harness"])
+
+    def test_an_abort_gives_up_an_agent_that_was_chosen_before_it_stopped_answering(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            clock = Clock()
+            with mock.patch.object(probe, "time", clock):
+                scripts = probe.Scripts(root / "session", probe.Tools(osascript=fake_osascript(root, "echo ok\n")),
+                                        ["agent", "harness"])
+                scripts.chosen = "agent"
+                scripts.abort()
+                started = clock.now
+                answer = scripts.ask("inventory", "x\n")
+                self.assertEqual((answer.ok, answer.origin, scripts.chosen, scripts.origins), (True, "harness", "harness", ["harness"]))
+                self.assertLess(clock.now - started, probe.ABORTED_WAIT + 1)
+
     def test_a_script_that_never_answers_is_given_up(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -412,10 +445,14 @@ class FakeTerminal:
         self.attempts: List[Dict[str, Any]] = []
         self.origins = ["agent", "harness"]
         self.imports: List[str] = []
+        self.aborted = False
         if tabbing:
             self.tabs[self.user_tty] = "Basic"
             self.windows[self.user_tty] = "users"
         self.save()
+
+    def abort(self) -> None:
+        self.aborted = True
 
     def save(self) -> None:
         self.saved = {"Default Window Settings": self.default, "Window Settings": json.loads(json.dumps(self.live))}
@@ -629,6 +666,7 @@ class ReloadExperimentTest(unittest.TestCase):
             self.assertEqual(results["undo"]["helper_window"], "closes itself")
             self.assertEqual(list(world.typed.values()).count(["exit"]), 1)
             self.assertTrue(results["undo"]["profiles_restored"])
+            self.assertFalse(world.aborted)
             self.assertEqual((sorted(world.live), world.default, world.startup), (["Basic", "Pro"], "Basic", "Basic"))
             self.assertEqual(sorted(world.saved["Window Settings"]), ["Basic", "Pro"])
             self.assertEqual(world.saved["Window Settings"]["Basic"], {"name": "Basic", "look": "plain"})
@@ -675,7 +713,7 @@ class ReloadExperimentTest(unittest.TestCase):
             self.assertEqual(sorted(world.saved["Window Settings"]), ["Basic", "Pro"])
             rows = probe.render_table([results]).splitlines()
             self.assertIn("Terminal had rewritten `Pro`, put back with `defaults import`; "
-                          "that took the Shift+Return mapping out of `Pro`; saved profiles as before", rows[2])
+                          "the Shift+Return mapping was missing from `Pro` after the delete; saved profiles as before", rows[2])
             self.assertIn("the mapping went with the temporary profile; Terminal had rewritten `Pro`", rows[4])
 
     def test_a_refused_key_ends_the_run_and_everything_is_put_back(self) -> None:
@@ -690,6 +728,7 @@ class ReloadExperimentTest(unittest.TestCase):
             self.assertEqual(results["error"], routes["import"]["error"])
             self.assertEqual(results["undo"]["delete"], {base: "deleted", base + " 1": "deleted"})
             self.assertTrue(results["undo"]["profiles_restored"])
+            self.assertTrue(world.aborted)
             self.assertEqual((sorted(world.live), world.default), (["Basic", "Pro"], "Basic"))
             rows = probe.render_table([results]).splitlines()
             self.assertIn("| not run: Shift+Return was not pressed: refused: the frontmost application is Safari, not Terminal | `1b 0d` |", rows[2])
@@ -1005,6 +1044,18 @@ class SignalTest(unittest.TestCase):
 
 
 class TableTest(unittest.TestCase):
+    def test_the_reimport_undo_cell_says_whether_undo_ran_defaults_import(self) -> None:
+        def result(**undo: Any) -> Dict[str, Any]:
+            return {"base": {"profile": "Basic", "mode": "default"},
+                    "routes": {"reimport": {"current_tab": "0d", "new_window": "0d", "visible_differences": []}},
+                    "undo": dict({"delete": {}, "differences": {}, "profiles_restored": True}, **undo)}
+        self.assertEqual(probe.undo_cell("reimport", result(edited_preferences=True)),
+                         "mapping taken out with `defaults import`; saved profiles as before")
+        self.assertEqual(probe.undo_cell("reimport", result()), "undo ran no `defaults import`; saved profiles as before")
+        self.assertEqual(probe.undo_cell("reimport", result(mapping_lost=["Basic"])),
+                         "undo ran no `defaults import`; the Shift+Return mapping was missing from `Basic` after the delete; "
+                         "saved profiles as before")
+
     def test_runs_are_listed_by_system_version_and_say_what_was_seen(self) -> None:
         def result(macos: str, **routes: Any) -> Dict[str, Any]:
             return {"system": {"macos": macos, "machine": "arm64"}, "routes": routes,
