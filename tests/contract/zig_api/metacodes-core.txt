@@ -6240,6 +6240,7 @@ metacodes-core.teamwork_runtime.Run.candidates: [config.max_candidates]Candidate
 metacodes-core.teamwork_runtime.Run.seats: std.ArrayList(SeatSnapshot) = .empty
 metacodes-core.teamwork_runtime.Run.goal: []u8
 metacodes-core.teamwork_runtime.Run.start: fn start(gpa: std.mem.Allocator, deps: Deps, request: ApprovedRequest, cfg: config.Config.Enabled, options: StartOptions) StartError!*Run
+metacodes-core.teamwork_runtime.Run.startObserved: fn startObserved(gpa: std.mem.Allocator, deps: Deps, request: ApprovedRequest, cfg: config.Config.Enabled, options: StartOptions, sink: ?*progress.ObservationSink) (StartError || progress.ObservationSink.Error)!*Run
 metacodes-core.teamwork_runtime.Run.reopen: fn reopen(gpa: std.mem.Allocator, deps: Deps, cfg: config.Config.Enabled, state_root: []const u8, run_id: types.RunId) ReopenError!*Run
 metacodes-core.teamwork_runtime.Run.reopenWithCap: fn reopenWithCap(gpa: std.mem.Allocator, deps: Deps, cfg: config.Config.Enabled, state_root: []const u8, run_id: types.RunId, cap_usd: f64) ReopenError!*Run
 metacodes-core.teamwork_runtime.Run.destroy: fn destroy(self: *Run) void

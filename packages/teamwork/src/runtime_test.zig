@@ -275,6 +275,44 @@ fn seatIds(snapshot: runtime.RunSnapshot, buf: []u8) []const u8 {
 
 // ── tests ───────────────────────────────────────────────────────────────────
 
+test "teamwork L2: a refused initial snapshot leaves no approved request, resumable run or worktree" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init("cc-zig-teamwork-start-admission");
+    defer fx.deinit();
+    var seats: ScriptedSeats = .{ .plans = &.{}, .user_repo = fx.repo() };
+    defer seats.deinit();
+    var auditor: audit.StubAuditor = .{ .script = &.{}, .gpa = testing.allocator };
+    defer auditor.deinit();
+    const deps: runtime.Deps = .{ .preview = .all, .seats = seats.source(), .auditor = auditor.auditor() };
+    const request: runtime.ApprovedRequest = .{ .text = request_text, .source = .user_edited };
+    const Reject = struct {
+        fn publish(raw: *anyopaque, observation: progress.Observation) progress.ObservationSink.Error!void {
+            const called: *bool = @ptrCast(raw);
+            called.* = observation == .teamwork_snapshot;
+            return error.ResourceLimit;
+        }
+    };
+    var buf: PathBuf = undefined;
+    const root = fx.runFile(&buf, "");
+    const configs = [_]config.Config.Enabled{ try fx.cfg(""), try candidatesCfg(&fx, ",\"candidates\":2,\"candidate_estimate_usd\":1") };
+    for (configs) |cfg| {
+        var called = false;
+        var sink: progress.ObservationSink = .{ .ctx = &called, .publish = Reject.publish };
+        try testing.expectError(error.ResourceLimit, runtime.Run.startObserved(testing.allocator, deps, request, cfg, fx.options(), &sink));
+        try testing.expect(called);
+        try testing.expect(!exists(root, run_dir.original_request_file));
+        try testing.expect(!exists(root, run_dir.state_file));
+        try testing.expect(!exists(root, run_dir.worktree_dir));
+        try testing.expectError(error.StateCorrupt, runtime.Run.reopen(testing.allocator, deps, cfg, fx.state(), fx.options().run_id));
+    }
+    const retry = try runtime.Run.start(testing.allocator, deps, .{ .text = "Revised proposal", .source = .user_edited }, configs[0], fx.options());
+    defer retry.destroy();
+    try expectFile(root, run_dir.original_request_file, "Revised proposal");
+    try testing.expect(exists(root, run_dir.state_file));
+    try testing.expect(exists(root, run_dir.worktree_dir));
+}
+
 test "teamwork preview L2: default-off start and reopen have no execution or recovery effects" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fx: Fixture = undefined;

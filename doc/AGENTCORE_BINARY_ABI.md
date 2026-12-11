@@ -4829,8 +4829,10 @@ its queue before starting the worker. Subsequent worker changes enter the same
 FIFO. An idle `poll_events` delivers these copies on its calling thread.
 The queue holds at most 1 MiB of serialized observations per Session. If the
 queue fills or copying fails, the next admitted poll returns `RESOURCE_LIMIT`
-or `OUT_OF_MEMORY` and poisons the Session. A failure to queue the initial
-snapshot also fails the start. Web and daemon omit both tags from their v1
+or `OUT_OF_MEMORY` and poisons the Session. The start queues the initial
+snapshot before recording the approved request, persisting the resumable run,
+or creating its worktree. A failure to queue that snapshot fails the start.
+Web and daemon omit both tags from their v1
 journals. The separate persisted `teamwork->snapshot` query retains its
 existing field allowlist.
 

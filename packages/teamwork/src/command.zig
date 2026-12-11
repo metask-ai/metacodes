@@ -716,10 +716,7 @@ pub const Proposal = struct {
         if (self.draft == null) return error.NotInterviewed;
         const text = try job.arena_state.allocator().dupe(u8, approved.text);
         job.manager_options = self.host.claudeCodeOptions();
-        var deps = self.deps;
-        if (sink) |observer| deps.observer = observer.changes();
-        job.run = try runtime.Run.start(std.heap.c_allocator, deps, .{ .text = text, .source = approved.source }, self.cfg, self.options);
-        if (sink) |observer| try observer.publish(observer.ctx, .{ .teamwork_snapshot = .ofRun(job.run.?.status()) });
+        job.run = try runtime.Run.startObserved(std.heap.c_allocator, self.deps, .{ .text = text, .source = approved.source }, self.cfg, self.options, sink);
         job.thread = try platform.thread.spawn(.full, Background.drive, .{job});
         self.job = null;
         return job;
