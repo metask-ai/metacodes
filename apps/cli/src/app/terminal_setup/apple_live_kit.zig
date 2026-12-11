@@ -1,6 +1,7 @@
 const std = @import("std");
 const process = @import("platform").process;
 const pfs = @import("platform").fs;
+const process_scan = @import("platform").process_scan;
 const files = @import("files.zig");
 const apple = @import("apple_terminal.zig");
 
@@ -11,17 +12,26 @@ pub const fake_source =
     \\import plistlib
     \\import subprocess
     \\import sys
+    \\import time
     \\
     \\DEFAULTS = "/usr/bin/defaults"
     \\UNIT = "\x1f"
     \\ROOT = os.path.dirname(os.path.dirname(os.path.realpath(sys.argv[0])))
     \\STATE = os.path.join(ROOT, "state.json")
     \\CALLS = os.path.join(ROOT, "calls.jsonl")
+    \\FAULTS = os.path.join(ROOT, "faults")
     \\KEYS = {"default": "Default Window Settings", "startup": "Startup Window Settings"}
     \\
     \\
     \\class Refused(Exception):
     \\    pass
+    \\
+    \\
+    \\def faults():
+    \\    if not os.path.exists(FAULTS):
+    \\        return set()
+    \\    with open(FAULTS) as handle:
+    \\        return set(line.strip() for line in handle if line.strip())
     \\
     \\
     \\def load_state():
@@ -79,13 +89,24 @@ pub const fake_source =
     \\    op, rest = argv[0], argv[1:]
     \\    record("osascript", op, rest)
     \\    state = load_state()
-    \\    faults = set(state.get("faults", []))
+    \\    active = faults()
     \\    data = read_domain(state)
     \\    if op == "inventory":
+    \\        if "inventory_refuses" in active:
+    \\            raise Refused("inventory refused")
     \\        return inventory(state, data)
     \\    if op == "switch":
-    \\        if "switch_fails" in faults:
+    \\        if "hang_switch" in active:
+    \\            with open(os.path.join(ROOT, "hang.pid"), "w") as handle:
+    \\                handle.write(str(os.getpid()))
+    \\            while True:
+    \\                time.sleep(60)
+    \\        if "switch_fails" in active:
     \\            raise Refused("switch refused")
+    \\        if "switch_fails_once" in active and not state.get("switch_failed_once"):
+    \\            state["switch_failed_once"] = True
+    \\            save_state(state)
+    \\            raise Refused("switch refused once")
     \\        tab = find_tab(state, rest[0])
     \\        if rest[1] not in data["Window Settings"]:
     \\            raise Refused("no settings set " + rest[1])
@@ -93,24 +114,26 @@ pub const fake_source =
     \\        save_state(state)
     \\        return "ok"
     \\    if op in ("set-default", "set-startup"):
-    \\        if "select_fails" in faults:
+    \\        if "select_fails" in active:
     \\            raise Refused("select refused")
     \\        if rest[0] not in data["Window Settings"]:
     \\            raise Refused("no settings set " + rest[0])
-    \\        if "select_ignored" not in faults:
+    \\        if "select_ignored" not in active:
     \\            data[KEYS["default" if op == "set-default" else "startup"]] = rest[0]
     \\            write_domain(state, data)
     \\        return "ok"
     \\    if op == "delete":
-    \\        if "delete_fails" in faults or rest[0] not in data["Window Settings"]:
+    \\        if "delete_fails" in active or rest[0] not in data["Window Settings"]:
     \\            raise Refused("cannot delete " + rest[0])
     \\        del data["Window Settings"][rest[0]]
     \\        write_domain(state, data)
     \\        return "ok"
     \\    if op == "close":
+    \\        if "close_fails" in active:
+    \\            raise Refused("close failed")
     \\        wid, tty, profile = rest
     \\        here = [tab for tab in state["tabs"] if str(tab["window"]) == wid]
-    \\        if len(here) == 1 and here[0]["tty"] == tty and here[0]["profile"] == profile and "close_stays" not in faults:
+    \\        if len(here) == 1 and here[0]["tty"] == tty and here[0]["profile"] == profile and "close_stays" not in active:
     \\            state["tabs"] = [tab for tab in state["tabs"] if tab is not here[0]]
     \\            if str(state.get("front")) == wid:
     \\                state["front"] = state["tabs"][0]["window"] if state["tabs"] else None
@@ -128,7 +151,8 @@ pub const fake_source =
     \\    path = argv[-1]
     \\    record("open", "open", argv)
     \\    state = load_state()
-    \\    if "import_never" in state.get("faults", []):
+    \\    active = faults()
+    \\    if "import_never" in active:
     \\        return ""
     \\    with open(path, "rb") as handle:
     \\        settings = plistlib.load(handle)
@@ -139,17 +163,20 @@ pub const fake_source =
     \\        while "%s %d" % (name, number) in data["Window Settings"]:
     \\            number += 1
     \\        name = "%s %d" % (name, number)
-    \\    if "import_renamed" in state.get("faults", []):
+    \\    if "import_renamed" in active:
     \\        name = name + " renamed"
     \\    settings["name"] = name
     \\    data["Window Settings"][name] = settings
     \\    write_domain(state, data)
-    \\    window = state["next_window"]
-    \\    state["next_window"] += 1
-    \\    tty = "/dev/ttys%03d" % state["next_tty"]
-    \\    state["next_tty"] += 1
-    \\    state["tabs"].append({"window": window, "tty": tty, "profile": name})
-    \\    state["front"] = window
+    \\    if "import_merges" in active and state.get("front") is not None:
+    \\        state["tabs"].append({"window": state["front"], "tty": "/dev/ttys%03d" % state["next_tty"], "profile": name})
+    \\        state["next_tty"] += 1
+    \\    else:
+    \\        window = state["next_window"]
+    \\        state["next_window"] += 1
+    \\        state["tabs"].append({"window": window, "tty": "/dev/ttys%03d" % state["next_tty"], "profile": name})
+    \\        state["next_tty"] += 1
+    \\        state["front"] = window
     \\    save_state(state)
     \\    return ""
     \\
@@ -212,16 +239,19 @@ pub const Fake = struct {
         const seed = try std.fmt.allocPrint(arena, "{s}/seed.plist", .{self.root});
         try files.writeAtomic(seed, seed_xml, true);
         try runTool(arena, &.{ "/usr/bin/defaults", "import", self.domain, seed });
-        var fault_list: std.ArrayList(u8) = .empty;
-        for (faults, 0..) |fault, i| {
-            if (i > 0) try fault_list.append(arena, ',');
-            try fault_list.appendSlice(arena, try std.fmt.allocPrint(arena, "\"{s}\"", .{fault}));
-        }
         const state = try std.fmt.allocPrint(arena,
-            \\{{"domain": "{s}", "tabs": [{{"window": 1, "tty": "/dev/ttys001", "profile": "Basic"}}, {{"window": 2, "tty": "/dev/ttys002", "profile": "Basic"}}], "front": 1, "next_window": 3, "next_tty": 3, "faults": [{s}]}}
-        , .{ self.domain, fault_list.items });
+            \\{{"domain": "{s}", "tabs": [{{"window": 1, "tty": "/dev/ttys001", "profile": "Basic"}}, {{"window": 2, "tty": "/dev/ttys002", "profile": "Basic"}}], "front": 1, "next_window": 3, "next_tty": 3}}
+        , .{self.domain});
         try files.writeAtomic(try std.fmt.allocPrint(arena, "{s}/state.json", .{self.root}), state, true);
         files.remove(try std.fmt.allocPrint(arena, "{s}/calls.jsonl", .{self.root}));
+        files.remove(try std.fmt.allocPrint(arena, "{s}/hang.pid", .{self.root}));
+        try self.setFaults(arena, faults);
+    }
+
+    pub fn setFaults(self: Fake, arena: std.mem.Allocator, faults: []const []const u8) !void {
+        var text: std.ArrayList(u8) = .empty;
+        for (faults) |fault| try text.appendSlice(arena, try std.fmt.allocPrint(arena, "{s}\n", .{fault}));
+        try files.writeAtomic(try std.fmt.allocPrint(arena, "{s}/faults", .{self.root}), text.items, true);
     }
 
     pub fn exportBytes(self: Fake, arena: std.mem.Allocator) ![]u8 {
@@ -229,6 +259,15 @@ pub const Fake = struct {
         defer files.remove(out);
         try runTool(arena, &.{ "/usr/bin/defaults", "export", self.domain, out });
         return files.read(arena, out);
+    }
+
+    pub fn hangPid(self: Fake, arena: std.mem.Allocator) !i32 {
+        const text = try files.read(arena, try std.fmt.allocPrint(arena, "{s}/hang.pid", .{self.root}));
+        return std.fmt.parseInt(i32, text, 10);
+    }
+
+    pub fn exited(pid: i32) bool {
+        return !process_scan.alive(@intCast(pid));
     }
 
     pub fn sawCall(self: Fake, arena: std.mem.Allocator, tool: []const u8, op: []const u8, args: []const []const u8) !bool {
@@ -251,6 +290,10 @@ pub const Fake = struct {
             if (same) return true;
         }
         return false;
+    }
+
+    pub fn callsExist(self: Fake, arena: std.mem.Allocator) bool {
+        return files.exists(std.fmt.allocPrint(arena, "{s}/calls.jsonl", .{self.root}) catch return false);
     }
 };
 
