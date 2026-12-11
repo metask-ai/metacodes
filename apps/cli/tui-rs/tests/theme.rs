@@ -128,28 +128,103 @@ fn monochrome_draws_ascii_rules_and_boxes() {
     assert!(buf.content().iter().all(|c| c.fg == Color::Reset));
 }
 
-#[test]
-fn light_swaps_cyan_and_blue_and_uses_the_light_syntax_colors() {
-    let dark = with_theme(Variant::Dark, ColorCapability::Truecolor);
-    let light = with_theme(Variant::Light, ColorCapability::Truecolor);
-    let (db, lb) = (buffer(&dark), buffer(&light));
-    let mut swapped = 0;
-    for (a, b) in db.content().iter().zip(lb.content()) {
-        if a.fg == Color::Cyan {
-            assert_eq!(b.fg, Color::Blue);
-            swapped += 1;
-        }
-    }
-    assert!(swapped > 0);
-    let mut buf = Buffer::empty(ratatui::layout::Rect::new(0, 0, 3, 1));
-    buf[(0, 0)].set_fg(Color::Rgb(197, 134, 192));
-    buf[(1, 0)].set_bg(Color::Indexed(22));
-    buf[(2, 0)].set_fg(Color::Blue);
+fn remapped_on_light(color: Color) -> Color {
+    let mut buf = Buffer::empty(ratatui::layout::Rect::new(0, 0, 1, 1));
+    buf[(0, 0)].set_fg(color);
     let area = buf.area;
     view::theme::apply(&mut buf, area, Look::Light);
-    assert_eq!(buf[(0, 0)].fg, Color::Rgb(175, 0, 219));
-    assert_eq!(buf[(1, 0)].bg, Color::Indexed(194));
-    assert_eq!(buf[(2, 0)].fg, Color::Cyan);
+    buf[(0, 0)].fg
+}
+
+fn wcag_contrast(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
+    let lum = |(r, g, b): (u8, u8, u8)| {
+        let lin = |c: u8| {
+            let c = f64::from(c) / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    };
+    let (la, lb) = (lum(a), lum(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+#[test]
+fn accent_is_a_light_purple_at_every_color_level() {
+    assert_eq!(
+        view::color::accent_color(ColorCapability::Truecolor),
+        Color::Rgb(168, 148, 246)
+    );
+    assert_eq!(
+        view::color::accent_color(ColorCapability::Extended256),
+        Color::Indexed(141)
+    );
+    assert_eq!(
+        view::color::accent_color(ColorCapability::Basic16),
+        Color::Magenta
+    );
+    assert_eq!(
+        view::color::accent_color(ColorCapability::None),
+        Color::Magenta
+    );
+}
+
+#[test]
+fn accept_edits_badge_is_light_orange_and_stays_apart_from_accent_warn_and_danger_at_16_colors() {
+    assert_eq!(
+        view::theme::mode_for("accept_edits", ColorCapability::Truecolor).fg,
+        Some(Color::Rgb(245, 178, 107))
+    );
+    assert_eq!(
+        view::theme::mode_for("accept_edits", ColorCapability::Extended256).fg,
+        Some(Color::Indexed(215))
+    );
+    let basic = view::theme::mode_for("accept_edits", ColorCapability::Basic16).fg;
+    assert_eq!(basic, Some(Color::Green));
+    for taken in [Color::Magenta, Color::Yellow, Color::Red] {
+        assert_ne!(basic, Some(taken));
+    }
+    assert_eq!(
+        view::theme::mode_for("auto", ColorCapability::Truecolor),
+        view::theme::warn()
+    );
+    assert_eq!(
+        view::theme::mode_for("full_access", ColorCapability::Truecolor),
+        view::theme::danger()
+    );
+}
+
+#[test]
+fn light_background_maps_accent_and_badge_to_their_darker_pairs() {
+    assert_eq!(
+        remapped_on_light(Color::Rgb(168, 148, 246)),
+        Color::Rgb(91, 70, 184)
+    );
+    assert_eq!(remapped_on_light(Color::Indexed(141)), Color::Indexed(61));
+    assert_eq!(remapped_on_light(Color::Magenta), Color::Magenta);
+    assert_eq!(
+        remapped_on_light(Color::Rgb(245, 178, 107)),
+        Color::Rgb(176, 94, 26)
+    );
+    assert_eq!(remapped_on_light(Color::Indexed(215)), Color::Indexed(130));
+    assert_eq!(remapped_on_light(Color::Green), Color::Green);
+    assert_eq!(
+        remapped_on_light(Color::Rgb(197, 134, 192)),
+        Color::Rgb(175, 0, 219)
+    );
+    assert_eq!(remapped_on_light(Color::Indexed(22)), Color::Indexed(194));
+    assert_eq!(remapped_on_light(Color::Blue), Color::Blue);
+}
+
+#[test]
+fn light_background_pairs_meet_the_wcag_aa_contrast_ratio() {
+    assert!(wcag_contrast((91, 70, 184), (255, 255, 255)) >= 4.5);
+    assert!(wcag_contrast((176, 94, 26), (255, 255, 255)) >= 4.5);
+    assert!(wcag_contrast((168, 148, 246), (30, 30, 30)) >= 4.5);
+    assert!(wcag_contrast((245, 178, 107), (30, 30, 30)) >= 4.5);
 }
 
 #[test]
@@ -158,21 +233,27 @@ fn copy_notices_take_the_accent_or_warn_color_and_fold_to_ascii_on_monochrome() 
     let copied = "✓ Copied 2,207 chars";
     let sent = "✓ Sent 2,207 chars to the terminal's clipboard";
     let tmux = "! tmux did not pass it on: set-clipboard on";
+    let accent = view::color::accent_color(view::color::capability());
     let cases = [
-        (CopyNotice::SystemClipboard { chars }, copied, Color::Cyan),
-        (CopyNotice::TerminalClipboard { chars }, sent, Color::Cyan),
+        (CopyNotice::SystemClipboard { chars }, copied, accent),
+        (CopyNotice::TerminalClipboard { chars }, sent, accent),
         (CopyNotice::TmuxDropped, tmux, Color::Yellow),
     ];
-    for (notice, text, dark) in cases {
+    for (notice, text, fg_for_color) in cases {
         let ascii = text.replace('✓', "+");
-        let light = if dark == Color::Cyan {
-            Color::Blue
-        } else {
-            dark
-        };
         for (variant, cap, shown, fg) in [
-            (Variant::Dark, ColorCapability::Truecolor, text, dark),
-            (Variant::Light, ColorCapability::Truecolor, text, light),
+            (
+                Variant::Dark,
+                ColorCapability::Truecolor,
+                text,
+                fg_for_color,
+            ),
+            (
+                Variant::Light,
+                ColorCapability::Truecolor,
+                text,
+                fg_for_color,
+            ),
             (Variant::Dark, ColorCapability::None, text, Color::Reset),
             (
                 Variant::Monochrome,

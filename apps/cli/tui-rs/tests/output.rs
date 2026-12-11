@@ -110,7 +110,7 @@ fn markdown_styles_headings_inline_marks_and_code() {
     let title = &lines[0].spans;
     assert!(title.iter().any(|s| s.content.contains("Title")
         && s.style.add_modifier.contains(Modifier::BOLD)
-        && s.style.fg == Some(Color::Cyan)));
+        && s.style.fg == Some(Color::Magenta)));
     let inline = &lines[1].spans;
     let find = |t: &str| inline.iter().find(|s| s.content == t).unwrap().style;
     assert!(find("b").add_modifier.contains(Modifier::BOLD));
