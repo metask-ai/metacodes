@@ -129,7 +129,7 @@ const Outcome = struct {
 fn runTest(init: std.process.Init.Minimal, test_fn: std.builtin.TestFn) Outcome {
     testing.environ = init.environ;
     testing.allocator_instance = .{};
-    testing.io_instance = .init(testing.allocator, .{
+    testing.io_instance = @import("platform").signal.threadedIo(testing.allocator, .{
         .argv0 = .init(init.args),
         .environ = init.environ,
     });
