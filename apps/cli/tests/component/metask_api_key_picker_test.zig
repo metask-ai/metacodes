@@ -729,12 +729,12 @@ test "L2 metask api-key route: /effort takes only the levels the route declares,
     var svc = cc.session_service.SessionService.init(app);
     try std.testing.expect(!svc.setReasoningEffort(.medium).ok);
     try std.testing.expectEqual(before, app.config.reasoning_effort);
-    const refused = cc.session_service.execLine(&svc, allocator, "/effort medium");
-    try std.testing.expectEqual(cc.session_service.CommandOutcome.Kind.err, refused.outcome.kind);
+    const refused = cc.session_service.configOutcome(&svc, allocator, cc.session_intent.parse("/effort medium"));
+    try std.testing.expectEqual(cc.session_service.CommandOutcome.Kind.err, refused.kind);
     try std.testing.expectEqual(before, app.config.reasoning_effort);
 
-    const accepted = cc.session_service.execLine(&svc, allocator, "/effort max");
-    try std.testing.expectEqual(cc.session_service.CommandOutcome.Kind.reasoning_changed, accepted.outcome.kind);
+    const accepted = cc.session_service.configOutcome(&svc, allocator, cc.session_intent.parse("/effort max"));
+    try std.testing.expectEqual(cc.session_service.CommandOutcome.Kind.reasoning_changed, accepted.kind);
     try std.testing.expectEqual(core.types_mod.ReasoningEffort.max, app.config.reasoning_effort.?);
     try std.testing.expect(svc.setReasoningEffort(.low).ok);
     try std.testing.expectEqual(core.types_mod.ReasoningEffort.low, app.config.reasoning_effort.?);
@@ -763,8 +763,8 @@ test "L2 metask api-key route: /effort on a model that takes no level is refused
 
     var svc = cc.session_service.SessionService.init(app);
     try std.testing.expect(!svc.setReasoningEffort(.high).ok);
-    const refused = cc.session_service.execLine(&svc, allocator, "/effort high");
-    try std.testing.expectEqual(cc.session_service.CommandOutcome.Kind.err, refused.outcome.kind);
+    const refused = cc.session_service.configOutcome(&svc, allocator, cc.session_intent.parse("/effort high"));
+    try std.testing.expectEqual(cc.session_service.CommandOutcome.Kind.err, refused.kind);
 
     const captured = try sendOneTurn(app, server);
     try std.testing.expectEqualStrings("\"kimi-k3\"", captured.jsonField("model").?);

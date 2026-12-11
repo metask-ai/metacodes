@@ -13,9 +13,6 @@ const platform_sync = @import("platform").sync;
 const platform_term = @import("platform").terminal;
 const posix = std.posix;
 const app_mod = @import("metacodes-runner").app_root;
-const Conversation = @import("metacodes-internal").core.conversation.Conversation;
-const tools = @import("metacodes-internal").tools_root;
-const agent_loop = @import("metacodes-internal").core.agent_loop;
 const side_query = @import("side_query.zig");
 const permission_rules = @import("../permission_rules.zig");
 const skill_catalog = @import("../skill_catalog.zig");
@@ -30,7 +27,6 @@ const user_echo = @import("user_echo.zig");
 const cmd_output = @import("cmd_output.zig");
 const dialogs = @import("dialogs.zig");
 const multiline_mod = @import("multiline.zig");
-const render_mod = @import("render.zig");
 const transcript_mod = @import("metacodes-internal").core.transcript;
 const transcript_viewer = @import("transcript_viewer.zig");
 const picker_host = @import("picker_host.zig");
@@ -41,11 +37,9 @@ const auth_sdk = @import("agentcore-sdk");
 const sign_in = @import("sign_in.zig");
 const terminal_prompt = @import("../app/terminal_prompt.zig");
 const sdk = @import("agentcore-sdk");
-const progress = @import("progress.zig");
 const render_region_mod = @import("tui/render_region.zig");
 const abi_panels = @import("abi_panels.zig");
 const resize_wake = @import("tui/resize_wake.zig");
-const agent_job_registry_mod = @import("metacodes-internal").core.agent_job_registry;
 const msg_queue_mod = @import("msg_queue.zig");
 const test_hooks = @import("test_hooks.zig");
 const tui_term_root = @import("tui/term.zig");
@@ -55,10 +49,6 @@ const session_theme = @import("tui/session_theme.zig");
 const providers_cli = @import("../app/providers_cli.zig");
 const splash_player = @import("tui/splash_player.zig");
 const util_fs = @import("metacodes-base").util.fs;
-const ui_backend_mod = @import("metacodes-internal").core.protocol.ui_backend;
-const writer_backend_mod = @import("metacodes-internal").core.writer_backend;
-const tee_backend_mod = @import("metacodes-internal").core.tee_backend;
-const diagnostics_backend_mod = @import("metacodes-internal").core.diagnostics_backend;
 pub const run_policy = @import("../app/run_policy.zig");
 pub const goal_commands = @import("goal_commands.zig");
 pub const model_switch = @import("../model_switch.zig");
@@ -72,7 +62,6 @@ const run_journal = run_policy.journal;
 const tui_backend_mod = @import("tui/tui_backend.zig");
 const terminal_title = @import("tui/terminal_title.zig");
 const goal_mod = @import("metacodes-internal").core.goal;
-const usage_mod = @import("metacodes-internal").core.usage;
 const types_mod = @import("metacodes-internal").types;
 const util_time = @import("metacodes-base").util.time;
 const model_command = @import("model_command.zig");
@@ -228,10 +217,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     defer if (tty) terminal_title.restore();
     if (tty) terminal_title.setFromApp(app, .idle);
 
-    // 工具 progress 心跳:tty 下经 agent_loop Options.spawn_tick_fn 传入(per-session,非全局)。
-    // 非 TTY 不接(避免污染 pipe 输出)。具体在每次 run() 的 Options 里设 .spawn_tick_fn。
-    const spawn_tick: ?*const fn (u64, []const u8) void = if (tty) &progress.progressCb else null;
-
     // 待发送队列:生成期用户按回车提交的消息进此队列;本轮 LLM 结束后,主循环从队首
     // 逐条取出作为后续 input 续发,直到队空(对齐 Claude Code commandQueue)。
     var msg_queue = msg_queue_mod.MsgQueue.init(allocator);
@@ -298,7 +283,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         .msg_queue = &msg_queue,
         .unsent_draft = &unsent_draft,
         .history = &history,
-        .spawn_tick = spawn_tick,
         .feedback = &feedback_flow,
         .team = &team,
     };
@@ -774,7 +758,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 // /commit 和 /review：把预置 prompt 注入为 user message，走正常 agent_loop 路径
-                // (U11:注入经 service.submitMacro,prompt 常量归 session_service——web/daemon 同源)
                 .commit => {
                     if (refusedUnbound(app)) continue;
                     try runTurnAbi(&turn_host, .macro, .{ .text = &.{session_service.COMMIT_PROMPT} });
@@ -1136,7 +1119,6 @@ const TurnHost = struct {
     msg_queue: *msg_queue_mod.MsgQueue,
     unsent_draft: *?input.LineEditor,
     history: *history_mod.History,
-    spawn_tick: ?*const fn (u64, []const u8) void,
     feedback: *feedback_flow_mod.Flow,
     team: *teammates.Team,
 };
@@ -4394,13 +4376,6 @@ fn handleConfigCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
 pub const GoalCommand = goal_commands.Command;
 pub const parseGoalCommand = goal_commands.parse;
 
-fn parseContinuations(raw: []const u8) ?u32 {
-    const text = std.mem.trim(u8, raw, " \t");
-    if (text.len == 0) return 10;
-    const n = std.fmt.parseInt(u32, text, 10) catch return null;
-    return if (n == 0) null else n;
-}
-
 /// /kg —— KG 用户面(设计 v3-final §7:状态/记忆列表/删除/导出)。
 /// 无参=状态;`mem`=最近记忆;`forget <id>`=删除(投毒自救);`export`=导出 markdown。
 fn handleKg(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
@@ -4770,8 +4745,6 @@ fn costBudgetFromEnv() ?f64 {
     const b = std.fmt.parseFloat(f64, std.mem.span(v)) catch return null;
     return if (b > 0) b else null;
 }
-
-const scoped_recall_mod = @import("metacodes-internal").kg.scoped_recall;
 
 /// 打印某个 root(kg_root/kg_inbox)的 frontier。返回是否显示了内容(供"全空"提示)。
 fn printKgRootFrontier(allocator: std.mem.Allocator, kg: anytype, projects_dir: []const u8, pointer: []const u8, label: []const u8) bool {
@@ -6010,23 +5983,6 @@ const StartupSuggestionGit = struct {
 /// 实现移到 input.externalEdit(与 AskUserQuestion preview note 共用),此处转发。
 fn externalEdit(allocator: std.mem.Allocator, current: []const u8) ![]u8 {
     return input.externalEdit(allocator, current);
-}
-
-fn fixtureJob(description: []const u8, tool_calls: u32, tokens: u64, tool: []const u8, tool_input: []const u8, status: @FieldType(abi_panels.Job, "status")) abi_panels.Job {
-    return .{
-        .kind = "agent",
-        .id = "",
-        .status = status,
-        .description = description,
-        .agent_type = "Explore",
-        .foreground = true,
-        .turns = 0,
-        .tool_calls = tool_calls,
-        .tokens = tokens,
-        .started_ms = util_time.nowMs(),
-        .current_tool = tool,
-        .current_tool_input = tool_input,
-    };
 }
 
 fn stopSelectedAgent(app: *app_mod.App, region: *render_region_mod.RenderRegion) !void {

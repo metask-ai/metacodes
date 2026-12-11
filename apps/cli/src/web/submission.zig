@@ -9,7 +9,7 @@
 //! touching the App — the permission mode is a closed vocabulary — and refuses
 //! a bad field before anything is queued. Whether a model can be used depends
 //! on the App's provider and catalog, so the driver checks it when it takes the
-//! submission (`web/session.zig` `startSubmission`).
+//! submission (`web/session.zig` `startAbiSubmission`).
 //!
 //! Other fields are ignored, except one a client relies on for safety: an
 //! `idempotency_key` is refused, because these hosts do not de-duplicate
