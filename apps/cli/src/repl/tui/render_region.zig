@@ -1662,7 +1662,7 @@ pub const RenderRegion = struct {
             return;
         }
         const live = self.permissionMode(app);
-        const mode = if (live != .default) live else self.ui.footer.mode;
+        const mode = if (live != .default) footer_widget.nativeMode(live) else self.ui.footer.mode;
         var agents: footer_widget.Agents = .{ .running = 0, .total = 0 };
         if (self.readAgents()) |snapshot| {
             var owned = snapshot;
@@ -1677,7 +1677,7 @@ pub const RenderRegion = struct {
         const notice = mcp_startup.notice(self.mcpSnapshot(app), &notice_buf);
 
         footer_widget.draw(w, self.cols, self.theme, .{
-            .mode = footer_widget.nativeMode(mode),
+            .mode = mode,
             .generating = self.inGeneration(),
             .editor = self.editorView(),
             .exit_hint = null,
