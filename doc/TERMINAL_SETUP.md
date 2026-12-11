@@ -620,8 +620,10 @@ Terminal 2.14 (455.1), whose default profile is Basic, and macOS 26.7.2 with
 Terminal 2.15 (470.2), whose default profile is Clear Dark. They show the run
 on the default profile itself (`--base default`); the run on a temporary copy
 gave the same in every cell except the name, the timing and route 3's undo
-cell: that one says the mapping went with the temporary profile, which the
-undo deleted, rather than that it was taken out with `defaults import`. Its
+cell. That cell says the mapping went with the temporary profile, which the
+undo deleted. The default-profile run's cell says the mapping was gone from the
+saved settings once Terminal saved its profiles, and that its undo ran no
+`defaults import`, because the saved settings already matched the start. Its
 name was `metacodes-key-probe-… 1`, and the AppleScript answers took 0.1 s and
 0.5 s.
 
