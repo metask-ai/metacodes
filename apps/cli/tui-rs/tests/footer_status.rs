@@ -608,7 +608,9 @@ fn shrink_stages_and_compact_hint_order() {
     assert!(d92(32, false).ends_with("  92%"));
     assert_eq!(d92(21, false), " ? for shortcuts");
     assert!(d92(50, true).ends_with("  92%"));
-    assert!(!d92(32, true).contains("92%"));
+    assert!(d92(32, true).starts_with(" ⏵⏵ auto mode on  "));
+    assert!(d92(32, true).ends_with("  92%"));
+    assert!(!d92(20, true).contains("92%"));
 }
 
 #[test]
@@ -1021,8 +1023,117 @@ fn mcp_notice_has_priority_over_right_group() {
 }
 
 #[test]
+fn replying_mode_drops_cycle_hint_before_truncating() {
+    for &look in &[Look::Dark, Look::Monochrome, Look::NoColor] {
+        let sep = if look == Look::Monochrome { "|" } else { "·" };
+        for &(w, expect_pct) in &[(50u16, true), (40, false), (36, false)] {
+            let mut d = configured_driver(
+                w,
+                Some(hy4_offer()),
+                "hy4-flash",
+                Some("high"),
+                45_000,
+                look,
+            );
+            d.state.info.permission_mode = "auto".into();
+            d.state.start_generating();
+            let raw = view::footer_line(&d.state).to_string();
+            assert!(raw.width() < w as usize, "{w} {look:?}: {raw:?}");
+            let (row, buf, y) = footer_row(&d);
+            assert_uniform_rows(&buf, w);
+            let expected_left = format!(" ⏵⏵ auto mode on {sep} esc to interrupt");
+            assert!(
+                row.starts_with(&expected_left),
+                "{w} {look:?}: expected {expected_left:?}, got {row:?}"
+            );
+            assert!(
+                !row.contains("shift+tab"),
+                "{w} {look:?}: cycle hint should be dropped: {row:?}"
+            );
+            if expect_pct {
+                assert_eq!(raw.width(), (w - 1) as usize, "{w} {look:?}: {raw:?}");
+                assert!(row.trim_end().ends_with("  22%"), "{w} {look:?}: {row:?}");
+            } else {
+                assert_eq!(row.trim_end(), expected_left, "{w} {look:?}: {row:?}");
+            }
+            if look == Look::Monochrome {
+                assert!(!row.contains('·') && !row.contains('…'), "{w}: {row:?}");
+                for x in 0..w {
+                    assert_eq!(buf[(x, y)].fg, Color::Reset);
+                    assert_eq!(buf[(x, y)].bg, Color::Reset);
+                    assert!(!buf[(x, y)].modifier.contains(Modifier::DIM));
+                }
+            }
+        }
+    }
+
+    let mut d92 = configured_driver(
+        50,
+        Some(hy4_offer()),
+        "hy4-flash",
+        Some("high"),
+        184_000,
+        Look::Dark,
+    );
+    d92.state.info.permission_mode = "auto".into();
+    d92.state.start_generating();
+    let line92 = view::footer_line(&d92.state);
+    let text92 = line92.to_string();
+    assert_eq!(text92.width(), 49);
+    assert!(
+        text92.starts_with(" ⏵⏵ auto mode on · esc to interrupt"),
+        "{text92:?}"
+    );
+    assert!(text92.ends_with("  92%"), "{text92:?}");
+    assert_eq!(line92.spans.last().unwrap().style, view::theme::danger());
+
+    for &(mode, short_left, tight_w) in &[
+        (
+            "accept_edits",
+            " ⏵⏵ accept edits on · esc to interrupt",
+            39u16,
+        ),
+        (
+            "full_access",
+            " ⏵⏵ bypass permissions on · esc to interrupt",
+            45u16,
+        ),
+        ("dont_ask", " ⏵⏵ don't ask on · esc to interrupt", 36u16),
+    ] {
+        let mut d50 = configured_driver(
+            50,
+            Some(hy4_offer()),
+            "hy4-flash",
+            Some("high"),
+            45_000,
+            Look::Dark,
+        );
+        d50.state.info.permission_mode = mode.into();
+        d50.state.start_generating();
+        let line50 = view::footer_line(&d50.state).to_string();
+        assert_eq!(line50.width(), 49, "{mode}: {line50:?}");
+        assert!(line50.starts_with(short_left), "{mode}: {line50:?}");
+        assert!(line50.ends_with("  22%"), "{mode}: {line50:?}");
+
+        let mut dtight = configured_driver(
+            tight_w,
+            Some(hy4_offer()),
+            "hy4-flash",
+            Some("high"),
+            45_000,
+            Look::Dark,
+        );
+        dtight.state.info.permission_mode = mode.into();
+        dtight.state.start_generating();
+        let (row, buf, _) = footer_row(&dtight);
+        assert_uniform_rows(&buf, tight_w);
+        assert_eq!(row.trim_end(), short_left, "{mode} at {tight_w}: {row:?}");
+    }
+}
+
+#[test]
 fn verbatim_rendered_footer_samples() {
-    for &w in &[120u16, 80, 50] {
+    for &w in &[120u16, 80, 50, 40] {
         let idle = configured_driver(
             w,
             Some(hy4_offer()),

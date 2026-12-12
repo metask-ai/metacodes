@@ -1049,18 +1049,6 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
         !state.is_generating() && draft.contains(crate::composer::paste::MARKER);
     let pending = state.pending_mode.as_deref();
     let show_mode = (!title.is_empty() || pending.is_some()) && !paste_placeholder;
-    let mode_plain = match pending {
-        _ if !show_mode => String::new(),
-        Some(next) => {
-            let symbol = if title.is_empty() { "" } else { "⏵⏵ " };
-            format!(
-                " {symbol}{} → {} once this turn ends",
-                mode_title_or_default(mode),
-                mode_title_or_default(next)
-            )
-        }
-        None => format!(" ⏵⏵ {title} on (shift+tab to cycle)"),
-    };
     let any_agents = !state.agents.is_empty();
     let running_agents = state.agents.iter().any(|a| a.running());
     let hint = if state.is_generating() {
@@ -1086,6 +1074,25 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
             format!("{base} · ← for agents")
         } else {
             base.to_string()
+        }
+    };
+    let mode_plain = match pending {
+        _ if !show_mode => String::new(),
+        Some(next) => {
+            let symbol = if title.is_empty() { "" } else { "⏵⏵ " };
+            format!(
+                " {symbol}{} → {} once this turn ends",
+                mode_title_or_default(mode),
+                mode_title_or_default(next)
+            )
+        }
+        None => {
+            let full = format!(" ⏵⏵ {title} on (shift+tab to cycle)");
+            if full.width() + hint.width() > room {
+                format!(" ⏵⏵ {title} on")
+            } else {
+                full
+            }
         }
     };
     let mode_shown = truncate_to_width(&mode_plain, room).to_string();
