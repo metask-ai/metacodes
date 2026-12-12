@@ -317,8 +317,11 @@ def test_tty_models_selects_api_key_then_model_and_answers_with_selected_key(bin
     if _ModelsTwoStepMock.message_models[-1:] != [DEV_MODEL]:
         raise AssertionError(f"/v1/messages 未使用选中的模型: {_ModelsTwoStepMock.message_models!r}")
     body = _ModelsTwoStepMock.message_bodies[-1]
-    if '"output_config"' in body or '"thinking"' in body:
-        raise AssertionError(f"reasoning=none 时 /v1/messages 不应带 thinking/output_config: {body!r}")
+    parsed = json.loads(body)
+    if parsed.get("thinking") != {"type": "disabled"} or "output_config" in parsed:
+        raise AssertionError(
+            f"reasoning=none on Metask /v1/messages must send thinking.type=disabled without output_config: {body!r}"
+        )
 
 
 def test_tty_models_with_a_plain_api_key_is_not_offered(bin_path):
