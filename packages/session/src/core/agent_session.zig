@@ -7097,6 +7097,29 @@ fn abortShellUntilDelivered(self: *AgentSession, operation_id: u64) !void {
     }
 }
 
+fn expectShellOutputOrJobExit(self: *AgentSession, result_json: []const u8, needle: []const u8) !void {
+    if (std.mem.indexOf(u8, result_json, needle) != null) return;
+    const Backgrounded = struct { auto_backgrounded: bool, job_id: []const u8 };
+    var parsed = try std.json.parseFromSlice(Backgrounded, std.testing.allocator, result_json, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.auto_backgrounded);
+    const registry = if (self.jobs) |*jobs| jobs else return error.TestUnexpectedResult;
+    var waited_ms: u64 = 0;
+    while (true) {
+        registry.reapExited();
+        const job = registry.get(parsed.value.job_id) orelse return error.TestUnexpectedResult;
+        if (job.status != .running) {
+            const stdout = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, job.stdout_path, std.testing.allocator, .limited(64 * 1024));
+            defer std.testing.allocator.free(stdout);
+            try std.testing.expect(std.mem.indexOf(u8, stdout, needle) != null);
+            return;
+        }
+        if (waited_ms >= 60_000) return error.TestUnexpectedResult;
+        sync.sleepMs(10);
+        waited_ms += 10;
+    }
+}
+
 fn expectEveryActivityRefusedDuringShell(self: *AgentSession, fake: *CompactTestProvider) !void {
     var sink_probe = SinkProbe{};
     try std.testing.expectError(error.SessionBusy, self.beginRun(1, sink_probe.sink()));
@@ -7174,7 +7197,7 @@ test "AgentSession abortShell stops the running command addressed by its operati
     const unaddressed = try self.runShell(std.testing.allocator, "echo unaddressed", .unaddressed);
     defer std.testing.allocator.free(unaddressed.result_json);
     try std.testing.expectEqual(AgentSession.ShellOutcome.completed, unaddressed.outcome);
-    try std.testing.expect(std.mem.indexOf(u8, unaddressed.result_json, "unaddressed") != null);
+    try expectShellOutputOrJobExit(self, unaddressed.result_json, "unaddressed");
     try std.testing.expectEqual(@as(u64, 1), self.last_admitted_shell_id);
     try std.testing.expectError(error.AbortTooLate, self.abortShell(1));
 
