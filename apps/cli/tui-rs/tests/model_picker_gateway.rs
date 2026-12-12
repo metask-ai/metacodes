@@ -127,9 +127,17 @@ fn a_metask_sign_in_shows_loading_until_the_gateway_answers_and_never_the_built_
     d.kernel.refreshed_offers = Some(listing(Some(("listed", None)), &[from_gateway()]));
     let waiting = open_model(&mut d);
     assert_eq!(status(&d), Status::Loading);
+    let rule = format!("  {}", "─".repeat(97));
     assert_eq!(
         waiting.lines().collect::<Vec<_>>(),
-        vec!["  Model (loading)", "  loading models…", "  esc cancel"]
+        vec![
+            "  Model (loading)",
+            "  Search: Type to filter…",
+            rule.as_str(),
+            "  loading models…",
+            rule.as_str(),
+            "  esc cancel",
+        ]
     );
     let listed = gateway_answers(&mut d);
     assert_eq!(d.kernel.refreshes, 1);

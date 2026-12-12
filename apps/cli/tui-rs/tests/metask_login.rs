@@ -155,12 +155,12 @@ fn browser_sign_in_lists_models_then_levels_and_completes_with_the_choice() {
     assert_eq!(stage(&d), Some(Stage::ChooseEffort));
     let rows = screen(&d);
     has(&rows, "Select a reasoning level:");
-    has(&rows, "❯ 3. medium");
+    has(&rows, "❯ 1. default");
     d.kernel.json.insert(
         Slot::LoginComplete,
         Ok(r#"{"replaced":"revoked","default_forgotten":false}"#.into()),
     );
-    key(&mut d, KeyCode::Enter);
+    key(&mut d, KeyCode::Char('4'));
     assert_eq!(
         calls(&d, Slot::LoginComplete),
         vec![
@@ -258,9 +258,18 @@ fn device_code_with_a_single_level_completes_at_once_and_a_refusal_changes_nothi
     );
     has(&rows, "ABCD-EFGH");
     assert!(!rows.contains("Address:"));
+    let gateway = serde_json::json!({"data": [
+        {"id": "switch-1", "capabilities": {
+            "endpoints": {"messages": {"supported": true}},
+            "reasoning": {"supported": true, "translated": true, "efforts": ["high"], "default_effort": "high", "disable": {"supported": false}}}}
+    ]})
+    .to_string();
     poll(
         &mut d,
-        &format!(r#"{{"state":"awaiting_completion","transcript":"",{MODELS}}}"#),
+        &format!(
+            r#"{{"state":"awaiting_completion","transcript":"",{MODELS},"models_json":{}}}"#,
+            serde_json::Value::String(gateway)
+        ),
     );
     d.kernel
         .json
@@ -268,7 +277,7 @@ fn device_code_with_a_single_level_completes_at_once_and_a_refusal_changes_nothi
     key(&mut d, KeyCode::Char('2'));
     assert_eq!(
         calls(&d, Slot::LoginComplete),
-        vec![r#"{"action":"store","effort":"high","model":"switch-1"}"#.to_string()]
+        vec![r#"{"action":"store","effort":null,"model":"switch-1"}"#.to_string()]
     );
     assert_eq!(
         texts(&d).last().unwrap(),
@@ -373,6 +382,7 @@ fn choose_switch(d: &mut Driver, replies: Vec<Result<String, String>>) {
     d.kernel
         .json_queue
         .insert(Slot::LoginComplete, replies.into_iter().collect());
+    key(d, KeyCode::Char('2'));
     key(d, KeyCode::Char('2'));
 }
 
@@ -481,7 +491,7 @@ fn models_only_chat_serves_are_offered_and_a_chosen_one_becomes_the_session_and_
         {"id": "glm-5", "capabilities": {"endpoints": {"messages": {"supported": true}, "chat_completions": {"supported": true}}}},
         {"id": "qwen4-max", "max_input_tokens": 128000, "capabilities": {
             "endpoints": {"messages": {"supported": false}, "chat_completions": {"supported": true}},
-            "reasoning": {"efforts": ["high"]}}},
+            "reasoning": {"supported": true, "translated": true, "efforts": ["high"]}}},
         {"id": "seedance-2.0", "capabilities": {"endpoints": {"messages": {"supported": false}, "videos": {"supported": true}}}}
     ]})
     .to_string();
@@ -506,6 +516,7 @@ fn models_only_chat_serves_are_offered_and_a_chosen_one_becomes_the_session_and_
         .json
         .insert(Slot::ProviderSetDefault, Ok("{}".into()));
     key(&mut d, KeyCode::Char('3'));
+    key(&mut d, KeyCode::Char('2'));
     assert_eq!(
         calls(&d, Slot::LoginComplete),
         vec![r#"{"action":"complete","effort":null,"model":null}"#.to_string()]
@@ -781,6 +792,7 @@ fn a_session_that_started_without_its_metask_sign_in_picks_sign_in_again_while_u
         Ok(r#"{"replaced":"revoked","default_forgotten":false}"#.into()),
     );
     key(&mut d, KeyCode::Char('2'));
+    key(&mut d, KeyCode::Enter);
     assert!(d.state.metask_dialog.is_none());
     assert!(!d.state.metask_refused);
     assert!(!d.state.info.started_without_metask_sign_in);

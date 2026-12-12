@@ -133,20 +133,27 @@ impl Theme {
 
 pub fn ascii_glyph(c: char) -> Option<char> {
     Some(match c {
-        '─' | '━' | '╌' => '-',
+        '━' => '=',
+        '─' | '╌' => '-',
         '│' | '┃' | '╎' => '|',
         '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' => {
             '+'
         }
         '└' | '⎿' => '\\',
         '⚙' | '⏺' | '●' => '*',
+        '◉' => '@',
         '✓' | '✔' => '+',
         '✗' => 'X',
         '✘' => 'x',
         '•' => '-',
+        '·' => '|',
         '✻' => '~',
+        '↑' => '^',
         '↓' => 'v',
-        '◯' => 'o',
+        '○' | '◯' => 'o',
+        '←' | '◀' => '<',
+        '→' | '▶' => '>',
+        '…' => '.',
         _ => return None,
     })
 }
@@ -157,6 +164,7 @@ pub fn fold_ascii(text: &str) -> String {
         match c {
             '→' => out.push_str("->"),
             '←' => out.push_str("<-"),
+            '…' => out.push_str("..."),
             '☐' => out.push_str("[ ]"),
             '☒' => out.push_str("[x]"),
             other => out.push(ascii_glyph(other).unwrap_or(other)),

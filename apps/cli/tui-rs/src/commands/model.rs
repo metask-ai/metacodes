@@ -210,12 +210,16 @@ pub fn outcome(resolution: Resolution, within: Within, on: Option<&RouteChannel>
     }
 }
 
-fn commit(offer: &Offer) -> Vec<Effect> {
+fn commit(state: &UiState, offer: &Offer) -> Vec<Effect> {
+    let controls = state
+        .remembered_effort_for_offer(offer)
+        .map(|effort| vec![("reasoning_effort".to_string(), effort)])
+        .unwrap_or_default();
     vec![Effect::SelectOffer(model_picker::Commit {
         offer_id: offer.offer_id.clone(),
         revision: offer.revision,
         display_name: offer.display_name.clone(),
-        controls: Vec::new(),
+        controls,
         scope: model_picker::Scope::Session,
         via: None,
     })]
@@ -260,7 +264,7 @@ pub fn resolved(
         }
     };
     match (found, form) {
-        (Outcome::Switch(offer), _) => commit(&offer),
+        (Outcome::Switch(offer), _) => commit(state, &offer),
         (Outcome::Wider, _) => ask(&text, form, Within::Catalog),
         (_, Form::Bare) => pick(state, &text),
         (Outcome::Ambiguous(found), Form::Verb) => {

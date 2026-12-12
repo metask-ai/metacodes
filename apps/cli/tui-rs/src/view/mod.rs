@@ -91,10 +91,26 @@ pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> 
     if let Some(p) = state.teamwork.as_ref().filter(|p| p.shows_dialog()) {
         return Some(teamwork::dialog_lines(p, width));
     }
+    state.picker.as_ref().map(|picker| {
+        model_picker::lines_for(picker, width, state.is_generating(), state.theme.unicode())
+    })
+}
+
+pub fn overlay_cursor(state: &UiState, width: u16) -> Option<(u16, u16)> {
+    if state.dialog.is_some()
+        || state.help_dialog.is_some()
+        || state.login_dialog.is_some()
+        || state.metask_kept.is_some()
+        || state.metask_dialog.is_some()
+        || state.skills_dialog.is_some()
+        || state.teamwork.as_ref().is_some_and(|p| p.shows_dialog())
+    {
+        return None;
+    }
     state
         .picker
         .as_ref()
-        .map(|picker| model_picker::lines(picker, width, state.is_generating()))
+        .and_then(|picker| model_picker::cursor_pos_for(picker, width, state.theme.unicode()))
 }
 
 pub fn layout(state: &UiState) -> Areas {
@@ -296,7 +312,14 @@ fn render_body(state: &UiState, frame: &mut Frame) {
     }
     render_transcript(state, areas.transcript.intersection(area), buf);
     if let Some(lines) = overlay_lines(state, state.width) {
-        draw_lines(buf, areas.dialog.intersection(area), &lines);
+        let dialog = areas.dialog.intersection(area);
+        draw_lines(buf, dialog, &lines);
+        if let Some((cx, cy)) = overlay_cursor(state, state.width)
+            && cx < dialog.width
+            && cy < dialog.height
+        {
+            frame.set_cursor_position(Position::new(dialog.x + cx, dialog.y + cy));
+        }
         return;
     }
     let activity = activity_lines(state, state.width);
