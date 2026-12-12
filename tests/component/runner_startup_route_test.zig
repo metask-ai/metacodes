@@ -815,34 +815,55 @@ const REASONING_GATEWAY_MODELS =
     "{\"id\":\"gemini-3.8-flash\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":true}}}}" ++
     "]}";
 
-test "runner start 1A: --model and METACODES_MODEL do not inherit auth.json reasoning_effort" {
+test "runner start 1A: --model and METACODES_MODEL keep auth.json reasoning_effort for same model and drop it for different model" {
     var case: Case = undefined;
     try case.init();
     defer case.deinit();
     const a = case.arena();
-    var gateway = try harness.MockServer.startCassette(&.{ REASONING_GATEWAY_MODELS, ANTHROPIC_SSE, REASONING_GATEWAY_MODELS, ANTHROPIC_SSE }, 0);
+    var gateway = try harness.MockServer.startCassette(&.{
+        REASONING_GATEWAY_MODELS, ANTHROPIC_SSE,
+        REASONING_GATEWAY_MODELS, ANTHROPIC_SSE,
+        REASONING_GATEWAY_MODELS, ANTHROPIC_SSE,
+        REASONING_GATEWAY_MODELS, ANTHROPIC_SSE,
+    }, 0);
     defer gateway.stop();
     const origin = try originOf(a, gateway);
     try case.storeSession(origin);
     try case.write("state/auth.json", "{\"selected_model\":\"hy4-flash\",\"reasoning_effort\":\"high\"}");
 
-    const by_flag = try case.runProbing(&.{}, &.{ "--model", "gemini-3.8-flash", "-p", "hi" });
-    errdefer std.debug.print("by_flag exit {d}; stderr:\n{s}\n", .{ by_flag.exit_code, by_flag.stderr });
-    try testing.expectEqual(@as(i32, 0), by_flag.exit_code);
-    const turn_flag = gateway.lastRequest() orelse return error.NoRequestCaptured;
-    try testing.expectEqualStrings("\"gemini-3.8-flash\"", turn_flag.jsonField("model") orelse "");
-    try testing.expect(turn_flag.jsonField("thinking") == null);
-    try testing.expect(turn_flag.jsonField("output_config") == null);
-    try testing.expect(turn_flag.jsonField("reasoning_effort") == null);
+    const by_flag_diff = try case.runProbing(&.{}, &.{ "--model", "gemini-3.8-flash", "-p", "hi" });
+    errdefer std.debug.print("by_flag_diff exit {d}; stderr:\n{s}\n", .{ by_flag_diff.exit_code, by_flag_diff.stderr });
+    try testing.expectEqual(@as(i32, 0), by_flag_diff.exit_code);
+    const turn_flag_diff = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"gemini-3.8-flash\"", turn_flag_diff.jsonField("model") orelse "");
+    try testing.expect(turn_flag_diff.jsonField("thinking") == null);
+    try testing.expect(turn_flag_diff.jsonField("output_config") == null);
+    try testing.expect(turn_flag_diff.jsonField("reasoning_effort") == null);
 
-    const by_env = try case.runProbing(&.{"METACODES_MODEL=gemini-3.8-flash"}, &.{ "-p", "hi" });
-    errdefer std.debug.print("by_env exit {d}; stderr:\n{s}\n", .{ by_env.exit_code, by_env.stderr });
-    try testing.expectEqual(@as(i32, 0), by_env.exit_code);
-    const turn_env = gateway.lastRequest() orelse return error.NoRequestCaptured;
-    try testing.expectEqualStrings("\"gemini-3.8-flash\"", turn_env.jsonField("model") orelse "");
-    try testing.expect(turn_env.jsonField("thinking") == null);
-    try testing.expect(turn_env.jsonField("output_config") == null);
-    try testing.expect(turn_env.jsonField("reasoning_effort") == null);
+    const by_env_diff = try case.runProbing(&.{"METACODES_MODEL=gemini-3.8-flash"}, &.{ "-p", "hi" });
+    errdefer std.debug.print("by_env_diff exit {d}; stderr:\n{s}\n", .{ by_env_diff.exit_code, by_env_diff.stderr });
+    try testing.expectEqual(@as(i32, 0), by_env_diff.exit_code);
+    const turn_env_diff = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"gemini-3.8-flash\"", turn_env_diff.jsonField("model") orelse "");
+    try testing.expect(turn_env_diff.jsonField("thinking") == null);
+    try testing.expect(turn_env_diff.jsonField("output_config") == null);
+    try testing.expect(turn_env_diff.jsonField("reasoning_effort") == null);
+
+    const by_flag_same = try case.runProbing(&.{}, &.{ "--model", "hy4-flash", "-p", "hi" });
+    errdefer std.debug.print("by_flag_same exit {d}; stderr:\n{s}\n", .{ by_flag_same.exit_code, by_flag_same.stderr });
+    try testing.expectEqual(@as(i32, 0), by_flag_same.exit_code);
+    const turn_flag_same = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"hy4-flash\"", turn_flag_same.jsonField("model") orelse "");
+    try testing.expectEqualStrings("{\"type\":\"adaptive\"}", turn_flag_same.jsonField("thinking") orelse "");
+    try testing.expectEqualStrings("{\"effort\":\"high\"}", turn_flag_same.jsonField("output_config") orelse "");
+
+    const by_env_same = try case.runProbing(&.{"METACODES_MODEL=hy4-flash"}, &.{ "-p", "hi" });
+    errdefer std.debug.print("by_env_same exit {d}; stderr:\n{s}\n", .{ by_env_same.exit_code, by_env_same.stderr });
+    try testing.expectEqual(@as(i32, 0), by_env_same.exit_code);
+    const turn_env_same = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"hy4-flash\"", turn_env_same.jsonField("model") orelse "");
+    try testing.expectEqualStrings("{\"type\":\"adaptive\"}", turn_env_same.jsonField("thinking") orelse "");
+    try testing.expectEqualStrings("{\"effort\":\"high\"}", turn_env_same.jsonField("output_config") orelse "");
 }
 
 test "runner start 1B: Metask preset and global_selection with null effort do not inherit auth.json reasoning_effort" {
