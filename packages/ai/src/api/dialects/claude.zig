@@ -6,8 +6,8 @@
 //!
 //! ## 接入点
 //!
-//! - Provider:`packages/ai/src/provider/profiles/metask.zig`(默认路径,`https://napi.metask-ai.com`,
-//!   Anthropic messages)。环境变量 `METASK_API_KEY`。
+//! - 直连 Anthropic 兼容路由的兜底方言；Metask 网关（`packages/ai/src/provider/profiles/metask.zig`）
+//!   使用专属统一网关方言 `packages/ai/src/api/dialects/metask.zig`。
 //! - 其它厂商的 Anthropic 兼容渠道(DeepSeek、Kimi、Qwen、MiniMax、Z.AI)在各自 profile 里,
 //!   路由声明各自的方言,这几家在 Anthropic wire 上都有专属方言;没声明方言、名字也认不出
 //!   厂商的 Anthropic 路由用本方言。
@@ -86,8 +86,8 @@ pub const wire = Dialect{
 fn serializeThinking(ctx: *anyopaque, p: ModelProfile, effort: ?ReasoningEffort, out: *std.ArrayList(u8), a: std.mem.Allocator) anyerror!void {
     _ = ctx;
     const e = effort orelse return;
-    if (!e.active()) {
-        if (p.thinking_switch != .family) try out.appendSlice(a, ",\"thinking\":{\"type\":\"disabled\"}");
+    if (e == .none or e == .minimal) {
+        if (p.thinking_switch == .off_or_levels or p.thinking_switch == .off_or_on) try out.appendSlice(a, ",\"thinking\":{\"type\":\"disabled\"}");
         return;
     }
     if (p.thinking_switch == .off_or_on) {
@@ -165,6 +165,9 @@ test "Claude: 选了档位才发 adaptive + output_config;xhigh→max,其余原�
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"effort\":\"medium\"") != null);
     out.clearRetainingCapacity();
     try d.serializeThinking(.{}, null, &out, allocator);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+    out.clearRetainingCapacity();
+    try d.serializeThinking(.{}, .minimal, &out, allocator);
     try std.testing.expectEqual(@as(usize, 0), out.items.len);
 }
 

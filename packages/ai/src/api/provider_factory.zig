@@ -19,6 +19,7 @@ const types = @import("../types.zig");
 const dialect_mod = @import("dialect.zig");
 const auth_header_mod = @import("auth_header.zig");
 const limits_mod = @import("model_limits.zig");
+const catalog_mod = @import("catalog.zig");
 const image_capability = @import("image_capability.zig");
 const credential_mod = @import("credential_cell.zig");
 const secure = @import("metacodes-base").util.secure;
@@ -100,6 +101,31 @@ pub const OwnedProvider = struct {
             .anthropic => |c| c,
             else => self.web_search,
         };
+    }
+
+    pub fn replaceCatalog(self: *OwnedProvider, catalog: ?*const catalog_mod.Catalog) error{OutOfMemory}!void {
+        switch (self.client) {
+            .anthropic => |c| {
+                const next = if (catalog) |cat| try cat.clone(self.allocator) else catalog_mod.Catalog.init(self.allocator);
+                c.catalog.deinit();
+                c.catalog = next;
+            },
+            .openai => |c| {
+                const next: ?catalog_mod.Catalog = if (catalog) |cat| try cat.clone(self.allocator) else null;
+                if (c.catalog) |*old| old.deinit();
+                c.catalog = next;
+            },
+            .gemini => |c| {
+                const next: ?catalog_mod.Catalog = if (catalog) |cat| try cat.clone(self.allocator) else null;
+                if (c.catalog) |*old| old.deinit();
+                c.catalog = next;
+            },
+            .bedrock => |c| {
+                const next: ?catalog_mod.Catalog = if (catalog) |cat| try cat.clone(self.allocator) else null;
+                if (c.catalog) |*old| old.deinit();
+                c.catalog = next;
+            },
+        }
     }
 
     pub fn deinit(self: OwnedProvider) void {

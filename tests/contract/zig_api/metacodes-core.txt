@@ -876,6 +876,7 @@ metacodes-core.agent_session.AgentSession.run_policy: run_policy_mod.Owned
 metacodes-core.agent_session.AgentSession.tier_tables: std.heap.ArenaAllocator
 metacodes-core.agent_session.AgentSession.request_overrides: run_policy_mod.RequestOverrides = .{}
 metacodes-core.agent_session.AgentSession.override_strings: std.heap.ArenaAllocator
+metacodes-core.agent_session.AgentSession.model_catalog: ?@import("catalog.zig").Catalog = null
 metacodes-core.agent_session.AgentSession.model_tiers: ?*const model_tiers_mod.ProviderTiers = null
 metacodes-core.agent_session.AgentSession.rsi_policies: std.ArrayList(*rsi_mod.Loaded) = .empty
 metacodes-core.agent_session.AgentSession.rsi_policy: ?*const rsi_mod.Policy = null
@@ -1019,6 +1020,7 @@ metacodes-core.agent_session.AgentSession.ContextUsage.of: fn of(conversation: *
 metacodes-core.agent_session.AgentSession.abortCompact: fn abortCompact( self: *AgentSession, operation_id: u64, ) AbortCompactError!void
 metacodes-core.agent_session.AgentSession.awaitProviderCancelsDrained: fn awaitProviderCancelsDrained(self: *AgentSession) void
 metacodes-core.agent_session.AgentSession.setRoute: fn setRoute(self: *AgentSession, route: Route) RouteMutationError!void
+metacodes-core.agent_session.AgentSession.setModelCatalog: fn setModelCatalog(self: *AgentSession, next: ?@import("catalog.zig").Catalog) (LifecycleError || error{OutOfMemory})!void
 metacodes-core.agent_session.AgentSession.runText: fn runText(self: *AgentSession, run_id: u64, prompt: []const u8, max_turns: u32, sink: EventSink) anyerror!agent_loop.RunResult
 metacodes-core.agent_session.AgentSession.runUserParts: fn runUserParts( self: *AgentSession, run_id: u64, parts: []const message_mod.UserContentPart, max_turns: u32, sink: EventSink, ) anyerror!agent_loop.RunResult
 metacodes-core.agent_session.AgentSession.setResponseObserver: fn setResponseObserver( self: *AgentSession, observer: ?@import("response_candidate.zig").Observer, ) void
@@ -8547,6 +8549,7 @@ metacodes-core.api_provider_factory.OwnedProvider.kind: fn kind(self: *const Own
 metacodes-core.api_provider_factory.OwnedProvider.provider: fn provider(self: *OwnedProvider) provider_mod.Provider
 metacodes-core.api_provider_factory.OwnedProvider.anthropicClient: fn anthropicClient(self: *OwnedProvider) ?*client_mod.Client
 metacodes-core.api_provider_factory.OwnedProvider.webSearchClient: fn webSearchClient(self: *OwnedProvider) ?*client_mod.Client
+metacodes-core.api_provider_factory.OwnedProvider.replaceCatalog: fn replaceCatalog(self: *OwnedProvider, catalog: ?*const catalog_mod.Catalog) error{OutOfMemory}!void
 metacodes-core.api_provider_factory.OwnedProvider.deinit: fn deinit(self: OwnedProvider) void
 metacodes-core.api_provider_factory.Factory: struct
 metacodes-core.api_provider_factory.Factory.ctx: *anyopaque
@@ -9044,6 +9047,13 @@ metacodes-core.api_aws_event_stream.readFrame: fn readFrame(reader: *std.Io.Read
 metacodes-core.api_aws_event_stream.encode: fn encode(allocator: std.mem.Allocator, headers: []const [2][]const u8, payload: []const u8) ![]u8
 metacodes-core.api_aws_event_stream.encodeEvent: fn encodeEvent(allocator: std.mem.Allocator, event_type: []const u8, json: []const u8) ![]u8
 metacodes-core.provider_metask_catalog: file
+metacodes-core.provider_metask_catalog.RawReasoning: struct
+metacodes-core.provider_metask_catalog.RawReasoning.present: bool = false
+metacodes-core.provider_metask_catalog.RawReasoning.supported: ?bool = null
+metacodes-core.provider_metask_catalog.RawReasoning.translated: ?bool = null
+metacodes-core.provider_metask_catalog.RawReasoning.efforts: EffortsField = .missing
+metacodes-core.provider_metask_catalog.RawReasoning.default_effort: ?types.ReasoningEffort = null
+metacodes-core.provider_metask_catalog.RawReasoning.disable_supported: bool = false
 metacodes-core.provider_metask_catalog.Model: struct
 metacodes-core.provider_metask_catalog.Model.id: []const u8
 metacodes-core.provider_metask_catalog.Model.display_name: []const u8
@@ -9054,7 +9064,9 @@ metacodes-core.provider_metask_catalog.Model.vision: offer.Tri
 metacodes-core.provider_metask_catalog.Model.messages: offer.Tri = .unknown
 metacodes-core.provider_metask_catalog.Model.chat_completions: offer.Tri = .unknown
 metacodes-core.provider_metask_catalog.Model.efforts: []const []const u8 = &.{}
+metacodes-core.provider_metask_catalog.Model.default_effort: ?[]const u8 = null
 metacodes-core.provider_metask_catalog.Model.thinking_off_or_on: bool = false
+metacodes-core.provider_metask_catalog.Model.raw_reasoning: RawReasoning = .{}
 metacodes-core.provider_metask_catalog.Catalog: struct
 metacodes-core.provider_metask_catalog.Catalog.arena: std.heap.ArenaAllocator
 metacodes-core.provider_metask_catalog.Catalog.models: std.ArrayList(Model)
@@ -9101,6 +9113,7 @@ metacodes-core.api_dialect.Vendor.qwen
 metacodes-core.api_dialect.Vendor.minimax
 metacodes-core.api_dialect.Vendor.mistral
 metacodes-core.api_dialect.Vendor.openrouter
+metacodes-core.api_dialect.Vendor.metask
 metacodes-core.api_dialect.Vendor.parse: fn parse(text: []const u8) ?Vendor
 metacodes-core.api_dialect.Vendor.name: fn name(self: Vendor) []const u8
 metacodes-core.api_dialect.DialectDeclaration: struct
@@ -9330,6 +9343,7 @@ metacodes-core.model_adapter.ThinkingSwitch: enum
 metacodes-core.model_adapter.ThinkingSwitch.family
 metacodes-core.model_adapter.ThinkingSwitch.off_or_levels
 metacodes-core.model_adapter.ThinkingSwitch.off_or_on
+metacodes-core.model_adapter.ThinkingSwitch.unsupported
 metacodes-core.model_adapter.ResponseFormatSupport: enum
 metacodes-core.model_adapter.ResponseFormatSupport.json_schema
 metacodes-core.model_adapter.ResponseFormatSupport.json_object_only

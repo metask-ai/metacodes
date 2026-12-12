@@ -359,6 +359,10 @@ pub const Plan = struct {
     forced_tool: bool = true,
 };
 
+fn isOff(effort: ReasoningEffort) bool {
+    return effort == .none or effort == .minimal;
+}
+
 /// Claude's `additionalModelRequestFields` members for one request.
 pub fn claudeFields(version: ClaudeVersion, effort: ?ReasoningEffort, shape: RequestShape, out: *std.ArrayList(u8), a: std.mem.Allocator) !Plan {
     const conflict = shape.sampling or shape.forced_tool;
@@ -368,7 +372,7 @@ pub fn claudeFields(version: ClaudeVersion, effort: ?ReasoningEffort, shape: Req
             // Off when omitted: a conflicting request simply does not think.
             if (conflict) return .{};
             const e = effort orelse return .{};
-            if (!e.active()) return .{};
+            if (isOff(e)) return .{};
             const budget = budgetFor(e, shape.max_tokens) orelse return .{};
             var buf: [96]u8 = undefined;
             try member(out, a, try std.fmt.bufPrint(&buf, "\"thinking\":{{\"type\":\"enabled\",\"budget_tokens\":{d}}}", .{budget}));
@@ -377,7 +381,7 @@ pub fn claudeFields(version: ClaudeVersion, effort: ?ReasoningEffort, shape: Req
         .adaptive => {
             if (conflict) return .{};
             const e = effort orelse return .{};
-            if (!e.active()) {
+            if (isOff(e)) {
                 try member(out, a, "\"thinking\":{\"type\":\"disabled\"}");
                 return .{};
             }
@@ -391,7 +395,7 @@ pub fn claudeFields(version: ClaudeVersion, effort: ?ReasoningEffort, shape: Req
                 return .{};
             }
             const e = effort orelse return .{};
-            if (!e.active()) {
+            if (isOff(e)) {
                 try member(out, a, "\"thinking\":{\"type\":\"disabled\"}");
                 return .{};
             }
@@ -401,7 +405,7 @@ pub fn claudeFields(version: ClaudeVersion, effort: ?ReasoningEffort, shape: Req
         .adaptive_only => {
             const plan: Plan = .{ .sampling = false, .forced_tool = false };
             const e = effort orelse return plan;
-            if (!e.active()) return plan;
+            if (isOff(e)) return plan;
             try adaptive(version, e, out, a);
             return plan;
         },
@@ -456,7 +460,7 @@ const GptOss = struct {
         _ = ctx;
         _ = p;
         const e = effort orelse return;
-        if (!e.active()) return;
+        if (isOff(e)) return;
         const name: []const u8 = switch (e) {
             .low => "low",
             .medium => "medium",
@@ -531,7 +535,11 @@ test "Bedrock Claude: adaptive thinking with effort on 4.6+, xhigh only from 4.7
     try std.testing.expect(std.mem.indexOf(u8, out.items, "\"effort\":\"xhigh\"") != null);
     try fields("anthropic.claude-sonnet-5", .none, &out);
     try std.testing.expectEqualStrings("\"thinking\":{\"type\":\"disabled\"}", out.items);
+    try fields("anthropic.claude-sonnet-5", .minimal, &out);
+    try std.testing.expectEqualStrings("\"thinking\":{\"type\":\"disabled\"}", out.items);
     try fields("anthropic.claude-sonnet-5", null, &out);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+    try fields("openai.gpt-oss-120b-1:0", .minimal, &out);
     try std.testing.expectEqual(@as(usize, 0), out.items.len);
 }
 

@@ -668,7 +668,7 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
     // The stored Metask login carries a Metask model and reasoning effort;
     // applying it to another provider's route would silently replace the
     // selected model.
-    if (metask_scope and startup_decision != .directory_unchosen) {
+    if (metask_scope and !saved_selection and startup_decision != .directory_unchosen) {
         applyStoredLoginSelection(allocator, &config) catch |err| {
             log.debug("auth", "stored model selection unavailable: {s}", .{@errorName(err)});
         };
@@ -1527,7 +1527,7 @@ fn listingIngests(allocator: std.mem.Allocator, gateway: []const u8, body: []con
 fn isUsableConfiguredSession(config: types.Config, source: auth.CredentialSource) bool {
     return switch (source) {
         .cli_api_key, .fd_api_key, .env_api_key => true,
-        .stored_api_key => config.model_explicit and config.reasoning_effort != null,
+        .stored_api_key => config.model_explicit,
         .stored_oauth => false,
     };
 }
@@ -1749,4 +1749,11 @@ pub fn initializeProcess(init: std.process.Init, release_layout: ?bool, print_he
 
 pub fn restoreProcess() void {
     platform_term.restoreConsoleCp();
+}
+
+test "isUsableConfiguredSession accepts stored_api_key with explicit model and null reasoning_effort" {
+    const with_model = types.Config{ .model_explicit = true, .reasoning_effort = null };
+    try std.testing.expect(isUsableConfiguredSession(with_model, .stored_api_key));
+    const without_model = types.Config{ .model_explicit = false, .reasoning_effort = null };
+    try std.testing.expect(!isUsableConfiguredSession(without_model, .stored_api_key));
 }
