@@ -3,6 +3,8 @@ const wire = @import("metask_agentcore_types");
 const auth = @import("auth.zig");
 const provider = @import("provider.zig");
 const command = @import("metacodes-teamwork").command;
+pub const progress = @import("metacodes-teamwork").progress;
+const Mutex = @import("platform").sync.Mutex;
 const interview = @import("metacodes-teamwork").interview;
 const types = @import("metacodes-teamwork").types;
 const AgentSession = @import("metacodes-session").core.agent_session.AgentSession;
@@ -12,18 +14,104 @@ const Failure = auth.Failure;
 const Error = auth.Error;
 const Writer = auth.Writer;
 
+pub const ProgressQueue = struct {
+    const Entry = struct { id: types.RunId, json: []u8 };
+    const limit = 1024 * 1024;
+    mutex: Mutex = .{},
+    items: std.ArrayList(Entry) = .empty,
+    bytes: usize = 0,
+    failed: ?progress.ObservationSink.Error = null,
+
+    pub fn append(self: *ProgressQueue, id: types.RunId, json: []u8) progress.ObservationSink.Error!void {
+        _ = self.mutex.lock();
+        defer _ = self.mutex.unlock();
+        if (self.failed) |err| return err;
+        errdefer |err| self.failed = err;
+        if (json.len > limit - self.bytes) return error.ResourceLimit;
+        try self.items.append(allocator, .{ .id = id, .json = json });
+        self.bytes += json.len;
+    }
+
+    pub fn fail(self: *ProgressQueue, err: progress.ObservationSink.Error) void {
+        _ = self.mutex.lock();
+        defer _ = self.mutex.unlock();
+        if (self.failed == null) self.failed = err;
+    }
+
+    pub fn take(self: *ProgressQueue) progress.ObservationSink.Error!std.ArrayList(Entry) {
+        _ = self.mutex.lock();
+        defer _ = self.mutex.unlock();
+        if (self.failed) |err| return err;
+        self.bytes = 0;
+        const items = self.items;
+        self.items = .empty;
+        return items;
+    }
+
+    fn discardStart(self: *ProgressQueue, id: types.RunId) void {
+        _ = self.mutex.lock();
+        defer _ = self.mutex.unlock();
+        for (self.items.items, 0..) |entry, i| {
+            if (!std.mem.eql(u8, entry.id.slice(), id.slice())) continue;
+            self.bytes -= entry.json.len;
+            allocator.free(self.items.orderedRemove(i).json);
+            return;
+        }
+    }
+
+    pub fn release(items: *std.ArrayList(Entry)) void {
+        for (items.items) |entry| allocator.free(entry.json);
+        items.deinit(allocator);
+    }
+};
+
+pub const Observers = struct {
+    interview: progress.ObservationSink,
+    background: progress.ObservationSink,
+};
+
+test "teamwork progress queue reports overflow and releases undelivered observations" {
+    var queue = ProgressQueue{};
+    defer ProgressQueue.release(&queue.items);
+    const id = try types.RunId.parse("queue-test");
+    const full = try allocator.alloc(u8, ProgressQueue.limit);
+    queue.append(id, full) catch |err| {
+        allocator.free(full);
+        return err;
+    };
+    var extra = [_]u8{0};
+    try std.testing.expectError(error.ResourceLimit, queue.append(id, &extra));
+    try std.testing.expectError(error.ResourceLimit, queue.take());
+}
+
 pub const State = struct {
     host: ?Host = null,
     proposal: ?*command.Proposal = null,
     runs: std.ArrayList(*command.Background) = .empty,
     abort: types.AbortSignal = types.AbortSignal.init(),
     state_root: []const u8 = "",
+    observers: ?Observers = null,
+    pending: ProgressQueue = .{},
+    observation_status: u32 = wire.STATUS_OK,
 
     pub fn deinit(self: *State) void {
+        self.stopBackground();
+        ProgressQueue.release(&self.pending.items);
+    }
+
+    pub fn stopBackground(self: *State) void {
+        self.abort.abort(.user_ctrl_c);
+        if (self.proposal) |proposal| proposal.deps.observer = null;
         self.discardProposal();
         for (self.runs.items) |run| run.stop();
         self.runs.deinit(allocator);
-        self.* = .{};
+        self.runs = .empty;
+        self.abort = types.AbortSignal.init();
+    }
+
+    fn checkObservation(self: *State, failure: *Failure) Error!void {
+        if (self.observation_status != wire.STATUS_OK)
+            return auth.refuse(failure, self.observation_status, "teamwork progress delivery failed");
     }
 
     pub fn holdsSession(self: *const State) bool {
@@ -106,8 +194,16 @@ const Host = struct {
         return of(ctx).session.makeDetachedProvider();
     }
 
-    fn rememberObservation(_: *anyopaque, _: []const u8, _: []const u8) bool {
-        return false;
+    fn rememberObservation(ctx: *anyopaque, text: []const u8, schema_type: []const u8) bool {
+        const host = of(ctx);
+        const kg = host.session.kg orelse return false;
+        const abort = &host.state.abort;
+        var client = kg.cloneForWorker(abort) orelse return false;
+        defer client.deinit();
+        client.setAbort(abort);
+        client.ensureReady();
+        _ = client.remember(.observation, text, schema_type, false) catch return false;
+        return true;
     }
 };
 
@@ -134,8 +230,10 @@ pub fn prepare(session: *AgentSession, state: *State, request_json: []const u8, 
     if (std.mem.trim(u8, request.request, " \t\r\n").len == 0) return provider.invalid(failure, "empty_request", &.{});
     state.state_root = try auth.resolvedRoot(failure);
     state.discardProposal();
+    try state.checkObservation(failure);
     if (state.host == null) state.host = .{ .session = session, .state = state };
-    const proposal = command.Proposal.create(state.host.?.appHost(), session.workspace.root, request.request, null) catch |err|
+    const observer = if (state.observers) |*observers| observers.interview.changes() else null;
+    const proposal = command.Proposal.create(state.host.?.appHost(), session.workspace.root, request.request, observer) catch |err|
         return refused(failure, err);
     state.proposal = proposal;
     var out = Writer.init();
@@ -151,12 +249,15 @@ pub fn interviewProposal(state: *State, request_json: []const u8, failure: *Fail
     const proposal = try state.pendingProposal(request.run_id, failure);
     const drafted = proposal.runInterview(&state.abort) catch |err| {
         state.discardProposal();
+        try state.checkObservation(failure);
         return refused(failure, err);
     };
+    try state.checkObservation(failure);
     var out = Writer.init();
     defer out.deinit();
     writeDrafted(&out, proposal.id, drafted) catch return auth.outOfMemory(failure);
     if (drafted != .text) state.discardProposal();
+    try state.checkObservation(failure);
     return out.finish() catch auth.outOfMemory(failure);
 }
 
@@ -170,8 +271,10 @@ pub fn start(state: *State, request_json: []const u8, failure: *Failure) Error![
     const id = proposal.id;
     proposal.settleInterview() catch |err| {
         state.discardProposal();
+        try state.checkObservation(failure);
         return refused(failure, err);
     };
+    try state.checkObservation(failure);
     const approved: interview.Approved = switch (request.decision) {
         .reject => {
             state.discardProposal();
@@ -183,8 +286,14 @@ pub fn start(state: *State, request_json: []const u8, failure: *Failure) Error![
         } else .{ .text = draft, .source = proposal.unchangedSource() },
     };
     state.runs.ensureUnusedCapacity(allocator, 1) catch return auth.outOfMemory(failure);
-    const job = proposal.start(approved) catch |err| {
+    if (proposal.cfg.candidates.len != 0) {
+        if (state.host.?.session.kg) |kg| kg.prepareWorkerClients();
+    }
+    const sink = if (state.observers) |*observers| &observers.background else null;
+    const job = proposal.startObserved(approved, sink) catch |err| {
+        state.pending.discardStart(id);
         state.discardProposal();
+        if (err == error.ResourceLimit) return auth.refuse(failure, wire.STATUS_RESOURCE_LIMIT, "teamwork progress queue is full");
         return refused(failure, err);
     };
     state.discardProposal();

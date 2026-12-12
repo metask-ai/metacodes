@@ -699,8 +699,13 @@ in-process by setting `teamwork_runtime.Deps.observer` to a
 `Snapshot` after it, and `teamwork_progress.Board` keeps the latest snapshot
 for a host that renders from another thread (`publish`, `read`,
 `currentRevision`). `interview.draft` reports the interviewer seat the same
-way and `interview.finishApproval` moves it from `needs_you` to `done`. The
-AgentCore C ABI has no teamwork entry point, so it carries no teamwork events.
+way and `interview.finishApproval` moves it from `needs_you` to `done`.
+An AgentCore Session with teamwork preview and extended events enabled delivers
+interview changes during the driving call. After approval, idle polls deliver
+`teamwork_snapshot` before worker `teamwork_event` changes for that run.
+Their payloads are the corresponding v1 line's `data`, including the full
+board for a run that skipped the interview. See the
+[Teamwork ABI](AGENTCORE_BINARY_ABI.md#teamwork).
 
 A launched Manager (#545) is configured with `seats.manager` as a
 `claude_code` seat (absolute `command`, optional `model`/`effort`) and a
