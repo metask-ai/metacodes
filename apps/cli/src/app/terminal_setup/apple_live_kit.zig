@@ -76,6 +76,13 @@ pub const fake_source =
     \\    return "\n".join(rows) + "\n"
     \\
     \\
+    \\def hang_here():
+    \\    with open(os.path.join(ROOT, "hang.pid"), "w") as handle:
+    \\        handle.write(str(os.getpid()))
+    \\    while True:
+    \\        time.sleep(60)
+    \\
+    \\
     \\def find_tab(state, tty):
     \\    for tab in state["tabs"]:
     \\        if tab["tty"] == tty:
@@ -91,16 +98,15 @@ pub const fake_source =
     \\    state = load_state()
     \\    active = faults()
     \\    data = read_domain(state)
+    \\    if "hang_inventory" in active:
+    \\        hang_here()
     \\    if op == "inventory":
     \\        if "inventory_refuses" in active:
     \\            raise Refused("inventory refused")
     \\        return inventory(state, data)
     \\    if op == "switch":
     \\        if "hang_switch" in active:
-    \\            with open(os.path.join(ROOT, "hang.pid"), "w") as handle:
-    \\                handle.write(str(os.getpid()))
-    \\            while True:
-    \\                time.sleep(60)
+    \\            hang_here()
     \\        if "switch_fails" in active:
     \\            raise Refused("switch refused")
     \\        if "switch_fails_once" in active and not state.get("switch_failed_once"):
@@ -152,6 +158,8 @@ pub const fake_source =
     \\    record("open", "open", argv)
     \\    state = load_state()
     \\    active = faults()
+    \\    if "hang_open" in active:
+    \\        hang_here()
     \\    if "import_never" in active:
     \\        return ""
     \\    with open(path, "rb") as handle:

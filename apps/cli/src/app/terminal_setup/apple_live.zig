@@ -392,16 +392,16 @@ fn openFile(s: Session, limit: util_time.Millis, path: []const u8) Error!void {
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Timeout => {
-            log.err("terminal_setup", "open {s} timed out after {d} ms", .{ path, cap });
+            log.err("terminal_setup", "open timed out after {d} ms", .{cap});
             return error.ScriptTimedOut;
         },
         else => {
-            log.err("terminal_setup", "open {s} could not run: {s}", .{ path, @errorName(err) });
+            log.err("terminal_setup", "open could not run: {s}", .{@errorName(err)});
             return error.OpenFailed;
         },
     };
     if (captured.exit_code != 0) {
-        log.err("terminal_setup", "open {s} failed ({d}): {s}", .{ path, captured.exit_code, std.mem.trim(u8, captured.stderr, " \t\r\n") });
+        log.err("terminal_setup", "open failed (exit {d})", .{captured.exit_code});
         return error.OpenFailed;
     }
 }
@@ -1565,4 +1565,51 @@ test "apple live: removing a copy restores the original when the recorded defaul
         try testing.expectEqualStrings("Basic", inv.default);
         try testing.expectEqualStrings("Basic", inv.startup);
     }
+}
+
+test "apple live: the production limits are the defaults of Options and of a session" {
+    const defaults: Options = .{};
+    try testing.expectEqual(@as(util_time.Millis, 10_000), defaults.forward_limit_ms);
+    try testing.expectEqual(@as(util_time.Millis, 4_000), defaults.rollback_limit_ms);
+    try testing.expectEqual(@as(util_time.Millis, 5_000), defaults.call_limit_ms);
+    try testing.expectEqualStrings(" (metacodes)", defaults.copy_suffix);
+    try testing.expectEqual(false, defaults.switch_other_tabs);
+    try testing.expectEqual(@as(util_time.Millis, 10_000), forward_limit_ms);
+    try testing.expectEqual(@as(util_time.Millis, 4_000), rollback_limit_ms);
+    try testing.expectEqual(@as(util_time.Millis, 5_000), call_limit_ms);
+    try testing.expectEqualStrings(" (metacodes)", copy_suffix);
+    try testing.expectEqual(false, switch_other_tabs);
+    const session: Session = .{ .arena = testing.allocator, .store = .{}, .dir = "", .tty = "" };
+    try testing.expectEqual(@as(util_time.Millis, 10_000), session.options.forward_limit_ms);
+    try testing.expectEqual(@as(util_time.Millis, 4_000), session.options.rollback_limit_ms);
+    try testing.expectEqual(@as(util_time.Millis, 5_000), session.options.call_limit_ms);
+    try testing.expectEqualStrings(" (metacodes)", session.options.copy_suffix);
+    try testing.expectEqual(false, session.options.switch_other_tabs);
+}
+
+test "apple live: a small call limit caps openFile, switchTab and inventory themselves" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var b = try Bench.open(&.{ "hang_open", "hang_switch", "hang_inventory" });
+    defer b.deinit();
+    const s: Session = .{ .arena = b.arena(), .store = b.fake.store, .dir = b.fake.dir, .tty = "/dev/ttys001", .options = .{
+        .call_limit_ms = 300,
+        .forward_limit_ms = 60_000,
+        .rollback_limit_ms = 30_000,
+    } };
+    const file = try std.fmt.allocPrint(b.arena(), "{s}/import/none.terminal", .{b.fake.root});
+
+    var started = util_time.nowMs();
+    try testing.expectError(error.ScriptTimedOut, openFile(s, 60_000, file));
+    try testing.expect(util_time.nowMs() - started < 4_000);
+    try testing.expect(kit.Fake.exited(try b.fake.hangPid(b.arena())));
+
+    started = util_time.nowMs();
+    try testing.expectError(error.ScriptTimedOut, switchTab(s, "/dev/ttys001", "Basic"));
+    try testing.expect(util_time.nowMs() - started < 4_000);
+    try testing.expect(kit.Fake.exited(try b.fake.hangPid(b.arena())));
+
+    started = util_time.nowMs();
+    try testing.expectError(error.ScriptTimedOut, inventory(s));
+    try testing.expect(util_time.nowMs() - started < 4_000);
+    try testing.expect(kit.Fake.exited(try b.fake.hangPid(b.arena())));
 }
