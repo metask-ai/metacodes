@@ -721,6 +721,18 @@ jobs:
         run: python3 scripts/agentcore_release.py verify-dist --product "$RELEASE_PRODUCT" --dist "$RUNNER_TEMP/dist" --published-sums "$RUNNER_TEMP/published"
       - name: SHA256SUMS over every archive
         run: python3 scripts/release_sums.py "$RUNNER_TEMP/dist" "$RELEASE_REF"
+      - name: CDN bundle for the owner's publish command
+        if: env.RELEASE_PRODUCT == 'metacodes'
+        run: python3 scripts/cdn_publish.py stage --version "$RELEASE_REF" --dist "$RUNNER_TEMP/dist" --repo-root . --out "$RUNNER_TEMP/cdn"
+      - name: Upload the CDN bundle
+        if: env.RELEASE_PRODUCT == 'metacodes'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: metacodes-cdn-${{ env.RELEASE_REF }}
+          path: ${{ runner.temp }}/cdn/*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 90
       - name: Release notes from CHANGELOG.md (sdk/CHANGELOG.md for AgentCore)
         run: python3 scripts/release_notes.py "$RELEASE_REF" > "$RUNNER_TEMP/notes.md"
       - name: Release title
@@ -755,6 +767,44 @@ jobs:
               --notes-file "$RUNNER_TEMP/notes.md" \
               "$RUNNER_TEMP"/dist/*
           fi
+      - name: The owner's CDN publish command
+        if: env.RELEASE_PRODUCT == 'metacodes'
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "### Owner: publish ${RELEASE_REF} to the CDN"
+            echo
+            echo "1. Publish the GitHub draft release \`${RELEASE_REF}\` (Publish release on the draft)."
+            echo "2. On the Mac, from a metacodes checkout, run this one command (it needs gh, npx and a CloudBase login):"
+            echo
+            echo '```sh'
+            echo "python3 scripts/cdn_publish.py publish ${RELEASE_REF} --site-repo <checkout of metacode-site>"
+            echo '```'
+            echo
+            echo "Users do not get ${RELEASE_REF} until step 2 has finished: \`metacodes update\` and install.sh read the CloudBase CDN, which still names the previous release until then."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  cdn-rehearsal:
+    name: CDN bundle rehearsal
+    needs: [release-source, build-posix, build-windows]
+    if: ${{ !cancelled() && needs.release-source.result == 'success' && needs.build-posix.result == 'success' && needs.build-windows.result == 'success' && needs.release-source.outputs.product != 'agentcore' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)) }}
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - *checkout-release
+      - *check-release-source
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: archives-*
+          path: ${{ runner.temp }}/dist
+          merge-multiple: true
+      - name: CDN bundle rehearsal (metacodes)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/cdn_publish.py rehearse --dist "$RUNNER_TEMP/dist" --repo-root . --work "$RUNNER_TEMP/cdn-rehearsal"
 
   npm:
     name: Publish npm packages

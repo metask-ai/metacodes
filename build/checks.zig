@@ -278,6 +278,16 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     const npm_publish_test_step = b.step("test:npm-publish", "Test staging and publishing the npm packages");
     npm_publish_test_step.dependOn(&npm_publish_test_cmd.step);
     units_test_step.dependOn(&npm_publish_test_cmd.step);
+    const cdn_publish_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_cdn_publish",
+        "-v",
+    });
+    const cdn_publish_test_step = b.step("test:cdn-publish", "Test staging and publishing the CDN bundle against loopback stand-ins");
+    cdn_publish_test_step.dependOn(&cdn_publish_test_cmd.step);
+    units_test_step.dependOn(&cdn_publish_test_cmd.step);
     // The rule-control sensors read source text, so moving the code a sensor
     // reads turns its rule red without failing any product test. Only the
     // dispatch-only rule-control workflow ran them, and three drifted
