@@ -258,9 +258,15 @@ impl ModelKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum PickerChoice {
+pub enum ControlChoice {
     Default,
     Value(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlSlot {
+    pub value: Option<String>,
+    pub label: String,
 }
 
 pub const MAX_FILTER: usize = 64;
@@ -282,7 +288,7 @@ pub struct Picker {
     expanded: Option<(String, String)>,
     open_route: Option<String>,
     open_more: Option<String>,
-    choices: BTreeMap<(ModelKey, String), PickerChoice>,
+    choices: BTreeMap<(ModelKey, String), ControlChoice>,
     initial_current_effort: Option<String>,
     focus_current: bool,
     ready: Option<Vec<String>>,
@@ -310,7 +316,7 @@ impl Picker {
         for (key, value) in remembered {
             picker.choices.insert(
                 (key.clone(), "reasoning_effort".to_string()),
-                PickerChoice::Value(value.clone()),
+                ControlChoice::Value(value.clone()),
             );
         }
         picker
@@ -337,7 +343,7 @@ impl Picker {
                     let key = ModelKey::of(&self.offers[index]);
                     self.choices
                         .entry((key, "reasoning_effort".to_string()))
-                        .or_insert(PickerChoice::Value(effort));
+                        .or_insert(ControlChoice::Value(effort));
                 }
                 self.settle_status();
             }
@@ -777,41 +783,13 @@ impl Picker {
     }
 
     fn highlighted_value<'a>(&self, offer: &Offer, spec: &'a Control) -> Option<&'a str> {
-        if spec.values.is_empty() {
-            return None;
-        }
         let key = (ModelKey::of(offer), spec.id.clone());
-        match self.choices.get(&key) {
-            Some(PickerChoice::Default) => {
-                if has_default_choice(spec) {
-                    None
-                } else {
-                    declared_default(spec)
-                }
-            }
-            Some(PickerChoice::Value(wanted)) => spec
-                .values
-                .iter()
-                .find(|v| v.eq_ignore_ascii_case(wanted))
-                .map(String::as_str)
-                .or_else(|| declared_default(spec)),
-            None => declared_default(spec),
-        }
+        control_highlighted_value(spec, self.choices.get(&key))
     }
 
     fn committed_value<'a>(&self, offer: &Offer, spec: &'a Control) -> Option<&'a str> {
-        if spec.values.is_empty() {
-            return None;
-        }
         let key = (ModelKey::of(offer), spec.id.clone());
-        match self.choices.get(&key) {
-            Some(PickerChoice::Value(wanted)) => spec
-                .values
-                .iter()
-                .find(|v| v.eq_ignore_ascii_case(wanted))
-                .map(String::as_str),
-            Some(PickerChoice::Default) | None => None,
-        }
+        control_committed_value(spec, self.choices.get(&key))
     }
 
     pub fn on_key(&mut self, key: Key) -> Outcome {
@@ -1017,21 +995,9 @@ impl Picker {
         let Some(spec) = first_enumeration(&offer.controls).cloned() else {
             return Outcome::Ignored;
         };
-        let mut slots: Vec<Option<&str>> = Vec::with_capacity(spec.values.len() + 1);
-        if has_default_choice(&spec) {
-            slots.push(None);
-        }
-        for value in &spec.values {
-            slots.push(Some(value.as_str()));
-        }
-        let shown = self.highlighted_value(&offer, &spec);
-        let current = match shown {
-            None => slots.iter().position(Option::is_none).unwrap_or(0),
-            Some(v) => slots
-                .iter()
-                .rposition(|slot| slot.is_some_and(|c| c.eq_ignore_ascii_case(v)))
-                .unwrap_or(0),
-        };
+        let slots = control_slots(&spec);
+        let key = (ModelKey::of(&offer), spec.id.clone());
+        let current = control_slot_index(&spec, self.choices.get(&key));
         let last = slots.len().saturating_sub(1);
         let next = if forward {
             (current + 1).min(last)
@@ -1041,12 +1007,11 @@ impl Picker {
         if next == current {
             return Outcome::Ignored;
         }
-        let choice = match slots[next] {
-            None => PickerChoice::Default,
-            Some(v) => PickerChoice::Value(v.to_string()),
+        let choice = match &slots[next].value {
+            None => ControlChoice::Default,
+            Some(v) => ControlChoice::Value(v.clone()),
         };
-        self.choices
-            .insert((ModelKey::of(&offer), spec.id.clone()), choice);
+        self.choices.insert(key, choice);
         Outcome::Redraw
     }
 
@@ -1154,6 +1119,190 @@ pub fn control_value_label<'a>(spec: &Control, value: &'a str) -> &'a str {
         return "off";
     }
     value
+}
+
+pub fn control_slots(spec: &Control) -> Vec<ControlSlot> {
+    if spec.values.is_empty() {
+        return Vec::new();
+    }
+    let mut slots = Vec::with_capacity(spec.values.len() + 1);
+    if has_default_choice(spec) {
+        slots.push(ControlSlot {
+            value: None,
+            label: "default".to_string(),
+        });
+    }
+    for value in &spec.values {
+        slots.push(ControlSlot {
+            value: Some(value.clone()),
+            label: control_value_label(spec, value).to_string(),
+        });
+    }
+    slots
+}
+
+pub fn control_highlighted_value<'a>(
+    spec: &'a Control,
+    choice: Option<&ControlChoice>,
+) -> Option<&'a str> {
+    if spec.values.is_empty() {
+        return None;
+    }
+    match choice {
+        Some(ControlChoice::Default) => {
+            if has_default_choice(spec) {
+                None
+            } else {
+                declared_default(spec)
+            }
+        }
+        Some(ControlChoice::Value(wanted)) => spec
+            .values
+            .iter()
+            .find(|v| v.eq_ignore_ascii_case(wanted))
+            .map(String::as_str)
+            .or_else(|| declared_default(spec)),
+        None => declared_default(spec),
+    }
+}
+
+pub fn control_committed_value<'a>(
+    spec: &'a Control,
+    choice: Option<&ControlChoice>,
+) -> Option<&'a str> {
+    if spec.values.is_empty() {
+        return None;
+    }
+    match choice {
+        Some(ControlChoice::Value(wanted)) => spec
+            .values
+            .iter()
+            .find(|v| v.eq_ignore_ascii_case(wanted))
+            .map(String::as_str),
+        Some(ControlChoice::Default) | None => None,
+    }
+}
+
+pub fn control_slot_index(spec: &Control, choice: Option<&ControlChoice>) -> usize {
+    let slots = control_slots(spec);
+    match control_highlighted_value(spec, choice) {
+        None => slots.iter().position(|s| s.value.is_none()).unwrap_or(0),
+        Some(v) => slots
+            .iter()
+            .rposition(|s| {
+                s.value
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(v))
+            })
+            .unwrap_or(0),
+    }
+}
+
+fn canonical_positive_effort(text: &str) -> Option<&'static str> {
+    match text.to_ascii_lowercase().as_str() {
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
+pub fn control_from_gateway_reasoning(reasoning: &Value) -> Option<Control> {
+    if reasoning["supported"].as_bool() != Some(true)
+        || reasoning["translated"].as_bool() != Some(true)
+    {
+        return None;
+    }
+    let disable = reasoning["disable"]["supported"].as_bool() == Some(true);
+    let declared = reasoning["default_effort"].as_str();
+    match reasoning.get("efforts").and_then(Value::as_array) {
+        Some(arr) if arr.is_empty() => {
+            if !disable {
+                return None;
+            }
+            let default = declared.and_then(|d| {
+                if d.eq_ignore_ascii_case("none") {
+                    Some("none".to_string())
+                } else if canonical_positive_effort(d).is_some() {
+                    Some("medium".to_string())
+                } else {
+                    None
+                }
+            });
+            Some(Control {
+                id: "reasoning_effort".to_string(),
+                label: "Thinking".to_string(),
+                values: vec!["none".to_string(), "medium".to_string()],
+                default,
+                warning: None,
+            })
+        }
+        Some(arr) => {
+            let mut positive: Vec<String> = Vec::new();
+            for item in arr {
+                if let Some(raw) = item.as_str()
+                    && let Some(canon) = canonical_positive_effort(raw)
+                    && !positive.iter().any(|existing| existing == canon)
+                {
+                    positive.push(canon.to_string());
+                }
+            }
+            if positive.is_empty() {
+                if !disable {
+                    return None;
+                }
+                let default = declared
+                    .filter(|d| d.eq_ignore_ascii_case("none"))
+                    .map(|_| "none".to_string());
+                return Some(Control {
+                    id: "reasoning_effort".to_string(),
+                    label: "Thinking".to_string(),
+                    values: vec!["none".to_string()],
+                    default,
+                    warning: None,
+                });
+            }
+            let mut values = Vec::with_capacity(positive.len() + usize::from(disable));
+            if disable {
+                values.push("none".to_string());
+            }
+            values.extend(positive);
+            let default = declared.and_then(|d| {
+                if d.eq_ignore_ascii_case("none") && disable {
+                    Some("none".to_string())
+                } else {
+                    canonical_positive_effort(d)
+                        .filter(|canon| values.iter().any(|v| v == canon))
+                        .map(str::to_string)
+                }
+            });
+            Some(Control {
+                id: "reasoning_effort".to_string(),
+                label: "Reasoning effort".to_string(),
+                values,
+                default,
+                warning: None,
+            })
+        }
+        None => {
+            if !disable {
+                return None;
+            }
+            let default = declared
+                .filter(|d| d.eq_ignore_ascii_case("none"))
+                .map(|_| "none".to_string());
+            Some(Control {
+                id: "reasoning_effort".to_string(),
+                label: "Thinking".to_string(),
+                values: vec!["none".to_string()],
+                default,
+                warning: None,
+            })
+        }
+    }
 }
 
 fn holds(haystack: &str, needle: &str) -> bool {

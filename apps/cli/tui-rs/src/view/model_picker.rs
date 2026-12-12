@@ -8,9 +8,8 @@ use crate::app::model_picker::Offer;
 use crate::app::model_picker::Picker;
 use crate::app::model_picker::Row;
 use crate::app::model_picker::Status;
-use crate::app::model_picker::control_value_label;
+use crate::app::model_picker::control_slots;
 use crate::app::model_picker::first_enumeration;
-use crate::app::model_picker::has_default_choice;
 use crate::app::model_picker::vendor_of;
 use crate::text::truncate_to_width;
 
@@ -264,16 +263,16 @@ fn control_lines(picker: &Picker, cols: usize) -> Vec<Line<'static>> {
             continue;
         }
         let shown = picker.effective_value(spec).map(str::to_string);
-        let mut choices: Vec<(String, bool)> = Vec::new();
-        if has_default_choice(spec) {
-            choices.push(("default".into(), shown.is_none()));
-        }
-        for v in &spec.values {
-            choices.push((
-                control_value_label(spec, v).to_string(),
-                shown.as_deref() == Some(v.as_str()),
-            ));
-        }
+        let choices: Vec<(String, bool)> = control_slots(spec)
+            .into_iter()
+            .map(|slot| {
+                let chosen = match &slot.value {
+                    None => shown.is_none(),
+                    Some(v) => shown.as_deref() == Some(v.as_str()),
+                };
+                (slot.label, chosen)
+            })
+            .collect();
         for (word, chosen) in choices {
             let width = word.width() + 3;
             place(&mut rows, width, &mut at);
