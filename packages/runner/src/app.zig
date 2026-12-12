@@ -1219,8 +1219,10 @@ pub const App = struct {
                         metask_listing_mod.keep(app.allocator, app.stateRoot(), session_route, listing);
                         app.metask_session_list.listedAt(now_ms);
                     } else if (options.metask_start_listing == .live) {
+                        metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, listing);
                         app.metask_session_list.listedAt(options.metask_start_listing.live.at_ms);
                     } else {
+                        metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, listing);
                         @import("metacodes-internal").util.log.warn("catalog", "Metask's model list is the one kept from an earlier answer", .{});
                     }
                 } else |err| {
@@ -2059,6 +2061,7 @@ pub const App = struct {
         app.models_picker_key_index = null;
         app.models_picker_model_index = null;
         app.models_picker_chosen_effort = .none;
+        metask_listing_mod.rememberInMemory(app.stateRoot(), .{ .key = .{ .messages_url = sign_in.messages_url, .api_key = sign_in.api_key } }, document);
         app.refreshChildCatalogSnapshots() catch |err| {
             @import("metacodes-internal").util.log.warn("catalog", "child catalog snapshot refresh failed: {s}", .{@errorName(err)});
         };
@@ -3097,6 +3100,12 @@ pub const App = struct {
     }
 
     fn loadMetaskChatKeyCatalog(app: *App, io: std.Io, api_key: []const u8, use_cache: bool, start_listing: MetaskStartListing) void {
+        var gw_buf: [1024]u8 = undefined;
+        var msg_buf: [1024]u8 = undefined;
+        const messages_url: ?[]const u8 = if (app.config.base_url) |base_url| blk: {
+            const gateway = metask_listing_mod.requestGateway(&gw_buf, base_url) orelse break :blk null;
+            break :blk std.fmt.bufPrint(&msg_buf, "{s}/v1/messages", .{gateway}) catch null;
+        } else metask_listing_mod.keyMessagesUrl(&msg_buf, null) catch null;
         const handed: ?[]const u8 = switch (start_listing) {
             .live => |live| live.body,
             .kept => |body| body,
@@ -3104,21 +3113,20 @@ pub const App = struct {
         };
         if (handed) |body| {
             app.adoptStartModels(body);
+            if (messages_url) |url| if (api_key.len > 0) {
+                metask_listing_mod.rememberInMemory(app.stateRoot(), .{ .key = .{ .messages_url = url, .api_key = api_key } }, body);
+            };
             app.syncClientCatalogs();
             return;
         }
         if (std.c.getenv("METACODES_NO_PROBE") != null or api_key.len == 0) return;
-        var gw_buf: [1024]u8 = undefined;
-        var msg_buf: [1024]u8 = undefined;
-        const messages_url = if (app.config.base_url) |base_url| blk: {
-            const gateway = metask_listing_mod.requestGateway(&gw_buf, base_url) orelse return;
-            break :blk std.fmt.bufPrint(&msg_buf, "{s}/v1/messages", .{gateway}) catch return;
-        } else metask_listing_mod.keyMessagesUrl(&msg_buf, null) catch return;
-        const key_route: metask_listing_mod.Route = .{ .key = .{ .messages_url = messages_url, .api_key = api_key } };
+        const resolved_url = messages_url orelse return;
+        const key_route: metask_listing_mod.Route = .{ .key = .{ .messages_url = resolved_url, .api_key = api_key } };
         if (use_cache) {
             if (metask_listing_mod.kept(app.allocator, app.stateRoot(), key_route)) |kept_body| {
                 defer app.allocator.free(kept_body);
                 if (app.api_client.catalog.loadFromModelsListJson(kept_body)) |_| {
+                    metask_listing_mod.rememberInMemory(app.stateRoot(), key_route, kept_body);
                     app.syncClientCatalogs();
                     return;
                 } else |_| {
@@ -3133,7 +3141,11 @@ pub const App = struct {
         };
         defer app.allocator.free(body);
         app.api_client.catalog.loadFromModelsListJson(body) catch return;
-        if (use_cache) metask_listing_mod.keep(app.allocator, app.stateRoot(), key_route, body);
+        if (use_cache) {
+            metask_listing_mod.keep(app.allocator, app.stateRoot(), key_route, body);
+        } else {
+            metask_listing_mod.rememberInMemory(app.stateRoot(), key_route, body);
+        }
         app.syncClientCatalogs();
     }
 
@@ -3253,7 +3265,9 @@ pub const App = struct {
         };
         host.ingestMetask(gateway, kept, .messages_and_chat) catch |err| {
             log.warn("catalog", "the kept Metask model list was not taken: {s}", .{@errorName(err)});
+            return;
         };
+        metask_listing_mod.rememberInMemory(app.stateRoot(), .{ .session = .{ .gateway = gateway, .bearer = "" } }, kept);
     }
 
     fn metaskSessionToken(app: *App, gateway: []const u8) ?[]u8 {
@@ -3379,6 +3393,14 @@ pub const App = struct {
         };
         if (route.models_json) |previous| app.allocator.free(previous);
         route.models_json = owned;
+        const key_secret = app.selected_api_key_owned orelse route.startup_key;
+        if (key_secret.len > 0) {
+            metask_listing_mod.rememberInMemory(
+                app.stateRoot(),
+                .{ .key = .{ .messages_url = probed_messages_url, .api_key = key_secret } },
+                document,
+            );
+        }
         // A host built before this answer holds the previous inventory, and
         // a picker kept open (#220) would otherwise go on listing it.
         if (app.provider_host) |host| {
@@ -4667,8 +4689,10 @@ pub const App = struct {
     }
 
     pub fn clearReasoningEffort(app: *App) void {
+        const had_effort = app.config.reasoning_effort != null;
         app.provider().setReasoningEffort(null) catch {};
         app.config.reasoning_effort = null;
+        if (had_effort) app.emitConfig(.{ .reasoning = null });
     }
 
     pub fn routeReasoningLevels(app: *App) ?std.EnumSet(types.ReasoningEffort) {

@@ -634,14 +634,38 @@ def test_tty_models_conformance_table4_c1_c3_c5_c7_and_s1a(bin_path):
             ],
             base_url=base_url, env=env, startup_drain=1.2, per_key_drain=0.08,
         )
+        run(
+            bin_path,
+            [READY, "type:c5high", "key:enter", wait_for("conf-reply-7")],
+            base_url=base_url, env=env,
+            extra_args=["--model", "mimo-v2.6-flash", "--reasoning-effort", "high"],
+            startup_drain=1.2, per_key_drain=0.08,
+        )
+        run(
+            bin_path,
+            [READY, "type:c7none", "key:enter", wait_for("conf-reply-8")],
+            base_url=base_url, env=env,
+            extra_args=["--model", "minimax-untranslated", "--reasoning-effort", "none"],
+            startup_drain=1.2, per_key_drain=0.08,
+        )
+        run(
+            bin_path,
+            [READY, "type:c7high", "key:enter", wait_for("conf-reply-9")],
+            base_url=base_url, env=env,
+            extra_args=["--model", "minimax-untranslated", "--reasoning-effort", "high"],
+            startup_drain=1.2, per_key_drain=0.08,
+        )
     finally:
         server.shutdown()
 
-    assert len(_ConformanceMock.message_bodies) == 6, len(_ConformanceMock.message_bodies)
-    c3_on, c3_off, c1_low, s1a_c3, c5_req, c7_req = _ConformanceMock.message_bodies
+    assert len(_ConformanceMock.message_bodies) == 9, len(_ConformanceMock.message_bodies)
+    c3_on, c3_off, c1_low, s1a_c3, c5_req, c7_req, c5_high, c7_none, c7_high = _ConformanceMock.message_bodies
     assert c3_on.get("model") == "mimo-v2.6-pro" and c3_on.get("thinking") == {"type": "adaptive"} and c3_on.get("output_config") == {"effort": "medium"}, c3_on
     assert c3_off.get("model") == "mimo-v2.6-pro" and c3_off.get("thinking") == {"type": "disabled"} and "output_config" not in c3_off, c3_off
     assert c1_low.get("model") == "hy4-flash" and c1_low.get("thinking") == {"type": "adaptive"} and c1_low.get("output_config") == {"effort": "low"}, c1_low
     assert s1a_c3.get("model") == "mimo-v2.6-pro" and "thinking" not in s1a_c3 and "output_config" not in s1a_c3, s1a_c3
     assert c5_req.get("model") == "mimo-v2.6-flash" and "thinking" not in c5_req and "output_config" not in c5_req, c5_req
     assert c7_req.get("model") == "minimax-untranslated" and "thinking" not in c7_req and "output_config" not in c7_req, c7_req
+    assert c5_high.get("model") == "mimo-v2.6-flash" and "thinking" not in c5_high and "output_config" not in c5_high, c5_high
+    assert c7_none.get("model") == "minimax-untranslated" and "thinking" not in c7_none and "output_config" not in c7_none, c7_none
+    assert c7_high.get("model") == "minimax-untranslated" and "thinking" not in c7_high and "output_config" not in c7_high, c7_high

@@ -1083,6 +1083,7 @@ const AbiSession = struct {
     catalog_generation: u64 = 0,
     metask_catalog_generation: u64 = 0,
     metask_catalog_synced: bool = false,
+    metask_catalog_dirty: std.atomic.Value(bool) = .init(false),
     logical_origin: session_authority.LogicalOrigin = .fresh,
     restore_health: session_authority.RestoreHealth = .complete,
     invalidated_skill_authority: u32 = 0,
@@ -4007,10 +4008,8 @@ const AbiSession = struct {
         self.commitDurableReplacement(projected);
     }
 
-    /// Resolve the Session's copied selectors against the latest published
-    /// Runtime generation. The returned View owns the generation lease for
-    /// exactly one synchronous Run.
     fn syncMetaskCatalog(self: *AbiSession, force: bool) void {
+        const dirty = self.metask_catalog_dirty.swap(false, .acq_rel);
         if (self.core_session.dialect.bound() != .metask) {
             if (self.metask_catalog_synced) {
                 self.core_session.setModelCatalog(null) catch {};
@@ -4020,17 +4019,33 @@ const AbiSession = struct {
             return;
         }
         const gen = offer_catalog.metaskGeneration();
-        if (!force and self.metask_catalog_synced and self.metask_catalog_generation == gen and self.core_session.model_catalog != null) return;
+        if (!force and !dirty and self.metask_catalog_synced and self.metask_catalog_generation == gen and self.core_session.model_catalog != null) return;
         var failure: auth_login.Failure = undefined;
-        const root = auth_login.resolvedRoot(&failure) catch self.core_session.workspace.state_root;
-        var snap = self.core_session.credential.snapshot(allocator) catch return;
+        const resolved = auth_login.resolvedRoot(&failure) catch "";
+        const workspace_root = self.core_session.workspace.state_root;
+        var snap = self.core_session.credential.snapshot(allocator) catch {
+            if (dirty) self.metask_catalog_dirty.store(true, .release);
+            return;
+        };
         defer snap.erase();
-        const loaded = offer_catalog.loadCatalogForRoute(allocator, root, self.core_session.base_url, snap.bytes);
-        self.core_session.setModelCatalog(loaded) catch return;
+        var loaded = if (workspace_root.len != 0)
+            offer_catalog.loadCatalogForRoute(allocator, workspace_root, self.core_session.base_url, snap.bytes)
+        else
+            null;
+        if (loaded == null and resolved.len != 0 and !std.mem.eql(u8, resolved, workspace_root)) {
+            loaded = offer_catalog.loadCatalogForRoute(allocator, resolved, self.core_session.base_url, snap.bytes);
+        }
+        self.core_session.setModelCatalog(loaded) catch {
+            if (dirty) self.metask_catalog_dirty.store(true, .release);
+            return;
+        };
         self.metask_catalog_generation = gen;
         self.metask_catalog_synced = true;
     }
 
+    /// Resolve the Session's copied selectors against the latest published
+    /// Runtime generation. The returned View owns the generation lease for
+    /// exactly one synchronous Run.
     fn configuredMcpServers(self: *AbiSession, abort: *const @import("metacodes-base").util.abort.AbortSignal) !?*core.mcp_configured.Servers {
         if (!self.core_session.runPolicy().configured_mcp) return null;
         const runtime_owner = self.runtime orelse return null;
@@ -7913,19 +7928,21 @@ fn buildAbiSession(
     ) orelse return error.InvalidProviderProtocol;
     var workspace = config.workspace;
     if (workspace.state_root.len == 0) workspace.state_root = try sessionStateRoot(runtime_settings.stateDirectoryOverride());
+    const metask_gateway = usesMetaskGateway(config.base_url);
     const core_config = core.agent_session.SessionConfig{
         .provider_kind = config.provider_kind,
         .openai_protocol = openai_protocol,
         .api_key = config.api_key,
         .model = config.model,
         .base_url = config.base_url,
+        .dialect = if (metask_gateway) .{ .route = .metask } else .{},
         .token_renewal = metask_renewal.forRoute(config.base_url),
         .permission_mode = config.permission_mode,
         .permission_rules = config.permission_rules,
         .workspace = workspace,
         .kg_state_root = if (core.state_root.resolve()) |resolved| resolved.path else |_| "",
         .kg_service_executable = runtime_settings.kgServiceExecutable(),
-        .metask_ledger = usesMetaskGateway(config.base_url),
+        .metask_ledger = metask_gateway,
         .artifact_store = if (config.transcript) |persistence|
             .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = config.workspace.root } }
         else
@@ -10341,6 +10358,11 @@ fn sessionUpdateCredential(
         error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
         error.InvalidSessionState => wire.STATUS_INVALID_STATE,
     }, err, out_error);
+    self.metask_catalog_dirty.store(true, .release);
+    if (self.tryBeginMutation()) {
+        defer self.finishMutation();
+        self.syncMetaskCatalog(true);
+    }
     return wire.STATUS_OK;
 }
 
@@ -10412,6 +10434,7 @@ fn sessionCompact(
         return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
     const out = out_result orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "out_result is required", out_error);
+    self.syncMetaskCatalog(false);
     const report = self.compactBudgeted(operation_id) catch |err|
         return failError(compactStatus(err), err, out_error);
     const persist_outcome = self.persistTranscript();
@@ -10852,6 +10875,7 @@ fn teamworkPrepare(self: *AbiSession, request: []const u8, failure: *auth_login.
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    self.syncMetaskCatalog(false);
     if (self.teamwork.observers == null and self.core_session.runtime.preview.teamwork and
         self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS != 0)
     {
@@ -10867,6 +10891,7 @@ fn teamworkInterview(self: *AbiSession, request: []const u8, failure: *auth_logi
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    self.syncMetaskCatalog(false);
     return teamwork_session.interviewProposal(&self.teamwork, request, failure);
 }
 
@@ -10874,6 +10899,7 @@ fn teamworkStart(self: *AbiSession, request: []const u8, failure: *auth_login.Fa
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    self.syncMetaskCatalog(false);
     return teamwork_session.start(&self.teamwork, request, failure);
 }
 

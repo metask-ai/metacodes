@@ -19489,6 +19489,132 @@ test "L2 session control: Metask conformance Table 1B enforces C1-C8 dual-wire s
     }
 }
 
+test "L2 session create: Metask gateway base_url binds metask dialect without set_route and update_credential resyncs catalog" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const key_a_models =
+        \\{"object":"list","data":[
+        \\ {"id":"mimo-v2.6-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":false}}}},
+        \\ {"id":"hy4-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high","xhigh"],"default_effort":"high","disable":{"supported":true}}}}
+        \\]}
+    ;
+    const key_b_models =
+        \\{"object":"list","data":[
+        \\ {"id":"hy4-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":false,"efforts":["low","high","xhigh"],"default_effort":"high","disable":{"supported":true}}}}
+        \\]}
+    ;
+    const replies = [_][]const u8{
+        key_a_models,
+        FINAL_SSE,
+        FINAL_SSE,
+        key_b_models,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&replies, 0);
+    defer server.stop();
+    const messages_url = try server.urlOwned(a);
+    defer a.free(messages_url);
+    const origin = messages_url[0 .. messages_url.len - "/v1/messages".len];
+
+    var gw_env = try fixture.guard("METASK_GATEWAY_URL", origin);
+    defer gw_env.restore();
+
+    const list_a = try std.fmt.allocPrint(
+        arena,
+        "{{\"provider\":\"metask\",\"refresh\":true,\"metask\":{{\"via\":\"key\",\"api_key\":\"sk-key-a\",\"base_url\":{f}}}}}",
+        .{std.json.fmt(origin, .{})},
+    );
+    _ = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), list_a));
+
+    var c5_session: ?*wire.SessionHandle = null;
+    {
+        var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+        host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+        host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+        host_config.shell_policy_code = wire.SHELL_DISABLED;
+        host_config.api_key = sdk.bytesView("sk-key-a");
+        host_config.base_url = sdk.bytesView(messages_url);
+        host_config.workspace_root = sdk.bytesView(fixture.settings.root);
+        host_config.workspace_home = sdk.bytesView(fixture.settings.root);
+        host_config.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+        const cfg = sessionCreateConfig(&host_config, "mimo-v2.6-flash");
+        const callbacks = eventCallbacks(null, acceptEvent);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &cfg, &callbacks, &c5_session, &diagnostic));
+    }
+    defer destroyTranscriptSession(&fixture, &c5_session);
+
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), c5_session, "{\"reasoning_effort\":\"high\"}"));
+    try runControlText(&fixture, c5_session, 1, "c5 without set_route");
+    {
+        const body = try requestBody(server, 1);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("thinking") == null);
+        try std.testing.expect(parsed.value.object.get("output_config") == null);
+    }
+
+    var c1_session: ?*wire.SessionHandle = null;
+    {
+        var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+        host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+        host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+        host_config.shell_policy_code = wire.SHELL_DISABLED;
+        host_config.api_key = sdk.bytesView("sk-key-a");
+        host_config.base_url = sdk.bytesView(messages_url);
+        host_config.workspace_root = sdk.bytesView(fixture.settings.root);
+        host_config.workspace_home = sdk.bytesView(fixture.settings.root);
+        host_config.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+        const cfg = sessionCreateConfig(&host_config, "hy4-flash");
+        const callbacks = eventCallbacks(null, acceptEvent);
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &cfg, &callbacks, &c1_session, &diagnostic));
+    }
+    defer destroyTranscriptSession(&fixture, &c1_session);
+
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), c1_session, "{\"reasoning_effort\":\"xhigh\"}"));
+    try runControlText(&fixture, c1_session, 1, "xhigh without set_route");
+    {
+        const body = try requestBody(server, 2);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("adaptive", parsed.value.object.get("thinking").?.object.get("type").?.string);
+        try std.testing.expectEqualStrings("xhigh", parsed.value.object.get("output_config").?.object.get("effort").?.string);
+    }
+
+    const list_b = try std.fmt.allocPrint(
+        arena,
+        "{{\"provider\":\"metask\",\"refresh\":true,\"metask\":{{\"via\":\"key\",\"api_key\":\"sk-key-b\",\"base_url\":{f}}}}}",
+        .{std.json.fmt(origin, .{})},
+    );
+    _ = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), list_b));
+
+    {
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        defer fixture.api.bufferRelease()(&diagnostic);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().updateCredential()(c1_session, sdk.bytesView("sk-key-b"), &diagnostic));
+    }
+    try runControlText(&fixture, c1_session, 2, "after update_credential to key b");
+    {
+        const body = try requestBody(server, 4);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("thinking") == null);
+        try std.testing.expect(parsed.value.object.get("output_config") == null);
+    }
+}
+
 test "L2 auth: a Metask browser sign-in takes the pasted callback address, exchanges the code with PKCE, and a cancelled one stores nothing" {
     var fixture: AuthFixture = undefined;
     try fixture.init();

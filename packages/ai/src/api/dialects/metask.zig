@@ -19,8 +19,9 @@
 //! ## 思考与推理
 //!
 //! - 未选择（`null`）：两条 wire 均不写任何推理字段。
-//! - 关闭（`.none`）：`/v1/messages` 无条件写 `"thinking":{"type":"disabled"}`（不写
-//!   `output_config`，不依赖客户端目录）；`/v1/chat/completions` 写 `"reasoning_effort":"none"`。
+//! - 目录已知不支持/未翻译/常开推理的模型：两条 wire 均省略全部推理字段（含 `.none`）。
+//! - 关闭（`.none`）：其余模型在 `/v1/messages` 写 `"thinking":{"type":"disabled"}`（不写
+//!   `output_config`）；`/v1/chat/completions` 写 `"reasoning_effort":"none"`。
 //! - 正向档位（`minimal` / `low` / `medium` / `high` / `xhigh` / `max`）：`/v1/messages`
 //!   按原词写 `"output_config":{"effort":"<word>"},"thinking":{"type":"adaptive"}`；
 //!   `/v1/chat/completions` 按原词写 `"reasoning_effort":"<word>"`。

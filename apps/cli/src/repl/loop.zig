@@ -3029,6 +3029,12 @@ fn handleEffort(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
         printEffortChoices(levels orelse .initFull());
         return;
     }
+    if (std.ascii.eqlIgnoreCase(rest, "default")) {
+        var svc = session_service.SessionService.init(app);
+        _ = svc.clearReasoningEffort();
+        cmd_output.print("reasoning effort set to default\n", .{});
+        return;
+    }
     const effort = types_mod.ReasoningEffort.parse(rest) orelse {
         cmd_output.print("\x1b[31minvalid effort '{s}'\x1b[0m\n", .{rest});
         printEffortChoices(levels orelse .initFull());

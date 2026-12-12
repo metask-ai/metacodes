@@ -1,5 +1,6 @@
 const std = @import("std");
-const pfs = @import("platform").fs;
+const platform = @import("platform");
+const pfs = platform.fs;
 const time = @import("metacodes-base").util.time;
 const log = @import("metacodes-base").util.log;
 const catalog_fetch = @import("catalog_fetch.zig");
@@ -20,6 +21,145 @@ const MESSAGES_PATH = "/v1/messages";
 const MODELS_PATH = "/v1/models";
 const SESSION_LIST_NAME = "metask-session-list";
 const kept_at_any_age: i64 = std.math.maxInt(i32);
+const MAX_REMEMBERED_LISTINGS: usize = 16;
+
+const RememberedRoute = union(enum) {
+    session,
+    key: models_cache.Key,
+
+    fn eql(self: RememberedRoute, other: RememberedRoute) bool {
+        return switch (self) {
+            .session => other == .session,
+            .key => |k| switch (other) {
+                .session => false,
+                .key => |ok| k.eql(ok),
+            },
+        };
+    }
+};
+
+const RememberedEntry = struct {
+    root: []u8,
+    gateway: []u8,
+    route: RememberedRoute,
+    body: []u8,
+
+    fn deinit(self: RememberedEntry, alloc: std.mem.Allocator) void {
+        alloc.free(self.root);
+        alloc.free(self.gateway);
+        alloc.free(self.body);
+    }
+};
+
+var mem_mutex: platform.sync.Mutex = .{};
+var mem_generation: u64 = 0;
+var mem_entries: [MAX_REMEMBERED_LISTINGS]?RememberedEntry = [_]?RememberedEntry{null} ** MAX_REMEMBERED_LISTINGS;
+var mem_count: usize = 0;
+
+fn routeIdentity(route: Route) ?struct { gateway: []const u8, id: RememberedRoute } {
+    return switch (route) {
+        .session => |s| .{ .gateway = std.mem.trimEnd(u8, s.gateway, "/"), .id = .session },
+        .key => |k| .{
+            .gateway = gatewayOrigin(k.messages_url) orelse return null,
+            .id = .{ .key = keptKey(route) },
+        },
+    };
+}
+
+pub fn generation() u64 {
+    _ = mem_mutex.lock();
+    defer _ = mem_mutex.unlock();
+    return mem_generation;
+}
+
+pub fn rememberInMemory(state_root: []const u8, route: Route, body: []const u8) void {
+    const ident = routeIdentity(route) orelse return;
+    const alloc = std.heap.c_allocator;
+    const owned_root = alloc.dupe(u8, state_root) catch return;
+    const owned_gateway = alloc.dupe(u8, ident.gateway) catch {
+        alloc.free(owned_root);
+        return;
+    };
+    const owned_body = alloc.dupe(u8, body) catch {
+        alloc.free(owned_root);
+        alloc.free(owned_gateway);
+        return;
+    };
+    const next: RememberedEntry = .{
+        .root = owned_root,
+        .gateway = owned_gateway,
+        .route = ident.id,
+        .body = owned_body,
+    };
+    _ = mem_mutex.lock();
+    defer _ = mem_mutex.unlock();
+    for (0..mem_count) |i| {
+        const cur = mem_entries[i].?;
+        if (std.mem.eql(u8, cur.root, owned_root) and std.mem.eql(u8, cur.gateway, owned_gateway) and cur.route.eql(ident.id)) {
+            cur.deinit(alloc);
+            mem_entries[i] = next;
+            mem_generation +%= 1;
+            return;
+        }
+    }
+    if (mem_count == MAX_REMEMBERED_LISTINGS) {
+        mem_entries[0].?.deinit(alloc);
+        for (1..MAX_REMEMBERED_LISTINGS) |i| mem_entries[i - 1] = mem_entries[i];
+        mem_count -= 1;
+    }
+    mem_entries[mem_count] = next;
+    mem_count += 1;
+    mem_generation +%= 1;
+}
+
+pub fn rememberedCopy(gpa: std.mem.Allocator, state_root: []const u8, route: Route) ?[]u8 {
+    const ident = routeIdentity(route) orelse return null;
+    _ = mem_mutex.lock();
+    defer _ = mem_mutex.unlock();
+    var i: usize = mem_count;
+    while (i > 0) {
+        i -= 1;
+        const cur = mem_entries[i].?;
+        if (std.mem.eql(u8, cur.root, state_root) and std.mem.eql(u8, cur.gateway, ident.gateway) and cur.route.eql(ident.id)) {
+            return gpa.dupe(u8, cur.body) catch null;
+        }
+    }
+    return null;
+}
+
+pub fn forgetInMemory(state_root: []const u8, gateway: []const u8) void {
+    const trimmed = std.mem.trimEnd(u8, gateway, "/");
+    const alloc = std.heap.c_allocator;
+    _ = mem_mutex.lock();
+    defer _ = mem_mutex.unlock();
+    var out: usize = 0;
+    var removed = false;
+    for (0..mem_count) |i| {
+        const cur = mem_entries[i].?;
+        if (std.mem.eql(u8, cur.root, state_root) and std.mem.eql(u8, cur.gateway, trimmed) and cur.route == .session) {
+            cur.deinit(alloc);
+            removed = true;
+        } else {
+            mem_entries[out] = cur;
+            out += 1;
+        }
+    }
+    for (out..mem_count) |i| mem_entries[i] = null;
+    mem_count = out;
+    if (removed) mem_generation +%= 1;
+}
+
+pub fn forgetAllInMemory() void {
+    const alloc = std.heap.c_allocator;
+    _ = mem_mutex.lock();
+    defer _ = mem_mutex.unlock();
+    for (0..mem_count) |i| {
+        mem_entries[i].?.deinit(alloc);
+        mem_entries[i] = null;
+    }
+    mem_count = 0;
+    mem_generation +%= 1;
+}
 
 pub fn modelsUrl(gpa: std.mem.Allocator, gateway: []const u8) ![]u8 {
     return std.fmt.allocPrint(gpa, "{s}" ++ MODELS_PATH, .{std.mem.trimEnd(u8, gateway, "/")});
@@ -57,6 +197,7 @@ fn keptUrl(gpa: std.mem.Allocator, route: Route) ![]u8 {
 }
 
 pub fn keep(gpa: std.mem.Allocator, state_root: []const u8, route: Route, body: []const u8) void {
+    rememberInMemory(state_root, route, body);
     const url = keptUrl(gpa, route) catch return;
     defer gpa.free(url);
     models_cache.store(gpa, state_root, keptKey(route), url, body, time.nowUnix()) catch |err| {
@@ -95,6 +236,7 @@ pub fn fetch(gpa: std.mem.Allocator, io: std.Io, route: Route, deadline_ms: u32)
 }
 
 pub fn forgetKept(gpa: std.mem.Allocator, state_root: []const u8, gateway: []const u8) void {
+    forgetInMemory(state_root, gateway);
     if (state_root.len == 0) return;
     const path = models_cache.pathFor(gpa, state_root, keptKey(.{ .session = .{ .gateway = gateway, .bearer = "" } })) catch return;
     defer gpa.free(path);

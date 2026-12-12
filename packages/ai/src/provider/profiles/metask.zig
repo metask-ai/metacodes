@@ -1,8 +1,5 @@
 //! Metask provider profile — the historical default path.
 //!
-//! Integration notes for the Metask gateway unified dialect live in
-//! `packages/ai/src/api/dialects/metask.zig`.
-//!
 //! Preserves today's behaviour exactly: the Anthropic messages wire protocol
 //! against `napi.metask-ai.com`, `METASK_API_KEY` as the environment alias, and
 //! bearer authentication. Output limits reuse `util/model.zig` so the profile

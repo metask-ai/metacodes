@@ -78,7 +78,7 @@ var metask_generation: u64 = 0;
 pub fn metaskGeneration() u64 {
     _ = metask_mutex.lock();
     defer _ = metask_mutex.unlock();
-    return metask_generation;
+    return metask_generation +% metask_listing_mod.generation();
 }
 
 pub fn loadCatalogForRoute(a: std.mem.Allocator, root: []const u8, base_url: ?[]const u8, api_key: []const u8) ?ai_catalog.Catalog {
@@ -96,7 +96,14 @@ pub fn loadCatalogForRoute(a: std.mem.Allocator, root: []const u8, base_url: ?[]
     const key_route: metask_listing_mod.Route = .{ .key = .{ .messages_url = messages_url, .api_key = api_key } };
     const session_route: metask_listing_mod.Route = .{ .session = .{ .gateway = gateway, .bearer = "" } };
 
-    const remembered_body: ?[]u8 = blk: {
+    const shared_body: ?[]u8 = blk: {
+        if (api_key.len > 0) {
+            if (metask_listing_mod.rememberedCopy(a, root, key_route)) |found| break :blk found;
+        }
+        if (metask_listing_mod.rememberedCopy(a, root, session_route)) |found| break :blk found;
+        break :blk null;
+    };
+    const remembered_body: ?[]u8 = shared_body orelse blk: {
         _ = metask_mutex.lock();
         defer _ = metask_mutex.unlock();
         const listing = metask_listing orelse break :blk null;
@@ -124,6 +131,7 @@ pub fn loadCatalogForRoute(a: std.mem.Allocator, root: []const u8, base_url: ?[]
 }
 
 pub fn rememberMetask(root: []const u8, gateway: []const u8, body: []const u8) void {
+    metask_listing_mod.rememberInMemory(root, .{ .session = .{ .gateway = gateway, .bearer = "" } }, body);
     remember(root, .session, gateway, body);
 }
 
@@ -150,6 +158,7 @@ pub fn keepSessionListing(root: []const u8, gateway: []const u8, body: []const u
 }
 
 pub fn forgetMetask() void {
+    metask_listing_mod.forgetAllInMemory();
     _ = metask_mutex.lock();
     defer _ = metask_mutex.unlock();
     if (metask_listing) |old| old.free();
