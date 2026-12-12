@@ -2530,8 +2530,10 @@ fn readLineRaw(
                     }
                     const levels = entries[model_idx].reasoningLevels();
                     const efforts = levels.slice();
-                    const effort_idx = @min(region.ui.phase.input.slash_sel, efforts.len - 1);
-                    try app.setReasoningEffort(efforts[effort_idx]);
+                    if (efforts.len > 0) {
+                        const effort_idx = @min(region.ui.phase.input.slash_sel, efforts.len - 1);
+                        try app.setReasoningEffort(efforts[effort_idx]);
+                    }
                     const line = try std.fmt.allocPrint(allocator, "/model use {s}", .{entries[model_idx].model_id});
                     defer allocator.free(line);
                     try editor.setLine(line);

@@ -147,7 +147,7 @@ pub const Catalog = struct {
             _ = scratch.reset(.retain_capacity);
             const caps = findObjectField(obj, "capabilities");
             const gateway = if (caps) |c| gatewayReasoning(scratch.allocator(), c) else null;
-            const reasoning_mask = if (gateway) |g| g.mask else if (caps) |c| effortBlockMask(c) else 0;
+            const reasoning_mask = if (gateway) |g| g.mask else if (caps) |c| effortBlockMask(c) else none_withheld;
             const effort_vocabulary = if (gateway) |g| g.vocabulary else if (caps) |c| effortBlockVocabulary(c) else .neutral;
             const image_input = extractImageInput(obj);
             const messages = extractMessagesEndpoint(obj);
@@ -333,7 +333,7 @@ fn nonZero(v: ?u64) ?u32 {
 }
 
 fn effortBlockMask(caps: []const u8) u8 {
-    const effort = findObjectField(caps, "effort") orelse return 0;
+    const effort = findObjectField(caps, "effort") orelse return none_withheld;
     var mask: u8 = 0;
     if (capSupported(effort, "minimal")) mask |= reasoningBit(.minimal);
     if (capSupported(effort, "low")) mask |= reasoningBit(.low);
@@ -342,6 +342,7 @@ fn effortBlockMask(caps: []const u8) u8 {
     const has_xhigh = capSupported(effort, "xhigh");
     if (has_xhigh) mask |= reasoningBit(.xhigh);
     if (capSupported(effort, "max")) mask |= reasoningBit(if (has_xhigh) .max else .xhigh);
+    if (mask == 0) return none_withheld;
     return mask;
 }
 
@@ -355,7 +356,7 @@ fn gatewayReasoning(arena: std.mem.Allocator, caps: []const u8) ?GatewayReasonin
     const raw = metask_reasoning.parseRawReasoning(parsed.object);
     if (!raw.present) return null;
     const eval = metask_reasoning.evaluate(raw, null, .anthropic_messages);
-    if (!eval.visible) return .{ .mask = 0, .vocabulary = .neutral, .thinking_switch = .family };
+    if (!eval.visible) return .{ .mask = none_withheld, .vocabulary = .neutral, .thinking_switch = .family };
     return switch (raw.efforts) {
         .levels => |lv| blk: {
             var mask: u8 = 0;
@@ -824,7 +825,7 @@ test "Metask's gateway catalog: reasoning levels from capabilities.reasoning.eff
     try std.testing.expect(glm.supportsReasoning(.max) and !glm.supportsReasoning(.xhigh));
     try std.testing.expectEqual(EffortVocabulary.neutral, glm.effort_vocabulary);
     try std.testing.expectEqual(@as(?bool, false), catalog.entries.items[1].messages);
-    try std.testing.expectEqual(@as(u8, 0), catalog.entries.items[1].reasoning_mask);
+    try std.testing.expectEqual(none_withheld, catalog.entries.items[1].reasoning_mask);
     try std.testing.expectEqual(@as(?bool, null), catalog.entries.items[2].messages);
 }
 
@@ -853,7 +854,7 @@ test "a gateway model that names no level is offered off and on only where the c
     try std.testing.expectEqual(EffortVocabulary.on_off, missing_efforts.effort_vocabulary);
     try std.testing.expectEqualStrings("off", effortLabel(missing_efforts.effort_vocabulary, .none));
     for (catalog.entries.items[3..5]) |unswitched| {
-        try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.none}, reasoningOptions(unswitched.reasoning_mask, &buf));
+        try std.testing.expectEqual(@as(usize, 0), reasoningOptions(unswitched.reasoning_mask, &buf).len);
         try std.testing.expectEqual(model_adapter.ThinkingSwitch.family, unswitched.thinking_switch);
         try std.testing.expectEqual(EffortVocabulary.neutral, unswitched.effort_vocabulary);
         try std.testing.expectEqualStrings("none", effortLabel(unswitched.effort_vocabulary, .none));
@@ -891,6 +892,28 @@ test "Catalog gateway reasoning includes minimal, preserves max, requires transl
     try std.testing.expectEqual(@as(?types.ReasoningEffort, .medium), defaultReasoningForMask(catalog.entries.items[0].reasoning_mask));
     try std.testing.expectEqualSlices(types.ReasoningEffort, &.{ .none, .medium }, reasoningOptions(catalog.entries.items[1].reasoning_mask, &buf));
     try std.testing.expectEqual(model_adapter.ThinkingSwitch.off_or_on, catalog.entries.items[1].thinking_switch);
-    try std.testing.expectEqual(@as(u8, 0), catalog.entries.items[2].reasoning_mask);
+    try std.testing.expectEqual(none_withheld, catalog.entries.items[2].reasoning_mask);
+    try std.testing.expectEqual(@as(usize, 0), reasoningOptions(catalog.entries.items[2].reasoning_mask, &buf).len);
     try std.testing.expectEqual(types.ReasoningEffort.medium, switched_on_level);
+}
+
+test "Catalog withholds none for no-choice Metask models (always-on, missing reasoning, untranslated)" {
+    var catalog = Catalog.init(std.testing.allocator);
+    defer catalog.deinit();
+    try catalog.loadFromModelsListJson(
+        \\{"data":[
+        \\ {"id":"mimo-v2.6-flash","capabilities":{"reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":false}}}},
+        \\ {"id":"gemini-3.8-flash","capabilities":{"endpoints":{"messages":{"supported":true}}}},
+        \\ {"id":"untranslated","capabilities":{"reasoning":{"supported":true,"translated":false,"efforts":["low","high"],"disable":{"supported":true}}}},
+        \\ {"id":"missing-efforts-no-disable","capabilities":{"reasoning":{"supported":true,"translated":true,"disable":{"supported":false}}}},
+        \\ {"id":"glm-5-air","capabilities":{"endpoints":{"messages":{"supported":true}},"effort":{"low":{"supported":false},"high":{"supported":false},"supported":false}}},
+        \\ {"id":"single-level","capabilities":{"reasoning":{"supported":true,"translated":true,"efforts":["high"],"disable":{"supported":false}}}}
+        \\]}
+    );
+    var buf: ReasoningOptions = undefined;
+    for (catalog.entries.items[0..5]) |entry| {
+        try std.testing.expectEqual(@as(usize, 0), reasoningOptions(entry.reasoning_mask, &buf).len);
+        try std.testing.expectEqual(@as(?types.ReasoningEffort, null), defaultReasoningForMask(entry.reasoning_mask));
+    }
+    try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.high}, reasoningOptions(catalog.entries.items[5].reasoning_mask, &buf));
 }

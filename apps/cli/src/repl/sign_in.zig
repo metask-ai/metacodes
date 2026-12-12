@@ -369,4 +369,8 @@ test "effortChoices separates default-or-off, on-off, single-choice, and leveled
     const leveled_choices = effortChoices(leveled);
     try std.testing.expectEqual(@as(usize, 3), leveled_choices.slice().len);
     try std.testing.expectEqual(@as(usize, 1), defaultChoiceIndex(leveled_choices.slice()));
+
+    const zero_choices_model = Model{ .id = "mimo-v2.6-flash", .efforts = &.{}, .effort_vocabulary = .neutral };
+    try std.testing.expect(!allowsDefaultEffort(zero_choices_model));
+    try std.testing.expectEqual(@as(usize, 0), effortChoices(zero_choices_model).slice().len);
 }

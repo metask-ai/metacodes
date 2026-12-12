@@ -19223,6 +19223,74 @@ test "L2 auth: a Metask device-code sign-in lists the models, completes with the
     try std.testing.expectEqual(@as(usize, 6), site.requestCount());
 }
 
+test "L2 auth: Metask login conformance Table 1A omits efforts and rejects none for C2 and C5-C8" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    const conformance_models =
+        \\{"object":"list","data":[
+        \\ {"id":"hy4-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["minimal","low","medium","high","xhigh","max"],"default_effort":"high","disable":{"supported":true,"status":"supported"}}}},
+        \\ {"id":"glm-5.3-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high","max"],"default_effort":"max","disable":{"supported":false,"status":"unsupported"}}}},
+        \\ {"id":"mimo-v2.6-pro","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"none","disable":{"supported":true,"status":"supported"}},
+        \\   "thinking":{"supported":true,"types":{"enabled":{"supported":true},"adaptive":{"supported":false}}}}},
+        \\ {"id":"kimi-k3.1-pro","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"disable":{"supported":true,"status":"supported"}}}},
+        \\ {"id":"mimo-v2.6-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":false}}}},
+        \\ {"id":"qwen-always-on","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"disable":{"supported":false}}}},
+        \\ {"id":"deepseek-no-reason","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":false,"translated":true,"efforts":["low","high"],"default_effort":"low","disable":{"supported":true}}}},
+        \\ {"id":"minimax-untranslated","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":false,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true}}}},
+        \\ {"id":"gemini-3.8-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}}
+        \\]}
+    ;
+    var replies = [_][]const u8{ AUTH_DEVICE_GRANT, "", conformance_models, AUTH_USERINFO };
+    var site = try harness.MockServer.startCassette(&replies, 0);
+    defer site.stop();
+    const origin = try authOrigin(a, site);
+    replies[1] = try fixture.tokenJson(origin, AUTH_ACCESS);
+    var site_env = try fixture.guard("METASK_SITE_URL", origin);
+    defer site_env.restore();
+
+    const login = try fixture.begin("{\"provider\":\"metask\",\"method\":\"device_code\",\"open_browser\":false}");
+    defer fixture.release(login);
+    const state = try fixture.settle(login);
+    try std.testing.expectEqualStrings("awaiting_completion", state.get("state").?.string);
+    const listed = state.get("models").?.array.items;
+    try std.testing.expectEqual(@as(usize, 9), listed.len);
+    try std.testing.expectEqual(@as(usize, 7), listed[0].object.get("efforts").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 3), listed[1].object.get("efforts").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 2), listed[2].object.get("efforts").?.array.items.len);
+    try std.testing.expectEqualStrings("on_off", listed[2].object.get("effort_vocabulary").?.string);
+    try std.testing.expectEqual(@as(usize, 1), listed[3].object.get("efforts").?.array.items.len);
+    try std.testing.expectEqualStrings("none", listed[3].object.get("efforts").?.array.items[0].string);
+    try std.testing.expectEqualStrings("on_off", listed[3].object.get("effort_vocabulary").?.string);
+    for (4..9) |idx| {
+        try std.testing.expectEqual(@as(usize, 0), listed[idx].object.get("efforts").?.array.items.len);
+    }
+
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(login, "{\"model\":\"glm-5.3-flash\",\"effort\":\"none\"}")).code);
+    for ([_][]const u8{ "mimo-v2.6-flash", "qwen-always-on", "deepseek-no-reason", "minimax-untranslated", "gemini-3.8-flash" }) |model_id| {
+        const none_req = try std.fmt.allocPrint(a, "{{\"model\":\"{s}\",\"effort\":\"none\"}}", .{model_id});
+        const high_req = try std.fmt.allocPrint(a, "{{\"model\":\"{s}\",\"effort\":\"high\"}}", .{model_id});
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(login, none_req)).code);
+        try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(login, high_req)).code);
+    }
+
+    const done = try fixture.complete(login, "{\"model\":\"mimo-v2.6-flash\"}");
+    try std.testing.expectEqual(wire.STATUS_OK, done.code);
+    const after = (try fixture.object(try fixture.status())).get("metask").?.object;
+    const auth_file = after.get("auth_file").?.object;
+    try std.testing.expectEqualStrings("mimo-v2.6-flash", auth_file.get("model").?.string);
+    try std.testing.expect(auth_file.get("effort").? == .null);
+}
+
 test "L2 auth: a Metask browser sign-in takes the pasted callback address, exchanges the code with PKCE, and a cancelled one stores nothing" {
     var fixture: AuthFixture = undefined;
     try fixture.init();

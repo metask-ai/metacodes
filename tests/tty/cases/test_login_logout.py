@@ -524,6 +524,22 @@ _MISSING_EFFORTS_MODELS = [
                                     "disable": {"supported": True}}}},
 ]
 
+_NO_CHOICE_MODELS = [
+    {"id": "mimo-v2.6-flash", "max_input_tokens": 256000, "max_tokens": 32000,
+     "capabilities": {"endpoints": {"messages": {"supported": True, "status": "supported"}},
+                      "reasoning": {"supported": True, "translated": True, "efforts": [],
+                                    "default_effort": "medium", "disable": {"supported": False}}}},
+    {"id": "minimax-untranslated", "max_input_tokens": 256000, "max_tokens": 32000,
+     "capabilities": {"endpoints": {"messages": {"supported": True, "status": "supported"}},
+                      "reasoning": {"supported": True, "translated": False, "efforts": ["low", "high"],
+                                    "default_effort": "high", "disable": {"supported": True}}}},
+    {"id": "gemini-3.8-flash", "max_input_tokens": 256000, "max_tokens": 32000,
+     "capabilities": {"endpoints": {"messages": {"supported": True, "status": "supported"}}}},
+    {"id": "glm-5-air", "max_input_tokens": 128000, "max_tokens": 16000,
+     "capabilities": {"endpoints": {"messages": {"supported": True, "status": "supported"}},
+                      "effort": _GATEWAY_EFFORT_BLOCK}},
+]
+
 
 def test_cli_login_offers_off_and_on_where_the_gateway_names_no_level_and_the_first_message_goes_out(bin_path):
     if IS_WINDOWS:
@@ -603,21 +619,77 @@ def test_cli_login_offers_default_and_off_where_efforts_is_omitted_and_sends_not
                             "output_config": None}, sent_off
 
 
+_SINGLE_CHOICE_MODELS = [
+    {"id": "glm-5-air", "max_input_tokens": 128000, "max_tokens": 16000,
+     "capabilities": {"endpoints": {"messages": {"supported": True, "status": "supported"}},
+                      "effort": _GATEWAY_EFFORT_BLOCK}},
+    {"id": "single-level-model", "max_input_tokens": 128000, "max_tokens": 16000,
+     "capabilities": {"endpoints": {"messages": {"supported": True, "status": "supported"}},
+                      "reasoning": {"supported": True, "translated": True, "efforts": ["high"],
+                                    "disable": {"supported": False}}}},
+]
+
+
 def test_cli_login_does_not_ask_for_a_reasoning_effort_a_model_has_one_choice_of(bin_path):
     if IS_WINDOWS:
         raise SkipTest("the CLI's choices are answered over a POSIX pty here")
-    with MetaskMock(models=_SWITCHED_MODELS) as mock:
+    with MetaskMock(models=_SINGLE_CHOICE_MODELS) as mock:
         home, state, env = _case(mock)
         code, out = _cli(os.path.abspath(bin_path), ["login", "--provider", "metask", "--no-browser"], _cli_env(env), [
-            ("Select model:", "2\r"),
+            ("Select model:", "1\r"),
         ])
         text = out.decode("utf-8", "replace")
         assert code == 0, f"exit {code}:\n{text}"
         assert "Select reasoning effort:" not in text, text
-        assert "Reasoning effort: none (the only choice glm-5-air offers)" in text, text
-        assert f"Signed in to Metask with the device code as {ACCOUNT_NAME}. Model glm-5-air, reasoning none." in text, text
+        assert "the only choice" not in text, text
+        assert f"Signed in to Metask with the device code as {ACCOUNT_NAME}. Model glm-5-air. Secrets were not printed." in text, text
         with open(os.path.join(state, "auth.json")) as f:
-            assert json.load(f) == {"selected_model": "glm-5-air", "reasoning_effort": "none"}
+            assert json.load(f) == {"selected_model": "glm-5-air"}
+
+        code_one, out_one = _cli(os.path.abspath(bin_path), ["login", "--provider", "metask", "--no-browser", "--reauth"], _cli_env(env), [
+            ("Select model:", "2\r"),
+        ])
+        text_one = out_one.decode("utf-8", "replace")
+        assert code_one == 0, f"exit {code_one}:\n{text_one}"
+        assert "Select reasoning effort:" not in text_one, text_one
+        assert "Reasoning effort: high (the only choice single-level-model offers)" in text_one, text_one
+        assert f"Signed in to Metask with the device code as {ACCOUNT_NAME}. Model single-level-model, reasoning high." in text_one, text_one
+        with open(os.path.join(state, "auth.json")) as f:
+            assert json.load(f) == {"selected_model": "single-level-model", "reasoning_effort": "high"}
+
+
+def test_cli_login_omits_reasoning_effort_for_no_choice_metask_models(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("the CLI's choices are answered over a POSIX pty here")
+    with MetaskMock(models=_NO_CHOICE_MODELS) as mock:
+        home, state, env = _case(mock)
+        work = case_tmpdir("cc-tty-login-work-")
+        cases = [
+            ("1\r", "mimo-v2.6-flash", 32000, []),
+            ("2\r", "minimax-untranslated", 32000, ["--reauth"]),
+            ("3\r", "gemini-3.8-flash", 32000, ["--reauth"]),
+            ("4\r", "glm-5-air", 16000, ["--reauth"]),
+        ]
+        for choice, model_id, expected_max_tokens, extra in cases:
+            code, out = _cli(os.path.abspath(bin_path), ["login", "--provider", "metask", "--no-browser"] + extra, _cli_env(env), [
+                ("Select model:", choice),
+            ])
+            text = out.decode("utf-8", "replace")
+            assert code == 0, f"{model_id} exit {code}:\n{text}"
+            assert "Select reasoning effort:" not in text, text
+            assert "the only choice" not in text, text
+            assert "reasoning none" not in text, text
+            with open(os.path.join(state, "auth.json")) as f:
+                assert json.load(f) == {"selected_model": model_id}, f"{model_id}: {text}"
+
+            proc = subprocess.run([os.path.abspath(bin_path), "-p", "hello"], stdin=subprocess.DEVNULL,
+                                  capture_output=True, env=_cli_env(env), cwd=work, timeout=60)
+            said = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+            assert proc.returncode == 0, f"{model_id} -p exit {proc.returncode}:\n{said}"
+            assert "METASK_MOCK_REPLY" in said, said
+            request = mock.message_bodies[-1]
+            assert "thinking" not in request and "output_config" not in request and "reasoning_effort" not in request, request
+            assert request.get("model") == model_id and request.get("max_tokens") == expected_max_tokens, request
 
 
 def test_login_cancelled_with_esc_changes_nothing(bin_path):

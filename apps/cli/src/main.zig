@@ -1384,14 +1384,29 @@ fn finishMetaskSignIn(allocator: std.mem.Allocator, login: kernel_auth.Login, se
         return 1;
     }
     const completion = answer.decode(Completion) catch Completion{};
-    const effort_text = if (choice.effort) |effort| sign_in.effortLabel(choice.model.effort_vocabulary, effort) else "default";
-    std.debug.print("{s}{s}{s}. Model {s}, reasoning {s}. Secrets were not printed.\n", .{
-        done,
-        if (poll.account != null) " as " else "",
-        poll.account orelse "",
-        choice.model.id,
-        effort_text,
-    });
+    if (choice.effort) |effort| {
+        std.debug.print("{s}{s}{s}. Model {s}, reasoning {s}. Secrets were not printed.\n", .{
+            done,
+            if (poll.account != null) " as " else "",
+            poll.account orelse "",
+            choice.model.id,
+            sign_in.effortLabel(choice.model.effort_vocabulary, effort),
+        });
+    } else if (sign_in.allowsDefaultEffort(choice.model)) {
+        std.debug.print("{s}{s}{s}. Model {s}, reasoning default. Secrets were not printed.\n", .{
+            done,
+            if (poll.account != null) " as " else "",
+            poll.account orelse "",
+            choice.model.id,
+        });
+    } else {
+        std.debug.print("{s}{s}{s}. Model {s}. Secrets were not printed.\n", .{
+            done,
+            if (poll.account != null) " as " else "",
+            poll.account orelse "",
+            choice.model.id,
+        });
+    }
     printReplacedNote(completion.replaced);
     if (completion.default_error) |why| {
         std.debug.print("warning: the stored default model could not be {s} ({s}); the next start may use it\n", .{ if (completion.default_unreadable) "read" else "cleared", why });
