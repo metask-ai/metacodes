@@ -392,7 +392,7 @@ fn gatewayReasoning(arena: std.mem.Allocator, caps: []const u8) ?GatewayReasonin
         return .{ .mask = none_withheld, .vocabulary = .neutral, .thinking_switch = .unsupported };
     }
     const eval = metask_reasoning.evaluate(raw, null, .anthropic_messages);
-    if (!eval.visible) return .{ .mask = none_withheld, .vocabulary = .neutral, .thinking_switch = .family };
+    if (!eval.visible) return .{ .mask = none_withheld, .vocabulary = .neutral, .thinking_switch = .unsupported };
     return switch (raw.efforts) {
         .levels => |lv| blk: {
             var mask: u8 = 0;
@@ -891,7 +891,7 @@ test "a gateway model that names no level is offered off and on only where the c
     try std.testing.expectEqualStrings("off", effortLabel(missing_efforts.effort_vocabulary, .none));
     const always_on = catalog.entries.items[3];
     try std.testing.expectEqual(@as(usize, 0), reasoningOptions(always_on.reasoning_mask, &buf).len);
-    try std.testing.expectEqual(model_adapter.ThinkingSwitch.family, always_on.thinking_switch);
+    try std.testing.expectEqual(model_adapter.ThinkingSwitch.unsupported, always_on.thinking_switch);
     try std.testing.expectEqual(EffortVocabulary.neutral, always_on.effort_vocabulary);
     try std.testing.expectEqualStrings("none", effortLabel(always_on.effort_vocabulary, .none));
     const untranslated = catalog.entries.items[4];
@@ -955,6 +955,7 @@ test "Catalog withholds none for no-choice Metask models (always-on, missing rea
     for (catalog.entries.items[0..5]) |entry| {
         try std.testing.expectEqual(@as(usize, 0), reasoningOptions(entry.reasoning_mask, &buf).len);
         try std.testing.expectEqual(@as(?types.ReasoningEffort, null), defaultReasoningForMask(entry.reasoning_mask));
+        try std.testing.expectEqual(model_adapter.ThinkingSwitch.unsupported, entry.thinking_switch);
     }
     try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.high}, reasoningOptions(catalog.entries.items[5].reasoning_mask, &buf));
 }

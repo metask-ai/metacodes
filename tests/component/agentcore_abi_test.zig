@@ -19291,6 +19291,204 @@ test "L2 auth: Metask login conformance Table 1A omits efforts and rejects none 
     try std.testing.expect(auth_file.get("effort").? == .null);
 }
 
+test "L2 session control: Metask conformance Table 1B enforces C1-C8 dual-wire serialization and live catalog refresh" {
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const arena = fixture.arena();
+
+    const conformance_v1 =
+        \\{"object":"list","data":[
+        \\ {"id":"hy4-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["minimal","low","medium","high","xhigh","max"],"default_effort":"high","disable":{"supported":true,"status":"supported"}}}},
+        \\ {"id":"hy4-sparse","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","medium","high"],"default_effort":"high","disable":{"supported":true,"status":"supported"}}}},
+        \\ {"id":"glm-5.3-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high","max"],"default_effort":"max","disable":{"supported":false,"status":"unsupported"}}}},
+        \\ {"id":"mimo-v2.6-pro","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"none","disable":{"supported":true,"status":"supported"}},
+        \\   "thinking":{"supported":true,"types":{"enabled":{"supported":true},"adaptive":{"supported":false}}}}},
+        \\ {"id":"kimi-k3.1-pro","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"disable":{"supported":true,"status":"supported"}}}},
+        \\ {"id":"mimo-v2.6-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":false}}}},
+        \\ {"id":"qwen-always-on","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"disable":{"supported":false}}}},
+        \\ {"id":"deepseek-no-reason","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":false,"translated":true,"efforts":["low","high"],"default_effort":"low","disable":{"supported":true}}}},
+        \\ {"id":"minimax-untranslated","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":false,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true}}}},
+        \\ {"id":"gemini-3.8-flash","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}}
+        \\]}
+    ;
+    const conformance_v3 =
+        \\{"object":"list","data":[
+        \\ {"id":"hy4-sparse","capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":false,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true,"status":"supported"}}}}
+        \\]}
+    ;
+
+    const ModelCase = struct { id: []const u8, suppressed: bool };
+    const models_table = [_]ModelCase{
+        .{ .id = "hy4-flash", .suppressed = false },
+        .{ .id = "hy4-sparse", .suppressed = false },
+        .{ .id = "glm-5.3-flash", .suppressed = false },
+        .{ .id = "mimo-v2.6-pro", .suppressed = false },
+        .{ .id = "kimi-k3.1-pro", .suppressed = false },
+        .{ .id = "mimo-v2.6-flash", .suppressed = true },
+        .{ .id = "qwen-always-on", .suppressed = true },
+        .{ .id = "deepseek-no-reason", .suppressed = true },
+        .{ .id = "minimax-untranslated", .suppressed = true },
+        .{ .id = "gemini-3.8-flash", .suppressed = true },
+    };
+    const efforts_table = [_]?[]const u8{ null, "none", "minimal", "low", "medium", "high", "xhigh", "max" };
+    const strict_marker = core.api_capability_activation.STRICT_SKILL_SECTION_MARKER;
+    const chat_forbidden = [_][]const u8{ "reasoning", "thinking", "enable_thinking", "reasoning_split", "chat_template_kwargs", "clear_thinking" };
+
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, createControlSession(&fixture, fixture.runtime, wire.PROVIDER_ANTHROPIC, "http://127.0.0.1:1/v1/messages", fixture.settings.root, &.{}, wire.RUN_JOURNAL_EPHEMERAL, 0, &session));
+    defer destroyTranscriptSession(&fixture, &session);
+
+    var run_id: u64 = 1;
+    for (models_table) |m| {
+        var replies: [1 + efforts_table.len * 2][]const u8 = undefined;
+        replies[0] = conformance_v1;
+        for (0..efforts_table.len) |i| {
+            replies[1 + i] = FINAL_SSE;
+            replies[1 + efforts_table.len + i] = OPENAI_USAGE_NULL_SSE;
+        }
+        var server = try harness.MockServer.startCassette(&replies, 0);
+        defer server.stop();
+        const messages_url = try server.urlOwned(a);
+        defer a.free(messages_url);
+        const origin = messages_url[0 .. messages_url.len - "/v1/messages".len];
+        const chat_url = try std.fmt.allocPrint(arena, "{s}/v1/chat/completions", .{origin});
+
+        const list_req = try std.fmt.allocPrint(
+            arena,
+            "{{\"provider\":\"metask\",\"refresh\":true,\"metask\":{{\"via\":\"key\",\"api_key\":\"sk-loopback-test-only\",\"base_url\":{f}}}}}",
+            .{std.json.fmt(origin, .{})},
+        );
+        _ = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), list_req));
+
+        var req_idx: usize = 1;
+        for ([_]struct { kind: u32, url: []const u8, is_chat: bool }{
+            .{ .kind = wire.PROVIDER_ANTHROPIC, .url = messages_url, .is_chat = false },
+            .{ .kind = wire.PROVIDER_OPENAI, .url = chat_url, .is_chat = true },
+        }) |wire_case| {
+            const route_req = try std.fmt.allocPrint(
+                arena,
+                "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"sk-loopback-test-only\",\"model\":{f},\"dialect\":{{\"route\":\"metask\"}}}}",
+                .{ wire_case.kind, std.json.fmt(wire_case.url, .{}), std.json.fmt(m.id, .{}) },
+            );
+            _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, route_req));
+            for (efforts_table) |effort_opt| {
+                const eff_req = if (effort_opt) |e|
+                    try std.fmt.allocPrint(arena, "{{\"reasoning_effort\":{f}}}", .{std.json.fmt(e, .{})})
+                else
+                    "{\"reasoning_effort\":null}";
+                _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), session, eff_req));
+                try runControlText(&fixture, session, run_id, "hi");
+                run_id += 1;
+
+                const body = try requestBody(server, req_idx);
+                req_idx += 1;
+                var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+                defer parsed.deinit();
+                const obj = parsed.value.object;
+
+                if (!wire_case.is_chat) {
+                    try std.testing.expect(obj.get("reasoning_effort") == null);
+                    try std.testing.expect(std.mem.indexOf(u8, body, strict_marker) == null);
+                    try std.testing.expect(obj.get("tool_choice") == null);
+                    if (m.suppressed or effort_opt == null) {
+                        try std.testing.expect(obj.get("thinking") == null);
+                        try std.testing.expect(obj.get("output_config") == null);
+                    } else if (std.mem.eql(u8, effort_opt.?, "none")) {
+                        try std.testing.expectEqualStrings("disabled", obj.get("thinking").?.object.get("type").?.string);
+                        try std.testing.expect(obj.get("output_config") == null);
+                    } else {
+                        try std.testing.expectEqualStrings("adaptive", obj.get("thinking").?.object.get("type").?.string);
+                        try std.testing.expectEqualStrings(effort_opt.?, obj.get("output_config").?.object.get("effort").?.string);
+                    }
+                } else {
+                    for (chat_forbidden) |key| try std.testing.expect(obj.get(key) == null);
+                    if (m.suppressed or effort_opt == null) {
+                        try std.testing.expect(obj.get("reasoning_effort") == null);
+                    } else {
+                        try std.testing.expectEqualStrings(effort_opt.?, obj.get("reasoning_effort").?.string);
+                    }
+                }
+            }
+        }
+    }
+
+    const v3_replies = [_][]const u8{
+        conformance_v1,
+        FINAL_SSE,
+        conformance_v3,
+        FINAL_SSE,
+        OPENAI_USAGE_NULL_SSE,
+    };
+    var v3_server = try harness.MockServer.startCassette(&v3_replies, 0);
+    defer v3_server.stop();
+    const v3_messages_url = try v3_server.urlOwned(a);
+    defer a.free(v3_messages_url);
+    const v3_origin = v3_messages_url[0 .. v3_messages_url.len - "/v1/messages".len];
+    const v3_chat_url = try std.fmt.allocPrint(arena, "{s}/v1/chat/completions", .{v3_origin});
+    const v3_list_req = try std.fmt.allocPrint(
+        arena,
+        "{{\"provider\":\"metask\",\"refresh\":true,\"metask\":{{\"via\":\"key\",\"api_key\":\"sk-loopback-test-only\",\"base_url\":{f}}}}}",
+        .{std.json.fmt(v3_origin, .{})},
+    );
+    _ = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), v3_list_req));
+
+    const sparse_msg_route = try std.fmt.allocPrint(
+        arena,
+        "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"sk-loopback-test-only\",\"model\":\"hy4-sparse\",\"dialect\":{{\"route\":\"metask\"}}}}",
+        .{ wire.PROVIDER_ANTHROPIC, std.json.fmt(v3_messages_url, .{}) },
+    );
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, sparse_msg_route));
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), session, "{\"reasoning_effort\":\"high\"}"));
+    try runControlText(&fixture, session, run_id, "before v3 msg");
+    run_id += 1;
+    {
+        const body = try requestBody(v3_server, 1);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("adaptive", parsed.value.object.get("thinking").?.object.get("type").?.string);
+        try std.testing.expectEqualStrings("high", parsed.value.object.get("output_config").?.object.get("effort").?.string);
+    }
+
+    _ = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), v3_list_req));
+
+    try runControlText(&fixture, session, run_id, "after v3 msg");
+    run_id += 1;
+    {
+        const body = try requestBody(v3_server, 3);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("thinking") == null);
+        try std.testing.expect(parsed.value.object.get("output_config") == null);
+    }
+
+    const sparse_chat_route = try std.fmt.allocPrint(
+        arena,
+        "{{\"provider_kind_code\":{d},\"base_url\":{f},\"api_key\":\"sk-loopback-test-only\",\"model\":\"hy4-sparse\",\"dialect\":{{\"route\":\"metask\"}}}}",
+        .{ wire.PROVIDER_OPENAI, std.json.fmt(v3_chat_url, .{}) },
+    );
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRoute(), session, sparse_chat_route));
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), session, "{\"reasoning_effort\":\"high\"}"));
+    try runControlText(&fixture, session, run_id, "after v3 chat");
+    {
+        const body = try requestBody(v3_server, 4);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("reasoning_effort") == null);
+    }
+}
+
 test "L2 auth: a Metask browser sign-in takes the pasted callback address, exchanges the code with PKCE, and a cancelled one stores nothing" {
     var fixture: AuthFixture = undefined;
     try fixture.init();

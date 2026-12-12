@@ -4228,6 +4228,7 @@ pub const App = struct {
         const io = app.api_client.http_client.io;
         // A cancel from another thread (`cancelInFlightRequest`) must see a
         // complete client whenever it sees the kind that selects it.
+        var created_client = false;
         {
             app.route_mutex.lock();
             defer app.route_mutex.unlock();
@@ -4243,7 +4244,10 @@ pub const App = struct {
                     );
                     app.openai_client.?.dialect_resolver = app.api_client.dialect_resolver;
                     app.openai_client.?.overrides = buildOverridesFromConfig(app.config);
+                    app.openai_client.?.reasoning_effort = app.config.reasoning_effort;
+                    app.openai_client.?.model_context = &app.model_context;
                     app.openai_client.?.token_refresh.setRenewal(app.tokenRenewalHook());
+                    created_client = true;
                 },
                 .gemini => if (app.gemini_client == null) {
                     app.gemini_client = gemini_mod.GeminiClient.init(
@@ -4255,6 +4259,7 @@ pub const App = struct {
                     );
                     app.gemini_client.?.dialect_resolver = app.api_client.dialect_resolver;
                     app.gemini_client.?.overrides = buildOverridesFromConfig(app.config);
+                    created_client = true;
                 },
                 .bedrock => if (app.bedrock_client == null) {
                     app.bedrock_client = bedrock_mod.BedrockClient.init(
@@ -4268,9 +4273,11 @@ pub const App = struct {
                     app.bedrock_client.?.overrides = buildOverridesFromConfig(app.config);
                     app.bedrock_client.?.reasoning_effort = app.config.reasoning_effort;
                     app.bedrock_client.?.model_context = &app.model_context;
+                    created_client = true;
                 },
             }
         }
+        if (created_client) app.syncClientCatalogs();
 
         try app.switchModel(binding.request_model_id);
 

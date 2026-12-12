@@ -43,6 +43,7 @@ const sandbox_admission = @import("sandbox_admission.zig");
 pub const runtime_settings = @import("runtime_settings.zig");
 const host_path = @import("host_path.zig");
 pub const auth_login = @import("auth.zig");
+const offer_catalog = @import("catalog.zig");
 pub const provider_config = @import("provider.zig");
 pub const models_config = @import("models.zig");
 pub const mcp_admin = @import("mcp_admin.zig");
@@ -1080,6 +1081,8 @@ const AbiSession = struct {
     policy_generation: u64 = 1,
     policy_fingerprint: session_permission.PolicyFingerprint = [_]u8{0} ** 32,
     catalog_generation: u64 = 0,
+    metask_catalog_generation: u64 = 0,
+    metask_catalog_synced: bool = false,
     logical_origin: session_authority.LogicalOrigin = .fresh,
     restore_health: session_authority.RestoreHealth = .complete,
     invalidated_skill_authority: u32 = 0,
@@ -4007,6 +4010,27 @@ const AbiSession = struct {
     /// Resolve the Session's copied selectors against the latest published
     /// Runtime generation. The returned View owns the generation lease for
     /// exactly one synchronous Run.
+    fn syncMetaskCatalog(self: *AbiSession, force: bool) void {
+        if (self.core_session.dialect.bound() != .metask) {
+            if (self.metask_catalog_synced) {
+                self.core_session.setModelCatalog(null) catch {};
+                self.metask_catalog_synced = false;
+                self.metask_catalog_generation = 0;
+            }
+            return;
+        }
+        const gen = offer_catalog.metaskGeneration();
+        if (!force and self.metask_catalog_synced and self.metask_catalog_generation == gen and self.core_session.model_catalog != null) return;
+        var failure: auth_login.Failure = undefined;
+        const root = auth_login.resolvedRoot(&failure) catch self.core_session.workspace.state_root;
+        var snap = self.core_session.credential.snapshot(allocator) catch return;
+        defer snap.erase();
+        const loaded = offer_catalog.loadCatalogForRoute(allocator, root, self.core_session.base_url, snap.bytes);
+        self.core_session.setModelCatalog(loaded) catch return;
+        self.metask_catalog_generation = gen;
+        self.metask_catalog_synced = true;
+    }
+
     fn configuredMcpServers(self: *AbiSession, abort: *const @import("metacodes-base").util.abort.AbortSignal) !?*core.mcp_configured.Servers {
         if (!self.core_session.runPolicy().configured_mcp) return null;
         const runtime_owner = self.runtime orelse return null;
@@ -7972,6 +7996,7 @@ fn buildAbiSession(
         try runtime.core_runtime.createSession(core_config);
     self.lifecycle_session = self.core_session;
     errdefer self.core_session.destroy() catch unreachable;
+    self.syncMetaskCatalog(true);
     if (config.initial_goal) |initial| {
         if (self.core_session.currentGoal()) |current| {
             if (!goal_checkpoint.equal(current, initial)) return error.GoalStateConflict;
@@ -9849,6 +9874,7 @@ fn sessionRunInputImpl(
     }
     if (self.facade_poisoned.load(.acquire))
         return fail(wire.STATUS_INVALID_STATE, "Session is poisoned by a previous admitted Run failure", out_error);
+    self.syncMetaskCatalog(false);
     const input = input_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "RunInputV1 is required", out_error);
     const options = options_ptr orelse return fail(wire.STATUS_INVALID_ARGUMENT, "run options are required", out_error);
     const out = out_result orelse return fail(wire.STATUS_INVALID_ARGUMENT, "out_result is required", out_error);
@@ -10807,6 +10833,7 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
         .token_renewal = metask_renewal.forRoute(base_url),
     }, failure);
     self.core_session.metask_ledger = usesMetaskGateway(base_url);
+    self.syncMetaskCatalog(true);
     self.commitDurableReplacement(projected);
     self.setTranscriptModel(route.model);
     return session_route.writeRoute(failure, route);

@@ -9,6 +9,7 @@ const Slug = ai.provider.ids.Slug;
 const openrouter_catalog = ai.api.openrouter_catalog;
 const metask_oauth = ai.api.metask_oauth;
 const metask_listing_mod = ai.api.metask_listing;
+const ai_catalog = ai.api.catalog;
 const oauth_exchange = ai.api.oauth_exchange;
 const models_cache = ai.api.models_cache;
 
@@ -72,6 +73,55 @@ const Remembered = struct {
 
 var metask_mutex: platform.sync.Mutex = .{};
 var metask_listing: ?Remembered = null;
+var metask_generation: u64 = 0;
+
+pub fn metaskGeneration() u64 {
+    _ = metask_mutex.lock();
+    defer _ = metask_mutex.unlock();
+    return metask_generation;
+}
+
+pub fn loadCatalogForRoute(a: std.mem.Allocator, root: []const u8, base_url: ?[]const u8, api_key: []const u8) ?ai_catalog.Catalog {
+    var gw_buf: [512]u8 = undefined;
+    var msg_buf: [512]u8 = undefined;
+    const gateway, const messages_url = if (base_url) |url| blk: {
+        const gw = metask_listing_mod.requestGateway(&gw_buf, url) orelse return null;
+        const msg = std.fmt.bufPrint(&msg_buf, "{s}/v1/messages", .{gw}) catch return null;
+        break :blk .{ gw, msg };
+    } else blk: {
+        const msg = metask_listing_mod.keyMessagesUrl(&msg_buf, null) catch return null;
+        const gw = metask_listing_mod.gatewayOrigin(msg) orelse return null;
+        break :blk .{ gw, msg };
+    };
+    const key_route: metask_listing_mod.Route = .{ .key = .{ .messages_url = messages_url, .api_key = api_key } };
+    const session_route: metask_listing_mod.Route = .{ .session = .{ .gateway = gateway, .bearer = "" } };
+
+    const remembered_body: ?[]u8 = blk: {
+        _ = metask_mutex.lock();
+        defer _ = metask_mutex.unlock();
+        const listing = metask_listing orelse break :blk null;
+        if (!std.mem.eql(u8, listing.root, root) or !std.mem.eql(u8, listing.gateway, gateway)) break :blk null;
+        const matched = switch (listing.route) {
+            .session => true,
+            .key => |key| api_key.len > 0 and key.eql(metask_listing_mod.keptKey(key_route)),
+        };
+        if (!matched) break :blk null;
+        break :blk a.dupe(u8, listing.body) catch null;
+    };
+    const body = remembered_body orelse blk: {
+        if (root.len == 0) return null;
+        if (api_key.len > 0) {
+            if (metask_listing_mod.kept(a, root, key_route)) |kept| break :blk kept;
+        }
+        break :blk metask_listing_mod.kept(a, root, session_route) orelse return null;
+    };
+    defer a.free(body);
+
+    var catalog = ai_catalog.Catalog.init(a);
+    errdefer catalog.deinit();
+    catalog.loadFromModelsListJson(body) catch return null;
+    return catalog;
+}
 
 pub fn rememberMetask(root: []const u8, gateway: []const u8, body: []const u8) void {
     remember(root, .session, gateway, body);
@@ -92,6 +142,7 @@ fn remember(root: []const u8, route: ListingRoute, gateway: []const u8, body: []
     defer _ = metask_mutex.unlock();
     if (metask_listing) |old| old.free();
     metask_listing = .{ .root = owned_root, .route = route, .gateway = owned_gateway, .body = owned_body };
+    metask_generation +%= 1;
 }
 
 pub fn keepSessionListing(root: []const u8, gateway: []const u8, body: []const u8) void {
@@ -103,6 +154,7 @@ pub fn forgetMetask() void {
     defer _ = metask_mutex.unlock();
     if (metask_listing) |old| old.free();
     metask_listing = null;
+    metask_generation +%= 1;
 }
 
 fn adoptRemembered(host: *provider_host.Host, root: []const u8, wanted: ?ListingRoute, gateway: ?[]const u8) bool {
@@ -114,6 +166,7 @@ fn adoptRemembered(host: *provider_host.Host, root: []const u8, wanted: ?Listing
     if (wanted) |route| if (!route.eql(listing.route)) {
         listing.free();
         metask_listing = null;
+        metask_generation +%= 1;
         return false;
     };
     host.ingestMetask(listing.gateway, listing.body, listing.route.wires()) catch return false;
@@ -133,6 +186,7 @@ fn forgetOtherRoute(root: []const u8, route: ListingRoute) void {
     if (!std.mem.eql(u8, listing.root, root) or listing.route.eql(route)) return;
     listing.free();
     metask_listing = null;
+    metask_generation +%= 1;
 }
 
 pub const Built = struct {
