@@ -11,7 +11,7 @@ expression: "screens.join(\"\\n\\n\")"
 "─────────────────────────────────────────────────────────── "
 "❯ Try "fix typecheck errors"                                "
 "─────────────────────────────────────────────────────────── "
-" ? for shortcuts                                            "
+" ? for shortcuts                             fake-model · 0 "
 "                                                            "
 "                                                            "
 
@@ -26,7 +26,7 @@ cursor: Some(Position { x: 2, y: 7 })
 "─────────────────────────────────────────────────────────── "
 "❯ Try "fix typecheck errors"                                "
 "─────────────────────────────────────────────────────────── "
-" ? for shortcuts                                            "
+" ? for shortcuts                             fake-model · 0 "
 "                                                            "
 "                                                            "
 
@@ -41,7 +41,7 @@ cursor: Some(Position { x: 2, y: 7 })
 "─────────────────────────────────────────────────────────── "
 "❯ Try "fix typecheck errors"                                "
 "─────────────────────────────────────────────────────────── "
-" ? for shortcuts                                            "
+" ? for shortcuts                             fake-model · 0 "
 "                                                            "
 "                                                            "
 

@@ -387,6 +387,12 @@ where
     Ok(())
 }
 
+pub fn seed_resumed_context<K: Kernel + ?Sized>(state: &mut UiState, kernel: &mut K) {
+    if let Some(reading) = super::calls::describe_context(kernel) {
+        state.adopt_context(reading);
+    }
+}
+
 fn prepare_state<K: Kernel>(
     kernel: &mut K,
     options: &RunOptions,
@@ -395,7 +401,8 @@ fn prepare_state<K: Kernel>(
     suggestion: &mut super::startup::SuggestionGit,
 ) -> UiState {
     let mut state = UiState::new(kernel.session_info(), width, height);
-    super::replay(&mut state, &kernel.saved_messages());
+    let saved = kernel.saved_messages();
+    super::replay(&mut state, &saved);
     let history_path = options
         .state_root
         .as_ref()
@@ -478,7 +485,10 @@ fn prepare_state<K: Kernel>(
     if super::startup::starts_unconfigured(&state) {
         super::startup::push_first_start_notice(&mut state);
     }
-    let resumed = !kernel.saved_messages().is_empty();
+    let resumed = !saved.is_empty();
+    if resumed {
+        seed_resumed_context(&mut state, kernel);
+    }
     if let Some(out) = suggestion.take(super::startup::SUGGESTION_WAIT)
         && !resumed
     {

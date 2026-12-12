@@ -21,7 +21,7 @@ expression: screen(&d)
 "❯ 草稿第一行                                                                    " Hidden by multi-width symbols: [(3, " "), (5, " "), (7, " "), (9, " "), (11, " ")]
 "  第二行                                                                        " Hidden by multi-width symbols: [(3, " "), (5, " "), (7, " ")]
 "─────────────────────────────────────────────────────────────────────────────── "
-"  \ + ⏎ for newline                                                             "
+"  \ + ⏎ for newline                                              fake-model · 0 "
 "                                                                                "
 "                                                                                "
 "                                                                                "

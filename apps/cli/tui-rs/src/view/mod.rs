@@ -930,6 +930,111 @@ pub fn newline_report(hint: &NewlineHint) -> String {
     }
 }
 
+pub fn compact_tokens(tokens: u64) -> String {
+    if tokens < 1_000 {
+        return tokens.to_string();
+    }
+    if tokens < 10_000 {
+        let tenths = (tokens + 50) / 100;
+        if tenths.is_multiple_of(10) {
+            return format!("{}K", tenths / 10);
+        }
+        return format!("{}.{}K", tenths / 10, tenths % 10);
+    }
+    if tokens < 999_500 {
+        return format!("{}K", (tokens + 500) / 1_000);
+    }
+    let tenths = (u128::from(tokens) + 50_000) / 100_000;
+    if tenths.is_multiple_of(10) {
+        format!("{}M", tenths / 10)
+    } else {
+        format!("{}.{}M", tenths / 10, tenths % 10)
+    }
+}
+
+fn footer_model(state: &UiState) -> Option<&str> {
+    if state.info.unbound.is_some() {
+        return None;
+    }
+    if let Some(offer) = state.current_offer.as_ref() {
+        if !offer.display_name.is_empty() {
+            return Some(offer.display_name.as_str());
+        }
+        if !offer.model.is_empty() {
+            return Some(offer.model.as_str());
+        }
+    }
+    if !state.info.model.is_empty() {
+        return Some(state.info.model.as_str());
+    }
+    state
+        .route_model
+        .as_ref()
+        .map(|k| k.model.as_str())
+        .filter(|m| !m.is_empty())
+}
+
+fn footer_effort(state: &UiState) -> Option<&str> {
+    let effort = state.effort.as_deref().filter(|e| !e.is_empty())?;
+    if effort.eq_ignore_ascii_case("none") {
+        Some("off")
+    } else {
+        Some(effort)
+    }
+}
+
+fn footer_status_group(state: &UiState, available: usize) -> Option<(String, Style)> {
+    if available == 0 {
+        return None;
+    }
+    let model = footer_model(state)?;
+    let effort = footer_effort(state);
+    let used = state.context_tokens;
+    let (pct_text, detail, style, compact_hint) = match state.context_window() {
+        Some(window) => {
+            let pct = ((u128::from(used) * 100) / u128::from(window)).min(100) as u64;
+            let tone = if pct >= 90 {
+                theme::danger()
+            } else if pct >= 70 {
+                theme::warn()
+            } else {
+                theme::dim()
+            };
+            let detail = format!("({}/{})", compact_tokens(used), compact_tokens(window));
+            (format!("{pct}%"), Some(detail), tone, pct >= 90)
+        }
+        None => (compact_tokens(used), None, theme::dim(), false),
+    };
+    let suffix = if compact_hint { " · /compact" } else { "" };
+    let mut candidates = Vec::with_capacity(6);
+    if let Some(detail) = detail {
+        let full = match effort {
+            Some(e) => format!("{model} · {e} · {pct_text} {detail}{suffix}"),
+            None => format!("{model} · {pct_text} {detail}{suffix}"),
+        };
+        candidates.push(full);
+    }
+    if let Some(e) = effort {
+        candidates.push(format!("{model} · {e} · {pct_text}{suffix}"));
+    }
+    candidates.push(format!("{model} · {pct_text}{suffix}"));
+    let ellipsis = if state.theme.unicode() { "…" } else { "..." };
+    if model.width() > 12 + ellipsis.width() {
+        let head = truncate_to_width(model, 12).trim_end();
+        if !head.is_empty() {
+            candidates.push(format!("{head}{ellipsis} · {pct_text}{suffix}"));
+        }
+    }
+    candidates.push(format!("{pct_text}{suffix}"));
+    if compact_hint {
+        candidates.push(pct_text);
+    }
+    candidates
+        .into_iter()
+        .find(|text| text.width() <= available)
+        .map(|text| (text, style))
+}
+
 pub fn footer_line(state: &UiState) -> Line<'static> {
     let room = (state.width as usize).saturating_sub(1);
     if let Some(text) = state.exit_hint() {
@@ -986,7 +1091,7 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
     let mode_shown = truncate_to_width(&mode_plain, room).to_string();
     let left = room.saturating_sub(mode_shown.width());
     let hint_shown = truncate_to_width(&hint, left).to_string();
-    let used = mode_shown.width() + hint_shown.width();
+    let mut used = mode_shown.width() + hint_shown.width();
     let mut spans = Vec::new();
     if show_mode {
         spans.push(Span::styled(mode_shown, theme::mode(mode)));
@@ -994,7 +1099,8 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
     spans.push(Span::styled(hint_shown, theme::dim()));
     if let Some(notice) = state.mcp.notice() {
         let lead = if used == 0 { " " } else { " · " };
-        if used + lead.width() + notice.text.width() < state.width as usize {
+        let notice_w = lead.width() + notice.text.width();
+        if used + notice_w < state.width as usize {
             let style = match notice.tone {
                 crate::app::mcp::Tone::Progress => theme::dim(),
                 crate::app::mcp::Tone::Warning => theme::warn(),
@@ -1002,7 +1108,18 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
             };
             spans.push(Span::styled(lead, theme::dim()));
             spans.push(Span::styled(notice.text, style));
+            used += notice_w;
         }
+    }
+    let available = if used == 0 {
+        room.saturating_sub(1)
+    } else {
+        room.saturating_sub(used + 2)
+    };
+    if let Some((right, style)) = footer_status_group(state, available) {
+        let pad = room.saturating_sub(used + right.width());
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.push(Span::styled(right, style));
     }
     Line::from(spans)
 }
