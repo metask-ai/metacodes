@@ -356,3 +356,158 @@ fn startup_resume_after_drop_restores_persisted_goal_and_updates() {
         assert!(goal::decode(&json).is_none());
     });
 }
+
+#[test]
+fn goal_json_is_persisted_before_drop_after_turn_and_shell() {
+    use metacodes_tui::app::goal;
+    use metacodes_tui::kernel::GoalCall;
+    use metacodes_tui::kernel::Reply;
+
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![Step::Text("saved answer".into())]);
+
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.new_session_id = Some(SESSION_ID.into());
+        let mut first = RealKernel::start(cfg, sink).expect("start first");
+        first
+            .call(&Call::Goal(GoalCall::Set("Survive SIGKILL".into())))
+            .expect("set goal");
+        first.run_input("first question").expect("run");
+        let KernelMsg::RunEnded(end) = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(end.outcome, RunOutcome::Completed, "{:#?}", inbox.seen);
+
+        let Reply::Json(list_json) = first.call(&Call::ListSessions).expect("list") else {
+            panic!("expected list json")
+        };
+        let list: serde_json::Value = serde_json::from_str(&list_json).expect("parse list");
+        let project_dir = std::path::PathBuf::from(list["project_dir"].as_str().expect("dir"));
+        let goal_path = project_dir.join(SESSION_ID).join("goal.json");
+        assert!(
+            goal_path.is_file(),
+            "goal.json must exist right after turn before Drop: {}",
+            goal_path.display()
+        );
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&goal_path).expect("read goal.json"))
+                .expect("valid json");
+        assert_eq!(on_disk["objective"].as_str(), Some("Survive SIGKILL"));
+        assert_eq!(on_disk["status"].as_str(), Some("active"));
+        drop(first);
+
+        let (sink, _inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.full_tools = true;
+        cfg.shell = metacodes_tui::kernel::real::ShellPolicy::Unrestricted;
+        let mut shell_first = RealKernel::start(cfg, sink).expect("start shell session");
+        shell_first
+            .call(&Call::Goal(GoalCall::Set("Persisted by shell".into())))
+            .expect("set shell goal");
+        shell_first.run_shell("echo hi").expect("run shell");
+        let shell_id = shell_first
+            .resume_id()
+            .expect("shell session should have resume_id");
+        let shell_goal_path = project_dir.join(&shell_id).join("goal.json");
+        assert!(
+            shell_goal_path.is_file(),
+            "goal.json must exist right after run_shell before Drop: {}",
+            shell_goal_path.display()
+        );
+        drop(shell_first);
+
+        let (sink, _inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.resume_session_id = Some(shell_id);
+        let mut shell_second = RealKernel::start(cfg, sink).expect("resume shell session");
+        let Reply::Json(json) = shell_second.call(&Call::Goal(GoalCall::Get)).expect("get") else {
+            panic!("expected goal json")
+        };
+        let restored = goal::decode(&json).expect("restored shell goal");
+        assert_eq!(restored.objective, "Persisted by shell");
+        assert_eq!(restored.status, "active");
+    });
+}
+
+#[test]
+fn empty_or_corrupt_goal_json_does_not_fail_resume() {
+    use metacodes_tui::app::goal;
+    use metacodes_tui::app::run::Pending;
+    use metacodes_tui::app::run::RunOptions;
+    use metacodes_tui::app::run::apply_all;
+    use metacodes_tui::app::run::prepare_state;
+    use metacodes_tui::app::settings::CliPermissions;
+    use metacodes_tui::app::startup::SuggestionGit;
+    use metacodes_tui::kernel::GoalCall;
+    use metacodes_tui::kernel::Reply;
+
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![Step::Text("saved answer".into())]);
+        let options = RunOptions {
+            auto_interval: None,
+            probe_kitty: false,
+            debug_keys: false,
+            verbose: false,
+            state_dir: None,
+            sessions_dir: None,
+            state_root: Some(sandbox.state.clone()),
+            preview: 0,
+            no_theme: true,
+            cli_permissions: CliPermissions::default(),
+            add_dirs: Vec::new(),
+            newline: None,
+        };
+
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.new_session_id = Some(SESSION_ID.into());
+        let mut first = RealKernel::start(cfg, sink).expect("start first");
+        first.run_input("first question").expect("run");
+        let KernelMsg::RunEnded(end) = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(end.outcome, RunOutcome::Completed, "{:#?}", inbox.seen);
+        let Reply::Json(list_json) = first.call(&Call::ListSessions).expect("list") else {
+            panic!("expected list json")
+        };
+        let list: serde_json::Value = serde_json::from_str(&list_json).expect("parse list");
+        let project_dir = std::path::PathBuf::from(list["project_dir"].as_str().expect("dir"));
+        let goal_path = project_dir.join(SESSION_ID).join("goal.json");
+        drop(first);
+
+        for bad in ["", "{not valid json", "[]", "{\"bad\":1}"] {
+            std::fs::write(&goal_path, bad).expect("write bad goal.json");
+
+            let (sink, _inbox) = kernel_support::channel_sink();
+            let mut cfg = kernel_support::config(&sandbox, &provider);
+            cfg.resume_session_id = Some(SESSION_ID.into());
+            let mut resumed = RealKernel::start(cfg, sink)
+                .unwrap_or_else(|e| panic!("resume startup failed for {bad:?}: {e}"));
+            let mut state =
+                prepare_state(&mut resumed, &options, 100, 30, &mut SuggestionGit::off());
+            assert_eq!(state.goal_status, None, "bad={bad:?}");
+            let Reply::Json(json) = resumed.call(&Call::Goal(GoalCall::Get)).expect("get") else {
+                panic!("expected goal json")
+            };
+            assert!(goal::decode(&json).is_none(), "bad={bad:?}");
+
+            let mut pending = Pending::default();
+            let fx = metacodes_tui::app::submit(&mut state, "/clear".into());
+            apply_all(&mut state, fx, &mut resumed, &mut pending);
+            std::fs::write(&goal_path, bad).expect("rewrite bad goal.json");
+            let fx = metacodes_tui::app::submit(&mut state, format!("/resume {SESSION_ID}"));
+            apply_all(&mut state, fx, &mut resumed, &mut pending);
+            assert_eq!(state.goal_status, None, "slash resume bad={bad:?}");
+            let last = state.transcript.cells().last().expect("resumed cell");
+            assert_eq!(
+                last.text, "Resumed session (2 messages). Continue by sending a message.",
+                "slash resume bad={bad:?}"
+            );
+        }
+    });
+}
