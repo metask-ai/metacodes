@@ -8,7 +8,6 @@ const interview = @import("metacodes-internal").teamwork.interview;
 const types = @import("metacodes-internal").teamwork.types;
 const progress = @import("metacodes-internal").teamwork.progress;
 const teamwork_board = @import("teamwork_board.zig");
-const agent_tree = @import("tui/widget/agent_tree.zig");
 const session_theme = @import("tui/session_theme.zig");
 const teamwork_host = @import("metacodes-runner").teamwork_host;
 
@@ -66,7 +65,7 @@ pub fn handle(app: *app_mod.App, allocator: std.mem.Allocator, session: *Session
     var prompter_state: Prompter = .{ .app = app, .allocator = allocator, .reader = reader };
     defer prompter_state.deinit();
     cmd_output.print("Preparing the teamwork run; unless the request says [skip-interview], the interviewer drafts the task first…\n", .{});
-    const result = command.startInteractive(teamwork_host.appHost(app), app.cwdAbs(), args, prompter_state.prompter(), session.board.display());
+    const result = command.startInteractive(teamwork_host.appHost(app), app.cwdAbs(), args, prompter_state.prompter(), legacyDisplay(&session.board));
     app.abort.reset();
     settleBoard(&session.board, result);
     const outcome = result catch |err| {
@@ -83,6 +82,28 @@ pub fn handle(app: *app_mod.App, allocator: std.mem.Allocator, session: *Session
         .budget_exhausted => |id| ended(app, "The budget ran out during the interview.", id),
         .aborted => |id| ended(app, "The interview was cancelled.", id),
     }
+}
+
+fn legacyDisplay(board: *teamwork_board.Board) progress.Display {
+    return .{ .observer = .{ .ctx = board, .notifyFn = publishChange }, .ctx = board, .showFn = publishSnapshot };
+}
+
+fn publishChange(ctx: *anyopaque, event: *const progress.Event) void {
+    publishObservation(ctx, .{ .teamwork_event = event.* }) catch {};
+}
+
+fn publishSnapshot(ctx: *anyopaque, snapshot: progress.Snapshot) error{OutOfMemory}!void {
+    try publishObservation(ctx, .{ .teamwork_snapshot = snapshot });
+}
+
+fn publishObservation(ctx: *anyopaque, observation: progress.Observation) error{OutOfMemory}!void {
+    const board: *teamwork_board.Board = @ptrCast(@alignCast(ctx));
+    const bytes = try std.json.Stringify.valueAlloc(board.gpa, observation, .{});
+    defer board.gpa.free(bytes);
+    board.observe(bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => @import("metacodes-base").util.log.warn("teamwork", "cannot display team progress: {s}", .{@errorName(err)}),
+    };
 }
 
 fn settleBoard(board: *teamwork_board.Board, result: anyerror!command.Interactive) void {
@@ -153,9 +174,7 @@ fn showResumeHint(job: *command.Background) void {
 }
 
 fn showProgress(allocator: std.mem.Allocator, board: *teamwork_board.Board) bool {
-    var copy = (board.read(allocator) catch return false) orelse return false;
-    defer copy.deinit();
-    const text = agent_tree.renderTeamwork(allocator, session_theme.theme, copy.snapshot(), null) catch return false;
+    const text = (board.render(allocator, session_theme.theme, null, false) catch return false) orelse return false;
     defer allocator.free(text);
     cmd_output.print("{s}", .{text});
     return true;
@@ -227,8 +246,8 @@ test "teamwork REPL: an interview that starts no run leaves no progress panel be
         error.RunExists,
     };
     for (endings) |ending| {
-        try board.publish(waiting);
+        try publishSnapshot(&board, waiting);
         settleBoard(&board, ending);
-        try std.testing.expect((try board.read(std.testing.allocator)) == null);
+        try std.testing.expect(board.held == null);
     }
 }

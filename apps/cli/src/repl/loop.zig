@@ -250,7 +250,9 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         abi_start.policy_json = try session_open.runPolicyJson(app, allocator, .{ .configured_mcp = false });
     };
     app.releaseTranscriptWriterForAbi();
-    var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice });
+    var teamwork_session: teamwork.Session = .{};
+    defer teamwork_session.deinit();
+    var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice, .teamwork = &teamwork_session.board });
     defer frontend.close() catch {};
     var team: teammates.Team = .{ .gpa = allocator, .api = kernel.api, .runtime = kernel.runtime };
     defer team.close();
@@ -287,8 +289,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         .team = &team,
     };
 
-    var teamwork_session: teamwork.Session = .{};
-    defer teamwork_session.deinit();
     if (tui_region) |*r| r.teamwork_board = &teamwork_session.board;
     defer if (tui_region) |*r| {
         r.teamwork_board = null;

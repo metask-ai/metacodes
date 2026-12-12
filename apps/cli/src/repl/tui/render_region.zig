@@ -34,7 +34,6 @@ const api_keys_url_env = "METACODE_API_KEYS_URL";
 const SLASH_MENU_MAX_ROWS: usize = 10;
 const model_command = @import("../model_command.zig");
 const msg_queue = @import("../msg_queue.zig");
-const agent_tree = @import("widget/agent_tree.zig");
 const task_list = @import("widget/task_list.zig");
 const footer_widget = @import("widget/footer.zig");
 const teamwork_board = @import("../teamwork_board.zig");
@@ -1099,11 +1098,7 @@ pub const RenderRegion = struct {
     fn drawTeamwork(self: *RenderRegion, w: *std.Io.Writer, max_lines: u16) u16 {
         const board = self.teamwork_board orelse return 0;
         self.teamwork_revision = board.currentRevision();
-        var copy = (board.read(self.allocator) catch return 0) orelse return 0;
-        defer copy.deinit();
-        const snapshot = copy.snapshot();
-        if (snapshot.phase.isTerminal()) return 0;
-        const text = agent_tree.renderTeamwork(self.allocator, self.theme, snapshot, self.cols -| 1) catch return 0;
+        const text = (board.render(self.allocator, self.theme, self.cols -| 1, true) catch return 0) orelse return 0;
         defer self.allocator.free(text);
         return self.writePanelLines(w, text, max_lines);
     }
