@@ -234,7 +234,7 @@ pub const Layout = enum {
 
     pub fn of(base: []const u8) ?Layout {
         if (std.mem.eql(u8, base, release_source.cloudbase_release_base)) return .latest_manifest;
-        if (std.mem.eql(u8, base, release_source.default_release_base)) return .releases_page;
+        if (std.mem.eql(u8, base, release_source.github_release_base)) return .releases_page;
         return null;
     }
 };
@@ -527,12 +527,12 @@ test "Files: where each layout keeps a release's files" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const page: Files = .{ .releases_page = release_source.default_release_base };
-    try testing.expectEqualStrings(release_source.default_release_base ++ "/download/1.2.3/metacodes-1.2.3-SHA256SUMS", try page.url(arena, "1.2.3", "metacodes-1.2.3-SHA256SUMS"));
+    const page: Files = .{ .releases_page = release_source.github_release_base };
+    try testing.expectEqualStrings(release_source.github_release_base ++ "/download/1.2.3/metacodes-1.2.3-SHA256SUMS", try page.url(arena, "1.2.3", "metacodes-1.2.3-SHA256SUMS"));
     const root: Files = .{ .download_root = "https://downloads.metask-ai.com/metacodes" };
     try testing.expectEqualStrings("https://downloads.metask-ai.com/metacodes/v1.2.3/metacodes-1.2.3-SHA256SUMS", try root.url(arena, "1.2.3", "metacodes-1.2.3-SHA256SUMS"));
     try testing.expectEqual(Layout.latest_manifest, Layout.of(release_source.cloudbase_release_base).?);
-    try testing.expectEqual(Layout.releases_page, Layout.of(release_source.default_release_base).?);
+    try testing.expectEqual(Layout.releases_page, Layout.of(release_source.github_release_base).?);
     try testing.expect(Layout.of("https://mirror.example/r") == null);
 }
 
