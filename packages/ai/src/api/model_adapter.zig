@@ -92,7 +92,7 @@ pub const ContentChunks = enum {
     read_and_echo,
 };
 
-pub const ThinkingSwitch = enum { family, off_or_levels, off_or_on };
+pub const ThinkingSwitch = enum { family, off_or_levels, off_or_on, unsupported };
 
 /// response_format 支持范围
 pub const ResponseFormatSupport = enum {

@@ -2528,10 +2528,10 @@ fn readLineRaw(
                         redraw(region, &editor, app);
                         continue;
                     }
-                    const levels = entries[model_idx].reasoningLevels();
-                    const efforts = levels.slice();
-                    const effort_idx = @min(region.ui.phase.input.slash_sel, efforts.len - 1);
-                    try app.setReasoningEffort(efforts[effort_idx]);
+                    const choices = entries[model_idx].menuReasoningChoices();
+                    const items = choices.slice();
+                    const effort_idx = @min(region.ui.phase.input.slash_sel, items.len - 1);
+                    try app.setReasoningEffort(items[effort_idx].effort);
                     const line = try std.fmt.allocPrint(allocator, "/model use {s}", .{entries[model_idx].model_id});
                     defer allocator.free(line);
                     try editor.setLine(line);
@@ -4285,7 +4285,7 @@ fn printModelHelp() void {
 fn reasoningOptionCount(app: *const app_mod.App) usize {
     const idx = app.models_picker_model_index orelse return 0;
     if (idx >= app.api_client.catalog.entries.items.len) return 0;
-    return app.api_client.catalog.entries.items[idx].reasoningLevels().len;
+    return app.api_client.catalog.entries.items[idx].menuReasoningChoices().len;
 }
 
 fn switchModel(

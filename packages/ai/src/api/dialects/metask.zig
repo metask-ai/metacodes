@@ -122,7 +122,7 @@ pub fn serializeRequestFields(
 const Messages = struct {
     fn serializeThinking(ctx: *anyopaque, p: ModelProfile, effort: ?ReasoningEffort, out: *std.ArrayList(u8), a: std.mem.Allocator) anyerror!void {
         _ = ctx;
-        _ = p;
+        if (p.thinking_switch == .unsupported) return;
         try serializeRequestFields(metask_reasoning.requestFieldsFor(effort, .anthropic_messages), out, a);
     }
 
@@ -143,7 +143,7 @@ const Messages = struct {
 const Chat = struct {
     fn serializeThinking(ctx: *anyopaque, p: ModelProfile, effort: ?ReasoningEffort, out: *std.ArrayList(u8), a: std.mem.Allocator) anyerror!void {
         _ = ctx;
-        _ = p;
+        if (p.thinking_switch == .unsupported) return;
         try serializeRequestFields(metask_reasoning.requestFieldsFor(effort, .openai_chat_completions), out, a);
     }
 
@@ -280,4 +280,22 @@ test "metask serializeRequestFields supports openai_responses wire alignment" {
     out.clearRetainingCapacity();
     try serializeRequestFields(metask_reasoning.requestFieldsFor(.xhigh, .openai_responses), &out, a);
     try std.testing.expectEqualStrings(",\"reasoning\":{\"effort\":\"xhigh\"}", out.items);
+}
+
+test "metask dialect suppresses all reasoning fields on both wires when catalog marks thinking_switch unsupported" {
+    const a = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+
+    inline for (.{ ProviderKind.anthropic, ProviderKind.openai }) |kind| {
+        var d = dialect(kind, "gemini-3.8-flash").?;
+        d.declareThinkingSwitch(.unsupported);
+        const p = d.profileFor(kind, "gemini-3.8-flash");
+        try std.testing.expectEqual(model_adapter.ThinkingSwitch.unsupported, p.thinking_switch);
+        inline for (.{ @as(?ReasoningEffort, null), ReasoningEffort.none, ReasoningEffort.minimal, ReasoningEffort.medium, ReasoningEffort.high, ReasoningEffort.max }) |effort| {
+            out.clearRetainingCapacity();
+            try d.serializeThinking(p, effort, &out, a);
+            try std.testing.expectEqualStrings("", out.items);
+        }
+    }
 }

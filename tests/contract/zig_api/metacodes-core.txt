@@ -9340,6 +9340,7 @@ metacodes-core.model_adapter.ThinkingSwitch: enum
 metacodes-core.model_adapter.ThinkingSwitch.family
 metacodes-core.model_adapter.ThinkingSwitch.off_or_levels
 metacodes-core.model_adapter.ThinkingSwitch.off_or_on
+metacodes-core.model_adapter.ThinkingSwitch.unsupported
 metacodes-core.model_adapter.ResponseFormatSupport: enum
 metacodes-core.model_adapter.ResponseFormatSupport.json_schema
 metacodes-core.model_adapter.ResponseFormatSupport.json_object_only

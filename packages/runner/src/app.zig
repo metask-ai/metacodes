@@ -4591,7 +4591,7 @@ pub const App = struct {
         app.pending_model_switch_compact = null;
     }
 
-    pub fn setReasoningEffort(app: *App, effort: types.ReasoningEffort) !void {
+    pub fn setReasoningEffort(app: *App, effort: ?types.ReasoningEffort) !void {
         try app.provider().setReasoningEffort(effort);
         app.config.reasoning_effort = effort;
         app.emitConfig(.{ .reasoning = effort }); // U4:reasoning 单写侧 emit
