@@ -1769,6 +1769,8 @@ impl RealKernel {
 
 pub const SUPPORTS_SESSIONS_DIR: bool = sys::SUPPORTS_SESSIONS_DIR;
 pub const SUPPORTS_METASK_LIST_ROUTE: bool = sys::SUPPORTS_METASK_LIST_ROUTE;
+pub const ABI_REVISION: u32 = sys::ABI_REVISION;
+pub const BUNDLE_VERSION: &str = sys::BUNDLE_VERSION;
 
 fn build_metask_refresh_request(
     auth: Option<MetaskOffersAuth>,

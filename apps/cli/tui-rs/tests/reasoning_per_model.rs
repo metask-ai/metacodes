@@ -3509,3 +3509,416 @@ fn adopt_offers_model_key_fallback_backfills_offer_in_use_for_picker_and_provide
         "{listed}"
     );
 }
+
+fn offer_with_start_candidate(
+    id: &str,
+    provider: &str,
+    model: &str,
+    name: &str,
+    start_candidate: bool,
+    controls: serde_json::Value,
+) -> String {
+    json!({
+        "offer_id": id,
+        "offer_revision": 1,
+        "provider": provider,
+        "channel": "default",
+        "model": model,
+        "display_name": name,
+        "protocol": "anthropic_messages",
+        "start_candidate": start_candidate,
+        "limits": {"context_window": 200_000},
+        "controls": controls,
+    })
+    .to_string()
+}
+
+#[test]
+fn cached_metask_offers_reconcile_disallowed_effort_even_when_refresh_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 30, dir.path());
+    d.state.offer_in_use = Some("o-hy4".into());
+    d.state.route_provider = Some("Metask".into());
+    d.state.route_model = Some(ModelKey::new("metask", "hy4-flash"));
+    d.state.effort = Some("medium".into());
+    d.state
+        .remembered_efforts
+        .insert(ModelKey::new("metask", "hy4-flash"), "medium".into());
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":null}"#.into()),
+    );
+
+    let cached_on_failed_fetch = refreshed_metask_offers_json(
+        &[offer_with_start_candidate(
+            "o-hy4",
+            "metask",
+            "hy4-flash",
+            "HY4 Flash",
+            true,
+            json!([{
+                "id": "reasoning_effort",
+                "label": "Reasoning effort",
+                "kind": "enumeration",
+                "values": ["none", "low", "high"],
+                "default": "high",
+            }]),
+        )],
+        "failed",
+    );
+    deliver_offers_refreshed(&mut d, cached_on_failed_fetch);
+
+    assert_eq!(d.state.effort, None);
+    assert!(
+        !d.state
+            .remembered_efforts
+            .contains_key(&ModelKey::new("metask", "hy4-flash"))
+    );
+    assert_eq!(effort_calls(&d), vec![json!({"reasoning_effort": null})]);
+
+    for (offer_id, provider, model, start_candidate) in [
+        (
+            "metask:default:claude-opus-4-6",
+            "metask",
+            "claude-opus-4-6",
+            false,
+        ),
+        (
+            "openrouter:default:openrouter/auto",
+            "openrouter",
+            "openrouter/auto",
+            true,
+        ),
+        (
+            "my-relay:default:relay-mini",
+            "my-relay",
+            "relay-mini",
+            true,
+        ),
+    ] {
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut d2 = Driver::new("", 100, 30, dir2.path());
+        d2.state.offer_in_use = Some(offer_id.into());
+        d2.state.route_provider = Some(provider.into());
+        d2.state.route_model = Some(ModelKey::new(provider, model));
+        d2.state.effort = Some("high".into());
+        d2.state
+            .remembered_efforts
+            .insert(ModelKey::new(provider, model), "high".into());
+        d2.kernel.json.insert(
+            Slot::SetReasoningEffort,
+            Ok(r#"{"reasoning_effort":null}"#.into()),
+        );
+
+        let catalog = refreshed_metask_offers_json(
+            &[offer_with_start_candidate(
+                offer_id,
+                provider,
+                model,
+                model,
+                start_candidate,
+                json!([]),
+            )],
+            "failed",
+        );
+        deliver_offers_refreshed(&mut d2, catalog);
+
+        assert_eq!(
+            d2.state.effort.as_deref(),
+            Some("high"),
+            "{provider}/{model}"
+        );
+        assert!(effort_calls(&d2).is_empty(), "{provider}/{model}");
+    }
+}
+
+#[test]
+fn scope_once_refresh_plus_queued_model_switch_does_not_hang_on_ok_or_leak_on_err() {
+    let build_catalog = |hy4_vals: serde_json::Value, glm_vals: serde_json::Value| {
+        refreshed_metask_offers_json(
+            &[
+                offer_with_start_candidate(
+                    "o-hy4",
+                    "metask",
+                    "hy4-flash",
+                    "HY4 Flash",
+                    true,
+                    json!([{
+                        "id": "reasoning_effort",
+                        "label": "Reasoning effort",
+                        "kind": "enumeration",
+                        "values": hy4_vals,
+                        "default": "high",
+                    }]),
+                ),
+                offer_with_start_candidate(
+                    "o-glm",
+                    "metask",
+                    "glm-5.3-flash",
+                    "GLM 5.3 Flash",
+                    true,
+                    json!([{
+                        "id": "reasoning_effort",
+                        "label": "Reasoning effort",
+                        "kind": "enumeration",
+                        "values": glm_vals,
+                        "default": "low",
+                    }]),
+                ),
+                offer_with_start_candidate(
+                    "o-mimo",
+                    "metask",
+                    "mimo-v2.6-pro",
+                    "MiMo v2.6 Pro",
+                    true,
+                    json!([{
+                        "id": "reasoning_effort",
+                        "label": "Thinking",
+                        "kind": "enumeration",
+                        "values": ["none", "medium"],
+                        "default": "none",
+                    }]),
+                ),
+            ],
+            "listed",
+        )
+    };
+
+    for (refuse_switch, use_goal) in [(false, false), (false, true), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = streaming_driver(dir.path(), "o-glm", "glm-5.3-flash");
+        let v1 = build_catalog(json!(["low", "medium", "high"]), json!(["low", "high"]));
+        let v2 = build_catalog(json!(["low"]), json!(["low"]));
+        d.kernel.offers = Some(v1.clone());
+        d.kernel.route = Some(RouteSummary {
+            provider: "metask".into(),
+            provider_name: "Metask".into(),
+            channel: "default".into(),
+            offer_id: Some("o-glm".into()),
+            model: "glm-5.3-flash".into(),
+            endpoint: "https://gw.example/v1/messages".into(),
+            origin: Origin::MetaskSignIn,
+            effort: Some("high".into()),
+        });
+        d.kernel.restore_offer = Some("o-hy4".into());
+        d.state.effort = Some("high".into());
+        d.state
+            .remembered_efforts
+            .insert(ModelKey::new("metask", "glm-5.3-flash"), "high".into());
+        d.kernel.json.insert(
+            Slot::SetReasoningEffort,
+            Ok(r#"{"reasoning_effort":null}"#.into()),
+        );
+        reports::adopt_offers(&mut d.state, &v1);
+
+        d.kernel.offers = Some(v2.clone());
+        deliver_offers_refreshed(&mut d, v2);
+        assert_eq!(d.state.effort, None);
+        assert!(effort_calls(&d).is_empty());
+
+        queue_model_pick(&mut d, "MiMo");
+        assert!(d.state.queued_commit.is_some());
+
+        if use_goal {
+            d.kernel.goal = Some(json!({"status": "active"}));
+            d.state.goal_status = Some("active".into());
+            d.state.loop_remaining = Some(2);
+        } else {
+            d.state.queued.push(metacodes_tui::app::Queued {
+                local: 1,
+                text: "follow up after once".into(),
+                sent: false,
+                input_id: None,
+            });
+        }
+
+        d.kernel.refuse_selection = refuse_switch.then(|| "NoCredential".into());
+        d.kernel.debug_advance();
+        let now = d.state.clock;
+        let fx = dispatch(
+            &mut d.state,
+            Event::Kernel(KernelMsg::RunEnded(RunEnd::new(
+                RunOutcome::Completed,
+                None,
+            ))),
+            now,
+        );
+        let mut pending = Pending::default();
+        apply_all(&mut d.state, fx, &mut d.kernel, &mut pending);
+
+        if refuse_switch {
+            assert_eq!(
+                d.state.offer_in_use.as_deref(),
+                Some("o-hy4"),
+                "refuse={refuse_switch} goal={use_goal}"
+            );
+            assert_eq!(
+                d.state.effort, None,
+                "refuse={refuse_switch} goal={use_goal}"
+            );
+            assert_eq!(
+                effort_calls(&d),
+                vec![json!({"reasoning_effort": null})],
+                "refuse={refuse_switch} goal={use_goal}"
+            );
+        } else {
+            assert_eq!(
+                d.state.offer_in_use.as_deref(),
+                Some("o-mimo"),
+                "refuse={refuse_switch} goal={use_goal}"
+            );
+        }
+
+        if use_goal {
+            assert_eq!(
+                d.state.loop_remaining,
+                Some(1),
+                "goal hung: refuse={refuse_switch}"
+            );
+            assert!(
+                d.kernel.calls.contains(&Call::GoalContinue),
+                "goal hung: refuse={refuse_switch} calls={:?}",
+                d.kernel.calls
+            );
+            if refuse_switch {
+                let clear_pos = d
+                    .kernel
+                    .calls
+                    .iter()
+                    .position(|c| matches!(c, Call::Json(Slot::SetReasoningEffort, _)))
+                    .expect("clear before goal continue");
+                let goal_pos = d
+                    .kernel
+                    .calls
+                    .iter()
+                    .position(|c| *c == Call::GoalContinue)
+                    .expect("goal continue");
+                assert!(clear_pos < goal_pos, "{:?}", d.kernel.calls);
+            }
+        } else {
+            assert_eq!(
+                d.kernel.inputs,
+                vec!["q".to_string(), "follow up after once".to_string()],
+                "queued prompt hung: refuse={refuse_switch}"
+            );
+        }
+    }
+}
+
+#[test]
+fn scope_once_revert_reconciles_stale_previous_effort_for_idle_and_next_turn() {
+    let build_catalog = |hy4_vals: serde_json::Value| {
+        refreshed_metask_offers_json(
+            &[
+                offer_with_start_candidate(
+                    "o-hy4",
+                    "metask",
+                    "hy4-flash",
+                    "HY4 Flash",
+                    true,
+                    json!([{
+                        "id": "reasoning_effort",
+                        "label": "Reasoning effort",
+                        "kind": "enumeration",
+                        "values": hy4_vals,
+                        "default": "high",
+                    }]),
+                ),
+                offer_with_start_candidate(
+                    "o-glm",
+                    "metask",
+                    "glm-5.3-flash",
+                    "GLM 5.3 Flash",
+                    true,
+                    json!([{
+                        "id": "reasoning_effort",
+                        "label": "Reasoning effort",
+                        "kind": "enumeration",
+                        "values": ["low", "high"],
+                        "default": "high",
+                    }]),
+                ),
+            ],
+            "listed",
+        )
+    };
+
+    for queue_follow_up in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = streaming_driver(dir.path(), "o-glm", "glm-5.3-flash");
+        let v1 = build_catalog(json!(["low", "medium", "high"]));
+        let v2 = build_catalog(json!(["low", "high"]));
+        d.kernel.offers = Some(v1.clone());
+        d.kernel.route = Some(RouteSummary {
+            provider: "metask".into(),
+            provider_name: "Metask".into(),
+            channel: "default".into(),
+            offer_id: Some("o-glm".into()),
+            model: "glm-5.3-flash".into(),
+            endpoint: "https://gw.example/v1/messages".into(),
+            origin: Origin::MetaskSignIn,
+            effort: Some("medium".into()),
+        });
+        d.kernel.restore_offer = Some("o-hy4".into());
+        d.state.effort = Some("high".into());
+        d.state
+            .remembered_efforts
+            .insert(ModelKey::new("metask", "hy4-flash"), "medium".into());
+        d.kernel.json.insert(
+            Slot::SetReasoningEffort,
+            Ok(r#"{"reasoning_effort":null}"#.into()),
+        );
+        reports::adopt_offers(&mut d.state, &v1);
+
+        d.kernel.offers = Some(v2.clone());
+        deliver_offers_refreshed(&mut d, v2);
+        assert_eq!(d.state.effort.as_deref(), Some("high"));
+        assert!(effort_calls(&d).is_empty());
+
+        if queue_follow_up {
+            d.state.queued.push(metacodes_tui::app::Queued {
+                local: 1,
+                text: "next on A".into(),
+                sent: false,
+                input_id: None,
+            });
+        }
+
+        d.kernel.debug_advance();
+        let now = d.state.clock;
+        let fx = dispatch(
+            &mut d.state,
+            Event::Kernel(KernelMsg::RunEnded(RunEnd::new(
+                RunOutcome::Completed,
+                None,
+            ))),
+            now,
+        );
+        let mut pending = Pending::default();
+        apply_all(&mut d.state, fx, &mut d.kernel, &mut pending);
+
+        assert_eq!(
+            d.state.offer_in_use.as_deref(),
+            Some("o-hy4"),
+            "queue={queue_follow_up}"
+        );
+        assert_eq!(d.state.effort, None, "queue={queue_follow_up}");
+        assert!(
+            !d.state
+                .remembered_efforts
+                .contains_key(&ModelKey::new("metask", "hy4-flash")),
+            "queue={queue_follow_up}"
+        );
+        assert_eq!(
+            effort_calls(&d),
+            vec![json!({"reasoning_effort": null})],
+            "queue={queue_follow_up}"
+        );
+        if queue_follow_up {
+            assert_eq!(
+                d.kernel.inputs,
+                vec!["q".to_string(), "next on A".to_string()]
+            );
+        }
+    }
+}

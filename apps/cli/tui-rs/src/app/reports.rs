@@ -146,41 +146,55 @@ pub fn effort_levels(state: &UiState) -> Vec<String> {
         .unwrap_or_else(|| EFFORT_LEVELS.iter().map(|s| s.to_string()).collect())
 }
 
-pub fn adopt_offers(state: &mut UiState, json: &str) {
-    let offers = super::model_picker::parse_offers(json);
-    let mut matched_by_route = false;
-    let current = offers
+pub fn find_matching_offer(
+    offers: &[super::model_picker::Offer],
+    offer_in_use: Option<&str>,
+    route_model: Option<&super::model_picker::ModelKey>,
+    wants_chat: bool,
+) -> Option<(super::model_picker::Offer, bool)> {
+    if let Some(found) = offers
         .iter()
-        .find(|o| Some(&o.offer_id) == state.offer_in_use.as_ref())
-        .or_else(|| {
-            let key = state.route_model.as_ref()?;
-            let wants_chat = state
-                .route_endpoint
-                .as_deref()
-                .is_some_and(|ep| ep.ends_with("/chat/completions"));
-            let found = offers
-                .iter()
-                .find(|o| {
-                    super::model_picker::ModelKey::of(o) == *key
-                        && (o.protocol == "openai_chat") == wants_chat
-                })
-                .or_else(|| {
-                    offers
-                        .iter()
-                        .find(|o| super::model_picker::ModelKey::of(o) == *key)
-                });
-            if found.is_some() {
-                matched_by_route = true;
-            }
-            found
+        .find(|o| offer_in_use.is_some_and(|id| o.offer_id == id))
+    {
+        return Some((found.clone(), false));
+    }
+    let key = route_model?;
+    offers
+        .iter()
+        .find(|o| {
+            super::model_picker::ModelKey::of(o) == *key
+                && (o.protocol == "openai_chat") == wants_chat
         })
         .or_else(|| {
             offers
                 .iter()
+                .find(|o| super::model_picker::ModelKey::of(o) == *key)
+        })
+        .map(|found| (found.clone(), true))
+}
+
+pub fn adopt_offers(state: &mut UiState, json: &str) {
+    let offers = super::model_picker::parse_offers(json);
+    let wants_chat = state
+        .route_endpoint
+        .as_deref()
+        .is_some_and(|ep| ep.ends_with("/chat/completions"));
+    let (current, matched_by_route) = match find_matching_offer(
+        &offers,
+        state.offer_in_use.as_deref(),
+        state.route_model.as_ref(),
+        wants_chat,
+    ) {
+        Some((offer, by_route)) => (Some(offer), by_route),
+        None => (
+            offers
+                .iter()
                 .find(|o| o.is_default)
                 .filter(|_| state.route_provider.is_none() && state.info.unbound.is_none())
-        })
-        .cloned();
+                .cloned(),
+            false,
+        ),
+    };
     if matched_by_route && let Some(offer) = &current {
         state.offer_in_use = Some(offer.offer_id.clone());
     }
@@ -199,45 +213,29 @@ pub fn adopt_offers(state: &mut UiState, json: &str) {
     state.current_offer = current;
 }
 
-pub fn reconcile_refreshed_effort(state: &mut UiState, json: &str) -> Vec<Effect> {
-    let Ok(root) = serde_json::from_str::<Value>(json) else {
-        return Vec::new();
-    };
-    if root["refresh"]["outcome"].as_str() != Some("listed") {
-        return Vec::new();
-    }
-    let Some(refreshed_provider) = root["refresh"]["provider"]
-        .as_str()
-        .filter(|s| !s.is_empty())
-    else {
-        return Vec::new();
-    };
+pub fn reconcile_current_offer(state: &mut UiState) -> Vec<Effect> {
     let Some(offer) = state.current_offer.as_ref() else {
         return Vec::new();
     };
-    if !offer.provider.eq_ignore_ascii_case(refreshed_provider) {
+    if !offer.is_authoritative_metask() {
         return Vec::new();
     }
     let Some(active) = state.effort.as_deref() else {
         return Vec::new();
     };
-    let allowed = state.effort_levels.as_deref().is_some_and(|values| {
-        values
-            .iter()
-            .any(|value| value.eq_ignore_ascii_case(active))
-    });
-    if allowed {
+    if offer.allows_effort(active) {
         return Vec::new();
     }
+    let offer_id = offer.offer_id.clone();
     state.effort = None;
     if let Some(key) = state.current_model_key() {
         state.remembered_efforts.remove(&key);
     }
     if state.is_generating() {
-        state.pending_effort_clear = super::PendingEffortClear::Queued;
+        state.stale_kernel_offer = Some(offer_id);
         return Vec::new();
     }
-    state.pending_effort_clear = super::PendingEffortClear::None;
+    state.stale_kernel_offer = None;
     vec![reconcile_effort_clear_request()]
 }
 
@@ -270,7 +268,6 @@ pub fn adopt_route(state: &mut UiState, json: &str) -> Effect {
         .as_str()
         .filter(|e| !e.is_empty())
         .map(str::to_string);
-    state.pending_effort_clear = super::PendingEffortClear::None;
     state.info.preset = v["preset"].as_str().map(str::to_string);
     state.failure_route = serde_json::from_value(v["failure_route"].clone()).ok();
     state.set_unbound(None);
@@ -1208,6 +1205,7 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
         Purpose::Effort(level) => match json {
             Ok(_) => {
                 state.effort = level.clone();
+                state.stale_kernel_offer = None;
                 if let Some(key) = state.current_model_key() {
                     match &level {
                         Some(value) => {
@@ -1242,7 +1240,12 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 fx
             }
         },
-        Purpose::ReconcileEffort => Vec::new(),
+        Purpose::ReconcileEffort => {
+            if json.is_ok() {
+                state.stale_kernel_offer = None;
+            }
+            Vec::new()
+        }
         Purpose::AddDir(dir) => match json {
             Ok(json) => {
                 let value: Value = serde_json::from_str(&json).unwrap_or(Value::Null);

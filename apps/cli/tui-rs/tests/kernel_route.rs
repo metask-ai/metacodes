@@ -3088,6 +3088,27 @@ fn metask_login_completes_every_offered_level_against_linked_kernel() {
             .expect("gemini");
         assert!(gemini.control.is_none());
 
+        let bundle_requires_new_reasoning_catalog = |version: &str, abi_revision: u32| -> bool {
+            if abi_revision >= 35 {
+                return true;
+            }
+            let core = version.split(['-', '+']).next().unwrap_or(version);
+            let mut parts = core.split('.');
+            let (Some(maj), Some(min), Some(pat)) = (
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+            ) else {
+                return false;
+            };
+            (maj, min, pat) >= (0, 22, 0)
+        };
+        assert!(!bundle_requires_new_reasoning_catalog("0.21.1", 31));
+        assert!(!bundle_requires_new_reasoning_catalog("0.21.2-dev+abc", 34));
+        assert!(bundle_requires_new_reasoning_catalog("0.22.0", 34));
+        assert!(bundle_requires_new_reasoning_catalog("0.22.0-rc.1", 34));
+        assert!(bundle_requires_new_reasoning_catalog("0.21.9", 35));
+
         let kernel_offered = |model_id: &str| -> Vec<String> {
             polled["models"]
                 .as_array()
@@ -3102,13 +3123,10 @@ fn metask_login_completes_every_offered_level_against_linked_kernel() {
                 })
                 .unwrap_or_default()
         };
-        let kernel_has_new_catalog = {
-            let hy4_k = kernel_offered("hy4-flash");
-            let mimo_k = kernel_offered("mimo-v2.6-pro");
-            hy4_k.iter().any(|v| v == "max")
-                && hy4_k.iter().any(|v| v == "minimal")
-                && mimo_k.iter().any(|v| v == "medium")
-        };
+        let require_all_new_spec_levels = bundle_requires_new_reasoning_catalog(
+            metacodes_tui::kernel::real::BUNDLE_VERSION,
+            metacodes_tui::kernel::real::ABI_REVISION,
+        );
 
         let mut choices_to_verify: Vec<(String, Option<String>)> = Vec::new();
         for model in &parsed {
@@ -3117,7 +3135,8 @@ fn metask_login_completes_every_offered_level_against_linked_kernel() {
             if let Some(ctrl) = &model.control {
                 for slot in control_slots(ctrl) {
                     if let Some(value) = slot.value
-                        && (kernel_has_new_catalog || offered_by_kernel.iter().any(|v| v == &value))
+                        && (require_all_new_spec_levels
+                            || offered_by_kernel.iter().any(|v| v == &value))
                     {
                         choices_to_verify.push((model.id.clone(), Some(value)));
                     }
@@ -3129,10 +3148,34 @@ fn metask_login_completes_every_offered_level_against_linked_kernel() {
             .call(&Call::Json(Slot::LoginCancel, String::new()));
         drop(_guard);
 
-        assert!(
-            choices_to_verify.len() >= 5,
-            "expected offered levels: {choices_to_verify:?}"
-        );
+        if require_all_new_spec_levels {
+            for expected in [
+                ("hy4-flash", None),
+                ("hy4-flash", Some("none")),
+                ("hy4-flash", Some("minimal")),
+                ("hy4-flash", Some("low")),
+                ("hy4-flash", Some("medium")),
+                ("hy4-flash", Some("high")),
+                ("hy4-flash", Some("xhigh")),
+                ("hy4-flash", Some("max")),
+                ("mimo-v2.6-pro", None),
+                ("mimo-v2.6-pro", Some("none")),
+                ("mimo-v2.6-pro", Some("medium")),
+                ("gemini-3.8-flash", None),
+            ] {
+                assert!(
+                    choices_to_verify
+                        .iter()
+                        .any(|(m, e)| m == expected.0 && e.as_deref() == expected.1),
+                    "missing required 0.22+ choice {expected:?} in {choices_to_verify:?}"
+                );
+            }
+        } else {
+            assert!(
+                choices_to_verify.len() >= 5,
+                "expected offered levels: {choices_to_verify:?}"
+            );
+        }
         for (model_id, effort) in choices_to_verify {
             let (site, _gateway) = start_login_servers();
             let _guard = SiteUrlGuard::set(&site.origin());
@@ -3157,6 +3200,26 @@ fn metask_login_completes_every_offered_level_against_linked_kernel() {
                 finished.is_ok(),
                 "complete_login finish rejected ({model_id}, {effort:?}): {finished:?}"
             );
+            let auth_path = s.boot.sandbox.state.join("auth.json");
+            let auth_text = std::fs::read_to_string(&auth_path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", auth_path.display()));
+            let stored: Value = serde_json::from_str(&auth_text).expect("auth.json json");
+            assert_eq!(
+                stored["selected_model"].as_str(),
+                Some(model_id.as_str()),
+                "stored auth.json for ({model_id}, {effort:?}): {stored}"
+            );
+            match effort.as_deref() {
+                Some(expected) => assert_eq!(
+                    stored["reasoning_effort"].as_str(),
+                    Some(expected),
+                    "stored auth.json for ({model_id}, {effort:?}): {stored}"
+                ),
+                None => assert!(
+                    stored.get("reasoning_effort").is_none_or(Value::is_null),
+                    "expected omitted/null reasoning_effort for ({model_id}, None): {stored}"
+                ),
+            }
         }
     });
 }

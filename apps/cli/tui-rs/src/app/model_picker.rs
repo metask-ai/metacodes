@@ -26,11 +26,25 @@ pub struct Offer {
     pub context_window: Option<u64>,
     pub controls: Vec<Control>,
     pub is_default: bool,
+    pub start_candidate: Option<bool>,
 }
 
 impl Offer {
     pub fn key(&self) -> &str {
         self.canonical.as_deref().unwrap_or(&self.model)
+    }
+
+    pub fn is_authoritative_metask(&self) -> bool {
+        self.provider
+            .eq_ignore_ascii_case(crate::route::start::METASK)
+            && self.start_candidate == Some(true)
+    }
+
+    pub fn allows_effort(&self, effort: &str) -> bool {
+        self.controls
+            .iter()
+            .find(|c| c.id == "reasoning_effort")
+            .is_some_and(|c| c.values.iter().any(|v| v.eq_ignore_ascii_case(effort)))
     }
 }
 
@@ -79,13 +93,26 @@ pub fn parse_offers(json: &str) -> Vec<Offer> {
     let Some(list) = list else {
         return Vec::new();
     };
+    let listed_provider = (root["refresh"]["outcome"].as_str() == Some("listed"))
+        .then(|| root["refresh"]["provider"].as_str())
+        .flatten()
+        .filter(|s| !s.is_empty());
     list.iter()
         .filter_map(|o| {
             let model = text(o, "model")?;
+            let provider = text(o, "provider")?;
+            let start_candidate = o
+                .get("start_candidate")
+                .and_then(Value::as_bool)
+                .or_else(|| {
+                    listed_provider
+                        .is_some_and(|p| p.eq_ignore_ascii_case(&provider))
+                        .then_some(true)
+                });
             Some(Offer {
                 offer_id: text(o, "offer_id")?,
                 revision: o.get("offer_revision").and_then(Value::as_u64).unwrap_or(0),
-                provider: text(o, "provider")?,
+                provider,
                 channel: text(o, "channel").unwrap_or_default(),
                 display_name: text(o, "display_name").unwrap_or_else(|| model.clone()),
                 canonical: text(o, "canonical_model"),
@@ -98,6 +125,7 @@ pub fn parse_offers(json: &str) -> Vec<Offer> {
                     .and_then(|l| l.get("context_window"))
                     .and_then(Value::as_u64),
                 is_default: o.get("default").and_then(Value::as_bool).unwrap_or(false),
+                start_candidate,
                 controls: o
                     .get("controls")
                     .and_then(Value::as_array)
