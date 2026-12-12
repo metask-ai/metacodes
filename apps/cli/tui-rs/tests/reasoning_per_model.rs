@@ -2626,19 +2626,22 @@ fn offers_refreshed_reconciles_removed_effort_level_and_clears_kernel_session() 
     assert_eq!(d.state.effort.as_deref(), Some("medium"));
     assert!(effort_calls(&d).is_empty());
 
-    let refreshed = offers_json(&[offer(
-        "o-hy4",
-        "metask",
-        "hy4-flash",
-        "HY4 Flash",
-        json!([{
-            "id": "reasoning_effort",
-            "label": "Reasoning effort",
-            "kind": "enumeration",
-            "values": ["none", "low", "high"],
-            "default": "low",
-        }]),
-    )]);
+    let refreshed = refreshed_metask_offers_json(
+        &[offer(
+            "o-hy4",
+            "metask",
+            "hy4-flash",
+            "HY4 Flash",
+            json!([{
+                "id": "reasoning_effort",
+                "label": "Reasoning effort",
+                "kind": "enumeration",
+                "values": ["none", "low", "high"],
+                "default": "low",
+            }]),
+        )],
+        "listed",
+    );
     deliver_offers_refreshed(&mut d, refreshed);
 
     assert_eq!(d.state.effort, None);
@@ -2666,13 +2669,16 @@ fn offers_refreshed_reconciles_empty_controls_and_allows_effort_default() {
     );
     reports::adopt_offers(&mut d.state, &five_class_catalog());
 
-    let untranslated = offers_json(&[offer(
-        "o-hy4",
-        "metask",
-        "hy4-flash",
-        "HY4 Flash",
-        json!([]),
-    )]);
+    let untranslated = refreshed_metask_offers_json(
+        &[offer(
+            "o-hy4",
+            "metask",
+            "hy4-flash",
+            "HY4 Flash",
+            json!([]),
+        )],
+        "listed",
+    );
     deliver_offers_refreshed(&mut d, untranslated);
 
     assert_eq!(d.state.effort, None);
@@ -2720,19 +2726,22 @@ fn startup_async_refresh_reconciles_disallowed_legacy_or_flag_effort() {
         Ok(r#"{"reasoning_effort":null}"#.into()),
     );
 
-    let refreshed = offers_json(&[offer(
-        "metask:gw:glm-5.3-flash",
-        "metask",
-        "glm-5.3-flash",
-        "GLM 5.3 Flash",
-        json!([{
-            "id": "reasoning_effort",
-            "label": "Reasoning effort",
-            "kind": "enumeration",
-            "values": ["low", "medium"],
-            "default": "low",
-        }]),
-    )]);
+    let refreshed = refreshed_metask_offers_json(
+        &[offer(
+            "metask:gw:glm-5.3-flash",
+            "metask",
+            "glm-5.3-flash",
+            "GLM 5.3 Flash",
+            json!([{
+                "id": "reasoning_effort",
+                "label": "Reasoning effort",
+                "kind": "enumeration",
+                "values": ["low", "medium"],
+                "default": "low",
+            }]),
+        )],
+        "listed",
+    );
     deliver_offers_refreshed(&mut d, refreshed);
 
     assert_eq!(d.state.effort, None);
@@ -2762,13 +2771,16 @@ fn offers_refreshed_during_streaming_defers_effort_clear_until_run_ended() {
     d.advance(2);
     assert!(d.state.is_generating());
 
-    let refreshed = offers_json(&[offer(
-        "o-hy4",
-        "metask",
-        "hy4-flash",
-        "HY4 Flash",
-        json!([]),
-    )]);
+    let refreshed = refreshed_metask_offers_json(
+        &[offer(
+            "o-hy4",
+            "metask",
+            "hy4-flash",
+            "HY4 Flash",
+            json!([]),
+        )],
+        "listed",
+    );
     deliver_offers_refreshed(&mut d, refreshed);
 
     assert_eq!(d.state.effort, None);
@@ -3122,6 +3134,7 @@ fn conformance_matrix_c1_through_c8_dual_wire_and_all_actions() {
         );
     }
 
+    let refreshed_full_catalog = refreshed_metask_offers_json(&all_offers, "listed");
     for row in &rows[4..] {
         let dir = tempfile::tempdir().unwrap();
         let mut d = Driver::new("", 100, 30, dir.path());
@@ -3136,7 +3149,7 @@ fn conformance_matrix_c1_through_c8_dual_wire_and_all_actions() {
             Slot::SetReasoningEffort,
             Ok(r#"{"reasoning_effort":null}"#.into()),
         );
-        deliver_offers_refreshed(&mut d, full_catalog.clone());
+        deliver_offers_refreshed(&mut d, refreshed_full_catalog.clone());
         assert_eq!(d.state.effort, None, "legacy none on {}", row.id);
         assert!(
             !d.state
@@ -3150,4 +3163,349 @@ fn conformance_matrix_c1_through_c8_dual_wire_and_all_actions() {
             row.id
         );
     }
+}
+
+fn refreshed_metask_offers_json(offers: &[String], outcome: &str) -> String {
+    format!(
+        "{{\"refresh\":{{\"provider\":\"metask\",\"outcome\":\"{outcome}\",\"reason\":null}},\"offers\":[{}]}}",
+        offers.join(",")
+    )
+}
+
+#[test]
+fn cold_start_adopt_offers_preserves_effort_on_compiled_claude_stubs() {
+    for (offer_id, model) in [
+        ("metask:default:claude-opus-4-6", "claude-opus-4-6"),
+        ("metask:default:claude-sonnet-4-6", "claude-sonnet-4-6"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = Driver::new("", 100, 30, dir.path());
+        d.state.offer_in_use = Some(offer_id.into());
+        d.state.route_provider = Some("Metask".into());
+        d.state.route_model = Some(ModelKey::new("metask", model));
+        d.state.effort = Some("high".into());
+        d.state
+            .remembered_efforts
+            .insert(ModelKey::new("metask", model), "high".into());
+        d.kernel.json.insert(
+            Slot::SetReasoningEffort,
+            Ok(r#"{"reasoning_effort":null}"#.into()),
+        );
+
+        let stub_catalog = offers_json(&[offer(offer_id, "metask", model, model, json!([]))]);
+        reports::adopt_offers(&mut d.state, &stub_catalog);
+
+        assert_eq!(d.state.effort.as_deref(), Some("high"), "{model}");
+        assert_eq!(
+            d.state
+                .remembered_efforts
+                .get(&ModelKey::new("metask", model))
+                .map(String::as_str),
+            Some("high"),
+            "{model}"
+        );
+        assert!(effort_calls(&d).is_empty(), "{model}");
+
+        for outcome in ["not_signed_in", "failed"] {
+            deliver_offers_refreshed(
+                &mut d,
+                refreshed_metask_offers_json(
+                    &[offer(offer_id, "metask", model, model, json!([]))],
+                    outcome,
+                ),
+            );
+            assert_eq!(d.state.effort.as_deref(), Some("high"), "{model} {outcome}");
+            assert!(effort_calls(&d).is_empty(), "{model} {outcome}");
+        }
+    }
+}
+
+#[test]
+fn cold_start_and_metask_refresh_preserve_effort_on_openrouter_seed_and_custom_provider() {
+    for (offer_id, provider, model) in [
+        (
+            "openrouter:default:openrouter/auto",
+            "openrouter",
+            "openrouter/auto",
+        ),
+        ("my-relay:default:relay-mini", "my-relay", "relay-mini"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = Driver::new("", 100, 30, dir.path());
+        d.state.offer_in_use = Some(offer_id.into());
+        d.state.route_provider = Some(provider.into());
+        d.state.route_model = Some(ModelKey::new(provider, model));
+        d.state.effort = Some("high".into());
+        d.state
+            .remembered_efforts
+            .insert(ModelKey::new(provider, model), "high".into());
+        d.kernel.json.insert(
+            Slot::SetReasoningEffort,
+            Ok(r#"{"reasoning_effort":null}"#.into()),
+        );
+
+        let seed_catalog = offers_json(&[offer(offer_id, provider, model, model, json!([]))]);
+        reports::adopt_offers(&mut d.state, &seed_catalog);
+
+        assert_eq!(
+            d.state.effort.as_deref(),
+            Some("high"),
+            "{provider}/{model}"
+        );
+        assert_eq!(
+            d.state
+                .remembered_efforts
+                .get(&ModelKey::new(provider, model))
+                .map(String::as_str),
+            Some("high"),
+            "{provider}/{model}"
+        );
+        assert!(effort_calls(&d).is_empty(), "{provider}/{model}");
+
+        let metask_listed = refreshed_metask_offers_json(
+            &[
+                offer(offer_id, provider, model, model, json!([])),
+                offer("o-hy4", "metask", "hy4-flash", "HY4 Flash", json!([])),
+            ],
+            "listed",
+        );
+        deliver_offers_refreshed(&mut d, metask_listed);
+
+        assert_eq!(
+            d.state.effort.as_deref(),
+            Some("high"),
+            "after metask refresh on {provider}/{model}"
+        );
+        assert_eq!(
+            d.state
+                .remembered_efforts
+                .get(&ModelKey::new(provider, model))
+                .map(String::as_str),
+            Some("high"),
+            "after metask refresh on {provider}/{model}"
+        );
+        assert!(
+            effort_calls(&d).is_empty(),
+            "after metask refresh on {provider}/{model}"
+        );
+    }
+}
+
+#[test]
+fn failed_queued_model_switch_preserves_pending_effort_clear_before_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = streaming_driver(dir.path(), "o-hy4", "hy4-flash");
+    d.state.effort = Some("medium".into());
+    d.state
+        .remembered_efforts
+        .insert(ModelKey::new("metask", "hy4-flash"), "medium".into());
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":null}"#.into()),
+    );
+    let v1 = offers_json(&[
+        offer(
+            "o-hy4",
+            "metask",
+            "hy4-flash",
+            "HY4 Flash",
+            json!([{
+                "id": "reasoning_effort",
+                "label": "Reasoning effort",
+                "kind": "enumeration",
+                "values": ["none", "low", "medium", "high"],
+                "default": "high",
+            }]),
+        ),
+        offer(
+            "o-glm",
+            "metask",
+            "glm-5.3-flash",
+            "GLM 5.3 Flash",
+            json!([{
+                "id": "reasoning_effort",
+                "label": "Reasoning effort",
+                "kind": "enumeration",
+                "values": ["low", "high", "max"],
+                "default": "max",
+            }]),
+        ),
+    ]);
+    d.kernel.offers = Some(v1.clone());
+    reports::adopt_offers(&mut d.state, &v1);
+
+    let v2 = refreshed_metask_offers_json(
+        &[
+            offer(
+                "o-hy4",
+                "metask",
+                "hy4-flash",
+                "HY4 Flash",
+                json!([{
+                    "id": "reasoning_effort",
+                    "label": "Reasoning effort",
+                    "kind": "enumeration",
+                    "values": ["none", "low", "high"],
+                    "default": "high",
+                }]),
+            ),
+            offer(
+                "o-glm",
+                "metask",
+                "glm-5.3-flash",
+                "GLM 5.3 Flash",
+                json!([{
+                    "id": "reasoning_effort",
+                    "label": "Reasoning effort",
+                    "kind": "enumeration",
+                    "values": ["low", "high", "max"],
+                    "default": "max",
+                }]),
+            ),
+        ],
+        "listed",
+    );
+    d.kernel.offers = Some(v2.clone());
+    deliver_offers_refreshed(&mut d, v2);
+    assert_eq!(d.state.effort, None);
+    assert!(effort_calls(&d).is_empty());
+
+    queue_model_pick(&mut d, "GLM");
+    assert!(d.state.queued_commit.is_some());
+
+    d.state.queued.push(metacodes_tui::app::Queued {
+        local: 1,
+        text: "follow up on A".into(),
+        sent: false,
+        input_id: None,
+    });
+
+    d.kernel.refuse_selection = Some("no credentials".into());
+    d.advance(1);
+
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o-hy4"));
+    assert_eq!(d.state.effort, None);
+    assert_eq!(
+        effort_calls(&d),
+        vec![json!({"reasoning_effort": null})],
+        "failed switch must still send SetReasoningEffort(null)"
+    );
+    assert_eq!(
+        d.kernel.inputs,
+        vec!["q".to_string(), "follow up on A".to_string()],
+        "queued prompt should run after effort clear settles"
+    );
+}
+
+#[test]
+fn scope_once_streaming_effort_validates_against_reverted_model_not_temporary_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = streaming_driver(dir.path(), "o-hy4", "hy4-flash");
+    d.kernel.route = Some(RouteSummary {
+        provider: "metask".into(),
+        provider_name: "Metask".into(),
+        channel: "default".into(),
+        offer_id: Some("o-hy4".into()),
+        model: "hy4-flash".into(),
+        endpoint: "https://gw.example/v1/messages".into(),
+        origin: Origin::MetaskSignIn,
+        effort: None,
+    });
+    d.kernel.restore_offer = Some("o-gemini".into());
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":"low"}"#.into()),
+    );
+    send(&mut d, "/effort low");
+    assert!(effort_calls(&d).is_empty());
+
+    d.advance(1);
+    assert!(!d.state.is_generating());
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o-gemini"));
+    assert_eq!(d.state.effort, None);
+    assert!(
+        effort_calls(&d).is_empty(),
+        "effort validated against temporary model leaked onto reverted no-control model: {:?}",
+        effort_calls(&d)
+    );
+    assert!(
+        !d.state
+            .remembered_efforts
+            .contains_key(&ModelKey::new("metask", "gemini-3.8-flash"))
+    );
+    assert!(d.state.transcript.cells().iter().any(|c| {
+        c.kind == CellKind::ResultDanger
+            && c.text == "/effort failed: the current model takes no reasoning level to choose"
+    }));
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut d2 = streaming_driver(dir2.path(), "o-gemini", "gemini-3.8-flash");
+    d2.kernel.route = Some(RouteSummary {
+        provider: "metask".into(),
+        provider_name: "Metask".into(),
+        channel: "default".into(),
+        offer_id: Some("o-gemini".into()),
+        model: "gemini-3.8-flash".into(),
+        endpoint: "https://gw.example/v1/messages".into(),
+        origin: Origin::MetaskSignIn,
+        effort: None,
+    });
+    d2.kernel.restore_offer = Some("o-hy4".into());
+    d2.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":"low"}"#.into()),
+    );
+    send(&mut d2, "/effort low");
+    assert!(effort_calls(&d2).is_empty());
+
+    d2.advance(1);
+    assert!(!d2.state.is_generating());
+    assert_eq!(d2.state.offer_in_use.as_deref(), Some("o-hy4"));
+    assert_eq!(
+        effort_calls(&d2),
+        vec![json!({"reasoning_effort": "low"})],
+        "effort should apply to reverted model A that supports low"
+    );
+    assert_eq!(d2.state.effort.as_deref(), Some("low"));
+    assert_eq!(
+        d2.state
+            .remembered_efforts
+            .get(&ModelKey::new("metask", "hy4-flash"))
+            .map(String::as_str),
+        Some("low")
+    );
+}
+
+#[test]
+fn adopt_offers_model_key_fallback_backfills_offer_in_use_for_picker_and_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 30, dir.path());
+    let cat = five_class_catalog();
+    d.kernel.offers = Some(cat.clone());
+    d.kernel.json.insert(Slot::Offers, Ok(cat.clone()));
+    d.state.offer_in_use = None;
+    d.state.route_provider = Some("Metask".into());
+    d.state.route_model = Some(ModelKey::new("metask", "glm-5.3-flash"));
+
+    reports::adopt_offers(&mut d.state, &cat);
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o-glm"));
+
+    send(&mut d, "/model");
+    let focused = d
+        .state
+        .picker
+        .as_ref()
+        .and_then(|p| p.focused_offer())
+        .map(|o| o.offer_id.as_str());
+    assert_eq!(focused, Some("o-glm"));
+    d.event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+
+    send(&mut d, "/providers");
+    let listed = d.state.transcript.cells().last().unwrap().text.clone();
+    assert!(
+        listed
+            .lines()
+            .any(|l| l.starts_with("* ") && l.contains("glm-5.3-flash")),
+        "{listed}"
+    );
 }

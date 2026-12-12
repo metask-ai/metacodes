@@ -146,19 +146,8 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
 }
 
 pub fn finish_run<K: Kernel + ?Sized>(kernel: &mut K) -> Option<Event> {
-    if !kernel.run_finished() {
-        return None;
-    }
-    let result = Ok(Reply::Json(bound_route(&*kernel)));
-    Some(Event::KernelReply {
-        ask: Ask::Rebind {
-            purpose: super::reports::Purpose::Rebound(String::new()),
-            provider: String::new(),
-            model: None,
-            effort: None,
-        },
-        result,
-    })
+    let reverted = kernel.run_finished().then(|| bound_route(&*kernel));
+    Some(Event::RunReverted(reverted))
 }
 
 pub fn scrub(text: &mut String) {

@@ -321,6 +321,7 @@ pub enum Event {
         commit: model_picker::Commit,
         result: Result<String, String>,
     },
+    RunReverted(Option<String>),
     KernelReply {
         ask: calls::Ask,
         result: Result<crate::kernel::Reply, String>,
@@ -401,14 +402,27 @@ pub enum PendingEffort {
     Queued(String),
     AfterSwitch(String),
     AfterSwitchOffers(String),
+    AfterOnceRevert(String),
 }
 
 impl PendingEffort {
     pub fn into_raw(self) -> String {
         match self {
-            Self::Queued(raw) | Self::AfterSwitch(raw) | Self::AfterSwitchOffers(raw) => raw,
+            Self::Queued(raw)
+            | Self::AfterSwitch(raw)
+            | Self::AfterSwitchOffers(raw)
+            | Self::AfterOnceRevert(raw) => raw,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PendingEffortClear {
+    #[default]
+    None,
+    Queued,
+    AfterSwitch,
+    AfterOnceRevert,
 }
 
 pub struct UiState {
@@ -496,7 +510,7 @@ pub struct UiState {
     pub current_offer: Option<model_picker::Offer>,
     pub queued_commit: Option<model_picker::Commit>,
     pub pending_effort: Option<PendingEffort>,
-    pub pending_effort_clear: bool,
+    pub pending_effort_clear: PendingEffortClear,
     pub deferred_goal_after_run: Option<bool>,
     pub pending_skill_changes: Vec<(String, skills::SkillState)>,
     pub credential_label: Option<String>,
@@ -606,7 +620,7 @@ impl UiState {
             current_offer: None,
             queued_commit: None,
             pending_effort: None,
-            pending_effort_clear: false,
+            pending_effort_clear: PendingEffortClear::None,
             deferred_goal_after_run: None,
             pending_skill_changes: Vec::new(),
             credential_label: None,
@@ -646,7 +660,7 @@ impl UiState {
         self.effort = None;
         self.effort_levels = None;
         self.pending_effort = None;
-        self.pending_effort_clear = false;
+        self.pending_effort_clear = PendingEffortClear::None;
         self.deferred_goal_after_run = None;
         self.route_provider = None;
         self.route_model = None;
@@ -709,7 +723,14 @@ impl UiState {
     pub fn awaiting_post_switch_effort(&self) -> bool {
         matches!(
             self.pending_effort,
-            Some(PendingEffort::AfterSwitch(_) | PendingEffort::AfterSwitchOffers(_))
+            Some(
+                PendingEffort::AfterSwitch(_)
+                    | PendingEffort::AfterSwitchOffers(_)
+                    | PendingEffort::AfterOnceRevert(_)
+            )
+        ) || matches!(
+            self.pending_effort_clear,
+            PendingEffortClear::AfterSwitch | PendingEffortClear::AfterOnceRevert
         )
     }
 
@@ -1052,9 +1073,8 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             vec![Effect::Redraw]
         }
         Event::Offers(json, readiness) => {
-            let mut fx = Vec::new();
             if let Ok(j) = &json {
-                fx.extend(reports::adopt_offers(state, j));
+                reports::adopt_offers(state, j);
             }
             let shown = state
                 .gateway_list
@@ -1072,7 +1092,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                     nothing_to_pick(state, local.as_deref());
                 }
             }
-            fx.push(Effect::Redraw);
+            let mut fx = vec![Effect::Redraw];
             if let Some(PendingEffort::AfterSwitchOffers(raw)) = state
                 .pending_effort
                 .take_if(|p| matches!(p, PendingEffort::AfterSwitchOffers(_)))
@@ -1089,6 +1109,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         }
         Event::OpenRouterStarted(trigger, result) => openrouter::started(state, trigger, result),
         Event::ModelSelected { commit, result } => model_selected(state, commit, result),
+        Event::RunReverted(reverted) => run_reverted(state, reverted),
         Event::AgentStopped { desc, result } => {
             let (kind, text) = match result {
                 Err(err) if !err.contains("already ended") => (
@@ -1736,30 +1757,20 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     let mut fx = vec![Effect::RunFinished, Effect::RedrawNow];
     fx.extend(reported);
     if let Some(commit) = state.queued_commit.take() {
-        state.pending_effort_clear = false;
+        if state.pending_effort_clear == PendingEffortClear::Queued {
+            state.pending_effort_clear = PendingEffortClear::AfterSwitch;
+        }
         fx.push(Effect::SelectOffer(commit));
         if let Some(pending) = state.pending_effort.take() {
             state.pending_effort = Some(PendingEffort::AfterSwitch(pending.into_raw()));
         }
-    } else if let Some(pending) = state.pending_effort.take() {
-        let raw = pending.into_raw();
-        let effort_fx = commands::effort::apply(state, &raw, true);
-        let sent_effort = effort_fx.iter().any(|effect| {
-            matches!(
-                effect,
-                Effect::Kernel(calls::Ask::Slot {
-                    slot: crate::kernel::Slot::SetReasoningEffort,
-                    ..
-                })
-            )
-        });
-        fx.extend(effort_fx);
-        if std::mem::take(&mut state.pending_effort_clear) && !sent_effort && state.effort.is_none()
-        {
-            fx.push(reports::reconcile_effort_clear_request());
+    } else {
+        if state.pending_effort_clear == PendingEffortClear::Queued {
+            state.pending_effort_clear = PendingEffortClear::AfterOnceRevert;
         }
-    } else if std::mem::take(&mut state.pending_effort_clear) && state.effort.is_none() {
-        fx.push(reports::reconcile_effort_clear_request());
+        if let Some(pending) = state.pending_effort.take() {
+            state.pending_effort = Some(PendingEffort::AfterOnceRevert(pending.into_raw()));
+        }
     }
     let skill_changes = std::mem::take(&mut state.pending_skill_changes);
     if !skill_changes.is_empty() {
@@ -1818,6 +1829,61 @@ fn finish_post_switch_turn(state: &mut UiState) -> Vec<Effect> {
         return goal::after_run(state, aborted);
     }
     Vec::new()
+}
+
+fn run_reverted(state: &mut UiState, reverted: Option<String>) -> Vec<Effect> {
+    match reverted {
+        Some(json) if !json.is_empty() => {
+            let had_once_clear = state.pending_effort_clear == PendingEffortClear::AfterOnceRevert;
+            let reload = reports::adopt_route(state, &json);
+            let mut fx = vec![reload, Effect::Redraw];
+            if let Some(PendingEffort::AfterOnceRevert(raw)) = state
+                .pending_effort
+                .take_if(|p| matches!(p, PendingEffort::AfterOnceRevert(_)))
+            {
+                state.pending_effort = Some(PendingEffort::AfterSwitchOffers(raw));
+            } else if had_once_clear {
+                fx.extend(finish_post_switch_turn(state));
+            }
+            fx
+        }
+        _ => {
+            let clear_needed = if state.pending_effort_clear == PendingEffortClear::AfterOnceRevert
+            {
+                state.pending_effort_clear = PendingEffortClear::None;
+                true
+            } else {
+                false
+            };
+            let mut fx = Vec::new();
+            if let Some(PendingEffort::AfterOnceRevert(raw)) = state
+                .pending_effort
+                .take_if(|p| matches!(p, PendingEffort::AfterOnceRevert(_)))
+            {
+                let effort_fx = commands::effort::apply(state, &raw, true);
+                let sent_effort = effort_fx.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Kernel(calls::Ask::Slot {
+                            slot: crate::kernel::Slot::SetReasoningEffort,
+                            ..
+                        })
+                    )
+                });
+                fx.extend(effort_fx);
+                if clear_needed && !sent_effort && state.effort.is_none() {
+                    fx.push(reports::reconcile_effort_clear_request());
+                }
+                fx.extend(finish_post_switch_turn(state));
+            } else if clear_needed {
+                if state.effort.is_none() {
+                    fx.push(reports::reconcile_effort_clear_request());
+                }
+                fx.extend(finish_post_switch_turn(state));
+            }
+            fx
+        }
+    }
 }
 
 pub const HELD_COMMAND_NOTE: &str =
@@ -2274,7 +2340,8 @@ fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<
     state.offers_refreshed_at = state.gateway_list.answered(&listed).then_some(state.clock);
     let mut reconcile = Vec::new();
     if let Ok(json) = &listed {
-        reconcile = reports::adopt_offers(state, json);
+        reports::adopt_offers(state, json);
+        reconcile = reports::reconcile_refreshed_effort(state, json);
     }
     let reload = state.picker.is_some();
     let mut fx = if std::mem::take(&mut state.providers_refresh) {
@@ -2362,6 +2429,7 @@ fn model_selected(
     let mut extra = Vec::new();
     match result {
         Ok(route) => {
+            let had_pending_clear = state.pending_effort_clear == PendingEffortClear::AfterSwitch;
             let picker_key = state.picker.as_ref().and_then(|p| {
                 p.offers
                     .iter()
@@ -2417,6 +2485,8 @@ fn model_selected(
                 .take_if(|p| matches!(p, PendingEffort::AfterSwitch(_)))
             {
                 state.pending_effort = Some(PendingEffort::AfterSwitchOffers(raw));
+            } else if had_pending_clear {
+                extra.extend(finish_post_switch_turn(state));
             }
         }
         Err(why) if why.starts_with("Busy") && state.is_generating() => {
@@ -2433,6 +2503,10 @@ fn model_selected(
                 .take_if(|p| matches!(p, PendingEffort::AfterSwitch(_)))
             {
                 state.pending_effort = Some(PendingEffort::Queued(raw));
+                state.deferred_goal_after_run = None;
+            }
+            if state.pending_effort_clear == PendingEffortClear::AfterSwitch {
+                state.pending_effort_clear = PendingEffortClear::Queued;
                 state.deferred_goal_after_run = None;
             }
         }
@@ -2455,11 +2529,31 @@ fn model_selected(
                     state.transcript.scroll_to_bottom();
                 }
             }
+            let clear_needed =
+                std::mem::take(&mut state.pending_effort_clear) != PendingEffortClear::None;
             if let Some(PendingEffort::AfterSwitch(raw)) = state
                 .pending_effort
                 .take_if(|p| matches!(p, PendingEffort::AfterSwitch(_)))
             {
-                extra.extend(commands::effort::apply(state, &raw, true));
+                let effort_fx = commands::effort::apply(state, &raw, true);
+                let sent_effort = effort_fx.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Kernel(calls::Ask::Slot {
+                            slot: crate::kernel::Slot::SetReasoningEffort,
+                            ..
+                        })
+                    )
+                });
+                extra.extend(effort_fx);
+                if clear_needed && !sent_effort && state.effort.is_none() {
+                    extra.push(reports::reconcile_effort_clear_request());
+                }
+                extra.extend(finish_post_switch_turn(state));
+            } else if clear_needed {
+                if state.effort.is_none() {
+                    extra.push(reports::reconcile_effort_clear_request());
+                }
                 extra.extend(finish_post_switch_turn(state));
             }
         }

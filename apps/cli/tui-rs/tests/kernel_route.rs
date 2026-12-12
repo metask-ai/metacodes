@@ -2448,15 +2448,7 @@ fn booted_screen(s: &mut Started) -> Screen {
         screen.state.route_model = Some(key);
     }
     if let Ok(json) = s.kernel().model_offers() {
-        let reconcile = metacodes_tui::app::reports::adopt_offers(&mut screen.state, &json);
-        if !reconcile.is_empty() {
-            metacodes_tui::app::run::apply_all(
-                &mut screen.state,
-                reconcile,
-                s.kernel(),
-                &mut screen.pending,
-            );
-        }
+        metacodes_tui::app::reports::adopt_offers(&mut screen.state, &json);
     }
     screen
 }
@@ -2856,5 +2848,315 @@ fn table_3b_source_kernel_api_key_reconciliation_and_dual_wire_switch() {
         assert!(head4.path.ends_with("/v1/chat/completions"), "{head4:?}");
         assert_omit_chat(&body4);
         shows_no_secret(s.kernel());
+    });
+}
+
+#[test]
+fn compiled_claude_fallback_cold_start_preserves_flag_and_auth_effort() {
+    use metacodes_tui::app::model_picker::ModelKey;
+    locked(|| {
+        let mut default_flag = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222");
+        default_flag.flags.reasoning_effort = Some("high".into());
+        let mut s = default_flag.start();
+        let screen = booted_screen(&mut s);
+        let default_model = screen
+            .state
+            .route_model
+            .as_ref()
+            .expect("default model key")
+            .model
+            .clone();
+        assert_eq!(screen.state.effort.as_deref(), Some("high"));
+        assert_eq!(
+            screen
+                .state
+                .remembered_efforts
+                .get(&ModelKey::new("metask", &default_model))
+                .map(String::as_str),
+            Some("high")
+        );
+        let (_, body) = s.first_request();
+        assert_msg_lvl(&body, "high");
+
+        let stored_sonnet = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222")
+            .file(
+                "auth.json",
+                &json!({
+                    "selected_model": "claude-sonnet-4-6",
+                    "reasoning_effort": "high"
+                })
+                .to_string(),
+            );
+        let mut s = stored_sonnet.start();
+        let screen = booted_screen(&mut s);
+        assert_eq!(screen.state.effort.as_deref(), Some("high"));
+        assert_eq!(
+            screen
+                .state
+                .remembered_efforts
+                .get(&ModelKey::new("metask", "claude-sonnet-4-6"))
+                .map(String::as_str),
+            Some("high")
+        );
+        let (_, body) = s.first_request();
+        assert_eq!(body["model"], "claude-sonnet-4-6", "{body}");
+        assert_msg_lvl(&body, "high");
+
+        let mut flag_sonnet = Boot::new().aimed_at_mock();
+        flag_sonnet.flags.provider = Some("metask".into());
+        flag_sonnet.flags.api_key = Some(metacodes_tui::route::Secret::new("sk-flag-metask-1111"));
+        flag_sonnet.flags.model = Some("claude-sonnet-4-6".into());
+        flag_sonnet.flags.reasoning_effort = Some("high".into());
+        let mut s = flag_sonnet.start();
+        let screen = booted_screen(&mut s);
+        assert_eq!(screen.state.effort.as_deref(), Some("high"));
+        assert!(metacodes_tui::app::startup_effects(&screen.state).is_empty());
+        let (_, body) = s.first_request();
+        assert_eq!(body["model"], "claude-sonnet-4-6", "{body}");
+        assert_msg_lvl(&body, "high");
+        shows_no_secret(s.kernel());
+    });
+}
+
+struct SiteUrlGuard(Option<String>);
+
+impl SiteUrlGuard {
+    fn set(url: &str) -> Self {
+        let prev = std::env::var("METASK_SITE_URL").ok();
+        unsafe { std::env::set_var("METASK_SITE_URL", url) };
+        Self(prev)
+    }
+}
+
+impl Drop for SiteUrlGuard {
+    fn drop(&mut self) {
+        match &self.0 {
+            Some(prev) => unsafe { std::env::set_var("METASK_SITE_URL", prev) },
+            None => unsafe { std::env::remove_var("METASK_SITE_URL") },
+        }
+    }
+}
+
+#[test]
+fn metask_login_completes_every_offered_level_against_linked_kernel() {
+    use metacodes_tui::app::metask::parse_models;
+    use metacodes_tui::app::model_picker::control_slots;
+    locked(|| {
+        let models_body = json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "hy4-flash",
+                    "max_input_tokens": 200_000,
+                    "max_tokens": 32_000,
+                    "capabilities": {
+                        "endpoints": {"messages": {"supported": true}},
+                        "reasoning": {
+                            "supported": true,
+                            "translated": true,
+                            "efforts": ["minimal", "low", "medium", "high", "xhigh", "max"],
+                            "default_effort": "high",
+                            "disable": {"supported": true}
+                        }
+                    }
+                },
+                {
+                    "id": "mimo-v2.6-pro",
+                    "max_input_tokens": 200_000,
+                    "max_tokens": 32_000,
+                    "capabilities": {
+                        "endpoints": {"messages": {"supported": true}},
+                        "reasoning": {
+                            "supported": true,
+                            "translated": true,
+                            "efforts": [],
+                            "default_effort": "none",
+                            "disable": {"supported": true}
+                        },
+                        "thinking": {
+                            "supported": true,
+                            "types": {
+                                "enabled": {"supported": true},
+                                "adaptive": {"supported": false}
+                            }
+                        }
+                    }
+                },
+                {
+                    "id": "gemini-3.8-flash",
+                    "max_input_tokens": 200_000,
+                    "max_tokens": 32_000,
+                    "capabilities": {
+                        "endpoints": {"messages": {"supported": true}}
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let device_grant = json!({
+            "device_code": "dev-login-1",
+            "user_code": "CODE-LOGIN",
+            "verification_uri": "http://127.0.0.1:9/device",
+            "expires_in": 60,
+            "interval": 0
+        })
+        .to_string();
+        let userinfo = json!({"name": "Ada"}).to_string();
+
+        let run_poll = |s: &mut Started| -> Value {
+            s.kernel()
+                .call(&Call::Json(
+                    Slot::LoginBegin,
+                    json!({
+                        "provider": "metask",
+                        "method": "device_code",
+                        "open_browser": false
+                    })
+                    .to_string(),
+                ))
+                .expect("begin_login");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let Ok(Reply::Json(text)) =
+                    s.kernel().call(&Call::Json(Slot::LoginPoll, String::new()))
+                else {
+                    panic!("poll_login failed");
+                };
+                let v: Value = serde_json::from_str(&text).expect("poll json");
+                if v["state"] == "awaiting_completion" {
+                    return v;
+                }
+                assert_ne!(v["state"], "failed", "login failed: {v}");
+                assert!(Instant::now() < deadline, "login poll timed out: {v}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        let start_login_servers = || -> (MockProvider, MockProvider) {
+            let gateway = MockProvider::start(vec![Step::Json(models_body.clone())]);
+            let token = json!({
+                "access_token": "at-loopback-login-1",
+                "refresh_token": "rt-loopback-login-1",
+                "expires_in": 3600,
+                "gateway_url": gateway.origin(),
+                "models_url": format!("{}/v1/models", gateway.origin())
+            })
+            .to_string();
+            let site = MockProvider::start(vec![
+                Step::Json(device_grant.clone()),
+                Step::Json(token),
+                Step::Json(userinfo.clone()),
+            ]);
+            (site, gateway)
+        };
+
+        let (site, _gateway) = start_login_servers();
+        let _guard = SiteUrlGuard::set(&site.origin());
+        let mut s = Boot::new().start();
+        let polled = run_poll(&mut s);
+        let parsed = parse_models(&polled);
+        let hy4 = parsed.iter().find(|m| m.id == "hy4-flash").expect("hy4");
+        assert_eq!(
+            hy4.control.as_ref().expect("hy4 control").values,
+            vec!["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+        let mimo = parsed
+            .iter()
+            .find(|m| m.id == "mimo-v2.6-pro")
+            .expect("mimo");
+        let mimo_slots = control_slots(mimo.control.as_ref().expect("mimo control"));
+        assert!(
+            mimo_slots
+                .iter()
+                .any(|s| s.label == "off" && s.value.as_deref() == Some("none")),
+            "{mimo_slots:?}"
+        );
+        assert!(
+            mimo_slots
+                .iter()
+                .any(|s| s.label == "on" && s.value.as_deref() == Some("medium")),
+            "{mimo_slots:?}"
+        );
+        let gemini = parsed
+            .iter()
+            .find(|m| m.id == "gemini-3.8-flash")
+            .expect("gemini");
+        assert!(gemini.control.is_none());
+
+        let kernel_offered = |model_id: &str| -> Vec<String> {
+            polled["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|m| m["id"].as_str() == Some(model_id))
+                .and_then(|m| m["efforts"].as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let kernel_has_new_catalog = {
+            let hy4_k = kernel_offered("hy4-flash");
+            let mimo_k = kernel_offered("mimo-v2.6-pro");
+            hy4_k.iter().any(|v| v == "max")
+                && hy4_k.iter().any(|v| v == "minimal")
+                && mimo_k.iter().any(|v| v == "medium")
+        };
+
+        let mut choices_to_verify: Vec<(String, Option<String>)> = Vec::new();
+        for model in &parsed {
+            choices_to_verify.push((model.id.clone(), None));
+            let offered_by_kernel = kernel_offered(&model.id);
+            if let Some(ctrl) = &model.control {
+                for slot in control_slots(ctrl) {
+                    if let Some(value) = slot.value
+                        && (kernel_has_new_catalog || offered_by_kernel.iter().any(|v| v == &value))
+                    {
+                        choices_to_verify.push((model.id.clone(), Some(value)));
+                    }
+                }
+            }
+        }
+        let _ = s
+            .kernel()
+            .call(&Call::Json(Slot::LoginCancel, String::new()));
+        drop(_guard);
+
+        assert!(
+            choices_to_verify.len() >= 5,
+            "expected offered levels: {choices_to_verify:?}"
+        );
+        for (model_id, effort) in choices_to_verify {
+            let (site, _gateway) = start_login_servers();
+            let _guard = SiteUrlGuard::set(&site.origin());
+            let mut s = Boot::new().start();
+            let _ = run_poll(&mut s);
+            let req = json!({
+                "action": "store",
+                "model": model_id,
+                "effort": effort,
+            })
+            .to_string();
+            let completed = s.kernel().call(&Call::Json(Slot::LoginComplete, req));
+            assert!(
+                completed.is_ok(),
+                "complete_login store rejected ({model_id}, {effort:?}): {completed:?}"
+            );
+            let finished = s.kernel().call(&Call::Json(
+                Slot::LoginComplete,
+                json!({ "action": "finish" }).to_string(),
+            ));
+            assert!(
+                finished.is_ok(),
+                "complete_login finish rejected ({model_id}, {effort:?}): {finished:?}"
+            );
+        }
     });
 }

@@ -429,11 +429,7 @@ fn prepare_state<K: Kernel>(
         state.route_model = Some(key);
     }
     if let Ok(json) = kernel.model_offers() {
-        let reconcile = super::reports::adopt_offers(&mut state, &json);
-        if !reconcile.is_empty() {
-            let mut ignored = Pending::default();
-            apply_all(&mut state, reconcile, kernel, &mut ignored);
-        }
+        super::reports::adopt_offers(&mut state, &json);
     }
     super::openrouter::at_start(&mut state, kernel);
     let startup_fx = super::startup_effects(&state);

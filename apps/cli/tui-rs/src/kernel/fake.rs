@@ -1114,8 +1114,20 @@ impl Kernel for FakeKernel {
     fn run_finished(&mut self) -> bool {
         self.runs_finished += 1;
         match self.restore_offer.take() {
-            Some(offer) => {
-                self.offer_in_use = Some(offer);
+            Some(offer_id) => {
+                self.offer_in_use = Some(offer_id.clone());
+                if let Some(route) = self.route.as_mut() {
+                    route.offer_id = Some(offer_id.clone());
+                    if let Some(offers_json) = &self.offers
+                        && let Some(offer) = crate::app::model_picker::parse_offers(offers_json)
+                            .into_iter()
+                            .find(|o| o.offer_id == offer_id)
+                    {
+                        route.provider = offer.provider;
+                        route.model = offer.model;
+                        route.channel = offer.channel;
+                    }
+                }
                 true
             }
             None => false,
