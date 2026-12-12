@@ -1575,10 +1575,10 @@ fn metask_login_disable_only_on_off_offers_default_and_off_instead_of_auto_picki
         d3.state.metask_dialog.as_ref().map(|m| m.stage),
         Some(Stage::ChooseEffort)
     );
+    assert_eq!(d3.state.metask_dialog.as_ref().map(|m| m.sel), Some(0));
     let rows3 = d3.rows().join("\n");
-    assert!(rows3.contains("1. default"), "{rows3}");
-    assert!(rows3.contains("❯ 2. off"), "{rows3}");
-    d3.event(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)));
+    assert!(rows3.contains("❯ 1. default"), "{rows3}");
+    assert!(rows3.contains("2. off"), "{rows3}");
     d3.event(Event::Key(KeyEvent::new(
         KeyCode::Enter,
         KeyModifiers::NONE,
@@ -1715,4 +1715,149 @@ fn disable_only_model_with_default_none_picker_and_driver_reset_cycle() {
         KeyModifiers::NONE,
     )));
     assert!(d.kernel.selections.last().unwrap().controls.is_empty());
+}
+
+#[test]
+fn metask_login_chat_only_empty_efforts_array_stays_off_on_while_missing_efforts_is_default_off() {
+    let gateway = json!({
+        "data": [
+            {
+                "id": "chat-switch",
+                "max_input_tokens": 128000,
+                "capabilities": {
+                    "endpoints": {
+                        "messages": {"supported": false},
+                        "chat_completions": {"supported": true}
+                    },
+                    "reasoning": {
+                        "efforts": [],
+                        "disable": {"supported": true}
+                    }
+                }
+            },
+            {
+                "id": "chat-missing-efforts",
+                "max_input_tokens": 128000,
+                "capabilities": {
+                    "endpoints": {
+                        "messages": {"supported": false},
+                        "chat_completions": {"supported": true}
+                    },
+                    "reasoning": {
+                        "disable": {"supported": true}
+                    }
+                }
+            }
+        ]
+    })
+    .to_string();
+    let poll_json = json!({
+        "state": "awaiting_completion",
+        "transcript": "",
+        "models": [],
+        "models_json": gateway,
+    });
+    let parsed = metacodes_tui::app::metask::parse_models(&poll_json);
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].id, "chat-switch");
+    assert_eq!(parsed[0].efforts, vec!["none", "medium"]);
+    assert_eq!(parsed[0].vocabulary, "on_off");
+    assert!(!metacodes_tui::app::metask::is_disable_only_model(
+        &parsed[0]
+    ));
+    assert_eq!(parsed[1].id, "chat-missing-efforts");
+    assert_eq!(parsed[1].efforts, vec!["none"]);
+    assert_eq!(parsed[1].vocabulary, "on_off");
+    assert!(metacodes_tui::app::metask::is_disable_only_model(
+        &parsed[1]
+    ));
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 40, dir.path());
+    d.kernel.json.insert(
+        Slot::AuthStatus,
+        Ok(r#"{"metask":{"session":null},"providers":[{"id":"metask","label":"Metask","aliases":[],"key":null,"oauth":true,"oauth_support":"documented","key_grant":null,"key_setup":null,"methods":["device_code"]}]}"#.into()),
+    );
+    d.kernel.json.insert(Slot::LoginBegin, Ok("{}".into()));
+    d.kernel.json.insert(Slot::LoginCancel, Ok("{}".into()));
+    d.kernel.json.insert(
+        Slot::LoginComplete,
+        Ok(r#"{"replaced":"nothing_replaced","default_forgotten":false}"#.into()),
+    );
+    d.kernel
+        .json
+        .insert(Slot::ProviderSetDefault, Ok("{}".into()));
+    send(&mut d, "/login metask");
+    d.kernel
+        .json
+        .insert(Slot::LoginPoll, Ok(poll_json.to_string()));
+    d.event(Event::Tick);
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('1'),
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(
+        d.state.metask_dialog.as_ref().map(|m| m.stage),
+        Some(Stage::ChooseEffort)
+    );
+    let rows = d.rows().join("\n");
+    assert!(rows.contains("1. off"), "{rows}");
+    assert!(rows.contains("❯ 2. on"), "{rows}");
+    assert!(!rows.contains("default"), "{rows}");
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(
+        d.kernel.rebinds,
+        vec![(
+            "metask".to_string(),
+            Some("chat-switch".to_string()),
+            Some("medium".to_string()),
+        )]
+    );
+
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut d2 = Driver::new("", 100, 40, dir2.path());
+    d2.kernel.json.insert(
+        Slot::AuthStatus,
+        Ok(r#"{"metask":{"session":null},"providers":[{"id":"metask","label":"Metask","aliases":[],"key":null,"oauth":true,"oauth_support":"documented","key_grant":null,"key_setup":null,"methods":["device_code"]}]}"#.into()),
+    );
+    d2.kernel.json.insert(Slot::LoginBegin, Ok("{}".into()));
+    d2.kernel.json.insert(Slot::LoginCancel, Ok("{}".into()));
+    d2.kernel.json.insert(
+        Slot::LoginComplete,
+        Ok(r#"{"replaced":"nothing_replaced","default_forgotten":false}"#.into()),
+    );
+    d2.kernel
+        .json
+        .insert(Slot::ProviderSetDefault, Ok("{}".into()));
+    send(&mut d2, "/login metask");
+    d2.kernel
+        .json
+        .insert(Slot::LoginPoll, Ok(poll_json.to_string()));
+    d2.event(Event::Tick);
+    d2.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('2'),
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(
+        d2.state.metask_dialog.as_ref().map(|m| m.stage),
+        Some(Stage::ChooseEffort)
+    );
+    let rows2 = d2.rows().join("\n");
+    assert!(rows2.contains("❯ 1. default"), "{rows2}");
+    assert!(rows2.contains("2. off"), "{rows2}");
+    d2.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(
+        d2.kernel.rebinds,
+        vec![(
+            "metask".to_string(),
+            Some("chat-missing-efforts".to_string()),
+            None,
+        )]
+    );
 }

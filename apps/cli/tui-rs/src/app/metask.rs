@@ -30,7 +30,6 @@ pub struct Model {
     pub max_input_tokens: Option<u64>,
     pub efforts: Vec<String>,
     pub vocabulary: String,
-    pub default_effort: Option<String>,
     pub chat_only: bool,
 }
 
@@ -191,25 +190,26 @@ pub fn parse_models(state: &Value) -> Vec<Model> {
             continue;
         }
         let reasoning = &entry["capabilities"]["reasoning"];
-        let mut efforts: Vec<String> = reasoning["efforts"]
-            .as_array()
-            .map(|a| {
-                a.iter()
+        let disable_supported = reasoning["disable"]["supported"].as_bool() == Some(true);
+        let (efforts, vocabulary) = match reasoning.get("efforts").and_then(Value::as_array) {
+            Some(arr) if !arr.is_empty() => (
+                arr.iter()
                     .filter_map(|e| e.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let disable_only =
-            efforts.is_empty() && reasoning["disable"]["supported"].as_bool() == Some(true);
-        if disable_only {
-            efforts.push("none".to_string());
-        }
+                    .collect(),
+                "neutral",
+            ),
+            Some(_) if disable_supported => {
+                (vec!["none".to_string(), "medium".to_string()], "on_off")
+            }
+            Some(_) => (Vec::new(), "neutral"),
+            None if disable_supported => (vec!["none".to_string()], "on_off"),
+            None => (Vec::new(), "neutral"),
+        };
         models.push(Model {
             id: id.to_string(),
             max_input_tokens: entry["max_input_tokens"].as_u64(),
             efforts,
-            vocabulary: if disable_only { "on_off" } else { "neutral" }.to_string(),
-            default_effort: reasoning["default_effort"].as_str().map(str::to_string),
+            vocabulary: vocabulary.to_string(),
             chat_only: true,
         });
     }
@@ -238,7 +238,6 @@ fn served_on_messages(state: &Value) -> Vec<Model> {
                             .as_str()
                             .unwrap_or("neutral")
                             .to_string(),
-                        default_effort: m["default_effort"].as_str().map(str::to_string),
                         chat_only: false,
                     })
                 })
@@ -383,21 +382,11 @@ impl MetaskDialog {
         }
         self.stage = Stage::ChooseEffort;
         self.typed = 0;
-        if let Some(model) = self.chosen_model()
-            && is_disable_only_model(model)
-        {
-            self.sel = if model
-                .default_effort
-                .as_deref()
-                .is_some_and(|d| d.eq_ignore_ascii_case("none"))
-            {
-                1
-            } else {
-                0
-            };
+        self.sel = if self.chosen_model().is_some_and(is_disable_only_model) {
+            0
         } else {
-            self.sel = middle_level(self.efforts()).unwrap_or(0);
-        }
+            middle_level(self.efforts()).unwrap_or(0)
+        };
         Action::Redraw
     }
 
