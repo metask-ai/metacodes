@@ -378,11 +378,16 @@ pub const WebAbi = struct {
 
     pub fn init(gpa: std.mem.Allocator, session: *abi_session.Session, app: *app_mod.App) error{OutOfMemory}!WebAbi {
         var self: WebAbi = .{ .gpa = gpa, .session = session, .route = .{ .gpa = gpa }, .team = .{ .gpa = gpa, .api = session.api, .runtime = session.runtime } };
+        errdefer self.deinit();
         self.effort = if (app.config.reasoning_effort) |effort| effort.name() else null;
         var opened = session_open.route(app) catch return self;
         opened.auth_scheme = .{};
         opened.dialect = null;
         try self.route.store(.{ .route = opened, .effort = self.effort });
+        self.follow(app) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => log.warn("web", "initial ABI route sync failed ({s}: {s})", .{ @errorName(err), self.session.lastRefusal() }),
+        };
         return self;
     }
 
@@ -893,6 +898,10 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
                 return;
             }
             if (std.mem.eql(u8, command.verb, "compact") and command.args.len == 0) {
+                abi.follow(app) catch |err| {
+                    abiCommandFailed(abi, wb, "compact", err);
+                    return;
+                };
                 batch.appendInputs(abi.session, web_alloc) catch |err| {
                     abiCommandFailed(abi, wb, "compact", err);
                     return;
@@ -924,12 +933,18 @@ pub fn prepareAbiBatch(abi: *WebAbi, wb: *WebBackend, allocator: std.mem.Allocat
     return true;
 }
 
-pub fn startAbiPlannedRun(abi: *WebAbi, wb: *WebBackend, allocator: std.mem.Allocator, batch: *CommandBatch) bool {
+pub fn startAbiPlannedRun(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, allocator: std.mem.Allocator, batch: *CommandBatch) bool {
     std.debug.assert(batch.run_planned);
     const run_id = wb.nextRunId(abi.session.last_run_id) catch |err| {
         abiCommandFailed(abi, wb, "run", err);
         return false;
     };
+    abi.follow(app) catch |err| {
+        abiCommandFailed(abi, wb, "run", err);
+        return false;
+    };
+    abi.followMcp(app);
+    abi.followSkills(app);
     if (!prepareAbiBatch(abi, wb, allocator, batch)) return false;
     wb.beginRunAt(run_id);
     journalPlannedRun(wb, batch, run_id);
@@ -1203,7 +1218,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
         var msg: ?Submission = null;
         defer if (msg) |*m| m.deinit(web_alloc);
         if (batch.run_planned) {
-            if (!startAbiPlannedRun(&abi, wb, web_alloc, &batch)) continue;
+            if (!startAbiPlannedRun(app, &abi, wb, web_alloc, &batch)) continue;
         } else {
             // ── 空闲期:等消息 ──────────────────────────────────────────────
             // abort 二义:user_ctrl_c=真 SIGINT(退出进程)vs user_interrupt=浏览器 Stop

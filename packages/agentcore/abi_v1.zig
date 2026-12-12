@@ -4020,21 +4020,12 @@ const AbiSession = struct {
         }
         const gen = offer_catalog.metaskGeneration();
         if (!force and !dirty and self.metask_catalog_synced and self.metask_catalog_generation == gen and self.core_session.model_catalog != null) return;
-        var failure: auth_login.Failure = undefined;
-        const resolved = auth_login.resolvedRoot(&failure) catch "";
-        const workspace_root = self.core_session.workspace.state_root;
         var snap = self.core_session.credential.snapshot(allocator) catch {
             if (dirty) self.metask_catalog_dirty.store(true, .release);
             return;
         };
         defer snap.erase();
-        var loaded = if (workspace_root.len != 0)
-            offer_catalog.loadCatalogForRoute(allocator, workspace_root, self.core_session.base_url, snap.bytes)
-        else
-            null;
-        if (loaded == null and resolved.len != 0 and !std.mem.eql(u8, resolved, workspace_root)) {
-            loaded = offer_catalog.loadCatalogForRoute(allocator, resolved, self.core_session.base_url, snap.bytes);
-        }
+        const loaded = loadMetaskCatalogForSession(self.core_session.workspace.state_root, self.core_session.base_url, snap.bytes);
         self.core_session.setModelCatalog(loaded) catch {
             if (dirty) self.metask_catalog_dirty.store(true, .release);
             return;
@@ -7757,9 +7748,59 @@ fn restoreHealth(
         .complete;
 }
 
-fn usesMetaskGateway(base_url: ?[]const u8) bool {
-    const root = core.state_root.resolve() catch return false;
-    return @import("metacodes-ai").api.metask_oauth.usesGateway(allocator, root.path, base_url);
+fn resolveMetaskStateRoot(workspace_state_root: []const u8) []const u8 {
+    if (workspace_state_root.len != 0) return workspace_state_root;
+    const override = runtime_settings.stateDirectoryOverride();
+    if (override.len != 0) return override;
+    const resolved = core.state_root.resolve() catch return "";
+    return resolved.path;
+}
+
+fn usesMetaskGateway(workspace_state_root: []const u8, base_url: ?[]const u8) bool {
+    const primary = resolveMetaskStateRoot(workspace_state_root);
+    if (@import("metacodes-ai").api.metask_oauth.usesGateway(allocator, primary, base_url)) return true;
+    const override = runtime_settings.stateDirectoryOverride();
+    if (override.len != 0 and !std.mem.eql(u8, override, primary)) {
+        if (@import("metacodes-ai").api.metask_oauth.usesGateway(allocator, override, base_url)) return true;
+    }
+    return false;
+}
+
+fn loadMetaskCatalogForSession(
+    workspace_state_root: []const u8,
+    base_url: ?[]const u8,
+    api_key: []const u8,
+) ?@import("metacodes-ai").api.catalog.Catalog {
+    const primary = resolveMetaskStateRoot(workspace_state_root);
+    if (primary.len != 0) {
+        if (offer_catalog.loadCatalogForRoute(allocator, primary, base_url, api_key)) |loaded| return loaded;
+    }
+    const override = runtime_settings.stateDirectoryOverride();
+    if (override.len != 0 and !std.mem.eql(u8, override, primary)) {
+        if (offer_catalog.loadCatalogForRoute(allocator, override, base_url, api_key)) |loaded| return loaded;
+    }
+    var failure: auth_login.Failure = undefined;
+    const resolved = auth_login.resolvedRoot(&failure) catch "";
+    if (resolved.len != 0 and !std.mem.eql(u8, resolved, primary) and !std.mem.eql(u8, resolved, override)) {
+        if (offer_catalog.loadCatalogForRoute(allocator, resolved, base_url, api_key)) |loaded| return loaded;
+    }
+    return null;
+}
+
+fn bindsMetaskDialect(
+    workspace_state_root: []const u8,
+    provider_kind: core.types.ProviderKind,
+    base_url: ?[]const u8,
+    api_key: []const u8,
+    oauth_gateway: bool,
+) bool {
+    if (oauth_gateway) return true;
+    const effective_base_url: ?[]const u8 = base_url orelse if (provider_kind == .anthropic) @import("metacodes-ai").provider.profiles.metask.BASE_URL else null;
+    if (@import("metacodes-ai").api.metask_listing.matchesKeyGateway(effective_base_url)) return true;
+    const route_base = effective_base_url orelse return false;
+    var loaded = loadMetaskCatalogForSession(workspace_state_root, route_base, api_key) orelse return false;
+    loaded.deinit();
+    return true;
 }
 
 fn sessionStateRoot(state_dir: []const u8) core.state_root.Error![]const u8 {
@@ -7928,21 +7969,22 @@ fn buildAbiSession(
     ) orelse return error.InvalidProviderProtocol;
     var workspace = config.workspace;
     if (workspace.state_root.len == 0) workspace.state_root = try sessionStateRoot(runtime_settings.stateDirectoryOverride());
-    const metask_gateway = usesMetaskGateway(config.base_url);
+    const oauth_gateway = usesMetaskGateway(workspace.state_root, config.base_url);
+    const metask_dialect = bindsMetaskDialect(workspace.state_root, config.provider_kind, config.base_url, config.api_key, oauth_gateway);
     const core_config = core.agent_session.SessionConfig{
         .provider_kind = config.provider_kind,
         .openai_protocol = openai_protocol,
         .api_key = config.api_key,
         .model = config.model,
         .base_url = config.base_url,
-        .dialect = if (metask_gateway) .{ .route = .metask } else .{},
+        .dialect = if (metask_dialect) .{ .route = .metask } else .{},
         .token_renewal = metask_renewal.forRoute(config.base_url),
         .permission_mode = config.permission_mode,
         .permission_rules = config.permission_rules,
         .workspace = workspace,
         .kg_state_root = if (core.state_root.resolve()) |resolved| resolved.path else |_| "",
         .kg_service_executable = runtime_settings.kgServiceExecutable(),
-        .metask_ledger = metask_gateway,
+        .metask_ledger = oauth_gateway,
         .artifact_store = if (config.transcript) |persistence|
             .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = config.workspace.root } }
         else
@@ -10855,7 +10897,7 @@ fn sessionSetRoute(self: *AbiSession, request: []const u8, failure: *auth_login.
         .base_url = base_url,
         .token_renewal = metask_renewal.forRoute(base_url),
     }, failure);
-    self.core_session.metask_ledger = usesMetaskGateway(base_url);
+    self.core_session.metask_ledger = usesMetaskGateway(self.core_session.workspace.state_root, base_url);
     self.syncMetaskCatalog(true);
     self.commitDurableReplacement(projected);
     self.setTranscriptModel(route.model);

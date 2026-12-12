@@ -19615,6 +19615,216 @@ test "L2 session create: Metask gateway base_url binds metask dialect without se
     }
 }
 
+test "L2 session create: API-key gateway, custom key base_url, and state-dir OAuth bind metask dialect without METASK_GATEWAY_URL" {
+    const a = std.testing.allocator;
+    const STRICT_SKILL_MARKER = "STRICT_SKILL_SECTION_MARKER";
+    const key_models =
+        \\{"object":"list","data":[
+        \\ {"id":"mimo-v2.6-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":false}}}},
+        \\ {"id":"glm-5.3-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["minimal","low","medium","high","xhigh","max"],"default_effort":"high","disable":{"supported":true}}}}
+        \\]}
+    ;
+
+    {
+        var fixture: AuthFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const arena = fixture.arena();
+        var api_base_env = try EnvOverride.clear("METASK_API_BASE_URL");
+        defer api_base_env.restore();
+
+        const replies = [_][]const u8{ key_models, FINAL_SSE, FINAL_SSE };
+        var server = try harness.MockServer.startCassette(&replies, 0);
+        defer server.stop();
+        const messages_url = try server.urlOwned(a);
+        defer a.free(messages_url);
+        const origin = messages_url[0 .. messages_url.len - "/v1/messages".len];
+
+        const list_req = try std.fmt.allocPrint(
+            arena,
+            "{{\"provider\":\"metask\",\"refresh\":true,\"metask\":{{\"via\":\"key\",\"api_key\":\"sk-custom-key\",\"base_url\":{f}}}}}",
+            .{std.json.fmt(origin, .{})},
+        );
+        _ = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), list_req));
+
+        var c5_session: ?*wire.SessionHandle = null;
+        {
+            var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+            host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+            host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+            host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+            host_config.shell_policy_code = wire.SHELL_DISABLED;
+            host_config.api_key = sdk.bytesView("sk-custom-key");
+            host_config.base_url = sdk.bytesView(messages_url);
+            host_config.workspace_root = sdk.bytesView(fixture.settings.root);
+            host_config.workspace_home = sdk.bytesView(fixture.settings.root);
+            host_config.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+            const cfg = sessionCreateConfig(&host_config, "mimo-v2.6-flash");
+            const callbacks = eventCallbacks(null, acceptEvent);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer fixture.api.bufferRelease()(&diagnostic);
+            try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &cfg, &callbacks, &c5_session, &diagnostic));
+        }
+        defer destroyTranscriptSession(&fixture, &c5_session);
+        _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), c5_session, "{\"reasoning_effort\":\"high\"}"));
+        try runControlText(&fixture, c5_session, 1, "custom key c5");
+        {
+            const body = try requestBody(server, 1);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+            defer parsed.deinit();
+            try std.testing.expect(parsed.value.object.get("thinking") == null);
+            try std.testing.expect(parsed.value.object.get("output_config") == null);
+        }
+
+        var glm_session: ?*wire.SessionHandle = null;
+        {
+            var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+            host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+            host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+            host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+            host_config.shell_policy_code = wire.SHELL_DISABLED;
+            host_config.api_key = sdk.bytesView("sk-custom-key");
+            host_config.base_url = sdk.bytesView(messages_url);
+            host_config.workspace_root = sdk.bytesView(fixture.settings.root);
+            host_config.workspace_home = sdk.bytesView(fixture.settings.root);
+            host_config.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+            const cfg = sessionCreateConfig(&host_config, "glm-5.3-flash");
+            const callbacks = eventCallbacks(null, acceptEvent);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer fixture.api.bufferRelease()(&diagnostic);
+            try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &cfg, &callbacks, &glm_session, &diagnostic));
+        }
+        defer destroyTranscriptSession(&fixture, &glm_session);
+        _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), glm_session, "{\"reasoning_effort\":\"xhigh\"}"));
+        try runControlText(&fixture, glm_session, 1, "custom key glm xhigh");
+        {
+            const body = try requestBody(server, 2);
+            try std.testing.expect(std.mem.indexOf(u8, body, STRICT_SKILL_MARKER) == null);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings("adaptive", parsed.value.object.get("thinking").?.object.get("type").?.string);
+            try std.testing.expectEqualStrings("xhigh", parsed.value.object.get("output_config").?.object.get("effort").?.string);
+        }
+    }
+
+    {
+        var fixture: AuthFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        const replies = [_][]const u8{ FINAL_SSE, FINAL_SSE };
+        var server = try harness.MockServer.startCassette(&replies, 0);
+        defer server.stop();
+        const messages_url = try server.urlOwned(a);
+        defer a.free(messages_url);
+        const origin = messages_url[0 .. messages_url.len - "/v1/messages".len];
+        const origin_z = try a.dupeZ(u8, origin);
+        defer a.free(origin_z);
+        var api_base_env = try EnvOverride.set("METASK_API_BASE_URL", origin_z.ptr);
+        defer api_base_env.restore();
+
+        var session: ?*wire.SessionHandle = null;
+        {
+            var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+            host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+            host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+            host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+            host_config.shell_policy_code = wire.SHELL_DISABLED;
+            host_config.api_key = sdk.bytesView("sk-api-base-key");
+            host_config.base_url = sdk.bytesView(messages_url);
+            host_config.workspace_root = sdk.bytesView(fixture.settings.root);
+            host_config.workspace_home = sdk.bytesView(fixture.settings.root);
+            host_config.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+            const cfg = sessionCreateConfig(&host_config, "glm-5.3-flash");
+            const callbacks = eventCallbacks(null, acceptEvent);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer fixture.api.bufferRelease()(&diagnostic);
+            try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &cfg, &callbacks, &session, &diagnostic));
+        }
+        defer destroyTranscriptSession(&fixture, &session);
+
+        _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), session, "{\"reasoning_effort\":\"minimal\"}"));
+        try runControlText(&fixture, session, 1, "api base minimal");
+        {
+            const body = try requestBody(server, 0);
+            try std.testing.expect(std.mem.indexOf(u8, body, STRICT_SKILL_MARKER) == null);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings("adaptive", parsed.value.object.get("thinking").?.object.get("type").?.string);
+            try std.testing.expectEqualStrings("minimal", parsed.value.object.get("output_config").?.object.get("effort").?.string);
+        }
+
+        _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), session, "{\"reasoning_effort\":\"none\"}"));
+        try runControlText(&fixture, session, 2, "api base none");
+        {
+            const body = try requestBody(server, 1);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings("disabled", parsed.value.object.get("thinking").?.object.get("type").?.string);
+            try std.testing.expect(parsed.value.object.get("output_config") == null);
+        }
+    }
+
+    {
+        var fixture: AuthFixture = undefined;
+        try fixture.init();
+        defer fixture.deinit();
+        var api_base_env = try EnvOverride.clear("METASK_API_BASE_URL");
+        defer api_base_env.restore();
+        const replies = [_][]const u8{FINAL_SSE};
+        var server = try harness.MockServer.startCassette(&replies, 0);
+        defer server.stop();
+        const messages_url = try server.urlOwned(a);
+        defer a.free(messages_url);
+        const origin = messages_url[0 .. messages_url.len - "/v1/messages".len];
+
+        const oauth_dir = try std.fs.path.join(a, &.{ fixture.settings.root, "oauth" });
+        defer a.free(oauth_dir);
+        try std.Io.Dir.cwd().createDirPath(std.testing.io, oauth_dir);
+        const oauth_path = try std.fs.path.join(a, &.{ oauth_dir, "metask.json" });
+        defer a.free(oauth_path);
+        const oauth_json = try std.fmt.allocPrint(
+            a,
+            "{{\"access_token\":\"at-state-dir-only\",\"refresh_token\":\"rt-state-dir-only\",\"expires_at\":4102444800,\"gateway_url\":{f}}}",
+            .{std.json.fmt(origin, .{})},
+        );
+        defer a.free(oauth_json);
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = oauth_path, .data = oauth_json });
+
+        var session: ?*wire.SessionHandle = null;
+        {
+            var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+            host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+            host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+            host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+            host_config.shell_policy_code = wire.SHELL_DISABLED;
+            host_config.api_key = sdk.bytesView("at-state-dir-only");
+            host_config.base_url = sdk.bytesView(messages_url);
+            host_config.workspace_root = sdk.bytesView(fixture.settings.root);
+            host_config.workspace_home = sdk.bytesView(fixture.settings.root);
+            host_config.run_journal_mode_code = wire.RUN_JOURNAL_EPHEMERAL;
+            const cfg = sessionCreateConfig(&host_config, "glm-5.3-flash");
+            const callbacks = eventCallbacks(null, acceptEvent);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            defer fixture.api.bufferRelease()(&diagnostic);
+            try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().create()(fixture.runtime, &cfg, &callbacks, &session, &diagnostic));
+        }
+        defer destroyTranscriptSession(&fixture, &session);
+
+        _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setReasoningEffort(), session, "{\"reasoning_effort\":\"xhigh\"}"));
+        try runControlText(&fixture, session, 1, "oauth state dir xhigh");
+        {
+            const body = try requestBody(server, 0);
+            try std.testing.expect(std.mem.indexOf(u8, body, STRICT_SKILL_MARKER) == null);
+            var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings("adaptive", parsed.value.object.get("thinking").?.object.get("type").?.string);
+            try std.testing.expectEqualStrings("xhigh", parsed.value.object.get("output_config").?.object.get("effort").?.string);
+        }
+    }
+}
+
 test "L2 auth: a Metask browser sign-in takes the pasted callback address, exchanges the code with PKCE, and a cancelled one stores nothing" {
     var fixture: AuthFixture = undefined;
     try fixture.init();

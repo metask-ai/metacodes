@@ -178,6 +178,25 @@ pub fn requestGateway(buffer: []u8, base_url: []const u8) ?[]const u8 {
     return gatewayOrigin(keyMessagesUrl(buffer, base) catch return null);
 }
 
+pub fn keyBaseUrl() []const u8 {
+    if (std.c.getenv("METASK_API_BASE_URL")) |raw| {
+        const trimmed = std.mem.trimEnd(u8, std.mem.span(raw), "/");
+        if (trimmed.len > 0) return trimmed;
+    }
+    return metask_profile.BASE_URL;
+}
+
+pub fn matchesKeyGateway(base_url: ?[]const u8) bool {
+    const raw = base_url orelse return false;
+    var req_buf: [1024]u8 = undefined;
+    const req_origin = requestGateway(&req_buf, raw) orelse return false;
+    var key_buf: [1024]u8 = undefined;
+    if (requestGateway(&key_buf, keyBaseUrl())) |key_origin| {
+        if (std.mem.eql(u8, req_origin, key_origin)) return true;
+    }
+    return std.mem.eql(u8, req_origin, metask_profile.BASE_URL);
+}
+
 pub fn keyMessagesUrl(buffer: []u8, base_url: ?[]const u8) profile_mod.EndpointError![]const u8 {
     return metask_profile.PROFILE.channels[0].endpointFor(metask_profile.PROFILE.endpoint_policy, .anthropic_messages, base_url, buffer);
 }
@@ -326,6 +345,32 @@ test "a key route lists the Metask gateway, or the address --base-url would rout
     try testing.expectEqualStrings(metask_profile.BASE_URL ++ "/v1/messages", try keyMessagesUrl(&buffer, null));
     try testing.expectEqualStrings("http://127.0.0.1:9/v1/messages", try keyMessagesUrl(&buffer, "http://127.0.0.1:9/"));
     try testing.expectError(error.InsecureEndpoint, keyMessagesUrl(&buffer, "http://gateway.example.com"));
+}
+
+test "matchesKeyGateway matches napi and METASK_API_BASE_URL origins" {
+    const paths = @import("platform").paths;
+    const saved = if (std.c.getenv("METASK_API_BASE_URL")) |raw| try testing.allocator.dupeZ(u8, std.mem.span(raw)) else null;
+    defer {
+        if (saved) |prev| {
+            paths.setEnv("METASK_API_BASE_URL", prev.ptr);
+            testing.allocator.free(prev);
+        } else paths.unsetEnv("METASK_API_BASE_URL");
+    }
+    paths.unsetEnv("METASK_API_BASE_URL");
+    try testing.expectEqualStrings(metask_profile.BASE_URL, keyBaseUrl());
+    try testing.expect(matchesKeyGateway("https://napi.metask-ai.com"));
+    try testing.expect(matchesKeyGateway("https://napi.metask-ai.com/v1/messages"));
+    try testing.expect(matchesKeyGateway("https://napi.metask-ai.com/v1/chat/completions"));
+    try testing.expect(!matchesKeyGateway("https://api.openai.com/v1/chat/completions"));
+    try testing.expect(!matchesKeyGateway("http://127.0.0.1:9000/v1/messages"));
+    try testing.expect(!matchesKeyGateway(null));
+
+    paths.setEnv("METASK_API_BASE_URL", "http://127.0.0.1:9000/");
+    try testing.expectEqualStrings("http://127.0.0.1:9000", keyBaseUrl());
+    try testing.expect(matchesKeyGateway("http://127.0.0.1:9000/v1/messages"));
+    try testing.expect(matchesKeyGateway("http://127.0.0.1:9000/v1/chat/completions"));
+    try testing.expect(matchesKeyGateway("https://napi.metask-ai.com/v1/messages"));
+    try testing.expect(!matchesKeyGateway("http://127.0.0.1:9001/v1/messages"));
 }
 
 test "a listing request to a gateway that refuses the connection fails at once" {
