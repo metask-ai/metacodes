@@ -180,6 +180,22 @@ fn waitExit(pid: std.posix.pid_t) !i32 {
     }
 }
 
+fn spawnWithDefaultTerminateSignals(scratch: *Scratch, args: []const []const u8) !std.process.Child {
+    const signals = [_]std.posix.SIG{ .TERM, .HUP };
+    const default: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    var saved: [signals.len]std.posix.Sigaction = undefined;
+    for (signals, &saved) |sig, *previous| std.posix.sigaction(sig, &default, previous);
+    defer for (signals, saved) |sig, previous| std.posix.sigaction(sig, &previous, null);
+
+    var unblock = std.posix.sigemptyset();
+    for (signals) |sig| std.posix.sigaddset(&unblock, sig);
+    var saved_mask: std.posix.sigset_t = undefined;
+    std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &unblock, &saved_mask);
+    defer std.posix.sigprocmask(std.posix.SIG.SETMASK, &saved_mask, null);
+
+    return scratch.spawn(&.{}, args);
+}
+
 fn stopMidRun(sig: std.posix.SIG) !void {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var scratch: Scratch = undefined;
@@ -188,7 +204,7 @@ fn stopMidRun(sig: std.posix.SIG) !void {
     var server = try harness.MockServer.startCassette(&.{SLOW_REPLY}, 1_000);
     defer server.stop();
 
-    const child = try scratch.spawn(&.{}, try scratch.promptArgs(server, &.{}));
+    const child = try spawnWithDefaultTerminateSignals(&scratch, try scratch.promptArgs(server, &.{}));
     const pid = child.id.?;
     try waitForRequest(server);
     core.util_time.sleepMs(1_500);

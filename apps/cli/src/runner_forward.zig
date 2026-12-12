@@ -83,17 +83,68 @@ pub fn reproduceThenOpen(arena: std.mem.Allocator, argv: []const [:0]const u8, c
     if (restored.model) |model| std.debug.print("Resuming with the reported model {s} (switch with /model)\n", .{model});
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const self = paths.selfExePath(&exe_buf) orelse {
-        std.debug.print("Resume it with: {s} --resume {s}\n", .{ command_name, restored.session_id });
+        var hint_buf: [std.fs.max_path_bytes * 4 + 256]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&hint_buf);
+        writeFallbackResumeHint(&w, command_name, restored) catch {
+            std.debug.print("Resume it with: {s} --resume {s}\n", .{ command_name, restored.session_id });
+            std.process.exit(1);
+        };
+        std.debug.print("Resume it with: {s}\n", .{w.buffered()});
         std.process.exit(1);
     };
+    const resume_args = buildResumeArgs(arena, restored) catch std.process.exit(2);
+    replaceWith(childArgv(arena, arena.dupeZ(u8, self) catch std.process.exit(2), resume_args));
+}
+
+fn buildResumeArgs(arena: std.mem.Allocator, restored: RestoredSession) error{OutOfMemory}![]const [:0]const u8 {
     var resume_args: std.ArrayList([:0]const u8) = .empty;
-    for ([_][]const u8{ "--state-dir", restored.state_root, "--resume", restored.session_id }) |arg| {
-        resume_args.append(arena, arena.dupeZ(u8, arg) catch std.process.exit(2)) catch std.process.exit(2);
+    for ([_][]const u8{ "--state-dir", restored.state_root }) |arg| {
+        try resume_args.append(arena, try arena.dupeZ(u8, arg));
+    }
+    if (restored.sessions_root.len > 0) {
+        for ([_][]const u8{ "--sessions-dir", restored.sessions_root }) |arg| {
+            try resume_args.append(arena, try arena.dupeZ(u8, arg));
+        }
+    }
+    for ([_][]const u8{ "--resume", restored.session_id }) |arg| {
+        try resume_args.append(arena, try arena.dupeZ(u8, arg));
     }
     if (restored.model) |model| for ([_][]const u8{ "--model", model }) |arg| {
-        resume_args.append(arena, arena.dupeZ(u8, arg) catch std.process.exit(2)) catch std.process.exit(2);
+        try resume_args.append(arena, try arena.dupeZ(u8, arg));
     };
-    replaceWith(childArgv(arena, arena.dupeZ(u8, self) catch std.process.exit(2), resume_args.items));
+    return resume_args.items;
+}
+
+fn writeShellWord(w: *std.Io.Writer, word: []const u8) std.Io.Writer.Error!void {
+    const bare = word.len > 0 and for (word) |c| {
+        if (!(std.ascii.isAlphanumeric(c) or std.mem.indexOfScalar(u8, "/._-+,:@%=", c) != null)) break false;
+    } else true;
+    if (bare) return w.writeAll(word);
+    try w.writeByte('\'');
+    for (word) |c| {
+        if (c == '\'') try w.writeAll("'\\''") else try w.writeByte(c);
+    }
+    try w.writeByte('\'');
+}
+
+fn writeFallbackResumeHint(w: *std.Io.Writer, command_name: []const u8, restored: RestoredSession) std.Io.Writer.Error!void {
+    try writeShellWord(w, command_name);
+    if (restored.state_root.len > 0) {
+        try w.writeAll(" --state-dir ");
+        try writeShellWord(w, restored.state_root);
+    }
+    if (restored.sessions_root.len > 0) {
+        try w.writeAll(" --sessions-dir ");
+        try writeShellWord(w, restored.sessions_root);
+    }
+    try w.writeAll(" --resume ");
+    try writeShellWord(w, restored.session_id);
+    if (restored.model) |model| {
+        if (model.len > 0) {
+            try w.writeAll(" --model ");
+            try writeShellWord(w, model);
+        }
+    }
 }
 
 fn readSmall(arena: std.mem.Allocator, path: [:0]const u8) []const u8 {
@@ -113,6 +164,7 @@ fn readSmall(arena: std.mem.Allocator, path: [:0]const u8) []const u8 {
 const RestoredSession = struct {
     session_id: []const u8,
     state_root: []const u8,
+    sessions_root: []const u8 = "",
     model: ?[]const u8 = null,
 };
 
@@ -120,6 +172,7 @@ test "forwards the kernel subcommands after an optional --state-dir, and nothing
     try std.testing.expectEqualStrings("doctor", forwardedCommand(&.{ "metacodes", "doctor" }, 0).?);
     try std.testing.expectEqualStrings("kgd", forwardedCommand(&.{ "metacodes", "--state-dir", "/s", "kgd", "--store", "x" }, 2).?);
     try std.testing.expectEqualStrings("import", forwardedCommand(&.{ "metacodes", "--state-dir=/s", "import", "codex" }, 1).?);
+    try std.testing.expectEqualStrings("import", forwardedCommand(&.{ "metacodes", "--state-dir", "/s", "--sessions-dir", "/sess", "import", "codex" }, 4).?);
     try std.testing.expect(forwardedCommand(&.{"metacodes"}, 0) == null);
     try std.testing.expect(forwardedCommand(&.{ "metacodes", "-p", "doctor" }, 0) == null);
     try std.testing.expectEqualStrings("feedback", forwardedCommand(&.{ "metacodes", "feedback", "reproduce" }, 0).?);
@@ -130,7 +183,43 @@ test "forwards the kernel subcommands after an optional --state-dir, and nothing
 test "only a feedback reproduce that resumes is restored by the runner and opened here" {
     try std.testing.expect(opensRestoredSession(&.{ "metacodes", "feedback", "reproduce", "FB-1" }, 0));
     try std.testing.expect(opensRestoredSession(&.{ "metacodes", "--state-dir", "/s", "feedback", "reproduce", "b.zip" }, 2));
+    try std.testing.expect(opensRestoredSession(&.{ "metacodes", "--state-dir", "/s", "--sessions-dir", "/sess", "feedback", "reproduce", "b.zip" }, 4));
     try std.testing.expect(!opensRestoredSession(&.{ "metacodes", "feedback", "reproduce", "b.zip", "--no-resume" }, 0));
     try std.testing.expect(!opensRestoredSession(&.{ "metacodes", "feedback", "--help" }, 0));
     try std.testing.expect(!opensRestoredSession(&.{ "metacodes", "feedback" }, 0));
+}
+
+test "buildResumeArgs preserves --sessions-dir even when sessions_root equals state_root" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const args = try buildResumeArgs(arena_state.allocator(), .{
+        .session_id = "sess-1",
+        .state_root = "/product",
+        .sessions_root = "/product",
+        .model = "claude-sonnet",
+    });
+    try std.testing.expectEqual(@as(usize, 8), args.len);
+    try std.testing.expectEqualStrings("--state-dir", args[0]);
+    try std.testing.expectEqualStrings("/product", args[1]);
+    try std.testing.expectEqualStrings("--sessions-dir", args[2]);
+    try std.testing.expectEqualStrings("/product", args[3]);
+    try std.testing.expectEqualStrings("--resume", args[4]);
+    try std.testing.expectEqualStrings("sess-1", args[5]);
+    try std.testing.expectEqualStrings("--model", args[6]);
+    try std.testing.expectEqualStrings("claude-sonnet", args[7]);
+}
+
+test "writeFallbackResumeHint preserves flags and shell-quotes paths with spaces and apostrophes" {
+    var buf: [512]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeFallbackResumeHint(&w, "mc", .{
+        .session_id = "sess-2",
+        .state_root = "/tmp/my state",
+        .sessions_root = "/tmp/team's sessions",
+        .model = "gpt-5",
+    });
+    try std.testing.expectEqualStrings(
+        "mc --state-dir '/tmp/my state' --sessions-dir '/tmp/team'\\''s sessions' --resume sess-2 --model gpt-5",
+        w.buffered(),
+    );
 }

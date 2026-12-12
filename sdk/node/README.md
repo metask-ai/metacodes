@@ -30,7 +30,7 @@ provider's official one.
 Preview features default to disabled. `new metacodes.Runtime({ preview: true })`
 opts in and includes the `ExecuteCode` JavaScript orchestration tool; Session
 tool selection and ordinary permission checks still apply. Selecting
-`ExecuteCode` with preview disabled is rejected. `preview: true` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 32.
+`ExecuteCode` with preview disabled is rejected. `preview: true` sets every `PREVIEW_*` bit. This requires AgentCore ABI revision 33.
 
 `modelCapabilities` states what you know about your models, one entry per
 model name (matched ignoring case): `imageInput` (`true` or `false`), and
@@ -77,6 +77,10 @@ for await (const event of stream) {
 }
 const result = await stream.result;
 ```
+
+With teamwork preview and `extendedEvents: true`, the Session's `onEvent`
+listener can redraw from `event.teamwork_snapshot ?? event.teamwork_event?.snapshot`.
+Call `session.pollEvents()` while idle to deliver worker changes in order.
 
 `session.run(prompt, { onEvent })` delivers the same events to a callback;
 every event of a Run arrives before its promise settles. `result.text` is the

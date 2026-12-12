@@ -1163,17 +1163,34 @@ fn providers_lists_routes_and_checks_its_verbs() {
             )
         );
     }
+}
+
+#[test]
+fn providers_refresh_says_what_happened_to_the_metask_model_list() {
+    let mut d = driver("");
+    d.kernel.refreshed_offers =
+        Some(r#"{"refresh":{"provider":"metask","outcome":"not_signed_in"},"offers":[]}"#.into());
     send(&mut d, "/providers refresh");
     assert_eq!(d.kernel.refreshes, 1);
     assert_eq!(
-        last(&d).1,
-        metacodes_tui::commands::providers::NOT_SIGNED_IN
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "Metask's model list was not refreshed: Metask is not signed in (/login metask)."
+                .into()
+        )
     );
     d.kernel.refreshed_offers =
         Some(r#"{"refresh":{"provider":"metask","outcome":"listed"},"offers":[]}"#.into());
     send(&mut d, "/providers refresh");
     assert_eq!(d.kernel.refreshes, 2);
-    assert_eq!(last(&d).1, "Refreshed 1 provider catalog(s).");
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "Refreshed Metask's model list; /model shows it.".into()
+        )
+    );
     d.kernel.refreshed_offers = Some(
         r#"{"refresh":{"provider":"metask","outcome":"failed","reason":"gateway_unreachable"},"offers":[]}"#.into(),
     );
@@ -1182,7 +1199,32 @@ fn providers_lists_routes_and_checks_its_verbs() {
         last(&d),
         (
             CellKind::ResultWarn,
-            "one or more catalogs did not refresh (gateway_unreachable); the previous catalog is still in use".into()
+            "Metask's model list did not refresh (gateway_unreachable); /providers refresh retries"
+                .into()
+        )
+    );
+    d.kernel.refreshed_offers = Some(r#"{"refresh":null,"offers":[]}"#.into());
+    send(&mut d, "/providers refresh");
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "Metask's model list was not refreshed: the kernel did not ask Metask for it.".into()
+        )
+    );
+    for cell in d.state.transcript.cells() {
+        assert!(!cell.text.contains("catalog"), "{}", cell.text);
+    }
+
+    let mut d = driver("");
+    d.kernel.offers_error = "CoreError: list_offers".into();
+    send(&mut d, "/providers refresh");
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultDanger,
+            "Metask's model list did not refresh (CoreError: list_offers); /providers refresh retries"
+                .into()
         )
     );
 }
@@ -1534,6 +1576,8 @@ fn signing_out_while_the_model_list_downloads_waits_for_it_first() {
     let ctrl_o = Event::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
     let fx = metacodes_tui::app::dispatch(&mut d.state, ctrl_o, now);
     assert!(fx.iter().any(|e| matches!(e, Effect::RefreshOffers)));
+    let ask = metacodes_tui::kernel::OffersAsk(1);
+    metacodes_tui::app::dispatch(&mut d.state, Event::OffersAsked(Ok(ask)), now);
     let esc = Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
     metacodes_tui::app::dispatch(&mut d.state, esc, now);
     let logout = |d: &mut Driver| {
@@ -1566,10 +1610,56 @@ fn signing_out_while_the_model_list_downloads_waits_for_it_first() {
     );
     let fx = metacodes_tui::app::dispatch(
         &mut d.state,
-        Event::Kernel(KernelMsg::OffersRefreshed(Ok(r#"{"offers":[]}"#.into()))),
+        Event::Kernel(KernelMsg::OffersRefreshed {
+            ask,
+            listed: Ok(r#"{"offers":[]}"#.into()),
+        }),
         now,
     );
     assert!(!fx.iter().any(|e| matches!(e, Effect::AfterFrame(_))));
     let fx = logout(&mut d);
     assert!(fx.iter().any(is_logout), "{fx:?}");
+}
+
+#[test]
+fn a_session_left_unbound_has_no_offer_in_use() {
+    use metacodes_tui::app::calls::Ask;
+    use metacodes_tui::app::reports::Purpose;
+    use metacodes_tui::kernel::Reply;
+    let offers = r#"{"offers":[{"offer_id":"o-d","offer_revision":1,"provider":"deepseek","channel":"default","model":"deepseek-flash","display_name":"DeepSeek Flash","protocol":"openai_chat"}]}"#;
+    let left_unbound_by = |purpose: Purpose, provider: &str, result: Result<Reply, String>| {
+        let mut d = driver("");
+        d.kernel.json.insert(Slot::Offers, Ok(offers.into()));
+        d.state.offer_in_use = Some("o-d".into());
+        reports::adopt_offers(&mut d.state, offers);
+        send(&mut d, "/providers");
+        let listed = texts(&d).pop().unwrap_or_default();
+        assert!(listed.starts_with("* deepseek/default"), "{listed}");
+        d.event(Event::KernelReply {
+            ask: Ask::Rebind {
+                purpose,
+                provider: provider.into(),
+                model: None,
+                effort: None,
+            },
+            result,
+        });
+        assert!(d.state.info.unbound.is_some(), "{:?}", texts(&d));
+        assert_eq!(d.state.offer_in_use, None);
+        send(&mut d, "/providers");
+        let listed = texts(&d).pop().unwrap_or_default();
+        assert!(listed.starts_with("  deepseek/default"), "{listed}");
+    };
+    left_unbound_by(
+        Purpose::MetaskSignedOut,
+        "metask",
+        Ok(Reply::Json(
+            r#"{"unbound":"Signed out of Metask: no model is set up now."}"#.into(),
+        )),
+    );
+    left_unbound_by(
+        Purpose::LoggedOut("deepseek".into()),
+        "deepseek",
+        Err("MissingCredential".into()),
+    );
 }

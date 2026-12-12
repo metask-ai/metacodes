@@ -18,7 +18,20 @@ fn configure() -> Result<(), String> {
     })?;
     let out_dir = PathBuf::from(required_env("OUT_DIR")?);
     write_sources(&bundle, &out_dir)?;
+    emit_abi_cfgs(&bundle)?;
     link_library(&bundle, &out_dir)
+}
+
+fn emit_abi_cfgs(bundle: &Path) -> Result<(), String> {
+    println!("cargo:rustc-check-cfg=cfg(agentcore_has_sessions_dir)");
+    let raw_path = bundle.join("bindings/rust/src/raw.rs");
+    if raw_path.is_file() {
+        let raw_src = read(&raw_path)?;
+        if raw_src.contains("pub sessions_dir:") {
+            println!("cargo:rustc-cfg=agentcore_has_sessions_dir");
+        }
+    }
+    Ok(())
 }
 
 fn write_sources(bundle: &Path, out_dir: &Path) -> Result<(), String> {

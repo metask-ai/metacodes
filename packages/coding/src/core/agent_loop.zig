@@ -92,7 +92,7 @@ pub const MAX_ENVIRONMENT_FAULTS: u32 = 3;
 /// manual /retry finished the same request in 18.7 s.
 pub const STREAM_RETRIES_PER_REQUEST: u8 = 1;
 
-pub const CONTINUE_AFTER_TRUNCATION = "Your previous response was cut off by the token limit. Continue exactly where you left off, without repeating.";
+pub const CONTINUE_AFTER_TRUNCATION = @import("metacodes-base").transcript_continuation;
 pub const RESPOND_AFTER_SILENT_TRUNCATION = "Your previous response reached the output token limit before producing any visible output. Stop deliberating: give a brief response or make a tool call right away.";
 pub const RESTART_AFTER_STREAM_CUT = "Your previous response was cut off mid-stream and none of it was kept. Answer again from the start and get to the point: reason briefly, then give the response or make a tool call.";
 
@@ -575,6 +575,7 @@ pub const Options = struct {
     /// Session directory that owns recoverable tool-result artifacts. The
     /// artifact envelope never exposes this path to the model.
     artifact_root: []const u8 = "",
+    earlier_artifact_root: []const u8 = "",
     /// When set to a Metask protocol name, each accepted gateway stream emits
     /// one billing-ledger record at completion. Null keeps synthetic/providers
     /// and legacy API-key sessions unchanged.
@@ -5813,6 +5814,7 @@ fn estimateNextRequestTokens(
 fn estimateMessageTokens(m: msg.Message) usize {
     var total: usize = 8; // message 信封(role/content 括号)
     for (m.blocks) |b| {
+        if (b == .unknown) continue;
         total += 12; // block 信封(type/id 等字段)
         switch (b) {
             .text => |t| total += Conversation.estimateTokens(t),
@@ -5830,6 +5832,7 @@ fn estimateMessageTokens(m: msg.Message) usize {
             // 按密文字节。密文没有可本地推断的 token 数,取保守常量高估——
             // auto-compact 宁可早触发,绝不因低估爆窗口(与图像同一取向)。
             .reasoning_item => total += conversation_mod.REASONING_ITEM_TOKEN_ESTIMATE,
+            .unknown => unreachable,
         }
     }
     return total;

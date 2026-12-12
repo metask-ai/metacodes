@@ -67,6 +67,7 @@ static const char *status_name(uint32_t status) {
     case METASK_AGENTCORE_STATUS_MESSAGE_POSITION_COMPACTED: return "MESSAGE_POSITION_COMPACTED";
     case METASK_AGENTCORE_STATUS_CONFIG_CONFLICT: return "CONFIG_CONFLICT";
     case METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED: return "CHECKPOINT_SUPERSEDED";
+    case METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED: return "TRANSCRIPT_FORMAT_UNSUPPORTED";
     default: return "STATUS_ERROR";
     }
 }
@@ -437,17 +438,26 @@ static runtime_t *get_runtime(napi_env env, napi_value value) {
     return runtime;
 }
 
-/* runtimeCreate(tools: string[], hostTools: {name, description, schema}[], dispatch, preview) */
+/* runtimeCreate(tools: string[], hostTools: {name, description, schema}[], dispatch, preview, sessionsDir?) */
 static napi_value runtime_create(napi_env env, napi_callback_info info) {
-    size_t argc = 4;
-    napi_value argv[4];
+    size_t argc = 5;
+    napi_value argv[5];
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
     bool preview = false;
     if (argc >= 4 && napi_get_value_bool(env, argv[3], &preview) != napi_ok) {
         napi_throw_type_error(env, NULL, "preview must be a boolean");
         return NULL;
     }
+    owned_t sessions_dir = {0};
+    if (argc >= 5) {
+        napi_valuetype sessions_type;
+        if (napi_typeof(env, argv[4], &sessions_type) != napi_ok) return NULL;
+        if (sessions_type != napi_undefined && sessions_type != napi_null) {
+            if (!get_string(env, argv[4], &sessions_dir)) return NULL;
+        }
+    }
     if (g_api == NULL) {
+        free(sessions_dir.ptr);
         napi_throw_error(env, "INVALID_STATE", "load() the AgentCore library first");
         return NULL;
     }
@@ -455,13 +465,17 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     napi_create_object(env, &holder);
     napi_set_named_property(env, holder, "tools", argv[0]);
     string_list_t builtin;
-    if (!get_string_list(env, holder, "tools", &builtin)) return NULL;
+    if (!get_string_list(env, holder, "tools", &builtin)) {
+        free(sessions_dir.ptr);
+        return NULL;
+    }
 
     uint32_t host_count = 0;
     napi_get_array_length(env, argv[1], &host_count);
     runtime_t *runtime = (runtime_t *)calloc(1, sizeof(runtime_t));
     metask_agentcore_host_tool_v1 *host_tools = NULL;
     if (runtime == NULL) {
+        free(sessions_dir.ptr);
         free_list(&builtin);
         napi_throw_error(env, NULL, "out of memory");
         return NULL;
@@ -511,8 +525,17 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     config.host_tools = host_tools;
     config.host_tool_count = host_count;
     config.preview = preview ? METASK_AGENTCORE_PREVIEW_ALL : 0;
+    metask_agentcore_runtime_settings_v1 settings;
+    if (sessions_dir.len > 0) {
+        memset(&settings, 0, sizeof(settings));
+        settings.struct_size = (uint32_t)sizeof(settings);
+        settings.sessions_dir = view_of(&sessions_dir);
+        config.settings = &settings;
+    }
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     uint32_t status = g_api->runtime->create(&config, NULL, &runtime->handle, &diagnostic);
+    free(sessions_dir.ptr);
+    sessions_dir.ptr = NULL;
     free_list(&builtin);
     free(host_tools);
     host_tools = NULL;
@@ -528,6 +551,7 @@ static napi_value runtime_create(napi_env env, napi_callback_info info) {
     return external;
 
 fail:
+    free(sessions_dir.ptr);
     free_list(&builtin);
 fail_after_list:
     free(host_tools);
@@ -893,6 +917,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
 
     owned_t api_key = {0}, base_url = {0}, workspace_root = {0}, workspace_home = {0}, model = {0};
     owned_t new_session_id = {0}, initial_goal = {0};
+    uint32_t persist_transcript = 0;
     uint32_t callback_flags = 0;
     uint32_t pending_input_enabled = 0;
     string_list_t tools = {0}, allow = {0}, ask = {0}, deny = {0};
@@ -913,6 +938,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         !get_property_string(env, cfg, "workspaceHome", &workspace_home) ||
         !get_property_string(env, cfg, "newSessionId", &new_session_id) ||
         !get_property_string(env, cfg, "initialGoalJson", &initial_goal) ||
+        !get_property_u32(env, cfg, "persistTranscript", &persist_transcript) ||
         !get_property_u32(env, cfg, "callbackFlags", &callback_flags) ||
         !get_property_u32(env, cfg, "pendingInputEnabled", &pending_input_enabled) ||
         !get_property_string(env, cfg, "model", &model) ||
@@ -949,6 +975,7 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
     config.host = &host;
     config.model = view_of(&model);
     config.new_session_id = view_of(&new_session_id);
+    config.persist_transcript = persist_transcript;
 
     session = (session_t *)calloc(1, sizeof(session_t));
     if (session == NULL) {

@@ -2,31 +2,53 @@
   "artifacts": [
     {
       "architectures": [
-        "aarch64",
+        "aarch64"
+      ],
+      "format": "mach-o",
+      "key": "macos-aarch64",
+      "path": "bin/tinykg-macos-aarch64",
+      "role": "cli",
+      "sha256": "f9edb69425b653478f86198769e63e038bc1514d32c31cd9fd32abe1b84a420f",
+      "targets": [
+        "aarch64-macos"
+      ]
+    },
+    {
+      "architectures": [
+        "aarch64"
+      ],
+      "format": "mach-o",
+      "key": "macos-aarch64-daemon",
+      "path": "bin/tinykgd-macos-aarch64",
+      "role": "daemon",
+      "sha256": "6ed68eb49a7c93081d7f2df1fce61600444f495e81647dea9a14c866f5e3b140",
+      "targets": [
+        "aarch64-macos"
+      ]
+    },
+    {
+      "architectures": [
         "x86_64"
       ],
-      "format": "mach-o-universal",
-      "key": "macos-universal",
-      "path": "bin/tinykg-macos-universal",
+      "format": "mach-o",
+      "key": "macos-x86_64",
+      "path": "bin/tinykg-macos-x86_64",
       "role": "cli",
-      "sha256": "dd53db2aa5219e899daac3caac2332648ac392550fa6f431b5900a1d495688e1",
+      "sha256": "5daa5476991c40d8dfeb37dff809dbd060d147367e94cffc2146d6606fd928ea",
       "targets": [
-        "aarch64-macos",
         "x86_64-macos"
       ]
     },
     {
       "architectures": [
-        "aarch64",
         "x86_64"
       ],
-      "format": "mach-o-universal",
-      "key": "macos-universal-daemon",
-      "path": "bin/tinykgd-macos-universal",
+      "format": "mach-o",
+      "key": "macos-x86_64-daemon",
+      "path": "bin/tinykgd-macos-x86_64",
       "role": "daemon",
-      "sha256": "f1dd9f9a472bb58fa7dcd749a2a4df1a03d63c6dc7093054096beeb3b205722f",
+      "sha256": "1244fdd7f14a67f1078b50f482542919f0c7699155eccfd4e8151ab114b51a6b",
       "targets": [
-        "aarch64-macos",
         "x86_64-macos"
       ]
     },

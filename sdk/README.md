@@ -1,7 +1,7 @@
 # AgentCore SDK
 
 This directory contains source-free host bindings for the experimental AgentCore
-C ABI v1 revision 32.
+C ABI v1 revision 34.
 
 The negotiated Session Control table is 176 bytes. Its optional `initialize` slot takes a
 separate 48-byte SessionInitializeConfigV1 referencing exactly one existing
@@ -55,6 +55,16 @@ Session listeners receive idle observations; Run listeners receive only that
 Run’s events, including when Node delivers a queued idle observation after the
 next Run starts.
 
+With the teamwork preview enabled, the Session listener also receives
+`teamwork_snapshot` (the initial board) and `teamwork_event` (a change and
+the resulting board). Interview observations arrive during the driving ABI
+call. After approval, poll while idle to receive the initial board followed
+by worker changes. In Zig switch on the two `protocol.CoreEvent` tags. Rust
+hosts reading the callback JSON can match the same keys. Python listeners
+can select `event["teamwork_snapshot"]` or `event["teamwork_event"]["snapshot"]`;
+Node listeners can select `event.teamwork_snapshot ?? event.teamwork_event?.snapshot`.
+See the [four source-free examples](fixtures/agentcore-teamwork-events-v1.jsonl).
+
 For mixed interactive input, append text or ordered text/image parts with
 `session_control.append_input`, then run `RUN_INPUT_CONTINUE_HISTORY` (5) once.
 Python provides `append_input`/`continue_history`, Node
@@ -104,7 +114,7 @@ accepts it only at the locked SHA-256, ABI revision, target and commit or
 version, and unpacks it. A patch version keeps the ABI revision, a minor may
 move it with migration notes, and while ABI v1 is experimental the match is
 exact ([doc/RELEASE_AUTOMATION_DESIGN.md](../doc/RELEASE_AUTOMATION_DESIGN.md)
-§2b, §4). Revision 32 is
+§2b, §4). Revision 33 is
 the Agent Runtime surface; it does not expose an independent Completion client.
 `RuntimeConfigV1.settings` (Revision 30) hands the library the process settings
 a Host resolves at startup: log level, module filter, log file and whether the

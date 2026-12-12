@@ -672,6 +672,8 @@ pub const App = struct {
     transcript_writer: ?transcript.Writer = null,
     borrowed_session_dir: ?[]u8 = null,
     transcript_conflict: ?@import("metacodes-internal").core.session_lock.LockHolder = null,
+    transcript_format_unsupported: ?[]u8 = null,
+    transcript_meta_error: ?anyerror = null,
     /// `sessionDir()` published for other threads (web `GET /spans`); kept in
     /// step with `transcript_writer` by `publishSessionDir`.
     session_dir_cell: @import("metacodes-internal").telemetry.store.DirCell = .{},
@@ -1642,6 +1644,9 @@ pub const App = struct {
 
     fn appendTeammateArgs(ctx: *anyopaque, arena: std.mem.Allocator, out: *std.ArrayList([]const u8)) error{OutOfMemory}!void {
         const app: *App = @ptrCast(@alignCast(ctx));
+        if (app.sessionsRoot().len > 0) {
+            try out.appendSlice(arena, &.{ "--sessions-dir", try arena.dupe(u8, app.sessionsRoot()) });
+        }
         return app.appendTeammateRouteArgs(arena, out);
     }
 
@@ -2751,6 +2756,9 @@ pub const App = struct {
         if (app.transcript_writer) |*w| w.deinit();
         if (app.borrowed_session_dir) |dir| app.allocator.free(dir);
         app.borrowed_session_dir = null;
+        if (app.transcript_format_unsupported) |msg| app.allocator.free(msg);
+        app.transcript_format_unsupported = null;
+        app.transcript_meta_error = null;
         app.handed_off_sessions.deinit(app.allocator);
         app.api_client.deinit();
         app.resetApiKeyCatalog(.off);
@@ -4652,6 +4660,9 @@ pub const App = struct {
         if (app.borrowed_session_dir) |dir| app.allocator.free(dir);
         app.borrowed_session_dir = null;
         app.transcript_conflict = null;
+        if (app.transcript_format_unsupported) |msg| app.allocator.free(msg);
+        app.transcript_format_unsupported = null;
+        app.transcript_meta_error = null;
         app.publishSessionDir();
         // An unbound session opens its directory when a route binds (#484).
         if (app.route_state == .bound) app.initTranscriptWriter() catch |err| {
@@ -4734,6 +4745,9 @@ pub const App = struct {
         if (app.borrowed_session_dir) |dir| app.allocator.free(dir);
         app.borrowed_session_dir = null;
         app.transcript_conflict = null;
+        if (app.transcript_format_unsupported) |msg| app.allocator.free(msg);
+        app.transcript_format_unsupported = null;
+        app.transcript_meta_error = null;
         app.publishSessionDir();
         app.resetSessionToolState();
         app.session_id = session;
@@ -4757,13 +4771,13 @@ pub const App = struct {
     }
 
     fn initBorrowedSessionDir(app: *App) !void {
-        const state_dir = app.stateRoot();
-        if (state_dir.len == 0) return error.NoHome;
+        const sessions_dir = app.sessionsRoot();
+        if (sessions_dir.len == 0) return error.NoHome;
 
         const cwd = try @import("metacodes-internal").util.fs.getCwd(app.allocator);
         defer app.allocator.free(cwd);
 
-        const dir = try transcript.sessionDir(app.allocator, .{ .path = state_dir }, cwd, app.session_id);
+        const dir = try transcript.sessionDir(app.allocator, .{ .path = sessions_dir }, cwd, app.session_id);
         errdefer app.allocator.free(dir);
         try @import("metacodes-internal").util.fs.mkdirParents(dir);
         if (app.borrowed_session_dir) |prev| app.allocator.free(prev);
@@ -4772,20 +4786,49 @@ pub const App = struct {
     }
 
     fn initTranscriptWriter(app: *App) !void {
-        const state_dir = app.stateRoot();
-        if (state_dir.len == 0) return error.NoHome;
+        const sessions_dir = app.sessionsRoot();
+        if (sessions_dir.len == 0) return error.NoHome;
 
         const cwd = try @import("metacodes-internal").util.fs.getCwd(app.allocator);
         defer app.allocator.free(cwd);
 
+        const session_dir = try transcript.sessionDir(app.allocator, .{ .path = sessions_dir }, cwd, app.session_id);
+        defer app.allocator.free(session_dir);
+        transcript.checkWritableFormat(session_dir, app.allocator) catch |err| {
+            if (err == error.UnsupportedTranscriptFormat) {
+                if (app.transcript_format_unsupported) |prev| app.allocator.free(prev);
+                app.transcript_format_unsupported = blk: {
+                    const info: transcript.FormatInfo = transcript.readFormatInfo(session_dir, app.allocator) catch .{ .format_version = transcript.FORMAT_VERSION + 1 };
+                    defer info.deinit(app.allocator);
+                    break :blk transcript.formatUnsupportedDiagnostic(app.allocator, info) catch null;
+                };
+            } else if (err == error.MetaTooLarge or err == error.InvalidMeta or err == error.OpenFailed or err == error.ReadFailed) {
+                app.transcript_meta_error = err;
+            }
+            return err;
+        };
+
         var holder: @import("metacodes-internal").core.session_lock.LockHolder = .none;
-        const w = transcript.Writer.initWithHolder(app.allocator, cwd, .{ .path = state_dir }, app.activeModel(), app.session_id, &holder) catch |err| {
+        const w = transcript.Writer.initWithHolder(app.allocator, cwd, .{ .path = sessions_dir }, app.activeModel(), app.session_id, &holder) catch |err| {
             if (err == error.SessionAlreadyOpen) app.transcript_conflict = holder;
+            if (err == error.UnsupportedTranscriptFormat) {
+                if (app.transcript_format_unsupported) |prev| app.allocator.free(prev);
+                app.transcript_format_unsupported = blk: {
+                    const info: transcript.FormatInfo = transcript.readFormatInfo(session_dir, app.allocator) catch .{ .format_version = transcript.FORMAT_VERSION + 1 };
+                    defer info.deinit(app.allocator);
+                    break :blk transcript.formatUnsupportedDiagnostic(app.allocator, info) catch null;
+                };
+            } else if (err == error.MetaTooLarge or err == error.InvalidMeta or err == error.OpenFailed or err == error.ReadFailed) {
+                app.transcript_meta_error = err;
+            }
             return err;
         };
         if (app.borrowed_session_dir) |prev| app.allocator.free(prev);
         app.borrowed_session_dir = null;
         app.transcript_conflict = null;
+        if (app.transcript_format_unsupported) |prev| app.allocator.free(prev);
+        app.transcript_format_unsupported = null;
+        app.transcript_meta_error = null;
         app.transcript_writer = w;
         app.publishSessionDir();
     }
@@ -4840,6 +4883,8 @@ pub const App = struct {
     pub fn resumePersistedConversation(app: *App) !ResumedConversation {
         std.debug.assert(app.conversation.len() == 0);
         if (app.transcript_conflict != null) return error.SessionAlreadyOpen;
+        if (app.transcript_format_unsupported != null) return error.UnsupportedTranscriptFormat;
+        if (app.transcript_meta_error) |err| return err;
         const writer = if (app.transcript_writer) |*w| w else return error.NoSessionDir;
         if (!app.hasPersistedTranscript()) return error.TranscriptNotFound;
 
@@ -5617,7 +5662,7 @@ pub const App = struct {
         renamed: []const u8,
     };
 
-    /// 每轮 run 装配前调一次(`session_service.buildRunOptions` 是唯一装配点)。
+    /// 每轮 run 装配前调一次。
     ///
     /// 事故 2026-09-22:agent 把自己的 cwd 改名后,记录的字符串失效,之后每次 Bash 都在
     /// 子进程里 chdir 失败,模型在 exit 127 里空转到 400 轮上限。子进程报告通道让那次失败
@@ -5691,6 +5736,10 @@ pub const App = struct {
     /// which every consumer already treats like a missing $HOME.
     pub fn stateRoot(app: *const App) []const u8 {
         return app.config.state_root;
+    }
+
+    pub fn sessionsRoot(app: *const App) []const u8 {
+        return if (app.config.sessions_root.len > 0) app.config.sessions_root else app.config.state_root;
     }
 
     /// The configured System-One advisor, if any (address-stable for the App's lifetime).

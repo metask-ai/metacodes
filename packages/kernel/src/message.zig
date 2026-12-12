@@ -33,6 +33,7 @@ pub const Block = union(enum) {
     /// 下发回的 `reasoning` item(含 `encrypted_content`)。**不可读、不展示**,
     /// 只为下一次请求原样回传;与 `.thinking`(可展示的思考文本)是两个概念。
     reasoning_item: ReasoningItem,
+    unknown: []const u8,
 
     pub fn deinit(self: Block, allocator: std.mem.Allocator) void {
         switch (self) {
@@ -55,6 +56,7 @@ pub const Block = union(enum) {
                 allocator.free(item.model);
                 allocator.free(item.json);
             },
+            .unknown => |raw| allocator.free(raw),
         }
     }
 
@@ -90,8 +92,14 @@ pub const Block = union(enum) {
                 const json = try dst.dupe(u8, item.json);
                 break :blk Block{ .reasoning_item = .{ .model = model, .json = json } };
             },
+            .unknown => |raw| Block{ .unknown = try dst.dupe(u8, raw) },
         };
     }
+};
+
+pub const BlockExtra = struct {
+    block_index: usize,
+    extra_json: []const u8,
 };
 
 pub const ToolUse = struct {
@@ -137,6 +145,9 @@ pub const Message = struct {
     /// Who wrote the message. Never sent to a provider; persisted in the
     /// transcript, where a record without it loads as `participant`.
     origin: Origin = .participant,
+    unknown_origin: []const u8 = "",
+    extra_json: []const u8 = "",
+    block_extras: []const BlockExtra = &.{},
 
     pub const Origin = enum {
         /// The user or the model.
@@ -148,9 +159,22 @@ pub const Message = struct {
         host,
     };
 
+    pub fn blockExtraJson(self: Message, block_index: usize) ?[]const u8 {
+        for (self.block_extras) |entry| {
+            if (entry.block_index == block_index) return entry.extra_json;
+        }
+        return null;
+    }
+
     pub fn deinit(self: Message, allocator: std.mem.Allocator) void {
         for (self.blocks) |b| b.deinit(allocator);
         allocator.free(self.blocks);
+        if (self.unknown_origin.len > 0) allocator.free(self.unknown_origin);
+        if (self.extra_json.len > 0) allocator.free(self.extra_json);
+        if (self.block_extras.len > 0) {
+            for (self.block_extras) |entry| allocator.free(entry.extra_json);
+            allocator.free(self.block_extras);
+        }
     }
 
     /// 深拷贝本消息(role + 每个 block)到 dst allocator。失败回收已拷部分,不泄漏。
@@ -163,7 +187,33 @@ pub const Message = struct {
             blocks[i] = try b.dupe(dst);
             n = i + 1;
         }
-        return .{ .role = self.role, .blocks = blocks, .delivered = self.delivered, .origin = self.origin };
+        const unknown_origin = if (self.unknown_origin.len > 0) try dst.dupe(u8, self.unknown_origin) else "";
+        errdefer if (unknown_origin.len > 0) dst.free(unknown_origin);
+        const extra_json = if (self.extra_json.len > 0) try dst.dupe(u8, self.extra_json) else "";
+        errdefer if (extra_json.len > 0) dst.free(extra_json);
+        var block_extras: []BlockExtra = &.{};
+        if (self.block_extras.len > 0) {
+            block_extras = try dst.alloc(BlockExtra, self.block_extras.len);
+            errdefer dst.free(block_extras);
+            var copied: usize = 0;
+            errdefer for (block_extras[0..copied]) |entry| dst.free(entry.extra_json);
+            for (self.block_extras, 0..) |entry, i| {
+                block_extras[i] = .{
+                    .block_index = entry.block_index,
+                    .extra_json = try dst.dupe(u8, entry.extra_json),
+                };
+                copied = i + 1;
+            }
+        }
+        return .{
+            .role = self.role,
+            .blocks = blocks,
+            .delivered = self.delivered,
+            .origin = self.origin,
+            .unknown_origin = unknown_origin,
+            .extra_json = extra_json,
+            .block_extras = block_extras,
+        };
     }
 };
 

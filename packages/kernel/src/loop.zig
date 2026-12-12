@@ -303,22 +303,32 @@ fn buildRequest(arena: std.mem.Allocator, options: Options) !types.Request {
 
 pub fn appendHistoryMessage(out: *std.ArrayList(ai.ApiMessage), allocator: std.mem.Allocator, item: message.Message) !void {
     if (!carriesContent(item)) return;
-    const content = try allocator.alloc(ai.ApiContent, item.blocks.len);
+    var count: usize = 0;
+    for (item.blocks) |block| {
+        if (block != .unknown) count += 1;
+    }
+    const content = try allocator.alloc(ai.ApiContent, count);
     errdefer allocator.free(content);
-    for (item.blocks, content) |block, *part| part.* = switch (block) {
-        .text => |text| .{ .text = text },
-        .thinking => |text| .{ .thinking = text },
-        .tool_use => |tool_use| .{ .tool_use = .{ .id = tool_use.id, .name = tool_use.name, .input = tool_use.input } },
-        .tool_result => |result| .{ .tool_result = .{ .tool_use_id = result.tool_use_id, .content = result.content, .is_error = result.is_error } },
-        .image => |image| .{ .image = .{ .media_type = image.media_type, .data = image.data } },
-        .reasoning_item => |item_block| .{ .reasoning_item = .{ .model = item_block.model, .json = item_block.json } },
-    };
+    var idx: usize = 0;
+    for (item.blocks) |block| {
+        if (block == .unknown) continue;
+        content[idx] = switch (block) {
+            .text => |text| .{ .text = text },
+            .thinking => |text| .{ .thinking = text },
+            .tool_use => |tool_use| .{ .tool_use = .{ .id = tool_use.id, .name = tool_use.name, .input = tool_use.input } },
+            .tool_result => |result| .{ .tool_result = .{ .tool_use_id = result.tool_use_id, .content = result.content, .is_error = result.is_error } },
+            .image => |image| .{ .image = .{ .media_type = image.media_type, .data = image.data } },
+            .reasoning_item => |item_block| .{ .reasoning_item = .{ .model = item_block.model, .json = item_block.json } },
+            .unknown => unreachable,
+        };
+        idx += 1;
+    }
     try out.append(allocator, .{ .role = item.role, .content = content });
 }
 
 fn carriesContent(item: message.Message) bool {
     for (item.blocks) |block| switch (block) {
-        .thinking, .reasoning_item => {},
+        .thinking, .reasoning_item, .unknown => {},
         else => return true,
     };
     return false;

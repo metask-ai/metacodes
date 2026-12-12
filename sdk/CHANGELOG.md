@@ -17,6 +17,48 @@ empty `### Migration`.
 
 ### Added
 
+- Sessions with teamwork preview and extended observations enabled deliver
+  `teamwork_snapshot` and `teamwork_event` through the existing callback.
+  Idle polling delivers a starting board even when the interview was skipped.
+  The payloads match the corresponding v1 wire data byte for byte.
+
+- Independent saved-session directory root (ABI v1 revision 34, #1327; see
+  [doc/SAVED_SESSION_CONTRACT.md](../doc/SAVED_SESSION_CONTRACT.md)):
+  - `RuntimeSettingsV1` grows from 120 to 136 bytes by appending `sessions_dir`
+    (`BytesViewV1` at offset 120). When non-empty, saved sessions
+    (`<sessions root>/projects/<cwd hash>/<session id>/`: `meta.json`,
+    `transcript.jsonl`, `session.lock`, `spans.jsonl`, active-run journal, and
+    session `tool-results/` artifacts read by `ReadArtifact`) live under
+    `sessions_dir` while product configuration, credentials, MCP settings,
+    `models.toml`, learned context caps, TinyKG, and memdir remain under
+    `state_dir`. When empty, the library resolves `METACODES_SESSIONS_DIR` and
+    otherwise falls back to the resolved state root.
+  - Zig (`RuntimeSettingsV1.sessions_dir`), Rust (`RuntimeSettingsV1.sessions_dir`),
+    Python (`Runtime(..., sessions_dir=...)`), and Node (`new Runtime({ sessionsDir })`)
+    bindings expose the setting.
+- Saved-session cross-version contract (ABI v1 revision 33; see
+  [doc/SAVED_SESSION_CONTRACT.md](../doc/SAVED_SESSION_CONTRACT.md)):
+  - `RuntimeSettingsV1` replaces its final `reserved[2]` words at offset 104
+    with `writer_product` (`BytesViewV1`, up to
+    `METASK_AGENTCORE_MAX_WRITER_PRODUCT_BYTES_V1` = 128 bytes of UTF-8 without
+    control characters; defaults to `"metacodes-agentcore"` when empty),
+    recorded in `meta.json` alongside `format_version` (`1`) and
+    `kernel_version`.
+  - `transcript->list_sessions` and `transcript->resolve_session_id` now return
+    `format_version`, `writer_product`, and `kernel_version` on each session
+    entry.
+  - Added `METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED` (`36`),
+    `METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT` (`8`), and
+    `transcript->import_session` error kind `"unsupported_transcript_format"`
+    when attempting to open for writing or import a saved session whose
+    `format_version` exceeds the kernel's supported maximum (`1`), leaving the
+    session directory untouched on disk while listing, read-only message reads,
+    and export remain allowed.
+  - Unknown `meta.json` fields, unknown message/block fields, unknown `origin`
+    values, and unknown block types (`Block.unknown`, checkpoint block tag `8`,
+    checkpoint compatibility marker `11`) are preserved verbatim across append,
+    compaction, `rewind_to_user_message` rewrites, and checkpoint export/restore
+    while filtered out of provider requests.
 - `SessionRestoreConfigV1.run_control_flags` (offset 32, from a reserved
   word; the struct stays 64 bytes) chooses a restored Session's
   `RUN_CONTROL_*` run controls, for `restore` and for `initialize` with
@@ -162,9 +204,35 @@ empty `### Migration`.
   accepts, keeps its learned limit; before, every rejection on such a model
   was answered from scratch. This fix leaves the ABI layout unchanged
   (#1296).
+- A Session with no `RuntimeSettingsV1.state_dir` keeps its per-Session files
+  (tool-output artifacts, run journal, team, agents, memdir, user `AGENTS.md`)
+  under `METACODES_HOME` when the process root was resolved from that variable,
+  and under `<workspace_home>/.metacodes` otherwise (#1291). Before this change
+  they went to `<workspace_home>/.metacodes` even with `METACODES_HOME` set. A
+  `METACODES_HOME` that the process cannot resolve (a relative path, or a
+  Windows verbatim path) refuses session creation and restore with
+  `STATUS_INVALID_STATE`, and the message names `METACODES_HOME`; it no longer
+  falls back silently.
 
 ### Migration
 
+- **ABI v1 revision 34:** Rebuild against the updated header and SDK bindings
+  (`METASK_AGENTCORE_ABI_REVISION == 34`). `RuntimeSettingsV1` grows from 120 to
+  136 bytes by appending `sessions_dir` (`BytesViewV1` at offset 120). Update
+  `RuntimeSettingsV1.struct_size` to `sizeof(metask_agentcore_runtime_settings_v1)`
+  (`136`); a zero-filled `sessions_dir` resolves `METACODES_SESSIONS_DIR` and
+  otherwise falls back to the resolved state root. A revision-33 library rejects
+  a revision-34 Host at discovery and rejects a 136-byte `RuntimeSettingsV1`.
+- **ABI v1 revision 33:** Rebuild against the updated header and SDK bindings
+  (`METASK_AGENTCORE_ABI_REVISION == 33`). A revision-32 library rejects a
+  revision-33 Host at discovery (and rejects non-zero `writer_product` as a
+  reserved word). `RuntimeSettingsV1` stays 120 bytes and replaces
+  `reserved[2]` at offset 104 with `writer_product` (a zero-filled
+  `BytesViewV1` selects the default `"metacodes-agentcore"`). Handle the new
+  status `METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED` (`36`) and
+  transcript error `METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT` (`8`)
+  with an upgrade prompt when opening or importing a session written by a newer
+  `format_version`.
 - ABI revision 32. Revision 31 shipped in 0.21.0 and 0.21.1, and a library
   of either rejects a revision-32 Host at discovery: `abi_revision` is 32 in
   the header (`METASK_AGENTCORE_ABI_REVISION`), the Zig, Rust, Python and Node
@@ -237,6 +305,13 @@ empty `### Migration`.
   needs the Visual C++ Redistributable on the machine or its own copy of the
   DLL. An npm user keeps installing `@metask-labs/agentcore`; the Node
   process loads the same DLL, so the same requirement holds for it (#1341).
+- A Host that sets `METACODES_HOME` and no `RuntimeSettingsV1.state_dir` finds
+  its per-Session files under `METACODES_HOME` after this release. Files it
+  wrote earlier under `<workspace_home>/.metacodes` are not read. To keep the
+  old location, set `RuntimeSettingsV1.state_dir` to `<workspace_home>/.metacodes`.
+- A Host whose `METACODES_HOME` is relative, or a Windows verbatim path, and
+  that sets no `state_dir`, gets `STATUS_INVALID_STATE` from session creation
+  and restore. Make the variable an absolute, plain path, or set `state_dir`.
 
 ## 0.21.1 — 2026-12-09
 

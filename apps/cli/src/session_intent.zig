@@ -1,8 +1,5 @@
 //! **U11:中立输入意图(issue #3)** —— 所有前端的 raw input 在此归一为 typed
-//! InputIntent。纯解析:无 *App、无 IO、无分配;canonical 管线的第一段:
-//!
-//!   raw input → parse → InputIntent → SessionService.dispatch(validate→
-//!   prepare→commit→run 计划)→ 宿主提交 run / 渲染 outcome
+//! InputIntent。纯解析:无 *App、无 IO、无分配。
 //!
 //! 解析优先级 = loop.zig 既有顺序契约:**内建命令先于同名 Skill**(因而 Skill
 //! 不能劫持 /review、/commit 等产品路由);`!` 前缀 = shell;其余 = prompt。
@@ -11,7 +8,7 @@
 const std = @import("std");
 
 /// 内建动词表(loop.zig 按它生成的 Verb 穷举派发;新增命令必须先登记于此)。
-/// 分类只描述"谁负责":`.service` 走 SessionService.dispatch(全前端等价),
+/// 分类只描述"谁负责":`.service` 由宿主处理会话命令,
 /// `.local` 是纯展示/终端专属(渲染归各 UI;web/daemon 对 .local 报 unsupported)。
 pub const VerbClass = enum { service, local };
 

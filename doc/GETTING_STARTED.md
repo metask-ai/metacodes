@@ -62,18 +62,15 @@ prints the last 40 lines of that log, and `--verbose` shows the whole build.
 metacodes update
 ```
 
-This brings the install up to date from where it came from. A release install
-moves to the latest published release, downloaded from the same place it came
-from: GitHub Releases unless a mirror was named. A mirror named with
-`install.sh --release-base` (or `update --release-base`) is recorded and used
-again; the CloudBase installer
-(`https://metacode.metask-ai.com/metacodes/install.sh`) records CloudBase this
-way. `update --release-base` reads either GitHub's releases-page layout or
-CloudBase's `latest.txt` layout; `install.sh --release-base` downloads only
-from the releases-page layout (`/latest`, `/download/<tag>/`), and with an
-archive only records the base. A development install is
-rebuilt from the checkout that built it; `--pull` fast-forwards that checkout
-first.
+This brings the install up to date from CloudBase
+(`https://metacode.metask-ai.com/metacodes`), whatever it was installed from:
+the latest published release moves in, and a development install (`install.sh
+--dev`) is replaced by that release. The way back to a development build is
+printed by the update: `sh <checkout>/scripts/install.sh --dev`. `update
+--release-base` names another base for one run (GitHub's releases page, or a
+CloudBase `latest.txt` layout) and records nothing. There is no fallback to
+GitHub when CloudBase is unreachable or behind; `--pull` is refused, because a
+checkout is rebuilt by its own `install.sh --dev`.
 
 - **What it keeps.** The prefix, the state root, the launcher and the SDK all
   stay as they are.
@@ -118,8 +115,8 @@ Rerunning `scripts/install.sh` or `scripts/install.ps1` over it moves that
 state (config, sign-in, `.env`, sessions, the TinyKG memory store,
 `models.toml`) into `~/.metacodes` and switches to it. When `~/.metacodes`
 already holds another sign-in, configuration or sessions, for example an
-older development build's, the install stays on `<prefix>/state` and
-touches neither directory; when the move fails part way, it is undone and
+older development build's, the install stays on `<prefix>/state` and moves
+nothing; when the move fails part way, it is undone and
 the install stays there too. `metacodes update` does not switch, so an install
 upgraded only with it stays on `<prefix>/state`; whether the two should
 agree is open in [#1238](https://github.com/metask-ai/metacodes/issues/1238).

@@ -108,11 +108,13 @@ pub const RewindError = error{
 /// model's tool output, not the user's words.
 pub fn isUserPrompt(m: msg.Message) bool {
     if (m.role != .user or m.origin != .participant or m.blocks.len == 0) return false;
+    var has_prompt_content = false;
     for (m.blocks) |b| switch (b) {
-        .text, .image => {},
+        .text, .image => has_prompt_content = true,
+        .unknown => {},
         .tool_use, .tool_result, .thinking, .reasoning_item => return false,
     };
-    return true;
+    return has_prompt_content;
 }
 
 pub const Conversation = struct {
@@ -630,6 +632,7 @@ pub const Conversation = struct {
                 // 加密推理续传项:按 token 计费而非密文字节(同 IMAGE_TOKEN_ESTIMATE
                 // 的取向),保守高估,与 agent_loop.estimateMessageTokens 同口径。
                 .reasoning_item => total += REASONING_ITEM_TOKEN_ESTIMATE,
+                .unknown => {},
             };
         }
         return total;
@@ -646,6 +649,7 @@ pub const Conversation = struct {
         for (self.messages.items[anchor.msg_count..]) |message| {
             total += 8;
             for (message.blocks) |block| {
+                if (block == .unknown) continue;
                 total += 12;
                 switch (block) {
                     .text => |text| total += estimateTokens(text),
@@ -657,6 +661,7 @@ pub const Conversation = struct {
                     .thinking => {},
                     .image => total += IMAGE_TOKEN_ESTIMATE,
                     .reasoning_item => total += REASONING_ITEM_TOKEN_ESTIMATE,
+                    .unknown => unreachable,
                 }
             }
         }
@@ -951,7 +956,7 @@ pub const Conversation = struct {
     /// Mirrors buildApiMessages: thinking blocks are never sent, so an
     /// assistant message made only of them is invisible to the provider.
     fn assistantIsProviderVisible(m: msg.Message) bool {
-        for (m.blocks) |b| if (b != .thinking) return true;
+        for (m.blocks) |b| if (b != .thinking and b != .unknown) return true;
         return false;
     }
 
@@ -1015,6 +1020,7 @@ pub const Conversation = struct {
             .tool_use_id = tr.tool_use_id,
             .content = content,
             .is_error = tr.is_error,
+            .delivered = tr.delivered,
         } };
         self.shrink_epoch +%= 1;
         self.noteShrinkAtLocked(message_index);
@@ -1045,6 +1051,13 @@ fn compactBoundaryForItems(items: []const msg.Message, keep_n: usize) usize {
 
 fn messageEql(a: msg.Message, b: msg.Message) bool {
     if (a.role != b.role) return false;
+    if (a.origin != b.origin) return false;
+    if (!std.mem.eql(u8, a.unknown_origin, b.unknown_origin)) return false;
+    if (!std.mem.eql(u8, a.extra_json, b.extra_json)) return false;
+    if (a.block_extras.len != b.block_extras.len) return false;
+    for (a.block_extras, b.block_extras) |ae, be| {
+        if (ae.block_index != be.block_index or !std.mem.eql(u8, ae.extra_json, be.extra_json)) return false;
+    }
     if (a.blocks.len != b.blocks.len) return false;
     for (a.blocks, b.blocks) |ab, bb| {
         if (!blockEql(ab, bb)) return false;
@@ -1069,6 +1082,7 @@ fn blockEql(a: msg.Block, b: msg.Block) bool {
             std.mem.eql(u8, img.data, b.image.data),
         .reasoning_item => |item| std.mem.eql(u8, item.model, b.reasoning_item.model) and
             std.mem.eql(u8, item.json, b.reasoning_item.json),
+        .unknown => |raw| std.mem.eql(u8, raw, b.unknown),
     };
 }
 
@@ -1835,6 +1849,27 @@ fn appendEditFixture(a: std.mem.Allocator, conv: *Conversation) !void {
     try conv.appendText(.assistant, "second reply");
     try conv.appendText(.user, "third prompt");
     try conv.appendText(.assistant, "third reply");
+}
+
+test "U11: /retry 回卷穿过 compact_boundary → boundary 钳制,重发的 user 仍在活跃窗口" {
+    var conversation = Conversation.init(std.testing.allocator);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "q1");
+    try conversation.appendText(.assistant, "a1");
+    try conversation.appendText(.user, "q2");
+    try conversation.appendText(.assistant, "tool churn 1");
+    try conversation.appendText(.assistant, "tool churn 2");
+    try conversation.restoreCompactState(4, "summary of q1..churn");
+
+    try conversation.rollbackToLastUser();
+    try std.testing.expectEqual(@as(usize, 3), conversation.len());
+    const active = conversation.activeMessages();
+    try std.testing.expectEqual(@as(usize, 1), active.len);
+    try std.testing.expectEqualStrings("q2", active[0].blocks[0].text);
+
+    try conversation.appendText(.assistant, "new answer");
+    try std.testing.expectEqual(@as(usize, 2), conversation.activeMessages().len);
+    try std.testing.expectEqualStrings("new answer", conversation.activeMessages()[1].blocks[0].text);
 }
 
 test "replaceUserMessage (issue #432): active context = messages before the position + the edited message" {

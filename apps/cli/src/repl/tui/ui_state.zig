@@ -9,7 +9,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const complete = @import("../complete.zig");
-const types = @import("metacodes-internal").types;
+const PermissionMode = @import("agentcore-sdk").protocol.PermissionMode;
 
 /// 回合阶段(#330:widget 生命周期的唯一驱动)。一个阶段实例 = 一次输入读取(`input`)
 /// 或一次回复/等待(`generating`);两次之间是 `idle`(固定区不在屏上,没有任何 widget)。
@@ -75,7 +75,7 @@ pub const ToolsState = struct {
 
 /// footer 数据快照(收口跨线程裸读:usage/mode 经 .usage 事件进这里,footer 投影只读本字段)。
 pub const FooterState = struct {
-    mode: types.PermissionMode = .default,
+    mode: PermissionMode = .default,
     input_tokens: u64 = 0,
     output_tokens: u64 = 0,
     cost_usd: f64 = 0,

@@ -35,6 +35,7 @@ const pfs = platform.fs;
 const sync = platform.sync;
 
 pub const env_variable = "METACODES_HOME";
+pub const sessions_env_variable = "METACODES_SESSIONS_DIR";
 pub const manifest_relative_path = "etc/metacodes/install.json";
 pub const manifest_schema = "metacodes-install-v1";
 const default_dir_name = ".metacodes";
@@ -74,6 +75,36 @@ pub const Resolved = struct {
     source: Source,
 };
 
+pub const SessionRootSource = enum {
+    flag,
+    env,
+    state_root,
+
+    pub fn label(source: SessionRootSource) []const u8 {
+        return switch (source) {
+            .flag => "flag",
+            .env => "env",
+            .state_root => "state_root",
+        };
+    }
+};
+
+pub const ResolvedSessionRoot = struct {
+    path: []const u8,
+    source: SessionRootSource,
+};
+
+pub const SessionInputs = struct {
+    flag: ?[]const u8 = null,
+    env: ?[]const u8 = null,
+    state_inputs: Inputs = .{},
+};
+
+pub const AdoptError = Error || error{
+    StateRootAlreadyResolved,
+    SessionsRootAlreadyResolved,
+};
+
 pub const Error = error{
     /// `--state-dir` / `METACODES_HOME` / a manifest root that is not absolute.
     StateRootNotAbsolute,
@@ -102,6 +133,19 @@ pub const Inputs = struct {
 pub fn resolveFrom(inputs: Inputs, buf: []u8) Error!Resolved {
     const resolved = try resolveRaw(inputs, buf);
     return .{ .path = trimTrailingSeparators(try plain(resolved.path)), .source = resolved.source };
+}
+
+pub fn resolveSessionsFrom(inputs: SessionInputs, buf: []u8) Error!ResolvedSessionRoot {
+    if (nonEmpty(inputs.flag)) |dir| {
+        const path = trimTrailingSeparators(try absoluteInto(dir, buf));
+        return .{ .path = path, .source = .flag };
+    }
+    if (nonEmpty(inputs.env)) |dir| {
+        const path = trimTrailingSeparators(try absoluteInto(dir, buf));
+        return .{ .path = path, .source = .env };
+    }
+    const state = try resolveFrom(inputs.state_inputs, buf);
+    return .{ .path = state.path, .source = .state_root };
 }
 
 const RawResolved = struct {
@@ -205,9 +249,13 @@ fn joinZ(buf: []u8, parts: []const []const u8) Error![:0]const u8 {
 
 var flag_override_buf: [std.fs.max_path_bytes]u8 = undefined;
 var flag_override: ?[]const u8 = null;
+var sessions_flag_override_buf: [std.fs.max_path_bytes]u8 = undefined;
+var sessions_flag_override: ?[]const u8 = null;
 var init_mutex: sync.Mutex = .{};
 var resolved_buf: [std.fs.max_path_bytes]u8 = undefined;
 var cached: ?(Error!Resolved) = null;
+var resolved_sessions_buf: [std.fs.max_path_bytes]u8 = undefined;
+var cached_sessions: ?(Error!ResolvedSessionRoot) = null;
 
 /// Records `--state-dir`. Must run before the first `resolve()`/`get()`;
 /// `dir` must already be absolute (the CLI resolves it against the cwd).
@@ -215,19 +263,67 @@ pub fn setFlagOverride(dir: []const u8) Error!void {
     _ = init_mutex.lock();
     defer _ = init_mutex.unlock();
     std.debug.assert(cached == null);
-    flag_override = try absoluteInto(dir, &flag_override_buf);
+    flag_override = trimTrailingSeparators(try absoluteInto(dir, &flag_override_buf));
+}
+
+pub fn setSessionsFlagOverride(dir: []const u8) Error!void {
+    _ = init_mutex.lock();
+    defer _ = init_mutex.unlock();
+    std.debug.assert(cached_sessions == null);
+    sessions_flag_override = trimTrailingSeparators(try absoluteInto(dir, &sessions_flag_override_buf));
 }
 
 pub fn adoptFlagOverride(dir: []const u8) (Error || error{AlreadyResolved})!void {
+    adoptFlagOverrides(dir, "") catch |err| return switch (err) {
+        error.StateRootAlreadyResolved, error.SessionsRootAlreadyResolved => error.AlreadyResolved,
+        else => |e| e,
+    };
+}
+
+pub fn adoptSessionsFlagOverride(dir: []const u8) (Error || error{AlreadyResolved})!void {
+    adoptFlagOverrides("", dir) catch |err| return switch (err) {
+        error.StateRootAlreadyResolved, error.SessionsRootAlreadyResolved => error.AlreadyResolved,
+        else => |e| e,
+    };
+}
+
+pub fn adoptFlagOverrides(state_dir: []const u8, sessions_dir: []const u8) AdoptError!void {
     _ = init_mutex.lock();
     defer _ = init_mutex.unlock();
-    if (cached) |result| {
-        const resolved = result catch return error.AlreadyResolved;
-        var plain_buf: [std.fs.max_path_bytes]u8 = undefined;
-        if (std.mem.eql(u8, resolved.path, try absoluteInto(dir, &plain_buf))) return;
-        return error.AlreadyResolved;
+    var state_tmp: [std.fs.max_path_bytes]u8 = undefined;
+    var sessions_tmp: [std.fs.max_path_bytes]u8 = undefined;
+    const state_plain: ?[]const u8 = if (state_dir.len != 0)
+        trimTrailingSeparators(try absoluteInto(state_dir, &state_tmp))
+    else
+        null;
+    const sessions_plain: ?[]const u8 = if (sessions_dir.len != 0)
+        trimTrailingSeparators(try absoluteInto(sessions_dir, &sessions_tmp))
+    else
+        null;
+    if (state_plain) |plain_state| {
+        if (cached) |result| {
+            const resolved = result catch return error.StateRootAlreadyResolved;
+            if (!std.mem.eql(u8, resolved.path, plain_state)) return error.StateRootAlreadyResolved;
+        }
     }
-    flag_override = try absoluteInto(dir, &flag_override_buf);
+    if (sessions_plain) |plain_sessions| {
+        if (cached_sessions) |result| {
+            const resolved = result catch return error.SessionsRootAlreadyResolved;
+            if (!std.mem.eql(u8, resolved.path, plain_sessions)) return error.SessionsRootAlreadyResolved;
+        }
+    }
+    if (state_plain) |plain_state| {
+        if (cached == null) {
+            @memcpy(flag_override_buf[0..plain_state.len], plain_state);
+            flag_override = flag_override_buf[0..plain_state.len];
+        }
+    }
+    if (sessions_plain) |plain_sessions| {
+        if (cached_sessions == null) {
+            @memcpy(sessions_flag_override_buf[0..plain_sessions.len], plain_sessions);
+            sessions_flag_override = sessions_flag_override_buf[0..plain_sessions.len];
+        }
+    }
 }
 
 pub fn resetForTest() void {
@@ -235,13 +331,11 @@ pub fn resetForTest() void {
     defer _ = init_mutex.unlock();
     flag_override = null;
     cached = null;
+    sessions_flag_override = null;
+    cached_sessions = null;
 }
 
-/// The process's state root, resolved once and cached (errors included).
-/// Host entry points only (apps/cli/src/main.zig); see the module comment.
-pub fn resolve() Error!Resolved {
-    _ = init_mutex.lock();
-    defer _ = init_mutex.unlock();
+fn resolveStateLocked() Error!Resolved {
     if (cached) |result| return result;
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const result = resolveFrom(.{
@@ -254,6 +348,34 @@ pub fn resolve() Error!Resolved {
     return result;
 }
 
+/// The process's state root, resolved once and cached (errors included).
+/// Host entry points only (apps/cli/src/main.zig); see the module comment.
+pub fn resolve() Error!Resolved {
+    _ = init_mutex.lock();
+    defer _ = init_mutex.unlock();
+    return resolveStateLocked();
+}
+
+pub fn resolveSessionsRoot() Error!ResolvedSessionRoot {
+    _ = init_mutex.lock();
+    defer _ = init_mutex.unlock();
+    if (cached_sessions) |result| return result;
+    const result: Error!ResolvedSessionRoot = blk: {
+        if (nonEmpty(sessions_flag_override)) |dir| {
+            const path = trimTrailingSeparators(absoluteInto(dir, &resolved_sessions_buf) catch |err| break :blk err);
+            break :blk .{ .path = path, .source = .flag };
+        }
+        if (nonEmpty(sessionsEnvValue())) |dir| {
+            const path = trimTrailingSeparators(absoluteInto(dir, &resolved_sessions_buf) catch |err| break :blk err);
+            break :blk .{ .path = path, .source = .env };
+        }
+        const state = resolveStateLocked() catch |err| break :blk err;
+        break :blk .{ .path = state.path, .source = .state_root };
+    };
+    cached_sessions = result;
+    return result;
+}
+
 /// `<home>/.metacodes`, owned by the caller. For hosts that configure a home
 /// but no state root.
 pub fn legacyDefault(allocator: std.mem.Allocator, home: []const u8) error{OutOfMemory}![]u8 {
@@ -262,6 +384,10 @@ pub fn legacyDefault(allocator: std.mem.Allocator, home: []const u8) error{OutOf
 
 fn envValue() ?[]const u8 {
     return platform.paths.metacodesHomeEnv();
+}
+
+fn sessionsEnvValue() ?[]const u8 {
+    return platform.paths.metacodesSessionsDirEnv();
 }
 
 // ── tests ──────────────────────────────────────────────────────────────────
@@ -412,4 +538,70 @@ test "Windows: adoptFlagOverride accepts the verbatim spelling of the root the p
 test "prefixOf is the executable's grandparent" {
     try std.testing.expectEqualStrings("/opt/mc", prefixOf("/opt/mc/bin/metacodes").?);
     try std.testing.expectEqual(@as(?[]const u8, null), prefixOf("metacodes"));
+}
+
+test "sessions root precedence: flag beats env beats state_root; invalid explicit path fails closed" {
+    if (is_windows) return error.SkipZigTest;
+    var install: TestInstall = .{ .tmp = undefined };
+    try install.init();
+    defer install.tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+
+    const fallback = try resolveSessionsFrom(.{
+        .state_inputs = .{ .flag = "/state/root/", .exe_path = install.exe, .home = "/home/u" },
+    }, &buf);
+    try std.testing.expectEqualStrings("/state/root", fallback.path);
+    try std.testing.expectEqual(SessionRootSource.state_root, fallback.source);
+
+    const from_env = try resolveSessionsFrom(.{
+        .env = "/env/sessions/",
+        .state_inputs = .{ .flag = "/state/root", .exe_path = install.exe, .home = "/home/u" },
+    }, &buf);
+    try std.testing.expectEqualStrings("/env/sessions", from_env.path);
+    try std.testing.expectEqual(SessionRootSource.env, from_env.source);
+
+    const from_flag = try resolveSessionsFrom(.{
+        .flag = "/flag/sessions//",
+        .env = "/env/sessions",
+        .state_inputs = .{ .flag = "/state/root", .exe_path = install.exe, .home = "/home/u" },
+    }, &buf);
+    try std.testing.expectEqualStrings("/flag/sessions", from_flag.path);
+    try std.testing.expectEqual(SessionRootSource.flag, from_flag.source);
+
+    const empty_env = try resolveSessionsFrom(.{
+        .env = "",
+        .state_inputs = .{ .flag = "/state/root", .exe_path = install.exe, .home = "/home/u" },
+    }, &buf);
+    try std.testing.expectEqualStrings("/state/root", empty_env.path);
+    try std.testing.expectEqual(SessionRootSource.state_root, empty_env.source);
+
+    try std.testing.expectError(error.StateRootNotAbsolute, resolveSessionsFrom(.{
+        .flag = "rel/sessions",
+        .state_inputs = .{ .flag = "/state/root" },
+    }, &buf));
+    try std.testing.expectError(error.StateRootNotAbsolute, resolveSessionsFrom(.{
+        .env = "rel/sessions",
+        .state_inputs = .{ .flag = "/state/root" },
+    }, &buf));
+    try std.testing.expectError(error.StateRootVerbatimUnsupported, resolveSessionsFrom(.{
+        .flag = "\\\\?\\Volume{0b3d8a4e-0000-0000-0000-100000000000}\\sessions",
+        .state_inputs = .{ .flag = "/state/root" },
+    }, &buf));
+}
+
+test "adoptFlagOverrides validates state and sessions roots atomically" {
+    if (is_windows) return error.SkipZigTest;
+    resetForTest();
+    defer resetForTest();
+
+    try setSessionsFlagOverride("/sessions/one/");
+    const resolved_sessions = try resolveSessionsRoot();
+    try std.testing.expectEqualStrings("/sessions/one", resolved_sessions.path);
+    try std.testing.expectEqual(SessionRootSource.flag, resolved_sessions.source);
+
+    try std.testing.expectError(error.SessionsRootAlreadyResolved, adoptFlagOverrides("/state/new", "/sessions/two"));
+    try adoptFlagOverrides("/state/accepted/", "/sessions/one/");
+    try std.testing.expectEqualStrings("/state/accepted", (try resolve()).path);
+
+    try std.testing.expectError(error.StateRootAlreadyResolved, adoptFlagOverrides("/state/other", "/sessions/one"));
 }

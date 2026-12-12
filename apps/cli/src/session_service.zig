@@ -21,40 +21,9 @@ const model_command = @import("repl/model_command.zig");
 const theme_mod = @import("repl/tui/theme.zig");
 const session_theme = @import("repl/tui/session_theme.zig");
 const session_intent = @import("session_intent.zig");
-const agent_loop = @import("metacodes-internal").core.agent_loop;
 const hosted_session = @import("metacodes-internal").core.hosted_session;
 const conversation_mod = @import("metacodes-internal").core.conversation;
 const permission_mode = @import("metacodes-internal").permission.mode;
-const util_json = @import("metacodes-base").util.json;
-const util_time = @import("metacodes-base").util.time;
-const log = @import("metacodes-base").util.log;
-const swarm_tools = @import("metacodes-internal").swarm.tools;
-
-/// Teammates' replies and notices waiting in the swarm lead's inbox, for a
-/// driver that idles between messages (issue #277). The REPL reads the inbox
-/// at its own turn boundary; web and daemon read it through this while idle,
-/// so a teammate's answer starts the lead's next turn instead of waiting
-/// unread until the user writes again.
-pub const LeadMail = struct {
-    /// The inbox is a locked file: read it at most this often.
-    pub const POLL_MS: util_time.Millis = 500;
-
-    last_poll_ms: util_time.Millis = 0,
-
-    /// The lead's next input (owned by `allocator`), or null: no team,
-    /// nothing new, or too soon since the last look. Mail it returns is
-    /// marked read.
-    pub fn take(self: *LeadMail, app: *app_mod.App, allocator: std.mem.Allocator) ?[]u8 {
-        if (!app.swarm.hasTeam()) return null;
-        const now = util_time.nowMs();
-        if (now - self.last_poll_ms < POLL_MS) return null;
-        self.last_poll_ms = now;
-        return swarm_tools.pollLeadInbox(allocator, &app.swarm) catch |err| {
-            log.warn("swarm", "lead inbox unreadable: {s}", .{@errorName(err)});
-            return null;
-        };
-    }
-};
 
 pub const CommandOutcome = struct {
     kind: Kind,
@@ -69,8 +38,6 @@ pub const CommandOutcome = struct {
         theme_changed,
         reasoning_changed,
         compacted,
-        /// `!cmd` 已执行且输出追加进对话上下文（U11）。
-        shell_ran,
         /// 非本命令面负责（纯展示命令 / 未知动词）→ caller 自渲染/兜底。
         unhandled,
         /// 已处理但无状态变更（如缺参提示）。
@@ -92,7 +59,7 @@ pub const CommandOutcome = struct {
     };
 
     /// 渲染人类可读消息到 **caller 的 buf**（per-call，非共享 scratch）。返回 buf 子切片或静态串。
-    /// 各 UI（loop.zig / web execCommand）都调此 → 消息不再 loop/web 各写一份。
+    /// 各 UI（loop.zig / web execConfigCommand）都调此 → 消息不再 loop/web 各写一份。
     pub fn render(self: CommandOutcome, buf: []u8) []const u8 {
         return switch (self.data) {
             .none => switch (self.kind) {
@@ -235,7 +202,7 @@ pub const SessionService = struct {
     /// `disableAutoMode`; PermissionContext.modeAllowed), or null when `mode` may be
     /// set. Changes nothing. Every mode switch on every surface goes through
     /// `setPermMode`, which asks this first; the web/daemon message asks it before
-    /// applying anything else (web/session.zig startSubmission).
+    /// applying anything else (web/session.zig startAbiSubmission).
     pub fn checkPermMode(self: *SessionService, mode: types.PermissionMode) ?CommandOutcome {
         if (self.app.permission_ctx.modeAllowed(mode)) return null;
         return .{ .kind = .err, .ok = false, .data = .{ .text = permission_mode.disabledReason(mode) } };
@@ -282,15 +249,6 @@ pub const SessionService = struct {
         };
         return .{ .kind = .theme_changed, .ok = true, .data = .{ .theme = .{ .variant = variant, .persisted = persisted } } };
     }
-
-    // ── U11 扩展方法(实现于文件下方;同一 driver 线程契约)──
-    pub const dispatch = dispatchIntent;
-    pub const submitPrompt = submitPromptImpl;
-    pub const submitMacro = submitMacroImpl;
-    pub const prepareRetry = prepareRetryImpl;
-    pub const prepareEdit = prepareEditImpl;
-    pub const shellExec = shellExecImpl;
-    const shellDispatch = shellDispatchImpl;
 };
 
 // ============================================================================
@@ -373,21 +331,6 @@ pub fn parseShellRecord(text: []const u8) ?ShellRecord {
     return .{ .command = rest[0..nl], .result = rest[nl + 1 ..] };
 }
 
-/// run 计划:dispatch 完成全部 validate/prepare/commit(含 conversation append)后,
-/// 告知宿主"现在提交一轮 run"。失败的 preflight 绝不产生 RunPlan,也绝不 append——
-/// 保证 "failed preflight must not mutate Conversation or consume a run id"。
-pub const RunPlan = struct {
-    kind: Kind,
-    pub const Kind = enum {
-        user_prompt,
-        injected_macro,
-        retry,
-        /// `/edit <n> <text>` (issue #432): user message n was replaced by
-        /// `text` and everything after it dropped; the run answers `text`.
-        edited_prompt,
-    };
-};
-
 /// The two arguments of `/edit <n> <text>`, borrowed from the raw args.
 pub const EditArgs = struct {
     position: conversation_mod.MessagePosition,
@@ -406,42 +349,6 @@ pub const EditArgs = struct {
 
 pub const EDIT_USAGE = "usage: /edit <message number> <new text> (`/edit` alone lists the messages you can edit)";
 
-/// `/edit` without arguments: one line per message the user wrote, with the
-/// number `/edit` takes and the start of its first line. A message behind the
-/// compact boundary is listed as compacted: it cannot be edited.
-pub fn writeEditableMessages(w: *std.Io.Writer, conversation: *const conversation_mod.Conversation) std.Io.Writer.Error!void {
-    const PREVIEW_BYTES = 72;
-    const active_start = conversation.activeStart();
-    var listed: usize = 0;
-    for (conversation.messages.items, 0..) |m, i| {
-        if (!conversation_mod.isUserPrompt(m)) continue;
-        listed += 1;
-        var text: []const u8 = "";
-        var images: usize = 0;
-        for (m.blocks) |b| switch (b) {
-            .text => |t| if (text.len == 0) {
-                text = t;
-            },
-            .image => images += 1,
-            else => {},
-        };
-        const body = std.mem.trim(u8, text, " \t\r\n");
-        const first_line = std.mem.trimEnd(u8, body[0 .. std.mem.indexOfScalar(u8, body, '\n') orelse body.len], " \t\r");
-        const end = @import("metacodes-base").util.utf8.prefixEnd(first_line, PREVIEW_BYTES);
-        const more = end < first_line.len or first_line.len < body.len;
-        try w.print("  {d: >4}  {s}{s}", .{ i + 1, first_line[0..end], if (more) " …" else "" });
-        if (images > 0) try w.print(" [{d} image{s}]", .{ images, if (images == 1) "" else "s" });
-        if (i < active_start) try w.writeAll("  (compacted; cannot be edited)");
-        try w.writeByte('\n');
-    }
-    if (listed == 0) {
-        try w.writeAll("No messages of yours to edit yet.\n");
-    } else {
-        try w.writeAll(EDIT_USAGE);
-        try w.writeByte('\n');
-    }
-}
-
 /// What a refused `/edit` says, on every surface.
 pub fn editRefusal(err: (EditArgs.ParseError || conversation_mod.RewindError)) []const u8 {
     return switch (err) {
@@ -453,254 +360,26 @@ pub fn editRefusal(err: (EditArgs.ParseError || conversation_mod.RewindError)) [
     };
 }
 
-/// dispatch 结果:结构化 outcome(渲染归各 UI)+ 可选 run 计划(宿主用自己的
-/// backend/装饰器提交,经 buildRunOptions 的 canonical Options)。
-pub const Dispatched = struct {
-    outcome: CommandOutcome,
-    run: ?RunPlan = null,
-};
+pub const service_intent = session_intent;
 
-pub fn dispatchIntent(svc: *SessionService, alloc: std.mem.Allocator, intent: session_intent.InputIntent) Dispatched {
+pub fn configOutcome(svc: *SessionService, alloc: std.mem.Allocator, intent: session_intent.InputIntent) CommandOutcome {
     switch (intent) {
-        .empty => return .{ .outcome = .{ .kind = .noop, .ok = true } },
-        .prompt => |text| return svc.submitPrompt(text),
-        .shell => |cmd| return svc.shellDispatch(alloc, cmd),
-        .skill => return .{ .outcome = .{ .kind = .unhandled, .ok = true } },
-        .command => |c| {
-            if (c.class == .local) return .{ .outcome = .{ .kind = .unhandled, .ok = true } };
-            const eql = std.mem.eql;
-            // 无参动词带参 → 拒绝(fail-closed):web/daemon 不静默吞参执行("/compact now"
-            // 不是 /compact);TUI 对无参动词同样报 takes no arguments,两侧一致地"带参不执行"。
-            if (!session_intent.verbSpec(c.id()).takes_args and c.args.len > 0) {
-                return .{ .outcome = .{ .kind = .err, .ok = false, .data = .{ .text = "command takes no arguments" } } };
+        .empty => return .{ .kind = .noop, .ok = true },
+        .shell => |command| if (command.len == 0) return .{ .kind = .noop, .ok = true },
+        .command => |command| {
+            if (command.class == .service) {
+                if (!session_intent.verbSpec(command.id()).takes_args and command.args.len > 0) {
+                    return .{ .kind = .err, .ok = false, .data = .{ .text = "command takes no arguments" } };
+                }
+                return svc.exec(alloc, command.verb, command.args);
             }
-            if (eql(u8, c.verb, "commit")) return svc.submitMacro(COMMIT_PROMPT);
-            if (eql(u8, c.verb, "review")) return svc.submitMacro(REVIEW_PROMPT);
-            if (eql(u8, c.verb, "init")) return svc.submitMacro(INIT_PROMPT);
-            if (eql(u8, c.verb, "retry")) return svc.prepareRetry();
-            if (eql(u8, c.verb, "edit")) return svc.prepareEdit(c.args);
-            return .{ .outcome = svc.exec(alloc, c.verb, c.args) };
         },
+        else => {},
     }
+    return .{ .kind = .unhandled, .ok = true };
 }
 
-/// canonical 单行入口(web/daemon 用):raw → parse → dispatch。
-/// TUI 在 intent 层分流(终端表达命令自渲染),但凡业务路径与此完全同源。
-pub fn execLine(svc: *SessionService, alloc: std.mem.Allocator, raw: []const u8) Dispatched {
-    return dispatchIntent(svc, alloc, session_intent.parse(raw));
-}
-
-pub const service_intent = session_intent; // re-export:宿主取 parse/Intent 类型
-
-// ── SessionService 的 U11 扩展方法(与上方 config-mutation API 同线程契约)──
-
-pub fn submitPromptImpl(self: *SessionService, text: []const u8) Dispatched {
-    if (text.len == 0) return .{ .outcome = .{ .kind = .noop, .ok = true } };
-    self.app.clearActiveSkill();
-    self.app.conversation.appendText(.user, text) catch |e| {
-        return .{ .outcome = .{ .kind = .err, .ok = false, .data = .{ .err_name = @errorName(e) } } };
-    };
-    return .{
-        .outcome = .{ .kind = .noop, .ok = true },
-        .run = .{ .kind = .user_prompt },
-    };
-}
-
-pub fn submitMacroImpl(self: *SessionService, macro_prompt: []const u8) Dispatched {
-    self.app.conversation.appendText(.user, macro_prompt) catch |e| {
-        return .{ .outcome = .{ .kind = .err, .ok = false, .data = .{ .err_name = @errorName(e) } } };
-    };
-    return .{
-        .outcome = .{ .kind = .noop, .ok = true },
-        .run = .{ .kind = .injected_macro },
-    };
-}
-
-/// /retry:回卷到最后一条 user 消息(丢弃其后所有回合)→ run 计划。
-/// 无 user 消息 → err outcome,零 mutation。回卷本体在 Conversation.rollbackForRetry
-/// (持快照锁 + bump mutation + compact_boundary 钳制——见其 doc)。
-pub fn prepareRetryImpl(self: *SessionService) Dispatched {
-    self.app.conversation.rollbackToLastUser() catch {
-        return .{ .outcome = .{ .kind = .err, .ok = false, .data = .{ .text = "no user message to retry" } } };
-    };
-    return .{
-        .outcome = .{ .kind = .noop, .ok = true },
-        .run = .{ .kind = .retry },
-    };
-}
-
-/// `/edit <n> <text>` (issue #432): edit user message n and rerun from there.
-/// The conversation becomes messages 1..n-1 followed by `text`; the original
-/// message n and everything after it are dropped (`Conversation.
-/// replaceUserMessage`), and the transcript is rewritten from it at the next
-/// flush, so a resume restores the edited history. Only the conversation
-/// changes: files and other effects of the dropped turns stay. What the model
-/// read in them no longer counts for the must-read-first check. A refused
-/// edit (`editRefusal`) changes nothing and plans no run.
-pub fn prepareEditImpl(self: *SessionService, args: []const u8) Dispatched {
-    const edit = EditArgs.parse(args) catch |err| {
-        return .{ .outcome = .{ .kind = .err, .ok = false, .data = .{ .text = editRefusal(err) } } };
-    };
-    self.app.conversation.replaceUserMessage(edit.position, &.{.{ .text = edit.text }}) catch |err| switch (err) {
-        error.OutOfMemory, error.EmptyMessage => |e| return .{ .outcome = .{ .kind = .err, .ok = false, .data = .{ .err_name = @errorName(e) } } },
-        error.PositionOutOfRange, error.NotUserMessage, error.PositionCompacted => |e| return .{ .outcome = .{ .kind = .err, .ok = false, .data = .{ .text = editRefusal(e) } } },
-    };
-    self.app.clearActiveSkill();
-    self.app.read_state.clearAll();
-    return .{
-        .outcome = .{ .kind = .noop, .ok = true },
-        .run = .{ .kind = .edited_prompt },
-    };
-}
-
-/// `!cmd` 业务核:执行 Bash 工具(用户显式 ! = 授权)+ 把命令与输出追加进对话
-/// 上下文。返回 owned 工具结果 JSON(caller free;TUI 据此渲染 stdout/stderr)。
-pub fn shellExecImpl(self: *SessionService, alloc: std.mem.Allocator, command: []const u8) ![]u8 {
-    const bash = @import("metacodes-internal").tools.bash;
-    var tool_ctx = @import("metacodes-internal").tools_root.ToolContext{
-        .allocator = alloc,
-        .abort = &self.app.abort,
-        .jobs = if (self.app.jobs) |*j| j else null,
-        .agent_jobs = if (self.app.agent_jobs) |*aj| aj else null,
-        .artifact_root = self.app.sessionDir() orelse "",
-        // `!cmd` output lands in the same Conversation as any tool result, so
-        // it is bounded by the same window-derived budget. Left at the field
-        // default it would be capped at the 8KiB floor on a 200K-window model.
-        .result_budget = .fromModel(self.app.provider().maxInputTokens()),
-        .tool_result_metrics = &self.app.tool_result_metrics,
-        .file_change_journal = &self.app.file_change_journal,
-    };
-    var args_buf: std.Io.Writer.Allocating = .init(alloc);
-    defer args_buf.deinit();
-    try args_buf.writer.writeAll("{\"command\":");
-    try util_json.writeJsonString(&args_buf.writer, command);
-    try args_buf.writer.writeByte('}');
-    const args_json = try args_buf.toOwnedSlice();
-    defer alloc.free(args_json);
-
-    const result = try bash.execute(&tool_ctx, args_json);
-    errdefer alloc.free(result);
-    const ctx_msg = try std.fmt.allocPrint(alloc, SHELL_RECORD_PREFIX ++ "{s}\n{s}", .{ command, result });
-    defer alloc.free(ctx_msg);
-    try self.app.conversation.appendText(.user, ctx_msg);
-    return result;
-}
-
-fn shellDispatchImpl(self: *SessionService, alloc: std.mem.Allocator, command: []const u8) Dispatched {
-    if (command.len == 0) return .{ .outcome = .{ .kind = .noop, .ok = true } };
-    const result = self.shellExec(alloc, command) catch |e| {
-        return .{ .outcome = .{ .kind = .err, .ok = false, .data = .{ .err_name = @errorName(e) } } };
-    };
-    alloc.free(result);
-    return .{ .outcome = .{ .kind = .shell_ran, .ok = true, .data = .{ .text = "shell command executed; output appended to context" } } };
-}
-
-/// **canonical run Options(U11)**:App 可导出字段的唯一装配点。此前 5 处前端各抄
-/// 一份且互有缺漏(skill 触发的 run 缺 agents/mcp/skills_set/cron/file_change_journal
-/// 等 7 字段;web 缺 lsp/swarm/background_request)——漂移在此收敛。
-/// 宿主专属字段(ui_requester、run_control 三件套、eval gate/policy、max_turns、
-/// spawn_tick_fn)由宿主在返回值上补;emit_tool_cards 默认开,WriterBackend 宿主可关。
 pub const RunOptions = hosted_session.RunOptions;
-pub const EventSink = hosted_session.EventSink;
-pub const BackendBridge = hosted_session.BackendBridge;
-
-pub fn buildHostedOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) hosted_session.RunOptions {
-    // Nothing provider-visible exists before every MCP server has reported.
-    // The REPL joins at its own join points (interruptibly); a path that got
-    // here without one still sends the complete tool list, it only blocks.
-    if (!app.toolSurfaceReady()) {
-        @import("metacodes-base").util.log.warn("mcp", "a run was assembled before the MCP join; joining now", .{});
-        app.publishMcpServers() catch |err| {
-            @import("metacodes-base").util.log.err("mcp", "tool surface unavailable: {s}", .{@errorName(err)});
-        };
-    }
-    // 会话根目录的唯一校验点:改名了就先跟过去,再装配(cwd_abs / project_dir / system_prompt
-    // 都在这之后读)。REPL 在自己的 run 前也调它以便打印一行;这里的再次调用是 no-op。
-    _ = app.refreshWorkspaceRoot();
-    return .{
-        .workspace = .{
-            .project_dir = app.project_dir_or_empty(),
-            .cwd_abs = app.cwdAbs(),
-            .additional_dirs = app.additionalDirs(),
-            .home_dir = app.homeDir(),
-            .state_root = app.stateRoot(),
-            .artifact_root = app.sessionDir() orelse "",
-            .sandbox = app.sandboxPtr(),
-        },
-        .prompt = .{
-            .preview = app.config.preview.features(),
-            .system_prompt = app.system_prompt,
-            .tool_defs = app.tool_defs,
-            .parent_model = app.activeModel(),
-            .model_tiers = app.activeModelTiers(),
-            .model_switch_compact = app.pendingModelSwitchCompact(),
-            .synthetic_user_input = synthetic_user_input,
-            .inject_user_context = app.user_context,
-            .hide_deferred_tools = true,
-            .harnessmm = app.config.harnessmm,
-            .rsi = app.config.rsi,
-            .rsi_policy = if (app.rsi_policy) |*policy| &policy.parsed.value else null,
-            .metask_ledger_protocol = if (std.ascii.eqlIgnoreCase(app.config.provider_profile orelse "", "metask"))
-                if (app.config.provider_kind == .openai) "openai_chat" else "anthropic_messages"
-            else
-                null,
-        },
-        .objects = .{
-            .read_state = &app.read_state,
-            .jobs = if (app.jobs) |*j| j else null,
-            .job_notifications = if (app.jobs) |*j| j else null,
-            .agent_jobs = if (app.agent_jobs) |*aj| aj else null,
-            .swarm = &app.swarm,
-            .tasks = &app.tasks,
-            .cron_registry = &app.cron_registry,
-            .goal_meter = if (app.goal_meter) |*meter| meter else null,
-            .lsp = app.lsp_service,
-            .kg = if (app.kg) |*k| k else null,
-            .jev = app.jevAdvisor(),
-            .kg_projects_dir = app.kg_projects_dir,
-            .memdir_abs = app.memdir_abs,
-            .api_client = app.anthropicClientOrNull(),
-            .time_announcer = if (app.time_announcer) |*announcer| announcer else null,
-            .dyn_registry = &app.dyn_registry,
-            .host_services = app.hostServices(),
-            .agents = &app.agents,
-            .skills_set = app.currentSkills(),
-            .mcp_sessions = &app.mcp_sessions.items,
-            .mcp_unavailable = app.mcp_unavailable,
-            .tool_result_metrics = &app.tool_result_metrics,
-            .file_change_journal = &app.file_change_journal,
-            .telemetry = @import("metacodes-internal").telemetry.telemetry.forSession(app.sessionDir()),
-        },
-        .signals = .{
-            .mcp_late = app.mcpLateProbe(),
-            .tool_changes = app.toolChangesHook(),
-        },
-    };
-}
-
-pub fn buildRunOptions(app: *app_mod.App, synthetic_user_input: ?[]const u8) agent_loop.Options {
-    return hosted_session.loopOptions(app.session_id, &app.abort, buildHostedOptions(app, synthetic_user_input));
-}
-
-pub fn runHosted(
-    app: *app_mod.App,
-    options: hosted_session.RunOptions,
-    events: hosted_session.EventSink,
-    input: ?hosted_session.HostInput,
-    allocator: std.mem.Allocator,
-) anyerror!agent_loop.RunResult {
-    return app.hosted.run(.{
-        .session = app.session_id,
-        .conversation = &app.conversation,
-        .provider = app.provider(),
-        .permission_ctx = &app.permission_ctx,
-        .abort = &app.abort,
-        .allocator = allocator,
-        .events = events,
-        .input = input,
-        .options = options,
-    });
-}
 
 // ============================================================================
 // Tests
@@ -797,102 +476,13 @@ test "CommandOutcome: a reported mode is worded apart from a changed one (#1073)
     try testing.expectEqualStrings("permission mode → accept_edits", changed.render(&buf));
 }
 
-test "U11: execLine 管线 —— prompt/宏 append + RunPlan;失败前零 mutation" {
-    const a = testing.allocator;
-    var app: app_mod.App = undefined;
-    app.conversation = @import("metacodes-internal").core.conversation.Conversation.init(a);
-    defer app.conversation.deinit();
-    // submitPrompt 走 clearActiveSkill:置零其触达的三处状态(最小 App 惯例)。
-    app.active_skill = null;
-    app.permission_ctx = @import("metacodes-internal").permission_root.createContext(.default, a);
-    app.session_id = @import("metacodes-internal").core.session_id.SessionId.single;
-    var io_rt = @import("platform").signal.threadedIo(a, .{});
-    defer io_rt.deinit();
-    app.skill_runtime = @import("metacodes-internal").skills.cli_adapter.Runtime.init(a, io_rt.io());
-    defer app.skill_runtime.deinit();
-    var svc = SessionService.init(&app);
-
-    // 普通 prompt → append + user_prompt 计划。
-    const d1 = execLine(&svc, a, "hello world");
-    try testing.expect(d1.run != null);
-    try testing.expectEqual(RunPlan.Kind.user_prompt, d1.run.?.kind);
-    try testing.expectEqual(@as(usize, 1), app.conversation.len());
-
-    // /commit 宏 → append 宏文本 + injected_macro 计划。
-    const d2 = execLine(&svc, a, "/commit");
-    try testing.expectEqual(RunPlan.Kind.injected_macro, d2.run.?.kind);
-    try testing.expectEqual(@as(usize, 2), app.conversation.len());
-
-    // 展示类(/help)→ unhandled,零 run、零 mutation。
-    const d3 = execLine(&svc, a, "/help");
-    try testing.expectEqual(CommandOutcome.Kind.unhandled, d3.outcome.kind);
-    try testing.expect(d3.run == null);
-    try testing.expectEqual(@as(usize, 2), app.conversation.len());
-
-    // 空提交 → noop。
-    const d4 = execLine(&svc, a, "   ");
-    try testing.expectEqual(CommandOutcome.Kind.noop, d4.outcome.kind);
-    try testing.expect(d4.run == null);
-}
-
-test "U11: /retry 回卷到最后一条 user;空对话 err 零 mutation" {
-    const a = testing.allocator;
-    var app: app_mod.App = undefined;
-    app.conversation = @import("metacodes-internal").core.conversation.Conversation.init(a);
-    defer app.conversation.deinit();
-    var svc = SessionService.init(&app);
-
-    // 空对话:err,无计划。
-    const d0 = execLine(&svc, a, "/retry");
-    try testing.expectEqual(CommandOutcome.Kind.err, d0.outcome.kind);
-    try testing.expect(d0.run == null);
-
-    try app.conversation.appendText(.user, "q1");
-    try app.conversation.appendText(.assistant, "a1");
-    try app.conversation.appendText(.user, "q2");
-    try app.conversation.appendText(.assistant, "a2");
-    const d1 = execLine(&svc, a, "/retry");
-    try testing.expectEqual(RunPlan.Kind.retry, d1.run.?.kind);
-    // 回卷:只剩 q1/a1/q2(q2 之后的 assistant 被丢弃)。
-    try testing.expectEqual(@as(usize, 3), app.conversation.len());
-}
-
-test "U11: /retry 回卷穿过 compact_boundary → boundary 钳制,重发的 user 仍在活跃窗口" {
-    // 回归(review round 1):auto-compact 可把 boundary 推到最后一条 user 之后;旧回卷不钳
-    // boundary → activeStart 逐读 clamp 到 len,活跃窗口投影为**空**(请求只剩 summary,
-    // 无 user 消息),其后追加的消息也隐形。修复后 boundary ≤ user_idx。
-    const a = testing.allocator;
-    var app: app_mod.App = undefined;
-    app.conversation = @import("metacodes-internal").core.conversation.Conversation.init(a);
-    defer app.conversation.deinit();
-    var svc = SessionService.init(&app);
-
-    try app.conversation.appendText(.user, "q1");
-    try app.conversation.appendText(.assistant, "a1");
-    try app.conversation.appendText(.user, "q2"); // idx=2:要重发的最后一条 user
-    try app.conversation.appendText(.assistant, "tool churn 1");
-    try app.conversation.appendText(.assistant, "tool churn 2");
-    // 模拟 auto-compact 把 boundary 推过最后一条 user(保留窗只剩工具回合的情形)。
-    try app.conversation.restoreCompactState(4, "summary of q1..churn");
-
-    const d = execLine(&svc, a, "/retry");
-    try testing.expectEqual(RunPlan.Kind.retry, d.run.?.kind);
-    try testing.expectEqual(@as(usize, 3), app.conversation.len());
-    // boundary 钳到 user_idx=2:活跃窗口非空,且首条就是重发的 q2。
-    const active = app.conversation.activeMessages();
-    try testing.expect(active.len >= 1);
-    try testing.expectEqualStrings("q2", active[0].blocks[0].text);
-}
-
 test "U11: 无参动词带参 → err(不静默吞参执行)" {
     var app: app_mod.App = undefined;
     var svc = SessionService.init(&app);
-    const d = execLine(&svc, testing.allocator, "/compact now");
-    try testing.expectEqual(CommandOutcome.Kind.err, d.outcome.kind);
-    try testing.expect(d.run == null);
-    const d2 = execLine(&svc, testing.allocator, "/retry please");
-    try testing.expectEqual(CommandOutcome.Kind.err, d2.outcome.kind);
-    try testing.expect(d2.run == null);
+    const d = configOutcome(&svc, testing.allocator, session_intent.parse("/compact now"));
+    try testing.expectEqual(CommandOutcome.Kind.err, d.kind);
+    const d2 = configOutcome(&svc, testing.allocator, session_intent.parse("/retry please"));
+    try testing.expectEqual(CommandOutcome.Kind.err, d2.kind);
 }
 
 test "SessionService: model 无参 → unhandled(列候选归 caller)" {

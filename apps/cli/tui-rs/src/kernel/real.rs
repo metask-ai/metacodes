@@ -300,6 +300,7 @@ impl ShellPolicy {
 #[derive(Debug, Clone)]
 pub struct RealConfig {
     pub state_dir: PathBuf,
+    pub sessions_dir: Option<PathBuf>,
     pub workspace_root: PathBuf,
     pub provider: Provider,
     pub base_url: String,
@@ -349,6 +350,7 @@ impl RealConfig {
         let tools: Vec<String> = DEFAULT_TOOLS.iter().map(|t| t.to_string()).collect();
         RealConfig {
             state_dir,
+            sessions_dir: None,
             workspace_root,
             provider: Provider::Anthropic,
             base_url,
@@ -764,7 +766,8 @@ pub struct RealKernel {
     interview: Option<JoinHandle<()>>,
     once: Option<OnceRoute>,
     failure_route: Option<crate::app::next_step::Route>,
-    refresher: Option<JoinHandle<()>>,
+    refresher: Option<(super::OffersAsk, JoinHandle<()>)>,
+    offers_asked: u64,
     listing: Option<JoinHandle<()>>,
     binding: Option<Binding>,
     hooks: Option<Result<String, String>>,
@@ -820,6 +823,7 @@ impl RealKernel {
             once: None,
             failure_route: None,
             refresher: None,
+            offers_asked: 0,
             listing: None,
             binding: None,
             hooks: None,
@@ -1369,19 +1373,43 @@ impl RealKernel {
         &mut self,
         fresh: *mut raw::metask_agentcore_session,
     ) -> Result<(), KernelError> {
-        let previous = self.session;
         match self.destroy_session() {
             Ok(()) => {
                 self.session = fresh;
                 Ok(())
             }
             Err(err) => {
-                self.session = fresh;
-                let _ = self.destroy_session();
-                self.session = previous;
+                self.discard_session(fresh);
                 Err(err)
             }
         }
+    }
+
+    fn discard_session(&mut self, unused: *mut raw::metask_agentcore_session) {
+        let current = std::mem::replace(&mut self.session, unused);
+        let _ = self.destroy_session();
+        self.session = current;
+    }
+
+    fn replace_with_prepared(
+        &mut self,
+        fresh: *mut raw::metask_agentcore_session,
+    ) -> Result<(), KernelError> {
+        let hooks = self.hooks.clone();
+        let previous = std::mem::replace(&mut self.session, fresh);
+        let prepared = self.prepare_session();
+        self.session = previous;
+        let replaced = match prepared {
+            Ok(()) => self.replace_session(fresh),
+            Err(err) => {
+                self.discard_session(fresh);
+                Err(err)
+            }
+        };
+        if replaced.is_err() {
+            self.hooks = hooks;
+        }
+        replaced
     }
 
     fn forget_preset(&mut self) {
@@ -1679,8 +1707,15 @@ impl RealKernel {
     }
 }
 
+pub const SUPPORTS_SESSIONS_DIR: bool = sys::SUPPORTS_SESSIONS_DIR;
+
 fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, KernelError> {
     let state_dir = config.state_dir.display().to_string();
+    let sessions_dir = config
+        .sessions_dir
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
     let mut settings: raw::metask_agentcore_runtime_settings_v1 = unsafe { std::mem::zeroed() };
     settings.struct_size = size_of::<raw::metask_agentcore_runtime_settings_v1>() as u32;
     let (level, stderr) = match config.kernel_log {
@@ -1706,6 +1741,14 @@ fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, K
         .unwrap_or_default();
     settings.kg_service_executable = view(&kg_service);
     settings.state_dir = view(&state_dir);
+    if !sys::set_runtime_settings_sessions_dir(&mut settings, view(&sessions_dir))
+        && config.sessions_dir.is_some()
+    {
+        return Err(KernelError {
+            status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
+            detail: "--sessions-dir requires AgentCore ABI revision 34 or newer".to_string(),
+        });
+    }
     settings.signal_policy_code = raw::METASK_AGENTCORE_SIGNAL_POLICY_SIGPIPE_IGNORED;
     settings.telemetry_code = raw::METASK_AGENTCORE_TELEMETRY_OFF;
     settings.install_layout_code = if config.install_layout {
@@ -2018,13 +2061,13 @@ impl Kernel for RealKernel {
         self.join_worker();
         self.join_interview();
         let (fresh, journal) = self.create_session(None, None).map_err(|e| e.to_string())?;
-        self.replace_session(fresh).map_err(|e| e.to_string())?;
+        self.replace_with_prepared(fresh)
+            .map_err(|e| e.to_string())?;
         self.journal = journal;
         self.reopen = Reopen::for_journal(journal);
         if let Ok(mut slot) = self.bridge.session_id.lock() {
             slot.take();
         }
-        self.prepare_session().map_err(|e| e.to_string())?;
         self.note_abandoned();
         self.persisted = false;
         self.config.resume_session_id = None;
@@ -2054,6 +2097,10 @@ impl Kernel for RealKernel {
 
     fn state_root(&self) -> Option<PathBuf> {
         Some(self.config.state_dir.clone())
+    }
+
+    fn sessions_root(&self) -> Option<PathBuf> {
+        self.config.sessions_dir.clone()
     }
 
     fn export_session(&mut self, dest_dir: &std::path::Path) -> Result<Option<String>, String> {
@@ -2180,13 +2227,13 @@ impl Kernel for RealKernel {
         result
     }
 
-    fn refresh_offers(&mut self) -> Result<(), String> {
-        if self.refresher.as_ref().is_some_and(|h| !h.is_finished()) {
-            return Ok(());
+    fn refresh_offers(&mut self) -> Result<super::OffersAsk, String> {
+        if let Some((ask, handle)) = &self.refresher
+            && !handle.is_finished()
+        {
+            return Ok(*ask);
         }
-        if let Some(handle) = self.refresher.take() {
-            let _ = handle.join();
-        }
+        self.settle_refresh();
         let call = self
             .api
             .models()
@@ -2195,6 +2242,7 @@ impl Kernel for RealKernel {
         let api = Shared(self.api);
         let runtime = Shared(self.runtime.raw);
         let sink = self.bridge.sink.clone();
+        let ask = super::OffersAsk(self.offers_asked + 1);
         let handle = std::thread::Builder::new()
             .name("agentcore-offers-refresh".into())
             .stack_size(RUN_STACK_BYTES)
@@ -2211,14 +2259,15 @@ impl Kernel for RealKernel {
                         error.as_mut_ptr(),
                     )
                 };
-                let result = check(status, &error)
+                let listed = check(status, &error)
                     .map(|()| buffer_text(&out))
                     .map_err(|err| err.to_string());
-                sink(KernelMsg::OffersRefreshed(result));
+                sink(KernelMsg::OffersRefreshed { ask, listed });
             })
             .map_err(|err| err.to_string())?;
-        self.refresher = Some(handle);
-        Ok(())
+        self.offers_asked = ask.0;
+        self.refresher = Some((ask, handle));
+        Ok(ask)
     }
 
     fn refresh_openrouter(
@@ -2303,6 +2352,25 @@ impl Kernel for RealKernel {
             .flatten()
             .filter_map(|p| p.as_str().map(str::to_string))
             .collect())
+    }
+
+    fn pending_wakeup(&mut self) -> Result<super::Wakeup, String> {
+        let list = self
+            .api
+            .jobs()
+            .list()
+            .ok_or_else(|| Self::missing("jobs list").to_string())?;
+        super::wakeup_in(&self.json_call(list, "{}")?)
+    }
+
+    fn cancel_wakeup(&mut self, wakeup: &super::ScheduledWakeup) -> Result<(), String> {
+        let cancel = self
+            .api
+            .jobs()
+            .cancel()
+            .ok_or_else(|| Self::missing("jobs cancel").to_string())?;
+        let request = serde_json::json!({"kind": "scheduled", "id": wakeup.id}).to_string();
+        self.json_call(cancel, &request).map(|_| ())
     }
 
     fn kill_background_shells(&mut self) -> Result<usize, String> {
@@ -2440,7 +2508,7 @@ impl Drop for RealKernel {
         let _ = self.abort_run();
         self.bridge.cancel_pending();
         self.join_worker();
-        if let Some(handle) = self.refresher.take() {
+        if let Some((_, handle)) = self.refresher.take() {
             if handle.is_finished() {
                 let _ = handle.join();
             } else {
@@ -2687,10 +2755,9 @@ impl RealKernel {
                 }
                 self.join_interview();
                 let (fresh, journal) = self.create_session(Some(id), None)?;
-                self.replace_session(fresh)?;
+                self.replace_with_prepared(fresh)?;
                 self.journal = journal;
                 self.reopen = Reopen::for_journal(journal);
-                self.prepare_session()?;
                 self.note_abandoned();
                 self.persisted = true;
                 self.config.resume_session_id = Some(id.clone());
@@ -2936,6 +3003,13 @@ impl RealKernel {
                     .models()
                     .list_offers()
                     .ok_or_else(|| Self::missing("models list_offers"))?,
+                request,
+            ),
+            Slot::ResolveSelection => self.runtime_json(
+                self.api
+                    .models()
+                    .resolve_selection()
+                    .ok_or_else(|| Self::missing("models resolve_selection"))?,
                 request,
             ),
             Slot::ProviderSetDefault => self.runtime_json(
@@ -3186,7 +3260,7 @@ impl RealKernel {
     }
 
     fn settle_refresh(&mut self) {
-        if let Some(handle) = self.refresher.take() {
+        if let Some((_, handle)) = self.refresher.take() {
             let _ = handle.join();
         }
     }

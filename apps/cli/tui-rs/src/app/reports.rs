@@ -130,7 +130,8 @@ pub fn adopt_offers(state: &mut UiState, json: &str) {
     state.current_offer = current;
 }
 
-pub fn adopt_route(state: &mut UiState, json: &str) {
+#[must_use]
+pub fn adopt_route(state: &mut UiState, json: &str) -> Effect {
     let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
     if let Some(model) = v["model"].as_str() {
         state.info.model = model.to_string();
@@ -150,6 +151,7 @@ pub fn adopt_route(state: &mut UiState, json: &str) {
     state.failure_route = serde_json::from_value(v["failure_route"].clone()).ok();
     state.set_unbound(None);
     state.info.first_start = false;
+    Effect::LoadOffers
 }
 
 pub fn effort_request(effort: &str) -> Effect {
@@ -282,11 +284,8 @@ fn warn(text: impl Into<String>) -> (String, Style) {
     (text.into(), theme::warn())
 }
 
-fn cyan(text: impl Into<String>) -> (String, Style) {
-    (
-        text.into(),
-        Style::default().fg(ratatui::style::Color::Cyan),
-    )
+fn accented(text: impl Into<String>) -> (String, Style) {
+    (text.into(), theme::accent())
 }
 
 fn colored(text: impl Into<String>, color: ratatui::style::Color) -> (String, Style) {
@@ -327,10 +326,10 @@ pub fn agents_report(json: &str) -> Styled {
     ))]);
     let origins = [
         ("builtin", "Built-in", Color::Yellow),
-        ("personal", "Personal", Color::Cyan),
+        ("personal", "Personal", Color::Reset),
         ("project", "Project", Color::Green),
         ("plugin", "Plugin", Color::Magenta),
-        ("cli", "CLI", Color::Blue),
+        ("cli", "CLI", Color::LightRed),
     ];
     for (tag, label, color) in origins {
         let mut first = true;
@@ -482,7 +481,7 @@ pub fn hooks_report(json: &str, sources: &[std::path::PathBuf]) -> Styled {
             if entries.is_empty() {
                 continue;
             }
-            out.line(vec![s("  "), cyan(*event)]);
+            out.line(vec![s("  "), accented(*event)]);
             let tool_event = *event == "PreToolUse" || *event == "PostToolUse";
             for entry in entries {
                 let head = if tool_event {
@@ -576,7 +575,7 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
                 s("  "),
                 colored("●", Color::Green),
                 s(" "),
-                cyan(name),
+                accented(name),
                 s(format!(
                     "  {} tools as mcp__{name}__*  ",
                     status["tool_count"].as_u64().unwrap_or(0)
@@ -587,7 +586,7 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
                 s("  "),
                 colored("✗", Color::Red),
                 s(" "),
-                cyan(name),
+                accented(name),
                 s(format!("  {detail}  ")),
                 dim(format!("({label})")),
             ],
@@ -595,7 +594,7 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
                 s("  "),
                 warn("!"),
                 s(" "),
-                cyan(name),
+                accented(name),
                 s(format!("  needs authentication: {detail}  ")),
                 dim(format!("({label})")),
             ],
@@ -603,7 +602,7 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
                 s("  "),
                 dim("◌"),
                 s(" "),
-                cyan(name),
+                accented(name),
                 s("  connecting…  "),
                 dim(format!("({label})")),
             ],
@@ -611,7 +610,7 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
                 s("  "),
                 warn("○"),
                 s(" "),
-                cyan(name),
+                accented(name),
                 s(format!(
                     "  {}  ",
                     if detail.is_empty() {
@@ -649,7 +648,7 @@ pub fn mcp_report(configuration: &str, describe: Option<&str>, state_root: &str)
                 s("  "),
                 warn("○"),
                 s(" "),
-                cyan(name),
+                accented(name),
                 s(format!(
                     "  awaiting approval (project {}); add \"{name}\" to \"enabledMcpjsonServers\" in {state_root}/config.json",
                     str_of(p, "origin_path")
@@ -1468,8 +1467,9 @@ fn metask_signed_out(state: &mut UiState, outcome: Result<String, String>) -> Ve
     };
     let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
     let mut out = Styled::default();
+    let mut fx = Vec::new();
     if let Some(label) = v["switched"].as_str() {
-        adopt_route(state, v["route"].as_str().unwrap_or_default());
+        fx.push(adopt_route(state, v["route"].as_str().unwrap_or_default()));
         out.line(vec![s(format!("Switched to {label}"))]);
     } else if let Some(text) = v["unbound"].as_str() {
         state.set_unbound(Some(text.to_string()));
@@ -1477,15 +1477,13 @@ fn metask_signed_out(state: &mut UiState, outcome: Result<String, String>) -> Ve
     } else {
         return Vec::new();
     }
-    out.push(state)
+    fx.extend(out.push(state));
+    fx
 }
 
 fn logged_out(state: &mut UiState, provider: &str, outcome: Result<String, String>) -> Vec<Effect> {
     match outcome {
-        Ok(json) if !json.is_empty() => {
-            adopt_route(state, &json);
-            vec![Effect::Redraw]
-        }
+        Ok(json) if !json.is_empty() => vec![adopt_route(state, &json), Effect::Redraw],
         Ok(_) => Vec::new(),
         Err(_) => {
             let on_it = state

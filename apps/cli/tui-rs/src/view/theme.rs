@@ -7,9 +7,12 @@ use ratatui::style::Modifier;
 use ratatui::style::Style;
 
 use super::color::ColorCapability;
+use super::color::accent_color;
+use super::color::accept_edits_color;
+use super::color::capability;
 
 pub fn accent() -> Style {
-    Style::default().fg(Color::Cyan)
+    Style::default().fg(accent_color(capability()))
 }
 
 pub fn dim() -> Style {
@@ -29,8 +32,12 @@ pub fn bold() -> Style {
 }
 
 pub fn mode(mode: &str) -> Style {
+    mode_for(mode, capability())
+}
+
+pub fn mode_for(mode: &str, cap: ColorCapability) -> Style {
     match mode {
-        "accept_edits" => Style::default().fg(Color::Magenta),
+        "accept_edits" => Style::default().fg(accept_edits_color(cap)),
         "auto" => warn(),
         "full_access" | "dont_ask" => danger(),
         _ => dim(),
@@ -160,8 +167,10 @@ pub fn fold_ascii(text: &str) -> String {
 
 fn light_color(color: Color) -> Color {
     match color {
-        Color::Cyan => Color::Blue,
-        Color::Blue => Color::Cyan,
+        Color::Rgb(168, 148, 246) => Color::Rgb(91, 70, 184),
+        Color::Rgb(245, 178, 107) => Color::Rgb(176, 94, 26),
+        Color::Indexed(141) => Color::Indexed(61),
+        Color::Indexed(215) => Color::Indexed(130),
         Color::Rgb(197, 134, 192) => Color::Rgb(175, 0, 219),
         Color::Rgb(206, 145, 120) => Color::Rgb(163, 21, 21),
         Color::Rgb(181, 206, 168) => Color::Rgb(9, 134, 88),

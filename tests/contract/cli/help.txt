@@ -23,10 +23,10 @@ Usage: metacodes [options]
   | providers list | providers remove <id>
                         A model API of your own (a relay, a gateway, a local server), in config.json;
                         providers --help for more
-  update [--check] [--version X.Y.Z] [--release-base <url>] [--pull] [--allow-downgrade]
+  update [--check] [--version X.Y.Z] [--release-base <url>] [--allow-downgrade]
          [--no-sdk] [--ignore-running] [--json]
-                        Bring this install up to date: the latest release (from its recorded
-                        mirror, if any), or a rebuild of the checkout a development install came from
+                        Bring this install up to date: the latest CloudBase release (a development
+                        install is replaced by it; --release-base serves one run)
   uninstall               Remove this install and its own launcher; an outside state root is kept
   -p, --print <prompt>  Headless: run one prompt and exit (no REPL)
   -                     Headless: read prompt from stdin
@@ -122,9 +122,11 @@ Usage: metacodes [options]
   --openai-protocol <p> OpenAI wire protocol: chat_completions (default; alias "chat") | responses (env METACODES_OPENAI_PROTOCOL)
   --auth-precedence <p> api-key-first | oauth-first
   --record <dir>        Record requests + SSE responses to dir (cassette)
-  --state-dir <dir>     State root for config, credentials, KG store, sessions (first
+  --state-dir <dir>     State root for config, credentials, KG store, MCP config (leading
                         argument to also apply to subcommands; else METACODES_HOME,
                         <prefix>/etc/metacodes/install.json, ~/.metacodes)
+  --sessions-dir <dir>  Root directory for saved sessions (transcripts, locks, journals,
+                        spans, artifacts; else METACODES_SESSIONS_DIR, or the state root)
   --no-theme            Disable colors
   --zig-tui             Keep the built-in terminal interface instead of metacodes-tui beside this
                         executable (env METACODES_TUI=zig); arguments metacodes-tui does not take

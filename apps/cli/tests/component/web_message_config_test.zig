@@ -601,6 +601,17 @@ fn eventsFrom(a: std.mem.Allocator, port: u16, from: *const State, until: []cons
     return request(a, port, "GET", path, "", until);
 }
 
+fn idleState(a: std.mem.Allocator, port: u16) !State {
+    const deadline = core.util_time.nowMs() + 10_000;
+    while (true) {
+        var state = try getState(a, port);
+        if (!state.field("generating").bool) return state;
+        state.deinit();
+        if (core.util_time.nowMs() > deadline) return error.TestStillGenerating;
+        core.util_time.sleepMs(10);
+    }
+}
+
 /// The `data:` payloads of an SSE body, in order (slices borrow `sse`).
 fn dataLines(a: std.mem.Allocator, sse: []const u8) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
@@ -846,11 +857,10 @@ test "L2 web over ABI: run() answers a posted message on an ABI Session with use
     const done = try expectLine(lines, "{\"v\":1,\"type\":\"run_done\",\"data\":{\"run_id\":1,\"trace_id\":null,\"stop_reason\":\"end_turn\",\"error_name\":null,\"model_error\":null}}");
     try std.testing.expect(user < text and text < done);
 
-    var after = try getState(a, web.port);
+    var after = try idleState(a, web.port);
     defer after.deinit();
     try std.testing.expectEqualStrings(before.str("session_id"), after.str("session_id"));
     try std.testing.expectEqual(@as(i64, 7), after.int("input_tokens"));
-    try std.testing.expect(!after.field("generating").bool);
     try std.testing.expect(fx.providerSaw("hello abi"));
 
     try web.stop();
@@ -1237,6 +1247,91 @@ test "L2 web ABI session: a configured MCP server is connected through the Sessi
     fx.app.config.mcp_connect = .disabled;
     try runOneWebMessage(&fx);
     try std.testing.expect(fx.providerSaw("mcp__webmock__"));
+}
+
+test "U6 A4: /state 快照含 agent roster(attach 见已 spawn 的 agent)" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var host = try DefaultRunHost.open(fx.app, false);
+    defer host.close() catch unreachable;
+    try host.abi.publish();
+    const session = host.abi.session;
+    const original_api = session.api;
+    var jobs = original_api.jobs().raw.*;
+    jobs.list = struct {
+        fn list(_: ?*sdk.types.SessionHandle, _: sdk.types.BytesViewV1, out: ?*sdk.types.OwnedBytesV1, _: ?*sdk.types.OwnedBytesV1) callconv(.c) u32 {
+            const json = std.heap.c_allocator.dupe(u8,
+                \\{"agent":[{"id":"agent_1","agent_type":"Explore","status":"running","turns":1,"tool_calls":3,"foreground":false}]}
+            ) catch return sdk.types.STATUS_OUT_OF_MEMORY;
+            out.?.* = .{ .ptr = json.ptr, .len = json.len };
+            return sdk.types.STATUS_OK;
+        }
+    }.list;
+    var table = original_api.raw.*;
+    table.jobs = &jobs;
+    session.api = try sdk.Api.validate(&table);
+    defer session.api = original_api;
+    const wb = &host.resources.backend;
+    var inbox = cc.web_submission.SubmissionQueue.init(a);
+    defer inbox.deinit();
+    var generating = std.atomic.Value(bool).init(false);
+    var src: cc.web_session.StateSource = .{ .app = fx.app, .wb = wb, .inbox = &inbox, .journal = wb.journal, .generating = &generating, .abi = &host.abi };
+    const json = try cc.web_session.StateSource.snapshot(&src, a);
+    defer a.free(json);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"agents\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"agent_type\":\"Explore\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"state\":\"running\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"tool_calls\":3") != null);
+    // seq 与它所属的 journal epoch 也在(附着握手:?since=seq&epoch=epoch)。
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"seq\":") != null);
+    var epoch_buf: [40]u8 = undefined;
+    const epoch_field = try std.fmt.bufPrint(&epoch_buf, "\"epoch\":\"{s}\"", .{&wb.journal.epochHex()});
+    try std.testing.expect(std.mem.indexOf(u8, json, epoch_field) != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "\"plugin_inventory\":") != null);
+    try std.testing.expect(std.mem.indexOf(u8, json, "metacodes.plugin-inventory/v1") != null);
+}
+
+test "parity: /vim is no verb, so web/daemon answer it as unsupported and nothing changes" {
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var host = try DefaultRunHost.open(fx.app, false);
+    defer host.close() catch unreachable;
+    const wb = &host.resources.backend;
+    const a = std.testing.allocator;
+    const session_intent = cc.session_intent;
+
+    for (session_intent.BUILTIN_VERBS) |spec| try std.testing.expect(!std.mem.eql(u8, spec.name, "vim"));
+    const intent = session_intent.parse("/vim");
+    try std.testing.expect(intent == .skill);
+    try std.testing.expectEqualStrings("vim", intent.skill.head);
+
+    const session = host.abi.session;
+    try session.refresh();
+    const messages_before = session.message_count;
+    const cursor = wb.journal.count();
+    var svc = cc.session_service.SessionService.init(fx.app);
+    const outcome = cc.session_service.configOutcome(&svc, fx.arena.allocator(), intent);
+    try std.testing.expectEqual(cc.session_service.CommandOutcome.Kind.unhandled, outcome.kind);
+    var batch: cc.web_session.CommandBatch = .{};
+    defer batch.deinit(a);
+    cc.web_session.execAbiCommand(fx.app, &host.abi, wb, a, "/vim", &batch);
+    try std.testing.expect(!batch.run_planned);
+    try std.testing.expectEqual(@as(usize, 0), batch.inputs.items.len);
+    try session.refresh();
+    try std.testing.expectEqual(messages_before, session.message_count);
+    try std.testing.expectEqual(@as(usize, 0), fx.mock.requestCount());
+
+    const lines = (try wb.journal.waitSince(a, cursor, 1)) orelse return error.NoJournal;
+    defer {
+        for (lines) |line| a.free(line);
+        a.free(lines);
+    }
+    const unsupported = "{\"v\":1,\"type\":\"command_result\",\"data\":{\"command\":\"vim\",\"ok\":false,\"error_name\":\"CommandUnsupported\",\"message\":\"unsupported here: /vim\"}}";
+    try std.testing.expectEqual(@as(usize, 1), lines.len);
+    try std.testing.expectEqualStrings(unsupported, lines[0]);
 }
 
 test "L2 web ABI commands: edit rewinds the real history and a refused edit starts no run" {
@@ -2418,6 +2513,30 @@ test "#447 the daemon's queue bound is SessionHost's max_queued" {
 
 /// How a journal line's `type` stands in the wire grammar.
 const LineClass = enum { core, host, other };
+
+test "the shared web and daemon ABI host keeps teamwork progress out of the v1 journal" {
+    const a = std.testing.allocator;
+    const resources = try cc.web_abi_host.OwnedBackend.create(a);
+    const owned = resources.callbacks();
+    const host = owned.callbacks;
+    defer owned.release(host.ctx);
+
+    const json =
+        \\{"teamwork_event":{"change":{"kind":"seat","seat":"interviewer-1","from":null,"to":"working"},"snapshot":{"run_id":"run-7","goal":"Add feature.txt","phase":"interviewing","done":0,"total":1,"seats":[{"id":"interviewer-1","role":"interviewer","harness":"metacodes","status":"working"}],"budget":{"cap_usd":5,"spent_usd":0},"audit":{"used":0,"max":2,"last":null},"candidates":[]}}}
+    ;
+    const decoded = try sdk.protocol.decodeCoreEvent(a, json);
+    defer decoded.deinit();
+    try std.testing.expect(decoded.value == .known);
+    try std.testing.expect(decoded.value.known == .teamwork_event);
+    host.on_event(host.ctx, 0, &decoded.value.known, json);
+    const snapshot: sdk.protocol.CoreEvent = .{ .teamwork_snapshot = decoded.value.known.teamwork_event.snapshot };
+    const snapshot_json = try std.json.Stringify.valueAlloc(a, snapshot, .{});
+    defer a.free(snapshot_json);
+    host.on_event(host.ctx, 0, &snapshot, snapshot_json);
+    try std.testing.expectEqual(@as(usize, 0), resources.backend.journal.count());
+    host.on_event(host.ctx, 1, &.{ .text_chunk = "hello" }, "{\"text_chunk\":\"hello\"}");
+    try std.testing.expectEqual(@as(usize, 1), resources.backend.journal.count());
+}
 
 fn classOf(type_name: []const u8) LineClass {
     inline for (std.meta.fields(core.ui_event.CoreEvent)) |field| {

@@ -54,7 +54,14 @@ fn executeBodyInto(out: *ToolResultBody, ctx: *const ToolContext, args: []const 
             common.setErrorDetail(ctx.error_detail, allocator, "pass either path or artifact_id, not both", .{});
             return error.GrepTargetConflict;
         }
-        break :blk artifact_store.resolveSearchPath(allocator, ctx.artifact_root, id) catch |err| {
+        break :blk artifact_store.resolveSearchPath(allocator, ctx.artifact_root, id) catch |err| fallback: {
+            if (err == error.ArtifactNotFound and ctx.earlier_artifact_root.len != 0) {
+                break :fallback artifact_store.resolveSearchPath(allocator, ctx.earlier_artifact_root, id) catch |earlier_err| {
+                    if (!read_artifact.explainStoreFailure(ctx, id, earlier_err))
+                        common.setErrorDetail(ctx.error_detail, allocator, "artifact '{s}' is not searchable: {s}", .{ id, @errorName(earlier_err) });
+                    return earlier_err;
+                };
+            }
             if (!read_artifact.explainStoreFailure(ctx, id, err))
                 common.setErrorDetail(ctx.error_detail, allocator, "artifact '{s}' is not searchable: {s}", .{ id, @errorName(err) });
             return err;

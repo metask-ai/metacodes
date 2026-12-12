@@ -183,19 +183,9 @@ pub const ContextReading = struct {
     manual_compact_threshold: u64 = 0,
 };
 
-pub const Usage = struct {
-    input_tokens: u64 = 0,
-    output_tokens: u64 = 0,
-    cache_read_input_tokens: u64 = 0,
-    cache_creation_input_tokens: u64 = 0,
+pub const Usage = @import("metacodes-base").util.usage.UsageTotals;
 
-    pub fn costUsd(self: Usage, model: []const u8) f64 {
-        const pricing = @import("metacodes-base").util.pricing;
-        return pricing.computeCost(pricing.effectiveRates(model), self.input_tokens, self.output_tokens, self.cache_read_input_tokens, self.cache_creation_input_tokens);
-    }
-};
-
-pub const Error = checkpoint.Error || error{ CheckpointPersistenceUnavailable, LegacyGoalImportUnavailable, ConstraintsUnavailable, SessionAlreadyOpen };
+pub const Error = checkpoint.Error || error{ CheckpointPersistenceUnavailable, LegacyGoalImportUnavailable, ConstraintsUnavailable, SessionAlreadyOpen, UnsupportedTranscriptFormat };
 
 pub const InputCounts = struct {
     accepted: u32 = 0,
@@ -818,6 +808,7 @@ pub const Session = struct {
         if (status == wire.STATUS_OK) return;
         refusal.set(if (diagnostic.ptr) |ptr| ptr[0..@intCast(diagnostic.len)] else "");
         if (status == wire.STATUS_LOGICAL_SESSION_CONFLICT) return error.SessionAlreadyOpen;
+        if (status == wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED) return error.UnsupportedTranscriptFormat;
         return error.Refused;
     }
 

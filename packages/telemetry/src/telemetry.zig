@@ -8,8 +8,8 @@
 //! - `store.zig`     the session's `spans.jsonl`, read by the web trace view.
 //!
 //! Wiring: `App` acquires the process exporter at init and releases it at
-//! deinit (the last release flushes and joins it). `session_service.buildRunOptions`
-//! puts a `RunTelemetry` into `agent_loop.Options`; `agent_loop.run` starts a
+//! deinit (the last release flushes and joins it). The frontend that assembles a
+//! Run puts a `RunTelemetry` into `agent_loop.Options`; `agent_loop.run` starts a
 //! `RunTracing` from it, tees the recorder next to the frontend's backend and
 //! finishes it on every exit. Recording is an observer: it adds nothing to the
 //! provider request and cannot fail or slow a Run (export happens on the
@@ -242,7 +242,9 @@ test "otel: OTEL_* environment starts the process exporter and a Run's spans rea
     const tid: [12]u8 = "000000000002".*;
     be.emit(be.ctx, .single, .{ .diag_run_end = .{ .trace_id = tid, .depth = 0, .turns = 0, .tool_calls = 0, .stop_reason_name = "end_turn" } });
     tracing.deinit();
-    // The last release flushes before it returns.
+    const exp = processExporter() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(exp.forceFlush(5_000));
+    try std.testing.expectEqual(@as(u64, 1), exp.snapshotStats().exported);
     release();
     released = true;
     try std.testing.expect(processExporter() == null);

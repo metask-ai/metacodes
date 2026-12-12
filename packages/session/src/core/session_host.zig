@@ -163,8 +163,7 @@ pub const CronJob = cron_registry.JobView;
 /// `CronJob.schedule`: `.once`, or `.recurring` with its cron expression.
 pub const CronSchedule = cron_registry.Schedule;
 
-/// How often an idle team lead's inbox, a locked file, is read: the bundled
-/// daemon's `session_service.LeadMail.POLL_MS`.
+/// How often an idle team lead's inbox, a locked file, is read.
 pub const lead_inbox_poll_ms: u64 = 500;
 
 /// The typed `source` and `kind` of the Run that reports a failed teammate
@@ -1052,6 +1051,7 @@ const HostRestore = struct {
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{dir}) catch return error.TranscriptNotFound;
         if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
         if (hosted.host.options.transcripts) {
+            try transcript.checkWritableFormat(dir, hosted.gpa);
             self.session_lock = try session_lock.SessionLock.acquire(dir);
             try transcript.loadTranscriptForResume(conversation, dir, hosted.gpa, &self.session_lock.?);
         } else {
@@ -1935,7 +1935,7 @@ pub const HostedSession = struct {
 
     /// Applies a submission's own `model` and `permission_mode` (#445), in
     /// that order, each journaled as `config_changed`, as the bundled daemon
-    /// journals a message's fields (`web/session.startSubmission`): even
+    /// journals a message's fields (`web/session.startAbiSubmission`): even
     /// when already in force, the model as resolved. The mode is checked
     /// before anything changes, so either refusal applies nothing; only a
     /// mode switch that fails once allowed (it cannot, while the driver

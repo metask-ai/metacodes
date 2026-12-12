@@ -1971,7 +1971,46 @@ const AbiSession = struct {
         self.facade_poisoned.store(true, .release);
     }
 
+    fn deliverTeamwork(self: *AbiSession, json: []const u8) error{CallbackFailed}!void {
+        const callback = self.callbacks.on_event orelse return;
+        self.core_session.callback_mutex.lock();
+        defer self.core_session.callback_mutex.unlock();
+        if (self.facade_poisoned.load(.acquire)) return error.CallbackFailed;
+        if (callback(self.callbacks.ctx, null, view(json)) != wire.EVENT_CONTINUE)
+            return error.CallbackFailed;
+    }
+
+    fn interviewProgress(raw: *anyopaque, observation: teamwork_session.progress.Observation) teamwork_session.progress.ObservationSink.Error!void {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        if (self.facade_poisoned.load(.acquire)) return error.CallbackFailed;
+        errdefer |err| {
+            const status: u32 = if (err == error.OutOfMemory) wire.STATUS_OUT_OF_MEMORY else wire.STATUS_CALLBACK_FAILED;
+            self.recordCallbackStatus(status);
+            self.teamwork.observation_status = status;
+            self.facade_poisoned.store(true, .release);
+            self.teamwork.abort.abort(.user_ctrl_c);
+        }
+        const json = stringifyJson(allocator, observation) catch return error.OutOfMemory;
+        defer allocator.free(json);
+        try self.deliverTeamwork(json);
+    }
+
+    fn backgroundProgress(raw: *anyopaque, observation: teamwork_session.progress.Observation) teamwork_session.progress.ObservationSink.Error!void {
+        const self: *AbiSession = @ptrCast(@alignCast(raw));
+        const json = stringifyJson(allocator, observation) catch {
+            self.teamwork.pending.fail(error.OutOfMemory);
+            return error.OutOfMemory;
+        };
+        errdefer allocator.free(json);
+        try self.teamwork.pending.append(observation.runId(), json);
+    }
+
     fn pollEvents(self: *AbiSession) !void {
+        if (self.teamwork.observers != null) {
+            var items = try self.teamwork.pending.take();
+            defer teamwork_session.ProgressQueue.release(&items);
+            for (items.items) |item| try self.deliverTeamwork(item.json);
+        }
         var ledger = try self.core_session.tasks.snapshotLedger(allocator);
         defer ledger.deinit();
         const encoded = try std.json.Stringify.valueAlloc(allocator, ledger.tasks, .{});
@@ -2587,7 +2626,7 @@ const AbiSession = struct {
         return outcome;
     }
 
-    fn bindRestoredTranscript(self: *AbiSession, restored: *const RestoredTranscript) !core.transcript.Writer {
+    fn bindRestoredTranscript(self: *AbiSession, restored: *const RestoredTranscript, writer_product: []const u8) !core.transcript.Writer {
         var lease = try self.core_session.snapshotCommittedForRunMeasurement();
         defer lease.deinit();
         const conversation = lease.conversation;
@@ -2599,6 +2638,8 @@ const AbiSession = struct {
         restored.session_lock.* = null;
         var writer = core.transcript.Writer.openExistingWithLock(allocator, dir, self.transcript_model, conversation.len(), held_lock);
         errdefer writer.deinit();
+        writer.setWriterProduct(writer_product);
+        restored.claim.setWriterProduct(writer_product);
         self.last_transcript_outcome = switch (restored.state) {
             .absent => outcome: {
                 restored.claim.writeInitial(self.transcript_model, conversation) catch |err|
@@ -5790,6 +5831,7 @@ fn statusText(status: u32) []const u8 {
         wire.STATUS_NOT_USER_MESSAGE => "not a user message",
         wire.STATUS_MESSAGE_POSITION_COMPACTED => "message position compacted",
         wire.STATUS_CONFIG_CONFLICT => "config conflict",
+        wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED => "unsupported transcript format",
         wire.STATUS_OUT_OF_MEMORY => "out of memory",
         wire.STATUS_BUSY => "busy",
         wire.STATUS_STALE_RUN => "stale run",
@@ -5963,9 +6005,9 @@ fn sessionTranscript(config: *const wire.SessionCreateConfigV1, out_error: ?*wir
         saved_id = hostSessionId(saved_text) orelse
             return .{ .refused = fail(wire.STATUS_INVALID_ARGUMENT, "saved_session_id is not a session id", out_error) };
     }
-    const root = core.state_root.resolve() catch |err| return .{ .refused = fail(
+    const root = core.state_root.resolveSessionsRoot() catch |err| return .{ .refused = fail(
         wire.STATUS_INVALID_STATE,
-        if (err == error.StateRootVerbatimUnsupported) auth_login.stateRootRefusal(err) else "persist_transcript needs a state root: pass RuntimeSettingsV1.state_dir or set METACODES_HOME",
+        if (err == error.StateRootVerbatimUnsupported) auth_login.sessionsRootRefusal(err) else "persist_transcript needs a sessions root or state root: pass RuntimeSettingsV1.sessions_dir, set METACODES_SESSIONS_DIR, pass RuntimeSettingsV1.state_dir, or set METACODES_HOME",
         out_error,
     ) };
     return .{ .chosen = .{ .state_root = .{ .path = root.path }, .saved_id = saved_id } };
@@ -6005,6 +6047,7 @@ fn sessionCreateErrorStatus(err: anyerror) u32 {
     return switch (err) {
         error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
         error.TranscriptNotFound, error.TranscriptExists => wire.STATUS_INVALID_ARGUMENT,
+        error.UnsupportedTranscriptFormat => wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED,
         error.SessionAlreadyOpen => wire.STATUS_LOGICAL_SESSION_CONFLICT,
         error.NotRefreshed => wire.STATUS_MCP_NOT_REFRESHED,
         error.InvalidMcpBinding, error.InvalidSelection => wire.STATUS_INVALID_MCP_SELECTION,
@@ -7490,6 +7533,7 @@ const SavedTranscriptRead = struct {
         var file_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const file = std.fmt.bufPrintZ(&file_buf, "{s}/transcript.jsonl", .{self.dir}) catch return error.TranscriptNotFound;
         if (!pfs.exists(file.ptr)) return error.TranscriptNotFound;
+        try core.transcript.checkWritableFormat(self.dir, allocator);
         self.session_lock = try core.session_lock.SessionLock.acquireWithHolder(self.dir, self.lock_holder_out);
         try core.transcript.loadTranscriptForResume(conversation, self.dir, allocator, &self.session_lock.?);
     }
@@ -7501,6 +7545,7 @@ const AbsentTranscript = struct {
 
     fn read(ctx: *anyopaque, _: *core.conversation.Conversation) core.agent_session.RestoredSessionState.ReadError!void {
         const self: *const AbsentTranscript = @ptrCast(@alignCast(ctx));
+        try core.transcript.checkWritableFormat(self.dir, allocator);
         var lock_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
         const lock_path = std.fmt.bufPrintZ(&lock_buf, "{s}/{s}", .{ self.dir, core.session_lock.FILE_NAME }) catch return error.PathTooLong;
         if (pfs.exists(lock_path.ptr)) {
@@ -7678,6 +7723,29 @@ fn usesMetaskGateway(base_url: ?[]const u8) bool {
     return @import("metacodes-ai").api.metask_oauth.usesGateway(allocator, root.path, base_url);
 }
 
+fn sessionStateRoot(state_dir: []const u8) core.state_root.Error![]const u8 {
+    if (state_dir.len != 0) return state_dir;
+    if (@import("platform").paths.metacodesHomeEnv() == null) return "";
+    const resolved = try core.state_root.resolve();
+    if (resolved.source != .env) return "";
+    return resolved.path;
+}
+
+fn refuseUnresolvableMetacodesHome(out_error: ?*wire.OwnedBytesV1) ?u32 {
+    if (runtime_settings.stateDirectoryOverride().len != 0) return null;
+    if (@import("platform").paths.metacodesHomeEnv() == null) return null;
+    _ = core.state_root.resolve() catch |err| return fail(wire.STATUS_INVALID_STATE, metacodesHomeRefusal(err), out_error);
+    return null;
+}
+
+fn metacodesHomeRefusal(err: core.state_root.Error) []const u8 {
+    return switch (err) {
+        error.StateRootNotAbsolute => "the state root (METACODES_HOME) must be an absolute path: pass RuntimeSettingsV1.state_dir or fix METACODES_HOME",
+        error.StateRootVerbatimUnsupported => host_path.refusal("the state root (METACODES_HOME)"),
+        else => "the state root (METACODES_HOME) cannot be resolved: pass RuntimeSettingsV1.state_dir or fix METACODES_HOME",
+    };
+}
+
 /// Construct a facade only from canonical, already-bounded inputs. The caller
 /// retains `skill_binding` on failure and transfers it on success.
 fn buildAbiSession(
@@ -7820,7 +7888,7 @@ fn buildAbiSession(
         config.protocol_kind_code,
     ) orelse return error.InvalidProviderProtocol;
     var workspace = config.workspace;
-    if (workspace.state_root.len == 0) workspace.state_root = runtime_settings.stateDirectoryOverride();
+    if (workspace.state_root.len == 0) workspace.state_root = try sessionStateRoot(runtime_settings.stateDirectoryOverride());
     const core_config = core.agent_session.SessionConfig{
         .provider_kind = config.provider_kind,
         .openai_protocol = openai_protocol,
@@ -7834,7 +7902,10 @@ fn buildAbiSession(
         .kg_state_root = if (core.state_root.resolve()) |resolved| resolved.path else |_| "",
         .kg_service_executable = runtime_settings.kgServiceExecutable(),
         .metask_ledger = usesMetaskGateway(config.base_url),
-        .artifact_store = .session_under_workspace_home,
+        .artifact_store = if (config.transcript) |persistence|
+            .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = config.workspace.root } }
+        else
+            .session_under_workspace_home,
         .run_journal = if (config.transcript) |persistence| switch (config.run_journal) {
             .session_under_workspace_home => .{ .saved_session = .{ .state_root = persistence.state_root, .cwd = config.workspace.root } },
             else => config.run_journal,
@@ -7955,8 +8026,9 @@ fn buildAbiSession(
             saved_dir = null;
             break :blk writer;
         } else if (config.restored != null)
-            try self.bindRestoredTranscript(config.restored_transcript orelse return error.TranscriptBindingFailed)
+            try self.bindRestoredTranscript(config.restored_transcript orelse return error.TranscriptBindingFailed, runtime_settings.writerProduct())
         else if (new_dir) |dir| blk: {
+            try core.transcript.checkWritableFormat(dir, allocator);
             try core.util_fs.mkdirParents(dir);
             var held_lock = try core.session_lock.SessionLock.acquireWithHolder(dir, config.lock_holder_out);
             errdefer held_lock.release();
@@ -7968,8 +8040,10 @@ fn buildAbiSession(
         } else core.transcript.Writer.initWithHolder(allocator, config.workspace.root, persistence.state_root, self.transcript_model, self.core_session.session_id, config.lock_holder_out) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             if (err == error.SessionAlreadyOpen) return error.SessionAlreadyOpen;
+            if (err == error.UnsupportedTranscriptFormat) return error.UnsupportedTranscriptFormat;
             return err;
         };
+        if (self.transcript_writer) |*writer| writer.setWriterProduct(runtime_settings.writerProduct());
     }
     self.core_session.recordSpansIn(if (self.transcript_writer) |*writer| writer.dir else null);
     // Session materialization proves that the restored state is encodable.
@@ -7990,7 +8064,8 @@ fn restoreCheckpoint(
     limits: session_checkpoint.Limits,
 ) !InternalRestoreResult {
     var supersession: ?Supersession = null;
-    return restoreCheckpointReporting(runtime, config, current_skill_binding, source, limits, &supersession);
+    var restored_session_id: ?core.session_id.SessionId = null;
+    return restoreCheckpointReporting(runtime, config, current_skill_binding, source, limits, &supersession, &restored_session_id);
 }
 
 fn restoreCheckpointReporting(
@@ -8000,6 +8075,7 @@ fn restoreCheckpointReporting(
     source: session_checkpoint.Source,
     limits: session_checkpoint.Limits,
     supersession: *?Supersession,
+    out_session_id: *?core.session_id.SessionId,
 ) !InternalRestoreResult {
     var runtime_call = try runtime.catalogs.enterCall();
     defer runtime_call.deinit();
@@ -8009,6 +8085,7 @@ fn restoreCheckpointReporting(
         limits,
     );
     defer decoded.deinit();
+    out_session_id.* = decoded.descriptor.session_id;
     if (config.transcript != null and decoded.descriptor.conversation_mode != .full)
         return error.ProjectionOnlyCheckpoint;
     var session_lock: ?core.session_lock.SessionLock = null;
@@ -8024,6 +8101,11 @@ fn restoreCheckpointReporting(
         const session_id = decoded.descriptor.session_id;
         if (!(try runtime.core_runtime.tryReserveSessionId(session_id))) return error.SessionAlreadyOpen;
         runtime.core_runtime.releaseSessionIdReservation(session_id);
+        core.transcript.checkRestorableFormat(dir, allocator) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.UnsupportedTranscriptFormat => error.UnsupportedTranscriptFormat,
+            else => error.TranscriptBindingFailed,
+        };
         core.util_fs.mkdirParents(dir) catch return error.TranscriptBindingFailed;
         session_lock = core.session_lock.SessionLock.acquireWithHolder(dir, config.lock_holder_out) catch |err| return switch (err) {
             error.SessionAlreadyOpen => error.SessionAlreadyOpen,
@@ -8032,11 +8114,13 @@ fn restoreCheckpointReporting(
         claim = core.transcript.Claim.acquire(allocator, dir) catch |err| return switch (err) {
             error.OutOfMemory => error.OutOfMemory,
             error.LockBusy => error.LockBusy,
+            error.UnsupportedTranscriptFormat => error.UnsupportedTranscriptFormat,
             else => error.TranscriptBindingFailed,
         };
         const checkpoint_messages = decoded.conversation.len();
         inspected = claim.?.inspect(allocator) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.UnsupportedTranscriptFormat => return error.UnsupportedTranscriptFormat,
             error.UnparsableRecord, error.TranscriptTooLarge, error.TranscriptLineTooLarge => {
                 supersession.* = .{ .checkpoint_messages = checkpoint_messages, .transcript_messages = null };
                 return error.CheckpointSuperseded;
@@ -8739,6 +8823,7 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
     const raw_home = text(host.workspace_home) catch |err| return failError(wire.STATUS_INVALID_ARGUMENT, err, out_error);
     if (api_key.len == 0 or model.len == 0 or raw_root.len == 0) return fail(wire.STATUS_INVALID_ARGUMENT, "api_key, model and workspace_root are required", out_error);
     if (refuseInvalidCredential(api_key, out_error)) |status| return status;
+    if (refuseUnresolvableMetacodesHome(out_error)) |status| return status;
     const transcript_persistence = switch (sessionTranscript(config, out_error)) {
         .refused => |status| return status,
         .chosen => |chosen| chosen,
@@ -8859,6 +8944,17 @@ fn sessionCreateWithState(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*co
             var msg_buf: [256]u8 = undefined;
             return fail(wire.STATUS_LOGICAL_SESSION_CONFLICT, core.session_lock.describeConflict(&msg_buf, lock_holder), out_error);
         }
+        if (err == error.UnsupportedTranscriptFormat) {
+            var diag_arena = std.heap.ArenaAllocator.init(allocator);
+            defer diag_arena.deinit();
+            const info: core.transcript.FormatInfo = if (transcript_persistence) |p| blk: {
+                const sid = p.saved_id orelse new_session_id orelse break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+                const dir = core.transcript.sessionDir(diag_arena.allocator(), p.state_root, workspace.root, sid) catch break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+                break :blk core.transcript.readFormatInfo(dir, diag_arena.allocator()) catch .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+            } else .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+            const msg = core.transcript.formatUnsupportedDiagnostic(diag_arena.allocator(), info) catch "saved session uses a newer format version than this build supports; upgrade before continuing";
+            return fail(wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED, msg, out_error);
+        }
         return failError(
             if (err == error.OutOfMemory)
                 wire.STATUS_OUT_OF_MEMORY
@@ -8919,6 +9015,7 @@ fn sessionRestoreWithState(
         return fail(wire.STATUS_INVALID_ARGUMENT, "out_session is required", out_error);
     const report_out = out_report orelse
         return fail(wire.STATUS_INVALID_ARGUMENT, "out_restore_report_json is required", out_error);
+    if (refuseUnresolvableMetacodesHome(out_error)) |status| return status;
     if (config.struct_size != @sizeOf(wire.SessionRestoreConfigV1) or
         config.reserved0 != 0 or config.reserved1 != 0 or !allZero(config.reserved) or
         host.struct_size != @sizeOf(wire.SessionHostConfigV1) or
@@ -9045,6 +9142,7 @@ fn sessionRestoreWithState(
         binding.deinit(&runtime.catalogs);
     var source = AbiCheckpointSource{ .descriptor = source_raw.* };
     var supersession: ?Supersession = null;
+    var restored_session_id: ?core.session_id.SessionId = null;
     var lock_holder: core.session_lock.LockHolder = .none;
     const restored = restoreCheckpointReporting(
         runtime,
@@ -9074,11 +9172,23 @@ fn sessionRestoreWithState(
         source.interface(),
         limits,
         &supersession,
+        &restored_session_id,
     ) catch |err| {
         if (supersession) |refused| return failSuperseded(refused, out_error);
         if (err == error.SessionAlreadyOpen and lock_holder != .none) {
             var msg_buf: [256]u8 = undefined;
             return fail(wire.STATUS_LOGICAL_SESSION_CONFLICT, core.session_lock.describeConflict(&msg_buf, lock_holder), out_error);
+        }
+        if (err == error.UnsupportedTranscriptFormat) {
+            var diag_arena = std.heap.ArenaAllocator.init(allocator);
+            defer diag_arena.deinit();
+            const info: core.transcript.FormatInfo = if (transcript) |p| blk: {
+                const sid = restored_session_id orelse p.saved_id orelse break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+                const dir = core.transcript.sessionDir(diag_arena.allocator(), p.state_root, workspace.root, sid) catch break :blk .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+                break :blk core.transcript.readFormatInfo(dir, diag_arena.allocator()) catch .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+            } else .{ .format_version = core.transcript.FORMAT_VERSION + 1 };
+            const msg = core.transcript.formatUnsupportedDiagnostic(diag_arena.allocator(), info) catch "saved session uses a newer format version than this build supports; upgrade before continuing";
+            return fail(wire.STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED, msg, out_error);
         }
         return failError(switch (err) {
             error.OutOfMemory => wire.STATUS_OUT_OF_MEMORY,
@@ -9142,10 +9252,11 @@ fn sessionInitialize(runtime_handle: ?*wire.RuntimeHandle, config_ptr: ?*const w
     const status = if (config.create_config) |create_config|
         sessionCreateWithState(runtime_handle, create_config, callbacks, &session, out_error, goal)
     else blk: {
+        if (refuseUnresolvableMetacodesHome(out_error)) |status| break :blk status;
         const transcript: ?TranscriptPersistence = if (config.restore_transcript == 1) persistence: {
-            const root = core.state_root.resolve() catch |err| return fail(
+            const root = core.state_root.resolveSessionsRoot() catch |err| return fail(
                 wire.STATUS_INVALID_STATE,
-                if (err == error.StateRootVerbatimUnsupported) auth_login.stateRootRefusal(err) else "transcript binding requires a state root",
+                if (err == error.StateRootVerbatimUnsupported) auth_login.sessionsRootRefusal(err) else "transcript binding requires a sessions root or state root",
                 out_error,
             );
             break :persistence .{ .state_root = .{ .path = root.path } };
@@ -9216,6 +9327,7 @@ fn sessionPollEvents(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBytesV
     if ((self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS) == 0) return wire.STATUS_OK;
     self.pollEvents() catch |err| {
         if (err == error.OutOfMemory) self.recordCallbackStatus(wire.STATUS_OUT_OF_MEMORY);
+        if (err == error.ResourceLimit) self.recordCallbackStatus(wire.STATUS_RESOURCE_LIMIT);
         return self.failOnRecordedCallbackFailure(out_error);
     };
     return wire.STATUS_OK;
@@ -9233,7 +9345,7 @@ fn sessionStopBackground(handle: ?*wire.SessionHandle, out_error: ?*wire.OwnedBy
     defer self.finishMutation();
     self.core_session.stopBackgroundWork() catch |err|
         return failError(if (err == error.SessionBusy) wire.STATUS_BUSY else wire.STATUS_INVALID_STATE, err, out_error);
-    self.teamwork.deinit();
+    self.teamwork.stopBackground();
     return wire.STATUS_OK;
 }
 
@@ -10055,6 +10167,7 @@ fn transcriptErrorCode(outcome: session_authority.TranscriptPersistOutcome) u32 
             .lock_busy => wire.TRANSCRIPT_ERROR_LOCK_BUSY,
             .out_of_memory => wire.TRANSCRIPT_ERROR_OUT_OF_MEMORY,
             .io_error => wire.TRANSCRIPT_ERROR_IO,
+            .unsupported_format => wire.TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT,
         },
     };
 }
@@ -10712,6 +10825,14 @@ fn teamworkPrepare(self: *AbiSession, request: []const u8, failure: *auth_login.
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    if (self.teamwork.observers == null and self.core_session.runtime.preview.teamwork and
+        self.callbacks.flags & wire.CALLBACK_FLAG_EXTENDED_EVENTS != 0)
+    {
+        self.teamwork.observers = .{
+            .interview = .{ .ctx = self, .publish = AbiSession.interviewProgress },
+            .background = .{ .ctx = self, .publish = AbiSession.backgroundProgress },
+        };
+    }
     return teamwork_session.prepare(self.core_session, &self.teamwork, request, failure);
 }
 
@@ -11446,7 +11567,7 @@ test "ABI discovery is versioned" {
     try std.testing.expect(metask_agentcore_get_api(0) == null);
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
-    try std.testing.expectEqual(@as(u32, 32), api.abi_revision);
+    try std.testing.expectEqual(@as(u32, 34), api.abi_revision);
     try std.testing.expectEqual(@as(usize, 144), api.struct_size);
     try std.testing.expectEqual(@as(u32, 40), api.teamwork.?.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.team.?.struct_size);

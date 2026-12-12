@@ -140,6 +140,24 @@ pub fn stateRootRefusal(err: state_root.Error) []const u8 {
     };
 }
 
+pub fn resolvedSessionsRoot(failure: *Failure) Error![]const u8 {
+    const resolved = state_root.resolveSessionsRoot() catch |err| return refuse(failure, wire.STATUS_INVALID_STATE, sessionsRootRefusal(err));
+    return resolved.path;
+}
+
+pub fn sessionsRootRefusal(err: state_root.Error) []const u8 {
+    return switch (err) {
+        error.StateRootVerbatimUnsupported => if (platform.paths.metacodesSessionsDirEnv()) |env|
+            if (env.len != 0)
+                @import("host_path.zig").refusal("the sessions root (METACODES_SESSIONS_DIR)")
+            else
+                @import("host_path.zig").refusal("the state root (METACODES_HOME)")
+        else
+            @import("host_path.zig").refusal("the state root (METACODES_HOME)"),
+        else => "no sessions root: pass RuntimeSettingsV1.sessions_dir, set METACODES_SESSIONS_DIR, pass RuntimeSettingsV1.state_dir, or set METACODES_HOME",
+    };
+}
+
 pub fn parseRequest(comptime T: type, arena: std.mem.Allocator, bytes: []const u8, failure: *Failure) Error!T {
     if (bytes.len == 0) return .{};
     return std.json.parseFromSliceLeaky(T, arena, bytes, .{}) catch |err| switch (err) {

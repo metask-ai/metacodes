@@ -14,7 +14,7 @@ import os
 import re
 import sys
 
-from tty_driver import READY, case_tmpdir, run, wait_for
+from tty_driver import READY, WAIT_S, case_tmpdir, run, wait_for
 from asserts import TTYAssert
 from screen import Screen
 
@@ -90,7 +90,7 @@ def test_sigcont_restores_raw_input_after_shell_cooked_the_tty(bin_path):
     # newline and the input box stays empty.
     raw = run(
         bin_path,
-        [READY, "signal:stopcont:cooked", "sleep:0.5", "type:ab", "sleep:0.6"],
+        [READY, "signal:stopcont:cooked", "type:ab", f"waitline:❯ ab:{WAIT_S}"],
     )
     a = TTYAssert(raw)
     a.assert_input_echo("ab")

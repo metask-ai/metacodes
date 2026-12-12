@@ -5,6 +5,8 @@
 > 本文管"UI 状态怎么算";"屏幕和 scrollback 上每个字节归谁、谁能擦"(Renderer 独占 scrollback 写入、erase/print/redraw 成对、半行续接快照、只用 ED 0、不用 DECSC/DECRC)见 ADR [TUI_VIEWPORT_OWNERSHIP](TUI_VIEWPORT_OWNERSHIP.md),由 `zig build test:scrollback` 执行。
 > 状态:设计稿(2026-06-05),供逐阶段实施依据;§8 阶段所有权(#330)已落地(2026-10-28),§1 字段树按现状更新。
 
+> 适用范围:内置界面(`apps/cli/src/repl`)。默认界面 `metacodes-tui` 的状态在 `apps/cli/tui-rs`,本文不描述它。
+
 ## §0 病根(为何重构)
 
 cc-zig UI 现状 = **命令式 + 散点重绘**:

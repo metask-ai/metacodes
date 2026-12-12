@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[2]
 CONTRACT_PATH = ROOT / "tests/contract/bench_consumer.json"
 ARGUMENTS_PATH = ROOT / "packages/runner/src/arguments.zig"
 TYPES_PATH = ROOT / "packages/ai/src/types.zig"
+EFFORT_PATH = ROOT / "packages/base/src/util/reasoning_effort.zig"
 TEAMWORK_CMD_PATH = ROOT / "packages/teamwork/src/command.zig"
 SCHEMA_SOURCES = (
     ROOT / "packages/guard/src/tools/observation.zig",
@@ -45,6 +46,7 @@ def check_cli_contract(
     contract: Mapping[str, object],
     arguments_text: str,
     types_text: str,
+    effort_text: str,
     teamwork_text: str,
 ) -> List[str]:
     errors: List[str] = []
@@ -55,7 +57,7 @@ def check_cli_contract(
     for feature in contract["preview_features"]:
         if feature not in previews:
             errors.append(f"missing PreviewFeature.{feature}")
-    efforts = set(enum_members(types_text, "pub const ReasoningEffort = enum {"))
+    efforts = set(enum_members(effort_text, "pub const ReasoningEffort = enum {"))
     for effort in contract["reasoning_efforts"]:
         if effort not in efforts:
             errors.append(f"missing ReasoningEffort.{effort}")
@@ -98,6 +100,7 @@ class BenchConsumerContractTest(unittest.TestCase):
             contract,
             ARGUMENTS_PATH.read_text(encoding="utf-8"),
             TYPES_PATH.read_text(encoding="utf-8"),
+            EFFORT_PATH.read_text(encoding="utf-8"),
             TEAMWORK_CMD_PATH.read_text(encoding="utf-8"),
         )
         self.assertEqual(errors, [])
@@ -136,7 +139,9 @@ class BenchConsumerContractTest(unittest.TestCase):
             'eq(arg, "--removed-request-file")',
             1,
         )
-        cli_errors = check_cli_contract(contract, arguments_text, types_text, teamwork_text)
+        effort_text = EFFORT_PATH.read_text(encoding="utf-8").replace("    high,\n", "", 1)
+        cli_errors = check_cli_contract(contract, arguments_text, types_text, effort_text, teamwork_text)
+        self.assertIn("missing ReasoningEffort.high", cli_errors)
         self.assertIn("missing runner CLI flag --stall-gate", cli_errors)
         self.assertIn("missing PreviewFeature.execute_code", cli_errors)
         self.assertIn("missing teamwork CLI flag --request-file", cli_errors)

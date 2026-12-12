@@ -1,7 +1,7 @@
 pub mod add_dir;
 mod agents_cmd;
 pub mod alias;
-mod clear;
+pub mod clear;
 mod compact;
 mod config;
 pub mod cost;
@@ -21,7 +21,7 @@ pub mod macros;
 mod mcp;
 pub mod memory;
 mod mode;
-mod model;
+pub mod model;
 mod permissions;
 pub mod providers;
 mod resume;

@@ -552,3 +552,180 @@ with its own shortcuts) still sent `0d` with the entry only in the Default
 profile's file. The key spelling rules come from VS Code's own keybinding
 parser (in the 1.105 bundle): modifiers first, `+` or `-` between, so
 `shift-enter` counts and `enter+shift` names no key.
+
+### Reaching a Terminal that is already running
+
+Whether the mapping can reach a running Terminal, so that nobody has to quit
+it, is measured by `scripts/apple_terminal_keys.py`, which keeps the method
+above in the repository. It opens Terminal windows that record the bytes their
+tty receives, presses the keys with System Events (`--keys manual` asks you to
+press them instead), and sends its AppleScript from a window inside Terminal,
+which is where metacodes would send it from. System Events presses a key only
+after it has seen that Terminal is the frontmost application and the probe
+window its front window; otherwise the key is not sent and the run ends. That
+needs the Accessibility permission (System Settings › Privacy & Security) for
+the application the script was started from.
+
+```sh
+python3 scripts/apple_terminal_keys.py probe --out <dir>
+python3 scripts/apple_terminal_keys.py reload-experiment --real-terminal --out <dir>
+python3 scripts/apple_terminal_keys.py restore --out <dir>
+python3 scripts/apple_terminal_keys.py table <dir>/results.json
+```
+
+`probe` prints what Shift+Return, Return and other keys send in a new window,
+for checking any later change to the settings. `reload-experiment` tries three
+ways to get Shift+Return into a running Terminal, then puts the settings back
+and compares them with the backup it took first:
+
+1. write the profile with the mapping to a `.terminal` file and `open` it, so
+   Terminal imports it and opens a window with it;
+2. then point the tab that was already open at the imported profile
+   (`set current settings of <tab> to settings set "<name>"`) and, with
+   `--set-default`, make that profile the default and startup profile for as
+   long as it takes to open a window;
+3. as the control, add the mapping with `defaults import`, as
+   `/terminal-setup` does, and point the tab at the profile of that name.
+
+It works on a temporary copy of the default profile (`metacodes-key-probe-…`)
+and leaves the profiles you have alone; `--base default` tests the default
+profile itself and is meant for a machine that is thrown away afterwards.
+While a run is going, do not change or remove an existing Terminal profile
+yourself: Terminal can write its profiles back to the saved settings when one
+changes (see "Terminal saves its own copy over an outside change" below), and
+the undo then puts the saved copy from before the run back, which drops your
+change to it or brings back a profile you removed. A profile you add is kept.
+Ctrl+C and SIGTERM end a run through the same undo. The undo deletes only
+the profiles the run brought in: the names it wrote down before each import,
+names with its prefix, and the numbered copies Terminal made of those
+(`Homebrew 1`). The default and startup selection is set back only while it
+points at one of them. Any other new profile or selection, such as one you
+made meanwhile, is left as it is and listed in the results. `restore` does
+the same for a run that was killed; it closes no windows. A run closes a window only when
+every tab in it is one it opened: with "Prefer tabs when opening documents"
+set to Always (System Settings › Desktop & Dock) its tabs join one of your
+windows, and they are then left open and listed. `--restart-terminal` asks
+Terminal to quit by AppleScript; no key is sent to make it. The
+`Apple Terminal key probe` workflow
+(`.github/workflows/apple-terminal-keys.yml`, started by hand) runs `probe` and
+both forms of the experiment on GitHub's macOS 15 and macOS 26 runners and
+reopens Terminal at the end to see what it kept. Its `runners` input takes
+`macos-15`, `macos-26` or `both`.
+
+Four more commands run only on a GitHub macOS runner (they refuse anywhere
+else, because they reset Terminal's automation grant or read and drive
+Terminal on the machine they run on). `fresh-probe` reads the saved settings
+and the profiles that ship inside Terminal.app before anything changes them.
+`tcc-probe` resets Terminal's Apple events grant and times the first AppleScript
+sent from inside Terminal, with a 5 second limit. It refuses to run while
+Terminal is already open, so the dialogs it sees are its own, and it records the
+output directories that were there before it ran (`siblings_at_start`); the
+workflow runs it before any other probe opens Terminal. `focus-probe` sends its
+AppleScript from inside Terminal, gives up after about 15 seconds per call when
+no answer comes back, and sends keys while Terminal opens an imported profile to
+report which window got them. Its description file and windows are removed
+even when its first call is refused.
+A `closed` answer from AppleScript's `close window` does not prove that the window
+is gone: a window whose shell is still running a process stays open behind a
+confirmation sheet, and the answer is still `closed` (seen on the runner). After
+the import window is closed, read Terminal's tab list again to check that the tab
+is gone; the probes take the list as the check, not the answer.
+
+`product-check` runs `metacodes terminal-setup` in a Terminal tab, with its
+state under the output directory (`--state-dir`), and checks the result; with
+`--reopen` it quits and reopens Terminal before the undo. It reports `not wired`
+and changes nothing when the binary's `terminal-setup --dry-run` does not print
+its profile-copy line, and exits 1 when a check fails.
+
+"Current tab" and "New window" are the bytes Shift+Return sent right after the
+step, without reopening Terminal: `1b 0d` is the newline, `0d` a plain Return.
+The rows for macOS 15 and 26 come from one run of the workflow on GitHub's
+Apple silicon runners (run 48596716609, at `1ae26db4`): macOS 15.8.2 with
+Terminal 2.14 (455.1), whose default profile is Basic, and macOS 26.7.2 with
+Terminal 2.15 (470.2), whose default profile is Clear Dark. They show the run
+on the default profile itself (`--base default`); the run on a temporary copy
+gave the same in every cell except the name, the timing and route 3's undo
+cell. That cell says the mapping went with the temporary profile, which the
+undo deleted. The default-profile run's cell says the mapping was gone from the
+saved settings once Terminal saved its profiles, and that its undo ran no
+`defaults import`, because the saved settings already matched the start. Its
+name was `metacodes-key-probe-… 1`, and the AppleScript answers took 0.1 s and
+0.5 s.
+
+| macOS | Route | Current tab | New window | Authorization prompt | Colours and font | Name given | Undo |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 15.8.2 (arm64, GitHub runner) | 1. `open` an exported profile with the mapping | `0d` | `1b 0d` | none: `open` only, no dialog | kept | `Basic 1` | `delete settings set` removed it; saved profiles as before; same after reopening Terminal |
+| 15.8.2 (arm64, GitHub runner) | 2. then switch the tab to it by AppleScript, make it default and startup | `1b 0d` | `1b 0d` | none from inside Terminal (answered in 0.1 s) | kept | n/a | `delete settings set` removed it; default and startup set back; saved profiles as before; same after reopening Terminal |
+| 15.8.2 (arm64, GitHub runner) | 3. `defaults import`, then point the tab at the same profile by AppleScript | `0d` | `0d` | none from inside Terminal (answered in 0.1 s) | kept | n/a | the mapping was gone from the saved settings once Terminal saved its profiles (see below); undo ran no `defaults import`, because the saved settings already matched the start; saved profiles as before; same after reopening Terminal |
+| 26.7.2 (arm64, GitHub runner) | 1. `open` an exported profile with the mapping | `0d` | `1b 0d` | none: `open` only, no dialog | kept | `Clear Dark 1` | `delete settings set` removed it; saved profiles as before; same after reopening Terminal |
+| 26.7.2 (arm64, GitHub runner) | 2. then switch the tab to it by AppleScript, make it default and startup | `1b 0d` | `1b 0d` | none from inside Terminal (answered in 0.4 s) | kept | n/a | `delete settings set` removed it; default and startup set back; saved profiles as before; same after reopening Terminal |
+| 26.7.2 (arm64, GitHub runner) | 3. `defaults import`, then point the tab at the same profile by AppleScript | `0d` | `0d` | none from inside Terminal (answered in 0.4 s) | kept | n/a | the mapping was gone from the saved settings once Terminal saved its profiles (see below); undo ran no `defaults import`, because the saved settings already matched the start; saved profiles as before; same after reopening Terminal |
+| 27.3 (arm64) | 1. `open` an exported profile with the mapping | to be measured: needs the Accessibility permission or `--keys manual` | | | | | |
+| 27.3 (arm64) | 2. then switch the tab to it by AppleScript, make it default and startup | to be measured: needs the Accessibility permission or `--keys manual` | | | | | |
+| 27.3 (arm64) | 3. `defaults import`, then point the tab at the same profile by AppleScript | to be measured: needs the Accessibility permission or `--keys manual` | | | | | |
+
+What the two systems agree on:
+
+- **Route 2 reaches a running Terminal.** The tab that was already open sent
+  `1b 0d` as soon as AppleScript pointed it at the imported profile, and with
+  that profile as the default and startup profile a new window sent `1b 0d`
+  too. Return, F5, Shift+Right and Option+Left sent the same in that tab as
+  in an untouched Terminal (`0d`, `1b 5b 31 35 7e`, `1b 5b 31 3b 32 43`,
+  `1b 62`). Only the tab the script points at changes; other open tabs were
+  not part of the run.
+- **Route 1 alone does not.** Only the window Terminal opens for the imported
+  profile sent `1b 0d`. The tab that was already open still sent `0d`, and
+  the import left the default and startup profile as they were.
+- **Route 3 does not.** After `defaults import` the saved profile held the
+  mapping, and the tab still sent `0d`: before and after AppleScript pointed
+  it at the profile of that name, and in a new window. A running Terminal
+  does not read its saved settings again.
+- **Import.** Terminal kept the profile that was there and named the import
+  after it with a number (`Basic 1`, `Clear Dark 1`). The imported profile's
+  saved settings equalled the exported ones apart from the name and the key
+  map, and its colours, font name and font size read the same through
+  AppleScript. No dialog appeared.
+- **Undo.** `delete settings set` took the imported profile out of Terminal
+  and out of the saved settings at once, the default and startup profile set
+  back by AppleScript stayed set back, and the saved profiles equalled the
+  backup, also after Terminal was quit and reopened.
+- **Terminal saves its own copy over an outside change.** In the run on the
+  default profile, route 3 had put the mapping into the default profile with
+  `defaults import`. After the script closed its windows and deleted the
+  imported profile by AppleScript, the saved default profile no longer held
+  the mapping, though the script had not touched the saved settings again:
+  Terminal had written its profiles back. A change in Terminal's Settings
+  window was not tried.
+
+What these results rest on:
+
+- **Automation grants on the runners.** The workflow lists them before and
+  after the run (`grants-before.txt`, `grants-after.txt`,
+  `system-grants-before.txt` in the artifact); the two images are alike and
+  the run changed nothing. The user's grants hold Accessibility for
+  `/bin/bash`, `/usr/bin/osascript` and Terminal, and Apple events to System
+  Events for the same three: that is what lets the script press keys there.
+  There is no grant for Terminal to control Terminal, before or after, so
+  the AppleScript sent from inside Terminal ran without one and recorded
+  none. The system's grants do hold an Apple events entry for Terminal that
+  names no target, so the runners do not prove that a Mac without it shows no
+  prompt; the 27.3 machine below gave the same answer, and its grants could
+  not be read.
+- **AppleScript from outside Terminal was not measured.** The images grant
+  control of Terminal to their own agents, so what the script sent from
+  outside (asking Terminal to quit) says nothing about a prompt when
+  metacodes runs in another terminal.
+- **The runners are not a user's Mac.** A new account with Terminal's stock
+  profiles and nothing else open; Basic stores only a font, Clear Dark
+  colours and a font too. No profile with a key map, background image or
+  window group of its own, every probe window a window of its own (no
+  "Prefer tabs when opening documents"), and keys from System Events instead
+  of a keyboard. What Terminal kept was checked across one quit and reopen,
+  minutes later.
+
+On macOS 27.3 (Terminal 2.15, 489.11) one thing is measured so far:
+AppleScript sent to Terminal from a window inside Terminal, listing the
+profiles and closing a window, ran at once and without an authorization
+prompt (0.45 s, nobody at the machine). The keys were not pressed there: the
+application the script was started from had no Accessibility permission, and
+System Events refused (error -1719).

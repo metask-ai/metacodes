@@ -128,10 +128,6 @@
         {
           "file": "doc/AGENTCORE_BINARY_ABI.md",
           "regex": "`RuntimeSettingsV1` \\((\\d+) bytes\\)"
-        },
-        {
-          "file": "sdk/CHANGELOG.md",
-          "regex": "`RuntimeSettingsV1` \\((\\d+) bytes\\)"
         }
       ]
     },

@@ -6,7 +6,7 @@ pub const METASK_AGENTCORE_CALLBACK_FLAGS_ALL: u64 = 3;
 
 pub const METASK_AGENTCORE_ABI_V1: u32 = 1;
 pub const METASK_AGENTCORE_ABI_V1_EXTENSIONS: u32 = 65537;
-pub const METASK_AGENTCORE_ABI_REVISION: u32 = 32;
+pub const METASK_AGENTCORE_ABI_REVISION: u32 = 34;
 pub const METASK_AGENTCORE_STATUS_OK: u32 = 0;
 pub const METASK_AGENTCORE_STATUS_INVALID_ARGUMENT: u32 = 1;
 pub const METASK_AGENTCORE_STATUS_OUT_OF_MEMORY: u32 = 2;
@@ -42,6 +42,7 @@ pub const METASK_AGENTCORE_STATUS_NOT_USER_MESSAGE: u32 = 32;
 pub const METASK_AGENTCORE_STATUS_MESSAGE_POSITION_COMPACTED: u32 = 33;
 pub const METASK_AGENTCORE_STATUS_CONFIG_CONFLICT: u32 = 34;
 pub const METASK_AGENTCORE_STATUS_CHECKPOINT_SUPERSEDED: u32 = 35;
+pub const METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED: u32 = 36;
 pub const METASK_AGENTCORE_PROVIDER_ANTHROPIC: u32 = 1;
 pub const METASK_AGENTCORE_PROVIDER_OPENAI: u32 = 2;
 pub const METASK_AGENTCORE_PROVIDER_GEMINI: u32 = 3;
@@ -123,6 +124,7 @@ pub const METASK_AGENTCORE_MAX_MODEL_CAPABILITY_MODEL_BYTES_V1: u32 = 256;
 pub const METASK_AGENTCORE_MAX_MODEL_PRICES_V1: u32 = 256;
 pub const METASK_AGENTCORE_MAX_MODEL_PRICE_MODEL_BYTES_V1: u32 = 256;
 pub const METASK_AGENTCORE_MAX_LOG_MODULES_BYTES_V1: u32 = 4096;
+pub const METASK_AGENTCORE_MAX_WRITER_PRODUCT_BYTES_V1: u32 = 128;
 pub const METASK_AGENTCORE_MAX_SKILL_CATALOG_SKILLS_V1: u32 = 1024;
 pub const METASK_AGENTCORE_MAX_SKILL_CATALOG_DESCRIPTOR_BYTES_V1: u32 = 4194304;
 pub const METASK_AGENTCORE_MAX_SKILL_FILE_CONTENT_BYTES_V1: u32 = 16777216;
@@ -223,6 +225,7 @@ pub const METASK_AGENTCORE_TRANSCRIPT_ERROR_PATH_TOO_LONG: u32 = 4;
 pub const METASK_AGENTCORE_TRANSCRIPT_ERROR_LOCK_BUSY: u32 = 5;
 pub const METASK_AGENTCORE_TRANSCRIPT_ERROR_OUT_OF_MEMORY: u32 = 6;
 pub const METASK_AGENTCORE_TRANSCRIPT_ERROR_IO: u32 = 7;
+pub const METASK_AGENTCORE_TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT: u32 = 8;
 pub const METASK_AGENTCORE_MCP_TRANSPORT_STDIO: u32 = 1;
 pub const METASK_AGENTCORE_MCP_TRANSPORT_STREAMABLE_HTTP: u32 = 2;
 pub const METASK_AGENTCORE_MCP_NEGOTIATION_AUTO: u32 = 1;
@@ -258,6 +261,8 @@ pub const METASK_AGENTCORE_MCP_NOTIFY_FAILED: u32 = 1;
 pub const METASK_AGENTCORE_CHECKPOINT_IO_OK: u32 = 0;
 pub const METASK_AGENTCORE_CHECKPOINT_IO_FAILED: u32 = 1;
 pub const METASK_AGENTCORE_CHECKPOINT_IO_FATAL: u32 = 2;
+pub const METASK_AGENTCORE_EVENT_TAG_TEAMWORK_SNAPSHOT: &[u8; 18] = b"teamwork_snapshot\0";
+pub const METASK_AGENTCORE_EVENT_TAG_TEAMWORK_EVENT: &[u8; 15] = b"teamwork_event\0";
 pub const METASK_AGENTCORE_EVENT_CONTINUE: u32 = 0;
 pub const METASK_AGENTCORE_EVENT_FATAL: u32 = 1;
 pub const METASK_AGENTCORE_UI_ANSWERED: u32 = 0;
@@ -903,12 +908,13 @@ pub struct metask_agentcore_runtime_settings_v1 {
     pub signal_policy_code: u32,
     pub telemetry_code: u32,
     pub kg_service_executable: metask_agentcore_bytes_view_v1,
-    pub reserved: [u64; 2usize],
+    pub writer_product: metask_agentcore_bytes_view_v1,
+    pub sessions_dir: metask_agentcore_bytes_view_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of metask_agentcore_runtime_settings_v1"]
-        [::std::mem::size_of::<metask_agentcore_runtime_settings_v1>() - 120usize];
+        [::std::mem::size_of::<metask_agentcore_runtime_settings_v1>() - 136usize];
     ["Alignment of metask_agentcore_runtime_settings_v1"]
         [::std::mem::align_of::<metask_agentcore_runtime_settings_v1>() - 8usize];
     ["Offset of field: metask_agentcore_runtime_settings_v1::struct_size"]
@@ -941,8 +947,10 @@ const _: () = {
         metask_agentcore_runtime_settings_v1,
         kg_service_executable
     ) - 88usize];
-    ["Offset of field: metask_agentcore_runtime_settings_v1::reserved"]
-        [::std::mem::offset_of!(metask_agentcore_runtime_settings_v1, reserved) - 104usize];
+    ["Offset of field: metask_agentcore_runtime_settings_v1::writer_product"]
+        [::std::mem::offset_of!(metask_agentcore_runtime_settings_v1, writer_product) - 104usize];
+    ["Offset of field: metask_agentcore_runtime_settings_v1::sessions_dir"]
+        [::std::mem::offset_of!(metask_agentcore_runtime_settings_v1, sessions_dir) - 120usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

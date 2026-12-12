@@ -22,19 +22,23 @@ pub const StartKernel = *const fn (state_dir: []const u8) bool;
 const feedback_reproduce = @import("feedback_reproduce.zig");
 const KernelCommand = @import("metacodes-internal").kernel_command.KernelCommand;
 
-pub fn run(init: std.process.Init, allocator: std.mem.Allocator, leading: u8, start_kernel: StartKernel) ?u8 {
+pub fn run(init: std.process.Init, allocator: std.mem.Allocator, leading_state_dir: startup.LeadingStateDir, start_kernel: StartKernel) ?u8 {
     var args = arguments.argsIter(init);
     defer args.deinit();
     _ = args.next();
-    for (0..leading) |_| _ = args.next();
+    for (0..leading_state_dir.consumed) |_| _ = args.next();
     const cmd = args.next() orelse return null;
     const command = std.meta.stringToEnum(KernelCommand, cmd) orelse return null;
     const state_dir = if (command == .doctor) "" else startup.hostStateRoot() catch return 2;
+    const sessions_dir = if (command == .doctor) "" else startup.hostSessionsRoot() catch return 2;
+    const explicit_state_dir: ?[]const u8 = if (leading_state_dir.value != null) state_dir else null;
+    const explicit_sessions_dir: ?[]const u8 = if (leading_state_dir.sessions_dir != null) sessions_dir else null;
+    const command_name = startup.invokedCommand(allocator);
     if (!start_kernel(state_dir)) return 2;
     return switch (command) {
         .doctor => runDoctor(&args, allocator, init.io),
-        .feedback => feedback_reproduce.run(&args, allocator, init.io, state_dir),
-        .import => import_cli.run(&args, allocator, state_dir, startup.invokedCommand(allocator)),
+        .feedback => feedback_reproduce.run(&args, allocator, init.io, state_dir, sessions_dir, explicit_state_dir, explicit_sessions_dir, command_name),
+        .import => import_cli.run(&args, allocator, sessions_dir, explicit_state_dir, explicit_sessions_dir, command_name),
         .kgd => runKgd(&args, allocator),
         .kg => runKg(&args, allocator),
         .sealed => sealed_cli.run(&args, allocator, init.io, state_dir),

@@ -1,6 +1,7 @@
 use serde_json::Value;
 
 use crate::kernel::MetaskCredential;
+use crate::kernel::OffersAsk;
 use crate::kernel::ReadinessCheck;
 use crate::route::start::METASK;
 
@@ -81,10 +82,48 @@ pub fn still_asking_text() -> String {
     format!("nothing matches yet — {DISPLAY_NAME}'s models are still loading")
 }
 
+pub const NOT_SIGNED_IN: &str = "not signed in";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Awaited {
+    #[default]
+    Nothing,
+    Request,
+    Answer(OffersAsk),
+}
+
+impl Awaited {
+    pub fn any(self) -> bool {
+        self != Awaited::Nothing
+    }
+
+    pub fn request(&mut self) {
+        if *self == Awaited::Nothing {
+            *self = Awaited::Request;
+        }
+    }
+
+    pub fn take_answer(&mut self, ask: OffersAsk) -> bool {
+        if *self != Awaited::Answer(ask) {
+            return false;
+        }
+        *self = Awaited::Nothing;
+        true
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+enum Answer {
+    #[default]
+    Nothing,
+    Failed(String),
+    NoSignIn,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GatewayList {
     held: bool,
-    failure: Option<String>,
+    last: Answer,
 }
 
 impl GatewayList {
@@ -92,7 +131,7 @@ impl GatewayList {
         let json = match listed {
             Ok(json) => json,
             Err(err) => {
-                self.failure = Some(err.clone());
+                self.last = Answer::Failed(err.clone());
                 return false;
             }
         };
@@ -102,15 +141,20 @@ impl GatewayList {
         match refresh["outcome"].as_str() {
             Some("listed") => {
                 self.held = true;
-                self.failure = None;
+                self.last = Answer::Nothing;
                 true
             }
             Some("failed") => {
-                self.failure = Some(refresh["reason"].as_str().unwrap_or("failed").to_string());
+                self.last =
+                    Answer::Failed(refresh["reason"].as_str().unwrap_or("failed").to_string());
+                false
+            }
+            Some("not_signed_in") => {
+                self.last = Answer::NoSignIn;
                 false
             }
             _ => {
-                self.failure = None;
+                self.last = Answer::Nothing;
                 false
             }
         }
@@ -122,7 +166,7 @@ impl GatewayList {
 
     pub fn listed_by_sign_in(&mut self) {
         self.held = true;
-        self.failure = None;
+        self.last = Answer::Nothing;
     }
 
     pub fn shown(&self, readiness: &ReadinessCheck, asking: bool) -> Shown {
@@ -140,8 +184,10 @@ impl GatewayList {
                 Shown::Asked
             };
         }
-        let Some(reason) = self.failure.clone() else {
-            return Shown::AsListed;
+        let reason = match &self.last {
+            Answer::Nothing => return Shown::AsListed,
+            Answer::Failed(reason) => reason.clone(),
+            Answer::NoSignIn => NOT_SIGNED_IN.to_string(),
         };
         let fallback = if self.held {
             Fallback::LastList
@@ -252,6 +298,53 @@ mod tests {
             list.shown(&ReadinessCheck::Unsupported, true),
             Shown::AsListed
         );
+    }
+
+    #[test]
+    fn only_the_answer_to_the_refresh_asked_for_last_is_taken() {
+        let mut awaited = Awaited::default();
+        assert!(!awaited.any());
+        assert!(!awaited.take_answer(OffersAsk(1)));
+        awaited.request();
+        assert_eq!(awaited, Awaited::Request);
+        assert!(!awaited.take_answer(OffersAsk(1)));
+        awaited = Awaited::Answer(OffersAsk(1));
+        awaited.request();
+        assert_eq!(awaited, Awaited::Answer(OffersAsk(1)));
+        awaited = Awaited::Answer(OffersAsk(2));
+        assert!(!awaited.take_answer(OffersAsk(1)));
+        assert!(awaited.any());
+        assert!(awaited.take_answer(OffersAsk(2)));
+        assert!(!awaited.any());
+        assert!(!awaited.take_answer(OffersAsk(2)));
+    }
+
+    #[test]
+    fn a_sign_in_the_kernel_answers_not_signed_in_for_is_a_listing_that_could_not_be_read() {
+        let mut list = GatewayList::default();
+        assert!(!list.answered(&refreshed("not_signed_in", "")));
+        let unread = |fallback| Shown::Unread {
+            reason: NOT_SIGNED_IN.into(),
+            fallback,
+        };
+        assert_eq!(
+            list.shown(&ready(true, false), false),
+            unread(Fallback::Nothing)
+        );
+        assert_eq!(
+            list.shown(&ready(true, true), false),
+            unread(Fallback::KeyList)
+        );
+        assert_eq!(list.shown(&ready(false, true), false), Shown::AsListed);
+        assert_eq!(list.shown(&ready(true, false), true), Shown::Asked);
+        list.listed_by_sign_in();
+        assert!(!list.answered(&refreshed("not_signed_in", "")));
+        assert_eq!(
+            list.shown(&ready(true, false), false),
+            unread(Fallback::LastList)
+        );
+        assert!(list.answered(&refreshed("listed", "")));
+        assert_eq!(list.shown(&ready(true, false), false), Shown::AsListed);
     }
 
     #[test]

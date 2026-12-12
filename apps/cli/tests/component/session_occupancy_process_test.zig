@@ -498,6 +498,58 @@ const CliProcessCase = struct {
         );
     }
 
+    fn runWithStdin(self: *CliProcessCase, extra: []const []const u8, stdin_data: []const u8) !struct { exit_code: i32, stdout: []u8, stderr: []u8 } {
+        const scratch = self.arena_state.allocator();
+        var child = try std.process.spawn(std.testing.io, .{
+            .argv = try self.buildArgv(extra),
+            .cwd = .{ .path = self.work },
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .pipe,
+        });
+        if (child.stdin) |stdin_file| {
+            var written: usize = 0;
+            while (written < stdin_data.len) {
+                const n = pfs.write(stdin_file.handle, stdin_data[written..]);
+                if (n <= 0) break;
+                written += @intCast(n);
+            }
+            stdin_file.close(std.testing.io);
+            child.stdin = null;
+        }
+        var out_buf: std.ArrayList(u8) = .empty;
+        var err_buf: std.ArrayList(u8) = .empty;
+        var tmp: [4096]u8 = undefined;
+        if (child.stdout) |f| {
+            defer f.close(std.testing.io);
+            while (true) {
+                const n = pfs.read(f.handle, &tmp);
+                if (n <= 0) break;
+                try out_buf.appendSlice(scratch, tmp[0..@intCast(n)]);
+            }
+            child.stdout = null;
+        }
+        if (child.stderr) |f| {
+            defer f.close(std.testing.io);
+            while (true) {
+                const n = pfs.read(f.handle, &tmp);
+                if (n <= 0) break;
+                try err_buf.appendSlice(scratch, tmp[0..@intCast(n)]);
+            }
+            child.stderr = null;
+        }
+        const term = try child.wait(std.testing.io);
+        const exit_code: i32 = switch (term) {
+            .exited => |code| @intCast(code),
+            else => -1,
+        };
+        return .{
+            .exit_code = exit_code,
+            .stdout = try out_buf.toOwnedSlice(scratch),
+            .stderr = try err_buf.toOwnedSlice(scratch),
+        };
+    }
+
     fn spawnDaemon(self: *CliProcessCase, extra: []const []const u8) !std.process.Child {
         return std.process.spawn(std.testing.io, .{
             .argv = try self.buildArgv(extra),
@@ -859,4 +911,540 @@ test "L2 SIGKILL crash releases session lock automatically for next process" {
     });
     try std.testing.expectEqual(@as(i32, 0), next_cli.exit_code);
     try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+}
+
+fn seedCliSessionFiles(
+    scratch: std.mem.Allocator,
+    state_dir: []const u8,
+    work_dir: []const u8,
+    sid_text: []const u8,
+    meta_bytes: []const u8,
+    transcript_bytes: []const u8,
+) ![]const u8 {
+    const sid = core.session_id.SessionId.fromSlice(sid_text).?;
+    const dir = try core.transcript.sessionDir(scratch, .{ .path = state_dir }, work_dir, sid);
+    try core.util_fs.mkdirParents(dir);
+    const meta_path = try std.fmt.allocPrintSentinel(scratch, "{s}/meta.json", .{dir}, 0);
+    const t_path = try std.fmt.allocPrintSentinel(scratch, "{s}/transcript.jsonl", .{dir}, 0);
+    const mfd = pfs.open(meta_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(mfd >= 0);
+    defer _ = pfs.close(mfd);
+    try std.testing.expectEqual(@as(isize, @intCast(meta_bytes.len)), pfs.write(mfd, meta_bytes));
+    const tfd = pfs.open(t_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(tfd >= 0);
+    defer _ = pfs.close(tfd);
+    try std.testing.expectEqual(@as(isize, @intCast(transcript_bytes.len)), pfs.write(tfd, transcript_bytes));
+    return dir;
+}
+
+fn countSessionDirEntries(dir_path: []const u8) !usize {
+    var d = try std.Io.Dir.openDirAbsolute(std.testing.io, dir_path, .{ .iterate = true });
+    defer d.close(std.testing.io);
+    var it = d.iterate();
+    var count: usize = 0;
+    while (try it.next(std.testing.io)) |_| count += 1;
+    return count;
+}
+
+fn readSavedFixture(scratch: std.mem.Allocator, name: []const u8, file: []const u8) ![]u8 {
+    const path = try std.fmt.allocPrint(scratch, "tests/fixtures/saved_sessions/{s}/{s}", .{ name, file });
+    defer scratch.free(path);
+    return std.Io.Dir.cwd().readFileAlloc(std.testing.io, path, scratch, .limited(65536));
+}
+
+test "L2 CLI saved-session cross-version contract: legacy restore, v1 extension preservation, and future format refusal without disk mutation" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var case: CliProcessCase = undefined;
+    if (!try case.init()) return error.SkipZigTest;
+    defer case.deinit();
+    const scratch = case.arena_state.allocator();
+
+    const legacy_meta = try readSavedFixture(scratch, "v1_legacy", "meta.json");
+    const legacy_transcript = try readSavedFixture(scratch, "v1_legacy", "transcript.jsonl");
+    const ext_meta = try readSavedFixture(scratch, "v1_extensions", "meta.json");
+    const ext_transcript = try readSavedFixture(scratch, "v1_extensions", "transcript.jsonl");
+    const future_meta = try readSavedFixture(scratch, "v2_future", "meta.json");
+    const future_transcript = try readSavedFixture(scratch, "v2_future", "transcript.jsonl");
+
+    const legacy_sid = "1a2b3c4d5e6f708192a3b4c5";
+    const ext_sid = "2a3b4c5d6e7f8091a2b3c4d5";
+    const future_sid = "3a4b5c6d7e8f90a1b2c3d4e5";
+    const legacy_dir = try seedCliSessionFiles(scratch, case.state, case.work, legacy_sid, legacy_meta, legacy_transcript);
+    const ext_dir = try seedCliSessionFiles(scratch, case.state, case.work, ext_sid, ext_meta, ext_transcript);
+    const future_dir = try seedCliSessionFiles(scratch, case.state, case.work, future_sid, future_meta, future_transcript);
+
+    var server = try harness.MockServer.startCassette(&.{ REPLY_ONE, REPLY_TWO }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(scratch);
+
+    const legacy_run = try case.runWithStdin(&.{
+        "--resume",
+        legacy_sid,
+        "--model",
+        "test-model",
+        "--base-url",
+        url,
+    }, "follow up legacy\n");
+    try std.testing.expectEqual(@as(i32, 0), legacy_run.exit_code);
+    const legacy_req_body = server.requestAt(0).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, legacy_req_body, "Legacy saved session") != null);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_req_body, "follow up legacy") != null);
+    const legacy_meta_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ legacy_dir, "meta.json" }), scratch, .limited(65536));
+    try std.testing.expect(std.mem.indexOf(u8, legacy_meta_after, "\"format_version\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_meta_after, "\"writer_product\":\"metacodes\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, legacy_meta_after, core.version.semver) != null);
+
+    const ext_run = try case.runWithStdin(&.{
+        "--resume",
+        ext_sid,
+        "--model",
+        "test-model",
+        "--base-url",
+        url,
+    }, "follow up extended\n");
+    try std.testing.expectEqual(@as(i32, 0), ext_run.exit_code);
+    const ext_req_body = server.requestAt(1).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, ext_req_body, "Session with v1 extensions") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_req_body, "First extended answer") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_req_body, "follow up extended") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_req_body, "audio_clip") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_req_body, "citation_card") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_req_body, "telemetry_badge") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_req_body, "trace_id") == null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_req_body, "ext_tags") == null);
+
+    const ext_meta_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ ext_dir, "meta.json" }), scratch, .limited(65536));
+    const ext_t_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ ext_dir, "transcript.jsonl" }), scratch, .limited(65536));
+    try std.testing.expect(std.mem.indexOf(u8, ext_meta_after, "\"workspace_label\":\"demo-ws\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_meta_after, "\"future_meta\":{\"flags\":[true,false],\"rev\":7}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_meta_after, "\"writer_product\":\"metacodes\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_t_after, "\"trace_id\":\"tr-v1-01\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_t_after, "\"citation\":{\"source\":\"doc.md\",\"line\":12}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_t_after, "\"audio_clip\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_t_after, "\"origin\":\"automation_bot\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_t_after, "\"citation_card\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ext_t_after, "\"telemetry_badge\"") != null);
+
+    const future_resume = try case.runWithStdin(&.{
+        "--resume",
+        future_sid,
+        "--model",
+        "test-model",
+        "--base-url",
+        url,
+    }, "must not resume future session\n");
+    try std.testing.expectEqual(@as(i32, 1), future_resume.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, future_resume.stderr, "format_version 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, future_resume.stderr, "upgrade") != null);
+
+    const future_headless = try case.run(&.{
+        "--session",
+        future_sid,
+        "--model",
+        "test-model",
+        "--base-url",
+        url,
+        "-p",
+        "must not mutate future session",
+    });
+    try std.testing.expectEqual(@as(i32, 1), future_headless.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, future_headless.stderr, "format_version 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, future_headless.stderr, "upgrade") != null);
+
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try std.testing.expectEqual(@as(usize, 2), try countSessionDirEntries(future_dir));
+    const future_meta_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ future_dir, "meta.json" }), scratch, .limited(65536));
+    const future_t_after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ future_dir, "transcript.jsonl" }), scratch, .limited(65536));
+    try std.testing.expectEqualStrings(future_meta, future_meta_after);
+    try std.testing.expectEqualStrings(future_transcript, future_t_after);
+
+    const v0_sid = "11223344556677889900bb01";
+    const v0_meta = "{\"format_version\":0,\"model\":\"test-model\"}\n";
+    const v0_dir = try seedCliSessionFiles(scratch, case.state, case.work, v0_sid, v0_meta, future_transcript);
+    const v0_resume = try case.runWithStdin(&.{
+        "--resume",
+        v0_sid,
+        "--model",
+        "test-model",
+        "--base-url",
+        url,
+    }, "must not resume invalid v0\n");
+    try std.testing.expectEqual(@as(i32, 1), v0_resume.exit_code);
+    const v0_headless = try case.run(&.{
+        "--session",
+        v0_sid,
+        "--model",
+        "test-model",
+        "--base-url",
+        url,
+        "-p",
+        "must not mutate invalid v0",
+    });
+    try std.testing.expectEqual(@as(i32, 1), v0_headless.exit_code);
+    try std.testing.expectEqual(@as(usize, 2), try countSessionDirEntries(v0_dir));
+    try std.testing.expectEqualStrings(v0_meta, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ v0_dir, "meta.json" }), scratch, .limited(65536)));
+
+    const v2c_sid = "11223344556677889900bb02";
+    const v2c_meta = "{\"format_version\":2,\"writer_product\":\"future-cli\",\"broken";
+    const v2c_dir = try seedCliSessionFiles(scratch, case.state, case.work, v2c_sid, v2c_meta, future_transcript);
+    const v2c_resume = try case.runWithStdin(&.{
+        "--resume",
+        v2c_sid,
+        "--model",
+        "test-model",
+        "--base-url",
+        url,
+    }, "must not resume corrupt v2\n");
+    try std.testing.expectEqual(@as(i32, 1), v2c_resume.exit_code);
+    const v2c_interactive = try case.runWithStdin(&.{
+        "--session",
+        v2c_sid,
+        "--model",
+        "test-model",
+        "--base-url",
+        url,
+    }, "must not open corrupt v2\n");
+    try std.testing.expectEqual(@as(i32, 1), v2c_interactive.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, v2c_interactive.stderr, "upgrade") != null);
+    const v2c_headless = try case.run(&.{
+        "--session",
+        v2c_sid,
+        "--model",
+        "test-model",
+        "--base-url",
+        url,
+        "-p",
+        "must not mutate corrupt v2",
+    });
+    try std.testing.expectEqual(@as(i32, 1), v2c_headless.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, v2c_headless.stderr, "upgrade") != null);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try std.testing.expectEqual(@as(usize, 2), try countSessionDirEntries(v2c_dir));
+    try std.testing.expectEqualStrings(v2c_meta, try std.Io.Dir.cwd().readFileAlloc(std.testing.io, try std.fs.path.join(scratch, &.{ v2c_dir, "meta.json" }), scratch, .limited(65536)));
+}
+
+fn buildCliArgvWithRoots(
+    scratch: std.mem.Allocator,
+    home: []const u8,
+    cli: []const u8,
+    state_dir: []const u8,
+    env_sessions_dir: ?[]const u8,
+    flag_sessions_dir: ?[]const u8,
+    extra: []const []const u8,
+) ![]const []const u8 {
+    var list: std.ArrayList([]const u8) = .empty;
+    try list.appendSlice(scratch, &.{
+        "/usr/bin/env",
+        "-i",
+        try std.fmt.allocPrint(scratch, "HOME={s}", .{home}),
+        "PATH=/usr/bin:/bin",
+        "METACODES_KG_AUTOSTART=0",
+        "METACODES_JEV_URL=off",
+        "METACODES_NO_PROBE=1",
+    });
+    if (env_sessions_dir) |dir| {
+        try list.append(scratch, try std.fmt.allocPrint(scratch, "METACODES_SESSIONS_DIR={s}", .{dir}));
+    }
+    try list.appendSlice(scratch, &.{ cli, "--state-dir", state_dir });
+    if (flag_sessions_dir) |dir| {
+        try list.appendSlice(scratch, &.{ "--sessions-dir", dir });
+    }
+    for (extra) |item| try list.append(scratch, item);
+    return list.items;
+}
+
+fn runCliWithArgvAndStdin(
+    scratch: std.mem.Allocator,
+    work: []const u8,
+    items: []const []const u8,
+    stdin_data: ?[]const u8,
+) !struct { exit_code: i32, stdout: []u8, stderr: []u8 } {
+    var child = try std.process.spawn(std.testing.io, .{
+        .argv = items,
+        .cwd = .{ .path = work },
+        .stdin = if (stdin_data != null) .pipe else .ignore,
+        .stdout = .pipe,
+        .stderr = .pipe,
+    });
+    if (stdin_data) |data| {
+        if (child.stdin) |stdin_file| {
+            var written: usize = 0;
+            while (written < data.len) {
+                const n = pfs.write(stdin_file.handle, data[written..]);
+                if (n <= 0) break;
+                written += @intCast(n);
+            }
+            stdin_file.close(std.testing.io);
+            child.stdin = null;
+        }
+    }
+    var out_buf: std.ArrayList(u8) = .empty;
+    var err_buf: std.ArrayList(u8) = .empty;
+    var tmp: [4096]u8 = undefined;
+    if (child.stdout) |f| {
+        defer f.close(std.testing.io);
+        while (true) {
+            const n = pfs.read(f.handle, &tmp);
+            if (n <= 0) break;
+            try out_buf.appendSlice(scratch, tmp[0..@intCast(n)]);
+        }
+        child.stdout = null;
+    }
+    if (child.stderr) |f| {
+        defer f.close(std.testing.io);
+        while (true) {
+            const n = pfs.read(f.handle, &tmp);
+            if (n <= 0) break;
+            try err_buf.appendSlice(scratch, tmp[0..@intCast(n)]);
+        }
+        child.stderr = null;
+    }
+    const term = try child.wait(std.testing.io);
+    const exit_code: i32 = switch (term) {
+        .exited => |code| @intCast(code),
+        else => -1,
+    };
+    return .{
+        .exit_code = exit_code,
+        .stdout = try out_buf.toOwnedSlice(scratch),
+        .stderr = try err_buf.toOwnedSlice(scratch),
+    };
+}
+
+fn pathExists(path: []const u8) bool {
+    std.Io.Dir.cwd().access(std.testing.io, path, .{}) catch return false;
+    return true;
+}
+
+test "L2 CLI shared sessions_dir across two isolated state_dirs: bidirectional resume, artifact read, config isolation, cross-process lock, and v2 refusal" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var case: CliProcessCase = undefined;
+    if (!try case.init()) return error.SkipZigTest;
+    defer case.deinit();
+    const scratch = case.arena_state.allocator();
+
+    for ([_][]const u8{ "state-a", "state-b", "state-solo", "shared-sessions", "override-sessions" }) |d| {
+        try case.tmp.dir.createDirPath(std.testing.io, d);
+    }
+    const state_a = try std.fs.path.join(scratch, &.{ case.root, "state-a" });
+    const state_b = try std.fs.path.join(scratch, &.{ case.root, "state-b" });
+    const state_solo = try std.fs.path.join(scratch, &.{ case.root, "state-solo" });
+    const shared_sessions = try std.fs.path.join(scratch, &.{ case.root, "shared-sessions" });
+    const override_sessions = try std.fs.path.join(scratch, &.{ case.root, "override-sessions" });
+
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = try std.fs.path.join(scratch, &.{ state_a, ".env" }),
+        .data = "METASK_API_KEY=key-product-a\n",
+    });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = try std.fs.path.join(scratch, &.{ state_b, ".env" }),
+        .data = "METASK_API_KEY=key-product-b\n",
+    });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = try std.fs.path.join(scratch, &.{ state_solo, ".env" }),
+        .data = "METASK_API_KEY=key-solo\n",
+    });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = try std.fs.path.join(scratch, &.{ state_a, "config.json" }),
+        .data = "{\"mcpServers\":{\"product-a-mcp\":{\"type\":\"http\",\"url\":\"https://a.example.com/mcp\"}}}\n",
+    });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = try std.fs.path.join(scratch, &.{ state_b, "config.json" }),
+        .data = "{\"mcpServers\":{\"product-b-mcp\":{\"type\":\"http\",\"url\":\"https://b.example.com/mcp\"}}}\n",
+    });
+
+    const artifact_payload = "cli-shared-session-artifact-494\n";
+    const digest_hex = core.tool_result_artifact.sha256Hex(artifact_payload);
+    const read_artifact_sse = try std.fmt.allocPrint(
+        scratch,
+        "data: {{\"type\":\"message_start\",\"message\":{{\"id\":\"m_ra\",\"role\":\"assistant\",\"model\":\"test-model\",\"usage\":{{\"input_tokens\":5,\"output_tokens\":1}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"tool_use\",\"id\":\"ra1\",\"name\":\"ReadArtifact\",\"input\":{{}}}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":\"{{\\\"artifact_id\\\":\\\"sha256:{s}\\\",\\\"offset\\\":0,\\\"limit\\\":128}}\"}}}}\n\n" ++
+            "data: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n" ++
+            "data: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"tool_use\"}},\"usage\":{{\"output_tokens\":2}}}}\n\n" ++
+            "data: {{\"type\":\"message_stop\"}}\n\n",
+        .{digest_hex},
+    );
+
+    var server = try harness.MockServer.startCassette(&.{
+        REPLY_ONE,
+        read_artifact_sse,
+        REPLY_TWO,
+        REPLY_FORK,
+        REPLY_ONE,
+        REPLY_TWO,
+    }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(scratch);
+
+    const sid = "c494c494c494c494c4940001";
+    const parsed_sid = core.session_id.SessionId.fromSlice(sid).?;
+    const session_dir = try core.transcript.sessionDir(scratch, .{ .path = shared_sessions }, case.work, parsed_sid);
+    const state_a_session_dir = try core.transcript.sessionDir(scratch, .{ .path = state_a }, case.work, parsed_sid);
+    const state_b_session_dir = try core.transcript.sessionDir(scratch, .{ .path = state_b }, case.work, parsed_sid);
+
+    const turn_a1 = try runCliWithArgvAndStdin(
+        scratch,
+        case.work,
+        try buildCliArgvWithRoots(scratch, case.root, case.cli, state_a, null, shared_sessions, &.{
+            "--session", sid, "--model", "test-model", "--base-url", url, "-p", "hello from product A",
+        }),
+        null,
+    );
+    try std.testing.expectEqual(@as(i32, 0), turn_a1.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, server.requestAt(0).?.raw, "key-product-a") != null);
+    try std.testing.expect(pathExists(try std.fs.path.join(scratch, &.{ session_dir, "meta.json" })));
+    try std.testing.expect(pathExists(try std.fs.path.join(scratch, &.{ session_dir, "transcript.jsonl" })));
+    try std.testing.expect(!pathExists(state_a_session_dir));
+
+    const receipt = try core.tool_result_artifact.persist(scratch, session_dir, artifact_payload);
+    try std.testing.expectEqualStrings(&digest_hex, &receipt.sha256);
+
+    const turn_b = try runCliWithArgvAndStdin(
+        scratch,
+        case.work,
+        try buildCliArgvWithRoots(scratch, case.root, case.cli, state_b, shared_sessions, null, &.{
+            "--resume", sid, "--model", "test-model", "--base-url", url,
+        }),
+        "continue from product B\n",
+    );
+    try std.testing.expectEqual(@as(i32, 0), turn_b.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, server.requestAt(1).?.raw, "key-product-b") != null);
+    try std.testing.expect(std.mem.indexOf(u8, server.requestAt(1).?.body(), "hello from product A") != null);
+    try std.testing.expect(std.mem.indexOf(u8, server.requestAt(1).?.body(), "continue from product B") != null);
+    try std.testing.expect(std.mem.indexOf(u8, server.requestAt(2).?.body(), "cli-shared-session-artifact-494") != null);
+    try std.testing.expect(!pathExists(state_b_session_dir));
+
+    const mcp_a = try runCliWithArgvAndStdin(
+        scratch,
+        case.work,
+        try buildCliArgvWithRoots(scratch, case.root, case.cli, state_a, null, shared_sessions, &.{ "mcp", "list" }),
+        null,
+    );
+    try std.testing.expectEqual(@as(i32, 0), mcp_a.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, mcp_a.stdout, "product-a-mcp") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mcp_a.stdout, "product-b-mcp") == null);
+
+    const mcp_b = try runCliWithArgvAndStdin(
+        scratch,
+        case.work,
+        try buildCliArgvWithRoots(scratch, case.root, case.cli, state_b, shared_sessions, null, &.{ "mcp", "list" }),
+        null,
+    );
+    try std.testing.expectEqual(@as(i32, 0), mcp_b.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, mcp_b.stdout, "product-b-mcp") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mcp_b.stdout, "product-a-mcp") == null);
+
+    const turn_a2 = try runCliWithArgvAndStdin(
+        scratch,
+        case.work,
+        try buildCliArgvWithRoots(scratch, case.root, case.cli, state_a, null, shared_sessions, &.{
+            "--resume", sid, "--model", "test-model", "--base-url", url,
+        }),
+        "back to product A\n",
+    );
+    try std.testing.expectEqual(@as(i32, 0), turn_a2.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, server.requestAt(3).?.raw, "key-product-a") != null);
+    try std.testing.expect(std.mem.indexOf(u8, server.requestAt(3).?.body(), "hello from product A") != null);
+    try std.testing.expect(std.mem.indexOf(u8, server.requestAt(3).?.body(), "continue from product B") != null);
+    try std.testing.expect(std.mem.indexOf(u8, server.requestAt(3).?.body(), "back to product A") != null);
+
+    const sid_lock = "c494c494c494c494c4940005";
+    const lock_session_dir = try core.transcript.sessionDir(scratch, .{ .path = shared_sessions }, case.work, core.session_id.SessionId.fromSlice(sid_lock).?);
+    var daemon = try std.process.spawn(std.testing.io, .{
+        .argv = try buildCliArgvWithRoots(scratch, case.root, case.cli, state_a, null, shared_sessions, &.{
+            "serve", "0", "--web-allow-unauth", "--session", sid_lock, "--model", "test-model", "--base-url", url,
+        }),
+        .cwd = .{ .path = case.work },
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .pipe,
+    });
+    defer if (daemon.stderr) |f| f.close(std.testing.io);
+    const daemon_pid = daemon.id orelse return error.MissingChildPid;
+    var daemon_reaped = false;
+    defer if (!daemon_reaped) {
+        std.posix.kill(daemon_pid, .KILL) catch {};
+        _ = CliProcessCase.waitChildExit(daemon_pid, 15_000) catch {};
+    };
+    try CliProcessCase.waitForLockByPid(&daemon, lock_session_dir, @intCast(daemon_pid), 15_000);
+
+    var daemon_pid_buf: [64]u8 = undefined;
+    const daemon_pid_needle = try std.fmt.bufPrint(&daemon_pid_buf, "pid {d}", .{daemon_pid});
+    const blocked_b = try runCliWithArgvAndStdin(
+        scratch,
+        case.work,
+        try buildCliArgvWithRoots(scratch, case.root, case.cli, state_b, shared_sessions, null, &.{
+            "--session", sid_lock, "--model", "test-model", "--base-url", url, "-p", "blocked by lock",
+        }),
+        null,
+    );
+    try std.testing.expect(blocked_b.exit_code != 0);
+    try std.testing.expect(std.mem.indexOf(u8, blocked_b.stderr, daemon_pid_needle) != null);
+    try std.testing.expectEqual(@as(usize, 4), server.requestCount());
+
+    try std.posix.kill(daemon_pid, .INT);
+    try std.testing.expectEqual(@as(i32, 0), try CliProcessCase.waitChildExit(daemon_pid, 15_000));
+    daemon_reaped = true;
+
+    const future_meta = try readSavedFixture(scratch, "v2_future", "meta.json");
+    const future_transcript = try readSavedFixture(scratch, "v2_future", "transcript.jsonl");
+    const future_sid = "d494d494d494d494d4940002";
+    const future_dir = try seedCliSessionFiles(scratch, shared_sessions, case.work, future_sid, future_meta, future_transcript);
+    const future_b = try runCliWithArgvAndStdin(
+        scratch,
+        case.work,
+        try buildCliArgvWithRoots(scratch, case.root, case.cli, state_b, null, shared_sessions, &.{
+            "--resume", future_sid, "--model", "test-model", "--base-url", url,
+        }),
+        "must refuse v2\n",
+    );
+    try std.testing.expectEqual(@as(i32, 1), future_b.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, future_b.stderr, "format_version 2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, future_b.stderr, "upgrade") != null);
+    try std.testing.expectEqual(@as(usize, 2), try countSessionDirEntries(future_dir));
+
+    const flag_wins_sid = "e494e494e494e494e4940003";
+    const flag_wins = try runCliWithArgvAndStdin(
+        scratch,
+        case.work,
+        try buildCliArgvWithRoots(scratch, case.root, case.cli, state_a, shared_sessions, override_sessions, &.{
+            "--session", flag_wins_sid, "--model", "test-model", "--base-url", url, "-p", "flag overrides env",
+        }),
+        null,
+    );
+    try std.testing.expectEqual(@as(i32, 0), flag_wins.exit_code);
+    try std.testing.expect(pathExists(try std.fs.path.join(scratch, &.{
+        try core.transcript.sessionDir(scratch, .{ .path = override_sessions }, case.work, core.session_id.SessionId.fromSlice(flag_wins_sid).?),
+        "meta.json",
+    })));
+    try std.testing.expect(!pathExists(try std.fs.path.join(scratch, &.{
+        try core.transcript.sessionDir(scratch, .{ .path = shared_sessions }, case.work, core.session_id.SessionId.fromSlice(flag_wins_sid).?),
+        "meta.json",
+    })));
+
+    const relative_refused = try runCliWithArgvAndStdin(
+        scratch,
+        case.work,
+        try buildCliArgvWithRoots(scratch, case.root, case.cli, state_a, "relative/sessions", null, &.{
+            "-p", "must fail",
+        }),
+        null,
+    );
+    try std.testing.expect(relative_refused.exit_code != 0);
+
+    const solo_sid = "f494f494f494f494f4940004";
+    const solo_run = try runCliWithArgvAndStdin(
+        scratch,
+        case.work,
+        try buildCliArgvWithRoots(scratch, case.root, case.cli, state_solo, null, null, &.{
+            "--session", solo_sid, "--model", "test-model", "--base-url", url, "-p", "solo fallback",
+        }),
+        null,
+    );
+    try std.testing.expectEqual(@as(i32, 0), solo_run.exit_code);
+    try std.testing.expect(pathExists(try std.fs.path.join(scratch, &.{
+        try core.transcript.sessionDir(scratch, .{ .path = state_solo }, case.work, core.session_id.SessionId.fromSlice(solo_sid).?),
+        "meta.json",
+    })));
 }

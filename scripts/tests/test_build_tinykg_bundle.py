@@ -93,7 +93,7 @@ def arguments(root: Path, **overrides) -> argparse.Namespace:
 
 
 def fake_builder(argv, *, cwd=None, dry_run=False):
-    """Stands in for zig/lipo: records the command and materializes its output."""
+    """Stands in for zig: records the command and materializes its output."""
     argv = tuple(str(value) for value in argv)
     print("$ " + bundle.command(argv, cwd))
     if argv[-1] == "version":
@@ -110,9 +110,6 @@ def fake_builder(argv, *, cwd=None, dry_run=False):
         for name in ("tinykg", "tinykgd"):
             target = binaries / (name + (".exe" if windows else ""))
             target.write_bytes(b"executable bytes for " + target.name.encode("ascii"))
-        return ""
-    if argv[0] == "lipo":
-        Path(argv[argv.index("-output") + 1]).write_bytes(b"universal " + argv[1].encode("ascii"))
         return ""
     return ""
 
@@ -165,7 +162,7 @@ class BuildTinyKgBundleTest(unittest.TestCase):
                     self.assertEqual(bundle.build(arguments(root, dry_run=True)), 0)
             printed = output.getvalue()
             self.assertIn("-Dtarget=x86_64-linux-musl", printed)
-            self.assertIn("lipo -create", printed)
+            self.assertIn("-Dtarget=aarch64-macos", printed)
             self.assertEqual(before, (root / "vendor/tinykg/manifest.json").read_text(encoding="utf-8"))
             self.assertIn('"stale"', (root / "build.zig").read_text(encoding="utf-8"))
 
@@ -194,10 +191,10 @@ class BuildTinyKgBundleTest(unittest.TestCase):
 
             generated = json.loads((root / "vendor/tinykg/manifest.json").read_text(encoding="utf-8"))
             self.assertEqual("metacodes.tinykg-bundle/v2", generated["bundle_schema"])
-            self.assertEqual(8, len(generated["artifacts"]))
+            self.assertEqual(10, len(generated["artifacts"]))
             roles = {(entry["key"], entry["role"]) for entry in generated["artifacts"]}
-            self.assertIn(("macos-universal", "cli"), roles)
-            self.assertIn(("macos-universal-daemon", "daemon"), roles)
+            self.assertIn(("macos-aarch64", "cli"), roles)
+            self.assertIn(("macos-x86_64-daemon", "daemon"), roles)
             for entry in generated["artifacts"]:
                 published = root / "vendor/tinykg" / entry["path"]
                 self.assertTrue(published.is_file(), entry["path"])

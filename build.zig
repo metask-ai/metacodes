@@ -311,6 +311,11 @@ fn selectInlineTests(b: *std.Build, run: *std.Build.Step.Run, package: []const u
 
 pub fn addRecordedTest(b: *std.Build, options: std.Build.TestOptions) *std.Build.Step.Compile {
     var recorded = options;
+    const is_platform_root = if (sourcePath(b, recorded.root_module)) |root|
+        std.mem.eql(u8, root, "packages/base/src/platform/platform.zig")
+    else
+        false;
+    if (is_platform_root) recorded.root_module.addImport("platform", recorded.root_module) else addPlatform(b, recorded.root_module);
     recorded.test_runner = .{ .path = b.path("scripts/recording_test_runner.zig"), .mode = .server };
     return b.addTest(recorded);
 }
@@ -373,8 +378,10 @@ const BundleTableEntry = struct {
 /// markers, which must stay on their own lines.
 // tinykg-bundle-table:begin
 const tinykg_bundle_table = [_]BundleTableEntry{
-    .{ .key = "macos-universal", .role = "cli", .path = "vendor/tinykg/bin/tinykg-macos-universal", .sha256 = "dd53db2aa5219e899daac3caac2332648ac392550fa6f431b5900a1d495688e1", .targets = &.{ "aarch64-macos", "x86_64-macos" } },
-    .{ .key = "macos-universal-daemon", .role = "daemon", .path = "vendor/tinykg/bin/tinykgd-macos-universal", .sha256 = "f1dd9f9a472bb58fa7dcd749a2a4df1a03d63c6dc7093054096beeb3b205722f", .targets = &.{ "aarch64-macos", "x86_64-macos" } },
+    .{ .key = "macos-aarch64", .role = "cli", .path = "vendor/tinykg/bin/tinykg-macos-aarch64", .sha256 = "f9edb69425b653478f86198769e63e038bc1514d32c31cd9fd32abe1b84a420f", .targets = &.{"aarch64-macos"} },
+    .{ .key = "macos-aarch64-daemon", .role = "daemon", .path = "vendor/tinykg/bin/tinykgd-macos-aarch64", .sha256 = "6ed68eb49a7c93081d7f2df1fce61600444f495e81647dea9a14c866f5e3b140", .targets = &.{"aarch64-macos"} },
+    .{ .key = "macos-x86_64", .role = "cli", .path = "vendor/tinykg/bin/tinykg-macos-x86_64", .sha256 = "5daa5476991c40d8dfeb37dff809dbd060d147367e94cffc2146d6606fd928ea", .targets = &.{"x86_64-macos"} },
+    .{ .key = "macos-x86_64-daemon", .role = "daemon", .path = "vendor/tinykg/bin/tinykgd-macos-x86_64", .sha256 = "1244fdd7f14a67f1078b50f482542919f0c7699155eccfd4e8151ab114b51a6b", .targets = &.{"x86_64-macos"} },
     .{ .key = "linux-x86_64", .role = "cli", .path = "vendor/tinykg/bin/tinykg-linux-x86_64", .sha256 = "6ff8346aa0c5e9a9cf10cfa3357bfa2767699bf4735c8fd2e12d39cc12ee1521", .targets = &.{"x86_64-linux"} },
     .{ .key = "linux-x86_64-daemon", .role = "daemon", .path = "vendor/tinykg/bin/tinykgd-linux-x86_64", .sha256 = "5d8f11e3bfe96a3845aa6d1166ac9341a59b622f355dc5de1c27675f0c5e5614", .targets = &.{"x86_64-linux"} },
     .{ .key = "linux-aarch64", .role = "cli", .path = "vendor/tinykg/bin/tinykg-linux-aarch64", .sha256 = "2f601a8d27eba6956f61e87da84f83ad3a247db111233de0d74031bbff87fca0", .targets = &.{"aarch64-linux"} },
@@ -2202,12 +2209,14 @@ pub fn build(b: *std.Build) void {
         core_test_monolithic_step.dependOn(&core_monolithic_run.step);
     }
 
+    const shard_runner_module = b.createModule(.{
+        .root_source_file = b.path("scripts/sharded_test_runner.zig"),
+        .target = b.graph.host,
+        .optimize = .ReleaseSafe,
+    });
+    addPlatform(b, shard_runner_module);
     const shard_runner_tests = b.addTest(.{
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("scripts/sharded_test_runner.zig"),
-            .target = b.graph.host,
-            .optimize = .ReleaseSafe,
-        }),
+        .root_module = shard_runner_module,
     });
     const shard_reporter_tests = addRecordedTest(b, .{
         .root_module = b.createModule(.{
@@ -2549,6 +2558,7 @@ pub fn build(b: *std.Build) void {
     const terminal_io_test_cmd = checks_outputs.terminal_io_test_cmd;
     const scrollback_test_cmd = checks_outputs.scrollback_test_cmd;
     const builtin_egress_test_cmd = checks_outputs.builtin_egress_test_cmd;
+    const terminal_automation_test_cmd = checks_outputs.terminal_automation_test_cmd;
     const http_answer_test_cmd = checks_outputs.http_answer_test_cmd;
     const keep_server_open_test_cmd = checks_outputs.keep_server_open_test_cmd;
     const tty_kernel_equivalents_test_cmd = checks_outputs.tty_kernel_equivalents_test_cmd;
@@ -2593,6 +2603,7 @@ pub fn build(b: *std.Build) void {
     gate_static_step.dependOn(&terminal_io_test_cmd.step);
     gate_static_step.dependOn(&scrollback_test_cmd.step);
     gate_static_step.dependOn(&builtin_egress_test_cmd.step);
+    gate_static_step.dependOn(&terminal_automation_test_cmd.step);
     gate_static_step.dependOn(&http_answer_test_cmd.step);
     gate_static_step.dependOn(&keep_server_open_test_cmd.step);
     gate_static_step.dependOn(&tty_kernel_equivalents_test_cmd.step);

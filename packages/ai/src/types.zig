@@ -394,6 +394,8 @@ pub const Config = struct {
     /// The resolved state root the host hands to every subsystem ("" = none,
     /// as with a missing $HOME). Set by apps/cli/src/main.zig, never by core code.
     state_root: []const u8 = "",
+    sessions_dir: ?[]const u8 = null,
+    sessions_root: []const u8 = "",
     /// Fall back to the built-in System-One advisor service
     /// (`jev/runtime.zig` `BUILTIN_DEFAULT`, plain HTTP to a public address)
     /// when neither the state root's config.json nor `METACODES_JEV_*` names
@@ -575,48 +577,7 @@ test "OpenAIProtocol.parse:词表内映射,词表外 fail-closed" {
 
 pub const AuthPrecedence = enum { api_key_first, oauth_first };
 
-pub const ReasoningEffort = enum {
-    none,
-    minimal,
-    low,
-    medium,
-    high,
-    xhigh,
-    /// Above `xhigh`. OpenAI's GPT-6 family accepts both as distinct levels;
-    /// a route whose top level is called "max" (GLM, Kimi, Anthropic) sends
-    /// `xhigh` and `max` the same way.
-    max,
-
-    pub fn parse(s: []const u8) ?ReasoningEffort {
-        if (std.ascii.eqlIgnoreCase(s, "none") or std.ascii.eqlIgnoreCase(s, "off")) return .none;
-        if (std.ascii.eqlIgnoreCase(s, "minimal")) return .minimal;
-        if (std.ascii.eqlIgnoreCase(s, "low")) return .low;
-        if (std.ascii.eqlIgnoreCase(s, "medium") or std.ascii.eqlIgnoreCase(s, "med")) return .medium;
-        if (std.ascii.eqlIgnoreCase(s, "high")) return .high;
-        if (std.ascii.eqlIgnoreCase(s, "xhigh")) return .xhigh;
-        if (std.ascii.eqlIgnoreCase(s, "max")) return .max;
-        return null;
-    }
-
-    pub fn name(self: ReasoningEffort) []const u8 {
-        return switch (self) {
-            .none => "none",
-            .minimal => "minimal",
-            .low => "low",
-            .medium => "medium",
-            .high => "high",
-            .xhigh => "xhigh",
-            .max => "max",
-        };
-    }
-
-    pub fn active(self: ReasoningEffort) bool {
-        return switch (self) {
-            .none, .minimal => false,
-            .low, .medium, .high, .xhigh, .max => true,
-        };
-    }
-};
+pub const ReasoningEffort = @import("metacodes-base").util.reasoning_effort.ReasoningEffort;
 
 /// 权限模式(Claude Code 的 5 个执行模式 + 历史别名;不含 plan 模式)。
 ///

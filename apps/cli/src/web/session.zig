@@ -1,7 +1,7 @@
 //! Web 会话驱动 —— `metacodes --web [port]` 的主循环。
 //!
 //! 角色对照:repl/loop.zig 的 web 等价物,但**只做编排不做表达**:
-//!   等 inbox 消息(POST /message 入队)→ startSubmission(应用该消息的 model/
+//!   等 inbox 消息(POST /message 入队)→ startAbiSubmission(应用该消息的 model/
 //!   permission_mode → beginRun + journal 回显 user_message)→
 //!   经 AgentCore ABI Session 运行(web/abi_host.zig 把 ABI 事件写进 journal,UI 请求走
 //!   WebBackend 对话框;ABI Session 自己存 transcript)→ journal 通告 run_done(endRun)→ 回到等待。
@@ -39,6 +39,7 @@ const submission_mod = @import("submission.zig");
 const log = @import("metacodes-base").util.log;
 const util_json = @import("metacodes-base").util.json;
 const wire = @import("metacodes-internal").core.protocol.wire;
+const permission_names = @import("../permission_names.zig");
 const model_error = @import("metacodes-internal").api.model_error;
 
 const EventJournal = journal_mod.EventJournal;
@@ -93,36 +94,17 @@ pub const StateSource = struct {
     journal: *EventJournal, // U5 B1:快照带 seq(锁内 count())供附着握手
     /// 生成期标志(driver 维护;web run 持有自己的,daemon 指 host.generating)。
     generating: *std.atomic.Value(bool),
-    abi: ?*WebAbi = null,
+    abi: *WebAbi,
 
-    /// **U5 B1:附着快照**（HTTP 线程调）。核心：
-    /// - **seq = journal.count()（锁内，Linus ① 定死）**：语义=下界，客户端订阅 `?since=seq` 严格续接。
-    /// - **slice 字段(model/dirs) 经 app.snapshotSlices 锁内 dup 读**：避免撞 driver free 的 UAF(§1.4)。
-    /// - 标量(mode/usage/generating)直读(值语义良性 skew)。
     pub fn spans(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
         const self: *StateSource = @ptrCast(@alignCast(ctx));
-        if (self.abi) |abi| return abi.readSpans(allocator);
-        const store = @import("metacodes-base").util.span_store;
-        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const dir = self.app.session_dir_cell.copy(&dir_buf) orelse "";
-        return store.readAsRequest(allocator, dir, @import("metacodes-base").version.semver);
+        return self.abi.readSpans(allocator);
     }
 
     pub fn snapshot(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
         const self: *StateSource = @ptrCast(@alignCast(ctx));
         const seq = self.journal.count(); // 锁内取（Linus ①：seq 定序 + 跨线程可见性）
         const epoch = self.journal.epochHex(); // seq 所属的 journal(重连游标 ?since=seq&epoch=epoch)
-        const slices: ?app_mod.SnapshotSlices = if (self.abi == null) try self.app.snapshotSlices(allocator) else null;
-        defer if (slices) |legacy| {
-            allocator.free(legacy.model);
-            for (legacy.dirs) |d| allocator.free(d);
-            allocator.free(legacy.dirs);
-        };
-        // **U6 A4:附着 agent roster**。attach 客户端据此见 attach 前已 spawn 的 agent(之后靠
-        // agent_lifecycle SSE 增量)。snapshotJobs **线程安全**(registry mutex 内 dup 值语义),
-        // 比 U5 model/dirs 更省心(JobSnapshot 本就是 owned 值拷贝,非裸跨线程 slice)。
-        // **task#19 已修**:TaskStore 加 mutex 后,task 列表进快照(下方 snapshotTasks 锁内 dup 读)。
-        // attach 客户端由此见 mid-session 已有 task(完整 attach),不再只靠 tasks_changed 增量近似。
         const AgentView = struct {
             id: []const u8,
             agent_type: []const u8,
@@ -131,71 +113,30 @@ pub const StateSource = struct {
             tool_calls: u32,
             foreground: bool,
         };
-        const RegT = @import("metacodes-internal").core.agent_job_registry.AgentJobRegistry;
-        var job_snaps: []RegT.JobSnapshot = &.{};
-        var agent_views: []AgentView = &.{};
-        const abi_jobs_json: ?[]u8 = if (self.abi) |abi| try abi.readJobs(allocator) else null;
-        defer if (abi_jobs_json) |json| allocator.free(json);
+        const jobs_json = try self.abi.readJobs(allocator);
+        defer allocator.free(jobs_json);
         const AbiJob = struct { id: []const u8, agent_type: []const u8, status: []const u8, turns: u32, tool_calls: u32, foreground: bool };
-        const AbiJobs = struct { agent: []const AbiJob };
-        var abi_jobs: ?std.json.Parsed(AbiJobs) = if (abi_jobs_json) |json|
-            try std.json.parseFromSlice(AbiJobs, allocator, json, .{ .ignore_unknown_fields = true })
-        else
-            null;
-        defer if (abi_jobs) |*parsed| parsed.deinit();
-        if (abi_jobs) |parsed| {
-            agent_views = try allocator.alloc(AgentView, parsed.value.agent.len);
-            for (agent_views, parsed.value.agent) |*view, job| view.* = .{
-                .id = job.id,
-                .agent_type = job.agent_type,
-                .state = job.status,
-                .turns = job.turns,
-                .tool_calls = job.tool_calls,
-                .foreground = job.foreground,
-            };
-        } else if (self.app.agentJobsPtr()) |reg| {
-            job_snaps = reg.snapshotJobsForSession(allocator, self.app.session_id) catch &.{};
-            agent_views = allocator.alloc(AgentView, job_snaps.len) catch &.{};
-            for (job_snaps, 0..) |js, i| {
-                if (i >= agent_views.len) break; // alloc 失败降级(agent_views 空)
-                agent_views[i] = .{
-                    .id = js.id,
-                    .agent_type = js.agent_type,
-                    .state = @tagName(js.status), // JobStatus tagName(静态串)
-                    .turns = js.turns,
-                    .tool_calls = js.tool_calls,
-                    .foreground = js.foreground,
-                };
-            }
-        }
-        defer {
-            if (agent_views.len > 0) allocator.free(agent_views);
-            if (job_snaps.len > 0) RegT.freeSnapshots(allocator, job_snaps);
-        }
-        // **task#19:附着快照带 task 列表**。TaskStore 加 mutex 后 HTTP 线程可安全读(snapshotTasks
-        // 锁内 dup 值语义)。attach 客户端由此见 attach 前 mid-session 已有 task,不再只靠 tasks_changed 增量。
-        const TaskView = struct { id: []const u8, subject: []const u8, state: []const u8 };
-        const raw_tasks = if (self.abi == null) self.app.tasks.snapshotTasks(allocator) catch &.{} else &.{};
-        defer @import("metacodes-internal").core.task_store.TaskStore.freeTaskViews(allocator, raw_tasks);
-        const abi_tasks_json: ?[]u8 = if (self.abi) |abi| try abi.readTasks(allocator) else null;
-        defer if (abi_tasks_json) |json| allocator.free(json);
+        const jobs = try std.json.parseFromSlice(struct { agent: []const AbiJob }, allocator, jobs_json, .{ .ignore_unknown_fields = true });
+        defer jobs.deinit();
+        const agent_views = try allocator.alloc(AgentView, jobs.value.agent.len);
+        defer allocator.free(agent_views);
+        for (agent_views, jobs.value.agent) |*view, job| view.* = .{
+            .id = job.id,
+            .agent_type = job.agent_type,
+            .state = job.status,
+            .turns = job.turns,
+            .tool_calls = job.tool_calls,
+            .foreground = job.foreground,
+        };
+        const tasks_json = try self.abi.readTasks(allocator);
+        defer allocator.free(tasks_json);
         const AbiTask = struct { id: []const u8, subject: []const u8, status: []const u8 };
-        const AbiTasks = struct { tasks: []const AbiTask };
-        var abi_tasks = if (abi_tasks_json) |json|
-            try std.json.parseFromSlice(AbiTasks, allocator, json, .{ .ignore_unknown_fields = true })
-        else
-            null;
-        defer if (abi_tasks) |*parsed| parsed.deinit();
-        var task_views: []TaskView = &.{};
-        if (abi_tasks) |tasks| {
-            task_views = try allocator.alloc(TaskView, tasks.value.tasks.len);
-            for (task_views, tasks.value.tasks) |*view, task| view.* = .{ .id = task.id, .subject = task.subject, .state = task.status };
-        } else if (raw_tasks.len > 0) task_views = allocator.alloc(TaskView, raw_tasks.len) catch &.{};
-        defer if (task_views.len > 0) allocator.free(task_views);
-        for (raw_tasks, 0..) |t, i| {
-            if (i >= task_views.len) break;
-            task_views[i] = .{ .id = t.id, .subject = t.subject, .state = t.status.toString() };
-        }
+        const tasks = try std.json.parseFromSlice(struct { tasks: []const AbiTask }, allocator, tasks_json, .{ .ignore_unknown_fields = true });
+        defer tasks.deinit();
+        const TaskView = struct { id: []const u8, subject: []const u8, state: []const u8 };
+        const task_views = try allocator.alloc(TaskView, tasks.value.tasks.len);
+        defer allocator.free(task_views);
+        for (task_views, tasks.value.tasks) |*view, task| view.* = .{ .id = task.id, .subject = task.subject, .state = task.status };
 
         const plugin_inventory_json = try self.app.describePlugins(allocator);
         defer allocator.free(plugin_inventory_json);
@@ -217,31 +158,21 @@ pub const StateSource = struct {
             null;
         defer if (capabilities) |*parsed| parsed.deinit();
 
-        const abi_view: ?WebAbi.View = if (self.abi) |abi| try abi.view(allocator) else null;
-        defer if (abi_view) |v| v.deinit(allocator);
-        var abi_directories = if (abi_view) |v|
-            try std.json.parseFromSlice(Directories, allocator, v.directories_json, .{})
-        else
-            null;
-        defer if (abi_directories) |*dirs| dirs.deinit();
-        const model = if (abi_view) |v| v.model else slices.?.model;
-        const u = &self.app.usage; // u64 无锁读，良性 skew（poll-based）
-        const tokens: abi_session.Usage = if (self.abi) |abi| abi.session.usageTotals() else .{
-            .input_tokens = u.input_tokens,
-            .output_tokens = u.output_tokens,
-            .cache_read_input_tokens = u.cache_read_input_tokens,
-            .cache_creation_input_tokens = u.cache_creation_input_tokens,
-        };
+        const view = try self.abi.view(allocator);
+        defer view.deinit(allocator);
+        const directories = try std.json.parseFromSlice(Directories, allocator, view.directories_json, .{});
+        defer directories.deinit();
+        const tokens = self.abi.session.usageTotals();
         return stringifyJson(allocator, .{
             .seq = seq,
             .epoch = @as([]const u8, &epoch),
-            .session_id = if (abi_view) |v| v.session_id else self.app.session_id.asSlice(),
-            .model = model,
-            .additional_dirs = if (abi_directories) |dirs| dirs.value.directories else slices.?.dirs,
-            .permission_mode = if (abi_view) |v| v.permission_mode else @tagName(self.app.permMode()),
+            .session_id = view.session_id,
+            .model = view.model,
+            .additional_dirs = directories.value.directories,
+            .permission_mode = view.permission_mode,
             .input_tokens = tokens.input_tokens,
             .output_tokens = tokens.output_tokens,
-            .cost_usd = tokens.costUsd(model),
+            .cost_usd = tokens.costUsd(view.model),
             .generating = self.generating.load(.acquire),
             .pending_request_id = self.wb.pendingId(),
             .queued = self.inbox.len(),
@@ -255,7 +186,7 @@ pub const StateSource = struct {
 
     /// 斜杠命令入口(HTTP 连接线程调)。**只入队,绝不碰 App**:命令要改 conversation/
     /// config/allocator,而这些非线程安全,唯一安全 toucher 是 driver 线程。commandFn 把
-    /// 命令 push 进 inbox,driver 在空闲点(它独占 conversation/allocator 时)执行 execCommand,
+    /// 命令 push 进 inbox,driver 在空闲点(它独占 conversation/allocator 时)执行 execAbiCommand,
     /// 结果经 journal command_result 事件异步回浏览器。返回 202 ack。
     ///
     /// **为什么不在 HTTP 线程执行**:generating flag 只保护一轮运行(HostedSession.run),不保护 driver
@@ -277,7 +208,7 @@ pub const CommandBatch = struct {
     /// At least one line planned a Run.
     run_planned: bool = false,
     /// Its `user_message` lines, in order, owned by the allocator given to
-    /// `execCommand`: a prompt or an `/edit` echoes its text; a macro
+    /// `execAbiCommand`: a prompt or an `/edit` echoes its text; a macro
     /// (`/commit`, `/review`, `/init`) or `/retry` does not, as in the TUI.
     echoes: std.ArrayList(Echo) = .empty,
     inputs: std.ArrayList([]const u8) = .empty,
@@ -310,71 +241,27 @@ pub const CommandBatch = struct {
     }
 };
 
-/// Driver thread: begins the Run a batch of `/command` lines planned and
-/// journals its `user_message` lines. The caller runs it and ends it with
-/// `announceRunFinished` or `announceRunFailed`.
-pub fn beginPlannedRun(wb: *WebBackend, batch: *const CommandBatch) void {
-    std.debug.assert(batch.run_planned);
-    const run_id = wb.beginRun();
-    journalPlannedRun(wb, batch, run_id);
-}
-
 fn journalPlannedRun(wb: *WebBackend, batch: *const CommandBatch, run_id: u64) void {
     for (batch.echoes.items) |echo| {
         wb.journalHost(.{ .user_message = .{ .run_id = run_id, .text = echo.text, .replaces = echo.replaces } });
     }
 }
 
-/// driver 线程执行一个命令(独占 conversation/config/app.allocator,无并发)。
-/// 结果经 journal 的 `command_result` 行发回浏览器(异步)。
-///
-/// U2 S3 → U11:**不再有独立命令实现,也不再有独立解析**——整行进共享
-/// SessionService.execLine(session_intent.parse → dispatch,与 loop.zig 同一命令面/
-/// 同一解析)。web 由此白捡 /commit /review /init /retry /mode 与 `!cmd`(带 run 计划,
-/// caller 提交)。终端表达类动词(/help /tools…)按设计返回 unsupported 文案。
-/// 返回 dispatch 的 run 计划:非 null 时它已记进 `batch`(含要回显的 user_message),
-/// caller(driver 循环)跑完这一批命令后 beginPlannedRun,再跑一轮 agent_loop。
-pub fn execCommand(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.Allocator, cmd: []const u8, batch: *CommandBatch) ?session_service_mod.RunPlan {
-    const trimmed = std.mem.trim(u8, cmd, " \t\r\n");
+pub fn execConfigCommand(app: *app_mod.App, wb: *WebBackend, trimmed: []const u8, intent: session_service_mod.service_intent.InputIntent) void {
     var svc = session_service_mod.SessionService.init(app);
-    // `!cmd` shell 车道单独走:业务核仍是 service.shellExec(执行 + 输出进对话上下文),
-    // 但 web/daemon 用户看不到对话内的追加,故把 stdout/stderr 摘录放进 command_result
-    // (对齐 TUI 的"渲染归各 UI":TUI 打终端,这里进 journal)。
-    const intent = session_service_mod.service_intent.parse(trimmed);
-    if (intent == .shell and intent.shell.len > 0) {
-        shellCommandResult(&svc, wb, web_alloc, intent.shell);
-        return null;
-    }
-    const d = session_service_mod.execLine(&svc, app.allocator, trimmed);
-    if (d.run) |plan| {
-        batch.run_planned = true;
-        switch (plan.kind) {
-            // prompt 经 /command 提交时补 user_message 回显——与 POST /message 的回显对齐,
-            // 否则 attach/重放的 SSE 客户端只见 assistant 回合,可见 transcript 与 conversation 脱节。
-            .user_prompt => batch.addEcho(web_alloc, trimmed, null),
-            // `/edit <n> <text>` (issue #432): the edited text is the turn's input and
-            // `replaces` the position it took over; everything from there was dropped.
-            .edited_prompt => if (session_service_mod.EditArgs.parse(intent.command.args)) |edit| {
-                batch.addEcho(web_alloc, edit.text, edit.position.ordinal());
-            } else |_| {}, // not reached: the plan exists only for args that parsed
-            // 宏注入(/commit 等)与 /retry 不回显,对齐 TUI。
-            .injected_macro, .retry => {},
-        }
-    }
+    const outcome = session_service_mod.configOutcome(&svc, app.allocator, intent);
     var buf: [256]u8 = undefined;
-    const message: []const u8 = switch (d.outcome.kind) {
-        .unhandled => std.fmt.bufPrint(&buf, "unsupported here: {s}", .{trimmed}) catch "unsupported command",
-        .noop => if (d.run != null) "queued for run" else d.outcome.render(&buf),
-        else => d.outcome.render(&buf),
-    };
-    const ok = d.outcome.ok and d.outcome.kind != .unhandled;
+    const message = if (outcome.kind == .unhandled)
+        std.fmt.bufPrint(&buf, "unsupported here: {s}", .{trimmed}) catch "unsupported command"
+    else
+        outcome.render(&buf);
+    const ok = outcome.ok and outcome.kind != .unhandled;
     wb.journalHost(.{ .command_result = .{
         .command = commandName(intent),
         .ok = ok,
-        .error_name = if (ok) null else refusalName(d.outcome),
+        .error_name = if (ok) null else refusalName(outcome),
         .message = if (message.len > 0) message else null,
     } });
-    return d.run;
 }
 const session_service_mod = @import("../session_service.zig");
 
@@ -403,48 +290,13 @@ fn refusalName(outcome: session_service_mod.CommandOutcome) []const u8 {
     };
 }
 
-/// Driver-thread start of one queued message (`POST /message`, UDS `message`):
-/// apply its configuration, put its text into the conversation and begin its
-/// Run. true = the caller runs the Run now and ends it with
-/// `announceRunFinished` or `announceRunFailed`. The web `run()` loop and the
-/// daemon driver (daemon/app_driver.zig) both take messages through here.
-///
-/// Journal order for one message (wire v1 lines):
-///   `config_changed{model}` (if `model` was given) → `config_changed{mode}`
-///   (if `permission_mode` was given) → `user_message` (the Run's first line,
-///   with its `run_id`) → the Run's events.
-/// A given field is announced even when its value was already in force, so a
-/// client sees what the turn runs with.
-///
-/// Both fields are checked before anything changes: the mode must not be one
-/// the settings disable (`disableBypassPermissionsMode`, `disableAutoMode`),
-/// and the model must resolve (tier names) and be usable with the current
-/// provider. If either is refused, neither is applied, the text stays out of
-/// the conversation, no Run begins, and `message_rejected` takes the place of
-/// `user_message`. The model is switched for the session only: the login's
-/// saved selection, which `/model` writes, is left alone
-/// (SessionService.setTurnModel).
-pub fn startSubmission(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission) bool {
-    if (!applySubmissionConfig(app, wb, web_alloc, submission, null)) return false;
-    var svc = session_service_mod.SessionService.init(app);
-    var reason_buf: [256]u8 = undefined;
-    const d = svc.submitPrompt(submission.text);
-    if (d.run == null) {
-        journalRejected(wb, submission, if (d.outcome.ok) "empty message" else d.outcome.render(&reason_buf));
-        return false;
-    }
-    const run_id = wb.beginRun();
-    wb.journalHost(.{ .user_message = .{ .run_id = run_id, .text = submission.text } });
-    return true;
-}
-
-fn applySubmissionConfig(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission, abi: ?*WebAbi) bool {
+fn applySubmissionConfig(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission, abi: *WebAbi) bool {
     var svc = session_service_mod.SessionService.init(app);
     var reason_buf: [256]u8 = undefined;
     // Check the mode before switching the model: a refusal found after setTurnModel would
     // leave the model switched for a message that is then refused.
     if (submission.permission_mode) |mode| {
-        if (svc.checkPermMode(mode)) |refusal| {
+        if (svc.checkPermMode(permission_names.toKernel(mode))) |refusal| {
             journalRejected(wb, submission, refusal.render(&reason_buf));
             return false;
         }
@@ -459,18 +311,10 @@ fn applySubmissionConfig(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.
     if (submission.permission_mode) |mode| {
         // Allowed by the check above; nothing between it and here reloads settings. Should
         // that ever change, refuse the turn rather than run it in a mode the settings forbid.
-        if (abi) |session| {
-            session.setPermissionMode(app, wb, mode) catch {
-                journalRejected(wb, submission, session.session.lastRefusal());
-                return false;
-            };
-            return true;
-        }
-        const applied = svc.setPermMode(mode);
-        if (!applied.ok) {
-            journalRejected(wb, submission, applied.render(&reason_buf));
+        abi.setPermissionMode(app, wb, mode) catch {
+            journalRejected(wb, submission, abi.session.lastRefusal());
             return false;
-        }
+        };
     }
     return true;
 }
@@ -484,19 +328,8 @@ fn journalRejected(wb: *WebBackend, submission: *const Submission, message: []co
         .message = message,
         .text = submission.text,
         .model = submission.model,
-        .permission_mode = if (submission.permission_mode) |m| @tagName(m) else null,
+        .permission_mode = if (submission.permission_mode) |m| @tagName(permission_names.toKernel(m)) else null,
     } });
-}
-
-/// `!cmd` 的 journal 渲染:执行(service 业务核)→ stdout/stderr 摘录进 command_result。
-/// 摘录上限 2 KiB/流(完整输出已在对话上下文里,模型可见;这里只为浏览器用户回显)。
-fn shellCommandResult(svc: *session_service_mod.SessionService, wb: *WebBackend, web_alloc: std.mem.Allocator, command: []const u8) void {
-    const result = session_service_mod.shellExecImpl(svc, web_alloc, command) catch |e| {
-        wb.journalHost(.{ .command_result = .{ .command = "shell", .ok = false, .error_name = @errorName(e) } });
-        return;
-    };
-    defer web_alloc.free(result);
-    journalShellResult(wb, web_alloc, command, result);
 }
 
 fn journalShellResult(wb: *WebBackend, web_alloc: std.mem.Allocator, command: []const u8, result: []const u8) void {
@@ -523,21 +356,6 @@ fn journalShellResult(wb: *WebBackend, web_alloc: std.mem.Allocator, command: []
         }
     }
     wb.journalHost(.{ .command_result = .{ .command = "shell", .ok = true, .message = msg_buf.items } });
-}
-
-/// **U10-D → U11**:构造 web/daemon session 的运行参数(web run() 与 daemon
-/// app_driver 共用)。字段装配走 canonical session_service.buildHostedOptions,只补 web
-/// 宿主专属的 ui_requester(WebBackend 对话框)和有人在看时才接的过程门。
-pub fn webHostedOptions(app: *app_mod.App, wb: *WebBackend, scoped_recall: ?[]const u8) session_service_mod.RunOptions {
-    var options = session_service_mod.buildHostedOptions(app, scoped_recall);
-    options.ui_requester = wb.requester();
-    // 进度更新义务(#114):web 会话有人在看,与 REPL 主 run 同样接上(宿主契约字段,canonical 不带)。
-    options.gates.progress_updates = app.config.progress_updates;
-    options.gates.progress_updates_observe = app.config.progress_updates_observe;
-    // Stall gate: a person resumes the web session with one message, so a run
-    // that keeps getting nothing new back is stopped like in the REPL.
-    options.gates.stall_gate = @import("metacodes-internal").core.stall_gate.modeFor(app.config.stall_gate, .interactive);
-    return options;
 }
 
 const Directories = struct { directories: []const []const u8 };
@@ -633,9 +451,9 @@ pub const WebAbi = struct {
         try self.publish();
     }
 
-    fn setPermissionMode(self: *WebAbi, app: *app_mod.App, wb: *WebBackend, mode: std.meta.Child(@FieldType(Submission, "permission_mode"))) abi_session.Error!void {
-        const unchanged = permissionCode(mode) == modeCode(self.session.permission_mode);
-        try self.session.setPermissionMode(permissionCode(mode));
+    fn setPermissionMode(self: *WebAbi, app: *app_mod.App, wb: *WebBackend, mode: sdk.types.PermissionMode) abi_session.Error!void {
+        const unchanged = @intFromEnum(mode) == modeCode(self.session.permission_mode);
+        try self.session.setPermissionMode(@intFromEnum(mode));
         app.setPermMode(nativeMode(self.session.permission_mode));
         if (unchanged) wb.journalEvent(.{ .config_changed = .{ .mode = app.permMode() } });
         try self.publish();
@@ -814,7 +632,7 @@ fn modeName(mode: sdk.protocol.PermissionMode) []const u8 {
     };
 }
 
-fn nativeMode(mode: sdk.protocol.PermissionMode) std.meta.Child(@FieldType(Submission, "permission_mode")) {
+fn nativeMode(mode: sdk.protocol.PermissionMode) permission_names.NativeMode {
     return switch (mode) {
         .default => .default,
         .accept_edits => .accept_edits,
@@ -975,7 +793,8 @@ pub fn startAbiSubmission(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_
 
 pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocator, cmd: []const u8, batch: *CommandBatch) void {
     const trimmed = std.mem.trim(u8, cmd, " \t\r\n");
-    switch (session_service_mod.service_intent.parse(trimmed)) {
+    const intent = session_service_mod.service_intent.parse(trimmed);
+    switch (intent) {
         .shell => |command| if (command.len > 0) {
             batch.appendInputs(abi.session, web_alloc) catch |err| {
                 abiCommandFailed(abi, wb, "shell", err);
@@ -1018,11 +837,11 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
                     wb.journalHost(.{ .command_result = .{ .command = "mode", .ok = true, .message = shown.render(&shown_buffer) } });
                     return;
                 }
-                const mode: std.meta.Child(@FieldType(Submission, "permission_mode")) = @import("../permission_names.zig").parseName(command.args) orelse {
-                    _ = execCommand(app, wb, web_alloc, trimmed, batch);
+                const mode: sdk.types.PermissionMode = sdk.types.PermissionMode.parseName(command.args) orelse {
+                    execConfigCommand(app, wb, trimmed, intent);
                     return;
                 };
-                const outcome = svc.checkPermMode(mode) orelse blk: {
+                const outcome = svc.checkPermMode(permission_names.toKernel(mode)) orelse blk: {
                     abi.setPermissionMode(app, wb, mode) catch |err| {
                         abiCommandFailed(abi, wb, "mode", err);
                         return;
@@ -1038,7 +857,7 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
                 return;
             }
             if (std.mem.eql(u8, command.verb, "effort") and command.args.len > 0) {
-                const Effort = std.meta.Child(@FieldType(ui_event.ConfigChange, "reasoning"));
+                const Effort = @import("metacodes-base").util.reasoning_effort.ReasoningEffort;
                 const effort = Effort.parse(command.args) orelse {
                     wb.journalHost(.{ .command_result = .{ .command = "effort", .ok = false, .message = "invalid effort (none|minimal|low|medium|high|xhigh)" } });
                     return;
@@ -1091,7 +910,7 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
         },
         else => {},
     }
-    _ = execCommand(app, wb, web_alloc, trimmed, batch);
+    execConfigCommand(app, wb, trimmed, intent);
     abi.follow(app) catch |err| log.err("web", "the ABI session did not follow {s}: {s}: {s}", .{ trimmed, @errorName(err), abi.session.lastRefusal() });
 }
 
@@ -1521,7 +1340,7 @@ test "#444 /command lines: command_result first, then the planned Run's user_mes
     var wb = WebBackend.init(a, &journal);
     defer wb.deinit();
 
-    // What execCommand records for a batch: a prompt and an edit plan one Run.
+    // What execAbiCommand records for a batch: a prompt and an edit plan one Run.
     var batch: CommandBatch = .{};
     defer batch.deinit(a);
     batch.run_planned = true;
@@ -1529,7 +1348,8 @@ test "#444 /command lines: command_result first, then the planned Run's user_mes
     wb.journalHost(.{ .command_result = .{ .command = "prompt", .ok = true, .message = "queued for run" } });
     batch.addEcho(a, "second, edited", 3);
     wb.journalHost(.{ .command_result = .{ .command = "edit", .ok = true, .message = "queued for run" } });
-    beginPlannedRun(&wb, &batch);
+    wb.beginRunAt(1);
+    journalPlannedRun(&wb, &batch, 1);
     wb.journalEvent(.stream_done);
     announceRunFinished(&wb, "end_turn", null);
     wb.journalEvent(.stream_done); // between Runs: no run_id
@@ -1551,59 +1371,4 @@ test "#444 /command lines: command_result first, then the planned Run's user_mes
     try std.testing.expectEqual(expected.len, lines.len);
     for (expected, lines) |want, got| try std.testing.expectEqualStrings(want, got);
     try std.testing.expectEqual(@as(u64, 0), wb.runId());
-}
-
-test "U6 A4: /state 快照含 agent roster(attach 见已 spawn 的 agent)" {
-    const a = std.testing.allocator;
-    const RegT = @import("metacodes-internal").core.agent_job_registry.AgentJobRegistry;
-    const session_id = @import("metacodes-internal").core.session_id;
-
-    var journal = EventJournal.init(a);
-    defer journal.deinit();
-    var wb = WebBackend.init(a, &journal);
-    defer wb.deinit();
-
-    // 最小 App(undefined trick):只初始化 snapshot() 触及的字段。
-    var app: app_mod.App = undefined;
-    app.allocator = a;
-    app.config = @import("metacodes-internal").types.Config{}; // provider_kind=.anthropic(activeModel 读它)
-    app.snapshot_cache = null; // → snapshotSlices 走 activeModel/additionalDirs 直读
-    app.additional_dirs_abs = null;
-    app.plugin_snapshot = null;
-    app.usage = .{};
-    app.session_id = session_id.SessionId.single;
-    app.permission_ctx = @import("metacodes-internal").permission_root.createContext(.default, a);
-    var io_rt = @import("platform").signal.threadedIo(a, .{});
-    defer io_rt.deinit();
-    app.api_client = @import("metacodes-internal").client.Client.initWithBaseUrl(a, io_rt.io(), "k", "m", null);
-    defer app.api_client.deinit();
-    // agent_jobs:直接赋值(勿经 copied local——registry 含 mutex/ArrayList,值拷会双释)。
-    app.agent_jobs = try RegT.init(a, "k", null, "m", .anthropic);
-    defer app.agent_jobs.?.deinit();
-    try app.agent_jobs.?.pushTestEntryFull(app.session_id, "Explore", "scan files", 3, 100, "Grep", "{}", .running);
-    // tasks 必须真 init:snapshot() 走 snapshotTasks 要拿 mutex。undefined 的 mutex 在
-    // POSIX 侥幸不崩(pthread 返回错误码被吞),Windows SRW 顺垃圾指针走 → 段错误。
-    app.tasks = @import("metacodes-internal").core.task_store.TaskStore.init(a);
-    defer app.tasks.deinit();
-
-    var inbox = SubmissionQueue.init(a);
-    defer inbox.deinit();
-    var generating_flag = std.atomic.Value(bool).init(false);
-    var src = StateSource{ .app = &app, .wb = &wb, .inbox = &inbox, .journal = &journal, .generating = &generating_flag };
-
-    const json = try StateSource.snapshot(@ptrCast(&src), a);
-    defer a.free(json);
-
-    // roster 里那条 Explore agent(agent_type/state 投影)。
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"agents\":") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"agent_type\":\"Explore\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"state\":\"running\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"tool_calls\":3") != null);
-    // seq 与它所属的 journal epoch 也在(附着握手:?since=seq&epoch=epoch)。
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"seq\":") != null);
-    var epoch_buf: [40]u8 = undefined;
-    const epoch_field = try std.fmt.bufPrint(&epoch_buf, "\"epoch\":\"{s}\"", .{&journal.epochHex()});
-    try std.testing.expect(std.mem.indexOf(u8, json, epoch_field) != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "\"plugin_inventory\":") != null);
-    try std.testing.expect(std.mem.indexOf(u8, json, "metacodes.plugin-inventory/v1") != null);
 }

@@ -232,7 +232,7 @@ fn the_models_a_sign_in_listed_are_in_the_picker_without_waiting_for_the_gateway
         now,
     );
     d.apply_effects(fx);
-    assert!(d.state.offers_refreshing);
+    assert!(d.state.offers_awaited.any());
     let picker = d.state.picker.as_ref().expect("the picker is open");
     assert_eq!(picker.status, Status::Ready);
     assert_eq!(picker.offers.len(), 1);

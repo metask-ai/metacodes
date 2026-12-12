@@ -58,8 +58,8 @@ const net = @import("platform").net;
 const web_surface = @import("metacodes-base").util.http_surface;
 const http = @import("metacodes-base").util.http;
 const util_json = @import("metacodes-base").util.json;
-const SessionId = @import("metacodes-internal").core.session_id.SessionId;
-const wire = @import("metacodes-internal").core.protocol.wire;
+const SessionId = @import("metacodes-base").util.session_id.SessionId;
+const wire = @import("metacodes-base").wire_v1;
 
 const EventJournal = journal_mod.EventJournal;
 const WebBackend = backend_mod.WebBackend;
@@ -205,10 +205,27 @@ pub const CreateError = error{
     SessionLimit,
     /// The daemon is shutting down (503).
     ShuttingDown,
+    /// The transcript uses a newer format version than this build supports (422).
+    UnsupportedTranscriptFormat,
     /// The transcript exists but could not be loaded (500).
     RestoreFailed,
     /// Building the session failed (500).
     CreateFailed,
+};
+
+pub const CreateDiagnostic = struct {
+    buf: [384]u8 = undefined,
+    len: usize = 0,
+
+    pub fn set(self: *CreateDiagnostic, msg: []const u8) void {
+        const n = @min(msg.len, self.buf.len);
+        @memcpy(self.buf[0..n], msg[0..n]);
+        self.len = n;
+    }
+
+    pub fn slice(self: *const CreateDiagnostic) []const u8 {
+        return self.buf[0..self.len];
+    }
 };
 
 pub const DestroyError = error{
@@ -223,7 +240,7 @@ pub const Lifecycle = struct {
     ctx: *anyopaque,
     /// The cap `create` enforces, reported with a 429.
     max_sessions: usize,
-    create: *const fn (ctx: *anyopaque, request: CreateRequest) CreateError!Created,
+    create: *const fn (ctx: *anyopaque, request: CreateRequest, diag: *CreateDiagnostic) CreateError!Created,
     /// Whether `id` names a live session; loads nothing.
     is_live: *const fn (ctx: *anyopaque, id: SessionId) bool,
     /// Returns once the session's driver and background work have stopped
@@ -537,7 +554,7 @@ pub const WebServer = struct {
             // {"text", "model"?, "permission_mode"?}: a bad field is refused here, before
             // anything is queued. The model is checked by the driver (it needs the App), and
             // the driver journals user_message when the turn starts — not here, where the
-            // message may wait behind a running turn (web/session.zig startSubmission).
+            // message may wait behind a running turn (web/session.zig startAbiSubmission).
             var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
             defer arena.deinit();
             const request = submission_mod.parseHttpBody(arena.allocator(), body) catch |err| {
@@ -927,7 +944,8 @@ fn serveLifecycle(fd: net.Socket, allocator: std.mem.Allocator, method: []const 
                 .ok => |request| request,
                 .invalid => |why| return writeError(fd, "400 Bad Request", why),
             };
-            const created = lifecycle.create(lifecycle.ctx, request) catch |err| return writeCreateError(fd, err, lifecycle.max_sessions);
+            var diag: CreateDiagnostic = .{};
+            const created = lifecycle.create(lifecycle.ctx, request, &diag) catch |err| return writeCreateError(fd, err, lifecycle.max_sessions, diag.slice());
             var buffer: [96]u8 = undefined;
             const json = std.fmt.bufPrint(&buffer, "{{\"session_id\":\"{s}\",\"messages\":{d}}}", .{ created.id.asSlice(), created.messages }) catch unreachable;
             writeSimple(fd, "201 Created", "application/json", json);
@@ -955,7 +973,7 @@ fn serveLifecycle(fd: net.Socket, allocator: std.mem.Allocator, method: []const 
     }
 }
 
-fn writeCreateError(fd: net.Socket, err: CreateError, max_sessions: usize) void {
+fn writeCreateError(fd: net.Socket, err: CreateError, max_sessions: usize, detail: []const u8) void {
     switch (err) {
         error.SessionLive => writeError(fd, "409 Conflict", "session already live"),
         error.SessionClosing => writeError(fd, "409 Conflict", "session is still closing"),
@@ -967,6 +985,11 @@ fn writeCreateError(fd: net.Socket, err: CreateError, max_sessions: usize) void 
             writeSimple(fd, "429 Too Many Requests", "application/json", json);
         },
         error.ShuttingDown => writeError(fd, "503 Service Unavailable", "daemon is shutting down"),
+        error.UnsupportedTranscriptFormat => writeError(
+            fd,
+            "422 Unprocessable Content",
+            if (detail.len > 0) detail else "saved session uses a newer format version than this build supports; upgrade before continuing",
+        ),
         error.RestoreFailed => writeError(fd, "500 Internal Server Error", "the persisted transcript could not be restored"),
         error.CreateFailed => writeError(fd, "500 Internal Server Error", "session could not be created"),
     }
@@ -980,7 +1003,7 @@ fn writeQueueFull(fd: net.Socket, max_queued: usize) void {
 
 /// `{"error":"<message>"}` with `status`.
 fn writeError(fd: net.Socket, comptime status: []const u8, message: []const u8) void {
-    var buffer: [256]u8 = undefined;
+    var buffer: [512]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
     std.json.Stringify.value(.{ .@"error" = message }, .{}, &writer) catch
         return writeSimple(fd, status, "application/json", "{\"error\":\"?\"}");

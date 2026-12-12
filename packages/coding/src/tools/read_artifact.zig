@@ -59,7 +59,13 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     const requested_limit = (try parseOptionalU64(args, "limit")) orelse read_limit.raw();
     if (requested_limit == 0 or requested_limit > artifact.MAX_READ_BYTES) return error.InvalidReadLimit;
     const limit = @min(requested_limit, read_limit.raw());
-    var chunk = artifact.readChunk(ctx.allocator, ctx.artifact_root, artifact_id, offset, @intCast(limit)) catch |err| {
+    var chunk = artifact.readChunk(ctx.allocator, ctx.artifact_root, artifact_id, offset, @intCast(limit)) catch |err| blk: {
+        if (err == error.ArtifactNotFound and ctx.earlier_artifact_root.len != 0) {
+            break :blk artifact.readChunk(ctx.allocator, ctx.earlier_artifact_root, artifact_id, offset, @intCast(limit)) catch |earlier_err| {
+                _ = explainStoreFailure(ctx, artifact_id, earlier_err);
+                return earlier_err;
+            };
+        }
         _ = explainStoreFailure(ctx, artifact_id, err);
         return err;
     };

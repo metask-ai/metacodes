@@ -15,7 +15,7 @@ from scripts.stage_tinykg_binary import (
     TinyKgBundle,
     TinyKgContract,
     _publish,
-    _validate_mach_o_universal,
+    _validate_mach_o,
     _validate_pe,
     stage,
     stage_bundled,
@@ -328,32 +328,16 @@ class TinyKgBinaryStageTest(unittest.TestCase):
             with self.assertRaisesRegex(StageError, "version marker"):
                 stage_bundled(daemon.resolve(), manifest, "linux-x86_64-daemon", hashlib.sha256(daemon.read_bytes()).hexdigest(), "x86_64-linux", False, self.contract(root), "x86_64-linux-musl", root / "out/tinykgd", root / "out/receipt.json", role="daemon")
 
-    def test_mach_o_fat_table_cannot_impersonate_slice_cpu(self) -> None:
-        data = bytearray(512)
-        data[:8] = b"\xca\xfe\xba\xbe" + struct.pack(">I", 1)
-        data[8:28] = struct.pack(">IIIII", 0x01000007, 3, 256, 64, 8)
-        data[256:260] = b"\xcf\xfa\xed\xfe"
-        data[260:264] = struct.pack("<I", 0x0100000C)
-        data[268:272] = struct.pack("<I", 2)
-        with self.assertRaisesRegex(StageError, "CPU disagrees"):
-            _validate_mach_o_universal(bytes(data), ("x86_64",))
-
-    def test_mach_o_overlapping_slices_are_rejected(self) -> None:
-        data = bytearray(1024)
-        data[:8] = b"\xca\xfe\xba\xbe" + struct.pack(">I", 2)
-        data[8:28] = struct.pack(">IIIII", 0x01000007, 3, 256, 512, 8)
-        data[28:48] = struct.pack(">IIIII", 0x0100000C, 0, 512, 256, 8)
-        for offset, cpu in ((256, 0x01000007), (512, 0x0100000C)):
-            data[offset : offset + 4] = b"\xcf\xfa\xed\xfe"
-            data[offset + 4 : offset + 8] = struct.pack("<I", cpu)
-            data[offset + 12 : offset + 16] = struct.pack("<I", 2)
-            data[offset + 16 : offset + 20] = struct.pack("<I", 1)
-            data[offset + 20 : offset + 24] = struct.pack("<I", 24)
-            data[offset + 32 : offset + 56] = struct.pack(
-                "<IIIIII", 0x32, 24, 1, 0x000B0000, 0, 0
-            )
-        with self.assertRaisesRegex(StageError, "overlap"):
-            _validate_mach_o_universal(bytes(data), ("x86_64", "aarch64"))
+    def test_mach_o_cpu_must_match_its_manifest(self) -> None:
+        data = bytearray(64)
+        data[:4] = b"\xcf\xfa\xed\xfe"
+        data[4:8] = struct.pack("<I", 0x0100000C)
+        data[12:16] = struct.pack("<I", 2)
+        data[16:24] = struct.pack("<II", 1, 24)
+        data[32:56] = struct.pack("<IIIIII", 0x32, 24, 1, 0x000B0000, 0, 0)
+        _validate_mach_o(bytes(data), ("aarch64",))
+        with self.assertRaisesRegex(StageError, "CPU does not match"):
+            _validate_mach_o(bytes(data), ("x86_64",))
 
     def test_windows_gui_subsystem_is_rejected(self) -> None:
         data = bytearray(512)
@@ -450,21 +434,6 @@ class TinyKgBinaryStageTest(unittest.TestCase):
             with self.assertRaisesRegex(StageError, "portable POSIX"):
                 TinyKgBundle.load(manifest)
 
-    def test_checked_in_universal_contains_version_marker_in_every_slice(self) -> None:
-        manifest_path = PROJECT_ROOT / "vendor/tinykg/manifest.json"
-        bundle = TinyKgBundle.load(manifest_path)
-        for key, marker in (
-            ("macos-universal", b"tinykg 0.3.0"),
-            ("macos-universal-daemon", b"tinykgd 0.3.0"),
-        ):
-            artifact = bundle.artifact(key)
-            binary = (manifest_path.parent / artifact.path).read_bytes()
-            slices = _validate_mach_o_universal(binary, artifact.architectures)
-            self.assertTrue(
-                all(marker in binary[start:end] for start, end in slices),
-                f"{key} is missing {marker!r} in a slice",
-            )
-
 
 class CheckedInTinyKgBundleTest(unittest.TestCase):
     def test_every_declared_cross_platform_asset_matches_its_manifest(self) -> None:
@@ -481,8 +450,10 @@ class CheckedInTinyKgBundleTest(unittest.TestCase):
                 "linux-aarch64-daemon",
                 "linux-x86_64",
                 "linux-x86_64-daemon",
-                "macos-universal",
-                "macos-universal-daemon",
+                "macos-aarch64",
+                "macos-aarch64-daemon",
+                "macos-x86_64",
+                "macos-x86_64-daemon",
                 "windows-x86_64",
                 "windows-x86_64-daemon",
             },

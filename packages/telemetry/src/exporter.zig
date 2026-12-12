@@ -22,6 +22,7 @@
 //!   counted.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const platform = @import("platform");
 const sync = platform.sync;
 const otlp = @import("otlp.zig");
@@ -130,7 +131,11 @@ pub const Exporter = struct {
 
     /// Flush, stop and join the worker, then free everything.
     pub fn shutdown(self: *Exporter) void {
-        self.stop_deadline_ms.store(util_time.nowMs() + SHUTDOWN_FLUSH_BUDGET_MS, .release);
+        _ = self.shutdownStats();
+    }
+
+    fn shutdownStats(self: *Exporter) Stats {
+        self.stop_deadline_ms.store(util_time.nowMs() + shutdownBudgetMs(), .release);
         self.mutex.lock();
         self.stopping = true;
         self.cond.broadcast();
@@ -138,11 +143,13 @@ pub const Exporter = struct {
         self.thread.join();
         for (self.queue.items) |b| self.gpa.free(b);
         self.queue.deinit(self.gpa);
-        if (self.stats.dropped > 0 or self.stats.failed_batches > 0)
-            log.warn("otel", "exporter stopped: {d} spans exported, {d} dropped, {d} failed batches", .{ self.stats.exported, self.stats.dropped, self.stats.failed_batches });
+        const stats = self.stats;
+        if (stats.dropped > 0 or stats.failed_batches > 0)
+            log.warn("otel", "exporter stopped: {d} spans exported, {d} dropped, {d} failed batches", .{ stats.exported, stats.dropped, stats.failed_batches });
         self.arena.deinit();
         const gpa = self.gpa;
         gpa.destroy(self);
+        return stats;
     }
 
     pub fn snapshotStats(self: *Exporter) Stats {
@@ -230,7 +237,15 @@ pub const Exporter = struct {
 };
 
 pub const SHUTDOWN_FLUSH_BUDGET_MS: i64 = 1_000;
+var test_shutdown_budget_ms: if (builtin.is_test) ?i64 else void = if (builtin.is_test) null else {};
 const STOP_POLL_MS: i64 = 50;
+
+fn shutdownBudgetMs() i64 {
+    if (builtin.is_test) {
+        if (test_shutdown_budget_ms) |forced| return forced;
+    }
+    return SHUTDOWN_FLUSH_BUDGET_MS;
+}
 
 const PostError = error{ TransportFailed, TimedOut };
 
@@ -465,11 +480,12 @@ test "otel: exporter sends protobuf by default and includes content when capture
     try TestCollector.start(testing.allocator, &collector);
     defer collector.deinit();
     const exp = try startFor(&collector, .http_protobuf, true, 5_000);
+    defer exp.shutdown();
     const attrs = [_]span_mod.Attribute{span_mod.Attribute.text("gen_ai.tool.call.result", "visible-result")};
     const s = testSpan("execute_tool Bash", &attrs);
     exp.enqueue(&s);
-    // shutdown flushes what is queued.
-    exp.shutdown();
+    try testing.expect(exp.forceFlush(5_000));
+    try testing.expectEqual(@as(u64, 1), exp.snapshotStats().exported);
     try testing.expectEqual(@as(usize, 1), collector.count());
     try testing.expectEqualStrings("application/x-protobuf", collector.content_types.items[0]);
     try testing.expect(std.mem.indexOf(u8, collector.bodies.items[0], "visible-result") != null);
@@ -516,6 +532,38 @@ test "otel: shutdown with a black-holed collector takes the shutdown budget, not
     const started = util_time.nowMs();
     exp.shutdown();
     try testing.expect(util_time.nowMs() - started < SHUTDOWN_FLUSH_BUDGET_MS + 2_000);
+}
+
+test "otel: shutdown alone delivers a queued span, with no forceFlush" {
+    var collector: TestCollector = undefined;
+    try TestCollector.start(testing.allocator, &collector);
+    defer collector.deinit();
+    const exp = try startFor(&collector, .http_json, false, 5_000);
+    test_shutdown_budget_ms = 5_000;
+    defer test_shutdown_budget_ms = null;
+    const s = testSpan("exit", &.{});
+    exp.enqueue(&s);
+    exp.shutdown();
+    try testing.expectEqual(@as(usize, 1), collector.count());
+}
+
+test "otel: shutdown on a collector slower than its budget counts the queued span as dropped" {
+    var hole: TestCollector = undefined;
+    try TestCollector.start(testing.allocator, &hole);
+    defer hole.deinit();
+    hole.silent = true;
+    const exp = try startFor(&hole, .http_json, false, 10_000);
+    test_shutdown_budget_ms = 100;
+    defer test_shutdown_budget_ms = null;
+    exp.mutex.lock();
+    exp.config.max_export_batch_size = 1;
+    exp.mutex.unlock();
+    const s = testSpan("slow", &.{});
+    exp.enqueue(&s);
+    exp.enqueue(&s);
+    const stats = exp.shutdownStats();
+    try testing.expectEqual(@as(u64, 1), stats.dropped);
+    try testing.expectEqual(@as(u64, 1), stats.failed_batches);
 }
 
 test "otel: a full queue drops instead of blocking" {

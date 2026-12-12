@@ -9,7 +9,7 @@ ABI v1 is an experimental in-process embedding contract for synchronous,
 stateful AgentSession execution. It does not expose or define a host product
 model.
 
-**Status: experimental.** Revision 32 is one exact hard-cut Agent Runtime wire
+**Status: experimental.** Revision 34 is one exact hard-cut Agent Runtime wire
 shape. It keeps the existing checkpoint/restore, durable budget, MCP
 Runtime/Session seams, Workspace Skill source/identity/policy binding,
 hash-pinned process-tool packages, Host/MCP byte-zero Tool Result streaming,
@@ -98,8 +98,29 @@ journal"). It also reports shared-session transcript persistence outcomes in
 48/52), `CompactResultV1` (offsets 72/76) and `describe.transcript`, and grows
 the Transcript table from 40 to 56 bytes with `delete_session` and
 `export_session`; `import_session` also takes the `metacodes` source, the
-files `export_session` and the CLI's `/bug` write. No other table, struct, or
-descriptor changes size.
+files `export_session` and the CLI's `/bug` write. Revision 33 adds the
+saved-session cross-version contract ([doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md)):
+`RuntimeSettingsV1` replaces its final `reserved[2]` words at offset 104 with
+`writer_product` (up to `MAX_WRITER_PRODUCT_BYTES_V1`, 128 bytes; defaults to
+`"metacodes-agentcore"`), `meta.json` and `transcript->list_sessions` /
+`resolve_session_id` carry `format_version`, `writer_product`, and
+`kernel_version`, unknown v1 fields/blocks are preserved verbatim across
+append/compaction/rewind/checkpoint (checkpoint block tag 11) while omitted from
+provider payloads, and sessions with `format_version > 1` remain readable
+(`list_sessions`, `resolve_session_id`, `read_messages`, `export_session`)
+while writable opens and `metacodes` bundle imports fail closed with status 36
+`TRANSCRIPT_FORMAT_UNSUPPORTED`, `TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT` (8), or
+`"unsupported_transcript_format"` without mutating disk. No table, struct, or
+descriptor changes size in Revision 33. Revision 34 separates the saved-session
+directory root from the product state root (#1327): `RuntimeSettingsV1` grows
+from 120 to 136 bytes by appending `sessions_dir` (`BytesViewV1` at offset 120;
+empty resolves `METACODES_SESSIONS_DIR`, then falls back to the resolved state
+root), so multiple products with separate `state_dir` roots (credentials,
+`config.json`, MCP configuration, `models.toml`, TinyKG, memdir) can share one
+saved-session root (`<sessions root>/projects/<cwd hash>/<session id>/`,
+including `meta.json`, `transcript.jsonl`, `session.lock`, `spans.jsonl`,
+active-run journals, and `tool-results/` artifacts for `ReadArtifact`). No
+other table, struct, or descriptor changes size.
 Revision 31 shipped in AgentCore 0.21.0 and 0.21.1. Revision 32 gives
 `SessionRestoreConfigV1` `run_control_flags` (offset 32) from a reserved
 word, and a recording restore whose saved transcript is not the checkpoint's
@@ -129,7 +150,7 @@ and treat a different revision as incompatible. Layouts, numeric values,
 function-table order, and semantics may change only through another explicit
 revision cut while v1 remains experimental.
 
-The current experimental bundle is **ABI v1 revision 32**. Revision 32 is a
+The current experimental bundle is **ABI v1 revision 34**. Revision 34 is a
 hard-cut replacement for every earlier revision. The root is no longer a
 capability-tagged flat table. It is a 144-byte exact layout containing the
 stable 16-byte discovery prefix, `buffer_release`, and fifteen non-null typed
@@ -137,7 +158,7 @@ table pointers. Every table is mandatory at discovery; consumers simply avoid
 calling domains they do not use. There is no `query_interface`, string ID,
 optional-capability negotiation, or compatibility shim:
 
-- `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 32`;
+- `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 34`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
   40, 72, 144, 40, 112, 40, 48, 80, 56, 40, 16, 56, 56, 32, and 40 bytes;
@@ -148,6 +169,7 @@ optional-capability negotiation, or compatibility shim:
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
   `MAX_JSON_REQUEST_BYTES_V1` (64 KiB) one request JSON of the `provider`,
   `models` and `agents` tables and of the MCP and Skill management slots,
+  `MAX_WRITER_PRODUCT_BYTES_V1` (128) one `RuntimeSettingsV1.writer_product`,
   and `MAX_STREAM_RETRY_BUDGET_V1` (8) one Run's stream retry budget;
 - `RuntimeConfigV1`, `SessionHostConfigV1`, `SessionCreateConfigV1`,
   `SessionRestoreConfigV1`, `RunInputV1`, and `RunResultV1` are respectively
@@ -227,7 +249,8 @@ optional-capability negotiation, or compatibility shim:
   while `SKILL_CATALOG_INCOMPLETE` remains 27, `IMAGE_INPUT_UNSUPPORTED`
   is 28, `IMAGE_INPUT_CAPABILITY_UNKNOWN` is 29, `GOAL_CONFLICT` is 30, and
   `MESSAGE_POSITION_OUT_OF_RANGE`, `NOT_USER_MESSAGE` and
-  `MESSAGE_POSITION_COMPACTED` are 31, 32 and 33, and `CONFIG_CONFLICT` is 34;
+  `MESSAGE_POSITION_COMPACTED` are 31, 32 and 33, `CONFIG_CONFLICT` is 34,
+  `CHECKPOINT_SUPERSEDED` is 35, and `TRANSCRIPT_FORMAT_UNSUPPORTED` is 36;
 - `SessionHostConfigV1` stays 168 bytes and replaces two of its three reserved
   words with the `model_capabilities` pointer (offset 144) and
   `model_capability_count` (offset 152), and its last reserved word with the
@@ -237,11 +260,11 @@ optional-capability negotiation, or compatibility shim:
   bytes (see "Model capabilities");
 - `GoalSetV1` and `GoalUpdateV1` are respectively 56 and 64 bytes;
 - `TeamConfigV1` is 88 bytes; `TeamApiV1` is 40 bytes;
-- `manifest.json` keeps schema version 1 and records revision 32 and root size
+- `manifest.json` keeps schema version 1 and records revision 34 and root size
   144. Child-table validation belongs to ABI discovery and is not duplicated in
   bundle metadata.
 
-Revision 32 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
+Revision 34 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
 table layout. Consumers update the header, SDK, manifest, and library
 atomically, validate the stable
 `struct_size`/`abi_version` prefix before reading later fields, then validate
@@ -250,16 +273,16 @@ per-Run callback validates and copies any retained `RunContext`
 fields during the callback, and Host registries bind/compare `session_id`
 atomically under their per-Session lock.
 
-Revision 32 deliberately exposes explicit process-package sources, their
+Revision 34 deliberately exposes explicit process-package sources, their
 namespaced `host_tool` contributions, and explicit Host stream-tool
 descriptors. It does not expose the generic
 data/static plugin grouping model or `metacodes.plugin-inventory/v1`; those
 remain available through the source-level Zig Runtime plus CLI/Web JSON Host
 interfaces. Projecting generic inventory into this binary table requires a
-later explicit ABI revision. A revision-32 consumer must not infer plugin
+later explicit ABI revision. A revision-34 consumer must not infer plugin
 identity from tool or Skill names, and every reserved field remains zero.
 
-### Revision 32 table topology
+### Revision 34 table topology
 
 The root layout is exact on the required 64-bit pointer ABI:
 
@@ -267,7 +290,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 |---:|---|---|
 | 0 | `struct_size` | exactly 144 |
 | 4 | `abi_version` | exactly 1 |
-| 8 | `abi_revision` | exactly 32 |
+| 8 | `abi_revision` | exactly 34 |
 | 12 | `reserved0` | zero |
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
@@ -315,7 +338,7 @@ or any null slot reject the entire discovery. The 280-byte Revision 13 root and
 the 64-byte Revision 14 through 22 roots and the 72-byte Revision 23 root
 therefore fail at root size without an out-of-bounds read. The 80-byte
 Revision 24 through 28 roots and a reference layout of the same size fail at
-the revision check, since none carries 32; a Revision 24 Session table is also
+the revision check, since none carries 33; a Revision 24 Session table is also
 8 bytes short of the 56 of Revisions 25 through 29, as a Revision 19 Session
 table was of the 48 of Revisions 20 through 24, and a Revision 26 Session
 Control table is 8 bytes short of the 88 of Revisions 27 through 29, which ends
@@ -341,7 +364,14 @@ root is 144 bytes like Revision 32's and fails at the revision check; a
 Revision 31 library also rejects a nonzero
 `SessionRestoreConfigV1.run_control_flags` or `ModelCapabilityV1.profile` as
 nonzero reserved words, and its extension-profile Session table is 8 bytes
-short of Revision 32's 88, which ends with `abort_shell`. Equal
+short of Revision 32's 88, which ends with `abort_shell`. A Revision 32
+root is 144 bytes like Revision 33's and fails at the revision check; a
+Revision 32 library rejects a nonzero `RuntimeSettingsV1.writer_product`
+as nonzero reserved words and does not implement the saved-session
+format contract or `METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED`. A Revision 33 root is
+144 bytes like Revision 34's and fails at the revision check; a Revision 33
+library expects a 120-byte `RuntimeSettingsV1` and rejects Revision 34's
+136-byte `RuntimeSettingsV1` carrying `sessions_dir`. Equal
 sizes never waive the exact revision check.
 
 A future stability freeze first requires closure of the open items tracked in
@@ -901,9 +931,9 @@ unobserved, or unavailable executions do not emit write-class references.
 ## Contract
 
 `metask_agentcore_get_api` is the only discovery symbol. Argument 1 preserves
-the original Revision 32 tables, including the exact 72-byte Session table.
+the original Revision 34 tables, including the exact 72-byte Session table.
 Argument `METASK_AGENTCORE_ABI_V1_EXTENSIONS` (`0x00010001`) explicitly requests
-optional table tails. Both roots retain ABI version 1 and revision 32. A new SDK
+optional table tails. Both roots retain ABI version 1 and revision 34. A new SDK
 tries the extension profile first, then falls back to argument 1 if unavailable;
 an unmodified older SDK continues to discover argument 1 and run normally.
 ABI v1 exposes
@@ -934,11 +964,11 @@ they stay applied if that create then fails for another reason. A later create
 may pass equal settings, and different ones are `INVALID_ARGUMENT` that change
 nothing. A create that fails on its settings applies none of them.
 
-`RuntimeSettingsV1` (120 bytes):
+`RuntimeSettingsV1` (136 bytes):
 
 | Offset | Field | Contract |
 |---:|---|---|
-| 0 | `struct_size` | exactly 120 |
+| 0 | `struct_size` | exactly 136 |
 | 4 | `log_level_code` | `LOG_LEVEL_FROM_ENVIRONMENT` (0) keeps `METACODES_LOG`; `DEBUG` 1, `INFO` 2, `WARN` 3, `ERROR` 4 set the default level |
 | 8 | `log_modules` | empty, or comma-separated `module:level` entries (`debug`, `info`, `warn`, `error`) that override the default level per module; requires a nonzero `log_level_code`; at most `MAX_LOG_MODULES_BYTES_V1` (4096) bytes |
 | 24 | `log_file` | empty keeps `METACODES_LOG_FILE`; otherwise an absolute path opened for appending (created 0644); a file the library cannot open is `INVALID_ARGUMENT` |
@@ -950,7 +980,8 @@ nothing. A create that fails on its settings applies none of them.
 | 80 | `signal_policy_code` | `SIGNAL_POLICY_DEFAULT` (0) or `SIGNAL_POLICY_SIGPIPE_IGNORED` (1): the Host declares SIGPIPE ignored for the process, and every `std.Io.Threaded` the library creates keeps it ignored instead of installing std's handler, and destroying a Runtime leaves it ignored. It must come with the first create: once the library has created I/O without it, the declaration is `INVALID_ARGUMENT`. It cannot be withdrawn |
 | 84 | `telemetry_code` | `TELEMETRY_OFF` (0) records nothing. `TELEMETRY_ON` (1) does what the CLI does: each Run records its spans in the Session's transcript directory (`METACODES_SPANS=off` turns that off), and the process starts the OTLP exporter that the `OTEL_*` environment variables configure (no exporter when none is set) |
 | 88 | `kg_service_executable` | empty never starts a knowledge-graph service. Otherwise the absolute path of an executable that serves `<exe> --state-dir <root> kgd`, as the `metacodes` CLI does: a Session that selected a KG tool and finds the install's TinyKG service down provisions and starts it with this executable, as the CLI starts it with its own. `METACODES_KG_AUTOSTART=0` and an explicit `METACODES_KG_URL` still turn it off. A relative path is `INVALID_ARGUMENT` |
-| 104 | `reserved[2]` | zero |
+| 104 | `writer_product` | empty defaults to `"metacodes-agentcore"`; otherwise UTF-8 product identifier of at most `MAX_WRITER_PRODUCT_BYTES_V1` (128) bytes without control characters, written to saved sessions' `meta.json` `writer_product` field ([doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md)) |
+| 120 | `sessions_dir` | empty resolves `METACODES_SESSIONS_DIR` from the environment and falls back to the resolved state root; otherwise the absolute root for saved sessions (`<sessions root>/projects/<cwd hash>/<session id>/`, including `meta.json`, `transcript.jsonl`, `session.lock`, `spans.jsonl`, active-run journals, and session `tool-results/` artifacts). A sessions root the process already resolved differently is `INVALID_ARGUMENT`. Product config, credentials, MCP settings, `models.toml`, learned context caps, TinyKG, and memdir remain under `state_dir` |
 
 `ModelPriceV1` (72 bytes) is `{struct_size, reserved0, model, input_per_mtok,
 output_per_mtok, cache_read_per_mtok, cache_write_per_mtok, reserved[2]}`
@@ -962,8 +993,18 @@ also against a model named with a leading `provider/` segment, as
 
 An explicit `state_dir` also supplies the Session workspace's state root,
 including team files and workspace-scoped durable stores. New and restored
-Sessions use the same override. Without it, a Session workspace keeps its
-`workspace_home/.metacodes` default.
+Sessions use the same override. Without it, a Session workspace's state root is
+`METACODES_HOME` only when the process root was itself resolved from
+`METACODES_HOME`: the process resolves its root once, on first use, and a Session
+does not re-read the variable. Otherwise, including when `METACODES_HOME` was set
+after that first resolution, it is `workspace_home/.metacodes`. The install record
+and `$HOME/.metacodes` fallbacks of the process root do not reach a Session: a Host
+that wants a Session root other than these sets `RuntimeSettingsV1.state_dir`.
+When `METACODES_HOME` is set and the process cannot resolve its state root from it
+(a relative path, or a Windows verbatim path), Session creation and restore are
+refused with
+`STATUS_INVALID_STATE`, and the message names `METACODES_HOME` and the cause. No
+Session falls back to `workspace_home/.metacodes` in that case.
 
 After applying settings the library writes one `info` line for module
 `agentcore`, `runtime settings applied`, so a Host can see its log
@@ -1055,7 +1096,7 @@ version, pinned executable SHA-256, global tool name and validated reserialized
 input schema.
 The binding—not the display name alone—enters Permission provenance and
 checkpoint authority resolution. Process tools deliberately have no
-`allow_session`/`deny_session` candidate in revision 32, so a Host may answer
+`allow_session`/`deny_session` candidate in revision 34, so a Host may answer
 only the offered one-shot choices unless an independent native rule decides
 first. Changing executable/package/schema authority invalidates a restored
 binding instead of silently reauthorizing the new implementation.
@@ -1516,14 +1557,14 @@ name (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0`-`COM9`,
 extension). Under its plain spelling such a path would name another file or
 none. So is a verbatim path whose plain spelling is longer than `MAX_PATH`
 (259 UTF-16 code units): the library opens plain paths without long-path
-support. This holds for `RuntimeSettingsV1.state_dir`, `log_file` and
+support. This holds for `RuntimeSettingsV1.state_dir`, `sessions_dir`, `log_file` and
 `kg_service_executable`, `ProcessPluginSourceV1.root`, `SkillSourceV1.root`,
 the `workspace_root` and `workspace_home` of `SkillCatalogQueryV1` and
 `SessionHostConfigV1` (create and restore), and the `workspace_root`, `cwd`, `directories`,
 `additional_directories`, `path` and `dest_dir` members of the JSON requests
 of the MCP, Skill override, agent, transcript, knowledge-graph and session
-control calls, and for a `METACODES_HOME` the library resolves the state
-root from. The rule is the same on every platform; outside Windows neither
+control calls, and for a `METACODES_HOME` or `METACODES_SESSIONS_DIR` the library resolves the state
+or sessions root from. The rule is the same on every platform; outside Windows neither
 spelling is an absolute path.
 
 `SHELL_SANDBOXED` eagerly verifies the platform executor at Session creation:
@@ -2119,10 +2160,12 @@ wire contract and accepts only:
   embedded profile;
 - `METASK_AGENTCORE_RUN_JOURNAL_DURABLE_WORKSPACE` (`1`): append and fsync the
   unified journal under `<workspace state root>/agentcore/sessions/<session_id>/`.
-  The root is an explicit `RuntimeSettingsV1.state_dir`, or
-  `<workspace_home>/.metacodes` without that override. A saved Session
+  The root is `RuntimeSettingsV1.state_dir` when set; otherwise `METACODES_HOME`
+  when the process root was resolved from it; otherwise `<workspace_home>/.metacodes`. A saved Session
   (`persist_transcript = 1`) keeps it, from Revision 31, in the saved
-  session's own directory, `<state root>/projects/<hash>/<session_id>/`,
+  session's own directory, `<sessions root>/projects/<hash>/<session_id>/`
+  (where `<sessions root>` is `RuntimeSettingsV1.sessions_dir`, else
+  `METACODES_SESSIONS_DIR`, else the resolved state root),
   beside `transcript.jsonl`, where the CLI and `metacodes -p` keep theirs: one
   Run lease then guards a saved session whichever process runs it. A journal
   such a Session left at the earlier location is opened once more before its
@@ -2152,7 +2195,7 @@ or another Host running the same saved session, refuses only this Run:
 since when (`Another metacodes process (pid N) has been running a turn in this
 session since …`), no provider request made and the Session still usable; the
 next Run after that process finishes goes ahead;
-revision 32 does **not** expose in-place active-Run resume, automatic
+revision 34 does **not** expose in-place active-Run resume, automatic
 tool replay, or exactly-once external effects. It provides durable evidence
 and deterministic recovery classification for a later explicit recovery API,
 not authority to guess whether an external side effect occurred.
@@ -2556,7 +2599,9 @@ resource-limit outcome and durable-budget shortage becomes a budget-exhausted
 outcome. AgentCore neither reserves the entire input cap as a fictional Skill
 payload nor moves effectful materialization before admission. An admitted
 multimodal record persists through `session_export_checkpoint` as ordered
-block tags 1/5, so a restored Session resends the original image bytes.
+block tags 1/5, so a restored Session resends the original image bytes; unknown
+saved-session extension blocks persist through checkpoint block tag 8 so
+restore preserves them verbatim without projecting them to providers.
 
 The Session configuration owns the provider model binding. Skill metadata
 cannot replace it: inline Skills ignore `model`, fork Skills with an empty
@@ -2847,7 +2892,7 @@ Tools to the current catalog's, and the permission section's grants restore
 only where their binding names that connection. MCP grants in checkpoints
 exported before #389 carry the earlier connection-free binding, so restore
 invalidates them.
-The outer AgentCore ABI Revision 32 remains the sole compatibility boundary.
+The outer AgentCore ABI Revision 34 remains the sole compatibility boundary.
 
 ### Model-visible MCP diagnostics
 
@@ -3024,7 +3069,7 @@ needed.
   (`disableBypassPermissionsMode`, `disableAutoMode`) would also return
   `INVALID_ARGUMENT`, diagnostic `PermissionModeDisabled`; a Session's
   settings are the Host-imported rules, which cannot disable a mode, so this
-  does not occur in revision 32. None of these changes anything.
+  does not occur in revision 34. None of these changes anything.
 - **Effective point.** The first permission decision after the call returns
   `OK`: the first Tool call of the next Run, or, during a Run, the next Tool
   call that Run decides. A Tool call already decided runs to completion under
@@ -3717,8 +3762,9 @@ names the files that did not parse.
 ### Saved sessions
 
 The `transcript` table reads the sessions the CLI and AgentCore Hosts save
-under `<state root>/projects/<cwd hash>/<session id>/` (`transcript.jsonl` and
-`meta.json`). A Session is named by its 24-hex logical id, a byte string on
+under `<sessions root>/projects/<cwd hash>/<session id>/` (`transcript.jsonl`,
+`meta.json`, and `tool-results/sha256/<hex>.blob` artifacts read by
+`ReadArtifact`). A Session is named by its 24-hex logical id, a byte string on
 the ABI; anything else is `session_not_found`, so an id never becomes a path.
 Every request names the working directory `cwd` the sessions were saved for:
 an absolute path to an existing directory, resolved the way a Session resolves
@@ -3727,9 +3773,22 @@ the same sessions; anything else is `invalid_cwd`.
 
 A Session created through the ABI saves itself there when
 `SessionCreateConfigV1.persist_transcript` is 1: under its logical id and its
-canonical `workspace_root` as `cwd`, in the state root the Runtime resolved
-(`RuntimeSettingsV1.state_dir`, else `METACODES_HOME`; neither is
-`INVALID_STATE`). It writes the committed Conversation after every Run,
+canonical `workspace_root` as `cwd`, in the sessions root the Runtime resolved
+(`RuntimeSettingsV1.sessions_dir`, else `METACODES_SESSIONS_DIR`, else the
+resolved state root `RuntimeSettingsV1.state_dir` / `METACODES_HOME`; none is
+`INVALID_STATE`). Saved sessions also store their tool-result artifacts under
+`<session dir>/tool-results/sha256/` so another product with a separate
+`state_dir` sharing the same `sessions_dir` can resume the session and read
+its tool-result artifacts via `ReadArtifact` and `Grep`. Sessions upgraded in
+place from ABI revision `<= 33` under the same `state_dir` fall back read-only
+to `<state root>/agentcore/sessions/<session id>/tool-results/sha256/` on
+`ArtifactNotFound`; when migrating pre-rev-34 sessions into a shared
+`sessions_dir` for cross-product use with a different `state_dir`, copy/merge
+those legacy blobs as regular single-link files into
+`<session dir>/tool-results/sha256/` (preserving private POSIX permissions
+`0700` on `tool-results/` and `tool-results/sha256/` and `0600` on each
+`<hex>.blob`) as part of the
+migration ([doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md#product-onboarding-and-migration-prerequisites-metawork--multi-host-rollout)). It writes the committed Conversation after every Run,
 compact and `rewind_to_user_message`, also while a background job it started
 is still running, and a `set_model` changes the model the
 listing shows; a Session the CLI saved and one a Host saved are the same kind
@@ -3754,7 +3813,8 @@ compact or rewind:
   `CompactResultV1`) names the error category: `TRANSCRIPT_ERROR_PERMISSION_DENIED`
   (`1`), `TRANSCRIPT_ERROR_NO_SPACE` (`2`), `TRANSCRIPT_ERROR_PATH_NOT_FOUND`
   (`3`), `TRANSCRIPT_ERROR_PATH_TOO_LONG` (`4`), `TRANSCRIPT_ERROR_LOCK_BUSY`
-  (`5`), `TRANSCRIPT_ERROR_OUT_OF_MEMORY` (`6`), or `TRANSCRIPT_ERROR_IO` (`7`);
+  (`5`), `TRANSCRIPT_ERROR_OUT_OF_MEMORY` (`6`), `TRANSCRIPT_ERROR_IO` (`7`),
+  or `TRANSCRIPT_ERROR_UNSUPPORTED_FORMAT` (`8`);
   otherwise it is `TRANSCRIPT_ERROR_NONE` (`0`).
 - `session_control->describe` also reports the latest persistence state under
   `transcript`: `{"persisting": bool, "last_outcome": "none"|"written"|"failed", "last_error": null|"<category>"}`,
@@ -3762,9 +3822,17 @@ compact or rewind:
   `compact`, and `run_input` alike. A
 non-empty `saved_session_id` (which needs `persist_transcript = 1`) makes
 `session->create` open that saved Session instead of a fresh one: the
-Session takes the saved id, acquires the OS-level exclusive lock on
+Session checks the saved session's `format_version` before creating or
+acquiring `<session_dir>/session.lock` — if `format_version` exceeds the
+kernel's supported format version (`1`), `session->create` fails closed with
+`TRANSCRIPT_FORMAT_UNSUPPORTED` (`36`), an upgrade hint in `out_error`, and
+zero disk mutations ([doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md)).
+Otherwise the Session takes the saved id, acquires the OS-level exclusive lock on
 `<session_dir>/session.lock` before loading the transcript, reads its
-Conversation and compact state from the transcript, and appends later Runs to
+Conversation and compact state from the transcript (preserving unknown `meta.json`
+fields, unknown message/block fields, unknown `origin` values, and unknown block
+types verbatim across append, compact, and `rewind_to_user_message`, while
+omitting unknown blocks and fields from provider requests), and appends later Runs to
 it. An id that is not a session id, or names no saved session for that
 `workspace_root`, is `INVALID_ARGUMENT`; one a live Session already holds —
 in this Runtime, another Runtime, or another process, including while idle
@@ -3805,12 +3873,22 @@ does not save a transcript; it restores the checkpoint's own state.
 
 | Slot | Request | Result |
 |---|---|---|
-| `transcript->list_sessions(runtime, request_json, out_result_json, out_error)` | `{"cwd"}` | `{"project_dir","sessions":[{"session_id","title","model","last_modified_ns","message_count"}]}`, newest first |
+| `transcript->list_sessions(runtime, request_json, out_result_json, out_error)` | `{"cwd"}` | `{"project_dir","sessions":[{"session_id","title","model","last_modified_ns","message_count","format_version","writer_product","kernel_version"}]}`, newest first |
 | `transcript->resolve_session_id(runtime, request_json, out_result_json, out_error)` | `{"cwd","query"}` | the newest session whose id starts with `query`, as one `sessions` entry; none is `no_matching_session` |
 | `transcript->read_messages(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","offset":0,"limit":100}` | `{"session_id","total","offset","next_offset","compact_boundary","compact_summary","messages":[{"index","role","origin","blocks":[…]}]}` |
 | `transcript->import_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","source","path"}`, and `"report_id"` with the `metacodes` source | the new saved session, as one `sessions` entry |
 | `transcript->delete_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id"}` | `{"session_id","deleted":true}` |
 | `transcript->export_session(runtime, request_json, out_result_json, out_error)` | `{"cwd","session_id","dest_dir"}` | `{"session_id","dest_dir","total_bytes","files":[{"name","bytes","masked_lines"}]}` |
+
+Read-only transcript operations (`list_sessions`, `resolve_session_id`,
+`read_messages`, and `export_session`) succeed even when a session's
+`format_version` exceeds the kernel's supported version (`1`), and never mutate
+the session directory on disk. `read_messages` preserves unknown message and
+block fields as well as unknown block objects, and on `format_version > 1`
+retains unrecognized JSON object records in position so `total` and message
+`index` stay aligned. `writer_product` and `kernel_version` are null
+for legacy sessions whose `meta.json` omits them, and missing `format_version`
+is reported as `1`.
 
 `delete_session` validates `cwd` and `session_id` with the same rules as
 `read_messages` (an id that is not 24 lowercase hex digits, or is the sentinel
@@ -3859,8 +3937,11 @@ the session gets a new id, a `message_count` counted from the records the
 loader accepted and the current time. The optional `report_id` (1 to 128
 bytes of UTF-8 without control characters, otherwise `invalid_report_id`)
 prefixes the title as `[<report_id>] <title>`; with any other source it is
-`report_id_unsupported`. A transcript the loader cannot read back is
-`not_a_session`, one without messages `empty_session`, and nothing is stored.
+`report_id_unsupported`. A `metacodes` bundle whose `meta.json` declares
+`format_version > 1` is refused with `TRANSCRIPT_FORMAT_UNSUPPORTED`
+(`unsupported_transcript_format`) and stores nothing. A transcript the loader
+cannot read back is `not_a_session`, one without messages `empty_session`, and
+nothing is stored.
 
 `export_session` writes the files of a saved session into `dest_dir`, masked
 for leaving the machine: `transcript.jsonl`, `meta.json` and `spans.jsonl`,
@@ -4732,6 +4813,29 @@ when the user edited it, and returns `outcome` `started`. A `run_id` that is
 not the pending proposal's is `run_id_mismatch`, no pending proposal
 `no_proposal`, `start` before `interview` `not_interviewed`.
 
+With the `teamwork` preview and `CALLBACK_FLAG_EXTENDED_EVENTS`, a Session
+publishes two additional single-key JSON observations through `on_event`.
+Both have a null RunContext. The payload of `teamwork_snapshot` is the
+`data` of a v1 `teamwork.snapshot` line. The payload of `teamwork_event`
+is the `data` of a v1 `teamwork.event` line, containing a change and the
+complete snapshot after it. A board can redraw from either snapshot.
+The four source-free examples in `sdk/fixtures/agentcore-teamwork-events-v1.jsonl`
+preserve the payload bytes from `tests/fixtures/wire/v1/teamwork.jsonl`.
+
+Interviewer seat changes arrive synchronously on the calling thread, including
+the final transition when settling a proposal. For every approved start,
+including a skipped interview, the Session copies one initial snapshot into
+its queue before starting the worker. Subsequent worker changes enter the same
+FIFO. An idle `poll_events` delivers these copies on its calling thread.
+The queue holds at most 1 MiB of serialized observations per Session. If the
+queue fills or copying fails, the next admitted poll returns `RESOURCE_LIMIT`
+or `OUT_OF_MEMORY` and poisons the Session. The start queues the initial
+snapshot before recording the approved request, persisting the resumable run,
+or creating its worktree. A failure to queue that snapshot fails the start.
+Web and daemon omit both tags from their v1
+journals. The separate persisted `teamwork->snapshot` query retains its
+existing field allowlist.
+
 The seats run on the Session's model, route and credential, its permission
 rules, hooks and sandbox, and are offered their role's tools among the
 Session's built-ins. The Session owns the started run: `snapshot` reads its
@@ -4968,7 +5072,10 @@ that raw buffer at all; only their optional failure/rejection detail uses the
 completed-buffer cap.
 
 Every AgentCore Session stores artifacts under
-`<workspace.home|root>/.metacodes/agentcore/sessions/<logical_session_id>`.
+`<state root>/agentcore/sessions/<logical_session_id>`, where the state root is
+`RuntimeSettingsV1.state_dir` when set, else `METACODES_HOME` when the process
+root was resolved from it, else `<workspace.home|root>/.metacodes`. A saved Session (`persist_transcript = 1`)
+stores them in its saved-session directory instead.
 Checkpoint restore preserves the logical Session ID and therefore resolves the
 same CAS. `ReadArtifact` is frozen into the provider-visible tool directory
 from request one, so a later spill changes neither system prompt nor tool
@@ -5025,7 +5132,7 @@ reliable automatic classification.
 ### ABI evolution
 
 All v1 POD descriptors and the API table require their exact documented
-`struct_size`; every reserved field must be zero. While Revision 32 remains
+`struct_size`; every reserved field must be zero. While Revision 34 remains
 unreleased and experimental, an explicitly approved hard cut may replace its
 wire shape in place only when the library, headers, SDKs, consumers, tests, and
 documentation move atomically; the replaced bundle is void and no compatibility
@@ -5055,11 +5162,11 @@ names the script or test enforcing each rule):
 - A consumer's locked minor `X.Y` receives patch fixes on a `release/X.Y`
   branch (§4 of the release design).
 
-Revision 32's published POD offsets and sizes require a 64-bit pointer ABI.
+Revision 34's published POD offsets and sizes require a 64-bit pointer ABI.
 The header rejects 32-bit consumers at compile time; a future 32-bit contract
 would need separately specified layouts and consumer gates.
 
-Revision 32 has no root capability mask. The fifteen typed table pointers and
+Revision 34 has no root capability mask. The fifteen typed table pointers and
 their exact layouts are the complete ABI surface and are all mandatory.
 Concrete Runtime and Session configuration still determines which tools and
 callbacks are active; that configuration is not ABI capability negotiation.

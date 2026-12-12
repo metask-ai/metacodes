@@ -9,7 +9,7 @@
 
 const std = @import("std");
 const app_mod = @import("metacodes-runner").app_root;
-const types = @import("metacodes-internal").types;
+const NativeMode = @import("../../../permission_names.zig").NativeMode;
 const verbs = @import("../verbs.zig");
 const Theme = @import("../theme.zig").Theme;
 const footer = @import("footer.zig");
@@ -125,7 +125,7 @@ fn displayWidth(s: []const u8) usize {
     return @import("../term.zig").displayWidth(s);
 }
 
-pub fn modeName(m: types.PermissionMode) []const u8 {
+pub fn modeName(m: NativeMode) []const u8 {
     return switch (m) {
         .default => "default",
         .accept_edits => "acceptEdits",
@@ -135,24 +135,6 @@ pub fn modeName(m: types.PermissionMode) []const u8 {
         .prompt => "prompt",
         .bypass => "bypass",
     };
-}
-
-/// footer mode part 的人话标题(对齐 cc PermissionMode.ts title,小写化后接 " on")。
-/// default/prompt 返回 ""——调用方据此跳过 mode part(对齐 cc isDefaultMode)。
-pub fn modeTitle(m: types.PermissionMode) []const u8 {
-    return footer.modeTitle(footer.nativeMode(m));
-}
-
-/// footer mode part 前缀符号(对齐 cc PermissionMode.ts symbol):非 default=⏵⏵。
-pub fn modeSymbol(m: types.PermissionMode) []const u8 {
-    return footer.modeSymbol(footer.nativeMode(m));
-}
-
-/// footer mode part 着色(对齐 cc getModeColor 的 ansi 降级列):
-/// acceptEdits→autoAccept(ansi:magenta) / bypass·dontAsk→error(ansi:red=danger) /
-/// auto→warning(ansi:yellow=warn)。
-pub fn modeColor(theme: Theme, m: types.PermissionMode) []const u8 {
-    return footer.modeColor(theme, footer.nativeMode(m));
 }
 
 /// token 数紧凑格式:<1K 原样;<1M "1.2K";>=1M "1.23M"。(从 statusline.zig 收敛)
@@ -185,28 +167,28 @@ test "modeName covers all" {
 
 test "modeTitle/Symbol: default 隐藏 mode part, 非 default 对齐 cc" {
     // default/prompt → 空 title(footer 据此跳过 mode part,对齐 cc isDefaultMode)
-    try std.testing.expectEqualStrings("", modeTitle(.default));
-    try std.testing.expectEqualStrings("", modeTitle(.prompt));
-    try std.testing.expectEqualStrings("", modeSymbol(.default));
+    try std.testing.expectEqualStrings("", footer.modeTitle(.default));
+    try std.testing.expectEqualStrings("", footer.modeTitle(footer.nativeMode(NativeMode.prompt)));
+    try std.testing.expectEqualStrings("", footer.modeSymbol(.default));
     // 非 default:title 小写人话 + symbol
-    try std.testing.expectEqualStrings("accept edits", modeTitle(.accept_edits));
-    try std.testing.expectEqualStrings("bypass permissions", modeTitle(.bypass_permissions));
-    try std.testing.expectEqualStrings("don't ask", modeTitle(.dont_ask));
-    try std.testing.expectEqualStrings("auto mode", modeTitle(.auto));
+    try std.testing.expectEqualStrings("accept edits", footer.modeTitle(.accept_edits));
+    try std.testing.expectEqualStrings("bypass permissions", footer.modeTitle(.full_access));
+    try std.testing.expectEqualStrings("don't ask", footer.modeTitle(.dont_ask));
+    try std.testing.expectEqualStrings("auto mode", footer.modeTitle(.auto));
     // 非 default = ⏵⏵
-    try std.testing.expectEqualStrings("\u{23f5}\u{23f5}", modeSymbol(.accept_edits));
-    try std.testing.expectEqualStrings("\u{23f5}\u{23f5}", modeSymbol(.auto));
+    try std.testing.expectEqualStrings("\u{23f5}\u{23f5}", footer.modeSymbol(.accept_edits));
+    try std.testing.expectEqualStrings("\u{23f5}\u{23f5}", footer.modeSymbol(.auto));
 }
 
 test "modeColor 对齐 cc getModeColor 的 ansi 降级映射" {
     const th = @import("../theme.zig").dark;
     // acceptEdits→autoAccept(magenta=mode_accept) /
     // bypass·dontAsk→error(red=danger) / auto→warning(yellow=warn)
-    try std.testing.expectEqualStrings(th.mode_accept, modeColor(th, .accept_edits));
-    try std.testing.expectEqualStrings(th.danger, modeColor(th, .bypass_permissions));
-    try std.testing.expectEqualStrings(th.danger, modeColor(th, .dont_ask));
-    try std.testing.expectEqualStrings(th.warn, modeColor(th, .auto));
+    try std.testing.expectEqualStrings(th.mode_accept, footer.modeColor(th, .accept_edits));
+    try std.testing.expectEqualStrings(th.danger, footer.modeColor(th, .full_access));
+    try std.testing.expectEqualStrings(th.danger, footer.modeColor(th, .dont_ask));
+    try std.testing.expectEqualStrings(th.warn, footer.modeColor(th, .auto));
     // 非 default 档互相可区分(acceptEdits ≠ bypass ≠ auto)
-    try std.testing.expect(!std.mem.eql(u8, modeColor(th, .accept_edits), modeColor(th, .bypass_permissions)));
-    try std.testing.expect(!std.mem.eql(u8, modeColor(th, .accept_edits), modeColor(th, .auto)));
+    try std.testing.expect(!std.mem.eql(u8, footer.modeColor(th, .accept_edits), footer.modeColor(th, .full_access)));
+    try std.testing.expect(!std.mem.eql(u8, footer.modeColor(th, .accept_edits), footer.modeColor(th, .auto)));
 }

@@ -60,7 +60,7 @@ const registry = @import("registry.zig");
 const app_driver = @import("app_driver.zig");
 const shutdown = @import("../host_shutdown.zig");
 const transcript = @import("metacodes-internal").core.transcript;
-const session_id_mod = @import("metacodes-internal").core.session_id;
+const session_id_mod = @import("metacodes-base").util.session_id;
 const EventJournal = @import("metacodes-base").util.event_journal.EventJournal;
 const SubmissionQueue = @import("../web/submission.zig").SubmissionQueue;
 const web_session = @import("../web/session.zig");
@@ -177,6 +177,7 @@ pub const MultiDaemon = struct {
     /// The state root sessions persist under (owned): the one main's App
     /// resolved, so a transcript check looks where the App will write.
     state_root: []const u8,
+    sessions_root: []const u8,
 
     /// Guards `table`, `reserved`, `retired`, `shutting_down` and every
     /// slot's `state` and `next_retired`. Never held across a join, an
@@ -219,14 +220,22 @@ pub const MultiDaemon = struct {
             gpa.destroy(md);
             return err;
         };
+        const sessions_root_src = if (app0) |app| app.sessionsRoot() else if (config.sessions_root.len > 0) config.sessions_root else state_root;
+        const sessions_root = gpa.dupe(u8, sessions_root_src) catch |err| {
+            gpa.free(state_root);
+            gpa.destroy(md);
+            return err;
+        };
         md.* = .{
             .gpa = gpa,
             .config = config,
             .api_key = api_key,
             .max_sessions = options.max_sessions,
             .state_root = state_root,
+            .sessions_root = sessions_root,
         };
         md.config.state_root = md.state_root;
+        md.config.sessions_root = md.sessions_root;
         md.config.session_id = null;
         md.placeholder = .{
             .journal = EventJournal.init(gpa),
@@ -250,7 +259,10 @@ pub const MultiDaemon = struct {
                 releaseMainApp(app); // --sessions 0: no session adopts it
             }
         }
-        while (md.live.load(.acquire) < options.initial) _ = try md.createSession(.{ .fresh = null });
+        while (md.live.load(.acquire) < options.initial) {
+            var startup_diag: server_mod.CreateDiagnostic = .{};
+            _ = try md.createSession(.{ .fresh = null }, &startup_diag);
+        }
 
         md.srv = try WebServer.start(gpa, options.surface, .{
             .journal = &md.placeholder.journal,
@@ -440,6 +452,7 @@ pub const MultiDaemon = struct {
         md.placeholder.inbox.deinit();
         md.placeholder.journal.deinit();
         gpa.free(md.state_root);
+        gpa.free(md.sessions_root);
         gpa.destroy(md);
     }
 
@@ -447,7 +460,7 @@ pub const MultiDaemon = struct {
 
     /// Create a session (`POST /sessions/create`, and the startup sessions).
     /// A refused request leaves nothing behind: no App, no session directory.
-    fn createSession(md: *MultiDaemon, request: server_mod.CreateRequest) CreateError!server_mod.Created {
+    fn createSession(md: *MultiDaemon, request: server_mod.CreateRequest, diag: *server_mod.CreateDiagnostic) CreateError!server_mod.Created {
         const id: SessionId, const restore: bool = switch (request) {
             .fresh => |wanted| .{ wanted orelse session_id_mod.gen(), false },
             .restore => |wanted| .{ wanted, true },
@@ -462,6 +475,7 @@ pub const MultiDaemon = struct {
             defer md.mutex.unlock();
             try md.checkClosingLocked(id);
         }
+        try md.checkSessionFormatForCreate(id, restore, diag);
         const persisted = md.hasTranscript(id);
         if (restore and !persisted) return error.TranscriptNotFound;
         // A fresh conversation would be appended to, or overwrite, the
@@ -474,8 +488,12 @@ pub const MultiDaemon = struct {
         };
         md.wire(slot) catch |err| {
             log.err("daemon", "session {s}: driver start failed: {s}", .{ id.asSlice(), @errorName(err) });
+            if (err == error.UnsupportedTranscriptFormat) {
+                md.fillUnsupportedFormatDiag(id, slot.app.transcript_format_unsupported, diag);
+            }
             md.discardSlot(slot);
             if (err == error.SessionAlreadyOpen) return error.SessionLive;
+            if (err == error.UnsupportedTranscriptFormat) return error.UnsupportedTranscriptFormat;
             return if (restore) error.RestoreFailed else error.CreateFailed;
         };
         const messages: usize = if (restore) @intCast(slot.abi.session.message_count) else 0;
@@ -511,6 +529,7 @@ pub const MultiDaemon = struct {
         md.wire(slot) catch |err| {
             md.discardSlot(slot);
             if (err == error.SessionAlreadyOpen) return error.SessionLive;
+            if (err == error.UnsupportedTranscriptFormat) return error.UnsupportedTranscriptFormat;
             return error.CreateFailed;
         };
         md.publish(slot) catch |err| {
@@ -632,14 +651,48 @@ pub const MultiDaemon = struct {
     /// Whether `id` has a transcript under the state root, where its App's
     /// writer will look (`transcript.sessionDir` of the process cwd).
     fn hasTranscript(md: *MultiDaemon, id: SessionId) bool {
-        if (md.state_root.len == 0) return false;
+        if (md.sessions_root.len == 0) return false;
         const cwd = util_fs.getCwd(md.gpa) catch return false;
         defer md.gpa.free(cwd);
-        const dir = transcript.sessionDir(md.gpa, .{ .path = md.state_root }, cwd, id) catch return false;
+        const dir = transcript.sessionDir(md.gpa, .{ .path = md.sessions_root }, cwd, id) catch return false;
         defer md.gpa.free(dir);
         var buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
         const path = std.fmt.bufPrintZ(&buffer, "{s}/transcript.jsonl", .{dir}) catch return false;
         return pfs.exists(path.ptr);
+    }
+
+    fn checkSessionFormatForCreate(md: *MultiDaemon, id: SessionId, restore: bool, diag: *server_mod.CreateDiagnostic) CreateError!void {
+        if (md.sessions_root.len == 0) return;
+        const cwd = util_fs.getCwd(md.gpa) catch return;
+        defer md.gpa.free(cwd);
+        const dir = transcript.sessionDir(md.gpa, .{ .path = md.sessions_root }, cwd, id) catch return;
+        defer md.gpa.free(dir);
+        transcript.checkWritableFormat(dir, md.gpa) catch |err| switch (err) {
+            error.UnsupportedTranscriptFormat => {
+                md.fillUnsupportedFormatDiag(id, null, diag);
+                return error.UnsupportedTranscriptFormat;
+            },
+            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => return if (restore) error.RestoreFailed else error.CreateFailed,
+            error.OutOfMemory => return error.CreateFailed,
+        };
+    }
+
+    fn fillUnsupportedFormatDiag(md: *MultiDaemon, id: SessionId, existing: ?[]const u8, diag: *server_mod.CreateDiagnostic) void {
+        if (existing) |msg| if (msg.len > 0) {
+            diag.set(msg);
+            return;
+        };
+        if (md.sessions_root.len == 0) return;
+        const cwd = util_fs.getCwd(md.gpa) catch return;
+        defer md.gpa.free(cwd);
+        const dir = transcript.sessionDir(md.gpa, .{ .path = md.sessions_root }, cwd, id) catch return;
+        defer md.gpa.free(dir);
+        const info: transcript.FormatInfo = transcript.readFormatInfo(dir, md.gpa) catch .{ .format_version = transcript.FORMAT_VERSION + 1 };
+        defer info.deinit(md.gpa);
+        if (transcript.formatUnsupportedDiagnostic(md.gpa, info)) |msg| {
+            defer md.gpa.free(msg);
+            diag.set(msg);
+        } else |_| {}
     }
 
     // ── slots ────────────────────────────────────────────────────────────────
@@ -791,8 +844,8 @@ fn releaseLease(ctx: *anyopaque) void {
     std.debug.assert(before > 0);
 }
 
-fn createThunk(ctx: *anyopaque, request: server_mod.CreateRequest) CreateError!server_mod.Created {
-    return daemonOf(ctx).createSession(request);
+fn createThunk(ctx: *anyopaque, request: server_mod.CreateRequest, diag: *server_mod.CreateDiagnostic) CreateError!server_mod.Created {
+    return daemonOf(ctx).createSession(request, diag);
 }
 
 fn isLiveThunk(ctx: *anyopaque, id: SessionId) bool {

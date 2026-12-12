@@ -17,7 +17,7 @@ from typing import Optional
 
 ABI_V1 = 1
 ABI_V1_EXTENSIONS = 0x00010001
-ABI_REVISION = 32
+ABI_REVISION = 34
 
 # Status codes (METASK_AGENTCORE_STATUS_*).
 STATUS_NAMES = {
@@ -56,6 +56,7 @@ STATUS_NAMES = {
     33: "MESSAGE_POSITION_COMPACTED",
     34: "CONFIG_CONFLICT",
     35: "CHECKPOINT_SUPERSEDED",
+    36: "TRANSCRIPT_FORMAT_UNSUPPORTED",
 }
 STATUS_OK = 0
 STATUS_CALLBACK_FAILED = 8
@@ -146,6 +147,7 @@ TRANSCRIPT_ERRORS = {
     5: "lock_busy",
     6: "out_of_memory",
     7: "io_error",
+    8: "unsupported_format",
 }
 RUN_INPUT_TEXT = 1
 CALLBACK_FLAG_DIAGNOSTIC_EVENTS = 1
@@ -260,7 +262,8 @@ class RuntimeSettings(ctypes.Structure):
         ("signal_policy_code", ctypes.c_uint32),
         ("telemetry_code", ctypes.c_uint32),
         ("kg_service_executable", BytesView),
-        ("reserved", ctypes.c_uint64 * 2),
+        ("writer_product", BytesView),
+        ("sessions_dir", BytesView),
     ]
 
 

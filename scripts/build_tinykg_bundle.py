@@ -37,7 +37,8 @@ TARGETS = (
     "aarch64-linux-musl", "x86_64-windows-gnu",
 )
 FAMILIES = (
-    ("macos-universal", "mach-o-universal", ("aarch64", "x86_64"), ("aarch64-macos", "x86_64-macos")),
+    ("macos-aarch64", "mach-o", ("aarch64",), ("aarch64-macos",)),
+    ("macos-x86_64", "mach-o", ("x86_64",), ("x86_64-macos",)),
     ("linux-x86_64", "elf-static", ("x86_64",), ("x86_64-linux",)),
     ("linux-aarch64", "elf-static", ("aarch64",), ("aarch64-linux",)),
     ("windows-x86_64", "pe", ("x86_64",), ("x86_64-windows",)),
@@ -81,7 +82,7 @@ def verify_source(source: Path, commit: str) -> None:
 
 
 def scan(path: Path) -> None:
-    # Raw bytes include every fat Mach-O slice and avoid strings(1) locale rules.
+    # Raw bytes avoid strings(1) locale rules.
     data = path.read_bytes()
     for marker in SECRET_PATTERNS:
         for encoded in (marker, marker.decode("ascii").encode("utf-16-le")):
@@ -191,14 +192,11 @@ def build(args: argparse.Namespace) -> int:
     for key, fmt, architectures, targets in FAMILIES:
         for role, executable in ROLES:
             destination = candidate / "bin" / f"{executable}-{key}{'.exe' if fmt == 'pe' else ''}"
-            if fmt == "mach-o-universal":
-                run(("lipo", "-create", str(built[("aarch64-macos", role)]), str(built[("x86_64-macos", role)]), "-output", str(destination)), dry_run=args.dry_run)
-            else:
-                triple = targets[0] + ("-gnu" if fmt == "pe" else "-musl")
-                print("$ " + command(("cp", str(built[(triple, role)]), str(destination))))
-                if not args.dry_run:
-                    shutil.copy2(built[(triple, role)], destination)
-            print(f"# scan {destination} for personal paths and secrets (all slices)")
+            triple = targets[0] + {"pe": "-gnu", "elf-static": "-musl"}.get(fmt, "")
+            print("$ " + command(("cp", str(built[(triple, role)]), str(destination))))
+            if not args.dry_run:
+                shutil.copy2(built[(triple, role)], destination)
+            print(f"# scan {destination} for personal paths and secrets")
             if not args.dry_run:
                 scan(destination)
                 artifacts.append({
@@ -215,7 +213,7 @@ def build(args: argparse.Namespace) -> int:
         print("$ " + command((str(native_daemon), "--version")))
         print("# fresh temporary store: tinykg init <temp>/probe.kg; tinykg store-info <temp>/probe.kg")
         print("# require storage/schema " + contract.storage_format_version + "/" + contract.store_schema_version)
-        print("# validate all eight formats/digests; write deterministic v2 manifest and version contract")
+        print("# validate all ten formats/digests; write deterministic v2 manifest and version contract")
         print("# publish validated artifacts to vendor/tinykg/bin; attest native CLI and daemon")
         print("# regenerate the build.zig tinykg-bundle-table digests")
         return 0

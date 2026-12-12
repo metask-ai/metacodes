@@ -473,3 +473,84 @@ fn a_development_build_takes_the_rg_on_path_first() {
     let sent = grep_with_an_old_rg_on_path(false);
     assert!(!sent.contains("hay.txt"), "{sent}");
 }
+
+#[test]
+fn two_state_dirs_share_saved_sessions_via_sessions_dir() {
+    if !metacodes_tui::kernel::real::SUPPORTS_SESSIONS_DIR {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("workspace");
+    let state_a = tempfile::tempdir().expect("state_a");
+    let state_b = tempfile::tempdir().expect("state_b");
+    let sessions = tempfile::tempdir().expect("sessions");
+    let provider = MockProvider::start(vec![
+        Step::Text("第一家保存了".into()),
+        Step::Text("第二家接上了".into()),
+    ]);
+
+    let mut spec_a = kernel_spawn(&provider, state_a.path(), None);
+    spec_a.args.push("--sessions-dir".to_string());
+    spec_a.args.push(sessions.path().display().to_string());
+    let mut s = Session::start(spec_a, dir);
+    s.wait_for("first frame", |s| s.status().contains("input"));
+    s.send_slowly(&[b"h", b"i"]);
+    s.wait_for("draft", |s| s.draft_lines().concat() == "hi");
+    s.send(ENTER);
+    s.wait_for("answer a", |s| screen_has(s, "⏺ 第一家保存了"));
+    s.wait_for("run ended", |s| s.status().contains("input"));
+    let dir = std::mem::replace(&mut s.dir, tempfile::tempdir().expect("swap"));
+    quit(&mut s);
+    drop(s);
+
+    let project = std::fs::read_dir(sessions.path().join("projects"))
+        .expect("sessions projects dir")
+        .flatten()
+        .next()
+        .expect("one shared project")
+        .path();
+    let session_id = std::fs::read_dir(&project)
+        .expect("shared sessions")
+        .flatten()
+        .find(|e| e.path().join("transcript.jsonl").is_file())
+        .expect("saved session in sessions_dir")
+        .file_name()
+        .to_string_lossy()
+        .into_owned();
+    let state_a_has_transcript = std::fs::read_dir(state_a.path().join("projects"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|p| {
+            p.path()
+                .join(&session_id)
+                .join("transcript.jsonl")
+                .is_file()
+        });
+    assert!(!state_a_has_transcript);
+
+    let mut spec_b = kernel_spawn(&provider, state_b.path(), Some(&session_id));
+    spec_b.args.push("--sessions-dir".to_string());
+    spec_b.args.push(sessions.path().display().to_string());
+    let mut s = Session::start(spec_b, dir);
+    s.wait_for("resumed frame", |s| s.status().contains("input"));
+    assert!(screen_has(&s, "❯ hi"), "{}", s.dump());
+    assert!(screen_has(&s, "⏺ 第一家保存了"), "{}", s.dump());
+    s.send_slowly(&[b"g", b"o"]);
+    s.wait_for("draft b", |s| s.draft_lines().concat() == "go");
+    s.send(ENTER);
+    s.wait_for("answer b", |s| screen_has(s, "⏺ 第二家接上了"));
+    s.wait_for("run ended b", |s| s.status().contains("input"));
+    quit(&mut s);
+
+    let state_b_has_transcript = std::fs::read_dir(state_b.path().join("projects"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|p| {
+            p.path()
+                .join(&session_id)
+                .join("transcript.jsonl")
+                .is_file()
+        });
+    assert!(!state_b_has_transcript);
+}

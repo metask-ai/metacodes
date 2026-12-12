@@ -8,6 +8,7 @@ use common::*;
 use metacodes_tui::app::UiState;
 use metacodes_tui::app::startup;
 use metacodes_tui::kernel::SessionInfo;
+use unicode_width::UnicodeWidthStr;
 
 fn info(model_line: &str) -> SessionInfo {
     SessionInfo {
@@ -32,10 +33,31 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(status.success());
 }
 
+const LEAD: &str = "  suggestion: explain or improve ";
+const WIDE_NAME: &str = "这是一个放不进八十列终端一行里的很长很长的中文文件名称.md";
+
+fn suggestion_rows(state: &UiState, cols: u16) -> Vec<String> {
+    let rows = state.transcript.plain_lines(cols);
+    let banner_end = rows.iter().position(|r| r.starts_with('╰')).unwrap();
+    rows[banner_end + 2..].to_vec()
+}
+
+fn rows_for(git_out: &str, cols: u16) -> Vec<String> {
+    let mut state = UiState::new(info("m"), cols, 24);
+    startup::push_suggestion(&mut state, git_out);
+    suggestion_rows(&state, cols)
+}
+
+fn one_row(name: &str) -> Vec<String> {
+    vec![format!("{LEAD}{name}"), String::new()]
+}
+
 fn repo_with_commit(file: &str) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     git(dir.path(), &["init", "-q"]);
-    std::fs::write(dir.path().join(file), "x").unwrap();
+    let path = dir.path().join(file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, "x").unwrap();
     git(dir.path(), &["add", file]);
     git(dir.path(), &["commit", "-q", "-m", "first"]);
     dir
@@ -109,10 +131,10 @@ fn an_unconfigured_start_gets_the_first_start_notice() {
 #[test]
 fn suggestion_names_the_first_file_of_the_last_commit() {
     assert_eq!(
-        startup::suggestion_from_git("\n  src/main.rs\nREADME.md\n").as_deref(),
-        Some("  suggestion: explain or improve src/main.rs")
+        startup::suggested_file("\n  src/main.rs\nREADME.md\n"),
+        Some("src/main.rs")
     );
-    assert_eq!(startup::suggestion_from_git("\n\n"), None);
+    assert_eq!(startup::suggested_file("\n\n"), None);
     let dir = repo_with_commit("notes.md");
     let mut git = startup::SuggestionGit::start(dir.path());
     let out = git.take(Duration::from_secs(10)).expect("git answered");
@@ -160,5 +182,140 @@ fn a_started_session_shows_the_suggestion_under_the_banner() {
     assert_eq!(
         lines[banner_end + 2],
         "  suggestion: explain or improve lib.rs"
+    );
+}
+
+#[test]
+fn the_suggestion_keeps_to_one_row_of_an_80_column_screen() {
+    assert_eq!(LEAD.width(), 33);
+    assert_eq!(
+        rows_for("src/recent_change.zig\n", 80),
+        one_row("src/recent_change.zig")
+    );
+
+    let fills_the_row = format!("dir/{}", "a".repeat(42));
+    assert_eq!(LEAD.width() + fills_the_row.width(), 79);
+    assert_eq!(rows_for(&fills_the_row, 80), one_row(&fills_the_row));
+    let one_column_over = format!("dir/{}", "a".repeat(43));
+    assert_eq!(rows_for(&one_column_over, 80), one_row(&"a".repeat(43)));
+
+    let long_path = "apps/cli/src/app/terminal_setup/apple_terminal.zig";
+    assert_eq!(rows_for(long_path, 80), one_row("apple_terminal.zig"));
+
+    let long_name = "a_file_name_far_too_long_for_one_row_of_an_eighty_column_terminal.zig";
+    let cut = rows_for(&format!("notes/{long_name}"), 80);
+    assert_eq!(cut, one_row(&format!("{}…", &long_name[..45])));
+    assert_eq!(cut[0].width(), 79);
+
+    let wide = rows_for(&format!("笔记/{WIDE_NAME}"), 80);
+    let kept: String = WIDE_NAME.chars().take(22).collect();
+    assert_eq!(wide, one_row(&format!("{kept}…")));
+    assert_eq!(wide[0].width(), 78);
+}
+
+#[test]
+fn the_suggestion_is_fitted_again_at_each_width() {
+    let path = format!("笔记/{WIDE_NAME}");
+    let mut state = UiState::new(info("m"), 80, 24);
+    startup::push_suggestion(&mut state, &path);
+    let at_80: String = WIDE_NAME.chars().take(22).collect();
+    assert_eq!(suggestion_rows(&state, 80), one_row(&format!("{at_80}…")));
+    assert_eq!(suggestion_rows(&state, 120), one_row(&path));
+    let at_60: String = WIDE_NAME.chars().take(12).collect();
+    assert_eq!(suggestion_rows(&state, 60), one_row(&format!("{at_60}…")));
+    assert_eq!(suggestion_rows(&state, 37), one_row("这…"));
+    assert_eq!(suggestion_rows(&state, 36), Vec::<String>::new());
+    assert_eq!(suggestion_rows(&state, 80), one_row(&format!("{at_80}…")));
+}
+
+#[test]
+fn a_path_git_put_in_quotes_shows_its_file_name_and_no_part_of_an_escape() {
+    let short = "\"notes/tab\\there.zig\"";
+    assert_eq!(rows_for(short, 80), one_row(short));
+
+    let octal = format!("\"notes/x{}.zig\"", "\\033".repeat(20));
+    assert_eq!(
+        rows_for(&octal, 80),
+        one_row(&format!("\"x{}…", "\\033".repeat(10)))
+    );
+
+    let tabs = format!("\"notes/x{}.zig\"", "\\t".repeat(30));
+    assert_eq!(
+        rows_for(&tabs, 80),
+        one_row(&format!("\"x{}…", "\\t".repeat(21)))
+    );
+
+    let name_fits = format!("\"{}/a\\\"b.zig\"", "d".repeat(60));
+    assert_eq!(rows_for(&name_fits, 80), one_row("\"a\\\"b.zig\""));
+
+    let mixed = format!("\"笔记/{}\\t.md\"", "文".repeat(30));
+    assert_eq!(
+        rows_for(&mixed, 80),
+        one_row(&format!("\"{}…", "文".repeat(22)))
+    );
+
+    let no_whole_escape = format!("\"notes/{}.zig\"", "\\033".repeat(20));
+    assert_eq!(rows_for(&no_whole_escape, 38), Vec::<String>::new());
+}
+
+#[test]
+fn a_name_with_a_control_character_gives_no_suggestion() {
+    assert_eq!(rows_for("c1\u{9b}31m.txt\n", 80), Vec::<String>::new());
+    assert_eq!(rows_for("esc\u{1b}[31m.txt\n", 80), Vec::<String>::new());
+    assert_eq!(rows_for("del\u{7f}.txt\n", 80), Vec::<String>::new());
+}
+
+#[test]
+fn a_long_chinese_file_name_takes_one_row_and_follows_the_width() {
+    let dir = repo_with_commit(&format!("笔记/{WIDE_NAME}"));
+    let script = dir.path().join("demo.script");
+    std::fs::write(&script, "user hi\n").unwrap();
+    let spec = Spawn {
+        program: BIN,
+        args: vec![
+            "--demo-script".into(),
+            script.to_string_lossy().into_owned(),
+        ],
+        cols: 80,
+        rows: 24,
+        answers: Answers {
+            kitty: false,
+            da1: true,
+        },
+        env: vec![
+            ("GIT_CONFIG_NOSYSTEM".to_string(), "1".to_string()),
+            (MARKS_ENV.to_string(), "1".to_string()),
+        ],
+    };
+    let mut s = Session::start(spec, dir);
+    s.wait_for("suggestion", |s| {
+        s.lines().iter().any(|l| l.starts_with(LEAD))
+    });
+    let under_the_banner = |s: &Session| {
+        let lines = s.lines();
+        let at = lines.iter().position(|l| l.starts_with(LEAD)).unwrap();
+        lines[at..at + 2].to_vec()
+    };
+    let at_80: String = WIDE_NAME.chars().take(22).collect();
+    assert_eq!(
+        under_the_banner(&s),
+        one_row(&format!("{at_80}…")),
+        "{}",
+        s.dump()
+    );
+    s.resize(120, 24);
+    assert_eq!(
+        under_the_banner(&s),
+        one_row(&format!("笔记/{WIDE_NAME}")),
+        "{}",
+        s.dump()
+    );
+    s.resize(60, 24);
+    let at_60: String = WIDE_NAME.chars().take(12).collect();
+    assert_eq!(
+        under_the_banner(&s),
+        one_row(&format!("{at_60}…")),
+        "{}",
+        s.dump()
     );
 }

@@ -42,7 +42,6 @@ const user_echo = @import("../user_echo.zig");
 const session_intent = @import("../../session_intent.zig");
 const abort = @import("metacodes-base").util.abort;
 const util_time = @import("metacodes-base").util.time;
-const api_stream = @import("metacodes-internal").api.stream;
 const tool_card = @import("widget/tool_card.zig");
 const theme_mod = @import("theme.zig");
 const input = @import("../input.zig");
@@ -55,9 +54,7 @@ const paste_mod = @import("../paste.zig");
 const term = @import("term.zig");
 const ask_dialog = @import("dialog/ask_question.zig");
 const perm_dialog = @import("dialog/permission.zig");
-const ui_request = @import("metacodes-internal").core.protocol.ui_request;
 const sdk = @import("agentcore-sdk");
-const hard_to_undo = @import("metacodes-internal").permission.hard_to_undo;
 const terminal_title = @import("terminal_title.zig");
 
 const RenderRegion = render_region.RenderRegion;
@@ -146,7 +143,7 @@ pub const TuiBackend = struct {
     discarded_segment: bool = false,
     /// usage 累加目标(L1:usage 走 CoreEvent.usage 总线;TuiBackend 累加进 app.usage)。
     /// 指向 &app.usage(core UsageTotals)。null = 不累加(测试/无 App)。
-    usage_acc: ?*@import("metacodes-internal").core.usage.UsageTotals = null,
+    usage_acc: ?*@import("metacodes-base").util.usage.UsageTotals = null,
     /// poll 输入源(可选)。
     queue: ?*msg_queue.MsgQueue = null,
     /// 生成期被 agent_loop 取走的消息也要进 readline 历史(与 REPL 在两个 Run 之间消费队列时
@@ -454,7 +451,7 @@ pub const TuiBackend = struct {
             .stream_done => self.endStream(),
             .run_state => |state| self.noteRunState(state),
             .progress, .usage, .file_changes, .thinking_discarded, .input_adopted, .model_error, .permission_provenance, .prompt_manifest, .goal_updated, .notification => {},
-            .stream_begin, .ui_request_pending, .ui_request_resolved, .config_changed, .session_lifecycle, .agent_lifecycle, .tasks_changed => {},
+            .stream_begin, .ui_request_pending, .ui_request_resolved, .config_changed, .session_lifecycle, .agent_lifecycle, .tasks_changed, .teamwork_snapshot, .teamwork_event => {},
             .diag_turn_begin, .diag_turn_end, .diag_model_request, .diag_compact_request, .diag_compact_begin, .diag_compact_end, .diag_tool_stage, .diag_breaker_tripped, .diag_cache_break, .diag_continuation, .context_projection, .policy_decision, .diag_run_end => {},
         }
     }
@@ -670,38 +667,6 @@ pub const TuiBackend = struct {
         return body(fd, th, a);
     }
 
-    /// 统一 UI 请求入口:按 req tag 分派到对应对话框(终端接管共享)。
-    /// 替代旧 askQuestion/promptPermission/exitPlanPrompt 三套独立实现。
-    /// 非 tty / 无 app → 安全默认(plan→reject;permission→deny_once;ask→error.NotATty)。
-    fn handleUiRequest(
-        self: *TuiBackend,
-        allocator: std.mem.Allocator,
-        req: *const ui_request.UiRequest,
-        out: *ui_request.UiResponse,
-    ) anyerror!void {
-        switch (req.*) {
-            .ask_question => |questions| {
-                var answers: std.ArrayList([]const u8) = .empty;
-                errdefer {
-                    for (answers.items) |it| allocator.free(@constCast(it));
-                    answers.deinit(allocator);
-                }
-                try self.askQuestions(allocator, questions, &answers);
-                out.* = .{ .answers = try answers.toOwnedSlice(allocator) };
-            },
-            .permission => |p| {
-                const app = self.input_ctx.snapshot().app;
-                out.* = .{ .permission = self.askPermission(p.tool, p.args, hard_to_undo.isHardToUndo(allocator, p.tool, p.args), if (app) |a| alwaysComesBack(a) else false) };
-            },
-            .custom => {
-                // L2:同步终端 backend 无法渲染任意动态 UI(它只会画固定对话框)。custom 信封
-                // 是给未来 GUI/web 后端的——TUI 返 error,工具据此兜底(对齐 ask→NotATty)。
-                // 真正的 custom 渲染走异步前端(L3 挂起路径)或带 UI runtime 的 backend。
-                return error.CustomUiUnsupported;
-            },
-        }
-    }
-
     pub fn askPermission(self: *TuiBackend, tool: []const u8, args: []const u8, hard: bool, always_comes_back: bool) perm_dialog.PermissionChoice {
         const app = self.input_ctx.snapshot().app;
         if (app) |a| terminal_title.setFromApp(a, .action_required);
@@ -723,7 +688,7 @@ pub const TuiBackend = struct {
         return self.withTerminalTakeover(perm_dialog.PermissionChoice, &Prompt.run) orelse .deny_once;
     }
 
-    fn askQuestions(self: *TuiBackend, allocator: std.mem.Allocator, questions: []const ui_request.AskQuestion, out: anytype) !void {
+    pub fn askQuestionsAbi(self: *TuiBackend, arena: std.mem.Allocator, questions: []const sdk.protocol.AskQuestion) ![]const sdk.protocol.Answer {
         const snap = self.input_ctx.snapshot();
         const fd = snap.fd;
         if (!term.isatty(fd)) return error.NotATty;
@@ -737,20 +702,8 @@ pub const TuiBackend = struct {
             self.region.exitExclusiveOverlay(app);
             if (snap.alloc) |a| self.startInput(fd, app, a) catch {};
         }
-        if (comptime @TypeOf(out) == *std.ArrayList(sdk.protocol.Answer)) {
-            try ask_dialog.runAnswers(allocator, th, fd, questions, out, self.region.cols);
-        } else try ask_dialog.run(allocator, th, fd, questions, out, self.region.cols);
-    }
-
-    pub fn askQuestionsAbi(self: *TuiBackend, arena: std.mem.Allocator, questions: []const sdk.protocol.AskQuestion) ![]const sdk.protocol.Answer {
-        const copied = try arena.alloc(ui_request.AskQuestion, questions.len);
-        for (questions, copied) |question, *dest| {
-            const options = try arena.alloc(ui_request.AskOption, question.options.len);
-            for (question.options, options) |option, *slot| slot.* = .{ .label = option.label, .description = option.description, .preview = option.preview };
-            dest.* = .{ .question = question.question, .header = question.header, .multi = question.multi, .options = options };
-        }
         var answers: std.ArrayList(sdk.protocol.Answer) = .empty;
-        try self.askQuestions(arena, copied, &answers);
+        try ask_dialog.runAnswers(arena, th, fd, questions, &answers, self.region.cols);
         return try answers.toOwnedSlice(arena);
     }
 
@@ -761,20 +714,6 @@ pub const TuiBackend = struct {
     pub fn alwaysComesBack(app: *const app_mod.App) bool {
         const ctx = &app.permission_ctx;
         return perm_dialog.alwaysComesBack(ctx.always_allow == .settings_file, ctx.match_ctx.home, ctx.match_ctx.project_root, app.project_dir);
-    }
-
-    /// trampoline:ToolContext.ui_request_fn 的 *anyopaque state → *TuiBackend。
-    pub fn uiRequestTrampoline(
-        state: *anyopaque,
-        _: SessionId, // TUI N=1:单终端,忽略 session(GUI 多视图 backend 才据它路由)
-        allocator: std.mem.Allocator,
-        req: *const ui_request.UiRequest,
-        out: *ui_request.UiResponse,
-    ) anyerror!ui_request.RequestOutcome {
-        const self: *TuiBackend = @ptrCast(@alignCast(state));
-        try self.handleUiRequest(allocator, req, out);
-        // TUI 同步前端:对话框已阻塞收到响应,out 已写 → 恒 .answered(从不挂起)。
-        return .answered;
     }
 
     /// 生成期 stdin 监听主循环(从旧 loop.zig stdinAbortWatcher 原样搬入)。

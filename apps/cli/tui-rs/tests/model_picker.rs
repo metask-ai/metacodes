@@ -711,7 +711,10 @@ fn ctrl_o_and_ctrl_r_refresh_the_list_in_the_background_and_keep_the_cursor() {
     assert_eq!(p.focused_offer().unwrap().offer_id, "d2");
     d.event(key(KeyCode::Esc));
     d.event(Event::Kernel(
-        metacodes_tui::kernel::KernelMsg::OffersRefreshed(Err("late".into())),
+        metacodes_tui::kernel::KernelMsg::OffersRefreshed {
+            ask: metacodes_tui::kernel::OffersAsk(d.kernel.offers_asked),
+            listed: Err("late".into()),
+        },
     ));
     assert!(d.state.picker.is_none());
 }
@@ -1012,10 +1015,15 @@ fn a_refresh_rereads_which_providers_have_a_key() {
         KeyModifiers::CONTROL,
     )));
     assert_eq!(providers_shown(&d), ["metask", "openrouter"]);
+    let now = d.state.clock;
+    let fx = metacodes_tui::app::dispatch(
+        &mut d.state,
+        Event::Key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+        now,
+    );
+    d.apply_effects(fx);
     d.kernel.readiness = ready(&["metask"]);
-    d.event(Event::Kernel(
-        metacodes_tui::kernel::KernelMsg::OffersRefreshed(Ok(catalog())),
-    ));
+    d.advance(1);
     assert_eq!(providers_shown(&d), ["metask"]);
 }
 

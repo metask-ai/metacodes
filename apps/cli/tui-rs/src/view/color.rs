@@ -177,14 +177,30 @@ fn fg(c: Color) -> Style {
 
 pub const DIM: Style = Style::new().add_modifier(Modifier::DIM);
 
+pub fn accent_color(cap: ColorCapability) -> Color {
+    match cap {
+        ColorCapability::Truecolor => Color::Rgb(168, 148, 246),
+        ColorCapability::Extended256 => Color::Indexed(141),
+        ColorCapability::Basic16 | ColorCapability::None => Color::Magenta,
+    }
+}
+
+pub fn accept_edits_color(cap: ColorCapability) -> Color {
+    match cap {
+        ColorCapability::Truecolor => Color::Rgb(245, 178, 107),
+        ColorCapability::Extended256 => Color::Indexed(215),
+        ColorCapability::Basic16 | ColorCapability::None => Color::Green,
+    }
+}
+
 pub fn syntax_for(cap: ColorCapability) -> Syntax {
     let base = Syntax {
         keyword: fg(Color::Magenta),
         string: fg(Color::Green),
         number: fg(Color::Yellow),
         comment: None,
-        heading: fg(Color::Cyan),
-        link: fg(Color::Blue),
+        heading: fg(accent_color(cap)),
+        link: fg(accent_color(cap)).add_modifier(Modifier::UNDERLINED),
         code: fg(Color::DarkGray),
     };
     match cap {

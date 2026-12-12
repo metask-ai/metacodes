@@ -88,6 +88,12 @@ A future framed segment/manifest journal can strengthen torn-write guarantees;
 it is deliberately separate from the UTF-8 fix so this change does not alter
 the public transcript format without a migration.
 
+Cross-version format metadata (`format_version`, `writer_product`,
+`kernel_version`), verbatim preservation of unknown fields/blocks across append,
+compaction, and rewind, higher-`format_version` read-only vs fail-closed write
+rules, and shared-directory compatibility boundaries are governed by
+[doc/SAVED_SESSION_CONTRACT.md](SAVED_SESSION_CONTRACT.md).
+
 ## Session propagation
 
 Make session propagation explicit through synchronous Task, background Task,

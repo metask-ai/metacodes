@@ -19,7 +19,8 @@ The bundle currently supports:
 
 | Target family | Bundle key | Artifact |
 |---|---|---|
-| macOS arm64 or x86_64 | `macos-universal` | universal Mach-O with both slices |
+| macOS arm64 | `macos-aarch64` | Mach-O |
+| macOS x86_64 | `macos-x86_64` | Mach-O |
 | Linux x86_64 | `linux-x86_64` | static-musl ELF |
 | Linux arm64 | `linux-aarch64` | static-musl ELF |
 | Windows x86_64 | `windows-x86_64` | PE32+ console executable |
@@ -43,7 +44,7 @@ Every stage verifies:
 2. build-table digest equals the bundle manifest digest;
 3. complete SHA-256 of the asset;
 4. executable format and declared architectures: static ELF rejects dynamic
-   program headers, universal Mach-O validates each non-overlapping slice, and
+   program headers, Mach-O must be a macOS executable for its CPU, and
    Windows requires an x86_64 PE32+ console subsystem;
 5. an embedded exact `tinykg 0.3.0` marker, or `tinykgd 0.3.0` for a daemon artifact;
 6. target-family ownership;
@@ -98,7 +99,7 @@ python3 scripts/build_tinykg_bundle.py --source /path/to/tinykg \
 It verifies the clean pinned work tree and Zig version, exports to a fixed
 `/tmp/metacodes-tinykg-release-src-<commit-prefix>` root, builds stripped
 ReleaseSafe CLI and daemon binaries for all declared targets, scans every
-executable (including both universal slices), probes native storage/schema, and
+executable, probes native storage/schema, and
 regenerates the v2 manifest and CLI contract before running attestation. Use
 `--dry-run` to print the exact commands without building.
 
@@ -114,8 +115,8 @@ The old manual checklist is retained as review guidance:
 1. Select and review one immutable commit in
    `https://github.com/metask-ai/tinykg`.
 2. In that separate repository, build stripped `ReleaseSafe` executables with the
-   Zig version recorded in the new manifest. Build macOS arm64+x86_64 and combine
-   them into one signed universal Mach-O; build Linux x86_64/arm64 as static musl;
+   Zig version recorded in the new manifest. Build macOS arm64 and x86_64 as
+   separate Mach-O executables; build Linux x86_64/arm64 as static musl;
    build Windows x86_64 as PE32+. Use a fixed non-personal source root (the current
    v0.2.0 bundle used `/tmp/metacodes-tinykg-release-src-a0544788`) because C
    `__FILE__` strings can otherwise disclose a maintainer's absolute path.
@@ -125,7 +126,7 @@ The old manual checklist is retained as review guidance:
    SHA-256, `source_commit`, and build field in `vendor/tinykg/manifest.json`.
 5. Retain the upstream Apache-2.0 text in `vendor/tinykg/LICENSE`; update
    `deps/tinykg.json` if CLI/storage/schema compatibility changed.
-6. Scan printable strings in every executable (and both universal Mach-O slices)
+6. Scan printable strings in every executable
    for personal paths and secret-shaped data.
 7. Run `python3 scripts/verify_tinykg_binary.py`, the bundle unit tests,
    `zig build tinykg:stage`, cross-target staging for all four target families,

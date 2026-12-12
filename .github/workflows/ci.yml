@@ -530,7 +530,7 @@ jobs:
         env:
           METACODES_PROC_TEST: "1"
           METACODES_TEST_ROOT: packages/base/src/platform
-        run: zig test packages/base/src/platform/platform.zig -lc --test-runner scripts/recording_test_runner.zig --name native-platform
+        run: zig test --dep platform=root -Mroot=packages/base/src/platform/platform.zig -lc --test-runner scripts/recording_test_runner.zig --name native-platform
       # The installed-adapter WorkBuddy suites (scripts/eval/tests/
       # test_workbuddy_adapter.py) run the overlay inside the real pinned
       # WorkBuddy-Bench, against its locked environment; without a checkout
@@ -822,6 +822,9 @@ jobs:
       - name: Python floor unit tests
         if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
         run: python3 -m unittest scripts.tests.test_python_floor -v
+      - name: Apple Terminal key probe unit tests
+        if: matrix.checks && env.FAST_PATH != 'true' && env.SUITES != 'false'
+        run: python3 -m unittest scripts.tests.test_apple_terminal_keys -v
       # scripts/build_project_rule.py's own suite: no workflow ran it before
       # test_gate_manifest.py started requiring every scripts/tests module
       # to run somewhere.

@@ -7,7 +7,24 @@ export const BUILTIN_TOOLS: readonly string[];
 export const DEFAULT_TOOLS: readonly string[];
 
 /** One AgentCore observation event: a single key (the tag) and its payload. */
-export type AgentEvent = Record<string, unknown>;
+export type AgentEvent = Record<string, unknown> & {
+  teamwork_snapshot?: TeamworkSnapshot;
+  teamwork_event?: { change: TeamworkChange; snapshot: TeamworkSnapshot };
+};
+export interface TeamworkSnapshot {
+  run_id: string;
+  goal: string;
+  phase: string;
+  done: number;
+  total: number;
+  seats: Array<{ id: string; role: string; harness: string; status: string }>;
+  budget: { cap_usd: number; spent_usd: number };
+  audit: { used: number; max: number; last: string | null };
+  candidates: Array<{ candidate: number; status: string }>;
+}
+export type TeamworkChange =
+  | { kind: 'seat'; seat: string; from: string | null; to: string }
+  | { kind: 'phase'; from: string; to: string };
 export type InputPart = { kind: 'text'; text: string } | { kind: 'image'; mediaType: string; data: string };
 
 export interface Tool<Args = Record<string, unknown>> {
@@ -100,6 +117,7 @@ export interface SessionOptions {
   workspaceHome?: string;
   newSessionId?: string;
   initialGoalJson?: string;
+  persistTranscript?: boolean;
   diagnosticEvents?: boolean;
   extendedEvents?: boolean;
   hasPendingInput?: (run: { sessionId: string; runId: number }) => boolean;
@@ -171,7 +189,7 @@ export class Session {
 }
 
 export class Runtime {
-  constructor(options?: { tools?: string[]; hostTools?: Tool<any>[]; library?: string; preview?: boolean });
+  constructor(options?: { tools?: string[]; hostTools?: Tool<any>[]; library?: string; preview?: boolean; sessionsDir?: string });
   readonly tools: string[];
   readonly hostTools: Tool<any>[];
   session(model: string, options?: SessionOptions): Session;

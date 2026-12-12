@@ -13,9 +13,6 @@ const platform_sync = @import("platform").sync;
 const platform_term = @import("platform").terminal;
 const posix = std.posix;
 const app_mod = @import("metacodes-runner").app_root;
-const Conversation = @import("metacodes-internal").core.conversation.Conversation;
-const tools = @import("metacodes-internal").tools_root;
-const agent_loop = @import("metacodes-internal").core.agent_loop;
 const side_query = @import("side_query.zig");
 const permission_rules = @import("../permission_rules.zig");
 const skill_catalog = @import("../skill_catalog.zig");
@@ -30,7 +27,6 @@ const user_echo = @import("user_echo.zig");
 const cmd_output = @import("cmd_output.zig");
 const dialogs = @import("dialogs.zig");
 const multiline_mod = @import("multiline.zig");
-const render_mod = @import("render.zig");
 const transcript_mod = @import("metacodes-internal").core.transcript;
 const transcript_viewer = @import("transcript_viewer.zig");
 const picker_host = @import("picker_host.zig");
@@ -41,11 +37,9 @@ const auth_sdk = @import("agentcore-sdk");
 const sign_in = @import("sign_in.zig");
 const terminal_prompt = @import("../app/terminal_prompt.zig");
 const sdk = @import("agentcore-sdk");
-const progress = @import("progress.zig");
 const render_region_mod = @import("tui/render_region.zig");
 const abi_panels = @import("abi_panels.zig");
 const resize_wake = @import("tui/resize_wake.zig");
-const agent_job_registry_mod = @import("metacodes-internal").core.agent_job_registry;
 const msg_queue_mod = @import("msg_queue.zig");
 const test_hooks = @import("test_hooks.zig");
 const tui_term_root = @import("tui/term.zig");
@@ -55,10 +49,6 @@ const session_theme = @import("tui/session_theme.zig");
 const providers_cli = @import("../app/providers_cli.zig");
 const splash_player = @import("tui/splash_player.zig");
 const util_fs = @import("metacodes-base").util.fs;
-const ui_backend_mod = @import("metacodes-internal").core.protocol.ui_backend;
-const writer_backend_mod = @import("metacodes-internal").core.writer_backend;
-const tee_backend_mod = @import("metacodes-internal").core.tee_backend;
-const diagnostics_backend_mod = @import("metacodes-internal").core.diagnostics_backend;
 pub const run_policy = @import("../app/run_policy.zig");
 pub const goal_commands = @import("goal_commands.zig");
 pub const model_switch = @import("../model_switch.zig");
@@ -72,7 +62,6 @@ const run_journal = run_policy.journal;
 const tui_backend_mod = @import("tui/tui_backend.zig");
 const terminal_title = @import("tui/terminal_title.zig");
 const goal_mod = @import("metacodes-internal").core.goal;
-const usage_mod = @import("metacodes-internal").core.usage;
 const types_mod = @import("metacodes-internal").types;
 const util_time = @import("metacodes-base").util.time;
 const model_command = @import("model_command.zig");
@@ -228,10 +217,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     defer if (tty) terminal_title.restore();
     if (tty) terminal_title.setFromApp(app, .idle);
 
-    // 工具 progress 心跳:tty 下经 agent_loop Options.spawn_tick_fn 传入(per-session,非全局)。
-    // 非 TTY 不接(避免污染 pipe 输出)。具体在每次 run() 的 Options 里设 .spawn_tick_fn。
-    const spawn_tick: ?*const fn (u64, []const u8) void = if (tty) &progress.progressCb else null;
-
     // 待发送队列:生成期用户按回车提交的消息进此队列;本轮 LLM 结束后,主循环从队首
     // 逐条取出作为后续 input 续发,直到队空(对齐 Claude Code commandQueue)。
     var msg_queue = msg_queue_mod.MsgQueue.init(allocator);
@@ -298,7 +283,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         .msg_queue = &msg_queue,
         .unsent_draft = &unsent_draft,
         .history = &history,
-        .spawn_tick = spawn_tick,
         .feedback = &feedback_flow,
         .team = &team,
     };
@@ -597,13 +581,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 },
                 .cost => {
                     const session = frontend.session();
-                    const used = session.usageTotals();
-                    const u: @import("metacodes-internal").core.usage.UsageTotals = .{
-                        .input_tokens = used.input_tokens,
-                        .output_tokens = used.output_tokens,
-                        .cache_read_input_tokens = used.cache_read_input_tokens,
-                        .cache_creation_input_tokens = used.cache_creation_input_tokens,
-                    };
+                    const u = session.usageTotals();
                     cmd_output.print(
                         \\Total cost:  ${d:.4}
                         \\Usage:       {d} input, {d} output, {d} cache read, {d} cache write
@@ -774,7 +752,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 // /commit 和 /review：把预置 prompt 注入为 user message，走正常 agent_loop 路径
-                // (U11:注入经 service.submitMacro,prompt 常量归 session_service——web/daemon 同源)
                 .commit => {
                     if (refusedUnbound(app)) continue;
                     try runTurnAbi(&turn_host, .macro, .{ .text = &.{session_service.COMMIT_PROMPT} });
@@ -1060,19 +1037,19 @@ const AbiMode = struct {
     }
 
     fn read(self: *AbiMode) types_mod.PermissionMode {
-        return pendingMode(self) orelse effective(self);
+        return internalMode(pendingMode(self) orelse effective(self));
     }
 
-    fn effective(ctx: *anyopaque) types_mod.PermissionMode {
+    fn effective(ctx: *anyopaque) sdk.protocol.PermissionMode {
         const self: *AbiMode = @ptrCast(@alignCast(ctx));
-        return internalMode(self.frontend.session().permission_mode);
+        return self.frontend.session().permission_mode;
     }
 
-    fn pendingMode(ctx: *anyopaque) ?types_mod.PermissionMode {
+    fn pendingMode(ctx: *anyopaque) ?sdk.protocol.PermissionMode {
         const self: *AbiMode = @ptrCast(@alignCast(ctx));
         const pending = self.pending.load(.acquire);
         if (pending == none) return null;
-        return internalMode(@enumFromInt(pending));
+        return @enumFromInt(pending);
     }
 
     fn cycle(ctx: *anyopaque) void {
@@ -1136,7 +1113,6 @@ const TurnHost = struct {
     msg_queue: *msg_queue_mod.MsgQueue,
     unsent_draft: *?input.LineEditor,
     history: *history_mod.History,
-    spawn_tick: ?*const fn (u64, []const u8) void,
     feedback: *feedback_flow_mod.Flow,
     team: *teammates.Team,
 };
@@ -4394,13 +4370,6 @@ fn handleConfigCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
 pub const GoalCommand = goal_commands.Command;
 pub const parseGoalCommand = goal_commands.parse;
 
-fn parseContinuations(raw: []const u8) ?u32 {
-    const text = std.mem.trim(u8, raw, " \t");
-    if (text.len == 0) return 10;
-    const n = std.fmt.parseInt(u32, text, 10) catch return null;
-    return if (n == 0) null else n;
-}
-
 /// /kg —— KG 用户面(设计 v3-final §7:状态/记忆列表/删除/导出)。
 /// 无参=状态;`mem`=最近记忆;`forget <id>`=删除(投毒自救);`export`=导出 markdown。
 fn handleKg(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
@@ -4770,8 +4739,6 @@ fn costBudgetFromEnv() ?f64 {
     const b = std.fmt.parseFloat(f64, std.mem.span(v)) catch return null;
     return if (b > 0) b else null;
 }
-
-const scoped_recall_mod = @import("metacodes-internal").kg.scoped_recall;
 
 /// 打印某个 root(kg_root/kg_inbox)的 frontier。返回是否显示了内容(供"全空"提示)。
 fn printKgRootFrontier(allocator: std.mem.Allocator, kg: anytype, projects_dir: []const u8, pointer: []const u8, label: []const u8) bool {
@@ -5792,7 +5759,7 @@ fn printStartupSuggestion(git: *StartupSuggestionGit) void {
         const f = std.mem.trim(u8, line, " \t\r");
         if (f.len == 0) continue;
         const file = startupSuggestionFile(f, startupCols()) orelse return;
-        cmd_output.print("\x1b[2m" ++ STARTUP_SUGGESTION_LEAD ++ "{s}{s}\x1b[0m\n\n", .{ file.shown, if (file.cut) "…" else "" });
+        cmd_output.print("\x1b[2m" ++ STARTUP_SUGGESTION_LEAD ++ "{s}{s}{s}\x1b[0m\n\n", .{ file.opening, file.shown, if (file.cut) "…" else "" });
         return;
     }
 }
@@ -5807,17 +5774,52 @@ fn startupCols() usize {
 const STARTUP_SUGGESTION_LEAD = "  suggestion: explain or improve ";
 
 const StartupSuggestionFile = struct {
+    opening: []const u8 = "",
     shown: []const u8,
     cut: bool,
 };
 
 fn startupSuggestionFile(file: []const u8, cols: usize) ?StartupSuggestionFile {
+    if (!startupSuggestionPrints(file)) return null;
     const room = cols -| (1 + displayWidthAscii(STARTUP_SUGGESTION_LEAD));
     if (displayWidthAscii(file) <= room) return .{ .shown = file, .cut = false };
     if (room < 2) return null;
-    const name = if (std.mem.startsWith(u8, file, "\"")) file else std.fs.path.basenamePosix(file);
-    const end = render_region_mod.truncateToWidth(name, room);
-    return .{ .shown = name[0..end], .cut = end < name.len };
+    const quoted = std.mem.startsWith(u8, file, "\"");
+    const opening: []const u8 = if (quoted) "\"" else "";
+    const name = startupSuggestionName(file[opening.len..]);
+    const fitted = render_region_mod.truncateToWidth(name, room - opening.len);
+    const end = if (quoted and fitted < name.len) gitQuotedWholeEscapes(name, fitted) else fitted;
+    if (end == 0) return null;
+    return .{ .opening = opening, .shown = name[0..end], .cut = end < name.len };
+}
+
+fn startupSuggestionName(path: []const u8) []const u8 {
+    const slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return path;
+    return path[slash + 1 ..];
+}
+
+fn startupSuggestionPrints(file: []const u8) bool {
+    const view = std.unicode.Utf8View.init(file) catch return false;
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 0x20 or (cp >= 0x7f and cp < 0xa0)) return false;
+    }
+    return true;
+}
+
+fn gitQuotedWholeEscapes(quoted: []const u8, end: usize) usize {
+    var at: usize = 0;
+    while (at < end) {
+        const unit: usize = if (quoted[at] != '\\')
+            1
+        else if (at + 1 < quoted.len and quoted[at + 1] >= '0' and quoted[at + 1] <= '7')
+            4
+        else
+            2;
+        if (unit > end - at) break;
+        at += unit;
+    }
+    return at;
 }
 
 test "the startup suggestion names the whole path when the row holds it, else the file name, cut with an ellipsis when that is too wide" {
@@ -5849,13 +5851,49 @@ test "the startup suggestion names the whole path when the row holds it, else th
     try std.testing.expectEqualStrings("文" ** 22, wide_name.shown);
     try std.testing.expect(wide_name.cut);
 
-    const quoted = startupSuggestionFile("\"notes/" ++ "\\346\\226\\207" ** 10 ++ ".zig\"", 80).?;
-    try std.testing.expectEqualStrings("\"notes/" ++ "\\346\\226\\207" ** 3 ++ "\\3", quoted.shown);
-    try std.testing.expect(quoted.cut);
-
     try std.testing.expectEqualStrings("r", startupSuggestionFile("src/recent_change.zig", 36).?.shown);
     try std.testing.expect(startupSuggestionFile("src/recent_change.zig", 35) == null);
     try std.testing.expect(startupSuggestionFile("src/recent_change.zig", 0) == null);
+
+    const wide_path = "笔记/" ++ "文" ** 30 ++ ".md";
+    try std.testing.expectEqualStrings("文", startupSuggestionFile(wide_path, 37).?.shown);
+    try std.testing.expect(startupSuggestionFile(wide_path, 36) == null);
+}
+
+test "the startup suggestion for a path git put in quotes is its file name, quoted, and never part of an escape" {
+    const short = "\"notes/tab\\there.zig\"";
+    const whole = startupSuggestionFile(short, 80).?;
+    try std.testing.expectEqualStrings("", whole.opening);
+    try std.testing.expectEqualStrings(short, whole.shown);
+    try std.testing.expect(!whole.cut);
+
+    const name_fits = startupSuggestionFile("\"" ++ "d" ** 60 ++ "/a\\\"b.zig\"", 80).?;
+    try std.testing.expectEqualStrings("\"", name_fits.opening);
+    try std.testing.expectEqualStrings("a\\\"b.zig\"", name_fits.shown);
+    try std.testing.expect(!name_fits.cut);
+
+    const octal = startupSuggestionFile("\"notes/x" ++ "\\033" ** 20 ++ ".zig\"", 80).?;
+    try std.testing.expectEqualStrings("\"", octal.opening);
+    try std.testing.expectEqualStrings("x" ++ "\\033" ** 10, octal.shown);
+    try std.testing.expect(octal.cut);
+
+    const tabs = startupSuggestionFile("\"notes/x" ++ "\\t" ** 30 ++ ".zig\"", 80).?;
+    try std.testing.expectEqualStrings("x" ++ "\\t" ** 21, tabs.shown);
+    try std.testing.expect(tabs.cut);
+
+    const mixed = startupSuggestionFile("\"笔记/" ++ "文" ** 30 ++ "\\t.md\"", 80).?;
+    try std.testing.expectEqualStrings("文" ** 22, mixed.shown);
+    try std.testing.expect(mixed.cut);
+
+    try std.testing.expect(startupSuggestionFile("\"notes/" ++ "\\033" ** 20 ++ ".zig\"", 38) == null);
+}
+
+test "a name that is not UTF-8 or holds a control character gives no startup suggestion" {
+    try std.testing.expect(startupSuggestionFile("c1\xc2\x9b31m.txt", 80) == null);
+    try std.testing.expect(startupSuggestionFile("esc\x1b[31m.txt", 80) == null);
+    try std.testing.expect(startupSuggestionFile("del\x7f.txt", 80) == null);
+    try std.testing.expect(startupSuggestionFile("latin\xe9.txt", 80) == null);
+    try std.testing.expectEqualStrings("文档/说明.md", startupSuggestionFile("文档/说明.md", 80).?.shown);
 }
 
 /// How long the first prompt waits for the startup suggestion's `git log`,
@@ -5898,7 +5936,7 @@ const StartupSuggestionGit = struct {
     }
 
     fn fetch(self: *StartupSuggestionGit) void {
-        const argv = [_]?[*:0]const u8{ "/usr/bin/env", "git", "log", "-1", "--name-only", "--pretty=format:", null };
+        const argv = [_]?[*:0]const u8{ "/usr/bin/env", "git", "-c", "core.quotePath=false", "log", "-1", "--name-only", "--pretty=format:", null };
         const out = @import("metacodes-base").util.spawn.captureStdout(argv[0..], std.heap.c_allocator, &self.stop, STARTUP_SUGGESTION_GIT_LIMIT_MS, 0) catch null;
         self.mutex.lock();
         defer self.mutex.unlock();
@@ -5941,23 +5979,6 @@ fn externalEdit(allocator: std.mem.Allocator, current: []const u8) ![]u8 {
     return input.externalEdit(allocator, current);
 }
 
-fn fixtureJob(description: []const u8, tool_calls: u32, tokens: u64, tool: []const u8, tool_input: []const u8, status: @FieldType(abi_panels.Job, "status")) abi_panels.Job {
-    return .{
-        .kind = "agent",
-        .id = "",
-        .status = status,
-        .description = description,
-        .agent_type = "Explore",
-        .foreground = true,
-        .turns = 0,
-        .tool_calls = tool_calls,
-        .tokens = tokens,
-        .started_ms = util_time.nowMs(),
-        .current_tool = tool,
-        .current_tool_input = tool_input,
-    };
-}
-
 fn stopSelectedAgent(app: *app_mod.App, region: *render_region_mod.RenderRegion) !void {
     const sel = region.ui.phase.input.interaction.agents.sel;
     if (sel == 0) return;
@@ -5995,7 +6016,7 @@ fn printInterrupted() void {
 /// Returns what a load restored, for the caller to report (and redraw); null
 /// after a listing or a failure, which it reports itself.
 fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8, frontend: *foreground.Frontend, start: *const AbiStart) !?app_mod.App.ResumedConversation {
-    const state_dir = app.stateRoot();
+    const state_dir = app.sessionsRoot();
     if (state_dir.len == 0) {
         cmd_output.print("no state root (HOME not set)\n", .{});
         return null;
@@ -6061,7 +6082,7 @@ fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
     // state. A hand-created/legacy directory with a malformed id must never
     // leave the writer pointed at one session while routing/permissions still
     // use another.
-    const target_sid = @import("metacodes-internal").core.session_id.SessionId.fromSlice(target_id orelse "") orelse {
+    const target_sid = @import("metacodes-base").util.session_id.SessionId.fromSlice(target_id orelse "") orelse {
         cmd_output.print("load failed: invalid session id (session state unchanged)\n", .{});
         return null;
     };
@@ -6091,7 +6112,7 @@ fn replayConversation(app: *app_mod.App, allocator: std.mem.Allocator, region: *
         return;
     };
     defer snapshot.deinit();
-    replay.replayStored(allocator, .{ .region = region, .theme = &session_theme.theme, .verbose = app.config.verbose }, &snapshot) catch |err| {
+    replay.replayStored(allocator, .{ .region = region, .theme = &session_theme.theme, .verbose = app.config.verbose }, snapshot.messages) catch |err| {
         cmd_output.print("{s}(conversation not shown: {s}){s}\n", .{ session_theme.theme.dim, @errorName(err), session_theme.theme.reset });
     };
 }
@@ -6103,6 +6124,9 @@ pub fn resumeLoadFailure(err: anyerror) []const u8 {
     if (err == error.WithdrawnDocumentBlock) return "this session contains a PDF document block from the withdrawn " ++
         "first-class document input; it cannot be resumed faithfully by this build";
     if (err == error.SessionAlreadyOpen) return "session is already open in another process; close that process and retry, or copy/fork the session to a new id";
+    if (err == error.UnsupportedTranscriptFormat) return "saved session uses a newer format version than this build supports; upgrade before continuing";
+    if (err == error.MetaTooLarge) return "saved session meta.json exceeds the 1 MiB safety limit and cannot be opened for writing";
+    if (err == error.InvalidMeta) return "saved session meta.json is invalid or corrupted and cannot be opened for writing";
     return @errorName(err);
 }
 
@@ -6132,18 +6156,23 @@ fn printResumeHint(app: *app_mod.App, frontend: *foreground.Frontend) void {
     var path_buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
     const transcript = std.fmt.bufPrintZ(&path_buffer, "{s}/transcript.jsonl", .{dir}) catch return;
     if (!pfs.exists(transcript.ptr)) return;
-    // `--state-dir` is per invocation; the command must name the same root.
     const state_dir: ?[]const u8 = if (app.config.state_dir != null) app.stateRoot() else null;
-    var buffer: [std.fs.max_path_bytes * 2 + 256]u8 = undefined;
+    const sessions_dir: ?[]const u8 = if (app.config.sessions_dir != null) app.sessionsRoot() else null;
+    var buffer: [std.fs.max_path_bytes * 4 + 256]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
-    writeResumeHint(&writer, session_theme.theme, session.session_id, state_dir) catch return;
+    writeResumeHint(&writer, session_theme.theme, session.session_id, state_dir, sessions_dir) catch return;
     std.debug.print("{s}", .{writer.buffered()});
 }
 
-fn writeResumeHint(w: *std.Io.Writer, th: anytype, session_id: []const u8, state_dir: ?[]const u8) std.Io.Writer.Error!void {
+fn writeResumeHint(w: *std.Io.Writer, th: anytype, session_id: []const u8, state_dir: ?[]const u8, sessions_dir: ?[]const u8) std.Io.Writer.Error!void {
     try w.print("\n{s}Resume this session with:{s}\n{s}metacodes ", .{ th.dim, th.reset, th.dim });
     if (state_dir) |dir| {
         try w.writeAll("--state-dir ");
+        try writeShellWord(w, dir);
+        try w.writeAll(" ");
+    }
+    if (sessions_dir) |dir| {
+        try w.writeAll("--sessions-dir ");
         try writeShellWord(w, dir);
         try w.writeAll(" ");
     }
@@ -6168,20 +6197,26 @@ test "the exit hint: two dim lines naming the session, the state root only when 
     const th = @import("tui/theme.zig").dark;
     var buffer: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buffer);
-    try writeResumeHint(&w, th, "019a2b3c4d5e6f7a8b9c0d1e", null);
+    try writeResumeHint(&w, th, "019a2b3c4d5e6f7a8b9c0d1e", null, null);
     try std.testing.expectEqualStrings(
         "\n\x1b[2mResume this session with:\x1b[0m\n\x1b[2mmetacodes --resume 019a2b3c4d5e6f7a8b9c0d1e\x1b[0m\n",
         w.buffered(),
     );
     w = .fixed(&buffer);
-    try writeResumeHint(&w, @import("tui/theme.zig").no_color, "019a2b3c4d5e6f7a8b9c0d1e", "/srv/state");
+    try writeResumeHint(&w, @import("tui/theme.zig").no_color, "019a2b3c4d5e6f7a8b9c0d1e", "/srv/state", null);
     try std.testing.expectEqualStrings(
         "\nResume this session with:\nmetacodes --state-dir /srv/state --resume 019a2b3c4d5e6f7a8b9c0d1e\n",
         w.buffered(),
     );
+    w = .fixed(&buffer);
+    try writeResumeHint(&w, @import("tui/theme.zig").no_color, "019a2b3c4d5e6f7a8b9c0d1e", "/srv/state", "/srv/shared sessions");
+    try std.testing.expectEqualStrings(
+        "\nResume this session with:\nmetacodes --state-dir /srv/state --sessions-dir '/srv/shared sessions' --resume 019a2b3c4d5e6f7a8b9c0d1e\n",
+        w.buffered(),
+    );
     // A root the shell would split or expand is quoted, and a quote in it survives.
     w = .fixed(&buffer);
-    try writeResumeHint(&w, @import("tui/theme.zig").no_color, "019a2b3c4d5e6f7a8b9c0d1e", "/Users/a b/it's $HOME");
+    try writeResumeHint(&w, @import("tui/theme.zig").no_color, "019a2b3c4d5e6f7a8b9c0d1e", "/Users/a b/it's $HOME", null);
     try std.testing.expectEqualStrings(
         "\nResume this session with:\nmetacodes --state-dir '/Users/a b/it'\\''s $HOME' --resume 019a2b3c4d5e6f7a8b9c0d1e\n",
         w.buffered(),
