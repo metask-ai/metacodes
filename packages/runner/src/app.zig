@@ -1022,19 +1022,23 @@ pub const App = struct {
         // issue #16: the resolved offer's provider-declared auth scheme. Null
         // (no `--provider`) keeps the historical bearer header byte for byte.
         app.api_client.auth_scheme = config.auth_scheme;
+        const bound = app.route_state == .bound;
+        if (bound and app.config.dialect.bound() == null and app.config.dialect.request_profile == null and MetaskKeyRoute.of(app.config, app.api_client.base_url) != null) {
+            app.config.dialect = .{ .route = .metask };
+        }
         // The route's declared vendor dialect, like the auth scheme.
-        app.api_client.declared_dialect = config.dialect;
+        app.api_client.declared_dialect = app.config.dialect;
         if (app.openai_client) |*client| {
             client.dialect_resolver = app_dialect_resolver;
-            client.declared_dialect = config.dialect;
+            client.declared_dialect = app.config.dialect;
         }
         if (app.gemini_client) |*client| {
             client.dialect_resolver = app_dialect_resolver;
-            client.declared_dialect = config.dialect;
+            client.declared_dialect = app.config.dialect;
         }
         if (app.bedrock_client) |*client| {
             client.dialect_resolver = app_dialect_resolver;
-            client.declared_dialect = config.dialect;
+            client.declared_dialect = app.config.dialect;
             client.auth_scheme = config.auth_scheme;
         }
         const plugin_skill_sources = if (app.plugin_snapshot) |snapshot| snapshot.skill_sources else &.{};
@@ -1237,12 +1241,9 @@ pub const App = struct {
         const metask_session_active =
             std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask") and
             app.oauth_session != null;
-        // Unbound (#484): no route, no credential, so nothing to probe and no
-        // key route to record. Nothing is sent from here until a route binds.
-        const bound = app.route_state == .bound;
         // Recorded whether or not the probe below runs or answers: a later
         // `/models` key switch probes this same gateway again.
-        if (bound) if (MetaskKeyRoute.of(config, app.api_client.base_url)) |origin| {
+        if (bound) if (MetaskKeyRoute.of(app.config, app.api_client.base_url)) |origin| {
             app.metask_key_route = .{ .gateway_origin = try allocator.dupe(u8, origin), .startup_key = api_key };
         };
         errdefer if (app.metask_key_route) |*route| route.deinit(allocator);
@@ -1327,7 +1328,7 @@ pub const App = struct {
                 .provider_kind = app.config.provider_kind,
                 .openai_protocol = app.config.openai_protocol,
                 .auth_scheme = config.auth_scheme,
-                .dialect = config.dialect,
+                .dialect = app.config.dialect,
                 .web_search = config.web_search,
             },
             .dialect_resolver = app_dialect_resolver,

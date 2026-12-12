@@ -791,3 +791,110 @@ test "L2 metask api-key route: /effort with no catalog entry for the route takes
     try std.testing.expect(svc.setReasoningEffort(.high).ok);
     try std.testing.expectEqual(core.types_mod.ReasoningEffort.high, app.config.reasoning_effort.?);
 }
+
+fn sendOneTurnWithSkills(app: *App, server: *harness.MockServer) !harness.CapturedRequest {
+    const messages = [_]core.types_mod.ApiMessage{.{
+        .role = .user,
+        .content = &[_]core.types_mod.ApiContent{.{ .text = "verify this" }},
+    }};
+    const system = core.api_capability_activation.SKILLS_SECTION_MARKER ++ "\n- verify: bounded review";
+    const tools = [_]core.json_mod.ToolDefinition{.{
+        .name = "Skill",
+        .description = "Invoke a skill",
+        .input_schema = .{},
+    }};
+    var response = try app.api_client.sendMessageStream(&messages, system, &tools);
+    defer response.deinit();
+    while (true) {
+        const maybe = response.next() catch break;
+        const event = maybe orelse break;
+        switch (event) {
+            .text => |text| app.api_client.allocator.free(text),
+            else => {},
+        }
+        if (response.done) break;
+    }
+    return server.lastRequest() orelse error.NoRequestCaptured;
+}
+
+test "L2 metask api-key route: App.init binds metask dialect before any /model commit for glm-5.3-flash and offline none" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const allocator = case.arena.allocator();
+    try case.setEnv("METACODES_NO_PROBE", "1");
+
+    const bodies = [_][]const u8{ END_TURN_SSE, END_TURN_SSE, END_TURN_SSE, END_TURN_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const messages_url = try allocator.dupeZ(u8, try server.urlOwned(allocator));
+
+    const argv = [_][*:0]const u8{ "metacodes", "--base-url", messages_url.ptr, "--model", "glm-5.3-flash" };
+    const config = try case.config(&argv);
+    try std.testing.expect(config.provider_profile == null and config.api_key == null and !config.metask_oauth_selected);
+
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(std.testing.allocator, io_runtime.io(), config, "sk-loopback-test-only");
+    defer app.deinit();
+
+    try std.testing.expectEqual(@as(?core.api_dialect.Vendor, .metask), app.config.dialect.route);
+    try std.testing.expectEqual(@as(?core.api_dialect.Vendor, .metask), app.api_client.declared_dialect.route);
+    try std.testing.expectEqual(@as(?core.api_dialect.Vendor, .metask), app.agent_jobs.?.dialect.route);
+    try std.testing.expectEqual(@as(?core.api_dialect.Vendor, .metask), app.swarm.dialect.route);
+    const abi_route = try cc.session_open.route(app);
+    try std.testing.expectEqualStrings("metask", abi_route.dialect.?.route.?);
+
+    const levels = [_]core.types_mod.ReasoningEffort{ .minimal, .medium, .xhigh };
+    const strict_marker = core.api_capability_activation.STRICT_SKILL_SECTION_MARKER;
+    for (levels) |effort| {
+        app.api_client.reasoning_effort = effort;
+        const captured = try sendOneTurnWithSkills(app, server);
+        var want_buf: [64]u8 = undefined;
+        const want_output = try std.fmt.bufPrint(&want_buf, "{{\"effort\":\"{s}\"}}", .{effort.name()});
+        try std.testing.expectEqualStrings(want_output, captured.jsonField("output_config") orelse "");
+        try std.testing.expectEqualStrings("{\"type\":\"adaptive\"}", captured.jsonField("thinking") orelse "");
+        try std.testing.expect(std.mem.indexOf(u8, captured.body(), strict_marker) == null);
+        try std.testing.expect(captured.jsonField("tool_choice") == null);
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), app.api_client.catalog.entries.items.len);
+    app.api_client.reasoning_effort = .none;
+    const disabled = try sendOneTurnWithSkills(app, server);
+    try std.testing.expectEqualStrings("{\"type\":\"disabled\"}", disabled.jsonField("thinking") orelse "");
+    try std.testing.expect(disabled.jsonField("output_config") == null);
+    try std.testing.expect(std.mem.indexOf(u8, disabled.body(), strict_marker) == null);
+}
+
+test "L2 metask api-key route: App.initWithOptions does not bind metask dialect for unbound, named non-Metask, or non-Messages routes" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const allocator = case.arena.allocator();
+    try case.setEnv("METACODES_NO_PROBE", "1");
+
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+
+    const unbound_argv = [_][*:0]const u8{ "metacodes", "--base-url", "http://127.0.0.1:9/v1/messages", "--model", "glm-5.3-flash" };
+    const unbound_cfg = try case.config(&unbound_argv);
+    const unbound_app = try App.initWithOptions(std.testing.allocator, io_runtime.io(), unbound_cfg, "", .{ .route_state = .{ .unbound = .nothing_configured } });
+    defer unbound_app.deinit();
+    try std.testing.expect(unbound_app.config.dialect.bound() == null);
+    try std.testing.expect(unbound_app.api_client.declared_dialect.bound() == null);
+
+    var zai_cfg = try case.config(&unbound_argv);
+    zai_cfg.provider_profile = "zai-coding-plan";
+    zai_cfg.resolved_provider_id = "zai-coding-plan";
+    const zai_app = try App.init(std.testing.allocator, io_runtime.io(), zai_cfg, "sk-loopback-test-only");
+    defer zai_app.deinit();
+    try std.testing.expect(zai_app.config.dialect.bound() == null);
+    try std.testing.expect(zai_app.api_client.declared_dialect.bound() == null);
+
+    const custom_argv = [_][*:0]const u8{ "metacodes", "--base-url", "http://127.0.0.1:9/custom", "--model", "glm-5.3-flash" };
+    const custom_cfg = try case.config(&custom_argv);
+    const custom_app = try App.init(std.testing.allocator, io_runtime.io(), custom_cfg, "sk-loopback-test-only");
+    defer custom_app.deinit();
+    try std.testing.expect(custom_app.config.dialect.bound() == null);
+    try std.testing.expect(custom_app.api_client.declared_dialect.bound() == null);
+}

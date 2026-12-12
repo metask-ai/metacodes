@@ -127,6 +127,8 @@ test "L2 CLI plugin package reaches App canonical Skill Agent and provider reque
     var config = cc.parseArgsForTest(&argv, allocator);
     try std.testing.expect(config.parse_error == null);
     config.long_horizon_arm = .codex_style;
+    config.provider_profile = "zai-coding-plan";
+    config.dialect = .{ .route = .glm };
 
     const home_z = try std.fmt.allocPrintSentinel(std.testing.allocator, "{s}", .{root}, 0);
     defer std.testing.allocator.free(home_z);
