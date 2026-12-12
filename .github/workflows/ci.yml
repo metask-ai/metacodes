@@ -1156,12 +1156,12 @@ jobs:
           version: 0.16.0
           use-cache: false
       - name: Restore the Zig cache main saved
-        if: env.WARM_CACHE != 'true' && env.TUI_KERNEL != 'false'
+        if: env.TUI_KERNEL != 'false'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .zig-cache
-          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-tui-kernel-run-
-          restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-tui-kernel-run-
+          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
+          restore-keys: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-sdk-run-
       - name: Rust toolchain
         if: env.TUI_KERNEL != 'false'
         shell: bash
@@ -1173,12 +1173,6 @@ jobs:
         if: env.TUI_KERNEL != 'false'
         shell: bash
         run: scripts/ci_tui_kernel.sh ${{ matrix.target }}
-      - name: Save the Zig cache for pull requests
-        if: env.WARM_CACHE == 'true' && env.TUI_KERNEL != 'false'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .zig-cache
-          key: zig-0.16.0-${{ runner.os }}-${{ runner.arch }}-tui-kernel-run-${{ github.run_id }}-${{ github.run_attempt }}
 
   # The offline TTY suite (tests/tty) drives the debug binary in a pseudo
   # terminal and asserts the screen a person would see. No workflow ran it

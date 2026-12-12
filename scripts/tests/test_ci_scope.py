@@ -2282,8 +2282,16 @@ class CacheTest(unittest.TestCase):
                         if uses.startswith("actions/cache/save@"):
                             self.assertEqual(step["if"].split(" && ")[0], "env.WARM_CACHE == 'true'")
 
+    READ_ONLY_ZIG_CACHE_LINES = {("ci.yml", "tui-kernel"): "sdk"}
+
     def test_every_zig_job_restores_exactly_what_main_saves(self) -> None:
         for name, workflow in self.workflows.items():
+            saved_prefixes = {
+                step["with"]["key"][: -len(RUN_SUFFIX)]
+                for job in workflow["jobs"].values()
+                for step in zig_cache_steps(job.get("steps", []), "actions/cache/save@")
+                if step["with"]["key"].endswith(RUN_SUFFIX)
+            }
             for job_id, job in workflow["jobs"].items():
                 steps = job.get("steps", [])
                 zig = [step for step in steps if step.get("uses", "").startswith("mlugg/setup-zig@")]
@@ -2294,6 +2302,17 @@ class CacheTest(unittest.TestCase):
                     saves = zig_cache_steps(steps, "actions/cache/save@")
                     if job.get("if") == NIGHTLY_ONLY:
                         self.assertEqual((len(zig), len(restores), len(saves)), (1, 0, 0))
+                        continue
+                    shared_line = self.READ_ONLY_ZIG_CACHE_LINES.get((name, job_id))
+                    if shared_line is not None:
+                        self.assertEqual((len(zig), len(restores), len(saves)), (1, 1, 0))
+                        zig, restore = zig[0], restores[0]
+                        prefix = f"zig-0.16.0-${{{{ runner.os }}}}-${{{{ runner.arch }}}}-{shared_line}-run-"
+                        self.assertIn(prefix, saved_prefixes)
+                        self.assertEqual(restore["with"]["key"], prefix)
+                        self.assertEqual(restore["with"]["restore-keys"], prefix)
+                        self.assertEqual(restore.get("if"), zig.get("if"))
+                        self.assertEqual(steps.index(restore), steps.index(zig) + 1)
                         continue
                     self.assertEqual((len(zig), len(restores), len(saves)), (1, 1, 1))
                     zig, restore, save = zig[0], restores[0], saves[0]

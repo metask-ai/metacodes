@@ -843,10 +843,12 @@ So one run writes and every other run reads:
 | Everything else: pull requests, a legacy merge group, a dispatch on another branch | `false` | Restores the newest entry `main` saved for its line (that key without the run ID, matched as a prefix); saves nothing | Restores; saves nothing |
 
 A line is a gate leg (`gates-<leg>`), a platform's TTY shards (`tty`, saved
-by shard 1), a platform's SDK job (`sdk`), its TUI kernel job
-(`tui-kernel`: the ReleaseSafe AgentCore bundle and the Debug launcher; the
-Cargo build is not cached) or the AgentCore Windows gate
-(`agentcore-gate`, `agentcore-windows.yml`). setup-zig still points
+by shard 1), a platform's SDK job (`sdk`), or the AgentCore Windows gate
+(`agentcore-gate`, `agentcore-windows.yml`). `tui-kernel` keeps no cache line
+of its own (the repository sits near GitHub's 10 GB cache limit): it restores
+read-only from `sdk` (its ReleaseSafe AgentCore build shares what `sdk`
+warms; the Cargo build is not cached) and saves nothing, like
+`agentcore-dev.yml`. setup-zig still points
 `ZIG_GLOBAL_CACHE_DIR` and `ZIG_LOCAL_CACHE_DIR` at `.zig-cache`, with its own
 cache off because it saves on every run; `actions/cache` (restore, then save
 at the end of the job) gave way to `actions/cache/restore` and
@@ -878,9 +880,10 @@ their own settings.
 The macOS pool job keeps its caches on its host instead (§6).
 
 `scripts/tests/test_ci_scope.py` (`CacheTest`) pins the wiring: nothing but
-the warm run saves; each restore key is its save key without the run ID, and
-both run wherever Zig is set up; `WARM_CACHE` is true only for `main`'s
-scheduled or dispatched run.
+the warm run saves; every Zig job that owns a line restores its own save key
+without the run ID and saves last, while a read-only consumer (`tui-kernel`)
+restores an existing line (`sdk`) and saves nothing; `WARM_CACHE` is true only
+for `main`'s scheduled or dispatched run.
 
 ## 6. The macOS and Windows gates: a self-hosted runner first, hosted legs as the fallback
 
