@@ -1556,7 +1556,11 @@ fn runMetaskKeyLogin(allocator: std.mem.Allocator, key: []const u8) u8 {
         }
         return 1;
     }
-    std.debug.print("Stored Metask API key. Model and reasoning effort were selected. Token value was not printed.\n", .{});
+    if (effort_name != null) {
+        std.debug.print("Stored Metask API key. Model and reasoning effort were selected. Token value was not printed.\n", .{});
+    } else {
+        std.debug.print("Stored Metask API key. Model was selected. Token value was not printed.\n", .{});
+    }
     return 0;
 }
 

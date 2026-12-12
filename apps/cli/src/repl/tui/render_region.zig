@@ -1487,8 +1487,6 @@ pub const RenderRegion = struct {
         w.writeAll("\r\n") catch {};
         rows += 1;
 
-        // 标签用这条路由自己的词汇:目录只声明 max 的(Metask 网关 / GLM)顶档显示 max,
-        // 不是内部枚举名 xhigh——用户选的是 provider 的档位。
         const vocabulary = if (model_idx < entries.len) entries[model_idx].effort_vocabulary else .neutral;
         if (efforts.len == 0) return rows;
         const selected_idx = @min(self.slashSel(), efforts.len - 1);

@@ -395,6 +395,7 @@ pub const Picker = struct {
     /// (`effectiveValue`), so a model with fewer levels never drops the
     /// choice for the next one.
     intents: controls_mod.ControlValues = .{},
+    explicit_default: bool = false,
     scope: Scope = .session,
 
     list_note: ?ListNote = null,
@@ -557,6 +558,7 @@ pub const Picker = struct {
         self.collapse();
         self.open_more = null;
         self.intents = .{};
+        self.explicit_default = false;
         self.scope = .session;
         self.setup = null;
         self.setup_return_row = .{};
@@ -569,6 +571,7 @@ pub const Picker = struct {
     /// does not fit.
     pub fn presetControl(self: *Picker, id: []const u8, text: []const u8) void {
         const value = controls_mod.Value.fromText(text) catch return;
+        self.explicit_default = false;
         self.intents.set(id, value) catch {};
     }
 
@@ -977,14 +980,11 @@ pub const Picker = struct {
         };
     }
 
-    /// The value `spec` takes on the focused route: the value wanted when the
-    /// vocabulary has it; for the reasoning effort, the nearest level it has
-    /// (`nearestLevel`). With nothing wanted, or nothing that fits, the
-    /// default the provider declares (`declaredDefault`); null for unset, the
-    /// provider's own default, unnamed.
     pub fn effectiveValue(self: *const Picker, spec: controls_mod.ControlSpec) ?[]const u8 {
         if (spec.kind != .enumeration or spec.allowed_values.len == 0) return null;
-        return self.wantedValue(spec) orelse declaredDefault(spec);
+        if (self.wantedValue(spec)) |wanted| return wanted;
+        if (self.explicit_default) return null;
+        return declaredDefault(spec);
     }
 
     /// The value wanted as `spec`'s vocabulary has it, or, for the reasoning
@@ -1086,6 +1086,7 @@ pub const Picker = struct {
     }
 
     fn focusFirst(self: *Picker) void {
+        self.explicit_default = false;
         self.collapse();
         self.window_top = 0;
         var buffer = RowBuffer.init(self.allocator);
@@ -1108,6 +1109,7 @@ pub const Picker = struct {
             index = if (down) (index + 1) % count else (if (index == 0) count - 1 else index - 1);
             if (visible[index].focusable()) break;
         } else return .ignored;
+        self.explicit_default = false;
         self.cursor = index;
         self.focus(self.idOf(visible[index]));
         return .redraw;
@@ -1119,6 +1121,7 @@ pub const Picker = struct {
         const step = if (self.page_rows > 1) self.page_rows - 1 else 1;
         const target = if (down) @min(self.cursor + step, count - 1) else self.cursor -| step;
         const index = focusableNear(visible, target, !down) orelse focusableNear(visible, target, down) orelse return .ignored;
+        self.explicit_default = false;
         self.cursor = index;
         self.focus(self.idOf(visible[index]));
         return .redraw;
@@ -1129,6 +1132,7 @@ pub const Picker = struct {
         if (count == 0) return .ignored;
         // Home from the top down (past the first heading), End from the bottom up.
         const index = focusableNear(visible, if (to_end) count - 1 else 0, to_end) orelse return .ignored;
+        self.explicit_default = false;
         self.cursor = index;
         self.focus(self.idOf(visible[index]));
         if (to_end) {
@@ -1203,12 +1207,6 @@ pub const Picker = struct {
         }
     }
 
-    /// ←/→: the previous / next value of the focused route's first control,
-    /// from the one it shows. Unset (the provider's default) sits before the
-    /// first value, unless the control declares its default: that default is
-    /// then a value of the vocabulary, and nothing sits before the first. The
-    /// ends do not wrap, like a slider. Nothing here invents a value: a
-    /// control with no `allowed_values` cannot be changed here.
     fn adjust(self: *Picker, forward: bool) Outcome {
         const offer = self.focusedOffer() orelse return .ignored;
         const spec = firstEnumeration(offer.controls) orelse return .ignored;
@@ -1220,7 +1218,7 @@ pub const Picker = struct {
             }
         }
         const last = spec.allowed_values.len - 1;
-        const unset_first = declaredDefault(spec) == null;
+        const unset_first = showsDefaultOption(offer.*, spec);
         const next: ?usize = if (forward)
             (if (position) |at| @min(at + 1, last) else 0)
         else if (position) |at|
@@ -1231,19 +1229,21 @@ pub const Picker = struct {
         if (next != null and position != null and next.? == position.?) return .ignored;
         if (next) |index| {
             const text = controls_mod.ControlText.parse(spec.allowed_values[index]) catch return .ignored;
+            self.explicit_default = false;
             self.intents.set(spec.id, .{ .text = text }) catch return .ignored;
         } else {
             _ = self.intents.remove(spec.id);
+            self.explicit_default = true;
         }
         return .redraw;
     }
 
-    /// Commit the focused route with the values its controls show.
     pub fn commitNow(self: *Picker) Outcome {
         const offer = self.focusedOffer() orelse return .ignored;
         var values: controls_mod.ControlValues = .{};
+        const is_metask = offer.provider_id.eqlText("metask");
         for (offer.controls) |spec| {
-            const value = self.effectiveValue(spec) orelse continue;
+            const value = (if (is_metask) self.wantedValue(spec) else self.effectiveValue(spec)) orelse continue;
             const text = controls_mod.ControlText.parse(value) catch continue;
             values.set(spec.id, .{ .text = text }) catch {};
         }
@@ -1255,6 +1255,13 @@ pub const Picker = struct {
         } };
     }
 };
+
+pub fn showsDefaultOption(offer: OfferSummary, spec: controls_mod.ControlSpec) bool {
+    if (declaredDefault(spec) == null) return true;
+    return offer.provider_id.eqlText("metask") and
+        spec.allowed_values.len == 1 and
+        std.mem.eql(u8, spec.allowed_values[0], "none");
+}
 
 /// Grouping key. `canonical_model_id` when the provider declares one, otherwise
 /// the request id — never the display name, which several distinct routes
@@ -2239,6 +2246,80 @@ test "a declared default the vocabulary lacks is not shown, and unset stays the 
     picker.restart();
     try testing.expect(picker.effectiveValue(odd[0]) == null);
     try testing.expect(picker.onKey(.enter).commit.controls.get("reasoning_effort") == null);
+}
+
+test "Metask declared defaults are display-only on untouched Enter and C4 keeps default visible" {
+    const hy4_ctrl = [_]controls_mod.ControlSpec{.{
+        .id = "reasoning_effort",
+        .label = "Reasoning effort",
+        .kind = .enumeration,
+        .allowed_values = &.{ "none", "low", "high" },
+        .default_value = .{ .text = controls_mod.ControlText.parse("high") catch unreachable },
+    }};
+    const glm_ctrl = [_]controls_mod.ControlSpec{.{
+        .id = "reasoning_effort",
+        .label = "Reasoning effort",
+        .kind = .enumeration,
+        .allowed_values = &.{ "low", "high", "max" },
+        .default_value = .{ .text = controls_mod.ControlText.parse("max") catch unreachable },
+    }};
+    const mimo_ctrl = [_]controls_mod.ControlSpec{.{
+        .id = "reasoning_effort",
+        .label = "Thinking",
+        .kind = .enumeration,
+        .allowed_values = &.{ "none", "medium" },
+        .default_value = .{ .text = controls_mod.ControlText.parse("none") catch unreachable },
+    }};
+    const c4_ctrl = [_]controls_mod.ControlSpec{.{
+        .id = "reasoning_effort",
+        .label = "Thinking",
+        .kind = .enumeration,
+        .allowed_values = &.{"none"},
+        .default_value = .{ .text = controls_mod.ControlText.parse("none") catch unreachable },
+    }};
+
+    var hy4 = fixtureOffer("metask", "default", "hy4-flash", null, "hy4-flash", "anthropic_messages");
+    hy4.controls = &hy4_ctrl;
+    var glm = fixtureOffer("metask", "default", "glm-5.3-flash", null, "glm-5.3-flash", "anthropic_messages");
+    glm.controls = &glm_ctrl;
+    var mimo = fixtureOffer("metask", "default", "mimo-v2.6-pro", null, "mimo-v2.6-pro", "anthropic_messages");
+    mimo.controls = &mimo_ctrl;
+    var c4 = fixtureOffer("metask", "default", "kimi-k3.1-pro", null, "kimi-k3.1-pro", "anthropic_messages");
+    c4.controls = &c4_ctrl;
+
+    const cases = [_]struct { offer: OfferSummary, shown: []const u8 }{
+        .{ .offer = hy4, .shown = "high" },
+        .{ .offer = glm, .shown = "max" },
+        .{ .offer = mimo, .shown = "none" },
+        .{ .offer = c4, .shown = "none" },
+    };
+    for (cases) |tc| {
+        var picker = Picker.init(testing.allocator);
+        defer picker.deinit();
+        try loadFixture(&picker, &.{tc.offer}, null);
+        picker.restart();
+        try testing.expectEqualStrings(tc.shown, picker.effectiveValue(tc.offer.controls[0]).?);
+        try testing.expect(picker.onKey(.enter).commit.controls.get("reasoning_effort") == null);
+    }
+
+    var hy4_picker = Picker.init(testing.allocator);
+    defer hy4_picker.deinit();
+    try loadFixture(&hy4_picker, &.{hy4}, null);
+    hy4_picker.restart();
+    _ = hy4_picker.onKey(.left);
+    try testing.expectEqualStrings("low", hy4_picker.effectiveValue(hy4_ctrl[0]).?);
+    try testing.expect(hy4_picker.onKey(.enter).commit.controls.get("reasoning_effort").?.text.eqlText("low"));
+
+    var c4_picker = Picker.init(testing.allocator);
+    defer c4_picker.deinit();
+    try loadFixture(&c4_picker, &.{c4}, null);
+    c4_picker.restart();
+    try testing.expectEqual(Outcome.redraw, c4_picker.onKey(.left));
+    try testing.expect(c4_picker.effectiveValue(c4_ctrl[0]) == null);
+    try testing.expect(c4_picker.onKey(.enter).commit.controls.get("reasoning_effort") == null);
+    try testing.expectEqual(Outcome.redraw, c4_picker.onKey(.right));
+    try testing.expectEqualStrings("none", c4_picker.effectiveValue(c4_ctrl[0]).?);
+    try testing.expect(c4_picker.onKey(.enter).commit.controls.get("reasoning_effort").?.text.eqlText("none"));
 }
 
 test "a control the provider did not enumerate cannot be changed from the picker" {

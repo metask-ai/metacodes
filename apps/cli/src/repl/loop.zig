@@ -2532,7 +2532,10 @@ fn readLineRaw(
                     const efforts = levels.slice();
                     if (efforts.len > 0) {
                         const effort_idx = @min(region.ui.phase.input.slash_sel, efforts.len - 1);
-                        try app.setReasoningEffort(efforts[effort_idx]);
+                        app.models_picker_chosen_effort = efforts[effort_idx];
+                    } else {
+                        app.models_picker_chosen_effort = null;
+                        app.clearReasoningEffort();
                     }
                     const line = try std.fmt.allocPrint(allocator, "/model use {s}", .{entries[model_idx].model_id});
                     defer allocator.free(line);
@@ -3092,8 +3095,11 @@ fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
             // issue #16: the offer catalog answers first. It knows routes the
             // legacy path cannot express — another vendor, another protocol,
             // another region — and it refuses to guess between them.
+            const chosen_effort = app.models_picker_chosen_effort;
+            app.models_picker_chosen_effort = null;
             switch (picker_host.useSelector(app, resolved)) {
                 .switched => {
+                    if (chosen_effort) |effort| try app.setReasoningEffort(effort);
                     cmd_output.print("switched to \x1b[36m{s}\x1b[0m", .{app.activeModel()});
                     if (app.config.reasoning_effort) |effort| cmd_output.print(" reasoning={s}", .{app.api_client.catalog.effortLabelFor(app.activeModel(), effort)});
                     cmd_output.print(" (max_output={d})\n", .{app.provider().maxTokens()});
@@ -3121,6 +3127,10 @@ fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
                 .not_in_catalog => {},
             }
             try switchModel(app, allocator, candidates, resolved);
+            if (chosen_effort) |effort| {
+                try app.setReasoningEffort(effort);
+                app.persistLoginSelection();
+            }
             return;
         },
     }

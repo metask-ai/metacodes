@@ -791,3 +791,59 @@ test "L2 metask api-key route: /effort with no catalog entry for the route takes
     try std.testing.expect(svc.setReasoningEffort(.high).ok);
     try std.testing.expectEqual(core.types_mod.ReasoningEffort.high, app.config.reasoning_effort.?);
 }
+
+test "L2 H6: switching to a different model clears stale effort before persisting auth.json and bindMetaskSession clears null effort" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const allocator = case.arena.allocator();
+
+    const catalog_json =
+        \\{"object":"list","data":[
+        \\ {"id":"hy4-flash","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true}}}},
+        \\ {"id":"mimo-v2.6-flash","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":false}}}}
+        \\]}
+    ;
+    const bodies = [_][]const u8{ catalog_json, END_TURN_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const messages_url = try allocator.dupeZ(u8, try server.urlOwned(allocator));
+    const gateway_origin = messages_url[0 .. messages_url.len - "/v1/messages".len];
+
+    const argv = [_][*:0]const u8{ "metacodes", "--base-url", messages_url.ptr, "--model", "hy4-flash" };
+    const config = try case.config(&argv);
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(std.testing.allocator, io_runtime.io(), config, SESSION_KEY);
+    defer app.deinit();
+
+    try app.setReasoningEffort(.high);
+    try std.testing.expectEqual(core.types_mod.ReasoningEffort.high, app.config.reasoning_effort.?);
+
+    var svc = cc.session_service.SessionService.init(app);
+    const switched = svc.setModel(allocator, "mimo-v2.6-flash");
+    try std.testing.expect(switched.ok);
+    try std.testing.expect(app.config.reasoning_effort == null);
+
+    var stored = try core.core_auth.loadDefault(allocator, case.root);
+    defer stored.deinit(allocator);
+    try std.testing.expectEqualStrings("mimo-v2.6-flash", stored.selected_model.?);
+    try std.testing.expect(stored.reasoning_effort == null);
+
+    try app.setReasoningEffort(.high);
+    try std.testing.expectEqual(core.types_mod.ReasoningEffort.high, app.config.reasoning_effort.?);
+    const token_json = try std.fmt.allocPrint(allocator,
+        \\{{"access_token":"at-h6","refresh_token":"rt-h6","token_type":"bearer","expires_in":3600,"gateway_url":"{s}","models_url":"{s}/v1/models","scope":"read model:invoke"}}
+    , .{ gateway_origin, gateway_origin });
+    try core.api_provider_login.importTokenResponse(std.testing.allocator, case.root, core.provider_ids.Slug.lit("metask"), token_json, null, null);
+    try app.bindMetaskSession(.{
+        .gateway = gateway_origin,
+        .model = "mimo-v2.6-flash",
+        .effort = null,
+        .models_json = catalog_json,
+    });
+    try std.testing.expect(app.config.reasoning_effort == null);
+    try std.testing.expect(app.provider().reasoningEffort() == null);
+}

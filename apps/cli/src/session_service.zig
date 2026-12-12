@@ -130,9 +130,11 @@ pub const SessionService = struct {
             .model => |m| m,
             .refused => |outcome| return outcome,
         };
+        const model_changed = !std.mem.eql(u8, resolved, self.app.activeModel());
         self.app.switchModel(resolved) catch |e| {
             return .{ .kind = .err, .ok = false, .data = .{ .err_name = @errorName(e) } };
         };
+        if (model_changed) self.app.clearReasoningEffort();
         self.app.persistLoginSelection();
         return .{ .kind = .model_changed, .ok = true, .data = .{ .model = self.app.activeModel() } };
     }

@@ -55,10 +55,6 @@ pub const Catalog = struct {
         /// 目录是路由的事实,家族表只是离线兜底(issue #112:同一个模型名在不同路由上
         /// 能力不同,名字猜不出来)。
         image_input: ?bool = null,
-        /// 目录声明顶档用的词汇:`capabilities.effort` 里有 "max" 而没有 "xhigh" → 这条路由把
-        /// 最高档叫 max(Anthropic 官方 / Metask 网关 / GLM / Kimi / DeepSeek 的叫法)。内部
-        /// 枚举仍是中立的 `.xhigh`,只有给人看的标签跟着目录走——用户在 picker 里看到的
-        /// 必须是 provider 自己的词。
         effort_vocabulary: EffortVocabulary = .neutral,
         /// `capabilities.endpoints.messages.supported` (#527): whether this
         /// route serves the model on `/v1/messages`. Metask's gateway lists
@@ -335,7 +331,6 @@ fn nonZero(v: ?u64) ?u32 {
 fn effortBlockMask(caps: []const u8) u8 {
     const effort = findObjectField(caps, "effort") orelse return none_withheld;
     var mask: u8 = 0;
-    if (capSupported(effort, "minimal")) mask |= reasoningBit(.minimal);
     if (capSupported(effort, "low")) mask |= reasoningBit(.low);
     if (capSupported(effort, "medium")) mask |= reasoningBit(.medium);
     if (capSupported(effort, "high")) mask |= reasoningBit(.high);
@@ -916,4 +911,14 @@ test "Catalog withholds none for no-choice Metask models (always-on, missing rea
         try std.testing.expectEqual(@as(?types.ReasoningEffort, null), defaultReasoningForMask(entry.reasoning_mask));
     }
     try std.testing.expectEqualSlices(types.ReasoningEffort, &.{.high}, reasoningOptions(catalog.entries.items[5].reasoning_mask, &buf));
+}
+
+test "Catalog non-Metask effortBlockMask ignores minimal-only entry" {
+    var catalog = Catalog.init(std.testing.allocator);
+    defer catalog.deinit();
+    try catalog.loadFromModelsListJson(
+        \\{"data":[{"id":"non-metask-minimal","capabilities":{"effort":{"minimal":{"supported":true},"supported":true}}}]}
+    );
+    var buf: ReasoningOptions = undefined;
+    try std.testing.expectEqual(@as(usize, 0), reasoningOptions(catalog.entries.items[0].reasoning_mask, &buf).len);
 }
