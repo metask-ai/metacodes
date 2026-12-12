@@ -921,10 +921,11 @@ The policy is borrowed for the run or job lifetime. Restoring a conversation
 does not restore feature permission or execute historical graphs; inactive
 host guidance is omitted only from provider projection. C ABI layouts are
 unchanged by these selections and AgentCore Sessions do not implicitly inherit CLI features.
-`metacodes update [--check] [--version X.Y.Z] [--release-base <url>] [--pull]
+`metacodes update [--check] [--version X.Y.Z] [--release-base <url>]
 [--allow-downgrade] [--no-sdk] [--ignore-running] [--json] [--verbose]` brings the install
-the executable belongs to up to date from the source its install record names
-(doc/UPDATE_DESIGN.md).
+the executable belongs to up to date from CloudBase, the default release base for every
+install; a development install is replaced by the release (doc/UPDATE_DESIGN.md §15).
+`--release-base` names another base for one run and is not recorded; `--pull` is refused.
 - **Exit codes:** 0 when it is done or there is nothing to do, 1 when it is
   refused or fails, 2 for a usage error, and 3 with `--check` when an update
   or repair is available.
