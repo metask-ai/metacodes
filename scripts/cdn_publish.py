@@ -19,6 +19,10 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agentcore_contract as contract  # noqa: E402
+from release_common import CutError  # noqa: E402
+
 REPO = "metask-ai/metacodes"
 WORKFLOW = "release.yml"
 ARTIFACT_PREFIX = "metacodes-cdn-"
@@ -803,10 +807,108 @@ def publish(args: argparse.Namespace) -> int:
 def stage(args: argparse.Namespace) -> int:
     installers = {}
     for name in INSTALLERS:
-        installers[name] = (args.repo_root / "scripts" / name).read_bytes()
+        path = args.repo_root / "scripts" / name
+        require_file(path, f"scripts/{name}")
+        installers[name] = path.read_bytes()
     published = args.published or datetime.now(timezone.utc).strftime("%Y-%m-%d")
     stage_bundle(args.version, args.dist, installers, args.out, published)
     print(args.out)
+    return 0
+
+
+def find_cli_archives(dist: Path) -> Tuple[str, Dict[str, Path]]:
+    if not dist.is_dir() or dist.is_symlink():
+        raise PublishError(f"dist is not a directory: {dist}")
+    found: Dict[str, Tuple[str, Path]] = {}
+    entries = sorted(dist.iterdir())
+    for target in ARCHIVE_TARGETS:
+        suffix = ".zip" if target == "x86_64-windows-gnu" else ".tar.gz"
+        pattern = re.compile(rf"^metacodes-(?P<version>[0-9][0-9A-Za-z.+-]*)-{re.escape(target)}{re.escape(suffix)}$")
+        matches = [(match.group("version"), path) for path in entries for match in [pattern.match(path.name)] if match]
+        if not matches:
+            raise PublishError(f"no metacodes archive for {target} in {dist}")
+        if len(matches) > 1:
+            raise PublishError(f"multiple metacodes archives for {target}: {', '.join(path.name for _, path in matches)}")
+        found[target] = matches[0]
+    versions = sorted({version for version, _ in found.values()})
+    if len(versions) != 1:
+        raise PublishError(f"expected one metacodes version in {dist}, found {versions}")
+    return versions[0], {target: path for target, (_, path) in found.items()}
+
+
+def run_script(script: Path, *args: str, label: str) -> None:
+    proc = subprocess.run([sys.executable, str(script), *args], capture_output=True, check=False)
+    if proc.returncode != 0:
+        detail = (
+            proc.stderr.decode("utf-8", errors="replace").strip()
+            or proc.stdout.decode("utf-8", errors="replace").strip()
+            or f"exit {proc.returncode}"
+        )
+        raise PublishError(f"{label} failed: {detail}")
+
+
+def rehearse_bundle(dist: Path, repo_root: Path, work: Path, published: Optional[str] = None) -> Latest:
+    if work.exists() or work.is_symlink():
+        raise PublishError(f"{work} already exists; rehearse into a new directory")
+    coordinate, archives = find_cli_archives(dist)
+    try:
+        base, development = contract.base_of_built(coordinate)
+    except CutError as error:
+        raise PublishError(str(error)) from None
+    validate_version(base)
+    digests: Dict[str, str] = {}
+    for target in ARCHIVE_TARGETS:
+        src_archive = archives[target]
+        src_sidecar = dist / (src_archive.name + ".sha256")
+        require_file(src_archive, src_archive.name)
+        require_file(src_sidecar, src_sidecar.name)
+        digest = sha256_file(src_archive)
+        if src_sidecar.read_bytes() != f"{digest}  {src_archive.name}\n".encode("ascii"):
+            raise PublishError(f"{src_sidecar.name} does not match {src_archive.name}")
+        digests[target] = digest
+    installers: Dict[str, bytes] = {}
+    for name in INSTALLERS:
+        path = repo_root / "scripts" / name
+        require_file(path, f"scripts/{name}")
+        installers[name] = path.read_bytes()
+    cdn_dist = work / "cdn-dist"
+    cdn_dist.mkdir(parents=True)
+    for target in ARCHIVE_TARGETS:
+        src_archive = archives[target]
+        dest_name = archive_name(base, target) if development else src_archive.name
+        shutil.copyfile(src_archive, cdn_dist / dest_name)
+        if development:
+            (cdn_dist / (dest_name + ".sha256")).write_bytes(f"{digests[target]}  {dest_name}\n".encode("ascii"))
+        else:
+            shutil.copyfile(dist / (src_archive.name + ".sha256"), cdn_dist / (dest_name + ".sha256"))
+    scripts_dir = Path(__file__).resolve().parent
+    if not development:
+        published_dir = work / "published"
+        run_script(
+            scripts_dir / "agentcore_release.py",
+            "--repo-root", str(repo_root),
+            "fetch-published-sums",
+            "--out", str(published_dir),
+            "--skip", base,
+            label="fetch-published-sums",
+        )
+        run_script(
+            scripts_dir / "agentcore_release.py",
+            "--repo-root", str(repo_root),
+            "verify-dist",
+            "--product", "metacodes",
+            "--dist", str(cdn_dist),
+            "--published-sums", str(published_dir),
+            label="verify-dist",
+        )
+    run_script(scripts_dir / "release_sums.py", str(cdn_dist), base, label="release_sums")
+    date = published or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    return stage_bundle(base, cdn_dist, installers, work / "cdn", date)
+
+
+def rehearse(args: argparse.Namespace) -> int:
+    rehearse_bundle(args.dist, args.repo_root, args.work, args.published)
+    print(args.work / "cdn")
     return 0
 
 
@@ -819,6 +921,11 @@ def build_parser() -> argparse.ArgumentParser:
     staged.add_argument("--repo-root", required=True, type=Path)
     staged.add_argument("--out", required=True, type=Path)
     staged.add_argument("--published")
+    rehearsed = commands.add_parser("rehearse")
+    rehearsed.add_argument("--dist", required=True, type=Path)
+    rehearsed.add_argument("--repo-root", required=True, type=Path)
+    rehearsed.add_argument("--work", required=True, type=Path)
+    rehearsed.add_argument("--published")
     publishing = commands.add_parser("publish")
     publishing.add_argument("version")
     publishing.add_argument("--dry-run", action="store_true")
@@ -835,6 +942,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         if args.command == "stage":
             return stage(args)
+        if args.command == "rehearse":
+            return rehearse(args)
         return publish(args)
     except (PublishError, OSError) as error:
         print(f"cdn publish: {error}", file=sys.stderr)

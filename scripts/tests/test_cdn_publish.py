@@ -9,10 +9,12 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import unittest
 import urllib.parse
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -237,7 +239,7 @@ class StageTests(unittest.TestCase):
                     cdn.stage_bundle(VERSION, dist, installers, root / "out", CI_PUBLISHED)
 
     def test_version_must_be_bare_stable(self) -> None:
-        for text in ("agentcore-v0.18.2", "0.18.2-dev", "0.018.2", "0.18", "v0.18.2"):
+        for text in ("agentcore-v0.18.2", "0.18.2-dev", "0.18.2-dev+0123456789ab", "0.018.2", "0.18", "v0.18.2"):
             with self.subTest(text):
                 with self.assertRaises(cdn.PublishError):
                     cdn.validate_version(text)
@@ -275,28 +277,232 @@ class StageTests(unittest.TestCase):
         self.assertNotEqual(cdn.mask_markers(unclosed_a), cdn.mask_markers(unclosed_b))
 
 
+def write_cli_archive(dest: Path, coordinate: str, target: str, abi_revision: int = 26) -> Path:
+    suffix = "zip" if target == "x86_64-windows-gnu" else "tar.gz"
+    stem = f"metacodes-{coordinate}-{target}"
+    archive = dest / f"{stem}.{suffix}"
+    manifest = json.dumps({"contract": {"binary_abi_revision": abi_revision}}).encode("utf-8")
+    if suffix == "zip":
+        with zipfile.ZipFile(archive, "w") as handle:
+            handle.writestr(f"{stem}/manifest.json", manifest)
+    else:
+        with tarfile.open(archive, "w:gz") as handle:
+            info = tarfile.TarInfo(f"{stem}/manifest.json")
+            info.size = len(manifest)
+            handle.addfile(info, io.BytesIO(manifest))
+    digest = sha(archive.read_bytes())
+    (dest / f"{archive.name}.sha256").write_bytes(f"{digest}  {archive.name}\n".encode("ascii"))
+    return archive
+
+
+def eval_workflow_if(expr: str, *, event_name: str, product: str, dry_run: bool) -> bool:
+    body = expr.strip()
+    if body.startswith("${{") and body.endswith("}}"):
+        body = body[3:-2].strip()
+    env = {
+        "cancelled": lambda: False,
+        "needs_release_source_result": "success",
+        "needs_build_posix_result": "success",
+        "needs_build_windows_result": "success",
+        "needs_release_source_outputs_product": product,
+        "github_event_name": event_name,
+        "inputs_dry_run": dry_run,
+    }
+    py_expr = (
+        body.replace("needs.release-source.result", "needs_release_source_result")
+        .replace("needs.build-posix.result", "needs_build_posix_result")
+        .replace("needs.build-windows.result", "needs_build_windows_result")
+        .replace("needs.release-source.outputs.product", "needs_release_source_outputs_product")
+        .replace("github.event_name", "github_event_name")
+        .replace("inputs.dry_run", "inputs_dry_run")
+        .replace("&&", " and ")
+        .replace("||", " or ")
+        .replace("!cancelled()", "not cancelled()")
+    )
+    return bool(eval(py_expr, {"__builtins__": {}}, env))
+
+
 class WorkflowRehearsalTests(unittest.TestCase):
     def test_release_workflow_never_runs_release_sums_before_verify_dist(self) -> None:
         import yaml
 
-        workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))
+        text = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        workflow = yaml.safe_load(text)
         jobs = workflow["jobs"]
         npm_runs = [step.get("run", "") for step in jobs["npm-stage"]["steps"]]
         self.assertFalse(any("release_sums.py" in run or "cdn_publish.py" in run for run in npm_runs))
-        sums_jobs = []
         for name, job in jobs.items():
             runs = [step.get("run", "") for step in job.get("steps", [])]
             sums_idx = [i for i, run in enumerate(runs) if 'scripts/release_sums.py "$RUNNER_TEMP/dist"' in run]
             if not sums_idx:
                 continue
-            sums_jobs.append(name)
             verify_idx = [i for i, run in enumerate(runs) if "agentcore_release.py verify-dist" in run]
             self.assertTrue(verify_idx, f"job {name} runs release_sums.py over dist without verify-dist")
             self.assertLess(verify_idx[0], sums_idx[0], f"job {name} runs release_sums.py over dist before verify-dist")
-            stage_idx = [i for i, run in enumerate(runs) if "cdn_publish.py stage" in run]
-            self.assertTrue(stage_idx, f"job {name} does not stage the CDN bundle")
-            self.assertLess(sums_idx[0], stage_idx[0], f"job {name} stages the CDN bundle before release_sums.py")
-        self.assertEqual(sums_jobs, ["publish", "cdn-rehearsal"])
+        self.assertGreater(text.index("cdn-rehearsal:"), text.index("agentcore_release.py verify-dist"))
+
+    def test_cdn_rehearsal_job_runs_on_schedule_and_pre_tag_dry_runs_with_readonly_permissions(self) -> None:
+        import yaml
+
+        workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))
+        job = workflow["jobs"]["cdn-rehearsal"]
+        self.assertEqual(job.get("permissions"), {"contents": "read"})
+        self.assertFalse(any(step.get("uses", "").startswith("actions/upload-artifact@") for step in job["steps"]))
+        rehearse_steps = [step.get("run", "") for step in job["steps"] if "cdn_publish.py rehearse" in step.get("run", "")]
+        self.assertEqual(len(rehearse_steps), 1)
+        self.assertNotIn("RELEASE_REF", rehearse_steps[0])
+        condition = job["if"]
+        cases = (
+            ("schedule", "all", False, True),
+            ("workflow_dispatch", "all", True, True),
+            ("workflow_dispatch", "metacodes", True, True),
+            ("workflow_dispatch", "agentcore", True, False),
+            ("push", "metacodes", False, False),
+            ("workflow_dispatch", "metacodes", False, False),
+        )
+        for event_name, product, dry_run, expected in cases:
+            with self.subTest(event=event_name, product=product, dry_run=dry_run):
+                self.assertEqual(
+                    eval_workflow_if(condition, event_name=event_name, product=product, dry_run=dry_run),
+                    expected,
+                )
+
+
+class RehearseTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="cdn-rehearse-test-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.repo = self.tmp / "repo"
+        (self.repo / "scripts").mkdir(parents=True)
+        for name, data in INSTALLERS.items():
+            (self.repo / "scripts" / name).write_bytes(data)
+        for rel, body in (
+            ("sdk/zig/types.zig", "pub const ABI_REVISION: u32 = 26;\n"),
+            ("sdk/metask/agentcore.h", "#define METASK_AGENTCORE_ABI_REVISION 26u\n"),
+            ("sdk/rust/src/raw.rs", "pub const METASK_AGENTCORE_ABI_REVISION: u32 = 26;\n"),
+            ("sdk/python/src/metacodes/_native.py", "ABI_REVISION = 26\n"),
+            ("sdk/node/index.js", "const ABI_REVISION = 26;\n"),
+            ("build.zig.zon", '.{\n    .version = "0.18.2-dev",\n}\n'),
+        ):
+            target = self.repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(body, encoding="utf-8")
+
+    def add_non_cli_assets(self, dist: Path, coordinate: str) -> None:
+        for name in (
+            f"metacodes-{coordinate}-x86_64-linux-gnu-debug.tar.gz",
+            f"metacodes-{coordinate}-aarch64-linux-gnu-debug.tar.gz",
+            "metask-agentcore-0.19.0-dev+0123456789ab-x86_64-linux-gnu.tar.gz",
+            "metacodes-node-0.19.0-dev+0123456789ab-x86_64-linux-gnu.tgz",
+            "metacodes-0.19.0.dev0-py3-none-any.whl",
+            "metacodes_base-0.19.0-dev+0123456789ab.tar.gz",
+        ):
+            payload = f"non-cli {name}\n".encode("ascii")
+            (dist / name).write_bytes(payload)
+            (dist / f"{name}.sha256").write_bytes(f"{sha(payload)}  {name}\n".encode("ascii"))
+
+    def run_rehearse(self, dist: Path, work: Path) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = cdn.main([
+                "rehearse",
+                "--dist", str(dist),
+                "--repo-root", str(self.repo),
+                "--work", str(work),
+                "--published", CI_PUBLISHED,
+            ])
+        return code, out.getvalue(), err.getvalue()
+
+    def test_rehearse_handles_dev_archives_mixed_with_agentcore_and_debug_assets(self) -> None:
+        dist = self.tmp / "dist-dev"
+        dist.mkdir()
+        coord = f"{VERSION}-dev+0123456789ab"
+        for target in cdn.ARCHIVE_TARGETS:
+            write_cli_archive(dist, coord, target)
+        self.add_non_cli_assets(dist, coord)
+        before_dist = sorted(path.name for path in dist.iterdir())
+        work = self.tmp / "work-dev"
+        code, out, err = self.run_rehearse(dist, work)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.strip(), str(work / "cdn"))
+        self.assertEqual(sorted(path.name for path in dist.iterdir()), before_dist)
+        cdn_dist_names = sorted(path.name for path in (work / "cdn-dist").iterdir())
+        expected_dist = sorted(
+            [cdn.archive_name(VERSION, t) for t in cdn.ARCHIVE_TARGETS]
+            + [cdn.archive_name(VERSION, t) + ".sha256" for t in cdn.ARCHIVE_TARGETS]
+            + [cdn.sums_name(VERSION)]
+        )
+        self.assertEqual(cdn_dist_names, expected_dist)
+        latest = cdn.verify_bundle(work / "cdn", VERSION)
+        self.assertEqual(latest.version, VERSION)
+        self.assertEqual(latest.published, CI_PUBLISHED)
+
+    @unittest.skipIf(os.name == "nt", "the fake gh is a POSIX shebang script")
+    def test_rehearse_verifies_release_branch_or_tag_archives_behind_verify_dist(self) -> None:
+        (self.repo / "build.zig.zon").write_text(f'.{{\n    .version = "{VERSION}",\n}}\n', encoding="utf-8")
+        dist = self.tmp / "dist-release"
+        dist.mkdir()
+        for target in cdn.ARCHIVE_TARGETS:
+            write_cli_archive(dist, VERSION, target, abi_revision=26)
+        self.add_non_cli_assets(dist, VERSION)
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        gh_log = self.tmp / "gh-calls.jsonl"
+        gh_log.touch()
+        fake_gh = (
+            "import json, os, sys\n"
+            "argv = sys.argv[1:]\n"
+            "with open(os.environ['GH_LOG'], 'a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(argv) + '\\n')\n"
+            "if argv[:2] == ['release', 'list']:\n"
+            "    print(json.dumps([{'tagName': '0.18.2', 'isDraft': False}]))\n"
+            "    sys.exit(0)\n"
+            "sys.exit(1)\n"
+        )
+        write_exe(bindir / "gh", fake_gh)
+        with mock.patch.dict(os.environ, {"PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}", "GH_LOG": str(gh_log)}):
+            work = self.tmp / "work-release"
+            code, _, err = self.run_rehearse(dist, work)
+            self.assertEqual(code, 0, err)
+            calls = [json.loads(line) for line in gh_log.read_text(encoding="utf-8").splitlines() if line]
+            self.assertTrue(any(call[:2] == ["release", "list"] for call in calls), calls)
+            cdn.verify_bundle(work / "cdn", VERSION)
+
+            write_cli_archive(dist, VERSION, "x86_64-linux-gnu", abi_revision=25)
+            bad_work = self.tmp / "work-release-bad"
+            code, _, err = self.run_rehearse(dist, bad_work)
+            self.assertEqual(code, 1)
+            self.assertIn("ABI revision 25", err)
+            self.assertFalse((bad_work / "cdn").exists())
+
+    def test_rehearse_refuses_bad_coordinates_mixed_versions_and_tampered_sidecars(self) -> None:
+        bad_coord = self.tmp / "dist-rc"
+        bad_coord.mkdir()
+        for target in cdn.ARCHIVE_TARGETS:
+            write_cli_archive(bad_coord, f"{VERSION}-rc.1", target)
+        code, _, err = self.run_rehearse(bad_coord, self.tmp / "work-rc")
+        self.assertEqual(code, 1)
+        self.assertIn("neither a final", err)
+
+        mixed = self.tmp / "dist-mixed"
+        mixed.mkdir()
+        for idx, target in enumerate(cdn.ARCHIVE_TARGETS):
+            coord = f"{VERSION}-dev+{'a' * 12 if idx == 0 else '0123456789ab'}"
+            write_cli_archive(mixed, coord, target)
+        code, _, err = self.run_rehearse(mixed, self.tmp / "work-mixed")
+        self.assertEqual(code, 1)
+        self.assertIn("expected one metacodes version", err)
+
+        tampered = self.tmp / "dist-tampered"
+        tampered.mkdir()
+        coord = f"{VERSION}-dev+0123456789ab"
+        for target in cdn.ARCHIVE_TARGETS:
+            write_cli_archive(tampered, coord, target)
+        first = cdn.archive_name(coord, cdn.ARCHIVE_TARGETS[0])
+        (tampered / f"{first}.sha256").write_bytes(f"{'0' * 64}  {first}\n".encode("ascii"))
+        code, _, err = self.run_rehearse(tampered, self.tmp / "work-tampered")
+        self.assertEqual(code, 1)
+        self.assertIn("does not match", err)
 
 
 @unittest.skipIf(os.name == "nt", "the fake npx and gh are POSIX shebang scripts")

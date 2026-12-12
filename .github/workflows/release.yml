@@ -788,11 +788,11 @@ jobs:
   cdn-rehearsal:
     name: CDN bundle rehearsal
     needs: [release-source, build-posix, build-windows]
-    if: ${{ !cancelled() && needs.release-source.result == 'success' && needs.build-posix.result == 'success' && needs.build-windows.result == 'success' && needs.release-source.outputs.product == 'metacodes' && github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    if: ${{ !cancelled() && needs.release-source.result == 'success' && needs.build-posix.result == 'success' && needs.build-windows.result == 'success' && needs.release-source.outputs.product != 'agentcore' && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.dry_run)) }}
     timeout-minutes: 20
     runs-on: ubuntu-latest
-    env:
-      RELEASE_PRODUCT: ${{ needs.release-source.outputs.product }}
+    permissions:
+      contents: read
     steps:
       - *checkout-release
       - *check-release-source
@@ -801,16 +801,10 @@ jobs:
           pattern: archives-*
           path: ${{ runner.temp }}/dist
           merge-multiple: true
-      - name: Checksums of the published releases
+      - name: CDN bundle rehearsal (metacodes)
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/agentcore_release.py fetch-published-sums --out "$RUNNER_TEMP/published" --skip "$RELEASE_REF"
-      - name: The deliverables are one consistent release
-        run: python3 scripts/agentcore_release.py verify-dist --product "$RELEASE_PRODUCT" --dist "$RUNNER_TEMP/dist" --published-sums "$RUNNER_TEMP/published"
-      - name: SHA256SUMS over every archive
-        run: python3 scripts/release_sums.py "$RUNNER_TEMP/dist" "$RELEASE_REF"
-      - name: CDN bundle rehearsal (metacodes)
-        run: python3 scripts/cdn_publish.py stage --version "$RELEASE_REF" --dist "$RUNNER_TEMP/dist" --repo-root . --out "$RUNNER_TEMP/cdn"
+        run: python3 scripts/cdn_publish.py rehearse --dist "$RUNNER_TEMP/dist" --repo-root . --work "$RUNNER_TEMP/cdn-rehearsal"
 
   npm:
     name: Publish npm packages
