@@ -1324,3 +1324,90 @@ test "L2 Metask conformance Table 2 + S1-A: E1 to E2 lazy openai_client syncs ca
     const chat_c8 = try sendProviderTurn(app, server);
     try std.testing.expect(chat_c8.jsonField("reasoning_effort") == null);
 }
+
+test "L2 H4: Metask API-key -p on /v1/chat/completions probes catalog, suppresses C5-C8, formats C1, and preserves offline S4 pass-through" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const allocator = case.arena.allocator();
+
+    const bodies = [_][]const u8{
+        CONFORMANCE_TABLE2_MODELS,
+        OPENAI_END_TURN_SSE_T2,
+        OPENAI_END_TURN_SSE_T2,
+        OPENAI_END_TURN_SSE_T2,
+        OPENAI_END_TURN_SSE_T2,
+        OPENAI_END_TURN_SSE_T2,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const messages_url = try allocator.dupeZ(u8, try server.urlOwned(allocator));
+    const origin = cc.app_module.MetaskKeyRoute.gatewayOriginOf(messages_url).?;
+    const chat_url = try std.fmt.allocPrintSentinel(allocator, "{s}/v1/chat/completions", .{origin}, 0);
+
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+
+    const argv = [_][*:0]const u8{ "metacodes", "--base-url", chat_url.ptr, "--model", "mimo-v2.6-flash" };
+    var cfg = try case.config(&argv);
+    cfg.provider_kind = .openai;
+    cfg.provider_profile = "metask";
+    cfg.dialect = .{ .route = .metask };
+    cfg.reasoning_effort = .high;
+    try std.testing.expect(!cfg.metask_oauth_selected);
+
+    const app = try App.init(std.testing.allocator, io_runtime.io(), cfg, "sk-loopback-test-only");
+    defer app.deinit();
+
+    try std.testing.expect(app.openai_client != null);
+    try std.testing.expect(app.openai_client.?.catalog != null);
+    try std.testing.expect(app.openai_client.?.catalog.?.entries.items.len > 0);
+
+    const chat_forbidden = [_][]const u8{ "reasoning", "thinking", "enable_thinking", "reasoning_split", "chat_template_kwargs", "clear_thinking" };
+
+    const c5_req = try sendProviderTurn(app, server);
+    try std.testing.expect(c5_req.jsonField("reasoning_effort") == null);
+    for (chat_forbidden) |key| try std.testing.expect(c5_req.jsonField(key) == null);
+
+    try app.switchModel("minimax-untranslated");
+    try app.setReasoningEffort(.high);
+    const c7_req = try sendProviderTurn(app, server);
+    try std.testing.expect(c7_req.jsonField("reasoning_effort") == null);
+    for (chat_forbidden) |key| try std.testing.expect(c7_req.jsonField(key) == null);
+
+    try app.switchModel("gemini-3.8-flash");
+    try app.setReasoningEffort(.none);
+    const c8_req = try sendProviderTurn(app, server);
+    try std.testing.expect(c8_req.jsonField("reasoning_effort") == null);
+    for (chat_forbidden) |key| try std.testing.expect(c8_req.jsonField(key) == null);
+
+    try app.switchModel("hy4-flash");
+    try app.setReasoningEffort(.xhigh);
+    const c1_xhigh = try sendProviderTurn(app, server);
+    try std.testing.expectEqualStrings("\"xhigh\"", c1_xhigh.jsonField("reasoning_effort") orelse "");
+
+    try app.setReasoningEffort(.none);
+    const c1_none = try sendProviderTurn(app, server);
+    try std.testing.expectEqualStrings("\"none\"", c1_none.jsonField("reasoning_effort") orelse "");
+
+    try case.setEnv("METACODES_NO_PROBE", "1");
+    const offline_bodies = [_][]const u8{OPENAI_END_TURN_SSE_T2};
+    var offline_server = try harness.MockServer.startCassette(&offline_bodies, 0);
+    defer offline_server.stop();
+    const offline_msg_url = try allocator.dupeZ(u8, try offline_server.urlOwned(allocator));
+    const offline_origin = cc.app_module.MetaskKeyRoute.gatewayOriginOf(offline_msg_url).?;
+    const offline_chat_url = try std.fmt.allocPrintSentinel(allocator, "{s}/v1/chat/completions", .{offline_origin}, 0);
+
+    const offline_argv = [_][*:0]const u8{ "metacodes", "--base-url", offline_chat_url.ptr, "--model", "mimo-v2.6-flash" };
+    var offline_cfg = try case.config(&offline_argv);
+    offline_cfg.provider_kind = .openai;
+    offline_cfg.provider_profile = "metask";
+    offline_cfg.dialect = .{ .route = .metask };
+    offline_cfg.reasoning_effort = .high;
+
+    const offline_app = try App.init(std.testing.allocator, io_runtime.io(), offline_cfg, "sk-loopback-test-only");
+    defer offline_app.deinit();
+    try std.testing.expect(offline_app.openai_client.?.catalog == null);
+    const s4_req = try sendProviderTurn(offline_app, offline_server);
+    try std.testing.expectEqualStrings("\"high\"", s4_req.jsonField("reasoning_effort") orelse "");
+}

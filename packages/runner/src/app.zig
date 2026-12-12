@@ -1030,7 +1030,9 @@ pub const App = struct {
         // (no `--provider`) keeps the historical bearer header byte for byte.
         app.api_client.auth_scheme = config.auth_scheme;
         const bound = app.route_state == .bound;
-        if (bound and app.config.dialect.bound() == null and app.config.dialect.request_profile == null and MetaskKeyRoute.of(app.config, app.api_client.base_url) != null) {
+        if (bound and app.config.dialect.bound() == null and app.config.dialect.request_profile == null and
+            (MetaskKeyRoute.of(app.config, app.api_client.base_url) != null or std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask")))
+        {
             app.config.dialect = .{ .route = .metask };
         }
         // The route's declared vendor dialect, like the auth scheme.
@@ -1264,6 +1266,7 @@ pub const App = struct {
                 // The account's key list waits for the `/models` key menu (ensureApiKeyCatalog).
                 app.api_key_catalog_load = .deferred;
                 app.loadModelCatalog(options.models_cache, options.metask_start_listing);
+                app.syncClientCatalogs();
                 app.background_catalogs = options.models_cache;
             } else {
                 @import("metacodes-internal").util.log.debug("catalog", "probeModels skipped (METACODES_NO_PROBE)", .{});
@@ -1271,6 +1274,11 @@ pub const App = struct {
             // CLI --max-tokens 覆盖(仅作用于 anthropic api_client)
             app.api_client.setMaxTokensOverride(config.max_tokens);
             app.api_client.reasoning_effort = config.reasoning_effort;
+        } else if (config.provider_kind == .openai and bound and !metask_session_active and
+            !namedByStartAlias(app.allocator, config.provider_profile) and
+            (app.config.dialect.bound() == .metask or std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask")))
+        {
+            app.loadMetaskChatKeyCatalog(io, api_key, options.models_cache, options.metask_start_listing);
         } else {
             @import("metacodes-internal").util.log.debug("catalog", "probeModels skipped (provider={s})", .{@tagName(config.provider_kind)});
         }
@@ -3086,6 +3094,47 @@ pub const App = struct {
             return;
         };
         app.adoptMetaskKeyModels(app.api_client.base_url, body);
+    }
+
+    fn loadMetaskChatKeyCatalog(app: *App, io: std.Io, api_key: []const u8, use_cache: bool, start_listing: MetaskStartListing) void {
+        const handed: ?[]const u8 = switch (start_listing) {
+            .live => |live| live.body,
+            .kept => |body| body,
+            .not_needed, .failed => null,
+        };
+        if (handed) |body| {
+            app.adoptStartModels(body);
+            app.syncClientCatalogs();
+            return;
+        }
+        if (std.c.getenv("METACODES_NO_PROBE") != null or api_key.len == 0) return;
+        var gw_buf: [1024]u8 = undefined;
+        var msg_buf: [1024]u8 = undefined;
+        const messages_url = if (app.config.base_url) |base_url| blk: {
+            const gateway = metask_listing_mod.requestGateway(&gw_buf, base_url) orelse return;
+            break :blk std.fmt.bufPrint(&msg_buf, "{s}/v1/messages", .{gateway}) catch return;
+        } else metask_listing_mod.keyMessagesUrl(&msg_buf, null) catch return;
+        const key_route: metask_listing_mod.Route = .{ .key = .{ .messages_url = messages_url, .api_key = api_key } };
+        if (use_cache) {
+            if (metask_listing_mod.kept(app.allocator, app.stateRoot(), key_route)) |kept_body| {
+                defer app.allocator.free(kept_body);
+                if (app.api_client.catalog.loadFromModelsListJson(kept_body)) |_| {
+                    app.syncClientCatalogs();
+                    return;
+                } else |_| {
+                    app.api_client.catalog.deinit();
+                    app.api_client.catalog = @import("metacodes-internal").api.catalog.Catalog.init(app.allocator);
+                }
+            }
+        }
+        const body = switch (metask_listing_mod.fetch(app.allocator, io, key_route, metask_listing_mod.LISTING_DEADLINE_MS)) {
+            .body => |b| b,
+            .refused, .failed => return,
+        };
+        defer app.allocator.free(body);
+        app.api_client.catalog.loadFromModelsListJson(body) catch return;
+        if (use_cache) metask_listing_mod.keep(app.allocator, app.stateRoot(), key_route, body);
+        app.syncClientCatalogs();
     }
 
     /// The credential header the Anthropic client's requests carry now
