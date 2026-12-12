@@ -39,6 +39,7 @@ use super::protections::RunSource;
 use super::protections::StallGate;
 
 const SAVED_PAGE: usize = 1000;
+const MAX_GOAL_FILE_BYTES: u64 = 64 * 1024;
 pub const CREDENTIAL_ORIGIN: &str = "from shell";
 
 pub const RUN_STACK_BYTES: usize = 64 * 1024 * 1024;
@@ -760,6 +761,7 @@ pub struct RealKernel {
     next_input: AtomicU64,
     worker: Option<Worker>,
     persisted: bool,
+    goal_cleared: bool,
     journal: RunJournal,
     reopen: Reopen,
     last_constraints: Option<String>,
@@ -816,6 +818,7 @@ impl RealKernel {
             next_input: AtomicU64::new(1),
             worker: None,
             persisted: false,
+            goal_cleared: false,
             journal: RunJournal::Ephemeral,
             reopen: Reopen::Settled,
             last_constraints: None,
@@ -1360,9 +1363,7 @@ impl RealKernel {
             };
             if status == raw::METASK_AGENTCORE_STATUS_OK {
                 initialized = true;
-            } else if status == raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT
-                || status == raw::METASK_AGENTCORE_STATUS_RESOURCE_LIMIT
-            {
+            } else if status == raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT {
                 let detail = buffer_text(&diagnostic);
                 crate::term::console_log::record(|| {
                     format!("ignoring rejected goal.json during resume: {detail}")
@@ -1483,9 +1484,6 @@ impl RealKernel {
             .teamwork()
             .interview()
             .ok_or_else(|| "teamwork interview slot missing".to_string())?;
-        let project_dir = (self.config.persist_transcript && self.journal.run_control())
-            .then(|| self.project_directory())
-            .flatten();
         self.running.store(true, Ordering::SeqCst);
         let api = Shared(self.api);
         let session = Shared(self.session);
@@ -1508,7 +1506,6 @@ impl RealKernel {
                         error.as_mut_ptr(),
                     )
                 };
-                persist_session_goal(api.0, session.0, project_dir.as_deref(), &bridge);
                 let result = check(status, &error)
                     .map(|()| buffer_text(&out))
                     .map_err(|err| err.to_string());
@@ -1610,9 +1607,6 @@ impl RealKernel {
         let constraints =
             super::protections::run_constraints(source, self.journal, self.config.stall_gate);
         self.last_constraints = Some(constraints.clone());
-        let project_dir = (self.config.persist_transcript && self.journal.run_control())
-            .then(|| self.project_directory())
-            .flatten();
         let run_id = self.next_run;
         self.next_run += 1;
         self.running.store(true, Ordering::SeqCst);
@@ -1688,7 +1682,6 @@ impl RealKernel {
                         bridge.note_abandoned(&buffer_text(&out));
                     }
                 }
-                persist_session_goal(api.0, session.0, project_dir.as_deref(), &bridge);
                 let end = if status == raw::METASK_AGENTCORE_STATUS_OK {
                     RunEnd::stopped(
                         stop_reason(result.stop_reason_code),
@@ -1886,6 +1879,7 @@ impl Kernel for RealKernel {
     fn run_finished(&mut self) -> bool {
         if !self.is_running() {
             self.join_worker();
+            self.join_interview();
             self.persist_current_goal();
         }
         self.settle_once()
@@ -2128,6 +2122,7 @@ impl Kernel for RealKernel {
         }
         self.note_abandoned();
         self.persisted = false;
+        self.goal_cleared = false;
         self.config.resume_session_id = None;
         self.rebind_skills();
         Ok(())
@@ -2550,6 +2545,7 @@ impl ReopenSteps for RealKernel {
             *slot = intended;
         }
         self.persisted = false;
+        self.goal_cleared = false;
         Ok(())
     }
 
@@ -2567,7 +2563,6 @@ impl Drop for RealKernel {
         let _ = self.abort_run();
         self.bridge.cancel_pending();
         self.join_worker();
-        self.persist_current_goal();
         if let Some((_, handle)) = self.refresher.take() {
             if handle.is_finished() {
                 let _ = handle.join();
@@ -2584,6 +2579,7 @@ impl Drop for RealKernel {
             }
             let _ = handle.join();
         }
+        self.persist_current_goal();
         let _ = self.destroy_session();
     }
 }
@@ -2821,6 +2817,7 @@ impl RealKernel {
                 self.reopen = Reopen::for_journal(journal);
                 self.note_abandoned();
                 self.persisted = true;
+                self.goal_cleared = false;
                 self.config.resume_session_id = Some(id.clone());
                 if let Ok(mut slot) = self.bridge.session_id.lock() {
                     *slot = Some(id.clone());
@@ -3389,6 +3386,7 @@ impl RealKernel {
                 set.objective = view(objective);
                 let status = unsafe { set_fn(self.session, &set, error.as_mut_ptr()) };
                 check(status, &error)?;
+                self.goal_cleared = false;
             }
             GoalCall::Edit(_) | GoalCall::Budget(_) | GoalCall::Action(_) => {
                 let update_fn = api.update().ok_or_else(|| Self::missing("goal update"))?;
@@ -3424,6 +3422,7 @@ impl RealKernel {
                 let clear_fn = api.clear().ok_or_else(|| Self::missing("goal clear"))?;
                 let status = unsafe { clear_fn(self.session, error.as_mut_ptr()) };
                 check(status, &error)?;
+                self.goal_cleared = true;
             }
         }
         let get_fn = api.get().ok_or_else(|| Self::missing("goal get"))?;
@@ -3458,9 +3457,10 @@ impl RealKernel {
     }
 
     fn load_goal_document(&self, id: &str) -> Option<String> {
+        use std::io::Read;
         let path = self.goal_file_path(id)?;
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
             Err(err) => {
                 crate::term::console_log::record(|| {
@@ -3469,6 +3469,31 @@ impl RealKernel {
                 return None;
             }
         };
+        if let Ok(meta) = file.metadata()
+            && meta.len() > MAX_GOAL_FILE_BYTES
+        {
+            crate::term::console_log::record(|| {
+                format!(
+                    "ignoring oversized goal.json ({} bytes) at {}",
+                    meta.len(),
+                    path.display()
+                )
+            });
+            return None;
+        }
+        let mut bytes = Vec::new();
+        if let Err(err) = file.take(MAX_GOAL_FILE_BYTES + 1).read_to_end(&mut bytes) {
+            crate::term::console_log::record(|| {
+                format!("ignoring unreadable goal.json at {}: {err}", path.display())
+            });
+            return None;
+        }
+        if bytes.len() as u64 > MAX_GOAL_FILE_BYTES {
+            crate::term::console_log::record(|| {
+                format!("ignoring oversized goal.json at {}", path.display())
+            });
+            return None;
+        }
         if bytes.iter().all(u8::is_ascii_whitespace) {
             crate::term::console_log::record(|| {
                 format!("ignoring empty goal.json at {}", path.display())
@@ -3507,7 +3532,7 @@ impl RealKernel {
         let Some(project_dir) = self.project_directory() else {
             return;
         };
-        write_goal_document(&project_dir, &id, document_json);
+        write_goal_document(&project_dir, &id, document_json, self.goal_cleared);
     }
 
     fn persist_current_goal(&self) {
@@ -3518,12 +3543,15 @@ impl RealKernel {
         {
             return;
         }
-        persist_session_goal(
-            self.api,
-            self.session,
-            self.project_directory().as_deref(),
-            &self.bridge,
-        );
+        let Some(get_fn) = self.api.goal().get() else {
+            return;
+        };
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { get_fn(self.session, out.as_mut_ptr(), error.as_mut_ptr()) };
+        if status == raw::METASK_AGENTCORE_STATUS_OK {
+            self.sync_goal_file(&buffer_text(&out));
+        }
     }
 }
 
@@ -3555,7 +3583,7 @@ fn resolve_session_id(
     Some(id.to_string())
 }
 
-fn write_goal_document(project_dir: &Path, id: &str, document_json: &str) {
+fn write_goal_document(project_dir: &Path, id: &str, document_json: &str, allow_unlink: bool) {
     if !valid_session_id(id) {
         return;
     }
@@ -3573,36 +3601,10 @@ fn write_goal_document(project_dir: &Path, id: &str, document_json: &str) {
                 let _ = write_private_file(&path, encoded.as_bytes());
             }
         }
-        Some(serde_json::Value::Null) => {
+        Some(serde_json::Value::Null) if allow_unlink => {
             let _ = std::fs::remove_file(&path);
         }
         _ => {}
-    }
-}
-
-fn persist_session_goal(
-    api: sys::Api,
-    session: *mut raw::metask_agentcore_session,
-    project_dir: Option<&Path>,
-    bridge: &Bridge,
-) {
-    if session.is_null() {
-        return;
-    }
-    let Some(project_dir) = project_dir else {
-        return;
-    };
-    let Some(id) = resolve_session_id(api, session, bridge) else {
-        return;
-    };
-    let Some(get_fn) = api.goal().get() else {
-        return;
-    };
-    let mut out = api.owned_buffer();
-    let mut error = api.owned_buffer();
-    let status = unsafe { get_fn(session, out.as_mut_ptr(), error.as_mut_ptr()) };
-    if status == raw::METASK_AGENTCORE_STATUS_OK {
-        write_goal_document(project_dir, &id, &buffer_text(&out));
     }
 }
 

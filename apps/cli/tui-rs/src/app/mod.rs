@@ -1218,7 +1218,11 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         KernelMsg::RunEnded(end) => run_ended(state, end),
-        KernelMsg::TeamworkInterviewed(outcome) => teamwork::interviewed(state, outcome),
+        KernelMsg::TeamworkInterviewed(outcome) => {
+            let mut fx = teamwork::interviewed(state, outcome);
+            fx.insert(0, Effect::RunFinished);
+            fx
+        }
         KernelMsg::OffersRefreshed { ask, listed } => {
             if !state.offers_awaited.take_answer(ask) {
                 return Vec::new();
