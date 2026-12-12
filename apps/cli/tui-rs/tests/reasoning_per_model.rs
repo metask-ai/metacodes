@@ -2313,3 +2313,260 @@ fn login_respects_default_effort_and_untouched_enter_commits_none() {
         )]
     );
 }
+
+#[test]
+fn gateway_reasoning_control_matches_kernel_parity_t1_through_t11_and_case_sensitivity() {
+    use metacodes_tui::app::model_picker::control_from_gateway_reasoning;
+    use metacodes_tui::app::model_picker::control_highlighted_value;
+    use metacodes_tui::app::model_picker::control_slots;
+
+    let slot_labels = |spec: &metacodes_tui::app::model_picker::Control| -> Vec<String> {
+        control_slots(spec).into_iter().map(|s| s.label).collect()
+    };
+
+    let t1 = control_from_gateway_reasoning(&json!({
+        "supported": true,
+        "translated": true,
+        "efforts": ["low", "high"],
+        "default_effort": "high",
+        "disable": {"supported": true, "status": "supported"}
+    }))
+    .expect("T1");
+    assert_eq!(t1.label, "Reasoning effort");
+    assert_eq!(t1.values, vec!["none", "low", "high"]);
+    assert_eq!(t1.default.as_deref(), Some("high"));
+    assert_eq!(slot_labels(&t1), vec!["none", "low", "high"]);
+    assert_eq!(control_highlighted_value(&t1, None), Some("high"));
+
+    let t2 = control_from_gateway_reasoning(&json!({
+        "supported": true,
+        "translated": true,
+        "efforts": ["low", "high", "max"],
+        "default_effort": "high",
+        "disable": {"supported": true, "status": "supported"}
+    }))
+    .expect("T2");
+    assert_eq!(t2.values, vec!["none", "low", "high", "max"]);
+    assert_eq!(t2.default.as_deref(), Some("high"));
+    assert_eq!(slot_labels(&t2), vec!["none", "low", "high", "max"]);
+    assert_eq!(control_highlighted_value(&t2, None), Some("high"));
+
+    let t3 = control_from_gateway_reasoning(&json!({
+        "supported": true,
+        "translated": true,
+        "efforts": ["low", "high", "max"],
+        "default_effort": "max",
+        "disable": {"supported": false, "status": "unsupported"}
+    }))
+    .expect("T3");
+    assert_eq!(t3.values, vec!["low", "high", "max"]);
+    assert_eq!(t3.default.as_deref(), Some("max"));
+    assert_eq!(slot_labels(&t3), vec!["low", "high", "max"]);
+    assert_eq!(control_highlighted_value(&t3, None), Some("max"));
+
+    let t4_none = control_from_gateway_reasoning(&json!({
+        "supported": true,
+        "translated": true,
+        "efforts": [],
+        "default_effort": "none",
+        "disable": {"supported": true, "status": "supported"}
+    }))
+    .expect("T4 none");
+    assert_eq!(t4_none.label, "Thinking");
+    assert_eq!(t4_none.values, vec!["none", "medium"]);
+    assert_eq!(t4_none.default.as_deref(), Some("none"));
+    assert_eq!(slot_labels(&t4_none), vec!["off", "on"]);
+    assert_eq!(control_highlighted_value(&t4_none, None), Some("none"));
+
+    let t4_med = control_from_gateway_reasoning(&json!({
+        "supported": true,
+        "translated": true,
+        "efforts": [],
+        "default_effort": "medium",
+        "disable": {"supported": true}
+    }))
+    .expect("T4 medium");
+    assert_eq!(t4_med.label, "Thinking");
+    assert_eq!(t4_med.values, vec!["none", "medium"]);
+    assert_eq!(t4_med.default.as_deref(), Some("medium"));
+    assert_eq!(slot_labels(&t4_med), vec!["off", "on"]);
+    assert_eq!(control_highlighted_value(&t4_med, None), Some("medium"));
+
+    for bad_switch_default in ["high", "low", "minimal", "xhigh", "max", "unknown"] {
+        let t4b = control_from_gateway_reasoning(&json!({
+            "supported": true,
+            "translated": true,
+            "efforts": [],
+            "default_effort": bad_switch_default,
+            "disable": {"supported": true}
+        }))
+        .expect("T4b");
+        assert_eq!(t4b.label, "Thinking", "{bad_switch_default}");
+        assert_eq!(t4b.values, vec!["none", "medium"], "{bad_switch_default}");
+        assert_eq!(t4b.default, None, "{bad_switch_default}");
+        assert_eq!(
+            slot_labels(&t4b),
+            vec!["default", "off", "on"],
+            "{bad_switch_default}"
+        );
+        assert_eq!(
+            control_highlighted_value(&t4b, None),
+            None,
+            "{bad_switch_default}"
+        );
+    }
+
+    assert_eq!(
+        control_from_gateway_reasoning(&json!({
+            "supported": true,
+            "translated": true,
+            "efforts": [],
+            "default_effort": "medium",
+            "disable": {"supported": false}
+        })),
+        None
+    );
+
+    assert_eq!(
+        control_from_gateway_reasoning(&serde_json::Value::Null),
+        None
+    );
+    assert_eq!(control_from_gateway_reasoning(&json!({})), None);
+
+    for t7 in [
+        json!({"supported": true, "translated": false, "efforts": ["low", "high"], "disable": {"supported": true}}),
+        json!({"supported": true, "efforts": ["low", "high"], "disable": {"supported": true}}),
+        json!({"supported": false, "translated": true, "efforts": ["low", "high"], "disable": {"supported": true}}),
+        json!({"translated": true, "efforts": ["low", "high"], "disable": {"supported": true}}),
+        json!({"supported": "true", "translated": "true", "efforts": ["low", "high"], "disable": {"supported": true}}),
+    ] {
+        assert_eq!(control_from_gateway_reasoning(&t7), None, "{t7}");
+    }
+
+    let t8_null = control_from_gateway_reasoning(&json!({
+        "supported": true,
+        "translated": true,
+        "disable": {"supported": true}
+    }))
+    .expect("T8 null");
+    assert_eq!(t8_null.label, "Thinking");
+    assert_eq!(t8_null.values, vec!["none"]);
+    assert_eq!(t8_null.default, None);
+    assert_eq!(slot_labels(&t8_null), vec!["default", "off"]);
+    assert_eq!(control_highlighted_value(&t8_null, None), None);
+
+    let t8_none = control_from_gateway_reasoning(&json!({
+        "supported": true,
+        "translated": true,
+        "default_effort": "none",
+        "disable": {"supported": true}
+    }))
+    .expect("T8 none");
+    assert_eq!(t8_none.label, "Thinking");
+    assert_eq!(t8_none.values, vec!["none"]);
+    assert_eq!(t8_none.default.as_deref(), Some("none"));
+    assert_eq!(slot_labels(&t8_none), vec!["default", "off"]);
+    assert_eq!(control_highlighted_value(&t8_none, None), Some("none"));
+
+    assert_eq!(
+        control_from_gateway_reasoning(&json!({
+            "supported": true,
+            "translated": true,
+            "disable": {"supported": false}
+        })),
+        None
+    );
+
+    for t10 in [
+        json!({"supported": true, "translated": true, "efforts": ["low", "high"], "disable": {"supported": true}}),
+        json!({"supported": true, "translated": true, "efforts": ["low", "high"], "default_effort": "medium", "disable": {"supported": true}}),
+    ] {
+        let ctrl = control_from_gateway_reasoning(&t10).expect("T10");
+        assert_eq!(ctrl.values, vec!["none", "low", "high"]);
+        assert_eq!(ctrl.default, None);
+        assert_eq!(slot_labels(&ctrl), vec!["default", "none", "low", "high"]);
+        assert_eq!(control_highlighted_value(&ctrl, None), None);
+    }
+
+    let t11 = control_from_gateway_reasoning(&json!({
+        "supported": true,
+        "translated": true,
+        "efforts": ["minimal", "low", "medium", "high", "xhigh", "max"],
+        "default_effort": "minimal",
+        "disable": {"supported": true}
+    }))
+    .expect("T11");
+    assert_eq!(
+        t11.values,
+        vec!["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(t11.default.as_deref(), Some("minimal"));
+    assert_eq!(
+        slot_labels(&t11),
+        vec!["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(control_highlighted_value(&t11, None), Some("minimal"));
+}
+
+#[test]
+fn gateway_reasoning_control_is_case_sensitive_on_canonical_efforts() {
+    use metacodes_tui::app::model_picker::control_from_gateway_reasoning;
+    use metacodes_tui::app::model_picker::control_highlighted_value;
+    use metacodes_tui::app::model_picker::control_slots;
+
+    let slot_labels = |spec: &metacodes_tui::app::model_picker::Control| -> Vec<String> {
+        control_slots(spec).into_iter().map(|s| s.label).collect()
+    };
+
+    let case_leveled = control_from_gateway_reasoning(&json!({
+        "supported": true,
+        "translated": true,
+        "efforts": ["High", "low", "MEDIUM"],
+        "default_effort": "High",
+        "disable": {"supported": true}
+    }))
+    .expect("case leveled");
+    assert_eq!(case_leveled.values, vec!["none", "low"]);
+    assert_eq!(case_leveled.default, None);
+    assert_eq!(slot_labels(&case_leveled), vec!["default", "none", "low"]);
+    assert_eq!(control_highlighted_value(&case_leveled, None), None);
+
+    let case_default_none = control_from_gateway_reasoning(&json!({
+        "supported": true,
+        "translated": true,
+        "efforts": ["low", "high"],
+        "default_effort": "NONE",
+        "disable": {"supported": true}
+    }))
+    .expect("case NONE");
+    assert_eq!(case_default_none.default, None);
+
+    let case_switch = control_from_gateway_reasoning(&json!({
+        "supported": true,
+        "translated": true,
+        "efforts": [],
+        "default_effort": "NONE",
+        "disable": {"supported": true}
+    }))
+    .expect("case switch NONE");
+    assert_eq!(case_switch.default, None);
+
+    let case_switch_med = control_from_gateway_reasoning(&json!({
+        "supported": true,
+        "translated": true,
+        "efforts": [],
+        "default_effort": "Medium",
+        "disable": {"supported": true}
+    }))
+    .expect("case switch Medium");
+    assert_eq!(case_switch_med.default, None);
+
+    let case_missing = control_from_gateway_reasoning(&json!({
+        "supported": true,
+        "translated": true,
+        "default_effort": "NONE",
+        "disable": {"supported": true}
+    }))
+    .expect("case missing NONE");
+    assert_eq!(case_missing.default, None);
+}

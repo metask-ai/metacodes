@@ -258,18 +258,26 @@ fn device_code_with_a_single_level_completes_at_once_and_a_refusal_changes_nothi
     );
     has(&rows, "ABCD-EFGH");
     assert!(!rows.contains("Address:"));
+    let gateway = serde_json::json!({"data": [
+        {"id": "switch-1", "capabilities": {
+            "endpoints": {"messages": {"supported": true}},
+            "reasoning": {"supported": true, "translated": true, "efforts": ["high"], "default_effort": "high", "disable": {"supported": false}}}}
+    ]})
+    .to_string();
     poll(
         &mut d,
-        &format!(r#"{{"state":"awaiting_completion","transcript":"",{MODELS}}}"#),
+        &format!(
+            r#"{{"state":"awaiting_completion","transcript":"",{MODELS},"models_json":{}}}"#,
+            serde_json::Value::String(gateway)
+        ),
     );
     d.kernel
         .json
         .insert(Slot::LoginComplete, Err("ModelNotOffered".into()));
     key(&mut d, KeyCode::Char('2'));
-    key(&mut d, KeyCode::Char('2'));
     assert_eq!(
         calls(&d, Slot::LoginComplete),
-        vec![r#"{"action":"store","effort":"high","model":"switch-1"}"#.to_string()]
+        vec![r#"{"action":"store","effort":null,"model":"switch-1"}"#.to_string()]
     );
     assert_eq!(
         texts(&d).last().unwrap(),

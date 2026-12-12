@@ -1199,7 +1199,7 @@ pub fn control_slot_index(spec: &Control, choice: Option<&ControlChoice>) -> usi
 }
 
 fn canonical_positive_effort(text: &str) -> Option<&'static str> {
-    match text.to_ascii_lowercase().as_str() {
+    match text {
         "minimal" => Some("minimal"),
         "low" => Some("low"),
         "medium" => Some("medium"),
@@ -1223,15 +1223,11 @@ pub fn control_from_gateway_reasoning(reasoning: &Value) -> Option<Control> {
             if !disable {
                 return None;
             }
-            let default = declared.and_then(|d| {
-                if d.eq_ignore_ascii_case("none") {
-                    Some("none".to_string())
-                } else if canonical_positive_effort(d).is_some() {
-                    Some("medium".to_string())
-                } else {
-                    None
-                }
-            });
+            let default = match declared {
+                Some("none") => Some("none".to_string()),
+                Some("medium") => Some("medium".to_string()),
+                _ => None,
+            };
             Some(Control {
                 id: "reasoning_effort".to_string(),
                 label: "Thinking".to_string(),
@@ -1255,7 +1251,7 @@ pub fn control_from_gateway_reasoning(reasoning: &Value) -> Option<Control> {
                     return None;
                 }
                 let default = declared
-                    .filter(|d| d.eq_ignore_ascii_case("none"))
+                    .filter(|d| *d == "none")
                     .map(|_| "none".to_string());
                 return Some(Control {
                     id: "reasoning_effort".to_string(),
@@ -1271,7 +1267,7 @@ pub fn control_from_gateway_reasoning(reasoning: &Value) -> Option<Control> {
             }
             values.extend(positive);
             let default = declared.and_then(|d| {
-                if d.eq_ignore_ascii_case("none") && disable {
+                if d == "none" && disable {
                     Some("none".to_string())
                 } else {
                     canonical_positive_effort(d)
@@ -1292,7 +1288,7 @@ pub fn control_from_gateway_reasoning(reasoning: &Value) -> Option<Control> {
                 return None;
             }
             let default = declared
-                .filter(|d| d.eq_ignore_ascii_case("none"))
+                .filter(|d| *d == "none")
                 .map(|_| "none".to_string());
             Some(Control {
                 id: "reasoning_effort".to_string(),
