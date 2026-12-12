@@ -4813,6 +4813,29 @@ when the user edited it, and returns `outcome` `started`. A `run_id` that is
 not the pending proposal's is `run_id_mismatch`, no pending proposal
 `no_proposal`, `start` before `interview` `not_interviewed`.
 
+With the `teamwork` preview and `CALLBACK_FLAG_EXTENDED_EVENTS`, a Session
+publishes two additional single-key JSON observations through `on_event`.
+Both have a null RunContext. The payload of `teamwork_snapshot` is the
+`data` of a v1 `teamwork.snapshot` line. The payload of `teamwork_event`
+is the `data` of a v1 `teamwork.event` line, containing a change and the
+complete snapshot after it. A board can redraw from either snapshot.
+The four source-free examples in `sdk/fixtures/agentcore-teamwork-events-v1.jsonl`
+preserve the payload bytes from `tests/fixtures/wire/v1/teamwork.jsonl`.
+
+Interviewer seat changes arrive synchronously on the calling thread, including
+the final transition when settling a proposal. For every approved start,
+including a skipped interview, the Session copies one initial snapshot into
+its queue before starting the worker. Subsequent worker changes enter the same
+FIFO. An idle `poll_events` delivers these copies on its calling thread.
+The queue holds at most 1 MiB of serialized observations per Session. If the
+queue fills or copying fails, the next admitted poll returns `RESOURCE_LIMIT`
+or `OUT_OF_MEMORY` and poisons the Session. The start queues the initial
+snapshot before recording the approved request, persisting the resumable run,
+or creating its worktree. A failure to queue that snapshot fails the start.
+Web and daemon omit both tags from their v1
+journals. The separate persisted `teamwork->snapshot` query retains its
+existing field allowlist.
+
 The seats run on the Session's model, route and credential, its permission
 rules, hooks and sandbox, and are offered their role's tools among the
 Session's built-ins. The Session owns the started run: `snapshot` reads its

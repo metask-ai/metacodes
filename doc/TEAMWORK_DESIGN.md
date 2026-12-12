@@ -613,7 +613,9 @@ worktree 里进行。
 每个未选中的候选生成一条 TinyKG `lesson`(`kg/lesson.zig`):头部 `verdict=failed task=- run=<run id>`,
 `holds_when` 是请求首行,`uncertain` 写 runtime 核验过的事实,`lesson` 写 judge 的理由。runtime
 按 `KgRemember` 对学习轮的同一条准入规则检查:信封可解析、头部与宿主绑定一致、单次至多 4 条,
-通过后才交给 `Deps.pitfalls`。CLI 与 REPL 接到 `App.kg`;KG 不可用时跳过,不影响运行。
+通过后才交给 `Deps.pitfalls`。CLI 与 REPL 通过 `App.kg` 写入。经 ABI 启动时，后台席位通过
+Session 的知识图谱写入，即使这个 Session 还没有执行过普通 Run。后台写入使用独立客户端。
+图谱不可用或写入失败时记录 `lesson not stored`，团队运行继续。
 
 `run.json` 记录每个候选的状态和批准的树。选中后恢复时,worktree 指向选中的候选;在 `candidates`
 阶段崩溃的运行恢复为 `failed(candidates_interrupted)`。快照的 `candidates` 字段(MCP、
