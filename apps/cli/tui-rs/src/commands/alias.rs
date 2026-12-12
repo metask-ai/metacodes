@@ -242,14 +242,20 @@ pub fn used(state: &mut UiState, name: &str, offers: Result<String, String>) -> 
         Err(e) => return danger(state, &format!("'{name}' did not resolve: {e}")),
     };
     match resolve(alias, &offers) {
-        Resolved::Offer(offer) => vec![Effect::SelectOffer(model_picker::Commit {
-            offer_id: offer.offer_id.clone(),
-            revision: offer.revision,
-            display_name: offer.model.clone(),
-            controls: Vec::new(),
-            scope: model_picker::Scope::Session,
-            via: Some(name.to_string()),
-        })],
+        Resolved::Offer(offer) => {
+            let controls = state
+                .remembered_effort_for_offer(offer)
+                .map(|effort| vec![("reasoning_effort".to_string(), effort)])
+                .unwrap_or_default();
+            vec![Effect::SelectOffer(model_picker::Commit {
+                offer_id: offer.offer_id.clone(),
+                revision: offer.revision,
+                display_name: offer.model.clone(),
+                controls,
+                scope: model_picker::Scope::Session,
+                via: Some(name.to_string()),
+            })]
+        }
         Resolved::Failed(why, found) => {
             let mut fx = danger(state, &format!("'{name}' did not resolve: {why}"));
             if why == "AmbiguousSelector" && found.len() > 1 {

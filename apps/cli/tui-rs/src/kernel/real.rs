@@ -777,6 +777,15 @@ pub struct RealKernel {
     problems: super::ConfigProblems,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MetaskOffersAuth {
+    Session,
+    Key {
+        api_key: crate::route::Secret,
+        base_url: Option<String>,
+    },
+}
+
 struct Binding {
     credentials: crate::route::credentials::Credentials,
     file_key_counts: bool,
@@ -1043,28 +1052,75 @@ impl RealKernel {
         self.session_json(call, &request).map(|_| ())
     }
 
+    fn set_session_effort(&self, effort: Option<&str>) -> Result<(), KernelError> {
+        let Some(call) = self.api.session_control().set_reasoning_effort() else {
+            return Ok(());
+        };
+        let body = match effort {
+            Some(level) => serde_json::json!({ "reasoning_effort": level }),
+            None => serde_json::json!({ "reasoning_effort": null }),
+        };
+        self.session_json(call, &body.to_string()).map(|_| ())
+    }
+
     fn apply_route(&mut self) -> Result<(), KernelError> {
         let Some(route) = self.config.route.as_ref() else {
             return Ok(());
         };
         let request = route.set_route_request();
         let effort = route.effort.clone();
+        if effort.is_none() {
+            let _ = self.set_session_effort(None);
+        }
         let call = self
             .api
             .session_control()
             .set_route()
             .ok_or_else(|| Self::missing("set_route"))?;
-        self.session_json(call, request.expose())?;
+        let applied = self.session_json(call, request.expose());
         drop(request);
-        if let Some(effort) = effort
-            && let Some(call) = self.api.session_control().set_reasoning_effort()
-        {
-            let _ = self.session_json(
-                call,
-                &serde_json::json!({ "reasoning_effort": effort }).to_string(),
-            );
-        }
+        applied?;
+        let _ = self.set_session_effort(effort.as_deref());
         Ok(())
+    }
+
+    fn metask_offers_auth(&self) -> Option<MetaskOffersAuth> {
+        use crate::route::Origin;
+        use crate::route::start::METASK;
+        if let Some(route) = self.config.route.as_ref()
+            && route.provider == METASK
+        {
+            return if route.origin == Origin::MetaskSignIn {
+                Some(MetaskOffersAuth::Session)
+            } else if !route.key.is_empty() {
+                Some(MetaskOffersAuth::Key {
+                    api_key: route.key.clone(),
+                    base_url: (!route.base_url.is_empty()).then(|| route.base_url.clone()),
+                })
+            } else {
+                Some(MetaskOffersAuth::Session)
+            };
+        }
+        let binding = self.binding.as_ref()?;
+        if !binding.metask_key_requested && binding.credentials.metask_session().is_some() {
+            return Some(MetaskOffersAuth::Session);
+        }
+        if let Some(found) = binding.credentials.metask_key(binding.file_key_counts) {
+            let base_url = binding
+                .endpoint_override
+                .as_ref()
+                .filter(|(provider, _)| provider == METASK)
+                .map(|(_, url)| url.clone());
+            return Some(MetaskOffersAuth::Key {
+                api_key: found.key,
+                base_url,
+            });
+        }
+        Some(MetaskOffersAuth::Session)
+    }
+
+    fn metask_refresh_request(&self) -> crate::route::Secret {
+        build_metask_refresh_request(self.metask_offers_auth(), SUPPORTS_METASK_LIST_ROUTE)
     }
 
     fn route_for(
@@ -1148,7 +1204,11 @@ impl RealKernel {
         let was_unbound = self.is_unbound();
         let previous = self.config.route.replace(route);
         if let Err(err) = self.apply_route() {
+            let previous_effort = previous.as_ref().and_then(|r| r.effort.clone());
             self.config.route = previous;
+            if let Some(effort) = previous_effort.as_deref() {
+                let _ = self.set_session_effort(Some(effort));
+            }
             return Err(err.to_string());
         }
         if let Some(binding) = &mut self.binding {
@@ -1708,6 +1768,47 @@ impl RealKernel {
 }
 
 pub const SUPPORTS_SESSIONS_DIR: bool = sys::SUPPORTS_SESSIONS_DIR;
+pub const SUPPORTS_METASK_LIST_ROUTE: bool = sys::SUPPORTS_METASK_LIST_ROUTE;
+pub const ABI_REVISION: u32 = sys::ABI_REVISION;
+pub const BUNDLE_VERSION: &str = sys::BUNDLE_VERSION;
+
+fn build_metask_refresh_request(
+    auth: Option<MetaskOffersAuth>,
+    supports_metask_route: bool,
+) -> crate::route::Secret {
+    if !supports_metask_route {
+        return crate::route::Secret::new(OFFERS_REFRESH);
+    }
+    let mut payload = match auth {
+        Some(MetaskOffersAuth::Key { api_key, base_url }) => {
+            let mut metask = serde_json::Map::new();
+            metask.insert("via".into(), serde_json::Value::String("key".into()));
+            metask.insert(
+                "api_key".into(),
+                serde_json::Value::String(api_key.expose().to_string()),
+            );
+            if let Some(url) = base_url.filter(|u| !u.is_empty()) {
+                metask.insert("base_url".into(), serde_json::Value::String(url));
+            }
+            serde_json::json!({
+                "refresh": true,
+                "metask": serde_json::Value::Object(metask),
+            })
+        }
+        Some(MetaskOffersAuth::Session) => serde_json::json!({
+            "refresh": true,
+            "metask": { "via": "session" },
+        }),
+        None => return crate::route::Secret::new(OFFERS_REFRESH),
+    };
+    let secret = crate::route::Secret::new(payload.to_string());
+    if let Some(serde_json::Value::String(key)) =
+        payload.get_mut("metask").and_then(|m| m.get_mut("api_key"))
+    {
+        drop(crate::route::Secret::new(std::mem::take(key)));
+    }
+    secret
+}
 
 fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, KernelError> {
     let state_dir = config.state_dir.display().to_string();
@@ -1849,6 +1950,7 @@ impl Kernel for RealKernel {
         if let Some(mut route) = self.config.route.take() {
             route.base_url = UNBOUND_BASE_URL.to_string();
             route.key = crate::route::Secret::new(UNBOUND_KEY);
+            route.effort = None;
             self.config.route = Some(route);
             let _ = self.apply_route();
             self.config.route = None;
@@ -2243,6 +2345,7 @@ impl Kernel for RealKernel {
         let runtime = Shared(self.runtime.raw);
         let sink = self.bridge.sink.clone();
         let ask = super::OffersAsk(self.offers_asked + 1);
+        let request = self.metask_refresh_request();
         let handle = std::thread::Builder::new()
             .name("agentcore-offers-refresh".into())
             .stack_size(RUN_STACK_BYTES)
@@ -2254,11 +2357,12 @@ impl Kernel for RealKernel {
                 let status = unsafe {
                     call(
                         runtime.0,
-                        view(OFFERS_REFRESH),
+                        view(request.expose()),
                         out.as_mut_ptr(),
                         error.as_mut_ptr(),
                     )
                 };
+                drop(request);
                 let listed = check(status, &error)
                     .map(|()| buffer_text(&out))
                     .map_err(|err| err.to_string());
@@ -2871,12 +2975,23 @@ impl RealKernel {
                     .describe()
                     .ok_or_else(|| Self::missing("describe"))?,
             ),
-            Slot::SetReasoningEffort => self.session_json(
-                control
-                    .set_reasoning_effort()
-                    .ok_or_else(|| Self::missing("set_reasoning_effort"))?,
-                request,
-            ),
+            Slot::SetReasoningEffort => {
+                let out = self.session_json(
+                    control
+                        .set_reasoning_effort()
+                        .ok_or_else(|| Self::missing("set_reasoning_effort"))?,
+                    request,
+                )?;
+                if let Some(route) = self.config.route.as_mut()
+                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&out)
+                {
+                    route.effort = value["reasoning_effort"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+                Ok(out)
+            }
             Slot::SetAdditionalDirectories => self.session_json(
                 control
                     .set_additional_directories()
@@ -3410,5 +3525,61 @@ impl crate::route::catalog::Catalog for RealKernel {
             .list_offers()
             .ok_or_else(|| Self::missing("models list_offers").to_string())?;
         self.runtime_json(call, request).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metask_refresh_request_omits_metask_object_before_abi_32() {
+        let session = build_metask_refresh_request(Some(MetaskOffersAuth::Session), false);
+        assert_eq!(session.expose(), OFFERS_REFRESH);
+
+        let key = build_metask_refresh_request(
+            Some(MetaskOffersAuth::Key {
+                api_key: crate::route::Secret::new("sk-loopback-test-only"),
+                base_url: Some("http://127.0.0.1:9".into()),
+            }),
+            false,
+        );
+        assert_eq!(key.expose(), OFFERS_REFRESH);
+        assert!(!key.expose().contains("sk-loopback-test-only"));
+        assert!(!key.expose().contains("metask"));
+    }
+
+    #[test]
+    fn metask_refresh_request_includes_metask_route_from_abi_32() {
+        let session = build_metask_refresh_request(Some(MetaskOffersAuth::Session), true);
+        let session_json: serde_json::Value =
+            serde_json::from_str(session.expose()).expect("valid json");
+        assert_eq!(
+            session_json,
+            serde_json::json!({"refresh": true, "metask": {"via": "session"}})
+        );
+
+        let key = build_metask_refresh_request(
+            Some(MetaskOffersAuth::Key {
+                api_key: crate::route::Secret::new("sk-loopback-test-only"),
+                base_url: Some("http://127.0.0.1:9".into()),
+            }),
+            true,
+        );
+        let key_json: serde_json::Value = serde_json::from_str(key.expose()).expect("valid json");
+        assert_eq!(
+            key_json,
+            serde_json::json!({
+                "refresh": true,
+                "metask": {
+                    "via": "key",
+                    "api_key": "sk-loopback-test-only",
+                    "base_url": "http://127.0.0.1:9",
+                }
+            })
+        );
+
+        let none = build_metask_refresh_request(None, true);
+        assert_eq!(none.expose(), OFFERS_REFRESH);
     }
 }

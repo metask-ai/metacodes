@@ -237,13 +237,17 @@ pub fn granted(
 
 pub fn rebound(
     state: &mut UiState,
-    _provider: &str,
+    provider: &str,
     outcome: Result<String, String>,
 ) -> Vec<Effect> {
     if let Ok(json) = outcome
         && !json.is_empty()
     {
-        return vec![super::reports::adopt_route(state, &json), Effect::Redraw];
+        let reload = super::reports::adopt_route(state, &json);
+        if !provider.is_empty() {
+            super::reports::adopt_fallback_remembered_effort(state);
+        }
+        return vec![reload, Effect::Redraw];
     }
     Vec::new()
 }

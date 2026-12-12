@@ -937,15 +937,38 @@ impl Kernel for FakeKernel {
                 None => Err("InvalidArgument: session_not_found".into()),
             },
             Call::Goal(goal) => self.goal_call(goal),
-            Call::Json(slot, _) if self.json_queue.get(slot).is_some_and(|q| !q.is_empty()) => self
-                .json_queue
-                .get_mut(slot)
-                .and_then(|q| q.pop_front())
-                .expect("queued reply")
-                .map(Reply::Json),
-            Call::Json(slot, _) => match self.json.get(slot) {
-                Some(Ok(json)) => Ok(Reply::Json(json.clone())),
-                Some(Err(err)) => Err(err.clone()),
+            Call::Json(slot, _) if self.json_queue.get(slot).is_some_and(|q| !q.is_empty()) => {
+                let reply = self
+                    .json_queue
+                    .get_mut(slot)
+                    .and_then(|q| q.pop_front())
+                    .expect("queued reply");
+                if *slot == super::Slot::SetReasoningEffort
+                    && let Ok(out) = &reply
+                    && let Some(route) = self.route.as_mut()
+                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(out)
+                {
+                    route.effort = value["reasoning_effort"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+                reply.map(Reply::Json)
+            }
+            Call::Json(slot, _) => match self.json.get(slot).cloned() {
+                Some(Ok(json)) => {
+                    if *slot == super::Slot::SetReasoningEffort
+                        && let Some(route) = self.route.as_mut()
+                        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&json)
+                    {
+                        route.effort = value["reasoning_effort"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                    }
+                    Ok(Reply::Json(json))
+                }
+                Some(Err(err)) => Err(err),
                 None => Err("Unsupported".into()),
             },
             Call::RunSkill(run) => self
@@ -1089,6 +1112,23 @@ impl Kernel for FakeKernel {
         }
         self.selections.push(commit.clone());
         self.offer_in_use = Some(commit.offer_id.clone());
+        if let Some(route) = self.route.as_mut() {
+            route.offer_id = Some(commit.offer_id.clone());
+            route.effort = commit
+                .controls
+                .iter()
+                .find(|(id, _)| id == "reasoning_effort")
+                .map(|(_, v)| v.clone());
+            if let Some(offers_json) = &self.offers
+                && let Some(offer) = crate::app::model_picker::parse_offers(offers_json)
+                    .into_iter()
+                    .find(|o| o.offer_id == commit.offer_id)
+            {
+                route.provider = offer.provider;
+                route.model = offer.model;
+                route.channel = offer.channel;
+            }
+        }
         self.unbound = None;
         self.preset = None;
         Ok(())
@@ -1097,8 +1137,20 @@ impl Kernel for FakeKernel {
     fn run_finished(&mut self) -> bool {
         self.runs_finished += 1;
         match self.restore_offer.take() {
-            Some(offer) => {
-                self.offer_in_use = Some(offer);
+            Some(offer_id) => {
+                self.offer_in_use = Some(offer_id.clone());
+                if let Some(route) = self.route.as_mut() {
+                    route.offer_id = Some(offer_id.clone());
+                    if let Some(offers_json) = &self.offers
+                        && let Some(offer) = crate::app::model_picker::parse_offers(offers_json)
+                            .into_iter()
+                            .find(|o| o.offer_id == offer_id)
+                    {
+                        route.provider = offer.provider;
+                        route.model = offer.model;
+                        route.channel = offer.channel;
+                    }
+                }
                 true
             }
             None => false,
@@ -1126,6 +1178,22 @@ impl Kernel for FakeKernel {
             model.map(str::to_string),
             effort.map(str::to_string),
         ));
+        if let Some(route) = self.route.as_mut() {
+            route.provider = provider.to_string();
+            if let Some(model) = model {
+                route.model = model.to_string();
+            }
+            route.effort = effort.map(str::to_string);
+            if let Some(offers_json) = &self.offers
+                && let Some(offer) = crate::app::model_picker::parse_offers(offers_json)
+                    .into_iter()
+                    .find(|o| o.provider == route.provider && o.model == route.model)
+            {
+                route.offer_id = Some(offer.offer_id.clone());
+                route.channel = offer.channel;
+                self.offer_in_use = Some(offer.offer_id);
+            }
+        }
         self.unbound = None;
         self.preset = None;
         Ok(())

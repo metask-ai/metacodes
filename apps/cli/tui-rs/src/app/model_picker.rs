@@ -26,11 +26,25 @@ pub struct Offer {
     pub context_window: Option<u64>,
     pub controls: Vec<Control>,
     pub is_default: bool,
+    pub start_candidate: Option<bool>,
 }
 
 impl Offer {
     pub fn key(&self) -> &str {
         self.canonical.as_deref().unwrap_or(&self.model)
+    }
+
+    pub fn is_authoritative_metask(&self) -> bool {
+        self.provider
+            .eq_ignore_ascii_case(crate::route::start::METASK)
+            && self.start_candidate == Some(true)
+    }
+
+    pub fn allows_effort(&self, effort: &str) -> bool {
+        self.controls
+            .iter()
+            .find(|c| c.id == "reasoning_effort")
+            .is_some_and(|c| c.values.iter().any(|v| v.eq_ignore_ascii_case(effort)))
     }
 }
 
@@ -82,10 +96,11 @@ pub fn parse_offers(json: &str) -> Vec<Offer> {
     list.iter()
         .filter_map(|o| {
             let model = text(o, "model")?;
+            let provider = text(o, "provider")?;
             Some(Offer {
                 offer_id: text(o, "offer_id")?,
                 revision: o.get("offer_revision").and_then(Value::as_u64).unwrap_or(0),
-                provider: text(o, "provider")?,
+                provider,
                 channel: text(o, "channel").unwrap_or_default(),
                 display_name: text(o, "display_name").unwrap_or_else(|| model.clone()),
                 canonical: text(o, "canonical_model"),
@@ -98,6 +113,7 @@ pub fn parse_offers(json: &str) -> Vec<Offer> {
                     .and_then(|l| l.get("context_window"))
                     .and_then(Value::as_u64),
                 is_default: o.get("default").and_then(Value::as_bool).unwrap_or(false),
+                start_candidate: o.get("start_candidate").and_then(Value::as_bool),
                 controls: o
                     .get("controls")
                     .and_then(Value::as_array)
@@ -235,9 +251,42 @@ enum Match {
     Scattered,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ModelKey {
+    pub provider: String,
+    pub model: String,
+}
+
+impl ModelKey {
+    pub fn new(provider: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            provider: provider.into(),
+            model: model.into(),
+        }
+    }
+
+    pub fn of(offer: &Offer) -> Self {
+        Self {
+            provider: offer.provider.clone(),
+            model: offer.model.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ControlChoice {
+    Default,
+    Value(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlSlot {
+    pub value: Option<String>,
+    pub label: String,
+}
+
 pub const MAX_FILTER: usize = 64;
 pub const LONG_LIST: usize = 40;
-const LEVELS: [&str; 7] = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Picker {
@@ -255,7 +304,8 @@ pub struct Picker {
     expanded: Option<(String, String)>,
     open_route: Option<String>,
     open_more: Option<String>,
-    intents: BTreeMap<String, String>,
+    choices: BTreeMap<(ModelKey, String), ControlChoice>,
+    initial_current_effort: Option<String>,
     focus_current: bool,
     ready: Option<Vec<String>>,
     pub local_config: Option<String>,
@@ -265,16 +315,25 @@ pub struct Picker {
 
 impl Picker {
     pub fn open(current: Option<String>, effort: Option<&str>) -> Self {
-        let mut picker = Self {
+        Self {
             current,
             page_rows: 10,
             focus_current: true,
+            initial_current_effort: effort.map(str::to_string),
             ..Self::default()
-        };
-        if let Some(level) = effort {
-            picker
-                .intents
-                .insert("reasoning_effort".into(), level.to_string());
+        }
+    }
+
+    pub fn open_with_remembered(
+        current: Option<String>,
+        remembered: &BTreeMap<ModelKey, String>,
+    ) -> Self {
+        let mut picker = Self::open(current, None);
+        for (key, value) in remembered {
+            picker.choices.insert(
+                (key.clone(), "reasoning_effort".to_string()),
+                ControlChoice::Value(value.clone()),
+            );
         }
         picker
     }
@@ -294,6 +353,14 @@ impl Picker {
                         .map(|o| o.offer_id.clone());
                 }
                 self.offers = list;
+                if let Some(effort) = self.initial_current_effort.take()
+                    && let Some(index) = self.current_index()
+                {
+                    let key = ModelKey::of(&self.offers[index]);
+                    self.choices
+                        .entry((key, "reasoning_effort".to_string()))
+                        .or_insert(ControlChoice::Value(effort));
+                }
                 self.settle_status();
             }
             Err(reason) => {
@@ -727,37 +794,18 @@ impl Picker {
     }
 
     pub fn effective_value<'a>(&self, spec: &'a Control) -> Option<&'a str> {
-        if spec.values.is_empty() {
-            return None;
-        }
-        self.wanted_value(spec).or_else(|| declared_default(spec))
+        let offer = self.focused_offer()?;
+        self.highlighted_value(offer, spec)
     }
 
-    fn wanted_value<'a>(&self, spec: &'a Control) -> Option<&'a str> {
-        let wanted = self.intents.get(&spec.id)?;
-        if let Some(found) = spec.values.iter().find(|v| v.eq_ignore_ascii_case(wanted)) {
-            return Some(found.as_str());
-        }
-        if spec.id != "reasoning_effort" {
-            return None;
-        }
-        nearest_level(&spec.values, wanted)
+    fn highlighted_value<'a>(&self, offer: &Offer, spec: &'a Control) -> Option<&'a str> {
+        let key = (ModelKey::of(offer), spec.id.clone());
+        control_highlighted_value(spec, self.choices.get(&key))
     }
 
-    pub fn wanted_instead(&self, spec: &Control) -> Option<&'static str> {
-        let wanted = self.intents.get(&spec.id)?;
-        let shown = self.effective_value(spec)?;
-        if shown.eq_ignore_ascii_case(wanted) {
-            return None;
-        }
-        let level = level_rank(wanted)?;
-        if let Some(shown_level) = level_rank(shown)
-            && top_level(shown_level)
-            && top_level(level)
-        {
-            return None;
-        }
-        Some(LEVELS[level])
+    fn committed_value<'a>(&self, offer: &Offer, spec: &'a Control) -> Option<&'a str> {
+        let key = (ModelKey::of(offer), spec.id.clone());
+        control_committed_value(spec, self.choices.get(&key))
     }
 
     pub fn on_key(&mut self, key: Key) -> Outcome {
@@ -957,41 +1005,29 @@ impl Picker {
     }
 
     fn adjust(&mut self, forward: bool) -> Outcome {
-        let Some(spec) = self
-            .focused_offer()
-            .and_then(|o| first_enumeration(&o.controls))
-            .cloned()
-        else {
+        let Some(offer) = self.focused_offer().cloned() else {
             return Outcome::Ignored;
         };
-        let shown = self.effective_value(&spec);
-        let position = shown.and_then(|v| spec.values.iter().rposition(|c| c == v));
-        let last = spec.values.len() - 1;
-        let unset_first = declared_default(&spec).is_none();
+        let Some(spec) = first_enumeration(&offer.controls).cloned() else {
+            return Outcome::Ignored;
+        };
+        let slots = control_slots(&spec);
+        let key = (ModelKey::of(&offer), spec.id.clone());
+        let current = control_slot_index(&spec, self.choices.get(&key));
+        let last = slots.len().saturating_sub(1);
         let next = if forward {
-            Some(position.map_or(0, |at| (at + 1).min(last)))
+            (current + 1).min(last)
         } else {
-            match position {
-                Some(at) if at > 0 => Some(at - 1),
-                Some(at) if !unset_first => Some(at),
-                _ => None,
-            }
+            current.saturating_sub(1)
         };
-        if next.is_none() && position.is_none() {
+        if next == current {
             return Outcome::Ignored;
         }
-        if next.is_some() && next == position {
-            return Outcome::Ignored;
-        }
-        match next {
-            Some(index) => {
-                self.intents
-                    .insert(spec.id.clone(), spec.values[index].clone());
-            }
-            None => {
-                self.intents.remove(&spec.id);
-            }
-        }
+        let choice = match &slots[next].value {
+            None => ControlChoice::Default,
+            Some(v) => ControlChoice::Value(v.clone()),
+        };
+        self.choices.insert(key, choice);
         Outcome::Redraw
     }
 
@@ -1003,7 +1039,7 @@ impl Picker {
             .controls
             .iter()
             .filter_map(|spec| {
-                self.effective_value(spec)
+                self.committed_value(offer, spec)
                     .map(|v| (spec.id.clone(), v.to_string()))
             })
             .collect();
@@ -1069,46 +1105,216 @@ pub fn declared_default(spec: &Control) -> Option<&str> {
         .map(String::as_str)
 }
 
-fn level_rank(text: &str) -> Option<usize> {
-    if text.eq_ignore_ascii_case("off") {
-        return Some(0);
-    }
-    if text.eq_ignore_ascii_case("med") {
-        return Some(3);
-    }
-    LEVELS.iter().position(|l| text.eq_ignore_ascii_case(l))
+pub fn is_thinking_switch(spec: &Control) -> bool {
+    spec.id == "reasoning_effort"
+        && spec.label.eq_ignore_ascii_case("Thinking")
+        && spec.values.len() == 2
+        && spec.values.iter().any(|v| v.eq_ignore_ascii_case("none"))
+        && spec.values.iter().any(|v| v.eq_ignore_ascii_case("medium"))
 }
 
-fn top_level(rank: usize) -> bool {
-    rank >= 5
+pub fn is_disable_only(spec: &Control) -> bool {
+    spec.id == "reasoning_effort"
+        && spec.values.len() == 1
+        && spec.values[0].eq_ignore_ascii_case("none")
 }
 
-pub fn nearest_level<'a>(allowed: &'a [String], wanted: &str) -> Option<&'a str> {
-    let wanted_rank = level_rank(wanted)?;
-    if top_level(wanted_rank)
-        && let Some(found) = allowed
-            .iter()
-            .find(|c| level_rank(c).is_some_and(top_level))
-    {
-        return Some(found.as_str());
+pub fn has_default_choice(spec: &Control) -> bool {
+    declared_default(spec).is_none() || is_disable_only(spec)
+}
+
+pub fn control_value_label<'a>(spec: &Control, value: &'a str) -> &'a str {
+    if is_thinking_switch(spec) {
+        if value.eq_ignore_ascii_case("none") {
+            return "off";
+        }
+        if value.eq_ignore_ascii_case("medium") {
+            return "on";
+        }
+    } else if is_disable_only(spec) && value.eq_ignore_ascii_case("none") {
+        return "off";
     }
-    let mut best: Option<(&str, usize, usize)> = None;
-    for candidate in allowed {
-        let Some(rank) = level_rank(candidate) else {
-            continue;
-        };
-        let distance = rank.abs_diff(wanted_rank);
-        let better = match best {
-            None => true,
-            Some((_, best_rank, best_distance)) => {
-                distance < best_distance || (distance == best_distance && rank < best_rank)
+    value
+}
+
+pub fn control_slots(spec: &Control) -> Vec<ControlSlot> {
+    if spec.values.is_empty() {
+        return Vec::new();
+    }
+    let mut slots = Vec::with_capacity(spec.values.len() + 1);
+    if has_default_choice(spec) {
+        slots.push(ControlSlot {
+            value: None,
+            label: "default".to_string(),
+        });
+    }
+    for value in &spec.values {
+        slots.push(ControlSlot {
+            value: Some(value.clone()),
+            label: control_value_label(spec, value).to_string(),
+        });
+    }
+    slots
+}
+
+pub fn control_highlighted_value<'a>(
+    spec: &'a Control,
+    choice: Option<&ControlChoice>,
+) -> Option<&'a str> {
+    if spec.values.is_empty() {
+        return None;
+    }
+    match choice {
+        Some(ControlChoice::Default) => {
+            if has_default_choice(spec) {
+                None
+            } else {
+                declared_default(spec)
             }
-        };
-        if better {
-            best = Some((candidate.as_str(), rank, distance));
+        }
+        Some(ControlChoice::Value(wanted)) => spec
+            .values
+            .iter()
+            .find(|v| v.eq_ignore_ascii_case(wanted))
+            .map(String::as_str)
+            .or_else(|| declared_default(spec)),
+        None => declared_default(spec),
+    }
+}
+
+pub fn control_committed_value<'a>(
+    spec: &'a Control,
+    choice: Option<&ControlChoice>,
+) -> Option<&'a str> {
+    if spec.values.is_empty() {
+        return None;
+    }
+    match choice {
+        Some(ControlChoice::Value(wanted)) => spec
+            .values
+            .iter()
+            .find(|v| v.eq_ignore_ascii_case(wanted))
+            .map(String::as_str),
+        Some(ControlChoice::Default) | None => None,
+    }
+}
+
+pub fn control_slot_index(spec: &Control, choice: Option<&ControlChoice>) -> usize {
+    let slots = control_slots(spec);
+    match control_highlighted_value(spec, choice) {
+        None => slots.iter().position(|s| s.value.is_none()).unwrap_or(0),
+        Some(v) => slots
+            .iter()
+            .rposition(|s| {
+                s.value
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(v))
+            })
+            .unwrap_or(0),
+    }
+}
+
+fn canonical_positive_effort(text: &str) -> Option<&'static str> {
+    match text {
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
+pub fn control_from_gateway_reasoning(reasoning: &Value) -> Option<Control> {
+    if reasoning["supported"].as_bool() != Some(true)
+        || reasoning["translated"].as_bool() != Some(true)
+    {
+        return None;
+    }
+    let disable = reasoning["disable"]["supported"].as_bool() == Some(true);
+    let declared = reasoning["default_effort"].as_str();
+    match reasoning.get("efforts").and_then(Value::as_array) {
+        Some(arr) if arr.is_empty() => {
+            if !disable {
+                return None;
+            }
+            let default = match declared {
+                Some("none") => Some("none".to_string()),
+                Some("medium") => Some("medium".to_string()),
+                _ => None,
+            };
+            Some(Control {
+                id: "reasoning_effort".to_string(),
+                label: "Thinking".to_string(),
+                values: vec!["none".to_string(), "medium".to_string()],
+                default,
+                warning: None,
+            })
+        }
+        Some(arr) => {
+            let mut positive: Vec<String> = Vec::new();
+            for item in arr {
+                if let Some(raw) = item.as_str()
+                    && let Some(canon) = canonical_positive_effort(raw)
+                    && !positive.iter().any(|existing| existing == canon)
+                {
+                    positive.push(canon.to_string());
+                }
+            }
+            if positive.is_empty() {
+                if !disable {
+                    return None;
+                }
+                let default = declared
+                    .filter(|d| *d == "none")
+                    .map(|_| "none".to_string());
+                return Some(Control {
+                    id: "reasoning_effort".to_string(),
+                    label: "Thinking".to_string(),
+                    values: vec!["none".to_string()],
+                    default,
+                    warning: None,
+                });
+            }
+            let mut values = Vec::with_capacity(positive.len() + usize::from(disable));
+            if disable {
+                values.push("none".to_string());
+            }
+            values.extend(positive);
+            let default = declared.and_then(|d| {
+                if d == "none" && disable {
+                    Some("none".to_string())
+                } else {
+                    canonical_positive_effort(d)
+                        .filter(|canon| values.iter().any(|v| v == canon))
+                        .map(str::to_string)
+                }
+            });
+            Some(Control {
+                id: "reasoning_effort".to_string(),
+                label: "Reasoning effort".to_string(),
+                values,
+                default,
+                warning: None,
+            })
+        }
+        None => {
+            if !disable {
+                return None;
+            }
+            let default = declared
+                .filter(|d| *d == "none")
+                .map(|_| "none".to_string());
+            Some(Control {
+                id: "reasoning_effort".to_string(),
+                label: "Thinking".to_string(),
+                values: vec!["none".to_string()],
+                default,
+                warning: None,
+            })
         }
     }
-    best.map(|(c, _, _)| c)
 }
 
 fn holds(haystack: &str, needle: &str) -> bool {
