@@ -100,6 +100,7 @@ pub const State = struct {
     }
 
     pub fn stopBackground(self: *State) void {
+        self.abort.abort(.user_ctrl_c);
         if (self.proposal) |proposal| proposal.deps.observer = null;
         self.discardProposal();
         for (self.runs.items) |run| run.stop();
@@ -193,8 +194,16 @@ const Host = struct {
         return of(ctx).session.makeDetachedProvider();
     }
 
-    fn rememberObservation(_: *anyopaque, _: []const u8, _: []const u8) bool {
-        return false;
+    fn rememberObservation(ctx: *anyopaque, text: []const u8, schema_type: []const u8) bool {
+        const host = of(ctx);
+        const kg = host.session.kg orelse return false;
+        const abort = &host.state.abort;
+        var client = kg.cloneForWorker(abort) orelse return false;
+        defer client.deinit();
+        client.setAbort(abort);
+        client.ensureReady();
+        _ = client.remember(.observation, text, schema_type, false) catch return false;
+        return true;
     }
 };
 
@@ -277,6 +286,9 @@ pub fn start(state: *State, request_json: []const u8, failure: *Failure) Error![
         } else .{ .text = draft, .source = proposal.unchangedSource() },
     };
     state.runs.ensureUnusedCapacity(allocator, 1) catch return auth.outOfMemory(failure);
+    if (proposal.cfg.candidates.len != 0) {
+        if (state.host.?.session.kg) |kg| kg.prepareWorkerClients();
+    }
     const sink = if (state.observers) |*observers| &observers.background else null;
     const job = proposal.startObserved(approved, sink) catch |err| {
         state.pending.discardStart(id);
