@@ -927,6 +927,7 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
         Effect::MarkUnbound(why) => kernel.mark_unbound(&why),
         Effect::OpenUrl(url) => super::terminal::open_url(&url),
         Effect::RunFinished => return super::calls::finish_run(kernel),
+        Effect::InterviewFinished => kernel.interview_finished(),
         Effect::RefreshOpenRouter(trigger) => {
             let started = kernel.refresh_openrouter(trigger.when());
             return Some(Event::OpenRouterStarted(trigger, started));

@@ -1879,10 +1879,16 @@ impl Kernel for RealKernel {
     fn run_finished(&mut self) -> bool {
         if !self.is_running() {
             self.join_worker();
-            self.join_interview();
             self.persist_current_goal();
         }
         self.settle_once()
+    }
+
+    fn interview_finished(&mut self) {
+        if !self.is_running() {
+            self.join_interview();
+            self.persist_current_goal();
+        }
     }
 
     fn failure_route(&self) -> Option<crate::app::next_step::Route> {

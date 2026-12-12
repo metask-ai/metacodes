@@ -494,6 +494,7 @@ pub trait Kernel {
     fn run_finished(&mut self) -> bool {
         false
     }
+    fn interview_finished(&mut self) {}
     fn failure_route(&self) -> Option<crate::app::next_step::Route> {
         None
     }

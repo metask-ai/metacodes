@@ -408,10 +408,22 @@ fn goal_json_is_persisted_before_drop_after_turn_and_shell() {
         assert_eq!(on_disk["status"].as_str(), Some("active"));
 
         std::fs::remove_file(&goal_path).expect("remove goal.json before interview check");
+        state.offer_in_use = Some("once-offer".into());
+        state.pending_effort = Some("high".into());
         let fx = metacodes_tui::app::dispatch(
             &mut state,
             Event::Kernel(KernelMsg::TeamworkInterviewed(Ok("{}".into()))),
             Instant::now(),
+        );
+        assert!(
+            !fx.iter()
+                .any(|e| matches!(e, metacodes_tui::app::Effect::RunFinished)),
+            "{fx:?}"
+        );
+        assert!(
+            fx.iter()
+                .any(|e| matches!(e, metacodes_tui::app::Effect::InterviewFinished)),
+            "{fx:?}"
         );
         apply_all(&mut state, fx, &mut first, &mut pending);
         assert!(
@@ -419,6 +431,8 @@ fn goal_json_is_persisted_before_drop_after_turn_and_shell() {
             "goal.json must be persisted after main-thread TeamworkInterviewed before Drop: {}",
             goal_path.display()
         );
+        assert_eq!(state.offer_in_use.as_deref(), Some("once-offer"));
+        assert_eq!(state.pending_effort.as_deref(), Some("high"));
         drop(first);
 
         let (sink, _inbox) = kernel_support::channel_sink();

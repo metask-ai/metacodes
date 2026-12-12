@@ -360,6 +360,7 @@ pub enum Effect {
     MarkUnbound(String),
     OpenUrl(String),
     RunFinished,
+    InterviewFinished,
     AfterFrame(Box<Effect>),
     UpdatePermissionRules {
         places: settings::PermissionPlaces,
@@ -1220,7 +1221,7 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
         KernelMsg::RunEnded(end) => run_ended(state, end),
         KernelMsg::TeamworkInterviewed(outcome) => {
             let mut fx = teamwork::interviewed(state, outcome);
-            fx.insert(0, Effect::RunFinished);
+            fx.insert(0, Effect::InterviewFinished);
             fx
         }
         KernelMsg::OffersRefreshed { ask, listed } => {
