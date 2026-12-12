@@ -24,8 +24,8 @@ powershell -File scripts\install.ps1 -Prefix C:\tools\mc-work -Sdk agentcore-<ve
 .EXAMPLE
 powershell -File scripts\install.ps1 -ReleaseBase https://mirror.example/metacodes/releases metacodes-<version>-x86_64-windows-gnu.zip
 
-Once installed, `metacodes update` brings the install up to date from the
-release mirror its record names (doc/UPDATE_DESIGN.md).
+Once installed, `metacodes update` brings the install up to date from CloudBase
+(doc/UPDATE_DESIGN.md), whatever it was installed from.
 #>
 [CmdletBinding()]
 param(
@@ -44,8 +44,6 @@ param(
     [switch]$NoPath,
     # Let a rerun replace a newer install with this older version.
     [switch]$AllowDowngrade,
-    # The releases mirror the archive came from; the install records it and
-    # `metacodes update` downloads from it (default: the GitHub releases).
     [string]$ReleaseBase,
     # Replace a different version or foreign files at -Prefix.
     [switch]$Force

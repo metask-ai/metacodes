@@ -1,17 +1,10 @@
-//! Where an install's updates come from (doc/UPDATE_DESIGN.md §3): published
-//! releases at the default base or at a mirror, or the checkout that built a
-//! development install. The installer records it in
-//! `etc/metacodes/install.json` as the optional `update_source` member;
-//! `metacodes update` reads it back. Both sides validate it here, so a base
-//! that one of them accepts the other can use.
-
 const std = @import("std");
 
-/// Releases are published here (`release.yml`); `install.sh` downloads from
-/// the same place.
-pub const default_release_base = "https://github.com/metask-ai/metacodes/releases";
+pub const github_release_base = "https://github.com/metask-ai/metacodes/releases";
 
 pub const cloudbase_release_base = "https://metacode.metask-ai.com/metacodes";
+
+pub const default_release_base = cloudbase_release_base;
 
 /// What an install record says about its source. A record without the
 /// member means `.default_release`.
@@ -29,15 +22,6 @@ pub const UpdateSource = union(enum) {
             .default_release => b == .default_release,
             .mirror => |base| b == .mirror and std.mem.eql(u8, base, b.mirror),
             .checkout => |path| b == .checkout and std.mem.eql(u8, path, b.checkout),
-        };
-    }
-
-    /// The release base to download from; null for a checkout.
-    pub fn releaseBase(source: UpdateSource) ?[]const u8 {
-        return switch (source) {
-            .default_release => default_release_base,
-            .mirror => |base| base,
-            .checkout => null,
         };
     }
 };
@@ -142,7 +126,7 @@ test "parseBase: the default, mirrors, and what is refused" {
 
     try testing.expect((try parseBase(arena, default_release_base)) == .default_release);
     try testing.expect((try parseBase(arena, default_release_base ++ "/")) == .default_release);
-    try testing.expectEqualStrings(cloudbase_release_base, (try parseBase(arena, cloudbase_release_base ++ "/")).mirror);
+    try testing.expectEqualStrings(github_release_base, (try parseBase(arena, github_release_base ++ "/")).mirror);
     const mirror = try parseBase(arena, "https://mirror.example/metacodes/releases//");
     try testing.expectEqualStrings("https://mirror.example/metacodes/releases", mirror.mirror);
     try testing.expectEqualStrings("http://127.0.0.1:8123/r", (try parseBase(arena, "http://127.0.0.1:8123/r")).mirror);
@@ -174,6 +158,7 @@ test "Json round-trips every source and rejects a malformed member" {
 
     // A recorded default base is the default, however it was spelled.
     try testing.expect((try (Json{ .kind = "release", .base = default_release_base ++ "/" }).toSource(arena)).? == .default_release);
+    try testing.expect((try (Json{ .kind = "release", .base = github_release_base }).toSource(arena)).?.eql(.{ .mirror = github_release_base }));
     try testing.expect((try (Json{ .kind = "release" }).toSource(arena)) == null);
     try testing.expect((try (Json{ .kind = "release", .base = "http://mirror.example/r" }).toSource(arena)) == null);
     try testing.expect((try (Json{ .kind = "release", .base = "https://m.example/r", .path = "/x" }).toSource(arena)) == null);

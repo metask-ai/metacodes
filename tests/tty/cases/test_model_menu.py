@@ -473,3 +473,199 @@ def test_tty_models_default_omits_reasoning_and_explicit_off_sends_disabled(bin_
     assert "thinking" not in first and "output_config" not in first, first
     second = _SwitchableMock.message_bodies[1]
     assert second.get("thinking") == {"type": "disabled"} and "output_config" not in second, second
+
+
+def test_tty_models_conformance_table4_c1_c3_c5_c7_and_s1a(bin_path):
+    class _ConformanceMock(http.server.BaseHTTPRequestHandler):
+        message_bodies = []
+        lock = threading.Lock()
+
+        def log_message(self, fmt, *args):  # noqa: D401
+            return
+
+        def _send_json(self, obj):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802
+            if self.path == "/api/v1/keys?page=1&page_size=100":
+                self._send_json({
+                    "code": 0,
+                    "message": "success",
+                    "data": {"items": [{"id": 1, "name": "Conf key", "key": KEY_DEV, "status": "active"}]},
+                })
+                return
+            if self.path == "/v1/models":
+                self._send_json({
+                    "data": [
+                        {
+                            "id": "hy4-flash",
+                            "max_tokens": 8192,
+                            "max_input_tokens": 200000,
+                            "capabilities": {
+                                "endpoints": {"messages": {"supported": True}},
+                                "reasoning": {
+                                    "supported": True,
+                                    "translated": True,
+                                    "disable": {"supported": True},
+                                    "efforts": ["low", "high"],
+                                },
+                            },
+                        },
+                        {
+                            "id": "mimo-v2.6-pro",
+                            "max_tokens": 8192,
+                            "max_input_tokens": 200000,
+                            "capabilities": {
+                                "endpoints": {"messages": {"supported": True}},
+                                "reasoning": {
+                                    "supported": True,
+                                    "translated": True,
+                                    "disable": {"supported": True},
+                                    "efforts": [],
+                                },
+                                "thinking": {
+                                    "supported": True,
+                                    "types": {"enabled": {"supported": True}, "adaptive": {"supported": False}},
+                                },
+                            },
+                        },
+                        {
+                            "id": "mimo-v2.6-flash",
+                            "max_tokens": 8192,
+                            "max_input_tokens": 200000,
+                            "capabilities": {
+                                "endpoints": {"messages": {"supported": True}},
+                                "reasoning": {
+                                    "supported": True,
+                                    "translated": True,
+                                    "disable": {"supported": False},
+                                    "efforts": [],
+                                },
+                            },
+                        },
+                        {
+                            "id": "minimax-untranslated",
+                            "max_tokens": 8192,
+                            "max_input_tokens": 200000,
+                            "capabilities": {
+                                "endpoints": {"messages": {"supported": True}},
+                                "reasoning": {
+                                    "supported": True,
+                                    "translated": False,
+                                    "disable": {"supported": True},
+                                    "efforts": ["low", "high"],
+                                },
+                            },
+                        },
+                    ],
+                })
+                return
+            self.send_error(404)
+
+        def do_POST(self):  # noqa: N802
+            if self.path != "/v1/messages":
+                self.send_error(404)
+                return
+            length = int(self.headers.get("content-length", "0") or "0")
+            body = self.rfile.read(length).decode("utf-8", "replace")
+            with self.lock:
+                self.message_bodies.append(json.loads(body))
+                reply_num = len(self.message_bodies)
+            sse = (
+                f'data: {{"type":"message_start","message":{{"id":"msg_cf_{reply_num}","type":"message","role":"assistant","model":"x","content":[],"stop_reason":null,"stop_sequence":null,"usage":{{"input_tokens":1,"output_tokens":1}}}}}}\n\n'
+                'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+                f'data: {{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"conf-reply-{reply_num}"}}}}\n\n'
+                'data: {"type":"content_block_stop","index":0}\n\n'
+                'data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}\n\n'
+                'data: {"type":"message_stop"}\n\n'
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(sse)))
+            self.end_headers()
+            self.wfile.write(sse)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ConformanceMock)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base_url = f"http://127.0.0.1:{server.server_port}/v1/messages"
+    env = {"METACODES_NO_PROBE": None, "METACODE_API_KEYS_URL": _keys_endpoint(base_url)}
+    try:
+        run(
+            bin_path,
+            [
+                READY,
+                "type:/models", wait_for("Conf key"), "key:enter",
+                wait_for("mimo-v2.6-pro"), "key:down", "key:enter",
+                wait_for("Reasoning effort"), "key:down", "key:down", "key:enter",
+                READY, "type:c3on", "key:enter", wait_for("conf-reply-1"),
+            ],
+            base_url=base_url, env=env, startup_drain=1.2, per_key_drain=0.08,
+        )
+        run(
+            bin_path,
+            [
+                READY,
+                "type:/models", wait_for("Conf key"), "key:enter",
+                wait_for("mimo-v2.6-pro"), "key:down", "key:enter",
+                wait_for("Reasoning effort"), "key:down", "key:enter",
+                READY, "type:c3off", "key:enter", wait_for("conf-reply-2"),
+            ],
+            base_url=base_url, env=env, startup_drain=1.2, per_key_drain=0.08,
+        )
+        run(
+            bin_path,
+            [
+                READY,
+                "type:/models", wait_for("Conf key"), "key:enter",
+                wait_for("hy4-flash"), "key:enter",
+                wait_for("Reasoning effort"), "key:down", "key:down", "key:enter",
+                READY, "type:c1low", "key:enter", wait_for("conf-reply-3"),
+                READY, "type:/model use mimo-v2.6-pro", "key:enter", wait_for("switched to mimo-v2.6-pro"),
+                READY, "type:s1a", "key:enter", wait_for("conf-reply-4"),
+                READY, "type:/model use mimo-v2.6-flash", "key:enter", wait_for("switched to mimo-v2.6-flash"),
+                READY, "type:c5", "key:enter", wait_for("conf-reply-5"),
+                READY, "type:/model use minimax-untranslated", "key:enter", wait_for("switched to minimax-untranslated"),
+                READY, "type:c7", "key:enter", wait_for("conf-reply-6"),
+            ],
+            base_url=base_url, env=env, startup_drain=1.2, per_key_drain=0.08,
+        )
+        run(
+            bin_path,
+            [READY, "type:c5high", "key:enter", wait_for("conf-reply-7")],
+            base_url=base_url, env=env,
+            extra_args=["--model", "mimo-v2.6-flash", "--reasoning-effort", "high"],
+            startup_drain=1.2, per_key_drain=0.08,
+        )
+        run(
+            bin_path,
+            [READY, "type:c7none", "key:enter", wait_for("conf-reply-8")],
+            base_url=base_url, env=env,
+            extra_args=["--model", "minimax-untranslated", "--reasoning-effort", "none"],
+            startup_drain=1.2, per_key_drain=0.08,
+        )
+        run(
+            bin_path,
+            [READY, "type:c7high", "key:enter", wait_for("conf-reply-9")],
+            base_url=base_url, env=env,
+            extra_args=["--model", "minimax-untranslated", "--reasoning-effort", "high"],
+            startup_drain=1.2, per_key_drain=0.08,
+        )
+    finally:
+        server.shutdown()
+
+    assert len(_ConformanceMock.message_bodies) == 9, len(_ConformanceMock.message_bodies)
+    c3_on, c3_off, c1_low, s1a_c3, c5_req, c7_req, c5_high, c7_none, c7_high = _ConformanceMock.message_bodies
+    assert c3_on.get("model") == "mimo-v2.6-pro" and c3_on.get("thinking") == {"type": "adaptive"} and c3_on.get("output_config") == {"effort": "medium"}, c3_on
+    assert c3_off.get("model") == "mimo-v2.6-pro" and c3_off.get("thinking") == {"type": "disabled"} and "output_config" not in c3_off, c3_off
+    assert c1_low.get("model") == "hy4-flash" and c1_low.get("thinking") == {"type": "adaptive"} and c1_low.get("output_config") == {"effort": "low"}, c1_low
+    assert s1a_c3.get("model") == "mimo-v2.6-pro" and "thinking" not in s1a_c3 and "output_config" not in s1a_c3, s1a_c3
+    assert c5_req.get("model") == "mimo-v2.6-flash" and "thinking" not in c5_req and "output_config" not in c5_req, c5_req
+    assert c7_req.get("model") == "minimax-untranslated" and "thinking" not in c7_req and "output_config" not in c7_req, c7_req
+    assert c5_high.get("model") == "mimo-v2.6-flash" and "thinking" not in c5_high and "output_config" not in c5_high, c5_high
+    assert c7_none.get("model") == "minimax-untranslated" and "thinking" not in c7_none and "output_config" not in c7_none, c7_none
+    assert c7_high.get("model") == "minimax-untranslated" and "thinking" not in c7_high and "output_config" not in c7_high, c7_high

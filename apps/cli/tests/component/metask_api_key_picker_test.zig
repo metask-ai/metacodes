@@ -792,6 +792,253 @@ test "L2 metask api-key route: /effort with no catalog entry for the route takes
     try std.testing.expectEqual(core.types_mod.ReasoningEffort.high, app.config.reasoning_effort.?);
 }
 
+test "L2 H6: switching to a different model clears stale effort before persisting auth.json and bindMetaskSession clears null effort" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const allocator = case.arena.allocator();
+
+    const catalog_json =
+        \\{"object":"list","data":[
+        \\ {"id":"hy4-flash","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true}}}},
+        \\ {"id":"mimo-v2.6-flash","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":false}}}}
+        \\]}
+    ;
+    const bodies = [_][]const u8{ catalog_json, END_TURN_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const messages_url = try allocator.dupeZ(u8, try server.urlOwned(allocator));
+    const gateway_origin = messages_url[0 .. messages_url.len - "/v1/messages".len];
+
+    const argv = [_][*:0]const u8{ "metacodes", "--base-url", messages_url.ptr, "--model", "hy4-flash" };
+    const config = try case.config(&argv);
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(std.testing.allocator, io_runtime.io(), config, SESSION_KEY);
+    defer app.deinit();
+
+    try app.setReasoningEffort(.high);
+    try std.testing.expectEqual(core.types_mod.ReasoningEffort.high, app.config.reasoning_effort.?);
+
+    var svc = cc.session_service.SessionService.init(app);
+    const switched = svc.setModel(allocator, "mimo-v2.6-flash");
+    try std.testing.expect(switched.ok);
+    try std.testing.expect(app.config.reasoning_effort == null);
+
+    var stored = try core.core_auth.loadDefault(allocator, case.root);
+    defer stored.deinit(allocator);
+    try std.testing.expectEqualStrings("mimo-v2.6-flash", stored.selected_model.?);
+    try std.testing.expect(stored.reasoning_effort == null);
+
+    try app.setReasoningEffort(.high);
+    try std.testing.expectEqual(core.types_mod.ReasoningEffort.high, app.config.reasoning_effort.?);
+    const token_json = try std.fmt.allocPrint(allocator,
+        \\{{"access_token":"at-h6","refresh_token":"rt-h6","token_type":"bearer","expires_in":3600,"gateway_url":"{s}","models_url":"{s}/v1/models","scope":"read model:invoke"}}
+    , .{ gateway_origin, gateway_origin });
+    try core.api_provider_login.importTokenResponse(std.testing.allocator, case.root, core.provider_ids.Slug.lit("metask"), token_json, null, null);
+    try app.bindMetaskSession(.{
+        .gateway = gateway_origin,
+        .model = "mimo-v2.6-flash",
+        .effort = null,
+        .models_json = catalog_json,
+    });
+    try std.testing.expect(app.config.reasoning_effort == null);
+    try std.testing.expect(app.provider().reasoningEffort() == null);
+}
+
+test "L2 Finding 2A: refused /model use does not apply staged effort or mutate auth.json" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const allocator = case.arena.allocator();
+
+    const catalog_json =
+        \\{"object":"list","data":[
+        \\ {"id":"hy4-flash","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true}}}}
+        \\]}
+    ;
+    const bodies = [_][]const u8{ catalog_json, END_TURN_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const messages_url = try allocator.dupeZ(u8, try server.urlOwned(allocator));
+
+    const argv = [_][*:0]const u8{ "metacodes", "--base-url", messages_url.ptr, "--model", "hy4-flash" };
+    const config = try case.config(&argv);
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(std.testing.allocator, io_runtime.io(), config, SESSION_KEY);
+    defer app.deinit();
+
+    try app.setReasoningEffort(.high);
+    app.persistLoginSelection();
+    cc.repl_loop.stageModelsPickerEffort(app, 0, 1);
+
+    try cc.repl_loop.handleModel(app, allocator, "use nonexistent-model");
+
+    try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
+    var stored = try core.core_auth.loadDefault(allocator, case.root);
+    defer stored.deinit(allocator);
+    try std.testing.expectEqualStrings("hy4-flash", stored.selected_model.?);
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), stored.reasoning_effort);
+
+    cc.repl_loop.stageModelsPickerEffort(app, 1, 0);
+    try cc.repl_loop.handleModel(app, allocator, "use deepseek-v4-pro");
+    try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
+    try std.testing.expectEqual(cc.app_module.ModelsPickerEffort.none, app.models_picker_chosen_effort);
+}
+
+test "L2 Finding 2B: zero-choice /models pick keeps active effort intact when switch is refused or fails" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const allocator = case.arena.allocator();
+
+    const catalog_json =
+        \\{"object":"list","data":[
+        \\ {"id":"hy4-flash","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true}}}},
+        \\ {"id":"mimo-v2.6-flash","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":false}}}}
+        \\]}
+    ;
+    const bodies = [_][]const u8{ catalog_json, END_TURN_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const messages_url = try allocator.dupeZ(u8, try server.urlOwned(allocator));
+
+    const argv = [_][*:0]const u8{ "metacodes", "--base-url", messages_url.ptr, "--model", "hy4-flash" };
+    const config = try case.config(&argv);
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(std.testing.allocator, io_runtime.io(), config, SESSION_KEY);
+    defer app.deinit();
+
+    try app.setReasoningEffort(.high);
+    app.persistLoginSelection();
+    cc.repl_loop.stageModelsPickerEffort(app, 1, 0);
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
+
+    try cc.repl_loop.handleModel(app, allocator, "use nonexistent-model");
+
+    try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
+    var stored = try core.core_auth.loadDefault(allocator, case.root);
+    defer stored.deinit(allocator);
+    try std.testing.expectEqualStrings("hy4-flash", stored.selected_model.?);
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), stored.reasoning_effort);
+
+    cc.repl_loop.stageModelsPickerEffort(app, 1, 0);
+    try cc.repl_loop.handleModel(app, allocator, "use deepseek-v4-pro");
+    try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
+    try std.testing.expectEqual(cc.app_module.ModelsPickerEffort.none, app.models_picker_chosen_effort);
+}
+
+test "L2 Finding 2 stale flag: empty /model use consumes staged effort before returning" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const allocator = case.arena.allocator();
+
+    const catalog_json =
+        \\{"object":"list","data":[
+        \\ {"id":"hy4-flash","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true}}}}
+        \\]}
+    ;
+    const bodies = [_][]const u8{ catalog_json, END_TURN_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const messages_url = try allocator.dupeZ(u8, try server.urlOwned(allocator));
+
+    const argv = [_][*:0]const u8{ "metacodes", "--base-url", messages_url.ptr, "--model", "hy4-flash" };
+    const config = try case.config(&argv);
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(std.testing.allocator, io_runtime.io(), config, SESSION_KEY);
+    defer app.deinit();
+
+    try app.setReasoningEffort(.high);
+    app.persistLoginSelection();
+    cc.repl_loop.stageModelsPickerEffort(app, 0, 1);
+
+    try cc.repl_loop.handleModel(app, allocator, "use ");
+    try std.testing.expectEqual(cc.app_module.ModelsPickerEffort.none, app.models_picker_chosen_effort);
+    try cc.repl_loop.handleModel(app, allocator, "use hy4-flash");
+
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
+}
+
+test "L2 Finding 2 confirmed switch: staged effort pick and zero-choice clear apply and persist auth.json" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const allocator = case.arena.allocator();
+
+    const catalog_json =
+        \\{"object":"list","data":[
+        \\ {"id":"hy4-flash","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true}}}},
+        \\ {"id":"mimo-v2.6-flash","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":false}}}}
+        \\]}
+    ;
+    const bodies = [_][]const u8{ catalog_json, END_TURN_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const messages_url = try allocator.dupeZ(u8, try server.urlOwned(allocator));
+
+    const argv = [_][*:0]const u8{ "metacodes", "--base-url", messages_url.ptr, "--model", "hy4-flash" };
+    const config = try case.config(&argv);
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(std.testing.allocator, io_runtime.io(), config, SESSION_KEY);
+    defer app.deinit();
+
+    try app.setReasoningEffort(.high);
+    app.persistLoginSelection();
+    cc.repl_loop.stageModelsPickerEffort(app, 0, 2);
+    try cc.repl_loop.handleModel(app, allocator, "use hy4-flash");
+    try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .low), app.config.reasoning_effort);
+    {
+        var stored = try core.core_auth.loadDefault(allocator, case.root);
+        defer stored.deinit(allocator);
+        try std.testing.expectEqualStrings("hy4-flash", stored.selected_model.?);
+        try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .low), stored.reasoning_effort);
+    }
+
+    cc.repl_loop.stageModelsPickerEffort(app, 1, 0);
+    try cc.repl_loop.handleModel(app, allocator, "use mimo-v2.6-flash");
+    try std.testing.expectEqualStrings("mimo-v2.6-flash", app.activeModel());
+    try std.testing.expect(app.config.reasoning_effort == null);
+    {
+        var stored = try core.core_auth.loadDefault(allocator, case.root);
+        defer stored.deinit(allocator);
+        try std.testing.expectEqualStrings("mimo-v2.6-flash", stored.selected_model.?);
+        try std.testing.expect(stored.reasoning_effort == null);
+    }
+
+    try app.api_client.catalog.loadFromModelsListJson(
+        \\{"object":"list","data":[{"id":"proxy-only-model","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"translated":true,"efforts":["low","high"],"disable":{"supported":true}}}}]}
+    );
+    cc.repl_loop.stageModelsPickerEffort(app, 0, 2);
+    try cc.repl_loop.handleModel(app, allocator, "use proxy-only-model");
+    try std.testing.expectEqualStrings("proxy-only-model", app.activeModel());
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .low), app.config.reasoning_effort);
+    {
+        var stored = try core.core_auth.loadDefault(allocator, case.root);
+        defer stored.deinit(allocator);
+        try std.testing.expectEqualStrings("proxy-only-model", stored.selected_model.?);
+        try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .low), stored.reasoning_effort);
+    }
+}
+
 fn sendOneTurnWithSkills(app: *App, server: *harness.MockServer) !harness.CapturedRequest {
     const messages = [_]core.types_mod.ApiMessage{.{
         .role = .user,
@@ -897,4 +1144,271 @@ test "L2 metask api-key route: App.initWithOptions does not bind metask dialect 
     defer custom_app.deinit();
     try std.testing.expect(custom_app.config.dialect.bound() == null);
     try std.testing.expect(custom_app.api_client.declared_dialect.bound() == null);
+}
+
+const CONFORMANCE_TABLE2_MODELS =
+    \\{"object":"list","data":[
+    \\ {"id":"hy4-flash","max_input_tokens":1048576,"max_tokens":65536,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+    \\   "reasoning":{"supported":true,"translated":true,"efforts":["minimal","low","medium","high","xhigh","max"],"default_effort":"high","disable":{"supported":true,"status":"supported"}}}},
+    \\ {"id":"glm-5.3-flash","max_input_tokens":1048576,"max_tokens":131072,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+    \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high","max"],"default_effort":"max","disable":{"supported":false,"status":"unsupported"}}}},
+    \\ {"id":"mimo-v2.6-flash","max_input_tokens":1048576,"max_tokens":65536,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+    \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":false}}}},
+    \\ {"id":"minimax-untranslated","max_input_tokens":1048576,"max_tokens":65536,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+    \\   "reasoning":{"supported":true,"translated":false,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true}}}},
+    \\ {"id":"gemini-3.8-flash","max_input_tokens":1048576,"max_tokens":65536,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}}}}
+    \\]}
+;
+
+const OPENAI_END_TURN_SSE_T2 =
+    "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"x\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n" ++
+    "data: {\"id\":\"chatcmpl_1\",\"object\":\"chat.completion.chunk\",\"model\":\"x\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" ++
+    "data: [DONE]\n\n";
+
+fn writeAuthJson(case: *Case, json_body: []const u8) !void {
+    try case.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = json_body });
+}
+
+fn sendProviderTurn(app: *App, server: *harness.MockServer) !harness.CapturedRequest {
+    const messages = [_]core.types_mod.ApiMessage{.{
+        .role = .user,
+        .content = &[_]core.types_mod.ApiContent{.{ .text = "ping" }},
+    }};
+    var resp = try app.provider().sendStream(&messages, null, null, null, null, null, "");
+    defer resp.deinit();
+    while (true) {
+        const maybe = resp.next() catch break;
+        const event = maybe orelse break;
+        switch (event) {
+            .text => |t| app.allocator.free(t),
+            .done => break,
+            else => {},
+        }
+    }
+    return server.lastRequest() orelse error.NoRequestCaptured;
+}
+
+test "L2 Metask conformance Table 2: applyStoredLoginSelection does not bleed effort across explicit --model and suppresses legacy C5/C7" {
+    const routing = @import("metacodes-runner").routing;
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const allocator = case.arena.allocator();
+
+    const stored_cases = [_]struct {
+        auth_json: []const u8,
+        explicit_model: ?[*:0]const u8,
+        want_thinking: ?[]const u8,
+        want_output: ?[]const u8,
+    }{
+        .{ .auth_json = "{\"selected_model\":\"hy4-flash\",\"reasoning_effort\":\"none\"}", .explicit_model = "glm-5.3-flash", .want_thinking = null, .want_output = null },
+        .{ .auth_json = "{\"selected_model\":\"hy4-flash\",\"reasoning_effort\":\"xhigh\"}", .explicit_model = "glm-5.3-flash", .want_thinking = null, .want_output = null },
+        .{ .auth_json = "{\"selected_model\":\"hy4-flash\",\"reasoning_effort\":\"none\"}", .explicit_model = "gemini-3.8-flash", .want_thinking = null, .want_output = null },
+        .{ .auth_json = "{\"selected_model\":\"hy4-flash\",\"reasoning_effort\":\"none\"}", .explicit_model = "hy4-flash", .want_thinking = "{\"type\":\"disabled\"}", .want_output = null },
+        .{ .auth_json = "{\"selected_model\":\"hy4-flash\",\"reasoning_effort\":\"xhigh\"}", .explicit_model = "hy4-flash", .want_thinking = "{\"type\":\"adaptive\"}", .want_output = "{\"effort\":\"xhigh\"}" },
+        .{ .auth_json = "{\"selected_model\":\"hy4-flash\",\"reasoning_effort\":\"none\"}", .explicit_model = null, .want_thinking = "{\"type\":\"disabled\"}", .want_output = null },
+        .{ .auth_json = "{\"selected_model\":\"hy4-flash\",\"reasoning_effort\":\"xhigh\"}", .explicit_model = null, .want_thinking = "{\"type\":\"adaptive\"}", .want_output = "{\"effort\":\"xhigh\"}" },
+        .{ .auth_json = "{\"selected_model\":\"mimo-v2.6-flash\",\"reasoning_effort\":\"none\"}", .explicit_model = null, .want_thinking = null, .want_output = null },
+        .{ .auth_json = "{\"selected_model\":\"minimax-untranslated\",\"reasoning_effort\":\"none\"}", .explicit_model = null, .want_thinking = null, .want_output = null },
+    };
+
+    var bodies: [stored_cases.len * 2][]const u8 = undefined;
+    for (0..stored_cases.len) |i| {
+        bodies[i * 2] = CONFORMANCE_TABLE2_MODELS;
+        bodies[i * 2 + 1] = END_TURN_SSE;
+    }
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const messages_url = try allocator.dupeZ(u8, try server.urlOwned(allocator));
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+
+    for (stored_cases) |sc| {
+        try writeAuthJson(&case, sc.auth_json);
+        var cfg = if (sc.explicit_model) |model_z|
+            try case.config(&.{ "metacodes", "--base-url", messages_url.ptr, "--model", model_z })
+        else
+            try case.config(&.{ "metacodes", "--base-url", messages_url.ptr });
+        try routing.applyStoredLoginSelection(allocator, &cfg);
+        const app = try App.init(std.testing.allocator, io_runtime.io(), cfg, "sk-loopback-test-only");
+        defer app.deinit();
+        const req = try sendOneTurnWithSkills(app, server);
+        if (sc.want_thinking) |want| {
+            try std.testing.expectEqualStrings(want, req.jsonField("thinking") orelse "");
+        } else {
+            try std.testing.expect(req.jsonField("thinking") == null);
+        }
+        if (sc.want_output) |want| {
+            try std.testing.expectEqualStrings(want, req.jsonField("output_config") orelse "");
+        } else {
+            try std.testing.expect(req.jsonField("output_config") == null);
+        }
+        try std.testing.expect(std.mem.indexOf(u8, req.body(), core.api_capability_activation.STRICT_SKILL_SECTION_MARKER) == null);
+    }
+}
+
+test "L2 Metask conformance Table 2 + S1-A: E1 to E2 lazy openai_client syncs catalog and switch without effort clears reasoning" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const allocator = case.arena.allocator();
+
+    const bodies = [_][]const u8{
+        CONFORMANCE_TABLE2_MODELS,
+        END_TURN_SSE,
+        END_TURN_SSE,
+        OPENAI_END_TURN_SSE_T2,
+        OPENAI_END_TURN_SSE_T2,
+        OPENAI_END_TURN_SSE_T2,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const messages_url = try allocator.dupeZ(u8, try server.urlOwned(allocator));
+    const origin = cc.app_module.MetaskKeyRoute.gatewayOriginOf(messages_url).?;
+
+    const argv = [_][*:0]const u8{ "metacodes", "--base-url", messages_url.ptr, "--model", "hy4-flash" };
+    const cfg = try case.config(&argv);
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+    const app = try App.init(std.testing.allocator, io_runtime.io(), cfg, "sk-loopback-test-only");
+    defer app.deinit();
+
+    const host = try app.providerHost();
+    try host.ingestMetask(origin, CONFORMANCE_TABLE2_MODELS, .messages_and_chat);
+
+    const findOffer = struct {
+        fn find(h: anytype, model_id: []const u8, protocol: []const u8) !@TypeOf(h.kernel.catalogSnapshot().items()[0]) {
+            for (h.kernel.catalogSnapshot().items()) |offer| {
+                if (offer.provider_id.eqlText("metask") and
+                    std.mem.eql(u8, offer.request_model_id, model_id) and
+                    std.mem.eql(u8, offer.protocol, protocol))
+                {
+                    return offer;
+                }
+            }
+            return error.OfferNotFound;
+        }
+    }.find;
+
+    try app.setReasoningEffort(.low);
+    const c2_msg = try findOffer(host, "glm-5.3-flash", "anthropic_messages");
+    try std.testing.expect(try app.commitModelSelection(.{ .offer_id = c2_msg.offer_id, .offer_revision = c2_msg.offer_revision, .controls = .{}, .scope = .session }) == .committed);
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, null), app.config.reasoning_effort);
+    const s1a_from_low = try sendOneTurnWithSkills(app, server);
+    try std.testing.expect(s1a_from_low.jsonField("thinking") == null);
+    try std.testing.expect(s1a_from_low.jsonField("output_config") == null);
+
+    try app.setReasoningEffort(.none);
+    const c1_msg = try findOffer(host, "hy4-flash", "anthropic_messages");
+    try std.testing.expect(try app.commitModelSelection(.{ .offer_id = c1_msg.offer_id, .offer_revision = c1_msg.offer_revision, .controls = .{}, .scope = .session }) == .committed);
+    try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, null), app.config.reasoning_effort);
+    const s1a_from_none = try sendOneTurnWithSkills(app, server);
+    try std.testing.expect(s1a_from_none.jsonField("thinking") == null);
+    try std.testing.expect(s1a_from_none.jsonField("output_config") == null);
+
+    try std.testing.expect(app.openai_client == null);
+    const c2_chat = try findOffer(host, "glm-5.3-flash", "openai_chat");
+    try std.testing.expect(try app.commitModelSelection(.{ .offer_id = c2_chat.offer_id, .offer_revision = c2_chat.offer_revision, .controls = .{}, .scope = .session }) == .committed);
+    try app.setReasoningEffort(.high);
+    const chat_c2 = try sendProviderTurn(app, server);
+    try std.testing.expectEqualStrings("\"high\"", chat_c2.jsonField("reasoning_effort") orelse "");
+
+    const c7_chat = try findOffer(host, "minimax-untranslated", "openai_chat");
+    try std.testing.expect(try app.commitModelSelection(.{ .offer_id = c7_chat.offer_id, .offer_revision = c7_chat.offer_revision, .controls = .{}, .scope = .session }) == .committed);
+    try app.setReasoningEffort(.high);
+    const chat_c7 = try sendProviderTurn(app, server);
+    try std.testing.expect(chat_c7.jsonField("reasoning_effort") == null);
+
+    const c8_chat = try findOffer(host, "gemini-3.8-flash", "openai_chat");
+    try std.testing.expect(try app.commitModelSelection(.{ .offer_id = c8_chat.offer_id, .offer_revision = c8_chat.offer_revision, .controls = .{}, .scope = .session }) == .committed);
+    try app.setReasoningEffort(.high);
+    const chat_c8 = try sendProviderTurn(app, server);
+    try std.testing.expect(chat_c8.jsonField("reasoning_effort") == null);
+}
+
+test "L2 H4: Metask API-key -p on /v1/chat/completions probes catalog, suppresses C5-C8, formats C1, and preserves offline S4 pass-through" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const allocator = case.arena.allocator();
+
+    const bodies = [_][]const u8{
+        CONFORMANCE_TABLE2_MODELS,
+        OPENAI_END_TURN_SSE_T2,
+        OPENAI_END_TURN_SSE_T2,
+        OPENAI_END_TURN_SSE_T2,
+        OPENAI_END_TURN_SSE_T2,
+        OPENAI_END_TURN_SSE_T2,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const messages_url = try allocator.dupeZ(u8, try server.urlOwned(allocator));
+    const origin = cc.app_module.MetaskKeyRoute.gatewayOriginOf(messages_url).?;
+    const chat_url = try std.fmt.allocPrintSentinel(allocator, "{s}/v1/chat/completions", .{origin}, 0);
+
+    var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
+    defer io_runtime.deinit();
+
+    const argv = [_][*:0]const u8{ "metacodes", "--base-url", chat_url.ptr, "--model", "mimo-v2.6-flash" };
+    var cfg = try case.config(&argv);
+    cfg.provider_kind = .openai;
+    cfg.provider_profile = "metask";
+    cfg.dialect = .{ .route = .metask };
+    cfg.reasoning_effort = .high;
+    try std.testing.expect(!cfg.metask_oauth_selected);
+
+    const app = try App.init(std.testing.allocator, io_runtime.io(), cfg, "sk-loopback-test-only");
+    defer app.deinit();
+
+    try std.testing.expect(app.openai_client != null);
+    try std.testing.expect(app.openai_client.?.catalog != null);
+    try std.testing.expect(app.openai_client.?.catalog.?.entries.items.len > 0);
+
+    const chat_forbidden = [_][]const u8{ "reasoning", "thinking", "enable_thinking", "reasoning_split", "chat_template_kwargs", "clear_thinking" };
+
+    const c5_req = try sendProviderTurn(app, server);
+    try std.testing.expect(c5_req.jsonField("reasoning_effort") == null);
+    for (chat_forbidden) |key| try std.testing.expect(c5_req.jsonField(key) == null);
+
+    try app.switchModel("minimax-untranslated");
+    try app.setReasoningEffort(.high);
+    const c7_req = try sendProviderTurn(app, server);
+    try std.testing.expect(c7_req.jsonField("reasoning_effort") == null);
+    for (chat_forbidden) |key| try std.testing.expect(c7_req.jsonField(key) == null);
+
+    try app.switchModel("gemini-3.8-flash");
+    try app.setReasoningEffort(.none);
+    const c8_req = try sendProviderTurn(app, server);
+    try std.testing.expect(c8_req.jsonField("reasoning_effort") == null);
+    for (chat_forbidden) |key| try std.testing.expect(c8_req.jsonField(key) == null);
+
+    try app.switchModel("hy4-flash");
+    try app.setReasoningEffort(.xhigh);
+    const c1_xhigh = try sendProviderTurn(app, server);
+    try std.testing.expectEqualStrings("\"xhigh\"", c1_xhigh.jsonField("reasoning_effort") orelse "");
+
+    try app.setReasoningEffort(.none);
+    const c1_none = try sendProviderTurn(app, server);
+    try std.testing.expectEqualStrings("\"none\"", c1_none.jsonField("reasoning_effort") orelse "");
+
+    try case.setEnv("METACODES_NO_PROBE", "1");
+    const offline_bodies = [_][]const u8{OPENAI_END_TURN_SSE_T2};
+    var offline_server = try harness.MockServer.startCassette(&offline_bodies, 0);
+    defer offline_server.stop();
+    const offline_msg_url = try allocator.dupeZ(u8, try offline_server.urlOwned(allocator));
+    const offline_origin = cc.app_module.MetaskKeyRoute.gatewayOriginOf(offline_msg_url).?;
+    const offline_chat_url = try std.fmt.allocPrintSentinel(allocator, "{s}/v1/chat/completions", .{offline_origin}, 0);
+
+    const offline_argv = [_][*:0]const u8{ "metacodes", "--base-url", offline_chat_url.ptr, "--model", "mimo-v2.6-flash" };
+    var offline_cfg = try case.config(&offline_argv);
+    offline_cfg.provider_kind = .openai;
+    offline_cfg.provider_profile = "metask";
+    offline_cfg.dialect = .{ .route = .metask };
+    offline_cfg.reasoning_effort = .high;
+
+    const offline_app = try App.init(std.testing.allocator, io_runtime.io(), offline_cfg, "sk-loopback-test-only");
+    defer offline_app.deinit();
+    try std.testing.expect(offline_app.openai_client.?.catalog == null);
+    const s4_req = try sendProviderTurn(offline_app, offline_server);
+    try std.testing.expectEqualStrings("\"high\"", s4_req.jsonField("reasoning_effort") orelse "");
 }

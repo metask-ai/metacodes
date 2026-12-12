@@ -1761,7 +1761,7 @@ pub const MetaskSignInDialog = struct {
     fn chooseModel(self: *MetaskSignInDialog, index: usize) Step {
         self.model_index = index;
         const choices = self.effortChoices();
-        if (choices.len == 1) return self.chooseEffort(0);
+        if (choices.len <= 1) return self.chooseEffort(0);
         self.stage = .choose_effort;
         self.sel = sign_in.defaultChoiceIndex(choices.slice());
         return .redraw;
@@ -2757,6 +2757,20 @@ test "metask sign-in: missing efforts with disable offers default and off withou
     try testing.expectEqual(Step.done, dialog.key(.{ .char = '2' }));
     try testing.expectEqual(MetaskSignInDialog.Outcome.chosen, dialog.outcome);
     try testing.expectEqual(sign_in.Effort.none, dialog.effort.?);
+}
+
+test "metask sign-in: zero-choice model completes without prompting and keeps effort null" {
+    var dialog = MetaskSignInDialog.init(testing.allocator);
+    defer dialog.deinit();
+    const models = [_]sign_in.Model{
+        .{ .id = "mimo-v2.6-flash", .efforts = &.{} },
+    };
+    dialog.models = &models;
+    dialog.stage = .choose_model;
+    try testing.expectEqual(Step.done, dialog.key(.{ .char = '1' }));
+    try testing.expectEqual(MetaskSignInDialog.Outcome.chosen, dialog.outcome);
+    try testing.expectEqualStrings("mimo-v2.6-flash", dialog.chosenModel().?);
+    try testing.expect(dialog.effort == null);
 }
 
 test "metask signed in: the step names the model and level and keeps the sign-in on Enter, Esc and Ctrl+C" {

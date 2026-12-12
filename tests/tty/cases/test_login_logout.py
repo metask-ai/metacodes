@@ -524,6 +524,22 @@ _MISSING_EFFORTS_MODELS = [
                                     "disable": {"supported": True}}}},
 ]
 
+_NO_CHOICE_MODELS = [
+    {"id": "mimo-v2.6-flash", "max_input_tokens": 256000, "max_tokens": 32000,
+     "capabilities": {"endpoints": {"messages": {"supported": True, "status": "supported"}},
+                      "reasoning": {"supported": True, "translated": True, "efforts": [],
+                                    "default_effort": "medium", "disable": {"supported": False}}}},
+    {"id": "minimax-untranslated", "max_input_tokens": 256000, "max_tokens": 32000,
+     "capabilities": {"endpoints": {"messages": {"supported": True, "status": "supported"}},
+                      "reasoning": {"supported": True, "translated": False, "efforts": ["low", "high"],
+                                    "default_effort": "high", "disable": {"supported": True}}}},
+    {"id": "gemini-3.8-flash", "max_input_tokens": 256000, "max_tokens": 32000,
+     "capabilities": {"endpoints": {"messages": {"supported": True, "status": "supported"}}}},
+    {"id": "glm-5-air", "max_input_tokens": 128000, "max_tokens": 16000,
+     "capabilities": {"endpoints": {"messages": {"supported": True, "status": "supported"}},
+                      "effort": _GATEWAY_EFFORT_BLOCK}},
+]
+
 
 def test_cli_login_offers_off_and_on_where_the_gateway_names_no_level_and_the_first_message_goes_out(bin_path):
     if IS_WINDOWS:
@@ -603,21 +619,141 @@ def test_cli_login_offers_default_and_off_where_efforts_is_omitted_and_sends_not
                             "output_config": None}, sent_off
 
 
+_SINGLE_CHOICE_MODELS = [
+    {"id": "glm-5-air", "max_input_tokens": 128000, "max_tokens": 16000,
+     "capabilities": {"endpoints": {"messages": {"supported": True, "status": "supported"}},
+                      "effort": _GATEWAY_EFFORT_BLOCK}},
+    {"id": "single-level-model", "max_input_tokens": 128000, "max_tokens": 16000,
+     "capabilities": {"endpoints": {"messages": {"supported": True, "status": "supported"}},
+                      "reasoning": {"supported": True, "translated": True, "efforts": ["high"],
+                                    "disable": {"supported": False}}}},
+]
+
+
 def test_cli_login_does_not_ask_for_a_reasoning_effort_a_model_has_one_choice_of(bin_path):
     if IS_WINDOWS:
         raise SkipTest("the CLI's choices are answered over a POSIX pty here")
-    with MetaskMock(models=_SWITCHED_MODELS) as mock:
+    with MetaskMock(models=_SINGLE_CHOICE_MODELS) as mock:
         home, state, env = _case(mock)
         code, out = _cli(os.path.abspath(bin_path), ["login", "--provider", "metask", "--no-browser"], _cli_env(env), [
-            ("Select model:", "2\r"),
+            ("Select model:", "1\r"),
         ])
         text = out.decode("utf-8", "replace")
         assert code == 0, f"exit {code}:\n{text}"
         assert "Select reasoning effort:" not in text, text
-        assert "Reasoning effort: none (the only choice glm-5-air offers)" in text, text
-        assert f"Signed in to Metask with the device code as {ACCOUNT_NAME}. Model glm-5-air, reasoning none." in text, text
+        assert "the only choice" not in text, text
+        assert f"Signed in to Metask with the device code as {ACCOUNT_NAME}. Model glm-5-air. Secrets were not printed." in text, text
         with open(os.path.join(state, "auth.json")) as f:
-            assert json.load(f) == {"selected_model": "glm-5-air", "reasoning_effort": "none"}
+            assert json.load(f) == {"selected_model": "glm-5-air"}
+
+        code_one, out_one = _cli(os.path.abspath(bin_path), ["login", "--provider", "metask", "--no-browser", "--reauth"], _cli_env(env), [
+            ("Select model:", "2\r"),
+        ])
+        text_one = out_one.decode("utf-8", "replace")
+        assert code_one == 0, f"exit {code_one}:\n{text_one}"
+        assert "Select reasoning effort:" not in text_one, text_one
+        assert "Reasoning effort: high (the only choice single-level-model offers)" in text_one, text_one
+        assert f"Signed in to Metask with the device code as {ACCOUNT_NAME}. Model single-level-model, reasoning high." in text_one, text_one
+        with open(os.path.join(state, "auth.json")) as f:
+            assert json.load(f) == {"selected_model": "single-level-model", "reasoning_effort": "high"}
+
+
+def test_cli_login_omits_reasoning_effort_for_no_choice_metask_models(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("the CLI's choices are answered over a POSIX pty here")
+    with MetaskMock(models=_NO_CHOICE_MODELS) as mock:
+        home, state, env = _case(mock)
+        work = case_tmpdir("cc-tty-login-work-")
+        cases = [
+            ("1\r", "mimo-v2.6-flash", 32000, []),
+            ("2\r", "minimax-untranslated", 32000, ["--reauth"]),
+            ("3\r", "gemini-3.8-flash", 32000, ["--reauth"]),
+            ("4\r", "glm-5-air", 16000, ["--reauth"]),
+        ]
+        for choice, model_id, expected_max_tokens, extra in cases:
+            code, out = _cli(os.path.abspath(bin_path), ["login", "--provider", "metask", "--no-browser"] + extra, _cli_env(env), [
+                ("Select model:", choice),
+            ])
+            text = out.decode("utf-8", "replace")
+            assert code == 0, f"{model_id} exit {code}:\n{text}"
+            assert "Select reasoning effort:" not in text, text
+            assert "the only choice" not in text, text
+            assert "reasoning none" not in text, text
+            with open(os.path.join(state, "auth.json")) as f:
+                assert json.load(f) == {"selected_model": model_id}, f"{model_id}: {text}"
+
+            proc = subprocess.run([os.path.abspath(bin_path), "-p", "hello"], stdin=subprocess.DEVNULL,
+                                  capture_output=True, env=_cli_env(env), cwd=work, timeout=60)
+            said = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+            assert proc.returncode == 0, f"{model_id} -p exit {proc.returncode}:\n{said}"
+            assert "METASK_MOCK_REPLY" in said, said
+            request = mock.message_bodies[-1]
+            assert "thinking" not in request and "output_config" not in request and "reasoning_effort" not in request, request
+            assert request.get("model") == model_id and request.get("max_tokens") == expected_max_tokens, request
+
+
+def test_cli_api_key_login_with_no_effort_starts_next_session_and_sends_omit(bin_path):
+    if IS_WINDOWS:
+        raise SkipTest("the CLI's choices are answered over a POSIX pty here")
+    models = [
+        {"id": "mimo-v2.6-flash", "max_input_tokens": 256000, "max_tokens": 32000,
+         "capabilities": {"endpoints": {"messages": {"supported": True, "status": "supported"}},
+                          "reasoning": {"supported": True, "translated": True, "efforts": [],
+                                        "default_effort": "medium", "disable": {"supported": False}}}},
+        {"id": "kimi-k3.1-pro", "max_input_tokens": 1048576, "max_tokens": 1048576,
+         "capabilities": {"endpoints": {"messages": {"supported": True, "status": "supported"}},
+                          "reasoning": {"supported": True, "translated": True,
+                                        "disable": {"supported": True}}}},
+    ]
+    with MetaskMock(models=models) as mock:
+        home, state, env = _case(mock, mock.key_route_env())
+        work = case_tmpdir("cc-tty-key-login-work-")
+
+        code, out = _cli(os.path.abspath(bin_path), ["login", "--api-key", KEY_SECRET], _cli_env(env), [
+            ("Select model:", "1\r"),
+        ])
+        text = out.decode("utf-8", "replace")
+        assert code == 0, f"exit {code}:\n{text}"
+        assert "Select reasoning effort:" not in text, text
+        assert "Stored Metask API key. Model was selected. Token value was not printed." in text, text
+        with open(os.path.join(state, "auth.json")) as f:
+            stored = json.load(f)
+        assert stored.get("selected_model") == "mimo-v2.6-flash" and "reasoning_effort" not in stored, stored
+
+        proc = subprocess.run([os.path.abspath(bin_path), "-p", "hello"], stdin=subprocess.DEVNULL,
+                              capture_output=True, env=_cli_env(env), cwd=work, timeout=60)
+        said = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+        assert proc.returncode == 0, f"mimo-v2.6-flash -p exit {proc.returncode}:\n{said}"
+        assert "METASK_MOCK_REPLY" in said, said
+        request = mock.message_bodies[-1]
+        assert "thinking" not in request and "output_config" not in request and "reasoning_effort" not in request, request
+
+        code_c4, out_c4 = _cli(os.path.abspath(bin_path), ["login", "--api-key", KEY_SECRET], _cli_env(env), [
+            ("Select model:", "2\r"),
+            ("Select reasoning effort:", "\r"),
+        ])
+        text_c4 = out_c4.decode("utf-8", "replace")
+        assert code_c4 == 0, f"exit {code_c4}:\n{text_c4}"
+        assert "1. default" in text_c4 and "2. off" in text_c4, text_c4
+        assert "Stored Metask API key. Model was selected. Token value was not printed." in text_c4, text_c4
+        with open(os.path.join(state, "auth.json")) as f:
+            stored_c4 = json.load(f)
+        assert stored_c4.get("selected_model") == "kimi-k3.1-pro" and "reasoning_effort" not in stored_c4, stored_c4
+
+        proc_c4 = subprocess.run([os.path.abspath(bin_path), "-p", "hello"], stdin=subprocess.DEVNULL,
+                                 capture_output=True, env=_cli_env(env), cwd=work, timeout=60)
+        said_c4 = (proc_c4.stdout + proc_c4.stderr).decode("utf-8", "replace")
+        assert proc_c4.returncode == 0, f"kimi-k3.1-pro -p exit {proc_c4.returncode}:\n{said_c4}"
+        assert "METASK_MOCK_REPLY" in said_c4, said_c4
+        request_c4 = mock.message_bodies[-1]
+        assert "thinking" not in request_c4 and "output_config" not in request_c4 and "reasoning_effort" not in request_c4, request_c4
+
+        raw_repl = run(bin_path, [READY] + submit("hi", "METASK_MOCK_REPLY"), env=env, base_url=None, term_size=(30, 140))
+        a_repl = TTYAssert(raw_repl, rows=30, cols=140, autowrap=True)
+        assert b"No model is set up" not in raw_repl
+        a_repl.assert_prose_contains("METASK_MOCK_REPLY")
+        request_repl = mock.message_bodies[-1]
+        assert "thinking" not in request_repl and "output_config" not in request_repl and "reasoning_effort" not in request_repl, request_repl
 
 
 def test_login_cancelled_with_esc_changes_nothing(bin_path):
@@ -823,7 +959,8 @@ def test_login_over_a_stored_sign_in_says_so_and_keeps_it_by_default(bin_path):
             wait_for("Still signed in to Metask", 10),
         ] + submit("hi", "METASK_MOCK_REPLY"), env=env, base_url=None, term_size=(30, 140))
         screen = _screen(TTYAssert(raw, rows=30, cols=140, autowrap=True))
-        assert "Signed in to Metask · glm-5-air · reasoning low".encode() in raw, screen
+        assert "Signed in to Metask · glm-5-air".encode() in raw, screen
+        assert "Signed in to Metask · glm-5-air · reasoning low".encode() not in raw, screen
         assert screen.count("Still signed in to Metask · /model to change the model") == 2, screen
         assert not os.path.exists(mock.browser_log)
         assert _sign_in_requests(mock) == [], mock.requests
