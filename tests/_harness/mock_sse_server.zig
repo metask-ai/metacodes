@@ -217,6 +217,7 @@ pub const MockServer = struct {
     /// 用于 record/replay(Stage 7):agent loop 多轮 tool-use,每轮一个 HTTP 请求。
     /// backlog 设大些以容纳并发连接。bodies 借用 caller(server 存活期间必须有效)。
     pub fn startCassette(bodies: []const []const u8, chunk_delay_ms: u32) !*MockServer {
+        if (bodies.len == 0) return error.EmptyCassette;
         const listener = try net.listenLoopback(0, 16);
         errdefer net.closeSocket(listener.sock);
 
@@ -225,7 +226,7 @@ pub const MockServer = struct {
             .listen_sock = listener.sock,
             .port = listener.port,
             .thread = undefined,
-            .body = if (bodies.len > 0) bodies[bodies.len - 1] else "",
+            .body = bodies[bodies.len - 1],
             .chunk_delay_ms = chunk_delay_ms,
             .cassette = bodies,
         };
@@ -1330,6 +1331,15 @@ pub const CapturedRequest = struct {
 // --------------------------------------------------------------------------
 // Self-tests
 // --------------------------------------------------------------------------
+
+test "MockServer: an empty cassette is refused at start" {
+    const server = MockServer.startCassette(&.{}, 0) catch |err| {
+        try std.testing.expectEqual(error.EmptyCassette, err);
+        return;
+    };
+    server.stop();
+    return error.EmptyCassetteAccepted;
+}
 
 test "MockServer: start/stop does not leak" {
     const body = "data: {\"type\":\"message_stop\"}\n\n";

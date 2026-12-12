@@ -485,6 +485,16 @@ pub const Run = struct {
     /// issue ledger, and the implementer's worktree of a snapshot of the
     /// workspace. `cfg`'s strings must outlive the run.
     pub fn start(gpa: std.mem.Allocator, deps: Deps, request: ApprovedRequest, cfg: config.Config.Enabled, options: StartOptions) StartError!*Run {
+        return startImpl(gpa, deps, request, cfg, options, null);
+    }
+
+    pub fn startObserved(gpa: std.mem.Allocator, deps: Deps, request: ApprovedRequest, cfg: config.Config.Enabled, options: StartOptions, sink: ?*progress.ObservationSink) (StartError || progress.ObservationSink.Error)!*Run {
+        var observed_deps = deps;
+        if (sink) |observer| observed_deps.observer = observer.changes();
+        return startImpl(gpa, observed_deps, request, cfg, options, sink);
+    }
+
+    fn startImpl(gpa: std.mem.Allocator, deps: Deps, request: ApprovedRequest, cfg: config.Config.Enabled, options: StartOptions, sink: anytype) !*Run {
         if (!deps.preview.teamwork) return error.PreviewDisabled;
         if (!platform_supported) return error.UnsupportedPlatform;
         if (std.mem.trim(u8, request.text, " \t\r\n").len == 0) return error.EmptyRequest;
@@ -500,21 +510,22 @@ pub const Run = struct {
             if (pfs.exists((try dir.path(&buf, .state)).ptr) or pfs.exists((try dir.path(&buf, .worktree)).ptr)) return error.RunExists;
             try checkCandidateBudget(gpa, &dir, cfg);
             try dir.initialize();
-            dir.writeOriginalRequest(request.text) catch |err| switch (err) {
-                error.OriginalRequestExists => {
-                    const prior = try dir.readOriginalRequest(gpa);
-                    defer gpa.free(prior);
-                    if (!std.mem.eql(u8, prior, request.text)) return error.RunExists;
-                },
-                else => |e| return e,
-            };
             const base = try merge_back.snapshot(gpa, repo, dir.root, null);
             const worktree = try std.fmt.allocPrint(gpa, "{s}/{s}", .{ dir.root, run_dir.worktree_dir });
             errdefer gpa.free(worktree);
             // On success `open` owns `repo`, `dir` and `worktree`.
-            break :blk try open(gpa, deps, cfg, dir, lease, repo, worktree, base, .approved, request.source);
+            break :blk try open(gpa, deps, cfg, dir, lease, repo, worktree, base, .approved, request.source, request.text);
         };
         errdefer self.destroy();
+        if (sink) |observer| try observer.publish(observer.ctx, .{ .teamwork_snapshot = .ofRun(self.status()) });
+        self.dir.writeOriginalRequest(request.text) catch |err| switch (err) {
+            error.OriginalRequestExists => {
+                const prior = try self.dir.readOriginalRequest(gpa);
+                defer gpa.free(prior);
+                if (!std.mem.eql(u8, prior, request.text)) return error.RunExists;
+            },
+            else => |e| return e,
+        };
         // Publish the approval and base together before creating a worktree.
         // Resume can finish an interrupted checkout under the same lease.
         try self.persist();
@@ -585,7 +596,9 @@ pub const Run = struct {
                 .candidates => .{ .failed = .candidates_interrupted },
                 else => saved.state,
             };
-            break :blk try open(gpa, deps, effective, dir, lease, repo, worktree, saved.base, state, saved.request_source);
+            const original = try dir.readOriginalRequest(gpa);
+            defer gpa.free(original);
+            break :blk try open(gpa, deps, effective, dir, lease, repo, worktree, saved.base, state, saved.request_source, original);
         };
         errdefer self.destroy();
         if (raised_cap_usd != null and self.ledger.isExhausted()) return error.CapNotRaised;
@@ -640,14 +653,13 @@ pub const Run = struct {
         base: merge_back.Snapshot,
         state: State,
         request_source: RequestSource,
+        request: []const u8,
     ) StartError!*Run {
         var buf: run_dir.PathBuf = undefined;
         var ledger = try ledger_mod.Ledger.load(gpa, try dir.path(&buf, .budget), cfg.budget_usd);
         errdefer ledger.deinit(gpa);
         var ledger_issues = try issues.Ledger.load(gpa, &dir);
         errdefer ledger_issues.deinit();
-        const request = try dir.readOriginalRequest(gpa);
-        defer gpa.free(request);
         const goal = try gpa.dupe(u8, goalOf(request));
         errdefer gpa.free(goal);
 

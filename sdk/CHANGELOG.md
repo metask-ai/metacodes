@@ -17,6 +17,11 @@ empty `### Migration`.
 
 ### Added
 
+- Sessions with teamwork preview and extended observations enabled deliver
+  `teamwork_snapshot` and `teamwork_event` through the existing callback.
+  Idle polling delivers a starting board even when the interview was skipped.
+  The payloads match the corresponding v1 wire data byte for byte.
+
 - Independent saved-session directory root (ABI v1 revision 34, #1327; see
   [doc/SAVED_SESSION_CONTRACT.md](../doc/SAVED_SESSION_CONTRACT.md)):
   - `RuntimeSettingsV1` grows from 120 to 136 bytes by appending `sessions_dir`

@@ -59,7 +59,7 @@ const web_surface = @import("metacodes-base").util.http_surface;
 const http = @import("metacodes-base").util.http;
 const util_json = @import("metacodes-base").util.json;
 const SessionId = @import("metacodes-base").util.session_id.SessionId;
-const wire = @import("metacodes-internal").core.protocol.wire;
+const wire = @import("metacodes-base").wire_v1;
 
 const EventJournal = journal_mod.EventJournal;
 const WebBackend = backend_mod.WebBackend;

@@ -4,8 +4,11 @@ Status: implemented contract. Normative for every Host that carries a Session
 across a process or network boundary: the bundled `--web`/`serve` HTTP
 surface (`apps/cli/src/web/`), `SessionHost` behind an embedder's transport
 (`packages/session/src/core/session_host.zig`), and any Host in another language. The
-encoder and parser are `packages/coding/src/core/protocol/wire.zig`; routing by declared
-capabilities is `packages/coding/src/core/protocol/frontend_capabilities.zig`. Conformance
+shared UI request, answer and capability codecs are in
+`packages/base/src/wire_v1.zig`. Routing by declared capabilities is in
+`packages/base/src/wire_v1/capabilities.zig`. The kernel's
+`packages/coding/src/core/protocol/wire.zig` exposes the same codecs and
+encodes native core and host events. Conformance
 vectors: `tests/fixtures/wire/v1`. Evidence that a declaration changes what a
 frontend is asked: `apps/cli/tests/component/frontend_capabilities_test.zig` (HTTP
 surface), `tests/component/frontend_capabilities_test.zig` (`SessionHost`) and `tests/e2e/frontend_capabilities_e2e.py` (the
@@ -51,8 +54,8 @@ malformed answer is never a grant), which may name who gave it (`"by"`,
 carries `by` only when the answer it closed on named someone (§1.5).
 
 A Host journals these lines and nothing else. The bundled `--web`/`serve`
-host writes every journal line through `wire.zig`, its host events and
-`session_lifecycle` included (#444). Two tests refuse any line that is not
+host uses the shared v1 writers for UI request lines and the event writers
+for host events and `session_lifecycle` (#444). Two tests refuse any line that is not
 one of these: `apps/cli/tests/component/web_message_config_test.zig` reads a whole
 session journal of both drivers through a Run with a permission prompt, and
 the wire leg of `tests/e2e/daemon_serve_multi_e2e.sh` does the same for the

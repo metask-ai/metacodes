@@ -1,6 +1,6 @@
 //! Agent 进度树(对齐 Claude Code v2.1.168 `⏺ Running N <Type> agents…` 实拍金标准)。
 //!
-//! 数据源:AgentJobRegistry.snapshotJobs() 的 []JobSnapshot(值语义快照)。
+//! 数据源:AgentJobRegistry.snapshotJobs() 的 []widget.Job(值语义快照)。
 //! 渲染纯函数 → owned 字符串,caller free;便于单测。
 //!
 //! 样式(实拍 napicc v2.1.168):
@@ -20,41 +20,12 @@
 const std = @import("std");
 const Theme = @import("../theme.zig").Theme;
 const term = @import("../term.zig");
-const registry = @import("metacodes-internal").core.agent_job_registry;
 const progress = @import("metacodes-internal").teamwork.progress;
 const teamwork_types = @import("metacodes-internal").teamwork.types;
 pub const widget = @import("agent_list.zig");
 
-const JobSnapshot = registry.AgentJobRegistry.JobSnapshot;
-const JobStatus = registry.JobStatus;
-
 pub const MAX_SHOWN = widget.MAX_SHOWN;
 pub const BACKGROUND_HINT_MS = widget.BACKGROUND_HINT_MS;
-
-pub fn render(alloc: std.mem.Allocator, th: Theme, jobs: []const JobSnapshot, now_ms: i64) ![]u8 {
-    const views = try alloc.alloc(widget.Job, jobs.len);
-    defer alloc.free(views);
-    for (jobs, views) |job, *view| view.* = .{
-        .kind = "agent",
-        .id = job.id,
-        .status = switch (job.status) {
-            .running => .running,
-            .done => .done,
-            .failed => .failed,
-            .killed => .killed,
-        },
-        .description = job.desc,
-        .agent_type = job.agent_type,
-        .foreground = job.foreground,
-        .turns = job.turns,
-        .tool_calls = job.tool_calls,
-        .tokens = job.tokens,
-        .started_ms = job.started_ms,
-        .current_tool = job.current_tool,
-        .current_tool_input = job.current_tool_input,
-    };
-    return widget.render(alloc, th, views, now_ms);
-}
 
 pub fn renderTeamwork(alloc: std.mem.Allocator, th: Theme, snapshot: progress.Snapshot, max_cols: ?usize) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -166,14 +137,14 @@ const theme_mod = @import("../theme.zig");
 const capture = @import("../test_capture.zig");
 const ppaths = @import("platform").paths;
 
-fn mkSnap(id: []u8, status: JobStatus, desc: []u8, agent_type: []u8, tool_calls: u32, tokens: u64, current_tool: []u8, current_tool_input: []u8) JobSnapshot {
+fn mkSnap(id: []u8, status: @FieldType(widget.Job, "status"), desc: []u8, agent_type: []u8, tool_calls: u32, tokens: u64, current_tool: []u8, current_tool_input: []u8) widget.Job {
     return .{
+        .kind = "agent",
         .id = id,
         .status = status,
-        .desc = desc,
+        .description = desc,
         .turns = 0,
         .tool_calls = tool_calls,
-        .current_turn = 0,
         .current_tool = current_tool,
         .current_tool_input = current_tool_input,
         .foreground = false,
@@ -184,7 +155,7 @@ fn mkSnap(id: []u8, status: JobStatus, desc: []u8, agent_type: []u8, tool_calls:
 }
 
 test "agent_tree: 空 jobs → 空串" {
-    const s = try render(testing.allocator, theme_mod.monochrome, &.{}, 0);
+    const s = try widget.render(testing.allocator, theme_mod.monochrome, &.{}, 0);
     defer testing.allocator.free(s);
     try testing.expectEqual(@as(usize, 0), s.len);
 }
@@ -195,10 +166,10 @@ test "agent_tree: 单 running job 标题按 type 分组 + 行 tool use(s) + toke
     var atype = "Explore".*;
     var tool = "Read".*;
     var inp = "{\"file_path\":\"/Users/x/mod0.py\"}".*;
-    const jobs = [_]JobSnapshot{
+    const jobs = [_]widget.Job{
         mkSnap(&id, .running, &desc, &atype, 1, 17300, &tool, &inp),
     };
-    const s = try render(testing.allocator, theme_mod.monochrome, &jobs, 0);
+    const s = try widget.render(testing.allocator, theme_mod.monochrome, &jobs, 0);
     defer testing.allocator.free(s);
     try capture.expectNoAnsi(s);
     // 标题按 type 分组(对齐实拍 `Running 1 Explore agent…`)。
@@ -215,10 +186,10 @@ test "agent_tree: 0 tool uses 不显 tokens + Initializing 动作行" {
     var desc = "Summarize mod1.py".*;
     var atype = "Explore".*;
     var empty = "".*;
-    const jobs = [_]JobSnapshot{
+    const jobs = [_]widget.Job{
         mkSnap(&id, .running, &desc, &atype, 0, 17300, empty[0..0], empty[0..0]),
     };
-    const s = try render(testing.allocator, theme_mod.monochrome, &jobs, 0);
+    const s = try widget.render(testing.allocator, theme_mod.monochrome, &jobs, 0);
     defer testing.allocator.free(s);
     // 0 tool uses(复数)且不显 tokens。
     try capture.expectContains(s, "0 tool uses");
@@ -232,10 +203,10 @@ test "agent_tree: done agent 动作行 Done" {
     var desc = "task one".*;
     var atype = "Explore".*;
     var empty = "".*;
-    const jobs = [_]JobSnapshot{
+    const jobs = [_]widget.Job{
         mkSnap(&id, .done, &desc, &atype, 7, 18100, empty[0..0], empty[0..0]),
     };
-    const s = try render(testing.allocator, theme_mod.monochrome, &jobs, 0);
+    const s = try widget.render(testing.allocator, theme_mod.monochrome, &jobs, 0);
     defer testing.allocator.free(s);
     // 全 done → finished 标题。
     try capture.expectContains(s, "1 subagent finished");
@@ -252,11 +223,11 @@ test "agent_tree: 混合 type → 标题退回通用 Running N agents" {
     var t1 = "Explore".*;
     var t2 = "Plan".*;
     var empty = "".*;
-    const jobs = [_]JobSnapshot{
+    const jobs = [_]widget.Job{
         mkSnap(&id1, .running, &d1, &t1, 1, 1000, empty[0..0], empty[0..0]),
         mkSnap(&id2, .running, &d2, &t2, 1, 1000, empty[0..0], empty[0..0]),
     };
-    const s = try render(testing.allocator, theme_mod.monochrome, &jobs, 0);
+    const s = try widget.render(testing.allocator, theme_mod.monochrome, &jobs, 0);
     defer testing.allocator.free(s);
     try capture.expectContains(s, "Running 2 agents…");
     try testing.expect(std.mem.indexOf(u8, s, "Explore agents") == null);
@@ -273,16 +244,16 @@ test "agent_tree: ctrl+b 提示在起后 2s 出现" {
     var desc = "Summarize".*;
     var atype = "Explore".*;
     var empty = "".*;
-    var jobs = [_]JobSnapshot{
+    var jobs = [_]widget.Job{
         mkSnap(&id, .running, &desc, &atype, 0, 0, empty[0..0], empty[0..0]),
     };
     jobs[0].started_ms = 1000;
     // now=2000 < started+2000 → 不显。
-    const s1 = try render(testing.allocator, theme_mod.monochrome, &jobs, 2000);
+    const s1 = try widget.render(testing.allocator, theme_mod.monochrome, &jobs, 2000);
     defer testing.allocator.free(s1);
     try testing.expect(std.mem.indexOf(u8, s1, "ctrl+b") == null);
     // now=3500 >= started+2000 → 显示。
-    const s2 = try render(testing.allocator, theme_mod.monochrome, &jobs, 3500);
+    const s2 = try widget.render(testing.allocator, theme_mod.monochrome, &jobs, 3500);
     defer testing.allocator.free(s2);
     try capture.expectContains(s2, "(ctrl+b to run in background)");
 }
@@ -298,11 +269,11 @@ test "agent_tree: inside tmux the hint asks for ctrl+b twice, since tmux takes t
     var desc = "Summarize".*;
     var atype = "Explore".*;
     var empty = "".*;
-    var jobs = [_]JobSnapshot{
+    var jobs = [_]widget.Job{
         mkSnap(&id, .running, &desc, &atype, 0, 0, empty[0..0], empty[0..0]),
     };
     jobs[0].started_ms = 1000;
-    const shown = try render(testing.allocator, theme_mod.monochrome, &jobs, 3500);
+    const shown = try widget.render(testing.allocator, theme_mod.monochrome, &jobs, 3500);
     defer testing.allocator.free(shown);
     try capture.expectContains(shown, "(ctrl+b ctrl+b to run in background)");
 }
@@ -312,7 +283,7 @@ test "agent_tree: 超 MAX_SHOWN 折叠 +M more" {
     var descs: [5][8]u8 = undefined;
     var atype = "Explore".*;
     var empty = "".*;
-    var jobs: [5]JobSnapshot = undefined;
+    var jobs: [5]widget.Job = undefined;
     for (0..5) |k| {
         @memcpy(ids[k][0..7], "agent_x");
         ids[k][6] = @intCast('0' + k);
@@ -320,7 +291,7 @@ test "agent_tree: 超 MAX_SHOWN 折叠 +M more" {
         descs[k][3] = @intCast('0' + k);
         jobs[k] = mkSnap(ids[k][0..7], .running, descs[k][0..4], &atype, 1, 1000, empty[0..0], empty[0..0]);
     }
-    const s = try render(testing.allocator, theme_mod.monochrome, &jobs, 0);
+    const s = try widget.render(testing.allocator, theme_mod.monochrome, &jobs, 0);
     defer testing.allocator.free(s);
     try capture.expectContains(s, "Running 5 Explore agents…");
     try capture.expectContains(s, "… +2 more"); // 5 - 3
@@ -335,11 +306,11 @@ test "agent_tree: dark 主题树形字符 ├└⎿" {
     var t1 = "Read".*;
     var in1 = "{\"file_path\":\"/x\"}".*;
     var empty = "".*;
-    const jobs = [_]JobSnapshot{
+    const jobs = [_]widget.Job{
         mkSnap(&id1, .running, &d1, &atype, 1, 1000, &t1, &in1),
         mkSnap(&id2, .running, &d2, &atype, 2, 1000, empty[0..0], empty[0..0]),
     };
-    const s = try render(testing.allocator, theme_mod.dark, &jobs, 0);
+    const s = try widget.render(testing.allocator, theme_mod.dark, &jobs, 0);
     defer testing.allocator.free(s);
     try capture.expectContains(s, "├"); // 非末枝
     try capture.expectContains(s, "└"); // 末枝

@@ -55,6 +55,16 @@ Session listeners receive idle observations; Run listeners receive only that
 Run’s events, including when Node delivers a queued idle observation after the
 next Run starts.
 
+With the teamwork preview enabled, the Session listener also receives
+`teamwork_snapshot` (the initial board) and `teamwork_event` (a change and
+the resulting board). Interview observations arrive during the driving ABI
+call. After approval, poll while idle to receive the initial board followed
+by worker changes. In Zig switch on the two `protocol.CoreEvent` tags. Rust
+hosts reading the callback JSON can match the same keys. Python listeners
+can select `event["teamwork_snapshot"]` or `event["teamwork_event"]["snapshot"]`;
+Node listeners can select `event.teamwork_snapshot ?? event.teamwork_event?.snapshot`.
+See the [four source-free examples](fixtures/agentcore-teamwork-events-v1.jsonl).
+
 For mixed interactive input, append text or ordered text/image parts with
 `session_control.append_input`, then run `RUN_INPUT_CONTINUE_HISTORY` (5) once.
 Python provides `append_input`/`continue_history`, Node

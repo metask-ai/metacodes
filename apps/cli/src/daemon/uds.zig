@@ -42,7 +42,7 @@ const log = @import("metacodes-base").util.log;
 const time = @import("metacodes-base").util.time;
 const server_mod = @import("../web/server.zig");
 const submission_mod = @import("../web/submission.zig");
-const wire = @import("metacodes-internal").core.protocol.wire;
+const wire = @import("metacodes-base").wire_v1;
 const SessionView = server_mod.SessionView;
 const Lease = server_mod.Lease;
 
