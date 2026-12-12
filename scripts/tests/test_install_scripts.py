@@ -12,14 +12,14 @@ install.sh runs end to end against a stand-in release unit whose executable
 records its arguments; install.ps1 is checked through its order function only
 (its stand-in would have to be a Windows executable).
 
-The same stand-in shows where install.sh tells a unit it came from, for
-`metacodes update` (doc/UPDATE_DESIGN.md §3): a published release, served from a
-loopback mirror, is installed with `--release-base <base>` when the unit's
-`install --help` names that option and without it otherwise; an archive or unit
-named on the command line is installed with the `--release-base` it was given
-(the CloudBase installer names its base this way), and without one with
-neither, so the install keeps the source it had (a stable unit over a checkout
-source takes the default release base instead).
+The same stand-in shows what install.sh tells a unit about where it came from,
+for `metacodes update` (doc/UPDATE_DESIGN.md §3): a --dev unit is installed with
+`--checkout <dir>`; a unit given `--release-base <base>` (a published release
+fetched from a loopback mirror, or an archive named with the base, as the
+CloudBase installer names it) is installed with that base when the unit's
+`install --help` names that option; and a unit given neither is installed
+without one, since `metacodes update` reads CloudBase whatever the install
+records.
 """
 import hashlib
 import http.server
@@ -28,6 +28,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import threading
@@ -275,7 +276,7 @@ class InstallShTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual(argv[:4], ["install", "--prefix", str(prefix), "--upgrade"])
 
-    def test_a_unit_named_on_the_command_line_records_no_source(self):
+    def test_a_unit_named_on_the_command_line_hands_no_source_to_the_installer(self):
         code, err, argv = self.install(self.unit("0.8.0", True, sources=True), self.prefix(None))
         self.assertEqual(code, 0, err)
         self.assertNotIn("--release-base", argv)
@@ -287,7 +288,7 @@ class InstallShTest(unittest.TestCase):
             tar.add(unit, arcname=name)
         return path
 
-    def test_an_archive_named_with_a_release_base_records_that_base(self):
+    def test_an_archive_named_with_a_release_base_hands_that_base_to_the_unit(self):
         cloudbase = "https://metacode.metask-ai.com/metacodes"
         for sources in (True, False):
             with self.subTest(sources=sources):
@@ -301,7 +302,7 @@ class InstallShTest(unittest.TestCase):
                     self.assertNotIn("--release-base", argv)
                 self.assertNotIn("--checkout", argv)
 
-    def test_a_published_release_records_the_mirror_it_came_from(self):
+    def test_a_published_release_given_a_base_hands_that_base_to_the_unit(self):
         # Any host with a release does; this one is fixed so the test runs on
         # every POSIX machine (the next test covers the others).
         host = self.host("Linux", "x86_64")
@@ -315,6 +316,26 @@ class InstallShTest(unittest.TestCase):
                     self.assertEqual(argv[argv.index("--release-base") + 1], mirror.base)
                 else:
                     self.assertNotIn("--release-base", argv)  # it would reject it as unknown
+                self.assertTrue(mirror.served("/latest"))
+
+    def test_a_published_release_without_a_base_hands_no_base_to_the_unit(self):
+        github = "https://github.com/metask-ai/metacodes/releases"
+        for sources in (True, False):
+            with self.subTest(sources=sources), ReleaseMirror(self, "0.8.0", "x86_64-linux-gnu", sources) as mirror:
+                host = Path(self.host("Linux", "x86_64"))
+                shim = host / "curl"
+                shim.write_text(
+                    f"#!{sys.executable}\n"
+                    "import os, sys\n"
+                    f"args = [a.replace({github!r}, {mirror.base!r}, 1) if a.startswith({github!r}) else a for a in sys.argv[1:]]\n"
+                    f"os.execv({shutil.which('curl')!r}, [{shutil.which('curl')!r}, *args])\n",
+                    encoding="utf-8",
+                )
+                shim.chmod(0o755)
+                code, err, argv = self.install(None, self.prefix(None), host=host)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(argv[:4], ["install", "--prefix", str(self.tmp / "opt" / "metacodes"), "--upgrade"])
+                self.assertNotIn("--release-base", argv)
                 self.assertTrue(mirror.served("/latest"))
 
     def test_a_published_release_is_the_archive_of_the_hosts_target(self):
