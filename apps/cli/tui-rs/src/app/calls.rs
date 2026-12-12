@@ -146,7 +146,20 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
 }
 
 pub fn starts_turn(ask: &Ask) -> bool {
-    matches!(ask, Ask::GoalContinue | Ask::Retry | Ask::Skill { .. })
+    matches!(
+        ask,
+        Ask::GoalContinue
+            | Ask::Retry
+            | Ask::Compact
+            | Ask::Skill { .. }
+            | Ask::TeamworkInterview(_)
+            | Ask::Slot {
+                slot: crate::kernel::Slot::TeamworkPrepare
+                    | crate::kernel::Slot::TeamworkInterview
+                    | crate::kernel::Slot::TeamworkStart,
+                ..
+            }
+    )
 }
 
 pub fn prepare_turn<K: Kernel + ?Sized>(state: &mut UiState, kernel: &mut K) {
@@ -214,15 +227,21 @@ pub fn prepare_turn<K: Kernel + ?Sized>(state: &mut UiState, kernel: &mut K) {
         return;
     }
 
-    state.effort = None;
-    state.stale_kernel_offer = None;
     if let Some(key) = active_key {
         state.remembered_efforts.remove(&key);
     }
-    let _ = kernel.call(&Call::Json(
-        crate::kernel::Slot::SetReasoningEffort,
-        r#"{"reasoning_effort":null}"#.to_string(),
-    ));
+    if kernel
+        .call(&Call::Json(
+            crate::kernel::Slot::SetReasoningEffort,
+            r#"{"reasoning_effort":null}"#.to_string(),
+        ))
+        .is_ok()
+    {
+        state.effort = None;
+        state.stale_kernel_offer = None;
+    } else {
+        state.stale_kernel_offer = Some(offer.offer_id);
+    }
 }
 
 pub fn finish_run<K: Kernel + ?Sized>(kernel: &mut K) -> Option<Event> {

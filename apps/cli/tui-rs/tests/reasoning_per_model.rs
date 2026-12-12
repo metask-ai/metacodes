@@ -2627,11 +2627,12 @@ fn offers_refreshed_reconciles_removed_effort_level_and_clears_kernel_session() 
     assert!(effort_calls(&d).is_empty());
 
     let refreshed = refreshed_metask_offers_json(
-        &[offer(
+        &[offer_with_start_candidate(
             "o-hy4",
             "metask",
             "hy4-flash",
             "HY4 Flash",
+            true,
             json!([{
                 "id": "reasoning_effort",
                 "label": "Reasoning effort",
@@ -2670,11 +2671,12 @@ fn offers_refreshed_reconciles_empty_controls_and_allows_effort_default() {
     reports::adopt_offers(&mut d.state, &five_class_catalog());
 
     let untranslated = refreshed_metask_offers_json(
-        &[offer(
+        &[offer_with_start_candidate(
             "o-hy4",
             "metask",
             "hy4-flash",
             "HY4 Flash",
+            true,
             json!([]),
         )],
         "listed",
@@ -2727,11 +2729,12 @@ fn startup_async_refresh_reconciles_disallowed_legacy_or_flag_effort() {
     );
 
     let refreshed = refreshed_metask_offers_json(
-        &[offer(
+        &[offer_with_start_candidate(
             "metask:gw:glm-5.3-flash",
             "metask",
             "glm-5.3-flash",
             "GLM 5.3 Flash",
+            true,
             json!([{
                 "id": "reasoning_effort",
                 "label": "Reasoning effort",
@@ -2772,11 +2775,12 @@ fn offers_refreshed_during_streaming_defers_effort_clear_until_run_ended() {
     assert!(d.state.is_generating());
 
     let refreshed = refreshed_metask_offers_json(
-        &[offer(
+        &[offer_with_start_candidate(
             "o-hy4",
             "metask",
             "hy4-flash",
             "HY4 Flash",
+            true,
             json!([]),
         )],
         "listed",
@@ -3019,6 +3023,7 @@ fn conformance_matrix_c1_through_c8_dual_wire_and_all_actions() {
                     "model": row.id,
                     "display_name": row.id,
                     "protocol": protocol,
+                    "start_candidate": true,
                     "limits": {"context_window": 200_000},
                     "controls": controls,
                 })
@@ -3336,11 +3341,12 @@ fn failed_queued_model_switch_preserves_pending_effort_clear_before_next_turn() 
 
     let v2 = refreshed_metask_offers_json(
         &[
-            offer(
+            offer_with_start_candidate(
                 "o-hy4",
                 "metask",
                 "hy4-flash",
                 "HY4 Flash",
+                true,
                 json!([{
                     "id": "reasoning_effort",
                     "label": "Reasoning effort",
@@ -3349,11 +3355,12 @@ fn failed_queued_model_switch_preserves_pending_effort_clear_before_next_turn() 
                     "default": "high",
                 }]),
             ),
-            offer(
+            offer_with_start_candidate(
                 "o-glm",
                 "metask",
                 "glm-5.3-flash",
                 "GLM 5.3 Flash",
+                true,
                 json!([{
                     "id": "reasoning_effort",
                     "label": "Reasoning effort",
@@ -3920,5 +3927,335 @@ fn scope_once_revert_reconciles_stale_previous_effort_for_idle_and_next_turn() {
                 vec!["q".to_string(), "next on A".to_string()]
             );
         }
+    }
+}
+
+#[test]
+fn metask_offer_without_start_candidate_is_non_authoritative_even_when_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 30, dir.path());
+    d.state.offer_in_use = Some("o-hy4".into());
+    d.state.route_provider = Some("Metask".into());
+    d.state.route_model = Some(ModelKey::new("metask", "hy4-flash"));
+    d.state.effort = Some("medium".into());
+    d.state
+        .remembered_efforts
+        .insert(ModelKey::new("metask", "hy4-flash"), "medium".into());
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":null}"#.into()),
+    );
+
+    let legacy_listed = refreshed_metask_offers_json(
+        &[offer(
+            "o-hy4",
+            "metask",
+            "hy4-flash",
+            "HY4 Flash",
+            json!([]),
+        )],
+        "listed",
+    );
+    deliver_offers_refreshed(&mut d, legacy_listed);
+
+    assert_eq!(d.state.effort.as_deref(), Some("medium"));
+    assert_eq!(
+        d.state
+            .remembered_efforts
+            .get(&ModelKey::new("metask", "hy4-flash"))
+            .map(String::as_str),
+        Some("medium")
+    );
+    assert!(effort_calls(&d).is_empty());
+}
+
+#[test]
+fn compact_reconciles_disallowed_effort_before_invoking_provider() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 30, dir.path());
+    let cat = offers_json(&[offer_with_start_candidate(
+        "o-hy4",
+        "metask",
+        "hy4-flash",
+        "HY4 Flash",
+        true,
+        json!([{
+            "id": "reasoning_effort",
+            "label": "Reasoning effort",
+            "kind": "enumeration",
+            "values": ["low", "high"],
+            "default": "high",
+        }]),
+    )]);
+    d.kernel.offers = Some(cat.clone());
+    d.kernel.offer_in_use = Some("o-hy4".into());
+    d.kernel.route = Some(RouteSummary {
+        provider: "metask".into(),
+        provider_name: "Metask".into(),
+        channel: "default".into(),
+        offer_id: Some("o-hy4".into()),
+        model: "hy4-flash".into(),
+        endpoint: "https://gw.example/v1/messages".into(),
+        origin: Origin::MetaskSignIn,
+        effort: Some("medium".into()),
+    });
+    d.state.offer_in_use = Some("o-hy4".into());
+    d.state.route_provider = Some("Metask".into());
+    d.state.route_model = Some(ModelKey::new("metask", "hy4-flash"));
+    d.state.effort = Some("medium".into());
+    d.state
+        .remembered_efforts
+        .insert(ModelKey::new("metask", "hy4-flash"), "medium".into());
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":null}"#.into()),
+    );
+
+    let mut pending = Pending::default();
+    apply_all(
+        &mut d.state,
+        vec![Effect::Kernel(Ask::Compact)],
+        &mut d.kernel,
+        &mut pending,
+    );
+
+    assert_eq!(d.state.effort, None);
+    assert!(
+        !d.state
+            .remembered_efforts
+            .contains_key(&ModelKey::new("metask", "hy4-flash"))
+    );
+    let clear_pos = d
+        .kernel
+        .calls
+        .iter()
+        .position(|c| matches!(c, Call::Json(Slot::SetReasoningEffort, _)))
+        .expect("SetReasoningEffort(null) before Compact");
+    let compact_pos = d
+        .kernel
+        .calls
+        .iter()
+        .position(|c| *c == Call::Compact)
+        .expect("Compact call");
+    assert!(clear_pos < compact_pos, "{:?}", d.kernel.calls);
+    assert_eq!(effort_calls(&d), vec![json!({"reasoning_effort": null})]);
+}
+
+#[test]
+fn teamwork_prepare_interview_and_start_reconcile_disallowed_effort() {
+    let cat = offers_json(&[offer_with_start_candidate(
+        "o-hy4",
+        "metask",
+        "hy4-flash",
+        "HY4 Flash",
+        true,
+        json!([{
+            "id": "reasoning_effort",
+            "label": "Reasoning effort",
+            "kind": "enumeration",
+            "values": ["low", "high"],
+            "default": "high",
+        }]),
+    )]);
+    let cases = [
+        (
+            "prepare",
+            Effect::Kernel(Ask::Slot {
+                purpose: Purpose::TeamworkPrepared,
+                slot: Slot::TeamworkPrepare,
+                request: r#"{"request":"ship it"}"#.into(),
+            }),
+            Call::Json(Slot::TeamworkPrepare, r#"{"request":"ship it"}"#.into()),
+        ),
+        (
+            "interview",
+            Effect::Kernel(Ask::TeamworkInterview(r#"{"run_id":"r1"}"#.into())),
+            Call::TeamworkInterview(r#"{"run_id":"r1"}"#.into()),
+        ),
+        (
+            "start",
+            Effect::Kernel(Ask::Slot {
+                purpose: Purpose::TeamworkStarted,
+                slot: Slot::TeamworkStart,
+                request: r#"{"run_id":"r1","decision":"approve"}"#.into(),
+            }),
+            Call::Json(
+                Slot::TeamworkStart,
+                r#"{"run_id":"r1","decision":"approve"}"#.into(),
+            ),
+        ),
+    ];
+
+    for (label, effect, expected_call) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = Driver::new("", 100, 30, dir.path());
+        d.kernel.offers = Some(cat.clone());
+        d.kernel.offer_in_use = Some("o-hy4".into());
+        d.kernel.route = Some(RouteSummary {
+            provider: "metask".into(),
+            provider_name: "Metask".into(),
+            channel: "default".into(),
+            offer_id: Some("o-hy4".into()),
+            model: "hy4-flash".into(),
+            endpoint: "https://gw.example/v1/messages".into(),
+            origin: Origin::MetaskSignIn,
+            effort: Some("medium".into()),
+        });
+        d.state.offer_in_use = Some("o-hy4".into());
+        d.state.route_provider = Some("Metask".into());
+        d.state.route_model = Some(ModelKey::new("metask", "hy4-flash"));
+        d.state.effort = Some("medium".into());
+        d.state
+            .remembered_efforts
+            .insert(ModelKey::new("metask", "hy4-flash"), "medium".into());
+        d.kernel.json.insert(
+            Slot::SetReasoningEffort,
+            Ok(r#"{"reasoning_effort":null}"#.into()),
+        );
+        d.kernel.json.insert(
+            Slot::TeamworkPrepare,
+            Ok(r#"{"run_id":"r1","terms":"","request":"ship it"}"#.into()),
+        );
+        d.kernel
+            .json
+            .insert(Slot::TeamworkStart, Ok(r#"{"run_id":"r1"}"#.into()));
+
+        let mut pending = Pending::default();
+        apply_all(&mut d.state, vec![effect], &mut d.kernel, &mut pending);
+
+        assert_eq!(d.state.effort, None, "{label}");
+        assert!(
+            !d.state
+                .remembered_efforts
+                .contains_key(&ModelKey::new("metask", "hy4-flash")),
+            "{label}"
+        );
+        let clear_pos = d
+            .kernel
+            .calls
+            .iter()
+            .position(|c| matches!(c, Call::Json(Slot::SetReasoningEffort, _)))
+            .unwrap_or_else(|| {
+                panic!(
+                    "{label}: missing SetReasoningEffort(null): {:?}",
+                    d.kernel.calls
+                )
+            });
+        let tw_pos = d
+            .kernel
+            .calls
+            .iter()
+            .position(|c| *c == expected_call)
+            .unwrap_or_else(|| panic!("{label}: missing teamwork call: {:?}", d.kernel.calls));
+        assert!(clear_pos < tw_pos, "{label}: {:?}", d.kernel.calls);
+        assert_eq!(
+            effort_calls(&d),
+            vec![json!({"reasoning_effort": null})],
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn refresh_during_teamwork_interview_busy_preserves_stale_effort_until_start_or_compact() {
+    for follow_with_compact in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = Driver::new("", 100, 30, dir.path());
+        let refreshed = refreshed_metask_offers_json(
+            &[offer_with_start_candidate(
+                "o-hy4",
+                "metask",
+                "hy4-flash",
+                "HY4 Flash",
+                true,
+                json!([{
+                    "id": "reasoning_effort",
+                    "label": "Reasoning effort",
+                    "kind": "enumeration",
+                    "values": ["low", "high"],
+                    "default": "high",
+                }]),
+            )],
+            "listed",
+        );
+        d.kernel.offers = Some(refreshed.clone());
+        d.kernel.offer_in_use = Some("o-hy4".into());
+        d.state.offer_in_use = Some("o-hy4".into());
+        d.state.route_provider = Some("Metask".into());
+        d.state.route_model = Some(ModelKey::new("metask", "hy4-flash"));
+        d.state.effort = Some("medium".into());
+        d.state
+            .remembered_efforts
+            .insert(ModelKey::new("metask", "hy4-flash"), "medium".into());
+        assert!(!d.state.is_generating());
+
+        d.kernel
+            .json_queue
+            .entry(Slot::SetReasoningEffort)
+            .or_default()
+            .extend([
+                Err("Busy: teamwork interview in progress".into()),
+                Ok(r#"{"reasoning_effort":null}"#.into()),
+            ]);
+        d.kernel
+            .json
+            .insert(Slot::TeamworkStart, Ok(r#"{"run_id":"r1"}"#.into()));
+
+        deliver_offers_refreshed(&mut d, refreshed);
+
+        assert_eq!(
+            d.state.effort.as_deref(),
+            Some("medium"),
+            "UiState must remain consistent after Busy reconcile refusal (compact={follow_with_compact})"
+        );
+        assert_eq!(
+            d.state.stale_kernel_offer.as_deref(),
+            Some("o-hy4"),
+            "stale_kernel_offer must be preserved after Busy refusal (compact={follow_with_compact})"
+        );
+        assert!(
+            !d.state
+                .remembered_efforts
+                .contains_key(&ModelKey::new("metask", "hy4-flash")),
+            "disallowed effort must not remain remembered (compact={follow_with_compact})"
+        );
+        assert_eq!(effort_calls(&d).len(), 1);
+        d.kernel.calls.clear();
+
+        let (effect, expected_call) = if follow_with_compact {
+            (Effect::Kernel(Ask::Compact), Call::Compact)
+        } else {
+            let req = r#"{"run_id":"r1","decision":"approve"}"#.to_string();
+            (
+                Effect::Kernel(Ask::Slot {
+                    purpose: Purpose::TeamworkStarted,
+                    slot: Slot::TeamworkStart,
+                    request: req.clone(),
+                }),
+                Call::Json(Slot::TeamworkStart, req),
+            )
+        };
+        let mut pending = Pending::default();
+        apply_all(&mut d.state, vec![effect], &mut d.kernel, &mut pending);
+
+        assert_eq!(d.state.effort, None, "compact={follow_with_compact}");
+        assert_eq!(
+            d.state.stale_kernel_offer, None,
+            "compact={follow_with_compact}"
+        );
+        let clear_pos = d
+            .kernel
+            .calls
+            .iter()
+            .position(|c| matches!(c, Call::Json(Slot::SetReasoningEffort, _)))
+            .expect("retry SetReasoningEffort(null) before next model request");
+        let next_pos = d
+            .kernel
+            .calls
+            .iter()
+            .position(|c| *c == expected_call)
+            .expect("subsequent model request");
+        assert!(clear_pos < next_pos, "{:?}", d.kernel.calls);
+        assert_eq!(effort_calls(&d), vec![json!({"reasoning_effort": null})]);
     }
 }

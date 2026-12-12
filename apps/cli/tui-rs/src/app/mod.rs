@@ -1839,17 +1839,17 @@ fn run_reverted(state: &mut UiState, reverted: Option<String>) -> Vec<Effect> {
                 if !state.queued_switch_pending
                     && !sent_effort
                     && state.effort.is_none()
-                    && state.stale_kernel_offer.take().is_some()
+                    && let Some(offer_id) = state.stale_kernel_offer.clone()
                 {
-                    fx.push(reports::reconcile_effort_clear_request());
+                    fx.push(reports::reconcile_effort_clear_request(offer_id, None));
                 }
                 fx.extend(finish_post_switch_turn(state));
             } else if !state.queued_switch_pending
                 && !state.is_generating()
                 && state.effort.is_none()
-                && state.stale_kernel_offer.take().is_some()
+                && let Some(offer_id) = state.stale_kernel_offer.clone()
             {
-                fx.push(reports::reconcile_effort_clear_request());
+                fx.push(reports::reconcile_effort_clear_request(offer_id, None));
             }
             fx
         }
@@ -2515,17 +2515,17 @@ fn model_selected(
                     extra.extend(effort_fx);
                     if !sent_effort
                         && state.effort.is_none()
-                        && state.stale_kernel_offer.take().is_some()
+                        && let Some(offer_id) = state.stale_kernel_offer.clone()
                     {
-                        extra.push(reports::reconcile_effort_clear_request());
+                        extra.push(reports::reconcile_effort_clear_request(offer_id, None));
                     }
                     extra.extend(finish_post_switch_turn(state));
                 }
             } else if !state.is_generating()
                 && state.effort.is_none()
-                && state.stale_kernel_offer.take().is_some()
+                && let Some(offer_id) = state.stale_kernel_offer.clone()
             {
-                extra.push(reports::reconcile_effort_clear_request());
+                extra.push(reports::reconcile_effort_clear_request(offer_id, None));
             }
         }
     }

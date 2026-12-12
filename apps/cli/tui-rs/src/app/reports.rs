@@ -23,7 +23,10 @@ pub enum Purpose {
     McpReconnect(Option<String>),
     McpProgress,
     Effort(Option<String>),
-    ReconcileEffort,
+    ReconcileEffort {
+        offer_id: String,
+        previous: Option<String>,
+    },
     AddDir(String),
     Kg,
     KgPlanRoot,
@@ -227,16 +230,16 @@ pub fn reconcile_current_offer(state: &mut UiState) -> Vec<Effect> {
         return Vec::new();
     }
     let offer_id = offer.offer_id.clone();
+    let previous = active.to_string();
     state.effort = None;
+    state.stale_kernel_offer = Some(offer_id.clone());
     if let Some(key) = state.current_model_key() {
         state.remembered_efforts.remove(&key);
     }
     if state.is_generating() {
-        state.stale_kernel_offer = Some(offer_id);
         return Vec::new();
     }
-    state.stale_kernel_offer = None;
-    vec![reconcile_effort_clear_request()]
+    vec![reconcile_effort_clear_request(offer_id, Some(previous))]
 }
 
 #[must_use]
@@ -315,9 +318,9 @@ pub fn effort_request(effort: Option<&str>) -> Effect {
     )
 }
 
-pub fn reconcile_effort_clear_request() -> Effect {
+pub fn reconcile_effort_clear_request(offer_id: String, previous: Option<String>) -> Effect {
     ask(
-        Purpose::ReconcileEffort,
+        Purpose::ReconcileEffort { offer_id, previous },
         Slot::SetReasoningEffort,
         serde_json::json!({ "reasoning_effort": null }).to_string(),
     )
@@ -1240,11 +1243,31 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 fx
             }
         },
-        Purpose::ReconcileEffort => {
+        Purpose::ReconcileEffort { offer_id, previous } => {
+            let same_offer = state.offer_in_use.as_deref() == Some(offer_id.as_str())
+                || state
+                    .current_offer
+                    .as_ref()
+                    .is_some_and(|o| o.offer_id == offer_id);
             if json.is_ok() {
-                state.stale_kernel_offer = None;
+                if state.stale_kernel_offer.as_deref() == Some(offer_id.as_str()) {
+                    state.stale_kernel_offer = None;
+                }
+                if same_offer {
+                    state.effort = None;
+                }
+                Vec::new()
+            } else if same_offer {
+                state.stale_kernel_offer = Some(offer_id);
+                if state.effort.is_none()
+                    && let Some(prev) = previous
+                {
+                    state.effort = Some(prev);
+                }
+                vec![Effect::Redraw]
+            } else {
+                Vec::new()
             }
-            Vec::new()
         }
         Purpose::AddDir(dir) => match json {
             Ok(json) => {

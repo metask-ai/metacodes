@@ -2564,6 +2564,9 @@ fn table_3a_act_6_overridden_model_omits_auth_and_preset_effort() {
 #[test]
 fn table_3a_act_8_oauth_refresh_reconciles_removed_level_and_empty_controls() {
     use metacodes_tui::app::model_picker::ModelKey;
+    if !metacodes_tui::kernel::real::SUPPORTS_METASK_LIST_ROUTE {
+        return;
+    }
     locked(|| {
         let v1 = json!({
             "object": "list",

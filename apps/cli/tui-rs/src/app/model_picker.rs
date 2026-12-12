@@ -93,22 +93,10 @@ pub fn parse_offers(json: &str) -> Vec<Offer> {
     let Some(list) = list else {
         return Vec::new();
     };
-    let listed_provider = (root["refresh"]["outcome"].as_str() == Some("listed"))
-        .then(|| root["refresh"]["provider"].as_str())
-        .flatten()
-        .filter(|s| !s.is_empty());
     list.iter()
         .filter_map(|o| {
             let model = text(o, "model")?;
             let provider = text(o, "provider")?;
-            let start_candidate = o
-                .get("start_candidate")
-                .and_then(Value::as_bool)
-                .or_else(|| {
-                    listed_provider
-                        .is_some_and(|p| p.eq_ignore_ascii_case(&provider))
-                        .then_some(true)
-                });
             Some(Offer {
                 offer_id: text(o, "offer_id")?,
                 revision: o.get("offer_revision").and_then(Value::as_u64).unwrap_or(0),
@@ -125,7 +113,7 @@ pub fn parse_offers(json: &str) -> Vec<Offer> {
                     .and_then(|l| l.get("context_window"))
                     .and_then(Value::as_u64),
                 is_default: o.get("default").and_then(Value::as_bool).unwrap_or(false),
-                start_candidate,
+                start_candidate: o.get("start_candidate").and_then(Value::as_bool),
                 controls: o
                     .get("controls")
                     .and_then(Value::as_array)
