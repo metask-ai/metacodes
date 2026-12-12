@@ -643,12 +643,6 @@ jobs:
         run: python3 scripts/npm_publish.py stage --product "$RELEASE_PRODUCT" --dist "$RUNNER_TEMP/dist" --work "$RUNNER_TEMP/npm-work" --out "$RUNNER_TEMP/npm"
       - name: npm checks every package without publishing
         run: python3 scripts/npm_publish.py publish --packages "$RUNNER_TEMP/npm" --dry-run
-      - name: CDN bundle rehearsal (metacodes)
-        if: needs.release-source.outputs.product == 'metacodes'
-        run: |
-          set -euo pipefail
-          python3 scripts/release_sums.py "$RUNNER_TEMP/dist" "$RELEASE_REF"
-          python3 scripts/cdn_publish.py stage --version "$RELEASE_REF" --dist "$RUNNER_TEMP/dist" --repo-root . --out "$RUNNER_TEMP/cdn"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: npm-packages
@@ -780,6 +774,33 @@ jobs:
             echo
             echo "Users do not get ${RELEASE_REF} until step 2 has finished: \`metacodes update\` and install.sh read the CloudBase CDN, which still names the previous release until then."
           } >> "$GITHUB_STEP_SUMMARY"
+
+  cdn-rehearsal:
+    name: CDN bundle rehearsal
+    needs: [release-source, build-posix, build-windows]
+    if: ${{ !cancelled() && needs.release-source.result == 'success' && needs.build-posix.result == 'success' && needs.build-windows.result == 'success' && needs.release-source.outputs.product == 'metacodes' && github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_PRODUCT: ${{ needs.release-source.outputs.product }}
+    steps:
+      - *checkout-release
+      - *check-release-source
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: archives-*
+          path: ${{ runner.temp }}/dist
+          merge-multiple: true
+      - name: Checksums of the published releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/agentcore_release.py fetch-published-sums --out "$RUNNER_TEMP/published" --skip "$RELEASE_REF"
+      - name: The deliverables are one consistent release
+        run: python3 scripts/agentcore_release.py verify-dist --product "$RELEASE_PRODUCT" --dist "$RUNNER_TEMP/dist" --published-sums "$RUNNER_TEMP/published"
+      - name: SHA256SUMS over every archive
+        run: python3 scripts/release_sums.py "$RUNNER_TEMP/dist" "$RELEASE_REF"
+      - name: CDN bundle rehearsal (metacodes)
+        run: python3 scripts/cdn_publish.py stage --version "$RELEASE_REF" --dist "$RUNNER_TEMP/dist" --repo-root . --out "$RUNNER_TEMP/cdn"
 
   npm:
     name: Publish npm packages

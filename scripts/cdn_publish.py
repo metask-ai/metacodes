@@ -14,6 +14,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
@@ -33,12 +34,11 @@ SITE_DEPLOY_PATH = "/metacode"
 ARCHIVE_TARGETS = ("aarch64-macos", "x86_64-macos", "aarch64-linux-gnu", "x86_64-linux-gnu", "x86_64-windows-gnu")
 INSTALLERS = ("install.sh", "install.ps1")
 SITE_FILES = (
-    "index.html", "styles.css", "favicon.svg",
-    "changelog.html", "changelog.json",
-    "install.sh", "install.ps1", "install.txt", "manifest.json", "manifest-0.3.json",
-    "legacy/0.2.33/install.sh", "legacy/0.2.33/install.ps1", "legacy/0.2.33/install.txt",
-    "schemas/metacode-artifact-manifest.v1.schema.json",
-    "metacodes/install.sh", "metacodes/install.ps1", "metacodes/latest.txt",
+    "index.html",
+    "favicon.svg",
+    "metacodes/install.sh",
+    "metacodes/install.ps1",
+    "metacodes/latest.txt",
 )
 VERIFY_ATTEMPTS = 3
 VERIFY_DELAY_S = 5
@@ -428,11 +428,17 @@ def git_probe(repo: Path, *args: str) -> Tuple[int, str]:
     return proc.returncode, proc.stdout.decode("utf-8", errors="replace")
 
 
+def git_bytes(repo: Path, *args: str) -> Tuple[int, bytes]:
+    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=False)
+    return proc.returncode, proc.stdout
+
+
 @dataclass(frozen=True)
 class SitePlan:
     root: Path
     branch: str
     changed: bool
+    resumed_branch: bool
     index_text: str
     latest_text: str
 
@@ -443,10 +449,107 @@ def fetch_origin(site: Path) -> None:
         raise PublishError("cannot fetch origin for the site checkout: " + proc.stderr.decode("utf-8", errors="replace").strip())
 
 
+class ReleaseNotesSpanFinder(HTMLParser):
+    def __init__(self, text: str) -> None:
+        super().__init__(convert_charrefs=False)
+        self.text = text
+        self.line_offsets: List[int] = []
+        offset = 0
+        for line in text.splitlines(keepends=True):
+            self.line_offsets.append(offset)
+            offset += len(line)
+        self.spans: List[Tuple[int, int]] = []
+        self.active_tag: Optional[str] = None
+        self.active_start = 0
+        self.depth = 0
+
+    def _offset(self) -> int:
+        line, col = self.getpos()
+        if line - 1 < len(self.line_offsets):
+            return self.line_offsets[line - 1] + col
+        return len(self.text)
+
+    def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        if self.active_tag is None:
+            if any(name == "data-release-notes" for name, _ in attrs):
+                self.active_tag = tag
+                self.active_start = self._offset()
+                self.depth = 1
+        elif tag == self.active_tag:
+            self.depth += 1
+
+    def handle_startendtag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
+        if self.active_tag is None and any(name == "data-release-notes" for name, _ in attrs):
+            start = self._offset()
+            raw = self.get_starttag_text() or ""
+            self.spans.append((start, start + len(raw)))
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.active_tag is not None and tag == self.active_tag:
+            self.depth -= 1
+            if self.depth == 0:
+                end = self.text.find(">", self._offset())
+                if end != -1:
+                    self.spans.append((self.active_start, end + 1))
+                self.active_tag = None
+
+
+def mask_release_notes(text: str) -> str:
+    finder = ReleaseNotesSpanFinder(text)
+    finder.feed(text)
+    finder.close()
+    if not finder.spans:
+        return text
+    parts: List[str] = []
+    cursor = 0
+    for start, end in finder.spans:
+        parts.append(text[cursor:start])
+        parts.append("<data-release-notes/>")
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts)
+
+
 def mask_markers(text: str) -> str:
+    text = mask_release_notes(text)
     text = VERSION_MARK.sub(lambda match: match.group(1) + "?" + match.group(2), text)
     text = DATE_MARK.sub(lambda match: match.group(1) + "?" + match.group(2) + "?" + match.group(3), text)
     return LINK_MARK.sub(lambda match: match.group(1) + "?" + match.group(2), text)
+
+
+def is_expected_publish_commit(
+    site: Path,
+    head: str,
+    origin_main: str,
+    branch: str,
+    version: str,
+    published: str,
+    latest_text: str,
+) -> bool:
+    rc, ref = git_probe(site, "symbolic-ref", "-q", "HEAD")
+    if rc != 0 or ref.strip() != f"refs/heads/{branch}":
+        return False
+    rc, parents_out = git_probe(site, "rev-list", "--parents", "-n", "1", "HEAD")
+    if rc != 0 or parents_out.strip().split() != [head, origin_main]:
+        return False
+    rc, diff_out = git_bytes(site, "diff", "--name-only", "-z", origin_main, head)
+    if rc != 0:
+        return False
+    changed_paths = [item.decode("utf-8", errors="surrogateescape") for item in diff_out.split(b"\x00") if item]
+    if not changed_paths or not set(changed_paths) <= {"metacodes/latest.txt", "index.html"}:
+        return False
+    rc, base_index_bytes = git_bytes(site, "show", f"{origin_main}:index.html")
+    if rc != 0:
+        return False
+    try:
+        expected_index = apply_markers(base_index_bytes.decode("utf-8"), version, published).encode("utf-8")
+    except (UnicodeDecodeError, PublishError):
+        return False
+    index_path = site / "index.html"
+    latest_path = site / "metacodes" / "latest.txt"
+    if index_path.is_symlink() or not index_path.is_file() or latest_path.is_symlink() or not latest_path.is_file():
+        return False
+    return index_path.read_bytes() == expected_index and latest_path.read_bytes() == latest_text.encode("utf-8")
 
 
 def live_drift(site: Path) -> List[str]:
@@ -487,13 +590,18 @@ def plan_site(site: Path, version: str, published: str, latest_text: str, allow_
     head = git(site, "rev-parse", "HEAD").strip()
     rc, origin_main = git_probe(site, "rev-parse", "--verify", "-q", "refs/remotes/origin/main")
     origin_main = origin_main.strip()
+    branch = f"cdn-publish/{version}"
+    resumed_branch = False
     if rc != 0 or head != origin_main:
-        raise PublishError(
-            f"the site checkout is at {head[:12]} but origin/main is at {origin_main[:12] or 'nothing'}; "
-            "publish only from a checkout that equals origin/main. Update it first: "
-            f"git -C {site} checkout main && git -C {site} pull --ff-only "
-            "(if a cdn-publish branch is waiting for its PR, push and merge it first), then rerun"
-        )
+        if rc == 0 and is_expected_publish_commit(site, head, origin_main, branch, version, published, latest_text):
+            resumed_branch = True
+        else:
+            raise PublishError(
+                f"the site checkout is at {head[:12]} but origin/main is at {origin_main[:12] or 'nothing'}; "
+                f"publish only from origin/main or an unmodified {branch} commit on top of origin/main. Update it first: "
+                f"git -C {site} checkout main && git -C {site} pull --ff-only "
+                "(if another cdn-publish branch is waiting for its PR, push and merge it first), then rerun"
+            )
     for name in SITE_FILES:
         require_file(site / name, f"site file {name}")
     rc, _ = git_probe(site, "check-ignore", "-q", ".release/staging/index.html")
@@ -517,7 +625,6 @@ def plan_site(site: Path, version: str, published: str, latest_text: str, allow_
     new_index = apply_markers(index, version, published)
     current_latest = read_text(site / "metacodes" / "latest.txt")
     changed = new_index != index or latest_text != current_latest
-    branch = f"cdn-publish/{version}"
     if changed:
         rc, _ = git_probe(site, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
         if rc == 0:
@@ -526,7 +633,7 @@ def plan_site(site: Path, version: str, published: str, latest_text: str, allow_
             rc, _ = git_probe(site, "var", variable)
             if rc != 0:
                 raise PublishError("git has no author identity in the site checkout; set user.name and user.email")
-    return SitePlan(site, branch, changed, new_index, latest_text)
+    return SitePlan(site, branch, changed, resumed_branch, new_index, latest_text)
 
 
 def apply_site(plan: SitePlan, version: str) -> str:
@@ -561,11 +668,6 @@ def stage_site(site: Path, staging: Path) -> None:
         destination = staging / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(site / name, destination)
-    changelog = json.loads(read_text(staging / "changelog.json"))
-    install_lines = read_text(staging / "install.txt").splitlines()
-    site_version = str(changelog[0]["version"])
-    if len(install_lines) < 2 or install_lines[1] != f"version={site_version}":
-        raise PublishError("changelog.json and install.txt versions must match")
     page = SITE_VERSION_MARK.search(read_text(staging / "index.html"))
     latest_lines = read_text(staging / "metacodes" / "latest.txt").splitlines()
     if page is None or f"version={page.group(1)}" not in latest_lines:
@@ -649,6 +751,8 @@ def print_plan(version: str, live: Optional[str], bundle_root: Path, plan: SiteP
     print("  " + shlex.join(tcb_argv(["--config-file", str(site / "cloudbaserc.json"), "app", "deploy", "--cwd", ".", "--force", "--yes", "--json"])) + "  (from .release/staging)")
     if plan.changed:
         print(f"site: would commit metacodes/latest.txt and index.html on new branch {plan.branch} in {site} (not pushed)")
+    elif plan.resumed_branch:
+        print(f"site: would reuse existing commit on branch {plan.branch} in {site} (no new commit)")
     else:
         print(f"site: already names {version}; no commit")
 
@@ -681,12 +785,16 @@ def publish(args: argparse.Namespace) -> int:
         deploy_site(site)
         verify_site(version, latest_text)
     print(f"published {version}: {DOWNLOADS_BASE}/v{version} verified; {LIVE_BASE}/latest.txt names {version}")
-    if plan.changed:
-        print(f"site: committed {commit_sha} on branch {plan.branch} in {site} (not pushed)")
+    if plan.changed or plan.resumed_branch:
+        if plan.changed:
+            print(f"site: committed {commit_sha} on branch {plan.branch} in {site} (not pushed)")
+        else:
+            print(f"site: kept existing commit {commit_sha} on branch {plan.branch} in {site} (not pushed)")
         print("next, by a person:")
         print(f"  1. git -C {site} push -u origin {plan.branch}")
         print(f"  2. gh pr create -R {SITE_SLUG} --head {plan.branch} --fill")
         print(f"  3. write the Chinese 本次更新 summary for {version} in index.html (the ul with data-release-notes) before merging")
+        print(f"  4. after the site PR merges, pull main and run publish {version} again to put the summary live: git -C {site} checkout main && git -C {site} pull --ff-only && python3 scripts/cdn_publish.py publish {version} --site-repo {site}")
     else:
         print(f"site: already names {version}; nothing to commit")
     return 0

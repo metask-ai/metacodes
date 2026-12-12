@@ -18,6 +18,22 @@ from unittest import mock
 
 from scripts import cdn_publish as cdn
 
+ROOT = Path(__file__).resolve().parents[2]
+METACODE_ONLY_FILES = (
+    "styles.css",
+    "changelog.html",
+    "changelog.json",
+    "install.sh",
+    "install.ps1",
+    "install.txt",
+    "manifest.json",
+    "manifest-0.3.json",
+    "legacy/0.2.33/install.sh",
+    "legacy/0.2.33/install.ps1",
+    "legacy/0.2.33/install.txt",
+    "schemas/metacode-artifact-manifest.v1.schema.json",
+)
+
 VERSION = "0.18.2"
 PREVIOUS = "0.18.1"
 CI_PUBLISHED = "2026-12-10"
@@ -155,7 +171,7 @@ def make_dist(root: Path) -> Path:
 
 def make_site(root: Path) -> Path:
     site = root / "site"
-    for name in cdn.SITE_FILES:
+    for name in (*cdn.SITE_FILES, *METACODE_ONLY_FILES):
         path = site / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(f"site file {name}\n".encode("utf-8"))
@@ -170,7 +186,7 @@ def make_site(root: Path) -> Path:
         encoding="utf-8",
     )
     (site / "changelog.json").write_text(json.dumps([{"version": "0.3.1"}]), encoding="utf-8")
-    (site / "install.txt").write_text("format=1\nversion=0.3.1\n", encoding="utf-8")
+    (site / "install.txt").write_text("format=1\nversion=0.2.33\n", encoding="utf-8")
     git(site, "init", "-q", "-b", "main")
     git(site, "add", "-A")
     git(site, "commit", "-q", "-m", "site")
@@ -235,6 +251,52 @@ class StageTests(unittest.TestCase):
         self.assertIn("document.querySelectorAll('[data-release=\"version\"]')", changed)
         with self.assertRaises(cdn.PublishError):
             cdn.apply_markers("<p>no markers</p>\n", VERSION, "2026-12-11")
+
+    def test_mask_markers_masks_nested_release_notes_and_not_outside(self) -> None:
+        old = (
+            '<p>keep</p>\n'
+            '<ul class="changes" data-release-notes="0.18.1">\n'
+            '  <li>old<ul><li>nested old</li></ul></li>\n'
+            '</ul>\n'
+            '<script>var x = document.querySelector("[data-release-notes]");</script>\n'
+        )
+        new = (
+            '<p>keep</p>\n'
+            '<ul class="changes" data-release-notes="0.18.2">\n'
+            '  <li>new<ul><li>a</li></ul><ul><li>b</li></ul></li>\n'
+            '</ul>\n'
+            '<script>var x = document.querySelector("[data-release-notes]");</script>\n'
+        )
+        self.assertEqual(cdn.mask_markers(old), cdn.mask_markers(new))
+        self.assertNotEqual(cdn.mask_markers(old), cdn.mask_markers(new.replace("<p>keep</p>", "<p>changed</p>")))
+        self.assertNotEqual(cdn.mask_markers(old), cdn.mask_markers(new.replace("var x =", "var y =")))
+        unclosed_a = '<ul data-release-notes="0.18.1"><li>a</li><p>tail-a</p>'
+        unclosed_b = '<ul data-release-notes="0.18.2"><li>b</li><p>tail-b</p>'
+        self.assertNotEqual(cdn.mask_markers(unclosed_a), cdn.mask_markers(unclosed_b))
+
+
+class WorkflowRehearsalTests(unittest.TestCase):
+    def test_release_workflow_never_runs_release_sums_before_verify_dist(self) -> None:
+        import yaml
+
+        workflow = yaml.safe_load((ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8"))
+        jobs = workflow["jobs"]
+        npm_runs = [step.get("run", "") for step in jobs["npm-stage"]["steps"]]
+        self.assertFalse(any("release_sums.py" in run or "cdn_publish.py" in run for run in npm_runs))
+        sums_jobs = []
+        for name, job in jobs.items():
+            runs = [step.get("run", "") for step in job.get("steps", [])]
+            sums_idx = [i for i, run in enumerate(runs) if 'scripts/release_sums.py "$RUNNER_TEMP/dist"' in run]
+            if not sums_idx:
+                continue
+            sums_jobs.append(name)
+            verify_idx = [i for i, run in enumerate(runs) if "agentcore_release.py verify-dist" in run]
+            self.assertTrue(verify_idx, f"job {name} runs release_sums.py over dist without verify-dist")
+            self.assertLess(verify_idx[0], sums_idx[0], f"job {name} runs release_sums.py over dist before verify-dist")
+            stage_idx = [i for i, run in enumerate(runs) if "cdn_publish.py stage" in run]
+            self.assertTrue(stage_idx, f"job {name} does not stage the CDN bundle")
+            self.assertLess(sums_idx[0], stage_idx[0], f"job {name} stages the CDN bundle before release_sums.py")
+        self.assertEqual(sums_jobs, ["publish", "cdn-rehearsal"])
 
 
 @unittest.skipIf(os.name == "nt", "the fake npx and gh are POSIX shebang scripts")
@@ -379,20 +441,25 @@ class PublishTests(unittest.TestCase):
         self.assertIn('data-release-notes="0.18.1"', index)
         self.assertIn("published 0.18.2", out)
         self.assertIn(f"git -C {self.site.resolve()} push -u origin cdn-publish/{VERSION}", out)
+        self.assertIn(f"python3 scripts/cdn_publish.py publish {VERSION} --site-repo {self.site.resolve()}", out)
 
     def test_rerun_is_idempotent(self) -> None:
         self.assertEqual(self.publish()[0], 0)
-        code, _, err = self.publish()
-        self.assertEqual(code, 1)
-        self.assertIn("origin/main", err)
-        self.merge_site_into_origin()
         first_head = self.site_head()
-        code, _, err = self.publish()
+        code, out, err = self.publish()
         self.assertEqual(code, 0, err)
         self.assertEqual(self.site_head(), first_head)
         self.assertEqual(git(self.site, "rev-list", "--count", "HEAD").strip(), "2")
-        self.assertEqual(self.tcb_kinds(), ["hosting", "app", "hosting", "app"])
+        self.assertIn(f"git -C {self.site.resolve()} push -u origin cdn-publish/{VERSION}", out)
+        self.assertIn(f"python3 scripts/cdn_publish.py publish {VERSION} --site-repo {self.site.resolve()}", out)
+        self.merge_site_into_origin()
+        code, out, err = self.publish()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.site_head(), first_head)
+        self.assertEqual(git(self.site, "rev-list", "--count", "HEAD").strip(), "2")
+        self.assertEqual(self.tcb_kinds(), ["hosting", "app", "hosting", "app", "hosting", "app"])
         self.assertIn(f"version={VERSION}\n", self.live_latest())
+        self.assertIn("nothing to commit", out)
 
     def test_refuses_a_draft_release(self) -> None:
         self.api(f"repos/metask-ai/metacodes/releases/tags/{VERSION}", {
@@ -510,12 +577,70 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(self.live_latest(), PREVIOUS_LATEST)
         self.assertEqual(git(self.site, "rev-parse", "--abbrev-ref", "HEAD").strip(), f"cdn-publish/{VERSION}")
         head = self.site_head()
-        self.merge_site_into_origin()
         os.environ["FAKE_TCB_MODE"] = ""
-        code, _, err = self.publish()
+        code, out, err = self.publish()
         self.assertEqual(code, 0, err)
         self.assertEqual(self.site_head(), head)
+        self.assertEqual(git(self.site, "rev-list", "--count", "HEAD").strip(), "2")
         self.assertIn(f"version={VERSION}\n", self.live_latest())
+        self.assertIn(f"git -C {self.site.resolve()} push -u origin cdn-publish/{VERSION}", out)
+
+    def test_refuses_cdn_publish_branch_that_does_not_match_expected_rerun_commit(self) -> None:
+        self.assertEqual(self.publish()[0], 0)
+        valid_head = self.site_head()
+
+        git(self.site, "checkout", "-q", "--detach", valid_head)
+        self.log.write_text("", encoding="utf-8")
+        code, _, err = self.publish()
+        self.assertEqual(code, 1)
+        self.assertIn("origin/main", err)
+        self.assertEqual(self.calls("npx"), [])
+
+        git(self.site, "checkout", "-q", "-b", "cdn-publish/0.18.1", valid_head)
+        code, _, err = self.publish()
+        self.assertEqual(code, 1)
+        self.assertIn("origin/main", err)
+        self.assertEqual(self.calls("npx"), [])
+
+        git(self.site, "checkout", "-q", f"cdn-publish/{VERSION}")
+        (self.site / "index.html").write_text(
+            (self.site / "index.html").read_text(encoding="utf-8").replace("old notes", "edited notes"),
+            encoding="utf-8",
+        )
+        git(self.site, "commit", "-q", "--amend", "--no-edit", "--", "index.html")
+        code, _, err = self.publish()
+        self.assertEqual(code, 1)
+        self.assertIn("origin/main", err)
+        self.assertEqual(self.calls("npx"), [])
+
+        git(self.site, "reset", "-q", "--hard", valid_head)
+        (self.site / "favicon.svg").write_text("<svg>extra</svg>\n", encoding="utf-8")
+        git(self.site, "commit", "-q", "--amend", "--no-edit", "--", "favicon.svg")
+        code, _, err = self.publish()
+        self.assertEqual(code, 1)
+        self.assertIn("origin/main", err)
+        self.assertEqual(self.calls("npx"), [])
+
+        git(self.site, "reset", "-q", "--hard", valid_head)
+        (self.site / "extra.txt").write_text("second commit\n", encoding="utf-8")
+        git(self.site, "add", "extra.txt")
+        git(self.site, "commit", "-qm", "second commit")
+        code, _, err = self.publish()
+        self.assertEqual(code, 1)
+        self.assertIn("origin/main", err)
+        self.assertEqual(self.calls("npx"), [])
+
+        git(self.site, "reset", "-q", "--hard", valid_head)
+        other = self.tmp / "other-advance"
+        git(self.tmp, "clone", "-q", str(self.origin), str(other))
+        (other / "ahead.txt").write_text("ahead\n", encoding="utf-8")
+        git(other, "add", "-A")
+        git(other, "commit", "-qm", "ahead")
+        git(other, "push", "-q", "origin", "HEAD:refs/heads/main")
+        code, _, err = self.publish()
+        self.assertEqual(code, 1)
+        self.assertIn("origin/main", err)
+        self.assertEqual(self.calls("npx"), [])
 
     def test_a_failed_site_commit_rolls_the_site_back(self) -> None:
         hook = self.site / ".git" / "hooks" / "pre-commit"
@@ -562,25 +687,66 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(self.calls("npx"), [])
 
     def test_live_drift_outside_the_markers_is_refused_unless_allowed(self) -> None:
-        (self.fake_root / "site" / "legacy" / "0.2.33" / "install.sh").write_bytes(b"#!/bin/sh\necho someone else\n")
+        (self.fake_root / "site" / "metacodes" / "install.sh").write_bytes(b"#!/bin/sh\necho someone else\n")
         before = self.site_head()
         code, _, err = self.publish()
         self.assertEqual(code, 1)
-        self.assertIn("legacy/0.2.33/install.sh", err)
+        self.assertIn("metacodes/install.sh", err)
         self.assertEqual(self.calls("npx"), [])
         self.assertEqual(self.site_head(), before)
         code, _, err = self.publish("--allow-site-drift")
         self.assertEqual(code, 0, err)
 
-    def test_live_homepage_markers_may_differ_from_the_checkout(self) -> None:
+    def test_live_homepage_markers_and_release_notes_may_differ_from_the_checkout(self) -> None:
         live_index = self.fake_root / "site" / "index.html"
         text = live_index.read_text(encoding="utf-8")
         text = text.replace('data-release="version">0.18.1<', 'data-release="version">0.17.0<')
         text = text.replace('datetime="2026-12-10">2026.12.10', 'datetime="2026-01-01">2026.01.01')
         text = text.replace("releases/tag/0.18.1", "releases/tag/0.17.0")
         live_index.write_text(text, encoding="utf-8")
+        new_notes = (
+            '<ul class="changes" data-release-notes="0.18.2">\n'
+            '  <li><strong>修复</strong><ul><li>item one</li></ul></li>\n'
+            '  <li><strong>新增</strong><ul><li>item two</li></ul></li>\n'
+            '</ul>'
+        )
+        updated = INDEX_HTML.replace(
+            '<ul class="changes" data-release-notes="0.18.1"><li>old notes</li></ul>',
+            new_notes,
+        )
+        (self.site / "index.html").write_text(updated, encoding="utf-8")
+        git(self.site, "commit", "-qam", "write release notes summary")
+        git(self.site, "push", "-q", "origin", "HEAD:refs/heads/main")
         code, _, err = self.publish()
         self.assertEqual(code, 0, err)
+        self.assertIn(new_notes, live_index.read_text(encoding="utf-8"))
+
+    def test_metacode_files_and_root_installers_are_never_staged_or_compared(self) -> None:
+        self.assertEqual(
+            set(cdn.SITE_FILES),
+            {"index.html", "favicon.svg", "metacodes/install.sh", "metacodes/install.ps1", "metacodes/latest.txt"},
+        )
+        live = self.fake_root / "site"
+        untouched = {
+            "install.sh": b"#!/bin/sh\necho live metacodes root sh\n",
+            "install.ps1": b"Write-Output live-metacodes-root-ps1\n",
+            "install.txt": b"format=1\nversion=0.2.33\n",
+            "manifest.json": b'{"version":"0.2.33"}\n',
+            "legacy/0.2.33/install.sh": b"#!/bin/sh\necho live legacy\n",
+        }
+        for rel, payload in untouched.items():
+            target = live / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(payload)
+        code, _, err = self.publish()
+        self.assertEqual(code, 0, err)
+        staging = self.site / ".release" / "staging"
+        staged = {path.relative_to(staging).as_posix() for path in staging.rglob("*") if path.is_file()}
+        self.assertEqual(staged, set(cdn.SITE_FILES))
+        for name in METACODE_ONLY_FILES:
+            self.assertNotIn(name, staged)
+        for rel, payload in untouched.items():
+            self.assertEqual((live / rel).read_bytes(), payload, rel)
 
     def test_cloudbaserc_root_must_be_the_staging_path(self) -> None:
         self.commit_cloudbaserc(root=".release/other")
