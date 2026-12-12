@@ -496,6 +496,7 @@ pub struct UiState {
     pub current_offer: Option<model_picker::Offer>,
     pub queued_commit: Option<model_picker::Commit>,
     pub pending_effort: Option<PendingEffort>,
+    pub pending_effort_clear: bool,
     pub deferred_goal_after_run: Option<bool>,
     pub pending_skill_changes: Vec<(String, skills::SkillState)>,
     pub credential_label: Option<String>,
@@ -605,6 +606,7 @@ impl UiState {
             current_offer: None,
             queued_commit: None,
             pending_effort: None,
+            pending_effort_clear: false,
             deferred_goal_after_run: None,
             pending_skill_changes: Vec::new(),
             credential_label: None,
@@ -644,6 +646,7 @@ impl UiState {
         self.effort = None;
         self.effort_levels = None;
         self.pending_effort = None;
+        self.pending_effort_clear = false;
         self.deferred_goal_after_run = None;
         self.route_provider = None;
         self.route_model = None;
@@ -1049,8 +1052,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             vec![Effect::Redraw]
         }
         Event::Offers(json, readiness) => {
+            let mut fx = Vec::new();
             if let Ok(j) = &json {
-                reports::adopt_offers(state, j);
+                fx.extend(reports::adopt_offers(state, j));
             }
             let shown = state
                 .gateway_list
@@ -1068,7 +1072,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                     nothing_to_pick(state, local.as_deref());
                 }
             }
-            let mut fx = vec![Effect::Redraw];
+            fx.push(Effect::Redraw);
             if let Some(PendingEffort::AfterSwitchOffers(raw)) = state
                 .pending_effort
                 .take_if(|p| matches!(p, PendingEffort::AfterSwitchOffers(_)))
@@ -1732,13 +1736,30 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     let mut fx = vec![Effect::RunFinished, Effect::RedrawNow];
     fx.extend(reported);
     if let Some(commit) = state.queued_commit.take() {
+        state.pending_effort_clear = false;
         fx.push(Effect::SelectOffer(commit));
         if let Some(pending) = state.pending_effort.take() {
             state.pending_effort = Some(PendingEffort::AfterSwitch(pending.into_raw()));
         }
     } else if let Some(pending) = state.pending_effort.take() {
         let raw = pending.into_raw();
-        fx.extend(commands::effort::apply(state, &raw, true));
+        let effort_fx = commands::effort::apply(state, &raw, true);
+        let sent_effort = effort_fx.iter().any(|effect| {
+            matches!(
+                effect,
+                Effect::Kernel(calls::Ask::Slot {
+                    slot: crate::kernel::Slot::SetReasoningEffort,
+                    ..
+                })
+            )
+        });
+        fx.extend(effort_fx);
+        if std::mem::take(&mut state.pending_effort_clear) && !sent_effort && state.effort.is_none()
+        {
+            fx.push(reports::reconcile_effort_clear_request());
+        }
+    } else if std::mem::take(&mut state.pending_effort_clear) && state.effort.is_none() {
+        fx.push(reports::reconcile_effort_clear_request());
     }
     let skill_changes = std::mem::take(&mut state.pending_skill_changes);
     if !skill_changes.is_empty() {
@@ -2251,8 +2272,9 @@ fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<
     state.offers_awaited = gateway_list::Awaited::Nothing;
     state.offers_wait_shown = false;
     state.offers_refreshed_at = state.gateway_list.answered(&listed).then_some(state.clock);
+    let mut reconcile = Vec::new();
     if let Ok(json) = &listed {
-        reports::adopt_offers(state, json);
+        reconcile = reports::adopt_offers(state, json);
     }
     let reload = state.picker.is_some();
     let mut fx = if std::mem::take(&mut state.providers_refresh) {
@@ -2263,6 +2285,7 @@ fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<
     if reload {
         fx.insert(0, Effect::LoadOffers);
     }
+    fx.extend(reconcile);
     fx
 }
 

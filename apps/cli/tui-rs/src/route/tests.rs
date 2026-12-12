@@ -748,3 +748,172 @@ fn only_a_provider_list_with_a_providers_array_is_well_formed() {
     assert!(!Providers::well_formed(r#"{"providers":null}"#));
     assert!(!Providers::well_formed(r#"{"error":"offline"}"#));
 }
+
+#[test]
+fn metask_key_and_session_do_not_bleed_auth_effort_onto_overridden_model() {
+    let expires = 1_000_000 + 3600;
+    let session = json!({
+        "schema_version": 1,
+        "access_token": "sk-unit-stored",
+        "refresh_token": "r",
+        "expires_at": expires,
+        "gateway_url": "https://gw.example/"
+    })
+    .to_string();
+    let auth = r#"{"selected_model":"hy4-flash","reasoning_effort":"none"}"#;
+
+    for use_session in [false, true] {
+        let base = || {
+            let case = Case::new().state_file("auth.json", auth);
+            if use_session {
+                case.state_file("oauth/metask.json", &session)
+            } else {
+                case.env("METASK_API_KEY", "sk-unit-metask")
+            }
+        };
+
+        let mut flag_override = base();
+        flag_override.flags.model = Some("glm-5.3-flash".into());
+        let chosen = flag_override.chosen();
+        let route = chosen.route.expect("overridden route");
+        assert_eq!(route.model, "glm-5.3-flash");
+        assert_eq!(route.effort, None);
+
+        let env_override = base().env("METACODES_MODEL", "glm-5.3-flash");
+        let chosen = env_override.chosen();
+        let route = chosen.route.expect("env overridden route");
+        assert_eq!(route.model, "glm-5.3-flash");
+        assert_eq!(route.effort, None);
+
+        let mut same_model = base();
+        same_model.flags.model = Some("hy4-flash".into());
+        let chosen = same_model.chosen();
+        let route = chosen.route.expect("same model route");
+        assert_eq!(route.model, "hy4-flash");
+        assert_eq!(route.effort.as_deref(), Some("none"));
+
+        let default_model = base();
+        let chosen = default_model.chosen();
+        let route = chosen.route.expect("default auth model route");
+        assert_eq!(route.model, "hy4-flash");
+        assert_eq!(route.effort.as_deref(), Some("none"));
+
+        let mut explicit_effort = base();
+        explicit_effort.flags.model = Some("glm-5.3-flash".into());
+        explicit_effort.flags.reasoning_effort = Some("high".into());
+        let chosen = explicit_effort.chosen();
+        let route = chosen.route.expect("explicit effort route");
+        assert_eq!(route.model, "glm-5.3-flash");
+        assert_eq!(route.effort.as_deref(), Some("high"));
+    }
+}
+
+#[test]
+fn presets_do_not_bleed_effort_onto_overridden_model() {
+    let presets_json = |extra: Option<(&str, &str)>| {
+        let mut root = json!({
+            "presets": {
+                "work": {
+                    "target": {"kind": "auto_route", "selector": "deepseek/deepseek-pro"},
+                    "controls": {"reasoning_effort": {"text": "high"}}
+                }
+            }
+        });
+        if let Some((dir, preset)) = extra {
+            root["directory_presets"] = json!({ dir: preset });
+        }
+        root.to_string()
+    };
+
+    let mut flag_preset = Case::new()
+        .env("DEEPSEEK_API_KEY", "sk-unit-deepseek-shell")
+        .state_file("config.json", &presets_json(None));
+    flag_preset.flags.preset = Some("work".into());
+    flag_preset.flags.model = Some("deepseek-flash".into());
+    let chosen = flag_preset.chosen();
+    assert_eq!(chosen.decision, Decision::Preset);
+    let route = chosen.route.expect("preset overridden");
+    assert_eq!(route.model, "deepseek-flash");
+    assert_eq!(route.effort, None);
+
+    let mut flag_preset_same = Case::new()
+        .env("DEEPSEEK_API_KEY", "sk-unit-deepseek-shell")
+        .state_file("config.json", &presets_json(None));
+    flag_preset_same.flags.preset = Some("work".into());
+    let chosen = flag_preset_same.chosen();
+    assert_eq!(chosen.decision, Decision::Preset);
+    let route = chosen.route.expect("preset default");
+    assert_eq!(route.model, "deepseek-pro");
+    assert_eq!(route.effort.as_deref(), Some("high"));
+
+    let mut flag_preset_explicit = Case::new()
+        .env("DEEPSEEK_API_KEY", "sk-unit-deepseek-shell")
+        .state_file("config.json", &presets_json(None));
+    flag_preset_explicit.flags.preset = Some("work".into());
+    flag_preset_explicit.flags.model = Some("deepseek-flash".into());
+    flag_preset_explicit.flags.reasoning_effort = Some("low".into());
+    let chosen = flag_preset_explicit.chosen();
+    let route = chosen.route.expect("preset explicit effort");
+    assert_eq!(route.model, "deepseek-flash");
+    assert_eq!(route.effort.as_deref(), Some("low"));
+
+    let dir_case = Case::new()
+        .env("DEEPSEEK_API_KEY", "sk-unit-deepseek-shell")
+        .work_file(".git/HEAD", "ref: refs/heads/main\n");
+    let directory = dir_case.work().display().to_string();
+    let mut dir_overridden =
+        dir_case.state_file("config.json", &presets_json(Some((&directory, "work"))));
+    dir_overridden.flags.model = Some("deepseek-flash".into());
+    let chosen = dir_overridden.chosen();
+    assert_eq!(chosen.decision, Decision::DirectoryPreset);
+    let route = chosen.route.expect("directory preset overridden");
+    assert_eq!(route.model, "deepseek-flash");
+    assert_eq!(route.effort, None);
+
+    let dir_default_case = Case::new()
+        .env("DEEPSEEK_API_KEY", "sk-unit-deepseek-shell")
+        .work_file(".git/HEAD", "ref: refs/heads/main\n");
+    let directory = dir_default_case.work().display().to_string();
+    let dir_default =
+        dir_default_case.state_file("config.json", &presets_json(Some((&directory, "work"))));
+    let chosen = dir_default.chosen();
+    assert_eq!(chosen.decision, Decision::DirectoryPreset);
+    assert_eq!(
+        chosen
+            .route
+            .expect("directory preset default")
+            .effort
+            .as_deref(),
+        Some("high")
+    );
+
+    let mut local_overridden = Case::new()
+        .state_file(
+            ".env",
+            "METACODES_PRESET=work\nDEEPSEEK_API_KEY=sk-unit-deepseek-file\n",
+        )
+        .state_file("config.json", &presets_json(None));
+    local_overridden.flags.model = Some("deepseek-flash".into());
+    let chosen = local_overridden.chosen();
+    assert_eq!(chosen.decision, Decision::LocalPreset);
+    let route = chosen.route.expect("local preset overridden");
+    assert_eq!(route.model, "deepseek-flash");
+    assert_eq!(route.effort, None);
+
+    let local_default = Case::new()
+        .state_file(
+            ".env",
+            "METACODES_PRESET=work\nDEEPSEEK_API_KEY=sk-unit-deepseek-file\n",
+        )
+        .state_file("config.json", &presets_json(None));
+    let chosen = local_default.chosen();
+    assert_eq!(chosen.decision, Decision::LocalPreset);
+    assert_eq!(
+        chosen
+            .route
+            .expect("local preset default")
+            .effort
+            .as_deref(),
+        Some("high")
+    );
+}

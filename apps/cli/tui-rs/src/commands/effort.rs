@@ -45,6 +45,9 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
 }
 
 pub fn apply(state: &mut UiState, args: &str, deferred: bool) -> Vec<Effect> {
+    if args.trim().eq_ignore_ascii_case("default") {
+        return vec![reports::effort_request(None)];
+    }
     if state.effort_levels.as_ref().is_some_and(|l| l.is_empty()) {
         state.transcript.push(
             CellKind::ResultDanger,

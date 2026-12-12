@@ -23,6 +23,7 @@ pub enum Purpose {
     McpReconnect(Option<String>),
     McpProgress,
     Effort(Option<String>),
+    ReconcileEffort,
     AddDir(String),
     Kg,
     KgPlanRoot,
@@ -145,11 +146,17 @@ pub fn effort_levels(state: &UiState) -> Vec<String> {
         .unwrap_or_else(|| EFFORT_LEVELS.iter().map(|s| s.to_string()).collect())
 }
 
-pub fn adopt_offers(state: &mut UiState, json: &str) {
+pub fn adopt_offers(state: &mut UiState, json: &str) -> Vec<Effect> {
     let offers = super::model_picker::parse_offers(json);
     let current = offers
         .iter()
         .find(|o| Some(&o.offer_id) == state.offer_in_use.as_ref())
+        .or_else(|| {
+            let key = state.route_model.as_ref()?;
+            offers
+                .iter()
+                .find(|o| super::model_picker::ModelKey::of(o) == *key)
+        })
         .or_else(|| {
             offers
                 .iter()
@@ -170,6 +177,34 @@ pub fn adopt_offers(state: &mut UiState, json: &str) {
         state.route_model = Some(super::model_picker::ModelKey::of(offer));
     }
     state.current_offer = current;
+    reconcile_active_effort(state)
+}
+
+fn reconcile_active_effort(state: &mut UiState) -> Vec<Effect> {
+    if state.current_offer.is_none() {
+        return Vec::new();
+    }
+    let Some(active) = state.effort.as_deref() else {
+        return Vec::new();
+    };
+    let allowed = state.effort_levels.as_deref().is_some_and(|values| {
+        values
+            .iter()
+            .any(|value| value.eq_ignore_ascii_case(active))
+    });
+    if allowed {
+        return Vec::new();
+    }
+    state.effort = None;
+    if let Some(key) = state.current_model_key() {
+        state.remembered_efforts.remove(&key);
+    }
+    if state.is_generating() {
+        state.pending_effort_clear = true;
+        return Vec::new();
+    }
+    state.pending_effort_clear = false;
+    vec![reconcile_effort_clear_request()]
 }
 
 #[must_use]
@@ -201,6 +236,7 @@ pub fn adopt_route(state: &mut UiState, json: &str) -> Effect {
         .as_str()
         .filter(|e| !e.is_empty())
         .map(str::to_string);
+    state.pending_effort_clear = false;
     state.info.preset = v["preset"].as_str().map(str::to_string);
     state.failure_route = serde_json::from_value(v["failure_route"].clone()).ok();
     state.set_unbound(None);
@@ -245,6 +281,14 @@ pub fn effort_request(effort: Option<&str>) -> Effect {
         Purpose::Effort(effort.map(str::to_string)),
         Slot::SetReasoningEffort,
         serde_json::json!({ "reasoning_effort": effort }).to_string(),
+    )
+}
+
+pub fn reconcile_effort_clear_request() -> Effect {
+    ask(
+        Purpose::ReconcileEffort,
+        Slot::SetReasoningEffort,
+        serde_json::json!({ "reasoning_effort": null }).to_string(),
     )
 }
 
@@ -1164,6 +1208,7 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 fx
             }
         },
+        Purpose::ReconcileEffort => Vec::new(),
         Purpose::AddDir(dir) => match json {
             Ok(json) => {
                 let value: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
