@@ -598,6 +598,13 @@ fn startup_effects_triggers_refresh_only_on_metask_route() {
     d.state.route_model = Some(ModelKey::new("metask", "hy4-flash"));
     assert_eq!(startup_effects(&d.state), vec![Effect::RefreshOffers]);
 
+    d.state.credential_label = Some(Origin::Metask.label().into());
+    assert_eq!(startup_effects(&d.state), vec![Effect::RefreshOffers]);
+
+    d.state.credential_label = Some(Origin::Flag.label().into());
+    assert!(startup_effects(&d.state).is_empty());
+
+    d.state.credential_label = Some(Origin::MetaskSignIn.label().into());
     d.state.route_model = None;
     d.state.metask_sign_in = true;
     assert_eq!(startup_effects(&d.state), vec![Effect::RefreshOffers]);

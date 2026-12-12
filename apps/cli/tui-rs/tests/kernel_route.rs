@@ -2399,6 +2399,13 @@ fn metask_api_key_route_refreshes_models_from_loopback_gateway_with_key_via() {
         assert_eq!(route.origin, Origin::Metask);
 
         let listed = refresh(&mut s);
+        if !metacodes_tui::kernel::real::SUPPORTS_METASK_LIST_ROUTE {
+            assert_eq!(listed["refresh"]["outcome"], "not_signed_in", "{listed}");
+            assert_eq!(model_list_requests(&s.boot.provider), 0);
+            shows_no_secret(s.kernel());
+            no_secret_in(&listed.to_string());
+            return;
+        }
         assert_eq!(listed["refresh"]["outcome"], "listed", "{listed}");
         assert_eq!(model_list_requests(&s.boot.provider), 1);
         let seen = s.boot.provider.seen();

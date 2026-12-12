@@ -9,6 +9,7 @@
 include!(concat!(env!("OUT_DIR"), "/agentcore_sdk.rs"));
 
 pub const SUPPORTS_SESSIONS_DIR: bool = cfg!(agentcore_has_sessions_dir);
+pub const SUPPORTS_METASK_LIST_ROUTE: bool = raw::METASK_AGENTCORE_ABI_REVISION >= 32;
 
 #[cfg(agentcore_has_sessions_dir)]
 pub fn set_runtime_settings_sessions_dir(

@@ -2211,7 +2211,10 @@ pub fn steerable(text: &str) -> bool {
 }
 
 pub fn startup_effects(state: &UiState) -> Vec<Effect> {
-    if state.is_metask_route() {
+    if state.is_metask_route()
+        && state.credential_label.as_deref()
+            != Some(crate::route::credentials::Origin::Flag.label())
+    {
         vec![Effect::RefreshOffers]
     } else {
         Vec::new()
