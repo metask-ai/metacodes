@@ -109,18 +109,37 @@ fn ctrl_o(d: &mut Driver) {
     )));
 }
 
+fn assert_screen_width(rendered: &str, expected_cols: usize) {
+    use unicode_width::UnicodeWidthStr;
+    for line in rendered.lines() {
+        let inner = line
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(line);
+        assert_eq!(
+            inner.width(),
+            expected_cols,
+            "screen row width mismatch: {line:?}"
+        );
+    }
+}
+
 #[test]
 fn picker_80x24() {
     let mut d = opened("", 80, 24);
     ctrl_o(&mut d);
-    insta::assert_snapshot!(screen(&d));
+    let rendered = screen(&d);
+    assert_screen_width(&rendered, 80);
+    insta::assert_snapshot!(rendered);
 }
 
 #[test]
 fn picker_120x40() {
     let mut d = opened("", 120, 40);
     ctrl_o(&mut d);
-    insta::assert_snapshot!(screen(&d));
+    let rendered = screen(&d);
+    assert_screen_width(&rendered, 120);
+    insta::assert_snapshot!(rendered);
 }
 
 #[test]
@@ -128,7 +147,9 @@ fn picker_filtered_k3_80x24() {
     let mut d = opened("", 80, 24);
     ctrl_o(&mut d);
     d.event(Event::Paste("k3".into()));
-    insta::assert_snapshot!(screen(&d));
+    let rendered = screen(&d);
+    assert_screen_width(&rendered, 80);
+    insta::assert_snapshot!(rendered);
 }
 
 #[test]
@@ -136,5 +157,375 @@ fn picker_during_a_reply_80x24() {
     let mut d = opened("user go\nassistant working\nend\n", 80, 24);
     d.state.start_generating();
     ctrl_o(&mut d);
-    insta::assert_snapshot!(screen(&d));
+    let rendered = screen(&d);
+    assert_screen_width(&rendered, 80);
+    insta::assert_snapshot!(rendered);
+}
+
+struct MockOffer<'a> {
+    id: &'a str,
+    provider: &'a str,
+    channel: &'a str,
+    region: Option<&'a str>,
+    model: &'a str,
+    name: &'a str,
+    window: u64,
+    controls: &'a str,
+}
+
+fn mockup_offer(spec: MockOffer<'_>) -> String {
+    let region_json = match spec.region {
+        Some(r) => format!(r#""{r}""#),
+        None => "null".to_string(),
+    };
+    format!(
+        r#"{{"offer_id":"{}","offer_revision":1,"provider":"{}","channel":"{}","model":"{}","display_name":"{}","protocol":"openai_chat","region":{region_json},"limits":{{"context_window":{}}},"controls":{}}}"#,
+        spec.id, spec.provider, spec.channel, spec.model, spec.name, spec.window, spec.controls
+    )
+}
+
+fn mockup_catalog(with_fold: bool) -> String {
+    let hy4_ctrl = r#"[{"id":"reasoning_effort","label":"Reasoning effort","kind":"enumeration","values":["none","low","high"],"default":"high"}]"#;
+    let switch_ctrl = r#"[{"id":"reasoning_effort","label":"Thinking","kind":"enumeration","values":["none","medium"],"default":"none"}]"#;
+    let warn_ctrl = r#"[{"id":"reasoning_effort","label":"Reasoning effort","kind":"enumeration","values":["none","low","high","max"],"default":"high","warning":"max costs more"}]"#;
+    let eight_ctrl = r#"[{"id":"reasoning_effort","label":"Reasoning effort","kind":"enumeration","values":["none","minimal","low","medium","high","xhigh","max"]}]"#;
+
+    let mut offers = vec![
+        mockup_offer(MockOffer {
+            id: "m-hy4-cn",
+            provider: "metask",
+            channel: "cn",
+            region: Some("cn"),
+            model: "hy4-flash",
+            name: "HY-4 Flash",
+            window: 200_000,
+            controls: hy4_ctrl,
+        }),
+        mockup_offer(MockOffer {
+            id: "m-hy4-global",
+            provider: "metask",
+            channel: "global",
+            region: Some("global"),
+            model: "hy4-flash",
+            name: "HY-4 Flash",
+            window: 200_000,
+            controls: hy4_ctrl,
+        }),
+        mockup_offer(MockOffer {
+            id: "m-qwen",
+            provider: "metask",
+            channel: "cn",
+            region: None,
+            model: "qwen-3.5-max",
+            name: "通义千问 Qwen 3.5 Max",
+            window: 1_000_000,
+            controls: eight_ctrl,
+        }),
+        mockup_offer(MockOffer {
+            id: "m-mimo",
+            provider: "metask",
+            channel: "cn",
+            region: None,
+            model: "mimo-v2.6-pro",
+            name: "MiMo V2.6 Pro",
+            window: 262_144,
+            controls: switch_ctrl,
+        }),
+        mockup_offer(MockOffer {
+            id: "m-gemini",
+            provider: "metask",
+            channel: "cn",
+            region: None,
+            model: "gemini-3.8-flash",
+            name: "Gemini 3.8 Flash",
+            window: 1_000_000,
+            controls: "[]",
+        }),
+        mockup_offer(MockOffer {
+            id: "or-ds",
+            provider: "openrouter",
+            channel: "main",
+            region: None,
+            model: "~deepseek/v4.1-flash",
+            name: "DeepSeek V4.1 Flash",
+            window: 1_000_000,
+            controls: warn_ctrl,
+        }),
+        mockup_offer(MockOffer {
+            id: "or-sonnet",
+            provider: "openrouter",
+            channel: "main",
+            region: None,
+            model: "~anthropic/claude-sonnet-4.6",
+            name: "Claude Sonnet 4.6",
+            window: 200_000,
+            controls: hy4_ctrl,
+        }),
+    ];
+    if with_fold {
+        for i in 0..44 {
+            let id = format!("or-extra-{i}");
+            let model = format!("vendor/model-{i}");
+            let name = format!("Model {i}");
+            offers.push(mockup_offer(MockOffer {
+                id: &id,
+                provider: "openrouter",
+                channel: "main",
+                region: None,
+                model: &model,
+                name: &name,
+                window: 128_000,
+                controls: "[]",
+            }));
+        }
+    }
+    format!(r#"{{"offers":[{}]}}"#, offers.join(","))
+}
+
+fn render_picker_box(
+    picker: &metacodes_tui::app::model_picker::Picker,
+    cols: u16,
+    replying: bool,
+    look: metacodes_tui::view::theme::Look,
+) -> String {
+    let lines =
+        metacodes_tui::view::model_picker::lines_for(picker, cols, replying, look.unicode());
+    let height = lines.len().max(1) as u16;
+    let mut term = Terminal::new(TestBackend::new(cols, height)).unwrap();
+    term.draw(|f| {
+        let area = f.area();
+        let buf = f.buffer_mut();
+        for (row, line) in lines.iter().enumerate() {
+            buf.set_line(0, row as u16, line, cols);
+        }
+        metacodes_tui::view::theme::apply(buf, area, look);
+    })
+    .unwrap();
+    let buf = term.backend().buffer();
+    let mut out = Vec::with_capacity(height as usize);
+    for y in 0..height {
+        let mut row = String::new();
+        let mut x = 0u16;
+        while x < cols {
+            let sym = buf[(x, y)].symbol();
+            row.push_str(sym);
+            let step = unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+            x = x.saturating_add(step);
+        }
+        out.push(row);
+    }
+    out.join("\n")
+}
+
+#[test]
+fn section_4_mockups_render_cleanly_at_80_and_120_columns() {
+    use metacodes_tui::app::model_picker::Key;
+    use metacodes_tui::app::model_picker::Picker;
+    use metacodes_tui::app::model_picker::Scope;
+    use metacodes_tui::app::model_picker::parse_offers;
+    use metacodes_tui::view::theme::Look;
+    use unicode_width::UnicodeWidthStr;
+
+    let offers_fold = parse_offers(&mockup_catalog(true));
+    let offers_flat = parse_offers(&mockup_catalog(false));
+
+    let assert_width = |name: &str, rendered: &str, cols: usize| {
+        for line in rendered.lines() {
+            assert_eq!(line.width(), cols, "{name} line width mismatch: {line:?}");
+            assert!(
+                line.trim_end().width() < cols,
+                "{name} content overflowed cols-1: {line:?}"
+            );
+        }
+    };
+
+    let mut p_levels = Picker::open(Some("m-hy4-cn".into()), None);
+    p_levels.adopt(Ok(offers_fold.clone()));
+    let r41_80 = render_picker_box(&p_levels, 80, false, Look::Dark);
+    assert_width("4.1-80", &r41_80, 80);
+    assert!(r41_80.contains("HY-4 Flash"));
+    assert!(r41_80.contains("通义千问 Qwen 3.5 Max"));
+    assert!(r41_80.contains("Deep reasoning for multi-step problems · model default"));
+    assert!(r41_80.contains("apply to  [this session]  from now on  this turn"));
+
+    let mut p_eight = Picker::open(Some("m-qwen".into()), None);
+    p_eight.adopt(Ok(offers_flat.clone()));
+    for _ in 0..3 {
+        p_eight.on_key(Key::Right);
+    }
+    let r41_8slot_80 = render_picker_box(&p_eight, 80, false, Look::Dark);
+    assert_width("4.1-8slot-80", &r41_8slot_80, 80);
+    assert!(r41_8slot_80.contains("default   off   minimal  [low]  medium   high   xhigh   max"));
+    assert!(r41_8slot_80.contains("Light reasoning for everyday questions"));
+    let r41_8slot_120 = render_picker_box(&p_eight, 120, false, Look::Dark);
+    assert_width("4.1-8slot-120", &r41_8slot_120, 120);
+
+    let mut p_warn = Picker::open(Some("or-ds".into()), None);
+    p_warn.adopt(Ok(offers_fold.clone()));
+    p_warn.on_key(Key::Right);
+    let r41_120 = render_picker_box(&p_warn, 120, false, Look::Dark);
+    assert_width("4.1-120", &r41_120, 120);
+    assert!(r41_120.contains("Maximum reasoning depth; slowest, highest cost · max costs more"));
+
+    let mut p_switch_on = Picker::open(Some("m-mimo".into()), None);
+    p_switch_on.adopt(Ok(offers_flat.clone()));
+    p_switch_on.on_key(Key::Right);
+    let r42_80 = render_picker_box(&p_switch_on, 80, false, Look::Dark);
+    assert_width("4.2-80", &r42_80, 80);
+    assert!(r42_80.contains("Thinking  ◀"));
+    assert!(r42_80.contains("[on]"));
+    assert!(r42_80.contains("Enable thinking before answering"));
+
+    let mut p_switch_off = Picker::open(Some("m-mimo".into()), None);
+    p_switch_off.adopt(Ok(offers_flat.clone()));
+    let r42_120 = render_picker_box(&p_switch_off, 120, false, Look::Dark);
+    assert_width("4.2-120", &r42_120, 120);
+    assert!(r42_120.contains("Thinking  ◀"));
+    assert!(r42_120.contains("[off]"));
+    assert!(r42_120.contains("No reasoning; fastest replies, lowest cost · model default"));
+
+    let mut p_noopt = Picker::open(Some("m-gemini".into()), None);
+    p_noopt.adopt(Ok(offers_flat.clone()));
+    p_noopt.scope = Scope::Global;
+    p_noopt.on_paste("gemini");
+    let r43_80 = render_picker_box(&p_noopt, 80, true, Look::Dark);
+    assert_width("4.3-80", &r43_80, 80);
+    assert!(r43_80.contains("1 match"));
+    assert!(r43_80.contains("Effort    not adjustable"));
+    assert!(r43_80.contains("a change takes effect on the next turn"));
+    assert!(!r43_80.contains("←/→ effort"));
+    let r43_120 = render_picker_box(&p_noopt, 120, false, Look::Dark);
+    assert_width("4.3-120", &r43_120, 120);
+    assert!(r43_120.contains("Effort    not adjustable"));
+
+    let mut p_nomatch = Picker::open(Some("m-hy4-cn".into()), None);
+    p_nomatch.adopt(Ok(offers_flat.clone()));
+    p_nomatch.on_paste("qwen-99");
+    let r44_80 = render_picker_box(&p_nomatch, 80, false, Look::Dark);
+    assert_width("4.4-80", &r44_80, 80);
+    assert!(r44_80.contains("0 matches"));
+    assert!(r44_80.contains("no model matches the filter"));
+    assert!(r44_80.contains("ctrl+r refresh · esc clear"));
+    let r44_120 = render_picker_box(&p_nomatch, 120, false, Look::Dark);
+    assert_width("4.4-120", &r44_120, 120);
+
+    let p_loading = Picker::open(None, None);
+    let r45_load_80 = render_picker_box(&p_loading, 80, false, Look::Dark);
+    assert_width("4.5-load-80", &r45_load_80, 80);
+    assert!(r45_load_80.contains("Model (loading)"));
+    assert!(r45_load_80.contains("Search: Type to filter…"));
+    assert!(r45_load_80.contains("loading models…"));
+    let r45_load_120 = render_picker_box(&p_loading, 120, false, Look::Dark);
+    assert_width("4.5-load-120", &r45_load_120, 120);
+
+    let mut p_failed = Picker::open(None, None);
+    p_failed.adopt(Err("CoreError: offline".into()));
+    let r45_fail_80 = render_picker_box(&p_failed, 80, false, Look::Dark);
+    assert_width("4.5-fail-80", &r45_fail_80, 80);
+    assert!(r45_fail_80.contains("Model (catalog unavailable)"));
+    assert!(!r45_fail_80.contains("Search:"));
+    assert!(r45_fail_80.contains("ctrl+r retry · esc cancel"));
+    let r45_fail_120 = render_picker_box(&p_failed, 120, false, Look::Dark);
+    assert_width("4.5-fail-120", &r45_fail_120, 120);
+
+    let assert_mono_ascii = |name: &str, rendered: &str| {
+        assert!(
+            rendered.contains("Search: Type to filter..."),
+            "{name}:\n{rendered}"
+        );
+        assert!(rendered.contains("Effort    <"), "{name}:\n{rendered}");
+        assert!(rendered.contains("*=========="), "{name}:\n{rendered}");
+        assert!(rendered.contains("@   >"), "{name}:\n{rendered}");
+        assert!(rendered.contains("[high]"), "{name}:\n{rendered}");
+        assert!(
+            rendered.contains("^/v navigate | </> effort | enter select | tab scope | esc cancel"),
+            "{name}:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Deep reasoning for multi-step problems | model default"),
+            "{name}:\n{rendered}"
+        );
+        for ch in rendered.chars() {
+            if !ch.is_ascii() {
+                assert!(
+                    "通义千问".contains(ch),
+                    "{name} leaked non-ASCII UI glyph {ch:?}:\n{rendered}"
+                );
+            }
+        }
+    };
+
+    let r_mono_80 = render_picker_box(&p_levels, 80, false, Look::Monochrome);
+    assert_width("mono-80", &r_mono_80, 80);
+    assert_mono_ascii("mono-80", &r_mono_80);
+    let r_mono_120 = render_picker_box(&p_levels, 120, false, Look::Monochrome);
+    assert_width("mono-120", &r_mono_120, 120);
+    assert_mono_ascii("mono-120", &r_mono_120);
+
+    for narrow_cols in [32u16, 40, 48, 60, 79] {
+        for look in [Look::Dark, Look::Monochrome] {
+            let rendered = render_picker_box(&p_levels, narrow_cols, false, look);
+            assert_width(
+                &format!("narrow-{narrow_cols}-{look:?}"),
+                &rendered,
+                usize::from(narrow_cols),
+            );
+            if look == Look::Monochrome {
+                for ch in rendered.chars() {
+                    if !ch.is_ascii() {
+                        assert!(
+                            "通义千问".contains(ch),
+                            "narrow-{narrow_cols} monochrome leaked non-ASCII UI glyph {ch:?}:\n{rendered}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let frame_box = |title: &str, body: &str, cols: usize| -> String {
+        let top = format!("┌{}┐", "─".repeat(cols));
+        let bot = format!("└{}┘", "─".repeat(cols));
+        let inner: Vec<String> = body.lines().map(|l| format!("│{l}│")).collect();
+        format!("=== {title} ===\n{top}\n{}\n{bot}", inner.join("\n"))
+    };
+
+    let all_80 = [
+        frame_box("4.1 Levels (80 cols)", &r41_80, 80),
+        frame_box("4.1 8-Slot Stress (80 cols)", &r41_8slot_80, 80),
+        frame_box("4.2 Off/On Switch (80 cols)", &r42_80, 80),
+        frame_box("4.3 No Options + Replying (80 cols)", &r43_80, 80),
+        frame_box("4.4 No Matches (80 cols)", &r44_80, 80),
+        frame_box("4.5 Loading (80 cols)", &r45_load_80, 80),
+        frame_box("4.5 Failed (80 cols)", &r45_fail_80, 80),
+        frame_box("Monochrome (80 cols)", &r_mono_80, 80),
+    ]
+    .join("\n\n");
+
+    let all_120 = [
+        frame_box("4.1 Levels + Warning (120 cols)", &r41_120, 120),
+        frame_box("4.1 8-Slot Stress (120 cols)", &r41_8slot_120, 120),
+        frame_box("4.2 Off/On Switch Default Off (120 cols)", &r42_120, 120),
+        frame_box("4.3 No Options Idle (120 cols)", &r43_120, 120),
+        frame_box("4.4 No Matches (120 cols)", &r44_120, 120),
+        frame_box("4.5 Loading (120 cols)", &r45_load_120, 120),
+        frame_box("4.5 Failed (120 cols)", &r45_fail_120, 120),
+        frame_box("Monochrome (120 cols)", &r_mono_120, 120),
+    ]
+    .join("\n\n");
+
+    for (label, framed, expected) in [("all_80", &all_80, 82), ("all_120", &all_120, 122)] {
+        for line in framed.lines() {
+            if line.starts_with(['┌', '│', '└']) {
+                assert_eq!(
+                    line.width(),
+                    expected,
+                    "{label} framed width mismatch: {line:?}"
+                );
+            }
+        }
+    }
+
+    insta::assert_snapshot!("section_4_mockups_80_cols", all_80);
+    insta::assert_snapshot!("section_4_mockups_120_cols", all_120);
 }

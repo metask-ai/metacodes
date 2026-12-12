@@ -29,6 +29,7 @@ pub mod terminal;
 pub mod viewer;
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::time::Duration;
 use std::time::Instant;
@@ -320,6 +321,10 @@ pub enum Event {
         commit: model_picker::Commit,
         result: Result<String, String>,
     },
+    RunReverted {
+        reverted: Option<String>,
+        context: Option<calls::ContextReading>,
+    },
     KernelReply {
         ask: calls::Ask,
         result: Result<crate::kernel::Reply, String>,
@@ -387,6 +392,27 @@ pub enum Effect {
     CopySelection(terminal::Selection),
     CopyText(String),
     PasteClipboard,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffortSetting {
+    Default,
+    Level(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingEffort {
+    Queued(String),
+    AfterSwitch(String),
+    AfterSwitchOffers(String),
+}
+
+impl PendingEffort {
+    pub fn into_raw(self) -> String {
+        match self {
+            Self::Queued(raw) | Self::AfterSwitch(raw) | Self::AfterSwitchOffers(raw) => raw,
+        }
+    }
 }
 
 pub struct UiState {
@@ -470,16 +496,22 @@ pub struct UiState {
     pub model_prices: Vec<pricing::ModelPrice>,
     pub effort: Option<String>,
     pub effort_levels: Option<Vec<String>>,
+    pub remembered_efforts: BTreeMap<model_picker::ModelKey, String>,
     pub current_offer: Option<model_picker::Offer>,
     pub queued_commit: Option<model_picker::Commit>,
-    pub pending_effort: Option<String>,
+    pub pending_effort: Option<PendingEffort>,
+    pub stale_kernel_offer: Option<String>,
+    queued_switch_pending: bool,
+    pub deferred_goal_after_run: Option<bool>,
     pub pending_skill_changes: Vec<(String, skills::SkillState)>,
     pub credential_label: Option<String>,
     pub metask_sign_in: bool,
     pub metask_refused: bool,
     pub route_provider: Option<String>,
+    pub route_model: Option<model_picker::ModelKey>,
     pub route_endpoint: Option<String>,
     pub context_tokens: u64,
+    pub context_window: Option<u64>,
     pub skill_count: Option<usize>,
     pub transcript_on: bool,
     pub kitty: bool,
@@ -576,16 +608,22 @@ impl UiState {
             model_prices: Vec::new(),
             effort: None,
             effort_levels: None,
+            remembered_efforts: BTreeMap::new(),
             current_offer: None,
             queued_commit: None,
             pending_effort: None,
+            stale_kernel_offer: None,
+            queued_switch_pending: false,
+            deferred_goal_after_run: None,
             pending_skill_changes: Vec::new(),
             credential_label: None,
             metask_sign_in: false,
             metask_refused: false,
             route_provider: None,
+            route_model: None,
             route_endpoint: None,
             context_tokens: 0,
+            context_window: None,
             skill_count: None,
             transcript_on: false,
             kitty: false,
@@ -613,14 +651,96 @@ impl UiState {
     fn forget_route(&mut self) {
         self.offer_in_use = None;
         self.current_offer = None;
+        self.effort = None;
         self.effort_levels = None;
+        self.pending_effort = None;
+        self.stale_kernel_offer = None;
+        self.queued_switch_pending = false;
+        self.deferred_goal_after_run = None;
         self.route_provider = None;
+        self.route_model = None;
         self.route_endpoint = None;
         self.credential_label = None;
         self.metask_sign_in = false;
         self.failure_route = None;
+        self.context_window = None;
         self.info.model.clear();
         self.info.model_line = startup::NOT_SET_LINE.to_string();
+    }
+
+    pub fn context_window(&self) -> Option<u64> {
+        self.context_window.filter(|&w| w > 0).or_else(|| {
+            self.current_offer
+                .as_ref()
+                .and_then(|o| o.context_window)
+                .filter(|&w| w > 0)
+        })
+    }
+
+    pub fn matches_active_model(&self, model: &str) -> bool {
+        if model.is_empty() {
+            return false;
+        }
+        self.info.model == model
+            || self
+                .route_model
+                .as_ref()
+                .is_some_and(|k| !k.model.is_empty() && k.model == model)
+    }
+
+    pub fn adopt_context(&mut self, reading: calls::ContextReading) -> bool {
+        let mut changed = self.context_tokens != reading.estimated_tokens;
+        self.context_tokens = reading.estimated_tokens;
+        if let Some(window) = reading.window_tokens.filter(|&w| w > 0)
+            && reading
+                .model
+                .as_deref()
+                .is_some_and(|m| self.matches_active_model(m))
+        {
+            changed |= self.context_window != Some(window);
+            self.context_window = Some(window);
+        }
+        changed
+    }
+
+    pub fn adopt_describe_context(&mut self, json: &str) -> bool {
+        match calls::parse_context_reading(json) {
+            Some(reading) => self.adopt_context(reading),
+            None => false,
+        }
+    }
+
+    pub fn current_model_key(&self) -> Option<model_picker::ModelKey> {
+        self.route_model
+            .clone()
+            .or_else(|| self.current_offer.as_ref().map(model_picker::ModelKey::of))
+    }
+
+    pub fn is_metask_route(&self) -> bool {
+        self.route_model
+            .as_ref()
+            .is_some_and(|k| k.provider.eq_ignore_ascii_case(crate::route::start::METASK))
+            || self.metask_sign_in
+    }
+
+    pub fn current_effort_control(&self) -> Option<&model_picker::Control> {
+        self.current_offer.as_ref().and_then(|offer| {
+            offer
+                .controls
+                .iter()
+                .find(|c| c.id == "reasoning_effort" && !c.values.is_empty())
+        })
+    }
+
+    pub fn remembered_effort_for_offer(&self, offer: &model_picker::Offer) -> Option<String> {
+        let wanted = self
+            .remembered_efforts
+            .get(&model_picker::ModelKey::of(offer))?;
+        let spec = offer.controls.iter().find(|c| c.id == "reasoning_effort")?;
+        spec.values
+            .iter()
+            .find(|v| v.eq_ignore_ascii_case(wanted))
+            .cloned()
     }
 
     pub fn push_banner(&mut self) {
@@ -636,6 +756,10 @@ impl UiState {
 
     pub fn is_generating(&self) -> bool {
         matches!(self.phase, Phase::Generating(_))
+    }
+
+    pub fn awaiting_post_switch_effort(&self) -> bool {
+        !self.is_generating() && self.pending_effort.is_some()
     }
 
     pub fn press_active(&self, kind: PressKind) -> bool {
@@ -911,6 +1035,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 fx.extend(submit_next_queued(state));
             }
             let idle = !state.is_generating()
+                && !state.awaiting_post_switch_effort()
                 && state.dialog.is_none()
                 && state.info.unbound.is_none()
                 && state.queued.is_empty();
@@ -976,8 +1101,10 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             vec![Effect::Redraw]
         }
         Event::Offers(json, readiness) => {
+            let mut reconcile = Vec::new();
             if let Ok(j) = &json {
                 reports::adopt_offers(state, j);
+                reconcile = reports::reconcile_current_offer(state);
             }
             let shown = state
                 .gateway_list
@@ -995,10 +1122,25 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                     nothing_to_pick(state, local.as_deref());
                 }
             }
-            vec![Effect::Redraw]
+            let mut fx = vec![Effect::Redraw];
+            fx.extend(reconcile);
+            if let Some(PendingEffort::AfterSwitchOffers(raw)) = state
+                .pending_effort
+                .take_if(|p| matches!(p, PendingEffort::AfterSwitchOffers(_)))
+            {
+                if state.is_generating() {
+                    state.pending_effort = Some(PendingEffort::Queued(raw));
+                    state.deferred_goal_after_run = None;
+                } else {
+                    fx.extend(commands::effort::apply(state, &raw, true));
+                    fx.extend(finish_post_switch_turn(state));
+                }
+            }
+            fx
         }
         Event::OpenRouterStarted(trigger, result) => openrouter::started(state, trigger, result),
         Event::ModelSelected { commit, result } => model_selected(state, commit, result),
+        Event::RunReverted { reverted, context } => run_reverted(state, reverted, context),
         Event::AgentStopped { desc, result } => {
             let (kind, text) = match result {
                 Err(err) if !err.contains("already ended") => (
@@ -1017,7 +1159,11 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             let Some(prompt) = prompts.into_iter().next() else {
                 return Vec::new();
             };
-            if state.is_generating() || state.dialog.is_some() || !state.queued.is_empty() {
+            if state.is_generating()
+                || state.awaiting_post_switch_effort()
+                || state.dialog.is_some()
+                || !state.queued.is_empty()
+            {
                 state.pending_cron.push_back(prompt);
                 return Vec::new();
             }
@@ -1450,6 +1596,7 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             state.transcript.push(CellKind::Warning, &text);
         }
         CoreEvent::ContextWarning(w) => {
+            state.context_tokens = w.current_tokens;
             state.transcript.push(
                 CellKind::Warning,
                 &format!(
@@ -1642,10 +1789,13 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     let mut fx = vec![Effect::RunFinished, Effect::RedrawNow];
     fx.extend(reported);
     if let Some(commit) = state.queued_commit.take() {
+        state.queued_switch_pending = true;
         fx.push(Effect::SelectOffer(commit));
-    }
-    if let Some(effort) = state.pending_effort.take() {
-        fx.push(reports::effort_request(&effort));
+        if let Some(pending) = state.pending_effort.take() {
+            state.pending_effort = Some(PendingEffort::AfterSwitch(pending.into_raw()));
+        }
+    } else {
+        state.queued_switch_pending = false;
     }
     let skill_changes = std::mem::take(&mut state.pending_skill_changes);
     if !skill_changes.is_empty() {
@@ -1663,16 +1813,106 @@ fn run_ended(state: &mut UiState, end: RunEnd) -> Vec<Effect> {
     if state.wakeup_stop_owed {
         fx.push(Effect::StopWakeup);
     }
+    state.deferred_goal_after_run = None;
     let aborted = end.outcome == RunOutcome::Aborted;
     if aborted {
         cancel_held_commands(state);
     }
-    if state.queued.is_empty() {
-        fx.extend(goal::after_run(state, aborted));
+    if state.awaiting_post_switch_effort() {
+        if aborted {
+            if state.queued.is_empty() {
+                fx.extend(goal::after_run(state, true));
+            } else {
+                state.loop_remaining = None;
+            }
+        } else if state.queued.is_empty() {
+            state.deferred_goal_after_run = Some(false);
+        } else {
+            state.loop_remaining = None;
+        }
     } else {
-        state.loop_remaining = None;
+        if state.queued.is_empty() {
+            fx.extend(goal::after_run(state, aborted));
+        } else {
+            state.loop_remaining = None;
+        }
+        fx.extend(submit_next_queued(state));
     }
-    fx.extend(submit_next_queued(state));
+    fx
+}
+
+fn finish_post_switch_turn(state: &mut UiState) -> Vec<Effect> {
+    let deferred_goal = state.deferred_goal_after_run.take();
+    if takes_queued(state) {
+        state.loop_remaining = None;
+        return submit_next_queued(state);
+    }
+    if let Some(aborted) = deferred_goal
+        && state.queued.is_empty()
+        && !state.is_generating()
+    {
+        return goal::after_run(state, aborted);
+    }
+    Vec::new()
+}
+
+fn run_reverted(
+    state: &mut UiState,
+    reverted: Option<String>,
+    context: Option<calls::ContextReading>,
+) -> Vec<Effect> {
+    let mut fx = match reverted {
+        Some(json) if !json.is_empty() => {
+            let reload = reports::adopt_route(state, &json);
+            if let Some(PendingEffort::Queued(raw)) = state
+                .pending_effort
+                .take_if(|p| matches!(p, PendingEffort::Queued(_)))
+            {
+                state.pending_effort = Some(PendingEffort::AfterSwitchOffers(raw));
+            }
+            vec![reload, Effect::Redraw]
+        }
+        _ => {
+            let mut fx = Vec::new();
+            if let Some(PendingEffort::Queued(raw)) = state
+                .pending_effort
+                .take_if(|p| matches!(p, PendingEffort::Queued(_)))
+            {
+                let effort_fx = commands::effort::apply(state, &raw, true);
+                let sent_effort = effort_fx.iter().any(|effect| {
+                    matches!(
+                        effect,
+                        Effect::Kernel(calls::Ask::Slot {
+                            slot: crate::kernel::Slot::SetReasoningEffort,
+                            ..
+                        })
+                    )
+                });
+                fx.extend(effort_fx);
+                if !state.queued_switch_pending
+                    && !sent_effort
+                    && state.effort.is_none()
+                    && let Some(offer_id) = state.stale_kernel_offer.clone()
+                {
+                    fx.push(reports::reconcile_effort_clear_request(offer_id, None));
+                }
+                fx.extend(finish_post_switch_turn(state));
+            } else if !state.queued_switch_pending
+                && !state.is_generating()
+                && state.effort.is_none()
+                && let Some(offer_id) = state.stale_kernel_offer.clone()
+            {
+                fx.push(reports::reconcile_effort_clear_request(offer_id, None));
+            }
+            fx
+        }
+    };
+    if let Some(reading) = context
+        && state.adopt_context(reading)
+        && !fx.contains(&Effect::Redraw)
+    {
+        fx.push(Effect::Redraw);
+    }
     fx
 }
 
@@ -1735,6 +1975,7 @@ fn runs_alone(text: &str) -> bool {
 fn takes_queued(state: &UiState) -> bool {
     !state.queued.is_empty()
         && !state.is_generating()
+        && !state.awaiting_post_switch_effort()
         && state.dialog.is_none()
         && state.picker.is_none()
         && state.help_dialog.is_none()
@@ -2086,8 +2327,28 @@ pub fn steerable(text: &str) -> bool {
     !trimmed.starts_with('/') || trimmed == "/"
 }
 
+pub fn startup_effects(state: &UiState) -> Vec<Effect> {
+    if state.is_metask_route()
+        && state.credential_label.as_deref()
+            != Some(crate::route::credentials::Origin::Flag.label())
+    {
+        vec![Effect::RefreshOffers]
+    } else {
+        Vec::new()
+    }
+}
+
+pub fn prepare_startup_effects(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
+    settle_offers_first(state, fx)
+}
+
 pub fn open_picker(state: &mut UiState, filter: &str) -> Vec<Effect> {
-    let mut picker = model_picker::Picker::open(state.offer_in_use.clone(), None);
+    let mut remembered = state.remembered_efforts.clone();
+    if let (Some(key), Some(effort)) = (state.current_model_key(), state.effort.as_deref()) {
+        remembered.entry(key).or_insert_with(|| effort.to_string());
+    }
+    let mut picker =
+        model_picker::Picker::open_with_remembered(state.offer_in_use.clone(), &remembered);
     picker.set_page_rows(crate::view::model_picker::page_rows(state.height));
     if !filter.is_empty() {
         picker.on_paste(filter);
@@ -2107,8 +2368,10 @@ fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<
     state.offers_awaited = gateway_list::Awaited::Nothing;
     state.offers_wait_shown = false;
     state.offers_refreshed_at = state.gateway_list.answered(&listed).then_some(state.clock);
+    let mut reconcile = Vec::new();
     if let Ok(json) = &listed {
         reports::adopt_offers(state, json);
+        reconcile = reports::reconcile_current_offer(state);
     }
     let reload = state.picker.is_some();
     let mut fx = if std::mem::take(&mut state.providers_refresh) {
@@ -2119,17 +2382,27 @@ fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<
     if reload {
         fx.insert(0, Effect::LoadOffers);
     }
+    fx.extend(reconcile);
     fx
 }
 
 fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
     use model_picker::Key as K;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let foreign = key
+        .modifiers
+        .intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META);
     let mapped = match key.code {
-        KeyCode::Char('c') if ctrl => K::Cancel,
-        KeyCode::Char('l') if ctrl => return vec![Effect::ClearAndRedraw],
-        KeyCode::Char('r') if ctrl => K::Retry,
-        KeyCode::Char(_) if ctrl => return Vec::new(),
+        KeyCode::Char('c') if ctrl && !foreign => K::Cancel,
+        KeyCode::Char('l') if ctrl && !foreign => return vec![Effect::ClearAndRedraw],
+        KeyCode::Char('r') if ctrl && !foreign => K::Retry,
+        KeyCode::Char('h') if ctrl && !foreign => K::Backspace,
+        KeyCode::Char('w') if ctrl && !foreign => K::DeleteWord,
+        KeyCode::Char('u') if ctrl && !foreign => K::ClearFilter,
+        KeyCode::Char('n') if ctrl && !foreign => K::Down,
+        KeyCode::Char('p') if ctrl && !foreign => K::Up,
+        KeyCode::Char(_) if ctrl || foreign => return Vec::new(),
         KeyCode::Char(c) => K::Char(c),
         KeyCode::Up => K::Up,
         KeyCode::Down => K::Down,
@@ -2141,7 +2414,10 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
         KeyCode::Right => K::Right,
         KeyCode::Enter => K::Enter,
         KeyCode::Esc => K::Escape,
+        KeyCode::Backspace if alt => K::DeleteWord,
         KeyCode::Backspace => K::Backspace,
+        KeyCode::BackTab => K::CycleScopeBack,
+        KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => K::CycleScopeBack,
         KeyCode::Tab => K::CycleScope,
         _ => return Vec::new(),
     };
@@ -2192,12 +2468,53 @@ fn model_selected(
     result: Result<String, String>,
 ) -> Vec<Effect> {
     let mut reload = None;
+    let mut extra = Vec::new();
+    state.queued_switch_pending = false;
     match result {
         Ok(route) => {
+            state.stale_kernel_offer = None;
+            let picker_key = state.picker.as_ref().and_then(|p| {
+                p.offers
+                    .iter()
+                    .find(|o| o.offer_id == commit.offer_id)
+                    .map(model_picker::ModelKey::of)
+            });
             state.picker = None;
+            let prev_model = state.info.model.clone();
+            let prev_offer = state.current_offer.as_ref().map(|o| o.offer_id.clone());
             reload = Some(reports::adopt_route(state, &route));
             state.offer_in_use = Some(commit.offer_id.clone());
+            if state.current_offer.as_ref().map(|o| o.offer_id.as_str())
+                != state.offer_in_use.as_deref()
+            {
+                state.current_offer = None;
+                state.effort_levels = None;
+            }
             state.info.model = commit.display_name.clone();
+            if state.info.model != prev_model
+                || state.current_offer.as_ref().map(|o| o.offer_id.as_str())
+                    != prev_offer.as_deref()
+            {
+                state.context_window = None;
+            }
+            if let Some(key) = state.route_model.clone().or(picker_key) {
+                state.route_model = Some(key.clone());
+                if commit.scope != model_picker::Scope::Once {
+                    match commit
+                        .controls
+                        .iter()
+                        .find(|(id, _)| id == "reasoning_effort")
+                        .map(|(_, v)| v.clone())
+                    {
+                        Some(effort) => {
+                            state.remembered_efforts.insert(key, effort);
+                        }
+                        None => {
+                            state.remembered_efforts.remove(&key);
+                        }
+                    }
+                }
+            }
             let level = commit
                 .controls
                 .iter()
@@ -2214,6 +2531,12 @@ fn model_selected(
             };
             state.transcript.push(CellKind::Notice, &text);
             state.transcript.scroll_to_bottom();
+            if let Some(PendingEffort::AfterSwitch(raw)) = state
+                .pending_effort
+                .take_if(|p| matches!(p, PendingEffort::AfterSwitch(_)))
+            {
+                state.pending_effort = Some(PendingEffort::AfterSwitchOffers(raw));
+            }
         }
         Err(why) if why.starts_with("Busy") && state.is_generating() => {
             state.picker = None;
@@ -2224,27 +2547,73 @@ fn model_selected(
             );
             state.transcript.scroll_to_bottom();
             state.queued_commit = Some(commit);
+            if let Some(PendingEffort::AfterSwitch(raw)) = state
+                .pending_effort
+                .take_if(|p| matches!(p, PendingEffort::AfterSwitch(_)))
+            {
+                state.pending_effort = Some(PendingEffort::Queued(raw));
+                state.deferred_goal_after_run = None;
+            }
         }
-        Err(why) => match &mut state.picker {
-            Some(picker) => {
-                picker.notice = Some(format!(
-                    "switch failed ({why}); the previous route is still active"
-                ));
+        Err(why) => {
+            match &mut state.picker {
+                Some(picker) => {
+                    picker.notice = Some(format!(
+                        "switch failed ({why}); the previous route is still active"
+                    ));
+                }
+                None => {
+                    state.close_segment();
+                    state.transcript.push(
+                        CellKind::ResultDanger,
+                        &format!(
+                            "switch to {} failed ({why}); the previous route is still active",
+                            commit.display_name
+                        ),
+                    );
+                    state.transcript.scroll_to_bottom();
+                }
             }
-            None => {
-                state.close_segment();
-                state.transcript.push(
-                    CellKind::ResultDanger,
-                    &format!(
-                        "switch to {} failed ({why}); the previous route is still active",
-                        commit.display_name
-                    ),
-                );
-                state.transcript.scroll_to_bottom();
+            if let Some(PendingEffort::AfterSwitch(raw)) = state
+                .pending_effort
+                .take_if(|p| matches!(p, PendingEffort::AfterSwitch(_)))
+            {
+                if state.current_offer.is_none() {
+                    state.pending_effort = Some(PendingEffort::AfterSwitchOffers(raw));
+                    reload = Some(Effect::LoadOffers);
+                } else {
+                    let effort_fx = commands::effort::apply(state, &raw, true);
+                    let sent_effort = effort_fx.iter().any(|effect| {
+                        matches!(
+                            effect,
+                            Effect::Kernel(calls::Ask::Slot {
+                                slot: crate::kernel::Slot::SetReasoningEffort,
+                                ..
+                            })
+                        )
+                    });
+                    extra.extend(effort_fx);
+                    if !sent_effort
+                        && state.effort.is_none()
+                        && let Some(offer_id) = state.stale_kernel_offer.clone()
+                    {
+                        extra.push(reports::reconcile_effort_clear_request(offer_id, None));
+                    }
+                    extra.extend(finish_post_switch_turn(state));
+                }
+            } else if !state.is_generating()
+                && state.effort.is_none()
+                && let Some(offer_id) = state.stale_kernel_offer.clone()
+            {
+                extra.push(reports::reconcile_effort_clear_request(offer_id, None));
             }
-        },
+        }
     }
-    reload.into_iter().chain([Effect::Redraw]).collect()
+    reload
+        .into_iter()
+        .chain([Effect::Redraw])
+        .chain(extra)
+        .collect()
 }
 
 fn selected_agent(state: &UiState) -> Option<&AgentJob> {

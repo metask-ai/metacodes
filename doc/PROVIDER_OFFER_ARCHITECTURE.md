@@ -1291,11 +1291,12 @@ routes lists them under it, in words ("OpenAI Chat API"), while the cursor is
 on it: Enter on the model takes its preferred route (the one in use, else the
 first), Enter on a route takes that one. The
 reasoning effort the focused route declares is a line under the list, changed
-with ←/→ from any row; the level wanted is remembered, and each model shows and
-commits the nearest one its vocabulary has. The level the session runs with,
-`none` and `minimal` included, is the one wanted when the picker opens; with
-nothing wanted, a route whose control declares its provider's default
-(DeepSeek: `high`) starts at that value. A provider no commit could bind now
+with ←/→ from any row. Choices are remembered per `(provider, model)` within
+the session rather than coerced across models: an unchosen model highlights its
+declared default (or `default` when none is declared) while leaving the route
+effort unset so the kernel sends no reasoning parameters until the user picks a
+level explicitly, and switching to a model with no effort control clears the
+session's reasoning effort. A provider no commit could bind now
 is not listed, and a filter does not find its models; when no provider is
 listed, the list says so and points to `/login` and to this install's `.env`,
 by its path.

@@ -2326,3 +2326,903 @@ fn after_a_logout_leaves_no_route_nothing_acts_on_its_offer_and_a_new_choice_bri
         no_secret_in(&said(&screen).join("\n"));
     });
 }
+
+#[test]
+fn switching_to_a_route_without_effort_clears_kernel_reasoning_effort() {
+    locked(|| {
+        let mut boot = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222");
+        boot.flags.reasoning_effort = Some("high".into());
+        let mut s = boot.start();
+        let (_, first_body) = s.first_request();
+        assert_eq!(
+            first_body["output_config"]["effort"], "high",
+            "{first_body}"
+        );
+
+        let offers = s.offers("metask");
+        let next = offers
+            .iter()
+            .find(|o| o["offer_id"].as_str() != s.kernel().current_offer().as_deref())
+            .cloned()
+            .expect("second metask offer");
+        let commit = pick(&next);
+        assert!(commit.controls.is_empty());
+        s.kernel().select_offer(&commit).expect("switch");
+        assert_eq!(s.kernel().route_summary().expect("route").effort, None);
+
+        let (_, second_body) = s.first_request();
+        assert!(
+            second_body.get("output_config").is_none(),
+            "effort leaked into next model request: {second_body}"
+        );
+        assert!(
+            second_body.get("thinking").is_none(),
+            "thinking leaked into next model request: {second_body}"
+        );
+
+        s.kernel()
+            .call(&Call::Json(
+                Slot::SetReasoningEffort,
+                json!({"reasoning_effort": "low"}).to_string(),
+            ))
+            .expect("set effort");
+        assert_eq!(
+            s.kernel().route_summary().expect("route").effort.as_deref(),
+            Some("low")
+        );
+        let first_offer = offers[0].clone();
+        s.kernel()
+            .select_offer(&pick(&first_offer))
+            .expect("switch back without effort");
+        assert_eq!(s.kernel().route_summary().expect("route").effort, None);
+        let (_, third_body) = s.first_request();
+        assert!(
+            third_body.get("output_config").is_none(),
+            "effort from /effort leaked after switch: {third_body}"
+        );
+        shows_no_secret(s.kernel());
+    });
+}
+
+#[test]
+fn metask_api_key_route_refreshes_models_from_loopback_gateway_with_key_via() {
+    locked(|| {
+        let mut boot = Boot::new().env("METASK_API_KEY", "sk-shell-metask-2222");
+        boot.provider = MockProvider::start(vec![Step::Json(GATEWAY_MODELS.into())]);
+        let origin = boot.provider.origin();
+        boot = boot.env("METACODES_BASE_URL", &origin);
+        let mut s = boot.start();
+        let route = s.kernel().route_summary().expect("route");
+        assert_eq!(route.provider, "metask");
+        assert_eq!(route.origin, Origin::Metask);
+
+        let listed = refresh(&mut s);
+        if !metacodes_tui::kernel::real::SUPPORTS_METASK_LIST_ROUTE {
+            assert_eq!(listed["refresh"]["outcome"], "not_signed_in", "{listed}");
+            assert_eq!(model_list_requests(&s.boot.provider), 0);
+            shows_no_secret(s.kernel());
+            no_secret_in(&listed.to_string());
+            return;
+        }
+        assert_eq!(listed["refresh"]["outcome"], "listed", "{listed}");
+        assert_eq!(model_list_requests(&s.boot.provider), 1);
+        let seen = s.boot.provider.seen();
+        let models_head = seen
+            .iter()
+            .find(|h| h.path.ends_with("/v1/models"))
+            .expect("models request");
+        assert!(
+            carries(models_head, "sk-shell-metask-2222"),
+            "{models_head:?}"
+        );
+        let models: Vec<String> = s
+            .offers("metask")
+            .iter()
+            .filter_map(|o| o["model"].as_str().map(str::to_string))
+            .collect();
+        assert!(models.iter().any(|m| m == "glm-5.3"), "{models:?}");
+        shows_no_secret(s.kernel());
+        no_secret_in(&listed.to_string());
+    });
+}
+
+fn booted_screen(s: &mut Started) -> Screen {
+    let mut screen = Screen::on(s);
+    screen.state.state_root = Some(s.boot.sandbox.state.clone());
+    screen.state.failure_route = s.kernel().failure_route();
+    if let Some(route) = s.kernel().route_summary() {
+        screen.state.route_provider = Some(route.provider_name.clone());
+        screen.state.route_endpoint = Some(route.endpoint.clone());
+        screen.state.credential_label = Some(route.origin.label().to_string());
+        screen.state.metask_sign_in = route.origin == Origin::MetaskSignIn;
+        screen.state.effort = route.effort.clone();
+        let key = metacodes_tui::app::model_picker::ModelKey::new(route.provider, route.model);
+        if let Some(effort) = &route.effort {
+            screen
+                .state
+                .remembered_efforts
+                .insert(key.clone(), effort.clone());
+        }
+        screen.state.route_model = Some(key);
+    }
+    if let Ok(json) = s.kernel().model_offers() {
+        metacodes_tui::app::reports::adopt_offers(&mut screen.state, &json);
+    }
+    screen
+}
+
+fn assert_omit_msg(body: &Value) {
+    assert!(body.get("thinking").is_none(), "{body}");
+    assert!(body.get("output_config").is_none(), "{body}");
+    assert!(body.get("reasoning_effort").is_none(), "{body}");
+}
+
+fn assert_omit_chat(body: &Value) {
+    for key in [
+        "reasoning_effort",
+        "reasoning",
+        "thinking",
+        "enable_thinking",
+        "reasoning_split",
+        "chat_template_kwargs",
+        "clear_thinking",
+    ] {
+        assert!(body.get(key).is_none(), "{key} leaked: {body}");
+    }
+}
+
+fn assert_msg_lvl(body: &Value, expected: &str) {
+    assert_eq!(body["output_config"]["effort"], expected, "{body}");
+}
+
+#[test]
+fn table_3a_act_6_overridden_model_omits_auth_and_preset_effort() {
+    use metacodes_tui::app::model_picker::ModelKey;
+    locked(|| {
+        let auth = json!({
+            "selected_model": "hy4-flash",
+            "reasoning_effort": "high"
+        })
+        .to_string();
+
+        for use_oauth in [false, true] {
+            let make_boot = || {
+                let b = Boot::new().aimed_at_mock().file("auth.json", &auth);
+                if use_oauth {
+                    let session = signed_in_to(&b.provider).to_string();
+                    b.file("oauth/metask.json", &session)
+                } else {
+                    b.env("METASK_API_KEY", "sk-shell-metask-2222")
+                }
+            };
+
+            let mut overridden = make_boot();
+            overridden.flags.model = Some("glm-5.3-flash".into());
+            let mut s = overridden.start();
+            let screen = booted_screen(&mut s);
+            assert_eq!(screen.state.effort, None);
+            assert!(screen.state.remembered_efforts.is_empty());
+            let (_, body) = s.first_request();
+            assert_eq!(body["model"], "glm-5.3-flash", "{body}");
+            assert_omit_msg(&body);
+            shows_no_secret(s.kernel());
+
+            let env_overridden = make_boot().env("METACODES_MODEL", "glm-5.3-flash");
+            let mut s = env_overridden.start();
+            let screen = booted_screen(&mut s);
+            assert_eq!(screen.state.effort, None);
+            assert!(screen.state.remembered_efforts.is_empty());
+            let (_, body) = s.first_request();
+            assert_eq!(body["model"], "glm-5.3-flash", "{body}");
+            assert_omit_msg(&body);
+
+            let same_model = make_boot();
+            let mut s = same_model.start();
+            let screen = booted_screen(&mut s);
+            assert_eq!(screen.state.effort.as_deref(), Some("high"));
+            assert_eq!(
+                screen
+                    .state
+                    .remembered_efforts
+                    .get(&ModelKey::new("metask", "hy4-flash"))
+                    .map(String::as_str),
+                Some("high")
+            );
+            let (_, body) = s.first_request();
+            assert_eq!(body["model"], "hy4-flash", "{body}");
+            assert_msg_lvl(&body, "high");
+        }
+
+        let preset_cfg = json!({
+            "presets": {
+                "work": {
+                    "target": {"kind": "auto_route", "selector": "metask/hy4-flash"},
+                    "controls": {"reasoning_effort": {"text": "high"}}
+                }
+            }
+        })
+        .to_string();
+        let mut preset_boot = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222")
+            .file("config.json", &preset_cfg);
+        preset_boot.flags.preset = Some("work".into());
+        preset_boot.flags.model = Some("glm-5.3-flash".into());
+        let mut s = preset_boot.start();
+        let screen = booted_screen(&mut s);
+        assert_eq!(screen.state.effort, None);
+        assert!(screen.state.remembered_efforts.is_empty());
+        let (_, body) = s.first_request();
+        assert_eq!(body["model"], "glm-5.3-flash", "{body}");
+        assert_omit_msg(&body);
+        shows_no_secret(s.kernel());
+    });
+}
+
+#[test]
+fn table_3a_act_8_oauth_refresh_reconciles_removed_level_and_empty_controls() {
+    use metacodes_tui::app::model_picker::ModelKey;
+    if !metacodes_tui::kernel::real::SUPPORTS_METASK_LIST_ROUTE {
+        return;
+    }
+    locked(|| {
+        let v1 = json!({
+            "object": "list",
+            "data": [{
+                "id": "hy4-sparse",
+                "display_name": "HY4 Sparse",
+                "max_input_tokens": 200_000,
+                "capabilities": {
+                    "endpoints": {"messages": {"supported": true}},
+                    "reasoning": {
+                        "supported": true,
+                        "translated": true,
+                        "efforts": ["low", "medium", "high"],
+                        "default_effort": "high",
+                        "disable": {"supported": true}
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let v2 = json!({
+            "object": "list",
+            "data": [{
+                "id": "hy4-sparse",
+                "display_name": "HY4 Sparse",
+                "max_input_tokens": 200_000,
+                "capabilities": {
+                    "endpoints": {"messages": {"supported": true}},
+                    "reasoning": {
+                        "supported": true,
+                        "translated": true,
+                        "efforts": ["low", "high"],
+                        "default_effort": "high",
+                        "disable": {"supported": true}
+                    }
+                }
+            }]
+        })
+        .to_string();
+        let v3 = json!({
+            "object": "list",
+            "data": [{
+                "id": "hy4-sparse",
+                "display_name": "HY4 Sparse",
+                "max_input_tokens": 200_000,
+                "capabilities": {
+                    "endpoints": {"messages": {"supported": true}}
+                }
+            }]
+        })
+        .to_string();
+
+        let mut boot = Boot::new();
+        boot.provider = MockProvider::start(vec![
+            Step::Json(v1),
+            Step::Text("turn 1".into()),
+            Step::Json(v2),
+            Step::Text("turn 2".into()),
+            Step::Json(v3),
+            Step::Text("turn 3".into()),
+        ]);
+        let session = signed_in_to(&boot.provider).to_string();
+        let mut s = boot
+            .file("oauth/metask.json", &session)
+            .file(
+                "auth.json",
+                &json!({"selected_model": "hy4-sparse"}).to_string(),
+            )
+            .start();
+        let mut screen = booted_screen(&mut s);
+
+        let _ = providers_refresh_says(&mut screen, &mut s);
+        screen.submit(&mut s, "/effort medium");
+        assert_eq!(screen.state.effort.as_deref(), Some("medium"));
+        assert_eq!(
+            screen
+                .state
+                .remembered_efforts
+                .get(&ModelKey::new("metask", "hy4-sparse"))
+                .map(String::as_str),
+            Some("medium")
+        );
+
+        let (_, body1) = s.first_request();
+        assert_eq!(body1["model"], "hy4-sparse", "{body1}");
+        assert_msg_lvl(&body1, "medium");
+
+        let _ = providers_refresh_says(&mut screen, &mut s);
+        assert_eq!(screen.state.effort, None);
+        assert!(
+            !screen
+                .state
+                .remembered_efforts
+                .contains_key(&ModelKey::new("metask", "hy4-sparse"))
+        );
+        assert_eq!(s.kernel().route_summary().expect("route").effort, None);
+
+        let (_, body2) = s.first_request();
+        assert_eq!(body2["model"], "hy4-sparse", "{body2}");
+        assert_omit_msg(&body2);
+
+        screen.submit(&mut s, "/effort high");
+        assert_eq!(screen.state.effort.as_deref(), Some("high"));
+
+        let _ = providers_refresh_says(&mut screen, &mut s);
+        assert_eq!(screen.state.effort, None);
+        assert_eq!(screen.state.effort_levels, Some(Vec::new()));
+        assert!(
+            !screen
+                .state
+                .remembered_efforts
+                .contains_key(&ModelKey::new("metask", "hy4-sparse"))
+        );
+        assert_eq!(s.kernel().route_summary().expect("route").effort, None);
+
+        let (_, body3) = s.first_request();
+        assert_eq!(body3["model"], "hy4-sparse", "{body3}");
+        assert_omit_msg(&body3);
+
+        screen.submit(&mut s, "/effort high");
+        assert_eq!(screen.state.effort, None);
+        screen.submit(&mut s, "/effort default");
+        assert_eq!(screen.state.effort, None);
+        shows_no_secret(s.kernel());
+    });
+}
+
+#[test]
+fn table_3b_source_kernel_api_key_reconciliation_and_dual_wire_switch() {
+    use metacodes_tui::app::model_picker::ModelKey;
+    if !metacodes_tui::kernel::real::SUPPORTS_METASK_LIST_ROUTE {
+        return;
+    }
+    locked(|| {
+        let api_key_models = json!({
+            "object": "list",
+            "data": [{
+                "id": "gemini-3.8-flash",
+                "display_name": "Gemini 3.8 Flash",
+                "max_input_tokens": 200_000,
+                "capabilities": {
+                    "endpoints": {"messages": {"supported": true}}
+                }
+            }]
+        })
+        .to_string();
+        let mut boot = Boot::new().env("METASK_API_KEY", "sk-shell-metask-2222");
+        boot.provider =
+            MockProvider::start(vec![Step::Json(api_key_models), Step::Text("clean".into())]);
+        let origin = boot.provider.origin();
+        let mut s = boot
+            .env("METACODES_BASE_URL", &origin)
+            .file(
+                "auth.json",
+                &json!({
+                    "selected_model": "gemini-3.8-flash",
+                    "reasoning_effort": "high"
+                })
+                .to_string(),
+            )
+            .start();
+        let mut screen = booted_screen(&mut s);
+        assert_eq!(screen.state.effort.as_deref(), Some("high"));
+
+        let startup_fx = metacodes_tui::app::startup_effects(&screen.state);
+        assert_eq!(startup_fx, vec![metacodes_tui::app::Effect::RefreshOffers]);
+        let prepared = metacodes_tui::app::prepare_startup_effects(&mut screen.state, startup_fx);
+        metacodes_tui::app::run::apply_all(
+            &mut screen.state,
+            prepared,
+            s.kernel(),
+            &mut screen.pending,
+        );
+        let msg = s
+            .inbox
+            .wait_for(|m| matches!(m, KernelMsg::OffersRefreshed { .. }));
+        screen.event(&mut s, metacodes_tui::app::Event::Kernel(msg));
+
+        assert_eq!(screen.state.effort, None);
+        assert!(
+            !screen
+                .state
+                .remembered_efforts
+                .contains_key(&ModelKey::new("metask", "gemini-3.8-flash"))
+        );
+        assert_eq!(s.kernel().route_summary().expect("route").effort, None);
+        let (_, body) = s.first_request();
+        assert_eq!(body["model"], "gemini-3.8-flash", "{body}");
+        assert_omit_msg(&body);
+        shows_no_secret(s.kernel());
+
+        let dual_wire_models = json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "hy4-flash",
+                    "display_name": "HY4 Flash",
+                    "max_input_tokens": 200_000,
+                    "capabilities": {
+                        "endpoints": {
+                            "messages": {"supported": true},
+                            "chat_completions": {"supported": true}
+                        },
+                        "reasoning": {
+                            "supported": true,
+                            "translated": true,
+                            "efforts": ["low", "medium", "high"],
+                            "default_effort": "high",
+                            "disable": {"supported": true}
+                        }
+                    }
+                },
+                {
+                    "id": "gemini-3.8-flash",
+                    "display_name": "Gemini 3.8 Flash",
+                    "max_input_tokens": 200_000,
+                    "capabilities": {
+                        "endpoints": {
+                            "messages": {"supported": true},
+                            "chat_completions": {"supported": true}
+                        }
+                    }
+                }
+            ]
+        })
+        .to_string();
+        let mut boot = Boot::new();
+        boot.provider = MockProvider::start(vec![
+            Step::Json(dual_wire_models),
+            Step::Text("e1 hy4".into()),
+            Step::Text("e1 gemini".into()),
+            Step::Text("e2 hy4".into()),
+            Step::Text("e2 gemini".into()),
+        ]);
+        let session = signed_in_to(&boot.provider).to_string();
+        let mut s = boot
+            .file("oauth/metask.json", &session)
+            .file(
+                "auth.json",
+                &json!({"selected_model": "hy4-flash"}).to_string(),
+            )
+            .start();
+        let mut screen = booted_screen(&mut s);
+        let _ = providers_refresh_says(&mut screen, &mut s);
+
+        let offers = s.offers("metask");
+        let find_offer = |model: &str, protocol: &str| {
+            offers
+                .iter()
+                .find(|o| o["model"] == model && o["protocol"] == protocol)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing offer {model} {protocol}: {offers:#?}"))
+        };
+
+        screen.submit(&mut s, "/effort low");
+        let (head1, body1) = s.first_request();
+        assert!(head1.path.ends_with("/v1/messages"), "{head1:?}");
+        assert_msg_lvl(&body1, "low");
+
+        let gemini_e1 = find_offer("gemini-3.8-flash", "anthropic_messages");
+        s.kernel()
+            .select_offer(&pick(&gemini_e1))
+            .expect("switch e1 gemini");
+        let (head2, body2) = s.first_request();
+        assert!(head2.path.ends_with("/v1/messages"), "{head2:?}");
+        assert_omit_msg(&body2);
+
+        let mut hy4_e2_commit = pick(&find_offer("hy4-flash", "openai_chat"));
+        hy4_e2_commit.controls = vec![("reasoning_effort".into(), "low".into())];
+        s.kernel()
+            .select_offer(&hy4_e2_commit)
+            .expect("switch e2 hy4");
+        let (head3, body3) = s.first_request();
+        assert!(head3.path.ends_with("/v1/chat/completions"), "{head3:?}");
+        assert_eq!(body3["reasoning_effort"], "low", "{body3}");
+
+        let gemini_e2 = find_offer("gemini-3.8-flash", "openai_chat");
+        s.kernel()
+            .select_offer(&pick(&gemini_e2))
+            .expect("switch e2 gemini");
+        let (head4, body4) = s.first_request();
+        assert!(head4.path.ends_with("/v1/chat/completions"), "{head4:?}");
+        assert_omit_chat(&body4);
+        shows_no_secret(s.kernel());
+    });
+}
+
+#[test]
+fn compiled_claude_fallback_cold_start_preserves_flag_and_auth_effort() {
+    use metacodes_tui::app::model_picker::ModelKey;
+    locked(|| {
+        let mut default_flag = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222");
+        default_flag.flags.reasoning_effort = Some("high".into());
+        let mut s = default_flag.start();
+        let screen = booted_screen(&mut s);
+        let default_model = screen
+            .state
+            .route_model
+            .as_ref()
+            .expect("default model key")
+            .model
+            .clone();
+        assert_eq!(screen.state.effort.as_deref(), Some("high"));
+        assert_eq!(
+            screen
+                .state
+                .remembered_efforts
+                .get(&ModelKey::new("metask", &default_model))
+                .map(String::as_str),
+            Some("high")
+        );
+        let (_, body) = s.first_request();
+        assert_msg_lvl(&body, "high");
+
+        let stored_sonnet = Boot::new()
+            .aimed_at_mock()
+            .env("METASK_API_KEY", "sk-shell-metask-2222")
+            .file(
+                "auth.json",
+                &json!({
+                    "selected_model": "claude-sonnet-4-6",
+                    "reasoning_effort": "high"
+                })
+                .to_string(),
+            );
+        let mut s = stored_sonnet.start();
+        let screen = booted_screen(&mut s);
+        assert_eq!(screen.state.effort.as_deref(), Some("high"));
+        assert_eq!(
+            screen
+                .state
+                .remembered_efforts
+                .get(&ModelKey::new("metask", "claude-sonnet-4-6"))
+                .map(String::as_str),
+            Some("high")
+        );
+        let (_, body) = s.first_request();
+        assert_eq!(body["model"], "claude-sonnet-4-6", "{body}");
+        assert_msg_lvl(&body, "high");
+
+        let mut flag_sonnet = Boot::new().aimed_at_mock();
+        flag_sonnet.flags.provider = Some("metask".into());
+        flag_sonnet.flags.api_key = Some(metacodes_tui::route::Secret::new("sk-flag-metask-1111"));
+        flag_sonnet.flags.model = Some("claude-sonnet-4-6".into());
+        flag_sonnet.flags.reasoning_effort = Some("high".into());
+        let mut s = flag_sonnet.start();
+        let screen = booted_screen(&mut s);
+        assert_eq!(screen.state.effort.as_deref(), Some("high"));
+        assert!(metacodes_tui::app::startup_effects(&screen.state).is_empty());
+        let (_, body) = s.first_request();
+        assert_eq!(body["model"], "claude-sonnet-4-6", "{body}");
+        assert_msg_lvl(&body, "high");
+        shows_no_secret(s.kernel());
+    });
+}
+
+struct SiteUrlGuard(Option<String>);
+
+impl SiteUrlGuard {
+    fn set(url: &str) -> Self {
+        let prev = std::env::var("METASK_SITE_URL").ok();
+        unsafe { std::env::set_var("METASK_SITE_URL", url) };
+        Self(prev)
+    }
+}
+
+impl Drop for SiteUrlGuard {
+    fn drop(&mut self) {
+        match &self.0 {
+            Some(prev) => unsafe { std::env::set_var("METASK_SITE_URL", prev) },
+            None => unsafe { std::env::remove_var("METASK_SITE_URL") },
+        }
+    }
+}
+
+#[test]
+fn metask_login_completes_every_offered_level_against_linked_kernel() {
+    use metacodes_tui::app::metask::parse_models;
+    use metacodes_tui::app::model_picker::control_slots;
+    locked(|| {
+        let models_body = json!({
+            "object": "list",
+            "data": [
+                {
+                    "id": "hy4-flash",
+                    "max_input_tokens": 200_000,
+                    "max_tokens": 32_000,
+                    "capabilities": {
+                        "endpoints": {"messages": {"supported": true}},
+                        "reasoning": {
+                            "supported": true,
+                            "translated": true,
+                            "efforts": ["minimal", "low", "medium", "high", "xhigh", "max"],
+                            "default_effort": "high",
+                            "disable": {"supported": true}
+                        }
+                    }
+                },
+                {
+                    "id": "mimo-v2.6-pro",
+                    "max_input_tokens": 200_000,
+                    "max_tokens": 32_000,
+                    "capabilities": {
+                        "endpoints": {"messages": {"supported": true}},
+                        "reasoning": {
+                            "supported": true,
+                            "translated": true,
+                            "efforts": [],
+                            "default_effort": "none",
+                            "disable": {"supported": true}
+                        },
+                        "thinking": {
+                            "supported": true,
+                            "types": {
+                                "enabled": {"supported": true},
+                                "adaptive": {"supported": false}
+                            }
+                        }
+                    }
+                },
+                {
+                    "id": "gemini-3.8-flash",
+                    "max_input_tokens": 200_000,
+                    "max_tokens": 32_000,
+                    "capabilities": {
+                        "endpoints": {"messages": {"supported": true}}
+                    }
+                }
+            ]
+        })
+        .to_string();
+
+        let device_grant = json!({
+            "device_code": "dev-login-1",
+            "user_code": "CODE-LOGIN",
+            "verification_uri": "http://127.0.0.1:9/device",
+            "expires_in": 60,
+            "interval": 0
+        })
+        .to_string();
+        let userinfo = json!({"name": "Ada"}).to_string();
+
+        let run_poll = |s: &mut Started| -> Value {
+            s.kernel()
+                .call(&Call::Json(
+                    Slot::LoginBegin,
+                    json!({
+                        "provider": "metask",
+                        "method": "device_code",
+                        "open_browser": false
+                    })
+                    .to_string(),
+                ))
+                .expect("begin_login");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let Ok(Reply::Json(text)) =
+                    s.kernel().call(&Call::Json(Slot::LoginPoll, String::new()))
+                else {
+                    panic!("poll_login failed");
+                };
+                let v: Value = serde_json::from_str(&text).expect("poll json");
+                if v["state"] == "awaiting_completion" {
+                    return v;
+                }
+                assert_ne!(v["state"], "failed", "login failed: {v}");
+                assert!(Instant::now() < deadline, "login poll timed out: {v}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+
+        let start_login_servers = || -> (MockProvider, MockProvider) {
+            let gateway = MockProvider::start(vec![Step::Json(models_body.clone())]);
+            let token = json!({
+                "access_token": "at-loopback-login-1",
+                "refresh_token": "rt-loopback-login-1",
+                "expires_in": 3600,
+                "gateway_url": gateway.origin(),
+                "models_url": format!("{}/v1/models", gateway.origin())
+            })
+            .to_string();
+            let site = MockProvider::start(vec![
+                Step::Json(device_grant.clone()),
+                Step::Json(token),
+                Step::Json(userinfo.clone()),
+            ]);
+            (site, gateway)
+        };
+
+        let (site, _gateway) = start_login_servers();
+        let _guard = SiteUrlGuard::set(&site.origin());
+        let mut s = Boot::new().start();
+        let polled = run_poll(&mut s);
+        let parsed = parse_models(&polled);
+        let hy4 = parsed.iter().find(|m| m.id == "hy4-flash").expect("hy4");
+        assert_eq!(
+            hy4.control.as_ref().expect("hy4 control").values,
+            vec!["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        );
+        let mimo = parsed
+            .iter()
+            .find(|m| m.id == "mimo-v2.6-pro")
+            .expect("mimo");
+        let mimo_slots = control_slots(mimo.control.as_ref().expect("mimo control"));
+        assert!(
+            mimo_slots
+                .iter()
+                .any(|s| s.label == "off" && s.value.as_deref() == Some("none")),
+            "{mimo_slots:?}"
+        );
+        assert!(
+            mimo_slots
+                .iter()
+                .any(|s| s.label == "on" && s.value.as_deref() == Some("medium")),
+            "{mimo_slots:?}"
+        );
+        let gemini = parsed
+            .iter()
+            .find(|m| m.id == "gemini-3.8-flash")
+            .expect("gemini");
+        assert!(gemini.control.is_none());
+
+        let bundle_requires_new_reasoning_catalog = |version: &str, abi_revision: u32| -> bool {
+            if abi_revision >= 35 {
+                return true;
+            }
+            let core = version.split(['-', '+']).next().unwrap_or(version);
+            let mut parts = core.split('.');
+            let (Some(maj), Some(min), Some(pat)) = (
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+            ) else {
+                return false;
+            };
+            (maj, min, pat) >= (0, 22, 0)
+        };
+        assert!(!bundle_requires_new_reasoning_catalog("0.21.1", 31));
+        assert!(!bundle_requires_new_reasoning_catalog("0.21.2-dev+abc", 34));
+        assert!(bundle_requires_new_reasoning_catalog("0.22.0", 34));
+        assert!(bundle_requires_new_reasoning_catalog("0.22.0-rc.1", 34));
+        assert!(bundle_requires_new_reasoning_catalog("0.21.9", 35));
+
+        let kernel_offered = |model_id: &str| -> Vec<String> {
+            polled["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|m| m["id"].as_str() == Some(model_id))
+                .and_then(|m| m["efforts"].as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let require_all_new_spec_levels = bundle_requires_new_reasoning_catalog(
+            metacodes_tui::kernel::real::BUNDLE_VERSION,
+            metacodes_tui::kernel::real::ABI_REVISION,
+        );
+
+        let mut choices_to_verify: Vec<(String, Option<String>)> = Vec::new();
+        for model in &parsed {
+            choices_to_verify.push((model.id.clone(), None));
+            let offered_by_kernel = kernel_offered(&model.id);
+            if let Some(ctrl) = &model.control {
+                for slot in control_slots(ctrl) {
+                    if let Some(value) = slot.value
+                        && (require_all_new_spec_levels
+                            || offered_by_kernel.iter().any(|v| v == &value))
+                    {
+                        choices_to_verify.push((model.id.clone(), Some(value)));
+                    }
+                }
+            }
+        }
+        let _ = s
+            .kernel()
+            .call(&Call::Json(Slot::LoginCancel, String::new()));
+        drop(_guard);
+
+        if require_all_new_spec_levels {
+            for expected in [
+                ("hy4-flash", None),
+                ("hy4-flash", Some("none")),
+                ("hy4-flash", Some("minimal")),
+                ("hy4-flash", Some("low")),
+                ("hy4-flash", Some("medium")),
+                ("hy4-flash", Some("high")),
+                ("hy4-flash", Some("xhigh")),
+                ("hy4-flash", Some("max")),
+                ("mimo-v2.6-pro", None),
+                ("mimo-v2.6-pro", Some("none")),
+                ("mimo-v2.6-pro", Some("medium")),
+                ("gemini-3.8-flash", None),
+            ] {
+                assert!(
+                    choices_to_verify
+                        .iter()
+                        .any(|(m, e)| m == expected.0 && e.as_deref() == expected.1),
+                    "missing required 0.22+ choice {expected:?} in {choices_to_verify:?}"
+                );
+            }
+        } else {
+            assert!(
+                choices_to_verify.len() >= 5,
+                "expected offered levels: {choices_to_verify:?}"
+            );
+        }
+        for (model_id, effort) in choices_to_verify {
+            let (site, _gateway) = start_login_servers();
+            let _guard = SiteUrlGuard::set(&site.origin());
+            let mut s = Boot::new().start();
+            let _ = run_poll(&mut s);
+            let req = json!({
+                "action": "store",
+                "model": model_id,
+                "effort": effort,
+            })
+            .to_string();
+            let completed = s.kernel().call(&Call::Json(Slot::LoginComplete, req));
+            assert!(
+                completed.is_ok(),
+                "complete_login store rejected ({model_id}, {effort:?}): {completed:?}"
+            );
+            let finished = s.kernel().call(&Call::Json(
+                Slot::LoginComplete,
+                json!({ "action": "finish" }).to_string(),
+            ));
+            assert!(
+                finished.is_ok(),
+                "complete_login finish rejected ({model_id}, {effort:?}): {finished:?}"
+            );
+            let auth_path = s.boot.sandbox.state.join("auth.json");
+            let auth_text = std::fs::read_to_string(&auth_path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", auth_path.display()));
+            let stored: Value = serde_json::from_str(&auth_text).expect("auth.json json");
+            assert_eq!(
+                stored["selected_model"].as_str(),
+                Some(model_id.as_str()),
+                "stored auth.json for ({model_id}, {effort:?}): {stored}"
+            );
+            match effort.as_deref() {
+                Some(expected) => assert_eq!(
+                    stored["reasoning_effort"].as_str(),
+                    Some(expected),
+                    "stored auth.json for ({model_id}, {effort:?}): {stored}"
+                ),
+                None => assert!(
+                    stored.get("reasoning_effort").is_none_or(Value::is_null),
+                    "expected omitted/null reasoning_effort for ({model_id}, None): {stored}"
+                ),
+            }
+        }
+    });
+}

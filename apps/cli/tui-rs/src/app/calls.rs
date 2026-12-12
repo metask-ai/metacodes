@@ -145,20 +145,141 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
     Event::KernelReply { ask, result }
 }
 
-pub fn finish_run<K: Kernel + ?Sized>(kernel: &mut K) -> Option<Event> {
-    if !kernel.run_finished() {
-        return None;
+pub fn starts_turn(ask: &Ask) -> bool {
+    matches!(
+        ask,
+        Ask::GoalContinue
+            | Ask::Retry
+            | Ask::Compact
+            | Ask::Skill { .. }
+            | Ask::TeamworkInterview(_)
+            | Ask::Slot {
+                slot: crate::kernel::Slot::TeamworkPrepare
+                    | crate::kernel::Slot::TeamworkInterview
+                    | crate::kernel::Slot::TeamworkStart,
+                ..
+            }
+    )
+}
+
+pub fn prepare_turn<K: Kernel + ?Sized>(state: &mut UiState, kernel: &mut K) {
+    let route = kernel.route_summary();
+    let active_offer_id = kernel
+        .current_offer()
+        .or_else(|| route.as_ref().and_then(|r| r.offer_id.clone()))
+        .or_else(|| state.offer_in_use.clone());
+    let active_key = route
+        .as_ref()
+        .map(|r| super::model_picker::ModelKey::new(&r.provider, &r.model))
+        .or_else(|| state.current_model_key());
+    let wants_chat = route
+        .as_ref()
+        .map(|r| r.endpoint.ends_with("/chat/completions"))
+        .unwrap_or_else(|| {
+            state
+                .route_endpoint
+                .as_deref()
+                .is_some_and(|ep| ep.ends_with("/chat/completions"))
+        });
+
+    let live_offer = kernel.model_offers().ok().and_then(|json| {
+        let offers = super::model_picker::parse_offers(&json);
+        super::reports::find_matching_offer(
+            &offers,
+            active_offer_id.as_deref(),
+            active_key.as_ref(),
+            wants_chat,
+        )
+        .map(|(offer, _)| offer)
+    });
+    let offer = live_offer
+        .filter(super::model_picker::Offer::is_authoritative_metask)
+        .or_else(|| {
+            state.current_offer.clone().filter(|o| {
+                o.is_authoritative_metask()
+                    && active_offer_id.as_deref().is_none_or(|id| o.offer_id == id)
+                    && active_key
+                        .as_ref()
+                        .is_none_or(|k| super::model_picker::ModelKey::of(o) == *k)
+            })
+        });
+
+    let Some(offer) = offer else {
+        return;
+    };
+
+    let disallowed = match route.as_ref() {
+        Some(r) => r
+            .effort
+            .as_deref()
+            .is_some_and(|effort| !offer.allows_effort(effort)),
+        None => {
+            state
+                .effort
+                .as_deref()
+                .is_some_and(|effort| !offer.allows_effort(effort))
+                || (state.effort.is_none()
+                    && state.stale_kernel_offer.as_deref() == Some(offer.offer_id.as_str()))
+        }
+    };
+
+    if !disallowed {
+        return;
     }
-    let result = Ok(Reply::Json(bound_route(&*kernel)));
-    Some(Event::KernelReply {
-        ask: Ask::Rebind {
-            purpose: super::reports::Purpose::Rebound(String::new()),
-            provider: String::new(),
-            model: None,
-            effort: None,
-        },
-        result,
+
+    if let Some(key) = active_key {
+        state.remembered_efforts.remove(&key);
+    }
+    if kernel
+        .call(&Call::Json(
+            crate::kernel::Slot::SetReasoningEffort,
+            r#"{"reasoning_effort":null}"#.to_string(),
+        ))
+        .is_ok()
+    {
+        state.effort = None;
+        state.stale_kernel_offer = None;
+    } else {
+        state.stale_kernel_offer = Some(offer.offer_id);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextReading {
+    pub model: Option<String>,
+    pub estimated_tokens: u64,
+    pub window_tokens: Option<u64>,
+}
+
+pub fn parse_context_reading(json: &str) -> Option<ContextReading> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let reading = &value["context"];
+    let estimated_tokens = reading["estimated_tokens"].as_u64()?;
+    let window_tokens = reading["window_tokens"].as_u64().filter(|&w| w > 0);
+    let model = value["model"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(ContextReading {
+        model,
+        estimated_tokens,
+        window_tokens,
     })
+}
+
+pub fn describe_context<K: Kernel + ?Sized>(kernel: &mut K) -> Option<ContextReading> {
+    let Ok(Reply::Json(json)) =
+        kernel.call(&Call::Json(crate::kernel::Slot::Describe, "{}".into()))
+    else {
+        return None;
+    };
+    parse_context_reading(&json)
+}
+
+pub fn finish_run<K: Kernel + ?Sized>(kernel: &mut K) -> Option<Event> {
+    let reverted = kernel.run_finished().then(|| bound_route(&*kernel));
+    let context = describe_context(kernel);
+    Some(Event::RunReverted { reverted, context })
 }
 
 pub fn scrub(text: &mut String) {
@@ -174,6 +295,8 @@ pub fn bound_route<K: Kernel + ?Sized>(kernel: &K) -> String {
         "model_line": info.model_line,
         "offer": kernel.current_offer(),
         "provider": route.as_ref().map(|r| r.provider_name.clone()),
+        "provider_id": route.as_ref().map(|r| r.provider.clone()),
+        "model_id": route.as_ref().map(|r| r.model.clone()),
         "endpoint": route.as_ref().map(|r| r.endpoint.clone()),
         "credential": route.as_ref().map(|r| r.origin.label()),
         "metask_sign_in": route.as_ref().is_some_and(|r| r.origin == Origin::MetaskSignIn),
@@ -366,7 +489,15 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 );
                 state.transcript.scroll_to_bottom();
                 state.start_generating();
-                vec![Effect::RunInput(text), Effect::RedrawNow]
+                vec![
+                    super::reports::ask(
+                        super::reports::Purpose::RefreshContext,
+                        crate::kernel::Slot::Describe,
+                        "{}".into(),
+                    ),
+                    Effect::RunInput(text),
+                    Effect::RedrawNow,
+                ]
             }
             Err(err) => {
                 let refusal = edit_refusal(error_name(&err));
@@ -390,6 +521,22 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
         },
         Ask::Compact => match outcome {
             Ok(Reply::Compact(report)) => {
+                match report.outcome {
+                    CompactOutcome::Compacted | CompactOutcome::Degraded => {
+                        state.context_tokens = report.after_tokens;
+                    }
+                    CompactOutcome::NoChange => {
+                        if report.after_tokens > 0 {
+                            state.context_tokens = report.after_tokens;
+                        } else if report.before_tokens > 0 || report.messages == 0 {
+                            state.context_tokens = report.before_tokens;
+                        }
+                    }
+                    CompactOutcome::Aborted => {}
+                }
+                if report.window_tokens > 0 {
+                    state.context_window = Some(report.window_tokens);
+                }
                 let text = compact_report(&report);
                 let kind = if report.outcome == CompactOutcome::Degraded {
                     CellKind::ResultWarn

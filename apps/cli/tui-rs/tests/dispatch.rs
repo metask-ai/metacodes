@@ -349,44 +349,37 @@ fn messages_typed_during_a_reply_queue_and_run_after_it() {
     assert_eq!(d.kernel.inputs.last().map(String::as_str), Some("next one"));
 }
 
+fn footer_left(d: &Driver) -> String {
+    let raw = view::footer_line(&d.state).to_string();
+    match raw.strip_prefix("  ") {
+        Some(rest) => format!("  {}", rest.split("  ").next().unwrap_or(rest)),
+        None => raw.split("  ").next().unwrap_or(&raw).to_string(),
+    }
+}
+
 #[test]
 fn footer_follows_the_phase_and_the_draft() {
     let mut d = driver("user q\nassistant a\n");
-    assert_eq!(view::footer_line(&d.state).to_string(), " ? for shortcuts");
+    assert_eq!(footer_left(&d), " ? for shortcuts");
     d.event(Event::Paste("a\nb".into()));
-    assert_eq!(
-        view::footer_line(&d.state).to_string(),
-        "  \\ + ⏎ for newline"
-    );
+    assert_eq!(footer_left(&d), "  \\ + ⏎ for newline");
     d.state.newline.handed = Newline::parse("ctrl-j:restart-terminal");
-    assert_eq!(
-        view::footer_line(&d.state).to_string(),
-        "  ctrl + j for newline"
-    );
+    assert_eq!(footer_left(&d), "  ctrl + j for newline");
     d.state.newline.handed = Newline::parse("backslash:setup-available");
-    assert_eq!(
-        view::footer_line(&d.state).to_string(),
-        "  \\ + ⏎ for newline"
-    );
+    assert_eq!(footer_left(&d), "  \\ + ⏎ for newline");
     d.state.newline.handed = Newline::parse("shift-enter");
-    assert_eq!(
-        view::footer_line(&d.state).to_string(),
-        "  shift + ⏎ for newline"
-    );
+    assert_eq!(footer_left(&d), "  shift + ⏎ for newline");
     d.state.newline.handed = Newline::parse("ctrl-j");
     d.state.newline.shift_enter_works = true;
-    assert_eq!(
-        view::footer_line(&d.state).to_string(),
-        "  shift + ⏎ for newline"
-    );
+    assert_eq!(footer_left(&d), "  shift + ⏎ for newline");
     d.event(ctrl('c'));
     d.event(Event::Paste("x".into()));
-    assert_eq!(view::footer_line(&d.state).to_string(), "");
+    assert_eq!(footer_left(&d), "  ");
     d.advance(1);
-    assert_eq!(view::footer_line(&d.state).to_string(), " esc to interrupt");
+    assert_eq!(footer_left(&d), " esc to interrupt");
     d.state.info.permission_mode = "accept_edits".into();
     assert_eq!(
-        view::footer_line(&d.state).to_string(),
+        footer_left(&d),
         " ⏵⏵ accept edits on (shift+tab to cycle) · esc to interrupt"
     );
 }
@@ -466,10 +459,7 @@ fn a_shift_enter_that_arrives_proves_shift_enter_works() {
     d.event(Event::Paste("a".into()));
     d.event(Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)));
     assert_eq!(d.state.composer.text(), "a\n");
-    assert_eq!(
-        view::footer_line(&d.state).to_string(),
-        "  ctrl + j for newline"
-    );
+    assert_eq!(footer_left(&d), "  ctrl + j for newline");
     assert!(d.notice().is_some());
     d.event(Event::Key(KeyEvent::new_with_kind(
         KeyCode::Enter,
@@ -477,17 +467,14 @@ fn a_shift_enter_that_arrives_proves_shift_enter_works() {
         crossterm::event::KeyEventKind::Release,
     )));
     assert_eq!(
-        view::footer_line(&d.state).to_string(),
+        footer_left(&d),
         "  ctrl + j for newline",
         "a release is not a key press"
     );
     d.event(shift(KeyCode::Enter));
     assert_eq!(d.state.composer.text(), "a\n\n");
     assert!(!d.state.is_generating());
-    assert_eq!(
-        view::footer_line(&d.state).to_string(),
-        "  shift + ⏎ for newline"
-    );
+    assert_eq!(footer_left(&d), "  shift + ⏎ for newline");
     assert_eq!(d.notice(), None);
 }
 

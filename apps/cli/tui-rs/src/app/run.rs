@@ -387,6 +387,12 @@ where
     Ok(())
 }
 
+pub fn seed_resumed_context<K: Kernel + ?Sized>(state: &mut UiState, kernel: &mut K) {
+    if let Some(reading) = super::calls::describe_context(kernel) {
+        state.adopt_context(reading);
+    }
+}
+
 fn prepare_state<K: Kernel>(
     kernel: &mut K,
     options: &RunOptions,
@@ -395,7 +401,8 @@ fn prepare_state<K: Kernel>(
     suggestion: &mut super::startup::SuggestionGit,
 ) -> UiState {
     let mut state = UiState::new(kernel.session_info(), width, height);
-    super::replay(&mut state, &kernel.saved_messages());
+    let saved = kernel.saved_messages();
+    super::replay(&mut state, &saved);
     let history_path = options
         .state_root
         .as_ref()
@@ -422,11 +429,27 @@ fn prepare_state<K: Kernel>(
         state.credential_label = Some(route.origin.label().to_string());
         state.metask_sign_in = route.origin == crate::route::credentials::Origin::MetaskSignIn;
         state.effort = route.effort.clone();
+        let key = super::model_picker::ModelKey::new(route.provider, route.model);
+        if let Some(effort) = &route.effort {
+            state.remembered_efforts.insert(key.clone(), effort.clone());
+        }
+        state.route_model = Some(key);
     }
     if let Ok(json) = kernel.model_offers() {
         super::reports::adopt_offers(&mut state, &json);
+        let reconcile = super::reports::reconcile_current_offer(&mut state);
+        if !reconcile.is_empty() {
+            let mut ignored = Pending::default();
+            apply_all(&mut state, reconcile, kernel, &mut ignored);
+        }
     }
     super::openrouter::at_start(&mut state, kernel);
+    let startup_fx = super::startup_effects(&state);
+    if !startup_fx.is_empty() {
+        let fx = super::prepare_startup_effects(&mut state, startup_fx);
+        let mut ignored = Pending::default();
+        apply_all(&mut state, fx, kernel, &mut ignored);
+    }
     if let Ok(crate::kernel::Reply::Json(status)) = kernel.call(&crate::kernel::Call::Json(
         crate::kernel::Slot::AuthStatus,
         String::new(),
@@ -462,7 +485,10 @@ fn prepare_state<K: Kernel>(
     if super::startup::starts_unconfigured(&state) {
         super::startup::push_first_start_notice(&mut state);
     }
-    let resumed = !kernel.saved_messages().is_empty();
+    let resumed = !saved.is_empty();
+    if resumed {
+        seed_resumed_context(&mut state, kernel);
+    }
     if let Some(out) = suggestion.take(super::startup::SUGGESTION_WAIT)
         && !resumed
     {
@@ -814,7 +840,7 @@ pub fn apply_all<K: Kernel>(
     while !queue.is_empty() {
         let mut next = Vec::new();
         for effect in queue {
-            if let Some(event) = apply(effect, kernel, pending) {
+            if let Some(event) = apply(state, effect, kernel, pending) {
                 next.extend(dispatch(state, event, Instant::now()));
             }
         }
@@ -829,7 +855,12 @@ fn run_failed(started: Result<(), String>) -> Option<Event> {
     )))
 }
 
-fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Option<Event> {
+fn apply<K: Kernel>(
+    state: &mut UiState,
+    effect: Effect,
+    kernel: &mut K,
+    pending: &mut Pending,
+) -> Option<Event> {
     let Pending {
         dirty,
         urgent,
@@ -854,8 +885,14 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
             *clear_pending = true;
         }
         Effect::Quit => *quit = true,
-        Effect::RunInput(text) => return run_failed(kernel.run_input(&text)),
-        Effect::RunMacro(text) => return run_failed(kernel.run_macro(&text)),
+        Effect::RunInput(text) => {
+            super::calls::prepare_turn(state, kernel);
+            return run_failed(kernel.run_input(&text));
+        }
+        Effect::RunMacro(text) => {
+            super::calls::prepare_turn(state, kernel);
+            return run_failed(kernel.run_macro(&text));
+        }
         Effect::SubmitInput { local, text } => {
             let input_id = kernel.submit_input(&text).ok();
             return Some(Event::InputSubmitted { local, input_id });
@@ -878,7 +915,12 @@ fn apply<K: Kernel>(effect: Effect, kernel: &mut K, pending: &mut Pending) -> Op
             let result = kernel.cancel_agent(&id);
             return Some(Event::AgentStopped { desc, result });
         }
-        Effect::Kernel(ask) => return Some(super::calls::perform(kernel, ask)),
+        Effect::Kernel(ask) => {
+            if super::calls::starts_turn(&ask) {
+                super::calls::prepare_turn(state, kernel);
+            }
+            return Some(super::calls::perform(kernel, ask));
+        }
         Effect::LoadOffers => {
             let listed = kernel.model_offers();
             return Some(Event::Offers(listed, kernel.readiness()));

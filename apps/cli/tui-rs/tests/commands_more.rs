@@ -441,7 +441,8 @@ fn mcp_progress(settled: u32, failed: u32, needs_auth: u32) -> Result<String, St
 }
 
 fn footer(d: &Driver) -> String {
-    metacodes_tui::view::footer_line(&d.state).to_string()
+    let raw = metacodes_tui::view::footer_line(&d.state).to_string();
+    raw.split("  ").next().unwrap_or(&raw).to_string()
 }
 
 fn describe_calls(d: &Driver) -> usize {
@@ -476,7 +477,11 @@ fn the_footer_names_failed_mcp_servers_until_mcp_like_the_zig_repl() {
     );
     let line = metacodes_tui::view::footer_line(&d.state);
     assert_eq!(
-        line.spans.last().unwrap().style,
+        line.spans
+            .iter()
+            .find(|s| s.content.contains("MCP server"))
+            .unwrap()
+            .style,
         metacodes_tui::view::theme::danger()
     );
     d.state.clock += MCP_POLL;
@@ -510,7 +515,8 @@ fn the_footer_names_failed_mcp_servers_until_mcp_like_the_zig_repl() {
     assert_eq!(
         metacodes_tui::view::footer_line(&d.state)
             .spans
-            .last()
+            .iter()
+            .find(|s| s.content.contains("MCP server"))
             .unwrap()
             .style,
         metacodes_tui::view::theme::warn()

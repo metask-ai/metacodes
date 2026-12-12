@@ -141,7 +141,12 @@ fn the_footer_and_the_line_above_the_box_follow_the_handed_newline_state() {
         let above: Vec<String> = above.iter().map(|l| l.to_string()).collect();
         assert_eq!(newline_lines(&s), above, "{handed:?}\n{}", s.dump());
         two_line_draft(&mut s);
-        assert_eq!(s.footer().trim(), footer, "{handed:?}\n{}", s.dump());
+        assert_eq!(
+            s.footer().trim().split("  ").next().unwrap(),
+            footer,
+            "{handed:?}\n{}",
+            s.dump()
+        );
         quit(&mut s);
     }
 }
@@ -175,15 +180,34 @@ fn a_shift_enter_that_arrives_without_the_keyboard_protocol_moves_the_footer() {
     });
     assert_eq!(s.count(KITTY_PUSH), 0, "the keyboard protocol stays off");
     two_line_draft(&mut s);
-    assert_eq!(s.footer().trim(), "ctrl + j for newline", "{}", s.dump());
+    assert_eq!(
+        s.footer().trim().split("  ").next().unwrap(),
+        "ctrl + j for newline",
+        "{}",
+        s.dump()
+    );
     assert_eq!(newline_lines(&s).len(), 2, "{}", s.dump());
     s.send(ALT_ENTER);
     wait_for_draft(&mut s, &["a", "", ""]);
-    assert_eq!(s.footer().trim(), "ctrl + j for newline", "{}", s.dump());
+    assert_eq!(
+        s.footer().trim().split("  ").next().unwrap(),
+        "ctrl + j for newline",
+        "{}",
+        s.dump()
+    );
     s.send(SHIFT_ENTER);
     wait_for_draft(&mut s, &["a", "", "", ""]);
-    s.wait_for("footer", |s| s.footer().trim() == "shift + ⏎ for newline");
-    assert_eq!(newline_lines(&s), ["shift + ⏎ for newline"], "{}", s.dump());
+    s.wait_for("footer", |s| {
+        s.footer().trim().split("  ").next().unwrap() == "shift + ⏎ for newline"
+    });
+    assert!(
+        newline_lines(&s)
+            .iter()
+            .all(|l| l.split("  ").next().unwrap() == "shift + ⏎ for newline")
+            && newline_lines(&s).len() == 1,
+        "{}",
+        s.dump()
+    );
     assert!(s.status().contains("input"), "{}", s.status());
     assert!(
         !s.transcript_rows().iter().any(|l| l.starts_with("❯ ")),
@@ -221,6 +245,11 @@ fn terminal_setup_moves_the_footer_as_soon_as_the_binding_works() {
     s.wait_for("setup report", |s| screen_has(s, "the key is bound"));
     s.wait_for("no line", |s| newline_lines(s).is_empty());
     two_line_draft(&mut s);
-    assert_eq!(s.footer().trim(), "shift + ⏎ for newline", "{}", s.dump());
+    assert_eq!(
+        s.footer().trim().split("  ").next().unwrap(),
+        "shift + ⏎ for newline",
+        "{}",
+        s.dump()
+    );
     quit(&mut s);
 }

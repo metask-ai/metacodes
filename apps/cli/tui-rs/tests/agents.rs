@@ -41,14 +41,20 @@ fn generating_with_agents() -> (Driver, tempfile::TempDir) {
 fn footer_offers_the_switcher_only_when_agents_exist() {
     let (mut d, _dir) = generating_with_agents();
     let footer = text(&[view::footer_line(&d.state)]);
-    assert_eq!(footer[0], " esc to interrupt · ↓ to manage");
+    assert_eq!(
+        footer[0].split("  ").next().unwrap(),
+        " esc to interrupt · ↓ to manage"
+    );
     d.advance(2);
     assert!(!d.state.is_generating());
     let footer = text(&[view::footer_line(&d.state)]);
-    assert_eq!(footer[0], " ? for shortcuts · ← for agents");
+    assert_eq!(
+        footer[0].split("  ").next().unwrap(),
+        " ? for shortcuts · ← for agents"
+    );
     d.event(Event::Paste("draft".into()));
     let footer = text(&[view::footer_line(&d.state)]);
-    assert_eq!(footer[0], "");
+    assert_eq!(footer[0].split("  ").next().unwrap(), "");
 }
 
 #[test]

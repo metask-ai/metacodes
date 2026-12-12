@@ -16,6 +16,7 @@ use crate::view::theme;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Purpose {
     Status,
+    RefreshContext,
     Agents,
     Hooks,
     Mcp,
@@ -23,6 +24,10 @@ pub enum Purpose {
     McpReconnect(Option<String>),
     McpProgress,
     Effort(Option<String>),
+    ReconcileEffort {
+        offer_id: String,
+        previous: Option<String>,
+    },
     AddDir(String),
     Kg,
     KgPlanRoot,
@@ -94,11 +99,48 @@ pub fn parse_effort(text: &str) -> Option<&'static str> {
     }
 }
 
+pub fn is_known_effort_token(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower == "default" || lower == "on" || parse_effort(&lower).is_some()
+}
+
+pub fn parse_effort_for(state: &UiState, text: &str) -> Option<super::EffortSetting> {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower == "default" {
+        return Some(super::EffortSetting::Default);
+    }
+    if lower == "on" {
+        return state
+            .current_effort_control()
+            .filter(|spec| super::model_picker::is_thinking_switch(spec))
+            .map(|_| super::EffortSetting::Level("medium".to_string()));
+    }
+    let parsed = parse_effort(&lower)?;
+    if let Some(allowed) = &state.effort_levels {
+        let matched = allowed.iter().find(|v| v.eq_ignore_ascii_case(parsed))?;
+        return Some(super::EffortSetting::Level(matched.clone()));
+    }
+    Some(super::EffortSetting::Level(parsed.to_string()))
+}
+
 pub fn effort_choices(levels: &[String]) -> String {
     if levels.is_empty() {
         return "The current model takes no reasoning level to choose.".to_string();
     }
     format!("Usage: /effort <{}>", levels.join("|"))
+}
+
+pub fn effort_choices_for(state: &UiState) -> String {
+    if let Some(spec) = state.current_effort_control() {
+        if super::model_picker::is_thinking_switch(spec) {
+            return "Usage: /effort <default|off|on>".to_string();
+        }
+        if super::model_picker::is_disable_only(spec) {
+            return "Usage: /effort <default|off>".to_string();
+        }
+        return effort_choices(&spec.values);
+    }
+    effort_choices(&effort_levels(state))
 }
 
 pub fn effort_levels(state: &UiState) -> Vec<String> {
@@ -108,18 +150,58 @@ pub fn effort_levels(state: &UiState) -> Vec<String> {
         .unwrap_or_else(|| EFFORT_LEVELS.iter().map(|s| s.to_string()).collect())
 }
 
+pub fn find_matching_offer(
+    offers: &[super::model_picker::Offer],
+    offer_in_use: Option<&str>,
+    route_model: Option<&super::model_picker::ModelKey>,
+    wants_chat: bool,
+) -> Option<(super::model_picker::Offer, bool)> {
+    if let Some(found) = offers
+        .iter()
+        .find(|o| offer_in_use.is_some_and(|id| o.offer_id == id))
+    {
+        return Some((found.clone(), false));
+    }
+    let key = route_model?;
+    offers
+        .iter()
+        .find(|o| {
+            super::model_picker::ModelKey::of(o) == *key
+                && (o.protocol == "openai_chat") == wants_chat
+        })
+        .or_else(|| {
+            offers
+                .iter()
+                .find(|o| super::model_picker::ModelKey::of(o) == *key)
+        })
+        .map(|found| (found.clone(), true))
+}
+
 pub fn adopt_offers(state: &mut UiState, json: &str) {
     let offers = super::model_picker::parse_offers(json);
-    let current = offers
-        .iter()
-        .find(|o| Some(&o.offer_id) == state.offer_in_use.as_ref())
-        .or_else(|| {
+    let wants_chat = state
+        .route_endpoint
+        .as_deref()
+        .is_some_and(|ep| ep.ends_with("/chat/completions"));
+    let (current, matched_by_route) = match find_matching_offer(
+        &offers,
+        state.offer_in_use.as_deref(),
+        state.route_model.as_ref(),
+        wants_chat,
+    ) {
+        Some((offer, by_route)) => (Some(offer), by_route),
+        None => (
             offers
                 .iter()
                 .find(|o| o.is_default)
                 .filter(|_| state.route_provider.is_none() && state.info.unbound.is_none())
-        })
-        .cloned();
+                .cloned(),
+            false,
+        ),
+    };
+    if matched_by_route && let Some(offer) = &current {
+        state.offer_in_use = Some(offer.offer_id.clone());
+    }
     state.effort_levels = current.as_ref().map(|o| {
         o.controls
             .iter()
@@ -127,12 +209,56 @@ pub fn adopt_offers(state: &mut UiState, json: &str) {
             .map(|c| c.values.clone())
             .unwrap_or_default()
     });
+    if state.route_model.is_none()
+        && let Some(offer) = &current
+    {
+        state.route_model = Some(super::model_picker::ModelKey::of(offer));
+    }
+    let offer_changed = state
+        .current_offer
+        .as_ref()
+        .map(|o| (o.offer_id.as_str(), o.context_window))
+        != current
+            .as_ref()
+            .map(|o| (o.offer_id.as_str(), o.context_window));
     state.current_offer = current;
+    if offer_changed {
+        state.context_window = None;
+    }
+}
+
+pub fn reconcile_current_offer(state: &mut UiState) -> Vec<Effect> {
+    let Some(offer) = state.current_offer.as_ref() else {
+        return Vec::new();
+    };
+    if !offer.is_authoritative_metask() {
+        return Vec::new();
+    }
+    let Some(active) = state.effort.as_deref() else {
+        return Vec::new();
+    };
+    if offer.allows_effort(active) {
+        return Vec::new();
+    }
+    let offer_id = offer.offer_id.clone();
+    let previous = active.to_string();
+    state.effort = None;
+    state.stale_kernel_offer = Some(offer_id.clone());
+    if let Some(key) = state.current_model_key() {
+        state.remembered_efforts.remove(&key);
+    }
+    if state.is_generating() {
+        return Vec::new();
+    }
+    vec![reconcile_effort_clear_request(offer_id, Some(previous))]
 }
 
 #[must_use]
 pub fn adopt_route(state: &mut UiState, json: &str) -> Effect {
     let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+    let prev_model = state.info.model.clone();
+    let prev_offer = state.current_offer.as_ref().map(|o| o.offer_id.clone());
+    let prev_route_model = state.route_model.clone();
     if let Some(model) = v["model"].as_str() {
         state.info.model = model.to_string();
     }
@@ -140,13 +266,31 @@ pub fn adopt_route(state: &mut UiState, json: &str) -> Effect {
         state.info.model_line = line.to_string();
     }
     state.offer_in_use = v["offer"].as_str().map(str::to_string);
+    if state.current_offer.as_ref().map(|o| o.offer_id.as_str()) != state.offer_in_use.as_deref() {
+        state.current_offer = None;
+        state.effort_levels = None;
+    }
     state.route_provider = v["provider"].as_str().map(str::to_string);
+    state.route_model = match (
+        v["provider_id"].as_str().filter(|s| !s.is_empty()),
+        v["model_id"].as_str().filter(|s| !s.is_empty()),
+    ) {
+        (Some(provider), Some(model)) => Some(super::model_picker::ModelKey::new(provider, model)),
+        _ => None,
+    };
+    if state.info.model != prev_model
+        || state.current_offer.as_ref().map(|o| o.offer_id.as_str()) != prev_offer.as_deref()
+        || state.route_model != prev_route_model
+    {
+        state.context_window = None;
+    }
     state.route_endpoint = v["endpoint"].as_str().map(str::to_string);
     state.credential_label = v["credential"].as_str().map(str::to_string);
     state.metask_sign_in = v["metask_sign_in"].as_bool().unwrap_or(false);
-    if let Some(effort) = v["effort"].as_str() {
-        state.effort = Some(effort.to_string());
-    }
+    state.effort = v["effort"]
+        .as_str()
+        .filter(|e| !e.is_empty())
+        .map(str::to_string);
     state.info.preset = v["preset"].as_str().map(str::to_string);
     state.failure_route = serde_json::from_value(v["failure_route"].clone()).ok();
     state.set_unbound(None);
@@ -154,11 +298,51 @@ pub fn adopt_route(state: &mut UiState, json: &str) -> Effect {
     Effect::LoadOffers
 }
 
-pub fn effort_request(effort: &str) -> Effect {
+pub fn sync_remembered_effort(state: &mut UiState) {
+    let Some(key) = state.route_model.clone() else {
+        return;
+    };
+    match &state.effort {
+        Some(effort) => {
+            state.remembered_efforts.insert(key, effort.clone());
+        }
+        None => {
+            state.remembered_efforts.remove(&key);
+        }
+    }
+}
+
+pub fn adopt_fallback_remembered_effort(state: &mut UiState) {
+    let Some(key) = state.route_model.clone() else {
+        return;
+    };
+    if let Some(effort) = state.effort.clone() {
+        state.remembered_efforts.insert(key, effort);
+    }
+}
+
+pub fn purge_remembered_efforts_for_provider(state: &mut UiState, provider: &str) {
+    if provider.is_empty() {
+        return;
+    }
+    state
+        .remembered_efforts
+        .retain(|key, _| !key.provider.eq_ignore_ascii_case(provider));
+}
+
+pub fn effort_request(effort: Option<&str>) -> Effect {
     ask(
-        Purpose::Effort(Some(effort.to_string())),
+        Purpose::Effort(effort.map(str::to_string)),
         Slot::SetReasoningEffort,
         serde_json::json!({ "reasoning_effort": effort }).to_string(),
+    )
+}
+
+pub fn reconcile_effort_clear_request(offer_id: String, previous: Option<String>) -> Effect {
+    ask(
+        Purpose::ReconcileEffort { offer_id, previous },
+        Slot::SetReasoningEffort,
+        serde_json::json!({ "reasoning_effort": null }).to_string(),
     )
 }
 
@@ -959,11 +1143,18 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
     };
     match purpose {
         Purpose::Status => match json {
-            Ok(json) => status_report(state, &json).push(state),
+            Ok(json) => {
+                state.adopt_describe_context(&json);
+                status_report(state, &json).push(state)
+            }
             Err(err) if err.starts_with("Busy") && state.is_generating() => {
                 status_while_replying(state).push(state)
             }
             Err(_) => status_report(state, "{}").push(state),
+        },
+        Purpose::RefreshContext => match json {
+            Ok(json) if state.adopt_describe_context(&json) => vec![Effect::Redraw],
+            _ => Vec::new(),
         },
         Purpose::Agents => match json {
             Ok(json) => agents_report(&json).push(state),
@@ -1044,10 +1235,21 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
         Purpose::Effort(level) => match json {
             Ok(_) => {
                 state.effort = level.clone();
-                let text = format!(
-                    "reasoning effort set to {}",
-                    level.as_deref().unwrap_or("none")
-                );
+                state.stale_kernel_offer = None;
+                if let Some(key) = state.current_model_key() {
+                    match &level {
+                        Some(value) => {
+                            state.remembered_efforts.insert(key, value.clone());
+                        }
+                        None => {
+                            state.remembered_efforts.remove(&key);
+                        }
+                    }
+                }
+                let text = match level.as_deref() {
+                    Some(value) => format!("reasoning effort set to {value}"),
+                    None => "reasoning effort reset to model default".to_string(),
+                };
                 say(state, CellKind::CommandResult, &text)
             }
             Err(err) => {
@@ -1061,12 +1263,39 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                     CellKind::ResultDanger,
                     &format!("/effort failed: {why}"),
                 );
-                if let Some(levels) = state.effort_levels.clone().filter(|l| !l.is_empty()) {
-                    fx = say(state, CellKind::CommandResult, &effort_choices(&levels));
+                if state.effort_levels.as_ref().is_some_and(|l| !l.is_empty()) {
+                    let choices = effort_choices_for(state);
+                    fx = say(state, CellKind::CommandResult, &choices);
                 }
                 fx
             }
         },
+        Purpose::ReconcileEffort { offer_id, previous } => {
+            let same_offer = state.offer_in_use.as_deref() == Some(offer_id.as_str())
+                || state
+                    .current_offer
+                    .as_ref()
+                    .is_some_and(|o| o.offer_id == offer_id);
+            if json.is_ok() {
+                if state.stale_kernel_offer.as_deref() == Some(offer_id.as_str()) {
+                    state.stale_kernel_offer = None;
+                }
+                if same_offer {
+                    state.effort = None;
+                }
+                Vec::new()
+            } else if same_offer {
+                state.stale_kernel_offer = Some(offer_id);
+                if state.effort.is_none()
+                    && let Some(prev) = previous
+                {
+                    state.effort = Some(prev);
+                }
+                vec![Effect::Redraw]
+            } else {
+                Vec::new()
+            }
+        }
         Purpose::AddDir(dir) => match json {
             Ok(json) => {
                 let value: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
@@ -1158,6 +1387,19 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
                 let mut out = logout_report(&v);
                 let provider = str_of(&v, "provider").to_string();
+                let removed_any = v["removed"].is_null()
+                    || ["session", "auth_file", "key", "sign_in"]
+                        .iter()
+                        .any(|k| v["removed"][*k].as_bool().unwrap_or(false));
+                let on_provider = state
+                    .current_model_key()
+                    .is_some_and(|k| k.provider.eq_ignore_ascii_case(&provider));
+                if !provider.is_empty()
+                    && v["known"].as_bool() != Some(false)
+                    && (removed_any || !on_provider)
+                {
+                    purge_remembered_efforts_for_provider(state, &provider);
+                }
                 if provider == "metask"
                     && let Some(path) = local_variable_path(state, &["METASK_API_KEY".to_string()])
                 {
@@ -1231,11 +1473,12 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
         },
         Purpose::ProviderRemoved(id) => match json {
             Ok(json) => {
+                purge_remembered_efforts_for_provider(state, &id);
                 let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
                 let in_use = state
                     .current_offer
                     .as_ref()
-                    .is_some_and(|o| o.provider == id);
+                    .is_some_and(|o| o.provider.eq_ignore_ascii_case(&id));
                 provider_removed_report(&v, &id, in_use).push(state)
             }
             Err(err) if err.contains("builtin_id") || err.contains("not_defined") => {
@@ -1245,10 +1488,11 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 };
                 match removed {
                     Ok(_) => {
+                        purge_remembered_efforts_for_provider(state, &id);
                         let in_use = state
                             .current_offer
                             .as_ref()
-                            .is_some_and(|o| o.provider == id);
+                            .is_some_and(|o| o.provider.eq_ignore_ascii_case(&id));
                         provider_removed_report(&Value::Null, &id, in_use).push(state)
                     }
                     Err(why) => say(
@@ -1469,9 +1713,12 @@ fn metask_signed_out(state: &mut UiState, outcome: Result<String, String>) -> Ve
     let mut out = Styled::default();
     let mut fx = Vec::new();
     if let Some(label) = v["switched"].as_str() {
+        purge_remembered_efforts_for_provider(state, crate::route::start::METASK);
         fx.push(adopt_route(state, v["route"].as_str().unwrap_or_default()));
+        adopt_fallback_remembered_effort(state);
         out.line(vec![s(format!("Switched to {label}"))]);
     } else if let Some(text) = v["unbound"].as_str() {
+        purge_remembered_efforts_for_provider(state, crate::route::start::METASK);
         state.set_unbound(Some(text.to_string()));
         out.line(vec![warn(text.to_string())]);
     } else {
@@ -1483,13 +1730,18 @@ fn metask_signed_out(state: &mut UiState, outcome: Result<String, String>) -> Ve
 
 fn logged_out(state: &mut UiState, provider: &str, outcome: Result<String, String>) -> Vec<Effect> {
     match outcome {
-        Ok(json) if !json.is_empty() => vec![adopt_route(state, &json), Effect::Redraw],
+        Ok(json) if !json.is_empty() => {
+            let reload = adopt_route(state, &json);
+            adopt_fallback_remembered_effort(state);
+            vec![reload, Effect::Redraw]
+        }
         Ok(_) => Vec::new(),
         Err(_) => {
+            purge_remembered_efforts_for_provider(state, provider);
             let on_it = state
                 .current_offer
                 .as_ref()
-                .is_some_and(|o| o.provider == provider);
+                .is_some_and(|o| o.provider.eq_ignore_ascii_case(provider));
             if !on_it {
                 return Vec::new();
             }
