@@ -97,6 +97,23 @@ pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> 
         .map(|picker| model_picker::lines(picker, width, state.is_generating()))
 }
 
+pub fn overlay_cursor(state: &UiState, width: u16) -> Option<(u16, u16)> {
+    if state.dialog.is_some()
+        || state.help_dialog.is_some()
+        || state.login_dialog.is_some()
+        || state.metask_kept.is_some()
+        || state.metask_dialog.is_some()
+        || state.skills_dialog.is_some()
+        || state.teamwork.as_ref().is_some_and(|p| p.shows_dialog())
+    {
+        return None;
+    }
+    state
+        .picker
+        .as_ref()
+        .and_then(|picker| model_picker::cursor_pos(picker, width))
+}
+
 pub fn layout(state: &UiState) -> Areas {
     let width = state.width;
     let height = state.height;
@@ -296,7 +313,14 @@ fn render_body(state: &UiState, frame: &mut Frame) {
     }
     render_transcript(state, areas.transcript.intersection(area), buf);
     if let Some(lines) = overlay_lines(state, state.width) {
-        draw_lines(buf, areas.dialog.intersection(area), &lines);
+        let dialog = areas.dialog.intersection(area);
+        draw_lines(buf, dialog, &lines);
+        if let Some((cx, cy)) = overlay_cursor(state, state.width)
+            && cx < dialog.width
+            && cy < dialog.height
+        {
+            frame.set_cursor_position(Position::new(dialog.x + cx, dialog.y + cy));
+        }
         return;
     }
     let activity = activity_lines(state, state.width);

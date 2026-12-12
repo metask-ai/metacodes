@@ -1,25 +1,57 @@
+use ratatui::style::Modifier;
 use ratatui::style::Style;
 use ratatui::text::Line;
 use ratatui::text::Span;
+use unicode_width::UnicodeWidthChar;
 use unicode_width::UnicodeWidthStr;
 
 use super::theme;
+use crate::app::model_picker::Control;
 use crate::app::model_picker::Offer;
 use crate::app::model_picker::Picker;
 use crate::app::model_picker::Row;
+use crate::app::model_picker::Scope;
 use crate::app::model_picker::Status;
 use crate::app::model_picker::control_slots;
 use crate::app::model_picker::first_enumeration;
+use crate::app::model_picker::level_description;
 use crate::app::model_picker::vendor_of;
 use crate::text::truncate_to_width;
 
 const TITLE: &str = "Model";
-const PLACEHOLDER: &str = "/ type to filter";
+const SEARCH_PREFIX: &str = "Search: ";
+const SEARCH_PLACEHOLDER: &str = "Type to filter…";
 const NEXT_TURN: &str = "a change takes effect on the next turn";
-const NO_LEVEL: &str = "Reasoning effort   —";
+const GUTTER: usize = 12;
+const WINDOW: usize = 6;
+
+fn cols_of(width: u16) -> usize {
+    if width > 4 { width as usize } else { 80 }
+}
 
 fn clip(text: &str, width: usize) -> String {
     truncate_to_width(text, width).to_string()
+}
+
+fn tail_clip(text: &str, max_width: usize) -> String {
+    if text.width() <= max_width {
+        return text.to_string();
+    }
+    if max_width == 0 {
+        return String::new();
+    }
+    let mut tail: Vec<char> = Vec::new();
+    let mut w = 0;
+    for c in text.chars().rev() {
+        let cw = c.width().unwrap_or(0);
+        if w + cw > max_width - 1 {
+            break;
+        }
+        w += cw;
+        tail.push(c);
+    }
+    let kept: String = tail.into_iter().rev().collect();
+    format!("…{kept}")
 }
 
 fn status_text(picker: &Picker) -> &'static str {
@@ -30,51 +62,115 @@ fn status_text(picker: &Picker) -> &'static str {
     }
 }
 
+fn shows_search(picker: &Picker) -> bool {
+    picker.status != Status::Failed
+        && !(picker.status == Status::Ready && picker.filter.is_empty() && picker.none_configured())
+}
+
+fn scope_spans(active: Scope, wide: bool) -> Vec<Span<'static>> {
+    let dim = theme::dim();
+    let accent = theme::accent();
+    if wide {
+        let mut out = vec![Span::styled("apply to".to_string(), dim)];
+        for scope in [Scope::Session, Scope::Global, Scope::Once] {
+            out.push(Span::raw("  "));
+            if scope == active {
+                out.push(Span::styled(format!("[{}]", scope.label()), accent));
+            } else {
+                out.push(Span::styled(scope.label().to_string(), dim));
+            }
+        }
+        out
+    } else {
+        vec![
+            Span::styled("apply to ".to_string(), dim),
+            Span::styled(format!("[{}]", active.label()), accent),
+        ]
+    }
+}
+
 fn header(picker: &Picker, cols: usize) -> Line<'static> {
     let dim = theme::dim();
     let accent = theme::accent();
     let mut spans = vec![Span::raw("  "), Span::styled(TITLE.to_string(), accent)];
     let mut used = 2 + TITLE.len();
-    let room = cols.saturating_sub(1);
-    if !picker.filter.is_empty() {
-        let before = used + 3 + status_text(picker).width();
-        let space = room.saturating_sub(before);
-        let shown = if picker.filter.width() <= space {
-            picker.filter.clone()
-        } else if space == 0 {
-            String::new()
-        } else {
-            let mut tail: Vec<char> = Vec::new();
-            let mut w = 0;
-            for c in picker.filter.chars().rev() {
-                let cw = unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
-                if w + cw > space - 1 {
-                    break;
-                }
-                w += cw;
-                tail.push(c);
-            }
-            let text: String = tail.into_iter().rev().collect();
-            format!("…{text}")
-        };
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(format!("/{shown}"), dim));
-        used += 3 + shown.width();
-    } else if picker.status == Status::Ready && used + 2 + PLACEHOLDER.len() <= room {
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(PLACEHOLDER.to_string(), dim));
-        used += 2 + PLACEHOLDER.len();
-    }
-    let status = clip(status_text(picker), room.saturating_sub(used));
+    let limit = cols.saturating_sub(1);
+    let status = clip(status_text(picker), limit.saturating_sub(used));
     if !status.is_empty() {
         let style = if picker.status == Status::Failed {
             theme::danger()
         } else {
             dim
         };
+        used += status.width();
         spans.push(Span::styled(status, style));
     }
+    if picker.status == Status::Ready && !picker.none_configured() && cols >= 36 {
+        let right = scope_spans(picker.scope, cols >= 68);
+        let right_w: usize = right.iter().map(|s| s.content.width()).sum();
+        if used + 2 + right_w <= limit {
+            spans.push(Span::raw(" ".repeat(limit - used - right_w)));
+            spans.extend(right);
+        }
+    }
     Line::from(spans)
+}
+
+fn rule_line(cols: usize) -> Line<'static> {
+    let len = cols.saturating_sub(1).saturating_sub(2);
+    Line::from(vec![
+        Span::raw("  "),
+        Span::styled("─".repeat(len), theme::dim()),
+    ])
+}
+
+fn search_lines(picker: &Picker, cols: usize) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
+    if !shows_search(picker) {
+        return (Vec::new(), None);
+    }
+    let limit = cols.saturating_sub(1);
+    let prefix_w = 2 + SEARCH_PREFIX.width();
+    let after_prefix = limit.saturating_sub(prefix_w);
+    let badge = if picker.status == Status::Ready && !picker.filter.is_empty() && after_prefix >= 16
+    {
+        let count = picker.match_count();
+        let text = if count == 1 {
+            "1 match".to_string()
+        } else {
+            format!("{count} matches")
+        };
+        (after_prefix >= text.width() + 4).then_some(text)
+    } else {
+        None
+    };
+    let avail = match &badge {
+        Some(b) => after_prefix.saturating_sub(b.width() + 2),
+        None => after_prefix,
+    };
+    let mut spans = vec![Span::raw("  "), Span::raw(SEARCH_PREFIX.to_string())];
+    let (used, cursor_x) = if picker.filter.is_empty() {
+        let hint = clip(SEARCH_PLACEHOLDER, avail);
+        let u = prefix_w + hint.width();
+        spans.push(Span::styled(hint, theme::dim()));
+        (u, prefix_w)
+    } else {
+        let text_room = avail.saturating_sub(1);
+        let shown = tail_clip(&picker.filter, text_room);
+        let u = prefix_w + shown.width();
+        spans.push(Span::raw(shown));
+        (u, u)
+    };
+    if let Some(b) = badge {
+        let pad = limit.saturating_sub(used + b.width());
+        spans.push(Span::raw(" ".repeat(pad)));
+        spans.push(Span::styled(b, theme::dim()));
+    }
+    let cursor = (cursor_x < limit).then_some((cursor_x as u16, 1));
+    (vec![Line::from(spans), rule_line(cols)], cursor)
+}
+
+pub fn cursor_pos(picker: &Picker, width: u16) -> Option<(u16, u16)> {
+    search_lines(picker, cols_of(width)).1
 }
 
 pub fn compact_tokens(tokens: u64) -> String {
@@ -129,8 +225,6 @@ impl Layout {
         }
     }
 }
-
-const WINDOW: usize = 6;
 
 fn site(offer: &Offer) -> &str {
     offer.region.as_deref().unwrap_or(&offer.channel)
@@ -227,85 +321,288 @@ fn vendor_name(offer: &Offer) -> String {
     }
 }
 
+fn gutter_label(spec: &Control) -> String {
+    if spec.label.eq_ignore_ascii_case("Thinking") {
+        "  Thinking  ".to_string()
+    } else if spec.id == "reasoning_effort" {
+        "  Effort    ".to_string()
+    } else {
+        let clipped = clip(&spec.label, 9);
+        let pad = 10usize.saturating_sub(clipped.width());
+        format!("  {clipped}{}", " ".repeat(pad))
+    }
+}
+
+fn not_adjustable_line(gutter: &str, cols: usize) -> Line<'static> {
+    let dim = theme::dim();
+    let limit = cols.saturating_sub(1);
+    let label = clip(gutter, limit);
+    let rest = clip("not adjustable", limit.saturating_sub(label.width()));
+    Line::from(vec![Span::styled(label, dim), Span::styled(rest, dim)])
+}
+
+fn push_styled(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
+    if text.is_empty() {
+        return;
+    }
+    if let Some(last) = spans.last_mut()
+        && last.style == style
+    {
+        last.content.to_mut().push_str(text);
+        return;
+    }
+    spans.push(Span::styled(text.to_string(), style));
+}
+
+fn wrap_styled(parts: &[(String, Style)], indent: usize, cols: usize) -> Vec<Line<'static>> {
+    let limit = cols.saturating_sub(1);
+    let room = limit.saturating_sub(indent).max(1);
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let mut current: Vec<Span<'static>> = Vec::new();
+    let mut used = 0;
+
+    let flush =
+        |out: &mut Vec<Line<'static>>, current: &mut Vec<Span<'static>>, used: &mut usize| {
+            if current.is_empty() {
+                return;
+            }
+            let mut line = Vec::with_capacity(current.len() + 1);
+            if indent > 0 {
+                line.push(Span::raw(" ".repeat(indent)));
+            }
+            line.append(current);
+            out.push(Line::from(line));
+            *used = 0;
+        };
+
+    for (text, style) in parts {
+        for (i, word) in text.split(' ').enumerate() {
+            let leading_space = i > 0 || text.starts_with(' ');
+            if word.is_empty() {
+                continue;
+            }
+            let sep_w = usize::from(used > 0 && leading_space);
+            if used > 0 && used + sep_w + word.width() > room {
+                flush(&mut out, &mut current, &mut used);
+            }
+            if used > 0 && leading_space {
+                push_styled(&mut current, " ", *style);
+                used += 1;
+            }
+            let mut rest = word;
+            while used + rest.width() > room {
+                let avail = room.saturating_sub(used);
+                let cut = crate::view::pane::wrap_point(rest, avail);
+                let cut = if cut == 0 {
+                    rest.chars().next().map_or(0, char::len_utf8)
+                } else {
+                    cut
+                };
+                if cut == 0 {
+                    break;
+                }
+                push_styled(&mut current, &rest[..cut], *style);
+                flush(&mut out, &mut current, &mut used);
+                rest = &rest[cut..];
+            }
+            if !rest.is_empty() {
+                push_styled(&mut current, rest, *style);
+                used += rest.width();
+            }
+        }
+    }
+    flush(&mut out, &mut current, &mut used);
+    out
+}
+
+fn node_span(i: usize, idx: usize) -> Span<'static> {
+    if i < idx {
+        Span::styled("●".to_string(), theme::accent())
+    } else if i == idx {
+        Span::styled(
+            "◉".to_string(),
+            theme::accent().add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled("○".to_string(), theme::dim())
+    }
+}
+
+fn slider_lines(picker: &Picker, offer: &Offer, spec: &Control, cols: usize) -> Vec<Line<'static>> {
+    let gutter = gutter_label(spec);
+    let slots = control_slots(spec);
+    if slots.len() <= 1 {
+        return vec![not_adjustable_line(&gutter, cols)];
+    }
+    let k = slots.len();
+    let idx = picker.slot_index(offer, spec).min(k - 1);
+    let limit = cols.saturating_sub(1);
+    let avail = limit.saturating_sub(GUTTER);
+    let box_w: Vec<usize> = slots.iter().map(|s| s.label.width() + 2).collect();
+    let sum_boxes: usize = box_w.iter().sum();
+    let min_w = 4 + sum_boxes + (k - 1);
+    let active_label = &slots[idx].label;
+    let dim = theme::dim();
+    let accent = theme::accent();
+    let thumb = accent.add_modifier(Modifier::BOLD);
+    let left_style = if idx == 0 { dim } else { Style::default() };
+    let right_style = if idx + 1 == k { dim } else { Style::default() };
+
+    let mut out = Vec::new();
+    let medium_min = (2 * k + 14).max(2 * k + 7 + active_label.width());
+
+    let desc_indent = if avail >= min_w {
+        let max_gap = match k {
+            2 => 10,
+            3 | 4 => 6,
+            _ => 4,
+        };
+        let gap = ((avail - 4 - sum_boxes) / (k - 1)).clamp(1, max_gap);
+        let mut box_start = Vec::with_capacity(k);
+        let mut cur = 0;
+        for &w in &box_w {
+            box_start.push(cur);
+            cur += w + gap;
+        }
+        let end_of_boxes = box_start[k - 1] + box_w[k - 1];
+        let center: Vec<usize> = (0..k).map(|i| box_start[i] + box_w[i] / 2).collect();
+
+        let mut track = vec![
+            Span::raw(gutter),
+            Span::styled("◀ ".to_string(), left_style),
+        ];
+        if center[0] > 0 {
+            track.push(Span::raw(" ".repeat(center[0])));
+        }
+        for i in 0..k {
+            track.push(node_span(i, idx));
+            if i + 1 < k {
+                let seg = center[i + 1].saturating_sub(center[i] + 1);
+                if seg > 0 {
+                    if i < idx {
+                        track.push(Span::styled("━".repeat(seg), accent));
+                    } else {
+                        track.push(Span::styled("─".repeat(seg), dim));
+                    }
+                }
+            }
+        }
+        let right_pad = end_of_boxes.saturating_sub(center[k - 1] + 1);
+        if right_pad > 0 {
+            track.push(Span::raw(" ".repeat(right_pad)));
+        }
+        track.push(Span::styled(" ▶".to_string(), right_style));
+        out.push(Line::from(track));
+
+        let mut labels = vec![Span::raw(" ".repeat(GUTTER + 2))];
+        for (i, slot) in slots.iter().enumerate() {
+            if i > 0 {
+                labels.push(Span::raw(" ".repeat(gap)));
+            }
+            if i == idx {
+                labels.push(Span::styled(format!("[{}]", slot.label), thumb));
+            } else {
+                labels.push(Span::styled(format!(" {} ", slot.label), dim));
+            }
+        }
+        out.push(Line::from(labels));
+        GUTTER
+    } else if avail >= medium_min {
+        let mut track = vec![
+            Span::raw(gutter),
+            Span::styled("◀ ".to_string(), left_style),
+        ];
+        for i in 0..k {
+            track.push(node_span(i, idx));
+            if i + 1 < k {
+                if i < idx {
+                    track.push(Span::styled("━".to_string(), accent));
+                } else {
+                    track.push(Span::styled("─".to_string(), dim));
+                }
+            }
+        }
+        track.push(Span::styled(" ▶".to_string(), right_style));
+        track.push(Span::raw("  "));
+        track.push(Span::styled(format!("[{active_label}]"), thumb));
+        out.push(Line::from(track));
+        if cols >= 44 { GUTTER } else { 2 }
+    } else {
+        let mini_w = 2 + k + 3 + active_label.width() + 2;
+        let mut track = Vec::new();
+        if GUTTER + mini_w <= limit {
+            track.push(Span::raw(gutter));
+            track.push(Span::styled("◀ ".to_string(), left_style));
+            for i in 0..k {
+                track.push(node_span(i, idx));
+            }
+            track.push(Span::styled(" ▶".to_string(), right_style));
+            track.push(Span::raw(" "));
+            track.push(Span::styled(format!("[{active_label}]"), thumb));
+        } else if 2 + mini_w <= limit {
+            track.push(Span::raw("  "));
+            track.push(Span::styled("◀ ".to_string(), left_style));
+            for i in 0..k {
+                track.push(node_span(i, idx));
+            }
+            track.push(Span::styled(" ▶".to_string(), right_style));
+            track.push(Span::raw(" "));
+            track.push(Span::styled(format!("[{active_label}]"), thumb));
+        } else {
+            track.push(Span::raw("  "));
+            track.push(Span::styled(
+                clip(&format!("[{active_label}]"), limit.saturating_sub(2)),
+                thumb,
+            ));
+        }
+        out.push(Line::from(track));
+        2
+    };
+
+    let mut desc_parts: Vec<(String, Style)> = Vec::new();
+    if let Some(desc) = level_description(spec, &slots[idx]) {
+        desc_parts.push((desc.to_string(), dim));
+    }
+    if picker.is_untouched_default(offer, spec) {
+        let piece = if desc_parts.is_empty() {
+            "model default".to_string()
+        } else {
+            " · model default".to_string()
+        };
+        desc_parts.push((piece, dim));
+    }
+    if let Some(note) = picker.route_fallback_note(offer, spec) {
+        let piece = if desc_parts.is_empty() {
+            note
+        } else {
+            format!(" · {note}")
+        };
+        desc_parts.push((piece, dim));
+    }
+    if let Some(warning) = &spec.warning {
+        let piece = if desc_parts.is_empty() {
+            warning.clone()
+        } else {
+            format!(" · {warning}")
+        };
+        desc_parts.push((piece, theme::warn()));
+    }
+    if !desc_parts.is_empty() {
+        out.extend(wrap_styled(&desc_parts, desc_indent, cols));
+    }
+    out
+}
+
 fn control_lines(picker: &Picker, cols: usize) -> Vec<Line<'static>> {
     let Some(offer) = picker.focused_offer() else {
         return Vec::new();
     };
-    let dim = theme::dim();
     if offer.controls.is_empty() {
-        return vec![Line::from(vec![
-            Span::raw("  "),
-            Span::styled(NO_LEVEL.to_string(), dim),
-        ])];
+        return vec![not_adjustable_line("  Effort    ", cols)];
     }
-    let walked = first_enumeration(&offer.controls).map(|c| c.id.clone());
-    let limit = cols.saturating_sub(1);
     let mut out = Vec::new();
     for spec in &offer.controls {
-        let indent = 3 + spec.label.width();
-        let mut rows: Vec<Vec<Span<'static>>> =
-            vec![vec![Span::raw("  "), Span::raw(format!("{} ", spec.label))]];
-        let mut at = indent;
-        let mut fresh = true;
-        let mut place = |rows: &mut Vec<Vec<Span<'static>>>, width: usize, at: &mut usize| {
-            let wrap = *at + width > limit && !fresh;
-            fresh = false;
-            if wrap {
-                let margin = if indent + width <= limit { indent } else { 2 };
-                rows.push(vec![Span::raw(" ".repeat(margin))]);
-                *at = margin;
-            }
-            wrap
-        };
-        if spec.values.is_empty() {
-            rows[0].push(Span::styled("  (not settable here)".to_string(), dim));
-            out.extend(rows.into_iter().map(Line::from));
-            continue;
-        }
-        let shown = picker.effective_value(spec).map(str::to_string);
-        let choices: Vec<(String, bool)> = control_slots(spec)
-            .into_iter()
-            .map(|slot| {
-                let chosen = match &slot.value {
-                    None => shown.is_none(),
-                    Some(v) => shown.as_deref() == Some(v.as_str()),
-                };
-                (slot.label, chosen)
-            })
-            .collect();
-        for (word, chosen) in choices {
-            let width = word.width() + 3;
-            place(&mut rows, width, &mut at);
-            let last = rows.last_mut().unwrap();
-            if chosen {
-                last.push(Span::raw(" "));
-                last.push(Span::styled(format!("[{word}]"), theme::accent()));
-            } else {
-                last.push(Span::raw("  "));
-                last.push(Span::styled(word, dim));
-                last.push(Span::raw(" "));
-            }
-            at += width;
-        }
-        let mut notes: Vec<String> = Vec::new();
-        if walked.as_deref() == Some(spec.id.as_str()) {
-            notes.push("←/→".into());
-        }
-        if let Some(warning) = &spec.warning {
-            notes.push(warning.clone());
-        }
-        for note in notes {
-            for (n, word) in note.split(' ').enumerate() {
-                let wrapped = place(&mut rows, 2 + word.width(), &mut at);
-                let gap = if n == 0 || wrapped { 2 } else { 1 };
-                let shown = clip(word, limit.saturating_sub(at + gap));
-                at += gap + shown.width();
-                let last = rows.last_mut().unwrap();
-                last.push(Span::raw(" ".repeat(gap)));
-                last.push(Span::styled(shown, dim));
-            }
-        }
-        out.extend(rows.into_iter().map(Line::from));
+        out.extend(slider_lines(picker, offer, spec, cols));
     }
     out
 }
@@ -338,34 +635,83 @@ fn wrapped(text: &str, cols: usize) -> Vec<Line<'static>> {
     out
 }
 
+fn esc_label(picker: &Picker) -> &'static str {
+    if !picker.filter.is_empty() {
+        "esc clear"
+    } else if picker.has_open_more() {
+        "esc fold"
+    } else {
+        "esc cancel"
+    }
+}
+
 fn footer(
     picker: &Picker,
-    applies: bool,
+    focused: Option<&Row>,
     cols: usize,
     position: Option<(usize, usize)>,
     replying: bool,
 ) -> Vec<Line<'static>> {
     let dim = theme::dim();
+    let retryable = picker.shown_list_note().is_some_and(|n| n.retryable());
     let mut keys: Vec<Vec<Span<'static>>> = Vec::new();
-    if applies {
-        keys.push(vec![
-            Span::styled("enter apply to ".to_string(), dim),
-            Span::styled(format!("[{}]", picker.scope.label()), theme::accent()),
-        ]);
-        keys.push(vec![Span::styled("tab scope".to_string(), dim)]);
-    }
-    if picker.status == Status::Failed {
-        keys.push(vec![Span::styled("ctrl+r retry".to_string(), dim)]);
-    }
-    keys.push(vec![Span::styled(
-        if picker.filter.is_empty() {
-            "esc cancel"
-        } else {
-            "esc clear filter"
+    match focused {
+        Some(Row::More { open, .. }) => {
+            keys.push(vec![Span::styled("↑/↓ navigate".to_string(), dim)]);
+            keys.push(vec![Span::styled(
+                if *open {
+                    "enter hide"
+                } else {
+                    "enter show all"
+                }
+                .to_string(),
+                dim,
+            )]);
+            if retryable {
+                keys.push(vec![Span::styled("ctrl+r retry".to_string(), dim)]);
+            }
+            keys.push(vec![Span::styled(esc_label(picker).to_string(), dim)]);
         }
-        .to_string(),
-        dim,
-    )]);
+        Some(_) => {
+            keys.push(vec![Span::styled("↑/↓ navigate".to_string(), dim)]);
+            let has_slider = picker
+                .focused_offer()
+                .and_then(|o| first_enumeration(&o.controls))
+                .is_some_and(|spec| control_slots(spec).len() >= 2);
+            if has_slider {
+                keys.push(vec![Span::styled("←/→ effort".to_string(), dim)]);
+            }
+            if cols >= 36 {
+                keys.push(vec![Span::styled("enter select".to_string(), dim)]);
+            } else {
+                keys.push(vec![
+                    Span::styled("enter ".to_string(), dim),
+                    Span::styled(format!("[{}]", picker.scope.label()), theme::accent()),
+                ]);
+            }
+            keys.push(vec![Span::styled("tab scope".to_string(), dim)]);
+            if retryable {
+                keys.push(vec![Span::styled("ctrl+r retry".to_string(), dim)]);
+            }
+            keys.push(vec![Span::styled(esc_label(picker).to_string(), dim)]);
+        }
+        None => {
+            if picker.status == Status::Failed {
+                keys.push(vec![Span::styled("ctrl+r retry".to_string(), dim)]);
+            } else if picker.status == Status::Ready && !picker.filter.is_empty() {
+                keys.push(vec![Span::styled(
+                    if retryable {
+                        "ctrl+r retry"
+                    } else {
+                        "ctrl+r refresh"
+                    }
+                    .to_string(),
+                    dim,
+                )]);
+            }
+            keys.push(vec![Span::styled(esc_label(picker).to_string(), dim)]);
+        }
+    }
     let limit = cols.saturating_sub(1);
     let mut out: Vec<Vec<Span<'static>>> = Vec::new();
     let mut line: Vec<Span<'static>> = vec![Span::raw("  ")];
@@ -390,9 +736,15 @@ fn footer(
         if at + 2 + place.len() <= limit {
             line.push(Span::raw(" ".repeat(limit - at - place.len())));
             line.push(Span::styled(place, dim));
+            out.push(line);
+        } else {
+            out.push(line);
+            let pad = limit.saturating_sub(place.len());
+            out.push(vec![Span::raw(" ".repeat(pad)), Span::styled(place, dim)]);
         }
+    } else {
+        out.push(line);
     }
-    out.push(line);
     let mut out: Vec<Line<'static>> = out.into_iter().map(Line::from).collect();
     if replying {
         out.extend(wrapped(NEXT_TURN, cols));
@@ -424,21 +776,24 @@ fn sticky_line(picker: &Picker, layout: &Layout, heading: &Row, window: &[Row]) 
         &picker.offers[*model].display_name,
         room.saturating_sub(shown.width()).saturating_sub(3),
     );
-    Line::from(vec![
-        Span::raw("  "),
-        Span::styled(shown, theme::accent()),
-        Span::styled(" · ".to_string(), theme::dim()),
-        Span::raw(name),
-    ])
+    let mut spans = vec![Span::raw("  "), Span::styled(shown, theme::accent())];
+    if !name.is_empty() {
+        spans.push(Span::styled(" · ".to_string(), theme::dim()));
+        spans.push(Span::raw(name));
+    }
+    Line::from(spans)
 }
 
 pub fn page_rows(height: u16) -> usize {
-    (height as usize).saturating_sub(12).clamp(3, 20)
+    (height as usize).saturating_sub(14).clamp(3, 18)
 }
 
 pub fn lines(picker: &Picker, width: u16, replying: bool) -> Vec<Line<'static>> {
-    let cols = if width > 4 { width as usize } else { 80 };
+    let cols = cols_of(width);
     let mut out = vec![header(picker, cols)];
+    let (search, _) = search_lines(picker, cols);
+    let has_chrome = !search.is_empty();
+    out.extend(search);
     if let Some(notice) = &picker.notice {
         out.extend(
             wrapped(notice, cols)
@@ -504,7 +859,10 @@ pub fn lines(picker: &Picker, width: u16, replying: bool) -> Vec<Line<'static>> 
                     .map(|l| l.style(theme::danger())),
             );
         }
-        out.extend(footer(picker, false, cols, None, replying));
+        if has_chrome {
+            out.push(rule_line(cols));
+        }
+        out.extend(footer(picker, None, cols, None, replying));
         return out;
     }
     let window = picker.page_rows.max(1);
@@ -545,7 +903,11 @@ pub fn lines(picker: &Picker, width: u16, replying: bool) -> Vec<Line<'static>> 
             position = Some((at_row, total));
         }
     }
+    if has_chrome {
+        out.push(rule_line(cols));
+    }
     out.extend(control_lines(picker, cols));
-    out.extend(footer(picker, true, cols, position, replying));
+    let focused = &visible[picker.cursor.min(visible.len() - 1)];
+    out.extend(footer(picker, Some(focused), cols, position, replying));
     out
 }

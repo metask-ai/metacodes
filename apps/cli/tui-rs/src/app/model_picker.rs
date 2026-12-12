@@ -156,6 +156,14 @@ impl Scope {
             Scope::Once => Scope::Session,
         }
     }
+
+    fn prev(self) -> Self {
+        match self {
+            Scope::Session => Scope::Once,
+            Scope::Global => Scope::Session,
+            Scope::Once => Scope::Global,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -240,7 +248,10 @@ pub enum Key {
     Escape,
     Cancel,
     Backspace,
+    DeleteWord,
+    ClearFilter,
     CycleScope,
+    CycleScopeBack,
     Retry,
     Char(char),
 }
@@ -798,6 +809,41 @@ impl Picker {
         self.highlighted_value(offer, spec)
     }
 
+    pub fn slot_index(&self, offer: &Offer, spec: &Control) -> usize {
+        let key = (ModelKey::of(offer), spec.id.clone());
+        control_slot_index(spec, self.choices.get(&key))
+    }
+
+    pub fn is_untouched_default(&self, offer: &Offer, spec: &Control) -> bool {
+        declared_default(spec).is_some()
+            && !self
+                .choices
+                .contains_key(&(ModelKey::of(offer), spec.id.clone()))
+    }
+
+    pub fn route_fallback_note(&self, offer: &Offer, spec: &Control) -> Option<String> {
+        let key = (ModelKey::of(offer), spec.id.clone());
+        let Some(ControlChoice::Value(wanted)) = self.choices.get(&key) else {
+            return None;
+        };
+        if spec.values.iter().any(|v| v.eq_ignore_ascii_case(wanted)) {
+            return None;
+        }
+        let shown = control_value_label(spec, wanted);
+        Some(format!("{shown} not on this route"))
+    }
+
+    pub fn match_count(&self) -> usize {
+        self.rows()
+            .iter()
+            .filter(|row| matches!(row, Row::Model { .. }))
+            .count()
+    }
+
+    pub fn has_open_more(&self) -> bool {
+        self.open_more.is_some()
+    }
+
     fn highlighted_value<'a>(&self, offer: &Offer, spec: &'a Control) -> Option<&'a str> {
         let key = (ModelKey::of(offer), spec.id.clone());
         control_highlighted_value(spec, self.choices.get(&key))
@@ -824,6 +870,10 @@ impl Picker {
                 self.scope = self.scope.next();
                 Outcome::Redraw
             }
+            Key::CycleScopeBack => {
+                self.scope = self.scope.prev();
+                Outcome::Redraw
+            }
             Key::Retry => {
                 if self.shown_list_note().is_some_and(|n| n.retryable()) {
                     Outcome::RetryList
@@ -838,6 +888,8 @@ impl Picker {
                 self.focus_first();
                 Outcome::Redraw
             }
+            Key::DeleteWord => self.delete_filter_word(),
+            Key::ClearFilter => self.clear_filter(),
             Key::Escape => self.back(),
             Key::Char(c) => {
                 if c.is_control() || self.filter.len() + c.len_utf8() > MAX_FILTER {
@@ -968,13 +1020,52 @@ impl Picker {
         self.window_top = self.window_top.min(count - visible);
     }
 
+    fn delete_filter_word(&mut self) -> Outcome {
+        if self.filter.is_empty() {
+            return Outcome::Ignored;
+        }
+        while self
+            .filter
+            .chars()
+            .next_back()
+            .is_some_and(char::is_whitespace)
+        {
+            self.filter.pop();
+        }
+        while self
+            .filter
+            .chars()
+            .next_back()
+            .is_some_and(|c| c == '/' || c == '-')
+        {
+            self.filter.pop();
+        }
+        while self
+            .filter
+            .chars()
+            .next_back()
+            .is_some_and(|c| !c.is_whitespace() && c != '/' && c != '-')
+        {
+            self.filter.pop();
+        }
+        self.focus_first();
+        Outcome::Redraw
+    }
+
+    fn clear_filter(&mut self) -> Outcome {
+        if self.filter.is_empty() {
+            return Outcome::Ignored;
+        }
+        let keep = self.cursor_row();
+        self.filter.clear();
+        self.window_top = 0;
+        self.focus(keep);
+        Outcome::Redraw
+    }
+
     fn back(&mut self) -> Outcome {
         if !self.filter.is_empty() {
-            let keep = self.cursor_row();
-            self.filter.clear();
-            self.window_top = 0;
-            self.focus(keep);
-            return Outcome::Redraw;
+            return self.clear_filter();
         }
         if let Some(provider) = self.open_more.take() {
             self.focus(RowId::More { provider });
@@ -1131,10 +1222,36 @@ pub fn control_value_label<'a>(spec: &Control, value: &'a str) -> &'a str {
         if value.eq_ignore_ascii_case("medium") {
             return "on";
         }
-    } else if is_disable_only(spec) && value.eq_ignore_ascii_case("none") {
+    } else if spec.id == "reasoning_effort" && value.eq_ignore_ascii_case("none") {
         return "off";
     }
     value
+}
+
+pub fn level_description(spec: &Control, slot: &ControlSlot) -> Option<&'static str> {
+    if spec.id != "reasoning_effort" {
+        return None;
+    }
+    match slot.value.as_deref() {
+        None => Some("Use the model's default reasoning depth"),
+        Some(v) if v.eq_ignore_ascii_case("none") => {
+            Some("No reasoning; fastest replies, lowest cost")
+        }
+        Some(v) if v.eq_ignore_ascii_case("medium") && is_thinking_switch(spec) => {
+            Some("Enable thinking before answering")
+        }
+        Some(v) if v.eq_ignore_ascii_case("minimal") => {
+            Some("Briefest thinking pass for simple tasks")
+        }
+        Some(v) if v.eq_ignore_ascii_case("low") => Some("Light reasoning for everyday questions"),
+        Some(v) if v.eq_ignore_ascii_case("medium") => Some("Balanced reasoning speed and depth"),
+        Some(v) if v.eq_ignore_ascii_case("high") => Some("Deep reasoning for multi-step problems"),
+        Some(v) if v.eq_ignore_ascii_case("xhigh") => Some("Extended reasoning for hard problems"),
+        Some(v) if v.eq_ignore_ascii_case("max") => {
+            Some("Maximum reasoning depth; slowest, highest cost")
+        }
+        Some(_) => None,
+    }
 }
 
 pub fn control_slots(spec: &Control) -> Vec<ControlSlot> {

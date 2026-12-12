@@ -186,10 +186,16 @@ fn unchosen_model_highlights_default_but_commits_no_reasoning_control() {
     assert_eq!(p.effective_value(&hy4.controls[0]), Some("high"));
     let lines = picker_lines(&p);
     assert!(
-        lines.iter().any(|l| l.contains("none")
+        lines.iter().any(|l| l.contains("off")
             && l.contains("low")
             && l.contains("[high]")
             && !l.contains("default")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("Deep reasoning for multi-step problems · model default")),
         "{lines:#?}"
     );
     let Outcome::Commit(commit) = p.on_key(Key::Enter) else {
@@ -301,8 +307,8 @@ fn thinking_switch_displays_off_and_on_and_effort_command_supports_on_off_defaul
     let lines = picker_lines(&p);
     assert!(
         lines
-            .iter()
-            .any(|l| l.contains("Thinking") && l.contains("[off]") && l.contains("on")),
+            .windows(2)
+            .any(|w| w[0].contains("Thinking") && w[1].contains("[off]") && w[1].contains("on")),
         "{lines:#?}"
     );
     let Outcome::Commit(unchosen) = p.on_key(Key::Enter) else {
@@ -313,8 +319,8 @@ fn thinking_switch_displays_off_and_on_and_effort_command_supports_on_off_defaul
     let lines = picker_lines(&p);
     assert!(
         lines
-            .iter()
-            .any(|l| l.contains("Thinking") && l.contains("off") && l.contains("[on]")),
+            .windows(2)
+            .any(|w| w[0].contains("Thinking") && w[1].contains("off") && w[1].contains("[on]")),
         "{lines:#?}"
     );
     let Outcome::Commit(on_commit) = p.on_key(Key::Enter) else {
@@ -1669,9 +1675,9 @@ fn disable_only_model_with_default_none_picker_and_driver_reset_cycle() {
     send(&mut d, "/model");
     let lines = picker_lines(d.state.picker.as_ref().expect("picker"));
     assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("Thinking") && l.contains("default") && l.contains("[off]")),
+        lines.windows(2).any(|w| w[0].contains("Thinking")
+            && w[1].contains("default")
+            && w[1].contains("[off]")),
         "{lines:#?}"
     );
     d.event(Event::Key(KeyEvent::new(
@@ -1694,9 +1700,9 @@ fn disable_only_model_with_default_none_picker_and_driver_reset_cycle() {
     )));
     let lines = picker_lines(d.state.picker.as_ref().expect("picker"));
     assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("Thinking") && l.contains("default") && l.contains("[off]")),
+        lines.windows(2).any(|w| w[0].contains("Thinking")
+            && w[1].contains("default")
+            && w[1].contains("[off]")),
         "{lines:#?}"
     );
     d.event(Event::Key(KeyEvent::new(
@@ -1720,9 +1726,9 @@ fn disable_only_model_with_default_none_picker_and_driver_reset_cycle() {
     d.event(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)));
     let lines = picker_lines(d.state.picker.as_ref().expect("picker"));
     assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("Thinking") && l.contains("[default]") && l.contains("off")),
+        lines.windows(2).any(|w| w[0].contains("Thinking")
+            && w[1].contains("[default]")
+            && w[1].contains("off")),
         "{lines:#?}"
     );
     d.event(Event::Key(KeyEvent::new(
@@ -1740,9 +1746,9 @@ fn disable_only_model_with_default_none_picker_and_driver_reset_cycle() {
     send(&mut d, "/model");
     let lines = picker_lines(d.state.picker.as_ref().expect("picker"));
     assert!(
-        lines
-            .iter()
-            .any(|l| l.contains("Thinking") && l.contains("default") && l.contains("[off]")),
+        lines.windows(2).any(|w| w[0].contains("Thinking")
+            && w[1].contains("default")
+            && w[1].contains("[off]")),
         "{lines:#?}"
     );
     d.event(Event::Key(KeyEvent::new(
@@ -2000,7 +2006,7 @@ fn login_chat_only_leveled_with_disable_filters_and_deduplicates_efforts() {
         Some(Stage::ChooseEffort)
     );
     let rows = d.rows().join("\n");
-    assert!(rows.contains("1. none"), "{rows}");
+    assert!(rows.contains("1. off"), "{rows}");
     assert!(rows.contains("2. low"), "{rows}");
     assert!(rows.contains("❯ 3. high"), "{rows}");
     assert!(!rows.contains("unknown"), "{rows}");
@@ -2246,7 +2252,7 @@ fn login_respects_default_effort_and_untouched_enter_commits_none() {
         KeyModifiers::NONE,
     )));
     let rows3 = d3.rows().join("\n");
-    assert!(rows3.contains("1. none"), "{rows3}");
+    assert!(rows3.contains("1. off"), "{rows3}");
     assert!(rows3.contains("2. low"), "{rows3}");
     assert!(rows3.contains("❯ 3. high"), "{rows3}");
     assert!(!rows3.contains("default"), "{rows3}");
@@ -2287,7 +2293,7 @@ fn login_respects_default_effort_and_untouched_enter_commits_none() {
     )));
     let rows5 = d5.rows().join("\n");
     assert!(rows5.contains("❯ 1. default"), "{rows5}");
-    assert!(rows5.contains("2. none"), "{rows5}");
+    assert!(rows5.contains("2. off"), "{rows5}");
     assert!(rows5.contains("3. low"), "{rows5}");
     assert!(rows5.contains("4. high"), "{rows5}");
     d5.event(Event::Key(KeyEvent::new(
@@ -2344,7 +2350,7 @@ fn gateway_reasoning_control_matches_kernel_parity_t1_through_t11_and_case_sensi
     assert_eq!(t1.label, "Reasoning effort");
     assert_eq!(t1.values, vec!["none", "low", "high"]);
     assert_eq!(t1.default.as_deref(), Some("high"));
-    assert_eq!(slot_labels(&t1), vec!["none", "low", "high"]);
+    assert_eq!(slot_labels(&t1), vec!["off", "low", "high"]);
     assert_eq!(control_highlighted_value(&t1, None), Some("high"));
 
     let t2 = control_from_gateway_reasoning(&json!({
@@ -2357,7 +2363,7 @@ fn gateway_reasoning_control_matches_kernel_parity_t1_through_t11_and_case_sensi
     .expect("T2");
     assert_eq!(t2.values, vec!["none", "low", "high", "max"]);
     assert_eq!(t2.default.as_deref(), Some("high"));
-    assert_eq!(slot_labels(&t2), vec!["none", "low", "high", "max"]);
+    assert_eq!(slot_labels(&t2), vec!["off", "low", "high", "max"]);
     assert_eq!(control_highlighted_value(&t2, None), Some("high"));
 
     let t3 = control_from_gateway_reasoning(&json!({
@@ -2493,7 +2499,7 @@ fn gateway_reasoning_control_matches_kernel_parity_t1_through_t11_and_case_sensi
         let ctrl = control_from_gateway_reasoning(&t10).expect("T10");
         assert_eq!(ctrl.values, vec!["none", "low", "high"]);
         assert_eq!(ctrl.default, None);
-        assert_eq!(slot_labels(&ctrl), vec!["default", "none", "low", "high"]);
+        assert_eq!(slot_labels(&ctrl), vec!["default", "off", "low", "high"]);
         assert_eq!(control_highlighted_value(&ctrl, None), None);
     }
 
@@ -2512,7 +2518,7 @@ fn gateway_reasoning_control_matches_kernel_parity_t1_through_t11_and_case_sensi
     assert_eq!(t11.default.as_deref(), Some("minimal"));
     assert_eq!(
         slot_labels(&t11),
-        vec!["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        vec!["off", "minimal", "low", "medium", "high", "xhigh", "max"]
     );
     assert_eq!(control_highlighted_value(&t11, None), Some("minimal"));
 }
@@ -2537,7 +2543,7 @@ fn gateway_reasoning_control_is_case_sensitive_on_canonical_efforts() {
     .expect("case leveled");
     assert_eq!(case_leveled.values, vec!["none", "low"]);
     assert_eq!(case_leveled.default, None);
-    assert_eq!(slot_labels(&case_leveled), vec!["default", "none", "low"]);
+    assert_eq!(slot_labels(&case_leveled), vec!["default", "off", "low"]);
     assert_eq!(control_highlighted_value(&case_leveled, None), None);
 
     let case_default_none = control_from_gateway_reasoning(&json!({

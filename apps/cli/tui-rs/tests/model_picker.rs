@@ -201,7 +201,19 @@ fn arrows_walk_the_reasoning_level_per_model_without_bleeding_across_models() {
     assert!(
         lines
             .iter()
-            .any(|l| l.ends_with("[max]  ←/→  max costs more")),
+            .any(|l| l.starts_with("  Effort    ◀") && l.contains('◉') && l.contains('▶')),
+        "{lines:#?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.contains("default") && l.contains("[max]")),
+        "{lines:#?}"
+    );
+    assert!(
+        lines.iter().any(|l| {
+            l.contains("Maximum reasoning depth; slowest, highest cost · max costs more")
+        }),
         "{lines:#?}"
     );
     let Outcome::Commit(commit) = p.on_key(Key::Enter) else {
@@ -221,77 +233,97 @@ fn arrows_walk_the_reasoning_level_per_model_without_bleeding_across_models() {
 
 #[test]
 fn tab_cycles_the_scope_and_the_key_line_shows_it() {
+    use unicode_width::UnicodeWidthStr;
     let mut p = picker(None);
     assert_eq!(p.scope, Scope::Session);
     let lines = text(&view::model_picker::lines(&p, 100, false));
-    assert_eq!(lines[0], "  Model  / type to filter");
+    assert!(lines[0].starts_with("  Model"), "{lines:#?}");
+    assert!(
+        lines[0].ends_with("apply to  [this session]  from now on  this turn"),
+        "{lines:#?}"
+    );
+    assert_eq!(lines[0].width(), 99);
+    assert_eq!(lines[1], "  Search: Type to filter…");
+    assert_eq!(lines[2], format!("  {}", "─".repeat(97)));
     assert_eq!(
         lines.last().unwrap(),
         &format!(
-            "  enter apply to [this session] · tab scope · esc cancel{}1/4",
-            " ".repeat(40)
+            "  ↑/↓ navigate · enter select · tab scope · esc cancel{}1/4",
+            " ".repeat(42)
         )
     );
     p.on_key(Key::CycleScope);
     assert_eq!(p.scope, Scope::Global);
     let lines = text(&view::model_picker::lines(&p, 100, false));
-    assert_eq!(
-        lines.last().unwrap(),
-        &format!(
-            "  enter apply to [from now on] · tab scope · esc cancel{}1/4",
-            " ".repeat(41)
-        )
+    assert!(
+        lines[0].ends_with("apply to  this session  [from now on]  this turn"),
+        "{lines:#?}"
     );
     p.on_key(Key::CycleScope);
     assert_eq!(p.scope, Scope::Once);
     let narrow = text(&view::model_picker::lines(&p, 40, false));
-    let keys = narrow
-        .iter()
-        .position(|l| l.starts_with("  enter apply to"))
-        .unwrap();
-    assert_eq!(narrow[keys], "  enter apply to [this turn]");
-    assert_eq!(
-        narrow[keys + 1],
-        format!("  · tab scope · esc cancel{}1/4", " ".repeat(10))
-    );
-    assert!(
-        narrow.iter().all(|l| l.chars().count() <= 39),
-        "{narrow:#?}"
-    );
+    assert!(narrow[0].starts_with("  Model"), "{narrow:#?}");
+    assert!(narrow[0].ends_with("apply to [this turn]"), "{narrow:#?}");
+    assert!(narrow.iter().any(|l| l.contains("1/4")), "{narrow:#?}");
+    assert!(narrow.iter().all(|l| l.width() < 40), "{narrow:#?}");
     p.on_key(Key::CycleScope);
     assert_eq!(p.scope, Scope::Session);
 }
 
 #[test]
 fn the_picker_draws_rows_controls_and_keys() {
+    use unicode_width::UnicodeWidthStr;
     let mut p = picker(Some("m1"));
     p.on_key(Key::Right);
     p.on_key(Key::Right);
     p.on_key(Key::Right);
     let lines = text(&view::model_picker::lines(&p, 80, false));
-    assert_eq!(lines[0], "  Model  / type to filter");
-    assert_eq!(lines[1], "  metask");
-    assert!(lines[2].starts_with("  >* GLM-5"), "{lines:#?}");
-    assert!(lines[2].ends_with("  200K"), "{lines:#?}");
-    assert_eq!(lines[3], "   *   ├ cn");
-    assert_eq!(lines[4], "       └ global");
-    let controls = lines
-        .iter()
-        .position(|l| l.starts_with("  Reasoning effort"))
-        .unwrap();
+    assert!(lines[0].starts_with("  Model"), "{lines:#?}");
     assert!(
-        lines[controls].contains("default   none   minimal  [low]"),
+        lines[0].ends_with("apply to  [this session]  from now on  this turn"),
         "{lines:#?}"
     );
-    assert_eq!(lines[controls + 1], "                     max   ←/→");
-    assert_eq!(controls + 3, lines.len(), "{lines:#?}");
+    assert_eq!(lines[1], "  Search: Type to filter…");
+    assert_eq!(lines[2], format!("  {}", "─".repeat(77)));
+    assert_eq!(lines[3], "  metask");
+    assert!(lines[4].starts_with("  >* GLM-5"), "{lines:#?}");
+    assert!(lines[4].ends_with("  200K"), "{lines:#?}");
+    assert_eq!(lines[5], "   *   ├ cn");
+    assert_eq!(lines[6], "       └ global");
+    let controls = lines
+        .iter()
+        .position(|l| l.starts_with("  Effort    ◀"))
+        .unwrap();
+    assert!(lines[controls].contains('●'), "{lines:#?}");
+    assert!(lines[controls].contains('◉'), "{lines:#?}");
+    assert!(lines[controls].contains('○'), "{lines:#?}");
+    assert!(lines[controls].contains('━'), "{lines:#?}");
+    assert!(lines[controls].contains('─'), "{lines:#?}");
+    assert!(lines[controls].contains('▶'), "{lines:#?}");
+    assert!(
+        lines[controls + 1].contains("default")
+            && lines[controls + 1].contains("off")
+            && lines[controls + 1].contains("minimal")
+            && lines[controls + 1].contains("[low]")
+            && lines[controls + 1].contains("medium")
+            && lines[controls + 1].contains("high")
+            && lines[controls + 1].contains("xhigh")
+            && lines[controls + 1].contains("max"),
+        "{lines:#?}"
+    );
+    assert_eq!(
+        lines[controls + 2],
+        "            Light reasoning for everyday questions"
+    );
+    assert_eq!(controls + 4, lines.len(), "{lines:#?}");
     assert_eq!(
         lines.last().unwrap(),
         &format!(
-            "  enter apply to [this session] · tab scope · esc cancel{}1/6",
-            " ".repeat(20)
+            "  ↑/↓ navigate · ←/→ effort · enter select · tab scope · esc cancel{}1/6",
+            " ".repeat(9)
         )
     );
+    assert_eq!(lines.last().unwrap().width(), 79);
     let replying = text(&view::model_picker::lines(&p, 80, true));
     assert_eq!(replying.len(), lines.len() + 1);
     assert_eq!(
@@ -304,9 +336,11 @@ fn the_picker_draws_rows_controls_and_keys() {
     assert_eq!(p.focused_offer().unwrap().offer_id, "o1");
     let lines = text(&view::model_picker::lines(&p, 80, false));
     assert!(
-        lines.iter().any(|l| l == "  Reasoning effort   —"),
+        lines.iter().any(|l| l == "  Effort    not adjustable"),
         "{lines:#?}"
     );
+    assert!(!lines.iter().any(|l| l.contains('◀')), "{lines:#?}");
+    assert!(!lines.last().unwrap().contains("←/→ effort"), "{lines:#?}");
 }
 
 #[test]
@@ -316,7 +350,7 @@ fn a_long_list_pages_and_says_where_the_cursor_is() {
     let lines = text(&view::model_picker::lines(&p, 80, false));
     let keys = lines.last().unwrap();
     assert!(
-        keys.starts_with("  enter apply to [this session] · tab scope · esc cancel  "),
+        keys.starts_with("  ↑/↓ navigate · enter select · tab scope · esc cancel  "),
         "{lines:#?}"
     );
     assert!(keys.ends_with(" 1/4"), "{keys}");
@@ -372,8 +406,8 @@ fn routes_open_only_where_the_site_differs_and_a_site_shows_its_route_in_use() {
         "one route per site, the one in use where there is one"
     );
     let lines = text(&view::model_picker::lines(&p, 80, false));
-    assert_eq!(lines[3], "   *   ├ cn");
-    assert_eq!(lines[4], "       └ global");
+    assert_eq!(lines[5], "   *   ├ cn");
+    assert_eq!(lines[6], "       └ global");
 }
 
 #[test]
@@ -442,7 +476,7 @@ fn slash_model_opens_the_picker_with_its_argument_as_the_filter() {
         Some("switch failed (NoCredential); the previous route is still active")
     );
     let overlay = text(&view::overlay_lines(&d.state, 80).unwrap());
-    assert!(overlay[1].starts_with("  switch failed"), "{overlay:#?}");
+    assert!(overlay[3].starts_with("  switch failed"), "{overlay:#?}");
 }
 
 #[test]
@@ -535,7 +569,7 @@ fn a_scrolled_window_keeps_its_provider_heading_on_top() {
     assert_eq!(p.on_key(Key::Enter), Outcome::Redraw);
     p.on_key(Key::End);
     let lines = text(&view::model_picker::lines(&p, 80, false));
-    assert_eq!(lines[1], "  openrouter", "{lines:#?}");
+    assert_eq!(lines[3], "  openrouter", "{lines:#?}");
 }
 
 fn labels_long(p: &Picker) -> Vec<String> {
@@ -1062,4 +1096,613 @@ fn a_long_path_or_reason_wraps_inside_the_width() {
     }
     let joined: String = lines.iter().map(|l| l.trim()).collect();
     assert!(joined.contains(&reason.replace(' ', "")), "{lines:#?}");
+}
+
+#[test]
+fn search_input_places_hardware_cursor_for_empty_cjk_and_truncated_queries() {
+    use ratatui::Terminal;
+    use ratatui::backend::Backend;
+    use ratatui::backend::TestBackend;
+    use unicode_width::UnicodeWidthStr;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 80, 24, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.event(ctrl_o());
+
+    let draw_cursor = |d: &Driver| {
+        let mut term = Terminal::new(TestBackend::new(d.state.width, d.state.height)).unwrap();
+        term.draw(|f| view::render(&d.state, f)).unwrap();
+        let pos = term.backend_mut().get_cursor_position().unwrap();
+        let rows: Vec<String> = (0..d.state.height)
+            .map(|y| {
+                (0..d.state.width)
+                    .map(|x| term.backend().buffer()[(x, y)].symbol())
+                    .collect()
+            })
+            .collect();
+        (pos, rows)
+    };
+
+    let dialog_y = view::layout(&d.state).dialog.y;
+    let (pos, _) = draw_cursor(&d);
+    assert_eq!((pos.x, pos.y), (10, dialog_y + 1));
+
+    d.event(Event::Paste("千问".into()));
+    let dialog_y = view::layout(&d.state).dialog.y;
+    let (pos, _) = draw_cursor(&d);
+    assert_eq!((pos.x, pos.y), (14, dialog_y + 1));
+
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    d.state.width = 40;
+    let long_query = "a".repeat(64);
+    d.event(Event::Paste(long_query));
+    let dialog_y = view::layout(&d.state).dialog.y;
+    let (pos, rows) = draw_cursor(&d);
+    assert_eq!(pos.y, dialog_y + 1);
+    assert!(pos.x < 39, "cursor x={} should be < 39", pos.x);
+    let search_row = &rows[(dialog_y + 1) as usize];
+    assert!(search_row.contains("Search: …"), "{search_row:?}");
+    assert!(search_row.trim_end().width() < 40, "{search_row:?}");
+}
+
+#[test]
+fn picker_keymap_routes_letters_and_modifiers_and_editing_chords() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 80, 30, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.event(ctrl_o());
+
+    for ch in ['q', 'j', 'k', 'h', 'l', 'r', '/', ' ', '1', '9'] {
+        d.event(key(KeyCode::Char(ch)));
+    }
+    assert_eq!(d.state.picker.as_ref().unwrap().filter, "qjkhlr/ 19");
+
+    for (code, mods) in [
+        (KeyCode::Char('b'), KeyModifiers::ALT),
+        (KeyCode::Char('a'), KeyModifiers::SUPER),
+        (KeyCode::Char('x'), KeyModifiers::META),
+    ] {
+        d.event(Event::Key(KeyEvent::new(code, mods)));
+    }
+    assert_eq!(d.state.picker.as_ref().unwrap().filter, "qjkhlr/ 19");
+
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('h'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(d.state.picker.as_ref().unwrap().filter, "qjkhlr/ 1");
+
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('w'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(d.state.picker.as_ref().unwrap().filter, "qjkhlr/ ");
+
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Backspace,
+        KeyModifiers::ALT,
+    )));
+    assert_eq!(d.state.picker.as_ref().unwrap().filter, "");
+
+    d.event(Event::Paste("anthropic/claude-4.6".into()));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('w'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(d.state.picker.as_ref().unwrap().filter, "anthropic/claude-");
+
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(d.state.picker.as_ref().unwrap().filter, "");
+    assert!(d.state.picker.is_some());
+
+    let first = d
+        .state
+        .picker
+        .as_ref()
+        .unwrap()
+        .focused_offer()
+        .unwrap()
+        .offer_id
+        .clone();
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('n'),
+        KeyModifiers::CONTROL,
+    )));
+    let second = d
+        .state
+        .picker
+        .as_ref()
+        .unwrap()
+        .focused_offer()
+        .unwrap()
+        .offer_id
+        .clone();
+    assert_ne!(first, second);
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Char('p'),
+        KeyModifiers::CONTROL,
+    )));
+    assert_eq!(
+        d.state
+            .picker
+            .as_ref()
+            .unwrap()
+            .focused_offer()
+            .unwrap()
+            .offer_id,
+        first
+    );
+
+    assert_eq!(d.state.picker.as_ref().unwrap().scope, Scope::Session);
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::BackTab,
+        KeyModifiers::SHIFT,
+    )));
+    assert_eq!(d.state.picker.as_ref().unwrap().scope, Scope::Once);
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::BackTab,
+        KeyModifiers::SHIFT,
+    )));
+    assert_eq!(d.state.picker.as_ref().unwrap().scope, Scope::Global);
+    d.event(key(KeyCode::Tab));
+    assert_eq!(d.state.picker.as_ref().unwrap().scope, Scope::Once);
+    d.event(key(KeyCode::Tab));
+    assert_eq!(d.state.picker.as_ref().unwrap().scope, Scope::Session);
+}
+
+#[test]
+fn eight_slot_slider_fits_80_columns_with_invariant_centers_and_fill() {
+    use unicode_width::UnicodeWidthChar;
+    use unicode_width::UnicodeWidthStr;
+
+    let mut p = picker(Some("m1"));
+    let mut expected_centers: Option<Vec<usize>> = None;
+
+    for idx in 0..8usize {
+        let lines = text(&view::model_picker::lines(&p, 80, false));
+        for line in &lines {
+            assert!(line.width() <= 79, "idx={idx} overflow: {line:?}");
+        }
+        let track = lines
+            .iter()
+            .find(|l| l.starts_with("  Effort    ◀"))
+            .expect("slider track");
+        let mut col = 0usize;
+        let mut centers = Vec::new();
+        let mut filled = Vec::new();
+        let mut thumbs = Vec::new();
+        let mut unfilled = Vec::new();
+        let mut heavy = Vec::new();
+        let mut light = Vec::new();
+        for ch in track.chars() {
+            match ch {
+                '●' => {
+                    centers.push(col);
+                    filled.push(col);
+                }
+                '◉' => {
+                    centers.push(col);
+                    thumbs.push(col);
+                }
+                '○' => {
+                    centers.push(col);
+                    unfilled.push(col);
+                }
+                '━' => heavy.push(col),
+                '─' => light.push(col),
+                _ => {}
+            }
+            col += ch.width().unwrap_or(0);
+        }
+        assert_eq!(centers.len(), 8, "idx={idx}: {track:?}");
+        match &expected_centers {
+            None => expected_centers = Some(centers.clone()),
+            Some(prev) => assert_eq!(prev, &centers, "centers shifted at idx={idx}"),
+        }
+        let thumb_col = centers[idx];
+        assert_eq!(thumbs, vec![thumb_col], "idx={idx}: {track:?}");
+        assert_eq!(filled.len(), idx, "idx={idx}: {track:?}");
+        assert_eq!(unfilled.len(), 7 - idx, "idx={idx}: {track:?}");
+        assert!(filled.iter().all(|&c| c < thumb_col));
+        assert!(unfilled.iter().all(|&c| c > thumb_col));
+        assert!(heavy.iter().all(|&c| c < thumb_col));
+        assert!(light.iter().all(|&c| c > thumb_col));
+        if idx > 0 {
+            assert!(!heavy.is_empty(), "idx={idx}: {track:?}");
+        } else {
+            assert!(heavy.is_empty(), "idx={idx}: {track:?}");
+        }
+        if idx < 7 {
+            assert!(!light.is_empty(), "idx={idx}: {track:?}");
+        } else {
+            assert!(light.is_empty(), "idx={idx}: {track:?}");
+        }
+        p.on_key(Key::Right);
+    }
+}
+
+#[test]
+fn slider_covers_all_model_classes_descriptions_untouched_default_and_route_fallback() {
+    use unicode_width::UnicodeWidthStr;
+
+    let offers = [
+        offer(
+            "s-all",
+            "metask",
+            "cn",
+            "all-slots",
+            "All Slots",
+            r#"[{"id":"reasoning_effort","label":"Reasoning effort","kind":"enumeration","values":["none","minimal","low","medium","high","xhigh","max"]}]"#,
+        ),
+        offer(
+            "s-hy4",
+            "metask",
+            "cn",
+            "hy4-flash",
+            "HY-4 Flash",
+            r#"[{"id":"reasoning_effort","label":"Reasoning effort","kind":"enumeration","values":["none","low","high"],"default":"high"}]"#,
+        ),
+        offer(
+            "s-hy4-g",
+            "metask",
+            "global",
+            "hy4-flash",
+            "HY-4 Flash",
+            r#"[{"id":"reasoning_effort","label":"Reasoning effort","kind":"enumeration","values":["low","high"],"default":"high"}]"#,
+        ),
+        offer(
+            "s-nodis",
+            "metask",
+            "cn",
+            "glm-nodis",
+            "GLM NoDisable",
+            r#"[{"id":"reasoning_effort","label":"Reasoning effort","kind":"enumeration","values":["low","high","max"],"default":"max"}]"#,
+        ),
+        offer(
+            "s-switch",
+            "metask",
+            "cn",
+            "mimo-pro",
+            "MiMo V2.6 Pro",
+            r#"[{"id":"reasoning_effort","label":"Thinking","kind":"enumeration","values":["none","medium"],"default":"none"}]"#,
+        ),
+        offer(
+            "s-disonly",
+            "metask",
+            "cn",
+            "dis-only",
+            "Disable Only",
+            r#"[{"id":"reasoning_effort","label":"Thinking","kind":"enumeration","values":["none"],"default":"none"}]"#,
+        ),
+        offer("s-none", "metask", "cn", "gem", "Gemini 3.8 Flash", "[]"),
+    ];
+    let json = format!(r#"{{"offers":[{}]}}"#, offers.join(","));
+
+    let mut p = Picker::open(Some("s-all".into()), None);
+    p.adopt(Ok(parse_offers(&json)));
+    let expected_descs = [
+        ("default", "Use the model's default reasoning depth"),
+        ("off", "No reasoning; fastest replies, lowest cost"),
+        ("minimal", "Briefest thinking pass for simple tasks"),
+        ("low", "Light reasoning for everyday questions"),
+        ("medium", "Balanced reasoning speed and depth"),
+        ("high", "Deep reasoning for multi-step problems"),
+        ("xhigh", "Extended reasoning for hard problems"),
+        ("max", "Maximum reasoning depth; slowest, highest cost"),
+    ];
+    for (slot_label, desc) in expected_descs {
+        let lines = text(&view::model_picker::lines(&p, 80, false));
+        let track_idx = lines
+            .iter()
+            .position(|l| l.starts_with("  Effort    ◀"))
+            .unwrap();
+        assert!(
+            lines[track_idx + 1].contains(&format!("[{slot_label}]")),
+            "{lines:#?}"
+        );
+        assert_eq!(lines[track_idx + 2], format!("            {desc}"));
+        assert!(
+            lines[track_idx + 2].width() + " · model default".len() < 80,
+            "{desc}"
+        );
+        p.on_key(Key::Right);
+    }
+
+    let mut p = Picker::open(Some("s-hy4".into()), None);
+    p.adopt(Ok(parse_offers(&json)));
+    let lines = text(&view::model_picker::lines(&p, 80, false));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == "            Deep reasoning for multi-step problems · model default"),
+        "{lines:#?}"
+    );
+    let Outcome::Commit(untouched) = p.on_key(Key::Enter) else {
+        panic!("commit");
+    };
+    assert!(untouched.controls.is_empty());
+
+    p.on_key(Key::Left);
+    p.on_key(Key::Right);
+    let lines = text(&view::model_picker::lines(&p, 80, false));
+    assert!(
+        lines
+            .iter()
+            .any(|l| l == "            Deep reasoning for multi-step problems"),
+        "{lines:#?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.contains("model default")),
+        "{lines:#?}"
+    );
+    let Outcome::Commit(explicit) = p.on_key(Key::Enter) else {
+        panic!("commit");
+    };
+    assert_eq!(
+        explicit.controls,
+        vec![("reasoning_effort".into(), "high".into())]
+    );
+
+    p.on_key(Key::Left);
+    p.on_key(Key::Left);
+    p.on_key(Key::Down);
+    p.on_key(Key::Down);
+    assert_eq!(p.focused_offer().unwrap().offer_id, "s-hy4-g");
+    let lines = text(&view::model_picker::lines(&p, 80, false));
+    assert!(
+        lines.iter().any(|l| l.contains("· off not on this route")),
+        "{lines:#?}"
+    );
+
+    let mut p = Picker::open(Some("s-nodis".into()), None);
+    p.adopt(Ok(parse_offers(&json)));
+    let lines = text(&view::model_picker::lines(&p, 80, false));
+    let track_idx = lines
+        .iter()
+        .position(|l| l.starts_with("  Effort    ◀"))
+        .unwrap();
+    assert!(!lines[track_idx + 1].contains("off"), "{lines:#?}");
+    assert!(lines[track_idx + 1].contains("[max]"), "{lines:#?}");
+
+    let mut p = Picker::open(Some("s-switch".into()), None);
+    p.adopt(Ok(parse_offers(&json)));
+    let lines = text(&view::model_picker::lines(&p, 80, false));
+    let track_idx = lines
+        .iter()
+        .position(|l| l.starts_with("  Thinking  ◀"))
+        .unwrap();
+    assert!(
+        lines[track_idx + 1].contains("[off]") && lines[track_idx + 1].contains("on"),
+        "{lines:#?}"
+    );
+    assert_eq!(
+        lines[track_idx + 2],
+        "            No reasoning; fastest replies, lowest cost · model default"
+    );
+    p.on_key(Key::Right);
+    let lines = text(&view::model_picker::lines(&p, 80, false));
+    let track_idx = lines
+        .iter()
+        .position(|l| l.starts_with("  Thinking  ◀"))
+        .unwrap();
+    assert_eq!(
+        lines[track_idx + 2],
+        "            Enable thinking before answering"
+    );
+
+    let mut p = Picker::open(Some("s-disonly".into()), None);
+    p.adopt(Ok(parse_offers(&json)));
+    let lines = text(&view::model_picker::lines(&p, 80, false));
+    let track_idx = lines
+        .iter()
+        .position(|l| l.starts_with("  Thinking  ◀"))
+        .unwrap();
+    assert!(
+        lines[track_idx + 1].contains("default") && lines[track_idx + 1].contains("[off]"),
+        "{lines:#?}"
+    );
+
+    let mut p = Picker::open(Some("s-none".into()), None);
+    p.adopt(Ok(parse_offers(&json)));
+    let lines = text(&view::model_picker::lines(&p, 80, false));
+    assert!(lines.iter().any(|l| l == "  Effort    not adjustable"));
+    assert!(!lines.iter().any(|l| l.contains('◀')));
+    assert!(!lines.last().unwrap().contains("←/→ effort"));
+
+    let mut long_p = Picker::open(Some("m1".into()), None);
+    long_p.adopt(Ok(parse_offers(&long_catalog())));
+    long_p.on_key(Key::End);
+    let lines = text(&view::model_picker::lines(&long_p, 80, false));
+    assert!(!lines.iter().any(|l| l.contains("Effort")), "{lines:#?}");
+    assert!(
+        lines.last().unwrap().contains("enter show all")
+            && !lines.last().unwrap().contains("←/→ effort"),
+        "{lines:#?}"
+    );
+    long_p.on_key(Key::Enter);
+    let lines = text(&view::model_picker::lines(&long_p, 80, false));
+    assert!(
+        lines.last().unwrap().contains("enter hide") && lines.last().unwrap().contains("esc fold"),
+        "{lines:#?}"
+    );
+}
+
+#[test]
+fn monochrome_and_no_color_render_without_color_dependency() {
+    use metacodes_tui::view::color::ColorCapability;
+    use metacodes_tui::view::theme::Theme;
+    use metacodes_tui::view::theme::Variant;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::style::Color;
+    use ratatui::style::Modifier;
+
+    let offers = format!(
+        r#"{{"offers":[{}]}}"#,
+        offer(
+            "m1",
+            "metask",
+            "cn",
+            "hy4-flash",
+            "HY-4 Flash",
+            r#"[{"id":"reasoning_effort","label":"Reasoning effort","kind":"enumeration","values":["none","low","high","max"],"default":"high"}]"#,
+        )
+    );
+
+    for (variant, cap, mono) in [
+        (Variant::Monochrome, ColorCapability::Truecolor, true),
+        (Variant::Dark, ColorCapability::None, false),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = Driver::new("", 80, 24, dir.path());
+        d.state.theme = Theme::new(variant, cap);
+        d.kernel.offers = Some(offers.clone());
+        d.kernel.offer_in_use = Some("m1".into());
+        d.state.offer_in_use = Some("m1".into());
+        d.event(ctrl_o());
+
+        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        term.draw(|f| view::render(&d.state, f)).unwrap();
+        let buf = term.backend().buffer();
+        for y in 0..24 {
+            for x in 0..80 {
+                let cell = &buf[(x, y)];
+                assert_eq!(cell.fg, Color::Reset, "({x},{y})");
+                assert_eq!(cell.bg, Color::Reset, "({x},{y})");
+                assert!(!cell.modifier.contains(Modifier::DIM), "({x},{y})");
+            }
+        }
+        let rows: Vec<String> = (0..24)
+            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        let screen = rows.join("\n");
+        assert!(screen.contains("[high]"), "{screen}");
+        if mono {
+            let track = rows
+                .iter()
+                .find(|r| r.contains("Effort    <"))
+                .expect(&screen);
+            assert!(track.contains('*'), "{track}");
+            assert!(track.contains('='), "{track}");
+            assert!(track.contains('@'), "{track}");
+            assert!(track.contains('-'), "{track}");
+            assert!(track.contains('o'), "{track}");
+            assert!(track.contains('>'), "{track}");
+        } else {
+            let track = rows
+                .iter()
+                .find(|r| r.contains("Effort    ◀"))
+                .expect(&screen);
+            assert!(track.contains('●'), "{track}");
+            assert!(track.contains('━'), "{track}");
+            assert!(track.contains('◉'), "{track}");
+            assert!(track.contains('─'), "{track}");
+            assert!(track.contains('○'), "{track}");
+            assert!(track.contains('▶'), "{track}");
+        }
+    }
+}
+
+#[test]
+fn width_sweep_with_cjk_long_errors_and_eight_slot_slider_never_overflows_or_drops_position() {
+    use unicode_width::UnicodeWidthStr;
+
+    let offers = format!(
+        r#"{{"offers":[{},{}]}}"#,
+        offer(
+            "c1",
+            "metask",
+            "cn",
+            "qwen-3.5-max",
+            "通义千问 Qwen 3.5 Max",
+            r#"[{"id":"reasoning_effort","label":"Reasoning effort","kind":"enumeration","values":["none","minimal","low","medium","high","xhigh","max"],"warning":"max costs more"}]"#,
+        ),
+        offer("c2", "metask", "cn", "hy4-flash", "混元 HY-4 Flash", "[]"),
+    );
+    let mut p = Picker::open(Some("c1".into()), None);
+    p.adopt(Ok(parse_offers(&offers)));
+    p.on_key(Key::Right);
+    p.on_key(Key::Right);
+    p.on_key(Key::Right);
+
+    for cols in [32u16, 40, 48, 60, 79, 80, 120] {
+        let lines = text(&view::model_picker::lines(&p, cols, false));
+        for line in &lines {
+            assert!(
+                line.width() < usize::from(cols),
+                "cols={cols} overflow (w={}): {line:?}",
+                line.width()
+            );
+        }
+        assert!(
+            lines.iter().any(|l| l.trim_end().ends_with("1/2")),
+            "cols={cols} dropped position counter: {lines:#?}"
+        );
+        if cols < 36 {
+            assert!(
+                lines.iter().any(|l| l.contains("enter [this session]")),
+                "cols={cols} missing scope fallback in footer: {lines:#?}"
+            );
+        }
+    }
+
+    let mut failed = Picker::open(None, None);
+    failed.adopt(Err(format!(
+        "CoreError: https://gateway.invalid/v1/models?token={}",
+        "z".repeat(120)
+    )));
+    for cols in [32u16, 40, 48, 60, 79, 80, 120] {
+        let lines = text(&view::model_picker::lines(&failed, cols, false));
+        for line in &lines {
+            assert!(
+                line.width() < usize::from(cols),
+                "failed cols={cols} overflow (w={}): {line:?}",
+                line.width()
+            );
+        }
+    }
+}
+
+#[test]
+fn replying_with_active_notice_fits_inside_80x24_without_clipping_footer() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("user go\nassistant working\nend\n", 80, 24, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.kernel.offer_in_use = Some("m1".into());
+    d.state.offer_in_use = Some("m1".into());
+    d.advance(2);
+    assert!(d.state.is_generating());
+    d.event(ctrl_o());
+    d.state.picker.as_mut().unwrap().notice =
+        Some("switch failed (NoCredential); the previous route is still active".into());
+
+    let overlay = view::overlay_lines(&d.state, 80).unwrap();
+    assert!(overlay.len() <= 23, "overlay too tall: {}", overlay.len());
+
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term.draw(|f| view::render(&d.state, f)).unwrap();
+    let screen = format!("{}", term.backend());
+    assert!(screen.contains("Search: Type to filter…"), "{screen}");
+    assert!(screen.contains("switch failed"), "{screen}");
+    assert!(screen.contains("Effort    ◀"), "{screen}");
+    assert!(
+        screen.contains("Use the model's default reasoning depth"),
+        "{screen}"
+    );
+    assert!(screen.contains("↑/↓ navigate"), "{screen}");
+    assert!(screen.contains("1/6"), "{screen}");
+    assert!(
+        screen.contains("a change takes effect on the next turn"),
+        "{screen}"
+    );
 }
