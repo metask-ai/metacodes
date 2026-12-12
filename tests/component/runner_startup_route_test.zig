@@ -808,3 +808,127 @@ test "runner start #1276: an expired session with a chosen model is renewed once
     try testing.expectEqualStrings("Bearer at-metask-session-two", headerValue(turn, "authorization") orelse "");
     try testing.expectEqualStrings("\"glm-5\"", turn.jsonField("model") orelse "");
 }
+
+const REASONING_GATEWAY_MODELS =
+    "{\"object\":\"list\",\"data\":[" ++
+    "{\"id\":\"hy4-flash\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":true}},\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"high\"],\"default_effort\":\"high\",\"disable\":{\"supported\":true}}}}," ++
+    "{\"id\":\"gemini-3.8-flash\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":true}}}}" ++
+    "]}";
+
+test "runner start 1A: --model and METACODES_MODEL do not inherit auth.json reasoning_effort" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ REASONING_GATEWAY_MODELS, ANTHROPIC_SSE, REASONING_GATEWAY_MODELS, ANTHROPIC_SSE }, 0);
+    defer gateway.stop();
+    const origin = try originOf(a, gateway);
+    try case.storeSession(origin);
+    try case.write("state/auth.json", "{\"selected_model\":\"hy4-flash\",\"reasoning_effort\":\"high\"}");
+
+    const by_flag = try case.runProbing(&.{}, &.{ "--model", "gemini-3.8-flash", "-p", "hi" });
+    errdefer std.debug.print("by_flag exit {d}; stderr:\n{s}\n", .{ by_flag.exit_code, by_flag.stderr });
+    try testing.expectEqual(@as(i32, 0), by_flag.exit_code);
+    const turn_flag = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"gemini-3.8-flash\"", turn_flag.jsonField("model") orelse "");
+    try testing.expect(turn_flag.jsonField("thinking") == null);
+    try testing.expect(turn_flag.jsonField("output_config") == null);
+    try testing.expect(turn_flag.jsonField("reasoning_effort") == null);
+
+    const by_env = try case.runProbing(&.{"METACODES_MODEL=gemini-3.8-flash"}, &.{ "-p", "hi" });
+    errdefer std.debug.print("by_env exit {d}; stderr:\n{s}\n", .{ by_env.exit_code, by_env.stderr });
+    try testing.expectEqual(@as(i32, 0), by_env.exit_code);
+    const turn_env = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"gemini-3.8-flash\"", turn_env.jsonField("model") orelse "");
+    try testing.expect(turn_env.jsonField("thinking") == null);
+    try testing.expect(turn_env.jsonField("output_config") == null);
+    try testing.expect(turn_env.jsonField("reasoning_effort") == null);
+}
+
+test "runner start 1B: Metask preset and global_selection with null effort do not inherit auth.json reasoning_effort" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{
+        REASONING_GATEWAY_MODELS, REASONING_GATEWAY_MODELS, ANTHROPIC_SSE,
+        REASONING_GATEWAY_MODELS, REASONING_GATEWAY_MODELS, ANTHROPIC_SSE,
+        REASONING_GATEWAY_MODELS, REASONING_GATEWAY_MODELS, ANTHROPIC_SSE,
+        REASONING_GATEWAY_MODELS, REASONING_GATEWAY_MODELS, ANTHROPIC_SSE,
+    }, 0);
+    defer gateway.stop();
+    const origin = try originOf(a, gateway);
+    const endpoint = try std.fmt.allocPrint(a, "{s}/v1/messages", .{origin});
+    try case.storeSession(origin);
+    try case.write("state/auth.json", "{\"selected_model\":\"hy4-flash\",\"reasoning_effort\":\"high\"}");
+
+    const hy4_offer = core.provider_ids.OfferId.derive(.{
+        .provider_id = core.provider_ids.Slug.lit("metask"),
+        .channel_id = core.provider_ids.Slug.lit("default"),
+        .protocol = "anthropic_messages",
+        .endpoint_url = endpoint,
+        .request_model_id = "hy4-flash",
+    });
+    const gem_offer = core.provider_ids.OfferId.derive(.{
+        .provider_id = core.provider_ids.Slug.lit("metask"),
+        .channel_id = core.provider_ids.Slug.lit("default"),
+        .protocol = "anthropic_messages",
+        .endpoint_url = endpoint,
+        .request_model_id = "gemini-3.8-flash",
+    });
+    const hy4_id = hy4_offer.render();
+    const gem_id = gem_offer.render();
+
+    try case.write("state/config.json", try std.fmt.allocPrint(a,
+        \\{{"presets":{{
+        \\  "same":{{"target":{{"kind":"pinned_offer","offer_id":"{s}","offer_revision":1}},"controls":{{}}}},
+        \\  "other":{{"target":{{"kind":"pinned_offer","offer_id":"{s}","offer_revision":1}},"controls":{{}}}}
+        \\}}}}
+    , .{ &hy4_id, &gem_id }));
+
+    const preset_same = try case.runProbing(&.{}, &.{ "--preset", "same", "-p", "hi" });
+    errdefer std.debug.print("preset_same exit {d}; stderr:\n{s}\n", .{ preset_same.exit_code, preset_same.stderr });
+    try testing.expectEqual(@as(i32, 0), preset_same.exit_code);
+    const turn_preset_same = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"hy4-flash\"", turn_preset_same.jsonField("model") orelse "");
+    try testing.expect(turn_preset_same.jsonField("thinking") == null);
+    try testing.expect(turn_preset_same.jsonField("output_config") == null);
+    try testing.expect(turn_preset_same.jsonField("reasoning_effort") == null);
+
+    const preset_other = try case.runProbing(&.{}, &.{ "--preset", "other", "-p", "hi" });
+    errdefer std.debug.print("preset_other exit {d}; stderr:\n{s}\n", .{ preset_other.exit_code, preset_other.stderr });
+    try testing.expectEqual(@as(i32, 0), preset_other.exit_code);
+    const turn_preset_other = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"gemini-3.8-flash\"", turn_preset_other.jsonField("model") orelse "");
+    try testing.expect(turn_preset_other.jsonField("thinking") == null);
+    try testing.expect(turn_preset_other.jsonField("output_config") == null);
+    try testing.expect(turn_preset_other.jsonField("reasoning_effort") == null);
+
+    {
+        var store = try core.provider_config_store.Store.initHome(a, case.state);
+        defer store.deinit();
+        _ = try core.provider_config_store.setGlobalSelection(&store, core.provider_selection.RuntimeSelection.pinned(hy4_offer, 1, .global), null, null);
+    }
+    const global_same = try case.runProbing(&.{}, &.{ "-p", "hi" });
+    errdefer std.debug.print("global_same exit {d}; stderr:\n{s}\n", .{ global_same.exit_code, global_same.stderr });
+    try testing.expectEqual(@as(i32, 0), global_same.exit_code);
+    const turn_global_same = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"hy4-flash\"", turn_global_same.jsonField("model") orelse "");
+    try testing.expect(turn_global_same.jsonField("thinking") == null);
+    try testing.expect(turn_global_same.jsonField("output_config") == null);
+    try testing.expect(turn_global_same.jsonField("reasoning_effort") == null);
+
+    {
+        var store = try core.provider_config_store.Store.initHome(a, case.state);
+        defer store.deinit();
+        _ = try core.provider_config_store.setGlobalSelection(&store, core.provider_selection.RuntimeSelection.pinned(gem_offer, 1, .global), null, null);
+    }
+    const global_other = try case.runProbing(&.{}, &.{ "-p", "hi" });
+    errdefer std.debug.print("global_other exit {d}; stderr:\n{s}\n", .{ global_other.exit_code, global_other.stderr });
+    try testing.expectEqual(@as(i32, 0), global_other.exit_code);
+    const turn_global_other = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"gemini-3.8-flash\"", turn_global_other.jsonField("model") orelse "");
+    try testing.expect(turn_global_other.jsonField("thinking") == null);
+    try testing.expect(turn_global_other.jsonField("output_config") == null);
+    try testing.expect(turn_global_other.jsonField("reasoning_effort") == null);
+}

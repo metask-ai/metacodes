@@ -668,7 +668,7 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
     // The stored Metask login carries a Metask model and reasoning effort;
     // applying it to another provider's route would silently replace the
     // selected model.
-    if (metask_scope and startup_decision != .directory_unchosen) {
+    if (metask_scope and !saved_selection and startup_decision != .directory_unchosen) {
         applyStoredLoginSelection(allocator, &config) catch |err| {
             log.debug("auth", "stored model selection unavailable: {s}", .{@errorName(err)});
         };

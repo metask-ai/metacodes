@@ -959,7 +959,8 @@ def test_login_over_a_stored_sign_in_says_so_and_keeps_it_by_default(bin_path):
             wait_for("Still signed in to Metask", 10),
         ] + submit("hi", "METASK_MOCK_REPLY"), env=env, base_url=None, term_size=(30, 140))
         screen = _screen(TTYAssert(raw, rows=30, cols=140, autowrap=True))
-        assert "Signed in to Metask · glm-5-air · reasoning low".encode() in raw, screen
+        assert "Signed in to Metask · glm-5-air".encode() in raw, screen
+        assert "Signed in to Metask · glm-5-air · reasoning low".encode() not in raw, screen
         assert screen.count("Still signed in to Metask · /model to change the model") == 2, screen
         assert not os.path.exists(mock.browser_log)
         assert _sign_in_requests(mock) == [], mock.requests

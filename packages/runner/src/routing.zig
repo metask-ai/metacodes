@@ -1103,13 +1103,15 @@ pub fn applyStoredLoginSelection(allocator: std.mem.Allocator, config: *types.Co
         else => return err,
     };
     defer stored.deinit(allocator);
+    var adopted_stored_model = false;
     if (!config.model_explicit) {
         if (stored.selected_model) |m| {
             config.model = try allocator.dupe(u8, m);
             config.model_explicit = true;
+            adopted_stored_model = true;
         }
     }
-    if (config.reasoning_effort == null) {
+    if (adopted_stored_model and config.reasoning_effort == null) {
         config.reasoning_effort = stored.reasoning_effort;
     }
 }
@@ -1203,4 +1205,47 @@ pub fn checkProviders(allocator: std.mem.Allocator) u8 {
     }
     std.debug.print("{d} route(s); no request was made.\n", .{catalog.items().len});
     return status;
+}
+
+test "applyStoredLoginSelection does not copy stored effort when model is already explicit" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "auth.json",
+        .data = "{\"selected_model\":\"hy4-flash\",\"reasoning_effort\":\"high\"}",
+    });
+
+    var explicit_cfg = types.Config{
+        .state_root = root,
+        .model = "gemini-3.8-flash",
+        .model_explicit = true,
+        .reasoning_effort = null,
+    };
+    try applyStoredLoginSelection(std.testing.allocator, &explicit_cfg);
+    try std.testing.expectEqualStrings("gemini-3.8-flash", explicit_cfg.model);
+    try std.testing.expect(explicit_cfg.reasoning_effort == null);
+
+    var same_model_explicit_cfg = types.Config{
+        .state_root = root,
+        .model = "hy4-flash",
+        .model_explicit = true,
+        .reasoning_effort = null,
+    };
+    try applyStoredLoginSelection(std.testing.allocator, &same_model_explicit_cfg);
+    try std.testing.expectEqualStrings("hy4-flash", same_model_explicit_cfg.model);
+    try std.testing.expect(same_model_explicit_cfg.reasoning_effort == null);
+
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var default_cfg = types.Config{
+        .state_root = root,
+        .model_explicit = false,
+        .reasoning_effort = null,
+    };
+    try applyStoredLoginSelection(arena_state.allocator(), &default_cfg);
+    try std.testing.expect(default_cfg.model_explicit);
+    try std.testing.expectEqualStrings("hy4-flash", default_cfg.model);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .high), default_cfg.reasoning_effort);
 }

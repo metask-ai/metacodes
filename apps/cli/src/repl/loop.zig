@@ -2504,6 +2504,7 @@ fn readLineRaw(
                             region.emitTerminalFmt("\x1b[31m/model key selection failed: {s}\x1b[0m\n", .{@errorName(err)});
                         };
                         app.models_picker_model_index = null;
+                        app.models_picker_chosen_effort = .none;
                         region.ui.phase.input.slash_sel = 0;
                         redraw(region, &editor, app);
                         continue;
@@ -2528,15 +2529,7 @@ fn readLineRaw(
                         redraw(region, &editor, app);
                         continue;
                     }
-                    const levels = entries[model_idx].reasoningLevels();
-                    const efforts = levels.slice();
-                    if (efforts.len > 0) {
-                        const effort_idx = @min(region.ui.phase.input.slash_sel, efforts.len - 1);
-                        app.models_picker_chosen_effort = efforts[effort_idx];
-                    } else {
-                        app.models_picker_chosen_effort = null;
-                        app.clearReasoningEffort();
-                    }
+                    stageModelsPickerEffort(app, model_idx, region.ui.phase.input.slash_sel);
                     const line = try std.fmt.allocPrint(allocator, "/model use {s}", .{entries[model_idx].model_id});
                     defer allocator.free(line);
                     try editor.setLine(line);
@@ -3072,7 +3065,9 @@ fn printEffortChoices(levels: std.EnumSet(types_mod.ReasoningEffort)) void {
     cmd_output.print("Usage: /effort <{s}>\n", .{w.buffered()});
 }
 
-fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
+pub fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
+    const pending_effort = app.models_picker_chosen_effort;
+    app.models_picker_chosen_effort = .none;
     const candidates = try model_command.collectCandidates(allocator, app.config.provider_kind, app.api_client.catalog.entries.items);
     defer allocator.free(candidates);
 
@@ -3095,11 +3090,19 @@ fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
             // issue #16: the offer catalog answers first. It knows routes the
             // legacy path cannot express — another vendor, another protocol,
             // another region — and it refuses to guess between them.
-            const chosen_effort = app.models_picker_chosen_effort;
-            app.models_picker_chosen_effort = null;
             switch (picker_host.useSelector(app, resolved)) {
                 .switched => {
-                    if (chosen_effort) |effort| try app.setReasoningEffort(effort);
+                    switch (pending_effort) {
+                        .none => {},
+                        .clear => {
+                            app.clearReasoningEffort();
+                            app.persistLoginSelection();
+                        },
+                        .set => |effort| {
+                            try app.setReasoningEffort(effort);
+                            app.persistLoginSelection();
+                        },
+                    }
                     cmd_output.print("switched to \x1b[36m{s}\x1b[0m", .{app.activeModel()});
                     if (app.config.reasoning_effort) |effort| cmd_output.print(" reasoning={s}", .{app.api_client.catalog.effortLabelFor(app.activeModel(), effort)});
                     cmd_output.print(" (max_output={d})\n", .{app.provider().maxTokens()});
@@ -3126,11 +3129,7 @@ fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
                 // legitimate, so the historical path still applies.
                 .not_in_catalog => {},
             }
-            try switchModel(app, allocator, candidates, resolved);
-            if (chosen_effort) |effort| {
-                try app.setReasoningEffort(effort);
-                app.persistLoginSelection();
-            }
+            _ = try switchModel(app, allocator, candidates, resolved, pending_effort);
             return;
         },
     }
@@ -4294,6 +4293,17 @@ fn printModelHelp() void {
     , .{});
 }
 
+pub fn stageModelsPickerEffort(app: *app_mod.App, model_idx: usize, effort_sel: usize) void {
+    const entries = app.api_client.catalog.entries.items;
+    if (model_idx >= entries.len) return;
+    const levels = entries[model_idx].reasoningLevels();
+    const efforts = levels.slice();
+    app.models_picker_chosen_effort = if (efforts.len > 0)
+        .{ .set = efforts[@min(effort_sel, efforts.len - 1)] }
+    else
+        .clear;
+}
+
 fn reasoningOptionCount(app: *const app_mod.App) usize {
     const idx = app.models_picker_model_index orelse return 0;
     if (idx >= app.api_client.catalog.entries.items.len) return 0;
@@ -4305,7 +4315,8 @@ fn switchModel(
     allocator: std.mem.Allocator,
     candidates: []const model_command.Candidate,
     model: []const u8,
-) !void {
+    pending_effort: app_mod.ModelsPickerEffort,
+) !bool {
     if (!model_command.canUseInCurrentProvider(app.config.provider_kind, candidates, model)) {
         if (model_command.providerForModel(model)) |p| {
             cmd_output.print(
@@ -4316,7 +4327,7 @@ fn switchModel(
             cmd_output.print("\x1b[31mrefused: unknown model id '{s}'\x1b[0m\n", .{model});
         }
         cmd_output.print("Start a new session with --model <id> to switch provider families.\n", .{});
-        return;
+        return false;
     }
 
     // U11:切换+持久化经 SessionService.setModel(canonical;含别名解析与 provider 守卫
@@ -4330,12 +4341,25 @@ fn switchModel(
             else => "unknown",
         };
         cmd_output.print("\x1b[33mwarn: model sync failed ({s})\x1b[0m\n", .{why});
-        return;
+        return false;
+    }
+
+    switch (pending_effort) {
+        .none => {},
+        .clear => {
+            app.clearReasoningEffort();
+            app.persistLoginSelection();
+        },
+        .set => |effort| {
+            try app.setReasoningEffort(effort);
+            app.persistLoginSelection();
+        },
     }
 
     cmd_output.print("switched to \x1b[36m{s}\x1b[0m", .{app.activeModel()});
     if (app.config.reasoning_effort) |effort| cmd_output.print(" reasoning={s}", .{app.api_client.catalog.effortLabelFor(app.activeModel(), effort)});
     cmd_output.print(" (max_output={d})\n", .{app.provider().maxTokens()});
+    return true;
 }
 
 fn handleDoctor(app: *app_mod.App, allocator: std.mem.Allocator) !void {

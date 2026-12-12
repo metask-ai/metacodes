@@ -303,6 +303,12 @@ pub const PendingOverlay = enum {
     transcript,
 };
 
+pub const ModelsPickerEffort = union(enum) {
+    none,
+    clear,
+    set: types.ReasoningEffort,
+};
+
 /// How the next `/model` picker opens, when something other than the user's
 /// own `/model` asked for it: a sign-in that goes on to choosing a model
 /// (`/login openrouter`) opens it applying `from now on`, and on the free
@@ -485,7 +491,7 @@ pub const App = struct {
     background_catalogs: bool = false,
     models_picker_key_index: ?usize = null,
     models_picker_model_index: ?usize = null,
-    models_picker_chosen_effort: ?types.ReasoningEffort = null,
+    models_picker_chosen_effort: ModelsPickerEffort = .none,
     model_switch_owned: ?[]u8 = null,
     // ── issue #16: the provider control plane this session talks to ─────────
     /// Registry + catalog + kernel, created on first use. Null until something
@@ -2043,7 +2049,7 @@ pub const App = struct {
         app.resetApiKeyCatalog(.deferred);
         app.models_picker_key_index = null;
         app.models_picker_model_index = null;
-        app.models_picker_chosen_effort = null;
+        app.models_picker_chosen_effort = .none;
         app.refreshChildCatalogSnapshots() catch |err| {
             @import("metacodes-internal").util.log.warn("catalog", "child catalog snapshot refresh failed: {s}", .{@errorName(err)});
         };
@@ -2189,7 +2195,7 @@ pub const App = struct {
         app.resetApiKeyCatalog(.off);
         app.models_picker_key_index = null;
         app.models_picker_model_index = null;
-        app.models_picker_chosen_effort = null;
+        app.models_picker_chosen_effort = .none;
         app.refreshChildCatalogSnapshots() catch |err| {
             @import("metacodes-internal").util.log.warn("catalog", "child catalog snapshot refresh failed: {s}", .{@errorName(err)});
         };
