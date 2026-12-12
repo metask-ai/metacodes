@@ -1,7 +1,9 @@
 use std::ffi::c_void;
+use std::io::Write;
 use std::mem::size_of;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
@@ -1327,22 +1329,53 @@ impl RealKernel {
         callbacks.on_ui_request = Some(on_ui_request);
         callbacks.release_response = Some(release_response);
         callbacks.flags = raw::METASK_AGENTCORE_CALLBACK_FLAG_EXTENDED_EVENTS;
+        let initial_goal = match saved {
+            Some(id) if cfg.persist_transcript && journal.run_control() => {
+                self.load_goal_document(id)?
+            }
+            _ => None,
+        };
         let mut session = ptr::null_mut();
         let mut diagnostic = self.api.owned_buffer();
-        let create_fn = self.api.session().create().ok_or(KernelError {
-            status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
-            detail: "session create slot missing".into(),
-        })?;
-        let status = unsafe {
-            create_fn(
-                self.runtime.raw,
-                &create,
-                &callbacks,
-                &mut session,
-                diagnostic.as_mut_ptr(),
-            )
-        };
-        check(status, &diagnostic)?;
+        if let Some(goal_json) = initial_goal {
+            let init_fn = self.api.session_control().initialize().ok_or(KernelError {
+                status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                detail: "session initialize slot missing".into(),
+            })?;
+            let mut initial: raw::metask_agentcore_session_initialize_config_v1 =
+                unsafe { std::mem::zeroed() };
+            initial.struct_size =
+                size_of::<raw::metask_agentcore_session_initialize_config_v1>() as u32;
+            initial.create_config = &create;
+            initial.initial_goal_json = view(&goal_json);
+            let mut report = self.api.owned_buffer();
+            let status = unsafe {
+                init_fn(
+                    self.runtime.raw,
+                    &initial,
+                    &callbacks,
+                    &mut session,
+                    report.as_mut_ptr(),
+                    diagnostic.as_mut_ptr(),
+                )
+            };
+            check(status, &diagnostic)?;
+        } else {
+            let create_fn = self.api.session().create().ok_or(KernelError {
+                status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                detail: "session create slot missing".into(),
+            })?;
+            let status = unsafe {
+                create_fn(
+                    self.runtime.raw,
+                    &create,
+                    &callbacks,
+                    &mut session,
+                    diagnostic.as_mut_ptr(),
+                )
+            };
+            check(status, &diagnostic)?;
+        }
         Ok((session, journal))
     }
 
@@ -1831,6 +1864,10 @@ pub fn spawn_locked(command: &mut Command) -> std::io::Result<Child> {
 
 impl Kernel for RealKernel {
     fn run_finished(&mut self) -> bool {
+        if !self.is_running() {
+            self.join_worker();
+            self.persist_current_goal();
+        }
         self.settle_once()
     }
 
@@ -2060,6 +2097,7 @@ impl Kernel for RealKernel {
         }
         self.join_worker();
         self.join_interview();
+        self.persist_current_goal();
         let (fresh, journal) = self.create_session(None, None).map_err(|e| e.to_string())?;
         self.replace_with_prepared(fresh)
             .map_err(|e| e.to_string())?;
@@ -2508,6 +2546,7 @@ impl Drop for RealKernel {
         let _ = self.abort_run();
         self.bridge.cancel_pending();
         self.join_worker();
+        self.persist_current_goal();
         if let Some((_, handle)) = self.refresher.take() {
             if handle.is_finished() {
                 let _ = handle.join();
@@ -2754,6 +2793,7 @@ impl RealKernel {
                     return Ok(Reply::Messages(self.read_session(id)));
                 }
                 self.join_interview();
+                self.persist_current_goal();
                 let (fresh, journal) = self.create_session(Some(id), None)?;
                 self.replace_with_prepared(fresh)?;
                 self.journal = journal;
@@ -3369,8 +3409,138 @@ impl RealKernel {
         let mut error = self.api.owned_buffer();
         let status = unsafe { get_fn(self.session, out.as_mut_ptr(), error.as_mut_ptr()) };
         check(status, &error)?;
-        Ok(super::Reply::Json(buffer_text(&out)))
+        let json = buffer_text(&out);
+        if !matches!(goal, GoalCall::Get) {
+            self.sync_goal_file(&json);
+        }
+        Ok(super::Reply::Json(json))
     }
+
+    fn project_directory(&self) -> Option<PathBuf> {
+        let call = self.api.transcript().list_sessions()?;
+        let request =
+            serde_json::json!({ "cwd": self.config.workspace_root.display().to_string() });
+        let json = self.runtime_json(call, &request.to_string()).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&json).ok()?;
+        value["project_dir"]
+            .as_str()
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn goal_file_path(&self, id: &str) -> Option<PathBuf> {
+        if !valid_session_id(id) {
+            return None;
+        }
+        Some(self.project_directory()?.join(id).join("goal.json"))
+    }
+
+    fn load_goal_document(&self, id: &str) -> Result<Option<String>, KernelError> {
+        let Some(path) = self.goal_file_path(id) else {
+            return Ok(None);
+        };
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(KernelError {
+                    status: raw::METASK_AGENTCORE_STATUS_CORE_ERROR,
+                    detail: format!("cannot read {}: {err}", path.display()),
+                });
+            }
+        };
+        let value: serde_json::Value =
+            serde_json::from_slice(&bytes).map_err(|err| KernelError {
+                status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
+                detail: format!("invalid goal.json in {}: {err}", path.display()),
+            })?;
+        if !value.is_object() {
+            return Err(KernelError {
+                status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
+                detail: format!("invalid goal.json in {}", path.display()),
+            });
+        }
+        Ok(Some(serde_json::json!({ "goal": value }).to_string()))
+    }
+
+    fn sync_goal_file(&self, document_json: &str) {
+        if !self.config.persist_transcript || !self.journal.run_control() {
+            return;
+        }
+        let Some(id) = self.resume_id() else {
+            return;
+        };
+        let Some(path) = self.goal_file_path(&id) else {
+            return;
+        };
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(document_json) else {
+            return;
+        };
+        match doc.get("goal") {
+            Some(goal) if goal.is_object() => {
+                if !path.parent().is_some_and(Path::is_dir) {
+                    return;
+                }
+                if let Ok(mut encoded) = serde_json::to_string(goal) {
+                    encoded.push('\n');
+                    let _ = write_private_file(&path, encoded.as_bytes());
+                }
+            }
+            Some(serde_json::Value::Null) => {
+                let _ = std::fs::remove_file(&path);
+            }
+            _ => {}
+        }
+    }
+
+    fn persist_current_goal(&self) {
+        if self.session.is_null()
+            || !self.persisted
+            || !self.config.persist_transcript
+            || !self.journal.run_control()
+        {
+            return;
+        }
+        let Some(get_fn) = self.api.goal().get() else {
+            return;
+        };
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { get_fn(self.session, out.as_mut_ptr(), error.as_mut_ptr()) };
+        if status == raw::METASK_AGENTCORE_STATUS_OK {
+            self.sync_goal_file(&buffer_text(&out));
+        }
+    }
+}
+
+fn valid_session_id(id: &str) -> bool {
+    id.len() == 24
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp_name);
+    let written = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(bytes)?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 #[derive(serde::Deserialize)]

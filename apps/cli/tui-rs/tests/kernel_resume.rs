@@ -166,7 +166,8 @@ fn a_session_id_prefix_resumes_the_stored_session_and_an_unknown_one_stops_the_s
 }
 
 #[test]
-fn resumed_session_restores_goal_status_on_startup_and_slash_resume() {
+fn slash_resume_after_clear_restores_persisted_goal_and_respects_clear() {
+    use metacodes_tui::app::goal;
     use metacodes_tui::app::run::Pending;
     use metacodes_tui::app::run::RunOptions;
     use metacodes_tui::app::run::apply_all;
@@ -174,6 +175,98 @@ fn resumed_session_restores_goal_status_on_startup_and_slash_resume() {
     use metacodes_tui::app::settings::CliPermissions;
     use metacodes_tui::app::startup::SuggestionGit;
     use metacodes_tui::kernel::GoalCall;
+    use metacodes_tui::kernel::Reply;
+    use metacodes_tui::transcript::CellKind;
+
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![Step::Text("saved answer".into())]);
+        let options = RunOptions {
+            auto_interval: None,
+            probe_kitty: false,
+            debug_keys: false,
+            verbose: false,
+            state_dir: None,
+            sessions_dir: None,
+            state_root: Some(sandbox.state.clone()),
+            preview: 0,
+            no_theme: true,
+            cli_permissions: CliPermissions::default(),
+            add_dirs: Vec::new(),
+            newline: None,
+        };
+
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.new_session_id = Some(SESSION_ID.into());
+        let mut kernel = RealKernel::start(cfg, sink).expect("start");
+        kernel
+            .call(&Call::Goal(GoalCall::Set("Ship #1299".into())))
+            .expect("set goal");
+        kernel.run_input("first question").expect("run");
+        let KernelMsg::RunEnded(end) = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(end.outcome, RunOutcome::Completed, "{:#?}", inbox.seen);
+
+        let mut state = prepare_state(&mut kernel, &options, 100, 30, &mut SuggestionGit::off());
+        assert_eq!(state.goal_status.as_deref(), Some("active"));
+
+        let mut pending = Pending::default();
+        let fx = metacodes_tui::app::submit(&mut state, "/clear".into());
+        apply_all(&mut state, fx, &mut kernel, &mut pending);
+        assert_eq!(state.goal_status, None);
+        let Reply::Json(cleared_json) = kernel.call(&Call::Goal(GoalCall::Get)).expect("get")
+        else {
+            panic!("expected goal json")
+        };
+        assert!(goal::decode(&cleared_json).is_none());
+
+        let fx = metacodes_tui::app::submit(&mut state, format!("/resume {SESSION_ID}"));
+        apply_all(&mut state, fx, &mut kernel, &mut pending);
+        assert_eq!(state.goal_status.as_deref(), Some("active"));
+        let Reply::Json(resumed_json) = kernel.call(&Call::Goal(GoalCall::Get)).expect("get")
+        else {
+            panic!("expected goal json")
+        };
+        let resumed_goal = goal::decode(&resumed_json).expect("restored goal in kernel");
+        assert_eq!(resumed_goal.status, "active");
+        assert_eq!(resumed_goal.objective, "Ship #1299");
+        let last = state.transcript.cells().last().expect("resumed cell");
+        assert_eq!(last.kind, CellKind::CommandResult);
+        assert_eq!(
+            last.text,
+            "Resumed session (2 messages). Continue by sending a message."
+        );
+
+        let fx = metacodes_tui::app::submit(&mut state, "/goal clear".into());
+        apply_all(&mut state, fx, &mut kernel, &mut pending);
+        assert_eq!(state.goal_status, None);
+
+        let fx = metacodes_tui::app::submit(&mut state, "/clear".into());
+        apply_all(&mut state, fx, &mut kernel, &mut pending);
+        let fx = metacodes_tui::app::submit(&mut state, format!("/resume {SESSION_ID}"));
+        apply_all(&mut state, fx, &mut kernel, &mut pending);
+        assert_eq!(state.goal_status, None);
+        let Reply::Json(after_clear_json) = kernel.call(&Call::Goal(GoalCall::Get)).expect("get")
+        else {
+            panic!("expected goal json")
+        };
+        assert!(goal::decode(&after_clear_json).is_none());
+    });
+}
+
+#[test]
+fn startup_resume_after_drop_restores_persisted_goal_and_updates() {
+    use metacodes_tui::app::goal;
+    use metacodes_tui::app::run::RunOptions;
+    use metacodes_tui::app::run::prepare_state;
+    use metacodes_tui::app::settings::CliPermissions;
+    use metacodes_tui::app::startup::SuggestionGit;
+    use metacodes_tui::kernel::GoalAction;
+    use metacodes_tui::kernel::GoalCall;
+    use metacodes_tui::kernel::Reply;
     use metacodes_tui::transcript::CellKind;
 
     kernel_support::run_on_big_stack(|| {
@@ -198,45 +291,21 @@ fn resumed_session_restores_goal_status_on_startup_and_slash_resume() {
         let mut cfg = kernel_support::config(&sandbox, &provider);
         cfg.new_session_id = Some(SESSION_ID.into());
         let mut first = RealKernel::start(cfg, sink).expect("start first");
+        first
+            .call(&Call::Goal(GoalCall::Set("Ship #1299".into())))
+            .expect("set goal");
         first.run_input("first question").expect("run");
         let KernelMsg::RunEnded(end) = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)))
         else {
             unreachable!()
         };
         assert_eq!(end.outcome, RunOutcome::Completed, "{:#?}", inbox.seen);
-        first
-            .call(&Call::Goal(GoalCall::Set("Ship #1299".into())))
-            .expect("set goal");
-
-        let mut state = prepare_state(&mut first, &options, 100, 30, &mut SuggestionGit::off());
-        assert_eq!(state.goal_status.as_deref(), Some("active"));
-        assert!(
-            !state
-                .transcript
-                .cells()
-                .iter()
-                .any(|c| matches!(c.kind, CellKind::CommandResult | CellKind::ResultDanger))
-        );
-
-        let mut pending = Pending::default();
-        let fx = metacodes_tui::app::submit(&mut state, format!("/resume {SESSION_ID}"));
-        apply_all(&mut state, fx, &mut first, &mut pending);
-        assert_eq!(state.goal_status.as_deref(), Some("active"));
-        let last = state.transcript.cells().last().expect("resumed cell");
-        assert_eq!(last.kind, CellKind::CommandResult);
-        assert_eq!(
-            last.text,
-            "Resumed session (2 messages). Continue by sending a message."
-        );
         drop(first);
 
         let (sink, _inbox) = kernel_support::channel_sink();
         let mut cfg = kernel_support::config(&sandbox, &provider);
         cfg.resume_session_id = Some(SESSION_ID.into());
         let mut second = RealKernel::start(cfg, sink).expect("resume startup");
-        second
-            .call(&Call::Goal(GoalCall::Set("Ship #1299".into())))
-            .expect("set resumed goal");
         let state = prepare_state(&mut second, &options, 100, 30, &mut SuggestionGit::off());
         assert_eq!(state.goal_status.as_deref(), Some("active"));
         assert!(
@@ -246,5 +315,44 @@ fn resumed_session_restores_goal_status_on_startup_and_slash_resume() {
                 .iter()
                 .any(|c| matches!(c.kind, CellKind::CommandResult | CellKind::ResultDanger))
         );
+        let Reply::Json(json) = second.call(&Call::Goal(GoalCall::Get)).expect("get") else {
+            panic!("expected goal json")
+        };
+        let restored = goal::decode(&json).expect("restored goal in second kernel");
+        assert_eq!(restored.status, "active");
+        assert_eq!(restored.objective, "Ship #1299");
+        second
+            .call(&Call::Goal(GoalCall::Action(GoalAction::Pause)))
+            .expect("pause goal");
+        drop(second);
+
+        let (sink, _inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.resume_session_id = Some(SESSION_ID.into());
+        let mut third = RealKernel::start(cfg, sink).expect("resume paused");
+        let state = prepare_state(&mut third, &options, 100, 30, &mut SuggestionGit::off());
+        assert_eq!(state.goal_status.as_deref(), Some("paused"));
+        let Reply::Json(json) = third.call(&Call::Goal(GoalCall::Get)).expect("get") else {
+            panic!("expected goal json")
+        };
+        assert_eq!(
+            goal::decode(&json).map(|g| g.status).as_deref(),
+            Some("paused")
+        );
+        third
+            .call(&Call::Goal(GoalCall::Clear))
+            .expect("clear goal");
+        drop(third);
+
+        let (sink, _inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.resume_session_id = Some(SESSION_ID.into());
+        let mut fourth = RealKernel::start(cfg, sink).expect("resume cleared");
+        let state = prepare_state(&mut fourth, &options, 100, 30, &mut SuggestionGit::off());
+        assert_eq!(state.goal_status, None);
+        let Reply::Json(json) = fourth.call(&Call::Goal(GoalCall::Get)).expect("get") else {
+            panic!("expected goal json")
+        };
+        assert!(goal::decode(&json).is_none());
     });
 }
