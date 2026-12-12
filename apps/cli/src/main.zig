@@ -460,10 +460,10 @@ const install_usage =
     \\--upgrade replaces another version of this product's install (state kept),
     \\but never a newer one with an older one unless --allow-downgrade;
     \\--force also replaces foreign files and an existing launcher.
-    \\--release-base records the releases mirror this unit came from, and
-    \\--checkout the checkout that built it, for `metacodes update`; without
-    \\either the install keeps the source its record already names, except that
-    \\a stable release replaces a checkout with the default release source.
+    \\--checkout records the checkout that built it, for `metacodes update`, which
+    \\a stable release replaces with the CloudBase release. --release-base is
+    \\checked but not recorded: `metacodes update` always reads CloudBase unless
+    \\it is given --release-base itself.
     \\
 ;
 
@@ -606,26 +606,26 @@ fn writeInstallNextStep(w: *std.Io.Writer, state_root: []const u8, command: []co
 
 const update_usage =
     \\usage: metacodes [--state-dir <dir>] update [--check] [--version X.Y.Z] [--release-base <url>]
-    \\                 [--pull] [--allow-downgrade] [--no-sdk] [--ignore-running] [--json]
+    \\                 [--allow-downgrade] [--no-sdk] [--ignore-running] [--json]
     \\                 [--verbose]
     \\
-    \\Brings this install up to date from where it came from. A release install
-    \\moves to the latest published release (or --version), downloaded from the
-    \\base its install record names (GitHub Releases unless it names a mirror);
-    \\--release-base names a mirror, either of GitHub's releases page or of
-    \\CloudBase's latest.txt layout, and the record keeps it. A mirror serves both
-    \\the archives and their sums: using one trusts it. A development install is
-    \\rebuilt from the checkout that built it (--pull fast-forwards that checkout
-    \\first). Never moves an install backwards unless --allow-downgrade.
+    \\Brings this install up to date from CloudBase (https://metacode.metask-ai.com/metacodes):
+    \\every install, a development (checkout) install included, moves to the latest
+    \\published release, or to --version. A development install is replaced by that
+    \\release; to return to a development build, run `sh <checkout>/scripts/install.sh --dev`.
+    \\--release-base names another releases base for this run only, either GitHub's
+    \\releases page or a CloudBase latest.txt layout; nothing is recorded, and the
+    \\next update reads CloudBase again. A base serves both the archives and their
+    \\sums: using one trusts it. There is no fallback to another base when CloudBase
+    \\is unreachable or behind. Never moves an install backwards unless --allow-downgrade.
     \\Refuses while sessions run from the install (--ignore-running overrides
     \\that, except on Windows) and stops this install's TinyKG service.
+    \\--pull is no longer supported: rebuild a checkout with its scripts/install.sh --dev.
     \\--check reports and changes nothing: exit 0 when there is nothing to do,
     \\3 when there is. --json prints the result as one JSON document.
     \\A release update prints the new version and how to run it, and the
-    \\installer's output only when it fails. A development rebuild prints one
-    \\line a build step and writes the build output to a log in the checkout.
-    \\--verbose shows the downloads, the whole build, the installer's doctor
-    \\report and the TinyKG repin.
+    \\installer's output only when it fails.
+    \\--verbose shows the downloads, the installer's doctor report and the TinyKG repin.
     \\
 ;
 
@@ -680,7 +680,7 @@ fn runUpdate(args: *std.process.Args.Iterator, init: std.process.Init, allocator
     const outcome = update.run(allocator, init.io, options, &stderr_writer.interface) catch |err| {
         stderr_writer.interface.flush() catch {};
         const usage_error = switch (err) {
-            error.OptionNotForSource, error.CheckWithPull, error.InvalidVersion, error.InvalidReleaseBase, error.IgnoreRunningUnsupported => true,
+            error.PullNotSupported, error.InvalidVersion, error.InvalidReleaseBase, error.IgnoreRunningUnsupported => true,
             else => false,
         };
         std.debug.print("error: update failed ({s}){s}{s}\n", .{ @errorName(err), if (updateHint(err).len > 0) ": " else "", updateHint(err) });
@@ -834,16 +834,11 @@ fn updateHint(err: anyerror) []const u8 {
     return switch (err) {
         error.NotAnInstall => "this executable has no install record beside it (etc/metacodes/install.json); install with scripts/install.sh, or `metacodes install --prefix <dir>` from a release unit",
         error.InvalidInstallRecord => "the install record is unreadable; reinstall with scripts/install.sh over the same prefix (its state is kept)",
-        error.InvalidUpdateSource => "the install record's update_source is not a valid source; reinstall with scripts/install.sh (--release-base <base>, or --dev from the checkout) to rewrite it",
-        error.NoCheckoutRecorded => "this is a development install that records no checkout; run scripts/install.sh --dev in its checkout once, and update works from then on",
-        error.OptionNotForSource => "--pull applies to a development install, --version and --release-base to a release install",
-        error.CheckWithPull => "--check changes nothing, so it cannot --pull; run `git pull` in the checkout, then --check",
+        error.InvalidUpdateSource => "the install record's update_source is not a valid source; reinstall with scripts/install.sh (or --dev from the checkout) to rewrite it",
+        error.PullNotSupported => "--pull is no longer supported: metacodes update installs published releases from CloudBase; to rebuild a checkout, run `git -C <checkout> pull --ff-only` and then `sh <checkout>/scripts/install.sh --dev`",
         error.InvalidVersion => "--version takes a bare published release, X.Y.Z",
         error.InvalidReleaseBase => "--release-base must be an https:// URL (http:// only to a loopback host) without user-info, query or fragment",
         error.UpdateInProgress => "another `metacodes update` of this install is running",
-        error.CheckoutUnsupportedOnWindows => "a development install is rebuilt by scripts/install.sh --dev, which needs a POSIX shell",
-        error.GitUnavailable => "git is needed to read the checkout's state, and was not found or failed",
-        error.PullFailed => "git pull --ff-only failed (above); settle the checkout, or update without --pull",
         error.SessionsRunning => "processes still run from this install (above)",
         error.IgnoreRunningUnsupported => "on Windows a file in use cannot be replaced, so every process from the install must exit first",
         error.ServiceDidNotStop => "this install's TinyKG service did not stop; end it (`metacodes kgd`) and rerun",
@@ -851,10 +846,10 @@ fn updateHint(err: anyerror) []const u8 {
         error.StagedUnitMismatch => "the downloaded release is not what its name says (above); nothing was changed",
         error.InstallFailed => "the installer failed (above); rerun `metacodes update` to finish",
         error.ProcessScanFailed => "cannot list the running processes, so the update cannot tell whether the install is in use",
-        error.NoLatestTag => "the release base names no latest release (above): it has no latest.txt, and its /latest does not redirect to a release tag; nothing was changed",
-        error.MalformedLatestManifest => "the release base's latest.txt is not a format=1 manifest of a stable release whose files share one https download root (above); nothing was changed",
-        error.MissingOnMirror => "the release base does not have a file of this release and answered with a page or unreadable text instead (above, with its URL); the mirror is incomplete or behind. Nothing was changed; name another --release-base or wait for the mirror",
-        error.HttpStatus, error.ConnectFailed, error.TransferFailed => "the release could not be fetched (curl's message above); nothing was changed. Behind a proxy set https_proxy; or name a mirror with --release-base",
+        error.NoLatestTag => "the release base names no latest release (above): it has no latest.txt, and its /latest does not redirect to a release tag; nothing was changed. Pass --release-base https://github.com/metask-ai/metacodes/releases to update from GitHub Releases",
+        error.MalformedLatestManifest => "the release base's latest.txt is not a format=1 manifest of a stable release whose files share one https download root (above); nothing was changed. Pass --release-base https://github.com/metask-ai/metacodes/releases to update from GitHub Releases",
+        error.MissingOnMirror => "the release base does not have a file of this release and answered with a page or unreadable text instead (above, with its URL); nothing was changed. Wait for the CDN to catch up, or pass --release-base https://github.com/metask-ai/metacodes/releases",
+        error.HttpStatus, error.ConnectFailed, error.TransferFailed => "the release could not be fetched (curl's message above); nothing was changed. Behind a proxy set https_proxy, or pass --release-base https://github.com/metask-ai/metacodes/releases",
         error.DigestMismatch => "a download does not match the release's SHA256SUMS; nothing was changed",
         error.NoCliAsset => "the release has no archive for this platform",
         error.AmbiguousSdk => "the release lists more than one AgentCore SDK for this platform; pass --no-sdk",
@@ -2313,10 +2308,10 @@ fn printHelp() void {
         \\  | providers list | providers remove <id>
         \\                        A model API of your own (a relay, a gateway, a local server), in config.json;
         \\                        providers --help for more
-        \\  update [--check] [--version X.Y.Z] [--release-base <url>] [--pull] [--allow-downgrade]
+        \\  update [--check] [--version X.Y.Z] [--release-base <url>] [--allow-downgrade]
         \\         [--no-sdk] [--ignore-running] [--json]
-        \\                        Bring this install up to date: the latest release (from its recorded
-        \\                        mirror, if any), or a rebuild of the checkout a development install came from
+        \\                        Bring this install up to date: the latest CloudBase release (a development
+        \\                        install is replaced by it; --release-base serves one run)
         \\  uninstall               Remove this install and its own launcher; an outside state root is kept
         \\  -p, --print <prompt>  Headless: run one prompt and exit (no REPL)
         \\  -                     Headless: read prompt from stdin
@@ -2438,6 +2433,12 @@ test "basic" {
     try std.testing.expect(true);
 }
 
+test "update names the installer that rewrites an invalid update source, without a release base to record" {
+    const hint = updateHint(error.InvalidUpdateSource);
+    try std.testing.expect(std.mem.indexOf(u8, hint, "scripts/install.sh") != null);
+    try std.testing.expect(std.mem.indexOf(u8, hint, "--release-base") == null);
+}
+
 test "Metask login dispatch uses JSON device flow except token import" {
     try std.testing.expect(metaskUsesDeviceFlow(.browser));
     try std.testing.expect(!metaskUsesDeviceFlow(.help));
@@ -2536,6 +2537,7 @@ test {
     _ = &@import("app/terminal_setup/plist_xml.zig");
     _ = &@import("app/terminal_setup/setup.zig");
     _ = &@import("app/terminal_setup/cli.zig");
+    _ = &@import("app/terminal_setup/apple_live.zig");
     _ = &@import("session_service.zig");
     _ = &@import("kernel_runtime.zig");
     _ = &@import("abi_session.zig");
