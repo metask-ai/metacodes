@@ -866,6 +866,85 @@ test "runner start 1A: --model and METACODES_MODEL keep auth.json reasoning_effo
     try testing.expectEqualStrings("{\"effort\":\"high\"}", turn_env_same.jsonField("output_config") orelse "");
 }
 
+const MIXED_CASE_GATEWAY_MODELS =
+    "{\"object\":\"list\",\"data\":[" ++
+    "{\"id\":\"DeepSeek-V4.1-Flash-1017\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":true}},\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"medium\",\"high\",\"max\"],\"disable\":{\"supported\":true}}}}," ++
+    "{\"id\":\"gpt-5.3-codex\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":true},\"chat_completions\":{\"supported\":true}},\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"medium\",\"high\",\"max\"],\"disable\":{\"supported\":true}}}}" ++
+    "]}";
+
+test "runner start 1A inferred direct route: direct OpenAI drops auth.json effort while --provider metask --openai-protocol chat keeps it" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var direct = try harness.MockServer.startCassette(&.{OPENAI_SSE}, 0);
+    defer direct.stop();
+    const direct_url = try std.fmt.allocPrint(a, "{s}/v1/chat/completions", .{try originOf(a, direct)});
+    try case.write("state/auth.json", "{\"selected_model\":\"gpt-5.3-codex\",\"reasoning_effort\":\"max\"}");
+
+    const direct_run = try case.run(&.{}, &.{ "--api-key", "sk-openai-test", "--base-url", direct_url, "--openai-protocol", "chat", "--model", "gpt-5.3-codex", "-p", "hi" });
+    errdefer std.debug.print("direct_run exit {d}; stderr:\n{s}\n", .{ direct_run.exit_code, direct_run.stderr });
+    try testing.expectEqual(@as(i32, 0), direct_run.exit_code);
+    const direct_turn = direct.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"gpt-5.3-codex\"", direct_turn.jsonField("model") orelse "");
+    try testing.expect(direct_turn.jsonField("reasoning_effort") == null);
+    try testing.expect(direct_turn.jsonField("reasoning") == null);
+
+    var gateway = try harness.MockServer.startCassette(&.{ MIXED_CASE_GATEWAY_MODELS, OPENAI_SSE }, 0);
+    defer gateway.stop();
+    const origin = try originOf(a, gateway);
+    try case.storeSession(origin);
+
+    const metask_chat = try case.runProbing(&.{}, &.{ "--provider", "metask", "--openai-protocol", "chat", "--model", "gpt-5.3-codex", "-p", "hi" });
+    errdefer std.debug.print("metask_chat exit {d}; stderr:\n{s}\n", .{ metask_chat.exit_code, metask_chat.stderr });
+    try testing.expectEqual(@as(i32, 0), metask_chat.exit_code);
+    const metask_turn = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"gpt-5.3-codex\"", metask_turn.jsonField("model") orelse "");
+    try testing.expectEqualStrings("\"max\"", metask_turn.jsonField("reasoning_effort") orelse "");
+}
+
+test "runner start 1A byte-exact: case-mismatched --model and METACODES_MODEL drop auth.json reasoning_effort while exact case keeps it" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{
+        MIXED_CASE_GATEWAY_MODELS, ANTHROPIC_SSE,
+        MIXED_CASE_GATEWAY_MODELS, ANTHROPIC_SSE,
+        MIXED_CASE_GATEWAY_MODELS, ANTHROPIC_SSE,
+    }, 0);
+    defer gateway.stop();
+    const origin = try originOf(a, gateway);
+    try case.storeSession(origin);
+    try case.write("state/auth.json", "{\"selected_model\":\"DeepSeek-V4.1-Flash-1017\",\"reasoning_effort\":\"max\"}");
+
+    const by_flag_mismatch = try case.runProbing(&.{}, &.{ "--model", "deepseek-v4.1-flash-1017", "-p", "hi" });
+    errdefer std.debug.print("by_flag_mismatch exit {d}; stderr:\n{s}\n", .{ by_flag_mismatch.exit_code, by_flag_mismatch.stderr });
+    try testing.expectEqual(@as(i32, 0), by_flag_mismatch.exit_code);
+    const turn_flag_mismatch = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"deepseek-v4.1-flash-1017\"", turn_flag_mismatch.jsonField("model") orelse "");
+    try testing.expect(turn_flag_mismatch.jsonField("thinking") == null);
+    try testing.expect(turn_flag_mismatch.jsonField("output_config") == null);
+    try testing.expect(turn_flag_mismatch.jsonField("reasoning_effort") == null);
+
+    const by_env_mismatch = try case.runProbing(&.{"METACODES_MODEL=deepseek-v4.1-flash-1017"}, &.{ "-p", "hi" });
+    errdefer std.debug.print("by_env_mismatch exit {d}; stderr:\n{s}\n", .{ by_env_mismatch.exit_code, by_env_mismatch.stderr });
+    try testing.expectEqual(@as(i32, 0), by_env_mismatch.exit_code);
+    const turn_env_mismatch = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"deepseek-v4.1-flash-1017\"", turn_env_mismatch.jsonField("model") orelse "");
+    try testing.expect(turn_env_mismatch.jsonField("thinking") == null);
+    try testing.expect(turn_env_mismatch.jsonField("output_config") == null);
+    try testing.expect(turn_env_mismatch.jsonField("reasoning_effort") == null);
+
+    const by_flag_exact = try case.runProbing(&.{}, &.{ "--model", "DeepSeek-V4.1-Flash-1017", "-p", "hi" });
+    errdefer std.debug.print("by_flag_exact exit {d}; stderr:\n{s}\n", .{ by_flag_exact.exit_code, by_flag_exact.stderr });
+    try testing.expectEqual(@as(i32, 0), by_flag_exact.exit_code);
+    const turn_flag_exact = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expectEqualStrings("\"DeepSeek-V4.1-Flash-1017\"", turn_flag_exact.jsonField("model") orelse "");
+    try testing.expectEqualStrings("{\"type\":\"adaptive\"}", turn_flag_exact.jsonField("thinking") orelse "");
+    try testing.expectEqualStrings("{\"effort\":\"max\"}", turn_flag_exact.jsonField("output_config") orelse "");
+}
+
 test "runner start 1B: Metask preset and global_selection with null effort do not inherit auth.json reasoning_effort" {
     var case: Case = undefined;
     try case.init();

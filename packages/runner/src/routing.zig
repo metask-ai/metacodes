@@ -1097,7 +1097,17 @@ test "inferProviderKind:model 前缀选 provider 协议" {
     try std.testing.expectEqual(types.ProviderKind.anthropic, inferProviderKind("claude-opus-4-1"));
 }
 
+fn storedLoginRouteIsMetask(config: types.Config) bool {
+    if (config.provider_profile) |name| {
+        if (config.resolved_provider_id) |resolved| return std.mem.eql(u8, resolved, "metask");
+        return std.ascii.eqlIgnoreCase(name, "metask");
+    }
+    if (config.metask_oauth_selected) return true;
+    return config.provider_kind == .anthropic;
+}
+
 pub fn applyStoredLoginSelection(allocator: std.mem.Allocator, config: *types.Config) !void {
+    if (!storedLoginRouteIsMetask(config.*)) return;
     var stored = auth.loadDefault(allocator, config.state_root) catch |err| switch (err) {
         error.NotFound, error.NoHome => return,
         else => return err,
@@ -1111,7 +1121,7 @@ pub fn applyStoredLoginSelection(allocator: std.mem.Allocator, config: *types.Co
     }
     if (config.reasoning_effort == null and config.provider_offer == null) {
         if (stored.selected_model) |m| {
-            if (std.ascii.eqlIgnoreCase(config.model, m)) {
+            if (std.mem.eql(u8, config.model, m)) {
                 config.reasoning_effort = stored.reasoning_effort;
             }
         }
@@ -1261,4 +1271,75 @@ test "applyStoredLoginSelection keeps stored effort only when active model match
     try std.testing.expect(default_cfg.model_explicit);
     try std.testing.expectEqualStrings("hy4-flash", default_cfg.model);
     try std.testing.expectEqual(@as(?types.ReasoningEffort, .high), default_cfg.reasoning_effort);
+}
+
+test "applyStoredLoginSelection skips inferred non-Metask routes and requires byte-exact model match" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "auth.json",
+        .data = "{\"selected_model\":\"gpt-5.3-codex\",\"reasoning_effort\":\"max\"}",
+    });
+
+    var direct_openai_cfg = types.Config{
+        .state_root = root,
+        .provider_kind = .openai,
+        .model = "gpt-5.3-codex",
+        .model_explicit = true,
+        .reasoning_effort = null,
+    };
+    try applyStoredLoginSelection(std.testing.allocator, &direct_openai_cfg);
+    try std.testing.expect(direct_openai_cfg.reasoning_effort == null);
+
+    var metask_chat_cfg = types.Config{
+        .state_root = root,
+        .provider_profile = "metask",
+        .resolved_provider_id = "metask",
+        .provider_kind = .openai,
+        .model = "gpt-5.3-codex",
+        .model_explicit = true,
+        .reasoning_effort = null,
+    };
+    try applyStoredLoginSelection(std.testing.allocator, &metask_chat_cfg);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .max), metask_chat_cfg.reasoning_effort);
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "auth.json",
+        .data = "{\"selected_model\":\"gemini-2.5-pro\",\"reasoning_effort\":\"max\"}",
+    });
+    var direct_gemini_cfg = types.Config{
+        .state_root = root,
+        .provider_kind = .gemini,
+        .model = "gemini-2.5-pro",
+        .model_explicit = true,
+        .reasoning_effort = null,
+    };
+    try applyStoredLoginSelection(std.testing.allocator, &direct_gemini_cfg);
+    try std.testing.expect(direct_gemini_cfg.reasoning_effort == null);
+
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "auth.json",
+        .data = "{\"selected_model\":\"DeepSeek-V4.1-Flash-1017\",\"reasoning_effort\":\"max\"}",
+    });
+    var wrong_case_cfg = types.Config{
+        .state_root = root,
+        .provider_kind = .anthropic,
+        .model = "deepseek-v4.1-flash-1017",
+        .model_explicit = true,
+        .reasoning_effort = null,
+    };
+    try applyStoredLoginSelection(std.testing.allocator, &wrong_case_cfg);
+    try std.testing.expect(wrong_case_cfg.reasoning_effort == null);
+
+    var exact_case_cfg = types.Config{
+        .state_root = root,
+        .provider_kind = .anthropic,
+        .model = "DeepSeek-V4.1-Flash-1017",
+        .model_explicit = true,
+        .reasoning_effort = null,
+    };
+    try applyStoredLoginSelection(std.testing.allocator, &exact_case_cfg);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .max), exact_case_cfg.reasoning_effort);
 }
