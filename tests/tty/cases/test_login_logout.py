@@ -550,8 +550,8 @@ def test_cli_login_offers_off_and_on_where_the_gateway_names_no_level_and_the_fi
         assert "METASK_MOCK_REPLY" in said, said
         request = mock.message_bodies[-1]
         sent = {k: request.get(k) for k in ("model", "max_tokens", "thinking", "output_config")}
-        assert sent == {"model": "kimi-k3.1-pro", "max_tokens": 524288, "thinking": {"type": "enabled"},
-                        "output_config": None}, sent
+        assert sent == {"model": "kimi-k3.1-pro", "max_tokens": 524288, "thinking": {"type": "adaptive"},
+                        "output_config": {"effort": "medium"}}, sent
 
 
 def test_cli_login_offers_default_and_off_where_efforts_is_omitted_and_sends_nothing_by_default(bin_path):
