@@ -106,7 +106,7 @@ expression: all_120
 === Monochrome (120 cols) ===
 ┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
 │  Model                                                                apply to  [this session]  from now on  this turn │
-│  Search: Type to filter…                                                                                               │
+│  Search: Type to filter...                                                                                             │
 │  --------------------------------------------------------------------------------------------------------------------- │
 │  metask                                                                                                                │
 │  >* HY-4 Flash               200K                                                                                      │
@@ -121,6 +121,6 @@ expression: all_120
 │  --------------------------------------------------------------------------------------------------------------------- │
 │  Effort    <   *==========*===========@   >                                                                            │
 │               off        low       [high]                                                                              │
-│            Deep reasoning for multi-step problems · model default                                                      │
-│  ↑/v navigate · ←/→ effort · enter select · tab scope · esc cancel                                                 1/9 │
+│            Deep reasoning for multi-step problems | model default                                                      │
+│  ^/v navigate | </> effort | enter select | tab scope | esc cancel                                                 1/9 │
 └────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘

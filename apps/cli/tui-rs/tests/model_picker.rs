@@ -1560,52 +1560,109 @@ fn monochrome_and_no_color_render_without_color_dependency() {
         (Variant::Monochrome, ColorCapability::Truecolor, true),
         (Variant::Dark, ColorCapability::None, false),
     ] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut d = Driver::new("", 80, 24, dir.path());
-        d.state.theme = Theme::new(variant, cap);
-        d.kernel.offers = Some(offers.clone());
-        d.kernel.offer_in_use = Some("m1".into());
-        d.state.offer_in_use = Some("m1".into());
-        d.event(ctrl_o());
+        for (cols, height) in [(80u16, 24u16), (120u16, 40u16)] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut d = Driver::new("", cols, height, dir.path());
+            d.state.theme = Theme::new(variant, cap);
+            d.kernel.offers = Some(offers.clone());
+            d.kernel.offer_in_use = Some("m1".into());
+            d.state.offer_in_use = Some("m1".into());
+            d.event(ctrl_o());
 
-        let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        term.draw(|f| view::render(&d.state, f)).unwrap();
-        let buf = term.backend().buffer();
-        for y in 0..24 {
-            for x in 0..80 {
-                let cell = &buf[(x, y)];
-                assert_eq!(cell.fg, Color::Reset, "({x},{y})");
-                assert_eq!(cell.bg, Color::Reset, "({x},{y})");
-                assert!(!cell.modifier.contains(Modifier::DIM), "({x},{y})");
+            let mut term = Terminal::new(TestBackend::new(cols, height)).unwrap();
+            term.draw(|f| view::render(&d.state, f)).unwrap();
+            let buf = term.backend().buffer();
+            for y in 0..height {
+                for x in 0..cols {
+                    let cell = &buf[(x, y)];
+                    assert_eq!(cell.fg, Color::Reset, "({x},{y})");
+                    assert_eq!(cell.bg, Color::Reset, "({x},{y})");
+                    assert!(!cell.modifier.contains(Modifier::DIM), "({x},{y})");
+                }
             }
-        }
-        let rows: Vec<String> = (0..24)
-            .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect())
-            .collect();
-        let screen = rows.join("\n");
-        assert!(screen.contains("[high]"), "{screen}");
-        if mono {
-            let track = rows
-                .iter()
-                .find(|r| r.contains("Effort    <"))
-                .expect(&screen);
-            assert!(track.contains('*'), "{track}");
-            assert!(track.contains('='), "{track}");
-            assert!(track.contains('@'), "{track}");
-            assert!(track.contains('-'), "{track}");
-            assert!(track.contains('o'), "{track}");
-            assert!(track.contains('>'), "{track}");
-        } else {
-            let track = rows
-                .iter()
-                .find(|r| r.contains("Effort    ◀"))
-                .expect(&screen);
-            assert!(track.contains('●'), "{track}");
-            assert!(track.contains('━'), "{track}");
-            assert!(track.contains('◉'), "{track}");
-            assert!(track.contains('─'), "{track}");
-            assert!(track.contains('○'), "{track}");
-            assert!(track.contains('▶'), "{track}");
+            let rows: Vec<String> = (0..height)
+                .map(|y| {
+                    let mut row = String::new();
+                    let mut x = 0u16;
+                    while x < cols {
+                        let sym = buf[(x, y)].symbol();
+                        row.push_str(sym);
+                        let step = unicode_width::UnicodeWidthStr::width(sym).max(1) as u16;
+                        x = x.saturating_add(step);
+                    }
+                    row
+                })
+                .collect();
+            for row in &rows {
+                assert_eq!(
+                    unicode_width::UnicodeWidthStr::width(row.as_str()),
+                    usize::from(cols),
+                    "width mismatch at {cols}x{height}: {row:?}"
+                );
+            }
+            let screen = rows.join("\n");
+            assert!(screen.contains("[high]"), "{screen}");
+            if mono {
+                let track = rows
+                    .iter()
+                    .find(|r| r.contains("Effort    <"))
+                    .expect(&screen);
+                assert!(track.contains('*'), "{track}");
+                assert!(track.contains('='), "{track}");
+                assert!(track.contains('@'), "{track}");
+                assert!(track.contains('-'), "{track}");
+                assert!(track.contains('o'), "{track}");
+                assert!(track.contains('>'), "{track}");
+                assert!(screen.contains("Search: Type to filter..."), "{screen}");
+                assert!(
+                    screen.contains(
+                        "^/v navigate | </> effort | enter select | tab scope | esc cancel"
+                    ),
+                    "{screen}"
+                );
+                assert!(
+                    screen.contains("Deep reasoning for multi-step problems | model default"),
+                    "{screen}"
+                );
+                for ch in screen.chars() {
+                    assert!(
+                        ch.is_ascii(),
+                        "monochrome rendered non-ASCII UI glyph {ch:?}:\n{screen}"
+                    );
+                }
+                if cols == 80 {
+                    use ratatui::backend::Backend;
+                    d.state.width = 40;
+                    d.event(Event::Paste("a".repeat(64)));
+                    let mut narrow_term = Terminal::new(TestBackend::new(40, 24)).unwrap();
+                    narrow_term.draw(|f| view::render(&d.state, f)).unwrap();
+                    let pos = narrow_term.backend_mut().get_cursor_position().unwrap();
+                    assert!(pos.x < 39, "mono truncated cursor x={} >= 39", pos.x);
+                    let nbuf = narrow_term.backend().buffer();
+                    let nrows: Vec<String> = (0..24)
+                        .map(|y| (0..40).map(|x| nbuf[(x, y)].symbol()).collect())
+                        .collect();
+                    let nscreen = nrows.join("\n");
+                    assert!(nscreen.contains("Search: ...a"), "{nscreen}");
+                    for ch in nscreen.chars() {
+                        assert!(
+                            ch.is_ascii(),
+                            "monochrome truncated rendered non-ASCII {ch:?}:\n{nscreen}"
+                        );
+                    }
+                }
+            } else {
+                let track = rows
+                    .iter()
+                    .find(|r| r.contains("Effort    ◀"))
+                    .expect(&screen);
+                assert!(track.contains('●'), "{track}");
+                assert!(track.contains('━'), "{track}");
+                assert!(track.contains('◉'), "{track}");
+                assert!(track.contains('─'), "{track}");
+                assert!(track.contains('○'), "{track}");
+                assert!(track.contains('▶'), "{track}");
+            }
         }
     }
 }

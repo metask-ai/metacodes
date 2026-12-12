@@ -91,10 +91,9 @@ pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> 
     if let Some(p) = state.teamwork.as_ref().filter(|p| p.shows_dialog()) {
         return Some(teamwork::dialog_lines(p, width));
     }
-    state
-        .picker
-        .as_ref()
-        .map(|picker| model_picker::lines(picker, width, state.is_generating()))
+    state.picker.as_ref().map(|picker| {
+        model_picker::lines_for(picker, width, state.is_generating(), state.theme.unicode())
+    })
 }
 
 pub fn overlay_cursor(state: &UiState, width: u16) -> Option<(u16, u16)> {
@@ -111,7 +110,7 @@ pub fn overlay_cursor(state: &UiState, width: u16) -> Option<(u16, u16)> {
     state
         .picker
         .as_ref()
-        .and_then(|picker| model_picker::cursor_pos(picker, width))
+        .and_then(|picker| model_picker::cursor_pos_for(picker, width, state.theme.unicode()))
 }
 
 pub fn layout(state: &UiState) -> Areas {

@@ -21,6 +21,7 @@ use crate::text::truncate_to_width;
 const TITLE: &str = "Model";
 const SEARCH_PREFIX: &str = "Search: ";
 const SEARCH_PLACEHOLDER: &str = "Type to filter…";
+const SEARCH_PLACEHOLDER_ASCII: &str = "Type to filter...";
 const NEXT_TURN: &str = "a change takes effect on the next turn";
 const GUTTER: usize = 12;
 const WINDOW: usize = 6;
@@ -33,25 +34,33 @@ fn clip(text: &str, width: usize) -> String {
     truncate_to_width(text, width).to_string()
 }
 
-fn tail_clip(text: &str, max_width: usize) -> String {
+fn tail_clip(text: &str, max_width: usize, unicode: bool) -> String {
     if text.width() <= max_width {
         return text.to_string();
     }
     if max_width == 0 {
         return String::new();
     }
+    let prefix = if unicode {
+        "…"
+    } else if max_width >= 4 {
+        "..."
+    } else {
+        "."
+    };
+    let budget = max_width.saturating_sub(prefix.width());
     let mut tail: Vec<char> = Vec::new();
     let mut w = 0;
     for c in text.chars().rev() {
         let cw = c.width().unwrap_or(0);
-        if w + cw > max_width - 1 {
+        if w + cw > budget {
             break;
         }
         w += cw;
         tail.push(c);
     }
     let kept: String = tail.into_iter().rev().collect();
-    format!("…{kept}")
+    format!("{prefix}{kept}")
 }
 
 fn status_text(picker: &Picker) -> &'static str {
@@ -124,7 +133,11 @@ fn rule_line(cols: usize) -> Line<'static> {
     ])
 }
 
-fn search_lines(picker: &Picker, cols: usize) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
+fn search_lines(
+    picker: &Picker,
+    cols: usize,
+    unicode: bool,
+) -> (Vec<Line<'static>>, Option<(u16, u16)>) {
     if !shows_search(picker) {
         return (Vec::new(), None);
     }
@@ -149,13 +162,18 @@ fn search_lines(picker: &Picker, cols: usize) -> (Vec<Line<'static>>, Option<(u1
     };
     let mut spans = vec![Span::raw("  "), Span::raw(SEARCH_PREFIX.to_string())];
     let (used, cursor_x) = if picker.filter.is_empty() {
-        let hint = clip(SEARCH_PLACEHOLDER, avail);
+        let placeholder = if unicode {
+            SEARCH_PLACEHOLDER
+        } else {
+            SEARCH_PLACEHOLDER_ASCII
+        };
+        let hint = clip(placeholder, avail);
         let u = prefix_w + hint.width();
         spans.push(Span::styled(hint, theme::dim()));
         (u, prefix_w)
     } else {
         let text_room = avail.saturating_sub(1);
-        let shown = tail_clip(&picker.filter, text_room);
+        let shown = tail_clip(&picker.filter, text_room, unicode);
         let u = prefix_w + shown.width();
         spans.push(Span::raw(shown));
         (u, u)
@@ -170,7 +188,11 @@ fn search_lines(picker: &Picker, cols: usize) -> (Vec<Line<'static>>, Option<(u1
 }
 
 pub fn cursor_pos(picker: &Picker, width: u16) -> Option<(u16, u16)> {
-    search_lines(picker, cols_of(width)).1
+    cursor_pos_for(picker, width, true)
+}
+
+pub fn cursor_pos_for(picker: &Picker, width: u16, unicode: bool) -> Option<(u16, u16)> {
+    search_lines(picker, cols_of(width), unicode).1
 }
 
 pub fn compact_tokens(tokens: u64) -> String {
@@ -789,9 +811,13 @@ pub fn page_rows(height: u16) -> usize {
 }
 
 pub fn lines(picker: &Picker, width: u16, replying: bool) -> Vec<Line<'static>> {
+    lines_for(picker, width, replying, true)
+}
+
+pub fn lines_for(picker: &Picker, width: u16, replying: bool, unicode: bool) -> Vec<Line<'static>> {
     let cols = cols_of(width);
     let mut out = vec![header(picker, cols)];
-    let (search, _) = search_lines(picker, cols);
+    let (search, _) = search_lines(picker, cols, unicode);
     let has_chrome = !search.is_empty();
     out.extend(search);
     if let Some(notice) = &picker.notice {
@@ -829,7 +855,12 @@ pub fn lines(picker: &Picker, width: u16, replying: bool) -> Vec<Line<'static>> 
     let visible = picker.rows();
     if visible.is_empty() {
         let empty = match picker.status {
-            Status::Loading => "loading models…".to_string(),
+            Status::Loading => if unicode {
+                "loading models…"
+            } else {
+                "loading models..."
+            }
+            .to_string(),
             Status::Failed => "the model list could not be read".to_string(),
             Status::Ready if picker.filter.is_empty() && picker.none_configured() => format!(
                 "no providers configured — /login, or configure {}",

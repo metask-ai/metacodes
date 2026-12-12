@@ -146,11 +146,14 @@ pub fn ascii_glyph(c: char) -> Option<char> {
         '✗' => 'X',
         '✘' => 'x',
         '•' => '-',
+        '·' => '|',
         '✻' => '~',
+        '↑' => '^',
         '↓' => 'v',
         '○' | '◯' => 'o',
-        '◀' => '<',
-        '▶' => '>',
+        '←' | '◀' => '<',
+        '→' | '▶' => '>',
+        '…' => '.',
         _ => return None,
     })
 }
@@ -161,6 +164,7 @@ pub fn fold_ascii(text: &str) -> String {
         match c {
             '→' => out.push_str("->"),
             '←' => out.push_str("<-"),
+            '…' => out.push_str("..."),
             '☐' => out.push_str("[ ]"),
             '☒' => out.push_str("[x]"),
             other => out.push(ascii_glyph(other).unwrap_or(other)),

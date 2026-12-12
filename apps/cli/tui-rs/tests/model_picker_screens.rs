@@ -109,18 +109,37 @@ fn ctrl_o(d: &mut Driver) {
     )));
 }
 
+fn assert_screen_width(rendered: &str, expected_cols: usize) {
+    use unicode_width::UnicodeWidthStr;
+    for line in rendered.lines() {
+        let inner = line
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .unwrap_or(line);
+        assert_eq!(
+            inner.width(),
+            expected_cols,
+            "screen row width mismatch: {line:?}"
+        );
+    }
+}
+
 #[test]
 fn picker_80x24() {
     let mut d = opened("", 80, 24);
     ctrl_o(&mut d);
-    insta::assert_snapshot!(screen(&d));
+    let rendered = screen(&d);
+    assert_screen_width(&rendered, 80);
+    insta::assert_snapshot!(rendered);
 }
 
 #[test]
 fn picker_120x40() {
     let mut d = opened("", 120, 40);
     ctrl_o(&mut d);
-    insta::assert_snapshot!(screen(&d));
+    let rendered = screen(&d);
+    assert_screen_width(&rendered, 120);
+    insta::assert_snapshot!(rendered);
 }
 
 #[test]
@@ -128,7 +147,9 @@ fn picker_filtered_k3_80x24() {
     let mut d = opened("", 80, 24);
     ctrl_o(&mut d);
     d.event(Event::Paste("k3".into()));
-    insta::assert_snapshot!(screen(&d));
+    let rendered = screen(&d);
+    assert_screen_width(&rendered, 80);
+    insta::assert_snapshot!(rendered);
 }
 
 #[test]
@@ -136,7 +157,9 @@ fn picker_during_a_reply_80x24() {
     let mut d = opened("user go\nassistant working\nend\n", 80, 24);
     d.state.start_generating();
     ctrl_o(&mut d);
-    insta::assert_snapshot!(screen(&d));
+    let rendered = screen(&d);
+    assert_screen_width(&rendered, 80);
+    insta::assert_snapshot!(rendered);
 }
 
 struct MockOffer<'a> {
@@ -265,7 +288,8 @@ fn render_picker_box(
     replying: bool,
     look: metacodes_tui::view::theme::Look,
 ) -> String {
-    let lines = metacodes_tui::view::model_picker::lines(picker, cols, replying);
+    let lines =
+        metacodes_tui::view::model_picker::lines_for(picker, cols, replying, look.unicode());
     let height = lines.len().max(1) as u16;
     let mut term = Terminal::new(TestBackend::new(cols, height)).unwrap();
     term.draw(|f| {
@@ -404,14 +428,60 @@ fn section_4_mockups_render_cleanly_at_80_and_120_columns() {
     let r45_fail_120 = render_picker_box(&p_failed, 120, false, Look::Dark);
     assert_width("4.5-fail-120", &r45_fail_120, 120);
 
+    let assert_mono_ascii = |name: &str, rendered: &str| {
+        assert!(
+            rendered.contains("Search: Type to filter..."),
+            "{name}:\n{rendered}"
+        );
+        assert!(rendered.contains("Effort    <"), "{name}:\n{rendered}");
+        assert!(rendered.contains("*=========="), "{name}:\n{rendered}");
+        assert!(rendered.contains("@   >"), "{name}:\n{rendered}");
+        assert!(rendered.contains("[high]"), "{name}:\n{rendered}");
+        assert!(
+            rendered.contains("^/v navigate | </> effort | enter select | tab scope | esc cancel"),
+            "{name}:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Deep reasoning for multi-step problems | model default"),
+            "{name}:\n{rendered}"
+        );
+        for ch in rendered.chars() {
+            if !ch.is_ascii() {
+                assert!(
+                    "通义千问".contains(ch),
+                    "{name} leaked non-ASCII UI glyph {ch:?}:\n{rendered}"
+                );
+            }
+        }
+    };
+
     let r_mono_80 = render_picker_box(&p_levels, 80, false, Look::Monochrome);
     assert_width("mono-80", &r_mono_80, 80);
-    assert!(r_mono_80.contains("Effort    <"));
-    assert!(r_mono_80.contains("*=========="));
-    assert!(r_mono_80.contains("@   >"));
-    assert!(r_mono_80.contains("[high]"));
+    assert_mono_ascii("mono-80", &r_mono_80);
     let r_mono_120 = render_picker_box(&p_levels, 120, false, Look::Monochrome);
     assert_width("mono-120", &r_mono_120, 120);
+    assert_mono_ascii("mono-120", &r_mono_120);
+
+    for narrow_cols in [32u16, 40, 48, 60, 79] {
+        for look in [Look::Dark, Look::Monochrome] {
+            let rendered = render_picker_box(&p_levels, narrow_cols, false, look);
+            assert_width(
+                &format!("narrow-{narrow_cols}-{look:?}"),
+                &rendered,
+                usize::from(narrow_cols),
+            );
+            if look == Look::Monochrome {
+                for ch in rendered.chars() {
+                    if !ch.is_ascii() {
+                        assert!(
+                            "通义千问".contains(ch),
+                            "narrow-{narrow_cols} monochrome leaked non-ASCII UI glyph {ch:?}:\n{rendered}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     let frame_box = |title: &str, body: &str, cols: usize| -> String {
         let top = format!("┌{}┐", "─".repeat(cols));
@@ -443,6 +513,18 @@ fn section_4_mockups_render_cleanly_at_80_and_120_columns() {
         frame_box("Monochrome (120 cols)", &r_mono_120, 120),
     ]
     .join("\n\n");
+
+    for (label, framed, expected) in [("all_80", &all_80, 82), ("all_120", &all_120, 122)] {
+        for line in framed.lines() {
+            if line.starts_with(['┌', '│', '└']) {
+                assert_eq!(
+                    line.width(),
+                    expected,
+                    "{label} framed width mismatch: {line:?}"
+                );
+            }
+        }
+    }
 
     insta::assert_snapshot!("section_4_mockups_80_cols", all_80);
     insta::assert_snapshot!("section_4_mockups_120_cols", all_120);
