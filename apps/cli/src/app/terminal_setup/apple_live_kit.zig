@@ -98,8 +98,6 @@ pub const fake_source =
     \\    state = load_state()
     \\    active = faults()
     \\    data = read_domain(state)
-    \\    if "hang_inventory" in active:
-    \\        hang_here()
     \\    if op == "inventory":
     \\        if "inventory_refuses" in active:
     \\            raise Refused("inventory refused")
@@ -158,8 +156,6 @@ pub const fake_source =
     \\    record("open", "open", argv)
     \\    state = load_state()
     \\    active = faults()
-    \\    if "hang_open" in active:
-    \\        hang_here()
     \\    if "import_never" in active:
     \\        return ""
     \\    with open(path, "rb") as handle:
@@ -269,8 +265,16 @@ pub const Fake = struct {
         return files.read(arena, out);
     }
 
+    pub fn hangingStore(self: Fake, arena: std.mem.Allocator) !apple.Store {
+        const script = try std.fmt.allocPrint(arena, "{s}/bin/hang", .{self.root});
+        const body = try std.fmt.allocPrint(arena, "#!/bin/sh\necho $$ > \"{s}/hang.pid\"\nexec sleep 600\n", .{self.root});
+        try files.writeAtomic(script, body, true);
+        try chmodExec(arena, script);
+        return .{ .domain = self.domain, .automation = .{ .osascript = script, .open = script } };
+    }
+
     pub fn hangPid(self: Fake, arena: std.mem.Allocator) !i32 {
-        const text = try files.read(arena, try std.fmt.allocPrint(arena, "{s}/hang.pid", .{self.root}));
+        const text = std.mem.trim(u8, try files.read(arena, try std.fmt.allocPrint(arena, "{s}/hang.pid", .{self.root})), " \n\r\t");
         return std.fmt.parseInt(i32, text, 10);
     }
 

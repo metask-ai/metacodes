@@ -1587,29 +1587,41 @@ test "apple live: the production limits are the defaults of Options and of a ses
     try testing.expectEqual(false, session.options.switch_other_tabs);
 }
 
-test "apple live: a small call limit caps openFile, switchTab and inventory themselves" {
-    if (builtin.os.tag != .macos) return error.SkipZigTest;
-    var b = try Bench.open(&.{ "hang_open", "hang_switch", "hang_inventory" });
-    defer b.deinit();
-    const s: Session = .{ .arena = b.arena(), .store = b.fake.store, .dir = b.fake.dir, .tty = "/dev/ttys001", .options = .{
-        .call_limit_ms = 300,
+fn capSession(b: *Bench) !Session {
+    return .{ .arena = b.arena(), .store = try b.fake.hangingStore(b.arena()), .dir = b.fake.dir, .tty = "/dev/ttys001", .options = .{
+        .call_limit_ms = 1_000,
         .forward_limit_ms = 60_000,
         .rollback_limit_ms = 30_000,
     } };
+}
+
+test "apple live: a small call limit caps openFile itself" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var b = try Bench.open(&.{});
+    defer b.deinit();
     const file = try std.fmt.allocPrint(b.arena(), "{s}/import/none.terminal", .{b.fake.root});
-
-    var started = util_time.nowMs();
-    try testing.expectError(error.ScriptTimedOut, openFile(s, 60_000, file));
+    const started = util_time.nowMs();
+    try testing.expectError(error.ScriptTimedOut, openFile(try capSession(&b), 60_000, file));
     try testing.expect(util_time.nowMs() - started < 4_000);
     try testing.expect(kit.Fake.exited(try b.fake.hangPid(b.arena())));
+}
 
-    started = util_time.nowMs();
-    try testing.expectError(error.ScriptTimedOut, switchTab(s, "/dev/ttys001", "Basic"));
+test "apple live: a small call limit caps switchTab itself" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var b = try Bench.open(&.{});
+    defer b.deinit();
+    const started = util_time.nowMs();
+    try testing.expectError(error.ScriptTimedOut, switchTab(try capSession(&b), "/dev/ttys001", "Basic"));
     try testing.expect(util_time.nowMs() - started < 4_000);
     try testing.expect(kit.Fake.exited(try b.fake.hangPid(b.arena())));
+}
 
-    started = util_time.nowMs();
-    try testing.expectError(error.ScriptTimedOut, inventory(s));
+test "apple live: a small call limit caps inventory itself" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    var b = try Bench.open(&.{});
+    defer b.deinit();
+    const started = util_time.nowMs();
+    try testing.expectError(error.ScriptTimedOut, inventory(try capSession(&b)));
     try testing.expect(util_time.nowMs() - started < 4_000);
     try testing.expect(kit.Fake.exited(try b.fake.hangPid(b.arena())));
 }
