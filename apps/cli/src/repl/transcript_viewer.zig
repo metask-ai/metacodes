@@ -11,50 +11,15 @@
 //!   { / }           上/下一条 user prompt
 //!   g / G           顶 / 底
 //!   q / Esc / Ctrl+O 退出(ctrl+o 对称开关;白名单终端 Ctrl+O=CSI-u ESC[111;5u 也认)
-//!
-//! 本模块拆两层:
-//!   - renderToLines:把 Conversation 渲染成行数组(纯函数,可单测)
-//!   - runWithTheme:alt-screen 交互循环(从 loop.zig / tui_backend 调,需要 tty)
 
 const std = @import("std");
-const host_injection_meter = @import("metacodes-internal").core.host_injection_meter;
 const pfs = @import("platform").fs;
 const input = @import("input.zig");
-const Conversation = @import("metacodes-internal").core.conversation.Conversation;
 const Overlay = @import("tui/overlay.zig").Overlay;
 const remote = @import("tui/remote.zig");
 const transcript = @import("../transcript.zig");
 
-/// 把整个对话渲染成可显示的行(owned;caller free 每行 + 数组)。
-/// 每条 message 前加 role 头;tool_use/tool_result 用缩进 + 标记区分。
-pub fn renderToLines(allocator: std.mem.Allocator, conv: *const Conversation) ![][]u8 {
-    return renderToLinesWithTheme(allocator, conv, @import("tui/theme.zig").dark);
-}
-
-pub fn renderToLinesWithTheme(allocator: std.mem.Allocator, conv: *const Conversation, th: @import("tui/theme.zig").Theme) ![][]u8 {
-    // 全程持 snapshot 锁:遍历 conv.messages.items 期间禁止 append(realloc 会抽走 items
-    // 底层 buffer → UAF)。生成期 watcher 线程经此读快照,与主线程 agent_loop 的 append 互斥。
-    // mutex 是同步原语,@constCast 取可变指针不算逻辑修改 conv。锁持有时间 = 一次渲染(O(msgs)),
-    // append 一轮几次故阻塞可忽略。
-    const mut_conv = @constCast(conv);
-    mut_conv.lockSnapshot();
-    defer mut_conv.unlockSnapshot();
-    return renderMessages(allocator, conv.messages.items, th);
-}
-
 pub fn renderMessagesToLines(allocator: std.mem.Allocator, messages: []const transcript.Message, th: @import("tui/theme.zig").Theme) ![][]u8 {
-    return renderMessages(allocator, messages, th);
-}
-
-fn textOf(block_text: anytype) []const u8 {
-    return if (@TypeOf(block_text) == []const u8) block_text else block_text.text;
-}
-
-fn isHostTextBlock(m: anytype, block_text: anytype) bool {
-    return if (@TypeOf(block_text) == []const u8) host_injection_meter.isHostText(m, block_text) else block_text.host_injected;
-}
-
-fn renderMessages(allocator: std.mem.Allocator, messages: anytype, th: @import("tui/theme.zig").Theme) ![][]u8 {
     const tool_card = @import("tui/widget/tool_card.zig");
     var lines = std.ArrayList([]u8).empty;
     errdefer {
@@ -81,10 +46,10 @@ fn renderMessages(allocator: std.mem.Allocator, messages: anytype, th: @import("
             switch (b) {
                 .text => |t| switch (m.role) {
                     // assistant 文本:逐行过 markdown(渲染等效主区 emitAssistantLine),段首 ⏺ 续行 2 空格。
-                    .assistant => try appendAssistantMarkdown(allocator, &lines, textOf(t), th),
+                    .assistant => try appendAssistantMarkdown(allocator, &lines, t.text, th),
                     // user 文本:❯ 前缀 + 原文(不渲 markdown,对齐主区 user 回显)。host 注入的
                     // 记录(进度提醒等)主区从不回显,回放也不画——那不是用户敲的。
-                    .user => if (!isHostTextBlock(m, t)) try appendUserText(allocator, &lines, textOf(t), th),
+                    .user => if (!t.host_injected) try appendUserText(allocator, &lines, t.text, th),
                 },
                 .tool_use => |tu| {
                     // tool_card.renderStart 输出多行字符串(2 行带 ANSI);split 进 lines。
@@ -208,26 +173,6 @@ pub fn userPromptLineIndices(allocator: std.mem.Allocator, lines: []const []cons
 pub fn freeLines(allocator: std.mem.Allocator, lines: [][]u8) void {
     for (lines) |l| allocator.free(l);
     allocator.free(lines);
-}
-
-/// 交互循环。fd = stdin。rows = 终端高度(末 2 行给 footer)。
-/// 进 alt-screen(ESC[?1049h)→ 全屏画 → 处理键 → 退出 ESC[?1049l 自动恢复主缓冲(见模块头注)。
-pub fn run(fd: c_int, allocator: std.mem.Allocator, conv: *const Conversation, rows: usize) !void {
-    return runWithTheme(fd, allocator, conv, rows, @import("tui/theme.zig").dark);
-}
-
-/// 全屏 transcript viewer(2026-06-13 改 alt-screen,根治多 agent"显两份")。进 \x1b[?1049h 切独立
-/// 缓冲、全屏绝对定位画 transcript + 末2行 footer;退出 \x1b[?1049l 由终端**自动逐字节恢复主缓冲**
-/// (banner+对话+输入框原样回来,零漂移、零 scrollback 污染)。空缓冲 + 绝对定位 → 天然无两份。
-pub fn runWithTheme(fd: c_int, allocator: std.mem.Allocator, conv: *const Conversation, rows: usize, th: @import("tui/theme.zig").Theme) !void {
-    return runWithThemeAnchor(fd, allocator, conv, rows, 1, th);
-}
-
-/// anchor_hint:旧 inline 模式的区顶兜底行,alt-screen 不再需要(独立缓冲全屏绝对定位)。保留参数
-/// 仅为不动 caller 签名(tui_backend/loop 仍传它)——内部丢弃。
-pub fn runWithThemeAnchor(fd: c_int, allocator: std.mem.Allocator, conv: *const Conversation, rows: usize, anchor_hint: usize, th: @import("tui/theme.zig").Theme) !void {
-    _ = anchor_hint; // alt-screen 全屏模式不需要区顶 anchor(独立缓冲,绝对定位)
-    return runLines(fd, allocator, try renderToLinesWithTheme(allocator, conv, th), rows, th);
 }
 
 pub fn runLines(fd: c_int, allocator: std.mem.Allocator, lines: [][]u8, rows: usize, th: @import("tui/theme.zig").Theme) !void {
@@ -354,14 +299,20 @@ fn writeAll(fd: c_int, bytes: []const u8) void {
 
 const testing = std.testing;
 
+fn viewerMessage(index: usize, role: @FieldType(transcript.Message, "role"), blocks: []const transcript.Block) transcript.Message {
+    return .{ .index = index, .role = role, .origin = .participant, .blocks = blocks };
+}
+
+fn textBlock(value: []const u8) transcript.Block {
+    return .{ .text = .{ .text = value, .host_injected = false } };
+}
+
 test "renderToLines: user=❯前缀 / assistant=⏺前缀+markdown(无角色头,渲染等效主区)" {
     const a = testing.allocator;
-    var conv = Conversation.init(a);
-    defer conv.deinit();
-    try conv.appendText(.user, "fix the bug");
-    try conv.appendText(.assistant, "Looking at it.\nFound it.");
-
-    const lines = try renderToLines(a, &conv);
+    const lines = try renderMessagesToLines(a, &.{
+        viewerMessage(0, .user, &.{textBlock("fix the bug")}),
+        viewerMessage(1, .assistant, &.{textBlock("Looking at it.\nFound it.")}),
+    }, @import("tui/theme.zig").dark);
     defer freeLines(a, lines);
 
     var has_user_prefix = false; // user 文本 ❯ 前缀
@@ -382,15 +333,12 @@ test "renderToLines: user=❯前缀 / assistant=⏺前缀+markdown(无角色头,
 
 test "renderToLines: a thinking block is shown whole, every line of it" {
     const a = testing.allocator;
-    const msg = @import("metacodes-internal").core.message;
-    var conv = Conversation.init(a);
-    defer conv.deinit();
-    const blocks = try a.alloc(msg.Block, 2);
-    blocks[0] = .{ .thinking = try a.dupe(u8, "step one\nstep two\nstep three\nstep four\nstep five") };
-    blocks[1] = .{ .text = try a.dupe(u8, "Done.") };
-    try conv.append(.{ .role = .assistant, .blocks = blocks });
-
-    const lines = try renderToLines(a, &conv);
+    const lines = try renderMessagesToLines(a, &.{
+        viewerMessage(0, .assistant, &.{
+            .{ .thinking = "step one\nstep two\nstep three\nstep four\nstep five" },
+            textBlock("Done."),
+        }),
+    }, @import("tui/theme.zig").dark);
     defer freeLines(a, lines);
     for ([_][]const u8{ "step one", "step two", "step three", "step four", "step five", "Done." }) |want| {
         var found = false;
@@ -404,10 +352,9 @@ test "renderToLines: a thinking block is shown whole, every line of it" {
 
 test "renderToLines: assistant markdown 渲染(粗体→SGR,非源码)" {
     const a = testing.allocator;
-    var conv = Conversation.init(a);
-    defer conv.deinit();
-    try conv.appendText(.assistant, "this is **bold** text");
-    const lines = try renderToLines(a, &conv);
+    const lines = try renderMessagesToLines(a, &.{
+        viewerMessage(0, .assistant, &.{textBlock("this is **bold** text")}),
+    }, @import("tui/theme.zig").dark);
     defer freeLines(a, lines);
     // markdown 渲染后:`**bold**` 字面源码不应出现(应渲成 SGR 加粗);"bold" 文字仍在。
     var has_literal_stars = false;
@@ -422,32 +369,18 @@ test "renderToLines: assistant markdown 渲染(粗体→SGR,非源码)" {
 
 test "renderToLines: Edit tool_result 经 renderResult 出 diff 着色" {
     const a = testing.allocator;
-    const msg = @import("metacodes-internal").core.message;
-    var conv = Conversation.init(a);
-    defer conv.deinit();
-
-    // assistant 发起 Edit tool_use
-    {
-        const blocks = try a.alloc(msg.Block, 1);
-        blocks[0] = .{ .tool_use = .{
-            .id = try a.dupe(u8, "tu_1"),
-            .name = try a.dupe(u8, "Edit"),
-            .input = try a.dupe(u8, "{\"file_path\":\"/x.zig\"}"),
-        } };
-        try conv.append(.{ .role = .assistant, .blocks = blocks });
-    }
-    // user 回 tool_result(含 gitDiff)
-    {
-        const blocks = try a.alloc(msg.Block, 1);
-        blocks[0] = .{ .tool_result = .{
-            .tool_use_id = try a.dupe(u8, "tu_1"),
-            .content = try a.dupe(u8, "{\"success\":true,\"path\":\"/x.zig\",\"gitDiff\":\"--- a/x.zig\\n+++ b/x.zig\\n@@ -1,1 +1,1 @@\\n-const b = 2;\\n+const b = 20;\\n\"}"),
+    const lines = try renderMessagesToLines(a, &.{
+        viewerMessage(0, .assistant, &.{.{ .tool_use = .{
+            .id = "tu_1",
+            .name = "Edit",
+            .input = "{\"file_path\":\"/x.zig\"}",
+        } }}),
+        viewerMessage(1, .user, &.{.{ .tool_result = .{
+            .tool_use_id = "tu_1",
+            .content = "{\"success\":true,\"path\":\"/x.zig\",\"gitDiff\":\"--- a/x.zig\\n+++ b/x.zig\\n@@ -1,1 +1,1 @@\\n-const b = 2;\\n+const b = 20;\\n\"}",
             .is_error = false,
-        } };
-        try conv.append(.{ .role = .user, .blocks = blocks });
-    }
-
-    const lines = try renderToLinesWithTheme(a, &conv, @import("tui/theme.zig").dark);
+        } }}),
+    }, @import("tui/theme.zig").dark);
     defer freeLines(a, lines);
 
     var has_new = false;
@@ -471,13 +404,11 @@ test "renderToLines: Edit tool_result 经 renderResult 出 diff 着色" {
 
 test "userPromptLineIndices: finds user lines" {
     const a = testing.allocator;
-    var conv = Conversation.init(a);
-    defer conv.deinit();
-    try conv.appendText(.user, "first");
-    try conv.appendText(.assistant, "reply");
-    try conv.appendText(.user, "second");
-
-    const lines = try renderToLines(a, &conv);
+    const lines = try renderMessagesToLines(a, &.{
+        viewerMessage(0, .user, &.{textBlock("first")}),
+        viewerMessage(1, .assistant, &.{textBlock("reply")}),
+        viewerMessage(2, .user, &.{textBlock("second")}),
+    }, @import("tui/theme.zig").dark);
     defer freeLines(a, lines);
     const prompts = try userPromptLineIndices(a, lines);
     defer a.free(prompts);

@@ -687,7 +687,7 @@ class BuildTestThroughputSensorTests(unittest.TestCase):
         (root / "scripts/time_test_runner.zig").write_text(
             "const tests = builtin.test_functions;\n"
             "std.testing.allocator_instance = .{};\n"
-            "std.testing.io_instance = .init();\n"
+            'std.testing.io_instance = @import("platform").signal.threadedIo();\n'
             "std.testing.io_instance.deinit();\n"
             "if (std.testing.allocator_instance.deinit() == .leak) {}\n"
             "total_ns = std.math.add(u64, total_ns, elapsed_ns);\n"
@@ -706,7 +706,7 @@ class BuildTestThroughputSensorTests(unittest.TestCase):
             "var selected_fingerprint = Fingerprint{};\n"
             'const fields = "selected_xor selected_sum";\n'
             "std.testing.allocator_instance = .{};\n"
-            "std.testing.io_instance = .init();\n"
+            'std.testing.io_instance = @import("platform").signal.threadedIo();\n'
             "std.testing.io_instance.deinit();\n"
             "if (std.testing.allocator_instance.deinit() == .leak) {}\n"
             "if (failed != 0 or leaked != 0) std.process.exit(1);\n",

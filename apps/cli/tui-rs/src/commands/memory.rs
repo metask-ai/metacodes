@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::path::PathBuf;
 
-use ratatui::style::Color;
 use ratatui::style::Style;
 
 use super::Command;
@@ -54,7 +53,7 @@ pub fn listing(home: Option<&Path>, cwd: &str) -> Styled {
         };
         out.line(vec![
             ("  ".into(), Style::default()),
-            (format!("{slot:<8}"), Style::default().fg(Color::Cyan)),
+            (format!("{slot:<8}"), theme::accent()),
             (format!("{tag}{}", path.display()), Style::default()),
         ]);
         out.line(vec![

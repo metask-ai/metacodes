@@ -993,8 +993,18 @@ also against a model named with a leading `provider/` segment, as
 
 An explicit `state_dir` also supplies the Session workspace's state root,
 including team files and workspace-scoped durable stores. New and restored
-Sessions use the same override. Without it, a Session workspace keeps its
-`workspace_home/.metacodes` default.
+Sessions use the same override. Without it, a Session workspace's state root is
+`METACODES_HOME` only when the process root was itself resolved from
+`METACODES_HOME`: the process resolves its root once, on first use, and a Session
+does not re-read the variable. Otherwise, including when `METACODES_HOME` was set
+after that first resolution, it is `workspace_home/.metacodes`. The install record
+and `$HOME/.metacodes` fallbacks of the process root do not reach a Session: a Host
+that wants a Session root other than these sets `RuntimeSettingsV1.state_dir`.
+When `METACODES_HOME` is set and the process cannot resolve its state root from it
+(a relative path, or a Windows verbatim path), Session creation and restore are
+refused with
+`STATUS_INVALID_STATE`, and the message names `METACODES_HOME` and the cause. No
+Session falls back to `workspace_home/.metacodes` in that case.
 
 After applying settings the library writes one `info` line for module
 `agentcore`, `runtime settings applied`, so a Host can see its log
@@ -2150,8 +2160,8 @@ wire contract and accepts only:
   embedded profile;
 - `METASK_AGENTCORE_RUN_JOURNAL_DURABLE_WORKSPACE` (`1`): append and fsync the
   unified journal under `<workspace state root>/agentcore/sessions/<session_id>/`.
-  The root is an explicit `RuntimeSettingsV1.state_dir`, or
-  `<workspace_home>/.metacodes` without that override. A saved Session
+  The root is `RuntimeSettingsV1.state_dir` when set; otherwise `METACODES_HOME`
+  when the process root was resolved from it; otherwise `<workspace_home>/.metacodes`. A saved Session
   (`persist_transcript = 1`) keeps it, from Revision 31, in the saved
   session's own directory, `<sessions root>/projects/<hash>/<session_id>/`
   (where `<sessions root>` is `RuntimeSettingsV1.sessions_dir`, else
@@ -4803,6 +4813,29 @@ when the user edited it, and returns `outcome` `started`. A `run_id` that is
 not the pending proposal's is `run_id_mismatch`, no pending proposal
 `no_proposal`, `start` before `interview` `not_interviewed`.
 
+With the `teamwork` preview and `CALLBACK_FLAG_EXTENDED_EVENTS`, a Session
+publishes two additional single-key JSON observations through `on_event`.
+Both have a null RunContext. The payload of `teamwork_snapshot` is the
+`data` of a v1 `teamwork.snapshot` line. The payload of `teamwork_event`
+is the `data` of a v1 `teamwork.event` line, containing a change and the
+complete snapshot after it. A board can redraw from either snapshot.
+The four source-free examples in `sdk/fixtures/agentcore-teamwork-events-v1.jsonl`
+preserve the payload bytes from `tests/fixtures/wire/v1/teamwork.jsonl`.
+
+Interviewer seat changes arrive synchronously on the calling thread, including
+the final transition when settling a proposal. For every approved start,
+including a skipped interview, the Session copies one initial snapshot into
+its queue before starting the worker. Subsequent worker changes enter the same
+FIFO. An idle `poll_events` delivers these copies on its calling thread.
+The queue holds at most 1 MiB of serialized observations per Session. If the
+queue fills or copying fails, the next admitted poll returns `RESOURCE_LIMIT`
+or `OUT_OF_MEMORY` and poisons the Session. The start queues the initial
+snapshot before recording the approved request, persisting the resumable run,
+or creating its worktree. A failure to queue that snapshot fails the start.
+Web and daemon omit both tags from their v1
+journals. The separate persisted `teamwork->snapshot` query retains its
+existing field allowlist.
+
 The seats run on the Session's model, route and credential, its permission
 rules, hooks and sandbox, and are offered their role's tools among the
 Session's built-ins. The Session owns the started run: `snapshot` reads its
@@ -5039,7 +5072,10 @@ that raw buffer at all; only their optional failure/rejection detail uses the
 completed-buffer cap.
 
 Every AgentCore Session stores artifacts under
-`<workspace.home|root>/.metacodes/agentcore/sessions/<logical_session_id>`.
+`<state root>/agentcore/sessions/<logical_session_id>`, where the state root is
+`RuntimeSettingsV1.state_dir` when set, else `METACODES_HOME` when the process
+root was resolved from it, else `<workspace.home|root>/.metacodes`. A saved Session (`persist_transcript = 1`)
+stores them in its saved-session directory instead.
 Checkpoint restore preserves the logical Session ID and therefore resolves the
 same CAS. `ReadArtifact` is frozen into the provider-visible tool directory
 from request one, so a later spill changes neither system prompt nor tool

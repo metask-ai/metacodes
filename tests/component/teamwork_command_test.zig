@@ -6,6 +6,8 @@ const harness = @import("harness");
 const pfs = @import("platform").fs;
 const testing = std.testing;
 
+const NO_REQUEST_CASSETTE: []const []const u8 = &.{"data: [DONE]\n\n"};
+
 const Case = struct {
     arena: std.heap.ArenaAllocator,
     tmp: testing.TmpDir,
@@ -124,7 +126,7 @@ test "teamwork command preview L2: default off and final opt-out precede App, MC
     defer c.deinit();
     const a = c.arena.allocator();
     try c.configuredMcp(".claude.json");
-    var server = try harness.MockServer.startCassette(&.{}, 0);
+    var server = try harness.MockServer.startCassette(NO_REQUEST_CASSETTE, 0);
     defer server.stop();
     const url = try server.urlOwned(a);
     for ([_][]const u8{ "run", "mcp" }) |action| {
@@ -521,7 +523,7 @@ test "teamwork command: installed MCP endpoint negotiates on stdio and never sel
     // Claude Code's own config may contain this same teamwork endpoint.
     // Its subprocess host must not discover and recursively launch it.
     try c.configuredMcp(".claude.json");
-    var provider = try harness.MockServer.startCassette(&.{}, 0);
+    var provider = try harness.MockServer.startCassette(NO_REQUEST_CASSETTE, 0);
     defer provider.stop();
     const frames =
         \\{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture-manager","version":"1"}}}
@@ -583,7 +585,7 @@ test "teamwork command: resume refuses a weaker host sandbox policy" {
         .sandbox = .{ .enabled = true, .filesystem = .{ .denyRead = .{denied} } },
     }, .{})});
     try c.write("repo/.claude/settings.json", settings);
-    var provider = try harness.MockServer.startCassette(&.{}, 0);
+    var provider = try harness.MockServer.startCassette(NO_REQUEST_CASSETTE, 0);
     defer provider.stop();
     const url = try provider.urlOwned(a);
     const started = try c.cliEnabledInput(&.{ "mcp", "--request-file", try c.request(), "--id", "policy1", "--approve", "--budget-usd", "2", "--model", "fixture-model", "--api-key", "fixture-key", "--base-url", url }, &.{}, "");
@@ -754,7 +756,7 @@ test "teamwork REPL L2: a rejected interview starts nothing; an edited approval 
     try c.init();
     defer c.deinit();
     const a = c.arena.allocator();
-    var server = try harness.MockServer.startCassette(&.{}, 0);
+    var server = try harness.MockServer.startCassette(NO_REQUEST_CASSETTE, 0);
     defer server.stop();
     const url = try server.urlOwned(a);
     _ = try replCase(&c);
@@ -797,7 +799,7 @@ test "teamwork REPL L2: with the teamwork preview feature off /teamwork is refus
     var c: Case = undefined;
     try c.init();
     defer c.deinit();
-    var server = try harness.MockServer.startCassette(&.{}, 0);
+    var server = try harness.MockServer.startCassette(NO_REQUEST_CASSETTE, 0);
     defer server.stop();
     const url = try server.urlOwned(c.arena.allocator());
     try c.write("state/config.json", "{\"preview\":{\"execute_code\":true,\"comment_guard\":true},\"teamwork\":{\"budget_usd\":2}}");

@@ -9,6 +9,7 @@ use super::calls::Ask;
 use super::calls::push_spans;
 use crate::kernel::event::SavedMessage;
 use crate::transcript::CellKind;
+use crate::view::theme;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionEntry {
@@ -78,7 +79,7 @@ pub fn listed(state: &mut UiState, arg: &str, json: &str) -> Vec<Effect> {
             };
             rows.push(vec![
                 Span::raw("  "),
-                Span::styled(format!("{})", i + 1), Style::default().fg(Color::Cyan)),
+                Span::styled(format!("{})", i + 1), theme::accent()),
                 Span::raw(" "),
                 Span::styled(e.session_id.clone(), Style::default().fg(Color::DarkGray)),
                 Span::raw(format!(

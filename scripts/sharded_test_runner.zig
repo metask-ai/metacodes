@@ -195,7 +195,7 @@ pub fn main(init: std.process.Init.Minimal) void {
         }
 
         std.testing.allocator_instance = .{};
-        std.testing.io_instance = .init(std.testing.allocator, .{
+        std.testing.io_instance = @import("platform").signal.threadedIo(std.testing.allocator, .{
             .argv0 = .init(init.args),
             .environ = environ,
         });

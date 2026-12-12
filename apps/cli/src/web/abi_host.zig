@@ -2,7 +2,7 @@ const std = @import("std");
 const sdk = @import("agentcore-sdk");
 const abi_session = @import("../abi_session.zig");
 const wire_line = @import("../wire_line.zig");
-const permission_rules = @import("../permission_rules.zig");
+const choices = @import("../permission_choice.zig");
 const backend_mod = @import("backend.zig");
 const WebBackend = backend_mod.WebBackend;
 const ui_request = backend_mod.ui_request;
@@ -133,7 +133,7 @@ fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, event_json
         });
     }
     switch (event.*) {
-        .model_error, .permission_provenance, .run_state, .prompt_manifest => return,
+        .model_error, .permission_provenance, .run_state, .prompt_manifest, .teamwork_snapshot, .teamwork_event => return,
         else => {},
     }
     const line = wire_line.fromAbiEvent(backend.allocator, if (run_id == 0) null else run_id, event_json) catch {
@@ -190,7 +190,9 @@ fn toInternal(arena: std.mem.Allocator, request: *const sdk.UiRequest) !ui_reque
 fn toAbiResponse(gpa: std.mem.Allocator, arena: std.mem.Allocator, request: *const sdk.UiRequest, answer: ui_request.UiResponse) ![]u8 {
     const response: sdk.UiResponse = switch (request.*) {
         .permission => |permission| switch (answer) {
-            .permission => |choice| .{ .permission = permission_rules.response(permission, choice) },
+            .permission => |choice| .{ .permission = choices.response(permission, switch (choice) {
+                inline else => |value| @field(choices.PermissionChoice, @tagName(value)),
+            }) },
             else => return error.InvalidUiResponse,
         },
         .ask_question => |questions| switch (answer) {

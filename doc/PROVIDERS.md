@@ -394,7 +394,7 @@ metacodes providers remove my-relay
   `metacodes logout --provider <id>` first, so the key you stored for one
   operator is not sent to another.
 - **`remove`** takes the provider whole: its definition, its settings
-  (`providers.<id>`, which `/providers disable` writes), its stored key and
+  (`providers.<id>`, the settings it holds, such as `enabled`), its stored key and
   stored login, and the default model when that was one of its. `/providers
   remove <id>` in the terminal UI does the same for a provider you defined;
   for a built-in vendor it removes only that vendor's settings. A running

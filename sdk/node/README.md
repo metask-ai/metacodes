@@ -78,6 +78,10 @@ for await (const event of stream) {
 const result = await stream.result;
 ```
 
+With teamwork preview and `extendedEvents: true`, the Session's `onEvent`
+listener can redraw from `event.teamwork_snapshot ?? event.teamwork_event?.snapshot`.
+Call `session.pollEvents()` while idle to deliver worker changes in order.
+
 `session.run(prompt, { onEvent })` delivers the same events to a callback;
 every event of a Run arrives before its promise settles. `result.text` is the
 final answer rebuilt from the `output_segment_*` events. The event vocabulary

@@ -1851,6 +1851,27 @@ fn appendEditFixture(a: std.mem.Allocator, conv: *Conversation) !void {
     try conv.appendText(.assistant, "third reply");
 }
 
+test "U11: /retry 回卷穿过 compact_boundary → boundary 钳制,重发的 user 仍在活跃窗口" {
+    var conversation = Conversation.init(std.testing.allocator);
+    defer conversation.deinit();
+    try conversation.appendText(.user, "q1");
+    try conversation.appendText(.assistant, "a1");
+    try conversation.appendText(.user, "q2");
+    try conversation.appendText(.assistant, "tool churn 1");
+    try conversation.appendText(.assistant, "tool churn 2");
+    try conversation.restoreCompactState(4, "summary of q1..churn");
+
+    try conversation.rollbackToLastUser();
+    try std.testing.expectEqual(@as(usize, 3), conversation.len());
+    const active = conversation.activeMessages();
+    try std.testing.expectEqual(@as(usize, 1), active.len);
+    try std.testing.expectEqualStrings("q2", active[0].blocks[0].text);
+
+    try conversation.appendText(.assistant, "new answer");
+    try std.testing.expectEqual(@as(usize, 2), conversation.activeMessages().len);
+    try std.testing.expectEqualStrings("new answer", conversation.activeMessages()[1].blocks[0].text);
+}
+
 test "replaceUserMessage (issue #432): active context = messages before the position + the edited message" {
     const a = std.testing.allocator;
     var conv = Conversation.init(a);

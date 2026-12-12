@@ -670,7 +670,7 @@ fn renderGenFrame(w: anytype, in: RenderInputs, p: *const ui_state.GeneratingPha
 
 /// footer 行(cc 风格,纯左对齐,**无右侧 token**):
 ///   非 default → `{symbol} {title} on (shift+tab to cycle)`;default → `? for shortcuts`。
-/// 读 UiState.footer(数据由 .usage 事件喂)。mode part 按 status_bar.modeColor 单独着色。
+/// 读 UiState.footer(数据由 .usage 事件喂)。
 /// pub:render_region 委托复用。cols 从 in.state.cols 取。
 pub fn renderFooterLine(w: anytype, in: RenderInputs) !u16 {
     const th = in.theme;
@@ -679,10 +679,10 @@ pub fn renderFooterLine(w: anytype, in: RenderInputs) !u16 {
         try w.print("{s} {s}{s}\r\n", .{ th.dim, text, th.reset });
         return 1;
     }
-    const sb = @import("widget/status_bar.zig");
+    const footer = @import("widget/footer.zig");
     const mode_pm = s.footer.mode;
-    const sym = sb.modeSymbol(mode_pm);
-    const title = sb.modeTitle(mode_pm);
+    const sym = footer.modeSymbol(mode_pm);
+    const title = footer.modeTitle(mode_pm);
     const show_mode = title.len != 0;
 
     var mode_buf: [96]u8 = undefined;
@@ -695,7 +695,7 @@ pub fn renderFooterLine(w: anytype, in: RenderInputs) !u16 {
 
     // cc footer 纯左对齐快捷键,无右侧 token。
     if (show_mode) {
-        try w.writeAll(sb.modeColor(th, mode_pm));
+        try w.writeAll(footer.modeColor(th, mode_pm));
         try w.writeAll(mode_plain);
         try w.writeAll(th.reset);
     }

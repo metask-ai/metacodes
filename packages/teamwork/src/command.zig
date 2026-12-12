@@ -708,11 +708,15 @@ pub const Proposal = struct {
     }
 
     pub fn start(self: *Proposal, approved: interview.Approved) !*Background {
+        return self.startObserved(approved, null);
+    }
+
+    pub fn startObserved(self: *Proposal, approved: interview.Approved, sink: ?*progress.ObservationSink) !*Background {
         const job = self.job orelse return error.ProposalStarted;
         if (self.draft == null) return error.NotInterviewed;
         const text = try job.arena_state.allocator().dupe(u8, approved.text);
         job.manager_options = self.host.claudeCodeOptions();
-        job.run = try runtime.Run.start(std.heap.c_allocator, self.deps, .{ .text = text, .source = approved.source }, self.cfg, self.options);
+        job.run = try runtime.Run.startObserved(std.heap.c_allocator, self.deps, .{ .text = text, .source = approved.source }, self.cfg, self.options, sink);
         job.thread = try platform.thread.spawn(.full, Background.drive, .{job});
         self.job = null;
         return job;

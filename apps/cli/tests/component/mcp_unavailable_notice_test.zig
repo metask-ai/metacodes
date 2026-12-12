@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const process = @import("platform").process;
@@ -137,7 +138,7 @@ test "L2 a configured MCP server that answered 401 is named, with its remedy, by
     try std.testing.expectEqualStrings("locked", app.mcp_unavailable[0].name);
 
     try app.conversation.appendText(.user, "make a song with locked");
-    var options = cc.session_service.buildRunOptions(app, null);
+    var options = hosted_run.buildRunOptions(app, null);
     options.max_turns = 4;
     var render = core.writer_backend.WriterBackend.initNull();
     const backend = render.backend();
@@ -253,7 +254,7 @@ const NOT_LOADED = "'fresh' (added during this session inside the working direct
 
 fn runSearchAndCall(app: *cc.app_module.App, prompt: []const u8) !void {
     try app.conversation.appendText(.user, prompt);
-    var options = cc.session_service.buildRunOptions(app, null);
+    var options = hosted_run.buildRunOptions(app, null);
     options.max_turns = 4;
     var render = core.writer_backend.WriterBackend.initNull();
     const backend = render.backend();
@@ -400,7 +401,7 @@ test "L2 a stored login that the server does not accept leaves it needing author
     @import("platform").sync.sleepMs(1100);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = ".metacodes/config.json", .data = unrelated });
     try app.conversation.appendText(.user, "again");
-    var options = cc.session_service.buildRunOptions(app, null);
+    var options = hosted_run.buildRunOptions(app, null);
     options.max_turns = 2;
     var render = core.writer_backend.WriterBackend.initNull();
     const backend = render.backend();
