@@ -917,3 +917,78 @@ fn presets_do_not_bleed_effort_onto_overridden_model() {
         Some("high")
     );
 }
+
+#[test]
+fn stored_effort_match_is_byte_exact_on_model_casing() {
+    let expires = 1_000_000 + 3600;
+    let session = json!({
+        "schema_version": 1,
+        "access_token": "sk-unit-stored",
+        "refresh_token": "r",
+        "expires_at": expires,
+        "gateway_url": "https://gw.example/"
+    })
+    .to_string();
+    let auth = r#"{"selected_model":"DeepSeek-V4.1-Flash-1017","reasoning_effort":"high"}"#;
+
+    for use_session in [false, true] {
+        let base = || {
+            let case = Case::new().state_file("auth.json", auth);
+            if use_session {
+                case.state_file("oauth/metask.json", &session)
+            } else {
+                case.env("METASK_API_KEY", "sk-unit-metask")
+            }
+        };
+
+        let mut different_case = base();
+        different_case.flags.model = Some("deepseek-v4.1-flash-1017".into());
+        let route = different_case.chosen().route.expect("different case route");
+        assert_eq!(route.model, "deepseek-v4.1-flash-1017");
+        assert_eq!(route.effort, None, "use_session={use_session}");
+
+        let mut exact_case = base();
+        exact_case.flags.model = Some("DeepSeek-V4.1-Flash-1017".into());
+        let route = exact_case.chosen().route.expect("exact case route");
+        assert_eq!(route.model, "DeepSeek-V4.1-Flash-1017");
+        assert_eq!(
+            route.effort.as_deref(),
+            Some("high"),
+            "use_session={use_session}"
+        );
+    }
+
+    let presets_json = json!({
+        "presets": {
+            "work": {
+                "target": {"kind": "auto_route", "selector": "deepseek/DeepSeek-Pro"},
+                "controls": {"reasoning_effort": {"text": "high"}}
+            }
+        }
+    })
+    .to_string();
+
+    let mut preset_different_case = Case::new()
+        .env("DEEPSEEK_API_KEY", "sk-unit-deepseek-shell")
+        .state_file("config.json", &presets_json);
+    preset_different_case.flags.preset = Some("work".into());
+    preset_different_case.flags.model = Some("deepseek-pro".into());
+    let route = preset_different_case
+        .chosen()
+        .route
+        .expect("preset different case route");
+    assert_eq!(route.model, "deepseek-pro");
+    assert_eq!(route.effort, None);
+
+    let mut preset_exact_case = Case::new()
+        .env("DEEPSEEK_API_KEY", "sk-unit-deepseek-shell")
+        .state_file("config.json", &presets_json);
+    preset_exact_case.flags.preset = Some("work".into());
+    preset_exact_case.flags.model = Some("DeepSeek-Pro".into());
+    let route = preset_exact_case
+        .chosen()
+        .route
+        .expect("preset exact case route");
+    assert_eq!(route.model, "DeepSeek-Pro");
+    assert_eq!(route.effort.as_deref(), Some("high"));
+}

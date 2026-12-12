@@ -290,7 +290,7 @@ fn keeps_stored_effort(
     let Some(stored) = stored_model else {
         return false;
     };
-    explicit.eq_ignore_ascii_case(stored) || picked_model.eq_ignore_ascii_case(stored)
+    explicit == stored || picked_model == stored
 }
 
 pub struct Binder<'a> {
