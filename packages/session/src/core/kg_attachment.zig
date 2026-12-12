@@ -6,6 +6,8 @@ const memdir = @import("metacodes-guard").core.memory.memdir;
 const jev_runtime = @import("metacodes-jev").runtime;
 const Advisor = @import("metacodes-jev").advisor.Advisor;
 const find_repo_root = @import("metacodes-base").util.path.findRepoRoot;
+const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
+const sync = @import("platform").sync;
 
 pub const Options = struct {
     state_root: []const u8,
@@ -22,6 +24,9 @@ pub const Attachment = struct {
     projects_dir: []u8,
     startup: ?*kg_startup.Startup,
     client: ?KgClient = null,
+    worker_mutex: sync.Mutex = .{},
+    workers_requested: bool = false,
+    worker_source: ?KgClient = null,
     summary: []u8 = &.{},
     ready: bool = false,
     memdir_abs: []u8 = &.{},
@@ -70,6 +75,7 @@ pub const Attachment = struct {
     pub fn destroy(self: *Attachment) void {
         const gpa = self.gpa;
         if (self.startup) |startup| startup.cancelAndDestroy();
+        if (self.worker_source) |*client| client.deinit();
         if (self.client) |*client| client.deinit();
         if (self.summary.len > 0) gpa.free(self.summary);
         if (self.memdir_abs.len > 0) gpa.free(self.memdir_abs);
@@ -90,14 +96,45 @@ pub const Attachment = struct {
 
     pub fn settle(self: *Attachment) void {
         const startup = self.startup orelse return;
+        self.worker_mutex.lock();
+        defer self.worker_mutex.unlock();
         self.startup = null;
         const result = startup.finish();
         self.client = result.client;
         self.ready = self.client.?.ready;
+        if (self.workers_requested) self.refreshWorkerSource();
         var outcome = result.outcome;
         self.summary = outcome.summary;
         outcome.summary = &.{};
         outcome.deinit(self.gpa, &self.client.?);
+    }
+
+    pub fn prepareWorkerClients(self: *Attachment) void {
+        self.worker_mutex.lock();
+        defer self.worker_mutex.unlock();
+        self.workers_requested = true;
+        if (self.startup == null) self.refreshWorkerSource();
+    }
+
+    fn refreshWorkerSource(self: *Attachment) void {
+        if (self.worker_source) |*source| source.deinit();
+        self.worker_source = null;
+        const client = self.readyClient() orelse return;
+        self.worker_source = client.cloneForThread(std.heap.c_allocator, self.state_root) catch null;
+    }
+
+    pub fn cloneForWorker(self: *Attachment, abort: *const AbortSignal) ?KgClient {
+        while (!abort.isAborted()) : (sync.sleepMs(10)) {
+            if (!self.worker_mutex.tryLock()) continue;
+            defer self.worker_mutex.unlock();
+            const source = if (self.startup) |startup| source: {
+                if (!startup.settled()) continue;
+                if (!startup.client.ready) return null;
+                break :source &startup.client;
+            } else if (self.worker_source) |*source| source else return null;
+            return source.cloneForThread(std.heap.c_allocator, self.state_root) catch null;
+        }
+        return null;
     }
 
     pub fn memoryIndex(self: *Attachment, workspace_root: []const u8) []u8 {
