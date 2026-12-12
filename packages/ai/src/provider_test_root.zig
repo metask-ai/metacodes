@@ -34,6 +34,7 @@ pub const oauth = @import("provider/oauth.zig");
 pub const api_key_store = @import("provider/api_key_store.zig");
 pub const metask_catalog = @import("provider/metask_catalog.zig");
 pub const metask_ledger = @import("provider/metask_ledger.zig");
+pub const metask_reasoning = @import("provider/metask_reasoning.zig");
 pub const alias = @import("provider/alias.zig");
 pub const request_profile = @import("provider/request_profile.zig");
 pub const chatgpt_claims = @import("provider/chatgpt_claims.zig");

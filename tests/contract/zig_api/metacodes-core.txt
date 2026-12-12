@@ -9044,6 +9044,13 @@ metacodes-core.api_aws_event_stream.readFrame: fn readFrame(reader: *std.Io.Read
 metacodes-core.api_aws_event_stream.encode: fn encode(allocator: std.mem.Allocator, headers: []const [2][]const u8, payload: []const u8) ![]u8
 metacodes-core.api_aws_event_stream.encodeEvent: fn encodeEvent(allocator: std.mem.Allocator, event_type: []const u8, json: []const u8) ![]u8
 metacodes-core.provider_metask_catalog: file
+metacodes-core.provider_metask_catalog.RawReasoning: struct
+metacodes-core.provider_metask_catalog.RawReasoning.present: bool = false
+metacodes-core.provider_metask_catalog.RawReasoning.supported: ?bool = null
+metacodes-core.provider_metask_catalog.RawReasoning.translated: ?bool = null
+metacodes-core.provider_metask_catalog.RawReasoning.efforts: EffortsField = .missing
+metacodes-core.provider_metask_catalog.RawReasoning.default_effort: ?types.ReasoningEffort = null
+metacodes-core.provider_metask_catalog.RawReasoning.disable_supported: bool = false
 metacodes-core.provider_metask_catalog.Model: struct
 metacodes-core.provider_metask_catalog.Model.id: []const u8
 metacodes-core.provider_metask_catalog.Model.display_name: []const u8
@@ -9054,7 +9061,9 @@ metacodes-core.provider_metask_catalog.Model.vision: offer.Tri
 metacodes-core.provider_metask_catalog.Model.messages: offer.Tri = .unknown
 metacodes-core.provider_metask_catalog.Model.chat_completions: offer.Tri = .unknown
 metacodes-core.provider_metask_catalog.Model.efforts: []const []const u8 = &.{}
+metacodes-core.provider_metask_catalog.Model.default_effort: ?[]const u8 = null
 metacodes-core.provider_metask_catalog.Model.thinking_off_or_on: bool = false
+metacodes-core.provider_metask_catalog.Model.raw_reasoning: RawReasoning = .{}
 metacodes-core.provider_metask_catalog.Catalog: struct
 metacodes-core.provider_metask_catalog.Catalog.arena: std.heap.ArenaAllocator
 metacodes-core.provider_metask_catalog.Catalog.models: std.ArrayList(Model)

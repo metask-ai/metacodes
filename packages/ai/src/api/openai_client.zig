@@ -1978,13 +1978,9 @@ pub fn serializeOpenAIResponsesRequestProfiled(
     // models/gpt-6-astra, 2026-10); capping xhigh at high sent a weaker level
     // than the one chosen. Which levels a model takes is its offer's control
     // vocabulary, so the picker never offers one the model refuses.
-    if (overrides.reasoning_effort) |e| if (e.active()) {
-        const effort: []const u8 = switch (e) {
-            .none, .minimal => "minimal", // excluded by active(); the lowest level
-            .low, .medium, .high, .xhigh, .max => e.name(),
-        };
+    if (overrides.reasoning_effort) |e| if (e != .none and e != .minimal) {
         try out.appendSlice(allocator, ",\"reasoning\":{\"effort\":");
-        try util_json.serializeString(effort, &out, allocator);
+        try util_json.serializeString(e.name(), &out, allocator);
         try out.append(allocator, '}');
     };
     // 通用采样参数(同 chat)。
@@ -3568,4 +3564,32 @@ test "issue #437: Mistral models without documented reasoning, and every other d
         defer a.free(want);
         try std.testing.expectEqualStrings(want, got);
     }
+}
+
+test "OpenAI direct and compat fallback omit reasoning fields for minimal while keeping low" {
+    const a = std.testing.allocator;
+    const msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+    };
+    const native = dialect_mod.Resolver.builtin().resolve(.openai, null, "gpt-5");
+
+    const chat_none = try serializeOpenAIRequest(a, "custom-compat-model", &msgs, null, null, .none, null);
+    defer a.free(chat_none);
+    const chat_minimal = try serializeOpenAIRequest(a, "custom-compat-model", &msgs, null, null, .minimal, null);
+    defer a.free(chat_minimal);
+    const chat_low = try serializeOpenAIRequest(a, "custom-compat-model", &msgs, null, null, .low, null);
+    defer a.free(chat_low);
+    try std.testing.expectEqualStrings(chat_none, chat_minimal);
+    try std.testing.expect(std.mem.indexOf(u8, chat_minimal, "\"reasoning_effort\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, chat_low, "\"reasoning_effort\":\"low\"") != null);
+
+    const resp_none = try serializeOpenAIResponsesRequest(a, "gpt-5", &msgs, null, null, .{ .reasoning_effort = .none }, native);
+    defer a.free(resp_none);
+    const resp_minimal = try serializeOpenAIResponsesRequest(a, "gpt-5", &msgs, null, null, .{ .reasoning_effort = .minimal }, native);
+    defer a.free(resp_minimal);
+    const resp_low = try serializeOpenAIResponsesRequest(a, "gpt-5", &msgs, null, null, .{ .reasoning_effort = .low }, native);
+    defer a.free(resp_low);
+    try std.testing.expectEqualStrings(resp_none, resp_minimal);
+    try std.testing.expect(std.mem.indexOf(u8, resp_minimal, "\"reasoning\":") == null);
+    try std.testing.expect(std.mem.indexOf(u8, resp_low, "\"reasoning\":{\"effort\":\"low\"}") != null);
 }
