@@ -164,3 +164,87 @@ fn a_session_id_prefix_resumes_the_stored_session_and_an_unknown_one_stops_the_s
         );
     });
 }
+
+#[test]
+fn resumed_session_restores_goal_status_on_startup_and_slash_resume() {
+    use metacodes_tui::app::run::Pending;
+    use metacodes_tui::app::run::RunOptions;
+    use metacodes_tui::app::run::apply_all;
+    use metacodes_tui::app::run::prepare_state;
+    use metacodes_tui::app::settings::CliPermissions;
+    use metacodes_tui::app::startup::SuggestionGit;
+    use metacodes_tui::kernel::GoalCall;
+    use metacodes_tui::transcript::CellKind;
+
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let provider = MockProvider::start(vec![Step::Text("saved answer".into())]);
+        let options = RunOptions {
+            auto_interval: None,
+            probe_kitty: false,
+            debug_keys: false,
+            verbose: false,
+            state_dir: None,
+            sessions_dir: None,
+            state_root: Some(sandbox.state.clone()),
+            preview: 0,
+            no_theme: true,
+            cli_permissions: CliPermissions::default(),
+            add_dirs: Vec::new(),
+            newline: None,
+        };
+
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.new_session_id = Some(SESSION_ID.into());
+        let mut first = RealKernel::start(cfg, sink).expect("start first");
+        first.run_input("first question").expect("run");
+        let KernelMsg::RunEnded(end) = inbox.wait_for(|m| matches!(m, KernelMsg::RunEnded(_)))
+        else {
+            unreachable!()
+        };
+        assert_eq!(end.outcome, RunOutcome::Completed, "{:#?}", inbox.seen);
+        first
+            .call(&Call::Goal(GoalCall::Set("Ship #1299".into())))
+            .expect("set goal");
+
+        let mut state = prepare_state(&mut first, &options, 100, 30, &mut SuggestionGit::off());
+        assert_eq!(state.goal_status.as_deref(), Some("active"));
+        assert!(
+            !state
+                .transcript
+                .cells()
+                .iter()
+                .any(|c| matches!(c.kind, CellKind::CommandResult | CellKind::ResultDanger))
+        );
+
+        let mut pending = Pending::default();
+        let fx = metacodes_tui::app::submit(&mut state, format!("/resume {SESSION_ID}"));
+        apply_all(&mut state, fx, &mut first, &mut pending);
+        assert_eq!(state.goal_status.as_deref(), Some("active"));
+        let last = state.transcript.cells().last().expect("resumed cell");
+        assert_eq!(last.kind, CellKind::CommandResult);
+        assert_eq!(
+            last.text,
+            "Resumed session (2 messages). Continue by sending a message."
+        );
+        drop(first);
+
+        let (sink, _inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.resume_session_id = Some(SESSION_ID.into());
+        let mut second = RealKernel::start(cfg, sink).expect("resume startup");
+        second
+            .call(&Call::Goal(GoalCall::Set("Ship #1299".into())))
+            .expect("set resumed goal");
+        let state = prepare_state(&mut second, &options, 100, 30, &mut SuggestionGit::off());
+        assert_eq!(state.goal_status.as_deref(), Some("active"));
+        assert!(
+            !state
+                .transcript
+                .cells()
+                .iter()
+                .any(|c| matches!(c.kind, CellKind::CommandResult | CellKind::ResultDanger))
+        );
+    });
+}

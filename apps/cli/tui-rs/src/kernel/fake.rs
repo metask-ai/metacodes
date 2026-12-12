@@ -318,8 +318,12 @@ pub struct FakeKernel {
     pub calls: Vec<super::Call>,
     pub sessions_json: Option<String>,
     pub saved_sessions: std::collections::HashMap<String, Vec<super::event::SavedMessage>>,
+    pub saved_goals: std::collections::HashMap<String, Option<serde_json::Value>>,
+    pub saved_messages: Vec<super::event::SavedMessage>,
+    pub resume_id: Option<String>,
     pub compact_report: Option<super::CompactReport>,
     pub goal: Option<serde_json::Value>,
+    pub refuse_goal: Option<String>,
     pub state_root: Option<std::path::PathBuf>,
     pub json: std::collections::HashMap<super::Slot, Result<String, String>>,
     pub json_queue:
@@ -398,8 +402,12 @@ impl FakeKernel {
             calls: Vec::new(),
             sessions_json: None,
             saved_sessions: std::collections::HashMap::new(),
+            saved_goals: std::collections::HashMap::new(),
+            saved_messages: Vec::new(),
+            resume_id: None,
             compact_report: None,
             goal: None,
+            refuse_goal: None,
             state_root: None,
             json: std::collections::HashMap::new(),
             json_queue: std::collections::HashMap::new(),
@@ -502,6 +510,9 @@ impl FakeKernel {
     fn goal_call(&mut self, call: &super::GoalCall) -> Result<super::Reply, String> {
         use super::GoalAction;
         use super::GoalCall;
+        if let Some(why) = &self.refuse_goal {
+            return Err(why.clone());
+        }
         match call {
             GoalCall::Get => {}
             GoalCall::Set(objective) => {
@@ -774,6 +785,14 @@ impl Kernel for FakeKernel {
         self.tasks_json.clone()
     }
 
+    fn resume_id(&self) -> Option<String> {
+        self.resume_id.clone()
+    }
+
+    fn saved_messages(&mut self) -> Vec<super::event::SavedMessage> {
+        self.saved_messages.clone()
+    }
+
     fn session_info(&self) -> SessionInfo {
         SessionInfo {
             version: env!("METACODES_VERSION").to_string(),
@@ -932,6 +951,9 @@ impl Kernel for FakeKernel {
             Call::Resume(id) => match self.saved_sessions.get(id) {
                 Some(messages) => {
                     self.history = messages.clone();
+                    if let Some(goal) = self.saved_goals.get(id) {
+                        self.goal = goal.clone();
+                    }
                     Ok(Reply::Messages(messages.clone()))
                 }
                 None => Err("InvalidArgument: session_not_found".into()),

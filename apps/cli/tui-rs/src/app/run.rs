@@ -387,7 +387,7 @@ where
     Ok(())
 }
 
-fn prepare_state<K: Kernel>(
+pub fn prepare_state<K: Kernel>(
     kernel: &mut K,
     options: &RunOptions,
     width: u16,
@@ -395,7 +395,8 @@ fn prepare_state<K: Kernel>(
     suggestion: &mut super::startup::SuggestionGit,
 ) -> UiState {
     let mut state = UiState::new(kernel.session_info(), width, height);
-    super::replay(&mut state, &kernel.saved_messages());
+    let saved = kernel.saved_messages();
+    super::replay(&mut state, &saved);
     let history_path = options
         .state_root
         .as_ref()
@@ -462,7 +463,13 @@ fn prepare_state<K: Kernel>(
     if super::startup::starts_unconfigured(&state) {
         super::startup::push_first_start_notice(&mut state);
     }
-    let resumed = !kernel.saved_messages().is_empty();
+    let resumed = !saved.is_empty() || kernel.resume_id().is_some();
+    if resumed
+        && let Ok(crate::kernel::Reply::Json(json)) =
+            kernel.call(&crate::kernel::Call::Goal(crate::kernel::GoalCall::Get))
+    {
+        state.goal_status = super::goal::decode(&json).map(|g| g.status);
+    }
     if let Some(out) = suggestion.take(super::startup::SUGGESTION_WAIT)
         && !resumed
     {

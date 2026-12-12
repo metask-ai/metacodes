@@ -30,6 +30,9 @@ pub enum Ask {
     Goal(GoalCall),
     GoalRun(u32),
     GoalContinue,
+    GoalRefresh {
+        epoch: u64,
+    },
     Skill {
         name: String,
         run: crate::kernel::SkillRun,
@@ -66,6 +69,7 @@ impl Ask {
             Ask::Goal(goal) => Call::Goal(goal.clone()),
             Ask::GoalRun(_) => Call::Goal(GoalCall::Get),
             Ask::GoalContinue => Call::GoalContinue,
+            Ask::GoalRefresh { .. } => Call::Goal(GoalCall::Get),
             Ask::Skill { run, .. } => Call::RunSkill(run.clone()),
             Ask::LoopStatus => Call::Goal(GoalCall::Get),
             Ask::TeamworkInterview(request) => Call::TeamworkInterview(request.clone()),
@@ -495,6 +499,14 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 Vec::new()
             }
         },
+        Ask::GoalRefresh { epoch } => {
+            if epoch == state.session_epoch
+                && let Ok(Reply::Json(json)) = outcome
+            {
+                state.goal_status = super::goal::decode(&json).map(|g| g.status);
+            }
+            Vec::new()
+        }
     }
 }
 
