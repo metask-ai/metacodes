@@ -4296,10 +4296,10 @@ fn printModelHelp() void {
 pub fn stageModelsPickerEffort(app: *app_mod.App, model_idx: usize, effort_sel: usize) void {
     const entries = app.api_client.catalog.entries.items;
     if (model_idx >= entries.len) return;
-    const levels = entries[model_idx].reasoningLevels();
-    const efforts = levels.slice();
-    app.models_picker_chosen_effort = if (efforts.len > 0)
-        .{ .set = efforts[@min(effort_sel, efforts.len - 1)] }
+    const choices = entries[model_idx].menuReasoningChoices();
+    const items = choices.slice();
+    app.models_picker_chosen_effort = if (items[@min(effort_sel, items.len - 1)].effort) |effort|
+        .{ .set = effort }
     else
         .clear;
 }
@@ -4307,7 +4307,7 @@ pub fn stageModelsPickerEffort(app: *app_mod.App, model_idx: usize, effort_sel: 
 fn reasoningOptionCount(app: *const app_mod.App) usize {
     const idx = app.models_picker_model_index orelse return 0;
     if (idx >= app.api_client.catalog.entries.items.len) return 0;
-    return app.api_client.catalog.entries.items[idx].reasoningLevels().len;
+    return app.api_client.catalog.entries.items[idx].menuReasoningChoices().len;
 }
 
 fn switchModel(

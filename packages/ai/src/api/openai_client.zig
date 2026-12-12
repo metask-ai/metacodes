@@ -280,6 +280,7 @@ pub const OpenAIClient = struct {
         var dialect = self.dialect_resolver.resolve(.openai, self.declared_dialect.vendorFor(self.model, model), model);
         const from_catalog: ?bool = if (self.catalog) |*catalog| catalog.imageInputFor(model) else null;
         dialect.declareImageInput(self.host_capabilities.imageInputFor(model), from_catalog);
+        if (self.catalog) |*catalog| dialect.declareThinkingSwitch(catalog.thinkingSwitchFor(model));
         return dialect;
     }
 

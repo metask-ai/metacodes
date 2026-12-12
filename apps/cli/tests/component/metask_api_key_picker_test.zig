@@ -1002,7 +1002,7 @@ test "L2 Finding 2 confirmed switch: staged effort pick and zero-choice clear ap
 
     try app.setReasoningEffort(.high);
     app.persistLoginSelection();
-    cc.repl_loop.stageModelsPickerEffort(app, 0, 1);
+    cc.repl_loop.stageModelsPickerEffort(app, 0, 2);
     try cc.repl_loop.handleModel(app, allocator, "use hy4-flash");
     try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .low), app.config.reasoning_effort);
@@ -1027,7 +1027,7 @@ test "L2 Finding 2 confirmed switch: staged effort pick and zero-choice clear ap
     try app.api_client.catalog.loadFromModelsListJson(
         \\{"object":"list","data":[{"id":"proxy-only-model","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"translated":true,"efforts":["low","high"],"disable":{"supported":true}}}}]}
     );
-    cc.repl_loop.stageModelsPickerEffort(app, 0, 1);
+    cc.repl_loop.stageModelsPickerEffort(app, 0, 2);
     try cc.repl_loop.handleModel(app, allocator, "use proxy-only-model");
     try std.testing.expectEqualStrings("proxy-only-model", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .low), app.config.reasoning_effort);

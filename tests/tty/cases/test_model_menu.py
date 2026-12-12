@@ -317,11 +317,8 @@ def test_tty_models_selects_api_key_then_model_and_answers_with_selected_key(bin
     if _ModelsTwoStepMock.message_models[-1:] != [DEV_MODEL]:
         raise AssertionError(f"/v1/messages 未使用选中的模型: {_ModelsTwoStepMock.message_models!r}")
     body = _ModelsTwoStepMock.message_bodies[-1]
-    parsed = json.loads(body)
-    if parsed.get("thinking") != {"type": "disabled"} or "output_config" in parsed:
-        raise AssertionError(
-            f"reasoning=none on Metask /v1/messages must send thinking.type=disabled without output_config: {body!r}"
-        )
+    if '"output_config"' in body or '"thinking"' in body:
+        raise AssertionError(f"reasoning=none 时 /v1/messages 不应带 thinking/output_config: {body!r}")
 
 
 def test_tty_models_with_a_plain_api_key_is_not_offered(bin_path):
@@ -350,3 +347,129 @@ def test_tty_models_with_a_plain_api_key_is_not_offered(bin_path):
         raise AssertionError(f"account key endpoint was asked with an API key: {_ModelsTwoStepMock.key_auths!r}")
     if not _ModelsTwoStepMock.model_auths:
         raise AssertionError("startup did not probe /v1/models")
+
+
+def test_tty_models_default_omits_reasoning_and_explicit_off_sends_disabled(bin_path):
+    class _SwitchableMock(http.server.BaseHTTPRequestHandler):
+        message_bodies = []
+        lock = threading.Lock()
+
+        def log_message(self, fmt, *args):  # noqa: D401
+            return
+
+        def _send_json(self, obj):
+            body = json.dumps(obj).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):  # noqa: N802
+            if self.path == "/api/v1/keys?page=1&page_size=100":
+                self._send_json({
+                    "code": 0,
+                    "message": "success",
+                    "data": {"items": [{"id": 1, "name": "Switch key", "key": KEY_DEV, "status": "active"}]},
+                })
+                return
+            if self.path == "/v1/models":
+                self._send_json({
+                    "data": [
+                        {
+                            "id": "hy4-flash",
+                            "max_tokens": 8192,
+                            "max_input_tokens": 200000,
+                            "capabilities": {
+                                "endpoints": {"messages": {"supported": True}},
+                                "reasoning": {
+                                    "supported": True,
+                                    "translated": True,
+                                    "disable": {"supported": True},
+                                    "efforts": ["low", "high"],
+                                },
+                            },
+                        },
+                    ],
+                })
+                return
+            self.send_error(404)
+
+        def do_POST(self):  # noqa: N802
+            if self.path != "/v1/messages":
+                self.send_error(404)
+                return
+            length = int(self.headers.get("content-length", "0") or "0")
+            body = self.rfile.read(length).decode("utf-8", "replace")
+            with self.lock:
+                self.message_bodies.append(json.loads(body))
+                reply_num = len(self.message_bodies)
+            sse = (
+                f'data: {{"type":"message_start","message":{{"id":"msg_sw_{reply_num}","type":"message","role":"assistant","model":"hy4-flash","content":[],"stop_reason":null,"stop_sequence":null,"usage":{{"input_tokens":1,"output_tokens":1}}}}}}\n\n'
+                'data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n'
+                f'data: {{"type":"content_block_delta","index":0,"delta":{{"type":"text_delta","text":"switchable-reply-{reply_num}"}}}}\n\n'
+                'data: {"type":"content_block_stop","index":0}\n\n'
+                'data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":2}}\n\n'
+                'data: {"type":"message_stop"}\n\n'
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(sse)))
+            self.end_headers()
+            self.wfile.write(sse)
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _SwitchableMock)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base_url = f"http://127.0.0.1:{server.server_port}/v1/messages"
+    try:
+        run(
+            bin_path,
+            [
+                READY,
+                "type:/models",
+                wait_for("Switch key"),
+                "key:enter",
+                wait_for("hy4-flash"),
+                "key:enter",
+                wait_for("Reasoning effort"),
+                "key:enter",
+                READY,
+                "type:first",
+                "key:enter",
+                wait_for("switchable-reply-1"),
+            ],
+            base_url=base_url,
+            env={"METACODES_NO_PROBE": None, "METACODE_API_KEYS_URL": _keys_endpoint(base_url)},
+            startup_drain=1.2,
+            per_key_drain=0.08,
+        )
+        run(
+            bin_path,
+            [
+                READY,
+                "type:/models",
+                wait_for("Switch key"),
+                "key:enter",
+                wait_for("hy4-flash"),
+                "key:enter",
+                wait_for("Reasoning effort"),
+                "key:down",
+                "key:enter",
+                READY,
+                "type:second",
+                "key:enter",
+                wait_for("switchable-reply-2"),
+            ],
+            base_url=base_url,
+            env={"METACODES_NO_PROBE": None, "METACODE_API_KEYS_URL": _keys_endpoint(base_url)},
+            startup_drain=1.2,
+            per_key_drain=0.08,
+        )
+    finally:
+        server.shutdown()
+
+    assert len(_SwitchableMock.message_bodies) == 2, _SwitchableMock.message_bodies
+    first = _SwitchableMock.message_bodies[0]
+    assert "thinking" not in first and "output_config" not in first, first
+    second = _SwitchableMock.message_bodies[1]
+    assert second.get("thinking") == {"type": "disabled"} and "output_config" not in second, second

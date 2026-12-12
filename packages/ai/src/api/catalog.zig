@@ -67,10 +67,43 @@ pub const Catalog = struct {
             return (self.reasoning_mask & reasoningBit(effort)) != 0;
         }
 
+        pub const MenuChoice = struct {
+            effort: ?types.ReasoningEffort,
+            label: []const u8,
+        };
+
+        pub const MenuChoices = struct {
+            buffer: [8]MenuChoice = undefined,
+            len: usize = 0,
+
+            pub fn slice(self: *const MenuChoices) []const MenuChoice {
+                return self.buffer[0..self.len];
+            }
+        };
+
         pub fn reasoningLevels(self: Entry) ReasoningLevels {
             var levels: ReasoningLevels = .{ .buffer = undefined, .len = 0 };
             levels.len = reasoningOptions(self.reasoning_mask, &levels.buffer).len;
             return levels;
+        }
+
+        pub fn menuReasoningChoices(self: Entry) MenuChoices {
+            const can_disable = self.thinking_switch == .off_or_levels or self.thinking_switch == .off_or_on;
+            var out: MenuChoices = .{};
+            out.buffer[0] = .{ .effort = null, .label = if (can_disable) "default" else "none" };
+            out.len = 1;
+            if (self.thinking_switch == .unsupported) return out;
+            const levels = self.reasoningLevels();
+            for (levels.slice()) |effort| {
+                if (effort == .none) {
+                    if (!can_disable) continue;
+                    out.buffer[out.len] = .{ .effort = .none, .label = "off" };
+                } else {
+                    out.buffer[out.len] = .{ .effort = effort, .label = effortLabel(self.effort_vocabulary, effort) };
+                }
+                out.len += 1;
+            }
+            return out;
         }
     };
 
@@ -147,7 +180,12 @@ pub const Catalog = struct {
             const effort_vocabulary = if (gateway) |g| g.vocabulary else if (caps) |c| effortBlockVocabulary(c) else .neutral;
             const image_input = extractImageInput(obj);
             const messages = extractMessagesEndpoint(obj);
-            const thinking_switch = if (gateway) |g| g.thinking_switch else .family;
+            const thinking_switch: model_adapter.ThinkingSwitch = if (gateway) |g|
+                g.thinking_switch
+            else if ((reasoning_mask & ~none_withheld) == 0)
+                .unsupported
+            else
+                .family;
 
             const id_owned = try self.allocator.dupe(u8, id);
             errdefer self.allocator.free(id_owned);
@@ -350,6 +388,9 @@ fn gatewayReasoning(arena: std.mem.Allocator, caps: []const u8) ?GatewayReasonin
     if (parsed != .object) return null;
     const raw = metask_reasoning.parseRawReasoning(parsed.object);
     if (!raw.present) return null;
+    if (raw.supported != true or raw.translated != true) {
+        return .{ .mask = none_withheld, .vocabulary = .neutral, .thinking_switch = .unsupported };
+    }
     const eval = metask_reasoning.evaluate(raw, null, .anthropic_messages);
     if (!eval.visible) return .{ .mask = none_withheld, .vocabulary = .neutral, .thinking_switch = .family };
     return switch (raw.efforts) {
@@ -848,12 +889,16 @@ test "a gateway model that names no level is offered off and on only where the c
     try std.testing.expectEqual(model_adapter.ThinkingSwitch.off_or_levels, missing_efforts.thinking_switch);
     try std.testing.expectEqual(EffortVocabulary.on_off, missing_efforts.effort_vocabulary);
     try std.testing.expectEqualStrings("off", effortLabel(missing_efforts.effort_vocabulary, .none));
-    for (catalog.entries.items[3..5]) |unswitched| {
-        try std.testing.expectEqual(@as(usize, 0), reasoningOptions(unswitched.reasoning_mask, &buf).len);
-        try std.testing.expectEqual(model_adapter.ThinkingSwitch.family, unswitched.thinking_switch);
-        try std.testing.expectEqual(EffortVocabulary.neutral, unswitched.effort_vocabulary);
-        try std.testing.expectEqualStrings("none", effortLabel(unswitched.effort_vocabulary, .none));
-    }
+    const always_on = catalog.entries.items[3];
+    try std.testing.expectEqual(@as(usize, 0), reasoningOptions(always_on.reasoning_mask, &buf).len);
+    try std.testing.expectEqual(model_adapter.ThinkingSwitch.family, always_on.thinking_switch);
+    try std.testing.expectEqual(EffortVocabulary.neutral, always_on.effort_vocabulary);
+    try std.testing.expectEqualStrings("none", effortLabel(always_on.effort_vocabulary, .none));
+    const untranslated = catalog.entries.items[4];
+    try std.testing.expectEqual(@as(usize, 0), reasoningOptions(untranslated.reasoning_mask, &buf).len);
+    try std.testing.expectEqual(model_adapter.ThinkingSwitch.unsupported, untranslated.thinking_switch);
+    try std.testing.expectEqual(EffortVocabulary.neutral, untranslated.effort_vocabulary);
+    try std.testing.expectEqualStrings("none", effortLabel(untranslated.effort_vocabulary, .none));
     const effort_block = catalog.entries.items[5];
     try std.testing.expectEqualSlices(types.ReasoningEffort, &.{ .none, .high, .xhigh }, reasoningOptions(effort_block.reasoning_mask, &buf));
     try std.testing.expectEqual(model_adapter.ThinkingSwitch.family, effort_block.thinking_switch);
@@ -889,6 +934,7 @@ test "Catalog gateway reasoning includes minimal, preserves max, requires transl
     try std.testing.expectEqual(model_adapter.ThinkingSwitch.off_or_on, catalog.entries.items[1].thinking_switch);
     try std.testing.expectEqual(none_withheld, catalog.entries.items[2].reasoning_mask);
     try std.testing.expectEqual(@as(usize, 0), reasoningOptions(catalog.entries.items[2].reasoning_mask, &buf).len);
+    try std.testing.expectEqual(model_adapter.ThinkingSwitch.unsupported, catalog.entries.items[2].thinking_switch);
     try std.testing.expectEqual(types.ReasoningEffort.medium, switched_on_level);
 }
 
@@ -921,4 +967,58 @@ test "Catalog non-Metask effortBlockMask ignores minimal-only entry" {
     );
     var buf: ReasoningOptions = undefined;
     try std.testing.expectEqual(@as(usize, 0), reasoningOptions(catalog.entries.items[0].reasoning_mask, &buf).len);
+}
+
+test "Catalog.Entry.menuReasoningChoices puts default null first and offers off only when disable is supported" {
+    var catalog = Catalog.init(std.testing.allocator);
+    defer catalog.deinit();
+    try catalog.loadFromModelsListJson(
+        \\{"data":[
+        \\ {"id":"untranslated","capabilities":{"reasoning":{"supported":true,"translated":false,"disable":{"supported":true},"efforts":["low","high"]}}},
+        \\ {"id":"no-caps","max_tokens":4096},
+        \\ {"id":"always-on","capabilities":{"reasoning":{"supported":true,"translated":true,"disable":{"supported":false},"efforts":[]}}},
+        \\ {"id":"legacy-effort","capabilities":{"effort":{"low":{"supported":true},"medium":{"supported":true},"high":{"supported":true}}}},
+        \\ {"id":"switch-levels","capabilities":{"reasoning":{"supported":true,"translated":true,"disable":{"supported":true},"efforts":["low","high"]}}},
+        \\ {"id":"switch-only","capabilities":{"reasoning":{"supported":true,"translated":true,"disable":{"supported":true},"efforts":[]}}},
+        \\ {"id":"missing-efforts-disable","capabilities":{"reasoning":{"supported":true,"translated":true,"disable":{"supported":true}}}}
+        \\]}
+    );
+
+    inline for (.{ 0, 1, 2 }) |idx| {
+        const c = catalog.entries.items[idx].menuReasoningChoices();
+        try std.testing.expectEqual(@as(usize, 1), c.len);
+        try std.testing.expectEqual(@as(?types.ReasoningEffort, null), c.slice()[0].effort);
+        try std.testing.expectEqualStrings("none", c.slice()[0].label);
+    }
+
+    const legacy = catalog.entries.items[3].menuReasoningChoices();
+    try std.testing.expectEqual(@as(usize, 4), legacy.len);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), legacy.slice()[0].effort);
+    try std.testing.expectEqualStrings("none", legacy.slice()[0].label);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .low), legacy.slice()[1].effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .medium), legacy.slice()[2].effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .high), legacy.slice()[3].effort);
+
+    const switch_levels = catalog.entries.items[4].menuReasoningChoices();
+    try std.testing.expectEqual(@as(usize, 4), switch_levels.len);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), switch_levels.slice()[0].effort);
+    try std.testing.expectEqualStrings("default", switch_levels.slice()[0].label);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .none), switch_levels.slice()[1].effort);
+    try std.testing.expectEqualStrings("off", switch_levels.slice()[1].label);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .low), switch_levels.slice()[2].effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .high), switch_levels.slice()[3].effort);
+
+    const switch_only = catalog.entries.items[5].menuReasoningChoices();
+    try std.testing.expectEqual(@as(usize, 3), switch_only.len);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), switch_only.slice()[0].effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .none), switch_only.slice()[1].effort);
+    try std.testing.expectEqualStrings("off", switch_only.slice()[1].label);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .medium), switch_only.slice()[2].effort);
+    try std.testing.expectEqualStrings("on", switch_only.slice()[2].label);
+
+    const missing_efforts = catalog.entries.items[6].menuReasoningChoices();
+    try std.testing.expectEqual(@as(usize, 2), missing_efforts.len);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), missing_efforts.slice()[0].effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .none), missing_efforts.slice()[1].effort);
+    try std.testing.expectEqualStrings("off", missing_efforts.slice()[1].label);
 }

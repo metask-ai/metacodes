@@ -492,3 +492,125 @@ test "L2 Metask dialect: non-Metask direct providers keep their existing dialect
         try std.testing.expectEqual(c.vendor, route.dialect.bound().?);
     }
 }
+
+fn sendAnthropicTurn(client: *cc.client_mod.Client, server: *harness.MockServer, index: usize) !harness.CapturedRequest {
+    const messages = [_]cc.types_mod.ApiMessage{.{
+        .role = .user,
+        .content = &[_]cc.types_mod.ApiContent{.{ .text = "ping" }},
+    }};
+    var resp = try client.sendMessageStream(&messages, null, null);
+    defer resp.deinit();
+    while (true) {
+        const maybe = resp.next() catch break;
+        const event = maybe orelse break;
+        switch (event) {
+            .text => |t| client.allocator.free(t),
+            else => {},
+        }
+        if (resp.done) break;
+    }
+    return server.requestAt(index) orelse error.NoRequestCaptured;
+}
+
+fn sendOpenAIChatTurn(client: *cc.api_openai.OpenAIClient, server: *harness.MockServer, index: usize) !harness.CapturedRequest {
+    const messages = [_]cc.types_mod.ApiMessage{.{
+        .role = .user,
+        .content = &[_]cc.types_mod.ApiContent{.{ .text = "ping" }},
+    }};
+    var resp = try client.provider().sendStream(&messages, null, null, null, null, null, "");
+    defer resp.deinit();
+    while (true) {
+        const maybe = resp.next() catch break;
+        const event = maybe orelse break;
+        switch (event) {
+            .text => |t| client.allocator.free(t),
+            .done => break,
+            else => {},
+        }
+    }
+    return server.requestAt(index) orelse error.NoRequestCaptured;
+}
+
+test "L2 Metask dialect: catalog untranslated or unsupported models omit reasoning fields on both wires while translated and unknown keep disable" {
+    const a = std.testing.allocator;
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+
+    const catalog_json =
+        \\{"object":"list","data":[
+        \\ {"id":"gemini-3.8-flash","max_tokens":65536,"capabilities":{"reasoning":{"supported":true,"translated":false,"disable":{"supported":true},"efforts":["low","high"]}}},
+        \\ {"id":"non-reasoning-model","max_tokens":16384,"capabilities":{"reasoning":{"supported":false,"translated":true,"efforts":[]}}},
+        \\ {"id":"hy4-flash","max_tokens":65536,"capabilities":{"reasoning":{"supported":true,"translated":true,"disable":{"supported":true},"efforts":["low","high"]}}}
+        \\]}
+    ;
+
+    var msg_responses = [_][]const u8{ANTHROPIC_END_TURN_SSE} ** 6;
+    var msg_server = try harness.MockServer.startCassette(&msg_responses, 0);
+    defer msg_server.stop();
+    const msg_url = try msg_server.urlOwned(a);
+    defer a.free(msg_url);
+
+    var msg_client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), FAKE_KEY, "gemini-3.8-flash", msg_url);
+    defer msg_client.deinit();
+    msg_client.declared_dialect = .{ .route = .metask };
+    try msg_client.catalog.loadFromModelsListJson(catalog_json);
+
+    const suppressed_cases = [_]struct { model: []const u8, effort: cc.types_mod.ReasoningEffort }{
+        .{ .model = "gemini-3.8-flash", .effort = .none },
+        .{ .model = "gemini-3.8-flash", .effort = .high },
+        .{ .model = "non-reasoning-model", .effort = .none },
+        .{ .model = "non-reasoning-model", .effort = .high },
+    };
+    for (suppressed_cases, 0..) |case, idx| {
+        msg_client.model = case.model;
+        msg_client.reasoning_effort = case.effort;
+        const req = try sendAnthropicTurn(&msg_client, msg_server, idx);
+        try std.testing.expect(req.jsonField("thinking") == null);
+        try std.testing.expect(req.jsonField("output_config") == null);
+    }
+
+    msg_client.model = "hy4-flash";
+    msg_client.reasoning_effort = .none;
+    const translated_msg = try sendAnthropicTurn(&msg_client, msg_server, 4);
+    try std.testing.expectEqualStrings("{\"type\":\"disabled\"}", translated_msg.jsonField("thinking") orelse "");
+    try std.testing.expect(translated_msg.jsonField("output_config") == null);
+
+    msg_client.model = "unlisted-model";
+    msg_client.reasoning_effort = .none;
+    const unknown_msg = try sendAnthropicTurn(&msg_client, msg_server, 5);
+    try std.testing.expectEqualStrings("{\"type\":\"disabled\"}", unknown_msg.jsonField("thinking") orelse "");
+    try std.testing.expect(unknown_msg.jsonField("output_config") == null);
+
+    var chat_responses = [_][]const u8{OPENAI_END_TURN_SSE} ** 6;
+    var chat_server = try harness.MockServer.startCassette(&chat_responses, 0);
+    defer chat_server.stop();
+    const chat_msg_url = try chat_server.urlOwned(a);
+    defer a.free(chat_msg_url);
+    const origin = chat_msg_url[0 .. chat_msg_url.len - "/v1/messages".len];
+    const chat_url = try std.fmt.allocPrint(a, "{s}/v1/chat/completions", .{origin});
+    defer a.free(chat_url);
+
+    var chat_client = cc.api_openai.OpenAIClient.init(a, io_rt.io(), FAKE_KEY, "gemini-3.8-flash", chat_url);
+    defer chat_client.deinit();
+    chat_client.declared_dialect = .{ .route = .metask };
+    chat_client.catalog = try msg_client.catalog.clone(a);
+
+    for (suppressed_cases, 0..) |case, idx| {
+        chat_client.model = case.model;
+        try chat_client.provider().setReasoningEffort(case.effort);
+        const req = try sendOpenAIChatTurn(&chat_client, chat_server, idx);
+        try std.testing.expect(req.jsonField("reasoning_effort") == null);
+    }
+
+    chat_client.model = "hy4-flash";
+    try chat_client.provider().setReasoningEffort(.none);
+    const translated_chat = try sendOpenAIChatTurn(&chat_client, chat_server, 4);
+    try std.testing.expectEqualStrings("\"none\"", translated_chat.jsonField("reasoning_effort") orelse "");
+
+    var no_cat_client = cc.api_openai.OpenAIClient.init(a, io_rt.io(), FAKE_KEY, "unlisted-model", chat_url);
+    defer no_cat_client.deinit();
+    no_cat_client.declared_dialect = .{ .route = .metask };
+    try no_cat_client.provider().setReasoningEffort(.none);
+    const unknown_chat = try sendOpenAIChatTurn(&no_cat_client, chat_server, 5);
+    try std.testing.expectEqualStrings("\"none\"", unknown_chat.jsonField("reasoning_effort") orelse "");
+}

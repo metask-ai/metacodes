@@ -87,7 +87,7 @@ fn serializeThinking(ctx: *anyopaque, p: ModelProfile, effort: ?ReasoningEffort,
     _ = ctx;
     const e = effort orelse return;
     if (e == .none or e == .minimal) {
-        if (p.thinking_switch != .family) try out.appendSlice(a, ",\"thinking\":{\"type\":\"disabled\"}");
+        if (p.thinking_switch == .off_or_levels or p.thinking_switch == .off_or_on) try out.appendSlice(a, ",\"thinking\":{\"type\":\"disabled\"}");
         return;
     }
     if (p.thinking_switch == .off_or_on) {
