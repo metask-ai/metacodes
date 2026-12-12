@@ -612,6 +612,10 @@ pub const TuiBackend = struct {
         }
     }
 
+    pub fn hasDraft(self: *const TuiBackend) bool {
+        return if (self.draft) |d| d.view().len > 0 else false;
+    }
+
     /// 回复结束:停 watcher(若还在),草稿交回 unsent_draft(交不回就释放)。持有 backend 的一方
     /// defer 调它,任何出口都走得到。
     /// 出错返回时 defer 先跑这里、后离开生成阶段,所以释放前先撤掉 region 上的投影(持锁)。
@@ -643,7 +647,7 @@ pub const TuiBackend = struct {
     /// 统一的终端接管骨架(三套 UI 请求曾各写一遍,现合一)。
     /// 顺序铁律:① stopInput(主线程接管 fd0,此刻不持锁)② enterExclusiveOverlay(持渲染锁+擦固定区)
     /// ③ 调 body(独占 fd0 跑对话框,绝不碰 region 渲染方法——非递归 mutex 自死锁)
-    /// ④ defer exitExclusiveOverlay(重画固定区+退锁)+ startInput(重启 watcher)。
+    /// ④ defer startInput(重启 watcher)+ exitExclusiveOverlay(重画固定区+退锁)。
     /// body 收到 fd(stdin)+ theme + allocator,返回 R。非 tty/无 app → 返回 null(调用方兜底)。
     fn withTerminalTakeover(
         self: *TuiBackend,
@@ -661,8 +665,8 @@ pub const TuiBackend = struct {
         self.stopInput();
         self.region.enterExclusiveOverlay(.main);
         defer {
-            self.region.exitExclusiveOverlay(app);
             self.startInput(fd, app, a) catch {};
+            self.region.exitExclusiveOverlay(app);
         }
         return body(fd, th, a);
     }
@@ -699,8 +703,8 @@ pub const TuiBackend = struct {
         self.stopInput();
         self.region.enterExclusiveOverlay(.main);
         defer {
-            self.region.exitExclusiveOverlay(app);
             if (snap.alloc) |a| self.startInput(fd, app, a) catch {};
+            self.region.exitExclusiveOverlay(app);
         }
         var answers: std.ArrayList(sdk.protocol.Answer) = .empty;
         try ask_dialog.runAnswers(arena, th, fd, questions, &answers, self.region.cols);

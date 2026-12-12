@@ -1330,8 +1330,8 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     if (gen_region) |r| r.enterGenerating(app, host.msg_queue);
     defer if (gen_region) |r| leaveGenerationRegion(app, r);
     if (host.tty) terminal_title.setFromApp(app, .working);
-    const gen_raw_orig = if (host.tty) input.enterRawMode(host.stdin_fd) else null;
-    defer if (gen_raw_orig) |o| input.restoreMode(host.stdin_fd, o);
+    const gen_raw_orig = if (host.tty) enterTurnRaw(host.stdin_fd, host.unsent_draft) else null;
+    defer if (gen_raw_orig) |o| restoreTurnRaw(host.stdin_fd, o, host.unsent_draft);
     var tui_be: ?tui_backend_mod.TuiBackend = if (gen_region) |r| turnBackend(host, r) else null;
     defer if (tui_be) |*tb| tb.deinit();
     followMcpConfiguration(host);
@@ -1389,7 +1389,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
         if (tui_be) |*tb| tb.stopInput();
         if (gen_region) |r| leaveGenerationRegion(app, r);
         if (host.tty) terminal_title.setFromApp(app, .idle);
-        if (host.tty) drainStdin(host.stdin_fd);
+        if (host.tty) finishTurnInput(host.stdin_fd, &tui_be);
         printAbandonedNotice(host);
         cmd_output.print("\x1b[31mError: {s}\x1b[0m\n", .{@errorName(err)});
         if (err == error.Refused) {
@@ -1401,7 +1401,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     if (tui_be) |*tb| tb.stopInput();
     if (gen_region) |r| leaveGenerationRegion(app, r);
     if (host.tty) terminal_title.setFromApp(app, .idle);
-    if (host.tty) drainStdin(host.stdin_fd);
+    if (host.tty) finishTurnInput(host.stdin_fd, &tui_be);
     app.abort.reset();
 
     printAbandonedNotice(host);
@@ -1693,6 +1693,40 @@ fn applyLoopAbi(host: *const TurnHost, command: loop_control.Command) void {
 /// would block on, holding the next prompt until a printable key.
 fn drainStdin(fd: c_int) void {
     platform_term.discardPendingInput(fd);
+}
+
+fn keepPendingInput(fd: c_int, has_draft: bool) bool {
+    platform_term.dropSilentInput(fd);
+    if (has_draft) return true;
+    while (true) {
+        const rc = platform_term.waitReadable(fd, 0);
+        if (rc < 0 and input.retryInterruptedRead(fd)) continue;
+        if (rc <= 0) return false;
+        if (@import("builtin").os.tag != .windows) return true;
+        platform_term.dropSilentInput(fd);
+        const recheck = platform_term.waitReadable(fd, 0);
+        if (recheck < 0 and input.retryInterruptedRead(fd)) continue;
+        return recheck > 0;
+    }
+}
+
+fn enterTurnRaw(fd: c_int, unsent_draft: *const ?input.LineEditor) ?platform_term.SavedMode {
+    return if (keepPendingInput(fd, unsent_draft.* != null))
+        input.enterRawModeKeepingInput(fd)
+    else
+        input.enterRawMode(fd);
+}
+
+fn restoreTurnRaw(fd: c_int, saved: platform_term.SavedMode, unsent_draft: *const ?input.LineEditor) void {
+    if (keepPendingInput(fd, unsent_draft.* != null))
+        input.restoreModeKeepingInput(fd, saved)
+    else
+        input.restoreMode(fd, saved);
+}
+
+fn finishTurnInput(fd: c_int, tui_be: *?tui_backend_mod.TuiBackend) void {
+    const has_draft = if (tui_be.*) |*tb| tb.hasDraft() else false;
+    if (!keepPendingInput(fd, has_draft)) drainStdin(fd);
 }
 
 /// 非 tty / 管道模式下的朴素逐字节行读（保留 M0 行为）。
@@ -2189,7 +2223,7 @@ fn readLineRaw(
     unsent_draft: *?input.LineEditor,
     idle_session: ?*abi_session.Session,
 ) ![]u8 {
-    const orig = input.enterRawMode(fd) orelse {
+    const orig = enterTurnRaw(fd, unsent_draft) orelse {
         // 无法进 raw mode：退化
         return readLineBuffered(allocator, fd);
     };
@@ -6353,4 +6387,275 @@ test "/loop command parser covers user input command surface" {
     try std.testing.expectEqual(@as(std.meta.Tag(LoopCommand), .invalid), std.meta.activeTag(parseLoopCommand("on 0")));
     try std.testing.expectEqual(@as(std.meta.Tag(LoopCommand), .invalid), std.meta.activeTag(parseLoopCommand("on nope")));
     try std.testing.expectEqual(@as(std.meta.Tag(LoopCommand), .invalid), std.meta.activeTag(parseLoopCommand("forever")));
+}
+
+test "turn-end handoff preserves text+Enter and gives Esc and Ctrl+C prompt semantics without cancelling agents (#1364)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Pty = struct {
+        master: c_int,
+        slave: c_int,
+        done: std.atomic.Value(bool) = .init(false),
+        drainer: ?std.Thread = null,
+
+        extern "c" fn posix_openpt(oflag: std.c.O) c_int;
+        extern "c" fn grantpt(fd: c_int) c_int;
+        extern "c" fn unlockpt(fd: c_int) c_int;
+        extern "c" fn ptsname(fd: c_int) ?[*:0]const u8;
+
+        fn open() !*@This() {
+            const master = posix_openpt(.{ .ACCMODE = .RDWR, .NOCTTY = true });
+            if (master < 0) return error.SkipZigTest;
+            errdefer _ = std.c.close(master);
+            if (grantpt(master) != 0 or unlockpt(master) != 0) return error.SkipZigTest;
+            const name = ptsname(master) orelse return error.SkipZigTest;
+            const slave = pfs.openZ(std.mem.span(name), .{ .ACCMODE = .RDWR, .NOCTTY = true }, 0) catch return error.SkipZigTest;
+            errdefer _ = std.c.close(slave);
+            const self = try std.testing.allocator.create(@This());
+            errdefer std.testing.allocator.destroy(self);
+            self.* = .{ .master = master, .slave = slave };
+            self.drainer = try @import("platform").thread.spawn(.waiter, drainMaster, .{self});
+            return self;
+        }
+
+        fn drainMaster(self: *@This()) void {
+            var buf: [512]u8 = undefined;
+            while (!self.done.load(.acquire)) {
+                var fds = [_]std.c.pollfd{.{ .fd = self.master, .events = std.c.POLL.IN, .revents = 0 }};
+                if (std.c.poll(&fds, 1, 20) <= 0) continue;
+                if (std.c.read(self.master, &buf, buf.len) <= 0) break;
+            }
+        }
+
+        fn write(self: *@This(), bytes: []const u8) !void {
+            try std.testing.expect(pfs.writeAll(self.master, bytes));
+            var tries: usize = 0;
+            while (tries < 50 and platform_term.waitReadable(self.slave, 0) <= 0) : (tries += 1) {
+                util_time.sleepMs(2);
+            }
+        }
+
+        fn close(self: *@This()) void {
+            self.done.store(true, .release);
+            if (self.drainer) |t| t.join();
+            _ = std.c.close(self.slave);
+            _ = std.c.close(self.master);
+            std.testing.allocator.destroy(self);
+        }
+    };
+
+    const PanelStub = struct {
+        cancelled: std.atomic.Value(bool) = .init(false),
+
+        fn source(self: *@This()) abi_panels.Source {
+            return .{
+                .ctx = self,
+                .agents = agents,
+                .tasks = tasks,
+                .agent_output = agentOutput,
+                .cancel_running_agents = cancel,
+                .stop_agent = stopAgent,
+                .kill_background = killBg,
+                .transcript_lines = transcriptLines,
+                .mcp_progress = mcpProgress,
+            };
+        }
+
+        fn agents(_: *anyopaque, _: std.mem.Allocator) ?@import("agent_panel.zig").Snapshot {
+            return null;
+        }
+        fn tasks(_: *anyopaque, _: std.mem.Allocator) ?task_panel.Snapshot {
+            return null;
+        }
+        fn agentOutput(_: *anyopaque, _: std.mem.Allocator, _: []const u8) ?[]u8 {
+            return null;
+        }
+        fn cancel(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.cancelled.store(true, .release);
+        }
+        fn stopAgent(_: *anyopaque, _: std.mem.Allocator, _: usize) ?[]u8 {
+            return null;
+        }
+        fn killBg(_: *anyopaque) usize {
+            return 0;
+        }
+        fn transcriptLines(_: *anyopaque, _: std.mem.Allocator, _: tui_theme.Theme) ?[][]u8 {
+            return null;
+        }
+        fn mcpProgress(_: *anyopaque) ?abi_panels.McpProgress {
+            return null;
+        }
+    };
+
+    const DelayedWriter = struct {
+        pty: *Pty,
+        delay_ms: u64,
+        bytes: []const u8,
+        second_delay_ms: u64 = 0,
+        second_bytes: []const u8 = "",
+
+        fn run(self: @This()) void {
+            util_time.sleepMs(self.delay_ms);
+            _ = pfs.writeAll(self.pty.master, self.bytes);
+            if (self.second_bytes.len > 0) {
+                util_time.sleepMs(self.second_delay_ms);
+                _ = pfs.writeAll(self.pty.master, self.second_bytes);
+            }
+        }
+    };
+
+    var pty = try Pty.open();
+    defer pty.close();
+
+    if (input.enterRawMode(pty.slave)) |first| input.restoreMode(pty.slave, first);
+
+    var app_arena = std.heap.ArenaAllocator.init(a);
+    defer app_arena.deinit();
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    const app = try app_mod.App.init(app_arena.allocator(), io_rt.io(), .{ .model = "claude-sonnet-4-20250514" }, "test-key");
+    defer app.deinit();
+
+    var sink = std.Io.Writer.Allocating.init(a);
+    defer sink.deinit();
+    var region = render_region_mod.RenderRegion.init(a, -1, tui_theme.monochrome, .none);
+    defer region.deinit();
+    region.sink = &sink.writer;
+    var panel_stub: PanelStub = .{};
+    region.panel_source = panel_stub.source();
+
+    var history = history_mod.History.init(a);
+    defer history.deinit();
+    var queue = msg_queue_mod.MsgQueue.init(a);
+    defer queue.deinit();
+
+    {
+        var unsent_draft: ?input.LineEditor = null;
+        defer if (unsent_draft) |*d| d.deinit();
+
+        region.enterGenerating(app, &queue);
+        const saved = enterTurnRaw(pty.slave, &unsent_draft) orelse return error.TestUnexpectedResult;
+        var tui_be: ?tui_backend_mod.TuiBackend = .{
+            .region = &region,
+            .queue = &queue,
+            .unsent_draft = &unsent_draft,
+        };
+        var draft = input.LineEditor.init(a);
+        try draft.setLine("keep me");
+        tui_be.?.draft = draft;
+
+        try pty.write("!\r");
+        tui_be.?.stopInput();
+        leaveGenerationRegion(app, &region);
+        finishTurnInput(pty.slave, &tui_be);
+        tui_be.?.deinit();
+        restoreTurnRaw(pty.slave, saved, &unsent_draft);
+
+        const fallback = try @import("platform").thread.spawn(.waiter, DelayedWriter.run, .{DelayedWriter{
+            .pty = pty,
+            .delay_ms = 200,
+            .bytes = "fallback\r",
+        }});
+        defer fallback.join();
+        const line = try readLineRaw(pty.slave, a, &history, app, &region, &unsent_draft, null);
+        defer a.free(line);
+        try std.testing.expectEqualStrings("keep me!", line);
+        try std.testing.expectEqual(@as(usize, 0), queue.len());
+        try std.testing.expect(!panel_stub.cancelled.load(.acquire));
+    }
+
+    drainStdin(pty.slave);
+
+    {
+        var unsent_draft: ?input.LineEditor = null;
+        defer if (unsent_draft) |*d| d.deinit();
+
+        region.enterGenerating(app, &queue);
+        const saved = enterTurnRaw(pty.slave, &unsent_draft) orelse return error.TestUnexpectedResult;
+        var tui_be: ?tui_backend_mod.TuiBackend = .{
+            .region = &region,
+            .queue = &queue,
+            .unsent_draft = &unsent_draft,
+        };
+        var draft = input.LineEditor.init(a);
+        try draft.setLine("stay in box");
+        tui_be.?.draft = draft;
+
+        try pty.write("\x1b");
+        tui_be.?.stopInput();
+        leaveGenerationRegion(app, &region);
+        finishTurnInput(pty.slave, &tui_be);
+        tui_be.?.deinit();
+        restoreTurnRaw(pty.slave, saved, &unsent_draft);
+
+        try std.testing.expectEqual(@as(usize, 0), queue.len());
+        try std.testing.expect(!panel_stub.cancelled.load(.acquire));
+        try std.testing.expect(unsent_draft != null);
+
+        const writer = try @import("platform").thread.spawn(.waiter, DelayedWriter.run, .{DelayedWriter{
+            .pty = pty,
+            .delay_ms = 260,
+            .bytes = "\x1b",
+            .second_delay_ms = 260,
+            .second_bytes = "after\r",
+        }});
+        defer writer.join();
+        const line = try readLineRaw(pty.slave, a, &history, app, &region, &unsent_draft, null);
+        defer a.free(line);
+        try std.testing.expectEqualStrings("after", line);
+        try std.testing.expectEqual(@as(usize, 0), queue.len());
+        try std.testing.expect(!panel_stub.cancelled.load(.acquire));
+        try std.testing.expect(history.entries.items.len >= 1);
+        try std.testing.expectEqualStrings("stay in box", history.entries.items[history.entries.items.len - 1]);
+    }
+
+    drainStdin(pty.slave);
+
+    {
+        var unsent_draft: ?input.LineEditor = null;
+        defer if (unsent_draft) |*d| d.deinit();
+
+        region.enterGenerating(app, &queue);
+        const saved = enterTurnRaw(pty.slave, &unsent_draft) orelse return error.TestUnexpectedResult;
+        var tui_be: ?tui_backend_mod.TuiBackend = .{
+            .region = &region,
+            .queue = &queue,
+            .unsent_draft = &unsent_draft,
+        };
+        var draft = input.LineEditor.init(a);
+        try draft.setLine("discard me");
+        tui_be.?.draft = draft;
+
+        try pty.write("\x03");
+        tui_be.?.stopInput();
+        leaveGenerationRegion(app, &region);
+        finishTurnInput(pty.slave, &tui_be);
+        tui_be.?.deinit();
+        restoreTurnRaw(pty.slave, saved, &unsent_draft);
+
+        try std.testing.expectEqual(@as(usize, 0), queue.len());
+        try std.testing.expect(!panel_stub.cancelled.load(.acquire));
+
+        const writer = try @import("platform").thread.spawn(.waiter, DelayedWriter.run, .{DelayedWriter{
+            .pty = pty,
+            .delay_ms = 60,
+            .bytes = "\x03",
+            .second_delay_ms = 120,
+            .second_bytes = "fallback\r",
+        }});
+        defer writer.join();
+        const res = readLineRaw(pty.slave, a, &history, app, &region, &unsent_draft, null);
+        if (res) |unexpected| {
+            defer a.free(unexpected);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.ExitRequested, err);
+        }
+        try std.testing.expectEqual(@as(usize, 0), queue.len());
+        try std.testing.expect(!panel_stub.cancelled.load(.acquire));
+    }
+
+    drainStdin(pty.slave);
+    try std.testing.expect(!keepPendingInput(pty.slave, false));
 }
