@@ -586,6 +586,301 @@ fn only_an_accepted_resume_erases_the_terminal() {
     }
 }
 
+fn test_run_options() -> metacodes_tui::app::run::RunOptions {
+    metacodes_tui::app::run::RunOptions {
+        auto_interval: None,
+        probe_kitty: false,
+        debug_keys: false,
+        verbose: false,
+        state_dir: None,
+        sessions_dir: None,
+        state_root: None,
+        preview: 0,
+        no_theme: true,
+        cli_permissions: metacodes_tui::app::settings::CliPermissions::default(),
+        add_dirs: Vec::new(),
+        newline: None,
+    }
+}
+
+fn fake_goal(status: &str) -> serde_json::Value {
+    serde_json::json!({
+        "id": "0123456789abcdef01234567",
+        "objective": "Ship #1299",
+        "status": status,
+        "token_budget": null,
+        "tokens_used": 0,
+        "time_used_ms": 0,
+    })
+}
+
+#[test]
+fn successful_resume_silently_refreshes_goal_status() {
+    use metacodes_tui::kernel::GoalCall;
+
+    let mut d = driver("");
+    d.kernel.sessions_json = Some(
+        r#"{"project_dir":"/p","sessions":[
+            {"session_id":"aaaa00000000000000000001","title":"with goal","model":"m1","last_modified_ns":2,"message_count":2},
+            {"session_id":"bbbb00000000000000000002","title":"no goal","model":"m1","last_modified_ns":1,"message_count":2}
+        ]}"#
+        .into(),
+    );
+    let msgs = vec![
+        saved("user", "old question"),
+        saved("assistant", "old answer"),
+    ];
+    d.kernel
+        .saved_sessions
+        .insert("aaaa00000000000000000001".into(), msgs.clone());
+    d.kernel
+        .saved_sessions
+        .insert("bbbb00000000000000000002".into(), msgs);
+    d.kernel
+        .saved_goals
+        .insert("aaaa00000000000000000001".into(), Some(fake_goal("active")));
+    d.kernel
+        .saved_goals
+        .insert("bbbb00000000000000000002".into(), None);
+
+    d.state.goal_status = Some("paused".into());
+    send(&mut d, "/resume aaaa");
+
+    let resume_pos = d
+        .kernel
+        .calls
+        .iter()
+        .position(|c| *c == Call::Resume("aaaa00000000000000000001".into()))
+        .expect("Call::Resume");
+    let goal_pos = d
+        .kernel
+        .calls
+        .iter()
+        .rposition(|c| *c == Call::Goal(GoalCall::Get))
+        .expect("Call::Goal(GoalCall::Get)");
+    assert!(goal_pos > resume_pos, "{:#?}", d.kernel.calls);
+    assert_eq!(d.state.goal_status.as_deref(), Some("active"));
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "Resumed session (2 messages). Continue by sending a message.".into()
+        )
+    );
+
+    send(&mut d, "/resume bbbb");
+    assert_eq!(d.state.goal_status, None);
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "Resumed session (2 messages). Continue by sending a message.".into()
+        )
+    );
+
+    d.kernel.refuse_goal = Some("Busy".into());
+    send(&mut d, "/resume aaaa");
+    assert_eq!(d.state.goal_status, None);
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::CommandResult,
+            "Resumed session (2 messages). Continue by sending a message.".into()
+        )
+    );
+    assert!(
+        !d.state
+            .transcript
+            .cells()
+            .iter()
+            .any(|c| c.kind == CellKind::ResultDanger)
+    );
+}
+
+#[test]
+fn stale_goal_refresh_reply_after_clear_or_session_change_is_ignored() {
+    use metacodes_tui::app::Effect;
+    use metacodes_tui::app::UiState;
+    use metacodes_tui::app::dispatch;
+    use metacodes_tui::app::sessions;
+    use metacodes_tui::kernel::GoalCall;
+    use metacodes_tui::kernel::Kernel;
+    use metacodes_tui::kernel::Reply;
+    use metacodes_tui::kernel::fake::FakeKernel;
+    use metacodes_tui::kernel::fake::Pace;
+    use metacodes_tui::kernel::fake::Script;
+    use std::time::Instant;
+
+    let kernel = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Manual,
+        std::sync::Arc::new(|_| {}),
+    );
+    let mut state = UiState::new(kernel.session_info(), 100, 30);
+    let msgs = vec![saved("user", "q"), saved("assistant", "a")];
+    let fx = sessions::resumed(&mut state, "/resume 1", &msgs);
+    let stale_ask = fx
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::Kernel(ask) if ask.call() == Call::Goal(GoalCall::Get) => Some(ask),
+            _ => None,
+        })
+        .expect("sessions::resumed must emit a GoalCall::Get ask");
+
+    let cleared = dispatch(&mut state, Event::SessionCleared(Ok(())), Instant::now());
+    assert!(!cleared.is_empty());
+    let cells_after_clear = state.transcript.cells().len();
+
+    let fx = dispatch(
+        &mut state,
+        Event::KernelReply {
+            ask: stale_ask.clone(),
+            result: Ok(Reply::Json(
+                serde_json::json!({ "goal": fake_goal("active") }).to_string(),
+            )),
+        },
+        Instant::now(),
+    );
+    assert!(fx.is_empty(), "{fx:?}");
+    assert_eq!(state.goal_status, None);
+    assert_eq!(state.transcript.cells().len(), cells_after_clear);
+
+    let fx2 = sessions::resumed(&mut state, "/resume 2", &msgs);
+    let current_ask = fx2
+        .into_iter()
+        .find_map(|e| match e {
+            Effect::Kernel(ask) if ask.call() == Call::Goal(GoalCall::Get) => Some(ask),
+            _ => None,
+        })
+        .expect("second sessions::resumed must emit a GoalCall::Get ask");
+    assert_ne!(stale_ask, current_ask);
+    let cells_after_resume2 = state.transcript.cells().len();
+
+    let fx = dispatch(
+        &mut state,
+        Event::KernelReply {
+            ask: stale_ask,
+            result: Ok(Reply::Json(
+                serde_json::json!({ "goal": fake_goal("paused") }).to_string(),
+            )),
+        },
+        Instant::now(),
+    );
+    assert!(fx.is_empty(), "{fx:?}");
+    assert_eq!(state.goal_status, None);
+    assert_eq!(state.transcript.cells().len(), cells_after_resume2);
+
+    let fx = dispatch(
+        &mut state,
+        Event::KernelReply {
+            ask: current_ask.clone(),
+            result: Err("Unsupported".into()),
+        },
+        Instant::now(),
+    );
+    assert!(fx.is_empty(), "{fx:?}");
+    assert_eq!(state.goal_status, None);
+    assert_eq!(state.transcript.cells().len(), cells_after_resume2);
+
+    let fx = dispatch(
+        &mut state,
+        Event::KernelReply {
+            ask: current_ask,
+            result: Ok(Reply::Json(
+                serde_json::json!({ "goal": fake_goal("active") }).to_string(),
+            )),
+        },
+        Instant::now(),
+    );
+    assert!(fx.is_empty(), "{fx:?}");
+    assert_eq!(state.goal_status.as_deref(), Some("active"));
+    assert_eq!(state.transcript.cells().len(), cells_after_resume2);
+}
+
+#[test]
+fn resumed_startup_silently_refreshes_goal_status() {
+    use metacodes_tui::app::run::prepare_state;
+    use metacodes_tui::app::startup::SuggestionGit;
+    use metacodes_tui::kernel::GoalCall;
+    use metacodes_tui::kernel::fake::FakeKernel;
+    use metacodes_tui::kernel::fake::Pace;
+    use metacodes_tui::kernel::fake::Script;
+
+    let options = test_run_options();
+
+    let mut with_messages = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Manual,
+        std::sync::Arc::new(|_| {}),
+    );
+    with_messages.saved_messages = vec![saved("user", "hi"), saved("assistant", "hello")];
+    with_messages.goal = Some(fake_goal("active"));
+    let state = prepare_state(
+        &mut with_messages,
+        &options,
+        100,
+        30,
+        &mut SuggestionGit::off(),
+    );
+    assert!(
+        with_messages.calls.contains(&Call::Goal(GoalCall::Get)),
+        "{:#?}",
+        with_messages.calls
+    );
+    assert_eq!(state.goal_status.as_deref(), Some("active"));
+    assert!(
+        !state
+            .transcript
+            .cells()
+            .iter()
+            .any(|c| matches!(c.kind, CellKind::CommandResult | CellKind::ResultDanger))
+    );
+
+    let mut with_id_only = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Manual,
+        std::sync::Arc::new(|_| {}),
+    );
+    with_id_only.resume_id = Some("0123456789abcdef01234567".into());
+    with_id_only.goal = Some(fake_goal("paused"));
+    let state = prepare_state(
+        &mut with_id_only,
+        &options,
+        100,
+        30,
+        &mut SuggestionGit::off(),
+    );
+    assert!(with_id_only.calls.contains(&Call::Goal(GoalCall::Get)));
+    assert_eq!(state.goal_status.as_deref(), Some("paused"));
+
+    let mut failing = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Manual,
+        std::sync::Arc::new(|_| {}),
+    );
+    failing.resume_id = Some("0123456789abcdef01234567".into());
+    failing.refuse_goal = Some("Unsupported".into());
+    let state = prepare_state(&mut failing, &options, 100, 30, &mut SuggestionGit::off());
+    assert_eq!(state.goal_status, None);
+    assert!(
+        !state
+            .transcript
+            .cells()
+            .iter()
+            .any(|c| matches!(c.kind, CellKind::CommandResult | CellKind::ResultDanger))
+    );
+
+    let mut fresh = FakeKernel::new(
+        Script::parse("").unwrap(),
+        Pace::Manual,
+        std::sync::Arc::new(|_| {}),
+    );
+    fresh.goal = Some(fake_goal("active"));
+    let state = prepare_state(&mut fresh, &options, 100, 30, &mut SuggestionGit::off());
+    assert!(!fresh.calls.contains(&Call::Goal(GoalCall::Get)));
+    assert_eq!(state.goal_status, None);
+}
+
 #[test]
 fn goal_set_view_budget_actions_and_clear() {
     let mut d = driver("");

@@ -1,7 +1,9 @@
 use std::ffi::c_void;
+use std::io::Write;
 use std::mem::size_of;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
@@ -37,6 +39,7 @@ use super::protections::RunSource;
 use super::protections::StallGate;
 
 const SAVED_PAGE: usize = 1000;
+const MAX_GOAL_FILE_BYTES: u64 = 64 * 1024;
 pub const CREDENTIAL_ORIGIN: &str = "from shell";
 
 pub const RUN_STACK_BYTES: usize = 64 * 1024 * 1024;
@@ -758,6 +761,7 @@ pub struct RealKernel {
     next_input: AtomicU64,
     worker: Option<Worker>,
     persisted: bool,
+    goal_cleared: bool,
     journal: RunJournal,
     reopen: Reopen,
     last_constraints: Option<String>,
@@ -823,6 +827,7 @@ impl RealKernel {
             next_input: AtomicU64::new(1),
             worker: None,
             persisted: false,
+            goal_cleared: false,
             journal: RunJournal::Ephemeral,
             reopen: Reopen::Settled,
             last_constraints: None,
@@ -1387,22 +1392,63 @@ impl RealKernel {
         callbacks.on_ui_request = Some(on_ui_request);
         callbacks.release_response = Some(release_response);
         callbacks.flags = raw::METASK_AGENTCORE_CALLBACK_FLAG_EXTENDED_EVENTS;
+        let initial_goal = match saved {
+            Some(id) if cfg.persist_transcript && journal.run_control() => {
+                self.load_goal_document(id)
+            }
+            _ => None,
+        };
         let mut session = ptr::null_mut();
         let mut diagnostic = self.api.owned_buffer();
-        let create_fn = self.api.session().create().ok_or(KernelError {
-            status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
-            detail: "session create slot missing".into(),
-        })?;
-        let status = unsafe {
-            create_fn(
-                self.runtime.raw,
-                &create,
-                &callbacks,
-                &mut session,
-                diagnostic.as_mut_ptr(),
-            )
-        };
-        check(status, &diagnostic)?;
+        let mut initialized = false;
+        if let Some(goal_json) = initial_goal
+            && let Some(init_fn) = self.api.session_control().initialize()
+        {
+            let mut initial: raw::metask_agentcore_session_initialize_config_v1 =
+                unsafe { std::mem::zeroed() };
+            initial.struct_size =
+                size_of::<raw::metask_agentcore_session_initialize_config_v1>() as u32;
+            initial.create_config = &create;
+            initial.initial_goal_json = view(&goal_json);
+            let mut report = self.api.owned_buffer();
+            let status = unsafe {
+                init_fn(
+                    self.runtime.raw,
+                    &initial,
+                    &callbacks,
+                    &mut session,
+                    report.as_mut_ptr(),
+                    diagnostic.as_mut_ptr(),
+                )
+            };
+            if status == raw::METASK_AGENTCORE_STATUS_OK {
+                initialized = true;
+            } else if status == raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT {
+                let detail = buffer_text(&diagnostic);
+                crate::term::console_log::record(|| {
+                    format!("ignoring rejected goal.json during resume: {detail}")
+                });
+                diagnostic = self.api.owned_buffer();
+            } else {
+                check(status, &diagnostic)?;
+            }
+        }
+        if !initialized {
+            let create_fn = self.api.session().create().ok_or(KernelError {
+                status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                detail: "session create slot missing".into(),
+            })?;
+            let status = unsafe {
+                create_fn(
+                    self.runtime.raw,
+                    &create,
+                    &callbacks,
+                    &mut session,
+                    diagnostic.as_mut_ptr(),
+                )
+            };
+            check(status, &diagnostic)?;
+        }
         Ok((session, journal))
     }
 
@@ -1932,7 +1978,18 @@ pub fn spawn_locked(command: &mut Command) -> std::io::Result<Child> {
 
 impl Kernel for RealKernel {
     fn run_finished(&mut self) -> bool {
+        if !self.is_running() {
+            self.join_worker();
+            self.persist_current_goal();
+        }
         self.settle_once()
+    }
+
+    fn interview_finished(&mut self) {
+        if !self.is_running() {
+            self.join_interview();
+            self.persist_current_goal();
+        }
     }
 
     fn failure_route(&self) -> Option<crate::app::next_step::Route> {
@@ -2162,6 +2219,7 @@ impl Kernel for RealKernel {
         }
         self.join_worker();
         self.join_interview();
+        self.persist_current_goal();
         let (fresh, journal) = self.create_session(None, None).map_err(|e| e.to_string())?;
         self.replace_with_prepared(fresh)
             .map_err(|e| e.to_string())?;
@@ -2172,6 +2230,7 @@ impl Kernel for RealKernel {
         }
         self.note_abandoned();
         self.persisted = false;
+        self.goal_cleared = false;
         self.config.resume_session_id = None;
         self.rebind_skills();
         Ok(())
@@ -2575,6 +2634,7 @@ impl Kernel for RealKernel {
         };
         check(status, &error).map_err(|e| e.to_string())?;
         self.persisted = true;
+        self.persist_current_goal();
         Ok(buffer_text(&out))
     }
 
@@ -2595,6 +2655,7 @@ impl ReopenSteps for RealKernel {
             *slot = intended;
         }
         self.persisted = false;
+        self.goal_cleared = false;
         Ok(())
     }
 
@@ -2628,6 +2689,7 @@ impl Drop for RealKernel {
             }
             let _ = handle.join();
         }
+        self.persist_current_goal();
         let _ = self.destroy_session();
     }
 }
@@ -2858,12 +2920,14 @@ impl RealKernel {
                     return Ok(Reply::Messages(self.read_session(id)));
                 }
                 self.join_interview();
+                self.persist_current_goal();
                 let (fresh, journal) = self.create_session(Some(id), None)?;
                 self.replace_with_prepared(fresh)?;
                 self.journal = journal;
                 self.reopen = Reopen::for_journal(journal);
                 self.note_abandoned();
                 self.persisted = true;
+                self.goal_cleared = false;
                 self.config.resume_session_id = Some(id.clone());
                 if let Ok(mut slot) = self.bridge.session_id.lock() {
                     *slot = Some(id.clone());
@@ -3413,6 +3477,7 @@ impl RealKernel {
         let status = unsafe { call(self.session, compact_id, &mut result, error.as_mut_ptr()) };
         check(status, &error)?;
         self.persisted = true;
+        self.persist_current_goal();
         Ok(super::CompactReport {
             outcome: match result.outcome_code {
                 raw::METASK_AGENTCORE_COMPACT_COMPACTED => CompactOutcome::Compacted,
@@ -3442,6 +3507,7 @@ impl RealKernel {
                 set.objective = view(objective);
                 let status = unsafe { set_fn(self.session, &set, error.as_mut_ptr()) };
                 check(status, &error)?;
+                self.goal_cleared = false;
             }
             GoalCall::Edit(_) | GoalCall::Budget(_) | GoalCall::Action(_) => {
                 let update_fn = api.update().ok_or_else(|| Self::missing("goal update"))?;
@@ -3477,6 +3543,7 @@ impl RealKernel {
                 let clear_fn = api.clear().ok_or_else(|| Self::missing("goal clear"))?;
                 let status = unsafe { clear_fn(self.session, error.as_mut_ptr()) };
                 check(status, &error)?;
+                self.goal_cleared = true;
             }
         }
         let get_fn = api.get().ok_or_else(|| Self::missing("goal get"))?;
@@ -3484,8 +3551,219 @@ impl RealKernel {
         let mut error = self.api.owned_buffer();
         let status = unsafe { get_fn(self.session, out.as_mut_ptr(), error.as_mut_ptr()) };
         check(status, &error)?;
-        Ok(super::Reply::Json(buffer_text(&out)))
+        let json = buffer_text(&out);
+        if !matches!(goal, GoalCall::Get) {
+            self.sync_goal_file(&json);
+        }
+        Ok(super::Reply::Json(json))
     }
+
+    fn project_directory(&self) -> Option<PathBuf> {
+        let call = self.api.transcript().list_sessions()?;
+        let request =
+            serde_json::json!({ "cwd": self.config.workspace_root.display().to_string() });
+        let json = self.runtime_json(call, &request.to_string()).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&json).ok()?;
+        value["project_dir"]
+            .as_str()
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn goal_file_path(&self, id: &str) -> Option<PathBuf> {
+        if !valid_session_id(id) {
+            return None;
+        }
+        Some(self.project_directory()?.join(id).join("goal.json"))
+    }
+
+    fn load_goal_document(&self, id: &str) -> Option<String> {
+        use std::io::Read;
+        let path = self.goal_file_path(id)?;
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(err) => {
+                crate::term::console_log::record(|| {
+                    format!("ignoring unreadable goal.json at {}: {err}", path.display())
+                });
+                return None;
+            }
+        };
+        if let Ok(meta) = file.metadata()
+            && meta.len() > MAX_GOAL_FILE_BYTES
+        {
+            crate::term::console_log::record(|| {
+                format!(
+                    "ignoring oversized goal.json ({} bytes) at {}",
+                    meta.len(),
+                    path.display()
+                )
+            });
+            return None;
+        }
+        let mut bytes = Vec::new();
+        if let Err(err) = file.take(MAX_GOAL_FILE_BYTES + 1).read_to_end(&mut bytes) {
+            crate::term::console_log::record(|| {
+                format!("ignoring unreadable goal.json at {}: {err}", path.display())
+            });
+            return None;
+        }
+        if bytes.len() as u64 > MAX_GOAL_FILE_BYTES {
+            crate::term::console_log::record(|| {
+                format!("ignoring oversized goal.json at {}", path.display())
+            });
+            return None;
+        }
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            crate::term::console_log::record(|| {
+                format!("ignoring empty goal.json at {}", path.display())
+            });
+            return None;
+        }
+        let value = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(value) if value.is_object() => value,
+            Ok(_) => {
+                crate::term::console_log::record(|| {
+                    format!("ignoring non-object goal.json at {}", path.display())
+                });
+                return None;
+            }
+            Err(err) => {
+                crate::term::console_log::record(|| {
+                    format!("ignoring malformed goal.json at {}: {err}", path.display())
+                });
+                return None;
+            }
+        };
+        Some(serde_json::json!({ "goal": value }).to_string())
+    }
+
+    fn sync_goal_file(&self, document_json: &str) {
+        if self.session.is_null()
+            || !self.persisted
+            || !self.config.persist_transcript
+            || !self.journal.run_control()
+        {
+            return;
+        }
+        let Some(id) = resolve_session_id(self.api, self.session, &self.bridge) else {
+            return;
+        };
+        let Some(project_dir) = self.project_directory() else {
+            return;
+        };
+        write_goal_document(&project_dir, &id, document_json, self.goal_cleared);
+    }
+
+    fn persist_current_goal(&self) {
+        if self.session.is_null()
+            || !self.persisted
+            || !self.config.persist_transcript
+            || !self.journal.run_control()
+        {
+            return;
+        }
+        let Some(get_fn) = self.api.goal().get() else {
+            return;
+        };
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { get_fn(self.session, out.as_mut_ptr(), error.as_mut_ptr()) };
+        if status == raw::METASK_AGENTCORE_STATUS_OK {
+            self.sync_goal_file(&buffer_text(&out));
+        }
+    }
+}
+
+fn resolve_session_id(
+    api: sys::Api,
+    session: *mut raw::metask_agentcore_session,
+    bridge: &Bridge,
+) -> Option<String> {
+    if let Ok(slot) = bridge.session_id.lock()
+        && let Some(id) = slot.clone()
+    {
+        return Some(id);
+    }
+    if session.is_null() {
+        return None;
+    }
+    let describe = api.session_control().describe()?;
+    let mut out = api.owned_buffer();
+    let mut error = api.owned_buffer();
+    let status = unsafe { describe(session, out.as_mut_ptr(), error.as_mut_ptr()) };
+    if status != raw::METASK_AGENTCORE_STATUS_OK {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(&buffer_text(&out)).ok()?;
+    let id = value["session_id"].as_str().filter(|s| !s.is_empty())?;
+    if let Ok(mut slot) = bridge.session_id.lock() {
+        *slot = Some(id.to_string());
+    }
+    Some(id.to_string())
+}
+
+fn write_goal_document(project_dir: &Path, id: &str, document_json: &str, allow_unlink: bool) {
+    if !valid_session_id(id) {
+        return;
+    }
+    let path = project_dir.join(id).join("goal.json");
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(document_json) else {
+        return;
+    };
+    match doc.get("goal") {
+        Some(goal) if goal.is_object() => {
+            if !path.parent().is_some_and(Path::is_dir) {
+                return;
+            }
+            if let Ok(mut encoded) = serde_json::to_string(goal) {
+                encoded.push('\n');
+                let _ = write_private_file(&path, encoded.as_bytes());
+            }
+        }
+        Some(serde_json::Value::Null) if allow_unlink => {
+            let _ = std::fs::remove_file(&path);
+        }
+        _ => {}
+    }
+}
+
+fn valid_session_id(id: &str) -> bool {
+    id.len() == 24
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp_name);
+    let _ = std::fs::remove_file(&tmp);
+    let written = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::File::open(parent).and_then(|dir| dir.sync_all());
+    }
+    Ok(())
 }
 
 #[derive(serde::Deserialize)]

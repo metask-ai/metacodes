@@ -365,6 +365,7 @@ pub enum Effect {
     MarkUnbound(String),
     OpenUrl(String),
     RunFinished,
+    InterviewFinished,
     AfterFrame(Box<Effect>),
     UpdatePermissionRules {
         places: settings::PermissionPlaces,
@@ -493,6 +494,7 @@ pub struct UiState {
     pub ctrl_x: bool,
     pub loop_remaining: Option<u32>,
     pub goal_status: Option<String>,
+    pub session_epoch: u64,
     pub model_prices: Vec<pricing::ModelPrice>,
     pub effort: Option<String>,
     pub effort_levels: Option<Vec<String>>,
@@ -605,6 +607,7 @@ impl UiState {
             ctrl_x: false,
             loop_remaining: None,
             goal_status: None,
+            session_epoch: 0,
             model_prices: Vec::new(),
             effort: None,
             effort_levels: None,
@@ -1365,7 +1368,11 @@ fn dispatch_kernel(state: &mut UiState, msg: KernelMsg) -> Vec<Effect> {
             vec![Effect::Redraw]
         }
         KernelMsg::RunEnded(end) => run_ended(state, end),
-        KernelMsg::TeamworkInterviewed(outcome) => teamwork::interviewed(state, outcome),
+        KernelMsg::TeamworkInterviewed(outcome) => {
+            let mut fx = teamwork::interviewed(state, outcome);
+            fx.insert(0, Effect::InterviewFinished);
+            fx
+        }
         KernelMsg::OffersRefreshed { ask, listed } => {
             if !state.offers_awaited.take_answer(ask) {
                 return Vec::new();

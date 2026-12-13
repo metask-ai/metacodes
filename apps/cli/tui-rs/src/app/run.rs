@@ -393,7 +393,7 @@ pub fn seed_resumed_context<K: Kernel + ?Sized>(state: &mut UiState, kernel: &mu
     }
 }
 
-fn prepare_state<K: Kernel>(
+pub fn prepare_state<K: Kernel>(
     kernel: &mut K,
     options: &RunOptions,
     width: u16,
@@ -485,9 +485,14 @@ fn prepare_state<K: Kernel>(
     if super::startup::starts_unconfigured(&state) {
         super::startup::push_first_start_notice(&mut state);
     }
-    let resumed = !saved.is_empty();
+    let resumed = !saved.is_empty() || kernel.resume_id().is_some();
     if resumed {
         seed_resumed_context(&mut state, kernel);
+        if let Ok(crate::kernel::Reply::Json(json)) =
+            kernel.call(&crate::kernel::Call::Goal(crate::kernel::GoalCall::Get))
+        {
+            state.goal_status = super::goal::decode(&json).map(|g| g.status);
+        }
     }
     if let Some(out) = suggestion.take(super::startup::SUGGESTION_WAIT)
         && !resumed
@@ -962,6 +967,7 @@ fn apply<K: Kernel>(
         Effect::MarkUnbound(why) => kernel.mark_unbound(&why),
         Effect::OpenUrl(url) => super::terminal::open_url(&url),
         Effect::RunFinished => return super::calls::finish_run(kernel),
+        Effect::InterviewFinished => kernel.interview_finished(),
         Effect::RefreshOpenRouter(trigger) => {
             let started = kernel.refresh_openrouter(trigger.when());
             return Some(Event::OpenRouterStarted(trigger, started));
