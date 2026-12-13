@@ -123,11 +123,32 @@ pub fn parse_effort_for(state: &UiState, text: &str) -> Option<super::EffortSett
     Some(super::EffortSetting::Level(parsed.to_string()))
 }
 
+pub fn effort_label<'a>(state: &UiState, value: &'a str) -> &'a str {
+    if let Some(spec) = state.current_effort_control() {
+        return super::model_picker::control_value_label(spec, value);
+    }
+    if value.eq_ignore_ascii_case("none") {
+        "off"
+    } else {
+        value
+    }
+}
+
 pub fn effort_choices(levels: &[String]) -> String {
     if levels.is_empty() {
         return "The current model takes no reasoning level to choose.".to_string();
     }
-    format!("Usage: /effort <{}>", levels.join("|"))
+    let labels: Vec<&str> = levels
+        .iter()
+        .map(|v| {
+            if v.eq_ignore_ascii_case("none") {
+                "off"
+            } else {
+                v.as_str()
+            }
+        })
+        .collect();
+    format!("Usage: /effort <{}>", labels.join("|"))
 }
 
 pub fn effort_choices_for(state: &UiState) -> String {
@@ -138,7 +159,12 @@ pub fn effort_choices_for(state: &UiState) -> String {
         if super::model_picker::is_disable_only(spec) {
             return "Usage: /effort <default|off>".to_string();
         }
-        return effort_choices(&spec.values);
+        let labels: Vec<String> = spec
+            .values
+            .iter()
+            .map(|v| super::model_picker::control_value_label(spec, v).to_string())
+            .collect();
+        return effort_choices(&labels);
     }
     effort_choices(&effort_levels(state))
 }
@@ -904,8 +930,12 @@ fn route_status(out: &mut Styled, state: &UiState, model: &str, describe: &Value
         "  Credential:  {}",
         state.credential_label.as_deref().unwrap_or("unknown")
     ));
-    if let Some(effort) = state.effort.as_deref().filter(|e| *e != "none") {
-        out.plain(&format!("  Reasoning:   {effort}"));
+    if let Some(effort) = state
+        .effort
+        .as_deref()
+        .filter(|e| super::metask::effort_active(e))
+    {
+        out.plain(&format!("  Reasoning:   {}", effort_label(state, effort)));
     }
     if let Some(offered) = state.current_offer.as_ref().and_then(|o| o.context_window) {
         let reading = &describe["context"];
@@ -1247,7 +1277,9 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                     }
                 }
                 let text = match level.as_deref() {
-                    Some(value) => format!("reasoning effort set to {value}"),
+                    Some(value) => {
+                        format!("reasoning effort set to {}", effort_label(state, value))
+                    }
                     None => "reasoning effort reset to model default".to_string(),
                 };
                 say(state, CellKind::CommandResult, &text)

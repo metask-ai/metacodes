@@ -223,6 +223,7 @@ pub struct Commit {
     pub revision: u64,
     pub display_name: String,
     pub controls: Vec<(String, String)>,
+    pub effort_label: Option<String>,
     pub scope: Scope,
     pub via: Option<String>,
 }
@@ -1136,7 +1137,7 @@ impl Picker {
         let Some(offer) = self.focused_offer() else {
             return Outcome::Ignored;
         };
-        let controls = offer
+        let controls: Vec<(String, String)> = offer
             .controls
             .iter()
             .filter_map(|spec| {
@@ -1144,11 +1145,13 @@ impl Picker {
                     .map(|v| (spec.id.clone(), v.to_string()))
             })
             .collect();
+        let effort_label = effort_label_for_controls(offer, &controls);
         Outcome::Commit(Commit {
             offer_id: offer.offer_id.clone(),
             revision: offer.revision,
             display_name: offer.display_name.clone(),
             controls,
+            effort_label,
             scope: self.scope,
             via: None,
         })
@@ -1273,6 +1276,25 @@ pub fn control_value_label<'a>(spec: &Control, value: &'a str) -> &'a str {
         return "off";
     }
     value
+}
+
+pub fn effort_label_for_controls(offer: &Offer, controls: &[(String, String)]) -> Option<String> {
+    let (_, value) = controls
+        .iter()
+        .find(|(id, v)| id == "reasoning_effort" && !v.is_empty())?;
+    let label = offer
+        .controls
+        .iter()
+        .find(|c| c.id == "reasoning_effort")
+        .map(|spec| control_value_label(spec, value))
+        .unwrap_or_else(|| {
+            if value.eq_ignore_ascii_case("none") {
+                "off"
+            } else {
+                value.as_str()
+            }
+        });
+    Some(label.to_string())
 }
 
 pub fn level_description(spec: &Control, slot: &ControlSlot) -> Option<&'static str> {

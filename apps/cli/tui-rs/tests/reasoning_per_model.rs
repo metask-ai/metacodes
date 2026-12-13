@@ -4485,3 +4485,192 @@ fn refresh_during_teamwork_interview_busy_preserves_stale_effort_until_start_or_
         assert_eq!(effort_calls(&d), vec![json!({"reasoning_effort": null})]);
     }
 }
+
+#[test]
+fn switch_notice_uses_user_facing_labels_on_immediate_queued_and_model_use_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 100, 30, dir.path());
+    d.kernel.offers = Some(five_class_catalog());
+    d.kernel.offer_in_use = Some("o-hy4".into());
+    d.state.offer_in_use = Some("o-hy4".into());
+    d.state.route_model = Some(ModelKey::new("metask", "hy4-flash"));
+    reports::adopt_offers(&mut d.state, &five_class_catalog());
+
+    send(&mut d, "/model mimo-v2.6-pro");
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Right,
+        KeyModifiers::NONE,
+    )));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(
+        d.kernel.selections.last().unwrap().controls,
+        vec![("reasoning_effort".into(), "medium".into())]
+    );
+    let notices: Vec<&str> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .filter(|c| c.kind == CellKind::Notice)
+        .map(|c| c.text.as_str())
+        .collect();
+    assert_eq!(
+        notices.last().copied(),
+        Some("switched to MiMo v2.6 Pro for this session · reasoning on")
+    );
+
+    send(&mut d, "/model mimo-v2.6-pro");
+    d.event(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(
+        d.kernel.selections.last().unwrap().controls,
+        vec![("reasoning_effort".into(), "none".into())]
+    );
+    let notices: Vec<&str> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .filter(|c| c.kind == CellKind::Notice)
+        .map(|c| c.text.as_str())
+        .collect();
+    assert_eq!(
+        notices.last().copied(),
+        Some("switched to MiMo v2.6 Pro for this session · reasoning off")
+    );
+
+    send(&mut d, "/model hy4-flash");
+    d.event(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)));
+    d.event(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert_eq!(
+        d.kernel.selections.last().unwrap().controls,
+        vec![("reasoning_effort".into(), "none".into())]
+    );
+    let notices: Vec<&str> = d
+        .state
+        .transcript
+        .cells()
+        .iter()
+        .filter(|c| c.kind == CellKind::Notice)
+        .map(|c| c.text.as_str())
+        .collect();
+    assert_eq!(
+        notices.last().copied(),
+        Some("switched to HY4 Flash for this session · reasoning off")
+    );
+
+    let mut d_q = Driver::new("user q\nassistant a\nstream b\nend\n", 100, 30, dir.path());
+    d_q.kernel.offers = Some(five_class_catalog());
+    d_q.kernel.offer_in_use = Some("o-hy4".into());
+    d_q.state.offer_in_use = Some("o-hy4".into());
+    d_q.state.route_model = Some(ModelKey::new("metask", "hy4-flash"));
+    reports::adopt_offers(&mut d_q.state, &five_class_catalog());
+    send(&mut d_q, "q");
+    d_q.advance(1);
+    assert!(d_q.state.is_generating());
+    d_q.kernel.refuse_selection = Some("Busy: run active".into());
+
+    send(&mut d_q, "/model mimo-v2.6-pro");
+    d_q.event(Event::Key(KeyEvent::new(
+        KeyCode::Right,
+        KeyModifiers::NONE,
+    )));
+    d_q.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+    )));
+    assert!(d_q.state.queued_commit.is_some());
+    assert_eq!(
+        d_q.state
+            .transcript
+            .cells()
+            .iter()
+            .filter(|c| c.kind == CellKind::Notice)
+            .map(|c| c.text.as_str())
+            .next_back(),
+        Some("→ MiMo v2.6 Pro once this reply finishes")
+    );
+
+    d_q.kernel.refuse_selection = None;
+    d_q.advance(3);
+    assert!(!d_q.state.is_generating());
+    assert!(d_q.state.queued_commit.is_none());
+    assert_eq!(
+        d_q.kernel.selections.last().unwrap().controls,
+        vec![("reasoning_effort".into(), "medium".into())]
+    );
+    assert_eq!(
+        d_q.state
+            .transcript
+            .cells()
+            .iter()
+            .filter(|c| c.kind == CellKind::Notice)
+            .map(|c| c.text.as_str())
+            .next_back(),
+        Some("switched to MiMo v2.6 Pro for this session · reasoning on")
+    );
+
+    let mut d_use = Driver::new("", 100, 30, dir.path());
+    d_use.kernel.offers = Some(five_class_catalog());
+    d_use.kernel.offer_in_use = Some("o-hy4".into());
+    d_use.state.offer_in_use = Some("o-hy4".into());
+    d_use.state.route_model = Some(ModelKey::new("metask", "hy4-flash"));
+    reports::adopt_offers(&mut d_use.state, &five_class_catalog());
+    d_use
+        .state
+        .remembered_efforts
+        .insert(ModelKey::new("metask", "mimo-v2.6-pro"), "medium".into());
+    let mimo_offer: serde_json::Value = serde_json::from_str(&offer(
+        "o-mimo-pro",
+        "metask",
+        "mimo-v2.6-pro",
+        "MiMo v2.6 Pro",
+        json!([{
+            "id": "reasoning_effort",
+            "label": "Thinking",
+            "kind": "enumeration",
+            "values": ["none", "medium"],
+            "default": "none",
+        }]),
+    ))
+    .unwrap();
+    d_use.kernel.json.insert(
+        Slot::ResolveSelection,
+        Ok(json!({
+            "input": "mimo-v2.6-pro",
+            "tier": null,
+            "model": "mimo-v2.6-pro",
+            "effort": null,
+            "resolved": mimo_offer,
+            "ambiguous": false,
+            "matches": [mimo_offer],
+        })
+        .to_string()),
+    );
+    send(&mut d_use, "/model use mimo-v2.6-pro");
+    assert_eq!(
+        d_use.kernel.selections.last().unwrap().controls,
+        vec![("reasoning_effort".into(), "medium".into())]
+    );
+    assert_eq!(
+        d_use
+            .state
+            .transcript
+            .cells()
+            .iter()
+            .filter(|c| c.kind == CellKind::Notice)
+            .map(|c| c.text.as_str())
+            .next_back(),
+        Some("switched to MiMo v2.6 Pro for this session · reasoning on")
+    );
+}

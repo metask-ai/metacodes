@@ -244,6 +244,7 @@ fn pick(offer: &Value) -> Commit {
         revision: offer["revision"].as_u64().unwrap_or(0),
         display_name: offer["model"].as_str().unwrap_or_default().to_string(),
         controls: Vec::new(),
+        effort_label: None,
         scope: Scope::Session,
         via: None,
     }
@@ -334,6 +335,7 @@ fn choosing_a_model_in_the_picker_drops_the_start_preset() {
             revision: offer["revision"].as_u64().unwrap_or(0),
             display_name: "deepseek-flash".into(),
             controls: Vec::new(),
+            effort_label: None,
             scope: Scope::Session,
             via: None,
         };
@@ -451,6 +453,7 @@ fn a_global_model_choice_switches_this_session_and_is_the_next_start() {
             revision: offer["revision"].as_u64().unwrap_or(0),
             display_name: "deepseek-flash".into(),
             controls: vec![("reasoning_effort".into(), "high".into())],
+            effort_label: Some("high".into()),
             scope: Scope::Global,
             via: None,
         };
@@ -503,6 +506,7 @@ fn a_model_chosen_for_one_turn_goes_back_once_that_turn_ends() {
             revision: offer["revision"].as_u64().unwrap_or(0),
             display_name: "deepseek-flash".into(),
             controls: Vec::new(),
+            effort_label: None,
             scope: Scope::Once,
             via: None,
         };
@@ -562,6 +566,7 @@ fn a_stored_default_without_a_key_is_passed_over_with_a_notice() {
                 revision: 0,
                 display_name: "kimi".into(),
                 controls: Vec::new(),
+                effort_label: None,
                 scope: Scope::Global,
                 via: None,
             };
@@ -1511,6 +1516,7 @@ fn a_rejected_key_after_a_model_switch_names_the_provider_switched_to() {
             revision: offer["revision"].as_u64().unwrap_or(0),
             display_name: "relay-pro".into(),
             controls: Vec::new(),
+            effort_label: None,
             scope: Scope::Session,
             via: None,
         };

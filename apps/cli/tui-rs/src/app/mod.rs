@@ -2502,10 +2502,16 @@ fn model_selected(
                 }
             }
             let level = commit
-                .controls
-                .iter()
-                .find(|(id, v)| id == "reasoning_effort" && v != "none" && v != "off")
-                .map(|(_, v)| format!(" · reasoning {v}"))
+                .effort_label
+                .as_deref()
+                .or_else(|| {
+                    commit
+                        .controls
+                        .iter()
+                        .find(|(id, v)| id == "reasoning_effort" && !v.is_empty())
+                        .map(|(_, v)| reports::effort_label(state, v))
+                })
+                .map(|label| format!(" · reasoning {label}"))
                 .unwrap_or_default();
             let text = match &commit.via {
                 Some(name) => format!("switched to {} via '{name}'", commit.display_name),

@@ -979,11 +979,7 @@ fn footer_model(state: &UiState) -> Option<&str> {
 
 fn footer_effort(state: &UiState) -> Option<&str> {
     let effort = state.effort.as_deref().filter(|e| !e.is_empty())?;
-    if effort.eq_ignore_ascii_case("none") {
-        Some("off")
-    } else {
-        Some(effort)
-    }
+    Some(crate::app::reports::effort_label(state, effort))
 }
 
 fn footer_status_group(state: &UiState, available: usize) -> Option<(String, Style)> {

@@ -176,14 +176,14 @@ fn effort_shows_sets_and_refuses() {
     send(&mut d, "/effort");
     assert_eq!(
         last(&d).1,
-        "Current reasoning effort: not set (the route's default)\nUsage: /effort <none|minimal|low|medium|high|xhigh|max>"
+        "Current reasoning effort: not set (the route's default)\nUsage: /effort <off|minimal|low|medium|high|xhigh|max>"
     );
     send(&mut d, "/effort turbo");
     let t = texts(&d);
     assert_eq!(t[t.len() - 2], "invalid effort 'turbo'");
     assert_eq!(
         t[t.len() - 1],
-        "Usage: /effort <none|minimal|low|medium|high|xhigh|max>"
+        "Usage: /effort <off|minimal|low|medium|high|xhigh|max>"
     );
     d.kernel.json.insert(
         Slot::SetReasoningEffort,
@@ -224,6 +224,143 @@ fn effort_shows_sets_and_refuses() {
         last(&d)
             .1
             .ends_with("\nThe current model takes no reasoning level to choose.")
+    );
+}
+
+#[test]
+fn effort_uses_user_facing_labels_and_accepts_aliases() {
+    let mut d = driver("");
+    let offers = r#"{"offers":[
+        {"offer_id":"multi","provider":"metask","channel":"default","model":"hy4-flash","protocol":"anthropic_messages","default":true,"limits":{"context_window":200000},"controls":[{"id":"reasoning_effort","label":"Reasoning effort","values":["none","low","medium","high"]}]},
+        {"offer_id":"think","provider":"metask","channel":"default","model":"glm-5.3-flash","protocol":"anthropic_messages","limits":{"context_window":200000},"controls":[{"id":"reasoning_effort","label":"Thinking","values":["none","medium"],"default":"medium"}]}
+    ]}"#;
+    d.state.offer_in_use = Some("multi".into());
+    reports::adopt_offers(&mut d.state, offers);
+
+    send(&mut d, "/effort");
+    assert_eq!(
+        last(&d).1,
+        "Current reasoning effort: not set (the route's default)\nUsage: /effort <off|low|medium|high>"
+    );
+
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":"none"}"#.into()),
+    );
+    send(&mut d, "/effort off");
+    assert_eq!(last(&d).1, "reasoning effort set to off");
+    assert_eq!(d.state.effort.as_deref(), Some("none"));
+    assert_eq!(
+        json_calls(&d).last().unwrap(),
+        &(
+            Slot::SetReasoningEffort,
+            serde_json::json!({"reasoning_effort": "none"})
+        )
+    );
+    send(&mut d, "/effort");
+    assert_eq!(
+        last(&d).1,
+        "Current reasoning effort: off\nUsage: /effort <off|low|medium|high>"
+    );
+
+    send(&mut d, "/effort none");
+    assert_eq!(last(&d).1, "reasoning effort set to off");
+    assert_eq!(d.state.effort.as_deref(), Some("none"));
+
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":"medium"}"#.into()),
+    );
+    send(&mut d, "/effort medium");
+    assert_eq!(last(&d).1, "reasoning effort set to medium");
+    assert_eq!(d.state.effort.as_deref(), Some("medium"));
+
+    d.state.effort = None;
+    d.state.offer_in_use = Some("think".into());
+    reports::adopt_offers(&mut d.state, offers);
+
+    send(&mut d, "/effort");
+    assert_eq!(
+        last(&d).1,
+        "Current reasoning effort: not set (the route's default)\nUsage: /effort <default|off|on>"
+    );
+
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":"medium"}"#.into()),
+    );
+    send(&mut d, "/effort on");
+    assert_eq!(last(&d).1, "reasoning effort set to on");
+    assert_eq!(d.state.effort.as_deref(), Some("medium"));
+    assert_eq!(
+        json_calls(&d).last().unwrap(),
+        &(
+            Slot::SetReasoningEffort,
+            serde_json::json!({"reasoning_effort": "medium"})
+        )
+    );
+    send(&mut d, "/effort");
+    assert_eq!(
+        last(&d).1,
+        "Current reasoning effort: on\nUsage: /effort <default|off|on>"
+    );
+
+    d.kernel.json.insert(
+        Slot::Describe,
+        Ok(r#"{"model":"glm-5.3-flash","permission_mode":"default"}"#.into()),
+    );
+    send(&mut d, "/status");
+    assert!(
+        last(&d).1.contains("\n  Reasoning:   on\n"),
+        "{}",
+        last(&d).1
+    );
+    assert!(
+        !last(&d).1.contains("\n  Reasoning:   medium\n"),
+        "{}",
+        last(&d).1
+    );
+
+    send(&mut d, "/effort medium");
+    assert_eq!(last(&d).1, "reasoning effort set to on");
+    assert_eq!(d.state.effort.as_deref(), Some("medium"));
+
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":"none"}"#.into()),
+    );
+    send(&mut d, "/effort off");
+    assert_eq!(last(&d).1, "reasoning effort set to off");
+    assert_eq!(d.state.effort.as_deref(), Some("none"));
+    send(&mut d, "/effort");
+    assert_eq!(
+        last(&d).1,
+        "Current reasoning effort: off\nUsage: /effort <default|off|on>"
+    );
+
+    send(&mut d, "/effort none");
+    assert_eq!(last(&d).1, "reasoning effort set to off");
+    assert_eq!(d.state.effort.as_deref(), Some("none"));
+
+    d.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":null}"#.into()),
+    );
+    send(&mut d, "/effort default");
+    assert_eq!(last(&d).1, "reasoning effort reset to model default");
+    assert_eq!(d.state.effort, None);
+
+    let mut d_no_offer = driver("");
+    d_no_offer.kernel.json.insert(
+        Slot::SetReasoningEffort,
+        Ok(r#"{"reasoning_effort":"none"}"#.into()),
+    );
+    send(&mut d_no_offer, "/effort off");
+    assert_eq!(last(&d_no_offer).1, "reasoning effort set to off");
+    send(&mut d_no_offer, "/effort");
+    assert_eq!(
+        last(&d_no_offer).1,
+        "Current reasoning effort: off\nUsage: /effort <off|minimal|low|medium|high|xhigh|max>"
     );
 }
 
@@ -337,6 +474,9 @@ fn status_and_config_show_the_session_status() {
     d.state.effort = Some("high".into());
     send(&mut d, "/status");
     assert!(last(&d).1.contains("\n  Reasoning:   high\n"));
+    d.state.effort = Some("NONE".into());
+    send(&mut d, "/status");
+    assert!(!last(&d).1.contains("Reasoning:"), "{}", last(&d).1);
 }
 
 #[test]

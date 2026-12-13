@@ -662,6 +662,7 @@ fn bind(d: &mut Driver, model: &str, effort: Option<&str>, provider: &str, sign_
         revision: 1,
         display_name: model.into(),
         controls: Vec::new(),
+        effort_label: None,
         scope: Scope::Session,
         via: None,
     };
@@ -742,6 +743,20 @@ fn the_kept_step_shows_the_metask_model_and_its_active_level() {
     let rows = screen(&d);
     has(&rows, "Signed in to Metask\n");
     assert!(!rows.contains("Signed in to Metask ·"), "{rows}");
+}
+
+#[test]
+fn the_kept_step_shows_minimal_as_an_active_reasoning_level() {
+    assert!(metacodes_tui::app::metask::effort_active("minimal"));
+    assert!(!metacodes_tui::app::metask::effort_active("none"));
+
+    let mut d = driver(true);
+    on_metask(&mut d, "glm-5", Some("minimal"));
+    send(&mut d, "/login");
+    has(
+        &screen(&d),
+        "Signed in to Metask · glm-5 · reasoning minimal",
+    );
 }
 
 #[test]
