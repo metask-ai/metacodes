@@ -240,15 +240,23 @@ pub fn evaluate(raw: RawReasoning, remembered: ?UserChoice, wire: WireProtocol) 
     const effective = result.effective_choice orelse return result;
     result.request = switch (effective) {
         .default => .omit,
-        .off => switch (wire) {
+        .off => requestFieldsFor(.none, wire),
+        .on => requestFieldsFor(.medium, wire),
+        .level => |effort| if (effort == .none) .omit else requestFieldsFor(effort, wire),
+    };
+    return result;
+}
+
+pub fn requestFieldsFor(effort: ?types.ReasoningEffort, wire: WireProtocol) RequestFields {
+    const e = effort orelse return .omit;
+    if (e == .none) {
+        return switch (wire) {
             .anthropic_messages => .{ .anthropic_messages = .disable },
             .openai_chat_completions => .{ .openai_chat_completions = .{ .reasoning_effort = .none } },
             .openai_responses => .{ .openai_responses = .{ .effort = .none } },
-        },
-        .on => requestForPositiveEffort(.medium, wire),
-        .level => |effort| if (effort == .none) .omit else requestForPositiveEffort(effort, wire),
-    };
-    return result;
+        };
+    }
+    return requestForPositiveEffort(e, wire);
 }
 
 pub fn parseResponseHeader(raw_head_bytes: []const u8) ?HeaderTranslation {

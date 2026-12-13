@@ -1029,19 +1029,25 @@ pub const App = struct {
         // issue #16: the resolved offer's provider-declared auth scheme. Null
         // (no `--provider`) keeps the historical bearer header byte for byte.
         app.api_client.auth_scheme = config.auth_scheme;
+        const bound = app.route_state == .bound;
+        if (bound and app.config.dialect.bound() == null and app.config.dialect.request_profile == null and
+            (MetaskKeyRoute.of(app.config, app.api_client.base_url) != null or std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask")))
+        {
+            app.config.dialect = .{ .route = .metask };
+        }
         // The route's declared vendor dialect, like the auth scheme.
-        app.api_client.declared_dialect = config.dialect;
+        app.api_client.declared_dialect = app.config.dialect;
         if (app.openai_client) |*client| {
             client.dialect_resolver = app_dialect_resolver;
-            client.declared_dialect = config.dialect;
+            client.declared_dialect = app.config.dialect;
         }
         if (app.gemini_client) |*client| {
             client.dialect_resolver = app_dialect_resolver;
-            client.declared_dialect = config.dialect;
+            client.declared_dialect = app.config.dialect;
         }
         if (app.bedrock_client) |*client| {
             client.dialect_resolver = app_dialect_resolver;
-            client.declared_dialect = config.dialect;
+            client.declared_dialect = app.config.dialect;
             client.auth_scheme = config.auth_scheme;
         }
         const plugin_skill_sources = if (app.plugin_snapshot) |snapshot| snapshot.skill_sources else &.{};
@@ -1213,8 +1219,10 @@ pub const App = struct {
                         metask_listing_mod.keep(app.allocator, app.stateRoot(), session_route, listing);
                         app.metask_session_list.listedAt(now_ms);
                     } else if (options.metask_start_listing == .live) {
+                        metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, listing);
                         app.metask_session_list.listedAt(options.metask_start_listing.live.at_ms);
                     } else {
+                        metask_listing_mod.rememberInMemory(app.stateRoot(), session_route, listing);
                         @import("metacodes-internal").util.log.warn("catalog", "Metask's model list is the one kept from an earlier answer", .{});
                     }
                 } else |err| {
@@ -1244,12 +1252,9 @@ pub const App = struct {
         const metask_session_active =
             std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask") and
             app.oauth_session != null;
-        // Unbound (#484): no route, no credential, so nothing to probe and no
-        // key route to record. Nothing is sent from here until a route binds.
-        const bound = app.route_state == .bound;
         // Recorded whether or not the probe below runs or answers: a later
         // `/models` key switch probes this same gateway again.
-        if (bound) if (MetaskKeyRoute.of(config, app.api_client.base_url)) |origin| {
+        if (bound) if (MetaskKeyRoute.of(app.config, app.api_client.base_url)) |origin| {
             app.metask_key_route = .{ .gateway_origin = try allocator.dupe(u8, origin), .startup_key = api_key };
         };
         errdefer if (app.metask_key_route) |*route| route.deinit(allocator);
@@ -1263,6 +1268,7 @@ pub const App = struct {
                 // The account's key list waits for the `/models` key menu (ensureApiKeyCatalog).
                 app.api_key_catalog_load = .deferred;
                 app.loadModelCatalog(options.models_cache, options.metask_start_listing);
+                app.syncClientCatalogs();
                 app.background_catalogs = options.models_cache;
             } else {
                 @import("metacodes-internal").util.log.debug("catalog", "probeModels skipped (METACODES_NO_PROBE)", .{});
@@ -1270,6 +1276,11 @@ pub const App = struct {
             // CLI --max-tokens 覆盖(仅作用于 anthropic api_client)
             app.api_client.setMaxTokensOverride(config.max_tokens);
             app.api_client.reasoning_effort = config.reasoning_effort;
+        } else if (config.provider_kind == .openai and bound and !metask_session_active and
+            !namedByStartAlias(app.allocator, config.provider_profile) and
+            (app.config.dialect.bound() == .metask or std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask")))
+        {
+            app.loadMetaskChatKeyCatalog(io, api_key, options.models_cache, options.metask_start_listing);
         } else {
             @import("metacodes-internal").util.log.debug("catalog", "probeModels skipped (provider={s})", .{@tagName(config.provider_kind)});
         }
@@ -1334,7 +1345,7 @@ pub const App = struct {
                 .provider_kind = app.config.provider_kind,
                 .openai_protocol = app.config.openai_protocol,
                 .auth_scheme = config.auth_scheme,
-                .dialect = config.dialect,
+                .dialect = app.config.dialect,
                 .web_search = config.web_search,
             },
             .dialect_resolver = app_dialect_resolver,
@@ -2050,6 +2061,7 @@ pub const App = struct {
         app.models_picker_key_index = null;
         app.models_picker_model_index = null;
         app.models_picker_chosen_effort = .none;
+        metask_listing_mod.rememberInMemory(app.stateRoot(), .{ .key = .{ .messages_url = sign_in.messages_url, .api_key = sign_in.api_key } }, document);
         app.refreshChildCatalogSnapshots() catch |err| {
             @import("metacodes-internal").util.log.warn("catalog", "child catalog snapshot refresh failed: {s}", .{@errorName(err)});
         };
@@ -3087,6 +3099,56 @@ pub const App = struct {
         app.adoptMetaskKeyModels(app.api_client.base_url, body);
     }
 
+    fn loadMetaskChatKeyCatalog(app: *App, io: std.Io, api_key: []const u8, use_cache: bool, start_listing: MetaskStartListing) void {
+        var gw_buf: [1024]u8 = undefined;
+        var msg_buf: [1024]u8 = undefined;
+        const messages_url: ?[]const u8 = if (app.config.base_url) |base_url| blk: {
+            const gateway = metask_listing_mod.requestGateway(&gw_buf, base_url) orelse break :blk null;
+            break :blk std.fmt.bufPrint(&msg_buf, "{s}/v1/messages", .{gateway}) catch null;
+        } else metask_listing_mod.keyMessagesUrl(&msg_buf, null) catch null;
+        const handed: ?[]const u8 = switch (start_listing) {
+            .live => |live| live.body,
+            .kept => |body| body,
+            .not_needed, .failed => null,
+        };
+        if (handed) |body| {
+            app.adoptStartModels(body);
+            if (messages_url) |url| if (api_key.len > 0) {
+                metask_listing_mod.rememberInMemory(app.stateRoot(), .{ .key = .{ .messages_url = url, .api_key = api_key } }, body);
+            };
+            app.syncClientCatalogs();
+            return;
+        }
+        if (std.c.getenv("METACODES_NO_PROBE") != null or api_key.len == 0) return;
+        const resolved_url = messages_url orelse return;
+        const key_route: metask_listing_mod.Route = .{ .key = .{ .messages_url = resolved_url, .api_key = api_key } };
+        if (use_cache) {
+            if (metask_listing_mod.kept(app.allocator, app.stateRoot(), key_route)) |kept_body| {
+                defer app.allocator.free(kept_body);
+                if (app.api_client.catalog.loadFromModelsListJson(kept_body)) |_| {
+                    metask_listing_mod.rememberInMemory(app.stateRoot(), key_route, kept_body);
+                    app.syncClientCatalogs();
+                    return;
+                } else |_| {
+                    app.api_client.catalog.deinit();
+                    app.api_client.catalog = @import("metacodes-internal").api.catalog.Catalog.init(app.allocator);
+                }
+            }
+        }
+        const body = switch (metask_listing_mod.fetch(app.allocator, io, key_route, metask_listing_mod.LISTING_DEADLINE_MS)) {
+            .body => |b| b,
+            .refused, .failed => return,
+        };
+        defer app.allocator.free(body);
+        app.api_client.catalog.loadFromModelsListJson(body) catch return;
+        if (use_cache) {
+            metask_listing_mod.keep(app.allocator, app.stateRoot(), key_route, body);
+        } else {
+            metask_listing_mod.rememberInMemory(app.stateRoot(), key_route, body);
+        }
+        app.syncClientCatalogs();
+    }
+
     /// The credential header the Anthropic client's requests carry now
     /// (owned; `freeRouteAuthHeader`). Null when it cannot build one, as the
     /// client's own requests would then fail.
@@ -3203,7 +3265,9 @@ pub const App = struct {
         };
         host.ingestMetask(gateway, kept, .messages_and_chat) catch |err| {
             log.warn("catalog", "the kept Metask model list was not taken: {s}", .{@errorName(err)});
+            return;
         };
+        metask_listing_mod.rememberInMemory(app.stateRoot(), .{ .session = .{ .gateway = gateway, .bearer = "" } }, kept);
     }
 
     fn metaskSessionToken(app: *App, gateway: []const u8) ?[]u8 {
@@ -3329,6 +3393,14 @@ pub const App = struct {
         };
         if (route.models_json) |previous| app.allocator.free(previous);
         route.models_json = owned;
+        const key_secret = app.selected_api_key_owned orelse route.startup_key;
+        if (key_secret.len > 0) {
+            metask_listing_mod.rememberInMemory(
+                app.stateRoot(),
+                .{ .key = .{ .messages_url = probed_messages_url, .api_key = key_secret } },
+                document,
+            );
+        }
         // A host built before this answer holds the previous inventory, and
         // a picker kept open (#220) would otherwise go on listing it.
         if (app.provider_host) |host| {
@@ -4227,6 +4299,7 @@ pub const App = struct {
         const io = app.api_client.http_client.io;
         // A cancel from another thread (`cancelInFlightRequest`) must see a
         // complete client whenever it sees the kind that selects it.
+        var created_client = false;
         {
             app.route_mutex.lock();
             defer app.route_mutex.unlock();
@@ -4242,7 +4315,10 @@ pub const App = struct {
                     );
                     app.openai_client.?.dialect_resolver = app.api_client.dialect_resolver;
                     app.openai_client.?.overrides = buildOverridesFromConfig(app.config);
+                    app.openai_client.?.reasoning_effort = app.config.reasoning_effort;
+                    app.openai_client.?.model_context = &app.model_context;
                     app.openai_client.?.token_refresh.setRenewal(app.tokenRenewalHook());
+                    created_client = true;
                 },
                 .gemini => if (app.gemini_client == null) {
                     app.gemini_client = gemini_mod.GeminiClient.init(
@@ -4254,6 +4330,7 @@ pub const App = struct {
                     );
                     app.gemini_client.?.dialect_resolver = app.api_client.dialect_resolver;
                     app.gemini_client.?.overrides = buildOverridesFromConfig(app.config);
+                    created_client = true;
                 },
                 .bedrock => if (app.bedrock_client == null) {
                     app.bedrock_client = bedrock_mod.BedrockClient.init(
@@ -4267,9 +4344,11 @@ pub const App = struct {
                     app.bedrock_client.?.overrides = buildOverridesFromConfig(app.config);
                     app.bedrock_client.?.reasoning_effort = app.config.reasoning_effort;
                     app.bedrock_client.?.model_context = &app.model_context;
+                    created_client = true;
                 },
             }
         }
+        if (created_client) app.syncClientCatalogs();
 
         try app.switchModel(binding.request_model_id);
 
@@ -4603,15 +4682,17 @@ pub const App = struct {
         app.pending_model_switch_compact = null;
     }
 
-    pub fn setReasoningEffort(app: *App, effort: types.ReasoningEffort) !void {
+    pub fn setReasoningEffort(app: *App, effort: ?types.ReasoningEffort) !void {
         try app.provider().setReasoningEffort(effort);
         app.config.reasoning_effort = effort;
         app.emitConfig(.{ .reasoning = effort }); // U4:reasoning 单写侧 emit
     }
 
     pub fn clearReasoningEffort(app: *App) void {
+        const had_effort = app.config.reasoning_effort != null;
         app.provider().setReasoningEffort(null) catch {};
         app.config.reasoning_effort = null;
+        if (had_effort) app.emitConfig(.{ .reasoning = null });
     }
 
     pub fn routeReasoningLevels(app: *App) ?std.EnumSet(types.ReasoningEffort) {
