@@ -119,9 +119,11 @@ sessions, for example an older development build's, the install stays on
 `<prefix>/state` and moves nothing; when the move fails part way, it is undone
 and the install stays there too. `metacodes update` keeps the recorded root, so
 an install upgraded only with it stays on `<prefix>/state`. Pass
-`metacodes --state-dir <prefix>/state` to reopen the old root, or pass
 `--state-dir <prefix>/state` to `install.sh` (`-StateDir <prefix>\state` to
-`install.ps1`) to keep the install on it.
+`install.ps1`) at install time to keep the install on the old root; afterwards,
+`metacodes --state-dir <prefix>/state` reopens the old root only when nothing
+was moved (once state has moved, `<prefix>/state` is removed and the state now
+lives in `~/.metacodes`, or `%USERPROFILE%\.metacodes` on Windows).
 See [Local configuration](LOCAL_CONFIG.md#where-the-file-is) for the Windows
 paths.
 

@@ -210,18 +210,24 @@ undo itself fails it stays and one line says that each folder holds part of
 the state. `install`, `update` and
 `uninstall` (and their `--help`) start no kernel Runtime, so they never load
 or write `models.toml` in a state root of their own: the installer writes
-only `.env.example` into the state root it chose. The
-legacy directory is removed once only those disposable entries remain in it.
-The installer prints one line saying which of these happened. Rerunning
+only `.env.example` into the state root it chose. After a successful move
+leaves only disposable entries in `<prefix>/state`, the legacy directory is
+removed (`moved`); when there was nothing to move in the first place
+(`nothing_to_move`), `<prefix>/state` is left in place.
+When there was state to move, the installer prints one line saying whether
+it moved or stayed. Rerunning
 `scripts/install.sh` (or `scripts/install.ps1`) over a 0.16-style standard
 install moves `<prefix>/state` into `~/.metacodes` and switches to it (staying
 on `<prefix>/state` when it holds state and `~/.metacodes` already has another
 set, such as an older development build's, or when a move cannot complete);
 `metacodes update` passes no `--shared-state`
-([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §4.2), so it keeps the recorded root,
-and `metacodes --state-dir <prefix>/state` reopens the old root (pass
-`--state-dir <prefix>/state` to `install.sh`, or `-StateDir <prefix>\state` to
-`install.ps1`, to keep the install on it). That split is kept as designed
+([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §4.2), so it keeps the recorded root.
+Pass `--state-dir <prefix>/state` to `install.sh` (or `-StateDir <prefix>\state`
+to `install.ps1`) at install time to keep the install on the old root;
+afterwards, `metacodes --state-dir <prefix>/state` reopens the old root only
+when nothing was moved (after a move, `<prefix>/state` is removed and the
+moved state lives in `~/.metacodes`, or `%USERPROFILE%\.metacodes` on
+Windows). That split is kept as designed
 ([#1238](https://github.com/metask-ai/metacodes/issues/1238)); units up to
 0.16 have no `--shared-state`, which arrived in 0.17.0 (fe5a8358).
 
@@ -234,8 +240,9 @@ For a 0.16 default install (default prefix, record `state_root` `state`, no
   (`chooseStateRoot`). Then:
   - when `<prefix>/state` is empty or holds only disposable entries
     (`.env.example`, `agentcore/`, `cache/`, `logs/`, the migration journal,
-    the bundled `models.toml`), nothing is moved (`nothing_to_move`) and the
-    record names `~/.metacodes`. When that folder already holds a sign-in or
+    the bundled `models.toml`), nothing is moved (`nothing_to_move`),
+    `<prefix>/state` is left in place, and the record names `~/.metacodes`.
+    When that folder already holds a sign-in or
     settings this install did not write, the installer prints which files it
     will use, how to start over, and the `--state-dir <prefix>/state` that keeps
     the install's own state. Files an earlier interrupted move recorded in its
@@ -255,17 +262,18 @@ For a 0.16 default install (default prefix, record `state_root` `state`, no
 An isolated 0.16 install gets neither `--shared-state` nor a `--state-dir`,
 so both paths keep `state`. On macOS/Linux that is an install with another
 prefix, a `--dev` install, or the default prefix under another launcher name
-(`scripts/install.sh:583-584`). On Windows it is an install with another
-prefix: `scripts/install.ps1:200-202` checks only the prefix and the launcher
+(`scripts/install.sh:586-587`). On Windows it is an install with another
+prefix: `scripts/install.ps1:203-205` checks only the prefix and the launcher
 name does not matter, and the script has no `--dev`.
 
-`metacodes update` has no prefix or launcher-name flag. A leading
-`--state-dir` (`metacodes --state-dir <dir> update`, read by
-`main.zig:665`) only reaches the TinyKG repin (`update.zig:730`), not
-`install --upgrade` (`update.zig:423`), so it cannot name or record a root,
-and a `--state-dir` placed after `update` is an unknown argument
-(`main.zig:661`). Only the installer's `--state-dir`
-(`-StateDir` on Windows) names and records one.
+`metacodes update` has no prefix or launcher-name flag. `install --upgrade`
+(`update.zig:423`) receives neither `--shared-state` nor `--state-dir`, so it
+always preserves the recorded `state_root`. A leading `--state-dir`
+(`metacodes --state-dir <dir> update`, read by `main.zig:665`) only reaches
+the TinyKG repin (`update.zig:730`, forwarded to `kg install` at
+`update.zig:739`), so it cannot name or record a root, and a `--state-dir`
+placed after `update` is an unknown argument (`main.zig:661`). Only the
+installer's `--state-dir` (`-StateDir` on Windows) names and records one.
 
 CI runs both scripts on the verified release unit, and
 release.yml on the archives it publishes. For an isolated install with no
