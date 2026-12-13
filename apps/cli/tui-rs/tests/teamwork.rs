@@ -578,7 +578,7 @@ fn interview_finished_does_not_revert_once_offer_or_emit_run_finished() {
     d.kernel.offer_in_use = Some("once-offer".into());
     d.kernel.restore_offer = Some("previous-offer".into());
     d.state.offer_in_use = Some("once-offer".into());
-    d.state.pending_effort = Some("high".into());
+    d.state.pending_effort = Some(metacodes_tui::app::PendingEffort::Queued("high".into()));
     d.state.queued_commit = Some(make_commit());
     let offers_before = d.kernel.offers_asked;
 
@@ -601,7 +601,7 @@ fn interview_finished_does_not_revert_once_offer_or_emit_run_finished() {
     d2.kernel.offer_in_use = Some("once-offer".into());
     d2.kernel.restore_offer = Some("previous-offer".into());
     d2.state.offer_in_use = Some("once-offer".into());
-    d2.state.pending_effort = Some("high".into());
+    d2.state.pending_effort = Some(metacodes_tui::app::PendingEffort::Queued("high".into()));
     d2.state.queued_commit = Some(make_commit());
     interviewed(&mut d2, DRAFTED);
 
@@ -609,7 +609,10 @@ fn interview_finished_does_not_revert_once_offer_or_emit_run_finished() {
     assert_eq!(d2.kernel.offer_in_use.as_deref(), Some("once-offer"));
     assert_eq!(d2.kernel.restore_offer.as_deref(), Some("previous-offer"));
     assert_eq!(d2.state.offer_in_use.as_deref(), Some("once-offer"));
-    assert_eq!(d2.state.pending_effort.as_deref(), Some("high"));
+    assert_eq!(
+        d2.state.pending_effort,
+        Some(metacodes_tui::app::PendingEffort::Queued("high".into()))
+    );
     assert!(d2.state.queued_commit.is_some());
     assert_eq!(d2.kernel.offers_asked, offers_before);
 
@@ -618,7 +621,7 @@ fn interview_finished_does_not_revert_once_offer_or_emit_run_finished() {
     d3.kernel.offer_in_use = Some("once-offer".into());
     d3.kernel.restore_offer = Some("previous-offer".into());
     d3.state.offer_in_use = Some("once-offer".into());
-    d3.state.pending_effort = Some("high".into());
+    d3.state.pending_effort = Some(metacodes_tui::app::PendingEffort::Queued("high".into()));
     d3.state.queued_commit = Some(make_commit());
     d3.event(Event::Kernel(KernelMsg::TeamworkInterviewed(Err(
         "aborted".into(),
@@ -626,7 +629,10 @@ fn interview_finished_does_not_revert_once_offer_or_emit_run_finished() {
     assert_eq!(d3.kernel.runs_finished, 0);
     assert_eq!(d3.kernel.offer_in_use.as_deref(), Some("once-offer"));
     assert_eq!(d3.kernel.restore_offer.as_deref(), Some("previous-offer"));
-    assert_eq!(d3.state.pending_effort.as_deref(), Some("high"));
+    assert_eq!(
+        d3.state.pending_effort,
+        Some(metacodes_tui::app::PendingEffort::Queued("high".into()))
+    );
     assert!(d3.state.queued_commit.is_some());
     assert!(d3.kernel.inputs.is_empty());
 }
