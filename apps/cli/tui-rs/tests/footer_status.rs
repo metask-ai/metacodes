@@ -865,6 +865,7 @@ fn model_switch_clears_cached_window_and_ignores_mismatched_describe() {
         display_name: "Gemini 3.8 Flash".into(),
         scope: Scope::Session,
         controls: Vec::new(),
+        effort_label: None,
         via: None,
     };
     let route = serde_json::json!({
@@ -944,6 +945,7 @@ fn model_switch_clears_cached_window_and_ignores_mismatched_describe() {
         display_name: "my-local-model".into(),
         scope: Scope::Session,
         controls: Vec::new(),
+        effort_label: None,
         via: None,
     };
     let local_route = serde_json::json!({

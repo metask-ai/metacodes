@@ -930,7 +930,11 @@ fn route_status(out: &mut Styled, state: &UiState, model: &str, describe: &Value
         "  Credential:  {}",
         state.credential_label.as_deref().unwrap_or("unknown")
     ));
-    if let Some(effort) = state.effort.as_deref().filter(|e| *e != "none") {
+    if let Some(effort) = state
+        .effort
+        .as_deref()
+        .filter(|e| super::metask::effort_active(e))
+    {
         out.plain(&format!("  Reasoning:   {}", effort_label(state, effort)));
     }
     if let Some(offered) = state.current_offer.as_ref().and_then(|o| o.context_window) {

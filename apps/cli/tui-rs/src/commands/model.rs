@@ -215,11 +215,13 @@ fn commit(state: &UiState, offer: &Offer) -> Vec<Effect> {
         .remembered_effort_for_offer(offer)
         .map(|effort| vec![("reasoning_effort".to_string(), effort)])
         .unwrap_or_default();
+    let effort_label = model_picker::effort_label_for_controls(offer, &controls);
     vec![Effect::SelectOffer(model_picker::Commit {
         offer_id: offer.offer_id.clone(),
         revision: offer.revision,
         display_name: offer.display_name.clone(),
         controls,
+        effort_label,
         scope: model_picker::Scope::Session,
         via: None,
     })]

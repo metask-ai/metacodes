@@ -112,6 +112,7 @@ fn choosing_a_model_binds_the_session_and_messages_go_out_again() {
         revision: 1,
         display_name: "glm-5".into(),
         controls: Vec::new(),
+        effort_label: None,
         scope: Scope::Session,
         via: None,
     };

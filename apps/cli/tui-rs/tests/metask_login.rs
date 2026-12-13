@@ -662,6 +662,7 @@ fn bind(d: &mut Driver, model: &str, effort: Option<&str>, provider: &str, sign_
         revision: 1,
         display_name: model.into(),
         controls: Vec::new(),
+        effort_label: None,
         scope: Scope::Session,
         via: None,
     };

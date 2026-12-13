@@ -474,6 +474,9 @@ fn status_and_config_show_the_session_status() {
     d.state.effort = Some("high".into());
     send(&mut d, "/status");
     assert!(last(&d).1.contains("\n  Reasoning:   high\n"));
+    d.state.effort = Some("NONE".into());
+    send(&mut d, "/status");
+    assert!(!last(&d).1.contains("Reasoning:"), "{}", last(&d).1);
 }
 
 #[test]

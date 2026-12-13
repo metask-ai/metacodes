@@ -656,6 +656,7 @@ fn the_end_of_a_reply_lets_the_host_put_a_one_turn_model_back_before_a_queued_co
         revision: 0,
         display_name: "x".into(),
         controls: Vec::new(),
+        effort_label: None,
         scope: Scope::Session,
         via: None,
     });
