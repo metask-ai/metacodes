@@ -113,14 +113,15 @@ directory. For side-by-side installs, give each its own
 A standard install made before 0.17.0 kept its state in `<prefix>/state`.
 Rerunning `scripts/install.sh` or `scripts/install.ps1` over it moves that
 state (config, sign-in, `.env`, sessions, the TinyKG memory store,
-`models.toml`) into `~/.metacodes` and switches to it. When `~/.metacodes`
-already holds another sign-in, configuration or sessions, for example an
-older development build's, the install stays on `<prefix>/state` and moves
-nothing; when the move fails part way, it is undone and
-the install stays there too. `metacodes update` keeps the recorded root, so an
-install upgraded only with it stays on `<prefix>/state`. Pass
-`--state-dir <prefix>/state` to reopen the old root (or to keep the install on
-it when rerunning the installer).
+`models.toml`) into `~/.metacodes` and switches to it. When `<prefix>/state`
+holds state and `~/.metacodes` already holds another sign-in, configuration or
+sessions, for example an older development build's, the install stays on
+`<prefix>/state` and moves nothing; when the move fails part way, it is undone
+and the install stays there too. `metacodes update` keeps the recorded root, so
+an install upgraded only with it stays on `<prefix>/state`. Pass
+`metacodes --state-dir <prefix>/state` to reopen the old root, or pass
+`--state-dir <prefix>/state` to `install.sh` (`-StateDir <prefix>\state` to
+`install.ps1`) to keep the install on it.
 See [Local configuration](LOCAL_CONFIG.md#where-the-file-is) for the Windows
 paths.
 

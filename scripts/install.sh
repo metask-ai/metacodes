@@ -75,9 +75,10 @@ Rerunning over an install of this product replaces its version, never with an
 older version unless --allow-downgrade; foreign files and other launchers are
 never replaced without --force. Rerunning over a 0.16-style standard install
 (default prefix, launcher `metacodes`, recorded root `state`, no --state-dir)
-switches to ~/.metacodes (moving <prefix>/state when ~/.metacodes has no other
-state, such as an older development build's); pass --state-dir <prefix>/state
-to reopen or keep the old root. Other installs keep their state root.
+moves <prefix>/state into ~/.metacodes and switches to it (staying on
+<prefix>/state if it holds state and ~/.metacodes already has another set,
+such as an older development build's); pass --state-dir <prefix>/state to
+reopen or keep the old root. Other installs keep their state root.
 
 Once installed, `metacodes update` brings the install up to date from CloudBase
 (doc/UPDATE_DESIGN.md) and keeps the recorded state root, whatever it was
