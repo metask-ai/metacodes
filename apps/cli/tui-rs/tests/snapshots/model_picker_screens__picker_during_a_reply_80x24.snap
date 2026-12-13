@@ -1,6 +1,6 @@
 ---
 source: tests/model_picker_screens.rs
-expression: screen(&d)
+expression: rendered
 ---
 "╭─ metacodes v0.0.0-test ─────────────────────────────────────────────────────╮ "
 "│  fake-model · scripted kernel                                               │ "
@@ -11,15 +11,15 @@ expression: screen(&d)
 "  Search: Type to filter…                                                       "
 "  ───────────────────────────────────────────────────────────────────────────── "
 "  metask                                                                        "
-"     Claude Opus 4.6        200K                                                "
-"     Claude Opus 4.5        200K                                                "
-"     Claude Sonnet 4.6      200K                                                "
-"  >* Claude Sonnet 4        200K                                                "
-"     Claude Haiku 4.5       200K                                                "
-"     Claude Haiku 3.5       200K                                                "
+"     Claude Opus 4.6            200K                                            "
+"     Claude Opus 4.5            200K                                            "
+"     Claude Sonnet 4.6          200K                                            "
+"  >* Claude Sonnet 4            200K                                            "
+"     Claude Haiku 4.5           200K                                            "
+"     Claude Haiku 3.5           200K                                            "
 "  deepseek                                                                      "
-"     DeepSeek V4 Pro          1M                                                "
-"     DeepSeek V4.1 Flash      1M                                                "
+"     DeepSeek V4 Pro              1M                                            "
+"     DeepSeek V4.1 Flash          1M                                            "
 "  ───────────────────────────────────────────────────────────────────────────── "
 "  Effort    not adjustable                                                      "
 "  ↑/↓ navigate · enter select · tab scope · esc cancel                     4/12 "

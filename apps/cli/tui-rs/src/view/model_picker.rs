@@ -233,13 +233,11 @@ struct Layout {
 }
 
 impl Layout {
-    fn of(offers: &[Offer], rows: &[Row], cols: usize) -> Self {
-        let mut longest = 12;
-        for row in rows {
-            if let Row::Model { offer, .. } = row {
-                longest = longest.max(offers[*offer].display_name.width());
-            }
-        }
+    fn of(offers: &[Offer], cols: usize) -> Self {
+        let longest = offers
+            .iter()
+            .map(|offer| offer.display_name.width())
+            .fold(12, usize::max);
         let room = cols.saturating_sub(1).saturating_sub(5 + WINDOW);
         Self {
             cols,
@@ -905,7 +903,7 @@ pub fn lines_for(picker: &Picker, width: u16, replying: bool, unicode: bool) -> 
         sticky_heading(&visible, top)
     };
     let first = if sticky.is_some() { top + 1 } else { top };
-    let layout = Layout::of(&picker.offers, &visible[first..end], cols);
+    let layout = Layout::of(&picker.offers, cols);
     if let Some(heading) = sticky {
         out.push(sticky_line(picker, &layout, heading, &visible[top..end]));
     }
