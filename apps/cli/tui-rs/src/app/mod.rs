@@ -2329,11 +2329,20 @@ fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<
 fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
     use model_picker::Key as K;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let foreign = key
+        .modifiers
+        .intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META);
     let mapped = match key.code {
-        KeyCode::Char('c') if ctrl => K::Cancel,
-        KeyCode::Char('l') if ctrl => return vec![Effect::ClearAndRedraw],
-        KeyCode::Char('r') if ctrl => K::Retry,
-        KeyCode::Char(_) if ctrl => return Vec::new(),
+        KeyCode::Char('c') if ctrl && !foreign => K::Cancel,
+        KeyCode::Char('l') if ctrl && !foreign => return vec![Effect::ClearAndRedraw],
+        KeyCode::Char('r') if ctrl && !foreign => K::Retry,
+        KeyCode::Char('h') if ctrl && !foreign => K::Backspace,
+        KeyCode::Char('w') if ctrl && !foreign => K::DeleteWord,
+        KeyCode::Char('u') if ctrl && !foreign => K::ClearFilter,
+        KeyCode::Char('n') if ctrl && !foreign => K::Down,
+        KeyCode::Char('p') if ctrl && !foreign => K::Up,
+        KeyCode::Char(_) if ctrl || foreign => return Vec::new(),
         KeyCode::Char(c) => K::Char(c),
         KeyCode::Up => K::Up,
         KeyCode::Down => K::Down,
@@ -2345,7 +2354,10 @@ fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
         KeyCode::Right => K::Right,
         KeyCode::Enter => K::Enter,
         KeyCode::Esc => K::Escape,
+        KeyCode::Backspace if alt => K::DeleteWord,
         KeyCode::Backspace => K::Backspace,
+        KeyCode::BackTab => K::CycleScopeBack,
+        KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => K::CycleScopeBack,
         KeyCode::Tab => K::CycleScope,
         _ => return Vec::new(),
     };
