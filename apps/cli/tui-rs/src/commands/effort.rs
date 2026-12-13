@@ -4,7 +4,6 @@ use crate::app::Effect;
 use crate::app::EffortSetting;
 use crate::app::PendingEffort;
 use crate::app::UiState;
-use crate::app::model_picker;
 use crate::app::reports;
 use crate::transcript::CellKind;
 
@@ -19,10 +18,7 @@ pub const COMMAND: Command = Command {
 fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
     if args.is_empty() {
         let current = match state.effort.as_deref() {
-            Some(value) => state
-                .current_effort_control()
-                .map(|spec| model_picker::control_value_label(spec, value).to_string())
-                .unwrap_or_else(|| value.to_string()),
+            Some(value) => reports::effort_label(state, value).to_string(),
             None => "not set (the route's default)".to_string(),
         };
         state.push_result(&format!(

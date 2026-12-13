@@ -492,9 +492,12 @@ uses the same session interface with its terminal input queue.
   same-named skills); an unknown `/head` is a skill candidate; anything else is
   a prompt. The verb table is the single registry — hosts do not parse slash
   commands themselves.
-- **Service verbs** (equivalent across hosts): `/model use <id>`, `/mode
+- **Service verbs** (equivalent across hosts): `/model use <id>` (switching to
+  a different model clears the session's reasoning effort in web and daemon and
+  forwards that clear to the AgentCore session), `/mode
   [name]`, `/effort <level>` (a level the current route declares, or any
-  level when the route has no catalog entry), `/compact`, `/add-dir <path>`, `/theme <v>`,
+  level when the route has no catalog entry) and `/effort default` (clears the
+  reasoning effort back to the model default), `/compact`, `/add-dir <path>`, `/theme <v>`,
   `/retry`, `/edit <n> <text>`, `/commit`, `/review`, `/init`, plus
   prompt and `!cmd` submission; `/mode` alone reports the mode in force and
   changes nothing. Web/daemon reach them via `POST /command`
@@ -1038,10 +1041,11 @@ removable by running uninstall again), and 2 means a usage error.
   later `/model` or `/alias use` choice replaces the earlier one, a later
   `/effort <level>` the earlier level, and a later `/skills` change the
   earlier change to the same skill. When the reply ends, however it ends,
-  the model choice is committed first, then the effort level is set, then
-  the skill overrides are written, whatever order they were typed in. The
-  level is therefore set on the model the session has after the switch, and
-  a model that takes no reasoning level answers `/effort failed: ...`. The
+  the model choice is committed first, the skill overrides are written next in
+  the same step, and the effort level is set last — once a queued model switch
+  has answered and its offers have reloaded — whatever order they were typed
+  in. The level is therefore set on the model the session has after the switch,
+  and a model that takes no reasoning level answers `/effort failed: ...`. The
   `/skills` dialog shows what is saved, not the changes that are waiting:
   opened again in the same reply it cannot take a waiting change back, and
   closing it unchanged prints `No changes` while the waiting changes are

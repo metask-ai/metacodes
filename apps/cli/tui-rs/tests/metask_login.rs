@@ -745,6 +745,20 @@ fn the_kept_step_shows_the_metask_model_and_its_active_level() {
 }
 
 #[test]
+fn the_kept_step_shows_minimal_as_an_active_reasoning_level() {
+    assert!(metacodes_tui::app::metask::effort_active("minimal"));
+    assert!(!metacodes_tui::app::metask::effort_active("none"));
+
+    let mut d = driver(true);
+    on_metask(&mut d, "glm-5", Some("minimal"));
+    send(&mut d, "/login");
+    has(
+        &screen(&d),
+        "Signed in to Metask · glm-5 · reasoning minimal",
+    );
+}
+
+#[test]
 fn a_metask_api_key_route_shows_no_model_and_its_401_is_not_a_refused_sign_in() {
     let mut d = driver(true);
     on_metask_key(&mut d, "glm-5", Some("high"));

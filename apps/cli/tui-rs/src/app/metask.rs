@@ -141,7 +141,7 @@ pub struct MetaskDialog {
 }
 
 pub fn effort_active(effort: &str) -> bool {
-    !matches!(effort, "none" | "minimal")
+    !effort.is_empty() && !effort.eq_ignore_ascii_case("none")
 }
 
 fn control_from_legacy_model(efforts: Vec<String>, vocabulary: &str) -> Option<Control> {
@@ -596,7 +596,10 @@ fn standing(state: &UiState) -> Standing {
     }
     let model = &state.info.model;
     Standing::OnModel(match state.effort.as_deref().filter(|e| effort_active(e)) {
-        Some(effort) => format!("{model} · reasoning {effort}"),
+        Some(effort) => format!(
+            "{model} · reasoning {}",
+            super::reports::effort_label(state, effort)
+        ),
         None => model.clone(),
     })
 }

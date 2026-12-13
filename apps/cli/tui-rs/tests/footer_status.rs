@@ -9,6 +9,7 @@ use crossterm::event::KeyModifiers;
 use metacodes_tui::app::Event;
 use metacodes_tui::app::mcp::MCP_POLL;
 use metacodes_tui::app::model_picker::Commit;
+use metacodes_tui::app::model_picker::Control;
 use metacodes_tui::app::model_picker::Offer;
 use metacodes_tui::app::model_picker::Scope;
 use metacodes_tui::app::reports;
@@ -1189,4 +1190,81 @@ fn verbatim_rendered_footer_samples() {
             println!("VERBATIM w={w} state={label} |{row}|");
         }
     }
+}
+
+#[test]
+fn footer_uses_control_value_labels_for_thinking_and_multilevel_models() {
+    let mut thinking_offer = make_offer("glm-flash", "glm-5.3-flash", "GLM Flash", Some(200_000));
+    thinking_offer.controls.push(Control {
+        id: "reasoning_effort".into(),
+        label: "Thinking".into(),
+        values: vec!["none".into(), "medium".into()],
+        default: Some("medium".into()),
+        warning: None,
+    });
+    let thinking_on = configured_driver(
+        80,
+        Some(thinking_offer.clone()),
+        "glm-5.3-flash",
+        Some("medium"),
+        0,
+        Look::Dark,
+    );
+    let on_line = view::footer_line(&thinking_on.state).to_string();
+    assert!(
+        on_line.ends_with("GLM Flash · on · 0% (0/200K)"),
+        "{on_line}"
+    );
+    assert!(!on_line.contains("medium"), "{on_line}");
+
+    let thinking_off = configured_driver(
+        80,
+        Some(thinking_offer),
+        "glm-5.3-flash",
+        Some("none"),
+        0,
+        Look::Dark,
+    );
+    let off_line = view::footer_line(&thinking_off.state).to_string();
+    assert!(
+        off_line.ends_with("GLM Flash · off · 0% (0/200K)"),
+        "{off_line}"
+    );
+    assert!(!off_line.contains("none"), "{off_line}");
+
+    let mut multilevel_offer = make_offer("hy4", "hy4-flash", "HY4 Flash", Some(200_000));
+    multilevel_offer.controls.push(Control {
+        id: "reasoning_effort".into(),
+        label: "Reasoning effort".into(),
+        values: vec!["none".into(), "low".into(), "medium".into(), "high".into()],
+        default: None,
+        warning: None,
+    });
+    let multi_off = configured_driver(
+        80,
+        Some(multilevel_offer.clone()),
+        "hy4-flash",
+        Some("none"),
+        0,
+        Look::Dark,
+    );
+    let multi_off_line = view::footer_line(&multi_off.state).to_string();
+    assert!(
+        multi_off_line.ends_with("HY4 Flash · off · 0% (0/200K)"),
+        "{multi_off_line}"
+    );
+
+    let multi_med = configured_driver(
+        80,
+        Some(multilevel_offer),
+        "hy4-flash",
+        Some("medium"),
+        0,
+        Look::Dark,
+    );
+    let multi_med_line = view::footer_line(&multi_med.state).to_string();
+    assert!(
+        multi_med_line.ends_with("HY4 Flash · medium · 0% (0/200K)"),
+        "{multi_med_line}"
+    );
 }

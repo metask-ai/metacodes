@@ -4622,8 +4622,13 @@ restored policy.
 
 Each is a mutation: BUSY while a Run, compact, checkpoint or other mutation is
 in progress, and a refusal changes nothing. `set_reasoning_effort` sets the
-effort every later provider request carries, null returns the provider to
-its default; a provider that takes none is `effort_unsupported`.
+effort later provider requests carry, null returns the provider to its
+default; a provider that takes none is `effort_unsupported`. On a Metask
+route, when the session's synced Metask catalog gives a model no reasoning
+options (no `capabilities.reasoning` or supported legacy `effort` options,
+`supported` or `translated` not `true`, or no selectable levels and
+`disable.supported` not `true`), requests omit all reasoning fields whatever
+effort is set.
 
 `set_route` moves the Session to another provider connection, the TUI's
 provider switch: the provider, protocol, endpoint, credential and model change
@@ -4642,9 +4647,16 @@ otherwise); absent keeps the historical `authorization: Bearer` bytes.
 either sends the bytes it sent before.
 
 `SessionHostConfigV1` carries neither field. A Host that creates or restores a
-Session on a route that needs them calls `set_route` with the full route
-before the Session's first Run; the Session is idle then, and the first
-request already carries the header and dialect.
+Session on a route that needs a custom `auth_scheme` or another `dialect`
+calls `set_route` with the full route before the Session's first Run; the
+Session is idle then, and the first request already carries the header and
+dialect. A Session whose `base_url` matches the Metask gateway (the stored
+Metask sign-in's gateway, the Metask key gateway — including an Anthropic
+session with no `base_url`, which defaults to it — or a route with a stored
+Metask catalog) binds the `metask` dialect and loads its Metask catalog at
+creation without calling `set_route`; the catalog is refreshed before runs and
+on `set_route` when its generation changes, and cleared when leaving the
+`metask` dialect.
 
 A route whose `base_url` is the model gateway of the stored Metask sign-in
 (`<state root>/oauth/metask.json`), given at `create` or by `set_route`, keeps
