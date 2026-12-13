@@ -630,66 +630,6 @@ _SINGLE_CHOICE_MODELS = [
 ]
 
 
-def test_cli_login_offers_default_and_off_where_efforts_is_omitted_and_sends_nothing_by_default(bin_path):
-    if IS_WINDOWS:
-        raise SkipTest("the CLI's choices are answered over a POSIX pty here")
-    with MetaskMock(models=_MISSING_EFFORTS_MODELS) as mock:
-        home, state, env = _case(mock)
-        code, out = _cli(os.path.abspath(bin_path), ["login", "--provider", "metask", "--no-browser"], _cli_env(env), [
-            ("Select model:", "1\r"),
-            ("Select reasoning effort:", "\r"),
-        ])
-        text = out.decode("utf-8", "replace")
-        assert code == 0, f"exit {code}:\n{text}"
-        assert "1. default" in text and "2. off" in text and "the only choice" not in text, text
-        assert f"Signed in to Metask with the device code as {ACCOUNT_NAME}. Model kimi-k3.1-pro, reasoning default." in text, text
-        with open(os.path.join(state, "auth.json")) as f:
-            assert json.load(f) == {"selected_model": "kimi-k3.1-pro"}
-
-        work = case_tmpdir("cc-tty-login-work-")
-        proc = subprocess.run([os.path.abspath(bin_path), "-p", "hello"], stdin=subprocess.DEVNULL,
-                              capture_output=True, env=_cli_env(env), cwd=work, timeout=60)
-        said = (proc.stdout + proc.stderr).decode("utf-8", "replace")
-        assert proc.returncode == 0, f"exit {proc.returncode}:\n{said}"
-        assert "context blocking limit" not in said, said
-        assert "METASK_MOCK_REPLY" in said, said
-        request = mock.message_bodies[-1]
-        sent = {k: request.get(k) for k in ("model", "max_tokens", "thinking", "output_config")}
-        assert sent == {"model": "kimi-k3.1-pro", "max_tokens": 524288, "thinking": None,
-                        "output_config": None}, sent
-
-        code_off, out_off = _cli(os.path.abspath(bin_path), ["login", "--provider", "metask", "--no-browser", "--reauth"], _cli_env(env), [
-            ("Select model:", "1\r"),
-            ("Select reasoning effort:", "2\r"),
-        ])
-        text_off = out_off.decode("utf-8", "replace")
-        assert code_off == 0, f"exit {code_off}:\n{text_off}"
-        assert f"Signed in to Metask with the device code as {ACCOUNT_NAME}. Model kimi-k3.1-pro, reasoning off." in text_off, text_off
-        with open(os.path.join(state, "auth.json")) as f:
-            assert json.load(f) == {"selected_model": "kimi-k3.1-pro", "reasoning_effort": "none"}
-
-        proc_off = subprocess.run([os.path.abspath(bin_path), "-p", "hello"], stdin=subprocess.DEVNULL,
-                                  capture_output=True, env=_cli_env(env), cwd=work, timeout=60)
-        said_off = (proc_off.stdout + proc_off.stderr).decode("utf-8", "replace")
-        assert proc_off.returncode == 0, f"exit {proc_off.returncode}:\n{said_off}"
-        assert "METASK_MOCK_REPLY" in said_off, said_off
-        request_off = mock.message_bodies[-1]
-        sent_off = {k: request_off.get(k) for k in ("model", "max_tokens", "thinking", "output_config")}
-        assert sent_off == {"model": "kimi-k3.1-pro", "max_tokens": 524288, "thinking": {"type": "disabled"},
-                            "output_config": None}, sent_off
-
-
-_SINGLE_CHOICE_MODELS = [
-    {"id": "glm-5-air", "max_input_tokens": 128000, "max_tokens": 16000,
-     "capabilities": {"endpoints": {"messages": {"supported": True, "status": "supported"}},
-                      "effort": _GATEWAY_EFFORT_BLOCK}},
-    {"id": "single-level-model", "max_input_tokens": 128000, "max_tokens": 16000,
-     "capabilities": {"endpoints": {"messages": {"supported": True, "status": "supported"}},
-                      "reasoning": {"supported": True, "translated": True, "efforts": ["high"],
-                                    "disable": {"supported": False}}}},
-]
-
-
 def test_cli_login_does_not_ask_for_a_reasoning_effort_a_model_has_one_choice_of(bin_path):
     if IS_WINDOWS:
         raise SkipTest("the CLI's choices are answered over a POSIX pty here")
