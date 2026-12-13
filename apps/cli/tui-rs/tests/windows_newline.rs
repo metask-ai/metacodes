@@ -90,7 +90,13 @@ fn footer_of_a_draft_continued_with_a_backslash(env: &[(&str, &str)]) -> (Vec<St
     press(&mut s, &BACKSLASH, &["a\\"]);
     press(&mut s, &PLAIN_ENTER, &["a", ""]);
     assert_eq!(sent_messages(&s), Vec::<String>::new(), "{}", s.dump());
-    let footer = s.footer().trim().to_string();
+    let footer = s
+        .footer()
+        .trim()
+        .split("  ")
+        .next()
+        .unwrap_or_default()
+        .to_string();
     (above, footer)
 }
 

@@ -16,6 +16,7 @@ use crate::view::theme;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Purpose {
     Status,
+    RefreshContext,
     Agents,
     Hooks,
     Mcp,
@@ -213,7 +214,17 @@ pub fn adopt_offers(state: &mut UiState, json: &str) {
     {
         state.route_model = Some(super::model_picker::ModelKey::of(offer));
     }
+    let offer_changed = state
+        .current_offer
+        .as_ref()
+        .map(|o| (o.offer_id.as_str(), o.context_window))
+        != current
+            .as_ref()
+            .map(|o| (o.offer_id.as_str(), o.context_window));
     state.current_offer = current;
+    if offer_changed {
+        state.context_window = None;
+    }
 }
 
 pub fn reconcile_current_offer(state: &mut UiState) -> Vec<Effect> {
@@ -245,6 +256,9 @@ pub fn reconcile_current_offer(state: &mut UiState) -> Vec<Effect> {
 #[must_use]
 pub fn adopt_route(state: &mut UiState, json: &str) -> Effect {
     let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+    let prev_model = state.info.model.clone();
+    let prev_offer = state.current_offer.as_ref().map(|o| o.offer_id.clone());
+    let prev_route_model = state.route_model.clone();
     if let Some(model) = v["model"].as_str() {
         state.info.model = model.to_string();
     }
@@ -264,6 +278,12 @@ pub fn adopt_route(state: &mut UiState, json: &str) -> Effect {
         (Some(provider), Some(model)) => Some(super::model_picker::ModelKey::new(provider, model)),
         _ => None,
     };
+    if state.info.model != prev_model
+        || state.current_offer.as_ref().map(|o| o.offer_id.as_str()) != prev_offer.as_deref()
+        || state.route_model != prev_route_model
+    {
+        state.context_window = None;
+    }
     state.route_endpoint = v["endpoint"].as_str().map(str::to_string);
     state.credential_label = v["credential"].as_str().map(str::to_string);
     state.metask_sign_in = v["metask_sign_in"].as_bool().unwrap_or(false);
@@ -1123,11 +1143,18 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
     };
     match purpose {
         Purpose::Status => match json {
-            Ok(json) => status_report(state, &json).push(state),
+            Ok(json) => {
+                state.adopt_describe_context(&json);
+                status_report(state, &json).push(state)
+            }
             Err(err) if err.starts_with("Busy") && state.is_generating() => {
                 status_while_replying(state).push(state)
             }
             Err(_) => status_report(state, "{}").push(state),
+        },
+        Purpose::RefreshContext => match json {
+            Ok(json) if state.adopt_describe_context(&json) => vec![Effect::Redraw],
+            _ => Vec::new(),
         },
         Purpose::Agents => match json {
             Ok(json) => agents_report(&json).push(state),

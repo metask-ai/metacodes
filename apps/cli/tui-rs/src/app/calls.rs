@@ -244,9 +244,42 @@ pub fn prepare_turn<K: Kernel + ?Sized>(state: &mut UiState, kernel: &mut K) {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContextReading {
+    pub model: Option<String>,
+    pub estimated_tokens: u64,
+    pub window_tokens: Option<u64>,
+}
+
+pub fn parse_context_reading(json: &str) -> Option<ContextReading> {
+    let value: serde_json::Value = serde_json::from_str(json).ok()?;
+    let reading = &value["context"];
+    let estimated_tokens = reading["estimated_tokens"].as_u64()?;
+    let window_tokens = reading["window_tokens"].as_u64().filter(|&w| w > 0);
+    let model = value["model"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(ContextReading {
+        model,
+        estimated_tokens,
+        window_tokens,
+    })
+}
+
+pub fn describe_context<K: Kernel + ?Sized>(kernel: &mut K) -> Option<ContextReading> {
+    let Ok(Reply::Json(json)) =
+        kernel.call(&Call::Json(crate::kernel::Slot::Describe, "{}".into()))
+    else {
+        return None;
+    };
+    parse_context_reading(&json)
+}
+
 pub fn finish_run<K: Kernel + ?Sized>(kernel: &mut K) -> Option<Event> {
     let reverted = kernel.run_finished().then(|| bound_route(&*kernel));
-    Some(Event::RunReverted(reverted))
+    let context = describe_context(kernel);
+    Some(Event::RunReverted { reverted, context })
 }
 
 pub fn scrub(text: &mut String) {
@@ -456,7 +489,15 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
                 );
                 state.transcript.scroll_to_bottom();
                 state.start_generating();
-                vec![Effect::RunInput(text), Effect::RedrawNow]
+                vec![
+                    super::reports::ask(
+                        super::reports::Purpose::RefreshContext,
+                        crate::kernel::Slot::Describe,
+                        "{}".into(),
+                    ),
+                    Effect::RunInput(text),
+                    Effect::RedrawNow,
+                ]
             }
             Err(err) => {
                 let refusal = edit_refusal(error_name(&err));
@@ -480,6 +521,22 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
         },
         Ask::Compact => match outcome {
             Ok(Reply::Compact(report)) => {
+                match report.outcome {
+                    CompactOutcome::Compacted | CompactOutcome::Degraded => {
+                        state.context_tokens = report.after_tokens;
+                    }
+                    CompactOutcome::NoChange => {
+                        if report.after_tokens > 0 {
+                            state.context_tokens = report.after_tokens;
+                        } else if report.before_tokens > 0 || report.messages == 0 {
+                            state.context_tokens = report.before_tokens;
+                        }
+                    }
+                    CompactOutcome::Aborted => {}
+                }
+                if report.window_tokens > 0 {
+                    state.context_window = Some(report.window_tokens);
+                }
                 let text = compact_report(&report);
                 let kind = if report.outcome == CompactOutcome::Degraded {
                     CellKind::ResultWarn

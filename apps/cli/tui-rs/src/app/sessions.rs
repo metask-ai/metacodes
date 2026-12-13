@@ -110,6 +110,7 @@ pub fn resumed(state: &mut UiState, line: &str, messages: &[SavedMessage]) -> Ve
     state.segment_cell = None;
     state.goal_status = None;
     state.loop_remaining = None;
+    state.context_tokens = 0;
     state.push_banner();
     super::replay(state, messages);
     state.echo_user(line);
@@ -122,6 +123,11 @@ pub fn resumed(state: &mut UiState, line: &str, messages: &[SavedMessage]) -> Ve
     );
     state.transcript.scroll_to_bottom();
     let mut fx = super::feedback::new_session(state);
+    fx.push(super::reports::ask(
+        super::reports::Purpose::RefreshContext,
+        crate::kernel::Slot::Describe,
+        "{}".into(),
+    ));
     fx.push(Effect::ClearAndRedraw);
     fx
 }

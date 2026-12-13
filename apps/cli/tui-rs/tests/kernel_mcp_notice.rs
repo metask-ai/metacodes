@@ -25,7 +25,8 @@ fn tick(state: &mut UiState, kernel: &mut RealKernel) -> String {
             dispatch(state, reply, now);
         }
     }
-    footer_line(state).to_string()
+    let raw = footer_line(state).to_string();
+    raw.split("  ").next().unwrap_or(&raw).to_string()
 }
 
 #[test]

@@ -495,7 +495,7 @@ fn ctrl_r_searches_history_newest_first_and_enter_takes_the_match() {
     d.event(key(KeyCode::Enter));
     assert!(d.state.search.is_none());
     assert_eq!(d.state.composer.text(), "git log");
-    assert_eq!(d.rows().last().unwrap(), "");
+    assert_eq!(d.rows().last().unwrap().split("  ").next().unwrap(), "");
 }
 
 #[test]
@@ -536,7 +536,10 @@ fn a_large_paste_is_stored_under_the_state_root_and_sent_expanded() {
         std::fs::read_to_string(root.path().join("pastes/1.txt")).unwrap(),
         "one\ntwo\nthree\nfour"
     );
-    assert_eq!(d.rows().last().unwrap(), " paste again to expand");
+    assert_eq!(
+        d.rows().last().unwrap().split("  ").next().unwrap(),
+        " paste again to expand"
+    );
     typed(&mut d, " please");
     d.event(key(KeyCode::Enter));
     assert_eq!(
@@ -607,7 +610,7 @@ fn bang_on_an_empty_prompt_switches_to_shell_mode_and_backspace_leaves_it() {
     assert_eq!(cell.fg, metacodes_tui::view::theme::warn().fg.unwrap());
     typed(&mut d, "ls -la");
     assert_eq!(input_row(&d), "! ls -la");
-    assert_eq!(d.rows().last().unwrap(), "");
+    assert_eq!(d.rows().last().unwrap().split("  ").next().unwrap(), "");
     for _ in 0..6 {
         d.event(key(KeyCode::Backspace));
     }
@@ -665,12 +668,15 @@ fn shift_tab_cycles_default_and_accept_edits_during_a_reply_too() {
     assert_eq!(d.state.info.permission_mode, "accept_edits");
     assert_eq!(d.kernel.modes, vec!["accept_edits".to_string()]);
     assert_eq!(
-        d.rows().last().unwrap(),
+        d.rows().last().unwrap().split("  ").next().unwrap(),
         " ⏵⏵ accept edits on (shift+tab to cycle)"
     );
     d.event(key(KeyCode::BackTab));
     assert_eq!(d.state.info.permission_mode, "default");
-    assert_eq!(d.rows().last().unwrap(), " ? for shortcuts");
+    assert_eq!(
+        d.rows().last().unwrap().split("  ").next().unwrap(),
+        " ? for shortcuts"
+    );
     d.advance(2);
     assert!(d.state.is_generating());
     d.event(key(KeyCode::BackTab));
@@ -692,12 +698,15 @@ fn shift_tab_while_the_kernel_is_busy_waits_for_the_turn_to_end() {
     assert_eq!(d.state.info.permission_mode, "default");
     assert!(d.kernel.modes.is_empty());
     assert_eq!(
-        d.rows().last().unwrap(),
+        d.rows().last().unwrap().split("  ").next().unwrap(),
         " default → accept edits once this turn ends · esc to interrupt"
     );
     d.event(key(KeyCode::BackTab));
     assert_eq!(d.state.pending_mode, None);
-    assert_eq!(d.rows().last().unwrap(), " esc to interrupt");
+    assert_eq!(
+        d.rows().last().unwrap().split("  ").next().unwrap(),
+        " esc to interrupt"
+    );
     d.event(key(KeyCode::BackTab));
     assert_eq!(d.state.pending_mode.as_deref(), Some("accept_edits"));
     d.kernel.refuse_mode = None;
@@ -707,7 +716,7 @@ fn shift_tab_while_the_kernel_is_busy_waits_for_the_turn_to_end() {
     assert_eq!(d.state.info.permission_mode, "accept_edits");
     assert_eq!(d.state.pending_mode, None);
     assert_eq!(
-        d.rows().last().unwrap(),
+        d.rows().last().unwrap().split("  ").next().unwrap(),
         " ⏵⏵ accept edits on (shift+tab to cycle)"
     );
 }
@@ -721,7 +730,7 @@ fn shift_tab_pending_from_a_mode_shows_both_and_a_refusal_is_said() {
     d.kernel.refuse_mode = Some("Busy".into());
     d.event(key(KeyCode::BackTab));
     assert_eq!(
-        d.rows().last().unwrap(),
+        d.rows().last().unwrap().split("  ").next().unwrap(),
         " ⏵⏵ accept edits → default once this turn ends · esc to interrupt"
     );
     d.kernel.refuse_mode = Some("InvalidArgument: unknown permission mode".into());

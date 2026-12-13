@@ -321,7 +321,10 @@ pub enum Event {
         commit: model_picker::Commit,
         result: Result<String, String>,
     },
-    RunReverted(Option<String>),
+    RunReverted {
+        reverted: Option<String>,
+        context: Option<calls::ContextReading>,
+    },
     KernelReply {
         ask: calls::Ask,
         result: Result<crate::kernel::Reply, String>,
@@ -508,6 +511,7 @@ pub struct UiState {
     pub route_model: Option<model_picker::ModelKey>,
     pub route_endpoint: Option<String>,
     pub context_tokens: u64,
+    pub context_window: Option<u64>,
     pub skill_count: Option<usize>,
     pub transcript_on: bool,
     pub kitty: bool,
@@ -619,6 +623,7 @@ impl UiState {
             route_model: None,
             route_endpoint: None,
             context_tokens: 0,
+            context_window: None,
             skill_count: None,
             transcript_on: false,
             kitty: false,
@@ -658,8 +663,51 @@ impl UiState {
         self.credential_label = None;
         self.metask_sign_in = false;
         self.failure_route = None;
+        self.context_window = None;
         self.info.model.clear();
         self.info.model_line = startup::NOT_SET_LINE.to_string();
+    }
+
+    pub fn context_window(&self) -> Option<u64> {
+        self.context_window.filter(|&w| w > 0).or_else(|| {
+            self.current_offer
+                .as_ref()
+                .and_then(|o| o.context_window)
+                .filter(|&w| w > 0)
+        })
+    }
+
+    pub fn matches_active_model(&self, model: &str) -> bool {
+        if model.is_empty() {
+            return false;
+        }
+        self.info.model == model
+            || self
+                .route_model
+                .as_ref()
+                .is_some_and(|k| !k.model.is_empty() && k.model == model)
+    }
+
+    pub fn adopt_context(&mut self, reading: calls::ContextReading) -> bool {
+        let mut changed = self.context_tokens != reading.estimated_tokens;
+        self.context_tokens = reading.estimated_tokens;
+        if let Some(window) = reading.window_tokens.filter(|&w| w > 0)
+            && reading
+                .model
+                .as_deref()
+                .is_some_and(|m| self.matches_active_model(m))
+        {
+            changed |= self.context_window != Some(window);
+            self.context_window = Some(window);
+        }
+        changed
+    }
+
+    pub fn adopt_describe_context(&mut self, json: &str) -> bool {
+        match calls::parse_context_reading(json) {
+            Some(reading) => self.adopt_context(reading),
+            None => false,
+        }
     }
 
     pub fn current_model_key(&self) -> Option<model_picker::ModelKey> {
@@ -1092,7 +1140,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         }
         Event::OpenRouterStarted(trigger, result) => openrouter::started(state, trigger, result),
         Event::ModelSelected { commit, result } => model_selected(state, commit, result),
-        Event::RunReverted(reverted) => run_reverted(state, reverted),
+        Event::RunReverted { reverted, context } => run_reverted(state, reverted, context),
         Event::AgentStopped { desc, result } => {
             let (kind, text) = match result {
                 Err(err) if !err.contains("already ended") => (
@@ -1548,6 +1596,7 @@ fn dispatch_core_event(state: &mut UiState, event: CoreEvent) -> Vec<Effect> {
             state.transcript.push(CellKind::Warning, &text);
         }
         CoreEvent::ContextWarning(w) => {
+            state.context_tokens = w.current_tokens;
             state.transcript.push(
                 CellKind::Warning,
                 &format!(
@@ -1807,8 +1856,12 @@ fn finish_post_switch_turn(state: &mut UiState) -> Vec<Effect> {
     Vec::new()
 }
 
-fn run_reverted(state: &mut UiState, reverted: Option<String>) -> Vec<Effect> {
-    match reverted {
+fn run_reverted(
+    state: &mut UiState,
+    reverted: Option<String>,
+    context: Option<calls::ContextReading>,
+) -> Vec<Effect> {
+    let mut fx = match reverted {
         Some(json) if !json.is_empty() => {
             let reload = reports::adopt_route(state, &json);
             if let Some(PendingEffort::Queued(raw)) = state
@@ -1853,7 +1906,14 @@ fn run_reverted(state: &mut UiState, reverted: Option<String>) -> Vec<Effect> {
             }
             fx
         }
+    };
+    if let Some(reading) = context
+        && state.adopt_context(reading)
+        && !fx.contains(&Effect::Redraw)
+    {
+        fx.push(Effect::Redraw);
     }
+    fx
 }
 
 pub const HELD_COMMAND_NOTE: &str =
@@ -2420,6 +2480,8 @@ fn model_selected(
                     .map(model_picker::ModelKey::of)
             });
             state.picker = None;
+            let prev_model = state.info.model.clone();
+            let prev_offer = state.current_offer.as_ref().map(|o| o.offer_id.clone());
             reload = Some(reports::adopt_route(state, &route));
             state.offer_in_use = Some(commit.offer_id.clone());
             if state.current_offer.as_ref().map(|o| o.offer_id.as_str())
@@ -2429,6 +2491,12 @@ fn model_selected(
                 state.effort_levels = None;
             }
             state.info.model = commit.display_name.clone();
+            if state.info.model != prev_model
+                || state.current_offer.as_ref().map(|o| o.offer_id.as_str())
+                    != prev_offer.as_deref()
+            {
+                state.context_window = None;
+            }
             if let Some(key) = state.route_model.clone().or(picker_key) {
                 state.route_model = Some(key.clone());
                 if commit.scope != model_picker::Scope::Once {
