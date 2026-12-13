@@ -30,6 +30,7 @@ pub const qwen = @import("qwen.zig");
 pub const minimax = @import("minimax.zig");
 pub const mistral = @import("mistral.zig");
 pub const openrouter = @import("openrouter.zig");
+pub const metask = @import("metask.zig");
 /// Not a vendor: the Bedrock Converse wire, whose dialect branches on the
 /// vendor of the hosted model.
 pub const bedrock = @import("bedrock.zig");
@@ -47,6 +48,7 @@ pub fn module(comptime v: Vendor) type {
         .minimax => minimax,
         .mistral => mistral,
         .openrouter => openrouter,
+        .metask => metask,
     };
 }
 
@@ -62,6 +64,7 @@ const SOURCES = [_]struct { vendor: Vendor, text: []const u8 }{
     .{ .vendor = .minimax, .text = @embedFile("minimax.zig") },
     .{ .vendor = .mistral, .text = @embedFile("mistral.zig") },
     .{ .vendor = .openrouter, .text = @embedFile("openrouter.zig") },
+    .{ .vendor = .metask, .text = @embedFile("metask.zig") },
 };
 
 /// 不是厂商、但同样以文件头为接入文档的 wire 文件。
@@ -197,4 +200,29 @@ test "声明的厂商在这条 wire 上没有专属方言时用 wire 的基础�
     const d = dialectFor(.openai, .deepseek, "house-relay-model").?;
     try std.testing.expect(d.profileFor(.openai, "house-relay-model").returns_reasoning_content);
     try std.testing.expect(dialectFor(.other, null, "x") == null);
+}
+
+test "declared metask dialect bypasses model-name inference while direct routes keep existing dialects" {
+    const a = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+
+    const metask_msg = dialectFor(.anthropic, .metask, "glm-5.3-flash").?;
+    try metask_msg.serializeThinking(metask_msg.profileFor(.anthropic, "glm-5.3-flash"), .medium, &out, a);
+    try std.testing.expectEqualStrings(",\"output_config\":{\"effort\":\"medium\"},\"thinking\":{\"type\":\"adaptive\"}", out.items);
+
+    out.clearRetainingCapacity();
+    const glm_msg = dialectFor(.anthropic, .glm, "glm-5.3-flash").?;
+    try glm_msg.serializeThinking(glm_msg.profileFor(.anthropic, "glm-5.3-flash"), .medium, &out, a);
+    try std.testing.expectEqualStrings(",\"output_config\":{\"effort\":\"high\"},\"thinking\":{\"type\":\"adaptive\"}", out.items);
+
+    out.clearRetainingCapacity();
+    const metask_chat = dialectFor(.openai, .metask, "deepseek-v4-pro").?;
+    try metask_chat.serializeThinking(metask_chat.profileFor(.openai, "deepseek-v4-pro"), .none, &out, a);
+    try std.testing.expectEqualStrings(",\"reasoning_effort\":\"none\"", out.items);
+
+    out.clearRetainingCapacity();
+    const deepseek_chat = dialectFor(.openai, null, "deepseek-v4-pro").?;
+    try deepseek_chat.serializeThinking(deepseek_chat.profileFor(.openai, "deepseek-v4-pro"), .none, &out, a);
+    try std.testing.expectEqualStrings(",\"thinking\":{\"type\":\"disabled\"}", out.items);
 }

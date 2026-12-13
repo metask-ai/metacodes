@@ -24,9 +24,10 @@ Scopes, narrowest first:
   `tests/tty/cases/**` (`tty=true`), or another file of the `tests` package in
   layers.zon, which may be a fixture both suites read (`units`, `product`
   and `tty` run). The Rust TUI (`apps/cli/tui-rs/**`) counts as such a
-  path that no suite belongs to: no suite of ci.yml builds it, tui-rs.yml
-  tests it. The gate legs run their checks; a suite no changed test
-  belongs to reports success without running.
+  path that no Zig suite belongs to: the TUI kernel job tests it on this
+  tree's AgentCore (`tui_kernel`), tui-rs.yml on the released one. The gate
+  legs run their checks; a suite no changed test belongs to reports success
+  without running.
 - `packages`: every changed path is one of the above or a file of a product
   package in layers.zon, and every package in the affected set (the changed
   packages and every package that depends on them, directly or not) has no
@@ -43,7 +44,7 @@ Scopes, narrowest first:
   nor read by a Zig source.
 - `ci`: every changed path is one of the above or a CI file whose affected
   jobs are known: `.github/workflows/ci.yml` (the gate legs whose steps
-  changed, the TTY or SDK jobs), `.github/workflows/tui-rs.yml` (the checks
+  changed, the TTY, SDK or TUI kernel jobs), `.github/workflows/tui-rs.yml` (the checks
   leg, whose lint reads every workflow), `scripts/ci_scope.py` (the checks leg and
   a replay of main's last 100 merges, `replay=true`) or a `build/*.zig`
   domain in BUILD_DOMAINS. The rest of the change selects as above, and
@@ -58,7 +59,10 @@ Scopes, narrowest first:
 ci.yml: `ci_scope.py --event "$GITHUB_EVENT_NAME" --base <rev> --candidate
 HEAD --github-output "$GITHUB_OUTPUT"`, with the base `HEAD^1` on a pull
 request (the merge commit's base) and the group's `base_sha` in a merge
-queue. It writes scope, suites, tty, units, product, packages,
+queue. It writes scope, suites, tty, sdk, tui_kernel (the Rust TUI's tests
+and launcher smoke on this tree's AgentCore: a Rust TUI file or a fixture
+its tests read, a package AgentCore or the launcher's startup is built
+from, or the hand-over call site changed), units, product, packages,
 package_tests, test_selection, script_tests, skip_tests (the component and integration
 test files the change cannot reach, doc/CI_DESIGN.md §2 "Tests by
 dependency"), tty_domains and tty_cases (the TTY case files the coverage
@@ -110,14 +114,14 @@ CI_SCOPE_SCRIPT = "scripts/ci_scope.py"
 CI_SCOPE_TESTS = "scripts.tests.test_ci_scope"
 GATE_LEGS = ("checks", "units", "integration", "product", "release")
 BUILD_DOMAINS = {
-    "build/agentcore.zig": ("checks", "units", "release", "sdk", "tty"),
-    "build/agentcore_bundle_sources.zig": ("checks", "units", "release", "sdk", "tty"),
-    "build/agentcore_toolchain_homes.zig": ("checks", "units", "release", "sdk", "tty"),
+    "build/agentcore.zig": ("checks", "units", "release", "sdk", "tty", "tui_kernel"),
+    "build/agentcore_bundle_sources.zig": ("checks", "units", "release", "sdk", "tty", "tui_kernel"),
+    "build/agentcore_toolchain_homes.zig": ("checks", "units", "release", "sdk", "tty", "tui_kernel"),
     "build/checks.zig": ("checks", "units"),
     "build/docs.zig": ("checks", "units"),
     "build/eval.zig": ("checks", "product"),
     "build/release.zig": ("checks", "units", "release"),
-    "build/spawn_serial.zig": ("checks", "units", "integration", "product", "release", "sdk", "tty"),
+    "build/spawn_serial.zig": ("checks", "units", "integration", "product", "release", "sdk", "tty", "tui_kernel"),
     "build/spawn_serial_child.zig": ("checks", "units"),
     "build/spawn_serial_test.zig": ("checks", "units"),
 }
@@ -140,6 +144,7 @@ JOB_LEGS = {
     "sdk-bindings": ("sdk",),
     "sdk-bindings-macos": ("sdk",),
     "sdk-bindings-macos-result": ("sdk",),
+    "tui-kernel": ("tui_kernel",),
     "merged-scopes": (),
     "tty-coverage": (),
 }
@@ -175,6 +180,14 @@ AGENTCORE_SDK_FILES = (
 )
 TEST_STEP = re.compile(r'\bb\.step\(\s*"(test:[\w-]+)"')
 BUILD_SCRIPT_SUITE = re.compile(r'"(scripts\.tests\.test_\w+)"')
+TUI_KERNEL_PACKAGES = ("agentcore", "runner")
+TUI_KERNEL_FILES = (
+    "apps/cli/src/main.zig",
+    "apps/cli/src/tui_handoff.zig",
+    "apps/cli/src/repl/tui/char_width.zig",
+    "tests/tty/screen.py",
+    "tests/tty/terminal_width.py",
+)
 MIGRATION_LABEL = "migration"
 SUITE_ROOTS = ("tests/integration_suite.zig", "apps/cli/tests/suite.zig")
 TTY_BINARY = "apps/cli/src/main.zig"
@@ -240,6 +253,10 @@ def is_ci(path: str) -> bool:
 
 def is_rust_tui(path: str) -> bool:
     return path.startswith(RUST_TUI_PREFIX)
+
+
+def reaches_tui_kernel(path: str) -> bool:
+    return is_rust_tui(path) or path in TUI_KERNEL_FILES
 
 
 def _significant_lines(text: str) -> List[str]:
@@ -731,11 +748,12 @@ def classify(paths: Sequence[str], deleted: Sequence[str] = (), *,
     if not changed:
         rust_tui = [path for path in outside if kinds[path] == "rust-tui"]
         if len(rust_tui) == len(outside):
-            return "tests", (f"tests scope: only the Rust TUI changed ({_shown(rust_tui)}); no suite of {CI_WORKFLOW_PATH} "
-                             f"builds it, so the gate legs run their checks and {RUST_TUI_WORKFLOW} tests it")
+            return "tests", (f"tests scope: only the Rust TUI changed ({_shown(rust_tui)}); no Zig suite of "
+                             f"{CI_WORKFLOW_PATH} builds it, so the gate legs run their checks, the TUI kernel job "
+                             f"tests it on this tree's kernel and {RUST_TUI_WORKFLOW} on the released one")
         if rust_tui:
             return "tests", (f"tests scope: only tests and the Rust TUI changed ({_shown(outside)}); only the suites "
-                             f"the tests belong to run, and {RUST_TUI_WORKFLOW} tests the Rust TUI")
+                             f"the tests belong to run, and the TUI kernel job and {RUST_TUI_WORKFLOW} test the Rust TUI")
         return "tests", f"tests scope: only tests changed ({_shown(outside)}); only the suites they belong to run"
     affected = layout.affected(sorted(changed))
     uncleared = [package for package in affected if layout.violations.get(package)]
@@ -1012,6 +1030,7 @@ class Selection:
     units: bool
     product: bool
     sdk: bool = True
+    tui_kernel: bool = True
     integration: bool = True
     release: bool = True
     packages: Tuple[str, ...] = ()
@@ -1131,6 +1150,7 @@ def with_requirement(chosen: Selection, requirement: FrozenSet[str]) -> Selectio
         offline_eval=chosen.offline_eval or product,
         release=chosen.release or "release" in requirement,
         sdk=chosen.sdk or "sdk" in requirement,
+        tui_kernel=chosen.tui_kernel or "tui_kernel" in requirement,
         tty=chosen.tty or "tty" in requirement,
         tty_domains=() if "tty" in requirement else chosen.tty_domains,
         tty_cases=() if "tty" in requirement else chosen.tty_cases,
@@ -1154,10 +1174,10 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
         return with_requirement(select(rest_scope, rest, layout, release_sources, tty_domains, graph=graph,
                                        tty_coverage=tty_coverage), requirement.legs)
     if scope == "docs":
-        return Selection(suites=False, tty=False, sdk=False, units=False,
+        return Selection(suites=False, tty=False, sdk=False, tui_kernel=False, units=False,
                          integration=False, product=False, release=False, offline_eval=False)
     if scope == "eval":
-        return Selection(suites=True, tty=False, sdk=False, units=True,
+        return Selection(suites=True, tty=False, sdk=False, tui_kernel=False, units=True,
                          integration=True, product=True, release=True)
     if scope not in ("tests", "packages") or layout is None:
         return Selection(suites=True, tty=True, sdk=True, units=True,
@@ -1171,23 +1191,26 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
     # platform, Windows included, so it keeps test:units.
     suites = any(kind in ("suite-test", "eval") for kind in kinds.values())
     units = suites or bool(modules & layout.build_suites)
+    tui_kernel = any(reaches_tui_kernel(path) for _, path in changes)
     if scope == "tests":
         tty_changes = [(status, path) for status, path in changes if kinds[path] in ("tty-test", "suite-test")]
         tty, selected_domains, selected_cases = (_resolve_tty(tty_changes, kinds, layout, tty_domains)
                                                  if tty_changes else (False, (), ()))
         chosen = Selection(suites=True, tty=tty, tty_domains=selected_domains, tty_cases=selected_cases,
-                           sdk=suites, units=units,
+                           sdk=suites, tui_kernel=tui_kernel, units=units,
                            integration=units, product=suites, release=suites)
     else:
         affected = layout.affected(sorted({layout.package(path) for path, kind in kinds.items() if kind == "package"}))
         package_tests = () if units else tuple(f"test:{package}" for package in affected)
         cli_affected = suites or ("cli" in affected) or ("cli" not in layout.products)
         sdk_affected = suites or ("agentcore" in affected) or ("agentcore" not in layout.products)
+        tui_kernel = (tui_kernel or bool(set(affected) & set(TUI_KERNEL_PACKAGES))
+                      or not set(TUI_KERNEL_PACKAGES) <= set(layout.products))
         tty, selected_domains, selected_cases = _resolve_tty(changes, kinds, layout, tty_domains,
                                                              graph.binary if graph else None, tty_coverage)
         inline, note = inline_tests(changes, layout, affected, graph) if package_tests and graph else ((), "")
         chosen = Selection(suites=True, tty=tty, tty_domains=selected_domains, tty_cases=selected_cases,
-                           sdk=sdk_affected, units=True,
+                           sdk=sdk_affected, tui_kernel=tui_kernel, units=True,
                            integration=cli_affected, product=cli_affected, release=cli_affected,
                            packages=affected, package_tests=package_tests, inline_tests=inline, inline_note=note)
     offline_eval = chosen.product and any(
@@ -1212,7 +1235,7 @@ def scope_outputs(scope: str, selection: Selection, doc_references: bool = True,
     return {
         "scope": scope, "suites": flag(selection.suites), "tty": flag(selection.tty),
         "tty_domains": ",".join(selection.tty_domains), "tty_cases": ",".join(selection.tty_cases),
-        "sdk": flag(selection.sdk),
+        "sdk": flag(selection.sdk), "tui_kernel": flag(selection.tui_kernel),
         "units": flag(selection.units), "integration": flag(selection.integration),
         "product": flag(selection.product), "release": flag(selection.release),
         "offline_eval": flag(selection.offline_eval),
@@ -1396,6 +1419,7 @@ def write_summary(destination: str, event: str, base: str, candidate: str,
              f"| Component and integration test files the change cannot reach (skipped) | {len(chosen.skip_tests)} |",
              f"| TTY | {tty_label} |",
              f"| SDK bindings | {run(chosen.sdk)} |",
+             f"| Rust TUI on this tree's kernel | {run(chosen.tui_kernel)} |",
              f"| Change scope replay | {run(chosen.replay)} |"]
     lines.extend(["", "| Status | Changed path | Path scope |", "|---|---|---|"])
     for status, path in changes[:200]:
@@ -1588,7 +1612,7 @@ def tests_run(root: Path, commit: str, scope: str, observed: Sequence[Change], l
     except Exception:
         coverage = None
     if scope == "bench":
-        chosen = Selection(suites=False, tty=False, sdk=False, units=False,
+        chosen = Selection(suites=False, tty=False, sdk=False, tui_kernel=False, units=False,
                            integration=False, product=False, release=False, offline_eval=False)
     else:
         chosen = select(scope, observed, found, release_sources, tty_domains if narrowed else None, requirement,
