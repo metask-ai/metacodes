@@ -269,10 +269,13 @@ struct Layout {
 }
 
 impl Layout {
-    fn of(offers: &[Offer], cols: usize) -> Self {
-        let longest = offers
+    fn of(offers: &[Offer], rows: &[Row], cols: usize) -> Self {
+        let longest = rows
             .iter()
-            .map(|offer| offer.display_name.width())
+            .filter_map(|row| match row {
+                Row::Model { offer, .. } => Some(offers[*offer].display_name.width()),
+                _ => None,
+            })
             .fold(12, usize::max);
         let room = cols.saturating_sub(1).saturating_sub(5 + WINDOW);
         Self {
@@ -947,7 +950,7 @@ pub fn lines_with(picker: &Picker, width: u16, options: Options<'_>) -> Vec<Line
         sticky_heading(&visible, top)
     };
     let first = if sticky.is_some() { top + 1 } else { top };
-    let layout = Layout::of(&picker.offers, cols);
+    let layout = Layout::of(&picker.offers, &visible, cols);
     if let Some(heading) = sticky {
         out.push(sticky_line(picker, &layout, heading, &visible[top..end]));
     }
