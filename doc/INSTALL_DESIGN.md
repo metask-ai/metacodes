@@ -212,15 +212,14 @@ the state. `install`, `update` and
 or write `models.toml` in a state root of their own: the installer writes
 only `.env.example` into the state root it chose. The
 legacy directory is removed once only those disposable entries remain in it.
-The installer prints one line saying which of these happened. Rerun the
-installer script to switch an
-existing standard install to this default. `metacodes update` passes no
+The installer prints one line saying which of these happened. Rerunning
+`scripts/install.sh` (or `scripts/install.ps1`) over a 0.16-style standard
+install switches it to `~/.metacodes`; `metacodes update` passes no
 `--shared-state` ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §4.2), so it keeps
-the recorded root: the two upgrade paths disagree for an install whose
-record still names `state`, and only a rerun of the script moves it.
-Whether they should agree is open
-([#1238](https://github.com/metask-ai/metacodes/issues/1238)); units up to
-0.16 have no `--shared-state`, which arrived in 0.17.0 (fe5a8358).
+the recorded root, and `--state-dir <prefix>/state` reopens the old root (or
+keeps the install on it when passed to the installer). That split is kept as
+designed ([#1238](https://github.com/metask-ai/metacodes/issues/1238)); units
+up to 0.16 have no `--shared-state`, which arrived in 0.17.0 (fe5a8358).
 
 For a 0.16 default install (default prefix, record `state_root` `state`, no
 `--state-dir`), the two paths end in different places:
@@ -252,7 +251,7 @@ For a 0.16 default install (default prefix, record `state_root` `state`, no
 An isolated 0.16 install gets neither `--shared-state` nor a `--state-dir`,
 so both paths keep `state`. On macOS/Linux that is an install with another
 prefix, a `--dev` install, or the default prefix under another launcher name
-(`scripts/install.sh:578-579`). On Windows it is an install with another
+(`scripts/install.sh:582-583`). On Windows it is an install with another
 prefix: `scripts/install.ps1:190-192` checks only the prefix and the launcher
 name does not matter, and the script has no `--dev`.
 

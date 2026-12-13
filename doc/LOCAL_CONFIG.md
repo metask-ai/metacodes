@@ -71,9 +71,9 @@ by a crash is finished by the next run of the installer: it lists what it
 moves in `~/.metacodes/.metacodes-migration`, and the next run carries on only
 when `~/.metacodes` holds nothing else. The installer says
 which of these happened.
-`metacodes update` does not switch: an install upgraded only with it keeps
-`<prefix>/state` until an install script is rerun. Whether the two upgrade
-paths should agree is open in [#1238](https://github.com/metask-ai/metacodes/issues/1238).
+`metacodes update` keeps the recorded root: an install upgraded only with it
+stays on `<prefix>/state` until an install script is rerun. Use
+`--state-dir <prefix>/state` to reopen the old root.
 
 To resume an old session, run the following from the session's working
 directory.

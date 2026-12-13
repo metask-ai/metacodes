@@ -71,14 +71,18 @@ Where it goes:
                       --release-base itself
   -h, --help          this text
 
-Rerunning over an install of this product replaces its version and keeps its
-state root, but never with an older version unless --allow-downgrade; foreign
-files and other launchers are never replaced without --force.
+Rerunning over an install of this product replaces its version, never with an
+older version unless --allow-downgrade; foreign files and other launchers are
+never replaced without --force. Rerunning over a 0.16-style standard install
+(default prefix, launcher `metacodes`, recorded root `state`, no --state-dir)
+switches to ~/.metacodes (moving <prefix>/state when ~/.metacodes has no other
+state, such as an older development build's); pass --state-dir <prefix>/state
+to reopen or keep the old root. Other installs keep their state root.
 
 Once installed, `metacodes update` brings the install up to date from CloudBase
-(doc/UPDATE_DESIGN.md), whatever it was installed from. A --dev install is
-replaced by the published release; `sh <checkout>/scripts/install.sh --dev`
-brings the development build back.
+(doc/UPDATE_DESIGN.md) and keeps the recorded state root, whatever it was
+installed from. A --dev install is replaced by the published release;
+`sh <checkout>/scripts/install.sh --dev` brings the development build back.
 EOF
 }
 
