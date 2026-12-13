@@ -143,24 +143,33 @@ fn browser_sign_in_lists_models_then_levels_and_completes_with_the_choice() {
     );
     assert_eq!(stage(&d), Some(Stage::ChooseModel));
     let rows = screen(&d);
-    has(&rows, "Select a model:");
-    has(&rows, "glm-5");
-    has(&rows, "1. glm-5     200K");
-    has(&rows, "switch-1");
-    has(&rows, "↑/↓ to select · Enter to choose · Esc to cancel");
+    has(&rows, "  Sign in to Metask");
+    has(&rows, "Search: Type to filter…");
+    has(&rows, "  >  glm-5           200K");
+    has(&rows, "     switch-1           ?");
+    has(&rows, "  Effort");
+    has(&rows, "[default]");
+    has(
+        &rows,
+        "↑/↓ navigate · ←/→ effort · enter select · esc cancel",
+    );
+    assert!(!rows.contains("apply to"), "{rows}");
+    assert!(!rows.contains("tab scope"), "{rows}");
     let polls = calls(&d, Slot::LoginPoll).len();
     d.event(Event::Tick);
     assert_eq!(calls(&d, Slot::LoginPoll).len(), polls);
-    key(&mut d, KeyCode::Enter);
-    assert_eq!(stage(&d), Some(Stage::ChooseEffort));
+    key(&mut d, KeyCode::Tab);
+    assert_eq!(stage(&d), Some(Stage::ChooseModel));
+    key(&mut d, KeyCode::Right);
+    key(&mut d, KeyCode::Right);
+    key(&mut d, KeyCode::Right);
     let rows = screen(&d);
-    has(&rows, "Select a reasoning level:");
-    has(&rows, "❯ 1. default");
+    has(&rows, "[medium]");
     d.kernel.json.insert(
         Slot::LoginComplete,
         Ok(r#"{"replaced":"revoked","default_forgotten":false}"#.into()),
     );
-    key(&mut d, KeyCode::Char('4'));
+    key(&mut d, KeyCode::Enter);
     assert_eq!(
         calls(&d, Slot::LoginComplete),
         vec![
@@ -204,7 +213,6 @@ fn the_models_a_sign_in_listed_are_in_the_picker_without_waiting_for_the_gateway
             r#"{{"state":"awaiting_completion","transcript":"","accepts_pasted_address":false,"account":"dev@example.com",{MODELS}}}"#
         ),
     );
-    key(&mut d, KeyCode::Enter);
     d.kernel.json.insert(
         Slot::LoginComplete,
         Ok(r#"{"replaced":"nothing_replaced","default_forgotten":false}"#.into()),
@@ -274,7 +282,9 @@ fn device_code_with_a_single_level_completes_at_once_and_a_refusal_changes_nothi
     d.kernel
         .json
         .insert(Slot::LoginComplete, Err("ModelNotOffered".into()));
-    key(&mut d, KeyCode::Char('2'));
+    key(&mut d, KeyCode::Down);
+    has(&screen(&d), "Effort    not adjustable");
+    key(&mut d, KeyCode::Enter);
     assert_eq!(
         calls(&d, Slot::LoginComplete),
         vec![r#"{"action":"store","effort":null,"model":"switch-1"}"#.to_string()]
@@ -382,8 +392,9 @@ fn choose_switch(d: &mut Driver, replies: Vec<Result<String, String>>) {
     d.kernel
         .json_queue
         .insert(Slot::LoginComplete, replies.into_iter().collect());
-    key(d, KeyCode::Char('2'));
-    key(d, KeyCode::Char('2'));
+    key(d, KeyCode::Down);
+    key(d, KeyCode::Right);
+    key(d, KeyCode::Enter);
 }
 
 #[test]
@@ -515,8 +526,10 @@ fn models_only_chat_serves_are_offered_and_a_chosen_one_becomes_the_session_and_
     d.kernel
         .json
         .insert(Slot::ProviderSetDefault, Ok("{}".into()));
-    key(&mut d, KeyCode::Char('3'));
-    key(&mut d, KeyCode::Char('2'));
+    key(&mut d, KeyCode::Down);
+    key(&mut d, KeyCode::Down);
+    key(&mut d, KeyCode::Right);
+    key(&mut d, KeyCode::Enter);
     assert_eq!(
         calls(&d, Slot::LoginComplete),
         vec![r#"{"action":"complete","effort":null,"model":null}"#.to_string()]
@@ -541,7 +554,7 @@ fn models_only_chat_serves_are_offered_and_a_chosen_one_becomes_the_session_and_
 }
 
 #[test]
-fn a_long_model_list_counts_what_is_hidden_and_takes_two_digit_numbers() {
+fn a_long_model_list_scrolls_filters_and_clears_search_before_cancelling() {
     let mut d = Driver::new("", 80, 24, Path::new("/work/project"));
     d.kernel.json = driver(false).kernel.json.clone();
     open_in_browser(&mut d);
@@ -561,33 +574,86 @@ fn a_long_model_list_counts_what_is_hidden_and_takes_two_digit_numbers() {
     );
     assert_eq!(stage(&d), Some(Stage::ChooseModel));
     let rows = screen(&d);
-    has(&rows, "❯  1. model-1   1M");
-    has(&rows, "    9. model-9   1M");
-    has(&rows, "   10. model-10  1M");
-    has(&rows, "↓ 4 more");
-    has(&rows, "type its number to select");
-    key(&mut d, KeyCode::Char('1'));
-    assert_eq!(stage(&d), Some(Stage::ChooseModel), "one digit only moves");
-    key(&mut d, KeyCode::Char('5'));
-    let dialog = d.state.metask_dialog.as_ref().unwrap();
-    assert_eq!(dialog.sel, 14);
-    let rows = screen(&d);
-    has(&rows, "❯ 15. model-15  1M");
-    has(&rows, "↑ 1 more");
-    has(&rows, "↓ 3 more");
-    key(&mut d, KeyCode::Char('9'));
-    assert_eq!(d.state.metask_dialog.as_ref().unwrap().sel, 8);
+    has(&rows, "  >  model-1           1M");
+    has(&rows, "1/18");
+    assert!(!rows.contains("model-18"), "{rows}");
+
     key(&mut d, KeyCode::End);
-    assert_eq!(d.state.metask_dialog.as_ref().unwrap().sel, 17);
-    has(&screen(&d), "↑ 4 more");
+    assert_eq!(
+        d.state
+            .metask_dialog
+            .as_ref()
+            .and_then(|m| m.chosen_model())
+            .map(|m| m.id.as_str()),
+        Some("model-18")
+    );
+    has(&screen(&d), "18/18");
+
     key(&mut d, KeyCode::Home);
-    assert_eq!(d.state.metask_dialog.as_ref().unwrap().sel, 0);
+    assert_eq!(
+        d.state
+            .metask_dialog
+            .as_ref()
+            .and_then(|m| m.chosen_model())
+            .map(|m| m.id.as_str()),
+        Some("model-1")
+    );
+
     key(&mut d, KeyCode::Char('1'));
-    key(&mut d, KeyCode::Char('8'));
+    key(&mut d, KeyCode::Char('5'));
+    let rows = screen(&d);
+    has(&rows, "Search: 15");
+    has(&rows, "1 match");
+    has(&rows, "  >  model-15          1M");
+    has(&rows, "esc clear");
+    assert_eq!(
+        d.state
+            .metask_dialog
+            .as_ref()
+            .and_then(|m| m.chosen_model())
+            .map(|m| m.id.as_str()),
+        Some("model-15")
+    );
+
+    key(&mut d, KeyCode::Char('z'));
+    let rows = screen(&d);
+    has(&rows, "Search: 15z");
+    has(&rows, "0 matches");
+    has(&rows, "no model matches the filter");
+    assert!(!rows.contains("ctrl+r"), "{rows}");
     key(&mut d, KeyCode::Enter);
-    let dialog = d.state.metask_dialog.as_ref().unwrap();
-    assert_eq!(dialog.stage, Stage::ChooseEffort);
-    assert_eq!(dialog.chosen_model().unwrap().id, "model-18");
+    assert_eq!(stage(&d), Some(Stage::ChooseModel));
+    assert!(calls(&d, Slot::LoginComplete).is_empty());
+
+    key(&mut d, KeyCode::Backspace);
+    assert_eq!(
+        d.state
+            .metask_dialog
+            .as_ref()
+            .and_then(|m| m.chosen_model())
+            .map(|m| m.id.as_str()),
+        Some("model-15")
+    );
+
+    key(&mut d, KeyCode::Esc);
+    assert_eq!(stage(&d), Some(Stage::ChooseModel));
+    assert!(
+        d.state
+            .metask_dialog
+            .as_ref()
+            .unwrap()
+            .picker
+            .filter
+            .is_empty()
+    );
+    has(&screen(&d), "esc cancel");
+
+    key(&mut d, KeyCode::Esc);
+    assert!(d.state.metask_dialog.is_none());
+    assert_eq!(
+        texts(&d).last().unwrap().1,
+        "Login interrupted · nothing was changed"
+    );
 }
 
 fn bind(d: &mut Driver, model: &str, effort: Option<&str>, provider: &str, sign_in: bool) {
@@ -791,7 +857,7 @@ fn a_session_that_started_without_its_metask_sign_in_picks_sign_in_again_while_u
         Slot::LoginComplete,
         Ok(r#"{"replaced":"revoked","default_forgotten":false}"#.into()),
     );
-    key(&mut d, KeyCode::Char('2'));
+    key(&mut d, KeyCode::Down);
     key(&mut d, KeyCode::Enter);
     assert!(d.state.metask_dialog.is_none());
     assert!(!d.state.metask_refused);

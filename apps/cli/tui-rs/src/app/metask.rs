@@ -9,13 +9,12 @@ use super::UiState;
 use super::login::MAX_ADDRESS_LEN;
 use super::login::parse_providers;
 use super::model_picker::Control;
-use super::model_picker::ControlChoice;
-use super::model_picker::ControlSlot;
-use super::model_picker::control_committed_value;
+use super::model_picker::Offer;
+use super::model_picker::Outcome;
+use super::model_picker::Picker;
 use super::model_picker::control_from_gateway_reasoning;
-use super::model_picker::control_slot_index;
-use super::model_picker::control_slots;
 use super::model_picker::control_value_label;
+use super::model_picker::key_from_event;
 use super::next_step::Situation;
 use super::next_step::situation;
 use super::reports::Purpose;
@@ -45,7 +44,6 @@ pub enum Stage {
     ChooseWay,
     SigningIn,
     ChooseModel,
-    ChooseEffort,
     Failed,
 }
 
@@ -122,7 +120,6 @@ impl KeptBox {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetaskDialog {
     pub stage: Stage,
-    pub sel: usize,
     pub way_sel: usize,
     pub open_browser: bool,
     pub device_code: bool,
@@ -139,9 +136,8 @@ pub struct MetaskDialog {
     pub account: Option<String>,
     pub model_index: usize,
     pub effort: Option<String>,
-    pub effort_touched: bool,
     pub chosen: bool,
-    pub typed: usize,
+    pub picker: Picker,
 }
 
 pub fn effort_active(effort: &str) -> bool {
@@ -245,11 +241,33 @@ fn served_on_messages(state: &Value, data: Option<&Vec<Value>>) -> Vec<Model> {
         .unwrap_or_default()
 }
 
+fn offers_from_models(models: &[Model]) -> Vec<Offer> {
+    models
+        .iter()
+        .enumerate()
+        .map(|(index, model)| Offer {
+            offer_id: index.to_string(),
+            revision: 0,
+            provider: String::new(),
+            channel: String::new(),
+            model: model.id.clone(),
+            display_name: model.id.clone(),
+            canonical: None,
+            protocol: String::new(),
+            region: None,
+            plan: None,
+            context_window: model.max_input_tokens,
+            controls: model.control.iter().cloned().collect(),
+            is_default: false,
+            start_candidate: None,
+        })
+        .collect()
+}
+
 impl MetaskDialog {
     pub fn new(args: MetaskArgs, others: String) -> Self {
         Self {
             stage: Stage::SigningIn,
-            sel: 0,
             way_sel: 1,
             open_browser: args.open_browser,
             device_code: args.device_code,
@@ -266,10 +284,13 @@ impl MetaskDialog {
             account: None,
             model_index: 0,
             effort: None,
-            effort_touched: false,
             chosen: false,
-            typed: 0,
+            picker: Picker::open(None, None),
         }
+    }
+
+    pub fn set_page_rows(&mut self, rows: usize) {
+        self.picker.set_page_rows(rows);
     }
 
     pub fn offer_ways(&mut self) {
@@ -283,6 +304,13 @@ impl MetaskDialog {
         self.transcript.clear();
         self.models.clear();
         self.account = None;
+        self.model_index = 0;
+        self.effort = None;
+        self.chosen = false;
+        self.completing = false;
+        let page_rows = self.picker.page_rows;
+        self.picker = Picker::open(None, None);
+        self.picker.set_page_rows(page_rows);
         self.active = true;
         self.polling = false;
         self.stage = Stage::SigningIn;
@@ -311,22 +339,17 @@ impl MetaskDialog {
     }
 
     pub fn chosen_model(&self) -> Option<&Model> {
-        self.models.get(self.model_index)
-    }
-
-    pub fn effort_options(&self) -> Vec<ControlSlot> {
-        self.chosen_model()
-            .and_then(|m| m.control.as_ref())
-            .map(control_slots)
-            .unwrap_or_default()
-    }
-
-    pub fn choice_count(&self) -> usize {
-        match self.stage {
-            Stage::ChooseModel => self.models.len(),
-            Stage::ChooseEffort => self.effort_options().len(),
-            _ => 0,
+        if self.chosen {
+            return self.models.get(self.model_index);
         }
+        if self.stage == Stage::ChooseModel {
+            return self
+                .picker
+                .focused_offer()
+                .and_then(|o| o.offer_id.parse::<usize>().ok())
+                .and_then(|index| self.models.get(index));
+        }
+        self.models.get(self.model_index)
     }
 
     pub fn set_failure(&mut self, why: &str) {
@@ -350,67 +373,12 @@ impl MetaskDialog {
         self.start()
     }
 
-    fn choose_model(&mut self, index: usize) -> Action {
-        self.model_index = index;
-        self.effort_touched = false;
-        let Some(spec) = self.chosen_model().and_then(|m| m.control.as_ref()) else {
-            self.effort = None;
-            self.chosen = true;
-            self.completing = true;
-            return Action::Complete;
-        };
-        let options = control_slots(spec);
-        if options.len() <= 1 {
-            self.effort = None;
-            self.chosen = true;
-            self.completing = true;
-            return Action::Complete;
-        }
-        let initial = control_slot_index(spec, None);
-        self.stage = Stage::ChooseEffort;
-        self.typed = 0;
-        self.sel = initial;
-        Action::Redraw
-    }
-
-    fn choose_effort(&mut self, index: usize) -> Action {
-        let choice = if self.effort_touched {
-            self.effort_options()
-                .get(index)
-                .map(|slot| match &slot.value {
-                    Some(v) => ControlChoice::Value(v.clone()),
-                    None => ControlChoice::Default,
-                })
-        } else {
-            None
-        };
-        self.effort = self
-            .chosen_model()
-            .and_then(|m| m.control.as_ref())
-            .and_then(|spec| control_committed_value(spec, choice.as_ref()))
-            .map(str::to_string);
-        self.chosen = true;
-        self.completing = true;
-        Action::Complete
-    }
-
-    fn pick(&mut self, index: usize) -> Action {
-        if index >= self.choice_count() {
-            return Action::None;
-        }
-        match self.stage {
-            Stage::ChooseModel => self.choose_model(index),
-            Stage::ChooseEffort => self.choose_effort(index),
-            _ => Action::None,
-        }
-    }
-
     fn stop(&mut self) -> Action {
         if self.completing {
             return Action::None;
         }
         self.chosen = false;
-        if self.active || matches!(self.stage, Stage::ChooseModel | Stage::ChooseEffort) {
+        if self.active || self.stage == Stage::ChooseModel {
             self.active = false;
             Action::CancelAndClose
         } else {
@@ -421,81 +389,45 @@ impl MetaskDialog {
     pub fn key(&mut self, key: KeyEvent) -> Action {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let code = key.code;
-        if code == KeyCode::Esc || (ctrl && code == KeyCode::Char('c')) {
+        if ctrl && code == KeyCode::Char('c') {
             return self.stop();
         }
         if self.completing {
             return Action::None;
         }
+        if self.stage == Stage::ChooseModel {
+            let Some(mapped) = key_from_event(key, false, false) else {
+                return Action::None;
+            };
+            return match self.picker.on_key(mapped) {
+                Outcome::Ignored => Action::None,
+                Outcome::Redraw => Action::Redraw,
+                Outcome::Closed => self.stop(),
+                Outcome::Commit(commit) => {
+                    let Ok(index) = commit.offer_id.parse::<usize>() else {
+                        return Action::None;
+                    };
+                    if index >= self.models.len() {
+                        return Action::None;
+                    }
+                    self.model_index = index;
+                    self.effort = commit
+                        .controls
+                        .into_iter()
+                        .find(|(id, _)| id == "reasoning_effort")
+                        .map(|(_, value)| value);
+                    self.chosen = true;
+                    self.completing = true;
+                    Action::Complete
+                }
+                Outcome::Refresh | Outcome::RetryList => Action::None,
+            };
+        }
+        if code == KeyCode::Esc {
+            return self.stop();
+        }
         match self.stage {
-            Stage::ChooseModel | Stage::ChooseEffort => {
-                let count = self.choice_count();
-                if count == 0 {
-                    return Action::None;
-                }
-                let typed = std::mem::take(&mut self.typed);
-                match code {
-                    KeyCode::Up | KeyCode::Left => {
-                        self.sel = if self.sel == 0 {
-                            count - 1
-                        } else {
-                            self.sel - 1
-                        };
-                        if self.stage == Stage::ChooseEffort {
-                            self.effort_touched = true;
-                        }
-                        Action::Redraw
-                    }
-                    KeyCode::Down | KeyCode::Right => {
-                        self.sel = (self.sel + 1) % count;
-                        if self.stage == Stage::ChooseEffort {
-                            self.effort_touched = true;
-                        }
-                        Action::Redraw
-                    }
-                    KeyCode::Home => {
-                        self.sel = 0;
-                        if self.stage == Stage::ChooseEffort {
-                            self.effort_touched = true;
-                        }
-                        Action::Redraw
-                    }
-                    KeyCode::End => {
-                        self.sel = count - 1;
-                        if self.stage == Stage::ChooseEffort {
-                            self.effort_touched = true;
-                        }
-                        Action::Redraw
-                    }
-                    KeyCode::Enter => self.pick(self.sel),
-                    KeyCode::Char(c @ '1'..='9') if !ctrl && count <= 9 => {
-                        if self.stage == Stage::ChooseEffort {
-                            self.effort_touched = true;
-                        }
-                        self.pick(c as usize - '1' as usize)
-                    }
-                    KeyCode::Char(c @ '0'..='9') if !ctrl => {
-                        let digit = c as usize - '0' as usize;
-                        let longer = typed * 10 + digit;
-                        let number = if typed > 0 && longer <= count {
-                            longer
-                        } else {
-                            digit
-                        };
-                        if number == 0 || number > count {
-                            self.typed = typed;
-                            return Action::None;
-                        }
-                        self.typed = number;
-                        self.sel = number - 1;
-                        if self.stage == Stage::ChooseEffort {
-                            self.effort_touched = true;
-                        }
-                        Action::Redraw
-                    }
-                    _ => Action::None,
-                }
-            }
+            Stage::ChooseModel => Action::None,
             Stage::Failed => match code {
                 KeyCode::Enter => self.start(),
                 _ => Action::None,
@@ -546,6 +478,13 @@ impl MetaskDialog {
     }
 
     pub fn paste(&mut self, text: &str) -> Action {
+        if self.completing {
+            return Action::None;
+        }
+        if self.stage == Stage::ChooseModel {
+            self.picker.on_paste(text);
+            return Action::Redraw;
+        }
         if self.stage != Stage::SigningIn || !self.takes_paste() {
             return Action::None;
         }
@@ -575,8 +514,13 @@ impl MetaskDialog {
                     return Action::Cancel;
                 }
                 self.active = false;
-                self.sel = 0;
                 self.model_index = 0;
+                self.effort = None;
+                self.chosen = false;
+                let page_rows = self.picker.page_rows;
+                self.picker = Picker::open(None, None);
+                self.picker.set_page_rows(page_rows);
+                self.picker.adopt(Ok(offers_from_models(&self.models)));
                 self.stage = Stage::ChooseModel;
                 return Action::Redraw;
             }
@@ -676,6 +620,7 @@ pub fn note_run_end(state: &mut UiState, stop: Option<StopReason>) {
 
 fn open_dialog(state: &mut UiState, args: MetaskArgs, others: String) -> Vec<Effect> {
     let mut dialog = MetaskDialog::new(args, others);
+    dialog.set_page_rows(crate::view::model_picker::page_rows(state.height));
     let action = if args.over_ssh {
         dialog.offer_ways();
         Action::Redraw
@@ -808,6 +753,7 @@ pub fn submitted(state: &mut UiState, outcome: Result<String, String>) -> Vec<Ef
 }
 
 pub fn polled(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effect> {
+    let height = state.height;
     let Some(dialog) = &mut state.metask_dialog else {
         return Vec::new();
     };
@@ -815,6 +761,9 @@ pub fn polled(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effec
         Ok(json) => {
             let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
             let action = dialog.polled(&v);
+            if dialog.stage == Stage::ChooseModel {
+                dialog.set_page_rows(crate::view::model_picker::page_rows(height));
+            }
             apply(state, action)
         }
         Err(_) => {

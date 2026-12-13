@@ -1002,6 +1002,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             if state.dialog.is_some() {
                 state.gate.close(now);
             }
+            if let Some(dialog) = &mut state.metask_dialog {
+                dialog.set_page_rows(crate::view::model_picker::page_rows(height));
+            }
             if let Some(picker) = &mut state.picker {
                 picker.set_page_rows(crate::view::model_picker::page_rows(height));
             }
@@ -2394,39 +2397,15 @@ fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<
 }
 
 fn picker_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
-    use model_picker::Key as K;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
     let foreign = key
         .modifiers
         .intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META);
-    let mapped = match key.code {
-        KeyCode::Char('c') if ctrl && !foreign => K::Cancel,
-        KeyCode::Char('l') if ctrl && !foreign => return vec![Effect::ClearAndRedraw],
-        KeyCode::Char('r') if ctrl && !foreign => K::Retry,
-        KeyCode::Char('h') if ctrl && !foreign => K::Backspace,
-        KeyCode::Char('w') if ctrl && !foreign => K::DeleteWord,
-        KeyCode::Char('u') if ctrl && !foreign => K::ClearFilter,
-        KeyCode::Char('n') if ctrl && !foreign => K::Down,
-        KeyCode::Char('p') if ctrl && !foreign => K::Up,
-        KeyCode::Char(_) if ctrl || foreign => return Vec::new(),
-        KeyCode::Char(c) => K::Char(c),
-        KeyCode::Up => K::Up,
-        KeyCode::Down => K::Down,
-        KeyCode::PageUp => K::PageUp,
-        KeyCode::PageDown => K::PageDown,
-        KeyCode::Home => K::Home,
-        KeyCode::End => K::End,
-        KeyCode::Left => K::Left,
-        KeyCode::Right => K::Right,
-        KeyCode::Enter => K::Enter,
-        KeyCode::Esc => K::Escape,
-        KeyCode::Backspace if alt => K::DeleteWord,
-        KeyCode::Backspace => K::Backspace,
-        KeyCode::BackTab => K::CycleScopeBack,
-        KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => K::CycleScopeBack,
-        KeyCode::Tab => K::CycleScope,
-        _ => return Vec::new(),
+    if ctrl && !foreign && key.code == KeyCode::Char('l') {
+        return vec![Effect::ClearAndRedraw];
+    }
+    let Some(mapped) = model_picker::key_from_event(key, true, true) else {
+        return Vec::new();
     };
     let Some(picker) = &mut state.picker else {
         return Vec::new();
