@@ -19,6 +19,7 @@ fn configure() -> Result<(), String> {
     let out_dir = PathBuf::from(required_env("OUT_DIR")?);
     write_sources(&bundle, &out_dir)?;
     emit_abi_cfgs(&bundle)?;
+    emit_bundle_version(&bundle)?;
     link_library(&bundle, &out_dir)
 }
 
@@ -32,6 +33,101 @@ fn emit_abi_cfgs(bundle: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn emit_bundle_version(bundle: &Path) -> Result<(), String> {
+    let manifest_path = bundle.join("manifest.json");
+    let version = if manifest_path.is_file() {
+        println!("cargo:rerun-if-changed={}", manifest_path.display());
+        let text = read(&manifest_path)?;
+        parse_top_level_json_string(&text, "version")
+            .ok_or_else(|| format!("missing top-level version in {}", manifest_path.display()))?
+    } else {
+        let cargo_path = bundle.join("bindings/rust/Cargo.toml");
+        println!("cargo:rerun-if-changed={}", cargo_path.display());
+        let text = read(&cargo_path)?;
+        parse_toml_string(&text, "version")
+            .ok_or_else(|| format!("missing version in {}", cargo_path.display()))?
+    };
+    println!("cargo:rustc-env=METASK_AGENTCORE_BUNDLE_VERSION={version}");
+    Ok(())
+}
+
+fn parse_top_level_json_string(text: &str, key: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                let (s, next) = parse_json_string(text, i)?;
+                i = next;
+                if depth == 1 && s == key {
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if bytes.get(i) == Some(&b':') {
+                        i += 1;
+                        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                            i += 1;
+                        }
+                        if bytes.get(i) == Some(&b'"') {
+                            let (val, _) = parse_json_string(text, i)?;
+                            return Some(val);
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn parse_json_string(text: &str, start: usize) -> Option<(String, usize)> {
+    let mut chars = text[start..].char_indices();
+    if chars.next()?.1 != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut escaped = false;
+    for (rel, ch) in chars {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => return Some((out, start + rel + 1)),
+            _ => out.push(ch),
+        }
+    }
+    None
+}
+
+fn parse_toml_string(text: &str, key: &str) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if lhs.trim() == key {
+            let rhs = rhs.trim();
+            if let Some(inner) = rhs.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                return Some(inner.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn write_sources(bundle: &Path, out_dir: &Path) -> Result<(), String> {

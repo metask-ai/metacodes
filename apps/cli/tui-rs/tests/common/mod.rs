@@ -552,6 +552,7 @@ impl Driver {
         for effect in effects {
             match effect {
                 Effect::RunInput(text) => {
+                    metacodes_tui::app::calls::prepare_turn(&mut self.state, &mut self.kernel);
                     if let Err(err) = self.kernel.run_input(&text) {
                         let now = self.state.clock;
                         let end = metacodes_tui::kernel::RunEnd::new(
@@ -569,6 +570,7 @@ impl Driver {
                     }
                 }
                 Effect::RunMacro(text) => {
+                    metacodes_tui::app::calls::prepare_turn(&mut self.state, &mut self.kernel);
                     if let Err(err) = self.kernel.run_macro(&text) {
                         let now = self.state.clock;
                         let end = metacodes_tui::kernel::RunEnd::new(
@@ -675,6 +677,9 @@ impl Driver {
                     self.apply(fx);
                 }
                 Effect::Kernel(ask) => {
+                    if metacodes_tui::app::calls::starts_turn(&ask) {
+                        metacodes_tui::app::calls::prepare_turn(&mut self.state, &mut self.kernel);
+                    }
                     let event = metacodes_tui::app::calls::perform(&mut self.kernel, ask);
                     let now = self.state.clock;
                     let fx = metacodes_tui::app::dispatch(&mut self.state, event, now);

@@ -279,6 +279,20 @@ fn is_metask(providers: &Providers, name: &str) -> bool {
     providers.find(name).is_some_and(|p| p.id == METASK)
 }
 
+fn keeps_stored_effort(
+    override_model: Option<&str>,
+    stored_model: Option<&str>,
+    picked_model: &str,
+) -> bool {
+    let Some(explicit) = override_model else {
+        return true;
+    };
+    let Some(stored) = stored_model else {
+        return false;
+    };
+    explicit == stored || picked_model == stored
+}
+
 pub struct Binder<'a> {
     pub credentials: &'a Credentials,
     pub providers: &'a Providers,
@@ -604,9 +618,21 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
                 model: model.as_deref().or(target.model.as_deref()),
             };
             match pick(catalog, &providers, &want) {
-                Ok(picked) => binder
-                    .bind(catalog, &picked, base_url.as_deref(), target.effort)
-                    .map(Some),
+                Ok(picked) => {
+                    let effort = if target.offer.is_some()
+                        || keeps_stored_effort(
+                            model.as_deref(),
+                            target.model.as_deref(),
+                            &picked.model,
+                        ) {
+                        target.effort
+                    } else {
+                        None
+                    };
+                    binder
+                        .bind(catalog, &picked, base_url.as_deref(), effort)
+                        .map(Some)
+                }
                 Err(why) => Err(Bind::Missing(Unbound::PresetUnavailable {
                     name,
                     config_path: config.path.display().to_string(),
@@ -655,7 +681,13 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
                         base_url.as_deref(),
                         gateway.as_deref(),
                     )?;
-                    route.effort = auth.reasoning_effort.clone();
+                    if keeps_stored_effort(
+                        model.as_deref(),
+                        auth.selected_model.as_deref(),
+                        &picked.model,
+                    ) {
+                        route.effort = auth.reasoning_effort.clone();
+                    }
                     Ok(Some(route))
                 }
                 None if auth.state == super::credentials::AuthFileState::Stored

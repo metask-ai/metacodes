@@ -11,7 +11,6 @@ use metacodes_tui::app::model_picker::Picker;
 use metacodes_tui::app::model_picker::Row;
 use metacodes_tui::app::model_picker::Scope;
 use metacodes_tui::app::model_picker::matches;
-use metacodes_tui::app::model_picker::nearest_level;
 use metacodes_tui::app::model_picker::parse_offers;
 use metacodes_tui::transcript::CellKind;
 use metacodes_tui::view;
@@ -171,7 +170,7 @@ fn typing_filters_whole_matches_first_and_esc_clears_before_closing() {
 }
 
 #[test]
-fn arrows_walk_the_reasoning_level_and_routes_show_the_nearest_they_take() {
+fn arrows_walk_the_reasoning_level_per_model_without_bleeding_across_models() {
     let mut p = picker(Some("m1"));
     let spec = p.focused_offer().unwrap().controls[0].clone();
     assert_eq!(
@@ -191,10 +190,13 @@ fn arrows_walk_the_reasoning_level_and_routes_show_the_nearest_they_take() {
     assert_eq!(sonnet.display_name, "Claude Sonnet 5");
     assert_eq!(
         p.effective_value(&sonnet.controls[0]),
-        Some("max"),
-        "xhigh and max are one level"
+        None,
+        "moving to another model keeps its own unset default instead of bleeding xhigh"
     );
-    assert_eq!(p.wanted_instead(&sonnet.controls[0]), None);
+    for _ in 0..4 {
+        p.on_key(Key::Right);
+    }
+    assert_eq!(p.effective_value(&sonnet.controls[0]), Some("max"));
     let lines = text(&view::model_picker::lines(&p, 120, false));
     assert!(
         lines
@@ -211,20 +213,10 @@ fn arrows_walk_the_reasoning_level_and_routes_show_the_nearest_they_take() {
         commit.controls,
         vec![("reasoning_effort".into(), "max".into())]
     );
-    let four = vec![
-        "low".to_string(),
-        "medium".into(),
-        "high".into(),
-        "max".into(),
-    ];
-    assert_eq!(nearest_level(&four, "minimal"), Some("low"));
-    assert_eq!(nearest_level(&four, "none"), Some("low"));
-    let gap = vec!["low".to_string(), "high".into()];
-    assert_eq!(
-        nearest_level(&gap, "medium"),
-        Some("low"),
-        "a tie goes to the lower level"
-    );
+    p.on_key(Key::Up);
+    let glm = p.focused_offer().unwrap().clone();
+    assert_eq!(glm.display_name, "GLM-5");
+    assert_eq!(p.effective_value(&glm.controls[0]), Some("xhigh"));
 }
 
 #[test]

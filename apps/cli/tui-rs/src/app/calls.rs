@@ -145,20 +145,108 @@ pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, ask: Ask) -> Event {
     Event::KernelReply { ask, result }
 }
 
-pub fn finish_run<K: Kernel + ?Sized>(kernel: &mut K) -> Option<Event> {
-    if !kernel.run_finished() {
-        return None;
+pub fn starts_turn(ask: &Ask) -> bool {
+    matches!(
+        ask,
+        Ask::GoalContinue
+            | Ask::Retry
+            | Ask::Compact
+            | Ask::Skill { .. }
+            | Ask::TeamworkInterview(_)
+            | Ask::Slot {
+                slot: crate::kernel::Slot::TeamworkPrepare
+                    | crate::kernel::Slot::TeamworkInterview
+                    | crate::kernel::Slot::TeamworkStart,
+                ..
+            }
+    )
+}
+
+pub fn prepare_turn<K: Kernel + ?Sized>(state: &mut UiState, kernel: &mut K) {
+    let route = kernel.route_summary();
+    let active_offer_id = kernel
+        .current_offer()
+        .or_else(|| route.as_ref().and_then(|r| r.offer_id.clone()))
+        .or_else(|| state.offer_in_use.clone());
+    let active_key = route
+        .as_ref()
+        .map(|r| super::model_picker::ModelKey::new(&r.provider, &r.model))
+        .or_else(|| state.current_model_key());
+    let wants_chat = route
+        .as_ref()
+        .map(|r| r.endpoint.ends_with("/chat/completions"))
+        .unwrap_or_else(|| {
+            state
+                .route_endpoint
+                .as_deref()
+                .is_some_and(|ep| ep.ends_with("/chat/completions"))
+        });
+
+    let live_offer = kernel.model_offers().ok().and_then(|json| {
+        let offers = super::model_picker::parse_offers(&json);
+        super::reports::find_matching_offer(
+            &offers,
+            active_offer_id.as_deref(),
+            active_key.as_ref(),
+            wants_chat,
+        )
+        .map(|(offer, _)| offer)
+    });
+    let offer = live_offer
+        .filter(super::model_picker::Offer::is_authoritative_metask)
+        .or_else(|| {
+            state.current_offer.clone().filter(|o| {
+                o.is_authoritative_metask()
+                    && active_offer_id.as_deref().is_none_or(|id| o.offer_id == id)
+                    && active_key
+                        .as_ref()
+                        .is_none_or(|k| super::model_picker::ModelKey::of(o) == *k)
+            })
+        });
+
+    let Some(offer) = offer else {
+        return;
+    };
+
+    let disallowed = match route.as_ref() {
+        Some(r) => r
+            .effort
+            .as_deref()
+            .is_some_and(|effort| !offer.allows_effort(effort)),
+        None => {
+            state
+                .effort
+                .as_deref()
+                .is_some_and(|effort| !offer.allows_effort(effort))
+                || (state.effort.is_none()
+                    && state.stale_kernel_offer.as_deref() == Some(offer.offer_id.as_str()))
+        }
+    };
+
+    if !disallowed {
+        return;
     }
-    let result = Ok(Reply::Json(bound_route(&*kernel)));
-    Some(Event::KernelReply {
-        ask: Ask::Rebind {
-            purpose: super::reports::Purpose::Rebound(String::new()),
-            provider: String::new(),
-            model: None,
-            effort: None,
-        },
-        result,
-    })
+
+    if let Some(key) = active_key {
+        state.remembered_efforts.remove(&key);
+    }
+    if kernel
+        .call(&Call::Json(
+            crate::kernel::Slot::SetReasoningEffort,
+            r#"{"reasoning_effort":null}"#.to_string(),
+        ))
+        .is_ok()
+    {
+        state.effort = None;
+        state.stale_kernel_offer = None;
+    } else {
+        state.stale_kernel_offer = Some(offer.offer_id);
+    }
+}
+
+pub fn finish_run<K: Kernel + ?Sized>(kernel: &mut K) -> Option<Event> {
+    let reverted = kernel.run_finished().then(|| bound_route(&*kernel));
+    Some(Event::RunReverted(reverted))
 }
 
 pub fn scrub(text: &mut String) {
@@ -174,6 +262,8 @@ pub fn bound_route<K: Kernel + ?Sized>(kernel: &K) -> String {
         "model_line": info.model_line,
         "offer": kernel.current_offer(),
         "provider": route.as_ref().map(|r| r.provider_name.clone()),
+        "provider_id": route.as_ref().map(|r| r.provider.clone()),
+        "model_id": route.as_ref().map(|r| r.model.clone()),
         "endpoint": route.as_ref().map(|r| r.endpoint.clone()),
         "credential": route.as_ref().map(|r| r.origin.label()),
         "metask_sign_in": route.as_ref().is_some_and(|r| r.origin == Origin::MetaskSignIn),
