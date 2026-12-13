@@ -45,7 +45,7 @@ jobs:
       - name: Check out the bundle reader and release ledger
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: 99261fe972685fdf457945220fedf1010412cfe0
+          ref: dcf1a92c1cd2fe815bf3ae9f946f6e16010ee198
           path: .bundle-tools
           persist-credentials: false
           sparse-checkout-cone-mode: false

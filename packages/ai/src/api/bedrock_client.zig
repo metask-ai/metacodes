@@ -195,7 +195,9 @@ pub const BedrockClient = struct {
         return cast(ctx).reasoning_effort;
     }
     fn pSetReasoningEffort(ctx: *anyopaque, effort: ?types.ReasoningEffort) void {
-        cast(ctx).reasoning_effort = effort;
+        const self = cast(ctx);
+        self.reasoning_effort = effort;
+        self.overrides.reasoning_effort = effort;
     }
     fn pSupports(ctx: *anyopaque, cap: provider_mod.Capability) bool {
         return cast(ctx).supportsForModel(cap, cast(ctx).model);
@@ -1225,4 +1227,26 @@ test "Converse stop reasons map onto the neutral set" {
     try testing.expectEqual(StopReason.refusal, mapStopReason("guardrail_intervened"));
     try testing.expectEqual(StopReason.max_tokens, mapStopReason("model_context_window_exceeded"));
     try testing.expectEqual(StopReason.unknown, mapStopReason("something_new"));
+}
+
+test "BedrockClient setReasoningEffort syncs overrides.reasoning_effort across none and null" {
+    const a = testing.allocator;
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = BedrockClient.init(a, io_rt.io(), "sk-loopback-test-only", "us.anthropic.claude-sonnet-4-6", "http://127.0.0.1:1");
+    defer client.deinit();
+    const prov = client.provider();
+    try prov.setReasoningEffort(.high);
+    const mirrored = prov.requestOverrides();
+    try testing.expectEqual(@as(?types.ReasoningEffort, .high), mirrored.reasoning_effort);
+    try prov.setRequestOverrides(mirrored);
+    try testing.expectEqual(@as(?types.ReasoningEffort, .high), client.overrides.reasoning_effort);
+    try prov.setReasoningEffort(.none);
+    try testing.expectEqual(@as(?types.ReasoningEffort, .none), client.reasoning_effort);
+    try testing.expectEqual(@as(?types.ReasoningEffort, .none), client.overrides.reasoning_effort);
+    try testing.expectEqual(@as(?types.ReasoningEffort, .none), prov.requestOverrides().reasoning_effort);
+    try prov.setReasoningEffort(null);
+    try testing.expectEqual(@as(?types.ReasoningEffort, null), client.reasoning_effort);
+    try testing.expectEqual(@as(?types.ReasoningEffort, null), client.overrides.reasoning_effort);
+    try testing.expectEqual(@as(?types.ReasoningEffort, null), prov.requestOverrides().reasoning_effort);
 }
