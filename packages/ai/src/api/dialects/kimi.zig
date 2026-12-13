@@ -214,7 +214,7 @@ const CodeEffort = struct {
         _ = ctx;
         _ = p;
         const e = effort orelse return;
-        if (!e.active()) return;
+        if (e == .none or e == .minimal) return;
         try compat.appendStringField(out, a, "reasoning_effort", k3Effort(e));
     }
 
@@ -230,7 +230,7 @@ const K2 = struct {
     fn serializeThinking(ctx: *anyopaque, p: ModelProfile, effort: ?ReasoningEffort, out: *std.ArrayList(u8), a: std.mem.Allocator) anyerror!void {
         _ = ctx;
         _ = p;
-        const enable = if (effort) |e| e.active() else true;
+        const enable = if (effort) |e| e != .none and e != .minimal else true;
         try out.appendSlice(a, if (enable)
             ",\"thinking\":{\"type\":\"enabled\",\"keep\":\"all\"}"
         else
@@ -311,6 +311,8 @@ test "Kimi K2.6: thinking enabled+keep all,none 关思考,不发 effort" {
     try bytes("kimi-k2", null, &out);
     try std.testing.expectEqualStrings(",\"thinking\":{\"type\":\"enabled\",\"keep\":\"all\"}", out.items);
     try bytes("kimi-k2.6", .none, &out);
+    try std.testing.expectEqualStrings(",\"thinking\":{\"type\":\"disabled\"}", out.items);
+    try bytes("kimi-k2.6", .minimal, &out);
     try std.testing.expectEqualStrings(",\"thinking\":{\"type\":\"disabled\"}", out.items);
 }
 

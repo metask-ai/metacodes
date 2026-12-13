@@ -497,7 +497,7 @@ fn controls(picker: *const Picker, w: *std.Io.Writer, th: Theme, cols: usize) u1
         const indent = 3 + textWidth(spec.label);
         var row: ChoiceRow = .{ .w = w, .limit = cols -| 1, .indent = indent, .at = indent };
         const shown = picker.effectiveValue(spec);
-        if (picker_mod.declaredDefault(spec) == null) row.choice(th, "default", shown == null);
+        if (picker_mod.showsDefaultOption(offer.*, spec)) row.choice(th, "default", shown == null);
         for (spec.allowed_values) |candidate| {
             row.choice(th, candidate, if (shown) |value| std.mem.eql(u8, value, candidate) else false);
         }
