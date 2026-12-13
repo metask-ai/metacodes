@@ -529,3 +529,35 @@ fn section_4_mockups_render_cleanly_at_80_and_120_columns() {
     insta::assert_snapshot!("section_4_mockups_80_cols", all_80);
     insta::assert_snapshot!("section_4_mockups_120_cols", all_120);
 }
+
+fn window_column_ends(rendered: &str) -> Vec<usize> {
+    use unicode_width::UnicodeWidthStr;
+    rendered
+        .lines()
+        .filter_map(|line| {
+            let inner = line
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(line)
+                .trim_end();
+            let mut tail = inner.chars().rev();
+            let unit = tail.next()?;
+            let digit = tail.next()?;
+            ((unit == 'K' || unit == 'M') && digit.is_ascii_digit()).then(|| inner.width())
+        })
+        .collect()
+}
+
+#[test]
+fn the_window_column_stays_put_while_scrolling_past_longer_names() {
+    let mut d = opened("", 80, 24);
+    ctrl_o(&mut d);
+    let mut ends = window_column_ends(&screen(&d));
+    for _ in 0..20 {
+        d.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        ends.extend(window_column_ends(&screen(&d)));
+    }
+    ends.sort_unstable();
+    ends.dedup();
+    assert_eq!(ends.len(), 1, "window column moved: {ends:?}");
+}
