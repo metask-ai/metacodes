@@ -561,3 +561,32 @@ fn the_window_column_stays_put_while_scrolling_past_longer_names() {
     ends.dedup();
     assert_eq!(ends.len(), 1, "window column moved: {ends:?}");
 }
+
+#[test]
+fn a_long_name_folded_behind_all_models_does_not_widen_the_window_column() {
+    use metacodes_tui::app::model_picker::Picker;
+    use metacodes_tui::app::model_picker::parse_offers;
+    use metacodes_tui::view::theme::Look;
+
+    let long_name = "NousResearch: DeepHermes 3 Llama 3.1 70B Preview (free) extended";
+    let plain = mockup_catalog(true);
+    let with_long = plain.replace(
+        r#""display_name":"Model 43""#,
+        &format!(r#""display_name":"{long_name}""#),
+    );
+    assert_ne!(plain, with_long);
+
+    let ends_for = |catalog: &str| {
+        let mut picker = Picker::open(Some("m-hy4-cn".into()), None);
+        picker.adopt(Ok(parse_offers(catalog)));
+        let rendered = render_picker_box(&picker, 120, false, Look::Dark);
+        assert!(!rendered.contains(long_name), "{rendered}");
+        let mut ends = window_column_ends(&rendered);
+        ends.sort_unstable();
+        ends.dedup();
+        ends
+    };
+    let plain_ends = ends_for(&plain);
+    assert_eq!(plain_ends.len(), 1, "{plain_ends:?}");
+    assert_eq!(ends_for(&with_long), plain_ends);
+}
