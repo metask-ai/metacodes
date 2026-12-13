@@ -303,6 +303,12 @@ pub const PendingOverlay = enum {
     transcript,
 };
 
+pub const ModelsPickerEffort = union(enum) {
+    none,
+    clear,
+    set: types.ReasoningEffort,
+};
+
 /// How the next `/model` picker opens, when something other than the user's
 /// own `/model` asked for it: a sign-in that goes on to choosing a model
 /// (`/login openrouter`) opens it applying `from now on`, and on the free
@@ -485,6 +491,7 @@ pub const App = struct {
     background_catalogs: bool = false,
     models_picker_key_index: ?usize = null,
     models_picker_model_index: ?usize = null,
+    models_picker_chosen_effort: ModelsPickerEffort = .none,
     model_switch_owned: ?[]u8 = null,
     // ── issue #16: the provider control plane this session talks to ─────────
     /// Registry + catalog + kernel, created on first use. Null until something
@@ -2042,6 +2049,7 @@ pub const App = struct {
         app.resetApiKeyCatalog(.deferred);
         app.models_picker_key_index = null;
         app.models_picker_model_index = null;
+        app.models_picker_chosen_effort = .none;
         app.refreshChildCatalogSnapshots() catch |err| {
             @import("metacodes-internal").util.log.warn("catalog", "child catalog snapshot refresh failed: {s}", .{@errorName(err)});
         };
@@ -2049,7 +2057,7 @@ pub const App = struct {
         app.refreshModelPicker() catch app.model_picker.markFailed();
         if (sign_in.effort) |effort| app.setReasoningEffort(effort) catch |err| {
             @import("metacodes-internal").util.log.warn("provider", "reasoning effort {s} not applied: {s}", .{ effort.name(), @errorName(err) });
-        };
+        } else app.clearReasoningEffort();
     }
 
     /// What `/login` did with a sign-in `auth.json` already holds (#485).
@@ -2187,6 +2195,7 @@ pub const App = struct {
         app.resetApiKeyCatalog(.off);
         app.models_picker_key_index = null;
         app.models_picker_model_index = null;
+        app.models_picker_chosen_effort = .none;
         app.refreshChildCatalogSnapshots() catch |err| {
             @import("metacodes-internal").util.log.warn("catalog", "child catalog snapshot refresh failed: {s}", .{@errorName(err)});
         };
@@ -2194,7 +2203,7 @@ pub const App = struct {
         app.refreshModelPicker() catch app.model_picker.markFailed();
         if (sign_in.effort) |effort| app.setReasoningEffort(effort) catch |err| {
             @import("metacodes-internal").util.log.warn("provider", "reasoning effort {s} not applied: {s}", .{ effort.name(), @errorName(err) });
-        };
+        } else app.clearReasoningEffort();
     }
 
     pub fn adoptMetaskSignIn(app: *App, sign_in: MetaskSession, default_forgotten: bool) !void {
@@ -3895,14 +3904,20 @@ pub const App = struct {
         );
         candidate.controls = commit.controls;
 
+        const previous_offer = host.kernel.currentOfferId();
         const outcome = host.kernel.selectionCommit(.{
             .expected_config_revision = null,
             .expected_catalog_revision = null,
         }, candidate, commit.scope);
         switch (outcome) {
             .committed => |accepted| {
+                const next_offer = host.kernel.currentOfferId();
+                const offer_changed = if (previous_offer) |prev|
+                    if (next_offer) |next| !prev.eql(next) else true
+                else
+                    true;
                 try app.bindOrRevert(host, accepted);
-                app.applyCommittedReasoning(accepted.selection);
+                app.applyCommittedReasoning(accepted.selection, offer_changed);
                 if (accepted.requires_persist) try app.persistGlobalSelection(host, accepted.selection);
                 switch (accepted.scope) {
                     .global => {
@@ -3971,13 +3986,11 @@ pub const App = struct {
         app.installOAuthSession(session, id);
     }
 
-    /// A reasoning level chosen with the route (the picker's options step) is
-    /// the session's from here: the control is what the route declares, and
-    /// the client is what sends it. A commit that carries none keeps the level
-    /// the session already ran with, as `/model use` always has. The route is
-    /// live either way; a provider that takes no level only logs.
-    fn applyCommittedReasoning(app: *App, selection: provider_selection_mod.RuntimeSelection) void {
-        const value = selection.controls.get("reasoning_effort") orelse return;
+    fn applyCommittedReasoning(app: *App, selection: provider_selection_mod.RuntimeSelection, offer_changed: bool) void {
+        const value = selection.controls.get("reasoning_effort") orelse {
+            if (offer_changed) app.clearReasoningEffort();
+            return;
+        };
         if (value != .text) return;
         const effort = types.ReasoningEffort.parse(value.text.slice()) orelse return;
         app.setReasoningEffort(effort) catch |err| {
@@ -4596,6 +4609,11 @@ pub const App = struct {
         app.emitConfig(.{ .reasoning = effort }); // U4:reasoning 单写侧 emit
     }
 
+    pub fn clearReasoningEffort(app: *App) void {
+        app.provider().setReasoningEffort(null) catch {};
+        app.config.reasoning_effort = null;
+    }
+
     pub fn routeReasoningLevels(app: *App) ?std.EnumSet(types.ReasoningEffort) {
         const host = app.providerHost() catch return null;
         const offer_id = host.kernel.currentOfferId() orelse return null;
@@ -4628,7 +4646,13 @@ pub const App = struct {
             stored.api_key = app.allocator.dupe(u8, k) catch return;
         }
         if (stored.selected_model) |old| app.allocator.free(old);
-        stored.selected_model = app.allocator.dupe(u8, app.activeModel()) catch return; // U3:持久化当前 model
+        stored.selected_model = app.allocator.dupe(u8, app.activeModel()) catch return;
+        for (app.api_client.catalog.entries.items) |entry| {
+            if (std.ascii.eqlIgnoreCase(entry.model_id, app.activeModel())) {
+                if (entry.reasoningLevels().len == 0) app.clearReasoningEffort();
+                break;
+            }
+        }
         stored.reasoning_effort = app.config.reasoning_effort;
         auth_mod.saveDefault(app.allocator, app.stateRoot(), stored) catch |err| {
             @import("metacodes-internal").util.log.warn("auth", "persist selection failed: {s}", .{@errorName(err)});

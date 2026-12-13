@@ -295,6 +295,7 @@ pub fn apply(
     // stored Metask default). The route is then its provider, channel and
     // model there.
     const endpoint_moves = config.base_url != null or route.provider_id.eqlText("metask");
+    const model_overridden = config.model_explicit and !std.ascii.eqlIgnoreCase(config.model, route.request_model_id);
     const refined = config.model_explicit or config.provider_channel != null or endpoint_moves;
     config.provider_profile = provider;
     if (config.provider_channel == null) config.provider_channel = try arena.dupe(u8, route.channel_id.slice());
@@ -302,13 +303,13 @@ pub fn apply(
         config.model = route.request_model_id;
         config.model_explicit = true;
     }
-    // A pinned offer is the route exactly (its account included), unless a
-    // flag changed one of its fields for this run.
     if (selection.target == .pinned_offer and !refined) {
         const rendered = selection.target.pinned_offer.offer_id.render();
         config.provider_offer = try arena.dupe(u8, &rendered);
     }
-    if (effort) |level| config.reasoning_effort = level;
+    if (effort) |level| if (!model_overridden) {
+        config.reasoning_effort = level;
+    };
     return .{ .applied = .{ .provider = provider } };
 }
 
@@ -557,6 +558,11 @@ test "a preset lowers into the fields the flags would set, and a flag keeps its 
     try testing.expectEqualStrings("deepseek-flash", config.model);
     try testing.expectEqual(types.ReasoningEffort.low, config.reasoning_effort.?);
 
+    config = .{ .model = "deepseek-flash", .model_explicit = true };
+    try testing.expect((try apply(arena, registry, auto, &config)) == .applied);
+    try testing.expectEqualStrings("deepseek-flash", config.model);
+    try testing.expect(config.reasoning_effort == null);
+
     // A pinned offer is that offer, unless a flag or a moved endpoint
     // changes one of its fields.
     var catalog = try registry.buildCatalog(testing.allocator, .{ .only_provider = @import("metacodes-internal").provider.ids.Slug.lit("deepseek") });
@@ -651,7 +657,7 @@ test "the preset .env falls back to resolves as level 6 of a start does (#489)" 
     const refined = ((try resolveLocal(arena, registry, .{ .preset = .{ .name = "fast", .selection = auto, .model = "deepseek-flash" } })) orelse return error.TestUnexpectedResult).resolved;
     try testing.expect(refined.route.provider_id.eqlText("deepseek"));
     try testing.expectEqualStrings("deepseek-flash", refined.route.request_model_id);
-    try testing.expectEqual(@as(?types.ReasoningEffort, .high), refined.reasoning_effort);
+    try testing.expect(refined.reasoning_effort == null);
 
     var catalog = try registry.buildCatalog(testing.allocator, .{ .only_provider = @import("metacodes-internal").provider.ids.Slug.lit("deepseek") });
     defer catalog.deinit();

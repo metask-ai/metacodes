@@ -135,7 +135,7 @@ const Glm = struct {
     fn serializeThinking(ctx: *anyopaque, p: ModelProfile, effort: ?ReasoningEffort, out: *std.ArrayList(u8), a: std.mem.Allocator) anyerror!void {
         _ = ctx;
         _ = p;
-        const enable = if (effort) |e| e.active() else true;
+        const enable = if (effort) |e| e != .none and e != .minimal else true;
         try out.appendSlice(a, ",\"thinking\":{\"type\":");
         try util_json.serializeString(if (enable) "enabled" else "disabled", out, a);
         try out.append(a, '}');
@@ -230,6 +230,8 @@ test "GLM-5.2: thinking + clear_thinking + 顶层 reasoning_effort 原样透传"
     try thinkingBytes(d, null, &out);
     try std.testing.expectEqualStrings(",\"thinking\":{\"type\":\"enabled\"},\"clear_thinking\":false", out.items);
     try thinkingBytes(d, .none, &out);
+    try std.testing.expectEqualStrings(",\"thinking\":{\"type\":\"disabled\"}", out.items);
+    try thinkingBytes(d, .minimal, &out);
     try std.testing.expectEqualStrings(",\"thinking\":{\"type\":\"disabled\"}", out.items);
 }
 

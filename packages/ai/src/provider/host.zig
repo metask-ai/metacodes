@@ -25,6 +25,7 @@ const offer_mod = @import("offer.zig");
 const profile_mod = @import("profile.zig");
 const metask_profile = @import("profiles/metask.zig");
 const metask_catalog = @import("metask_catalog.zig");
+const metask_reasoning = @import("metask_reasoning.zig");
 const controls_mod = @import("controls.zig");
 const ControlSpec = controls_mod.ControlSpec;
 
@@ -324,34 +325,42 @@ pub const Host = struct {
     /// document. The gateway origin is kept separate from either protocol
     /// path; every returned model is materialized once per wire in `wires`
     /// that the gateway serves it on.
-    /// The reasoning levels a Metask model takes (`metask_catalog.Model.efforts`,
-    /// the gateway's words), as the `reasoning_effort` control `/model` offers
-    /// and a commit applies; none when the gateway names none. Copied into
-    /// `arena`, which the registry keeps. A model the gateway only switches off
-    /// and on takes `none` and `high` under "Thinking", as MiniMax M3 does.
     fn metaskReasoningControls(arena: std.mem.Allocator, model: metask_catalog.Model) ![]const ControlSpec {
-        if (model.thinking_off_or_on) return &METASK_THINKING_OFF_OR_ON;
-        const efforts = model.efforts;
-        if (efforts.len == 0) return &.{};
-        const values = try arena.alloc([]const u8, efforts.len);
-        for (efforts, 0..) |effort, i| values[i] = try arena.dupe(u8, effort);
+        const eval = metask_reasoning.evaluate(model.raw_reasoning, null, .anthropic_messages);
+        if (!eval.visible) return &.{};
+        var values_list: std.ArrayList([]const u8) = .empty;
+        for (eval.options()) |item| {
+            const word: []const u8 = switch (item) {
+                .default => continue,
+                .off => "none",
+                .on => "medium",
+                .level => |effort| effort.name(),
+            };
+            try values_list.append(arena, word);
+        }
+        const values = try values_list.toOwnedSlice(arena);
+        if (values.len == 0) return &.{};
+        const label: []const u8 = if (model.raw_reasoning.efforts == .levels) "Reasoning effort" else "Thinking";
+        const default_word: ?[]const u8 = if (eval.current) |current| switch (current) {
+            .default => null,
+            .off => "none",
+            .on => "medium",
+            .level => |effort| effort.name(),
+        } else null;
+        const default_value: ?controls_mod.Value = if (default_word) |word|
+            controls_mod.Value.fromText(word) catch null
+        else
+            null;
         const specs = try arena.alloc(ControlSpec, 1);
         specs[0] = .{
             .id = "reasoning_effort",
-            .label = "Reasoning effort",
+            .label = label,
             .kind = .enumeration,
             .allowed_values = values,
+            .default_value = default_value,
         };
         return specs;
     }
-
-    const METASK_THINKING_OFF_OR_ON_VALUES = [_][]const u8{ "none", "high" };
-    const METASK_THINKING_OFF_OR_ON = [_]ControlSpec{.{
-        .id = "reasoning_effort",
-        .label = "Thinking",
-        .kind = .enumeration,
-        .allowed_values = &METASK_THINKING_OFF_OR_ON_VALUES,
-    }};
 
     const METASK_MESSAGES_ONLY = [_]profile_mod.Protocol{.anthropic_messages};
     const METASK_CHAT_ONLY = [_]profile_mod.Protocol{.openai_chat};
@@ -922,7 +931,7 @@ test "the www gateway's catalog leaves out a model it serves on neither route, a
     try host.ingestMetask("https://www.metask-ai.com",
         \\{"object":"list","data":[
         \\ {"id":"glm-5.3","capabilities":{"endpoints":{"messages":{"supported":true}},
-        \\   "reasoning":{"supported":true,"disable":{"supported":false},"efforts":["low","medium","high","max"]}}},
+        \\   "reasoning":{"supported":true,"translated":true,"disable":{"supported":false},"efforts":["low","medium","high","max"]}}},
         \\ {"id":"wan3.0-video-prime","capabilities":{"endpoints":{"messages":{"supported":false},"videos":{"supported":true}}}}
         \\]}
     , .messages_and_chat);
@@ -999,8 +1008,7 @@ test "a www gateway model that only switches thinking off and on is offered Thin
     try host.ingestMetask("https://www.metask-ai.com",
         \\{"object":"list","data":[
         \\ {"id":"hy4","capabilities":{"endpoints":{"messages":{"supported":true}},
-        \\   "reasoning":{"disable":{"supported":true},"supported":true,"translated":true},
-        \\   "thinking":{"types":{"enabled":{"supported":true},"adaptive":{"supported":false}},"supported":true}}},
+        \\   "reasoning":{"disable":{"supported":true},"efforts":[],"supported":true,"translated":true}}},
         \\ {"id":"says-nothing","capabilities":{"endpoints":{"messages":{"supported":true}}}}
         \\]}
     , .messages);
@@ -1017,7 +1025,7 @@ test "a www gateway model that only switches thinking off and on is offered Thin
         try std.testing.expectEqualStrings("Thinking", spec.label);
         try std.testing.expectEqual(@as(usize, 2), spec.allowed_values.len);
         try std.testing.expectEqualStrings("none", spec.allowed_values[0]);
-        try std.testing.expectEqualStrings("high", spec.allowed_values[1]);
+        try std.testing.expectEqualStrings("medium", spec.allowed_values[1]);
         try std.testing.expect(spec.default_value == null);
     }
     try std.testing.expectEqual(@as(usize, 1), switched);
@@ -1922,4 +1930,106 @@ test "a Metask start with no model binds the first model the gateway lists once 
     try std.testing.expectEqualStrings("glm-5", route.request_model_id);
     try std.testing.expectEqualStrings("http://127.0.0.1:9000/v1/messages", route.endpoint_url);
     try std.testing.expect(!route.model_from_user);
+}
+
+test "ingestMetask maps all five gateway reasoning model classes, missing fields, and untranslated models" {
+    const a = std.testing.allocator;
+    const host = try Host.create(a);
+    defer host.destroy();
+    try host.ingestMetask("https://www.metask-ai.com",
+        \\{"object":"list","data":[
+        \\ {"id":"hy4-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true,"status":"supported"}}}},
+        \\ {"id":"DeepSeek-V4.1-Flash-1017","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high","max"],"default_effort":"high","disable":{"supported":true,"status":"supported"}}}},
+        \\ {"id":"glm-5.3-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high","max"],"default_effort":"max","disable":{"supported":false,"status":"unsupported"}}}},
+        \\ {"id":"mimo-v2.6-pro","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"none","disable":{"supported":true,"status":"supported"}}}},
+        \\ {"id":"mimo-v2.6-pro-on","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":true}}}},
+        \\ {"id":"mimo-v2.6-flash","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":false}}}},
+        \\ {"id":"gemini-3.8-flash","capabilities":{"endpoints":{"messages":{"supported":true}}}},
+        \\ {"id":"untranslated","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":false,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true}}}},
+        \\ {"id":"missing-efforts-disable","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"disable":{"supported":true}}}},
+        \\ {"id":"missing-efforts-default-none","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"default_effort":"none","disable":{"supported":true}}}},
+        \\ {"id":"missing-default","capabilities":{"endpoints":{"messages":{"supported":true}},
+        \\   "reasoning":{"supported":true,"translated":true,"efforts":["minimal","low","high","xhigh","max"],"default_effort":"medium","disable":{"supported":true}}}}
+        \\]}
+    , .messages);
+
+    const findOffer = struct {
+        fn get(catalog: *const OfferCatalog, model: []const u8) !offer_mod.ModelOffer {
+            for (catalog.items()) |item| {
+                if (item.provider_id.eqlText("metask") and std.mem.eql(u8, item.request_model_id, model)) return item;
+            }
+            return error.OfferMissing;
+        }
+    }.get;
+    const snap = host.kernel.catalogSnapshot();
+
+    {
+        const spec = controls_mod.findSpec((try findOffer(snap, "hy4-flash")).controls, "reasoning_effort") orelse return error.NoControl;
+        try std.testing.expectEqualStrings("Reasoning effort", spec.label);
+        try std.testing.expectEqual(@as(usize, 3), spec.allowed_values.len);
+        try std.testing.expectEqualStrings("none", spec.allowed_values[0]);
+        try std.testing.expectEqualStrings("low", spec.allowed_values[1]);
+        try std.testing.expectEqualStrings("high", spec.allowed_values[2]);
+        try std.testing.expectEqualStrings("high", spec.default_value.?.text.slice());
+    }
+    {
+        const spec = controls_mod.findSpec((try findOffer(snap, "DeepSeek-V4.1-Flash-1017")).controls, "reasoning_effort") orelse return error.NoControl;
+        try std.testing.expectEqual(@as(usize, 4), spec.allowed_values.len);
+        try std.testing.expectEqualStrings("max", spec.allowed_values[3]);
+        try std.testing.expectEqualStrings("high", spec.default_value.?.text.slice());
+    }
+    {
+        const spec = controls_mod.findSpec((try findOffer(snap, "glm-5.3-flash")).controls, "reasoning_effort") orelse return error.NoControl;
+        try std.testing.expectEqual(@as(usize, 3), spec.allowed_values.len);
+        try std.testing.expectEqualStrings("low", spec.allowed_values[0]);
+        try std.testing.expectEqualStrings("max", spec.allowed_values[2]);
+        try std.testing.expectEqualStrings("max", spec.default_value.?.text.slice());
+    }
+    {
+        const spec = controls_mod.findSpec((try findOffer(snap, "mimo-v2.6-pro")).controls, "reasoning_effort") orelse return error.NoControl;
+        try std.testing.expectEqualStrings("Thinking", spec.label);
+        try std.testing.expectEqual(@as(usize, 2), spec.allowed_values.len);
+        try std.testing.expectEqualStrings("none", spec.allowed_values[0]);
+        try std.testing.expectEqualStrings("medium", spec.allowed_values[1]);
+        try std.testing.expectEqualStrings("none", spec.default_value.?.text.slice());
+    }
+    {
+        const spec = controls_mod.findSpec((try findOffer(snap, "mimo-v2.6-pro-on")).controls, "reasoning_effort") orelse return error.NoControl;
+        try std.testing.expectEqualStrings("Thinking", spec.label);
+        try std.testing.expectEqualStrings("medium", spec.default_value.?.text.slice());
+    }
+    try std.testing.expectEqual(@as(usize, 0), (try findOffer(snap, "mimo-v2.6-flash")).controls.len);
+    try std.testing.expectEqual(@as(usize, 0), (try findOffer(snap, "gemini-3.8-flash")).controls.len);
+    try std.testing.expectEqual(@as(usize, 0), (try findOffer(snap, "untranslated")).controls.len);
+    {
+        const spec = controls_mod.findSpec((try findOffer(snap, "missing-efforts-disable")).controls, "reasoning_effort") orelse return error.NoControl;
+        try std.testing.expectEqualStrings("Thinking", spec.label);
+        try std.testing.expectEqual(@as(usize, 1), spec.allowed_values.len);
+        try std.testing.expectEqualStrings("none", spec.allowed_values[0]);
+        try std.testing.expect(spec.default_value == null);
+    }
+    {
+        const spec = controls_mod.findSpec((try findOffer(snap, "missing-efforts-default-none")).controls, "reasoning_effort") orelse return error.NoControl;
+        try std.testing.expectEqualStrings("Thinking", spec.label);
+        try std.testing.expectEqual(@as(usize, 1), spec.allowed_values.len);
+        try std.testing.expectEqualStrings("none", spec.allowed_values[0]);
+        try std.testing.expectEqualStrings("none", spec.default_value.?.text.slice());
+    }
+    {
+        const spec = controls_mod.findSpec((try findOffer(snap, "missing-default")).controls, "reasoning_effort") orelse return error.NoControl;
+        try std.testing.expectEqual(@as(usize, 6), spec.allowed_values.len);
+        try std.testing.expectEqualStrings("minimal", spec.allowed_values[1]);
+        try std.testing.expectEqualStrings("xhigh", spec.allowed_values[4]);
+        try std.testing.expectEqualStrings("max", spec.allowed_values[5]);
+        try std.testing.expect(spec.default_value == null);
+    }
 }
