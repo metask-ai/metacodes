@@ -214,7 +214,8 @@ only `.env.example` into the state root it chose. After a successful move
 leaves only disposable entries in `<prefix>/state`, the legacy directory is
 removed (`moved`); when there was nothing to move in the first place
 (`nothing_to_move`), `<prefix>/state` is left in place.
-The installer prints one line saying which of these happened. Rerunning
+When there was state to move, the installer prints one line saying whether
+it moved or stayed. Rerunning
 `scripts/install.sh` (or `scripts/install.ps1`) over a 0.16-style standard
 install moves `<prefix>/state` into `~/.metacodes` and switches to it (staying
 on `<prefix>/state` when it holds state and `~/.metacodes` already has another
