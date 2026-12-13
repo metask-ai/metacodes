@@ -52,8 +52,9 @@ under `<workspace_home>/.metacodes/agentcore/sessions/`, as before.
 
 Up to 0.16 the standard release kept its state in `<prefix>/state`. Since
 0.17.0, rerunning `scripts/install.sh` or `scripts/install.ps1` over such an
-install (default prefix, and on macOS/Linux the launcher name `metacodes`,
-no `--state-dir` / `-StateDir`) moves `<prefix>/state` into `~/.metacodes` and records
+install (default prefix, and on macOS/Linux the launcher name `metacodes` and
+not a `--dev` install, no `--state-dir` / `-StateDir`) moves `<prefix>/state`
+into `~/.metacodes` and records
 that instead: `config.json`, `auth.json`, `oauth/`, `.env`, sessions, the
 TinyKG memory store (`kg/`) and `models.toml` move, and a directory both
 sides have (such as `agentcore/`, `cache/` or `logs/`) is merged entry by
@@ -76,12 +77,15 @@ when `~/.metacodes` holds nothing else. The installer says
 which of these happened.
 `metacodes update` keeps the recorded root: an install upgraded only with it
 stays on `<prefix>/state` until an install script is rerun. Pass
-`metacodes --state-dir <prefix>/state` to reopen the old root, or pass
 `--state-dir <prefix>/state` to `install.sh` (`-StateDir <prefix>\state` to
-`install.ps1`) to keep the install on it.
+`install.ps1`) at install time to keep the install on the old root;
+afterwards, `metacodes --state-dir <prefix>/state` reopens the old root only
+when nothing was moved (once state has moved, `<prefix>/state` is removed and
+the state now lives in `~/.metacodes`, or `%USERPROFILE%\.metacodes` on
+Windows).
 
-To resume an old session, run the following from the session's working
-directory.
+To resume an old session that was not moved (still in `<prefix>/state`), run
+the following from the session's working directory.
 
 ```sh
 metacodes --state-dir "$HOME/.local/opt/metacodes/state" --resume <session-id>

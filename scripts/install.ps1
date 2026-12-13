@@ -17,11 +17,14 @@ It prints the installed version, how to run it and, when the user PATH
 changed, that a new terminal is needed. -Verbose also prints the install's
 paths, its update source and the installed `doctor --strict` report.
 Rerunning over a 0.16-style standard install (default prefix, recorded root
-`state`, no -StateDir) moves <Prefix>\state into the home .metacodes directory
-and switches to it (staying on <Prefix>\state if it holds state and that
-directory already has another set, such as an older development build's); pass
-`metacodes --state-dir <Prefix>\state` to reopen the old root, or pass
-`-StateDir <Prefix>\state` to this script to keep the install on it. Other
+`state`, no -StateDir) moves <Prefix>\state into %USERPROFILE%\.metacodes
+(%HOME%\.metacodes when HOME is set) and switches to it (staying on
+<Prefix>\state if it holds state and that directory already has another set,
+such as an older development build's). Pass `-StateDir <Prefix>\state` to this
+script to keep the install on the old root; afterwards
+`metacodes --state-dir <Prefix>\state` reopens it only when nothing was moved
+(once moved, <Prefix>\state is removed and the state lives in
+%USERPROFILE%\.metacodes, or %HOME%\.metacodes when HOME is set). Other
 installs keep their state root.
 
 .EXAMPLE
