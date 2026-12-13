@@ -83,7 +83,7 @@ pub fn overlay_lines(state: &UiState, width: u16) -> Option<Vec<Line<'static>>> 
         return Some(metask::kept_lines(kept, width));
     }
     if let Some(dialog) = &state.metask_dialog {
-        return Some(metask::lines(dialog, width, state.height));
+        return Some(metask::lines_for(dialog, width, state.theme.unicode()));
     }
     if let Some(dialog) = &state.skills_dialog {
         return Some(skills::lines(dialog, width, state.height));
@@ -101,10 +101,13 @@ pub fn overlay_cursor(state: &UiState, width: u16) -> Option<(u16, u16)> {
         || state.help_dialog.is_some()
         || state.login_dialog.is_some()
         || state.metask_kept.is_some()
-        || state.metask_dialog.is_some()
-        || state.skills_dialog.is_some()
-        || state.teamwork.as_ref().is_some_and(|p| p.shows_dialog())
     {
+        return None;
+    }
+    if let Some(dialog) = &state.metask_dialog {
+        return metask::cursor_pos_for(dialog, width, state.theme.unicode());
+    }
+    if state.skills_dialog.is_some() || state.teamwork.as_ref().is_some_and(|p| p.shows_dialog()) {
         return None;
     }
     state

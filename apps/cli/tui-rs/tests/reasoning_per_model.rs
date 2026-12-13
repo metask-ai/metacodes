@@ -1525,18 +1525,11 @@ fn metask_login_disable_only_on_off_offers_default_and_off_instead_of_auto_picki
     let dir = tempfile::tempdir().unwrap();
     let mut d = Driver::new("", 100, 40, dir.path());
     open_metask_login_with_models(&mut d, models);
-    d.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('1'),
-        KeyModifiers::NONE,
-    )));
-    assert_eq!(
-        d.state.metask_dialog.as_ref().map(|m| m.stage),
-        Some(Stage::ChooseEffort)
-    );
     assert!(d.kernel.rebinds.is_empty());
     let rows = d.rows().join("\n");
-    assert!(rows.contains("❯ 1. default"), "{rows}");
-    assert!(rows.contains("2. off"), "{rows}");
+    assert!(rows.contains("Thinking"), "{rows}");
+    assert!(rows.contains("[default]"), "{rows}");
+    assert!(rows.contains("off"), "{rows}");
     d.event(Event::Key(KeyEvent::new(
         KeyCode::Enter,
         KeyModifiers::NONE,
@@ -1554,15 +1547,11 @@ fn metask_login_disable_only_on_off_offers_default_and_off_instead_of_auto_picki
     let mut d2 = Driver::new("", 100, 40, dir2.path());
     open_metask_login_with_models(&mut d2, models);
     d2.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('1'),
+        KeyCode::Right,
         KeyModifiers::NONE,
     )));
-    assert_eq!(
-        d2.state.metask_dialog.as_ref().map(|m| m.stage),
-        Some(Stage::ChooseEffort)
-    );
     d2.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('2'),
+        KeyCode::Enter,
         KeyModifiers::NONE,
     )));
     assert!(d2.state.metask_dialog.is_none());
@@ -1600,18 +1589,14 @@ fn metask_login_disable_only_on_off_offers_default_and_off_instead_of_auto_picki
         "models_json": gateway3,
     });
     let mut d3 = setup_metask_login_driver(dir3.path(), &poll3);
-    d3.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('1'),
-        KeyModifiers::NONE,
-    )));
     assert_eq!(
         d3.state.metask_dialog.as_ref().map(|m| m.stage),
-        Some(Stage::ChooseEffort)
+        Some(Stage::ChooseModel)
     );
-    assert_eq!(d3.state.metask_dialog.as_ref().map(|m| m.sel), Some(1));
     let rows3 = d3.rows().join("\n");
-    assert!(rows3.contains("1. default"), "{rows3}");
-    assert!(rows3.contains("❯ 2. off"), "{rows3}");
+    assert!(rows3.contains("Thinking"), "{rows3}");
+    assert!(rows3.contains("default"), "{rows3}");
+    assert!(rows3.contains("[off]"), "{rows3}");
     d3.event(Event::Key(KeyEvent::new(
         KeyCode::Enter,
         KeyModifiers::NONE,
@@ -1628,16 +1613,14 @@ fn metask_login_disable_only_on_off_offers_default_and_off_instead_of_auto_picki
     let dir4 = tempfile::tempdir().unwrap();
     let mut d4 = Driver::new("", 100, 40, dir4.path());
     open_metask_login_with_models(&mut d4, models);
+    d4.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+    d4.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
     d4.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('3'),
+        KeyCode::Right,
         KeyModifiers::NONE,
     )));
-    assert_eq!(
-        d4.state.metask_dialog.as_ref().map(|m| m.stage),
-        Some(Stage::ChooseEffort)
-    );
     d4.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('2'),
+        KeyCode::Enter,
         KeyModifiers::NONE,
     )));
     assert!(d4.state.metask_dialog.is_none());
@@ -1820,20 +1803,22 @@ fn metask_login_chat_only_empty_efforts_array_stays_off_on_while_missing_efforts
 
     let dir = tempfile::tempdir().unwrap();
     let mut d = setup_metask_login_driver(dir.path(), &poll_json);
-    d.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('1'),
-        KeyModifiers::NONE,
-    )));
     assert_eq!(
         d.state.metask_dialog.as_ref().map(|m| m.stage),
-        Some(Stage::ChooseEffort)
+        Some(Stage::ChooseModel)
     );
     let rows = d.rows().join("\n");
-    assert!(rows.contains("1. off"), "{rows}");
-    assert!(rows.contains("❯ 2. on"), "{rows}");
-    assert!(!rows.contains("default"), "{rows}");
+    assert!(rows.contains("Thinking"), "{rows}");
+    assert!(rows.contains("off"), "{rows}");
+    assert!(rows.contains("[on]"), "{rows}");
+    assert!(!rows.contains("[default]"), "{rows}");
+    d.event(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)));
     d.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('2'),
+        KeyCode::Right,
+        KeyModifiers::NONE,
+    )));
+    d.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
         KeyModifiers::NONE,
     )));
     assert_eq!(
@@ -1847,17 +1832,14 @@ fn metask_login_chat_only_empty_efforts_array_stays_off_on_while_missing_efforts
 
     let dir2 = tempfile::tempdir().unwrap();
     let mut d2 = setup_metask_login_driver(dir2.path(), &poll_json);
-    d2.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('2'),
-        KeyModifiers::NONE,
-    )));
+    d2.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
     assert_eq!(
         d2.state.metask_dialog.as_ref().map(|m| m.stage),
-        Some(Stage::ChooseEffort)
+        Some(Stage::ChooseModel)
     );
     let rows2 = d2.rows().join("\n");
-    assert!(rows2.contains("❯ 1. default"), "{rows2}");
-    assert!(rows2.contains("2. off"), "{rows2}");
+    assert!(rows2.contains("[default]"), "{rows2}");
+    assert!(rows2.contains("off"), "{rows2}");
     d2.event(Event::Key(KeyEvent::new(
         KeyCode::Enter,
         KeyModifiers::NONE,
@@ -1936,11 +1918,14 @@ fn login_chat_only_requires_supported_and_translated_reasoning() {
         "models_json": gateway,
     });
 
-    for (key_char, expected_id) in [('1', "chat-unsupported"), ('2', "chat-untranslated")] {
+    for (downs, expected_id) in [(0usize, "chat-unsupported"), (1, "chat-untranslated")] {
         let dir = tempfile::tempdir().unwrap();
         let mut d = setup_metask_login_driver(dir.path(), &poll_json);
+        for _ in 0..downs {
+            d.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        }
         d.event(Event::Key(KeyEvent::new(
-            KeyCode::Char(key_char),
+            KeyCode::Enter,
             KeyModifiers::NONE,
         )));
         assert!(
@@ -1997,23 +1982,25 @@ fn login_chat_only_leveled_with_disable_filters_and_deduplicates_efforts() {
 
     let dir = tempfile::tempdir().unwrap();
     let mut d = setup_metask_login_driver(dir.path(), &poll_json);
-    d.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('1'),
-        KeyModifiers::NONE,
-    )));
     assert_eq!(
         d.state.metask_dialog.as_ref().map(|m| m.stage),
-        Some(Stage::ChooseEffort)
+        Some(Stage::ChooseModel)
     );
     let rows = d.rows().join("\n");
-    assert!(rows.contains("1. off"), "{rows}");
-    assert!(rows.contains("2. low"), "{rows}");
-    assert!(rows.contains("❯ 3. high"), "{rows}");
-    assert!(!rows.contains("unknown"), "{rows}");
-    assert!(!rows.contains("default"), "{rows}");
-    assert!(!rows.contains("4."), "{rows}");
+    let slider_row = d
+        .rows()
+        .into_iter()
+        .find(|line| line.contains("[high]"))
+        .unwrap_or_default();
+    assert!(slider_row.contains("off"), "{rows}");
+    assert!(slider_row.contains("low"), "{rows}");
+    assert!(slider_row.contains("[high]"), "{rows}");
+    assert!(!slider_row.contains("unknown"), "{rows}");
+    assert!(!slider_row.contains("default"), "{rows}");
+    d.event(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)));
+    d.event(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)));
     d.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('1'),
+        KeyCode::Enter,
         KeyModifiers::NONE,
     )));
     assert_eq!(
@@ -2027,19 +2014,15 @@ fn login_chat_only_leveled_with_disable_filters_and_deduplicates_efforts() {
 
     let dir2 = tempfile::tempdir().unwrap();
     let mut d2 = setup_metask_login_driver(dir2.path(), &poll_json);
-    d2.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('2'),
-        KeyModifiers::NONE,
-    )));
+    d2.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
     assert_eq!(
         d2.state.metask_dialog.as_ref().map(|m| m.stage),
-        Some(Stage::ChooseEffort)
+        Some(Stage::ChooseModel)
     );
     let rows2 = d2.rows().join("\n");
-    assert!(rows2.contains("❯ 1. default"), "{rows2}");
-    assert!(rows2.contains("2. off"), "{rows2}");
-    assert!(!rows2.contains("2. on"), "{rows2}");
-    assert!(!rows2.contains("3."), "{rows2}");
+    assert!(rows2.contains("[default]"), "{rows2}");
+    assert!(rows2.contains("off"), "{rows2}");
+    assert!(!rows2.contains("[on]"), "{rows2}");
 }
 
 #[test]
@@ -2071,16 +2054,20 @@ fn login_zero_reasoning_choices_completes_immediately_without_trapping() {
         "models_json": gateway,
     });
 
-    for (key_char, expected_id) in [('1', "always-on"), ('2', "no-reasoning")] {
+    for (downs, expected_id) in [(0usize, "always-on"), (1, "no-reasoning")] {
         let dir = tempfile::tempdir().unwrap();
         let mut d = setup_metask_login_driver(dir.path(), &poll_json);
+        for _ in 0..downs {
+            d.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        }
+        assert!(d.rows().join("\n").contains("Effort    not adjustable"));
         d.event(Event::Key(KeyEvent::new(
-            KeyCode::Char(key_char),
+            KeyCode::Enter,
             KeyModifiers::NONE,
         )));
         assert!(
             d.state.metask_dialog.is_none(),
-            "{expected_id} should not trap in ChooseEffort"
+            "{expected_id} should complete on Enter"
         );
         assert_eq!(
             d.kernel.rebinds,
@@ -2101,7 +2088,7 @@ fn login_messages_model_with_no_reasoning_control_commits_none_not_string_none()
     let dir = tempfile::tempdir().unwrap();
     let mut d = setup_metask_login_driver(dir.path(), &legacy_poll);
     d.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('1'),
+        KeyCode::Enter,
         KeyModifiers::NONE,
     )));
     assert!(d.state.metask_dialog.is_none());
@@ -2142,7 +2129,7 @@ fn login_messages_model_with_no_reasoning_control_commits_none_not_string_none()
     let dir2 = tempfile::tempdir().unwrap();
     let mut d2 = setup_metask_login_driver(dir2.path(), &catalog_poll);
     d2.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('1'),
+        KeyCode::Enter,
         KeyModifiers::NONE,
     )));
     assert!(d2.state.metask_dialog.is_none());
@@ -2204,14 +2191,11 @@ fn login_respects_default_effort_and_untouched_enter_commits_none() {
 
     let dir = tempfile::tempdir().unwrap();
     let mut d = setup_metask_login_driver(dir.path(), &poll_json);
-    d.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('1'),
-        KeyModifiers::NONE,
-    )));
     let rows = d.rows().join("\n");
-    assert!(rows.contains("❯ 1. off"), "{rows}");
-    assert!(rows.contains("2. on"), "{rows}");
-    assert!(!rows.contains("default"), "{rows}");
+    assert!(rows.contains("Thinking"), "{rows}");
+    assert!(rows.contains("[off]"), "{rows}");
+    assert!(rows.contains("on"), "{rows}");
+    assert!(!rows.contains("[default]"), "{rows}");
     d.event(Event::Key(KeyEvent::new(
         KeyCode::Enter,
         KeyModifiers::NONE,
@@ -2228,10 +2212,9 @@ fn login_respects_default_effort_and_untouched_enter_commits_none() {
     let dir2 = tempfile::tempdir().unwrap();
     let mut d2 = setup_metask_login_driver(dir2.path(), &poll_json);
     d2.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('1'),
+        KeyCode::Right,
         KeyModifiers::NONE,
     )));
-    d2.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
     d2.event(Event::Key(KeyEvent::new(
         KeyCode::Enter,
         KeyModifiers::NONE,
@@ -2247,15 +2230,12 @@ fn login_respects_default_effort_and_untouched_enter_commits_none() {
 
     let dir3 = tempfile::tempdir().unwrap();
     let mut d3 = setup_metask_login_driver(dir3.path(), &poll_json);
-    d3.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('2'),
-        KeyModifiers::NONE,
-    )));
+    d3.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
     let rows3 = d3.rows().join("\n");
-    assert!(rows3.contains("1. off"), "{rows3}");
-    assert!(rows3.contains("2. low"), "{rows3}");
-    assert!(rows3.contains("❯ 3. high"), "{rows3}");
-    assert!(!rows3.contains("default"), "{rows3}");
+    assert!(rows3.contains("off"), "{rows3}");
+    assert!(rows3.contains("low"), "{rows3}");
+    assert!(rows3.contains("[high]"), "{rows3}");
+    assert!(!rows3.contains("[default]"), "{rows3}");
     d3.event(Event::Key(KeyEvent::new(
         KeyCode::Enter,
         KeyModifiers::NONE,
@@ -2267,11 +2247,8 @@ fn login_respects_default_effort_and_untouched_enter_commits_none() {
 
     let dir4 = tempfile::tempdir().unwrap();
     let mut d4 = setup_metask_login_driver(dir4.path(), &poll_json);
-    d4.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('2'),
-        KeyModifiers::NONE,
-    )));
-    d4.event(Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)));
+    d4.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+    d4.event(Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE)));
     d4.event(Event::Key(KeyEvent::new(
         KeyCode::Enter,
         KeyModifiers::NONE,
@@ -2287,15 +2264,13 @@ fn login_respects_default_effort_and_untouched_enter_commits_none() {
 
     let dir5 = tempfile::tempdir().unwrap();
     let mut d5 = setup_metask_login_driver(dir5.path(), &poll_json);
-    d5.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('3'),
-        KeyModifiers::NONE,
-    )));
+    d5.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+    d5.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
     let rows5 = d5.rows().join("\n");
-    assert!(rows5.contains("❯ 1. default"), "{rows5}");
-    assert!(rows5.contains("2. off"), "{rows5}");
-    assert!(rows5.contains("3. low"), "{rows5}");
-    assert!(rows5.contains("4. high"), "{rows5}");
+    assert!(rows5.contains("[default]"), "{rows5}");
+    assert!(rows5.contains("off"), "{rows5}");
+    assert!(rows5.contains("low"), "{rows5}");
+    assert!(rows5.contains("high"), "{rows5}");
     d5.event(Event::Key(KeyEvent::new(
         KeyCode::Enter,
         KeyModifiers::NONE,
@@ -2311,12 +2286,22 @@ fn login_respects_default_effort_and_untouched_enter_commits_none() {
 
     let dir6 = tempfile::tempdir().unwrap();
     let mut d6 = setup_metask_login_driver(dir6.path(), &poll_json);
+    d6.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+    d6.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
     d6.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('3'),
+        KeyCode::Right,
         KeyModifiers::NONE,
     )));
     d6.event(Event::Key(KeyEvent::new(
-        KeyCode::Char('4'),
+        KeyCode::Right,
+        KeyModifiers::NONE,
+    )));
+    d6.event(Event::Key(KeyEvent::new(
+        KeyCode::Right,
+        KeyModifiers::NONE,
+    )));
+    d6.event(Event::Key(KeyEvent::new(
+        KeyCode::Enter,
         KeyModifiers::NONE,
     )));
     assert_eq!(
@@ -2327,6 +2312,241 @@ fn login_respects_default_effort_and_untouched_enter_commits_none() {
             Some("high".to_string()),
         )]
     );
+}
+
+#[test]
+fn metask_login_commits_byte_identical_payloads_across_all_five_model_classes() {
+    let gateway = json!({
+        "data": [
+            {
+                "id": "hy4-flash",
+                "max_input_tokens": 200_000,
+                "capabilities": {
+                    "endpoints": {"messages": {"supported": true}},
+                    "reasoning": {
+                        "supported": true,
+                        "translated": true,
+                        "efforts": ["low", "high"],
+                        "default_effort": "high",
+                        "disable": {"supported": true}
+                    }
+                }
+            },
+            {
+                "id": "glm-5.3-flash",
+                "max_input_tokens": 200_000,
+                "capabilities": {
+                    "endpoints": {"messages": {"supported": true}},
+                    "reasoning": {
+                        "supported": true,
+                        "translated": true,
+                        "efforts": ["low", "high", "max"],
+                        "default_effort": "max",
+                        "disable": {"supported": false}
+                    }
+                }
+            },
+            {
+                "id": "mimo-v2.6-pro",
+                "max_input_tokens": 262_144,
+                "capabilities": {
+                    "endpoints": {"messages": {"supported": true}},
+                    "reasoning": {
+                        "supported": true,
+                        "translated": true,
+                        "efforts": [],
+                        "default_effort": "none",
+                        "disable": {"supported": true}
+                    }
+                }
+            },
+            {
+                "id": "mimo-v2.6-flash",
+                "max_input_tokens": 262_144,
+                "capabilities": {
+                    "endpoints": {"messages": {"supported": true}},
+                    "reasoning": {
+                        "supported": true,
+                        "translated": true,
+                        "efforts": [],
+                        "disable": {"supported": false}
+                    }
+                }
+            },
+            {
+                "id": "gemini-3.8-flash",
+                "max_input_tokens": 1_000_000,
+                "capabilities": {
+                    "endpoints": {"messages": {"supported": true}}
+                }
+            }
+        ]
+    })
+    .to_string();
+    let poll_json = json!({
+        "state": "awaiting_completion",
+        "transcript": "",
+        "models": [
+            {"id": "hy4-flash", "max_input_tokens": 200_000, "max_output_tokens": 8192, "efforts": ["none", "low", "high"], "effort_vocabulary": "neutral"},
+            {"id": "glm-5.3-flash", "max_input_tokens": 200_000, "max_output_tokens": 8192, "efforts": ["low", "high", "max"], "effort_vocabulary": "neutral"},
+            {"id": "mimo-v2.6-pro", "max_input_tokens": 262_144, "max_output_tokens": 8192, "efforts": ["none", "medium"], "effort_vocabulary": "on_off"},
+            {"id": "mimo-v2.6-flash", "max_input_tokens": 262_144, "max_output_tokens": 8192, "efforts": [], "effort_vocabulary": "neutral"},
+            {"id": "gemini-3.8-flash", "max_input_tokens": 1_000_000, "max_output_tokens": 8192, "efforts": [], "effort_vocabulary": "neutral"}
+        ],
+        "models_json": gateway,
+    });
+
+    struct PayloadCase<'a> {
+        downs: usize,
+        moves: &'a [KeyCode],
+        model: &'a str,
+        effort: Option<&'a str>,
+        store: &'a str,
+    }
+
+    let cases = [
+        PayloadCase {
+            downs: 0,
+            moves: &[],
+            model: "hy4-flash",
+            effort: None,
+            store: r#"{"action":"store","effort":null,"model":"hy4-flash"}"#,
+        },
+        PayloadCase {
+            downs: 0,
+            moves: &[KeyCode::Left],
+            model: "hy4-flash",
+            effort: Some("low"),
+            store: r#"{"action":"store","effort":"low","model":"hy4-flash"}"#,
+        },
+        PayloadCase {
+            downs: 0,
+            moves: &[KeyCode::Left, KeyCode::Left],
+            model: "hy4-flash",
+            effort: Some("none"),
+            store: r#"{"action":"store","effort":"none","model":"hy4-flash"}"#,
+        },
+        PayloadCase {
+            downs: 0,
+            moves: &[KeyCode::Left, KeyCode::Right],
+            model: "hy4-flash",
+            effort: Some("high"),
+            store: r#"{"action":"store","effort":"high","model":"hy4-flash"}"#,
+        },
+        PayloadCase {
+            downs: 1,
+            moves: &[],
+            model: "glm-5.3-flash",
+            effort: None,
+            store: r#"{"action":"store","effort":null,"model":"glm-5.3-flash"}"#,
+        },
+        PayloadCase {
+            downs: 1,
+            moves: &[KeyCode::Left],
+            model: "glm-5.3-flash",
+            effort: Some("high"),
+            store: r#"{"action":"store","effort":"high","model":"glm-5.3-flash"}"#,
+        },
+        PayloadCase {
+            downs: 1,
+            moves: &[KeyCode::Left, KeyCode::Left],
+            model: "glm-5.3-flash",
+            effort: Some("low"),
+            store: r#"{"action":"store","effort":"low","model":"glm-5.3-flash"}"#,
+        },
+        PayloadCase {
+            downs: 2,
+            moves: &[],
+            model: "mimo-v2.6-pro",
+            effort: None,
+            store: r#"{"action":"store","effort":null,"model":"mimo-v2.6-pro"}"#,
+        },
+        PayloadCase {
+            downs: 2,
+            moves: &[KeyCode::Right],
+            model: "mimo-v2.6-pro",
+            effort: Some("medium"),
+            store: r#"{"action":"store","effort":"medium","model":"mimo-v2.6-pro"}"#,
+        },
+        PayloadCase {
+            downs: 2,
+            moves: &[KeyCode::Right, KeyCode::Left],
+            model: "mimo-v2.6-pro",
+            effort: Some("none"),
+            store: r#"{"action":"store","effort":"none","model":"mimo-v2.6-pro"}"#,
+        },
+        PayloadCase {
+            downs: 3,
+            moves: &[],
+            model: "mimo-v2.6-flash",
+            effort: None,
+            store: r#"{"action":"store","effort":null,"model":"mimo-v2.6-flash"}"#,
+        },
+        PayloadCase {
+            downs: 3,
+            moves: &[KeyCode::Left, KeyCode::Right],
+            model: "mimo-v2.6-flash",
+            effort: None,
+            store: r#"{"action":"store","effort":null,"model":"mimo-v2.6-flash"}"#,
+        },
+        PayloadCase {
+            downs: 4,
+            moves: &[],
+            model: "gemini-3.8-flash",
+            effort: None,
+            store: r#"{"action":"store","effort":null,"model":"gemini-3.8-flash"}"#,
+        },
+        PayloadCase {
+            downs: 4,
+            moves: &[KeyCode::Left, KeyCode::Right],
+            model: "gemini-3.8-flash",
+            effort: None,
+            store: r#"{"action":"store","effort":null,"model":"gemini-3.8-flash"}"#,
+        },
+    ];
+
+    for case in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut d = setup_metask_login_driver(dir.path(), &poll_json);
+        for _ in 0..case.downs {
+            d.event(Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        }
+        for &code in case.moves {
+            d.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        }
+        d.event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(d.state.metask_dialog.is_none());
+        let raw_complete: Vec<String> = d
+            .kernel
+            .calls
+            .iter()
+            .filter_map(|c| match c {
+                Call::Json(Slot::LoginComplete, body) => Some(body.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            raw_complete,
+            vec![case.store.to_string(), r#"{"action":"finish"}"#.to_string()],
+            "store payload mismatch for {} with {:?}",
+            case.model,
+            case.moves
+        );
+        assert_eq!(
+            d.kernel.rebinds,
+            vec![(
+                "metask".to_string(),
+                Some(case.model.to_string()),
+                case.effort.map(str::to_string),
+            )],
+            "rebind mismatch for {} with {:?}",
+            case.model,
+            case.moves
+        );
+    }
 }
 
 #[test]
