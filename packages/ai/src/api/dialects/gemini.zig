@@ -73,7 +73,7 @@ fn geminiThinkingLevel(p: ModelProfile, effort: ReasoningEffort) ?[]const u8 {
         };
     }
     // Gemini 2.5:none/minimal → 不发(可关);low → low;medium/high/xhigh → high。
-    if (!effort.active()) return null;
+    if (effort == .none or effort == .minimal) return null;
     return switch (effort) {
         .minimal, .low => "low",
         .medium, .high, .xhigh, .max => "high",
@@ -272,6 +272,8 @@ test "geminiDialectFor: 2.5 effort=none 不发(可关,与 3.x 区别)" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(a);
     try d.serializeThinking(p, .none, &out, a);
+    try std.testing.expectEqual(@as(usize, 0), out.items.len);
+    try d.serializeThinking(p, .minimal, &out, a);
     try std.testing.expectEqual(@as(usize, 0), out.items.len);
 }
 

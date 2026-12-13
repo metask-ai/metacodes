@@ -254,7 +254,9 @@ pub const OpenAIClient = struct {
         return cast(ctx).reasoning_effort;
     }
     fn pSetReasoningEffort(ctx: *anyopaque, effort: ?types.ReasoningEffort) void {
-        cast(ctx).reasoning_effort = effort;
+        const self = cast(ctx);
+        self.reasoning_effort = effort;
+        self.overrides.reasoning_effort = effort;
     }
     fn pSupports(ctx: *anyopaque, cap: provider_mod.Capability) bool {
         return cast(ctx).supportsForModel(cap, cast(ctx).model);
@@ -278,6 +280,7 @@ pub const OpenAIClient = struct {
         var dialect = self.dialect_resolver.resolve(.openai, self.declared_dialect.vendorFor(self.model, model), model);
         const from_catalog: ?bool = if (self.catalog) |*catalog| catalog.imageInputFor(model) else null;
         dialect.declareImageInput(self.host_capabilities.imageInputFor(model), from_catalog);
+        if (self.catalog) |*catalog| dialect.declareThinkingSwitch(catalog.thinkingSwitchFor(model));
         return dialect;
     }
 
@@ -1978,13 +1981,9 @@ pub fn serializeOpenAIResponsesRequestProfiled(
     // models/gpt-6-astra, 2026-10); capping xhigh at high sent a weaker level
     // than the one chosen. Which levels a model takes is its offer's control
     // vocabulary, so the picker never offers one the model refuses.
-    if (overrides.reasoning_effort) |e| if (e.active()) {
-        const effort: []const u8 = switch (e) {
-            .none, .minimal => "minimal", // excluded by active(); the lowest level
-            .low, .medium, .high, .xhigh, .max => e.name(),
-        };
+    if (overrides.reasoning_effort) |e| if (e != .none and e != .minimal) {
         try out.appendSlice(allocator, ",\"reasoning\":{\"effort\":");
-        try util_json.serializeString(effort, &out, allocator);
+        try util_json.serializeString(e.name(), &out, allocator);
         try out.append(allocator, '}');
     };
     // 通用采样参数(同 chat)。
@@ -3568,4 +3567,52 @@ test "issue #437: Mistral models without documented reasoning, and every other d
         defer a.free(want);
         try std.testing.expectEqualStrings(want, got);
     }
+}
+
+test "OpenAI direct and compat fallback omit reasoning fields for minimal while keeping low" {
+    const a = std.testing.allocator;
+    const msgs = [_]types.ApiMessage{
+        .{ .role = .user, .content = &[_]types.ApiContent{.{ .text = "hi" }} },
+    };
+    const native = dialect_mod.Resolver.builtin().resolve(.openai, null, "gpt-5");
+
+    const chat_none = try serializeOpenAIRequest(a, "custom-compat-model", &msgs, null, null, .none, null);
+    defer a.free(chat_none);
+    const chat_minimal = try serializeOpenAIRequest(a, "custom-compat-model", &msgs, null, null, .minimal, null);
+    defer a.free(chat_minimal);
+    const chat_low = try serializeOpenAIRequest(a, "custom-compat-model", &msgs, null, null, .low, null);
+    defer a.free(chat_low);
+    try std.testing.expectEqualStrings(chat_none, chat_minimal);
+    try std.testing.expect(std.mem.indexOf(u8, chat_minimal, "\"reasoning_effort\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, chat_low, "\"reasoning_effort\":\"low\"") != null);
+
+    const resp_none = try serializeOpenAIResponsesRequest(a, "gpt-5", &msgs, null, null, .{ .reasoning_effort = .none }, native);
+    defer a.free(resp_none);
+    const resp_minimal = try serializeOpenAIResponsesRequest(a, "gpt-5", &msgs, null, null, .{ .reasoning_effort = .minimal }, native);
+    defer a.free(resp_minimal);
+    const resp_low = try serializeOpenAIResponsesRequest(a, "gpt-5", &msgs, null, null, .{ .reasoning_effort = .low }, native);
+    defer a.free(resp_low);
+    try std.testing.expectEqualStrings(resp_none, resp_minimal);
+    try std.testing.expect(std.mem.indexOf(u8, resp_minimal, "\"reasoning\":") == null);
+    try std.testing.expect(std.mem.indexOf(u8, resp_low, "\"reasoning\":{\"effort\":\"low\"}") != null);
+}
+
+test "OpenAIClient setReasoningEffort syncs overrides.reasoning_effort across none and null" {
+    const a = std.testing.allocator;
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = OpenAIClient.init(a, io_rt.io(), "sk-loopback-test-only", "glm-5.3-flash", "http://127.0.0.1:1/v1");
+    defer client.deinit();
+    const provider = client.provider();
+    try provider.setReasoningEffort(.high);
+    const mirrored = provider.requestOverrides();
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .high), mirrored.reasoning_effort);
+    try provider.setRequestOverrides(mirrored);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .high), client.overrides.reasoning_effort);
+    try provider.setReasoningEffort(.none);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .none), client.reasoning_effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, .none), client.overrides.reasoning_effort);
+    try provider.setReasoningEffort(null);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), client.reasoning_effort);
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), client.overrides.reasoning_effort);
 }

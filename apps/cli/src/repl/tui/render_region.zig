@@ -28,7 +28,6 @@ const StatusBar = @import("widget/status_bar.zig").StatusBar;
 const thinking_view = @import("widget/thinking.zig");
 const util_time = @import("metacodes-base").util.time;
 const complete = @import("../complete.zig");
-const effort_label = @import("../effort_label.zig");
 const api_keys_url_env = "METACODE_API_KEYS_URL";
 /// `/` 菜单最多同时显示的行数(超出时按选中项滚动)。
 const SLASH_MENU_MAX_ROWS: usize = 10;
@@ -1474,9 +1473,10 @@ pub const RenderRegion = struct {
         const th = self.theme;
         const entries = app.api_client.catalog.entries.items;
         const model_idx = app.models_picker_model_index orelse 0;
-        const off_only = [_]@TypeOf(app.config.reasoning_effort.?){.none};
-        const levels = if (model_idx < entries.len) entries[model_idx].reasoningLevels() else null;
-        const efforts = if (levels) |*found| found.slice() else &off_only;
+        const Choice = @TypeOf(entries[0].menuReasoningChoices().buffer[0]);
+        const default_only = [_]Choice{.{ .effort = null, .label = "default" }};
+        const found = if (model_idx < entries.len) entries[model_idx].menuReasoningChoices() else null;
+        const choices = if (found) |*c| c.slice() else &default_only;
         var rows: u16 = 0;
 
         w.writeAll(ansi.clear.line) catch {};
@@ -1487,15 +1487,12 @@ pub const RenderRegion = struct {
         w.writeAll("\r\n") catch {};
         rows += 1;
 
-        // 标签用这条路由自己的词汇:目录只声明 max 的(Metask 网关 / GLM)顶档显示 max,
-        // 不是内部枚举名 xhigh——用户选的是 provider 的档位。
-        const vocabulary = if (model_idx < entries.len) entries[model_idx].effort_vocabulary else .neutral;
-        const selected_idx = @min(self.slashSel(), efforts.len - 1);
-        for (efforts, 0..) |effort, i| {
+        const selected_idx = @min(self.slashSel(), choices.len - 1);
+        for (choices, 0..) |choice, i| {
             const selected = i == selected_idx;
             const color = if (selected) th.accent else th.dim;
             w.writeAll(ansi.clear.line) catch {};
-            w.print("  {s}{s} {s}{s}", .{ color, if (selected) ">" else " ", effort_label.label(vocabulary, effort), th.reset }) catch {};
+            w.print("  {s}{s} {s}{s}", .{ color, if (selected) ">" else " ", choice.label, th.reset }) catch {};
             w.writeAll("\r\n") catch {};
             rows += 1;
         }

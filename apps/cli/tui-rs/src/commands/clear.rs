@@ -35,6 +35,7 @@ fn started(state: &mut UiState) -> Vec<Effect> {
     state.goal_status = None;
     state.loop_remaining = None;
     state.session_epoch = state.session_epoch.wrapping_add(1);
+    state.context_tokens = 0;
     state.push_banner();
     state.echo_user("/clear");
     let mut fx = crate::app::feedback::new_session(state);

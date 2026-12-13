@@ -91,7 +91,7 @@ fn session_calls(d: &Driver) -> Vec<Call> {
     d.kernel
         .calls
         .iter()
-        .filter(|c| !c.overlaps_run())
+        .filter(|c| !c.overlaps_run() && !matches!(c, Call::Json(Slot::Describe, _)))
         .cloned()
         .collect()
 }

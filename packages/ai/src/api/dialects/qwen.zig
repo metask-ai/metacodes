@@ -116,7 +116,7 @@ const Chat = struct {
     fn serializeThinking(ctx: *anyopaque, p: ModelProfile, effort: ?ReasoningEffort, out: *std.ArrayList(u8), a: std.mem.Allocator) anyerror!void {
         _ = ctx;
         _ = p;
-        const enable = if (effort) |e| e.active() else true;
+        const enable = if (effort) |e| e != .none and e != .minimal else true;
         try out.appendSlice(a, if (enable) ",\"enable_thinking\":true" else ",\"enable_thinking\":false");
     }
 

@@ -8,6 +8,14 @@ use super::Effect;
 use super::UiState;
 use super::login::MAX_ADDRESS_LEN;
 use super::login::parse_providers;
+use super::model_picker::Control;
+use super::model_picker::ControlChoice;
+use super::model_picker::ControlSlot;
+use super::model_picker::control_committed_value;
+use super::model_picker::control_from_gateway_reasoning;
+use super::model_picker::control_slot_index;
+use super::model_picker::control_slots;
+use super::model_picker::control_value_label;
 use super::next_step::Situation;
 use super::next_step::situation;
 use super::reports::Purpose;
@@ -28,8 +36,7 @@ pub struct MetaskArgs {
 pub struct Model {
     pub id: String,
     pub max_input_tokens: Option<u64>,
-    pub efforts: Vec<String>,
-    pub vocabulary: String,
+    pub control: Option<Control>,
     pub chat_only: bool,
 }
 
@@ -132,6 +139,7 @@ pub struct MetaskDialog {
     pub account: Option<String>,
     pub model_index: usize,
     pub effort: Option<String>,
+    pub effort_touched: bool,
     pub chosen: bool,
     pub typed: usize,
 }
@@ -140,34 +148,35 @@ pub fn effort_active(effort: &str) -> bool {
     !matches!(effort, "none" | "minimal")
 }
 
-pub fn effort_label(vocabulary: &str, effort: &str) -> String {
-    match vocabulary {
-        "on_off" => if effort_active(effort) { "on" } else { "off" }.to_string(),
-        "max" if effort == "xhigh" => "max".to_string(),
-        _ => effort.to_string(),
-    }
-}
-
-pub fn middle_level(efforts: &[String]) -> Option<usize> {
-    let active: Vec<usize> = efforts
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| effort_active(e))
-        .map(|(i, _)| i)
-        .collect();
-    if active.is_empty() {
+fn control_from_legacy_model(efforts: Vec<String>, vocabulary: &str) -> Option<Control> {
+    if efforts.is_empty() {
         return None;
     }
-    Some(active[(active.len() - 1) / 2])
+    if vocabulary == "neutral" && efforts.len() == 1 && efforts[0].eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let label = if vocabulary == "on_off" {
+        "Thinking"
+    } else {
+        "Reasoning effort"
+    };
+    Some(Control {
+        id: "reasoning_effort".to_string(),
+        label: label.to_string(),
+        values: efforts,
+        default: None,
+        warning: None,
+    })
 }
 
 pub fn parse_models(state: &Value) -> Vec<Model> {
-    let mut models = served_on_messages(state);
     let listed = state["models_json"]
         .as_str()
         .and_then(|text| serde_json::from_str::<Value>(text).ok())
         .unwrap_or(Value::Null);
-    for entry in listed["data"].as_array().into_iter().flatten() {
+    let data = listed["data"].as_array();
+    let mut models = served_on_messages(state, data);
+    for entry in data.into_iter().flatten() {
         let Some(id) = entry["id"].as_str() else {
             continue;
         };
@@ -180,43 +189,54 @@ pub fn parse_models(state: &Value) -> Vec<Model> {
         models.push(Model {
             id: id.to_string(),
             max_input_tokens: entry["max_input_tokens"].as_u64(),
-            efforts: entry["capabilities"]["reasoning"]["efforts"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|e| e.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default(),
-            vocabulary: "neutral".to_string(),
+            control: control_from_gateway_reasoning(&entry["capabilities"]["reasoning"]),
             chat_only: true,
         });
     }
     models
 }
 
-fn served_on_messages(state: &Value) -> Vec<Model> {
+fn served_on_messages(state: &Value, data: Option<&Vec<Value>>) -> Vec<Model> {
     state["models"]
         .as_array()
         .map(|models| {
             models
                 .iter()
                 .filter_map(|m| {
-                    Some(Model {
-                        id: m["id"].as_str()?.to_string(),
-                        max_input_tokens: m["max_input_tokens"].as_u64(),
-                        efforts: m["efforts"]
-                            .as_array()
-                            .map(|a| {
-                                a.iter()
-                                    .filter_map(|e| e.as_str().map(str::to_string))
-                                    .collect()
+                    let id = m["id"].as_str()?.to_string();
+                    let catalog_entry = data.and_then(|entries| {
+                        entries
+                            .iter()
+                            .find(|e| e["id"].as_str() == Some(id.as_str()))
+                            .or_else(|| {
+                                entries.iter().find(|e| {
+                                    e["id"]
+                                        .as_str()
+                                        .is_some_and(|s| s.eq_ignore_ascii_case(&id))
+                                })
                             })
-                            .unwrap_or_default(),
-                        vocabulary: m["effort_vocabulary"]
-                            .as_str()
-                            .unwrap_or("neutral")
-                            .to_string(),
+                    });
+                    let control = match catalog_entry {
+                        Some(entry) => {
+                            control_from_gateway_reasoning(&entry["capabilities"]["reasoning"])
+                        }
+                        None => {
+                            let efforts: Vec<String> = m["efforts"]
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .filter_map(|e| e.as_str().map(str::to_string))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let vocabulary = m["effort_vocabulary"].as_str().unwrap_or("neutral");
+                            control_from_legacy_model(efforts, vocabulary)
+                        }
+                    };
+                    Some(Model {
+                        id,
+                        max_input_tokens: m["max_input_tokens"].as_u64(),
+                        control,
                         chat_only: false,
                     })
                 })
@@ -246,6 +266,7 @@ impl MetaskDialog {
             account: None,
             model_index: 0,
             effort: None,
+            effort_touched: false,
             chosen: false,
             typed: 0,
         }
@@ -293,16 +314,17 @@ impl MetaskDialog {
         self.models.get(self.model_index)
     }
 
-    pub fn efforts(&self) -> &[String] {
+    pub fn effort_options(&self) -> Vec<ControlSlot> {
         self.chosen_model()
-            .map(|m| m.efforts.as_slice())
-            .unwrap_or(&[])
+            .and_then(|m| m.control.as_ref())
+            .map(control_slots)
+            .unwrap_or_default()
     }
 
     pub fn choice_count(&self) -> usize {
         match self.stage {
             Stage::ChooseModel => self.models.len(),
-            Stage::ChooseEffort => self.efforts().len(),
+            Stage::ChooseEffort => self.effort_options().len(),
             _ => 0,
         }
     }
@@ -330,17 +352,43 @@ impl MetaskDialog {
 
     fn choose_model(&mut self, index: usize) -> Action {
         self.model_index = index;
-        if self.efforts().len() == 1 {
-            return self.choose_effort(0);
+        self.effort_touched = false;
+        let Some(spec) = self.chosen_model().and_then(|m| m.control.as_ref()) else {
+            self.effort = None;
+            self.chosen = true;
+            self.completing = true;
+            return Action::Complete;
+        };
+        let options = control_slots(spec);
+        if options.len() <= 1 {
+            self.effort = None;
+            self.chosen = true;
+            self.completing = true;
+            return Action::Complete;
         }
+        let initial = control_slot_index(spec, None);
         self.stage = Stage::ChooseEffort;
         self.typed = 0;
-        self.sel = middle_level(self.efforts()).unwrap_or(0);
+        self.sel = initial;
         Action::Redraw
     }
 
     fn choose_effort(&mut self, index: usize) -> Action {
-        self.effort = self.efforts().get(index).cloned();
+        let choice = if self.effort_touched {
+            self.effort_options()
+                .get(index)
+                .map(|slot| match &slot.value {
+                    Some(v) => ControlChoice::Value(v.clone()),
+                    None => ControlChoice::Default,
+                })
+        } else {
+            None
+        };
+        self.effort = self
+            .chosen_model()
+            .and_then(|m| m.control.as_ref())
+            .and_then(|spec| control_committed_value(spec, choice.as_ref()))
+            .map(str::to_string);
         self.chosen = true;
         self.completing = true;
         Action::Complete
@@ -387,28 +435,43 @@ impl MetaskDialog {
                 }
                 let typed = std::mem::take(&mut self.typed);
                 match code {
-                    KeyCode::Up => {
+                    KeyCode::Up | KeyCode::Left => {
                         self.sel = if self.sel == 0 {
                             count - 1
                         } else {
                             self.sel - 1
                         };
+                        if self.stage == Stage::ChooseEffort {
+                            self.effort_touched = true;
+                        }
                         Action::Redraw
                     }
-                    KeyCode::Down => {
+                    KeyCode::Down | KeyCode::Right => {
                         self.sel = (self.sel + 1) % count;
+                        if self.stage == Stage::ChooseEffort {
+                            self.effort_touched = true;
+                        }
                         Action::Redraw
                     }
                     KeyCode::Home => {
                         self.sel = 0;
+                        if self.stage == Stage::ChooseEffort {
+                            self.effort_touched = true;
+                        }
                         Action::Redraw
                     }
                     KeyCode::End => {
                         self.sel = count - 1;
+                        if self.stage == Stage::ChooseEffort {
+                            self.effort_touched = true;
+                        }
                         Action::Redraw
                     }
                     KeyCode::Enter => self.pick(self.sel),
                     KeyCode::Char(c @ '1'..='9') if !ctrl && count <= 9 => {
+                        if self.stage == Stage::ChooseEffort {
+                            self.effort_touched = true;
+                        }
                         self.pick(c as usize - '1' as usize)
                     }
                     KeyCode::Char(c @ '0'..='9') if !ctrl => {
@@ -425,6 +488,9 @@ impl MetaskDialog {
                         }
                         self.typed = number;
                         self.sel = number - 1;
+                        if self.stage == Stage::ChooseEffort {
+                            self.effort_touched = true;
+                        }
                         Action::Redraw
                     }
                     _ => Action::None,
@@ -861,6 +927,7 @@ pub fn chat_bound(
     match outcome {
         Ok(json) => {
             let reload = super::reports::adopt_route(state, &json);
+            super::reports::sync_remembered_effort(state);
             let request = json!({
                 "provider": "metask",
                 "model": model,
@@ -914,14 +981,18 @@ pub fn bound(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effect
         return Vec::new();
     }
     match outcome {
-        Ok(json) => vec![
-            super::reports::adopt_route(state, &json),
-            ask(
-                Purpose::MetaskCompleted,
-                Slot::LoginComplete,
-                json!({"action": "finish"}).to_string(),
-            ),
-        ],
+        Ok(json) => {
+            let reload = super::reports::adopt_route(state, &json);
+            super::reports::sync_remembered_effort(state);
+            vec![
+                reload,
+                ask(
+                    Purpose::MetaskCompleted,
+                    Slot::LoginComplete,
+                    json!({"action": "finish"}).to_string(),
+                ),
+            ]
+        }
         Err(why) => vec![ask(
             Purpose::MetaskRolledBack(why),
             Slot::LoginComplete,
@@ -980,10 +1051,12 @@ pub fn completed(state: &mut UiState, outcome: Result<String, String>) -> Vec<Ef
     }
     line.push_str(&format!(" · {model}"));
     if let (Some(effort), Some(chosen)) = (&dialog.effort, dialog.chosen_model()) {
-        line.push_str(&format!(
-            " · reasoning {}",
-            effort_label(&chosen.vocabulary, effort)
-        ));
+        let label = chosen
+            .control
+            .as_ref()
+            .map(|spec| control_value_label(spec, effort))
+            .unwrap_or(effort.as_str());
+        line.push_str(&format!(" · reasoning {label}"));
     }
     let mut fx = say(state, CellKind::CommandResult, &line);
     if let Some((warn, note)) = replaced_note(answer["replaced"].as_str().unwrap_or("")) {

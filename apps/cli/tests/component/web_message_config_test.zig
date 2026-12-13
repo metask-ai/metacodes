@@ -381,12 +381,12 @@ fn finishDefaultRun(host: *DefaultRunHost, app: *cc.app_module.App, kind: Restor
         .batch, .history => {
             cc.web_session.execAbiCommand(app, &host.abi, wb, std.testing.allocator, text, &batch);
             if (kind == .history) batch.run_kind = .history;
-            try std.testing.expect(cc.web_session.startAbiPlannedRun(&host.abi, wb, std.testing.allocator, &batch));
+            try std.testing.expect(cc.web_session.startAbiPlannedRun(app, &host.abi, wb, std.testing.allocator, &batch));
         },
         .history_only => {
             batch.run_planned = true;
             batch.run_kind = .history;
-            try std.testing.expect(cc.web_session.startAbiPlannedRun(&host.abi, wb, std.testing.allocator, &batch));
+            try std.testing.expect(cc.web_session.startAbiPlannedRun(app, &host.abi, wb, std.testing.allocator, &batch));
         },
     }
     const result = (if (kind == .history or kind == .history_only)
@@ -523,7 +523,7 @@ fn expectExhaustedRun(kind: RestoredInput, restored_maximum: bool) !void {
             if (kind != .history_only) cc.web_session.execAbiCommand(fx.app, &live.?.abi, wb, a, "refused", &batch);
             batch.run_planned = true;
             if (kind != .batch) batch.run_kind = .history;
-            try std.testing.expect(!cc.web_session.startAbiPlannedRun(&live.?.abi, wb, a, &batch));
+            try std.testing.expect(!cc.web_session.startAbiPlannedRun(fx.app, &live.?.abi, wb, a, &batch));
         },
     }
     try std.testing.expectEqual(local, wb.runs);
@@ -2926,4 +2926,456 @@ test "L2 web --agent-teams: a Task with a name starts the teammate, and its answ
     try web.stop();
     stopped = true;
     try std.testing.expectEqual(@as(usize, 5), fx.mock.requestCount());
+}
+
+const WEB_METASK_MODELS =
+    \\{"object":"list","data":[
+    \\ {"id":"hy4-flash","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+    \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high","max"],"default_effort":"high","disable":{"supported":true}}}},
+    \\ {"id":"glm-5.3-flash","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+    \\   "reasoning":{"supported":true,"translated":true,"efforts":["low","high","max"],"default_effort":"max","disable":{"supported":false}}}},
+    \\ {"id":"mimo-v2.6-flash","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+    \\   "reasoning":{"supported":true,"translated":true,"efforts":[],"default_effort":"medium","disable":{"supported":false}}}},
+    \\ {"id":"minimax-untranslated","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+    \\   "reasoning":{"supported":true,"translated":false,"efforts":["low","high"],"default_effort":"high","disable":{"supported":true}}}}
+    \\]}
+;
+
+const WEB_METASK_MODELS_V3 =
+    \\{"object":"list","data":[
+    \\ {"id":"hy4-flash","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},
+    \\   "reasoning":{"supported":true,"translated":false,"efforts":["low","high","max"],"default_effort":"high","disable":{"supported":true}}}}
+    \\]}
+;
+
+const WEB_OPENAI_SSE =
+    "data: {\"id\":\"cmpl_web_1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n" ++
+    "data: [DONE]\n\n";
+
+fn setupMetaskWebFixture(
+    fx: *AppFixture,
+    responses: []const []const u8,
+    model: [*:0]const u8,
+    chat_wire: bool,
+    effort: ?core.types_mod.ReasoningEffort,
+) !void {
+    fx.guard_count = 0;
+    fx.tmp = std.testing.tmpDir(.{});
+    errdefer fx.tmp.cleanup();
+    fx.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    errdefer fx.arena.deinit();
+    const allocator = fx.arena.allocator();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try allocator.dupe(u8, root_buf[0..try fx.tmp.dir.realPath(std.testing.io, &root_buf)]);
+    errdefer fx.restoreGuards();
+    try fx.guard("HOME", (try allocator.dupeZ(u8, root)).ptr);
+    try fx.guard("METACODES_NO_PROBE", null);
+    try fx.guard("METACODES_KG_AUTOSTART", "0");
+    try fx.guard("METACODES_AUTH_FILE", null);
+
+    fx.mock = try harness.MockServer.startCassette(responses, 0);
+    errdefer fx.mock.stop();
+    const messages_url = try fx.mock.urlOwned(allocator);
+    const origin = messages_url[0 .. messages_url.len - "/v1/messages".len];
+    const url_z = if (chat_wire)
+        try std.fmt.allocPrintSentinel(allocator, "{s}/v1/chat/completions", .{origin}, 0)
+    else
+        try allocator.dupeZ(u8, messages_url);
+
+    const argv = [_][*:0]const u8{ "metacodes", "--base-url", url_z.ptr, "--model", model, "--permission", "default" };
+    var config = cc.parseArgsForTest(&argv, allocator);
+    try std.testing.expect(config.parse_error == null);
+    config.state_root = root;
+    config.long_horizon_arm = .codex_style;
+    config.reasoning_effort = effort;
+    if (chat_wire) {
+        config.provider_kind = .openai;
+        config.provider_profile = "metask";
+        config.dialect = .{ .route = .metask };
+    }
+
+    fx.io_rt = @import("platform").signal.threadedIo(allocator, .{});
+    errdefer fx.io_rt.deinit();
+    resetKernelProcess();
+    try cc.kernel_runtime.start(.{ .state_dir = root, .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.builtin, .progress_updates = config.progress_updates });
+    errdefer stopKernel();
+    fx.app = try cc.app_module.App.init(allocator, fx.io_rt.io(), config, "sk-loopback-test-only");
+}
+
+test "L2 web Metask probe propagates catalog in memory to AbiSession on both wires without disk cache" {
+    const a = std.testing.allocator;
+    {
+        var fx: AppFixture = undefined;
+        try setupMetaskWebFixture(&fx, &.{ WEB_METASK_MODELS, TEXT_SSE }, "mimo-v2.6-flash", false, .high);
+        defer fx.deinit();
+
+        var web = WebRun{ .app = fx.app, .port = try freePort() };
+        try web.start();
+        defer web.stop() catch {};
+
+        var before = try getState(a, web.port);
+        defer before.deinit();
+        const ack = try postMessage(a, web.port, "{\"text\":\"c5 web messages\"}");
+        defer a.free(ack);
+        const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
+        defer a.free(done);
+
+        const captured = fx.mock.requestAt(1) orelse return error.TestExpectedProviderRequest;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, captured.body(), .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("thinking") == null);
+        try std.testing.expect(parsed.value.object.get("output_config") == null);
+    }
+    {
+        var fx: AppFixture = undefined;
+        try setupMetaskWebFixture(&fx, &.{ WEB_METASK_MODELS, WEB_OPENAI_SSE }, "mimo-v2.6-flash", true, .high);
+        defer fx.deinit();
+
+        var web = WebRun{ .app = fx.app, .port = try freePort() };
+        try web.start();
+        defer web.stop() catch {};
+
+        var before = try getState(a, web.port);
+        defer before.deinit();
+        const ack = try postMessage(a, web.port, "{\"text\":\"c5 web chat\"}");
+        defer a.free(ack);
+        const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
+        defer a.free(done);
+
+        const captured = fx.mock.requestAt(1) orelse return error.TestExpectedProviderRequest;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, captured.body(), .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("reasoning_effort") == null);
+    }
+}
+
+test "L2 web Metask refresh between two turns updates AbiSession catalog" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try setupMetaskWebFixture(&fx, &.{ WEB_METASK_MODELS, TEXT_SSE, TEXT_SSE }, "hy4-flash", false, .high);
+    defer fx.deinit();
+
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+
+    {
+        var before = try getState(a, web.port);
+        defer before.deinit();
+        const ack = try postMessage(a, web.port, "{\"text\":\"turn 1\"}");
+        defer a.free(ack);
+        const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
+        defer a.free(done);
+        const req1 = fx.mock.requestAt(1) orelse return error.TestExpectedProviderRequest;
+        var p1 = try std.json.parseFromSlice(std.json.Value, a, req1.body(), .{});
+        defer p1.deinit();
+        try std.testing.expectEqualStrings("high", p1.value.object.get("output_config").?.object.get("effort").?.string);
+    }
+
+    fx.app.adoptMetaskKeyModels(fx.app.api_client.base_url, WEB_METASK_MODELS_V3);
+
+    {
+        var before = try getState(a, web.port);
+        defer before.deinit();
+        const ack = try postMessage(a, web.port, "{\"text\":\"turn 2\"}");
+        defer a.free(ack);
+        const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
+        defer a.free(done);
+        const req2 = fx.mock.requestAt(2) orelse return error.TestExpectedProviderRequest;
+        var p2 = try std.json.parseFromSlice(std.json.Value, a, req2.body(), .{});
+        defer p2.deinit();
+        try std.testing.expect(p2.value.object.get("thinking") == null);
+        try std.testing.expect(p2.value.object.get("output_config") == null);
+    }
+}
+
+test "L2 web ABI follows SessionService for /effort max, /effort default, route levels, and /model clear" {
+    const a = std.testing.allocator;
+    var fx: AppFixture = undefined;
+    try setupMetaskWebFixture(&fx, &.{ WEB_METASK_MODELS, TEXT_SSE, TEXT_SSE, TEXT_SSE, TEXT_SSE }, "hy4-flash", false, null);
+    defer fx.deinit();
+
+    var web = WebRun{ .app = fx.app, .port = try freePort() };
+    try web.start();
+    defer web.stop() catch {};
+
+    {
+        var before = try getState(a, web.port);
+        defer before.deinit();
+        const max_res = try commandResult(a, web.port, "/effort max", &before);
+        defer a.free(max_res);
+        try std.testing.expect(std.mem.indexOf(u8, max_res, "\"ok\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, max_res, "\"message\":\"max\"") != null);
+
+        var mid = try getState(a, web.port);
+        defer mid.deinit();
+        const bad_res = try commandResult(a, web.port, "/effort medium", &mid);
+        defer a.free(bad_res);
+        try std.testing.expect(std.mem.indexOf(u8, bad_res, "\"ok\":false") != null);
+
+        var t1 = try getState(a, web.port);
+        defer t1.deinit();
+        const ack = try postMessage(a, web.port, "{\"text\":\"max turn\"}");
+        defer a.free(ack);
+        const done = try eventsFrom(a, web.port, &t1, "\"run_done\"");
+        defer a.free(done);
+        const req = fx.mock.requestAt(1) orelse return error.TestExpectedProviderRequest;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, req.body(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("max", parsed.value.object.get("output_config").?.object.get("effort").?.string);
+    }
+
+    {
+        var before = try getState(a, web.port);
+        defer before.deinit();
+        const def_res = try commandResult(a, web.port, "/effort default", &before);
+        defer a.free(def_res);
+        try std.testing.expect(std.mem.indexOf(u8, def_res, "\"ok\":true") != null);
+
+        var t2 = try getState(a, web.port);
+        defer t2.deinit();
+        const ack = try postMessage(a, web.port, "{\"text\":\"default turn\"}");
+        defer a.free(ack);
+        const done = try eventsFrom(a, web.port, &t2, "\"run_done\"");
+        defer a.free(done);
+        const req = fx.mock.requestAt(2) orelse return error.TestExpectedProviderRequest;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, req.body(), .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("thinking") == null);
+        try std.testing.expect(parsed.value.object.get("output_config") == null);
+    }
+
+    {
+        var before = try getState(a, web.port);
+        defer before.deinit();
+        const high_res = try commandResult(a, web.port, "/effort high", &before);
+        defer a.free(high_res);
+        try std.testing.expect(std.mem.indexOf(u8, high_res, "\"ok\":true") != null);
+
+        var t3 = try getState(a, web.port);
+        defer t3.deinit();
+        const ack = try postMessage(a, web.port, "{\"text\":\"high turn\"}");
+        defer a.free(ack);
+        const done = try eventsFrom(a, web.port, &t3, "\"run_done\"");
+        defer a.free(done);
+        const req = fx.mock.requestAt(3) orelse return error.TestExpectedProviderRequest;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, req.body(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("high", parsed.value.object.get("output_config").?.object.get("effort").?.string);
+    }
+
+    {
+        var before = try getState(a, web.port);
+        defer before.deinit();
+        const sw = try commandResult(a, web.port, "/model glm-5.3-flash", &before);
+        defer a.free(sw);
+        try std.testing.expect(std.mem.indexOf(u8, sw, "\"ok\":true") != null);
+
+        var t4 = try getState(a, web.port);
+        defer t4.deinit();
+        const ack = try postMessage(a, web.port, "{\"text\":\"after model switch\"}");
+        defer a.free(ack);
+        const done = try eventsFrom(a, web.port, &t4, "\"run_done\"");
+        defer a.free(done);
+        const req = fx.mock.requestAt(4) orelse return error.TestExpectedProviderRequest;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, req.body(), .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("thinking") == null);
+        try std.testing.expect(parsed.value.object.get("output_config") == null);
+    }
+}
+
+fn seedCompactableSession(app: *cc.app_module.App) !void {
+    const a = std.testing.allocator;
+    app.releaseTranscriptWriterForAbi();
+    const resources = try cc.web_abi_host.OwnedBackend.create(a);
+    resources.backend.abort = &app.abort;
+    const session = try openDefaultRunSession(app, false, resources.callbacks());
+    defer session.close() catch session.deferClose();
+    const pair_count: usize = 20_000;
+    const chunk = try a.alloc(u8, pair_count * 2);
+    defer a.free(chunk);
+    for (0..pair_count) |i| {
+        chunk[i * 2] = 0xC3;
+        chunk[i * 2 + 1] = 0xA9;
+    }
+    for (1..7) |run_id| {
+        const res = try cc.web_session.runAbi(session, &app.abort, run_id, chunk);
+        try std.testing.expectEqual(sdk.types.STOP_END_TURN, res.stop_reason_code);
+    }
+}
+
+fn setupMetaskWebNoProbeFixture(
+    fx: *AppFixture,
+    responses: []const []const u8,
+    model: [*:0]const u8,
+    effort: ?core.types_mod.ReasoningEffort,
+) !void {
+    fx.guard_count = 0;
+    fx.tmp = std.testing.tmpDir(.{});
+    errdefer fx.tmp.cleanup();
+    fx.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    errdefer fx.arena.deinit();
+    const allocator = fx.arena.allocator();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try allocator.dupe(u8, root_buf[0..try fx.tmp.dir.realPath(std.testing.io, &root_buf)]);
+    errdefer fx.restoreGuards();
+    try fx.guard("HOME", (try allocator.dupeZ(u8, root)).ptr);
+    try fx.guard("METACODES_NO_PROBE", "1");
+    try fx.guard("METACODES_KG_AUTOSTART", "0");
+    try fx.guard("METACODES_AUTH_FILE", null);
+    try fx.guard("METASK_GATEWAY_URL", null);
+    try fx.guard("METASK_API_BASE_URL", null);
+
+    fx.mock = try harness.MockServer.startCassette(responses, 0);
+    errdefer fx.mock.stop();
+    const messages_url = try fx.mock.urlOwned(allocator);
+    const url_z = try allocator.dupeZ(u8, messages_url);
+
+    const argv = [_][*:0]const u8{ "metacodes", "--base-url", url_z.ptr, "--model", model, "--permission", "default" };
+    var config = cc.parseArgsForTest(&argv, allocator);
+    try std.testing.expect(config.parse_error == null);
+    config.state_root = root;
+    config.long_horizon_arm = .codex_style;
+    config.reasoning_effort = effort;
+
+    fx.io_rt = @import("platform").signal.threadedIo(allocator, .{});
+    errdefer fx.io_rt.deinit();
+    resetKernelProcess();
+    try cc.kernel_runtime.start(.{ .state_dir = root, .release_layout = false, .quiet_stderr = true, .builtin_tools = &cc.host_tools.builtin, .progress_updates = config.progress_updates });
+    errdefer stopKernel();
+    fx.app = try cc.app_module.App.init(allocator, fx.io_rt.io(), config, "sk-loopback-noprobes");
+}
+
+test "L2 web and serve first action /review and /compact bind metask dialect before any message" {
+    const a = std.testing.allocator;
+    const STRICT_SKILL_MARKER = "STRICT_SKILL_SECTION_MARKER";
+
+    {
+        var fx: AppFixture = undefined;
+        try setupMetaskWebFixture(&fx, &.{ WEB_METASK_MODELS, TEXT_SSE }, "mimo-v2.6-flash", false, .high);
+        defer fx.deinit();
+
+        var web = WebRun{ .app = fx.app, .port = try freePort() };
+        try web.start();
+        defer web.stop() catch {};
+
+        var before = try getState(a, web.port);
+        defer before.deinit();
+        try postCommand(a, web.port, "/review");
+        const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
+        defer a.free(done);
+
+        const req = fx.mock.requestAt(1) orelse return error.TestExpectedProviderRequest;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, req.body(), .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("thinking") == null);
+        try std.testing.expect(parsed.value.object.get("output_config") == null);
+    }
+
+    {
+        var fx: AppFixture = undefined;
+        try setupMetaskWebNoProbeFixture(&fx, &.{TEXT_SSE}, "glm-5.3-flash", .xhigh);
+        defer fx.deinit();
+
+        var web = WebRun{ .app = fx.app, .port = try freePort() };
+        try web.start();
+        defer web.stop() catch {};
+
+        var before = try getState(a, web.port);
+        defer before.deinit();
+        try postCommand(a, web.port, "/review");
+        const done = try eventsFrom(a, web.port, &before, "\"run_done\"");
+        defer a.free(done);
+
+        const req = fx.mock.requestAt(0) orelse return error.TestExpectedProviderRequest;
+        try std.testing.expect(std.mem.indexOf(u8, req.body(), STRICT_SKILL_MARKER) == null);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, req.body(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("adaptive", parsed.value.object.get("thinking").?.object.get("type").?.string);
+        try std.testing.expectEqualStrings("xhigh", parsed.value.object.get("output_config").?.object.get("effort").?.string);
+    }
+
+    {
+        var fx: AppFixture = undefined;
+        try setupMetaskWebNoProbeFixture(&fx, &.{TEXT_SSE}, "glm-5.3-flash", .xhigh);
+        defer fx.deinit();
+
+        var daemon: DaemonHost = undefined;
+        try daemon.startWithCommands(fx.app, &.{"/review"});
+        defer daemon.stop();
+
+        const lines = try daemon.linesUntil(a, 0, "\"run_done\"");
+        defer freeLines(a, lines);
+
+        const req = fx.mock.requestAt(0) orelse return error.TestExpectedProviderRequest;
+        try std.testing.expect(std.mem.indexOf(u8, req.body(), STRICT_SKILL_MARKER) == null);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, req.body(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("adaptive", parsed.value.object.get("thinking").?.object.get("type").?.string);
+        try std.testing.expectEqualStrings("xhigh", parsed.value.object.get("output_config").?.object.get("effort").?.string);
+    }
+
+    {
+        const compact_replies = [_][]const u8{
+            WEB_METASK_MODELS,
+            TEXT_SSE,
+            TEXT_SSE,
+            TEXT_SSE,
+            TEXT_SSE,
+            TEXT_SSE,
+            TEXT_SSE,
+            TEXT_SSE,
+        };
+        var fx: AppFixture = undefined;
+        try setupMetaskWebFixture(&fx, &compact_replies, "mimo-v2.6-flash", false, .high);
+        defer fx.deinit();
+        try seedCompactableSession(fx.app);
+        fx.app.config.resume_session = fx.app.session_id.asSlice();
+
+        var daemon: DaemonHost = undefined;
+        try daemon.startWithCommands(fx.app, &.{"/compact"});
+        defer daemon.stop();
+
+        const lines = try daemon.linesUntil(a, 0, "\"command\":\"compact\"");
+        defer freeLines(a, lines);
+
+        const req = fx.mock.requestAt(7) orelse return error.TestExpectedProviderRequest;
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, req.body(), .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("thinking") == null);
+        try std.testing.expect(parsed.value.object.get("output_config") == null);
+    }
+
+    {
+        const compact_replies = [_][]const u8{
+            TEXT_SSE,
+            TEXT_SSE,
+            TEXT_SSE,
+            TEXT_SSE,
+            TEXT_SSE,
+            TEXT_SSE,
+            TEXT_SSE,
+        };
+        var fx: AppFixture = undefined;
+        try setupMetaskWebNoProbeFixture(&fx, &compact_replies, "glm-5.3-flash", .xhigh);
+        defer fx.deinit();
+        try seedCompactableSession(fx.app);
+        fx.app.config.resume_session = fx.app.session_id.asSlice();
+
+        var web = WebRun{ .app = fx.app, .port = try freePort() };
+        try web.start();
+        defer web.stop() catch {};
+
+        var before = try getState(a, web.port);
+        defer before.deinit();
+        const res = try commandResult(a, web.port, "/compact", &before);
+        defer a.free(res);
+        try std.testing.expect(std.mem.indexOf(u8, res, "\"ok\":true") != null);
+
+        const req = fx.mock.requestAt(6) orelse return error.TestExpectedProviderRequest;
+        try std.testing.expect(std.mem.indexOf(u8, req.body(), STRICT_SKILL_MARKER) == null);
+    }
 }

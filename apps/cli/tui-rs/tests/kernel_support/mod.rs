@@ -124,6 +124,7 @@ fn serve(
         let Some((head, body)) = read_request(&mut reader) else {
             return;
         };
+        let is_chat_completions = head.path.ends_with("/v1/chat/completions");
         heads.lock().unwrap().push(head);
         let index = {
             let mut reqs = requests.lock().unwrap();
@@ -144,7 +145,13 @@ fn serve(
         };
         match step {
             Step::After(..) => {}
-            Step::Text(text) => write_sse(&mut writer, &text_events(index, &text)),
+            Step::Text(text) => {
+                if is_chat_completions {
+                    write_sse(&mut writer, &openai_text_events(index, &text));
+                } else {
+                    write_sse(&mut writer, &text_events(index, &text));
+                }
+            }
             Step::Tool(name, input) => {
                 write_sse(&mut writer, &tool_events(index, &[(name, input)]))
             }
@@ -304,6 +311,28 @@ fn text_events(index: usize, text: &str) -> String {
     ));
     events.extend(finish("end_turn"));
     sse(&events)
+}
+
+fn openai_text_events(index: usize, text: &str) -> String {
+    let first = json!({
+        "id": format!("chatcmpl_{index}"),
+        "object": "chat.completion.chunk",
+        "choices": [{
+            "index": 0,
+            "delta": {"role": "assistant", "content": text},
+            "finish_reason": null,
+        }]
+    });
+    let last = json!({
+        "id": format!("chatcmpl_{index}"),
+        "object": "chat.completion.chunk",
+        "choices": [{
+            "index": 0,
+            "delta": {},
+            "finish_reason": "stop",
+        }]
+    });
+    format!("data: {first}\n\ndata: {last}\n\ndata: [DONE]\n\n")
 }
 
 fn tool_events(index: usize, calls: &[(String, Value)]) -> String {

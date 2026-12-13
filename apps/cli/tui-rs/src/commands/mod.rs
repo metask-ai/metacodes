@@ -7,7 +7,7 @@ mod config;
 pub mod cost;
 mod doctor;
 mod edit;
-mod effort;
+pub mod effort;
 mod exit;
 mod feedback_cmd;
 mod goal;
