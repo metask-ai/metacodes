@@ -98,12 +98,44 @@ fn scope_spans(active: Scope, wide: bool) -> Vec<Span<'static>> {
     }
 }
 
-fn header(picker: &Picker, cols: usize) -> Line<'static> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Options<'a> {
+    pub title: &'a str,
+    pub show_scope: bool,
+    pub allow_refresh: bool,
+    pub replying: bool,
+    pub unicode: bool,
+}
+
+impl Options<'static> {
+    pub fn standard(replying: bool, unicode: bool) -> Self {
+        Self {
+            title: TITLE,
+            show_scope: true,
+            allow_refresh: true,
+            replying,
+            unicode,
+        }
+    }
+
+    pub fn login(title: &'static str, unicode: bool) -> Self {
+        Self {
+            title,
+            show_scope: false,
+            allow_refresh: false,
+            replying: false,
+            unicode,
+        }
+    }
+}
+
+fn header(picker: &Picker, cols: usize, options: Options<'_>) -> Line<'static> {
     let dim = theme::dim();
     let accent = theme::accent();
-    let mut spans = vec![Span::raw("  "), Span::styled(TITLE.to_string(), accent)];
-    let mut used = 2 + TITLE.len();
     let limit = cols.saturating_sub(1);
+    let title = clip(options.title, limit.saturating_sub(2));
+    let mut used = 2 + title.width();
+    let mut spans = vec![Span::raw("  "), Span::styled(title, accent)];
     let status = clip(status_text(picker), limit.saturating_sub(used));
     if !status.is_empty() {
         let style = if picker.status == Status::Failed {
@@ -114,7 +146,11 @@ fn header(picker: &Picker, cols: usize) -> Line<'static> {
         used += status.width();
         spans.push(Span::styled(status, style));
     }
-    if picker.status == Status::Ready && !picker.none_configured() && cols >= 36 {
+    if options.show_scope
+        && picker.status == Status::Ready
+        && !picker.none_configured()
+        && cols >= 36
+    {
         let right = scope_spans(picker.scope, cols >= 68);
         let right_w: usize = right.iter().map(|s| s.content.width()).sum();
         if used + 2 + right_w <= limit {
@@ -670,7 +706,7 @@ fn footer(
     focused: Option<&Row>,
     cols: usize,
     position: Option<(usize, usize)>,
-    replying: bool,
+    options: Options<'_>,
 ) -> Vec<Line<'static>> {
     let dim = theme::dim();
     let retryable = picker.shown_list_note().is_some_and(|n| n.retryable());
@@ -687,7 +723,7 @@ fn footer(
                 .to_string(),
                 dim,
             )]);
-            if retryable {
+            if options.allow_refresh && retryable {
                 keys.push(vec![Span::styled("ctrl+r retry".to_string(), dim)]);
             }
             keys.push(vec![Span::styled(esc_label(picker).to_string(), dim)]);
@@ -701,7 +737,7 @@ fn footer(
             if has_slider {
                 keys.push(vec![Span::styled("←/→ effort".to_string(), dim)]);
             }
-            if cols >= 36 {
+            if !options.show_scope || cols >= 36 {
                 keys.push(vec![Span::styled("enter select".to_string(), dim)]);
             } else {
                 keys.push(vec![
@@ -709,25 +745,29 @@ fn footer(
                     Span::styled(format!("[{}]", picker.scope.label()), theme::accent()),
                 ]);
             }
-            keys.push(vec![Span::styled("tab scope".to_string(), dim)]);
-            if retryable {
+            if options.show_scope {
+                keys.push(vec![Span::styled("tab scope".to_string(), dim)]);
+            }
+            if options.allow_refresh && retryable {
                 keys.push(vec![Span::styled("ctrl+r retry".to_string(), dim)]);
             }
             keys.push(vec![Span::styled(esc_label(picker).to_string(), dim)]);
         }
         None => {
-            if picker.status == Status::Failed {
-                keys.push(vec![Span::styled("ctrl+r retry".to_string(), dim)]);
-            } else if picker.status == Status::Ready && !picker.filter.is_empty() {
-                keys.push(vec![Span::styled(
-                    if retryable {
-                        "ctrl+r retry"
-                    } else {
-                        "ctrl+r refresh"
-                    }
-                    .to_string(),
-                    dim,
-                )]);
+            if options.allow_refresh {
+                if picker.status == Status::Failed {
+                    keys.push(vec![Span::styled("ctrl+r retry".to_string(), dim)]);
+                } else if picker.status == Status::Ready && !picker.filter.is_empty() {
+                    keys.push(vec![Span::styled(
+                        if retryable {
+                            "ctrl+r retry"
+                        } else {
+                            "ctrl+r refresh"
+                        }
+                        .to_string(),
+                        dim,
+                    )]);
+                }
             }
             keys.push(vec![Span::styled(esc_label(picker).to_string(), dim)]);
         }
@@ -766,7 +806,7 @@ fn footer(
         out.push(line);
     }
     let mut out: Vec<Line<'static>> = out.into_iter().map(Line::from).collect();
-    if replying {
+    if options.replying {
         out.extend(wrapped(NEXT_TURN, cols));
     }
     out
@@ -809,13 +849,17 @@ pub fn page_rows(height: u16) -> usize {
 }
 
 pub fn lines(picker: &Picker, width: u16, replying: bool) -> Vec<Line<'static>> {
-    lines_for(picker, width, replying, true)
+    lines_with(picker, width, Options::standard(replying, true))
 }
 
 pub fn lines_for(picker: &Picker, width: u16, replying: bool, unicode: bool) -> Vec<Line<'static>> {
+    lines_with(picker, width, Options::standard(replying, unicode))
+}
+
+pub fn lines_with(picker: &Picker, width: u16, options: Options<'_>) -> Vec<Line<'static>> {
     let cols = cols_of(width);
-    let mut out = vec![header(picker, cols)];
-    let (search, _) = search_lines(picker, cols, unicode);
+    let mut out = vec![header(picker, cols, options)];
+    let (search, _) = search_lines(picker, cols, options.unicode);
     let has_chrome = !search.is_empty();
     out.extend(search);
     if let Some(notice) = &picker.notice {
@@ -853,7 +897,7 @@ pub fn lines_for(picker: &Picker, width: u16, replying: bool, unicode: bool) -> 
     let visible = picker.rows();
     if visible.is_empty() {
         let empty = match picker.status {
-            Status::Loading => if unicode {
+            Status::Loading => if options.unicode {
                 "loading models…"
             } else {
                 "loading models..."
@@ -891,7 +935,7 @@ pub fn lines_for(picker: &Picker, width: u16, replying: bool, unicode: bool) -> 
         if has_chrome {
             out.push(rule_line(cols));
         }
-        out.extend(footer(picker, None, cols, None, replying));
+        out.extend(footer(picker, None, cols, None, options));
         return out;
     }
     let window = picker.page_rows.max(1);
@@ -937,6 +981,6 @@ pub fn lines_for(picker: &Picker, width: u16, replying: bool, unicode: bool) -> 
     }
     out.extend(control_lines(picker, cols));
     let focused = &visible[picker.cursor.min(visible.len() - 1)];
-    out.extend(footer(picker, Some(focused), cols, position, replying));
+    out.extend(footer(picker, Some(focused), cols, position, options));
     out
 }

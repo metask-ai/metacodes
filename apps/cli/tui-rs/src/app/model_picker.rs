@@ -1,5 +1,8 @@
 use std::collections::BTreeMap;
 
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
 use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -462,9 +465,13 @@ impl Picker {
         if self.filter.is_empty() {
             for first in providers {
                 let start = out.len();
-                out.push(Row::Heading { offer: first });
-                self.model_rows(&mut out, &self.offers[first].provider, None);
-                if out.len() == start + 1 {
+                let provider = &self.offers[first].provider;
+                let heading = usize::from(!provider.is_empty());
+                if heading > 0 {
+                    out.push(Row::Heading { offer: first });
+                }
+                self.model_rows(&mut out, provider, None);
+                if out.len() == start + heading {
                     out.truncate(start);
                 }
             }
@@ -477,10 +484,13 @@ impl Picker {
                     continue;
                 }
                 let start = out.len();
-                out.push(Row::Heading { offer: first });
+                let heading = usize::from(!provider.is_empty());
+                if heading > 0 {
+                    out.push(Row::Heading { offer: first });
+                }
                 self.model_rows(&mut out, provider, Some(Match::Whole));
                 self.model_rows(&mut out, provider, Some(Match::Scattered));
-                if out.len() == start + 1 {
+                if out.len() == start + heading {
                     out.truncate(start);
                 }
             }
@@ -1142,6 +1152,43 @@ impl Picker {
             scope: self.scope,
             via: None,
         })
+    }
+}
+
+pub fn key_from_event(key: KeyEvent, allow_scope: bool, allow_refresh: bool) -> Option<Key> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let foreign = key
+        .modifiers
+        .intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::META);
+    match key.code {
+        KeyCode::Char('c') if ctrl && !foreign => Some(Key::Cancel),
+        KeyCode::Char('r') if ctrl && !foreign && allow_refresh => Some(Key::Retry),
+        KeyCode::Char('h') if ctrl && !foreign => Some(Key::Backspace),
+        KeyCode::Char('w') if ctrl && !foreign => Some(Key::DeleteWord),
+        KeyCode::Char('u') if ctrl && !foreign => Some(Key::ClearFilter),
+        KeyCode::Char('n') if ctrl && !foreign => Some(Key::Down),
+        KeyCode::Char('p') if ctrl && !foreign => Some(Key::Up),
+        KeyCode::Char(_) if ctrl || foreign => None,
+        KeyCode::Char(c) => Some(Key::Char(c)),
+        KeyCode::Up => Some(Key::Up),
+        KeyCode::Down => Some(Key::Down),
+        KeyCode::PageUp => Some(Key::PageUp),
+        KeyCode::PageDown => Some(Key::PageDown),
+        KeyCode::Home => Some(Key::Home),
+        KeyCode::End => Some(Key::End),
+        KeyCode::Left => Some(Key::Left),
+        KeyCode::Right => Some(Key::Right),
+        KeyCode::Enter => Some(Key::Enter),
+        KeyCode::Esc => Some(Key::Escape),
+        KeyCode::Backspace if alt => Some(Key::DeleteWord),
+        KeyCode::Backspace => Some(Key::Backspace),
+        KeyCode::BackTab if allow_scope => Some(Key::CycleScopeBack),
+        KeyCode::Tab if allow_scope && key.modifiers.contains(KeyModifiers::SHIFT) => {
+            Some(Key::CycleScopeBack)
+        }
+        KeyCode::Tab if allow_scope => Some(Key::CycleScope),
+        _ => None,
     }
 }
 
