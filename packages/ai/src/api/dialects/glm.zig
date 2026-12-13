@@ -11,7 +11,6 @@
 //!   `global-anthropic` `https://api.z.ai/api/anthropic`、
 //!   `global-openai` `https://api.z.ai/api/coding/paas/v4`。
 //!   通用 API(`/api/paas/v4`)被 profile 的端点策略禁止,Coding Plan 的 key 不能落到那里。
-//! - Metask 网关也在 Anthropic wire 上提供 GLM 模型(`packages/ai/src/provider/profiles/metask.zig`)。
 //! - 环境变量:`ZAI_API_KEY`(规范名)、`GLM_API_KEY`、`Z_AI_API_KEY`。
 //!
 //! ## 协议
@@ -135,7 +134,7 @@ const Glm = struct {
     fn serializeThinking(ctx: *anyopaque, p: ModelProfile, effort: ?ReasoningEffort, out: *std.ArrayList(u8), a: std.mem.Allocator) anyerror!void {
         _ = ctx;
         _ = p;
-        const enable = if (effort) |e| e.active() else true;
+        const enable = if (effort) |e| e != .none and e != .minimal else true;
         try out.appendSlice(a, ",\"thinking\":{\"type\":");
         try util_json.serializeString(if (enable) "enabled" else "disabled", out, a);
         try out.append(a, '}');
@@ -230,6 +229,8 @@ test "GLM-5.2: thinking + clear_thinking + 顶层 reasoning_effort 原样透传"
     try thinkingBytes(d, null, &out);
     try std.testing.expectEqualStrings(",\"thinking\":{\"type\":\"enabled\"},\"clear_thinking\":false", out.items);
     try thinkingBytes(d, .none, &out);
+    try std.testing.expectEqualStrings(",\"thinking\":{\"type\":\"disabled\"}", out.items);
+    try thinkingBytes(d, .minimal, &out);
     try std.testing.expectEqualStrings(",\"thinking\":{\"type\":\"disabled\"}", out.items);
 }
 

@@ -15,6 +15,8 @@ empty `### Migration`.
 
 ## Unreleased
 
+## 0.22.0 — 2026-12-13
+
 ### Added
 
 - Sessions with teamwork preview and extended observations enabled deliver

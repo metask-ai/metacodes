@@ -36,10 +36,7 @@ pub const ReasoningEffort = enum {
     }
 
     pub fn active(self: ReasoningEffort) bool {
-        return switch (self) {
-            .none, .minimal => false,
-            .low, .medium, .high, .xhigh, .max => true,
-        };
+        return self != .none;
     }
 };
 
@@ -53,4 +50,20 @@ pub fn effortLabel(vocabulary: EffortVocabulary, effort: ReasoningEffort) []cons
         .max => if (effort == .xhigh) "max" else effort.name(),
         .neutral => effort.name(),
     };
+}
+
+test "ReasoningEffort.active treats minimal and all positive efforts as active and only none as inactive" {
+    try std.testing.expect(!ReasoningEffort.none.active());
+    inline for (.{
+        ReasoningEffort.minimal,
+        ReasoningEffort.low,
+        ReasoningEffort.medium,
+        ReasoningEffort.high,
+        ReasoningEffort.xhigh,
+        ReasoningEffort.max,
+    }) |effort| {
+        try std.testing.expect(effort.active());
+        try std.testing.expectEqualStrings("on", effortLabel(.on_off, effort));
+    }
+    try std.testing.expectEqualStrings("off", effortLabel(.on_off, .none));
 }

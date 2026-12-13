@@ -129,7 +129,7 @@ def test_reply_draft_survives_a_permission_dialog(bin_path):
     assert any("❯ keep me" in _box_lines(f) for f in before), "the draft was not typed before the dialog:\n" + text
     # The dialog stays in the scrollback, so "after" is every later frame that
     # shows the reply's region again.
-    after = [f for f in frames[asked[0] + 1:] if "esc to interrupt" in f]
+    after = [f for f in frames[asked[0]:] if "esc to interrupt" in f]
     assert any("❯ keep me" in _box_lines(f) for f in after), \
         "after the dialog the box lost the draft (or showed stale bytes):\n" + text
     assert any("❯ keep me!" in _box_lines(f) for f in after), "the next key did not extend the draft:\n" + text

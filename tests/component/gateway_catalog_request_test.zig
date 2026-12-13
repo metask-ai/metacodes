@@ -13,6 +13,12 @@ const METASK_GATEWAY_MODELS_2026_11_23 =
     \\]}
 ;
 
+const METASK_GATEWAY_MODELS_SWITCH_ON_OFF =
+    \\{"object":"list","has_more":false,"data":[
+    \\{"id":"mimo-v2.6-pro","type":"model","max_input_tokens":256000,"max_tokens":64000,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},"limits":{"context_window":256000,"max_input_tokens":256000,"max_output_tokens":64000},"reasoning":{"disable":{"supported":true},"efforts":[],"default_effort":"none","supported":true,"translated":true},"thinking":{"types":{"enabled":{"supported":true},"adaptive":{"supported":false}},"supported":true}}}
+    \\]}
+;
+
 const END_TURN_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n" ++
     "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
@@ -59,7 +65,8 @@ fn runOneTurn(a: std.mem.Allocator, client: *cc.client_mod.Client) !Turn {
 }
 
 const LISTING_THEN_ONE_TURN = [_][]const u8{ METASK_GATEWAY_MODELS_2026_11_23, END_TURN_SSE };
-const LISTING_THEN_THREE_TURNS = [_][]const u8{ METASK_GATEWAY_MODELS_2026_11_23, END_TURN_SSE, END_TURN_SSE, END_TURN_SSE };
+const LISTING_THEN_TWO_TURNS = [_][]const u8{ METASK_GATEWAY_MODELS_2026_11_23, END_TURN_SSE, END_TURN_SSE };
+const SWITCH_LISTING_THEN_THREE_TURNS = [_][]const u8{ METASK_GATEWAY_MODELS_SWITCH_ON_OFF, END_TURN_SSE, END_TURN_SSE, END_TURN_SSE };
 
 fn loadGatewayCatalog(srv: *harness.MockServer, client: *cc.client_mod.Client) !void {
     client.probeModels();
@@ -118,7 +125,42 @@ test "L2 a model the gateway only switches on and off: on sends thinking enabled
     context_caps.resetForTest();
     defer context_caps.resetForTest();
     const a = std.testing.allocator;
-    var srv = try harness.MockServer.startCassette(&LISTING_THEN_THREE_TURNS, 0);
+    var srv = try harness.MockServer.startCassette(&SWITCH_LISTING_THEN_THREE_TURNS, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "mimo-v2.6-pro", url);
+    defer client.deinit();
+    client.probeModels();
+    try std.testing.expectEqualStrings("GET /v1/models HTTP/1.1", requestLine(srv.requestAt(0).?));
+    try std.testing.expectEqual(@as(usize, 1), client.catalog.entries.items.len);
+
+    const levels = [_]?cc.types_mod.ReasoningEffort{ .medium, .none, null };
+    const sent_thinking = [_]?[]const u8{ "{\"type\":\"enabled\"}", "{\"type\":\"disabled\"}", null };
+    for (levels, sent_thinking, 1..) |level, thinking, at| {
+        try client.provider().setReasoningEffort(level);
+        const turn = try runOneTurn(a, &client);
+        defer a.free(turn.text);
+        try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, turn.stop_reason);
+        const sent = srv.requestAt(at).?;
+        try std.testing.expectEqualStrings("\"mimo-v2.6-pro\"", sent.jsonField("model").?);
+        if (thinking) |expected| {
+            try std.testing.expectEqualStrings(expected, sent.jsonField("thinking").?);
+        } else {
+            try std.testing.expect(sent.jsonField("thinking") == null);
+        }
+        try std.testing.expect(sent.jsonField("output_config") == null);
+    }
+    try std.testing.expectEqual(@as(usize, 4), srv.requestCount());
+}
+
+test "L2 a model whose gateway reasoning omits efforts with disable supported: unset omits thinking, off sends disabled" {
+    context_caps.resetForTest();
+    defer context_caps.resetForTest();
+    const a = std.testing.allocator;
+    var srv = try harness.MockServer.startCassette(&LISTING_THEN_TWO_TURNS, 0);
     defer srv.stop();
     const url = try srv.urlOwned(a);
     defer a.free(url);
@@ -128,8 +170,8 @@ test "L2 a model the gateway only switches on and off: on sends thinking enabled
     defer client.deinit();
     try loadGatewayCatalog(srv, &client);
 
-    const levels = [_]?cc.types_mod.ReasoningEffort{ .high, .none, null };
-    const sent_thinking = [_]?[]const u8{ "{\"type\":\"enabled\"}", "{\"type\":\"disabled\"}", null };
+    const levels = [_]?cc.types_mod.ReasoningEffort{ null, .none };
+    const sent_thinking = [_]?[]const u8{ null, "{\"type\":\"disabled\"}" };
     for (levels, sent_thinking, 1..) |level, thinking, at| {
         try client.provider().setReasoningEffort(level);
         const turn = try runOneTurn(a, &client);
@@ -144,7 +186,7 @@ test "L2 a model the gateway only switches on and off: on sends thinking enabled
         }
         try std.testing.expect(sent.jsonField("output_config") == null);
     }
-    try std.testing.expectEqual(@as(usize, 4), srv.requestCount());
+    try std.testing.expectEqual(@as(usize, 3), srv.requestCount());
 }
 
 test "L2 a model the gateway lists levels for still sends adaptive thinking with its level" {
