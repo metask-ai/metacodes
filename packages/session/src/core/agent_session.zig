@@ -2031,6 +2031,7 @@ pub const AgentSession = struct {
     tier_tables: std.heap.ArenaAllocator,
     request_overrides: run_policy_mod.RequestOverrides = .{},
     override_strings: std.heap.ArenaAllocator,
+    model_catalog: ?@import("metacodes-ai").api.catalog.Catalog = null,
     model_tiers: ?*const model_tiers_mod.ProviderTiers = null,
     rsi_policies: std.ArrayList(*rsi_mod.Loaded) = .empty,
     rsi_policy: ?*const rsi_mod.Policy = null,
@@ -2150,8 +2151,12 @@ pub const AgentSession = struct {
         provider.io.setAsyncLimit(provider.io.async_limit.min(.limited(2)));
     }
 
-    fn limitsFor(wanted: run_policy_mod.RequestOverrides, model_context: ?*const @import("metacodes-ai").api.model_context.ModelContext) @import("metacodes-ai").api.model_limits.ModelLimitsSource {
-        return .{ .max_tokens_override = wanted.max_tokens, .model_context = model_context };
+    fn limitsFor(
+        wanted: run_policy_mod.RequestOverrides,
+        model_context: ?*const @import("metacodes-ai").api.model_context.ModelContext,
+        model_catalog: ?*const @import("metacodes-ai").api.catalog.Catalog,
+    ) @import("metacodes-ai").api.model_limits.ModelLimitsSource {
+        return .{ .catalog = model_catalog, .max_tokens_override = wanted.max_tokens, .model_context = model_context };
     }
 
     fn applyOverrides(wanted: run_policy_mod.RequestOverrides, provider: provider_mod.Provider) void {
@@ -2181,6 +2186,7 @@ pub const AgentSession = struct {
         capability_declarations: image_capability.Declarations,
         dialect_resolver: @import("metacodes-ai").api.dialect.Resolver,
         model_context: ?*const @import("metacodes-ai").api.model_context.ModelContext = null,
+        model_catalog: ?*const @import("metacodes-ai").api.catalog.Catalog = null,
         token_renewal: TokenRenewal = .{},
     };
 
@@ -2219,6 +2225,7 @@ pub const AgentSession = struct {
             .capability_declarations = self.model_capabilities,
             .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
             .model_context = &self.runtime.model_context,
+            .model_catalog = if (self.model_catalog) |*catalog| catalog else null,
             .token_renewal = self.token_renewal,
         };
     }
@@ -2233,7 +2240,7 @@ pub const AgentSession = struct {
             spec.base_url,
             spec.openai_protocol,
             spec.dialect_resolver,
-            provider_factory.Options{ .auth_scheme = spec.auth_scheme, .dialect = spec.dialect, .limits = limitsFor(settings.overrides, spec.model_context), .capability_declarations = spec.capability_declarations, .token_renewal = spec.token_renewal },
+            provider_factory.Options{ .auth_scheme = spec.auth_scheme, .dialect = spec.dialect, .limits = limitsFor(settings.overrides, spec.model_context, spec.model_catalog), .capability_declarations = spec.capability_declarations, .token_renewal = spec.token_renewal },
         };
         var owned = switch (settings.purpose) {
             .session, .tool => try @call(.auto, provider_factory.makeProviderWithOptions, args),
@@ -2666,7 +2673,7 @@ pub const AgentSession = struct {
             .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
             .capability_declarations = self.model_capabilities,
             .ask_host_off_run_thread = false,
-            .limits = limitsFor(self.request_overrides, &self.runtime.model_context),
+            .limits = limitsFor(self.request_overrides, &self.runtime.model_context, if (self.model_catalog) |*catalog| catalog else null),
             .token_renewal = self.token_renewal,
         };
     }
@@ -2775,6 +2782,7 @@ pub const AgentSession = struct {
         if (self.run_refusal_notice) |notice| self.allocator.free(notice);
         self.tasks.deinit();
         self.provider.deinit();
+        if (self.model_catalog) |*catalog| catalog.deinit();
         self.conversation.deinit();
         self.run_inputs.deinit();
         if (self.jobs) |*registry| registry.deinit();
@@ -3373,7 +3381,7 @@ pub const AgentSession = struct {
         }
         try self.commitRunPolicy(&next, policy, loaded, reused, wanted, &replacement);
         if (max_tokens_changed) if (self.agent_jobs) |*registry|
-            registry.setLimits(limitsFor(wanted, &self.runtime.model_context)) catch {};
+            registry.setLimits(limitsFor(wanted, &self.runtime.model_context, if (self.model_catalog) |*catalog| catalog else null)) catch {};
     }
 
     fn commitRunPolicy(
@@ -4125,6 +4133,7 @@ pub const AgentSession = struct {
             .capability_declarations = self.model_capabilities,
             .dialect_resolver = self.runtime.plugin_snapshot.dialectResolver(),
             .model_context = &self.runtime.model_context,
+            .model_catalog = if (self.model_catalog) |*catalog| catalog else null,
             .token_renewal = route.token_renewal,
         }, .{ .purpose = .session, .overrides = self.request_overrides, .effort = effort });
         errdefer provider.deinit();
@@ -4167,6 +4176,45 @@ pub const AgentSession = struct {
         std.debug.assert(self.state == .mutating);
         self.state = .idle;
         self.mutex.unlock();
+    }
+
+    pub fn setModelCatalog(self: *AgentSession, next: ?@import("metacodes-ai").api.catalog.Catalog) (LifecycleError || error{OutOfMemory})!void {
+        var incoming = next;
+        errdefer if (incoming) |*catalog| catalog.deinit();
+
+        self.mutex.lock();
+        if (self.in_flight_provider_cancels != 0) {
+            self.mutex.unlock();
+            return error.SessionBusy;
+        }
+        switch (self.state) {
+            .idle => self.state = .mutating,
+            .running, .abort_requested, .compacting, .compact_finishing, .shell, .shell_recording, .mutating, .checkpointing => {
+                self.mutex.unlock();
+                return error.SessionBusy;
+            },
+            .poisoned, .destroying => {
+                self.mutex.unlock();
+                return error.InvalidSessionState;
+            },
+        }
+        self.mutex.unlock();
+        errdefer self.cancelMutation();
+
+        const next_ptr: ?*const @import("metacodes-ai").api.catalog.Catalog = if (incoming) |*catalog| catalog else null;
+        try self.provider.replaceCatalog(next_ptr);
+        if (self.agent_jobs) |*registry|
+            registry.setLimits(limitsFor(self.request_overrides, &self.runtime.model_context, next_ptr)) catch {};
+
+        self.mutex.lock();
+        std.debug.assert(self.state == .mutating);
+        var previous = self.model_catalog;
+        self.model_catalog = incoming;
+        incoming = null;
+        self.state = .idle;
+        self.mutex.unlock();
+
+        if (previous) |*catalog| catalog.deinit();
     }
 
     fn planModelSwitch(self: *AgentSession, next_model: []const u8, next_window: u32, route_changes: bool) error{OutOfMemory}!ModelSwitchPlan {

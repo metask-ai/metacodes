@@ -22,6 +22,7 @@ pub const api = struct {
         pub const gemini = @import("api/dialects/gemini.zig");
         pub const glm = @import("api/dialects/glm.zig");
         pub const kimi = @import("api/dialects/kimi.zig");
+        pub const metask = @import("api/dialects/metask.zig");
         pub const minimax = @import("api/dialects/minimax.zig");
         pub const mistral = @import("api/dialects/mistral.zig");
         pub const openai = @import("api/dialects/openai.zig");
