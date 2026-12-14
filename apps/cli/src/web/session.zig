@@ -664,14 +664,8 @@ fn kernelOwnsMcp(app: *const app_mod.App) bool {
     return app.config.mcp_connect == .disabled;
 }
 
-fn mcpSettled(client: *mcp_status.Client, gpa: std.mem.Allocator) bool {
-    var status = client.read(gpa) catch return true;
-    defer status.deinit();
-    return status.ready();
-}
-
 fn waitForMcp(client: *mcp_status.Client, gpa: std.mem.Allocator, abort: *const AbortSignal) void {
-    while (!abort.isAborted() and !mcpSettled(client, gpa)) time.sleepMs(20);
+    while (!abort.isAborted() and !client.settled(gpa)) time.sleepMs(20);
 }
 
 fn connectMcp(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started) bool {

@@ -5,6 +5,29 @@ const PermissionMode = @import("agentcore-sdk").protocol.PermissionMode;
 
 pub const Agents = struct { running: usize, total: usize };
 pub const Notice = struct { text: []const u8, tone: enum { progress, warning, failure } };
+const McpProgress = @import("../../../mcp_status.zig").Progress;
+
+pub fn mcpNotice(current: ?McpProgress, viewed: ?McpProgress, buf: []u8) ?Notice {
+    const s = current orelse return null;
+    if (s.total == 0) return null;
+    if (s.connecting()) {
+        const text = std.fmt.bufPrint(buf, "connecting to MCP servers ({d}/{d})", .{ s.settled, s.total }) catch return null;
+        return .{ .text = text, .tone = .progress };
+    }
+    if (s.failed == 0 or std.meta.eql(current, viewed)) return null;
+    const auth = @min(s.needs_auth, s.failed);
+    const other = s.failed - auth;
+    var w: std.Io.Writer = .fixed(buf);
+    if (other != 0) w.print("{d} MCP {s} failed", .{ other, if (other == 1) "server" else "servers" }) catch return null;
+    if (auth != 0) w.print("{s}{d} MCP {s} auth", .{
+        if (other != 0) ", " else "",
+        auth,
+        if (auth == 1) "server needs" else "servers need",
+    }) catch return null;
+    w.writeAll(" · /mcp") catch return null;
+    return .{ .text = w.buffered(), .tone = if (other != 0) .failure else .warning };
+}
+
 pub const View = struct {
     mode: PermissionMode,
     generating: bool,

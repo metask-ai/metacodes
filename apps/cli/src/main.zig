@@ -115,7 +115,6 @@ pub const repl_cmd_output = @import("repl/cmd_output.zig");
 pub const app_module = @import("metacodes-runner").app_root;
 // Integration binds the MCP server here; all preparation and lifecycle
 // ownership remain in teamwork_command (stdin/stdout belong to the callback).
-pub const app_mcp_startup = @import("metacodes-runner").app.mcp_startup;
 pub const app_install = @import("app/install.zig");
 pub const app_update = @import("app/update.zig");
 pub const app_uninstall = @import("app/uninstall.zig");

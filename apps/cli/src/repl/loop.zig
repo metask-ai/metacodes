@@ -472,10 +472,9 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     for (app.dyn_registry.entries.items) |e| {
                         cmd_output.print("  \x1b[36m{s}\x1b[0m - {s}\n", .{ e.name, e.description });
                     }
-                    if (app.mcpStartupInFlight() != null) {
-                        const progress_now = app.mcp_status.snapshot();
+                    if (mcp_client.progress(allocator)) |progress_now| if (progress_now.connecting()) {
                         cmd_output.print("  \x1b[2m(MCP tools load with your first message: {d} of {d} servers still connecting; see /mcp)\x1b[0m\n", .{ progress_now.total - progress_now.settled, progress_now.total });
-                    }
+                    };
                     continue;
                 },
                 .skills => {
@@ -687,7 +686,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     if (rest.len == 0) {
                         handleMcp(&turn_host);
                     } else if (parseMcpReconnect(rest)) |target| {
-                        try handleMcpReconnect(&turn_host, target);
+                        handleMcpReconnect(&turn_host, target.server);
                     } else {
                         cmd_output.print("usage: /mcp [reconnect [<server>]]\n", .{});
                     }
@@ -705,14 +704,14 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 .btw => {
                     const question = command.args;
                     if (refusedUnbound(app)) continue;
-                    if (question.len > 0 and !try awaitMcpServers(&turn_host)) continue;
+                    if (question.len > 0 and !try awaitLocalTools(&turn_host)) continue;
                     askSideQuery(&turn_host, .{ .side_question = question });
                     continue;
                 },
                 // /recap:生成会话一行总结(不进历史)
                 .recap => {
                     if (refusedUnbound(app)) continue;
-                    if (frontend.session().message_count >= 2 and !try awaitMcpServers(&turn_host)) continue;
+                    if (frontend.session().message_count >= 2 and !try awaitLocalTools(&turn_host)) continue;
                     askSideQuery(&turn_host, .recap);
                     continue;
                 },
@@ -795,7 +794,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 {
                     // A Skill run is a model request (a fork sends its own).
                     if (refusedUnbound(app)) continue;
-                    if (!try awaitMcpServers(&turn_host)) continue;
+                    if (!try awaitLocalTools(&turn_host)) continue;
                 },
                 .not_a_command => {},
             }
@@ -1132,39 +1131,39 @@ fn turnBackend(host: *const TurnHost, region: *render_region_mod.RenderRegion) t
 
 /// What the spinner says while a request waits on MCP servers.
 const MCP_WAIT_VERB = "Connecting to MCP servers";
-const MCP_RECONNECT_VERB = "Reconnecting MCP servers";
-const KG_WAIT_VERB = tui_backend_mod.KG_WAIT_VERB;
+const MCP_WAIT_POLL_MS = 50;
 
-fn waitForMcpConnects(host: *const TurnHost, tb: ?*tui_backend_mod.TuiBackend, verb: []const u8) bool {
+const StartupWait = enum {
+    configured_mcp,
+    local_tools,
+
+    fn settled(self: StartupWait, host: *const TurnHost) bool {
+        return switch (self) {
+            .configured_mcp => host.mcp.settled(host.allocator),
+            .local_tools => host.app.startupSettled(),
+        };
+    }
+};
+
+fn waitForStartup(host: *const TurnHost, tb: ?*tui_backend_mod.TuiBackend, target: StartupWait) bool {
     const app = host.app;
-    if (app.startupSettled()) return !app.abort.isAborted();
-    const shown = if (app.mcpStartupSettled()) KG_WAIT_VERB else verb;
-    const previous_verb: ?[]const u8 = if (host.region) |r| r.setSpinnerVerb(shown) else null;
+    if (target.settled(host)) return !app.abort.isAborted();
+    cmd_output.flushEcho();
+    const verb = if (target == .configured_mcp) MCP_WAIT_VERB else tui_backend_mod.KG_WAIT_VERB;
+    const previous_verb: ?[]const u8 = if (host.region) |r| r.setSpinnerVerb(verb) else null;
     defer if (host.region) |r| {
         _ = r.setSpinnerVerb(previous_verb.?);
     };
     if (host.tty) if (tb) |b| b.startInput(host.stdin_fd, app, host.allocator) catch {};
     defer if (tb) |b| b.stopInput();
-    while (!app.startupSettled() and !app.abort.isAborted()) util_time.sleepMs(MCP_WAIT_POLL_MS);
+    while (!app.abort.isAborted() and !target.settled(host)) util_time.sleepMs(MCP_WAIT_POLL_MS);
     return !app.abort.isAborted();
 }
 
-const MCP_WAIT_POLL_MS = 50;
-
-/// Join the background MCP startup before a request is assembled outside
-/// `runTurn` (`/<skill>`, `/btw`, `/recap`): the spinner shows while servers
-/// still connect. False when the user interrupted the wait (reported here).
-fn awaitMcpServers(host: *const TurnHost) !bool {
-    return awaitMcpConnects(host, .startup);
-}
-
-const McpWait = enum { startup, reconnect };
-
-fn awaitMcpConnects(host: *const TurnHost, wait: McpWait) !bool {
+fn awaitLocalTools(host: *const TurnHost) !bool {
     const app = host.app;
-    if (wait == .startup and app.toolSurfaceReady()) return true;
+    if (app.toolSurfaceReady()) return true;
     if (!app.startupSettled()) {
-        // A held command echo goes out before the spinner takes the screen.
         cmd_output.flushEcho();
         const region = host.region;
         if (region) |r| r.enterGenerating(app, host.msg_queue);
@@ -1173,38 +1172,15 @@ fn awaitMcpConnects(host: *const TurnHost, wait: McpWait) !bool {
         defer if (raw) |o| input.restoreMode(host.stdin_fd, o);
         var tui_be: ?tui_backend_mod.TuiBackend = if (region) |r| turnBackend(host, r) else null;
         defer if (tui_be) |*tb| tb.deinit();
-        const verb = switch (wait) {
-            .startup => MCP_WAIT_VERB,
-            .reconnect => MCP_RECONNECT_VERB,
-        };
-        if (!waitForMcpConnects(host, if (tui_be) |*tb| tb else null, verb)) {
+        if (!waitForStartup(host, if (tui_be) |*tb| tb else null, .local_tools)) {
             if (region) |r| leaveGenerationRegion(app, r);
             app.abort.reset();
-            switch (wait) {
-                .startup => {
-                    if (app.mcpStartupSettled())
-                        cmd_output.print("Interrupted · TinyKG is still starting (see /kg)\n", .{})
-                    else
-                        cmd_output.print("Interrupted · MCP servers are still connecting (see /mcp)\n", .{});
-                },
-                .reconnect => {
-                    try app.cancelMcpReconnect();
-                    cmd_output.print("Interrupted · reconnect canceled (see /mcp)\n", .{});
-                },
-            }
+            cmd_output.print("Interrupted · TinyKG is still starting (see /kg)\n", .{});
             return false;
         }
     }
     try app.publishMcpServers();
     return true;
-}
-
-/// Run one model turn on the conversation as it stands (the caller appended
-/// the user side) through the interactive generation path.
-fn abiMcpSettled(host: *const TurnHost) bool {
-    var status = host.mcp.read(host.allocator) catch return true;
-    defer status.deinit();
-    return status.ready();
 }
 
 fn followMcpConfiguration(host: *const TurnHost) void {
@@ -1215,20 +1191,6 @@ fn followMcpConfiguration(host: *const TurnHost) void {
             cmd_output.print("{s}MCP servers were not checked for changes: {s}{s}\n", .{ session_theme.theme.warn, if (why.len > 0) why else @errorName(err), session_theme.theme.reset });
         },
     };
-}
-
-fn waitForAbiMcp(host: *const TurnHost, tb: ?*tui_backend_mod.TuiBackend) bool {
-    const app = host.app;
-    if (abiMcpSettled(host)) return !app.abort.isAborted();
-    cmd_output.flushEcho();
-    const previous_verb: ?[]const u8 = if (host.region) |r| r.setSpinnerVerb(MCP_WAIT_VERB) else null;
-    defer if (host.region) |r| {
-        _ = r.setSpinnerVerb(previous_verb.?);
-    };
-    if (host.tty) if (tb) |b| b.startInput(host.stdin_fd, app, host.allocator) catch {};
-    defer if (tb) |b| b.stopInput();
-    while (!abiMcpSettled(host) and !app.abort.isAborted()) util_time.sleepMs(MCP_WAIT_POLL_MS);
-    return !app.abort.isAborted();
 }
 
 fn refreshAbiCredential(host: *const TurnHost) void {
@@ -1326,7 +1288,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     var tui_be: ?tui_backend_mod.TuiBackend = if (gen_region) |r| turnBackend(host, r) else null;
     defer if (tui_be) |*tb| tb.deinit();
     followMcpConfiguration(host);
-    if (!waitForAbiMcp(host, if (tui_be) |*tb| tb else null)) {
+    if (!waitForStartup(host, if (tui_be) |*tb| tb else null, .configured_mcp)) {
         if (gen_region) |r| leaveGenerationRegion(app, r);
         app.abort.reset();
         printInterrupted();
@@ -1816,13 +1778,6 @@ fn insertStartupText(
     return if (startup.dropped) startup_text_cut else null;
 }
 
-/// What the footer's MCP notice depends on, packed: a change means redraw.
-fn mcpFooterKey(app: *const app_mod.App, region: *render_region_mod.RenderRegion) u64 {
-    const status = region.mcpSnapshot(app);
-    return @as(u64, status.settled) | (@as(u64, status.failed) << 24) |
-        (@as(u64, @intFromBool(status.acknowledged)) << 48) | (@as(u64, @intFromBool(status.published)) << 49);
-}
-
 /// Windows resize 轮询的上次尺寸(无 SIGWINCH,poll 超时 tick 比对;仅 REPL 单线程读写)。
 var g_last_ws: ?platform_term.TermSize = null;
 
@@ -2266,7 +2221,7 @@ fn readLineRaw(
 
     // MCP servers settle in the background while this read waits: the idle
     // tick redraws the footer whenever its MCP notice would change.
-    var mcp_footer_seen = mcpFooterKey(app, region);
+    var mcp_footer_seen = region.mcpProgress();
 
     while (true) {
         var b: [1]u8 = undefined;
@@ -2304,9 +2259,9 @@ fn readLineRaw(
             // A double-press window that ran out takes its hint with it.
             if (rc <= 0 and region.expirePress(util_time.nowMs())) redraw(region, &editor, app);
             if (rc <= 0) {
-                const key = mcpFooterKey(app, region);
-                if (key != mcp_footer_seen) {
-                    mcp_footer_seen = key;
+                const progress = region.mcpProgress();
+                if (!std.meta.eql(progress, mcp_footer_seen)) {
+                    mcp_footer_seen = progress;
                     redraw(region, &editor, app);
                 }
                 if (picker_host.pollCatalogs(app, &region.ui, .of(region))) redraw(region, &editor, app);
@@ -5252,12 +5207,12 @@ fn oneLine(buf: []u8, text: []const u8) []const u8 {
 /// 而默认日志级别看不到,这里是用户唯一的排查入口。
 fn handleMcp(host: *const TurnHost) void {
     const app = host.app;
-    app.mcp_status.acknowledged.store(true, .release);
     var status = host.mcp.read(host.allocator) catch |err| {
         cmd_output.print("{s}MCP status is unavailable: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
         return;
     };
     defer status.deinit();
+    if (host.region) |region| region.ui.viewMcp(status.progress());
     const configured = status.configured;
     if (configured.servers.len == 0 and configured.pending.len == 0 and configured.problems.len == 0) {
         cmd_output.print(
@@ -5295,20 +5250,18 @@ fn printMcpServer(server: mcp_status.Server) void {
     }
 }
 
-fn parseMcpReconnect(rest: []const u8) ?app_mod.McpReconnectTarget {
+const McpReconnect = struct { server: ?[]const u8 };
+
+fn parseMcpReconnect(rest: []const u8) ?McpReconnect {
     var words = std.mem.tokenizeAny(u8, rest, " \t");
     const verb = words.next() orelse return null;
     if (!std.mem.eql(u8, verb, "reconnect")) return null;
-    const name = words.next() orelse return .unconnected;
+    const name = words.next();
     if (words.next() != null) return null;
     return .{ .server = name };
 }
 
-fn handleMcpReconnect(host: *const TurnHost, target: app_mod.McpReconnectTarget) !void {
-    const server: ?[]const u8 = switch (target) {
-        .unconnected => null,
-        .server => |name| name,
-    };
+fn handleMcpReconnect(host: *const TurnHost, server: ?[]const u8) void {
     host.mcp.connect(host.allocator, server) catch |err| {
         const why = host.mcp.lastRefusal();
         cmd_output.print("{s}MCP reconnect failed: {s}{s}\n", .{ session_theme.theme.danger, if (why.len > 0) why else @errorName(err), session_theme.theme.reset });
@@ -6463,7 +6416,7 @@ test "turn-end handoff preserves text+Enter and gives Esc and Ctrl+C prompt sema
         fn transcriptLines(_: *anyopaque, _: std.mem.Allocator, _: tui_theme.Theme) ?[][]u8 {
             return null;
         }
-        fn mcpProgress(_: *anyopaque) ?abi_panels.McpProgress {
+        fn mcpProgress(_: *anyopaque) ?mcp_status.Progress {
             return null;
         }
     };

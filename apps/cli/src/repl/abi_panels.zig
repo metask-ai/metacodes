@@ -21,15 +21,7 @@ pub const Source = struct {
     stop_agent: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, index: usize) ?[]u8,
     kill_background: *const fn (ctx: *anyopaque) usize,
     transcript_lines: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, theme: Theme) ?[][]u8,
-    mcp_progress: *const fn (ctx: *anyopaque) ?McpProgress,
-};
-
-pub const McpProgress = struct {
-    total: u32,
-    settled: u32,
-    failed: u32,
-    needs_auth: u32,
-    ready: bool,
+    mcp_progress: *const fn (ctx: *anyopaque) ?mcp_status.Progress,
 };
 
 pub const max_output_bytes: u32 = 16384;
@@ -225,21 +217,12 @@ pub const Panels = struct {
         }
     }
 
-    fn mcpProgress(ctx: *anyopaque) ?McpProgress {
+    fn mcpProgress(ctx: *anyopaque) ?mcp_status.Progress {
         const self: *Panels = @ptrCast(@alignCast(ctx));
         self.lock();
         defer self.unlock();
         const client = if (self.mcp) |*client| client else return null;
-        var status = client.read(self.gpa) catch return null;
-        defer status.deinit();
-        const configured = status.configured;
-        return .{
-            .total = @intCast(@min(configured.total, std.math.maxInt(u32))),
-            .settled = @intCast(@min(configured.settled, std.math.maxInt(u32))),
-            .failed = @intCast(@min(configured.failed, std.math.maxInt(u32))),
-            .needs_auth = @intCast(@min(configured.needs_auth, std.math.maxInt(u32))),
-            .ready = status.ready(),
-        };
+        return client.progress(self.gpa);
     }
 
     fn transcriptLines(ctx: *anyopaque, gpa: std.mem.Allocator, theme: Theme) ?[][]u8 {

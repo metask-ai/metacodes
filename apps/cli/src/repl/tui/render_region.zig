@@ -1142,18 +1142,9 @@ pub const RenderRegion = struct {
         return panels.stop_agent(panels.ctx, gpa, index);
     }
 
-    pub fn mcpSnapshot(self: *RenderRegion, app: *const app_mod.App) @import("metacodes-runner").app.mcp_startup.Status.Snapshot {
-        const acknowledged = app.mcp_status.acknowledged.load(.acquire);
-        const panels = self.panel_source orelse return .{ .total = 0, .settled = 0, .failed = 0, .needs_auth = 0, .published = false, .acknowledged = acknowledged };
-        const progress = panels.mcp_progress(panels.ctx) orelse return .{ .total = 0, .settled = 0, .failed = 0, .needs_auth = 0, .published = false, .acknowledged = acknowledged };
-        return .{
-            .total = progress.total,
-            .settled = progress.settled,
-            .failed = progress.failed,
-            .needs_auth = progress.needs_auth,
-            .published = progress.ready,
-            .acknowledged = acknowledged,
-        };
+    pub fn mcpProgress(self: *RenderRegion) ?@import("../../mcp_status.zig").Progress {
+        const panels = self.panel_source orelse return null;
+        return panels.mcp_progress(panels.ctx);
     }
 
     pub fn transcriptLines(self: *RenderRegion, gpa: std.mem.Allocator, theme: Theme) ?[][]u8 {
@@ -1657,9 +1648,6 @@ pub const RenderRegion = struct {
             agents.total = owned.jobs.len;
         }
         var notice_buf: [96]u8 = undefined;
-        const mcp_startup = @import("metacodes-runner").app.mcp_startup;
-        const notice = mcp_startup.notice(self.mcpSnapshot(app), &notice_buf);
-
         footer_widget.draw(w, self.cols, self.theme, .{
             .mode = mode,
             .generating = self.inGeneration(),
@@ -1668,11 +1656,7 @@ pub const RenderRegion = struct {
             .agents = agents,
             .newline_hint = input.newlineHint(),
             .pending_mode = self.pendingPermissionMode(),
-            .notice = if (notice) |n| .{ .text = n.text, .tone = switch (n.tone) {
-                .progress => .progress,
-                .warning => .warning,
-                .failure => .failure,
-            } } else null,
+            .notice = footer_widget.mcpNotice(self.mcpProgress(), self.ui.mcp_viewed, &notice_buf),
         });
     }
 

@@ -76,9 +76,13 @@ def test_esc_while_waiting_for_a_server_does_not_start_the_turn(bin_path):
 
 def test_mcp_reports_a_server_that_is_still_connecting(bin_path):
     env = _home_with_slow_server(8)
-    raw = run(bin_path, [READY, wait_for(CONNECTING, 3), "type:/mcp", "key:enter", wait_for("connecting…", 5)],
+    raw = run(bin_path, [READY, wait_for(CONNECTING, 3), "type:/tools", "key:enter",
+                         wait_for("1 of 1 servers still connecting", 3),
+                         "type:/mcp", "key:enter", wait_for("connecting…", 5)],
               env=env, term_size=(24, 100))
     a = TTYAssert(raw, rows=24, cols=100)
+    if b"1 of 1 servers still connecting" not in raw:
+        a._fail("/tools should report the same connecting server as the footer")
     if a.final.find_last_row("MCP servers (1), connecting:") is None:
         a._fail("/mcp should list the servers while they connect")
     if a.final.find_last_row("slow  connecting…") is None:
