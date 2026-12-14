@@ -264,8 +264,7 @@ test "#252 token: GET /events streams with ?token=, and refuses without it" {
     var fx = Fixture.init(a);
     defer fx.deinit();
     try fx.start(a, .{ .version = VERSION, .token = TOKEN }, null);
-    const be = fx.wb.backend();
-    be.emitEvent(core.session_id.SessionId.single, .{ .text_chunk = "streamed to the token holder" });
+    fx.wb.journalEvent(.{ .text_chunk = "streamed to the token holder" });
 
     const refused = try request(a, fx.srv.port, "GET /events HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
     defer a.free(refused);

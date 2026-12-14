@@ -40,7 +40,6 @@ const log = @import("metacodes-base").util.log;
 const util_json = @import("metacodes-base").util.json;
 const wire = @import("metacodes-internal").core.protocol.wire;
 const permission_names = @import("../permission_names.zig");
-const model_error = @import("metacodes-internal").api.model_error;
 
 const EventJournal = journal_mod.EventJournal;
 const WebBackend = backend_mod.WebBackend;
@@ -1107,22 +1106,6 @@ fn runAbiInput(session: *abi_session.Session, abort: *const AbortSignal, run_id:
     };
 }
 
-pub fn modelErrorView(failure: sdk.protocol.ModelError) model_error.Detail.View {
-    const View = model_error.Detail.View;
-    return .{
-        .category = std.meta.stringToEnum(@FieldType(View, "category"), @tagName(failure.category)) orelse .unknown,
-        .code = failure.code,
-        .type = failure.type,
-        .message = failure.message,
-        .http_status = failure.http_status,
-        .request_id = failure.request_id,
-        .retry = std.meta.stringToEnum(@FieldType(View, "retry"), @tagName(failure.retry)) orelse .unknown,
-        .retry_after_ms = failure.retry_after_ms,
-        .attempts = failure.attempts,
-        .truncated = failure.truncated,
-    };
-}
-
 /// 跑 web 会话直到退出(空闲期 SIGINT)。返回进程退出码。`surface` = bind 地址/端口、
 /// token、/health 版本(main 解析 flag+env,#251-#253)。
 pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.Surface) !u8 {
@@ -1251,7 +1234,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
         var arena_state = std.heap.ArenaAllocator.init(web_alloc);
         defer arena_state.deinit();
         const failure = session.lastModelError(arena_state.allocator());
-        wb.endRun(.{ .stop_reason = @tagName(stop), .model_error = if (failure) |detail| modelErrorView(detail) else null });
+        wb.endRun(.{ .stop_reason = @tagName(stop), .model_error = failure });
         abi.startTeammates(app);
 
         // run 因 abort 结束:据 reason 决定退出还是继续(复位供下一轮)。
@@ -1270,13 +1253,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
 /// error in `error_name`, with no `stop_reason`, as SessionHost writes it.
 pub fn announceRunFailed(wb: *WebBackend, error_name: []const u8) void { // U10-D 复用
     wb.endRun(.{ .error_name = error_name });
-}
-
-/// Ends a Run that returned. On a model failure (`api_error`,
-/// `max_tokens_exhausted`) `model_error` is the structured detail (issue
-/// #408), whose `message` is the displayable text; otherwise it is null.
-pub fn announceRunFinished(wb: *WebBackend, stop_reason: []const u8, failure: ?*const model_error.Detail) void {
-    wb.endRun(.{ .stop_reason = stop_reason, .model_error = if (failure) |detail| detail.view() else null });
 }
 
 test {
@@ -1357,7 +1333,7 @@ test "#444 /command lines: command_result first, then the planned Run's user_mes
     wb.beginRunAt(1);
     journalPlannedRun(&wb, &batch, 1);
     wb.journalEvent(.stream_done);
-    announceRunFinished(&wb, "end_turn", null);
+    wb.endRun(.{ .stop_reason = "end_turn" });
     wb.journalEvent(.stream_done); // between Runs: no run_id
 
     const lines = (try journal.waitSince(a, 0, 0)).?;

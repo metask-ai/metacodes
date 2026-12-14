@@ -5,7 +5,7 @@ const wire_line = @import("../wire_line.zig");
 const choices = @import("../permission_choice.zig");
 const backend_mod = @import("backend.zig");
 const WebBackend = backend_mod.WebBackend;
-const ui_request = backend_mod.ui_request;
+const wire = @import("metacodes-base").wire_v1;
 const log = @import("metacodes-base").util.log;
 const EventJournal = @import("metacodes-base").util.event_journal.EventJournal;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
@@ -16,7 +16,7 @@ pub const PermissionMemory = struct {
     allow: *const fn (ctx: *anyopaque, tool: []const u8) void,
     deny: *const fn (ctx: *anyopaque, tool: []const u8) void,
 
-    fn keep(self: PermissionMemory, request: *const sdk.UiRequest, answer: ui_request.UiResponse) void {
+    fn keep(self: PermissionMemory, request: *const sdk.UiRequest, answer: wire.UiResponse) void {
         const tool = switch (request.*) {
             .permission => |permission| permission.tool.name,
             .ask_question => return,
@@ -152,9 +152,9 @@ fn answerRequest(backend: *WebBackend, request: *const sdk.UiRequest, gpa: std.m
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const internal = toInternal(arena, request) catch return .unavailable;
-    var answer: ui_request.UiResponse = undefined;
-    const outcome = backend.request(arena, &internal, &answer) catch |err| {
+    const frame = toWireRequest(arena, request) catch return .unavailable;
+    var answer: wire.UiResponse = undefined;
+    const outcome = backend.request(arena, &frame, &answer) catch |err| {
         if (err == error.UiRequestCancelled) return .cancelled;
         if (err == error.InputAborted) {
             if (backend.isAborted()) return .cancelled;
@@ -167,18 +167,17 @@ fn answerRequest(backend: *WebBackend, request: *const sdk.UiRequest, gpa: std.m
             if (memory) |kept| kept.keep(request, answer);
             break :answered .{ .answered = response };
         },
-        .pending, .unavailable => .unavailable,
         .unrenderable => .unrenderable,
     };
 }
 
-fn toInternal(arena: std.mem.Allocator, request: *const sdk.UiRequest) !ui_request.UiRequest {
+fn toWireRequest(arena: std.mem.Allocator, request: *const sdk.UiRequest) !wire.UiRequest {
     return switch (request.*) {
         .permission => |permission| .{ .permission = .{ .tool = permission.tool.name, .args = permission.arguments_json } },
         .ask_question => |questions| blk: {
-            const copied = try arena.alloc(ui_request.AskQuestion, questions.len);
+            const copied = try arena.alloc(wire.AskQuestion, questions.len);
             for (questions, copied) |question, *dest| {
-                const options = try arena.alloc(ui_request.AskOption, question.options.len);
+                const options = try arena.alloc(wire.AskOption, question.options.len);
                 for (question.options, options) |option, *slot| slot.* = .{ .label = option.label, .description = option.description, .preview = option.preview };
                 dest.* = .{ .question = question.question, .header = question.header, .multi = question.multi, .options = options };
             }
@@ -187,7 +186,7 @@ fn toInternal(arena: std.mem.Allocator, request: *const sdk.UiRequest) !ui_reque
     };
 }
 
-fn toAbiResponse(gpa: std.mem.Allocator, arena: std.mem.Allocator, request: *const sdk.UiRequest, answer: ui_request.UiResponse) ![]u8 {
+fn toAbiResponse(gpa: std.mem.Allocator, arena: std.mem.Allocator, request: *const sdk.UiRequest, answer: wire.UiResponse) ![]u8 {
     const response: sdk.UiResponse = switch (request.*) {
         .permission => |permission| switch (answer) {
             .permission => |choice| .{ .permission = choices.response(permission, switch (choice) {

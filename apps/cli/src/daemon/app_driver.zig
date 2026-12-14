@@ -76,7 +76,7 @@ pub fn driverFn(host: *SessionHost, ctx: *anyopaque) void {
         var arena_state = std.heap.ArenaAllocator.init(infra);
         defer arena_state.deinit();
         const failure = abi.session.lastModelError(arena_state.allocator());
-        wb.endRun(.{ .stop_reason = @tagName(stop), .model_error = if (failure) |detail| web_session.modelErrorView(detail) else null });
+        wb.endRun(.{ .stop_reason = @tagName(stop), .model_error = failure });
         abi.startTeammates(app);
         if (stop == .aborted and app.abort.reason() == .user_interrupt and !host.stopRequested()) app.abort.reset();
     }

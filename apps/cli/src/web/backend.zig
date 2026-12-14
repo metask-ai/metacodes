@@ -1,10 +1,3 @@
-//! WebBackend —— UiBackend + UiRequester 的 web 实现(阶段:WsBackend 蓝图落地)。
-//!
-//! 这是 UI 解耦协议的**第一个进程外形态消费者**:emit 把 CoreEvent 序列化成 JSON
-//! 落 EventJournal(SSE 连接重放/推送);UiRequester 把 UiRequest 序列化进 journal,
-//! 阻塞等浏览器 POST /respond 回填 UiResponse。agent_loop/core 零改动——协议合不合理,
-//! 这个文件写不写得顺就是答案。
-//!
 //! journal 行:本宿主写进 journal 的每一行都是 core/protocol/wire.zig 的 v1 行(带 "v" 与
 //! "type"),与 SessionHost 及任何进程外 Host 收到的同一语法(doc/WIRE_PROTOCOL.md):
 //!   {"v":1,"type":"<CoreEvent tag>","run_id":N,"data":...}         — Run 内 emit
@@ -25,24 +18,16 @@
 //! again after a restart, is refused as stale instead of answering a newer
 //! request that took the same number.
 //!
-//! 能力声明(doc/WIRE_PROTOCOL.md §2):前端 POST /capabilities 的帧经 declareCapabilities
-//! 装进 `capabilities` 槽,并把 capabilities_accepted 行落 journal。之后 requester 先路由:
-//! 声明里没有的 kind 不通告,落 ui_request_unavailable 行并立即返 .unavailable。未声明 =
-//! 照旧全部通告。
-//!
 //! 线程性:emit 可能在 agent_loop 线程或工具线程被调(协议契约)——allocator **必须
 //! 线程安全**(production 传 std.heap.c_allocator;单测 std.testing.allocator 自带锁)。
 //! requester 由 agent_loop 线程同步阻塞调用;respond() 由 HTTP 连接线程调——pending
 //! 槽用 pthread mutex+cond 交接。
-//!
-//! 中断:web 前端 POST /interrupt 直接打 AbortSignal(原子,与 TUI watcher 同通道);
-//! poll 恒 null(生产路径无人消费 poll,与 TuiBackend 现状一致)。
 
 const std = @import("std");
+const sdk = @import("agentcore-sdk");
+const model_error = @import("metacodes-internal").api.model_error;
 const sync = @import("platform").sync;
-const ui_backend = @import("metacodes-internal").core.protocol.ui_backend;
 const ui_event = @import("metacodes-internal").core.protocol.ui_event;
-pub const ui_request = @import("metacodes-internal").core.protocol.ui_request;
 const abort_mod = @import("metacodes-base").util.abort;
 const usage_mod = @import("metacodes-base").util.usage;
 const journal_mod = @import("metacodes-base").util.event_journal;
@@ -50,17 +35,12 @@ const log = @import("metacodes-base").util.log;
 const util_time = @import("metacodes-base").util.time;
 const wire = @import("metacodes-base").wire_v1;
 const event_wire = @import("metacodes-internal").core.protocol.wire;
-const frontend_capabilities = @import("metacodes-internal").core.protocol.frontend_capabilities;
 
 const CoreEvent = ui_event.CoreEvent;
-const UiEvent = ui_event.UiEvent;
-const UiBackend = ui_backend.UiBackend;
-const SessionId = ui_backend.SessionId;
-const UiRequest = ui_request.UiRequest;
-const UiResponse = ui_request.UiResponse;
-const RequestOutcome = ui_request.RequestOutcome;
-const UiRequester = ui_request.UiRequester;
-pub const PermissionChoice = ui_request.PermissionChoice;
+const UiRequest = wire.UiRequest;
+const UiResponse = wire.UiResponse;
+pub const RequestOutcome = enum { answered, unrenderable };
+pub const PermissionChoice = wire.PermissionChoice;
 const EventJournal = journal_mod.EventJournal;
 
 /// The last UI request id this process handed out, on any WebBackend.
@@ -86,15 +66,28 @@ fn nextRequestId() u64 {
     }
 }
 
+fn modelErrorView(failure: sdk.protocol.ModelError) model_error.Detail.View {
+    const View = model_error.Detail.View;
+    return .{
+        .category = std.meta.stringToEnum(@FieldType(View, "category"), @tagName(failure.category)) orelse .unknown,
+        .code = failure.code,
+        .type = failure.type,
+        .message = failure.message,
+        .http_status = failure.http_status,
+        .request_id = failure.request_id,
+        .retry = std.meta.stringToEnum(@FieldType(View, "retry"), @tagName(failure.retry)) orelse .unknown,
+        .retry_after_ms = failure.retry_after_ms,
+        .attempts = failure.attempts,
+        .truncated = failure.truncated,
+    };
+}
+
 pub const WebBackend = struct {
     /// 必须线程安全(见模块注释)。
     allocator: std.mem.Allocator,
     journal: *EventJournal,
     /// requester 等待响应期间感知用户中断(POST /interrupt)。null = 不感知(单测)。
     abort: ?*const abort_mod.AbortSignal = null,
-    /// usage 事件累计目标(/state 的 token/cost 数据源)。backend 负责累计是全仓惯例
-    /// (对齐 WriterBackend.initNullWithUsage/TUI statusline)。emit 单线程消费 usage
-    /// 事件(agent_loop 线程),无锁累加与 TUI 同契约。
     usage_totals: ?*usage_mod.UsageTotals = null,
 
     // ── pending UI request 槽(一次一个:agent_loop 单线程同步问答;subagent 无 requester)──
@@ -106,7 +99,7 @@ pub const WebBackend = struct {
     response_json: ?[]u8 = null,
 
     /// 前端声明的能力(POST /capabilities);空 = 未声明,全部通告。
-    capabilities: frontend_capabilities.Slot = .{},
+    capabilities: ?wire.Accepted = null,
 
     /// The Run in progress, 0 between Runs. Set and cleared by the driver
     /// (`beginRun`/`endRun`); read by `emit` on any thread, so every kernel
@@ -123,8 +116,8 @@ pub const WebBackend = struct {
         self.lock();
         if (self.response_json) |r| self.allocator.free(r);
         self.response_json = null;
+        self.clearCapabilities();
         self.unlock();
-        self.capabilities.deinit(self.allocator);
     }
 
     fn lock(self: *WebBackend) void {
@@ -134,12 +127,12 @@ pub const WebBackend = struct {
         _ = self.mutex.unlock();
     }
 
-    pub fn backend(self: *WebBackend) UiBackend {
-        return .{ .ctx = @ptrCast(self), .emit = emitThunk, .poll = pollThunk };
-    }
-
-    pub fn requester(self: *WebBackend) UiRequester {
-        return .{ .ctx = @ptrCast(self), .requestFn = &requestThunk };
+    fn clearCapabilities(self: *WebBackend) void {
+        if (self.capabilities) |*installed| {
+            installed.declaration.deinit();
+            self.allocator.free(installed.line);
+            self.capabilities = null;
+        }
     }
 
     /// 当前挂起请求 id(0 = 无)。GET /state 用,浏览器重连后可据此判断对话框还有效。
@@ -159,15 +152,20 @@ pub const WebBackend = struct {
             self.allocator.free(accepted.line);
         }
         const reply = try self.allocator.dupe(u8, accepted.line);
-        errdefer self.allocator.free(reply);
-        try self.capabilities.install(self.allocator, accepted.declaration, accepted.line);
+        self.lock();
+        defer self.unlock();
+        self.clearCapabilities();
+        self.capabilities = accepted;
         self.journal.append(reply);
         return reply;
     }
 
     /// GET /state:当前生效的 capabilities_accepted 行(owned by allocator),未声明 → null。
     pub fn acceptedCapabilities(self: *WebBackend, allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
-        return self.capabilities.acceptedLine(allocator);
+        self.lock();
+        defer self.unlock();
+        const current = self.capabilities orelse return null;
+        return try allocator.dupe(u8, current.line);
     }
 
     // ── Runs and host lines (driver thread) ───────────────────────────────
@@ -178,7 +176,7 @@ pub const WebBackend = struct {
     pub const RunEnd = struct {
         stop_reason: ?[]const u8 = null,
         error_name: ?[]const u8 = null,
-        model_error: ?@import("metacodes-internal").api.model_error.Detail.View = null,
+        model_error: ?sdk.protocol.ModelError = null,
     };
 
     /// Driver thread: starts the next Run (1, 2, … per session, as
@@ -215,7 +213,7 @@ pub const WebBackend = struct {
             .run_id = run_id,
             .stop_reason = end.stop_reason,
             .error_name = end.error_name,
-            .model_error = end.model_error,
+            .model_error = if (end.model_error) |failure| modelErrorView(failure) else null,
         } };
         if (self.appendLine(event_wire.writeHostEvent(self.allocator, done))) return;
         // The notification matters more than its detail.
@@ -250,36 +248,15 @@ pub const WebBackend = struct {
         return true;
     }
 
-    // ── UiBackend:emit / poll ──────────────────────────────────────────────
-
-    fn emitThunk(ctx: *anyopaque, _: SessionId, ev: CoreEvent) void {
-        const self: *WebBackend = @ptrCast(@alignCast(ctx));
-        if (ev == .usage) {
-            if (self.usage_totals) |u| u.apply(ev.usage);
-        }
-        self.journalEvent(ev);
-    }
-
-    fn pollThunk(_: *anyopaque, _: SessionId) ?UiEvent {
-        return null; // 中断走 AbortSignal(POST /interrupt),不经 poll
-    }
-
-    // ── UiRequester:同步阻塞问浏览器 ────────────────────────────────────────
-
-    fn requestThunk(
-        state: *anyopaque,
-        _: SessionId,
-        allocator: std.mem.Allocator,
-        req: *const UiRequest,
-        out: *UiResponse,
-    ) anyerror!RequestOutcome {
-        const self: *WebBackend = @ptrCast(@alignCast(state));
-
+    pub fn request(self: *WebBackend, allocator: std.mem.Allocator, req: *const UiRequest, out: *UiResponse) !RequestOutcome {
         // 前端声明过、且不含这个 kind → 不通告、不占 id,立即 unrenderable(工具按语义兜底,
         // 给模型的文字说明是前端渲染不了)。
-        switch (self.capabilities.route(req)) {
+        self.lock();
+        const declared = if (self.capabilities) |*frame| &frame.declaration.capabilities else null;
+        switch (wire.frontend_capabilities.route(declared, req)) {
             .deliver => {},
             .unavailable => |reason| {
+                self.unlock();
                 if (wire.writeRequestUnavailable(self.allocator, req, reason)) |line| {
                     defer self.allocator.free(line);
                     self.journal.append(line);
@@ -289,7 +266,6 @@ pub const WebBackend = struct {
         }
 
         // 注册挂起槽(先注册再 append:浏览器看到 ui_request 时 respond 一定有槽可回填)
-        self.lock();
         const id = nextRequestId();
         self.pending_id = id;
         if (self.response_json) |old| {
@@ -350,10 +326,6 @@ pub const WebBackend = struct {
         return .answered;
     }
 
-    pub fn request(self: *WebBackend, allocator: std.mem.Allocator, req: *const UiRequest, out: *UiResponse) anyerror!RequestOutcome {
-        return requestThunk(@ptrCast(self), std.mem.zeroes(SessionId), allocator, req, out);
-    }
-
     pub fn isAborted(self: *WebBackend) bool {
         self.lock();
         defer self.unlock();
@@ -402,9 +374,8 @@ test "emit 把 CoreEvent 以 wire v1 行落 journal" {
     defer j.deinit();
     var wb = WebBackend.init(testing.allocator, &j);
     defer wb.deinit();
-    const be = wb.backend();
-    be.emitEvent(SessionId.single, .{ .text_chunk = "hello web" });
-    be.emitEvent(SessionId.single, .stream_done);
+    wb.journalEvent(.{ .text_chunk = "hello web" });
+    wb.journalEvent(.stream_done);
     const batch = (try j.waitSince(testing.allocator, 0, 10)).?;
     defer {
         for (batch) |l| testing.allocator.free(l);
@@ -421,14 +392,13 @@ test "#444 a Run's kernel events carry its run_id, none between Runs; run_done e
     defer j.deinit();
     var wb = WebBackend.init(testing.allocator, &j);
     defer wb.deinit();
-    const be = wb.backend();
-    be.emitEvent(SessionId.single, .stream_done);
+    wb.journalEvent(.stream_done);
     const first = wb.beginRun();
     try testing.expectEqual(@as(u64, 1), first);
     wb.journalHost(.{ .user_message = .{ .run_id = first, .text = "hi" } });
-    be.emitEvent(SessionId.single, .{ .text_chunk = "on it" });
+    wb.journalEvent(.{ .text_chunk = "on it" });
     wb.endRun(.{ .stop_reason = "end_turn" });
-    be.emitEvent(SessionId.single, .stream_done);
+    wb.journalEvent(.stream_done);
     try testing.expectEqual(@as(u64, 2), wb.beginRun());
     wb.endRun(.{ .error_name = "RunControlUnavailable" });
     try testing.expectEqual(@as(u64, 0), wb.runId());
@@ -472,10 +442,9 @@ test "requester: permission 请求经 journal 通告,respond 回填 → answered
     const t = try std.Thread.spawn(.{}, Responder.run, .{ &wb, &j });
     defer t.join();
 
-    const r = wb.requester();
     const req = UiRequest{ .permission = .{ .tool = "Bash", .args = "{\"command\":\"ls\"}" } };
     var resp: UiResponse = undefined;
-    const outcome = try r.request(SessionId.single, testing.allocator, &req, &resp);
+    const outcome = try wb.request(testing.allocator, &req, &resp);
     try testing.expectEqual(RequestOutcome.answered, outcome);
     try testing.expectEqual(PermissionChoice.allow_always, resp.permission);
     try testing.expectEqual(@as(u64, 0), wb.pendingId()); // 槽已清
@@ -515,7 +484,7 @@ test "#446 requester: the answer's approver is recorded on ui_request_closed; an
         defer t.join();
         const req = UiRequest{ .permission = .{ .tool = "Bash", .args = "{}" } };
         var resp: UiResponse = undefined;
-        try testing.expectEqual(RequestOutcome.answered, try wb.requester().request(SessionId.single, testing.allocator, &req, &resp));
+        try testing.expectEqual(RequestOutcome.answered, try wb.request(testing.allocator, &req, &resp));
         try testing.expectEqual(case.choice, resp.permission);
         const all = (try j.waitSince(testing.allocator, 0, 10)).?;
         defer {
@@ -537,11 +506,10 @@ test "requester: abort 中断等待 → permission 安全 deny + cancelled 事�
     wb.abort = &sig;
     sig.abort(.user_ctrl_c); // 预先中断:request 应立刻走取消路径
 
-    const r = wb.requester();
     const req = UiRequest{ .permission = .{ .tool = "Bash", .args = "{}" } };
     var resp: UiResponse = undefined;
     // Denied as cancelled (#463), not as the user's deny_once answer.
-    try testing.expectError(error.UiRequestCancelled, r.request(SessionId.single, testing.allocator, &req, &resp));
+    try testing.expectError(error.UiRequestCancelled, wb.request(testing.allocator, &req, &resp));
 
     const all = (try j.waitSince(testing.allocator, 0, 10)).?;
     defer {
@@ -560,11 +528,10 @@ test "requester: ask_question 答案数须与问题数一致;abort 时报 InputA
     wb.abort = &sig;
     sig.abort(.user_ctrl_c);
 
-    const r = wb.requester();
-    const qs = [_]ui_request.AskQuestion{.{ .question = "q?", .header = "H", .multi = false, .options = &.{} }};
+    const qs = [_]wire.AskQuestion{.{ .question = "q?", .header = "H", .multi = false, .options = &.{} }};
     const req = UiRequest{ .ask_question = &qs };
     var resp: UiResponse = undefined;
-    try testing.expectError(error.InputAborted, r.request(SessionId.single, testing.allocator, &req, &resp));
+    try testing.expectError(error.InputAborted, wb.request(testing.allocator, &req, &resp));
 }
 
 test "respond: id 不匹配拒绝(stale 对话框防回填)" {
@@ -615,7 +582,7 @@ test "requester: 与中断赛跑的应答作废,按取消处理并记 cancelled"
     defer t.join();
     const req = UiRequest{ .permission = .{ .tool = "Bash", .args = "{}" } };
     var resp: UiResponse = undefined;
-    try testing.expectError(error.UiRequestCancelled, wb.requester().request(SessionId.single, testing.allocator, &req, &resp));
+    try testing.expectError(error.UiRequestCancelled, wb.request(testing.allocator, &req, &resp));
     const all = (try j.waitSince(testing.allocator, 0, 10)).?;
     defer {
         for (all) |l| testing.allocator.free(l);
@@ -641,7 +608,7 @@ test "requester: 读不懂的应答按取消处理,记 malformed 而非 answered
     defer t.join();
     const req = UiRequest{ .permission = .{ .tool = "Bash", .args = "{}" } };
     var resp: UiResponse = undefined;
-    try testing.expectError(error.UiAnswerUnreadable, wb.requester().request(SessionId.single, testing.allocator, &req, &resp));
+    try testing.expectError(error.UiAnswerUnreadable, wb.request(testing.allocator, &req, &resp));
     const all = (try j.waitSince(testing.allocator, 0, 10)).?;
     defer {
         for (all) |l| testing.allocator.free(l);
@@ -667,7 +634,7 @@ test "#446 requester: an unreadable answer closes malformed under its approver" 
     defer t.join();
     const req = UiRequest{ .permission = .{ .tool = "Bash", .args = "{}" } };
     var resp: UiResponse = undefined;
-    try testing.expectError(error.UiAnswerUnreadable, wb.requester().request(SessionId.single, testing.allocator, &req, &resp));
+    try testing.expectError(error.UiAnswerUnreadable, wb.request(testing.allocator, &req, &resp));
     const all = (try j.waitSince(testing.allocator, 0, 10)).?;
     defer {
         for (all) |l| testing.allocator.free(l);
@@ -708,7 +675,7 @@ test "request ids are never reused: after a restart, an answer to the earlier re
         defer t.join();
         const req = UiRequest{ .permission = .{ .tool = "Write", .args = "{\"file_path\":\"a.txt\",\"content\":\"a\"}" } };
         var resp: UiResponse = undefined;
-        try testing.expectEqual(RequestOutcome.answered, try earlier.requester().request(SessionId.single, testing.allocator, &req, &resp));
+        try testing.expectEqual(RequestOutcome.answered, try earlier.request(testing.allocator, &req, &resp));
         try testing.expectEqual(PermissionChoice.allow_once, resp.permission);
         const lines = (try j1.waitSince(testing.allocator, 0, 10)).?;
         defer {
@@ -739,7 +706,7 @@ test "request ids are never reused: after a restart, an answer to the earlier re
     const t = try std.Thread.spawn(.{}, Redelivery.run, .{ &redelivery, &restored, &j2, earlier_id });
     const req = UiRequest{ .permission = .{ .tool = "Write", .args = "{\"file_path\":\"c.txt\",\"content\":\"c\"}" } };
     var resp: UiResponse = undefined;
-    const outcome = restored.requester().request(SessionId.single, testing.allocator, &req, &resp);
+    const outcome = restored.request(testing.allocator, &req, &resp);
     t.join();
 
     try testing.expect(!redelivery.stale_applied);
