@@ -60,6 +60,7 @@ pub const task_panel = @import("task_panel.zig");
 const tui_backend_mod = @import("tui/tui_backend.zig");
 const terminal_title = @import("tui/terminal_title.zig");
 const goal_mod = @import("metacodes-internal").core.goal;
+const ReasoningEffort = @import("metacodes-base").util.reasoning_effort.ReasoningEffort;
 const types_mod = @import("metacodes-internal").types;
 const util_time = @import("metacodes-base").util.time;
 const model_command = @import("model_command.zig");
@@ -321,6 +322,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
 
         // tty:输入框(含状态/footer)由 readLineRaw 内的 RenderRegion 自画(钉底)。
         // 非 tty:保留裸 "> " prompt 供 pipe 模式可读。
+        var pending_effort: ModelsPickerEffort = .none;
         const has_queued = queued_count > 0;
         if (!tty and !has_queued) cmd_output.print("> ", .{});
 
@@ -336,7 +338,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         } else if (lead_reports.items.len > 0)
             lead_reports.toOwnedSlice(allocator) catch continue
         else if (tty)
-            readLineRaw(stdin_fd, allocator, &history, app, &tui_region.?, &unsent_draft, .{ .frontend = &frontend, .team = &teamwork_session }) catch |err| switch (err) {
+            readLineRaw(stdin_fd, allocator, &history, app, &tui_region.?, &unsent_draft, .{ .frontend = &frontend, .team = &teamwork_session, .effort = &pending_effort }) catch |err| switch (err) {
                 // The double-press exits leave quietly, as Claude Code does;
                 // only `/exit` says goodbye.
                 error.Eof, error.ExitRequested, error.TerminateRequested => break,
@@ -598,10 +600,10 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 .model => {
                     const rest = command.args;
                     if (rest.len == 0) {
-                        app.pending_overlay = .model_picker;
+                        if (turn_host.region) |region| region.ui.pending_overlay = .model_picker;
                         continue;
                     }
-                    try handleModel(app, allocator, rest);
+                    try handleModel(app, allocator, rest, &pending_effort);
                     continue;
                 },
                 // issue #16:transcript 查看器从 Ctrl+O 移到 Ctrl+X Ctrl+O,`/transcript`
@@ -611,7 +613,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 // 与 CLI 阻塞终端一样。
                 .login => {
                     const rest = command.args;
-                    if (shaped) try handleLoginDialog(app, rest) else try handleLogin(app, allocator, rest);
+                    if (shaped) try handleLoginDialog(app, turn_host.region.?, rest) else try handleLogin(app, allocator, rest);
                     continue;
                 },
                 // #485: `/logout` signs out of Metask (both sign-ins) and moves the
@@ -634,7 +636,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .transcript => {
-                    app.pending_overlay = .transcript;
+                    if (turn_host.region) |region| region.ui.pending_overlay = .transcript;
                     continue;
                 },
                 // /effort [level] —— 无参显示当前 reasoning_effort 与当前路由可选的档位;有参切换(只收路由声明的档位)
@@ -1814,22 +1816,6 @@ fn insertStartupText(
     return if (startup.dropped) startup_text_cut else null;
 }
 
-fn openRouterTick(app: *app_mod.App, region: *render_region_mod.RenderRegion) bool {
-    const change = app.takeOpenRouterRefresh(util_time.nowMs());
-    if (!region.pickerOpen()) return false;
-    if (change.listed) {
-        picker_host.relist(app, &region.ui, .of(region));
-        return true;
-    }
-    return picker_host.renote(app, &region.ui, .of(region));
-}
-
-fn metaskListTick(app: *app_mod.App, region: *render_region_mod.RenderRegion) bool {
-    if (!app.takeMetaskSessionList()) return false;
-    if (region.pickerOpen()) picker_host.relist(app, &region.ui, .of(region));
-    return true;
-}
-
 /// What the footer's MCP notice depends on, packed: a change means redraw.
 fn mcpFooterKey(app: *const app_mod.App, region: *render_region_mod.RenderRegion) u64 {
     const status = region.mcpSnapshot(app);
@@ -1909,16 +1895,16 @@ fn printAbandonedNotice(host: *const TurnHost) void {
 
 fn leaveGenerationRegion(app: *app_mod.App, region: *render_region_mod.RenderRegion) void {
     if (!region.isGenerating()) return;
-    if (region.pickerOpen()) app.pending_overlay = .model_picker_kept;
+    if (region.pickerOpen()) region.ui.pending_overlay = .model_picker_kept;
     region.leaveGenerating(app);
 }
 
 /// End the input phase of the shared region (idempotent). Everything the read
 /// opened closes with it (#330); a picker still open is handed to the next
 /// phase the same way a reply hands it off.
-fn endInputRegion(app: *app_mod.App, region: *render_region_mod.RenderRegion) void {
+fn endInputRegion(region: *render_region_mod.RenderRegion) void {
     if (region.ui.phase != .input) return;
-    if (region.pickerOpen()) app.pending_overlay = .model_picker_kept;
+    if (region.pickerOpen()) region.ui.pending_overlay = .model_picker_kept;
     region.endInput();
 }
 
@@ -2201,7 +2187,7 @@ fn readLineRaw(
     app: *app_mod.App,
     region: *render_region_mod.RenderRegion,
     unsent_draft: *?input.LineEditor,
-    idle: ?struct { frontend: *foreground.Frontend, team: *teamwork.Session },
+    idle: ?struct { frontend: *foreground.Frontend, team: *teamwork.Session, effort: *ModelsPickerEffort },
 ) ![]u8 {
     const idle_session = if (idle) |context| context.frontend.session() else null;
     const orig = enterTurnRaw(fd, unsent_draft) orelse {
@@ -2231,24 +2217,18 @@ fn readLineRaw(
     resize_wake.discard();
     resize_wake.install();
     defer {
-        endInputRegion(app, region);
+        endInputRegion(region);
         region.clear();
         region.emitTerminal("\x1b[?25h"); // 确保光标可见
     }
-    // issue #16:`/model`、`/models`、`/transcript` 在命令层被处理,那时输入读取
-    // 已经返回、固定区不存在。请求停在 app.pending_overlay,由下一次读取兑现。
-    switch (app.pending_overlay) {
+    const pending = region.ui.pending_overlay;
+    region.ui.pending_overlay = .none;
+    switch (pending) {
         .none => {},
-        .model_picker => {
-            app.pending_overlay = .none;
-            picker_host.open(app, &region.ui, .of(region));
-        },
-        .model_picker_kept => {
-            app.pending_overlay = .none;
-            picker_host.keep(app, &region.ui, .of(region));
-        },
+        .model_picker => picker_host.open(app, &region.ui, .of(region)),
+        .model_picker_kept => picker_host.keep(app, &region.ui, .of(region)),
+        .after_login => |models| picker_host.openAfterLogin(app, &region.ui, .of(region), models == .free),
         .transcript => {
-            app.pending_overlay = .none;
             const sz0 = tui_term_root.getSize(fd);
             const rows0: usize = if (sz0) |sz| sz.rows else 24;
             region.clear();
@@ -2276,7 +2256,7 @@ fn readLineRaw(
     const redraw = struct {
         fn call(r: *render_region_mod.RenderRegion, ed: *input.LineEditor, a: *app_mod.App) void {
             const key_menu = r.modelsMenuOpen(ed.view());
-            if (!key_menu) a.models_picker_key_index = null;
+            if (!key_menu) r.ui.phase.input.models_menu = .keys;
             // The key menu draws the account's key list, loaded on first sight.
             if (key_menu) a.ensureApiKeyCatalog();
             r.setInput(ed.view(), ed.cursor);
@@ -2329,10 +2309,7 @@ fn readLineRaw(
                     mcp_footer_seen = key;
                     redraw(region, &editor, app);
                 }
-                if (openRouterTick(app, region)) redraw(region, &editor, app);
-                if (app.takeApiKeyCatalog()) redraw(region, &editor, app);
-                if (app.takeModelsRefresh()) redraw(region, &editor, app);
-                if (metaskListTick(app, region)) redraw(region, &editor, app);
+                if (picker_host.pollCatalogs(app, &region.ui, .of(region))) redraw(region, &editor, app);
                 if (idle) |context| context.team.poll(context.frontend);
                 if (region.teamworkChanged()) redraw(region, &editor, app);
             }
@@ -2494,61 +2471,60 @@ fn readLineRaw(
                     // Every entry is selectable: the menu draws a window around
                     // the selection (`complete.menuWindow`), so the selection
                     // ranges over the whole list, not over its first page.
-                    const n = if (app.models_picker_key_index == null)
-                        app.api_key_catalog.entries.items.len
-                    else if (app.models_picker_model_index == null)
-                        app.api_client.catalog.entries.items.len
-                    else
-                        reasoningOptionCount(app);
+                    const n = switch (region.ui.phase.input.models_menu) {
+                        .keys => app.api_key_catalog.entries.items.len,
+                        .models => app.api_client.catalog.entries.items.len,
+                        .reasoning => |index| reasoningOptionCount(app, index),
+                    };
                     region.ui.phase.input.slash_sel = complete.menuMove(n, region.ui.phase.input.slash_sel, eff.menu_step, complete.MODEL_MENU_MAX_ROWS);
                     redraw(region, &editor, app);
                     continue;
                 },
                 .models_select => {
-                    if (app.models_picker_key_index == null) {
+                    const menu = &region.ui.phase.input.models_menu;
+                    if (menu.* == .keys) {
                         const keys = app.api_key_catalog.entries.items;
                         if (keys.len == 0) {
                             redraw(region, &editor, app);
                             continue;
                         }
                         const idx = @min(region.ui.phase.input.slash_sel, keys.len - 1);
-                        app.selectApiKeyForModels(idx) catch |err| {
+                        if (app.selectApiKeyForModels(idx)) |_| {
+                            menu.* = .models;
+                        } else |err| {
                             region.clear();
                             region.emitTerminalFmt("\x1b[31m/model key selection failed: {s}\x1b[0m\n", .{@errorName(err)});
-                        };
-                        app.models_picker_model_index = null;
-                        app.models_picker_chosen_effort = .none;
+                        }
                         region.ui.phase.input.slash_sel = 0;
                         redraw(region, &editor, app);
                         continue;
                     }
 
-                    if (app.models_picker_model_index == null) {
+                    if (menu.* == .models) {
                         const entries = app.api_client.catalog.entries.items;
                         if (entries.len == 0) {
                             redraw(region, &editor, app);
                             continue;
                         }
                         const idx = @min(region.ui.phase.input.slash_sel, entries.len - 1);
-                        app.models_picker_model_index = idx;
+                        menu.* = .{ .reasoning = idx };
                         region.ui.phase.input.slash_sel = 0;
                         redraw(region, &editor, app);
                         continue;
                     }
 
                     const entries = app.api_client.catalog.entries.items;
-                    const model_idx = app.models_picker_model_index.?;
+                    const model_idx = menu.reasoning;
                     if (entries.len == 0 or model_idx >= entries.len) {
                         redraw(region, &editor, app);
                         continue;
                     }
-                    stageModelsPickerEffort(app, model_idx, region.ui.phase.input.slash_sel);
+                    if (idle) |context| context.effort.* = modelsPickerEffort(app, model_idx, region.ui.phase.input.slash_sel);
                     const line = try std.fmt.allocPrint(allocator, "/model use {s}", .{entries[model_idx].model_id});
                     defer allocator.free(line);
                     try editor.setLine(line);
                     region.ui.phase.input.slash_sel = 0;
-                    app.models_picker_key_index = null;
-                    app.models_picker_model_index = null;
+                    menu.* = .keys;
                     region.setInput("", 0);
                     region.clear();
                     echoUserSubmission(editor.view(), region);
@@ -3047,7 +3023,7 @@ fn handleEffort(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
         cmd_output.print("reasoning effort set to default\n", .{});
         return;
     }
-    const effort = types_mod.ReasoningEffort.parse(rest) orelse {
+    const effort = ReasoningEffort.parse(rest) orelse {
         cmd_output.print("\x1b[31minvalid effort '{s}'\x1b[0m\n", .{rest});
         printEffortChoices(levels orelse .initFull());
         return;
@@ -3068,7 +3044,7 @@ fn handleEffort(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
     cmd_output.print("reasoning effort set to {s}\n", .{@tagName(effort)});
 }
 
-fn printEffortChoices(levels: std.EnumSet(types_mod.ReasoningEffort)) void {
+fn printEffortChoices(levels: std.EnumSet(ReasoningEffort)) void {
     if (levels.count() == 0) {
         cmd_output.print("The current model takes no reasoning level to choose.\n", .{});
         return;
@@ -3083,9 +3059,9 @@ fn printEffortChoices(levels: std.EnumSet(types_mod.ReasoningEffort)) void {
     cmd_output.print("Usage: /effort <{s}>\n", .{w.buffered()});
 }
 
-pub fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
-    const pending_effort = app.models_picker_chosen_effort;
-    app.models_picker_chosen_effort = .none;
+pub fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8, staged: *ModelsPickerEffort) !void {
+    const pending_effort = staged.*;
+    staged.* = .none;
     switch (model_command.parseQuery(rest)) {
         .help => {
             printModelHelp();
@@ -3107,17 +3083,7 @@ pub fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
             // another region — and it refuses to guess between them.
             switch (picker_host.useSelector(app, resolved)) {
                 .switched => {
-                    switch (pending_effort) {
-                        .none => {},
-                        .clear => {
-                            app.clearReasoningEffort();
-                            app.persistLoginSelection();
-                        },
-                        .set => |effort| {
-                            try app.setReasoningEffort(effort);
-                            app.persistLoginSelection();
-                        },
-                    }
+                    try pending_effort.apply(app);
                     cmd_output.print("switched to \x1b[36m{s}\x1b[0m", .{app.activeModel()});
                     if (app.config.reasoning_effort) |effort| cmd_output.print(" reasoning={s}", .{app.api_client.catalog.effortLabelFor(app.activeModel(), effort)});
                     cmd_output.print(" (max_output={d})\n", .{app.provider().maxTokens()});
@@ -3501,7 +3467,7 @@ fn saveSkillOverrides(app: *app_mod.App, arena: std.mem.Allocator, dialog: *cons
 /// `/login` in the TUI: a provider picker, then the sign-in in the kernel so
 /// Esc can end it (Claude Code's Login dialog). `/login <provider>` starts
 /// that provider's sign-in directly. Flags as in the CLI.
-fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
+fn handleLoginDialog(app: *app_mod.App, region: *render_region_mod.RenderRegion, rest: []const u8) !void {
     const th = session_theme.theme;
     var named: ?[]const u8 = null;
     var reauth = false;
@@ -3588,7 +3554,7 @@ fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
             if (chosen.key_grant != null) {
                 // A key pasted for a provider whose site describes keys
                 // (OpenRouter): what it said, and what a sign-in's key says.
-                printKeyGrantSignedIn(app, chosen, previous, .background);
+                printKeyGrantSignedIn(app, chosen, previous, .{ .background = region });
             } else if (dialog.outcome == .key_stored) {
                 cmd_output.print("Stored the key for {s} · /model to choose a model\n", .{label});
                 // A key variable in the shell or `.env` is read before the
@@ -3600,11 +3566,6 @@ fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
             } else {
                 cmd_output.print("Signed in to {s} · /model to choose a model\n", .{label});
             }
-            // A route on this provider may have been unusable for want of a
-            // credential; the picker catalog is rebuilt so it reflects the login.
-            app.refreshModelListing() catch |err| {
-                cmd_output.print("{s}The model list did not refresh ({s}); /providers refresh retries{s}\n", .{ th.warn, @errorName(err), th.reset });
-            };
             // A session on this provider sends what was just stored (#566).
             _ = app.adoptProviderLogin(chosen.id);
         },
@@ -3689,7 +3650,7 @@ fn reapParkedLogins() void {
     };
 }
 
-const ListingFetch = enum { background, now };
+const ListingFetch = union(enum) { background: *render_region_mod.RenderRegion, now };
 
 /// After a key grant (OpenRouter) stored a key: what the provider said about
 /// it, an account without credits, the key a previous sign-in left behind,
@@ -3717,18 +3678,15 @@ fn printKeyGrantSignedIn(app: *app_mod.App, provider: sign_in.Provider, previous
     }
     // The account's own models, so /model lists them.
     switch (fetch) {
-        .background => app.startOpenRouterRefresh(true) catch |err| {
-            @import("metacodes-base").util.log.debug("catalog", "OpenRouter listing not fetched in the background ({s}); fetching now", .{@errorName(err)});
-            fetchListingNow(app, provider.label);
+        .background => |region| {
+            region.ui.pending_overlay = .{ .after_login = if (meta.free_tier orelse false) .free else .all };
+            app.startOpenRouterRefresh(true) catch |err| {
+                @import("metacodes-base").util.log.debug("catalog", "OpenRouter listing not fetched in the background ({s}); fetching now", .{@errorName(err)});
+                fetchListingNow(app, provider.label);
+            };
         },
         .now => fetchListingNow(app, provider.label),
     }
-    // Signed in: on to choosing the model, as `/login` goes on for Metask.
-    // The picker opens applying it from now on, so the next start uses it
-    // too; on the free models when the account has no credits, the only ones
-    // that answer then.
-    app.pending_overlay = .model_picker;
-    app.pending_picker_preset = app_mod.PickerPreset.withFilter(.global, if (meta.free_tier orelse false) ":free" else "");
 }
 
 fn fetchListingNow(app: *app_mod.App, label: []const u8) void {
@@ -4130,11 +4088,6 @@ fn handleLogin(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
     } else {
         cmd_output.print("Signed in to {s} · /model to choose a model\n", .{provider.id});
     }
-    // A route on this provider may have been unusable for want of a
-    // credential; the picker catalog is rebuilt so it reflects the login.
-    app.refreshModelListing() catch |err| {
-        cmd_output.print("\x1b[33mThe model list did not refresh ({s}); /providers refresh retries\x1b[0m\n", .{@errorName(err)});
-    };
     // A session on this provider sends what was just stored (#566).
     _ = app.adoptProviderLogin(provider.id);
     if (provider.isMetask() and app.adoptMetaskLogin() == .other_gateway) {
@@ -4304,19 +4257,32 @@ fn printModelHelp() void {
     , .{});
 }
 
-pub fn stageModelsPickerEffort(app: *app_mod.App, model_idx: usize, effort_sel: usize) void {
+pub const ModelsPickerEffort = union(enum) {
+    none,
+    clear,
+    set: ReasoningEffort,
+    fn apply(self: ModelsPickerEffort, app: *app_mod.App) !void {
+        switch (self) {
+            .none => return,
+            .clear => app.clearReasoningEffort(),
+            .set => |effort| try app.setReasoningEffort(effort),
+        }
+        app.persistLoginSelection();
+    }
+};
+
+pub fn modelsPickerEffort(app: *const app_mod.App, model_idx: usize, effort_sel: usize) ModelsPickerEffort {
     const entries = app.api_client.catalog.entries.items;
-    if (model_idx >= entries.len) return;
+    if (model_idx >= entries.len) return .none;
     const choices = entries[model_idx].menuReasoningChoices();
     const items = choices.slice();
-    app.models_picker_chosen_effort = if (items[@min(effort_sel, items.len - 1)].effort) |effort|
+    return if (items[@min(effort_sel, items.len - 1)].effort) |effort|
         .{ .set = effort }
     else
         .clear;
 }
 
-fn reasoningOptionCount(app: *const app_mod.App) usize {
-    const idx = app.models_picker_model_index orelse return 0;
+fn reasoningOptionCount(app: *const app_mod.App, idx: usize) usize {
     if (idx >= app.api_client.catalog.entries.items.len) return 0;
     return app.api_client.catalog.entries.items[idx].menuReasoningChoices().len;
 }
@@ -4325,7 +4291,7 @@ fn switchModel(
     app: *app_mod.App,
     allocator: std.mem.Allocator,
     model: []const u8,
-    pending_effort: app_mod.ModelsPickerEffort,
+    pending_effort: ModelsPickerEffort,
 ) !bool {
     var svc = session_service.SessionService.init(app);
     const o = svc.setResolvedModel(allocator, model) catch |err| {
@@ -4352,17 +4318,7 @@ fn switchModel(
         return false;
     }
 
-    switch (pending_effort) {
-        .none => {},
-        .clear => {
-            app.clearReasoningEffort();
-            app.persistLoginSelection();
-        },
-        .set => |effort| {
-            try app.setReasoningEffort(effort);
-            app.persistLoginSelection();
-        },
-    }
+    try pending_effort.apply(app);
 
     cmd_output.print("switched to \x1b[36m{s}\x1b[0m", .{app.activeModel()});
     if (app.config.reasoning_effort) |effort| cmd_output.print(" reasoning={s}", .{app.api_client.catalog.effortLabelFor(app.activeModel(), effort)});

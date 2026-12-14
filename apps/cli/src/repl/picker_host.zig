@@ -146,12 +146,25 @@ pub fn selection(commit: picker_mod.Commit) !app_mod.App.ModelCommit {
     return request;
 }
 
+pub fn liveSnapshot(app: *app_mod.App, allocator: std.mem.Allocator) !picker_catalog.Snapshot {
+    var listing = try app.listModelOffers();
+    defer listing.deinit(app.allocator);
+    return snapshotOf(allocator, &listing);
+}
+
 pub fn open(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
-    app.refreshModelListing() catch {};
+    openPicker(app, ui, guard, null);
+}
+
+pub fn openAfterLogin(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard, free: bool) void {
+    openPicker(app, ui, guard, if (free) ":free" else "");
+}
+
+fn openPicker(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard, login_filter: ?[]const u8) void {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&path_buf);
     const guide = app.credentialGuide(fixed.allocator()) catch app_mod.App.CredentialGuide{};
-    const snapshot = snapshotOf(ui.picker.allocator, &app.model_listing) catch null;
+    const snapshot = liveSnapshot(app, ui.picker.allocator) catch null;
     guard.lock();
     defer guard.unlock();
     ui.picker.publish(snapshot orelse .{}, true);
@@ -167,23 +180,36 @@ pub fn open(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
     ui.picker.page_rows = pageRowsFor(ui.rows);
     // A sign-in that goes on to choosing a model (`/login openrouter`) said
     // how; the user's own `/model` and Ctrl+O open as they always have.
-    if (app.pending_picker_preset) |preset| {
-        app.pending_picker_preset = null;
-        ui.picker.presetScope(named(picker_mod.Scope, preset.scope));
-        if (preset.filter_len > 0) ui.picker.presetFilter(preset.filter());
+    if (login_filter) |filter| {
+        ui.picker.presetScope(.global);
+        if (filter.len > 0) ui.picker.presetFilter(filter);
     }
     _ = ui.picker.setListNote(listNote(app, util_time.nowMs()));
     setOpen(ui, true);
 }
 
 pub fn keep(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
-    const snapshot = snapshotOf(ui.picker.allocator, &app.model_listing) catch null;
+    const snapshot = liveSnapshot(app, ui.picker.allocator) catch null;
     guard.lock();
     defer guard.unlock();
     if (snapshot) |fresh| ui.picker.publish(fresh, false) else ui.picker.markFailed();
     ui.picker.page_rows = pageRowsFor(ui.rows);
     _ = ui.picker.setListNote(listNote(app, util_time.nowMs()));
     setOpen(ui, true);
+}
+
+pub fn pollCatalogs(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) bool {
+    const router = app.takeOpenRouterRefresh(util_time.nowMs());
+    const keys = app.takeApiKeyCatalog();
+    const models = app.takeModelsRefresh();
+    const metask = app.takeMetaskSessionList();
+    const interaction = ui.interactionConst() orelse return false;
+    if (!interaction.picker_open) return keys or models or metask;
+    if (router.listed or models or metask) {
+        relist(app, ui, guard);
+        return true;
+    }
+    return renote(app, ui, guard) or keys;
 }
 
 pub fn relist(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
@@ -229,12 +255,14 @@ fn setOpen(ui: *ui_state.UiState, open_now: bool) void {
 /// Rebuild the snapshot from the kernel: the listing (which may first build
 /// the provider host) outside the guard, the snapshot swap under it.
 fn refresh(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
-    app.refreshModelListing() catch {};
-    publishListing(ui, &app.model_listing, guard);
+    publish(ui, liveSnapshot(app, ui.picker.allocator) catch null, guard);
 }
 
 pub fn publishListing(ui: *ui_state.UiState, listing: *const app_mod.App.ModelListing, guard: Guard) void {
-    const snapshot = snapshotOf(ui.picker.allocator, listing) catch null;
+    publish(ui, snapshotOf(ui.picker.allocator, listing) catch null, guard);
+}
+
+fn publish(ui: *ui_state.UiState, snapshot: ?picker_catalog.Snapshot, guard: Guard) void {
     guard.lock();
     defer guard.unlock();
     if (snapshot) |fresh| ui.picker.publish(fresh, false) else ui.picker.markFailed();

@@ -156,7 +156,10 @@ renderInput/GenFrame = 把现 renderFrameInner/drawGenRegion 的**纯计算行�
 | Interaction.help_open | input / generating | 关 | `?` 帮助 |
 | Interaction.ctrl_x_armed | input / generating | 清 | Ctrl+X 前缀 |
 | Interaction.agents | input / generating | closed | switcher list/viewing、sel、viewing_id、视口 |
-| Interaction.picker_open | input / generating | 关 | 唯一跨边界的 widget:**只**经 `app.pending_overlay = .model_picker_kept` 显式交接(#220)——`leaveGenerationRegion`、`endInputRegion` 在阶段结束前记下,下一阶段 `picker_host.keep` 兑现 |
+| Interaction.picker_open | input / generating | 关 | 阶段结束时仍在浏览模型，`leaveGenerationRegion` 或 `endInputRegion` 将 `ui.pending_overlay` 设为 `.model_picker_kept` (#220) |
+| UiState.pending_overlay | 会话 | 下次输入时取走 | 同一个终端可请求打开模型选择器、续看上次列表、按登录结果筛选或查看记录。每次请求只生效一次 |
+| UiState.picker | 会话 | 保留 | `picker_host.keep` 从活动会话读取最新目录，保留筛选、焦点和选项 |
+| InputPhase.models_menu | input | keys | `/models` 从选账号开始。选定的推理强度随本次 `/model use` 提交，仅在切换成功后应用 |
 | InputPhase.slash_catalog | input | entry 参数 | 借用本次读取的 arena;读取结束随 payload 消失(以前靠 defer 里手动改回 `.builtin`) |
 | InputPhase.slash_sel | input | 0 | `/`、`/model`、`/models`、`@` 菜单选中项 |
 | InputPhase.paste_hint | input | 关 | `Ctrl+Y to paste deleted text` |
@@ -205,7 +208,7 @@ renderInput/GenFrame = 把现 renderFrameInner/drawGenRegion 的**纯计算行�
 - **借用**:生成期输入框不再借用草稿(TuiBackend 的 `draft`)的缓冲(下一个键会重分配它,而区可能先被别的线程画),改为 region 自有副本 `gen_editor`。
 - 修掉的旧问题:区不在屏时 resize 封口的换行曾写出两次(`sealResizedLine` 自己 flush 后 scratch 未清)。
 - **panic**:合并窗口最多压着一个窗口(~16 ms)已发出、还没写到终端的文本,而它们常常正是 panic 前最后发生的事。没有钩子时它们要么随进程丢掉(abort 得快),要么更糟:实测 Debug 构建(WSL pty,临时加的 panic 触发点)里默认 handler 打调用栈期间定时线程照常到点画帧——panic 信息打在固定区中间,按过时的锚点擦掉一段调用栈,再把攒着的行和整个区画在调用栈下面。根 panic handler(`main.zig`)先调 `render_region.flushPendingOnPanic`:拿得到 region 锁(`tryLock`,不等)就画一个 `.hidden` 帧——擦区、按序写出攒着的文本、不再画区——然后**不放锁**交给默认 handler 打印信息与调用栈,别的线程不会再画区盖住它(同一实测:攒着的行按序在前,区擦掉,panic 信息与完整调用栈在下面)。钩子里**不分配**:panic 可能正来自分配器(Zig 的 DebugAllocator 持着自己的锁报 invalid free / double free),这时让帧缓冲扩容会永远等那把锁,崩溃变成挂死;擦除字节拼在栈上的固定缓冲里,攒着的文本原样写出。擦之前先量一次终端(与每一帧开头同一步 `observeResize`:一次 ioctl / 控制台查询,不分配,量不到沿用旧值):最后一个窗口里 resize 过,climb 就按现在的宽度数行,否则按旧宽度画的区行重排后会留在 panic 信息上面;过时的半行续接列一并作废、按帧的规矩封口。这条路径上若再 panic,默认 handler 只报 panic 期间又 panic,原信息就丢了,所以它只做 tryLock、量尺寸、拼固定字节、写。锁被占着(panic 的正是持锁画帧的线程,或者别的线程正画到一半)就放弃:那一刻帧状态不可信,宁可丢最后一个窗口的文本也不把屏幕写乱。仍会丢的:持锁时的 panic、外部信号杀进程(SIGKILL、终端关闭)时的那一窗口。会话 region 由 `enableMergeWindow` 登记、deinit 注销;测试与 `/agent-churn-test` 的 region 不登记。
-- **picker**:picker 的写者只有一个线程——跑本阶段按键循环的那个(输入循环,或回复期的键盘 watcher);别的线程画的帧(回复期 agent 线程的文本帧、合并窗口的定时线程)只读它。以前 picker_host 不持锁写 `app.model_picker` 与 `picker_open`,而 picker 开着时刷新目录(`poll` 里登录成功、`apply` 遇 `.conflict` 重载)的 `adopt` 先 `clearRetainingCapacity` 再 `appendSlice`(可能换缓冲、原地覆盖条目),正在画的帧还拿上一份的分组行去索引 `offers.items[group.offer_index]`:安全构建里是越界 panic,否则是撕裂的标签或读到已释放的内存。问题从 #220(回复中能开 picker)就有,#328 多了定时线程这个读者。现在 picker_host 的每个入口带一个 `Guard`(region 锁,`RenderRegion.lockUi`):IO 与计算在锁外——列目录(`App.listModelOffers`,可能先建 provider host)、提交路由、登录 worker、起浏览器、join 登录线程;锁内只有内存里的修改——`adopt`/`markFailed`(`publishListing`)、状态机的一步 `onKey`、`setCredentialLines`、notice、凭据阶段切换、`picker_open`。每次持锁是微秒级的内存操作,里面不拿别的锁、不回调 region,所以不卡帧、不引入锁序。写者自己的读不加锁(只有它写)。输入期之外刷新 picker 的调用(`adoptModelCatalogRefresh` 等)都在主线程、两个阶段之间,没有并发的帧。
+- **模型选择器**由当前阶段的按键线程写入，其他线程绘制时只读。读取会话目录、复制快照和提交路由都在渲染锁外完成。按键线程持有 `RenderRegion.lockUi` 时换入完整快照、恢复焦点、更新提示和开关。输入阶段的 `pollCatalogs` 收到模型列表后会同步更新已打开的选择器。阶段之间只更新活动会话的目录，下次打开或继续浏览时再取快照。
 
 ### 9.3 测量
 

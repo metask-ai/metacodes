@@ -656,7 +656,7 @@ pub const RenderRegion = struct {
     }
 
     /// The model picker is the one widget the loop hands across a boundary
-    /// (#220, through `app.pending_overlay`); it asks here just before the
+    /// (#220); it asks here just before the
     /// phase that owns the picker ends.
     pub fn pickerOpen(self: *RenderRegion) bool {
         self.lock();
@@ -1456,15 +1456,17 @@ pub const RenderRegion = struct {
 
     fn drawModelsPickerMenu(self: *RenderRegion, w: *std.Io.Writer, app: *const app_mod.App, content: []const u8) u16 {
         if (!complete.modelsMenuOpen(self.slashCatalog(), content)) return 0;
-        if (app.models_picker_key_index == null) return self.drawApiKeyMenu(w, app);
-        if (app.models_picker_model_index != null) return self.drawReasoningMenu(w, app);
-        return self.drawModelCatalogMenuForTitle(w, app, "Models for selected API key");
+        const phase = self.ui.inputPhaseConst() orelse return 0;
+        return switch (phase.models_menu) {
+            .keys => self.drawApiKeyMenu(w, app),
+            .models => self.drawModelCatalogMenuForTitle(w, app, "Models for selected API key"),
+            .reasoning => |index| self.drawReasoningMenu(w, app, index),
+        };
     }
 
-    fn drawReasoningMenu(self: *RenderRegion, w: *std.Io.Writer, app: *const app_mod.App) u16 {
+    fn drawReasoningMenu(self: *RenderRegion, w: *std.Io.Writer, app: *const app_mod.App, model_idx: usize) u16 {
         const th = self.theme;
         const entries = app.api_client.catalog.entries.items;
-        const model_idx = app.models_picker_model_index orelse 0;
         const Choice = @TypeOf(entries[0].menuReasoningChoices().buffer[0]);
         const default_only = [_]Choice{.{ .effort = null, .label = "default" }};
         const found = if (model_idx < entries.len) entries[model_idx].menuReasoningChoices() else null;

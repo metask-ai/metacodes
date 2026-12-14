@@ -263,7 +263,9 @@ fn offersMetaskModel(app: *cc.app_module.App, model: []const u8) !bool {
 }
 
 fn pickerListsMetaskModel(app: *cc.app_module.App, model: []const u8) bool {
-    for (app.model_listing.page.items) |offer| {
+    var listing = cc.repl_picker_host.liveSnapshot(app, std.testing.allocator) catch return false;
+    defer listing.deinit();
+    for (listing.offers) |offer| {
         if (offer.provider_id.eqlText("metask") and std.mem.eql(u8, offer.request_model_id, model)) return true;
     }
     return false;
@@ -548,8 +550,10 @@ fn currentProvider(app: *cc.app_module.App) ![]const u8 {
 }
 
 fn pickerOffersReadyMetaskModel(app: *cc.app_module.App, model: []const u8) bool {
-    for (app.model_listing.page.items, 0..) |offer, index| {
-        if (offer.provider_id.eqlText("metask") and std.mem.eql(u8, offer.request_model_id, model)) return app.model_listing.ready.items[index];
+    var listing = cc.repl_picker_host.liveSnapshot(app, std.testing.allocator) catch return false;
+    defer listing.deinit();
+    for (listing.offers, 0..) |offer, index| {
+        if (offer.provider_id.eqlText("metask") and std.mem.eql(u8, offer.request_model_id, model)) return listing.ready[index];
     }
     return false;
 }
@@ -579,7 +583,6 @@ test "L2 #1230 a start on another provider lists the stored Metask sign-in: the 
     try std.testing.expectEqualStrings("deepseek", app.config.resolved_provider_id.?);
     const started_offer = (try app.providerHost()).kernel.currentOfferId();
     try std.testing.expect(try offersMetaskModel(app, "glm-5.3-flash"));
-    try app.refreshModelListing();
     try std.testing.expect(pickerOffersReadyMetaskModel(app, "glm-5.3-flash"));
 
     app.adoptModelCatalogRefresh();
