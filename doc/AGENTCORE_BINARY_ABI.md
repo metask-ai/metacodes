@@ -2170,6 +2170,20 @@ history change it is re-measured into `describe`'s `budget`, held by a
 checkpoint exported afterwards and written to a persisted transcript, so a
 restored Session sends the text as well.
 
+Which images an accepted request carried is durable too, so a restored Session
+never mistakes one of them for an unseen image. A checkpoint message that holds
+a delivered image (a user image of a delivered message, or a delivered image
+tool result) lists those blocks in its message trailer under compatibility
+marker 11; a restored Session, and the transcript it writes when it binds one,
+marks exactly those images delivered. A checkpoint with no delivered image
+keeps its marker 8, 9 or 10 bytes unchanged. A library that predates this
+refuses a checkpoint carrying the list instead of restoring it without it:
+AgentCore 0.22.0 rejects the unknown trailer flag with
+`STATUS_CHECKPOINT_CORRUPT`, and 0.21 and older reject marker 11 with
+`STATUS_CHECKPOINT_INCOMPATIBLE`. An incremental export does
+not reuse a saved message prefix whose image delivery changed since it was
+written.
+
 - When only tool result images were replaced, the request is sent again once in
   the same Run. The model reads that it never saw the picture and continues.
   If that request is refused too, the Run ends with `STOP_API_ERROR` as before.

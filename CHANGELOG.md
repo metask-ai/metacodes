@@ -126,7 +126,12 @@ installer again.
   request is retried once in the same Run; with a user image (`--image`,
   `RUN_INPUT_PART_IMAGE`) the Run still ends with `api_error`, and the
   `model_error` message says the image was removed and the message can be sent
-  again ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#a-rejected-image),
+  again. AgentCore checkpoints now keep which images were delivered (a list in
+  the marker-11 message trailer, written only for messages that hold a
+  delivered image, so other checkpoints are byte for byte unchanged), so a
+  restored Session never replaces an image the provider already accepted;
+  AgentCore 0.22.0 refuses such a checkpoint as corrupt and older libraries as
+  incompatible ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#a-rejected-image),
   #1453).
 - **Windows: the mouse wheel scrolls the conversation in the default
   interface, a drag copies and a right-click pastes.** `metacodes-tui` draws

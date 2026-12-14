@@ -1431,7 +1431,11 @@ the provider's message (at most about 200 bytes), since it cannot tell which
 one failed. Delivered images, tool_use/tool_result pairs and the rest of the
 history stay. The text is written once and never changes, and the shrunk
 history reaches the transcript and the AgentCore checkpoint, so a resumed or
-restored session sends the text too. If only tool result images were replaced,
+restored session sends the text too. Which images were delivered survives the
+same way: `transcript.jsonl` keeps `delivered` per message and per tool_result,
+so `--resume` keeps it, and the AgentCore checkpoint keeps it for every
+delivered image; only a legacy transcript written before the field existed
+restores its images as undelivered until the first accepted request. If only tool result images were replaced,
 the loop sends the request again once in the same Run, so the model reads that
 it never saw the picture and continues; a second refusal ends the Run with
 `api_error`. If a user image (`--image`, `RUN_INPUT_PART_IMAGE`,

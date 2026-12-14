@@ -3309,7 +3309,8 @@ const AbiSession = struct {
                 const parent = request.parent orelse break :use null;
                 if (!std.mem.eql(u8, parent, &saved.digest) or
                     saved.shrink_epoch != conversation.shrink_epoch or saved.boundary != conversation.compact_boundary or
-                    !std.meta.eql(saved.limits, bounded_limits)) break :use null;
+                    !std.meta.eql(saved.limits, bounded_limits) or
+                    !session_checkpoint.prefixDeliveryCurrent(snapshot, saved.messages)) break :use null;
                 break :use saved;
             } else null;
             const prefix: session_checkpoint.MessagePrefix = if (previous) |saved| saved.messages else .{};

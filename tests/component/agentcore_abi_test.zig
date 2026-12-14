@@ -11604,6 +11604,66 @@ test "L2 a 400 that does not name an image, or that comes with no undelivered im
     }
 }
 
+test "L2 after a checkpoint restore, an image accepted before stays when a new user image is rejected (issue #1453)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buffer);
+    var server = try harness.MockServer.startCassetteRejecting(&.{FINAL_SSE}, ISSUE_1453_REJECT_IMAGE);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: Issue1453Session = undefined;
+    try fixture.init(root, url);
+    defer fixture.deinit();
+
+    try std.testing.expectEqual(wire.STOP_END_TURN, (try fixture.runImage(1, "first picture", ISSUE_1453_ACCEPTED_PNG_B64)).stop_reason_code);
+    try fixture.reopen();
+    const second = try fixture.runImage(2, "second picture", ISSUE_1453_PNG_B64);
+    try std.testing.expectEqual(wire.STOP_API_ERROR, second.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try expectRejectedImageError(&fixture.probe, 2, ISSUE_1453_HOST_MESSAGE);
+
+    try std.testing.expectEqual(wire.STOP_END_TURN, (try fixture.runText(3, "words only", 1)).stop_reason_code);
+    const body = try requestBody(server, 2);
+    try std.testing.expect(contains(body, "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"" ++ ISSUE_1453_ACCEPTED_PNG_B64 ++ "\"}}"));
+    try std.testing.expect(!contains(body, ISSUE_1453_PNG_B64));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, ISSUE_1453_USER_STUB));
+}
+
+test "L2 after a checkpoint restore, a 400 naming an image on a text Run replaces nothing and does not retry (issue #1453)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buffer);
+    const read_seen = try issue1453ReadSse(a, root, "tu_seen", "seen.png", ISSUE_1453_ACCEPTED_PNG_B64);
+    defer a.free(read_seen);
+    var server = try harness.MockServer.startHttpCassette(
+        &.{ read_seen, FINAL_SSE, ISSUE_1453_REJECTION, FINAL_SSE },
+        &.{ ISSUE_1453_OK, ISSUE_1453_OK, ISSUE_1453_BAD, ISSUE_1453_OK },
+    );
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: Issue1453Session = undefined;
+    try fixture.init(root, url);
+    defer fixture.deinit();
+
+    try std.testing.expectEqual(wire.STOP_END_TURN, (try fixture.runText(1, "look at seen.png", 4)).stop_reason_code);
+    try fixture.reopen();
+    const second = try fixture.runText(2, "what next?", 1);
+    try std.testing.expectEqual(wire.STOP_API_ERROR, second.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    try expectRejectedImageError(&fixture.probe, 2, ISSUE_1453_PROVIDER_MESSAGE);
+
+    try std.testing.expectEqual(wire.STOP_END_TURN, (try fixture.runText(3, "and now?", 1)).stop_reason_code);
+    const body = try requestBody(server, 3);
+    try std.testing.expect(contains(body, ISSUE_1453_ACCEPTED_PNG_B64));
+    try std.testing.expect(!contains(body, ISSUE_1453_TOOL_STUB));
+}
+
 test "Revision 21 Host capability declarations are validated before a Session exists" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -31790,6 +31850,7 @@ const RestoreRig = struct {
     journal_dir: []const u8 = "",
     diagnostic: []const u8 = "",
     next_run_id: u64 = 1,
+    model: []const u8 = "test-model",
 
     fn init(fixture: *AuthFixture, url: []const u8, root: []const u8) RestoreRig {
         return .{ .fixture = fixture, .url = url, .root = root, .callbacks = eventCallbacks(null, acceptEvent) };
@@ -31807,7 +31868,7 @@ const RestoreRig = struct {
 
     fn create(self: *RestoreRig, session: *?*wire.SessionHandle, goal_json: []const u8) !void {
         var host = self.hostConfig(wire.RUN_JOURNAL_DURABLE_WORKSPACE);
-        var create_config = sessionCreateConfig(&host, "test-model");
+        var create_config = sessionCreateConfig(&host, self.model);
         create_config.persist_transcript = 1;
         var config = std.mem.zeroes(wire.SessionInitializeConfigV1);
         config.struct_size = @sizeOf(wire.SessionInitializeConfigV1);
@@ -32491,4 +32552,36 @@ test "L2 restore behind: an append that fails is CHECKPOINT_IO with the transcri
     try std.testing.expect(std.mem.startsWith(u8, appended, recorded));
     try std.testing.expectEqual(@as(usize, 4), lineCount(appended));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, appended, "only in the checkpoint"));
+}
+
+test "L2 restore absent: a transcript rebuilt from a checkpoint keeps which images the provider accepted (issue #1453)" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    var rig = RestoreRig.init(&fixture, try server.urlOwned(fixture.arena()), try transcriptWorkspace(&fixture));
+    defer rig.deinit();
+    rig.model = ISSUE_1453_MODEL;
+    var session: ?*wire.SessionHandle = null;
+    defer destroyTranscriptSession(&fixture, &session);
+    try rig.create(&session, "");
+    const parts = [_]wire.RunInputPartV1{ sdk.textPart("first picture"), sdk.imagePart("image/png", ISSUE_1453_ACCEPTED_PNG_B64) };
+    const options = Issue1453Session.options(1);
+    var result = std.mem.zeroes(wire.RunResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runMultimodal(session, 1, &parts, &options, &result, &diagnostic));
+    try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+    try rig.save(session);
+    destroyTranscriptSession(&fixture, &session);
+    try rig.remove("transcript.jsonl");
+
+    try std.testing.expectEqual(wire.STATUS_OK, try rig.open(.initialize, .{}, &session));
+    const transcript = try rig.read("transcript.jsonl");
+    var lines = std.mem.splitScalar(u8, transcript, '\n');
+    const image_line = while (lines.next()) |line| {
+        if (contains(line, ISSUE_1453_ACCEPTED_PNG_B64)) break line;
+    } else return error.MissingImageRecord;
+    try std.testing.expect(contains(image_line, "\"delivered\":true"));
 }
