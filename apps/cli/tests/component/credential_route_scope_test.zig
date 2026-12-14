@@ -426,9 +426,55 @@ test "L2 credential scope: a route that names an account uses that account or no
     // The account whose key is there is used, for its own route.
     const personal = try offerIdText(app, "relay-a", "relay-a-model", "personal");
     try std.testing.expect(cc.repl_picker_host.useSelector(app, &personal) == .switched);
+    const ambiguous = cc.repl_picker_host.useSelector(app, "relay-a-model");
+    try std.testing.expect(ambiguous == .ambiguous);
+    try std.testing.expectEqual(@as(usize, 2), ambiguous.ambiguous.total);
+    var routes = try app.liveModelRoutes(null);
+    var selected: usize = 0;
+    while (routes.next()) |route| {
+        if (!route.is_current) continue;
+        selected += 1;
+        try std.testing.expectEqualStrings(&personal, &route.offer_id.render());
+        try std.testing.expectEqualStrings("personal", route.account.?);
+    }
+    try std.testing.expectEqual(@as(usize, 1), selected);
     try sendOneTurn(app);
     try std.testing.expectEqual(@as(usize, 1), relay_a.requestCount());
     try std.testing.expect(sentBearer(relay_a, 0, POOL_PERSONAL_KEY));
+}
+
+test "L2 credential scope: a variant follows the current channel even when the saved default uses another one" {
+    var case: Case = undefined;
+    try case.init(
+        \\{"custom_providers":{"relay-a":{"credential_kinds":["api_key"],
+        \\"env_aliases":[{"name":"RELAY_A_TOKEN","kind":"api_key","canonical":true}],
+        \\"models":[{"request_model_id":"primary-model","model_variant":"shared-variant"}],
+        \\"channels":[
+        \\  {"id":"primary","base_url":"http://127.0.0.1:9/a","protocol":"anthropic_messages"},
+        \\  {"id":"secondary","base_url":"http://127.0.0.1:9/b","protocol":"anthropic_messages",
+        \\   "models":[{"request_model_id":"other-model"},{"request_model_id":"secondary-model","model_variant":"shared-variant"}]}
+        \\]}}}
+    );
+    defer case.deinit();
+    try case.setEnv("METACODES_NO_PROBE", "1");
+    try case.setEnv("RELAY_A_TOKEN", PROVIDER_DEFAULT_KEY);
+    var io_runtime = @import("platform").signal.threadedIo(case.arena.allocator(), .{});
+    defer io_runtime.deinit();
+    const config = try case.config(&.{ "metacodes", "--base-url", UNREACHABLE_ORIGIN, "--model", "claude-sonnet-4-6" });
+    const app = try App.init(std.testing.allocator, io_runtime.io(), config, SESSION_KEY);
+    defer app.deinit();
+
+    try commitIn(app, "relay-a", "primary-model", null, .global);
+    try std.testing.expect(cc.repl_picker_host.useSelector(app, "other-model") == .switched);
+    try std.testing.expect(cc.repl_picker_host.useSelector(app, "shared-variant") == .switched);
+    try std.testing.expectEqualStrings("secondary-model", app.activeModel());
+    var routes = try app.liveModelRoutes("shared-variant");
+    var count: usize = 0;
+    while (routes.next()) |route| {
+        count += 1;
+        try std.testing.expectEqual(std.mem.eql(u8, route.channel, "secondary"), route.is_current);
+    }
+    try std.testing.expectEqual(@as(usize, 2), count);
 }
 
 test "L2 credential scope: a provider's pool holds only that provider's members" {

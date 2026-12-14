@@ -1789,13 +1789,22 @@ pub const App = struct {
         return std.fmt.bufPrint(buf, "{d}", .{tokens}) catch "?";
     }
 
+    pub const CredentialGuide = struct {
+        path: []const u8 = @import("app/state_env.zig").file_name,
+        url: []const u8 = @import("app/state_env.zig").guide_url,
+    };
+
+    pub fn credentialGuide(app: *const App, arena: std.mem.Allocator) !CredentialGuide {
+        const root = app.stateRoot();
+        if (root.len == 0) return .{ .path = "" };
+        return .{ .path = try std.fs.path.join(arena, &.{ root, @import("app/state_env.zig").file_name }) };
+    }
+
     pub fn writeFirstStartNotice(app: *App, w: *std.Io.Writer) !void {
-        const state_env = @import("app/state_env.zig");
         var arena_state = std.heap.ArenaAllocator.init(app.allocator);
         defer arena_state.deinit();
-        const root = app.stateRoot();
-        const env_path: []const u8 = if (root.len == 0) "" else try std.fs.path.join(arena_state.allocator(), &.{ root, state_env.file_name });
-        try route_state_mod.writeFirstStart(w, env_path, state_env.guide_url);
+        const guide = try app.credentialGuide(arena_state.allocator());
+        try route_state_mod.writeFirstStart(w, guide.path, guide.url);
     }
 
     pub fn startsUnconfigured(app: *const App) bool {
@@ -1814,7 +1823,7 @@ pub const App = struct {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const root = app.stateRoot();
-        const env_path: []const u8 = if (root.len == 0) "" else try std.fs.path.join(arena, &.{ root, state_env.file_name });
+        const guide = try app.credentialGuide(arena);
         const template = if (root.len == 0) false else blk: {
             const path = try std.fs.path.joinZ(arena, &.{ root, state_env.example_file_name });
             break :blk pfs.exists(path.ptr);
@@ -1831,9 +1840,9 @@ pub const App = struct {
         try route_state_mod.writeReminder(w, .{
             .reason = reason,
             .missing = missing,
-            .env_path = env_path,
+            .env_path = guide.path,
             .template = template,
-            .guide_url = if (reason == .directory_unchosen or reason == .preset_unavailable) presets_mod.guide_url else state_env.guide_url,
+            .guide_url = if (reason == .directory_unchosen or reason == .preset_unavailable) presets_mod.guide_url else guide.url,
             .environment_keys = keys,
             .unchosen_local = if (host) |found| try displayNames(arena, found, app.unchosen_local_providers) else app.unchosen_local_providers,
             .command = app.commandName(),
@@ -3751,6 +3760,91 @@ pub const App = struct {
             }
         }
         return token;
+    }
+
+    pub const LiveRoutes = struct {
+        offers: []const provider_control_plane.ModelOffer,
+        current: ?*const provider_control_plane.ModelOffer,
+        revision: u64,
+        selector: ?[]const u8,
+
+        pub const Route = struct {
+            offer_id: provider_ids_mod.OfferId,
+            offer_revision: provider_ids_mod.OfferRevision,
+            provider: []const u8,
+            channel: []const u8,
+            protocol: []const u8,
+            model: []const u8,
+            account: ?[]const u8,
+            context_window: ?u32,
+            priced: bool,
+            is_current: bool,
+            affinity: enum { other, provider, channel },
+        };
+
+        pub fn next(routes: *LiveRoutes) ?Route {
+            const registry = @import("metacodes-internal").provider.registry;
+            while (routes.offers.len != 0) {
+                const offer = &routes.offers[0];
+                routes.offers = routes.offers[1..];
+                if (routes.selector) |name| {
+                    if (!registry.matchesSelector(offer.*, name)) continue;
+                }
+                const same_provider = if (routes.current) |current| current.provider_id.eql(offer.provider_id) else false;
+                return .{
+                    .offer_id = offer.offer_id,
+                    .offer_revision = offer.offer_revision,
+                    .provider = offer.provider_id.slice(),
+                    .channel = offer.channel_id.slice(),
+                    .protocol = offer.protocol,
+                    .model = offer.request_model_id,
+                    .account = if (offer.credential_ref) |*ref| ref.slice() else null,
+                    .context_window = offer.limits.context_window,
+                    .priced = offer.quote.priced() != null,
+                    .is_current = if (routes.current) |current| current.offer_id.eql(offer.offer_id) else false,
+                    .affinity = if (!same_provider) .other else if (routes.current.?.channel_id.eql(offer.channel_id)) .channel else .provider,
+                };
+            }
+            return null;
+        }
+    };
+
+    pub fn liveModelRoutes(app: *App, selector: ?[]const u8) !LiveRoutes {
+        const host = try app.providerHost();
+        const catalog = host.kernel.catalogSnapshot();
+        const current = if (host.kernel.currentOfferId()) |id| catalog.find(id) else null;
+        var routes = LiveRoutes{
+            .offers = catalog.items(),
+            .current = current,
+            .revision = catalog.revision.value(),
+            .selector = selector,
+        };
+        if (selector) |name| {
+            const id = provider_ids_mod.OfferId.parse(name) catch return routes;
+            if (catalog.find(id)) |offer| {
+                routes.offers = offer[0..1];
+                routes.selector = null;
+            }
+        }
+        return routes;
+    }
+
+    pub const SelectionProvider = struct {
+        setup: model_picker_mod.Setup,
+        new_billing_name: ?[]const u8,
+    };
+
+    pub fn selectionProvider(app: *App, id: provider_ids_mod.OfferId) ?SelectionProvider {
+        const host = app.providerHost() catch return null;
+        const catalog = host.kernel.catalogSnapshot();
+        const offer = catalog.find(id) orelse return null;
+        const current = if (host.kernel.currentOfferId()) |active| catalog.find(active) else null;
+        const changed = if (current) |before| !before.provider_id.eql(offer.provider_id) else true;
+        const profile = host.registry.findById(offer.provider_id);
+        return .{
+            .setup = providerSetup(host, offer.provider_id),
+            .new_billing_name = if (changed and profile != null) profile.?.display_name else null,
+        };
     }
 
     /// Refresh the picker's snapshot from the kernel. Called when the picker

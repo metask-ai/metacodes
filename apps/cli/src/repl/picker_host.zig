@@ -25,7 +25,6 @@ const app_mod = @import("metacodes-runner").app_root;
 const ui_state = @import("tui/ui_state.zig");
 const picker_mod = @import("metacodes-runner").model_picker;
 const view_mod = @import("model_picker_view.zig");
-const state_env = @import("metacodes-runner").app.state_env;
 const util_time = @import("metacodes-base").util.time;
 const RenderRegion = @import("tui/render_region.zig").RenderRegion;
 
@@ -63,13 +62,14 @@ fn pageRowsFor(rows: u16) usize {
 pub fn open(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
     refresh(app, guard);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const env_path = localConfigPath(app, &path_buf);
+    var fixed = std.heap.FixedBufferAllocator.init(&path_buf);
+    const guide = app.credentialGuide(fixed.allocator()) catch app_mod.App.CredentialGuide{};
     guard.lock();
     defer guard.unlock();
     app.model_picker.restart();
     // Where a credential goes: for a commit that finds none, and for a list
     // no provider is configured for (#488).
-    app.model_picker.setLocalConfig(env_path, state_env.guide_url);
+    app.model_picker.setLocalConfig(guide.path, guide.url);
     // The level the session runs with starts selected on any route that
     // offers it, so applying a route does not quietly drop it. `none` and
     // `minimal` too: a level chosen to keep thinking off is a choice, and a
@@ -229,21 +229,20 @@ pub fn onPaste(app: *app_mod.App, ui: *ui_state.UiState, text: []const u8, guard
 /// in the picker (under it).
 fn apply(app: *app_mod.App, ui: *ui_state.UiState, commit: picker_mod.Commit, guard: Guard) Result {
     // Who bills the session before the commit, to say so when it changes.
-    const before = currentProvider(app);
+    const provider = app.selectionProvider(commit.offer_id);
+    var billed_buf: [160]u8 = undefined;
+    const billed = billingNote(if (provider) |info| info.new_billing_name else null, &billed_buf);
     const outcome = app.commitModelSelection(commit) catch |err| {
         // issue #33: the route resolved; what is missing is a credential for
         // its provider. The picker listed it as ready, so the credential went
         // away since it opened: show where it goes (#483, #488). No sign-in
         // starts here.
-        if (err == error.MissingCredentials) if (app.providerHost() catch null) |host| {
-            if (host.kernel.catalogSnapshot().find(commit.offer_id)) |offer| {
-                const setup = app_mod.App.providerSetup(host, offer.provider_id);
-                guard.lock();
-                defer guard.unlock();
-                app.model_picker.setNotice("no credential for {s}; the previous route is still active", .{offer.provider_id.slice()});
-                app.model_picker.enterSetup(setup);
-                return .redraw;
-            }
+        if (err == error.MissingCredentials) if (provider) |info| {
+            guard.lock();
+            defer guard.unlock();
+            app.model_picker.setNotice("no credential for {s}; the previous route is still active", .{info.setup.provider.slice()});
+            app.model_picker.enterSetup(info.setup);
+            return .redraw;
         };
         guard.lock();
         defer guard.unlock();
@@ -252,10 +251,6 @@ fn apply(app: *app_mod.App, ui: *ui_state.UiState, commit: picker_mod.Commit, gu
     };
     switch (outcome) {
         .committed => |accepted| {
-            // Switching to another provider moves the bill: say to whom
-            // (target state section ten, point 2).
-            var billed_buf: [160]u8 = undefined;
-            const billed = billingNote(app, before, commit.offer_id, &billed_buf);
             guard.lock();
             defer guard.unlock();
             if (app.last_persist_error) |why| {
@@ -315,33 +310,9 @@ fn committedLevel(commit: picker_mod.Commit) ?Effort {
     return Effort.parse(value.text.slice());
 }
 
-/// The provider of the route the session is on, as the kernel knows it;
-/// null when it knows none.
-fn currentProvider(app: *app_mod.App) ?picker_mod.Slug {
-    const host = app.providerHost() catch return null;
-    const current = host.kernel.currentOfferId() orelse return null;
-    const offer = host.kernel.catalogSnapshot().find(current) orelse return null;
-    return offer.provider_id;
-}
-
-/// A second line, "from now on billed to your <provider> account", when the
-/// commit of `committed` moved the session to another provider (or from one
-/// the kernel did not know), else "": a switch inside one provider does not
-/// change who bills it. A line of its own, so the transcript line it follows
-/// stays inside an ordinary terminal's width.
-fn billingNote(app: *app_mod.App, before: ?picker_mod.Slug, committed: picker_mod.OfferId, buf: []u8) []const u8 {
-    const host = app.providerHost() catch return "";
-    const offer = host.kernel.catalogSnapshot().find(committed) orelse return "";
-    if (before) |previous| if (previous.eql(offer.provider_id)) return "";
-    const profile = host.registry.findById(offer.provider_id) orelse return "";
-    return std.fmt.bufPrint(buf, "\nfrom now on billed to your {s} account", .{profile.display_name}) catch "";
-}
-
-/// This install's `<state root>/.env`, written as `state_env.load` names it
-/// (`Loaded.path`), into `buf`.
-fn localConfigPath(app: *const app_mod.App, buf: []u8) []const u8 {
-    var fixed = std.heap.FixedBufferAllocator.init(buf);
-    return std.fs.path.join(fixed.allocator(), &.{ app.stateRoot(), state_env.file_name }) catch state_env.file_name;
+fn billingNote(provider_name: ?[]const u8, buf: []u8) []const u8 {
+    const name = provider_name orelse return "";
+    return std.fmt.bufPrint(buf, "\nfrom now on billed to your {s} account", .{name}) catch "";
 }
 
 fn rejectionText(outcome: anytype) []const u8 {
@@ -372,58 +343,29 @@ pub const UseOutcome = union(enum) {
 };
 
 pub fn useSelector(app: *app_mod.App, selector: []const u8) UseOutcome {
-    const host = app.providerHost() catch |err| return .{ .failed = @errorName(err) };
-    const catalog = host.kernel.catalogSnapshot();
-
-    if (picker_mod.OfferId.parse(selector)) |parsed| {
-        if (catalog.find(parsed)) |found| return commitOffer(app, found);
-    } else |_| {}
-
-    const offers = catalog.items();
-    var only: ?usize = null;
-    var out = UseOutcome{ .ambiguous = .{ .ids = undefined, .len = 0, .total = 0 } };
-    for (offers, 0..) |*candidate, index| {
-        if (!matchesSelector(candidate, selector)) continue;
+    var routes = app.liveModelRoutes(selector) catch |err| return .{ .failed = @errorName(err) };
+    var best = routes.next() orelse return .not_in_catalog;
+    var tied = false;
+    var out = UseOutcome{ .ambiguous = .{ .ids = undefined, .len = 1, .total = 1 } };
+    out.ambiguous.ids[0] = best.offer_id;
+    while (routes.next()) |route| {
         out.ambiguous.total += 1;
         if (out.ambiguous.len < MAX_CANDIDATES) {
-            out.ambiguous.ids[out.ambiguous.len] = candidate.offer_id;
+            out.ambiguous.ids[out.ambiguous.len] = route.offer_id;
             out.ambiguous.len += 1;
         }
-        if (only == null) only = index;
+        if (route.affinity == best.affinity) {
+            tied = true;
+        } else if (route.affinity == .channel or best.affinity == .other) {
+            best = route;
+            tied = false;
+        }
     }
-
-    if (out.ambiguous.total == 0) return .not_in_catalog;
-    if (out.ambiguous.total > 1) {
-        const current_id = host.kernel.currentOfferId() orelse return out;
-        const current = catalog.find(current_id) orelse return out;
-        if (soleMatch(offers, selector, current, false)) |chosen| return commitOffer(app, &offers[chosen]);
-        if (soleMatch(offers, selector, current, true)) |chosen| return commitOffer(app, &offers[chosen]);
-        return out;
-    }
-
-    return commitOffer(app, &offers[only.?]);
+    if (tied) return out;
+    return commitOffer(app, best);
 }
 
-fn matchesSelector(offer: anytype, selector: []const u8) bool {
-    if (std.mem.eql(u8, offer.request_model_id, selector)) return true;
-    if (offer.canonical_model_id) |canonical| if (std.mem.eql(u8, canonical, selector)) return true;
-    if (offer.model_variant) |variant| if (std.mem.eql(u8, variant, selector)) return true;
-    return false;
-}
-
-fn soleMatch(offers: anytype, selector: []const u8, current: anytype, same_channel: bool) ?usize {
-    var found: ?usize = null;
-    for (offers, 0..) |*candidate, index| {
-        if (!candidate.provider_id.eql(current.provider_id)) continue;
-        if (same_channel and !candidate.channel_id.eql(current.channel_id)) continue;
-        if (!matchesSelector(candidate, selector)) continue;
-        if (found != null) return null;
-        found = index;
-    }
-    return found;
-}
-
-fn commitOffer(app: *app_mod.App, chosen: anytype) UseOutcome {
+fn commitOffer(app: *app_mod.App, chosen: app_mod.App.LiveRoutes.Route) UseOutcome {
     const outcome = app.commitModelSelection(.{
         .offer_id = chosen.offer_id,
         .offer_revision = chosen.offer_revision,
