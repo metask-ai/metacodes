@@ -34,7 +34,11 @@ pub const LEDGER_PROMPT_TEXT =
     "you actually executed in this session (a command, a test, an observed " ++
     "output) — asserting it works without running anything is not " ++
     "verification. Close inapplicable items with a short reason. Keep the " ++
-    "ledger current as you work.\n" ++
+    "ledger current as you work. When a fix adds a defaulted field or " ++
+    "optional argument, check what existing callers get when they omit it. " ++
+    "If omission and an explicit boundary value can mean different things, " ++
+    "run a small test that distinguishes them. Exercise the changed " ++
+    "interface directly if its wrapper always supplies the value.\n" ++
     // PO-V2 M3(prompt 协议,任务无关):计划期钉下的具体选择要落成可核对
     // 的 decision;fstack-r2 的 dotenv 死法 = 计划两次决定 debug 级,下一个
     // Edit 写成 info,自测把漂移钉死——typed 决策 + 收尾核对是它的直接猎物。
