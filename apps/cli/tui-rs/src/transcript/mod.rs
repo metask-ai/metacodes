@@ -177,6 +177,10 @@ impl Transcript {
             .sum()
     }
 
+    fn display_lines(&self, width: u16) -> usize {
+        self.total_lines(width).saturating_sub(1)
+    }
+
     fn index_of_anchor(&self, width: u16, anchor: Anchor) -> usize {
         self.ensure_layouts(width);
         let layouts = self.layouts.borrow();
@@ -214,11 +218,11 @@ impl Transcript {
     }
 
     pub fn content_rows(&self, width: u16) -> usize {
-        self.total_lines(width) + usize::from(self.anchor.is_some() && self.unseen)
+        self.display_lines(width) + usize::from(self.anchor.is_some() && self.unseen)
     }
 
     pub fn top_index(&self, width: u16, height: u16) -> usize {
-        let total = self.total_lines(width);
+        let total = self.display_lines(width);
         let bottom_top = total.saturating_sub(height as usize);
         match self.anchor {
             None => bottom_top,
@@ -229,9 +233,15 @@ impl Transcript {
     pub fn viewport(&self, width: u16, height: u16) -> Viewport {
         let show_hint = self.anchor.is_some() && self.unseen && height > 1;
         let body = if show_hint { height - 1 } else { height };
+        let total = self.display_lines(width);
         let top = self.top_index(width, body);
         let all = self.visual_lines(width);
-        let lines = all.into_iter().skip(top).take(body as usize).collect();
+        let lines = all
+            .into_iter()
+            .take(total)
+            .skip(top)
+            .take(body as usize)
+            .collect();
         Viewport {
             lines,
             show_new_content_hint: show_hint,
@@ -263,7 +273,7 @@ impl Transcript {
         if self.anchor.is_none() {
             return;
         }
-        let total = self.total_lines(width);
+        let total = self.display_lines(width);
         let bottom_top = total.saturating_sub(height as usize);
         let next = self.top_index(width, height) + step;
         if next >= bottom_top {

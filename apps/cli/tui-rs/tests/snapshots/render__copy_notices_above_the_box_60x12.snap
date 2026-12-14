@@ -1,12 +1,12 @@
 ---
 source: tests/render.rs
+assertion_line: 182
 expression: "screens.join(\"\\n\\n\")"
 ---
 "╭─ metacodes v0.0.0-test ─────────────────────────────────╮ "
 "│  fake-model · scripted kernel                           │ "
 "│  /work/project                                          │ "
 "╰─────────────────────────────────────────────────────────╯ "
-"                                                            "
 "                                        ✓ Copied 2,207 chars"
 "─────────────────────────────────────────────────────────── "
 "❯ Try "fix typecheck errors"                                "
@@ -14,14 +14,14 @@ expression: "screens.join(\"\\n\\n\")"
 " ? for shortcuts                             fake-model · 0 "
 "                                                            "
 "                                                            "
+"                                                            "
 
-cursor: Some(Position { x: 2, y: 7 })
+cursor: Some(Position { x: 2, y: 6 })
 
 "╭─ metacodes v0.0.0-test ─────────────────────────────────╮ "
 "│  fake-model · scripted kernel                           │ "
 "│  /work/project                                          │ "
 "╰─────────────────────────────────────────────────────────╯ "
-"                                                            "
 "              ✓ Sent 2,207 chars to the terminal's clipboard"
 "─────────────────────────────────────────────────────────── "
 "❯ Try "fix typecheck errors"                                "
@@ -29,14 +29,14 @@ cursor: Some(Position { x: 2, y: 7 })
 " ? for shortcuts                             fake-model · 0 "
 "                                                            "
 "                                                            "
+"                                                            "
 
-cursor: Some(Position { x: 2, y: 7 })
+cursor: Some(Position { x: 2, y: 6 })
 
 "╭─ metacodes v0.0.0-test ─────────────────────────────────╮ "
 "│  fake-model · scripted kernel                           │ "
 "│  /work/project                                          │ "
 "╰─────────────────────────────────────────────────────────╯ "
-"                                                            "
 "                 ! tmux did not pass it on: set-clipboard on"
 "─────────────────────────────────────────────────────────── "
 "❯ Try "fix typecheck errors"                                "
@@ -44,5 +44,6 @@ cursor: Some(Position { x: 2, y: 7 })
 " ? for shortcuts                             fake-model · 0 "
 "                                                            "
 "                                                            "
+"                                                            "
 
-cursor: Some(Position { x: 2, y: 7 })
+cursor: Some(Position { x: 2, y: 6 })

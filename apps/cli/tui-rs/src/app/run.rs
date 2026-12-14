@@ -311,18 +311,14 @@ where
             }
             if crate::term::take_continued() {
                 guard.reconcile()?;
-                pending.jobs.push(Effect::Redraw);
-            }
-            for job in std::mem::take(&mut pending.jobs) {
-                let event = run_terminal_job(job, &mut terminal, &guard, &marks, &term_env)?;
-                if let Some(event) = event {
-                    let fx = dispatch(&mut state, event, Instant::now());
-                    apply_all(&mut state, fx, &mut kernel, &mut pending);
-                }
-                follow_size(&mut state, &mut kernel, &mut pending);
                 pending.dirty = true;
                 pending.urgent = true;
                 pending.clear = true;
+            }
+            for job in std::mem::take(&mut pending.jobs) {
+                let event = run_terminal_job(&job, &mut terminal, &guard, &marks, &term_env)?;
+                finish_terminal_job(&mut state, &job, event, &mut kernel, &mut pending);
+                follow_size(&mut state, &mut kernel, &mut pending);
             }
             follow_size(&mut state, &mut kernel, &mut pending);
             if !pending.quit && frame_due(&pending, state.is_generating(), last_frame.elapsed()) {
@@ -831,6 +827,28 @@ pub struct Pending {
     pub after_frame: Vec<Effect>,
 }
 
+pub fn job_needs_clear(job: &Effect) -> bool {
+    matches!(job, Effect::Suspend | Effect::ExternalEdit { .. })
+}
+
+pub fn finish_terminal_job<K: Kernel>(
+    state: &mut UiState,
+    job: &Effect,
+    event: Option<Event>,
+    kernel: &mut K,
+    pending: &mut Pending,
+) {
+    if let Some(event) = event {
+        let fx = dispatch(state, event, Instant::now());
+        apply_all(state, fx, kernel, pending);
+    }
+    pending.dirty = true;
+    pending.urgent = true;
+    if job_needs_clear(job) {
+        pending.clear = true;
+    }
+}
+
 pub fn frame_due(pending: &Pending, generating: bool, since_last: Duration) -> bool {
     pending.dirty && (pending.urgent || !generating || since_last >= FRAME_WINDOW)
 }
@@ -1100,7 +1118,7 @@ fn spawn_input_thread(tx: mpsc::Sender<Incoming>, held: Vec<crossterm::event::Ev
 }
 
 fn run_terminal_job(
-    job: Effect,
+    job: &Effect,
     terminal: &mut Terminal<Backend>,
     guard: &TermGuard,
     marks: &Marks,
@@ -1118,28 +1136,31 @@ fn run_terminal_job(
         Effect::ExternalEdit { target, text } => {
             if super::terminal::editor_command().is_none() {
                 return Ok(Some(Event::Edited {
-                    target,
+                    target: target.clone(),
                     outcome: super::terminal::EditOutcome::NoEditor,
                 }));
             }
             crate::term::input::pause();
             terminal.backend_mut().flush()?;
             guard.lend();
-            let outcome = super::terminal::run_editor(&target, &text);
+            let outcome = super::terminal::run_editor(target, text);
             let back = guard.take_back();
             crate::term::input::resume();
             back?;
-            Ok(Some(Event::Edited { target, outcome }))
+            Ok(Some(Event::Edited {
+                target: target.clone(),
+                outcome,
+            }))
         }
         Effect::CopyText(text) => {
-            let notice = crate::term::clipboard::copy(&text, env, terminal.backend_mut());
+            let notice = crate::term::clipboard::copy(text, env, terminal.backend_mut());
             Ok(Some(Event::Copied(notice)))
         }
         Effect::CopySelection(sel) => {
             let Some(buffer) = &marks.snapshot else {
                 return Ok(None);
             };
-            let text = super::terminal::selected_text(buffer, &sel, &marks.joints);
+            let text = super::terminal::selected_text(buffer, sel, &marks.joints);
             if text.is_empty() {
                 return Ok(None);
             }

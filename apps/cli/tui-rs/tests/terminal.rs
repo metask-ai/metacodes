@@ -487,11 +487,12 @@ fn a_selection_over_a_soft_wrap_copies_the_line_without_the_break() {
 
 fn assert_box_right_after_transcript(d: &Driver) {
     let areas = metacodes_tui::view::layout(&d.state);
-    let content = d.state.transcript.plain_lines(d.state.width).len() as u16;
+    let content = d.state.transcript.content_rows(d.state.width) as u16;
     assert_eq!(areas.transcript.y, 0);
     assert_eq!(areas.transcript.height, content, "{:#?}", d.screen_rows());
     assert_eq!(areas.activity.y, areas.transcript.bottom());
     assert_eq!(areas.notice.y, areas.activity.bottom());
+    assert_eq!(areas.notice.height, 1);
     assert_eq!(areas.top_rule.y, areas.notice.bottom());
     assert_eq!(areas.input.y, areas.top_rule.bottom());
     assert_eq!(areas.bottom_rule.y, areas.input.bottom());
@@ -519,7 +520,7 @@ fn assert_box_at_bottom(d: &Driver) {
     assert_eq!(areas.top_rule.y, areas.notice.bottom());
     assert_eq!(areas.status.y, areas.menu.bottom());
     assert_eq!(areas.status.bottom(), d.state.height);
-    let content = d.state.transcript.plain_lines(d.state.width).len() as u16;
+    let content = d.state.transcript.content_rows(d.state.width) as u16;
     assert!(content > areas.transcript.height);
 }
 
@@ -938,4 +939,180 @@ fn a_resize_takes_the_window_size_not_the_size_the_event_reports() {
     );
     let empty = translate(Ce::Resize(81, 25), || Ok((0, 0)));
     assert!(matches!(empty, Some(Event::Resize(81, 25))), "{empty:?}");
+}
+
+fn assert_copy_notice_keeps_layout_invariant(d: &mut Driver, label: &str) {
+    assert_eq!(d.state.above_box_notice(), None, "{label}");
+    let before_areas = metacodes_tui::view::layout(&d.state);
+    let before_rows = d.screen_rows();
+    let transcript_end = before_areas.transcript.bottom() as usize;
+
+    d.event(Event::Copied(Some(CopyNotice::SystemClipboard {
+        chars: NonZeroUsize::new(42).unwrap(),
+    })));
+    assert_eq!(d.notice().as_deref(), Some("✓ Copied 42 chars"), "{label}");
+    let copied_areas = metacodes_tui::view::layout(&d.state);
+    let copied_rows = d.screen_rows();
+    assert_eq!(
+        copied_areas.transcript, before_areas.transcript,
+        "{label}: transcript rect shifted on copy"
+    );
+    assert_eq!(
+        copied_areas.notice, before_areas.notice,
+        "{label}: notice rect shifted on copy"
+    );
+    assert_eq!(
+        copied_areas.top_rule, before_areas.top_rule,
+        "{label}: top_rule shifted on copy"
+    );
+    assert_eq!(
+        copied_areas.input, before_areas.input,
+        "{label}: input rect shifted on copy"
+    );
+    assert_eq!(
+        copied_rows[..transcript_end],
+        before_rows[..transcript_end],
+        "{label}: visible transcript rows shifted on copy"
+    );
+    if before_areas.notice.height > 0 {
+        assert!(
+            copied_rows[before_areas.notice.y as usize].contains("Copied 42 chars"),
+            "{label}: {:?}",
+            copied_rows[before_areas.notice.y as usize]
+        );
+    }
+
+    d.event(key(KeyCode::Char('a')));
+    assert_eq!(d.state.above_box_notice(), None, "{label}");
+    let after_areas = metacodes_tui::view::layout(&d.state);
+    let after_rows = d.screen_rows();
+    assert_eq!(
+        after_areas.transcript, before_areas.transcript,
+        "{label}: transcript rect shifted on dismiss"
+    );
+    assert_eq!(
+        after_areas.notice, before_areas.notice,
+        "{label}: notice rect shifted on dismiss"
+    );
+    assert_eq!(
+        after_areas.top_rule, before_areas.top_rule,
+        "{label}: top_rule shifted on dismiss"
+    );
+    assert_eq!(
+        after_areas.input, before_areas.input,
+        "{label}: input rect shifted on dismiss"
+    );
+    assert_eq!(
+        after_rows[..transcript_end],
+        before_rows[..transcript_end],
+        "{label}: visible transcript rows shifted on dismiss"
+    );
+}
+
+#[test]
+fn copy_notice_never_shifts_transcript_or_box_rows() {
+    let dir = tempfile::tempdir().unwrap();
+
+    let mut full_follow = Driver::new(
+        &format!("{}end\n", common::stream_script(80)),
+        80,
+        24,
+        dir.path(),
+    );
+    full_follow.advance(200);
+    assert!(full_follow.state.transcript.is_following());
+    assert_box_at_bottom(&full_follow);
+    assert_copy_notice_keeps_layout_invariant(&mut full_follow, "full bottom-following");
+
+    let mut full_scrolled = Driver::new(
+        &format!("{}end\n", common::stream_script(80)),
+        80,
+        24,
+        dir.path(),
+    );
+    full_scrolled.state.mouse = true;
+    full_scrolled.advance(200);
+    full_scrolled.event(mouse(MouseEventKind::ScrollUp, 5, 5));
+    full_scrolled.event(mouse(MouseEventKind::ScrollUp, 5, 5));
+    assert!(!full_scrolled.state.transcript.is_following());
+    assert_box_at_bottom(&full_scrolled);
+    assert_copy_notice_keeps_layout_invariant(&mut full_scrolled, "full scrolled-up");
+
+    let mut short = Driver::new("await-input\nassistant hi there\nend\n", 80, 24, dir.path());
+    short.event(Event::Paste("go".into()));
+    short.event(key(KeyCode::Enter));
+    short.advance(4);
+    assert_box_right_after_transcript(&short);
+    assert_copy_notice_keeps_layout_invariant(&mut short, "short transcript");
+
+    for (width, height) in [(20, 6), (20, 5), (40, 12)] {
+        let mut tiny = Driver::new(
+            &format!("{}end\n", common::stream_script(40)),
+            width,
+            height,
+            dir.path(),
+        );
+        tiny.advance(100);
+        assert_copy_notice_keeps_layout_invariant(&mut tiny, &format!("tiny {width}x{height}"));
+    }
+}
+
+#[test]
+fn clipboard_jobs_do_not_request_full_screen_clear_unlike_alt_screen_jobs() {
+    use metacodes_tui::app::run::Pending;
+    use metacodes_tui::app::run::finish_terminal_job;
+    use metacodes_tui::app::run::job_needs_clear;
+
+    let dir = tempfile::tempdir().unwrap();
+    let chars = NonZeroUsize::new(12).unwrap();
+    let cases = [
+        (
+            Effect::CopySelection(Selection {
+                anchor: (0, 0),
+                focus: (4, 0),
+            }),
+            Some(Event::Copied(Some(CopyNotice::SystemClipboard { chars }))),
+            false,
+        ),
+        (
+            Effect::CopyText("hello".into()),
+            Some(Event::Copied(Some(CopyNotice::TerminalClipboard { chars }))),
+            false,
+        ),
+        (
+            Effect::PasteClipboard,
+            Some(Event::Paste("pasted".into())),
+            false,
+        ),
+        (Effect::Suspend, None, true),
+        (
+            Effect::ExternalEdit {
+                target: EditTarget::Draft,
+                text: "draft".into(),
+            },
+            None,
+            true,
+        ),
+        (
+            Effect::ExternalEdit {
+                target: EditTarget::Draft,
+                text: "draft".into(),
+            },
+            Some(Event::Edited {
+                target: EditTarget::Draft,
+                outcome: EditOutcome::Text("edited".into()),
+            }),
+            true,
+        ),
+    ];
+
+    for (job, event, expected_clear) in cases {
+        assert_eq!(job_needs_clear(&job), expected_clear, "{job:?}");
+        let mut d = Driver::new("await-input\nend\n", 80, 24, dir.path());
+        let mut pending = Pending::default();
+        finish_terminal_job(&mut d.state, &job, event, &mut d.kernel, &mut pending);
+        assert!(pending.dirty, "{job:?}");
+        assert!(pending.urgent, "{job:?}");
+        assert_eq!(pending.clear, expected_clear, "{job:?}");
+    }
 }

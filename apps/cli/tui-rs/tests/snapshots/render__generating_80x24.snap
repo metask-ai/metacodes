@@ -1,5 +1,6 @@
 ---
 source: tests/render.rs
+assertion_line: 79
 expression: screen(&d)
 ---
 "╭─ metacodes v0.0.0-test ─────────────────────────────────────────────────────╮ "
@@ -14,6 +15,7 @@ expression: screen(&d)
 "  第四行思考                                                                    " Hidden by multi-width symbols: [(3, " "), (5, " "), (7, " "), (9, " "), (11, " ")]
 "✸ Thinking… (5s · ↓ 4.3K tokens)                                                "
 " ⏳ 排队的消息                                                                  " Hidden by multi-width symbols: [(2, " "), (5, " "), (7, " "), (9, " "), (11, " "), (13, " ")]
+"                                                                                "
 "─────────────────────────────────────────────────────────────────────────────── "
 "❯ Try "fix typecheck errors"                                                    "
 "─────────────────────────────────────────────────────────────────────────────── "
@@ -25,6 +27,5 @@ expression: screen(&d)
 "                                                                                "
 "                                                                                "
 "                                                                                "
-"                                                                                "
 
-cursor: Some(Position { x: 2, y: 13 })
+cursor: Some(Position { x: 2, y: 14 })

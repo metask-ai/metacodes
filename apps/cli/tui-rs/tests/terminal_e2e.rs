@@ -264,6 +264,8 @@ fn mouse_on_scrolls_with_the_wheel_and_copies_a_drag_through_osc52() {
     s.send(b"\x1b[<65;5;5M\x1b[<65;5;5M\x1b[<65;5;5M");
     s.wait_for("back at the bottom", |s| s.status().contains("follow"));
     s.settle(Duration::from_millis(60));
+    let before_transcript = s.transcript_rows();
+    let copy_mark = s.raw.len();
     let row = columns(&s.lines()[3], 2, 11);
     s.send(b"\x1b[<0;3;4M\x1b[<32;8;4M\x1b[<32;12;4M\x1b[<0;12;4m");
     s.wait_for("osc 52", |s| find(&s.raw, b"\x1b]52;c;").is_some());
@@ -283,10 +285,26 @@ fn mouse_on_scrolls_with_the_wheel_and_copies_a_drag_through_osc52() {
     s.wait_for("copy notice", |s| {
         s.lines().iter().any(|l| l.ends_with(notice.as_str()))
     });
+    assert_eq!(
+        s.transcript_rows(),
+        before_transcript,
+        "copy notice should not shift the transcript\n{}",
+        s.dump()
+    );
+    assert!(
+        find(&s.raw[copy_mark..], b"\x1b[2J").is_none(),
+        "mouse copy should not trigger a full-screen clear"
+    );
     s.send(b"x");
     s.wait_for("notice gone after a key", |s| {
         !s.lines().iter().any(|l| l.contains(notice.as_str()))
     });
+    assert_eq!(
+        s.transcript_rows(),
+        before_transcript,
+        "clearing the copy notice should not shift the transcript\n{}",
+        s.dump()
+    );
     quit(&mut s);
     let tail = tail_after(&s.raw, b"\x1b]52;c;");
     assert!(
