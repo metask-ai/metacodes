@@ -162,6 +162,7 @@ const mcp_follow = @import("metacodes-internal").mcp.follow;
 const mcp_config_mod = @import("metacodes-internal").mcp.config;
 const tool_changes_mod = @import("metacodes-internal").core.tool_changes;
 const util_time_mod = @import("metacodes-internal").util.time;
+pub const SkillCommand = @import("app/skill_command.zig");
 pub const PermissionPolicy = @import("app/permission_policy.zig");
 pub const KgCommands = @import("app/kg_commands.zig");
 const kg_startup = @import("metacodes-internal").kg.startup;

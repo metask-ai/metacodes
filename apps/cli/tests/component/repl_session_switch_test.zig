@@ -707,8 +707,18 @@ test "L2 REPL a Skill catalog that cannot be resolved again keeps the one the se
     try std.testing.expectEqual(@as(u64, 1), current.version);
     try std.testing.expect(current.find("kept-skill") != null);
 
+    var turn = std.heap.ArenaAllocator.init(a);
+    defer turn.deinit();
+    const selected = current.find("kept-skill").?;
+    const request = try current.invocation(turn.allocator(), selected, null);
+    const expected_id = try turn.allocator().dupe(u8, selected.skill_id);
+    const expected_revision = try turn.allocator().dupe(u8, current.revision);
+    try std.testing.expect(request.skill_id.ptr != selected.skill_id.ptr);
+    try std.testing.expect(request.catalog_revision.ptr != current.revision.ptr);
     const again = try cc.repl_skill_catalog.Catalog.resolve(a, fixture.api, fixture.runtime, inputs, &switches);
     try std.testing.expect(cc.repl_skill_catalog.Catalog.replace(a, &current, again));
+    try std.testing.expectEqualStrings(expected_id, try sdk.borrowedBytes(request.skill_id));
+    try std.testing.expectEqualStrings(expected_revision, try sdk.borrowedBytes(request.catalog_revision));
     try std.testing.expectEqual(@as(u64, 2), current.version);
     try std.testing.expect(current.find("kept-skill") != null);
 }

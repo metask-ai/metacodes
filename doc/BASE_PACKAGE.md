@@ -73,6 +73,13 @@ At startup, `app.invocation.commandName` accepts a launcher name only if the
 script points to this executable. Otherwise it uses a valid command from
 `argv[0]` or the default command. The result borrows its input or is static.
 
+The CLI and the product runtime use `app.skill_sources.defaultSources` to
+list skill directories and their priorities. The caller supplies absolute
+paths and owns the arena. The function does no filesystem discovery. The
+host adds plugin sources after the defaults and passes the original
+priorities and namespaces to the SDK. The runtime still owns parsing,
+conflict resolution and activation.
+
 Both executables use `app.startup.Directories.parse(argv)` with the complete
 argument list, including the program name. It borrows the directory values
 from that list. `consumed` counts leading directory arguments after the

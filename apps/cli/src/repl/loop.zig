@@ -70,7 +70,7 @@ const kernel_runtime = @import("../kernel_runtime.zig");
 const abi_session = @import("../abi_session.zig");
 const foreground = @import("foreground.zig");
 const abi_run_policy = @import("../app/abi_run_policy.zig");
-const skill_cli_adapter = @import("metacodes-internal").skills.cli_adapter;
+const SkillCommand = app_mod.SkillCommand;
 const teamwork = @import("teamwork.zig");
 const feedback_flow_mod = @import("feedback_flow.zig");
 const teammates = @import("../teammates.zig");
@@ -378,7 +378,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             }
         }
 
-        const shaped = tty and isSlashCommandLine(trimmed);
+        const skill_command = SkillCommand.parse(trimmed);
+        const shaped = tty and skill_command != null;
         if (shaped) beginCommandBlock(trimmed);
         defer if (shaped) cmd_output.end();
 
@@ -764,57 +765,9 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             }
         }
 
-        // 用户显式 /<skill-name> [args] 触发。所有内建 Command 已先消费，
-        // 因而同名 Skill 不会劫持 /review、/commit 等产品路由。
-        if (trimmed.len > 0 and trimmed[0] == '/') {
-            // A Skill run streams the model's reply straight to the terminal:
-            // the echo goes first and the block closes. An unknown name gets
-            // the unknown-command report in place of the echo.
-            if (shaped) {
-                const head = switch (skill_cli_adapter.parseSlashSyntax(trimmed[1..])) {
-                    .command => |value| value,
-                    .not_a_command => unreachable, // `shaped` checked the syntax
-                };
-                if (app.skill_runtime.findRecord(head) == null and app.skill_runtime.findIssue(head) == null) {
-                    reportUnknownCommand(app, trimmed);
-                    continue;
-                }
-                if (!app.skill_runtime.overrideState(head).userInvocable()) {
-                    reportSkillDisabled(trimmed, tty);
-                    continue;
-                }
-                cmd_output.end();
-            }
-            // Activation builds the Skill policy frame from the tool list
-            // (cached for the session), and a fork sends a request: both
-            // need every MCP server's tools in it.
-            switch (skill_cli_adapter.parseSlashSyntax(trimmed[1..])) {
-                .command => |head| if (app.skill_runtime.findRecord(head) != null and
-                    app.skill_runtime.overrideState(head).userInvocable())
-                {
-                    // A Skill run is a model request (a fork sends its own).
-                    if (refusedUnbound(app)) continue;
-                    if (!try awaitLocalTools(&turn_host)) continue;
-                },
-                .not_a_command => {},
-            }
-            if (try runCatalogSkill(&turn_host, abi_start.skills, trimmed[1..])) continue;
-            switch (try skill_cli_adapter.handleSlash(app, allocator, trimmed[1..])) {
-                .handled => continue,
-                .disabled => {
-                    reportSkillDisabled(trimmed, tty);
-                    continue;
-                },
-                .run => {
-                    cmd_output.print("\x1b[31m{s}: this Skill is not in the session's Skill catalog\x1b[0m\n", .{trimmed});
-                    continue;
-                },
-                .unknown_command => {
-                    reportUnknownCommand(app, trimmed);
-                    continue;
-                },
-                .not_a_command => {},
-            }
+        if (skill_command) |command| {
+            try runSkillCommand(&turn_host, command, trimmed);
+            continue;
         }
         // Not a command after all: the block (if any) closes before the turn.
         cmd_output.end();
@@ -1449,32 +1402,36 @@ fn syncAbiSkills(host: *const TurnHost, reason: *skill_catalog.Reason) bool {
     return host.frontend.syncSkills(catalog, reason);
 }
 
-fn runCatalogSkill(host: *const TurnHost, skills: ?*skill_catalog.Catalog, rest: []const u8) !bool {
-    const catalog = skills orelse return false;
-    const head = switch (skill_cli_adapter.parseSlashSyntax(rest)) {
-        .command => |value| value,
-        .not_a_command => return false,
-    };
-    const skill = catalog.find(head) orelse return false;
-    if (!skill.user_invocable or !host.app.skill_runtime.overrideState(head).userInvocable()) return false;
-    const values = skill_cli_adapter.parseSlashValues(host.allocator, std.mem.trim(u8, rest[head.len..], " \t")) catch |err| {
-        cmd_output.print("\x1b[31m/{s}: invalid Skill arguments: {s}\x1b[0m\n", .{ head, @errorName(err) });
-        return true;
-    };
-    defer {
-        for (values) |value| host.allocator.free(value);
-        host.allocator.free(values);
+fn runSkillCommand(host: *const TurnHost, command: SkillCommand, line: []const u8) !void {
+    const app = host.app;
+    const status = command.status(app);
+    if (host.tty) {
+        switch (status) {
+            .unknown => return reportUnknownCommand(app, line),
+            .disabled => return reportSkillDisabled(line, true),
+            .ready, .unavailable => cmd_output.end(),
+        }
     }
-    const arguments = if (values.len == 0) null else try std.json.Stringify.valueAlloc(host.allocator, .{ .values = values }, .{});
-    defer if (arguments) |owned| host.allocator.free(owned);
-    var invocation = std.mem.zeroes(sdk.types.RunInputV1);
-    invocation.struct_size = @sizeOf(sdk.types.RunInputV1);
-    invocation.kind_code = sdk.types.RUN_INPUT_SKILL;
-    invocation.skill_id = sdk.bytesView(skill.skill_id);
-    invocation.catalog_revision = sdk.bytesView(catalog.revision);
-    if (arguments) |encoded| invocation.arguments_json = sdk.bytesView(encoded);
-    try runTurnAbi(host, .skill, .{ .typed = invocation });
-    return true;
+    if (status == .ready) {
+        if (refusedUnbound(app)) return;
+        if (!try awaitLocalTools(host)) return;
+    }
+
+    const catalog = host.start.skills;
+    const skill = if (catalog) |current| current.find(command.name) else null;
+    var arena = std.heap.ArenaAllocator.init(host.allocator);
+    defer arena.deinit();
+    switch (try command.dispatch(app, &arena, skill != null and skill.?.user_invocable)) {
+        .catalog => |arguments| {
+            const invocation = try catalog.?.invocation(arena.allocator(), skill.?, arguments);
+            try runTurnAbi(host, .skill, .{ .typed = invocation });
+        },
+        .invalid_arguments => |err| cmd_output.print("\x1b[31m/{s}: invalid Skill arguments: {s}\x1b[0m\n", .{ command.name, @errorName(err) }),
+        .handled => {},
+        .disabled => reportSkillDisabled(line, host.tty),
+        .missing_from_catalog => cmd_output.print("\x1b[31m{s}: this Skill is not in the session's Skill catalog\x1b[0m\n", .{line}),
+        .unknown => reportUnknownCommand(app, line),
+    }
 }
 
 fn printEditableAbi(host: *const TurnHost) void {
@@ -1888,11 +1845,7 @@ fn renderEcho(submitted: []const u8) ?[]u8 {
 /// than a prompt: `/` then a valid invocation name. `/usr/bin/env` is a prompt.
 fn isSlashCommandLine(line: []const u8) bool {
     const trimmed = std.mem.trim(u8, line, " \t\r\n");
-    if (trimmed.len < 2 or trimmed[0] != '/') return false;
-    return switch (skill_cli_adapter.parseSlashSyntax(trimmed[1..])) {
-        .command => true,
-        .not_a_command => false,
-    };
+    return SkillCommand.parse(trimmed) != null;
 }
 
 /// The `/` catalog for this session: built-ins, then user-invocable Skills

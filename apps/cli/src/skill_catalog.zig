@@ -1,7 +1,7 @@
 const std = @import("std");
 const sdk = @import("agentcore-sdk");
 const pfs = @import("platform").fs;
-const catalog_mod = @import("metacodes-internal").skills.runtime.catalog;
+const source_policy = @import("metacodes-base").app.skill_sources;
 const wire = sdk.types;
 
 pub const Reason = struct {
@@ -21,7 +21,7 @@ pub const Inputs = struct {
     state_root: []const u8,
     codex_home: []const u8 = "",
     additional_dirs: []const []const u8 = &.{},
-    plugin_sources: []const catalog_mod.Source = &.{},
+    plugin_sources: []const source_policy.Source = &.{},
 };
 
 pub const Skill = struct {
@@ -79,6 +79,7 @@ pub const Catalog = struct {
             return self;
         }
         self.handle = handle;
+        errdefer self.release(handle.?);
         const encoded = if (bytes.ptr) |ptr| ptr[0..@intCast(bytes.len)] else return self;
         var parsed = sdk.decodeSkillCatalog(gpa, encoded) catch return self;
         defer parsed.deinit();
@@ -146,6 +147,16 @@ pub const Catalog = struct {
         return null;
     }
 
+    pub fn invocation(self: *const Catalog, arena: std.mem.Allocator, skill: Skill, arguments: ?[]const u8) error{OutOfMemory}!wire.RunInputV1 {
+        var input = std.mem.zeroes(wire.RunInputV1);
+        input.struct_size = @sizeOf(wire.RunInputV1);
+        input.kind_code = wire.RUN_INPUT_SKILL;
+        input.skill_id = sdk.bytesView(try arena.dupe(u8, skill.skill_id));
+        input.catalog_revision = sdk.bytesView(try arena.dupe(u8, self.revision));
+        if (arguments) |encoded| input.arguments_json = sdk.bytesView(encoded);
+        return input;
+    }
+
     pub fn destroy(self: *Catalog, gpa: std.mem.Allocator) void {
         if (self.handle) |handle| self.release(handle);
         self.arena.deinit();
@@ -160,7 +171,7 @@ pub const Catalog = struct {
 };
 
 fn additionalSources(a: std.mem.Allocator, inputs: Inputs, query: *wire.SkillCatalogQueryV1) error{OutOfMemory}![]wire.SkillSourceV1 {
-    const defaults = try catalog_mod.defaultSources(a, .{
+    const defaults = try source_policy.defaultSources(a, .{
         .cwd = inputs.cwd,
         .workspace_root = inputs.repo_root,
         .home = inputs.workspace_home,
@@ -171,7 +182,7 @@ fn additionalSources(a: std.mem.Allocator, inputs: Inputs, query: *wire.SkillCat
     const workspace_default = try std.fs.path.join(a, &.{ inputs.workspace_root, ".agents", "skills" });
     const user_default = try std.fs.path.join(a, &.{ inputs.workspace_home, ".agents", "skills" });
     var sources: std.ArrayList(wire.SkillSourceV1) = .empty;
-    for ([_][]const catalog_mod.Source{ defaults, inputs.plugin_sources }) |group| for (group) |source| {
+    for ([_][]const source_policy.Source{ defaults, inputs.plugin_sources }) |group| for (group) |source| {
         const priority: i32 = @intCast(@min(source.priority, std.math.maxInt(i32)));
         if (std.mem.eql(u8, source.root, workspace_default)) {
             query.default_workspace_source_priority = priority;
