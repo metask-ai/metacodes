@@ -156,3 +156,5 @@ Linux and Windows x64; on Windows, Node does not ship its headers, so point
 package. Skills,
 MCP, checkpoints, goals and teams exist in the ABI but are not wrapped yet;
 contributions welcome.
+
+`session.abortTeamworkInterview(runId)` targets an active interview on the same Session. `session.listJobs().teamwork` reports the pending proposal ID and the liveness of workers started by this Session.

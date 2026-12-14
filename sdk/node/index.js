@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-const ABI_REVISION = 34;
+const ABI_REVISION = 35;
 const BUILTIN_TOOLS = [
   'ExecuteCode',
   'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'BashOutput', 'KillShell',
@@ -669,6 +669,14 @@ class Session {
 
   stopBackgroundWork() {
     this._native.sessionStopBackground(this._handle);
+  }
+
+  abortTeamworkInterview(runId) {
+    this._native.sessionAbortTeamworkInterview(this._handle, JSON.stringify({ run_id: runId }));
+  }
+
+  listJobs() {
+    return JSON.parse(this._native.sessionListJobs(this._handle));
   }
 
   listTasks() {

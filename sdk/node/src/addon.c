@@ -1439,7 +1439,7 @@ static napi_value session_stop_background(napi_env env, napi_callback_info info)
     return result;
 }
 
-static napi_value session_list_tasks(napi_env env, napi_callback_info info) {
+static napi_value session_list(napi_env env, napi_callback_info info, bool tasks) {
     size_t argc = 1;
     napi_value argv[1];
     napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
@@ -1448,17 +1448,32 @@ static napi_value session_list_tasks(napi_env env, napi_callback_info info) {
     const uint8_t request[] = "{}";
     metask_agentcore_bytes_view_v1 view = {request, 2};
     metask_agentcore_owned_bytes_v1 output = {NULL, 0}, diagnostic = {NULL, 0};
-    uint32_t status = g_api->jobs->list_tasks(session->handle, view, &output, &diagnostic);
-    if (status != METASK_AGENTCORE_STATUS_OK) {
-        g_api->buffer_release(&output);
-        throw_status(env, "jobs.list_tasks", status, &diagnostic);
-        return NULL;
-    }
-    g_api->buffer_release(&diagnostic);
-    napi_value value;
-    napi_create_string_utf8(env, output.ptr ? (const char *)output.ptr : "", (size_t)output.len, &value);
-    g_api->buffer_release(&output);
-    return value;
+    metask_agentcore_session_json_request_fn_v1 slot = tasks ? g_api->jobs->list_tasks : g_api->jobs->list;
+    uint32_t status = slot(session->handle, view, &output, &diagnostic);
+    return json_output(env, tasks ? "jobs.list_tasks" : "jobs.list", status, &output, &diagnostic);
+}
+
+static napi_value session_list_tasks(napi_env env, napi_callback_info info) {
+    return session_list(env, info, true);
+}
+
+static napi_value session_list_jobs(napi_env env, napi_callback_info info) {
+    return session_list(env, info, false);
+}
+
+static napi_value session_abort_teamwork_interview(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value argv[2];
+    napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+    if (argc != 2) { napi_throw_type_error(env, NULL, "session and request are required"); return NULL; }
+    session_t *session = get_session(env, argv[0]);
+    if (session == NULL) return NULL;
+    owned_t request;
+    if (!get_string(env, argv[1], &request)) return NULL;
+    metask_agentcore_owned_bytes_v1 output = {NULL, 0}, diagnostic = {NULL, 0};
+    uint32_t status = g_api->teamwork->abort_interview(session->handle, view_of(&request), &output, &diagnostic);
+    free(request.ptr);
+    return json_output(env, "teamwork.abort_interview", status, &output, &diagnostic);
 }
 
 static napi_value session_set_model(napi_env env, napi_callback_info info) {
@@ -1704,6 +1719,8 @@ NAPI_MODULE_INIT() {
     EXPORT("sessionUpdateCredential", session_update_credential);
     EXPORT("sessionDescribe", session_describe);
     EXPORT("sessionSetRunPolicy", session_set_run_policy);
+    EXPORT("sessionAbortTeamworkInterview", session_abort_teamwork_interview);
+    EXPORT("sessionListJobs", session_list_jobs);
     EXPORT("sessionListTasks", session_list_tasks);
     EXPORT("sessionStopBackground", session_stop_background);
     EXPORT("sessionPollEvents", session_poll_events);

@@ -1992,7 +1992,7 @@ const AbiSession = struct {
             self.recordCallbackStatus(status);
             self.teamwork.observation_status = status;
             self.facade_poisoned.store(true, .release);
-            self.teamwork.abort.abort(.user_ctrl_c);
+            self.teamwork.observer_abort.abort(.user_ctrl_c);
         }
         const json = stringifyJson(allocator, observation) catch return error.OutOfMemory;
         defer allocator.free(json);
@@ -10937,6 +10937,13 @@ fn teamworkInterview(self: *AbiSession, request: []const u8, failure: *auth_logi
     return teamwork_session.interviewProposal(&self.teamwork, request, failure);
 }
 
+fn teamworkAbortInterview(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    self.call_mutex.lock();
+    defer self.call_mutex.unlock();
+    if (self.call_state == .destroying or self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return teamwork_session.abortInterview(&self.teamwork, request, failure);
+}
+
 fn teamworkStart(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
@@ -11009,7 +11016,7 @@ fn sessionRequestBackground(handle: ?*wire.SessionHandle, run_id: u64, out_error
 
 fn jobsList(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
-    return jobs_admin.list(self.core_session, request, failure);
+    return jobs_admin.list(self.core_session, &self.teamwork, request, failure);
 }
 
 fn jobsListTasks(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
@@ -11101,6 +11108,7 @@ const teamwork_api_v1 = wire.TeamworkApiV1{
     .prepare = SessionJsonCall(teamworkPrepare).run,
     .interview = SessionJsonCall(teamworkInterview).run,
     .start = SessionJsonCall(teamworkStart).run,
+    .abort_interview = SessionJsonCall(teamworkAbortInterview).run,
 };
 
 const kg_api_v1 = wire.KgApiV1{
@@ -11662,9 +11670,9 @@ test "ABI discovery is versioned" {
     try std.testing.expect(metask_agentcore_get_api(0) == null);
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
-    try std.testing.expectEqual(@as(u32, 34), api.abi_revision);
+    try std.testing.expectEqual(@as(u32, 35), api.abi_revision);
     try std.testing.expectEqual(@as(usize, 144), api.struct_size);
-    try std.testing.expectEqual(@as(u32, 40), api.teamwork.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 48), api.teamwork.?.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.team.?.struct_size);
     try std.testing.expect(api.team.?.read_inbox != null);
     try std.testing.expect(api.team.?.take_spawn != null);

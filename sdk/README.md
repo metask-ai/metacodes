@@ -1,7 +1,7 @@
 # AgentCore SDK
 
 This directory contains source-free host bindings for the experimental AgentCore
-C ABI v1 revision 34.
+C ABI v1 revision 35.
 
 The negotiated Session Control table is 176 bytes. Its optional `initialize` slot takes a
 separate 48-byte SessionInitializeConfigV1 referencing exactly one existing
@@ -64,6 +64,8 @@ hosts reading the callback JSON can match the same keys. Python listeners
 can select `event["teamwork_snapshot"]` or `event["teamwork_event"]["snapshot"]`;
 Node listeners can select `event.teamwork_snapshot ?? event.teamwork_event?.snapshot`.
 See the [four source-free examples](fixtures/agentcore-teamwork-events-v1.jsonl).
+
+Hosts can cancel a blocking interview by run ID using `teamwork.abort_interview`. Read `jobs.list.teamwork` for the pending proposal and the liveness of workers started by this Session.
 
 For mixed interactive input, append text or ordered text/image parts with
 `session_control.append_input`, then run `RUN_INPUT_CONTINUE_HISTORY` (5) once.

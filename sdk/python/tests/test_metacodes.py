@@ -709,6 +709,10 @@ class PythonSdkTest(unittest.TestCase):
                 session = self.session(runtime, provider)
                 description = session.describe()
                 self.assertEqual(session.list_tasks(), {"tasks": []})
+                self.assertEqual(session.list_jobs()["teamwork"], {"pending_run_id": None, "runs": []})
+                with self.assertRaises(metacodes.AgentCoreError) as refused:
+                    session.abort_teamwork_interview("unknown")
+                self.assertEqual(refused.exception.status_name, "INVALID_STATE")
                 session.set_model("mock-model-2")
                 self.assertIn("mock-model-2", str(session.describe()))
         self.assertIn("mock-model", str(description))

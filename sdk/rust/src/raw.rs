@@ -6,7 +6,7 @@ pub const METASK_AGENTCORE_CALLBACK_FLAGS_ALL: u64 = 3;
 
 pub const METASK_AGENTCORE_ABI_V1: u32 = 1;
 pub const METASK_AGENTCORE_ABI_V1_EXTENSIONS: u32 = 65537;
-pub const METASK_AGENTCORE_ABI_REVISION: u32 = 34;
+pub const METASK_AGENTCORE_ABI_REVISION: u32 = 35;
 pub const METASK_AGENTCORE_STATUS_OK: u32 = 0;
 pub const METASK_AGENTCORE_STATUS_INVALID_ARGUMENT: u32 = 1;
 pub const METASK_AGENTCORE_STATUS_OUT_OF_MEMORY: u32 = 2;
@@ -3351,11 +3351,12 @@ pub struct metask_agentcore_teamwork_api_v1 {
     pub prepare: metask_agentcore_session_json_request_fn_v1,
     pub interview: metask_agentcore_session_json_request_fn_v1,
     pub start: metask_agentcore_session_json_request_fn_v1,
+    pub abort_interview: metask_agentcore_session_json_request_fn_v1,
 }
 #[allow(clippy::unnecessary_operation, clippy::identity_op)]
 const _: () = {
     ["Size of metask_agentcore_teamwork_api_v1"]
-        [::std::mem::size_of::<metask_agentcore_teamwork_api_v1>() - 40usize];
+        [::std::mem::size_of::<metask_agentcore_teamwork_api_v1>() - 48usize];
     ["Alignment of metask_agentcore_teamwork_api_v1"]
         [::std::mem::align_of::<metask_agentcore_teamwork_api_v1>() - 8usize];
     ["Offset of field: metask_agentcore_teamwork_api_v1::struct_size"]
@@ -3370,6 +3371,8 @@ const _: () = {
         [::std::mem::offset_of!(metask_agentcore_teamwork_api_v1, interview) - 24usize];
     ["Offset of field: metask_agentcore_teamwork_api_v1::start"]
         [::std::mem::offset_of!(metask_agentcore_teamwork_api_v1, start) - 32usize];
+    ["Offset of field: metask_agentcore_teamwork_api_v1::abort_interview"]
+        [::std::mem::offset_of!(metask_agentcore_teamwork_api_v1, abort_interview) - 40usize];
 };
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]

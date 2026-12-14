@@ -5,11 +5,11 @@
 /// semantics may change incompatibly between commits. Pin an exact bundle.
 pub const ABI_VERSION_V1: u32 = 1;
 pub const ABI_V1_EXTENSIONS: u32 = 0x00010001;
-pub const ABI_REVISION: u32 = 34;
+pub const ABI_REVISION: u32 = 35;
 
 comptime {
     if (@sizeOf(usize) != 8)
-        @compileError("AgentCore ABI v1 revision 34 requires a 64-bit pointer ABI");
+        @compileError("AgentCore ABI v1 revision 35 requires a 64-bit pointer ABI");
 }
 
 pub const Status = enum(u32) {
@@ -1961,6 +1961,7 @@ pub const TeamworkApiV1 = extern struct {
     prepare: ?SessionJsonRequestFnV1,
     interview: ?SessionJsonRequestFnV1,
     start: ?SessionJsonRequestFnV1,
+    abort_interview: ?SessionJsonRequestFnV1,
 };
 
 pub const KgApiV1 = extern struct {
@@ -2055,7 +2056,7 @@ test "ABI v1 public layouts are fixed on supported 64-bit targets" {
     try std.testing.expectEqual(@as(usize, 32), @offsetOf(GoalUpdateV1, "action_code"));
     try std.testing.expectEqual(@as(usize, 144), @sizeOf(ApiV1));
     try std.testing.expectEqual(@as(usize, 136), @offsetOf(ApiV1, "teamwork"));
-    try std.testing.expectEqual(@as(usize, 40), @sizeOf(TeamworkApiV1));
+    try std.testing.expectEqual(@as(usize, 48), @sizeOf(TeamworkApiV1));
     try std.testing.expectEqual(@as(usize, 112), @offsetOf(ApiV1, "transcript"));
     try std.testing.expectEqual(@as(usize, 120), @offsetOf(ApiV1, "jobs"));
     try std.testing.expectEqual(@as(usize, 128), @offsetOf(ApiV1, "kg"));
@@ -2285,9 +2286,9 @@ test "permission mode names parse to their codes" {
     try std.testing.expect(PermissionMode.fromCode(0) == null);
 }
 
-test "Revision 34 keeps MCP wire codes stable" {
+test "Revision 35 keeps MCP wire codes stable" {
     const std = @import("std");
-    try std.testing.expectEqual(@as(u32, 34), ABI_REVISION);
+    try std.testing.expectEqual(@as(u32, 35), ABI_REVISION);
     try std.testing.expectEqual(@as(u32, 1), MCP_NEGOTIATION_AUTO);
     try std.testing.expectEqual(@as(u32, 2), MCP_NEGOTIATION_MODERN_ONLY);
     try std.testing.expectEqual(@as(u32, 3), MCP_NEGOTIATION_LEGACY_ONLY);

@@ -174,6 +174,8 @@ export class Session {
   updateCredential(apiKey: string): void;
   describe(): Record<string, unknown>;
   setRunPolicy(policy: Record<string, unknown>): Record<string, unknown>;
+  abortTeamworkInterview(runId: string): void;
+  listJobs(): Record<string, unknown>;
   listTasks(): Record<string, unknown>;
   stopBackgroundWork(): void;
   stopBackgroundWorkAsync(): Promise<void>;
