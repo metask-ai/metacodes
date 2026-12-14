@@ -2501,7 +2501,7 @@ pub const App = struct {
         // profile says (#499's provider half). The process-scoped session
         // holding it is dropped: a turn boundary must not refresh it back.
         result.sign_in = try oauth_revoke_mod.forgetStoredLogin(app.allocator, app.stateRoot(), profile, oauth_revoke_mod.DEFAULT_WAIT_MS);
-        const after = try app.adoptProviderSignOut(provider_id, removed, result.sign_in.removed);
+        const after = try app.adoptProviderSignOut(provider_id.slice(), removed, result.sign_in.removed);
         result.unbound = after.unbound;
         result.local_variable = after.local_variable;
         result.shell_variable = after.shell_variable;
@@ -2514,7 +2514,8 @@ pub const App = struct {
         shell_variable: ?[]const u8 = null,
     };
 
-    pub fn adoptProviderSignOut(app: *App, provider_id: provider_ids_mod.Slug, key_removed: bool, sign_in_removed: bool) !ProviderSignedOut {
+    pub fn adoptProviderSignOut(app: *App, provider_name: []const u8, key_removed: bool, sign_in_removed: bool) !ProviderSignedOut {
+        const provider_id = try provider_ids_mod.Slug.parse(provider_name);
         const host = try app.providerHost();
         var result: ProviderSignedOut = .{};
         if (app.oauth_session_provider) |id| if (id.eql(provider_id) and !provider_id.eqlText("metask")) {
@@ -2554,7 +2555,8 @@ pub const App = struct {
     /// session on another provider, or on no route, is left as it is. True
     /// when the session moved; a binding that fails is logged and leaves the
     /// previous one in force.
-    pub fn adoptProviderLogin(app: *App, provider_id: provider_ids_mod.Slug) bool {
+    pub fn adoptProviderLogin(app: *App, provider_name: []const u8) bool {
+        const provider_id = provider_ids_mod.Slug.parse(provider_name) catch return false;
         // Metask's sign-in moves the session itself (`applyMetaskSession`),
         // onto the gateway the new session names.
         if (provider_id.eqlText("metask")) return false;
@@ -3845,6 +3847,7 @@ pub const App = struct {
     }
 
     pub const ModelListing = model_listing_mod.ModelListing;
+    pub const ModelCommit = model_listing_mod.Commit;
 
     pub fn refreshModelListing(app: *App) !void {
         const listing = app.listModelOffers() catch |err| {
@@ -4014,7 +4017,7 @@ pub const App = struct {
     /// is why nothing is mutated until the binding exists.
     pub fn commitModelSelection(
         app: *App,
-        commit: model_listing_mod.Commit,
+        commit: ModelCommit,
     ) !provider_control_plane.CommitOutcome {
         const host = try app.providerHost();
         app.last_persist_error = null;
@@ -5294,20 +5297,27 @@ pub const App = struct {
         return true;
     }
 
+    pub fn validProviderId(name: []const u8) bool {
+        _ = provider_ids_mod.Slug.parse(name) catch return false;
+        return true;
+    }
+
     /// Enable, disable, or remove a provider instance through the control
     /// plane, and re-apply the result to the live catalog.
     ///
     /// Disabling preserves the instance's configuration and credential
     /// references; removing does not. Both take effect in every UI at once,
     /// because they change the catalog every UI reads.
-    pub fn setProviderEnabled(app: *App, id: provider_ids_mod.Slug, enabled: bool) !void {
+    pub fn setProviderEnabled(app: *App, name: []const u8, enabled: bool) !void {
+        const id = try provider_ids_mod.Slug.parse(name);
         var store = try provider_config_store.Store.initHome(app.allocator, app.stateRoot());
         defer store.deinit();
         const result = try provider_config_store.setProviderEnabled(&store, id, enabled, null);
         try app.reapplyProviderConfiguration(&store, result.config_revision);
     }
 
-    pub fn removeProviderSettings(app: *App, id: provider_ids_mod.Slug) !void {
+    pub fn removeProviderSettings(app: *App, name: []const u8) !void {
+        const id = try provider_ids_mod.Slug.parse(name);
         var store = try provider_config_store.Store.initHome(app.allocator, app.stateRoot());
         defer store.deinit();
         const result = try provider_config_store.removeProvider(&store, id, null);
@@ -5329,7 +5339,8 @@ pub const App = struct {
     /// it is running on — that would be a worse surprise — but saying only
     /// "Disabled" while the session keeps using it is a message that describes
     /// something other than what happened.
-    pub fn isRoutedThrough(app: *App, id: provider_ids_mod.Slug) bool {
+    pub fn isRoutedThrough(app: *App, name: []const u8) bool {
+        const id = provider_ids_mod.Slug.parse(name) catch return false;
         // Creates the host if this is the first thing to need it, which also
         // seeds the route a `--provider` session started on — without that the
         // kernel has no current offer and this always answered "no".

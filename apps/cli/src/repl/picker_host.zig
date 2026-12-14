@@ -60,16 +60,102 @@ fn pageRowsFor(rows: u16) usize {
     return @min(@as(usize, @intCast(third)), 12);
 }
 
+fn named(comptime Target: type, value: anytype) Target {
+    return switch (value) {
+        inline else => |tag| @field(Target, @tagName(tag)),
+    };
+}
+
+fn optionalText(arena: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
+    return if (text) |bytes| try arena.dupe(u8, bytes) else null;
+}
+
+pub fn snapshotOf(gpa: std.mem.Allocator, listing: *const app_mod.App.ModelListing) !picker_catalog.Snapshot {
+    const page = listing.listed orelse return error.CatalogUnavailable;
+    var storage = std.heap.ArenaAllocator.init(gpa);
+    errdefer storage.deinit();
+    const arena = storage.allocator();
+    const offers = try arena.alloc(picker_mod.OfferSummary, page.offers.len);
+    for (page.offers, offers) |*source, *offer| {
+        const controls = try arena.alloc(picker_catalog.ControlSpec, source.controls.len);
+        for (source.controls, controls) |*spec, *control| {
+            const values = try arena.alloc([]const u8, spec.allowed_values.len);
+            for (spec.allowed_values, values) |value, *target| target.* = try arena.dupe(u8, value);
+            control.* = .{
+                .id = try arena.dupe(u8, spec.id),
+                .label = try arena.dupe(u8, spec.label),
+                .kind = named(@FieldType(picker_catalog.ControlSpec, "kind"), spec.kind),
+                .allowed_values = values,
+                .default_value = if (spec.default_value) |*v| switch (v.*) {
+                    .text => |*text| try arena.dupe(u8, text.slice()),
+                    else => null,
+                } else null,
+                .cost_latency_warning = try optionalText(arena, spec.cost_latency_warning),
+            };
+        }
+        offer.* = .{
+            .offer_id = .{ .bytes = source.offer_id.render() },
+            .offer_revision = source.offer_revision,
+            .provider_id = try .parse(source.provider_id.slice()),
+            .channel_id = try .parse(source.channel_id.slice()),
+            .display_name = try arena.dupe(u8, source.display_name),
+            .request_model_id = try arena.dupe(u8, source.request_model_id),
+            .canonical_model_id = try optionalText(arena, source.canonical_model_id),
+            .protocol = try arena.dupe(u8, source.protocol),
+            .credential_ref = if (source.credential_ref) |*ref| try picker_mod.Slug.parse(ref.slice()) else null,
+            .region = try optionalText(arena, source.region),
+            .plan = try optionalText(arena, source.plan),
+            .limits = .{ .context_window = source.limits.context_window },
+            .price = if (source.quote.priced()) |price| .{
+                .currency = try .parse(price.currency.slice()),
+                .billing_unit = named(@FieldType(picker_catalog.Price, "billing_unit"), price.billing_unit),
+                .input_price_micros = price.input_price_micros,
+                .output_price_micros = price.output_price_micros,
+                .estimated = price.estimated,
+            } else null,
+            .controls = controls,
+        };
+    }
+    const notes = try arena.alloc(picker_mod.ProviderNote, listing.notes.items.len);
+    for (listing.notes.items, notes) |*source, *note| {
+        note.* = .init(try .parse(source.provider.slice()), source.name(), named(picker_mod.ProviderNote.Origin, source.origin));
+    }
+    const ready = try arena.dupe(bool, listing.ready.items);
+    return .{
+        .arena = storage,
+        .offers = offers,
+        .notes = notes,
+        .ready = ready,
+        .current = if (listing.current) |id| .{ .bytes = id.render() } else null,
+    };
+}
+
+pub fn listNote(app: *const app_mod.App, now: i64) ?picker_mod.ListNote {
+    const note = app.openRouterListNote(now) orelse return null;
+    return .init(picker_mod.Slug.parse(note.provider.slice()) catch return null, note.name(), switch (note.state) {
+        .downloading => |bytes| .{ .downloading = bytes },
+        .failed => |failure| .{ .failed = named(picker_mod.ListNote.Failure, failure) },
+    });
+}
+
+pub fn selection(commit: picker_mod.Commit) !app_mod.App.ModelCommit {
+    var request = try app_mod.App.ModelCommit.init(commit.offer_id.slice(), commit.offer_revision, named(@FieldType(app_mod.App.ModelCommit, "scope"), commit.scope));
+    for (&commit.controls.choices) |*slot| {
+        if (slot.*) |*choice| try request.setControl(choice.id.slice(), choice.text.slice());
+    }
+    return request;
+}
+
 pub fn open(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
     app.refreshModelListing() catch {};
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&path_buf);
     const guide = app.credentialGuide(fixed.allocator()) catch app_mod.App.CredentialGuide{};
+    const snapshot = snapshotOf(ui.picker.allocator, &app.model_listing) catch null;
     guard.lock();
     defer guard.unlock();
-    ui.picker.offers.clearRetainingCapacity();
-    picker_catalog.publish(&ui.picker, &app.model_listing) catch ui.picker.markFailed();
-    ui.picker.restart();
+    ui.picker.publish(snapshot orelse .{}, true);
+    if (snapshot == null) ui.picker.markFailed();
     // Where a credential goes: for a commit that finds none, and for a list
     // no provider is configured for (#488).
     ui.picker.setLocalConfig(guide.path, guide.url);
@@ -83,19 +169,20 @@ pub fn open(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
     // how; the user's own `/model` and Ctrl+O open as they always have.
     if (app.pending_picker_preset) |preset| {
         app.pending_picker_preset = null;
-        ui.picker.presetScope(preset.scope);
+        ui.picker.presetScope(named(picker_mod.Scope, preset.scope));
         if (preset.filter_len > 0) ui.picker.presetFilter(preset.filter());
     }
-    _ = ui.picker.setListNote(app.openRouterListNote(util_time.nowMs()));
+    _ = ui.picker.setListNote(listNote(app, util_time.nowMs()));
     setOpen(ui, true);
 }
 
 pub fn keep(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
+    const snapshot = snapshotOf(ui.picker.allocator, &app.model_listing) catch null;
     guard.lock();
     defer guard.unlock();
-    picker_catalog.publish(&ui.picker, &app.model_listing) catch ui.picker.markFailed();
+    if (snapshot) |fresh| ui.picker.publish(fresh, false) else ui.picker.markFailed();
     ui.picker.page_rows = pageRowsFor(ui.rows);
-    _ = ui.picker.setListNote(app.openRouterListNote(util_time.nowMs()));
+    _ = ui.picker.setListNote(listNote(app, util_time.nowMs()));
     setOpen(ui, true);
 }
 
@@ -107,7 +194,7 @@ pub fn relist(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
 pub fn renote(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) bool {
     const now = util_time.nowMs();
     app.sampleOpenRouterProgress(now);
-    const note = app.openRouterListNote(now);
+    const note = listNote(app, now);
     guard.lock();
     defer guard.unlock();
     return ui.picker.setListNote(note);
@@ -146,14 +233,11 @@ fn refresh(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
     publishListing(ui, &app.model_listing, guard);
 }
 
-/// The locked half of a refresh: `listing` becomes the picker's snapshot.
-/// This swap is what a frame must not see halfway: `adopt` clears the offer
-/// list and refills it, possibly into a new buffer, while the view indexes
-/// it by the rows it grouped.
 pub fn publishListing(ui: *ui_state.UiState, listing: *const app_mod.App.ModelListing, guard: Guard) void {
+    const snapshot = snapshotOf(ui.picker.allocator, listing) catch null;
     guard.lock();
     defer guard.unlock();
-    picker_catalog.publish(&ui.picker, listing) catch ui.picker.markFailed();
+    if (snapshot) |fresh| ui.picker.publish(fresh, false) else ui.picker.markFailed();
 }
 
 /// What the last commit did, a line or two. Stable until the picker is
@@ -217,14 +301,22 @@ pub fn onPaste(ui: *ui_state.UiState, text: []const u8, guard: Guard) void {
     ui.picker.onPaste(text);
 }
 
+fn switchFailed(ui: *ui_state.UiState, guard: Guard, err: anyerror) Result {
+    guard.lock();
+    defer guard.unlock();
+    ui.picker.setNotice("switch failed ({s}); the previous route is still active", .{@errorName(err)});
+    return .redraw;
+}
+
 /// Commit through the kernel (IO, outside the guard), then say how it went
 /// in the picker (under it).
 fn apply(app: *app_mod.App, ui: *ui_state.UiState, commit: picker_mod.Commit, guard: Guard) Result {
     // Who bills the session before the commit, to say so when it changes.
-    const provider = app.selectionProvider(commit.offer_id);
+    const request = selection(commit) catch |err| return switchFailed(ui, guard, err);
+    const provider = app.selectionProvider(request.offer_id);
     var billed_buf: [160]u8 = undefined;
     const billed = billingNote(if (provider) |info| info.new_billing_name else null, &billed_buf);
-    const outcome = app.commitModelSelection(commit) catch |err| {
+    const outcome = app.commitModelSelection(request) catch |err| {
         // issue #33: the route resolved; what is missing is a credential for
         // its provider. The picker listed it as ready, so the credential went
         // away since it opened: show where it goes (#483, #488). No sign-in
@@ -233,13 +325,14 @@ fn apply(app: *app_mod.App, ui: *ui_state.UiState, commit: picker_mod.Commit, gu
             guard.lock();
             defer guard.unlock();
             ui.picker.setNotice("no credential for {s}; the previous route is still active", .{info.setup.provider.slice()});
-            ui.picker.enterSetup(info.setup);
+            ui.picker.enterSetup(.{
+                .provider = picker_mod.Slug.parse(info.setup.provider.slice()) catch return .redraw,
+                .variable = info.setup.variable,
+                .sign_in = info.setup.sign_in,
+            });
             return .redraw;
         };
-        guard.lock();
-        defer guard.unlock();
-        ui.picker.setNotice("switch failed ({s}); the previous route is still active", .{@errorName(err)});
-        return .redraw;
+        return switchFailed(ui, guard, err);
     };
     switch (outcome) {
         .committed => |accepted| {
@@ -258,7 +351,7 @@ fn apply(app: *app_mod.App, ui: *ui_state.UiState, commit: picker_mod.Commit, gu
                 var level_buf: [48]u8 = undefined;
                 ui.picker.setNotice("switched to {s} {s}{s}{s}", .{
                     app.activeModel(),
-                    view_mod.scopePhrase(accepted.scope),
+                    view_mod.scopePhrase(named(picker_mod.Scope, accepted.scope)),
                     levelNote(committedLevel(commit), &level_buf),
                     billed,
                 });
@@ -298,7 +391,6 @@ fn levelNote(level: ?Effort, buf: []u8) []const u8 {
 /// The reasoning level a commit carries, if any.
 fn committedLevel(commit: picker_mod.Commit) ?Effort {
     const value = commit.controls.get("reasoning_effort") orelse return null;
-    if (value != .text) return null;
     return Effort.parse(value.text.slice());
 }
 
@@ -339,11 +431,11 @@ pub fn useSelector(app: *app_mod.App, selector: []const u8) UseOutcome {
     var best = routes.next() orelse return .not_in_catalog;
     var tied = false;
     var out = UseOutcome{ .ambiguous = .{ .ids = undefined, .len = 1, .total = 1 } };
-    out.ambiguous.ids[0] = best.offer_id;
+    out.ambiguous.ids[0] = .{ .bytes = best.offer_id.render() };
     while (routes.next()) |route| {
         out.ambiguous.total += 1;
         if (out.ambiguous.len < MAX_CANDIDATES) {
-            out.ambiguous.ids[out.ambiguous.len] = route.offer_id;
+            out.ambiguous.ids[out.ambiguous.len] = .{ .bytes = route.offer_id.render() };
             out.ambiguous.len += 1;
         }
         if (route.affinity == best.affinity) {
@@ -358,12 +450,12 @@ pub fn useSelector(app: *app_mod.App, selector: []const u8) UseOutcome {
 }
 
 fn commitOffer(app: *app_mod.App, chosen: app_mod.App.LiveRoutes.Route) UseOutcome {
-    const outcome = app.commitModelSelection(.{
-        .offer_id = chosen.offer_id,
+    const request = selection(.{
+        .offer_id = .{ .bytes = chosen.offer_id.render() },
         .offer_revision = chosen.offer_revision,
-        .controls = .{},
         .scope = .session,
     }) catch |err| return .{ .failed = @errorName(err) };
+    const outcome = app.commitModelSelection(request) catch |err| return .{ .failed = @errorName(err) };
     return switch (outcome) {
         .committed => .switched,
         .rejected => |reason| .{ .failed = rejectionText(reason) },

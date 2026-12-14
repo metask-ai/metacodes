@@ -4,17 +4,12 @@ const controls_mod = @import("metacodes-internal").provider.controls;
 const selection_mod = @import("metacodes-internal").provider.selection;
 const ids = @import("metacodes-internal").provider.ids;
 
-pub const OfferSummary = control_plane.OfferSummary;
-pub const Slug = ids.Slug;
-pub const OfferId = ids.OfferId;
-pub const Scope = selection_mod.Scope;
+const OfferSummary = control_plane.OfferSummary;
+const Slug = ids.Slug;
+const OfferId = ids.OfferId;
+const Scope = selection_mod.Scope;
 
-pub const ListPage = control_plane.ListPage;
-pub const ControlSpec = controls_mod.ControlSpec;
-pub const ControlText = controls_mod.ControlText;
-pub const Value = controls_mod.Value;
-pub const ControlValues = controls_mod.ControlValues;
-
+const ListPage = control_plane.ListPage;
 /// Room for a provider's display name in its heading.
 pub const MAX_PROVIDER_NAME: usize = 64;
 
@@ -102,29 +97,21 @@ pub const ListNote = struct {
     pub fn name(self: *const ListNote) []const u8 {
         return self.name_buffer[0..self.name_len];
     }
-
-    pub fn retryable(self: ListNote) bool {
-        return switch (self.state) {
-            .downloading => false,
-            .failed => |failure| failure != .refused,
-        };
-    }
-
-    pub fn eql(self: *const ListNote, other: *const ListNote) bool {
-        if (!self.provider.eql(other.provider)) return false;
-        if (!std.mem.eql(u8, self.name(), other.name())) return false;
-        return switch (self.state) {
-            .downloading => |bytes| other.state == .downloading and other.state.downloading == bytes,
-            .failed => |failure| other.state == .failed and other.state.failed == failure,
-        };
-    }
 };
 
 pub const Commit = struct {
     offer_id: OfferId,
     offer_revision: ids.OfferRevision,
-    controls: controls_mod.ControlValues,
+    controls: controls_mod.ControlValues = .{},
     scope: Scope,
+
+    pub fn init(id: []const u8, revision: ids.OfferRevision, scope: Scope) !Commit {
+        return .{ .offer_id = try OfferId.parse(id), .offer_revision = revision, .scope = scope };
+    }
+
+    pub fn setControl(self: *Commit, id: []const u8, value: []const u8) !void {
+        try self.controls.set(id, try controls_mod.Value.fromText(value));
+    }
 };
 
 pub const ModelListing = struct {

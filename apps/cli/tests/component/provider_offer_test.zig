@@ -258,7 +258,8 @@ fn seedPicker(
     var page: std.ArrayList(core.provider_control_plane.OfferSummary) = .empty;
     defer page.deinit(a);
     const listed = try kernel.modelList(.{}, .{}, a, &page);
-    try picker.adopt(listed, kernel.currentOfferId());
+    const snapshot = try @import("cc").repl_picker_host.snapshotOf(a, &.{ .listed = listed, .current = kernel.currentOfferId() });
+    picker.publish(snapshot, false);
 }
 
 test "L2: a picker-driven selection reaches the endpoint, path, and wire model it named" {
@@ -305,7 +306,7 @@ test "L2: a picker-driven selection reaches the endpoint, path, and wire model i
         const rows = try picker.rows(&scratch);
         const row = rows[picker.cursor];
         if (row != .route) continue;
-        if (picker.offers.items[row.route.offer_index].channel_id.eqlText("cn-openai")) break true;
+        if (picker.snapshot.offers[row.route.offer_index].channel_id.eqlText("cn-openai")) break true;
     } else false;
     try std.testing.expect(found);
     // GLM-5.3 declares its reasoning control, on the line under the list;
@@ -313,7 +314,7 @@ test "L2: a picker-driven selection reaches the endpoint, path, and wire model i
     const outcome = picker.onKey(.enter);
     try std.testing.expect(outcome == .commit);
 
-    const commit = outcome.commit;
+    const commit = try @import("cc").repl_picker_host.selection(outcome.commit);
     var candidate_selection = core.provider_selection.RuntimeSelection.pinned(
         commit.offer_id,
         commit.offer_revision,
@@ -382,7 +383,7 @@ test "L2: the TUI picker and a second client see one catalog and one selection" 
     var web_page: std.ArrayList(core.provider_control_plane.OfferSummary) = .empty;
     defer web_page.deinit(a);
     const web_view = try host.kernel.modelList(.{}, .{}, a, &web_page);
-    try std.testing.expectEqual(web_view.offers.len, picker.offers.items.len);
+    try std.testing.expectEqual(web_view.offers.len, picker.snapshot.offers.len);
 
     // The TUI commits; the second client observes it without being told.
     const target = host.kernel.catalogSnapshot().items()[0];
@@ -405,7 +406,7 @@ test "L2: the TUI picker and a second client see one catalog and one selection" 
     // And the picker's own snapshot goes stale until it re-reads — it does not
     // silently claim to be current.
     try seedPicker(&picker, &host.kernel, a);
-    try std.testing.expect(picker.current_offer.?.eql(target.offer_id));
+    try std.testing.expectEqualStrings(&target.offer_id.render(), picker.snapshot.current.?.slice());
 }
 
 // ── user-defined providers ───────────────────────────────────────────────────
@@ -448,8 +449,8 @@ test "L2: a configured provider's declared metadata reaches every client the sam
     defer scratch.deinit();
     const rows = try picker.rows(&scratch);
     try std.testing.expectEqual(@as(usize, 2), rows.len);
-    try std.testing.expect(picker.offers.items[rows[0].heading.offer_index].provider_id.eqlText("house-relay"));
-    try std.testing.expect(picker.offers.items[rows[1].model.offer_index].provider_id.eqlText("house-relay"));
+    try std.testing.expect(picker.snapshot.offers[rows[0].heading.offer_index].provider_id.eqlText("house-relay"));
+    try std.testing.expect(picker.snapshot.offers[rows[1].model.offer_index].provider_id.eqlText("house-relay"));
 
     // Token admission uses the declared limit, so a prompt that cannot fit is
     // rejected before any request exists.

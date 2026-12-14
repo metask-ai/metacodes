@@ -14,7 +14,7 @@ const theme_mod = @import("tui/theme.zig");
 const term = @import("tui/term.zig");
 const picker_mod = @import("picker_catalog.zig").model;
 const Scope = picker_mod.Scope;
-const Quote = @FieldType(picker_mod.OfferSummary, "quote");
+const Price = @import("picker_catalog.zig").Price;
 
 pub const Theme = theme_mod.Theme;
 pub const Picker = picker_mod.Picker;
@@ -80,11 +80,11 @@ fn drawSticky(picker: *const Picker, w: *std.Io.Writer, th: Theme, layout: Layou
     const covered = window[0];
     if (covered != .model or window.len < 2 or window[1] != .route) return drawRow(picker, w, th, layout, heading, false);
     line(w);
-    const offer = &picker.offers.items[heading.heading.offer_index];
+    const offer = &picker.snapshot.offers[heading.heading.offer_index];
     const name = if (picker.noteFor(offer.provider_id)) |note| note.name() else offer.provider_id.slice();
     const room = layout.cols -| 3;
     const shown = clip(name, room);
-    const model = picker.offers.items[covered.model.offer_index].display_name;
+    const model = picker.snapshot.offers[covered.model.offer_index].display_name;
     w.print("  {s}{s}{s}{s} · {s}{s}", .{ th.accent, shown, th.reset, th.dim, th.reset, clip(model, room -| textWidth(shown) -| 3) }) catch {};
     newline(w);
     return 1;
@@ -135,7 +135,7 @@ fn noneConfigured(picker: *const Picker) bool {
         .ready, .stale => {},
         .loading, .empty, .failed => return false,
     }
-    for (0..picker.offers.items.len) |index| {
+    for (0..picker.snapshot.offers.len) |index| {
         if (picker.isReady(index)) return false;
     }
     return true;
@@ -324,11 +324,11 @@ const Layout = struct {
         var channel: usize = 0;
         for (rows) |row| switch (row) {
             .model => |group| {
-                const offer = picker.offers.items[group.offer_index];
+                const offer = picker.snapshot.offers[group.offer_index];
                 longest = @max(longest, textWidth(offer.display_name));
-                if (offer.quote.priced() != null) priced = true;
+                if (offer.price != null) priced = true;
             },
-            .route => |route| channel = @max(channel, textWidth(picker.offers.items[route.offer_index].channel_id.slice())),
+            .route => |route| channel = @max(channel, textWidth(picker.snapshot.offers[route.offer_index].channel_id.slice())),
             else => {},
         };
         const shows_price = priced and cols >= 100;
@@ -351,7 +351,7 @@ fn afterName(picker: *const Picker, group: picker_mod.Group, priced: bool) usize
     if (priced) {
         var price_buf: [96]u8 = undefined;
         var price: std.Io.Writer = .fixed(&price_buf);
-        writePrice(&price, picker.offers.items[group.offer_index].quote);
+        writePrice(&price, picker.snapshot.offers[group.offer_index].price);
         width += textWidth(price.buffered());
     }
     if (group.offer_count > 1) width += std.fmt.count("   {d} routes", .{group.offer_count});
@@ -365,7 +365,7 @@ fn drawRow(picker: *const Picker, w: *std.Io.Writer, th: Theme, layout: Layout, 
     line(w);
     switch (row) {
         .heading => |heading| {
-            const offer = &picker.offers.items[heading.offer_index];
+            const offer = &picker.snapshot.offers[heading.offer_index];
             const note = picker.noteFor(offer.provider_id);
             const name = if (note) |found| found.name() else offer.provider_id.slice();
             const room = layout.cols -| 3;
@@ -380,17 +380,17 @@ fn drawRow(picker: *const Picker, w: *std.Io.Writer, th: Theme, layout: Layout, 
             w.print("{s}{s}{s}", .{ th.dim, clip(tail.buffered(), room -| textWidth(shown)), th.reset }) catch {};
         },
         .model => |group| {
-            const offer = picker.offers.items[group.offer_index];
+            const offer = picker.snapshot.offers[group.offer_index];
             paint(w, th, selected, group.is_current);
             writePadded(w, clip(offer.display_name, layout.name_width -| 1), layout.name_width);
             w.print("{s}{s}", .{ th.reset, th.dim }) catch {};
             writeWindow(w, offer.limits);
-            if (layout.priced) writePrice(w, offer.quote);
+            if (layout.priced) writePrice(w, offer.price);
             if (group.offer_count > 1) w.print("   {d} routes", .{group.offer_count}) catch {};
             w.print("{s}", .{th.reset}) catch {};
         },
         .route => |route| {
-            const offer = picker.offers.items[route.offer_index];
+            const offer = picker.snapshot.offers[route.offer_index];
             paint(w, th, selected, route.is_current);
             w.print("{s}{s}  {s} ", .{ th.reset, th.dim, if (route.last) "└" else "├" }) catch {};
             const room = (layout.cols -| 1) -| route_indent;
@@ -409,7 +409,7 @@ fn drawRow(picker: *const Picker, w: *std.Io.Writer, th: Theme, layout: Layout, 
             w.print("{s}{s}{s}{s}{s}", .{ label, th.reset, th.dim, clip(tail, room -| textWidth(label)), th.reset }) catch {};
         },
         .vendor => |vendor| {
-            const name = vendorName(picker.offers.items[vendor.offer_index]);
+            const name = vendorName(picker.snapshot.offers[vendor.offer_index]);
             w.print("    {s}{s}{s}", .{ th.dim, clip(name, layout.cols -| 5), th.reset }) catch {};
         },
     }
@@ -816,8 +816,8 @@ test "a window reads as people say it" {
 
 /// The price per million (or per the billing unit), when the catalog says;
 /// nothing when it does not.
-fn writePrice(w: *std.Io.Writer, quote: Quote) void {
-    const priced = quote.priced() orelse return;
+fn writePrice(w: *std.Io.Writer, price: ?Price) void {
+    const priced = price orelse return;
     const input = priced.input_price_micros orelse return;
     const output = priced.output_price_micros orelse return;
     w.print("   {s} {d}.{d:0>2}/{d}.{d:0>2} per {s}", .{
@@ -831,7 +831,7 @@ fn writePrice(w: *std.Io.Writer, quote: Quote) void {
     if (priced.estimated) w.writeAll(" est") catch {};
 }
 
-fn unitText(unit: @FieldType(@FieldType(Quote, "known"), "billing_unit")) []const u8 {
+fn unitText(unit: @FieldType(Price, "billing_unit")) []const u8 {
     return switch (unit) {
         .per_million_tokens => "1M",
         .per_thousand_tokens => "1K",
@@ -872,48 +872,30 @@ pub fn scopePhrase(scope: Scope) []const u8 {
 
 const testing = std.testing;
 const ControlSpec = std.meta.Child(@FieldType(picker_mod.OfferSummary, "controls"));
-const ControlText = @FieldType(@typeInfo(@FieldType(ControlSpec, "default_value")).optional.child, "text");
-const Currency = @FieldType(@FieldType(Quote, "known"), "currency");
+const Currency = @FieldType(Price, "currency");
 
 fn offerOf(provider: []const u8, channel: []const u8, model: []const u8, protocol: []const u8) picker_mod.OfferSummary {
     const provider_id = picker_mod.Slug.parse(provider) catch unreachable;
     const channel_id = picker_mod.Slug.parse(channel) catch unreachable;
     return .{
-        .offer_id = picker_mod.OfferId.derive(.{
-            .provider_id = provider_id,
-            .channel_id = channel_id,
-            .protocol = protocol,
-            .endpoint_url = "https://example.invalid",
-            .request_model_id = model,
-        }),
+        .offer_id = picker_mod.fixtureId(provider, channel, protocol, model),
         .provider_id = provider_id,
         .channel_id = channel_id,
         .display_name = model,
         .request_model_id = model,
         .canonical_model_id = null,
-        .upstream_model_id = null,
         .protocol = protocol,
-        .endpoint_ref = "https://example.invalid",
         .credential_ref = null,
         .region = null,
         .plan = null,
         .limits = .{ .context_window = 200_000 },
-        .capabilities = .{},
-        .quote = .unknown,
-        .health = .{},
-        .availability = .available,
         .controls = &.{},
         .offer_revision = 1,
     };
 }
 
 fn seed(picker: *Picker, offers: []const picker_mod.OfferSummary, current: ?picker_mod.OfferId) !void {
-    try picker.adopt(.{
-        .meta = .{ .config_revision = .initial, .catalog_revision = .initial },
-        .offers = offers,
-        .total = offers.len,
-        .truncated = false,
-    }, current);
+    try picker.seed(offers, current);
     picker.restart();
 }
 
@@ -1140,7 +1122,7 @@ test "a control that declares its default shows it bracketed, with no default sl
         .label = "Reasoning effort",
         .kind = .enumeration,
         .allowed_values = &.{ "none", "low", "high", "max" },
-        .default_value = .{ .text = ControlText.parse("high") catch unreachable },
+        .default_value = "high",
     }};
     var offer = offerOf("deepseek", "default", "deepseek-v4-pro", "openai_chat");
     offer.controls = &declared;
@@ -1302,18 +1284,18 @@ test "a filter keeps the headings, so a match says which route it goes through a
     const arena = arena_state.allocator();
     var picker = Picker.init(testing.allocator);
     defer picker.deinit();
-    const priced: Quote = .{ .known = .{
+    const priced: Price = .{
         .currency = Currency.lit("USD"),
         .billing_unit = .per_million_tokens,
         .input_price_micros = 35_000,
         .output_price_micros = 150_000,
-    } };
+    };
     var direct = offerOf("deepseek", "default", "DeepSeek V4.1 Flash", "openai_chat");
     direct.limits = .{ .context_window = 1_048_576 };
     var dated = offerOf("openrouter", "auto", "DeepSeek: DeepSeek V4.1 Flash 1017", "openai_chat");
-    dated.quote = priced;
+    dated.price = priced;
     var plain = offerOf("openrouter", "auto", "DeepSeek: DeepSeek V4.1 Flash", "openai_chat");
-    plain.quote = priced;
+    plain.price = priced;
     const offers = [_]picker_mod.OfferSummary{ direct, offerOf("openrouter", "auto", "Qwen: Qwen4 Max", "openai_chat"), dated, plain };
     try seed(&picker, &offers, offers[0].offer_id);
     const notes = [_]picker_mod.ProviderNote{
