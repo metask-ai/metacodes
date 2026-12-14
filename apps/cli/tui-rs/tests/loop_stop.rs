@@ -55,63 +55,56 @@ fn later(d: &mut Driver) {
 }
 
 #[test]
-fn loop_off_and_goal_stop_cancel_the_scheduled_wakeup() {
-    for command in ["/loop off", "/loop stop", "/goal stop"] {
-        let mut d = driver("");
-        d.state.loop_remaining = Some(4);
-        d.kernel.wakeup = scheduled("wake-1");
-        send(&mut d, command);
-        assert_eq!(d.kernel.cancelled_wakeups, vec!["wake-1"], "{command}");
-        assert_eq!(d.state.loop_remaining, None, "{command}");
-        assert!(!d.state.wakeup_stop_owed, "{command}");
-        let shown = cells(&d);
-        assert_eq!(
-            &shown[shown.len() - 2..],
-            [
-                (CellKind::CommandResult, STOPPED.to_string()),
-                (CellKind::ResultDim, WAKEUP_CANCELLED.to_string()),
-            ],
-            "{command}"
-        );
-    }
+fn goal_stop_cancels_the_scheduled_wakeup() {
+    let mut d = driver("");
+    d.state.loop_remaining = Some(4);
+    d.kernel.wakeup = scheduled("wake-1");
+    send(&mut d, "/goal stop");
+    assert_eq!(d.kernel.cancelled_wakeups, vec!["wake-1"]);
+    assert_eq!(d.state.loop_remaining, None);
+    assert!(!d.state.wakeup_stop_owed);
+    let shown = cells(&d);
+    assert_eq!(
+        &shown[shown.len() - 2..],
+        [
+            (CellKind::CommandResult, STOPPED.to_string()),
+            (CellKind::ResultDim, WAKEUP_CANCELLED.to_string()),
+        ]
+    );
 }
 
 #[test]
 fn stopping_with_no_wakeup_scheduled_cancels_nothing_and_says_nothing_more() {
-    for command in ["/loop off", "/goal stop"] {
-        let mut d = driver("");
-        d.state.loop_remaining = Some(4);
-        send(&mut d, command);
-        assert!(d.kernel.cancelled_wakeups.is_empty(), "{command}");
-        assert!(!d.state.wakeup_stop_owed, "{command}");
-        assert_eq!(cells(&d).last().unwrap().1, STOPPED, "{command}");
-        assert_eq!(count(&d, WAKEUP_CANCELLED), 0, "{command}");
-    }
+    let mut d = driver("");
+    d.state.loop_remaining = Some(4);
+    send(&mut d, "/goal stop");
+    assert!(d.kernel.cancelled_wakeups.is_empty());
+    assert!(!d.state.wakeup_stop_owed);
+    assert_eq!(cells(&d).last().unwrap().1, STOPPED);
+    assert_eq!(count(&d, WAKEUP_CANCELLED), 0);
 }
 
 #[test]
 fn a_stop_typed_during_a_reply_cancels_the_wakeup_once_the_reply_ends() {
-    for command in ["/loop off", "/goal stop"] {
-        let mut d = driver(REPLY);
-        d.state.cron_poll = true;
-        d.advance(2);
-        assert!(d.state.is_generating(), "{command}");
-        d.kernel.wakeup = scheduled("wake-2");
-        d.kernel.due = vec!["wake up".into()];
-        send(&mut d, command);
-        assert_eq!(count(&d, STOPPED), 1, "{command}");
-        assert!(d.state.wakeup_stop_owed, "{command}");
-        later(&mut d);
-        assert!(d.kernel.cancelled_wakeups.is_empty(), "{command}");
-        assert!(d.state.wakeup_stop_owed, "{command}");
-        d.advance(2);
-        assert!(!d.state.is_generating(), "{command}");
-        assert_eq!(d.kernel.cancelled_wakeups, vec!["wake-2"], "{command}");
-        assert!(!d.state.wakeup_stop_owed, "{command}");
-        assert_eq!(count(&d, WAKEUP_CANCELLED), 1, "{command}");
-        assert_eq!(d.kernel.due, vec!["wake up".to_string()], "{command}");
-        assert_eq!(d.kernel.inputs, vec!["q".to_string()], "{command}");
-    }
+    let mut d = driver(REPLY);
+    d.state.cron_poll = true;
+    d.advance(2);
+    assert!(d.state.is_generating());
+    d.kernel.wakeup = scheduled("wake-2");
+    d.kernel.due = vec!["wake up".into()];
+    send(&mut d, "/goal stop");
+    assert_eq!(count(&d, STOPPED), 1);
+    assert!(d.state.wakeup_stop_owed);
+    later(&mut d);
+    assert!(d.kernel.cancelled_wakeups.is_empty());
+    assert!(d.state.wakeup_stop_owed);
+    d.advance(2);
+    assert!(!d.state.is_generating());
+    assert_eq!(d.kernel.cancelled_wakeups, vec!["wake-2"]);
+    assert!(!d.state.wakeup_stop_owed);
+    assert_eq!(count(&d, WAKEUP_CANCELLED), 1);
+    assert_eq!(d.kernel.due, vec!["wake up".to_string()]);
+    assert_eq!(d.kernel.inputs, vec!["q".to_string()]);
 }
 
 #[test]
@@ -120,7 +113,7 @@ fn a_stop_the_kernel_cannot_take_yet_is_retried_before_any_due_prompt_is_taken()
     d.state.cron_poll = true;
     d.kernel.wakeup = Ok(Wakeup::Unlisted);
     d.kernel.due = vec!["wake up".into()];
-    send(&mut d, "/loop off");
+    send(&mut d, "/goal stop");
     assert!(d.state.wakeup_stop_owed);
     later(&mut d);
     later(&mut d);
@@ -143,7 +136,7 @@ fn a_stop_the_kernel_cannot_take_yet_is_retried_before_any_due_prompt_is_taken()
 fn an_owed_stop_is_not_asked_again_within_the_poll_interval() {
     let mut d = driver("");
     d.kernel.wakeup = Ok(Wakeup::Unlisted);
-    send(&mut d, "/loop off");
+    send(&mut d, "/goal stop");
     later(&mut d);
     d.kernel.wakeup = scheduled("wake-4");
     d.state.clock += Duration::from_millis(200);
@@ -159,7 +152,7 @@ fn a_wakeup_the_kernel_refuses_to_cancel_is_reported_once() {
     d.state.loop_remaining = Some(2);
     d.kernel.wakeup = scheduled("wake-5");
     d.kernel.refuse_wakeup_cancel = Some("job_not_found".into());
-    send(&mut d, "/loop off");
+    send(&mut d, "/goal stop");
     assert_eq!(
         cells(&d).last().unwrap(),
         &(

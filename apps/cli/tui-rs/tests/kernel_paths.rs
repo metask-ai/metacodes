@@ -411,31 +411,6 @@ fn doctor_and_banner_show_the_counted_problems() {
         banner,
         "m\n/w\nKG unavailable: unconfigured · metacodes doctor\nconfig issues: 1 agent · see /agents"
     );
-    let report = metacodes_tui::app::reports::doctor_report(&state);
-    let lines: Vec<&str> = report.text().lines().collect();
-    assert_eq!(lines[3], "Config problems:  1 agent · see /agents");
-    if state.kitty {
-        assert!(!lines[4].contains("modifyOtherKeys"), "{}", lines[4]);
-    }
-    state.kitty = true;
-    let report = metacodes_tui::app::reports::doctor_report(&state);
-    let keyboard = report.text().lines().nth(4).unwrap().to_string();
-    if std::env::var_os("METACODES_NO_KEYBOARD_ENHANCEMENT").is_none() {
-        assert!(
-            keyboard.starts_with("Keyboard:         on (Kitty protocol, modifyOtherKeys) · "),
-            "{keyboard}"
-        );
-    }
-    assert_eq!(
-        report.text().lines().nth(5),
-        Some("Newline:          \\ + ⏎")
-    );
-    state.newline.handed = metacodes_tui::term::newline::Newline::parse("ctrl-j:tmux");
-    let report = metacodes_tui::app::reports::doctor_report(&state);
-    assert_eq!(
-        report.text().lines().nth(5),
-        Some("Newline:          ctrl + j · shift + ⏎ needs \"set -s extended-keys on\" in tmux")
-    );
 }
 
 #[test]

@@ -14,7 +14,14 @@ pub struct ModelPrice {
     pub rates: Rates,
 }
 
-pub const DEFAULT_RATES: Rates = Rates {
+const FREE: Rates = Rates {
+    input_per_mtok: 0.0,
+    output_per_mtok: 0.0,
+    cache_read_per_mtok: 0.0,
+    cache_write_per_mtok: 0.0,
+};
+
+const SONNET: Rates = Rates {
     input_per_mtok: 3.0,
     output_per_mtok: 15.0,
     cache_read_per_mtok: 0.30,
@@ -35,18 +42,24 @@ const HAIKU: Rates = Rates {
     cache_write_per_mtok: 1.25,
 };
 
-pub fn rate_for(model: &str) -> Rates {
+pub fn rate_for(model: &str) -> Option<Rates> {
     let lower = model.to_ascii_lowercase();
-    if lower == "glm-5.2" {
-        return DEFAULT_RATES;
+    if lower.ends_with(":free") {
+        return Some(FREE);
+    }
+    if !lower.contains("claude") {
+        return None;
     }
     if lower.contains("opus") {
-        return OPUS;
+        return Some(OPUS);
     }
     if lower.contains("haiku") {
-        return HAIKU;
+        return Some(HAIKU);
     }
-    DEFAULT_RATES
+    if lower.contains("sonnet") {
+        return Some(SONNET);
+    }
+    None
 }
 
 fn configured_rates(prices: &[ModelPrice], model: &str) -> Option<Rates> {
@@ -57,8 +70,23 @@ fn configured_rates(prices: &[ModelPrice], model: &str) -> Option<Rates> {
     prices.iter().find(|p| p.model == bare).map(|p| p.rates)
 }
 
-pub fn effective_rates(prices: &[ModelPrice], model: &str) -> Rates {
-    configured_rates(prices, model).unwrap_or_else(|| rate_for(model))
+pub fn effective_rates(prices: &[ModelPrice], model: &str) -> Option<Rates> {
+    configured_rates(prices, model).or_else(|| rate_for(model))
+}
+
+pub fn effective_rates_with_offer(
+    prices: &[ModelPrice],
+    offer: Option<&super::model_picker::Offer>,
+    model: &str,
+) -> Option<Rates> {
+    configured_rates(prices, model)
+        .or_else(|| {
+            offer
+                .filter(|o| o.model == model || o.canonical.as_deref() == Some(model))
+                .and_then(|o| o.price)
+                .map(super::model_picker::OfferPrice::rates)
+        })
+        .or_else(|| rate_for(model))
 }
 
 pub fn compute_cost(

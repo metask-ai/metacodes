@@ -3056,25 +3056,44 @@ impl RealKernel {
                 }
                 Ok(out)
             }
-            Slot::SetAdditionalDirectories => self.session_json(
-                control
-                    .set_additional_directories()
-                    .ok_or_else(|| Self::missing("set_additional_directories"))?,
-                request,
-            ),
-            Slot::ReloadHooks => match &self.hooks {
-                Some(Ok(report)) => Ok(report.clone()),
-                Some(Err(detail)) => Err(KernelError {
-                    status: raw::METASK_AGENTCORE_STATUS_CORE_ERROR,
-                    detail: detail.clone(),
-                }),
-                None => self.session_json(
+            Slot::SetAdditionalDirectories => {
+                let out = self.session_json(
+                    control
+                        .set_additional_directories()
+                        .ok_or_else(|| Self::missing("set_additional_directories"))?,
+                    request,
+                )?;
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&out)
+                    && let Some(dirs) = value["directories"].as_array()
+                {
+                    self.config.additional_dirs = dirs
+                        .iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect();
+                }
+                Ok(out)
+            }
+            Slot::ReloadHooks => {
+                if self.is_running()
+                    && let Some(cached) = &self.hooks
+                {
+                    return match cached {
+                        Ok(report) => Ok(report.clone()),
+                        Err(detail) => Err(KernelError {
+                            status: raw::METASK_AGENTCORE_STATUS_CORE_ERROR,
+                            detail: detail.clone(),
+                        }),
+                    };
+                }
+                let result = self.session_json(
                     control
                         .reload_hooks()
                         .ok_or_else(|| Self::missing("reload_hooks"))?,
                     request,
-                ),
-            },
+                );
+                self.hooks = Some(result.as_ref().cloned().map_err(|e| e.to_string()));
+                result
+            }
             Slot::Agents => self.runtime_json(
                 self.api
                     .agents()
@@ -3196,13 +3215,6 @@ impl RealKernel {
                     .provider()
                     .set_default()
                     .ok_or_else(|| Self::missing("provider set_default"))?,
-                request,
-            ),
-            Slot::ProviderRemove => self.runtime_json(
-                self.api
-                    .provider()
-                    .remove_custom()
-                    .ok_or_else(|| Self::missing("provider remove_custom"))?,
                 request,
             ),
             Slot::LoginBegin => self.login_begin(request),

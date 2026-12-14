@@ -20,7 +20,6 @@ const OFFERS: &str = r#"{"offers":[
     {"offer_id":"o-d","offer_revision":3,"provider":"deepseek","channel":"default","model":"deepseek-flash","display_name":"DeepSeek Flash","protocol":"openai_chat","limits":{"context_window":128000},
      "controls":[{"id":"reasoning_effort","kind":"enumeration","values":["low","high"]}]}]}"#;
 
-const STILL_ROUTED: &str = "This session is still routed through it until you pick another route.";
 const WAS_USING: &str =
     "This session was using it: no model is set up now (/model, or /login deepseek).";
 
@@ -176,47 +175,6 @@ fn a_metask_sign_out_that_leaves_no_route_forgets_everything_read_from_the_route
 }
 
 #[test]
-fn removing_the_provider_after_the_logout_does_not_say_the_session_is_routed_through_it() {
-    let (mut d, _home) = logged_out_of_deepseek();
-    d.kernel.json.insert(
-        Slot::ProviderRemove,
-        Ok(r#"{"definition":true,"settings":true,"key":{"removed":false},"login":{"removed":false}}"#.into()),
-    );
-    send(&mut d, "/providers remove deepseek");
-    let all = said(&d);
-    assert!(
-        all.last()
-            .is_some_and(|t| t.starts_with("Removed 'deepseek'")),
-        "{all:?}"
-    );
-    assert!(!all.iter().any(|t| t.contains(STILL_ROUTED)), "{all:?}");
-
-    let (mut d, _home) = logged_out_of_deepseek();
-    d.kernel
-        .json
-        .insert(Slot::ProviderRemove, Err("builtin_id".into()));
-    send(&mut d, "/providers remove deepseek");
-    let all = said(&d);
-    assert_eq!(
-        all.last().map(String::as_str),
-        Some("Removed the configuration for 'deepseek'."),
-        "{all:?}"
-    );
-}
-
-#[test]
-fn an_alias_cannot_be_pinned_to_the_offer_the_session_was_on_before_the_logout() {
-    let (mut d, home) = logged_out_of_deepseek();
-    send(&mut d, "/alias pin work");
-    assert_eq!(
-        said(&d).last().map(String::as_str),
-        Some(metacodes_tui::commands::alias::NO_OFFER)
-    );
-    let written = std::fs::read_to_string(home.path().join("config.json")).unwrap_or_default();
-    assert!(!written.contains("o-d"), "{written}");
-}
-
-#[test]
 fn a_second_logout_does_not_say_again_that_the_session_was_using_the_provider() {
     let (mut d, _home) = logged_out_of_deepseek();
     send(&mut d, "/logout deepseek");
@@ -295,16 +253,10 @@ fn choosing_a_model_after_the_logout_binds_the_session_and_brings_its_offer() {
             controls: Vec::new(),
             effort_label: None,
             scope: Scope::Session,
-            via: None,
         },
         result: Ok(route_on_metask()),
     });
     the_session_is_on_metask(&d);
-    send(&mut d, "/alias pin work");
-    assert_eq!(
-        said(&d).last().map(String::as_str),
-        Some("Pinned 'work' to metask/default glm-5")
-    );
 }
 
 #[test]
@@ -318,7 +270,6 @@ fn choosing_another_model_moves_the_offer_in_use_with_it() {
             controls: Vec::new(),
             effort_label: None,
             scope: Scope::Session,
-            via: None,
         },
         result: Ok(route_on_metask()),
     });

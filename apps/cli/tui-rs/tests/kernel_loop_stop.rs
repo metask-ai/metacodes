@@ -158,7 +158,7 @@ fn schedule_wakeup() -> Step {
 fn one_loop_turn(provider: &MockProvider, sandbox: &kernel_support::Sandbox) -> Ui {
     let mut ui = Ui::start(sandbox, provider);
     ui.enter("/goal set keep the build green");
-    ui.enter("/loop on 1");
+    ui.enter("/goal run 1");
     assert!(ui.state.is_generating(), "{:#?}", ui.texts());
     ui.run_to_end();
     assert!(!ui.state.is_generating(), "{:#?}", ui.texts());
@@ -219,11 +219,6 @@ fn the_stop_cancels_the_wakeup_before_it_is_due(command: &'static str) {
 }
 
 #[test]
-fn loop_off_cancels_the_scheduled_wakeup_and_nothing_runs_when_it_was_due() {
-    the_stop_cancels_the_wakeup_before_it_is_due("/loop off");
-}
-
-#[test]
 fn goal_stop_cancels_the_scheduled_wakeup_and_nothing_runs_when_it_was_due() {
     the_stop_cancels_the_wakeup_before_it_is_due("/goal stop");
 }
@@ -242,7 +237,7 @@ fn a_wakeup_that_is_due_but_not_yet_taken_is_cancelled_not_run() {
         wait_until(wakeup.next_fire_unix + 1);
         assert_eq!(ui.scheduled(), wakeup);
 
-        ui.enter("/loop off");
+        ui.enter("/goal stop");
         let listed = ui.kernel.pending_wakeup();
         ui.poll_past(&wakeup);
 
@@ -273,7 +268,7 @@ fn a_stop_during_the_reply_that_schedules_the_wakeup(command: &'static str) {
         ]);
         let mut ui = Ui::start(&sandbox, &provider);
         ui.enter("/goal set keep the build green");
-        ui.enter("/loop on 3");
+        ui.enter("/goal run 3");
         assert!(ui.state.is_generating(), "{:#?}", ui.texts());
         wait_for_requests(&provider, 2);
 
@@ -304,11 +299,6 @@ fn a_stop_during_the_reply_that_schedules_the_wakeup(command: &'static str) {
 }
 
 #[test]
-fn loop_off_during_the_reply_that_schedules_the_wakeup_cancels_it_when_the_reply_ends() {
-    a_stop_during_the_reply_that_schedules_the_wakeup("/loop off");
-}
-
-#[test]
 fn goal_stop_during_the_reply_that_schedules_the_wakeup_cancels_it_when_the_reply_ends() {
     a_stop_during_the_reply_that_schedules_the_wakeup("/goal stop");
 }
@@ -320,7 +310,7 @@ fn stopping_a_loop_that_scheduled_no_wakeup_cancels_nothing() {
         let provider = MockProvider::start(vec![Step::Text("done for now".into())]);
         let mut ui = one_loop_turn(&provider, &sandbox);
         assert_eq!(ui.kernel.pending_wakeup(), Ok(Wakeup::Absent));
-        ui.enter("/loop off");
+        ui.enter("/goal stop");
         assert!(ui.shows(STOPPED), "{:#?}", ui.texts());
         assert!(!ui.shows(WAKEUP_CANCELLED), "{:#?}", ui.texts());
         assert!(!ui.state.wakeup_stop_owed);

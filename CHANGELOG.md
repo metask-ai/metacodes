@@ -57,6 +57,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **Removed redundant slash commands from `metacodes-tui`:** deleted `/config`,
+  `/loop`, `/doctor`, `/alias`, and `/providers` from the Rust TUI (along with
+  their unused helpers); use `/status`, `/goal run`/`/goal stop`,
+  `metacodes doctor`, `/model`, and `metacodes providers` instead
+  ([doc/API.md](doc/API.md)).
 - **`metacodes --version` and `metacodes-runner --version` default to one line:**
   `--version` now prints only `metacodes <version>` (matching `metacodes-tui --version`);
   pass `--version --verbose` for the 9-line build identity, while `--version --json`
@@ -111,6 +116,22 @@ status, compatibility boundaries, and entry points are defined by
   the underlying screen content or modal changes; right-click paste remains
   available while a copied selection is highlighted and blocked only while
   dragging.
+- **Rust TUI (`metacodes-tui`) slash commands and completion UX:**
+  - `/hooks` now reloads hooks live from disk when idle instead of returning a
+    stale startup snapshot forever.
+  - `/add-dir` now updates the kernel's tracked `additional_dirs` so `follow_mcp`
+    and subsequent `/clear` / `/resume` sessions preserve added directories.
+  - `/clear` and `/resume` now reset session token usage, tasks, and agents;
+    `/cost` uses configured `model_prices`, catalog offer prices, `$0.00` for
+    `:free` models, or known Claude family rates, and reports an unknown rate
+    for unpriced non-Claude models instead of falling back to `$3/$15`.
+  - `/permissions` now displays canonical permission mode names and includes
+    active session-only rules.
+  - `/memory` now rejects unknown subcommands with its usage line and hints
+    `restart or /clear to reload into context` after editing.
+  - `/login ` and `/logout ` keep the dynamic provider completion menu open and
+    filtering after typing whitespace, and optional-argument commands now insert
+    a trailing space on `Tab` while still running bare on `Enter`.
 - **Apple Terminal `/terminal-setup` and `--restore` now explicitly warn to
   quit Terminal (`Cmd+Q`) before changing Terminal's settings or profiles**,
   because modifying a profile while Terminal is still running can write its

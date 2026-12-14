@@ -36,6 +36,10 @@ fn started(state: &mut UiState) -> Vec<Effect> {
     state.loop_remaining = None;
     state.session_epoch = state.session_epoch.wrapping_add(1);
     state.context_tokens = 0;
+    state.usage = crate::kernel::event::Usage::default();
+    state.tasks.clear();
+    state.agents.clear();
+    state.switcher = crate::app::agents::AgentSwitcher::default();
     state.push_banner();
     state.echo_user("/clear");
     let mut fx = crate::app::feedback::new_session(state);

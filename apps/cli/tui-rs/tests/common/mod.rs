@@ -700,7 +700,7 @@ impl Driver {
                     let now = self.state.clock;
                     let fx = metacodes_tui::app::dispatch(
                         &mut self.state,
-                        metacodes_tui::app::Event::OpenRouterStarted(trigger, started),
+                        metacodes_tui::app::Event::OpenRouterStarted(started),
                         now,
                     );
                     self.apply(fx);

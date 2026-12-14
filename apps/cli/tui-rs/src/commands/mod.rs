@@ -1,11 +1,8 @@
 pub mod add_dir;
 mod agents_cmd;
-pub mod alias;
 pub mod clear;
 mod compact;
-mod config;
 pub mod cost;
-mod doctor;
 mod edit;
 pub mod effort;
 mod exit;
@@ -16,14 +13,12 @@ mod hooks;
 mod kg;
 mod login;
 pub mod logout;
-mod loop_cmd;
 pub mod macros;
 mod mcp;
 pub mod memory;
 mod mode;
 pub mod model;
 mod permissions;
-pub mod providers;
 mod resume;
 mod retry;
 mod skills_cmd;
@@ -91,15 +86,12 @@ pub fn during_reply(line: &str, is_skill: impl FnOnce(&str) -> bool) -> Option<D
 
 pub const REGISTRY: &[Command] = &[
     add_dir::COMMAND,
-    alias::COMMAND,
     agents_cmd::COMMAND,
     feedback_cmd::BUG,
     clear::COMMAND,
     macros::COMMIT,
     compact::COMMAND,
-    config::COMMAND,
     cost::COMMAND,
-    doctor::COMMAND,
     edit::COMMAND,
     effort::COMMAND,
     exit::COMMAND,
@@ -109,7 +101,6 @@ pub const REGISTRY: &[Command] = &[
     hooks::COMMAND,
     macros::INIT,
     kg::COMMAND,
-    loop_cmd::COMMAND,
     login::COMMAND,
     logout::COMMAND,
     mcp::COMMAND,
@@ -117,7 +108,6 @@ pub const REGISTRY: &[Command] = &[
     mode::COMMAND,
     model::COMMAND,
     permissions::COMMAND,
-    providers::COMMAND,
     resume::COMMAND,
     retry::COMMAND,
     macros::REVIEW,
@@ -143,25 +133,28 @@ const fn same(a: &[u8], b: &[u8]) -> bool {
     true
 }
 
-const fn registered(slash_name: &str) -> bool {
+const fn registered(slash_name: &str) -> Option<&'static Command> {
     let Some((b'/', name)) = slash_name.as_bytes().split_first() else {
-        return false;
+        return None;
     };
     let mut i = 0;
     while i < REGISTRY.len() {
         if same(REGISTRY[i].name.as_bytes(), name) {
-            return true;
+            return Some(&REGISTRY[i]);
         }
         i += 1;
     }
-    false
+    None
 }
 
 const fn advertised_commands_run() -> bool {
     let table = crate::composer::complete::TABLE;
     let mut i = 0;
     while i < table.len() {
-        if !registered(table[i].name) {
+        let Some(cmd) = registered(table[i].name) else {
+            return false;
+        };
+        if table[i].takes_args() != cmd.takes_args {
             return false;
         }
         i += 1;
@@ -273,7 +266,6 @@ fn reaches_model(verb: &str, args: &str) -> bool {
         "retry" | "init" | "commit" | "review" | "compact" => true,
         "edit" => !args.is_empty(),
         "goal" => args.split_whitespace().next() == Some("run"),
-        "loop" => args.split_whitespace().next() == Some("on"),
         _ => false,
     }
 }

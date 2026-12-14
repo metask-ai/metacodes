@@ -223,7 +223,6 @@ fn commit(state: &UiState, offer: &Offer) -> Vec<Effect> {
         controls,
         effort_label,
         scope: model_picker::Scope::Session,
-        via: None,
     })]
 }
 

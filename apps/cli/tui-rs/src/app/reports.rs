@@ -38,9 +38,6 @@ pub enum Purpose {
     SkillSaved(usize),
     LogoutResolve(String),
     Logout,
-    Providers,
-    ProviderRemoveRevision(String),
-    ProviderRemoved(String),
     LoginProviders(super::login::LoginArgs),
     LoginBegun(Option<crate::route::credentials::Secret>),
     KeyGranted(super::login::Granted),
@@ -65,9 +62,7 @@ pub enum Purpose {
     MetaskSignedOut,
     LogoutVariables(String),
     KeyShadow(String),
-    AliasList,
     McpReconnectWhy(String),
-    AliasUse(String),
     TeamworkStatus(String),
     TeamworkPrepared,
     TeamworkStarted,
@@ -83,7 +78,6 @@ pub const HOOK_EVENTS: &[&str] = &[
     "PostCompact",
 ];
 pub const HOOK_SOURCES: &str = "<project>/.claude/settings.json and ~/.claude/settings.json";
-pub const NO_KEYBOARD_ENHANCEMENT_ENV: &str = "METACODES_NO_KEYBOARD_ENHANCEMENT";
 
 pub fn parse_effort(text: &str) -> Option<&'static str> {
     let lower = text.to_ascii_lowercase();
@@ -1073,48 +1067,6 @@ pub fn parse_mode(name: &str) -> Option<&'static str> {
     None
 }
 
-pub fn doctor_report(state: &UiState) -> Styled {
-    let mut out = Styled::default();
-    let rules = super::settings::merged(&state.permission_places, &state.session_rules);
-    let count = rules.allow.len() + rules.ask.len() + rules.deny.len();
-    out.plain(&format!(
-        "Transcript:       {}",
-        if state.transcript_on { "on" } else { "off" }
-    ));
-    out.plain("Background jobs:  on");
-    out.plain(&format!("Permission rules: {count}"));
-    match &state.info.config_problems {
-        Some(problems) => out.line(vec![
-            ("Config problems:  ".to_string(), Style::default()),
-            warn(problems.as_str()),
-        ]),
-        None => out.plain("Config problems:  none"),
-    }
-    let keyboard = if std::env::var_os(NO_KEYBOARD_ENHANCEMENT_ENV).is_some() {
-        format!("off · {NO_KEYBOARD_ENHANCEMENT_ENV} is set")
-    } else if state.kitty {
-        format!(
-            "on (Kitty protocol, modifyOtherKeys) · {NO_KEYBOARD_ENHANCEMENT_ENV}=1 turns it off"
-        )
-    } else {
-        "off".to_string()
-    };
-    out.plain(&format!("Keyboard:         {keyboard}"));
-    out.plain(&format!(
-        "Newline:          {}",
-        crate::view::newline_report(&state.newline)
-    ));
-    out.plain(&format!(
-        "Home:             {}",
-        crate::kernel::home_dir().map_or_else(|| "unset".into(), |h| h.display().to_string())
-    ));
-    out.plain(&format!("Working dir:      {}", state.info.cwd));
-    out.line(vec![dim(
-        "Run `metacodes doctor` in a shell for the full installation check.",
-    )]);
-    out
-}
-
 pub const KG_USAGE: &str = "Usage: /kg [plan | sync]";
 
 pub fn kg_unavailable(v: &Value) -> Option<String> {
@@ -1474,72 +1426,6 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
                 &format!("Logout failed: {err}"),
             ),
         },
-        Purpose::Providers => match json {
-            Ok(json) => providers_report(&json, state.offer_in_use.as_deref()).push(state),
-            Err(err) => say(
-                state,
-                CellKind::ResultDanger,
-                &format!("model.list failed: {err}"),
-            ),
-        },
-        Purpose::ProviderRemoveRevision(id) => match json {
-            Ok(json) => {
-                let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
-                let request = serde_json::json!({
-                    "provider": id,
-                    "expected_revision": v["config_revision"],
-                    "require_definition": true,
-                })
-                .to_string();
-                vec![ask(
-                    Purpose::ProviderRemoved(id),
-                    Slot::ProviderRemove,
-                    request,
-                )]
-            }
-            Err(err) => say(
-                state,
-                CellKind::ResultDanger,
-                &format!("could not remove '{id}': {err}"),
-            ),
-        },
-        Purpose::ProviderRemoved(id) => match json {
-            Ok(json) => {
-                purge_remembered_efforts_for_provider(state, &id);
-                let v: Value = serde_json::from_str(&json).unwrap_or(Value::Null);
-                let in_use = state
-                    .current_offer
-                    .as_ref()
-                    .is_some_and(|o| o.provider.eq_ignore_ascii_case(&id));
-                provider_removed_report(&v, &id, in_use).push(state)
-            }
-            Err(err) if err.contains("builtin_id") || err.contains("not_defined") => {
-                let removed = match &state.state_root {
-                    Some(root) => crate::route::config_store::remove_provider_settings(root, &id),
-                    None => Err("ConfigUnavailable".into()),
-                };
-                match removed {
-                    Ok(_) => {
-                        purge_remembered_efforts_for_provider(state, &id);
-                        let in_use = state
-                            .current_offer
-                            .as_ref()
-                            .is_some_and(|o| o.provider.eq_ignore_ascii_case(&id));
-                        provider_removed_report(&Value::Null, &id, in_use).push(state)
-                    }
-                    Err(why) => say(
-                        state,
-                        CellKind::ResultDanger,
-                        &format!("could not remove '{id}': {why}"),
-                    ),
-                }
-            }
-            Err(err) => say(
-                state,
-                CellKind::ResultDanger,
-                &format!("could not remove '{id}': {err}"),
-            ),
-        },
         Purpose::LoginProviders(args) => match json {
             Ok(json) => super::login_flow::open(state, &args, &json),
             Err(err) => say(
@@ -1568,8 +1454,6 @@ pub fn reply(state: &mut UiState, purpose: Purpose, outcome: Result<Reply, Strin
         Purpose::Rebound(provider) => super::login_flow::rebound(state, &provider, json),
         Purpose::LoggedOut(provider) => logged_out(state, &provider, json),
         Purpose::MetaskSignedOut => metask_signed_out(state, json),
-        Purpose::AliasList => crate::commands::alias::listed(state, json),
-        Purpose::AliasUse(name) => crate::commands::alias::used(state, &name, json),
         Purpose::LogoutVariables(provider) => {
             let Ok(json) = json else {
                 return Vec::new();
@@ -1877,63 +1761,6 @@ pub fn logout_report(v: &Value) -> Styled {
             "No key"
         };
         out.plain(&format!("{what} is stored for {label}."));
-    }
-    out
-}
-
-pub fn providers_report(json: &str, current: Option<&str>) -> Styled {
-    let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
-    let mut out = Styled::default();
-    let offers = v["offers"].as_array().cloned().unwrap_or_default();
-    for offer in &offers {
-        let is_current = current.is_some_and(|c| offer["offer_id"].as_str() == Some(c));
-        let mut line = format!(
-            "{} {}/{} [{}] {}",
-            if is_current { "*" } else { " " },
-            str_of(offer, "provider"),
-            str_of(offer, "channel"),
-            str_of(offer, "protocol"),
-            str_of(offer, "model"),
-        );
-        match offer["limits"]["context_window"].as_u64() {
-            Some(window) => line.push_str(&format!(" ctx={window}")),
-            None => line.push_str(" ctx=?"),
-        }
-        if offer["price"].is_null() {
-            line.push_str(" price=?");
-        }
-        out.plain(&line);
-    }
-    let total = v["total"].as_u64().unwrap_or(offers.len() as u64);
-    out.plain(&format!(
-        "{total} route(s), catalog revision {}. Ctrl+O or /model to choose one.",
-        v["catalog_revision"]
-            .as_u64()
-            .map(|r| r.to_string())
-            .unwrap_or_else(|| str_of(&v, "catalog_revision").to_string())
-    ));
-    out
-}
-
-pub fn provider_removed_report(v: &Value, id: &str, in_use: bool) -> Styled {
-    let mut out = Styled::default();
-    let flag = |key: &str| v[key].as_bool().unwrap_or(false);
-    let removed = |key: &str| v[key]["removed"].as_bool().unwrap_or(false);
-    if flag("definition") {
-        out.plain(&format!(
-            "Removed '{id}': its definition in config.json{}{}{}. It is gone from the next start; this session still lists it.",
-            if flag("settings") { ", its settings" } else { "" },
-            if removed("key") { ", its stored key" } else { "" },
-            if removed("login") { ", its stored login" } else { "" },
-        ));
-        if flag("default_forgotten") {
-            out.plain("The default model was one of its; it is forgotten.");
-        }
-    } else {
-        out.plain(&format!("Removed the configuration for '{id}'."));
-    }
-    if in_use {
-        out.plain("This session is still routed through it until you pick another route.");
     }
     out
 }

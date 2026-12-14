@@ -505,62 +505,6 @@ fn login_arguments_and_metask() {
 }
 
 #[test]
-fn providers_remove_sends_the_config_revision() {
-    let mut d = driver();
-    d.kernel.json.insert(
-        Slot::Providers,
-        Ok(r#"{"config_revision":3,"providers":[]}"#.into()),
-    );
-    d.kernel.json.insert(
-        Slot::ProviderRemove,
-        Ok(r#"{"provider":"mine","definition":true,"settings":true,"default_forgotten":true,"key":{"removed":true},"login":{"removed":false}}"#.into()),
-    );
-    send(&mut d, "/providers remove mine");
-    let request: serde_json::Value =
-        serde_json::from_str(&calls(&d, Slot::ProviderRemove)[0]).unwrap();
-    assert_eq!(
-        request,
-        serde_json::json!({"provider":"mine","expected_revision":3,"require_definition":true})
-    );
-    assert_eq!(
-        last(&d).1,
-        "Removed 'mine': its definition in config.json, its settings, its stored key. It is gone from the next start; this session still lists it.\nThe default model was one of its; it is forgotten."
-    );
-    let home = tempfile::tempdir().unwrap();
-    std::fs::write(
-        home.path().join("config.json"),
-        r#"{"schema_version":1,"config_revision":4,"theme":"dark","providers":{"kimi":{"enabled":false},"glm":{"enabled":true}}}"#,
-    )
-    .unwrap();
-    d.state.state_root = Some(home.path().to_path_buf());
-    d.kernel.json.insert(
-        Slot::ProviderRemove,
-        Err(r#"InvalidArgument: {"error":"builtin_id","id":"kimi","builtin":"Kimi"}"#.into()),
-    );
-    send(&mut d, "/providers remove kimi");
-    assert_eq!(last(&d).1, "Removed the configuration for 'kimi'.");
-    let doc: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(home.path().join("config.json")).unwrap())
-            .unwrap();
-    assert_eq!(doc["config_revision"], 5);
-    assert_eq!(doc["theme"], "dark");
-    assert!(doc["providers"].get("kimi").is_none(), "{doc}");
-    assert_eq!(doc["providers"]["glm"]["enabled"], true);
-    assert!(!home.path().join("config.json.lock").exists());
-    d.kernel
-        .json
-        .insert(Slot::ProviderRemove, Err("StaleRevision".into()));
-    send(&mut d, "/providers remove kimi");
-    assert_eq!(
-        last(&d),
-        (
-            CellKind::ResultDanger,
-            "could not remove 'kimi': StaleRevision".into()
-        )
-    );
-}
-
-#[test]
 fn menu_offers_login_and_logout_rows_once_the_command_is_typed() {
     let mut d = driver();
     let status: serde_json::Value = serde_json::from_str(STATUS).unwrap();
@@ -603,6 +547,54 @@ fn menu_offers_login_and_logout_rows_once_the_command_is_typed() {
     let names: Vec<&str> = d.state.slash_menu().iter().map(|c| c.name).collect();
     assert_eq!(names, vec!["/logout", "/logout openrouter"]);
     assert!(screen(&d).contains("Forget the OpenRouter key stored here"));
+}
+
+#[test]
+fn login_and_logout_menu_stays_open_and_filters_after_space() {
+    let mut d = driver();
+    let status: serde_json::Value = serde_json::from_str(STATUS).unwrap();
+    d.state.slash_rows = metacodes_tui::app::login::menu_rows(&status);
+
+    d.event(Event::Paste("/lo".into()));
+    key(&mut d, KeyCode::Tab);
+    assert_eq!(d.state.composer.text(), "/login ");
+    let names: Vec<&str> = d.state.slash_menu().iter().map(|c| c.name).collect();
+    assert_eq!(
+        names,
+        vec![
+            "/login openrouter",
+            "/login deepseek",
+            "/login kimi",
+            "/login chatgpt-codex",
+        ]
+    );
+
+    d.event(Event::Paste("de".into()));
+    assert_eq!(d.state.composer.text(), "/login de");
+    let names: Vec<&str> = d.state.slash_menu().iter().map(|c| c.name).collect();
+    assert_eq!(names, vec!["/login deepseek", "/login chatgpt-codex"]);
+
+    d.event(Event::Paste("ep".into()));
+    assert_eq!(d.state.composer.text(), "/login deep");
+    let names: Vec<&str> = d.state.slash_menu().iter().map(|c| c.name).collect();
+    assert_eq!(names, vec!["/login deepseek"]);
+
+    key(&mut d, KeyCode::Enter);
+    assert_eq!(stage(&d), Some(Stage::KeyPage));
+    assert!(screen(&d).contains("Create an API key for DeepSeek"));
+    key(&mut d, KeyCode::Esc);
+    key(&mut d, KeyCode::Esc);
+
+    d.event(Event::Paste("/logout ".into()));
+    let names: Vec<&str> = d.state.slash_menu().iter().map(|c| c.name).collect();
+    assert_eq!(names, vec!["/logout openrouter"]);
+
+    d.event(Event::Paste("op".into()));
+    let names: Vec<&str> = d.state.slash_menu().iter().map(|c| c.name).collect();
+    assert_eq!(names, vec!["/logout openrouter"]);
+
+    d.event(Event::Paste(" extra".into()));
+    assert!(d.state.slash_menu().is_empty());
 }
 
 #[test]

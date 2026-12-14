@@ -10,17 +10,6 @@ use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
 
 pub const STALE_MS: u128 = 10_000;
-pub const ALIAS_NAME_MAX: usize = 48;
-pub const SELECTOR_MAX: usize = 128;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Alias {
-    pub name: String,
-    pub policy: String,
-    pub offer_id: Option<String>,
-    pub offer_revision: Option<u64>,
-    pub selector: Option<String>,
-}
 
 pub fn path(state_root: &Path) -> PathBuf {
     state_root.join("config.json")
@@ -271,72 +260,4 @@ pub fn commit(
     let text = serde_json::to_string_pretty(&Value::Object(doc)).map_err(|e| e.to_string())?;
     write_private(&target, &format!("{text}\n")).map_err(|e| format!("{:?}", e.kind()))?;
     Ok(next)
-}
-
-pub fn remove_provider_settings(state_root: &Path, id: &str) -> Result<u64, String> {
-    commit(state_root, |doc| {
-        if let Some(Value::Object(providers)) = doc.get_mut("providers") {
-            providers.remove(id);
-        }
-        Ok(())
-    })
-}
-
-pub fn aliases(state_root: &Path) -> Result<Vec<Alias>, String> {
-    let doc = load(state_root)?;
-    let Some(section) = doc.get("aliases") else {
-        return Ok(Vec::new());
-    };
-    let Some(section) = section.as_object() else {
-        return Err("InvalidDocument".into());
-    };
-    let mut out = Vec::new();
-    for (name, v) in section {
-        let text = |key: &str| v.get(key).and_then(Value::as_str).map(str::to_string);
-        let policy = text("policy").ok_or("InvalidDocument")?;
-        if policy != "pinned" && policy != "floating" {
-            return Err("InvalidDocument".into());
-        }
-        out.push(Alias {
-            name: name.clone(),
-            policy,
-            offer_id: text("offer_id"),
-            offer_revision: v.get("offer_revision").and_then(Value::as_u64),
-            selector: text("selector"),
-        });
-    }
-    Ok(out)
-}
-
-pub fn set_alias(state_root: &Path, alias: &Alias) -> Result<u64, String> {
-    let mut entry = Map::new();
-    entry.insert("policy".into(), Value::from(alias.policy.clone()));
-    if let Some(id) = &alias.offer_id {
-        entry.insert("offer_id".into(), Value::from(id.clone()));
-    }
-    if let Some(revision) = alias.offer_revision {
-        entry.insert("offer_revision".into(), Value::from(revision));
-    }
-    if let Some(selector) = &alias.selector {
-        entry.insert("selector".into(), Value::from(selector.clone()));
-    }
-    commit(state_root, |doc| {
-        let section = doc
-            .entry("aliases")
-            .or_insert_with(|| Value::Object(Map::new()));
-        let Some(section) = section.as_object_mut() else {
-            return Err("InvalidDocument".into());
-        };
-        section.insert(alias.name.clone(), Value::Object(entry));
-        Ok(())
-    })
-}
-
-pub fn remove_alias(state_root: &Path, name: &str) -> Result<u64, String> {
-    commit(state_root, |doc| {
-        if let Some(Value::Object(section)) = doc.get_mut("aliases") {
-            section.remove(name);
-        }
-        Ok(())
-    })
 }

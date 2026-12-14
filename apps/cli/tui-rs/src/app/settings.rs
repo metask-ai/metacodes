@@ -357,9 +357,13 @@ pub fn legacy_rule_lines(state_root: &Path) -> Option<Vec<String>> {
 pub fn permissions_report(
     mode: &str,
     places: &PermissionPlaces,
+    session: &Rules,
     state_root: Option<&Path>,
 ) -> String {
-    let mut out = format!("Permission mode: {mode} · Shift+Tab to cycle\n");
+    let mut out = format!(
+        "Permission mode: {} · Shift+Tab to cycle\n",
+        super::reports::canonical_mode(mode)
+    );
     match state_root.and_then(legacy_rule_lines) {
         None => {
             out.push_str("Rules: none · add permissions.allow/ask/deny to .claude/settings.json")
@@ -416,6 +420,19 @@ pub fn permissions_report(
     }
     if disable_auto {
         out.push_str("\n  disableAutoMode: true");
+    }
+    let session_count = session.allow.len() + session.ask.len() + session.deny.len();
+    if session_count > 0 {
+        out.push_str(&format!("\nSession rules ({session_count}):"));
+        for r in &session.allow {
+            out.push_str(&format!("\n  allow: {r}"));
+        }
+        for r in &session.ask {
+            out.push_str(&format!("\n  ask:   {r}"));
+        }
+        for r in &session.deny {
+            out.push_str(&format!("\n  deny:  {r}"));
+        }
     }
     out
 }

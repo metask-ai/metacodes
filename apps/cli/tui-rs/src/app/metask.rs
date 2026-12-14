@@ -257,6 +257,7 @@ fn offers_from_models(models: &[Model]) -> Vec<Offer> {
             region: None,
             plan: None,
             context_window: model.max_input_tokens,
+            price: None,
             controls: model.control.iter().cloned().collect(),
             is_default: false,
             start_candidate: None,

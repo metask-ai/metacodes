@@ -464,7 +464,11 @@ pub fn menu_rows(catalog: &BoundCatalog) -> Vec<crate::composer::complete::Slash
             name: intern(format!("/{}", s.name)),
             desc: intern(s.description.clone()),
             hint: intern(s.hint.clone()),
-            takes_args: s.takes_args,
+            args: if s.takes_args {
+                crate::composer::complete::Args::Required
+            } else {
+                crate::composer::complete::Args::None
+            },
             hidden: false,
             arg_of: "",
             needs_preview: 0,
