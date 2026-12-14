@@ -70,6 +70,28 @@ status, compatibility boundaries, and entry points are defined by
   that build since 15.0.0, but only 16.0.0 links its C runtime statically, so
   it starts without the Visual C++ Redistributable (BurntSushi/ripgrep#3607).
 
+### Fixed
+
+- **An image the provider rejected is no longer sent again on every later Run
+  of the session.** A tool result image (a `Read` of a picture) stayed in
+  history after an HTTP 400 such as "the image format is not supported", so
+  each following request, a text-only one included, carried it and was refused
+  the same way. When a 400 names an image and the request carried images the
+  provider had not accepted before, those images are replaced with a fixed text
+  record quoting the provider's message; images it accepted earlier, tool
+  pairs and the rest of the history stay, and the replacement reaches the
+  transcript and the AgentCore checkpoint. With only tool images replaced, the
+  request is retried once in the same Run; with a user image (`--image`,
+  `RUN_INPUT_PART_IMAGE`) the Run still ends with `api_error`, and the
+  `model_error` message says the image was removed and the message can be sent
+  again. AgentCore checkpoints now keep which images were delivered (a list in
+  the marker-11 message trailer, written only for messages that hold a
+  delivered image, so other checkpoints are byte for byte unchanged), so a
+  restored Session never replaces an image the provider already accepted;
+  AgentCore 0.22.0 refuses such a checkpoint as corrupt and older libraries as
+  incompatible ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#a-rejected-image),
+  #1453).
+
 ## 0.18.1 — 2026-12-10
 
 A bug-fix release, with a few small additions. On Windows the default
@@ -114,25 +136,6 @@ installer again.
 
 ### Fixed
 
-- **An image the provider rejected is no longer sent again on every later Run
-  of the session.** A tool result image (a `Read` of a picture) stayed in
-  history after an HTTP 400 such as "the image format is not supported", so
-  each following request, a text-only one included, carried it and was refused
-  the same way. When a 400 names an image and the request carried images the
-  provider had not accepted before, those images are replaced with a fixed text
-  record quoting the provider's message; images it accepted earlier, tool
-  pairs and the rest of the history stay, and the replacement reaches the
-  transcript and the AgentCore checkpoint. With only tool images replaced, the
-  request is retried once in the same Run; with a user image (`--image`,
-  `RUN_INPUT_PART_IMAGE`) the Run still ends with `api_error`, and the
-  `model_error` message says the image was removed and the message can be sent
-  again. AgentCore checkpoints now keep which images were delivered (a list in
-  the marker-11 message trailer, written only for messages that hold a
-  delivered image, so other checkpoints are byte for byte unchanged), so a
-  restored Session never replaces an image the provider already accepted;
-  AgentCore 0.22.0 refuses such a checkpoint as corrupt and older libraries as
-  incompatible ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#a-rejected-image),
-  #1453).
 - **Windows: the mouse wheel scrolls the conversation in the default
   interface, a drag copies and a right-click pastes.** `metacodes-tui` draws
   on the alternate screen, where the terminal keeps no scrollback, and it
