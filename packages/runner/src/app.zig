@@ -354,6 +354,39 @@ const PendingModelSwitchCompact = struct {
     settled: bool = false,
 };
 
+pub const SessionFiles = struct {
+    cwd: []const u8,
+    dir: []const u8,
+
+    pub fn init(gpa: std.mem.Allocator, root: []const u8, id: @import("metacodes-base").util.session_id.SessionId) !SessionFiles {
+        if (root.len == 0) return error.NoHome;
+        const cwd = try @import("metacodes-base").util.fs.getCwd(gpa);
+        errdefer gpa.free(cwd);
+        return .{ .cwd = cwd, .dir = try transcript.sessionDir(gpa, .{ .path = root }, cwd, id) };
+    }
+
+    pub fn deinit(self: SessionFiles, gpa: std.mem.Allocator) void {
+        gpa.free(self.dir);
+        gpa.free(self.cwd);
+    }
+
+    pub fn checkWritable(self: SessionFiles, gpa: std.mem.Allocator) !void {
+        try transcript.checkWritableFormat(self.dir, gpa);
+    }
+
+    pub fn unsupportedDiagnostic(self: SessionFiles, gpa: std.mem.Allocator) ?[]u8 {
+        const info: transcript.FormatInfo = transcript.readFormatInfo(self.dir, gpa) catch .{ .format_version = transcript.FORMAT_VERSION + 1 };
+        defer info.deinit(gpa);
+        return transcript.formatUnsupportedDiagnostic(gpa, info) catch null;
+    }
+
+    pub fn hasTranscript(dir: []const u8) bool {
+        var path_buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
+        const path = std.fmt.bufPrintZ(&path_buffer, "{s}/transcript.jsonl", .{dir}) catch return false;
+        return pfs.exists(path.ptr);
+    }
+};
+
 pub const App = struct {
     const HandedKey = struct { secret: []const u8, route: teammate_route.KeyRoute };
 
@@ -4899,42 +4932,30 @@ pub const App = struct {
         app.publishSessionDir();
     }
 
+    fn recordTranscriptError(app: *App, files: SessionFiles, err: anyerror) void {
+        switch (err) {
+            error.UnsupportedTranscriptFormat => {
+                if (app.transcript_format_unsupported) |prev| app.allocator.free(prev);
+                app.transcript_format_unsupported = files.unsupportedDiagnostic(app.allocator);
+            },
+            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => app.transcript_meta_error = err,
+            else => {},
+        }
+    }
+
     fn initTranscriptWriter(app: *App) !void {
         const sessions_dir = app.sessionsRoot();
-        if (sessions_dir.len == 0) return error.NoHome;
-
-        const cwd = try @import("metacodes-internal").util.fs.getCwd(app.allocator);
-        defer app.allocator.free(cwd);
-
-        const session_dir = try transcript.sessionDir(app.allocator, .{ .path = sessions_dir }, cwd, app.session_id);
-        defer app.allocator.free(session_dir);
-        transcript.checkWritableFormat(session_dir, app.allocator) catch |err| {
-            if (err == error.UnsupportedTranscriptFormat) {
-                if (app.transcript_format_unsupported) |prev| app.allocator.free(prev);
-                app.transcript_format_unsupported = blk: {
-                    const info: transcript.FormatInfo = transcript.readFormatInfo(session_dir, app.allocator) catch .{ .format_version = transcript.FORMAT_VERSION + 1 };
-                    defer info.deinit(app.allocator);
-                    break :blk transcript.formatUnsupportedDiagnostic(app.allocator, info) catch null;
-                };
-            } else if (err == error.MetaTooLarge or err == error.InvalidMeta or err == error.OpenFailed or err == error.ReadFailed) {
-                app.transcript_meta_error = err;
-            }
+        const files = try SessionFiles.init(app.allocator, sessions_dir, app.session_id);
+        defer files.deinit(app.allocator);
+        files.checkWritable(app.allocator) catch |err| {
+            app.recordTranscriptError(files, err);
             return err;
         };
 
         var holder: @import("metacodes-internal").core.session_lock.LockHolder = .none;
-        const w = transcript.Writer.initWithHolder(app.allocator, cwd, .{ .path = sessions_dir }, app.activeModel(), app.session_id, &holder) catch |err| {
+        const w = transcript.Writer.initWithHolder(app.allocator, files.cwd, .{ .path = sessions_dir }, app.activeModel(), app.session_id, &holder) catch |err| {
             if (err == error.SessionAlreadyOpen) app.transcript_conflict = holder;
-            if (err == error.UnsupportedTranscriptFormat) {
-                if (app.transcript_format_unsupported) |prev| app.allocator.free(prev);
-                app.transcript_format_unsupported = blk: {
-                    const info: transcript.FormatInfo = transcript.readFormatInfo(session_dir, app.allocator) catch .{ .format_version = transcript.FORMAT_VERSION + 1 };
-                    defer info.deinit(app.allocator);
-                    break :blk transcript.formatUnsupportedDiagnostic(app.allocator, info) catch null;
-                };
-            } else if (err == error.MetaTooLarge or err == error.InvalidMeta or err == error.OpenFailed or err == error.ReadFailed) {
-                app.transcript_meta_error = err;
-            }
+            app.recordTranscriptError(files, err);
             return err;
         };
         if (app.borrowed_session_dir) |prev| app.allocator.free(prev);
@@ -5045,9 +5066,7 @@ pub const App = struct {
     /// resumed. A session without one has nothing to resume.
     pub fn hasPersistedTranscript(app: *App) bool {
         const dir = app.sessionDir() orelse return false;
-        var path_buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
-        const path = std.fmt.bufPrintZ(&path_buffer, "{s}/transcript.jsonl", .{dir}) catch return false;
-        return pfs.exists(path.ptr);
+        return SessionFiles.hasTranscript(dir);
     }
 
     /// Stop the work this session runs beside its driver and wait for each
@@ -5606,6 +5625,11 @@ pub const App = struct {
     /// /state 陈旧 bug(task#14),根因就是两份真理源。ctx.mode 是 atomic → 此读是 atomic load。
     pub fn permMode(app: *const App) types.PermissionMode {
         return app.permission_ctx.modeValue();
+    }
+
+    pub fn permissionModeRefusal(app: *const App, mode: types.PermissionMode) ?[]const u8 {
+        if (app.permission_ctx.modeAllowed(mode)) return null;
+        return @import("metacodes-internal").permission.mode.disabledReason(mode);
     }
 
     /// 设置权限模式。Shift+Tab 轮换与 `/mode` 命名设置(U11)共用此路。

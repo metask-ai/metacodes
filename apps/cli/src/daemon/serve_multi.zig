@@ -49,17 +49,14 @@
 
 const std = @import("std");
 const sync = @import("platform").sync;
-const pfs = @import("platform").fs;
 const app_mod = @import("metacodes-runner").app_root;
-const types = @import("metacodes-internal").types;
+const Config = @import("metacodes-runner").arguments.Config;
 const time = @import("metacodes-base").util.time;
 const log = @import("metacodes-base").util.log;
-const util_fs = @import("metacodes-base").util.fs;
 const abort_mod = @import("metacodes-base").util.abort;
 const registry = @import("registry.zig");
 const app_driver = @import("app_driver.zig");
 const shutdown = @import("../host_shutdown.zig");
-const transcript = @import("metacodes-internal").core.transcript;
 const session_id_mod = @import("metacodes-base").util.session_id;
 const EventJournal = @import("metacodes-base").util.event_journal.EventJournal;
 const SubmissionQueue = @import("../web/submission.zig").SubmissionQueue;
@@ -171,7 +168,7 @@ pub const Stats = struct {
 pub const MultiDaemon = struct {
     gpa: std.mem.Allocator,
     /// Every session's App is built from this (`session_id` set per slot).
-    config: types.Config,
+    config: Config,
     api_key: []const u8,
     max_sessions: usize,
     /// The state root sessions persist under (owned): the one main's App
@@ -207,7 +204,7 @@ pub const MultiDaemon = struct {
     /// adopting `app0`), then the HTTP server and the optional UDS binding.
     /// Takes ownership of `app0` in every case, success or error. `gpa` must
     /// be thread-safe. `config`'s strings must outlive the daemon.
-    pub fn start(gpa: std.mem.Allocator, app0: ?*app_mod.App, config: types.Config, api_key: []const u8, options: Options) !*MultiDaemon {
+    pub fn start(gpa: std.mem.Allocator, app0: ?*app_mod.App, config: Config, api_key: []const u8, options: Options) !*MultiDaemon {
         std.debug.assert(options.max_sessions >= 1 and options.initial <= options.max_sessions);
         // Long before the App can be freed: a handler that loaded the pointer
         // must never write into a freed App.
@@ -475,8 +472,20 @@ pub const MultiDaemon = struct {
             defer md.mutex.unlock();
             try md.checkClosingLocked(id);
         }
-        try md.checkSessionFormatForCreate(id, restore, diag);
-        const persisted = md.hasTranscript(id);
+        const files = app_mod.SessionFiles.init(md.gpa, md.sessions_root, id) catch |err| switch (err) {
+            error.NoHome => null,
+            else => return error.CreateFailed,
+        };
+        defer if (files) |saved| saved.deinit(md.gpa);
+        if (files) |saved| saved.checkWritable(md.gpa) catch |err| switch (err) {
+            error.UnsupportedTranscriptFormat => {
+                md.fillUnsupportedFormatDiag(saved, null, diag);
+                return error.UnsupportedTranscriptFormat;
+            },
+            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => return if (restore) error.RestoreFailed else error.CreateFailed,
+            error.OutOfMemory => return error.CreateFailed,
+        };
+        const persisted = if (files) |saved| app_mod.SessionFiles.hasTranscript(saved.dir) else false;
         if (restore and !persisted) return error.TranscriptNotFound;
         // A fresh conversation would be appended to, or overwrite, the
         // persisted one: restoring it is the caller's explicit choice.
@@ -489,7 +498,7 @@ pub const MultiDaemon = struct {
         md.wire(slot) catch |err| {
             log.err("daemon", "session {s}: driver start failed: {s}", .{ id.asSlice(), @errorName(err) });
             if (err == error.UnsupportedTranscriptFormat) {
-                md.fillUnsupportedFormatDiag(id, slot.app.transcript_format_unsupported, diag);
+                md.fillUnsupportedFormatDiag(files, slot.app.transcript_format_unsupported, diag);
             }
             md.discardSlot(slot);
             if (err == error.SessionAlreadyOpen) return error.SessionLive;
@@ -648,51 +657,15 @@ pub const MultiDaemon = struct {
         return md.table.contains(id.bytes);
     }
 
-    /// Whether `id` has a transcript under the state root, where its App's
-    /// writer will look (`transcript.sessionDir` of the process cwd).
-    fn hasTranscript(md: *MultiDaemon, id: SessionId) bool {
-        if (md.sessions_root.len == 0) return false;
-        const cwd = util_fs.getCwd(md.gpa) catch return false;
-        defer md.gpa.free(cwd);
-        const dir = transcript.sessionDir(md.gpa, .{ .path = md.sessions_root }, cwd, id) catch return false;
-        defer md.gpa.free(dir);
-        var buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
-        const path = std.fmt.bufPrintZ(&buffer, "{s}/transcript.jsonl", .{dir}) catch return false;
-        return pfs.exists(path.ptr);
-    }
-
-    fn checkSessionFormatForCreate(md: *MultiDaemon, id: SessionId, restore: bool, diag: *server_mod.CreateDiagnostic) CreateError!void {
-        if (md.sessions_root.len == 0) return;
-        const cwd = util_fs.getCwd(md.gpa) catch return;
-        defer md.gpa.free(cwd);
-        const dir = transcript.sessionDir(md.gpa, .{ .path = md.sessions_root }, cwd, id) catch return;
-        defer md.gpa.free(dir);
-        transcript.checkWritableFormat(dir, md.gpa) catch |err| switch (err) {
-            error.UnsupportedTranscriptFormat => {
-                md.fillUnsupportedFormatDiag(id, null, diag);
-                return error.UnsupportedTranscriptFormat;
-            },
-            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => return if (restore) error.RestoreFailed else error.CreateFailed,
-            error.OutOfMemory => return error.CreateFailed,
-        };
-    }
-
-    fn fillUnsupportedFormatDiag(md: *MultiDaemon, id: SessionId, existing: ?[]const u8, diag: *server_mod.CreateDiagnostic) void {
+    fn fillUnsupportedFormatDiag(md: *MultiDaemon, files: ?app_mod.SessionFiles, existing: ?[]const u8, diag: *server_mod.CreateDiagnostic) void {
         if (existing) |msg| if (msg.len > 0) {
             diag.set(msg);
             return;
         };
-        if (md.sessions_root.len == 0) return;
-        const cwd = util_fs.getCwd(md.gpa) catch return;
-        defer md.gpa.free(cwd);
-        const dir = transcript.sessionDir(md.gpa, .{ .path = md.sessions_root }, cwd, id) catch return;
-        defer md.gpa.free(dir);
-        const info: transcript.FormatInfo = transcript.readFormatInfo(dir, md.gpa) catch .{ .format_version = transcript.FORMAT_VERSION + 1 };
-        defer info.deinit(md.gpa);
-        if (transcript.formatUnsupportedDiagnostic(md.gpa, info)) |msg| {
-            defer md.gpa.free(msg);
-            diag.set(msg);
-        } else |_| {}
+        const saved = files orelse return;
+        const msg = saved.unsupportedDiagnostic(md.gpa) orelse return;
+        defer md.gpa.free(msg);
+        diag.set(msg);
     }
 
     // ── slots ────────────────────────────────────────────────────────────────
@@ -955,7 +928,7 @@ fn udsList(ctx: *anyopaque, allocator: std.mem.Allocator) ?[]u8 {
 
 /// 跑 daemon 直到 SIGINT。返回进程退出码。app0 = main 预建 app(N ≥ 1 时作首个 session,N = 0 时立即
 /// 释放)。`surface`:HTTP 面的 bind/token/版本(#251-#253;UDS 不受影响,仍是 0600 文件权限)。
-pub fn serveMulti(app0: *app_mod.App, config: types.Config, api_key: []const u8, surface: server_mod.Surface, initial: usize, max_sessions: usize, uds_path: ?[]const u8) !u8 {
+pub fn serveMulti(app0: *app_mod.App, config: Config, api_key: []const u8, surface: server_mod.Surface, initial: usize, max_sessions: usize, uds_path: ?[]const u8) !u8 {
     // SIGINT handler 由 App 装,经 main 登记的 interrupt_listener 置 host_shutdown(+ 不再戳 app0.abort,见 detachSigintAbort)。
     // 主循环 poll shutdown.requested(),并在每个 tick 回收已销毁且 lease 已全部归还的 session。
     const md = try MultiDaemon.start(std.heap.c_allocator, app0, config, api_key, .{

@@ -167,6 +167,9 @@ test "L2 REPL /edit refusals change nothing and say why in the CLI's words" {
 
     try std.testing.expectError(error.MissingEditText, history.Edit.parse("3"));
     try std.testing.expectError(error.InvalidPosition, history.Edit.parse("zero text"));
+    try std.testing.expectError(error.PositionOutOfRange, cc.session_service.EditArgs.parse("0 text"));
+    try std.testing.expectError(error.PositionOutOfRange, cc.session_service.EditArgs.parse("18446744073709551616 text"));
+    try std.testing.expectError(error.InvalidPosition, cc.session_service.EditArgs.parse("-1 text"));
     try std.testing.expectError(error.InvalidPosition, history.Edit.parse("0 text"));
     try std.testing.expectError(error.NotUserMessage, history.rewind(frontend.session(), 2));
     try std.testing.expectError(error.PositionOutOfRange, history.rewind(frontend.session(), 9));

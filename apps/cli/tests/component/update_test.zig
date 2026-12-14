@@ -812,7 +812,7 @@ test "install: a session running from the prefix keeps the legacy state root thi
 
     var service = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "kgd" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
     defer service.kill(testing.io);
-    try waitForProcesses(&env, 2);
+    try waitForService(&env, &service);
     env.log.clearRetainingCapacity();
     const moved = try install.run(a, testing.io, staged.dir, options, &env.log.writer);
     try testing.expectEqualStrings(shared, moved.state_root);
@@ -830,7 +830,7 @@ test "install: a TinyKG service running from the prefix is stopped before the fi
     const exe = try std.fs.path.join(a, &.{ env.prefix, "bin", EXE });
     var service = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "kgd" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
     defer service.kill(testing.io);
-    try waitForProcesses(&env, 2);
+    try waitForService(&env, &service);
 
     env.log.clearRetainingCapacity();
     const outcome = try install.run(a, testing.io, staged.dir, .{ .prefix = env.prefix, .upgrade = true, .self_check = false, .blocks_migration = update.blocksMigration }, &env.log.writer);
@@ -891,7 +891,7 @@ test "install: a session that starts while the TinyKG service stops still keeps 
 
     var service = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "kgd" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
     defer service.kill(testing.io);
-    try waitForProcesses(&env, 2);
+    try waitForService(&env, &service);
     env.log.clearRetainingCapacity();
     const outcome = try install.run(a, testing.io, staged.dir, .{
         .prefix = env.prefix,
@@ -950,7 +950,7 @@ test "update: a session running from the install refuses the update; this instal
     // The service: a kgd stand-in with its tinykgd child on a pipe.
     var service = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "kgd" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
     defer service.kill(testing.io);
-    try waitForProcesses(&env, 2);
+    try waitForService(&env, &service);
     const checked = try env.run(.{ .check = true });
     try testing.expectEqualSlices(update.Pid, &.{pidOf(&service)}, checked.services);
     try testing.expectEqual(@as(usize, 0), checked.sessions.len);
@@ -996,7 +996,7 @@ test "update: fixture service and its child exit when the test closes stdin" {
     const exe = try std.fs.path.join(env.arena(), &.{ env.prefix, "bin", EXE });
     var service = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "kgd" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
     defer service.kill(testing.io);
-    try waitForProcesses(&env, 2);
+    try waitForService(&env, &service);
     service.stdin.?.close(testing.io);
     service.stdin = null;
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try service.wait(testing.io));
@@ -1017,10 +1017,23 @@ extern "kernel32" fn GetProcessId(process: std.os.windows.HANDLE) callconv(.wina
 
 /// Wait until exactly `count` processes run from the env's prefix.
 fn waitForProcesses(env: *Env, count: usize) !void {
+    try waitForPrefix(env, count, null);
+}
+
+fn waitForService(env: *Env, service: *const std.process.Child) !void {
+    try waitForPrefix(env, 2, pidOf(service));
+}
+
+fn waitForPrefix(env: *Env, count: usize, service_pid: ?update.Pid) !void {
     var tries: usize = 0;
     while (tries < 200) : (tries += 1) {
         const found = try platform.process_scan.listUnder(env.arena(), testing.io, env.prefix);
-        if (found.len == count) return;
+        if (found.len == count) {
+            const parent = service_pid orelse return;
+            for (found) |process| {
+                if (process.ppid == parent and std.mem.eql(u8, std.fs.path.basename(process.exe), TINYKGD)) return;
+            }
+        }
         try std.Io.sleep(testing.io, .fromMilliseconds(25), .awake);
     }
     return error.TestUnexpectedResult;
@@ -1632,7 +1645,7 @@ test "uninstall: refuses a session but stops this install's TinyKG service itsel
     const exe = try std.fs.path.join(env.arena(), &.{ env.prefix, "bin", EXE });
     var service = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "kgd" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
     defer service.kill(testing.io);
-    try waitForProcesses(&env, 2);
+    try waitForService(&env, &service);
     {
         var session = try std.process.spawn(testing.io, .{ .argv = &.{ exe, "wait-stdin" }, .stdin = .pipe, .stdout = .ignore, .stderr = .ignore });
         defer session.kill(testing.io);
@@ -1647,7 +1660,7 @@ test "uninstall: refuses a session but stops this install's TinyKG service itsel
         session.stdin = null;
         try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, try session.wait(testing.io));
     }
-    try waitForProcesses(&env, 2);
+    try waitForService(&env, &service);
     if (is_windows) return;
     env.log.clearRetainingCapacity();
     const outcome = try uninstall.run(env.arena(), testing.io, .{ .prefix = env.prefix, .executable = exe }, &env.log.writer);

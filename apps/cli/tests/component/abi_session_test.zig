@@ -191,6 +191,13 @@ test "L2 abi_session: a host Session runs a prompt, mirrors model, id and usage,
 
     const compacted = try session.compact(2);
     try std.testing.expectEqual(wire.COMPACT_NO_CHANGE, compacted.outcome_code);
+    var listing = try session.savedSessions(a, root);
+    defer listing.deinit();
+    try std.testing.expectEqual(@as(usize, 1), listing.value.sessions.len);
+    try std.testing.expectEqualStrings(session.session_id, listing.value.resolve("1").?);
+    try std.testing.expectEqualStrings(session.session_id, listing.value.resolve(session.session_id[0..12]).?);
+    try std.testing.expect(listing.value.resolve("missing") == null);
+    try std.testing.expectEqualStrings("test-model", listing.value.sessions[0].model);
     var snapshot = try cc.transcript.Snapshot.read(a, api, runtime.?, root, session.session_id, 1);
     defer snapshot.deinit();
     try std.testing.expectEqualStrings(session.session_id, snapshot.session_id);
