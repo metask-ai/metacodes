@@ -625,7 +625,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 // issue #16:`/providers` 列出当前所有路由;`/providers refresh` 重新拉取
                 // 配置里声明的 provider catalog(失败保留旧 catalog——陈旧目录远好过空目录)。
                 .providers => {
-                    try handleProviders(app, allocator, command.args);
+                    handleProviders(app, command.args);
                     continue;
                 },
                 // issue #16:`/alias` 是本地路由别名。pinned 跨 catalog 刷新恒指同一条路由;
@@ -1263,12 +1263,12 @@ fn nextStepFor(app: *app_mod.App, arena: std.mem.Allocator, failure: ?sdk.protoc
     const known = failure orelse return null;
     const category = std.meta.stringToEnum(@FieldType(next_step.Input, "category"), @tagName(known.category)) orelse return null;
     const route = next_step.routeOf(app) orelse return null;
-    const state_root = app.stateRoot();
+    const guide = try app.credentialGuide(arena);
     return next_step.render(arena, .{
         .category = category,
         .code = known.code,
         .route = route,
-        .env_path = if (state_root.len == 0) "" else try std.fs.path.join(arena, &.{ state_root, runner.app.state_env.file_name }),
+        .env_path = guide.path,
         .surface = .interactive,
         .retry_after_ms = known.retry_after_ms,
     });
@@ -4177,7 +4177,7 @@ pub fn removeFromSession(app: *app_mod.App, id: picker_mod.Slug) !providers_cli.
     return removed;
 }
 
-fn handleProviders(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
+fn handleProviders(app: *app_mod.App, rest: []const u8) void {
     if (std.mem.eql(u8, rest, "refresh")) {
         if (app.hasOpenRouterKey()) cmd_output.print("{s}Downloading OpenRouter's model list…{s}\n", .{ session_theme.theme.dim, session_theme.theme.reset });
         const refreshed = app.refreshProviderCatalogs() catch |err| {
@@ -4266,42 +4266,32 @@ fn handleProviders(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
         return;
     }
 
-    const host = app.providerHost() catch |err| {
+    var routes = app.liveModelRoutes(null) catch |err| {
         cmd_output.print("\x1b[31mprovider control plane unavailable: {s}\x1b[0m\n", .{@errorName(err)});
         return;
     };
-    var page: std.ArrayList(picker_mod.OfferSummary) = .empty;
-    defer page.deinit(allocator);
-    const listed = host.kernel.modelList(.{}, .{}, allocator, &page) catch |err| {
-        cmd_output.print("\x1b[31mmodel.list failed: {s}\x1b[0m\n", .{@errorName(err)});
-        return;
-    };
-
-    var current: ?[]const u8 = null;
-    for (listed.offers) |summary| {
-        const marker = if (summary.is_current) blk: {
-            current = summary.request_model_id;
-            break :blk "*";
-        } else " ";
+    var total: usize = 0;
+    while (routes.next()) |route| {
+        total += 1;
         cmd_output.print("{s} {s}/{s} [{s}] {s}", .{
-            marker,
-            summary.provider_id.slice(),
-            summary.channel_id.slice(),
-            summary.protocol,
-            summary.request_model_id,
+            if (route.is_current) "*" else " ",
+            route.provider,
+            route.channel,
+            route.protocol,
+            route.model,
         });
-        if (summary.credential_ref) |ref| cmd_output.print(" account={s}", .{ref.slice()});
-        if (summary.limits.context_window) |window| {
+        if (route.account) |ref| cmd_output.print(" account={s}", .{ref});
+        if (route.context_window) |window| {
             cmd_output.print(" ctx={d}", .{window});
         } else {
             cmd_output.print(" ctx=?", .{});
         }
-        if (summary.quote.priced() == null) cmd_output.print(" price=?", .{});
+        if (!route.priced) cmd_output.print(" price=?", .{});
         cmd_output.print("\n", .{});
     }
     cmd_output.print(
         "{d} route(s), catalog revision {d}. Ctrl+O or /model to choose one.\n",
-        .{ listed.total, listed.meta.catalog_revision.value() },
+        .{ total, routes.revision },
     );
 }
 
