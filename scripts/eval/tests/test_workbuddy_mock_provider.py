@@ -305,7 +305,18 @@ class WorkBuddyMockProviderTest(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as error:
                     urllib.request.urlopen(bad, timeout=5)
                 self.assertEqual(error.exception.code, 404)
+                error.exception.close()
                 self.assertEqual(len(request_log.read_text().splitlines()), 1)
+                for path, status in (("/wrong", 404), ("/v1/messages", 401)):
+                    with self.subTest(path=path):
+                        rejected = urllib.request.Request(
+                            f"http://127.0.0.1:{port}{path}", data=b"x" * (1024 * 1024)
+                        )
+                        with self.assertRaises(urllib.error.HTTPError) as error:
+                            urllib.request.urlopen(rejected, timeout=5)
+                        with error.exception as response:
+                            self.assertEqual(response.code, status)
+                        self.assertEqual(request_log.read_text(encoding="utf-8").splitlines(), rows)
             finally:
                 process.terminate()
                 try:

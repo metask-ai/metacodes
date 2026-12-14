@@ -16,6 +16,7 @@ import json
 import os
 import socketserver
 import stat
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Mapping
@@ -503,12 +504,34 @@ def _scenario_sse(scenario: str, request_number: int, request: Mapping[str, Any]
 class _Handler(BaseHTTPRequestHandler):
     server_version = "metacodes-workbuddy-mock/1"
 
+    def _reject_post(self, status: int) -> None:
+        self.send_error(status)
+        try:
+            remaining = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            return
+        if not 0 < remaining <= MAX_REQUEST_BYTES:
+            return
+        deadline = time.monotonic() + 5
+        try:
+            while remaining:
+                timeout = deadline - time.monotonic()
+                if timeout <= 0:
+                    return
+                self.connection.settimeout(timeout)
+                chunk = self.rfile.read1(min(remaining, 64 * 1024))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except OSError:
+            return
+
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler contract
         if self.path != "/v1/messages":
-            self.send_error(404)
+            self._reject_post(404)
             return
         if self.headers.get("Authorization") != f"Bearer {MOCK_CREDENTIAL}":
-            self.send_error(401)
+            self._reject_post(401)
             return
         try:
             length = int(self.headers.get("Content-Length", ""))
