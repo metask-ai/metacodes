@@ -340,23 +340,23 @@ def _version_line_matches(line: str, expected_semver: str) -> bool:
 
 
 def _version_output_smoke(binary: Path, expected_semver: str) -> None:
-    """`--version` is a documented public surface (doc/API.md): the real binary
-    prints exactly `metacodes <semver>` as its first stdout line (the build
-    identity follows, #78) and exits 0.  The expected value comes from
-    build.zig.zon via build.zig, so a version bump that misses packages/base/src/version.zig
-    (or vice versa) fails here instead of shipping a binary that mislabels
-    itself."""
     completed = _run_version(binary, [])
-    first_line = completed.stdout.split("\n", 1)[0]
     expected = f"metacodes {expected_semver}"
+    line = completed.stdout[:-1] if completed.stdout.endswith("\n") else completed.stdout
     _require(
-        _version_line_matches(first_line, expected_semver),
-        f"--version first line {first_line!r} != {expected!r} "
+        completed.stdout.endswith("\n") and completed.stdout.count("\n") == 1 and _version_line_matches(line, expected_semver),
+        f"--version stdout {completed.stdout!r} != single line {expected!r} "
         "(packages/base/src/version.zig and build.zig.zon must agree; a -dev version may carry +<commit12>[.dirty])",
     )
+    verbose = _run_version(binary, ["--verbose"])
+    first_line = verbose.stdout.split("\n", 1)[0]
     _require(
-        "\ncommit " in completed.stdout and "\nlayout " in completed.stdout,
-        f"--version lacks the build identity lines: {completed.stdout!r}",
+        first_line == line,
+        f"--version --verbose first line {first_line!r} != --version line {line!r}",
+    )
+    _require(
+        "\ncommit " in verbose.stdout and "\nlayout " in verbose.stdout,
+        f"--version --verbose lacks the build identity lines: {verbose.stdout!r}",
     )
 
 

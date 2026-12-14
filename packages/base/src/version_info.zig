@@ -5,10 +5,11 @@
 //! AgentCore ABI version and revision from `sdk/zig/types.zig`, and the
 //! ripgrep / TinyKG versions with the digests the vendored manifests pin for
 //! the target — and injects them as the `build_info` module of the two app
-//! modules. `--version` renders them as text whose first line stays
-//! `metacodes <semver>`; `--version --json` renders the same identity as one
-//! JSON document, which `scripts/eval/runtime_arm_smoke.py` checks against the
-//! repository sources with the real binary. The library module receives no
+//! modules. `--version` renders `metacodes <full_version>` on one line;
+//! `--version --verbose` renders the full build identity as text whose first
+//! line stays `metacodes <full_version>`; `--version --json` renders the same
+//! identity as one JSON document, which `scripts/eval/runtime_arm_smoke.py`
+//! checks against the repository sources with the real binary. The library
 //! `build_info`, so this file takes a plain `BuildInfo` and never imports the
 //! module itself.
 const std = @import("std");
@@ -119,11 +120,15 @@ pub fn fullVersion(buffer: *[MAX_VERSION_LEN]u8, semver: []const u8, info: Build
     return std.fmt.bufPrint(buffer, "{s}+{s}{s}", .{ semver, info.commit[0..12], suffix }) catch semver;
 }
 
+pub fn writeShort(w: *std.Io.Writer, semver: []const u8, info: BuildInfo) std.Io.Writer.Error!void {
+    var version_buffer: [MAX_VERSION_LEN]u8 = undefined;
+    try w.print("metacodes {s}\n", .{fullVersion(&version_buffer, semver, info)});
+}
+
 /// Human-readable identity. The first line is the documented `metacodes
 /// <version>` and must not change shape; every later line is `<key> <value...>`.
 pub fn writeText(w: *std.Io.Writer, semver: []const u8, info: BuildInfo) std.Io.Writer.Error!void {
-    var version_buffer: [MAX_VERSION_LEN]u8 = undefined;
-    try w.print("metacodes {s}\n", .{fullVersion(&version_buffer, semver, info)});
+    try writeShort(w, semver, info);
     try w.print("commit {s}{s}\n", .{ info.commit, if (info.dirty) " (dirty)" else "" });
     try w.print("zig {s}\n", .{info.zig});
     try w.print("target {s} {s}\n", .{ info.target, info.optimize });
@@ -227,4 +232,29 @@ test "a dev pre-release reports the commit as build metadata; a release version 
     defer out.deinit();
     try writeText(&out.writer, "0.2.0-dev", clean);
     try std.testing.expect(std.mem.startsWith(u8, out.written(), "metacodes 0.2.0-dev+0123456789ab\n"));
+}
+
+test "version short writes one line matching writeText's first line" {
+    var short_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer short_out.deinit();
+    try writeShort(&short_out.writer, "1.2.3", test_info);
+    try std.testing.expectEqualStrings("metacodes 1.2.3\n", short_out.written());
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, short_out.written(), "\n"));
+
+    var text_out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer text_out.deinit();
+    try writeText(&text_out.writer, "1.2.3", test_info);
+    try std.testing.expect(std.mem.startsWith(u8, text_out.written(), short_out.written()));
+
+    var dirty_dev: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer dirty_dev.deinit();
+    try writeShort(&dirty_dev.writer, "0.2.0-dev", test_info);
+    try std.testing.expectEqualStrings("metacodes 0.2.0-dev+0123456789ab.dirty\n", dirty_dev.written());
+
+    var clean = test_info;
+    clean.dirty = false;
+    var clean_dev: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer clean_dev.deinit();
+    try writeShort(&clean_dev.writer, "0.2.0-dev", clean);
+    try std.testing.expectEqualStrings("metacodes 0.2.0-dev+0123456789ab\n", clean_dev.written());
 }

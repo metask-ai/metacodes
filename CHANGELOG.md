@@ -57,6 +57,10 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **`metacodes --version` and `metacodes-runner --version` default to one line:**
+  `--version` now prints only `metacodes <version>` (matching `metacodes-tui --version`);
+  pass `--version --verbose` for the 9-line build identity, while `--version --json`
+  is unchanged ([doc/API.md](doc/API.md)).
 - **MCP tools are deferred by schema size, not by count:** the MCP tools
   connected at startup stay in the tool list when their serialized schemas
   come to at most 27,500 estimated tokens, and are all deferred behind

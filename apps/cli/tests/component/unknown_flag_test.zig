@@ -55,6 +55,42 @@ test "--version parses cleanly and requests the version exit path" {
     defer freeErr(a, config);
     try std.testing.expect(config.parse_error == null);
     try std.testing.expect(config.show_version);
+    try std.testing.expect(!config.verbose);
+    try std.testing.expect(!config.json_output);
+}
+
+test "--version combines cleanly with --verbose and --json in either order" {
+    const a = std.testing.allocator;
+    const verbose_after = [_][*:0]const u8{ "metacodes", "--version", "--verbose" };
+    const c1 = cc.parseArgsForTest(&verbose_after, a);
+    defer freeErr(a, c1);
+    try std.testing.expect(c1.parse_error == null);
+    try std.testing.expect(c1.show_version);
+    try std.testing.expect(c1.verbose);
+    try std.testing.expect(!c1.json_output);
+
+    const verbose_before = [_][*:0]const u8{ "metacodes", "--verbose", "--version" };
+    const c2 = cc.parseArgsForTest(&verbose_before, a);
+    defer freeErr(a, c2);
+    try std.testing.expect(c2.parse_error == null);
+    try std.testing.expect(c2.show_version);
+    try std.testing.expect(c2.verbose);
+    try std.testing.expect(!c2.json_output);
+
+    const json_after = [_][*:0]const u8{ "metacodes", "--version", "--json" };
+    const c3 = cc.parseArgsForTest(&json_after, a);
+    defer freeErr(a, c3);
+    try std.testing.expect(c3.parse_error == null);
+    try std.testing.expect(c3.show_version);
+    try std.testing.expect(c3.json_output);
+
+    const both = [_][*:0]const u8{ "metacodes", "--verbose", "--version", "--json" };
+    const c4 = cc.parseArgsForTest(&both, a);
+    defer freeErr(a, c4);
+    try std.testing.expect(c4.parse_error == null);
+    try std.testing.expect(c4.show_version);
+    try std.testing.expect(c4.verbose);
+    try std.testing.expect(c4.json_output);
 }
 
 test "every known evaluation treatment flag still parses cleanly" {

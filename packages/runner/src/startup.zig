@@ -203,7 +203,12 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
         defer out.deinit();
         const info = version_info.BuildInfo.fromOptions(build_options);
         const render: *const fn (*std.Io.Writer, []const u8, version_info.BuildInfo) std.Io.Writer.Error!void =
-            if (config.json_output) version_info.writeJson else version_info.writeText;
+            if (config.json_output)
+                version_info.writeJson
+            else if (config.verbose)
+                version_info.writeText
+            else
+                version_info.writeShort;
         render(&out.writer, VERSION, info) catch |err| {
             std.debug.print("error: cannot render --version ({s})\n", .{@errorName(err)});
             std.process.exit(1);

@@ -767,10 +767,12 @@ This prevents recursive launches of the teamwork endpoint and empty native
 seat tool lists. Ordinary CLI/REPL MCP connection modes retain their behavior.
 
 `metacodes --help` enumerates the current flag set and is the authoritative
-pre-1.0 surface; `metacodes --version` prints `metacodes <semver>` as its first
-line, then the build identity (commit and dirty state, Zig, target and
-optimize mode, AgentCore ABI revision, config schema, the ripgrep and TinyKG
-versions with the digests the vendored manifests pin for the target, layout).
+pre-1.0 surface; `metacodes --version` prints one line, `metacodes <semver>`
+(with `+<commit12>` on a `-dev` build, plus `.dirty` when the tree was dirty).
+`metacodes --version --verbose` prints that line followed by the build identity
+(commit and dirty state, Zig, target and optimize mode, AgentCore ABI revision,
+config schema, the ripgrep and TinyKG versions with the digests the vendored
+manifests pin for the target, layout).
 `metacodes --version --json` prints that identity as one JSON document:
 `{name, version, commit, dirty, zig, target, optimize, release_layout,
 contract: {binary_abi_version, binary_abi_revision, config_schema_version},
@@ -1697,7 +1699,7 @@ unless noted.
 
 | Method and path | Purpose |
 |---|---|
-| `GET /health` | Liveness probe: `200 {"status":"ok","version":"<v>","sessions":N}`. `<v>` is the version `metacodes --version` prints on its first line (the semver, plus `+<commit12>` on a development build); `N` is 1, or the number of live sessions the daemon hosts. Never under `/s/<id>/`, never authenticated, and it reads no session, journal or lock. |
+| `GET /health` | Liveness probe: `200 {"status":"ok","version":"<v>","sessions":N}`. `<v>` is the version `metacodes --version` prints (the semver, plus `+<commit12>` on a development build); `N` is 1, or the number of live sessions the daemon hosts. Never under `/s/<id>/`, never authenticated, and it reads no session, journal or lock. |
 | `GET /` | The bundled single-session browser UI; in the `/s/<id>/` daemon, a page listing the live session ids and these endpoints. |
 | `GET /events` | SSE stream of the session's wire lines ([Wire lines](#wire-lines-for-out-of-process-hosts): ids `<epoch>-<seq>`, `Last-Event-ID` or `?since=<seq>&epoch=<epoch>`, `event: resync`). |
 | `POST /message` | `{"text":"..."}`: queue a prompt; echoed as `user_message`. `429` when the session's queue is full ([below](#web-and-daemon-messages-post-message-and-get-state)). |

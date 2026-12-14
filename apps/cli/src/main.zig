@@ -2311,7 +2311,7 @@ fn printHelp() void {
         \\  teamwork run --request-file <file> --approve --budget-usd <cap> [options]
         \\  teamwork status <id> [--json] | teamwork resume <id> --approve
         \\                        Approved SWE loop with required sandbox; teamwork --help for options
-        \\  --version             Print version and build identity and exit (--json: one JSON document)
+        \\  --version             Print version and exit (--verbose: build details; --json: one JSON document)
         \\  doctor [--json | --plain] [--strict]
         \\                        Report where ripgrep and TinyKG resolve from and whether they match this build
         \\  terminal-setup [--dry-run | --restore] [--terminal <name>] [--keybindings <file>]

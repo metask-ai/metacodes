@@ -101,3 +101,70 @@ test "metacodes-runner --help shows a usage line for every kernel subcommand met
         };
     }
 }
+
+fn captureVersion(a: std.mem.Allocator, program: [:0]const u8, extra: []const [:0]const u8) !pprocess.Captured {
+    var argv: std.ArrayList(?[*:0]const u8) = .empty;
+    try argv.append(a, program.ptr);
+    for (extra) |arg| try argv.append(a, arg.ptr);
+    try argv.append(a, null);
+    return pprocess.capture(argv.items, a, .{ .timeout_ms = 60_000, .inherit_env = true });
+}
+
+fn expectVersionModes(a: std.mem.Allocator, program: [:0]const u8) !struct { short: []const u8, verbose: []const u8, json: []const u8 } {
+    const semver = @import("metacodes-base").version.semver;
+    const expected_prefix = try std.fmt.allocPrint(a, "metacodes {s}", .{semver});
+
+    const short = try captureVersion(a, program, &.{"--version"});
+    try testing.expectEqual(@as(i32, 0), short.exit_code);
+    try testing.expectEqual(@as(usize, 0), short.stderr.len);
+    try testing.expect(std.mem.endsWith(u8, short.stdout, "\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, short.stdout, "\n"));
+    try testing.expect(std.mem.startsWith(u8, short.stdout, expected_prefix));
+
+    const verbose = try captureVersion(a, program, &.{ "--version", "--verbose" });
+    try testing.expectEqual(@as(i32, 0), verbose.exit_code);
+    try testing.expectEqual(@as(usize, 0), verbose.stderr.len);
+    try testing.expect(std.mem.endsWith(u8, verbose.stdout, "\n"));
+    try testing.expectEqual(@as(usize, 9), std.mem.count(u8, verbose.stdout, "\n"));
+    try testing.expect(std.mem.startsWith(u8, verbose.stdout, short.stdout));
+    for ([_][]const u8{ "\ncommit ", "\nzig ", "\ntarget ", "\nagentcore-abi ", "\nconfig-schema ", "\nripgrep ", "\ntinykg ", "\nlayout " }) |needle| {
+        try testing.expect(std.mem.indexOf(u8, verbose.stdout, needle) != null);
+    }
+
+    const verbose_first = try captureVersion(a, program, &.{ "--verbose", "--version" });
+    try testing.expectEqual(@as(i32, 0), verbose_first.exit_code);
+    try testing.expectEqual(@as(usize, 0), verbose_first.stderr.len);
+    try testing.expectEqualStrings(verbose.stdout, verbose_first.stdout);
+
+    const json_out = try captureVersion(a, program, &.{ "--version", "--json" });
+    try testing.expectEqual(@as(i32, 0), json_out.exit_code);
+    try testing.expectEqual(@as(usize, 0), json_out.stderr.len);
+    try testing.expect(std.mem.endsWith(u8, json_out.stdout, "\n"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, json_out.stdout, "\n"));
+    const doc = (try std.json.parseFromSliceLeaky(std.json.Value, a, json_out.stdout, .{})).object;
+    try testing.expectEqualStrings("metacodes", doc.get("name").?.string);
+    const expected_short = try std.fmt.allocPrint(a, "metacodes {s}", .{doc.get("version").?.string});
+    try testing.expectEqualStrings(expected_short, std.mem.trimEnd(u8, short.stdout, "\r\n"));
+    try testing.expect(doc.get("contract") != null);
+    try testing.expect(doc.get("expected_runtime_assets") != null);
+
+    const json_with_verbose = try captureVersion(a, program, &.{ "--version", "--verbose", "--json" });
+    try testing.expectEqual(@as(i32, 0), json_with_verbose.exit_code);
+    try testing.expectEqual(@as(usize, 0), json_with_verbose.stderr.len);
+    try testing.expectEqualStrings(json_out.stdout, json_with_verbose.stdout);
+
+    return .{ .short = short.stdout, .verbose = verbose.stdout, .json = json_out.stdout };
+}
+
+test "L2 version: metacodes and metacodes-runner print one line by default, 9-line identity with --verbose, and unchanged JSON with --json" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const paths = try bins(a);
+
+    const cli = try expectVersionModes(a, paths.cli);
+    const runner = try expectVersionModes(a, paths.runner);
+    try testing.expectEqualStrings(cli.short, runner.short);
+    try testing.expectEqualStrings(cli.verbose, runner.verbose);
+    try testing.expectEqualStrings(cli.json, runner.json);
+}
