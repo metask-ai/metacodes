@@ -21,6 +21,16 @@ empty `### Migration`.
   `teamwork.abort_interview`. The Session's `jobs.list` snapshot now includes
   the pending proposal and each started teamwork worker's liveness.
 
+### Fixed
+
+- Provider HTTP 400 rejections naming an image no longer break every following
+  Run of the Session: undelivered tool-result images (retried once in the same
+  Run) and undelivered `RUN_INPUT_PART_IMAGE` inputs (ending with
+  `STOP_API_ERROR` and a `model_error` noting removal) are replaced with fixed
+  text stubs while previously accepted images stay intact, persisted in both
+  transcripts and marker-11 checkpoints (`ext_flag_delivered_images`), and
+  reserved in Run durable-budget accounting (#1453).
+
 ### Migration
 
 - Rebuild hosts and bindings for ABI v1 revision 35. The Teamwork table (48 bytes)

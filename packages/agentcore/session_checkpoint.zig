@@ -325,6 +325,60 @@ pub fn encodedUserPartsMessageBytes(parts: []const message.UserContentPart) Erro
     return size;
 }
 
+pub const SINGLE_IMAGE_DELIVERY_TRAILER_BYTES: u64 = 1 + 4 + 4;
+
+pub fn userPartsDeliveryTrailerBytes(parts: []const message.UserContentPart) Error!u64 {
+    var images: u64 = 0;
+    for (parts) |part| {
+        if (part == .image) images = try checkedAdd(images, 1);
+    }
+    if (images == 0) return 0;
+    const indices = std.math.mul(u64, 4, images) catch return error.ResourceLimit;
+    return checkedAdd(5, indices);
+}
+
+pub fn pendingImageDeliveryBytes(conversation: *const Conversation) Error!u64 {
+    var total: u64 = 0;
+    for (conversation.activeMessages()) |item| {
+        total = try checkedAdd(total, try pendingMessageDeliveryBytes(item));
+    }
+    return total;
+}
+
+fn pendingMessageDeliveryBytes(item: message.Message) Error!u64 {
+    var already_delivered: u64 = 0;
+    var undelivered: u64 = 0;
+    for (item.blocks) |block| {
+        switch (block) {
+            .image => {
+                if (item.delivered) {
+                    already_delivered += 1;
+                } else {
+                    undelivered += 1;
+                }
+            },
+            .tool_result => |result| {
+                if (!isImageResult(result)) continue;
+                if (result.delivered) {
+                    already_delivered += 1;
+                } else {
+                    undelivered += 1;
+                }
+            },
+            else => {},
+        }
+    }
+    if (undelivered == 0) return 0;
+    const had_other_trailer = item.unknown_origin.len > 0 or
+        item.extra_json.len > 0 or
+        item.block_extras.len > 0;
+    var delta: u64 = 0;
+    if (!had_other_trailer and already_delivered == 0) delta = try checkedAdd(delta, 1);
+    if (already_delivered == 0) delta = try checkedAdd(delta, 4);
+    const indices = std.math.mul(u64, 4, undelivered) catch return error.ResourceLimit;
+    return checkedAdd(delta, indices);
+}
+
 pub fn decodeFromSource(
     allocator: std.mem.Allocator,
     source: Source,
@@ -2510,4 +2564,96 @@ test "delivered images survive full and incremental export, and a prefix whose d
     try std.testing.expect(restored[2].blocks[0].tool_result.delivered);
     try std.testing.expect(restored[3].delivered and restored[4].delivered);
     try std.testing.expectEqual(next.messages.delivered_images, decoded_increment.saved.?.messages.delivered_images);
+}
+
+test "pendingImageDeliveryBytes and userPartsDeliveryTrailerBytes match exact markDelivered checkpoint growth" {
+    const a = std.testing.allocator;
+    const limits: Limits = .{ .hard_bytes = 4 * 1024 * 1024 };
+
+    try std.testing.expectEqual(@as(u64, 0), try userPartsDeliveryTrailerBytes(&.{.{ .text = "only text" }}));
+    try std.testing.expectEqual(
+        SINGLE_IMAGE_DELIVERY_TRAILER_BYTES,
+        try userPartsDeliveryTrailerBytes(&.{
+            .{ .text = "one" },
+            .{ .image = .{ .media_type = "image/png", .data = "AAAA" } },
+        }),
+    );
+    try std.testing.expectEqual(
+        @as(u64, 5 + 4 * 3),
+        try userPartsDeliveryTrailerBytes(&.{
+            .{ .image = .{ .media_type = "image/png", .data = "AAAA" } },
+            .{ .text = "mid" },
+            .{ .image = .{ .media_type = "image/png", .data = "BBBB" } },
+            .{ .image = .{ .media_type = "image/png", .data = "CCCC" } },
+        }),
+    );
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    const img_json = "{\"type\":\"image\",\"media_type\":\"image/png\",\"data\":\"AAAA\"}";
+    const img_json_2 = "{\"type\":\"image\",\"media_type\":\"image/png\",\"data\":\"BBBB\"}";
+
+    try conv.appendUserParts(&.{
+        .{ .text = "archived" },
+        .{ .image = .{ .media_type = "image/png", .data = "AAAA" } },
+    });
+    conv.compact_boundary = 1;
+
+    try conv.appendUserParts(&.{
+        .{ .text = "plain multi" },
+        .{ .image = .{ .media_type = "image/png", .data = "AAAA" } },
+        .{ .image = .{ .media_type = "image/png", .data = "BBBB" } },
+    });
+
+    try conv.appendUserParts(&.{
+        .{ .text = "already delivered" },
+        .{ .image = .{ .media_type = "image/png", .data = "AAAA" } },
+    });
+    conv.messages.items[conv.messages.items.len - 1].delivered = true;
+
+    try conv.appendUserParts(&.{
+        .{ .text = "has extra_json" },
+        .{ .image = .{ .media_type = "image/png", .data = "AAAA" } },
+    });
+    conv.messages.items[conv.messages.items.len - 1].extra_json = try a.dupe(u8, "{\"k\":1}");
+
+    const tool_blocks = try a.alloc(message.Block, 3);
+    tool_blocks[0] = .{ .tool_result = .{
+        .tool_use_id = try a.dupe(u8, "tu_1"),
+        .content = try a.dupe(u8, img_json),
+        .is_error = false,
+        .delivered = true,
+    } };
+    tool_blocks[1] = .{ .tool_result = .{
+        .tool_use_id = try a.dupe(u8, "tu_2"),
+        .content = try a.dupe(u8, img_json_2),
+        .is_error = false,
+        .delivered = false,
+    } };
+    tool_blocks[2] = .{ .tool_result = .{
+        .tool_use_id = try a.dupe(u8, "tu_3"),
+        .content = try a.dupe(u8, "plain text"),
+        .is_error = false,
+        .delivered = false,
+    } };
+    try conv.messages.append(a, .{ .role = .user, .blocks = tool_blocks });
+
+    const expected_pending: u64 = (5 + 4 * 2) + 0 + (4 + 4 * 1) + (4 * 1);
+    try std.testing.expectEqual(expected_pending, try pendingImageDeliveryBytes(&conv));
+
+    const snapshot = Snapshot{
+        .session_id = SessionId.fromSlice("0123456789abcdef01234567").?,
+        .checkpoint_generation = 1,
+        .last_run_id = 1,
+        .last_compact_id = 0,
+        .terminal_kind = .run,
+        .terminal_id = 1,
+        .model = "claude-sonnet-4-20250514",
+        .conversation = &conv,
+    };
+    const before = try measureSnapshot(snapshot, limits);
+    conv.markDelivered(.{ .image_placeholder_ids = &.{} });
+    const after = try measureSnapshot(snapshot, limits);
+    try std.testing.expectEqual(expected_pending, after.total_bytes - before.total_bytes);
+    try std.testing.expectEqual(@as(u64, 0), try pendingImageDeliveryBytes(&conv));
 }

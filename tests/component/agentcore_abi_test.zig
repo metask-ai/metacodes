@@ -11664,6 +11664,266 @@ test "L2 after a checkpoint restore, a 400 naming an image on a text Run replace
     try std.testing.expect(!contains(body, ISSUE_1453_TOOL_STUB));
 }
 
+fn issue1453ExportBytes(api: sdk.Api, session: ?*wire.SessionHandle, hard_bytes: u64) !u64 {
+    var checkpoint = PublicCheckpointBuffer{};
+    defer checkpoint.deinit();
+    var limits = publicCheckpointLimits();
+    limits.hard_bytes = hard_bytes;
+    var sink = checkpoint.sink();
+    var export_config = std.mem.zeroes(wire.CheckpointExportConfigV1);
+    export_config.struct_size = @sizeOf(wire.CheckpointExportConfigV1);
+    export_config.limits = &limits;
+    export_config.sink = &sink;
+    var export_result = std.mem.zeroes(wire.CheckpointExportResultV1);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, api.sessionControl().exportCheckpoint()(session, &export_config, &export_result, &diagnostic));
+    try std.testing.expectEqual(checkpoint.bytes.items.len, @as(usize, @intCast(export_result.total_bytes)));
+    return export_result.total_bytes;
+}
+
+fn issue1453HostImageJson(a: std.mem.Allocator, raw_len: usize) ![]u8 {
+    const raw = try a.alloc(u8, raw_len);
+    defer a.free(raw);
+    for (raw, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% 7);
+    const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(raw_len));
+    defer a.free(b64);
+    _ = std.base64.standard.Encoder.encode(b64, raw);
+    return std.fmt.allocPrint(a, "{{\"type\":\"image\",\"media_type\":\"image/png\",\"data\":\"{s}\"}}", .{b64});
+}
+
+const Issue1453HostImageTool = struct {
+    payload: []const u8,
+
+    fn execute(
+        raw: ?*anyopaque,
+        _: ?*const wire.RunContextV1,
+        _: wire.BytesViewV1,
+        out_result: ?*wire.OwnedBytesV1,
+    ) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.HOST_FATAL));
+        const copy = std.heap.c_allocator.dupe(u8, self.payload) catch return wire.HOST_FATAL;
+        const out = out_result orelse {
+            std.heap.c_allocator.free(copy);
+            return wire.HOST_FATAL;
+        };
+        out.* = .{ .ptr = copy.ptr, .len = copy.len };
+        return wire.HOST_OK;
+    }
+
+    fn release(_: ?*anyopaque, out_result: ?*wire.OwnedBytesV1) callconv(.c) void {
+        const out = out_result orelse return;
+        if (out.ptr) |ptr| {
+            const len = std.math.cast(usize, out.len) orelse return;
+            std.heap.c_allocator.free(ptr[0..len]);
+            out.* = .{ .ptr = null, .len = 0 };
+        }
+    }
+};
+
+const Issue1453BudgetedSession = struct {
+    api: sdk.Api,
+    host_tool: wire.HostToolV1 = undefined,
+    allowed: [1]wire.BytesViewV1 = .{sdk.bytesView("HostImage")},
+    host: wire.SessionHostConfigV1 = undefined,
+    callbacks: wire.SessionCallbacksV1 = undefined,
+    probe: ModelErrorProbe = .{},
+    runtime: ?*wire.RuntimeHandle = null,
+    session: ?*wire.SessionHandle = null,
+    diagnostic: wire.OwnedBytesV1 = .{ .ptr = null, .len = 0 },
+
+    fn init(
+        self: *Issue1453BudgetedSession,
+        root: []const u8,
+        url: []const u8,
+        tool: *Issue1453HostImageTool,
+        budget: *const wire.DurableBudgetProfileV1,
+    ) !void {
+        const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+        self.* = .{ .api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api))) };
+        errdefer self.deinit();
+        self.host_tool = std.mem.zeroes(wire.HostToolV1);
+        self.host_tool.struct_size = @sizeOf(wire.HostToolV1);
+        self.host_tool.ctx = tool;
+        self.host_tool.name = sdk.bytesView("HostImage");
+        self.host_tool.description = sdk.bytesView("Return a PNG image");
+        self.host_tool.input_schema_json = sdk.bytesView("{\"type\":\"object\",\"properties\":{}}");
+        self.host_tool.execute = Issue1453HostImageTool.execute;
+        self.host_tool.release_result = Issue1453HostImageTool.release;
+        var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+        runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        runtime_config.host_tools = @ptrCast(&self.host_tool);
+        runtime_config.host_tool_count = 1;
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.runtime().create()(&runtime_config, null, &self.runtime, &self.diagnostic));
+        self.host = std.mem.zeroes(wire.SessionHostConfigV1);
+        self.host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        self.host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+        self.host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+        self.host.shell_policy_code = wire.SHELL_DISABLED;
+        self.host.api_key = sdk.bytesView("test-key");
+        self.host.base_url = sdk.bytesView(url);
+        self.host.workspace_root = sdk.bytesView(root);
+        self.host.workspace_home = sdk.bytesView(root);
+        self.host.allowed_tools = &self.allowed;
+        self.host.allowed_tool_count = self.allowed.len;
+        self.host.durable_budget = budget;
+        self.callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+        self.callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+        self.callbacks.ctx = &self.probe;
+        self.callbacks.on_event = ModelErrorProbe.event;
+        var create = sessionCreateConfig(&self.host, ISSUE_1453_MODEL);
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.session().create()(self.runtime, &create, &self.callbacks, &self.session, &self.diagnostic));
+    }
+
+    fn deinit(self: *Issue1453BudgetedSession) void {
+        if (self.session) |handle| _ = self.api.session().destroy()(handle, &self.diagnostic);
+        self.session = null;
+        self.api.bufferRelease()(&self.diagnostic);
+        if (self.runtime) |handle| _ = self.api.runtime().destroy()(handle, &self.diagnostic);
+        self.runtime = null;
+        self.api.bufferRelease()(&self.diagnostic);
+    }
+};
+
+test "L2 tight budget reserves image delivery trailers on multimodal Run so finishBudgetedRun never poisons the Session (issue #1453)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buffer);
+    const image_json = try issue1453HostImageJson(a, 24000);
+    defer a.free(image_json);
+    var host_tool = Issue1453HostImageTool{ .payload = image_json };
+    const call_sse = try toolUseSse(a, "tu_big", "HostImage", "{}");
+    defer a.free(call_sse);
+    var server = try harness.MockServer.startCassette(&.{ call_sse, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var probe_budget = wire.DurableBudgetProfileV1{
+        .struct_size = @sizeOf(wire.DurableBudgetProfileV1),
+        .reserved0 = 0,
+        .hard_bytes = 256 * 1024,
+        .soft_bytes = 128 * 1024,
+        .input_cap_bytes = 8 * 1024,
+        .provider_request_cap_bytes = 24 * 1024,
+        .provider_result_cap_bytes = 512,
+        .tool_result_cap_bytes = 8 * 1024,
+        .mcp_result_cap_bytes = 8 * 1024,
+        .audit_reserve_bytes = 1,
+        .terminal_reserve_bytes = 94,
+        .reserved = [_]u64{0} ** 4,
+    };
+    var probe_fixture: Issue1453BudgetedSession = undefined;
+    try probe_fixture.init(root, url, &host_tool, &probe_budget);
+    const base_usage = (try describeRewindView(probe_fixture.api, probe_fixture.session)).durable_usage_bytes;
+    probe_fixture.deinit();
+
+    var parts: [17]wire.RunInputPartV1 = undefined;
+    parts[0] = sdk.textPart("look");
+    for (parts[1..]) |*part| part.* = sdk.imagePart("image/png", ISSUE_1453_ACCEPTED_PNG_B64);
+    const user_parts_bytes: u64 = 5 + (1 + 8 + "look".len) + 16 * (1 + 8 + "image/png".len + 8 + ISSUE_1453_ACCEPTED_PNG_B64.len);
+    const stream_durable: u64 = "tu_big".len + "HostImage".len + "{}".len + 30 + "tu_big".len + 18 + 1;
+    const tool_durable_without_trailer: u64 = image_json.len + 32 + 1;
+    const hard_bytes = base_usage + user_parts_bytes + stream_durable + tool_durable_without_trailer + 94;
+
+    var tight_budget = probe_budget;
+    tight_budget.hard_bytes = hard_bytes;
+    tight_budget.soft_bytes = hard_bytes - 1;
+    var fixture: Issue1453BudgetedSession = undefined;
+    try fixture.init(root, url, &host_tool, &tight_budget);
+    defer fixture.deinit();
+
+    var run_options = Issue1453Session.options(4);
+    run_options.time_context_code = wire.TIME_CONTEXT_OFF;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    const status = fixture.api.session().runMultimodal(fixture.session, 1, &parts, &run_options, &result, &fixture.diagnostic);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    try std.testing.expectEqual(wire.STATUS_OK, status);
+    try std.testing.expectEqual(wire.STOP_CHECKPOINT_RESOURCE_LIMIT, result.stop_reason_code);
+
+    const described = try describeRewindView(fixture.api, fixture.session);
+    try std.testing.expect(described.durable_usage_bytes <= hard_bytes);
+    try std.testing.expectEqual(described.durable_usage_bytes, try issue1453ExportBytes(fixture.api, fixture.session, hard_bytes));
+}
+
+test "L2 idle sessionAppendInput keeps exact durable_usage_bytes and a following tight continue_history Run reserves pending delivery trailers (issue #1453)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buffer);
+    const image_json = try issue1453HostImageJson(a, 24000);
+    defer a.free(image_json);
+    var host_tool = Issue1453HostImageTool{ .payload = image_json };
+    const call_sse = try toolUseSse(a, "tu_big", "HostImage", "{}");
+    defer a.free(call_sse);
+    var server = try harness.MockServer.startCassette(&.{ call_sse, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var probe_budget = wire.DurableBudgetProfileV1{
+        .struct_size = @sizeOf(wire.DurableBudgetProfileV1),
+        .reserved0 = 0,
+        .hard_bytes = 256 * 1024,
+        .soft_bytes = 128 * 1024,
+        .input_cap_bytes = 8 * 1024,
+        .provider_request_cap_bytes = 24 * 1024,
+        .provider_result_cap_bytes = 512,
+        .tool_result_cap_bytes = 8 * 1024,
+        .mcp_result_cap_bytes = 8 * 1024,
+        .audit_reserve_bytes = 1,
+        .terminal_reserve_bytes = 94,
+        .reserved = [_]u64{0} ** 4,
+    };
+    var probe_fixture: Issue1453BudgetedSession = undefined;
+    try probe_fixture.init(root, url, &host_tool, &probe_budget);
+    const base_usage = (try describeRewindView(probe_fixture.api, probe_fixture.session)).durable_usage_bytes;
+    probe_fixture.deinit();
+
+    var parts: [17]wire.RunInputPartV1 = undefined;
+    parts[0] = sdk.textPart("look");
+    for (parts[1..]) |*part| part.* = sdk.imagePart("image/png", ISSUE_1453_ACCEPTED_PNG_B64);
+    const user_parts_bytes: u64 = 5 + (1 + 8 + "look".len) + 16 * (1 + 8 + "image/png".len + 8 + ISSUE_1453_ACCEPTED_PNG_B64.len);
+    const stream_durable: u64 = "tu_big".len + "HostImage".len + "{}".len + 30 + "tu_big".len + 18 + 1;
+    const tool_durable_without_trailer: u64 = image_json.len + 32 + 1;
+    const hard_bytes = base_usage + user_parts_bytes + stream_durable + tool_durable_without_trailer + 94;
+
+    var tight_budget = probe_budget;
+    tight_budget.hard_bytes = hard_bytes;
+    tight_budget.soft_bytes = hard_bytes - 1;
+    var fixture: Issue1453BudgetedSession = undefined;
+    try fixture.init(root, url, &host_tool, &tight_budget);
+    defer fixture.deinit();
+
+    var append_input = std.mem.zeroes(wire.RunInputV1);
+    append_input.struct_size = @sizeOf(wire.RunInputV1);
+    append_input.kind_code = wire.RUN_INPUT_MULTIMODAL;
+    append_input.parts = &parts;
+    append_input.part_count = parts.len;
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().appendInput()(fixture.session, &append_input, &fixture.diagnostic));
+
+    const idle_described = try describeRewindView(fixture.api, fixture.session);
+    try std.testing.expectEqual(base_usage + user_parts_bytes, idle_described.durable_usage_bytes);
+    try std.testing.expectEqual(idle_described.durable_usage_bytes, try issue1453ExportBytes(fixture.api, fixture.session, hard_bytes));
+
+    var continue_input = std.mem.zeroes(wire.RunInputV1);
+    continue_input.struct_size = @sizeOf(wire.RunInputV1);
+    continue_input.kind_code = wire.RUN_INPUT_CONTINUE_HISTORY;
+    const run_options = Issue1453Session.options(4);
+    var result = std.mem.zeroes(wire.RunResultV1);
+    const status = fixture.api.session().runInput()(fixture.session, 1, &continue_input, &run_options, &result, &fixture.diagnostic);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    try std.testing.expectEqual(wire.STATUS_OK, status);
+    try std.testing.expectEqual(wire.STOP_CHECKPOINT_RESOURCE_LIMIT, result.stop_reason_code);
+
+    const after_described = try describeRewindView(fixture.api, fixture.session);
+    try std.testing.expect(after_described.durable_usage_bytes <= hard_bytes);
+    try std.testing.expectEqual(after_described.durable_usage_bytes, try issue1453ExportBytes(fixture.api, fixture.session, hard_bytes));
+}
+
 test "Revision 21 Host capability declarations are validated before a Session exists" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
