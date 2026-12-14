@@ -99,6 +99,8 @@ test "every known evaluation treatment flag still parses cleanly" {
     // (metacodes_agent.py). A Zig-side rename fails here, not in a paid run.
     const argv = [_][*:0]const u8{
         "metacodes",
+        "-p",
+        "hi",
         "--verification-checkpoint",
         "--verification-final-gate",
         "--verification-final-observe",
@@ -108,6 +110,7 @@ test "every known evaluation treatment flag still parses cleanly" {
     };
     const config = cc.parseArgsForTest(&argv, a);
     defer freeErr(a, config);
+    defer if (config.prompt) |p| a.free(p);
     try std.testing.expect(config.parse_error == null);
     try std.testing.expect(config.verification_final_gate);
     try std.testing.expect(config.requirement_ledger);
@@ -122,6 +125,8 @@ test "every overlay VALUE flag parses with a legitimate value" {
     // adapter's L2 runs it against the installed binary instead.)
     const argv = [_][*:0]const u8{
         "metacodes",
+        "-p",
+        "hi",
         "--model",
         "glm-5.2",
         "--model-display-name",
@@ -140,6 +145,7 @@ test "every overlay VALUE flag parses with a legitimate value" {
     try std.testing.expectEqual(@as(?u32, 32768), config.max_tokens);
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), config.reasoning_effort);
     try std.testing.expectEqual(core.types_mod.PermissionMode.bypass_permissions, config.permission_mode);
+    a.free(config.prompt.?);
     a.free(config.model);
     a.free(config.model_display_name.?);
     a.free(config.disallowed_tools.?);
@@ -265,4 +271,48 @@ test "--image without -p/--print fails closed (no silent drop into TUI/serve)" {
     defer freeErr(a, config);
     defer if (config.images) |imgs| a.free(imgs);
     try parseErr(config, "--image requires -p/--print");
+}
+
+fn runCliProcess(a: std.mem.Allocator, args: []const []const u8) !core.tools_common.SpawnOut {
+    const raw_path = std.c.getenv("METACODES_TEST_CLI_BIN") orelse return error.SkipZigTest;
+    var argv: std.ArrayList(?[*:0]const u8) = .empty;
+    defer {
+        for (argv.items) |item| if (item) |z| a.free(std.mem.span(z));
+        argv.deinit(a);
+    }
+    try argv.append(a, (try a.dupeZ(u8, std.mem.span(raw_path))).ptr);
+    for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+    try argv.append(a, null);
+    return core.tools_common.spawnCaptureWithStderrTimed(
+        argv.items,
+        a,
+        null,
+        10_000,
+        null,
+        core.tools_common.MAX_SPAWN_CAPTURE_BYTES,
+        null,
+    );
+}
+
+test "L2 pruned flags, non-headless flags, and bad values exit 2 cleanly without falling back to TUI" {
+    const a = std.testing.allocator;
+    const cases = [_]struct { args: []const []const u8, needle: []const u8 }{
+        .{ .args = &.{"--no-lsp"}, .needle = "--no-lsp requires -p/--print (headless mode)" },
+        .{ .args = &.{"--json"}, .needle = "--json requires -p/--print" },
+        .{ .args = &.{"--teammate"}, .needle = "unknown flag '--teammate'" },
+        .{ .args = &.{ "update", "--pull" }, .needle = "unknown update argument '--pull'" },
+        .{ .args = &.{"bench"}, .needle = "unexpected positional argument 'bench'" },
+        .{ .args = &.{ "--parallel-tool-calls", "maybe" }, .needle = "invalid value 'maybe' for --parallel-tool-calls" },
+        .{ .args = &.{"-p"}, .needle = "missing value for -p" },
+        .{ .args = &.{ "--web", "--check-gate" }, .needle = "--check-gate is not supported in --web or serve mode" },
+    };
+    for (cases) |c| {
+        const result = try runCliProcess(a, c.args);
+        defer a.free(result.stdout);
+        defer a.free(result.stderr);
+        errdefer std.debug.print("args={s} exit={d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ c.args[0], result.exit_code, result.stdout, result.stderr });
+        try std.testing.expectEqual(@as(i32, 2), result.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, result.stderr, c.needle) != null);
+        try std.testing.expect(std.mem.indexOf(u8, result.stderr, "using the built-in interface") == null);
+    }
 }

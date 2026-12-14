@@ -374,7 +374,6 @@ const Env = struct {
         check: bool = false,
         version: ?[]const u8 = null,
         release_base: ?[]const u8 = null,
-        pull: bool = false,
         allow_downgrade: bool = false,
         no_sdk: bool = false,
         ignore_running: bool = false,
@@ -389,7 +388,6 @@ const Env = struct {
             .check = options.check,
             .version = options.version,
             .release_base = options.release_base,
-            .pull = options.pull,
             .allow_downgrade = options.allow_downgrade,
             .no_sdk = options.no_sdk,
             .ignore_running = options.ignore_running,
@@ -744,12 +742,11 @@ test "update: --verbose reaches a release unit whose installer names it, and onl
     }
 }
 
-test "update: --pull, a bad version and a bad release base refuse before any request" {
+test "update: a bad version and a bad release base refuse before any request" {
     var env: Env = undefined;
     try env.init();
     defer env.deinit();
     try env.installDirect(.{ .version = "1.0.0" }, null);
-    try testing.expectError(error.PullNotSupported, env.run(.{ .pull = true }));
     try testing.expectError(error.InvalidVersion, env.run(.{ .version = "v1.2" }));
     try testing.expectError(error.InvalidReleaseBase, env.run(.{ .release_base = "http://mirror.example/r" }));
     try testing.expectEqual(@as(usize, 0), env.mirror.requestCount());
@@ -1048,11 +1045,6 @@ test "update: a source install is replaced by the latest release; --check names 
     try testing.expect(!env.mirror.requested(EXT));
     try testing.expectEqualStrings("", env.probeLog());
     try testing.expect(std.mem.indexOf(u8, try env.recordText(), "checkout") != null);
-
-    env.clearProbeLog();
-    try testing.expectError(error.PullNotSupported, env.run(.{ .pull = true }));
-    try testing.expect(std.mem.indexOf(u8, env.log.written(), try std.fmt.allocPrint(env.arena(), "git -C {s} pull --ff-only && sh {s}/scripts/install.sh --dev", .{ checkout, checkout })) != null);
-    try testing.expectEqualStrings("", env.probeLog());
 
     const outcome = try env.run(.{});
     try testing.expectEqual(update.Action.upgrade, outcome.action);

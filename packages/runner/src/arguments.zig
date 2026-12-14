@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const types = @import("metacodes-internal").types;
 const auth = @import("metacodes-internal").core.auth;
 const check_gate = @import("metacodes-internal").core.check_gate;
+const session_id = @import("metacodes-internal").core.session_id;
 const pfs = @import("metacodes-internal").platform.fs;
 const platform_net = @import("metacodes-internal").platform.net;
 const web_surface = @import("web_surface.zig");
@@ -162,6 +163,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
     // 那个静默 else 同时也吞掉了所有拼错的 flag(评估 treatment 参数
     // 拼错 → 无声降级),所以这里改为显式跳过 + 尾部 fail-closed。
     _ = args.next();
+    var lsp_flag: ?[]const u8 = null;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
             print_help();
@@ -176,9 +178,11 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             config.model = allocator.dupe(u8, m) catch m;
             config.model_explicit = true;
         } else if (std.mem.eql(u8, arg, "--model-display-name")) {
-            if (args.next()) |name| {
-                config.model_display_name = allocator.dupe(u8, name) catch name;
-            }
+            const name = args.next() orelse {
+                setParseError(config, allocator, "missing value for --model-display-name", .{});
+                return;
+            };
+            config.model_display_name = allocator.dupe(u8, name) catch name;
         } else if (std.mem.eql(u8, arg, "--reasoning-effort") or std.mem.eql(u8, arg, "--thinking")) {
             // 值域 fail-closed:拼错的档位静默落自适应 = 评估 treatment 无声降级。
             const e = args.next() orelse {
@@ -208,16 +212,34 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 return;
             };
         } else if (std.mem.eql(u8, arg, "--prompt-cache-key")) {
-            if (args.next()) |s| config.prompt_cache_key = allocator.dupe(u8, s) catch s;
+            const s = args.next() orelse {
+                setParseError(config, allocator, "missing value for --prompt-cache-key", .{});
+                return;
+            };
+            config.prompt_cache_key = allocator.dupe(u8, s) catch s;
         } else if (std.mem.eql(u8, arg, "--parallel-tool-calls")) {
-            if (args.next()) |s| {
-                if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "1")) config.parallel_tool_calls = true else if (std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "0")) config.parallel_tool_calls = false;
+            const s = args.next() orelse {
+                setParseError(config, allocator, "missing value for --parallel-tool-calls", .{});
+                return;
+            };
+            if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "1")) {
+                config.parallel_tool_calls = true;
+            } else if (std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "0")) {
+                config.parallel_tool_calls = false;
+            } else {
+                setParseError(config, allocator, "invalid value '{s}' for --parallel-tool-calls (true|false|1|0)", .{s});
+                return;
             }
         } else if (std.mem.eql(u8, arg, "--response-format")) {
-            if (args.next()) |s| {
-                if (std.mem.eql(u8, s, "json_object") or std.mem.eql(u8, s, "json_schema")) {
-                    config.response_format = allocator.dupe(u8, s) catch s;
-                }
+            const s = args.next() orelse {
+                setParseError(config, allocator, "missing value for --response-format", .{});
+                return;
+            };
+            if (std.mem.eql(u8, s, "json_object") or std.mem.eql(u8, s, "json_schema")) {
+                config.response_format = allocator.dupe(u8, s) catch s;
+            } else {
+                setParseError(config, allocator, "invalid value '{s}' for --response-format (json_object|json_schema)", .{s});
+                return;
             }
         } else if (std.mem.eql(u8, arg, "--api-key")) {
             const k = args.next() orelse {
@@ -390,7 +412,11 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
             };
             config.process_plugin_dirs = appendNulList(allocator, config.process_plugin_dirs, s);
         } else if (std.mem.eql(u8, arg, "--answers-file")) {
-            if (args.next()) |s| config.answers_file = allocator.dupe(u8, s) catch s;
+            const s = args.next() orelse {
+                setParseError(config, allocator, "missing value for --answers-file", .{});
+                return;
+            };
+            config.answers_file = allocator.dupe(u8, s) catch s;
         } else if (std.mem.eql(u8, arg, "--base-url")) {
             const s = args.next() orelse {
                 setParseError(config, allocator, "missing value for --base-url", .{});
@@ -435,11 +461,20 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 return;
             };
         } else if (std.mem.eql(u8, arg, "--auth-precedence")) {
-            if (args.next()) |s| {
-                if (auth.parsePrecedence(s)) |p| config.auth_precedence = p;
-            }
+            const s = args.next() orelse {
+                setParseError(config, allocator, "missing value for --auth-precedence", .{});
+                return;
+            };
+            config.auth_precedence = auth.parsePrecedence(s) orelse {
+                setParseError(config, allocator, "invalid value '{s}' for --auth-precedence (api-key-first|oauth-first)", .{s});
+                return;
+            };
         } else if (std.mem.eql(u8, arg, "--record")) {
-            if (args.next()) |s| config.record_dir = allocator.dupe(u8, s) catch s;
+            const s = args.next() orelse {
+                setParseError(config, allocator, "missing value for --record", .{});
+                return;
+            };
+            config.record_dir = allocator.dupe(u8, s) catch s;
         } else if (std.mem.eql(u8, arg, "--state-dir") or std.mem.startsWith(u8, arg, "--state-dir=")) {
             const value = if (arg.len > "--state-dir".len) arg["--state-dir=".len..] else args.next() orelse {
                 setParseError(config, allocator, "missing value for --state-dir", .{});
@@ -474,24 +509,44 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         } else if (std.mem.eql(u8, arg, "--verbose")) {
             config.verbose = true;
         } else if (std.mem.eql(u8, arg, "--lsp")) {
-            config.lsp_enabled = true; // 默认已开;保留显式开启(可覆盖前面的 --no-lsp)
+            config.lsp_enabled = true;
+            lsp_flag = "--lsp";
         } else if (std.mem.eql(u8, arg, "--no-lsp")) {
-            // 默认开之后的逃生口(对齐 --no-theme/--no-browser 的否定式)。后写覆盖先写。
             config.lsp_enabled = false;
+            lsp_flag = "--no-lsp";
         } else if (std.mem.eql(u8, arg, "--agent-teams")) {
             config.agent_teams = true; // SW2:开 teams/teammates(TeamCreate/SendMessage 等)
-        } else if (std.mem.eql(u8, arg, "--teammate")) {
-            config.agent_teams = true; // SW6:进程外 teammate 模式(隐含 teams 开)
         } else if (std.mem.eql(u8, arg, "--agent-name")) {
-            if (args.next()) |v| config.teammate_name = allocator.dupe(u8, v) catch v;
+            const v = args.next() orelse {
+                setParseError(config, allocator, "missing value for --agent-name", .{});
+                return;
+            };
+            config.agent_teams = true;
+            config.teammate_name = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--team-name")) {
-            if (args.next()) |v| config.teammate_team = allocator.dupe(u8, v) catch v;
+            const v = args.next() orelse {
+                setParseError(config, allocator, "missing value for --team-name", .{});
+                return;
+            };
+            config.teammate_team = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--parent-session-id")) {
-            if (args.next()) |v| config.teammate_parent_session = allocator.dupe(u8, v) catch v;
+            const v = args.next() orelse {
+                setParseError(config, allocator, "missing value for --parent-session-id", .{});
+                return;
+            };
+            config.teammate_parent_session = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--teammate-lease-id")) {
-            if (args.next()) |v| config.teammate_lease_id = allocator.dupe(u8, v) catch v;
+            const v = args.next() orelse {
+                setParseError(config, allocator, "missing value for --teammate-lease-id", .{});
+                return;
+            };
+            config.teammate_lease_id = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--teammate-cwd")) {
-            if (args.next()) |v| config.teammate_cwd = allocator.dupe(u8, v) catch v;
+            const v = args.next() orelse {
+                setParseError(config, allocator, "missing value for --teammate-cwd", .{});
+                return;
+            };
+            config.teammate_cwd = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--teammate-key-fd")) {
             const v = args.next() orelse {
                 setParseError(config, allocator, "missing value for --teammate-key-fd", .{});
@@ -522,7 +577,11 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 return;
             }
         } else if (std.mem.eql(u8, arg, "-p") or std.mem.eql(u8, arg, "--print")) {
-            if (args.next()) |p| config.prompt = allocator.dupe(u8, p) catch p;
+            const p = args.next() orelse {
+                setParseError(config, allocator, "missing value for {s}", .{arg});
+                return;
+            };
+            config.prompt = allocator.dupe(u8, p) catch p;
         } else if (std.mem.eql(u8, arg, "--json")) {
             config.json_output = true;
         } else if (std.mem.eql(u8, arg, "--stream-json")) {
@@ -609,22 +668,30 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         } else if (std.mem.eql(u8, arg, "--web-allow-unauth")) {
             config.web_allow_unauth = true;
         } else if (std.mem.eql(u8, arg, "--session")) {
-            // task#20:显式 session id(subprocess resume 复用挂起 session 目录)。
-            if (args.next()) |v| config.session_id = allocator.dupe(u8, v) catch null;
+            const v = args.next() orelse {
+                setParseError(config, allocator, "missing value for --session", .{});
+                return;
+            };
+            if (session_id.SessionId.fromSlice(v) == null) {
+                setParseError(config, allocator, "invalid value '{s}' for --session (expected 24 lowercase hex characters)", .{v});
+                return;
+            }
+            config.session_id = allocator.dupe(u8, v) catch v;
         } else if (std.mem.eql(u8, arg, "--suspendable")) {
             config.suspendable = true; // task#20:headless 遇 UI 工具挂起(写 suspend.json)而非 NotATty
 
         } else if (std.mem.eql(u8, arg, "--resume-response")) {
-            // U8:值 = 迟来结果 JSON;`@path` 前缀从文件读(大结果/含引号免 shell 转义)。
-            if (args.next()) |v| {
-                if (v.len > 0 and v[0] == '@') {
-                    config.resume_response = readFileAll(allocator, v[1..]) catch |e| blk: {
-                        std.debug.print("error: could not read the --resume-response file: {s}\n", .{@errorName(e)});
-                        break :blk null;
-                    };
-                } else {
-                    config.resume_response = allocator.dupe(u8, v) catch v;
-                }
+            const v = args.next() orelse {
+                setParseError(config, allocator, "missing value for --resume-response", .{});
+                return;
+            };
+            if (v.len > 0 and v[0] == '@') {
+                config.resume_response = readFileAll(allocator, v[1..]) catch |e| {
+                    setParseError(config, allocator, "could not read --resume-response file '{s}': {s}", .{ v[1..], @errorName(e) });
+                    return;
+                };
+            } else {
+                config.resume_response = allocator.dupe(u8, v) catch v;
             }
         } else if (std.mem.eql(u8, arg, "--resume")) {
             // A flag in the id's place means the id was left out.
@@ -683,7 +750,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         else if (config.session_id != null)
             "--session"
         else if (config.teammate_name.len > 0)
-            "--teammate"
+            "--agent-name"
         else if (config.dump_prompt)
             "--dump-prompt"
         else if (config.dump_plugins)
@@ -691,6 +758,80 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
         else
             null;
         if (other) |flag| setParseError(config, allocator, "--resume opens the interactive REPL and cannot be combined with {s}", .{flag});
+    }
+    const is_web_or_serve = config.web_port != null or config.serve_port != null;
+    const is_headless = (config.prompt != null or config.resume_response != null) and !is_web_or_serve;
+    const is_teammate = config.teammate_name.len > 0 and !is_web_or_serve;
+    if (config.parse_error == null) {
+        if (lsp_flag) |flag| {
+            if (!is_headless and !is_teammate and !config.dump_prompt) {
+                setParseError(config, allocator, "{s} requires -p/--print (headless mode)", .{flag});
+            }
+        }
+    }
+    if (config.parse_error == null and !is_headless) {
+        const headless_only: ?[]const u8 = if (config.verification_checkpoint)
+            "--verification-checkpoint"
+        else if (config.verification_final_gate)
+            "--verification-final-gate"
+        else if (config.verification_final_observe)
+            "--verification-final-observe"
+        else if (config.requirement_ledger)
+            "--requirement-ledger"
+        else if (config.requirement_ledger_observe)
+            "--requirement-ledger-observe"
+        else if (config.stream_json)
+            "--stream-json"
+        else if (config.suspendable)
+            "--suspendable"
+        else if (config.answers_file != null)
+            "--answers-file"
+        else
+            null;
+        if (headless_only) |flag| {
+            setParseError(config, allocator, "{s} requires -p/--print (headless mode)", .{flag});
+        } else if (config.model_display_name != null and !config.dump_prompt) {
+            setParseError(config, allocator, "--model-display-name requires -p/--print (headless mode) or --dump-prompt", .{});
+        } else if (config.process_plugin_dirs != null and !config.dump_plugins) {
+            setParseError(config, allocator, "--process-plugin-dir requires -p/--print (headless mode) or --dump-plugins", .{});
+        } else if (config.json_output and !config.show_version and !config.dump_plugins and !config.check_providers) {
+            setParseError(config, allocator, "--json requires -p/--print (headless mode), --version, --dump-plugins, or --check-providers", .{});
+        }
+    }
+    if (is_web_or_serve and config.parse_error == null) {
+        const unsupported: ?[]const u8 = if (config.host_check_command != null)
+            "--host-check"
+        else if (config.check_gate)
+            "--check-gate"
+        else if (config.check_gate_observe)
+            "--check-gate-observe"
+        else if (config.check_gate_max != null)
+            "--check-gate-max"
+        else if (config.learning_turn)
+            "--learning-turn"
+        else if (config.learning_turn_observe)
+            "--learning-turn-observe"
+        else if (config.verifier)
+            "--verifier"
+        else if (config.verifier_observe)
+            "--verifier-observe"
+        else if (config.verifier_model != null)
+            "--verifier-model"
+        else if (config.test_integrity)
+            "--test-integrity"
+        else if (config.test_integrity_observe)
+            "--test-integrity-observe"
+        else if (config.delivery_cadence)
+            "--delivery-cadence"
+        else if (config.delivery_cadence_observe)
+            "--delivery-cadence-observe"
+        else if (config.delivery_cadence_first != null or config.delivery_cadence_second != null)
+            "--delivery-cadence-thresholds"
+        else
+            null;
+        if (unsupported) |flag| {
+            setParseError(config, allocator, "{s} is not supported in --web or serve mode", .{flag});
+        }
     }
     // The gate without a command would arm a no-op; a lone command would run
     // nothing. Either half alone is a mistyped treatment, so fail closed.
@@ -772,4 +913,174 @@ fn appendNulList(allocator: std.mem.Allocator, prev: ?[]const u8, item: []const 
         return std.fmt.allocPrint(allocator, "{s}\x00{s}", .{ p, item }) catch p;
     }
     return allocator.dupe(u8, item) catch item;
+}
+
+fn noopHelp() void {}
+
+fn expectParseErrorContains(argv: []const [*:0]const u8, needle: []const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const config = parseArgsForTest(argv, arena.allocator(), noopHelp);
+    const err = config.parse_error orelse {
+        std.debug.print("expected parse error containing '{s}', got null\n", .{needle});
+        return error.TestExpectedParseError;
+    };
+    if (std.mem.indexOf(u8, err, needle) == null) {
+        std.debug.print("expected '{s}' in '{s}'\n", .{ needle, err });
+        return error.TestUnexpectedParseError;
+    }
+}
+
+fn expectParseOk(argv: []const [*:0]const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const config = parseArgsForTest(argv, arena.allocator(), noopHelp);
+    if (config.parse_error) |err| {
+        std.debug.print("expected clean parse, got '{s}'\n", .{err});
+        return error.TestUnexpectedParseError;
+    }
+}
+
+test "deleted --teammate flag returns unknown-flag error" {
+    try expectParseErrorContains(&.{ "metacodes", "--teammate" }, "unknown flag '--teammate'");
+    try expectParseErrorContains(&.{ "metacodes", "--teammate", "--agent-name", "bob" }, "unknown flag '--teammate'");
+}
+
+test "missing or invalid values fail closed on all validated flags" {
+    const missing_flags = [_][*:0]const u8{
+        "--parallel-tool-calls",
+        "--response-format",
+        "--auth-precedence",
+        "--model-display-name",
+        "--prompt-cache-key",
+        "--answers-file",
+        "--record",
+        "--agent-name",
+        "--team-name",
+        "--parent-session-id",
+        "--teammate-lease-id",
+        "--teammate-cwd",
+        "-p",
+        "--print",
+        "--session",
+        "--resume-response",
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (missing_flags) |flag| {
+        const expected = try std.fmt.allocPrint(a, "missing value for {s}", .{std.mem.span(flag)});
+        try expectParseErrorContains(&.{ "metacodes", flag }, expected);
+    }
+
+    try expectParseErrorContains(&.{ "metacodes", "--parallel-tool-calls", "maybe" }, "invalid value 'maybe' for --parallel-tool-calls");
+    try expectParseOk(&.{ "metacodes", "--parallel-tool-calls", "true" });
+    try expectParseOk(&.{ "metacodes", "--parallel-tool-calls", "0" });
+
+    try expectParseErrorContains(&.{ "metacodes", "--response-format", "xml" }, "invalid value 'xml' for --response-format");
+    try expectParseOk(&.{ "metacodes", "--response-format", "json_object" });
+    try expectParseOk(&.{ "metacodes", "--response-format", "json_schema" });
+
+    try expectParseErrorContains(&.{ "metacodes", "--auth-precedence", "token-first" }, "invalid value 'token-first' for --auth-precedence");
+    try expectParseOk(&.{ "metacodes", "--auth-precedence", "api-key-first" });
+    try expectParseOk(&.{ "metacodes", "--auth-precedence", "oauth-first" });
+
+    try expectParseErrorContains(&.{ "metacodes", "--session", "short" }, "invalid value 'short' for --session");
+    try expectParseErrorContains(&.{ "metacodes", "--session", "ABCDEF0123456789abcdef01" }, "invalid value 'ABCDEF0123456789abcdef01' for --session");
+    try expectParseErrorContains(&.{ "metacodes", "--session", "../../../../etc/passwd12" }, "invalid value '../../../../etc/passwd12' for --session");
+    try expectParseOk(&.{ "metacodes", "--session", "0123456789abcdef01234567" });
+}
+
+test "headless-only flags are rejected in non-headless modes and accepted in allowed modes" {
+    const pure_headless = [_][]const [*:0]const u8{
+        &.{"--lsp"},
+        &.{"--no-lsp"},
+        &.{"--verification-checkpoint"},
+        &.{"--verification-final-gate"},
+        &.{"--verification-final-observe"},
+        &.{"--requirement-ledger"},
+        &.{"--requirement-ledger-observe"},
+        &.{"--stream-json"},
+        &.{"--suspendable"},
+        &.{ "--answers-file", "answers.txt" },
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    for (pure_headless) |flag_args| {
+        const flag_name = std.mem.span(flag_args[0]);
+        var interactive: std.ArrayList([*:0]const u8) = .empty;
+        try interactive.append(a, "metacodes");
+        try interactive.appendSlice(a, flag_args);
+        try expectParseErrorContains(interactive.items, flag_name);
+
+        var web: std.ArrayList([*:0]const u8) = .empty;
+        try web.appendSlice(a, &.{ "metacodes", "--web" });
+        try web.appendSlice(a, flag_args);
+        try expectParseErrorContains(web.items, flag_name);
+
+        var serve: std.ArrayList([*:0]const u8) = .empty;
+        try serve.appendSlice(a, &.{ "metacodes", "serve" });
+        try serve.appendSlice(a, flag_args);
+        try expectParseErrorContains(serve.items, flag_name);
+
+        var print_mode: std.ArrayList([*:0]const u8) = .empty;
+        try print_mode.appendSlice(a, &.{ "metacodes", "-p", "hi" });
+        try print_mode.appendSlice(a, flag_args);
+        try expectParseOk(print_mode.items);
+    }
+
+    try expectParseOk(&.{ "metacodes", "--dump-prompt", "--no-lsp", "--model-display-name", "m" });
+    try expectParseOk(&.{ "metacodes", "--agent-name", "bob", "--team-name", "proj", "--no-lsp" });
+    try expectParseErrorContains(&.{ "metacodes", "--model-display-name", "m" }, "--model-display-name requires -p/--print");
+    try expectParseErrorContains(&.{ "metacodes", "--web", "--model-display-name", "m" }, "--model-display-name requires -p/--print");
+    try expectParseErrorContains(&.{ "metacodes", "serve", "--model-display-name", "m" }, "--model-display-name requires -p/--print");
+    try expectParseOk(&.{ "metacodes", "-p", "hi", "--model-display-name", "m" });
+
+    try expectParseErrorContains(&.{ "metacodes", "--process-plugin-dir", "p" }, "--process-plugin-dir requires -p/--print");
+    try expectParseErrorContains(&.{ "metacodes", "--web", "--process-plugin-dir", "p" }, "--process-plugin-dir requires -p/--print");
+    try expectParseErrorContains(&.{ "metacodes", "serve", "--process-plugin-dir", "p" }, "--process-plugin-dir requires -p/--print");
+    try expectParseOk(&.{ "metacodes", "-p", "hi", "--process-plugin-dir", "p" });
+    try expectParseOk(&.{ "metacodes", "--dump-plugins", "--process-plugin-dir", "p" });
+
+    try expectParseErrorContains(&.{ "metacodes", "--json" }, "--json requires -p/--print");
+    try expectParseErrorContains(&.{ "metacodes", "--web", "--json" }, "--json requires -p/--print");
+    try expectParseErrorContains(&.{ "metacodes", "serve", "--json" }, "--json requires -p/--print");
+    try expectParseOk(&.{ "metacodes", "-p", "hi", "--json" });
+    try expectParseOk(&.{ "metacodes", "--resume-response", "{}", "--json" });
+    try expectParseOk(&.{ "metacodes", "--version", "--json" });
+    try expectParseOk(&.{ "metacodes", "--dump-plugins", "--json" });
+    try expectParseOk(&.{ "metacodes", "--check-providers", "--json" });
+}
+
+test "web and serve modes reject all 14 unforwarded run-policy gate flags" {
+    const cases = [_]struct { flag: []const u8, args: []const [*:0]const u8 }{
+        .{ .flag = "--host-check", .args = &.{ "--host-check", "true" } },
+        .{ .flag = "--check-gate", .args = &.{"--check-gate"} },
+        .{ .flag = "--check-gate-observe", .args = &.{"--check-gate-observe"} },
+        .{ .flag = "--check-gate-max", .args = &.{ "--check-gate-max", "2" } },
+        .{ .flag = "--learning-turn", .args = &.{"--learning-turn"} },
+        .{ .flag = "--learning-turn-observe", .args = &.{"--learning-turn-observe"} },
+        .{ .flag = "--verifier", .args = &.{"--verifier"} },
+        .{ .flag = "--verifier-observe", .args = &.{"--verifier-observe"} },
+        .{ .flag = "--verifier-model", .args = &.{ "--verifier-model", "high" } },
+        .{ .flag = "--test-integrity", .args = &.{"--test-integrity"} },
+        .{ .flag = "--test-integrity-observe", .args = &.{"--test-integrity-observe"} },
+        .{ .flag = "--delivery-cadence", .args = &.{"--delivery-cadence"} },
+        .{ .flag = "--delivery-cadence-observe", .args = &.{"--delivery-cadence-observe"} },
+        .{ .flag = "--delivery-cadence-thresholds", .args = &.{ "--delivery-cadence-thresholds", "10,20" } },
+    };
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (cases) |c| {
+        const expected = try std.fmt.allocPrint(a, "{s} is not supported in --web or serve mode", .{c.flag});
+        for ([_][*:0]const u8{ "--web", "serve" }) |mode| {
+            var argv: std.ArrayList([*:0]const u8) = .empty;
+            try argv.appendSlice(a, &.{ "metacodes", mode });
+            try argv.appendSlice(a, c.args);
+            try expectParseErrorContains(argv.items, expected);
+        }
+    }
 }
