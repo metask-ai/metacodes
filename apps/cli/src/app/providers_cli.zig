@@ -24,7 +24,7 @@
 const std = @import("std");
 const sdk = @import("agentcore-sdk");
 const pfs = @import("platform").fs;
-const state_env = @import("metacodes-runner").app.state_env;
+const configuration = @import("metacodes-runner").configuration;
 const prompt = @import("terminal_prompt.zig");
 const kernel_admin = @import("../kernel_admin.zig");
 const kernel_auth = @import("../kernel_auth.zig");
@@ -88,7 +88,7 @@ const HELP = USAGE ++
 const MAX_KEY_LEN = 512;
 const MAX_PRINTED_MODELS = 400;
 
-pub const no_key_placeholder = @import("metacodes-runner").startup.no_key_placeholder;
+pub const no_key_placeholder = configuration.no_key_placeholder;
 
 pub fn run(args: *std.process.Args.Iterator, gpa: std.mem.Allocator, io: std.Io, state_root: []const u8, command: []const u8) u8 {
     _ = io;
@@ -205,28 +205,18 @@ const Added = struct {
     had_stored_key: bool,
 };
 
-const KeyEnv = struct { name: []const u8, kind: []const u8, set: bool };
+const KeyEnv = configuration.KeyEnv;
 const Route = struct { protocol: []const u8 };
 const ListedChannel = struct { id: []const u8, base_url: []const u8, routes: []const Route };
 const ListedName = struct { id: []const u8 };
-
-const KeyShadow = struct { name: []const u8, local: bool };
-
-pub fn keyShadow(env: []const KeyEnv, fallback: anytype) ?KeyShadow {
-    for (env) |alias| if (alias.set) return .{ .name = alias.name, .local = false };
-    if (fallback) |local| {
-        for (env) |alias| if (local.get(alias.name) != null) return .{ .name = alias.name, .local = true };
-    }
-    return null;
-}
 
 pub fn storedKeyShadowNotice(gpa: std.mem.Allocator, id: []const u8, state_root: []const u8, fallback: anytype, buffer: []u8) ?[]const u8 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const profile = describe(arena.allocator(), id) orelse return "Could not check whether an environment variable overrides the stored key.";
-    const shadow = keyShadow(profile.key.env, fallback) orelse return null;
+    const shadow = configuration.keySource(profile.key.env, fallback, .any) orelse return null;
     if (shadow.local) {
-        const path = if (state_root.len == 0) ".env" else std.fs.path.join(arena.allocator(), &.{ state_root, state_env.file_name }) catch ".env";
+        const path = configuration.localConfigPath(arena.allocator(), state_root);
         return std.fmt.bufPrint(buffer, "{s} in {s} is used before the stored key: remove it from that file to use the key you just stored.", .{ shadow.name, path }) catch null;
     }
     return std.fmt.bufPrint(buffer, "{s} is set in your shell and is used before the stored key: unset it to use the key you just stored.", .{shadow.name}) catch null;
@@ -918,21 +908,22 @@ const Cli = struct {
     fn keyDescription(self: Cli, provider: Provider) []const u8 {
         const arena = self.arena;
         var parts: std.ArrayList(u8) = .empty;
-        var used = false;
+        var local = configuration.localKeys(arena, self.state_root, provider.key.env);
+        defer if (local) |*file| file.deinit();
+        const fallback = if (local) |*file| file.lookup() else null;
+        const source = configuration.keySource(provider.key.env, fallback, .any);
         for (provider.key.env) |alias| {
             const where: []const u8 = if (alias.set)
                 "set in the shell"
-            else if (self.fileVariable(alias.name) != null)
+            else if (fallback != null and fallback.?.get(alias.name) != null)
                 std.fmt.allocPrint(arena, "set in {s}", .{self.envPath()}) catch "set in .env"
             else
                 "not set";
-            const set = !std.mem.eql(u8, where, "not set");
-            parts.print(arena, "{s}{s} ({s}{s})", .{ if (parts.items.len > 0) "; " else "", alias.name, where, if (set and !used) ", used" else "" }) catch {};
-            if (set) used = true;
+            const used = source != null and std.mem.eql(u8, source.?.name, alias.name);
+            parts.print(arena, "{s}{s} ({s}{s})", .{ if (parts.items.len > 0) "; " else "", alias.name, where, if (used) ", used" else "" }) catch {};
         }
         if (provider.key.stored_path) |path| {
-            parts.print(arena, "{s}stored in {s}{s}", .{ if (parts.items.len > 0) "; " else "", path, if (used) " (not used while a variable is set)" else ", used" }) catch {};
-            used = true;
+            parts.print(arena, "{s}stored in {s}{s}", .{ if (parts.items.len > 0) "; " else "", path, if (source != null) " (not used while a variable is set)" else ", used" }) catch {};
         }
         if (parts.items.len == 0) return std.fmt.allocPrint(arena, "none (`{s} login --provider {s}` stores one; for a server that needs none, paste `{s}`)", .{ self.command, provider.id, no_key_placeholder }) catch "none";
         return parts.items;
@@ -1137,31 +1128,40 @@ const Cli = struct {
     // ── keys ─────────────────────────────────────────────────────────────
 
     fn profileKey(self: Cli, provider: Provider) ?ResolvedKey {
-        for (provider.key.env) |alias| {
-            if (!std.mem.eql(u8, alias.kind, "api_key")) continue;
-            if (self.variable(alias.name)) |found| return found;
+        const aliases = provider.key.env;
+        if (configuration.keySource(aliases, null, .api_key)) |source| return self.shellKey(source.name);
+        var local = configuration.localKeys(self.arena, self.state_root, aliases);
+        defer if (local) |*file| file.deinit();
+        if (local) |*file| {
+            if (configuration.keySource(aliases, file.lookup(), .api_key)) |source| {
+                return self.localKey(source.name, file.get(source.name) orelse return null);
+            }
         }
         const path = provider.key.stored_path orelse return null;
         return .{ .secret = null, .from = std.fmt.allocPrint(self.arena, "the key stored in {s}", .{path}) catch "the stored key" };
     }
 
-    fn variable(self: Cli, name: []const u8) ?ResolvedKey {
+    fn shellKey(self: Cli, name: []const u8) ?ResolvedKey {
         if (processEnv(self.arena, name)) |value| return .{ .secret = value, .from = std.fmt.allocPrint(self.arena, "{s} from the shell", .{name}) catch name };
-        if (self.fileVariable(name)) |value| return .{ .secret = value, .from = std.fmt.allocPrint(self.arena, "{s} from {s}", .{ name, self.envPath() }) catch name };
         return null;
     }
 
-    fn fileVariable(self: Cli, name: []const u8) ?[]const u8 {
-        const keys = [_]state_env.Allowlist.Key{.{ .name = name, .provider = "custom" }};
-        var loaded = state_env.load(self.arena, self.state_root, .{ .keys = &keys }) catch return null;
-        defer loaded.deinit();
-        const value = loaded.get(name) orelse return null;
-        if (value.len == 0) return null;
-        return self.arena.dupe(u8, value) catch null;
+    fn variable(self: Cli, name: []const u8) ?ResolvedKey {
+        if (self.shellKey(name)) |key| return key;
+        var file = configuration.localVariable(self.arena, self.state_root, name) orelse return null;
+        defer file.deinit();
+        return self.localKey(name, file.get(name) orelse return null);
+    }
+
+    fn localKey(self: Cli, name: []const u8, value: []const u8) ?ResolvedKey {
+        return .{
+            .secret = self.arena.dupe(u8, value) catch return null,
+            .from = std.fmt.allocPrint(self.arena, "{s} from {s}", .{ name, self.envPath() }) catch name,
+        };
     }
 
     fn envPath(self: Cli) []const u8 {
-        return std.fs.path.join(self.arena, &.{ self.state_root, state_env.file_name }) catch ".env";
+        return configuration.localConfigPath(self.arena, self.state_root);
     }
 };
 

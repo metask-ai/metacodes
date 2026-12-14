@@ -481,6 +481,33 @@ test "an address, an id or a key variable that cannot be is refused before a byt
     try testing.expectEqualStrings(before, try case.read("state/config.json"));
 }
 
+test "providers list and probe prefer every shell alias over a key in the local file" {
+    var case: Case = undefined;
+    if (!try case.init()) return error.SkipZigTest;
+    defer case.deinit();
+    const a = case.arena();
+    var server = try harness.MockServer.startCassette(&.{MODELS}, 0);
+    defer server.stop();
+    const config =
+        \\{"schema_version":1,"custom_providers":{"relay":{
+        \\  "env_aliases":[{"name":"LOCAL_RELAY_KEY","kind":"api_key","canonical":true},{"name":"RELAY_KEY","kind":"api_key"}],
+        \\  "channels":[{"id":"openai","protocol":"openai_chat","base_url":"ORIGIN/v1"}],
+        \\  "models":[{"request_model_id":"m"}]
+        \\}}}
+    ;
+    try case.write("state/config.json", try std.mem.replaceOwned(u8, a, config, "ORIGIN", try originOf(a, server)));
+    try case.write("state/.env", "LOCAL_RELAY_KEY=local-fixture\n");
+    const env: []const []const u8 = &.{"RELAY_KEY=" ++ RELAY_KEY};
+    const list = try case.run(env, &.{ "providers", "list" });
+    try list.expectExit(0);
+    try expectContains(list.stdout, "RELAY_KEY (set in the shell, used)");
+    try expectAbsent(list.stdout, ".env, used)");
+    const probe = try case.run(env, &.{ "providers", "probe", "relay" });
+    try probe.expectExit(0);
+    try expectContains(probe.stdout, "Asked with RELAY_KEY from the shell");
+    try testing.expectEqualStrings("Bearer " ++ RELAY_KEY, try header(try requestAt(server, 0), "authorization"));
+}
+
 test "probe asks the listing with the key sent as requests send it, and stores nothing" {
     var case: Case = undefined;
     if (!try case.init()) return error.SkipZigTest;

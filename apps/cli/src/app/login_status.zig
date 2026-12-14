@@ -35,11 +35,10 @@ pub fn print(allocator: std.mem.Allocator, state_dir: []const u8, signed: *const
     // A start with no flag: level 1 is the environment's alone.
     var config: startup.arguments.Config = .{};
     config.state_root = state_dir;
-    config.credential_env_fallback = local_config.lookup();
     startup.applyAuthPrecedenceEnv(&config);
-    if (std.c.getenv("METACODES_PROVIDER")) |raw| config.provider_profile = std.mem.span(raw);
-    const preset_facts = startup.presetFacts(arena, config, &local_config, true);
-    const local_metask_key = startup.routing.localSignInKey(arena, &local_config, &preset_facts);
+    const inputs = startup.routing.prepareStartup(arena, &config, &local_config, .status);
+    const preset_facts = inputs.presets;
+    const local_metask_key = inputs.local_metask_key;
     const metask = status.metask;
     const key_source = metaskKeySource(config.auth_precedence == .oauth_first, local_metask_key != null, metask);
     var facts = startup.routing.startupFactsWithSignIn(arena, config, &local_config, local_metask_key, &preset_facts, invokedCommand, .{
@@ -68,7 +67,7 @@ pub fn print(allocator: std.mem.Allocator, state_dir: []const u8, signed: *const
         (if (chosen_effort) |effort| std.fmt.allocPrint(arena, " · {s} · reasoning {s}", .{ model, effort }) catch "" else std.fmt.allocPrint(arena, " · {s}", .{model}) catch "")
     else
         "";
-    const env_model = startup.nonEmptyEnv(state_env_mod.model_variable);
+    const env_model = if (config.model_explicit) config.model else null;
 
     // The headline: who, then the level that decided.
     const env_path = if (local_config.path.len > 0) local_config.path else ".env";
@@ -288,7 +287,7 @@ fn printKeyGrantKeyStatus(arena: std.mem.Allocator, provider: sign_in.Provider, 
     if (key.manage_url) |url| std.debug.print("      manage it on {s}: {s}\n", .{ provider.label, url });
     for (sources) |source| {
         if (!std.mem.eql(u8, source.id, provider.id)) continue;
-        const shadow = providers.keyShadow(source.key.env, @as(?*const state_env_mod.Loaded, local)) orelse return;
+        const shadow = configuration.keySource(source.key.env, local.lookup(), .any) orelse return;
         if (shadow.local) {
             std.debug.print("      {s} in {s} is used before it\n", .{ shadow.name, local.path });
         } else {

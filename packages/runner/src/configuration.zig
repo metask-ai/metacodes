@@ -263,6 +263,43 @@ pub fn providerSignInStored(
     return session.load() catch false;
 }
 
+pub const KeyEnv = struct { name: []const u8, kind: []const u8, set: bool };
+
+pub const KeySource = struct {
+    name: []const u8,
+    local: bool,
+};
+
+pub fn keySource(aliases: []const KeyEnv, fallback: ?provider_credential.EnvLookup, kind: enum { any, api_key }) ?KeySource {
+    for (aliases) |alias| {
+        if (kind == .api_key and !std.mem.eql(u8, alias.kind, "api_key")) continue;
+        if (alias.set) return .{ .name = alias.name, .local = false };
+    }
+    const local = fallback orelse return null;
+    for (aliases) |alias| {
+        if (kind == .api_key and !std.mem.eql(u8, alias.kind, "api_key")) continue;
+        if (local.get(alias.name) != null) return .{ .name = alias.name, .local = true };
+    }
+    return null;
+}
+
+pub fn localVariable(allocator: std.mem.Allocator, root: []const u8, name: []const u8) ?state_env_mod.Loaded {
+    return state_env_mod.load(allocator, root, .{ .others = &.{name} }) catch null;
+}
+
+pub fn localKeys(allocator: std.mem.Allocator, root: []const u8, aliases: []const KeyEnv) ?state_env_mod.Loaded {
+    if (aliases.len == 0) return null;
+    const names = allocator.alloc([]const u8, aliases.len) catch return null;
+    defer allocator.free(names);
+    for (aliases, names) |alias, *name| name.* = alias.name;
+    return state_env_mod.load(allocator, root, .{ .others = names }) catch null;
+}
+
+pub fn localConfigPath(arena: std.mem.Allocator, root: []const u8) []const u8 {
+    if (root.len == 0) return state_env_mod.file_name;
+    return std.fs.path.join(arena, &.{ root, state_env_mod.file_name }) catch state_env_mod.file_name;
+}
+
 /// What a provider whose server needs no key (Ollama, vLLM started without
 /// `--api-key`) stores as its key. A request is bound only with a credential,
 /// so a provider without one does not start and `/model` does not list it;

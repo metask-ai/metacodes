@@ -291,7 +291,6 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
     // The TUI gets its warning in the log, once it owns the terminal (below).
     const tui_owns_stderr = interactiveRepl(config) and !config.verbose and platform_term.isatty(2);
     if (!tui_owns_stderr) warnLocalConfig(allocator, &local_config, .stderr);
-    config.credential_env_fallback = local_config.lookup();
 
     // --- provider 选择 ---
     // issue #16:命名一个 provider profile 时走 registry 解析出**真实路由**
@@ -311,25 +310,9 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
     //   7. none: the historical path stops at credential resolution.
     // A file that simply fed the environment would put its
     // METACODES_PROVIDER in level 1, above a stored default and a sign-in.
-    if (config.provider_profile == null) {
-        if (std.c.getenv("METACODES_PROVIDER")) |c| config.provider_profile = std.mem.span(c);
-    }
-    // `METACODES_MODEL` is `--model` from the environment; the flag wins.
-    if (!config.model_explicit) if (nonEmptyEnv(state_env_mod.model_variable)) |model| {
-        config.model = model;
-        config.model_explicit = true;
-    };
-    // A Metask access token carries the gateway origin. Resolve it before the
-    // declarative route so the legacy napi endpoint cannot win when a new
-    // session exists. An explicit METASK_GATEWAY_URL is the documented local
-    // development override and is an origin, never a /v1/messages URL.
-    // The levels, decided once from what they read (packages/runner/src/app/startup_order.zig;
-    // `metacodes login status` shows the same decision).
-    const preset_facts = presetFacts(allocator, config, &local_config, false);
-    // The file's METASK_API_KEY as the historical path reads it: everywhere
-    // that path looks (the sign-in check, the legacy route, credential
-    // resolution), or nowhere — never only some of them (localSignInKey).
-    const local_metask_key = localSignInKey(allocator, &local_config, &preset_facts);
+    const inputs = routing.prepareStartup(allocator, &config, &local_config, .run);
+    const preset_facts = inputs.presets;
+    const local_metask_key = inputs.local_metask_key;
     var startup_facts = startupFacts(allocator, config, &local_config, local_metask_key, &preset_facts);
     const metask_legacy_requested = startup_facts.metask_key_requested or teammate_key != null;
     var startup_metask: ?provider_oauth_mod.Session = null;
