@@ -1,8 +1,8 @@
 ---
 source: tests/render.rs
+assertion_line: 94
 expression: screen(&d)
 ---
-"╭─ metacodes v0.0.0-test ─────────────────────────────────╮ "
 "│  fake-model · scripted kernel                           │ "
 "│  /work/project                                          │ "
 "╰─────────────────────────────────────────────────────────╯ "
@@ -15,9 +15,10 @@ expression: screen(&d)
 "  L003 第3行                                                " Hidden by multi-width symbols: [(8, " "), (11, " ")]
 "  L004 第4行                                                " Hidden by multi-width symbols: [(8, " "), (11, " ")]
 "  L005 第5行                                                " Hidden by multi-width symbols: [(8, " "), (11, " ")]
-"  L006 第6行                                                " Hidden by multi-width symbols: [(8, " "), (11, " ")]
 "↓ new content below (Ctrl+End to jump)                      "
+"                                                            "
 "✻ Thinking…                                                 "
+"                                                            "
 "─────────────────────────────────────────────────────────── "
 "❯ Try "fix typecheck errors"                                "
 "─────────────────────────────────────────────────────────── "

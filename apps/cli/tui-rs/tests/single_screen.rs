@@ -92,8 +92,15 @@ fn assert_box_after_transcript(s: &Session, draft_rows: usize) {
     assert_eq!(bottom - top, draft_rows, "\n{}", s.dump());
     assert!(lines[top].starts_with("❯"), "\n{}", s.dump());
     assert!(lines[top - 1].starts_with("──"), "\n{}", s.dump());
+    assert!(top >= body + 2, "\n{}", s.dump());
+    let activity = &lines[body..top - 2];
+    let shown = if body > 0 && activity.len() > 1 && activity[0].is_empty() {
+        &activity[1..]
+    } else {
+        activity
+    };
     assert!(
-        lines[body..top - 1].iter().all(|l| !l.is_empty()),
+        shown.iter().all(|l| !l.is_empty()),
         "blank rows between the transcript and the box\n{}",
         s.dump()
     );

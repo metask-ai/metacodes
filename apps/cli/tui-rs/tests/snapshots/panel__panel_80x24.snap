@@ -1,5 +1,6 @@
 ---
 source: tests/panel.rs
+assertion_line: 155
 expression: "format!(\"{}\", term.backend())"
 ---
 "╭─ metacodes v0.0.0-test ─────────────────────────────────────────────────────╮ "
@@ -18,11 +19,11 @@ expression: "format!(\"{}\", term.backend())"
 "  ◼ Writing tests                                                               "
 "  ◻ Ship it                                                                     "
 "  ✓ Plan                                                                        "
+"                                                                                "
 "─────────────────────────────────────────────────────────────────────────────── "
 "❯ Try "fix typecheck errors"                                                    "
 "─────────────────────────────────────────────────────────────────────────────── "
 " esc to interrupt · ↓ to manage                                  fake-model · 0 "
-"                                                                                "
 "                                                                                "
 "                                                                                "
 "                                                                                "

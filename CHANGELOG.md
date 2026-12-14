@@ -98,6 +98,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **Mouse-drag copy in the Rust TUI no longer shifts the transcript or flashes
+  a full-screen clear:** `view::layout` now reserves a permanent 1-row notice
+  slot above the input rule (replacing the transcript's trailing blank line so
+  idle screens keep a single 1-row visual gap), keeping `areas.transcript.height`
+  and `areas.top_rule.y` invariant when copy/escape/newline notices appear or
+  clear, and `app::run` limits `pending.clear = true` to jobs that leave the
+  alternate screen (`Suspend`, `ExternalEdit`) rather than clipboard jobs.
 - **Apple Terminal `/terminal-setup` and `--restore` now explicitly warn to
   quit Terminal (`Cmd+Q`) before changing Terminal's settings or profiles**,
   because modifying a profile while Terminal is still running can write its

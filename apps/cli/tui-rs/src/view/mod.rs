@@ -122,8 +122,11 @@ pub fn layout(state: &UiState) -> Areas {
     if let Some(overlay) = overlay_lines(state, width) {
         let lines = overlay.len() as u16;
         let dialog_h = lines.min(height.saturating_sub(1));
-        let transcript_h = transcript_rows(state, height - dialog_h);
-        let empty = Rect::new(0, transcript_h, width, 0);
+        let avail = height - dialog_h;
+        let gap = u16::from(avail > 1 && state.transcript.content_rows(width) > 0);
+        let transcript_h = transcript_rows(state, avail - gap);
+        let dialog_y = transcript_h + if transcript_h > 0 { gap } else { 0 };
+        let empty = Rect::new(0, dialog_y, width, 0);
         return Areas {
             transcript: Rect::new(0, 0, width, transcript_h),
             activity: empty,
@@ -133,7 +136,7 @@ pub fn layout(state: &UiState) -> Areas {
             bottom_rule: empty,
             menu: empty,
             status: empty,
-            dialog: Rect::new(0, transcript_h, width, dialog_h),
+            dialog: Rect::new(0, dialog_y, width, dialog_h),
         };
     }
     let input_width = input_width(width);
@@ -150,17 +153,21 @@ pub fn layout(state: &UiState) -> Areas {
     let input_rows = wanted.min(height.saturating_sub(fixed).max(1));
     let menu_rows =
         (menu_lines(state, width).len() as u16).min(height.saturating_sub(fixed + input_rows + 1));
-    let notice_rows = u16::from(state.above_box_notice().is_some());
+    let notice_rows = 1u16;
     let below = input_rows + fixed + menu_rows;
-    let activity_wanted = activity_lines(state, width).len() as u16 + notice_rows;
+    let raw_activity = activity_lines(state, width).len() as u16;
+    let activity_gap = u16::from(raw_activity > 0 && state.transcript.content_rows(width) > 0);
+    let activity_wanted = raw_activity + activity_gap + notice_rows;
     let activity_rows = activity_wanted.min(height.saturating_sub(below + 1));
+    let notice_h = notice_rows.min(activity_rows);
+    let activity_h = activity_rows - notice_h;
     let transcript_h = transcript_rows(state, height.saturating_sub(below + activity_rows));
     let mut y = 0;
     let transcript = Rect::new(0, y, width, transcript_h);
     y += transcript_h;
-    let activity = Rect::new(0, y, width, activity_rows.saturating_sub(notice_rows));
+    let activity = Rect::new(0, y, width, activity_h);
     y += activity.height;
-    let notice = Rect::new(0, y, width, activity_rows - activity.height);
+    let notice = Rect::new(0, y, width, notice_h);
     y += notice.height;
     let top_rule = Rect::new(0, y, width, 1);
     y += 1;
@@ -326,7 +333,14 @@ fn render_body(state: &UiState, frame: &mut Frame) {
         return;
     }
     let activity = activity_lines(state, state.width);
-    draw_lines(buf, areas.activity.intersection(area), &activity);
+    if !activity.is_empty() {
+        let mut rect = areas.activity.intersection(area);
+        if areas.transcript.height > 0 && rect.height > 1 {
+            rect.y += 1;
+            rect.height -= 1;
+        }
+        draw_lines(buf, rect, &activity);
+    }
     if let Some(notice) = state.above_box_notice() {
         let rect = areas.notice.intersection(area);
         if rect.height > 0 {
