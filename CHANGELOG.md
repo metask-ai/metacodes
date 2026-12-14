@@ -94,6 +94,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **Apple Terminal `/terminal-setup` and `--restore` now explicitly warn to
+  quit Terminal (`Cmd+Q`) before changing Terminal's settings or profiles**,
+  because modifying a profile while Terminal is still running can write its
+  in-memory profiles back over the saved Shift+Return mapping; removed the
+  unwired Route 2 Terminal automation draft (`apple_live.zig`) while keeping
+  `defaults import` + restart and `scripts/apple_terminal_keys.py` (#1402).
 - **An image the provider rejected is no longer sent again on every later Run
   of the session.** A tool result image (a `Read` of a picture) stayed in
   history after an HTTP 400 such as "the image format is not supported", so

@@ -293,7 +293,7 @@ fn question(arena: std.mem.Allocator, session: Session, restore_hint: []const u8
 }
 
 const apple_done =
-    \\Done. Quit Terminal (Cmd+Q) and open it again: Shift+Enter then inserts a newline.
+    \\Done. Quit Terminal (Cmd+Q) now and open it again — before changing Terminal's settings or profiles — so Shift+Enter inserts a newline.
     \\In this window, Ctrl+J inserts a newline.
     \\
 ;
@@ -878,7 +878,7 @@ test "at start in Apple Terminal (macOS): 1 maps Shift+Return in a temporary dom
         \\  1. Set it up
         \\  2. Not now
         \\  3. Don't ask again
-        \\Choice [1]: Done. Quit Terminal (Cmd+Q) and open it again: Shift+Enter then inserts a newline.
+        \\Choice [1]: Done. Quit Terminal (Cmd+Q) now and open it again — before changing Terminal's settings or profiles — so Shift+Enter inserts a newline.
         \\In this window, Ctrl+J inserts a newline.
         \\
     , first.said);

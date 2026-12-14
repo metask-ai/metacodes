@@ -75,8 +75,7 @@ def scan(root: Path, allowed: dict[str, str]) -> tuple[list[str], list[str]]:
                 continue
             problems.append(
                 f"{key}:{number}: names the real Terminal automation programs outside the allowed production "
-                "entry points; test code must use the fake Terminal in "
-                "apps/cli/src/app/terminal_setup/apple_live_kit.zig"
+                "entry points; test code must use fakes instead of calling system Terminal automation programs"
             )
     for key in allowed:
         if key not in seen_allowed:
@@ -116,11 +115,11 @@ class TerminalAutomationDisciplineTests(unittest.TestCase):
 
     def test_a_top_level_helper_in_a_test_kit_file_is_a_violation(self):
         root = self.tree({
-            "apps/cli/src/app/terminal_setup/apple_live_kit.zig": 'pub const helper = "' + OPEN + '";\n',
+            "apps/cli/src/app/terminal_setup/fake_kit.zig": 'pub const helper = "' + OPEN + '";\n',
         })
         problems = violations(root, {})
         self.assertEqual(len(problems), 1)
-        self.assertIn("apple_live_kit.zig:1:", problems[0])
+        self.assertIn("fake_kit.zig:1:", problems[0])
 
     def test_a_top_level_helper_in_a_test_file_is_a_violation(self):
         root = self.tree({

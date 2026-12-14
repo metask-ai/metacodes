@@ -2559,7 +2559,6 @@ test {
     _ = &@import("app/terminal_setup/plist_xml.zig");
     _ = &@import("app/terminal_setup/setup.zig");
     _ = &@import("app/terminal_setup/cli.zig");
-    _ = &@import("app/terminal_setup/apple_live.zig");
     _ = &@import("session_service.zig");
     _ = &@import("kernel_runtime.zig");
     _ = &@import("abi_session.zig");
