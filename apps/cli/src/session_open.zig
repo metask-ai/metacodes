@@ -2,6 +2,8 @@ const std = @import("std");
 const sdk = @import("agentcore-sdk");
 const app_mod = @import("metacodes-runner").app_root;
 const abi_session = @import("abi_session.zig");
+const Rules = @import("permission_rules.zig").Rules;
+const PermissionChoice = @import("permission_choice.zig").PermissionChoice;
 const host_tools = @import("host_tools.zig");
 const skill_catalog = @import("skill_catalog.zig");
 
@@ -28,6 +30,27 @@ pub fn requestOverrides(app: *const app_mod.App) RequestOverrides {
         .parallel_tool_calls = app.config.parallel_tool_calls,
         .response_format = app.config.response_format,
     };
+}
+
+pub fn permissionRules(gpa: std.mem.Allocator, app: *app_mod.App) app_mod.PermissionPolicy.Error!*Rules {
+    var scratch = std.heap.ArenaAllocator.init(gpa);
+    defer scratch.deinit();
+    const snapshot = try app_mod.PermissionPolicy.snapshot(app, scratch.allocator());
+    return Rules.create(gpa, .{
+        .allow = snapshot.allow,
+        .ask = snapshot.ask,
+        .deny = snapshot.deny,
+        .remembered = snapshot.remembered,
+    });
+}
+
+pub fn rememberPermission(ctx: *anyopaque, tool: []const u8, choice: PermissionChoice) void {
+    const app: *app_mod.App = @ptrCast(@alignCast(ctx));
+    switch (choice) {
+        .allow_always => app_mod.PermissionPolicy.rememberAllow(app, tool),
+        .deny_tool_session => app_mod.PermissionPolicy.rememberDeny(app, tool),
+        .allow_once, .deny_once => {},
+    }
 }
 
 pub fn permissionCode(mode: anytype) u32 {

@@ -937,7 +937,7 @@ fn startAbi(app: *app_mod.App, gpa: std.mem.Allocator) error{ OutOfMemory, Inval
     var team = std.mem.zeroes(sdk.types.TeamConfigV1);
     team.struct_size = @sizeOf(sdk.types.TeamConfigV1);
     team.role_code = sdk.types.TEAM_ROLE_LEAD;
-    const rules = permission_rules.Rules.fromApp(gpa, app) catch |err| switch (err) {
+    const rules = session_open.permissionRules(gpa, app) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidRule => {
             cmd_output.print("{s}A permission rule in your settings or --allowedTools/--disallowedTools cannot be parsed; fix it and start again.{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
@@ -1092,7 +1092,7 @@ const TurnInput = struct {
             .ctx = app,
             .picker = picker,
             .persists = permission.alwaysComesBack(ctx.always_allow == .settings_file, ctx.match_ctx.home, ctx.match_ctx.project_root, app.project_dir),
-            .remember = remember,
+            .remember = session_open.rememberPermission,
             .fallback = .{ .ctx = app, .abort = cancel, .background = background },
         };
     }
@@ -1105,15 +1105,6 @@ const TurnInput = struct {
     fn background(ctx: *anyopaque) void {
         const app: *app_mod.App = @ptrCast(@alignCast(ctx));
         app.background_request.store(true, .release);
-    }
-
-    fn remember(ctx: *anyopaque, tool: []const u8, choice: permission.PermissionChoice) void {
-        const app: *app_mod.App = @ptrCast(@alignCast(ctx));
-        switch (choice) {
-            .allow_always => permission_rules.rememberAllow(app, tool),
-            .deny_tool_session => permission_rules.rememberDeny(app, tool),
-            .allow_once, .deny_once => {},
-        }
     }
 
     fn picker(ctx: *anyopaque, region: *render_region_mod.RenderRegion, action: tui_backend_mod.PickerAction) ?[]const u8 {
@@ -1447,8 +1438,8 @@ fn refreshSkillCatalog(host: *const TurnHost) void {
 
 fn refreshPermissionRules(host: *const TurnHost) void {
     const previous = host.start.rules;
-    if (permission_rules.Rules.rememberedCount(host.app) == previous.remembered) return;
-    const next = permission_rules.Rules.fromApp(host.allocator, host.app) catch return;
+    if (app_mod.PermissionPolicy.rememberedCount(host.app) == previous.remembered) return;
+    const next = session_open.permissionRules(host.allocator, host.app) catch return;
     previous.destroy(host.allocator);
     host.start.rules = next;
 }

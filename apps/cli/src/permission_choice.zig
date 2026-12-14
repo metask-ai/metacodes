@@ -1,7 +1,7 @@
 const std = @import("std");
 const protocol = @import("agentcore-sdk").protocol;
 
-pub const PermissionChoice = enum { allow_once, allow_always, deny_once, deny_tool_session };
+pub const PermissionChoice = @import("metacodes-base").wire_v1.PermissionChoice;
 
 fn offered(request: protocol.PermissionRequest, choice: protocol.PermissionChoice) bool {
     return std.mem.indexOfScalar(protocol.PermissionChoice, request.responses, choice) != null;
