@@ -58,9 +58,8 @@ pub const scheduled = @import("scheduled.zig");
 pub const task_panel = @import("task_panel.zig");
 const tui_backend_mod = @import("tui/tui_backend.zig");
 const terminal_title = @import("tui/terminal_title.zig");
-const goal_mod = @import("metacodes-internal").core.goal;
 const ReasoningEffort = @import("metacodes-base").util.reasoning_effort.ReasoningEffort;
-const types_mod = @import("metacodes-internal").types;
+const PermissionMode = @import("metacodes-base").util.permission_mode.PermissionMode;
 const next_step = @import("metacodes-base").next_step;
 const util_time = @import("metacodes-base").util.time;
 const model_command = @import("model_command.zig");
@@ -1005,7 +1004,7 @@ fn printAbiNotice(_: *anyopaque, message: []const u8) void {
     cmd_output.print("{s}{s}{s}\n", .{ session_theme.theme.warn, message, session_theme.theme.reset });
 }
 
-fn abiModelContext(app: *app_mod.App, mode: types_mod.PermissionMode) run_policy.ModelContext {
+fn abiModelContext(app: *app_mod.App, mode: PermissionMode) run_policy.ModelContext {
     const provider = app.provider();
     return .{
         .provider = @tagName(app.config.provider_kind),
@@ -1027,7 +1026,7 @@ const AbiMode = struct {
         return .{ .ctx = self, .read = effective, .pending = pendingMode, .cycle = cycle };
     }
 
-    fn read(self: *AbiMode) types_mod.PermissionMode {
+    fn read(self: *AbiMode) PermissionMode {
         return internalMode(pendingMode(self) orelse effective(self));
     }
 
@@ -1048,7 +1047,7 @@ const AbiMode = struct {
         self.set(app_mod.App.nextPermMode(self.read()));
     }
 
-    fn set(self: *AbiMode, mode: types_mod.PermissionMode) void {
+    fn set(self: *AbiMode, mode: PermissionMode) void {
         if (self.frontend.session().setPermissionModeReporting(abiPermissionCode(mode), &self.refusal)) |_| {
             self.pending.store(none, .release);
         } else |_| self.pending.store(@intFromEnum(sdkMode(mode)), .release);
@@ -1067,7 +1066,7 @@ const AbiMode = struct {
         self.pending.store(none, .release);
     }
 
-    fn sdkMode(mode: types_mod.PermissionMode) sdk.protocol.PermissionMode {
+    fn sdkMode(mode: PermissionMode) sdk.protocol.PermissionMode {
         return switch (mode) {
             .default, .prompt => .default,
             .accept_edits => .accept_edits,
@@ -1077,7 +1076,7 @@ const AbiMode = struct {
         };
     }
 
-    fn internalMode(mode: sdk.protocol.PermissionMode) types_mod.PermissionMode {
+    fn internalMode(mode: sdk.protocol.PermissionMode) PermissionMode {
         return switch (mode) {
             .default => .default,
             .accept_edits => .accept_edits,
@@ -1991,7 +1990,7 @@ fn refusedUnbound(app: *app_mod.App) bool {
 
 const StatusView = struct {
     session: *abi_session.Session,
-    mode: types_mod.PermissionMode,
+    mode: PermissionMode,
     mcp: *mcp_status.Client,
 };
 
@@ -4667,7 +4666,7 @@ pub const LoopGateInput = struct {
     loop_enabled: bool,
     loop_remaining: u32,
     queued_count: usize,
-    goal_status: ?goal_mod.Status,
+    goal_status: ?sdk.protocol.GoalStatus,
     aborted: bool,
     wakeup_pending: bool = false,
 };
@@ -4688,51 +4687,6 @@ fn nextLoopRemainingInput(input_state: LoopGateInput) ?u32 {
         .aborted = input_state.aborted,
         .wakeup_pending = input_state.wakeup_pending,
     }).nextRemaining();
-}
-
-const EPHEMERAL_SYSTEM = "You answer one request about a conversation that the user quotes. " ++
-    "No tools are available in this request: answer from the quoted conversation alone, in plain text.";
-
-fn runEphemeral(app: *app_mod.App, allocator: std.mem.Allocator, prompt: []const u8) ![]u8 {
-    if (app.abort.isAborted()) return error.Aborted;
-    const messages = [_]types_mod.ApiMessage{.{
-        .role = .user,
-        .content = &[_]types_mod.ApiContent{.{ .text = prompt }},
-    }};
-    const stream = app.provider().sendStream(&messages, EPHEMERAL_SYSTEM, null, &app.abort, null, null, "") catch |err| {
-        if (app.abort.isAborted()) return error.Aborted;
-        return err;
-    };
-    defer stream.deinit();
-    const stream_owner = app.allocator;
-    var text: std.ArrayList(u8) = .empty;
-    errdefer text.deinit(allocator);
-    while (true) {
-        if (app.abort.isAborted()) return error.Aborted;
-        const event = stream.next() catch |err| {
-            if (app.abort.isAborted()) return error.Aborted;
-            return err;
-        } orelse break;
-        switch (event) {
-            .text => |bytes| {
-                defer stream_owner.free(bytes);
-                try text.appendSlice(allocator, bytes);
-            },
-            .thinking, .reasoning_item, .web_search_query => |bytes| stream_owner.free(bytes),
-            .tool_use_start => |tool| {
-                stream_owner.free(tool.id);
-                stream_owner.free(tool.name);
-                stream_owner.free(tool.input_json);
-            },
-            .web_search_result => |result| {
-                stream_owner.free(result.ui_text);
-                stream_owner.free(result.content_json);
-            },
-            .usage, .done => {},
-        }
-    }
-    if (app.abort.isAborted()) return error.Aborted;
-    return try text.toOwnedSlice(allocator);
 }
 
 fn reportEphemeralFailure(app: *app_mod.App, command: []const u8, err: anyerror) void {
@@ -4765,7 +4719,7 @@ fn askSideQuery(host: *const TurnHost, query: side_query.Query) void {
         return;
     };
     defer gpa.free(prompt);
-    const answer = runEphemeral(host.app, gpa, prompt) catch |err| {
+    const answer = host.app.answerSideQuery(gpa, prompt) catch |err| {
         reportEphemeralFailure(host.app, name, err);
         return;
     };
@@ -4790,7 +4744,7 @@ fn printReport(app: *const app_mod.App, comptime write: fn (*std.Io.Writer, *con
 
 /// The official name of a permission mode (`acceptEdits`, …), with the
 /// historic aliases folded in.
-fn modeName(m: types_mod.PermissionMode) []const u8 {
+fn modeName(m: PermissionMode) []const u8 {
     return @import("../permission_names.zig").canonicalName(m);
 }
 
@@ -4992,22 +4946,22 @@ pub fn writeSkillsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
 /// /hooks:生效的 hook(按事件)与最近一次加载发现的每一处坏配置。格式错的 hook 不会报错,
 /// 只会永不触发——这里是用户看见"为什么没触发"的地方。
 pub fn writeHooksReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writer.Error!void {
-    const hooks_mod = @import("metacodes-internal").permission.hooks;
-    const problems: []const hooks_mod.Problem = if (app.hook_diagnostics) |*diag| diag.items() else &.{};
+    const report = app_mod.PermissionPolicy.hookReport(app);
+    const problems = report.problems;
     const sources = "<project>/.claude/settings.json and ~/.claude/settings.json";
-    if (app.hooks == null and problems.len == 0) {
+    if (report.groups == null and problems.len == 0) {
         try w.print("No hooks configured. metacodes reads \"hooks\" from {s}.\n", .{sources});
-        try w.print("Events: {s}\n", .{hooks_mod.EVENT_LIST});
+        try w.print("Events: {s}\n", .{app_mod.PermissionPolicy.HookReport.event_list});
         return;
     }
-    if (app.hooks) |*set| {
+    if (report.groups) |*groups| {
         try w.print("Hooks (from {s}):\n", .{sources});
-        for (std.enums.values(hooks_mod.Event)) |event| {
-            const entries = set.entries(event);
+        for (groups) |group| {
+            const entries = group.entries;
             if (entries.len == 0) continue;
-            try w.print("  \x1b[36m{s}\x1b[0m\n", .{@tagName(event)});
+            try w.print("  \x1b[36m{s}\x1b[0m\n", .{group.name});
             for (entries) |entry| {
-                const tool_event = event == .PreToolUse or event == .PostToolUse;
+                const tool_event = group.tool_event;
                 for (entry.commands, 0..) |command, index| {
                     try w.print("    {s}{s}{s}{s}", .{
                         if (tool_event) "[" else "",
