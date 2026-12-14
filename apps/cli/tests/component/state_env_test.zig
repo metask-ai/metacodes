@@ -39,6 +39,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const state_env = @import("metacodes-runner").app.state_env;
 const core = @import("test_core");
 
 const testing = std.testing;
@@ -732,7 +733,7 @@ fn sendOneTurn(app: *App) !void {
 
 /// A session started on the historical path (`--api-key`, Metask), whose
 /// `/model` picks bind the relay `config.json` defines.
-fn startedApp(case: *Case, io: std.Io, layer: ?*const cc.app_state_env.Loaded) !*App {
+fn startedApp(case: *Case, io: std.Io, layer: ?*const state_env.Loaded) !*App {
     var config = cc.parseArgsForTest(&.{ "metacodes", "--api-key", "sk-metask-flag", "--base-url", "http://127.0.0.1:9/v1/messages", "--model", "claude-sonnet-4-6" }, case.arena());
     try testing.expect(config.parse_error == null);
     config.state_root = case.state;
@@ -752,7 +753,7 @@ test "state .env: a /model pick mid-session reads the provider's key from it, be
     defer relay.stop();
     try case.write("state/config.json", try relayConfig(a, try originOf(a, relay), ""));
     try case.write("state/.env", "HOUSE_RELAY_TOKEN=sk-relay-from-file\n");
-    var layer = try cc.app_state_env.load(testing.allocator, case.state, .{
+    var layer = try state_env.load(testing.allocator, case.state, .{
         .keys = &.{.{ .name = "HOUSE_RELAY_TOKEN", .provider = "house-relay" }},
     });
     defer layer.deinit();
@@ -800,7 +801,7 @@ test "state .env: a catalog refresh reads its credential_env from it (#486)" {
         \\{{"provider_catalogs": {{"or-catalog": {{"models_url": "{s}/api/v1/models", "credential_env": "CATALOG_TOKEN"}}}}}}
     , .{try originOf(a, catalog)}));
     try case.write("state/.env", "CATALOG_TOKEN=sk-catalog-from-file\n");
-    var layer = try cc.app_state_env.load(testing.allocator, case.state, .{ .others = &.{"CATALOG_TOKEN"} });
+    var layer = try state_env.load(testing.allocator, case.state, .{ .others = &.{"CATALOG_TOKEN"} });
     defer layer.deinit();
     var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
     defer io_runtime.deinit();
@@ -1051,7 +1052,7 @@ test "state .env: /model lists a provider whose key is only in the file as one a
     var moonshot = try EnvGuard.set("MOONSHOT_API_KEY", null);
     defer moonshot.restore();
     try case.write("state/.env", "MOONSHOT_API_KEY=sk-moonshot-from-file\n");
-    var layer = try cc.app_state_env.load(testing.allocator, case.state, .{
+    var layer = try state_env.load(testing.allocator, case.state, .{
         .keys = &.{.{ .name = "MOONSHOT_API_KEY", .provider = "kimi" }},
     });
     defer layer.deinit();
@@ -1223,7 +1224,7 @@ test "state .env: keys of two providers and no name leave the TUI without a mode
     defer decoy.stop();
     try case.write("state/config.json", try relayConfig(a, try originOf(a, relay), ""));
     try case.write("state/.env", "HOUSE_RELAY_TOKEN=sk-relay-two\nDEEPSEEK_API_KEY=sk-deepseek-two\n");
-    var layer = try cc.app_state_env.load(testing.allocator, case.state, .{
+    var layer = try state_env.load(testing.allocator, case.state, .{
         .keys = &.{
             .{ .name = "HOUSE_RELAY_TOKEN", .provider = "house-relay" },
             .{ .name = "DEEPSEEK_API_KEY", .provider = "deepseek" },

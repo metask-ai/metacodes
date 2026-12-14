@@ -37,6 +37,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const state_env = @import("metacodes-runner").app.state_env;
 const presets = @import("metacodes-runner").app.presets;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
@@ -224,18 +225,18 @@ fn presetRelayConfig(a: std.mem.Allocator, relay_origin: []const u8, preset_orig
     , .{ RELAY_ENV, relay_origin, PRESET_ENV, preset_origin });
 }
 
-fn envLocalRoute(case: *Case, layer: *const cc.app_state_env.Loaded) !?App.LocalRoute {
+fn envLocalRoute(case: *Case, layer: *const state_env.Loaded) !?App.LocalRoute {
     const a = case.arena();
     var store = try core.provider_config_store.Store.initHome(a, case.state);
     defer store.deinit();
     var document = try store.load();
     defer document.deinit();
     const facts = try presets.gather(a, .{
-        .local = layer.get(cc.app_state_env.preset_variable),
+        .local = layer.get(state_env.preset_variable),
         .config_path = store.path,
         .document = .{ .read = &document },
     });
-    return presets.localRoute(&facts, layer.choice(), layer.get(cc.app_state_env.model_variable));
+    return presets.localRoute(&facts, layer.choice(), layer.get(state_env.model_variable));
 }
 
 fn requestLine(captured: harness.CapturedRequest) []const u8 {
@@ -327,11 +328,11 @@ fn sendOneTurn(app: *App) !void {
 
 /// A session started on the Metask sign-in (the historical route, as `main`
 /// builds it from auth.json), at `gateway`; `.env` configures the relay.
-fn signedInApp(case: *Case, io: std.Io, gateway: []const u8, layer: ?*const cc.app_state_env.Loaded) !*App {
+fn signedInApp(case: *Case, io: std.Io, gateway: []const u8, layer: ?*const state_env.Loaded) !*App {
     return signedInAppFallingBackTo(case, io, gateway, layer, if (layer != null) .{ .provider = .{ .name = "house-relay" } } else null);
 }
 
-fn signedInAppFallingBackTo(case: *Case, io: std.Io, gateway: []const u8, layer: ?*const cc.app_state_env.Loaded, local_route: ?App.LocalRoute) !*App {
+fn signedInAppFallingBackTo(case: *Case, io: std.Io, gateway: []const u8, layer: ?*const state_env.Loaded, local_route: ?App.LocalRoute) !*App {
     const a = case.arena();
     var config = cc.parseArgsForTest(&.{ "metacodes", "--base-url", (try std.fmt.allocPrintSentinel(a, "{s}/v1/messages", .{gateway}, 0)).ptr, "--model", "glm-5" }, a);
     try testing.expect(config.parse_error == null);
@@ -357,7 +358,7 @@ test "/logout: a session on Metask moves to the .env provider and never sends th
     try case.write("state/.env", RELAY_ENV ++ "=" ++ RELAY_KEY ++ "\nMETACODES_PROVIDER=house-relay\n");
     try case.writeSignedIn();
     try case.write("state/oauth/metask.json", "{}");
-    var layer = try cc.app_state_env.load(testing.allocator, case.state, .{
+    var layer = try state_env.load(testing.allocator, case.state, .{
         .keys = &.{.{ .name = RELAY_ENV, .provider = "house-relay" }},
     });
     defer layer.deinit();
@@ -413,7 +414,7 @@ test "/logout: .env's METACODES_PRESET comes before the file's provider, as at l
     try case.write("state/config.json", try presetRelayConfig(a, try originOf(a, relay), try originOf(a, preset_relay)));
     try case.write("state/.env", RELAY_ENV ++ "=" ++ RELAY_KEY ++ "\n" ++ PRESET_ENV ++ "=" ++ PRESET_KEY ++ "\nMETACODES_PROVIDER=house-relay\nMETACODES_PRESET=fast\n");
     try case.writeSignedIn();
-    var layer = try cc.app_state_env.load(testing.allocator, case.state, .{
+    var layer = try state_env.load(testing.allocator, case.state, .{
         .keys = &.{ .{ .name = RELAY_ENV, .provider = "house-relay" }, .{ .name = PRESET_ENV, .provider = "prov-b" } },
     });
     defer layer.deinit();
@@ -468,7 +469,7 @@ test "/logout: a preset alone in .env is used with its provider's key from the s
     var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
     defer io_runtime.deinit();
     {
-        var layer = try cc.app_state_env.load(testing.allocator, case.state, .{
+        var layer = try state_env.load(testing.allocator, case.state, .{
             .keys = &.{ .{ .name = RELAY_ENV, .provider = "house-relay" }, .{ .name = PRESET_ENV, .provider = "prov-b" } },
         });
         defer layer.deinit();
@@ -505,7 +506,7 @@ test "/logout: a preset alone in .env is used with its provider's key from the s
     try case.guard(PRESET_ENV, null);
     try case.write("state/.env", RELAY_ENV ++ "=" ++ RELAY_KEY ++ "\nMETACODES_PROVIDER=house-relay\nMETACODES_PRESET=fast\n");
     try case.writeSignedIn();
-    var layer = try cc.app_state_env.load(testing.allocator, case.state, .{
+    var layer = try state_env.load(testing.allocator, case.state, .{
         .keys = &.{ .{ .name = RELAY_ENV, .provider = "house-relay" }, .{ .name = PRESET_ENV, .provider = "prov-b" } },
     });
     defer layer.deinit();
@@ -626,7 +627,7 @@ test "a session built without a key offers no empty Metask key: a Metask pick re
     var gateway = try harness.MockServer.startCassette(&.{ANTHROPIC_SSE}, 0);
     defer gateway.stop();
     try case.write("state/.env", "METASK_API_KEY=sk-metask-from-file\n");
-    var layer = try cc.app_state_env.load(testing.allocator, case.state, .{
+    var layer = try state_env.load(testing.allocator, case.state, .{
         .keys = &.{.{ .name = "METASK_API_KEY", .provider = "metask" }},
     });
     defer layer.deinit();
@@ -1121,7 +1122,7 @@ test "/logout with .env configuring Metask: the session goes on with .env's key 
     defer gateway.stop();
     const file_key = "sk-metask-from-the-env-file";
     try case.write("state/.env", "METASK_API_KEY=" ++ file_key ++ "\n");
-    var layer = try cc.app_state_env.load(testing.allocator, case.state, .{
+    var layer = try state_env.load(testing.allocator, case.state, .{
         .keys = &.{.{ .name = "METASK_API_KEY", .provider = "metask" }},
     });
     defer layer.deinit();
@@ -1185,7 +1186,7 @@ test "/logout says where the .env provider's key came from: the shell's, ahead o
     // `.env` names the relay; its key is in the shell only.
     try case.write("state/.env", "METACODES_PROVIDER=house-relay\n");
     try case.guard(RELAY_ENV, RELAY_KEY);
-    var layer = try cc.app_state_env.load(testing.allocator, case.state, .{
+    var layer = try state_env.load(testing.allocator, case.state, .{
         .keys = &.{.{ .name = RELAY_ENV, .provider = "house-relay" }},
     });
     defer layer.deinit();

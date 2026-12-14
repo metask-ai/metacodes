@@ -17,6 +17,32 @@ const oauth_exchange_mod = @import("metacodes-internal").api.oauth_exchange;
 
 pub const resolvePreview = @import("metacodes-internal").core.file_config.resolvePreview;
 
+pub const InstallDefaults = struct {
+    models: []const u8,
+    template: []const u8,
+};
+
+pub fn installDefaults(arena: std.mem.Allocator) !InstallDefaults {
+    return .{
+        .models = state_env_mod.bundled_models_toml,
+        .template = try state_env_mod.renderBuiltinExample(arena),
+    };
+}
+
+pub const LocalSetup = struct {
+    path: []const u8,
+    example: []const u8,
+};
+
+pub fn pendingLocalSetup(root: []const u8, buffer: []u8) ?LocalSetup {
+    if (root.len == 0) return null;
+    const auth = std.fmt.bufPrintZ(buffer, "{s}{c}auth.json", .{ root, std.fs.path.sep }) catch return null;
+    if (pfs.exists(auth.ptr)) return null;
+    const path = std.fmt.bufPrintZ(buffer, "{s}{c}{s}", .{ root, std.fs.path.sep, state_env_mod.file_name }) catch return null;
+    if (pfs.exists(path.ptr)) return null;
+    return .{ .path = path, .example = state_env_mod.example_file_name };
+}
+
 /// Set once the configuration warning has been shown.
 pub var startup_warning_reported: bool = false;
 

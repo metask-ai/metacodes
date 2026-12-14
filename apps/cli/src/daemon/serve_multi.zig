@@ -50,7 +50,7 @@
 const std = @import("std");
 const sync = @import("platform").sync;
 const app_mod = @import("metacodes-runner").app_root;
-const Config = @import("metacodes-runner").arguments.Config;
+const SessionFactory = app_mod.SessionFactory;
 const time = @import("metacodes-base").util.time;
 const log = @import("metacodes-base").util.log;
 const abort_mod = @import("metacodes-base").util.abort;
@@ -72,7 +72,7 @@ const SessionHost = registry.SessionHost;
 const SessionId = session_id_mod.SessionId;
 const CreateError = server_mod.CreateError;
 
-pub const DEFAULT_MAX_SESSIONS = @import("metacodes-runner").web_surface.DEFAULT_MAX_SESSIONS;
+pub const DEFAULT_MAX_SESSIONS = @import("metacodes-base").util.http_surface.DEFAULT_MAX_SESSIONS;
 
 pub const Options = struct {
     /// Sessions created before the transports start (`--sessions N`).
@@ -87,8 +87,6 @@ pub const Options = struct {
 
 const SessionSlot = struct {
     id: SessionId,
-    /// What App.init reads as `config.session_id`; the App keeps the slice.
-    id_text: [24]u8,
     /// null = the App main built (adopted at startup): its io is main's.
     io_rt: ?*std.Io.Threaded,
     app: *app_mod.App,
@@ -167,14 +165,8 @@ pub const Stats = struct {
 
 pub const MultiDaemon = struct {
     gpa: std.mem.Allocator,
-    /// Every session's App is built from this (`session_id` set per slot).
-    config: Config,
-    api_key: []const u8,
+    sessions: SessionFactory,
     max_sessions: usize,
-    /// The state root sessions persist under (owned): the one main's App
-    /// resolved, so a transcript check looks where the App will write.
-    state_root: []const u8,
-    sessions_root: []const u8,
 
     /// Guards `table`, `reserved`, `retired`, `shutting_down` and every
     /// slot's `state` and `next_retired`. Never held across a join, an
@@ -203,8 +195,8 @@ pub const MultiDaemon = struct {
     /// Build the daemon: the first `options.initial` sessions (the first one
     /// adopting `app0`), then the HTTP server and the optional UDS binding.
     /// Takes ownership of `app0` in every case, success or error. `gpa` must
-    /// be thread-safe. `config`'s strings must outlive the daemon.
-    pub fn start(gpa: std.mem.Allocator, app0: ?*app_mod.App, config: Config, api_key: []const u8, options: Options) !*MultiDaemon {
+    /// be thread-safe.
+    pub fn start(gpa: std.mem.Allocator, app0: ?*app_mod.App, source: SessionFactory.Source, options: Options) !*MultiDaemon {
         std.debug.assert(options.max_sessions >= 1 and options.initial <= options.max_sessions);
         // Long before the App can be freed: a handler that loaded the pointer
         // must never write into a freed App.
@@ -213,27 +205,15 @@ pub const MultiDaemon = struct {
         errdefer if (unowned_app0) |app| releaseMainApp(app);
 
         const md = try gpa.create(MultiDaemon);
-        const state_root = gpa.dupe(u8, if (app0) |app| app.stateRoot() else config.state_root) catch |err| {
-            gpa.destroy(md);
-            return err;
-        };
-        const sessions_root_src = if (app0) |app| app.sessionsRoot() else if (config.sessions_root.len > 0) config.sessions_root else state_root;
-        const sessions_root = gpa.dupe(u8, sessions_root_src) catch |err| {
-            gpa.free(state_root);
+        const sessions = SessionFactory.init(gpa, source, app0) catch |err| {
             gpa.destroy(md);
             return err;
         };
         md.* = .{
             .gpa = gpa,
-            .config = config,
-            .api_key = api_key,
+            .sessions = sessions,
             .max_sessions = options.max_sessions,
-            .state_root = state_root,
-            .sessions_root = sessions_root,
         };
-        md.config.state_root = md.state_root;
-        md.config.sessions_root = md.sessions_root;
-        md.config.session_id = null;
         md.placeholder = .{
             .journal = EventJournal.init(gpa),
             .wb = undefined,
@@ -448,8 +428,7 @@ pub const MultiDaemon = struct {
         md.placeholder.wb.deinit();
         md.placeholder.inbox.deinit();
         md.placeholder.journal.deinit();
-        gpa.free(md.state_root);
-        gpa.free(md.sessions_root);
+        md.sessions.deinit(gpa);
         gpa.destroy(md);
     }
 
@@ -472,7 +451,7 @@ pub const MultiDaemon = struct {
             defer md.mutex.unlock();
             try md.checkClosingLocked(id);
         }
-        const files = app_mod.SessionFiles.init(md.gpa, md.sessions_root, id) catch |err| switch (err) {
+        const files = md.sessions.files(md.gpa, id) catch |err| switch (err) {
             error.NoHome => null,
             else => return error.CreateFailed,
         };
@@ -534,7 +513,7 @@ pub const MultiDaemon = struct {
             releaseMainApp(app);
             return error.CreateFailed;
         };
-        slot.* = .{ .id = id, .id_text = id.bytes, .io_rt = null, .app = app };
+        slot.* = .{ .id = id, .io_rt = null, .app = app };
         md.wire(slot) catch |err| {
             md.discardSlot(slot);
             if (err == error.SessionAlreadyOpen) return error.SessionLive;
@@ -678,11 +657,8 @@ pub const MultiDaemon = struct {
         errdefer md.gpa.destroy(io_rt);
         io_rt.* = @import("platform").signal.threadedIo(md.gpa, .{});
         errdefer io_rt.deinit();
-        slot.* = .{ .id = id, .id_text = id.bytes, .io_rt = io_rt, .app = undefined };
-        var config = md.config;
-        config.session_id = &slot.id_text;
-        config.resume_session = if (restore) &slot.id_text else null;
-        slot.app = try app_mod.App.init(md.gpa, io_rt.io(), config, md.api_key);
+        slot.* = .{ .id = id, .io_rt = io_rt, .app = undefined };
+        slot.app = try md.sessions.open(md.gpa, io_rt.io(), &slot.id, restore);
         std.debug.assert(std.mem.eql(u8, slot.app.session_id.asSlice(), id.asSlice()));
         return slot;
     }
@@ -928,17 +904,12 @@ fn udsList(ctx: *anyopaque, allocator: std.mem.Allocator) ?[]u8 {
 
 /// 跑 daemon 直到 SIGINT。返回进程退出码。app0 = main 预建 app(N ≥ 1 时作首个 session,N = 0 时立即
 /// 释放)。`surface`:HTTP 面的 bind/token/版本(#251-#253;UDS 不受影响,仍是 0600 文件权限)。
-pub fn serveMulti(app0: *app_mod.App, config: Config, api_key: []const u8, surface: server_mod.Surface, initial: usize, max_sessions: usize, uds_path: ?[]const u8) !u8 {
+pub fn serveMulti(app0: *app_mod.App, source: SessionFactory.Source, options: Options) !u8 {
     // SIGINT handler 由 App 装,经 main 登记的 interrupt_listener 置 host_shutdown(+ 不再戳 app0.abort,见 detachSigintAbort)。
     // 主循环 poll shutdown.requested(),并在每个 tick 回收已销毁且 lease 已全部归还的 session。
-    const md = try MultiDaemon.start(std.heap.c_allocator, app0, config, api_key, .{
-        .initial = initial,
-        .max_sessions = max_sessions,
-        .surface = surface,
-        .uds_path = uds_path,
-    });
+    const md = try MultiDaemon.start(std.heap.c_allocator, app0, source, options);
     var label_buffer: [64]u8 = undefined;
-    md.srv.?.announce(std.fmt.bufPrint(&label_buffer, "metacodes daemon ({d} sessions)", .{initial}) catch "metacodes daemon");
+    md.srv.?.announce(std.fmt.bufPrint(&label_buffer, "metacodes daemon ({d} sessions)", .{options.initial}) catch "metacodes daemon");
 
     while (!shutdown.requested()) {
         md.reap();
