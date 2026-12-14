@@ -422,3 +422,50 @@ test "L2 runner --image rejects text .png and relabels JPEG bytes in .png" {
     const body = server.lastRequest().?.body();
     try std.testing.expect(std.mem.indexOf(u8, body, "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"/9j/4AAQ\"}}") != null);
 }
+
+test "L2 runner: --version prints one line, --verbose prints 9-line identity, and --json prints one JSON document" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var scratch: Scratch = undefined;
+    try scratch.init();
+    defer scratch.deinit();
+    const a = scratch.arena();
+
+    const expected_prefix = try std.fmt.allocPrint(a, "metacodes {s}", .{core.VERSION});
+
+    const short = try scratch.run(&.{}, &.{"--version"});
+    try std.testing.expectEqual(@as(i32, 0), short.exit_code);
+    try std.testing.expectEqual(@as(usize, 0), short.stderr.len);
+    try std.testing.expect(std.mem.endsWith(u8, short.stdout, "\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, short.stdout, "\n"));
+    try std.testing.expect(std.mem.startsWith(u8, short.stdout, expected_prefix));
+
+    const verbose = try scratch.run(&.{}, &.{ "--version", "--verbose" });
+    try std.testing.expectEqual(@as(i32, 0), verbose.exit_code);
+    try std.testing.expectEqual(@as(usize, 0), verbose.stderr.len);
+    try std.testing.expect(std.mem.endsWith(u8, verbose.stdout, "\n"));
+    try std.testing.expectEqual(@as(usize, 9), std.mem.count(u8, verbose.stdout, "\n"));
+    try std.testing.expect(std.mem.startsWith(u8, verbose.stdout, short.stdout));
+    for ([_][]const u8{ "\ncommit ", "\nzig ", "\ntarget ", "\nagentcore-abi ", "\nconfig-schema ", "\nripgrep ", "\ntinykg ", "\nlayout " }) |needle| {
+        try std.testing.expect(std.mem.indexOf(u8, verbose.stdout, needle) != null);
+    }
+
+    const verbose_first = try scratch.run(&.{}, &.{ "--verbose", "--version" });
+    try std.testing.expectEqual(@as(i32, 0), verbose_first.exit_code);
+    try std.testing.expectEqual(@as(usize, 0), verbose_first.stderr.len);
+    try std.testing.expectEqualStrings(verbose.stdout, verbose_first.stdout);
+
+    const json_out = try scratch.run(&.{}, &.{ "--version", "--json" });
+    try std.testing.expectEqual(@as(i32, 0), json_out.exit_code);
+    try std.testing.expectEqual(@as(usize, 0), json_out.stderr.len);
+    try std.testing.expect(std.mem.endsWith(u8, json_out.stdout, "\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, json_out.stdout, "\n"));
+    const doc = (try std.json.parseFromSliceLeaky(std.json.Value, a, json_out.stdout, .{})).object;
+    try std.testing.expectEqualStrings("metacodes", doc.get("name").?.string);
+    const expected_short = try std.fmt.allocPrint(a, "metacodes {s}\n", .{doc.get("version").?.string});
+    try std.testing.expectEqualStrings(expected_short, short.stdout);
+
+    const json_with_verbose = try scratch.run(&.{}, &.{ "--version", "--verbose", "--json" });
+    try std.testing.expectEqual(@as(i32, 0), json_with_verbose.exit_code);
+    try std.testing.expectEqual(@as(usize, 0), json_with_verbose.stderr.len);
+    try std.testing.expectEqualStrings(json_out.stdout, json_with_verbose.stdout);
+}

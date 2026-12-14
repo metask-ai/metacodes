@@ -17,7 +17,7 @@ Usage:
   metacodes-runner [--state-dir <dir>] [--sessions-dir <dir>] kgd [--config <path>] [--store <path>]
   metacodes-runner [--state-dir <dir>] [--sessions-dir <dir>] ledger metask
   metacodes-runner [--state-dir <dir>] [--sessions-dir <dir>] sealed <install|list|bind|unbind|ledger|serve> [...]
-  metacodes-runner --version [--json]
+  metacodes-runner --version [--verbose | --json]
 
 It takes the print-mode options of `metacodes`, among them --provider,
 --model, --permission, --preview, --no-theme, --json and --stream-json

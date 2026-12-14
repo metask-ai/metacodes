@@ -9749,6 +9749,7 @@ metacodes-core.version_info.Document.expected_runtime_assets: [2]RuntimeAsset
 metacodes-core.version_info.Document.init: fn init(semver: []const u8, info: BuildInfo) Document
 metacodes-core.version_info.MAX_VERSION_LEN: const usize = 96
 metacodes-core.version_info.fullVersion: fn fullVersion(buffer: *[MAX_VERSION_LEN]u8, semver: []const u8, info: BuildInfo) []const u8
+metacodes-core.version_info.writeShort: fn writeShort(w: *std.Io.Writer, semver: []const u8, info: BuildInfo) std.Io.Writer.Error!void
 metacodes-core.version_info.writeText: fn writeText(w: *std.Io.Writer, semver: []const u8, info: BuildInfo) std.Io.Writer.Error!void
 metacodes-core.version_info.writeJson: fn writeJson(w: *std.Io.Writer, semver: []const u8, info: BuildInfo) std.Io.Writer.Error!void
 metacodes-core.doctor: file

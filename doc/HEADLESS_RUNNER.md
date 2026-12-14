@@ -60,7 +60,7 @@ metacodes-runner [--state-dir <dir>] kg install [--config <path>] [--store <path
 metacodes-runner [--state-dir <dir>] kgd [--config <path>] [--store <path>]
 metacodes-runner [--state-dir <dir>] ledger metask
 metacodes-runner [--state-dir <dir>] sealed <install|list|bind|unbind|ledger|serve> [...]
-metacodes-runner --version [--json]
+metacodes-runner --version [--verbose | --json]
 ```
 
 The options are the print-mode options of `metacodes`
