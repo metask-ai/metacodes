@@ -7,7 +7,10 @@ const run_inputs = @import("run_inputs.zig");
 const paste = @import("paste.zig");
 const permission_rules = @import("../permission_rules.zig");
 
+pub const TeamworkBoard = @import("teamwork_board.zig").Board;
+
 pub const Notifications = struct {
+    teamwork: ?*TeamworkBoard = null,
     ctx: *anyopaque,
     send: *const fn (ctx: *anyopaque, message: []const u8) void,
 };
@@ -110,7 +113,7 @@ pub const Adapter = struct {
     }
 };
 
-fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, _: []const u8) void {
+fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, bytes: []const u8) void {
     const adapter: *Adapter = @ptrCast(@alignCast(ctx));
     if (adapter.active_run) |run| {
         if (run.id == run_id) {
@@ -126,6 +129,12 @@ fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, _: []const
                 adapter.input_failure = err;
             };
         }
+    }
+    if (event.* == .teamwork_event or event.* == .teamwork_snapshot) {
+        if (adapter.notifications.teamwork) |board| board.observe(bytes) catch |err| {
+            @import("metacodes-base").util.log.warn("teamwork", "cannot display team progress: {s}", .{@errorName(err)});
+        };
+        return;
     }
     if (event.* == .notification) return adapter.notifications.send(adapter.notifications.ctx, event.notification.message);
     const backend = adapter.backend orelse return;

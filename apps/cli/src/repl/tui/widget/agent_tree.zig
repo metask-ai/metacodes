@@ -20,14 +20,15 @@
 const std = @import("std");
 const Theme = @import("../theme.zig").Theme;
 const term = @import("../term.zig");
-const progress = @import("metacodes-internal").teamwork.progress;
-const teamwork_types = @import("metacodes-internal").teamwork.types;
+const Snapshot = @import("agentcore-sdk").protocol.TeamworkSnapshot;
+const Seat = std.meta.Elem(@FieldType(Snapshot, "seats"));
+const Candidate = std.meta.Elem(@FieldType(Snapshot, "candidates"));
 pub const widget = @import("agent_list.zig");
 
 pub const MAX_SHOWN = widget.MAX_SHOWN;
 pub const BACKGROUND_HINT_MS = widget.BACKGROUND_HINT_MS;
 
-pub fn renderTeamwork(alloc: std.mem.Allocator, th: Theme, snapshot: progress.Snapshot, max_cols: ?usize) ![]u8 {
+pub fn renderTeamwork(alloc: std.mem.Allocator, th: Theme, snapshot: Snapshot, max_cols: ?usize) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     const title = " Teamwork";
@@ -45,7 +46,7 @@ pub fn renderTeamwork(alloc: std.mem.Allocator, th: Theme, snapshot: progress.Sn
 
     try out.appendSlice(alloc, "   ");
     try out.appendSlice(alloc, th.dim);
-    try out.print(alloc, "{d}/{d} done · ${d:.2} / ${d:.2} · {s}", .{ snapshot.seatsDone(), snapshot.seats.len, snapshot.budget.spent_usd, snapshot.budget.cap_usd, @tagName(snapshot.phase) });
+    try out.print(alloc, "{d}/{d} done · ${d:.2} / ${d:.2} · {s}", .{ snapshot.done, snapshot.total, snapshot.budget.spent_usd, snapshot.budget.cap_usd, snapshot.phase });
     try out.appendSlice(alloc, th.reset);
     try out.append(alloc, '\n');
 
@@ -53,8 +54,8 @@ pub fn renderTeamwork(alloc: std.mem.Allocator, th: Theme, snapshot: progress.Sn
         try out.appendSlice(alloc, "   ");
         try out.appendSlice(alloc, th.dim);
         try out.appendSlice(alloc, "candidates");
-        for (snapshot.candidates, 1..) |candidate, number| {
-            try out.print(alloc, " · {d} {s}", .{ number, @tagName(candidate.status) });
+        for (snapshot.candidates) |candidate| {
+            try out.print(alloc, " · {d} {s}", .{ candidate.candidate, candidate.status });
         }
         try out.appendSlice(alloc, th.reset);
         try out.append(alloc, '\n');
@@ -65,26 +66,21 @@ pub fn renderTeamwork(alloc: std.mem.Allocator, th: Theme, snapshot: progress.Sn
         try out.appendSlice(alloc, th.dim);
         try out.appendSlice(alloc, if (idx + 1 == snapshot.seats.len) th.tree_end else th.tree_branch);
         try out.appendSlice(alloc, th.reset);
-        try out.print(alloc, " {s} · {s} · ", .{ seat.id.slice(), harnessLabel(seat.harness) });
-        try out.appendSlice(alloc, switch (seat.status) {
-            .working => th.accent,
-            .needs_you => th.warn,
-            .done => th.success,
-            .failed => th.danger,
-            .queued, .waiting => th.dim,
-        });
-        try out.appendSlice(alloc, @tagName(seat.status));
+        try out.print(alloc, " {s} · {s} · ", .{ seat.id, if (std.mem.eql(u8, seat.harness, "claude_code")) "Claude Code" else seat.harness });
+        try out.appendSlice(alloc, seatColor(th, seat.status));
+        try out.appendSlice(alloc, seat.status);
         try out.appendSlice(alloc, th.reset);
         try out.append(alloc, '\n');
     }
     return try out.toOwnedSlice(alloc);
 }
 
-fn harnessLabel(harness: teamwork_types.Harness) []const u8 {
-    return switch (harness) {
-        .metacodes => "metacodes",
-        .claude_code => "Claude Code",
-    };
+fn seatColor(th: Theme, status: []const u8) []const u8 {
+    if (std.mem.eql(u8, status, "working")) return th.accent;
+    if (std.mem.eql(u8, status, "needs_you")) return th.warn;
+    if (std.mem.eql(u8, status, "done")) return th.success;
+    if (std.mem.eql(u8, status, "failed")) return th.danger;
+    return th.dim;
 }
 
 fn appendGoal(alloc: std.mem.Allocator, out: *std.ArrayList(u8), goal: []const u8, max_cols: ?usize) !void {
@@ -319,28 +315,31 @@ test "agent_tree: dark 主题树形字符 ├└⎿" {
     try capture.expectContains(s, "Read: /x"); // 动作行冒号式带全路径
 }
 
-fn teamworkSeats() [3]@import("metacodes-internal").teamwork.runtime.SeatSnapshot {
+fn teamworkSeats() [3]Seat {
     return .{
-        .{ .id = teamwork_types.seatIdFor(.implementer, 1), .role = .implementer, .harness = .metacodes, .status = .done },
-        .{ .id = teamwork_types.seatIdFor(.reviewer, 1), .role = .reviewer, .harness = .claude_code, .status = .working },
-        .{ .id = teamwork_types.seatIdFor(.implementer, 2), .role = .implementer, .harness = .metacodes, .status = .needs_you },
+        .{ .id = "implementer-1", .role = "implementer", .harness = "metacodes", .status = "done" },
+        .{ .id = "reviewer-1", .role = "reviewer", .harness = "claude_code", .status = "working" },
+        .{ .id = "implementer-2", .role = "implementer", .harness = "metacodes", .status = "needs_you" },
     };
 }
 
-fn teamworkSnapshot(seats: []const @import("metacodes-internal").teamwork.runtime.SeatSnapshot, goal: []const u8) !progress.Snapshot {
+fn teamworkSnapshot(seats: []const Seat, goal: []const u8) Snapshot {
     return .{
-        .run_id = try teamwork_types.RunId.parse("run-1"),
+        .run_id = "run-1",
         .goal = goal,
-        .phase = .reviewing,
+        .phase = "reviewing",
+        .done = 1,
+        .total = @intCast(seats.len),
         .seats = seats,
-        .budget = .{ .cap_usd = 5, .spent_usd = 0.42, .remaining_usd = 4.58, .charges = 2 },
-        .audit = .{ .used = 0, .last = null },
+        .budget = .{ .cap_usd = 5, .spent_usd = 0.42 },
+        .audit = .{ .used = 0, .max = 2, .last = null },
+        .candidates = &.{},
     };
 }
 
 test "agent_tree teamwork: three seats mixing metacodes and Claude Code" {
     const seats = teamworkSeats();
-    const s = try renderTeamwork(testing.allocator, theme_mod.dark, try teamworkSnapshot(&seats, "Add feature.txt"), 80);
+    const s = try renderTeamwork(testing.allocator, theme_mod.dark, teamworkSnapshot(&seats, "Add feature.txt"), 80);
     defer testing.allocator.free(s);
     try capture.expectStrippedEquals(testing.allocator, s,
         \\⏺ Teamwork · Add feature.txt
@@ -354,7 +353,7 @@ test "agent_tree teamwork: three seats mixing metacodes and Claude Code" {
 
 test "agent_tree teamwork: colours follow the seat status" {
     const seats = teamworkSeats();
-    const s = try renderTeamwork(testing.allocator, theme_mod.dark, try teamworkSnapshot(&seats, "Add feature.txt"), 80);
+    const s = try renderTeamwork(testing.allocator, theme_mod.dark, teamworkSnapshot(&seats, "Add feature.txt"), 80);
     defer testing.allocator.free(s);
     const th = theme_mod.dark;
     const working = try std.mem.concat(testing.allocator, u8, &.{ th.accent, "working", th.reset });
@@ -367,12 +366,12 @@ test "agent_tree teamwork: colours follow the seat status" {
 
 test "agent_tree teamwork: the goal is cut to the width and never carries control bytes" {
     const seats = teamworkSeats();
-    const s = try renderTeamwork(testing.allocator, theme_mod.monochrome, try teamworkSnapshot(seats[0..1], "Ship\x1b[2Jthe 全角 feature now"), 24);
+    const s = try renderTeamwork(testing.allocator, theme_mod.monochrome, teamworkSnapshot(seats[0..1], "Ship\x1b[2Jthe 全角 feature now"), 24);
     defer testing.allocator.free(s);
     const title = s[0..std.mem.indexOfScalar(u8, s, '\n').?];
     try testing.expectEqualStrings("* Teamwork · Ship [2Jth…", title);
     try testing.expect(term.displayWidth(title) <= 24);
-    const unbounded = try renderTeamwork(testing.allocator, theme_mod.monochrome, try teamworkSnapshot(seats[0..1], "Ship the 全角 feature now"), null);
+    const unbounded = try renderTeamwork(testing.allocator, theme_mod.monochrome, teamworkSnapshot(seats[0..1], "Ship the 全角 feature now"), null);
     defer testing.allocator.free(unbounded);
     try capture.expectContains(unbounded, "* Teamwork · Ship the 全角 feature now\n");
 }
@@ -380,10 +379,10 @@ test "agent_tree teamwork: the goal is cut to the width and never carries contro
 test "agent_tree teamwork: control bytes count as the spaces they become when fitting the goal" {
     const seats = teamworkSeats();
     const goal = "ab\x01\x02\x03\x04";
-    const exact = try renderTeamwork(testing.allocator, theme_mod.monochrome, try teamworkSnapshot(seats[0..1], goal), 13 + 6);
+    const exact = try renderTeamwork(testing.allocator, theme_mod.monochrome, teamworkSnapshot(seats[0..1], goal), 13 + 6);
     defer testing.allocator.free(exact);
     try capture.expectContains(exact, "* Teamwork · ab    \n");
-    const narrow = try renderTeamwork(testing.allocator, theme_mod.monochrome, try teamworkSnapshot(seats[0..1], goal), 13 + 5);
+    const narrow = try renderTeamwork(testing.allocator, theme_mod.monochrome, teamworkSnapshot(seats[0..1], goal), 13 + 5);
     defer testing.allocator.free(narrow);
     const title = narrow[0..std.mem.indexOfScalar(u8, narrow, '\n').?];
     try testing.expectEqualStrings("* Teamwork · ab  …", title);
@@ -392,9 +391,9 @@ test "agent_tree teamwork: control bytes count as the spaces they become when fi
 
 test "agent_tree teamwork: parallel candidates show their statuses under the summary" {
     const seats = teamworkSeats();
-    var snapshot = try teamworkSnapshot(seats[0..1], "Add feature.txt");
-    const candidates = [_]@import("metacodes-internal").teamwork.runtime.CandidateSnapshot{ .{ .status = .rejected }, .{ .status = .selected }, .{ .status = .eliminated } };
-    snapshot.phase = .candidates;
+    var snapshot = teamworkSnapshot(seats[0..1], "Add feature.txt");
+    const candidates = [_]Candidate{ .{ .candidate = 1, .status = "rejected" }, .{ .candidate = 2, .status = "selected" }, .{ .candidate = 3, .status = "eliminated" } };
+    snapshot.phase = "candidates";
     snapshot.candidates = &candidates;
     const s = try renderTeamwork(testing.allocator, theme_mod.dark, snapshot, 80);
     defer testing.allocator.free(s);

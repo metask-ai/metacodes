@@ -249,6 +249,16 @@ pub fn active() bool {
     return block != null;
 }
 
+pub fn stdoutLine(bytes: []const u8) error{WriteFailed}!void {
+    const platform = @import("platform");
+    if (watcher != null and platform.terminal.isatty(1) and platform.terminal.isatty(2)) {
+        print("{s}\n", .{bytes});
+        return;
+    }
+    const pfs = platform.fs;
+    if (!pfs.writeAll(1, bytes) or !pfs.writeAll(1, "\n")) return error.WriteFailed;
+}
+
 /// `std.debug.print`, shaped when a block is open.
 pub fn print(comptime fmt: []const u8, args: anytype) void {
     const text = std.fmt.allocPrint(std.heap.c_allocator, fmt, args) catch return std.debug.print(fmt, args);

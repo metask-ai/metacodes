@@ -21,7 +21,6 @@ const model_command = @import("repl/model_command.zig");
 const theme_mod = @import("repl/tui/theme.zig");
 const session_theme = @import("repl/tui/session_theme.zig");
 const session_intent = @import("session_intent.zig");
-const hosted_session = @import("metacodes-internal").core.hosted_session;
 const conversation_mod = @import("metacodes-internal").core.conversation;
 const permission_mode = @import("metacodes-internal").permission.mode;
 
@@ -387,8 +386,6 @@ pub fn configOutcome(svc: *SessionService, alloc: std.mem.Allocator, intent: ses
     }
     return .{ .kind = .unhandled, .ok = true };
 }
-
-pub const RunOptions = hosted_session.RunOptions;
 
 // ============================================================================
 // Tests

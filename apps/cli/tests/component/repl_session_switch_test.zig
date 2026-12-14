@@ -43,6 +43,10 @@ const Fixture = struct {
     }
 
     fn initWith(self: *Fixture, teams: bool) !void {
+        return self.initRuntime(teams, 0);
+    }
+
+    fn initRuntime(self: *Fixture, teams: bool, preview: @FieldType(wire.RuntimeConfigV1, "preview")) !void {
         state_root.resetForTest();
         abi.runtime_settings.resetForTest();
         self.* = .{
@@ -68,6 +72,7 @@ const Fixture = struct {
         runtime_config.builtin_tools = &tools;
         runtime_config.builtin_tool_count = tools.len;
         runtime_config.enable_teams = @intFromBool(teams);
+        runtime_config.preview = preview;
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         defer self.api.bufferRelease()(&diagnostic);
         var runtime: ?*wire.RuntimeHandle = null;
@@ -818,4 +823,65 @@ test "L2 REPL a teammate stays while its lead runs in the background or its team
     try waitBackground(&frontend);
     team.retain(&frontend, .none);
     try std.testing.expectEqual(@as(usize, 1), team.members.items.len);
+}
+
+fn teamworkResult(arena: std.mem.Allocator, session: *cc.abi_session.Session, slot: wire.SessionJsonRequestFnV1, request: anytype) !std.json.ObjectMap {
+    const bytes = try std.json.Stringify.valueAlloc(arena, request, .{});
+    var result = std.mem.zeroes(wire.OwnedBytesV1);
+    defer session.api.bufferRelease()(&result);
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer session.api.bufferRelease()(&diagnostic);
+    const status = slot(session.handle, sdk.bytesView(bytes), &result, &diagnostic);
+    const body = if (result.ptr) |ptr| ptr[0..@intCast(result.len)] else "";
+    if (status != wire.STATUS_OK) {
+        if (std.mem.indexOf(u8, body, "SandboxUnavailable") != null) return error.SkipZigTest;
+        std.debug.print("teamwork request failed ({d}): {s}\n", .{ status, body });
+        return error.TeamworkRequestFailed;
+    }
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{ .allocate = .alloc_always });
+    return value.object;
+}
+
+test "REPL teamwork board renders interview and polled snapshots from the foreground Session" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var fixture: Fixture = undefined;
+    try fixture.initRuntime(false, wire.PREVIEW_TEAMWORK);
+    defer fixture.deinit();
+    const arena = fixture.arena.allocator();
+    try fixture.tmp.dir.createDirPath(std.testing.io, "state");
+    try fixture.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "state/config.json", .data = "{\"teamwork\":{\"budget_usd\":2,\"max_rounds\":1}}" });
+    const repo = try std.fs.path.join(arena, &.{ fixture.root, "repo" });
+    for ([_][]const []const u8{
+        &.{ "git", "init", "-q", repo },
+        &.{ "git", "-C", repo, "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-qm", "fixture" },
+    }) |argv| {
+        const result = try std.process.run(arena, std.testing.io, .{ .argv = argv });
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    }
+    var server = try harness.MockServer.startCassette(&.{reply("draft")}, 0);
+    defer server.stop();
+    var config = try fixture.config(server, "test-model", first_id, "");
+    config.workspace_root = repo;
+    config.callback_flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+    var board = cc.repl_abi_host.TeamworkBoard.init(a);
+    defer board.deinit();
+    var frontend = try cc.repl_foreground.Frontend.open(a, fixture.api, fixture.runtime, config, .{ .ctx = &fixture, .send = Fixture.ignoreNotice, .teamwork = &board });
+    defer frontend.close() catch unreachable;
+    const session = frontend.session();
+    const api = fixture.api.teamwork();
+    const interviewed = try teamworkResult(arena, session, api.prepare(), .{ .request = "Add feature.txt" });
+    _ = try teamworkResult(arena, session, api.interview(), .{ .run_id = interviewed.get("run_id").?.string });
+    const interview = (try board.render(arena, cc.tui_theme.monochrome, null, false)) orelse return error.MissingInterview;
+    try std.testing.expect(std.mem.indexOf(u8, interview, "interviewing") != null);
+
+    board.clear();
+    const prepared = try teamworkResult(arena, session, api.prepare(), .{ .request = "[skip-interview] Add feature.txt" });
+    const id = prepared.get("run_id").?.string;
+    _ = try teamworkResult(arena, session, api.interview(), .{ .run_id = id });
+    const started = try teamworkResult(arena, session, api.start(), .{ .run_id = id, .decision = "approve" });
+    try std.testing.expectEqualStrings("started", started.get("outcome").?.string);
+    try std.testing.expect((try board.render(arena, cc.tui_theme.monochrome, null, false)) == null);
+    try session.pollEvents();
+    const live = (try board.render(arena, cc.tui_theme.monochrome, null, false)) orelse return error.MissingSnapshot;
+    try std.testing.expect(std.mem.indexOf(u8, live, "Teamwork · Add feature.txt") != null);
 }

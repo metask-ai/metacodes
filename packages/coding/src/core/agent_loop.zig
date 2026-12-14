@@ -1685,7 +1685,7 @@ const CodeBridge = struct {
                 .invalid => name,
             } else name;
             const available = if (self.tool_ctx.request_tools) |menu|
-                menu.advertises(name) and (std.mem.eql(u8, target, name) or menu.advertises(target) or menu.offersDeferred(target))
+                (menu.advertises(name) or menu.offersDeferred(name)) and (std.mem.eql(u8, target, name) or menu.advertises(target) or menu.offersDeferred(target))
             else
                 false;
             var slot = if (!available or std.mem.eql(u8, target, "ExecuteCode") or std.mem.eql(u8, target, "AskUserQuestion"))

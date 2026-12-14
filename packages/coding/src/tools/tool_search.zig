@@ -77,10 +77,17 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
         try out.writer.print("<function>{s}</function>\n", .{schema});
     }
     try out.writer.writeAll("</functions>\n" ++ CALL_HINT);
+    if (offersExecuteCode(ctx)) try out.writer.writeAll(SCRIPT_CALL_HINT);
     return try out.toOwnedSlice();
 }
 
 const CALL_HINT = "Call a tool above through CallTool: {\"name\": \"<tool name>\", \"arguments\": {<its arguments>}}.";
+const SCRIPT_CALL_HINT = " Inside ExecuteCode, call it by its exact name: await tools[\"<tool name>\"](<its arguments>).";
+
+fn offersExecuteCode(ctx: *const ToolContext) bool {
+    const request = ctx.request_tools orelse return false;
+    return ctx.preview.execute_code and request.advertises("ExecuteCode");
+}
 
 fn schemaForTool(ctx: *const ToolContext, name: []const u8) ![]u8 {
     const allocator = ctx.allocator;
@@ -644,4 +651,33 @@ test "ToolSearch: with a request at hand, it answers from the request's own tool
     defer a.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "\"name\":\"TeamCreate\"") != null);
     try testing.expect(std.mem.indexOf(u8, out, "knowforge__search") != null);
+}
+
+test "ToolSearch: names the ExecuteCode call form only when this request offers ExecuteCode" {
+    const a = testing.allocator;
+    const schema = json_mod.InputSchema{ .type = "object" };
+    const with_code = [_]json_mod.ToolDefinition{
+        .{ .name = "ToolSearch", .description = "", .input_schema = schema },
+        .{ .name = "ExecuteCode", .description = "", .input_schema = schema },
+    };
+    const catalog = with_code ++ [_]json_mod.ToolDefinition{
+        .{ .name = "knowforge__search", .description = "", .input_schema = schema, .deferred = true },
+    };
+    const offered = ToolContext{
+        .allocator = a,
+        .preview = .{ .execute_code = true },
+        .request_tools = .{ .advertised = &with_code, .catalog = &catalog },
+    };
+    const out = try execute(&offered, "{\"query\":\"select:knowforge__search\"}");
+    defer a.free(out);
+    try testing.expect(std.mem.endsWith(u8, out, CALL_HINT ++ SCRIPT_CALL_HINT));
+
+    const not_offered = ToolContext{
+        .allocator = a,
+        .preview = .{ .execute_code = true },
+        .request_tools = .{ .advertised = with_code[0..1], .catalog = &catalog },
+    };
+    const plain = try execute(&not_offered, "{\"query\":\"select:knowforge__search\"}");
+    defer a.free(plain);
+    try testing.expect(std.mem.endsWith(u8, plain, CALL_HINT));
 }

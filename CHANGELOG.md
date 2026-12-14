@@ -13,6 +13,14 @@ status, compatibility boundaries, and entry points are defined by
 - **The Bench workbench (`bench/`) moved to its own repository, [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench).** Install `metacodes-bench` from `git+https://github.com/metask-ai/metacodes-bench.git`. `metacodes bench` prints the updated install instructions and exits with status 2; Bench CI jobs and build targets have moved out of this repository.
 ### Added
 
+- **ExecuteCode calls deferred tools by name (`execute_code` preview):** a
+  script can call a deferred MCP tool whose schema ToolSearch returned as
+  `await tools["mcp__server__tool"](args)`, not only through
+  `tools.CallTool(...)`. The call goes through the same admission, hooks and
+  permissions as a model call under the tool's own name, the tool stays out of
+  the request's tools array, and ToolSearch's result names this call form when
+  the request offers ExecuteCode
+  ([doc/PROGRAMMATIC_TOOL_CALLING.md](doc/PROGRAMMATIC_TOOL_CALLING.md)).
 - **Independent saved-session directory (`--sessions-dir`, `METACODES_SESSIONS_DIR`, AgentCore ABI v1 revision 34):**
   Saved sessions (`<sessions root>/projects/<cwd hash>/<session id>/`, including
   `meta.json`, `transcript.jsonl`, `session.lock`, `spans.jsonl`, active-run
@@ -41,6 +49,13 @@ status, compatibility boundaries, and entry points are defined by
   `writer_product` / `kernel_version` on transcript listings (#1326).
 
 ### Changed
+
+- **MCP tools are deferred by schema size, not by count:** the MCP tools
+  connected at startup stay in the tool list when their serialized schemas
+  come to at most 27,500 estimated tokens, and are all deferred behind
+  ToolSearch otherwise. It used to be at most 30 tools: forty small tools now
+  stay in the list, and a few tools with very large schemas are deferred
+  ([doc/SKILLS_AND_MCP.md](doc/SKILLS_AND_MCP.md)).
 
 - **Image content signature sniffing across `Read`, headless `--image`, and AgentCore `RUN_INPUT_PART_IMAGE` (#1452):**
   Added a shared image magic-byte sniffer (`types.sniffImageMediaType`) covering

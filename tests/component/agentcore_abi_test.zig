@@ -1426,13 +1426,15 @@ fn sessionCreateConfig(
     return config;
 }
 
+const NUMBERED_TOOL_PADDING = "x" ** 4096;
+
 fn numberedToolList(id: anytype, count: u8) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
     errdefer out.deinit();
     out.writer.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"resultType\":\"complete\",\"tools\":[", .{id}) catch return error.OutOfMemory;
     for (0..count) |index| {
         if (index > 0) out.writer.writeAll(",") catch return error.OutOfMemory;
-        out.writer.print("{{\"name\":\"t{d:0>2}\",\"description\":\"numbered tool {d}\",\"inputSchema\":{{\"type\":\"object\"}}}}", .{ index, index }) catch return error.OutOfMemory;
+        out.writer.print("{{\"name\":\"t{d:0>2}\",\"description\":\"numbered tool {d} {s}\",\"inputSchema\":{{\"type\":\"object\"}}}}", .{ index, index, NUMBERED_TOOL_PADDING }) catch return error.OutOfMemory;
     }
     out.writer.writeAll("],\"ttlMs\":1000,\"cacheScope\":\"private\"}}") catch return error.OutOfMemory;
     return out.toOwnedSlice() catch error.OutOfMemory;
@@ -11134,6 +11136,13 @@ test "L2 Revision 21 a remote that rejects a declared image is a provider error 
     try std.testing.expect(server.requestCount() >= 1);
     const body = (server.lastRequest() orelse return error.MissingRequest).body();
     try std.testing.expect(std.mem.indexOf(u8, body, ISSUE_273_IMAGE) != null);
+
+    const text_only = [_]wire.RunInputPartV1{sdk.textPart("answer in text")};
+    try std.testing.expectEqual(wire.STATUS_OK, submitMultimodal(&fixture, 2, &text_only, &result));
+    const next_body = (server.lastRequest() orelse return error.MissingRequest).body();
+    try std.testing.expect(std.mem.indexOf(u8, next_body, "answer in text") != null);
+    try std.testing.expect(std.mem.indexOf(u8, next_body, ISSUE_273_IMAGE) == null);
+    try std.testing.expect(std.mem.indexOf(u8, next_body, "[The provider rejected an image attached to this message (HTTP 400: this model does not accept images), and it was removed from the session. Its contents were never seen.]") != null);
 }
 
 test "L2 Revision 21 MiniMax-M3 takes images over the OpenAI Chat Completions route without a declaration (issue #273)" {
@@ -16682,7 +16691,7 @@ fn toolUseSse(allocator: std.mem.Allocator, id: []const u8, name: []const u8, es
     );
 }
 
-test "L2 deferred MCP tools: defer_mcp_tools keeps more than 30 MCP tools out of the request behind ToolSearch and CallTool, as the CLI does; off, every MCP tool is in the request" {
+test "L2 deferred MCP tools: defer_mcp_tools keeps MCP tools whose schemas exceed the token budget out of the request behind ToolSearch and CallTool, as the CLI does; off, every MCP tool is in the request" {
     const a = std.testing.allocator;
     var fixture: AuthFixture = undefined;
     try fixture.init();

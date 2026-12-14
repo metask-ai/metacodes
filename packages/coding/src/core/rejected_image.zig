@@ -64,6 +64,7 @@ pub fn removeUndelivered(conversation: *Conversation, excerpt: []const u8) error
             .image => {
                 if (m.delivered) continue;
                 const stub = try std.fmt.allocPrint(gpa, USER_STUB_FORMAT, .{excerpt});
+                defer gpa.free(stub);
                 if (conversation.replaceUserImageLocked(mi, bi, stub) != null) removed.user_images += 1;
             },
             else => {},

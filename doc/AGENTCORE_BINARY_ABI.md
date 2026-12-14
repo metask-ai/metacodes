@@ -4532,9 +4532,9 @@ letters, digits and `._+-`, not starting with `-` or `.`; any other value is
 prompt carries neither line.
 
 `defer_mcp_tools` (off by default) defers the Session's MCP tools as the CLI
-does: at the first Run with it on, when no more than 30 MCP tools are
-selected they all stay in the request for the Session's life, otherwise none
-do, and a tool selected later is deferred. A deferred tool is left out of the
+does: at the first Run with it on, when the schemas of the selected MCP tools
+come to at most 27,500 estimated tokens they all stay in the request for the
+Session's life, otherwise none do, and a tool selected later is deferred. A deferred tool is left out of the
 request's tools and listed by name under `# Deferred tools` in the system
 prompt; the model fetches its schema with `ToolSearch` and calls it through
 `CallTool`. It needs the Session to offer both, else it is
@@ -4802,7 +4802,7 @@ CLI's behavior asks for it:
 | Team tools | not admitted | with `--agent-teams` | `RuntimeConfigV1.enable_teams` |
 | Cron tools | not admitted | offered | naming them in `builtin_tools` |
 | The date | each Run's `currentDate` block | the session's start date in the first message, a notice on a later day | `set_run_policy` `session_start_date` |
-| MCP tools beyond 30 | all in the request | deferred behind `ToolSearch` and `CallTool` | `set_run_policy` `defer_mcp_tools`, offering both tools |
+| MCP tools whose schemas exceed 27,500 estimated tokens | all in the request | deferred behind `ToolSearch` and `CallTool` | `set_run_policy` `defer_mcp_tools`, offering both tools |
 | MCP servers in the configuration files | not connected | connected at start | `mcp->connect_configured`, then `set_run_policy` `configured_mcp` |
 | Following configuration, login and `tools/list_changed` changes | not followed | before every request, between the requests of one Run too | `mcp->connect_configured` with `"mode":"auto"` before each Run; it takes effect from the next Run, since a Run keeps the connections and tools it started with |
 | HarnessMM and procedural-skill RSI | off | per `--harnessmm`, `--rsi`, `--rsi-policy` | `set_run_policy` `harnessmm`, `rsi`, `rsi_policy` |

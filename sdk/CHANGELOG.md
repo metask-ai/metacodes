@@ -27,9 +27,10 @@ empty `### Migration`.
   Run of the Session: undelivered tool-result images (retried once in the same
   Run) and undelivered `RUN_INPUT_PART_IMAGE` inputs (ending with
   `STOP_API_ERROR` and a `model_error` noting removal) are replaced with fixed
-  text stubs while previously accepted images stay intact, persisted in both
-  transcripts and marker-11 checkpoints (`ext_flag_delivered_images`), and
-  reserved in Run durable-budget accounting (#1453).
+  text stubs quoting the provider's message while previously accepted images
+  stay intact, persisted in both transcripts and marker-11 checkpoints
+  (`ext_flag_delivered_images`), and reserved in Run durable-budget accounting
+  (#1453).
 
 ### Migration
 
@@ -37,6 +38,13 @@ empty `### Migration`.
   gains one slot at offset 40. Job listing decoders must accept the new `teamwork`
   object on changed listings. Wait for the interview to return before
   destroying the Session.
+
+### Changed
+
+- `defer_mcp_tools` decides residency by size: the selected MCP tools stay in
+  the request when their serialized schemas come to at most 27,500 estimated
+  tokens, and are all deferred otherwise. It used to be at most 30 tools,
+  whatever their size.
 
 ## 0.22.0 — 2026-12-13
 

@@ -224,6 +224,54 @@ test "ExecuteCode L2 ReadArtifact through CallTool spends the same recovery allo
     try expectContains(content[direct..], "recovery_allowance_exhausted");
 }
 
+fn echoExec(ctx: *const cc.tools.ToolContext, args: []const u8, _: ?*anyopaque) anyerror![]u8 {
+    return std.fmt.allocPrint(ctx.allocator, "{{\"echoed\":{s}}}", .{args});
+}
+
+fn runWithDeferredEcho(conversation: *cc.conversation.Conversation, scripts: []const Script, permission: *cc.permission.PermissionContext) !Evidence {
+    const gpa = conversation.allocator;
+    var dyn = cc.tools_dynamic.DynRegistry.init(gpa);
+    defer dyn.deinit();
+    try dyn.registerMcp("mcp__s__echo", "Echo the arguments back", &.{"text"}, echoExec, null, "s");
+    try std.testing.expect(dyn.find("mcp__s__echo").?.deferred);
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const defs = try cc.tools.toToolDefinitionsFull(arena.allocator(), &dyn, &.{ .preview = .all });
+    return run(conversation, scripts, permission, .{ .tool_defs = defs, .dyn_registry = &dyn, .hide_deferred_tools = true });
+}
+
+test "ExecuteCode L2 calls a deferred tool by its exact name, through its hooks, without adding it to the tools array" {
+    const gpa = std.testing.allocator;
+    var conversation = cc.conversation.Conversation.init(gpa);
+    defer conversation.deinit();
+    var permission = cc.permission.createContext(.bypass_permissions, gpa);
+    const evidence = try runWithDeferredEcho(&conversation, &.{
+        .{ .code = "(await tools['mcp__s__echo']({text:'hi'})).echoed.text" },
+        .{ .code = "(await tools.CallTool({name:'mcp__s__echo', arguments:{text:'wrapped'}})).echoed.text" },
+        .{ .code = "try { await tools['mcp__s__missing']({}); } catch(e) { e.result; }" },
+    }, &permission);
+    defer evidence.deinit(gpa);
+    try expectContains((try resultAt(&conversation, 0)).content, "\"value\":\"hi\"");
+    try expectContains((try resultAt(&conversation, 1)).content, "\"value\":\"wrapped\"");
+    try expectContains((try resultAt(&conversation, 2)).content, "unavailable inside this script");
+    try std.testing.expect(std.mem.indexOf(u8, evidence.request, "\"name\":\"mcp__s__echo\"") == null);
+    try expectContains(evidence.request, "mcp__s__echo");
+
+    const pre = [_]cc.permission_hooks.HookEntry{
+        .{ .matcher = "mcp__s__echo", .commands = &.{"echo '{\"decision\":\"block\"}'"} },
+    };
+    const hooks = cc.permission_hooks.HookSet{ .allocator = gpa, .pre_tool_use = &pre };
+    var asking = cc.permission.createContext(.bypass_permissions, gpa);
+    asking.hooks = &hooks;
+    var denied_conversation = cc.conversation.Conversation.init(gpa);
+    defer denied_conversation.deinit();
+    const denied = try runWithDeferredEcho(&denied_conversation, &.{
+        .{ .code = "try { await tools['mcp__s__echo']({text:'hi'}); } catch(e) { e.result; }" },
+    }, &asking);
+    defer denied.deinit(gpa);
+    try expectContains((try resultAt(&denied_conversation, 0)).content, "blocked by PreToolUse hook");
+}
+
 test "ExecuteCode L2 PreToolUse rewrites, blocks, and PostToolUse reaches provider" {
     const gpa = std.testing.allocator;
     const pre = [_]cc.permission_hooks.HookEntry{

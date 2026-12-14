@@ -21,8 +21,12 @@ pub fn isContextWindowExceeded(body: []const u8) bool {
     return false;
 }
 
+pub fn isImageRejected(message: []const u8) bool {
+    return containsIgnoreCase(message, "image");
+}
+
 pub fn isImageRejection(status_code: u16, body: []const u8) bool {
-    return status_code == 400 and containsIgnoreCase(body, "image");
+    return status_code == 400 and isImageRejected(body);
 }
 
 /// Numbers an overflow message may carry. Every field is optional: this is a
@@ -237,6 +241,10 @@ test "context window exceeded classifier avoids unrelated request-too-large erro
     try std.testing.expect(!isContextWindowExceeded("{\"error\":{\"type\":\"request_too_large\",\"message\":\"body too large\"}}"));
     try std.testing.expect(!isContextWindowExceeded("{\"error\":{\"type\":\"overloaded_error\",\"message\":\"server overloaded\"}}"));
     try std.testing.expect(!isContextWindowExceeded("{\"error\":{\"message\":\"invalid model\"}}"));
+    try std.testing.expect(isImageRejected("The request failed because the image format is not supported by the API."));
+    try std.testing.expect(isImageRejected("Invalid image."));
+    try std.testing.expect(isImageRejected("Provided Image is not valid."));
+    try std.testing.expect(!isImageRejected("invalid model"));
 }
 
 test "an image rejection is an HTTP 400 whose body mentions an image in any case" {

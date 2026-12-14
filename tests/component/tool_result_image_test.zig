@@ -460,6 +460,81 @@ test "L2 ⑰: 第二次请求被 4xx 拒绝时 tool_result 保持未送达——
     try std.testing.expect(items[2].blocks[0] == .tool_result and !items[2].delivered);
 }
 
+test "L2: a provider 400 rejecting a tool image replaces it with a stub, retries once, and later text-only Runs carry no image (#1453)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = harness.normalizeSlashes(root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)]);
+    const png = try a.alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(RED_PIXEL_PNG_B64));
+    defer a.free(png);
+    try std.base64.standard.Decoder.decode(png, RED_PIXEL_PNG_B64);
+    const path = try std.fmt.allocPrint(a, "{s}/pixel.png", .{root});
+    defer a.free(path);
+    const path_z = try a.dupeZ(u8, path);
+    defer a.free(path_z);
+    try writeFixture(path_z, png);
+
+    const tool_sse = try readToolSse(a, path);
+    defer a.free(tool_sse);
+    const rejection = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"The request failed because the image format is not supported by the API.\"}}";
+    const expected_stub = "[The provider rejected the image this tool returned (HTTP 400: The request failed because the image format is not supported by the API.), so you never saw it. Do not guess what it shows; continue without it or try a different file.]";
+    var srv = try harness.MockServer.startHttpCassette(
+        &[_][]const u8{ tool_sse, rejection, ANTHROPIC_OK_SSE },
+        &[_][]const u8{ "HTTP/1.1 200 OK", "HTTP/1.1 400 Bad Request", "HTTP/1.1 200 OK" },
+    );
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "look at pixel.png");
+    var perm = cc.permission.createContext(.bypass_permissions, a);
+    perm.no_interactive_prompt = true;
+    const defs = try cc.tools.toToolDefinitions(a);
+    defer a.free(defs);
+    var render = cc.writer_backend.WriterBackend.initNull();
+    const be = render.backend();
+    const opts: cc.agent_loop.Options = .{
+        .max_turns = 3,
+        .cwd_abs = root,
+        .home_dir = root,
+        .artifact_root = root,
+        .auto_compact_threshold = std.math.maxInt(usize),
+    };
+    const first = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, opts, &be, a);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, first.stop_reason);
+    try std.testing.expectEqual(@as(usize, 3), srv.requestCount());
+    try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(1).?.body(), RED_PIXEL_PNG_B64) != null);
+    const retry_body = srv.requestAt(2).?.body();
+    try std.testing.expect(std.mem.indexOf(u8, retry_body, RED_PIXEL_PNG_B64) == null);
+    try std.testing.expect(std.mem.indexOf(u8, retry_body, expected_stub) != null);
+    const tr = conv.messages.items[2].blocks[0].tool_result;
+    try std.testing.expectEqualStrings("tu_read", tr.tool_use_id);
+    try std.testing.expectEqualStrings(expected_stub, tr.content);
+
+    var next = try harness.MockServer.startCassette(&[_][]const u8{ANTHROPIC_OK_SSE}, 0);
+    defer next.stop();
+    const next_url = try next.urlOwned(a);
+    defer a.free(next_url);
+    var next_client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", next_url);
+    defer next_client.deinit();
+    try conv.appendText(.user, "describe the plan in text");
+    const second = try cc.agent_loop.run(&conv, next_client.provider(), defs, &perm, opts, &be, a);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, second.stop_reason);
+    const text_only = next.lastRequest().?.body();
+    try std.testing.expect(std.mem.indexOf(u8, text_only, RED_PIXEL_PNG_B64) == null);
+    try std.testing.expect(std.mem.indexOf(u8, text_only, "\"type\":\"image\"") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text_only, "describe the plan in text") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_only, "\"tool_use_id\":\"tu_read\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_only, expected_stub) != null);
+}
+
 test "L2 ⑱: 非 vision 网关模型(glm-5.2)Read 图片被执行期门控——wire 上是 capability_unsupported 错误(非占位/非图片),transcript 无 base64,错误结果照常送达" {
     const a = std.testing.allocator;
     const r = try runReadImageCase(a, "glm-5.2", null, null);

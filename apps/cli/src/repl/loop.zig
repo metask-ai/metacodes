@@ -58,7 +58,6 @@ pub const loop_control = @import("loop_control.zig");
 pub const loop_driver = @import("loop_driver.zig");
 pub const scheduled = @import("scheduled.zig");
 pub const task_panel = @import("task_panel.zig");
-const run_journal = run_policy.journal;
 const tui_backend_mod = @import("tui/tui_backend.zig");
 const terminal_title = @import("tui/terminal_title.zig");
 const goal_mod = @import("metacodes-internal").core.goal;
@@ -151,13 +150,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     // A splash still playing ends before an error below is printed.
     var splash = startup.splash;
     errdefer stopSplash(splash);
-    // Evaluation is opt-in and fail-closed: without METACODES_EVAL_METADATA no
-    // object is created; when set, malformed/incomplete grounding aborts before
-    // any rollout can be mistaken for comparable evidence.
-    var eval_runtime = try run_policy.EvaluationRuntime.fromEnvironment(allocator);
-    defer if (eval_runtime) |*runtime| runtime.deinit();
-    const evaluation: ?*abi_run_policy.Evaluation = if (eval_runtime) |runtime| try abi_run_policy.Evaluation.create(allocator, runtime) else null;
-    if (evaluation != null) eval_runtime = null;
+    const evaluation = try abi_run_policy.Evaluation.fromEnvironment(allocator);
     defer if (evaluation) |owner| owner.release();
 
     // 启动 prompt 建议:基于 git 最近改动的文件给一条灰色提示(对齐 Claude Code)。它的 git log
@@ -250,8 +243,11 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         abi_start.policy_json = try session_open.runPolicyJson(app, allocator, .{ .configured_mcp = false });
     };
     app.releaseTranscriptWriterForAbi();
-    var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice });
+    var teamwork_session: teamwork.Session = .{};
+    defer teamwork_session.board.deinit();
+    var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice, .teamwork = &teamwork_session.board });
     defer frontend.close() catch {};
+    defer teamwork_session.finish(&frontend);
     var team: teammates.Team = .{ .gpa = allocator, .api = kernel.api, .runtime = kernel.runtime };
     defer team.close();
     if (app.unbound() != null and first_id == .new) frontend.standIn(.{ .session_id = first_id.new[0..24].* });
@@ -287,8 +283,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         .team = &team,
     };
 
-    var teamwork_session: teamwork.Session = .{};
-    defer teamwork_session.deinit();
     if (tui_region) |*r| r.teamwork_board = &teamwork_session.board;
     defer if (tui_region) |*r| {
         r.teamwork_board = null;
@@ -343,7 +337,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         } else if (lead_reports.items.len > 0)
             lead_reports.toOwnedSlice(allocator) catch continue
         else if (tty)
-            readLineRaw(stdin_fd, allocator, &history, app, &tui_region.?, &unsent_draft, frontend.session()) catch |err| switch (err) {
+            readLineRaw(stdin_fd, allocator, &history, app, &tui_region.?, &unsent_draft, .{ .frontend = &frontend, .team = &teamwork_session }) catch |err| switch (err) {
                 // The double-press exits leave quietly, as Claude Code does;
                 // only `/exit` says goodbye.
                 error.Eof, error.ExitRequested, error.TerminateRequested => break,
@@ -699,7 +693,11 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .teamwork => {
-                    teamwork.handle(app, allocator, &teamwork_session, command.args, teamwork_reader.reader());
+                    teamwork_session.handle(&frontend, app.config.preview.features(), .{
+                        .state_root = app.stateRoot(),
+                        .abort = &app.abort,
+                        .reader = teamwork_reader.reader(),
+                    }, command.args);
                     continue;
                 },
                 // /btw <question>:侧问,不进对话历史(用临时 conversation 跑一次)
@@ -1004,14 +1002,6 @@ fn startAbi(app: *app_mod.App, gpa: std.mem.Allocator) error{ OutOfMemory, Inval
 
 fn printAbiNotice(_: *anyopaque, message: []const u8) void {
     cmd_output.print("{s}{s}{s}\n", .{ session_theme.theme.warn, message, session_theme.theme.reset });
-}
-
-fn abiPolicySource(kind: TurnKind) run_policy.Source {
-    return switch (kind) {
-        .prompt => .prompt,
-        .skill => .skill,
-        .macro => .macro,
-    };
 }
 
 fn abiModelContext(app: *app_mod.App, mode: types_mod.PermissionMode) run_policy.ModelContext {
@@ -1363,14 +1353,11 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
         return;
     }
 
-    var integrity_report = run_policy.IntegrityReport.init(allocator);
-    defer integrity_report.deinit();
-    var prepared = try abi_run_policy.Prepared.init(allocator, abiPolicySource(kind), app.config, .{
+    var prepared = try abi_run_policy.Prepared.init(allocator, kind, app.config, .{
         .journal_available = true,
         .evaluation = host.evaluation,
         .model = abiModelContext(app, AbiMode.read(host.mode)),
         .abort = &app.abort,
-        .integrity_report = &integrity_report,
         .limits = .{ .max_turns = maxTurnsFromEnv(), .cost_budget_usd = costBudgetFromEnv() },
     });
     defer prepared.deinit();
@@ -1407,10 +1394,6 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     printAbandonedNotice(host);
     if (gen_region == null) printReply(host, messages_before);
     startTeammates(host);
-    if (integrity_report.renderNotice(allocator) catch null) |notice| {
-        defer allocator.free(notice);
-        cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{notice});
-    }
     if (host.evaluation) |evaluation| if (evaluation.budgetExhausted()) return error.EvaluationBudgetExhausted;
     switch (result.stop_reason_code) {
         sdk.types.STOP_END_TURN => if (onMetaskSignIn(app)) {
@@ -2221,8 +2204,9 @@ fn readLineRaw(
     app: *app_mod.App,
     region: *render_region_mod.RenderRegion,
     unsent_draft: *?input.LineEditor,
-    idle_session: ?*abi_session.Session,
+    idle: ?struct { frontend: *foreground.Frontend, team: *teamwork.Session },
 ) ![]u8 {
+    const idle_session = if (idle) |context| context.frontend.session() else null;
     const orig = enterTurnRaw(fd, unsent_draft) orelse {
         // 无法进 raw mode：退化
         return readLineBuffered(allocator, fd);
@@ -2355,6 +2339,7 @@ fn readLineRaw(
                 if (app.takeApiKeyCatalog()) redraw(region, &editor, app);
                 if (app.takeModelsRefresh()) redraw(region, &editor, app);
                 if (metaskListTick(app, region)) redraw(region, &editor, app);
+                if (idle) |context| context.team.poll(context.frontend);
                 if (region.teamworkChanged()) redraw(region, &editor, app);
             }
             if (rc <= 0) {

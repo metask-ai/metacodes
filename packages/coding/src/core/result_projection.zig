@@ -1419,6 +1419,31 @@ pub fn trimDeliveredImageBytes(conversation: *Conversation, cap: usize) Conversa
     return out;
 }
 
+pub const REJECTED_IMAGE_STUB = "[image removed: the model provider rejected this image, so it is no longer sent; do not guess its contents]";
+
+pub fn dropUndeliveredImages(conversation: *Conversation) usize {
+    conversation.lockSnapshot();
+    defer conversation.unlockSnapshot();
+    var dropped: usize = 0;
+    for (conversation.messages.items[conversation.activeStart()..], conversation.activeStart()..) |m, mi| {
+        if (m.role != .user) continue;
+        for (m.blocks, 0..) |b, bi| switch (b) {
+            .tool_result => |tr| {
+                if (tr.delivered or !isImageResult(tr.content)) continue;
+                const stub = conversation.allocator.dupe(u8, REJECTED_IMAGE_STUB) catch continue;
+                conversation.replaceToolResultContentLocked(mi, bi, stub);
+                dropped += 1;
+            },
+            .image => {
+                if (m.delivered) continue;
+                if (conversation.replaceUserImageLocked(mi, bi, REJECTED_IMAGE_STUB) != null) dropped += 1;
+            },
+            else => {},
+        };
+    }
+    return dropped;
+}
+
 /// Artifact envelopes are already compact and are the only recovery
 /// capability for the omitted bytes. Microcompact must not erase that
 /// capability merely because the result became old.
