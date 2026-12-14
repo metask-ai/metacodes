@@ -37,20 +37,12 @@ pub const Status = struct {
     needs_auth: std.atomic.Value(u32) = .init(0),
     /// The outcomes are registered and the tool surface reflects them.
     published: std.atomic.Value(bool) = .init(false),
-    /// The user has seen the failures (`/mcp`, or a turn started).
-    acknowledged: std.atomic.Value(bool) = .init(false),
-
     pub const Snapshot = struct {
         total: u32,
         settled: u32,
         failed: u32,
         needs_auth: u32,
         published: bool,
-        acknowledged: bool,
-
-        pub fn connecting(self: Snapshot) bool {
-            return self.settled < self.total;
-        }
     };
 
     pub fn reset(self: *Status) void {
@@ -59,7 +51,6 @@ pub const Status = struct {
         self.failed.store(0, .release);
         self.needs_auth.store(0, .release);
         self.published.store(false, .release);
-        self.acknowledged.store(false, .release);
     }
 
     pub fn snapshot(self: *const Status) Snapshot {
@@ -69,38 +60,9 @@ pub const Status = struct {
             .failed = self.failed.load(.acquire),
             .needs_auth = self.needs_auth.load(.acquire),
             .published = self.published.load(.acquire),
-            .acknowledged = self.acknowledged.load(.acquire),
         };
     }
 };
-
-/// The footer's MCP line: progress while servers connect, then the
-/// failures until the user has looked (`/mcp`) or started a turn — the
-/// shape of Claude Code's "1 MCP server failed · /mcp" notice.
-pub const Notice = struct {
-    text: []const u8,
-    tone: enum { progress, warning, failure },
-};
-
-pub fn notice(s: Status.Snapshot, buf: []u8) ?Notice {
-    if (s.total == 0) return null;
-    if (s.connecting()) {
-        const text = std.fmt.bufPrint(buf, "connecting to MCP servers ({d}/{d})", .{ s.settled, s.total }) catch return null;
-        return .{ .text = text, .tone = .progress };
-    }
-    if (s.acknowledged or s.failed == 0) return null;
-    const auth = @min(s.needs_auth, s.failed);
-    const other = s.failed - auth;
-    var w: std.Io.Writer = .fixed(buf);
-    if (other != 0) w.print("{d} MCP {s} failed", .{ other, if (other == 1) "server" else "servers" }) catch return null;
-    if (auth != 0) w.print("{s}{d} MCP {s} auth", .{
-        if (other != 0) ", " else "",
-        auth,
-        if (auth == 1) "server needs" else "servers need",
-    }) catch return null;
-    w.writeAll(" · /mcp") catch return null;
-    return .{ .text = w.buffered(), .tone = if (other != 0) .failure else .warning };
-}
 
 /// One server's connect, run on its own thread.
 pub const Job = struct {
@@ -597,36 +559,4 @@ pub fn unavailableServers(a: std.mem.Allocator, servers: []const ServerStatus) [
         list.append(a, .{ .name = status.name, .detail = detail }) catch return list.items;
     }
     return list.items;
-}
-
-// ============================================================================
-// Tests
-// ============================================================================
-
-const testing = std.testing;
-
-fn snap(total: u32, settled_count: u32, failed: u32, needs_auth: u32, acknowledged: bool) Status.Snapshot {
-    return .{ .total = total, .settled = settled_count, .failed = failed, .needs_auth = needs_auth, .published = false, .acknowledged = acknowledged };
-}
-
-test "notice: progress while servers connect, nothing without servers" {
-    var buf: [96]u8 = undefined;
-    try testing.expect(notice(snap(0, 0, 0, 0, false), &buf) == null);
-    const n = notice(snap(4, 1, 1, 0, false), &buf).?;
-    try testing.expectEqualStrings("connecting to MCP servers (1/4)", n.text);
-    try testing.expectEqual(.progress, n.tone);
-    // Still connecting: progress wins over failures already in.
-    try testing.expectEqual(.progress, notice(snap(4, 3, 2, 1, true), &buf).?.tone);
-}
-
-test "notice: failures until acknowledged, auth told apart" {
-    var buf: [96]u8 = undefined;
-    try testing.expect(notice(snap(3, 3, 0, 0, false), &buf) == null);
-    const auth_only = notice(snap(2, 2, 1, 1, false), &buf).?;
-    try testing.expectEqualStrings("1 MCP server needs auth · /mcp", auth_only.text);
-    try testing.expectEqual(.warning, auth_only.tone);
-    const both = notice(snap(5, 5, 3, 1, false), &buf).?;
-    try testing.expectEqualStrings("2 MCP servers failed, 1 MCP server needs auth · /mcp", both.text);
-    try testing.expectEqual(.failure, both.tone);
-    try testing.expect(notice(snap(5, 5, 3, 1, true), &buf) == null);
 }

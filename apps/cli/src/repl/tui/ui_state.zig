@@ -324,6 +324,8 @@ pub fn transitionAllowed(from: Phase, to: Phase) bool {
 /// 顶层字段都是**会话**拥有的(跨阶段存活),各自在 `session_owned` 里写明原因;
 /// 其余一切状态都在 `phase` 的 payload 里,归某个阶段拥有。
 pub const UiState = struct {
+    const McpProgress = @import("../../mcp_status.zig").Progress;
+    mcp_viewed: ?McpProgress = null,
     pending_overlay: union(enum) {
         none,
         model_picker,
@@ -350,6 +352,7 @@ pub const UiState = struct {
     /// 每个顶层字段的拥有者声明。新加顶层字段而不在这里写明它为什么跨阶段存活 → 编译失败
     /// (见文件末 comptime 块):阶段内的状态应该放进阶段 payload。
     pub const session_owned = .{
+        .mcp_viewed = "the MCP outcome shown by /mcp persists between prompts",
         .pending_overlay = "the next input phase consumes this terminal's command or unfinished picker",
         .picker = "filter, focus and options follow the open picker between input and generation",
         .cols = "terminal geometry",
@@ -359,6 +362,10 @@ pub const UiState = struct {
         .panel = "Ctrl+T task-list preference, kept for the whole session",
         .agent_count = "mirror of the agent registry the renderer writes back",
     };
+
+    pub fn viewMcp(self: *UiState, progress: McpProgress) void {
+        self.mcp_viewed = if (progress.ready) progress else null;
+    }
 
     /// 一个处于 `entry` 阶段的新状态(测试与只关心单个阶段的调用方用)。
     pub fn in(entry: PhaseEntry) UiState {

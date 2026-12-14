@@ -6293,15 +6293,6 @@ pub const App = struct {
         return initial and hot;
     }
 
-    /// The servers still starting, for `/mcp` while they connect (null when
-    /// nothing is connecting). Owner thread only.
-    pub fn mcpStartupInFlight(app: *const App) ?*const mcp_startup.Startup {
-        return switch (app.tool_surface) {
-            .connecting => |startup| startup,
-            .ready, .unbuilt => null,
-        };
-    }
-
     /// Join the MCP startup (blocking until every server has reported) and
     /// the TinyKG startup, register the connected servers' tools, adopt the
     /// TinyKG outcome and build the tool surface:

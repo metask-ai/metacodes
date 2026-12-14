@@ -454,11 +454,73 @@ test "an MCP server that answers 401 is reported as needing authentication" {
     try std.testing.expect(app.mcpStartupSettled());
     // The footer counts it before anything is published.
     var notice_buffer: [96]u8 = undefined;
-    const notice = cc.app_mcp_startup.notice(app.mcp_status.snapshot(), &notice_buffer).?;
+    const snapshot = app.mcp_status.snapshot();
+    var progress: McpProgress = .{
+        .total = snapshot.total,
+        .settled = snapshot.settled,
+        .failed = snapshot.failed,
+        .needs_auth = snapshot.needs_auth,
+        .ready = snapshot.published,
+    };
+    const notice = footer.mcpNotice(progress, null, &notice_buffer).?;
     try std.testing.expectEqualStrings("1 MCP server needs auth · /mcp", notice.text);
     try app.publishMcpServers();
     try std.testing.expectEqual(.needs_auth, app.mcp_report.servers[0].state);
-    // Looking at /mcp (or starting a turn) retires the notice.
-    app.mcp_status.acknowledged.store(true, .release);
-    try std.testing.expect(cc.app_mcp_startup.notice(app.mcp_status.snapshot(), &notice_buffer) == null);
+    progress.ready = app.mcp_status.snapshot().published;
+    var ui: cc.tui_ui_state.UiState = .{};
+    ui.viewMcp(progress);
+    try std.testing.expect(footer.mcpNotice(progress, ui.mcp_viewed, &notice_buffer) == null);
+}
+
+const McpProgress = cc.repl_loop.mcp_status.Progress;
+const footer = cc.repl_foreground.footer.widget;
+
+test "viewing MCP status only dismisses the failures that were shown" {
+    var ui: cc.tui_ui_state.UiState = .{};
+    var buf: [96]u8 = undefined;
+    var status: cc.repl_loop.mcp_status.Status = .{
+        .arena = .init(std.testing.allocator),
+        .configured = .{ .state = .connecting, .total = 1, .settled = 0, .failed = 0, .needs_auth = 0, .servers = &.{} },
+    };
+    defer status.deinit();
+    ui.viewMcp(status.progress());
+    status.configured = .{
+        .state = .ready,
+        .total = 1,
+        .settled = 1,
+        .failed = 1,
+        .needs_auth = 0,
+        .servers = &.{.{ .name = "first", .state = .failed }},
+    };
+    try std.testing.expect(footer.mcpNotice(status.progress(), ui.mcp_viewed, &buf) != null);
+    ui.viewMcp(status.progress());
+    try std.testing.expect(footer.mcpNotice(status.progress(), ui.mcp_viewed, &buf) == null);
+    status.configured.servers = &.{.{ .name = "second", .state = .failed }};
+    try std.testing.expect(footer.mcpNotice(status.progress(), ui.mcp_viewed, &buf) != null);
+}
+
+fn testNotice(total: u64, settled: u64, failed: u64, needs_auth: u64, seen: bool, buf: []u8) ?footer.Notice {
+    const progress: McpProgress = .{ .total = total, .settled = settled, .failed = failed, .needs_auth = needs_auth, .ready = settled == total };
+    return footer.mcpNotice(progress, if (seen) progress else null, buf);
+}
+
+test "notice: progress while servers connect, nothing without servers" {
+    var buf: [96]u8 = undefined;
+    try std.testing.expect(testNotice(0, 0, 0, 0, false, &buf) == null);
+    const n = testNotice(4, 1, 1, 0, false, &buf).?;
+    try std.testing.expectEqualStrings("connecting to MCP servers (1/4)", n.text);
+    try std.testing.expectEqual(.progress, n.tone);
+    try std.testing.expectEqual(.progress, testNotice(4, 3, 2, 1, true, &buf).?.tone);
+}
+
+test "notice: failures until acknowledged, auth told apart" {
+    var buf: [96]u8 = undefined;
+    try std.testing.expect(testNotice(3, 3, 0, 0, false, &buf) == null);
+    const auth_only = testNotice(2, 2, 1, 1, false, &buf).?;
+    try std.testing.expectEqualStrings("1 MCP server needs auth · /mcp", auth_only.text);
+    try std.testing.expectEqual(.warning, auth_only.tone);
+    const both = testNotice(5, 5, 3, 1, false, &buf).?;
+    try std.testing.expectEqualStrings("2 MCP servers failed, 1 MCP server needs auth · /mcp", both.text);
+    try std.testing.expectEqual(.failure, both.tone);
+    try std.testing.expect(testNotice(5, 5, 3, 1, true, &buf) == null);
 }

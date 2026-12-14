@@ -29,12 +29,41 @@ pub const Configured = struct {
     problems: []const Problem = &.{},
 };
 
+pub const Progress = struct {
+    total: u64,
+    settled: u64,
+    failed: u64,
+    needs_auth: u64,
+    ready: bool,
+    failure_fingerprint: u64 = 0,
+
+    pub fn connecting(self: Progress) bool {
+        return self.settled < self.total;
+    }
+};
+
 pub const Status = struct {
     arena: std.heap.ArenaAllocator,
     configured: Configured,
 
     pub fn ready(self: *const Status) bool {
         return self.configured.state == .ready;
+    }
+
+    pub fn progress(self: *const Status) Progress {
+        var failures = std.hash.Wyhash.init(0);
+        for (self.configured.servers) |server| {
+            if (server.state != .failed and server.state != .needs_auth) continue;
+            std.hash.autoHashStrat(&failures, .{ server.name, server.state, server.detail }, .Deep);
+        }
+        return .{
+            .total = self.configured.total,
+            .settled = self.configured.settled,
+            .failed = self.configured.failed,
+            .needs_auth = self.configured.needs_auth,
+            .ready = self.ready(),
+            .failure_fingerprint = failures.final(),
+        };
     }
 
     pub fn deinit(self: *Status) void {
@@ -85,6 +114,17 @@ pub const Client = struct {
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
         defer self.api.bufferRelease()(&diagnostic);
         try self.check(self.api.mcp().connectConfigured()(self.runtime, sdk.bytesView(request), &result, &diagnostic), diagnostic);
+    }
+
+    pub fn progress(self: *Client, gpa: std.mem.Allocator) ?Progress {
+        var status = self.read(gpa) catch return null;
+        defer status.deinit();
+        return status.progress();
+    }
+
+    pub fn settled(self: *Client, gpa: std.mem.Allocator) bool {
+        const current = self.progress(gpa) orelse return true;
+        return current.ready;
     }
 
     pub fn read(self: *Client, gpa: std.mem.Allocator) Error!Status {
