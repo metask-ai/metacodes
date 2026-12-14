@@ -178,6 +178,7 @@ const Env = struct {
     mirror: *Mirror,
     units: usize = 0,
     log: std.Io.Writer.Allocating,
+    default_base: ?[]const u8 = null,
 
     fn init(self: *Env) !void {
         self.arena_state = .init(testing.allocator);
@@ -193,6 +194,7 @@ const Env = struct {
         self.prefix = try std.fs.path.join(a, &.{ self.root, "opt", "mc" });
         self.mirror = try Mirror.start(testing.allocator);
         self.log = .init(a);
+        self.default_base = null;
         platform.paths.setEnv(LOG_ENV, try a.dupeZ(u8, self.log_path));
         platform.paths.unsetEnv(EXIT_ENV);
         platform.paths.unsetEnv(HELP_ENV);
@@ -311,6 +313,24 @@ const Env = struct {
         return std.fmt.allocPrint(self.arena(), "{s}/cb", .{try self.base()});
     }
 
+    fn defaultBase(self: *Env) ![]const u8 {
+        return self.default_base orelse self.base();
+    }
+
+    fn recordText(self: *Env) ![]const u8 {
+        const path = try std.fs.path.join(self.arena(), &.{ self.prefix, "etc", "metacodes", "install.json" });
+        return std.Io.Dir.cwd().readFileAlloc(testing.io, path, self.arena(), .limited(64 << 10));
+    }
+
+    fn setRecordSource(self: *Env, member: []const u8) !void {
+        const a = self.arena();
+        const path = try std.fs.path.join(a, &.{ self.prefix, "etc", "metacodes", "install.json" });
+        const text = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, a, .limited(64 << 10));
+        const close = std.mem.lastIndexOfScalar(u8, text, '}') orelse return error.TestExpectedEqual;
+        const edited = try std.fmt.allocPrint(a, "{s},\n  \"update_source\": {s}\n}}\n", .{ std.mem.trimEnd(u8, text[0..close], " \r\n"), member });
+        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = edited });
+    }
+
     fn cloudBaseSource(self: *Env) !release_source.UpdateSource {
         return release_source.parseBase(self.arena(), try self.cloudBase());
     }
@@ -374,7 +394,7 @@ const Env = struct {
             .no_sdk = options.no_sdk,
             .ignore_running = options.ignore_running,
             .verbose = options.verbose,
-            .hooks = .{ .curl = options.curl },
+            .hooks = .{ .curl = options.curl, .release_base = try self.defaultBase() },
         }, &self.log.writer);
     }
 
@@ -409,16 +429,15 @@ fn expectLine(log: []const u8, expected: []const []const u8) !void {
 
 // ── release installs ─────────────────────────────────────────────────────────
 
-test "update: a release install moves to the latest release from its recorded mirror, which stays recorded" {
+test "update: a release install moves to the latest release from the default base; a recorded mirror is ignored and not kept" {
     var env: Env = undefined;
     try env.init();
     defer env.deinit();
-    const mirror = try env.mirrorSource();
-    try env.installDirect(.{ .version = "1.0.0" }, mirror);
+    try env.installDirect(.{ .version = "1.0.0" }, null);
+    try env.setRecordSource("{\"kind\": \"release\", \"base\": \"https://github.com/metask-ai/metacodes/releases\"}");
     try env.publish(.{ .version = "1.1.0", .tinykgd = .{ .text = "tinykgd-1" } }, false);
     try env.setLatest("1.1.0");
 
-    // No --release-base: the record names the mirror.
     const outcome = try env.run(.{});
     try testing.expectEqual(update.Action.upgrade, outcome.action);
     try testing.expectEqualStrings("1.0.0", outcome.from);
@@ -429,12 +448,13 @@ test "update: a release install moves to the latest release from its recorded mi
 
     // Exactly the installer contract, run from the staged unit.
     try expectLine(env.probeLog(), &.{ "install", "--help" });
-    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade", "--release-base", try env.base() });
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade" });
 
     const measured = try install.measure(env.arena(), testing.io, env.prefix);
     try testing.expect(measured.intact());
     try testing.expectEqualStrings("1.1.0", measured.manifest.?.release.version);
-    try testing.expect(measured.record.update_source.eql(mirror));
+    try testing.expect(measured.record.update_source == .default_release);
+    try testing.expect(std.mem.indexOf(u8, try env.recordText(), "update_source") == null);
     try env.noStaging();
     // Same TinyKG digests and no service provisioned: no repin.
     try testing.expect(std.mem.indexOf(u8, env.probeLog(), "kg\tinstall") == null);
@@ -523,30 +543,58 @@ test "update: --check reports an update and fetches no archive; --version older 
     try testing.expectEqualStrings("", env.probeLog());
     const down = try env.run(.{ .version = "1.0.0", .allow_downgrade = true });
     try testing.expectEqual(update.Action.downgrade, down.action);
-    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade", "--release-base", try env.base(), "--allow-downgrade" });
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade", "--allow-downgrade" });
     try testing.expectEqualStrings("1.0.0", (try install.measure(env.arena(), testing.io, env.prefix)).record.version);
 }
 
-test "update: --release-base names a new mirror and the record keeps it; an old unit is not given it" {
+test "update: --release-base serves one run and is not recorded; the next update reads the default base again" {
     var env: Env = undefined;
     try env.init();
     defer env.deinit();
-    try env.installDirect(.{ .version = "1.0.0" }, null); // the default base
-    try env.publish(.{ .version = "1.1.0" }, false);
+    try env.installDirect(.{ .version = "1.0.0" }, null);
+    env.default_base = try env.cloudBase();
+    try env.publishCloudBase(.{ .version = "1.1.0" });
+    try env.setLatestManifest("1.1.0");
+
+    const outcome = try env.run(.{ .release_base = try env.cloudBase() });
+    try testing.expectEqual(update.Action.upgrade, outcome.action);
+    try testing.expectEqualStrings(try env.cloudBase(), outcome.origin);
+    try testing.expect(env.mirror.requested("/cb/latest.txt"));
+    try testing.expect(std.mem.indexOf(u8, try env.recordText(), "update_source") == null);
+
+    env.mirror.clearRequests();
+    env.default_base = null;
     try env.setLatest("1.1.0");
+    const again = try env.run(.{});
+    try testing.expectEqual(update.Action.up_to_date, again.action);
+    try testing.expect(env.mirror.requested("/latest"));
+    try testing.expect(!env.mirror.requested("/cb/latest.txt"));
+}
 
-    _ = try env.run(.{ .release_base = try env.base() });
-    try testing.expect((try install.measure(env.arena(), testing.io, env.prefix)).record.update_source.eql(try env.mirrorSource()));
+test "update: a unit older than 0.18.2 is handed CloudBase as its base; a newer one, or one whose installer does not name the option, is not" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.installDirect(.{ .version = "0.18.0" }, null);
+    try env.publish(.{ .version = "0.18.1" }, false);
+    try env.setLatest("0.18.1");
+    _ = try env.run(.{});
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade", "--release-base", release_source.cloudbase_release_base });
 
-    // A unit whose installer predates --release-base (its help does not name it).
     env.clearProbeLog();
-    try env.publish(.{ .version = "1.2.0" }, false);
-    try env.setLatest("1.2.0");
+    try env.publish(.{ .version = "0.18.2" }, false);
+    try env.setLatest("0.18.2");
+    _ = try env.run(.{});
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade" });
+
+    env.clearProbeLog();
+    try env.installDirect(.{ .version = "0.18.0" }, null);
+    try env.publish(.{ .version = "0.18.1" }, false);
+    try env.setLatest("0.18.1");
     platform.paths.setEnv(HELP_ENV, "usage: metacodes install --prefix <dir> [--upgrade] [--allow-downgrade]\n");
     defer platform.paths.unsetEnv(HELP_ENV);
     _ = try env.run(.{});
     try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade" });
-    try testing.expect(std.mem.indexOf(u8, env.log.written(), "cannot record a mirror") != null);
 }
 
 test "update: a failed installer is reported, and the next update converges" {
@@ -688,34 +736,53 @@ test "update: --verbose reaches a release unit whose installer names it, and onl
         env.clearProbeLog();
         const outcome = try env.run(.{ .verbose = case.verbose });
         try testing.expectEqual(update.Action.upgrade, outcome.action);
-        const base = try env.base();
-        var lines = std.mem.splitScalar(u8, env.probeLog(), '\n');
-        var install_line: []const u8 = "";
-        while (lines.next()) |line| if (std.mem.startsWith(u8, line, "install\t--prefix")) {
-            install_line = line;
-        };
-        try testing.expect(std.mem.indexOf(u8, install_line, base) != null);
-        try testing.expectEqual(case.passed, std.mem.endsWith(u8, std.mem.trimEnd(u8, install_line, "\r"), "\t--verbose"));
+        if (case.passed) {
+            try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade", "--verbose" });
+        } else {
+            try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade" });
+        }
     }
 }
 
-test "update: options that do not fit the source, and a development install without a checkout, refuse before any request" {
+test "update: --pull, a bad version and a bad release base refuse before any request" {
     var env: Env = undefined;
     try env.init();
     defer env.deinit();
-    try env.installDirect(.{ .version = "1.0.0" }, try env.mirrorSource());
-    try testing.expectError(error.OptionNotForSource, env.run(.{ .pull = true }));
+    try env.installDirect(.{ .version = "1.0.0" }, null);
+    try testing.expectError(error.PullNotSupported, env.run(.{ .pull = true }));
     try testing.expectError(error.InvalidVersion, env.run(.{ .version = "v1.2" }));
     try testing.expectError(error.InvalidReleaseBase, env.run(.{ .release_base = "http://mirror.example/r" }));
+    try testing.expectEqual(@as(usize, 0), env.mirror.requestCount());
+}
 
-    // A pre-channel install that records no source.
+test "update: a unit that was never installed, such as an npm package's, refuses before any request" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    _ = try env.stage(.{ .version = "1.1.0" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, try std.fs.path.join(env.arena(), &.{ env.prefix, "bin" }));
+    try testing.expectError(error.NotAnInstall, env.run(.{}));
+    try testing.expectError(error.NotAnInstall, env.run(.{ .check = true }));
+    try testing.expectEqual(@as(usize, 0), env.mirror.requestCount());
+    try testing.expectEqualStrings("", env.probeLog());
+}
+
+test "update: a pre-channel install with no recorded source moves to the release, as a development build" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    try env.installDirect(.{ .version = "1.0.0" }, null);
     const manifest_path = try std.fs.path.join(env.arena(), &.{ env.prefix, "manifest.json" });
     const manifest = try std.Io.Dir.cwd().readFileAlloc(testing.io, manifest_path, env.arena(), .limited(1 << 20));
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = manifest_path, .data = try std.mem.replaceOwned(u8, env.arena(), manifest, "\"stable\"", "\"pre\"") });
-    try env.installDirect(.{ .version = "1.0.0" }, .default_release);
-    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = manifest_path, .data = try std.mem.replaceOwned(u8, env.arena(), manifest, "\"stable\"", "\"pre\"") });
-    try testing.expectError(error.NoCheckoutRecorded, env.run(.{}));
-    try testing.expectEqual(@as(usize, 0), env.mirror.requestCount());
+    try env.publish(.{ .version = "1.1.0" }, false);
+    try env.setLatest("1.1.0");
+
+    const outcome = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, outcome.action);
+    try testing.expectEqualStrings("1.1.0", outcome.to);
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "metacodes 1.0.0 (development build) → 1.1.0") != null);
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), "replaced the development build with release 1.1.0; to return to a dev build, run:\n  scripts/install.sh --dev --prefix ") != null);
 }
 
 test "install: a session running from the prefix keeps the legacy state root this time; a TinyKG service alone is stopped and the state moved (#1238)" {
@@ -964,212 +1031,51 @@ fn waitForProcesses(env: *Env, count: usize) !void {
 
 // ── development installs ─────────────────────────────────────────────────────
 
-const Checkout = struct {
-    dir: []const u8,
-    args_log: []const u8,
-    git: []const u8,
-
-    fn create(env: *Env, version: []const u8) !Checkout {
-        const a = env.arena();
-        var git_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const git = try a.dupe(u8, platform.exe_lookup.lookup("git", &git_buf) orelse return error.SkipZigTest);
-        const dir = try std.fs.path.join(a, &.{ env.root, "src", "metacodes" });
-        const args_log = try std.fs.path.join(a, &.{ env.root, "install-sh.log" });
-        for ([_][]const u8{ "build.zig", "release/manifest_contract.zig", "scripts/kernel_pins.py" }) |rel| {
-            const path = try std.fs.path.join(a, &.{ dir, rel });
-            try std.Io.Dir.cwd().createDirPath(testing.io, std.fs.path.dirname(path).?);
-            try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = "// fixture\n" });
-        }
-        try std.Io.Dir.cwd().writeFile(testing.io, .{
-            .sub_path = try std.fs.path.join(a, &.{ dir, "scripts", "install.sh" }),
-            .data = try std.fmt.allocPrint(a, "#!/bin/sh\nfor a in \"$0\" \"$@\"; do printf '%s\\t' \"$a\"; done >> '{s}'\necho >> '{s}'\n", .{ args_log, args_log }),
-        });
-        const checkout: Checkout = .{ .dir = dir, .args_log = args_log, .git = git };
-        try checkout.setVersion(env, version);
-        try checkout.gitRun(env, &.{"init"});
-        try checkout.commitAll(env);
-        return checkout;
-    }
-
-    fn setVersion(self: Checkout, env: *Env, version: []const u8) !void {
-        try std.Io.Dir.cwd().writeFile(testing.io, .{
-            .sub_path = try std.fs.path.join(env.arena(), &.{ self.dir, "build.zig.zon" }),
-            .data = try std.fmt.allocPrint(env.arena(), ".{{\n    .name = .metacodes,\n    .version = \"{s}\",\n}}\n", .{version}),
-        });
-    }
-
-    fn gitRun(self: Checkout, env: *Env, args: []const []const u8) !void {
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.appendSlice(env.arena(), &.{ self.git, "-C", self.dir, "-c", "user.email=t@example.invalid", "-c", "user.name=t", "-c", "commit.gpgsign=false" });
-        try argv.appendSlice(env.arena(), args);
-        const result = try std.process.run(env.arena(), testing.io, .{ .argv = argv.items });
-        if (result.term != .exited or result.term.exited != 0) {
-            std.debug.print("git {s} failed: {s}\n", .{ args[0], result.stderr });
-            return error.GitFailed;
-        }
-    }
-
-    fn commitAll(self: Checkout, env: *Env) !void {
-        try self.gitRun(env, &.{ "add", "-A" });
-        try self.gitRun(env, &.{ "commit", "-q", "-m", "fixture" });
-    }
-
-    fn head(self: Checkout, env: *Env) ![]const u8 {
-        const result = try std.process.run(env.arena(), testing.io, .{ .argv = &.{ self.git, "-C", self.dir, "rev-parse", "HEAD" } });
-        return std.mem.trim(u8, result.stdout, " \r\n");
-    }
-
-    fn installed(self: Checkout, env: *Env, commit: []const u8, dirty: bool, version: []const u8) !void {
-        // A development install of `commit`: the manifest names it.
-        try env.installDirect(.{ .version = version }, try release_source.parseCheckout(env.arena(), self.dir));
-        const manifest_path = try std.fs.path.join(env.arena(), &.{ env.prefix, "manifest.json" });
-        const manifest = try std.Io.Dir.cwd().readFileAlloc(testing.io, manifest_path, env.arena(), .limited(1 << 20));
-        var replaced = try std.mem.replaceOwned(u8, env.arena(), manifest, "0123456789ab", commit);
-        replaced = try std.mem.replaceOwned(u8, env.arena(), replaced, "\"stable\"", "\"pre\"");
-        if (dirty) replaced = try std.mem.replaceOwned(u8, env.arena(), replaced, "\"dirty\": false", "\"dirty\": true");
-        try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = manifest_path, .data = replaced });
-    }
-
-    fn argsLog(self: Checkout, env: *Env) []const u8 {
-        return std.Io.Dir.cwd().readFileAlloc(testing.io, self.args_log, env.arena(), .limited(1 << 20)) catch "";
-    }
-};
-
-test "update: a development install is rebuilt from its checkout only when the checkout moved or is dirty" {
-    if (is_windows) return error.SkipZigTest; // refused there (next test)
+test "update: a source install is replaced by the latest release; --check names the way back and changes nothing" {
     var env: Env = undefined;
     try env.init();
     defer env.deinit();
-    const checkout = try Checkout.create(&env, "1.0.1-dev");
-    const first = try checkout.head(&env);
-    try checkout.installed(&env, first, false, "1.0.1-dev+abc");
+    const checkout = try std.fs.path.join(env.arena(), &.{ env.root, "src", "metacodes" });
+    try env.installDirect(.{ .version = "1.1.1-dev" }, try release_source.parseCheckout(env.arena(), checkout));
+    try env.publish(.{ .version = "1.1.0" }, false);
+    try env.setLatest("1.1.0");
+    const return_note = try std.fmt.allocPrint(env.arena(), "replaces the source build with release 1.1.0; to return to a dev build, run:\n  sh {s}/scripts/install.sh --dev --prefix {s}", .{ checkout, env.prefix });
 
-    // The same clean commit: nothing to build.
-    const same = try env.run(.{});
-    try testing.expectEqual(update.Action.up_to_date, same.action);
-    try testing.expectEqual(update.SourceKind.checkout, same.source);
-    try testing.expectEqualStrings("", checkout.argsLog(&env));
-    try testing.expectEqual(@as(usize, 0), env.mirror.requestCount());
+    const checked = try env.run(.{ .check = true });
+    try testing.expectEqual(update.Action.upgrade, checked.action);
+    try testing.expect(checked.checked_only and checked.changes());
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), return_note) != null);
+    try testing.expect(!env.mirror.requested(EXT));
+    try testing.expectEqualStrings("", env.probeLog());
+    try testing.expect(std.mem.indexOf(u8, try env.recordText(), "checkout") != null);
 
-    // A local change: rebuild with the exact installer arguments.
-    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(env.arena(), &.{ checkout.dir, "build.zig" }), .data = "// changed\n" });
-    const dirty = try env.run(.{});
-    try testing.expectEqual(update.Action.rebuild, dirty.action);
-    const script = try std.fs.path.join(env.arena(), &.{ checkout.dir, "scripts", "install.sh" });
-    try testing.expectEqualStrings(
-        try std.fmt.allocPrint(env.arena(), "{s}\t--dev\t--source\t{s}\t--prefix\t{s}\t--no-link\t--no-sdk\t\n", .{ script, checkout.dir, env.prefix }),
-        checkout.argsLog(&env),
-    );
+    env.clearProbeLog();
+    try testing.expectError(error.PullNotSupported, env.run(.{ .pull = true }));
+    try testing.expect(std.mem.indexOf(u8, env.log.written(), try std.fmt.allocPrint(env.arena(), "git -C {s} pull --ff-only && sh {s}/scripts/install.sh --dev", .{ checkout, checkout })) != null);
+    try testing.expectEqualStrings("", env.probeLog());
 
-    // Another commit, clean.
-    try checkout.commitAll(&env);
-    try std.Io.Dir.cwd().deleteFile(testing.io, checkout.args_log);
-    const moved = try env.run(.{ .check = true });
-    try testing.expectEqual(update.Action.rebuild, moved.action);
-    try testing.expect(moved.checked_only);
-    try testing.expectEqualStrings("", checkout.argsLog(&env));
-
-    // A checkout switched to an older version needs --allow-downgrade.
-    try checkout.setVersion(&env, "0.9.0-dev");
-    try checkout.commitAll(&env);
-    try testing.expectError(error.DowngradeRefused, env.run(.{}));
-    _ = try env.run(.{ .allow_downgrade = true });
-    try testing.expect(std.mem.endsWith(u8, checkout.argsLog(&env), "--no-sdk\t--allow-downgrade\t\n"));
-
-    // Release options do not apply, and --check never pulls.
-    try testing.expectError(error.OptionNotForSource, env.run(.{ .version = "1.0.0" }));
-    try testing.expectError(error.CheckWithPull, env.run(.{ .check = true, .pull = true }));
+    const outcome = try env.run(.{});
+    try testing.expectEqual(update.Action.upgrade, outcome.action);
+    try testing.expectEqualStrings("1.1.0", outcome.to);
+    const log = env.log.written();
+    try testing.expect(std.mem.indexOf(u8, log, try std.fmt.allocPrint(env.arena(), "update: metacodes 1.1.1-dev (source build from {s}) → 1.1.0\n", .{checkout})) != null);
+    try testing.expect(std.mem.indexOf(u8, log, "is updated.\n  run: ") != null);
+    try testing.expect(std.mem.indexOf(u8, log, try std.fmt.allocPrint(env.arena(), "update: replaced the source build with release 1.1.0; to return to a dev build, run:\n  sh {s}/scripts/install.sh --dev --prefix {s}\n", .{ checkout, env.prefix })) != null);
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade", "--allow-downgrade" });
+    const measured = try install.measure(env.arena(), testing.io, env.prefix);
+    try testing.expect(measured.intact());
+    try testing.expectEqualStrings("1.1.0", measured.record.version);
+    try testing.expect(measured.record.update_source == .default_release);
+    try testing.expect(std.mem.indexOf(u8, try env.recordText(), "update_source") == null);
+    try env.noStaging();
 }
 
-test "update: --verbose reaches a checkout installer whose help names it, and only then" {
-    if (is_windows) return error.SkipZigTest;
+test "update: the default base is CloudBase: an install moves to the version latest.txt names and to a --version, never asking for /latest" {
     var env: Env = undefined;
     try env.init();
     defer env.deinit();
-    const checkout = try Checkout.create(&env, "1.0.1-dev");
-    const first = try checkout.head(&env);
-    try checkout.installed(&env, first, true, "1.0.1-dev+abc");
-    const script = try std.fs.path.join(env.arena(), &.{ checkout.dir, "scripts", "install.sh" });
-
-    _ = try env.run(.{ .verbose = true });
-    const without = checkout.argsLog(&env);
-    try testing.expect(std.mem.indexOf(u8, without, try std.fmt.allocPrint(env.arena(), "{s}\t--help\t\n", .{script})) != null);
-    try testing.expect(std.mem.endsWith(u8, without, "--no-link\t--no-sdk\t\n"));
-
-    const original = try std.Io.Dir.cwd().readFileAlloc(testing.io, script, env.arena(), .limited(1 << 20));
-    try std.Io.Dir.cwd().writeFile(testing.io, .{
-        .sub_path = script,
-        .data = try std.fmt.allocPrint(env.arena(), "#!/bin/sh\nif [ \"$1\" = --help ]; then echo '  --verbose  print the whole build'; exit 0; fi\n{s}", .{original["#!/bin/sh\n".len..]}),
-    });
-    try std.Io.Dir.cwd().deleteFile(testing.io, checkout.args_log);
-    _ = try env.run(.{ .verbose = true });
-    try testing.expectEqualStrings(
-        try std.fmt.allocPrint(env.arena(), "{s}\t--dev\t--source\t{s}\t--prefix\t{s}\t--no-link\t--no-sdk\t--verbose\t\n", .{ script, checkout.dir, env.prefix }),
-        checkout.argsLog(&env),
-    );
-
-    try std.Io.Dir.cwd().deleteFile(testing.io, checkout.args_log);
-    _ = try env.run(.{});
-    try testing.expect(std.mem.endsWith(u8, checkout.argsLog(&env), "--no-link\t--no-sdk\t\n"));
-    try testing.expect(std.mem.indexOf(u8, checkout.argsLog(&env), "--help") == null);
-}
-
-test "update: a development install whose checkout is gone, or on Windows, is refused" {
-    var env: Env = undefined;
-    try env.init();
-    defer env.deinit();
-    const gone = try std.fs.path.join(env.arena(), &.{ env.root, "removed-worktree" });
-    try env.installDirect(.{ .version = "1.0.1-dev" }, try release_source.parseCheckout(env.arena(), gone));
-    if (is_windows) {
-        try testing.expectError(error.CheckoutUnsupportedOnWindows, env.run(.{}));
-        return;
-    }
-    try testing.expectError(error.CheckoutMissing, env.run(.{}));
-    try testing.expect(std.mem.indexOf(u8, env.log.written(), gone) != null);
-}
-
-test "update: a stable release installed by hand over a development install updates from releases, not its checkout" {
-    if (is_windows) return error.SkipZigTest;
-    var env: Env = undefined;
-    try env.init();
-    defer env.deinit();
-    const checkout = try Checkout.create(&env, "1.0.1-dev");
-    try checkout.installed(&env, try checkout.head(&env), false, "1.0.1-dev+abc");
-    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(env.arena(), &.{ checkout.dir, "build.zig" }), .data = "// moved\n" });
-    try checkout.commitAll(&env);
-    const before = try env.run(.{ .check = true });
-    try testing.expectEqual(update.SourceKind.checkout, before.source);
-    try testing.expectEqual(update.Action.rebuild, before.action);
-
-    try env.installDirect(.{ .version = "1.0.1" }, null);
-    try testing.expect((try install.measure(env.arena(), testing.io, env.prefix)).record.update_source == .default_release);
-
-    const curl = try env.curlStandIn();
-    try testing.expectError(error.NoLatestTag, env.run(.{ .check = true, .curl = curl }));
-    try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.default_release_base ++ "/latest\n") != null);
-    try testing.expectEqualStrings("", checkout.argsLog(&env));
-
-    try env.publish(.{ .version = "1.0.2" }, false);
-    try env.setLatest("1.0.2");
-    const after = try env.run(.{ .check = true, .release_base = try env.base() });
-    try testing.expectEqual(update.SourceKind.release, after.source);
-    try testing.expectEqual(update.Action.upgrade, after.action);
-    try testing.expect(std.mem.indexOf(u8, try jsonOf(&env, after), "\"source\":\"release\"") != null);
-    try testing.expectEqualStrings("", checkout.argsLog(&env));
-
-    try env.installDirect(.{ .version = "1.0.1" }, try release_source.parseCheckout(env.arena(), checkout.dir));
-    try testing.expect((try install.measure(env.arena(), testing.io, env.prefix)).record.update_source.eql(try release_source.parseCheckout(env.arena(), checkout.dir)));
-    const dev_again = try env.run(.{ .check = true, .allow_downgrade = true });
-    try testing.expectEqual(update.SourceKind.checkout, dev_again.source);
-    try testing.expectEqual(update.Action.rebuild, dev_again.action);
-}
-
-test "update: a CloudBase install moves to the version latest.txt names and to a --version, never asking for /latest" {
-    var env: Env = undefined;
-    try env.init();
-    defer env.deinit();
-    const cloudbase = try env.cloudBaseSource();
-    try env.installDirect(.{ .version = "1.0.0" }, cloudbase);
+    env.default_base = try env.cloudBase();
+    try env.installDirect(.{ .version = "1.0.0" }, null);
     try env.publishCloudBase(.{ .version = "1.1.0" });
     try env.publishCloudBase(.{ .version = "1.2.0" });
     try env.setLatestManifest("1.1.0");
@@ -1186,11 +1092,11 @@ test "update: a CloudBase install moves to the version latest.txt names and to a
     try testing.expectEqualStrings(try env.cloudBase(), latest.origin);
     try testing.expect(env.mirror.requested("/files/v1.1.0/metacodes-1.1.0-SHA256SUMS"));
     try testing.expect(env.mirror.requested(try std.fmt.allocPrint(env.arena(), "/files/v1.1.0/metacodes-1.1.0-{s}{s}", .{ update.hostTargetId(), EXT })));
-    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade", "--release-base", try env.cloudBase() });
+    try expectLine(env.probeLog(), &.{ "install", "--prefix", env.prefix, "--upgrade" });
     const measured = try install.measure(env.arena(), testing.io, env.prefix);
     try testing.expect(measured.intact());
     try testing.expectEqualStrings("1.1.0", measured.manifest.?.release.version);
-    try testing.expect(measured.record.update_source.eql(cloudbase));
+    try testing.expect(measured.record.update_source == .default_release);
 
     env.mirror.clearRequests();
     const pinned = try env.run(.{ .version = "1.2.0" });
@@ -1206,7 +1112,7 @@ test "update: a CloudBase install moves to the version latest.txt names and to a
     try testing.expect(!env.mirror.requested("/download/"));
 }
 
-test "update: --release-base names CloudBase over a releases-page source, and the record keeps it" {
+test "update: --release-base names CloudBase over a releases-page default, and nothing is recorded" {
     var env: Env = undefined;
     try env.init();
     defer env.deinit();
@@ -1217,8 +1123,9 @@ test "update: --release-base names CloudBase over a releases-page source, and th
     const outcome = try env.run(.{ .release_base = try std.fmt.allocPrint(env.arena(), "{s}/", .{try env.cloudBase()}) });
     try testing.expectEqual(update.Action.upgrade, outcome.action);
     try testing.expect(!env.mirror.requested("/latest"));
-    try testing.expect((try install.measure(env.arena(), testing.io, env.prefix)).record.update_source.eql(try env.cloudBaseSource()));
+    try testing.expect(std.mem.indexOf(u8, try env.recordText(), "update_source") == null);
 
+    env.default_base = try env.cloudBase();
     try env.mirror.route(.{ .path = "/cb/latest.txt", .body = "format=1\nversion=1.2.0\n" });
     env.mirror.clearRequests();
     env.clearProbeLog();
@@ -1227,27 +1134,24 @@ test "update: --release-base names CloudBase over a releases-page source, and th
     try testing.expectEqualStrings("", env.probeLog());
 }
 
-test "update: a record without update_source, as a fresh install leaves it, asks GitHub's /latest; a CloudBase record asks CloudBase's latest.txt" {
+test "update: a fresh install and a legacy GitHub record both read the default base's latest.txt, never /latest or GitHub" {
     var env: Env = undefined;
     try env.init();
     defer env.deinit();
     try env.installDirect(.{ .version = "1.0.0" }, null);
-    const record_path = try std.fs.path.join(env.arena(), &.{ env.prefix, "etc", "metacodes", "install.json" });
-    const record = try std.Io.Dir.cwd().readFileAlloc(testing.io, record_path, env.arena(), .limited(1 << 16));
-    try testing.expect(std.mem.indexOf(u8, record, "update_source") == null);
-    try testing.expect(std.mem.indexOf(u8, record, "metask-ai.com") == null);
+    try testing.expect(std.mem.indexOf(u8, try env.recordText(), "update_source") == null);
     const curl = try env.curlStandIn();
+    env.default_base = release_source.cloudbase_release_base;
 
-    try testing.expectError(error.NoLatestTag, env.run(.{ .curl = curl }));
-    try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.default_release_base ++ "/latest\n") != null);
-    try testing.expect(std.mem.indexOf(u8, env.probeLog(), "latest.txt") == null);
-    try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.cloudbase_release_base) == null);
-
-    try env.installDirect(.{ .version = "1.0.0" }, try release_source.parseBase(env.arena(), release_source.cloudbase_release_base));
-    env.clearProbeLog();
     try testing.expectError(error.MalformedLatestManifest, env.run(.{ .curl = curl }));
     try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.cloudbase_release_base ++ "/latest.txt\n") != null);
     try testing.expect(std.mem.indexOf(u8, env.probeLog(), "/latest\n") == null);
+
+    try env.setRecordSource("{\"kind\": \"release\", \"base\": \"https://github.com/metask-ai/metacodes/releases\"}");
+    env.clearProbeLog();
+    try testing.expectError(error.MalformedLatestManifest, env.run(.{ .curl = curl }));
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), release_source.cloudbase_release_base ++ "/latest.txt\n") != null);
+    try testing.expect(std.mem.indexOf(u8, env.probeLog(), "github.com") == null);
     try testing.expectEqual(@as(usize, 0), env.mirror.requestCount());
 }
 
@@ -1255,7 +1159,8 @@ test "update: with --version, an install that is up to date, a refused downgrade
     var env: Env = undefined;
     try env.init();
     defer env.deinit();
-    try env.installDirect(.{ .version = "1.0.0" }, try release_source.parseBase(env.arena(), release_source.cloudbase_release_base));
+    env.default_base = release_source.cloudbase_release_base;
+    try env.installDirect(.{ .version = "1.0.0" }, null);
     const curl = try env.curlStandIn();
     platform.paths.setEnv(CURL_EXIT_ENV, "7");
     env.clearProbeLog();
@@ -1283,8 +1188,8 @@ test "update: a mirror that answers a missing file with 200 and its fallback pag
     var env: Env = undefined;
     try env.init();
     defer env.deinit();
-    const cloudbase = try env.cloudBaseSource();
-    try env.installDirect(.{ .version = "1.0.0" }, cloudbase);
+    env.default_base = try env.cloudBase();
+    try env.installDirect(.{ .version = "1.0.0" }, null);
     env.mirror.fallback_page = fallback_page;
 
     try testing.expectError(error.NoLatestTag, env.run(.{}));
@@ -1315,7 +1220,7 @@ test "update: a mirror that answers a missing file with 200 and its fallback pag
     const measured = try install.measure(env.arena(), testing.io, env.prefix);
     try testing.expect(measured.intact());
     try testing.expectEqualStrings("1.0.0", measured.record.version);
-    try testing.expect(measured.record.update_source.eql(cloudbase));
+    try testing.expect(measured.record.update_source == .default_release);
     try env.noStaging();
 }
 
@@ -1461,6 +1366,73 @@ test "update: the real installer names every option update passes to a release u
     defer testing.allocator.free(help.stdout);
     defer testing.allocator.free(help.stderr);
     try testing.expect(std.mem.indexOf(u8, help.stdout, "  update") != null);
+}
+
+fn reuseInstall(env: *Env, home: []const u8, prefix: []const u8) ![]const u8 {
+    const a = env.arena();
+    const unit = try env.stage(.{ .version = "1.0.0" });
+    var log: std.Io.Writer.Allocating = .init(a);
+    _ = try install.run(a, testing.io, unit.dir, .{ .prefix = prefix, .self_check = false, .home = home }, &log.writer);
+    _ = try install.run(a, testing.io, unit.dir, .{ .prefix = prefix, .shared_state = true, .self_check = false, .home = home }, &log.writer);
+    return log.written();
+}
+
+test "install: a home state root with a sign-in and settings from earlier is named as reused when the install takes it over" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    const shared = try std.fs.path.join(a, &.{ home, ".metacodes" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, shared);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ shared, "auth.json" }), .data = "{}\n" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ shared, "config.json" }), .data = "{}\n" });
+
+    const log = try reuseInstall(&env, home, env.prefix);
+    try testing.expect(std.mem.indexOf(u8, log, "using the settings and sign-in already in ") != null);
+    try testing.expect(std.mem.indexOf(u8, log, try std.fmt.allocPrint(a, "already in {s} (", .{shared})) != null);
+    try testing.expect(std.mem.indexOf(u8, log, "auth.json") != null);
+    try testing.expect(std.mem.indexOf(u8, log, "config.json") != null);
+    try testing.expect(std.mem.indexOf(u8, log, "which this install did not write") != null);
+    try testing.expect(std.mem.indexOf(u8, log, try std.fmt.allocPrint(a, "--state-dir {s}\n", .{try std.fs.path.join(a, &.{ env.prefix, "state" })})) != null);
+    try testing.expectEqualStrings(shared, (try install.readRecord(a, testing.io, env.prefix)).state_root);
+}
+
+test "install: a clean home state root is taken over without a reuse notice" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    const shared = try std.fs.path.join(a, &.{ home, ".metacodes" });
+
+    const log = try reuseInstall(&env, home, env.prefix);
+    try testing.expect(std.mem.indexOf(u8, log, "already in ") == null);
+    try testing.expect(std.mem.indexOf(u8, log, "--state-dir") == null);
+    try testing.expectEqualStrings(shared, (try install.readRecord(a, testing.io, env.prefix)).state_root);
+}
+
+test "install: a rerun that finds an interrupted move's files in the shared root names only the entries this install did not move" {
+    var env: Env = undefined;
+    try env.init();
+    defer env.deinit();
+    const a = env.arena();
+    const home = try std.fs.path.join(a, &.{ env.root, "home" });
+    const shared = try std.fs.path.join(a, &.{ home, ".metacodes" });
+    const legacy = try std.fs.path.join(a, &.{ env.prefix, "state" });
+    try std.Io.Dir.cwd().createDirPath(testing.io, shared);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ shared, "auth.json" }), .data = "{}\n" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ shared, "config.json" }), .data = "{}\n" });
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ shared, ".metacodes-migration" }), .data = try std.fmt.allocPrint(a, "{s}\nconfig.json\n", .{legacy}) });
+
+    const unit = try env.stage(.{ .version = "1.0.0" });
+    var first: std.Io.Writer.Allocating = .init(a);
+    _ = try install.run(a, testing.io, unit.dir, .{ .prefix = env.prefix, .self_check = false, .home = home }, &first.writer);
+    var log: std.Io.Writer.Allocating = .init(a);
+    _ = try install.run(a, testing.io, unit.dir, .{ .prefix = env.prefix, .shared_state = true, .self_check = false, .home = home }, &log.writer);
+    try testing.expectEqualStrings(try std.fmt.allocPrint(a, "using the settings and sign-in already in {s} (auth.json), which this install did not write. To start over, move that folder aside and run the installer again. To keep this install's own state instead, run it again with --state-dir {s}\n", .{ shared, legacy }), log.written());
+    try testing.expectEqualStrings(shared, (try install.readRecord(a, testing.io, env.prefix)).state_root);
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(testing.io, try std.fs.path.join(a, &.{ shared, ".metacodes-migration" }), .{}));
 }
 
 test "uninstall: removes its own install, launcher and inside state root" {

@@ -20,6 +20,7 @@ pub const Outputs = struct {
     terminal_io_test_cmd: *std.Build.Step.Run,
     scrollback_test_cmd: *std.Build.Step.Run,
     builtin_egress_test_cmd: *std.Build.Step.Run,
+    terminal_automation_test_cmd: *std.Build.Step.Run,
     http_answer_test_cmd: *std.Build.Step.Run,
     keep_server_open_test_cmd: *std.Build.Step.Run,
     tty_kernel_equivalents_test_cmd: *std.Build.Step.Run,
@@ -95,6 +96,16 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     const builtin_egress_test_step = b.step("test:builtin-egress", "Test that no default-on built-in destination is cleartext to a public host");
     builtin_egress_test_step.dependOn(&builtin_egress_test_cmd.step);
     units_test_step.dependOn(&builtin_egress_test_cmd.step);
+    const terminal_automation_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_terminal_automation_discipline",
+        "-v",
+    });
+    const terminal_automation_test_step = b.step("test:terminal-automation", "Test that no test names the real Terminal automation programs (/usr/bin/osascript, /usr/bin/open)");
+    terminal_automation_test_step.dependOn(&terminal_automation_test_cmd.step);
+    units_test_step.dependOn(&terminal_automation_test_cmd.step);
     const http_answer_test_cmd = b.addSystemCommand(&.{
         if (@import("builtin").os.tag == .windows) "python" else "python3",
         "-m",
@@ -267,6 +278,16 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
     const npm_publish_test_step = b.step("test:npm-publish", "Test staging and publishing the npm packages");
     npm_publish_test_step.dependOn(&npm_publish_test_cmd.step);
     units_test_step.dependOn(&npm_publish_test_cmd.step);
+    const cdn_publish_test_cmd = b.addSystemCommand(&.{
+        if (@import("builtin").os.tag == .windows) "python" else "python3",
+        "-m",
+        "unittest",
+        "scripts.tests.test_cdn_publish",
+        "-v",
+    });
+    const cdn_publish_test_step = b.step("test:cdn-publish", "Test staging and publishing the CDN bundle against loopback stand-ins");
+    cdn_publish_test_step.dependOn(&cdn_publish_test_cmd.step);
+    units_test_step.dependOn(&cdn_publish_test_cmd.step);
     // The rule-control sensors read source text, so moving the code a sensor
     // reads turns its rule red without failing any product test. Only the
     // dispatch-only rule-control workflow ran them, and three drifted
@@ -289,6 +310,7 @@ pub fn add(b: *std.Build, inputs: Inputs) Outputs {
         .terminal_io_test_cmd = terminal_io_test_cmd,
         .scrollback_test_cmd = scrollback_test_cmd,
         .builtin_egress_test_cmd = builtin_egress_test_cmd,
+        .terminal_automation_test_cmd = terminal_automation_test_cmd,
         .http_answer_test_cmd = http_answer_test_cmd,
         .keep_server_open_test_cmd = keep_server_open_test_cmd,
         .tty_kernel_equivalents_test_cmd = tty_kernel_equivalents_test_cmd,

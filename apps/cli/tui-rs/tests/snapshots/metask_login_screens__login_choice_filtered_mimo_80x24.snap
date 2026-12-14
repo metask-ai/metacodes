@@ -1,0 +1,28 @@
+---
+source: tests/metask_login_screens.rs
+expression: rendered
+---
+"╭─ metacodes v0.0.0-test ─────────────────────────────────────────────────────╮ "
+"│  fake-model · scripted kernel                                               │ "
+"│  /work/project                                                              │ "
+"╰─────────────────────────────────────────────────────────────────────────────╯ "
+"                                                                                "
+"❯ /login metask                                                                 "
+"                                                                                "
+"  Sign in to Metask                                                             "
+"  Search: mimo                                                        2 matches "
+"  ───────────────────────────────────────────────────────────────────────────── "
+"  >  mimo-v2.6-pro      262K                                                    "
+"     mimo-v2.6-flash    262K                                                    "
+"  ───────────────────────────────────────────────────────────────────────────── "
+"  Thinking  ◀   ◉──────────────○  ▶                                             "
+"              [off]           on                                                "
+"            No reasoning; fastest replies, lowest cost · model default          "
+"  ↑/↓ navigate · ←/→ effort · enter select · esc clear                      1/2 "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

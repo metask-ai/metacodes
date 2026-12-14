@@ -59,6 +59,7 @@ METACODES_LAUNCHER = """#!/usr/bin/env node
 'use strict';
 
 const { spawn } = require('node:child_process');
+const os = require('node:os');
 const path = require('node:path');
 
 const name = `@metask-labs/metacodes-${process.platform}-${process.arch}`;
@@ -70,19 +71,26 @@ try {
   process.exit(1);
 }
 const executable = path.join(root, 'unit', 'bin', process.platform === 'win32' ? 'metacodes.exe' : 'metacodes');
-const child = spawn(executable, process.argv.slice(2), { stdio: 'inherit' });
+let requested = null;
 for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
-  process.on(signal, () => child.kill(signal));
+  process.on(signal, () => {
+    requested ??= signal;
+    child.kill(signal);
+  });
 }
+const child = spawn(executable, process.argv.slice(2), { stdio: 'inherit' });
 child.on('error', (error) => {
   console.error(`metacodes: cannot start ${executable}: ${error.message}`);
   process.exit(1);
 });
 child.on('exit', (code, signal) => {
-  if (signal) {
+  if (signal && requested === null) {
     process.removeAllListeners(signal);
     process.kill(process.pid, signal);
     return;
+  }
+  if (signal) {
+    process.exit(128 + os.constants.signals[signal]);
   }
   process.exit(code === null ? 1 : code);
 });

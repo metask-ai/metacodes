@@ -1,4 +1,4 @@
-agentcore.h sha256 1a3dacc349e1e57478cd6812e7a63d0b83e593f9cacfeb6eae8ea2d95955d285
+agentcore.h sha256 c9b6c4a09cc2b7f24c4f37b1d340f5159abfcea35f630d50ce2197c0403b0229
 
 opaque metask_agentcore_runtime
 
@@ -830,13 +830,14 @@ struct metask_agentcore_kg_api_v1 size 32 align 8
     16   8 plan_view: metask_agentcore_auth_logout_fn_v1
     24   8 sync: metask_agentcore_auth_logout_fn_v1
 
-struct metask_agentcore_teamwork_api_v1 size 40 align 8
+struct metask_agentcore_teamwork_api_v1 size 48 align 8
      0   4 struct_size: u32
      4   4 reserved0: u32
      8   8 snapshot: metask_agentcore_auth_logout_fn_v1
     16   8 prepare: metask_agentcore_session_json_request_fn_v1
     24   8 interview: metask_agentcore_session_json_request_fn_v1
     32   8 start: metask_agentcore_session_json_request_fn_v1
+    40   8 abort_interview: metask_agentcore_session_json_request_fn_v1
 
 struct metask_agentcore_api_v1 size 144 align 8
      0   4 struct_size: u32
@@ -874,7 +875,7 @@ fn metask_agentcore_owned_bytes_v1_release: fn ([*c]const metask_agentcore_api_v
 const METASK_AGENTCORE_H: *const [0]u8
 const METASK_AGENTCORE_ABI_V1 = 1
 const METASK_AGENTCORE_ABI_V1_EXTENSIONS = 65537
-const METASK_AGENTCORE_ABI_REVISION = 34
+const METASK_AGENTCORE_ABI_REVISION = 35
 const METASK_AGENTCORE_STATUS_OK = 0
 const METASK_AGENTCORE_STATUS_INVALID_ARGUMENT = 1
 const METASK_AGENTCORE_STATUS_OUT_OF_MEMORY = 2

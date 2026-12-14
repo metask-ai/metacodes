@@ -2558,6 +2558,7 @@ pub fn build(b: *std.Build) void {
     const terminal_io_test_cmd = checks_outputs.terminal_io_test_cmd;
     const scrollback_test_cmd = checks_outputs.scrollback_test_cmd;
     const builtin_egress_test_cmd = checks_outputs.builtin_egress_test_cmd;
+    const terminal_automation_test_cmd = checks_outputs.terminal_automation_test_cmd;
     const http_answer_test_cmd = checks_outputs.http_answer_test_cmd;
     const keep_server_open_test_cmd = checks_outputs.keep_server_open_test_cmd;
     const tty_kernel_equivalents_test_cmd = checks_outputs.tty_kernel_equivalents_test_cmd;
@@ -2602,6 +2603,7 @@ pub fn build(b: *std.Build) void {
     gate_static_step.dependOn(&terminal_io_test_cmd.step);
     gate_static_step.dependOn(&scrollback_test_cmd.step);
     gate_static_step.dependOn(&builtin_egress_test_cmd.step);
+    gate_static_step.dependOn(&terminal_automation_test_cmd.step);
     gate_static_step.dependOn(&http_answer_test_cmd.step);
     gate_static_step.dependOn(&keep_server_open_test_cmd.step);
     gate_static_step.dependOn(&tty_kernel_equivalents_test_cmd.step);

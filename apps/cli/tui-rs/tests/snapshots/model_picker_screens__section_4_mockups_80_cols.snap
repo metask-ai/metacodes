@@ -1,0 +1,128 @@
+---
+source: tests/model_picker_screens.rs
+expression: all_80
+---
+=== 4.1 Levels (80 cols) ===
+┌────────────────────────────────────────────────────────────────────────────────┐
+│  Model                        apply to  [this session]  from now on  this turn │
+│  Search: Type to filter…                                                       │
+│  ───────────────────────────────────────────────────────────────────────────── │
+│  metask                                                                        │
+│  >* HY-4 Flash               200K                                              │
+│   *   ├ cn                                                                     │
+│       └ global                                                                 │
+│     通义千问 Qwen 3.5 Max      1M                                              │
+│     MiMo V2.6 Pro            262K                                              │
+│     Gemini 3.8 Flash           1M                                              │
+│  openrouter                                                                    │
+│     DeepSeek V4.1 Flash        1M                                              │
+│     Claude Sonnet 4.6        200K                                              │
+│  ───────────────────────────────────────────────────────────────────────────── │
+│  Effort    ◀   ●━━━━━━━━━━●━━━━━━━━━━━◉   ▶                                    │
+│               off        low       [high]                                      │
+│            Deep reasoning for multi-step problems · model default              │
+│  ↑/↓ navigate · ←/→ effort · enter select · tab scope · esc cancel         1/9 │
+└────────────────────────────────────────────────────────────────────────────────┘
+
+=== 4.1 8-Slot Stress (80 cols) ===
+┌────────────────────────────────────────────────────────────────────────────────┐
+│  Model                        apply to  [this session]  from now on  this turn │
+│  Search: Type to filter…                                                       │
+│  ───────────────────────────────────────────────────────────────────────────── │
+│  metask                                                                        │
+│     HY-4 Flash               200K                                              │
+│  >* 通义千问 Qwen 3.5 Max      1M                                              │
+│     MiMo V2.6 Pro            262K                                              │
+│     Gemini 3.8 Flash           1M                                              │
+│  openrouter                                                                    │
+│     DeepSeek V4.1 Flash        1M                                              │
+│     Claude Sonnet 4.6        200K                                              │
+│  ───────────────────────────────────────────────────────────────────────────── │
+│  Effort    ◀     ●━━━━━━━●━━━━━━━●━━━━━━━◉───────○───────○──────○──────○   ▶   │
+│               default   off   minimal  [low]  medium   high   xhigh   max      │
+│            Light reasoning for everyday questions                              │
+│  ↑/↓ navigate · ←/→ effort · enter select · tab scope · esc cancel         2/6 │
+└────────────────────────────────────────────────────────────────────────────────┘
+
+=== 4.2 Off/On Switch (80 cols) ===
+┌────────────────────────────────────────────────────────────────────────────────┐
+│  Model                        apply to  [this session]  from now on  this turn │
+│  Search: Type to filter…                                                       │
+│  ───────────────────────────────────────────────────────────────────────────── │
+│  metask                                                                        │
+│     HY-4 Flash               200K                                              │
+│     通义千问 Qwen 3.5 Max      1M                                              │
+│  >* MiMo V2.6 Pro            262K                                              │
+│     Gemini 3.8 Flash           1M                                              │
+│  openrouter                                                                    │
+│     DeepSeek V4.1 Flash        1M                                              │
+│     Claude Sonnet 4.6        200K                                              │
+│  ───────────────────────────────────────────────────────────────────────────── │
+│  Thinking  ◀   ●━━━━━━━━━━━━━━◉  ▶                                             │
+│               off           [on]                                               │
+│            Enable thinking before answering                                    │
+│  ↑/↓ navigate · ←/→ effort · enter select · tab scope · esc cancel         3/6 │
+└────────────────────────────────────────────────────────────────────────────────┘
+
+=== 4.3 No Options + Replying (80 cols) ===
+┌────────────────────────────────────────────────────────────────────────────────┐
+│  Model                        apply to  this session  [from now on]  this turn │
+│  Search: gemini                                                        1 match │
+│  ───────────────────────────────────────────────────────────────────────────── │
+│  metask                                                                        │
+│  >* Gemini 3.8 Flash      1M                                                   │
+│  ───────────────────────────────────────────────────────────────────────────── │
+│  Effort    not adjustable                                                      │
+│  ↑/↓ navigate · enter select · tab scope · esc clear                       1/1 │
+│  a change takes effect on the next turn                                        │
+└────────────────────────────────────────────────────────────────────────────────┘
+
+=== 4.4 No Matches (80 cols) ===
+┌────────────────────────────────────────────────────────────────────────────────┐
+│  Model                        apply to  [this session]  from now on  this turn │
+│  Search: qwen-99                                                     0 matches │
+│  ───────────────────────────────────────────────────────────────────────────── │
+│  no model matches the filter                                                   │
+│  ───────────────────────────────────────────────────────────────────────────── │
+│  ctrl+r refresh · esc clear                                                    │
+└────────────────────────────────────────────────────────────────────────────────┘
+
+=== 4.5 Loading (80 cols) ===
+┌────────────────────────────────────────────────────────────────────────────────┐
+│  Model (loading)                                                               │
+│  Search: Type to filter…                                                       │
+│  ───────────────────────────────────────────────────────────────────────────── │
+│  loading models…                                                               │
+│  ───────────────────────────────────────────────────────────────────────────── │
+│  esc cancel                                                                    │
+└────────────────────────────────────────────────────────────────────────────────┘
+
+=== 4.5 Failed (80 cols) ===
+┌────────────────────────────────────────────────────────────────────────────────┐
+│  Model (catalog unavailable)                                                   │
+│  the model list could not be read                                              │
+│  CoreError: offline                                                            │
+│  ctrl+r retry · esc cancel                                                     │
+└────────────────────────────────────────────────────────────────────────────────┘
+
+=== Monochrome (80 cols) ===
+┌────────────────────────────────────────────────────────────────────────────────┐
+│  Model                        apply to  [this session]  from now on  this turn │
+│  Search: Type to filter...                                                     │
+│  ----------------------------------------------------------------------------- │
+│  metask                                                                        │
+│  >* HY-4 Flash               200K                                              │
+│   *   + cn                                                                     │
+│       \ global                                                                 │
+│     通义千问 Qwen 3.5 Max      1M                                              │
+│     MiMo V2.6 Pro            262K                                              │
+│     Gemini 3.8 Flash           1M                                              │
+│  openrouter                                                                    │
+│     DeepSeek V4.1 Flash        1M                                              │
+│     Claude Sonnet 4.6        200K                                              │
+│  ----------------------------------------------------------------------------- │
+│  Effort    <   *==========*===========@   >                                    │
+│               off        low       [high]                                      │
+│            Deep reasoning for multi-step problems | model default              │
+│  ^/v navigate | </> effort | enter select | tab scope | esc cancel         1/9 │
+└────────────────────────────────────────────────────────────────────────────────┘

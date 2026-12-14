@@ -2,16 +2,14 @@ use ratatui::style::Style;
 use ratatui::text::Line;
 
 use super::login::pasted;
-use super::pane::Columns;
+use super::model_picker;
 use super::pane::Pane;
-use super::pane::Row;
 use super::theme;
 use crate::app::metask::KEPT_LABELS;
 use crate::app::metask::KeptBox;
 use crate::app::metask::MetaskDialog;
 use crate::app::metask::Stage;
 use crate::app::metask::Standing;
-use crate::app::metask::effort_label;
 
 pub fn kept_lines(k: &KeptBox, cols: u16) -> Vec<Line<'static>> {
     let mut p = Pane::new(cols as usize);
@@ -42,10 +40,23 @@ pub fn kept_lines(k: &KeptBox, cols: u16) -> Vec<Line<'static>> {
     p.lines
 }
 
-pub fn lines(d: &MetaskDialog, cols: u16, rows: u16) -> Vec<Line<'static>> {
+const TITLE: &str = "Sign in to Metask";
+
+pub fn lines(d: &MetaskDialog, cols: u16) -> Vec<Line<'static>> {
+    lines_for(d, cols, true)
+}
+
+pub fn lines_for(d: &MetaskDialog, cols: u16, unicode: bool) -> Vec<Line<'static>> {
+    if d.stage == Stage::ChooseModel {
+        return model_picker::lines_with(
+            &d.picker,
+            cols,
+            model_picker::Options::login(TITLE, unicode),
+        );
+    }
     let mut p = Pane::new(cols as usize);
     p.rule();
-    p.title("Sign in to Metask");
+    p.title(TITLE);
     p.blank();
     match d.stage {
         Stage::ChooseWay => {
@@ -98,7 +109,7 @@ pub fn lines(d: &MetaskDialog, cols: u16, rows: u16) -> Vec<Line<'static>> {
             }
             p.footer("Esc to cancel");
         }
-        Stage::ChooseModel | Stage::ChooseEffort => choices(&mut p, d, rows),
+        Stage::ChooseModel => {}
         Stage::Failed => {
             p.line(theme::danger(), &format!("Sign-in failed: {}", d.failure));
             p.blank();
@@ -108,6 +119,13 @@ pub fn lines(d: &MetaskDialog, cols: u16, rows: u16) -> Vec<Line<'static>> {
         }
     }
     p.lines
+}
+
+pub fn cursor_pos_for(d: &MetaskDialog, cols: u16, unicode: bool) -> Option<(u16, u16)> {
+    if d.stage == Stage::ChooseModel {
+        return model_picker::cursor_pos_for(&d.picker, cols, unicode);
+    }
+    None
 }
 
 fn transcript(p: &mut Pane, text: &str) {
@@ -122,61 +140,4 @@ fn transcript(p: &mut Pane, text: &str) {
         }
         p.linked_text(Style::default(), line);
     }
-}
-
-fn choices(p: &mut Pane, d: &MetaskDialog, rows: u16) {
-    let count = d.choice_count();
-    p.text(if d.stage == Stage::ChooseModel {
-        "Select a model:"
-    } else {
-        "Select a reasoning level:"
-    });
-    p.blank();
-    let window = (rows as usize).saturating_sub(10).max(3);
-    let first = if d.sel >= window {
-        d.sel + 1 - window
-    } else {
-        0
-    };
-    let last = count.min(first + window);
-    if first > 0 {
-        p.dim(&format!("  ↑ {first} more"));
-    }
-    let vocabulary = d
-        .chosen_model()
-        .map(|m| m.vocabulary.as_str())
-        .unwrap_or("neutral");
-    let rows: Vec<Row> = (0..count)
-        .map(|i| {
-            let (label, detail) = if d.stage == Stage::ChooseModel {
-                let model = &d.models[i];
-                let detail = model
-                    .max_input_tokens
-                    .map(super::model_picker::compact_tokens)
-                    .unwrap_or_default();
-                (model.id.clone(), detail)
-            } else {
-                (effort_label(vocabulary, &d.efforts()[i]), String::new())
-            };
-            Row {
-                number: i + 1,
-                selected: i == d.sel,
-                label,
-                detail,
-            }
-        })
-        .collect();
-    let columns = Columns::of(&rows);
-    for row in &rows[first..last] {
-        p.row(row, &columns);
-    }
-    if last < count {
-        p.dim(&format!("  ↓ {} more", count - last));
-    }
-    p.blank();
-    p.footer(if count > 9 {
-        "↑/↓ or type its number to select · Enter to choose · Esc to cancel"
-    } else {
-        "↑/↓ to select · Enter to choose · Esc to cancel"
-    });
 }

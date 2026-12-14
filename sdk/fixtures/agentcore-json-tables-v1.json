@@ -537,6 +537,7 @@
     ]
   },
   "jobs_list": {
+    "teamwork": { "pending_run_id": null, "runs": [] },
     "revision": 5566794201230093,
     "changed": true,
     "shell": [
@@ -814,6 +815,7 @@
     "outcome": "drafted",
     "proposal": "Create feature.txt.\n\n## Acceptance checks\n\ntest -f feature.txt\n"
   },
+  "teamwork_abort_interview": {},
   "teamwork_start": {
     "run_id": "01jf0000000000000000000000",
     "outcome": "started"

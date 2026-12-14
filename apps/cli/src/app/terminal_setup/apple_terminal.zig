@@ -37,6 +37,11 @@ const defaults = "/usr/bin/defaults";
 /// Shift+Return in `keyMapBoundKeys`.
 pub const shift_return = "$000D";
 
+pub const Automation = struct {
+    osascript: []const u8,
+    open: []const u8,
+};
+
 /// Where the preferences and the built-in key map come from. Tests point both
 /// at temporary files; the real ones are the defaults.
 pub const Store = struct {
@@ -44,6 +49,7 @@ pub const Store = struct {
     domain: []const u8 = default_domain,
     /// The Terminal.app bundle, whose `keyMappings.plist` is the built-in map.
     app: []const u8 = default_app,
+    automation: ?Automation = null,
 };
 
 pub const Error = error{ OutOfMemory, ToolFailed, NoBuiltInMap };
@@ -172,13 +178,13 @@ pub const Prefs = struct {
     }
 
     /// plutil's name for the value's type ("dictionary", "string", …), or null.
-    fn typeOf(self: *const Prefs, keypath: []const u8) Error!?[]const u8 {
+    pub fn typeOf(self: *const Prefs, keypath: []const u8) Error!?[]const u8 {
         const r = try run(self.arena, &.{ plutil, "-type", keypath, self.path });
         return if (r.ok) std.mem.trimEnd(u8, r.out, "\n") else null;
     }
 
     /// A string value as stored, or null when there is none.
-    fn string(self: *const Prefs, keypath: []const u8) Error!?[]const u8 {
+    pub fn string(self: *const Prefs, keypath: []const u8) Error!?[]const u8 {
         const kind = try self.typeOf(keypath) orelse return null;
         if (!std.mem.eql(u8, kind, "string")) return null;
         const r = try must(self.arena, &.{ plutil, "-extract", keypath, "raw", "-o", "-", self.path });
@@ -191,7 +197,7 @@ pub const Prefs = struct {
     /// macOS 15's `plutil -extract … json` refuses when anything anywhere in
     /// the file has no JSON form (Terminal's colours and fonts are data), so
     /// the value is extracted as XML into a file of its own and converted there.
-    fn json(self: *const Prefs, keypath: []const u8) Error!?[]const u8 {
+    pub fn json(self: *const Prefs, keypath: []const u8) Error!?[]const u8 {
         const part = try std.fmt.allocPrint(self.arena, "{s}.part.plist", .{self.path});
         defer files.remove(part);
         if (!(try run(self.arena, &.{ plutil, "-extract", keypath, "xml1", "-o", part, self.path })).ok) return null;
@@ -199,14 +205,33 @@ pub const Prefs = struct {
         return if (r.ok) r.out else null;
     }
 
-    fn edit(self: *const Prefs, argv: []const []const u8) Error!void {
+    pub fn extractXml(self: *const Prefs, keypath: []const u8, out: []const u8) Error!bool {
+        return (try run(self.arena, &.{ plutil, "-extract", keypath, "xml1", "-o", out, self.path })).ok;
+    }
+
+    pub fn edit(self: *const Prefs, argv: []const []const u8) Error!void {
         if (!(try must(self.arena, argv)).ok) return error.ToolFailed;
     }
 };
 
-fn profileKeypath(arena: std.mem.Allocator, profile: []const u8, tail: []const u8) error{OutOfMemory}!?[]const u8 {
+pub fn profileKeypath(arena: std.mem.Allocator, profile: []const u8, tail: []const u8) error{OutOfMemory}!?[]const u8 {
     const component = try keypathComponent(arena, profile) orelse return null;
     return try std.fmt.allocPrint(arena, "Window Settings.{s}{s}", .{ component, tail });
+}
+
+pub fn plutilOut(arena: std.mem.Allocator, args: []const []const u8) Error!?[]const u8 {
+    const argv = try arena.alloc([]const u8, args.len + 1);
+    argv[0] = plutil;
+    @memcpy(argv[1..], args);
+    const r = try run(arena, argv);
+    return if (r.ok) std.mem.trimEnd(u8, r.out, "\n") else null;
+}
+
+pub fn plutilEdit(arena: std.mem.Allocator, args: []const []const u8) Error!void {
+    const argv = try arena.alloc([]const u8, args.len + 1);
+    argv[0] = plutil;
+    @memcpy(argv[1..], args);
+    if (!(try must(arena, argv)).ok) return error.ToolFailed;
 }
 
 /// Terminal's built-in key map as JSON (every value is a string).

@@ -92,7 +92,7 @@ See [Shell abort](AGENTCORE_BINARY_ABI.md#shell-abort-revision-32).
 | CLI | `metacodes-<version>-<target-id>/bin/metacodes` (the release unit, `release/LAYOUT.md`; `zig-out/bin/metacodes` in a development tree) | pre-1.0 | flags may evolve with changelog notice; `manifest.json` records version, commit, target, contract numbers and every file's digest |
 | Provider control plane | `packages/ai/src/provider/` kernel API | experimental | schema-versioned documents and revisioned mutations |
 | Zig source API | `@import("metacodes-core")` | experimental | pin repository commit and Zig toolchain |
-| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 34 | exact root/child layouts and bundle manifest |
+| AgentCore C ABI | `metask_agentcore_get_api(1)` | experimental rev 35 | exact root/child layouts and bundle manifest |
 | Python package | `import metacodes` ([sdk/python](../sdk/python/README.md)) | experimental, unpublished | speaks exactly the AgentCore ABI revision it was built for and refuses any other |
 | Node package | `require('metacodes')` ([sdk/node](../sdk/node/README.md)) | experimental, unpublished; macOS and Linux | same exact-revision rule; the addon is rebuilt per platform |
 | Process plugins | strict manifest + stdio protocol | versioned v1 | reject unknown fields and digest drift |
@@ -138,7 +138,7 @@ on this setting.
 
 Source embedders set `AgentRuntime.RuntimeConfig.preview`, a
 `preview.Features` value such as `.all` or `.{ .execute_code = true }`.
-AgentCore ABI revision 34 exposes `RuntimeConfigV1.preview` as one bit per
+AgentCore ABI revision 35 exposes `RuntimeConfigV1.preview` as one bit per
 feature (`METASK_AGENTCORE_PREVIEW_EXECUTE_CODE`, `_TEAMWORK`,
 `_COMMENT_GUARD`, `_BACKGROUND_WATCHDOG`, `_MONITOR_EVENTS`; `_ALL` sets every
 bit; default 0); Python's `Runtime(preview=True)` and Node.js's
@@ -492,9 +492,12 @@ uses the same session interface with its terminal input queue.
   same-named skills); an unknown `/head` is a skill candidate; anything else is
   a prompt. The verb table is the single registry — hosts do not parse slash
   commands themselves.
-- **Service verbs** (equivalent across hosts): `/model use <id>`, `/mode
+- **Service verbs** (equivalent across hosts): `/model use <id>` (switching to
+  a different model clears the session's reasoning effort in web and daemon and
+  forwards that clear to the AgentCore session), `/mode
   [name]`, `/effort <level>` (a level the current route declares, or any
-  level when the route has no catalog entry), `/compact`, `/add-dir <path>`, `/theme <v>`,
+  level when the route has no catalog entry) and `/effort default` (clears the
+  reasoning effort back to the model default), `/compact`, `/add-dir <path>`, `/theme <v>`,
   `/retry`, `/edit <n> <text>`, `/commit`, `/review`, `/init`, plus
   prompt and `!cmd` submission; `/mode` alone reports the mode in force and
   changes nothing. Web/daemon reach them via `POST /command`
@@ -921,10 +924,11 @@ The policy is borrowed for the run or job lifetime. Restoring a conversation
 does not restore feature permission or execute historical graphs; inactive
 host guidance is omitted only from provider projection. C ABI layouts are
 unchanged by these selections and AgentCore Sessions do not implicitly inherit CLI features.
-`metacodes update [--check] [--version X.Y.Z] [--release-base <url>] [--pull]
+`metacodes update [--check] [--version X.Y.Z] [--release-base <url>]
 [--allow-downgrade] [--no-sdk] [--ignore-running] [--json] [--verbose]` brings the install
-the executable belongs to up to date from the source its install record names
-(doc/UPDATE_DESIGN.md).
+the executable belongs to up to date from CloudBase, the default release base for every
+install; a development install is replaced by the release (doc/UPDATE_DESIGN.md §15).
+`--release-base` names another base for one run and is not recorded; `--pull` is refused.
 - **Exit codes:** 0 when it is done or there is nothing to do, 1 when it is
   refused or fails, 2 for a usage error, and 3 with `--check` when an update
   or repair is available.
@@ -1037,10 +1041,11 @@ removable by running uninstall again), and 2 means a usage error.
   later `/model` or `/alias use` choice replaces the earlier one, a later
   `/effort <level>` the earlier level, and a later `/skills` change the
   earlier change to the same skill. When the reply ends, however it ends,
-  the model choice is committed first, then the effort level is set, then
-  the skill overrides are written, whatever order they were typed in. The
-  level is therefore set on the model the session has after the switch, and
-  a model that takes no reasoning level answers `/effort failed: ...`. The
+  the model choice is committed first, the skill overrides are written next in
+  the same step, and the effort level is set last — once a queued model switch
+  has answered and its offers have reloaded — whatever order they were typed
+  in. The level is therefore set on the model the session has after the switch,
+  and a model that takes no reasoning level answers `/effort failed: ...`. The
   `/skills` dialog shows what is saved, not the changes that are waiting:
   opened again in the same reply it cannot take a waiting change back, and
   closing it unchanged prints `No changes` while the waiting changes are
@@ -1573,10 +1578,11 @@ and lets the dialect decide (issues #421, #437):
 
 - A dialect whose profile sets `ModelProfile.echoes_reasoning_content` gets it
   back: DeepSeek, Kimi and MiniMax M3 and later on the OpenAI chat wire,
-  OpenRouter routes, and a route declaring DeepSeek on the Anthropic Messages
-  wire. OpenAI chat sends the message's thinking text as `reasoning_content` on
-  the assistant message (after `content`, before `tool_calls`); Anthropic
-  Messages sends the non-empty `thinking` blocks in their original position.
+  Metask gateway routes on the OpenAI chat wire, OpenRouter routes, and a route
+  declaring DeepSeek on the Anthropic Messages wire. OpenAI chat sends the
+  message's thinking text as `reasoning_content` on the assistant message
+  (after `content`, before `tool_calls`); Anthropic Messages sends the
+  non-empty `thinking` blocks in their original position.
 - The Mistral dialect's reasoning models (Small 2603, Medium 3.5, Large 4,
   Magistral; `ModelProfile.content_chunks = .read_and_echo`) get it back as
   ThinkChunks on the OpenAI chat wire: an assistant message with non-empty
@@ -1843,7 +1849,7 @@ non-null value with `error.AgentEffortUnsupportedProvider`.
 `WorkspaceConfig.additional_dirs` widens exactly what the workspace root grants:
 `accept_edits` auto-approval of Write/Edit/NotebookEdit and sandboxed shell
 writes. It is not named in the system prompt. These two are source-level only;
-AgentCore revision 34 does not carry them.
+AgentCore revision 35 does not carry them.
 
 ### Permission modes the settings disable
 
@@ -2518,7 +2524,7 @@ library, the manifest-pinned ripgrep runtime asset, and a manifest whose file
 allow-list and SHA-256 values are mandatory. Consumers call only
 `metask_agentcore_get_api`: argument `METASK_AGENTCORE_ABI_V1` preserves the
 original table sizes; `METASK_AGENTCORE_ABI_V1_EXTENSIONS` negotiates optional
-table tails with fallback to the original profile. Both require ABI revision 34,
+table tails with fallback to the original profile. Both require ABI revision 35,
 the exact 144-byte root, all fifteen mandatory typed tables, reserved zeros, function
 slots, and the schema-1 bundle manifest. The ABI is experimental, with no
 compatibility shim between revisions: pin a bundle, not only a semantic version.
@@ -2526,6 +2532,8 @@ Agent job list/describe/cancel include the existing bounded `current_tool` and
 `current_tool_input` snapshots. New libraries supply strings, including known
 empty values; missing fields from older libraries remain unknown. Finished jobs
 retain the last action, so Hosts consider status before rendering activity.
+
+Teamwork hosts can cancel an active interview by ID with `teamwork->abort_interview`. The Session’s `jobs->list` reports the pending proposal and the liveness of each started teamwork worker. See [Teamwork](AGENTCORE_BINARY_ABI.md#teamwork).
 
 The extension profile's optional `session_control.initialize` accepts an independent
 state descriptor over the existing create/restore configs, imports canonical Goal

@@ -23,10 +23,10 @@ Usage: metacodes [options]
   | providers list | providers remove <id>
                         A model API of your own (a relay, a gateway, a local server), in config.json;
                         providers --help for more
-  update [--check] [--version X.Y.Z] [--release-base <url>] [--pull] [--allow-downgrade]
+  update [--check] [--version X.Y.Z] [--release-base <url>] [--allow-downgrade]
          [--no-sdk] [--ignore-running] [--json]
-                        Bring this install up to date: the latest release (from its recorded
-                        mirror, if any), or a rebuild of the checkout a development install came from
+                        Bring this install up to date: the latest CloudBase release (a development
+                        install is replaced by it; --release-base serves one run)
   uninstall               Remove this install and its own launcher; an outside state root is kept
   -p, --print <prompt>  Headless: run one prompt and exit (no REPL)
   -                     Headless: read prompt from stdin

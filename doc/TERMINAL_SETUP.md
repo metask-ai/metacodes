@@ -590,11 +590,11 @@ and compares them with the backup it took first:
 It works on a temporary copy of the default profile (`metacodes-key-probe-…`)
 and leaves the profiles you have alone; `--base default` tests the default
 profile itself and is meant for a machine that is thrown away afterwards.
-While a run is going, do not change, add or remove an existing Terminal
-profile yourself: Terminal can write its profiles back to the saved settings
-when one changes (see "Terminal saves its own copy over an outside change"
-below), and the undo then puts the saved copy from before the run back, which
-drops your change.
+While a run is going, do not change or remove an existing Terminal profile
+yourself: Terminal can write its profiles back to the saved settings when one
+changes (see "Terminal saves its own copy over an outside change" below), and
+the undo then puts the saved copy from before the run back, which drops your
+change to it or brings back a profile you removed. A profile you add is kept.
 Ctrl+C and SIGTERM end a run through the same undo. The undo deletes only
 the profiles the run brought in: the names it wrote down before each import,
 names with its prefix, and the numbered copies Terminal made of those
@@ -611,6 +611,31 @@ Terminal to quit by AppleScript; no key is sent to make it. The
 both forms of the experiment on GitHub's macOS 15 and macOS 26 runners and
 reopens Terminal at the end to see what it kept. Its `runners` input takes
 `macos-15`, `macos-26` or `both`.
+
+Four more commands run only on a GitHub macOS runner (they refuse anywhere
+else, because they reset Terminal's automation grant or read and drive
+Terminal on the machine they run on). `fresh-probe` reads the saved settings
+and the profiles that ship inside Terminal.app before anything changes them.
+`tcc-probe` resets Terminal's Apple events grant and times the first AppleScript
+sent from inside Terminal, with a 5 second limit. It refuses to run while
+Terminal is already open, so the dialogs it sees are its own, and it records the
+output directories that were there before it ran (`siblings_at_start`); the
+workflow runs it before any other probe opens Terminal. `focus-probe` sends its
+AppleScript from inside Terminal, gives up after about 15 seconds per call when
+no answer comes back, and sends keys while Terminal opens an imported profile to
+report which window got them. Its description file and windows are removed
+even when its first call is refused.
+A `closed` answer from AppleScript's `close window` does not prove that the window
+is gone: a window whose shell is still running a process stays open behind a
+confirmation sheet, and the answer is still `closed` (seen on the runner). After
+the import window is closed, read Terminal's tab list again to check that the tab
+is gone; the probes take the list as the check, not the answer.
+
+`product-check` runs `metacodes terminal-setup` in a Terminal tab, with its
+state under the output directory (`--state-dir`), and checks the result; with
+`--reopen` it quits and reopens Terminal before the undo. It reports `not wired`
+and changes nothing when the binary's `terminal-setup --dry-run` does not print
+its profile-copy line, and exits 1 when a check fails.
 
 "Current tab" and "New window" are the bytes Shift+Return sent right after the
 step, without reopening Terminal: `1b 0d` is the newline, `0d` a plain Return.
@@ -631,10 +656,10 @@ name was `metacodes-key-probe-… 1`, and the AppleScript answers took 0.1 s and
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 15.8.2 (arm64, GitHub runner) | 1. `open` an exported profile with the mapping | `0d` | `1b 0d` | none: `open` only, no dialog | kept | `Basic 1` | `delete settings set` removed it; saved profiles as before; same after reopening Terminal |
 | 15.8.2 (arm64, GitHub runner) | 2. then switch the tab to it by AppleScript, make it default and startup | `1b 0d` | `1b 0d` | none from inside Terminal (answered in 0.1 s) | kept | n/a | `delete settings set` removed it; default and startup set back; saved profiles as before; same after reopening Terminal |
-| 15.8.2 (arm64, GitHub runner) | 3. `defaults import`, then point the tab at the same profile by AppleScript | `0d` | `0d` | none from inside Terminal (answered in 0.1 s) | kept | n/a | the mapping was gone from the saved settings once Terminal saved its profiles (see below); saved profiles as before; same after reopening Terminal |
+| 15.8.2 (arm64, GitHub runner) | 3. `defaults import`, then point the tab at the same profile by AppleScript | `0d` | `0d` | none from inside Terminal (answered in 0.1 s) | kept | n/a | the mapping was gone from the saved settings once Terminal saved its profiles (see below); undo ran no `defaults import`, because the saved settings already matched the start; saved profiles as before; same after reopening Terminal |
 | 26.7.2 (arm64, GitHub runner) | 1. `open` an exported profile with the mapping | `0d` | `1b 0d` | none: `open` only, no dialog | kept | `Clear Dark 1` | `delete settings set` removed it; saved profiles as before; same after reopening Terminal |
 | 26.7.2 (arm64, GitHub runner) | 2. then switch the tab to it by AppleScript, make it default and startup | `1b 0d` | `1b 0d` | none from inside Terminal (answered in 0.4 s) | kept | n/a | `delete settings set` removed it; default and startup set back; saved profiles as before; same after reopening Terminal |
-| 26.7.2 (arm64, GitHub runner) | 3. `defaults import`, then point the tab at the same profile by AppleScript | `0d` | `0d` | none from inside Terminal (answered in 0.4 s) | kept | n/a | the mapping was gone from the saved settings once Terminal saved its profiles (see below); saved profiles as before; same after reopening Terminal |
+| 26.7.2 (arm64, GitHub runner) | 3. `defaults import`, then point the tab at the same profile by AppleScript | `0d` | `0d` | none from inside Terminal (answered in 0.4 s) | kept | n/a | the mapping was gone from the saved settings once Terminal saved its profiles (see below); undo ran no `defaults import`, because the saved settings already matched the start; saved profiles as before; same after reopening Terminal |
 | 27.3 (arm64) | 1. `open` an exported profile with the mapping | to be measured: needs the Accessibility permission or `--keys manual` | | | | | |
 | 27.3 (arm64) | 2. then switch the tab to it by AppleScript, make it default and startup | to be measured: needs the Accessibility permission or `--keys manual` | | | | | |
 | 27.3 (arm64) | 3. `defaults import`, then point the tab at the same profile by AppleScript | to be measured: needs the Accessibility permission or `--keys manual` | | | | | |

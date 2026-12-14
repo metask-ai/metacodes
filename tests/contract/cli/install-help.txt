@@ -24,8 +24,8 @@ precedence.
 --upgrade replaces another version of this product's install (state kept),
 but never a newer one with an older one unless --allow-downgrade;
 --force also replaces foreign files and an existing launcher.
---release-base records the releases mirror this unit came from, and
---checkout the checkout that built it, for `metacodes update`; without
-either the install keeps the source its record already names, except that
-a stable release replaces a checkout with the default release source.
+--checkout records the checkout that built it, for `metacodes update`, which
+a stable release replaces with the CloudBase release. --release-base is
+checked but not recorded: `metacodes update` always reads CloudBase unless
+it is given --release-base itself.
 --- stderr

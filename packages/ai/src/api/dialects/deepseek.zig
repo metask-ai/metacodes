@@ -104,8 +104,6 @@ fn profile(ctx: *anyopaque, kind: ProviderKind, model: []const u8) ModelProfile 
     return if (kind == .openai) openaiProfile(model) else model_adapter.profileFor(kind, model);
 }
 
-/// 中立档位 → DeepSeek 的 low / high / max。null = 关思考(none / minimal,
-/// 与 `ReasoningEffort.active` 一致)。
 pub fn effortName(effort: ReasoningEffort) ?[]const u8 {
     return switch (effort) {
         .none, .minimal => null,

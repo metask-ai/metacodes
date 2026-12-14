@@ -52,17 +52,21 @@ under `<workspace_home>/.metacodes/agentcore/sessions/`, as before.
 
 Up to 0.16 the standard release kept its state in `<prefix>/state`. Since
 0.17.0, rerunning `scripts/install.sh` or `scripts/install.ps1` over such an
-install (default prefix, and on macOS/Linux the launcher name `metacodes`,
-no `--state-dir`) moves `<prefix>/state` into `~/.metacodes` and records
+install (default prefix, and on macOS/Linux the launcher name `metacodes` and
+not a `--dev` install, no `--state-dir` / `-StateDir`) moves `<prefix>/state`
+into `~/.metacodes` and records
 that instead: `config.json`, `auth.json`, `oauth/`, `.env`, sessions, the
 TinyKG memory store (`kg/`) and `models.toml` move, and a directory both
 sides have (such as `agentcore/`, `cache/` or `logs/`) is merged entry by
 entry without replacing anything already there. A `models.toml` in
 `~/.metacodes` that is exactly the bundled default is replaced by the moved
-one. A `~/.metacodes` that already holds anything besides those three
-directories, `.env.example` and that default `models.toml`, such as an older
-development build's sign-in, is left alone and the install stays on
-`<prefix>/state`. While a metacodes session runs from the install, nothing
+one. When `<prefix>/state` holds state and `~/.metacodes` already holds anything
+besides those three directories, `.env.example` and that default `models.toml`,
+such as an older development build's sign-in, `~/.metacodes` is left alone and
+the install stays on `<prefix>/state` (when `<prefix>/state` is empty or holds
+only those disposable entries, nothing moves and the install switches to
+`~/.metacodes`, noting which existing files it will use). While a metacodes
+session runs from the install, nothing
 moves this time: close it and run the installer again. A move that fails part
 way, for example because a running metacodes holds a file open on Windows, or
 that would leave a file behind, such as a `models.toml` that is a link, is
@@ -71,12 +75,17 @@ by a crash is finished by the next run of the installer: it lists what it
 moves in `~/.metacodes/.metacodes-migration`, and the next run carries on only
 when `~/.metacodes` holds nothing else. The installer says
 which of these happened.
-`metacodes update` does not switch: an install upgraded only with it keeps
-`<prefix>/state` until an install script is rerun. Whether the two upgrade
-paths should agree is open in [#1238](https://github.com/metask-ai/metacodes/issues/1238).
+`metacodes update` keeps the recorded root: an install upgraded only with it
+stays on `<prefix>/state` until an install script is rerun. Pass
+`--state-dir <prefix>/state` to `install.sh` (`-StateDir <prefix>\state` to
+`install.ps1`) at install time to keep the install on the old root;
+afterwards, `metacodes --state-dir <prefix>/state` reopens the old root only
+when nothing was moved (once state has moved, `<prefix>/state` is removed and
+the state now lives in `~/.metacodes`, or `%USERPROFILE%\.metacodes` on
+Windows).
 
-To resume an old session, run the following from the session's working
-directory.
+To resume an old session that was not moved (still in `<prefix>/state`), run
+the following from the session's working directory.
 
 ```sh
 metacodes --state-dir "$HOME/.local/opt/metacodes/state" --resume <session-id>

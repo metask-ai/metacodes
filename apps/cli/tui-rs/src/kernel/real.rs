@@ -1,7 +1,9 @@
 use std::ffi::c_void;
+use std::io::Write;
 use std::mem::size_of;
 use std::panic::AssertUnwindSafe;
 use std::panic::catch_unwind;
+use std::path::Path;
 use std::path::PathBuf;
 use std::process::Child;
 use std::process::Command;
@@ -37,6 +39,7 @@ use super::protections::RunSource;
 use super::protections::StallGate;
 
 const SAVED_PAGE: usize = 1000;
+const MAX_GOAL_FILE_BYTES: u64 = 64 * 1024;
 pub const CREDENTIAL_ORIGIN: &str = "from shell";
 
 pub const RUN_STACK_BYTES: usize = 64 * 1024 * 1024;
@@ -758,6 +761,7 @@ pub struct RealKernel {
     next_input: AtomicU64,
     worker: Option<Worker>,
     persisted: bool,
+    goal_cleared: bool,
     journal: RunJournal,
     reopen: Reopen,
     last_constraints: Option<String>,
@@ -775,6 +779,15 @@ pub struct RealKernel {
     alerts: Vec<String>,
     start_input: Option<crate::route::start::StartInput>,
     problems: super::ConfigProblems,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum MetaskOffersAuth {
+    Session,
+    Key {
+        api_key: crate::route::Secret,
+        base_url: Option<String>,
+    },
 }
 
 struct Binding {
@@ -814,6 +827,7 @@ impl RealKernel {
             next_input: AtomicU64::new(1),
             worker: None,
             persisted: false,
+            goal_cleared: false,
             journal: RunJournal::Ephemeral,
             reopen: Reopen::Settled,
             last_constraints: None,
@@ -1043,28 +1057,75 @@ impl RealKernel {
         self.session_json(call, &request).map(|_| ())
     }
 
+    fn set_session_effort(&self, effort: Option<&str>) -> Result<(), KernelError> {
+        let Some(call) = self.api.session_control().set_reasoning_effort() else {
+            return Ok(());
+        };
+        let body = match effort {
+            Some(level) => serde_json::json!({ "reasoning_effort": level }),
+            None => serde_json::json!({ "reasoning_effort": null }),
+        };
+        self.session_json(call, &body.to_string()).map(|_| ())
+    }
+
     fn apply_route(&mut self) -> Result<(), KernelError> {
         let Some(route) = self.config.route.as_ref() else {
             return Ok(());
         };
         let request = route.set_route_request();
         let effort = route.effort.clone();
+        if effort.is_none() {
+            let _ = self.set_session_effort(None);
+        }
         let call = self
             .api
             .session_control()
             .set_route()
             .ok_or_else(|| Self::missing("set_route"))?;
-        self.session_json(call, request.expose())?;
+        let applied = self.session_json(call, request.expose());
         drop(request);
-        if let Some(effort) = effort
-            && let Some(call) = self.api.session_control().set_reasoning_effort()
-        {
-            let _ = self.session_json(
-                call,
-                &serde_json::json!({ "reasoning_effort": effort }).to_string(),
-            );
-        }
+        applied?;
+        let _ = self.set_session_effort(effort.as_deref());
         Ok(())
+    }
+
+    fn metask_offers_auth(&self) -> Option<MetaskOffersAuth> {
+        use crate::route::Origin;
+        use crate::route::start::METASK;
+        if let Some(route) = self.config.route.as_ref()
+            && route.provider == METASK
+        {
+            return if route.origin == Origin::MetaskSignIn {
+                Some(MetaskOffersAuth::Session)
+            } else if !route.key.is_empty() {
+                Some(MetaskOffersAuth::Key {
+                    api_key: route.key.clone(),
+                    base_url: (!route.base_url.is_empty()).then(|| route.base_url.clone()),
+                })
+            } else {
+                Some(MetaskOffersAuth::Session)
+            };
+        }
+        let binding = self.binding.as_ref()?;
+        if !binding.metask_key_requested && binding.credentials.metask_session().is_some() {
+            return Some(MetaskOffersAuth::Session);
+        }
+        if let Some(found) = binding.credentials.metask_key(binding.file_key_counts) {
+            let base_url = binding
+                .endpoint_override
+                .as_ref()
+                .filter(|(provider, _)| provider == METASK)
+                .map(|(_, url)| url.clone());
+            return Some(MetaskOffersAuth::Key {
+                api_key: found.key,
+                base_url,
+            });
+        }
+        Some(MetaskOffersAuth::Session)
+    }
+
+    fn metask_refresh_request(&self) -> crate::route::Secret {
+        build_metask_refresh_request(self.metask_offers_auth(), SUPPORTS_METASK_LIST_ROUTE)
     }
 
     fn route_for(
@@ -1148,7 +1209,11 @@ impl RealKernel {
         let was_unbound = self.is_unbound();
         let previous = self.config.route.replace(route);
         if let Err(err) = self.apply_route() {
+            let previous_effort = previous.as_ref().and_then(|r| r.effort.clone());
             self.config.route = previous;
+            if let Some(effort) = previous_effort.as_deref() {
+                let _ = self.set_session_effort(Some(effort));
+            }
             return Err(err.to_string());
         }
         if let Some(binding) = &mut self.binding {
@@ -1327,22 +1392,63 @@ impl RealKernel {
         callbacks.on_ui_request = Some(on_ui_request);
         callbacks.release_response = Some(release_response);
         callbacks.flags = raw::METASK_AGENTCORE_CALLBACK_FLAG_EXTENDED_EVENTS;
+        let initial_goal = match saved {
+            Some(id) if cfg.persist_transcript && journal.run_control() => {
+                self.load_goal_document(id)
+            }
+            _ => None,
+        };
         let mut session = ptr::null_mut();
         let mut diagnostic = self.api.owned_buffer();
-        let create_fn = self.api.session().create().ok_or(KernelError {
-            status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
-            detail: "session create slot missing".into(),
-        })?;
-        let status = unsafe {
-            create_fn(
-                self.runtime.raw,
-                &create,
-                &callbacks,
-                &mut session,
-                diagnostic.as_mut_ptr(),
-            )
-        };
-        check(status, &diagnostic)?;
+        let mut initialized = false;
+        if let Some(goal_json) = initial_goal
+            && let Some(init_fn) = self.api.session_control().initialize()
+        {
+            let mut initial: raw::metask_agentcore_session_initialize_config_v1 =
+                unsafe { std::mem::zeroed() };
+            initial.struct_size =
+                size_of::<raw::metask_agentcore_session_initialize_config_v1>() as u32;
+            initial.create_config = &create;
+            initial.initial_goal_json = view(&goal_json);
+            let mut report = self.api.owned_buffer();
+            let status = unsafe {
+                init_fn(
+                    self.runtime.raw,
+                    &initial,
+                    &callbacks,
+                    &mut session,
+                    report.as_mut_ptr(),
+                    diagnostic.as_mut_ptr(),
+                )
+            };
+            if status == raw::METASK_AGENTCORE_STATUS_OK {
+                initialized = true;
+            } else if status == raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT {
+                let detail = buffer_text(&diagnostic);
+                crate::term::console_log::record(|| {
+                    format!("ignoring rejected goal.json during resume: {detail}")
+                });
+                diagnostic = self.api.owned_buffer();
+            } else {
+                check(status, &diagnostic)?;
+            }
+        }
+        if !initialized {
+            let create_fn = self.api.session().create().ok_or(KernelError {
+                status: raw::METASK_AGENTCORE_STATUS_INVALID_STATE,
+                detail: "session create slot missing".into(),
+            })?;
+            let status = unsafe {
+                create_fn(
+                    self.runtime.raw,
+                    &create,
+                    &callbacks,
+                    &mut session,
+                    diagnostic.as_mut_ptr(),
+                )
+            };
+            check(status, &diagnostic)?;
+        }
         Ok((session, journal))
     }
 
@@ -1708,6 +1814,47 @@ impl RealKernel {
 }
 
 pub const SUPPORTS_SESSIONS_DIR: bool = sys::SUPPORTS_SESSIONS_DIR;
+pub const SUPPORTS_METASK_LIST_ROUTE: bool = sys::SUPPORTS_METASK_LIST_ROUTE;
+pub const ABI_REVISION: u32 = sys::ABI_REVISION;
+pub const BUNDLE_VERSION: &str = sys::BUNDLE_VERSION;
+
+fn build_metask_refresh_request(
+    auth: Option<MetaskOffersAuth>,
+    supports_metask_route: bool,
+) -> crate::route::Secret {
+    if !supports_metask_route {
+        return crate::route::Secret::new(OFFERS_REFRESH);
+    }
+    let mut payload = match auth {
+        Some(MetaskOffersAuth::Key { api_key, base_url }) => {
+            let mut metask = serde_json::Map::new();
+            metask.insert("via".into(), serde_json::Value::String("key".into()));
+            metask.insert(
+                "api_key".into(),
+                serde_json::Value::String(api_key.expose().to_string()),
+            );
+            if let Some(url) = base_url.filter(|u| !u.is_empty()) {
+                metask.insert("base_url".into(), serde_json::Value::String(url));
+            }
+            serde_json::json!({
+                "refresh": true,
+                "metask": serde_json::Value::Object(metask),
+            })
+        }
+        Some(MetaskOffersAuth::Session) => serde_json::json!({
+            "refresh": true,
+            "metask": { "via": "session" },
+        }),
+        None => return crate::route::Secret::new(OFFERS_REFRESH),
+    };
+    let secret = crate::route::Secret::new(payload.to_string());
+    if let Some(serde_json::Value::String(key)) =
+        payload.get_mut("metask").and_then(|m| m.get_mut("api_key"))
+    {
+        drop(crate::route::Secret::new(std::mem::take(key)));
+    }
+    secret
+}
 
 fn create_runtime(api: sys::Api, config: &RealConfig) -> Result<RuntimeHandle, KernelError> {
     let state_dir = config.state_dir.display().to_string();
@@ -1831,7 +1978,18 @@ pub fn spawn_locked(command: &mut Command) -> std::io::Result<Child> {
 
 impl Kernel for RealKernel {
     fn run_finished(&mut self) -> bool {
+        if !self.is_running() {
+            self.join_worker();
+            self.persist_current_goal();
+        }
         self.settle_once()
+    }
+
+    fn interview_finished(&mut self) {
+        if !self.is_running() {
+            self.join_interview();
+            self.persist_current_goal();
+        }
     }
 
     fn failure_route(&self) -> Option<crate::app::next_step::Route> {
@@ -1849,6 +2007,7 @@ impl Kernel for RealKernel {
         if let Some(mut route) = self.config.route.take() {
             route.base_url = UNBOUND_BASE_URL.to_string();
             route.key = crate::route::Secret::new(UNBOUND_KEY);
+            route.effort = None;
             self.config.route = Some(route);
             let _ = self.apply_route();
             self.config.route = None;
@@ -2060,6 +2219,7 @@ impl Kernel for RealKernel {
         }
         self.join_worker();
         self.join_interview();
+        self.persist_current_goal();
         let (fresh, journal) = self.create_session(None, None).map_err(|e| e.to_string())?;
         self.replace_with_prepared(fresh)
             .map_err(|e| e.to_string())?;
@@ -2070,6 +2230,7 @@ impl Kernel for RealKernel {
         }
         self.note_abandoned();
         self.persisted = false;
+        self.goal_cleared = false;
         self.config.resume_session_id = None;
         self.rebind_skills();
         Ok(())
@@ -2243,6 +2404,7 @@ impl Kernel for RealKernel {
         let runtime = Shared(self.runtime.raw);
         let sink = self.bridge.sink.clone();
         let ask = super::OffersAsk(self.offers_asked + 1);
+        let request = self.metask_refresh_request();
         let handle = std::thread::Builder::new()
             .name("agentcore-offers-refresh".into())
             .stack_size(RUN_STACK_BYTES)
@@ -2254,11 +2416,12 @@ impl Kernel for RealKernel {
                 let status = unsafe {
                     call(
                         runtime.0,
-                        view(OFFERS_REFRESH),
+                        view(request.expose()),
                         out.as_mut_ptr(),
                         error.as_mut_ptr(),
                     )
                 };
+                drop(request);
                 let listed = check(status, &error)
                     .map(|()| buffer_text(&out))
                     .map_err(|err| err.to_string());
@@ -2471,6 +2634,7 @@ impl Kernel for RealKernel {
         };
         check(status, &error).map_err(|e| e.to_string())?;
         self.persisted = true;
+        self.persist_current_goal();
         Ok(buffer_text(&out))
     }
 
@@ -2491,6 +2655,7 @@ impl ReopenSteps for RealKernel {
             *slot = intended;
         }
         self.persisted = false;
+        self.goal_cleared = false;
         Ok(())
     }
 
@@ -2524,6 +2689,7 @@ impl Drop for RealKernel {
             }
             let _ = handle.join();
         }
+        self.persist_current_goal();
         let _ = self.destroy_session();
     }
 }
@@ -2754,12 +2920,14 @@ impl RealKernel {
                     return Ok(Reply::Messages(self.read_session(id)));
                 }
                 self.join_interview();
+                self.persist_current_goal();
                 let (fresh, journal) = self.create_session(Some(id), None)?;
                 self.replace_with_prepared(fresh)?;
                 self.journal = journal;
                 self.reopen = Reopen::for_journal(journal);
                 self.note_abandoned();
                 self.persisted = true;
+                self.goal_cleared = false;
                 self.config.resume_session_id = Some(id.clone());
                 if let Ok(mut slot) = self.bridge.session_id.lock() {
                     *slot = Some(id.clone());
@@ -2871,12 +3039,23 @@ impl RealKernel {
                     .describe()
                     .ok_or_else(|| Self::missing("describe"))?,
             ),
-            Slot::SetReasoningEffort => self.session_json(
-                control
-                    .set_reasoning_effort()
-                    .ok_or_else(|| Self::missing("set_reasoning_effort"))?,
-                request,
-            ),
+            Slot::SetReasoningEffort => {
+                let out = self.session_json(
+                    control
+                        .set_reasoning_effort()
+                        .ok_or_else(|| Self::missing("set_reasoning_effort"))?,
+                    request,
+                )?;
+                if let Some(route) = self.config.route.as_mut()
+                    && let Ok(value) = serde_json::from_str::<serde_json::Value>(&out)
+                {
+                    route.effort = value["reasoning_effort"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+                Ok(out)
+            }
             Slot::SetAdditionalDirectories => self.session_json(
                 control
                     .set_additional_directories()
@@ -3298,6 +3477,7 @@ impl RealKernel {
         let status = unsafe { call(self.session, compact_id, &mut result, error.as_mut_ptr()) };
         check(status, &error)?;
         self.persisted = true;
+        self.persist_current_goal();
         Ok(super::CompactReport {
             outcome: match result.outcome_code {
                 raw::METASK_AGENTCORE_COMPACT_COMPACTED => CompactOutcome::Compacted,
@@ -3327,6 +3507,7 @@ impl RealKernel {
                 set.objective = view(objective);
                 let status = unsafe { set_fn(self.session, &set, error.as_mut_ptr()) };
                 check(status, &error)?;
+                self.goal_cleared = false;
             }
             GoalCall::Edit(_) | GoalCall::Budget(_) | GoalCall::Action(_) => {
                 let update_fn = api.update().ok_or_else(|| Self::missing("goal update"))?;
@@ -3362,6 +3543,7 @@ impl RealKernel {
                 let clear_fn = api.clear().ok_or_else(|| Self::missing("goal clear"))?;
                 let status = unsafe { clear_fn(self.session, error.as_mut_ptr()) };
                 check(status, &error)?;
+                self.goal_cleared = true;
             }
         }
         let get_fn = api.get().ok_or_else(|| Self::missing("goal get"))?;
@@ -3369,8 +3551,219 @@ impl RealKernel {
         let mut error = self.api.owned_buffer();
         let status = unsafe { get_fn(self.session, out.as_mut_ptr(), error.as_mut_ptr()) };
         check(status, &error)?;
-        Ok(super::Reply::Json(buffer_text(&out)))
+        let json = buffer_text(&out);
+        if !matches!(goal, GoalCall::Get) {
+            self.sync_goal_file(&json);
+        }
+        Ok(super::Reply::Json(json))
     }
+
+    fn project_directory(&self) -> Option<PathBuf> {
+        let call = self.api.transcript().list_sessions()?;
+        let request =
+            serde_json::json!({ "cwd": self.config.workspace_root.display().to_string() });
+        let json = self.runtime_json(call, &request.to_string()).ok()?;
+        let value: serde_json::Value = serde_json::from_str(&json).ok()?;
+        value["project_dir"]
+            .as_str()
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+    }
+
+    fn goal_file_path(&self, id: &str) -> Option<PathBuf> {
+        if !valid_session_id(id) {
+            return None;
+        }
+        Some(self.project_directory()?.join(id).join("goal.json"))
+    }
+
+    fn load_goal_document(&self, id: &str) -> Option<String> {
+        use std::io::Read;
+        let path = self.goal_file_path(id)?;
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(err) => {
+                crate::term::console_log::record(|| {
+                    format!("ignoring unreadable goal.json at {}: {err}", path.display())
+                });
+                return None;
+            }
+        };
+        if let Ok(meta) = file.metadata()
+            && meta.len() > MAX_GOAL_FILE_BYTES
+        {
+            crate::term::console_log::record(|| {
+                format!(
+                    "ignoring oversized goal.json ({} bytes) at {}",
+                    meta.len(),
+                    path.display()
+                )
+            });
+            return None;
+        }
+        let mut bytes = Vec::new();
+        if let Err(err) = file.take(MAX_GOAL_FILE_BYTES + 1).read_to_end(&mut bytes) {
+            crate::term::console_log::record(|| {
+                format!("ignoring unreadable goal.json at {}: {err}", path.display())
+            });
+            return None;
+        }
+        if bytes.len() as u64 > MAX_GOAL_FILE_BYTES {
+            crate::term::console_log::record(|| {
+                format!("ignoring oversized goal.json at {}", path.display())
+            });
+            return None;
+        }
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            crate::term::console_log::record(|| {
+                format!("ignoring empty goal.json at {}", path.display())
+            });
+            return None;
+        }
+        let value = match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(value) if value.is_object() => value,
+            Ok(_) => {
+                crate::term::console_log::record(|| {
+                    format!("ignoring non-object goal.json at {}", path.display())
+                });
+                return None;
+            }
+            Err(err) => {
+                crate::term::console_log::record(|| {
+                    format!("ignoring malformed goal.json at {}: {err}", path.display())
+                });
+                return None;
+            }
+        };
+        Some(serde_json::json!({ "goal": value }).to_string())
+    }
+
+    fn sync_goal_file(&self, document_json: &str) {
+        if self.session.is_null()
+            || !self.persisted
+            || !self.config.persist_transcript
+            || !self.journal.run_control()
+        {
+            return;
+        }
+        let Some(id) = resolve_session_id(self.api, self.session, &self.bridge) else {
+            return;
+        };
+        let Some(project_dir) = self.project_directory() else {
+            return;
+        };
+        write_goal_document(&project_dir, &id, document_json, self.goal_cleared);
+    }
+
+    fn persist_current_goal(&self) {
+        if self.session.is_null()
+            || !self.persisted
+            || !self.config.persist_transcript
+            || !self.journal.run_control()
+        {
+            return;
+        }
+        let Some(get_fn) = self.api.goal().get() else {
+            return;
+        };
+        let mut out = self.api.owned_buffer();
+        let mut error = self.api.owned_buffer();
+        let status = unsafe { get_fn(self.session, out.as_mut_ptr(), error.as_mut_ptr()) };
+        if status == raw::METASK_AGENTCORE_STATUS_OK {
+            self.sync_goal_file(&buffer_text(&out));
+        }
+    }
+}
+
+fn resolve_session_id(
+    api: sys::Api,
+    session: *mut raw::metask_agentcore_session,
+    bridge: &Bridge,
+) -> Option<String> {
+    if let Ok(slot) = bridge.session_id.lock()
+        && let Some(id) = slot.clone()
+    {
+        return Some(id);
+    }
+    if session.is_null() {
+        return None;
+    }
+    let describe = api.session_control().describe()?;
+    let mut out = api.owned_buffer();
+    let mut error = api.owned_buffer();
+    let status = unsafe { describe(session, out.as_mut_ptr(), error.as_mut_ptr()) };
+    if status != raw::METASK_AGENTCORE_STATUS_OK {
+        return None;
+    }
+    let value: serde_json::Value = serde_json::from_str(&buffer_text(&out)).ok()?;
+    let id = value["session_id"].as_str().filter(|s| !s.is_empty())?;
+    if let Ok(mut slot) = bridge.session_id.lock() {
+        *slot = Some(id.to_string());
+    }
+    Some(id.to_string())
+}
+
+fn write_goal_document(project_dir: &Path, id: &str, document_json: &str, allow_unlink: bool) {
+    if !valid_session_id(id) {
+        return;
+    }
+    let path = project_dir.join(id).join("goal.json");
+    let Ok(doc) = serde_json::from_str::<serde_json::Value>(document_json) else {
+        return;
+    };
+    match doc.get("goal") {
+        Some(goal) if goal.is_object() => {
+            if !path.parent().is_some_and(Path::is_dir) {
+                return;
+            }
+            if let Ok(mut encoded) = serde_json::to_string(goal) {
+                encoded.push('\n');
+                let _ = write_private_file(&path, encoded.as_bytes());
+            }
+        }
+        Some(serde_json::Value::Null) if allow_unlink => {
+            let _ = std::fs::remove_file(&path);
+        }
+        _ => {}
+    }
+}
+
+fn valid_session_id(id: &str) -> bool {
+    id.len() == 24
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp_name = path.as_os_str().to_owned();
+    tmp_name.push(format!(".{}.tmp", std::process::id()));
+    let tmp = PathBuf::from(tmp_name);
+    let _ = std::fs::remove_file(&tmp);
+    let written = (|| {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::File::open(parent).and_then(|dir| dir.sync_all());
+    }
+    Ok(())
 }
 
 #[derive(serde::Deserialize)]
@@ -3410,5 +3803,61 @@ impl crate::route::catalog::Catalog for RealKernel {
             .list_offers()
             .ok_or_else(|| Self::missing("models list_offers").to_string())?;
         self.runtime_json(call, request).map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metask_refresh_request_omits_metask_object_before_abi_32() {
+        let session = build_metask_refresh_request(Some(MetaskOffersAuth::Session), false);
+        assert_eq!(session.expose(), OFFERS_REFRESH);
+
+        let key = build_metask_refresh_request(
+            Some(MetaskOffersAuth::Key {
+                api_key: crate::route::Secret::new("sk-loopback-test-only"),
+                base_url: Some("http://127.0.0.1:9".into()),
+            }),
+            false,
+        );
+        assert_eq!(key.expose(), OFFERS_REFRESH);
+        assert!(!key.expose().contains("sk-loopback-test-only"));
+        assert!(!key.expose().contains("metask"));
+    }
+
+    #[test]
+    fn metask_refresh_request_includes_metask_route_from_abi_32() {
+        let session = build_metask_refresh_request(Some(MetaskOffersAuth::Session), true);
+        let session_json: serde_json::Value =
+            serde_json::from_str(session.expose()).expect("valid json");
+        assert_eq!(
+            session_json,
+            serde_json::json!({"refresh": true, "metask": {"via": "session"}})
+        );
+
+        let key = build_metask_refresh_request(
+            Some(MetaskOffersAuth::Key {
+                api_key: crate::route::Secret::new("sk-loopback-test-only"),
+                base_url: Some("http://127.0.0.1:9".into()),
+            }),
+            true,
+        );
+        let key_json: serde_json::Value = serde_json::from_str(key.expose()).expect("valid json");
+        assert_eq!(
+            key_json,
+            serde_json::json!({
+                "refresh": true,
+                "metask": {
+                    "via": "key",
+                    "api_key": "sk-loopback-test-only",
+                    "base_url": "http://127.0.0.1:9",
+                }
+            })
+        );
+
+        let none = build_metask_refresh_request(None, true);
+        assert_eq!(none.expose(), OFFERS_REFRESH);
     }
 }

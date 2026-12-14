@@ -1,8 +1,10 @@
 <#
 .SYNOPSIS
 Install metacodes on Windows from a release archive (or an unpacked release
-unit): the TUI, TinyKG (CLI + daemon) and both Lean kernels, as one isolated
-install with its own state root.
+unit): the TUI, TinyKG (CLI + daemon) and both Lean kernels. The standard
+release at the default prefix keeps its state in %USERPROFILE%\.metacodes
+(%HOME%\.metacodes when HOME is set); a custom -Prefix uses <Prefix>\state
+unless -StateDir is given.
 
 .DESCRIPTION
 This script only unpacks (and refuses a downgrade for a release up to 0.5.0,
@@ -14,6 +16,16 @@ An archive with an `<archive>.sha256` sidecar beside it is checked first.
 It prints the installed version, how to run it and, when the user PATH
 changed, that a new terminal is needed. -Verbose also prints the install's
 paths, its update source and the installed `doctor --strict` report.
+Rerunning over a 0.16-style standard install (default prefix, recorded root
+`state`, no -StateDir) moves <Prefix>\state into %USERPROFILE%\.metacodes
+(%HOME%\.metacodes when HOME is set) and switches to it (staying on
+<Prefix>\state if it holds state and that directory already has another set,
+such as an older development build's). Pass `-StateDir <Prefix>\state` to this
+script to keep the install on the old root; afterwards
+`metacodes --state-dir <Prefix>\state` reopens it only when nothing was moved
+(once moved, <Prefix>\state is removed and the state lives in
+%USERPROFILE%\.metacodes, or %HOME%\.metacodes when HOME is set). Other
+installs keep their state root.
 
 .EXAMPLE
 powershell -ExecutionPolicy Bypass -File scripts\install.ps1 metacodes-<version>-x86_64-windows-gnu.zip
@@ -24,8 +36,9 @@ powershell -File scripts\install.ps1 -Prefix C:\tools\mc-work -Sdk agentcore-<ve
 .EXAMPLE
 powershell -File scripts\install.ps1 -ReleaseBase https://mirror.example/metacodes/releases metacodes-<version>-x86_64-windows-gnu.zip
 
-Once installed, `metacodes update` brings the install up to date from the
-release mirror its record names (doc/UPDATE_DESIGN.md).
+Once installed, `metacodes update` brings the install up to date from CloudBase
+(doc/UPDATE_DESIGN.md) and keeps the recorded state root, whatever it was
+installed from.
 #>
 [CmdletBinding()]
 param(
@@ -44,8 +57,6 @@ param(
     [switch]$NoPath,
     # Let a rerun replace a newer install with this older version.
     [switch]$AllowDowngrade,
-    # The releases mirror the archive came from; the install records it and
-    # `metacodes update` downloads from it (default: the GitHub releases).
     [string]$ReleaseBase,
     # Replace a different version or foreign files at -Prefix.
     [switch]$Force

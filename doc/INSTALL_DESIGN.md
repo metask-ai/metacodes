@@ -52,8 +52,8 @@ Resolution policy (host layer only, `packages/base/src/util/state_root.zig`, pur
 3. `<prefix>/etc/metacodes/install.json` beside the physical executable:
    `{"schema_version":"metacodes-install-v1","version":"…","state_root":"state"}`,
    a relative root being relative to `<prefix>` so the whole install can move
-   (an optional `update_source` member says where `metacodes update` looks:
-   [UPDATE_DESIGN.md](UPDATE_DESIGN.md) §3);
+   (an optional `update_source` member, written only for a development
+   install, names its checkout: [UPDATE_DESIGN.md](UPDATE_DESIGN.md) §3);
 4. `$HOME/.metacodes` (development builds; installs predating this design).
 
 A present but invalid `install.json`, or a relative override, stops the CLI
@@ -108,11 +108,11 @@ run from an extracted release unit or one staged from source (`release:verify`):
 2. writes the chosen state root into `etc/metacodes/install.json` and creates
    the state root (0700), first, so a copy that fails half way can be
    retried without `--force`. A reinstall or upgrade keeps the existing root
-   by default. The same holds for the update source: `--release-base` (a releases mirror) or
-   `--checkout` (the checkout that built a development unit) records one, and
-   without either the record keeps what it had, except that a stable unit
-   over a checkout source updates from the default release base
-   ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §3);
+   by default. The update source is recorded only for a development unit:
+   `--checkout` (the checkout that built it) records the checkout, and a stable
+   unit installed over a checkout clears it. `--release-base` is checked and not
+   recorded, since every install updates from CloudBase
+   ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §3, §15);
 3. copies every file the unit's `manifest.json` lists and re-hashes it at the
    destination (a damaged unit fails on the first mismatch); when it replaces
    another version, removes the files the old manifest listed and the new one
@@ -179,7 +179,12 @@ tool-output artifacts that an AgentCore host writes there), `cache/` and
 default (`model_context.BUNDLED`), which any metacodes run without an install record
 writes; the legacy root's own `models.toml` replaces that one. A shared root
 holding anything else, such as an older development build's sign-in or an
-edited `models.toml`, is left alone and the install keeps `state`.
+edited `models.toml`, is left alone and the install keeps `state`. When the
+install takes over a shared root that already holds a sign-in or settings
+this install did not write (an empty `<prefix>/state` is moved nowhere, so
+this is the usual case), the installer prints which files it will use, how to
+start over (move that folder aside and rerun), and the `--state-dir
+<prefix>/state` that keeps this install's own state instead.
 A failed rename undoes the renames before it, a replaced default
 `models.toml` included, and keeps `state` too, and so does an entry that
 could not be moved: when the merge leaves anything but disposable entries in
@@ -205,20 +210,29 @@ undo itself fails it stays and one line says that each folder holds part of
 the state. `install`, `update` and
 `uninstall` (and their `--help`) start no kernel Runtime, so they never load
 or write `models.toml` in a state root of their own: the installer writes
-only `.env.example` into the state root it chose. The
-legacy directory is removed once only those disposable entries remain in it.
-The installer prints one line saying which of these happened. Rerun the
-installer script to switch an
-existing standard install to this default. `metacodes update` passes no
-`--shared-state` ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §4.2), so it keeps
-the recorded root: the two upgrade paths disagree for an install whose
-record still names `state`, and only a rerun of the script moves it.
-Whether they should agree is open
+only `.env.example` into the state root it chose. After a successful move
+leaves only disposable entries in `<prefix>/state`, the legacy directory is
+removed (`moved`); when there was nothing to move in the first place
+(`nothing_to_move`), `<prefix>/state` is left in place.
+When there was state to move, the installer prints one line saying whether
+it moved or stayed. Rerunning
+`scripts/install.sh` (or `scripts/install.ps1`) over a 0.16-style standard
+install moves `<prefix>/state` into `~/.metacodes` and switches to it (staying
+on `<prefix>/state` when it holds state and `~/.metacodes` already has another
+set, such as an older development build's, or when a move cannot complete);
+`metacodes update` passes no `--shared-state`
+([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §4.2), so it keeps the recorded root.
+Pass `--state-dir <prefix>/state` to `install.sh` (or `-StateDir <prefix>\state`
+to `install.ps1`) at install time to keep the install on the old root;
+afterwards, `metacodes --state-dir <prefix>/state` reopens the old root only
+when nothing was moved (after a move, `<prefix>/state` is removed and the
+moved state lives in `~/.metacodes`, or `%USERPROFILE%\.metacodes` on
+Windows). That split is kept as designed
 ([#1238](https://github.com/metask-ai/metacodes/issues/1238)); units up to
 0.16 have no `--shared-state`, which arrived in 0.17.0 (fe5a8358).
 
 For a 0.16 default install (default prefix, record `state_root` `state`, no
-`--state-dir`), the two paths end in different places:
+`--state-dir` / `-StateDir`), the two paths end in different places:
 
 - A rerun of `scripts/install.sh` or `install.ps1` passes `--shared-state`
   only at the default prefix (and, on macOS/Linux, with the launcher name
@@ -226,8 +240,13 @@ For a 0.16 default install (default prefix, record `state_root` `state`, no
   (`chooseStateRoot`). Then:
   - when `<prefix>/state` is empty or holds only disposable entries
     (`.env.example`, `agentcore/`, `cache/`, `logs/`, the migration journal,
-    the bundled `models.toml`), nothing is moved (`nothing_to_move`) and the
-    record names `~/.metacodes` without checking what it holds;
+    the bundled `models.toml`), nothing is moved (`nothing_to_move`),
+    `<prefix>/state` is left in place, and the record names `~/.metacodes`.
+    When that folder already holds a sign-in or
+    settings this install did not write, the installer prints which files it
+    will use, how to start over, and the `--state-dir <prefix>/state` that keeps
+    the install's own state. Files an earlier interrupted move recorded in its
+    journal are not listed;
   - otherwise the entries are moved into `~/.metacodes` (`migrateLegacyState`)
     when it holds nothing but those disposable entries, and the record then
     names `~/.metacodes`. When it holds anything else, or a session runs from
@@ -243,17 +262,18 @@ For a 0.16 default install (default prefix, record `state_root` `state`, no
 An isolated 0.16 install gets neither `--shared-state` nor a `--state-dir`,
 so both paths keep `state`. On macOS/Linux that is an install with another
 prefix, a `--dev` install, or the default prefix under another launcher name
-(`scripts/install.sh:577-580`). On Windows it is an install with another
-prefix: `scripts/install.ps1:191-194` checks only the prefix and the launcher
+(`scripts/install.sh:586-587`). On Windows it is an install with another
+prefix: `scripts/install.ps1:203-205` checks only the prefix and the launcher
 name does not matter, and the script has no `--dev`.
 
-`metacodes update` has no prefix or launcher-name flag. A leading
-`--state-dir` (`metacodes --state-dir <dir> update`, read by
-`main.zig:665`) only reaches the TinyKG repin (`update.zig:764`), not
-`install --upgrade` (`update.zig:461`), so it cannot name or record a root,
-and a `--state-dir` placed after `update` is an unknown argument
-(`main.zig:661`). Only the installer's `--state-dir`
-(`-StateDir` on Windows) names and records one.
+`metacodes update` has no prefix or launcher-name flag. `install --upgrade`
+(`update.zig:423`) receives neither `--shared-state` nor `--state-dir`, so it
+always preserves the recorded `state_root`. A leading `--state-dir`
+(`metacodes --state-dir <dir> update`, read by `main.zig:665`) only reaches
+the TinyKG repin (`update.zig:730`, forwarded to `kg install` at
+`update.zig:739`), so it cannot name or record a root, and a `--state-dir`
+placed after `update` is an unknown argument (`main.zig:661`). Only the
+installer's `--state-dir` (`-StateDir` on Windows) names and records one.
 
 CI runs both scripts on the verified release unit, and
 release.yml on the archives it publishes. For an isolated install with no
@@ -287,8 +307,8 @@ existing authenticated home state directory.
   and installs the rest. A Rust build that fails does the same: one line
   names the build log, the failed build's output stays in that log, the
   rest of the unit is installed and the exit code is 0. Rerunning
-  `install.sh --dev` once the build works, or the next `metacodes update`
-  that rebuilds the checkout, adds the interface. The script removes the
+  `install.sh --dev` once the build works adds the interface; `metacodes
+  update` does not rebuild a checkout ([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §15). The script removes the
   `dev-unit` and `dev-unit.log` of an earlier build and builds into
   `<checkout>/zig-out`, so before it deletes or builds anything it checks
   that directory, creating it when it is absent: it must be a plain
@@ -329,12 +349,10 @@ removing a worktree never disturbs a running install. An upgrade lets a
 session that is still running the old executable keep running, but not keep
 working fully: the Lean kernels are re-hashed against the old executable's
 pins on every use, so its next formal check fails closed until it restarts
-([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §6.1). `install.sh` records where it
-got the unit — `--release-base <the base it downloaded from>`, the
-`--release-base` given with an archive (the CloudBase installer names
-`https://metacode.metask-ai.com/metacodes`), or with `--dev`
-`--checkout <checkout>` — for a unit whose installer knows the options, and
-`metacodes update` then brings the install up to date from there.
+([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §6.1). `install.sh --dev` records its
+checkout (`--checkout <checkout>`), and `metacodes update` then brings every
+install up to date from CloudBase, whatever it was installed from
+([UPDATE_DESIGN.md](UPDATE_DESIGN.md) §15).
 
 `metacodes uninstall` removes the install the running executable belongs to.
 `install.sh --uninstall` (with the same `--dev`/`--prefix`/`--link-name`

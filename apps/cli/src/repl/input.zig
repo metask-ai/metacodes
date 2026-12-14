@@ -1240,6 +1240,14 @@ pub fn recordNewlineKey(key: newline.Key) void {
 var g_first_raw_entry = std.atomic.Value(bool).init(true);
 
 pub fn enterRawMode(fd: c_int) ?platform_term.SavedMode {
+    return enterRawModeWith(fd, false);
+}
+
+pub fn enterRawModeKeepingInput(fd: c_int) ?platform_term.SavedMode {
+    return enterRawModeWith(fd, true);
+}
+
+fn enterRawModeWith(fd: c_int, keep_input: bool) ?platform_term.SavedMode {
     // 启动探测到期、应答还在路上时终端一直是安静模式(bg_probe.Late):接管它和这期间到的 Kitty
     // 应答,返回探测前的模式供 restoreMode 复原(当前的安静模式不是要复原的那个)。
     const handed = bg_probe.handOver(fd);
@@ -1247,7 +1255,7 @@ pub fn enterRawMode(fd: c_int) ?platform_term.SavedMode {
     const original = if (handed) |late| late.original else null;
     // 模式切换走可移植 platform/terminal(POSIX termios / Windows console mode)。
     const startup = g_first_raw_entry.swap(false, .acq_rel);
-    const orig = (if (startup) platform_term.enterRawKeepingInput(fd) else platform_term.enterRaw(fd)) orelse {
+    const orig = (if (startup or keep_input) platform_term.enterRawKeepingInput(fd) else platform_term.enterRaw(fd)) orelse {
         if (original) |o| platform_term.restoreModeKeepingInput(fd, o);
         return null;
     };
@@ -1377,6 +1385,12 @@ pub fn restoreMode(fd: c_int, orig: platform_term.SavedMode) void {
     disarmRescue();
     emitDisableSequences(fd);
     platform_term.restoreMode(fd, orig); // POSIX tcsetattr / Windows SetConsoleMode
+}
+
+pub fn restoreModeKeepingInput(fd: c_int, orig: platform_term.SavedMode) void {
+    disarmRescue();
+    emitDisableSequences(fd);
+    platform_term.restoreModeKeepingInput(fd, orig);
 }
 
 const rescue_capacity = 64;

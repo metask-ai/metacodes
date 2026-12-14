@@ -90,6 +90,11 @@ while True:
     time.sleep(0.05)
 """
 
+STAND_IN_UNREADY_CLI = """#!/bin/sh
+printf 'PID %s\\n' "$$"
+exec sleep 30
+"""
+
 
 def stop_group(pid: int) -> None:
     try:
@@ -216,6 +221,32 @@ class NpmPublishTest(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 self.fail(f"{sent.name} sent to the launcher did not reach the CLI")
             self.assertEqual(process.stdout.readline().strip(), sent.name[3:])
+
+    @unittest.skipIf(shutil.which("node") is None or host_target() is None, "needs node on macOS or Linux")
+    def test_launcher_stops_a_child_that_has_not_installed_its_signal_handlers(self):
+        fake_dist(self.dist)
+        npm.stage(self.dist, self.work, ROOT)
+        modules = Path(self.tmp.name) / "node_modules" / "@metask-labs"
+        modules.mkdir(parents=True)
+        shutil.copytree(self.work / "metacodes", modules / "metacodes")
+        platform_package = npm.package_name(npm.METACODES, host_target()).split("/")[1]
+        shutil.copytree(self.work / platform_package, modules / platform_package)
+        executable = modules / platform_package / "unit/bin/metacodes"
+        executable.write_text(STAND_IN_UNREADY_CLI, encoding="utf-8")
+        launcher = str(modules / "metacodes/bin/metacodes.js")
+        for sent, status in ((signal.SIGINT, 130), (signal.SIGTERM, 143)):
+            with self.subTest(signal=sent.name):
+                process = subprocess.Popen(["node", launcher], stdout=subprocess.PIPE, text=True, start_new_session=True)
+                self.addCleanup(process.stdout.close)
+                self.addCleanup(stop_group, process.pid)
+                child = int(process.stdout.readline().split()[1])
+                os.kill(process.pid, sent)
+                try:
+                    self.assertEqual(process.wait(timeout=10), status)
+                except subprocess.TimeoutExpired:
+                    self.fail(f"{sent.name} sent to the launcher did not reach the CLI")
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child, 0)
 
     def test_stage_takes_only_the_product_this_tag_releases(self):
         fake_dist(self.dist)

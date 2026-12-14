@@ -23,7 +23,7 @@ concurrency:
 jobs:
   probe:
     name: Terminal.app keys (${{ matrix.runner }})
-    timeout-minutes: 30
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -42,6 +42,8 @@ jobs:
           uname -m
           python3 --version
           mkdir -p "$RUNNER_TEMP/apple-terminal-keys"
+      - name: Settings and built-in profiles before any change
+        run: python3 scripts/apple_terminal_keys.py fresh-probe --out "$RUNNER_TEMP/apple-terminal-keys/fresh"
       - name: Unit tests
         run: python3 -m unittest scripts.tests.test_apple_terminal_keys -v
       - name: Automation grants before
@@ -49,6 +51,20 @@ jobs:
           query="select service, client, auth_value, coalesce(indirect_object_identifier, '') from access where service in ('kTCCServiceAppleEvents', 'kTCCServiceAccessibility', 'kTCCServicePostEvent') order by 1, 2, 4"
           sqlite3 "$HOME/Library/Application Support/com.apple.TCC/TCC.db" "$query" | tee "$RUNNER_TEMP/apple-terminal-keys/grants-before.txt" || true
           sudo sqlite3 "/Library/Application Support/com.apple.TCC/TCC.db" "$query" | tee "$RUNNER_TEMP/apple-terminal-keys/system-grants-before.txt" || true
+      - name: TCC on a clean grant
+        if: ${{ !cancelled() }}
+        run: python3 scripts/apple_terminal_keys.py tcc-probe --real-terminal --out "$RUNNER_TEMP/apple-terminal-keys/tcc"
+      - name: Clean grant result
+        if: ${{ !cancelled() }}
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          {
+            echo "### $RUNNER_LABEL, first AppleScript on a clean grant"
+            echo '```json'
+            cat "$RUNNER_TEMP/apple-terminal-keys/tcc/tcc.json" 2>/dev/null || echo "not run"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Keys in an untouched Terminal
         run: python3 scripts/apple_terminal_keys.py probe --key shift-return --key return --key f5 --key shift-right --key option-left --out "$RUNNER_TEMP/apple-terminal-keys/probe"
       - name: Reload experiment on a temporary profile
@@ -57,6 +73,27 @@ jobs:
       - name: Reload experiment on the default profile
         if: ${{ !cancelled() }}
         run: python3 scripts/apple_terminal_keys.py reload-experiment --real-terminal --base default --set-default --restart-terminal --screenshots --out "$RUNNER_TEMP/apple-terminal-keys/default"
+      - name: Focus during an import
+        if: ${{ !cancelled() }}
+        run: python3 scripts/apple_terminal_keys.py focus-probe --real-terminal --out "$RUNNER_TEMP/apple-terminal-keys/focus"
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        if: ${{ !cancelled() }}
+        with:
+          version: 0.16.0
+          use-cache: false
+      - name: Build metacodes for the product check
+        if: ${{ !cancelled() }}
+        run: zig build --prefix "$RUNNER_TEMP/apple-terminal-keys/install"
+      - name: Product check
+        if: ${{ !cancelled() }}
+        env:
+          METACODES_BINARY: ${{ runner.temp }}/apple-terminal-keys/install/bin/metacodes
+        run: python3 scripts/apple_terminal_keys.py product-check --real-terminal --binary "$METACODES_BINARY" --out "$RUNNER_TEMP/apple-terminal-keys/product"
+      - name: Product check with Terminal reopened before the undo
+        if: ${{ !cancelled() }}
+        env:
+          METACODES_BINARY: ${{ runner.temp }}/apple-terminal-keys/install/bin/metacodes
+        run: python3 scripts/apple_terminal_keys.py product-check --real-terminal --reopen --binary "$METACODES_BINARY" --out "$RUNNER_TEMP/apple-terminal-keys/product-reopen"
       - name: Automation grants after
         if: ${{ !cancelled() }}
         run: |
@@ -79,6 +116,33 @@ jobs:
               } | tee -a "$GITHUB_STEP_SUMMARY"
             fi
           done
+      - name: Route 2 checks
+        if: ${{ !cancelled() }}
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          for check in product product-reopen; do
+            table="$RUNNER_TEMP/apple-terminal-keys/$check/product.md"
+            if [ -f "$table" ]; then
+              {
+                echo "### $RUNNER_LABEL, $check"
+                echo
+                cat "$table"
+                echo
+              } | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+          done
+      - name: Settings before any change result
+        if: ${{ !cancelled() }}
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+        run: |
+          {
+            echo "### $RUNNER_LABEL, settings and built-in profiles before any change"
+            echo '```json'
+            cat "$RUNNER_TEMP/apple-terminal-keys/fresh/fresh.json" 2>/dev/null || echo "not run"
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() }}
         with:

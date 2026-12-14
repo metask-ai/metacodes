@@ -50,6 +50,7 @@ fn the_picker_reads_the_catalog_through_list_offers() {
             revision: 0,
             display_name: "x".into(),
             controls: Vec::new(),
+            effort_label: None,
             scope: metacodes_tui::app::model_picker::Scope::Session,
             via: None,
         };

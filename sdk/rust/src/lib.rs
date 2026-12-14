@@ -895,6 +895,10 @@ impl TeamworkApi {
     pub fn start(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
         self.table().start
     }
+
+    pub fn abort_interview(self) -> raw::metask_agentcore_session_json_request_fn_v1 {
+        self.table().abort_interview
+    }
 }
 
 unsafe fn validate_teamwork_api(ptr: *const raw::metask_agentcore_teamwork_api_v1) -> bool {
@@ -910,6 +914,7 @@ unsafe fn validate_teamwork_api(ptr: *const raw::metask_agentcore_teamwork_api_v
         && table.prepare.is_some()
         && table.interview.is_some()
         && table.start.is_some()
+        && table.abort_interview.is_some()
 }
 
 unsafe fn validate_provider_api(ptr: *const raw::metask_agentcore_provider_api_v1) -> bool {
@@ -1455,7 +1460,7 @@ mod tests {
 
     #[test]
     fn revision_fifteen_layout_codes_and_host_buffer_helpers_are_exact() {
-        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 34);
+        assert_eq!(raw::METASK_AGENTCORE_ABI_REVISION, 35);
         assert_eq!(raw::METASK_AGENTCORE_PREVIEW_ALL, 31);
         assert_eq!(
             std::mem::size_of::<raw::metask_agentcore_runtime_settings_v1>(),
@@ -1631,7 +1636,7 @@ mod tests {
             48
         );
         assert_eq!(size_of::<raw::metask_agentcore_kg_api_v1>(), 32);
-        assert_eq!(size_of::<raw::metask_agentcore_teamwork_api_v1>(), 40);
+        assert_eq!(size_of::<raw::metask_agentcore_teamwork_api_v1>(), 48);
         assert_eq!(size_of::<raw::metask_agentcore_api_v1>(), 144);
         assert_eq!(
             size_of::<raw::metask_agentcore_process_plugin_source_v1>(),

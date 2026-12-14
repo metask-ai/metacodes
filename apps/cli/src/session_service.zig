@@ -104,8 +104,9 @@ pub const SessionService = struct {
         }
         if (eql(u8, verb, "effort")) {
             if (args.len == 0) return .{ .kind = .unhandled, .ok = true }; // 无参=展示当前→caller
+            if (std.ascii.eqlIgnoreCase(args, "default")) return self.clearReasoningEffort();
             const effort = types.ReasoningEffort.parse(args) orelse {
-                return .{ .kind = .err, .ok = false, .data = .{ .text = "invalid effort (none|minimal|low|medium|high|xhigh|max)" } };
+                return .{ .kind = .err, .ok = false, .data = .{ .text = "invalid effort (none|minimal|low|medium|high|xhigh|max|default)" } };
             };
             return self.setReasoningEffort(effort);
         }
@@ -130,9 +131,11 @@ pub const SessionService = struct {
             .model => |m| m,
             .refused => |outcome| return outcome,
         };
+        const model_changed = !std.mem.eql(u8, resolved, self.app.activeModel());
         self.app.switchModel(resolved) catch |e| {
             return .{ .kind = .err, .ok = false, .data = .{ .err_name = @errorName(e) } };
         };
+        if (model_changed) self.app.clearReasoningEffort();
         self.app.persistLoginSelection();
         return .{ .kind = .model_changed, .ok = true, .data = .{ .model = self.app.activeModel() } };
     }
@@ -157,6 +160,7 @@ pub const SessionService = struct {
             self.app.switchModel(resolved) catch |e| {
                 return .{ .kind = .err, .ok = false, .data = .{ .err_name = @errorName(e) } };
             };
+            self.app.clearReasoningEffort();
         }
         return .{ .kind = .model_changed, .ok = true, .data = .{ .model = self.app.activeModel() } };
     }
@@ -226,6 +230,11 @@ pub const SessionService = struct {
             return .{ .kind = .err, .ok = false, .data = .{ .err_name = @errorName(e) } };
         };
         return .{ .kind = .dirs_changed, .ok = true, .data = .{ .dir = dir } };
+    }
+
+    pub fn clearReasoningEffort(self: *SessionService) CommandOutcome {
+        self.app.clearReasoningEffort();
+        return .{ .kind = .reasoning_changed, .ok = true, .data = .{ .text = "default" } };
     }
 
     pub fn setReasoningEffort(self: *SessionService, effort: types.ReasoningEffort) CommandOutcome {

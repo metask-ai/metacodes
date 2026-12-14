@@ -13,9 +13,11 @@ Goals:
 - One command, run from an installed executable, brings *that* install up to
   date from the source it was installed from, on every release platform
   (macOS, Linux, Windows):
-  - a **release install** moves to the newest published stable release, or a
-    named one. It uses the mirror the install came from, if it came from one;
-  - a **development install** is rebuilt from the checkout it was built from.
+  - every install moves to the newest published stable release, or a named
+    one, from CloudBase (`https://metacode.metask-ai.com/metacodes`), whatever
+    it was installed from. A development install is replaced by that release;
+    `scripts/install.sh --dev` brings the development build back. `--release-base`
+    names another base for one run and records nothing (§3, §15).
 - The prefix, the state root, the launcher and the SDK, if one is installed,
   all stay as they are.
 - Nothing new is trusted, and no install logic is written a second time. A
@@ -42,38 +44,36 @@ Non-goals:
   §4.2 step 6.
 - **Building a development install on Windows.** There is no from-source
   installer there (`install.sh --dev` is POSIX, and the kernel builds are
-  shell scripts), so a Windows install records no checkout and update says
-  why (§4.3).
+  shell scripts), so a Windows install records no checkout, and an install
+  from a checkout is replaced by the release (§4.3).
 
 ## 2. Command surface
 
 ```
 metacodes [--state-dir DIR] update [--check] [--version X.Y.Z]
-          [--release-base URL] [--pull] [--allow-downgrade] [--no-sdk]
+          [--release-base URL] [--allow-downgrade] [--no-sdk]
           [--ignore-running] [--json] [--verbose]
 ```
 
 | Option | Meaning |
 |---|---|
-| (none) | release install: the latest release its base names (§4.2 step 2). Development install: rebuild the checkout as it is |
+| (none) | the latest release CloudBase names (§4.2 step 2). A development install is replaced by it (§4.3) |
 | `--check` | report what would happen and change nothing. When an update or repair is available it also lists the sessions that would refuse it and the TinyKG service a real run would stop (§4.1 step 4). Exit 0 when there is nothing to do, 3 when an update or repair is available, sessions or not |
-| `--version X.Y.Z` | release install only: that published release instead of the latest |
-| `--release-base URL` | release install only: a mirror, either of `https://github.com/metask-ai/metacodes/releases` with the same `latest` and `download/<tag>/<asset>` layout, or with CloudBase's `latest.txt` layout (§4.2 step 2, §14). It is recorded, so later updates use it too (§3). `scripts/install.sh --release-base` downloads only from the releases-page layout |
-| `--pull` | development install only: `git pull --ff-only` in the checkout first |
-| `--allow-downgrade` | let `--version` name an older release, or a checkout carry an older version, than the one installed |
+| `--version X.Y.Z` | that published release instead of the latest (for a development install, the release it is replaced with) |
+| `--release-base URL` | a releases base for this run only: `https://github.com/metask-ai/metacodes/releases` (the same `latest` and `download/<tag>/<asset>` layout), or CloudBase's `latest.txt` layout (§4.2 step 2, §14, §15). Nothing is recorded: the next update reads CloudBase again. `scripts/install.sh --release-base` downloads only from the releases-page layout |
+| `--pull` | refused (exit 2): a checkout is rebuilt by its own `sh <checkout>/scripts/install.sh --dev` (§4.3) |
+| `--allow-downgrade` | let `--version` name an older release than the one installed (a development install is replaced without it, §4.3) |
 | `--no-sdk` | do not refresh the AgentCore SDK even though the install has one; the installed SDK stays |
 | `--ignore-running` | update while sessions run from this install (§6). Refused on Windows |
-| `--verbose` | show the details. A release update otherwise prints only `metacodes <from> → <to>`, then `metacodes <to> is updated.` and `run: <command>` (and sessions left running); with `--verbose` it also prints the release base it checks, each download and its digest check, the TinyKG service it stops and repins, the installer's own output and the path of the changelog. A development update always shows the details (§4.3); `--verbose` adds the whole build and the doctor's report. Passed on as `--verbose` only to an installer whose `--help` names it |
+| `--verbose` | show the details. A release update otherwise prints only `metacodes <from> → <to>`, then `metacodes <to> is updated.` and `run: <command>` (and sessions left running); with `--verbose` it also prints the release base it checks, each download and its digest check, the TinyKG service it stops and repins, the installer's own output and the path of the changelog. A development install is replaced by the release and the update says so, with how to go back (§4.3). Passed on as `--verbose` only to an installer whose `--help` names it |
 | `--json` | one result document on stdout: `{action, source, from, to, prefix, origin, sdk, checked_only, stopped_services[], running_sessions[], sessions[], services[], notes[]}`; a failure prints `{action: "refused", error}`. `stopped_services` and `running_sessions` are what a real run did: the service pids it stopped and the sessions it left running (`--ignore-running`); they are always empty under `--check`. `sessions` and `services` are what `--check` found: the session pids that would refuse the update and the service pids a real run would stop; they are always empty without `--check` |
 
 `action` is one of `up_to_date`, `newer_installed`, `upgrade`, `downgrade`,
-`repair`, `rebuild` or `refused`. `source` is `release` or `checkout`. `origin`
-is the release base or the checkout used.
+`repair` or `refused`. `source` is always `release`. `origin` is the release
+base used.
 
-An option that does not apply to the install's source is a usage error, not
-something to ignore: `--pull` on a release install, or `--version` or
-`--release-base` on a development install. So is `--check --pull`: `--check`
-changes nothing, and a pull changes the checkout.
+`--pull` is a usage error whatever the install (exit 2), and it names the
+commands that rebuild a checkout instead. Update never pulls, merges or builds.
 
 Exit codes:
 
@@ -92,74 +92,53 @@ repair.
 
 ## 3. Where an install updates from: the install record
 
-`etc/metacodes/install.json` (schema `metacodes-install-v1`) gains one
-optional member that says where the install came from:
+Every install updates from the release base CloudBase serves,
+`https://metacode.metask-ai.com/metacodes` (`release_source.default_release_base`),
+whatever it was installed from: a GitHub release, an archive, the CloudBase
+installer, or a checkout (`scripts/install.sh --dev`). `--release-base` names
+another base for one `update` run (§2). Nothing is recorded for later runs.
+
+`etc/metacodes/install.json` (schema `metacodes-install-v1`) keeps one optional
+member, `update_source`, and only a development install writes it:
 
 ```json
 {
   "schema_version": "metacodes-install-v1",
-  "version": "0.8.0",
+  "version": "0.18.3-dev+32fdd5b198fd",
   "state_root": "state",
-  "update_source": { "kind": "release", "base": "https://mirror.example/metacodes/releases" }
+  "update_source": { "kind": "checkout", "path": "/home/me/src/metacodes" }
 }
 ```
 
-or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
-
-- **One tagged member, not two optional ones**, so "a release base and a
-  checkout" cannot be represented. Every reader of `install.json`
-  (`util/state_root.zig`, `install.zig`, `install.sh`, `install.ps1`) already
-  ignores unknown members or reads its own keys line by line, so the schema
-  stays `metacodes-install-v1`.
-- **Who writes it.** The installer, from two new options:
-  - `metacodes install --release-base URL` records a release source. The
-    default GitHub base is not recorded: a missing member means "the
-    default". Passing the default URL therefore clears a mirror.
-  - `metacodes install --checkout DIR` records a checkout source.
-  - Giving both is a usage error.
-- **Neither option given** (an archive installed by hand, or `install.ps1`
-  without `-ReleaseBase`): the installer keeps the previous record's source,
-  as it already keeps the recorded state root. A fresh install gets none.
-  The one exception is a checkout source under a `stable` unit: a published
-  release installed by hand over a development prefix records no source, so
-  it updates from the default release base without the user doing anything.
-  Otherwise the next `metacodes update` would rebuild the checkout over the
-  release just installed. A `pre` unit keeps the checkout, and so does a
-  mirror under any unit.
-- **An explicit option decides.** `--release-base` records its base and
-  `--checkout` its checkout whatever the unit's channel: a clean checkout at
-  a release tag builds a `stable` unit (release/LAYOUT.md), and
-  `install.sh --dev` passes `--checkout` with it, so a development install
-  keeps its checkout.
-- **A malformed member never costs the state root.** `update_source` is
-  parsed apart from the rest of the record. A member that is not a valid
-  source is dropped with a note by the installer, and refused by `update`
+- **Who writes it.** `metacodes install --checkout DIR` (which
+  `scripts/install.sh --dev` passes) records the checkout. A stable unit
+  installed over a checkout clears it; a `pre` unit keeps it. A release install
+  records no member, and a fresh install has none.
+- **`--release-base` is checked and never recorded.** `metacodes install
+  --release-base URL` validates the URL (`release_source.parseBase`) and keeps
+  nothing. A unit older than 0.18.2 records the base it is given, because its
+  installer cannot know that CloudBase is the default; `update` gives such a
+  unit CloudBase (§4.2 step 8).
+- **Records written by 0.18.1 and older** with a member
+  `{"kind": "release", "base": …}` (CloudBase, GitHub or another mirror) still
+  parse, are never an invalid record, and are ignored by `update`. The next
+  install or upgrade clears the member.
+- **A malformed member never costs the state root.** `update_source` is parsed
+  apart from the rest of the record. A member that is not a valid source is
+  dropped with a note by the installer, and refused by `update`
   (`InvalidUpdateSource`).
-- **Validation**, done by the installer (the installer of the unit being
-  installed is what writes the record) and again by `update` before using
-  the value:
-  - A base is an absolute `https://` URL, or `http://` to a loopback host,
-    with no user-info, query or fragment. A credential in a recorded URL
-    would leak into every request and, across a redirect, into another host
-    (Zig 0.16 forwards request headers on redirect). A trailing `/` is
-    dropped.
-  - A checkout is an absolute path.
-- **Who passes them.**
-  - `install.sh` passes `--release-base <the base it downloaded from>` for a
-    published release, and `--checkout <checkout>` with `--dev`. With an
-    archive it passes the `--release-base` it was given, if any: the CloudBase
-    installer, which downloads the archive itself, names
-    `https://metacode.metask-ai.com/metacodes` this way (§14).
-  - `install.ps1 -ReleaseBase URL` passes it through. That script installs
-    an archive and downloads nothing, so the user names the mirror the
-    archive came from.
-  - `update` passes `--release-base <the base it used>` to the release it
-    installs, so the record always names the source of the version it holds.
-  - Every caller probes the unit's `install --help` first and passes an
-    option only to a unit that names it, as `install.sh` already does for
-    `--allow-downgrade`. Units up to 0.7.0 know neither option.
-- **Precedence in `update`:** `--release-base` > the record's release
-  source > the default base.
+- **Validation**, done by the installer and again by `update` before using a
+  value. A checkout is an absolute path. A base is an absolute `https://` URL,
+  or `http://` to a loopback host, with no user-info, query or fragment.
+- **Who passes what.** `install.sh` passes `--checkout <checkout>` with `--dev`,
+  and `--release-base` only when it was given one on its own command line, to a
+  unit that names the option. `update` passes `--release-base
+  https://metacode.metask-ai.com/metacodes` to a staged unit older than 0.18.2,
+  and nothing to a newer one. Every caller probes the unit's `install --help`
+  first and passes an option only to a unit that names it.
+- **Precedence in `update`:** `--release-base`, then the default base. The
+  record is read for one thing only: to recognise a checkout, for the
+  replacement notice and the way back (§4.3).
 
 ## 4. Flow
 
@@ -174,12 +153,7 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
    - **No install record.** This is an unpacked unit or a build output, not
      an install. Point to `install.sh` or `metacodes install --prefix`.
    - **An invalid `update_source`** (§3).
-   - **Channel `pre` without a recorded source** (a development install
-     from before §3, or one installed by hand). Point to
-     `scripts/install.sh --dev` in its checkout once; after that, update
-     knows the checkout. `--release-base` overrides this, for a user who
-     wants a release there.
-   - **A development source on Windows** (§1).
+   - **`--pull`** (§4.3).
 
    The asset to fetch is named by the installed manifest's `target.id` (the
    executable that runs `update` was built for it). Without a readable
@@ -196,7 +170,7 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
    the manifest version, every file the manifest lists is present with its
    digest, and so is every file of `sdk/agentcore/manifest.json` when that
    exists (§8). Keep the old manifest's TinyKG digests for §6.3.
-4. **Plan** per source (§4.2, §4.3). `--check` reports the plan here and
+4. **Plan** (§4.2, §4.3). `--check` reports the plan here and
    stops. When the plan changes the install, it first runs step 5's scan and
    reports what it found without acting on it: the sessions, listed as a
    real run lists them, with "the update would be refused until they exit"
@@ -209,7 +183,7 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
    `--ignore-running`: once before any download, so a refusal costs nothing,
    and again after this install's TinyKG service has been stopped, which
    happens only once everything is downloaded and verified.
-6. **Install** per source (§4.2, §4.3). The installer ends with
+6. **Install** (§4.2). The installer ends with
    `doctor --strict` on the result, which prints `doctor: ok` when it passes
    and its whole report when it fails or with `--verbose`.
 7. **Refresh the TinyKG pin** if the TinyKG binaries changed (§6.3).
@@ -224,7 +198,7 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
 1. **Base** by the precedence in §3.
 2. **Tag and files.** A base has one of two layouts
    (`release_fetch.Layout`):
-   - **A releases page** (GitHub, the default, and its mirrors): GET
+   - **A releases page** (GitHub's, or a mirror of its layout): GET
      `<base>/latest` without following the redirect and take the tag from
      `Location: …/tag/<tag>`. This is the same request `install.sh` makes:
      it is not the API and has no rate limit. The files are
@@ -248,7 +222,7 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
    must be a bare stable `X.Y.Z`, the only form `release.yml` publishes.
    Drafts and pre-releases are never `latest`.
 3. **Plan.** `planRelease(installed, intact, target, explicit,
-   allow_downgrade)` is a pure function with a table test:
+   allow_downgrade, from_development)` is a pure function with a table test:
 
    | target vs installed | intact | `--version` | action |
    |---|---|---|---|
@@ -258,6 +232,7 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
    | older | yes | no | `newer_installed`: GitHub's Latest label can point at an older maintenance release (RELEASE_AUTOMATION_DESIGN.md §4); nothing is done, exit 0 |
    | older | no | no | `repair`: reinstall the *installed* version (the tag becomes that version), never the older latest |
    | older | any | yes | `refused` without `--allow-downgrade`, else `downgrade` |
+   | any, `from_development` (a checkout, or a `pre` unit) | any | any | `upgrade`: the release replaces the build whatever its number (§4.3) |
 
    For an install that is not intact, "installed" means the higher of the
    record version and the manifest version, so a half-finished upgrade is
@@ -306,50 +281,41 @@ or `{"kind": "checkout", "path": "/home/me/src/metacodes"}`.
    - **No `--link`:** the launcher execs `<prefix>/bin/metacodes`, and that
      path does not change.
    - **Never `--force`.**
-   - **`--allow-downgrade` and `--release-base`** go only to a unit whose
-     `install --help` names them. Units up to 0.5.0 know neither and do not
-     check the order, but update has already decided the order itself.
+   - **`--allow-downgrade`** goes only to a unit whose `install --help` names
+     it, and only when the release is older than the installed version (a
+     development build can be ahead of the latest release; §4.3).
+     **`--release-base`** goes to a unit older than 0.18.2, with CloudBase; a
+     newer unit records nothing. Units up to 0.5.0 know neither and do not check
+     the order, but update has already decided the order itself.
 
 ### 4.3 A development install
 
-1. **Checkout.** Take `update_source.path`. It must still be a metacodes
-   checkout, by the same tests `install.sh --dev` makes (`build.zig`,
-   `release/manifest_contract.zig`, `scripts/kernel_pins.py`,
-   `scripts/install.sh`). A removed worktree is refused with the path it had.
-   On Windows this step is refused: no from-source installer exists there.
-2. **`--pull`:** `git -C <checkout> pull --ff-only`, and stop if it fails.
-   Update never merges, rebases or stashes the user's work.
-3. **Plan.** `planCheckout(installed, intact, head, allow_downgrade)` is a
-   pure function with a table test. `head` is `git rev-parse HEAD`, whether
-   the tree is dirty (`git status --porcelain`), and the checkout's
-   `build.zig.zon` version:
+A development install (its record names a checkout, or its unit is `pre`)
+takes the steps of §4.2, with three differences.
 
-   | checkout vs install | intact | action |
-   |---|---|---|
-   | same commit, both clean | yes | `up_to_date`: no build |
-   | same commit, both clean | no | `repair` (a rebuild) |
-   | another commit, or either side dirty | any | `rebuild` |
-   | checkout version older than installed | any | `refused` without `--allow-downgrade` (a checkout switched to an old branch) |
+1. **Always a move.** `planRelease` returns `upgrade` to the target whatever its
+   number. `main` runs ahead of the last release (`0.18.3-dev+<sha>` while the
+   latest release is `0.18.2`), so a comparison would report `newer_installed`
+   almost always. When the release is older than the build (`install.isOlder`),
+   the installer gets `--allow-downgrade`.
+2. **No checkout work.** Update does not read, pull, build or stash the
+   checkout. `--pull` is refused (`PullNotSupported`, exit 2) and names the
+   commands that rebuild it: `git -C <checkout> pull --ff-only` and
+   `sh <checkout>/scripts/install.sh --dev`.
+3. **The replacement is said out loud.** The first line names the source:
+   `metacodes <from> (source build from <checkout>) → <to>` (a `pre` install
+   with no recorded checkout says `development build`). The run then prints
+   `metacodes <to> is updated.` and `run:` as usual, then
+   `replaced the source build with release <to>; to return to a dev build, run:`
+   and `sh <checkout>/scripts/install.sh --dev --prefix <prefix>` on the next
+   line. A `pre` install with no recorded checkout gets
+   `scripts/install.sh --dev --prefix <prefix>`, to run from its checkout.
+   `--check` prints the same plan and return command, changes nothing, and
+   exits 3.
 
-   A dirty tree always rebuilds, because update cannot know what changed.
-4. **Delegate** to the checkout's own installer:
-   `sh <checkout>/scripts/install.sh --dev --source <checkout> --prefix
-   <prefix> --no-link [--no-sdk] [--allow-downgrade] [--verbose]`, with stdin
-   closed, output relayed, and the environment inherited (it needs `zig`,
-   `python3` and `elan` on `PATH`, as `--dev` always has; with `cargo` on
-   `PATH` it builds the Rust interface into the unit too, and without it,
-   or when that build fails, says in one line that the rebuilt install has
-   only the built-in interface and still exits 0). The script prints
-   one line a build step and writes the build output to
-   `<checkout>/zig-out/dev-unit.log`; a failed step prints the last 40 lines
-   of that log and its path, and the script's exit code is the step's.
-   - **`--verbose`:** only with update's `--verbose`, and only when the
-     script's `--help` names it; the whole build then goes to the terminal.
-   - **`--no-link`:** the launcher stays as it is.
-   - **`--no-sdk`:** only when the install has no SDK, or `--no-sdk` was
-     given.
-   - The script builds the unit the way `release.yml` does and installs it
-     with `--checkout`, so the record keeps naming the checkout.
+The installer that runs clears the checkout from the record: the record then
+names the release and nothing else. The state root is kept. Sessions refuse the
+update and this install's TinyKG service is stopped, as for any install.
 
 ### Why the source installs itself
 
@@ -624,6 +590,9 @@ under the lock.
 
 ## 11. Evidence
 
+*Evidence as of 2026-10-25. Where §15 (2026-12-11) changed a case (the default base, recorded
+mirrors, checkout rebuilds), `apps/cli/tests/component/update_test.zig` asserts §15 instead.*
+
 Declaration = wiring = L2 (AGENTS.md).
 
 **L1:**
@@ -702,9 +671,10 @@ checked by hand against GitHub once two releases that ship `update` exist
    `--ignore-running` overrides that on POSIX.
 2. **Windows:** part of the first implementation.
 3. **Mirror:** recorded in `install.json` at install time (`update_source`,
-   §3), and used by later updates.
+   §3), and used by later updates. *(Superseded by §15: nothing is recorded.)*
 4. **Development installs:** rebuilt from the recorded checkout (§4.3);
-   `--pull` is opt-in and fast-forward only.
+   `--pull` is opt-in and fast-forward only. *(Superseded by §15: a development
+   install is replaced by the release, and `--pull` is refused.)*
 
 ## 13. The update notice (2026-11-21)
 
@@ -754,11 +724,10 @@ its installs updated from GitHub, and
 `update --release-base https://metacode.metask-ai.com/metacodes` failed with
 `NoLatestTag`: CloudBase has no `/latest` redirect.
 
-- **The default stays GitHub Releases.** A record without `update_source`
-  updates from GitHub, and nothing writes a CloudBase base into a record
-  unless CloudBase was named. CloudBase is published by hand and can lag
-  behind the releases, so it is a mirror an install opts into, not the
-  default.
+- **The default stays GitHub Releases.** *(Superseded by §15: CloudBase is the
+  default for every install.)* A record without `update_source` updates from
+  GitHub, and nothing writes a CloudBase base into a record unless CloudBase was
+  named.
 - **CloudBase installs record CloudBase.** `install.sh --release-base URL`
   with an archive passes the base to the unit, which records it. The
   CloudBase installer passes
@@ -779,3 +748,41 @@ its installs updated from GitHub, and
 | `apps/cli/src/app/update.zig`, `apps/cli/src/app/update_notice.zig` | without `--version`, `Fetcher.latest` names the tag before planning; with `--version`, the plan comes first and `Fetcher.releaseFiles` finds the files only once an upgrade, downgrade or repair outside `--check` needs them. A failure names the base. The update notice uses `Fetcher.latest` |
 | `scripts/install.sh` | `--release-base` with an archive is passed to the unit |
 | `apps/cli/tests/component/update_test.zig`, `scripts/tests/test_install_scripts.py` | a loopback CloudBase stand-in (`latest.txt`, `--version`, `--release-base`, a malformed manifest, and `200` with a fallback page for every missing file, and a SHA256SUMS that does not parse); a fresh install records nothing and asks GitHub; a CloudBase record asks CloudBase; `install.sh` passes `--release-base` with a `.tar.gz` archive. A curl stand-in keeps every test off both hosts |
+
+## 15. CloudBase is the default for every install (2026-12-11, C1)
+
+Owner decision, 2026-12-11: every install updates from CloudBase, source
+installs included. `--release-base` is a per-run override. There is no
+automatic fallback to GitHub. Publishing is semi-automatic, and GitHub holds no
+cloud credentials (the publisher is a separate change, §14 and
+RELEASE_AUTOMATION_DESIGN.md).
+
+- **One default.** `release_source.default_release_base` is
+  `cloudbase_release_base`. `update` and the startup notice read it for every
+  release install, whatever its record says. GitHub's releases page is
+  `release_source.github_release_base`, used only through `--release-base`.
+- **Records.** Only a checkout is recorded (§3). Records from 0.18.1 and older
+  that name a base still parse and are ignored; the next install or upgrade
+  clears them.
+- **Migration.** A 0.18.1 or older install reaches CloudBase with one update.
+  A GitHub install fetches 0.18.2 from GitHub once, because its own binary
+  defaults to GitHub; 0.18.2 records nothing, and every later update reads
+  CloudBase. A CloudBase-installer install already reads CloudBase.
+- **Startup notice.** As §13, with the base CloudBase for every release
+  install. A development install (a checkout, or a `-dev` version) is still
+  never offered at startup.
+- **No fallback.** A CloudBase that lags behind, or answers a fallback page,
+  fails loudly, naming the base and the URL (§4.2). The way to read GitHub is
+  `--release-base https://github.com/metask-ai/metacodes/releases`, for that run.
+- **Source installs.** `update` replaces a source install with the latest
+  release and says how to go back (§4.3). Nothing is downgraded silently.
+
+| File | Change |
+|---|---|
+| `apps/cli/src/app/release_source.zig` | `github_release_base`; `default_release_base` is CloudBase |
+| `apps/cli/src/app/release_fetch.zig` | `Layout.of(github_release_base)` is the releases page |
+| `apps/cli/src/app/update.zig` | one route for every install (`--release-base`, else the default); `runCheckout` and the checkout plan removed; `--pull` refused; `Hooks.release_base` |
+| `apps/cli/src/app/install.zig` | records only a checkout; `--release-base` is checked and not recorded; a reuse notice for a home state root (§3) |
+| `apps/cli/src/app/update_notice.zig` | CloudBase for every release install; a checkout is never offered |
+| `apps/cli/src/main.zig` | usage and failure hints name the GitHub escape hatch |
+| `scripts/install.sh`, `scripts/install.ps1` | `--release-base` is passed only when named, and only to a unit that records it |
