@@ -1,45 +1,12 @@
-//! TuiBackend:把 UiBackend vtable 接到现有 RenderRegion。
-//!
-//! 阶段 B 定位:agent_loop 只发语义 CoreEvent,**所有表达(ANSI 颜色 + 工具卡渲染)
-//! 在此 backend 完成**。TuiBackend 持 theme+alloc,emit(.tool_start/.tool_result) 内部
-//! 调 tool_card.renderStart/renderResult 渲染到 scrollback;颜色括号由 stream_begin/
-//! stream_done 决定。字节序与旧 agent_loop 直 print 逐字节一致(pty 测试守)。
-//!
-//! emit 映射(CoreEvent → RenderRegion/tool_card):
-//!   .stream_begin       → colorize ? writeGenText("\x1b[32m")
-//!   .text_chunk         → region.writeGenText(纯文本)
-//!   .tool_start{card=t} → region.addToolCard(WebSearch 进度卡)
-//!   .tool_start{card=f} → [verbose] + tool_card.renderStart → writeGenText
-//!   .set_current_tool   → region.setCurrentTool(spinner 喂)
-//!   .tool_progress      → region.setToolProgress
-//!   .clear_current_tool → region.clearCurrentTool
-//!   .tool_result{card=t}→ region.clearToolCard
-//!   .tool_result{card=f}→ tool_card.renderResult → writeGenText
-//!   .usage              → 累加进 usage_acc(主路径置 null,走 usage_sink)
-//!   .auto_compact       → writeGenText(格式化提示行)
-//!   .retry_notice       → [门控] writeGenText("Retrying in Ns…")
-//!   .stream_done        → writeGenText(colorize ? "\x1b[0m\n" : "\n")
-//!
-//! poll 映射(UiEvent ← MsgQueue/AbortSignal):
-//!   AbortSignal.isAborted() → .interrupt(reason)
-//!   MsgQueue.popFront()     → .queue_message(所有权转移给 poll 调用方,须 free)
-//! 优先返回 interrupt(打断比入队紧急)。
-//!
-//! emit 同步消费 borrow slice:RenderRegion 方法内部立即拷进定长卡/写 scrollback;
-//! 卡渲染用 alloc(堆),渲染完即 free,TuiBackend 不持有跨调用。
-
 const std = @import("std");
 const pfs = @import("platform").fs;
 const sync = @import("platform").sync;
 const platform_term = @import("platform").terminal;
 const render_region = @import("render_region.zig");
 const resize_wake = @import("resize_wake.zig");
-const ui_backend = @import("metacodes-internal").core.protocol.ui_backend;
-const ui_event = @import("metacodes-internal").core.protocol.ui_event;
 const msg_queue = @import("../msg_queue.zig");
 const history_mod = @import("../history.zig");
 const user_echo = @import("../user_echo.zig");
-const session_intent = @import("../../session_intent.zig");
 const abort = @import("metacodes-base").util.abort;
 const util_time = @import("metacodes-base").util.time;
 const tool_card = @import("widget/tool_card.zig");
@@ -59,10 +26,6 @@ const terminal_title = @import("terminal_title.zig");
 
 const RenderRegion = render_region.RenderRegion;
 const Theme = theme_mod.Theme;
-const CoreEvent = ui_event.CoreEvent;
-const UiEvent = ui_event.UiEvent;
-const UiBackend = ui_backend.UiBackend;
-const SessionId = ui_backend.SessionId;
 
 /// watcher 线程注入态(fd/app/alloc)的持锁聚合。**严格 leaf lock**:
 /// - mutex 只罩这三个标量字段的读写,临界区内**绝不**调任何会阻塞/IO/取 RenderRegion 锁的函数;
@@ -141,15 +104,8 @@ pub const TuiBackend = struct {
     show_retry: bool = false,
     continue_assistant: bool = false,
     discarded_segment: bool = false,
-    /// usage 累加目标(L1:usage 走 CoreEvent.usage 总线;TuiBackend 累加进 app.usage)。
-    /// 指向 &app.usage(core UsageTotals)。null = 不累加(测试/无 App)。
-    usage_acc: ?*@import("metacodes-base").util.usage.UsageTotals = null,
-    /// poll 输入源(可选)。
     queue: ?*msg_queue.MsgQueue = null,
-    /// 生成期被 agent_loop 取走的消息也要进 readline 历史(与 REPL 在两个 Run 之间消费队列时
-    /// `history.append` 对齐)。loop.zig 注入;与 poll 同在 driver 线程,无并发。
     history: ?*history_mod.History = null,
-    abort_signal: ?*const abort.AbortSignal = null,
     state_root: []const u8 = "",
     run_control: ?InputControl = null,
 
@@ -181,7 +137,6 @@ pub const TuiBackend = struct {
     /// (refcount,或 stop-swap-restart——后者正是 stopInput/startInput 已提供的)。多 session 真做 swap
     /// 时,连 lifetime 带 publication + 是否每轮重读一并设计,别只看这把锁。
     input_ctx: InputCtx = .{},
-    /// 写入端的 AbortSignal(watcher esc 调 .abort)。与只读的 abort_signal 同一对象。
     input_abort: ?*abort.AbortSignal = null,
     /// 线程停止标志 + 句柄。**故意留在 InputCtx 外**:input_stop 是 watcher 循环条件(不能为读它而取
     /// I 锁,会无谓扩大临界区);input_thread 仅主线程 start 写 / stop 读清(无 watcher 读)。
@@ -207,103 +162,12 @@ pub const TuiBackend = struct {
         return .{ .region = region };
     }
 
-    /// 包成 vtable。返回值持有 *TuiBackend——self 必须比 backend 活得久。
-    pub fn backend(self: *TuiBackend) UiBackend {
-        return .{
-            .ctx = @ptrCast(self),
-            .emit = emitThunk,
-            .poll = pollThunk,
-        };
-    }
-
-    // TuiBackend 是 N=1(单全屏终端),忽略 session——所有事件都归这一个会话视图。
-    // GUI 多视图 backend 才需按 session 分流(M6+)。
-    fn emitThunk(ctx: *anyopaque, _: SessionId, ev: CoreEvent) void {
-        const self: *TuiBackend = @ptrCast(@alignCast(ctx));
-        self.emitImpl(ev);
-    }
-
-    fn pollThunk(ctx: *anyopaque, _: SessionId) ?UiEvent {
-        const self: *TuiBackend = @ptrCast(@alignCast(ctx));
-        return self.pollImpl();
-    }
-
-    fn emitImpl(self: *TuiBackend, ev: CoreEvent) void {
-        switch (ev) {
-            .stream_begin => self.beginStream(),
-            .text_chunk => |t| {
-                self.region.endGenThinking(util_time.nowMs());
-                self.region.writeGenAssistantText(t);
-            },
-            .thinking_chunk => |t| self.region.writeGenThinking(t, util_time.nowMs()),
-            .tool_start => |s| self.startTool(s),
-            .set_current_tool => |s| self.region.setCurrentTool(s.name, util_time.nowMs()),
-            .tool_progress => |p| self.region.setToolProgress(p.id, p.text),
-            .clear_current_tool => self.finishToolRound(),
-            .tool_result => |r| self.finishTool(r),
-            .usage => |u| {
-                if (self.usage_acc) |acc| acc.apply(u);
-            },
-            // L1:轮/工具级进度事件——顶层 TUI 进度走 spinner + set_current_tool,不消费 .progress
-            // (它是 subagent 进度树用,由 JobEntry 后端消费)。顶层 no-op。
-            .progress => {},
-            .session_lifecycle => {
-                // U5:TUI 单 session,生命周期由 loop 编排(banner/resume 提示),此处 no-op。
-            },
-            .agent_lifecycle => {
-                // U6:TUI 的 agent roster/进度树走 snapshotJobs 轮询路径,不消费此外层事件。no-op。
-            },
-            .tasks_changed => {
-                // U6:TUI 看板走既有 task frontier 注入路径,不消费此信号。no-op。
-            },
-            .config_changed => {
-                // U4 A1a:变体就位。A4 接 TUI statusline 重绘(config 变更反映到状态行)。
-                // 当前 no-op(TUI config 变更本就走各自 handler 的直接重绘;A4 统一到 sink)。
-            },
-            .auto_compact => |c| self.noteAutoCompact(c),
-            .context_warning => |w| self.noteContextWarning(w),
-            .retry_notice => |r| self.noteRetry(r),
-            .environment_fault => |f| self.noteEnvironmentFault(f),
-            .stream_done => {
-                self.endStream();
-                // 每个 provider 回合结束就把新消息刷进 transcript(以前只在整个用户轮结束后刷:
-                // 一次 40 分钟的冻结 + 强杀丢掉了 17 个回合的上下文)。emitEvent 在主线程,
-                // 与 conversation 同线程,读它是安全的。
-                if (self.input_ctx.snapshot().app) |app| app.persistTranscript();
-            },
-            .ui_request_pending => {
-                // TUI 是同步前端(走阻塞 requestUi,恒 .answered,从不挂起)→ 此事件不会发给它,no-op。
-            },
-            .ui_request_resolved => {},
-            // 提示词 manifest 只在 AgentSession 的 Run 里发,TUI 不渲染。
-            .prompt_manifest => {},
-            // #277: goal.json is written by App's Meter observer; /goal shows it.
-            .goal_updated => {},
-            .notification => {},
-            // 文件修改契约:TUI 的 diff 工具卡走既有 tool_result 渲染路径(见 tool_card),
-            // 这条是给进程外/程序化消费者的证据流,TUI no-op。
-            .file_changes => {},
-            // 输出语义定性:TUI 边流边渲染,已把文字写进 scrollback,不事后重标;只用
-            // output_segment_end 的 continued(续写接在同一个 ⏺ 里)和 discarded(重发时在
-            // 作废那段下面补一行说明)。区分 commentary/final 的是 web/headless/评测。
-            .output_segment_begin => {},
-            .output_segment_end => |e| self.endSegment(e),
-            // #452: only a Run with retractable re-issues emits it; the REPL
-            // never sets them (output already in scrollback cannot be taken back).
-            .thinking_discarded => {},
-            // L4 诊断事件:DiagnosticsBackend 专属(经 TeeBackend 旁挂),TUI 不渲染,no-op。
-            .diag_turn_begin, .diag_turn_end, .diag_model_request, .diag_compact_request, .diag_compact_begin, .diag_compact_end, .diag_tool_stage, .diag_breaker_tripped, .diag_cache_break, .diag_continuation, .context_projection, .policy_decision, .diag_run_end => {},
-            // Session-only (AgentSession run inputs); the REPL steers through queue_message.
-            .input_adopted => {},
-        }
-    }
-
-    fn finishToolRound(self: *TuiBackend) void {
+    pub fn finishToolRound(self: *TuiBackend) void {
         self.region.clearCurrentTool();
         self.spinner_fed = false;
     }
 
-    fn beginStream(self: *TuiBackend) void {
+    pub fn beginStream(self: *TuiBackend) void {
         // 助手文本走 markdown 渲染路径(beginGenAssistant 重置状态 + 标记段首)。
         // markdown 渲染器自带颜色,故不再裹 colorize 绿色括号。
         if (self.continue_assistant) {
@@ -311,7 +175,7 @@ pub const TuiBackend = struct {
         } else self.region.beginGenAssistant();
     }
 
-    fn startTool(self: *TuiBackend, s: anytype) void {
+    pub fn startTool(self: *TuiBackend, s: anytype) void {
         self.region.endGenThinking(util_time.nowMs());
         // backend 据 tool_card 分类自决渲染(层泄漏修复:agent_loop 无条件发,不碰 tool_card)。
         if (tool_card.usesDynamicCard(s.name)) {
@@ -340,7 +204,7 @@ pub const TuiBackend = struct {
         // showStartCard=false(AskUserQuestion/plan/Skill)→ 跳过(走专门 UI)。
     }
 
-    fn finishTool(self: *TuiBackend, r: anytype) void {
+    pub fn finishTool(self: *TuiBackend, r: anytype) void {
         // P2.1:agent_loop 每工具只发一条真 content 的 tool_result,无需 content.len>0 去重。
         // backend 自决三分支:
         //  ① 类A(usesLiveCard):commit 动态卡进 scrollback(过去式标题)。
@@ -357,7 +221,7 @@ pub const TuiBackend = struct {
         self.region.flushGen();
     }
 
-    fn noteAutoCompact(self: *TuiBackend, c: anytype) void {
+    pub fn noteAutoCompact(self: *TuiBackend, c: anytype) void {
         // Same split as writer_backend: recovery is not compaction and
         // must not read like it (2026-09-22: 75 rejections looked like
         // "frequent auto-compact").
@@ -377,7 +241,7 @@ pub const TuiBackend = struct {
         self.region.writeGenText(s);
     }
 
-    fn noteContextWarning(self: *TuiBackend, w: anytype) void {
+    pub fn noteContextWarning(self: *TuiBackend, w: anytype) void {
         var buf: [256]u8 = undefined;
         const s = std.fmt.bufPrint(
             &buf,
@@ -387,7 +251,7 @@ pub const TuiBackend = struct {
         self.region.writeGenText(s);
     }
 
-    fn noteRetry(self: *TuiBackend, r: anytype) void {
+    pub fn noteRetry(self: *TuiBackend, r: anytype) void {
         // 门控对齐旧 RetryUi(agent_loop:312-314):仅前台显示;建连重试前 3 次隐藏,
         // 已出字的那段作废后的重发每次都提示。
         if (!self.show_retry) return;
@@ -406,7 +270,7 @@ pub const TuiBackend = struct {
         self.region.writeGenText(s);
     }
 
-    fn noteEnvironmentFault(self: *TuiBackend, f: anytype) void {
+    pub fn noteEnvironmentFault(self: *TuiBackend, f: anytype) void {
         // 环境故障:每次出现都明确告诉用户,不只靠一张红色工具卡;第 limit 次是本 run 的最后一次。
         var buf: [768]u8 = undefined;
         const detail = f.detail[0..@min(f.detail.len, 400)];
@@ -418,12 +282,12 @@ pub const TuiBackend = struct {
         self.region.writeGenText(s);
     }
 
-    fn endSegment(self: *TuiBackend, e: anytype) void {
+    pub fn endSegment(self: *TuiBackend, e: anytype) void {
         self.continue_assistant = e.disposition == .continued;
         if (e.disposition == .discarded) self.discarded_segment = true;
     }
 
-    fn endStream(self: *TuiBackend) void {
+    pub fn endStream(self: *TuiBackend) void {
         self.region.endGenThinking(util_time.nowMs());
         // 结束助手文本行(幂等):半行补 \n,已在行首 no-op。
         // 旧版无条件 writeGenText("\n") 在文本已以 \n 结尾时多吐空行 → 多批次 tool 卡间冒空行。
@@ -517,52 +381,16 @@ pub const TuiBackend = struct {
         self.region.writeGenText(card); // 再 commit 进 scrollback
     }
 
-    fn pollImpl(self: *TuiBackend) ?UiEvent {
-        // interrupt 优先于 queue_message(打断更紧急)。
-        if (self.abort_signal) |sig| {
-            if (sig.isAborted()) return .{ .interrupt = sig.reason() };
-        }
-        const q = self.queue orelse return null;
-        // 只交出普通 prompt(和空白):`/命令`、`!shell`、`exit` 留在队列,Run 结束后由 REPL 按老
-        // 规矩派发——Core 不认识 REPL 命令,直接喂给模型会把 `/model x` 变成一句聊天(#115 review)。
-        // 队首是命令时后面的普通消息也一起等:FIFO 不重排,用户敲的顺序就是生效顺序。
-        const msg = q.popFrontIf(isSteerable) orelse return null;
-        // 取出后再看一次中断:Esc 处理是"先把草稿入队、再 abort",若 abort 恰好落在上面的检查与
-        // popFront 之间,这条本该"中断后自动续发"的草稿会被当成本 Run 的转向。放回队首,按中断处理。
-        if (self.abort_signal) |sig| if (sig.isAborted()) {
-            if (!q.pushFront(msg)) q.allocator.free(msg);
-            return .{ .interrupt = sig.reason() };
-        };
-        // popFront 转移所有权 → 调用方(agent_loop)用 run 的 allocator free(见 ui_event.zig)。
-        // agent_loop 在 turn 边界把它追加进对话(#115);这里同步回显 + 记历史,用户看得到它去了哪、
-        // ↑ 也翻得到它——与 Run 之间消费队列时的 echoUserSubmission/history.append 对齐。
-        self.showQueuedInput(msg);
-        return .{ .queue_message = self.withPastesExpanded(q.allocator, msg) };
-    }
-
     pub fn showQueuedInput(self: *TuiBackend, text: []const u8) void {
         self.echoQueuedSubmission(text);
         if (self.history) |history| history.append(text) catch {};
     }
 
-    fn withPastesExpanded(self: *const TuiBackend, allocator: std.mem.Allocator, msg: []u8) []u8 {
-        if (self.state_root.len == 0) return msg;
-        const expanded = paste_mod.expandPlaceholders(allocator, self.state_root, msg) catch return msg;
-        allocator.free(msg);
-        return expanded;
+    pub fn expandQueuedInput(self: *const TuiBackend, allocator: std.mem.Allocator, text: []const u8) ?[]u8 {
+        if (self.state_root.len == 0) return null;
+        return paste_mod.expandPlaceholders(allocator, self.state_root, text) catch null;
     }
 
-    /// 生成期队列里能在 turn 边界交给 agent_loop 的条目:普通 prompt(空白也交出去,让 loop 丢弃)。
-    fn isSteerable(text: []const u8) bool {
-        return switch (session_intent.parse(text)) {
-            .prompt, .empty => true,
-            .shell, .command, .skill => false,
-        };
-    }
-
-    /// 生成期入队的消息被 agent_loop 在 turn 边界取走时,回显 `❯ <msg>` 进 scrollback。排版与
-    /// REPL 在两个 Run 之间消费队列时的 `echoUserSubmission` 同源(user_echo.zig:软折 + 悬挂缩进)。
-    /// 不回显的话它会从队列预览里静默消失,用户无从知道转向指令已经进了对话。
     fn echoQueuedSubmission(self: *TuiBackend, msg: []const u8) void {
         if (std.mem.trim(u8, msg, " \t\r\n").len == 0) return;
         const a = self.alloc orelse return;
@@ -720,9 +548,6 @@ pub const TuiBackend = struct {
         return perm_dialog.alwaysComesBack(ctx.always_allow == .settings_file, ctx.match_ctx.home, ctx.match_ctx.project_root, app.project_dir);
     }
 
-    /// 生成期 stdin 监听主循环(从旧 loop.zig stdinAbortWatcher 原样搬入)。
-    /// 行为不变:回车→入队(queue);esc→已打字先入队再 abort(直戳 AbortSignal);
-    /// 超时→孤立 ESC 兑现 or tickSpinner。AbortSignal 机制完全不动。
     fn watcherMain(self: *TuiBackend) void {
         // 入口快照一次:三字段在 watcher 生命周期内 immutable(仅 startInput 写,且仅在无 watcher 时调
         // ——见 input_ctx 注释)。故入口经 I 锁拷出 (fd, app, alloc) 即够,无需每轮重读(那是为"未来
@@ -984,14 +809,13 @@ pub const TuiBackend = struct {
                 return;
             },
             .esc => {
-                // 无弹层的 esc → 中断推理。框里已打的字先入队(不丢,中断后自动续发),再 abort。
+                self.interruptCurrentRun(app);
                 const v = ed.view();
                 const trimmed = std.mem.trim(u8, v, " \t\r\n");
                 if (trimmed.len > 0) {
                     if (self.queue) |qq| _ = qq.push(v);
                 }
                 ed.clear();
-                self.interruptCurrentRun(app);
                 // 中断走立即通道(#328):合并窗口里还在等的文本与清空的输入框当场画出,不排在窗口后。
                 self.region.setGenInput(ed.view(), ed.cursor);
                 self.region.flushGen();
@@ -1123,10 +947,13 @@ test "a long paste during a reply is held as a placeholder, and the queued messa
     try std.testing.expect(std.mem.startsWith(u8, editor.view(), "[Pasted text #"));
     try std.testing.expect(std.mem.endsWith(u8, editor.view(), " +4 lines]"));
 
-    _ = queue.push(editor.view());
-    const event = backend.pollImpl() orelse return error.TestUnexpectedResult;
-    defer a.free(event.queue_message);
-    try std.testing.expectEqualStrings(text, event.queue_message);
+    try std.testing.expect(queue.push(editor.view()));
+    const msg = queue.popPrompt(null) orelse return error.TestUnexpectedResult;
+    defer a.free(msg);
+    const expanded = backend.expandQueuedInput(a, msg) orelse return error.TestUnexpectedResult;
+    defer a.free(expanded);
+    try std.testing.expectEqualStrings(text, expanded);
+    backend.showQueuedInput(msg);
     const kept = (try history.prev("")) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings(editor.view(), kept);
 }
@@ -1159,73 +986,4 @@ test "the end of a reply hands an unsent draft and its cursor on, the next phase
     next.draft.?.clear();
     next.deinit();
     try std.testing.expect(unsent == null);
-}
-
-fn renderedBy(comptime path: enum { internal, abi }) ![]u8 {
-    const a = std.testing.allocator;
-    var region = RenderRegion.init(a, -1, theme_mod.monochrome, .none);
-    defer region.deinit();
-    var out: std.Io.Writer.Allocating = .init(a);
-    errdefer out.deinit();
-    region.sink = &out.writer;
-    region.cols = 80;
-    var backend = TuiBackend.init(&region);
-    backend.theme = &theme_mod.monochrome;
-    backend.alloc = a;
-    const bash_input = "{\"command\":\"echo hi\"}";
-    switch (path) {
-        .internal => for ([_]CoreEvent{
-            .stream_begin,
-            .{ .output_segment_begin = .{ .index = 0, .turn = 1, .group = 0 } },
-            .{ .text_chunk = "Running it now.\n" },
-            .{ .tool_start = .{ .id = "t1", .name = "Bash", .input = bash_input } },
-            .{ .set_current_tool = .{ .name = "Bash" } },
-            .{ .tool_result = .{ .id = "t1", .name = "Bash", .input = bash_input, .content = "hi\n", .is_error = false, .elapsed_ms = 12 } },
-            .{ .tool_start = .{ .id = "t2", .name = "Write", .input = "{\"file_path\":\"a.txt\",\"content\":\"x\"}" } },
-            .{ .tool_result = .{ .id = "t2", .name = "Write", .input = "{\"file_path\":\"a.txt\",\"content\":\"x\"}", .content = "ok", .is_error = true } },
-            .clear_current_tool,
-            .{ .environment_fault = .{ .tool = "Bash", .code = "missing_executable", .detail = "command unavailable", .count = 1, .limit = 1 } },
-            .{ .auto_compact = .{ .dropped = 4, .kept = 2, .cause = "trigger" } },
-            .{ .context_warning = .{ .current_tokens = 9, .warning_threshold = 8, .auto_compact_threshold = 10, .blocking_limit = 12, .level = "warning" } },
-            .{ .output_segment_end = .{ .index = 0, .turn = 1, .group = 0, .disposition = .continued, .bytes = 16 } },
-            .stream_done,
-            .stream_begin,
-            .{ .output_segment_begin = .{ .index = 1, .turn = 2, .group = 0 } },
-            .{ .text_chunk = "Done." },
-            .stream_done,
-        }) |event| backend.emitImpl(event),
-        .abi => for ([_]sdk.CoreEvent{
-            .{ .stream_begin = null },
-            .{ .output_segment_begin = .{ .index = 0, .turn = 1, .group = 0 } },
-            .{ .text_chunk = "Running it now.\n" },
-            .{ .tool_start = .{ .id = "t1", .name = "Bash", .input = bash_input } },
-            .{ .set_current_tool = .{ .name = "Bash" } },
-            .{ .tool_result = .{ .id = "t1", .name = "Bash", .input = bash_input, .content = "hi\n", .is_error = false, .elapsed_ms = 12 } },
-            .{ .tool_start = .{ .id = "t2", .name = "Write", .input = "{\"file_path\":\"a.txt\",\"content\":\"x\"}" } },
-            .{ .tool_result = .{ .id = "t2", .name = "Write", .input = "{\"file_path\":\"a.txt\",\"content\":\"x\"}", .content = "ok", .is_error = true } },
-            .{ .clear_current_tool = null },
-            .{ .environment_fault = .{ .tool = "Bash", .code = "missing_executable", .detail = "command unavailable", .count = 1, .limit = 1 } },
-            .{ .auto_compact = .{ .dropped = 4, .kept = 2, .cause = "trigger" } },
-            .{ .context_warning = .{ .current_tokens = 9, .warning_threshold = 8, .auto_compact_threshold = 10, .blocking_limit = 12, .level = "warning" } },
-            .{ .output_segment_end = .{ .index = 0, .turn = 1, .group = 0, .disposition = .continued, .bytes = 16 } },
-            .stream_done,
-            .{ .stream_begin = null },
-            .{ .output_segment_begin = .{ .index = 1, .turn = 2, .group = 0 } },
-            .{ .text_chunk = "Done." },
-            .stream_done,
-        }) |event| backend.emitAbi(&event),
-    }
-    region.endScrollLine();
-    return out.toOwnedSlice();
-}
-
-test "over ABI: a reply draws the same bytes as the same reply delivered as kernel events" {
-    const kernel = try renderedBy(.internal);
-    defer std.testing.allocator.free(kernel);
-    const abi = try renderedBy(.abi);
-    defer std.testing.allocator.free(abi);
-    try std.testing.expect(std.mem.indexOf(u8, kernel, "Done.") != null);
-    try std.testing.expect(std.mem.indexOf(u8, kernel, "auto-compacted 4") != null);
-    try std.testing.expect(std.mem.indexOf(u8, kernel, "command unavailable") != null);
-    try std.testing.expectEqualStrings(kernel, abi);
 }

@@ -1,8 +1,8 @@
 const std = @import("std");
 const MsgQueue = @import("msg_queue.zig").MsgQueue;
-const intent = @import("../session_intent.zig");
 
 pub const Sink = struct {
+    abort_requested: ?*const std.atomic.Value(bool) = null,
     ctx: *anyopaque,
     submit: *const fn (*anyopaque, u64, []const u8) anyerror!u32,
 };
@@ -46,7 +46,7 @@ pub const Pending = struct {
             if (self.queue.len() == 0) return;
             if (self.next_id == std.math.maxInt(u64)) return error.InputIdExhausted;
             try self.entries.ensureUnusedCapacity(self.allocator, 1);
-            const text = self.queue.popFrontIf(isPrompt) orelse return;
+            const text = self.queue.popPrompt(sink.abort_requested) orelse return;
             if (std.mem.trim(u8, text, " \t\r\n").len == 0) {
                 self.queue.allocator.free(text);
                 continue;
@@ -88,12 +88,5 @@ pub const Pending = struct {
             _ = self.entries.pop();
         }
         self.refused = false;
-    }
-
-    fn isPrompt(text: []const u8) bool {
-        return switch (intent.parse(text)) {
-            .prompt, .empty => true,
-            else => false,
-        };
     }
 };

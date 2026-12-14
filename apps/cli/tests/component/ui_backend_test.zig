@@ -12,6 +12,7 @@
 const std = @import("std");
 const testing = std.testing;
 const cc = @import("cc");
+const Native = @import("../helpers/tui_native.zig");
 const core = @import("test_core");
 const pfs = @import("platform").fs; // 可移植文件 IO(std.c.open 的 O 在 Windows 是 void)
 const ppaths = @import("platform").paths;
@@ -55,7 +56,8 @@ test "TuiBackend.emit: set_current_tool / clear_current_tool → spinner 状态"
     var region = try makeRegion(testing.allocator);
     defer region.deinit();
     var tb = tui_backend.TuiBackend.init(&region);
-    const be = tb.backend();
+    var adapter: Native = .{ .tui = &tb };
+    const be = adapter.backend();
 
     be.emitEvent(S, .{ .set_current_tool = .{ .name = "Grep" } });
     try testing.expectEqualStrings("Grep", tools(&region).currentSlice());
@@ -68,7 +70,8 @@ test "TuiBackend.emit: tool_start(普通工具)→ backend 自决喂 spinner(spi
     var region = try makeRegion(testing.allocator);
     defer region.deinit();
     var tb = tui_backend.TuiBackend.init(&region);
-    const be = tb.backend();
+    var adapter: Native = .{ .tui = &tb };
+    const be = adapter.backend();
     be.emitEvent(S, .{ .tool_start = .{ .id = "x", .name = "Grep", .input = "{}" } });
     // 层泄漏修复后:spinner 喂归 backend。普通工具(showStartCard,非进度卡)→ 喂第一个。
     try testing.expectEqualStrings("Grep", tools(&region).currentSlice());
@@ -81,7 +84,8 @@ test "TuiBackend.emit: tool_start(WebSearch) → backend 自决进度卡 addTool
     var region = try makeRegion(testing.allocator);
     defer region.deinit();
     var tb = tui_backend.TuiBackend.init(&region);
-    const be = tb.backend();
+    var adapter: Native = .{ .tui = &tb };
+    const be = adapter.backend();
 
     be.emitEvent(S, .{ .tool_start = .{ .id = "ws1", .name = "WebSearch", .input = "{}" } });
     try testing.expectEqual(@as(u8, 1), tools(&region).cards_len);
@@ -104,7 +108,8 @@ test "TuiBackend.emit: 类A(Bash)live card 两态 + 单条 tool_result 即 commi
     // commitToolCard 需 theme+alloc(production 在 loop.zig 构造时设);测试显式设上。
     tb.theme = &region.theme;
     tb.alloc = testing.allocator;
-    const be = tb.backend();
+    var adapter: Native = .{ .tui = &tb };
+    const be = adapter.backend();
 
     // tool_start:类A 占动态卡 + 喂底部 spinner(卡 + spinner 并存)。
     be.emitEvent(S, .{ .tool_start = .{ .id = "b1", .name = "Bash", .input =
@@ -131,7 +136,8 @@ test "TuiBackend.emit: 空 content 的类A tool_result 也 commit(P2.1 修空输
     var tb = tui_backend.TuiBackend.init(&region);
     tb.theme = &region.theme;
     tb.alloc = testing.allocator;
-    const be = tb.backend();
+    var adapter: Native = .{ .tui = &tb };
+    const be = adapter.backend();
 
     be.emitEvent(S, .{ .tool_start = .{ .id = "b2", .name = "Bash", .input =
         \\{"command":"true"}
@@ -150,8 +156,8 @@ test "TuiBackend.emit: usage 累加进 usage_acc" {
     defer region.deinit();
     var acc = cc.app_module.UsageTotals{};
     var tb = tui_backend.TuiBackend.init(&region);
-    tb.usage_acc = &acc;
-    const be = tb.backend();
+    var adapter: Native = .{ .tui = &tb, .usage = &acc };
+    const be = adapter.backend();
 
     be.emitEvent(S, .{ .usage = .{ .input_tokens = 100, .output_tokens = 20 } });
     be.emitEvent(S, .{ .usage = .{ .input_tokens = 5, .output_tokens = 3, .cache_read_input_tokens = 50 } });
@@ -170,8 +176,9 @@ test "TuiBackend.poll: AbortSignal → interrupt(优先于 queue)" {
 
     var tb = tui_backend.TuiBackend.init(&region);
     tb.queue = &q;
-    tb.abort_signal = &sig;
-    const be = tb.backend();
+    tb.input_abort = &sig;
+    var adapter: Native = .{ .tui = &tb };
+    const be = adapter.backend();
 
     // 未中断 + 空队列 → null
     try testing.expect(be.pollEvent(S) == null);
@@ -192,7 +199,8 @@ test "TuiBackend.poll: 仅队列有消息 → queue_message" {
 
     var tb = tui_backend.TuiBackend.init(&region);
     tb.queue = &q;
-    const be = tb.backend();
+    var adapter: Native = .{ .tui = &tb };
+    const be = adapter.backend();
 
     _ = q.push("hello");
     const e = be.pollEvent(S) orelse return error.NoEvent;
@@ -209,7 +217,8 @@ test "TuiBackend.poll: 队首是 REPL 命令 → 留在队列,后面的普通消
 
     var tb = tui_backend.TuiBackend.init(&region);
     tb.queue = &q;
-    const be = tb.backend();
+    var adapter: Native = .{ .tui = &tb };
+    const be = adapter.backend();
 
     // `/model`、`!shell`、裸 `exit` 都归 REPL:Core 不认识它们,不能当 prompt 喂给模型(#115 review)。
     _ = q.push("/model claude-x");
@@ -242,7 +251,8 @@ test "TuiBackend.poll: 取走的消息进 readline 历史(与 Run 之间消费�
     var tb = tui_backend.TuiBackend.init(&region);
     tb.queue = &q;
     tb.history = &hist;
-    const be = tb.backend();
+    var adapter: Native = .{ .tui = &tb };
+    const be = adapter.backend();
 
     _ = q.push("remember me");
     const e = be.pollEvent(S) orelse return error.NoEvent;
@@ -312,3 +322,74 @@ test "TuiBackend.deinit: the box no longer shows the draft when its buffers are 
 // 这是阶段 B1 原子切换前的字节精确保险:print-only 路径(DebugWriter/Sink)的输出
 // 必须和旧 agent_loop 直 print 逐字节一致。
 // ---------------------------------------------------------------------------
+
+fn renderedBy(comptime path: enum { internal, abi }) ![]u8 {
+    const a = std.testing.allocator;
+    var region = render_region.RenderRegion.init(a, -1, theme_mod.monochrome, .none);
+    defer region.deinit();
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    region.sink = &out.writer;
+    region.cols = 80;
+    var backend = tui_backend.TuiBackend.init(&region);
+    backend.theme = &theme_mod.monochrome;
+    backend.alloc = a;
+    const bash_input = "{\"command\":\"echo hi\"}";
+    var adapter: Native = .{ .tui = &backend };
+    const be = adapter.backend();
+    switch (path) {
+        .internal => for ([_]CoreEvent{
+            .stream_begin,
+            .{ .output_segment_begin = .{ .index = 0, .turn = 1, .group = 0 } },
+            .{ .text_chunk = "Running it now.\n" },
+            .{ .tool_start = .{ .id = "t1", .name = "Bash", .input = bash_input } },
+            .{ .set_current_tool = .{ .name = "Bash" } },
+            .{ .tool_result = .{ .id = "t1", .name = "Bash", .input = bash_input, .content = "hi\n", .is_error = false, .elapsed_ms = 12 } },
+            .{ .tool_start = .{ .id = "t2", .name = "Write", .input = "{\"file_path\":\"a.txt\",\"content\":\"x\"}" } },
+            .{ .tool_result = .{ .id = "t2", .name = "Write", .input = "{\"file_path\":\"a.txt\",\"content\":\"x\"}", .content = "ok", .is_error = true } },
+            .clear_current_tool,
+            .{ .environment_fault = .{ .tool = "Bash", .code = "missing_executable", .detail = "command unavailable", .count = 1, .limit = 1 } },
+            .{ .auto_compact = .{ .dropped = 4, .kept = 2, .cause = "trigger" } },
+            .{ .context_warning = .{ .current_tokens = 9, .warning_threshold = 8, .auto_compact_threshold = 10, .blocking_limit = 12, .level = "warning" } },
+            .{ .output_segment_end = .{ .index = 0, .turn = 1, .group = 0, .disposition = .continued, .bytes = 16 } },
+            .stream_done,
+            .stream_begin,
+            .{ .output_segment_begin = .{ .index = 1, .turn = 2, .group = 0 } },
+            .{ .text_chunk = "Done." },
+            .stream_done,
+        }) |event| be.emitEvent(S, event),
+        .abi => for ([_]@import("agentcore-sdk").CoreEvent{
+            .{ .stream_begin = null },
+            .{ .output_segment_begin = .{ .index = 0, .turn = 1, .group = 0 } },
+            .{ .text_chunk = "Running it now.\n" },
+            .{ .tool_start = .{ .id = "t1", .name = "Bash", .input = bash_input } },
+            .{ .set_current_tool = .{ .name = "Bash" } },
+            .{ .tool_result = .{ .id = "t1", .name = "Bash", .input = bash_input, .content = "hi\n", .is_error = false, .elapsed_ms = 12 } },
+            .{ .tool_start = .{ .id = "t2", .name = "Write", .input = "{\"file_path\":\"a.txt\",\"content\":\"x\"}" } },
+            .{ .tool_result = .{ .id = "t2", .name = "Write", .input = "{\"file_path\":\"a.txt\",\"content\":\"x\"}", .content = "ok", .is_error = true } },
+            .{ .clear_current_tool = null },
+            .{ .environment_fault = .{ .tool = "Bash", .code = "missing_executable", .detail = "command unavailable", .count = 1, .limit = 1 } },
+            .{ .auto_compact = .{ .dropped = 4, .kept = 2, .cause = "trigger" } },
+            .{ .context_warning = .{ .current_tokens = 9, .warning_threshold = 8, .auto_compact_threshold = 10, .blocking_limit = 12, .level = "warning" } },
+            .{ .output_segment_end = .{ .index = 0, .turn = 1, .group = 0, .disposition = .continued, .bytes = 16 } },
+            .stream_done,
+            .{ .stream_begin = null },
+            .{ .output_segment_begin = .{ .index = 1, .turn = 2, .group = 0 } },
+            .{ .text_chunk = "Done." },
+            .stream_done,
+        }) |event| backend.emitAbi(&event),
+    }
+    region.endScrollLine();
+    return out.toOwnedSlice();
+}
+
+test "over ABI: a reply draws the same bytes as the same reply delivered as kernel events" {
+    const kernel = try renderedBy(.internal);
+    defer std.testing.allocator.free(kernel);
+    const abi = try renderedBy(.abi);
+    defer std.testing.allocator.free(abi);
+    try std.testing.expect(std.mem.indexOf(u8, kernel, "Done.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kernel, "auto-compacted 4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, kernel, "command unavailable") != null);
+    try std.testing.expectEqualStrings(kernel, abi);
+}
