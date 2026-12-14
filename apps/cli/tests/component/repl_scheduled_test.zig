@@ -9,7 +9,6 @@ const loop_control = cc.repl_loop.loop_control;
 const wire = sdk.types;
 const a = std.testing.allocator;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
-const native = cc.repl_loop.run_policy;
 const policy = cc.repl_foreground.run_policy;
 
 const LegacyJobs = struct {
@@ -212,14 +211,11 @@ test "L2 REPL loop driver: blockers preserve the count, failed starts consume an
     var queue = cc.repl_msg_queue.MsgQueue.init(a);
     defer queue.deinit();
     var abort = AbortSignal.init();
-    var integrity = native.IntegrityReport.init(a);
-    defer integrity.deinit();
     const config = cc.parseArgsForTest(&.{"metacodes"}, fixture.arena.allocator());
     const bindings: policy.Bindings = .{
         .journal_available = true,
         .evaluation = null,
         .abort = &abort,
-        .integrity_report = &integrity,
         .limits = .{ .max_turns = 8, .cost_budget_usd = null },
         .model = .{ .provider = "anthropic", .model = "test-model", .permission_mode = "bypassPermissions", .max_input_tokens = 200_000, .max_output_tokens = 32_000 },
     };

@@ -745,7 +745,7 @@ fn worktreePlacement(app: *app_mod.App) bool {
 }
 
 fn leadPolicy(app: *app_mod.App, gpa: std.mem.Allocator, configured_mcp: bool) error{OutOfMemory}![]u8 {
-    const stall = @import("metacodes-internal").core.stall_gate.modeFor(app.config.stall_gate, .interactive);
+    const stall = @import("../app/run_policy.zig").interactiveStall(app.config.stall_gate);
     return session_open.runPolicyJson(app, gpa, .{ .configured_mcp = configured_mcp, .stall_gate = if (stall) |mode| @tagName(mode) else null });
 }
 

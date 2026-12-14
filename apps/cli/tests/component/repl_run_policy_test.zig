@@ -6,6 +6,8 @@ const harness = @import("harness");
 const pfs = @import("platform").fs;
 const paths = @import("platform").paths;
 const policy = cc.repl_loop.run_policy;
+const abi = @import("agentcore-abi");
+const evaluation_backend = core.evaluation_backend;
 const a = std.testing.allocator;
 
 const answer = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"model\":\"test-model\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n" ++
@@ -105,7 +107,7 @@ const Fixture = struct {
         self.tmp.cleanup();
     }
 
-    fn evaluation(self: *Fixture, max_tokens: u64, max_cost: f64) !policy.EvaluationRuntime {
+    fn evaluation(self: *Fixture, max_tokens: u64, max_cost: f64) !evaluation_backend.RuntimeConfig {
         const bytes = try std.json.Stringify.valueAlloc(a, core.evaluation_backend.RuntimeMetadataFile{
             .schema_version = 3,
             .events_path = "events.jsonl",
@@ -133,7 +135,7 @@ const Fixture = struct {
         var root_buf: [std.fs.max_path_bytes]u8 = undefined;
         const root = root_buf[0..try self.tmp.dir.realPath(std.testing.io, &root_buf)];
         const file = try std.fs.path.join(alloc, &.{ root, "metadata.json" });
-        var runtime = try policy.EvaluationRuntime.fromFile(a, file);
+        var runtime = try evaluation_backend.RuntimeConfig.fromFile(a, file);
         errdefer runtime.deinit();
         const events = try std.fs.path.joinZ(alloc, &.{ root, "events.jsonl" });
         const fd = pfs.open(events.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o600));
@@ -142,11 +144,59 @@ const Fixture = struct {
         return runtime;
     }
 
-    fn project(self: *Fixture, source: policy.Source) !?*policy.ProjectControl {
-        var report: policy.journal.OpenReport = .{};
-        return source.openProject(a, self.app.sessionDir(), self.app.session_id, self.app.cwdAbs(), &self.app.abort, &report);
+    fn project(self: *Fixture, source: policy.Source) !?*core.project_rule_activation.RunControl {
+        var report: core.tool_observation_journal.OpenReport = .{};
+        if (source == .macro) return null;
+        const dir = self.app.sessionDir() orelse return null;
+        return try core.project_rule_activation.RunControl.init(a, dir, self.app.session_id, self.app.cwdAbs(), &self.app.abort, &report);
     }
 };
+
+fn beginEvaluation(gpa: std.mem.Allocator, runtime: *evaluation_backend.RuntimeConfig, model: policy.ModelContext) !evaluation_backend.EvaluationBackend {
+    runtime.configureBudgetReserve(model.max_input_tokens, model.max_output_tokens, model.model);
+    return runtime.initEvaluation(gpa, runtime.nextMetadata(model.provider, model.model, model.permission_mode));
+}
+
+const Bindings = struct {
+    project: ?*core.project_rule_activation.RunControl = null,
+    evaluation: *evaluation_backend.RuntimeConfig,
+    abort: *core.util_abort.AbortSignal,
+    integrity_report: *core.test_integrity.Report,
+    limits: policy.Limits,
+};
+
+fn applyConstraints(arena: std.mem.Allocator, options: *core.hosted_session.RunOptions, source: policy.Source, config: anytype, bindings: Bindings) !void {
+    const bytes = try policy.constraintsJson(arena, source, config, bindings.limits, bindings.project != null, bindings.evaluation.parsed.value.allowed_tools);
+    const patch = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
+    var failure: abi.auth_login.Failure = .{ .status = 0, .message = "" };
+    defer if (failure.result) |result| std.heap.c_allocator.free(result);
+    const parsed = try abi.run_controls.patchPolicy(arena, patch.object.get("policy").?, .{}, &failure);
+    const project = if (patch.object.get("project_rules").?.bool) bindings.project else null;
+    const measured = source == .prompt;
+    try std.testing.expectEqual(measured, patch.object.contains("allowed_tools"));
+    if (measured) try std.testing.expectEqualStrings("Read", patch.object.get("allowed_tools").?.array.items[0].string);
+    options.control = .{
+        .max_turns = bindings.limits.max_turns,
+        .cost_budget_usd = parsed.cost_budget_usd,
+        .execution_boundary = if (project) |c| c.executionBoundary() else null,
+        .tool_observer = if (project) |c| c.observer() else null,
+        .project_rule_gate = if (project) |c| c.formalGate() else null,
+        .request_gate = if (measured) bindings.evaluation.requestGate(bindings.abort) else null,
+        .execution_policy = if (measured) bindings.evaluation.toolExecutionPolicy() else null,
+    };
+    options.gates = .{
+        .check_gate = parsed.check_gate,
+        .isolated_verifier = parsed.isolated_verifier,
+        .learning_turn = core.learning_turn.labelled(parsed.learning_turn, project),
+        .test_integrity = if (parsed.test_integrity) |mode| .{ .mode = mode, .report = bindings.integrity_report } else null,
+        .stall_gate = if (parsed.stall_gate) |stall| stall.mode else null,
+        .delivery_cadence = parsed.delivery_cadence != null,
+        .delivery_cadence_observe = if (parsed.delivery_cadence) |cadence| cadence.observe else false,
+        .delivery_cadence_thresholds = if (parsed.delivery_cadence) |cadence| cadence.thresholds else .{},
+        .progress_updates = patch.object.get("progress_updates").?.bool,
+        .progress_updates_observe = parsed.progress_updates_observe,
+    };
+}
 
 const Silent = struct {
     fn backend(self: *Silent) core.ui_backend.UiBackend {
@@ -184,7 +234,7 @@ test "L2 REPL run policy: prompt Skill macro prompt preserve native request byte
     defer runtime.deinit();
     var silent = Silent{};
     const backend = silent.backend();
-    var report = policy.IntegrityReport.init(a);
+    var report = core.test_integrity.Report.init(a);
     defer report.deinit();
     const sources = [_]policy.Source{ .prompt, .skill, .macro, .prompt };
     for (sources, 0..) |source, i| {
@@ -200,7 +250,7 @@ test "L2 REPL run policy: prompt Skill macro prompt preserve native request byte
         const control = try fx.project(source);
         defer if (control) |c| c.deinit();
         try std.testing.expectEqual(source != .macro, control != null);
-        const context = source.userContext(null, synthetic);
+        const context = synthetic;
         var native = hosted_run.buildRunOptions(app, context);
         native.max_turns = 7;
         native.cost_budget_usd = 12;
@@ -216,7 +266,7 @@ test "L2 REPL run policy: prompt Skill macro prompt preserve native request byte
         }
         const native_result = try core.agent_loop.run(&baseline, app.provider(), app.tool_defs, &app.permission_ctx, native, &backend, app.allocator);
         try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, native_result.stop_reason);
-        var evaluation: ?policy.EvaluationBackend = if (source.evaluationRuntime(&runtime)) |r| try policy.beginEvaluation(a, r, .{
+        var evaluation: ?evaluation_backend.EvaluationBackend = if (source == .prompt) try beginEvaluation(a, &runtime, .{
             .provider = @tagName(app.config.provider_kind),
             .model = app.activeModel(),
             .permission_mode = @tagName(app.permission_ctx.modeValue()),
@@ -226,13 +276,13 @@ test "L2 REPL run policy: prompt Skill macro prompt preserve native request byte
         defer if (evaluation) |*e| e.deinit();
         const effective_backend = if (evaluation) |*e| e.backend() else backend;
         var options = hosted_run.buildHostedOptions(app, context);
-        policy.assemble(source, app.config, .{
+        try applyConstraints(fx.arena.allocator(), &options, source, app.config, .{
             .project = control,
             .evaluation = &runtime,
             .abort = &app.abort,
             .integrity_report = &report,
             .limits = .{ .max_turns = 7, .cost_budget_usd = 12 },
-        }).apply(&options);
+        });
         var bridge: core.hosted_session.BackendBridge = .{ .backend = &effective_backend };
         const result = try hosted_run.runHosted(app, options, bridge.sink(), bridge.input(), app.allocator);
         try std.testing.expectEqual(native_result.stop_reason, result.stop_reason);
@@ -252,13 +302,55 @@ test "L2 REPL run policy: prompt Skill macro prompt preserve native request byte
     try std.testing.expectEqual(@as(u64, 8), runtime.budget.used_metered_tokens);
 }
 
+test "L2 REPL run policy: omitted thresholds use kernel defaults and disabled gates clear session settings" {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var config = cc.parseArgsForTest(&.{"metacodes"}, alloc);
+    config.host_check_command = "exit 0";
+    config.check_gate = true;
+    config.check_gate_observe = true;
+    config.check_gate_max = null;
+    config.verifier_observe = true;
+    config.learning_turn = true;
+    config.test_integrity = true;
+    config.delivery_cadence = true;
+    config.delivery_cadence_first = null;
+    config.delivery_cadence_second = null;
+    config.stall_gate = .host_default;
+    config.progress_updates_observe = true;
+    var failure: abi.auth_login.Failure = .{ .status = 0, .message = "" };
+    defer if (failure.result) |result| std.heap.c_allocator.free(result);
+    const prompt = try policy.constraintsJson(alloc, .prompt, config, .{ .max_turns = 7, .cost_budget_usd = 12 }, true, null);
+    const patch = try std.json.parseFromSliceLeaky(std.json.Value, alloc, prompt, .{});
+    const base = try abi.run_controls.patchPolicy(alloc, patch.object.get("policy").?, .{}, &failure);
+    try std.testing.expectEqual(.enforce, base.check_gate.?.mode);
+    try std.testing.expectEqual(core.check_gate.DEFAULT_MAX_CONTINUATIONS, base.check_gate.?.max_continuations);
+    try std.testing.expectEqual(core.check_gate.CHECK_TIMEOUT_MS, base.check_gate.?.timeout_ms);
+    try std.testing.expectEqual(.observe, base.isolated_verifier.?.mode);
+    try std.testing.expectEqual(.enforce, base.stall_gate.?.mode);
+    try std.testing.expectEqual(core.delivery_cadence.DEFAULT_FIRST_THRESHOLD, base.delivery_cadence.?.thresholds.first);
+    try std.testing.expectEqual(core.delivery_cadence.DEFAULT_SECOND_THRESHOLD, base.delivery_cadence.?.thresholds.second);
+
+    for ([_]policy.Source{ .skill, .macro }) |source| {
+        const bytes = try policy.constraintsJson(alloc, source, config, .{ .max_turns = 7, .cost_budget_usd = null }, true, null);
+        const next = try std.json.parseFromSliceLeaky(std.json.Value, alloc, bytes, .{});
+        const cleared = try abi.run_controls.patchPolicy(alloc, next.object.get("policy").?, base, &failure);
+        try std.testing.expectEqual(source == .skill, next.object.get("journal").?.bool);
+        try std.testing.expect(cleared.cost_budget_usd == null and cleared.check_gate == null);
+        try std.testing.expect(cleared.isolated_verifier == null and cleared.learning_turn == null);
+        try std.testing.expect(cleared.test_integrity == null and cleared.stall_gate == null);
+        try std.testing.expect(cleared.delivery_cadence == null and !cleared.progress_updates_observe);
+    }
+}
+
 test "L2 REPL run policy: replacing constraints clears every primary gate for Skill and macro" {
     var fx: Fixture = undefined;
     try fx.init(&.{answer});
     defer fx.deinit();
     var runtime = try fx.evaluation(1_000_000_000, 1_000_000);
     defer runtime.deinit();
-    var report = policy.IntegrityReport.init(a);
+    var report = core.test_integrity.Report.init(a);
     defer report.deinit();
     var config = fx.app.config;
     config.delivery_cadence = true;
@@ -280,13 +372,13 @@ test "L2 REPL run policy: replacing constraints clears every primary gate for Sk
     for (sources) |source| {
         const control = try fx.project(source);
         defer if (control) |c| c.deinit();
-        policy.assemble(source, config, .{
+        try applyConstraints(fx.arena.allocator(), &options, source, config, .{
             .project = control,
             .evaluation = &runtime,
             .abort = &fx.app.abort,
             .integrity_report = &report,
             .limits = .{ .max_turns = 7, .cost_budget_usd = 12 },
-        }).apply(&options);
+        });
         try std.testing.expectEqual(@as(u32, 7), options.control.max_turns);
         try std.testing.expectEqual(@as(?f64, 12), options.control.cost_budget_usd);
         try std.testing.expectEqual(source != .macro, options.control.execution_boundary != null);
@@ -327,16 +419,16 @@ test "L2 REPL run policy: token and monetary evaluation limits refuse before the
         defer fx.deinit();
         var runtime = try fx.evaluation(limit.tokens, limit.usd);
         defer runtime.deinit();
-        var report = policy.IntegrityReport.init(a);
+        var report = core.test_integrity.Report.init(a);
         defer report.deinit();
         try fx.app.conversation.appendText(.user, "run under the evaluation ceiling");
         var options = hosted_run.buildHostedOptions(fx.app, null);
-        policy.assemble(.prompt, fx.app.config, .{
+        try applyConstraints(fx.arena.allocator(), &options, .prompt, fx.app.config, .{
             .evaluation = &runtime,
             .abort = &fx.app.abort,
             .integrity_report = &report,
             .limits = .{ .max_turns = 7, .cost_budget_usd = null },
-        }).apply(&options);
+        });
         var silent = Silent{};
         const backend = silent.backend();
         var bridge: core.hosted_session.BackendBridge = .{ .backend = &backend };
@@ -360,16 +452,16 @@ test "L2 REPL run policy: a provider cannot execute a tool outside the evaluatio
     defer fx.deinit();
     var runtime = try fx.evaluation(1_000_000_000, 1_000_000);
     defer runtime.deinit();
-    var report = policy.IntegrityReport.init(a);
+    var report = core.test_integrity.Report.init(a);
     defer report.deinit();
     try fx.app.conversation.appendText(.user, "use only the allowed tools");
     var options = hosted_run.buildHostedOptions(fx.app, null);
-    policy.assemble(.prompt, fx.app.config, .{
+    try applyConstraints(fx.arena.allocator(), &options, .prompt, fx.app.config, .{
         .evaluation = &runtime,
         .abort = &fx.app.abort,
         .integrity_report = &report,
         .limits = .{ .max_turns = 7, .cost_budget_usd = null },
-    }).apply(&options);
+    });
     var silent = Silent{};
     const backend = silent.backend();
     var bridge: core.hosted_session.BackendBridge = .{ .backend = &backend };

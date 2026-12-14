@@ -7,7 +7,7 @@ const pfs = @import("platform").fs;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const time = @import("metacodes-base").util.time;
 const harness = @import("harness");
-const native = cc.repl_loop.run_policy;
+const constraints = cc.repl_loop.run_policy;
 const policy = cc.repl_foreground.run_policy;
 const wire = sdk.types;
 const a = std.testing.allocator;
@@ -129,7 +129,7 @@ const Fixture = struct {
         }, .{});
         defer a.free(bytes);
         try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "metadata.json", .data = bytes });
-        var runtime = try native.EvaluationRuntime.fromFile(a, try std.fs.path.join(self.arena.allocator(), &.{ self.root, "metadata.json" }));
+        var runtime = try @import("test_core").evaluation_backend.RuntimeConfig.fromFile(a, try std.fs.path.join(self.arena.allocator(), &.{ self.root, "metadata.json" }));
         errdefer runtime.deinit();
         const path = try std.fs.path.joinZ(self.arena.allocator(), &.{ self.root, "events.jsonl" });
         const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o600));
@@ -173,16 +173,15 @@ const Fixture = struct {
     }
 };
 
-fn prepare(fx: *Fixture, source: native.Source, evaluation: ?*policy.Evaluation, checks: bool) !policy.Prepared {
+fn prepare(fx: *Fixture, source: constraints.Source, evaluation: ?*policy.Evaluation, checks: bool) !policy.Prepared {
     return prepareModel(fx, source, evaluation, checks, .{ .provider = "anthropic", .model = "test-model", .permission_mode = "bypassPermissions", .max_input_tokens = 200_000, .max_output_tokens = 32_000 });
 }
 
-fn loopBindings(abort: *AbortSignal, integrity: *native.IntegrityReport, owner: ?*policy.Evaluation) policy.Bindings {
+fn loopBindings(abort: *AbortSignal, owner: ?*policy.Evaluation) policy.Bindings {
     return .{
         .journal_available = true,
         .evaluation = owner,
         .abort = abort,
-        .integrity_report = integrity,
         .limits = .{ .max_turns = 8, .cost_budget_usd = 12 },
         .model = .{ .provider = "anthropic", .model = "test-model", .permission_mode = "bypassPermissions", .max_input_tokens = 200_000, .max_output_tokens = 32_000 },
     };
@@ -206,9 +205,7 @@ test "L2 REPL loop driver: real goal turns use macro policy and restore the next
     config.host_check_command = "echo checked >> checks.txt";
     config.check_gate = true;
     var abort = AbortSignal.init();
-    var integrity = native.IntegrityReport.init(a);
-    defer integrity.deinit();
-    const bindings = loopBindings(&abort, &integrity, owner);
+    const bindings = loopBindings(&abort, owner);
     var goal: cc.repl_loop.goal_commands.Client = .{ .session = frontend.session() };
     try goal.apply(.{ .set = "continue the implementation" });
     var before = try goal.read(a);
@@ -268,9 +265,7 @@ test "L2 REPL loop driver: Ctrl+B keeps history continuation and the next step r
     const owner = try fx.evaluation(1_000_000_000, 1_000_000);
     defer owner.release();
     var abort = AbortSignal.init();
-    var integrity = native.IntegrityReport.init(a);
-    defer integrity.deinit();
-    const bindings = loopBindings(&abort, &integrity, owner);
+    const bindings = loopBindings(&abort, owner);
     const config = cc.parseArgsForTest(&.{"metacodes"}, fx.arena.allocator());
     var goal: cc.repl_loop.goal_commands.Client = .{ .session = frontend.session() };
     try goal.apply(.{ .set = "old foreground goal" });
@@ -335,18 +330,15 @@ test "L2 REPL loop driver: Ctrl+B keeps history continuation and the next step r
     try std.testing.expect(old.messages[0].role == .user and fresh.messages[0].role == .user);
 }
 
-fn prepareModel(fx: *Fixture, source: native.Source, evaluation: ?*policy.Evaluation, checks: bool, model: native.ModelContext) !policy.Prepared {
+fn prepareModel(fx: *Fixture, source: constraints.Source, evaluation: ?*policy.Evaluation, checks: bool, model: constraints.ModelContext) !policy.Prepared {
     var config = cc.parseArgsForTest(&.{"metacodes"}, fx.arena.allocator());
     config.host_check_command = "printf 'checked\\n' >> checks.txt";
     config.check_gate = checks;
     var abort = AbortSignal.init();
-    var integrity = native.IntegrityReport.init(a);
-    defer integrity.deinit();
     return policy.Prepared.init(a, source, config, .{
         .journal_available = true,
         .evaluation = evaluation,
         .abort = &abort,
-        .integrity_report = &integrity,
         .limits = .{ .max_turns = 8, .cost_budget_usd = 12 },
         .model = model,
     });
