@@ -10,7 +10,7 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
-- **The Bench workbench (`bench/`) moved to its own repository, [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench).** Install `metacodes-bench` from `git+https://github.com/metask-ai/metacodes-bench.git`. `metacodes bench` prints the updated install instructions and exits with status 2; Bench CI jobs and build targets have moved out of this repository.
+- **The Bench workbench (`bench/`) moved to its own repository, [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench).** Install `metacodes-bench` from `git+https://github.com/metask-ai/metacodes-bench.git`. The `metacodes bench` subcommand, Bench CI jobs, and build targets have been removed from this repository.
 ### Added
 
 - **A compaction brings back the deferred tools found before it:** the tool
