@@ -129,7 +129,8 @@ const Fixture = struct {
         }, .{});
         defer a.free(bytes);
         try self.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "metadata.json", .data = bytes });
-        var runtime = try @import("test_core").evaluation_backend.RuntimeConfig.fromFile(a, try std.fs.path.join(self.arena.allocator(), &.{ self.root, "metadata.json" }));
+        const evaluation_backend = @import("metacodes-base").evaluation;
+        var runtime = try evaluation_backend.fromFile(evaluation_backend.RuntimeConfig, a, try std.fs.path.join(self.arena.allocator(), &.{ self.root, "metadata.json" }));
         errdefer runtime.deinit();
         const path = try std.fs.path.joinZ(self.arena.allocator(), &.{ self.root, "events.jsonl" });
         const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o600));
@@ -467,6 +468,37 @@ test "L2 REPL C3 source: prompt real Skill due macro prompt restore gates, tools
     }
     try std.testing.expectEqual(@as(usize, 2), starts);
     try std.testing.expectEqual(@as(usize, 2), finishes);
+}
+
+test "L2 REPL C3 source: overlapping leases share usage and ignore events after release" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const owner = try fx.evaluation(10, 100);
+    defer owner.release();
+    const model = constraints.ModelContext{ .provider = "test", .model = "test-model", .permission_mode = "default", .max_input_tokens = 4, .max_output_tokens = 2 };
+    const session = "0123456789abcdef01234567";
+    const request = sdk.RequestGateRequest{ .session_id = session, .run_id = 2, .max_input_tokens = 4, .max_output_tokens = 2 };
+    const usage = sdk.CoreEvent{ .usage = .{ .input_tokens = 1, .output_tokens = 1, .cache_read_input_tokens = 1, .cache_creation_input_tokens = 1 } };
+    {
+        const second = try owner.gate(model);
+        defer second.release();
+        try std.testing.expect(try second.allows(second.ctx, request));
+        {
+            const first = try owner.gate(model);
+            defer first.release();
+            try policy.Evaluation.bind(first, session, 1);
+            owner.observe(session, 1, &usage);
+            try std.testing.expect(try second.allows(second.ctx, request));
+        }
+        owner.observe(session, 1, &usage);
+        owner.observe(session, 2, &usage);
+        try std.testing.expectEqual(@as(u64, 8), owner.runtime.budget.used_metered_tokens);
+        try std.testing.expect(!try second.allows(second.ctx, request));
+    }
+    const events = try fx.tmp.dir.readFileAlloc(std.testing.io, "events.jsonl", a, .limited(1024 * 1024));
+    defer a.free(events);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, events, "\"usage\""));
 }
 
 test "L2 REPL C3 source: token and dollar reserves deny the actual first request" {

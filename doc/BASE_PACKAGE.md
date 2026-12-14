@@ -35,6 +35,21 @@ mod.addImport("platform", base.module("platform"));
 `metacodes-base` re-exports `platform` as `@import("metacodes-base").platform`,
 and both imports are the same module, so their types are the same types.
 
+The host can use `metacodes-base.evaluation` to record a scored run. The
+interactive CLI passes SDK events directly to `Recorder.record`. The Zig
+backend in `packages/coding` uses the same projection for native events and
+adds recall evidence when a run starts. Both write schema 3 JSON lines,
+including token usage and tool digests. The host checks the remaining budget
+against the next request's input and output bounds before sending it.
+
+`evaluation.fromEnvironment(evaluation.RuntimeConfig, allocator)` reads the
+inherited `METACODES_EVAL_METADATA_FD` and takes ownership of
+`METACODES_EVAL_FD`. Keep the configuration at a stable address while its
+recorders borrow the budget, file descriptor and metadata. Keep the model
+and permission strings alive too. Serialize recording and budget checks
+across overlapping runs. Flush and release each recorder before releasing
+the configuration, which closes the output file.
+
 The main build uses the package the same way: the root `build.zig.zon`
 declares it as a path dependency, and `build.zig` takes `metacodes-base`,
 `platform` and the `hl` module the package wired from it (`basePackage`,
