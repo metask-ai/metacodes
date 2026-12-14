@@ -357,6 +357,45 @@ const PendingModelSwitchCompact = struct {
     settled: bool = false,
 };
 
+pub const SessionFactory = struct {
+    const Id = @import("metacodes-base").util.session_id.SessionId;
+
+    pub const Source = struct {
+        config: types.Config,
+        api_key: []const u8,
+    };
+
+    config: types.Config,
+    api_key: []const u8,
+
+    pub fn init(gpa: std.mem.Allocator, source: Source, first: ?*const App) !SessionFactory {
+        var config = source.config;
+        config.state_root = try gpa.dupe(u8, if (first) |app| app.stateRoot() else config.state_root);
+        errdefer gpa.free(config.state_root);
+        const sessions = if (first) |app| app.sessionsRoot() else if (config.sessions_root.len > 0) config.sessions_root else config.state_root;
+        config.sessions_root = try gpa.dupe(u8, sessions);
+        config.session_id = null;
+        config.resume_session = null;
+        return .{ .config = config, .api_key = source.api_key };
+    }
+
+    pub fn deinit(self: *const SessionFactory, gpa: std.mem.Allocator) void {
+        gpa.free(self.config.sessions_root);
+        gpa.free(self.config.state_root);
+    }
+
+    pub fn files(self: *const SessionFactory, gpa: std.mem.Allocator, id: Id) !SessionFiles {
+        return SessionFiles.init(gpa, self.config.sessions_root, id);
+    }
+
+    pub fn open(self: *const SessionFactory, gpa: std.mem.Allocator, io: std.Io, id: *const Id, restore: bool) !*App {
+        var config = self.config;
+        config.session_id = id.asSlice();
+        if (restore) config.resume_session = id.asSlice();
+        return App.init(gpa, io, config, self.api_key);
+    }
+};
+
 pub const SessionFiles = struct {
     cwd: []const u8,
     dir: []const u8,

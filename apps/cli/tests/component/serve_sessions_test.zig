@@ -185,7 +185,7 @@ const Fixture = struct {
             .enable_teams = options.agent_teams,
         });
         errdefer stopKernel();
-        self.md = try MultiDaemon.start(std.heap.c_allocator, null, self.config, "test-key", self.daemon_options);
+        self.md = try MultiDaemon.start(std.heap.c_allocator, null, .{ .config = self.config, .api_key = "test-key" }, self.daemon_options);
     }
 
     /// Stop the daemon as SIGINT does and start it again on the same state
@@ -194,7 +194,7 @@ const Fixture = struct {
         self.md.stop();
         // Freed only once the next one runs: if it does not start, `deinit`
         // stops the old one again (a no-op) and frees it.
-        const restarted = try MultiDaemon.start(std.heap.c_allocator, null, self.config, "test-key", self.daemon_options);
+        const restarted = try MultiDaemon.start(std.heap.c_allocator, null, .{ .config = self.config, .api_key = "test-key" }, self.daemon_options);
         self.md.destroy();
         self.md = restarted;
     }

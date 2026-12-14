@@ -17,6 +17,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const state_env = @import("metacodes-runner").app.state_env;
 const core = @import("test_core");
 const pfs = @import("platform").fs;
 
@@ -626,8 +627,8 @@ test "L2: a pool credential's variable is read from the state root's .env when t
     defer document.deinit();
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
-    const allowlist = try cc.app_state_env.allowlistFrom(arena_state.allocator(), &core.provider_registry.BUILTIN_PROFILES, &document, null);
-    var layer = try cc.app_state_env.load(a, root, allowlist);
+    const allowlist = try state_env.allowlistFrom(arena_state.allocator(), &core.provider_registry.BUILTIN_PROFILES, &document, null);
+    var layer = try state_env.load(a, root, allowlist);
     defer layer.deinit();
 
     unsetEnvZ("METACODES_POOL_FILE_KEY");

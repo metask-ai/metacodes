@@ -13,6 +13,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const state_env = @import("metacodes-runner").app.state_env;
 const harness = @import("harness");
 const platform = @import("platform");
 const net = platform.net;
@@ -1343,7 +1344,7 @@ test "install: --shared-state after install --help moves the legacy state, also 
         try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ prefix, "state", "auth.json" }), .data = "{}" });
         if (bundled_at_home) {
             try std.Io.Dir.cwd().createDirPath(testing.io, shared);
-            try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ shared, "models.toml" }), .data = cc.app_state_env.bundled_models_toml });
+            try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = try std.fs.path.join(a, &.{ shared, "models.toml" }), .data = state_env.bundled_models_toml });
         }
 
         _ = try runReal(&env, home, &.{ exe, "install", "--help" });

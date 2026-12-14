@@ -51,8 +51,6 @@ const LoginPoll = sign_in.Poll;
 const Polled = sign_in.Polled;
 const version_info = @import("metacodes-base").version_info;
 const login_status = @import("app/login_status.zig");
-pub const app_state_env = @import("metacodes-runner").app.state_env; // pub: component tests read the template and the parser
-const state_env_mod = app_state_env;
 pub const app_providers_cli = @import("app/providers_cli.zig");
 const build_options = @import("build_info");
 pub const kernel_runtime = @import("kernel_runtime.zig");
@@ -306,7 +304,12 @@ const Terminal = struct {
             const surface = http_surface.fromConfig(config, port, running_version);
             if (config.serve_sessions != null or config.uds_path != null) {
                 // serveMulti owns `app` from here: a session adopts it, or (N = 0) it is released at once.
-                const code = daemon_serve_multi.serveMulti(app, config.*, api_key, surface, config.serve_sessions orelse 1, http_surface.sessionCap(config.*), config.uds_path) catch |err| blk: {
+                const code = daemon_serve_multi.serveMulti(app, .{ .config = config.*, .api_key = api_key }, .{
+                    .initial = config.serve_sessions orelse 1,
+                    .max_sessions = http_surface.sessionCap(config.*),
+                    .surface = surface,
+                    .uds_path = config.uds_path,
+                }) catch |err| blk: {
                     log.err("daemon", "serve-multi failed: {s}", .{@errorName(err)});
                     break :blk @as(u8, 1);
                 };
@@ -506,12 +509,13 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
         return 1;
     };
     // The template lists this version's built-in providers (#486).
-    options.bundled_models = state_env_mod.bundled_models_toml;
-    options.blocks_migration = @import("app/update.zig").blocksMigration;
-    options.local_config_template = state_env_mod.renderBuiltinExample(allocator) catch {
+    const defaults = configuration.installDefaults(allocator) catch {
         std.debug.print("error: out of memory\n", .{});
         return 1;
     };
+    options.bundled_models = defaults.models;
+    options.local_config_template = defaults.template;
+    options.blocks_migration = @import("app/update.zig").blocksMigration;
     var log: std.Io.Writer.Allocating = .init(allocator);
     defer log.deinit();
     const outcome = install.run(allocator, io, source_root, options, &log.writer) catch |err| {
@@ -558,15 +562,11 @@ fn runInstall(args: *std.process.Args.Iterator, allocator: std.mem.Allocator, io
 /// state root has neither a Metask sign-in (`auth.json`) nor a `.env`: start
 /// it and `/login`, or put a provider key in its own `.env`.
 fn writeInstallNextStep(w: *std.Io.Writer, state_root: []const u8, command: []const u8) !void {
-    if (state_root.len == 0) return;
     var path_buf: [std.fs.max_path_bytes + 1]u8 = undefined;
-    for ([_][]const u8{ "auth.json", state_env_mod.file_name }) |name| {
-        const path = std.fmt.bufPrintZ(&path_buf, "{s}{c}{s}", .{ state_root, std.fs.path.sep, name }) catch return;
-        if (pfs.exists(path.ptr)) return;
-    }
+    const setup = configuration.pendingLocalSetup(state_root, &path_buf) orelse return;
     try w.print("  next: run `{s}` and type /login to sign in to Metask,\n", .{command});
-    try w.print("        or put your provider key in {s}{c}{s} (template: {s}), then run it\n", .{
-        state_root, std.fs.path.sep, state_env_mod.file_name, state_env_mod.example_file_name,
+    try w.print("        or put your provider key in {s} (template: {s}), then run it\n", .{
+        setup.path, setup.example,
     });
 }
 
