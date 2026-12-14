@@ -7,6 +7,8 @@ pub const highlight = struct {
     pub const highlight = @import("highlight/highlight.zig");
     pub const hl_adapter = @import("highlight/hl_adapter.zig");
 };
+pub const evaluation = @import("evaluation.zig");
+pub const request_gate = @import("request_gate.zig");
 pub const release_contract = @import("release_contract.zig");
 pub const symbols = struct {
     pub const symbol = @import("symbols/symbol.zig");
