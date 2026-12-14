@@ -52,8 +52,8 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     try rejectDevicePath(path);
 
     // 图像文件：单独路径——不当文本读（会乱码 + 撑爆 token）。
-    if (imageMediaType(path)) |media_type| {
-        return try readImage(allocator, ctx, path, media_type);
+    if (imageExtension(path)) |ext| {
+        return try readImage(allocator, ctx, path, ext);
     }
 
     // outline 模式(opt-in):返回符号大纲(函数/类型/类 + 行号 + 签名)而非文件内容。
@@ -418,26 +418,32 @@ fn rejectDevicePath(path: []const u8) !void {
 
 /// 按扩展名判定图像 media_type；非图像返 null。
 /// pub:headless --image 入口复用同一 MIME 白名单(png/jpg/jpeg/gif/webp)。
-pub fn imageMediaType(path: []const u8) ?[]const u8 {
-    const Ext = struct { suffix: []const u8, mt: []const u8 };
-    const table = [_]Ext{
+const ImageExtension = struct {
+    suffix: []const u8,
+    mt: []const u8,
+};
+
+fn imageExtension(path: []const u8) ?ImageExtension {
+    const table = [_]ImageExtension{
         .{ .suffix = ".png", .mt = "image/png" },
         .{ .suffix = ".jpg", .mt = "image/jpeg" },
         .{ .suffix = ".jpeg", .mt = "image/jpeg" },
         .{ .suffix = ".gif", .mt = "image/gif" },
         .{ .suffix = ".webp", .mt = "image/webp" },
     };
-    // 扩展名表只能映射到方言层接受的 MIME:否则 readImage 产出的结果会被
-    // extractImageResult 判为非图像、当文本投影,图片静默变成预览信封。
     comptime {
         for (table) |e| {
             if (!types.isSupportedImageMediaType(e.mt)) @compileError("Read image extension maps to an unsupported media type: " ++ e.mt);
         }
     }
     for (table) |e| {
-        if (endsWithIgnoreCase(path, e.suffix)) return e.mt;
+        if (endsWithIgnoreCase(path, e.suffix)) return e;
     }
     return null;
+}
+
+pub fn imageMediaType(path: []const u8) ?[]const u8 {
+    return if (imageExtension(path)) |ext| ext.mt else null;
 }
 
 fn endsWithIgnoreCase(s: []const u8, suffix: []const u8) bool {
@@ -455,7 +461,7 @@ pub const MAX_IMAGE_BYTES: usize = types.MAX_IMAGE_BYTES;
 
 /// 读图像 → base64 → 返回结构化 JSON：{"type":"image","media_type":"...","data":"<b64>"}。
 /// api/request.zig 的 serializeContent 检测到此形态会发成真正的 image content block。
-fn readImage(allocator: std.mem.Allocator, ctx: *const ToolContext, path: []const u8, media_type: []const u8) ![]u8 {
+fn readImage(allocator: std.mem.Allocator, ctx: *const ToolContext, path: []const u8, ext: ImageExtension) ![]u8 {
     const fd = filesystem.open(ctx, path, .{ .ACCMODE = .RDONLY }, 0, false) catch |err| {
         if (filesystem.enabled(ctx)) return err;
         return error.FileNotFound;
@@ -471,13 +477,25 @@ fn readImage(allocator: std.mem.Allocator, ctx: *const ToolContext, path: []cons
     // 不 base64、不往 transcript 塞几十 KB——直接把"为什么不行、谁行、怎么办"告诉模型。
     // 文件存在性/大小检查在前:文件不存在时 file_not_found 比能力错误更准。
     if (ctx.image_input_supported == false) {
-        try rejectImageForTextModel(allocator, ctx, media_type, if (st) |s| s.size else null);
+        try rejectImageForTextModel(allocator, ctx, ext.mt, if (st) |s| s.size else null);
         unreachable;
     }
 
     const raw = try common.readAllFromFd(fd, allocator);
     defer allocator.free(raw);
     if (raw.len > MAX_IMAGE_BYTES) return error.ImageTooLarge;
+
+    const actual_media_type = types.sniffImageMediaType(raw) orelse {
+        const what = try types.describeNonImageContent(allocator, raw);
+        defer allocator.free(what);
+        common.setErrorDetail(
+            ctx.error_detail,
+            allocator,
+            "{s} has a {s} extension but is not a {s} image: {s}. Nothing was sent as an image. Do not retry Read on this file; if you need its contents, inspect it with a shell command such as `file` or `head`.",
+            .{ path, ext.suffix, types.imageFormatLabel(ext.mt), what },
+        );
+        return error.ImageContentMismatch;
+    };
 
     // base64 编码
     const enc = std.base64.standard.Encoder;
@@ -494,7 +512,7 @@ fn readImage(allocator: std.mem.Allocator, ctx: *const ToolContext, path: []cons
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
     try out.writer.writeAll("{\"type\":\"image\",\"media_type\":");
-    try util_json.writeJsonString(&out.writer, media_type);
+    try util_json.writeJsonString(&out.writer, actual_media_type);
     try out.writer.writeAll(",\"data\":");
     try util_json.writeJsonString(&out.writer, b64);
     try out.writer.writeByte('}');
@@ -560,7 +578,7 @@ test "ReadTool image: 活动模型不收图 → capability 错误,不读盘不�
     const path = tt.path(&path_buf, "read-img-gate-test.png");
     const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
     try std.testing.expect(fd >= 0);
-    _ = pfs.write(fd, &[_]u8{ 0x89, 0x50, 0x4E, 0x47 });
+    _ = pfs.write(fd, "\x89PNG\r\n\x1a\n");
     _ = pfs.close(fd);
     defer pfs.unlinkPath(path) catch {};
 
@@ -579,7 +597,7 @@ test "ReadTool image: 活动模型不收图 → capability 错误,不读盘不�
     try std.testing.expectError(error.ImageInputUnsupported, execute(&ctx, try std.fmt.bufPrint(&args_buf, "{{\"file_path\":\"{s}\"}}", .{path})));
     const d = detail orelse return error.TestExpectedDetail;
     try std.testing.expect(std.mem.indexOf(u8, d, "\"GLM-5.2\" cannot receive images") != null);
-    try std.testing.expect(std.mem.indexOf(u8, d, "image/png, 4 bytes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, d, "image/png, 8 bytes") != null);
     // 没有 provider 目录 → 如实说没有候选,不编造模型名。
     try std.testing.expect(std.mem.indexOf(u8, d, "no model on this route declares image input") != null);
     // 门控在读盘之前:read_state 没有记录这次读取。
@@ -602,9 +620,8 @@ test "ReadTool image returns structured json" {
     var args_buf: [1024]u8 = undefined;
     const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
     try std.testing.expect(fd >= 0);
-    // 4 字节假 PNG header
-    const bytes = [_]u8{ 0x89, 0x50, 0x4E, 0x47 };
-    _ = pfs.write(fd, &bytes);
+    const bytes = "\x89PNG\r\n\x1a\n";
+    _ = pfs.write(fd, bytes);
     _ = pfs.close(fd);
     defer pfs.unlinkPath(path.ptr) catch {};
 
@@ -612,8 +629,122 @@ test "ReadTool image returns structured json" {
     defer std.testing.allocator.free(r);
     try std.testing.expect(std.mem.indexOf(u8, r, "\"type\":\"image\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, r, "\"media_type\":\"image/png\"") != null);
-    // base64 of 0x89504E47 = "iVBORw=="
-    try std.testing.expect(std.mem.indexOf(u8, r, "iVBORw") != null);
+    try std.testing.expect(std.mem.indexOf(u8, r, "iVBORw0KGgo=") != null);
+}
+
+test "ReadTool rejects text, empty, and unknown-binary files with image extensions without recording ReadState" {
+    const a = std.testing.allocator;
+    const sample_text = "Preview unavailable. This is a synthetic test placeholder.\n";
+
+    var text_path_buf: [512]u8 = undefined;
+    const text_path = tt.path(&text_path_buf, "read-img-text-mismatch.png");
+    {
+        const fd = pfs.open(text_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        try std.testing.expect(fd >= 0);
+        _ = pfs.write(fd, sample_text);
+        _ = pfs.close(fd);
+    }
+    defer pfs.unlinkPath(text_path) catch {};
+
+    var empty_path_buf: [512]u8 = undefined;
+    const empty_path = tt.path(&empty_path_buf, "read-img-empty-mismatch.JPG");
+    {
+        const fd = pfs.open(empty_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        try std.testing.expect(fd >= 0);
+        _ = pfs.close(fd);
+    }
+    defer pfs.unlinkPath(empty_path) catch {};
+
+    var bin_path_buf: [512]u8 = undefined;
+    const bin_path = tt.path(&bin_path_buf, "read-img-bin-mismatch.webp");
+    {
+        const fd = pfs.open(bin_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        try std.testing.expect(fd >= 0);
+        _ = pfs.write(fd, &[_]u8{ 0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05 });
+        _ = pfs.close(fd);
+    }
+    defer pfs.unlinkPath(bin_path) catch {};
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    var args_buf: [1024]u8 = undefined;
+
+    {
+        var detail: ?[]const u8 = null;
+        defer if (detail) |d| a.free(d);
+        const ctx = ToolContext{ .allocator = a, .read_state = &rs, .error_detail = &detail };
+        try std.testing.expectError(
+            error.ImageContentMismatch,
+            execute(&ctx, try std.fmt.bufPrint(&args_buf, "{{\"file_path\":\"{s}\"}}", .{text_path})),
+        );
+        const expected = try std.fmt.allocPrint(
+            a,
+            "{s} has a .png extension but is not a PNG image: it looks like UTF-8 text (59 bytes, starts with \"Preview unavailable. This is a s…\"). Nothing was sent as an image. Do not retry Read on this file; if you need its contents, inspect it with a shell command such as `file` or `head`.",
+            .{text_path},
+        );
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, detail.?);
+        try std.testing.expect(rs.get(text_path) == null);
+    }
+
+    {
+        var detail: ?[]const u8 = null;
+        defer if (detail) |d| a.free(d);
+        const ctx = ToolContext{ .allocator = a, .read_state = &rs, .error_detail = &detail };
+        try std.testing.expectError(
+            error.ImageContentMismatch,
+            execute(&ctx, try std.fmt.bufPrint(&args_buf, "{{\"file_path\":\"{s}\"}}", .{empty_path})),
+        );
+        const expected = try std.fmt.allocPrint(
+            a,
+            "{s} has a .jpg extension but is not a JPEG image: the file is empty. Nothing was sent as an image. Do not retry Read on this file; if you need its contents, inspect it with a shell command such as `file` or `head`.",
+            .{empty_path},
+        );
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, detail.?);
+        try std.testing.expect(rs.get(empty_path) == null);
+    }
+
+    {
+        var detail: ?[]const u8 = null;
+        defer if (detail) |d| a.free(d);
+        const ctx = ToolContext{ .allocator = a, .read_state = &rs, .error_detail = &detail };
+        try std.testing.expectError(
+            error.ImageContentMismatch,
+            execute(&ctx, try std.fmt.bufPrint(&args_buf, "{{\"file_path\":\"{s}\"}}", .{bin_path})),
+        );
+        const expected = try std.fmt.allocPrint(
+            a,
+            "{s} has a .webp extension but is not a WebP image: its first bytes are 89 50 4E 47 00 01 02 03, which match no supported image format (PNG, JPEG, GIF, WebP). Nothing was sent as an image. Do not retry Read on this file; if you need its contents, inspect it with a shell command such as `file` or `head`.",
+            .{bin_path},
+        );
+        defer a.free(expected);
+        try std.testing.expectEqualStrings(expected, detail.?);
+        try std.testing.expect(rs.get(bin_path) == null);
+    }
+}
+
+test "ReadTool relabels JPEG bytes named .png as image/jpeg" {
+    const a = std.testing.allocator;
+    var path_buf: [512]u8 = undefined;
+    const path = tt.path(&path_buf, "read-img-jpeg-in-png.png");
+    const jpeg = [_]u8{ 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10 };
+    {
+        const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+        try std.testing.expect(fd >= 0);
+        _ = pfs.write(fd, &jpeg);
+        _ = pfs.close(fd);
+    }
+    defer pfs.unlinkPath(path) catch {};
+
+    var rs = read_state.ReadState.init(a);
+    defer rs.deinit();
+    const ctx = ToolContext{ .allocator = a, .read_state = &rs };
+    var args_buf: [1024]u8 = undefined;
+    const r = try execute(&ctx, try std.fmt.bufPrint(&args_buf, "{{\"file_path\":\"{s}\"}}", .{path}));
+    defer a.free(r);
+    try std.testing.expect(std.mem.indexOf(u8, r, "\"media_type\":\"image/jpeg\"") != null);
+    try std.testing.expect(rs.get(path) != null);
 }
 
 test "ReadTool missing path" {

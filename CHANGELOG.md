@@ -42,6 +42,21 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **Image content signature sniffing across `Read`, headless `--image`, and AgentCore `RUN_INPUT_PART_IMAGE` (#1452):**
+  Added a shared image magic-byte sniffer (`types.sniffImageMediaType`) covering
+  the exact `SUPPORTED_IMAGE_MEDIA_TYPES` allowlist (`PNG`, `JPEG`,
+  `GIF87a`/`GIF89a`, `WebP`). `Read` and headless `--image` now sniff raw file
+  bytes before base64 encoding, relabel supported images whose file extension
+  disagrees (for example, JPEG bytes named `.png` are sent as `image/jpeg`),
+  and reject non-image files instead of sending arbitrary bytes as an image or
+  falling back to text (`Read` returns `ImageContentMismatch` without recording
+  `ReadState`). **AgentCore ABI v1 behaviour change (`RUN_INPUT_PART_IMAGE`):**
+  `session_run_input` and `session_append_input` now decode the base64 header
+  prefix of every `RUN_INPUT_PART_IMAGE` part and require the sniffed format to
+  match the Host's declared `media_type`; mismatched or non-image payloads are
+  rejected with `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT` and a diagnostic
+  naming the part index (no relabeling, no new status code or ABI revision
+  bump).
 - **The bundled `rg` is ripgrep 16.0.0.** Every release unit and AgentCore
   bundle carried ripgrep 15.2.0; the 16.0.0 release binaries replace it on
   every target, each archive checked against its published `.sha256` and the
