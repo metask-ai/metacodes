@@ -659,3 +659,114 @@ test "L2 e2e: a ToolSearch miss names only tools the request carried (#287)" {
         try std.testing.expect(std.mem.indexOf(u8, detail, name) == null);
     }
 }
+
+// ── 压缩分窗:压缩前搜到的延迟工具在压缩后的窗口里常驻,窗口内 tools 不变 ──
+
+const WINDOW_DEFS = [_]core.json_mod.ToolDefinition{
+    .{ .name = "Read", .description = "read", .input_schema = .{} },
+    .{ .name = "ToolSearch", .description = "activate deferred tools", .input_schema = .{} },
+    .{ .name = "CallTool", .description = "call a deferred tool", .input_schema = .{} },
+    .{ .name = "demo__lookup", .description = "deferred MCP lookup", .input_schema = .{}, .deferred = true, .mcp_server = "demo" },
+    .{ .name = "demo__other", .description = "deferred MCP other", .input_schema = .{}, .deferred = true, .mcp_server = "demo" },
+};
+
+fn windowSystemPrompt(a: std.mem.Allocator) ![]u8 {
+    var names: [WINDOW_DEFS.len][]const u8 = undefined;
+    for (WINDOW_DEFS, 0..) |d, i| names[i] = d.name;
+    return core.system_prompt.buildFullWithDefs(a, "claude-sonnet-4-20250514", null, null, &names, "", false, "/tmp", &WINDOW_DEFS);
+}
+
+fn runWindow(a: std.mem.Allocator, conv: *core.conversation.Conversation, bodies: []const []const u8, system: []const u8, options: core.agent_loop.Options) !*harness.MockServer {
+    const srv = try harness.MockServer.startCassette(bodies, 0);
+    errdefer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var client = core.client_mod.Client.initWithBaseUrl(a, io_runtime.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+    var perm = core.permission.createContext(.bypass_permissions, a);
+    perm.no_interactive_prompt = true;
+    var wb = core.writer_backend.WriterBackend.initNull();
+    const be = wb.backend();
+    var run_options = options;
+    run_options.system_prompt = system;
+    run_options.hide_deferred_tools = true;
+    _ = try core.agent_loop.run(conv, client.provider(), &WINDOW_DEFS, &perm, run_options, &be, a);
+    return srv;
+}
+
+test "L2 e2e: a deferred tool ToolSearch returned before a compaction is in the tools array of every request after it, the others stay deferred" {
+    const a = std.testing.allocator;
+    const system = try windowSystemPrompt(a);
+    defer a.free(system);
+    var conv = core.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "look something up");
+
+    const search_sse = try harness.toolSearchSse(a, "select:demo__lookup");
+    defer a.free(search_sse);
+    const first = try runWindow(a, &conv, &.{ search_sse, MINIMAL_END_TURN_SSE }, system, .{ .max_turns = 3 });
+    defer first.stop();
+    const searched = first.requestAt(1) orelse return error.NoRequestCaptured;
+    try std.testing.expect(std.mem.indexOf(u8, searched.jsonField("tools").?, "demo__lookup") == null);
+    try std.testing.expect(std.mem.indexOf(u8, searched.body(), "<functions>") != null);
+
+    try std.testing.expect(conv.compactKeepRecent(1) > 0);
+    try conv.appendText(.user, "next question");
+    const second = try runWindow(a, &conv, &.{ MINIMAL_END_TURN_SSE, MINIMAL_END_TURN_SSE }, system, .{ .max_turns = 1 });
+    defer second.stop();
+    try conv.appendText(.user, "one more question");
+    const third = try runWindow(a, &conv, &.{MINIMAL_END_TURN_SSE}, system, .{ .max_turns = 1 });
+    defer third.stop();
+
+    const after = second.requestAt(0) orelse return error.NoRequestCaptured;
+    const later = third.requestAt(0) orelse return error.NoRequestCaptured;
+    const tools_after = after.jsonField("tools").?;
+    try std.testing.expect(std.mem.indexOf(u8, tools_after, "\"name\":\"demo__lookup\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tools_after, "demo__other") == null);
+    const system_after = after.jsonField("system").?;
+    try std.testing.expect(std.mem.indexOf(u8, system_after, "- demo__lookup ") == null);
+    try std.testing.expect(std.mem.indexOf(u8, system_after, "- demo__other ") != null);
+    try std.testing.expectEqualStrings(tools_after, later.jsonField("tools").?);
+    try std.testing.expectEqualStrings(system_after, later.jsonField("system").?);
+}
+
+fn summarySse(comptime text: []const u8) []const u8 {
+    return "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":7,\"output_tokens\":1}}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n" ++
+        "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" ++ text ++ "\"}}\n\n" ++
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n" ++
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":4}}\n\n" ++
+        "data: {\"type\":\"message_stop\"}\n\n";
+}
+
+test "L2 e2e: the request right after an automatic compaction already carries the tools discovered before it" {
+    const a = std.testing.allocator;
+    const system = try windowSystemPrompt(a);
+    defer a.free(system);
+    var conv = core.conversation.Conversation.init(a);
+    defer conv.deinit();
+    const filler = "f" ** 80_000;
+    try conv.appendText(.user, "look something up " ++ filler);
+    var search_use = [_]core.message.Block{.{ .tool_use = .{ .id = "tu_search", .name = "ToolSearch", .input = "{\"query\":\"select:demo__lookup\"}" } }};
+    try conv.append(try (core.message.Message{ .role = .assistant, .blocks = &search_use }).dupe(a));
+    var search_result = [_]core.message.Block{.{ .tool_result = .{
+        .tool_use_id = "tu_search",
+        .content = "<functions>\n<function>{\"name\":\"demo__lookup\",\"description\":\"deferred MCP lookup\",\"input_schema\":{\"type\":\"object\"}}</function>\n</functions>\nCall a tool above through CallTool.",
+    } }};
+    try conv.append(try (core.message.Message{ .role = .user, .blocks = &search_result }).dupe(a));
+    try conv.appendText(.assistant, "found it " ++ filler);
+    try conv.appendText(.user, "current request");
+
+    const srv = try runWindow(a, &conv, &.{ summarySse("SUMMARY_OF_THE_PREFIX"), MINIMAL_END_TURN_SSE }, system, .{
+        .max_turns = 1,
+        .auto_compact_keep_recent = 1,
+        .auto_compact_threshold = core.agent_loop.MIN_AUTO_COMPACT_THRESHOLD,
+    });
+    defer srv.stop();
+    try std.testing.expect(conv.activeStart() > 0);
+    const sampled = srv.requestAt(srv.requestCount() - 1) orelse return error.NoRequestCaptured;
+    try std.testing.expect(std.mem.indexOf(u8, sampled.body(), "SUMMARY_OF_THE_PREFIX") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sampled.jsonField("tools").?, "\"name\":\"demo__lookup\"") != null);
+}

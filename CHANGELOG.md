@@ -13,6 +13,13 @@ status, compatibility boundaries, and entry points are defined by
 - **The Bench workbench (`bench/`) moved to its own repository, [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench).** Install `metacodes-bench` from `git+https://github.com/metask-ai/metacodes-bench.git`. `metacodes bench` prints the updated install instructions and exits with status 2; Bench CI jobs and build targets have moved out of this repository.
 ### Added
 
+- **A compaction brings back the deferred tools found before it:** the tool
+  list is fixed from the start of a session, or from a compaction, to the next
+  compaction. Every deferred MCP tool that ToolSearch returned or CallTool
+  called before a compaction is in the tool list after it, so the model does
+  not search for it again; the resident schemas stay within the 27,500-token
+  budget
+  ([doc/SKILLS_AND_MCP.md](doc/SKILLS_AND_MCP.md)).
 - **ExecuteCode calls deferred tools by name (`execute_code` preview):** a
   script can call a deferred MCP tool whose schema ToolSearch returned as
   `await tools["mcp__server__tool"](args)`, not only through

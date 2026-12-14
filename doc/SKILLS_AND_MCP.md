@@ -406,8 +406,16 @@ for every tool of a server that connects later in the session, the tool is
 deferred: the prompt's `# Deferred tools` lists it, `ToolSearch` returns its
 schema at the end of the conversation, and the model calls it through
 `CallTool` with its name and arguments. The call is permissioned, hooked and
-shown under the tool's own name. The tool list never changes for a deferred
-tool, so the prompt cache holds.
+shown under the tool's own name.
+
+The tool list is fixed for a window: from the start of the session, or from a
+compaction, to the next compaction. A compaction already changes the whole
+prompt prefix, so it is where the list may change: every deferred tool that
+`ToolSearch` returned or `CallTool` called before it is in the tool list from
+the first request after it, while the resident MCP schemas stay within the same
+27,500-token budget (a discovered tool that does not fit stays deferred). Within
+a window the tools array and `# Deferred tools` are byte-identical from request
+to request, so the prompt cache holds.
 
 A call to a server's tool is permissioned as executing, like `Bash`, and as
 AgentCore permissions it: the server may change things outside this machine.

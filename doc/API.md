@@ -24,7 +24,9 @@ keep the tool list fixed for the session. MCP tools connected at startup do too
 when their schemas together come to at most 27,500 estimated tokens; otherwise,
 and for servers that connect later,
 the model fetches a tool's schema with `ToolSearch` and calls it through
-`CallTool`. Both stay in the list even before an MCP server connects. Read also
+`CallTool`. Both stay in the list even before an MCP server connects. After a
+compaction, the deferred tools found or called before it join the list within
+the same budget, and the list stays fixed until the next compaction. Read also
 accepts `outline=true` for one file. For captured output, page with ReadArtifact
 using the returned artifact ID and next offset. Embedded hosts can opt in to
 Bash for workspace searches. The minimal profile provides Read.
