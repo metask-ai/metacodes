@@ -21,6 +21,14 @@ empty `### Migration`.
   `teamwork.abort_interview`. The Session's `jobs.list` snapshot now includes
   the pending proposal and each started teamwork worker's liveness.
 
+### Fixed
+
+- When the provider rejects a request with HTTP 400 and a message about an
+  image, the Run still ends with `STOP_API_ERROR`, and the images in the
+  active history that no accepted request had carried are replaced with a
+  short text notice, so a later text-only Run in the same Session no longer
+  fails on the same image (#1453).
+
 ### Migration
 
 - Rebuild hosts and bindings for ABI v1 revision 35. The Teamwork table (48 bytes)

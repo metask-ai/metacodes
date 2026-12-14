@@ -3622,6 +3622,10 @@ const TurnDriver = struct {
                         return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns, .tool_calls = total_tool_calls }) };
                     },
                     else => |e| {
+                        if (model_error.failureRejectsImage()) {
+                            const dropped = result_projection.dropUndeliveredImages(conversation);
+                            log.warn("agent", "provider rejected an image turn={d}: removed {d} unaccepted image(s) from history", .{ turns + 1, dropped });
+                        }
                         log.err("agent", "sendMessageStream failed turn={d}: {s}", .{ turns + 1, @errorName(e) });
                         model_error.noteRequestError(e);
                         return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };

@@ -1388,6 +1388,12 @@ with the deterministic `conversation.USER_IMAGE_CLEARED_STUB` text block so the
 model does not invent what it can no longer see and the removed bytes stop
 counting toward durable session usage. A fresh tool turn is projected against
 what the cap leaves after undelivered (non-trimmable) images.
+When the provider refuses a request with HTTP 400 and a message about an
+image, the agent loop replaces every undelivered image in the active history,
+image tool results and user `.image` blocks alike, with
+`result_projection.REJECTED_IMAGE_STUB` (the tool call and result pair stays)
+and ends the Run as `api_error`, so the next Run in the Session is sent
+without the refused image.
 Only images whose persisted watermark says the picture was received
 natively are ever trimmed; when the non-trimmable remainder still exceeds
 the cap the agent loop logs it explicitly and lets the provider decide. On Gemini 3, `image/gif`

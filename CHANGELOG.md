@@ -70,6 +70,16 @@ status, compatibility boundaries, and entry points are defined by
   that build since 15.0.0, but only 16.0.0 links its C runtime statically, so
   it starts without the Visual C++ Redistributable (BurntSushi/ripgrep#3607).
 
+### Fixed
+
+- **A provider's rejection of an image no longer breaks the rest of the
+  Session (#1453).** When a provider rejects a request with HTTP 400 and a
+  message about an image, the agent loop replaces every image in the active
+  history that no accepted request had carried with
+  `result_projection.REJECTED_IMAGE_STUB`, keeping the tool call and result
+  pair; that Run still ends as `api_error`. Before, the image stayed in
+  history and every later Run in the same Session failed on it again.
+
 ## 0.18.1 — 2026-12-10
 
 A bug-fix release, with a few small additions. On Windows the default

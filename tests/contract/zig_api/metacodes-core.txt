@@ -1226,6 +1226,7 @@ metacodes-core.conversation.Conversation.DeliveryOptions: struct
 metacodes-core.conversation.Conversation.DeliveryOptions.image_placeholder_ids: ?[]const []const u8
 metacodes-core.conversation.Conversation.DeliveryOptions.user_images_omitted: bool = false
 metacodes-core.conversation.Conversation.clearUserImageLocked: fn clearUserImageLocked(self: *Conversation, message_index: usize, block_index: usize) ?usize
+metacodes-core.conversation.Conversation.replaceUserImageLocked: fn replaceUserImageLocked(self: *Conversation, message_index: usize, block_index: usize, text: []const u8) ?usize
 metacodes-core.conversation.Conversation.clearToolResultLocked: fn clearToolResultLocked(self: *Conversation, message_index: usize, block_index: usize) ?usize
 metacodes-core.conversation.Conversation.replaceToolResultContentLocked: fn replaceToolResultContentLocked(self: *Conversation, message_index: usize, block_index: usize, content: []u8) void
 metacodes-core.conversation.isCommittedToolResultProjection: fn isCommittedToolResultProjection(content: []const u8) bool
@@ -2359,6 +2360,8 @@ metacodes-core.result_projection.microcompactToolResults: fn microcompactToolRes
 metacodes-core.result_projection.microcompactToolResultsByRecentResults: fn microcompactToolResultsByRecentResults(conversation: *Conversation, keep_recent_results: usize) ToolResultReduction
 metacodes-core.result_projection.truncateLargeToolResults: fn truncateLargeToolResults(conversation: *Conversation, max_bytes: usize) ToolResultReduction
 metacodes-core.result_projection.trimDeliveredImageBytes: fn trimDeliveredImageBytes(conversation: *Conversation, cap: usize) Conversation.ImageTrim
+metacodes-core.result_projection.REJECTED_IMAGE_STUB: const = "[image removed: the model provider rejected this image, so it is no longer sent; do not guess its contents]"
+metacodes-core.result_projection.dropUndeliveredImages: fn dropUndeliveredImages(conversation: *Conversation) usize
 metacodes-core.result_budget: file
 metacodes-core.result_budget.Source: enum(usize)
 metacodes-core.result_budget.Source._
@@ -8345,6 +8348,7 @@ metacodes-core.api_http_status.REDIRECT_LOCATION_BYTES: const = 256
 metacodes-core.api_http_status.copyRedirectLocation: fn copyRedirectLocation(response: *const std.http.Client.Response, buffer: []u8) ?[]const u8
 metacodes-core.api_error_class: file
 metacodes-core.api_error_class.isContextWindowExceeded: fn isContextWindowExceeded(body: []const u8) bool
+metacodes-core.api_error_class.isImageRejected: fn isImageRejected(message: []const u8) bool
 metacodes-core.api_error_class.ContextWindowNumbers: struct
 metacodes-core.api_error_class.ContextWindowNumbers.input_limit: ?u64 = null
 metacodes-core.api_error_class.ContextWindowNumbers.total_limit: ?u64 = null
@@ -8444,6 +8448,7 @@ metacodes-core.api_model_error.nextSendIs: fn nextSendIs(kind: SendKind) void
 metacodes-core.api_model_error.noteSend: fn noteSend(body: []const u8) void
 metacodes-core.api_model_error.sends: fn sends() ?Sends
 metacodes-core.api_model_error.noteHttpFailure: fn noteHttpFailure(status: u16, body: []const u8) void
+metacodes-core.api_model_error.failureRejectsImage: fn failureRejectsImage() bool
 metacodes-core.api_model_error.noteRetryAfterInBody: fn noteRetryAfterInBody(ms: u64) void
 metacodes-core.api_model_error.noteRedirect: fn noteRedirect(status: u16, location: []const u8) void
 metacodes-core.api_model_error.MaskedLocation: const = Text(http_status.REDIRECT_LOCATION_BYTES * 3)
