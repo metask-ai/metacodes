@@ -1208,6 +1208,7 @@ fn suggestedKeyEnv(arena: std.mem.Allocator, id: []const u8) []const u8 {
 }
 
 pub const Removal = struct {
+    in_use: bool = false,
     config_revision: ?u64 = null,
     definition: bool = false,
     settings: bool = false,

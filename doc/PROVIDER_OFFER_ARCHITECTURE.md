@@ -454,6 +454,21 @@ share a key:
 | `session` | `<session_dir>/runtime-selection.json` → `session_selection` | `App.restoreSessionSelection` on `/resume` |
 | `once` | nowhere | expires with the turn |
 
+The product runtime returns the outcome of each selection to the caller.
+A rejected offer or a failed credential binding leaves the previous route
+active. Once binding succeeds, a write failure keeps the new route live.
+If the default cannot be written, the runtime restores the previous global
+selection in memory and keeps the new one at session scope. The session
+file stays untouched. If saving the default succeeds but clearing the
+session override fails, the notice warns that `/resume` may still use the
+older route. The picker, `/model use` and `/alias use` report save failures
+from the current commit.
+
+Disabling or removing a provider changes the catalog for new choices.
+The terminal checks the provider bound to the active client when reporting
+whether the current session still uses it. Rebuilding the catalog again
+cannot erase that fact.
+
 Named selections are kept beside them (#489): `presets` maps a name to a
 selection in the `global_selection` shape, and `directory_presets` maps an
 absolute directory to a preset name, never to a route. A start applies at most

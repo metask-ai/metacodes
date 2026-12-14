@@ -3059,6 +3059,12 @@ fn printEffortChoices(levels: std.EnumSet(ReasoningEffort)) void {
     cmd_output.print("Usage: /effort <{s}>\n", .{w.buffered()});
 }
 
+fn reportSaveFailure(failure: ?app_mod.App.ModelResult.SaveFailure) void {
+    if (failure) |why| cmd_output.print("{s}Warning: {s} ({s}){s}\n", .{
+        session_theme.theme.warn, picker_host.saveFailureText(why), @errorName(why.reason), session_theme.theme.reset,
+    });
+}
+
 pub fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8, staged: *ModelsPickerEffort) !void {
     const pending_effort = staged.*;
     staged.* = .none;
@@ -3082,11 +3088,12 @@ pub fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
             // legacy path cannot express — another vendor, another protocol,
             // another region — and it refuses to guess between them.
             switch (picker_host.useSelector(app, resolved)) {
-                .switched => {
+                .switched => |failure| {
                     try pending_effort.apply(app);
                     cmd_output.print("switched to \x1b[36m{s}\x1b[0m", .{app.activeModel()});
                     if (app.config.reasoning_effort) |effort| cmd_output.print(" reasoning={s}", .{app.api_client.catalog.effortLabelFor(app.activeModel(), effort)});
                     cmd_output.print(" (max_output={d})\n", .{app.provider().maxTokens()});
+                    reportSaveFailure(failure);
                     return;
                 },
                 .ambiguous => |candidates_found| {
@@ -3095,7 +3102,7 @@ pub fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
                         .{ resolved, candidates_found.total },
                     );
                     for (candidates_found.ids[0..candidates_found.len]) |offer_id| {
-                        cmd_output.print("  {s}\n", .{offer_id.slice()});
+                        cmd_output.print("  {s}\n", .{&offer_id});
                     }
                     if (candidates_found.total > candidates_found.len) {
                         cmd_output.print("  … and {d} more\n", .{candidates_found.total - candidates_found.len});
@@ -3229,18 +3236,19 @@ fn handleAlias(app: *app_mod.App, rest: []const u8) !void {
             cmd_output.print("usage: /alias use <name>\n", .{});
             return;
         };
-        const used = app.useAlias(name) catch |err| {
+        const used = store.use(app, name) catch |err| {
             cmd_output.print("\x1b[31m'{s}' did not resolve: {s}\x1b[0m\n", .{ name, @errorName(err) });
             // Naming the colliding routes is the difference between "it did not
             // work" and something the user can act on.
             if (err == error.AmbiguousSelector) reportAliasAmbiguity(app, &store, name);
             return;
         };
-        if (!used) {
+        const applied = used orelse {
             cmd_output.print("No alias named '{s}'.\n", .{name});
             return;
-        }
+        };
         cmd_output.print("switched to \x1b[36m{s}\x1b[0m via '{s}'\n", .{ app.activeModel(), name });
+        reportSaveFailure(applied.save_failure);
         return;
     }
 
@@ -4115,12 +4123,20 @@ fn waitForLogin(gpa: std.mem.Allocator, login: kernel_auth.Login) !sign_in.Polle
 pub fn removeFromSession(app: *app_mod.App, id: []const u8) !providers_cli.Removal {
     var arena = std.heap.ArenaAllocator.init(app.allocator);
     defer arena.deinit();
-    const removed = try providers_cli.removeDefinition(arena.allocator(), id) orelse {
-        try app.removeProviderSettings(id);
-        return .{ .settings = true };
+    const settings = try app.providerSettings(id);
+    var removed = try providers_cli.removeDefinition(arena.allocator(), id) orelse {
+        try settings.change(.remove);
+        return .{ .settings = true, .in_use = settings.in_use };
     };
-    try app.applyProviderRemoval(removed.config_revision, removed.default_forgotten);
+    try settings.applyRemoval(removed.config_revision, removed.default_forgotten);
+    removed.in_use = settings.in_use;
     return removed;
+}
+
+fn setProviderEnabled(app: *app_mod.App, name: []const u8, enabled: bool) !bool {
+    const settings = try app.providerSettings(name);
+    try settings.change(if (enabled) .enable else .disable);
+    return settings.in_use;
 }
 
 fn handleProviders(app: *app_mod.App, rest: []const u8) void {
@@ -4163,15 +4179,14 @@ fn handleProviders(app: *app_mod.App, rest: []const u8) void {
         }
         if (std.mem.eql(u8, verb, "enable") or std.mem.eql(u8, verb, "disable")) {
             const enabled = std.mem.eql(u8, verb, "enable");
-            const in_use = !enabled and app.isRoutedThrough(target);
-            app.setProviderEnabled(target, enabled) catch |err| {
+            const in_use = setProviderEnabled(app, target, enabled) catch |err| {
                 cmd_output.print("\x1b[31mcould not update '{s}': {s}\x1b[0m\n", .{ target, @errorName(err) });
                 return;
             };
             // Disabling keeps the instance's configuration and credential
             // references; that is the difference from removing it.
             cmd_output.print("{s} '{s}'.\n", .{ if (enabled) "Enabled" else "Disabled", target });
-            if (in_use) {
+            if (!enabled and in_use) {
                 // A session is not torn off the route it is running on — that
                 // would be the worse surprise — but reporting only "Disabled"
                 // would describe something other than what happened.
@@ -4184,7 +4199,6 @@ fn handleProviders(app: *app_mod.App, rest: []const u8) void {
             return;
         }
         if (std.mem.eql(u8, verb, "remove")) {
-            const in_use = app.isRoutedThrough(target);
             const removed = removeFromSession(app, target) catch |err| {
                 cmd_output.print("\x1b[31mcould not remove '{s}': {s}\x1b[0m\n", .{ target, @errorName(err) });
                 return;
@@ -4203,7 +4217,7 @@ fn handleProviders(app: *app_mod.App, rest: []const u8) void {
             } else {
                 cmd_output.print("Removed the configuration for '{s}'.\n", .{target});
             }
-            if (in_use) {
+            if (removed.in_use) {
                 cmd_output.print("This session is still routed through it until you pick another route.\n", .{});
             }
             return;

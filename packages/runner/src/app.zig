@@ -123,7 +123,6 @@ const presets_mod = @import("app/presets.zig");
 const teammate_route = @import("app/teammate_route.zig");
 const provider_startup_mod = @import("metacodes-internal").provider.startup;
 const kg_provider_audit = @import("metacodes-internal").kg.provider_audit;
-const provider_alias_mod = @import("metacodes-internal").provider.alias;
 const provider_oauth_mod = @import("metacodes-internal").provider.oauth;
 const selection_credentials = @import("metacodes-internal").api.selection_credentials;
 const provider_profile_mod = @import("metacodes-internal").provider.profile;
@@ -521,9 +520,6 @@ pub const App = struct {
     /// than propagated — and reported, because a silently skipped refresh looks
     /// exactly like a successful one.
     last_catalog_refresh_error: ?[]const u8 = null,
-    /// Why the last committed selection was not written durably, if it was not.
-    /// The route is live regardless; what is lost is surviving a `/resume`.
-    last_persist_error: ?[]const u8 = null,
     session_follows_global: bool = false,
     /// 模型档位表(<state root>/config.json 的 model_tiers;null=未配置)。
     model_tiers_table: ?@import("metacodes-internal").api.model_tiers.TierTable = null,
@@ -3772,6 +3768,40 @@ pub const App = struct {
 
     pub const ModelListing = model_listing_mod.ModelListing;
     pub const ModelCommit = model_listing_mod.Commit;
+    pub const ModelResult = model_listing_mod.CommitResult;
+
+    pub const SelectorOutcome = union(enum) {
+        not_in_catalog,
+        ambiguous: usize,
+        result: ModelResult,
+    };
+
+    pub fn useModelSelector(app: *App, selector: []const u8, candidates: [][provider_ids_mod.OFFER_ID_TEXT_LEN]u8) !SelectorOutcome {
+        var routes = try app.liveModelRoutes(selector);
+        var best: ?LiveRoutes.Route = null;
+        var tied = false;
+        var total: usize = 0;
+        while (routes.next()) |route| {
+            if (total < candidates.len) candidates[total] = route.offer_id.render();
+            total += 1;
+            if (best) |previous| {
+                if (route.affinity == previous.affinity) {
+                    tied = true;
+                    continue;
+                }
+                if (previous.affinity == .channel or route.affinity == .other) continue;
+            }
+            best = route;
+            tied = false;
+        }
+        const chosen = best orelse return .not_in_catalog;
+        if (tied) return .{ .ambiguous = total };
+        return .{ .result = try app.commitModelSelection(.{
+            .offer_id = chosen.offer_id,
+            .offer_revision = chosen.offer_revision,
+            .scope = .session,
+        }) };
+    }
 
     pub fn listModelOffers(app: *App) !ModelListing {
         const host = try app.providerHost();
@@ -3931,9 +3961,8 @@ pub const App = struct {
     pub fn commitModelSelection(
         app: *App,
         commit: ModelCommit,
-    ) !provider_control_plane.CommitOutcome {
+    ) !ModelResult {
         const host = try app.providerHost();
-        app.last_persist_error = null;
         var candidate = provider_selection_mod.RuntimeSelection.pinned(
             commit.offer_id,
             commit.offer_revision,
@@ -3946,41 +3975,48 @@ pub const App = struct {
             .expected_config_revision = null,
             .expected_catalog_revision = null,
         }, candidate, commit.scope);
-        switch (outcome) {
-            .committed => |accepted| {
-                const next_offer = host.kernel.currentOfferId();
-                const offer_changed = if (previous_offer) |prev|
-                    if (next_offer) |next| !prev.eql(next) else true
-                else
-                    true;
-                try app.bindOrRevert(host, accepted);
-                app.applyCommittedReasoning(accepted.selection, offer_changed);
-                if (accepted.requires_persist) try app.persistGlobalSelection(host, accepted.selection);
-                switch (accepted.scope) {
-                    .global => {
-                        host.kernel.forgetSessionSelection();
-                        app.session_follows_global = true;
-                        app.forgetPersistedSessionSelection() catch |err| {
-                            app.last_persist_error = @errorName(err);
-                        };
-                    },
-                    .session => app.session_follows_global = false,
-                    else => {},
-                }
-                // A session-scoped choice is durable *for this session*: it has
-                // to survive a resume, and it must not reach any other session,
-                // which is why it goes to the session's own file.
-                if (accepted.scope == .session) app.persistSessionSelection(accepted.selection) catch |err| {
-                    // The route is live either way; what is lost is surviving a
-                    // `/resume`, and a user told nothing would find that out
-                    // only after resuming.
-                    app.last_persist_error = @errorName(err);
-                };
+        const accepted = switch (outcome) {
+            .conflict => return .conflict,
+            .rejected => |refusal| return .{ .rejected = switch (refusal) {
+                .ok => unreachable,
+                .control_rejected => .controls,
+                .unavailable => |why| switch (why) {
+                    error.PinnedOfferUnavailable => .route_gone,
+                    error.NoMatchingOffer => .no_match,
+                    error.AllCandidatesRejected => .policy,
+                },
+            } },
+            .committed => |applied| applied,
+        };
+        try app.bindOrRevert(host, accepted);
+        const changed = if (previous_offer) |prev| !prev.eql(commit.offer_id) else true;
+        app.applyCommittedReasoning(accepted.selection, changed);
+        return .{ .committed = .{
+            .scope = accepted.scope,
+            .save_failure = app.saveModelSelection(host, accepted),
+        } };
+    }
+
+    fn saveModelSelection(app: *App, host: *provider_host_mod.Host, accepted: provider_control_plane.CommitOutcome.Committed) ?ModelResult.SaveFailure {
+        switch (accepted.scope) {
+            .once => {},
+            .session => {
+                app.session_follows_global = false;
+                app.persistSessionSelection(accepted.selection) catch |err| return .{ .target = .session, .reason = err };
             },
-            // The kernel already refused; the old runtime is still the live one.
-            .rejected, .conflict => {},
+            .global => {
+                app.persistGlobalSelection(host, accepted.selection) catch |err| {
+                    host.kernel.replaceSessionSelection(accepted.selection);
+                    if (accepted.previous) |previous| host.kernel.seedGlobalSelection(previous) else host.kernel.forgetGlobalSelection();
+                    app.session_follows_global = false;
+                    return .{ .target = .default, .reason = err };
+                };
+                host.kernel.forgetSessionSelection();
+                app.session_follows_global = true;
+                app.forgetPersistedSessionSelection() catch |err| return .{ .target = .resume_override, .reason = err };
+            },
         }
-        return outcome;
+        return null;
     }
 
     /// Move the session onto a selection the kernel just committed, or undo
@@ -4038,10 +4074,9 @@ pub const App = struct {
     /// `<session_dir>/runtime-selection.json`. Null when this session has no
     /// transcript directory, which is the case for one-shot and headless runs
     /// where there is nothing to resume into.
-    fn sessionSelectionStore(app: *App) ?provider_config_store.Store {
-        if (app.session_selection_dir) |dir| return provider_config_store.Store.initSessionFile(app.allocator, dir) catch null;
-        const dir = app.sessionDir() orelse return null;
-        return provider_config_store.Store.initSessionFile(app.allocator, dir) catch null;
+    fn sessionSelectionStore(app: *App) !?provider_config_store.Store {
+        const dir = app.session_selection_dir orelse app.sessionDir() orelse return null;
+        return try provider_config_store.Store.initSessionFile(app.allocator, dir);
     }
 
     pub fn setSessionSelectionDir(app: *App, dir: []const u8) error{OutOfMemory}!void {
@@ -4054,15 +4089,15 @@ pub const App = struct {
         app: *App,
         selection: provider_selection_mod.RuntimeSelection,
     ) !void {
-        var store = app.sessionSelectionStore() orelse return;
+        var store = try app.sessionSelectionStore() orelse return;
         defer store.deinit();
         _ = try provider_config_store.setSessionSelection(&store, selection, null, null);
     }
 
     fn forgetPersistedSessionSelection(app: *App) !void {
-        var store = app.sessionSelectionStore() orelse return;
+        var store = try app.sessionSelectionStore() orelse return;
         defer store.deinit();
-        var document = store.load() catch return;
+        var document = try store.load();
         defer document.deinit();
         if (document.session_selection == null) return;
         _ = try provider_config_store.setSessionSelection(&store, null, null, null);
@@ -4074,7 +4109,7 @@ pub const App = struct {
     /// narrower, so it wins. A resumed session continues on the route it was
     /// using, not on whatever became global in the meantime.
     pub fn restoreSessionSelection(app: *App) !bool {
-        var store = app.sessionSelectionStore() orelse return false;
+        var store = try app.sessionSelectionStore() orelse return false;
         defer store.deinit();
         var document = store.load() catch return false;
         defer document.deinit();
@@ -5214,111 +5249,50 @@ pub const App = struct {
         return true;
     }
 
-    /// Enable, disable, or remove a provider instance through the control
-    /// plane, and re-apply the result to the live catalog.
-    ///
-    /// Disabling preserves the instance's configuration and credential
-    /// references; removing does not. Both take effect in every UI at once,
-    /// because they change the catalog every UI reads.
-    pub fn setProviderEnabled(app: *App, name: []const u8, enabled: bool) !void {
+    pub fn providerSettings(app: *App, name: []const u8) !ProviderSettings {
         const id = try provider_ids_mod.Slug.parse(name);
-        var store = try provider_config_store.Store.initHome(app.allocator, app.stateRoot());
-        defer store.deinit();
-        const result = try provider_config_store.setProviderEnabled(&store, id, enabled, null);
-        try app.reapplyProviderConfiguration(&store, result.config_revision);
+        const host = try app.providerHost();
+        const live = if (app.route_state == .bound) app.liveRoute() else null;
+        return .{
+            .app = app,
+            .host = host,
+            .id = id,
+            .in_use = if (live) |route| route.provider.eql(id) else false,
+        };
     }
 
-    pub fn removeProviderSettings(app: *App, name: []const u8) !void {
-        const id = try provider_ids_mod.Slug.parse(name);
-        var store = try provider_config_store.Store.initHome(app.allocator, app.stateRoot());
-        defer store.deinit();
-        const result = try provider_config_store.removeProvider(&store, id, null);
-        try app.reapplyProviderConfiguration(&store, result.config_revision);
-    }
-
-    pub fn applyProviderRemoval(app: *App, revision: ?u64, default_forgotten: bool) !void {
-        if (revision) |value| {
-            var store = try provider_config_store.Store.initHome(app.allocator, app.stateRoot());
-            defer store.deinit();
-            try app.reapplyProviderConfiguration(&store, @enumFromInt(value));
-        }
-        if (default_forgotten) (try app.providerHost()).kernel.forgetGlobalSelection();
-    }
-
-    /// True when the session's committed route belongs to `id`.
-    ///
-    /// Disabling or removing a provider does not tear a session off the route
-    /// it is running on — that would be a worse surprise — but saying only
-    /// "Disabled" while the session keeps using it is a message that describes
-    /// something other than what happened.
-    pub fn isRoutedThrough(app: *App, name: []const u8) bool {
-        const id = provider_ids_mod.Slug.parse(name) catch return false;
-        // Creates the host if this is the first thing to need it, which also
-        // seeds the route a `--provider` session started on — without that the
-        // kernel has no current offer and this always answered "no".
-        const host = app.providerHost() catch return false;
-        const current = host.kernel.currentOfferId() orelse return false;
-        // Read from the *retired* catalog too: the rebuild has already dropped
-        // a disabled provider's offers, so the live catalog no longer knows.
-        if (host.kernel.catalogSnapshot().find(current)) |offer| return offer.provider_id.eql(id);
-        if (host.retired) |*previous| {
-            if (previous.find(current)) |offer| return offer.provider_id.eql(id);
-        }
-        return false;
-    }
-
-    pub fn reapplyProviderConfiguration(
+    pub const ProviderSettings = struct {
         app: *App,
-        store: *const provider_config_store.Store,
-        revision: provider_ids_mod.ConfigRevision,
-    ) !void {
-        const host = try app.providerHost();
-        host.kernel.adoptConfigRevision(revision);
-        var document = try store.load();
-        defer document.deinit();
-        try host.applyProviderConfiguration(&document);
-    }
+        host: *provider_host_mod.Host,
+        id: provider_ids_mod.Slug,
+        in_use: bool,
 
-    /// Resolve a local alias and switch this session onto it.
-    ///
-    /// A pinned alias means the same route it always did; a floating one
-    /// re-resolves and records where it landed, so a route stays attributable
-    /// after the fact. Either way the resulting selection is *pinned* — the
-    /// alias already decided, and leaving it auto would let it re-resolve
-    /// mid-turn against a catalog the user never saw.
-    pub fn useAlias(app: *App, name: []const u8) !bool {
-        var store = provider_config_store.Store.initHome(app.allocator, app.stateRoot()) catch return false;
-        defer store.deinit();
-        var document = store.load() catch return false;
-        defer document.deinit();
-        const entry = document.alias(name) orelse return false;
-
-        const host = try app.providerHost();
-        const resolution = try provider_alias_mod.resolve(host.kernel.catalogSnapshot(), entry);
-
-        // The same commit path the picker uses, so an alias switch is durable
-        // for the session exactly like any other session-scoped choice — a
-        // second path that only committed in memory would silently lose the
-        // route on the next `/resume`.
-        const outcome = try app.commitModelSelection(.{
-            .offer_id = resolution.offer_id,
-            .offer_revision = resolution.offer_revision,
-            .controls = .{},
-            .scope = .session,
-        });
-        if (outcome != .committed) return error.AliasUnavailable;
-        // A floating alias that never records where it went cannot explain a
-        // route after the fact.
-        if (resolution.moved) {
-            _ = provider_config_store.setAlias(
-                &store,
-                provider_alias_mod.updated(entry, resolution),
-                null,
-                null,
-            ) catch {};
+        pub fn change(self: ProviderSettings, action: enum { enable, disable, remove }) !void {
+            var store = try provider_config_store.Store.initHome(self.app.allocator, self.app.stateRoot());
+            defer store.deinit();
+            const result = switch (action) {
+                .enable, .disable => try provider_config_store.setProviderEnabled(&store, self.id, action == .enable, null),
+                .remove => try provider_config_store.removeProvider(&store, self.id, null),
+            };
+            try self.reapply(&store, result.config_revision);
         }
-        return true;
-    }
+
+        pub fn applyRemoval(self: ProviderSettings, revision: ?u64, default_forgotten: bool) !void {
+            if (revision) |value| {
+                var store = try provider_config_store.Store.initHome(self.app.allocator, self.app.stateRoot());
+                defer store.deinit();
+                try self.reapply(&store, @enumFromInt(value));
+            }
+            if (default_forgotten) self.host.kernel.forgetGlobalSelection();
+        }
+
+        fn reapply(self: ProviderSettings, store: *const provider_config_store.Store, revision: provider_ids_mod.ConfigRevision) !void {
+            self.host.kernel.adoptConfigRevision(revision);
+            var document = try store.load();
+            defer document.deinit();
+            try self.host.applyProviderConfiguration(&document);
+        }
+    };
 
     /// Refresh provider catalogs named by `provider_catalogs` over the network.
     ///

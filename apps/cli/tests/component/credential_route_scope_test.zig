@@ -1460,3 +1460,65 @@ test "L2 credential scope: a key picked in /models stays on the Metask route" {
     try std.testing.expectEqual(@as(usize, 1), relay.requestCount());
     try std.testing.expect(sentBearer(relay, 0, RELAY_KEY));
 }
+
+test "L2 credential scope: a locked default does not hide a live route change" {
+    var metask = try harness.MockServer.startCassette(&.{GATEWAY_MODELS}, 0);
+    defer metask.stop();
+    var relay = try harness.MockServer.startCassette(&.{ANTHROPIC_END_TURN_SSE}, 0);
+    defer relay.stop();
+    var setup = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer setup.deinit();
+    const a = setup.allocator();
+    var io_runtime = @import("platform").signal.threadedIo(a, .{});
+    defer io_runtime.deinit();
+    var case: Case = undefined;
+    try case.init(try deviceSessionConfig(a, try originOf(a, relay)));
+    defer case.deinit();
+    const app = try deviceSessionApp(&case, try originOf(a, metask), io_runtime.io());
+    defer app.deinit();
+    try app.setSessionSelectionDir(case.root);
+    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
+    defer ui.picker.deinit();
+    const picker = cc.repl_picker_host;
+    picker.open(app, &ui, .unguarded);
+    picker.onPaste(&ui, "relay-model", .unguarded);
+    ui.picker.presetScope(.global);
+    {
+        const lock = try case.tmp.dir.createFile(std.testing.io, "config.json.lock", .{ .exclusive = true });
+        defer lock.close(std.testing.io);
+        const future = std.Io.Timestamp.now(std.testing.io, .real).addDuration(.fromSeconds(3600));
+        try lock.setTimestamps(std.testing.io, .{ .modify_timestamp = .{ .new = future } });
+    }
+    const result = picker.onKey(app, &ui, .enter, .unguarded);
+    try std.testing.expectEqualStrings("relay-model", app.activeModel());
+    try std.testing.expect(result == .committed);
+    try std.testing.expect(std.mem.indexOf(u8, picker.lastNotice(&ui), "not saved") != null);
+    try std.testing.expect(std.mem.indexOf(u8, picker.lastNotice(&ui), "LockBusy") != null);
+    const host = try app.providerHost();
+    const relay_id = try offerIdText(app, "relay", "relay-model", null);
+    try std.testing.expectEqualStrings(&relay_id, &host.kernel.currentOfferId().?.render());
+    try std.testing.expectEqual(core.provider_selection.Scope.session, host.kernel.effectiveSelection().?.scope);
+    try sendOneTurn(app);
+    try std.testing.expect(sentBearer(relay, 0, RELAY_KEY));
+    try case.tmp.dir.deleteFile(std.testing.io, "config.json.lock");
+
+    var aliases = try @import("metacodes-runner").app.aliases.Store.open(app);
+    defer aliases.deinit();
+    try std.testing.expect(aliases.pin(app, "active") == .pinned);
+    try case.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "runtime-selection.json", .data = "{" });
+    const selected = picker.useSelector(app, "relay-model");
+    try std.testing.expect(selected == .switched);
+    try std.testing.expect(selected.switched.?.target == .session);
+    const alias = (try aliases.use(app, "active")).?;
+    try std.testing.expect(alias.save_failure.?.target == .session);
+    try case.tmp.dir.deleteFile(std.testing.io, "runtime-selection.json");
+    try std.testing.expect(picker.useSelector(app, "relay-model").switched == null);
+
+    try (try app.providerSettings("relay")).change(.disable);
+    const other = try app.providerSettings("deepseek");
+    try std.testing.expect(!other.in_use);
+    try other.change(.disable);
+    const active = try app.providerSettings("relay");
+    try std.testing.expect(active.in_use);
+    try active.change(.enable);
+}

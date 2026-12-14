@@ -114,6 +114,24 @@ pub const Commit = struct {
     }
 };
 
+pub const CommitResult = union(enum) {
+    committed: Applied,
+    rejected: Refusal,
+    conflict,
+
+    pub const Applied = struct {
+        scope: Scope,
+        save_failure: ?SaveFailure = null,
+    };
+
+    pub const SaveFailure = struct {
+        target: enum { session, default, resume_override },
+        reason: anyerror,
+    };
+
+    pub const Refusal = enum { route_gone, no_match, policy, controls };
+};
+
 pub const ModelListing = struct {
     page: std.ArrayList(OfferSummary) = .empty,
     /// Borrows `page`. Null when the kernel could not list the catalog.
