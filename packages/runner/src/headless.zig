@@ -98,6 +98,7 @@ fn buildImageUserMessage(
     const msg_mod = @import("metacodes-internal").core.message;
     const read_tool = @import("metacodes-internal").tools.read;
     const common = @import("metacodes-internal").tools.common;
+    const types = @import("metacodes-internal").types;
 
     var blocks: std.ArrayList(msg_mod.Block) = .empty;
     errdefer {
@@ -115,7 +116,7 @@ fn buildImageUserMessage(
                 std.debug.print("error: --image: empty path argument\n", .{});
                 return error.EmptyImagePath;
             }
-            const media_type = read_tool.imageMediaType(path) orelse {
+            const declared_media_type = read_tool.imageMediaType(path) orelse {
                 std.debug.print("error: --image {s}: unsupported image type (png/jpg/jpeg/gif/webp)\n", .{path});
                 return error.UnsupportedImageType;
             };
@@ -129,6 +130,15 @@ fn buildImageUserMessage(
                 return err;
             };
             defer allocator.free(raw);
+            const media_type = types.sniffImageMediaType(raw) orelse {
+                const what = try types.describeNonImageContent(allocator, raw);
+                defer allocator.free(what);
+                std.debug.print(
+                    "error: --image {s}: the extension says {s} but the file is not an image: {s}\n",
+                    .{ path, types.imageFormatLabel(declared_media_type), what },
+                );
+                return error.ImageContentMismatch;
+            };
             const enc = std.base64.standard.Encoder;
             const b64 = try allocator.alloc(u8, enc.calcSize(raw.len));
             errdefer allocator.free(b64);
@@ -1210,7 +1220,7 @@ test "buildImageUserMessage: 文件 → text+image 按序构造(MIME/base64 正�
     {
         const fd = pfs.openZ(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600) catch return error.SkipZigTest;
         defer _ = pfs.close(fd);
-        _ = pfs.write(fd, "PNGDATA");
+        _ = pfs.write(fd, "\x89PNG\r\n\x1a\n");
     }
     defer @import("metacodes-internal").util.fs.testing.rmrfBestEffort(path);
 
@@ -1223,8 +1233,7 @@ test "buildImageUserMessage: 文件 → text+image 按序构造(MIME/base64 正�
     try std.testing.expectEqual(@as(usize, 2), m.blocks.len);
     try std.testing.expectEqualStrings("看图", m.blocks[0].text);
     try std.testing.expectEqualStrings("image/png", m.blocks[1].image.media_type);
-    // "PNGDATA" 的标准 base64。
-    try std.testing.expectEqualStrings("UE5HREFUQQ==", m.blocks[1].image.data);
+    try std.testing.expectEqualStrings("iVBORw0KGgo=", m.blocks[1].image.data);
 }
 
 test "buildImageUserMessage: 不识别扩展名/空路径段 → 显式错误(不静默跳过)" {
@@ -1241,4 +1250,35 @@ test "buildImageUserMessage: 不识别扩展名/空路径段 → 显式错误(�
         error.FileNotFound,
         buildImageUserMessage(a, "t", "/definitely/not/there.png"),
     );
+}
+
+test "buildImageUserMessage rejects non-image .png and relabels JPEG bytes in .png" {
+    const a = std.testing.allocator;
+    var tmp_buf: [512]u8 = undefined;
+    const dir = @import("metacodes-internal").tools.test_tmp.dir(&tmp_buf);
+
+    const text_path = try std.fmt.allocPrint(a, "{s}/cc-headless-text-mismatch.png", .{dir});
+    defer a.free(text_path);
+    {
+        const fd = pfs.openZ(text_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600) catch return error.SkipZigTest;
+        defer _ = pfs.close(fd);
+        _ = pfs.write(fd, "Preview unavailable. This is a synthetic test placeholder.\n");
+    }
+    defer @import("metacodes-internal").util.fs.testing.rmrfBestEffort(text_path);
+    try std.testing.expectError(error.ImageContentMismatch, buildImageUserMessage(a, "t", text_path));
+
+    const jpeg_path = try std.fmt.allocPrint(a, "{s}/cc-headless-jpeg-relabel.png", .{dir});
+    defer a.free(jpeg_path);
+    {
+        const fd = pfs.openZ(jpeg_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600) catch return error.SkipZigTest;
+        defer _ = pfs.close(fd);
+        _ = pfs.write(fd, &[_]u8{ 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10 });
+    }
+    defer @import("metacodes-internal").util.fs.testing.rmrfBestEffort(jpeg_path);
+
+    const m = try buildImageUserMessage(a, "看图", jpeg_path);
+    defer m.deinit(a);
+    try std.testing.expectEqual(@as(usize, 2), m.blocks.len);
+    try std.testing.expectEqualStrings("image/jpeg", m.blocks[1].image.media_type);
+    try std.testing.expectEqualStrings("/9j/4AAQ", m.blocks[1].image.data);
 }

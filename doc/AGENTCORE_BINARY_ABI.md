@@ -2548,11 +2548,14 @@ only its own fields; every other view stays canonical empty, and the
   - `RUN_INPUT_PART_IMAGE`: `media_type` equal to one of `image/png`,
     `image/jpeg`, `image/gif`, or `image/webp` (the same allowlist the
     built-in Read tool derives from file extensions), plus non-empty `data` in
-    standard base64 with `=` padding and no whitespace; `text` canonical
-    empty. One image payload is bounded to
-    `MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1` (5,000,000 bytes — exactly the base64
-    encoding of the Read tool's 3.75 MB raw-image cap). Raw image bytes never
-    cross the ABI.
+    standard base64 with `=` padding and no whitespace whose decoded header
+    bytes match the declared `media_type` signature (PNG, JPEG, GIF87a/GIF89a,
+    or WebP; mismatched or non-image payloads are rejected with
+    `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT` and a diagnostic naming the part
+    index, without relabeling); `text` canonical empty. One image payload is
+    bounded to `MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1` (5,000,000 bytes — exactly
+    the base64 encoding of the Read tool's 3.75 MB raw-image cap). Raw image
+    bytes never cross the ABI.
 
   Every declared part length is bounded before the matching payload pointer is
   dereferenced, and the summed part payload (text, media type, and base64

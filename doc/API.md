@@ -1282,8 +1282,10 @@ represents a conversation block as `Block.image {media_type, data}` (base64
 payload, MIME at least `image/png` and `image/jpeg`), ordered freely between
 text blocks; the projection to the provider request preserves that order.
 Headless runs attach images with `--image <path>` (repeatable, order kept,
-png/jpg/jpeg/gif/webp by extension, 3.75 MB raw per image); the prompt text
-plus the images become one multimodal user message.
+png/jpg/jpeg/gif/webp by extension, verified by file signature and relabeled
+to the sniffed format when a supported image has the wrong extension, 3.75 MB
+raw per image; non-image files fail with an error); the prompt text plus the
+images become one multimodal user message.
 
 Each provider dialect translates the neutral image block to its native wire
 form (`Dialect.serializeImagePart`): Anthropic emits a base64 `image` source
@@ -1331,7 +1333,12 @@ ordered `message.UserContentPart` slices and call `AgentSession.runUserParts`
 [doc/AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md)); the headless CLI
 keeps `--image`.
 
-Tool results can also carry an image: the `Read` tool returns
+Tool results can also carry an image: the `Read` tool sniffs image file
+signatures (`PNG`, `JPEG`, `GIF`, `WebP` via `types.sniffImageMediaType`)
+before base64 encoding — relabeling a supported image whose extension
+disagrees, and failing with `ImageContentMismatch` (`invalid_args`,
+recoverable, without recording `ReadState` or sending image bytes) when a file
+with an image extension is not a supported image — and returns
 `{"type":"image","media_type":...,"data":...}` for image files, and every
 protocol family now serializes that form natively instead of passing the raw
 base64 JSON through as tool-result text. Only the canonical shape counts as

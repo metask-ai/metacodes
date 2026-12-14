@@ -10834,7 +10834,7 @@ test "L2 Revision 15 multimodal Run carries ordered image parts into the provide
 
     const parts = [_]wire.RunInputPartV1{
         sdk.textPart("leading-part"),
-        sdk.imagePart("image/png", "UE5HREFUQQ=="),
+        sdk.imagePart("image/png", "iVBORw0KGgo="),
         sdk.textPart("trailing-part"),
     };
     var options = std.mem.zeroes(wire.RunOptionsV1);
@@ -10851,7 +10851,7 @@ test "L2 Revision 15 multimodal Run carries ordered image parts into the provide
         const request = server.lastRequest() orelse return error.MissingRequest;
         const body = request.body();
         const image_wire =
-            "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"UE5HREFUQQ==\"}}";
+            "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"iVBORw0KGgo=\"}}";
         const leading = std.mem.indexOf(u8, body, "leading-part") orelse return error.MissingTextPart;
         const image = std.mem.indexOf(u8, body, image_wire) orelse return error.MissingImagePart;
         const trailing = std.mem.indexOf(u8, body, "trailing-part") orelse return error.MissingTextPart;
@@ -10913,7 +10913,7 @@ test "L2 Revision 15 multimodal Run carries ordered image parts into the provide
         // checkpoint block-tag-5 round trip is observable at the provider wire.
         const request = server.lastRequest() orelse return error.MissingRequest;
         const body = request.body();
-        try std.testing.expect(std.mem.indexOf(u8, body, "UE5HREFUQQ==") != null);
+        try std.testing.expect(std.mem.indexOf(u8, body, "iVBORw0KGgo=") != null);
         try std.testing.expect(std.mem.indexOf(u8, body, "\"media_type\":\"image/png\"") != null);
     }
 }
@@ -10936,7 +10936,7 @@ test "L2 Revision 15 image capability preflight rejects before any Provider requ
 
     const with_image = [_]wire.RunInputPartV1{
         sdk.textPart("describe this"),
-        sdk.imagePart("image/png", "UE5HREFUQQ=="),
+        sdk.imagePart("image/png", "iVBORw0KGgo="),
     };
     var result = std.mem.zeroes(wire.RunResultV1);
     try std.testing.expectEqual(
@@ -10979,7 +10979,7 @@ test "L2 Revision 15 image preflight admits a non-Claude vision model on the Ant
 
     const with_image = [_]wire.RunInputPartV1{
         sdk.textPart("describe this"),
-        sdk.imagePart("image/png", "UE5HREFUQQ=="),
+        sdk.imagePart("image/png", "iVBORw0KGgo="),
     };
     var result = std.mem.zeroes(wire.RunResultV1);
     try std.testing.expectEqual(
@@ -10996,7 +10996,7 @@ test "L2 Revision 15 image preflight admits a non-Claude vision model on the Ant
     try std.testing.expect(std.mem.indexOf(u8, body, "\"model\":\"gpt-5.6-sol\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"type\":\"image\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"media_type\":\"image/png\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "UE5HREFUQQ==") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "iVBORw0KGgo=") != null);
 }
 
 fn modelCapability(model: []const u8, image_input_code: u32) wire.ModelCapabilityV1 {
@@ -11032,7 +11032,7 @@ fn expectImageInputDescription(
     try std.testing.expectEqual(source, parsed.value.image_input.source);
 }
 
-const ISSUE_273_IMAGE = "SVNTVUUtMjczLUlNQUdF";
+const ISSUE_273_IMAGE = "iVBORw0KGgoKSVNTVUUtMjcz";
 
 test "L2 Revision 21 a Host declaration admits a model no family knows, and the provider receives the whole image (issue #273)" {
     const a = std.testing.allocator;
@@ -11427,6 +11427,61 @@ test "Revision 15 multimodal wire validation bounds every length before payload 
     }
 }
 
+test "L2 RUN_INPUT_PART_IMAGE rejects mismatched and non-image payloads with detail and accepts matching signatures" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buffer);
+    var server = try harness.MockServer.startCassette(&.{ FINAL_SSE, FINAL_SSE, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture = try PublicSessionFixture.init(root, url, "claude-vision-fixture");
+    defer fixture.deinit();
+    var result = std.mem.zeroes(wire.RunResultV1);
+
+    try std.testing.expectEqual(
+        wire.STATUS_INVALID_ARGUMENT,
+        submitMultimodal(&fixture, 1, &.{sdk.imagePart("image/png", "/9j/4AAQ")}, &result),
+    );
+    try std.testing.expectEqualStrings(
+        "image part 0: media_type is image/png but the data is a JPEG image",
+        fixture.diagnostic.ptr.?[0..@intCast(fixture.diagnostic.len)],
+    );
+    fixture.releaseDiagnostic();
+
+    try std.testing.expectEqual(
+        wire.STATUS_INVALID_ARGUMENT,
+        submitMultimodal(&fixture, 1, &.{
+            sdk.textPart("check"),
+            sdk.imagePart("image/png", "UHJldmlldyB1bmF2YWlsYWJsZS4="),
+        }, &result),
+    );
+    try std.testing.expectEqualStrings(
+        "image part 1: media_type is image/png but the data is not a supported image (first bytes 50 72 65 76 69 65 77 20)",
+        fixture.diagnostic.ptr.?[0..@intCast(fixture.diagnostic.len)],
+    );
+    fixture.releaseDiagnostic();
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+
+    const valid_cases = [_]struct { mt: []const u8, b64: []const u8 }{
+        .{ .mt = "image/png", .b64 = "iVBORw0KGgo=" },
+        .{ .mt = "image/jpeg", .b64 = "/9j/" },
+        .{ .mt = "image/gif", .b64 = "R0lGODlh" },
+        .{ .mt = "image/webp", .b64 = "UklGRgAAAABXRUJQ" },
+    };
+    for (valid_cases, 1..) |valid, run_id| {
+        try std.testing.expectEqual(
+            wire.STATUS_OK,
+            submitMultimodal(&fixture, run_id, &.{sdk.imagePart(valid.mt, valid.b64)}, &result),
+        );
+        try std.testing.expectEqual(wire.STOP_END_TURN, result.stop_reason_code);
+        fixture.releaseDiagnostic();
+    }
+    try std.testing.expectEqual(@as(usize, valid_cases.len), server.requestCount());
+}
+
 test "L2 Revision 15 multimodal root input reserves its durable delta before admission" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -11439,12 +11494,17 @@ test "L2 Revision 15 multimodal root input reserves its durable delta before adm
     // Two well-formed 4.8 MB base64 images pass every wire cap (per image
     // < 5,000,000; total < 16 MiB) but exceed the default 8 MiB durable input
     // cap, so the exact multimodal reservation must reject before admission.
-    const image_bytes = try a.alloc(u8, 4_800_000);
-    defer a.free(image_bytes);
-    @memset(image_bytes, 'A');
+    const png_bytes = try a.alloc(u8, 4_800_000);
+    defer a.free(png_bytes);
+    @memset(png_bytes, 'A');
+    @memcpy(png_bytes[0..12], "iVBORw0KGgoA");
+    const jpeg_bytes = try a.alloc(u8, 4_800_000);
+    defer a.free(jpeg_bytes);
+    @memset(jpeg_bytes, 'A');
+    @memcpy(jpeg_bytes[0..4], "/9j/");
     const parts = [_]wire.RunInputPartV1{
-        sdk.imagePart("image/png", image_bytes),
-        sdk.imagePart("image/jpeg", image_bytes),
+        sdk.imagePart("image/png", png_bytes),
+        sdk.imagePart("image/jpeg", jpeg_bytes),
     };
     var result = std.mem.zeroes(wire.RunResultV1);
     try std.testing.expectEqual(
@@ -11485,7 +11545,7 @@ test "L2 Revision 15 multimodal Run reaches OpenAI Responses under a non-Anthrop
     defer fixture.deinit();
     const parts = [_]wire.RunInputPartV1{
         sdk.textPart("describe the attached icon"),
-        sdk.imagePart("image/png", "aWNvbi1ieXRlcw=="),
+        sdk.imagePart("image/png", "iVBORw0KGgo="),
     };
     var result = std.mem.zeroes(wire.RunResultV1);
     try std.testing.expectEqual(
@@ -11499,7 +11559,7 @@ test "L2 Revision 15 multimodal Run reaches OpenAI Responses under a non-Anthrop
     try std.testing.expect(std.mem.indexOf(
         u8,
         body,
-        "{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,aWNvbi1ieXRlcw==\"}",
+        "{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBORw0KGgo=\"}",
     ) != null);
 }
 
@@ -24331,7 +24391,7 @@ test "L2 idle input: multimodal validation and limits reject before changing his
     var input = std.mem.zeroes(wire.RunInputV1);
     input.struct_size = @sizeOf(wire.RunInputV1);
     input.kind_code = wire.RUN_INPUT_MULTIMODAL;
-    var parts = [_]wire.RunInputPartV1{ sdk.textPart("before-image"), sdk.imagePart("image/png", "aGVsbG8="), sdk.textPart("after-image") };
+    var parts = [_]wire.RunInputPartV1{ sdk.textPart("before-image"), sdk.imagePart("image/png", "iVBORw0KGgo="), sdk.textPart("after-image") };
     input.parts = &parts;
     input.part_count = parts.len;
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
@@ -24342,6 +24402,13 @@ test "L2 idle input: multimodal validation and limits reject before changing his
     parts[1] = sdk.imagePart("image/png", "invalid base64");
     try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, append(host.session, &input, &diagnostic));
     fixture.api.bufferRelease()(&diagnostic);
+    parts[1] = sdk.imagePart("image/png", "aGVsbG8=");
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, append(host.session, &input, &diagnostic));
+    try std.testing.expectEqualStrings(
+        "image part 1: media_type is image/png but the data is not a supported image (first bytes 68 65 6C 6C 6F)",
+        diagnostic.ptr.?[0..@intCast(diagnostic.len)],
+    );
+    fixture.api.bufferRelease()(&diagnostic);
     input.kind_code = wire.RUN_INPUT_TEXT;
     input.parts = null;
     input.part_count = 0;
@@ -24350,7 +24417,7 @@ test "L2 idle input: multimodal validation and limits reject before changing his
     fixture.api.bufferRelease()(&diagnostic);
     try std.testing.expectEqual(@as(i64, 0), (try host.describe()).get("conversation").?.object.get("message_count").?.integer);
     try std.testing.expectEqual(wire.STATUS_OK, fixture.api.sessionControl().setModel()(host.session, sdk.bytesView("claude-sonnet-4-5"), &diagnostic));
-    parts[1] = sdk.imagePart("image/png", "aGVsbG8=");
+    parts[1] = sdk.imagePart("image/png", "iVBORw0KGgo=");
     input.kind_code = wire.RUN_INPUT_MULTIMODAL;
     input.text = sdk.bytesView("");
     input.parts = &parts;
@@ -24365,7 +24432,7 @@ test "L2 idle input: multimodal validation and limits reject before changing his
     input.kind_code = wire.RUN_INPUT_CONTINUE_HISTORY;
     try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runInput()(host.session, 1, &input, &options, &result, &diagnostic));
     const body = try requestBody(server, 0);
-    try std.testing.expect(std.mem.indexOf(u8, body, "aGVsbG8=") != null);
+    try std.testing.expect(std.mem.indexOf(u8, body, "iVBORw0KGgo=") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "before-image").? < std.mem.indexOf(u8, body, "after-image").?);
     try std.testing.expectEqual(@as(i64, 2), (try host.describe()).get("conversation").?.object.get("message_count").?.integer);
 }
