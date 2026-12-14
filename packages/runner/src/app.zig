@@ -162,6 +162,7 @@ const mcp_follow = @import("metacodes-internal").mcp.follow;
 const mcp_config_mod = @import("metacodes-internal").mcp.config;
 const tool_changes_mod = @import("metacodes-internal").core.tool_changes;
 const util_time_mod = @import("metacodes-internal").util.time;
+pub const KgCommands = @import("app/kg_commands.zig");
 const kg_startup = @import("metacodes-internal").kg.startup;
 const time_context_mod = @import("metacodes-internal").core.time_context;
 const McpSession = @import("metacodes-internal").mcp.registry_bridge.McpSession;
@@ -732,6 +733,7 @@ pub const App = struct {
     kg_autostart: ?*@import("metacodes-internal").kg.autostart.Autostart = null,
     /// per-project 指针目录 `{home}/.metacodes/projects/<hash>`(kg_root/kg_inbox 落此)。owned。
     kg_projects_dir: []u8 = &.{},
+    kg_cwd: []const u8 = "",
     /// KG 启动注入快照(kg/inject.zig;owned)。空串=空态(不注入)。
     kg_summary: []u8 = &.{},
     kg_startup: ?*kg_startup.Startup = null,
@@ -5500,6 +5502,7 @@ pub const App = struct {
             return;
         };
         app.kg_projects_dir = opened.projects_dir;
+        app.kg_cwd = cwd;
         app.allocator.free(opened.domain);
         var client = opened.client;
         const identity = app.session_id.asSlice();
@@ -5547,6 +5550,17 @@ pub const App = struct {
         app.tasks.loadFromMirror() catch |err| {
             @import("metacodes-internal").util.log.warn("kg", "degraded task mirror reopen failed: {s}", .{@errorName(err)});
         };
+    }
+
+    pub fn kgForCommand(app: *App) KgCommands.Access {
+        if (!app.kgStartupSettled()) return .starting;
+        app.joinKgStartup();
+        return KgCommands.open(if (app.kg) |*client| client else null, app.kg_cwd, app.kg_projects_dir, app.memdir_abs);
+    }
+
+    pub fn kgUnavailableReason(app: *const App) ?[]const u8 {
+        if (app.kgStarting() or app.kgReady()) return null;
+        return if (app.kg) |*client| @tagName(client.degradedKind() orelse .unconfigured) else "unconfigured";
     }
 
     pub fn kgStarting(app: *const App) bool {
