@@ -521,7 +521,7 @@ pub struct UiState {
     pub theme: crate::view::theme::Theme,
     pub mouse: bool,
     pub right_click_pastes: bool,
-    pub selection: Option<terminal::Selection>,
+    pub selection: Option<terminal::SelectionState>,
     pub copied: Option<crate::term::clipboard::CopyNotice>,
     pub pending_mode: Option<String>,
     pub mcp: mcp::Watch,
@@ -871,13 +871,191 @@ impl UiState {
     pub fn push_result(&mut self, text: &str) {
         self.transcript.push(CellKind::CommandResult, text);
     }
+
+    pub fn is_dragging_selection(&self) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(terminal::SelectionState::is_dragging)
+    }
+
+    pub fn has_kept_selection(&self) -> bool {
+        self.selection
+            .as_ref()
+            .is_some_and(terminal::SelectionState::is_kept)
+    }
+
+    pub fn clear_kept_selection(&mut self) -> bool {
+        if self.has_kept_selection() {
+            self.selection = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn overlay_signature(&self) -> OverlaySignature {
+        if let Some(dialog) = &self.dialog {
+            return OverlaySignature::Dialog(dialog.clone());
+        }
+        if self.help_dialog.is_some() {
+            return OverlaySignature::Help;
+        }
+        if let Some(dialog) = &self.login_dialog {
+            return OverlaySignature::Login {
+                stage: dialog.stage,
+                transcript: dialog.transcript.clone(),
+                failure: dialog.failure.clone(),
+                refusal: dialog.refusal.clone(),
+                accepts_paste: dialog.accepts_paste,
+            };
+        }
+        if self.metask_kept.is_some() {
+            return OverlaySignature::MetaskKept;
+        }
+        if let Some(dialog) = &self.metask_dialog {
+            return OverlaySignature::Metask {
+                stage: dialog.stage,
+                transcript: dialog.transcript.clone(),
+                failure: dialog.failure.clone(),
+                refusal: dialog.refusal.clone(),
+                offers: dialog.picker.offers.len(),
+            };
+        }
+        if self.skills_dialog.is_some() {
+            return OverlaySignature::Skills;
+        }
+        if self.teamwork.as_ref().is_some_and(|p| p.shows_dialog()) {
+            return OverlaySignature::Teamwork;
+        }
+        if let Some(picker) = &self.picker {
+            return OverlaySignature::Picker {
+                status: picker.status,
+                offers: picker.offers.len(),
+                gateway: picker.gateway.clone(),
+            };
+        }
+        OverlaySignature::None
+    }
+
+    fn selection_screen_signature(&self) -> Option<ScreenSignature> {
+        if !self.has_kept_selection() {
+            return None;
+        }
+        let thinking_len = match &self.phase {
+            Phase::Generating(g) => g.thinking.as_ref().map(|t| t.text.len()),
+            Phase::Input => None,
+        };
+        let footer_rows = if self.help_open {
+            view::shortcut_lines(self.newline.current(), self.width).len()
+        } else {
+            1 + view::agents::switcher_lines(self, self.width).len()
+        };
+        Some(ScreenSignature {
+            width: self.width,
+            height: self.height,
+            transcript_version: self.transcript.version(),
+            transcript_anchor: self.transcript.anchor(),
+            transcript_unseen: self.transcript.has_unseen(),
+            viewer: self
+                .viewer
+                .as_ref()
+                .map(|viewer| (viewer.doc.version(), viewer.top)),
+            overlay: self.overlay_signature(),
+            generating: self.is_generating(),
+            thinking_len,
+            live_cards: self
+                .live_cards
+                .iter()
+                .map(|c| (c.id.clone(), c.progress.clone()))
+                .collect(),
+            queued: self.queued.len(),
+            activity_rows: view::activity_lines(self, self.width).len(),
+            footer_rows,
+            agent_output: (self.switcher.view == agents::AgentView::Viewing)
+                .then(|| self.switcher.output.clone())
+                .flatten(),
+            help_open: self.help_open,
+            search_open: self.search.is_some(),
+            composer_rows: self.composer.desired_height(view::input_width(self.width)),
+            menu_rows: view::menu_lines(self, self.width).len(),
+        })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum OverlaySignature {
+    None,
+    Dialog(Dialog),
+    Help,
+    Login {
+        stage: login::Stage,
+        transcript: String,
+        failure: String,
+        refusal: String,
+        accepts_paste: bool,
+    },
+    MetaskKept,
+    Metask {
+        stage: metask::Stage,
+        transcript: String,
+        failure: String,
+        refusal: String,
+        offers: usize,
+    },
+    Skills,
+    Teamwork,
+    Picker {
+        status: model_picker::Status,
+        offers: usize,
+        gateway: gateway_list::Shown,
+    },
+}
+
+#[derive(PartialEq, Eq)]
+struct ScreenSignature {
+    width: u16,
+    height: u16,
+    transcript_version: u64,
+    transcript_anchor: Option<crate::transcript::Anchor>,
+    transcript_unseen: bool,
+    viewer: Option<(u64, Option<usize>)>,
+    overlay: OverlaySignature,
+    generating: bool,
+    thinking_len: Option<usize>,
+    live_cards: Vec<(String, Option<String>)>,
+    queued: usize,
+    activity_rows: usize,
+    footer_rows: usize,
+    agent_output: Option<(String, String)>,
+    help_open: bool,
+    search_open: bool,
+    composer_rows: u16,
+    menu_rows: usize,
+}
+
+fn redraws(fx: &[Effect]) -> bool {
+    fx.iter().any(|e| {
+        matches!(
+            e,
+            Effect::Redraw | Effect::RedrawNow | Effect::ClearAndRedraw | Effect::AfterFrame(_)
+        )
+    })
 }
 
 pub fn dispatch(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> {
     state.clock = now;
+    let before = state.selection_screen_signature();
     let fx = dispatch_inner(state, event, now);
     state.normalize_shell();
-    settle_offers_first(state, fx)
+    let mut fx = settle_offers_first(state, fx);
+    if let Some(before) = before
+        && state.selection_screen_signature() != Some(before)
+        && state.clear_kept_selection()
+        && !redraws(&fx)
+    {
+        fx.push(Effect::Redraw);
+    }
+    fx
 }
 
 fn waits_for_offers(effect: &Effect) -> bool {
@@ -951,19 +1129,27 @@ fn settle_offers_first(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
 fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> {
     match event {
         Event::Key(key) => {
-            if key.kind != KeyEventKind::Release {
+            let cleared = if key.kind != KeyEventKind::Release {
                 state.copied = None;
                 if key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::SHIFT) {
                     state.newline.shift_enter_works = true;
                 }
+                state.clear_kept_selection()
+            } else {
+                false
+            };
+            let mut fx = dispatch_key(state, key, now);
+            if cleared && !redraws(&fx) {
+                fx.push(Effect::Redraw);
             }
-            dispatch_key(state, key, now)
+            fx
         }
         Event::Mouse(ev) => terminal::mouse(state, ev),
         Event::Copied(notice) => terminal::copied(state, notice),
         Event::Edited { target, outcome } => terminal::edited(state, target, outcome),
         Event::Paste(mut text) => {
             state.press = None;
+            let cleared = state.clear_kept_selection();
             if let Some(dialog) = &mut state.dialog {
                 if !dialog.paste(&text) {
                     state.gate.close(now);
@@ -971,13 +1157,21 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             } else if let Some(dialog) = &mut state.login_dialog {
                 let action = dialog.paste(&text);
                 calls::scrub(&mut text);
-                return login_flow::apply(state, action);
+                let mut fx = login_flow::apply(state, action);
+                if cleared && !redraws(&fx) {
+                    fx.push(Effect::Redraw);
+                }
+                return fx;
             } else if state.metask_kept.is_some() {
                 calls::scrub(&mut text);
             } else if let Some(dialog) = &mut state.metask_dialog {
                 let action = dialog.paste(&text);
                 calls::scrub(&mut text);
-                return metask::apply(state, action);
+                let mut fx = metask::apply(state, action);
+                if cleared && !redraws(&fx) {
+                    fx.push(Effect::Redraw);
+                }
+                return fx;
             } else if state.skills_dialog.is_some() || teamwork::paste(state, &text) {
             } else if let Some(picker) = &mut state.picker {
                 picker.on_paste(&text);
@@ -997,6 +1191,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             vec![Effect::Redraw]
         }
         Event::Resize(width, height) => {
+            state.clear_kept_selection();
             state.width = width;
             state.height = height;
             if state.dialog.is_some() {

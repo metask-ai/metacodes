@@ -39,6 +39,28 @@ impl Selection {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectionState {
+    Dragging(Selection),
+    Kept(Selection),
+}
+
+impl SelectionState {
+    pub fn selection(&self) -> &Selection {
+        match self {
+            Self::Dragging(sel) | Self::Kept(sel) => sel,
+        }
+    }
+
+    pub fn is_dragging(&self) -> bool {
+        matches!(self, Self::Dragging(_))
+    }
+
+    pub fn is_kept(&self) -> bool {
+        matches!(self, Self::Kept(_))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditTarget {
     Draft,
@@ -61,55 +83,66 @@ pub fn mouse(state: &mut UiState, ev: MouseEvent) -> Vec<Effect> {
     let width = state.width;
     let body = state.transcript_height();
     let at = (ev.column, ev.row);
-    if let Some(viewer) = &mut state.viewer {
+    if matches!(
+        ev.kind,
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+    ) && state.viewer.is_some()
+    {
         let lines = match ev.kind {
-            MouseEventKind::ScrollUp => Some(-(WHEEL_LINES as isize)),
-            MouseEventKind::ScrollDown => Some(WHEEL_LINES as isize),
-            _ => None,
+            MouseEventKind::ScrollUp => -(WHEEL_LINES as isize),
+            _ => WHEEL_LINES as isize,
         };
-        if let Some(lines) = lines {
-            return match viewer.scroll_by(lines, width, state.height) {
-                super::viewer::Step::Redraw => vec![Effect::Redraw],
-                _ => Vec::new(),
-            };
-        }
+        let cleared = state.clear_kept_selection();
+        let step = match &mut state.viewer {
+            Some(viewer) => viewer.scroll_by(lines, width, state.height),
+            None => super::viewer::Step::None,
+        };
+        return match step {
+            super::viewer::Step::Redraw => vec![Effect::Redraw],
+            _ if cleared => vec![Effect::Redraw],
+            _ => Vec::new(),
+        };
     }
     match ev.kind {
         MouseEventKind::ScrollUp => {
+            state.clear_kept_selection();
             state.transcript.scroll_up_by(width, body, WHEEL_LINES);
             vec![Effect::Redraw]
         }
         MouseEventKind::ScrollDown => {
+            state.clear_kept_selection();
             state.transcript.scroll_down_by(width, body, WHEEL_LINES);
             vec![Effect::Redraw]
         }
         MouseEventKind::Down(MouseButton::Left) => {
-            state.selection = Some(Selection {
+            state.selection = Some(SelectionState::Dragging(Selection {
                 anchor: at,
                 focus: at,
-            });
+            }));
             vec![Effect::Redraw]
         }
         MouseEventKind::Drag(MouseButton::Left) => match &mut state.selection {
-            Some(sel) => {
+            Some(SelectionState::Dragging(sel)) => {
                 sel.focus = at;
                 vec![Effect::Redraw]
             }
-            None => Vec::new(),
+            _ => Vec::new(),
         },
         MouseEventKind::Down(MouseButton::Right)
-            if state.right_click_pastes && state.selection.is_none() =>
+            if state.right_click_pastes && !state.is_dragging_selection() =>
         {
             vec![Effect::PasteClipboard]
         }
         MouseEventKind::Up(MouseButton::Left) => {
-            let Some(mut sel) = state.selection.take() else {
+            let Some(SelectionState::Dragging(mut sel)) = state.selection else {
                 return Vec::new();
             };
             sel.focus = at;
             if sel.anchor == sel.focus {
+                state.selection = None;
                 return vec![Effect::Redraw];
             }
+            state.selection = Some(SelectionState::Kept(sel));
             vec![Effect::CopySelection(sel), Effect::Redraw]
         }
         _ => Vec::new(),
@@ -122,6 +155,7 @@ pub fn copied(state: &mut UiState, notice: Option<CopyNotice>) -> Vec<Effect> {
 }
 
 pub fn edited(state: &mut UiState, target: EditTarget, outcome: EditOutcome) -> Vec<Effect> {
+    state.clear_kept_selection();
     match (target, outcome) {
         (EditTarget::Draft, EditOutcome::Text(text)) => {
             state.composer.set_text(&text);

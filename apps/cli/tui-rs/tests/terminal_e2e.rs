@@ -313,6 +313,67 @@ fn mouse_on_scrolls_with_the_wheel_and_copies_a_drag_through_osc52() {
     );
 }
 
+fn reversed_span(s: &Session, row: u16, from: u16, to: u16) -> bool {
+    let screen = s.screen();
+    (from..=to)
+        .filter_map(|col| screen.cell(row, col))
+        .filter(|c| !c.is_wide_continuation())
+        .all(|c| c.inverse())
+        && !screen
+            .cell(row, from.saturating_sub(1))
+            .is_some_and(|c| c.inverse())
+        && !(to + 1..s.cols)
+            .filter_map(|col| screen.cell(row, col))
+            .filter(|c| !c.is_wide_continuation())
+            .any(|c| c.inverse())
+}
+
+fn no_reversed_in_span(s: &Session, row: u16, from: u16, to: u16) -> bool {
+    let screen = s.screen();
+    (from..=to).all(|col| !screen.cell(row, col).is_some_and(|c| c.inverse()))
+}
+
+#[test]
+fn drag_release_keeps_reversed_highlight_until_click_scroll_or_key() {
+    let script = format!("{}end\n", stream_script(60));
+    let mut s = launch(Setup {
+        script: &script,
+        config: Some(r#"{"theme": "dark", "mouse": true}"#),
+        env: vec![("SSH_TTY", "/dev/pts/9".to_string())],
+        ..Setup::default()
+    });
+    s.wait_step(0);
+    s.advance(63, 63);
+    s.settle(Duration::from_millis(60));
+
+    let drag_seq = b"\x1b[<0;3;4M\x1b[<32;8;4M\x1b[<32;12;4M\x1b[<0;12;4m";
+    s.send(drag_seq);
+    s.wait_for("osc 52 copy", |s| find(&s.raw, b"\x1b]52;c;").is_some());
+    s.wait_for("highlight kept after release", |s| {
+        reversed_span(s, 3, 2, 11)
+    });
+
+    s.send(b"\x1b[<0;5;5M\x1b[<0;5;5m");
+    s.wait_for("highlight cleared by plain click", |s| {
+        no_reversed_in_span(s, 3, 2, 11)
+    });
+
+    s.send(drag_seq);
+    s.wait_for("highlight shown again", |s| reversed_span(s, 3, 2, 11));
+    s.send(b"\x1b[<64;5;5M");
+    s.wait_for("highlight cleared by scroll", |s| {
+        no_reversed_in_span(s, 3, 2, 11)
+    });
+
+    s.send(drag_seq);
+    s.wait_for("highlight shown third time", |s| reversed_span(s, 3, 2, 11));
+    s.send(b"x");
+    s.wait_for("highlight cleared by key", |s| {
+        no_reversed_in_span(s, 3, 2, 11)
+    });
+    quit(&mut s);
+}
+
 #[test]
 fn keys_typed_while_the_probe_waits_land_in_the_draft_without_submitting() {
     let mut s = launch(Setup {

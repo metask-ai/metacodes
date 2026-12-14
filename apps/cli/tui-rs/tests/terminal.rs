@@ -8,6 +8,8 @@ use std::time::Duration;
 use common::Driver;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
+use crossterm::event::KeyEventKind;
+use crossterm::event::KeyEventState;
 use crossterm::event::KeyModifiers;
 use crossterm::event::MouseButton;
 use crossterm::event::MouseEvent;
@@ -17,6 +19,7 @@ use metacodes_tui::app::Event;
 use metacodes_tui::app::terminal::EditOutcome;
 use metacodes_tui::app::terminal::EditTarget;
 use metacodes_tui::app::terminal::Selection;
+use metacodes_tui::app::terminal::SelectionState;
 use metacodes_tui::term::clipboard;
 use metacodes_tui::term::clipboard::CopyNotice;
 use metacodes_tui::term::clipboard::TmuxClipboard;
@@ -790,22 +793,21 @@ fn wheel_scrolls_one_line_per_notch_and_a_drag_copies_on_release() {
     d.event(mouse(MouseEventKind::Drag(MouseButton::Left), 9, 2));
     assert_eq!(
         d.state.selection,
-        Some(Selection {
+        Some(SelectionState::Dragging(Selection {
             anchor: (2, 1),
             focus: (9, 2)
-        })
+        }))
     );
     d.event(mouse(MouseEventKind::Up(MouseButton::Left), 10, 2));
-    assert_eq!(
-        d.terminal,
-        vec![Effect::CopySelection(Selection {
-            anchor: (2, 1),
-            focus: (10, 2)
-        })]
-    );
-    assert!(d.state.selection.is_none());
+    let expected = Selection {
+        anchor: (2, 1),
+        focus: (10, 2),
+    };
+    assert_eq!(d.terminal, vec![Effect::CopySelection(expected)]);
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(expected)));
     d.event(mouse(MouseEventKind::Down(MouseButton::Left), 4, 4));
     d.event(mouse(MouseEventKind::Up(MouseButton::Left), 4, 4));
+    assert!(d.state.selection.is_none());
     assert_eq!(d.terminal.len(), 1, "a click without a drag copies nothing");
     d.event(Event::Copied(Some(CopyNotice::SystemClipboard {
         chars: NonZeroUsize::new(2_207).unwrap(),
@@ -1115,4 +1117,301 @@ fn clipboard_jobs_do_not_request_full_screen_clear_unlike_alt_screen_jobs() {
         assert!(pending.urgent, "{job:?}");
         assert_eq!(pending.clear, expected_clear, "{job:?}");
     }
+}
+
+fn drag(d: &mut Driver, from: (u16, u16), to: (u16, u16)) -> Selection {
+    d.event(mouse(
+        MouseEventKind::Down(MouseButton::Left),
+        from.0,
+        from.1,
+    ));
+    d.event(mouse(MouseEventKind::Drag(MouseButton::Left), to.0, to.1));
+    d.event(mouse(MouseEventKind::Up(MouseButton::Left), to.0, to.1));
+    Selection {
+        anchor: from,
+        focus: to,
+    }
+}
+
+fn assert_reversed_matches(buf: &ratatui::buffer::Buffer, expected: Option<Selection>) {
+    use ratatui::buffer::CellWidth;
+    use ratatui::style::Modifier;
+    let area = buf.area;
+    for row in area.top()..area.bottom() {
+        let mut col = area.left();
+        while col < area.right() {
+            let cell = &buf[(col, row)];
+            let want = expected.is_some_and(|sel| sel.contains(col, row));
+            let got = cell.modifier.contains(Modifier::REVERSED);
+            assert_eq!(got, want, "cell ({col}, {row}) REVERSED mismatch");
+            col += cell.cell_width().max(1);
+        }
+    }
+}
+
+#[test]
+fn drag_release_copies_and_keeps_reversed_highlight_until_plain_click() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new(
+        &format!("{}end\n", common::stream_script(40)),
+        80,
+        24,
+        dir.path(),
+    );
+    d.state.mouse = true;
+    d.advance(200);
+    let sel = drag(&mut d, (2, 1), (10, 2));
+    assert_eq!(d.terminal, vec![Effect::CopySelection(sel)]);
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel)));
+    assert_reversed_matches(&drawn(&d), Some(sel));
+
+    d.event(Event::Copied(Some(CopyNotice::SystemClipboard {
+        chars: NonZeroUsize::new(12).unwrap(),
+    })));
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel)));
+    assert_reversed_matches(&drawn(&d), Some(sel));
+
+    d.event(Event::Copied(None));
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel)));
+
+    d.event(mouse(MouseEventKind::Drag(MouseButton::Left), 20, 4));
+    d.event(mouse(MouseEventKind::Up(MouseButton::Left), 20, 4));
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel)));
+    assert_eq!(d.terminal.len(), 1);
+
+    d.event(mouse(MouseEventKind::Down(MouseButton::Left), 4, 4));
+    d.event(mouse(MouseEventKind::Up(MouseButton::Left), 4, 4));
+    assert!(d.state.selection.is_none());
+    assert_eq!(d.terminal.len(), 1);
+    assert_reversed_matches(&drawn(&d), None);
+}
+
+#[test]
+fn non_release_key_clears_kept_selection_and_copy_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new(
+        &format!("{}end\n", common::stream_script(20)),
+        80,
+        24,
+        dir.path(),
+    );
+    d.state.mouse = true;
+    d.advance(200);
+    let sel = drag(&mut d, (1, 1), (8, 1));
+    d.event(Event::Copied(Some(CopyNotice::SystemClipboard {
+        chars: NonZeroUsize::new(8).unwrap(),
+    })));
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel)));
+    assert!(d.state.copied.is_some());
+
+    d.event(Event::Key(KeyEvent {
+        code: KeyCode::Char('a'),
+        modifiers: KeyModifiers::NONE,
+        kind: KeyEventKind::Release,
+        state: KeyEventState::NONE,
+    }));
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel)));
+    assert!(d.state.copied.is_some());
+
+    let fx =
+        metacodes_tui::app::dispatch(&mut d.state, key(KeyCode::F(20)), std::time::Instant::now());
+    assert!(d.state.selection.is_none());
+    assert!(d.state.copied.is_none());
+    assert!(fx.contains(&Effect::Redraw));
+    assert_reversed_matches(&drawn(&d), None);
+
+    let sel2 = drag(&mut d, (1, 2), (6, 2));
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel2)));
+    d.event(key(KeyCode::Char('a')));
+    assert!(d.state.selection.is_none());
+    assert_reversed_matches(&drawn(&d), None);
+}
+
+#[test]
+fn scroll_clears_kept_selection_in_main_transcript_and_viewer() {
+    use metacodes_tui::app::viewer::Viewer;
+    use metacodes_tui::kernel::event::SavedBlock;
+    use metacodes_tui::kernel::event::SavedMessage;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new(
+        &format!("{}end\n", common::stream_script(60)),
+        80,
+        24,
+        dir.path(),
+    );
+    d.state.mouse = true;
+    d.advance(200);
+
+    let sel = drag(&mut d, (2, 2), (10, 2));
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel)));
+    d.event(mouse(MouseEventKind::ScrollDown, 5, 5));
+    assert!(d.state.selection.is_none());
+
+    let sel = drag(&mut d, (2, 2), (10, 2));
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel)));
+    d.event(mouse(MouseEventKind::ScrollUp, 5, 5));
+    assert!(d.state.selection.is_none());
+
+    let sel = drag(&mut d, (2, 2), (10, 2));
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel)));
+    d.event(mouse(MouseEventKind::ScrollDown, 5, 5));
+    assert!(d.state.selection.is_none());
+
+    let messages: Vec<SavedMessage> = (0..40)
+        .map(|i| SavedMessage {
+            index: i,
+            role: "assistant".into(),
+            origin: String::new(),
+            blocks: vec![SavedBlock {
+                kind: "text".into(),
+                text: format!("viewer line {i}"),
+                name: String::new(),
+                input: String::new(),
+                id: String::new(),
+                tool_use_id: String::new(),
+                content: String::new(),
+                is_error: false,
+                thinking: String::new(),
+                media_type: String::new(),
+                data: String::new(),
+                host_injected: false,
+            }],
+        })
+        .collect();
+    d.state.viewer = Some(Viewer::build(&messages, 80));
+
+    let sel = drag(&mut d, (1, 1), (12, 1));
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel)));
+    assert_reversed_matches(&drawn(&d), Some(sel));
+    let fx = metacodes_tui::app::dispatch(
+        &mut d.state,
+        mouse(MouseEventKind::ScrollDown, 5, 5),
+        std::time::Instant::now(),
+    );
+    assert!(d.state.selection.is_none());
+    assert!(fx.contains(&Effect::Redraw));
+    assert_reversed_matches(&drawn(&d), None);
+
+    let sel = drag(&mut d, (1, 1), (12, 1));
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel)));
+    d.event(mouse(MouseEventKind::ScrollUp, 5, 5));
+    assert!(d.state.selection.is_none());
+
+    let sel = drag(&mut d, (1, 1), (12, 1));
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel)));
+    d.event(mouse(MouseEventKind::ScrollDown, 5, 5));
+    assert!(d.state.selection.is_none());
+}
+
+#[test]
+fn resize_and_paste_clear_kept_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new(
+        &format!("{}end\n", common::stream_script(20)),
+        80,
+        24,
+        dir.path(),
+    );
+    d.state.mouse = true;
+    d.advance(200);
+
+    let sel = drag(&mut d, (2, 1), (10, 1));
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel)));
+    d.event(Event::Resize(90, 28));
+    assert!(d.state.selection.is_none());
+    assert_reversed_matches(&drawn(&d), None);
+
+    let sel = drag(&mut d, (2, 1), (10, 1));
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel)));
+    d.event(Event::Paste("pasted".into()));
+    assert!(d.state.selection.is_none());
+    assert_eq!(d.state.composer.text(), "pasted");
+    assert_reversed_matches(&drawn(&d), None);
+}
+
+#[test]
+fn right_click_pastes_while_selection_is_kept_but_not_while_dragging() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new(&common::stream_script(5), 80, 24, dir.path());
+    d.state.mouse = true;
+    d.state.right_click_pastes = true;
+    d.advance(20);
+
+    d.event(mouse(MouseEventKind::Down(MouseButton::Left), 2, 1));
+    d.event(mouse(MouseEventKind::Drag(MouseButton::Left), 8, 1));
+    assert!(d.state.is_dragging_selection());
+    d.event(mouse(MouseEventKind::Down(MouseButton::Right), 5, 5));
+    assert!(d.terminal.is_empty());
+
+    d.event(mouse(MouseEventKind::Up(MouseButton::Left), 8, 1));
+    assert!(!d.state.is_dragging_selection());
+    assert!(d.state.has_kept_selection());
+    d.terminal.clear();
+
+    d.event(mouse(MouseEventKind::Down(MouseButton::Right), 5, 5));
+    assert_eq!(d.terminal, vec![Effect::PasteClipboard]);
+    d.event(Event::Paste("from clipboard".into()));
+    assert!(d.state.selection.is_none());
+    assert_eq!(d.state.composer.text(), "from clipboard");
+}
+
+#[test]
+fn incoming_transcript_stream_and_modal_open_clear_kept_selection() {
+    use metacodes_tui::kernel::CoreEvent;
+    use metacodes_tui::kernel::KernelMsg;
+    use metacodes_tui::kernel::UiRequest;
+    use metacodes_tui::kernel::event::PermissionChoice;
+    use metacodes_tui::kernel::event::PermissionRequest;
+    use metacodes_tui::kernel::event::PermissionTool;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("await-input\nassistant hello\nend\n", 80, 24, dir.path());
+    d.state.mouse = true;
+    d.event(Event::Paste("hi".into()));
+    d.event(key(KeyCode::Enter));
+    assert!(d.state.is_generating());
+
+    let sel = drag(&mut d, (1, 1), (8, 1));
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel)));
+
+    d.event(Event::Tick);
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel)));
+
+    d.event(Event::Kernel(KernelMsg::Event(CoreEvent::TextChunk(
+        "streamed text\n".into(),
+    ))));
+    assert!(d.state.selection.is_none());
+    assert_reversed_matches(&drawn(&d), None);
+
+    let sel = drag(&mut d, (1, 1), (8, 1));
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel)));
+    d.event(Event::Kernel(KernelMsg::UiRequest(UiRequest::Permission(
+        Box::new(PermissionRequest {
+            request_id: "req-1".into(),
+            tool_call_id: "call-1".into(),
+            hard_to_undo: false,
+            tool: PermissionTool {
+                namespace: String::new(),
+                name: "Bash".into(),
+                binding: String::new(),
+            },
+            policy_generation: 1,
+            arguments_json: r#"{"command":"ls"}"#.into(),
+            responses: vec![PermissionChoice::AllowOnce, PermissionChoice::DenyOnce],
+            candidate: None,
+        }),
+    ))));
+    assert!(d.state.dialog.is_some());
+    assert!(d.state.selection.is_none());
+    assert_reversed_matches(&drawn(&d), None);
+
+    d.event(Event::Kernel(KernelMsg::RunEnded(
+        metacodes_tui::kernel::RunEnd::new(metacodes_tui::kernel::RunOutcome::Completed, None),
+    )));
+    let sel = drag(&mut d, (1, 1), (8, 1));
+    assert_eq!(d.state.selection, Some(SelectionState::Kept(sel)));
+    d.event(Event::SessionCleared(Ok(())));
+    assert!(d.state.selection.is_none());
+    assert_reversed_matches(&drawn(&d), None);
 }

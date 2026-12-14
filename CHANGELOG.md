@@ -105,6 +105,12 @@ status, compatibility boundaries, and entry points are defined by
   and `areas.top_rule.y` invariant when copy/escape/newline notices appear or
   clear, and `app::run` limits `pending.clear = true` to jobs that leave the
   alternate screen (`Suspend`, `ExternalEdit`) rather than clipboard jobs.
+- **TUI mouse-selection highlight stays visible after releasing the button to copy.**
+  Releasing a left-mouse drag copies the selection and retains its reverse-video
+  highlight until the user clicks, presses a key, pastes, scrolls, resizes, or
+  the underlying screen content or modal changes; right-click paste remains
+  available while a copied selection is highlighted and blocked only while
+  dragging.
 - **Apple Terminal `/terminal-setup` and `--restore` now explicitly warn to
   quit Terminal (`Cmd+Q`) before changing Terminal's settings or profiles**,
   because modifying a profile while Terminal is still running can write its

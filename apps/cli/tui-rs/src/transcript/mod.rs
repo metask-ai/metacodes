@@ -85,6 +85,10 @@ impl Transcript {
         self.unseen
     }
 
+    pub fn version(&self) -> u64 {
+        self.next_version
+    }
+
     fn bump(&mut self) -> u64 {
         self.next_version += 1;
         self.next_version
@@ -131,6 +135,7 @@ impl Transcript {
     }
 
     pub fn clear(&mut self) {
+        self.bump();
         self.cells.clear();
         self.layouts.borrow_mut().clear();
         self.anchor = None;
