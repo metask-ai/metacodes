@@ -1,5 +1,5 @@
 //! L2 for the next step after a rejected sign-in or a used-up balance
-//! (`packages/runner/src/next_step.zig`), through the real CLI.
+//! (`packages/base/src/next_step.zig`), through the real CLI.
 //!
 //! The CLI (`METACODES_TEST_CLI_BIN`, started through a symlink named
 //! `metacodes-dev`, as a side-by-side install is) runs `-p` with a state root
@@ -295,18 +295,31 @@ test "the line names the provider a /model pick moved the session to" {
     const app = try cc.app_module.App.init(testing.allocator, io_runtime.io(), config, metask_key);
     defer app.deinit();
 
-    const rejected: core.api_model_error.Detail = .{ .category = .authentication, .http_status = 401 };
-    const on_metask = (try cc.repl_next_step.forFailure(a, app, &rejected, .interactive)) orelse return error.NoNextStep;
+    const Advice = @import("metacodes-base").next_step.Advice;
+    var failure: @import("agentcore-sdk").protocol.ModelError = .{
+        .run_id = 1,
+        .category = .authentication,
+        .http_status = 401,
+        .retry = .not_retryable,
+        .attempts = 1,
+        .message = "unauthorized",
+    };
+    const rejected = Advice.fromFailure(failure) orelse return error.NoNextStep;
+    const on_metask = (try app.nextStepFor(a, rejected, .interactive)) orelse return error.NoNextStep;
     try testing.expectEqualStrings("Your Metask sign-in is no longer valid. Sign in again: /login", on_metask);
 
     try testing.expect(cc.repl_picker_host.useSelector(app, "relay-model") == .switched);
-    const on_relay = (try cc.repl_next_step.forFailure(a, app, &rejected, .interactive)) orelse return error.NoNextStep;
+    const on_relay = (try app.nextStepFor(a, rejected, .interactive)) orelse return error.NoNextStep;
     try testing.expectEqualStrings(try std.fmt.allocPrint(
         a,
         "House relay rejected the API key. Check HOUSE_RELAY_TOKEN in {s} or your shell, then restart.",
         .{try std.fs.path.join(a, &.{ state, ".env" })},
     ), on_relay);
-    const broke: core.api_model_error.Detail = .{ .category = .payment_required, .http_status = 402 };
-    const out_of_balance = (try cc.repl_next_step.forFailure(a, app, &broke, .{ .print = "metacodes-dev" })) orelse return error.NoNextStep;
+    const relay = try app.providerSettings("house-relay");
+    try relay.change(.disable);
+    failure.category = .payment_required;
+    failure.http_status = 402;
+    const broke = Advice.fromFailure(failure) orelse return error.NoNextStep;
+    const out_of_balance = (try app.nextStepFor(a, broke, .{ .print = "metacodes-dev" })) orelse return error.NoNextStep;
     try testing.expectEqualStrings("House relay reports no balance or quota left. Top up with House relay, or switch provider: --provider", out_of_balance);
 }

@@ -1,244 +1,11 @@
-//! What to do next when a model request failed because the sign-in or key was
-//! rejected or the balance ran out. Retrying cannot help there, so the last
-//! line of the failure says what can; every other failure keeps the advice the
-//! caller had (`/retry` in the TUI, nothing more under `-p`).
-//!
-//! `render` is the whole mapping and a pure function: the failure as
-//! `api/model_error.zig` classified it (its category and the upstream code it
-//! parsed), the route (Metask, or another provider's display name and the
-//! variable its key is read from), this install's `<state root>/.env`, and
-//! where the line is shown. The TUI names its slash commands; `-p` names the
-//! command line instead: `<command> login` for `/login` (#482), `--provider`
-//! for `/model`.
-//!
-//! - HTTP 401 or 403 (`authentication`, `permission`): the credential was
-//!   rejected. Metask: sign in again. Another provider: check its key where
-//!   it is read from, then restart.
-//! - HTTP 402 (`payment_required`), or the upstream code `insufficient_balance`,
-//!   `insufficient_quota` or `key_quota_exhausted` whatever the status (OpenAI
-//!   answers a used-up quota with 429): top up, or switch provider.
-//! - The upstream code `account_suspended` (Metask's gateway answers it with
-//!   a 403): the account itself is suspended, which signing in again cannot
-//!   cure. See to it on the provider's site, or switch provider.
-//! - The upstream code `usage_limit_reached` (a subscription plan's usage
-//!   window is used up, the Codex backend's 429): wait for the reset, which
-//!   the failure's `retry_after_ms` says when it is known, or switch provider.
-//! - The upstream code `usage_not_included` (the plan does not include the
-//!   service at all): switch provider.
-//!
-//! A provider that is signed in to rather than given a key (`chatgpt-codex`)
-//! is told to sign in again, with the command that does it.
-//!
-//! Neither retries nor switches anything. `forFailure` gathers the inputs from
-//! a session. Host-only: the library reports the failure and never knows the
-//! `.env` path.
-
 const std = @import("std");
 const model_error = @import("metacodes-internal").api.model_error;
 const auth = @import("metacodes-internal").core.auth;
 const app_mod = @import("app.zig");
 const profile_mod = @import("metacodes-internal").provider.profile;
 const provider_host_mod = @import("metacodes-internal").provider.host;
-const state_env = @import("app/state_env.zig");
-const codex_usage = @import("metacodes-internal").api.codex_usage;
-
-/// Where the line is shown.
-pub const Surface = union(enum) {
-    /// The TUI: `/login`, `/model`.
-    interactive,
-    /// `-p`: the command the user ran (`app/invocation.zig`), for `<command> login`.
-    print: []const u8,
-};
-
-/// The provider the failed request went to.
-pub const Route = union(enum) {
-    metask,
-    provider: Provider,
-
-    pub const Provider = struct {
-        /// `ProviderProfile.display_name`.
-        name: []const u8,
-        /// The canonical variable its key is read from; null when the profile
-        /// declares none.
-        key_variable: ?[]const u8,
-        /// The provider id `/login <id>` signs in with, for a provider one
-        /// signs in to on its own site; null for every other.
-        sign_in: ?[]const u8 = null,
-        /// That sign-in hands back a key of the user's own account
-        /// (`ProviderProfile.key_grant`: OpenRouter), refused like any key;
-        /// false for an OAuth sign-in with no key (`chatgpt-codex`).
-        key_grant: bool = false,
-    };
-};
-
-/// Why a retry cannot help.
-pub const Situation = enum {
-    /// HTTP 401 or 403: the sign-in or the key was not accepted.
-    credential_rejected,
-    /// HTTP 402, or an upstream code that says the balance or quota is gone.
-    balance_exhausted,
-    /// `account_suspended`: the account behind the credential is suspended.
-    account_suspended,
-    /// The plan's usage window is used up until it resets.
-    usage_limit,
-    /// The plan does not include the service.
-    plan_excludes,
-};
-
-/// The upstream codes that mean no balance or quota is left, whatever the
-/// status says.
-const balance_codes = [_][]const u8{ "insufficient_balance", "insufficient_quota", "key_quota_exhausted" };
-
-/// The situation `category` and the upstream `code` describe; null for every
-/// other failure. A code that names the balance outranks the status.
-pub fn situation(category: model_error.Category, code: ?[]const u8) ?Situation {
-    if (code) |value| {
-        // A suspended account is refused like a bad credential (403), but
-        // a new sign-in or key cannot cure it: the code outranks the status.
-        if (std.mem.eql(u8, value, "account_suspended")) return .account_suspended;
-        for (balance_codes) |known| {
-            if (std.mem.eql(u8, value, known)) return .balance_exhausted;
-        }
-        // A plan's usage window, used up or never included: waiting seconds
-        // or a new sign-in does not change it.
-        if (std.mem.eql(u8, value, "usage_limit_reached")) return .usage_limit;
-        if (std.mem.eql(u8, value, "usage_not_included")) return .plan_excludes;
-    }
-    return switch (category) {
-        .payment_required => .balance_exhausted,
-        .authentication, .permission => .credential_rejected,
-        .not_found,
-        .invalid_request,
-        .context_window,
-        .rate_limited,
-        .overloaded,
-        .server_error,
-        .timeout,
-        .connection,
-        .stream_interrupted,
-        .output_limit,
-        .unknown,
-        => null,
-    };
-}
-
-pub const Input = struct {
-    category: model_error.Category,
-    /// The upstream code `model_error` parsed, if any.
-    code: ?[]const u8 = null,
-    route: Route,
-    /// This install's `<state root>/.env`; empty when it has no state root.
-    env_path: []const u8 = "",
-    surface: Surface,
-    /// How long until the request can succeed, when the failure said
-    /// (`model_error.Detail.retry_after_ms`).
-    retry_after_ms: ?u64 = null,
-};
-
-/// The line that says what to do next, owned by the caller, or null to keep
-/// the advice the caller had.
-pub fn render(allocator: std.mem.Allocator, input: Input) error{OutOfMemory}!?[]u8 {
-    const which = situation(input.category, input.code) orelse return null;
-    const switch_provider = switch (input.surface) {
-        .interactive => "/model",
-        .print => "--provider",
-    };
-    return switch (which) {
-        .credential_rejected => switch (input.route) {
-            .metask => switch (input.surface) {
-                .interactive => try allocator.dupe(u8, "Your Metask sign-in is no longer valid. Sign in again: /login"),
-                .print => |command| try std.fmt.allocPrint(allocator, "Your Metask sign-in is no longer valid. Sign in again: {s} login", .{command}),
-            },
-            .provider => |provider| rejected: {
-                const id = provider.sign_in orelse break :rejected try keyRejected(allocator, provider, input.env_path);
-                // The sign-in created a key, which the provider refuses like
-                // any key.
-                if (provider.key_grant) break :rejected switch (input.category) {
-                    // A 403 there is a spent limit, a guardrail or a refusal,
-                    // and the provider's own message says which: a new key
-                    // would not change it.
-                    .permission => null,
-                    else => switch (input.surface) {
-                        .interactive => try std.fmt.allocPrint(allocator, "{s} no longer accepts this key. Sign in again: /login {s}", .{ provider.name, id }),
-                        .print => |command| try std.fmt.allocPrint(allocator, "{s} no longer accepts this key. Sign in again: {s} login --provider {s}", .{ provider.name, command, id }),
-                    },
-                };
-                break :rejected switch (input.surface) {
-                    .interactive => try std.fmt.allocPrint(allocator, "Your {s} sign-in is no longer valid. Sign in again: /login {s}", .{ provider.name, id }),
-                    .print => |command| try std.fmt.allocPrint(allocator, "Your {s} sign-in is no longer valid. Sign in again: {s} login --provider {s}", .{ provider.name, command, id }),
-                };
-            },
-        },
-        .usage_limit => blk: {
-            const name = routeName(input.route);
-            const wait_ms = input.retry_after_ms orelse
-                break :blk try std.fmt.allocPrint(allocator, "{s} reports the plan's usage limit is reached. Wait for it to reset, or switch provider: {s}", .{ name, switch_provider });
-            var wait_buffer: [64]u8 = undefined;
-            const wait = codex_usage.waitText(&wait_buffer, wait_ms / std.time.ms_per_s);
-            break :blk try std.fmt.allocPrint(allocator, "{s} reports the plan's usage limit is reached; it resets {s}. Wait until then, or switch provider: {s}", .{ name, wait, switch_provider });
-        },
-        .plan_excludes => try std.fmt.allocPrint(allocator, "{s} reports that the plan does not include it. Switch provider: {s}", .{ routeName(input.route), switch_provider }),
-        .balance_exhausted => switch (input.route) {
-            .metask => try std.fmt.allocPrint(allocator, "Your Metask balance has run out. Top up your Metask account, or switch provider: {s}", .{switch_provider}),
-            .provider => |provider| try std.fmt.allocPrint(allocator, "{s} reports no balance or quota left. Top up with {s}, or switch provider: {s}", .{ provider.name, provider.name, switch_provider }),
-        },
-        .account_suspended => switch (input.route) {
-            .metask => try std.fmt.allocPrint(allocator, "Your Metask account is suspended. See to it at {s}, or switch provider: {s}", .{ auth.METASK_SITE_URL, switch_provider }),
-            .provider => |provider| try std.fmt.allocPrint(allocator, "{s} reports the account is suspended. See to it with {s}, or switch provider: {s}", .{ provider.name, provider.name, switch_provider }),
-        },
-    };
-}
-
-fn routeName(route: Route) []const u8 {
-    return switch (route) {
-        .metask => "Metask",
-        .provider => |provider| provider.name,
-    };
-}
-
-/// Where the rejected key is read from: the provider's variable, in this
-/// install's `.env` or the shell. Without a state root there is no `.env`;
-/// without a variable there is no name to give.
-fn keyRejected(allocator: std.mem.Allocator, provider: Route.Provider, env_path: []const u8) error{OutOfMemory}![]u8 {
-    const variable = provider.key_variable orelse
-        return std.fmt.allocPrint(allocator, "{s} rejected the API key. Check the key configured for it, then restart.", .{provider.name});
-    if (env_path.len == 0)
-        return std.fmt.allocPrint(allocator, "{s} rejected the API key. Check {s} in your shell, then restart.", .{ provider.name, variable });
-    return std.fmt.allocPrint(allocator, "{s} rejected the API key. Check {s} in {s} or your shell, then restart.", .{ provider.name, variable, env_path });
-}
-
-/// Whether `failure` is one `render` speaks for, from the failure alone: a
-/// caller can skip gathering the rest when it is not.
-pub fn applies(failure: *const model_error.Detail) bool {
-    const view = failure.view();
-    return situation(view.category, view.code) != null;
-}
-
-/// The line for `failure`, the model failure a Run of `app` just stopped on,
-/// or null to keep the caller's advice. The caller owns it. May build the
-/// session's provider host to name the route.
-pub fn forFailure(
-    allocator: std.mem.Allocator,
-    app: *app_mod.App,
-    failure: *const model_error.Detail,
-    surface: Surface,
-) error{OutOfMemory}!?[]u8 {
-    if (!applies(failure)) return null;
-    const route = routeOf(app) orelse return null;
-    const state_root = app.stateRoot();
-    // `<state root>/.env` as the file's own reader names it (state_env.load).
-    const env_path = if (state_root.len == 0) "" else try std.fs.path.join(allocator, &.{ state_root, state_env.file_name });
-    defer if (env_path.len > 0) allocator.free(env_path);
-    const view = failure.view();
-    return render(allocator, .{
-        .category = view.category,
-        .code = view.code,
-        .route = route,
-        .env_path = env_path,
-        .surface = surface,
-        .retry_after_ms = view.retry_after_ms,
-    });
-}
+const shared = @import("metacodes-base").next_step;
+const Route = shared.Route;
 
 /// The provider this session's requests go to: the route the kernel has in
 /// force (a `--provider` start, a stored default, a `/model` pick), else the
@@ -291,6 +58,35 @@ fn keyVariable(profile: profile_mod.ProviderProfile) ?[]const u8 {
 // ── tests ────────────────────────────────────────────────────────────────────
 
 const testing = std.testing;
+
+const Surface = shared.Surface;
+const Situation = shared.Situation;
+
+fn situation(category: model_error.Category, code: ?[]const u8) ?Situation {
+    return shared.situation(category, code);
+}
+
+const Input = struct {
+    category: model_error.Category,
+    /// The upstream code `model_error` parsed, if any.
+    code: ?[]const u8 = null,
+    route: Route,
+    /// This install's `<state root>/.env`; empty when it has no state root.
+    env_path: []const u8 = "",
+    surface: Surface,
+    /// How long until the request can succeed, when the failure said
+    /// (`model_error.Detail.retry_after_ms`).
+    retry_after_ms: ?u64 = null,
+};
+
+fn render(allocator: std.mem.Allocator, input: Input) !?[]u8 {
+    const advice = shared.Advice.fromFailure(input) orelse return null;
+    return advice.render(allocator, .{
+        .route = input.route,
+        .env_path = input.env_path,
+        .metask_site_url = auth.METASK_SITE_URL,
+    }, input.surface);
+}
 
 const deepseek: Route = .{ .provider = .{ .name = "DeepSeek", .key_variable = "DEEPSEEK_API_KEY" } };
 const state_env_path = "/home/u/.local/opt/metacodes/state/.env";

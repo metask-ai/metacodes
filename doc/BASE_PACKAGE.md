@@ -50,6 +50,20 @@ and permission strings alive too. Serialize recording and budget checks
 across overlapping runs. Flush and release each recorder before releasing
 the configuration, which closes the output file.
 
+The interactive CLI and the headless runner use `next_step.Advice.fromFailure`
+with an SDK model error or a native model error view. An upstream failure code
+such as `insufficient_quota` takes priority over the HTTP category. A null
+result keeps the caller's usual guidance and needs no provider lookup.
+For other results, pass the current route, local environment file path and
+Metask site URL to `Advice.render`. It borrows these inputs and returns an
+owned line or null. Use `.interactive` for slash commands and `.print` with
+the invoked launcher name for command-line examples.
+
+The installer writes the launcher with `app.launcher.launcherBody`.
+At startup, `app.invocation.commandName` accepts a launcher name only if the
+script points to this executable. Otherwise it uses a valid command from
+`argv[0]` or the default command. The result borrows its input or is static.
+
 The main build uses the package the same way: the root `build.zig.zon`
 declares it as a path dependency, and `build.zig` takes `metacodes-base`,
 `platform` and the `hl` module the package wired from it (`basePackage`,
@@ -195,5 +209,6 @@ analysis, with the state outside `base` that travels the same way
 - Nothing checks the version bump yet (§3). A check that compares the public
   declarations of the two roots against the base ref would make the rule
   enforceable.
-- The CLI imports base directly, as `metacodes-base` and `platform`; the
-  headless runner still imports it through `metacodes-internal`.
+- The CLI and headless runner import `metacodes-base` directly for launcher
+  detection and failure guidance. The runner still reaches other base
+  facilities through `metacodes-internal`.

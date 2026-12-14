@@ -124,14 +124,7 @@ pub fn summarize(refusal: Refusal, now_unix: i64, offset_minutes: i32, buffer: [
 
 /// `in about 2 h 5 min`, `in about 45 min`, `in under a minute`.
 pub fn waitText(buffer: []u8, seconds: u64) []const u8 {
-    if (seconds < 60) return "in under a minute";
-    // Rounded up; `(seconds + 59) / 60` would overflow near the u64 limit.
-    const minutes = seconds / 60 + @intFromBool(seconds % 60 != 0);
-    if (minutes < 60) return std.fmt.bufPrint(buffer, "in about {d} min", .{minutes}) catch "later";
-    const hours = minutes / 60;
-    const rest = minutes % 60;
-    if (rest == 0) return std.fmt.bufPrint(buffer, "in about {d} h", .{hours}) catch "later";
-    return std.fmt.bufPrint(buffer, "in about {d} h {d} min", .{ hours, rest }) catch "later";
+    return @import("metacodes-base").util.usage.waitText(buffer, seconds);
 }
 
 fn stringField(object: std.json.ObjectMap, name: []const u8) ?[]const u8 {

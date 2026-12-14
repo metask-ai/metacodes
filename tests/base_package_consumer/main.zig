@@ -28,6 +28,10 @@ pub fn main(init: std.process.Init) !void {
     }
     if (std.mem.indexOf(u8, buf[0..len], message) == null) return error.LogLineMissing;
 
+    const advice: base.next_step.Advice = .{ .reason = .usage_limit, .forbidden = false, .retry_after_ms = 61000 };
+    const line = try advice.render(arena, .{ .route = .metask, .env_path = "", .metask_site_url = "" }, .interactive) orelse return error.MissingNextStep;
+    if (std.mem.indexOf(u8, line, "in about 2 min") == null) return error.MissingResetTime;
+
     var highlights = try base.highlight.hl_adapter.highlightFileByName(arena, "pub const answer = 42;\n", "zig");
     defer highlights.deinit();
     if (highlights.spansForLine(1).len == 0) return error.HighlightSpansMissing;

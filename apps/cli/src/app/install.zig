@@ -32,7 +32,7 @@ const is_windows = builtin.os.tag == .windows;
 const state_root = @import("metacodes-base").util.state_root;
 const util_fs = @import("metacodes-base").util.fs;
 const release_source = @import("release_source.zig");
-const launcher_script = @import("metacodes-runner").app.launcher;
+const launcher_script = @import("metacodes-base").app.launcher;
 pub const launcherTarget = launcher_script.launcherTarget;
 pub const launcherBody = launcher_script.launcherBody;
 pub const UpdateSource = release_source.UpdateSource;

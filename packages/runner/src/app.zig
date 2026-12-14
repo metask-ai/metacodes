@@ -6,6 +6,7 @@
 //! M1.5 起加入 AbortSignal + SIGINT 绑定。signal handler 只做 atomic store，async-signal-safe。
 
 const std = @import("std");
+const next_step = @import("metacodes-base").next_step;
 const pfs = @import("metacodes-internal").platform.fs;
 const platform_signal = @import("metacodes-internal").platform.signal;
 const platform_paths = @import("metacodes-internal").platform.paths;
@@ -289,7 +290,7 @@ fn installCliProcessError(
 pub const McpSessionEntry = @import("metacodes-internal").core.mcp_session.McpSessionEntry;
 
 /// The name a message uses when nothing better is known.
-pub const default_command = "metacodes";
+pub const default_command = @import("metacodes-base").app.invocation.default_command;
 
 /// `App.api_key_catalog_load`.
 pub const ApiKeyCatalogLoad = union(enum) {
@@ -1731,6 +1732,15 @@ pub const App = struct {
         if (tokens >= 1_000_000) return std.fmt.bufPrint(buf, "{d:.1}M", .{@as(f64, @floatFromInt(tokens)) / 1_000_000.0}) catch "?";
         if (tokens >= 1_000) return std.fmt.bufPrint(buf, "{d:.1}K", .{@as(f64, @floatFromInt(tokens)) / 1_000.0}) catch "?";
         return std.fmt.bufPrint(buf, "{d}", .{tokens}) catch "?";
+    }
+
+    pub fn nextStepFor(app: *App, arena: std.mem.Allocator, advice: next_step.Advice, surface: next_step.Surface) !?[]u8 {
+        const route = @import("next_step.zig").routeOf(app) orelse return null;
+        return advice.render(arena, .{
+            .route = route,
+            .env_path = (try app.credentialGuide(arena)).path,
+            .metask_site_url = @import("metacodes-internal").core.auth.METASK_SITE_URL,
+        }, surface);
     }
 
     pub const CredentialGuide = struct {

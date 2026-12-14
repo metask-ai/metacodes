@@ -9,7 +9,7 @@ const openrouter_login = @import("metacodes-internal").api.openrouter_login;
 const openrouter_catalog = @import("metacodes-internal").api.openrouter_catalog;
 const provider_oauth_mod = @import("metacodes-internal").provider.oauth;
 const provider_ids_mod = @import("metacodes-internal").provider.ids;
-const invocation = @import("app/invocation.zig");
+const invocation = @import("metacodes-base").app.invocation;
 const app_state_env = @import("app/state_env.zig");
 const state_env_mod = app_state_env;
 const app_route_state = @import("app/route_state.zig");
@@ -46,7 +46,7 @@ const platform_fs = @import("metacodes-internal").platform.fs;
 const abort = @import("metacodes-internal").util.abort;
 const tool_result_metrics = @import("metacodes-internal").core.tool_result_metrics;
 const transcript = @import("metacodes-internal").core.transcript;
-const repl_next_step = @import("next_step.zig");
+const next_step = @import("metacodes-base").next_step;
 const teamwork_command = @import("metacodes-internal").teamwork.command;
 const teamwork_mcp_server = @import("metacodes-internal").teamwork.mcp_server;
 const permission = @import("metacodes-internal").permission_root;
@@ -1187,8 +1187,8 @@ pub const TeammateHost = struct {
 /// this install's command for `/login` and `--provider` for `/model`
 /// (next_step.zig). Nothing for any other failure; the exit code stays.
 fn printNextStep(app: *app_mod.App, allocator: std.mem.Allocator, failure: *const api_model_error.Detail) void {
-    if (!repl_next_step.applies(failure)) return;
-    const line = (repl_next_step.forFailure(allocator, app, failure, .{ .print = invokedCommand(allocator) }) catch return) orelse return;
+    const advice = next_step.Advice.fromFailure(failure.view()) orelse return;
+    const line = (app.nextStepFor(allocator, advice, .{ .print = invokedCommand(allocator) }) catch return) orelse return;
     std.debug.print("{s}\n", .{line});
 }
 
