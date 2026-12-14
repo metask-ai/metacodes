@@ -978,7 +978,7 @@ fn abiEdit(abi: *WebAbi, wb: *WebBackend, allocator: std.mem.Allocator, args: []
         wb.journalHost(.{ .command_result = .{ .command = "edit", .ok = false, .error_name = @errorName(err), .message = session_service_mod.editRefusal(err) } });
         return;
     };
-    const position = edit.position.ordinal();
+    const position = edit.position;
     const existing = abi.session.message_count;
     if (position > existing + batch.inputs.items.len) {
         wb.journalHost(.{ .command_result = .{ .command = "edit", .ok = false, .error_name = "PositionOutOfRange", .message = session_service_mod.editRefusal(error.PositionOutOfRange) } });

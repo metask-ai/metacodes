@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const headless = @import("metacodes-runner").headless;
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
@@ -217,13 +218,13 @@ test "L2 a server in ~/.metacode/config.toml starts with the session, is reporte
         try std.testing.expectEqual(core.mcp_config.Origin.metacode_user, status.origin);
         try std.testing.expectEqual(.needs_auth, status.state);
 
-        const notice = (try cc.repl_headless.mcpUnavailableNotice(a, app.mcp_unavailable)).?;
+        const notice = (try headless.mcpUnavailableNotice(a, app.mcp_unavailable)).?;
         defer a.free(notice);
         try std.testing.expect(std.mem.startsWith(u8, notice, "warning: MCP server 'locked' did not connect: the server requires authorization"));
         try std.testing.expect(std.mem.indexOf(u8, notice, REMEDY) != null);
 
         var usage: cc.app_module.UsageTotals = .{};
-        const line = try cc.repl_headless.buildResultLine(a, "done", "final", null, null, app.mcp_unavailable, .{ .stop_reason = .end_turn, .turns = 1, .tool_calls = 0 }, &usage, "m");
+        const line = try headless.buildResultLine(a, "done", "final", null, null, app.mcp_unavailable, .{ .stop_reason = .end_turn, .turns = 1, .tool_calls = 0 }, &usage, "m");
         defer a.free(line);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, std.mem.trimEnd(u8, line, "\n"), .{});
         defer parsed.deinit();
@@ -244,7 +245,7 @@ test "L2 a server in ~/.metacode/config.toml starts with the session, is reporte
         defer app.deinit();
         try std.testing.expectEqual(@as(usize, 0), app.mcp_report.servers.len);
         try std.testing.expectEqual(@as(usize, 0), app.mcp_unavailable.len);
-        try std.testing.expect((try cc.repl_headless.mcpUnavailableNotice(a, app.mcp_unavailable)) == null);
+        try std.testing.expect((try headless.mcpUnavailableNotice(a, app.mcp_unavailable)) == null);
     }
 }
 

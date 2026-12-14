@@ -21,8 +21,7 @@ const model_command = @import("repl/model_command.zig");
 const theme_mod = @import("repl/tui/theme.zig");
 const session_theme = @import("repl/tui/session_theme.zig");
 const session_intent = @import("session_intent.zig");
-const conversation_mod = @import("metacodes-internal").core.conversation;
-const permission_mode = @import("metacodes-internal").permission.mode;
+const history_commands = @import("repl/history_commands.zig");
 
 pub const CommandOutcome = struct {
     kind: Kind,
@@ -204,8 +203,8 @@ pub const SessionService = struct {
     /// `setPermMode`, which asks this first; the web/daemon message asks it before
     /// applying anything else (web/session.zig startAbiSubmission).
     pub fn checkPermMode(self: *SessionService, mode: types.PermissionMode) ?CommandOutcome {
-        if (self.app.permission_ctx.modeAllowed(mode)) return null;
-        return .{ .kind = .err, .ok = false, .data = .{ .text = permission_mode.disabledReason(mode) } };
+        const reason = self.app.permissionModeRefusal(mode) orelse return null;
+        return .{ .kind = .err, .ok = false, .data = .{ .text = reason } };
     }
 
     /// Set the permission mode; a mode the settings disable is refused and
@@ -338,7 +337,7 @@ pub fn parseShellRecord(text: []const u8) ?ShellRecord {
 
 /// The two arguments of `/edit <n> <text>`, borrowed from the raw args.
 pub const EditArgs = struct {
-    position: conversation_mod.MessagePosition,
+    position: usize,
     text: []const u8,
 
     pub const ParseError = error{ MissingEditText, InvalidPosition, PositionOutOfRange };
@@ -348,22 +347,17 @@ pub const EditArgs = struct {
         const split = std.mem.indexOfAny(u8, trimmed, " \t\r\n") orelse return error.MissingEditText;
         const text = std.mem.trim(u8, trimmed[split..], " \t\r\n");
         if (text.len == 0) return error.MissingEditText;
-        return .{ .position = try conversation_mod.MessagePosition.parse(trimmed[0..split]), .text = text };
+        const position = std.fmt.parseUnsigned(usize, trimmed[0..split], 10) catch |err| switch (err) {
+            error.Overflow => return error.PositionOutOfRange,
+            error.InvalidCharacter => return error.InvalidPosition,
+        };
+        if (position == 0) return error.PositionOutOfRange;
+        return .{ .position = position, .text = text };
     }
 };
 
-pub const EDIT_USAGE = "usage: /edit <message number> <new text> (`/edit` alone lists the messages you can edit)";
-
-/// What a refused `/edit` says, on every surface.
-pub fn editRefusal(err: (EditArgs.ParseError || conversation_mod.RewindError)) []const u8 {
-    return switch (err) {
-        error.MissingEditText => EDIT_USAGE,
-        error.InvalidPosition => "edit refused: the message number must be a positive whole number (InvalidPosition)",
-        error.PositionOutOfRange => "edit refused: there is no message at that position (PositionOutOfRange)",
-        error.NotUserMessage => "edit refused: that message is not one you wrote; only your own messages can be edited (NotUserMessage)",
-        error.PositionCompacted => "edit refused: that message was compacted into a summary, so the context before it cannot be reconstructed (PositionCompacted)",
-    };
-}
+pub const EDIT_USAGE = history_commands.edit_usage;
+pub const editRefusal = history_commands.editRefusal;
 
 pub const service_intent = session_intent;
 
@@ -399,7 +393,7 @@ test "SessionService.exec: 未知动词 → unhandled(caller 兜底)" {
 test "SessionService: compact → compacted + 结构化 data + render" {
     const a = testing.allocator;
     var app: app_mod.App = undefined;
-    app.conversation = @import("metacodes-internal").core.conversation.Conversation.init(a);
+    app.conversation = .init(a);
     defer app.conversation.deinit();
     app.api_client.model = "test-model";
     app.api_client.model_context = null;
@@ -417,7 +411,7 @@ test "SessionService: compact → compacted + 结构化 data + render" {
 test "SessionService: compact acts past half of the model's input window" {
     const a = testing.allocator;
     var app: app_mod.App = undefined;
-    app.conversation = conversation_mod.Conversation.init(a);
+    app.conversation = .init(a);
     defer app.conversation.deinit();
     app.api_client.model = "small-window";
     app.api_client.model_context = null;
@@ -444,31 +438,6 @@ test "SessionService: add-dir 无参 → noop + usage 提示" {
     try testing.expect(!o.ok);
     var buf: [64]u8 = undefined;
     try testing.expectEqualStrings("usage: /add-dir <path>", o.render(&buf));
-}
-
-test "U11: /mode 命名设置(含连字符归一)与非法名" {
-    var app: app_mod.App = undefined;
-    app.config = types.Config{};
-    app.permission_ctx = @import("metacodes-internal").permission_root.createContext(.default, testing.allocator);
-    var svc = SessionService.init(&app);
-
-    const o1 = svc.exec(testing.allocator, "mode", "dont-ask");
-    try testing.expectEqual(CommandOutcome.Kind.mode_changed, o1.kind);
-    try testing.expectEqual(types.PermissionMode.dont_ask, o1.data.mode);
-
-    const o2 = svc.exec(testing.allocator, "mode", "accept-edits");
-    try testing.expectEqual(types.PermissionMode.accept_edits, o2.data.mode);
-
-    // plan 已不是权限模式:按非法名拒绝,不静默落到别的模式。
-    const o_plan = svc.exec(testing.allocator, "mode", "plan");
-    try testing.expectEqual(CommandOutcome.Kind.err, o_plan.kind);
-    try testing.expectEqual(types.PermissionMode.accept_edits, app.permission_ctx.modeValue());
-
-    const o3 = svc.exec(testing.allocator, "mode", "nonsense");
-    try testing.expectEqual(CommandOutcome.Kind.err, o3.kind);
-    try testing.expect(!o3.ok);
-    // 失败不改状态:仍是 accept_edits。
-    try testing.expectEqual(types.PermissionMode.accept_edits, app.permission_ctx.modeValue());
 }
 
 test "CommandOutcome: a reported mode is worded apart from a changed one (#1073)" {

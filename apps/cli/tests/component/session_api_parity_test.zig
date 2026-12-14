@@ -1,5 +1,6 @@
 const std = @import("std");
 const cc = @import("cc");
+const headless_runner = @import("metacodes-runner").headless;
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const harness = @import("harness");
@@ -313,11 +314,11 @@ test "U11 parity: 过程义务门是宿主契约字段,canonical 不带(delivery
     // carries it; the headless primary run does once the gate is armed.
     app.config.learning_turn = true;
     try std.testing.expect(hosted_run.buildRunOptions(app, null).learning_turn == null);
-    const headless_learning = cc.repl_headless.buildOptions(app, null, null, null, false, null, null, null).learning_turn.?;
+    const headless_learning = headless_runner.buildOptions(app, null, null, null, false, null, null, null).learning_turn.?;
     try std.testing.expectEqual(core.learning_turn.Mode.enforce, headless_learning.mode);
     app.config.check_gate = false;
     app.config.check_gate_observe = false;
-    try std.testing.expect(cc.repl_headless.buildOptions(app, null, null, null, false, null, null, null).learning_turn == null);
+    try std.testing.expect(headless_runner.buildOptions(app, null, null, null, false, null, null, null).learning_turn == null);
     app.config.learning_turn = false;
     // 测试完整性义务同属宿主契约字段:canonical 不带,宏 run 不比对测试、不发记录。
     app.config.test_integrity = true;
@@ -419,7 +420,7 @@ test "L2 goal (issue #277): every CLI Run charges the App's goal and goal.json f
     // REPL, web, daemon and forked Skills build their Options canonically;
     // headless builds its own. Both carry the App's Meter and date announcer.
     const canonical = hosted_run.buildRunOptions(app, null);
-    const headless = cc.repl_headless.buildOptions(app, null, null, null, false, null, null, null);
+    const headless = headless_runner.buildOptions(app, null, null, null, false, null, null, null);
     try std.testing.expect(canonical.hide_deferred_tools);
     try std.testing.expect(headless.hide_deferred_tools);
     try std.testing.expect(canonical.goal_meter == meter);
@@ -451,4 +452,27 @@ test "L2 goal (issue #277): every CLI Run charges the App's goal and goal.json f
     defer loaded.deinit();
     try loaded.loadFromDir(app.sessionDir() orelse return error.NoSessionDir);
     try std.testing.expectEqual(charged, loaded.current.?.tokens_used);
+}
+
+test "U11: /mode 命名设置(含连字符归一)与非法名" {
+    var app: cc.app_module.App = undefined;
+    app.config = core.types_mod.Config{};
+    app.permission_ctx = @import("metacodes-internal").permission_root.createContext(.default, std.testing.allocator);
+    var svc = session_service.SessionService.init(&app);
+
+    const o1 = svc.exec(std.testing.allocator, "mode", "dont-ask");
+    try std.testing.expectEqual(session_service.CommandOutcome.Kind.mode_changed, o1.kind);
+    try std.testing.expectEqual(core.types_mod.PermissionMode.dont_ask, o1.data.mode);
+
+    const o2 = svc.exec(std.testing.allocator, "mode", "accept-edits");
+    try std.testing.expectEqual(core.types_mod.PermissionMode.accept_edits, o2.data.mode);
+
+    const o_plan = svc.exec(std.testing.allocator, "mode", "plan");
+    try std.testing.expectEqual(session_service.CommandOutcome.Kind.err, o_plan.kind);
+    try std.testing.expectEqual(core.types_mod.PermissionMode.accept_edits, app.permission_ctx.modeValue());
+
+    const o3 = svc.exec(std.testing.allocator, "mode", "nonsense");
+    try std.testing.expectEqual(session_service.CommandOutcome.Kind.err, o3.kind);
+    try std.testing.expect(!o3.ok);
+    try std.testing.expectEqual(core.types_mod.PermissionMode.accept_edits, app.permission_ctx.modeValue());
 }

@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const headless = @import("metacodes-runner").headless;
 const core = @import("test_core");
 const pfs = @import("platform").fs;
 const ppaths = @import("platform").paths;
@@ -164,7 +165,7 @@ test "L2 mcp add writes a stdio server a new session connects; every other key s
         if (std.mem.eql(u8, server.name, "gate")) break server;
     } else return error.GateNotReported;
     try testing.expectEqual(.connected, connected.state);
-    try testing.expectEqual(@as(u8, 0), try cc.repl_headless.run(app, sa, "hello", null, false, null));
+    try testing.expectEqual(@as(u8, 0), try headless.run(app, sa, "hello", null, false, null));
     try testing.expect(std.mem.indexOf(u8, srv.lastRequest().?.body(), "mcp__gate__echo") != null);
 
     _ = try home.expectRun(&.{ "add", "gate", "--force", "--env", "MODE=x", "--", "/bin/true" }, 0, &.{ "Replaced MCP server 'gate'", "Checked: could not connect: " }, &.{});

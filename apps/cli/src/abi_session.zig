@@ -678,8 +678,30 @@ pub const Session = struct {
         return self.jsonResponse(gpa, self.api.jobs().listTasks(), "{}");
     }
 
-    pub fn projectDirectory(self: *Session, gpa: std.mem.Allocator) Error![]u8 {
-        const request = try std.json.Stringify.valueAlloc(gpa, .{ .cwd = self.workspace_root }, .{});
+    pub const SavedSessions = struct {
+        sessions: []const Entry,
+
+        pub const Entry = struct {
+            session_id: []const u8,
+            title: []const u8,
+            model: []const u8,
+            message_count: usize,
+        };
+
+        pub fn resolve(self: SavedSessions, query: []const u8) ?[]const u8 {
+            if (query.len == 0) return null;
+            if (std.fmt.parseInt(usize, query, 10) catch null) |n| {
+                if (n >= 1 and n <= self.sessions.len) return self.sessions[n - 1].session_id;
+            }
+            for (self.sessions) |entry| {
+                if (std.mem.startsWith(u8, entry.session_id, query)) return entry.session_id;
+            }
+            return null;
+        }
+    };
+
+    fn queryProject(self: *Session, gpa: std.mem.Allocator, cwd: []const u8, comptime Response: type) Error!std.json.Parsed(Response) {
+        const request = try std.json.Stringify.valueAlloc(gpa, .{ .cwd = cwd }, .{});
         defer gpa.free(request);
         var out = std.mem.zeroes(wire.OwnedBytesV1);
         defer self.api.bufferRelease()(&out);
@@ -688,7 +710,16 @@ pub const Session = struct {
         const status = self.api.transcript().listSessions()(self.runtime, sdk.bytesView(request), &out, &diagnostic);
         if (status != wire.STATUS_OK) return error.Refused;
         const bytes = if (out.ptr) |ptr| ptr[0..@intCast(out.len)] else return error.Refused;
-        var parsed = std.json.parseFromSlice(struct { project_dir: []const u8 }, gpa, bytes, .{ .ignore_unknown_fields = true }) catch return error.Refused;
+        return std.json.parseFromSlice(Response, gpa, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err|
+            if (err == error.OutOfMemory) error.OutOfMemory else error.Refused;
+    }
+
+    pub fn savedSessions(self: *Session, gpa: std.mem.Allocator, cwd: []const u8) Error!std.json.Parsed(SavedSessions) {
+        return self.queryProject(gpa, cwd, SavedSessions);
+    }
+
+    pub fn projectDirectory(self: *Session, gpa: std.mem.Allocator) Error![]u8 {
+        var parsed = try self.queryProject(gpa, self.workspace_root, struct { project_dir: []const u8 });
         defer parsed.deinit();
         return gpa.dupe(u8, parsed.value.project_dir);
     }

@@ -93,10 +93,8 @@ fn panicAfterPendingOutput(msg: []const u8, first_trace_addr: ?usize) noreturn {
     std.debug.defaultPanic(msg, first_trace_addr);
 }
 
-const compact_summary = @import("metacodes-internal").core.compact_summary;
 const util_time = @import("metacodes-base").util.time;
 const platform_fs = @import("platform").fs;
-pub const repl_headless = @import("metacodes-runner").headless;
 pub const repl_loop = @import("repl/loop.zig");
 pub const repl_cmd_output = @import("repl/cmd_output.zig");
 pub const app_module = app_mod;
@@ -156,10 +154,6 @@ pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocato
 /// exists to prevent.
 pub fn applyPersistedGlobalSelection(config: *Config, allocator: std.mem.Allocator) bool {
     return applyStoredDefault(config, allocator, null);
-}
-
-test "compact summary module tests are reachable from root" {
-    try std.testing.expect(compact_summary.defaultSystemPrompt().len > 0);
 }
 
 pub fn main(init: std.process.Init) !void {

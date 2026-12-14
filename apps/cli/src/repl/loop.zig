@@ -27,7 +27,6 @@ const user_echo = @import("user_echo.zig");
 const cmd_output = @import("cmd_output.zig");
 const dialogs = @import("dialogs.zig");
 const multiline_mod = @import("multiline.zig");
-const transcript_mod = @import("metacodes-internal").core.transcript;
 const transcript_viewer = @import("transcript_viewer.zig");
 const picker_host = @import("picker_host.zig");
 const aliases = @import("metacodes-runner").app.aliases;
@@ -5313,7 +5312,7 @@ pub fn writeAgentsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
                 try w.print("    model: {s}\n", .{a.model});
             }
             if (a.permission_mode) |m| {
-                const refused = !app.permission_ctx.modeAllowed(@import("../permission_names.zig").parse(@tagName(m)));
+                const refused = app.permissionModeRefusal(@import("../permission_names.zig").parse(@tagName(m))) != null;
                 try w.print("    permissionMode: {s}{s}\n", .{
                     @tagName(m),
                     if (refused) " \x1b[33m(disabled by settings; runs as default)\x1b[0m" else "",
@@ -5986,13 +5985,14 @@ fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
     };
     defer allocator.free(cwd);
 
-    if (rest.len == 0) {
-        const list = transcript_mod.listSessions(cwd, .{ .path = state_dir }, allocator) catch |err| {
-            cmd_output.print("listSessions failed: {s}\n", .{@errorName(err)});
-            return null;
-        };
-        defer transcript_mod.freeSessionList(list, allocator);
+    var saved = frontend.session().savedSessions(allocator, cwd) catch |err| {
+        cmd_output.print("listSessions failed: {s}\n", .{@errorName(err)});
+        return null;
+    };
+    defer saved.deinit();
 
+    if (rest.len == 0) {
+        const list = saved.value.sessions;
         if (list.len == 0) {
             cmd_output.print("No previous sessions in this project.\n", .{});
             return null;
@@ -6002,36 +6002,13 @@ fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
         cmd_output.print("Recent sessions (most recent first):\n", .{});
         for (list[0..show], 0..) |e, i| {
             const title = if (e.title.len == 0) "(no title)" else e.title;
-            cmd_output.print("  \x1b[36m{d})\x1b[0m \x1b[90m{s}\x1b[0m  {s}  ({d} msgs, model={s})\n", .{ i + 1, e.id, title, e.message_count, e.model });
+            cmd_output.print("  \x1b[36m{d})\x1b[0m \x1b[90m{s}\x1b[0m  {s}  ({d} msgs, model={s})\n", .{ i + 1, e.session_id, title, e.message_count, e.model });
         }
         cmd_output.print("\nUse /resume <id> (or /resume <N>) to load a session.\n", .{});
         return null;
     }
 
-    // rest 是 session id 或纯数字（对应列表位置 1..N）
-    const list = transcript_mod.listSessions(cwd, .{ .path = state_dir }, allocator) catch |err| {
-        cmd_output.print("listSessions failed: {s}\n", .{@errorName(err)});
-        return null;
-    };
-    defer transcript_mod.freeSessionList(list, allocator);
-
-    var target_path: ?[]const u8 = null;
-    var target_id: ?[]const u8 = null; // 会话身份:resume 后须切 app.session_id(路由键,#16)
-    // 先尝试解析成数字
-    if (std.fmt.parseInt(usize, rest, 10) catch null) |n| {
-        if (n >= 1 and n <= list.len) {
-            target_path = list[n - 1].path;
-            target_id = list[n - 1].id;
-        }
-    }
-    if (target_path == null) {
-        // 按 id 精确匹配 / 前缀匹配(与 `--resume <id>` 同一规则)
-        if (transcript_mod.findSession(list, rest)) |e| {
-            target_path = e.path;
-            target_id = e.id;
-        }
-    }
-    const path = target_path orelse {
+    const target_id = saved.value.resolve(rest) orelse {
         cmd_output.print("No session matching '{s}'\n", .{rest});
         return null;
     };
@@ -6040,12 +6017,11 @@ fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
     // state. A hand-created/legacy directory with a malformed id must never
     // leave the writer pointed at one session while routing/permissions still
     // use another.
-    const target_sid = @import("metacodes-base").util.session_id.SessionId.fromSlice(target_id orelse "") orelse {
+    const target_sid = @import("metacodes-base").util.session_id.SessionId.fromSlice(target_id) orelse {
         cmd_output.print("load failed: invalid session id (session state unchanged)\n", .{});
         return null;
     };
 
-    _ = path;
     const config = start.config(app, .{ .saved = target_sid.asSlice() }) catch {
         cmd_output.print("load failed: this route's authentication setting is too long to pass to the session (session state unchanged)\n", .{});
         return null;

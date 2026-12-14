@@ -153,3 +153,7 @@ test "model switch compaction: a settled switch is not measured against by the n
     try fx.app.switchModel(MIDDLE);
     try std.testing.expect(fx.app.pendingModelSwitchCompact() == null);
 }
+
+test "compact summary has a default system prompt" {
+    try std.testing.expect(@import("metacodes-internal").core.compact_summary.defaultSystemPrompt().len > 0);
+}
