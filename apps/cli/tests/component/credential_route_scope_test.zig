@@ -854,8 +854,9 @@ fn expectCurrentRoute(app: *App, offer: core.provider_ids.OfferId) !void {
     var listing = try app.listModelOffers();
     defer listing.deinit(app.allocator);
     try std.testing.expect(listing.current.?.eql(offer));
-    try app.refreshModelListing();
-    try std.testing.expect(app.model_listing.current.?.eql(offer));
+    var snapshot = try cc.repl_picker_host.liveSnapshot(app, std.testing.allocator);
+    defer snapshot.deinit();
+    try std.testing.expectEqualStrings(&offer.render(), snapshot.current.?.slice());
 }
 
 test "L2 credential scope: a pick for every future session is this session's current route too, over the route it started on" {

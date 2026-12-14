@@ -1339,6 +1339,13 @@ terminal uses. `picker_host.zig` copies the active session's listing before
 taking the frame lock, then swaps the complete snapshot into the picker.
 The snapshot owns its display strings and control vocabularies. A catalog
 refresh cannot change the account or option shown in an older frame.
+The terminal requests a fresh listing on open and at the input handoff.
+A completed account, Metask sign-in or OpenRouter model fetch updates an
+open picker before redraw, preserving its filter. With the picker closed,
+the live catalog alone takes the update. The runner retains no display page.
+The `/models` account menu belongs to one input phase. Its reasoning choice
+travels with the submitted `/model use` command and applies only after a
+successful switch, including a model known only to the session's proxy.
 The picker and `/model use` submit the opaque offer ID, revision, chosen
 scope and explicit option values to the live session for validation.
 `zig build test:picker` compiles the picker and view with only the platform

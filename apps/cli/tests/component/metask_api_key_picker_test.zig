@@ -149,14 +149,14 @@ fn headerValue(captured: harness.CapturedRequest, name: []const u8) ?[]const u8 
 
 /// The Metask offers a freshly refreshed picker snapshot holds, by wire model id.
 fn metaskOffers(app: *App, buffer: [][]const u8) ![][]const u8 {
-    try app.refreshModelListing();
-    return snapshotMetaskOffers(app, buffer);
+    var listing = try app.listModelOffers();
+    defer listing.deinit(app.allocator);
+    return metaskIds(listing.page.items, buffer);
 }
 
-/// The Metask offers the picker snapshot holds right now, without refreshing it.
-fn snapshotMetaskOffers(app: *App, buffer: [][]const u8) [][]const u8 {
+fn metaskIds(offers: anytype, buffer: [][]const u8) [][]const u8 {
     var len: usize = 0;
-    for (app.model_listing.page.items) |offer| {
+    for (offers) |offer| {
         if (!offer.provider_id.eqlText("metask")) continue;
         buffer[len] = offer.request_model_id;
         len += 1;
@@ -170,9 +170,11 @@ fn containsModel(models: []const []const u8, wanted: []const u8) bool {
 }
 
 /// The wire model id of the offer the picker marks current, if any.
-fn currentModel(app: *App) ?[]const u8 {
-    const current = app.model_listing.current orelse return null;
-    for (app.model_listing.page.items) |offer| {
+fn currentModel(app: *App) !?[]const u8 {
+    var listing = try app.listModelOffers();
+    defer listing.deinit(app.allocator);
+    const current = listing.current orelse return null;
+    for (listing.page.items) |offer| {
         if (offer.offer_id.eql(current)) return offer.request_model_id;
     }
     return null;
@@ -232,14 +234,16 @@ test "L2 metask api-key route: the picker offers the gateway's models at the ses
     try std.testing.expectEqual(@as(usize, 2), models.len);
     try std.testing.expect(containsModel(models, "glm-5.3-flash"));
     try std.testing.expect(containsModel(models, "kimi-k3"));
-    for (app.model_listing.page.items) |offer| {
+    var listing = try app.listModelOffers();
+    defer listing.deinit(app.allocator);
+    for (listing.page.items) |offer| {
         if (!offer.provider_id.eqlText("metask")) continue;
         // The endpoint the session already talks to, on its one wire.
         try std.testing.expectEqualStrings(messages_url, offer.endpoint_ref);
         try std.testing.expectEqualStrings("anthropic_messages", offer.protocol);
     }
     // The model the session runs is the marked one.
-    try std.testing.expectEqualStrings("glm-5.3-flash", currentModel(app).?);
+    try std.testing.expectEqualStrings("glm-5.3-flash", (try currentModel(app)).?);
 
     // Drive the picker the way the keyboard does: type the model, Enter.
     var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
@@ -385,6 +389,13 @@ test "L2 metask api-key route: a /models key switch replaces the inventory and i
     var buffer: [64][]const u8 = undefined;
     try std.testing.expect(containsModel(try metaskOffers(app, &buffer), "kimi-k3"));
 
+    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
+    defer ui.picker.deinit();
+    ui.enter(.{ .input = .{ .slash_catalog = .builtin } });
+    cc.repl_picker_host.open(app, &ui, .unguarded);
+    cc.repl_picker_host.onPaste(&ui, "dev-model", .unguarded);
+    try std.testing.expect(ui.picker.focusedOffer() == null);
+
     // Opening the `/models` key menu loads the account's keys, off the input thread.
     app.ensureApiKeyCatalog();
     try std.testing.expect(app.apiKeyCatalogLoading());
@@ -395,13 +406,20 @@ test "L2 metask api-key route: a /models key switch replaces the inventory and i
     }
     // The host already exists, so the re-probe has to reach it directly.
     try app.selectApiKeyForModels(dev_index.?);
-    try waitUntil(app, App.takeModelsRefresh);
+    var waited: u32 = 0;
+    while (app.modelsRefreshRunning()) : (waited += 5) {
+        if (waited > 20_000) return error.WaitTimedOut;
+        std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(cc.repl_picker_host.pollCatalogs(app, &ui, .unguarded));
+    try std.testing.expectEqualStrings("dev-model", ui.picker.filter());
     try std.testing.expect(std.mem.startsWith(u8, requestLine(server.requestAt(1).?), "GET /api/v1/keys?"));
     try std.testing.expectEqualStrings("GET /v1/models HTTP/1.1", requestLine(server.requestAt(2).?));
     try std.testing.expectEqualStrings("Bearer " ++ KEY_DEV, headerValue(server.requestAt(2).?, "authorization").?);
 
     // A picker left open sees the new list without being reopened.
-    const models = snapshotMetaskOffers(app, &buffer);
+    try std.testing.expectEqualStrings("dev-model", (ui.picker.focusedOffer() orelse return error.StalePicker).request_model_id);
+    const models = metaskIds(ui.picker.snapshot.offers, &buffer);
     try std.testing.expectEqual(@as(usize, 1), models.len);
     try std.testing.expectEqualStrings("dev-model", models[0]);
 
@@ -468,10 +486,13 @@ test "L2 metask api-key route: a warm start offers the cached gateway models, an
 
     // The stored copy is the inventory before any request has returned.
     var buffer: [64][]const u8 = undefined;
-    const warm = try metaskOffers(app, &buffer);
+    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
+    defer ui.picker.deinit();
+    cc.repl_picker_host.open(app, &ui, .unguarded);
+    const warm = metaskIds(ui.picker.snapshot.offers, &buffer);
     try std.testing.expectEqual(@as(usize, 2), warm.len);
     try std.testing.expect(containsModel(warm, "kimi-k3"));
-    try std.testing.expectEqualStrings("glm-5.3-flash", currentModel(app).?);
+    try std.testing.expectEqualStrings("glm-5.3-flash", (try currentModel(app)).?);
 
     const refresh = app.models_refresh orelse return error.NoRefresh;
     var waited_ms: u32 = 0;
@@ -483,7 +504,8 @@ test "L2 metask api-key route: a warm start offers the cached gateway models, an
 
     // Adopted at the REPL's idle point, it reaches a picker left open.
     app.adoptModelCatalogRefresh();
-    const refreshed = snapshotMetaskOffers(app, &buffer);
+    cc.repl_picker_host.keep(app, &ui, .unguarded);
+    const refreshed = metaskIds(ui.picker.snapshot.offers, &buffer);
     try std.testing.expectEqual(@as(usize, 1), refreshed.len);
     try std.testing.expectEqualStrings("dev-model", refreshed[0]);
 }
@@ -509,7 +531,7 @@ test "L2 metask api-key route: with no gateway answer the compiled inventory sta
     try std.testing.expectEqual(@as(usize, 6), models.len);
     try std.testing.expect(containsModel(models, "claude-opus-4-6"));
     // The default gateway's compiled offer is the route this session runs.
-    try std.testing.expectEqualStrings("claude-sonnet-4-6", currentModel(app).?);
+    try std.testing.expectEqualStrings("claude-sonnet-4-6", (try currentModel(app)).?);
 }
 
 test "L2 metask api-key route: a pick for every future session stays current when the gateway's models arrive later" {
@@ -551,7 +573,7 @@ test "L2 metask api-key route: a pick for every future session stays current whe
     const gateway = app.metask_key_route.?.gateway_origin;
     app.adoptMetaskKeyModels(try std.fmt.allocPrint(allocator, "{s}/v1/messages", .{gateway}), "{\"object\":\"list\",\"data\":[{\"id\":\"claude-sonnet-4-6\",\"max_tokens\":8192}]}");
     try std.testing.expect(host.kernel.currentOfferId().?.eql(deepseek_offer));
-    try std.testing.expectEqualStrings("deepseek-v4-pro", currentModel(app).?);
+    try std.testing.expectEqualStrings("deepseek-v4-pro", (try currentModel(app)).?);
 }
 
 test "L2 metask api-key route: a --base-url session with no gateway answer marks no compiled offer" {
@@ -572,7 +594,7 @@ test "L2 metask api-key route: a --base-url session with no gateway answer marks
 
     var buffer: [64][]const u8 = undefined;
     try std.testing.expect(containsModel(try metaskOffers(app, &buffer), "claude-sonnet-4-6"));
-    try std.testing.expect(currentModel(app) == null);
+    try std.testing.expect(try currentModel(app) == null);
 }
 
 test "L2 metask api-key route: a cold start waits for a /v1/models that never answers only for the startup wait" {
@@ -880,9 +902,9 @@ test "L2 Finding 2A: refused /model use does not apply staged effort or mutate a
 
     try app.setReasoningEffort(.high);
     app.persistLoginSelection();
-    cc.repl_loop.stageModelsPickerEffort(app, 0, 1);
+    var pending = cc.repl_loop.modelsPickerEffort(app, 0, 1);
 
-    try cc.repl_loop.handleModel(app, allocator, "use nonexistent-model");
+    try cc.repl_loop.handleModel(app, allocator, "use nonexistent-model", &pending);
 
     try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
@@ -891,11 +913,11 @@ test "L2 Finding 2A: refused /model use does not apply staged effort or mutate a
     try std.testing.expectEqualStrings("hy4-flash", stored.selected_model.?);
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), stored.reasoning_effort);
 
-    cc.repl_loop.stageModelsPickerEffort(app, 1, 0);
-    try cc.repl_loop.handleModel(app, allocator, "use deepseek-v4-pro");
+    pending = cc.repl_loop.modelsPickerEffort(app, 1, 0);
+    try cc.repl_loop.handleModel(app, allocator, "use deepseek-v4-pro", &pending);
     try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
-    try std.testing.expectEqual(cc.app_module.ModelsPickerEffort.none, app.models_picker_chosen_effort);
+    try std.testing.expectEqual(cc.repl_loop.ModelsPickerEffort.none, pending);
 }
 
 test "L2 Finding 2B: zero-choice /models pick keeps active effort intact when switch is refused or fails" {
@@ -926,10 +948,10 @@ test "L2 Finding 2B: zero-choice /models pick keeps active effort intact when sw
 
     try app.setReasoningEffort(.high);
     app.persistLoginSelection();
-    cc.repl_loop.stageModelsPickerEffort(app, 1, 0);
+    var pending = cc.repl_loop.modelsPickerEffort(app, 1, 0);
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
 
-    try cc.repl_loop.handleModel(app, allocator, "use nonexistent-model");
+    try cc.repl_loop.handleModel(app, allocator, "use nonexistent-model", &pending);
 
     try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
@@ -938,11 +960,11 @@ test "L2 Finding 2B: zero-choice /models pick keeps active effort intact when sw
     try std.testing.expectEqualStrings("hy4-flash", stored.selected_model.?);
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), stored.reasoning_effort);
 
-    cc.repl_loop.stageModelsPickerEffort(app, 1, 0);
-    try cc.repl_loop.handleModel(app, allocator, "use deepseek-v4-pro");
+    pending = cc.repl_loop.modelsPickerEffort(app, 1, 0);
+    try cc.repl_loop.handleModel(app, allocator, "use deepseek-v4-pro", &pending);
     try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
-    try std.testing.expectEqual(cc.app_module.ModelsPickerEffort.none, app.models_picker_chosen_effort);
+    try std.testing.expectEqual(cc.repl_loop.ModelsPickerEffort.none, pending);
 }
 
 test "L2 Finding 2 stale flag: empty /model use consumes staged effort before returning" {
@@ -971,11 +993,11 @@ test "L2 Finding 2 stale flag: empty /model use consumes staged effort before re
 
     try app.setReasoningEffort(.high);
     app.persistLoginSelection();
-    cc.repl_loop.stageModelsPickerEffort(app, 0, 1);
+    var pending = cc.repl_loop.modelsPickerEffort(app, 0, 1);
 
-    try cc.repl_loop.handleModel(app, allocator, "use ");
-    try std.testing.expectEqual(cc.app_module.ModelsPickerEffort.none, app.models_picker_chosen_effort);
-    try cc.repl_loop.handleModel(app, allocator, "use hy4-flash");
+    try cc.repl_loop.handleModel(app, allocator, "use ", &pending);
+    try std.testing.expectEqual(cc.repl_loop.ModelsPickerEffort.none, pending);
+    try cc.repl_loop.handleModel(app, allocator, "use hy4-flash", &pending);
 
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
 }
@@ -1008,8 +1030,8 @@ test "L2 Finding 2 confirmed switch: staged effort pick and zero-choice clear ap
 
     try app.setReasoningEffort(.high);
     app.persistLoginSelection();
-    cc.repl_loop.stageModelsPickerEffort(app, 0, 2);
-    try cc.repl_loop.handleModel(app, allocator, "use hy4-flash");
+    var pending = cc.repl_loop.modelsPickerEffort(app, 0, 2);
+    try cc.repl_loop.handleModel(app, allocator, "use hy4-flash", &pending);
     try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .low), app.config.reasoning_effort);
     {
@@ -1019,8 +1041,8 @@ test "L2 Finding 2 confirmed switch: staged effort pick and zero-choice clear ap
         try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .low), stored.reasoning_effort);
     }
 
-    cc.repl_loop.stageModelsPickerEffort(app, 1, 0);
-    try cc.repl_loop.handleModel(app, allocator, "use mimo-v2.6-flash");
+    pending = cc.repl_loop.modelsPickerEffort(app, 1, 0);
+    try cc.repl_loop.handleModel(app, allocator, "use mimo-v2.6-flash", &pending);
     try std.testing.expectEqualStrings("mimo-v2.6-flash", app.activeModel());
     try std.testing.expect(app.config.reasoning_effort == null);
     {
@@ -1033,8 +1055,8 @@ test "L2 Finding 2 confirmed switch: staged effort pick and zero-choice clear ap
     try app.api_client.catalog.loadFromModelsListJson(
         \\{"object":"list","data":[{"id":"proxy-only-model","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"translated":true,"efforts":["low","high"],"disable":{"supported":true}}}}]}
     );
-    cc.repl_loop.stageModelsPickerEffort(app, 0, 2);
-    try cc.repl_loop.handleModel(app, allocator, "use proxy-only-model");
+    pending = cc.repl_loop.modelsPickerEffort(app, 0, 2);
+    try cc.repl_loop.handleModel(app, allocator, "use proxy-only-model", &pending);
     try std.testing.expectEqualStrings("proxy-only-model", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .low), app.config.reasoning_effort);
     {
@@ -1050,7 +1072,7 @@ test "L2 Finding 2 confirmed switch: staged effort pick and zero-choice clear ap
     app.model_tiers_table = try core.model_tiers.parseTableFromConfig(app.allocator,
         \\{"model_tiers":{"anthropic":{"low":{"model":"high"},"high":{"model":"proxy-only-model"}}}}
     );
-    try cc.repl_loop.handleModel(app, allocator, "use low");
+    try cc.repl_loop.handleModel(app, allocator, "use low", &pending);
     try std.testing.expectEqualStrings("high", app.activeModel());
     var stored = try core.core_auth.loadDefault(allocator, case.root);
     defer stored.deinit(allocator);

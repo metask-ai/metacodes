@@ -171,9 +171,10 @@ fn waitForRequests(server: *harness.MockServer, count: usize) !void {
 }
 
 fn metaskModels(app: *App, buffer: [][]const u8) ![][]const u8 {
-    try app.refreshModelListing();
+    var listing = try app.listModelOffers();
+    defer listing.deinit(app.allocator);
     var len: usize = 0;
-    for (app.model_listing.page.items) |offer| {
+    for (listing.page.items) |offer| {
         if (!offer.provider_id.eqlText("metask")) continue;
         buffer[len] = offer.request_model_id;
         len += 1;

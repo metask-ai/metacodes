@@ -241,13 +241,12 @@ pub const Interaction = struct {
     /// while it is open every keystroke belongs to it, including plain
     /// characters, which are its filter. It is *not* modal for the session:
     /// the draft in the editor is untouched and a reply keeps streaming.
-    /// Like every widget it dies with its phase; it reaches the next phase
-    /// only through the explicit `app.pending_overlay` hand-off (#220).
     picker_open: bool = false,
 };
 
 /// 一次输入读取拥有的状态。
 pub const InputPhase = struct {
+    models_menu: union(enum) { keys, models, reasoning: usize } = .keys,
     interaction: Interaction = .{},
     /// `/` 菜单的命令源(内建 + 可由用户调用的 skill)。借用 readLineRaw 本次读取的 arena,
     /// 由 `PhaseEntry.input` 带入——读取结束(回 idle)它随 payload 一起消失,不会悬挂。
@@ -325,6 +324,13 @@ pub fn transitionAllowed(from: Phase, to: Phase) bool {
 /// 顶层字段都是**会话**拥有的(跨阶段存活),各自在 `session_owned` 里写明原因;
 /// 其余一切状态都在 `phase` 的 payload 里,归某个阶段拥有。
 pub const UiState = struct {
+    pending_overlay: union(enum) {
+        none,
+        model_picker,
+        model_picker_kept,
+        after_login: enum { all, free },
+        transcript,
+    } = .none,
     picker: @import("../picker_catalog.zig").model.Picker = .init(std.heap.page_allocator),
     // 几何(resize 改)
     cols: u16 = 80,
@@ -344,6 +350,7 @@ pub const UiState = struct {
     /// 每个顶层字段的拥有者声明。新加顶层字段而不在这里写明它为什么跨阶段存活 → 编译失败
     /// (见文件末 comptime 块):阶段内的状态应该放进阶段 payload。
     pub const session_owned = .{
+        .pending_overlay = "the next input phase consumes this terminal's command or unfinished picker",
         .picker = "filter, focus and options follow the open picker between input and generation",
         .cols = "terminal geometry",
         .rows = "terminal geometry",

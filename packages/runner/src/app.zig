@@ -292,45 +292,6 @@ pub const McpSessionEntry = @import("metacodes-internal").core.mcp_session.McpSe
 /// The name a message uses when nothing better is known.
 pub const default_command = "metacodes";
 
-pub const PendingOverlay = enum {
-    none,
-    /// `/model` asked for the picker: open it fresh.
-    model_picker,
-    /// A reply ended while the picker was on screen (#220). Each phase draws
-    /// its own region, so the next one shows the picker again as it was left:
-    /// same stage, filter and cursor, sign-in still running.
-    model_picker_kept,
-    transcript,
-};
-
-pub const ModelsPickerEffort = union(enum) {
-    none,
-    clear,
-    set: types.ReasoningEffort,
-};
-
-/// How the next `/model` picker opens, when something other than the user's
-/// own `/model` asked for it: a sign-in that goes on to choosing a model
-/// (`/login openrouter`) opens it applying `from now on`, and on the free
-/// models when the account has no credits. Taken once, by `picker_host.open`.
-pub const PickerPreset = struct {
-    scope: provider_selection_mod.Scope = .session,
-    filter_buffer: [16]u8 = @splat(0),
-    filter_len: u8 = 0,
-
-    pub fn withFilter(scope: provider_selection_mod.Scope, text: []const u8) PickerPreset {
-        var preset: PickerPreset = .{ .scope = scope };
-        const n: u8 = @intCast(@min(text.len, preset.filter_buffer.len));
-        @memcpy(preset.filter_buffer[0..n], text[0..n]);
-        preset.filter_len = n;
-        return preset;
-    }
-
-    pub fn filter(self: *const PickerPreset) []const u8 {
-        return self.filter_buffer[0..self.filter_len];
-    }
-};
-
 /// `App.api_key_catalog_load`.
 pub const ApiKeyCatalogLoad = union(enum) {
     /// This route has no account key list (not Anthropic, a Metask device
@@ -489,9 +450,6 @@ pub const App = struct {
     /// The REPL hosts this App: catalogs may refresh in the background
     /// (`InitOptions.models_cache`).
     background_catalogs: bool = false,
-    models_picker_key_index: ?usize = null,
-    models_picker_model_index: ?usize = null,
-    models_picker_chosen_effort: ModelsPickerEffort = .none,
     model_switch_owned: ?[]u8 = null,
     // ── issue #16: the provider control plane this session talks to ─────────
     /// Registry + catalog + kernel, created on first use. Null until something
@@ -523,7 +481,6 @@ pub const App = struct {
     command_name: []const u8 = "",
     command_line_base_url: ?[]u8 = null,
     handed_key: ?HandedKey = null,
-    model_listing: ModelListing = .{},
     /// `/login` sign-ins cancelled with Esc while their thread was still in a
     /// request it cannot abandon (the first device-code POST). The dialog
     /// closes at once; the thread is joined once it settles (`reapLoginWorkers`)
@@ -535,12 +492,6 @@ pub const App = struct {
     /// Strings a committed route lends to the live clients. Keeps one previous
     /// generation readable; see `app/route_strings.zig` for why.
     route_strings: route_strings_mod.RouteStrings = undefined,
-    /// A slash command asked for a full-region overlay. Commands are handled
-    /// after the input reader returns, so the request is parked here and the
-    /// next read consumes it.
-    pending_overlay: PendingOverlay = .none,
-    /// How that picker opens, when it is not the user's own `/model`.
-    pending_picker_preset: ?PickerPreset = null,
     session_selection_dir: ?[]u8 = null,
     /// One OAuth session per provider, kept for the process.
     ///
@@ -2021,7 +1972,7 @@ pub const App = struct {
             app.selected_api_key_owned = previous_key;
             if (app.metask_key_route) |*attempted| attempted.deinit(app.allocator);
             app.metask_key_route = previous_route;
-            app.restoreMetaskOffers(host, previous_profile, previous_selection);
+            restoreMetaskOffers(host, previous_profile, previous_selection);
         }
 
         try host.ingestMetask(attempt.route.gateway_origin, document, .messages);
@@ -2047,15 +1998,10 @@ pub const App = struct {
         // The account's key list and the menu's place in it were the
         // previous sign-in's.
         app.resetApiKeyCatalog(.deferred);
-        app.models_picker_key_index = null;
-        app.models_picker_model_index = null;
-        app.models_picker_chosen_effort = .none;
         metask_listing_mod.rememberInMemory(app.stateRoot(), .{ .key = .{ .messages_url = sign_in.messages_url, .api_key = sign_in.api_key } }, document);
         app.refreshChildCatalogSnapshots() catch |err| {
             @import("metacodes-internal").util.log.warn("catalog", "child catalog snapshot refresh failed: {s}", .{@errorName(err)});
         };
-        // A picker kept open lists the new inventory.
-        app.refreshModelListing() catch {};
         if (sign_in.effort) |effort| app.setReasoningEffort(effort) catch |err| {
             @import("metacodes-internal").util.log.warn("provider", "reasoning effort {s} not applied: {s}", .{ effort.name(), @errorName(err) });
         } else app.clearReasoningEffort();
@@ -2150,7 +2096,7 @@ pub const App = struct {
             app.config.metask_oauth_selected = previous_oauth_selected;
             app.selected_api_key_owned = previous_key;
             app.metask_key_route = previous_route;
-            app.restoreMetaskOffers(host, previous_profile, previous_selection);
+            restoreMetaskOffers(host, previous_profile, previous_selection);
         }
 
         // The process keeps one OAuth session object (single flight), and the
@@ -2194,14 +2140,9 @@ pub const App = struct {
         app.keepMetaskSessionList(gateway, sign_in.models_json);
         // The session has no account key list (`/models` keys are napi's).
         app.resetApiKeyCatalog(.off);
-        app.models_picker_key_index = null;
-        app.models_picker_model_index = null;
-        app.models_picker_chosen_effort = .none;
         app.refreshChildCatalogSnapshots() catch |err| {
             @import("metacodes-internal").util.log.warn("catalog", "child catalog snapshot refresh failed: {s}", .{@errorName(err)});
         };
-        // A picker kept open lists the new inventory.
-        app.refreshModelListing() catch {};
         if (sign_in.effort) |effort| app.setReasoningEffort(effort) catch |err| {
             @import("metacodes-internal").util.log.warn("provider", "reasoning effort {s} not applied: {s}", .{ effort.name(), @errorName(err) });
         } else app.clearReasoningEffort();
@@ -2271,7 +2212,6 @@ pub const App = struct {
     /// previous profile, and the session selection the kernel held. Under
     /// memory pressure the catalog may not rebuild; that is logged.
     fn restoreMetaskOffers(
-        app: *App,
         host: *provider_host_mod.Host,
         profile: ?@import("metacodes-internal").provider.profile.ProviderProfile,
         selection: ?provider_selection_mod.RuntimeSelection,
@@ -2280,7 +2220,6 @@ pub const App = struct {
             @import("metacodes-internal").util.log.warn("catalog", "the previous Metask models were not restored: {s}", .{@errorName(err)});
         };
         if (selection) |value| host.kernel.replaceSessionSelection(value) else host.kernel.forgetSessionSelection();
-        app.refreshModelListing() catch {};
     }
 
     /// Retire `key`, a `selected_api_key_owned` the session no longer uses
@@ -2617,8 +2556,6 @@ pub const App = struct {
         if (app.metask_key_route) |*route| route.deinit(app.allocator);
         app.metask_key_route = null;
         app.resetApiKeyCatalog(.off);
-        app.models_picker_key_index = null;
-        app.models_picker_model_index = null;
         if (app.selected_api_key_owned) |old| {
             // Retired, not freed: the clients may still borrow it until the
             // session moves.
@@ -2786,7 +2723,6 @@ pub const App = struct {
             app.allocator.destroy(worker);
             slot.* = null;
         };
-        app.model_listing.deinit(app.allocator);
         if (app.oauth_session) |*session| session.deinit();
         for (app.retained_renewal_routes.items) |route| route.destroy(app.allocator);
         app.retained_renewal_routes.deinit(app.allocator);
@@ -3008,8 +2944,6 @@ pub const App = struct {
     fn forgetApiKeyCatalog(app: *App) void {
         if (app.api_key_catalog_load != .loaded and app.api_key_catalog_load != .loading) return;
         app.resetApiKeyCatalog(.deferred);
-        app.models_picker_key_index = null;
-        app.models_picker_model_index = null;
     }
 
     /// Fill `api_client.catalog` from the route's `/v1/models`. With the cache
@@ -3159,9 +3093,9 @@ pub const App = struct {
     /// session has since left (a key picked in `/models`, another route) is
     /// dropped; the answer it would replace was fetched for the current one.
     pub fn adoptModelCatalogRefresh(app: *App) void {
-        app.adoptOpenRouterRefresh();
+        _ = app.takeOpenRouterRefresh(@import("metacodes-internal").util.time.nowMs());
         _ = app.takeModelsRefresh();
-        if (app.takeMetaskSessionList()) app.refreshModelListing() catch {};
+        _ = app.takeMetaskSessionList();
         app.startMetaskSessionList();
     }
 
@@ -3397,7 +3331,6 @@ pub const App = struct {
         if (app.provider_host) |host| {
             app.applyMetaskKeyCatalog(host);
             app.seedStartupSelection(host);
-            app.refreshModelListing() catch {};
         }
     }
 
@@ -3478,21 +3411,13 @@ pub const App = struct {
 
     /// The built-in OpenRouter's models: the kept listing, whatever its age;
     /// in the REPL, with none kept or a day-old one and a key set, a fetch in
-    /// the background, taken at an idle point (`adoptOpenRouterRefresh`).
+    /// the background, taken at an idle point (`takeOpenRouterRefresh`).
     fn adoptOpenRouterListing(app: *App, host: *provider_host_mod.Host) void {
         const kept = openrouter_catalog_mod.adoptKept(host, app.allocator, app.stateRoot());
         if (kept == .fresh or !app.openrouter_background or app.openrouter_refresh != null) return;
         app.startOpenRouterRefreshIn(host, kept == .none) catch |err| {
             @import("metacodes-internal").util.log.debug("catalog", "OpenRouter listing refresh not started: {s}", .{@errorName(err)});
         };
-    }
-
-    /// Take a finished background fetch of OpenRouter's listing into the
-    /// live catalog. Called where the REPL takes `models_refresh`.
-    pub fn adoptOpenRouterRefresh(app: *App) void {
-        if (app.takeOpenRouterRefresh(@import("metacodes-internal").util.time.nowMs()).listed) {
-            app.refreshModelListing() catch {};
-        }
     }
 
     pub const OPENROUTER_STALL_MS: i64 = 60 * std.time.ms_per_s;
@@ -3602,7 +3527,6 @@ pub const App = struct {
             return err;
         };
         app.openrouter_failure = null;
-        app.refreshModelListing() catch {};
         return count;
     }
 
@@ -3849,17 +3773,6 @@ pub const App = struct {
     pub const ModelListing = model_listing_mod.ModelListing;
     pub const ModelCommit = model_listing_mod.Commit;
 
-    pub fn refreshModelListing(app: *App) !void {
-        const listing = app.listModelOffers() catch |err| {
-            app.model_listing.deinit(app.allocator);
-            app.model_listing = .{};
-            return err;
-        };
-        app.model_listing.deinit(app.allocator);
-        app.model_listing = listing;
-    }
-
-    /// Fails only when the provider host cannot be built.
     pub fn listModelOffers(app: *App) !ModelListing {
         const host = try app.providerHost();
         var listing: ModelListing = .{};
@@ -4531,7 +4444,6 @@ pub const App = struct {
         app.api_client.catalog.deinit();
         app.api_client.catalog = @import("metacodes-internal").api.catalog.Catalog.init(app.allocator);
         try app.refreshChildCatalogSnapshots();
-        app.models_picker_key_index = idx;
         try app.startModelsRefresh();
     }
 
