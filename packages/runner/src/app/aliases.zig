@@ -128,6 +128,32 @@ pub const Store = struct {
         _ = try config_store.removeAlias(&self.inner, name, null);
     }
 
+    pub fn use(self: *const Store, app: *App, name: []const u8) !?App.ModelResult.Applied {
+        var document = try self.inner.load();
+        defer document.deinit();
+        const entry = document.alias(name) orelse return null;
+
+        const host = try app.providerHost();
+        const resolution = try alias_mod.resolve(host.kernel.catalogSnapshot(), entry);
+
+        const outcome = try app.commitModelSelection(.{
+            .offer_id = resolution.offer_id,
+            .offer_revision = resolution.offer_revision,
+            .controls = .{},
+            .scope = .session,
+        });
+        if (outcome != .committed) return error.AliasUnavailable;
+        if (resolution.moved) {
+            _ = config_store.setAlias(
+                &self.inner,
+                alias_mod.updated(entry, resolution),
+                null,
+                null,
+            ) catch {};
+        }
+        return outcome.committed;
+    }
+
     pub fn ambiguity(self: *const Store, app: *App, name: []const u8) ?Ambiguity {
         var document = self.inner.load() catch return null;
         defer document.deinit();

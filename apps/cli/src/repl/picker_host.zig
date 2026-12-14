@@ -366,13 +366,11 @@ fn apply(app: *app_mod.App, ui: *ui_state.UiState, commit: picker_mod.Commit, gu
         .committed => |accepted| {
             guard.lock();
             defer guard.unlock();
-            if (app.last_persist_error) |why| {
-                // The route is live; what failed is making it survive a
-                // `/resume`. Saying "switched" alone would be true and
-                // misleading.
-                ui.picker.setNotice("switched to {s}, but it was not saved ({s}){s}", .{
+            if (accepted.save_failure) |failure| {
+                ui.picker.setNotice("switched to {s}, but {s} ({s}){s}", .{
                     app.activeModel(),
-                    why,
+                    saveFailureText(failure),
+                    @errorName(failure.reason),
                     billed,
                 });
             } else {
@@ -427,15 +425,20 @@ fn billingNote(provider_name: ?[]const u8, buf: []u8) []const u8 {
     return std.fmt.bufPrint(buf, "\nfrom now on billed to your {s} account", .{name}) catch "";
 }
 
-fn rejectionText(outcome: anytype) []const u8 {
-    return switch (outcome) {
-        .ok => "accepted",
-        .unavailable => |err| switch (err) {
-            error.PinnedOfferUnavailable => "that route is no longer offered",
-            error.NoMatchingOffer => "no route matches that selection",
-            error.AllCandidatesRejected => "every candidate route was rejected by the route policy",
-        },
-        .control_rejected => "the selected options are not supported by that route",
+pub fn saveFailureText(failure: app_mod.App.ModelResult.SaveFailure) []const u8 {
+    return switch (failure.target) {
+        .session => "the route was not saved for /resume",
+        .default => "the new default was not saved",
+        .resume_override => "the default was saved and /resume may still use the previous route",
+    };
+}
+
+fn rejectionText(reason: app_mod.App.ModelResult.Refusal) []const u8 {
+    return switch (reason) {
+        .route_gone => "that route is no longer offered",
+        .no_match => "no route matches that selection",
+        .policy => "every candidate route was rejected by the route policy",
+        .controls => "the selected options are not supported by that route",
     };
 }
 
@@ -444,9 +447,9 @@ fn rejectionText(outcome: anytype) []const u8 {
 pub const MAX_CANDIDATES: usize = 6;
 
 pub const UseOutcome = union(enum) {
-    switched,
+    switched: ?app_mod.App.ModelResult.SaveFailure,
     ambiguous: struct {
-        ids: [MAX_CANDIDATES]picker_mod.OfferId,
+        ids: [MAX_CANDIDATES]@FieldType(picker_mod.OfferId, "bytes"),
         len: usize,
         total: usize,
     },
@@ -455,38 +458,15 @@ pub const UseOutcome = union(enum) {
 };
 
 pub fn useSelector(app: *app_mod.App, selector: []const u8) UseOutcome {
-    var routes = app.liveModelRoutes(selector) catch |err| return .{ .failed = @errorName(err) };
-    var best = routes.next() orelse return .not_in_catalog;
-    var tied = false;
-    var out = UseOutcome{ .ambiguous = .{ .ids = undefined, .len = 1, .total = 1 } };
-    out.ambiguous.ids[0] = .{ .bytes = best.offer_id.render() };
-    while (routes.next()) |route| {
-        out.ambiguous.total += 1;
-        if (out.ambiguous.len < MAX_CANDIDATES) {
-            out.ambiguous.ids[out.ambiguous.len] = .{ .bytes = route.offer_id.render() };
-            out.ambiguous.len += 1;
-        }
-        if (route.affinity == best.affinity) {
-            tied = true;
-        } else if (route.affinity == .channel or best.affinity == .other) {
-            best = route;
-            tied = false;
-        }
-    }
-    if (tied) return out;
-    return commitOffer(app, best);
-}
-
-fn commitOffer(app: *app_mod.App, chosen: app_mod.App.LiveRoutes.Route) UseOutcome {
-    const request = selection(.{
-        .offer_id = .{ .bytes = chosen.offer_id.render() },
-        .offer_revision = chosen.offer_revision,
-        .scope = .session,
-    }) catch |err| return .{ .failed = @errorName(err) };
-    const outcome = app.commitModelSelection(request) catch |err| return .{ .failed = @errorName(err) };
+    var ids: [MAX_CANDIDATES]@FieldType(picker_mod.OfferId, "bytes") = undefined;
+    const outcome = app.useModelSelector(selector, &ids) catch |err| return .{ .failed = @errorName(err) };
     return switch (outcome) {
-        .committed => .switched,
-        .rejected => |reason| .{ .failed = rejectionText(reason) },
-        .conflict => .{ .failed = "the configuration changed while committing; try again" },
+        .not_in_catalog => .not_in_catalog,
+        .ambiguous => |total| .{ .ambiguous = .{ .ids = ids, .len = @min(total, ids.len), .total = total } },
+        .result => |result| switch (result) {
+            .committed => |applied| .{ .switched = applied.save_failure },
+            .rejected => |reason| .{ .failed = rejectionText(reason) },
+            .conflict => .{ .failed = "the configuration changed while committing; try again" },
+        },
     };
 }

@@ -873,7 +873,9 @@ test "the TUI's /providers remove takes a defined provider whole, and a built-in
     config.state_root = case.state;
     const app = try cc.app_module.App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
-    try app.setProviderEnabled("deepseek", false);
+    const settings = try app.providerSettings("deepseek");
+    try testing.expect(!settings.in_use);
+    try settings.change(.disable);
 
     const log_before = log.snapshotForTest();
     defer log.restoreForTest(log_before);
