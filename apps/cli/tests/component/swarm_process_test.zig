@@ -44,11 +44,12 @@ fn mockSpawn(a: std.mem.Allocator, p: tp.SpawnProcessParams) anyerror!i64 {
     return 99999; // 假 pid
 }
 
-test "L2 SW6 A: --teammate 身份 args 解析进 config" {
+test "L2 SW6 A: teammate 身份 args 解析进 config" {
     const a = std.testing.allocator;
     const argv = [_][*:0]const u8{
-        "metacodes",           "--teammate", "--agent-name",        "bob",    "--team-name",    "proj",
-        "--parent-session-id", "sess9",      "--teammate-lease-id", "lease9", "--teammate-cwd", "/tmp/wt7",
+        "metacodes",           "--agent-name", "bob",                 "--team-name", "proj",
+        "--parent-session-id", "sess9",        "--teammate-lease-id", "lease9",      "--teammate-cwd",
+        "/tmp/wt7",
     };
     const cfg = cc.parseArgsForTest(&argv, a);
     // 注:parseArgsForTest 用 arena/allocator dupe;这里 testing.allocator 会报泄漏若 dupe 未 free。

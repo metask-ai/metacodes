@@ -592,7 +592,6 @@ const update_usage =
     \\is unreachable or behind. Never moves an install backwards unless --allow-downgrade.
     \\Refuses while sessions run from the install (--ignore-running overrides
     \\that, except on Windows) and stops this install's TinyKG service.
-    \\--pull is no longer supported: rebuild a checkout with its scripts/install.sh --dev.
     \\--check reports and changes nothing: exit 0 when there is nothing to do,
     \\3 when there is. --json prints the result as one JSON document.
     \\A release update prints the new version and how to run it, and the
@@ -614,8 +613,6 @@ fn runUpdate(args: *std.process.Args.Iterator, init: std.process.Init, allocator
                 return 2;
             };
             if (std.mem.eql(u8, arg, "--version")) options.version = value else options.release_base = value;
-        } else if (std.mem.eql(u8, arg, "--pull")) {
-            options.pull = true;
         } else if (std.mem.eql(u8, arg, "--allow-downgrade")) {
             options.allow_downgrade = true;
         } else if (std.mem.eql(u8, arg, "--no-sdk")) {
@@ -652,7 +649,7 @@ fn runUpdate(args: *std.process.Args.Iterator, init: std.process.Init, allocator
     const outcome = update.run(allocator, init.io, options, &stderr_writer.interface) catch |err| {
         stderr_writer.interface.flush() catch {};
         const usage_error = switch (err) {
-            error.PullNotSupported, error.InvalidVersion, error.InvalidReleaseBase, error.IgnoreRunningUnsupported => true,
+            error.InvalidVersion, error.InvalidReleaseBase, error.IgnoreRunningUnsupported => true,
             else => false,
         };
         std.debug.print("error: update failed ({s}){s}{s}\n", .{ @errorName(err), if (updateHint(err).len > 0) ": " else "", updateHint(err) });
@@ -807,7 +804,6 @@ fn updateHint(err: anyerror) []const u8 {
         error.NotAnInstall => "this executable has no install record beside it (etc/metacodes/install.json); install with scripts/install.sh, or `metacodes install --prefix <dir>` from a release unit",
         error.InvalidInstallRecord => "the install record is unreadable; reinstall with scripts/install.sh over the same prefix (its state is kept)",
         error.InvalidUpdateSource => "the install record's update_source is not a valid source; reinstall with scripts/install.sh (or --dev from the checkout) to rewrite it",
-        error.PullNotSupported => "--pull is no longer supported: metacodes update installs published releases from CloudBase; to rebuild a checkout, run `git -C <checkout> pull --ff-only` and then `sh <checkout>/scripts/install.sh --dev`",
         error.InvalidVersion => "--version takes a bare published release, X.Y.Z",
         error.InvalidReleaseBase => "--release-base must be an https:// URL (http:// only to a loopback host) without user-info, query or fragment",
         error.UpdateInProgress => "another `metacodes update` of this install is running",
@@ -844,22 +840,13 @@ fn absolutePath(allocator: std.mem.Allocator, path: []const u8) ?[]const u8 {
     return std.fs.path.join(allocator, &.{ cwd, path }) catch null;
 }
 
-const bench_moved =
-    \\Bench is now its own program, metacodes-bench, and no longer part of metacodes.
-    \\Install it with
-    \\  python3 -m pip install "git+https://github.com/metask-ai/metacodes-bench.git"
-    \\then run metacodes-bench (same actions and options as metacodes bench had).
-    \\See https://github.com/metask-ai/metacodes-bench.
-    \\
-;
-
 fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, directories: process_startup.Directories) !?u8 {
     var args = argsIter(init);
     defer args.deinit();
     _ = args.next(); // 跳过 argv[0](程序名)
     for (0..directories.consumed) |_| _ = args.next(); // a leading --state-dir, already applied
     const cmd = args.next() orelse return null;
-    const subcommands = [_][]const u8{ "bench", "install", "logout", "login", "mcp", "providers", "terminal-setup", "uninstall", "update" };
+    const subcommands = [_][]const u8{ "install", "logout", "login", "mcp", "providers", "terminal-setup", "uninstall", "update" };
     for (subcommands) |name| {
         if (std.mem.eql(u8, cmd, name)) break;
     } else return null;
@@ -867,10 +854,6 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, dir
     // `update` repairs an install whose state root may be broken, like `doctor`.
     if (std.mem.eql(u8, cmd, "update")) return runUpdate(&args, init, allocator, directories.state_dir);
     if (std.mem.eql(u8, cmd, "uninstall")) return runUninstall(&args, init, allocator);
-    if (std.mem.eql(u8, cmd, "bench")) {
-        std.debug.print("{s}", .{bench_moved});
-        return 2;
-    }
     const state_dir = hostStateRoot() catch return 2;
     const sessions_dir = process_startup.hostSessionsRoot() catch return 2;
     if (!std.mem.eql(u8, cmd, "login") and !printsOnlyHelp(allocator, init, directories.consumed, cmd)) {
@@ -2396,7 +2379,7 @@ fn printHelp() void {
         \\  --add-dir <path>      Extra read/write directory (repeatable)
         \\  --plugin-dir <path>   Enable a manifest-based data plugin package (repeatable)
         \\  --process-plugin-dir <path>  Enable a pinned executable plugin package (repeatable)
-        \\  --answers-file <path> Preset answers for permission .ask / AskUserQuestion (non-tty)
+        \\  --answers-file <path> Headless: preset answers for AskUserQuestion (non-tty)
         \\  --base-url <url>      Override API endpoint (must end with /v1/messages)
         \\  --provider <id>       Provider profile id or alias (metask | openai | gemini | zai-coding-plan)
         \\  --channel <id>        Channel within the provider (e.g. cn-anthropic, global-openai)
@@ -2505,8 +2488,8 @@ test "--resume takes a session id for the REPL and fails closed without one or b
         .{ .argv = &.{ "metacodes", "--web", "--resume", "x" }, .flag = "--web" },
         .{ .argv = &.{ "metacodes", "serve", "--resume", "x" }, .flag = "serve" },
         .{ .argv = &.{ "metacodes", "--resume", "x", "--resume-response", "{}" }, .flag = "--resume-response" },
-        .{ .argv = &.{ "metacodes", "--resume", "x", "--session", "y" }, .flag = "--session" },
-        .{ .argv = &.{ "metacodes", "--resume", "x", "--agent-name", "w" }, .flag = "--teammate" },
+        .{ .argv = &.{ "metacodes", "--resume", "x", "--session", "0123456789abcdef01234567" }, .flag = "--session" },
+        .{ .argv = &.{ "metacodes", "--resume", "x", "--agent-name", "w" }, .flag = "--agent-name" },
         .{ .argv = &.{ "metacodes", "--resume", "x", "--dump-prompt" }, .flag = "--dump-prompt" },
         .{ .argv = &.{ "metacodes", "--resume", "x", "--dump-plugins" }, .flag = "--dump-plugins" },
     };

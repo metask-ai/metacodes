@@ -69,8 +69,8 @@ the latest published release moves in, and a development install (`install.sh
 printed by the update: `sh <checkout>/scripts/install.sh --dev`. `update
 --release-base` names another base for one run (GitHub's releases page, or a
 CloudBase `latest.txt` layout) and records nothing. There is no fallback to
-GitHub when CloudBase is unreachable or behind; `--pull` is refused, because a
-checkout is rebuilt by its own `install.sh --dev`.
+GitHub when CloudBase is unreachable or behind; a checkout is rebuilt by its
+own `install.sh --dev`.
 
 - **What it keeps.** The prefix, the state root, the launcher and the SDK all
   stay as they are.

@@ -196,7 +196,7 @@ rules are in [PROGRAMMATIC_TOOL_CALLING.md](PROGRAMMATIC_TOOL_CALLING.md).
 
 The `metacodes-bench` command (installed from the standalone
 [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench)
-repository; `metacodes bench` now only prints how to install it) starts/opens a Bench
+repository) starts/opens a Bench
 workbench, inspects jobs and launches Harbor trials. Its command, JSON output, HTTP launch contract
 (`suite` and `executor` in `POST /api/runs`, `GET /api/suite`,
 `/api/setup`, `/api/login` and `/api/providers`), `bench setup`, `bench provider`,
@@ -933,7 +933,7 @@ unchanged by these selections and AgentCore Sessions do not implicitly inherit C
 [--allow-downgrade] [--no-sdk] [--ignore-running] [--json] [--verbose]` brings the install
 the executable belongs to up to date from CloudBase, the default release base for every
 install; a development install is replaced by the release (doc/UPDATE_DESIGN.md §15).
-`--release-base` names another base for one run and is not recorded; `--pull` is refused.
+`--release-base` names another base for one run and is not recorded.
 - **Exit codes:** 0 when it is done or there is nothing to do, 1 when it is
   refused or fails, 2 for a usage error, and 3 with `--check` when an update
   or repair is available.
@@ -995,7 +995,7 @@ removable by running uninstall again), and 2 means a usage error.
   prefix of a stored session of the working directory, by the rule
   `metacodes --resume` uses (a prefix several sessions start with takes the newest), and stops with `error: no session matching
   '<id>' in <dir> (/resume lists them)` when none matches. An argument `metacodes-tui` does not take (`--harnessmm`,
-  `--rsi`, `--lsp`, `--plugin-dir`, `--verifier`, ...) hands the session
+  `--rsi`, `--plugin-dir`, `--verifier`, ...) hands the session
   back: it prints `note: metacodes-tui does not take '<argument>'; using the
   built-in interface` and starts the `metacodes` beside it with the same
   arguments and `METACODES_TUI=zig` (and `METACODES_NO_UPDATE_CHECK=1` and
@@ -1079,7 +1079,7 @@ a record without the key is the user's or the model's) and text blocks that
 ride along with tool results. `/resume <id>` clears the screen and does the
 same, then shows the command and what it restored. An id that names no session exits 1 before the REPL starts;
 `--resume` beside `-p`/`-`, `--web`, `serve`, `--resume-response`, `--session`,
-`--teammate` or `--dump-*` is a usage error. When an interactive session whose
+`--agent-name` or `--dump-*` is a usage error. When an interactive session whose
 transcript is on disk exits (`/exit`, Ctrl+C or Ctrl+D twice, EOF), the REPL
 prints, dim, `Resume this session with:` and `metacodes --resume <id>` (with
 `--state-dir <dir>` and/or `--sessions-dir <dir>` when those flags chose the

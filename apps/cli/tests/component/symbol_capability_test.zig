@@ -49,10 +49,10 @@ test "L2 follow-on: LSP 默认开,--no-lsp 关,--lsp 覆盖(最后一个赢)" {
     const Case = struct { argv: []const [*:0]const u8, want: bool, why: []const u8 };
     const cases = [_]Case{
         .{ .argv = &.{"metacodes"}, .want = true, .why = "裸启动 = 开(本次 follow-on 的核心翻转)" },
-        .{ .argv = &.{ "metacodes", "--lsp" }, .want = true, .why = "显式开(向后兼容旧命令行)" },
-        .{ .argv = &.{ "metacodes", "--no-lsp" }, .want = false, .why = "逃生口" },
-        .{ .argv = &.{ "metacodes", "--no-lsp", "--lsp" }, .want = true, .why = "后写覆盖先写" },
-        .{ .argv = &.{ "metacodes", "--lsp", "--no-lsp" }, .want = false, .why = "后写覆盖先写(反向)" },
+        .{ .argv = &.{ "metacodes", "-p", "hi", "--lsp" }, .want = true, .why = "显式开(向后兼容旧命令行)" },
+        .{ .argv = &.{ "metacodes", "-p", "hi", "--no-lsp" }, .want = false, .why = "逃生口" },
+        .{ .argv = &.{ "metacodes", "-p", "hi", "--no-lsp", "--lsp" }, .want = true, .why = "后写覆盖先写" },
+        .{ .argv = &.{ "metacodes", "-p", "hi", "--lsp", "--no-lsp" }, .want = false, .why = "后写覆盖先写(反向)" },
     };
     // arena:parseArgs 对值型 flag 会 dupe 字符串。这些用例目前只有布尔 flag,但用 arena
     // 收口,免得后来加一条带值的用例就静默漏内存。
@@ -124,7 +124,7 @@ test "L2 follow-on: 声明=接线 —— 默认装配 LSP Service,--no-lsp 真�
     }
     {
         var fx: AppFixture = undefined;
-        try fx.setup(&.{ "metacodes", "--permission", "bypassPermissions", "--no-lsp" });
+        try fx.setup(&.{ "metacodes", "-p", "hi", "--permission", "bypassPermissions", "--no-lsp" });
         defer fx.deinit();
         try std.testing.expect(fx.app.lsp_service == null);
     }

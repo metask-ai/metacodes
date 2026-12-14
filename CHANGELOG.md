@@ -10,7 +10,7 @@ status, compatibility boundaries, and entry points are defined by
 
 ## Unreleased
 
-- **The Bench workbench (`bench/`) moved to its own repository, [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench).** Install `metacodes-bench` from `git+https://github.com/metask-ai/metacodes-bench.git`. `metacodes bench` prints the updated install instructions and exits with status 2; Bench CI jobs and build targets have moved out of this repository.
+- **The Bench workbench (`bench/`) moved to its own repository, [metask-ai/metacodes-bench](https://github.com/metask-ai/metacodes-bench).** Install `metacodes-bench` from `git+https://github.com/metask-ai/metacodes-bench.git`. The `metacodes bench` subcommand, Bench CI jobs, and build targets have been removed from this repository.
 ### Added
 
 - **A compaction brings back the deferred tools found before it:** the tool
@@ -57,6 +57,18 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **CLI flag pruning, mode rejection, and fail-closed value validation:**
+  Removed the dead `metacodes update --pull` flag and `PullNotSupported` path,
+  the `metacodes bench` stub, and the redundant `--teammate` flag (process
+  teammates now spawn with `--agent-teams --agent-name`). Headless-only flags
+  (`--lsp`, `--no-lsp`, `--verification-*`, `--requirement-ledger*`,
+  `--model-display-name`, `--process-plugin-dir`, `--json`, `--stream-json`,
+  `--suspendable`, `--answers-file`) are now rejected at parse time in
+  unsupported modes before TUI handoff, `--web` and `serve` reject unforwarded
+  run-policy gate flags, and 15 value-taking flags (including `--session`
+  24-hex validation, `--parallel-tool-calls`, `--response-format`,
+  `--auth-precedence`, and `-p`/`--print`) fail closed on missing or invalid
+  values ([doc/API.md](doc/API.md)).
 - **`metacodes --version` and `metacodes-runner --version` default to one line:**
   `--version` now prints only `metacodes <version>` (matching `metacodes-tui --version`);
   pass `--version --verbose` for the 9-line build identity, while `--version --json`
