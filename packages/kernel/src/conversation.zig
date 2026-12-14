@@ -972,11 +972,19 @@ pub const Conversation = struct {
     };
 
     pub fn clearUserImageLocked(self: *Conversation, message_index: usize, block_index: usize) ?usize {
-        if (message_index >= self.messages.items.len) return null;
-        const m = self.messages.items[message_index];
-        if (block_index >= m.blocks.len or m.blocks[block_index] != .image) return null;
-        const img = m.blocks[block_index].image;
         const placeholder = self.allocator.dupe(u8, USER_IMAGE_CLEARED_STUB) catch return null;
+        return self.replaceUserImageLocked(message_index, block_index, placeholder);
+    }
+
+    pub fn replaceUserImageLocked(self: *Conversation, message_index: usize, block_index: usize, placeholder: []u8) ?usize {
+        if (message_index >= self.messages.items.len or block_index >= self.messages.items[message_index].blocks.len or
+            self.messages.items[message_index].blocks[block_index] != .image)
+        {
+            self.allocator.free(placeholder);
+            return null;
+        }
+        const m = self.messages.items[message_index];
+        const img = m.blocks[block_index].image;
         self.allocator.free(@constCast(img.media_type));
         self.allocator.free(@constCast(img.data));
         m.blocks[block_index] = .{ .text = placeholder };

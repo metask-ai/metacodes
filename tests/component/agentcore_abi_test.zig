@@ -11241,6 +11241,369 @@ test "L2 a user image from an earlier Run does not block text Runs after set_mod
     try std.testing.expectEqual(@as(usize, 3), server.requestCount());
 }
 
+const ISSUE_1453_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+const ISSUE_1453_ACCEPTED_PNG_B64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+const ISSUE_1453_PROVIDER_MESSAGE = "The request failed because the image format is not supported by the API.";
+const ISSUE_1453_REJECTION =
+    "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"" ++ ISSUE_1453_PROVIDER_MESSAGE ++ "\"}}";
+const ISSUE_1453_TOOL_STUB = "[The provider rejected the image this tool returned (HTTP 400: " ++ ISSUE_1453_PROVIDER_MESSAGE ++
+    "), so you never saw it. Do not guess what it shows; continue without it or try a different file.]";
+const ISSUE_1453_USER_STUB = "[The provider rejected an image attached to this message (HTTP 400: " ++ ISSUE_1453_PROVIDER_MESSAGE ++
+    "), and it was removed from the session. Its contents were never seen.]";
+const ISSUE_1453_HOST_MESSAGE = "The provider rejected an image (" ++ ISSUE_1453_PROVIDER_MESSAGE ++
+    "). It has been removed from this session; send your message again to continue.";
+const ISSUE_1453_REJECT_IMAGE = harness.MockServer.RejectRule{
+    .needle = ISSUE_1453_PNG_B64,
+    .status_line = "HTTP/1.1 400 Bad Request",
+    .body = ISSUE_1453_REJECTION,
+};
+const ISSUE_1453_MODEL = "claude-sonnet-4-20250514";
+
+fn issue1453ReadSse(a: std.mem.Allocator, root: []const u8, id: []const u8, name: []const u8, png_b64: []const u8) ![]u8 {
+    var png: [128]u8 = undefined;
+    const png_len = try std.base64.standard.Decoder.calcSizeForSlice(png_b64);
+    try std.base64.standard.Decoder.decode(png[0..png_len], png_b64);
+    const path = try std.fs.path.join(a, &.{ root, name });
+    defer a.free(path);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = png[0..png_len] });
+    const input = try std.fmt.allocPrint(a, "{{\\\"file_path\\\":\\\"{s}\\\"}}", .{harness.normalizeSlashes(path)});
+    defer a.free(input);
+    return toolUseSse(a, id, "Read", input);
+}
+
+const Issue1453Session = struct {
+    api: sdk.Api,
+    builtins: [1]wire.BytesViewV1 = .{sdk.bytesView("Read")},
+    host: wire.SessionHostConfigV1 = undefined,
+    callbacks: wire.SessionCallbacksV1 = undefined,
+    probe: ModelErrorProbe = .{},
+    runtime: ?*wire.RuntimeHandle = null,
+    session: ?*wire.SessionHandle = null,
+    diagnostic: wire.OwnedBytesV1 = .{ .ptr = null, .len = 0 },
+
+    fn init(self: *Issue1453Session, root: []const u8, url: []const u8) !void {
+        const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+        self.* = .{ .api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api))) };
+        errdefer self.deinit();
+        var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+        runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+        runtime_config.builtin_tools = &self.builtins;
+        runtime_config.builtin_tool_count = self.builtins.len;
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.runtime().create()(&runtime_config, null, &self.runtime, &self.diagnostic));
+        self.host = std.mem.zeroes(wire.SessionHostConfigV1);
+        self.host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+        self.host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+        self.host.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
+        self.host.shell_policy_code = wire.SHELL_DISABLED;
+        self.host.api_key = sdk.bytesView("test-key");
+        self.host.base_url = sdk.bytesView(url);
+        self.host.workspace_root = sdk.bytesView(root);
+        self.host.workspace_home = sdk.bytesView(root);
+        self.host.allowed_tools = &self.builtins;
+        self.host.allowed_tool_count = self.builtins.len;
+        self.callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+        self.callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+        self.callbacks.ctx = &self.probe;
+        self.callbacks.on_event = ModelErrorProbe.event;
+        var create = sessionCreateConfig(&self.host, ISSUE_1453_MODEL);
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.session().create()(self.runtime, &create, &self.callbacks, &self.session, &self.diagnostic));
+    }
+
+    fn deinit(self: *Issue1453Session) void {
+        if (self.session) |handle| _ = self.api.session().destroy()(handle, &self.diagnostic);
+        self.session = null;
+        self.api.bufferRelease()(&self.diagnostic);
+        if (self.runtime) |handle| _ = self.api.runtime().destroy()(handle, &self.diagnostic);
+        self.runtime = null;
+        self.api.bufferRelease()(&self.diagnostic);
+    }
+
+    fn options(max_turns: u32) wire.RunOptionsV1 {
+        var value = std.mem.zeroes(wire.RunOptionsV1);
+        value.struct_size = @sizeOf(wire.RunOptionsV1);
+        value.max_turns = max_turns;
+        return value;
+    }
+
+    fn runText(self: *Issue1453Session, run_id: u64, prompt: []const u8, max_turns: u32) !wire.RunResultV1 {
+        self.probe.reset();
+        const run_options = options(max_turns);
+        var result = std.mem.zeroes(wire.RunResultV1);
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.session().runText(self.session, run_id, sdk.bytesView(prompt), &run_options, &result, &self.diagnostic));
+        return result;
+    }
+
+    fn runImage(self: *Issue1453Session, run_id: u64, prompt: []const u8, png_b64: []const u8) !wire.RunResultV1 {
+        self.probe.reset();
+        const parts = [_]wire.RunInputPartV1{ sdk.textPart(prompt), sdk.imagePart("image/png", png_b64) };
+        const run_options = options(1);
+        var result = std.mem.zeroes(wire.RunResultV1);
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.session().runMultimodal(self.session, run_id, &parts, &run_options, &result, &self.diagnostic));
+        return result;
+    }
+
+    fn reopen(self: *Issue1453Session) !void {
+        var checkpoint = PublicCheckpointBuffer{};
+        defer checkpoint.deinit();
+        var limits = publicCheckpointLimits();
+        var sink = checkpoint.sink();
+        var export_config = std.mem.zeroes(wire.CheckpointExportConfigV1);
+        export_config.struct_size = @sizeOf(wire.CheckpointExportConfigV1);
+        export_config.limits = &limits;
+        export_config.sink = &sink;
+        var export_result = std.mem.zeroes(wire.CheckpointExportResultV1);
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.sessionControl().exportCheckpoint()(self.session, &export_config, &export_result, &self.diagnostic));
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.session().destroy()(self.session, &self.diagnostic));
+        self.session = null;
+        var source = checkpoint.source();
+        var restore_config = std.mem.zeroes(wire.SessionRestoreConfigV1);
+        restore_config.struct_size = @sizeOf(wire.SessionRestoreConfigV1);
+        restore_config.host = &self.host;
+        restore_config.source = &source;
+        restore_config.limits = &limits;
+        var restore_report = std.mem.zeroes(wire.OwnedBytesV1);
+        defer self.api.bufferRelease()(&restore_report);
+        try std.testing.expectEqual(wire.STATUS_OK, self.api.sessionControl().restore()(self.runtime, &restore_config, &self.callbacks, &self.session, &restore_report, &self.diagnostic));
+    }
+};
+
+fn contains(body: []const u8, needle: []const u8) bool {
+    return std.mem.indexOf(u8, body, needle) != null;
+}
+
+fn expectToolPairIntact(body: []const u8, tool_use_id: []const u8) !void {
+    var use_buf: [128]u8 = undefined;
+    var result_buf: [128]u8 = undefined;
+    try std.testing.expect(contains(body, try std.fmt.bufPrint(&use_buf, "{{\"type\":\"tool_use\",\"id\":\"{s}\",\"name\":\"Read\"", .{tool_use_id})));
+    try std.testing.expect(contains(body, try std.fmt.bufPrint(&result_buf, "{{\"type\":\"tool_result\",\"tool_use_id\":\"{s}\"", .{tool_use_id})));
+}
+
+test "L2 a tool image the provider rejected is not resent on the next text-only Run of the Session (issue #1453)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buffer);
+    const read_sse = try issue1453ReadSse(a, root, "tu_read", "pixel.png", ISSUE_1453_PNG_B64);
+    defer a.free(read_sse);
+    var server = try harness.MockServer.startCassetteRejecting(&.{ read_sse, FINAL_SSE }, ISSUE_1453_REJECT_IMAGE);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: Issue1453Session = undefined;
+    try fixture.init(root, url);
+    defer fixture.deinit();
+
+    const first = try fixture.runText(1, "look at pixel.png", 4);
+    const second_run_start = server.requestCount();
+    const second = try fixture.runText(2, "what should we do next?", 1);
+
+    const body = try requestBody(server, second_run_start);
+    try std.testing.expect(!contains(body, ISSUE_1453_PNG_B64));
+    try std.testing.expect(contains(body, ISSUE_1453_TOOL_STUB));
+    try std.testing.expect(contains(body, "look at pixel.png"));
+    try expectToolPairIntact(body, "tu_read");
+    try std.testing.expect(contains(body, "what should we do next?"));
+    try std.testing.expectEqual(wire.STOP_END_TURN, second.stop_reason_code);
+    try std.testing.expectEqual(wire.STOP_END_TURN, first.stop_reason_code);
+}
+
+fn expectRejectedImageError(probe: *const ModelErrorProbe, run_id: u64, message: []const u8) !void {
+    try std.testing.expectEqual(@as(usize, 1), probe.count);
+    try std.testing.expect(!probe.after_terminal and !probe.wrong_run);
+    const parsed = try sdk.decodeCoreEvent(std.testing.allocator, probe.json_buf[0..probe.json_len]);
+    defer parsed.deinit();
+    const got = parsed.value.known.model_error;
+    try std.testing.expectEqual(run_id, got.run_id);
+    try std.testing.expectEqualStrings(message, got.message);
+    try std.testing.expectEqual(sdk.protocol.ModelErrorCategory.invalid_request, got.category);
+    try std.testing.expectEqual(@as(?u16, 400), got.http_status);
+    try std.testing.expectEqual(sdk.protocol.ModelErrorRetry.not_retryable, got.retry);
+}
+
+const ISSUE_1453_OK = "HTTP/1.1 200 OK";
+const ISSUE_1453_BAD = "HTTP/1.1 400 Bad Request";
+
+test "L2 a tool image rejected again after its one stub retry ends the Run after exactly one retry (issue #1453)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buffer);
+    const read_sse = try issue1453ReadSse(a, root, "tu_read", "pixel.png", ISSUE_1453_PNG_B64);
+    defer a.free(read_sse);
+    var server = try harness.MockServer.startHttpCassette(
+        &.{ read_sse, ISSUE_1453_REJECTION, ISSUE_1453_REJECTION, FINAL_SSE },
+        &.{ ISSUE_1453_OK, ISSUE_1453_BAD, ISSUE_1453_BAD, ISSUE_1453_OK },
+    );
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: Issue1453Session = undefined;
+    try fixture.init(root, url);
+    defer fixture.deinit();
+
+    const result = try fixture.runText(1, "look at pixel.png", 4);
+    try std.testing.expectEqual(wire.STOP_API_ERROR, result.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+    try std.testing.expect(contains(try requestBody(server, 1), ISSUE_1453_PNG_B64));
+    const retry = try requestBody(server, 2);
+    try std.testing.expect(!contains(retry, ISSUE_1453_PNG_B64));
+    try std.testing.expect(contains(retry, ISSUE_1453_TOOL_STUB));
+    try expectToolPairIntact(retry, "tu_read");
+    try expectRejectedImageError(&fixture.probe, 1, ISSUE_1453_PROVIDER_MESSAGE);
+}
+
+test "L2 a user image the provider rejected ends the Run, tells the Host it was removed, and the next text Run goes through without it (issue #1453)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buffer);
+    var server = try harness.MockServer.startCassetteRejecting(&.{FINAL_SSE}, ISSUE_1453_REJECT_IMAGE);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: Issue1453Session = undefined;
+    try fixture.init(root, url);
+    defer fixture.deinit();
+
+    const first = try fixture.runImage(1, "describe this picture", ISSUE_1453_PNG_B64);
+    try std.testing.expectEqual(wire.STOP_API_ERROR, first.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    try std.testing.expect(contains(try requestBody(server, 0), ISSUE_1453_PNG_B64));
+    try expectRejectedImageError(&fixture.probe, 1, ISSUE_1453_HOST_MESSAGE);
+
+    const second = try fixture.runText(2, "describe it in words then", 1);
+    try std.testing.expectEqual(wire.STOP_END_TURN, second.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    const body = try requestBody(server, 1);
+    try std.testing.expect(!contains(body, ISSUE_1453_PNG_B64));
+    try std.testing.expect(contains(body, ISSUE_1453_USER_STUB));
+    try std.testing.expect(contains(body, "describe this picture"));
+    try std.testing.expect(contains(body, "describe it in words then"));
+}
+
+test "L2 a rejected user image stays replaced in the checkpoint, so a restored Session sends the stub (issue #1453)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buffer);
+    var server = try harness.MockServer.startCassetteRejecting(&.{FINAL_SSE}, ISSUE_1453_REJECT_IMAGE);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: Issue1453Session = undefined;
+    try fixture.init(root, url);
+    defer fixture.deinit();
+
+    const first = try fixture.runImage(1, "describe this picture", ISSUE_1453_PNG_B64);
+    try std.testing.expectEqual(wire.STOP_API_ERROR, first.stop_reason_code);
+    try fixture.reopen();
+
+    const second = try fixture.runText(2, "describe it in words then", 1);
+    try std.testing.expectEqual(wire.STOP_END_TURN, second.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    const body = try requestBody(server, 1);
+    try std.testing.expect(!contains(body, ISSUE_1453_PNG_B64));
+    try std.testing.expect(contains(body, ISSUE_1453_USER_STUB));
+    try std.testing.expect(contains(body, "describe this picture"));
+}
+
+test "L2 an image the provider accepted before stays when a later undelivered tool image is rejected (issue #1453)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buffer);
+    const read_seen = try issue1453ReadSse(a, root, "tu_seen", "seen.png", ISSUE_1453_ACCEPTED_PNG_B64);
+    defer a.free(read_seen);
+    const read_new = try issue1453ReadSse(a, root, "tu_read", "pixel.png", ISSUE_1453_PNG_B64);
+    defer a.free(read_new);
+    var server = try harness.MockServer.startCassetteRejecting(&.{ read_seen, FINAL_SSE, read_new, FINAL_SSE }, ISSUE_1453_REJECT_IMAGE);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    var fixture: Issue1453Session = undefined;
+    try fixture.init(root, url);
+    defer fixture.deinit();
+
+    const first = try fixture.runText(1, "look at seen.png", 4);
+    try std.testing.expectEqual(wire.STOP_END_TURN, first.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+    try std.testing.expect(contains(try requestBody(server, 1), ISSUE_1453_ACCEPTED_PNG_B64));
+
+    const second = try fixture.runText(2, "now look at pixel.png", 4);
+    try std.testing.expectEqual(wire.STOP_END_TURN, second.stop_reason_code);
+    try std.testing.expectEqual(@as(usize, 5), server.requestCount());
+    const rejected = try requestBody(server, 3);
+    try std.testing.expect(contains(rejected, ISSUE_1453_ACCEPTED_PNG_B64) and contains(rejected, ISSUE_1453_PNG_B64));
+    const retry = try requestBody(server, 4);
+    try std.testing.expect(contains(retry, ISSUE_1453_ACCEPTED_PNG_B64));
+    try std.testing.expect(!contains(retry, ISSUE_1453_PNG_B64));
+    try std.testing.expect(contains(retry, ISSUE_1453_TOOL_STUB));
+    try expectToolPairIntact(retry, "tu_seen");
+    try expectToolPairIntact(retry, "tu_read");
+}
+
+test "L2 a 400 that does not name an image, or that comes with no undelivered image, changes nothing (issue #1453)" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buffer);
+    {
+        const read_sse = try issue1453ReadSse(a, root, "tu_read", "pixel.png", ISSUE_1453_PNG_B64);
+        defer a.free(read_sse);
+        var server = try harness.MockServer.startHttpCassette(
+            &.{ read_sse, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"nope\"}}", FINAL_SSE },
+            &.{ ISSUE_1453_OK, ISSUE_1453_BAD, ISSUE_1453_OK },
+        );
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        var fixture: Issue1453Session = undefined;
+        try fixture.init(root, url);
+        defer fixture.deinit();
+
+        const first = try fixture.runText(1, "look at pixel.png", 4);
+        try std.testing.expectEqual(wire.STOP_API_ERROR, first.stop_reason_code);
+        try std.testing.expectEqual(@as(usize, 2), server.requestCount());
+        try expectRejectedImageError(&fixture.probe, 1, "nope");
+        const second = try fixture.runText(2, "what next?", 1);
+        try std.testing.expectEqual(wire.STOP_END_TURN, second.stop_reason_code);
+        const body = try requestBody(server, 2);
+        try std.testing.expect(contains(body, ISSUE_1453_PNG_B64));
+        try std.testing.expect(!contains(body, ISSUE_1453_TOOL_STUB));
+    }
+    {
+        const read_seen = try issue1453ReadSse(a, root, "tu_seen", "seen.png", ISSUE_1453_ACCEPTED_PNG_B64);
+        defer a.free(read_seen);
+        var server = try harness.MockServer.startHttpCassette(
+            &.{ read_seen, FINAL_SSE, ISSUE_1453_REJECTION, FINAL_SSE },
+            &.{ ISSUE_1453_OK, ISSUE_1453_OK, ISSUE_1453_BAD, ISSUE_1453_OK },
+        );
+        defer server.stop();
+        const url = try server.urlOwned(a);
+        defer a.free(url);
+        var fixture: Issue1453Session = undefined;
+        try fixture.init(root, url);
+        defer fixture.deinit();
+
+        try std.testing.expectEqual(wire.STOP_END_TURN, (try fixture.runText(1, "look at seen.png", 4)).stop_reason_code);
+        const second = try fixture.runText(2, "what next?", 1);
+        try std.testing.expectEqual(wire.STOP_API_ERROR, second.stop_reason_code);
+        try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+        try expectRejectedImageError(&fixture.probe, 2, ISSUE_1453_PROVIDER_MESSAGE);
+        const third = try fixture.runText(3, "and now?", 1);
+        try std.testing.expectEqual(wire.STOP_END_TURN, third.stop_reason_code);
+        const body = try requestBody(server, 3);
+        try std.testing.expect(contains(body, ISSUE_1453_ACCEPTED_PNG_B64));
+        try std.testing.expect(!contains(body, ISSUE_1453_TOOL_STUB));
+    }
+}
+
 test "Revision 21 Host capability declarations are validated before a Session exists" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

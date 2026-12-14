@@ -39,6 +39,7 @@ const error_class = @import("metacodes-ai").api.error_class;
 const compact_kernel = @import("compact_kernel.zig");
 const compaction_control = @import("compaction_control.zig");
 const result_projection = @import("result_projection.zig");
+const rejected_image = @import("rejected_image.zig");
 const result_budget_mod = @import("metacodes-kernel").result_budget;
 const verification_progress_mod = @import("verification_progress.zig");
 const requirement_ledger_mod = @import("requirement_ledger.zig");
@@ -3281,6 +3282,7 @@ const TurnDriver = struct {
         // re-issue cannot use it up.
         var request_stream_retries: u8 = 0;
         var request_overload_retries: u32 = 0;
+        var request_image_retries: u8 = 0;
         var request_attempts_spent: u32 = 0;
         var stream_attempts: u32 = 0;
         // The Run's count when this request started: the Run allowance this
@@ -3478,14 +3480,16 @@ const TurnDriver = struct {
             // budget at physical_attempt 1, so without a per-re-issue
             // discriminator the second attempt's id collides with the first's
             // — and a later resume's journal validation rejects the duplicate.
-            // Fold every same-turn re-issue (context recovery *and* bounded
-            // mid-stream retry) into the recorded generation; each outer
-            // `continue :request_recovery` advances exactly one of the three
+            // Fold every same-turn re-issue (context recovery, bounded
+            // mid-stream retry, overload retry and the rejected-image retry)
+            // into the recorded generation; each outer
+            // `continue :request_recovery` advances exactly one of these
             // counters, so the sum strictly increases per turn.
             const attempt_generation = context_recovery.attempts +
                 @as(usize, stream_turn_retries) +
                 @as(usize, request_stream_retries) +
-                @as(usize, request_overload_retries);
+                @as(usize, request_overload_retries) +
+                @as(usize, request_image_retries);
             if (!retry_ui.prepare(
                 request_sha256,
                 turns + 1,
@@ -3622,6 +3626,16 @@ const TurnDriver = struct {
                         return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stopReasonForAbort(opts.abort), .turns = turns, .tool_calls = total_tool_calls }) };
                     },
                     else => |e| {
+                        if (e == error.HttpError and history_images == .native and request_image_retries == 0) {
+                            if (try rejected_image.recover(conversation)) |recovery| switch (recovery) {
+                                .retry => {
+                                    request_image_retries += 1;
+                                    log.warn("agent", "provider rejected an undelivered tool image turn={d}: replaced with a stub, retrying once", .{turns + 1});
+                                    continue :request_recovery;
+                                },
+                                .stop => log.warn("agent", "provider rejected an undelivered user image turn={d}: replaced with a stub", .{turns + 1}),
+                            };
+                        }
                         log.err("agent", "sendMessageStream failed turn={d}: {s}", .{ turns + 1, @errorName(e) });
                         model_error.noteRequestError(e);
                         return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = .api_error, .turns = turns, .tool_calls = total_tool_calls }) };

@@ -21,6 +21,10 @@ pub fn isContextWindowExceeded(body: []const u8) bool {
     return false;
 }
 
+pub fn isImageRejection(status_code: u16, body: []const u8) bool {
+    return status_code == 400 and containsIgnoreCase(body, "image");
+}
+
 /// Numbers an overflow message may carry. Every field is optional: this is a
 /// best-effort reading across dialects, and the agent loop keeps a
 /// provider-neutral fallback (the last accepted prompt size) for messages that
@@ -233,6 +237,15 @@ test "context window exceeded classifier avoids unrelated request-too-large erro
     try std.testing.expect(!isContextWindowExceeded("{\"error\":{\"type\":\"request_too_large\",\"message\":\"body too large\"}}"));
     try std.testing.expect(!isContextWindowExceeded("{\"error\":{\"type\":\"overloaded_error\",\"message\":\"server overloaded\"}}"));
     try std.testing.expect(!isContextWindowExceeded("{\"error\":{\"message\":\"invalid model\"}}"));
+}
+
+test "an image rejection is an HTTP 400 whose body mentions an image in any case" {
+    const anthropic = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"The request failed because the image format is not supported by the API.\"}}";
+    try std.testing.expect(isImageRejection(400, anthropic));
+    try std.testing.expect(isImageRejection(400, "{\"error\":{\"message\":\"Invalid IMAGE data\"}}"));
+    try std.testing.expect(!isImageRejection(400, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"nope\"}}"));
+    try std.testing.expect(!isImageRejection(413, anthropic));
+    try std.testing.expect(!isImageRejection(500, anthropic));
 }
 
 test "overflow numbers: Anthropic prompt-is-too-long carries prompt actual and limit" {

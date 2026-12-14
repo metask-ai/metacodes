@@ -1422,6 +1422,26 @@ after the read, a fail-closed dialect) emits the short explicit placeholder
 support image input]` — never the multi-megabyte base64 payload and never a
 silently wedged session.
 
+A provider that refuses a request because of an image does not wedge the
+session either (#1453). When the answer is HTTP 400, its body mentions `image`
+in any case, and the request carried an image no earlier accepted request had
+carried (an undelivered image tool result or user `.image` block), the agent
+loop replaces every such image in the Conversation with a text record quoting
+the provider's message (at most about 200 bytes), since it cannot tell which
+one failed. Delivered images, tool_use/tool_result pairs and the rest of the
+history stay. The text is written once and never changes, and the shrunk
+history reaches the transcript and the AgentCore checkpoint, so a resumed or
+restored session sends the text too. If only tool result images were replaced,
+the loop sends the request again once in the same Run, so the model reads that
+it never saw the picture and continues; a second refusal ends the Run with
+`api_error`. If a user image (`--image`, `RUN_INPUT_PART_IMAGE`,
+`runUserParts`) was replaced, the Run ends with `api_error` without a retry and
+its `model_error.message` reads `The provider rejected an image (<provider
+message>). It has been removed from this session; send your message again to
+continue.`, with the 400's category, status and other fields. Any other 400 is
+reported as before
+([AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md#a-rejected-image)).
+
 Prompt-cache note: a text-only conversation serializes byte-identically to
 builds without this feature (OpenAI `content` stays a plain string unless the
 message actually contains an image), so existing cache prefixes are
