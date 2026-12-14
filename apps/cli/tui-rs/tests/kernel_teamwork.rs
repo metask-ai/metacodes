@@ -2,6 +2,8 @@
 
 mod kernel_support;
 
+use std::sync::Once;
+
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
@@ -91,11 +93,14 @@ fn start_with(
             .unwrap();
         assert!(status.success());
     }
-    std::fs::write(
-        sandbox.state.join("config.json"),
-        r#"{"teamwork":{"budget_usd":2,"max_rounds":1}}"#,
-    )
-    .unwrap();
+    static TEAMWORK_CONFIG: Once = Once::new();
+    TEAMWORK_CONFIG.call_once(|| {
+        std::fs::write(
+            sandbox.state.join("config.json"),
+            r#"{"teamwork":{"budget_usd":2,"max_rounds":1}}"#,
+        )
+        .unwrap();
+    });
     let provider = MockProvider::start(script);
     let (sink, inbox) = kernel_support::channel_sink();
     let mut cfg = kernel_support::config(&sandbox, &provider);

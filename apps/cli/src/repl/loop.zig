@@ -250,8 +250,11 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         abi_start.policy_json = try session_open.runPolicyJson(app, allocator, .{ .configured_mcp = false });
     };
     app.releaseTranscriptWriterForAbi();
-    var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice });
+    var teamwork_session: teamwork.Session = .{};
+    defer teamwork_session.board.deinit();
+    var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice, .teamwork = &teamwork_session.board });
     defer frontend.close() catch {};
+    defer teamwork_session.finish(&frontend);
     var team: teammates.Team = .{ .gpa = allocator, .api = kernel.api, .runtime = kernel.runtime };
     defer team.close();
     if (app.unbound() != null and first_id == .new) frontend.standIn(.{ .session_id = first_id.new[0..24].* });
@@ -287,8 +290,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         .team = &team,
     };
 
-    var teamwork_session: teamwork.Session = .{};
-    defer teamwork_session.deinit();
     if (tui_region) |*r| r.teamwork_board = &teamwork_session.board;
     defer if (tui_region) |*r| {
         r.teamwork_board = null;
@@ -343,7 +344,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         } else if (lead_reports.items.len > 0)
             lead_reports.toOwnedSlice(allocator) catch continue
         else if (tty)
-            readLineRaw(stdin_fd, allocator, &history, app, &tui_region.?, &unsent_draft, frontend.session()) catch |err| switch (err) {
+            readLineRaw(stdin_fd, allocator, &history, app, &tui_region.?, &unsent_draft, .{ .frontend = &frontend, .team = &teamwork_session }) catch |err| switch (err) {
                 // The double-press exits leave quietly, as Claude Code does;
                 // only `/exit` says goodbye.
                 error.Eof, error.ExitRequested, error.TerminateRequested => break,
@@ -699,7 +700,11 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .teamwork => {
-                    teamwork.handle(app, allocator, &teamwork_session, command.args, teamwork_reader.reader());
+                    teamwork_session.handle(&frontend, app.config.preview.features(), .{
+                        .state_root = app.stateRoot(),
+                        .abort = &app.abort,
+                        .reader = teamwork_reader.reader(),
+                    }, command.args);
                     continue;
                 },
                 // /btw <question>:侧问,不进对话历史(用临时 conversation 跑一次)
@@ -2221,8 +2226,9 @@ fn readLineRaw(
     app: *app_mod.App,
     region: *render_region_mod.RenderRegion,
     unsent_draft: *?input.LineEditor,
-    idle_session: ?*abi_session.Session,
+    idle: ?struct { frontend: *foreground.Frontend, team: *teamwork.Session },
 ) ![]u8 {
+    const idle_session = if (idle) |context| context.frontend.session() else null;
     const orig = enterTurnRaw(fd, unsent_draft) orelse {
         // 无法进 raw mode：退化
         return readLineBuffered(allocator, fd);
@@ -2355,6 +2361,7 @@ fn readLineRaw(
                 if (app.takeApiKeyCatalog()) redraw(region, &editor, app);
                 if (app.takeModelsRefresh()) redraw(region, &editor, app);
                 if (metaskListTick(app, region)) redraw(region, &editor, app);
+                if (idle) |context| context.team.poll(context.frontend);
                 if (region.teamworkChanged()) redraw(region, &editor, app);
             }
             if (rc <= 0) {

@@ -76,6 +76,23 @@ def test_exit_says_goodbye_under_the_echo(bin_path):
     a.assert_clean_exit()
 
 
+def test_teamwork_status_reads_a_saved_run_from_a_new_session(bin_path):
+    state = case_tmpdir("cc-tty-teamwork-state-")
+    run_dir = os.path.join(state, "teamwork", "approved1")
+    os.makedirs(os.path.join(run_dir, "seats"))
+    with open(os.path.join(run_dir, "run.json"), "w", encoding="utf-8") as f:
+        json.dump({"state": "approved", "detail": None, "repo": "fixture",
+                   "dispatched": {}, "audits": 0, "last_audit": None, "merge_conflicts": 0}, f)
+    with open(os.path.join(run_dir, "approved-config.json"), "w", encoding="utf-8") as f:
+        json.dump({"enabled": True, "budget_usd": 2}, f)
+    raw = run(bin_path, submit("/teamwork status approved1", '"run_id":"approved1"'),
+              env={"METACODES_HOME": state}, term_size=(30, 160))
+    screen = TTYAssert(raw, rows=30, cols=160)
+    screen.assert_prose_contains('"run_id":"approved1"')
+    screen.assert_prose_contains('"state":"approved"')
+    screen.assert_prose_contains('"remaining_usd":2')
+
+
 def _project_dir():
     """A repository of its own: `/skills` writes its `.claude/settings.local.json`."""
     project = case_tmpdir("cc-tty-skills-proj-")
