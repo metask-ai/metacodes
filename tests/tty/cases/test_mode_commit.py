@@ -145,17 +145,24 @@ def test_a_mode_chosen_before_ctrl_b_governs_the_backgrounded_turn(bin_path):
         text_then_tool("in the background", "Bash", json.dumps({"command": f"touch {marker}"})),
         text_turn("BACKGROUND-DONE"),
     ]
-    with SlowMockServer(turns) as srv:
-        run(bin_path, [READY, "type:do it", "key:enter", wait_for("esc to interrupt"),
-                       "key:shift_tab", "sleep:0.5", "raw:\\x02",
-                       wait_for("Running in the background", 30), "sleep:4"],
-            base_url=srv.url, cwd=work, startup_drain=0.8, per_key_drain=0.15)
+
+    def events():
+        yield from [READY, "type:do it", "key:enter", wait_for("esc to interrupt"),
+                    "key:shift_tab", "sleep:0.5", "raw:\\x02",
+                    wait_for("Running in the background", 30)]
         deadline = time.monotonic() + 10
         while len(srv.requests) < 3 and time.monotonic() < deadline:
-            time.sleep(0.2)
+            yield "strictsleep:0.1"
+
+    with SlowMockServer(turns) as srv:
+        run(bin_path, events(), base_url=srv.url, cwd=work, startup_drain=0.8, per_key_drain=0.15)
         requests = len(srv.requests)
     assert requests >= 3, f"the backgrounded turn should reach its Bash call ({requests} requests)"
     assert not os.path.exists(marker), "the backgrounded turn ran Bash in the mode the user left"
+    blocks = json.loads(srv.requests[2])["messages"][-1]["content"]
+    result = next((block for block in blocks if block["type"] == "tool_result"), None)
+    assert result and result.get("is_error"), "the model should receive a refusal for the background Bash call"
+    assert json.loads(result["content"])["error"]["code"] == "permission_denied"
 
 
 def test_a_mode_chosen_during_a_turn_governs_its_next_tool_call(bin_path):
