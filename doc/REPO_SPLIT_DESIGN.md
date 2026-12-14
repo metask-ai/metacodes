@@ -452,7 +452,7 @@ Ctrl+C、等它结束并带回退出码（`platform.process.execReplacing`）。
 | `teamwork run`、`status`、`resume` 和 teamwork MCP 服务 | 能，运行器已接受同样的参数；等 META-367 a2 合入后做 |
 | 打印模式（`-p`、`-`、`--resume-response`） | 能，运行器就是为它写的（`doc/HEADLESS_RUNNER.md`） |
 | `feedback reproduce` | 已做：运行器下载、解包并恢复（恢复逻辑在 core，ABI 为 `transcript->import_session`，来源 `metacodes`），用 `--restored-json <文件>` 报告会话；TUI 在同一进程组里等它结束后打开 |
-| `/feedback`、`/bug` 和报错上报（`repl/feedback_flow.zig`、`main.zig` 的 `feedback.build`） | 已做（`metacodes-tui`）：会话文件经 `transcript->export_session` 收集并脱敏到草稿目录，预览和问答在 TUI；上报内容、Metask 令牌、`Idempotency-Key`、上传和导出 zip 由运行器子命令 `metacodes feedback send` / `feedback export` 完成（`packages/runner/src/feedback_send.zig`，复用 `feedback.zig`、`feedback_bundle.zig`），ABI 没有反馈表。Zig REPL 仍在进程内调用同一份 runner 代码 |
+| `/feedback`、`/bug` 和报错上报 | 两种终端都由运行器组装报告、按目标站点选择登录凭据、上传和导出 ZIP。Rust TUI 经 `transcript->export_session` 准备脱敏文件，调用 `feedback send` 和 `feedback export`。Zig 终端与同目录的同版运行器通过 `feedback --draft-stdio` 管道交互，保留预览里的脱敏行号。运行器在内存里保留预览过的附件，确认后才上传，失败时可用原报告和同一提交标识导出。取消或关闭预览会释放草稿。自动报错只传模型和服务商标签及诊断字段。没有新增反馈 ABI。 |
 | 交互会话、`--web`、`serve` 和其余各组 | 不能，它们是 TUI 自己的运行路径，要经 ABI Session |
 
 ## 8. 第 2、3 步的任务分解

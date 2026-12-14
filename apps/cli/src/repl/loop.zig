@@ -290,6 +290,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     var teamwork_reader: TeamworkReader = .{ .host = &turn_host };
 
     while (true) {
+        feedback_flow.reports.reap();
         // SIGTERM or SIGHUP stopped the last Run, which closed its journal on
         // the way out; nothing more is read from a terminal that may be gone.
         if (app_mod.terminateRequested()) break;
@@ -373,7 +374,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             if (trimmed[0] == '/') {
                 feedback_flow.cancel();
             } else {
-                feedback_flow.answer(app, trimmed);
+                feedback_flow.answer(feedbackContext(app), trimmed);
                 continue;
             }
         }
@@ -566,7 +567,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .feedback => {
-                    feedback_flow.startSuggestion(app, command.args);
+                    feedback_flow.startSuggestion(feedbackContext(app), command.args);
                     continue;
                 },
                 .bug => {
@@ -1220,6 +1221,16 @@ fn credentialRejected(failure: ?sdk.protocol.ModelError) bool {
     return next_step.situation(category, known.code) == .credential_rejected;
 }
 
+fn feedbackContext(app: *app_mod.App) feedback_flow_mod.Context {
+    return .{
+        .root = app.stateRoot(),
+        .session = app.session_id,
+        .dir = app.sessionDir(),
+        .model = app.displayModel(),
+        .provider = app.providerLabel(),
+    };
+}
+
 fn nextStepFor(app: *app_mod.App, arena: std.mem.Allocator, failure: ?sdk.protocol.ModelError) error{OutOfMemory}!?[]u8 {
     const runner = @import("metacodes-runner");
     const next_step = runner.next_step;
@@ -1371,7 +1382,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
             var scratch = std.heap.ArenaAllocator.init(allocator);
             defer scratch.deinit();
             const failure = host.frontend.session().lastModelError(scratch.allocator());
-            defer host.feedback.reportModelError(app, host.frontend.session().session_id, failure);
+            defer host.feedback.reportModelError(feedbackContext(app), host.frontend.session().session_id, failure);
             if (credentialRejected(failure) and onMetaskSignIn(app)) g_metask_sign_in_refused = true;
             const advice = nextStepFor(app, scratch.allocator(), failure) catch null;
             const next = advice orelse "Retry with /retry, or switch models or compact the context first.";

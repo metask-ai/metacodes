@@ -182,7 +182,6 @@ pub fn main(init: std.process.Init) !void {
     @atomicStore(?*const fn () void, &app_mod.interrupt_listener, host_shutdown.request, .seq_cst);
     startup.initializeProcess(init, null, printHelp);
     defer startup.restoreProcess();
-    @import("metacodes-runner").feedback.build = .{ .commit = build_options.commit, .dirty = build_options.dirty };
     startup.recordInvocation(init, allocator);
     const leading_state_dir = startup.begin(init, allocator);
 

@@ -390,59 +390,6 @@ fn exchangeNow(gpa: std.mem.Allocator, io: std.Io, request: Exchange) ExchangeEr
     return .{ .status = status, .body = body };
 }
 
-var error_reports_in_flight: std.atomic.Value(u32) = .init(0);
-
-pub fn submitErrorInBackground(endpoint: Endpoint, report_json: []const u8, bearer: ?[]const u8) void {
-    const job = ErrorJob.create(endpoint, report_json, bearer) catch return;
-    const thread = platform.thread.spawn(.full, ErrorJob.run, .{job}) catch {
-        job.destroy();
-        return;
-    };
-    thread.detach();
-}
-
-pub fn awaitErrorReports(limit_ms: u64) void {
-    var waited: u64 = 0;
-    while (waited < limit_ms and error_reports_in_flight.load(.acquire) > 0) : (waited += 50) util_time.sleepMs(50);
-}
-
-const ErrorJob = struct {
-    arena: std.heap.ArenaAllocator,
-    origin: []const u8,
-    report_json: []const u8,
-    bearer: ?[]u8,
-
-    fn create(endpoint: Endpoint, report_json: []const u8, bearer: ?[]const u8) !*ErrorJob {
-        const job = try std.heap.page_allocator.create(ErrorJob);
-        job.arena = .init(std.heap.page_allocator);
-        _ = error_reports_in_flight.fetchAdd(1, .acq_rel);
-        errdefer job.destroy();
-        const a = job.arena.allocator();
-        job.origin = try a.dupe(u8, endpoint.origin);
-        job.report_json = try a.dupe(u8, report_json);
-        job.bearer = if (bearer) |token| try a.dupe(u8, token) else null;
-        return job;
-    }
-
-    fn destroy(job: *ErrorJob) void {
-        if (job.bearer) |token| std.crypto.secureZero(u8, token);
-        job.arena.deinit();
-        std.heap.page_allocator.destroy(job);
-        _ = error_reports_in_flight.fetchSub(1, .acq_rel);
-    }
-
-    fn run(job: *ErrorJob) void {
-        defer job.destroy();
-        var outcome = submit(std.heap.page_allocator, .{ .origin = job.origin }, .{
-            .report_json = job.report_json,
-            .idempotency_key = idempotencyKey(),
-            .bearer = job.bearer,
-            .timeout_ms = error_report_timeout_ms,
-        });
-        outcome.deinit(std.heap.page_allocator);
-    }
-};
-
 const testing = std.testing;
 
 test "a report carries the environment labels and drops what it does not have" {

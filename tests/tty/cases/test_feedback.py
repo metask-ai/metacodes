@@ -153,6 +153,43 @@ def test_bug_with_the_session_previews_then_uploads_it_with_secrets_masked(bin_p
             json.loads(line)
 
 
+def test_cancelling_a_preview_discards_the_draft_before_the_next_suggestion(bin_path):
+    with FeedbackService([(201, {"id": "FB-NEXT"})]) as service:
+        drive(bin_path, service, [
+            "type:" + PROMPT, "key:enter", READY,
+            "type:/bug discarded", "key:enter", wait_for("[y/N]"),
+            "type:y", "key:enter", wait_for("Upload them?"),
+            "type:/cancel", "key:enter", wait_for("Feedback cancelled"),
+            "type:/feedback keep", "key:enter", wait_for("Sent as FB-NEXT"),
+        ])
+        requests = service.wait(1)
+    assert len(requests) == 1
+    report, files = report_of(requests[0])
+    assert report["kind"] == "suggestion" and report["description"] == "keep"
+    assert "session_id" not in report and not files
+
+
+def test_export_after_refusal_keeps_the_same_masked_draft_and_key(bin_path):
+    with FeedbackService([(413, {"error": "too large"})]) as service:
+        _, state = drive(bin_path, service, [
+            "type:" + PROMPT, "key:enter", READY,
+            "type:/bug export this", "key:enter", wait_for("[y/N]"),
+            "type:y", "key:enter", wait_for("Upload them?"),
+            "type:y", "key:enter", wait_for("as a zip file"),
+            "type:y", "key:enter", wait_for("Saved the report to"),
+        ])
+        requests = service.wait(1)
+    assert len(requests) == 1
+    report, files = report_of(requests[0])
+    key = requests[0]["headers"]["idempotency-key"]
+    assert "transcript.jsonl" in files and SECRET.encode() not in requests[0]["body"]
+    with zipfile.ZipFile(os.path.join(state, "feedback", f"metacodes-feedback-{key[:12]}.zip")) as archive:
+        assert json.loads(archive.read("report.json")) == report
+        assert set(archive.namelist()) == {"report.json"} | {"files/" + name for name in files}
+        for name, data in files.items():
+            assert archive.read("files/" + name).rstrip(b"\r\n") == data
+
+
 def test_a_refused_upload_offers_the_report_as_a_zip(bin_path):
     with FeedbackService([(413, {"error": "request body too large"})]) as service:
         screen, state = drive(bin_path, service, [
