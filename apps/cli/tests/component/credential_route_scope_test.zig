@@ -1483,8 +1483,12 @@ test "L2 credential scope: a locked default does not hide a live route change" {
     picker.open(app, &ui, .unguarded);
     picker.onPaste(&ui, "relay-model", .unguarded);
     ui.picker.presetScope(.global);
-    const lock = try std.fmt.allocPrint(a, "{d} 4102444800000", .{@import("platform").process.currentPid()});
-    try case.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "config.json.lock", .data = lock });
+    {
+        const lock = try case.tmp.dir.createFile(std.testing.io, "config.json.lock", .{ .exclusive = true });
+        defer lock.close(std.testing.io);
+        const future = std.Io.Timestamp.now(std.testing.io, .real).addDuration(.fromSeconds(3600));
+        try lock.setTimestamps(std.testing.io, .{ .modify_timestamp = .{ .new = future } });
+    }
     const result = picker.onKey(app, &ui, .enter, .unguarded);
     try std.testing.expectEqualStrings("relay-model", app.activeModel());
     try std.testing.expect(result == .committed);
