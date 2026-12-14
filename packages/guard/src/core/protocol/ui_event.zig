@@ -30,54 +30,13 @@ const observation = @import("../../tools/observation.zig");
 const output_semantics = @import("../output_semantics.zig");
 const file_change = @import("../file_change.zig");
 const abort = @import("metacodes-base").util.abort;
-const types = @import("metacodes-ai").types; // UI-free 核心类型(PermissionMode/ReasoningEffort)
+const shared = @import("metacodes-base").wire_v1;
 const prompt_sections = @import("../prompt_sections.zig");
 const goal = @import("../goal.zig");
 
-/// **跨 UI session 配置变更**(U4)。多 UI 附着同一 session 时的状态广播源。
-/// 只含**跨 UI 关心的 session 级配置**——model/mode/dirs/reasoning;theme 是
-/// TUI 呈现层本地态(web/gui 各有自己的),不进核心事件(且 theme.Variant 是 UI 类型,
-/// 进核心会破坏 lib UI-free 边界)。用 union → CoreEvent 只加 1 个 case,加轴时内层
-/// exhaustive switch 编译期强制所有消费者处理。
-///
-/// **借用契约(Linus U4 定)**:.model/.dirs 是 borrow slice,**只在 emit 同步窗口有效**;
-/// sink 若跨线程留存(web journal)必须落地时 dup。.mode/.reasoning 值语义,安全。
-pub const ConfigChange = union(enum) {
-    model: []const u8, // 新 model(borrow;sink 跨线程留存须 dup)
-    mode: types.PermissionMode, // 值语义
-    dirs: []const u8, // 新增/变更的目录(borrow;sink 跨线程留存须 dup)
-    reasoning: ?types.ReasoningEffort, // 值语义
-    /// issue #16:路由变更。model 名不足以标识路由——同一个可见 model 名可能来自
-    /// 不同 provider / channel / 协议 / 账号,只广播 model 名会让进程外 UI 显示一条
-    /// 它无法区分的"变更"。全部是 borrow(同 config_changed 契约)。
-    route: Route,
-};
-
-pub const Route = struct {
-    provider_id: []const u8,
-    channel_id: []const u8,
-    protocol: []const u8,
-    /// 线上真正发送的 model id。
-    request_model_id: []const u8,
-    /// `offer-<32 hex>`;进程外 UI 用它精确指认这条路由。
-    offer_id: []const u8,
-    /// 绑定的凭证引用(账号),无绑定为 null。**永不含密钥**。
-    credential_ref: ?[]const u8 = null,
-    /// 作用域:once / session / global。
-    scope: []const u8,
-};
-
-/// **session 生命周期事件**(U5)。进 journal seq 流(附着重放可见 session 边界)。同 config_changed
-/// 用 union → CoreEvent 只加 1 case,加变体时内层 exhaustive switch 编译期强制消费者处理。
-/// created="session 诞生"一次性,挂**事件流建立点作 seq 0**(非 App 装配/attach——那样丢/重复);
-/// closed 在 session 结束。payload=session_id(borrow;sink 跨线程留存须 dup,同 config_changed 契约)。
-/// **loaded(/resume)暂不列**:它需 SessionId.fromSlice(M1 未实现)+ 修 session_id 漂移
-/// (handleResume 换 conversation 但不改 session_id,task#16)——待那个 bounded fix 落地再加
-/// loaded 变体(遵"声明=接线=测试":不声明未接线的变体)。
-pub const SessionLifecycle = union(enum) {
-    created: []const u8, // session_id
-    closed: []const u8, // session_id
-};
+pub const ConfigChange = shared.ConfigChange;
+pub const Route = shared.Route;
+pub const SessionLifecycle = shared.SessionLifecycle;
 
 /// **agent 生命周期事件**(U6,诉求②"agent 切换")。父 session 事件流上广播子 agent(Task/subagent)
 /// 的 spawn/状态跃迁/结束,供进程外 UI 画 agent roster/切换。**非** subagent 内层事件转发
@@ -120,20 +79,7 @@ pub const TasksChanged = union(enum) {
     },
 };
 
-/// **配置变更事件出口**(U4)。App **持有**(非借生成期 backend——config 变更在 run 外的
-/// 空闲点),生命周期=session。各轴的**单写侧**(model→syncModelMirrors、mode→
-/// permission_ctx.setMode、dirs/reasoning→App 方法)在 mutate 后经它 emit。driver 单线程 emit。
-///
-/// **借用契约**:传入的 ConfigChange 里 .model/.dirs 是 borrow，**只在本 emit 调用同步窗口有效**。
-/// sink 实现若跨线程留存（web journal 落盘供 SSE 线程读）**必须在 emitFn 内 dup**；同步消费
-/// （TUI 立即重绘）即用即弃。此契约与 CoreEvent 其余 borrow slice 一致（消费者留存自负拷贝）。
-pub const ConfigEventSink = struct {
-    ctx: *anyopaque,
-    emitFn: *const fn (ctx: *anyopaque, ev: ConfigChange) void,
-    pub fn emit(self: ConfigEventSink, ev: ConfigChange) void {
-        self.emitFn(self.ctx, ev);
-    }
-};
+pub const ConfigEventSink = shared.ConfigEventSink;
 
 /// **工具→父 backend 的通知通路**(U6 A2)。工具(Task 生 subagent / TaskUpdate 改 DAG)是**单向
 /// 通知**发起方,该上 CoreEvent 跨进程总线,但 ToolContext 原本只有请求-响应 UiRequester +

@@ -1,6 +1,6 @@
 const std = @import("std");
 const sdk = @import("agentcore-sdk");
-pub const NativeMode = @import("metacodes-internal").types.PermissionMode;
+pub const NativeMode = @import("metacodes-base").util.permission_mode.PermissionMode;
 
 pub fn parseName(name: []const u8) ?NativeMode {
     return toKernel(sdk.types.PermissionMode.parseName(name) orelse return null);

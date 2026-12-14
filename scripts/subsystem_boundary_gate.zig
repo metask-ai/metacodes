@@ -73,6 +73,22 @@ const Subsystem = struct {
 
 const SUBSYSTEMS = [_]Subsystem{
     .{
+        .name = "permission mode values",
+        .dir = "packages/base/src/util",
+        .recursive = false,
+        .only = &.{"permission_mode.zig"},
+        .modules = &.{},
+        .reaches = &.{},
+    },
+    .{
+        .name = "model error values",
+        .dir = "packages/base/src/api",
+        .recursive = false,
+        .only = &.{"model_error.zig"},
+        .modules = &.{},
+        .reaches = &.{},
+    },
+    .{
         // The provider kernel: `std`, `types.zig`, the approved leaf
         // utilities, and the portable platform layer. Not the transport, not
         // a UI.
@@ -82,6 +98,7 @@ const SUBSYSTEMS = [_]Subsystem{
         .modules = &.{ "std", "builtin", "platform" },
         .reaches = &.{
             "packages/ai/src/types.zig",
+            "packages/base/src/util/permission_mode.zig",
             "packages/base/src/util/reasoning_effort.zig",
             "packages/base/src/util/model.zig",
             "packages/base/src/util/pricing.zig",
@@ -189,6 +206,7 @@ const SUBSYSTEMS = [_]Subsystem{
             "packages/ai/src/api/last_error.zig",
             "packages/ai/src/api/model_adapter.zig",
             "packages/ai/src/api/model_error.zig",
+            "packages/base/src/api/model_error.zig",
             "packages/base/src/api/model_name.zig",
             "packages/ai/src/api/provider.zig",
             "packages/ai/src/api/request.zig",
@@ -217,6 +235,7 @@ const SUBSYSTEMS = [_]Subsystem{
             "packages/guard/src/tools/observation.zig",
             "packages/base/src/tools/test_tmp.zig",
             "packages/ai/src/types.zig",
+            "packages/base/src/util/permission_mode.zig",
             "packages/base/src/util/reasoning_effort.zig",
             "packages/base/src/util/abort.zig",
             "packages/base/src/util/fs.zig",

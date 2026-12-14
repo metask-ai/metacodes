@@ -6,11 +6,6 @@
 //!   经 AgentCore ABI Session 运行(web/abi_host.zig 把 ABI 事件写进 journal,UI 请求走
 //!   WebBackend 对话框;ABI Session 自己存 transcript)→ journal 通告 run_done(endRun)→ 回到等待。
 //!
-//! journal 的每一行都经 core/protocol/wire.zig 写成 v1 行(doc/WIRE_PROTOCOL.md):host 行
-//! (user_message/run_done/command_result/message_rejected)经 WebBackend.journalHost/endRun,
-//! 内核事件与 config_changed 经 WebBackend.journalEvent(Run 内带 run_id),session_lifecycle
-//! 经 wire.writeEvent。本文件不手写任何 journal 行。
-//!
 //! 生成期入队的消息天然排队(inbox 是 SubmissionQueue,线程安全),本轮结束逐条续跑——
 //! 对齐 TUI 的 commandQueue 语义,但不需要 watcher 线程:HTTP 线程就是输入线程。
 //!
@@ -38,7 +33,7 @@ const server_mod = @import("server.zig");
 const submission_mod = @import("submission.zig");
 const log = @import("metacodes-base").util.log;
 const util_json = @import("metacodes-base").util.json;
-const wire = @import("metacodes-internal").core.protocol.wire;
+const wire = @import("metacodes-base").wire_v1;
 const permission_names = @import("../permission_names.zig");
 
 const EventJournal = journal_mod.EventJournal;
@@ -46,7 +41,6 @@ const WebBackend = backend_mod.WebBackend;
 const WebServer = server_mod.WebServer;
 const Submission = submission_mod.Submission;
 const SubmissionQueue = submission_mod.SubmissionQueue;
-const ui_event = @import("metacodes-internal").core.protocol.ui_event;
 
 fn stringifyJson(allocator: std.mem.Allocator, value: anytype) ![]u8 {
     const raw = try std.json.Stringify.valueAlloc(allocator, value, .{});
@@ -64,12 +58,12 @@ fn stringifyJson(allocator: std.mem.Allocator, value: anytype) ![]u8 {
 pub const WebConfigSink = struct { // U10-D:daemon app_driver 复用
     wb: *WebBackend,
     mode_source: enum { app, kernel } = .app,
-    fn emitThunk(ctx: *anyopaque, ev: ui_event.ConfigChange) void {
+    fn emitThunk(ctx: *anyopaque, ev: wire.ConfigChange) void {
         const self: *WebConfigSink = @ptrCast(@alignCast(ctx));
         if (self.mode_source == .kernel and ev == .mode) return;
         self.wb.journalEvent(.{ .config_changed = ev }); // journal dup → borrow 同步序列化后即可释放
     }
-    pub fn sink(self: *WebConfigSink) ui_event.ConfigEventSink { // U10-D 复用
+    pub fn sink(self: *WebConfigSink) wire.ConfigEventSink { // U10-D 复用
         return .{ .ctx = @ptrCast(self), .emitFn = &emitThunk };
     }
 };
@@ -77,8 +71,8 @@ pub const WebConfigSink = struct { // U10-D:daemon app_driver 复用
 /// U5 B2:把一条 session_lifecycle 事件以 wire v1 行写进 journal（进 seq 流，附着重放可见
 /// session 边界）。created 挂 journal init 后（seq 0），closed 挂 journal.close 前。不属于
 /// 任何 Run,故无 run_id。best-effort（OOM 静默丢）。
-pub fn journalSessionLifecycle(journal: *EventJournal, alloc: std.mem.Allocator, ev: ui_event.SessionLifecycle) void { // U10-D 复用
-    const line = wire.writeEvent(alloc, .{ .session_lifecycle = ev }) catch return;
+pub fn journalSessionLifecycle(journal: *EventJournal, alloc: std.mem.Allocator, ev: wire.SessionLifecycle) void { // U10-D 复用
+    const line = wire.writeJournalEvent(alloc, null, .{ .session_lifecycle = ev }) catch return;
     defer alloc.free(line);
     journal.append(line);
 }

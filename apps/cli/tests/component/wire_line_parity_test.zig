@@ -48,3 +48,31 @@ test "L2 wire lines: every event the ABI and the wire share reaches a web or dae
     }
     try std.testing.expectEqual(@as(usize, 0), differs);
 }
+
+test "L2 web wire lines: local configuration and session events match native bytes inside and outside a run" {
+    const shared = @import("metacodes-base").wire_v1;
+    const a = std.testing.allocator;
+    const events = [_]shared.JournalEvent{
+        .{ .session_lifecycle = .{ .created = "session" } },
+        .{ .config_changed = .{ .model = "m\"1" } },
+        .{ .config_changed = .{ .reasoning = null } },
+        .{ .config_changed = .{ .mode = .accept_edits } },
+        .{ .config_changed = .{ .dirs = "目录/\xff" } },
+        .{ .config_changed = .{ .route = .{ .provider_id = "p", .channel_id = "c", .protocol = "test", .request_model_id = "m", .offer_id = "o", .scope = "session" } } },
+        .{ .text_chunk = "a\nb" },
+        .stream_done,
+        .{ .session_lifecycle = .{ .closed = "session" } },
+    };
+    for (events) |event| {
+        const native: CoreEvent = switch (event) {
+            inline else => |value, tag| @unionInit(CoreEvent, @tagName(tag), value),
+        };
+        for ([_]?wire.RunContext{ null, .{ .run_id = 3 }, .{ .run_id = 7, .trace_id = "trace" } }) |context| {
+            const expected = if (context) |run| try wire.writeRunEvent(a, run, native) else try wire.writeEvent(a, native);
+            defer a.free(expected);
+            const actual = try shared.writeJournalEvent(a, context, event);
+            defer a.free(actual);
+            try std.testing.expectEqualStrings(expected, actual);
+        }
+    }
+}

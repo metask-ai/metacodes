@@ -1,6 +1,7 @@
 const std = @import("std");
 
 pub const api = struct {
+    pub const model_error = @import("api/model_error.zig");
     pub const model_name = @import("api/model_name.zig");
 };
 pub const app = struct {
@@ -36,6 +37,7 @@ pub const util = struct {
     pub const model = @import("util/model.zig");
     pub const path = @import("util/path.zig");
     pub const pricing = @import("util/pricing.zig");
+    pub const permission_mode = @import("util/permission_mode.zig");
     pub const reasoning_effort = @import("util/reasoning_effort.zig");
     pub const secure = @import("util/secure.zig");
     pub const session_id = @import("util/session_id.zig");

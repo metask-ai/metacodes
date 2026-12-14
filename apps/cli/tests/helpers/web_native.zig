@@ -12,7 +12,13 @@ fn emit(ctx: *anyopaque, _: SessionId, event: core.ui_event.CoreEvent) void {
     if (event == .usage) {
         if (web.usage_totals) |totals| totals.apply(event.usage);
     }
-    web.journalEvent(event);
+    const run_id = web.runId();
+    const line = if (run_id == 0)
+        core.wire.writeEvent(web.allocator, event) catch return
+    else
+        core.wire.writeRunEvent(web.allocator, .{ .run_id = run_id }, event) catch return;
+    defer web.allocator.free(line);
+    web.journalLine(line);
 }
 
 fn poll(_: *anyopaque, _: SessionId) ?core.ui_event.UiEvent {

@@ -88,7 +88,6 @@ const shared = @import("metacodes-base").wire_v1;
 const PermissionChoice = @import("metacodes-guard").core.protocol.permission_choice.PermissionChoice;
 const prompt_sections = @import("metacodes-guard").core.prompt_sections;
 const goal = @import("metacodes-guard").core.goal;
-const typed_submission = @import("../typed_submission.zig");
 
 const CoreEvent = ui_event.CoreEvent;
 const UiRequest = ui_request.UiRequest;
@@ -99,66 +98,9 @@ pub const SCHEMA_VERSION = shared.SCHEMA_VERSION;
 pub const RequestClosed = shared.RequestClosed;
 pub const NoAnswer = shared.NoAnswer;
 
-/// The Run a CoreEvent belongs to, as the EventSink reported it, and the
-/// opaque trace ID the Host's caller attached to the submission.
-pub const RunContext = struct {
-    run_id: u64,
-    trace_id: ?[]const u8 = null,
-};
-
-/// Events a session service emits around the kernel's. Borrowed slices.
-pub const HostEvent = union(enum) {
-    /// A queued submission became the input of Run `run_id` (`UserMessage`).
-    user_message: UserMessage,
-    /// Run `run_id` ended: `stop_reason` when it returned, `error_name` when
-    /// it failed. `model_error` says why, when the stop was a model failure.
-    run_done: struct { run_id: u64, trace_id: ?[]const u8 = null, stop_reason: ?[]const u8 = null, error_name: ?[]const u8 = null, model_error: ?@import("metacodes-ai").api.model_error.Detail.View = null },
-    /// A configuration command was applied (`ok`) or refused. `command` names
-    /// it: SessionHost's `Command` tag, or the verb of a `--web`/`serve`
-    /// `/command` line (`mode`, `edit`, …; `shell` for `!cmd`, `prompt` for
-    /// plain text). `error_name` is set exactly when `ok` is false. `message`
-    /// is what the command reports for a person (`--web`/`serve`: its outcome
-    /// or a shell command's output); SessionHost has none.
-    command_result: struct { command: []const u8, ok: bool, error_name: ?[]const u8 = null, message: ?[]const u8 = null },
-    /// A message (`--web`/`serve` `POST /message`, UDS `message`; a
-    /// SessionHost `Submission`) started no Run: its `model` or
-    /// `permission_mode` was refused, neither was applied
-    /// and its `text` stayed out of the conversation. It takes the place of
-    /// that message's `user_message`. `model` and `permission_mode` repeat
-    /// what the message asked for (null when not given; the mode in the
-    /// spelling `/state` reports); `message` says why, in words.
-    message_rejected: struct { message: []const u8, text: []const u8, model: ?[]const u8 = null, permission_mode: ?[]const u8 = null },
-    /// The Session can no longer run; the Host must close it. Work still
-    /// queued was dropped and is counted.
-    session_poisoned: struct { error_name: []const u8, dropped: usize },
-    /// Run `run_id` resumes a Run that ended `suspended` on UI request
-    /// `request_id`, whose `ui_request_closed` precedes this line (#446). It
-    /// takes the place of `user_message` as the Run's first line, and
-    /// `trace_id` is the suspended Run's.
-    run_resumed: struct { run_id: u64, trace_id: ?[]const u8 = null, request_id: u64 },
-};
-
-/// `user_message`'s payload. `text` is the submitted text. `replaces` is the
-/// 1-based position of the user message it was submitted to replace
-/// (edit-and-rerun): that message and everything after it leave the
-/// conversation before the Run, unless `run_done` names the refusal
-/// (`PositionOutOfRange`, `NotUserMessage`, `PositionCompacted`). Null when
-/// the text is appended after the whole conversation.
-///
-/// A typed submission (#447) adds `source`, `kind`, `idempotency_key` and
-/// `attributes` (one JSON object), appended under doc/WIRE_PROTOCOL.md §4's
-/// additive rule 2. Each is written only when the submission had it, so the
-/// line of a submission without them keeps its bytes.
-pub const UserMessage = struct {
-    run_id: u64,
-    trace_id: ?[]const u8 = null,
-    text: []const u8,
-    replaces: ?usize = null,
-    source: ?[]const u8 = null,
-    kind: ?[]const u8 = null,
-    idempotency_key: ?[]const u8 = null,
-    attributes: []const typed_submission.Attribute = &.{},
-};
+pub const RunContext = shared.RunContext;
+pub const HostEvent = shared.HostEvent;
+pub const UserMessage = shared.UserMessage;
 
 /// The `type`s of the lines this module writes or reads besides the event
 /// tags.
@@ -227,77 +169,14 @@ pub fn writeRunEvent(allocator: std.mem.Allocator, context: RunContext, event: C
     return shared.finishLine(allocator, &out);
 }
 
-/// One HostEvent as a wire line, caller-owned.
-pub fn writeHostEvent(allocator: std.mem.Allocator, event: HostEvent) error{OutOfMemory}![]u8 {
-    var out: std.Io.Writer.Allocating = .init(allocator);
-    defer out.deinit();
-    var json: std.json.Stringify = .{ .writer = &out.writer };
-    writeHostEventTo(&json, event) catch return error.OutOfMemory;
-    return shared.finishLine(allocator, &out);
-}
-
-fn writeHostEventTo(json: *std.json.Stringify, event: HostEvent) std.json.Stringify.Error!void {
-    try json.beginObject();
-    try json.objectField("v");
-    try json.write(SCHEMA_VERSION);
-    try json.objectField("type");
-    try json.write(@tagName(event));
-    try json.objectField("data");
-    switch (event) {
-        .user_message => |message| try writeUserMessage(json, message),
-        inline else => |payload| try json.write(payload),
-    }
-    try json.endObject();
-}
-
-fn writeUserMessage(json: *std.json.Stringify, message: UserMessage) std.json.Stringify.Error!void {
-    try json.beginObject();
-    try json.objectField("run_id");
-    try json.write(message.run_id);
-    try json.objectField("trace_id");
-    try json.write(message.trace_id);
-    try json.objectField("text");
-    try json.write(message.text);
-    try json.objectField("replaces");
-    try json.write(message.replaces);
-    if (message.source) |source| {
-        try json.objectField("source");
-        try json.write(source);
-    }
-    if (message.kind) |kind| {
-        try json.objectField("kind");
-        try json.write(kind);
-    }
-    if (message.idempotency_key) |key| {
-        try json.objectField("idempotency_key");
-        try json.write(key);
-    }
-    if (message.attributes.len != 0) {
-        try json.objectField("attributes");
-        try typed_submission.writeAttributes(json, message.attributes);
-    }
-    try json.endObject();
-}
+pub const writeHostEvent = shared.writeHostEvent;
 
 fn writeEventTo(json: *std.json.Stringify, event: CoreEvent) std.json.Stringify.Error!void {
     return writeEventToWith(json, null, event);
 }
 
 fn writeEventToWith(json: *std.json.Stringify, context: ?RunContext, event: CoreEvent) std.json.Stringify.Error!void {
-    try json.beginObject();
-    try json.objectField("v");
-    try json.write(SCHEMA_VERSION);
-    try json.objectField("type");
-    try json.write(@tagName(event));
-    if (context) |run| {
-        try json.objectField("run_id");
-        try json.write(run.run_id);
-        if (run.trace_id) |trace_id| {
-            try json.objectField("trace_id");
-            try json.write(trace_id);
-        }
-    }
-    try json.objectField("data");
+    try shared.beginEvent(json, context, @tagName(event));
     switch (event) {
         .prompt_manifest => |manifest| try writeManifest(json, manifest),
         .goal_updated => |updated| try writeGoal(json, updated),

@@ -1,7 +1,7 @@
 const std = @import("std");
 const sdk = @import("agentcore-sdk");
 
-pub const schema_version = 1;
+pub const schema_version = @import("metacodes-base").wire_v1.SCHEMA_VERSION;
 
 pub const Error = error{ OutOfMemory, InvalidEvent };
 
