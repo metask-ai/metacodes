@@ -5,7 +5,8 @@ const kernel_commands = @import("kernel_commands.zig");
 const types = @import("metacodes-internal").types;
 const build_options = @import("build_info");
 
-pub const std_options = startup.std_options;
+const launch = @import("metacodes-base").app.startup;
+pub const std_options = launch.std_options;
 
 const help =
     \\metacodes-runner: run one prompt without a terminal UI, then exit.
@@ -41,16 +42,22 @@ const help =
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
-    startup.initializeProcess(init, build_options.release_layout, .{ .short = printHelp, .all = printHelp });
-    defer startup.restoreProcess();
+    const argv = try init.minimal.args.toSlice(allocator);
+    launch.initializeProcess(argv, build_options.release_layout, printHelp);
+    defer launch.restoreProcess();
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "--help-all")) {
+        printHelp();
+        std.process.exit(0);
+    }
     startup.recordForwardedCommand(allocator);
     @import("feedback.zig").build = .{ .commit = build_options.commit, .dirty = build_options.dirty };
-    const leading_state_dir = startup.begin(init, allocator);
-    if (kernel_commands.run(init, allocator, leading_state_dir, startKernelForCommand)) |code| {
+    const directories = launch.Directories.parse(argv);
+    startup.begin(directories);
+    if (kernel_commands.run(init, allocator, directories, startKernelForCommand)) |code| {
         std.process.exit(code);
     }
     var headless: Headless = .{};
-    try startup.start(init, leading_state_dir, headless.frontend());
+    try startup.start(init, directories, headless.frontend());
 }
 
 fn startKernelForCommand(state_dir: []const u8) bool {

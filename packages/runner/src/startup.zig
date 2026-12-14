@@ -42,7 +42,7 @@ const metask_oauth = @import("metacodes-internal").api.metask_oauth;
 const provider_host = @import("metacodes-internal").provider.host;
 const swarm_context = @import("metacodes-internal").swarm.context;
 const swarm_teammate_process = @import("metacodes-internal").swarm.teammate_process;
-const platform_fs = @import("metacodes-internal").platform.fs;
+const launch = @import("metacodes-base").app.startup;
 const abort = @import("metacodes-internal").util.abort;
 const tool_result_metrics = @import("metacodes-internal").core.tool_result_metrics;
 const transcript = @import("metacodes-internal").core.transcript;
@@ -70,10 +70,9 @@ pub const no_key_placeholder = configuration.no_key_placeholder;
 
 pub const arguments = @import("arguments.zig");
 pub const configuration = @import("configuration.zig");
-pub const std_options = arguments.std_options;
-pub const helpKindFirst = arguments.helpKindFirst;
-pub const helpRequestedFirst = arguments.helpRequestedFirst;
 pub const HelpPrinters = arguments.HelpPrinters;
+const hostStateRoot = launch.hostStateRoot;
+const hostSessionsRoot = launch.hostSessionsRoot;
 
 pub const Frontend = struct {
     ctx: *anyopaque,
@@ -93,24 +92,20 @@ pub const Frontend = struct {
     };
 };
 
-pub fn recordInvocation(init: std.process.Init, allocator: std.mem.Allocator) void {
-    started_as = firstArgument(init, allocator);
+pub fn recordInvocation(argv: []const [:0]const u8) void {
+    started_as = if (argv.len > 0) argv[0] else null;
 }
 
-pub fn begin(init: std.process.Init, allocator: std.mem.Allocator) LeadingStateDir {
+pub fn begin(directories: launch.Directories) void {
     keepRuntimeKeyFdFromChildren();
-
-    const leading_state_dir = leadingStateDir(init, allocator);
-    if (leading_state_dir.value) |dir| applyStateDir(dir);
-    if (leading_state_dir.sessions_dir) |dir| applySessionsDir(dir);
-    return leading_state_dir;
+    directories.apply();
 }
 
-pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, frontend: Frontend) !void {
+pub fn start(init: std.process.Init, directories: launch.Directories, frontend: Frontend) !void {
     const allocator = init.arena.allocator();
 
     var teamwork_host_config: types.Config = .{};
-    const teamwork_request = try maybePrepareTeamwork(init, allocator, leading_state_dir.consumed, &teamwork_host_config);
+    const teamwork_request = try maybePrepareTeamwork(init, allocator, directories.consumed, &teamwork_host_config);
     var config = if (teamwork_request != null) teamwork_host_config else parseArgs(init, allocator, .{
         .short = frontend.vtable.printHelp,
         .all = frontend.vtable.printHelpAll,
@@ -145,8 +140,7 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
         std.debug.print("error: {s} (use --help to list supported flags)\n", .{refusal});
         std.process.exit(2);
     }
-    if (leading_state_dir.value == null) if (config.state_dir) |dir| applyStateDir(dir);
-    if (leading_state_dir.sessions_dir == null) if (config.sessions_dir) |dir| applySessionsDir(dir);
+    directories.applyRemaining(config.state_dir, config.sessions_dir);
 
     // Process-mode teammates must bind the complete App initialization to
     // their parent's session. Adopting only after App.init would seed KG,
@@ -904,7 +898,7 @@ fn serveTeamworkMcp(gpa: std.mem.Allocator, run: *@import("metacodes-internal").
 }
 
 pub const parseArgsForTest = arguments.parseArgsForTest;
-pub const argsIter = arguments.argsIter;
+const argsIter = launch.argsIter;
 
 pub const routing = @import("routing.zig");
 pub const MetaskSearch = routing.MetaskSearch;
@@ -1030,14 +1024,6 @@ pub fn recordForwardedCommand(allocator: std.mem.Allocator) void {
     const name = allocator.dupe(u8, paths.invokedCommandEnv() orelse return) catch return;
     const accepted = invocation.nameOf(name) orelse return;
     if (accepted.len == name.len) forwarded_as = name;
-}
-
-/// Argv[0], copied into `allocator`: on Windows the iterator owns its strings.
-fn firstArgument(init: std.process.Init, allocator: std.mem.Allocator) ?[]const u8 {
-    var args = argsIter(init);
-    defer args.deinit();
-    const first = args.next() orelse return null;
-    return allocator.dupe(u8, first) catch null;
 }
 
 /// The command the user ran (`metacodes-dev` for a side-by-side development
@@ -1285,94 +1271,6 @@ fn dumpPluginsAndExit(app: *app_mod.App) noreturn {
     std.process.exit(0);
 }
 
-pub const LeadingStateDir = arguments.LeadingStateDir;
-pub const leadingStateDir = arguments.leadingStateDir;
-
-/// Records `--state-dir`, made absolute against the cwd so a relative root
-/// cannot drift when a tool or teammate later changes directory.
-fn applyStateDir(dir: []const u8) void {
-    const state_root = @import("metacodes-internal").util.state_root;
-    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var join_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const absolute = if (std.fs.path.isAbsolute(dir)) dir else blk: {
-        const cwd = platform_fs.getCwd(&cwd_buf) orelse {
-            std.debug.print("error: --state-dir {s}: cannot read the current directory\n", .{dir});
-            std.process.exit(2);
-        };
-        var fba = std.heap.FixedBufferAllocator.init(&join_buf);
-        break :blk std.fs.path.join(fba.allocator(), &.{ cwd, dir }) catch {
-            std.debug.print("error: --state-dir {s}: path too long\n", .{dir});
-            std.process.exit(2);
-        };
-    };
-    state_root.setFlagOverride(absolute) catch |err| {
-        std.debug.print("error: --state-dir {s}: {s}\n", .{ dir, @errorName(err) });
-        std.process.exit(2);
-    };
-}
-
-fn applySessionsDir(dir: []const u8) void {
-    const state_root = @import("metacodes-internal").util.state_root;
-    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    var join_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const absolute = if (std.fs.path.isAbsolute(dir)) dir else blk: {
-        const cwd = platform_fs.getCwd(&cwd_buf) orelse {
-            std.debug.print("error: --sessions-dir {s}: cannot read the current directory\n", .{dir});
-            std.process.exit(2);
-        };
-        var fba = std.heap.FixedBufferAllocator.init(&join_buf);
-        break :blk std.fs.path.join(fba.allocator(), &.{ cwd, dir }) catch {
-            std.debug.print("error: --sessions-dir {s}: path too long\n", .{dir});
-            std.process.exit(2);
-        };
-    };
-    state_root.setSessionsFlagOverride(absolute) catch |err| {
-        std.debug.print("error: --sessions-dir {s}: {s}\n", .{ dir, @errorName(err) });
-        std.process.exit(2);
-    };
-}
-
-/// The host's one resolution of the state root (util/state_root.zig), handed
-/// down explicitly from here. A configured root that does not resolve
-/// (relative METACODES_HOME, broken install.json) stops the process with the
-/// exit code 2 instead of falling back to another install's state; no
-/// root at all (no $HOME) is "" and subsystems degrade as before.
-pub fn hostStateRoot() error{StateRootRejected}![]const u8 {
-    const state_root = @import("metacodes-internal").util.state_root;
-    const resolved = state_root.resolve() catch |err| {
-        switch (err) {
-            error.StateRootNotAbsolute => std.debug.print("error: the state root must be an absolute path (--state-dir / {s})\n", .{state_root.env_variable}),
-            error.StateRootVerbatimUnsupported => std.debug.print("error: the state root (--state-dir / {s}) is a Windows verbatim path (\\\\?\\) with no plain drive-letter or UNC spelling of the same file within MAX_PATH\n", .{state_root.env_variable}),
-            error.InstallManifestInvalid, error.InstallManifestUnreadable => std.debug.print(
-                "error: this install's {s} is {s}; fix it, or override with --state-dir / {s}\n",
-                .{ state_root.manifest_relative_path, if (err == error.InstallManifestInvalid) "invalid" else "unreadable", state_root.env_variable },
-            ),
-            error.NoStateRoot => return "",
-            error.PathTooLong => std.debug.print("error: the state root path is too long\n", .{}),
-        }
-        return error.StateRootRejected;
-    };
-    return resolved.path;
-}
-
-pub fn hostSessionsRoot() error{StateRootRejected}![]const u8 {
-    const state_root = @import("metacodes-internal").util.state_root;
-    const resolved = state_root.resolveSessionsRoot() catch |err| {
-        switch (err) {
-            error.StateRootNotAbsolute => std.debug.print("error: the sessions root must be an absolute path (--sessions-dir / {s})\n", .{state_root.sessions_env_variable}),
-            error.StateRootVerbatimUnsupported => std.debug.print("error: the sessions root (--sessions-dir / {s}) is a Windows verbatim path (\\\\?\\) with no plain drive-letter or UNC spelling of the same file within MAX_PATH\n", .{state_root.sessions_env_variable}),
-            error.InstallManifestInvalid, error.InstallManifestUnreadable => std.debug.print(
-                "error: this install's {s} is {s}; fix it, or override with --state-dir / {s}\n",
-                .{ state_root.manifest_relative_path, if (err == error.InstallManifestInvalid) "invalid" else "unreadable", state_root.env_variable },
-            ),
-            error.NoStateRoot => return "",
-            error.PathTooLong => std.debug.print("error: the sessions root path is too long\n", .{}),
-        }
-        return error.StateRootRejected;
-    };
-    return resolved.path;
-}
-
 /// The id of the stored session of the working directory that `--resume
 /// <query>` names, by the rule `/resume <id>` uses (`transcript.findSession`).
 /// Says why on stderr when there is none.
@@ -1405,7 +1303,7 @@ fn resolveResumeSession(allocator: std.mem.Allocator, state_root: []const u8, qu
 /// Host-only: apps/cli/src/main.zig hands it down; library code never reads it.
 pub const hostRoot = configuration.hostRoot;
 
-fn maybePrepareTeamwork(init: std.process.Init, arena: std.mem.Allocator, leading: u8, host_config: *types.Config) !?teamwork_command.Prepared {
+fn maybePrepareTeamwork(init: std.process.Init, arena: std.mem.Allocator, leading: usize, host_config: *types.Config) !?teamwork_command.Prepared {
     var args = argsIter(init);
     defer args.deinit();
     _ = args.next();
@@ -1744,22 +1642,6 @@ test "the sign-in hints name the command that was run, the default sign-in first
         \\No token value was printed.
         \\
     , dev);
-}
-
-pub fn initializeProcess(init: std.process.Init, release_layout: ?bool, help: HelpPrinters) void {
-    @import("metacodes-internal").platform.signal.ignoreBrokenPipe();
-    platform_term.initConsoleUtf8();
-    if (release_layout) |release| {
-        @import("metacodes-internal").util.toolchain.setLayout(if (release) .release else .development);
-    }
-    if (helpKindFirst(init)) |kind| {
-        help.print(kind);
-        std.process.exit(0);
-    }
-}
-
-pub fn restoreProcess() void {
-    platform_term.restoreConsoleCp();
 }
 
 test "isUsableConfiguredSession accepts stored_api_key with explicit model and null reasoning_effort" {

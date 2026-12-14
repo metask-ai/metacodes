@@ -1223,27 +1223,6 @@ fn sign_out_logout_and_provider_removed_purge_remembered_efforts_case_insensitiv
             .map(String::as_str),
         Some("high")
     );
-
-    d.state
-        .remembered_efforts
-        .insert(ModelKey::new("CustomGW", "m1"), "high".into());
-    let _ = reports::reply(
-        &mut d.state,
-        Purpose::ProviderRemoved("customgw".into()),
-        Ok(Reply::Json(json!({"definition": true}).to_string())),
-    );
-    assert!(
-        !d.state
-            .remembered_efforts
-            .contains_key(&ModelKey::new("CustomGW", "m1"))
-    );
-    assert_eq!(
-        d.state
-            .remembered_efforts
-            .get(&ModelKey::new("deepseek", "deepseek-chat"))
-            .map(String::as_str),
-        Some("high")
-    );
 }
 
 #[test]
@@ -3732,15 +3711,7 @@ fn adopt_offers_model_key_fallback_backfills_offer_in_use_for_picker_and_provide
         .map(|o| o.offer_id.as_str());
     assert_eq!(focused, Some("o-glm"));
     d.event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
-
-    send(&mut d, "/providers");
-    let listed = d.state.transcript.cells().last().unwrap().text.clone();
-    assert!(
-        listed
-            .lines()
-            .any(|l| l.starts_with("* ") && l.contains("glm-5.3-flash")),
-        "{listed}"
-    );
+    assert_eq!(d.state.offer_in_use.as_deref(), Some("o-glm"));
 }
 
 fn offer_with_start_candidate(

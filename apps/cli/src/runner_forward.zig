@@ -7,8 +7,8 @@ const KernelCommand = @import("metacodes-base").kernel_command.KernelCommand;
 
 pub const runner_file = @import("build_info").runner_executable;
 
-pub fn forwardedCommand(argv: []const [:0]const u8, leading: u8) ?[]const u8 {
-    const index = 1 + @as(usize, leading);
+pub fn forwardedCommand(argv: []const [:0]const u8, leading: usize) ?[]const u8 {
+    const index = 1 + leading;
     if (index >= argv.len) return null;
     const command = std.meta.stringToEnum(KernelCommand, argv[index]) orelse return null;
     return @tagName(command);
@@ -50,8 +50,8 @@ pub fn run(arena: std.mem.Allocator, argv: []const [:0]const u8, subcommand: []c
     replaceWith(childArgv(arena, runnerPath(arena, subcommand, command_name), argv[1..]));
 }
 
-pub fn opensRestoredSession(argv: []const [:0]const u8, leading: u8) bool {
-    const rest = argv[@min(argv.len, 2 + @as(usize, leading))..];
+pub fn opensRestoredSession(argv: []const [:0]const u8, leading: usize) bool {
+    const rest = argv[@min(argv.len, 2 + leading)..];
     if (rest.len == 0 or !std.mem.eql(u8, rest[0], "reproduce")) return false;
     for (rest[1..]) |arg| {
         if (std.mem.eql(u8, arg, "--no-resume") or std.mem.eql(u8, arg, "--restored-json")) return false;
@@ -178,6 +178,16 @@ test "forwards the kernel subcommands after an optional --state-dir, and nothing
     try std.testing.expectEqualStrings("feedback", forwardedCommand(&.{ "metacodes", "feedback", "reproduce" }, 0).?);
     try std.testing.expect(forwardedCommand(&.{ "metacodes", "teamwork", "status" }, 0) == null);
     try std.testing.expect(forwardedCommand(&.{ "metacodes", "--state-dir", "doctor" }, 2) == null);
+}
+
+test "runner_forward keeps the command after more than 255 directory arguments" {
+    const argv = [_][:0]const u8{"metacodes"} ++ [_][:0]const u8{ "--state-dir", "first" } ** 128 ++
+        [_][:0]const u8{ "--sessions-dir=history", "--state-dir=last", "feedback", "reproduce", "report" };
+    const dirs = @import("metacodes-base").app.startup.Directories.parse(&argv);
+    try std.testing.expectEqualStrings("last", dirs.state_dir.?);
+    try std.testing.expectEqualStrings("history", dirs.sessions_dir.?);
+    try std.testing.expectEqualStrings("feedback", forwardedCommand(&argv, dirs.consumed).?);
+    try std.testing.expect(opensRestoredSession(&argv, dirs.consumed));
 }
 
 test "only a feedback reproduce that resumes is restored by the runner and opened here" {

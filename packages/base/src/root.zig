@@ -6,6 +6,7 @@ pub const api = struct {
 pub const app = struct {
     pub const invocation = @import("app/invocation.zig");
     pub const launcher = @import("app/launcher.zig");
+    pub const startup = @import("app/startup.zig");
 };
 pub const highlight = struct {
     pub const highlight = @import("highlight/highlight.zig");

@@ -7,17 +7,32 @@ pub const AT_MENU_MAX_ROWS: usize = 10;
 pub const PATH_CANDIDATES_MAX: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Args {
+    None,
+    Optional,
+    Required,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlashCmd {
     pub name: &'static str,
     pub desc: &'static str,
     pub hint: &'static str,
-    pub takes_args: bool,
+    pub args: Args,
     pub hidden: bool,
     pub arg_of: &'static str,
     pub needs_preview: u64,
 }
 
 impl SlashCmd {
+    pub const fn takes_args(&self) -> bool {
+        !matches!(self.args, Args::None)
+    }
+
+    pub const fn requires_args(&self) -> bool {
+        matches!(self.args, Args::Required)
+    }
+
     pub fn enabled(&self, preview: u64) -> bool {
         preview & self.needs_preview == self.needs_preview
     }
@@ -39,18 +54,52 @@ fn is_ws(c: char) -> bool {
 
 pub fn slash_query(line: &str) -> Option<&str> {
     let trimmed = line.trim_start_matches(is_ws);
-    if !trimmed.starts_with('/') || trimmed.contains(is_ws) {
+    if !trimmed.starts_with('/') || trimmed.contains(['\n', '\r']) {
         return None;
     }
     Some(trimmed)
 }
 
 fn match_tier(cmd: &SlashCmd, query: &str) -> u8 {
+    if !cmd.arg_of.is_empty() {
+        let Some(rest) = query.strip_prefix(cmd.arg_of) else {
+            return 0;
+        };
+        if rest.is_empty() {
+            return 1;
+        }
+        if !rest.starts_with(is_ws) {
+            return 0;
+        }
+        let arg_query = rest.trim_start_matches(is_ws);
+        if arg_query.contains(is_ws) {
+            return 0;
+        }
+        let cmd_arg = cmd
+            .name
+            .strip_prefix(cmd.arg_of)
+            .unwrap_or("")
+            .trim_start_matches(is_ws);
+        if cmd_arg
+            .to_ascii_lowercase()
+            .starts_with(&arg_query.to_ascii_lowercase())
+        {
+            return 1;
+        }
+        if arg_query.len() >= 2
+            && cmd_arg
+                .to_ascii_lowercase()
+                .contains(&arg_query.to_ascii_lowercase())
+        {
+            return 2;
+        }
+        return 0;
+    }
+    if query.contains(is_ws) {
+        return 0;
+    }
     if cmd.hidden {
         return u8::from(cmd.name == query);
-    }
-    if !cmd.arg_of.is_empty() {
-        return u8::from(query.starts_with(cmd.arg_of) && cmd.name.starts_with(query));
     }
     if cmd.name.starts_with(query) {
         return 1;
@@ -99,7 +148,7 @@ pub fn slash_menu_open(line: &str) -> bool {
 }
 
 pub fn slash_line(cmd: &SlashCmd) -> String {
-    if cmd.takes_args {
+    if cmd.takes_args() {
         format!("{} ", cmd.name)
     } else {
         cmd.name.to_string()

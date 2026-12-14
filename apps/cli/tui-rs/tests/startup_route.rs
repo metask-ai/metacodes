@@ -77,8 +77,6 @@ fn commands_that_reach_a_model_are_refused_too() {
         "/compact",
         "/goal run",
         "/goal run 2",
-        "/loop on",
-        "/loop on 3",
     ] {
         let mut d = unbound();
         send(&mut d, line);
@@ -89,15 +87,7 @@ fn commands_that_reach_a_model_are_refused_too() {
             texts(&d)
         );
     }
-    for line in [
-        "/help",
-        "/goal set tidy up",
-        "/goal",
-        "/loop off",
-        "/loop status",
-        "/goal runway",
-        "/loop once",
-    ] {
+    for line in ["/help", "/goal set tidy up", "/goal", "/goal runway"] {
         let mut d = unbound();
         send(&mut d, line);
         assert!(!texts(&d).ends_with(&reminder_lines()), "{line}");
@@ -114,7 +104,6 @@ fn choosing_a_model_binds_the_session_and_messages_go_out_again() {
         controls: Vec::new(),
         effort_label: None,
         scope: Scope::Session,
-        via: None,
     };
     let route = json!({
         "model": "glm-5",

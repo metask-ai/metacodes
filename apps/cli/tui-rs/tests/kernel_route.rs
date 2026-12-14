@@ -246,7 +246,6 @@ fn pick(offer: &Value) -> Commit {
         controls: Vec::new(),
         effort_label: None,
         scope: Scope::Session,
-        via: None,
     }
 }
 
@@ -337,7 +336,6 @@ fn choosing_a_model_in_the_picker_drops_the_start_preset() {
             controls: Vec::new(),
             effort_label: None,
             scope: Scope::Session,
-            via: None,
         };
         s.kernel().select_offer(&commit).expect("select");
         assert_eq!(s.kernel().session_info().preset, None);
@@ -455,7 +453,6 @@ fn a_global_model_choice_switches_this_session_and_is_the_next_start() {
             controls: vec![("reasoning_effort".into(), "high".into())],
             effort_label: Some("high".into()),
             scope: Scope::Global,
-            via: None,
         };
         s.kernel().select_offer(&commit).expect("select");
         assert_eq!(
@@ -508,7 +505,6 @@ fn a_model_chosen_for_one_turn_goes_back_once_that_turn_ends() {
             controls: Vec::new(),
             effort_label: None,
             scope: Scope::Once,
-            via: None,
         };
         s.kernel().select_offer(&commit).expect("select");
         assert!(!s.kernel().run_finished(), "nothing ran on it yet");
@@ -568,7 +564,6 @@ fn a_stored_default_without_a_key_is_passed_over_with_a_notice() {
                 controls: Vec::new(),
                 effort_label: None,
                 scope: Scope::Global,
-                via: None,
             };
             probe.kernel().select_offer(&commit).expect("select");
             std::fs::read_to_string(probe.boot.sandbox.state.join("config.json")).expect("config")
@@ -1213,82 +1208,13 @@ fn a_session_started_on_another_provider_lists_metask_after_the_background_refre
     });
 }
 
-fn providers_refresh_says(
-    screen: &mut Screen,
-    s: &mut Started,
-) -> (metacodes_tui::transcript::CellKind, String) {
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyEvent;
-    use crossterm::event::KeyModifiers;
-    screen.event(
-        s,
-        metacodes_tui::app::Event::Paste("/providers refresh".into()),
-    );
-    screen.event(
-        s,
-        metacodes_tui::app::Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
-    );
+fn refresh_offers(screen: &mut Screen, s: &mut Started) {
+    let asked = s.kernel().refresh_offers();
+    screen.event(s, metacodes_tui::app::Event::OffersAsked(asked));
     let msg = s
         .inbox
         .wait_for(|m| matches!(m, KernelMsg::OffersRefreshed { .. }));
     screen.event(s, metacodes_tui::app::Event::Kernel(msg));
-    let cell = screen.state.transcript.cells().last().expect("a cell");
-    (cell.kind, cell.text.clone())
-}
-
-#[test]
-fn providers_refresh_says_what_happened_to_the_metask_model_list() {
-    use metacodes_tui::transcript::CellKind;
-    locked(|| {
-        forget_the_gateway_list_this_process_holds();
-        let gateway = MockProvider::start(vec![
-            Step::Json(GATEWAY_MODELS.into()),
-            Step::Status(500, r#"{"error":"down"}"#.into()),
-        ]);
-        let mut s = Boot::new()
-            .aimed_at_mock()
-            .env("METACODES_PROVIDER", "deepseek")
-            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
-            .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
-            .start();
-        let mut screen = Screen::on(&mut s);
-        assert_eq!(
-            providers_refresh_says(&mut screen, &mut s),
-            (
-                CellKind::CommandResult,
-                "Refreshed Metask's model list; /model shows it.".to_string()
-            )
-        );
-        assert_eq!(model_list_requests(&gateway), 1);
-        assert!(!s.offers("metask").is_empty());
-
-        let (kind, text) = providers_refresh_says(&mut screen, &mut s);
-        assert_eq!(kind, CellKind::ResultWarn, "{text}");
-        assert!(
-            text.starts_with("Metask's model list did not refresh (")
-                && text.ends_with("); /providers refresh retries"),
-            "{text}"
-        );
-        assert!(model_list_requests(&gateway) >= 2);
-
-        let mut s = Boot::new()
-            .aimed_at_mock()
-            .env("METACODES_PROVIDER", "deepseek")
-            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
-            .start();
-        let mut screen = Screen::on(&mut s);
-        assert_eq!(
-            providers_refresh_says(&mut screen, &mut s),
-            (
-                CellKind::CommandResult,
-                "Metask's model list was not refreshed: Metask is not signed in (/login metask)."
-                    .to_string()
-            )
-        );
-        for cell in screen.state.transcript.cells() {
-            assert!(!cell.text.contains("catalog"), "{}", cell.text);
-        }
-    });
 }
 
 #[test]
@@ -1518,7 +1444,6 @@ fn a_rejected_key_after_a_model_switch_names_the_provider_switched_to() {
             controls: Vec::new(),
             effort_label: None,
             scope: Scope::Session,
-            via: None,
         };
         let result = s
             .kernel()
@@ -2165,52 +2090,6 @@ fn an_answer_that_arrives_after_ctrl_r_asked_again_is_not_the_retrys_answer() {
 }
 
 #[test]
-fn a_providers_refresh_overtaken_by_the_sign_out_reports_the_list_asked_for_afterwards() {
-    locked(|| {
-        let gateway = MockProvider::start(vec![Step::LateJson(
-            Duration::from_millis(1500),
-            GATEWAY_MODELS.into(),
-        )]);
-        let mut s = Boot::new()
-            .aimed_at_mock()
-            .env("METACODES_PROVIDER", "deepseek")
-            .env("DEEPSEEK_API_KEY", "sk-shell-deepseek-5555")
-            .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
-            .start();
-        let mut screen = Screen::on(&mut s);
-        screen.submit(&mut s, "/providers refresh");
-        until_the_list_is_asked_of(&gateway);
-        screen.submit(&mut s, "/logout");
-        assert!(
-            said(&screen)
-                .iter()
-                .any(|t| t.starts_with("Signed out of Metask")),
-            "{:?}",
-            said(&screen)
-        );
-        let refreshed = metacodes_tui::commands::providers::REFRESHED;
-        let nothing = metacodes_tui::commands::providers::NOT_SIGNED_IN;
-        screen.gateway_answers(&mut s);
-        let after_the_old_one = said(&screen);
-        assert!(
-            !after_the_old_one.iter().any(|t| t == refreshed),
-            "{after_the_old_one:?}"
-        );
-        assert!(s.offers("metask").iter().all(|o| o["model"] != "glm-5.3"));
-        screen.gateway_answers(&mut s);
-        let reported = said(&screen);
-        assert!(!reported.iter().any(|t| t == refreshed), "{reported:?}");
-        assert_eq!(
-            reported.iter().filter(|t| t.as_str() == nothing).count(),
-            1,
-            "{reported:?}"
-        );
-        assert_eq!(model_list_requests(&gateway), 1);
-        no_secret_in(&reported.join("\n"));
-    });
-}
-
-#[test]
 fn a_session_left_unbound_by_a_logout_has_no_offer_in_use() {
     locked(|| {
         let mut boot = Boot::new()
@@ -2224,25 +2103,10 @@ fn a_session_left_unbound_by_a_logout_has_no_offer_in_use() {
         screen.gateway_answers(&mut s);
         screen.key(&mut s, crossterm::event::KeyCode::Esc);
         assert_eq!(screen.state.offer_in_use.as_deref(), Some(offer.as_str()));
-        screen.submit(&mut s, "/providers");
-        let listed = said(&screen).pop().unwrap_or_default();
-        assert_eq!(
-            listed.lines().filter(|l| l.starts_with("* ")).count(),
-            1,
-            "{listed}"
-        );
         screen.submit(&mut s, "/logout deepseek");
         assert!(screen.state.info.unbound.is_some(), "{:?}", said(&screen));
         assert_eq!(s.kernel().route_summary(), None);
         assert_eq!(s.kernel().current_offer(), None);
-        screen.submit(&mut s, "/providers");
-        let listed = said(&screen).pop().unwrap_or_default();
-        assert!(listed.contains("deepseek/"), "{listed}");
-        assert_eq!(
-            listed.lines().filter(|l| l.starts_with("* ")).count(),
-            0,
-            "{listed}"
-        );
         assert_eq!(screen.state.offer_in_use, None);
         no_secret_in(&said(&screen).join("\n"));
     });
@@ -2283,26 +2147,6 @@ fn after_a_logout_leaves_no_route_nothing_acts_on_its_offer_and_a_new_choice_bri
         screen.submit(&mut s, "/logout deepseek");
         assert_eq!(times(&screen, was_using), 1, "{:?}", said(&screen));
 
-        screen.submit(&mut s, "/alias pin work");
-        assert_eq!(
-            said(&screen).last().map(String::as_str),
-            Some(metacodes_tui::commands::alias::NO_OFFER)
-        );
-        let config =
-            std::fs::read_to_string(s.boot.sandbox.state.join("config.json")).unwrap_or_default();
-        assert!(!config.contains("work"), "{config}");
-
-        screen.submit(&mut s, "/providers remove deepseek");
-        let all = said(&screen);
-        assert!(
-            all.last().is_some_and(|t| t.starts_with("Removed ")),
-            "{all:?}"
-        );
-        assert!(
-            !all.iter().any(|t| t.contains("still routed through it")),
-            "{all:?}"
-        );
-
         write(
             &s.boot.sandbox.state.join("keys/deepseek.json"),
             r#"{"key":"sk-stored-new-7777"}"#,
@@ -2322,13 +2166,6 @@ fn after_a_logout_leaves_no_route_nothing_acts_on_its_offer_and_a_new_choice_bri
             Some(in_use.as_str())
         );
         assert!(screen.state.route_provider.is_some());
-        screen.submit(&mut s, "/providers");
-        let listed = said(&screen).pop().unwrap_or_default();
-        assert_eq!(
-            listed.lines().filter(|l| l.starts_with("* ")).count(),
-            1,
-            "{listed}"
-        );
         no_secret_in(&said(&screen).join("\n"));
     });
 }
@@ -2644,7 +2481,7 @@ fn table_3a_act_8_oauth_refresh_reconciles_removed_level_and_empty_controls() {
             .start();
         let mut screen = booted_screen(&mut s);
 
-        let _ = providers_refresh_says(&mut screen, &mut s);
+        refresh_offers(&mut screen, &mut s);
         screen.submit(&mut s, "/effort medium");
         assert_eq!(screen.state.effort.as_deref(), Some("medium"));
         assert_eq!(
@@ -2660,7 +2497,7 @@ fn table_3a_act_8_oauth_refresh_reconciles_removed_level_and_empty_controls() {
         assert_eq!(body1["model"], "hy4-sparse", "{body1}");
         assert_msg_lvl(&body1, "medium");
 
-        let _ = providers_refresh_says(&mut screen, &mut s);
+        refresh_offers(&mut screen, &mut s);
         assert_eq!(screen.state.effort, None);
         assert!(
             !screen
@@ -2677,7 +2514,7 @@ fn table_3a_act_8_oauth_refresh_reconciles_removed_level_and_empty_controls() {
         screen.submit(&mut s, "/effort high");
         assert_eq!(screen.state.effort.as_deref(), Some("high"));
 
-        let _ = providers_refresh_says(&mut screen, &mut s);
+        refresh_offers(&mut screen, &mut s);
         assert_eq!(screen.state.effort, None);
         assert_eq!(screen.state.effort_levels, Some(Vec::new()));
         assert!(
@@ -2816,7 +2653,7 @@ fn table_3b_source_kernel_api_key_reconciliation_and_dual_wire_switch() {
             )
             .start();
         let mut screen = booted_screen(&mut s);
-        let _ = providers_refresh_says(&mut screen, &mut s);
+        refresh_offers(&mut screen, &mut s);
 
         let offers = s.offers("metask");
         let find_offer = |model: &str, protocol: &str| {

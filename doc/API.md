@@ -347,7 +347,7 @@ normative model; the entry points are:
 | `metacodes providers add <id> --base-url <url> --protocol <wire> [--protocol <wire>[=<url>]]… [--model <id>]… [--probe] [--display-name <name>] [--dialect <vendor>] [--key-env <VAR>] [--auth bearer\|header:<name>[:<prefix>]] [--subscription-plan] [--replace]` | write `custom_providers.<id>` ([PROVIDERS.md](PROVIDERS.md#a-model-api-of-your-own)): one channel per wire; the document is checked as `--check-providers` checks it, in the lock that writes it, and a definition that would not load is not written; an endpoint the policy refuses, a built-in id, a taken id (without `--replace`) and a `--key-env` another provider reads are refused first. With no arguments at a terminal it asks for each part; without one a missing part exits 2. `--probe` asks the endpoint's model listing (at a terminal: the key, then a pick); `--subscription-plan` writes `"subscription_plan": true`, so a `-p`, `serve` or CI start on it warns as on `kimi-code`. Applies from the next start |
 | `metacodes providers probe <id>` / `probe --base-url <url> --protocol <wire> [--auth …] [--key-env <VAR> \| --api-key-stdin]` | list the models the endpoint serves (the `data` array, an enriched `models` map, or Gemini's `models` array); a key, when there is one, is sent as the provider's requests send it, and no redirect is followed; nothing is stored; exit 1 when no listing answered |
 | `metacodes providers list` | the defined providers: channels, models, where each one's key comes from (names and paths, never a value), disabled ones marked |
-| `metacodes providers remove <id>` | remove a defined provider whole: `custom_providers.<id>`, `providers.<id>` and a `global_selection` that resolved to it in one write, then `keys/<id>.json` and `oauth/<id>.json` (not revoked); a built-in id exits 2. `/providers remove <id>` does the same for a defined provider |
+| `metacodes providers remove <id>` | remove a defined provider whole: `custom_providers.<id>`, `providers.<id>` and a `global_selection` that resolved to it in one write, then `keys/<id>.json` and `oauth/<id>.json` (not revoked); a built-in id exits 2. In the built-in interface, `/providers remove <id>` does the same for a defined provider |
 | `~/.metacodes/config.json` | `schema_version`, `config_revision`, `providers` (with per-provider `credentials` by environment-variable reference), `custom_providers`, `provider_catalogs`, `aliases`, `global_selection`, `presets`, `directory_presets` and `global_default` (#489), `recent_operation_ids`; written atomically, other keys preserved. The same file declares MCP servers under `"mcpServers"` (Claude Code's schema; the legacy `"mcp_servers":[{"name":"<id>","command":[...]}]` array still works), and Claude Code's `~/.claude.json` / `.mcp.json` and Codex's `config.toml` servers are read too — see [Skills and MCP servers](SKILLS_AND_MCP.md). Each connected server's tools register as `mcp__<id>__<tool>`: sent from the first request when the schemas of the MCP tools startup connects come to at most 27,500 estimated tokens, otherwise deferred (listed under the prompt's `# Deferred tools`, fetched with `ToolSearch select:mcp__<id>__<tool>` and called through `CallTool`), `/mcp` shows every configured server and why any failed, and `ListMcpResourcesTool` fails with `capability_unsupported` when nothing is |
 | `<session_dir>/runtime-selection.json` | `session_selection`; a session-scoped choice never reaches `config.json` |
 | `packages/ai/src/provider/control_plane.zig` | `model.list`, `model.describe`, `selection.validate`, `selection.resolve`, `selection.commit`, `quote.estimate`, replayable event journal |
@@ -384,9 +384,7 @@ matches nothing, or a tier without a model, says so and leaves the route as
 it is; `/model <id>` does the same for one word that reads as a model id (it
 holds a `-`, or starts with `claude-`, `gpt`, `o1`, `o3` or `gemini`) when it
 names one model, and opens the picker filtered by it otherwise, as any other
-word after `/model` does; `/providers` lists routes
-and takes `refresh` and `remove <id>`: in `metacodes-tui`, `refresh` re-reads Metask's and OpenRouter's model lists (the built-in interface's `refresh` re-reads OpenRouter's list and `provider_catalogs` instead, not Metask's), and `enable <id>` and `disable <id>` are not supported (a disabled provider is enabled again by setting `"enabled": true` under `providers.<id>` in `config.json`); `/alias`
-names a route (`pin`, `float`, `use`, `remove`); `/models` (the account key of a key route) is not in `metacodes-tui`; `/login` alone runs the Metask browser sign-in
+word after `/model` does; `/providers` (`refresh`, `remove <id>`), `/alias` (`pin`, `float`, `use`, `remove`) and `/models` (the account key of a key route) are in the built-in interface and not in `metacodes-tui`; `/login` alone runs the Metask browser sign-in
 `metacodes login` runs (authorization code + PKCE at
 `https://www.metask-ai.com` as the client `metacodes`, scope
 `read model:invoke`, on a loopback `/auth/metask/callback`; `--no-browser`
@@ -447,11 +445,9 @@ plus an estimate of the messages added since (the conversation's own estimate
 when no request has reported usage). A session with no model prints `Model:
 not set — /login, or configure .env` in place of all of these. The permission
 mode, the number of Skills and MCP servers, and the path of `config.json`
-follow either way. `/config` prints the same; `/config path` prints only the
-path.
+follow either way.
 
-The `/` menu, `/help` and the "Did you mean" suggestion leave out `/providers`, `/alias`, `/config` and `/loop`; typed in full, each is listed
-and runs as before. `/teamwork` is listed only while the `teamwork` preview
+`/config`, `/loop`, `/doctor`, `/alias` and `/providers` are not in `metacodes-tui` (use `/status`, `/goal run`/`/goal stop`, `metacodes doctor`, `/model` and `metacodes providers` instead). `/teamwork` is listed only while the `teamwork` preview
 feature is on.
 
 The picker lists only routes a commit can apply as they are (#488): a route is
@@ -1022,7 +1018,7 @@ removable by running uninstall again), and 2 means a usage error.
   answers run out a permission request is denied and a question takes its
   first option. A file it cannot read is a warning on stderr; without the
   variable it refuses every request.
-- **Not in `metacodes-tui`:** it does not run `/btw` or `/recap`, `/providers enable|disable <id>`, the `/kg` subcommands other than `plan` and `sync`, or `/memory edit auto`; each answers `Unknown command` or its usage there.
+- **Not in `metacodes-tui`:** it does not run `/btw`, `/recap`, `/config`, `/loop`, `/doctor`, `/alias`, or `/providers`, the `/kg` subcommands other than `plan` and `sync`, or `/memory edit auto`; each answers `Unknown command` or its usage there.
 - **Input during a reply (`metacodes-tui`):** while a reply is being
   generated the slash menu and `Tab` completion work as they do at the idle
   prompt, and what a typed line does depends on what it is. Plain text goes
@@ -1038,14 +1034,14 @@ removable by running uninstall again), and 2 means a usage error.
 
   | During a reply | Commands |
   |---|---|
-  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` and `/config` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/cost`, `/doctor`, `/permissions`, `/transcript`, `/theme [name]`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/kg`, `/kg plan`, `/providers`, `/providers refresh`, `/alias` (list, `pin`, `float`, `remove`), `/memory` (list), `/resume` and `/edit` without arguments (lists), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/loop off` and `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, a command that only prints its usage, and an unknown command (`Unknown command: ...`) |
-  | Runs at once, takes effect when the reply ends | `/model [filter]` (the picker opens; the choice prints `→ <model> once this reply finishes` and is committed then; a commit that fails then prints `switch to <model> failed (<reason>); the previous route is still active`), `/model use <model>` and `/model <id>` (resolved at once; the model found is committed the same way), `/alias use <name>` (the same), `/effort <level>` (`→ reasoning effort <level> once this reply finishes`), `/skills` (the dialog opens and reads the catalog; changes made in it print `→ <n> skill overrides once this reply finishes` and are written to `skillOverrides` then, never while the turn runs), `/mcp reconnect [server]` (connecting starts; the running turn keeps the tools it started with) |
-  | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/edit <n> <text>`, `/commit`, `/init`, `/review`, `/resume <id>`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/kg sync`, `/providers remove <id>`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), `/loop`, `/loop status`, `/loop on`, and a skill's `/<name>` |
+  | Runs at once: it reads the interface's own state, files, or runtime-scoped listings that may overlap a Run | `/help`, `?`, `/status` (from what the session last reported: `describe` is `BUSY` during a Run, so the MCP line reads `see /mcp`), `/cost`, `/permissions`, `/transcript`, `/theme [name]`, `/terminal-setup`, `/agents`, `/hooks`, `/mcp`, `/kg`, `/kg plan`, `/memory` (list), `/resume` and `/edit` without arguments (lists), `/teamwork status`, `/effort` alone, `/mode` alone, `/mode <name>` (the kernel applies it from the next permission decision of the running turn), `/goal stop` (the continuation stops at once; a wakeup the model scheduled is cancelled when the reply ends, since scheduled jobs are `BUSY` during a Run), `/goal help`, a command that only prints its usage, and an unknown command (`Unknown command: ...`) |
+  | Runs at once, takes effect when the reply ends | `/model [filter]` (the picker opens; the choice prints `→ <model> once this reply finishes` and is committed then; a commit that fails then prints `switch to <model> failed (<reason>); the previous route is still active`), `/model use <model>` and `/model <id>` (resolved at once; the model found is committed the same way), `/effort <level>` (`→ reasoning effort <level> once this reply finishes`), `/skills` (the dialog opens and reads the catalog; changes made in it print `→ <n> skill overrides once this reply finishes` and are written to `skillOverrides` then, never while the turn runs), `/mcp reconnect [server]` (connecting starts; the running turn keeps the tools it started with) |
+  | Waits for the reply to end, since it starts or replaces a turn or changes the session a Run holds | `/clear`, `/compact`, `/retry`, `/edit <n> <text>`, `/commit`, `/init`, `/review`, `/resume <id>`, `/login`, `/logout`, `/exit` and `exit`, `/add-dir <path>`, `/feedback`, `/bug`, `/memory edit`, `/kg sync`, `/teamwork <request>`, `/goal` (view, set, edit, budget, pause, resume, complete, blocked, clear, run: the goal API is idle-only), and a skill's `/<name>` |
 
   What a command prints during a reply stays where it was typed: the rest
   of the reply continues below it.
   The second class keeps one choice of each kind until the reply ends: a
-  later `/model` or `/alias use` choice replaces the earlier one, a later
+  later `/model` choice replaces the earlier one, a later
   `/effort <level>` the earlier level, and a later `/skills` change the
   earlier change to the same skill. When the reply ends, however it ends,
   the model choice is committed first, the skill overrides are written next in

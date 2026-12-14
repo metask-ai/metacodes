@@ -52,7 +52,6 @@ fn the_picker_reads_the_catalog_through_list_offers() {
             controls: Vec::new(),
             effort_label: None,
             scope: metacodes_tui::app::model_picker::Scope::Session,
-            via: None,
         };
         assert_eq!(kernel.select_offer(&commit), Err("Unsupported".into()));
     });

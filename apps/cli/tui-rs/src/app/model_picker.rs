@@ -14,6 +14,31 @@ pub struct Control {
     pub warning: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OfferPrice {
+    pub input_micros: u64,
+    pub output_micros: u64,
+    pub cached_input_micros: Option<u64>,
+    pub cache_write_micros: Option<u64>,
+}
+
+impl OfferPrice {
+    pub fn rates(self) -> super::pricing::Rates {
+        let input = self.input_micros as f64 / 1_000_000.0;
+        let output = self.output_micros as f64 / 1_000_000.0;
+        super::pricing::Rates {
+            input_per_mtok: input,
+            output_per_mtok: output,
+            cache_read_per_mtok: self
+                .cached_input_micros
+                .map_or(input, |m| m as f64 / 1_000_000.0),
+            cache_write_per_mtok: self
+                .cache_write_micros
+                .map_or(input, |m| m as f64 / 1_000_000.0),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Offer {
     pub offer_id: String,
@@ -27,6 +52,7 @@ pub struct Offer {
     pub region: Option<String>,
     pub plan: Option<String>,
     pub context_window: Option<u64>,
+    pub price: Option<OfferPrice>,
     pub controls: Vec<Control>,
     pub is_default: bool,
     pub start_candidate: Option<bool>,
@@ -85,6 +111,25 @@ fn control_of(v: &Value) -> Option<Control> {
     })
 }
 
+fn price_of(v: &Value) -> Option<OfferPrice> {
+    let price = v.get("price")?.as_object()?;
+    let currency = price.get("currency").and_then(Value::as_str)?;
+    if !currency.eq_ignore_ascii_case("USD") {
+        return None;
+    }
+    if let Some(unit) = price.get("unit").and_then(Value::as_str)
+        && unit != "per_million_tokens"
+    {
+        return None;
+    }
+    Some(OfferPrice {
+        input_micros: price.get("input_micros").and_then(Value::as_u64)?,
+        output_micros: price.get("output_micros").and_then(Value::as_u64)?,
+        cached_input_micros: price.get("cached_input_micros").and_then(Value::as_u64),
+        cache_write_micros: price.get("cache_write_micros").and_then(Value::as_u64),
+    })
+}
+
 pub fn parse_offers(json: &str) -> Vec<Offer> {
     let Ok(root) = serde_json::from_str::<Value>(json) else {
         return Vec::new();
@@ -115,6 +160,7 @@ pub fn parse_offers(json: &str) -> Vec<Offer> {
                     .get("limits")
                     .and_then(|l| l.get("context_window"))
                     .and_then(Value::as_u64),
+                price: price_of(o),
                 is_default: o.get("default").and_then(Value::as_bool).unwrap_or(false),
                 start_candidate: o.get("start_candidate").and_then(Value::as_bool),
                 controls: o
@@ -225,7 +271,6 @@ pub struct Commit {
     pub controls: Vec<(String, String)>,
     pub effort_label: Option<String>,
     pub scope: Scope,
-    pub via: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1153,7 +1198,6 @@ impl Picker {
             controls,
             effort_label,
             scope: self.scope,
-            via: None,
         })
     }
 }

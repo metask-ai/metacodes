@@ -35,7 +35,6 @@ use crate::app::UiState;
 use crate::composer::complete;
 use crate::term::newline::Fallback;
 use crate::term::newline::Newline;
-use crate::term::newline::NewlineHint;
 use crate::term::newline::Reason;
 use crate::text::truncate_to_width;
 use crate::transcript::tool_card;
@@ -939,16 +938,6 @@ pub fn newline_notice(key: Fallback, reason: Option<Reason>) -> Vec<String> {
     }
     forms.push(plain);
     forms
-}
-
-pub fn newline_report(hint: &NewlineHint) -> String {
-    let newline = hint.current();
-    match newline {
-        Newline::Fallback(_, Some(reason)) => {
-            format!("{} · {}", newline_keys(newline), newline_reason(reason))
-        }
-        Newline::ShiftEnter | Newline::Fallback(_, None) => newline_keys(newline).to_string(),
-    }
 }
 
 pub fn compact_tokens(tokens: u64) -> String {

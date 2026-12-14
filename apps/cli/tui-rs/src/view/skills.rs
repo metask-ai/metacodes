@@ -63,7 +63,7 @@ pub fn lines(dialog: &SkillsDialog, cols: u16, rows: u16) -> Vec<Line<'static>> 
         p.line(
             theme::warn(),
             &format!(
-                "{n} skill{} did not load · /doctor",
+                "{n} skill{} did not load · metacodes doctor",
                 if n == 1 { "" } else { "s" }
             ),
         );

@@ -98,19 +98,6 @@ fn goal_run_on_an_unbound_session_sends_nothing() {
 }
 
 #[test]
-fn loop_on_an_unbound_session_sends_nothing() {
-    kernel_support::run_on_big_stack(|| {
-        let sandbox = kernel_support::sandbox();
-        let provider = MockProvider::start(vec![Step::Text("ok".into()); 4]);
-        let (mut kernel, _inbox, mut state) = unbound_on(&sandbox, &provider, None);
-        type_command(&mut state, &mut kernel, "/goal set tidy the tree");
-        type_command(&mut state, &mut kernel, "/loop on 1");
-        nothing_reaches(&provider, "/loop on 1");
-        assert!(refused(&state));
-    });
-}
-
-#[test]
 fn compact_on_an_unbound_session_sends_nothing() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();

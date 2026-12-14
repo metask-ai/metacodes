@@ -114,23 +114,12 @@ fn every_command_says_what_it_does_while_a_reply_is_being_generated() {
     use DuringReply::Now;
     let table: &[(&str, &[(&str, DuringReply)])] = &[
         ("add-dir", &[("", Now), ("../lib", AfterReply)]),
-        (
-            "alias",
-            &[
-                ("", Now),
-                ("pin fast", Now),
-                ("remove fast", Now),
-                ("use fast", NextTurn),
-            ],
-        ),
         ("agents", &[("", Now)]),
         ("bug", &[("", AfterReply), ("it broke", AfterReply)]),
         ("clear", &[("", AfterReply)]),
         ("commit", &[("", AfterReply)]),
         ("compact", &[("", AfterReply)]),
-        ("config", &[("", Now), ("path", Now)]),
         ("cost", &[("", Now)]),
-        ("doctor", &[("", Now)]),
         ("edit", &[("", Now), ("2 new text", AfterReply)]),
         ("effort", &[("", Now), ("high", NextTurn)]),
         ("exit", &[("", AfterReply)]),
@@ -152,15 +141,6 @@ fn every_command_says_what_it_does_while_a_reply_is_being_generated() {
         ("hooks", &[("", Now)]),
         ("init", &[("", AfterReply)]),
         ("kg", &[("", Now), ("plan", Now), ("sync", AfterReply)]),
-        (
-            "loop",
-            &[
-                ("", AfterReply),
-                ("status", AfterReply),
-                ("on 3", AfterReply),
-                ("off", Now),
-            ],
-        ),
         ("login", &[("", AfterReply), ("openrouter", AfterReply)]),
         ("logout", &[("", AfterReply)]),
         (
@@ -183,10 +163,6 @@ fn every_command_says_what_it_does_while_a_reply_is_being_generated() {
             ],
         ),
         ("permissions", &[("", Now)]),
-        (
-            "providers",
-            &[("", Now), ("refresh", Now), ("remove mine", AfterReply)],
-        ),
         ("resume", &[("", Now), ("2", AfterReply)]),
         ("retry", &[("", AfterReply)]),
         ("review", &[("", AfterReply)]),
@@ -254,7 +230,6 @@ fn only_calls_that_read_beside_a_run_pass_while_one_is_active() {
         Slot::TeamworkInterview,
         Slot::TeamworkStart,
         Slot::ProviderDescribe,
-        Slot::ProviderRemove,
         Slot::ProviderSetDefault,
         Slot::LoginBegin,
         Slot::LoginPoll,

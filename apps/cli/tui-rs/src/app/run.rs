@@ -988,7 +988,7 @@ fn apply<K: Kernel>(
         Effect::InterviewFinished => kernel.interview_finished(),
         Effect::RefreshOpenRouter(trigger) => {
             let started = kernel.refresh_openrouter(trigger.when());
-            return Some(Event::OpenRouterStarted(trigger, started));
+            return Some(Event::OpenRouterStarted(started));
         }
         Effect::RefreshOffers => return Some(Event::OffersAsked(kernel.refresh_offers())),
         Effect::KillBackground => {

@@ -64,6 +64,19 @@ At startup, `app.invocation.commandName` accepts a launcher name only if the
 script points to this executable. Otherwise it uses a valid command from
 `argv[0]` or the default command. The result borrows its input or is static.
 
+Both executables use `app.startup.Directories.parse(argv)` with the complete
+argument list, including the program name. It borrows the directory values
+from that list. `consumed` counts leading directory arguments after the
+program name. For example, `metacodes --state-dir a --sessions-dir=b login`
+consumes three arguments before `login`. The last value for each directory
+in that prefix wins. Parsing stops at the first other argument.
+
+The terminal can forward the original arguments to the runner before
+applying the directories. In the process that handles the command,
+`Directories.apply` applies the leading values relative to the initial
+working directory. After parsing run options, `applyRemaining` sets only
+the directories that the prefix left unspecified.
+
 The main build uses the package the same way: the root `build.zig.zon`
 declares it as a path dependency, and `build.zig` takes `metacodes-base`,
 `platform` and the `hl` module the package wired from it (`basePackage`,

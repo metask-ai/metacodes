@@ -1028,19 +1028,33 @@ fn permissions_lists_the_mode_and_settings_layers() {
 }
 
 #[test]
-fn config_path_names_the_state_root_config() {
+fn permissions_shows_canonical_mode_and_session_rules() {
     let mut d = driver("");
-    send(&mut d, "/config path");
-    assert_eq!(last(&d).1, "No state root: HOME is not set.");
-    d.state.state_root = Some("/state".into());
-    send(&mut d, "/config path");
-    assert_eq!(last(&d).1, "/state/config.json");
-    send(&mut d, "/config other");
-    assert_eq!(last(&d).1, "Usage: /config [show|path]");
+    d.state.info.permission_mode = "accept_edits".into();
+    d.state.session_rules.allow.push("Bash(git status)".into());
+    d.state.session_rules.deny.push("Write(.env)".into());
+    send(&mut d, "/permissions");
+    assert_eq!(
+        last(&d).1,
+        "Permission mode: acceptEdits · Shift+Tab to cycle\nRules: none · add permissions.allow/ask/deny to .claude/settings.json\nSession rules (2):\n  allow: Bash(git status)\n  deny:  Write(.env)"
+    );
+    d.state.info.permission_mode = "full_access".into();
+    d.state.session_rules.allow.clear();
+    d.state.session_rules.deny.clear();
+    send(&mut d, "/permissions");
+    assert!(
+        last(&d)
+            .1
+            .starts_with("Permission mode: bypassPermissions · Shift+Tab to cycle\n"),
+        "{}",
+        last(&d).1
+    );
 }
 
 #[test]
 fn cost_uses_configured_prices_before_the_builtin_table() {
+    use metacodes_tui::app::model_picker::Offer;
+    use metacodes_tui::app::model_picker::OfferPrice;
     use metacodes_tui::app::pricing;
     let prices = pricing::parse_configured(
         r#"{"model_prices":{"fake-model":{"input":2,"output":10},"x/other":{"input":1,"output":1,"cached_input":0.5,"cache_write":0.25}}}"#,
@@ -1054,10 +1068,38 @@ fn cost_uses_configured_prices_before_the_builtin_table() {
             .is_none()
     );
     assert!(pricing::parse_configured(r#"{}"#).unwrap().is_empty());
-    assert_eq!(pricing::rate_for("claude-opus-4").input_per_mtok, 15.0);
-    assert_eq!(pricing::rate_for("claude-3-haiku").output_per_mtok, 5.0);
     assert_eq!(
-        pricing::effective_rates(&prices, "anthropic/fake-model").input_per_mtok,
+        pricing::rate_for("claude-opus-4").unwrap().input_per_mtok,
+        15.0
+    );
+    assert_eq!(
+        pricing::rate_for("claude-3-haiku").unwrap().output_per_mtok,
+        5.0
+    );
+    assert_eq!(
+        pricing::rate_for("claude-sonnet-4").unwrap().input_per_mtok,
+        3.0
+    );
+    assert_eq!(
+        pricing::rate_for("meta-llama/llama-3:free")
+            .unwrap()
+            .input_per_mtok,
+        0.0
+    );
+    for unknown in [
+        "gpt-4o",
+        "gemini-2.5-pro",
+        "deepseek-chat",
+        "kimi-k2.5",
+        "glm-5.2",
+        "fake-model",
+    ] {
+        assert_eq!(pricing::rate_for(unknown), None, "{unknown}");
+    }
+    assert_eq!(
+        pricing::effective_rates(&prices, "anthropic/fake-model")
+            .unwrap()
+            .input_per_mtok,
         2.0
     );
 
@@ -1068,6 +1110,118 @@ fn cost_uses_configured_prices_before_the_builtin_table() {
     assert_eq!(
         last(&d).1,
         "Total cost:  $3.0000\nUsage:       1000000 input, 100000 output, 0 cache read, 0 cache write\nModel:       fake-model"
+    );
+
+    d.state.model_prices.clear();
+    d.state.info.model = "deepseek-chat".into();
+    send(&mut d, "/cost");
+    assert_eq!(
+        last(&d).1,
+        "Total cost:  unknown (no rate configured; set model_prices in config.json)\nUsage:       1000000 input, 100000 output, 0 cache read, 0 cache write\nModel:       deepseek-chat"
+    );
+
+    d.state.current_offer = Some(Offer {
+        model: "deepseek-chat".into(),
+        price: Some(OfferPrice {
+            input_micros: 500_000,
+            output_micros: 2_000_000,
+            cached_input_micros: Some(100_000),
+            cache_write_micros: None,
+        }),
+        ..Default::default()
+    });
+    send(&mut d, "/cost");
+    assert_eq!(
+        last(&d).1,
+        "Total cost:  $0.7000\nUsage:       1000000 input, 100000 output, 0 cache read, 0 cache write\nModel:       deepseek-chat"
+    );
+
+    d.state.current_offer = None;
+    d.state.info.model = "openrouter/model:free".into();
+    send(&mut d, "/cost");
+    assert_eq!(
+        last(&d).1,
+        "Total cost:  $0.0000\nUsage:       1000000 input, 100000 output, 0 cache read, 0 cache write\nModel:       openrouter/model:free"
+    );
+}
+
+#[test]
+fn clear_and_resume_reset_usage_tasks_and_agents() {
+    use metacodes_tui::app::AgentJob;
+    use metacodes_tui::app::TaskRow;
+    use metacodes_tui::kernel::event::TaskEntry;
+
+    let mut d = driver("user q\nusage 500000 100000\nend\n");
+    d.state.info.model = "claude-sonnet-4".into();
+    d.advance(3);
+    d.state.tasks.push(TaskRow {
+        entry: TaskEntry {
+            id: "t1".into(),
+            subject: "task".into(),
+            active_form: None,
+            status: "in_progress".into(),
+            claim_seq: 0,
+        },
+        done_at: None,
+    });
+    d.state.agents.push(AgentJob {
+        id: "a1".into(),
+        agent_type: "Explore".into(),
+        desc: "scan".into(),
+        state: "running".into(),
+        tool_calls: 1,
+        tokens: 10,
+        started: d.state.clock,
+    });
+    send(&mut d, "/clear");
+    assert_eq!(
+        d.state.usage,
+        metacodes_tui::kernel::event::Usage::default()
+    );
+    assert!(d.state.tasks.is_empty());
+    assert!(d.state.agents.is_empty());
+    send(&mut d, "/cost");
+    assert_eq!(
+        last(&d).1,
+        "Total cost:  $0.0000\nUsage:       0 input, 0 output, 0 cache read, 0 cache write\nModel:       claude-sonnet-4"
+    );
+
+    let mut d = driver("user q\nusage 500000 100000\nend\n");
+    d.state.info.model = "claude-sonnet-4".into();
+    d.advance(3);
+    d.state.tasks.push(TaskRow {
+        entry: TaskEntry {
+            id: "t2".into(),
+            subject: "task".into(),
+            active_form: None,
+            status: "pending".into(),
+            claim_seq: 0,
+        },
+        done_at: None,
+    });
+    d.state.agents.push(AgentJob {
+        id: "a2".into(),
+        agent_type: "Explore".into(),
+        desc: "scan".into(),
+        state: "running".into(),
+        tool_calls: 1,
+        tokens: 10,
+        started: d.state.clock,
+    });
+    d.kernel.sessions_json =
+        Some(r#"{"project_dir":"/p","sessions":[{"session_id":"s-1","title":"earlier"}]}"#.into());
+    d.kernel.saved_sessions.insert("s-1".into(), Vec::new());
+    send(&mut d, "/resume 1");
+    assert_eq!(
+        d.state.usage,
+        metacodes_tui::kernel::event::Usage::default()
+    );
+    assert!(d.state.tasks.is_empty());
+    assert!(d.state.agents.is_empty());
+    send(&mut d, "/cost");
+    assert_eq!(
+        last(&d).1,
+        "Total cost:  $0.0000\nUsage:       0 input, 0 output, 0 cache read, 0 cache write\nModel:       claude-sonnet-4"
     );
 }
 
