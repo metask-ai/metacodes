@@ -45,6 +45,10 @@ pub fn main(init: std.process.Init) !void {
     const argv = try init.minimal.args.toSlice(allocator);
     launch.initializeProcess(argv, build_options.release_layout, printHelp);
     defer launch.restoreProcess();
+    if (argv.len > 1 and std.mem.eql(u8, argv[1], "--help-all")) {
+        printHelp();
+        std.process.exit(0);
+    }
     startup.recordForwardedCommand(allocator);
     @import("feedback.zig").build = .{ .commit = build_options.commit, .dirty = build_options.dirty };
     const directories = launch.Directories.parse(argv);
@@ -72,6 +76,7 @@ const Headless = struct {
 
     const vtable: startup.Frontend.VTable = .{
         .printHelp = printHelp,
+        .printHelpAll = printHelp,
         .refuse = refuse,
         .offerUpdate = offerUpdate,
         .startKernel = startKernel,

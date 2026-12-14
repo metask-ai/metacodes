@@ -57,6 +57,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **Slimmed `metacodes --help` and added `metacodes --help-all`:** `metacodes --help`
+  now fits on one screen with grouped `Usage`, `Commands`, `Options`, and `Headless`
+  sections covering everyday commands and flags, while `metacodes --help-all` prints
+  the full flag reference including routing, web/daemon server, plugin/debugging, and
+  evaluation harness gates ([doc/API.md](doc/API.md)).
 - **Removed redundant slash commands from `metacodes-tui`:** deleted `/config`,
   `/loop`, `/doctor`, `/alias`, and `/providers` from the Rust TUI (along with
   their unused helpers); use `/status`, `/goal run`/`/goal stop`,

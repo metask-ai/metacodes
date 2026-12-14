@@ -762,8 +762,10 @@ built-in tool surface is still published before seat dependencies are built.
 This prevents recursive launches of the teamwork endpoint and empty native
 seat tool lists. Ordinary CLI/REPL MCP connection modes retain their behavior.
 
-`metacodes --help` enumerates the current flag set and is the authoritative
-pre-1.0 surface; `metacodes --version` prints one line, `metacodes <semver>`
+`metacodes --help` summarizes everyday commands and options, while
+`metacodes --help-all` enumerates the full flag set (routing, server, plugins,
+and evaluation gates) and is the authoritative pre-1.0 surface;
+`metacodes --version` prints one line, `metacodes <semver>`
 (with `+<commit12>` on a `-dev` build, plus `.dirty` when the tree was dirty).
 `metacodes --version --verbose` prints that line followed by the build identity
 (commit and dirty state, Zig, target and optimize mode, AgentCore ABI revision,

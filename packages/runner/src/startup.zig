@@ -70,6 +70,7 @@ pub const no_key_placeholder = configuration.no_key_placeholder;
 
 pub const arguments = @import("arguments.zig");
 pub const configuration = @import("configuration.zig");
+pub const HelpPrinters = arguments.HelpPrinters;
 const hostStateRoot = launch.hostStateRoot;
 const hostSessionsRoot = launch.hostSessionsRoot;
 
@@ -79,6 +80,7 @@ pub const Frontend = struct {
 
     pub const VTable = struct {
         printHelp: *const fn () void,
+        printHelpAll: *const fn () void,
         refuse: *const fn (config: *const types.Config) ?[]const u8,
         offerUpdate: *const fn (init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void,
         startKernel: *const fn (allocator: std.mem.Allocator, config: *const types.Config, quiet_stderr: bool) void,
@@ -104,7 +106,10 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
 
     var teamwork_host_config: types.Config = .{};
     const teamwork_request = try maybePrepareTeamwork(init, allocator, directories.consumed, &teamwork_host_config);
-    var config = if (teamwork_request != null) teamwork_host_config else parseArgs(init, allocator, frontend.vtable.printHelp);
+    var config = if (teamwork_request != null) teamwork_host_config else parseArgs(init, allocator, .{
+        .short = frontend.vtable.printHelp,
+        .all = frontend.vtable.printHelpAll,
+    });
 
     if (config.parse_error) |parse_err| {
         std.debug.print("error: {s} (use --help to list supported flags)\n", .{parse_err});

@@ -12,11 +12,29 @@ pub const Config = types.Config;
 
 const argsIter = @import("metacodes-base").app.startup.argsIter;
 
+pub const HelpKind = enum {
+    short,
+    all,
+};
+
+pub const HelpPrinters = struct {
+    short: *const fn () void,
+    all: *const fn () void,
+
+    pub fn print(self: HelpPrinters, kind: HelpKind) void {
+        switch (kind) {
+            .short => self.short(),
+            .all => self.all(),
+        }
+    }
+};
+
 /// 测试钩子:暴露 parseArgs 给 L2(base_url_flag_test 等)。
 /// 传入 argv(含 argv[0] 占位),返回解析后的 Config。
 /// 注意:不要传 --help(会 std.process.exit 杀测试)。
 pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocator, print_help: *const fn () void) types.Config {
     var config = types.Config{};
+    const help: HelpPrinters = .{ .short = print_help, .all = print_help };
     if (builtin.os.tag == .windows) {
         // Windows 的 Args.Vector 是整条 WTF-16 命令行(非 argv 数组):用平台层
         // buildWindowsCmdline 拼接(引号规则与 CommandLineToArgvW 往返一致),
@@ -30,19 +48,19 @@ pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocato
         var args = std.process.Args.iterateAllocator(.{ .vector = cmdline_w }, allocator) catch
             @panic("args iterate failed");
         defer args.deinit();
-        parseArgsInto(&config, &args, allocator, print_help);
+        parseArgsInto(&config, &args, allocator, help);
     } else {
         var args = std.process.Args.iterate(.{ .vector = argv });
-        parseArgsInto(&config, &args, allocator, print_help);
+        parseArgsInto(&config, &args, allocator, help);
     }
     return config;
 }
 
-pub fn parseArgs(init: std.process.Init, allocator: std.mem.Allocator, print_help: *const fn () void) types.Config {
+pub fn parseArgs(init: std.process.Init, allocator: std.mem.Allocator, help: HelpPrinters) types.Config {
     var config = types.Config{};
     var args = argsIter(init);
     defer args.deinit();
-    parseArgsInto(&config, &args, allocator, print_help);
+    parseArgsInto(&config, &args, allocator, help);
     return config;
 }
 
@@ -63,7 +81,7 @@ fn setParseError(
     config.parse_error = std.fmt.allocPrint(allocator, fmt, fmt_args) catch "argument parse error";
 }
 
-fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, allocator: std.mem.Allocator, print_help: *const fn () void) void {
+fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, allocator: std.mem.Allocator, help: HelpPrinters) void {
     // argv[0] 是程序名,显式消费。旧实现靠"未匹配即忽略"让它混过循环——
     // 那个静默 else 同时也吞掉了所有拼错的 flag(评估 treatment 参数
     // 拼错 → 无声降级),所以这里改为显式跳过 + 尾部 fail-closed。
@@ -71,7 +89,10 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
     var lsp_flag: ?[]const u8 = null;
     while (args.next()) |arg| {
         if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            print_help();
+            help.print(.short);
+            std.process.exit(0);
+        } else if (std.mem.eql(u8, arg, "--help-all")) {
+            help.print(.all);
             std.process.exit(0);
         } else if (std.mem.eql(u8, arg, "--version")) {
             config.show_version = true;
