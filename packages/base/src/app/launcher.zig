@@ -63,6 +63,6 @@ pub fn launcherBody(arena: std.mem.Allocator, executable: []const u8) ![]const u
     return std.fmt.allocPrint(
         arena,
         "#!/bin/sh\n# metacodes launcher written by `metacodes install`\nexport {s}=\"$0\"\nexec {s} \"$@\"\n",
-        .{ @import("metacodes-internal").platform.paths.launcher_env_name, quoted.items },
+        .{ @import("platform").paths.launcher_env_name, quoted.items },
     );
 }

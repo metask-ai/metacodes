@@ -62,6 +62,7 @@ const terminal_title = @import("tui/terminal_title.zig");
 const goal_mod = @import("metacodes-internal").core.goal;
 const ReasoningEffort = @import("metacodes-base").util.reasoning_effort.ReasoningEffort;
 const types_mod = @import("metacodes-internal").types;
+const next_step = @import("metacodes-base").next_step;
 const util_time = @import("metacodes-base").util.time;
 const model_command = @import("model_command.zig");
 const session_service = @import("../session_service.zig");
@@ -1214,13 +1215,6 @@ fn refreshAbiCredential(host: *const TurnHost) void {
     };
 }
 
-fn credentialRejected(failure: ?sdk.protocol.ModelError) bool {
-    const next_step = @import("metacodes-runner").next_step;
-    const known = failure orelse return false;
-    const category = std.meta.stringToEnum(@FieldType(next_step.Input, "category"), @tagName(known.category)) orelse return false;
-    return next_step.situation(category, known.code) == .credential_rejected;
-}
-
 fn feedbackContext(app: *app_mod.App) feedback_flow_mod.Context {
     return .{
         .root = app.stateRoot(),
@@ -1229,23 +1223,6 @@ fn feedbackContext(app: *app_mod.App) feedback_flow_mod.Context {
         .model = app.displayModel(),
         .provider = app.providerLabel(),
     };
-}
-
-fn nextStepFor(app: *app_mod.App, arena: std.mem.Allocator, failure: ?sdk.protocol.ModelError) error{OutOfMemory}!?[]u8 {
-    const runner = @import("metacodes-runner");
-    const next_step = runner.next_step;
-    const known = failure orelse return null;
-    const category = std.meta.stringToEnum(@FieldType(next_step.Input, "category"), @tagName(known.category)) orelse return null;
-    const route = next_step.routeOf(app) orelse return null;
-    const guide = try app.credentialGuide(arena);
-    return next_step.render(arena, .{
-        .category = category,
-        .code = known.code,
-        .route = route,
-        .env_path = guide.path,
-        .surface = .interactive,
-        .retry_after_ms = known.retry_after_ms,
-    });
 }
 
 fn compactAbi(host: *const TurnHost) history_commands.CompactError!history_commands.Compacted {
@@ -1383,9 +1360,12 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
             defer scratch.deinit();
             const failure = host.frontend.session().lastModelError(scratch.allocator());
             defer host.feedback.reportModelError(feedbackContext(app), host.frontend.session().session_id, failure);
-            if (credentialRejected(failure) and onMetaskSignIn(app)) g_metask_sign_in_refused = true;
-            const advice = nextStepFor(app, scratch.allocator(), failure) catch null;
-            const next = advice orelse "Retry with /retry, or switch models or compact the context first.";
+            const advice = if (failure) |known| next_step.Advice.fromFailure(known) else null;
+            const line = if (advice) |step| blk: {
+                if (step.reason == .credential_rejected and onMetaskSignIn(app)) g_metask_sign_in_refused = true;
+                break :blk app.nextStepFor(scratch.allocator(), step, .interactive) catch null;
+            } else null;
+            const next = line orelse "Retry with /retry, or switch models or compact the context first.";
             if (failure) |known| {
                 cmd_output.print("\x1b[31mAPI request failed; the turn stopped.\n  {s}\n{s}\x1b[0m\n", .{ known.message, next });
             } else cmd_output.print("\x1b[31mAPI request failed (retries exhausted, server error, or context too long); the turn stopped.\n{s}\x1b[0m\n", .{next});

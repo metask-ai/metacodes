@@ -19,13 +19,13 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
-const pfs = @import("metacodes-internal").platform.fs;
-const command_name = @import("metacodes-internal").util.command_name;
+const pfs = @import("platform").fs;
+const command_name = @import("../util/command_name.zig");
 const launcher_script = @import("launcher.zig");
 
 const is_windows = builtin.os.tag == .windows;
 
-pub const default_command = @import("../app.zig").default_command;
+pub const default_command = "metacodes";
 
 /// The largest file read as a launcher (`metacodes install` reads as much).
 const max_launcher_bytes = 64 << 10;

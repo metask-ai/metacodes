@@ -197,7 +197,7 @@ fn addReleaseExecutable(b: *std.Build, name: []const u8, source: []const u8, tar
     if (cli) {
         addAppInternal(b, mod, false);
     } else {
-        addHlWithProjectHarnessActuation(b, addInternal(b, mod, false), false);
+        addRunnerInternal(b, mod);
     }
     const exe = b.addExecutable(.{ .name = name, .root_module = mod });
     const install: ReleaseInstall = if (release_symbols) blk: {
@@ -265,6 +265,11 @@ fn cliAgentCore(b: *std.Build, target: std.Build.ResolvedTarget, evaluation_shad
     return slot.*.?;
 }
 
+fn addRunnerInternal(b: *std.Build, mod: *std.Build.Module) void {
+    mod.addImport("metacodes-base", baseModule(b));
+    addHlWithProjectHarnessActuation(b, addInternal(b, mod, false), false);
+}
+
 fn runnerModule(b: *std.Build, mod: *std.Build.Module, internal: *std.Build.Module) *std.Build.Module {
     const runner = b.createModule(.{
         .root_source_file = b.path("packages/runner/src/root.zig"),
@@ -272,6 +277,7 @@ fn runnerModule(b: *std.Build, mod: *std.Build.Module, internal: *std.Build.Modu
         .optimize = mod.optimize,
         .link_libc = mod.link_libc,
     });
+    runner.addImport("metacodes-base", baseModule(b));
     runner.addImport("metacodes-internal", internal);
     if (mod.import_table.get("build_info")) |build_info| runner.addImport("build_info", build_info);
     return runner;
@@ -491,7 +497,7 @@ fn addRunnerExecutable(b: *std.Build, target: std.Build.ResolvedTarget, build_in
         .unwind_tables = if (target.result.os.tag == .linux) std.builtin.UnwindTables.none else null,
     });
     module.addOptions("build_info", build_info);
-    addHlWithProjectHarnessActuation(b, addInternal(b, module, false), false);
+    addRunnerInternal(b, module);
     return b.addExecutable(.{ .name = "metacodes-runner", .root_module = module });
 }
 

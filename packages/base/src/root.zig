@@ -3,6 +3,10 @@ const std = @import("std");
 pub const api = struct {
     pub const model_name = @import("api/model_name.zig");
 };
+pub const app = struct {
+    pub const invocation = @import("app/invocation.zig");
+    pub const launcher = @import("app/launcher.zig");
+};
 pub const highlight = struct {
     pub const highlight = @import("highlight/highlight.zig");
     pub const hl_adapter = @import("highlight/hl_adapter.zig");
@@ -48,6 +52,7 @@ pub const util = struct {
 pub const wire_v1 = @import("wire_v1.zig");
 pub const transcript_continuation = "Your previous response was cut off by the token limit. Continue exactly where you left off, without repeating.";
 pub const kernel_command = @import("kernel_command.zig");
+pub const next_step = @import("next_step.zig");
 pub const version = @import("version.zig");
 pub const version_info = @import("version_info.zig");
 pub const platform = @import("platform");
@@ -58,6 +63,7 @@ pub const RequestId = util.log.RequestId;
 test {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(api);
+    std.testing.refAllDecls(app);
     std.testing.refAllDecls(highlight);
     std.testing.refAllDecls(symbols);
     std.testing.refAllDecls(tools);
