@@ -37,6 +37,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const presets = @import("metacodes-runner").app.presets;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
@@ -229,12 +230,12 @@ fn envLocalRoute(case: *Case, layer: *const cc.app_state_env.Loaded) !?App.Local
     defer store.deinit();
     var document = try store.load();
     defer document.deinit();
-    const facts = try cc.app_presets.gather(a, .{
+    const facts = try presets.gather(a, .{
         .local = layer.get(cc.app_state_env.preset_variable),
         .config_path = store.path,
         .document = .{ .read = &document },
     });
-    return cc.app_presets.localRoute(&facts, layer.choice(), layer.get(cc.app_state_env.model_variable));
+    return presets.localRoute(&facts, layer.choice(), layer.get(cc.app_state_env.model_variable));
 }
 
 fn requestLine(captured: harness.CapturedRequest) []const u8 {
@@ -373,7 +374,7 @@ test "/logout: a session on Metask moves to the .env provider and never sends th
     try testing.expect(done.removed.browser and done.removed.device);
     try testing.expect(done.session == .switched);
     try testing.expectEqualStrings("House relay", done.session.switched.name);
-    try testing.expectEqual(cc.app_route_state.CredentialOrigin.local_config, done.session.switched.origin);
+    try testing.expectEqual(.local_config, done.session.switched.origin);
     try testing.expect(!done.key_in_shell and !done.key_in_local_config);
     try testing.expect(!case.exists("state/auth.json"));
     try testing.expect(!case.exists("state/oauth/metask.json"));
@@ -430,7 +431,7 @@ test "/logout: .env's METACODES_PRESET comes before the file's provider, as at l
     const done = try app.signOutOfMetask();
     try testing.expect(done.session == .switched);
     try testing.expectEqualStrings("Prov B", done.session.switched.name);
-    try testing.expectEqual(cc.app_route_state.CredentialOrigin.local_config, done.session.switched.origin);
+    try testing.expectEqual(.local_config, done.session.switched.origin);
     var line_buf: [256]u8 = undefined;
     try testing.expectEqualStrings("b-model · from .env", app.bannerModelLine(&line_buf));
     try testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
@@ -480,7 +481,7 @@ test "/logout: a preset alone in .env is used with its provider's key from the s
         try testing.expect(done.session == .switched);
         try testing.expectEqualStrings("Prov B", done.session.switched.name);
         try testing.expectEqualStrings("fast", done.session.switched.preset orelse return error.NoPreset);
-        try testing.expectEqual(cc.app_route_state.CredentialOrigin.environment, done.session.switched.origin);
+        try testing.expectEqual(.environment, done.session.switched.origin);
         var status: std.Io.Writer.Allocating = .init(testing.allocator);
         defer status.deinit();
         try app.writeStatus(&status.writer);
@@ -1148,7 +1149,7 @@ test "/logout with .env configuring Metask: the session goes on with .env's key 
     const done = try app.signOutOfMetask();
     try testing.expect(done.session == .switched);
     try testing.expectEqualStrings("Metask", done.session.switched.name);
-    try testing.expectEqual(cc.app_route_state.CredentialOrigin.local_config, done.session.switched.origin);
+    try testing.expectEqual(.local_config, done.session.switched.origin);
     try testing.expect(done.key_in_shell and done.key_in_local_config);
 
     const signed_out_at = gateway.requestCount();
@@ -1196,7 +1197,7 @@ test "/logout says where the .env provider's key came from: the shell's, ahead o
     const done = try app.signOutOfMetask();
     try testing.expect(done.session == .switched);
     try testing.expectEqualStrings("House relay", done.session.switched.name);
-    try testing.expectEqual(cc.app_route_state.CredentialOrigin.environment, done.session.switched.origin);
+    try testing.expectEqual(.environment, done.session.switched.origin);
     try testing.expectEqualStrings("from shell", done.session.switched.origin.label().?);
     try sendOneTurn(app);
     try testing.expectEqualStrings("Bearer " ++ RELAY_KEY, headerValue(relay.lastRequest().?, "authorization").?);

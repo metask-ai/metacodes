@@ -7,15 +7,15 @@ const pfs = @import("platform").fs;
 const platform_net = @import("platform").net;
 const app_mod = @import("metacodes-runner").app_root;
 const startup = @import("metacodes-runner").startup;
-const startup_args = startup.arguments;
+const process_startup = @import("metacodes-base").app.startup;
 const configuration = startup.configuration;
 const routing = startup.routing;
-const Config = startup_args.Config;
+const Config = startup.arguments.Config;
 const startupFacts = startup.startupFacts;
 const localSignInKey = routing.localSignInKey;
 const presetFacts = routing.presetFacts;
 const applyAuthPrecedenceEnv = routing.applyAuthPrecedenceEnv;
-const argsIter = startup_args.argsIter;
+const argsIter = process_startup.argsIter;
 const applyStoredDefault = startup.applyStoredDefault;
 pub const fetchMissingOpenRouterListing = startup.fetchMissingOpenRouterListing;
 const localConfigAllowlist = configuration.localConfigAllowlist;
@@ -31,8 +31,7 @@ const invokedCommand = startup.invokedCommand;
 pub const TeammateHost = startup.TeammateHost;
 pub const interactiveRepl = startup.interactiveRepl;
 const dumpWrite = startup.dumpWrite;
-const leadingStateDir = startup_args.leadingStateDir;
-const hostStateRoot = startup.hostStateRoot;
+const hostStateRoot = process_startup.hostStateRoot;
 const loadLocalConfig = configuration.loadLocalConfig;
 const hostRoot = configuration.hostRoot;
 pub const selectedProfileIsMetask = configuration.selectedProfileIsMetask;
@@ -59,11 +58,7 @@ const version_info = @import("metacodes-base").version_info;
 const login_status = @import("app/login_status.zig");
 pub const app_state_env = @import("metacodes-runner").app.state_env; // pub: component tests read the template and the parser
 const state_env_mod = app_state_env;
-pub const app_route_state = @import("metacodes-runner").app.route_state; // pub: component tests read the banner and the reminder
-const route_state_mod = app_route_state;
-pub const app_presets = @import("metacodes-runner").app.presets;
 pub const app_providers_cli = @import("app/providers_cli.zig");
-const presets_mod = app_presets;
 const build_options = @import("build_info");
 pub const kernel_runtime = @import("kernel_runtime.zig");
 pub const abi_session = @import("abi_session.zig");
@@ -89,7 +84,7 @@ const key_sign_in = @import("metacodes-runner").key_sign_in;
 
 const VERSION = @import("metacodes-base").version.semver;
 
-pub const std_options = startup_args.std_options;
+pub const std_options = process_startup.std_options;
 
 /// Panics go through the default handler (message, stack trace, abort), after
 /// the TUI writes the reply text its merge window still holds (#328) and turns
@@ -109,7 +104,7 @@ const platform_fs = @import("platform").fs;
 pub const repl_headless = @import("metacodes-runner").headless;
 pub const repl_loop = @import("repl/loop.zig");
 pub const repl_cmd_output = @import("repl/cmd_output.zig");
-pub const app_module = @import("metacodes-runner").app_root;
+pub const app_module = app_mod;
 // Integration binds the MCP server here; all preparation and lifecycle
 // ownership remain in teamwork_command (stdin/stdout belong to the callback).
 pub const app_install = @import("app/install.zig");
@@ -174,41 +169,29 @@ test "compact summary module tests are reachable from root" {
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
-    tui_handoff.begin(allocator, collectArgv(init, allocator));
-    forwardKernelCommand(init, allocator);
+    const argv = try init.minimal.args.toSlice(allocator);
+    tui_handoff.begin(allocator, argv);
+    const directories = process_startup.Directories.parse(argv);
+    startup.recordInvocation(argv);
+    forwardKernelCommand(argv, directories.consumed, allocator);
     @atomicStore(?*const fn () void, &app_mod.interrupt_listener, host_shutdown.request, .seq_cst);
-    startup.initializeProcess(init, null, printHelp);
-    defer startup.restoreProcess();
-    startup.recordInvocation(init, allocator);
-    const leading_state_dir = startup.begin(init, allocator);
+    process_startup.initializeProcess(argv, null, printHelp);
+    defer process_startup.restoreProcess();
+    startup.begin(directories);
 
-    if (try maybeRunAuthCommand(init, allocator, leading_state_dir.consumed)) |code| {
+    if (try maybeRunAuthCommand(init, allocator, directories)) |code| {
         std.process.exit(code);
     }
 
     var terminal: Terminal = .{};
-    try startup.start(init, leading_state_dir, terminal.frontend());
+    try startup.start(init, directories, terminal.frontend());
 }
 
-fn collectArgv(init: std.process.Init, allocator: std.mem.Allocator) []const [:0]const u8 {
-    var argv: std.ArrayList([:0]const u8) = .empty;
-    var args = argsIter(init);
-    defer args.deinit();
-    while (args.next()) |arg| argv.append(allocator, allocator.dupeZ(u8, arg) catch std.process.exit(2)) catch std.process.exit(2);
-    return argv.items;
-}
-
-fn forwardKernelCommand(init: std.process.Init, allocator: std.mem.Allocator) void {
-    var argv: std.ArrayList([:0]const u8) = .empty;
-    var args = argsIter(init);
-    defer args.deinit();
-    while (args.next()) |arg| argv.append(allocator, allocator.dupeZ(u8, arg) catch return) catch return;
-    const leading = leadingStateDir(init, allocator).consumed;
-    const subcommand = runner_forward.forwardedCommand(argv.items, leading) orelse return;
-    startup.recordInvocation(init, allocator);
-    const command_name = startup.invokedCommand(allocator);
-    if (runner_forward.opensRestoredSession(argv.items, leading)) runner_forward.reproduceThenOpen(allocator, argv.items, command_name);
-    runner_forward.run(allocator, argv.items, subcommand, command_name);
+fn forwardKernelCommand(argv: []const [:0]const u8, leading: usize, allocator: std.mem.Allocator) void {
+    const subcommand = runner_forward.forwardedCommand(argv, leading) orelse return;
+    const command_name = invokedCommand(allocator);
+    if (runner_forward.opensRestoredSession(argv, leading)) runner_forward.reproduceThenOpen(allocator, argv, command_name);
+    runner_forward.run(allocator, argv, subcommand, command_name);
 }
 
 const Terminal = struct {
@@ -618,7 +601,7 @@ const update_usage =
     \\
 ;
 
-fn runUpdate(args: *std.process.Args.Iterator, init: std.process.Init, allocator: std.mem.Allocator) u8 {
+fn runUpdate(args: *std.process.Args.Iterator, init: std.process.Init, allocator: std.mem.Allocator, state_dir: ?[]const u8) u8 {
     const update = @import("app/update.zig");
     var options: update.Options = .{ .prefix = "", .environ = init.environ_map };
     var json = false;
@@ -651,7 +634,7 @@ fn runUpdate(args: *std.process.Args.Iterator, init: std.process.Init, allocator
             return 2;
         }
     }
-    if (leadingStateDir(init, allocator).value) |dir| options.state_dir = absolutePath(allocator, dir) orelse return 2;
+    if (state_dir) |dir| options.state_dir = absolutePath(allocator, dir) orelse return 2;
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     const exe = @import("platform").paths.selfExeRealPath(&exe_buf) orelse {
         std.debug.print("error: cannot locate this executable\n", .{});
@@ -870,11 +853,11 @@ const bench_moved =
     \\
 ;
 
-fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, leading: u8) !?u8 {
+fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, directories: process_startup.Directories) !?u8 {
     var args = argsIter(init);
     defer args.deinit();
     _ = args.next(); // 跳过 argv[0](程序名)
-    for (0..leading) |_| _ = args.next(); // a leading --state-dir, already applied
+    for (0..directories.consumed) |_| _ = args.next(); // a leading --state-dir, already applied
     const cmd = args.next() orelse return null;
     const subcommands = [_][]const u8{ "bench", "install", "logout", "login", "mcp", "providers", "terminal-setup", "uninstall", "update" };
     for (subcommands) |name| {
@@ -882,15 +865,15 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     } else return null;
     if (std.mem.eql(u8, cmd, "install")) return runInstall(&args, allocator, init.io);
     // `update` repairs an install whose state root may be broken, like `doctor`.
-    if (std.mem.eql(u8, cmd, "update")) return runUpdate(&args, init, allocator);
+    if (std.mem.eql(u8, cmd, "update")) return runUpdate(&args, init, allocator, directories.state_dir);
     if (std.mem.eql(u8, cmd, "uninstall")) return runUninstall(&args, init, allocator);
     if (std.mem.eql(u8, cmd, "bench")) {
         std.debug.print("{s}", .{bench_moved});
         return 2;
     }
     const state_dir = hostStateRoot() catch return 2;
-    const sessions_dir = startup.hostSessionsRoot() catch return 2;
-    if (!std.mem.eql(u8, cmd, "login") and !printsOnlyHelp(allocator, init, leading, cmd)) {
+    const sessions_dir = process_startup.hostSessionsRoot() catch return 2;
+    if (!std.mem.eql(u8, cmd, "login") and !printsOnlyHelp(allocator, init, directories.consumed, cmd)) {
         kernel_runtime.start(.{ .state_dir = state_dir, .sessions_dir = sessions_dir, .release_layout = build_options.release_layout }) catch return 2;
     }
     if (std.mem.eql(u8, cmd, "mcp")) return @import("app/mcp_cli.zig").run(&args, allocator, init.io, state_dir, invokedCommand(allocator));
@@ -1137,10 +1120,10 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
     }
 }
 
-fn printsOnlyHelp(allocator: std.mem.Allocator, init: std.process.Init, leading: u8, cmd: []const u8) bool {
+fn printsOnlyHelp(allocator: std.mem.Allocator, init: std.process.Init, leading: usize, cmd: []const u8) bool {
     var args = argsIter(init);
     defer args.deinit();
-    for (0..2 + @as(usize, leading)) |_| _ = args.next();
+    for (0..2 + leading) |_| _ = args.next();
     var rest: std.ArrayList([]const u8) = .empty;
     while (args.next()) |arg| rest.append(allocator, arg) catch return false;
     if (std.mem.eql(u8, cmd, "mcp")) return @import("app/mcp_cli.zig").printsOnlyHelp(allocator, rest.items);

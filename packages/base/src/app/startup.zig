@@ -1,0 +1,167 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const platform = @import("platform");
+const state_root = @import("../util/state_root.zig");
+const toolchain = @import("../util/toolchain.zig");
+
+/// `unexpected_error_tracing`: Debug builds of Zig 0.16.0 print
+/// `error.Unexpected NTSTATUS=…` and a stack trace to stderr for every status
+/// the Windows network layer does not map. Esc aborts the reply's socket
+/// (CONNECTION_ABORTED on the next read) and the trace landed on top of the
+/// TUI (#221). The error itself still propagates and is logged where it is
+/// handled; only the unconditional print goes. A test binary's root is the
+/// test runner, so the evidence is the TTY case
+/// `test_refused_endpoint_retries_without_system_error_noise`.
+///
+/// `signal_stack_size`: std gives every thread a 256 KiB alternate signal
+/// stack, a `threadlocal` array that only std's segfault handler runs on, and
+/// std installs that handler only in builds with runtime safety. glibc zeroes
+/// a thread's whole static TLS block when it sets the thread up, so in the
+/// ReleaseSmall binary the unused stack was 256 KiB of RSS in every thread,
+/// the main one included (the idle red line of
+/// doc/PERF_MEMORY_PRINCIPLES.md §2). Builds that install the handler keep it.
+///
+/// `allow_stack_tracing`: std defaults it to "built with debug info", and on it
+/// links in about 100 KB of std.debug unwinding code. The ReleaseSmall executable never
+/// traces. A stripped build already has it off, and is byte-identical with or
+/// without this line. With `-Drelease-symbols` the executable links with DWARF
+/// for the split symbol file, and this keeps its code within a few bytes of
+/// the stripped build's (doc/RELEASE_RUNNER.md, "Debug symbols").
+pub const std_options: std.Options = .{
+    .unexpected_error_tracing = false,
+    .signal_stack_size = if (std.debug.default_enable_segfault_handler) (std.Options{}).signal_stack_size else null,
+    .allow_stack_tracing = !builtin.strip_debug_info and builtin.mode != .ReleaseSmall,
+};
+
+pub fn initializeProcess(argv: []const [:0]const u8, release_layout: ?bool, print_help: *const fn () void) void {
+    platform.signal.ignoreBrokenPipe();
+    platform.terminal.initConsoleUtf8();
+    if (release_layout) |release| {
+        toolchain.setLayout(if (release) .release else .development);
+    }
+    if (argv.len > 1 and (std.mem.eql(u8, argv[1], "--help") or std.mem.eql(u8, argv[1], "-h"))) {
+        print_help();
+        std.process.exit(0);
+    }
+}
+
+pub fn restoreProcess() void {
+    platform.terminal.restoreConsoleCp();
+}
+
+/// 可移植 argv 迭代器。POSIX:`iterate`(vector,零分配);Windows:`iterateAllocator`——
+/// `std.process.Args.iterate` 在 Windows 是 @compileError(须 allocator 版解析 WTF-8 命令行)。
+/// 返回迭代器的 deinit 在 POSIX 无操作、Windows 释放内部缓冲 → 调用方一律 `defer it.deinit()`。
+pub fn argsIter(init: std.process.Init) std.process.Args.Iterator {
+    if (builtin.os.tag == .windows) {
+        return std.process.Args.iterateAllocator(init.minimal.args, init.gpa) catch |e|
+            std.debug.panic("args init failed: {s}", .{@errorName(e)});
+    }
+    return std.process.Args.iterate(init.minimal.args);
+}
+
+pub const Directories = struct {
+    consumed: usize = 0,
+    state_dir: ?[]const u8 = null,
+    sessions_dir: ?[]const u8 = null,
+
+    pub fn parse(argv: []const [:0]const u8) Directories {
+        var dirs: Directories = .{};
+        var index: usize = 1;
+        while (index < argv.len) {
+            const arg = argv[index];
+            const end = std.mem.indexOfScalar(u8, arg, '=') orelse arg.len;
+            const flag = arg[0..end];
+            const target = if (std.mem.eql(u8, flag, "--state-dir"))
+                &dirs.state_dir
+            else if (std.mem.eql(u8, flag, "--sessions-dir"))
+                &dirs.sessions_dir
+            else
+                break;
+            index += 1;
+            const value = if (end < arg.len) arg[end + 1 ..] else blk: {
+                if (index == argv.len) missingDirectory(flag);
+                index += 1;
+                break :blk argv[index - 1];
+            };
+            if (value.len == 0) missingDirectory(flag);
+            target.* = value;
+            dirs.consumed = index - 1;
+        }
+        return dirs;
+    }
+
+    pub fn apply(self: Directories) void {
+        if (self.state_dir) |dir| applyDirectory(.state, dir);
+        if (self.sessions_dir) |dir| applyDirectory(.sessions, dir);
+    }
+
+    pub fn applyRemaining(self: Directories, state: ?[]const u8, sessions: ?[]const u8) void {
+        if (self.state_dir == null) if (state) |dir| applyDirectory(.state, dir);
+        if (self.sessions_dir == null) if (sessions) |dir| applyDirectory(.sessions, dir);
+    }
+};
+
+fn missingDirectory(flag: []const u8) noreturn {
+    std.debug.print("error: {s} needs a directory (metacodes {s} <dir> [command ...])\n", .{ flag, flag });
+    std.process.exit(2);
+}
+
+fn applyDirectory(kind: enum { state, sessions }, dir: []const u8) void {
+    const flag = if (kind == .state) "--state-dir" else "--sessions-dir";
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    var join_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const absolute = if (std.fs.path.isAbsolute(dir)) dir else blk: {
+        const cwd = platform.fs.getCwd(&cwd_buf) orelse {
+            std.debug.print("error: {s} {s}: cannot read the current directory\n", .{ flag, dir });
+            std.process.exit(2);
+        };
+        var fba = std.heap.FixedBufferAllocator.init(&join_buf);
+        break :blk std.fs.path.join(fba.allocator(), &.{ cwd, dir }) catch {
+            std.debug.print("error: {s} {s}: path too long\n", .{ flag, dir });
+            std.process.exit(2);
+        };
+    };
+    const result = switch (kind) {
+        .state => state_root.setFlagOverride(absolute),
+        .sessions => state_root.setSessionsFlagOverride(absolute),
+    };
+    result catch |err| {
+        std.debug.print("error: {s} {s}: {s}\n", .{ flag, dir, @errorName(err) });
+        std.process.exit(2);
+    };
+}
+
+pub fn hostStateRoot() error{StateRootRejected}![]const u8 {
+    const resolved = state_root.resolve() catch |err| {
+        switch (err) {
+            error.StateRootNotAbsolute => std.debug.print("error: the state root must be an absolute path (--state-dir / {s})\n", .{state_root.env_variable}),
+            error.StateRootVerbatimUnsupported => std.debug.print("error: the state root (--state-dir / {s}) is a Windows verbatim path (\\\\?\\) with no plain drive-letter or UNC spelling of the same file within MAX_PATH\n", .{state_root.env_variable}),
+            error.InstallManifestInvalid, error.InstallManifestUnreadable => std.debug.print(
+                "error: this install's {s} is {s}; fix it, or override with --state-dir / {s}\n",
+                .{ state_root.manifest_relative_path, if (err == error.InstallManifestInvalid) "invalid" else "unreadable", state_root.env_variable },
+            ),
+            error.NoStateRoot => return "",
+            error.PathTooLong => std.debug.print("error: the state root path is too long\n", .{}),
+        }
+        return error.StateRootRejected;
+    };
+    return resolved.path;
+}
+
+pub fn hostSessionsRoot() error{StateRootRejected}![]const u8 {
+    const resolved = state_root.resolveSessionsRoot() catch |err| {
+        switch (err) {
+            error.StateRootNotAbsolute => std.debug.print("error: the sessions root must be an absolute path (--sessions-dir / {s})\n", .{state_root.sessions_env_variable}),
+            error.StateRootVerbatimUnsupported => std.debug.print("error: the sessions root (--sessions-dir / {s}) is a Windows verbatim path (\\\\?\\) with no plain drive-letter or UNC spelling of the same file within MAX_PATH\n", .{state_root.sessions_env_variable}),
+            error.InstallManifestInvalid, error.InstallManifestUnreadable => std.debug.print(
+                "error: this install's {s} is {s}; fix it, or override with --state-dir / {s}\n",
+                .{ state_root.manifest_relative_path, if (err == error.InstallManifestInvalid) "invalid" else "unreadable", state_root.env_variable },
+            ),
+            error.NoStateRoot => return "",
+            error.PathTooLong => std.debug.print("error: the sessions root path is too long\n", .{}),
+        }
+        return error.StateRootRejected;
+    };
+    return resolved.path;
+}

@@ -635,7 +635,7 @@ test "L2 chatgpt-codex: a /model pick binds the sign-in with the Codex request p
     next.state_root = case.state;
     const scoped = try cc.resolveProviderScopedCredential(a, next, "chatgpt-codex");
     try testing.expectEqualStrings(access, scoped.secret);
-    try testing.expectEqual(cc.app_route_state.CredentialOrigin.sign_in, scoped.origin);
+    try testing.expectEqual(.sign_in, scoped.origin);
 
     // `/logout chatgpt-codex` on this session: revoked (at a mock standing in
     // for auth.openai.com), deleted, and the session it ran is left with no

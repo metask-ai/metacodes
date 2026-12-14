@@ -9,42 +9,7 @@ const web_surface = @import("web_surface.zig");
 
 pub const Config = types.Config;
 
-/// `unexpected_error_tracing`: Debug builds of Zig 0.16.0 print
-/// `error.Unexpected NTSTATUS=…` and a stack trace to stderr for every status
-/// the Windows network layer does not map. Esc aborts the reply's socket
-/// (CONNECTION_ABORTED on the next read) and the trace landed on top of the
-/// TUI (#221). The error itself still propagates and is logged where it is
-/// handled; only the unconditional print goes. A test binary's root is the
-/// test runner, so the evidence is the TTY case
-/// `test_refused_endpoint_retries_without_system_error_noise`.
-///
-/// `signal_stack_size`: std gives every thread a 256 KiB alternate signal
-/// stack, a `threadlocal` array that only std's segfault handler runs on, and
-/// std installs that handler only in builds with runtime safety. glibc zeroes
-/// a thread's whole static TLS block when it sets the thread up, so in the
-/// ReleaseSmall binary the unused stack was 256 KiB of RSS in every thread,
-/// the main one included (the idle red line of
-/// doc/PERF_MEMORY_PRINCIPLES.md §2). Builds that install the handler keep it.
-///
-/// `allow_stack_tracing`: std defaults it to "built with debug info", and on it
-/// links in about 100 KB of std.debug unwinding code. The ReleaseSmall executable never
-/// traces. A stripped build already has it off, and is byte-identical with or
-/// without this line. With `-Drelease-symbols` the executable links with DWARF
-/// for the split symbol file, and this keeps its code within a few bytes of
-/// the stripped build's (doc/RELEASE_RUNNER.md, "Debug symbols").
-pub const std_options: std.Options = .{
-    .unexpected_error_tracing = false,
-    .signal_stack_size = if (std.debug.default_enable_segfault_handler) (std.Options{}).signal_stack_size else null,
-    .allow_stack_tracing = !builtin.strip_debug_info and builtin.mode != .ReleaseSmall,
-};
-
-pub fn helpRequestedFirst(init: std.process.Init) bool {
-    var args = argsIter(init);
-    defer args.deinit();
-    _ = args.next();
-    const first = args.next() orelse return false;
-    return std.mem.eql(u8, first, "--help") or std.mem.eql(u8, first, "-h");
-}
+const argsIter = @import("metacodes-base").app.startup.argsIter;
 
 /// 测试钩子:暴露 parseArgs 给 L2(base_url_flag_test 等)。
 /// 传入 argv(含 argv[0] 占位),返回解析后的 Config。
@@ -70,66 +35,6 @@ pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocato
         parseArgsInto(&config, &args, allocator, print_help);
     }
     return config;
-}
-
-/// 可移植 argv 迭代器。POSIX:`iterate`(vector,零分配);Windows:`iterateAllocator`——
-/// `std.process.Args.iterate` 在 Windows 是 @compileError(须 allocator 版解析 WTF-8 命令行)。
-/// 返回迭代器的 deinit 在 POSIX 无操作、Windows 释放内部缓冲 → 调用方一律 `defer it.deinit()`。
-pub fn argsIter(init: std.process.Init) std.process.Args.Iterator {
-    if (builtin.os.tag == .windows) {
-        return std.process.Args.iterateAllocator(init.minimal.args, init.gpa) catch |e|
-            std.debug.panic("args init failed: {s}", .{@errorName(e)});
-    }
-    return std.process.Args.iterate(init.minimal.args);
-}
-
-pub const LeadingStateDir = struct {
-    consumed: u8 = 0,
-    value: ?[]const u8 = null,
-    sessions_dir: ?[]const u8 = null,
-};
-
-pub fn leadingStateDir(init: std.process.Init, allocator: std.mem.Allocator) LeadingStateDir {
-    var args = argsIter(init);
-    defer args.deinit();
-    _ = args.next();
-    var result: LeadingStateDir = .{};
-    while (args.next()) |arg| {
-        if (std.mem.startsWith(u8, arg, "--state-dir=")) {
-            const value = arg["--state-dir=".len..];
-            if (value.len == 0) stateDirUsage();
-            result.consumed += 1;
-            result.value = allocator.dupe(u8, value) catch stateDirUsage();
-        } else if (std.mem.eql(u8, arg, "--state-dir")) {
-            const value = args.next() orelse stateDirUsage();
-            if (value.len == 0) stateDirUsage();
-            result.consumed += 2;
-            result.value = allocator.dupe(u8, value) catch stateDirUsage();
-        } else if (std.mem.startsWith(u8, arg, "--sessions-dir=")) {
-            const value = arg["--sessions-dir=".len..];
-            if (value.len == 0) sessionsDirUsage();
-            result.consumed += 1;
-            result.sessions_dir = allocator.dupe(u8, value) catch sessionsDirUsage();
-        } else if (std.mem.eql(u8, arg, "--sessions-dir")) {
-            const value = args.next() orelse sessionsDirUsage();
-            if (value.len == 0) sessionsDirUsage();
-            result.consumed += 2;
-            result.sessions_dir = allocator.dupe(u8, value) catch sessionsDirUsage();
-        } else {
-            break;
-        }
-    }
-    return result;
-}
-
-fn stateDirUsage() noreturn {
-    std.debug.print("error: --state-dir needs a directory (metacodes --state-dir <dir> [command ...])\n", .{});
-    std.process.exit(2);
-}
-
-fn sessionsDirUsage() noreturn {
-    std.debug.print("error: --sessions-dir needs a directory (metacodes --sessions-dir <dir> [command ...])\n", .{});
-    std.process.exit(2);
 }
 
 pub fn parseArgs(init: std.process.Init, allocator: std.mem.Allocator, print_help: *const fn () void) types.Config {
