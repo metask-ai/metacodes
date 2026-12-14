@@ -30,7 +30,6 @@ const multiline_mod = @import("multiline.zig");
 const transcript_mod = @import("metacodes-internal").core.transcript;
 const transcript_viewer = @import("transcript_viewer.zig");
 const picker_host = @import("picker_host.zig");
-const picker_mod = @import("picker_catalog.zig").model;
 const aliases = @import("metacodes-runner").app.aliases;
 const kernel_auth = @import("../kernel_auth.zig");
 const auth_sdk = @import("agentcore-sdk");
@@ -3130,7 +3129,7 @@ pub fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
                         .{ resolved, candidates_found.total },
                     );
                     for (candidates_found.ids[0..candidates_found.len]) |offer_id| {
-                        cmd_output.print("  {s}\n", .{&offer_id.render()});
+                        cmd_output.print("  {s}\n", .{offer_id.slice()});
                     }
                     if (candidates_found.total > candidates_found.len) {
                         cmd_output.print("  … and {d} more\n", .{candidates_found.total - candidates_found.len});
@@ -3607,9 +3606,7 @@ fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
                 cmd_output.print("{s}The model list did not refresh ({s}); /providers refresh retries{s}\n", .{ th.warn, @errorName(err), th.reset });
             };
             // A session on this provider sends what was just stored (#566).
-            if (picker_mod.Slug.parse(chosen.id)) |id| {
-                _ = app.adoptProviderLogin(id);
-            } else |_| {}
+            _ = app.adoptProviderLogin(chosen.id);
         },
     }
 }
@@ -3997,8 +3994,7 @@ fn logoutProvider(app: *app_mod.App, provider_id: []const u8) void {
         },
     };
     const label = result.label;
-    const id = picker_mod.Slug.parse(provider_id) catch return;
-    const after = app.adoptProviderSignOut(id, result.removed.key, result.removed.sign_in) catch |err| {
+    const after = app.adoptProviderSignOut(provider_id, result.removed.key, result.removed.sign_in) catch |err| {
         cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
         return;
     };
@@ -4140,9 +4136,7 @@ fn handleLogin(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
         cmd_output.print("\x1b[33mThe model list did not refresh ({s}); /providers refresh retries\x1b[0m\n", .{@errorName(err)});
     };
     // A session on this provider sends what was just stored (#566).
-    if (picker_mod.Slug.parse(provider.id)) |id| {
-        _ = app.adoptProviderLogin(id);
-    } else |_| {}
+    _ = app.adoptProviderLogin(provider.id);
     if (provider.isMetask() and app.adoptMetaskLogin() == .other_gateway) {
         cmd_output.print("{s}This session runs on another Metask gateway than the new sign-in: /model moves it onto the new one, or restart metacodes.{s}\n", .{ session_theme.theme.warn, session_theme.theme.reset });
     }
@@ -4165,10 +4159,10 @@ fn waitForLogin(gpa: std.mem.Allocator, login: kernel_auth.Login) !sign_in.Polle
     }
 }
 
-pub fn removeFromSession(app: *app_mod.App, id: picker_mod.Slug) !providers_cli.Removal {
+pub fn removeFromSession(app: *app_mod.App, id: []const u8) !providers_cli.Removal {
     var arena = std.heap.ArenaAllocator.init(app.allocator);
     defer arena.deinit();
-    const removed = try providers_cli.removeDefinition(arena.allocator(), id.slice()) orelse {
+    const removed = try providers_cli.removeDefinition(arena.allocator(), id) orelse {
         try app.removeProviderSettings(id);
         return .{ .settings = true };
     };
@@ -4210,14 +4204,14 @@ fn handleProviders(app: *app_mod.App, rest: []const u8) void {
             cmd_output.print("usage: /providers [refresh | enable <id> | disable <id> | remove <id>]\n", .{});
             return;
         };
-        const id = picker_mod.Slug.parse(target) catch {
+        if (!app_mod.App.validProviderId(target)) {
             cmd_output.print("\x1b[31minvalid provider id '{s}'\x1b[0m\n", .{target});
             return;
-        };
+        }
         if (std.mem.eql(u8, verb, "enable") or std.mem.eql(u8, verb, "disable")) {
             const enabled = std.mem.eql(u8, verb, "enable");
-            const in_use = !enabled and app.isRoutedThrough(id);
-            app.setProviderEnabled(id, enabled) catch |err| {
+            const in_use = !enabled and app.isRoutedThrough(target);
+            app.setProviderEnabled(target, enabled) catch |err| {
                 cmd_output.print("\x1b[31mcould not update '{s}': {s}\x1b[0m\n", .{ target, @errorName(err) });
                 return;
             };
@@ -4237,8 +4231,8 @@ fn handleProviders(app: *app_mod.App, rest: []const u8) void {
             return;
         }
         if (std.mem.eql(u8, verb, "remove")) {
-            const in_use = app.isRoutedThrough(id);
-            const removed = removeFromSession(app, id) catch |err| {
+            const in_use = app.isRoutedThrough(target);
+            const removed = removeFromSession(app, target) catch |err| {
                 cmd_output.print("\x1b[31mcould not remove '{s}': {s}\x1b[0m\n", .{ target, @errorName(err) });
                 return;
             };

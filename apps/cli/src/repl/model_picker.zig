@@ -226,14 +226,8 @@ pub fn ModelPicker(comptime Catalog: type) type {
 
         pub const Picker = struct {
             allocator: std.mem.Allocator,
-            offers: std.ArrayList(OfferSummary) = .empty,
+            snapshot: Catalog.Snapshot = .{},
             status: Status = .loading,
-            /// Revisions the snapshot was taken at. A later kernel revision makes the
-            /// snapshot `stale` rather than silently wrong.
-            catalog_revision: @FieldType(@FieldType(Catalog.ListPage, "meta"), "catalog_revision") = .initial,
-            config_revision: @FieldType(@FieldType(Catalog.ListPage, "meta"), "config_revision") = .initial,
-            current_offer: ?OfferId = null,
-
             stage: Stage = .list,
             filter_buffer: [MAX_FILTER]u8 = undefined,
             filter_len: usize = 0,
@@ -248,12 +242,6 @@ pub fn ModelPicker(comptime Catalog: type) type {
             notice_buffer: [512]u8 = undefined,
             notice_len: usize = 0,
 
-            /// Per offer of `offers`: a commit could bind it now (#488). An offer past
-            /// its end counts as ready, so a snapshot no verdict came with hides
-            /// nothing (`adopt` empties it; `setReadiness` fills it).
-            ready: std.ArrayList(bool) = .empty,
-            /// What each configured provider's heading says.
-            notes: std.ArrayList(ProviderNote) = .empty,
             /// What the setup stage shows.
             setup: ?Setup = null,
             /// Where Esc leaves the setup stage for: the row of the list it was
@@ -306,9 +294,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
             }
 
             pub fn deinit(self: *Picker) void {
-                self.offers.deinit(self.allocator);
-                self.ready.deinit(self.allocator);
-                self.notes.deinit(self.allocator);
+                self.snapshot.deinit();
                 self.* = undefined;
             }
 
@@ -338,53 +324,38 @@ pub fn ModelPicker(comptime Catalog: type) type {
                 return self.expanded_key_buffer[0..self.expanded_key_len];
             }
 
-            /// Replace the snapshot. The host calls this on open and whenever the
-            /// kernel reports a newer catalog, which is what turns a stale list back
-            /// into a live one instead of leaving the user staring at old routes.
-            pub fn adopt(
-                self: *Picker,
-                page: Catalog.ListPage,
-                current_offer: ?OfferId,
-            ) error{OutOfMemory}!void {
-                const keep = self.cursorRow();
-                self.offers.clearRetainingCapacity();
-                try self.offers.appendSlice(self.allocator, page.offers);
-                // The verdicts were about the previous snapshot.
-                self.ready.clearRetainingCapacity();
-                self.notes.clearRetainingCapacity();
-                self.catalog_revision = page.meta.catalog_revision;
-                self.config_revision = page.meta.config_revision;
-                self.current_offer = current_offer;
-                self.status = if (self.offers.items.len == 0) .empty else .ready;
-                self.refocus(keep);
+            pub fn publish(self: *Picker, snapshot: Catalog.Snapshot, reset: bool) void {
+                const keep: RowId = if (reset) .{} else self.cursorRow();
+                self.snapshot.deinit();
+                self.snapshot = snapshot;
+                self.status = if (snapshot.offers.len == 0) .empty else .ready;
+                if (reset) self.restart() else self.refocus(keep);
             }
 
-            /// Which offers of the snapshot a commit could bind now (`ready`, in
-            /// snapshot order; the others are not listed, #488), and what each
-            /// configured provider's heading says. The host calls it right after
-            /// `adopt`, under the same lock.
-            pub fn setReadiness(
-                self: *Picker,
-                ready: []const bool,
-                notes: []const ProviderNote,
-            ) error{OutOfMemory}!void {
+            pub fn seed(self: *Picker, offers: []const OfferSummary, current: ?OfferId) !void {
+                var arena = std.heap.ArenaAllocator.init(self.allocator);
+                errdefer arena.deinit();
+                const copy = try arena.allocator().dupe(OfferSummary, offers);
+                self.publish(.{ .offers = copy, .current = current, .arena = arena }, false);
+            }
+
+            pub fn setReadiness(self: *Picker, ready: []const bool, notes: []const ProviderNote) !void {
                 const keep = self.cursorRow();
-                self.ready.clearRetainingCapacity();
-                self.notes.clearRetainingCapacity();
-                try self.ready.appendSlice(self.allocator, ready[0..@min(ready.len, self.offers.items.len)]);
-                try self.notes.appendSlice(self.allocator, notes);
+                const arena = self.snapshot.arena.?.allocator();
+                self.snapshot.ready = try arena.dupe(bool, ready);
+                self.snapshot.notes = try arena.dupe(ProviderNote, notes);
                 self.refocus(keep);
             }
 
             /// Whether a commit could bind the offer at `index` now.
             pub fn isReady(self: *const Picker, index: usize) bool {
-                return index >= self.ready.items.len or self.ready.items[index];
+                return index >= self.snapshot.ready.len or self.snapshot.ready[index];
             }
 
             /// What `provider`'s heading says, as the host described it; null when
             /// it said nothing.
             pub fn noteFor(self: *const Picker, provider: Slug) ?*const ProviderNote {
-                for (self.notes.items) |*entry| {
+                for (self.snapshot.notes) |*entry| {
                     if (entry.provider.eql(provider)) return entry;
                 }
                 return null;
@@ -457,9 +428,8 @@ pub fn ModelPicker(comptime Catalog: type) type {
             /// route starts at it, or at the nearest value it takes. Ignored when it
             /// does not fit.
             pub fn presetControl(self: *Picker, id: []const u8, text: []const u8) void {
-                const value = Catalog.Value.fromText(text) catch return;
                 self.explicit_default = false;
-                self.intents.set(id, value) catch {};
+                self.intents.set(id, text) catch {};
             }
 
             /// Open on `text` as if the user had typed it, with the cursor on the
@@ -513,7 +483,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
                             for (providers.items) |first| {
                                 const start = buffer.list.items.len;
                                 try buffer.list.append(buffer.gpa, .{ .heading = .{ .offer_index = first } });
-                                try self.modelRows(buffer, self.offers.items[first].provider_id, null);
+                                try self.modelRows(buffer, self.snapshot.offers[first].provider_id, null);
                                 // A heading over no model is dropped with it.
                                 if (buffer.list.items.len == start + 1) buffer.list.shrinkRetainingCapacity(start);
                             }
@@ -528,7 +498,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
                             // Otherwise in the list's order.
                             for ([_]Match{ .whole, .scattered }) |best| {
                                 for (providers.items) |first| {
-                                    const provider = self.offers.items[first].provider_id;
+                                    const provider = self.snapshot.offers[first].provider_id;
                                     const match = self.providerMatch(provider) orelse continue;
                                     if (match != best) continue;
                                     const start = buffer.list.items.len;
@@ -555,17 +525,17 @@ pub fn ModelPicker(comptime Catalog: type) type {
             /// The first offer of each provider a commit can use, the provider in use
             /// first and the rest in catalog order.
             fn readyProviders(self: *const Picker, gpa: std.mem.Allocator, out: *std.ArrayList(usize)) error{OutOfMemory}!void {
-                for (self.offers.items, 0..) |offer, index| {
+                for (self.snapshot.offers, 0..) |offer, index| {
                     if (!self.isReady(index)) continue;
                     const seen = for (out.items) |first| {
-                        if (self.offers.items[first].provider_id.eql(offer.provider_id)) break true;
+                        if (self.snapshot.offers[first].provider_id.eql(offer.provider_id)) break true;
                     } else false;
                     if (!seen) try out.append(gpa, index);
                 }
                 const current = self.currentIndex() orelse return;
-                const provider = self.offers.items[current].provider_id;
+                const provider = self.snapshot.offers[current].provider_id;
                 for (out.items, 0..) |first, position| {
-                    if (!self.offers.items[first].provider_id.eql(provider)) continue;
+                    if (!self.snapshot.offers[first].provider_id.eql(provider)) continue;
                     std.mem.rotate(usize, out.items[0 .. position + 1], position);
                     return;
                 }
@@ -578,7 +548,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
                 const start = buffer.list.items.len;
                 // By pointer: the label of a model row is read from the offer, and a
                 // by-value capture would leave it pointing into the loop variable.
-                for (self.offers.items, 0..) |*offer, index| {
+                for (self.snapshot.offers, 0..) |*offer, index| {
                     if (!offer.provider_id.eql(provider)) continue;
                     if (!self.isReady(index)) continue;
                     if (!self.matchesOffer(offer)) continue;
@@ -608,11 +578,11 @@ pub fn ModelPicker(comptime Catalog: type) type {
                 if (group.offer_count < 2) return;
                 var shown: std.ArrayList(usize) = .empty;
                 defer shown.deinit(buffer.gpa);
-                for (self.offers.items, 0..) |*offer, index| {
+                for (self.snapshot.offers, 0..) |*offer, index| {
                     if (!offer.provider_id.eql(provider) or !self.isReady(index)) continue;
                     if (!std.mem.eql(u8, canonicalKey(offer.*), group.label)) continue;
                     const site = for (shown.items, 0..) |seen, at_site| {
-                        if (sameSite(&self.offers.items[seen], offer)) break at_site;
+                        if (sameSite(&self.snapshot.offers[seen], offer)) break at_site;
                     } else null;
                     if (site) |at_site| {
                         if (self.isCurrent(offer.*)) shown.items[at_site] = index;
@@ -624,22 +594,22 @@ pub fn ModelPicker(comptime Catalog: type) type {
                 defer listed.deinit(buffer.gpa);
                 const open = self.openSiteOffer();
                 for (shown.items) |representative| {
-                    const site_open = if (open) |opened| sameSite(opened, &self.offers.items[representative]) else false;
+                    const site_open = if (open) |opened| sameSite(opened, &self.snapshot.offers[representative]) else false;
                     if (!site_open) {
                         try listed.append(buffer.gpa, representative);
                         continue;
                     }
-                    for (self.offers.items, 0..) |*offer, index| {
+                    for (self.snapshot.offers, 0..) |*offer, index| {
                         if (!offer.provider_id.eql(provider) or !self.isReady(index)) continue;
                         if (!std.mem.eql(u8, canonicalKey(offer.*), group.label)) continue;
-                        if (sameSite(offer, &self.offers.items[representative])) try listed.append(buffer.gpa, index);
+                        if (sameSite(offer, &self.snapshot.offers[representative])) try listed.append(buffer.gpa, index);
                     }
                 }
                 var insert_at = start + at + 1;
                 for (listed.items, 1..) |index, count| {
                     try buffer.list.insert(buffer.gpa, insert_at, .{ .route = .{
                         .offer_index = index,
-                        .is_current = self.isCurrent(self.offers.items[index]),
+                        .is_current = self.isCurrent(self.snapshot.offers[index]),
                         .preferred = index == group.offer_index,
                         .last = count == listed.items.len,
                     } });
@@ -649,7 +619,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
 
             fn openSiteOffer(self: *const Picker) ?*const OfferSummary {
                 const id = self.open_site orelse return null;
-                for (self.offers.items) |*offer| {
+                for (self.snapshot.offers) |*offer| {
                     if (offer.offer_id.eql(id)) return offer;
                 }
                 return null;
@@ -659,7 +629,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
                 const models = buffer.list.items[start..];
                 if (models.len <= LONG_LIST) return;
                 const marks_its_own = for (models) |row| {
-                    if (isLatestAlias(self.offers.items[row.model.offer_index])) break true;
+                    if (isLatestAlias(self.snapshot.offers[row.model.offer_index])) break true;
                 } else false;
                 if (!marks_its_own) return;
                 var shown: std.ArrayList(Row) = .empty;
@@ -669,12 +639,12 @@ pub fn ModelPicker(comptime Catalog: type) type {
                 for (models) |row| if (row.model.is_current) try shown.append(buffer.gpa, row);
                 for (models) |row| {
                     if (row.model.is_current) continue;
-                    const list = if (isLatestAlias(self.offers.items[row.model.offer_index])) &shown else &rest;
+                    const list = if (isLatestAlias(self.snapshot.offers[row.model.offer_index])) &shown else &rest;
                     try list.append(buffer.gpa, row);
                 }
                 if (rest.items.len == 0) return;
                 const first_offer = models[0].model.offer_index;
-                const provider = self.offers.items[first_offer].provider_id;
+                const provider = self.snapshot.offers[first_offer].provider_id;
                 const open = if (self.open_more) |slug| slug.eql(provider) else false;
                 buffer.list.shrinkRetainingCapacity(start);
                 try buffer.list.appendSlice(buffer.gpa, shown.items);
@@ -698,7 +668,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
             /// once whatever its routes' request ids hold.
             fn modelMatch(self: *const Picker, provider: Slug, key: []const u8) Match {
                 const needle = self.filter();
-                for (self.offers.items) |*offer| {
+                for (self.snapshot.offers) |*offer| {
                     if (!offer.provider_id.eql(provider)) continue;
                     if (!std.mem.eql(u8, canonicalKey(offer.*), key)) continue;
                     if (holds(offer.display_name, needle) or holds(key, needle) or
@@ -709,7 +679,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
 
             fn providerMatch(self: *const Picker, provider: Slug) ?Match {
                 var best: ?Match = null;
-                for (self.offers.items, 0..) |*offer, index| {
+                for (self.snapshot.offers, 0..) |*offer, index| {
                     if (!offer.provider_id.eql(provider) or !self.isReady(index)) continue;
                     if (!self.matchesOffer(offer)) continue;
                     if (self.modelMatch(provider, canonicalKey(offer.*)) == .whole) return .whole;
@@ -727,15 +697,15 @@ pub fn ModelPicker(comptime Catalog: type) type {
             }
 
             fn currentIndex(self: *const Picker) ?usize {
-                const current = self.current_offer orelse return null;
-                for (self.offers.items, 0..) |offer, index| {
+                const current = self.snapshot.current orelse return null;
+                for (self.snapshot.offers, 0..) |offer, index| {
                     if (offer.offer_id.eql(current) and self.isReady(index)) return index;
                 }
                 return null;
             }
 
             fn isCurrent(self: *const Picker, offer: OfferSummary) bool {
-                const current = self.current_offer orelse return false;
+                const current = self.snapshot.current orelse return false;
                 return current.eql(offer.offer_id);
             }
 
@@ -747,18 +717,18 @@ pub fn ModelPicker(comptime Catalog: type) type {
                     .heading => {},
                     .model => |group| {
                         id.kind = .model;
-                        id.provider = self.offers.items[group.offer_index].provider_id;
+                        id.provider = self.snapshot.offers[group.offer_index].provider_id;
                         const len = @min(group.label.len, MAX_GROUP_KEY);
                         @memcpy(id.key_buffer[0..len], group.label[0..len]);
                         id.key_len = len;
                     },
                     .route => |route| {
                         id.kind = .route;
-                        id.offer = self.offers.items[route.offer_index].offer_id;
+                        id.offer = self.snapshot.offers[route.offer_index].offer_id;
                     },
                     .more => |more| {
                         id.kind = .more;
-                        id.provider = self.offers.items[more.offer_index].provider_id;
+                        id.provider = self.snapshot.offers[more.offer_index].provider_id;
                     },
                     .vendor => {},
                 }
@@ -822,7 +792,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
                 if (self.stage == .setup) return;
                 if (self.focus_current) {
                     if (self.currentIndex()) |current| {
-                        const offer = self.offers.items[current];
+                        const offer = self.snapshot.offers[current];
                         var id = RowId{ .kind = .model, .provider = offer.provider_id };
                         const key = canonicalKey(offer);
                         const len = @min(key.len, MAX_GROUP_KEY);
@@ -833,7 +803,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
                     }
                     // Nothing in use to find (yet): the first row will do until a
                     // snapshot names one.
-                    if (self.offers.items.len > 0) self.focus_current = false;
+                    if (self.snapshot.offers.len > 0) self.focus_current = false;
                 }
                 if (keep.kind == .none) {
                     var buffer = RowBuffer.init(self.allocator);
@@ -861,8 +831,8 @@ pub fn ModelPicker(comptime Catalog: type) type {
                 const list = self.rows(&buffer) catch return null;
                 if (list.len == 0) return null;
                 return switch (list[@min(self.cursor, list.len - 1)]) {
-                    .model => |group| &self.offers.items[group.offer_index],
-                    .route => |route| &self.offers.items[route.offer_index],
+                    .model => |group| &self.snapshot.offers[group.offer_index],
+                    .route => |route| &self.snapshot.offers[route.offer_index],
                     .heading, .more, .vendor => null,
                 };
             }
@@ -878,7 +848,6 @@ pub fn ModelPicker(comptime Catalog: type) type {
             /// effort, its nearest level; null when nothing is wanted or nothing fits.
             fn wantedValue(self: *const Picker, spec: Catalog.ControlSpec) ?[]const u8 {
                 const wanted = self.intents.get(spec.id) orelse return null;
-                if (wanted != .text) return null;
                 const text = wanted.text.slice();
                 for (spec.allowed_values) |candidate| {
                     if (std.ascii.eqlIgnoreCase(candidate, text)) return candidate;
@@ -891,7 +860,6 @@ pub fn ModelPicker(comptime Catalog: type) type {
             /// its vocabulary has); null when it shows the one wanted.
             pub fn wantedInstead(self: *const Picker, spec: Catalog.ControlSpec) ?[]const u8 {
                 const wanted = self.intents.get(spec.id) orelse return null;
-                if (wanted != .text) return null;
                 const shown = self.effectiveValue(spec) orelse return null;
                 if (std.ascii.eqlIgnoreCase(shown, wanted.text.slice())) return null;
                 // `xhigh` and `max` are one level under two names.
@@ -1087,7 +1055,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
                     .heading, .vendor => return .ignored,
                     .model, .route => return self.commitNow(),
                     .more => |more| {
-                        self.open_more = if (more.open) null else self.offers.items[more.offer_index].provider_id;
+                        self.open_more = if (more.open) null else self.snapshot.offers[more.offer_index].provider_id;
                         self.focus(self.idOf(row));
                         return .redraw;
                     },
@@ -1115,11 +1083,10 @@ pub fn ModelPicker(comptime Catalog: type) type {
                 if (next == null and position == null) return .ignored;
                 if (next != null and position != null and next.? == position.?) return .ignored;
                 if (next) |index| {
-                    const text = Catalog.ControlText.parse(spec.allowed_values[index]) catch return .ignored;
                     self.explicit_default = false;
-                    self.intents.set(spec.id, .{ .text = text }) catch return .ignored;
+                    self.intents.set(spec.id, spec.allowed_values[index]) catch return .ignored;
                 } else {
-                    _ = self.intents.remove(spec.id);
+                    self.intents.remove(spec.id);
                     self.explicit_default = true;
                 }
                 return .redraw;
@@ -1131,8 +1098,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
                 const is_metask = offer.provider_id.eqlText("metask");
                 for (offer.controls) |spec| {
                     const value = (if (is_metask) self.wantedValue(spec) else self.effectiveValue(spec)) orelse continue;
-                    const text = Catalog.ControlText.parse(value) catch continue;
-                    values.set(spec.id, .{ .text = text }) catch {};
+                    values.set(spec.id, value) catch {};
                 }
                 return .{ .commit = .{
                     .offer_id = offer.offer_id,
@@ -1220,9 +1186,8 @@ pub fn ModelPicker(comptime Catalog: type) type {
         /// picker could not show among the others, nor the kernel accept).
         pub fn declaredDefault(spec: Catalog.ControlSpec) ?[]const u8 {
             const declared = spec.default_value orelse return null;
-            if (declared != .text) return null;
             for (spec.allowed_values) |candidate| {
-                if (std.ascii.eqlIgnoreCase(candidate, declared.text.slice())) return candidate;
+                if (std.ascii.eqlIgnoreCase(candidate, declared)) return candidate;
             }
             return null;
         }
@@ -1300,6 +1265,17 @@ pub fn ModelPicker(comptime Catalog: type) type {
 
         const testing = std.testing;
 
+        pub fn fixtureId(provider: []const u8, channel: []const u8, protocol: []const u8, request: []const u8) OfferId {
+            var hash = std.hash.Wyhash.init(0);
+            for ([_][]const u8{ provider, channel, protocol, request }) |part| {
+                hash.update(part);
+                hash.update("\x00");
+            }
+            var id: OfferId = .{ .bytes = @splat(0) };
+            std.mem.writeInt(u64, id.bytes[0..8], hash.final(), .little);
+            return id;
+        }
+
         fn fixtureOffer(
             provider: []const u8,
             channel: []const u8,
@@ -1311,41 +1287,24 @@ pub fn ModelPicker(comptime Catalog: type) type {
             const provider_id = Slug.parse(provider) catch unreachable;
             const channel_id = Slug.parse(channel) catch unreachable;
             return .{
-                .offer_id = OfferId.derive(.{
-                    .provider_id = provider_id,
-                    .channel_id = channel_id,
-                    .protocol = protocol,
-                    .endpoint_url = "https://example.invalid",
-                    .request_model_id = request,
-                }),
+                .offer_id = fixtureId(provider, channel, protocol, request),
                 .provider_id = provider_id,
                 .channel_id = channel_id,
                 .display_name = display,
                 .request_model_id = request,
                 .canonical_model_id = canonical,
-                .upstream_model_id = null,
                 .protocol = protocol,
-                .endpoint_ref = "https://example.invalid",
                 .credential_ref = null,
                 .region = null,
                 .plan = null,
                 .limits = .{},
-                .capabilities = .{},
-                .quote = .unknown,
-                .health = .{},
-                .availability = .available,
                 .controls = &.{},
                 .offer_revision = 1,
             };
         }
 
         fn loadFixture(picker: *Picker, offers: []const OfferSummary, current: ?OfferId) !void {
-            try picker.adopt(.{
-                .meta = .{ .config_revision = .initial, .catalog_revision = .initial },
-                .offers = offers,
-                .total = offers.len,
-                .truncated = false,
-            }, current);
+            try picker.seed(offers, current);
         }
 
         /// The rows as a test reads them: the kind of each, a letter apiece.
@@ -1408,7 +1367,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
             var buffer = Picker.RowBuffer.init(testing.allocator);
             defer buffer.deinit();
             const first = try rowAt(&picker, &buffer, 0);
-            try testing.expectEqualStrings("metask", picker.offers.items[first.heading.offer_index].provider_id.slice());
+            try testing.expectEqualStrings("metask", picker.snapshot.offers[first.heading.offer_index].provider_id.slice());
             // The cursor starts on the model in use, and Enter keeps it.
             try testing.expectEqual(@as(usize, 2), picker.cursor);
             const outcome = picker.onKey(.enter);
@@ -1489,7 +1448,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
             var seen: usize = 0;
             for (list) |row| {
                 if (row != .heading) continue;
-                try testing.expectEqualStrings(want[seen], picker.offers.items[row.heading.offer_index].provider_id.slice());
+                try testing.expectEqualStrings(want[seen], picker.snapshot.offers[row.heading.offer_index].provider_id.slice());
                 seen += 1;
             }
             try testing.expectEqual(@as(usize, 3), seen);
@@ -1569,7 +1528,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
             var last_vendor: []const u8 = "";
             for (list[5..]) |row| switch (row) {
                 .vendor => |vendor| {
-                    const name = vendorOf(canonicalKey(picker.offers.items[vendor.offer_index]));
+                    const name = vendorOf(canonicalKey(picker.snapshot.offers[vendor.offer_index]));
                     try testing.expect(std.ascii.lessThanIgnoreCase(last_vendor, name));
                     last_vendor = name;
                     vendors += 1;
@@ -1642,16 +1601,16 @@ pub fn ModelPicker(comptime Catalog: type) type {
             var list = try picker.rows(&buffer);
             try testing.expectEqual(@as(usize, 4), list.len);
             try testing.expectEqual(@as(usize, 4), list[1].model.offer_count);
-            try testing.expect(picker.offers.items[list[2].route.offer_index].channel_id.eqlText("cn-responses"));
-            try testing.expect(picker.offers.items[list[3].route.offer_index].channel_id.eqlText("global-responses"));
+            try testing.expect(picker.snapshot.offers[list[2].route.offer_index].channel_id.eqlText("cn-responses"));
+            try testing.expect(picker.snapshot.offers[list[3].route.offer_index].channel_id.eqlText("global-responses"));
             try testing.expect(list[3].route.last);
 
             try testing.expect(picker.onKey(.down) == .redraw);
             list = try picker.rows(&buffer);
             try testing.expectEqual(@as(usize, 5), list.len);
-            try testing.expect(picker.offers.items[list[picker.cursor].route.offer_index].channel_id.eqlText("cn-responses"));
-            try testing.expect(picker.offers.items[list[3].route.offer_index].channel_id.eqlText("cn-chat"));
-            try testing.expect(picker.offers.items[list[4].route.offer_index].channel_id.eqlText("global-responses"));
+            try testing.expect(picker.snapshot.offers[list[picker.cursor].route.offer_index].channel_id.eqlText("cn-responses"));
+            try testing.expect(picker.snapshot.offers[list[3].route.offer_index].channel_id.eqlText("cn-chat"));
+            try testing.expect(picker.snapshot.offers[list[4].route.offer_index].channel_id.eqlText("global-responses"));
             try testing.expect(picker.onKey(.down) == .redraw);
             try testing.expect(picker.focusedOffer().?.channel_id.eqlText("cn-chat"));
 
@@ -1659,7 +1618,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
             picker.restart();
             list = try picker.rows(&buffer);
             try testing.expectEqual(@as(usize, 4), list.len);
-            try testing.expect(picker.offers.items[list[3].route.offer_index].channel_id.eqlText("global-chat"));
+            try testing.expect(picker.snapshot.offers[list[3].route.offer_index].channel_id.eqlText("global-chat"));
             try testing.expect(list[3].route.is_current and list[3].route.preferred);
 
             offers[1].credential_ref = Slug.lit("second");
@@ -1790,7 +1749,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
             try testing.expectEqualStrings("google/gemini-4-argon", labels[1]);
             var letters: [16]u8 = undefined;
             try testing.expectEqualStrings("HMRRHM", try shape(&picker, &letters));
-            try testing.expectEqualStrings("zai", picker.offers.items[listed[0].heading.offer_index].provider_id.slice());
+            try testing.expectEqualStrings("zai", picker.snapshot.offers[listed[0].heading.offer_index].provider_id.slice());
             // The cursor starts on the whole match, and the model is listed once
             // though it has two routes.
             try testing.expectEqualStrings("glm-5.3", picker.focusedOffer().?.request_model_id);
@@ -1817,8 +1776,8 @@ pub fn ModelPicker(comptime Catalog: type) type {
             const wanted = [_][]const u8{ "openrouter", "DeepSeek: DeepSeek V4 Pro", "Google: Vision 4o", "deepseek", "DeepSeek V4 Pro", "kimi", "Kimi Vision 4" };
             for (list, wanted) |row, want| {
                 const offer = switch (row) {
-                    .heading => |heading| picker.offers.items[heading.offer_index],
-                    .model => |group| picker.offers.items[group.offer_index],
+                    .heading => |heading| picker.snapshot.offers[heading.offer_index],
+                    .model => |group| picker.snapshot.offers[group.offer_index],
                     .route, .more, .vendor => unreachable,
                 };
                 const seen = if (row == .heading) offer.provider_id.slice() else offer.display_name;
@@ -1831,7 +1790,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
             for ("v4") |byte| _ = picker.onKey(.{ .char = byte });
             list = try picker.rows(&buffer);
             try testing.expectEqualStrings("HMHMMHM", try shape(&picker, &letters));
-            try testing.expectEqualStrings("deepseek", picker.offers.items[list[0].heading.offer_index].provider_id.slice());
+            try testing.expectEqualStrings("deepseek", picker.snapshot.offers[list[0].heading.offer_index].provider_id.slice());
         }
 
         test "a scrolled window keeps a row above the cursor, for the heading the view draws there (#600)" {
@@ -2064,7 +2023,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
             .label = "Reasoning effort",
             .kind = .enumeration,
             .allowed_values = &.{ "none", "low", "high", "max" },
-            .default_value = .{ .text = Catalog.ControlText.parse("high") catch unreachable },
+            .default_value = "high",
         }};
 
         fn declaredFixture(picker: *Picker) !void {
@@ -2122,7 +2081,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
                 .label = "Reasoning effort",
                 .kind = .enumeration,
                 .allowed_values = &.{ "low", "high" },
-                .default_value = .{ .text = Catalog.ControlText.parse("turbo") catch unreachable },
+                .default_value = "turbo",
             }};
             try testing.expect(declaredDefault(odd[0]) == null);
             var picker = Picker.init(testing.allocator);
@@ -2141,28 +2100,28 @@ pub fn ModelPicker(comptime Catalog: type) type {
                 .label = "Reasoning effort",
                 .kind = .enumeration,
                 .allowed_values = &.{ "none", "low", "high" },
-                .default_value = .{ .text = Catalog.ControlText.parse("high") catch unreachable },
+                .default_value = "high",
             }};
             const glm_ctrl = [_]Catalog.ControlSpec{.{
                 .id = "reasoning_effort",
                 .label = "Reasoning effort",
                 .kind = .enumeration,
                 .allowed_values = &.{ "low", "high", "max" },
-                .default_value = .{ .text = Catalog.ControlText.parse("max") catch unreachable },
+                .default_value = "max",
             }};
             const mimo_ctrl = [_]Catalog.ControlSpec{.{
                 .id = "reasoning_effort",
                 .label = "Thinking",
                 .kind = .enumeration,
                 .allowed_values = &.{ "none", "medium" },
-                .default_value = .{ .text = Catalog.ControlText.parse("none") catch unreachable },
+                .default_value = "none",
             }};
             const c4_ctrl = [_]Catalog.ControlSpec{.{
                 .id = "reasoning_effort",
                 .label = "Thinking",
                 .kind = .enumeration,
                 .allowed_values = &.{"none"},
-                .default_value = .{ .text = Catalog.ControlText.parse("none") catch unreachable },
+                .default_value = "none",
             }};
 
             var hy4 = fixtureOffer("metask", "default", "hy4-flash", null, "hy4-flash", "anthropic_messages");
@@ -2271,7 +2230,7 @@ pub fn ModelPicker(comptime Catalog: type) type {
             var buffer = Picker.RowBuffer.init(testing.allocator);
             defer buffer.deinit();
             const heading = (try rowAt(&picker, &buffer, 0)).heading;
-            try testing.expectEqualStrings("deepseek", picker.offers.items[heading.offer_index].provider_id.slice());
+            try testing.expectEqualStrings("deepseek", picker.snapshot.offers[heading.offer_index].provider_id.slice());
             // End and ↓ stay on that model, and Enter applies it.
             _ = picker.onKey(.end);
             _ = picker.onKey(.down);

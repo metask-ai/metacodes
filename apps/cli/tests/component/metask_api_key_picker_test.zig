@@ -251,7 +251,7 @@ test "L2 metask api-key route: the picker offers the gateway's models at the ses
     const outcome = picker.onKey(.enter);
     // One wire per model: Enter on the model commits it.
     try std.testing.expect(outcome == .commit);
-    const committed = try app.commitModelSelection(outcome.commit);
+    const committed = try app.commitModelSelection(try cc.repl_picker_host.selection(outcome.commit));
     try std.testing.expect(committed == .committed);
     try std.testing.expectEqualStrings("kimi-k3", app.activeModel());
 
@@ -309,7 +309,7 @@ test "L2 metask api-key route: a model the gateway only switches on and off is o
     try std.testing.expectEqualStrings("medium", picker.effectiveValue(spec).?);
     const outcome = picker.onKey(.enter);
     try std.testing.expect(outcome == .commit);
-    try std.testing.expect(try app.commitModelSelection(outcome.commit) == .committed);
+    try std.testing.expect(try app.commitModelSelection(try cc.repl_picker_host.selection(outcome.commit)) == .committed);
     try std.testing.expectEqualStrings("hy4", app.activeModel());
 
     const captured = try sendOneTurn(app, server);

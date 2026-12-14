@@ -77,7 +77,7 @@ test "picker: a catalog refresh racing frames that draw the open picker" {
     r.tickSpinner(fx.app);
     try t.sync();
     try testing.expect(r.pickerOpen());
-    try testing.expectEqual(listings.full.listed.?.offers.len, r.ui.picker.offers.items.len);
+    try testing.expectEqual(listings.full.listed.?.offers.len, r.ui.picker.snapshot.offers.len);
     r.leaveGenerating(fx.app);
 }
 
@@ -138,4 +138,43 @@ test "picker: a second terminal cannot reset a browse handed to the next phase" 
     try testing.expect(first.interaction().?.picker_open);
     try testing.expectEqualStrings("glm", first.picker.filter());
     try testing.expectEqual(.global, first.picker.scope);
+}
+
+test "picker: refreshing the source cannot rewrite the displayed account, control or selection" {
+    const fx = try harness.AppFixture.create(gpa);
+    defer fx.destroy();
+    var listing = try fx.app.listModelOffers();
+    defer listing.deinit(fx.app.allocator);
+    const source = &listing.page.items[0];
+    var model = "relay-model".*;
+    var level = "high".*;
+    source.request_model_id = &model;
+    source.credential_ref = try @typeInfo(@TypeOf(source.credential_ref)).optional.child.parse("personal");
+    source.controls = &.{.{ .id = "reasoning_effort", .label = "Reasoning", .kind = .enumeration, .allowed_values = &.{&level} }};
+    source.offer_revision = 17;
+    listing.current = source.offer_id;
+    listing.ready.items[0] = true;
+    var page = listing.listed.?;
+    page.offers = page.offers[0..1];
+    listing.listed = page;
+
+    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(gpa) };
+    defer ui.picker.deinit();
+    picker_host.publishListing(&ui, &listing, .unguarded);
+    @memset(&model, 'x');
+    @memset(&level, 'x');
+    source.credential_ref = null;
+    source.offer_revision += 1;
+    listing.ready.items[0] = false;
+
+    const displayed = ui.picker.focusedOffer() orelse return error.NoFocusedRoute;
+    try testing.expectEqualStrings("relay-model", displayed.request_model_id);
+    try testing.expectEqualStrings("personal", displayed.credential_ref.?.slice());
+    ui.picker.presetControl("reasoning_effort", "high");
+    ui.picker.presetScope(.once);
+    const request = try picker_host.selection(ui.picker.onKey(.enter).commit);
+    try testing.expect(request.offer_id.eql(source.offer_id));
+    try testing.expectEqual(17, request.offer_revision);
+    try testing.expectEqual(.once, request.scope);
+    try testing.expectEqualStrings("high", request.controls.get("reasoning_effort").?.text.slice());
 }

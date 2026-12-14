@@ -1408,7 +1408,7 @@ test "/login <provider> stores a new key while the session runs on its saved key
     // The provider stopped taking that key (deleted on its site, say):
     // `/login house-relay` stores another, and the session goes on with it.
     try storeKeyAsLogin(&case, io_runtime.io(), HOUSE, NEW_SAVED_KEY);
-    try testing.expect(app.adoptProviderLogin(HOUSE));
+    try testing.expect(app.adoptProviderLogin(HOUSE.slice()));
     try sendOneTurn(app);
     const captured = relay.lastRequest().?;
     try testing.expect(std.mem.startsWith(u8, requestLine(captured), "POST /relay/v1/chat/completions "));
@@ -1443,7 +1443,7 @@ test "/login <provider> for a provider the session is not on leaves the session 
     const bound = app.api_key;
 
     try storeKeyAsLogin(&case, io_runtime.io(), SPARE, SPARE_KEY);
-    try testing.expect(!app.adoptProviderLogin(SPARE));
+    try testing.expect(!app.adoptProviderLogin(SPARE.slice()));
     // Not bound again: the session holds the very bytes it held, not a copy.
     try testing.expect(app.api_key.ptr == bound.ptr);
     const current = (try currentOffer(app)) orelse return error.NoCurrentOffer;
@@ -1479,7 +1479,7 @@ test "/login <provider> signs in again while the session runs on its sign-in: th
     // the first login's tokens; the session moves onto the new one at once,
     // and the turn's refresh keeps it there.
     try storeRelaySignIn(&case, "at-relay-two");
-    try testing.expect(app.adoptProviderLogin(OAUTH_RELAY));
+    try testing.expect(app.adoptProviderLogin(OAUTH_RELAY.slice()));
     try testing.expectEqualStrings("at-relay-two", app.api_key);
     try testing.expect(!(try app.refreshRouteCredential()));
     try sendOneTurn(app);
@@ -1511,7 +1511,7 @@ test "/login <provider> leaves a session running elsewhere where it is, though t
 
     // A key for the default: the session does not move onto it.
     try storeKeyAsLogin(&case, io_runtime.io(), HOUSE, SAVED_KEY);
-    try testing.expect(!app.adoptProviderLogin(HOUSE));
+    try testing.expect(!app.adoptProviderLogin(HOUSE.slice()));
     try testing.expectEqualStrings(METASK_KEY, app.api_key);
     try sendOneTurn(app);
     try testing.expectEqualStrings("Bearer " ++ METASK_KEY, headerValue(gateway.lastRequest().?, "authorization").?);

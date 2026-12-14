@@ -2320,20 +2320,13 @@ pub fn build(b: *std.Build) void {
     subsystem_boundary_step.dependOn(&addTestRunArtifact(b, subsystem_boundary_unit).step);
 
     // test:picker —— issue #16 cross-UI model picker, in isolation.
-    // Same shape as `test:provider`, and run by `test` for the same reason: it
-    // proves the picker builds standalone. The rule that it may reach only the
-    // provider kernel and the terminal theme is enforced by
-    // `subsystem:boundary`.
     const picker_test_mod = b.createModule(.{
         .root_source_file = b.path("apps/cli/src/picker_test_root.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    addCliBase(b, picker_test_mod);
-    const picker_internal = addInternal(b, picker_test_mod, false);
-    addPlatform(b, picker_internal);
-    picker_test_mod.addImport("metacodes-runner", runnerModule(b, picker_test_mod, picker_internal));
+    addPlatform(b, picker_test_mod);
     const picker_test = addRecordedTest(b, .{ .name = "picker-test", .root_module = picker_test_mod });
     const picker_test_step = b.step("test:picker", "Test the cross-UI model picker in isolation (issue #16)");
     picker_test_step.dependOn(&addTestRunArtifact(b, picker_test).step);

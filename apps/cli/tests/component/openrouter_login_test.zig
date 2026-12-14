@@ -620,7 +620,7 @@ test "L2 OpenRouter: a fetch with no new byte for a minute is said to have stall
     try testing.expect(app.openRouterListNote(started).?.state == .downloading);
     const later = started + App.OPENROUTER_STALL_MS + 1;
     _ = app.takeOpenRouterRefresh(later);
-    const stalled = app.openRouterListNote(later).?;
+    const stalled = cc.repl_picker_host.listNote(app, later).?;
     try testing.expect(stalled.state == .failed and stalled.state.failed == .stalled);
     try testing.expect(stalled.retryable());
     server.releaseGatedResponse();

@@ -881,7 +881,7 @@ fn cursorOnProvider(app: *App, ui: *cc.tui_ui_state.UiState, provider: []const u
         const listed = try picker.rows(&rows);
         if (listed.len == 0) return error.ProviderNotListed;
         const row = listed[@min(picker.cursor, listed.len - 1)];
-        if (row == .model and picker.offers.items[row.model.offer_index].provider_id.eqlText(provider)) return row.model;
+        if (row == .model and picker.snapshot.offers[row.model.offer_index].provider_id.eqlText(provider)) return row.model;
         _ = cc.repl_picker_host.onKey(app, ui, .down, .unguarded);
     }
     return error.ProviderNotListed;

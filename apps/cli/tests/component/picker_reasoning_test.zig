@@ -163,7 +163,7 @@ fn shownLevel(ui: *const cc.tui_ui_state.UiState) ?[]const u8 {
 
 /// What `/model use` commits for DeepSeek's chat route of `model` (the
 /// `default` channel, the OpenAI wire): the route, and no level.
-fn deepseekRoute(app: *App, model: []const u8) !cc.repl_model_picker.Commit {
+fn deepseekRoute(app: *App, model: []const u8) !App.ModelCommit {
     const host = try app.providerHost();
     for (host.kernel.catalogSnapshot().items()) |*candidate| {
         if (!candidate.provider_id.eqlText("deepseek") or !candidate.channel_id.eqlText("default")) continue;

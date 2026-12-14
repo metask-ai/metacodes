@@ -1334,12 +1334,16 @@ travels; the secret never does.
 
 `apps/cli/src/repl/model_picker.zig` holds the state machine. Each terminal
 keeps its filter, cursor and pending options across input and generation.
-`picker_catalog.zig` binds the state machine to the active session's offer
-types and publishes the listing while the terminal holds its frame lock.
-`model_picker_view.zig` draws those rows and `picker_host.zig` submits the
-selection to the session. `zig build test:picker` exercises the state machine
-and drawing in isolation. `zig build subsystem:boundary` restricts the state
-machine itself to the Zig standard library.
+`picker_catalog.zig` defines the rows, controls and selection intent the
+terminal uses. `picker_host.zig` copies the active session's listing before
+taking the frame lock, then swaps the complete snapshot into the picker.
+The snapshot owns its display strings and control vocabularies. A catalog
+refresh cannot change the account or option shown in an older frame.
+The picker and `/model use` submit the opaque offer ID, revision, chosen
+scope and explicit option values to the live session for validation.
+`zig build test:picker` compiles the picker and view with only the platform
+module and standard library. `zig build subsystem:boundary` enforces those
+dependencies and limits the state machine and catalog to the standard library.
 
 `/model use <id>` still works. It resolves against the offer catalog first, so a
 model served by another provider or protocol switches in place; a name carried

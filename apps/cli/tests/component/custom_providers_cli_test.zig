@@ -873,7 +873,7 @@ test "the TUI's /providers remove takes a defined provider whole, and a built-in
     config.state_root = case.state;
     const app = try cc.app_module.App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
-    try app.setProviderEnabled(Slug.lit("deepseek"), false);
+    try app.setProviderEnabled("deepseek", false);
 
     const log_before = log.snapshotForTest();
     defer log.restoreForTest(log_before);
@@ -888,22 +888,22 @@ test "the TUI's /providers remove takes a defined provider whole, and a built-in
     try cc.kernel_runtime.start(.{ .state_dir = case.state, .release_layout = false, .quiet_stderr = true });
 
     try case.write("state/config.json.lock", try std.fmt.allocPrint(a, "{d} 4102444800000", .{@import("platform").process.currentPid()}));
-    try testing.expectError(error.LockBusy, cc.repl_loop.removeFromSession(app, Slug.lit("relay")));
+    try testing.expectError(error.LockBusy, cc.repl_loop.removeFromSession(app, "relay"));
     try testing.expect((try case.definition("relay")) != null);
     try testing.expect(case.exists("state/keys/relay.json"));
     try case.tmp.dir.deleteFile(testing.io, "state/config.json.lock");
-    const removed = try cc.repl_loop.removeFromSession(app, Slug.lit("relay"));
+    const removed = try cc.repl_loop.removeFromSession(app, "relay");
     try testing.expect(removed.definition);
     try testing.expect(removed.key);
     try testing.expect((try case.definition("relay")) == null);
     try testing.expect(!case.exists("state/keys/relay.json"));
 
-    const shipped = try cc.repl_loop.removeFromSession(app, Slug.lit("deepseek"));
+    const shipped = try cc.repl_loop.removeFromSession(app, "deepseek");
     try testing.expect(!shipped.definition);
     try expectAbsent(try case.read("state/config.json"), "\"deepseek\"");
 
     try defineByHand(&case, "broken", "{\"channels\":\"unreadable\",\"models\":[{\"request_model_id\":\"m\"}]}");
-    const broken = try cc.repl_loop.removeFromSession(app, Slug.lit("broken"));
+    const broken = try cc.repl_loop.removeFromSession(app, "broken");
     try testing.expect(broken.definition);
     try testing.expect((try case.definition("broken")) == null);
 }
