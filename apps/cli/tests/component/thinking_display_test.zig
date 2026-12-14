@@ -131,7 +131,7 @@ const Fixture = struct {
         const app = self.app;
         const t = try region_harness.Term.create(gpa, .{ .rows = 40, .cols = 100 });
         defer t.destroy();
-        t.region.enterGenerating(app, null);
+        t.region.enterGenerating(null);
         var tui = cc.tui_backend.TuiBackend.init(&t.region);
         tui.theme = &t.region.theme;
         tui.alloc = gpa;
@@ -153,7 +153,7 @@ const Fixture = struct {
                 break :hosted try hosted_run.runHosted(app, options, bridge.sink(), bridge.input(), app.allocator);
             },
         };
-        t.region.leaveGenerating(app);
+        t.region.leaveGenerating();
         try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
         try std.testing.expectEqual(requests, self.server.requestCount());
         return t.transcriptAlloc(.{});
@@ -263,11 +263,9 @@ test "L2 a reply that breaks off while thinking: its summary, the discarded noti
 }
 
 test "live thinking shows its last three rows above the spinner, then becomes one dim line with its seconds" {
-    const fx = try region_harness.AppFixture.create(gpa);
-    defer fx.destroy();
     const t = try region_harness.Term.create(gpa, .{ .rows = 24, .cols = 60 });
     defer t.destroy();
-    t.region.enterGenerating(fx.app, null);
+    t.region.enterGenerating(null);
     t.region.writeGenThinking("first line of the thought\nsecond line\n", 10_000);
     t.region.writeGenThinking("third line\nfourth line", 11_000);
 
@@ -281,7 +279,7 @@ test "live thinking shows its last three rows above the spinner, then becomes on
 
     t.region.endGenThinking(15_400);
     t.region.endGenThinking(16_000);
-    t.region.leaveGenerating(fx.app);
+    t.region.leaveGenerating();
     const after = try t.transcriptAlloc(.{});
     defer gpa.free(after);
     _ = try expectLine(after, "✻ Thought for 5s");
@@ -293,13 +291,11 @@ test "live thinking shows its last three rows above the spinner, then becomes on
 }
 
 test "a reply that ends while still thinking leaves its summary when the reply is over" {
-    const fx = try region_harness.AppFixture.create(gpa);
-    defer fx.destroy();
     const t = try region_harness.Term.create(gpa, .{ .rows = 24, .cols = 60 });
     defer t.destroy();
-    t.region.enterGenerating(fx.app, null);
+    t.region.enterGenerating(null);
     t.region.writeGenThinking("still going", 0);
-    t.region.leaveGenerating(fx.app);
+    t.region.leaveGenerating();
     const after = try t.transcriptAlloc(.{});
     defer gpa.free(after);
     var found: [4]usize = undefined;
@@ -308,8 +304,6 @@ test "a reply that ends while still thinking leaves its summary when the reply i
 }
 
 test "a resumed session replays its thinking as one summary line without seconds, and keeps the answer" {
-    const fx = try region_harness.AppFixture.create(gpa);
-    defer fx.destroy();
     const t = try region_harness.Term.create(gpa, .{ .rows = 24, .cols = 60 });
     defer t.destroy();
     try cc.repl_replay.replayStored(gpa, .{ .region = &t.region, .theme = &t.region.theme, .verbose = false }, &.{
@@ -345,15 +339,13 @@ test "L2 an answer line left without a newline, then thinking, then more text: t
 }
 
 test "a reply that ends while thinking after a line without a newline keeps that line before the summary" {
-    const fx = try region_harness.AppFixture.create(gpa);
-    defer fx.destroy();
     const t = try region_harness.Term.create(gpa, .{ .rows = 24, .cols = 60 });
     defer t.destroy();
-    t.region.enterGenerating(fx.app, null);
+    t.region.enterGenerating(null);
     t.region.beginGenAssistant();
     t.region.writeGenAssistantText("partial answer");
     t.region.writeGenThinking("still going", 0);
-    t.region.leaveGenerating(fx.app);
+    t.region.leaveGenerating();
     const after = try t.transcriptAlloc(.{});
     defer gpa.free(after);
     const line = try expectLine(after, "⏺ partial answer");

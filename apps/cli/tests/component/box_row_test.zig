@@ -61,56 +61,53 @@ test "the input box keeps its row while thinking folds, a tool card finishes and
     t.region.emitScrollback("welcome\n");
     t.region.beginInput(.builtin);
     t.region.setInput("", 0);
-    t.region.render(app);
+    t.region.render(cc.repl_picker_host.accountMenu(app));
     const idle = try promptRow(t);
 
     t.region.endInput();
-    t.region.enterGenerating(app, null);
+    t.region.enterGenerating(null);
     t.region.emitScrollback("> go\n");
     t.region.writeGenThinking("one\ntwo\nthree\nfour\n", 1_000);
     const thinking = try expectNotRisen(t, idle, "thinking started");
 
     t.region.endGenThinking(6_000);
-    t.region.redrawGen(app);
+    t.region.redrawGen();
     const folded = try expectHeld(t, thinking, "thinking folded");
     try expectGapBetweenSpinnerAndBox(t, folded);
 
     t.region.addToolCard("t1", "Read", "{\"file_path\":\"a.txt\"}", 7_000);
-    t.region.redrawGen(app);
+    t.region.redrawGen();
     const carded = try expectNotRisen(t, folded, "tool card shown");
 
     t.region.clearToolCard("t1");
     t.region.writeGenText("result line\n");
-    t.region.redrawGen(app);
+    t.region.redrawGen();
     const finished = try expectHeld(t, carded, "tool card finished");
 
-    t.region.leaveGenerating(app);
+    t.region.leaveGenerating();
     t.region.beginInput(.builtin);
     t.region.setInput("", 0);
-    t.region.render(app);
+    t.region.render(cc.repl_picker_host.accountMenu(app));
     _ = try expectHeld(t, finished, "reply ended");
 }
 
 test "text that fills the rows the box left above it moves the box down only past them" {
-    const fixture = try harness.AppFixture.create(gpa);
-    defer fixture.destroy();
-    const app = fixture.app;
     const t = try harness.Term.create(gpa, .{ .rows = 30, .cols = 80 });
     defer t.destroy();
 
-    t.region.enterGenerating(app, null);
+    t.region.enterGenerating(null);
     t.region.writeGenThinking("one\ntwo\nthree\n", 1_000);
     const thinking = try promptRow(t);
     t.region.endGenThinking(4_000);
-    t.region.redrawGen(app);
+    t.region.redrawGen();
     _ = try expectHeld(t, thinking, "thinking folded");
 
     t.region.writeGenText("first\nsecond\n");
-    t.region.redrawGen(app);
+    t.region.redrawGen();
     _ = try expectHeld(t, thinking, "two lines filled the blank rows");
 
     t.region.writeGenText("third\nfourth\n");
-    t.region.redrawGen(app);
+    t.region.redrawGen();
     const pushed = try promptRow(t);
     try testing.expect(pushed > thinking);
     try testing.expectEqual(@as(usize, 1), try t.screen.screenCount("first"));
@@ -128,19 +125,19 @@ fn printCommandOutput(t: *harness.Term, bytes: []const u8) !void {
     cc.repl_cmd_output.print("{s}", .{bytes});
 }
 
-fn foldedReply(t: *harness.Term, app: *harness.App) !usize {
-    t.region.enterGenerating(app, null);
+fn foldedReply(t: *harness.Term) !usize {
+    t.region.enterGenerating(null);
     t.region.writeGenThinking("one\ntwo\nthree\nfour\n", 1_000);
     const thinking = try promptRow(t);
     t.region.endGenThinking(6_000);
-    t.region.redrawGen(app);
+    t.region.redrawGen();
     return expectHeld(t, thinking, "thinking folded");
 }
 
 fn drawInputBox(t: *harness.Term, app: *harness.App) void {
     t.region.beginInput(.builtin);
     t.region.setInput("", 0);
-    t.region.render(app);
+    t.region.render(cc.repl_picker_host.accountMenu(app));
 }
 
 test "command output printed outside the renderer fills the blank rows before it moves the box" {
@@ -152,8 +149,8 @@ test "command output printed outside the renderer fills the blank rows before it
     cc.repl_loop.watchCommandOutput(&t.region);
     defer cc.repl_cmd_output.watch(null);
 
-    const folded = try foldedReply(t, app);
-    t.region.leaveGenerating(app);
+    const folded = try foldedReply(t);
+    t.region.leaveGenerating();
     drawInputBox(t, app);
     _ = try expectHeld(t, folded, "reply ended");
 
@@ -177,19 +174,16 @@ test "command output printed outside the renderer fills the blank rows before it
 }
 
 test "a line wider than the terminal takes as many blank rows as it wraps to" {
-    const fixture = try harness.AppFixture.create(gpa);
-    defer fixture.destroy();
-    const app = fixture.app;
     const t = try harness.Term.create(gpa, .{ .rows = 30, .cols = 80, .autowrap = true });
     defer t.destroy();
 
-    const folded = try foldedReply(t, app);
+    const folded = try foldedReply(t);
     t.region.writeGenText("w" ** 120 ++ "\n");
-    t.region.redrawGen(app);
+    t.region.redrawGen();
     _ = try expectHeld(t, folded, "a wrapped line filled the two blank rows");
 
     t.region.writeGenText("next\n");
-    t.region.redrawGen(app);
+    t.region.redrawGen();
     try testing.expectEqual(folded + 1, try promptRow(t));
 }
 
@@ -206,25 +200,22 @@ test "at the bottom of a full screen the box keeps its row and no history line i
     }
     drawInputBox(t, app);
     t.region.endInput();
-    _ = try foldedReply(t, app);
+    _ = try foldedReply(t);
     try t.sync();
     const seen = (try t.screen.historyCount("history line 19")) + (try t.screen.screenCount("history line 19"));
     try testing.expectEqual(@as(usize, 1), seen);
 }
 
 test "an overlay on the alternate screen keeps the blank rows and a dialog on the main screen drops them" {
-    const fixture = try harness.AppFixture.create(gpa);
-    defer fixture.destroy();
-    const app = fixture.app;
     const t = try harness.Term.create(gpa, .{ .rows = 30, .cols = 80 });
     defer t.destroy();
 
-    const folded = try foldedReply(t, app);
+    const folded = try foldedReply(t);
     t.region.enterExclusiveOverlay(.alternate);
-    t.region.exitExclusiveOverlay(app);
+    t.region.exitExclusiveOverlay();
     _ = try expectHeld(t, folded, "the transcript viewer closed");
 
     t.region.enterExclusiveOverlay(.main);
-    t.region.exitExclusiveOverlay(app);
+    t.region.exitExclusiveOverlay();
     try testing.expectEqual(folded - 2, try promptRow(t));
 }

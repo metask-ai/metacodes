@@ -189,7 +189,7 @@ test "L2 an MCP tool call reaches the TUI as a tool line: the tool and its argum
 
     const t = try region_harness.Term.create(gpa, .{ .rows = 24, .cols = 100 });
     defer t.destroy();
-    t.region.enterGenerating(app, null);
+    t.region.enterGenerating(null);
     var tui = cc.tui_backend.TuiBackend.init(&t.region);
     tui.theme = &t.region.theme;
     tui.alloc = gpa;
@@ -200,7 +200,7 @@ test "L2 an MCP tool call reaches the TUI as a tool line: the tool and its argum
     var options = hosted_run.buildRunOptions(app, null);
     options.max_turns = 3;
     const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
-    t.region.leaveGenerating(app);
+    t.region.leaveGenerating();
     try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     const second = server.requestAt(1).?.body();
@@ -253,7 +253,7 @@ test "L2 two MCP calls in one reply each reach the TUI as their call line with t
 
     const t = try region_harness.Term.create(gpa, .{ .rows = 24, .cols = 100 });
     defer t.destroy();
-    t.region.enterGenerating(app, null);
+    t.region.enterGenerating(null);
     var tui = cc.tui_backend.TuiBackend.init(&t.region);
     tui.theme = &t.region.theme;
     tui.alloc = gpa;
@@ -264,7 +264,7 @@ test "L2 two MCP calls in one reply each reach the TUI as their call line with t
     var options = hosted_run.buildRunOptions(app, null);
     options.max_turns = 3;
     const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
-    t.region.leaveGenerating(app);
+    t.region.leaveGenerating();
     try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
 
@@ -317,7 +317,7 @@ test "L2 an MCP result whose text holds half a surrogate pair reaches the model 
 
     const t = try region_harness.Term.create(gpa, .{ .rows = 24, .cols = 100 });
     defer t.destroy();
-    t.region.enterGenerating(app, null);
+    t.region.enterGenerating(null);
     var tui = cc.tui_backend.TuiBackend.init(&t.region);
     tui.theme = &t.region.theme;
     tui.alloc = gpa;
@@ -328,7 +328,7 @@ test "L2 an MCP result whose text holds half a surrogate pair reaches the model 
     var options = hosted_run.buildRunOptions(app, null);
     options.max_turns = 3;
     const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
-    t.region.leaveGenerating(app);
+    t.region.leaveGenerating();
     try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     const second = server.requestAt(1).?.body();
@@ -368,7 +368,7 @@ test "L2 an MCP call the server marks as failed shows its first line of text in 
 
     const t = try region_harness.Term.create(gpa, .{ .rows = 24, .cols = 100 });
     defer t.destroy();
-    t.region.enterGenerating(app, null);
+    t.region.enterGenerating(null);
     var tui = cc.tui_backend.TuiBackend.init(&t.region);
     tui.theme = &t.region.theme;
     tui.alloc = gpa;
@@ -379,7 +379,7 @@ test "L2 an MCP call the server marks as failed shows its first line of text in 
     var options = hosted_run.buildRunOptions(app, null);
     options.max_turns = 3;
     const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
-    t.region.leaveGenerating(app);
+    t.region.leaveGenerating();
     try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
     try std.testing.expectEqual(@as(usize, 2), server.requestCount());
     const second = server.requestAt(1).?.body();

@@ -68,7 +68,7 @@ fn inputBoxAtTheBottom(fx: *harness.AppFixture, t: *harness.Term) !void {
     try writeLines(t, 10);
     t.region.beginInput(.builtin);
     t.region.setInput("", 0);
-    t.region.render(fx.app);
+    t.region.render(fx.menu());
     try expectOneBox(t);
 }
 
@@ -84,19 +84,19 @@ test "kitty: a narrowing that pushes the box's rows into the scrollback leaves n
     try t.resizeKitty(12, 96);
     try testing.expect(t.screen.cursor().row > (try t.screen.findRow("❯")).?);
     const before = t.written().len;
-    r.render(fx.app);
+    r.render(fx.menu());
     try t.sync();
     try testing.expectEqualStrings(query, t.written()[before..]);
-    r.render(fx.app);
+    r.render(fx.menu());
     try testing.expectEqualStrings(query, t.written()[before..]);
     try testing.expectEqual(@as(i32, RenderRegion.cursor_report_wait_ms), r.resizeWaitMs(1000));
 
     try testing.expect(r.takeCursorReport(try reportedRow(t)));
-    r.render(fx.app);
+    r.render(fx.menu());
     try expectNoRegion(t);
     Clock.now += RenderRegion.resize_settle_ms;
     try testing.expect(r.takeResizeSettled());
-    r.render(fx.app);
+    r.render(fx.menu());
     try expectOneBox(t);
 }
 
@@ -110,9 +110,9 @@ test "kitty: a window that only gets shorter is redrawn at once from where the b
     defer r.endInput();
 
     try t.resizeKitty(9, 100);
-    r.render(fx.app);
+    r.render(fx.menu());
     try testing.expect(r.takeCursorReport(try reportedRow(t)));
-    r.render(fx.app);
+    r.render(fx.menu());
     try expectOneBox(t);
     try testing.expect(!r.takeResizeSettled());
 }
@@ -127,14 +127,14 @@ test "kitty: keys typed while the cursor report is on its way reach the box draw
     defer r.endInput();
 
     try t.resizeKitty(12, 96);
-    r.render(fx.app);
+    r.render(fx.menu());
     r.setInput("typed during the resize", 23);
-    r.render(fx.app);
+    r.render(fx.menu());
     try testing.expect(r.takeCursorReport(try reportedRow(t)));
-    r.render(fx.app);
+    r.render(fx.menu());
     Clock.now += RenderRegion.resize_settle_ms;
     try testing.expect(r.takeResizeSettled());
-    r.render(fx.app);
+    r.render(fx.menu());
     try expectOneBox(t);
     try testing.expect((try t.screen.findRow("❯ typed during the resize")) != null);
 }
@@ -149,18 +149,18 @@ test "kitty: with no cursor report the box is erased by climbing, as before, onc
     defer r.endInput();
 
     try t.resizeKitty(12, 96);
-    r.render(fx.app);
+    r.render(fx.menu());
     try t.sync();
     const asked = t.written().len;
     try testing.expect(std.mem.endsWith(u8, t.written(), query));
     Clock.now += RenderRegion.cursor_report_wait_ms - 1;
     try testing.expect(!r.takeCursorReportTimeout());
     try testing.expectEqual(@as(i32, 1), r.resizeWaitMs(1000));
-    r.render(fx.app);
+    r.render(fx.menu());
     try testing.expectEqual(asked, t.written().len);
     Clock.now += 1;
     try testing.expect(r.takeCursorReportTimeout());
-    r.render(fx.app);
+    r.render(fx.menu());
     try testing.expect(t.written().len > asked);
     try testing.expect(r.takeCursorReport(try reportedRow(t)));
     try testing.expect(!r.takeCursorReport(1));
@@ -176,12 +176,12 @@ test "kitty: a question left unanswered for 2 s is given up, and the next cursor
     defer r.endInput();
 
     try t.resizeKitty(12, 96);
-    r.render(fx.app);
+    r.render(fx.menu());
     try t.sync();
     try testing.expect(std.mem.endsWith(u8, t.written(), query));
     Clock.now += RenderRegion.cursor_report_wait_ms;
     try testing.expect(r.takeCursorReportTimeout());
-    r.render(fx.app);
+    r.render(fx.menu());
     Clock.now += RenderRegion.cursor_report_lost_ms - RenderRegion.cursor_report_wait_ms;
     try testing.expect(!r.takeCursorReport(try reportedRow(t)));
 }
@@ -196,20 +196,20 @@ test "kitty: a resize while an unanswered question is overdue erases at once wit
     defer r.endInput();
 
     try t.resizeKitty(12, 104);
-    r.render(fx.app);
+    r.render(fx.menu());
     try t.sync();
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, t.written(), query));
     Clock.now += RenderRegion.cursor_report_wait_ms;
     try testing.expect(r.takeCursorReportTimeout());
-    r.render(fx.app);
+    r.render(fx.menu());
     Clock.now += RenderRegion.resize_settle_ms - RenderRegion.cursor_report_wait_ms;
     try testing.expect(r.takeResizeSettled());
-    r.render(fx.app);
+    r.render(fx.menu());
     try expectOneBox(t);
 
     try t.resizeKitty(12, 106);
     const overdue = t.written().len;
-    r.render(fx.app);
+    r.render(fx.menu());
     try t.sync();
     try testing.expect(t.written().len > overdue);
     try testing.expect(std.mem.indexOf(u8, t.written()[overdue..], query) == null);
@@ -217,21 +217,21 @@ test "kitty: a resize while an unanswered question is overdue erases at once wit
 
     Clock.now += RenderRegion.cursor_report_lost_ms;
     try testing.expect(r.takeResizeSettled());
-    r.render(fx.app);
+    r.render(fx.menu());
     try expectOneBox(t);
     try t.resizeKitty(12, 96);
     try testing.expect(t.screen.cursor().row > (try t.screen.findRow("❯")).?);
     const asked = t.written().len;
-    r.render(fx.app);
+    r.render(fx.menu());
     try t.sync();
     try testing.expectEqualStrings(query, t.written()[asked..]);
     try testing.expect(r.takeCursorReport(try reportedRow(t)));
     try testing.expect(!r.takeCursorReport(1));
-    r.render(fx.app);
+    r.render(fx.menu());
     try expectNoRegion(t);
     Clock.now += RenderRegion.resize_settle_ms;
     try testing.expect(r.takeResizeSettled());
-    r.render(fx.app);
+    r.render(fx.menu());
     try expectOneBox(t);
 }
 
@@ -245,19 +245,19 @@ test "kitty: an answer that comes after the wait settles its question, and the n
     defer r.endInput();
 
     try t.resizeKitty(12, 104);
-    r.render(fx.app);
+    r.render(fx.menu());
     Clock.now += RenderRegion.cursor_report_wait_ms;
     try testing.expect(r.takeCursorReportTimeout());
-    r.render(fx.app);
+    r.render(fx.menu());
     try testing.expect(r.takeCursorReport(try reportedRow(t)));
     Clock.now += RenderRegion.resize_settle_ms - RenderRegion.cursor_report_wait_ms;
     try testing.expect(r.takeResizeSettled());
-    r.render(fx.app);
+    r.render(fx.menu());
     try expectOneBox(t);
 
     try t.resizeKitty(12, 106);
     const asked = t.written().len;
-    r.render(fx.app);
+    r.render(fx.menu());
     try t.sync();
     try testing.expectEqualStrings(query, t.written()[asked..]);
 }
@@ -272,23 +272,23 @@ test "kitty: only the report that answers the last question counts" {
     defer r.endInput();
 
     try t.resizeKitty(12, 98);
-    r.render(fx.app);
+    r.render(fx.menu());
     const stale = try reportedRow(t);
     try t.resizeKitty(12, 96);
-    r.render(fx.app);
+    r.render(fx.menu());
     try t.sync();
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, t.written(), query));
     try testing.expect(r.takeCursorReport(stale));
     const asked = t.written().len;
-    r.render(fx.app);
+    r.render(fx.menu());
     try testing.expectEqual(asked, t.written().len);
     try testing.expect(r.takeCursorReport(try reportedRow(t)));
     try testing.expect(!r.takeCursorReport(1));
-    r.render(fx.app);
+    r.render(fx.menu());
     try expectNoRegion(t);
     Clock.now += RenderRegion.resize_settle_ms;
     try testing.expect(r.takeResizeSettled());
-    r.render(fx.app);
+    r.render(fx.menu());
     try expectOneBox(t);
 }
 
@@ -303,7 +303,7 @@ test "a terminal that keeps the cursor on its line is never asked where it is" {
     defer r.endInput();
 
     try t.resize(12, 96, true);
-    r.render(fx.app);
+    r.render(fx.menu());
     try t.sync();
     try testing.expect(std.mem.indexOf(u8, t.written(), query) == null);
     try expectNoRegion(t);
@@ -311,22 +311,20 @@ test "a terminal that keeps the cursor on its line is never asked where it is" {
 }
 
 test "kitty: a narrowing during a streaming reply keeps every line and leaves one region" {
-    const fx = try harness.AppFixture.create(gpa);
-    defer fx.destroy();
     const t = try kittyTerm(12, 100);
     defer t.destroy();
     const r = &t.region;
     var expected: std.ArrayList(u8) = .empty;
     defer expected.deinit(gpa);
 
-    r.enterGenerating(fx.app, null);
-    r.tickSpinner(fx.app);
+    r.enterGenerating(null);
+    r.tickSpinner();
     for (0..10) |i| {
         var buf: [32]u8 = undefined;
         const line = try std.fmt.bufPrint(&buf, "reply {d}\n", .{i});
         r.writeGenText(line);
         try expected.appendSlice(gpa, line);
-        r.tickSpinner(fx.app);
+        r.tickSpinner();
     }
     try t.sync();
     try testing.expectEqual(@as(usize, 1), try t.screen.countRows(.screen, harness.isPromptRow));
@@ -336,40 +334,38 @@ test "kitty: a narrowing during a streaming reply keeps every line and leaves on
     r.followResize();
     r.writeGenText("written while the report is on its way\n");
     try expected.appendSlice(gpa, "written while the report is on its way\n");
-    r.tickSpinner(fx.app);
+    r.tickSpinner();
     try testing.expect(r.takeCursorReport(try reportedRow(t)));
     try expectNoRegion(t);
 
     Clock.now += RenderRegion.resize_settle_ms;
-    r.tickSpinner(fx.app);
+    r.tickSpinner();
     const seen = try regionRows(t);
     try testing.expectEqual(@as(usize, 1), try t.screen.countRows(.screen, harness.isPromptRow));
     try testing.expectEqual(@as(usize, 3), seen.screen);
     try testing.expectEqual(@as(usize, 0), seen.history);
 
-    r.leaveGenerating(fx.app);
+    r.leaveGenerating();
     const transcript = try t.transcriptAlloc(.{});
     defer gpa.free(transcript);
     try testing.expectEqualStrings(std.mem.trimEnd(u8, expected.items, "\n"), transcript);
 }
 
 test "kitty: a frame painted before the resize wake is handled asks first instead of erasing" {
-    const fx = try harness.AppFixture.create(gpa);
-    defer fx.destroy();
     const t = try kittyTerm(12, 100);
     defer t.destroy();
     const r = &t.region;
     var expected: std.ArrayList(u8) = .empty;
     defer expected.deinit(gpa);
 
-    r.enterGenerating(fx.app, null);
-    r.tickSpinner(fx.app);
+    r.enterGenerating(null);
+    r.tickSpinner();
     for (0..10) |i| {
         var buf: [32]u8 = undefined;
         const line = try std.fmt.bufPrint(&buf, "reply {d}\n", .{i});
         r.writeGenText(line);
         try expected.appendSlice(gpa, line);
-        r.tickSpinner(fx.app);
+        r.tickSpinner();
     }
     try t.sync();
 
@@ -377,7 +373,7 @@ test "kitty: a frame painted before the resize wake is handled asks first instea
     const before = t.written().len;
     r.writeGenText("streamed before the watcher woke\n");
     try expected.appendSlice(gpa, "streamed before the watcher woke\n");
-    r.tickSpinner(fx.app);
+    r.tickSpinner();
     try t.sync();
     try testing.expectEqualStrings(query, t.written()[before..]);
     r.followResize();
@@ -387,30 +383,28 @@ test "kitty: a frame painted before the resize wake is handled asks first instea
     try testing.expect(r.takeCursorReport(try reportedRow(t)));
     try expectNoRegion(t);
     Clock.now += RenderRegion.resize_settle_ms;
-    r.tickSpinner(fx.app);
+    r.tickSpinner();
     const seen = try regionRows(t);
     try testing.expectEqual(@as(usize, 3), seen.screen);
     try testing.expectEqual(@as(usize, 0), seen.history);
 
-    r.leaveGenerating(fx.app);
+    r.leaveGenerating();
     const transcript = try t.transcriptAlloc(.{});
     defer gpa.free(transcript);
     try testing.expectEqualStrings(std.mem.trimEnd(u8, expected.items, "\n"), transcript);
 }
 
 test "kitty: a write through emitTerminal while text waits for its frame gives up the question and keeps the order" {
-    const fx = try harness.AppFixture.create(gpa);
-    defer fx.destroy();
     const t = try kittyTerm(12, 100);
     defer t.destroy();
     const r = &t.region;
 
-    r.enterGenerating(fx.app, null);
-    r.tickSpinner(fx.app);
+    r.enterGenerating(null);
+    r.tickSpinner();
     for (0..10) |i| {
         var buf: [32]u8 = undefined;
         r.writeGenText(try std.fmt.bufPrint(&buf, "reply {d}\n", .{i}));
-        r.tickSpinner(fx.app);
+        r.tickSpinner();
     }
     r.merge = .{ .now_ms = Clock.read, .timer = false };
     r.writeGenText("painted at once\n");
@@ -427,5 +421,5 @@ test "kitty: a write through emitTerminal while text waits for its frame gives u
     const text_at = std.mem.indexOf(u8, out, "waiting for its frame") orelse return error.TestExpectedEqual;
     const write_at = std.mem.indexOf(u8, out, "written through emitTerminal") orelse return error.TestExpectedEqual;
     try testing.expect(text_at < write_at);
-    r.leaveGenerating(fx.app);
+    r.leaveGenerating();
 }

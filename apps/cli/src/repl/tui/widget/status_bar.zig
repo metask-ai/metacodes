@@ -8,7 +8,6 @@
 //! 颜色走 theme.*,monochrome 自动无 ANSI。
 
 const std = @import("std");
-const app_mod = @import("metacodes-runner").app_root;
 const NativeMode = @import("../../../permission_names.zig").NativeMode;
 const verbs = @import("../verbs.zig");
 const Theme = @import("../theme.zig").Theme;
@@ -23,7 +22,7 @@ pub const StatusBar = struct {
     /// max_w = 最大显示宽(= inner_w);超宽按显示宽截断(跳过 ANSI SGR 不计宽)。
     pub fn renderGenerating(
         writer: anytype,
-        app: *const app_mod.App,
+        out_tok: u64,
         theme: Theme,
         use_unicode: bool,
         frame_idx: u8,
@@ -59,7 +58,6 @@ pub const StatusBar = struct {
 
         // ≥30s → 显计时 + token(token>0 才含 `· ↓ N tokens`)。
         const secs = @as(f64, @floatFromInt(elapsed_ms)) / 1000.0;
-        const out_tok = app.usage.output_tokens;
         const arrow = if (use_unicode) "↓" else "v";
         var meta_buf: [48]u8 = undefined;
         var tok_buf: [16]u8 = undefined;

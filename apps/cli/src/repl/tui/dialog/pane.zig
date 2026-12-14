@@ -24,7 +24,6 @@ const ansi = @import("../ansi.zig");
 const term = @import("../term.zig");
 const reflow = @import("../reflow.zig");
 const input = @import("../../input.zig");
-const app_mod = @import("metacodes-runner").app_root;
 const Theme = @import("../theme.zig").Theme;
 
 pub const INDENT = "  ";
@@ -271,7 +270,7 @@ pub const Step = enum {
 ///   watch something asynchronous such as a sign-in).
 /// Esc reaches `key` like any other key; the dialog decides what it means.
 /// A closed terminal reads as Ctrl+C. The frame is erased before returning.
-pub fn run(comptime D: type, dialog: *D, allocator: std.mem.Allocator, th: Theme, in_fd: c_int, out_fd: c_int) !void {
+pub fn run(comptime D: type, dialog: *D, allocator: std.mem.Allocator, th: Theme, in_fd: c_int, out_fd: c_int, terminateRequested: *const fn () bool) !void {
     const saved = input.enterRawMode(in_fd);
     defer if (saved) |mode| input.restoreMode(in_fd, mode);
 
@@ -320,7 +319,7 @@ pub fn run(comptime D: type, dialog: *D, allocator: std.mem.Allocator, th: Theme
         const key: input.Key = key: {
             if (parser.drain()) |pending| break :key pending;
             const rc = platform_term.waitReadable(in_fd, 100);
-            if (app_mod.terminateRequested()) {
+            if (terminateRequested()) {
                 _ = dialog.key(.ctrl_c);
                 return;
             }

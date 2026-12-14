@@ -520,6 +520,20 @@ def test_ctrl_l_while_generating_resets_the_screen_in_one_frame(bin_path):
         assert b"esc to interrupt" in raw[ed2:closed], "the region was not drawn again in the reset's frame"
 
 
+def test_spinner_shows_the_foreground_sessions_output_count(bin_path):
+    from slow_mock_server import SlowMockServer, slow_text_then_end, text_turn
+
+    first = text_turn("FIRST-DONE").replace(b'"output_tokens":1', b'"output_tokens":173')
+    with SlowMockServer([first, slow_text_then_end(n_chunks=10, delay=0.35)]) as srv:
+        raw = run(bin_path, [
+            READY, "type:first", "key:enter", wait_for("FIRST-DONE", 15), IDLE,
+            "type:/cost", "key:enter", wait_for("173 output", 10),
+            "type:second", "key:enter", wait_for("tok9", 15), IDLE,
+        ], base_url=srv.url, term_size=(24, 120))
+    assert len(srv.requests) == 2
+    assert TTYAssert(raw, rows=24, cols=120).screens_with("173 tokens")
+
+
 def test_completion_spinner_never_commits_to_history(bin_path):
     # 用户实测 bug:每次回答完,spinner 的完成态词("✻ Hatched for 1s" / "Cooked for 1s" / "Drafted
     # for 2s")被 commit 进**历史消息区**,多轮后一行行堆噪声。产品决策:**spinner 根本不该进历史区**

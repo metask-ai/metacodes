@@ -57,13 +57,11 @@ fn mergingTerm(opts: harness.Term.Options) !*harness.Term {
 }
 
 test "merge window: a burst reaches the scrollback once, in order, in one frame" {
-    const fx = try harness.AppFixture.create(gpa);
-    defer fx.destroy();
     const t = try mergingTerm(.{ .rows = 12, .cols = 60 });
     defer t.destroy();
     const r = &t.region;
-    r.enterGenerating(fx.app, null);
-    r.tickSpinner(fx.app); // nothing painted yet: this frame goes out at once
+    r.enterGenerating(null);
+    r.tickSpinner(); // nothing painted yet: this frame goes out at once
     try expectRegionOnScreenOnce(t);
     const frames_before = t.screen.sync_frames;
 
@@ -81,19 +79,17 @@ test "merge window: a burst reaches the scrollback once, in order, in one frame"
     try expectRegionOnScreenOnce(t);
     try testing.expectEqual(frames_before + 1, t.screen.sync_frames); // twenty lines, one frame
 
-    r.leaveGenerating(fx.app);
+    r.leaveGenerating();
     try expectTranscript(t, std.mem.trimEnd(u8, expected.items, "\n"));
 }
 
 test "merge window: a resize while the frame is pending lays it out at the new width" {
-    const fx = try harness.AppFixture.create(gpa);
-    defer fx.destroy();
     for ([_]bool{ true, false }) |reflow| {
         const t = try mergingTerm(.{ .rows = 14, .cols = 80 });
         defer t.destroy();
         const r = &t.region;
-        r.enterGenerating(fx.app, null);
-        r.tickSpinner(fx.app);
+        r.enterGenerating(null);
+        r.tickSpinner();
         var expected: std.ArrayList(u8) = .empty;
         defer expected.deinit(gpa);
         for (0..6) |i| {
@@ -110,24 +106,22 @@ test "merge window: a resize while the frame is pending lays it out at the new w
         try testing.expectEqual(@as(usize, 0), try t.screen.countRows(.screen, harness.isRegionRow));
         try testing.expectEqual(@as(usize, 0), try t.screen.countRows(.history, harness.isRegionRow));
         Clock.now += harness.RenderRegion.resize_settle_ms;
-        r.tickSpinner(fx.app);
+        r.tickSpinner();
         expectRegionOnScreenOnce(t) catch |err| {
             std.debug.print("reflow={}\n", .{reflow});
             return err;
         };
-        r.leaveGenerating(fx.app);
+        r.leaveGenerating();
         try expectTranscript(t, std.mem.trimEnd(u8, expected.items, "\n"));
     }
 }
 
 test "endScrollLine seals a half line in one closed frame, with no blank row after it" {
-    const fx = try harness.AppFixture.create(gpa);
-    defer fx.destroy();
     const t = try harness.Term.create(gpa, .{ .rows = 12, .cols = 60 });
     defer t.destroy();
     const r = &t.region;
-    r.enterGenerating(fx.app, null);
-    r.tickSpinner(fx.app);
+    r.enterGenerating(null);
+    r.tickSpinner();
     try expectRegionOnScreenOnce(t);
     r.writeGenText("first\n");
     r.writeGenText("half"); // the provider turn ends without a newline
@@ -141,7 +135,7 @@ test "endScrollLine seals a half line in one closed frame, with no blank row aft
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, end_bytes, "\x1b[?2026l"));
     try testing.expectEqual(frames_before + 1, t.screen.sync_frames);
     r.writeGenText("next\n");
-    r.leaveGenerating(fx.app);
+    r.leaveGenerating();
     try expectTranscript(t, "first\nhalf\nnext");
 }
 
@@ -150,14 +144,12 @@ test "endScrollLine seals a half line in one closed frame, with no blank row aft
 // panic hook (main.zig) writes them first, but only when it can take the
 // region's lock without waiting.
 test "panic: the text still waiting in the merge window is written before the panic message" {
-    const fx = try harness.AppFixture.create(gpa);
-    defer fx.destroy();
     const t = try mergingTerm(.{ .rows = 12, .cols = 60 });
     defer t.destroy();
     const r = &t.region;
     r.enableMergeWindow(); // the session region registers for the hook (keeps the fake clock)
-    r.enterGenerating(fx.app, null);
-    r.tickSpinner(fx.app);
+    r.enterGenerating(null);
+    r.tickSpinner();
     try expectRegionOnScreenOnce(t);
     r.writeGenText("before the crash\n");
     r.writeGenText("last words\n"); // inside the window: not on screen yet
@@ -181,15 +173,13 @@ test "panic: the text still waiting in the merge window is written before the pa
 // and an erase that climbed the old row count would leave the top of the
 // region on the screen above the panic message.
 test "panic: after a resize in the last window, the region is erased at the new width" {
-    const fx = try harness.AppFixture.create(gpa);
-    defer fx.destroy();
     for ([_]bool{ true, false }) |reflow| {
         const t = try mergingTerm(.{ .rows = 14, .cols = 80 });
         defer t.destroy();
         const r = &t.region;
         r.enableMergeWindow();
-        r.enterGenerating(fx.app, null);
-        r.tickSpinner(fx.app);
+        r.enterGenerating(null);
+        r.tickSpinner();
         r.writeGenText("before the resize\n");
         Clock.now += 16;
         try testing.expect(r.pumpFrame());
@@ -211,15 +201,13 @@ test "panic: after a resize in the last window, the region is erased at the new 
 }
 
 test "panic: a region whose lock is held is left alone, and a freed one is forgotten" {
-    const fx = try harness.AppFixture.create(gpa);
-    defer fx.destroy();
     {
         const t = try mergingTerm(.{ .rows = 12, .cols = 60 });
         defer t.destroy();
         const r = &t.region;
         r.enableMergeWindow();
-        r.enterGenerating(fx.app, null);
-        r.tickSpinner(fx.app);
+        r.enterGenerating(null);
+        r.tickSpinner();
         r.writeGenText("pending\n");
         try t.sync();
         const bytes_before = t.written().len;
@@ -230,7 +218,7 @@ test "panic: a region whose lock is held is left alone, and a freed one is forgo
         r.mutex.unlock();
         try testing.expect(!took);
         try testing.expectEqual(bytes_before, t.written().len);
-        r.leaveGenerating(fx.app);
+        r.leaveGenerating();
     }
     // The region is gone: the hook must not reach for it.
     try testing.expect(!cc.tui_render_region.flushPendingOnPanic());
@@ -274,15 +262,13 @@ const AllocProbe = struct {
 // an invalid or double free while it holds its own lock. A hook that grew a
 // buffer then would wait on that lock forever, turning the crash into a hang.
 test "panic: the hook writes the pending text without allocating" {
-    const fx = try harness.AppFixture.create(gpa);
-    defer fx.destroy();
     var probe: AllocProbe = .{ .backing = gpa };
     const t = try mergingTerm(.{ .rows = 12, .cols = 60, .region_gpa = probe.allocator() });
     defer t.destroy();
     const r = &t.region;
     r.enableMergeWindow();
-    r.enterGenerating(fx.app, null);
-    r.tickSpinner(fx.app);
+    r.enterGenerating(null);
+    r.tickSpinner();
     try expectRegionOnScreenOnce(t);
     // Far more text than the last frame: painted through the frame buffer, it
     // would have to grow it.
