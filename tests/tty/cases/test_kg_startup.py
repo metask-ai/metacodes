@@ -1,10 +1,13 @@
 import socket
+import subprocess
 import threading
 import time
+from pathlib import Path
 
-from tty_driver import run, READY, wait_for, arrival_time, IS_WINDOWS, WAIT_S
+from e2e_helpers import SkipTest
+from tty_driver import run, READY, IDLE, wait_for, arrival_time, IS_WINDOWS, WAIT_S, case_tmpdir
 from asserts import TTYAssert
-from slow_mock_server import SlowMockServer, simple_text
+from slow_mock_server import HeldText, SlowMockServer, simple_text
 
 PLACEHOLDER = 'Try "fix typecheck errors"'.encode()
 PROMPT_BOUND_S = 8.0
@@ -92,3 +95,36 @@ def test_first_message_waits_for_tinykg_and_esc_stops_the_wait(bin_path):
     if a.final.find_last_row("Interrupted") is None:
         a._fail("Esc while the turn waits for TinyKG should interrupt it")
     assert not srv.requests, "no request may be sent before TinyKG has settled"
+
+
+def test_sync_first_memory_is_visible_in_the_same_session(bin_path):
+    tinykg = Path(bin_path).resolve().parents[1] / "vendor" / "tinykg" / ("tinykg.exe" if IS_WINDOWS else "tinykg")
+    if not tinykg.is_file():
+        raise SkipTest("TinyKG executable unavailable")
+    home = Path(case_tmpdir("kg-sync-")).resolve()
+    state = home / ".metacodes"
+    store = home / "store.kg"
+    subprocess.run([str(tinykg), "init", str(store)], check=True, capture_output=True, timeout=WAIT_S)
+    env = {
+        "HOME": str(home), "METACODES_HOME": str(state), "METACODES_KG_TRANSPORT": "cli-exclusive",
+        "METACODES_KG_BIN": str(tinykg), "METACODES_KG_STORE": str(store), "CLAUDE_CODE_DISABLE_AUTO_MEMORY": None,
+    }
+    work = home / "work"
+    work.mkdir()
+
+    class InitializeRepository(HeldText):
+        def chunks(self):
+            memory, = (state / "projects").glob("*/memory")
+            (memory / "note.md").write_text("# First note\nRemember this.\n", encoding="utf-8")
+            (home / ".git").mkdir()
+            yield self.body
+
+    with SlowMockServer([InitializeRepository("KG_READY")]) as srv:
+        raw = run(bin_path, [READY, "type:hello", "key:enter", wait_for("KG_READY"), IDLE,
+                             "type:/kg mem", "key:enter", wait_for("No memories yet"), READY,
+                             "type:/kg sync", "key:enter", wait_for("1 imported, 0 failed"), READY,
+                             "type:/kg mem", "key:enter", wait_for("document(note.md)")],
+                  cwd=str(work), env=env, base_url=srv.url)
+    assert b"No memories yet" in raw
+    assert b"1 imported, 0 failed" in raw
+    assert b"document(note.md)" in raw

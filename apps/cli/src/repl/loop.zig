@@ -4331,43 +4331,34 @@ pub const parseGoalCommand = goal_commands.parse;
 
 /// /kg —— KG 用户面(设计 v3-final §7:状态/记忆列表/删除/导出)。
 /// 无参=状态;`mem`=最近记忆;`forget <id>`=删除(投毒自救);`export`=导出 markdown。
-fn handleKg(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
-    if (app.kgStarting()) {
-        if (!app.kgStartupSettled()) {
-            cmd_output.print("TinyKG is still starting; its state is joined before your first message.\n", .{});
-            return;
-        }
-        app.joinKgStartup();
-    }
-    const kg = if (app.kg) |*k| k else {
-        cmd_output.print("KG unavailable: not configured\nFix: {s}\n", .{@import("metacodes-internal").kg.client.KgClient.hintFor(.unconfigured)});
-        return;
+fn handleKg(app: *app_mod.App, gpa: std.mem.Allocator, rest: []const u8) !void {
+    const kg = switch (app.kgForCommand()) {
+        .starting => return cmd_output.print("TinyKG is still starting; its state is joined before your first message.\n", .{}),
+        .unconfigured => |hint| return cmd_output.print("KG unavailable: not configured\nFix: {s}\n", .{hint}),
+        .unavailable => |info| return cmd_output.print("KG unavailable: {s}\nReason: {s}\nFix: {s}\n", .{ info.kind, info.message, info.hint }),
+        .ready => |graph| graph,
     };
-    // An explicit status request probes now; the backoff only paces the tools.
-    if (!kg.retryReadyNow()) {
-        cmd_output.print("KG unavailable: {s}\nReason: {s}\nFix: {s}\n", .{ @tagName(kg.degradedKind() orelse .unconfigured), kg.degradedMessage(), kg.degradedHint() });
-        return;
-    }
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const allocator = arena.allocator();
     const arg = std.mem.trim(u8, rest, " \t");
 
     if (arg.len == 0) {
-        // 状态:store 路径 + domain + frontier(有 kg_root 时)。
-        // daemon 拥有 Store 时这里显示占位符而非路径——本进程确实没有本地 store 路径可报。
-        cmd_output.print("KG store: {s}\ndomain:   {s}\n", .{ kg.store.argvSlot(), kg.domain });
+        const status = kg.status();
+        cmd_output.print("KG store: {s}\ndomain:   {s}\n", .{ status.store, status.domain });
         // 记忆同步检视面(PM P1:autosync 静默失败要可见)。
-        if (kg.autosync_ok + kg.autosync_fail > 0) {
-            if (kg.autosync_last_err) |e| {
-                cmd_output.print("Memory sync this session: {d} ok, {d} failed (last: {s})\n", .{ kg.autosync_ok, kg.autosync_fail, e });
+        if (status.autosync_ok != 0 or status.autosync_fail != 0) {
+            if (status.autosync_last_err) |e| {
+                cmd_output.print("Memory sync this session: {d} ok, {d} failed (last: {s})\n", .{ status.autosync_ok, status.autosync_fail, e });
             } else {
-                cmd_output.print("Memory sync this session: {d} ok, {d} failed\n", .{ kg.autosync_ok, kg.autosync_fail });
+                cmd_output.print("Memory sync this session: {d} ok, {d} failed\n", .{ status.autosync_ok, status.autosync_fail });
             }
         }
-        if (app.memdir_abs.len > 0) cmd_output.print("Edited a memory file by hand? /kg sync re-imports it.\n", .{});
+        if (kg.memory_dir.len > 0) cmd_output.print("Edited a memory file by hand? /kg sync re-imports it.\n", .{});
         // 分类结晶发现面(PM 终审:tentative 边无人知晓就永远不结晶)。本 session 有任务
         // 产出待确认分类 → 提示人类去审阅(concept id 只能从 /kg refs 取,这是唯一入口)。
         {
-            const pend = kg.pendingRefTasks(allocator);
-            defer if (pend.len > 0) allocator.free(pend);
+            const pend = kg.pending(allocator);
             if (pend.len > 0) {
                 const color = std.c.getenv("NO_COLOR") == null;
                 cmd_output.print("{s}{d} task(s) have tentative classifications awaiting review.{s}\n  Review:", .{ if (color) "\x1b[36m" else "", pend.len, if (color) "\x1b[0m" else "" });
@@ -4382,49 +4373,36 @@ fn handleKg(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !
             }
         }
         // 重复 project 检测(旧 bug 时代增殖的同名节点让一半记忆召回不可见,用户自己不可能发现)。
-        if (kg.duplicateProjectHint(allocator)) |hint| {
-            defer allocator.free(hint);
+        if (kg.duplicateProjects(allocator)) |hint| {
             // NO_COLOR 纪律(L1 血泪:Apple Terminal 系统级 NO_COLOR)。
             const color = std.c.getenv("NO_COLOR") == null;
             cmd_output.print("{s}Duplicate project nodes: {s}. /kg projects lists them; /kg merge <from> <to> merges them.{s}\n", .{ if (color) "\x1b[33m" else "", hint, if (color) "\x1b[0m" else "" });
         }
-        if (app.kg_projects_dir.len > 0) {
-            // 12b 单入口:有 task 锚指针 → 一次深遍历看全(多计划+inbox,与模型侧
-            // appendKgFrontier 同源);存量店退回双指针(kg_root+kg_inbox)。
-            const inject_mod = @import("metacodes-internal").kg.inject;
-            const has_anchor = inject_mod.readIdPointer(allocator, app.kg_projects_dir, "kg_task_anchor") != null;
-            const shown_plan = if (has_anchor)
-                printKgRootFrontier(allocator, kg, app.kg_projects_dir, "kg_task_anchor", "Tasks")
-            else
-                printKgRootFrontier(allocator, kg, app.kg_projects_dir, "kg_root", "Plan");
-            const shown_inbox = if (has_anchor) false else printKgRootFrontier(allocator, kg, app.kg_projects_dir, "kg_inbox", "Inbox");
-            if (!shown_plan and !shown_inbox) {
-                cmd_output.print("No active plan or inbox for this project. One appears after a plan is approved or a task is created.\n", .{});
-            }
-        }
+        const shown = switch (kg.roots(allocator)) {
+            .none => return,
+            .tasks => |anchor| printKgRootFrontier(allocator, kg, anchor, "Tasks"),
+            .legacy => |roots| blk: {
+                const plan = printKgRootFrontier(allocator, kg, roots.plan, "Plan");
+                const inbox = printKgRootFrontier(allocator, kg, roots.inbox, "Inbox");
+                break :blk plan or inbox;
+            },
+        };
+        if (!shown) cmd_output.print("No active plan or inbox for this project. One appears after a plan is approved or a task is created.\n", .{});
         return;
     }
 
     if (std.mem.eql(u8, arg, "mem")) {
-        const hits = kg.listRecentMemories(15) catch {
+        const hits = kg.memories(allocator, 15) catch {
             cmd_output.print("Could not list memories.\n", .{});
             return;
         };
-        defer {
-            for (hits) |*h| h.deinit(allocator);
-            allocator.free(hits);
-        }
         if (hits.len == 0) {
             cmd_output.print("No memories yet.\n", .{});
             return;
         }
         cmd_output.print("Recent memories ({d}):\n", .{hits.len});
         for (hits) |h| {
-            // list-recent TSV 路径不带 source_label(PM P0-1:靠 struct 默认空判断是死代码)
-            // —— document hit 现场补查(≤15 条列表,仅 document 才 spawn,成本可控)。
-            const label: ?[]u8 = if (std.mem.eql(u8, h.kind, "document")) kg.nodeMemorySource(h.node_id).label else null;
-            defer if (label) |l| allocator.free(l);
-            if (label) |l| {
+            if (h.label) |l| {
                 cmd_output.print("  [{d}] {s}({s}): {s}\n", .{ h.node_id, h.kind, l, firstLine(h.text) });
             } else {
                 cmd_output.print("  [{d}] {s}: {s}\n", .{ h.node_id, h.kind, firstLine(h.text) });
@@ -4434,39 +4412,23 @@ fn handleKg(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !
     }
 
     if (std.mem.eql(u8, arg, "plan")) {
-        // TinyKG task graph is the sole progress source. `kg_plan_doc` is a
-        // legacy approved-plan artifact, never an authority for lifecycle.
-        const inject = @import("metacodes-internal").kg.inject;
-        const root = if (app.kg_projects_dir.len > 0)
-            inject.readIdPointer(allocator, app.kg_projects_dir, "kg_root")
-        else
-            null;
-        const root_id = root orelse {
-            cmd_output.print("This project has no kg_root, so there is no plan to show.\n", .{});
-            return;
-        };
-        const md = @import("metacodes-internal").kg.plan_view.render(allocator, kg, root_id) catch |err| {
-            const detail = kg.detail();
-            if (detail.len > 0) {
-                cmd_output.print("Could not render the plan: {s}: {s}\n", .{ @errorName(err), detail });
-            } else {
-                cmd_output.print("Could not render the plan: {s}\n", .{@errorName(err)});
-            }
-            return;
-        };
-        defer allocator.free(md);
-        cmd_output.print("{s}", .{md});
-        if (md.len == 0 or md[md.len - 1] != '\n') cmd_output.print("\n", .{});
+        const root = kg.planRoot(allocator) orelse return cmd_output.print("This project has no kg_root, so there is no plan to show.\n", .{});
+        printKgPlan(gpa, kg.cwd, root) catch |err| cmd_output.print("Could not render the plan: {s}\n", .{@errorName(err)});
+        return;
+    }
+
+    if (std.mem.eql(u8, arg, "sync")) {
+        const stats = kg.sync(allocator);
+        cmd_output.print("Memory sync done: {d} imported, {d} failed, {d} skipped (index or invalid path).\n", .{ stats.synced, stats.failed, stats.skipped });
         return;
     }
 
     if (std.mem.eql(u8, arg, "projects")) {
         // PM P0-3:merge 的 <from>/<to> id 此前无处可查(mem 过滤 project kind)——本命令是唯一出口。
-        const listing = kg.listProjects(allocator) catch {
+        const listing = kg.projects(allocator) catch {
             cmd_output.print("Could not list projects.\n", .{});
             return;
         };
-        defer allocator.free(listing);
         if (listing.len == 0) {
             cmd_output.print("No project nodes in the store.\n", .{});
         } else {
@@ -4475,24 +4437,14 @@ fn handleKg(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !
         return;
     }
 
-    if (std.mem.eql(u8, arg, "sync")) {
-        // PM P1:手工编辑(vim)不经 Write 钩子 → 图里旧版;sync 遍历 memdir 重跑幂等 upsert。
-        const autosync = @import("metacodes-internal").kg.autosync;
-        const stats = autosync.syncAll(allocator, kg, app.memdir_abs);
-        cmd_output.print("Memory sync done: {d} imported, {d} failed, {d} skipped (index or invalid path).\n", .{ stats.synced, stats.failed, stats.skipped });
-        return;
-    }
-
     if (std.mem.eql(u8, arg, "gc") or std.mem.eql(u8, arg, "gc!")) {
         // gc-md-orphans 接线。默认干跑预览,gc! 真删(对齐 forget/forget! 惯例:
         // 无预览直接删 + 裸机器输出,用户不敢按)。
         const apply = std.mem.eql(u8, arg, "gc!");
-        const summary = kg.gcMdOrphans(apply) catch |e| {
+        const n = kg.orphanCount(apply) catch |e| {
             cmd_output.print("gc failed ({s}): {s}\n", .{ @errorName(e), kg.detail() });
             return;
         };
-        defer allocator.free(summary);
-        const n = extractGcCount(summary, if (apply) "deleted=" else "candidates=");
         if (apply) {
             cmd_output.print("Removed {d} orphan node(s).\n", .{n});
         } else if (n == 0) {
@@ -4514,11 +4466,10 @@ fn handleKg(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !
             cmd_output.print("Usage: /kg merge <from-project-id> <to-project-id>\n", .{});
             return;
         }
-        const summary = kg.reparentContain(from, to) catch |e| {
+        const summary = kg.merge(allocator, from, to) catch |e| {
             cmd_output.print("merge failed ({s}): {s}\n", .{ @errorName(e), kg.detail() });
             return;
         };
-        defer allocator.free(summary);
         cmd_output.print("{s}\nProject {d} is now empty; /kg forget {d} removes it.\n", .{ summary, from, from });
         return;
     }
@@ -4531,49 +4482,21 @@ fn handleKg(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !
             cmd_output.print("Usage: /kg forget <node-id> (forget! for nodes derived from memory files)\n", .{});
             return;
         };
-        // md 派生节点假删除防护(PM P1 + Linus 次要5):document 根**与 section/正文**都会被
-        // 同文件 Write upsert 复活——同拦。有 label(document 根)且源文件仍在 → 给完整路径引导;
-        // 源文件已不存在 → 放行(复活警告在此场景是误导);section(md_derived 无 label)→ 拦 +
-        // 引导改源文件(文件名看所属 document,/kg mem 可查)。
-        if (!force) {
-            const msrc = kg.nodeMemorySource(id);
-            defer if (msrc.label) |l| allocator.free(l);
-            if (msrc.md_derived) {
-                if (msrc.label) |label| {
-                    var fbuf: [std.fs.max_path_bytes]u8 = undefined;
-                    const full = if (app.memdir_abs.len > 0) std.fmt.bufPrint(&fbuf, "{s}/{s}", .{ app.memdir_abs, label }) catch label else label;
-                    const exists = if (app.memdir_abs.len > 0) blk: {
-                        var zbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
-                        if (full.len >= zbuf.len) break :blk false;
-                        @memcpy(zbuf[0..full.len], full);
-                        zbuf[full.len] = 0;
-                        break :blk pfs.exists(@ptrCast(&zbuf));
-                    } else false;
-                    if (exists) {
-                        cmd_output.print("Node {d} comes from the memory file {s}; forgetting it brings it back the next time the file is written.\nEmpty the file instead (then /kg sync). To remove it anyway: /kg forget! {d}\n", .{ id, full, id });
-                        return;
-                    }
-                    // 源文件已不存在 → 放行删除。
-                } else {
-                    // content: 前缀无法区分"md 文件正文"(会复活)与"KgRemember 投影节点"(不会)
-                    // —— 文案不武断(Linus:安全闸给错误操作指引是半个 bug)。
-                    cmd_output.print("Node {d} is derived (a memory file body or a KgRemember projection).\nIf it comes from a memory file, forgetting it brings it back on the next write; edit the source instead (/kg mem shows it).\nTo remove it anyway: /kg forget! {d}\n", .{ id, id });
-                    return;
-                }
-            }
-        }
-        kg.forget(id) catch |e| {
+        const outcome = kg.forget(allocator, id, force) catch |e| {
             cmd_output.print("Delete failed ({s}): {s}\n", .{ @errorName(e), kg.detail() });
             return;
         };
-        cmd_output.print("Deleted node {d}.\n", .{id});
+        switch (outcome) {
+            .deleted => cmd_output.print("Deleted node {d}.\n", .{id}),
+            .source => |full| cmd_output.print("Node {d} comes from the memory file {s}; forgetting it brings it back the next time the file is written.\nEmpty the file instead (then /kg sync). To remove it anyway: /kg forget! {d}\n", .{ id, full, id }),
+            .derived => cmd_output.print("Node {d} is derived (a memory file body or a KgRemember projection).\nIf it comes from a memory file, forgetting it brings it back on the next write; edit the source instead (/kg mem shows it).\nTo remove it anyway: /kg forget! {d}\n", .{ id, id }),
+        }
         return;
     }
 
     // /kg refs（无参）—— 列出本 session 有待确认分类的任务,作为发现入口。
     if (std.mem.eql(u8, arg, "refs")) {
-        const pend = kg.pendingRefTasks(allocator);
-        defer if (pend.len > 0) allocator.free(pend);
+        const pend = kg.pending(allocator);
         if (pend.len == 0) {
             cmd_output.print("No classifications awaiting review this session; they appear when a task closes with acts_on/uses/produces.\nUsage: /kg refs <task-id> shows one task's classifications\n", .{});
             return;
@@ -4592,34 +4515,17 @@ fn handleKg(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !
             cmd_output.print("Usage: /kg refs <task-id> (the id from /kg plan, or kg-<id> in TaskList)\n", .{});
             return;
         };
-        const nb = kg.neighborsJson(task, 200) catch |e| {
+        const refs = kg.classifications(allocator, task) catch |e| {
+            if (e == error.InvalidNeighbors) return cmd_output.print("Could not parse the neighbors.\n", .{});
             cmd_output.print("Query failed ({s}): {s}\n", .{ @errorName(e), kg.detail() });
             return;
         };
-        defer kg.allocator.free(nb); // neighborsJson 用 kg.allocator 分配(契约,勿依赖实例同一)
-        const Edge = struct { rel: []const u8, dst: u64, props: struct { state: ?[]const u8 = null } = .{} };
-        const Doc = struct { edges: []const Edge };
-        const parsed = std.json.parseFromSlice(Doc, allocator, nb, .{ .ignore_unknown_fields = true }) catch {
-            cmd_output.print("Could not parse the neighbors.\n", .{});
-            return;
-        };
-        defer parsed.deinit();
         cmd_output.print("Classifications of task {d}:\n", .{task});
-        var any = false;
-        for (parsed.value.edges) |e| {
-            if (!isRefRel(e.rel)) continue;
-            any = true;
-            const state = e.props.state orelse "tentative";
-            var subject: []const u8 = "";
-            const dtext = kg.fetchNodeText(e.dst) catch null;
-            defer if (dtext) |t| kg.allocator.free(t);
-            if (dtext) |t| {
-                const nl = std.mem.indexOfScalar(u8, t, '\n');
-                subject = if (nl) |i| t[0..i] else t;
-            }
-            cmd_output.print("  {s:<9} concept {d} [{s}]  {s}\n", .{ e.rel, e.dst, state, subject });
+        for (refs) |ref| {
+            const end = std.mem.indexOfScalar(u8, ref.text, '\n') orelse ref.text.len;
+            cmd_output.print("  {s:<9} concept {d} [{s}]  {s}\n", .{ @tagName(ref.relation), ref.concept, ref.state, ref.text[0..end] });
         }
-        if (!any) cmd_output.print("None; they appear when the task closes with acts_on/uses/produces.\n", .{});
+        if (refs.len == 0) cmd_output.print("None; they appear when the task closes with acts_on/uses/produces.\n", .{});
         cmd_output.print("Confirm: /kg confirm {d} <rel> <concept-id> · Correct: /kg correct {d} <rel> <old-concept-id> <new-name>\n", .{ task, task });
         return;
     }
@@ -4628,17 +4534,17 @@ fn handleKg(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !
     if (std.mem.startsWith(u8, arg, "confirm ")) {
         var it = std.mem.tokenizeScalar(u8, arg["confirm ".len..], ' ');
         const task = if (it.next()) |t| (std.fmt.parseInt(u64, t, 10) catch null) else null;
-        const rel = it.next();
+        const rel = std.meta.stringToEnum(app_mod.KgCommands.Relation, it.next() orelse "");
         const concept = if (it.next()) |c| (std.fmt.parseInt(u64, c, 10) catch null) else null;
-        if (task == null or rel == null or concept == null or !isRefRel(rel.?)) {
+        if (task == null or rel == null or concept == null) {
             cmd_output.print("Usage: /kg confirm <task-id> <acts_on|uses|produces|about> <concept-id>\n", .{});
             return;
         }
-        kg.confirmClassification(task.?, rel.?, concept.?) catch |e| {
+        kg.confirm(task.?, rel.?, concept.?) catch |e| {
             cmd_output.print("Confirm failed ({s}): {s}. The classification may not exist yet; it comes from a closed task.\n", .{ @errorName(e), kg.detail() });
             return;
         };
-        cmd_output.print("Confirmed: task {d} {s} concept {d}.\n", .{ task.?, rel.?, concept.? });
+        cmd_output.print("Confirmed: task {d} {s} concept {d}.\n", .{ task.?, @tagName(rel.?), concept.? });
         return;
     }
 
@@ -4646,36 +4552,46 @@ fn handleKg(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !
     if (std.mem.startsWith(u8, arg, "correct ")) {
         var it = std.mem.tokenizeScalar(u8, arg["correct ".len..], ' ');
         const task = if (it.next()) |t| (std.fmt.parseInt(u64, t, 10) catch null) else null;
-        const rel = it.next();
+        const rel = std.meta.stringToEnum(app_mod.KgCommands.Relation, it.next() orelse "");
         const old_concept = if (it.next()) |c| (std.fmt.parseInt(u64, c, 10) catch null) else null;
         const new_name = std.mem.trim(u8, it.rest(), " \t");
-        if (task == null or rel == null or old_concept == null or new_name.len == 0 or !isRefRel(rel.?)) {
+        if (task == null or rel == null or old_concept == null or new_name.len == 0) {
             cmd_output.print("Usage: /kg correct <task-id> <acts_on|uses|produces|about> <old-concept-id> <new-name>\n", .{});
             return;
         }
-        kg.correctClassification(task.?, rel.?, old_concept.?, new_name) catch |e| {
+        kg.correct(task.?, rel.?, old_concept.?, new_name) catch |e| {
             cmd_output.print("Correction failed ({s}): {s}\n", .{ @errorName(e), kg.detail() });
             return;
         };
-        cmd_output.print("Corrected: task {d} {s} {d} → \"{s}\" (old edge removed, confirmed edge added, fix recorded).\n", .{ task.?, rel.?, old_concept.?, new_name });
+        cmd_output.print("Corrected: task {d} {s} {d} → \"{s}\" (old edge removed, confirmed edge added, fix recorded).\n", .{ task.?, @tagName(rel.?), old_concept.?, new_name });
         return;
     }
 
     cmd_output.print("Usage: /kg [mem | plan | sync]\n", .{});
 }
 
-/// ref 关系白名单(改动二的 3+1)。confirm/correct 只作用于分类性引用边。
-fn isRefRel(rel: []const u8) bool {
-    return std.mem.eql(u8, rel, "acts_on") or std.mem.eql(u8, rel, "uses") or
-        std.mem.eql(u8, rel, "produces") or std.mem.eql(u8, rel, "about");
+fn kgPlanView(api: sdk.Api) sdk.types.JsonRequestFnV1 {
+    return api.kg().planView();
 }
 
-/// gc 输出提取计数("candidates=N"/"deleted=N")。解析失败返 0。
-fn extractGcCount(summary: []const u8, key: []const u8) usize {
-    const pos = std.mem.indexOf(u8, summary, key) orelse return 0;
-    const rest = summary[pos + key.len ..];
-    const end = std.mem.indexOfAny(u8, rest, " \n\t") orelse rest.len;
-    return std.fmt.parseInt(usize, rest[0..end], 10) catch 0;
+fn printKgPlan(gpa: std.mem.Allocator, cwd: []const u8, root: u64) !void {
+    var answer = try kernel_auth.call(gpa, kgPlanView, .{ .cwd = cwd, .root_id = root });
+    defer answer.deinit();
+    if (!answer.ok()) {
+        const failure = answer.decode(struct {
+            @"error": []const u8,
+            cause: ?[]const u8 = null,
+            kind: ?[]const u8 = null,
+            message: ?[]const u8 = null,
+            hint: ?[]const u8 = null,
+        }) catch return cmd_output.print("Could not render the plan: {s}\n", .{answer.diagnostic});
+        if (std.mem.eql(u8, failure.@"error", "kg_unavailable"))
+            return cmd_output.print("KG unavailable: {s}\nReason: {s}\nFix: {s}\n", .{ failure.kind orelse "unconfigured", failure.message orelse answer.diagnostic, failure.hint orelse "metacodes doctor" });
+        return cmd_output.print("Could not render the plan: {s}\n", .{failure.cause orelse failure.@"error"});
+    }
+    const plan = try answer.decode(struct { markdown: []const u8 });
+    cmd_output.print("{s}", .{plan.markdown});
+    if (!std.mem.endsWith(u8, plan.markdown, "\n")) cmd_output.print("\n", .{});
 }
 
 fn firstLine(text: []const u8) []const u8 {
@@ -4699,29 +4615,20 @@ fn costBudgetFromEnv() ?f64 {
     return if (b > 0) b else null;
 }
 
-/// 打印某个 root(kg_root/kg_inbox)的 frontier。返回是否显示了内容(供"全空"提示)。
-fn printKgRootFrontier(allocator: std.mem.Allocator, kg: anytype, projects_dir: []const u8, pointer: []const u8, label: []const u8) bool {
-    const inject = @import("metacodes-internal").kg.inject;
-    const root = inject.readIdPointer(allocator, projects_dir, pointer) orelse return false;
-    const rows = kg.frontier(root, 30) catch return false;
-    defer {
-        // kg 内存契约:kg.allocator 释放(见 KgClient 顶注)。
-        for (rows) |*r| r.deinit(kg.allocator);
-        kg.allocator.free(rows);
-    }
+fn printKgRootFrontier(allocator: std.mem.Allocator, kg: app_mod.KgCommands, root_id: ?u64, label: []const u8) bool {
+    const root = root_id orelse return false;
+    const rows = kg.tasks(allocator, root, 30) catch return false;
     if (rows.len == 0) return false;
     var actionable: usize = 0;
     for (rows) |r| {
-        if (r.role != .branch) actionable += 1;
+        if (!r.branch) actionable += 1;
     }
     cmd_output.print("{s} (root {d}): {d} open or failed task(s)\n", .{ label, root, actionable });
     for (rows) |r| {
         // branch = 开放复合节点(等子树闭合)→ ▹;缩进按 depth 呈现树形。
-        const mark = if (r.status == .failed)
-            "✗"
-        else if (r.role == .branch)
-            "▹"
-        else switch (r.readiness) {
+        const mark = switch (r.state) {
+            .failed => "✗",
+            .branch => "▹",
             .ready => "○",
             .blocked => "⊘",
             .missing_dependencies => "…",
@@ -4730,7 +4637,7 @@ fn printKgRootFrontier(allocator: std.mem.Allocator, kg: anytype, projects_dir: 
         var indent_buf: [16]u8 = undefined;
         const indent_n = @min(depth * 2, indent_buf.len);
         @memset(indent_buf[0..indent_n], ' ');
-        cmd_output.print("  {s}{s} [{d}] {s}", .{ indent_buf[0..indent_n], mark, r.task_id, firstLine(r.text) });
+        cmd_output.print("  {s}{s} [{d}] {s}", .{ indent_buf[0..indent_n], mark, r.id, firstLine(r.text) });
         if (r.claimed_by) |c| cmd_output.print(" (claimed by {s})", .{c});
         cmd_output.print("\n", .{});
     }
@@ -5628,8 +5535,7 @@ fn printBanner(app: *const app_mod.App) void {
     var model_line_buf: [256]u8 = undefined;
     printBannerLine(th, inner, app.bannerModelLine(&model_line_buf));
     printBannerLine(th, inner, app.cwdAbs());
-    if (!app.kgStarting() and (app.kg == null or !(app.kg.?.ready))) {
-        const kind = if (app.kg) |*kg| @tagName(kg.degradedKind() orelse .unconfigured) else "unconfigured";
+    if (app.kgUnavailableReason()) |kind| {
         var kg_line: [128]u8 = undefined;
         const text = std.fmt.bufPrint(&kg_line, "KG unavailable: {s} · metacodes doctor", .{kind}) catch "KG unavailable: unconfigured · metacodes doctor";
         printBannerLine(th, inner, text);
