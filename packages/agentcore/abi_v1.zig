@@ -4061,10 +4061,10 @@ const AbiSession = struct {
 
     fn deferMcpTools(self: *AbiSession, run_view: *mcp_session.View) !void {
         if (!self.mcp_residency_settled) {
-            const names = try allocator.alloc([]const u8, run_view.entries.len);
-            defer allocator.free(names);
-            for (run_view.entries, names) |entry, *name| name.* = entry.model_name;
-            try self.mcp_residency.admit(allocator, names, core.tools_dynamic.RESIDENT_MCP_TOOL_LIMIT);
+            const definitions = try allocator.alloc(core.json.ToolDefinition, run_view.entries.len);
+            defer allocator.free(definitions);
+            for (run_view.entries, definitions) |entry, *definition| definition.* = entry.prepared.definition;
+            try self.mcp_residency.admit(allocator, definitions, core.tools_dynamic.RESIDENT_MCP_SCHEMA_TOKEN_BUDGET);
             self.mcp_residency_settled = true;
         }
         for (run_view.entries) |*entry| entry.prepared.definition.deferred = !self.mcp_residency.isResident(entry.model_name);

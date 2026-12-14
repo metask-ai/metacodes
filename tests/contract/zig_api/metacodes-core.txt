@@ -10257,7 +10257,7 @@ metacodes-core.tools.ToolOffer.agent_teams: bool = false
 metacodes-core.tools.ToolOffer.tinykg: bool = true
 metacodes-core.tools.SEARCH_TOOLS: const = [_][]const u8{ "Glob", "Grep" }
 metacodes-core.tools.searchToolsRegistered: fn searchToolsRegistered() bool
-metacodes-core.tools.registry: const []const ToolEntry = <46767 bytes, sha256 5ad3c88f7e3d>
+metacodes-core.tools.registry: const []const ToolEntry = <46921 bytes, sha256 718dc4bfa98c>
 metacodes-core.tools.displayName: fn displayName(name: []const u8) []const u8
 metacodes-core.tools.builtinCategory: fn builtinCategory(name: []const u8) ?permission_category.ToolCategory
 metacodes-core.tools.getTool: fn getTool(name: []const u8) ?*const ToolEntry
@@ -10476,11 +10476,12 @@ metacodes-core.tools_dynamic.DynToolEntry.retired: std.atomic.Value(bool) = .ini
 metacodes-core.tools_dynamic.DynToolEntry.isLive: fn isLive(self: *const DynToolEntry) bool
 metacodes-core.tools_dynamic.DynToolEntry.definition: fn definition(self: *const DynToolEntry) json.ToolDefinition
 metacodes-core.tools_dynamic.DynToolEntry.execute: fn execute( self: *const DynToolEntry, ctx: *const ToolContext, args: []const u8, ) anyerror!ToolResultBody
-metacodes-core.tools_dynamic.RESIDENT_MCP_TOOL_LIMIT: const usize = 30
+metacodes-core.tools_dynamic.RESIDENT_MCP_SCHEMA_TOKEN_BUDGET: const usize = 27_500
+metacodes-core.tools_dynamic.schemaTokens: fn schemaTokens(allocator: std.mem.Allocator, definition: json.ToolDefinition) !usize
 metacodes-core.tools_dynamic.McpResidency: struct
 metacodes-core.tools_dynamic.McpResidency.names: std.StringHashMapUnmanaged(void) = .empty
 metacodes-core.tools_dynamic.McpResidency.deinit: fn deinit(self: *McpResidency, allocator: std.mem.Allocator) void
-metacodes-core.tools_dynamic.McpResidency.admit: fn admit(self: *McpResidency, allocator: std.mem.Allocator, live: []const []const u8, limit: usize) !void
+metacodes-core.tools_dynamic.McpResidency.admit: fn admit(self: *McpResidency, allocator: std.mem.Allocator, live: []const json.ToolDefinition, budget_tokens: usize) !void
 metacodes-core.tools_dynamic.McpResidency.isResident: fn isResident(self: *const McpResidency, name: []const u8) bool
 metacodes-core.tools_dynamic.DynRegistry: struct
 metacodes-core.tools_dynamic.DynRegistry.allocator: std.mem.Allocator
@@ -10489,7 +10490,7 @@ metacodes-core.tools_dynamic.DynRegistry.entries: std.ArrayList(*DynToolEntry)
 metacodes-core.tools_dynamic.DynRegistry.resident_mcp: McpResidency = .{}
 metacodes-core.tools_dynamic.DynRegistry.init: fn init(allocator: std.mem.Allocator) DynRegistry
 metacodes-core.tools_dynamic.DynRegistry.deinit: fn deinit(self: *DynRegistry) void
-metacodes-core.tools_dynamic.DynRegistry.makeMcpResident: fn makeMcpResident(self: *DynRegistry, limit: usize) !void
+metacodes-core.tools_dynamic.DynRegistry.makeMcpResident: fn makeMcpResident(self: *DynRegistry, budget_tokens: usize) !void
 metacodes-core.tools_dynamic.DynRegistry.len: fn len(self: *const DynRegistry) usize
 metacodes-core.tools_dynamic.DynRegistry.entryAt: fn entryAt(self: *const DynRegistry, index: usize) ?*const DynToolEntry
 metacodes-core.tools_dynamic.DynRegistry.rollbackTo: fn rollbackTo(self: *DynRegistry, checkpoint: usize) void

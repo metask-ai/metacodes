@@ -98,7 +98,14 @@ pub const DynToolEntry = struct {
     }
 };
 
-pub const RESIDENT_MCP_TOOL_LIMIT: usize = 30;
+pub const RESIDENT_MCP_SCHEMA_TOKEN_BUDGET: usize = 27_500;
+
+pub fn schemaTokens(allocator: std.mem.Allocator, definition: json.ToolDefinition) !usize {
+    var serialized: std.ArrayList(u8) = .empty;
+    defer serialized.deinit(allocator);
+    try @import("metacodes-ai").api.request.serializeOneTool(definition, &serialized, allocator);
+    return @import("metacodes-ai").client.estimateTokens(serialized.items);
+}
 
 pub const McpResidency = struct {
     names: std.StringHashMapUnmanaged(void) = .empty,
@@ -109,12 +116,16 @@ pub const McpResidency = struct {
         self.names.deinit(allocator);
     }
 
-    pub fn admit(self: *McpResidency, allocator: std.mem.Allocator, live: []const []const u8, limit: usize) !void {
-        if (live.len > limit) return;
+    pub fn admit(self: *McpResidency, allocator: std.mem.Allocator, live: []const json.ToolDefinition, budget_tokens: usize) !void {
+        var total: usize = 0;
+        for (live) |definition| {
+            total +|= try schemaTokens(allocator, definition);
+            if (total > budget_tokens) return;
+        }
         try self.names.ensureUnusedCapacity(allocator, @intCast(live.len));
-        for (live) |name| {
-            if (self.names.contains(name)) continue;
-            self.names.putAssumeCapacity(try allocator.dupe(u8, name), {});
+        for (live) |definition| {
+            if (self.names.contains(definition.name)) continue;
+            self.names.putAssumeCapacity(try allocator.dupe(u8, definition.name), {});
         }
     }
 
@@ -139,15 +150,15 @@ pub const DynRegistry = struct {
         self.resident_mcp.deinit(self.allocator);
     }
 
-    pub fn makeMcpResident(self: *DynRegistry, limit: usize) !void {
+    pub fn makeMcpResident(self: *DynRegistry, budget_tokens: usize) !void {
         self.mutex.lock();
         defer self.mutex.unlock();
-        var live: std.ArrayList([]const u8) = .empty;
+        var live: std.ArrayList(json.ToolDefinition) = .empty;
         defer live.deinit(self.allocator);
         for (self.entries.items) |e| {
-            if (e.isLive() and e.mcp_server != null) try live.append(self.allocator, e.name);
+            if (e.isLive() and e.mcp_server != null) try live.append(self.allocator, e.definition());
         }
-        try self.resident_mcp.admit(self.allocator, live.items, limit);
+        try self.resident_mcp.admit(self.allocator, live.items, budget_tokens);
         for (self.entries.items) |e| {
             if (e.mcp_server != null and self.resident_mcp.isResident(e.name)) e.deferred = false;
         }
@@ -522,7 +533,7 @@ test "DynRegistry: MCP tools present at makeMcpResident stay resident across rec
     defer r.deinit();
     try r.registerMcp("a__one", "one", &.{}, dummyExec, null, "a");
     try r.registerMcp("a__two", "two", &.{}, dummyExec, null, "a");
-    try r.makeMcpResident(2);
+    try r.makeMcpResident(RESIDENT_MCP_SCHEMA_TOKEN_BUDGET);
     try testing.expect(!r.find("a__one").?.deferred);
     try testing.expect(!r.find("a__two").?.deferred);
 
@@ -533,14 +544,34 @@ test "DynRegistry: MCP tools present at makeMcpResident stay resident across rec
     try testing.expect(r.find("b__late").?.deferred);
 }
 
-test "DynRegistry: more MCP tools than the limit all stay deferred" {
+test "DynRegistry: MCP tools whose schemas together exceed the token budget all stay deferred" {
     var r = DynRegistry.init(testing.allocator);
     defer r.deinit();
     try r.registerMcp("a__one", "one", &.{}, dummyExec, null, "a");
     try r.registerMcp("a__two", "two", &.{}, dummyExec, null, "a");
-    try r.makeMcpResident(1);
+    const one = try schemaTokens(testing.allocator, r.find("a__one").?.definition());
+    const two = try schemaTokens(testing.allocator, r.find("a__two").?.definition());
+    try r.makeMcpResident(one + two - 1);
     try testing.expect(r.find("a__one").?.deferred);
     try testing.expect(r.find("a__two").?.deferred);
+}
+
+test "DynRegistry: many small MCP tools within the token budget are resident, one large schema is deferred" {
+    var r = DynRegistry.init(testing.allocator);
+    defer r.deinit();
+    var name_buf: [16]u8 = undefined;
+    for (0..40) |i| try r.registerMcp(try std.fmt.bufPrint(&name_buf, "small__t{d}", .{i}), "small", &.{}, dummyExec, null, "small");
+    try r.makeMcpResident(RESIDENT_MCP_SCHEMA_TOKEN_BUDGET);
+    try testing.expect(!r.find("small__t39").?.deferred);
+
+    var large = DynRegistry.init(testing.allocator);
+    defer large.deinit();
+    const description = try testing.allocator.alloc(u8, RESIDENT_MCP_SCHEMA_TOKEN_BUDGET * 4 + 4);
+    defer testing.allocator.free(description);
+    @memset(description, 'x');
+    try large.registerMcp("big__tool", description, &.{}, dummyExec, null, "big");
+    try large.makeMcpResident(RESIDENT_MCP_SCHEMA_TOKEN_BUDGET);
+    try testing.expect(large.find("big__tool").?.deferred);
 }
 
 test "DynRegistry: retiring one MCP server hides exactly its tools, keeps the others in order, and frees the names" {

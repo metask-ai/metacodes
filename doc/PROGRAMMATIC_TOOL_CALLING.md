@@ -24,6 +24,17 @@ console.log("read complete");
 ({length: JSON.stringify(rows).length});
 ```
 
+延迟工具（不在请求的 tools 数组里、列在 `# Deferred tools` 下的 MCP 工具）用 ToolSearch
+取到 schema 后，同样按原名调用，不必经过 CallTool；名字含 `-` 等字符时用方括号形式：
+
+```js
+var hits = await tools["mcp__github__search_issues"]({query: "is:open label:bug"});
+```
+
+这样调用不会把它加入 tools 数组，准入、Hooks 与权限仍按该工具的原名执行；
+`tools.CallTool({name, arguments})` 依旧可用。请求提供 ExecuteCode 时，ToolSearch 的结果
+也会给出这种调用写法。
+
 `tools.Name(args)` 返回 Promise。内核在 JS 让出执行后派发工具，再完成 Promise，
 推动微任务继续脚本。宿主工具目前串行执行；Promise.all 可用，但不增加工具并行度。
 工具参数按 JSON 复制；合法 JSON 结果转换为 JS 值，其他文本保持字符串。工具错误
