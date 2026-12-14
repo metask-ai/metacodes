@@ -167,7 +167,9 @@ TESTS_PACKAGE = "tests"
 TEST_PACKAGES = ("testing", TESTS_PACKAGE, "cli_tests")
 CLI_NO_TTY_PREFIXES = ("apps/cli/src/web/", "apps/cli/src/daemon/")
 PROVIDER_TTY_FILES = (
-    "packages/runner/src/model_picker.zig",
+    "packages/runner/src/model_listing.zig",
+    "apps/cli/src/repl/model_picker.zig",
+    "apps/cli/src/repl/picker_catalog.zig",
     "apps/cli/src/repl/model_picker_view.zig",
     "packages/runner/src/next_step.zig",
 )

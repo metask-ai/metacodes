@@ -151,7 +151,7 @@ pub const tui_test_capture = @import("repl/tui/test_capture.zig");
 pub const repl_input = @import("repl/input.zig");
 pub const tui_copy_select = @import("repl/tui/copy_select.zig");
 pub const repl_complete = @import("repl/complete.zig");
-pub const repl_model_picker = @import("metacodes-runner").model_picker;
+pub const repl_model_picker = @import("repl/picker_catalog.zig").model;
 pub const repl_model_picker_view = @import("repl/model_picker_view.zig");
 pub const repl_picker_host = @import("repl/picker_host.zig");
 

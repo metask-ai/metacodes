@@ -30,7 +30,7 @@ const multiline_mod = @import("multiline.zig");
 const transcript_mod = @import("metacodes-internal").core.transcript;
 const transcript_viewer = @import("transcript_viewer.zig");
 const picker_host = @import("picker_host.zig");
-const picker_mod = @import("metacodes-runner").model_picker;
+const picker_mod = @import("picker_catalog.zig").model;
 const aliases = @import("metacodes-runner").app.aliases;
 const kernel_auth = @import("../kernel_auth.zig");
 const auth_sdk = @import("agentcore-sdk");
@@ -1779,18 +1779,18 @@ fn handlePaste(
 
 const PasteTarget = union(enum) {
     editor: *input.LineEditor,
-    picker: struct { app: *app_mod.App, region: *render_region_mod.RenderRegion },
+    picker: *render_region_mod.RenderRegion,
 };
 
-fn pasteTarget(app: *app_mod.App, region: *render_region_mod.RenderRegion, editor: *input.LineEditor) PasteTarget {
-    if (region.pickerOpen()) return .{ .picker = .{ .app = app, .region = region } };
+fn pasteTarget(region: *render_region_mod.RenderRegion, editor: *input.LineEditor) PasteTarget {
+    if (region.pickerOpen()) return .{ .picker = region };
     return .{ .editor = editor };
 }
 
 fn routePaste(target: PasteTarget, allocator: std.mem.Allocator, state_root: []const u8, text: []const u8) !void {
     switch (target) {
         .editor => |editor| try paste_mod.insert(editor, allocator, state_root, text),
-        .picker => |p| picker_host.onPaste(p.app, &p.region.ui, text, .of(p.region)),
+        .picker => |region| picker_host.onPaste(&region.ui, text, .of(region)),
     }
 }
 
@@ -1819,15 +1819,15 @@ fn openRouterTick(app: *app_mod.App, region: *render_region_mod.RenderRegion) bo
     const change = app.takeOpenRouterRefresh(util_time.nowMs());
     if (!region.pickerOpen()) return false;
     if (change.listed) {
-        picker_host.relist(app, .of(region));
+        picker_host.relist(app, &region.ui, .of(region));
         return true;
     }
-    return picker_host.renote(app, .of(region));
+    return picker_host.renote(app, &region.ui, .of(region));
 }
 
 fn metaskListTick(app: *app_mod.App, region: *render_region_mod.RenderRegion) bool {
     if (!app.takeMetaskSessionList()) return false;
-    if (region.pickerOpen()) picker_host.relist(app, .of(region));
+    if (region.pickerOpen()) picker_host.relist(app, &region.ui, .of(region));
     return true;
 }
 
@@ -2391,7 +2391,7 @@ fn readLineRaw(
 
         // 括号粘贴：收集到 paste_end，决定内联还是外部存储 + 占位符
         if (key == .paste_begin) {
-            try handlePaste(fd, pasteTarget(app, region, &editor), &parser, allocator, app.stateRoot());
+            try handlePaste(fd, pasteTarget(region, &editor), &parser, allocator, app.stateRoot());
             redraw(region, &editor, app);
             continue;
         }
@@ -2625,7 +2625,7 @@ fn readLineRaw(
                         // or that none was ("kept …").
                         .committed, .cancelled => {
                             region.clear();
-                            region.emitTerminalFmt("{s}\n", .{picker_host.lastNotice(app)});
+                            region.emitTerminalFmt("{s}\n", .{picker_host.lastNotice(&region.ui)});
                         },
                         .ignored, .redraw => {},
                     }
@@ -2885,13 +2885,12 @@ test "a paste at the prompt goes to an open /model picker, and to the draft once
     var editor = input.LineEditor.init(a);
     defer editor.deinit();
     try editor.setLine("draft");
-    const app: *app_mod.App = undefined;
 
     region.ui.interaction().?.picker_open = true;
-    try std.testing.expect(pasteTarget(app, &region, &editor) == .picker);
+    try std.testing.expect(pasteTarget(&region, &editor) == .picker);
 
     region.ui.interaction().?.picker_open = false;
-    const target = pasteTarget(app, &region, &editor);
+    const target = pasteTarget(&region, &editor);
     try std.testing.expect(target == .editor);
     try routePaste(target, a, "", "zai");
     try std.testing.expectEqualStrings("draftzai", editor.view());
@@ -3604,7 +3603,7 @@ fn handleLoginDialog(app: *app_mod.App, rest: []const u8) !void {
             }
             // A route on this provider may have been unusable for want of a
             // credential; the picker catalog is rebuilt so it reflects the login.
-            app.refreshModelPicker() catch |err| {
+            app.refreshModelListing() catch |err| {
                 cmd_output.print("{s}The model list did not refresh ({s}); /providers refresh retries{s}\n", .{ th.warn, @errorName(err), th.reset });
             };
             // A session on this provider sends what was just stored (#566).
@@ -4137,7 +4136,7 @@ fn handleLogin(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
     }
     // A route on this provider may have been unusable for want of a
     // credential; the picker catalog is rebuilt so it reflects the login.
-    app.refreshModelPicker() catch |err| {
+    app.refreshModelListing() catch |err| {
         cmd_output.print("\x1b[33mThe model list did not refresh ({s}); /providers refresh retries\x1b[0m\n", .{@errorName(err)});
     };
     // A session on this provider sends what was just stored (#566).

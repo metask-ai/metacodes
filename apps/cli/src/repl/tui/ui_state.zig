@@ -325,6 +325,7 @@ pub fn transitionAllowed(from: Phase, to: Phase) bool {
 /// 顶层字段都是**会话**拥有的(跨阶段存活),各自在 `session_owned` 里写明原因;
 /// 其余一切状态都在 `phase` 的 payload 里,归某个阶段拥有。
 pub const UiState = struct {
+    picker: @import("../picker_catalog.zig").model.Picker = .init(std.heap.page_allocator),
     // 几何(resize 改)
     cols: u16 = 80,
     rows: u16 = 24,
@@ -343,6 +344,7 @@ pub const UiState = struct {
     /// 每个顶层字段的拥有者声明。新加顶层字段而不在这里写明它为什么跨阶段存活 → 编译失败
     /// (见文件末 comptime 块):阶段内的状态应该放进阶段 payload。
     pub const session_owned = .{
+        .picker = "filter, focus and options follow the open picker between input and generation",
         .cols = "terminal geometry",
         .rows = "terminal geometry",
         .phase = "the phase itself; everything it owns lives in its payload",

@@ -1332,12 +1332,14 @@ protocols, and accounts, so a name-only broadcast announces a change an
 out-of-process client cannot tell apart from another. The credential reference
 travels; the secret never does.
 
-`packages/runner/src/model_picker.zig` holds the state machine, `model_picker_view.zig` the
-drawing, and `picker_host.zig` performs the commit against the session.
-`zig build test:picker` compiles the first two from a root that reaches the
-provider kernel and the terminal theme and nothing else — the mirror of
-`test:provider`, proving the picker stays a *client* of the control plane rather
-than a second place identity is decided.
+`apps/cli/src/repl/model_picker.zig` holds the state machine. Each terminal
+keeps its filter, cursor and pending options across input and generation.
+`picker_catalog.zig` binds the state machine to the active session's offer
+types and publishes the listing while the terminal holds its frame lock.
+`model_picker_view.zig` draws those rows and `picker_host.zig` submits the
+selection to the session. `zig build test:picker` exercises the state machine
+and drawing in isolation. `zig build subsystem:boundary` restricts the state
+machine itself to the Zig standard library.
 
 `/model use <id>` still works. It resolves against the offer catalog first, so a
 model served by another provider or protocol switches in place; a name carried
@@ -1462,7 +1464,7 @@ session from then on.
 | `packages/ai/src/api/provider_login.zig` | the login entry both the CLI and `/login` call: typed refusals, then grant + durable import (#33), or the checked pasted key |
 | `packages/ai/src/api/login_worker.zig` | a prepared login on a worker thread: `AbortSignal` cancellation, bounded `Notify` transcript, atomic state (#67) |
 | `packages/ai/src/api/catalog_fetch.zig` | catalog GET, bounded and status-classified |
-| `packages/runner/src/model_picker.zig` | picker state machine (pure) |
+| `apps/cli/src/repl/model_picker.zig` | picker state machine (pure) |
 | `apps/cli/src/repl/model_picker_view.zig` | picker rendering |
 | `apps/cli/src/repl/picker_host.zig` | commit + rebind against the session |
 | `packages/ai/src/api/auth_header.zig` | transport-side auth materialization |

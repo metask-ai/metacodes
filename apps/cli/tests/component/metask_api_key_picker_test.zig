@@ -149,14 +149,14 @@ fn headerValue(captured: harness.CapturedRequest, name: []const u8) ?[]const u8 
 
 /// The Metask offers a freshly refreshed picker snapshot holds, by wire model id.
 fn metaskOffers(app: *App, buffer: [][]const u8) ![][]const u8 {
-    try app.refreshModelPicker();
+    try app.refreshModelListing();
     return snapshotMetaskOffers(app, buffer);
 }
 
 /// The Metask offers the picker snapshot holds right now, without refreshing it.
 fn snapshotMetaskOffers(app: *App, buffer: [][]const u8) [][]const u8 {
     var len: usize = 0;
-    for (app.model_picker.offers.items) |offer| {
+    for (app.model_listing.page.items) |offer| {
         if (!offer.provider_id.eqlText("metask")) continue;
         buffer[len] = offer.request_model_id;
         len += 1;
@@ -171,8 +171,8 @@ fn containsModel(models: []const []const u8, wanted: []const u8) bool {
 
 /// The wire model id of the offer the picker marks current, if any.
 fn currentModel(app: *App) ?[]const u8 {
-    const current = app.model_picker.current_offer orelse return null;
-    for (app.model_picker.offers.items) |offer| {
+    const current = app.model_listing.current orelse return null;
+    for (app.model_listing.page.items) |offer| {
         if (offer.offer_id.eql(current)) return offer.request_model_id;
     }
     return null;
@@ -232,7 +232,7 @@ test "L2 metask api-key route: the picker offers the gateway's models at the ses
     try std.testing.expectEqual(@as(usize, 2), models.len);
     try std.testing.expect(containsModel(models, "glm-5.3-flash"));
     try std.testing.expect(containsModel(models, "kimi-k3"));
-    for (app.model_picker.offers.items) |offer| {
+    for (app.model_listing.page.items) |offer| {
         if (!offer.provider_id.eqlText("metask")) continue;
         // The endpoint the session already talks to, on its one wire.
         try std.testing.expectEqualStrings(messages_url, offer.endpoint_ref);
@@ -242,7 +242,10 @@ test "L2 metask api-key route: the picker offers the gateway's models at the ses
     try std.testing.expectEqualStrings("glm-5.3-flash", currentModel(app).?);
 
     // Drive the picker the way the keyboard does: type the model, Enter.
-    const picker = &app.model_picker;
+    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
+    defer ui.picker.deinit();
+    cc.repl_picker_host.open(app, &ui, .unguarded);
+    const picker = &ui.picker;
     for ("kimi") |byte| _ = picker.onKey(.{ .char = byte });
     try std.testing.expectEqual(picker_mod.Stage.list, picker.stage);
     const outcome = picker.onKey(.enter);
@@ -289,7 +292,10 @@ test "L2 metask api-key route: a model the gateway only switches on and off is o
 
     var buffer: [64][]const u8 = undefined;
     try std.testing.expect(containsModel(try metaskOffers(app, &buffer), "hy4"));
-    const picker = &app.model_picker;
+    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
+    defer ui.picker.deinit();
+    cc.repl_picker_host.open(app, &ui, .unguarded);
+    const picker = &ui.picker;
     for ("hy4") |byte| _ = picker.onKey(.{ .char = byte });
     const offer = picker.focusedOffer() orelse return error.NoFocusedRoute;
     try std.testing.expectEqualStrings("hy4", offer.request_model_id);

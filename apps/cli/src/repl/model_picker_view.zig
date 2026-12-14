@@ -12,7 +12,7 @@ const std = @import("std");
 const ansi = @import("tui/ansi.zig");
 const theme_mod = @import("tui/theme.zig");
 const term = @import("tui/term.zig");
-const picker_mod = @import("metacodes-runner").model_picker;
+const picker_mod = @import("picker_catalog.zig").model;
 const Scope = picker_mod.Scope;
 const Quote = @FieldType(picker_mod.OfferSummary, "quote");
 
@@ -375,7 +375,7 @@ fn drawRow(picker: *const Picker, w: *std.Io.Writer, th: Theme, layout: Layout, 
             // groups moves the bill (target state section ten, point 2).
             var tail_buf: [256]u8 = undefined;
             var tail: std.Io.Writer = .fixed(&tail_buf);
-            if (note) |found| if (found.originText()) |origin| tail.print(" · {s}", .{origin}) catch {};
+            if (note) |found| if (picker_mod.originText(found.*)) |origin| tail.print(" · {s}", .{origin}) catch {};
             tail.print(" · billed to your {s} account", .{name}) catch {};
             w.print("{s}{s}{s}", .{ th.dim, clip(tail.buffered(), room -| textWidth(shown)), th.reset }) catch {};
         },
@@ -1464,7 +1464,7 @@ test "consecutive pages show every model between them, down and back up (#600)" 
     }
     try seed(&picker, &offers, null);
     picker.page_rows = 8;
-    for ([_]picker_mod.Key{ .page_down, .page_up }) |key| {
+    for ([_]@import("model_picker.zig").Key{ .page_down, .page_up }) |key| {
         var seen = [_]bool{false} ** 36;
         for (0..12) |_| {
             const buffer = try arena.alloc(u8, 32 * 1024);

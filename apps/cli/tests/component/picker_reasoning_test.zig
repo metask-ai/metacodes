@@ -149,16 +149,16 @@ fn openRelayOptions(app: *App, ui: *cc.tui_ui_state.UiState) !void {
     for ("house-relay") |byte| _ = picker_host.onKey(app, ui, .{ .char = byte }, .unguarded);
     // The relay's one model, the cursor on it; it declares a control, shown
     // on the line under the list.
-    try std.testing.expectEqual(cc.repl_model_picker.Stage.list, app.model_picker.stage);
-    const offer = app.model_picker.focusedOffer() orelse return error.NoFocusedRoute;
+    try std.testing.expectEqual(cc.repl_model_picker.Stage.list, ui.picker.stage);
+    const offer = ui.picker.focusedOffer() orelse return error.NoFocusedRoute;
     try std.testing.expect(cc.repl_model_picker.firstEnumeration(offer.controls) != null);
 }
 
 /// The reasoning level the focused route shows (and Enter would commit).
-fn shownLevel(app: *App) ?[]const u8 {
-    const offer = app.model_picker.focusedOffer() orelse return null;
+fn shownLevel(ui: *const cc.tui_ui_state.UiState) ?[]const u8 {
+    const offer = ui.picker.focusedOffer() orelse return null;
     const spec = cc.repl_model_picker.firstEnumeration(offer.controls) orelse return null;
-    return app.model_picker.effectiveValue(spec);
+    return ui.picker.effectiveValue(spec);
 }
 
 /// What `/model use` commits for DeepSeek's chat route of `model` (the
@@ -215,12 +215,13 @@ test "L2 picker: a reasoning level chosen on the line under the list is the one 
     const app = try App.init(std.testing.allocator, io_runtime.io(), try case.config(), "metask-key");
     defer app.deinit();
 
-    var ui: cc.tui_ui_state.UiState = .{};
+    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
+    defer ui.picker.deinit();
     try openRelayOptions(app, &ui);
     // → walks the vocabulary: low, then high.
     _ = picker_host.onKey(app, &ui, .right, .unguarded);
     _ = picker_host.onKey(app, &ui, .right, .unguarded);
-    try std.testing.expectEqualStrings("high", shownLevel(app).?);
+    try std.testing.expectEqualStrings("high", shownLevel(&ui).?);
     // Enter applies the route with the value shown.
     try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app, &ui, .enter, .unguarded));
     try std.testing.expectEqualStrings("relay-reasoner", app.activeModel());
@@ -248,10 +249,11 @@ test "L2 picker: the level the session runs with starts selected and survives th
     defer app.deinit();
     try app.setReasoningEffort(.max);
 
-    var ui: cc.tui_ui_state.UiState = .{};
+    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
+    defer ui.picker.deinit();
     try openRelayOptions(app, &ui);
     // The relay offers `max`, so it is already the selected value.
-    try std.testing.expectEqualStrings("max", shownLevel(app).?);
+    try std.testing.expectEqualStrings("max", shownLevel(&ui).?);
     try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app, &ui, .enter, .unguarded));
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .max), app.config.reasoning_effort);
 
@@ -285,13 +287,14 @@ test "L2 picker: DeepSeek starts at the level it documents as its default, high,
 
     // `/model` on that route: the level starts at the default DeepSeek
     // declares, and Enter applies the route with it, by name.
-    var ui: cc.tui_ui_state.UiState = .{};
+    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
+    defer ui.picker.deinit();
     picker_host.open(app, &ui, .unguarded);
-    try std.testing.expectEqualStrings("deepseek-v4-pro", app.model_picker.focusedOffer().?.request_model_id);
-    try std.testing.expectEqualStrings("high", shownLevel(app).?);
+    try std.testing.expectEqualStrings("deepseek-v4-pro", ui.picker.focusedOffer().?.request_model_id);
+    try std.testing.expectEqualStrings("high", shownLevel(&ui).?);
     try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app, &ui, .enter, .unguarded));
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
-    try std.testing.expect(std.mem.indexOf(u8, app.model_picker.notice(), "for this session · reasoning high") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ui.picker.notice(), "for this session · reasoning high") != null);
 
     try sendToMock(app, endpoint);
     try sendOneTurn(app);
@@ -319,10 +322,11 @@ test "L2 picker: a level turned off on DeepSeek stays off when /model opens agai
 
     // The session turned thinking off: that, not DeepSeek's `high`, is
     // selected, and Enter keeps it.
-    var ui: cc.tui_ui_state.UiState = .{};
+    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
+    defer ui.picker.deinit();
     picker_host.open(app, &ui, .unguarded);
-    try std.testing.expectEqualStrings("deepseek-v4-pro", app.model_picker.focusedOffer().?.request_model_id);
-    try std.testing.expectEqualStrings("none", shownLevel(app).?);
+    try std.testing.expectEqualStrings("deepseek-v4-pro", ui.picker.focusedOffer().?.request_model_id);
+    try std.testing.expectEqualStrings("none", shownLevel(&ui).?);
     try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app, &ui, .enter, .unguarded));
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .none), app.config.reasoning_effort);
 
@@ -374,7 +378,7 @@ test "L2 picker: closing it leaves one input box at 48, 60 and 80 columns, with 
         try t.sync();
         try std.testing.expect((try t.screen.findRow("slower")) != null);
 
-        picker_host.close(app, &r.ui, .unguarded);
+        picker_host.close(&r.ui, .unguarded);
         r.setInput("hello", 5);
         r.render(app);
         try t.sync();

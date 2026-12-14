@@ -230,11 +230,6 @@ pub const RenderRegion = struct {
         _ = self.mutex.unlock();
     }
 
-    /// The region lock, for a writer of state that frames read but the region
-    /// does not own (`app.model_picker`, see picker_host.Guard). Hold it for
-    /// the in-memory write only: never across IO, never with another lock
-    /// taken inside, never around a call into the region (it is not
-    /// recursive).
     pub fn lockUi(self: *RenderRegion) void {
         self.lock();
     }
@@ -409,6 +404,7 @@ pub const RenderRegion = struct {
             .use_unicode = themeUsesUnicode(theme),
             .scratch = std.Io.Writer.Allocating.init(allocator),
             .allocator = allocator,
+            .ui = .{ .picker = .init(allocator) },
             .input_marks = std.c.getenv("METACODES_TTY_INPUT_MARKS") != null,
         };
     }
@@ -738,6 +734,7 @@ pub const RenderRegion = struct {
     pub fn deinit(self: *RenderRegion) void {
         _ = panic_target.cmpxchgStrong(self, null, .acq_rel, .acquire);
         self.stopTimer();
+        self.ui.picker.deinit();
         self.pending_scroll.deinit(self.allocator);
         self.gen_editor.deinit(self.allocator);
         self.scratch.deinit();
@@ -1261,7 +1258,7 @@ pub const RenderRegion = struct {
         //    占同一块屏幕位置,同时画会互相盖掉。--
         const picker_top: u16 = new_rows;
         const picker_rows: u16 = if (self.pickerOpenLocked())
-            model_picker_view.render(&app.model_picker, w, self.theme, self.cols)
+            model_picker_view.render(&self.ui.picker, w, self.theme, self.cols)
         else
             0;
         new_rows += picker_rows;
@@ -1308,7 +1305,7 @@ pub const RenderRegion = struct {
         const body_cursor: usize = if (shell and cursor > 0) cursor - 1 else cursor;
         const loc = RenderRegion.locateCursor(body, body_cursor, &vlines);
         const hint_rows: u16 = if (self.aboveBoxNotice() != null) 1 else 0;
-        const caret = if (picker_rows > 0) model_picker_view.filterCaret(&app.model_picker, self.cols) else null;
+        const caret = if (picker_rows > 0) model_picker_view.filterCaret(&self.ui.picker, self.cols) else null;
         const target_row: u16 = if (caret) |c| picker_top + c.row else task_tab_rows + hint_rows + 1 + @as(u16, @intCast(loc.vline));
         // 最底行 = new_rows-1(footer + 可能的 agent switcher 行)。光标从最底回输入行,model picker 开着时回它的过滤框。
         const footer_row: u16 = new_rows - 1;
@@ -2749,7 +2746,7 @@ pub const RenderRegion = struct {
         // -- issue #16 model picker(生成期也可用:改选择只影响下一轮)--
         const picker_top: u16 = R;
         const picker_rows: u16 = if (g.interaction.picker_open)
-            model_picker_view.render(&app.model_picker, w, self.theme, self.cols)
+            model_picker_view.render(&self.ui.picker, w, self.theme, self.cols)
         else
             0;
         R += picker_rows;
@@ -2778,7 +2775,7 @@ pub const RenderRegion = struct {
         // -- 光标落在 editor 编辑点,model picker 开着时落在它的过滤框(供 IME 候选窗对齐)--
         // 编辑点区内行号 = 上边框行号 + 1(❯ 行)+ loc.vline(插入补白后再加 padded);列 = 2(prefix)+ loc.vcol。
         const loc = RenderRegion.locateCursor(content, g.interaction.editor.cursor, &vlines);
-        const caret = if (picker_rows > 0) model_picker_view.filterCaret(&app.model_picker, self.cols) else null;
+        const caret = if (picker_rows > 0) model_picker_view.filterCaret(&self.ui.picker, self.cols) else null;
         const edit_row: u16 = if (caret) |c| picker_top + c.row else top_border_rownum + 1 + @as(u16, @intCast(loc.vline));
         const footer_rownum: u16 = R - 1;
         if (footer_rownum > edit_row) {

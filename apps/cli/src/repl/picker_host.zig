@@ -9,7 +9,7 @@
 //! Threads: the picker has one writer, the thread running the phase's key loop
 //! (the input loop, or a reply's keyboard watcher). Frames other threads draw
 //! (a reply's agent thread, the merge window's timer, #328) only read it. So
-//! every write to `app.model_picker` and to `picker_open` happens under the
+//! every write to `ui.picker` and to `picker_open` happens under the
 //! caller's `Guard`, the region lock: held for an in-memory update, never
 //! across IO and never with another lock taken inside it. The writer's own
 //! reads need no lock. Committing a route and listing the catalog (with the
@@ -23,12 +23,13 @@
 const std = @import("std");
 const app_mod = @import("metacodes-runner").app_root;
 const ui_state = @import("tui/ui_state.zig");
-const picker_mod = @import("metacodes-runner").model_picker;
+const picker_catalog = @import("picker_catalog.zig");
+const picker_mod = picker_catalog.model;
 const view_mod = @import("model_picker_view.zig");
 const util_time = @import("metacodes-base").util.time;
 const RenderRegion = @import("tui/render_region.zig").RenderRegion;
 
-pub const Key = picker_mod.Key;
+pub const Key = @import("model_picker.zig").Key;
 
 /// The lock a picker write takes so that no frame drawn on another thread
 /// reads the picker halfway through it (see the module header).
@@ -60,76 +61,75 @@ fn pageRowsFor(rows: u16) usize {
 }
 
 pub fn open(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
-    refresh(app, guard);
+    app.refreshModelListing() catch {};
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&path_buf);
     const guide = app.credentialGuide(fixed.allocator()) catch app_mod.App.CredentialGuide{};
     guard.lock();
     defer guard.unlock();
-    app.model_picker.restart();
+    ui.picker.offers.clearRetainingCapacity();
+    picker_catalog.publish(&ui.picker, &app.model_listing) catch ui.picker.markFailed();
+    ui.picker.restart();
     // Where a credential goes: for a commit that finds none, and for a list
     // no provider is configured for (#488).
-    app.model_picker.setLocalConfig(guide.path, guide.url);
+    ui.picker.setLocalConfig(guide.path, guide.url);
     // The level the session runs with starts selected on any route that
     // offers it, so applying a route does not quietly drop it. `none` and
     // `minimal` too: a level chosen to keep thinking off is a choice, and a
     // route's declared default (DeepSeek's `high`) must not replace it.
-    if (app.config.reasoning_effort) |effort| app.model_picker.presetControl("reasoning_effort", effort.name());
-    app.model_picker.page_rows = pageRowsFor(ui.rows);
+    if (app.config.reasoning_effort) |effort| ui.picker.presetControl("reasoning_effort", effort.name());
+    ui.picker.page_rows = pageRowsFor(ui.rows);
     // A sign-in that goes on to choosing a model (`/login openrouter`) said
     // how; the user's own `/model` and Ctrl+O open as they always have.
     if (app.pending_picker_preset) |preset| {
         app.pending_picker_preset = null;
-        app.model_picker.presetScope(preset.scope);
-        if (preset.filter_len > 0) app.model_picker.presetFilter(preset.filter());
+        ui.picker.presetScope(preset.scope);
+        if (preset.filter_len > 0) ui.picker.presetFilter(preset.filter());
     }
-    _ = app.model_picker.setListNote(app.openRouterListNote(util_time.nowMs()));
+    _ = ui.picker.setListNote(app.openRouterListNote(util_time.nowMs()));
     setOpen(ui, true);
 }
 
-/// Show a picker the previous phase left open (#220). Unlike `open` it keeps
-/// the snapshot and the half-finished browse; only the page height, which
-/// belongs to the new region, is recomputed. The overlay itself died with
-/// that phase (#330), so this is what carries it across the boundary.
 pub fn keep(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
     guard.lock();
     defer guard.unlock();
-    app.model_picker.page_rows = pageRowsFor(ui.rows);
-    _ = app.model_picker.setListNote(app.openRouterListNote(util_time.nowMs()));
+    picker_catalog.publish(&ui.picker, &app.model_listing) catch ui.picker.markFailed();
+    ui.picker.page_rows = pageRowsFor(ui.rows);
+    _ = ui.picker.setListNote(app.openRouterListNote(util_time.nowMs()));
     setOpen(ui, true);
 }
 
-pub fn relist(app: *app_mod.App, guard: Guard) void {
-    refresh(app, guard);
-    _ = renote(app, guard);
+pub fn relist(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
+    refresh(app, ui, guard);
+    _ = renote(app, ui, guard);
 }
 
-pub fn renote(app: *app_mod.App, guard: Guard) bool {
+pub fn renote(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) bool {
     const now = util_time.nowMs();
     app.sampleOpenRouterProgress(now);
     const note = app.openRouterListNote(now);
     guard.lock();
     defer guard.unlock();
-    return app.model_picker.setListNote(note);
+    return ui.picker.setListNote(note);
 }
 
-fn retryList(app: *app_mod.App, provider: picker_mod.Slug, guard: Guard) Result {
+fn retryList(app: *app_mod.App, ui: *ui_state.UiState, provider: picker_mod.Slug, guard: Guard) Result {
     if (!provider.eqlText("openrouter")) return .ignored;
     app.startOpenRouterRefresh(true) catch |err| {
         guard.lock();
         defer guard.unlock();
-        app.model_picker.setNotice("the download did not start ({s})", .{@errorName(err)});
+        ui.picker.setNotice("the download did not start ({s})", .{@errorName(err)});
         return .redraw;
     };
-    _ = renote(app, guard);
+    _ = renote(app, ui, guard);
     return .redraw;
 }
 
-pub fn close(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
+pub fn close(ui: *ui_state.UiState, guard: Guard) void {
     guard.lock();
     defer guard.unlock();
     setOpen(ui, false);
-    app.model_picker.clearNotice();
+    ui.picker.clearNotice();
 }
 
 /// The overlay is owned by the interactive phase it is shown in. Outside one
@@ -141,34 +141,26 @@ fn setOpen(ui: *ui_state.UiState, open_now: bool) void {
 
 /// Rebuild the snapshot from the kernel: the listing (which may first build
 /// the provider host) outside the guard, the snapshot swap under it.
-fn refresh(app: *app_mod.App, guard: Guard) void {
-    var listing = app.listModelOffers() catch {
-        guard.lock();
-        defer guard.unlock();
-        // A catalog that cannot be built is shown as a failed picker rather
-        // than as silence: the user pressed a key and deserves an answer.
-        app.model_picker.markFailed();
-        return;
-    };
-    defer listing.deinit(app.allocator);
-    publishListing(app, &listing, guard);
+fn refresh(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
+    app.refreshModelListing() catch {};
+    publishListing(ui, &app.model_listing, guard);
 }
 
 /// The locked half of a refresh: `listing` becomes the picker's snapshot.
 /// This swap is what a frame must not see halfway: `adopt` clears the offer
 /// list and refills it, possibly into a new buffer, while the view indexes
 /// it by the rows it grouped.
-pub fn publishListing(app: *app_mod.App, listing: *const app_mod.App.ModelListing, guard: Guard) void {
+pub fn publishListing(ui: *ui_state.UiState, listing: *const app_mod.App.ModelListing, guard: Guard) void {
     guard.lock();
     defer guard.unlock();
-    app.adoptModelListing(listing) catch app.model_picker.markFailed();
+    picker_catalog.publish(&ui.picker, listing) catch ui.picker.markFailed();
 }
 
 /// What the last commit did, a line or two. Stable until the picker is
 /// reopened, so the caller can put it into the transcript after the overlay
 /// is gone.
-pub fn lastNotice(app: *const app_mod.App) []const u8 {
-    return app.model_picker.notice();
+pub fn lastNotice(ui: *const ui_state.UiState) []const u8 {
+    return ui.picker.notice();
 }
 
 pub const Result = enum {
@@ -176,7 +168,7 @@ pub const Result = enum {
     ignored,
     /// State changed; redraw.
     redraw,
-    /// A commit landed and the picker closed. `app.model_picker.notice()` holds
+    /// A commit landed and the picker closed. `ui.picker.notice()` holds
     /// the line the caller should put into the transcript — a picker that
     /// vanishes without saying which of several same-named routes it chose
     /// leaves the user unable to tell — and a second one naming who bills
@@ -195,34 +187,34 @@ pub fn onKey(app: *app_mod.App, ui: *ui_state.UiState, key: Key, guard: Guard) R
         defer guard.unlock();
         // The window can have changed since the picker opened; recompute before
         // the key moves the cursor so scrolling uses the current geometry.
-        app.model_picker.page_rows = pageRowsFor(ui.rows);
-        break :step app.model_picker.onKey(key);
+        ui.picker.page_rows = pageRowsFor(ui.rows);
+        break :step ui.picker.onKey(key);
     };
     switch (outcome) {
         .ignored => return .ignored,
         .redraw => return .redraw,
         .closed => {
-            close(app, ui, guard);
+            close(ui, guard);
             guard.lock();
             defer guard.unlock();
             if (app.unbound() != null) {
-                app.model_picker.setNotice("no model set", .{});
+                ui.picker.setNotice("no model set", .{});
             } else {
                 var level_buf: [48]u8 = undefined;
-                app.model_picker.setNotice("kept {s}{s}", .{ app.activeModel(), levelNote(app.config.reasoning_effort, &level_buf) });
+                ui.picker.setNotice("kept {s}{s}", .{ app.activeModel(), levelNote(app.config.reasoning_effort, &level_buf) });
             }
             return .cancelled;
         },
         .commit => |commit| return apply(app, ui, commit, guard),
-        .retry_list => |provider| return retryList(app, provider, guard),
+        .retry_list => |provider| return retryList(app, ui, provider, guard),
     }
 }
 
-pub fn onPaste(app: *app_mod.App, ui: *ui_state.UiState, text: []const u8, guard: Guard) void {
+pub fn onPaste(ui: *ui_state.UiState, text: []const u8, guard: Guard) void {
     guard.lock();
     defer guard.unlock();
-    app.model_picker.page_rows = pageRowsFor(ui.rows);
-    app.model_picker.onPaste(text);
+    ui.picker.page_rows = pageRowsFor(ui.rows);
+    ui.picker.onPaste(text);
 }
 
 /// Commit through the kernel (IO, outside the guard), then say how it went
@@ -240,13 +232,13 @@ fn apply(app: *app_mod.App, ui: *ui_state.UiState, commit: picker_mod.Commit, gu
         if (err == error.MissingCredentials) if (provider) |info| {
             guard.lock();
             defer guard.unlock();
-            app.model_picker.setNotice("no credential for {s}; the previous route is still active", .{info.setup.provider.slice()});
-            app.model_picker.enterSetup(info.setup);
+            ui.picker.setNotice("no credential for {s}; the previous route is still active", .{info.setup.provider.slice()});
+            ui.picker.enterSetup(info.setup);
             return .redraw;
         };
         guard.lock();
         defer guard.unlock();
-        app.model_picker.setNotice("switch failed ({s}); the previous route is still active", .{@errorName(err)});
+        ui.picker.setNotice("switch failed ({s}); the previous route is still active", .{@errorName(err)});
         return .redraw;
     };
     switch (outcome) {
@@ -257,14 +249,14 @@ fn apply(app: *app_mod.App, ui: *ui_state.UiState, commit: picker_mod.Commit, gu
                 // The route is live; what failed is making it survive a
                 // `/resume`. Saying "switched" alone would be true and
                 // misleading.
-                app.model_picker.setNotice("switched to {s}, but it was not saved ({s}){s}", .{
+                ui.picker.setNotice("switched to {s}, but it was not saved ({s}){s}", .{
                     app.activeModel(),
                     why,
                     billed,
                 });
             } else {
                 var level_buf: [48]u8 = undefined;
-                app.model_picker.setNotice("switched to {s} {s}{s}{s}", .{
+                ui.picker.setNotice("switched to {s} {s}{s}{s}", .{
                     app.activeModel(),
                     view_mod.scopePhrase(accepted.scope),
                     levelNote(committedLevel(commit), &level_buf),
@@ -277,17 +269,17 @@ fn apply(app: *app_mod.App, ui: *ui_state.UiState, commit: picker_mod.Commit, gu
         .rejected => |reason| {
             guard.lock();
             defer guard.unlock();
-            app.model_picker.setNotice("{s}; the previous route is still active", .{rejectionText(reason)});
+            ui.picker.setNotice("{s}; the previous route is still active", .{rejectionText(reason)});
             return .redraw;
         },
         .conflict => {
             // Another writer moved the configuration under us. Re-read rather
             // than overwrite: last-writer-wins is exactly what the revision
             // check exists to prevent.
-            refresh(app, guard);
+            refresh(app, ui, guard);
             guard.lock();
             defer guard.unlock();
-            app.model_picker.setNotice("configuration changed elsewhere; the list was reloaded", .{});
+            ui.picker.setNotice("configuration changed elsewhere; the list was reloaded", .{});
             return .redraw;
         },
     }
