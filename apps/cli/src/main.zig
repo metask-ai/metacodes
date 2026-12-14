@@ -11,14 +11,9 @@ const process_startup = @import("metacodes-base").app.startup;
 const configuration = startup.configuration;
 const routing = startup.routing;
 const Config = startup.arguments.Config;
-const startupFacts = startup.startupFacts;
-const localSignInKey = routing.localSignInKey;
-const presetFacts = routing.presetFacts;
-const applyAuthPrecedenceEnv = routing.applyAuthPrecedenceEnv;
 const argsIter = process_startup.argsIter;
 const applyStoredDefault = startup.applyStoredDefault;
 pub const fetchMissingOpenRouterListing = startup.fetchMissingOpenRouterListing;
-const localConfigAllowlist = configuration.localConfigAllowlist;
 pub const storedDefaultOn = startup.storedDefaultOn;
 const providerDisplayName = routing.providerDisplayName;
 const nonEmptyEnv = routing.nonEmptyEnv;
@@ -1531,7 +1526,7 @@ fn warnShadowed(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8) b
     var local = loadLocalConfig(gpa, arena.allocator(), state_dir);
     defer local.deinit();
     var buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
-    const notice = app_providers_cli.storedKeyShadowNotice(gpa, id, state_dir, @as(?*const state_env_mod.Loaded, &local), &buffer) orelse return false;
+    const notice = app_providers_cli.storedKeyShadowNotice(gpa, id, state_dir, local.lookup(), &buffer) orelse return false;
     std.debug.print("warning: {s}\n", .{notice});
     return true;
 }
@@ -2006,9 +2001,7 @@ fn printRemainingMetaskKeys(allocator: std.mem.Allocator, state_dir: []const u8)
     if (nonEmptyEnv(metask_api_key_env) != null) {
         std.debug.print("METASK_API_KEY is still set in your shell; a start signs in with it until you unset it.\n", .{});
     }
-    var local = state_env_mod.load(allocator, state_dir, .{
-        .keys = &.{.{ .name = metask_api_key_env, .provider = "metask" }},
-    }) catch return;
+    var local = configuration.localVariable(allocator, state_dir, metask_api_key_env) orelse return;
     defer local.deinit();
     if (local.get(metask_api_key_env) != null) {
         std.debug.print("METASK_API_KEY is still set in {s}; remove it there to stay signed out.\n", .{local.path});

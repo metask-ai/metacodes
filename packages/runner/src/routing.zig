@@ -711,6 +711,27 @@ pub fn startupFactsWithSignIn(allocator: std.mem.Allocator, config: types.Config
     };
 }
 
+pub const StartupInputs = struct {
+    presets: presets_mod.Facts,
+    local_metask_key: ?[]const u8,
+};
+
+pub fn prepareStartup(arena: std.mem.Allocator, config: *types.Config, local: *const state_env_mod.Loaded, purpose: enum { run, status }) StartupInputs {
+    config.credential_env_fallback = local.lookup();
+    if (config.provider_profile == null) {
+        if (std.c.getenv(state_env_mod.provider_variable)) |c| config.provider_profile = std.mem.span(c);
+    }
+    if (!config.model_explicit) if (nonEmptyEnv(state_env_mod.model_variable)) |model| {
+        config.model = model;
+        config.model_explicit = true;
+    };
+    const presets = presetFacts(arena, config.*, local, purpose == .status);
+    return .{
+        .presets = presets,
+        .local_metask_key = localSignInKey(arena, local, &presets),
+    };
+}
+
 /// Levels 2, 3 and 6 of the startup order (#489): the preset `--preset` (or
 /// `METACODES_PRESET` in the shell) names, the one the working directory
 /// remembers, and `METACODES_PRESET` in `local`, each judged against
