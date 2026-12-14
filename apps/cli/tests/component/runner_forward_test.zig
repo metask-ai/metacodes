@@ -143,8 +143,8 @@ fn expectVersionModes(a: std.mem.Allocator, program: [:0]const u8) !struct { sho
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, json_out.stdout, "\n"));
     const doc = (try std.json.parseFromSliceLeaky(std.json.Value, a, json_out.stdout, .{})).object;
     try testing.expectEqualStrings("metacodes", doc.get("name").?.string);
-    const expected_short = try std.fmt.allocPrint(a, "metacodes {s}\n", .{doc.get("version").?.string});
-    try testing.expectEqualStrings(expected_short, short.stdout);
+    const expected_short = try std.fmt.allocPrint(a, "metacodes {s}", .{doc.get("version").?.string});
+    try testing.expectEqualStrings(expected_short, std.mem.trimEnd(u8, short.stdout, "\r\n"));
     try testing.expect(doc.get("contract") != null);
     try testing.expect(doc.get("expected_runtime_assets") != null);
 

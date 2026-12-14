@@ -5,10 +5,11 @@
 //! AgentCore ABI version and revision from `sdk/zig/types.zig`, and the
 //! ripgrep / TinyKG versions with the digests the vendored manifests pin for
 //! the target — and injects them as the `build_info` module of the two app
-//! modules. `--version` renders them as text whose first line stays
-//! `metacodes <semver>`; `--version --json` renders the same identity as one
-//! JSON document, which `scripts/eval/runtime_arm_smoke.py` checks against the
-//! repository sources with the real binary. The library module receives no
+//! modules. `--version` renders `metacodes <full_version>` on one line;
+//! `--version --verbose` renders the full build identity as text whose first
+//! line stays `metacodes <full_version>`; `--version --json` renders the same
+//! identity as one JSON document, which `scripts/eval/runtime_arm_smoke.py`
+//! checks against the repository sources with the real binary. The library
 //! `build_info`, so this file takes a plain `BuildInfo` and never imports the
 //! module itself.
 const std = @import("std");
