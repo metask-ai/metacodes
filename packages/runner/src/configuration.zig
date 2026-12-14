@@ -289,6 +289,14 @@ pub fn providerSignInStored(
     return session.load() catch false;
 }
 
+pub fn refreshSignedInModels(allocator: std.mem.Allocator, io: std.Io, state_root: []const u8, provider_id: []const u8) !?usize {
+    const openrouter = provider_ids.Slug.lit("openrouter");
+    if (!openrouter.eqlText(provider_id)) return null;
+    var stored = (provider_api_key_store.load(allocator, state_root, openrouter) catch return null) orelse return null;
+    defer stored.deinit();
+    return try openrouter_catalog.refresh(allocator, io, state_root, stored.secret, null);
+}
+
 pub const KeyEnv = struct { name: []const u8, kind: []const u8, set: bool };
 
 pub const KeySource = struct {

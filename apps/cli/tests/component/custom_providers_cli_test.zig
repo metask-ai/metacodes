@@ -952,18 +952,45 @@ test "the TUI's /alias lists each alias on its own provider's route" {
     const app = try cc.app_module.App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
 
-    const aliases = @import("metacodes-runner").app.aliases;
-    var store = try aliases.Store.open(app);
-    defer store.deinit();
-    try testing.expect(store.float("first", "relay-model") == .floated);
-    try testing.expect(store.float("second", "other-model") == .floated);
-    var listing = try store.list(app);
-    defer listing.deinit();
+    try testing.expect(app.runAlias("float first relay-model").float.result == .floated);
+    try testing.expect(app.runAlias("float second other-model").float.result == .floated);
+    var result = app.runAlias("");
+    defer result.deinit();
+    const listing = result.listing;
     try testing.expectEqual(@as(usize, 2), listing.entries.len);
     for (listing.entries, [_][]const u8{ "relay", "other" }, [_][]const u8{ "relay-model", "other-model" }) |*entry, provider, model| {
         const route = &(entry.route orelse return error.AliasUnresolved);
         try testing.expectEqualStrings(provider, route.provider());
         try testing.expectEqualStrings(model, route.model);
+    }
+}
+
+test "an ambiguous alias reports the routes from the failed selection even after the alias changes" {
+    var case: Case = undefined;
+    if (!try case.init()) return error.SkipZigTest;
+    defer case.deinit();
+    for ([_][]const u8{ "relay", "other" }) |provider| {
+        const url = try std.fmt.allocPrint(case.arena(), "https://{s}.example.com/v1", .{provider});
+        try (try case.run(&.{}, &.{ "providers", "add", provider, "--base-url", url, "--protocol", "openai_chat", "--model", "shared-model" })).expectExit(0);
+    }
+    var io_runtime = @import("platform").signal.threadedIo(testing.allocator, .{});
+    defer io_runtime.deinit();
+    var config = cc.parseArgsForTest(&.{"metacodes"}, case.arena());
+    config.state_root = case.state;
+    const app = try cc.app_module.App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
+    defer app.deinit();
+
+    try testing.expect(app.runAlias("float work shared-model").float.result == .floated);
+    const used = app.runAlias("use work");
+    try testing.expect(app.runAlias("remove work") == .removed);
+    try testing.expect(app.runAlias("use work").use.result == .missing);
+    try testing.expect(used.use.result == .ambiguous);
+    const routes = &used.use.result.ambiguous;
+    try testing.expectEqual(@as(u16, 2), routes.match_count);
+    for ([_][]const u8{ "relay", "other" }) |provider| {
+        for (routes.samplesSlice()) |*route| {
+            if (route.provider_id.eqlText(provider)) break;
+        } else return error.MissingAliasCandidate;
     }
 }
 

@@ -114,6 +114,7 @@ const provider_selection_mod = @import("metacodes-internal").provider.selection;
 const provider_ids_mod = @import("metacodes-internal").provider.ids;
 const provider_credential_mod = @import("metacodes-internal").provider.credential;
 const provider_config_doc = @import("metacodes-internal").provider.config_doc;
+const alias_mod = @import("app/aliases.zig");
 const model_listing_mod = @import("model_listing.zig");
 const route_strings_mod = @import("app/route_strings.zig");
 pub const route_state_mod = @import("app/route_state.zig");
@@ -3894,6 +3895,38 @@ pub const App = struct {
             .setup = providerSetup(host, offer.provider_id),
             .new_billing_name = if (changed and profile != null) profile.?.display_name else null,
         };
+    }
+
+    pub fn runAlias(app: *App, rest: []const u8) alias_mod.Result {
+        if (std.mem.eql(u8, rest, "help") or std.mem.eql(u8, rest, "--help")) return .help;
+        var store = alias_mod.Store.open(app) catch |err| return .{ .unavailable = err };
+        defer store.deinit();
+        if (rest.len == 0) {
+            const listing = store.list(app) catch |err| return .{ .list_failed = err };
+            return .{ .listing = listing };
+        }
+        var parts = std.mem.tokenizeScalar(u8, rest, ' ');
+        const verb = parts.next() orelse return .help;
+        if (std.mem.eql(u8, verb, "pin")) {
+            const name = parts.next() orelse return .pin_usage;
+            return .{ .pin = .{ .name = name, .result = store.pin(app, name) } };
+        }
+        if (std.mem.eql(u8, verb, "float")) {
+            const name = parts.next() orelse return .float_usage;
+            const selector = parts.next() orelse return .float_usage;
+            return .{ .float = .{ .name = name, .selector = selector, .result = store.float(name, selector) } };
+        }
+        if (std.mem.eql(u8, verb, "remove")) {
+            const name = parts.next() orelse return .remove_usage;
+            store.remove(name) catch |err| return .{ .remove_failed = .{ .name = name, .err = err } };
+            return .{ .removed = name };
+        }
+        if (std.mem.eql(u8, verb, "use")) {
+            const name = parts.next() orelse return .use_usage;
+            const used = store.use(app, name) catch |err| alias_mod.Use{ .failed = err };
+            return .{ .use = .{ .name = name, .result = used } };
+        }
+        return .help;
     }
 
     pub const ModelListing = model_listing_mod.ModelListing;
