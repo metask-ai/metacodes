@@ -57,6 +57,7 @@ const output_semantics = @import("metacodes-guard").core.output_semantics;
 const telemetry = @import("metacodes-telemetry").telemetry;
 const file_change_mod = @import("metacodes-guard").core.file_change;
 const tool_exec_mod = @import("tool_exec.zig");
+const tool_window_mod = @import("tool_window.zig");
 const ui_backend = @import("metacodes-guard").core.protocol.ui_backend;
 const ui_event = @import("metacodes-guard").core.protocol.ui_event;
 const UiBackend = ui_backend.UiBackend;
@@ -883,6 +884,60 @@ fn requiredFirstRepairText(
         .{route.tool_name},
     );
 }
+
+fn toolWindowStart(conversation: *const Conversation, hide_deferred_tools: bool) usize {
+    return if (hide_deferred_tools) conversation.activeStart() else 0;
+}
+
+fn providerToolDefs(
+    allocator: std.mem.Allocator,
+    gated_tool_defs: []const json_mod.ToolDefinition,
+    required_first_route: ?dialect_mod.VisibleCapabilities.RequiredFirst,
+    required_first_pending: bool,
+    owned: *?[]json_mod.ToolDefinition,
+) error{OutOfMemory}![]const json_mod.ToolDefinition {
+    const route = required_first_route orelse return gated_tool_defs;
+    if (required_first_pending) return gated_tool_defs;
+    const copied = try allocator.dupe(json_mod.ToolDefinition, gated_tool_defs);
+    owned.* = copied;
+    for (copied) |*definition| {
+        if (!std.mem.eql(u8, definition.name, route.tool_name)) continue;
+        var activation = definition.model_activation orelse continue;
+        if (activation.mode != .required_first) continue;
+        activation.satisfied = true;
+        definition.model_activation = activation;
+    }
+    return copied;
+}
+
+const ProjectedPrompt = struct {
+    guidance: ?[]u8 = null,
+    deferred: ?[]u8 = null,
+    capabilities: ?[]u8 = null,
+
+    fn deinit(self: *ProjectedPrompt, allocator: std.mem.Allocator) void {
+        freeOwnedSlice(u8, allocator, self.guidance);
+        freeOwnedSlice(u8, allocator, self.deferred);
+        freeOwnedSlice(u8, allocator, self.capabilities);
+    }
+
+    fn project(
+        self: *ProjectedPrompt,
+        allocator: std.mem.Allocator,
+        prompt: ?[]const u8,
+        deferred_catalog_defs: []const json_mod.ToolDefinition,
+        gated_tool_defs: []const json_mod.ToolDefinition,
+    ) !?[]const u8 {
+        const base = prompt orelse return null;
+        const system_prompt_mod = @import("system_prompt.zig");
+        self.guidance = try system_prompt_mod.projectUsingToolsForExecution(allocator, base, gated_tool_defs);
+        const guidance_projected = if (self.guidance) |p| p else base;
+        self.deferred = try system_prompt_mod.projectDeferredToolsForExecution(allocator, guidance_projected, deferred_catalog_defs, gated_tool_defs);
+        const deferred_projected = if (self.deferred) |p| p else guidance_projected;
+        self.capabilities = try system_prompt_mod.projectCapabilitySectionsForExecution(allocator, deferred_projected, gated_tool_defs);
+        return if (self.capabilities) |p| p else deferred_projected;
+    }
+};
 
 fn buildEffectiveToolSet(
     allocator: std.mem.Allocator,
@@ -2950,9 +3005,12 @@ const TurnDriver = struct {
         // 工具池过滤必须在 prompt 投影和 compact 判断之前完成。App 初始化时构造的
         // prompt 不知道 per-run execution policy；先算真实 pool，才能避免 prompt 广告
         // provider schema 已隐藏的 deferred tool。
+        var window_start = toolWindowStart(conversation, opts.hide_deferred_tools);
+        var tool_window = try tool_window_mod.open(allocator, tool_defs, conversation.messages.items[0..window_start]);
+        defer tool_window.deinit(allocator);
         var effective_tools = try buildEffectiveToolSet(
             allocator,
-            tool_defs,
+            tool_window.defs,
             opts.hide_deferred_tools,
             opts.execution_policy,
             provider,
@@ -2961,7 +3019,7 @@ const TurnDriver = struct {
         // Deferred catalog sees policy filtering, but intentionally precedes
         // the deferred filter: hidden deferred tools are exactly the tools the
         // catalog exists to advertise.
-        const deferred_catalog_defs = effective_tools.policy_filtered orelse tool_defs;
+        var deferred_catalog_defs = effective_tools.policy_filtered orelse tool_window.defs;
         if (tool_changes_hook != null) {
             if (try @import("tool_changes.zig").notice(allocator, run_prompt, conversation.activeMessages(), deferred_catalog_defs, refresh.events)) |text| {
                 defer allocator.free(text);
@@ -2976,7 +3034,7 @@ const TurnDriver = struct {
         }
         // 对齐 codex:无 breaker_finalization gate,gated_tool_defs 即 effective_tools.defs。
         // 保留别名减少下游改动,为将来可选 gate 预留。
-        const gated_tool_defs: []const json_mod.ToolDefinition = effective_tools.defs;
+        var gated_tool_defs: []const json_mod.ToolDefinition = effective_tools.defs;
         const visible_capabilities = dialect_mod.visibleCapabilities(
             @as(?[]const json_mod.ToolDefinition, gated_tool_defs),
         );
@@ -3016,20 +3074,7 @@ const TurnDriver = struct {
         // bytes remain identical, which keeps the provider cache prefix stable.
         var provider_tool_defs_owned: ?[]json_mod.ToolDefinition = null;
         defer freeOwnedSlice(json_mod.ToolDefinition, allocator, provider_tool_defs_owned);
-        const provider_tool_defs: []const json_mod.ToolDefinition = blk: {
-            const route = required_first_route orelse break :blk gated_tool_defs;
-            if (required_first_pending) break :blk gated_tool_defs;
-            const copied = try allocator.dupe(json_mod.ToolDefinition, gated_tool_defs);
-            provider_tool_defs_owned = copied;
-            for (copied) |*definition| {
-                if (!std.mem.eql(u8, definition.name, route.tool_name)) continue;
-                var activation = definition.model_activation orelse continue;
-                if (activation.mode != .required_first) continue;
-                activation.satisfied = true;
-                definition.model_activation = activation;
-            }
-            break :blk copied;
-        };
+        var provider_tool_defs = try providerToolDefs(allocator, gated_tool_defs, required_first_route, required_first_pending, &provider_tool_defs_owned);
 
         // swarm 纪律:有 team 时每轮把 addendum 追加到 system prompt(裸文本对 teammate 不可见,
         // 必须用 SendMessage;对齐 cc teammate addendum,Linus/PM SW2 F3)。lead 与 teammate 都注入。
@@ -3044,35 +3089,9 @@ const TurnDriver = struct {
             sys_prompt_owned = std.fmt.allocPrint(allocator, "{s}{s}", .{ base, swarm_seg }) catch null;
             break :blk if (sys_prompt_owned) |p| p else run_prompt;
         };
-        var projected_guidance_owned: ?[]u8 = null;
-        defer freeOwnedSlice(u8, allocator, projected_guidance_owned);
-        var projected_deferred_owned: ?[]u8 = null;
-        defer freeOwnedSlice(u8, allocator, projected_deferred_owned);
-        var projected_capabilities_owned: ?[]u8 = null;
-        defer freeOwnedSlice(u8, allocator, projected_capabilities_owned);
-        const effective_system_prompt: ?[]const u8 = blk: {
-            const base = augmented_system_prompt orelse break :blk null;
-            const system_prompt_mod = @import("system_prompt.zig");
-            projected_guidance_owned = try system_prompt_mod.projectUsingToolsForExecution(
-                allocator,
-                base,
-                gated_tool_defs,
-            );
-            const guidance_projected = if (projected_guidance_owned) |p| p else base;
-            projected_deferred_owned = try system_prompt_mod.projectDeferredToolsForExecution(
-                allocator,
-                guidance_projected,
-                deferred_catalog_defs,
-                gated_tool_defs,
-            );
-            const deferred_projected = if (projected_deferred_owned) |p| p else guidance_projected;
-            projected_capabilities_owned = try system_prompt_mod.projectCapabilitySectionsForExecution(
-                allocator,
-                deferred_projected,
-                gated_tool_defs,
-            );
-            break :blk if (projected_capabilities_owned) |p| p else deferred_projected;
-        };
+        var projected_prompt = ProjectedPrompt{};
+        defer projected_prompt.deinit(allocator);
+        var effective_system_prompt = try projected_prompt.project(allocator, augmented_system_prompt, deferred_catalog_defs, gated_tool_defs);
 
         // 自动 compact：发请求前检查 token 估算,超阈值则保留最近 N 条。
         // 阈值 null 时 = input context window * 0.8(逼近 context 上限才压缩,留出回复空间)。
@@ -3156,6 +3175,23 @@ const TurnDriver = struct {
             if (compactStopReason(pre_sampling_compact, opts.abort)) |stop_reason| {
                 return .{ .stop = finishRun(backend, sess, trace_id, depth, .{ .stop_reason = stop_reason, .turns = turns, .tool_calls = total_tool_calls }) };
             }
+        }
+        if (toolWindowStart(conversation, opts.hide_deferred_tools) != window_start) {
+            window_start = toolWindowStart(conversation, opts.hide_deferred_tools);
+            const reopened = try tool_window_mod.open(allocator, tool_defs, conversation.messages.items[0..window_start]);
+            tool_window.deinit(allocator);
+            tool_window = reopened;
+            const rebuilt = try buildEffectiveToolSet(allocator, tool_window.defs, opts.hide_deferred_tools, opts.execution_policy, provider);
+            effective_tools.deinit(allocator);
+            effective_tools = rebuilt;
+            deferred_catalog_defs = effective_tools.policy_filtered orelse tool_window.defs;
+            gated_tool_defs = effective_tools.defs;
+            freeOwnedSlice(json_mod.ToolDefinition, allocator, provider_tool_defs_owned);
+            provider_tool_defs_owned = null;
+            provider_tool_defs = try providerToolDefs(allocator, gated_tool_defs, required_first_route, required_first_pending, &provider_tool_defs_owned);
+            projected_prompt.deinit(allocator);
+            projected_prompt = .{};
+            effective_system_prompt = try projected_prompt.project(allocator, augmented_system_prompt, deferred_catalog_defs, gated_tool_defs);
         }
 
         log.info("agent", "turn {d}/{d} starting (msgs={d})", .{ turns + 1, opts.max_turns, conversation.messages.items.len });

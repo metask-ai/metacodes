@@ -17,6 +17,11 @@ empty `### Migration`.
 
 ### Added
 
+- With `defer_mcp_tools`, a compaction opens a new tool window: the deferred
+  tools that `ToolSearch` returned or `CallTool` called before it are in the
+  request's tools from the first request after it, within the 27,500-token
+  budget, and the tools stay fixed until the next compaction.
+
 - Hosts can cancel an active interview by proposal ID with
   `teamwork.abort_interview`. The Session's `jobs.list` snapshot now includes
   the pending proposal and each started teamwork worker's liveness.

@@ -4489,7 +4489,10 @@ come to at most 27,500 estimated tokens they all stay in the request for the
 Session's life, otherwise none do, and a tool selected later is deferred. A deferred tool is left out of the
 request's tools and listed by name under `# Deferred tools` in the system
 prompt; the model fetches its schema with `ToolSearch` and calls it through
-`CallTool`. It needs the Session to offer both, else it is
+`CallTool`. After a compaction, every deferred tool that `ToolSearch` returned
+or `CallTool` called before it is in the request's tools from the next request
+on, within the same budget, as in the CLI; the tools stay fixed until the
+following compaction. It needs the Session to offer both, else it is
 `invalid_run_policy` with `problem` `defer_mcp_tools`.
 
 `configured_mcp` (off by default) offers the servers

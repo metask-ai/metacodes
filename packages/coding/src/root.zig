@@ -100,6 +100,7 @@ pub const core = struct {
     pub const tool_exec = @import("core/tool_exec.zig");
     pub const tool_result = @import("core/tool_result.zig");
     pub const tool_result_metrics = @import("core/tool_result_metrics.zig");
+    pub const tool_window = @import("core/tool_window.zig");
     pub const transcript = @import("core/transcript.zig");
     pub const typed_submission = @import("core/typed_submission.zig");
     pub const ui_request_store = @import("core/ui_request_store.zig");
