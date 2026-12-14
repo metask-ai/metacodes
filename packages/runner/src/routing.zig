@@ -684,6 +684,13 @@ pub fn applyAuthPrecedenceEnv(config: *types.Config) void {
 /// Reads files, sends nothing, changes nothing: a start applies the
 /// decision, `login status` shows it.
 pub fn startupFacts(allocator: std.mem.Allocator, config: types.Config, local: *const state_env_mod.Loaded, local_metask_key: ?[]const u8, presets: *const presets_mod.Facts, command_name: configuration.CommandName) startup_order.Facts {
+    return startupFactsWithSignIn(allocator, config, local, local_metask_key, presets, command_name, .{
+        .key = metaskSignInPresent(allocator, config, local_metask_key),
+        .session = metaskSessionStored(allocator, config.state_root),
+    });
+}
+
+pub fn startupFactsWithSignIn(allocator: std.mem.Allocator, config: types.Config, local: *const state_env_mod.Loaded, local_metask_key: ?[]const u8, presets: *const presets_mod.Facts, command_name: configuration.CommandName, sign_in: struct { key: bool, session: bool }) startup_order.Facts {
     const named = config.provider_profile != null or config.provider_offer != null;
     // A level above the stored default decides: the default is not judged.
     const above_default = named or presets.named == .found or presets.directory_preset == .found;
@@ -694,9 +701,9 @@ pub fn startupFacts(allocator: std.mem.Allocator, config: types.Config, local: *
         .preset = presets.named,
         .directory_preset = presets.directory_preset,
         .stored_default = if (above_default or !presets.global_default) .none else storedDefault(allocator, config, metask_key_requested, command_name),
-        .metask_key = metaskSignInPresent(allocator, config, local_metask_key),
+        .metask_key = sign_in.key,
         .metask_key_requested = metask_key_requested,
-        .metask_session = metaskSessionStored(allocator, config.state_root),
+        .metask_session = sign_in.session,
         .local_preset = presets.local_preset,
         .local = local.choice(),
         .global_default = presets.global_default,

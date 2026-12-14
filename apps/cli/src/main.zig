@@ -14,7 +14,6 @@ const Config = startup_args.Config;
 const startupFacts = startup.startupFacts;
 const localSignInKey = routing.localSignInKey;
 const presetFacts = routing.presetFacts;
-const providerIsMetask = routing.providerIsMetask;
 const applyAuthPrecedenceEnv = routing.applyAuthPrecedenceEnv;
 const argsIter = startup_args.argsIter;
 const applyStoredDefault = startup.applyStoredDefault;
@@ -59,13 +58,11 @@ const Polled = sign_in.Polled;
 const version_info = @import("metacodes-base").version_info;
 const invocation = @import("metacodes-runner").app.invocation;
 const teammate_route_mod = @import("metacodes-runner").app.teammate_route;
-const login_status = @import("metacodes-runner").login_status;
+const login_status = @import("app/login_status.zig");
 pub const app_state_env = @import("metacodes-runner").app.state_env; // pub: component tests read the template and the parser
 const state_env_mod = app_state_env;
 pub const app_route_state = @import("metacodes-runner").app.route_state; // pub: component tests read the banner and the reminder
 const route_state_mod = app_route_state;
-const app_startup_order = @import("metacodes-runner").app.startup_order;
-const startup_order = app_startup_order;
 pub const app_presets = @import("metacodes-runner").app.presets;
 pub const app_providers_cli = @import("app/providers_cli.zig");
 const presets_mod = app_presets;
@@ -174,9 +171,6 @@ pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocato
 pub fn applyPersistedGlobalSelection(config: *Config, allocator: std.mem.Allocator) bool {
     return applyStoredDefault(config, allocator, null);
 }
-
-/// Level 4 of the startup order, judged before it is applied (#485).
-const StoredDefault = startup_order.StoredDefault;
 
 test "compact summary module tests are reachable from root" {
     try std.testing.expect(compact_summary.defaultSystemPrompt().len > 0);
@@ -1031,18 +1025,22 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
         }
     }
 
+    var sign_ins = if (provider_name != null or mode == .browser or mode == .status) sign_in.read(allocator) else null;
+    defer if (sign_ins) |*held| held.deinit();
+    const provider = if (provider_name) |name| (if (sign_ins) |*held| held.find(name) else null) else null;
     const signs_in_to_metask = mode == .browser and key_page == null and !key_from_stdin and check_key and
-        (provider_name == null or providerIsMetask(allocator, provider_name.?));
+        (provider_name == null or (provider != null and provider.?.isMetask()));
     if (reauth and !signs_in_to_metask) {
         std.debug.print("error: --reauth goes with the Metask sign-in in the browser or with a code: login --reauth, or login --provider metask --reauth\n", .{});
         return 2;
     }
-    if (signs_in_to_metask and !reauth and printedStoredMetaskSignIn(allocator)) return 0;
+    if (signs_in_to_metask and !reauth and sign_ins != null and sign_ins.?.status.metask.session != null) {
+        printStoredMetaskSignIn(allocator);
+        return 0;
+    }
 
     if (provider_name) |name| {
-        var sign_ins = readSignIns(allocator);
-        defer if (sign_ins) |*held| held.deinit();
-        const provider: ?SignInProvider = if (sign_ins) |*held| held.find(name) else null;
+        if (sign_ins) |held| login_status.printHostNotices(held.notices);
         // A provider whose own site hands out a key (OpenRouter's key grant)
         // signs in there unless a key is given: in the browser, or with
         // `--device-code` on another device.
@@ -1118,7 +1116,11 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, lea
         },
         .help => unreachable,
         .status => {
-            try login_status.print(allocator, state_dir);
+            const held = sign_ins orelse {
+                std.debug.print("error: the kernel could not read the sign-in status\n", .{});
+                return 1;
+            };
+            try login_status.print(allocator, state_dir, &held);
             return 0;
         },
         .api_key => {
@@ -1152,13 +1154,11 @@ fn printsOnlyHelp(allocator: std.mem.Allocator, init: std.process.Init, leading:
     return false;
 }
 
-fn printedStoredMetaskSignIn(allocator: std.mem.Allocator) bool {
-    if (!kernel_auth.metaskSignedIn(allocator)) return false;
+fn printStoredMetaskSignIn(allocator: std.mem.Allocator) void {
     const command = invokedCommand(allocator);
     std.debug.print("A Metask sign-in is already stored here; `{s} login status` shows what a start uses.\n", .{command});
     std.debug.print("The next start renews its access token with the stored refresh token when it has expired.\n", .{});
     std.debug.print("`{s} login --reauth` signs in again, also when the stored one no longer works: it ends the stored sign-in at Metask and moves other metacodes windows on this machine to the new one. `{s} logout` signs out.\n", .{ command, command });
-    return true;
 }
 
 fn printLoginHelp() void {
@@ -1564,9 +1564,20 @@ fn runMetaskKeyLogin(allocator: std.mem.Allocator, key: []const u8) u8 {
     return 0;
 }
 
+fn warnShadowed(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8) bool {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    var local = loadLocalConfig(gpa, arena.allocator(), state_dir);
+    defer local.deinit();
+    var buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
+    const notice = app_providers_cli.storedKeyShadowNotice(gpa, id, state_dir, @as(?*const state_env_mod.Loaded, &local), &buffer) orelse return false;
+    std.debug.print("warning: {s}\n", .{notice});
+    return true;
+}
+
 fn readSignIns(gpa: std.mem.Allocator) ?SignIns {
     const held = sign_in.read(gpa) orelse return null;
-    printHostNotices(held.notices);
+    login_status.printHostNotices(held.notices);
     return held;
 }
 
@@ -1743,7 +1754,7 @@ fn runProviderKeyGrantLogin(allocator: std.mem.Allocator, io: std.Io, state_dir:
     description.interface.flush() catch {};
     std.debug.print("The key is stored in {s}.\n", .{if (stored) |key| key.path else "the state root"});
     if (stored != null) key_sign_in.keepOpenRouterListing(allocator, io, state_dir, provider.id);
-    _ = key_sign_in.warnShadowed(allocator, state_dir, provider.id);
+    _ = warnShadowed(allocator, state_dir, provider.id);
     std.debug.print("No secret was printed.\n", .{});
     return 0;
 }
@@ -1934,7 +1945,7 @@ fn runProviderKeyLogin(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
     // A key variable for this provider in the shell or in `.env` is read
     // before the stored key (`credential.resolve`): say so, by name, rather
     // than promise that new sessions use the key just stored.
-    if (key_sign_in.warnShadowed(allocator, state_dir, provider.id)) {
+    if (warnShadowed(allocator, state_dir, provider.id)) {
         std.debug.print("No key was printed.\n", .{});
         return 0;
     }
@@ -1971,26 +1982,11 @@ fn logoutThroughKernel(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
         return 1;
     }
     const result = answer.result.?.value;
-    printHostNotices(result.notices);
+    login_status.printHostNotices(result.notices);
     return switch (result.outcome) {
         .unknown => @import("app/providers_cli.zig").logoutLeftover(allocator, state_dir, provider),
         .metask => |value| printMetaskLogout(allocator, state_dir, value, gateway_default),
         .provider => |value| printProviderLogout(value),
-    };
-}
-
-fn printHostNotices(notices: auth_sdk.AuthHostNotices) void {
-    if (notices.config_warning) |why| if (!configuration.startup_warning_reported) {
-        configuration.startup_warning_reported = true;
-        std.debug.print(
-            "warning: part of <state root>/config.json did not apply ({s}); " ++
-                "run `metacodes --check-providers` for details\n",
-            .{why},
-        );
-    };
-    if (notices.shadowed_notice) |notice| if (!configuration.shadowed_notice_reported) {
-        configuration.shadowed_notice_reported = true;
-        std.debug.print("warning: {s}\n", .{notice});
     };
 }
 
@@ -2133,7 +2129,7 @@ fn storeProviderOAuthToken(
         return 2;
     };
     const result = parsed.value;
-    printHostNotices(result.notices);
+    login_status.printHostNotices(result.notices);
     switch (result.outcome) {
         .stored => |replaced| {
             std.debug.print("Stored an OAuth login for provider '{s}'. No secret was printed.\n", .{result.provider});

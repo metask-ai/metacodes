@@ -7,7 +7,22 @@ pub const Vocabulary = effort_label.Vocabulary;
 pub const effortLabel = effort_label.label;
 pub const openKeyPage = @import("platform").browser.open;
 
+pub const Metask = struct {
+    session: ?struct { path: []const u8, gateway: ?[]const u8, expires_at: i64 } = null,
+    auth_file: ?struct {
+        path: []const u8,
+        state: enum { absent, unreadable, stored },
+        @"error": ?[]const u8 = null,
+        model: ?[]const u8 = null,
+        effort: ?[]const u8 = null,
+        api_key: bool = false,
+        browser_sign_in: bool = false,
+    } = null,
+    api_key_env: bool = false,
+};
+
 pub const Status = struct {
+    metask: Metask = .{},
     providers: []const Provider = &.{},
 
     pub fn find(self: Status, name: []const u8) ?Provider {
@@ -68,6 +83,8 @@ pub const KeySetup = struct {
 pub const KeyPage = struct { id: []const u8, label: []const u8, url: ?[]const u8 = null };
 
 pub const StoredKey = struct {
+    @"error": ?[]const u8 = null,
+    stored_at: ?i64 = null,
     path: []const u8 = "",
     obtained: ?[]const u8 = null,
     label: ?[]const u8 = null,
@@ -249,6 +266,10 @@ pub fn writeKeyDescription(w: *std.Io.Writer, meta: StoredKey) std.Io.Writer.Err
     } else {
         try w.writeAll(" · a new key on your account");
     }
+    try writeKeyTerms(w, meta);
+}
+
+pub fn writeKeyTerms(w: *std.Io.Writer, meta: StoredKey) std.Io.Writer.Error!void {
     if (meta.limit_usd) |limit| {
         try w.print(" · spending limit ${d:.2}", .{limit});
     } else {

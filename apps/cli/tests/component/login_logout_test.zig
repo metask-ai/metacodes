@@ -1966,6 +1966,43 @@ test "login status reads METACODES_AUTH_PRECEDENCE as the start does: under oaut
     try testing.expectEqual(sent, gateway.requestCount());
 }
 
+test "login status reports an invalid provider configuration once without a selected provider" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    try case.write("state/config.json", "{");
+    const out = try runCli(&case, cli, &.{}, &.{ "login", "status" });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, out.stderr, "part of <state root>/config.json did not apply"));
+}
+
+test "login status reports the selected provider's stored key and shell precedence without printing either key" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    try core.provider_api_key_store.saveWithMeta(testing.allocator, case.state, core.provider_ids.Slug.lit("openrouter"), .api_key, SAVED_KEY, null, .{
+        .obtained = .pasted,
+        .described = true,
+        .limit_usd = 5,
+    }, 86400);
+    const env: []const []const u8 = &.{ "METACODES_PROVIDER=openrouter", "OPENROUTER_API_KEY=" ++ RELAY_KEY };
+    const out = try runCli(&case, cli, env, &.{ "login", "status" });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try expectContains(out.stderr, "openrouter.json, pasted on 1970-01-02 · spending limit $5.00 · never expires");
+    try expectContains(out.stderr, "OPENROUTER_API_KEY in the shell is used before it");
+    try expectAbsent(out.stderr, SAVED_KEY);
+    try expectAbsent(out.stderr, RELAY_KEY);
+
+    try case.write("state/keys/openrouter.json", "{");
+    const unreadable = try runCli(&case, cli, env, &.{ "login", "status" });
+    try expectContains(unreadable.stderr, "its stored key cannot be read (InvalidKeyFile)");
+    try expectAbsent(unreadable.stderr, RELAY_KEY);
+}
+
 test "login status does not call the /model default's own shell key one that chooses no provider" {
     var case: Case = undefined;
     try case.init();
