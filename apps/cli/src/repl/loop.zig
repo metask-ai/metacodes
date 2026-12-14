@@ -1079,12 +1079,66 @@ const TurnHost = struct {
 ///     `/retry`, cron, loop continuation); none of the above, as before.
 const TurnKind = run_policy.Source;
 
+const TurnInput = struct {
+    const permission = @import("tui/dialog/permission.zig");
+
+    fn init(host: *const TurnHost) ?tui_backend_mod.InputHost {
+        if (!host.tty) return null;
+        const app = host.app;
+        const ctx = &app.permission_ctx;
+        return .{
+            .fd = host.stdin_fd,
+            .allocator = host.allocator,
+            .cwd = app.cwd_abs,
+            .ctx = app,
+            .picker = picker,
+            .persists = permission.alwaysComesBack(ctx.always_allow == .settings_file, ctx.match_ctx.home, ctx.match_ctx.project_root, app.project_dir),
+            .remember = remember,
+            .fallback = .{ .ctx = app, .abort = cancel, .background = background },
+        };
+    }
+
+    fn cancel(ctx: *anyopaque) void {
+        const app: *app_mod.App = @ptrCast(@alignCast(ctx));
+        app.cancelInFlightRequest(&app.abort);
+    }
+
+    fn background(ctx: *anyopaque) void {
+        const app: *app_mod.App = @ptrCast(@alignCast(ctx));
+        app.background_request.store(true, .release);
+    }
+
+    fn remember(ctx: *anyopaque, tool: []const u8, choice: permission.PermissionChoice) void {
+        const app: *app_mod.App = @ptrCast(@alignCast(ctx));
+        switch (choice) {
+            .allow_always => permission_rules.rememberAllow(app, tool),
+            .deny_tool_session => permission_rules.rememberDeny(app, tool),
+            .allow_once, .deny_once => {},
+        }
+    }
+
+    fn picker(ctx: *anyopaque, region: *render_region_mod.RenderRegion, action: tui_backend_mod.PickerAction) ?[]const u8 {
+        const app: *app_mod.App = @ptrCast(@alignCast(ctx));
+        const ui = &region.ui;
+        switch (action) {
+            .open => picker_host.open(app, ui, .of(region)),
+            .refresh => _ = picker_host.renote(app, ui, .of(region)),
+            .paste => |text| picker_host.onPaste(ui, text, .of(region)),
+            .key => |key| switch (picker_host.onKey(app, ui, key, .of(region))) {
+                .committed, .cancelled => return picker_host.lastNotice(ui),
+                .ignored, .redraw => {},
+            },
+        }
+        return null;
+    }
+};
+
 /// The TUI backend of a generating phase: renders into `region`, owns the
 /// keyboard while it runs (Esc / Ctrl+C interrupt, Enter queues). Lives on
 /// the caller's stack at a fixed address while its watcher runs.
 fn turnBackend(host: *const TurnHost, region: *render_region_mod.RenderRegion) tui_backend_mod.TuiBackend {
     const app = host.app;
-    return .{ .region = region, .theme = &session_theme.theme, .alloc = host.allocator, .colorize = true, .verbose = app.config.verbose, .show_retry = true, .queue = host.msg_queue, .history = host.history, .state_root = app.stateRoot(), .unsent_draft = host.unsent_draft, .input_abort = &app.abort };
+    return .{ .region = region, .theme = &session_theme.theme, .alloc = host.allocator, .colorize = true, .verbose = app.config.verbose, .show_retry = true, .queue = host.msg_queue, .history = host.history, .state_root = app.stateRoot(), .unsent_draft = host.unsent_draft, .input_abort = &app.abort, .input_host = TurnInput.init(host) };
 }
 
 /// What the spinner says while a request waits on MCP servers.
@@ -1112,7 +1166,7 @@ fn waitForStartup(host: *const TurnHost, tb: ?*tui_backend_mod.TuiBackend, targe
     defer if (host.region) |r| {
         _ = r.setSpinnerVerb(previous_verb.?);
     };
-    if (host.tty) if (tb) |b| b.startInput(host.stdin_fd, app, host.allocator) catch {};
+    if (host.tty) if (tb) |b| b.startInput(null) catch {};
     defer if (tb) |b| b.stopInput();
     while (!app.abort.isAborted() and !target.settled(host)) util_time.sleepMs(MCP_WAIT_POLL_MS);
     return !app.abort.isAborted();
@@ -1201,7 +1255,7 @@ fn compactAbi(host: *const TurnHost) history_commands.CompactError!history_comma
     defer if (raw) |o| input.restoreMode(host.stdin_fd, o);
     var tui_be: ?tui_backend_mod.TuiBackend = if (region) |r| turnBackend(host, r) else null;
     defer if (tui_be) |*tb| tb.deinit();
-    if (host.tty) if (tui_be) |*tb| tb.startInput(host.stdin_fd, app, host.allocator) catch {};
+    if (host.tty) if (tui_be) |*tb| tb.startInput(null) catch {};
     var abort_sent = false;
     while (!job.finished()) {
         if (!abort_sent and app.abort.isAborted()) {
@@ -1272,7 +1326,6 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     options.struct_size = @sizeOf(sdk.types.RunOptionsV1);
     options.max_turns = prepared.max_turns;
 
-    if (host.tty) if (tui_be) |*tb| try tb.startInput(host.stdin_fd, app, allocator);
     defer host.mode.applyPending();
     const messages_before = host.frontend.session().message_count;
     host.frontend.session().forgetRefusal();

@@ -1,6 +1,5 @@
 const std = @import("std");
 const pfs = @import("platform").fs;
-const sync = @import("platform").sync;
 const platform_term = @import("platform").terminal;
 const render_region = @import("render_region.zig");
 const resize_wake = @import("resize_wake.zig");
@@ -13,9 +12,7 @@ const tool_card = @import("widget/tool_card.zig");
 const theme_mod = @import("theme.zig");
 const input = @import("../input.zig");
 const copy_select = @import("copy_select.zig");
-const app_mod = @import("metacodes-runner").app_root;
 const transcript_viewer = @import("../transcript_viewer.zig");
-const picker_host = @import("../picker_host.zig");
 const model_picker = @import("../model_picker.zig");
 const paste_mod = @import("../paste.zig");
 const term = @import("term.zig");
@@ -26,36 +23,30 @@ const terminal_title = @import("terminal_title.zig");
 
 const RenderRegion = render_region.RenderRegion;
 const Theme = theme_mod.Theme;
+pub const PermissionChoice = perm_dialog.PermissionChoice;
 
-/// watcher 线程注入态(fd/app/alloc)的持锁聚合。**严格 leaf lock**:
-/// - mutex 只罩这三个标量字段的读写,临界区内**绝不**调任何会阻塞/IO/取 RenderRegion 锁的函数;
-/// - mutex **绝不**跨 poll/read/handleKey/tickSpinner/enterExclusiveOverlay/viewer/join 持有;
-/// - 与 RenderRegion 锁(R)永不嵌套(I 先取先放,再单独取 R)→ 无锁序倒置、无死锁。
-/// 读者(watcher / 主线程接管前)统一 `snapshot()` 拷出栈局部后立即放锁,后续全用局部(对齐 L1
-/// "syscall 参数先快照")。详见 TuiBackend.input_ctx 字段上的并发不变量 + 半截真相注释。
-const InputCtx = struct {
-    mutex: sync.Mutex = .{},
-    fd: c_int = 0,
-    app: ?*app_mod.App = null,
-    alloc: ?std.mem.Allocator = null,
+pub const PickerAction = union(enum) {
+    open,
+    refresh,
+    key: model_picker.Key,
+    paste: []const u8,
+};
 
-    const Snapshot = struct { fd: c_int, app: ?*app_mod.App, alloc: ?std.mem.Allocator };
+pub const InputHost = struct {
+    fd: c_int,
+    allocator: std.mem.Allocator,
+    cwd: ?[]const u8,
+    ctx: *anyopaque,
+    picker: *const fn (*anyopaque, *RenderRegion, PickerAction) ?[]const u8,
+    persists: bool,
+    remember: *const fn (*anyopaque, []const u8, PermissionChoice) void,
+    fallback: InputControl,
+};
 
-    /// 持锁拷出三字段到栈,立即放锁返回。leaf-lock:调用方拿到 Snapshot 后才做 IO/取 R 锁。
-    fn snapshot(self: *InputCtx) Snapshot {
-        _ = self.mutex.lock();
-        defer _ = self.mutex.unlock();
-        return .{ .fd = self.fd, .app = self.app, .alloc = self.alloc };
-    }
-
-    /// 持锁写三字段(startInput 注入)。
-    fn set(self: *InputCtx, fd: c_int, app: *app_mod.App, alloc: std.mem.Allocator) void {
-        _ = self.mutex.lock();
-        defer _ = self.mutex.unlock();
-        self.fd = fd;
-        self.app = app;
-        self.alloc = alloc;
-    }
+const Keyboard = struct {
+    fd: c_int,
+    alloc: std.mem.Allocator,
+    control: ?InputControl = null,
 };
 
 const ReplyPaste = union(enum) {
@@ -107,7 +98,7 @@ pub const TuiBackend = struct {
     queue: ?*msg_queue.MsgQueue = null,
     history: ?*history_mod.History = null,
     state_root: []const u8 = "",
-    run_control: ?InputControl = null,
+    input_host: ?InputHost = null,
 
     // ── 生成期输入子系统(阶段 C:watcher 归属 backend)──────────────────────
     // 旧 loop.zig 硬编码的 stdinAbortWatcher 线程移到这里。TuiBackend owns 键盘输入:
@@ -118,28 +109,8 @@ pub const TuiBackend = struct {
     // 超时分支驱动(单线程 poll-timeout 模式,无需第二个 tick 线程——避免双线程争
     // RenderRegion 锁)。agent_loop 完全不管 tick。GUI/语音后端各自实现 startInput 时
     // 自决动画驱动(GUI=requestAnimationFrame,语音=无 tick),不依赖 stdin poll。
-    /// 输入线程的 fd / app / allocator(startInput 注入)。收进 InputCtx 持锁访问。
-    ///
-    /// **并发不变量(当前)**:三字段仅 `startInput` 写,而 `startInput` 仅在 watcher 不存活时调
-    /// (初始 / `stopInput` join 之后)→ watcher 存活期 lifetime-immutable,初值经 spawn 的 release
-    /// happens-before 对 watcher 可见。今天**无 live data race**。
-    ///
-    /// `input_ctx.mutex`(I 锁)罩这三字段的读写。今天它真正消除的并发读是**主线程接管前的读**
-    /// (`withTerminalTakeover`/`handleUiRequest` 在 `stopInput` 之前 snapshot,此刻 watcher 仍存活
-    /// →真并发);watcher 侧入口 snapshot 一次后字段对它 immutable(见 watcherMain),I 锁对 watcher
-    /// 而言与 spawn release 等效,取之仅为统一纪律。
-    ///
-    /// **⚠ 半截真相(多 session 落地前必读)**:I 锁只能保护**指针发布**(谁读到的是完整、最新的 `app`
-    /// 指针)。它**不保护指针指向的 App 的 lifetime**——若未来某线程在 watcher 存活期把 `app` 换走 /
-    /// 析构旧 App,watcher 仍在 `tickSpinner(app)` / `app.conversation` 解引用旧 App = use-after-free,
-    /// 这把锁救不了。且 watcher 现在入口只 snapshot 一次,mid-life swap 它根本看不见(这是有意的:swap 的
-    /// lifetime 半边没解,看见反而危险)。真正安全的 app-swap 必须保证"旧 App 活过所有在飞 watcher 解引用"
-    /// (refcount,或 stop-swap-restart——后者正是 stopInput/startInput 已提供的)。多 session 真做 swap
-    /// 时,连 lifetime 带 publication + 是否每轮重读一并设计,别只看这把锁。
-    input_ctx: InputCtx = .{},
+    keyboard: ?Keyboard = null,
     input_abort: ?*abort.AbortSignal = null,
-    /// 线程停止标志 + 句柄。**故意留在 InputCtx 外**:input_stop 是 watcher 循环条件(不能为读它而取
-    /// I 锁,会无谓扩大临界区);input_thread 仅主线程 start 写 / stop 读清(无 watcher 读)。
     input_stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     input_thread: ?std.Thread = null,
     /// 本轮已对在飞请求调过 provider.cancel(SIGINT 桥:handler 只能置原子标志,watcher 的
@@ -404,40 +375,35 @@ pub const TuiBackend = struct {
 
     // ── 生成期输入子系统 ────────────────────────────────────────────────────
 
-    /// 启动生成期键盘监听线程(loop.zig 在 HostedSession 运行前调)。
-    /// fd=stdin;app 供 spinner 重画;queue/input_abort 须已在 backend 上设好。
-    /// 非 tty / 无 region 时不应调用(loop.zig 已门控)。
-    pub fn startInput(self: *TuiBackend, fd: c_int, app: *app_mod.App, allocator: std.mem.Allocator) !void {
-        // 护栏:start 前必须已 stop+join 上一个 watcher。**debug-only 安全网**——release 里 assert 蒸发,
-        // 不是不变量的真正强制者(真正强制靠 input_thread 这个 optional 的存在性 + 调用纪律)。多 session
-        // 若要硬保证,得让 start 在 input_thread!=null 时返回 error 或先内部 stop(Linus #3 认知项)。
-        std.debug.assert(self.input_thread == null);
-        if (self.draft == null) self.draft = self.takeUnsentDraft() orelse input.LineEditor.init(allocator);
-        self.input_ctx.set(fd, app, allocator); // 持 I 锁写;spawn 的 release 另给初值可见性
-        self.input_stop.store(false, .release);
-        self.cancel_sent = false;
-        self.input_thread = try @import("platform").thread.spawn(.full, watcherMain, .{self});
+    pub fn startInput(self: *TuiBackend, control: ?InputControl) !void {
+        const host = self.input_host orelse return;
+        try self.startWatcher(.{ .fd = host.fd, .alloc = host.allocator, .control = control orelse host.fallback });
     }
 
-    /// SIGINT 桥:abort 标志已置但连接还没被 shutdown → 代 handler 调 provider.cancel(一次)。
-    fn cancelInFlightIfAborted(self: *TuiBackend, app: *app_mod.App) void {
+    fn startWatcher(self: *TuiBackend, snap: Keyboard) !void {
+        if (self.input_thread != null) return error.AlreadyListening;
+        if (self.draft == null) self.draft = self.takeUnsentDraft() orelse input.LineEditor.init(snap.alloc);
+        self.input_stop.store(false, .release);
+        self.cancel_sent = false;
+        self.keyboard = snap;
+        self.input_thread = try @import("platform").thread.spawn(.full, watcherMain, .{ self, snap });
+    }
+
+    fn cancelInFlightIfAborted(self: *TuiBackend, control: InputControl) void {
         if (self.cancel_sent) return;
         const ab = self.input_abort orelse return;
         if (!ab.isAborted()) return;
-        if (self.run_control) |control| control.abort(control.ctx) else app.provider().cancel(ab);
+        control.abort(control.ctx);
         self.cancel_sent = true;
     }
 
-    /// 停止并 join 输入线程(loop.zig 在 HostedSession 运行返回后调,成功/错误路径都要)。
     pub fn stopInput(self: *TuiBackend) void {
         if (self.input_thread) |t| {
             self.input_stop.store(true, .release);
-            t.join(); // **绝不持 I 锁跨 join**:否则与阻塞在 I.snapshot 的 watcher 死锁
+            t.join();
             self.input_thread = null;
-            // 不 clear 三字段:join 后无 watcher 读,stale 值无害(下次 startInput 覆写)。曾加 clear 为
-            // 保"字段只在 I 内变"审美,反给 join 后的 self 读刨 null 窗口(ask_question defer 重启被迫绕)
-            // → 自找复杂度,删之(Linus #1)。
         }
+        self.keyboard = null;
     }
 
     pub fn hasDraft(self: *const TuiBackend) bool {
@@ -472,91 +438,47 @@ pub const TuiBackend = struct {
         slot.* = unsent;
     }
 
-    /// 统一的终端接管骨架(三套 UI 请求曾各写一遍,现合一)。
-    /// 顺序铁律:① stopInput(主线程接管 fd0,此刻不持锁)② enterExclusiveOverlay(持渲染锁+擦固定区)
-    /// ③ 调 body(独占 fd0 跑对话框,绝不碰 region 渲染方法——非递归 mutex 自死锁)
-    /// ④ defer startInput(重启 watcher)+ exitExclusiveOverlay(重画固定区+退锁)。
-    /// body 收到 fd(stdin)+ theme + allocator,返回 R。非 tty/无 app → 返回 null(调用方兜底)。
-    fn withTerminalTakeover(
-        self: *TuiBackend,
-        comptime R: type,
-        body: *const fn (fd: c_int, th: Theme, a: std.mem.Allocator) R,
-    ) ?R {
-        // 此读在 stopInput(join watcher)**之前** → 与存活 watcher 真并发,必须经 I 锁 snapshot。
-        const snap = self.input_ctx.snapshot();
-        const fd = snap.fd;
-        if (!term.isatty(fd)) return null;
-        const app = snap.app orelse return null;
-        const th = if (self.theme) |t| t.* else theme_mod.dark;
-        const a = snap.alloc orelse return null;
-
+    fn takeTerminal(self: *TuiBackend, cwd: ?[]const u8) ?Keyboard {
+        const snap = self.keyboard orelse return null;
+        if (!term.isatty(snap.fd)) return null;
+        terminal_title.setPhase(cwd, .action_required);
         self.stopInput();
         self.region.enterExclusiveOverlay(.main);
-        defer {
-            self.startInput(fd, app, a) catch {};
-            self.region.exitExclusiveOverlay();
-        }
-        return body(fd, th, a);
+        return snap;
     }
 
-    pub fn askPermission(self: *TuiBackend, tool: []const u8, args: []const u8, hard: bool, always_comes_back: bool) perm_dialog.PermissionChoice {
-        const app = self.input_ctx.snapshot().app;
-        if (app) |a| terminal_title.setPhase(a.cwd_abs, .action_required);
-        defer if (app) |a| terminal_title.setPhase(a.cwd_abs, .working);
-        const Prompt = struct {
-            threadlocal var tool_name: []const u8 = "";
-            threadlocal var arguments: []const u8 = "";
-            threadlocal var hard_to_undo_call: bool = false;
-            threadlocal var persists: bool = false;
+    fn releaseTerminal(self: *TuiBackend, snap: Keyboard, cwd: ?[]const u8) void {
+        self.startWatcher(snap) catch {};
+        self.region.exitExclusiveOverlay();
+        terminal_title.setPhase(cwd, .working);
+    }
 
-            fn run(fd: c_int, th: Theme, a: std.mem.Allocator) perm_dialog.PermissionChoice {
-                return perm_dialog.promptLoop(a, th, fd, 2, tool_name, arguments, hard_to_undo_call, persists) orelse .deny_once;
-            }
+    pub fn askPermission(self: *TuiBackend, tool: []const u8, args: []const u8, hard: bool) PermissionChoice {
+        const host = self.input_host orelse return .deny_once;
+        const choice = prompt: {
+            const snap = self.takeTerminal(host.cwd) orelse return .deny_once;
+            defer self.releaseTerminal(snap, host.cwd);
+            const th = if (self.theme) |t| t.* else theme_mod.dark;
+            break :prompt perm_dialog.promptLoop(snap.alloc, th, snap.fd, 2, tool, args, hard, host.persists) orelse .deny_once;
         };
-        Prompt.tool_name = tool;
-        Prompt.arguments = args;
-        Prompt.hard_to_undo_call = hard;
-        Prompt.persists = always_comes_back;
-        return self.withTerminalTakeover(perm_dialog.PermissionChoice, &Prompt.run) orelse .deny_once;
+        host.remember(host.ctx, tool, choice);
+        return choice;
     }
 
     pub fn askQuestionsAbi(self: *TuiBackend, arena: std.mem.Allocator, questions: []const sdk.protocol.AskQuestion) ![]const sdk.protocol.Answer {
-        const snap = self.input_ctx.snapshot();
-        const fd = snap.fd;
-        if (!term.isatty(fd)) return error.NotATty;
-        const app = snap.app orelse return error.NotATty;
+        const host = self.input_host orelse return error.NotATty;
+        const snap = self.takeTerminal(host.cwd) orelse return error.NotATty;
+        defer self.releaseTerminal(snap, host.cwd);
         const th = if (self.theme) |t| t.* else theme_mod.dark;
-        terminal_title.setPhase(app.cwd_abs, .action_required);
-        defer terminal_title.setPhase(app.cwd_abs, .working);
-        self.stopInput();
-        self.region.enterExclusiveOverlay(.main);
-        defer {
-            if (snap.alloc) |a| self.startInput(fd, app, a) catch {};
-            self.region.exitExclusiveOverlay();
-        }
         var answers: std.ArrayList(sdk.protocol.Answer) = .empty;
-        try ask_dialog.runAnswers(arena, th, fd, questions, &answers, self.region.cols);
+        try ask_dialog.runAnswers(arena, th, snap.fd, questions, &answers, self.region.cols);
         return try answers.toOwnedSlice(arena);
     }
 
-    pub fn currentApp(self: *TuiBackend) ?*app_mod.App {
-        return self.input_ctx.snapshot().app;
-    }
-
-    pub fn alwaysComesBack(app: *const app_mod.App) bool {
-        const ctx = &app.permission_ctx;
-        return perm_dialog.alwaysComesBack(ctx.always_allow == .settings_file, ctx.match_ctx.home, ctx.match_ctx.project_root, app.project_dir);
-    }
-
-    fn watcherMain(self: *TuiBackend) void {
-        // 入口快照一次:三字段在 watcher 生命周期内 immutable(仅 startInput 写,且仅在无 watcher 时调
-        // ——见 input_ctx 注释)。故入口经 I 锁拷出 (fd, app, alloc) 即够,无需每轮重读(那是为"未来
-        // mid-life swap"加的 speculative 热路径锁,但 swap 的 lifetime 半边本就没解,半截能力不值热路径
-        // 开销 → 退回入口一次,Linus #2)。多 session 真做 swap 时连 lifetime 带 publication 一并设计。
-        const snap = self.input_ctx.snapshot();
-        const app = snap.app orelse return;
+    fn watcherMain(self: *TuiBackend, snap: Keyboard) void {
+        const host = self.input_host orelse return;
+        const control = snap.control orelse return;
         const fd = snap.fd;
-        _ = snap.alloc orelse return;
         var parser = input.KeyParser{}; // 本线程独占,不持锁
         // 草稿归 backend:对话框之后重启的 watcher 接着用同一个 editor(startInput 已建好)。
         const editor = &self.draft.?;
@@ -594,8 +516,8 @@ pub const TuiBackend = struct {
                 } else {
                     // Ctrl+C 走 SIGINT handler,只能置原子标志;标志只在流事件之间被检查,
                     // 卡在 readv 里的读醒不了。这里代它 shutdown 在飞连接(一次)。
-                    self.cancelInFlightIfAborted(app);
-                    if (self.region.pickerOpen()) _ = picker_host.renote(app, &self.region.ui, .of(self.region));
+                    self.cancelInFlightIfAborted(control);
+                    if (self.region.pickerOpen()) _ = host.picker(host.ctx, self.region, .refresh);
                     self.region.tickSpinner();
                 }
                 continue;
@@ -614,7 +536,7 @@ pub const TuiBackend = struct {
                 // 读 stdin 同见 EOF → 走既有 Ctrl+D 退出路径。
                 dead_reads += 1;
                 if (dead_reads >= 8) {
-                    self.interruptCurrentRun(app);
+                    self.interruptCurrentRun(control);
                     return;
                 }
                 continue;
@@ -628,7 +550,7 @@ pub const TuiBackend = struct {
         }
     }
 
-    fn routeKey(self: *TuiBackend, snap: InputCtx.Snapshot, key: input.Key, from_paste: bool, ed: *input.LineEditor, paste: *?ReplyPaste) void {
+    fn routeKey(self: *TuiBackend, snap: Keyboard, key: input.Key, from_paste: bool, ed: *input.LineEditor, paste: *?ReplyPaste) void {
         if (key == .cursor_position and self.region.takeCursorReport(key.cursor_position.row)) return;
         if (paste.*) |*open| {
             if (key != .paste_end) {
@@ -639,29 +561,27 @@ pub const TuiBackend = struct {
             paste.* = null;
             defer pasted.deinit();
             switch (pasted) {
-                .picker => |*line| self.pasteIntoPicker(snap, line.text()),
+                .picker => |*line| self.pasteIntoPicker(line.text()),
                 .draft => |*draft| self.pasteIntoDraft(draft.allocator, ed, draft.text.items),
             }
             return;
         }
-        if (snap.alloc) |allocator| {
-            if (copy_select.handle(allocator, self.region, key) != .not_mine) return;
-        }
+        if (copy_select.handle(snap.alloc, self.region, key) != .not_mine) return;
         if (key == .paste_begin) {
             if (self.region.pickerOpen()) {
                 paste.* = .{ .picker = .{} };
-            } else if (snap.alloc) |allocator| {
-                paste.* = .{ .draft = .{ .allocator = allocator } };
+            } else {
+                paste.* = .{ .draft = .{ .allocator = snap.alloc } };
             }
             return;
         }
         self.handleKey(snap, key, from_paste, ed);
     }
 
-    fn pasteIntoPicker(self: *TuiBackend, snap: InputCtx.Snapshot, text: []const u8) void {
-        if (snap.app == null) return;
+    fn pasteIntoPicker(self: *TuiBackend, text: []const u8) void {
+        const host = self.input_host orelse return;
         if (!self.region.pickerOpen()) return;
-        picker_host.onPaste(&self.region.ui, text, .of(self.region));
+        _ = host.picker(host.ctx, self.region, .{ .paste = text });
         self.region.redrawGen();
     }
 
@@ -672,20 +592,10 @@ pub const TuiBackend = struct {
     }
 
     /// 中断当前推理(Esc / 原始字节 Ctrl+C 共用):置 abort + 真的 shutdown 在飞连接 + 停 agent job。
-    fn interruptCurrentRun(self: *TuiBackend, app: *app_mod.App) void {
-        if (self.run_control) |control| {
-            if (self.input_abort) |ab| ab.abort(.user_ctrl_c);
-            control.abort(control.ctx);
-            self.cancel_sent = true;
-            self.region.cancelRunningAgents();
-            return;
-        }
-        if (self.input_abort) |ab| {
-            ab.abort(.user_ctrl_c);
-            // 标志之外还要真的 shutdown 连接:对端沉默时主线程卡在 readv,标志永远没人看。
-            app.provider().cancel(ab);
-            self.cancel_sent = true;
-        }
+    fn interruptCurrentRun(self: *TuiBackend, control: InputControl) void {
+        if (self.input_abort) |ab| ab.abort(.user_ctrl_c);
+        control.abort(control.ctx);
+        self.cancel_sent = true;
         self.region.cancelRunningAgents();
     }
 
@@ -702,8 +612,9 @@ pub const TuiBackend = struct {
     /// 关键:enter/esc 也经 dispatch 先过一遍 → overlay/help 开着时它们被 dispatch 路由消费
     /// (transcript 期 enter 被 dispatchTranscriptKey 忽略,不会误入队;help 期 esc 只关 help)。
     /// esc 优先级:overlay 开→关 overlay;help 开→关 help;都关→中断(先关弹层再中断)。
-    fn handleKey(self: *TuiBackend, snap: InputCtx.Snapshot, key: input.Key, pasted: bool, ed: *input.LineEditor) void {
-        const app = snap.app orelse return;
+    fn handleKey(self: *TuiBackend, snap: Keyboard, key: input.Key, pasted: bool, ed: *input.LineEditor) void {
+        const host = self.input_host orelse return;
+        const control = snap.control orelse return;
         const eff = self.region.applyGenKey(key, pasted, ed.view(), ed.cursor);
 
         // dispatch 上抛的全局 LoopAction:生成期能执行的(两期共享:cycle_perm_mode/redraw_screen/
@@ -734,10 +645,7 @@ pub const TuiBackend = struct {
                 return;
             },
             .background_main => {
-                // Ctrl+B 生成期:置位转后台请求信号。agent_loop 在下个 turn 边界 load 到 → 返回
-                // .backgrounded;loop.zig 据此深拷贝 conversation 转后台 + reset 前台。watcher 这里
-                // 只 store 信号(对齐 esc 直戳 abort),不碰 conversation/IO(那是主线程 run 返回后的事)。
-                if (self.run_control) |control| control.background(control.ctx) else app.background_request.store(true, .release);
+                control.background(control.ctx);
                 return;
             },
             .open_model_picker => {
@@ -745,20 +653,14 @@ pub const TuiBackend = struct {
                 // picker 画在固定区内,回复继续往 scrollback 走;改动只影响下一轮。
                 // picker 的写者是本线程;agent 线程的帧、合并窗口的定时线程同时在读它。
                 // picker_host 只在内存修改时持 region 锁(Guard),IO 在锁外(§9.2「picker」)。
-                picker_host.open(app, &self.region.ui, .of(self.region));
+                _ = host.picker(host.ctx, self.region, .open);
                 self.region.redrawGen();
                 return;
             },
             .picker_key => {
-                switch (picker_host.onKey(app, &self.region.ui, eff.picker_key, .of(self.region))) {
-                    // Mid-stream the confirmation goes into scrollback through
-                    // the same path streamed text uses, so it survives the
-                    // overlay closing without fighting the region for stdout.
-                    .committed, .cancelled => {
-                        self.region.writeGenText(picker_host.lastNotice(&self.region.ui));
-                        self.region.writeGenText("\n");
-                    },
-                    .ignored, .redraw => {},
+                if (host.picker(host.ctx, self.region, .{ .key = eff.picker_key })) |notice| {
+                    self.region.writeGenText(notice);
+                    self.region.writeGenText("\n");
                 }
                 self.region.redrawGen();
                 return;
@@ -772,7 +674,7 @@ pub const TuiBackend = struct {
                 // enterExclusiveOverlay 持渲染锁(emit 线程阻塞在锁上、不抢 stdout);viewer 自己进/出
                 // alt-screen 独立缓冲(ESC[?1049h/l)全屏画 transcript,退出由终端**自动恢复主缓冲**;
                 // exitExclusiveOverlay 锁内 drawGenRegion 在恢复后的主缓冲上从锚定行重画固定区 + 释放锁。
-                const a = snap.alloc orelse return;
+                const a = snap.alloc;
                 const sz = term.getSize(snap.fd);
                 const rows: usize = if (sz) |s| s.rows else 24;
                 const th = if (self.theme) |t| t.* else theme_mod.dark;
@@ -809,7 +711,7 @@ pub const TuiBackend = struct {
                 return;
             },
             .esc => {
-                self.interruptCurrentRun(app);
+                self.interruptCurrentRun(control);
                 const v = ed.view();
                 const trimmed = std.mem.trim(u8, v, " \t\r\n");
                 if (trimmed.len > 0) {
@@ -823,7 +725,7 @@ pub const TuiBackend = struct {
             },
             .ctrl_c => {
                 ed.clear();
-                self.interruptCurrentRun(app);
+                self.interruptCurrentRun(control);
                 self.region.setGenInput(ed.view(), ed.cursor);
                 self.region.flushGen();
                 return;
@@ -871,7 +773,7 @@ test "a paste during a reply reaches an open picker as one event: no key of it, 
     var editor = input.LineEditor.init(a);
     defer editor.deinit();
     try editor.setLine("queued draft");
-    const snap: InputCtx.Snapshot = .{ .fd = 0, .app = null, .alloc = a };
+    const snap: Keyboard = .{ .fd = 0, .alloc = a };
     var paste: ?ReplyPaste = null;
     defer if (paste) |*open| open.deinit();
 
@@ -901,7 +803,7 @@ test "a paste during a reply with no picker open goes into the draft whole, its 
     var editor = input.LineEditor.init(a);
     defer editor.deinit();
     try editor.setLine("draft: ");
-    const snap: InputCtx.Snapshot = .{ .fd = 0, .app = null, .alloc = a };
+    const snap: Keyboard = .{ .fd = 0, .alloc = a };
     var paste: ?ReplyPaste = null;
     defer if (paste) |*open| open.deinit();
 
@@ -936,7 +838,7 @@ test "a long paste during a reply is held as a placeholder, and the queued messa
     backend.history = &history;
     var editor = input.LineEditor.init(a);
     defer editor.deinit();
-    const snap: InputCtx.Snapshot = .{ .fd = 0, .app = null, .alloc = a };
+    const snap: Keyboard = .{ .fd = 0, .alloc = a };
     var paste: ?ReplyPaste = null;
     defer if (paste) |*open| open.deinit();
 

@@ -144,15 +144,46 @@ test "L2 REPL foreground control: Ctrl+B preserves the old Session on failed rep
     var backend = cc.tui_backend.TuiBackend.init(&region);
     defer backend.deinit();
     const Control = struct {
-        fn background(_: *anyopaque, control: *cc.repl_abi_host.RunControl) !void {
-            const input = control.input();
-            input.background(input.ctx);
+        fn unexpected(_: *anyopaque) void {
+            unreachable;
+        }
+        fn picker(_: *anyopaque, _: *cc.tui_render_region.RenderRegion, _: cc.tui_backend.PickerAction) ?[]const u8 {
+            unreachable;
+        }
+        fn remember(_: *anyopaque, _: []const u8, _: cc.tui_backend.PermissionChoice) void {
+            unreachable;
+        }
+        fn waitForKey(_: *anyopaque, control: *cc.repl_abi_host.RunControl) !void {
+            const until = time.nowMs() + 5000;
+            while (!control.background_requested.load(.acquire)) {
+                if (time.nowMs() >= until) return error.MissedEarlyBackgroundRequest;
+                time.sleepMs(1);
+            }
         }
     };
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    backend.input_host = .{
+        .fd = fds[0],
+        .allocator = a,
+        .cwd = null,
+        .ctx = &fixture,
+        .picker = Control.picker,
+        .persists = false,
+        .remember = Control.remember,
+        .fallback = .{ .ctx = &fixture, .abort = Control.unexpected, .background = Control.unexpected },
+    };
+    region.enterGenerating(&queue);
+    try std.testing.expectEqual(@as(isize, 1), @import("platform").fs.write(fds[1], "\x02"));
     const stopped = try frontend.run(.{ .text = &.{"old prompt"} }, options(), &queue, .{
         .backend = &backend,
-        .start_input = .{ .ctx = &fixture, .start = Control.background },
+        .start_input = .{ .ctx = &fixture, .start = Control.waitForKey },
     });
+    try std.testing.expect(backend.input_thread == null);
+    backend.input_host = null;
+    region.leaveGenerating();
     try std.testing.expectEqual(wire.STOP_BACKGROUNDED, stopped.stop_reason_code);
     const old = frontend.session();
     try std.testing.expectEqual(@as(u64, 1), old.message_count);

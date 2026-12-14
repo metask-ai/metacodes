@@ -217,13 +217,13 @@ pub const Frontend = struct {
         entry.adapter.backend = binding.backend;
         entry.adapter.beginControlledRun(&entry.control, pending);
         defer {
-            if (binding.backend) |backend| {
-                backend.stopInput();
-                backend.run_control = null;
-            }
+            if (binding.backend) |backend| backend.stopInput();
             entry.adapter.backend = null;
         }
-        if (binding.backend) |backend| backend.run_control = entry.control.input();
+        if (binding.backend) |backend| backend.startInput(entry.control.input()) catch |err| {
+            try entry.recoverInputs();
+            return err;
+        };
         if (binding.start_input) |input| input.start(input.ctx, &entry.control) catch |err| {
             if (binding.backend) |backend| backend.stopInput();
             try entry.recoverInputs();

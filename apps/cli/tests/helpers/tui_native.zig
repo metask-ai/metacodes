@@ -33,10 +33,7 @@ fn emit(ctx: *anyopaque, _: SessionId, ev: core.ui_event.CoreEvent) void {
         .context_warning => |w| self.noteContextWarning(w),
         .retry_notice => |r| self.noteRetry(r),
         .environment_fault => |f| self.noteEnvironmentFault(f),
-        .stream_done => {
-            self.endStream();
-            if (self.currentApp()) |app| app.persistTranscript();
-        },
+        .stream_done => self.endStream(),
         .output_segment_end => |e| self.endSegment(e),
         .progress, .session_lifecycle, .agent_lifecycle, .tasks_changed, .config_changed, .ui_request_pending, .ui_request_resolved, .prompt_manifest, .goal_updated, .notification, .file_changes, .output_segment_begin, .thinking_discarded, .input_adopted => {},
         .diag_turn_begin, .diag_turn_end, .diag_model_request, .diag_compact_request, .diag_compact_begin, .diag_compact_end, .diag_tool_stage, .diag_breaker_tripped, .diag_cache_break, .diag_continuation, .context_projection, .policy_decision, .diag_run_end => {},
