@@ -5248,10 +5248,13 @@ pub const App = struct {
         try app.reapplyProviderConfiguration(&store, result.config_revision);
     }
 
-    pub fn reapplyProviderConfigurationAt(app: *App, revision: u64) !void {
-        var store = try provider_config_store.Store.initHome(app.allocator, app.stateRoot());
-        defer store.deinit();
-        try app.reapplyProviderConfiguration(&store, @enumFromInt(revision));
+    pub fn applyProviderRemoval(app: *App, revision: ?u64, default_forgotten: bool) !void {
+        if (revision) |value| {
+            var store = try provider_config_store.Store.initHome(app.allocator, app.stateRoot());
+            defer store.deinit();
+            try app.reapplyProviderConfiguration(&store, @enumFromInt(value));
+        }
+        if (default_forgotten) (try app.providerHost()).kernel.forgetGlobalSelection();
     }
 
     /// True when the session's committed route belongs to `id`.

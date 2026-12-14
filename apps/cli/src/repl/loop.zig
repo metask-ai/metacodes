@@ -1992,17 +1992,15 @@ fn slashCatalog(arena: std.mem.Allocator, app: *const app_mod.App) complete.Slas
         }
         entries.appendAssumeCapacity(entry);
     }
-    appendProviderRows(arena, &entries, app);
+    appendProviderRows(arena, &entries);
     return .{ .entries = entries.items };
 }
 
 /// `/login <provider>` for each provider `/login` signs in to, and `/logout
 /// <provider>` for each with a key stored here, as rows of their own, so
 /// typing `/login` shows what can follow it (`SlashCmd.arg_of`). Providers
-/// that sign in on their own site (OpenRouter) come first. Without a provider
-/// host yet there are none: `/login`'s own row still names `<provider>`.
-fn appendProviderRows(arena: std.mem.Allocator, entries: *std.ArrayList(complete.SlashCmd), app: *const app_mod.App) void {
-    if (app.provider_host == null) return;
+/// that sign in on their own site (OpenRouter) come first.
+fn appendProviderRows(arena: std.mem.Allocator, entries: *std.ArrayList(complete.SlashCmd)) void {
     var signed = sign_in.read(arena) orelse return;
     defer signed.deinit();
     const status = signed.status;
@@ -2230,9 +2228,6 @@ fn readLineRaw(
     // 本次读取是一个输入阶段(#330):上一阶段打开的 agent 列表/help/slash 高亮已随它结束,
     // 停在 list 态的 agent 切换器吞掉新提示输入(#298)的那类泄漏无从发生。catalog 借用上面的
     // arena,读取结束时随阶段 payload 一起消失(下方 defer 在 arena 释放之前跑)。
-    // The menu's `/login <provider>` rows read the provider host, which a
-    // session with no model may not have built yet.
-    _ = app.providerHost() catch null;
     region.beginInput(slashCatalog(slash_arena.allocator(), app));
     resize_wake.discard();
     resize_wake.install();
@@ -3093,9 +3088,6 @@ fn printEffortChoices(levels: std.EnumSet(types_mod.ReasoningEffort)) void {
 pub fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
     const pending_effort = app.models_picker_chosen_effort;
     app.models_picker_chosen_effort = .none;
-    const candidates = try model_command.collectCandidates(allocator, app.config.provider_kind, app.api_client.catalog.entries.items);
-    defer allocator.free(candidates);
-
     switch (model_command.parseQuery(rest)) {
         .help => {
             printModelHelp();
@@ -3154,7 +3146,7 @@ pub fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
                 // legitimate, so the historical path still applies.
                 .not_in_catalog => {},
             }
-            _ = try switchModel(app, allocator, candidates, resolved, pending_effort);
+            _ = try switchModel(app, allocator, resolved, pending_effort);
             return;
         },
     }
@@ -4174,6 +4166,17 @@ fn waitForLogin(gpa: std.mem.Allocator, login: kernel_auth.Login) !sign_in.Polle
     }
 }
 
+pub fn removeFromSession(app: *app_mod.App, id: picker_mod.Slug) !providers_cli.Removal {
+    var arena = std.heap.ArenaAllocator.init(app.allocator);
+    defer arena.deinit();
+    const removed = try providers_cli.removeDefinition(arena.allocator(), id.slice()) orelse {
+        try app.removeProviderSettings(id);
+        return .{ .settings = true };
+    };
+    try app.applyProviderRemoval(removed.config_revision, removed.default_forgotten);
+    return removed;
+}
+
 fn handleProviders(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
     if (std.mem.eql(u8, rest, "refresh")) {
         if (app.hasOpenRouterKey()) cmd_output.print("{s}Downloading OpenRouter's model list…{s}\n", .{ session_theme.theme.dim, session_theme.theme.reset });
@@ -4236,7 +4239,7 @@ fn handleProviders(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
         }
         if (std.mem.eql(u8, verb, "remove")) {
             const in_use = app.isRoutedThrough(id);
-            const removed = providers_cli.removeFromSession(app, id) catch |err| {
+            const removed = removeFromSession(app, id) catch |err| {
                 cmd_output.print("\x1b[31mcould not remove '{s}': {s}\x1b[0m\n", .{ target, @errorName(err) });
                 return;
             };
@@ -4338,11 +4341,12 @@ fn reasoningOptionCount(app: *const app_mod.App) usize {
 fn switchModel(
     app: *app_mod.App,
     allocator: std.mem.Allocator,
-    candidates: []const model_command.Candidate,
     model: []const u8,
     pending_effort: app_mod.ModelsPickerEffort,
 ) !bool {
-    if (!model_command.canUseInCurrentProvider(app.config.provider_kind, candidates, model)) {
+    var svc = session_service.SessionService.init(app);
+    const o = svc.setResolvedModel(allocator, model) catch |err| {
+        if (err == error.OutOfMemory) return err;
         if (model_command.providerForModel(model)) |p| {
             cmd_output.print(
                 "\x1b[31mrefused: {s} belongs to provider {s}, but this session is {s}\x1b[0m\n",
@@ -4353,12 +4357,8 @@ fn switchModel(
         }
         cmd_output.print("Start a new session with --model <id> to switch provider families.\n", .{});
         return false;
-    }
+    };
 
-    // U11:切换+持久化经 SessionService.setModel(canonical;含别名解析与 provider 守卫
-    // 的第二道校验),丰富的拒绝文案留上方 TUI 渲染。
-    var svc = session_service.SessionService.init(app);
-    const o = svc.setModel(allocator, model);
     if (!o.ok) {
         const why = switch (o.data) {
             .err_name => |e| e,

@@ -126,10 +126,11 @@ pub const SessionService = struct {
     /// `/model <id>`: switch the session's model and save it as the login's
     /// selected model, so the next session starts on it.
     pub fn setModel(self: *SessionService, alloc: std.mem.Allocator, model_id: []const u8) CommandOutcome {
-        const resolved = switch (self.resolveModel(alloc, model_id)) {
-            .model => |m| m,
-            .refused => |outcome| return outcome,
-        };
+        return self.setResolvedModel(alloc, model_command.resolveTier(self.app.activeModelTiers(), model_id)) catch |err| modelRefusal(err);
+    }
+
+    pub fn setResolvedModel(self: *SessionService, alloc: std.mem.Allocator, resolved: []const u8) ModelError!CommandOutcome {
+        try self.checkModel(alloc, resolved);
         const model_changed = !std.mem.eql(u8, resolved, self.app.activeModel());
         self.app.switchModel(resolved) catch |e| {
             return .{ .kind = .err, .ok = false, .data = .{ .err_name = @errorName(e) } };
@@ -149,10 +150,8 @@ pub const SessionService = struct {
     /// emitted so whoever sent the message can see what the turn runs on.
     /// On a refusal or a failed switch nothing has changed.
     pub fn setTurnModel(self: *SessionService, alloc: std.mem.Allocator, model_id: []const u8) CommandOutcome {
-        const resolved = switch (self.resolveModel(alloc, model_id)) {
-            .model => |m| m,
-            .refused => |outcome| return outcome,
-        };
+        const resolved = model_command.resolveTier(self.app.activeModelTiers(), model_id);
+        self.checkModel(alloc, resolved) catch |err| return modelRefusal(err);
         if (std.mem.eql(u8, resolved, self.app.activeModel())) {
             self.app.announceModel();
         } else {
@@ -164,28 +163,26 @@ pub const SessionService = struct {
         return .{ .kind = .model_changed, .ok = true, .data = .{ .model = self.app.activeModel() } };
     }
 
-    const ModelResolution = union(enum) {
-        /// Borrowed from the caller's `model_id` or the App's tier table.
-        model: []const u8,
-        refused: CommandOutcome,
-    };
+    const ModelError = error{ OutOfMemory, ModelUnavailable };
 
-    /// Tier/alias resolution, then the provider guard. Changes nothing.
-    fn resolveModel(self: *SessionService, alloc: std.mem.Allocator, model_id: []const u8) ModelResolution {
-        // U11:档位/别名解析先于守卫——对齐 loop.zig /model use 路径。档位名
-        // (low/mid/high;兼容 haiku/sonnet/opus)查当前 provider 档位表;未配置时
-        // 按字面交给 provider 守卫拒绝(明确报错,不静默映射硬编码 ID,不无声 no-op)。
-        const resolved = model_command.resolveTier(self.app.activeModelTiers(), model_id);
-        // provider 守卫(对齐 loop.zig 旧 /model；顺带修 web /model 之前漏守卫)：收集当前
-        // provider 的候选，拒绝跨 provider 的 model。候选 slice owned,元素借 catalog。
-        const candidates = model_command.collectCandidates(alloc, self.app.config.provider_kind, self.app.api_client.catalog.entries.items) catch {
-            return .{ .refused = .{ .kind = .err, .ok = false, .data = .{ .text = "model catalog unavailable" } } };
+    fn modelRefusal(err: ModelError) CommandOutcome {
+        const reason = switch (err) {
+            error.OutOfMemory => "model catalog unavailable",
+            error.ModelUnavailable => model_command.unavailable_reason,
         };
+        return .{ .kind = .err, .ok = false, .data = .{ .text = reason } };
+    }
+
+    fn checkModel(self: *SessionService, alloc: std.mem.Allocator, model: []const u8) ModelError!void {
+        const provider: @import("agentcore-sdk").ProviderKind = switch (self.app.config.provider_kind) {
+            .anthropic => .anthropic,
+            .openai => .openai,
+            .gemini => .gemini,
+            .bedrock => .bedrock,
+        };
+        const candidates = try model_command.collectCandidates(alloc, provider, self.app.api_client.catalog.entries.items);
         defer alloc.free(candidates);
-        if (!model_command.canUseInCurrentProvider(self.app.config.provider_kind, candidates, resolved)) {
-            return .{ .refused = .{ .kind = .err, .ok = false, .data = .{ .text = model_command.unavailable_reason } } };
-        }
-        return .{ .model = resolved };
+        if (!model_command.canUseInCurrentProvider(provider, candidates, model)) return error.ModelUnavailable;
     }
 
     /// `/mode <name>`:按名设权限模式(U11 新增;TUI 此前只有 Shift+Tab 轮换,web 只有
