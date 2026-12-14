@@ -1,3 +1,6 @@
+pub const PermissionMode = @import("../util/permission_mode.zig").PermissionMode;
+pub const ReasoningEffort = @import("../util/reasoning_effort.zig").ReasoningEffort;
+
 pub const AskQuestion = struct {
     question: []const u8,
     header: []const u8,

@@ -1,17 +1,3 @@
-//! journal 行:本宿主写进 journal 的每一行都是 core/protocol/wire.zig 的 v1 行(带 "v" 与
-//! "type"),与 SessionHost 及任何进程外 Host 收到的同一语法(doc/WIRE_PROTOCOL.md):
-//!   {"v":1,"type":"<CoreEvent tag>","run_id":N,"data":...}         — Run 内 emit
-//!   {"v":1,"type":"<CoreEvent tag>","data":...}                    — Run 外 emit
-//!   {"v":1,"type":"<HostEvent tag>","data":{...}}                  — journalHost(driver 的
-//!                                                                    user_message/run_done/
-//!                                                                    command_result/message_rejected)
-//!   {"v":1,"type":"ui_request","id":N,"kind":"...","request":{...}} — requester 发起
-//!   {"v":1,"type":"ui_request_closed","id":N,"outcome":"answered"|"cancelled"}
-//!                                                                  — 回答/中断(重放时关对话框)
-//! Run 编号从已恢复下界与本地计数之后接续,driver 在 Run 开始时 beginRun(随即写 user_message),
-//! endRun 写 run_done;其间 emit 的内核事件都带这个 run_id。本宿主不收 trace ID,故无 trace_id。
-//! 浏览器回填的 JSON 由 wire.parseResponse 解析。
-//!
 //! UI request ids are never reused, across the daemon's restarts and across
 //! a session destroyed and restored (`nextRequestId`). `respond` matches an
 //! answer by id alone, so an answer to an earlier process's request, delivered
@@ -25,18 +11,15 @@
 
 const std = @import("std");
 const sdk = @import("agentcore-sdk");
-const model_error = @import("metacodes-internal").api.model_error;
+const model_error = @import("metacodes-base").api.model_error;
 const sync = @import("platform").sync;
-const ui_event = @import("metacodes-internal").core.protocol.ui_event;
 const abort_mod = @import("metacodes-base").util.abort;
 const usage_mod = @import("metacodes-base").util.usage;
 const journal_mod = @import("metacodes-base").util.event_journal;
 const log = @import("metacodes-base").util.log;
 const util_time = @import("metacodes-base").util.time;
 const wire = @import("metacodes-base").wire_v1;
-const event_wire = @import("metacodes-internal").core.protocol.wire;
 
-const CoreEvent = ui_event.CoreEvent;
 const UiRequest = wire.UiRequest;
 const UiResponse = wire.UiResponse;
 pub const RequestOutcome = enum { answered, unrenderable };
@@ -66,8 +49,8 @@ fn nextRequestId() u64 {
     }
 }
 
-fn modelErrorView(failure: sdk.protocol.ModelError) model_error.Detail.View {
-    const View = model_error.Detail.View;
+fn modelErrorView(failure: sdk.protocol.ModelError) model_error.View {
+    const View = model_error.View;
     return .{
         .category = std.meta.stringToEnum(@FieldType(View, "category"), @tagName(failure.category)) orelse .unknown,
         .code = failure.code,
@@ -209,35 +192,29 @@ pub const WebBackend = struct {
         const run_id = self.current_run.load(.acquire);
         std.debug.assert(run_id != 0);
         defer self.current_run.store(0, .release);
-        var done = event_wire.HostEvent{ .run_done = .{
+        var done = wire.HostEvent{ .run_done = .{
             .run_id = run_id,
             .stop_reason = end.stop_reason,
             .error_name = end.error_name,
             .model_error = if (end.model_error) |failure| modelErrorView(failure) else null,
         } };
-        if (self.appendLine(event_wire.writeHostEvent(self.allocator, done))) return;
+        if (self.appendLine(wire.writeHostEvent(self.allocator, done))) return;
         // The notification matters more than its detail.
         done.run_done.model_error = null;
-        if (!self.appendLine(event_wire.writeHostEvent(self.allocator, done)))
+        if (!self.appendLine(wire.writeHostEvent(self.allocator, done)))
             log.warn("web", "dropped run_done of run {d} (serialize OOM)", .{run_id});
     }
 
     /// Journals a host event (`user_message`, `command_result`,
     /// `message_rejected`; `run_done` goes through `endRun`).
-    pub fn journalHost(self: *WebBackend, event: event_wire.HostEvent) void {
-        if (!self.appendLine(event_wire.writeHostEvent(self.allocator, event)))
+    pub fn journalHost(self: *WebBackend, event: wire.HostEvent) void {
+        if (!self.appendLine(wire.writeHostEvent(self.allocator, event)))
             log.warn("web", "dropped host event .{s} (serialize OOM)", .{@tagName(event)});
     }
 
-    /// Journals a kernel event: with the Run's `run_id` while one is in
-    /// progress, without one between Runs. Any thread.
-    pub fn journalEvent(self: *WebBackend, ev: CoreEvent) void {
+    pub fn journalEvent(self: *WebBackend, ev: wire.JournalEvent) void {
         const run_id = self.current_run.load(.acquire);
-        // borrow slice 契约:序列化即拷贝,返回前完成消费。
-        const line = if (run_id != 0)
-            event_wire.writeRunEvent(self.allocator, .{ .run_id = run_id }, ev)
-        else
-            event_wire.writeEvent(self.allocator, ev);
+        const line = wire.writeJournalEvent(self.allocator, if (run_id == 0) null else .{ .run_id = run_id }, ev);
         if (!self.appendLine(line)) log.warn("web", "dropped CoreEvent .{s} (serialize OOM)", .{@tagName(ev)});
     }
 

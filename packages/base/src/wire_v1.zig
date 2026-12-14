@@ -11,7 +11,98 @@ pub const UiResponse = ui_request.UiResponse;
 pub const Unanswered = ui_request.Unanswered;
 pub const EventTag = ui_request.EventTag;
 
+const event_types = @import("wire_v1/events.zig");
+const typed_submission = @import("wire_v1/typed_submission.zig");
+pub const Attribute = typed_submission.Attribute;
+pub const writeAttributes = typed_submission.writeAttributes;
+
+pub const RunContext = event_types.RunContext;
+pub const HostEvent = event_types.HostEvent;
+pub const UserMessage = event_types.UserMessage;
+pub const ConfigChange = event_types.ConfigChange;
+pub const Route = event_types.Route;
+pub const ConfigEventSink = event_types.ConfigEventSink;
+pub const SessionLifecycle = event_types.SessionLifecycle;
+pub const JournalEvent = event_types.JournalEvent;
+
 pub const SCHEMA_VERSION: u32 = 1;
+
+pub fn beginEvent(json: *std.json.Stringify, context: ?RunContext, tag: []const u8) std.json.Stringify.Error!void {
+    try json.beginObject();
+    try json.objectField("v");
+    try json.write(SCHEMA_VERSION);
+    try json.objectField("type");
+    try json.write(tag);
+    if (context) |run| {
+        try json.objectField("run_id");
+        try json.write(run.run_id);
+        if (run.trace_id) |trace_id| {
+            try json.objectField("trace_id");
+            try json.write(trace_id);
+        }
+    }
+    try json.objectField("data");
+}
+
+/// One HostEvent as a wire line, caller-owned.
+pub fn writeHostEvent(allocator: std.mem.Allocator, event: HostEvent) error{OutOfMemory}![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var json: std.json.Stringify = .{ .writer = &out.writer };
+    writeHostEventTo(&json, event) catch return error.OutOfMemory;
+    return finishLine(allocator, &out);
+}
+
+fn writeHostEventTo(json: *std.json.Stringify, event: HostEvent) std.json.Stringify.Error!void {
+    try beginEvent(json, null, @tagName(event));
+    switch (event) {
+        .user_message => |message| try writeUserMessage(json, message),
+        inline else => |payload| try json.write(payload),
+    }
+    try json.endObject();
+}
+
+fn writeUserMessage(json: *std.json.Stringify, message: UserMessage) std.json.Stringify.Error!void {
+    try json.beginObject();
+    try json.objectField("run_id");
+    try json.write(message.run_id);
+    try json.objectField("trace_id");
+    try json.write(message.trace_id);
+    try json.objectField("text");
+    try json.write(message.text);
+    try json.objectField("replaces");
+    try json.write(message.replaces);
+    if (message.source) |source| {
+        try json.objectField("source");
+        try json.write(source);
+    }
+    if (message.kind) |kind| {
+        try json.objectField("kind");
+        try json.write(kind);
+    }
+    if (message.idempotency_key) |key| {
+        try json.objectField("idempotency_key");
+        try json.write(key);
+    }
+    if (message.attributes.len != 0) {
+        try json.objectField("attributes");
+        try typed_submission.writeAttributes(json, message.attributes);
+    }
+    try json.endObject();
+}
+
+pub fn writeJournalEvent(allocator: std.mem.Allocator, context: ?RunContext, event: JournalEvent) error{OutOfMemory}![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var json: std.json.Stringify = .{ .writer = &out.writer };
+    beginEvent(&json, context, @tagName(event)) catch return error.OutOfMemory;
+    switch (event) {
+        .stream_done => json.write(null) catch return error.OutOfMemory,
+        inline else => |payload| json.write(payload) catch return error.OutOfMemory,
+    }
+    json.endObject() catch return error.OutOfMemory;
+    return finishLine(allocator, &out);
+}
 
 /// How a UI request ended, as `ui_request_closed.outcome` reports it.
 pub const RequestClosed = enum {

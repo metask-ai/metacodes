@@ -27,11 +27,7 @@ pub const max_attribute_name_bytes: usize = 64;
 pub const max_attribute_value_bytes: usize = 4096;
 pub const max_template_bytes: usize = 64 * 1024;
 
-/// One structured attribute. Names are unique within a submission.
-pub const Attribute = struct {
-    name: []const u8,
-    value: []const u8,
-};
+pub const Attribute = @import("metacodes-base").wire_v1.Attribute;
 
 /// A submission's typed fields, borrowed.
 pub const Fields = struct {
@@ -182,16 +178,7 @@ pub fn dupeAttributes(allocator: std.mem.Allocator, attributes: []const Attribut
     return copy;
 }
 
-/// The attributes as one JSON object, in submission order: what
-/// `{{attributes}}` renders and what `user_message` echoes.
-pub fn writeAttributes(json: *std.json.Stringify, attributes: []const Attribute) std.json.Stringify.Error!void {
-    try json.beginObject();
-    for (attributes) |attribute| {
-        try json.objectField(attribute.name);
-        try json.write(attribute.value);
-    }
-    try json.endObject();
-}
+pub const writeAttributes = @import("metacodes-base").wire_v1.writeAttributes;
 
 // ── Submission templates ─────────────────────────────────────────────────
 

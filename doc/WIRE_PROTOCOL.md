@@ -4,11 +4,14 @@ Status: implemented contract. Normative for every Host that carries a Session
 across a process or network boundary: the bundled `--web`/`serve` HTTP
 surface (`apps/cli/src/web/`), `SessionHost` behind an embedder's transport
 (`packages/session/src/core/session_host.zig`), and any Host in another language. The
-shared UI request, answer and capability codecs are in
-`packages/base/src/wire_v1.zig`. Routing by declared capabilities is in
+shared UI request, answer, capability and host event codecs are in
+`packages/base/src/wire_v1.zig`. Web and daemon hosts also use its
+`writeJournalEvent` for local configuration and session lifecycle changes.
+For AgentCore callbacks they frame the original event JSON with
+`apps/cli/src/wire_line.zig`. Routing by declared capabilities is in
 `packages/base/src/wire_v1/capabilities.zig`. The kernel's
-`packages/coding/src/core/protocol/wire.zig` exposes the same codecs and
-encodes native core and host events. Conformance
+`packages/coding/src/core/protocol/wire.zig` re-exports the host event
+writer and encodes native core events. Conformance
 vectors: `tests/fixtures/wire/v1`. Evidence that a declaration changes what a
 frontend is asked: `apps/cli/tests/component/frontend_capabilities_test.zig` (HTTP
 surface), `tests/component/frontend_capabilities_test.zig` (`SessionHost`) and `tests/e2e/frontend_capabilities_e2e.py` (the

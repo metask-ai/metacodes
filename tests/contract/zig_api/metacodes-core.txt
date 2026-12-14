@@ -13140,7 +13140,7 @@ metacodes-core.protocol.wire.RunContext.run_id: u64
 metacodes-core.protocol.wire.RunContext.trace_id: ?[]const u8 = null
 metacodes-core.protocol.wire.HostEvent: union(enum)
 metacodes-core.protocol.wire.HostEvent.user_message: UserMessage
-metacodes-core.protocol.wire.HostEvent.run_done: struct { run_id: u64, trace_id: ?[]const u8 = null, stop_reason: ?[]const u8 = null, error_name: ?[]const u8 = null, model_error: ?@import("model_error.zig").Detail.View = null }
+metacodes-core.protocol.wire.HostEvent.run_done: struct { run_id: u64, trace_id: ?[]const u8 = null, stop_reason: ?[]const u8 = null, error_name: ?[]const u8 = null, model_error: ?@import("model_error.zig").View = null }
 metacodes-core.protocol.wire.HostEvent.command_result: struct { command: []const u8, ok: bool, error_name: ?[]const u8 = null, message: ?[]const u8 = null }
 metacodes-core.protocol.wire.HostEvent.message_rejected: struct { message: []const u8, text: []const u8, model: ?[]const u8 = null, permission_mode: ?[]const u8 = null }
 metacodes-core.protocol.wire.HostEvent.session_poisoned: struct { error_name: []const u8, dropped: usize }

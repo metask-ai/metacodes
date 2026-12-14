@@ -16,7 +16,8 @@
 
 const std = @import("std");
 const app_mod = @import("metacodes-runner").app_root;
-const types = @import("metacodes-internal").types;
+const PermissionMode = @import("metacodes-base").util.permission_mode.PermissionMode;
+const ReasoningEffort = @import("metacodes-base").util.reasoning_effort.ReasoningEffort;
 const model_command = @import("repl/model_command.zig");
 const theme_mod = @import("repl/tui/theme.zig");
 const session_theme = @import("repl/tui/session_theme.zig");
@@ -48,7 +49,7 @@ pub const CommandOutcome = struct {
     pub const Data = union(enum) {
         none,
         model: []const u8, // 新 model（借 app.activeModel()）
-        mode: types.PermissionMode,
+        mode: PermissionMode,
         compact: app_mod.App.CompactResult,
         dir: []const u8, // 新增目录
         theme: struct { variant: theme_mod.Variant, persisted: bool },
@@ -103,7 +104,7 @@ pub const SessionService = struct {
         if (eql(u8, verb, "effort")) {
             if (args.len == 0) return .{ .kind = .unhandled, .ok = true }; // 无参=展示当前→caller
             if (std.ascii.eqlIgnoreCase(args, "default")) return self.clearReasoningEffort();
-            const effort = types.ReasoningEffort.parse(args) orelse {
+            const effort = ReasoningEffort.parse(args) orelse {
                 return .{ .kind = .err, .ok = false, .data = .{ .text = "invalid effort (none|minimal|low|medium|high|xhigh|max|default)" } };
             };
             return self.setReasoningEffort(effort);
@@ -202,14 +203,14 @@ pub const SessionService = struct {
     /// set. Changes nothing. Every mode switch on every surface goes through
     /// `setPermMode`, which asks this first; the web/daemon message asks it before
     /// applying anything else (web/session.zig startAbiSubmission).
-    pub fn checkPermMode(self: *SessionService, mode: types.PermissionMode) ?CommandOutcome {
+    pub fn checkPermMode(self: *SessionService, mode: PermissionMode) ?CommandOutcome {
         const reason = self.app.permissionModeRefusal(mode) orelse return null;
         return .{ .kind = .err, .ok = false, .data = .{ .text = reason } };
     }
 
     /// Set the permission mode; a mode the settings disable is refused and
     /// nothing changes (no config_changed).
-    pub fn setPermMode(self: *SessionService, mode: types.PermissionMode) CommandOutcome {
+    pub fn setPermMode(self: *SessionService, mode: PermissionMode) CommandOutcome {
         if (self.checkPermMode(mode)) |refusal| return refusal;
         self.app.setPermMode(mode);
         return .{ .kind = .mode_changed, .ok = true, .data = .{ .mode = self.app.permMode() } };
@@ -232,7 +233,7 @@ pub const SessionService = struct {
         return .{ .kind = .reasoning_changed, .ok = true, .data = .{ .text = "default" } };
     }
 
-    pub fn setReasoningEffort(self: *SessionService, effort: types.ReasoningEffort) CommandOutcome {
+    pub fn setReasoningEffort(self: *SessionService, effort: ReasoningEffort) CommandOutcome {
         if (self.app.routeReasoningLevels()) |levels| {
             if (levels.count() == 0) return .{ .kind = .err, .ok = false, .data = .{ .text = "the current model takes no reasoning level to choose" } };
             if (!levels.contains(effort)) return .{ .kind = .err, .ok = false, .data = .{ .text = "the current model does not take this reasoning level" } };

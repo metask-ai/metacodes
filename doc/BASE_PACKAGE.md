@@ -35,6 +35,15 @@ mod.addImport("platform", base.module("platform"));
 `metacodes-base` re-exports `platform` as `@import("metacodes-base").platform`,
 and both imports are the same module, so their types are the same types.
 
+Web and daemon hosts use `wire_v1.writeHostEvent` for messages, command
+results and the end of a run. They use `wire_v1.writeJournalEvent` with
+an optional run context for local updates. A session opening or closing
+has no run context. Both writers borrow their arguments for the call and
+return a caller-owned [wire v1](WIRE_PROTOCOL.md) line. The shared
+`api.model_error.View` borrows the display fields of a model error. The
+caller supplies already redacted strings and keeps them alive until the
+writer returns.
+
 The host can use `metacodes-base.evaluation` to record a scored run. The
 interactive CLI passes SDK events directly to `Recorder.record`. The Zig
 backend in `packages/coding` uses the same projection for native events and
