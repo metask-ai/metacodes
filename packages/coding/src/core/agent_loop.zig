@@ -3624,10 +3624,7 @@ const TurnDriver = struct {
                     else => |e| {
                         if (model_error.failureRejectsImage()) {
                             const dropped = result_projection.dropUndeliveredImages(conversation);
-                            if (dropped > 0) {
-                                log.warn("agent", "provider rejected an image turn={d}: removed {d} unaccepted image(s) from history, resending", .{ turns + 1, dropped });
-                                continue :request_recovery;
-                            }
+                            log.warn("agent", "provider rejected an image turn={d}: removed {d} unaccepted image(s) from history", .{ turns + 1, dropped });
                         }
                         log.err("agent", "sendMessageStream failed turn={d}: {s}", .{ turns + 1, @errorName(e) });
                         model_error.noteRequestError(e);

@@ -11134,6 +11134,13 @@ test "L2 Revision 21 a remote that rejects a declared image is a provider error 
     try std.testing.expect(server.requestCount() >= 1);
     const body = (server.lastRequest() orelse return error.MissingRequest).body();
     try std.testing.expect(std.mem.indexOf(u8, body, ISSUE_273_IMAGE) != null);
+
+    const text_only = [_]wire.RunInputPartV1{sdk.textPart("answer in text")};
+    try std.testing.expectEqual(wire.STATUS_OK, submitMultimodal(&fixture, 2, &text_only, &result));
+    const next_body = (server.lastRequest() orelse return error.MissingRequest).body();
+    try std.testing.expect(std.mem.indexOf(u8, next_body, "answer in text") != null);
+    try std.testing.expect(std.mem.indexOf(u8, next_body, ISSUE_273_IMAGE) == null);
+    try std.testing.expect(std.mem.indexOf(u8, next_body, "the model provider rejected this image") != null);
 }
 
 test "L2 Revision 21 MiniMax-M3 takes images over the OpenAI Chat Completions route without a declaration (issue #273)" {

@@ -461,7 +461,7 @@ test "L2 ⑰: 第二次请求被 4xx 拒绝时 tool_result 保持未送达——
     try std.testing.expect(items[2].blocks[0] == .tool_result and !items[2].delivered);
 }
 
-test "L2: a provider 400 rejecting a tool image drops that image from history; the request is resent and later text-only runs carry no image (#1453)" {
+test "L2: a provider 400 rejecting a tool image ends the Run and drops that image from history, so a later text-only Run carries no image (#1453)" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -480,8 +480,8 @@ test "L2: a provider 400 rejecting a tool image drops that image from history; t
     defer a.free(tool_sse);
     const rejection = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"The request failed because the image format is not supported by the API.\"}}";
     var srv = try harness.MockServer.startHttpCassette(
-        &[_][]const u8{ tool_sse, rejection, ANTHROPIC_OK_SSE },
-        &[_][]const u8{ "HTTP/1.1 200 OK", "HTTP/1.1 400 Bad Request", "HTTP/1.1 200 OK" },
+        &[_][]const u8{ tool_sse, rejection },
+        &[_][]const u8{ "HTTP/1.1 200 OK", "HTTP/1.1 400 Bad Request" },
     );
     defer srv.stop();
     const url = try srv.urlOwned(a);
@@ -508,13 +508,9 @@ test "L2: a provider 400 rejecting a tool image drops that image from history; t
         .auto_compact_threshold = std.math.maxInt(usize),
     };
     const first = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, opts, &be, a);
-    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, first.stop_reason);
-    try std.testing.expectEqual(@as(usize, 3), srv.requestCount());
+    try std.testing.expectEqual(cc.agent_loop.StopReason.api_error, first.stop_reason);
+    try std.testing.expectEqual(@as(usize, 2), srv.requestCount());
     try std.testing.expect(std.mem.indexOf(u8, srv.requestAt(1).?.body(), RED_PIXEL_PNG_B64) != null);
-    const resent = srv.requestAt(2).?.body();
-    try std.testing.expect(std.mem.indexOf(u8, resent, RED_PIXEL_PNG_B64) == null);
-    try std.testing.expect(std.mem.indexOf(u8, resent, "\"tool_use_id\":\"tu_read\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, resent, "the model provider rejected this image") != null);
     const tr = conv.messages.items[2].blocks[0].tool_result;
     try std.testing.expectEqualStrings("tu_read", tr.tool_use_id);
     try std.testing.expectEqualStrings(cc.result_projection.REJECTED_IMAGE_STUB, tr.content);
@@ -532,6 +528,8 @@ test "L2: a provider 400 rejecting a tool image drops that image from history; t
     try std.testing.expect(std.mem.indexOf(u8, text_only, RED_PIXEL_PNG_B64) == null);
     try std.testing.expect(std.mem.indexOf(u8, text_only, "\"type\":\"image\"") == null);
     try std.testing.expect(std.mem.indexOf(u8, text_only, "describe the plan in text") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_only, "\"tool_use_id\":\"tu_read\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text_only, "the model provider rejected this image") != null);
 }
 
 test "L2 ⑱: 非 vision 网关模型(glm-5.2)Read 图片被执行期门控——wire 上是 capability_unsupported 错误(非占位/非图片),transcript 无 base64,错误结果照常送达" {

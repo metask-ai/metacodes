@@ -21,10 +21,10 @@ empty `### Migration`.
   PNG, JPEG, GIF or WebP image, under the media type the bytes show; any
   other file with an image extension is a recoverable `invalid_args` tool
   error (#1452). When the provider rejects a request with HTTP 400 and a
-  message about an image, the images in the active history that no accepted
-  request had carried are replaced with a short text notice and the request
-  is sent once more, so a later text-only Run in the same Session no longer
-  fails on the same image (#1453).
+  message about an image, the Run still ends with `STOP_API_ERROR`, and the
+  images in the active history that no accepted request had carried are
+  replaced with a short text notice, so a later text-only Run in the same
+  Session no longer fails on the same image (#1453).
 
 ## 0.22.0 — 2026-12-13
 
