@@ -73,7 +73,6 @@ const tui_handoff = @import("tui_handoff.zig");
 const host_shutdown = @import("host_shutdown.zig");
 pub const permission_names = @import("permission_names.zig");
 const kernel_auth = @import("kernel_auth.zig");
-const key_sign_in = @import("metacodes-runner").key_sign_in;
 
 const VERSION = @import("metacodes-base").version.semver;
 
@@ -1708,10 +1707,18 @@ fn runProviderKeyGrantLogin(allocator: std.mem.Allocator, io: std.Io, state_dir:
     sign_in.writeAfterSignIn(&description.interface, provider.label, site.origin, meta, previous, meta.manage_url) catch {};
     description.interface.flush() catch {};
     std.debug.print("The key is stored in {s}.\n", .{if (stored) |key| key.path else "the state root"});
-    if (stored != null) key_sign_in.keepOpenRouterListing(allocator, io, state_dir, provider.id);
+    if (stored != null) reportSignedInModels(allocator, io, state_dir, provider.id);
     _ = warnShadowed(allocator, state_dir, provider.id);
     std.debug.print("No secret was printed.\n", .{});
     return 0;
+}
+
+fn reportSignedInModels(allocator: std.mem.Allocator, io: std.Io, state_dir: []const u8, provider_id: []const u8) void {
+    const count = configuration.refreshSignedInModels(allocator, io, state_dir, provider_id) catch |err| {
+        std.debug.print("warning: OpenRouter's model list could not be fetched ({s}); `/providers refresh` fetches it again\n", .{@errorName(err)});
+        return;
+    } orelse return;
+    std.debug.print("{d} OpenRouter models take tools; /model lists them.\n", .{count});
 }
 
 const key_buffer_len = 512;
@@ -1894,7 +1901,7 @@ fn runProviderKeyLogin(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
                 sign_in.writeAfterSignIn(&description.interface, provider.label, site.origin, meta, null, null) catch {};
                 description.interface.flush() catch {};
             }
-            if (request.check) key_sign_in.keepOpenRouterListing(allocator, io, state_dir, provider.id);
+            if (request.check) reportSignedInModels(allocator, io, state_dir, provider.id);
         }
     }
     // A key variable for this provider in the shell or in `.env` is read

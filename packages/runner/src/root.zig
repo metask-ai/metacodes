@@ -2,7 +2,6 @@ const std = @import("std");
 
 pub const app_root = @import("app.zig");
 pub const app = struct {
-    pub const aliases = @import("app/aliases.zig");
     pub const mcp_hotplug = @import("app/mcp_hotplug.zig");
     pub const mcp_startup = @import("metacodes-internal").mcp.startup;
     pub const metask_session_list = @import("app/metask_session_list.zig");
@@ -23,7 +22,6 @@ pub const feedback_send = @import("feedback_send.zig");
 pub const headless = @import("headless.zig");
 pub const import_cli = @import("import_cli.zig");
 pub const kernel_commands = @import("kernel_commands.zig");
-pub const key_sign_in = @import("key_sign_in.zig");
 pub const next_step = @import("next_step.zig");
 pub const resume_hint = @import("resume_hint.zig");
 pub const sealed_cli = @import("sealed_cli.zig");

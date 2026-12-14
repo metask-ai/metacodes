@@ -29,7 +29,6 @@ const dialogs = @import("dialogs.zig");
 const multiline_mod = @import("multiline.zig");
 const transcript_viewer = @import("transcript_viewer.zig");
 const picker_host = @import("picker_host.zig");
-const aliases = @import("metacodes-runner").app.aliases;
 const kernel_auth = @import("../kernel_auth.zig");
 const auth_sdk = @import("agentcore-sdk");
 const sign_in = @import("sign_in.zig");
@@ -632,7 +631,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 // issue #16:`/alias` 是本地路由别名。pinned 跨 catalog 刷新恒指同一条路由;
                 // floating 在新 catalog 上重解析,并记下落到了哪里。
                 .alias => {
-                    try handleAlias(app, command.args);
+                    handleAlias(app, command.args);
                     continue;
                 },
                 .transcript => {
@@ -3095,51 +3094,28 @@ fn printAliasHelp() void {
     , .{});
 }
 
-fn handleAlias(app: *app_mod.App, rest: []const u8) !void {
-    if (std.mem.eql(u8, rest, "help") or std.mem.eql(u8, rest, "--help")) {
-        printAliasHelp();
-        return;
-    }
-
-    var store = aliases.Store.open(app) catch |err| {
-        cmd_output.print("\x1b[31malias store unavailable: {s}\x1b[0m\n", .{@errorName(err)});
-        return;
-    };
-    defer store.deinit();
-
-    if (rest.len == 0) {
-        var listing = store.list(app) catch |err| {
-            cmd_output.print("\x1b[31mcould not read the alias store: {s}\x1b[0m\n", .{@errorName(err)});
-            return;
-        };
-        defer listing.deinit();
-        if (listing.entries.len == 0) {
-            cmd_output.print("No aliases. `/alias pin <name>` names the route you are on.\n", .{});
-            return;
-        }
-        for (listing.entries) |*entry| {
-            cmd_output.print("  {s} [{s}]", .{ entry.name, entry.policy });
-            if (entry.selector) |selector| cmd_output.print(" -> {s}", .{selector});
-            if (entry.route) |*route| cmd_output.print("  = {s}/{s} {s}", .{ route.provider(), route.channel(), route.model });
-            if (entry.unresolved) |err| cmd_output.print("  \x1b[33m({s})\x1b[0m", .{@errorName(err)});
-            cmd_output.print("\n", .{});
-        }
-        return;
-    }
-
-    var parts = std.mem.tokenizeScalar(u8, rest, ' ');
-    const verb = parts.next() orelse {
-        printAliasHelp();
-        return;
-    };
-
-    if (std.mem.eql(u8, verb, "pin")) {
-        const name = parts.next() orelse {
-            cmd_output.print("usage: /alias pin <name>\n", .{});
-            return;
-        };
-        const pinned = store.pin(app, name);
-        switch (pinned) {
+fn handleAlias(app: *app_mod.App, rest: []const u8) void {
+    var outcome = app.runAlias(rest);
+    defer outcome.deinit();
+    switch (outcome) {
+        .help => printAliasHelp(),
+        .unavailable => |err| cmd_output.print("\x1b[31malias store unavailable: {s}\x1b[0m\n", .{@errorName(err)}),
+        .list_failed => |err| cmd_output.print("\x1b[31mcould not read the alias store: {s}\x1b[0m\n", .{@errorName(err)}),
+        .listing => |listing| {
+            if (listing.entries.len == 0) {
+                cmd_output.print("No aliases. `/alias pin <name>` names the route you are on.\n", .{});
+                return;
+            }
+            for (listing.entries) |*entry| {
+                cmd_output.print("  {s} [{s}]", .{ entry.name, entry.policy });
+                if (entry.selector) |selector| cmd_output.print(" -> {s}", .{selector});
+                if (entry.route) |*route| cmd_output.print("  = {s}/{s} {s}", .{ route.provider(), route.channel(), route.model });
+                if (entry.unresolved) |err| cmd_output.print("  \x1b[33m({s})\x1b[0m", .{@errorName(err)});
+                cmd_output.print("\n", .{});
+            }
+        },
+        .pin_usage => cmd_output.print("usage: /alias pin <name>\n", .{}),
+        .pin => |*pin| switch (pin.result) {
             .control_plane_unavailable => |err| cmd_output.print("\x1b[31mprovider control plane unavailable: {s}\x1b[0m\n", .{@errorName(err)}),
             .no_selected_offer => cmd_output.print(
                 "This session has no selected offer yet. Choose one with Ctrl+O, then pin it.\n",
@@ -3148,75 +3124,39 @@ fn handleAlias(app: *app_mod.App, rest: []const u8) !void {
             .undescribed => {},
             .name_too_long => cmd_output.print("\x1b[31malias name too long\x1b[0m\n", .{}),
             .not_saved => |err| cmd_output.print("\x1b[31mcould not save the alias: {s}\x1b[0m\n", .{@errorName(err)}),
-            .pinned => |*route| cmd_output.print("Pinned '{s}' to {s}/{s} {s}\n", .{ name, route.provider(), route.channel(), route.model }),
-        }
-        return;
-    }
-
-    if (std.mem.eql(u8, verb, "float")) {
-        const name = parts.next() orelse {
-            cmd_output.print("usage: /alias float <name> <model>\n", .{});
-            return;
-        };
-        const selector = parts.next() orelse {
-            cmd_output.print("usage: /alias float <name> <model>\n", .{});
-            return;
-        };
-        switch (store.float(name, selector)) {
+            .pinned => |*route| cmd_output.print("Pinned '{s}' to {s}/{s} {s}\n", .{ pin.name, route.provider(), route.channel(), route.model }),
+        },
+        .float_usage => cmd_output.print("usage: /alias float <name> <model>\n", .{}),
+        .float => |floating| switch (floating.result) {
             .name_too_long => cmd_output.print("\x1b[31malias name too long\x1b[0m\n", .{}),
             .selector_too_long => cmd_output.print("\x1b[31mselector too long\x1b[0m\n", .{}),
             .not_saved => |err| cmd_output.print("\x1b[31mcould not save the alias: {s}\x1b[0m\n", .{@errorName(err)}),
-            .floated => cmd_output.print("'{s}' now floats to '{s}'.\n", .{ name, selector }),
-        }
-        return;
+            .floated => cmd_output.print("'{s}' now floats to '{s}'.\n", .{ floating.name, floating.selector }),
+        },
+        .remove_usage => cmd_output.print("usage: /alias remove <name>\n", .{}),
+        .remove_failed => |failure| cmd_output.print("\x1b[31mcould not remove '{s}': {s}\x1b[0m\n", .{ failure.name, @errorName(failure.err) }),
+        .removed => |name| cmd_output.print("Removed '{s}'.\n", .{name}),
+        .use_usage => cmd_output.print("usage: /alias use <name>\n", .{}),
+        .use => |*used| switch (used.result) {
+            .missing => cmd_output.print("No alias named '{s}'.\n", .{used.name}),
+            .failed => |err| reportAliasFailure(used.name, err),
+            .ambiguous => |*candidates| {
+                reportAliasFailure(used.name, error.AmbiguousSelector);
+                reportAliasAmbiguity(used.name, candidates);
+            },
+            .switched => |applied| {
+                cmd_output.print("switched to \x1b[36m{s}\x1b[0m via '{s}'\n", .{ applied.model, used.name });
+                reportSaveFailure(applied.save_failure);
+            },
+        },
     }
-
-    if (std.mem.eql(u8, verb, "remove")) {
-        const name = parts.next() orelse {
-            cmd_output.print("usage: /alias remove <name>\n", .{});
-            return;
-        };
-        store.remove(name) catch |err| {
-            // A silent return here reads as success: the user believes the
-            // alias is gone and it is still there.
-            cmd_output.print("\x1b[31mcould not remove '{s}': {s}\x1b[0m\n", .{ name, @errorName(err) });
-            return;
-        };
-        cmd_output.print("Removed '{s}'.\n", .{name});
-        return;
-    }
-
-    if (std.mem.eql(u8, verb, "use")) {
-        const name = parts.next() orelse {
-            cmd_output.print("usage: /alias use <name>\n", .{});
-            return;
-        };
-        const used = store.use(app, name) catch |err| {
-            cmd_output.print("\x1b[31m'{s}' did not resolve: {s}\x1b[0m\n", .{ name, @errorName(err) });
-            // Naming the colliding routes is the difference between "it did not
-            // work" and something the user can act on.
-            if (err == error.AmbiguousSelector) reportAliasAmbiguity(app, &store, name);
-            return;
-        };
-        const applied = used orelse {
-            cmd_output.print("No alias named '{s}'.\n", .{name});
-            return;
-        };
-        cmd_output.print("switched to \x1b[36m{s}\x1b[0m via '{s}'\n", .{ app.activeModel(), name });
-        reportSaveFailure(applied.save_failure);
-        return;
-    }
-
-    printAliasHelp();
 }
 
-/// Print the routes a floating alias's selector matches.
-///
-/// A second traversal, on the error path only: a floating alias that matches
-/// several routes cannot pick one, and telling the user *which* ones lets them
-/// pin instead.
-fn reportAliasAmbiguity(app: *app_mod.App, store: *const aliases.Store, name: []const u8) void {
-    const candidates = store.ambiguity(app, name) orelse return;
+fn reportAliasFailure(name: []const u8, err: anyerror) void {
+    cmd_output.print("\x1b[31m'{s}' did not resolve: {s}\x1b[0m\n", .{ name, @errorName(err) });
+}
+
+fn reportAliasAmbiguity(name: []const u8, candidates: anytype) void {
     if (candidates.match_count < 2) return;
 
     cmd_output.print("'{s}' matches {d} routes; pin one instead:\n", .{ name, candidates.match_count });

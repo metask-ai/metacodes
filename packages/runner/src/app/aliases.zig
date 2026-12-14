@@ -57,6 +57,36 @@ pub const Floated = union(enum) {
     floated,
 };
 
+pub const Use = union(enum) {
+    missing,
+    failed: anyerror,
+    ambiguous: Ambiguity,
+    switched: struct {
+        model: []const u8,
+        save_failure: ?App.ModelResult.SaveFailure,
+    },
+};
+
+pub const Result = union(enum) {
+    help,
+    unavailable: anyerror,
+    list_failed: anyerror,
+    listing: Listing,
+    pin_usage,
+    pin: struct { name: []const u8, result: Pinned },
+    float_usage,
+    float: struct { name: []const u8, selector: []const u8, result: Floated },
+    remove_usage,
+    remove_failed: struct { name: []const u8, err: anyerror },
+    removed: []const u8,
+    use_usage,
+    use: struct { name: []const u8, result: Use },
+
+    pub fn deinit(self: *Result) void {
+        if (self.* == .listing) self.listing.deinit();
+    }
+};
+
 pub const Store = struct {
     inner: config_store.Store,
 
@@ -128,13 +158,17 @@ pub const Store = struct {
         _ = try config_store.removeAlias(&self.inner, name, null);
     }
 
-    pub fn use(self: *const Store, app: *App, name: []const u8) !?App.ModelResult.Applied {
+    pub fn use(self: *const Store, app: *App, name: []const u8) !Use {
         var document = try self.inner.load();
         defer document.deinit();
-        const entry = document.alias(name) orelse return null;
+        const entry = document.alias(name) orelse return .missing;
 
         const host = try app.providerHost();
-        const resolution = try alias_mod.resolve(host.kernel.catalogSnapshot(), entry);
+        const catalog = host.kernel.catalogSnapshot();
+        const resolution = alias_mod.resolve(catalog, entry) catch |err| switch (err) {
+            error.AmbiguousSelector => return .{ .ambiguous = alias_mod.candidatesFor(catalog, entry) },
+            else => return err,
+        };
 
         const outcome = try app.commitModelSelection(.{
             .offer_id = resolution.offer_id,
@@ -151,14 +185,6 @@ pub const Store = struct {
                 null,
             ) catch {};
         }
-        return outcome.committed;
-    }
-
-    pub fn ambiguity(self: *const Store, app: *App, name: []const u8) ?Ambiguity {
-        var document = self.inner.load() catch return null;
-        defer document.deinit();
-        const entry = document.alias(name) orelse return null;
-        const host = app.providerHost() catch return null;
-        return alias_mod.candidatesFor(host.kernel.catalogSnapshot(), entry);
+        return .{ .switched = .{ .model = app.activeModel(), .save_failure = outcome.committed.save_failure } };
     }
 };
