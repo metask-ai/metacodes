@@ -880,13 +880,17 @@ pub const TeamworkApi = struct {
     pub fn start(self: TeamworkApi) types.SessionJsonRequestFnV1 {
         return self.raw.start.?;
     }
+
+    pub fn abortInterview(self: TeamworkApi) types.SessionJsonRequestFnV1 {
+        return self.raw.abort_interview.?;
+    }
 };
 
 fn validateTeamworkApi(raw: ?*const types.TeamworkApiV1) bool {
     const api = raw orelse return false;
     if (@intFromPtr(api) % @alignOf(types.TeamworkApiV1) != 0) return false;
     return api.struct_size == @sizeOf(types.TeamworkApiV1) and api.reserved0 == 0 and api.snapshot != null and
-        api.prepare != null and api.interview != null and api.start != null;
+        api.prepare != null and api.interview != null and api.start != null and api.abort_interview != null;
 }
 
 fn allZero(values: anytype) bool {

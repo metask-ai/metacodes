@@ -9,7 +9,7 @@
 #error "revision 28 must not retain historical callback aliases"
 #endif
 
-#if METASK_AGENTCORE_ABI_REVISION != 34u || \
+#if METASK_AGENTCORE_ABI_REVISION != 35u || \
     METASK_AGENTCORE_MAX_CREDENTIAL_BYTES_V1 != 16384u || \
     METASK_AGENTCORE_MAX_SUBMITTED_INPUTS_V1 != 64u || \
     METASK_AGENTCORE_MAX_SUBMITTED_INPUT_BYTES_V1 != 16777216u || \
@@ -1178,7 +1178,7 @@ int main(int argc, char **argv) {
         return release_error(api, &diagnostic, 13);
     }
     struct test_server server;
-    if (start_server(&server, 3, "\"data\":\"aWNvbi1ieXRlcw==\"", NULL) != 0) {
+    if (start_server(&server, 3, "\"data\":\"iVBORw0KGgo=\"", NULL) != 0) {
         api->runtime->destroy(runtime, &diagnostic);
         return release_error(api, &diagnostic, 14);
     }
@@ -1389,7 +1389,7 @@ int main(int argc, char **argv) {
     image_parts[1].struct_size = (uint32_t)sizeof(image_parts[1]);
     image_parts[1].kind_code = METASK_AGENTCORE_RUN_INPUT_PART_IMAGE;
     image_parts[1].media_type = view("image/png");
-    image_parts[1].data = view("aWNvbi1ieXRlcw==");
+    image_parts[1].data = view("iVBORw0KGgo=");
     metask_agentcore_run_input_v1 multimodal = {0};
     multimodal.struct_size = sizeof(multimodal);
     multimodal.kind_code = METASK_AGENTCORE_RUN_INPUT_MULTIMODAL;

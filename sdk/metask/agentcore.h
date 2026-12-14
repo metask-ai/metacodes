@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 #if !defined(UINTPTR_MAX) || !defined(UINT64_MAX) || UINTPTR_MAX != UINT64_MAX
-#error "AgentCore ABI v1 revision 34 requires a 64-bit pointer ABI"
+#error "AgentCore ABI v1 revision 35 requires a 64-bit pointer ABI"
 #endif
 
 #ifdef __cplusplus
@@ -13,12 +13,12 @@ extern "C" {
 #endif
 
 /* sdk/zig/types.zig is the normative fixed-layout schema. This header is its
- * Revision 34 C projection; sdk/rust/src/raw.rs is generated from this file.
+ * Revision 35 C projection; sdk/rust/src/raw.rs is generated from this file.
  * AgentCore ABI v1 remains experimental. Consumers pin an exact bundle and
  * must validate the exact root and mandatory child-table layouts together. */
 #define METASK_AGENTCORE_ABI_V1 1u
 #define METASK_AGENTCORE_ABI_V1_EXTENSIONS 0x00010001u
-#define METASK_AGENTCORE_ABI_REVISION 34u
+#define METASK_AGENTCORE_ABI_REVISION 35u
 
 #define METASK_AGENTCORE_STATUS_OK 0u
 #define METASK_AGENTCORE_STATUS_INVALID_ARGUMENT 1u
@@ -1403,7 +1403,7 @@ typedef uint32_t (*metask_agentcore_json_keyed_request_fn_v1)(
 typedef void (*metask_agentcore_buffer_release_fn_v1)(
     metask_agentcore_owned_bytes_v1 *);
 
-/* Function-table order is fixed within Revision 34. No earlier revision layout
+/* Function-table order is fixed within Revision 35. No earlier revision layout
  * is accepted, probed, aliased, or dispatched. */
 typedef struct metask_agentcore_runtime_api_v1 {
     uint32_t struct_size;
@@ -1610,6 +1610,7 @@ typedef struct metask_agentcore_teamwork_api_v1 {
     metask_agentcore_session_json_request_fn_v1 prepare;
     metask_agentcore_session_json_request_fn_v1 interview;
     metask_agentcore_session_json_request_fn_v1 start;
+    metask_agentcore_session_json_request_fn_v1 abort_interview;
 } metask_agentcore_teamwork_api_v1;
 
 typedef struct metask_agentcore_api_v1 {
@@ -1846,7 +1847,8 @@ metask_agentcore_api_v1_is_compatible(const metask_agentcore_api_v1 *api) {
            api->teamwork->snapshot != (metask_agentcore_json_request_fn_v1)0 &&
            api->teamwork->prepare != (metask_agentcore_session_json_request_fn_v1)0 &&
            api->teamwork->interview != (metask_agentcore_session_json_request_fn_v1)0 &&
-           api->teamwork->start != (metask_agentcore_session_json_request_fn_v1)0;
+           api->teamwork->start != (metask_agentcore_session_json_request_fn_v1)0 &&
+           api->teamwork->abort_interview != (metask_agentcore_session_json_request_fn_v1)0;
 }
 
 static inline const metask_agentcore_api_v1 *
@@ -1884,8 +1886,8 @@ metask_agentcore_owned_bytes_v1_release(
 #define METASK_AGENTCORE_ASSERT_OFFSET(type, field, offset) \
     METASK_AGENTCORE_STATIC_ASSERT(offsetof(type, field) == (offset), #type "." #field " offset")
 
-METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_ABI_REVISION == 34u,
-                               "AgentCore revision 34");
+METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_ABI_REVISION == 35u,
+                               "AgentCore revision 35");
 METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_MCP_NEGOTIATION_AUTO == 1u,
                                "MCP auto code");
 METASK_AGENTCORE_STATIC_ASSERT(METASK_AGENTCORE_MCP_NEGOTIATION_MODERN_ONLY == 2u,
@@ -1991,7 +1993,8 @@ METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_transcript_api_v1, delete_sessio
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_transcript_api_v1, export_session, 48);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_jobs_api_v1, 56);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_kg_api_v1, 32);
-METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_teamwork_api_v1, 40);
+METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_teamwork_api_v1, 48);
+METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_teamwork_api_v1, abort_interview, 40);
 METASK_AGENTCORE_ASSERT_SIZE(metask_agentcore_api_v1, 144);
 
 METASK_AGENTCORE_ASSERT_OFFSET(metask_agentcore_run_context_v1, session, 8);

@@ -40,14 +40,14 @@ function open(t, runtimeOptions, provider, root, sessionOptions = {}) {
   return { runtime, session };
 }
 
-test('permission mode names map to their Revision 34 codes', () => {
+test('permission mode names map to their Revision 35 codes', () => {
   const rows = fs.readFileSync(path.join(__dirname, '../../../tests/contract/abi/permission_modes.tsv'), 'utf8').trimEnd().split(/\r?\n/).slice(1);
   for (const row of rows) {
     const [name, kernelCode, , code, canonical] = row.split('\t');
     assert.equal(metacodes.permissionModeCode(name), Number(code) || null, name);
     if (Number(kernelCode)) assert.equal(metacodes.PERMISSION_MODE_NAMES[kernelCode], canonical, name);
   }
-  assert.equal(metacodes.ABI_REVISION, 34);
+  assert.equal(metacodes.ABI_REVISION, 35);
   assert.equal(metacodes.permissionModeCode('accept-edits'), 2);
   assert.equal(metacodes.permissionModeCode('bypass'), 5);
   assert.equal(metacodes.permissionModeCode('prompt'), 1);
@@ -536,6 +536,8 @@ test('describe and setModel', { skip }, async (t) => {
   const { session } = open(t, { tools: [] }, provider, workspace(t));
   assert.match(JSON.stringify(session.describe()), /mock-model/);
   assert.deepEqual(session.listTasks(), { tasks: [] });
+  assert.deepEqual(session.listJobs().teamwork, { pending_run_id: null, runs: [] });
+  assert.throws(() => session.abortTeamworkInterview('unknown'), { code: 'INVALID_STATE' });
   session.setModel('mock-model-2');
   assert.match(JSON.stringify(session.describe()), /mock-model-2/);
 });

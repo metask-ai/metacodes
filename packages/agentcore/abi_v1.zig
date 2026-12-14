@@ -1992,7 +1992,7 @@ const AbiSession = struct {
             self.recordCallbackStatus(status);
             self.teamwork.observation_status = status;
             self.facade_poisoned.store(true, .release);
-            self.teamwork.abort.abort(.user_ctrl_c);
+            self.teamwork.observer_abort.abort(.user_ctrl_c);
         }
         const json = stringifyJson(allocator, observation) catch return error.OutOfMemory;
         defer allocator.free(json);
@@ -5460,11 +5460,51 @@ fn isStandardBase64(data: []const u8) bool {
 /// Wire validation for one RUN_INPUT_MULTIMODAL parts array. Every declared
 /// length is bounded before the matching payload pointer is dereferenced; the
 /// returned slices borrow the Host's part payloads for the synchronous call.
+fn verifyImagePartSignature(
+    arena: std.mem.Allocator,
+    part_index: usize,
+    declared_media_type: []const u8,
+    base64_data: []const u8,
+    out_detail: *?[]const u8,
+) !void {
+    const prefix_b64 = base64_data[0..@min(base64_data.len, 16)];
+    const decoder = std.base64.standard.Decoder;
+    const decoded_len = decoder.calcSizeForSlice(prefix_b64) catch return error.InvalidImageBase64;
+    var raw_buf: [core.types.IMAGE_SNIFF_MIN_BYTES]u8 = undefined;
+    decoder.decode(raw_buf[0..decoded_len], prefix_b64) catch return error.InvalidImageBase64;
+    const raw = raw_buf[0..decoded_len];
+    if (core.types.sniffImageMediaType(raw)) |sniffed| {
+        if (std.mem.eql(u8, sniffed, declared_media_type)) return;
+        out_detail.* = try std.fmt.allocPrint(
+            arena,
+            "image part {d}: media_type is {s} but the data is a {s} image",
+            .{ part_index, declared_media_type, core.types.imageFormatLabel(sniffed) },
+        );
+        return error.ImageContentMismatch;
+    }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    errdefer out.deinit();
+    try out.writer.print(
+        "image part {d}: media_type is {s} but the data is not a supported image ",
+        .{ part_index, declared_media_type },
+    );
+    if (raw.len == 0) {
+        try out.writer.writeAll("(empty)");
+    } else {
+        try out.writer.writeAll("(first bytes ");
+        try core.types.writeHexPrefix(&out.writer, raw, 8);
+        try out.writer.writeByte(')');
+    }
+    out_detail.* = try out.toOwnedSlice();
+    return error.ImageContentMismatch;
+}
+
 fn parseMultimodalParts(
     arena: std.mem.Allocator,
     parts_ptr: ?[*]const wire.RunInputPartV1,
     part_count: u64,
     out_has_image: *bool,
+    out_detail: *?[]const u8,
 ) ![]core.message.UserContentPart {
     if (part_count == 0) return error.EmptyMultimodalInput;
     if (part_count > wire.MAX_RUN_INPUT_PARTS_V1) return error.ResourceLimit;
@@ -5487,7 +5527,7 @@ fn parseMultimodalParts(
     if (total_payload > wire.MAX_PROMPT_BYTES_V1) return error.ResourceLimit;
     const parsed = try arena.alloc(core.message.UserContentPart, count);
     var has_image = false;
-    for (raw_parts, parsed) |part, *slot| {
+    for (raw_parts, parsed, 0..) |part, *slot, part_index| {
         switch (part.kind_code) {
             wire.RUN_INPUT_PART_TEXT => {
                 if (!canonicalEmpty(part.media_type) or !canonicalEmpty(part.data))
@@ -5503,6 +5543,7 @@ fn parseMultimodalParts(
                 if (!isSupportedImageMediaType(media_type))
                     return error.UnsupportedImageMediaType;
                 if (!isStandardBase64(data)) return error.InvalidImageBase64;
+                try verifyImagePartSignature(arena, part_index, media_type, data, out_detail);
                 has_image = true;
                 slot.* = .{ .image = .{ .media_type = media_type, .data = data } };
             },
@@ -5513,7 +5554,12 @@ fn parseMultimodalParts(
     return parsed;
 }
 
-fn parseUserInputParts(arena: std.mem.Allocator, input: *const wire.RunInputV1, has_image: *bool) ![]const core.message.UserContentPart {
+fn parseUserInputParts(
+    arena: std.mem.Allocator,
+    input: *const wire.RunInputV1,
+    has_image: *bool,
+    out_detail: *?[]const u8,
+) ![]const core.message.UserContentPart {
     if (input.struct_size != @sizeOf(wire.RunInputV1) or !allZero(input.reserved) or
         !canonicalEmpty(input.skill_id) or !canonicalEmpty(input.catalog_revision) or
         !canonicalEmpty(input.arguments_json)) return error.InvalidUserInput;
@@ -5529,7 +5575,7 @@ fn parseUserInputParts(arena: std.mem.Allocator, input: *const wire.RunInputV1, 
         },
         wire.RUN_INPUT_MULTIMODAL => parts: {
             if (!canonicalEmpty(input.text)) return error.InvalidUserInput;
-            break :parts try parseMultimodalParts(arena, input.parts, input.part_count, has_image);
+            break :parts try parseMultimodalParts(arena, input.parts, input.part_count, has_image, out_detail);
         },
         else => error.InvalidUserInput,
     };
@@ -5844,6 +5890,12 @@ fn failError(status: u32, err: anyerror, out_error: ?*wire.OwnedBytesV1) u32 {
     var buf: [192]u8 = undefined;
     const message = std.fmt.bufPrint(&buf, "{s}: {s}", .{ statusText(status), @errorName(err) }) catch "AgentCore operation failed";
     return fail(status, message, out_error);
+}
+
+fn failInputError(err: anyerror, detail: ?[]const u8, out_error: ?*wire.OwnedBytesV1) u32 {
+    const status = inputErrorStatus(err);
+    if (detail) |message| return fail(status, message, out_error);
+    return failError(status, err, out_error);
 }
 
 fn hostPathFailure(err: host_path.Error, comptime field: []const u8, out_error: ?*wire.OwnedBytesV1) u32 {
@@ -9385,8 +9437,9 @@ fn sessionAppendInput(handle: ?*wire.SessionHandle, input_ptr: ?*const wire.RunI
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     var has_image = false;
-    const parts = parseUserInputParts(arena.allocator(), input, &has_image) catch |err|
-        return failError(inputErrorStatus(err), err, out_error);
+    var parse_detail: ?[]const u8 = null;
+    const parts = parseUserInputParts(arena.allocator(), input, &has_image, &parse_detail) catch |err|
+        return failInputError(err, parse_detail, out_error);
     const image_status = preflightImageInput(self, has_image, out_error);
     if (image_status != wire.STATUS_OK) return image_status;
     const preflight = self.preflightRootParts(parts) catch |err|
@@ -10030,8 +10083,9 @@ fn sessionRunInputImpl(
                 return fail(wire.STATUS_INVALID_ARGUMENT, "TextInput parts must be null with zero count", out_error);
             const prompt = if (input.kind_code == wire.RUN_INPUT_TEXT) prompt: {
                 var has_image = false;
-                const parts = parseUserInputParts(context_scratch.allocator(), input, &has_image) catch |err|
-                    return failError(inputErrorStatus(err), err, out_error);
+                var parse_detail: ?[]const u8 = null;
+                const parts = parseUserInputParts(context_scratch.allocator(), input, &has_image, &parse_detail) catch |err|
+                    return failInputError(err, parse_detail, out_error);
                 break :prompt parts[0].text;
             } else prompt: {
                 // Revision 23 (#277): the runtime writes the input from the
@@ -10126,8 +10180,9 @@ fn sessionRunInputImpl(
             var scratch = std.heap.ArenaAllocator.init(allocator);
             defer scratch.deinit();
             var has_image = false;
-            const parts = parseUserInputParts(scratch.allocator(), input, &has_image) catch |err|
-                return failError(inputErrorStatus(err), err, out_error);
+            var parse_detail: ?[]const u8 = null;
+            const parts = parseUserInputParts(scratch.allocator(), input, &has_image, &parse_detail) catch |err|
+                return failInputError(err, parse_detail, out_error);
             const record_parts = if (context_reminder) |reminder| with_context: {
                 const all = scratch.allocator().alloc(core.message.UserContentPart, parts.len + 1) catch
                     return fail(wire.STATUS_OUT_OF_MEMORY, "out of memory", out_error);
@@ -10937,6 +10992,13 @@ fn teamworkInterview(self: *AbiSession, request: []const u8, failure: *auth_logi
     return teamwork_session.interviewProposal(&self.teamwork, request, failure);
 }
 
+fn teamworkAbortInterview(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
+    self.call_mutex.lock();
+    defer self.call_mutex.unlock();
+    if (self.call_state == .destroying or self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
+    return teamwork_session.abortInterview(&self.teamwork, request, failure);
+}
+
 fn teamworkStart(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
     if (!self.tryBeginMutation()) return sessionBusy(failure);
     defer self.finishMutation();
@@ -11009,7 +11071,7 @@ fn sessionRequestBackground(handle: ?*wire.SessionHandle, run_id: u64, out_error
 
 fn jobsList(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
     if (self.facade_poisoned.load(.acquire)) return sessionUnusable(failure);
-    return jobs_admin.list(self.core_session, request, failure);
+    return jobs_admin.list(self.core_session, &self.teamwork, request, failure);
 }
 
 fn jobsListTasks(self: *AbiSession, request: []const u8, failure: *auth_login.Failure) auth_login.Error![]u8 {
@@ -11101,6 +11163,7 @@ const teamwork_api_v1 = wire.TeamworkApiV1{
     .prepare = SessionJsonCall(teamworkPrepare).run,
     .interview = SessionJsonCall(teamworkInterview).run,
     .start = SessionJsonCall(teamworkStart).run,
+    .abort_interview = SessionJsonCall(teamworkAbortInterview).run,
 };
 
 const kg_api_v1 = wire.KgApiV1{
@@ -11662,9 +11725,9 @@ test "ABI discovery is versioned" {
     try std.testing.expect(metask_agentcore_get_api(0) == null);
     const raw = metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
     const api: *const wire.ApiV1 = @ptrCast(@alignCast(raw));
-    try std.testing.expectEqual(@as(u32, 34), api.abi_revision);
+    try std.testing.expectEqual(@as(u32, 35), api.abi_revision);
     try std.testing.expectEqual(@as(usize, 144), api.struct_size);
-    try std.testing.expectEqual(@as(u32, 40), api.teamwork.?.struct_size);
+    try std.testing.expectEqual(@as(u32, 48), api.teamwork.?.struct_size);
     try std.testing.expectEqual(@as(u32, 48), api.team.?.struct_size);
     try std.testing.expect(api.team.?.read_inbox != null);
     try std.testing.expect(api.team.?.take_spawn != null);

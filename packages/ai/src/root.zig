@@ -128,6 +128,8 @@ pub const ApiContent = types.ApiContent;
 pub const ApiMessage = types.ApiMessage;
 pub const ApiResponse = api.stream.ApiResponse;
 pub const Capability = api.provider.Capability;
+pub const IMAGE_SNIFF_MIN_BYTES = types.IMAGE_SNIFF_MIN_BYTES;
+pub const ImageFormat = types.ImageFormat;
 pub const InputSchema = json.InputSchema;
 pub const Provider = api.provider.Provider;
 pub const ReasoningEffort = types.ReasoningEffort;
@@ -137,6 +139,10 @@ pub const StreamEvent = api.stream.StreamEvent;
 pub const StreamHandle = api.stream.StreamHandle;
 pub const ToolChoice = json.ToolChoice;
 pub const ToolDefinition = json.ToolDefinition;
+pub const describeNonImageContent = types.describeNonImageContent;
+pub const imageFormatLabel = types.imageFormatLabel;
+pub const sniffImageMediaType = types.sniffImageMediaType;
+pub const writeHexPrefix = types.writeHexPrefix;
 
 test {
     std.testing.refAllDecls(@This());

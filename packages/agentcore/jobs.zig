@@ -29,7 +29,7 @@ const JobRequest = struct {
     max_output_bytes: ?usize = null,
 };
 
-pub fn list(session: *AgentSession, request_json: []const u8, failure: *Failure) Error![]u8 {
+pub fn list(session: *AgentSession, teamwork: *@import("teamwork_session.zig").State, request_json: []const u8, failure: *Failure) Error![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -46,6 +46,8 @@ pub fn list(session: *AgentSession, request_json: []const u8, failure: *Failure)
     var body = Writer.init();
     defer body.deinit();
     writeJobs(&body, shell, scheduled, agents) catch return auth.outOfMemory(failure);
+    body.raw(",\"teamwork\":") catch return auth.outOfMemory(failure);
+    teamwork.writeActivity(&body) catch return auth.outOfMemory(failure);
     const jobs_json = body.buf.written();
     const revision = std.hash.Wyhash.hash(0, jobs_json) >> 11;
 

@@ -15,16 +15,26 @@ empty `### Migration`.
 
 ## Unreleased
 
+### Added
+
+- Hosts can cancel an active interview by proposal ID with
+  `teamwork.abort_interview`. The Session's `jobs.list` snapshot now includes
+  the pending proposal and each started teamwork worker's liveness.
+
 ### Fixed
 
-- The built-in `Read` tool sends an image only when the file's bytes are a
-  PNG, JPEG, GIF or WebP image, under the media type the bytes show; any
-  other file with an image extension is a recoverable `invalid_args` tool
-  error (#1452). When the provider rejects a request with HTTP 400 and a
-  message about an image, the Run still ends with `STOP_API_ERROR`, and the
-  images in the active history that no accepted request had carried are
-  replaced with a short text notice, so a later text-only Run in the same
-  Session no longer fails on the same image (#1453).
+- When the provider rejects a request with HTTP 400 and a message about an
+  image, the Run still ends with `STOP_API_ERROR`, and the images in the
+  active history that no accepted request had carried are replaced with a
+  short text notice, so a later text-only Run in the same Session no longer
+  fails on the same image (#1453).
+
+### Migration
+
+- Rebuild hosts and bindings for ABI v1 revision 35. The Teamwork table (48 bytes)
+  gains one slot at offset 40. Job listing decoders must accept the new `teamwork`
+  object on changed listings. Wait for the interview to return before
+  destroying the Session.
 
 ## 0.22.0 — 2026-12-13
 
@@ -781,7 +791,7 @@ empty `### Migration`.
   AskUserQuestion limit and chat answer (`MAX_ASK_QUESTIONS_V1`,
   `ASK_CHAT_SENTINEL`, `ASK_CHAT_SENTINEL_BYTES`). `describe` reports
   `run_control` (`project_rules`, `abandoned_run`).
-- The Teamwork table (40 bytes, Revision 30), the root's fifteenth:
+- The original Teamwork table (40 bytes, Revision 30), the root's fifteenth:
   `snapshot` reads a Teamwork run's state as `metacodes teamwork status`
   prints it; `prepare`, `interview` and `start` take a Session through the
   CLI's `/teamwork` steps (draft, approve or reject, start in the

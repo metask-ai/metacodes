@@ -1110,17 +1110,25 @@ class Session:
         self._lib.check("jobs.stop_all", status, diagnostic)
 
     def list_tasks(self) -> Dict[str, Any]:
+        return self._session_json("jobs.list_tasks", self._lib.api.jobs.contents.list_tasks, {})
+
+    def list_jobs(self) -> Dict[str, Any]:
+        return self._session_json("jobs.list", self._lib.api.jobs.contents.list, {})
+
+    def abort_teamwork_interview(self, run_id: str) -> None:
+        self._session_json("teamwork.abort_interview", self._lib.api.teamwork.contents.abort_interview, {"run_id": run_id})
+
+    def _session_json(self, operation: str, call: Any, request: Dict[str, Any]) -> Dict[str, Any]:
         arena = n.ViewArena()
         output = n.OwnedBytes()
         diagnostic = n.OwnedBytes()
         with self._handle_lock:
             if not self._handle:
                 raise RuntimeError("the Session is closed")
-            call = self._lib.api.jobs.contents.list_tasks
-            status = call(self._handle, arena.view("{}"), ctypes.byref(output), ctypes.byref(diagnostic))
+            status = call(self._handle, arena.view(json.dumps(request)), ctypes.byref(output), ctypes.byref(diagnostic))
         if status != n.STATUS_OK:
             self._lib.take_bytes(output)
-        self._lib.check("jobs.list_tasks", status, diagnostic)
+        self._lib.check(operation, status, diagnostic)
         return json.loads(self._lib.take_bytes(output).decode("utf-8"))
 
     def set_permission_mode(self, mode: str) -> None:

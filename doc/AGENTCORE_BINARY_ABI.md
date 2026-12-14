@@ -9,7 +9,7 @@ ABI v1 is an experimental in-process embedding contract for synchronous,
 stateful AgentSession execution. It does not expose or define a host product
 model.
 
-**Status: experimental.** Revision 34 is one exact hard-cut Agent Runtime wire
+**Status: experimental.** Revision 35 is one exact hard-cut Agent Runtime wire
 shape. It keeps the existing checkpoint/restore, durable budget, MCP
 Runtime/Session seams, Workspace Skill source/identity/policy binding,
 hash-pinned process-tool packages, Host/MCP byte-zero Tool Result streaming,
@@ -150,7 +150,7 @@ and treat a different revision as incompatible. Layouts, numeric values,
 function-table order, and semantics may change only through another explicit
 revision cut while v1 remains experimental.
 
-The current experimental bundle is **ABI v1 revision 34**. Revision 34 is a
+The current experimental bundle is **ABI v1 revision 35**. Revision 35 is a
 hard-cut replacement for every earlier revision. The root is no longer a
 capability-tagged flat table. It is a 144-byte exact layout containing the
 stable 16-byte discovery prefix, `buffer_release`, and fifteen non-null typed
@@ -158,12 +158,12 @@ table pointers. Every table is mandatory at discovery; consumers simply avoid
 calling domains they do not use. There is no `query_interface`, string ID,
 optional-capability negotiation, or compatibility shim:
 
-- `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 34`;
+- `metask_agentcore_api_v1` is 144 bytes and requires `abi_revision == 35`;
 - Runtime, Session, Session Control, Skill, MCP, Goal, Team, Auth, Provider,
   Models, Agents, Transcript, Jobs, Kg, and Teamwork tables are respectively
-  40, 72, 144, 40, 112, 40, 48, 80, 56, 40, 16, 56, 56, 32, and 40 bytes;
-- the root plus child tables expose 95 functions: root `buffer_release` and
-  94 domain slots;
+  40, 72, 144, 40, 112, 40, 48, 80, 56, 40, 16, 56, 56, 32, and 48 bytes;
+- the root plus child tables expose 96 functions: root `buffer_release` and
+  95 domain slots;
 - `MAX_CREDENTIAL_BYTES_V1` (16 KiB) bounds one `update_credential` candidate,
   one `auth->submit_login_input` input and one imported token response,
   `MAX_AUTH_REQUEST_BYTES_V1` (4 KiB) one auth request JSON,
@@ -260,11 +260,11 @@ optional-capability negotiation, or compatibility shim:
   bytes (see "Model capabilities");
 - `GoalSetV1` and `GoalUpdateV1` are respectively 56 and 64 bytes;
 - `TeamConfigV1` is 88 bytes; `TeamApiV1` is 40 bytes;
-- `manifest.json` keeps schema version 1 and records revision 34 and root size
+- `manifest.json` keeps schema version 1 and records revision 35 and root size
   144. Child-table validation belongs to ABI discovery and is not duplicated in
   bundle metadata.
 
-Revision 34 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
+Revision 35 provides no earlier AgentCore revision compatibility, shim, dual dispatch, or old
 table layout. Consumers update the header, SDK, manifest, and library
 atomically, validate the stable
 `struct_size`/`abi_version` prefix before reading later fields, then validate
@@ -273,16 +273,16 @@ per-Run callback validates and copies any retained `RunContext`
 fields during the callback, and Host registries bind/compare `session_id`
 atomically under their per-Session lock.
 
-Revision 34 deliberately exposes explicit process-package sources, their
+Revision 35 deliberately exposes explicit process-package sources, their
 namespaced `host_tool` contributions, and explicit Host stream-tool
 descriptors. It does not expose the generic
 data/static plugin grouping model or `metacodes.plugin-inventory/v1`; those
 remain available through the source-level Zig Runtime plus CLI/Web JSON Host
 interfaces. Projecting generic inventory into this binary table requires a
-later explicit ABI revision. A revision-34 consumer must not infer plugin
+later explicit ABI revision. A revision-35 consumer must not infer plugin
 identity from tool or Skill names, and every reserved field remains zero.
 
-### Revision 34 table topology
+### Revision 35 table topology
 
 The root layout is exact on the required 64-bit pointer ABI:
 
@@ -290,7 +290,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 |---:|---|---|
 | 0 | `struct_size` | exactly 144 |
 | 4 | `abi_version` | exactly 1 |
-| 8 | `abi_revision` | exactly 34 |
+| 8 | `abi_revision` | exactly 35 |
 | 12 | `reserved0` | zero |
 | 16 | `buffer_release` | non-null function |
 | 24 | `runtime` | non-null 40-byte table |
@@ -307,7 +307,7 @@ The root layout is exact on the required 64-bit pointer ABI:
 | 112 | `transcript` | non-null 56-byte table |
 | 120 | `jobs` | non-null 56-byte table |
 | 128 | `kg` | non-null 32-byte table |
-| 136 | `teamwork` | non-null 40-byte table |
+| 136 | `teamwork` | non-null 48-byte table |
 
 Each child begins with `{uint32_t struct_size, uint32_t reserved0}` followed by
 these mandatory slots in this order:
@@ -328,7 +328,7 @@ these mandatory slots in this order:
 | Transcript | `list_sessions`, `read_messages`, `resolve_session_id`, `import_session`, `delete_session`, `export_session` |
 | Jobs | `list`, `describe`, `cancel`, `take_due`, `list_tasks`, `stop_all` |
 | Kg | `status`, `plan_view`, `sync` |
-| Teamwork | `snapshot`, `prepare`, `interview`, `start` |
+| Teamwork | `snapshot`, `prepare`, `interview`, `start`, `abort_interview` |
 
 A validator first checks non-null root alignment and only the stable
 `struct_size`/`abi_version` prefix. It may read later root fields only after the
@@ -371,8 +371,9 @@ as nonzero reserved words and does not implement the saved-session
 format contract or `METASK_AGENTCORE_STATUS_TRANSCRIPT_FORMAT_UNSUPPORTED`. A Revision 33 root is
 144 bytes like Revision 34's and fails at the revision check; a Revision 33
 library expects a 120-byte `RuntimeSettingsV1` and rejects Revision 34's
-136-byte `RuntimeSettingsV1` carrying `sessions_dir`. Equal
-sizes never waive the exact revision check.
+136-byte `RuntimeSettingsV1` carrying `sessions_dir`. Revision 34 has a
+40-byte Teamwork table. Revision 35 appends `abort_interview` at offset 40
+and adds in-memory teamwork activity to the jobs listing. Equal sizes never waive the exact revision check.
 
 A future stability freeze first requires closure of the open items tracked in
 `doc/AGENTCORE_V1_EXPERIMENTAL_LEDGER.md` (every group A item closed; every
@@ -931,11 +932,11 @@ unobserved, or unavailable executions do not emit write-class references.
 ## Contract
 
 `metask_agentcore_get_api` is the only discovery symbol. Argument 1 preserves
-the original Revision 34 tables, including the exact 72-byte Session table.
+the base Revision 35 tables, including the exact 72-byte Session table.
 Argument `METASK_AGENTCORE_ABI_V1_EXTENSIONS` (`0x00010001`) explicitly requests
-optional table tails. Both roots retain ABI version 1 and revision 34. A new SDK
+optional table tails. Both roots retain ABI version 1 and revision 35. A new SDK
 tries the extension profile first, then falls back to argument 1 if unavailable;
-an unmodified older SDK continues to discover argument 1 and run normally.
+a revision 35 Host using only the base profile can still discover argument 1.
 ABI v1 exposes
 opaque Runtime, Session, and Skill-catalog handles, synchronous typed Runs,
 abort, built-in and synchronous Host tools, tagged CoreEvent JSON, and
@@ -1096,7 +1097,7 @@ version, pinned executable SHA-256, global tool name and validated reserialized
 input schema.
 The binding—not the display name alone—enters Permission provenance and
 checkpoint authority resolution. Process tools deliberately have no
-`allow_session`/`deny_session` candidate in revision 34, so a Host may answer
+`allow_session`/`deny_session` candidate in revision 35, so a Host may answer
 only the offered one-shot choices unless an independent native rule decides
 first. Changing executable/package/schema authority invalidates a restored
 binding instead of silently reauthorizing the new implementation.
@@ -2195,7 +2196,7 @@ or another Host running the same saved session, refuses only this Run:
 since when (`Another metacodes process (pid N) has been running a turn in this
 session since …`), no provider request made and the Session still usable; the
 next Run after that process finishes goes ahead;
-revision 34 does **not** expose in-place active-Run resume, automatic
+revision 35 does **not** expose in-place active-Run resume, automatic
 tool replay, or exactly-once external effects. It provides durable evidence
 and deterministic recovery classification for a later explicit recovery API,
 not authority to guess whether an external side effect occurred.
@@ -2547,11 +2548,14 @@ only its own fields; every other view stays canonical empty, and the
   - `RUN_INPUT_PART_IMAGE`: `media_type` equal to one of `image/png`,
     `image/jpeg`, `image/gif`, or `image/webp` (the same allowlist the
     built-in Read tool derives from file extensions), plus non-empty `data` in
-    standard base64 with `=` padding and no whitespace; `text` canonical
-    empty. One image payload is bounded to
-    `MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1` (5,000,000 bytes — exactly the base64
-    encoding of the Read tool's 3.75 MB raw-image cap). Raw image bytes never
-    cross the ABI.
+    standard base64 with `=` padding and no whitespace whose decoded header
+    bytes match the declared `media_type` signature (PNG, JPEG, GIF87a/GIF89a,
+    or WebP; mismatched or non-image payloads are rejected with
+    `METASK_AGENTCORE_STATUS_INVALID_ARGUMENT` and a diagnostic naming the part
+    index, without relabeling); `text` canonical empty. One image payload is
+    bounded to `MAX_RUN_INPUT_IMAGE_DATA_BYTES_V1` (5,000,000 bytes — exactly
+    the base64 encoding of the Read tool's 3.75 MB raw-image cap). Raw image
+    bytes never cross the ABI.
 
   Every declared part length is bounded before the matching payload pointer is
   dereferenced, and the summed part payload (text, media type, and base64
@@ -2892,7 +2896,7 @@ Tools to the current catalog's, and the permission section's grants restore
 only where their binding names that connection. MCP grants in checkpoints
 exported before #389 carry the earlier connection-free binding, so restore
 invalidates them.
-The outer AgentCore ABI Revision 34 remains the sole compatibility boundary.
+The outer AgentCore ABI Revision 35 remains the sole compatibility boundary.
 
 ### Model-visible MCP diagnostics
 
@@ -3069,7 +3073,7 @@ needed.
   (`disableBypassPermissionsMode`, `disableAutoMode`) would also return
   `INVALID_ARGUMENT`, diagnostic `PermissionModeDisabled`; a Session's
   settings are the Host-imported rules, which cannot disable a mode, so this
-  does not occur in revision 34. None of these changes anything.
+  does not occur in revision 35. None of these changes anything.
 - **Effective point.** The first permission decision after the call returns
   `OK`: the first Tool call of the next Run, or, during a Run, the next Tool
   call that Run decides. A Tool call already decided runs to completion under
@@ -4179,10 +4183,19 @@ event projection.
 
 | Slot | Request | Result |
 |---|---|---|
-| `jobs->list(session, request_json, out_result_json, out_error)` | `{"if_changed_from"}` (optional) | `{"revision","changed":true,"shell":[…],"scheduled":[…],"agent":[…]}`, or `{"revision","changed":false}` when `revision` equals `if_changed_from` |
+| `jobs->list(session, request_json, out_result_json, out_error)` | `{"if_changed_from"}` (optional) | `{"revision","changed":true,"shell":[…],"scheduled":[…],"agent":[…],"teamwork":{…}}`, or `{"revision","changed":false}` when `revision` equals `if_changed_from` |
 | `jobs->describe(session, request_json, out_result_json, out_error)` | `{"kind","id","max_output_bytes":16384}` | `{"job":{…},"stdout":{"total_bytes","tail"},"stderr":{…}}` for `shell`, `{"job":{…}}` for `scheduled`, `{"job":{…},"output":{"total_bytes","tail"}}` for `agent` |
 | `jobs->cancel(session, request_json, out_result_json, out_error)` | `{"kind","id"}` | `{"job":{…}}` after it stopped |
 | `jobs->take_due(session, request_json, out_result_json, out_error)` | `{"limit":16}` | `{"prompts":[…]}` |
+
+The `teamwork` object contains a nullable `pending_run_id` and a `runs` array.
+Each entry records a `run_id` started by this Session and a boolean `running`
+read from the worker. Exited workers remain listed until Session destruction,
+including workers that exited before publishing a final event. This projection
+reads only memory and participates in the existing list revision. A pending
+proposal has no worker entry until start succeeds. To refresh while an interview
+is in progress, call `jobs->list` with `{}` for an unconditional snapshot.
+Wait for the query to return before destroying the Session.
 
 A `shell` job is `{"kind":"shell","id","monitor","status","exit_code","started_ms","ended_ms","command"}`
 with `status` `running`, `exited`, `killed` or `failed`; a `scheduled` job is
@@ -4789,7 +4802,6 @@ These user-visible differences are retained for this migration:
 | Behavior | ABI behavior | Reason and Host action |
 |---|---|---|
 | Approval in a background or `TaskBatch` sub-agent | a call requiring approval is denied; already allowed calls still run | `on_ui_request` belongs to the synchronous Run stack; there is no asynchronous approval protocol. The Host can stop background jobs with `jobs->cancel`. |
-| Cancelling a Teamwork interview | wait for the interview to return; `session->abort` cannot cancel it | an interview has no Session Run identity. The Host must keep the Session alive until the call returns. |
 | Stateful configuration MCP servers | Sessions in one Runtime share connections | connection ownership belongs to the Runtime. A Host needing isolation uses one Runtime per isolated state boundary. |
 
 ### Teamwork
@@ -4813,6 +4825,7 @@ otherwise) and runs only while the Session is idle (`BUSY` otherwise).
 |---|---|---|
 | `teamwork->prepare(session, request_json, out_result_json, out_error)` | `{"request"}` | `{"run_id","request","skip_interview","terms"}` |
 | `teamwork->interview(session, request_json, out_result_json, out_error)` | `{"run_id"}` | `{"run_id","outcome","proposal"}` |
+| `teamwork->abort_interview(session, request_json, out_result_json, out_error)` | `{"run_id"}` | `{}` |
 | `teamwork->start(session, request_json, out_result_json, out_error)` | `{"run_id","decision","text"}` | `{"run_id","outcome"}` |
 
 `prepare` reads the request's `[skip-interview]` and `[seats=...]` segments,
@@ -4859,8 +4872,16 @@ Session's built-ins. The Session owns the started run: `snapshot` reads its
 progress, and destroying the Session stops it, as leaving the CLI does
 (`metacodes --preview teamwork resume <run id> --approve` continues it). While a
 proposal is pending or a run is going, `update_permission_rules` and
-`reload_hooks` are BUSY. The interviewer cannot be cancelled through the ABI
-yet; its budget bounds it.
+`reload_hooks` are BUSY. Any thread may call `teamwork->abort_interview`
+with `{"run_id":"…"}` during the blocking interview. The call bypasses the Session mutation gate. A matching active
+interview accepts repeated cancellation (`OK`, result `{}`). The interview
+returns the `aborted` outcome when interrupted. A malformed ID returns
+`INVALID_ARGUMENT`. A completed interview returns `TOO_LATE`. An unknown or
+not-yet-interviewed ID, a poisoned Session or a Session being destroyed returns
+`INVALID_STATE`. Early cancellation has no effect on a future interview.
+Other teamwork workers keep their own cancellation signal. The host must keep
+the Session alive until the interview and concurrent calls return. It can then
+start an ordinary Run or prepare a new proposal on the same Session.
 
 ### Callback and concurrency matrix
 
@@ -4873,6 +4894,8 @@ yet; its budget bounds it.
 | `session_abort` | May run concurrently with the matching synchronous Run, including from a callback | Cooperative; callback or provider code that blocks can delay completion |
 | `session_submit_input` | May run concurrently with the matching synchronous Run, with abort, and with other `submit_input` calls, including from a callback | Never blocks on the Run; a refusal changes nothing and never ends, aborts, or poisons the Run |
 | `session_update_credential` | May run concurrently with any call on the same handle except `destroy`: a Run (also from inside its callbacks), compact, checkpoint export, mutations, `abort`, `submit_input`, and other updates, which are linearized | Never blocks and never returns `STATUS_BUSY`; a refusal keeps the previous credential and never ends, aborts, or poisons a Run |
+| `jobs->list` during Teamwork | May overlap prepare, interview and start | Reads the current in-memory worker state and pending proposal |
+| `teamwork->abort_interview` | May overlap the target interview, including from its callbacks | Only the matching interview receives cancellation |
 | `jobs->list_tasks` | May overlap any call on the same handle except `destroy`, including a Run and its callbacks; copies the local task ledger under the task-store lock | A refusal changes no Session state; the returned JSON owns its bytes |
 | `session_abort_compact` | May run concurrently only with the matching synchronous compact | Cancellation propagates to in-flight provider I/O |
 | `session_abort_shell` | May run concurrently with the matching synchronous `run_shell`, from any thread | Stops the command's process tree; `run_shell`'s result decides the outcome |
@@ -4896,7 +4919,8 @@ task ledger through `jobs->list_tasks`. A
 callback attempt to re-enter Run or destroy on the same handle returns
 `METASK_AGENTCORE_STATUS_BUSY`; callers must not spin or wait for that
 operation from inside the callback. Matching abort, matching `submit_input`,
-`update_credential`, and `jobs->list_tasks` are the concurrency exceptions to ordinary
+`update_credential`, `teamwork->abort_interview`, `jobs->list` during Teamwork,
+and `jobs->list_tasks` are the concurrency exceptions to ordinary
 Session operations. The Host must wait for every `session_abort`,
 `session_submit_input`, `session_abort_compact`, and `session_abort_shell` call to return before
 issuing any subsequent call on the same handle, including a new Run, compact,
@@ -5149,7 +5173,7 @@ reliable automatic classification.
 ### ABI evolution
 
 All v1 POD descriptors and the API table require their exact documented
-`struct_size`; every reserved field must be zero. While Revision 34 remains
+`struct_size`; every reserved field must be zero. While Revision 35 remains
 unreleased and experimental, an explicitly approved hard cut may replace its
 wire shape in place only when the library, headers, SDKs, consumers, tests, and
 documentation move atomically; the replaced bundle is void and no compatibility
@@ -5179,11 +5203,11 @@ names the script or test enforcing each rule):
 - A consumer's locked minor `X.Y` receives patch fixes on a `release/X.Y`
   branch (§4 of the release design).
 
-Revision 34's published POD offsets and sizes require a 64-bit pointer ABI.
+Revision 35's published POD offsets and sizes require a 64-bit pointer ABI.
 The header rejects 32-bit consumers at compile time; a future 32-bit contract
 would need separately specified layouts and consumer gates.
 
-Revision 34 has no root capability mask. The fifteen typed table pointers and
+Revision 35 has no root capability mask. The fifteen typed table pointers and
 their exact layouts are the complete ABI surface and are all mandatory.
 Concrete Runtime and Session configuration still determines which tools and
 callbacks are active; that configuration is not ABI capability negotiation.

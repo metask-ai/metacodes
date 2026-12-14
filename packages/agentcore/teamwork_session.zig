@@ -87,25 +87,37 @@ test "teamwork progress queue reports overflow and releases undelivered observat
 pub const State = struct {
     host: ?Host = null,
     proposal: ?*command.Proposal = null,
-    runs: std.ArrayList(*command.Background) = .empty,
+    mutex: Mutex = .{},
+    active_interview: ?*command.Background = null,
+    interviewed: std.ArrayList(types.RunId) = .empty,
+    observer_abort: types.AbortSignal = types.AbortSignal.init(),
+    runs: std.ArrayList(Run) = .empty,
+
     abort: types.AbortSignal = types.AbortSignal.init(),
     state_root: []const u8 = "",
     observers: ?Observers = null,
     pending: ProgressQueue = .{},
     observation_status: u32 = wire.STATUS_OK,
 
+    const Run = struct { id: types.RunId, worker: ?*command.Background };
+
     pub fn deinit(self: *State) void {
         self.stopBackground();
+        self.interviewed.deinit(allocator);
+        self.runs.deinit(allocator);
         ProgressQueue.release(&self.pending.items);
+        self.* = .{};
     }
 
     pub fn stopBackground(self: *State) void {
         self.abort.abort(.user_ctrl_c);
         if (self.proposal) |proposal| proposal.deps.observer = null;
         self.discardProposal();
-        for (self.runs.items) |run| run.stop();
-        self.runs.deinit(allocator);
-        self.runs = .empty;
+        for (self.runs.items) |*record| {
+            const job = record.worker orelse continue;
+            job.stopWorker();
+            self.releaseFinished(record);
+        }
         self.abort = types.AbortSignal.init();
     }
 
@@ -116,15 +128,17 @@ pub const State = struct {
 
     pub fn holdsSession(self: *const State) bool {
         if (self.proposal != null) return true;
-        for (self.runs.items) |run| {
-            if (!run.finished()) return true;
+        for (self.runs.items) |record| {
+            if (record.worker) |job| if (!job.finished()) return true;
         }
         return false;
     }
 
     fn discardProposal(self: *State) void {
         const proposal = self.proposal orelse return;
+        self.mutex.lock();
         self.proposal = null;
+        self.mutex.unlock();
         proposal.destroy();
     }
 
@@ -136,14 +150,69 @@ pub const State = struct {
         return proposal;
     }
 
-    fn keepRun(self: *State, run: *command.Background) error{OutOfMemory}!void {
-        var index: usize = 0;
-        while (index < self.runs.items.len) {
-            if (self.runs.items[index].finished()) {
-                self.runs.swapRemove(index).stop();
-            } else index += 1;
+    fn releaseFinished(self: *State, record: *Run) void {
+        const worker = record.worker.?;
+        std.debug.assert(worker.finished());
+        self.mutex.lock();
+        record.worker = null;
+        self.mutex.unlock();
+        worker.stop();
+    }
+
+    fn reserveRun(self: *State) !void {
+        for (self.runs.items) |*record| {
+            if (record.worker) |job| if (job.finished()) self.releaseFinished(record);
         }
-        try self.runs.append(allocator, run);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.runs.ensureUnusedCapacity(allocator, 1);
+    }
+
+    pub fn writeActivity(self: *State, out: *Writer) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try out.raw("{\"pending_run_id\":");
+        try out.optionalString(if (self.proposal) |proposal| proposal.id.slice() else null);
+        try out.raw(",\"runs\":[");
+        for (self.runs.items, 0..) |record, i| {
+            if (i > 0) try out.raw(",");
+            try out.raw("{\"run_id\":");
+            try out.string(record.id.slice());
+            try out.raw(",\"running\":");
+            try out.boolean(if (record.worker) |job| !job.finished() else false);
+            try out.raw("}");
+        }
+        try out.raw("]}");
+    }
+
+    fn runInterview(self: *State, proposal: *command.Proposal) !command.Proposal.Drafted {
+        if (proposal.draft) |text| return .{ .text = text };
+        const job = proposal.job.?;
+        {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+            try self.interviewed.append(allocator, proposal.id);
+            self.active_interview = job;
+        }
+        const result = proposal.runInterview(&self.observer_abort);
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        self.active_interview = null;
+        if (job.interview_abort.isAborted()) return .aborted;
+        return result;
+    }
+
+    fn cancelInterview(self: *State, id: types.RunId) u32 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (self.active_interview) |active| if (active.id.eql(id)) {
+            active.interview_abort.abort(.user_ctrl_c);
+            return wire.STATUS_OK;
+        };
+        for (self.interviewed.items) |seen| {
+            if (seen.eql(id)) return wire.STATUS_TOO_LATE;
+        }
+        return wire.STATUS_INVALID_STATE;
     }
 };
 
@@ -235,7 +304,9 @@ pub fn prepare(session: *AgentSession, state: *State, request_json: []const u8, 
     const observer = if (state.observers) |*observers| observers.interview.changes() else null;
     const proposal = command.Proposal.create(state.host.?.appHost(), session.workspace.root, request.request, observer) catch |err|
         return refused(failure, err);
+    state.mutex.lock();
     state.proposal = proposal;
+    state.mutex.unlock();
     var out = Writer.init();
     defer out.deinit();
     writeProposal(&out, proposal) catch return auth.outOfMemory(failure);
@@ -247,7 +318,7 @@ pub fn interviewProposal(state: *State, request_json: []const u8, failure: *Fail
     defer arena_state.deinit();
     const request = try provider.parse(RunRequest, arena_state.allocator(), request_json, failure);
     const proposal = try state.pendingProposal(request.run_id, failure);
-    const drafted = proposal.runInterview(&state.abort) catch |err| {
+    const drafted = state.runInterview(proposal) catch |err| {
         state.discardProposal();
         try state.checkObservation(failure);
         return refused(failure, err);
@@ -259,6 +330,20 @@ pub fn interviewProposal(state: *State, request_json: []const u8, failure: *Fail
     if (drafted != .text) state.discardProposal();
     try state.checkObservation(failure);
     return out.finish() catch auth.outOfMemory(failure);
+}
+
+pub fn abortInterview(state: *State, request_json: []const u8, failure: *Failure) Error![]u8 {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const request = try provider.parse(RunRequest, arena.allocator(), request_json, failure);
+    const id = types.RunId.parse(request.run_id) catch return provider.invalid(failure, "invalid_run_id", &.{});
+    const result = allocator.dupe(u8, "{}") catch return auth.outOfMemory(failure);
+    errdefer allocator.free(result);
+    return switch (state.cancelInterview(id)) {
+        wire.STATUS_OK => result,
+        wire.STATUS_TOO_LATE => auth.refuse(failure, wire.STATUS_TOO_LATE, "the interview has returned"),
+        else => auth.refuse(failure, wire.STATUS_INVALID_STATE, "the interview is not active"),
+    };
 }
 
 pub fn start(state: *State, request_json: []const u8, failure: *Failure) Error![]u8 {
@@ -285,7 +370,7 @@ pub fn start(state: *State, request_json: []const u8, failure: *Failure) Error![
             break :edited .{ .text = text, .source = .user_edited };
         } else .{ .text = draft, .source = proposal.unchangedSource() },
     };
-    state.runs.ensureUnusedCapacity(allocator, 1) catch return auth.outOfMemory(failure);
+    state.reserveRun() catch return auth.outOfMemory(failure);
     if (proposal.cfg.candidates.len != 0) {
         if (state.host.?.session.kg) |kg| kg.prepareWorkerClients();
     }
@@ -296,11 +381,11 @@ pub fn start(state: *State, request_json: []const u8, failure: *Failure) Error![
         if (err == error.ResourceLimit) return auth.refuse(failure, wire.STATUS_RESOURCE_LIMIT, "teamwork progress queue is full");
         return refused(failure, err);
     };
-    state.discardProposal();
-    state.keepRun(job) catch {
-        job.stop();
-        return auth.outOfMemory(failure);
-    };
+    state.mutex.lock();
+    state.runs.appendAssumeCapacity(.{ .id = id, .worker = job });
+    state.proposal = null;
+    state.mutex.unlock();
+    proposal.destroy();
     return respond(failure, id, "started");
 }
 

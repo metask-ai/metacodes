@@ -463,6 +463,7 @@ test "fromErrorName maps image and MCP capability errors" {
     const mismatch = fromErrorName("ImageContentMismatch", try a.dupe(u8, "d"));
     defer mismatch.deinit(a);
     try std.testing.expectEqual(Code.invalid_args, mismatch.code);
+    try std.testing.expectEqual(Category.user_error, mismatch.category);
     try std.testing.expect(mismatch.recoverable);
     const none = fromErrorName("NoMcpSessions", try a.dupe(u8, "d"));
     defer none.deinit(a);

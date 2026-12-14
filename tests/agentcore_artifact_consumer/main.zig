@@ -21,7 +21,7 @@ fn readGoal(
 }
 
 comptime {
-    if (wire.ABI_REVISION != 34 or
+    if (wire.ABI_REVISION != 35 or
         wire.MAX_STREAM_RETRY_BUDGET_V1 != 8 or
         wire.MAX_CREDENTIAL_BYTES_V1 != 16 * 1024 or
         wire.MAX_SUBMITTED_INPUTS_V1 != 64 or
@@ -1223,7 +1223,7 @@ pub fn main(init: std.process.Init) !void {
     // reusable. Then select the model the Host declared vision-capable.
     const probe_parts = [_]wire.RunInputPartV1{
         sdk.textPart("describe the attached icon"),
-        sdk.imagePart("image/png", "aWNvbi1ieXRlcw=="),
+        sdk.imagePart("image/png", "iVBORw0KGgo="),
     };
     try expectStatus(.image_input_capability_unknown, api.session().runMultimodal(
         session,
@@ -1268,7 +1268,7 @@ pub fn main(init: std.process.Init) !void {
     // an ordered text+image parts array is a first-class Run input.
     const multimodal_parts = [_]wire.RunInputPartV1{
         sdk.textPart("describe the attached icon"),
-        sdk.imagePart("image/png", "aWNvbi1ieXRlcw=="),
+        sdk.imagePart("image/png", "iVBORw0KGgo="),
     };
     // Revision 22: a Host west of UTC gives its offset for this Run.
     var west_options = options;
@@ -1395,7 +1395,7 @@ pub fn main(init: std.process.Init) !void {
     try expectStatus(.ok, api.runtime().destroy()(runtime, &diagnostic), diagnostic);
     runtime = null;
 
-    std.debug.print("AgentCore source-free consumer: Revision 34 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions, knowledge graph status and teamwork snapshots, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
+    std.debug.print("AgentCore source-free consumer: Revision 35 Agent Runtime, runtime settings, auth status, login and logout, provider configuration, model offers, agents and MCP configuration, saved sessions, knowledge graph status and teamwork snapshots, stream retry budget, rewind to a user message, credential rotation, goals, host-scheduled team, time context, Host model capabilities, active-Run input, prompt profile, permission mode update, OpenAI Responses, multimodal input, active-Run journal, Host/MCP streaming, process-plugin configuration, Workspace Skill Catalog, tools, checkpoint, Runtime rebuild, restore and continued Run OK\n", .{});
 }
 
 /// Revision 25 (#336): one Session's provider credential, rotated twice
