@@ -1,35 +1,17 @@
 const std = @import("std");
 const sdk = @import("agentcore-sdk");
 const app_mod = @import("metacodes-runner").app_root;
-const permission = @import("metacodes-internal").permission;
-const permission_settings = permission.settings;
+const policy = app_mod.PermissionPolicy;
 pub const response = @import("permission_choice.zig").response;
-const log = @import("metacodes-base").util.log;
-
-pub const Error = permission_settings.RuleSetError;
+pub const rememberAllow = policy.rememberAllow;
+pub const rememberDeny = policy.rememberDeny;
+pub const Error = policy.Error;
 
 pub const Lists = struct {
     allow: []const []const u8 = &.{},
     ask: []const []const u8 = &.{},
     deny: []const []const u8 = &.{},
 };
-
-pub fn rememberAllow(app: *app_mod.App, tool: []const u8) void {
-    app.session_rules.rememberAllow(tool);
-    const context = &app.permission_ctx;
-    if (context.always_allow != .settings_file or context.match_ctx.home.len == 0) return;
-    var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-    defer arena.deinit();
-    var path: [std.fs.max_path_bytes]u8 = undefined;
-    const project: ?[]const u8 = if (context.match_ctx.project_root.len > 0) context.match_ctx.project_root else null;
-    _ = permission.settings_writer.addAllowRule(arena.allocator(), project, context.match_ctx.home, tool, &path) catch |err| {
-        log.warn("permission", "the allow rule for {s} could not be saved: {s}", .{ tool, @errorName(err) });
-    };
-}
-
-pub fn rememberDeny(app: *app_mod.App, tool: []const u8) void {
-    app.session_rules.rememberDeny(tool);
-}
 
 pub const Rules = struct {
     arena: std.heap.ArenaAllocator,
@@ -65,58 +47,17 @@ pub const Rules = struct {
     pub fn fromApp(gpa: std.mem.Allocator, app: *app_mod.App) Error!*Rules {
         var scratch = std.heap.ArenaAllocator.init(gpa);
         defer scratch.deinit();
-        const s = scratch.allocator();
-        var allow: Collector = .{};
-        var ask: Collector = .{};
-        var deny: Collector = .{};
-        if (app.settings) |*settings| for (settings.layers) |layer| {
-            for (layer.allow) |rule| try allow.add(s, rule.raw);
-            for (layer.ask) |rule| try ask.add(s, rule.raw);
-            for (layer.deny) |rule| try deny.add(s, rule.raw);
-        };
-        if (app.rule_set) |*legacy| for (legacy.rules.items) |rule| {
-            const qualified = rule.command_prefix != null or rule.path_glob != null;
-            switch (rule.decision) {
-                .allow => if (!qualified) try allow.add(s, rule.tool),
-                .ask => try ask.add(s, rule.tool),
-                .deny => try deny.add(s, rule.tool),
-            }
-        };
-        const remembered = remembered: {
-            const session_rules = &app.session_rules;
-            _ = session_rules.mutex.lock();
-            defer _ = session_rules.mutex.unlock();
-            for (session_rules.always_allow[0..session_rules.always_allow_count]) |tool| try allow.add(s, try s.dupe(u8, tool));
-            for (session_rules.session_deny[0..session_rules.session_deny_count]) |tool| try deny.add(s, try s.dupe(u8, tool));
-            break :remembered session_rules.always_allow_count + session_rules.session_deny_count;
-        };
-        const lists: Lists = .{ .allow = allow.items.items, .ask = ask.items.items, .deny = deny.items.items };
-        var compiled = try permission_settings.buildRuleSet(gpa, .{ .allow = lists.allow, .ask = lists.ask, .deny = lists.deny }, .{});
-        compiled.deinit();
-        const rules = try create(gpa, lists);
-        rules.remembered = remembered;
+        const snapshot = try policy.snapshot(app, scratch.allocator());
+        const rules = try create(gpa, .{ .allow = snapshot.allow, .ask = snapshot.ask, .deny = snapshot.deny });
+        rules.remembered = snapshot.remembered;
         return rules;
     }
 
-    pub fn rememberedCount(app: *app_mod.App) usize {
-        const session_rules = &app.session_rules;
-        _ = session_rules.mutex.lock();
-        defer _ = session_rules.mutex.unlock();
-        return session_rules.always_allow_count + session_rules.session_deny_count;
-    }
+    pub const rememberedCount = policy.rememberedCount;
 
     pub fn destroy(self: *Rules, gpa: std.mem.Allocator) void {
         self.arena.deinit();
         gpa.destroy(self);
-    }
-};
-
-const Collector = struct {
-    items: std.ArrayList([]const u8) = .empty,
-
-    fn add(self: *Collector, a: std.mem.Allocator, rule: []const u8) error{OutOfMemory}!void {
-        for (self.items.items) |existing| if (std.mem.eql(u8, existing, rule)) return;
-        try self.items.append(a, rule);
     }
 };
 

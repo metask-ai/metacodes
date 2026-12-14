@@ -162,6 +162,7 @@ const mcp_follow = @import("metacodes-internal").mcp.follow;
 const mcp_config_mod = @import("metacodes-internal").mcp.config;
 const tool_changes_mod = @import("metacodes-internal").core.tool_changes;
 const util_time_mod = @import("metacodes-internal").util.time;
+pub const PermissionPolicy = @import("app/permission_policy.zig");
 pub const KgCommands = @import("app/kg_commands.zig");
 const kg_startup = @import("metacodes-internal").kg.startup;
 const time_context_mod = @import("metacodes-internal").core.time_context;
@@ -1584,6 +1585,50 @@ pub const App = struct {
         if (app.openai_client) |*client| {
             client.token_refresh.disarm();
         }
+    }
+
+    pub fn answerSideQuery(app: *App, allocator: std.mem.Allocator, prompt: []const u8) ![]u8 {
+        if (app.abort.isAborted()) return error.Aborted;
+        const system = "You answer one request about a conversation that the user quotes. " ++
+            "No tools are available in this request: answer from the quoted conversation alone, in plain text.";
+        const messages = [_]types.ApiMessage{.{
+            .role = .user,
+            .content = &[_]types.ApiContent{.{ .text = prompt }},
+        }};
+        const stream = app.provider().sendStream(&messages, system, null, &app.abort, null, null, "") catch |err| {
+            if (app.abort.isAborted()) return error.Aborted;
+            return err;
+        };
+        defer stream.deinit();
+        const stream_owner = app.allocator;
+        var text: std.ArrayList(u8) = .empty;
+        errdefer text.deinit(allocator);
+        while (true) {
+            if (app.abort.isAborted()) return error.Aborted;
+            const event = stream.next() catch |err| {
+                if (app.abort.isAborted()) return error.Aborted;
+                return err;
+            } orelse break;
+            switch (event) {
+                .text => |bytes| {
+                    defer stream_owner.free(bytes);
+                    try text.appendSlice(allocator, bytes);
+                },
+                .thinking, .reasoning_item, .web_search_query => |bytes| stream_owner.free(bytes),
+                .tool_use_start => |tool| {
+                    stream_owner.free(tool.id);
+                    stream_owner.free(tool.name);
+                    stream_owner.free(tool.input_json);
+                },
+                .web_search_result => |result| {
+                    stream_owner.free(result.ui_text);
+                    stream_owner.free(result.content_json);
+                },
+                .usage, .done => {},
+            }
+        }
+        if (app.abort.isAborted()) return error.Aborted;
+        return try text.toOwnedSlice(allocator);
     }
 
     /// 组装层选 Provider:据 config.provider_kind 返回对应后端的中立 Provider。
