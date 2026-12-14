@@ -71,17 +71,17 @@ test "a drag that narrows two columns between frames erases the box at once and 
     r.beginInput(.builtin);
     defer r.endInput();
     r.setInput("", 0);
-    r.render(fx.app);
+    r.render(fx.menu());
     const prompt_row: usize = 9;
     try expectOneBoxAt(t, prompt_row);
 
     try t.resize(12, 99, true);
-    r.render(fx.app);
+    r.render(fx.menu());
     try expectNoRegion(t);
     for (drag) |cols| {
         Clock.now += 100;
         try t.resize(12, cols, true);
-        r.render(fx.app);
+        r.render(fx.menu());
         try expectNoRegion(t);
         try testing.expect(!r.takeResizeSettled());
         try testing.expectEqual(@as(i32, 200), r.resizeWaitMs(200));
@@ -94,7 +94,7 @@ test "a drag that narrows two columns between frames erases the box at once and 
     try testing.expectEqual(@as(i32, 0), r.resizeWaitMs(200));
     try testing.expect(r.takeResizeSettled());
     try testing.expectEqual(@as(i32, 200), r.resizeWaitMs(200));
-    r.render(fx.app);
+    r.render(fx.menu());
     try expectOneBoxAt(t, prompt_row);
 }
 
@@ -108,32 +108,30 @@ test "a resize that keeps the width redraws the box at once" {
     r.beginInput(.builtin);
     defer r.endInput();
     r.setInput("", 0);
-    r.render(fx.app);
+    r.render(fx.menu());
     try expectOneBoxAt(t, 9);
 
     try t.resize(10, 100, true);
-    r.render(fx.app);
+    r.render(fx.menu());
     try expectOneBoxAt(t, 7);
     try testing.expect(!r.takeResizeSettled());
 }
 
 test "a drag during a streaming reply keeps every line and leaves one region" {
-    const fx = try harness.AppFixture.create(gpa);
-    defer fx.destroy();
     const t = try settlingTerm(12, 100);
     defer t.destroy();
     const r = &t.region;
     var expected: std.ArrayList(u8) = .empty;
     defer expected.deinit(gpa);
 
-    r.enterGenerating(fx.app, null);
-    r.tickSpinner(fx.app);
+    r.enterGenerating(null);
+    r.tickSpinner();
     for (0..10) |i| {
         var buf: [32]u8 = undefined;
         const line = try std.fmt.bufPrint(&buf, "reply {d}\n", .{i});
         r.writeGenText(line);
         try expected.appendSlice(gpa, line);
-        r.tickSpinner(fx.app);
+        r.tickSpinner();
     }
     try t.sync();
     try testing.expectEqual(@as(usize, 1), try t.screen.countRows(.screen, harness.isPromptRow));
@@ -149,18 +147,18 @@ test "a drag during a streaming reply keeps every line and leaves one region" {
         const line = try std.fmt.bufPrint(&buf, "during the drag {d}\n", .{k});
         r.writeGenText(line);
         try expected.appendSlice(gpa, line);
-        r.tickSpinner(fx.app);
+        r.tickSpinner();
         try expectNoRegion(t);
     }
 
     Clock.now += RenderRegion.resize_settle_ms;
-    r.tickSpinner(fx.app);
+    r.tickSpinner();
     const seen = try regionRows(t);
     try testing.expectEqual(@as(usize, 1), try t.screen.countRows(.screen, harness.isPromptRow));
     try testing.expectEqual(@as(usize, 3), seen.screen);
     try testing.expectEqual(@as(usize, 0), seen.history);
 
-    r.leaveGenerating(fx.app);
+    r.leaveGenerating();
     const transcript = try t.transcriptAlloc(.{});
     defer gpa.free(transcript);
     try testing.expectEqualStrings(std.mem.trimEnd(u8, expected.items, "\n"), transcript);

@@ -34,17 +34,17 @@ const EnvGuard = struct {
     }
 };
 
-/// A real App (the generation-phase region draws its spinner, footer and
-/// border colour from it) in a throwaway HOME, with probes and the KG
-/// daemon off. Heap-pinned: the App keeps pointers into the I/O runtime.
 pub const AppFixture = struct {
     gpa: std.mem.Allocator,
     tmp: std.testing.TmpDir,
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
     guards: [3]EnvGuard,
-    theme_before: cc.tui_theme.Theme,
     app: *App,
+
+    pub fn menu(self: *const AppFixture) cc.repl_picker_host.AccountMenu {
+        return cc.repl_picker_host.accountMenu(self.app);
+    }
 
     pub fn create(gpa: std.mem.Allocator) !*AppFixture {
         const self = try gpa.create(AppFixture);
@@ -72,14 +72,10 @@ pub const AppFixture = struct {
         self.io_rt = @import("platform").signal.threadedIo(arena, .{});
         errdefer self.io_rt.deinit();
         self.app = try App.init(arena, self.io_rt.io(), config, "test-key");
-        // Colour on, so SGR runs reach the screen and take part in comparisons.
-        self.theme_before = cc.session_theme.theme;
-        cc.session_theme.theme = cc.tui_theme.select(.dark, .basic_16);
         return self;
     }
 
     pub fn destroy(self: *AppFixture) void {
-        cc.session_theme.theme = self.theme_before;
         self.app.deinit();
         self.io_rt.deinit();
         var i = self.guards.len;
@@ -135,6 +131,7 @@ pub const Term = struct {
     screen: vterm.Screen,
     fed: usize = 0,
     merging: bool = false,
+    theme_before: cc.tui_theme.Theme,
 
     pub const Options = struct {
         rows: usize = 24,
@@ -162,12 +159,14 @@ pub const Term = struct {
             // never sees a resize.
             .region = RenderRegion.init(opts.region_gpa orelse gpa, -1, cc.tui_theme.select(.dark, .basic_16), .basic_16),
             .screen = undefined,
+            .theme_before = cc.session_theme.theme,
         };
         errdefer {
             self.region.deinit();
             self.out.deinit();
         }
         self.screen = try vterm.Screen.init(gpa, opts.rows, opts.cols, .{ .autowrap = opts.autowrap });
+        cc.session_theme.theme = self.region.theme;
         self.region.rows = @intCast(opts.rows);
         self.region.cols = @intCast(opts.cols);
         self.region.sink = &self.out.writer;
@@ -179,6 +178,7 @@ pub const Term = struct {
     }
 
     pub fn destroy(self: *Term) void {
+        cc.session_theme.theme = self.theme_before;
         self.region.deinit();
         self.out.deinit();
         self.screen.deinit();

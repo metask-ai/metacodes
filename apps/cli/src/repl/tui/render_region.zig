@@ -15,7 +15,7 @@
 const std = @import("std");
 const sync = @import("platform").sync;
 const screen_mirror = @import("screen_mirror.zig");
-const app_mod = @import("metacodes-runner").app_root;
+const account = @import("account_menu.zig");
 const PermissionMode = @import("agentcore-sdk").protocol.PermissionMode;
 const ansi = @import("ansi.zig");
 const term = @import("term.zig");
@@ -63,11 +63,12 @@ pub fn flushPendingOnPanic() bool {
 
 pub const PanelSource = abi_panels.Source;
 
-pub const ModeSource = struct {
+pub const SessionSource = struct {
     ctx: *anyopaque,
     read: *const fn (ctx: *anyopaque) PermissionMode,
     pending: *const fn (ctx: *anyopaque) ?PermissionMode,
     cycle: *const fn (ctx: *anyopaque) void,
+    output_tokens: *const fn (ctx: *anyopaque) u64,
 };
 
 pub const RenderRegion = struct {
@@ -165,8 +166,6 @@ pub const RenderRegion = struct {
     // 在一对 draw/erase 之间改掉,导致 erase 选错分支 → 光标错位一行 → print 落到 scrollback。
     region_drawn_pending_nl: bool = false,
     region_drawn_pending_col: u16 = 0,
-    // 生成期 app 指针(enterGenerating 存),供 writeGenText 在 print 后重画区(无需经 RegionWriter 传)。
-    gen_app: ?*const app_mod.App = null,
     // 生成期待发送队列指针(渲染预览用;watcher 入队后重画)。
     gen_queue: ?*msg_queue.MsgQueue = null,
     // 生成期行缓冲:LLM 文本逐 token 来,攒到遇 \n 才整行输出(避免逐字闪烁)。
@@ -218,7 +217,7 @@ pub const RenderRegion = struct {
     resize_settles_at: ?i64 = null,
     clock_ms: *const fn () i64 = util_time.nowMs,
     teamwork_board: ?*teamwork_board.Board = null,
-    mode_source: ?ModeSource = null,
+    session_source: ?SessionSource = null,
     panel_source: ?PanelSource = null,
     teamwork_revision: u64 = 0,
     input_marks: bool = false,
@@ -333,14 +332,13 @@ pub const RenderRegion = struct {
         if (h == 0 or h > rows) return 1;
         return rows - h + 1;
     }
-    pub fn exitExclusiveOverlay(self: *RenderRegion, app: *const app_mod.App) void {
+    pub fn exitExclusiveOverlay(self: *RenderRegion) void {
         if (self.inGeneration()) {
             // footer 残影根因(真机 Warp + DSR 诊断坐实):alt-screen 退出 `?1049l` 主缓冲恢复**不精确**
             // (游标列不还原、偶尔行偏 1),旧版"假设恢复干净直接重画"→ 旧固定区行残留。
             // 修复点不在这里特判,而在 drawGenRegion 开头的 `ESC[0J`(每次区重画都把区下方主动清净)——
             // 单一机制、不依赖 ?1049/DECRC 的恢复精度(DSR 证明 Warp 对 DECSC/DECRC 也不还原列,已删那条死路)。
             // overlay 期间的 resize 由 paintLocked 开头量。
-            _ = app;
             self.region_dirty = true;
             self.paintLocked(.as_needed, "");
         }
@@ -532,7 +530,7 @@ pub const RenderRegion = struct {
             self.anchor.awaiting = null;
         }
         const wanted = region == .as_needed and (self.region_dirty or self.region_drawn) and
-            self.gen_app != null and self.inGeneration();
+            self.inGeneration();
         const draw = wanted and !self.resizeSettling();
         const held_off = wanted and !draw;
         self.region_dirty = held_off;
@@ -557,7 +555,7 @@ pub const RenderRegion = struct {
             self.updatePendingTail(part);
             self.text_since_top = self.text_since_top.through(part, self.cols);
         }
-        if (draw) self.drawGenRegion(self.gen_app.?);
+        if (draw) self.drawGenRegion();
         if (framed) w.writeAll(ansi.sync.end) catch {};
         self.frame_active = false;
         self.flushScratch();
@@ -1023,10 +1021,10 @@ pub const RenderRegion = struct {
     ///   ╰──────────────────────────────╯   ← 下边框
     ///    ? for shortcuts · shift+tab to cycle (mode)        N tokens   ← footer(dim)
     /// 不持锁版本(内部用);公开 render 持锁。输入期 wrapper。
-    fn renderInner(self: *RenderRegion, app: *const app_mod.App) void {
+    fn renderInner(self: *RenderRegion, menu: account.Source) void {
         // 固定区的输入形态只属于输入期:idle 时没有输入框可画。
         const ip = self.ui.inputPhaseConst() orelse return;
-        self.renderFrameInner(app, ip.interaction.editor.view, ip.interaction.editor.cursor);
+        self.renderFrameInner(menu, ip.interaction.editor.view, ip.interaction.editor.cursor);
     }
 
     /// 【仅输入期】重画输入框:上边框 + ❯content(多行)+ 下边框 + [slash 菜单] + footer。
@@ -1162,7 +1160,7 @@ pub const RenderRegion = struct {
         panels.cancel_running_agents(panels.ctx);
     }
 
-    fn renderFrameInner(self: *RenderRegion, app: *const app_mod.App, content: []const u8, cursor: usize) void {
+    fn renderFrameInner(self: *RenderRegion, menu: account.Source, content: []const u8, cursor: usize) void {
         if (self.resizedAwaitingCursor(self.observeSize())) return;
         if (self.resizeSettling()) return self.eraseForResize();
         const drop = self.takeTopDrop(false);
@@ -1256,7 +1254,7 @@ pub const RenderRegion = struct {
         // Menus the draft opens stay closed after Esc until the draft changes.
         const menus = picker_rows == 0 and !self.menusDismissed(content);
         // -- /models 两级菜单:账号 API key → 该 key 可用模型 --
-        const models_menu_rows = if (menus) self.drawModelsPickerMenu(w, app, content) else 0;
+        const models_menu_rows = if (menus) self.drawModelsPickerMenu(w, menu, content) else 0;
         new_rows += models_menu_rows;
         // -- slash 命令菜单(`/` 前缀,在下边框与 footer 之间垂直列出)--
         if (menus and models_menu_rows == 0) new_rows += self.drawSlashMenu(w, content);
@@ -1280,7 +1278,7 @@ pub const RenderRegion = struct {
                 // mode==='bash' → `! for bash mode`;无 mode part / token)。
                 w.print("{s}  ! for bash mode{s}", .{ self.theme.dim, self.theme.reset }) catch {};
             } else {
-                self.drawFooter(w, app);
+                self.drawFooter(w);
             }
             new_rows += 1;
         }
@@ -1321,23 +1319,21 @@ pub const RenderRegion = struct {
         }
     }
 
-    fn footerMode(self: *const RenderRegion, app: *const app_mod.App) PermissionMode {
-        if (self.mode_source) |source| {
+    fn footerMode(self: *const RenderRegion) PermissionMode {
+        if (self.session_source) |source| {
             const mode = source.read(source.ctx);
             return if (mode == .default) self.ui.footer.mode else mode;
         }
-        const live = app.permMode();
-        return if (live == .default) self.ui.footer.mode else footer_widget.nativeMode(live);
+        return self.ui.footer.mode;
     }
 
     pub fn pendingPermissionMode(self: *const RenderRegion) ?PermissionMode {
-        const source = self.mode_source orelse return null;
+        const source = self.session_source orelse return null;
         return source.pending(source.ctx);
     }
 
-    pub fn cyclePermissionMode(self: *RenderRegion, app: *app_mod.App) void {
-        if (self.mode_source) |source| return source.cycle(source.ctx);
-        app.cyclePermMode();
+    pub fn cyclePermissionMode(self: *RenderRegion) void {
+        if (self.session_source) |source| source.cycle(source.ctx);
     }
 
     /// 画一条横边框线。对齐 cc 2.1.x:输入框是上下两条**全宽水平线**(无圆角、无左右竖线),
@@ -1445,29 +1441,25 @@ pub const RenderRegion = struct {
         return complete.modelsMenuOpen(self.slashCatalog(), line);
     }
 
-    fn drawModelsPickerMenu(self: *RenderRegion, w: *std.Io.Writer, app: *const app_mod.App, content: []const u8) u16 {
+    fn drawModelsPickerMenu(self: *RenderRegion, w: *std.Io.Writer, menu: account.Source, content: []const u8) u16 {
         if (!complete.modelsMenuOpen(self.slashCatalog(), content)) return 0;
         const phase = self.ui.inputPhaseConst() orelse return 0;
         return switch (phase.models_menu) {
-            .keys => self.drawApiKeyMenu(w, app),
-            .models => self.drawModelCatalogMenuForTitle(w, app, "Models for selected API key"),
-            .reasoning => |index| self.drawReasoningMenu(w, app, index),
+            .keys => self.drawApiKeyMenu(w, menu.keys(menu.ctx, self.slashSel())),
+            .models => self.drawModelCatalogMenu(w, menu.models(menu.ctx, self.slashSel())),
+            .reasoning => |index| self.drawReasoningMenu(w, menu.reasoning(menu.ctx, index)),
         };
     }
 
-    fn drawReasoningMenu(self: *RenderRegion, w: *std.Io.Writer, app: *const app_mod.App, model_idx: usize) u16 {
+    fn drawReasoningMenu(self: *RenderRegion, w: *std.Io.Writer, menu: account.Reasoning) u16 {
         const th = self.theme;
-        const entries = app.api_client.catalog.entries.items;
-        const Choice = @TypeOf(entries[0].menuReasoningChoices().buffer[0]);
-        const default_only = [_]Choice{.{ .effort = null, .label = "default" }};
-        const found = if (model_idx < entries.len) entries[model_idx].menuReasoningChoices() else null;
-        const choices = if (found) |*c| c.slice() else &default_only;
+        const choices = if (menu.len == 0) &[_][]const u8{"default"} else menu.labels[0..menu.len];
         var rows: u16 = 0;
 
         w.writeAll(ansi.clear.line) catch {};
         w.print("  {s}Reasoning effort{s}", .{ th.accent, th.reset }) catch {};
-        if (model_idx < entries.len) {
-            w.print(" {s}for {s}{s}", .{ th.dim, entries[model_idx].model_id, th.reset }) catch {};
+        if (menu.model_id) |model_id| {
+            w.print(" {s}for {s}{s}", .{ th.dim, model_id, th.reset }) catch {};
         }
         w.writeAll("\r\n") catch {};
         rows += 1;
@@ -1477,23 +1469,22 @@ pub const RenderRegion = struct {
             const selected = i == selected_idx;
             const color = if (selected) th.accent else th.dim;
             w.writeAll(ansi.clear.line) catch {};
-            w.print("  {s}{s} {s}{s}", .{ color, if (selected) ">" else " ", choice.label, th.reset }) catch {};
+            w.print("  {s}{s} {s}{s}", .{ color, if (selected) ">" else " ", choice, th.reset }) catch {};
             w.writeAll("\r\n") catch {};
             rows += 1;
         }
         return rows;
     }
 
-    fn drawApiKeyMenu(self: *RenderRegion, w: *std.Io.Writer, app: *const app_mod.App) u16 {
+    fn drawApiKeyMenu(self: *RenderRegion, w: *std.Io.Writer, page: account.Page(account.Key)) u16 {
         const th = self.theme;
-        const entries = app.api_key_catalog.entries.items;
         var rows: u16 = 0;
 
         w.writeAll(ansi.clear.line) catch {};
         w.print("  {s}API keys for this account{s}", .{ th.accent, th.reset }) catch {};
-        if (entries.len > 0) {
-            w.print(" {s}({d}){s}", .{ th.dim, entries.len, th.reset }) catch {};
-        } else if (app.apiKeyCatalogLoading()) {
+        if (page.total > 0) {
+            w.print(" {s}({d}){s}", .{ th.dim, page.total, th.reset }) catch {};
+        } else if (page.loading) {
             w.print(" {s}(loading){s}", .{ th.dim, th.reset }) catch {};
         } else {
             w.print(" {s}(unavailable){s}", .{ th.dim, th.reset }) catch {};
@@ -1501,23 +1492,23 @@ pub const RenderRegion = struct {
         w.writeAll("\r\n") catch {};
         rows += 1;
 
-        if (entries.len == 0 and app.apiKeyCatalogLoading()) {
+        if (page.total == 0 and page.loading) {
             w.writeAll(ansi.clear.line) catch {};
             w.print("  {s}asking the account for its keys · esc closes{s}", .{ th.dim, th.reset }) catch {};
             w.writeAll("\r\n") catch {};
             return rows + 1;
         }
 
-        if (entries.len == 0) {
+        if (page.total == 0) {
             w.writeAll(ansi.clear.line) catch {};
             w.print("  {s}login with OAuth, or set {s} to the account API-key endpoint{s}", .{ th.dim, api_keys_url_env, th.reset }) catch {};
             w.writeAll("\r\n") catch {};
             return rows + 1;
         }
 
-        const selected_idx = @min(self.slashSel(), entries.len - 1);
-        const window = complete.menuWindow(entries.len, selected_idx, complete.MODEL_MENU_MAX_ROWS);
-        for (entries[window.top..window.end], window.top..) |entry, i| {
+        const selected_idx = page.selected;
+        const window = page.window;
+        for (page.rows[0 .. window.end - window.top], window.top..) |entry, i| {
             const selected = i == selected_idx;
             const color = if (selected) th.accent else th.dim;
             w.writeAll(ansi.clear.line) catch {};
@@ -1533,7 +1524,7 @@ pub const RenderRegion = struct {
             w.writeAll("\r\n") catch {};
             rows += 1;
         }
-        return rows + self.drawMenuPosition(w, selected_idx, entries.len);
+        return rows + self.drawMenuPosition(w, selected_idx, page.total);
     }
 
     /// `[n/m]` under a list menu longer than its window. Nothing for a list
@@ -1547,16 +1538,15 @@ pub const RenderRegion = struct {
         return 1;
     }
 
-    fn drawModelCatalogMenuForTitle(self: *RenderRegion, w: *std.Io.Writer, app: *const app_mod.App, title: []const u8) u16 {
+    fn drawModelCatalogMenu(self: *RenderRegion, w: *std.Io.Writer, page: account.Page(account.Model)) u16 {
         const th = self.theme;
-        const entries = app.api_client.catalog.entries.items;
         var rows: u16 = 0;
 
         w.writeAll(ansi.clear.line) catch {};
-        w.print("  {s}{s}{s}", .{ th.accent, title, th.reset }) catch {};
-        if (entries.len > 0) {
-            w.print(" {s}({d}){s}", .{ th.dim, entries.len, th.reset }) catch {};
-        } else if (app.modelsRefreshRunning()) {
+        w.print("  {s}Models for selected API key{s}", .{ th.accent, th.reset }) catch {};
+        if (page.total > 0) {
+            w.print(" {s}({d}){s}", .{ th.dim, page.total, th.reset }) catch {};
+        } else if (page.loading) {
             w.print(" {s}(loading){s}", .{ th.dim, th.reset }) catch {};
         } else {
             w.print(" {s}(unavailable){s}", .{ th.dim, th.reset }) catch {};
@@ -1564,7 +1554,7 @@ pub const RenderRegion = struct {
         w.writeAll("\r\n") catch {};
         rows += 1;
 
-        if (entries.len == 0) {
+        if (page.total == 0) {
             w.writeAll(ansi.clear.line) catch {};
             w.print("  {s}server model list unavailable{s}", .{ th.dim, th.reset }) catch {};
             w.writeAll("\r\n") catch {};
@@ -1572,14 +1562,14 @@ pub const RenderRegion = struct {
         }
 
         const id_max: usize = if (self.cols > 42) self.cols - 42 else 24;
-        const selected_idx = @min(self.slashSel(), entries.len - 1);
-        const window = complete.menuWindow(entries.len, selected_idx, complete.MODEL_MENU_MAX_ROWS);
-        for (entries[window.top..window.end], window.top..) |entry, i| {
+        const selected_idx = page.selected;
+        const window = page.window;
+        for (page.rows[0 .. window.end - window.top], window.top..) |entry, i| {
             const selected = i == selected_idx;
-            const current = std.mem.eql(u8, entry.model_id, app.activeModel());
+            const current = entry.current;
             const color = if (selected or current) th.accent else th.dim;
             var caps_buf: [96]u8 = undefined;
-            const caps = capabilityChips(app, entry.model_id, &caps_buf);
+            const caps = capabilityChips(entry, &caps_buf);
 
             w.writeAll(ansi.clear.line) catch {};
             w.print("  {s}{s}{s} ", .{ color, if (selected) ">" else " ", if (current) "*" else " " }) catch {};
@@ -1591,7 +1581,7 @@ pub const RenderRegion = struct {
             w.writeAll("\r\n") catch {};
             rows += 1;
         }
-        return rows + self.drawMenuPosition(w, selected_idx, entries.len);
+        return rows + self.drawMenuPosition(w, selected_idx, page.total);
     }
 
     /// 画 @-mention 文件菜单(`@token`,下边框与 footer 之间)。每行 `+ <path>`(对齐 cc),
@@ -1624,7 +1614,7 @@ pub const RenderRegion = struct {
     ///   default → 生成期 `esc to interrupt` / 输入期 `? for shortcuts`
     /// mode part 用 modeColor 单独着色(acceptEdits→magenta/bypass·dontAsk→red/auto→yellow);
     /// 其余文字 dim。token 用量走 /cost,不进 footer。
-    fn drawFooter(self: *RenderRegion, w: *std.Io.Writer, app: *const app_mod.App) void {
+    fn drawFooter(self: *RenderRegion, w: *std.Io.Writer) void {
         if (self.exitHint()) |text| {
             footer_widget.draw(w, self.cols, self.theme, .{
                 .mode = .default,
@@ -1637,7 +1627,7 @@ pub const RenderRegion = struct {
             });
             return;
         }
-        const mode = self.footerMode(app);
+        const mode = self.footerMode();
         var agents: footer_widget.Agents = .{ .running = 0, .total = 0 };
         if (self.readAgents()) |snapshot| {
             var owned = snapshot;
@@ -1941,11 +1931,11 @@ pub const RenderRegion = struct {
     }
 
     /// 公开重画(持锁)。输入期调用。
-    pub fn render(self: *RenderRegion, app: *const app_mod.App) void {
+    pub fn render(self: *RenderRegion, menu: account.Source) void {
         self.lock();
         defer self.unlock();
         if (self.inGeneration()) return; // 生成期不画多行区
-        self.renderInner(app);
+        self.renderInner(menu);
     }
 
     /// 阶段1:输入期按键先经 dispatch(锁内改 UiState + 据 Effect 重画)。
@@ -1953,7 +1943,7 @@ pub const RenderRegion = struct {
     /// 返回 Effect.action 供主循环决定是否喂 LineEditor。
     pub fn applyEvent(
         self: *RenderRegion,
-        app: *const app_mod.App,
+        menu: account.Source,
         ev: event_mod.Event,
     ) event_mod.Effect {
         self.lock();
@@ -1962,7 +1952,7 @@ pub const RenderRegion = struct {
         // transcript 现走 alt-screen viewer(Ctrl+O → dispatch 上抛 .open_transcript,
         // 调用方进 alt-screen),不再嵌入式渲染。此处只处理输入框固定区重画。
         if (eff.redraw_region and self.ui.phase == .input) {
-            self.renderInner(app);
+            self.renderInner(menu);
         }
         return eff;
     }
@@ -1972,7 +1962,6 @@ pub const RenderRegion = struct {
     /// 返回 Effect 供 watcher 决定是否喂 LineEditor / 执行 .open_transcript 等上抛动作。
     pub fn applyGenKey(
         self: *RenderRegion,
-        app: *const app_mod.App,
         key: input.Key,
         pasted: bool,
         ed_view: []const u8,
@@ -1983,7 +1972,6 @@ pub const RenderRegion = struct {
         if (!self.inGeneration()) return .{};
         // dispatch 判"空 buffer + ?"依赖 editor 投影,调前同步 watcher 的 LineEditor 视图。
         self.setGenEditorLocked(ed_view, ed_cursor);
-        _ = app;
         const eff = ui_mod.dispatch(&self.ui, .{ .key = .{ .key = key, .pasted = pasted } });
         self.requestRedrawLocked(eff);
         return eff;
@@ -2066,6 +2054,7 @@ pub const RenderRegion = struct {
         self.scratch.writer.writeAll(ansi.sync.begin) catch {};
         self.frame_active = true;
         self.resetScreenInFrame();
+        if (self.inGeneration() and !self.resizeSettling()) self.drawGenRegion();
         self.frame_active = false;
         self.scratch.writer.writeAll(ansi.sync.end) catch {};
         self.flushScratch();
@@ -2096,9 +2085,6 @@ pub const RenderRegion = struct {
         self.region_drawn_pending_nl = false;
         self.region_drawn_pending_col = 0;
         self.resize_seal_pending = false;
-        if (self.inGeneration() and !self.resizeSettling()) {
-            if (self.gen_app) |a| self.drawGenRegion(a);
-        }
     }
 
     // =====================================================================
@@ -2106,7 +2092,7 @@ pub const RenderRegion = struct {
     // =====================================================================
 
     /// 进入生成期:擦掉输入期框,选 verb,绑定待发送队列。不立即画(等首个 tick / 文本)。
-    pub fn enterGenerating(self: *RenderRegion, app: *const app_mod.App, queue: ?*msg_queue.MsgQueue) void {
+    pub fn enterGenerating(self: *RenderRegion, queue: ?*msg_queue.MsgQueue) void {
         self.lock();
         defer self.unlock();
         self.clearInner(); // 擦掉输入期框,光标回区顶行首(文本续接点)
@@ -2114,7 +2100,6 @@ pub const RenderRegion = struct {
         // 新的回复阶段:spinner、工具卡、输入框、help、agent 列表都从零开始(上一阶段的已随它关闭)。
         const now = util_time.nowMs();
         self.changePhaseLocked(.{ .generating = .{ .verb = verbs.pick(@intCast(now & 0xffff)), .start_ms = now } });
-        self.gen_app = app; // 供 writeGenText print 后重画区
         self.gen_queue = queue;
         self.line_buf.clearRetainingCapacity(); // 新一轮:清行缓冲
         self.pending_scroll.clearRetainingCapacity();
@@ -2137,8 +2122,7 @@ pub const RenderRegion = struct {
     /// 幂等:不在生成期时 no-op。REPL 整个会话共享一个 region,生成期只要有一条出口漏掉
     /// leaveGenerating,render() 就永远被 `generating` 挡住、输入框不再画——故 loop 在
     /// enterGenerating 后立刻 defer 一次兜底,显式调用点(stopInput 之后)与兜底不会重复收尾。
-    pub fn leaveGenerating(self: *RenderRegion, app: *const app_mod.App) void {
-        _ = app; // 完成态 spinner 不再读 usage(去 token);签名保留供 callers 稳定。
+    pub fn leaveGenerating(self: *RenderRegion) void {
         self.lock();
         defer self.unlock();
         if (!self.inGeneration()) return;
@@ -2170,7 +2154,6 @@ pub const RenderRegion = struct {
         self.region_dirty = false;
         if (self.merge) |*m| m.sched.reset();
         self.region_drawn = false;
-        self.gen_app = null;
         self.gen_queue = null;
         self.prev_rows = 0;
         self.anchor = .{};
@@ -2209,8 +2192,7 @@ pub const RenderRegion = struct {
     /// 生成期立即重画(提交入队、权限模式、picker、杀后台……用户必须当场看到的变化):攒下的
     /// 文本与区一帧画掉。擦除+重画包成一帧(DEC 2026 同步输出),消除 Windows Terminal 在
     /// erase→draw 两步之间呈现"空白帧"导致的输入框闪烁 + 分隔线分段。
-    pub fn redrawGen(self: *RenderRegion, app: *const app_mod.App) void {
-        _ = app;
+    pub fn redrawGen(self: *RenderRegion) void {
         self.lock();
         defer self.unlock();
         if (!self.inGeneration()) return;
@@ -2228,8 +2210,7 @@ pub const RenderRegion = struct {
     }
 
     /// spinner tick(watcher 每 ~100ms)——推进帧 + 普通重画请求。
-    pub fn tickSpinner(self: *RenderRegion, app: *const app_mod.App) void {
-        _ = app;
+    pub fn tickSpinner(self: *RenderRegion) void {
         self.lock();
         defer self.unlock();
         if (!self.inGeneration()) return;
@@ -2631,7 +2612,7 @@ pub const RenderRegion = struct {
     /// 画生成期固定区(spinner + 队列预览 + 上框 + ❯editor(多行) + 下框 + footer),文本流末尾下方。
     /// 前置 region_drawn=false;后置 region_drawn=true,**光标停在 editor 编辑点**(model picker 开着时停在它的过滤框;供 IME 候选窗对齐),
     /// 并记 anchor(距区顶行数 + 上方各行宽)供 eraseRegion 回顶。半行文本尾先 \n 封口让区独占整行。
-    fn drawGenRegion(self: *RenderRegion, app: *const app_mod.App) void {
+    fn drawGenRegion(self: *RenderRegion) void {
         // 固定区的生成形态只属于生成期:离开生成期后不再有它可画(region_drawn 保持 false)。
         const g = self.ui.generatingPhaseConst() orelse return;
         const w = &self.scratch.writer;
@@ -2678,7 +2659,8 @@ pub const RenderRegion = struct {
             0;
         // spinner 行只显普通工具段 `⚒ <tool>`(current)。hasProgressCard 工具(WebSearch)
         // 不进 current、改走下方 per-toolUse 多卡 → spinner 不显它们(对齐 cc)。
-        _ = StatusBar.renderGenerating(w, app, self.theme, self.use_unicode, g.spinner.frame, g.spinner.verb, elapsed, cur_tool, tool_ms, inner_w) catch {};
+        const output_tokens = if (self.session_source) |source| source.output_tokens(source.ctx) else self.ui.footer.output_tokens;
+        _ = StatusBar.renderGenerating(w, output_tokens, self.theme, self.use_unicode, g.spinner.frame, g.spinner.verb, elapsed, cur_tool, tool_ms, inner_w) catch {};
         R += 1;
         w.writeAll("\r\n") catch {};
 
@@ -2747,7 +2729,7 @@ pub const RenderRegion = struct {
             if (hrows > 0) w.writeAll(ansi.cursor.up(1, &nb)) catch {};
         } else {
             w.writeAll(ansi.clear.line) catch {};
-            self.drawFooter(w, app);
+            self.drawFooter(w);
             R += 1;
         }
 
@@ -3048,25 +3030,24 @@ fn writeTruncatedWidth(w: *std.Io.Writer, s: []const u8, max_w: usize) void {
 /// is cut) and return the columns written.
 const writeClippedWidth = footer_widget.writeClippedWidth;
 
-fn capabilityChips(app: *const app_mod.App, model: []const u8, buf: []u8) []const u8 {
+fn capabilityChips(model: account.Model, buf: []u8) []const u8 {
     var len: usize = 0;
-    appendCapabilityChip(buf, &len, app, model, .extended_thinking, "think");
-    appendCapabilityChip(buf, &len, app, model, .structured_output, "json");
-    appendCapabilityChip(buf, &len, app, model, .web_search, "web");
-    appendCapabilityChip(buf, &len, app, model, .prompt_cache, "cache");
-    appendCapabilityChip(buf, &len, app, model, .server_tool, "tool");
+    appendCapabilityChip(buf, &len, model, .extended_thinking, "think");
+    appendCapabilityChip(buf, &len, model, .structured_output, "json");
+    appendCapabilityChip(buf, &len, model, .web_search, "web");
+    appendCapabilityChip(buf, &len, model, .prompt_cache, "cache");
+    appendCapabilityChip(buf, &len, model, .server_tool, "tool");
     return if (len == 0) "basic" else buf[0..len];
 }
 
 fn appendCapabilityChip(
     buf: []u8,
     len: *usize,
-    app: *const app_mod.App,
-    model: []const u8,
+    model: account.Model,
     cap: model_command.Capability,
     label: []const u8,
 ) void {
-    if (!model_command.supports(app, model, cap)) return;
+    if (!model.capabilities.contains(cap)) return;
     const sep: []const u8 = if (len.* == 0) "" else ",";
     if (len.* + sep.len + label.len > buf.len) return;
     @memcpy(buf[len.*..][0..sep.len], sep);
@@ -3466,14 +3447,14 @@ test "leaveGenerating is idempotent so a deferred fallback cannot double-finish"
     r.anchor = .{ .rows_above = 2 };
     // leaveGenerating ignores its App argument; the region is not drawn, so
     // nothing reaches the terminal.
-    r.leaveGenerating(undefined);
+    r.leaveGenerating();
     try std.testing.expect(!r.isGenerating());
     try std.testing.expect(r.ui.phase == .idle);
     try std.testing.expectEqual(@as(u16, 0), r.prev_rows);
     try std.testing.expectEqual(@as(u16, 0), r.anchor.rows_above);
     // A second call (the loop's defer after the explicit hand-off) is a no-op.
     r.text_pending_newline = true;
-    r.leaveGenerating(undefined);
+    r.leaveGenerating();
     try std.testing.expect(r.text_pending_newline);
 }
 
@@ -3758,55 +3739,29 @@ test "the copy notice fits a narrow terminal on one row" {
 }
 
 // ---- #328: the generating region's merge window ----
-// Driven by a fake clock with the timer thread off (pumpFrame stands in for
-// it), bytes captured through `sink`. A real App, because drawing the region
-// reads it (footer mode, agent registry, task panel).
-
 const MergeFixture = struct {
     var now: i64 = 0;
     fn clock() i64 {
         return now;
     }
 
-    home_buf: [512]u8 = undefined,
-    home: [:0]const u8 = "",
-    old_home: ?[*:0]const u8 = null,
-    app_arena: std.heap.ArenaAllocator,
-    io_rt: std.Io.Threaded,
-    app: *app_mod.App,
     out: std.Io.Writer.Allocating,
     r: RenderRegion,
 
     /// `merge` false keeps the default paint-through region.
     fn init(f: *MergeFixture, merge: bool) !void {
         const a = std.testing.allocator;
-        const ppaths = @import("platform").paths;
-        const util_fs = @import("metacodes-base").util.fs;
-        f.home = util_fs.testing.perPidDir(&f.home_buf, "cc-zig-merge-window");
-        _ = @import("platform").fs.mkdir(f.home.ptr, 0o755);
-        f.old_home = std.c.getenv("HOME");
-        ppaths.setEnv("HOME", f.home.ptr);
-        ppaths.setEnv("METACODES_NO_PROBE", "1");
-        f.app_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        f.io_rt = @import("platform").signal.threadedIo(a, .{});
-        f.app = try app_mod.App.init(f.app_arena.allocator(), f.io_rt.io(), .{ .model = "claude-sonnet-4-20250514" }, "test-key");
         f.out = .init(a);
         f.r = RenderRegion.init(a, -1, theme_mod.select(.monochrome, .none), .none);
         f.r.sink = &f.out.writer;
         if (merge) f.r.merge = .{ .now_ms = clock, .timer = false };
         now = 10_000;
-        f.r.enterGenerating(f.app, null);
+        f.r.enterGenerating(null);
     }
 
     fn deinit(f: *MergeFixture) void {
         f.r.deinit();
         f.out.deinit();
-        f.app.deinit();
-        f.io_rt.deinit();
-        f.app_arena.deinit();
-        const ppaths = @import("platform").paths;
-        if (f.old_home) |h| ppaths.setEnv("HOME", h) else ppaths.unsetEnv("HOME");
-        @import("metacodes-base").util.fs.testing.rmrfBestEffort(f.home);
     }
 
     /// Frames that drew the region (each is one DEC 2026 synchronized update).
@@ -3819,12 +3774,12 @@ test "merge window: an isolated tick paints at once, ticks inside the window sha
     var f: MergeFixture = undefined;
     try f.init(true);
     defer f.deinit();
-    f.r.tickSpinner(f.app);
+    f.r.tickSpinner();
     try std.testing.expectEqual(@as(usize, 1), f.frames()); // nothing in the last window: same call
     MergeFixture.now += 4;
-    f.r.tickSpinner(f.app);
+    f.r.tickSpinner();
     MergeFixture.now += 4;
-    f.r.tickSpinner(f.app);
+    f.r.tickSpinner();
     try std.testing.expectEqual(@as(usize, 1), f.frames()); // both wait for the window to end
     MergeFixture.now += 7; // 15 ms after the first frame
     try std.testing.expect(!f.r.pumpFrame());
@@ -3840,7 +3795,7 @@ test "merge window: lines inside the window reach the terminal once, in order, w
     var f: MergeFixture = undefined;
     try f.init(true);
     defer f.deinit();
-    f.r.tickSpinner(f.app); // region on screen
+    f.r.tickSpinner(); // region on screen
     const before = f.out.written().len;
     var i: usize = 0;
     while (i < 10) : (i += 1) {
@@ -3868,8 +3823,8 @@ test "merge window: without it every request paints at once (the default)" {
     var f: MergeFixture = undefined;
     try f.init(false);
     defer f.deinit();
-    f.r.tickSpinner(f.app);
-    f.r.tickSpinner(f.app);
+    f.r.tickSpinner();
+    f.r.tickSpinner();
     f.r.writeGenText("a\n");
     f.r.writeGenText("b\n");
     try std.testing.expectEqual(@as(usize, 4), f.frames());
@@ -3879,7 +3834,7 @@ test "merge window: an immediate transition paints at once and satisfies the pen
     var f: MergeFixture = undefined;
     try f.init(true);
     defer f.deinit();
-    f.r.tickSpinner(f.app);
+    f.r.tickSpinner();
     MergeFixture.now += 2;
     f.r.writeGenText("tool output\n");
     try std.testing.expect(std.mem.indexOf(u8, f.out.written(), "tool output") == null);
@@ -3895,7 +3850,7 @@ test "merge window: a card's last progress is painted before the card is removed
     try f.init(true);
     defer f.deinit();
     f.r.addToolCard("ws", "WebSearch", "{\"query\":\"q\"}", 0);
-    f.r.tickSpinner(f.app);
+    f.r.tickSpinner();
     MergeFixture.now += 1;
     f.r.setToolProgress("ws", "Searching: q");
     MergeFixture.now += 1;
@@ -3915,10 +3870,10 @@ test "merge window: leaveGenerating writes what is pending and leaves the timer 
     var f: MergeFixture = undefined;
     try f.init(true);
     defer f.deinit();
-    f.r.tickSpinner(f.app);
+    f.r.tickSpinner();
     MergeFixture.now += 1;
     f.r.writeGenText("last words\n");
-    f.r.leaveGenerating(f.app);
+    f.r.leaveGenerating();
     try std.testing.expect(std.mem.indexOf(u8, f.out.written(), "last words\n") != null);
     try std.testing.expect(!f.r.paintPending());
     MergeFixture.now += 100;
@@ -3929,7 +3884,7 @@ test "endScrollLine: erase, the closing newline and the redraw are one frame" {
     var f: MergeFixture = undefined;
     try f.init(false);
     defer f.deinit();
-    f.r.tickSpinner(f.app);
+    f.r.tickSpinner();
     f.r.writeGenText("half"); // stays in the line buffer
     const before = f.out.written().len;
     f.r.endScrollLine();

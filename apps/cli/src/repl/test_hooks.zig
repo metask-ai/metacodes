@@ -15,7 +15,7 @@ pub const Fixtures = struct {
     session: *abi_session.Session,
 };
 
-pub fn handle(app: anytype, allocator: std.mem.Allocator, msg_queue: *msg_queue_mod.MsgQueue, tty: bool, line: []const u8, fixtures: Fixtures) bool {
+pub fn handle(allocator: std.mem.Allocator, msg_queue: *msg_queue_mod.MsgQueue, tty: bool, line: []const u8, fixtures: Fixtures) bool {
     if (std.c.getenv(ENV) == null) return false;
     const panels = fixtures.panels;
     if (std.mem.eql(u8, line, "/task-test") or std.mem.startsWith(u8, line, "/task-test:")) {
@@ -52,7 +52,7 @@ pub fn handle(app: anytype, allocator: std.mem.Allocator, msg_queue: *msg_queue_
         defer creg.deinit();
         creg.panel_source = panels.source();
         var added: usize = 0;
-        creg.enterGenerating(app, msg_queue);
+        creg.enterGenerating(msg_queue);
         var i: usize = 0;
         while (i < 12) : (i += 1) {
             if (i % 3 == 0 and added < 4) {
@@ -61,10 +61,10 @@ pub fn handle(app: anytype, allocator: std.mem.Allocator, msg_queue: *msg_queue_
                 panels.addFixtureJob(fixtureJob(desc, @intCast(i), @intCast(i * 100), "Bash", "{\"command\":\"x\"}", .running)) catch {};
                 added += 1;
             }
-            creg.tickSpinner(app);
+            creg.tickSpinner();
             if (i % 2 == 1) creg.writeGenText("⏺ main agent step\n");
         }
-        creg.leaveGenerating(app);
+        creg.leaveGenerating();
         panels.clearFixtureJobs();
         cmd_output.print("\x1b[2m[agent-churn-test] done\x1b[0m\n", .{});
         return true;

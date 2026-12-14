@@ -207,7 +207,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     // 终端 tab 标题反映 session 状态(idle/working/需要输入)。仅 tty;退出时还原原标题。
     if (tty) terminal_title.save();
     defer if (tty) terminal_title.restore();
-    if (tty) terminal_title.setFromApp(app, .idle);
+    if (tty) terminal_title.setPhase(app.cwd_abs, .idle);
 
     // 待发送队列:生成期用户按回车提交的消息进此队列;本轮 LLM 结束后,主循环从队首
     // 逐条取出作为后续 input 续发,直到队空(对齐 Claude Code commandQueue)。
@@ -259,7 +259,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     defer panels.deinit();
     panels.mcp = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = first_config.workspace_root };
     if (tui_region) |*r| r.panel_source = panels.source();
-    if (tui_region) |*r| r.mode_source = abi_mode.source();
+    if (tui_region) |*r| r.session_source = abi_mode.source();
 
     var loop_remaining: u32 = 0;
     const turn_host: TurnHost = .{
@@ -407,7 +407,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             const spec = session_intent.verbSpec(command.id());
             if (!spec.terminal) break :command;
             if (spec.test_only) {
-                if (test_hooks.handle(app, allocator, &msg_queue, tty, trimmed, .{ .panels = &panels, .session = frontend.session() })) continue;
+                if (test_hooks.handle(allocator, &msg_queue, tty, trimmed, .{ .panels = &panels, .session = frontend.session() })) continue;
                 break :command;
             }
             if (!spec.takes_args and command.args.len > 0) {
@@ -975,12 +975,17 @@ const AbiMode = struct {
 
     const none: u8 = 0xff;
 
-    fn source(self: *AbiMode) render_region_mod.ModeSource {
-        return .{ .ctx = self, .read = effective, .pending = pendingMode, .cycle = cycle };
+    fn source(self: *AbiMode) render_region_mod.SessionSource {
+        return .{ .ctx = self, .read = effective, .pending = pendingMode, .cycle = cycle, .output_tokens = outputTokens };
     }
 
     fn read(self: *AbiMode) PermissionMode {
         return internalMode(pendingMode(self) orelse effective(self));
+    }
+
+    fn outputTokens(ctx: *anyopaque) u64 {
+        const self: *AbiMode = @ptrCast(@alignCast(ctx));
+        return self.frontend.session().usageTotals().output_tokens;
     }
 
     fn effective(ctx: *anyopaque) sdk.protocol.PermissionMode {
@@ -1119,14 +1124,14 @@ fn awaitLocalTools(host: *const TurnHost) !bool {
     if (!app.startupSettled()) {
         cmd_output.flushEcho();
         const region = host.region;
-        if (region) |r| r.enterGenerating(app, host.msg_queue);
-        defer if (region) |r| leaveGenerationRegion(app, r);
+        if (region) |r| r.enterGenerating(host.msg_queue);
+        defer if (region) |r| leaveGenerationRegion(r);
         const raw = if (host.tty) input.enterRawMode(host.stdin_fd) else null;
         defer if (raw) |o| input.restoreMode(host.stdin_fd, o);
         var tui_be: ?tui_backend_mod.TuiBackend = if (region) |r| turnBackend(host, r) else null;
         defer if (tui_be) |*tb| tb.deinit();
         if (!waitForStartup(host, if (tui_be) |*tb| tb else null, .local_tools)) {
-            if (region) |r| leaveGenerationRegion(app, r);
+            if (region) |r| leaveGenerationRegion(r);
             app.abort.reset();
             cmd_output.print("Interrupted · TinyKG is still starting (see /kg)\n", .{});
             return false;
@@ -1186,8 +1191,8 @@ fn compactAbi(host: *const TurnHost) history_commands.CompactError!history_comma
     };
     cmd_output.flushEcho();
     const region = host.region;
-    if (region) |r| r.enterGenerating(app, host.msg_queue);
-    defer if (region) |r| leaveGenerationRegion(app, r);
+    if (region) |r| r.enterGenerating(host.msg_queue);
+    defer if (region) |r| leaveGenerationRegion(r);
     const previous_verb: ?[]const u8 = if (region) |r| r.setSpinnerVerb(COMPACT_VERB) else null;
     defer if (region) |r| {
         _ = r.setSpinnerVerb(previous_verb.?);
@@ -1219,16 +1224,16 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     if (refusedUnbound(app)) return;
     cmd_output.end();
     const gen_region = host.region;
-    if (gen_region) |r| r.enterGenerating(app, host.msg_queue);
-    defer if (gen_region) |r| leaveGenerationRegion(app, r);
-    if (host.tty) terminal_title.setFromApp(app, .working);
+    if (gen_region) |r| r.enterGenerating(host.msg_queue);
+    defer if (gen_region) |r| leaveGenerationRegion(r);
+    if (host.tty) terminal_title.setPhase(app.cwd_abs, .working);
     const gen_raw_orig = if (host.tty) enterTurnRaw(host.stdin_fd, host.unsent_draft) else null;
     defer if (gen_raw_orig) |o| restoreTurnRaw(host.stdin_fd, o, host.unsent_draft);
     var tui_be: ?tui_backend_mod.TuiBackend = if (gen_region) |r| turnBackend(host, r) else null;
     defer if (tui_be) |*tb| tb.deinit();
     followMcpConfiguration(host);
     if (!waitForStartup(host, if (tui_be) |*tb| tb else null, .configured_mcp)) {
-        if (gen_region) |r| leaveGenerationRegion(app, r);
+        if (gen_region) |r| leaveGenerationRegion(r);
         app.abort.reset();
         printInterrupted();
         return;
@@ -1236,20 +1241,20 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
 
     refreshAbiCredential(host);
     if (!syncAbiRoute(host)) {
-        if (gen_region) |r| leaveGenerationRegion(app, r);
+        if (gen_region) |r| leaveGenerationRegion(r);
         cmd_output.print("\x1b[31mThis turn did not start: the session is not on the selected model yet.\x1b[0m\n", .{});
         return;
     }
     host.frontend.session().forgetRefusal();
     session_open.followModelTiers(app, allocator, host.frontend.session()) catch |err| {
-        if (gen_region) |r| leaveGenerationRegion(app, r);
+        if (gen_region) |r| leaveGenerationRegion(r);
         const why = host.frontend.session().lastRefusal();
         cmd_output.print("\x1b[31mThis turn did not start: the session's sub-agent model tiers could not be updated ({s}).\x1b[0m\n", .{if (why.len > 0) why else foreground.failureText(err)});
         return;
     };
     var skill_reason: skill_catalog.Reason = .{};
     if (!syncAbiSkills(host, &skill_reason)) {
-        if (gen_region) |r| leaveGenerationRegion(app, r);
+        if (gen_region) |r| leaveGenerationRegion(r);
         const why = skill_reason.text();
         cmd_output.print("\x1b[31mThis turn did not start: the session's Skill settings could not be updated ({s}).\x1b[0m\n", .{if (why.len > 0) why else "refused"});
         return;
@@ -1276,8 +1281,8 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
         .policy = &prepared,
     }) catch |err| {
         if (tui_be) |*tb| tb.stopInput();
-        if (gen_region) |r| leaveGenerationRegion(app, r);
-        if (host.tty) terminal_title.setFromApp(app, .idle);
+        if (gen_region) |r| leaveGenerationRegion(r);
+        if (host.tty) terminal_title.setPhase(app.cwd_abs, .idle);
         if (host.tty) finishTurnInput(host.stdin_fd, &tui_be);
         printAbandonedNotice(host);
         cmd_output.print("\x1b[31mError: {s}\x1b[0m\n", .{@errorName(err)});
@@ -1288,8 +1293,8 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
         return;
     };
     if (tui_be) |*tb| tb.stopInput();
-    if (gen_region) |r| leaveGenerationRegion(app, r);
-    if (host.tty) terminal_title.setFromApp(app, .idle);
+    if (gen_region) |r| leaveGenerationRegion(r);
+    if (host.tty) terminal_title.setPhase(app.cwd_abs, .idle);
     if (host.tty) finishTurnInput(host.stdin_fd, &tui_be);
     app.abort.reset();
 
@@ -1794,10 +1799,10 @@ fn printAbandonedNotice(host: *const TurnHost) void {
     printNotice(session_theme.theme.warn, host.frontend.session().takeAbandonedNotice() orelse return);
 }
 
-fn leaveGenerationRegion(app: *app_mod.App, region: *render_region_mod.RenderRegion) void {
+fn leaveGenerationRegion(region: *render_region_mod.RenderRegion) void {
     if (!region.isGenerating()) return;
     if (region.pickerOpen()) region.ui.pending_overlay = .model_picker_kept;
-    region.leaveGenerating(app);
+    region.leaveGenerating();
 }
 
 /// End the input phase of the shared region (idempotent). Everything the read
@@ -2147,7 +2152,7 @@ fn readLineRaw(
     }
     // 初始画一个空输入框。
     region.setInput(editor.view(), editor.cursor);
-    region.render(app);
+    region.render(picker_host.accountMenu(app));
 
     // 重画当前输入框(替代旧 redrawLine):同步 editor 状态 → 重画固定区。
     const redraw = struct {
@@ -2157,7 +2162,7 @@ fn readLineRaw(
             // The key menu draws the account's key list, loaded on first sight.
             if (key_menu) a.ensureApiKeyCatalog();
             r.setInput(ed.view(), ed.cursor);
-            r.render(a);
+            r.render(picker_host.accountMenu(a));
         }
     }.call;
 
@@ -2273,7 +2278,7 @@ fn readLineRaw(
         // dispatch 判断"空 buffer + ?"依赖 editor 投影,调前同步。
         {
             region.setInput(editor.view(), editor.cursor);
-            const eff = region.applyEvent(app, .{ .key = .{ .key = key, .now_ms = util_time.nowMs(), .pasted = parser.pasting() } });
+            const eff = region.applyEvent(picker_host.accountMenu(app), .{ .key = .{ .key = key, .now_ms = util_time.nowMs(), .pasted = parser.pasting() } });
             switch (eff.action) {
                 .pass_to_editor => {},
                 .none, .commit, .cancel, .exit => continue, // overlay 消费了(已重画),不喂 editor
@@ -2505,7 +2510,7 @@ fn readLineRaw(
                     continue;
                 },
                 .cycle_perm_mode => {
-                    region.cyclePermissionMode(app);
+                    region.cyclePermissionMode();
                     redraw(region, &editor, app);
                     continue;
                 },
@@ -3287,7 +3292,7 @@ fn terminalRows() usize {
 
 /// Run a command dialog (`dialogs.zig`) on the terminal until it closes.
 fn runDialog(comptime D: type, dialog: *D, app: *const app_mod.App) void {
-    @import("tui/dialog/pane.zig").run(D, dialog, app.allocator, session_theme.theme, 0, 2) catch |err| {
+    @import("tui/dialog/pane.zig").run(D, dialog, app.allocator, session_theme.theme, 0, 2, app_mod.terminateRequested) catch |err| {
         cmd_output.print("{s}The dialog failed: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
     };
 }
@@ -6247,7 +6252,7 @@ test "turn-end handoff preserves text+Enter and gives Esc and Ctrl+C prompt sema
         var unsent_draft: ?input.LineEditor = null;
         defer if (unsent_draft) |*d| d.deinit();
 
-        region.enterGenerating(app, &queue);
+        region.enterGenerating(&queue);
         const saved = enterTurnRaw(pty.slave, &unsent_draft) orelse return error.TestUnexpectedResult;
         var tui_be: ?tui_backend_mod.TuiBackend = .{
             .region = &region,
@@ -6260,7 +6265,7 @@ test "turn-end handoff preserves text+Enter and gives Esc and Ctrl+C prompt sema
 
         try pty.write("!\r");
         tui_be.?.stopInput();
-        leaveGenerationRegion(app, &region);
+        leaveGenerationRegion(&region);
         finishTurnInput(pty.slave, &tui_be);
         tui_be.?.deinit();
         restoreTurnRaw(pty.slave, saved, &unsent_draft);
@@ -6284,7 +6289,7 @@ test "turn-end handoff preserves text+Enter and gives Esc and Ctrl+C prompt sema
         var unsent_draft: ?input.LineEditor = null;
         defer if (unsent_draft) |*d| d.deinit();
 
-        region.enterGenerating(app, &queue);
+        region.enterGenerating(&queue);
         const saved = enterTurnRaw(pty.slave, &unsent_draft) orelse return error.TestUnexpectedResult;
         var tui_be: ?tui_backend_mod.TuiBackend = .{
             .region = &region,
@@ -6297,7 +6302,7 @@ test "turn-end handoff preserves text+Enter and gives Esc and Ctrl+C prompt sema
 
         try pty.write("\x1b");
         tui_be.?.stopInput();
-        leaveGenerationRegion(app, &region);
+        leaveGenerationRegion(&region);
         finishTurnInput(pty.slave, &tui_be);
         tui_be.?.deinit();
         restoreTurnRaw(pty.slave, saved, &unsent_draft);
@@ -6329,7 +6334,7 @@ test "turn-end handoff preserves text+Enter and gives Esc and Ctrl+C prompt sema
         var unsent_draft: ?input.LineEditor = null;
         defer if (unsent_draft) |*d| d.deinit();
 
-        region.enterGenerating(app, &queue);
+        region.enterGenerating(&queue);
         const saved = enterTurnRaw(pty.slave, &unsent_draft) orelse return error.TestUnexpectedResult;
         var tui_be: ?tui_backend_mod.TuiBackend = .{
             .region = &region,
@@ -6342,7 +6347,7 @@ test "turn-end handoff preserves text+Enter and gives Esc and Ctrl+C prompt sema
 
         try pty.write("\x03");
         tui_be.?.stopInput();
-        leaveGenerationRegion(app, &region);
+        leaveGenerationRegion(&region);
         finishTurnInput(pty.slave, &tui_be);
         tui_be.?.deinit();
         restoreTurnRaw(pty.slave, saved, &unsent_draft);

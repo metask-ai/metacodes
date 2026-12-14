@@ -152,7 +152,7 @@ const Fixture = struct {
         const app = self.app;
         const t = try region_harness.Term.create(gpa, .{ .rows = 30, .cols = 110 });
         defer t.destroy();
-        t.region.enterGenerating(app, null);
+        t.region.enterGenerating(null);
         var tui = cc.tui_backend.TuiBackend.init(&t.region);
         tui.theme = &t.region.theme;
         tui.alloc = gpa;
@@ -164,7 +164,7 @@ const Fixture = struct {
         var options = hosted_run.buildRunOptions(app, null);
         options.max_turns = 3;
         const result = try core.agent_loop.run(&app.conversation, app.provider(), app.tool_defs, &app.permission_ctx, options, &backend, app.allocator);
-        t.region.leaveGenerating(app);
+        t.region.leaveGenerating();
         try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, result.stop_reason);
         try std.testing.expectEqual(@as(usize, 2), self.server.requestCount());
         return t.transcriptAlloc(.{});

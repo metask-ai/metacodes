@@ -51,7 +51,7 @@ test "picker: a catalog refresh racing frames that draw the open picker" {
     const r = &t.region;
     const guard = picker_host.Guard.of(r);
 
-    r.enterGenerating(fx.app, null);
+    r.enterGenerating(null);
     picker_host.open(fx.app, &r.ui, guard);
     try testing.expect(r.pickerOpen());
     var listings = try Listings.init(fx.app);
@@ -68,17 +68,17 @@ test "picker: a catalog refresh racing frames that draw the open picker" {
     var done = std.atomic.Value(bool).init(false);
     const writer = try std.Thread.spawn(.{}, Writer.run, .{ &r.ui, &listings, guard, &done });
     // The frames a reply draws while the watcher refreshes the catalog.
-    for (0..400) |_| r.tickSpinner(fx.app);
+    for (0..400) |_| r.tickSpinner();
     done.store(true, .release);
     writer.join();
 
     // Settle on the full list: the last frame shows it, with nothing torn.
     picker_host.publishListing(&r.ui, &listings.full, guard);
-    r.tickSpinner(fx.app);
+    r.tickSpinner();
     try t.sync();
     try testing.expect(r.pickerOpen());
     try testing.expectEqual(listings.full.listed.?.offers.len, r.ui.picker.snapshot.offers.len);
-    r.leaveGenerating(fx.app);
+    r.leaveGenerating();
 }
 
 test "picker: a write waits for the frame being drawn" {
@@ -89,7 +89,7 @@ test "picker: a write waits for the frame being drawn" {
     const r = &t.region;
     const guard = picker_host.Guard.of(r);
 
-    r.enterGenerating(fx.app, null);
+    r.enterGenerating(null);
     picker_host.open(fx.app, &r.ui, guard);
     const cursor_before = r.ui.picker.cursor;
 
@@ -116,7 +116,7 @@ test "picker: a write waits for the frame being drawn" {
     try testing.expectEqual(cursor_before, cursor_during);
     try testing.expect(landed.load(.acquire));
     try testing.expect(r.ui.picker.cursor != cursor_before); // and moved the cursor after it
-    r.leaveGenerating(fx.app);
+    r.leaveGenerating();
 }
 
 test "picker: a second terminal cannot reset a browse handed to the next phase" {

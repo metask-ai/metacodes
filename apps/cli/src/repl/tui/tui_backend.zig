@@ -494,15 +494,15 @@ pub const TuiBackend = struct {
         self.region.enterExclusiveOverlay(.main);
         defer {
             self.startInput(fd, app, a) catch {};
-            self.region.exitExclusiveOverlay(app);
+            self.region.exitExclusiveOverlay();
         }
         return body(fd, th, a);
     }
 
     pub fn askPermission(self: *TuiBackend, tool: []const u8, args: []const u8, hard: bool, always_comes_back: bool) perm_dialog.PermissionChoice {
         const app = self.input_ctx.snapshot().app;
-        if (app) |a| terminal_title.setFromApp(a, .action_required);
-        defer if (app) |a| terminal_title.setFromApp(a, .working);
+        if (app) |a| terminal_title.setPhase(a.cwd_abs, .action_required);
+        defer if (app) |a| terminal_title.setPhase(a.cwd_abs, .working);
         const Prompt = struct {
             threadlocal var tool_name: []const u8 = "";
             threadlocal var arguments: []const u8 = "";
@@ -526,13 +526,13 @@ pub const TuiBackend = struct {
         if (!term.isatty(fd)) return error.NotATty;
         const app = snap.app orelse return error.NotATty;
         const th = if (self.theme) |t| t.* else theme_mod.dark;
-        terminal_title.setFromApp(app, .action_required);
-        defer terminal_title.setFromApp(app, .working);
+        terminal_title.setPhase(app.cwd_abs, .action_required);
+        defer terminal_title.setPhase(app.cwd_abs, .working);
         self.stopInput();
         self.region.enterExclusiveOverlay(.main);
         defer {
             if (snap.alloc) |a| self.startInput(fd, app, a) catch {};
-            self.region.exitExclusiveOverlay(app);
+            self.region.exitExclusiveOverlay();
         }
         var answers: std.ArrayList(sdk.protocol.Answer) = .empty;
         try ask_dialog.runAnswers(arena, th, fd, questions, &answers, self.region.cols);
@@ -596,7 +596,7 @@ pub const TuiBackend = struct {
                     // 卡在 readv 里的读醒不了。这里代它 shutdown 在飞连接(一次)。
                     self.cancelInFlightIfAborted(app);
                     if (self.region.pickerOpen()) _ = picker_host.renote(app, &self.region.ui, .of(self.region));
-                    self.region.tickSpinner(app);
+                    self.region.tickSpinner();
                 }
                 continue;
             }
@@ -659,10 +659,10 @@ pub const TuiBackend = struct {
     }
 
     fn pasteIntoPicker(self: *TuiBackend, snap: InputCtx.Snapshot, text: []const u8) void {
-        const app = snap.app orelse return;
+        if (snap.app == null) return;
         if (!self.region.pickerOpen()) return;
         picker_host.onPaste(&self.region.ui, text, .of(self.region));
-        self.region.redrawGen(app);
+        self.region.redrawGen();
     }
 
     fn pasteIntoDraft(self: *TuiBackend, allocator: std.mem.Allocator, ed: *input.LineEditor, text: []const u8) void {
@@ -704,7 +704,7 @@ pub const TuiBackend = struct {
     /// esc 优先级:overlay 开→关 overlay;help 开→关 help;都关→中断(先关弹层再中断)。
     fn handleKey(self: *TuiBackend, snap: InputCtx.Snapshot, key: input.Key, pasted: bool, ed: *input.LineEditor) void {
         const app = snap.app orelse return;
-        const eff = self.region.applyGenKey(app, key, pasted, ed.view(), ed.cursor);
+        const eff = self.region.applyGenKey(key, pasted, ed.view(), ed.cursor);
 
         // dispatch 上抛的全局 LoopAction:生成期能执行的(两期共享:cycle_perm_mode/redraw_screen/
         // kill_background)在此处理,IO 体属生成期调用方。dispatch 已 gate 掉生成期无意义的键
@@ -712,8 +712,8 @@ pub const TuiBackend = struct {
         switch (eff.action) {
             .pass_to_editor => {}, // 落下面 key switch(生成期编辑/入队/中断)
             .cycle_perm_mode => {
-                self.region.cyclePermissionMode(app);
-                self.region.redrawGen(app);
+                self.region.cyclePermissionMode();
+                self.region.redrawGen();
                 return;
             },
             .suspend_process => {
@@ -721,7 +721,7 @@ pub const TuiBackend = struct {
                 self.region.enterExclusiveOverlay(.main);
                 input.stopSelf();
                 _ = input.reconcileAfterResume(snap.fd);
-                self.region.exitExclusiveOverlay(app);
+                self.region.exitExclusiveOverlay();
                 return;
             },
             .redraw_screen => {
@@ -730,7 +730,7 @@ pub const TuiBackend = struct {
             },
             .kill_background => {
                 _ = self.region.killBackground();
-                self.region.redrawGen(app);
+                self.region.redrawGen();
                 return;
             },
             .background_main => {
@@ -746,7 +746,7 @@ pub const TuiBackend = struct {
                 // picker 的写者是本线程;agent 线程的帧、合并窗口的定时线程同时在读它。
                 // picker_host 只在内存修改时持 region 锁(Guard),IO 在锁外(§9.2「picker」)。
                 picker_host.open(app, &self.region.ui, .of(self.region));
-                self.region.redrawGen(app);
+                self.region.redrawGen();
                 return;
             },
             .picker_key => {
@@ -760,7 +760,7 @@ pub const TuiBackend = struct {
                     },
                     .ignored, .redraw => {},
                 }
-                self.region.redrawGen(app);
+                self.region.redrawGen();
                 return;
             },
             .open_transcript => {
@@ -779,7 +779,7 @@ pub const TuiBackend = struct {
                 self.region.enterExclusiveOverlay(.alternate);
                 if (self.region.transcriptLines(a, th)) |lines| transcript_viewer.runLines(snap.fd, a, lines, rows, th) catch {};
                 self.region.noteOverlayClosed();
-                self.region.exitExclusiveOverlay(app);
+                self.region.exitExclusiveOverlay();
                 return;
             },
             // 其余(none/help/overlay/滚动/生成期被吞的键)→ dispatch/applyGenKey 已消费,不动 editor。
@@ -805,7 +805,7 @@ pub const TuiBackend = struct {
                 }
                 ed.clear();
                 self.region.setGenInput(ed.view(), ed.cursor);
-                self.region.redrawGen(app);
+                self.region.redrawGen();
                 return;
             },
             .esc => {

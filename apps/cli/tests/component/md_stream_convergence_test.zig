@@ -101,7 +101,7 @@ const Config = struct {
     cols: usize,
     /// Stream with the live region drawn; tick between chunks where
     /// `tickAfter` says so.
-    app: ?*harness.App = null,
+    live: bool = false,
     seed: u64 = 0,
     /// Finish with endScrollLine (stream_done) instead of flushGenAssistant.
     end_scroll_line: bool = false,
@@ -125,9 +125,9 @@ fn render(doc: []const u8, cuts: []const usize, cfg: Config) ![]u8 {
     const t = try harness.Term.create(gpa, .{ .rows = 24, .cols = cfg.cols, .autowrap = cfg.autowrap });
     defer t.destroy();
     const r = &t.region;
-    if (cfg.app) |app| {
-        r.enterGenerating(app, null);
-        r.tickSpinner(app);
+    if (cfg.live) {
+        r.enterGenerating(null);
+        r.tickSpinner();
     }
     r.beginGenAssistant();
     var last: usize = 0;
@@ -135,13 +135,13 @@ fn render(doc: []const u8, cuts: []const usize, cfg: Config) ![]u8 {
         const end = if (i < cuts.len) cuts[i] else doc.len;
         r.writeGenAssistantText(doc[last..end]);
         last = end;
-        if (cfg.app) |app| {
-            if (tickAfter(cfg.seed, end)) r.tickSpinner(app);
+        if (cfg.live) {
+            if (tickAfter(cfg.seed, end)) r.tickSpinner();
         }
     }
     if (cfg.end_scroll_line) r.endScrollLine() else r.flushGenAssistant();
-    if (cfg.app) |app| {
-        r.leaveGenerating(app);
+    if (cfg.live) {
+        r.leaveGenerating();
         try t.sync();
         // The region left nothing behind and never reached the scrollback.
         const left = try t.screen.countRows(.screen, harness.isRegionRow) + try t.screen.countRows(.history, harness.isRegionRow);
@@ -180,7 +180,7 @@ fn check(doc: Doc, cuts: []const usize, cfg: Config, reference: []const u8, what
         .{
             doc.name,                                                          cfg.cols,
             if (cfg.autowrap) "autowrap" else "clipping",                      what,
-            if (cfg.app != null) "drawn" else "off",                           cfg.seed,
+            if (cfg.live) "drawn" else "off",                                  cfg.seed,
             if (cfg.end_scroll_line) "endScrollLine" else "flushGenAssistant", kept.items,
         },
     );
@@ -305,8 +305,6 @@ test "md stream: every single cut point renders like the whole text" {
 }
 
 test "md stream: seeded random chunkings, half with the live region redrawn between chunks" {
-    const fx = try harness.AppFixture.create(gpa);
-    defer fx.destroy();
     const seed: u64 = 0x318_0318;
     var prng = std.Random.DefaultPrng.init(seed);
     const rng = prng.random();
@@ -322,7 +320,7 @@ test "md stream: seeded random chunkings, half with the live region redrawn betw
                 const run_seed = rng.int(u64);
                 const cfg: Config = .{
                     .cols = cols,
-                    .app = if (run % 2 == 0) fx.app else null,
+                    .live = run % 2 == 0,
                     .seed = run_seed,
                     .end_scroll_line = run % 3 == 0,
                     .autowrap = run % 4 >= 2,
@@ -335,7 +333,7 @@ test "md stream: seeded random chunkings, half with the live region redrawn betw
             // Table rows cut mid-row with the region redrawn after every chunk.
             cuts.clearRetainingCapacity();
             try tableRowCuts(doc.text, &cuts);
-            try check(doc, cuts.items, .{ .cols = cols, .app = fx.app, .seed = 1 }, ref, "table rows cut mid-row");
+            try check(doc, cuts.items, .{ .cols = cols, .live = true, .seed = 1 }, ref, "table rows cut mid-row");
         }
     }
 }

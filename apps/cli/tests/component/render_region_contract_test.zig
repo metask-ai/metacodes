@@ -75,14 +75,12 @@ test "emit/erase pairing: streamed lines reach the scrollback once, the live reg
 }
 
 fn emitErasePairing(merge: bool) !void {
-    const fx = try harness.AppFixture.create(gpa);
-    defer fx.destroy();
     const t = try harness.Term.create(gpa, .{ .rows = 12, .cols = 60, .merge_window = merge });
     defer t.destroy();
     const r = &t.region;
 
-    r.enterGenerating(fx.app, null);
-    r.tickSpinner(fx.app);
+    r.enterGenerating(null);
+    r.tickSpinner();
     try expectRegionOnScreenOnce(t);
     const frames_before = t.screen.sync_frames;
 
@@ -99,13 +97,13 @@ fn emitErasePairing(merge: bool) !void {
             // Inside the window: nothing reaches the terminal yet, and the
             // tick rides on the same frame as the line.
             try testing.expectEqual(written, t.written().len);
-            if (i % 3 == 0) r.tickSpinner(fx.app);
+            if (i % 3 == 0) r.tickSpinner();
             try testing.expectEqual(written, t.written().len);
             try expectRegionOnScreenOnce(t);
         } else {
             try expectRegionOnScreenOnce(t);
             if (i % 3 == 0) {
-                r.tickSpinner(fx.app);
+                r.tickSpinner();
                 try expectRegionOnScreenOnce(t);
             }
         }
@@ -120,7 +118,7 @@ fn emitErasePairing(merge: bool) !void {
         try testing.expect(t.screen.sync_frames >= frames_before + 30 + 10);
     }
 
-    r.leaveGenerating(fx.app);
+    r.leaveGenerating();
     try expectRegionGone(t);
     try expectTranscript(t, expected.items);
     // The next write continues on the row after the last line.
@@ -133,16 +131,14 @@ test "half-line continuation: the next line starts right below, wherever the reg
 }
 
 fn halfLineContinuation(merge: bool) !void {
-    const fx = try harness.AppFixture.create(gpa);
-    defer fx.destroy();
     // Above the region at the top, in the middle, and with the region
     // pinned to the bottom (its draw scrolls the half line up).
     for ([_]usize{ 0, 4, 25 }) |lines_before| {
         const t = try harness.Term.create(gpa, .{ .rows = 12, .cols = 60, .merge_window = merge });
         defer t.destroy();
         const r = &t.region;
-        r.enterGenerating(fx.app, null);
-        r.tickSpinner(fx.app);
+        r.enterGenerating(null);
+        r.tickSpinner();
 
         var expected: std.ArrayList(u8) = .empty;
         defer expected.deinit(gpa);
@@ -156,8 +152,8 @@ fn halfLineContinuation(merge: bool) !void {
         r.writeGenText("abc");
         r.endScrollLine();
         try expectRegionOnScreenOnce(t);
-        r.tickSpinner(fx.app);
-        r.tickSpinner(fx.app);
+        r.tickSpinner();
+        r.tickSpinner();
         try expectRegionOnScreenOnce(t);
         // Wide characters: the saved column counts display cells.
         r.writeGenText("中文ab");
@@ -167,8 +163,8 @@ fn halfLineContinuation(merge: bool) !void {
         try expectRegionOnScreenOnce(t);
         // A half line left at the end of the reply is sealed by leaveGenerating.
         r.writeGenText("tail");
-        r.tickSpinner(fx.app);
-        r.leaveGenerating(fx.app);
+        r.tickSpinner();
+        r.leaveGenerating();
         try expectRegionGone(t);
         try expected.appendSlice(gpa, "abc\n中文ab\ndef\ntail");
         expectTranscript(t, expected.items) catch |err| {
@@ -195,19 +191,19 @@ fn phaseHandOff(merge: bool) !void {
         // A read is an input phase (#330): readLineRaw opens and closes it.
         r.beginInput(.builtin);
         r.setInput("draft", 5);
-        r.render(fx.app);
+        r.render(fx.menu());
         try expectRegionOnScreenOnce(t);
         try t.screen.expectLine((try t.screen.findRow(POINTER)).?, "❯ draft");
         r.endInput();
 
-        r.enterGenerating(fx.app, null);
+        r.enterGenerating(null);
         try expectRegionGone(t);
-        r.tickSpinner(fx.app);
+        r.tickSpinner();
         try expectRegionOnScreenOnce(t);
         var buf: [32]u8 = undefined;
         r.writeGenText(try std.fmt.bufPrint(&buf, "reply {d}\n", .{turn}));
-        r.tickSpinner(fx.app);
-        r.leaveGenerating(fx.app);
+        r.tickSpinner();
+        r.leaveGenerating();
         try expectRegionGone(t);
     }
     try expectTranscript(t, "reply 0\nreply 1\nreply 2");
@@ -218,8 +214,6 @@ test "a strict-autowrap terminal shows the same reply as an ideal one" {
 }
 
 fn strictAutowrap(merge: bool) !void {
-    const fx = try harness.AppFixture.create(gpa);
-    defer fx.destroy();
     // Lines exactly as wide as the terminal arm the DEC pending wrap on a
     // strict terminal; the region's \r\n must cancel it, not add a row.
     var transcripts: [2][]u8 = .{ &.{}, &.{} };
@@ -228,19 +222,19 @@ fn strictAutowrap(merge: bool) !void {
         const t = try harness.Term.create(gpa, .{ .rows = 8, .cols = 20, .autowrap = autowrap, .merge_window = merge });
         defer t.destroy();
         const r = &t.region;
-        r.enterGenerating(fx.app, null);
-        r.tickSpinner(fx.app);
+        r.enterGenerating(null);
+        r.tickSpinner();
         for (0..12) |i| {
             var buf: [32]u8 = undefined;
             r.writeGenText(try std.fmt.bufPrint(&buf, "{d:0>2}" ++ "x" ** 18 ++ "\n", .{i}));
-            if (i % 4 == 0) r.tickSpinner(fx.app);
+            if (i % 4 == 0) r.tickSpinner();
             try expectRegionOnScreenOnce(t);
         }
         r.beginGenAssistant();
         r.writeGenAssistantText("a reply line that is long enough to wrap twice at twenty\n");
         r.flushGenAssistant();
         try expectRegionOnScreenOnce(t);
-        r.leaveGenerating(fx.app);
+        r.leaveGenerating();
         try expectRegionGone(t);
         transcripts[k] = try t.transcriptAlloc(.{ .styles = true });
     }
@@ -263,22 +257,23 @@ fn footerFits(merge: bool) !void {
     defer t.destroy();
     const r = &t.region;
 
+    r.ui.footer.mode = @import("cc").repl_foreground.footer.widget.nativeMode(fx.app.permMode());
     r.beginInput(.builtin);
     r.setInput("", 0);
-    r.render(fx.app);
+    r.render(fx.menu());
     try expectRegionOnScreenOnce(t);
     try expectFooterFits(t, 30);
     r.endInput();
 
-    r.enterGenerating(fx.app, null);
+    r.enterGenerating(null);
     for (0..15) |i| {
         var buf: [32]u8 = undefined;
         r.writeGenText(try std.fmt.bufPrint(&buf, "line {d}\n", .{i}));
-        r.tickSpinner(fx.app);
+        r.tickSpinner();
         try expectRegionOnScreenOnce(t);
         try expectFooterFits(t, 30);
     }
-    r.leaveGenerating(fx.app);
+    r.leaveGenerating();
     try expectRegionGone(t);
 }
 

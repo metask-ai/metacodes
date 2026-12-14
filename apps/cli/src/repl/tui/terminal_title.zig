@@ -15,7 +15,6 @@
 const std = @import("std");
 const pfs = @import("platform").fs;
 const platform_term = @import("platform").terminal;
-const app_mod = @import("metacodes-runner").app_root;
 
 /// REPL 三态:空闲等输入 / 生成中 / 需要用户操作(权限·问题·计划审批)。
 pub const Phase = enum { idle, working, action_required };
@@ -23,10 +22,9 @@ pub const Phase = enum { idle, working, action_required };
 /// 标题码点数上限(多数终端超几百字符会截断;留 OSC 框架字节余量)。对齐 codex 240。
 const MAX_TITLE_CHARS: usize = 240;
 
-/// 从 App 组标题并写入 tab(仅 tty + 未 opt-out)。REPL 状态切换点调用。
-pub fn setFromApp(app: *const app_mod.App, phase: Phase) void {
+pub fn setPhase(cwd: ?[]const u8, phase: Phase) void {
     var buf: [768]u8 = undefined;
-    set(compose(&buf, app, phase));
+    set(composeTitle(&buf, basename(cwd orelse ""), phase));
 }
 
 /// 写一条消毒后的 OSC 0 标题。非 tty / 已 opt-out / 消毒后空 → no-op。
@@ -64,24 +62,12 @@ fn enabled() bool {
     return true;
 }
 
-/// 组标题:`<marker><basename> — <status>`。cwd basename 作为 session 身份(标签栏区分多开),
-/// 加一个状态词/标记。marker 用广泛可渲染的符号;渲染不出也只是退化,不影响语义。
-fn compose(buf: []u8, app: *const app_mod.App, phase: Phase) []const u8 {
-    return composeTitle(buf, dirLabel(app), phase);
-}
-
-/// 纯组装(dir + phase → 标题文本),不依赖 App,便于直接单测三态输出。
 fn composeTitle(buf: []u8, dir: []const u8, phase: Phase) []const u8 {
     return switch (phase) {
         .idle => std.fmt.bufPrint(buf, "{s} — metacodes", .{dir}) catch dir,
         .working => std.fmt.bufPrint(buf, "✳ {s} — working", .{dir}) catch dir,
         .action_required => std.fmt.bufPrint(buf, "● {s} — needs input", .{dir}) catch dir,
     };
-}
-
-fn dirLabel(app: *const app_mod.App) []const u8 {
-    const cwd = app.cwd_abs orelse return "metacodes";
-    return basename(cwd);
 }
 
 /// 路径最后一段(去尾斜杠)。空 → "metacodes";纯 "/" → "/"。
