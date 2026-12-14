@@ -218,7 +218,7 @@ fn slash_opens_the_command_menu_with_zig_names_hints_and_descriptions() {
     }
     let rows = menu_rows(&d);
     assert!(rows[0].starts_with("  /bug"), "{rows:#?}");
-    assert!(rows[9].starts_with("  /feedback"), "{rows:#?}");
+    assert!(rows[9].starts_with("  /goal"), "{rows:#?}");
 }
 
 #[test]
@@ -230,7 +230,7 @@ fn slash_menu_matches_prefix_first_then_substring() {
             .collect()
     };
     assert_eq!(names("/co"), vec!["/commit", "/compact", "/cost"]);
-    assert_eq!(names("/config"), vec!["/config"]);
+    assert_eq!(names("/config"), Vec::<&str>::new());
     assert_eq!(names("/ode"), vec!["/mode", "/model"]);
     assert_eq!(names("/x y"), Vec::<&str>::new());
     assert_eq!(names("/zzz"), Vec::<&str>::new());
@@ -267,6 +267,34 @@ fn tab_in_the_menu_fills_the_name_and_a_command_with_arguments_waits_for_them() 
     assert_eq!(d.state.composer.text(), "/add-dir ");
     assert!(menu_rows(&d).is_empty());
     assert!(texts(&d, CellKind::User).is_empty());
+}
+
+#[test]
+fn optional_arg_commands_add_a_space_on_tab_and_run_bare_on_enter() {
+    let dir = project();
+    let mut d = Driver::new("", 80, 24, dir.path());
+    typed(&mut d, "/mo");
+    d.event(key(KeyCode::Tab));
+    assert_eq!(d.state.composer.text(), "/mode ");
+    assert!(menu_rows(&d).is_empty());
+    assert!(texts(&d, CellKind::User).is_empty());
+
+    d.state.composer.set_text("");
+    typed(&mut d, "/mo");
+    d.event(key(KeyCode::Enter));
+    assert!(d.state.composer.is_empty());
+    assert_eq!(texts(&d, CellKind::User).last().unwrap(), "/mode");
+
+    typed(&mut d, "/mem");
+    d.event(key(KeyCode::Tab));
+    assert_eq!(d.state.composer.text(), "/memory ");
+    assert!(menu_rows(&d).is_empty());
+
+    d.state.composer.set_text("");
+    typed(&mut d, "/mem");
+    d.event(key(KeyCode::Enter));
+    assert!(d.state.composer.is_empty());
+    assert_eq!(texts(&d, CellKind::User).last().unwrap(), "/memory");
 }
 
 #[test]

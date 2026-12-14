@@ -169,7 +169,7 @@ pub fn edited(state: &mut UiState, target: EditTarget, outcome: EditOutcome) -> 
             state.transcript.push(
                 CellKind::ResultDim,
                 &format!(
-                    "edited {} (restart or /model to reload into context)",
+                    "edited {} (restart or /clear to reload into context)",
                     path.display()
                 ),
             );

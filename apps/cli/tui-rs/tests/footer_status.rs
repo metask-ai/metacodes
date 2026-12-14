@@ -49,6 +49,7 @@ fn make_offer(id: &str, model: &str, display_name: &str, context_window: Option<
         region: None,
         plan: None,
         context_window,
+        price: None,
         controls: Vec::new(),
         is_default: false,
         start_candidate: None,
@@ -866,7 +867,6 @@ fn model_switch_clears_cached_window_and_ignores_mismatched_describe() {
         scope: Scope::Session,
         controls: Vec::new(),
         effort_label: None,
-        via: None,
     };
     let route = serde_json::json!({
         "model": "gemini-3.8-flash",
@@ -946,7 +946,6 @@ fn model_switch_clears_cached_window_and_ignores_mismatched_describe() {
         scope: Scope::Session,
         controls: Vec::new(),
         effort_label: None,
-        via: None,
     };
     let local_route = serde_json::json!({
         "model": "my-local-model",

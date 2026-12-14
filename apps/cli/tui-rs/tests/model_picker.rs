@@ -658,7 +658,6 @@ fn the_end_of_a_reply_lets_the_host_put_a_one_turn_model_back_before_a_queued_co
         controls: Vec::new(),
         effort_label: None,
         scope: Scope::Session,
-        via: None,
     });
     let now = d.state.clock;
     let fx = metacodes_tui::app::dispatch(

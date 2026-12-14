@@ -172,12 +172,6 @@ fn slot_commands_against_the_real_kernel() {
                 .is_err()
         );
 
-        let (_, text) = run(&mut state, &mut kernel, "/providers");
-        assert!(
-            text.contains("  metask/default [anthropic_messages] "),
-            "{text}"
-        );
-        assert!(text.contains(" route(s), catalog revision "), "{text}");
         let (_, text) = run(&mut state, &mut kernel, "/logout");
         assert_eq!(text, "No Metask sign-in was stored.");
         let (kind, text) = run(&mut state, &mut kernel, "/teamwork status Bad");

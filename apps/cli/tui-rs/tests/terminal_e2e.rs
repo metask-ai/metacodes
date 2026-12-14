@@ -198,7 +198,7 @@ fn memory_edit_opens_the_editor_on_the_slot_file() {
     s.wait_for("edited note", |s| {
         s.lines()
             .iter()
-            .any(|l| l.contains("(restart or /model to reload into context)"))
+            .any(|l| l.contains("(restart or /clear to reload into context)"))
     });
     let body = std::fs::read_to_string(memory_file(s.dir.path())).unwrap();
     assert_eq!(body, "remember this\n");

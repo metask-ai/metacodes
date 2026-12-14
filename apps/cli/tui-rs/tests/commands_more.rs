@@ -111,39 +111,6 @@ fn macro_commands_take_no_arguments() {
 }
 
 #[test]
-fn loop_reports_starts_and_stops_continuation() {
-    let mut d = driver("assistant step\nend\nawait-input\nassistant two\nend\n");
-    send(&mut d, "/loop");
-    assert_eq!(
-        last(&d),
-        (
-            CellKind::CommandResult,
-            "Loop continuation: off\nNo goal set.".into()
-        )
-    );
-    send(&mut d, "/loop on 2");
-    assert_eq!(last(&d).1, "Set a goal first: /goal set <objective>");
-    send(&mut d, "/loop sometimes");
-    assert_eq!(
-        last(&d).1,
-        "usage: /loop [status|on [max-continuations]|off]"
-    );
-    send(&mut d, "/goal set Ship it");
-    send(&mut d, "/loop on 2");
-    assert!(d.state.is_generating());
-    assert!(
-        texts(&d).contains(&"Loop continuation: on (2 remaining)\nGoal status: active".to_string()),
-        "{:?}",
-        texts(&d)
-    );
-    let mut d = driver("");
-    d.state.loop_remaining = Some(4);
-    send(&mut d, "/loop off");
-    assert_eq!(last(&d).1, "Loop continuation stopped.");
-    assert_eq!(d.state.loop_remaining, None);
-}
-
-#[test]
 fn mode_shows_and_sets_the_permission_mode() {
     let mut d = driver("");
     send(&mut d, "/mode");
@@ -463,14 +430,6 @@ fn status_and_config_show_the_session_status() {
     );
     d.state.info.preset = None;
     std::fs::write(dir.path().join("config.json"), "{}").unwrap();
-    send(&mut d, "/config");
-    assert!(
-        last(&d)
-            .1
-            .ends_with(&format!("{}", dir.path().join("config.json").display()))
-    );
-    send(&mut d, "/config show");
-    assert!(last(&d).1.starts_with("Status\n"));
     d.state.effort = Some("high".into());
     send(&mut d, "/status");
     assert!(last(&d).1.contains("\n  Reasoning:   high\n"));
@@ -756,39 +715,6 @@ fn mcp_names_why_a_reconnect_target_is_refused_and_shows_unloaded_servers() {
 }
 
 #[test]
-fn doctor_reports_the_local_setup() {
-    let mut d = driver("");
-    d.state.transcript_on = true;
-    send(&mut d, "/doctor");
-    let text = last(&d).1;
-    let lines: Vec<&str> = text.lines().collect();
-    assert_eq!(lines[0], "Transcript:       on");
-    assert_eq!(lines[1], "Background jobs:  on");
-    assert_eq!(lines[2], "Permission rules: 0");
-    assert_eq!(lines[3], "Config problems:  none");
-    assert!(lines[4].starts_with("Keyboard:         "));
-    assert_eq!(lines[5], "Newline:          \\ + ⏎");
-    assert_eq!(lines[7], "Working dir:      /work/project");
-    assert_eq!(
-        lines[8],
-        "Run `metacodes doctor` in a shell for the full installation check."
-    );
-    let newline_line = |d: &mut common::Driver| {
-        send(d, "/doctor");
-        last(d).1.lines().nth(5).unwrap().to_string()
-    };
-    d.state.newline.handed = Newline::parse("ctrl-j:restart-terminal");
-    assert_eq!(
-        newline_line(&mut d),
-        "Newline:          ctrl + j · shift + ⏎ works after you quit Terminal (⌘Q) and reopen it"
-    );
-    d.state.newline.handed = Newline::parse("ctrl-j");
-    assert_eq!(newline_line(&mut d), "Newline:          ctrl + j");
-    d.state.newline.shift_enter_works = true;
-    assert_eq!(newline_line(&mut d), "Newline:          shift + ⏎");
-}
-
-#[test]
 fn kg_shows_status_plan_and_sync() {
     let mut d = driver("");
     d.kernel.json.insert(
@@ -878,6 +804,10 @@ fn memory_lists_slots_and_resolves_edit_targets() {
     assert_eq!(last(&d).1, "usage: /memory edit <user|project|local>");
     send(&mut d, "/memory edit auto");
     assert_eq!(last(&d).1, "usage: /memory edit <user|project|local>");
+    send(&mut d, "/memory foo");
+    assert_eq!(last(&d).1, "Usage: /memory [edit <user|project|local>]");
+    send(&mut d, "/memory add bar");
+    assert_eq!(last(&d).1, "Usage: /memory [edit <user|project|local>]");
 }
 
 #[test]
@@ -998,7 +928,10 @@ fn skills_dialog_cycles_searches_and_saves_overrides() {
         rows.contains("  ◯ user-only  release · user · ~27 tok"),
         "{rows}"
     );
-    assert!(rows.contains("1 skill did not load · /doctor"), "{rows}");
+    assert!(
+        rows.contains("1 skill did not load · metacodes doctor"),
+        "{rows}"
+    );
 
     key(&mut d, KeyCode::Enter);
     key(&mut d, KeyCode::Down);
@@ -1278,106 +1211,22 @@ fn logout_names_the_key_variables_and_unbinds_a_session_left_without_a_key() {
 }
 
 #[test]
-fn providers_lists_routes_and_checks_its_verbs() {
-    let mut d = driver("");
-    d.kernel.json.insert(
-        Slot::Offers,
-        Ok(r#"{"catalog_revision":7,"total":2,"offers":[{"offer_id":"o1","provider":"metask","channel":"default","protocol":"anthropic_messages","model":"claude-opus-4-6","limits":{"context_window":200000},"price":{"input":1}},{"offer_id":"o2","provider":"kimi","channel":"cn-openai","protocol":"openai_chat","model":"kimi-k3","limits":{"context_window":null},"price":null}]}"#.into()),
-    );
-    d.state.offer_in_use = Some("o1".into());
-    send(&mut d, "/providers");
-    assert_eq!(
-        last(&d).1,
-        "* metask/default [anthropic_messages] claude-opus-4-6 ctx=200000\n  kimi/cn-openai [openai_chat] kimi-k3 ctx=? price=?\n2 route(s), catalog revision 7. Ctrl+O or /model to choose one."
-    );
-    send(&mut d, "/providers enable");
-    assert_eq!(last(&d).1, "usage: /providers [refresh | remove <id>]");
-    send(&mut d, "/providers frob kimi");
-    assert_eq!(last(&d).1, "usage: /providers [refresh | remove <id>]");
-    send(&mut d, "/providers remove Kimi");
-    assert_eq!(
-        last(&d),
-        (CellKind::ResultDanger, "invalid provider id 'Kimi'".into())
-    );
-    for stubbed in ["/providers enable kimi", "/providers disable kimi"] {
-        send(&mut d, stubbed);
-        assert_eq!(
-            last(&d),
-            (
-                CellKind::CommandResult,
-                "usage: /providers [refresh | remove <id>]".into()
-            )
-        );
-    }
-}
-
-#[test]
-fn providers_refresh_says_what_happened_to_the_metask_model_list() {
-    let mut d = driver("");
-    d.kernel.refreshed_offers =
-        Some(r#"{"refresh":{"provider":"metask","outcome":"not_signed_in"},"offers":[]}"#.into());
-    send(&mut d, "/providers refresh");
-    assert_eq!(d.kernel.refreshes, 1);
-    assert_eq!(
-        last(&d),
-        (
-            CellKind::CommandResult,
-            "Metask's model list was not refreshed: Metask is not signed in (/login metask)."
-                .into()
-        )
-    );
-    d.kernel.refreshed_offers =
-        Some(r#"{"refresh":{"provider":"metask","outcome":"listed"},"offers":[]}"#.into());
-    send(&mut d, "/providers refresh");
-    assert_eq!(d.kernel.refreshes, 2);
-    assert_eq!(
-        last(&d),
-        (
-            CellKind::CommandResult,
-            "Refreshed Metask's model list; /model shows it.".into()
-        )
-    );
-    d.kernel.refreshed_offers = Some(
-        r#"{"refresh":{"provider":"metask","outcome":"failed","reason":"gateway_unreachable"},"offers":[]}"#.into(),
-    );
-    send(&mut d, "/providers refresh");
-    assert_eq!(
-        last(&d),
-        (
-            CellKind::ResultWarn,
-            "Metask's model list did not refresh (gateway_unreachable); /providers refresh retries"
-                .into()
-        )
-    );
-    d.kernel.refreshed_offers = Some(r#"{"refresh":null,"offers":[]}"#.into());
-    send(&mut d, "/providers refresh");
-    assert_eq!(
-        last(&d),
-        (
-            CellKind::CommandResult,
-            "Metask's model list was not refreshed: the kernel did not ask Metask for it.".into()
-        )
-    );
-    for cell in d.state.transcript.cells() {
-        assert!(!cell.text.contains("catalog"), "{}", cell.text);
-    }
-
-    let mut d = driver("");
-    d.kernel.offers_error = "CoreError: list_offers".into();
-    send(&mut d, "/providers refresh");
-    assert_eq!(
-        last(&d),
-        (
-            CellKind::ResultDanger,
-            "Metask's model list did not refresh (CoreError: list_offers); /providers refresh retries"
-                .into()
-        )
-    );
-}
-
-#[test]
 fn commands_this_interface_does_not_list_answer_as_unknown() {
-    for line in ["/btw what is this file for", "/recap", "/tools", "/models"] {
+    for line in [
+        "/btw what is this file for",
+        "/recap",
+        "/tools",
+        "/models",
+        "/config",
+        "/config path",
+        "/loop",
+        "/loop on 2",
+        "/doctor",
+        "/alias",
+        "/alias pin work",
+        "/providers",
+        "/providers refresh",
+    ] {
         let mut d = driver("");
         let before = d.state.transcript.cells().len();
         send(&mut d, line);
@@ -1395,94 +1244,6 @@ fn commands_this_interface_does_not_list_answer_as_unknown() {
             "{line}: {text}"
         );
     }
-}
-
-#[test]
-fn alias_pins_floats_uses_and_removes_routes_in_config_json() {
-    let mut d = driver("");
-    let home = tempfile::tempdir().unwrap();
-    std::fs::write(
-        home.path().join("config.json"),
-        r#"{"schema_version":1,"config_revision":2,"theme":"dark"}"#,
-    )
-    .unwrap();
-    d.state.state_root = Some(home.path().to_path_buf());
-    d.kernel.json.insert(
-        Slot::Offers,
-        Ok(r#"{"offers":[{"offer_id":"o-kimi","offer_revision":3,"provider":"kimi","channel":"cn","protocol":"openai_chat","model":"kimi-k3"},{"offer_id":"o-g1","provider":"glm","channel":"cn","protocol":"openai_chat","model":"glm-4.6"},{"offer_id":"o-g2","provider":"zai","channel":"global","protocol":"anthropic_messages","model":"glm-4.6"}]}"#.into()),
-    );
-    send(&mut d, "/alias");
-    assert_eq!(
-        last(&d).1,
-        "No aliases. `/alias pin <name>` names the route you are on."
-    );
-    send(&mut d, "/alias pin work");
-    assert_eq!(last(&d).1, metacodes_tui::commands::alias::NO_OFFER);
-    d.state.current_offer = Some(metacodes_tui::app::model_picker::Offer {
-        offer_id: "o-kimi".into(),
-        revision: 3,
-        provider: "kimi".into(),
-        channel: "cn".into(),
-        model: "kimi-k3".into(),
-        ..Default::default()
-    });
-    send(&mut d, "/alias pin work");
-    assert_eq!(last(&d).1, "Pinned 'work' to kimi/cn kimi-k3");
-    send(&mut d, "/alias float fast glm-4.6");
-    assert_eq!(last(&d).1, "'fast' now floats to 'glm-4.6'.");
-    send(&mut d, &format!("/alias pin {}", "n".repeat(49)));
-    assert_eq!(
-        last(&d),
-        (CellKind::ResultDanger, "alias name too long".into())
-    );
-    let doc: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(home.path().join("config.json")).unwrap())
-            .unwrap();
-    assert_eq!(doc["config_revision"], 4);
-    assert_eq!(doc["theme"], "dark");
-    assert_eq!(
-        doc["aliases"]["work"],
-        serde_json::json!({"policy":"pinned","offer_id":"o-kimi","offer_revision":3})
-    );
-    assert_eq!(
-        doc["aliases"]["fast"],
-        serde_json::json!({"policy":"floating","selector":"glm-4.6"})
-    );
-    send(&mut d, "/alias");
-    assert_eq!(
-        last(&d).1,
-        "  fast [floating] -> glm-4.6  (AmbiguousSelector)\n  work [pinned]  = kimi/cn kimi-k3"
-    );
-    send(&mut d, "/alias use fast");
-    let tail: Vec<String> = d
-        .state
-        .transcript
-        .cells()
-        .iter()
-        .rev()
-        .take(2)
-        .map(|c| c.text.clone())
-        .collect();
-    assert_eq!(
-        tail,
-        vec![
-            "'fast' matches 2 routes; pin one instead:\n  glm/cn [openai_chat] o-g1\n  zai/global [anthropic_messages] o-g2".to_string(),
-            "'fast' did not resolve: AmbiguousSelector".to_string(),
-        ]
-    );
-    send(&mut d, "/alias use work");
-    assert_eq!(last(&d).1, "switched to kimi-k3 via 'work'");
-    assert_eq!(d.state.offer_in_use.as_deref(), Some("o-kimi"));
-    send(&mut d, "/alias use nope");
-    assert_eq!(last(&d).1, "No alias named 'nope'.");
-    send(&mut d, "/alias remove work");
-    assert_eq!(last(&d).1, "Removed 'work'.");
-    let doc: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(home.path().join("config.json")).unwrap())
-            .unwrap();
-    assert!(doc["aliases"].get("work").is_none());
-    send(&mut d, "/alias frob");
-    assert!(last(&d).1.starts_with("usage:\n  /alias "));
 }
 
 #[test]
@@ -1685,12 +1446,7 @@ fn an_unbound_session_never_asks_the_kernel_to_continue_a_goal_or_compact() {
     let mut d = driver("");
     d.state.info.unbound = Some("no model".into());
     let mut asked = Vec::new();
-    for line in [
-        "/goal set tidy the tree",
-        "/goal run 2",
-        "/loop on 2",
-        "/compact",
-    ] {
+    for line in ["/goal set tidy the tree", "/goal run 2", "/compact"] {
         let fx = metacodes_tui::commands::dispatch(&mut d.state, line).expect("a command");
         asked.extend(fx.into_iter().filter(|e| {
             matches!(
@@ -1778,9 +1534,7 @@ fn a_session_left_unbound_has_no_offer_in_use() {
         d.kernel.json.insert(Slot::Offers, Ok(offers.into()));
         d.state.offer_in_use = Some("o-d".into());
         reports::adopt_offers(&mut d.state, offers);
-        send(&mut d, "/providers");
-        let listed = texts(&d).pop().unwrap_or_default();
-        assert!(listed.starts_with("* deepseek/default"), "{listed}");
+        assert_eq!(d.state.offer_in_use.as_deref(), Some("o-d"));
         d.event(Event::KernelReply {
             ask: Ask::Rebind {
                 purpose,
@@ -1792,9 +1546,7 @@ fn a_session_left_unbound_has_no_offer_in_use() {
         });
         assert!(d.state.info.unbound.is_some(), "{:?}", texts(&d));
         assert_eq!(d.state.offer_in_use, None);
-        send(&mut d, "/providers");
-        let listed = texts(&d).pop().unwrap_or_default();
-        assert!(listed.starts_with("  deepseek/default"), "{listed}");
+        assert_eq!(d.state.current_offer, None);
     };
     left_unbound_by(
         Purpose::MetaskSignedOut,

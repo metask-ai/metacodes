@@ -664,7 +664,6 @@ fn bind(d: &mut Driver, model: &str, effort: Option<&str>, provider: &str, sign_
         controls: Vec::new(),
         effort_label: None,
         scope: Scope::Session,
-        via: None,
     };
     let route = json!({
         "model": model,

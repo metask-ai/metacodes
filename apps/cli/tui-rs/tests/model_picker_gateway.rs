@@ -6,8 +6,6 @@ use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use metacodes_tui::app::Event;
 use metacodes_tui::app::model_picker::Status;
-use metacodes_tui::commands::providers::NOT_SIGNED_IN as NOTHING_TO_REFRESH;
-use metacodes_tui::commands::providers::REFRESHED;
 use metacodes_tui::kernel::MetaskCredential;
 use metacodes_tui::kernel::Readiness;
 use metacodes_tui::kernel::ReadinessCheck;
@@ -461,71 +459,6 @@ fn oldest_answer(d: &mut Driver) -> String {
 fn submit(d: &mut Driver, line: &str) -> String {
     until_the_gateway_answers(d, Event::Paste(line.into()));
     until_the_gateway_answers(d, key(KeyCode::Enter))
-}
-
-fn said(d: &Driver) -> Vec<String> {
-    d.state
-        .transcript
-        .cells()
-        .iter()
-        .map(|c| c.text.clone())
-        .collect()
-}
-
-fn times_said(d: &Driver, line: &str) -> usize {
-    said(d).iter().filter(|t| t.as_str() == line).count()
-}
-
-#[test]
-fn a_providers_refresh_overtaken_by_a_sign_out_reports_the_list_asked_for_afterwards() {
-    let (mut d, _dir) = driver(&["metask"], SIGN_IN);
-    d.kernel.offers = Some(listing(None, &[built_in()]));
-    d.kernel.refreshed_offers = Some(listing(Some(("listed", None)), &[from_gateway()]));
-    d.state.offer_in_use = Some("g1".into());
-    submit(&mut d, "/providers refresh");
-    assert_eq!(d.kernel.refreshes, 1);
-    d.kernel
-        .json
-        .insert(Slot::AuthLogout, Ok(SIGNED_OUT.into()));
-    d.kernel.refreshed_offers = Some(listing(Some(("not_signed_in", None)), &[built_in()]));
-    submit(&mut d, "/logout");
-    assert_eq!(d.kernel.refreshes, 2, "{:?}", said(&d));
-    assert_eq!(d.inbox.lock().unwrap().len(), 2);
-    oldest_answer(&mut d);
-    assert_eq!(times_said(&d, REFRESHED), 0, "{:?}", said(&d));
-    assert!(d.state.current_offer.is_none());
-    assert!(d.state.providers_refresh);
-    assert!(d.state.offers_awaited.any());
-    oldest_answer(&mut d);
-    assert_eq!(times_said(&d, REFRESHED), 0, "{:?}", said(&d));
-    assert_eq!(times_said(&d, NOTHING_TO_REFRESH), 1, "{:?}", said(&d));
-    assert!(!d.state.providers_refresh);
-    assert!(!d.state.offers_awaited.any());
-}
-
-#[test]
-fn a_providers_refresh_overtaken_by_a_sign_in_reports_the_list_asked_for_afterwards() {
-    use metacodes_tui::app::reports;
-    let (mut d, _dir) = driver(&["metask"], KEY);
-    d.kernel.offers = Some(listing(None, &[built_in()]));
-    d.kernel.refreshed_offers = Some(listing(Some(("not_signed_in", None)), &[built_in()]));
-    submit(&mut d, "/providers refresh");
-    d.kernel.refreshed_offers = Some(listing(Some(("listed", None)), &[from_gateway()]));
-    d.kernel
-        .json
-        .insert(Slot::LoginComplete, Ok(r#"{"action":"finish"}"#.into()));
-    d.apply_effects(vec![reports::ask(
-        reports::Purpose::MetaskCompleted,
-        Slot::LoginComplete,
-        r#"{"action":"finish"}"#.into(),
-    )]);
-    assert_eq!(d.kernel.refreshes, 2);
-    oldest_answer(&mut d);
-    assert_eq!(times_said(&d, NOTHING_TO_REFRESH), 0, "{:?}", said(&d));
-    assert!(d.state.providers_refresh);
-    oldest_answer(&mut d);
-    assert_eq!(times_said(&d, NOTHING_TO_REFRESH), 0, "{:?}", said(&d));
-    assert_eq!(times_said(&d, REFRESHED), 1, "{:?}", said(&d));
 }
 
 #[test]

@@ -112,6 +112,10 @@ pub fn resumed(state: &mut UiState, line: &str, messages: &[SavedMessage]) -> Ve
     state.loop_remaining = None;
     state.session_epoch = state.session_epoch.wrapping_add(1);
     state.context_tokens = 0;
+    state.usage = crate::kernel::event::Usage::default();
+    state.tasks.clear();
+    state.agents.clear();
+    state.switcher = super::agents::AgentSwitcher::default();
     state.push_banner();
     super::replay(state, messages);
     state.echo_user(line);

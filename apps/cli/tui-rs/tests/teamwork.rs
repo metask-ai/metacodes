@@ -571,7 +571,6 @@ fn interview_finished_does_not_revert_once_offer_or_emit_run_finished() {
         controls: Vec::new(),
         effort_label: None,
         scope: Scope::Session,
-        via: None,
     };
 
     let (mut d, _home) = previewed();

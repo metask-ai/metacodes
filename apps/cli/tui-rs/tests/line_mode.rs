@@ -274,7 +274,7 @@ fn help_report_lists_visible_commands_and_skills() {
             name: "/deploy",
             desc: "Ship it",
             hint: "",
-            takes_args: false,
+            args: metacodes_tui::composer::complete::Args::None,
             hidden: false,
             arg_of: "",
             needs_preview: 0,

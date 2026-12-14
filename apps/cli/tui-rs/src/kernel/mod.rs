@@ -282,7 +282,6 @@ pub enum Slot {
     ProviderDescribe,
     Offers,
     ResolveSelection,
-    ProviderRemove,
     ProviderSetDefault,
     LoginBegin,
     LoginPoll,
@@ -445,9 +444,6 @@ pub trait Kernel {
     fn abort(&mut self);
     fn answer(&mut self, response: UiResponse);
     fn new_session(&mut self) -> Result<(), String>;
-    fn cost_usd(&self) -> f64 {
-        0.0
-    }
     fn debug_advance(&mut self) -> bool {
         false
     }

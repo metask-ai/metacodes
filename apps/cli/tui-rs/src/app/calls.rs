@@ -37,7 +37,6 @@ pub enum Ask {
         name: String,
         run: crate::kernel::SkillRun,
     },
-    LoopStatus,
     TeamworkInterview(String),
     Mode(Option<String>),
     UseModel {
@@ -71,7 +70,6 @@ impl Ask {
             Ask::GoalContinue => Call::GoalContinue,
             Ask::GoalRefresh { .. } => Call::Goal(GoalCall::Get),
             Ask::Skill { run, .. } => Call::RunSkill(run.clone()),
-            Ask::LoopStatus => Call::Goal(GoalCall::Get),
             Ask::TeamworkInterview(request) => Call::TeamworkInterview(request.clone()),
             Ask::Mode(_) | Ask::Rebind { .. } => {
                 Call::Json(crate::kernel::Slot::Describe, "{}".into())
@@ -579,16 +577,6 @@ pub fn reply(state: &mut UiState, ask: Ask, outcome: Result<Reply, String>) -> V
         },
         Ask::Goal(call) => super::goal::reply(state, &call, outcome),
         Ask::GoalRun(n) => super::goal::run_reply(state, n, outcome),
-        Ask::LoopStatus => match outcome {
-            Ok(Reply::Json(json)) => {
-                let goal = super::goal::decode(&json);
-                state.goal_status = goal.as_ref().map(|g| g.status.clone());
-                let text = super::goal::loop_status(state, goal.as_ref());
-                result(state, CellKind::CommandResult, &text)
-            }
-            Ok(_) => Vec::new(),
-            Err(err) => result(state, CellKind::ResultDanger, &err),
-        },
         Ask::Mode(None) => {
             let mode = match &outcome {
                 Ok(Reply::Json(json)) => serde_json::from_str::<serde_json::Value>(json)

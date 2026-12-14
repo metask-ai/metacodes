@@ -734,7 +734,7 @@ fn memory_edit_reports_what_the_editor_did() {
         .collect();
     assert!(
         text.contains(&format!(
-            "edited {} (restart or /model to reload into context)",
+            "edited {} (restart or /clear to reload into context)",
             path.display()
         )),
         "{text}"

@@ -958,7 +958,7 @@ fn row(name: String, desc: String, arg_of: &'static str) -> crate::composer::com
         name: intern(name),
         desc: intern(desc),
         hint: "",
-        takes_args: false,
+        args: crate::composer::complete::Args::None,
         hidden: false,
         arg_of,
         needs_preview: 0,

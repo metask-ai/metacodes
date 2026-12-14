@@ -79,8 +79,13 @@ pub fn edit_target(home: Option<&Path>, cwd: &str, slot: &str) -> Result<PathBuf
 fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
     let home = crate::kernel::home_dir();
     let cwd = state.info.cwd.clone();
-    if args == "edit" || args.starts_with("edit ") {
-        let slot = args[4..].trim_matches([' ', '\t']);
+    if args.is_empty() {
+        return listing(home.as_deref(), &cwd).push(state);
+    }
+    if let Some(rest) = args.strip_prefix("edit")
+        && (rest.is_empty() || rest.starts_with([' ', '\t']))
+    {
+        let slot = rest.trim_matches([' ', '\t']);
         let path = match edit_target(home.as_deref(), &cwd, slot) {
             Ok(path) => path,
             Err(text) => {
@@ -104,11 +109,14 @@ fn run(state: &mut UiState, args: &str) -> Vec<Effect> {
             text: String::new(),
         }];
     }
-    listing(home.as_deref(), &cwd).push(state)
+    state.push_result("Usage: /memory [edit <user|project|local>]");
+    vec![Effect::Redraw]
 }
 
 fn during_reply(args: &str) -> DuringReply {
-    if args == "edit" || args.starts_with("edit ") {
+    if let Some(rest) = args.strip_prefix("edit")
+        && (rest.is_empty() || rest.starts_with([' ', '\t']))
+    {
         DuringReply::AfterReply
     } else {
         DuringReply::Now

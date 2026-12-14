@@ -117,7 +117,7 @@ fn a_plain_session_keeps_the_conservative_defaults() {
 }
 
 #[test]
-fn hooks_load_at_start_and_slash_hooks_reports_them_without_reloading() {
+fn hooks_load_at_start_and_slash_hooks_reloads_changes() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
         let claude = sandbox.workspace.join(".claude");
@@ -127,6 +127,11 @@ fn hooks_load_at_start_and_slash_hooks_reports_them_without_reloading() {
         let provider = MockProvider::start(vec![
             Step::Tool("Bash".into(), serde_json::json!({"command": "echo ran"})),
             Step::Text("done".into()),
+            Step::Tool(
+                "Bash".into(),
+                serde_json::json!({"command": "echo ran-after-clear"}),
+            ),
+            Step::Text("done2".into()),
         ]);
         let (mut kernel, mut inbox) = cli_kernel(&sandbox, &provider);
         let Ok(Reply::Json(report)) = kernel.call(&Call::Json(Slot::ReloadHooks, "{}".into()))
@@ -142,12 +147,31 @@ fn hooks_load_at_start_and_slash_hooks_reports_them_without_reloading() {
         assert!(last.contains("blocked by PreToolUse hook"), "{last}");
 
         std::fs::write(claude.join("settings.json"), r#"{"hooks":{}}"#).unwrap();
-        let Ok(Reply::Json(again)) = kernel.call(&Call::Json(Slot::ReloadHooks, "{}".into()))
+        let Ok(Reply::Json(removed)) = kernel.call(&Call::Json(Slot::ReloadHooks, "{}".into()))
         else {
-            panic!("hooks report");
+            panic!("hooks report after removal");
         };
-        let again: Value = serde_json::from_str(&again).unwrap();
-        assert_eq!(again["pre_tool_use"], 1, "{again}");
+        let removed: Value = serde_json::from_str(&removed).unwrap();
+        assert_eq!(removed["pre_tool_use"], 0, "{removed}");
+
+        run(&mut kernel, &mut inbox, "run it again");
+        let bodies = provider.bodies();
+        assert_eq!(bodies.len(), 4);
+        let latest = bodies[3]["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .expect("latest tool result")
+            .to_string();
+        assert!(latest.contains("ran-after-clear"), "{latest}");
+        assert!(!latest.contains("blocked by PreToolUse hook"), "{latest}");
+
+        std::fs::write(claude.join("settings.json"), hook).unwrap();
+        let Ok(Reply::Json(added)) = kernel.call(&Call::Json(Slot::ReloadHooks, "{}".into()))
+        else {
+            panic!("hooks report after addition");
+        };
+        let added: Value = serde_json::from_str(&added).unwrap();
+        assert_eq!(added["pre_tool_use"], 1, "{added}");
     });
 }
 
@@ -255,19 +279,48 @@ fn a_new_session_that_cannot_be_set_up_keeps_the_current_one() {
 }
 
 #[test]
-fn removing_a_provider_without_a_definition_is_refused_with_a_code_the_host_reads() {
+fn add_dir_persists_across_clear() {
     kernel_support::run_on_big_stack(|| {
         let sandbox = kernel_support::sandbox();
-        let provider = MockProvider::start(vec![]);
-        let (mut kernel, _inbox) = cli_kernel(&sandbox, &provider);
-        for (id, code) in [("kimi", "builtin_id"), ("nobody-here", "not_defined")] {
-            let request =
-                serde_json::json!({"provider": id, "require_definition": true}).to_string();
-            let err = kernel
-                .call(&Call::Json(Slot::ProviderRemove, request))
-                .expect_err("refused");
-            assert!(err.contains(code), "{id}: {err}");
-        }
+        let extra = sandbox.dir.path().canonicalize().unwrap().join("extra-dir");
+        std::fs::create_dir_all(&extra).unwrap();
+        let note = extra.join("note.txt");
+        std::fs::write(&note, "EXTRA-DIR-PERSISTED\n").unwrap();
+        let provider = MockProvider::start(vec![
+            Step::Tool(
+                "Read".into(),
+                serde_json::json!({"file_path": note.display().to_string()}),
+            ),
+            Step::Text("read it".into()),
+        ]);
+        let (sink, mut inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.cli_session();
+        let mut kernel = RealKernel::start(cfg, sink).expect("start");
+        let request =
+            serde_json::json!({ "directories": [extra.display().to_string()] }).to_string();
+        let Ok(Reply::Json(resp)) =
+            kernel.call(&Call::Json(Slot::SetAdditionalDirectories, request))
+        else {
+            panic!("set additional directories");
+        };
+        let resp: Value = serde_json::from_str(&resp).unwrap();
+        assert_eq!(
+            resp["directories"],
+            serde_json::json!([extra.display().to_string()])
+        );
+
+        kernel.new_session().expect("clear preserves add-dir");
+        run(&mut kernel, &mut inbox, "read extra note");
+        let bodies = provider.bodies();
+        assert_eq!(bodies.len(), 2);
+        let last = serde_json::to_string(&bodies[1]).unwrap();
+        assert!(last.contains("EXTRA-DIR-PERSISTED"), "{last}");
+
+        std::fs::remove_file(&note).unwrap();
+        std::fs::remove_dir(&extra).unwrap();
+        let err = kernel.new_session().expect_err("removed dir fails clear");
+        assert!(err.contains("invalid_directory"), "{err}");
     });
 }
 

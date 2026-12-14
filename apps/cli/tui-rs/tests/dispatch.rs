@@ -503,7 +503,7 @@ fn slash_commands_run_from_the_registry() {
     assert_eq!(cells[cells.len() - 2].text, "/cost");
     assert_eq!(
         last(&d).1,
-        "Total cost:  $0.0006\nUsage:       100 input, 20 output, 0 cache read, 0 cache write\nModel:       fake-model"
+        "Total cost:  unknown (no rate configured; set model_prices in config.json)\nUsage:       100 input, 20 output, 0 cache read, 0 cache write\nModel:       fake-model"
     );
     assert!(!d.state.is_generating());
 

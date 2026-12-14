@@ -316,7 +316,7 @@ pub enum Event {
     PermissionRulesUpdated(Result<(), String>),
     Offers(Result<String, String>, crate::kernel::ReadinessCheck),
     OffersAsked(Result<crate::kernel::OffersAsk, String>),
-    OpenRouterStarted(openrouter::Trigger, Result<bool, String>),
+    OpenRouterStarted(Result<bool, String>),
     ModelSelected {
         commit: model_picker::Commit,
         result: Result<String, String>,
@@ -428,7 +428,6 @@ pub struct UiState {
     pub dialog: Option<Dialog>,
     pub press: Option<Press>,
     pub usage: Usage,
-    pub cost_usd: f64,
     pub info: SessionInfo,
     pub clock: Instant,
     pub verb_seed: u64,
@@ -437,9 +436,7 @@ pub struct UiState {
     pub cron_checked: Option<Instant>,
     pub pending_cron: std::collections::VecDeque<String>,
     pub wakeup_stop_owed: bool,
-    pub providers_refresh: bool,
     pub listing: Option<openrouter::ListNote>,
-    pub listing_trigger: Option<openrouter::Trigger>,
     pub offers_awaited: gateway_list::Awaited,
     pub offers_wait_shown: bool,
     pub offers_refreshed_at: Option<Instant>,
@@ -541,7 +538,6 @@ impl UiState {
             dialog: None,
             press: None,
             usage: Usage::default(),
-            cost_usd: 0.0,
             info,
             clock: Instant::now(),
             verb_seed: 0,
@@ -550,9 +546,7 @@ impl UiState {
             cron_checked: None,
             pending_cron: std::collections::VecDeque::new(),
             wakeup_stop_owed: false,
-            providers_refresh: false,
             listing: None,
-            listing_trigger: None,
             offers_awaited: gateway_list::Awaited::Nothing,
             offers_wait_shown: false,
             offers_refreshed_at: None,
@@ -1093,8 +1087,6 @@ fn metask_sign_in_changed(state: &mut UiState) -> Vec<Effect> {
     let mut fx = Vec::new();
     if state.picker.is_some() {
         fx.push(Effect::LoadOffers);
-    }
-    if state.picker.is_some() || state.providers_refresh {
         fx.push(Effect::RefreshOffers);
     }
     fx
@@ -1339,7 +1331,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             }
             fx
         }
-        Event::OpenRouterStarted(trigger, result) => openrouter::started(state, trigger, result),
+        Event::OpenRouterStarted(result) => openrouter::started(state, result),
         Event::ModelSelected { commit, result } => model_selected(state, commit, result),
         Event::RunReverted { reverted, context } => run_reverted(state, reverted, context),
         Event::AgentStopped { desc, result } => {
@@ -1948,10 +1940,12 @@ fn stop_notice(state: &UiState, end: &RunEnd) -> Option<(CellKind, String)> {
         )),
         StopReason::Budget => Some((
             CellKind::Warning,
-            format!(
-                "Cost budget reached (${:.4} this session); the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.",
-                crate::commands::cost::session_cost(state)
-            ),
+            match crate::commands::cost::session_cost(state) {
+                Some(cost) => format!(
+                    "Cost budget reached (${cost:.4} this session); the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET."
+                ),
+                None => "Cost budget reached; the turn stopped.\nType your next step to continue, or raise METACODES_COST_BUDGET.".to_string(),
+            },
         )),
         StopReason::CheckpointBudgetExhausted | StopReason::CheckpointResourceLimit => {
             Some((CellKind::Error, format!("Error: {}", stop.name())))
@@ -2578,13 +2572,8 @@ fn offers_refreshed(state: &mut UiState, listed: Result<String, String>) -> Vec<
         reports::adopt_offers(state, json);
         reconcile = reports::reconcile_current_offer(state);
     }
-    let reload = state.picker.is_some();
-    let mut fx = if std::mem::take(&mut state.providers_refresh) {
-        crate::commands::providers::refreshed(state, listed)
-    } else {
-        vec![Effect::Redraw]
-    };
-    if reload {
+    let mut fx = vec![Effect::Redraw];
+    if state.picker.is_some() {
         fx.insert(0, Effect::LoadOffers);
     }
     fx.extend(reconcile);
@@ -2708,14 +2697,11 @@ fn model_selected(
                 })
                 .map(|label| format!(" · reasoning {label}"))
                 .unwrap_or_default();
-            let text = match &commit.via {
-                Some(name) => format!("switched to {} via '{name}'", commit.display_name),
-                None => format!(
-                    "switched to {} {}{level}",
-                    commit.display_name,
-                    commit.scope.phrase()
-                ),
-            };
+            let text = format!(
+                "switched to {} {}{level}",
+                commit.display_name,
+                commit.scope.phrase()
+            );
             state.transcript.push(CellKind::Notice, &text);
             state.transcript.scroll_to_bottom();
             if let Some(PendingEffort::AfterSwitch(raw)) = state
@@ -3426,7 +3412,7 @@ fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
             KeyCode::Enter => {
                 let cmd = slash[sel];
                 state.menu_sel = 0;
-                if cmd.takes_args {
+                if cmd.requires_args() {
                     state.set_draft(&complete::slash_line(&cmd));
                 } else {
                     state.set_draft("");
