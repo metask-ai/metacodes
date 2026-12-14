@@ -9,6 +9,7 @@ use metacodes_tui::app::Effect;
 use metacodes_tui::app::Event;
 use metacodes_tui::app::UiState;
 use metacodes_tui::app::terminal::Selection;
+use metacodes_tui::app::terminal::SelectionState;
 use metacodes_tui::app::terminal::web_url;
 use metacodes_tui::kernel::home_from;
 use metacodes_tui::kernel::without_verbatim;
@@ -467,7 +468,13 @@ fn a_left_drag_asks_for_the_selection_to_be_copied_when_the_button_is_released()
             Effect::Redraw
         ]
     );
-    assert!(state.selection.is_none());
+    assert_eq!(
+        state.selection,
+        Some(SelectionState::Kept(Selection {
+            anchor: (2, 1),
+            focus: (10, 2)
+        }))
+    );
 }
 
 #[test]

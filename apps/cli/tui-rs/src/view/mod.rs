@@ -206,7 +206,11 @@ pub fn render(state: &UiState, frame: &mut Frame) {
     let area = frame.area();
     theme::apply(frame.buffer_mut(), area, state.theme.look);
     hyperlink::apply(frame.buffer_mut(), state.hyperlinks);
-    if let Some(sel) = &state.selection {
+    if let Some(sel) = state
+        .selection
+        .as_ref()
+        .map(crate::app::terminal::SelectionState::selection)
+    {
         let buf = frame.buffer_mut();
         for row in area.top()..area.bottom() {
             for col in area.left()..area.right() {
