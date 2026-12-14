@@ -212,6 +212,42 @@ const Route = struct { protocol: []const u8 };
 const ListedChannel = struct { id: []const u8, base_url: []const u8, routes: []const Route };
 const ListedName = struct { id: []const u8 };
 
+const KeyShadow = struct { name: []const u8, local: bool };
+
+pub fn keyShadow(env: []const KeyEnv, fallback: anytype) ?KeyShadow {
+    for (env) |alias| if (alias.set) return .{ .name = alias.name, .local = false };
+    if (fallback) |local| {
+        for (env) |alias| if (local.get(alias.name) != null) return .{ .name = alias.name, .local = true };
+    }
+    return null;
+}
+
+pub fn storedKeyShadowNotice(gpa: std.mem.Allocator, id: []const u8, state_root: []const u8, fallback: anytype, buffer: []u8) ?[]const u8 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const profile = describe(arena.allocator(), id) orelse return "Could not check whether an environment variable overrides the stored key.";
+    const shadow = keyShadow(profile.key.env, fallback) orelse return null;
+    if (shadow.local) {
+        const path = if (state_root.len == 0) ".env" else std.fs.path.join(arena.allocator(), &.{ state_root, state_env.file_name }) catch ".env";
+        return std.fmt.bufPrint(buffer, "{s} in {s} is used before the stored key: remove it from that file to use the key you just stored.", .{ shadow.name, path }) catch null;
+    }
+    return std.fmt.bufPrint(buffer, "{s} is set in your shell and is used before the stored key: unset it to use the key you just stored.", .{shadow.name}) catch null;
+}
+
+pub const KeySources = struct {
+    id: []const u8,
+    display_name: []const u8,
+    key: struct { env: []const KeyEnv },
+};
+
+pub fn keySources(arena: std.mem.Allocator) ?[]const KeySources {
+    const Sources = struct { providers: []const KeySources };
+    return switch (answered(Sources, kernel_auth.query(arena, slots.list))) {
+        .ok => |listing| listing.providers,
+        else => null,
+    };
+}
+
 const Provider = struct {
     id: []const u8,
     display_name: []const u8,

@@ -1,55 +1,51 @@
 const std = @import("std");
-const startup = @import("startup.zig");
-const configuration = @import("configuration.zig");
-const kernel_commands = @import("kernel_commands.zig");
-const state_env_mod = @import("app/state_env.zig");
-const startup_order = @import("app/startup_order.zig");
-const presets_mod = @import("app/presets.zig");
-const types = @import("metacodes-internal").types;
-const auth = @import("metacodes-internal").core.auth;
-const openrouter_login = @import("metacodes-internal").api.openrouter_login;
-const provider_login = @import("metacodes-internal").api.provider_login;
-const provider_oauth_mod = @import("metacodes-internal").provider.oauth;
-const provider_ids_mod = @import("metacodes-internal").provider.ids;
-const provider_credential = @import("metacodes-internal").provider.credential;
-const provider_api_key_store = @import("metacodes-internal").provider.api_key_store;
-
-const loadLocalConfig = configuration.loadLocalConfig;
-const applyAuthPrecedenceEnv = startup.applyAuthPrecedenceEnv;
-const presetFacts = @import("routing.zig").presetFacts;
-const localSignInKey = @import("routing.zig").localSignInKey;
-const startupFacts = startup.startupFacts;
-const providerDisplayName = @import("routing.zig").providerDisplayName;
+const runner = @import("metacodes-runner");
+const startup = runner.startup;
+const configuration = startup.configuration;
+const state_env_mod = runner.app.state_env;
+const startup_order = runner.app.startup_order;
+const presets_mod = runner.app.presets;
+const sign_in = @import("../repl/sign_in.zig");
+const providers = @import("providers_cli.zig");
 const invokedCommand = startup.invokedCommand;
-const buildProviderHost = configuration.buildProviderHost;
-const nonEmptyEnv = startup.nonEmptyEnv;
 
-fn metaskSessionPathForDisplay(allocator: std.mem.Allocator, state_dir: []const u8) []const u8 {
-    var session = provider_oauth_mod.Session.initHome(allocator, state_dir, provider_ids_mod.Slug.lit("metask")) catch return "oauth/metask.json";
-    defer session.deinit();
-    return allocator.dupe(u8, session.path) catch "oauth/metask.json";
+pub fn printHostNotices(notices: @import("agentcore-sdk").AuthHostNotices) void {
+    if (notices.config_warning) |why| if (!configuration.startup_warning_reported) {
+        configuration.startup_warning_reported = true;
+        std.debug.print(
+            "warning: part of <state root>/config.json did not apply ({s}); " ++
+                "run `metacodes --check-providers` for details\n",
+            .{why},
+        );
+    };
+    if (notices.shadowed_notice) |notice| if (!configuration.shadowed_notice_reported) {
+        configuration.shadowed_notice_reported = true;
+        std.debug.print("warning: {s}\n", .{notice});
+    };
 }
 
-/// `metacodes login status`: which credential a plain start here uses and
-/// why, the startup order's decision (packages/runner/src/app/startup_order.zig, the one
-/// `main` applies), then what each of its seven levels holds. Names, paths
-/// and an expiry only: never a key or a token.
-pub fn print(allocator: std.mem.Allocator, state_dir: []const u8) !void {
+pub fn print(allocator: std.mem.Allocator, state_dir: []const u8, signed: *const sign_in.Read) !void {
+    const status = signed.status;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var local_config = loadLocalConfig(allocator, arena, state_dir);
+    var local_config = configuration.loadLocalConfig(allocator, arena, state_dir);
     defer local_config.deinit();
     // A start with no flag: level 1 is the environment's alone.
-    var config: types.Config = .{};
+    var config: startup.arguments.Config = .{};
     config.state_root = state_dir;
     config.credential_env_fallback = local_config.lookup();
-    applyAuthPrecedenceEnv(&config);
+    startup.applyAuthPrecedenceEnv(&config);
     if (std.c.getenv("METACODES_PROVIDER")) |raw| config.provider_profile = std.mem.span(raw);
-    const preset_facts = presetFacts(arena, config, &local_config, true);
-    const local_metask_key = localSignInKey(arena, &local_config, &preset_facts);
-    var facts = startupFacts(arena, config, &local_config, local_metask_key, &preset_facts);
+    const preset_facts = startup.presetFacts(arena, config, &local_config, true);
+    const local_metask_key = startup.routing.localSignInKey(arena, &local_config, &preset_facts);
+    const metask = status.metask;
+    const key_source = metaskKeySource(config.auth_precedence == .oauth_first, local_metask_key != null, metask);
+    var facts = startup.routing.startupFactsWithSignIn(arena, config, &local_config, local_metask_key, &preset_facts, invokedCommand, .{
+        .key = key_source != null,
+        .session = metask.session != null,
+    });
     const fetches_metask_list = facts.metask_session and !facts.metask_key_requested;
     const pin_outlook: ?startup.PinOutlook = switch (facts.stored_default) {
         .unresolved => |pin| outlook: {
@@ -61,29 +57,18 @@ pub fn print(allocator: std.mem.Allocator, state_dir: []const u8) !void {
     };
     const decision = startup_order.decide(facts);
 
-    // Level 5's two stores: the session (#527) and auth.json.
-    const session_text: ?[]const u8 = session: {
-        var session = provider_oauth_mod.Session.initHome(arena, state_dir, provider_ids_mod.Slug.lit("metask")) catch break :session null;
-        defer session.deinit();
-        if (!(session.load() catch false)) break :session null;
-        const tokens = session.tokens orelse break :session null;
-        break :session std.fmt.allocPrint(arena, "the session ({s}; gateway {s}; access token expires_at={d})", .{
-            metaskSessionPathForDisplay(arena, state_dir), tokens.gateway_url orelse "not named", tokens.expires_at,
-        }) catch null;
-    };
-    const auth_path = auth.authFilePath(arena, state_dir) catch "auth.json";
-    var stored: ?auth.StoredCredentials = null;
-    var auth_error: ?[]const u8 = null;
-    if (auth.loadFromPath(arena, auth_path)) |value| stored = value else |err| {
-        if (err != error.NotFound) auth_error = @errorName(err);
-    }
-    const chosen_model: ?[]const u8 = if (stored) |value| value.selected_model else null;
-    const chosen_effort: ?[]const u8 = if (stored) |value| (if (value.reasoning_effort) |effort| effort.name() else null) else null;
+    const session_text = if (metask.session) |session| try std.fmt.allocPrint(arena, "the session ({s}; gateway {s}; access token expires_at={d})", .{
+        session.path, session.gateway orelse "not named", session.expires_at,
+    }) else "no session";
+    const file = metask.auth_file;
+    const auth_path = if (file) |value| value.path else "auth.json";
+    const chosen_model = if (file) |value| value.model else null;
+    const chosen_effort = if (file) |value| value.effort else null;
     const metask_model = if (chosen_model) |model|
         (if (chosen_effort) |effort| std.fmt.allocPrint(arena, " · {s} · reasoning {s}", .{ model, effort }) catch "" else std.fmt.allocPrint(arena, " · {s}", .{model}) catch "")
     else
         "";
-    const env_model = nonEmptyEnv(state_env_mod.model_variable);
+    const env_model = startup.nonEmptyEnv(state_env_mod.model_variable);
 
     // The headline: who, then the level that decided.
     const env_path = if (local_config.path.len > 0) local_config.path else ".env";
@@ -111,11 +96,11 @@ pub fn print(allocator: std.mem.Allocator, state_dir: []const u8) !void {
             },
             else => {},
         },
-        .metask_key => std.debug.print("This start uses Metask with {s}{s}.\n", .{ metaskKeySource(config.auth_precedence, local_metask_key, stored, auth_error), metask_model }),
+        .metask_key => std.debug.print("This start uses Metask with {s}{s}.\n", .{ key_source.?, metask_model }),
         .metask_session => std.debug.print("This start uses Metask, signed in{s}.\n", .{metask_model}),
         .local_provider => switch (facts.local) {
             .provider => |chosen| std.debug.print("This start uses {s} from {s}{s}{s}.\n", .{
-                providerDisplayName(arena, chosen.name),
+                if (status.find(chosen.name)) |provider| provider.label else chosen.name,
                 env_path,
                 if (local_config.get(state_env_mod.model_variable) != null or env_model != null) " · " else "",
                 env_model orelse local_config.get(state_env_mod.model_variable) orelse "",
@@ -181,16 +166,17 @@ pub fn print(allocator: std.mem.Allocator, state_dir: []const u8) !void {
         .unavailable => |unavailable| std.debug.print("{s}4 stored default: {s}: {s}; the TUI passes it over and says why in red, -p and the rest stop\n", .{ mark.at(4, decision), unavailable.pin, unavailable.why }),
     }
     // 5. A Metask sign-in: the historical path's key, else the session.
-    std.debug.print("{s}5 Metask sign-in: {s}\n", .{ mark.at(5, decision), session_text orelse "no session" });
-    if (auth_error) |why| {
-        std.debug.print("      {s}: cannot be read ({s})\n", .{ auth_path, why });
-    } else if (stored) |value| {
+    std.debug.print("{s}5 Metask sign-in: {s}\n", .{ mark.at(5, decision), session_text });
+    if (file != null and file.?.state == .unreadable) {
+        std.debug.print("      {s}: cannot be read ({s})\n", .{ auth_path, file.?.@"error" orelse "unreadable" });
+    } else if (file != null and file.?.state == .stored) {
+        const value = file.?;
         std.debug.print("      {s}: model {s}, reasoning {s}{s}{s}\n", .{
             auth_path,
-            value.selected_model orelse "not chosen",
+            value.model orelse "not chosen",
             chosen_effort orelse "not chosen",
-            if (value.api_key != null) "; a key" else "",
-            if (value.oauth != null) "; an older browser sign-in" else "",
+            if (value.api_key) "; a key" else "",
+            if (value.browser_sign_in) "; an older browser sign-in" else "",
         });
     } else {
         std.debug.print("      {s}: not stored\n", .{auth_path});
@@ -198,11 +184,11 @@ pub fn print(allocator: std.mem.Allocator, state_dir: []const u8) !void {
     if (config.auth_precedence == .oauth_first) {
         std.debug.print("      METACODES_AUTH_PRECEDENCE=oauth-first: a sign-in comes before a key\n", .{});
     }
-    if (nonEmptyEnv(auth.METASK_API_KEY_ENV) != null) {
+    if (metask.api_key_env) {
         std.debug.print("      METASK_API_KEY: set in the shell\n", .{});
     } else if (local_metask_key != null) {
         std.debug.print("      METASK_API_KEY: set in {s}\n", .{env_path});
-    } else if (local_config.get(auth.METASK_API_KEY_ENV) != null) {
+    } else if (local_config.get("METASK_API_KEY") != null) {
         const waits_for: []const u8 = switch (preset_facts.local_preset) {
             .found => |found| std.fmt.allocPrint(arena, "the file's preset {s} is not on Metask", .{found.name}) catch "the file chooses another provider",
             .unknown => |name| if (local_config.get(state_env_mod.provider_variable) != null)
@@ -217,10 +203,9 @@ pub fn print(allocator: std.mem.Allocator, state_dir: []const u8) !void {
     }
     if (no_global_default and decision.level() != 5) std.debug.print("      not consulted: global_default is false\n", .{});
     // 6. The install's .env: names only. Its preset comes before its provider.
-    const diagnosis = kernel_commands.localConfigDiagnosis(arena, &local_config) catch return;
-    std.debug.print("{s}6 {s}: {s}", .{ mark.at(6, decision), env_path, localStateWords(diagnosis.state) });
-    if (diagnosis.accepted.len > 0) std.debug.print("; {s}", .{std.mem.join(arena, ", ", diagnosis.accepted) catch ""});
-    if (diagnosis.ignored.len > 0) std.debug.print("; ignored: {s}", .{std.mem.join(arena, ", ", diagnosis.ignored) catch ""});
+    std.debug.print("{s}6 {s}: {s}", .{ mark.at(6, decision), env_path, localStateWords(@tagName(local_config.status)) });
+    for (local_config.accepted, 0..) |entry, i| std.debug.print("{s}{s}", .{ if (i == 0) "; " else ", ", entry.name });
+    for (local_config.ignored, 0..) |entry, i| std.debug.print("{s}{s}", .{ if (i == 0) "; ignored: " else ", ", entry.name });
     switch (facts.local_preset) {
         .none => {},
         .found => |found| {
@@ -230,7 +215,7 @@ pub fn print(allocator: std.mem.Allocator, state_dir: []const u8) !void {
     }
     if (facts.local_preset != .found) switch (facts.local) {
         .none => std.debug.print("; configures no provider\n", .{}),
-        .provider => |chosen| std.debug.print("; configures {s}{s}\n", .{ providerDisplayName(arena, chosen.name), if (chosen.named) "" else " (the one provider whose key it holds)" }),
+        .provider => |chosen| std.debug.print("; configures {s}{s}\n", .{ if (status.find(chosen.name)) |provider| provider.label else chosen.name, if (chosen.named) "" else " (the one provider whose key it holds)" }),
         .several => |ids| std.debug.print("; keys of several providers ({s}) and no {s}\n", .{ std.mem.join(arena, ", ", ids) catch "", state_env_mod.provider_variable }),
     };
     if (no_global_default) std.debug.print("      not consulted: global_default is false\n", .{});
@@ -251,8 +236,12 @@ pub fn print(allocator: std.mem.Allocator, state_dir: []const u8) !void {
         },
         else => null,
     };
-    if (chosen_provider) |name| printKeyGrantKeyStatus(arena, state_dir, name, &local_config);
-    const shell_keys = shellOnlyKeys(arena, chosen_provider);
+    printHostNotices(signed.notices);
+    const chosen = if (chosen_provider) |name| status.find(name) else null;
+    const sources = providers.keySources(arena);
+    if (chosen) |provider| if (provider.key_grant != null) printKeyGrantKeyStatus(arena, provider, sources orelse &.{}, &local_config);
+    if (sources == null) std.debug.print("Provider key sources could not be read.\n", .{});
+    const shell_keys = shellOnlyKeys(arena, sources orelse &.{}, chosen);
     if (shell_keys.len > 0) std.debug.print("Keys in the shell choose no provider: {s}. To use one: --provider <id>, or put it in {s}.\n", .{ shell_keys, env_path });
     std.debug.print("No secret was printed.\n", .{});
 }
@@ -283,54 +272,55 @@ fn presetMissing(arena: std.mem.Allocator, facts: *const presets_mod.Facts) []co
     return std.fmt.allocPrint(arena, "{s}: passed over by the TUI, -p and the rest stop", .{why}) catch why;
 }
 
-/// `login status` for a provider whose site created its key (OpenRouter),
-/// when it is the one this start uses: the stored key's file, how and when it
-/// came, what the provider said about it then, where to manage it, and a
-/// variable that is read before it. Names, paths and dates only.
-fn printKeyGrantKeyStatus(arena: std.mem.Allocator, state_dir: []const u8, name: []const u8, local_config: anytype) void {
-    const host = buildProviderHost(arena) orelse return;
-    defer host.destroy();
-    const profile = host.registry.find(name) orelse return;
-    const grant = profile.key_grant orelse return;
-    var stored = (provider_api_key_store.load(arena, state_dir, profile.id) catch |err| {
-        std.debug.print("{s}: its stored key cannot be read ({s})\n", .{ profile.display_name, @errorName(err) });
-        return;
-    }) orelse {
-        std.debug.print("{s}: no key is stored (`{s} login --provider {s}`)\n", .{ profile.display_name, invokedCommand(arena), profile.id.slice() });
+fn printKeyGrantKeyStatus(arena: std.mem.Allocator, provider: sign_in.Provider, sources: []const providers.KeySources, local: *const state_env_mod.Loaded) void {
+    const key = provider.key orelse {
+        std.debug.print("{s}: no key is stored (`{s} login --provider {s}`)\n", .{ provider.label, invokedCommand(arena), provider.id });
         return;
     };
-    defer stored.deinit();
-    const path = provider_api_key_store.pathFor(arena, state_dir, profile.id) catch "";
+    if (key.@"error") |why| {
+        std.debug.print("{s}: its stored key cannot be read ({s})\n", .{ provider.label, why });
+        return;
+    }
     var line_buf: [std.fs.max_path_bytes + 256]u8 = undefined;
     var line: std.Io.Writer = .fixed(&line_buf);
-    openrouter_login.writeKeyStatus(&line, path, &stored) catch {};
-    std.debug.print("{s}: {s}\n", .{ profile.display_name, line.buffered() });
-    if (openrouter_login.manageUrl(arena, openrouter_login.origin(grant), grant, stored.secret)) |url| {
-        std.debug.print("      manage it on {s}: {s}\n", .{ profile.display_name, url });
-    } else |_| {}
-    if (provider_login.keyShadowedBy(profile, provider_credential.EnvLookup.process(), local_config.lookup())) |shadow| {
-        if (shadow.in_local_config) {
-            std.debug.print("      {s} in {s} is used before it\n", .{ shadow.name, local_config.path });
+    writeStoredKey(&line, key) catch {};
+    std.debug.print("{s}: {s}\n", .{ provider.label, line.buffered() });
+    if (key.manage_url) |url| std.debug.print("      manage it on {s}: {s}\n", .{ provider.label, url });
+    for (sources) |source| {
+        if (!std.mem.eql(u8, source.id, provider.id)) continue;
+        const shadow = providers.keyShadow(source.key.env, @as(?*const state_env_mod.Loaded, local)) orelse return;
+        if (shadow.local) {
+            std.debug.print("      {s} in {s} is used before it\n", .{ shadow.name, local.path });
         } else {
             std.debug.print("      {s} in the shell is used before it\n", .{shadow.name});
         }
+        return;
     }
 }
 
-/// What signs Metask in on the historical path, in the order it reads them
-/// under `precedence` (`auth.resolveCredentialWithEnvFallback`), for the
-/// headline.
-fn metaskKeySource(precedence: auth.AuthPrecedence, local_metask_key: ?[]const u8, stored: ?auth.StoredCredentials, auth_error: ?[]const u8) []const u8 {
-    if (std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null) return "the key passed on a file descriptor";
-    if (auth_error != null) return "auth.json, which cannot be read";
-    const stored_key = if (stored) |value| value.api_key != null else false;
-    const stored_sign_in = if (stored) |value| value.oauth != null else false;
-    if (precedence == .oauth_first and stored_sign_in) return "the older browser sign-in in auth.json";
-    if (nonEmptyEnv(auth.METASK_API_KEY_ENV) != null) return "METASK_API_KEY from the shell";
-    if (local_metask_key != null) return "METASK_API_KEY from .env";
-    if (stored_key) return "the key in auth.json";
+fn writeStoredKey(w: *std.Io.Writer, key: sign_in.StoredKey) !void {
+    const how = if (key.pasted()) "pasted" else if (key.obtained != null) "from a browser sign-in" else "stored";
+    try w.print("key: {s}, {s} on ", .{ key.path, how });
+    if (key.stored_at != null and key.stored_at.? >= 0) {
+        const seconds: std.time.epoch.EpochSeconds = .{ .secs = @intCast(key.stored_at.?) };
+        const year_day = seconds.getEpochDay().calculateYearDay();
+        const month_day = year_day.calculateMonthDay();
+        try w.print("{d:0>4}-{d:0>2}-{d:0>2}", .{ year_day.year, month_day.month.numeric(), month_day.day_index + 1 });
+    } else try w.writeAll("an unknown date");
+    if (key.described) try sign_in.writeKeyTerms(w, key);
+}
+
+fn metaskKeySource(oauth_first: bool, local_key: bool, metask: sign_in.Metask) ?[]const u8 {
+    if (std.c.getenv("METACODES_API_KEY_FD") != null) return "the key passed on a file descriptor";
+    const file = metask.auth_file;
+    if (file != null and file.?.state == .unreadable) return "auth.json, which cannot be read";
+    const stored_sign_in = file != null and file.?.browser_sign_in;
+    if (oauth_first and stored_sign_in) return "the older browser sign-in in auth.json";
+    if (metask.api_key_env) return "METASK_API_KEY from the shell";
+    if (local_key) return "METASK_API_KEY from .env";
+    if (file != null and file.?.api_key) return "the key in auth.json";
     if (stored_sign_in) return "the older browser sign-in in auth.json";
-    return "a Metask key";
+    return null;
 }
 
 /// `<state root>/.env`'s state (`state_env.Status`) in words.
@@ -343,22 +333,14 @@ fn localStateWords(state: []const u8) []const u8 {
     return "no state root";
 }
 
-/// The providers' key variables set in the shell, other than Metask's and
-/// `chosen`'s: `OPENAI_API_KEY (OpenAI), …`, or "". Names only.
-fn shellOnlyKeys(arena: std.mem.Allocator, chosen: ?[]const u8) []const u8 {
-    const host = buildProviderHost(arena) orelse return "";
-    defer host.destroy();
-    const chosen_profile = if (chosen) |name| host.registry.find(name) else null;
+fn shellOnlyKeys(arena: std.mem.Allocator, sources: []const providers.KeySources, chosen: ?sign_in.Provider) []const u8 {
     var out: std.ArrayList(u8) = .empty;
-    for (host.registry.profiles.items) |profile| {
-        if (profile.id.eqlText("metask")) continue;
-        if (chosen_profile) |picked| if (picked.id.eql(profile.id)) continue;
-        for (profile.env_aliases) |alias| {
-            if (!std.mem.endsWith(u8, @tagName(alias.kind), "api_key")) continue;
-            var name_buf: [256]u8 = undefined;
-            const name_z = std.fmt.bufPrintZ(&name_buf, "{s}", .{alias.name}) catch continue;
-            if (nonEmptyEnv(name_z) == null) continue;
-            out.print(arena, "{s}{s} ({s})", .{ if (out.items.len > 0) ", " else "", alias.name, profile.display_name }) catch return "";
+    for (sources) |source| {
+        if (std.mem.eql(u8, source.id, "metask")) continue;
+        if (chosen) |picked| if (std.mem.eql(u8, picked.id, source.id)) continue;
+        for (source.key.env) |alias| {
+            if (!alias.set or !std.mem.endsWith(u8, alias.kind, "api_key")) continue;
+            out.print(arena, "{s}{s} ({s})", .{ if (out.items.len > 0) ", " else "", alias.name, source.display_name }) catch return "";
         }
     }
     return out.items;

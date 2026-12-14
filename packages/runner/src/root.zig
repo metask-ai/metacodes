@@ -26,7 +26,6 @@ pub const headless = @import("headless.zig");
 pub const import_cli = @import("import_cli.zig");
 pub const kernel_commands = @import("kernel_commands.zig");
 pub const key_sign_in = @import("key_sign_in.zig");
-pub const login_status = @import("login_status.zig");
 pub const model_picker = @import("model_picker.zig");
 pub const next_step = @import("next_step.zig");
 pub const resume_hint = @import("resume_hint.zig");
