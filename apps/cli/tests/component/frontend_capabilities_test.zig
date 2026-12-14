@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const native = @import("../helpers/web_native.zig");
 const core = @import("test_core");
 const pnet = @import("platform").net;
 
@@ -211,7 +212,7 @@ test "L2 web: custom kinds reach the frontend only as declared, by exact version
 
     // Undeclared: the frontend receives every kind, the unversioned one too,
     // exactly as before the exchange existed.
-    var legacy = CustomAsk{ .requester = wb.requester(), .kind = "video_timeline" };
+    var legacy = CustomAsk{ .requester = native.requester(&wb), .kind = "video_timeline" };
     try legacy.start();
     try waitFor(&journal, "\"kind\":\"custom\",\"request\":{\"kind\":\"video_timeline\"", 1);
     const legacy_id = try newestRequestId(&journal);
@@ -254,8 +255,8 @@ test "L2 web: custom kinds reach the frontend only as declared, by exact version
     try watchdog.start();
     var other_major_detail: ?[]u8 = null;
     defer if (other_major_detail) |text| a.free(text);
-    const other_major = askReporting(wb.requester(), "video_timeline@2", &other_major_detail);
-    const unversioned = ask(wb.requester(), "video_timeline");
+    const other_major = askReporting(native.requester(&wb), "video_timeline@2", &other_major_detail);
+    const unversioned = ask(native.requester(&wb), "video_timeline");
     watchdog.stop();
     try std.testing.expectError(error.CustomUiUnsupported, other_major);
     try std.testing.expectError(error.CustomUiUnsupported, unversioned);
@@ -272,11 +273,13 @@ test "L2 web: custom kinds reach the frontend only as declared, by exact version
     try std.testing.expectEqual(@as(u64, 0), wb.pendingId());
 
     // The declared kind is announced, takes a later id and is answered.
-    var declared = CustomAsk{ .requester = wb.requester(), .kind = "video_timeline@1" };
+    var declared = CustomAsk{ .requester = native.requester(&wb), .kind = "video_timeline@1" };
     try declared.start();
     try waitFor(&journal, "\"kind\":\"custom\",\"request\":{\"kind\":\"video_timeline@1\"", 1);
     const declared_id = try newestRequestId(&journal);
     try std.testing.expect(declared_id > legacy_id);
+    const replacement = try wb.declareCapabilities("{\"v\":1,\"type\":\"capabilities\",\"ui_requests\":[]}");
+    defer a.free(replacement);
     var declared_body: [96]u8 = undefined;
     const reply = try request(a, port, "POST", "/respond", try std.fmt.bufPrint(&declared_body, "{{\"id\":{d},\"result\":{{\"cut\":[1,3]}}}}", .{declared_id}), null);
     defer a.free(reply);
@@ -284,6 +287,10 @@ test "L2 web: custom kinds reach the frontend only as declared, by exact version
     const answer = try declared.join();
     defer a.free(answer);
     try std.testing.expectEqualStrings("{\"cut\":[1,3]}", answer);
+    try std.testing.expectError(error.SchemaVersionMismatch, wb.declareCapabilities("{\"v\":2,\"type\":\"capabilities\"}"));
+    const current = (try wb.acceptedCapabilities(a)).?;
+    defer a.free(current);
+    try std.testing.expectEqualStrings(replacement, current);
     try std.testing.expectEqual(@as(usize, 2), try countLines(&journal, "\"type\":\"ui_request\","));
 }
 

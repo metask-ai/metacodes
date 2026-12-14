@@ -20,7 +20,6 @@
 //! TUI has no per-message configuration.
 
 const std = @import("std");
-const host_queue = @import("metacodes-internal").core.host_queue;
 const sync = @import("platform").sync;
 const PermissionMode = @import("agentcore-sdk").types.PermissionMode;
 
@@ -123,21 +122,10 @@ pub const PushError = error{ QueueFull, OutOfMemory };
 
 /// FIFO from the transport threads (push) to the session driver (popFront).
 pub const SubmissionQueue = struct {
-    const Item = union(enum) {
-        message: Submission,
-        command: []u8,
-
-        fn isCommand(item: Item) bool {
-            return item == .command;
-        }
-
-        fn isMessage(item: Item) bool {
-            return item == .message;
-        }
-    };
     /// Thread-safe: transport threads allocate concurrently.
     allocator: std.mem.Allocator,
-    queue: std.ArrayList(Item) = .empty,
+    messages: std.ArrayList(Submission) = .empty,
+    commands: std.ArrayList([]u8) = .empty,
     max_queued: usize = default_max_queued,
     mutex: sync.Mutex = .{},
 
@@ -146,11 +134,14 @@ pub const SubmissionQueue = struct {
     }
 
     pub fn deinit(self: *SubmissionQueue) void {
-        for (self.queue.items) |*item| switch (item.*) {
-            .message => |*message| message.deinit(self.allocator),
-            .command => |line| self.allocator.free(line),
-        };
-        self.queue.deinit(self.allocator);
+        for (self.messages.items) |*message| message.deinit(self.allocator);
+        self.messages.deinit(self.allocator);
+        for (self.commands.items) |line| self.allocator.free(line);
+        self.commands.deinit(self.allocator);
+    }
+
+    fn queued(self: *const SubmissionQueue) usize {
+        return self.messages.items.len + self.commands.items.len;
     }
 
     pub fn push(self: *SubmissionQueue, request: Request) PushError!void {
@@ -162,7 +153,8 @@ pub const SubmissionQueue = struct {
         if (request.model) |m| owned.model = try self.allocator.dupe(u8, m);
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
-        try host_queue.push(Item, &self.queue, self.allocator, .{ .message = owned }, self.max_queued, 0);
+        if (self.queued() >= self.max_queued) return error.QueueFull;
+        try self.messages.append(self.allocator, owned);
     }
 
     pub fn pushCommand(self: *SubmissionQueue, line: []const u8) PushError!void {
@@ -170,7 +162,8 @@ pub const SubmissionQueue = struct {
         errdefer self.allocator.free(owned);
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
-        try host_queue.push(Item, &self.queue, self.allocator, .{ .command = owned }, self.max_queued, 0);
+        if (self.queued() >= self.max_queued) return error.QueueFull;
+        try self.commands.append(self.allocator, owned);
     }
 
     /// The oldest submission; the caller owns it (`deinit` with this queue's
@@ -178,21 +171,21 @@ pub const SubmissionQueue = struct {
     pub fn popFront(self: *SubmissionQueue) ?Submission {
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
-        const item = host_queue.popMatching(Item, &self.queue, Item.isMessage) orelse return null;
-        return item.message;
+        if (self.messages.items.len == 0) return null;
+        return self.messages.orderedRemove(0);
     }
 
     pub fn popCommand(self: *SubmissionQueue) ?[]u8 {
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
-        const item = host_queue.popMatching(Item, &self.queue, Item.isCommand) orelse return null;
-        return item.command;
+        if (self.commands.items.len == 0) return null;
+        return self.commands.orderedRemove(0);
     }
 
     pub fn len(self: *SubmissionQueue) usize {
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
-        return self.queue.items.len;
+        return self.queued();
     }
 };
 
