@@ -133,10 +133,12 @@ fn hasRunningWork(gpa: std.mem.Allocator, session: *abi_session.Session) bool {
     const parsed = std.json.parseFromSlice(struct {
         shell: []const Job = &.{},
         agent: []const Job = &.{},
+        teamwork: struct { runs: []const struct { running: bool } },
     }, gpa, bytes, .{ .ignore_unknown_fields = true }) catch return true;
     defer parsed.deinit();
     for (parsed.value.shell) |job| if (std.mem.eql(u8, job.status, "running")) return true;
     for (parsed.value.agent) |job| if (std.mem.eql(u8, job.status, "running")) return true;
+    for (parsed.value.teamwork.runs) |job| if (job.running) return true;
     return false;
 }
 
@@ -164,6 +166,13 @@ pub const Frontend = struct {
     pub fn session(self: *Frontend) *abi_session.Session {
         std.debug.assert(!self.closed);
         return self.current.session;
+    }
+
+    pub fn sessionById(self: *Frontend, id: [24]u8) ?*abi_session.Session {
+        if (std.mem.eql(u8, &self.current.identity, &id)) return self.current.session;
+        for (self.backgrounds.items) |entry| if (std.mem.eql(u8, &entry.identity, &id)) return entry.session;
+        for (self.retired.items) |entry| if (std.mem.eql(u8, &entry.identity, &id)) return entry.session;
+        return null;
     }
 
     pub fn lastGoalStatus(self: *const Frontend) ?sdk.protocol.GoalStatus {

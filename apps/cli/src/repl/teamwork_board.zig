@@ -56,6 +56,12 @@ pub const Board = struct {
         _ = self.revision.fetchAdd(1, .release);
     }
 
+    pub fn hasTerminalSnapshot(self: *Board) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return terminal(snapshot(self.held orelse return false).?.phase);
+    }
+
     pub fn currentRevision(self: *const Board) u64 {
         return self.revision.load(.acquire);
     }
