@@ -51,6 +51,94 @@ const Line = struct {
     path: ?[]const u8 = null,
 };
 
+const Draft = struct {
+    kind: feedback.Kind,
+    description: []const u8 = "",
+    model: ?[]const u8 = null,
+    provider: ?[]const u8 = null,
+    session_id: ?[]const u8 = null,
+    session_dir: ?[]const u8 = null,
+    diagnostics: ?feedback.Diagnostics = null,
+};
+
+const Preview = struct {
+    attached: bool,
+    origin: ?[]const u8 = null,
+    text: ?[]const u8 = null,
+    reason: ?[]const u8 = null,
+};
+
+fn previewSession(arena: std.mem.Allocator, dir: ?[]const u8) ![]const feedback.Attachment {
+    const no_files = Preview{ .attached = false };
+    const path = dir orelse {
+        try writeLine(arena, no_files);
+        return &.{};
+    };
+    const bundle = feedback_bundle.collect(arena, path) catch |err| {
+        try writeLine(arena, Preview{ .attached = false, .reason = @errorName(err) });
+        return &.{};
+    };
+    if (bundle.files.len == 0) {
+        try writeLine(arena, no_files);
+        return &.{};
+    }
+    const attachments = try feedback_bundle.bundleAttachments(&bundle, arena);
+    var text: std.Io.Writer.Allocating = .init(arena);
+    try feedback_bundle.writePreview(&text.writer, &bundle);
+    const endpoint = feedback.Endpoint.fromEnv() catch feedback.Endpoint{ .origin = feedback.default_origin };
+    try writeLine(arena, Preview{ .attached = true, .origin = endpoint.origin, .text = text.written() });
+    return attachments;
+}
+
+pub fn runDraft(arena: std.mem.Allocator, io: std.Io, state_root: []const u8) !u8 {
+    var buf: [4096]u8 = undefined;
+    var stdin = std.Io.File.stdin().readerStreaming(io, &buf);
+    const reader = &stdin.interface;
+    var line: std.Io.Writer.Allocating = .init(arena);
+    _ = try reader.streamDelimiterLimit(&line.writer, '\n', .limited(16 << 20));
+    if (try reader.takeByte() != '\n') return error.InvalidDraft;
+    const draft = try std.json.parseFromSliceLeaky(Draft, arena, line.written(), .{});
+    const automatic = draft.kind == .@"error";
+    if (automatic) {
+        if (!feedback.errorReportsEnabled()) return 0;
+        if (draft.description.len != 0 or draft.session_id != null or draft.session_dir != null or draft.diagnostics == null)
+            return error.InvalidDraft;
+    } else if (draft.diagnostics != null or draft.description.len == 0) return error.InvalidDraft;
+
+    var attachments: []const feedback.Attachment = &.{};
+    if (draft.session_id != null) {
+        if (draft.kind != .bug) return error.InvalidDraft;
+        attachments = try previewSession(arena, draft.session_dir);
+        if (!try confirmed(reader, "send\n")) return 0;
+    } else if (draft.session_dir != null) return error.InvalidDraft;
+
+    const key = feedback.idempotencyKey();
+    const report = try feedback.reportJson(arena, .{
+        .kind = draft.kind,
+        .description = draft.description,
+        .client = feedback.client(draft.model, draft.provider),
+        .diagnostics = draft.diagnostics,
+        .session_id = if (attachments.len != 0) draft.session_id else null,
+    });
+    var outcome = submit(arena, state_root, automatic, key, report, attachments) catch feedback.Outcome{ .failed = "InvalidFeedbackUrl" };
+    defer outcome.deinit(arena);
+    if (automatic) return 0;
+    if (emit(arena, outcomeLine(&key, outcome)) != 0) return 1;
+    if (draft.kind != .bug or outcome == .accepted or !try confirmed(reader, "export\n")) return 0;
+    if (state_root.len == 0) return emit(arena, .{ .reason = "MissingStateRoot" });
+    const path = feedback_bundle.exportZip(arena, state_root, key, report, attachments) catch |err|
+        return emit(arena, .{ .reason = @errorName(err) });
+    return emit(arena, .{ .key = &key, .path = path });
+}
+
+fn confirmed(reader: *std.Io.Reader, expected: []const u8) !bool {
+    const command = reader.takeDelimiterInclusive('\n') catch |err| switch (err) {
+        error.EndOfStream => return false,
+        else => return err,
+    };
+    return std.mem.eql(u8, command, expected);
+}
+
 pub const Action = enum { send, @"export" };
 
 pub fn run(action: Action, args: anytype, gpa: std.mem.Allocator, io: std.Io, state_root: []const u8) u8 {
@@ -86,20 +174,24 @@ pub fn run(action: Action, args: anytype, gpa: std.mem.Allocator, io: std.Io, st
 }
 
 fn send(arena: std.mem.Allocator, state_root: []const u8, options: Options, key: feedback.IdempotencyKey, report_json: []const u8, attachments: []const feedback.Attachment) u8 {
-    var sender = feedback.Sender.prepare(arena, state_root) catch {
+    var outcome = submit(arena, state_root, options.automatic, key, report_json, attachments) catch {
         std.debug.print("error: {s} must be an https:// origin (http:// only to this machine)\n", .{feedback.origin_env});
         return 2;
     };
+    defer outcome.deinit(arena);
+    return emit(arena, outcomeLine(&key, outcome));
+}
+
+fn submit(arena: std.mem.Allocator, state_root: []const u8, automatic: bool, key: feedback.IdempotencyKey, report_json: []const u8, attachments: []const feedback.Attachment) !feedback.Outcome {
+    var sender = try feedback.Sender.prepare(arena, state_root);
     defer sender.deinit(arena);
-    var outcome = feedback.submit(arena, sender.endpoint, .{
+    return feedback.submit(arena, sender.endpoint, .{
         .report_json = report_json,
         .attachments = attachments,
         .idempotency_key = key,
         .bearer = sender.bearer,
-        .timeout_ms = if (options.automatic) feedback.error_report_timeout_ms else feedback.submit_timeout_ms,
+        .timeout_ms = if (automatic) feedback.error_report_timeout_ms else feedback.submit_timeout_ms,
     });
-    defer outcome.deinit(arena);
-    return emit(arena, outcomeLine(&key, outcome));
 }
 
 fn outcomeLine(key: []const u8, outcome: feedback.Outcome) Line {
@@ -124,10 +216,14 @@ fn exportZip(arena: std.mem.Allocator, state_root: []const u8, key: feedback.Ide
 }
 
 fn emit(arena: std.mem.Allocator, line: Line) u8 {
-    const json = std.json.Stringify.valueAlloc(arena, line, .{ .emit_null_optional_fields = false }) catch return 1;
+    writeLine(arena, line) catch return 1;
+    return 0;
+}
+
+fn writeLine(arena: std.mem.Allocator, line: anytype) !void {
+    const json = try std.json.Stringify.valueAlloc(arena, line, .{ .emit_null_optional_fields = false });
     startup.dumpWrite(json);
     startup.dumpWrite("\n");
-    return 0;
 }
 
 const ParseError = error{

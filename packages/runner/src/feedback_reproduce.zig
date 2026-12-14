@@ -37,6 +37,10 @@ pub fn run(
         std.debug.print("{s}", .{usage});
         return 0;
     }
+    if (std.mem.eql(u8, action, "--draft-stdio")) {
+        if (args.next() != null) return 2;
+        return feedback_send.runDraft(gpa, io, state_root) catch 1;
+    }
     if (std.meta.stringToEnum(feedback_send.Action, action)) |sending| return feedback_send.run(sending, args, gpa, io, state_root);
     if (!std.mem.eql(u8, action, "reproduce")) {
         std.debug.print("error: unknown feedback command '{s}'\n{s}", .{ action, usage });
