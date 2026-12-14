@@ -341,3 +341,23 @@ test "the TUI gets the console with the code page the user had, and it is still 
     try testing.expectEqualStrings(want, install.handedOver());
     try testing.expectEqual(@as(c_uint, users), GetConsoleOutputCP());
 }
+
+test "rejected flags fail with exit 2 before handing over to metacodes-tui" {
+    var install: Install = undefined;
+    try install.init(.stub);
+    defer install.deinit();
+    const cases = [_]struct { args: []const []const u8, needle: []const u8 }{
+        .{ .args = &.{"--no-lsp"}, .needle = "--no-lsp requires -p/--print (headless mode)" },
+        .{ .args = &.{"--json"}, .needle = "--json requires -p/--print" },
+        .{ .args = &.{"--teammate"}, .needle = "unknown flag '--teammate'" },
+        .{ .args = &.{ "--parallel-tool-calls", "maybe" }, .needle = "invalid value 'maybe' for --parallel-tool-calls" },
+        .{ .args = &.{"-p"}, .needle = "missing value for -p" },
+    };
+    for (cases) |c| {
+        const out = try install.run(&.{.{ "METACODES_TUI_STUB_EXIT", "7" }}, c.args);
+        errdefer std.debug.print("args={s} exit={d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ c.args[0], out.code, out.stdout, out.stderr });
+        try testing.expectEqual(@as(u8, 2), out.code);
+        try testing.expect(std.mem.indexOf(u8, out.stderr, c.needle) != null);
+        try testing.expectEqualStrings("", install.handedOver());
+    }
+}

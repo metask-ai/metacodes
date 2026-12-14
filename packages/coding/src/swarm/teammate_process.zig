@@ -459,7 +459,7 @@ pub fn buildTeammateArgv(a: std.mem.Allocator, exe: []const u8, p: SpawnProcessP
         try list.append(a, (try a.dupeZ(u8, "--state-dir")).ptr);
         try list.append(a, (try a.dupeZ(u8, p.state_root)).ptr);
     }
-    try list.append(a, (try a.dupeZ(u8, "--teammate")).ptr);
+    try list.append(a, (try a.dupeZ(u8, "--agent-teams")).ptr);
     try list.append(a, (try a.dupeZ(u8, "--agent-name")).ptr);
     try list.append(a, (try a.dupeZ(u8, p.name)).ptr);
     try list.append(a, (try a.dupeZ(u8, "--team-name")).ptr);
@@ -811,7 +811,7 @@ test "buildTeammateArgv: 身份 + cwd + 透传 flag 全在 argv" {
         .lease_id = "lease1",
         .cwd = "/tmp/wt",
         .state_root = "/srv/state",
-        .extra_flags = &.{ "--agent-teams", "--model", "x" },
+        .extra_flags = &.{ "--model", "x" },
     });
     // The lead's state root is the child's leading global option.
     try testing.expectEqualStrings("--state-dir", std.mem.span(argv[1].?));
@@ -828,7 +828,7 @@ test "buildTeammateArgv: 身份 + cwd + 透传 flag 全在 argv" {
     }
     const all = joined.items;
     try testing.expect(std.mem.indexOf(u8, all, "/usr/local/bin/metacodes\n") != null);
-    try testing.expect(std.mem.indexOf(u8, all, "--teammate\n") != null);
+    try testing.expect(std.mem.indexOf(u8, all, "--teammate\n") == null);
     try testing.expect(std.mem.indexOf(u8, all, "--agent-name\nbob\n") != null);
     try testing.expect(std.mem.indexOf(u8, all, "--team-name\nproj\n") != null);
     try testing.expect(std.mem.indexOf(u8, all, "--parent-session-id\nsess1\n") != null);

@@ -39,7 +39,6 @@ pub const Options = struct {
     version: ?[]const u8 = null,
     /// `--release-base URL`, as given; serves this run only.
     release_base: ?[]const u8 = null,
-    pull: bool = false,
     allow_downgrade: bool = false,
     no_sdk: bool = false,
     ignore_running: bool = false,
@@ -129,7 +128,6 @@ pub const Error = error{
     InvalidInstallRecord,
     /// The record's `update_source` is not a valid source.
     InvalidUpdateSource,
-    PullNotSupported,
     InvalidVersion,
     InvalidReleaseBase,
     UpdateInProgress,
@@ -269,13 +267,6 @@ pub fn run(arena: std.mem.Allocator, io: std.Io, options: Options, out: *std.Io.
     if (measurement.record.invalid_update_source) return error.InvalidUpdateSource;
     const log: Log = .{ .w = out, .full = options.verbose };
 
-    if (options.pull) {
-        switch (measurement.record.update_source) {
-            .checkout => |path| log.note("to rebuild the checkout at {s}, run: git -C {s} pull --ff-only && sh {s}/scripts/install.sh --dev", .{ path, path, path }),
-            .default_release, .mirror => {},
-        }
-        return error.PullNotSupported;
-    }
     if (options.ignore_running and is_windows) return error.IgnoreRunningUnsupported;
     if (options.version) |v| if (!release_fetch.isStableVersion(v)) return error.InvalidVersion;
 

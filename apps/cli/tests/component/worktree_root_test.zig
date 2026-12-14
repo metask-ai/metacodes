@@ -212,7 +212,7 @@ const Fixture = struct {
         self.server = try harness.MockServer.startCassette(responses, 0);
         errdefer self.server.stop();
         const url_z = try allocator.dupeZ(u8, try self.server.urlOwned(allocator));
-        const argv = [_][*:0]const u8{ "metacodes", "--base-url", url_z.ptr, "--model", "test-model", "--model-display-name", WORKTREE_DISPLAY_NAME, "--permission", "bypassPermissions" };
+        const argv = [_][*:0]const u8{ "metacodes", "-p", "hi", "--base-url", url_z.ptr, "--model", "test-model", "--model-display-name", WORKTREE_DISPLAY_NAME, "--permission", "bypassPermissions" };
         const config = cc.parseArgsForTest(&argv, allocator);
         try std.testing.expect(config.parse_error == null);
 

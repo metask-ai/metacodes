@@ -147,7 +147,7 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
     // prompts, and provider-visible session state from a random
     // child id, then leave those snapshots stale after the writer switch.
     if (config.teammate_name.len > 0 and (config.teammate_parent_session.len == 0 or config.teammate_lease_id.len == 0)) {
-        std.debug.print("error: --teammate requires --parent-session-id and --teammate-lease-id\n", .{});
+        std.debug.print("error: --agent-name requires --parent-session-id and --teammate-lease-id\n", .{});
         std.process.exit(2);
     }
     if (config.teammate_name.len > 0 and config.teammate_parent_session.len > 0) {

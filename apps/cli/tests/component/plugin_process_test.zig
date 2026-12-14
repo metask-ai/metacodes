@@ -260,6 +260,8 @@ test "L2 CLI process package preserves typed artifact through DynRegistry and Ag
         "test-model",
         "--permission",
         "bypassPermissions",
+        "-p",
+        "run",
     };
     var config = cc.parseArgsForTest(&argv, allocator);
     try std.testing.expect(config.parse_error == null);
