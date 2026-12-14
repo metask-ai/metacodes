@@ -1,6 +1,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const Native = @import("../helpers/tui_native.zig");
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
@@ -136,7 +137,8 @@ const Fixture = struct {
         tui.alloc = gpa;
         tui.colorize = true;
         tui.show_retry = true;
-        const backend = tui.backend();
+        var adapter: Native = .{ .tui = &tui };
+        const backend = adapter.backend();
         try app.conversation.appendText(.user, "go");
         const result = switch (path) {
             .direct => direct: {

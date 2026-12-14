@@ -4,7 +4,6 @@ const abi_session = @import("../abi_session.zig");
 const TuiBackend = @import("tui/tui_backend.zig").TuiBackend;
 const PermissionChoice = @import("tui/dialog/permission.zig").PermissionChoice;
 const run_inputs = @import("run_inputs.zig");
-const paste = @import("paste.zig");
 const permission_rules = @import("../permission_rules.zig");
 
 pub const TeamworkBoard = @import("teamwork_board.zig").Board;
@@ -92,16 +91,14 @@ pub const Adapter = struct {
     fn hasPendingInput(ctx: *anyopaque, run_id: u64) bool {
         const self: *Adapter = @ptrCast(@alignCast(ctx));
         const run = self.active_run orelse return false;
+        if (run.control) |control| if (control.abort_requested.load(.acquire)) return false;
         return run.id == run_id and run.inputs.queue.len() > 0;
     }
 
     fn submit(ctx: *anyopaque, input_id: u64, text: []const u8) !u32 {
         const self: *Adapter = @ptrCast(@alignCast(ctx));
         const run = self.active_run orelse return error.NoActiveRun;
-        const expanded = if (self.backend) |backend|
-            if (backend.state_root.len > 0) paste.expandPlaceholders(run.session.gpa, backend.state_root, text) catch null else null
-        else
-            null;
+        const expanded = if (self.backend) |backend| backend.expandQueuedInput(run.session.gpa, text) else null;
         defer if (expanded) |bytes| run.session.gpa.free(bytes);
         const receipt = try run.session.submitInput(run.id, input_id, expanded orelse text);
         return receipt.sequence;
@@ -125,7 +122,11 @@ fn onEvent(ctx: *anyopaque, run_id: u64, event: *const sdk.CoreEvent, bytes: []c
                 .finalizing, .completed, .failed, .aborted, .poisoned => true,
                 else => false,
             };
-            if (!terminal) run.inputs.submitQueued(.{ .ctx = adapter, .submit = Adapter.submit }) catch |err| {
+            if (!terminal) run.inputs.submitQueued(.{
+                .ctx = adapter,
+                .submit = Adapter.submit,
+                .abort_requested = if (run.control) |control| &control.abort_requested else null,
+            }) catch |err| {
                 adapter.input_failure = err;
             };
         }

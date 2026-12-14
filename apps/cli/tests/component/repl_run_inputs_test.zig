@@ -116,3 +116,32 @@ test "L2 abi_session REPL run inputs: result counts prevent replay when an adopt
     try std.testing.expectEqualStrings("accepted but not adopted", restored);
     try std.testing.expectEqual(@as(usize, 0), queue.len());
 }
+
+test "L2 abi_session REPL run inputs: Esc during submission keeps the draft for the next run" {
+    const a = std.testing.allocator;
+    var queue = cc.repl_msg_queue.MsgQueue.init(a);
+    defer queue.deinit();
+    try std.testing.expect(queue.push("first"));
+    var pending = cc.repl_run_inputs.Pending.init(a, &queue, 1);
+    defer pending.deinit();
+    const Interrupt = struct {
+        queue: *cc.repl_msg_queue.MsgQueue,
+        aborted: std.atomic.Value(bool) = .init(false),
+
+        fn submit(ctx: *anyopaque, _: u64, text: []const u8) !u32 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try std.testing.expectEqualStrings("first", text);
+            self.aborted.store(true, .release);
+            try std.testing.expect(self.queue.push("draft"));
+            return 1;
+        }
+    };
+    var interrupt: Interrupt = .{ .queue = &queue };
+    try pending.submitQueued(.{ .ctx = &interrupt, .submit = Interrupt.submit, .abort_requested = &interrupt.aborted });
+    try std.testing.expectEqual(@as(usize, 1), queue.len());
+    try pending.finish(1);
+    const draft = queue.popFront() orelse return error.MissingInput;
+    defer a.free(draft);
+    try std.testing.expectEqualStrings("draft", draft);
+    try std.testing.expectEqual(@as(usize, 0), queue.len());
+}

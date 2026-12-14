@@ -7,6 +7,7 @@
 //! 自带 pthread mutex(不复用 RenderRegion.mutex,避免锁顺序耦合)。
 
 const std = @import("std");
+const intent = @import("../session_intent.zig");
 const sync = @import("platform").sync;
 
 pub const MsgQueue = struct {
@@ -50,15 +51,15 @@ pub const MsgQueue = struct {
         return self.items.orderedRemove(0);
     }
 
-    /// 队首满足 `accept` 时取出(所有权转移给调用者),否则**留在队列**并返回 null——FIFO 不重排:
-    /// 队首是 REPL 命令时,后面的普通消息也一起等 Run 结束(#115:agent_loop 只在 turn 边界
-    /// 消费普通 prompt,`/命令`、`!shell` 归 REPL)。
-    pub fn popFrontIf(self: *MsgQueue, comptime accept: fn ([]const u8) bool) ?[]u8 {
+    pub fn popPrompt(self: *MsgQueue, abort_requested: ?*const std.atomic.Value(bool)) ?[]u8 {
         self.lock();
         defer self.unlock();
+        if (abort_requested) |flag| if (flag.load(.acquire)) return null;
         if (self.items.items.len == 0) return null;
-        if (!accept(self.items.items[0])) return null;
-        return self.items.orderedRemove(0);
+        return switch (intent.parse(self.items.items[0])) {
+            .prompt, .empty => self.items.orderedRemove(0),
+            .shell, .command, .skill => null,
+        };
     }
 
     /// 把一条已 owned 的消息放回**队首**(所有权交回队列;须是本队列 allocator 分配的)。
@@ -160,25 +161,21 @@ test "MsgQueue hold: locked view of the queued items" {
     try std.testing.expectEqual(@as(usize, 2), q.len()); // 锁已放开,常规方法可用
 }
 
-fn acceptsPlain(text: []const u8) bool {
-    return text.len == 0 or text[0] != '/';
-}
-
-test "MsgQueue popFrontIf leaves a rejected head in place and keeps FIFO order" {
+test "MsgQueue popPrompt leaves a rejected head in place and keeps FIFO order" {
     var q = MsgQueue.init(std.testing.allocator);
     defer q.deinit();
     _ = q.push("/model x");
     _ = q.push("plain steer");
     // 队首是命令:不取、不重排——后面的普通消息一起等。
-    try std.testing.expect(q.popFrontIf(acceptsPlain) == null);
+    try std.testing.expect(q.popPrompt(null) == null);
     try std.testing.expectEqual(@as(usize, 2), q.len());
     const head = q.popFront().?;
     defer std.testing.allocator.free(head);
     try std.testing.expectEqualStrings("/model x", head);
-    const next = q.popFrontIf(acceptsPlain).?;
+    const next = q.popPrompt(null).?;
     defer std.testing.allocator.free(next);
     try std.testing.expectEqualStrings("plain steer", next);
-    try std.testing.expect(q.popFrontIf(acceptsPlain) == null);
+    try std.testing.expect(q.popPrompt(null) == null);
 }
 
 test "MsgQueue pushFront returns a taken message to the head" {
