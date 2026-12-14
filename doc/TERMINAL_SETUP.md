@@ -78,9 +78,12 @@ Keyboard) of the profile new windows use (`Default Window Settings`, and
 `Startup Window Settings` when that is another profile). Nothing else in the
 settings changes.
 
-- **Restart Terminal afterwards.** Terminal reads its profiles when it starts:
-  until you quit it (⌘Q) and open it again, this window and any new one still
-  send a plain Return. The footer says `ctrl + j for newline` until then.
+- **Restart Terminal right away, before changing its settings.** Terminal
+  reads its profiles when it starts: until you quit it (⌘Q) and open it again,
+  this window and any new one still send a plain Return. Quit Terminal before
+  changing Terminal's settings or profiles — modifying a profile while Terminal
+  is still running can cause Terminal to write its in-memory profiles back over
+  the saved mapping. The footer says `ctrl + j for newline` until then.
 - **A profile without its own key map gets a copy of the built-in one.** A
   profile's key map replaces Terminal's built-in map as a whole, so a map
   holding only Shift+Return would turn off F1–F20, Shift+arrows and
@@ -225,10 +228,10 @@ nothing is printed:
 | `2`, anything else, or closing the terminal at the question | nothing | `later` | at the next start, once; after the second time, no more |
 | `3` | nothing | `never` | no |
 
-After `1`, Apple Terminal answers `Done. Quit Terminal (Cmd+Q) and open it
-again: Shift+Enter then inserts a newline.` and `In this window, Ctrl+J inserts
-a newline.`; a VS Code build answers `Done. Shift+Enter inserts a newline in
-this terminal now.` When setup leaves the terminal alone or fails (Shift+Enter
+After `1`, Apple Terminal answers `Done. Quit Terminal (Cmd+Q) now and open it
+again — before changing Terminal's settings or profiles — so Shift+Enter inserts
+a newline.` and `In this window, Ctrl+J inserts a newline.`; a VS Code build
+answers `Done. Shift+Enter inserts a newline in this terminal now.` When setup leaves the terminal alone or fails (Shift+Enter
 is bound to something else already, a file cannot be written), it prints what
 `/terminal-setup` prints for that, the session starts, and the question is not
 asked again. The interface that starts next gets the newline key as the answer
@@ -729,3 +732,11 @@ profiles and closing a window, ran at once and without an authorization
 prompt (0.45 s, nobody at the machine). The keys were not pressed there: the
 application the script was started from had no Accessibility permission, and
 System Events refused (error -1719).
+
+**Decision:** `/terminal-setup` intentionally stays on `defaults import` plus a
+restart rather than automating Terminal.app with AppleScript and profile copies
+(matching industry practice and avoiding Automation permission prompts,
+duplicated profiles, and window-management fragility). The setup and restore
+messages warn users to quit Terminal (⌘Q) before changing Terminal's settings
+or profiles, and `scripts/apple_terminal_keys.py` remains as a standalone
+reference probe.

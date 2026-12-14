@@ -636,7 +636,7 @@ fn installApple(arena: std.mem.Allocator, ctx: Context, preview: bool, out: *std
     if (ready.steps.len == 0) {
         say(out, "Already set up: Shift+Return in the profile{s} {s} sends Esc+Return, which metacodes reads as a newline. Nothing changed.", .{ if (ready.already.len > 1) "s" else "", try quotedList(arena, ready.already) });
         if (previous) |p| if (p.terminal_pid != null and ctx.terminal_pid != null and p.terminal_pid.? == ctx.terminal_pid.?)
-            say(out, "The Terminal running now was running when it was set up: quit it (Cmd+Q) and open it again for Shift+Return to send the newline.", .{});
+            say(out, "The Terminal running now was running when it was set up: quit it (Cmd+Q) now and open it again — before changing Terminal's settings or profiles — for Shift+Return to send the newline.", .{});
         return .{ .outcome = .unchanged };
     }
 
@@ -701,7 +701,7 @@ fn installApple(arena: std.mem.Allocator, ctx: Context, preview: bool, out: *std
         return .{ .outcome = .failed };
     }
 
-    say(out, "Done. Quit Terminal (Cmd+Q) and open it again: it reads its profiles when it starts, so its windows keep sending a plain Return until then.", .{});
+    say(out, "Done. Quit Terminal (Cmd+Q) now and open it again — before changing Terminal's settings or profiles, which can write its in-memory profiles back over this change. Terminal reads its profiles when it starts, so its windows keep sending a plain Return until then.", .{});
     say(out, "{s}", .{effect_note});
     say(out, "Undo: {s}. To put back all of Terminal's settings as they were: defaults import {s} {s} (with Terminal quit).", .{ ctx.restore_hint, ctx.apple.domain, try shellArg(arena, .macos, try backupPath(arena, ctx.state_root, backups.items[0])) });
     return .{ .outcome = .changed };
@@ -800,7 +800,7 @@ fn restoreAll(arena: std.mem.Allocator, ctx: Context, target: ?Target, out: *std
         record.apple_terminal = null;
         if (any) {
             outcome = .changed;
-            say(out, "  Quit Terminal (Cmd+Q) and open it again for this to take effect.", .{});
+            say(out, "  Quit Terminal (Cmd+Q) now and open it again — before changing Terminal's settings or profiles — for this to take effect.", .{});
         }
         if (entry.backups.len > 0) say(out, "  Backups kept in {s}.", .{dir});
     }
@@ -1619,7 +1619,7 @@ test "run apple terminal (macOS): set up, a dry run, a second run, the record, r
     h.reset();
     const r = run(testing.allocator, ctx, .{}, &h.out.writer);
     try testing.expectEqual(Outcome.changed, r.outcome);
-    try testing.expect(std.mem.indexOf(u8, h.report(), "Quit Terminal") != null);
+    try testing.expect(std.mem.indexOf(u8, h.report(), "Quit Terminal (Cmd+Q) now and open it again — before changing Terminal's settings or profiles, which can write its in-memory profiles back over this change.") != null);
     const backup = try h.join(&.{ "state", "terminal-setup", "apple-terminal-20261029-021534.plist" });
     try testing.expect(files.exists(backup));
     const rec = (try loadRecord(arena, ctx.state_root)).apple_terminal.?;
@@ -1655,10 +1655,12 @@ test "run apple terminal (macOS): set up, a dry run, a second run, the record, r
     try testing.expectEqual(Outcome.unchanged, run(testing.allocator, ctx, .{}, &h.out.writer).outcome);
     try testing.expect(std.mem.indexOf(u8, h.report(), "Already set up") != null);
     try testing.expect(std.mem.indexOf(u8, h.report(), "was running when it was set up") != null);
+    try testing.expect(std.mem.indexOf(u8, h.report(), "before changing Terminal's settings or profiles") != null);
 
     h.reset();
     try testing.expectEqual(Outcome.changed, run(testing.allocator, ctx, .{ .action = .restore }, &h.out.writer).outcome);
     try testing.expect(std.mem.indexOf(u8, h.report(), "built-in one again") != null);
+    try testing.expect(std.mem.indexOf(u8, h.report(), "Quit Terminal (Cmd+Q) now and open it again — before changing Terminal's settings or profiles — for this to take effect.") != null);
     try testing.expect((try loadRecord(arena, ctx.state_root)).apple_terminal == null);
     try expectState(.{ .ctrl_j = .setup_available }, h.state(reopened));
     try testing.expect(files.exists(backup));
