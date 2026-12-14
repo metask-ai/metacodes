@@ -4926,7 +4926,7 @@ test "L2 public MCP checkpoint restore facade preserves Conversation under narro
 
     var abi_revision_bytes: [4]u8 = undefined;
     @memcpy(&abi_revision_bytes, checkpoint.bytes.items[20..24]);
-    try std.testing.expectEqual(@as(u32, 34), wire.ABI_REVISION);
+    try std.testing.expectEqual(@as(u32, 35), wire.ABI_REVISION);
     // A Session without a prompt profile keeps the marker-8 envelope across
     // ABI revisions; the marker is independent of the table revision.
     try std.testing.expectEqual(
@@ -24810,7 +24810,9 @@ test "L2 teamwork.snapshot: reads a run's durable state, budget and seats under 
     _ = try expectProviderRefusal(&fixture, try runtimeJson(&fixture, teamwork.snapshot(), "{\"run_id\":\"approved1\"}"), wire.STATUS_CORE_ERROR, "run_unreadable");
 }
 
-const teamwork_fake_claude =
+const teamwork_fake_claude = teamwork_seat_setup ++ teamwork_seat_result;
+
+const teamwork_seat_setup =
     \\#!/bin/sh
     \\case "$1" in
     \\--version) echo '2.1.323 (Claude Code)'; exit 0 ;;
@@ -24821,7 +24823,11 @@ const teamwork_fake_claude =
     \\  if [ "$prev" = '--add-dir' ]; then seat="$arg"; fi
     \\  prev="$arg"
     \\done
-    \\  cat > "$seat/handoff.md" <<'HANDOFF'
+    \\
+;
+
+const teamwork_seat_result =
+    \\cat > "$seat/handoff.md" <<'HANDOFF'
     \\## Observation
     \\o
     \\## Reasoning
@@ -24854,10 +24860,10 @@ const TeamworkHost = struct {
 
     fn init(self: *TeamworkHost, fixture: *AuthFixture, home_tmp: *std.testing.TmpDir) !void {
         const callbacks = eventCallbacks(null, acceptEvent);
-        return self.initConfigured(fixture, home_tmp, &callbacks, null);
+        return self.initConfigured(fixture, home_tmp, &callbacks, null, false);
     }
 
-    fn initConfigured(self: *TeamworkHost, fixture: *AuthFixture, home_tmp: *std.testing.TmpDir, callbacks: *const wire.SessionCallbacksV1, candidate_url: ?[]const u8) !void {
+    fn initConfigured(self: *TeamworkHost, fixture: *AuthFixture, home_tmp: *std.testing.TmpDir, callbacks: *const wire.SessionCallbacksV1, provider_url: ?[]const u8, candidates: bool) !void {
         const arena = fixture.arena();
         const state = fixture.settings.root;
         var home_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -24874,7 +24880,7 @@ const TeamworkHost = struct {
         try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = claude, .data = teamwork_fake_claude });
         try std.testing.expectEqual(@as(c_int, 0), @import("platform").fs.chmod(try arena.dupeZ(u8, claude), 0o755));
         const seat = .{ .harness = "claude_code", .command = claude };
-        const config = if (candidate_url != null) try std.json.Stringify.valueAlloc(arena, .{ .teamwork = .{
+        const config = if (candidates) try std.json.Stringify.valueAlloc(arena, .{ .teamwork = .{
             .budget_usd = 5,
             .max_rounds = 1,
             .candidate_estimate_usd = 1,
@@ -24893,7 +24899,7 @@ const TeamworkHost = struct {
         runtime_config.settings = &settings;
         runtime_config.preview = wire.PREVIEW_TEAMWORK;
         const tools = [_]wire.BytesViewV1{ sdk.bytesView("Bash"), sdk.bytesView("KgRemember") };
-        if (candidate_url != null) {
+        if (candidates) {
             runtime_config.builtin_tools = &tools;
             runtime_config.builtin_tool_count = tools.len;
         }
@@ -24906,8 +24912,8 @@ const TeamworkHost = struct {
         host_config.permission_mode_code = wire.PERMISSION_FULL_ACCESS;
         host_config.shell_policy_code = wire.SHELL_DISABLED;
         host_config.api_key = sdk.bytesView("test-key");
-        host_config.base_url = sdk.bytesView(candidate_url orelse "http://127.0.0.1:9/v1/messages");
-        if (candidate_url != null) {
+        host_config.base_url = sdk.bytesView(provider_url orelse "http://127.0.0.1:9/v1/messages");
+        if (candidates) {
             host_config.shell_policy_code = wire.SHELL_UNRESTRICTED;
             host_config.allowed_tools = &tools;
             host_config.allowed_tool_count = tools.len;
@@ -24997,6 +25003,135 @@ const TeamworkProgressProbe = struct {
     }
 };
 
+const TeamworkCancelProbe = struct {
+    host: *TeamworkHost,
+    request: ?[]const u8 = null,
+    previous: []const u8 = "",
+    results: [3]u32 = @splat(wire.STATUS_INVALID_STATE),
+
+    fn event(raw: ?*anyopaque, _: ?*const wire.RunContextV1, input: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        const request = self.request orelse return wire.EVENT_CONTINUE;
+        const bytes = sdk.borrowedBytes(input) catch return wire.EVENT_FATAL;
+        const event_data = sdk.decodeCoreEvent(std.heap.c_allocator, bytes) catch return wire.EVENT_FATAL;
+        defer event_data.deinit();
+        if (event_data.value != .known or event_data.value.known != .teamwork_event) return wire.EVENT_CONTINUE;
+        if (!std.mem.eql(u8, event_data.value.known.teamwork_event.snapshot.phase, "interviewing")) return wire.EVENT_CONTINUE;
+        self.request = null;
+        const thread = @import("platform").thread.spawn(.waiter, cancel, .{ self, request }) catch return wire.EVENT_FATAL;
+        thread.join();
+        return wire.EVENT_CONTINUE;
+    }
+
+    fn cancel(self: *@This(), request: []const u8) void {
+        const api = self.host.fixture.api;
+        const requests = [_][]const u8{ self.previous, request, request };
+        for (&self.results, requests) |*result, target| {
+            var output = std.mem.zeroes(wire.OwnedBytesV1);
+            var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+            result.* = api.teamwork().abortInterview()(self.host.session, sdk.bytesView(target), &output, &diagnostic);
+            api.bufferRelease()(&diagnostic);
+            api.bufferRelease()(&output);
+        }
+    }
+};
+
+test "L2 teamwork control: cancelling an interview preserves the earlier worker and Session" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    var home_tmp = std.testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    var host: TeamworkHost = undefined;
+    var probe = TeamworkCancelProbe{ .host = &host };
+    var callbacks = eventCallbacks(&probe, TeamworkCancelProbe.event);
+    callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
+    const arena = fixture.arena();
+    try host.initConfigured(&fixture, &home_tmp, &callbacks, try server.urlOwned(arena), false);
+    defer host.deinit();
+    const teamwork = fixture.api.teamwork();
+    const list = fixture.api.jobs().list();
+    const initial = (try expectProviderOk(&fixture, try host.call(list, "{}"))).get("teamwork").?.object;
+    try std.testing.expect(initial.get("pending_run_id").? == .null);
+    try std.testing.expectEqual(@as(usize, 0), initial.get("runs").?.array.items.len);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try host.call(teamwork.abortInterview(), "{\"run_id\":\"../bad\"}")).code);
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, (try host.call(teamwork.abortInterview(), "{\"run_id\":\"unknown\"}")).code);
+
+    const script = teamwork_seat_setup ++
+        \\case "$seat" in
+        \\*implementer-*)
+        \\  : > "$seat/working"
+        \\  i=0; while [ "$i" -lt 300 ]; do
+        \\    [ -f "$seat/working" ] || break; i=$((i+1))
+        \\    sleep 0.1
+        \\  done ;;
+        \\esac
+        \\
+    ++ teamwork_seat_result;
+    try home_tmp.dir.writeFile(std.testing.io, .{ .sub_path = "claude-fixture", .data = script });
+    const pending = try host.call(teamwork.prepare(), "{\"request\":\"Add feature.txt\"}");
+    if (pending.code != wire.STATUS_OK and std.mem.indexOf(u8, pending.json, "teamwork_unavailable") != null) return error.SkipZigTest;
+    const first = (try expectProviderOk(&fixture, pending)).get("run_id").?.string;
+    const first_request = try std.json.Stringify.valueAlloc(arena, .{ .run_id = first }, .{});
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, (try host.call(teamwork.abortInterview(), first_request)).code);
+    const first_draft = try expectProviderOk(&fixture, try host.call(teamwork.interview(), first_request));
+    try std.testing.expectEqualStrings("drafted", first_draft.get("outcome").?.string);
+    const approve = try std.json.Stringify.valueAlloc(arena, .{ .run_id = first, .decision = "approve" }, .{});
+    _ = try expectProviderOk(&fixture, try host.call(teamwork.start(), approve));
+    const working = try host.runPath(first, "seats/implementer-1/working");
+    const deadline = core.util_time.nowMs() + 10_000;
+    while (!pathExists(working) and core.util_time.nowMs() < deadline) sync.sleepMs(10);
+    try std.testing.expect(pathExists(working));
+    const prepared = try expectProviderOk(&fixture, try host.call(teamwork.prepare(), "{\"request\":\"second task\"}"));
+    const id = prepared.get("run_id").?.string;
+    const request = try std.json.Stringify.valueAlloc(arena, .{ .run_id = id }, .{});
+    const before = try expectProviderOk(&fixture, try host.call(list, "{}"));
+    const activity = before.get("teamwork").?.object;
+    try std.testing.expectEqualStrings(id, activity.get("pending_run_id").?.string);
+    try std.testing.expectEqualStrings(first, activity.get("runs").?.array.items[0].object.get("run_id").?.string);
+    try std.testing.expect(activity.get("runs").?.array.items[0].object.get("running").?.bool);
+    try std.testing.expectEqual(wire.STATUS_INVALID_STATE, (try host.call(teamwork.abortInterview(), request)).code);
+    probe.previous = first_request;
+    probe.request = request;
+    const answer = try host.call(teamwork.interview(), request);
+    const result = try expectProviderOk(&fixture, answer);
+    try std.testing.expectEqualStrings("aborted", result.get("outcome").?.string);
+    try std.testing.expectEqual([3]u32{ wire.STATUS_TOO_LATE, wire.STATUS_OK, wire.STATUS_OK }, probe.results);
+    try std.testing.expectEqual(wire.STATUS_TOO_LATE, (try host.call(teamwork.abortInterview(), request)).code);
+    const conditional = try std.json.Stringify.valueAlloc(arena, .{ .if_changed_from = before.get("revision").?.integer }, .{});
+    const after = try expectProviderOk(&fixture, try host.call(list, conditional));
+    try std.testing.expect(after.get("changed").?.bool);
+    const after_teamwork = after.get("teamwork").?.object;
+    try std.testing.expect(after_teamwork.get("pending_run_id").? == .null);
+    try std.testing.expect(after_teamwork.get("runs").?.array.items[0].object.get("running").?.bool);
+    const run_path = try host.runPath(first, "run.json");
+    const retained_path = try host.runPath(first, "retained.json");
+    const cwd = std.Io.Dir.cwd();
+    try cwd.rename(run_path, cwd, retained_path, std.testing.io);
+    try cwd.createDirPath(std.testing.io, run_path);
+    try cwd.deleteFile(std.testing.io, working);
+    const exit_deadline = core.util_time.nowMs() + 10_000;
+    while (true) {
+        const current = (try expectProviderOk(&fixture, try host.call(list, "{}"))).get("teamwork").?.object;
+        if (!current.get("runs").?.array.items[0].object.get("running").?.bool) break;
+        if (core.util_time.nowMs() >= exit_deadline) return error.WorkerStillRunning;
+        sync.sleepMs(20);
+    }
+    try std.testing.expect(pathExists(try host.runPath(first, "seats/implementer-1/handoff.md")));
+    const chat = try runTranscriptTextResult(&fixture, host.session, 1, "Continue chatting");
+    try std.testing.expectEqual(wire.STOP_END_TURN, chat.stop_reason_code);
+    _ = try host.draftProposal();
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&diagnostic);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.jobs().stopAll()(host.session, &diagnostic));
+    const stopped = (try expectProviderOk(&fixture, try host.call(list, "{}"))).get("teamwork").?.object;
+    try std.testing.expect(stopped.get("pending_run_id").? == .null);
+    try std.testing.expect(!stopped.get("runs").?.array.items[0].object.get("running").?.bool);
+}
+
 test "L2 teamwork lessons: a fresh Session stores the eliminated candidate under the teamwork run id" {
     try candidateLesson(.available);
 }
@@ -25048,7 +25183,7 @@ fn candidateLesson(graph: enum { available, unavailable, reject_write }) !void {
     defer home_tmp.cleanup();
     const callbacks = eventCallbacks(null, acceptEvent);
     var host: TeamworkHost = undefined;
-    try host.initConfigured(&fixture, &home_tmp, &callbacks, try server.urlOwned(arena));
+    try host.initConfigured(&fixture, &home_tmp, &callbacks, try server.urlOwned(arena), true);
     defer host.deinit();
     const teamwork = fixture.api.teamwork();
     const prepared = try host.call(teamwork.prepare(), "{\"request\":\"[skip-interview] Add feature.txt containing feature.\"}");
@@ -25105,7 +25240,7 @@ test "L2 teamwork observations: interview calls back synchronously and poll deli
     var callbacks = eventCallbacks(&probe, TeamworkProgressProbe.event);
     callbacks.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
     var host: TeamworkHost = undefined;
-    try host.initConfigured(&fixture, &home_tmp, &callbacks, null);
+    try host.initConfigured(&fixture, &home_tmp, &callbacks, null, false);
     defer host.deinit();
     const teamwork = fixture.api.teamwork();
     const prepared = try host.call(teamwork.prepare(), "{\"request\":\"Add feature.txt\"}");
@@ -25238,7 +25373,7 @@ test "L2 teamwork prepare: a skip-interview request needs no interviewer, and a 
     var probe: TeamworkProgressProbe = .{ .owner = std.Thread.getCurrentId() };
     var extended = eventCallbacks(&probe, TeamworkProgressProbe.event);
     extended.flags = wire.CALLBACK_FLAG_EXTENDED_EVENTS;
-    try host.initConfigured(&fixture, &home_tmp, &extended, null);
+    try host.initConfigured(&fixture, &home_tmp, &extended, null, false);
     defer host.deinit();
     const teamwork = fixture.api.teamwork();
     const arena = fixture.arena();

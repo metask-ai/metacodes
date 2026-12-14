@@ -17,7 +17,7 @@ from typing import Optional
 
 ABI_V1 = 1
 ABI_V1_EXTENSIONS = 0x00010001
-ABI_REVISION = 34
+ABI_REVISION = 35
 
 # Status codes (METASK_AGENTCORE_STATUS_*).
 STATUS_NAMES = {
@@ -627,7 +627,7 @@ class JobsApi(ctypes.Structure):
     _fields_ = [
         ("struct_size", ctypes.c_uint32),
         ("reserved0", ctypes.c_uint32),
-        ("list", ctypes.c_void_p),
+        ("list", SessionJsonRequestFn),
         ("describe", ctypes.c_void_p),
         ("cancel", ctypes.c_void_p),
         ("take_due", ctypes.c_void_p),
@@ -665,7 +665,18 @@ ModelsApi = _slot_table("ModelsApi", 4)
 AgentsApi = _slot_table("AgentsApi", 1)
 TranscriptApi = _slot_table("TranscriptApi", 6)
 KgApi = _slot_table("KgApi", 3)
-TeamworkApi = _slot_table("TeamworkApi", 4)
+
+
+class TeamworkApi(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("reserved0", ctypes.c_uint32),
+        ("snapshot", JsonRequestFn),
+        ("prepare", SessionJsonRequestFn),
+        ("interview", SessionJsonRequestFn),
+        ("start", SessionJsonRequestFn),
+        ("abort_interview", SessionJsonRequestFn),
+    ]
 
 
 class ApiV1(ctypes.Structure):

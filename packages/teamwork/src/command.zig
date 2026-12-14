@@ -570,14 +570,17 @@ pub const Background = struct {
         return self.ended.load(.acquire);
     }
 
-    pub fn stop(self: *Background) void {
-        if (self.run) |run| {
-            if (self.thread) |thread| {
-                run.abort.abort(.user_ctrl_c);
-                thread.join();
-            }
-            run.destroy();
+    pub fn stopWorker(self: *Background) void {
+        if (self.thread) |thread| {
+            self.run.?.abort.abort(.user_ctrl_c);
+            thread.join();
+            self.thread = null;
         }
+    }
+
+    pub fn stop(self: *Background) void {
+        self.stopWorker();
+        if (self.run) |run| run.destroy();
         if (self.owned) |*owned| owned.deinit();
         self.arena_state.deinit();
         std.heap.c_allocator.destroy(self);
