@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const model_name = @import("metacodes-base").api.model_name;
-const types = @import("metacodes-internal").types;
+const ProviderKind = @import("agentcore-sdk").ProviderKind;
 
 pub const Capability = enum { web_search, server_tool, extended_thinking, prompt_cache, structured_output };
 
@@ -13,7 +13,7 @@ pub const unavailable_reason = "model not available for current provider";
 
 pub const Candidate = struct {
     id: []const u8,
-    provider: types.ProviderKind,
+    provider: ProviderKind,
 };
 
 pub const Query = union(enum) {
@@ -38,7 +38,7 @@ fn takeWord(rest: []const u8, word: []const u8) ?[]const u8 {
     return std.mem.trim(u8, rest[word.len + 1 ..], " \t\r\n");
 }
 
-pub fn providerForModel(model: []const u8) ?types.ProviderKind {
+pub fn providerForModel(model: []const u8) ?ProviderKind {
     if (model_name.startsWithIgnoreCase(model, "claude-")) return .anthropic;
     if (model_name.startsWithIgnoreCase(model, "gpt") or model_name.startsWithIgnoreCase(model, "o1") or model_name.startsWithIgnoreCase(model, "o3")) return .openai;
     if (model_name.startsWithIgnoreCase(model, "gemini")) return .gemini;
@@ -69,7 +69,7 @@ pub fn looksLikeModelId(model: []const u8) bool {
 
 pub fn collectCandidates(
     allocator: std.mem.Allocator,
-    current_provider: types.ProviderKind,
+    current_provider: ProviderKind,
     catalog_entries: anytype,
 ) ![]Candidate {
     var out: std.ArrayList(Candidate) = .empty;
@@ -124,7 +124,7 @@ pub fn isKnownCandidate(candidates: []const Candidate, model: []const u8) bool {
     return false;
 }
 
-pub fn canUseInCurrentProvider(current_provider: types.ProviderKind, candidates: []const Candidate, model: []const u8) bool {
+pub fn canUseInCurrentProvider(current_provider: ProviderKind, candidates: []const Candidate, model: []const u8) bool {
     for (candidates) |c| {
         if (model_name.eqlIgnoreCase(c.id, model)) return c.provider == current_provider;
     }

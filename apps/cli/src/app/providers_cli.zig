@@ -26,8 +26,6 @@ const sdk = @import("agentcore-sdk");
 const pfs = @import("platform").fs;
 const state_env = @import("metacodes-runner").app.state_env;
 const prompt = @import("terminal_prompt.zig");
-const App = @import("metacodes-runner").app_root.App;
-const Slug = @import("metacodes-runner").model_picker.Slug;
 const kernel_admin = @import("../kernel_admin.zig");
 const kernel_auth = @import("../kernel_auth.zig");
 
@@ -1210,6 +1208,7 @@ fn suggestedKeyEnv(arena: std.mem.Allocator, id: []const u8) []const u8 {
 }
 
 pub const Removal = struct {
+    config_revision: ?u64 = null,
     definition: bool = false,
     settings: bool = false,
     default_forgotten: bool = false,
@@ -1221,9 +1220,18 @@ pub const Removal = struct {
 
 pub const RemoveError = error{ NotConfigured, Rejected, ConfigUnavailable, RuntimeNotStarted, OutOfMemory, LockBusy, RevisionConflict, WriteFailed };
 
-fn removeDefinition(arena: std.mem.Allocator, id: Slug) RemoveError!?Removed {
-    return switch (answered(Removed, kernel_auth.call(arena, slots.removeCustom, .{ .provider = id.slice(), .require_definition = true }))) {
-        .ok => |removed| removed,
+pub fn removeDefinition(arena: std.mem.Allocator, id: []const u8) RemoveError!?Removal {
+    return switch (answered(Removed, kernel_auth.call(arena, slots.removeCustom, .{ .provider = id, .require_definition = true }))) {
+        .ok => |removed| .{
+            .config_revision = removed.config_revision,
+            .definition = removed.definition,
+            .settings = removed.settings,
+            .default_forgotten = removed.default_forgotten,
+            .key = removed.key.removed,
+            .key_left = removed.key.left,
+            .login = removed.login.removed,
+            .login_left = removed.login.left,
+        },
         .refused => |refusal| switch (refusal.@"error") {
             .not_defined => null,
             .builtin_id => null,
@@ -1240,33 +1248,6 @@ fn removeDefinition(arena: std.mem.Allocator, id: Slug) RemoveError!?Removed {
             error.OutOfMemory
         else
             error.ConfigUnavailable,
-    };
-}
-
-/// `/providers remove <id>`. A built-in provider loses its settings
-/// (`providers.<id>`). One the user defined goes the way `metacodes
-/// providers remove` takes it: its definition, settings, stored key and
-/// login, and a default on one of its models — so it does not come back at
-/// the next start. Its routes stay in this session's catalog until then: the
-/// host reads definitions once, when it starts.
-pub fn removeFromSession(app: *App, id: Slug) !Removal {
-    var arena_state = std.heap.ArenaAllocator.init(app.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const removed = try removeDefinition(arena, id) orelse {
-        try app.removeProviderSettings(id);
-        return .{ .settings = true };
-    };
-    if (removed.config_revision) |revision| try app.reapplyProviderConfigurationAt(revision);
-    if (removed.default_forgotten) (try app.providerHost()).kernel.forgetGlobalSelection();
-    return .{
-        .definition = removed.definition,
-        .settings = removed.settings,
-        .default_forgotten = removed.default_forgotten,
-        .key = removed.key.removed,
-        .key_left = removed.key.left,
-        .login = removed.login.removed,
-        .login_left = removed.login.left,
     };
 }
 

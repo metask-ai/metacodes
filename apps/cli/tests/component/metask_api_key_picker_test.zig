@@ -1037,6 +1037,18 @@ test "L2 Finding 2 confirmed switch: staged effort pick and zero-choice clear ap
         try std.testing.expectEqualStrings("proxy-only-model", stored.selected_model.?);
         try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .low), stored.reasoning_effort);
     }
+
+    try app.api_client.catalog.loadFromModelsListJson(
+        \\{"object":"list","data":[{"id":"high"},{"id":"proxy-only-model"}]}
+    );
+    app.model_tiers_table = try core.model_tiers.parseTableFromConfig(app.allocator,
+        \\{"model_tiers":{"anthropic":{"low":{"model":"high"},"high":{"model":"proxy-only-model"}}}}
+    );
+    try cc.repl_loop.handleModel(app, allocator, "use low");
+    try std.testing.expectEqualStrings("high", app.activeModel());
+    var stored = try core.core_auth.loadDefault(allocator, case.root);
+    defer stored.deinit(allocator);
+    try std.testing.expectEqualStrings("high", stored.selected_model.?);
 }
 
 fn sendOneTurnWithSkills(app: *App, server: *harness.MockServer) !harness.CapturedRequest {
