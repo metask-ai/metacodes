@@ -2,7 +2,7 @@ const std = @import("std");
 const sync = @import("platform").sync;
 const startup = @import("startup.zig");
 const DynRegistry = @import("../tools/dynamic.zig").DynRegistry;
-const RESIDENT_MCP_TOOL_LIMIT = @import("../tools/dynamic.zig").RESIDENT_MCP_TOOL_LIMIT;
+const RESIDENT_MCP_SCHEMA_TOKEN_BUDGET = @import("../tools/dynamic.zig").RESIDENT_MCP_SCHEMA_TOKEN_BUDGET;
 const McpClient = @import("client.zig").McpClient;
 const mcp_config = @import("config.zig");
 const mcp_session = @import("../core/mcp_session.zig");
@@ -544,7 +544,7 @@ pub const Servers = struct {
             .problems = self.startup.problems,
         };
         self.unavailable = startup.unavailableServers(a, self.report.servers);
-        if (!self.reconnect) self.registry.makeMcpResident(RESIDENT_MCP_TOOL_LIMIT) catch |err| {
+        if (!self.reconnect) self.registry.makeMcpResident(RESIDENT_MCP_SCHEMA_TOKEN_BUDGET) catch |err| {
             @import("metacodes-base").util.log.warn("mcp", "configured MCP tools stay deferred: {s}", .{@errorName(err)});
         };
         self.sessions_view = self.sessions.items;

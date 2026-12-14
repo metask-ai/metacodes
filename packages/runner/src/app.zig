@@ -7196,7 +7196,7 @@ pub const App = struct {
         // The probe pass uses the teams-aware bootstrap ctx so enabled_names
         // and the final tool_defs gate swarm tools alike (otherwise
         // `--agent-teams` would leave them out of "Using your tools").
-        try app.dyn_registry.makeMcpResident(@import("metacodes-internal").tools.dynamic.RESIDENT_MCP_TOOL_LIMIT);
+        try app.dyn_registry.makeMcpResident(@import("metacodes-internal").tools.dynamic.RESIDENT_MCP_SCHEMA_TOKEN_BUDGET);
         const defs_allocator = app.tool_defs_arena.allocator();
         const offer = app.toolOffer();
         const probe_ctx = tools_mod.PromptContext{

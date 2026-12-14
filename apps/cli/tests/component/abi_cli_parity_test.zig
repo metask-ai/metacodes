@@ -321,6 +321,7 @@ test "L2 parity: the CLI App and an ABI Session with every switch of the default
             if (reportDifference(.{ .name = name, .cli = c, .abi = b })) differs = true;
         }
         try std.testing.expect(!differs);
+        try std.testing.expect(std.mem.indexOf(u8, cli_parts[1], "\"mcp__many__echo\"") != null);
         const invoke_agent = try toolReply(arena, &.{.{ .name = "Agent", .input = "{\"subagent_type\":\"parity-agent\",\"prompt\":\"follow the preload\"}" }});
         const replies = [_][]const u8{ invoke_agent, REPLY_SSE, REPLY_SSE };
         const cli_child = try cliRequestAt(arena, &replies, 1);

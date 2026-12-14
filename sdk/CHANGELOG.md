@@ -27,6 +27,12 @@ empty `### Migration`.
   gains one slot at offset 40. Job listing decoders must accept the new `teamwork`
   object on changed listings. Wait for the interview to return before
   destroying the Session.
+### Changed
+
+- `defer_mcp_tools` decides residency by size: the selected MCP tools stay in
+  the request when their serialized schemas come to at most 27,500 estimated
+  tokens, and are all deferred otherwise. It used to be at most 30 tools,
+  whatever their size.
 
 ## 0.22.0 — 2026-12-13
 

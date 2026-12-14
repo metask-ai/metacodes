@@ -397,8 +397,11 @@ stable hash. The earlier metacodes name `<server>__<tool>` still selects the
 same tool in those lists and rules. Resources are read through
 `ListMcpResourcesTool` and `ReadMcpResourceTool`.
 
-When startup connects at most 30 MCP tools, they are in the tool list from the
-first request, and a reconnect of their server keeps them there. Otherwise, and
+When the schemas of the MCP tools startup connects come to at most 27,500
+estimated tokens (the serialized definition, about four ASCII characters per
+token), they are all in the tool list from the first request, and a reconnect of
+their server keeps them there. The size decides, not the count: forty small tools
+stay in the list, and a handful with large schemas are deferred. Otherwise, and
 for every tool of a server that connects later in the session, the tool is
 deferred: the prompt's `# Deferred tools` lists it, `ToolSearch` returns its
 schema at the end of the conversation, and the model calls it through
