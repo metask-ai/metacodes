@@ -366,3 +366,59 @@ test "L2 runner: a custom provider under the Metask gateway writes a Metask ledg
     try std.testing.expectEqualStrings("anthropic_messages", record.get("protocol").?.string);
     try std.testing.expectEqualStrings("completed", record.get("outcome").?.string);
 }
+
+test "L2 runner --image rejects text .png and relabels JPEG bytes in .png" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var scratch: Scratch = undefined;
+    try scratch.init();
+    defer scratch.deinit();
+    const a = scratch.arena();
+
+    try scratch.tmp.dir.writeFile(io, .{
+        .sub_path = "work/sample.png",
+        .data = "Preview unavailable. This is a synthetic test placeholder.\n",
+    });
+    const jpeg = [_]u8{ 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10 };
+    try scratch.tmp.dir.writeFile(io, .{ .sub_path = "work/photo.png", .data = &jpeg });
+
+    var server = try harness.MockServer.startCassette(&.{QUICK_REPLY}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+
+    const bad = try scratch.run(&.{}, &.{
+        "--state-dir",
+        scratch.state,
+        "--api-key",
+        "sk-image",
+        "--base-url",
+        url,
+        "--image",
+        "sample.png",
+        "-p",
+        "describe",
+    });
+    try std.testing.expect(bad.exit_code != 0);
+    try std.testing.expect(std.mem.indexOf(
+        u8,
+        bad.stderr,
+        "error: --image sample.png: the extension says PNG but the file is not an image: it looks like UTF-8 text (59 bytes, starts with \"Preview unavailable. This is a s…\")",
+    ) != null);
+    try std.testing.expectEqual(@as(usize, 0), server.requestCount());
+
+    const good = try scratch.run(&.{}, &.{
+        "--state-dir",
+        scratch.state,
+        "--api-key",
+        "sk-image",
+        "--base-url",
+        url,
+        "--image",
+        "photo.png",
+        "-p",
+        "describe",
+    });
+    try std.testing.expectEqual(@as(i32, 0), good.exit_code);
+    try std.testing.expectEqual(@as(usize, 1), server.requestCount());
+    const body = server.lastRequest().?.body();
+    try std.testing.expect(std.mem.indexOf(u8, body, "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"/9j/4AAQ\"}}") != null);
+}

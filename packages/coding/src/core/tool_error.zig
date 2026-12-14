@@ -196,6 +196,7 @@ const ERROR_MAP = [_]ErrorSpec{
     // 图片读取:非 vision 模型的门控(换模型即可成功 → recoverable);超限是输入问题。
     .{ .name = "ImageInputUnsupported", .code = .capability_unsupported, .category = .system_error, .recoverable = true },
     .{ .name = "ImageTooLarge", .code = .invalid_args, .category = .user_error, .recoverable = true },
+    .{ .name = "ImageContentMismatch", .code = .invalid_args, .category = .user_error, .recoverable = true },
     // MCP:本 session 一个 server 都没连 → 换参数无用;server 名不存在 → 换名可成功。
     .{ .name = "NoMcpSessions", .code = .capability_unsupported, .category = .system_error, .recoverable = false },
     .{ .name = "McpServerNotFound", .code = .invalid_args, .category = .user_error, .recoverable = true },
@@ -459,6 +460,11 @@ test "fromErrorName maps image and MCP capability errors" {
     const big = fromErrorName("ImageTooLarge", try a.dupe(u8, "d"));
     defer big.deinit(a);
     try std.testing.expectEqual(Code.invalid_args, big.code);
+    const mismatch = fromErrorName("ImageContentMismatch", try a.dupe(u8, "d"));
+    defer mismatch.deinit(a);
+    try std.testing.expectEqual(Code.invalid_args, mismatch.code);
+    try std.testing.expectEqual(Category.user_error, mismatch.category);
+    try std.testing.expect(mismatch.recoverable);
     const none = fromErrorName("NoMcpSessions", try a.dupe(u8, "d"));
     defer none.deinit(a);
     try std.testing.expectEqual(Code.capability_unsupported, none.code);

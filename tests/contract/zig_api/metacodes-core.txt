@@ -9653,7 +9653,21 @@ metacodes-core.types.MAX_IMAGE_BASE64_BYTES: const usize = std.base64.standard.E
 metacodes-core.types.MAX_IMAGE_RESULT_BYTES_PER_REQUEST: const usize = 16 * 1024 * 1024
 metacodes-core.types.MAX_IMAGE_RESULT_BYTES: const usize = MAX_IMAGE_BASE64_BYTES + 512
 metacodes-core.types.SUPPORTED_IMAGE_MEDIA_TYPES: const = [_][]const u8{ "image/png", "image/jpeg", "image/gif", "image/webp", }
+metacodes-core.types.IMAGE_SNIFF_MIN_BYTES: const usize = 12
+metacodes-core.types.ImageFormat: enum
+metacodes-core.types.ImageFormat.png
+metacodes-core.types.ImageFormat.jpeg
+metacodes-core.types.ImageFormat.gif
+metacodes-core.types.ImageFormat.webp
+metacodes-core.types.ImageFormat.mediaType: fn mediaType(self: ImageFormat) []const u8
+metacodes-core.types.ImageFormat.label: fn label(self: ImageFormat) []const u8
+metacodes-core.types.ImageFormat.fromMediaType: fn fromMediaType(media_type: []const u8) ?ImageFormat
+metacodes-core.types.ImageFormat.matchesBytes: fn matchesBytes(self: ImageFormat, raw: []const u8) bool
 metacodes-core.types.isSupportedImageMediaType: fn isSupportedImageMediaType(media_type: []const u8) bool
+metacodes-core.types.sniffImageMediaType: fn sniffImageMediaType(raw: []const u8) ?[]const u8
+metacodes-core.types.imageFormatLabel: fn imageFormatLabel(media_type: []const u8) []const u8
+metacodes-core.types.writeHexPrefix: fn writeHexPrefix(writer: *std.Io.Writer, raw: []const u8, max_bytes: usize) !void
+metacodes-core.types.describeNonImageContent: fn describeNonImageContent(allocator: std.mem.Allocator, raw: []const u8) ![]u8
 metacodes-core.types.isStandardBase64: fn isStandardBase64(data: []const u8) bool
 metacodes-core.types.IMAGE_TOKEN_ESTIMATE: const usize = 1600
 metacodes-core.types.ToolUseBlock: struct

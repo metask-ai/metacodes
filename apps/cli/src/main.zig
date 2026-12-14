@@ -2407,7 +2407,7 @@ fn printHelp() void {
         \\  --max-tokens <n>      Override max output tokens per request
         \\  --session <id>        Explicit session id (resume a suspended session directory)
         \\  --suspendable         Headless: suspend on UI tools (write suspend.json) instead of failing
-        \\  --image <path>        Headless: attach an image (png/jpg/jpeg/gif/webp) to the prompt (repeatable, order kept)
+        \\  --image <path>        Headless: attach an image (png/jpg/jpeg/gif/webp; verified by file signature) to the prompt (repeatable, order kept)
         \\  --dump-prompt         Print the assembled system prompt and exit
         \\  --sections            With --dump-prompt: list the named prompt sections (id, order, class, digest)
         \\  --dump-plugins        Print the immutable plugin inventory JSON and exit

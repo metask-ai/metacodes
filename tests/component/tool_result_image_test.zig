@@ -341,6 +341,7 @@ test "L2 ⑯: 超过投影上限的真实 Read 图片经 agent_loop 到达 wire 
         seed ^= seed << 5;
         byte.* = @truncate(seed);
     }
+    @memcpy(raw[0..8], "\x89PNG\r\n\x1a\n");
     const path = try std.fmt.allocPrint(a, "{s}/big.png", .{root});
     defer a.free(path);
     const path_z = try a.dupeZ(u8, path);
@@ -411,7 +412,7 @@ test "L2 ⑰: 第二次请求被 4xx 拒绝时 tool_result 保持未送达——
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = harness.normalizeSlashes(root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)]);
-    const raw = "PNG-ish fixture bytes, size is irrelevant for delivery";
+    const raw = "\x89PNG\r\n\x1a\nPNG-ish fixture bytes, size is irrelevant for delivery";
     const path = try std.fmt.allocPrint(a, "{s}/small.png", .{root});
     defer a.free(path);
     const path_z = try a.dupeZ(u8, path);
@@ -501,7 +502,7 @@ fn runReadImageCase(a: std.mem.Allocator, base_model: []const u8, override: ?[]c
     defer a.free(path);
     const path_z = try a.dupeZ(u8, path);
     defer a.free(path_z);
-    try writeFixture(path_z, "tiny fixture; delivery semantics only");
+    try writeFixture(path_z, "\x89PNG\r\n\x1a\ntiny fixture; delivery semantics only");
 
     const tool_sse = try readToolSse(a, path);
     defer a.free(tool_sse);
@@ -573,7 +574,7 @@ test "L2 ㉑: 运行时方言 profile 说支持图像但序列化器拒绝时—
     defer a.free(path);
     const path_z = try a.dupeZ(u8, path);
     defer a.free(path_z);
-    try writeFixture(path_z, "fail-closed dialect fixture");
+    try writeFixture(path_z, "\x89PNG\r\n\x1a\nfail-closed dialect fixture");
 
     const tool_sse = try readToolSse(a, path);
     defer a.free(tool_sse);
@@ -686,6 +687,7 @@ test "L2 ㉔: 已送达的用户图片不再永久挤占工具图片额度——
     const raw = try a.alloc(u8, 2048);
     defer a.free(raw);
     @memset(raw, 0x42);
+    @memcpy(raw[0..8], "\x89PNG\r\n\x1a\n");
     const path = try std.fmt.allocPrint(a, "{s}/fresh.png", .{root});
     defer a.free(path);
     const path_z = try a.dupeZ(u8, path);
@@ -1123,4 +1125,117 @@ test "L2 ㉚: 非 vision 模型省略未送达的历史用户图片时不推进�
     try std.testing.expect(conv.messages.items[0].delivered);
     const body = srv.lastRequest().?.body();
     try std.testing.expect(std.mem.indexOf(u8, body, img1) != null);
+}
+
+test "L2 Read text .png returns ImageContentMismatch, skips ReadState, and sends no image block" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = harness.normalizeSlashes(root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)]);
+    const path = try std.fmt.allocPrint(a, "{s}/sample.png", .{root});
+    defer a.free(path);
+    const path_z = try a.dupeZ(u8, path);
+    defer a.free(path_z);
+    try writeFixture(path_z, "Preview unavailable. This is a synthetic test placeholder.\n");
+
+    const tool_sse = try readToolSse(a, path);
+    defer a.free(tool_sse);
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ tool_sse, ANTHROPIC_OK_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "inspect sample.png");
+
+    var rs = cc.core_read_state.ReadState.init(a);
+    defer rs.deinit();
+    var perm = cc.permission.createContext(.bypass_permissions, a);
+    perm.no_interactive_prompt = true;
+    const defs = try cc.tools.toToolDefinitions(a);
+    defer a.free(defs);
+    var render = cc.writer_backend.WriterBackend.initNull();
+    const be = render.backend();
+    const result = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+        .max_turns = 3,
+        .cwd_abs = root,
+        .home_dir = root,
+        .read_state = &rs,
+        .auto_compact_threshold = std.math.maxInt(usize),
+    }, &be, a);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+    try std.testing.expect(rs.get(path) == null);
+
+    const tr = conv.messages.items[2].blocks[0].tool_result;
+    try std.testing.expect(tr.is_error);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, tr.content, .{});
+    defer parsed.deinit();
+    const err_obj = parsed.value.object.get("error").?.object;
+    try std.testing.expectEqualStrings("invalid_args", err_obj.get("code").?.string);
+    try std.testing.expectEqualStrings("user_error", err_obj.get("category").?.string);
+    try std.testing.expect(err_obj.get("recoverable").?.bool);
+    const expected_detail = try std.fmt.allocPrint(
+        a,
+        "{s} has a .png extension but is not a PNG image: it looks like UTF-8 text (59 bytes, starts with \"Preview unavailable. This is a s…\"). Nothing was sent as an image. Do not retry Read on this file; if you need its contents, inspect it with a shell command such as `file` or `head`.",
+        .{path},
+    );
+    defer a.free(expected_detail);
+    try std.testing.expectEqualStrings(expected_detail, err_obj.get("detail").?.string);
+
+    const body = srv.lastRequest().?.body();
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"type\":\"image\"") == null);
+}
+
+test "L2 Read JPEG bytes named .png sends image/jpeg block to provider" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = harness.normalizeSlashes(root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)]);
+    const path = try std.fmt.allocPrint(a, "{s}/photo.png", .{root});
+    defer a.free(path);
+    const path_z = try a.dupeZ(u8, path);
+    defer a.free(path_z);
+    const jpeg = [_]u8{ 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10 };
+    try writeFixture(path_z, &jpeg);
+
+    const tool_sse = try readToolSse(a, path);
+    defer a.free(tool_sse);
+    var srv = try harness.MockServer.startCassette(&[_][]const u8{ tool_sse, ANTHROPIC_OK_SSE }, 0);
+    defer srv.stop();
+    const url = try srv.urlOwned(a);
+    defer a.free(url);
+
+    var io_rt = @import("platform").signal.threadedIo(a, .{});
+    defer io_rt.deinit();
+    var client = cc.client_mod.Client.initWithBaseUrl(a, io_rt.io(), "test-key", "claude-sonnet-4-20250514", url);
+    defer client.deinit();
+
+    var conv = cc.conversation.Conversation.init(a);
+    defer conv.deinit();
+    try conv.appendText(.user, "inspect photo.png");
+
+    var perm = cc.permission.createContext(.bypass_permissions, a);
+    perm.no_interactive_prompt = true;
+    const defs = try cc.tools.toToolDefinitions(a);
+    defer a.free(defs);
+    var render = cc.writer_backend.WriterBackend.initNull();
+    const be = render.backend();
+    const result = try cc.agent_loop.run(&conv, client.provider(), defs, &perm, .{
+        .max_turns = 3,
+        .cwd_abs = root,
+        .home_dir = root,
+        .auto_compact_threshold = std.math.maxInt(usize),
+    }, &be, a);
+    try std.testing.expectEqual(cc.agent_loop.StopReason.end_turn, result.stop_reason);
+
+    const body = srv.lastRequest().?.body();
+    try std.testing.expect(std.mem.indexOf(u8, body, "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":\"/9j/4AAQ\"}}") != null);
 }

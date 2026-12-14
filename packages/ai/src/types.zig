@@ -685,11 +685,176 @@ pub const SUPPORTED_IMAGE_MEDIA_TYPES = [_][]const u8{
     "image/png", "image/jpeg", "image/gif", "image/webp",
 };
 
+pub const IMAGE_SNIFF_MIN_BYTES: usize = 12;
+
+pub const ImageFormat = enum {
+    png,
+    jpeg,
+    gif,
+    webp,
+
+    pub fn mediaType(self: ImageFormat) []const u8 {
+        return switch (self) {
+            .png => "image/png",
+            .jpeg => "image/jpeg",
+            .gif => "image/gif",
+            .webp => "image/webp",
+        };
+    }
+
+    pub fn label(self: ImageFormat) []const u8 {
+        return switch (self) {
+            .png => "PNG",
+            .jpeg => "JPEG",
+            .gif => "GIF",
+            .webp => "WebP",
+        };
+    }
+
+    pub fn fromMediaType(media_type: []const u8) ?ImageFormat {
+        inline for (std.meta.fields(ImageFormat)) |field| {
+            const fmt: ImageFormat = @enumFromInt(field.value);
+            if (std.mem.eql(u8, media_type, fmt.mediaType())) return fmt;
+        }
+        return null;
+    }
+
+    pub fn matchesBytes(self: ImageFormat, raw: []const u8) bool {
+        return switch (self) {
+            .png => raw.len >= 8 and std.mem.eql(u8, raw[0..8], "\x89PNG\r\n\x1a\n"),
+            .jpeg => raw.len >= 3 and raw[0] == 0xFF and raw[1] == 0xD8 and raw[2] == 0xFF,
+            .gif => raw.len >= 6 and (std.mem.eql(u8, raw[0..6], "GIF87a") or std.mem.eql(u8, raw[0..6], "GIF89a")),
+            .webp => raw.len >= 12 and std.mem.eql(u8, raw[0..4], "RIFF") and std.mem.eql(u8, raw[8..12], "WEBP"),
+        };
+    }
+};
+
+comptime {
+    const formats = std.enums.values(ImageFormat);
+    if (formats.len != SUPPORTED_IMAGE_MEDIA_TYPES.len) {
+        @compileError("ImageFormat must match SUPPORTED_IMAGE_MEDIA_TYPES");
+    }
+    for (SUPPORTED_IMAGE_MEDIA_TYPES) |media_type| {
+        if (ImageFormat.fromMediaType(media_type) == null) {
+            @compileError("SUPPORTED_IMAGE_MEDIA_TYPES entry missing from ImageFormat: " ++ media_type);
+        }
+    }
+    for (formats) |fmt| {
+        if (!isSupportedImageMediaType(fmt.mediaType())) {
+            @compileError("ImageFormat entry missing from SUPPORTED_IMAGE_MEDIA_TYPES: " ++ fmt.mediaType());
+        }
+    }
+}
+
 pub fn isSupportedImageMediaType(media_type: []const u8) bool {
     for (SUPPORTED_IMAGE_MEDIA_TYPES) |candidate| {
         if (std.mem.eql(u8, media_type, candidate)) return true;
     }
     return false;
+}
+
+pub fn sniffImageMediaType(raw: []const u8) ?[]const u8 {
+    inline for (std.enums.values(ImageFormat)) |fmt| {
+        if (fmt.matchesBytes(raw)) return fmt.mediaType();
+    }
+    return null;
+}
+
+pub fn imageFormatLabel(media_type: []const u8) []const u8 {
+    return if (ImageFormat.fromMediaType(media_type)) |fmt| fmt.label() else media_type;
+}
+
+pub fn writeHexPrefix(writer: *std.Io.Writer, raw: []const u8, max_bytes: usize) !void {
+    const shown = raw[0..@min(raw.len, max_bytes)];
+    for (shown, 0..) |byte, i| {
+        if (i > 0) try writer.writeByte(' ');
+        try writer.print("{X:0>2}", .{byte});
+    }
+}
+
+fn looksLikeUtf8Text(raw: []const u8) bool {
+    if (raw.len == 0) return false;
+    if (!std.unicode.utf8ValidateSlice(raw)) return false;
+    var it = std.unicode.Utf8View.initUnchecked(raw).iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp == '\t' or cp == '\n' or cp == '\r') continue;
+        if (cp < 0x20 or cp == 0x7F or (cp >= 0x80 and cp <= 0x9F)) return false;
+    }
+    return true;
+}
+
+pub fn describeNonImageContent(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
+    if (raw.len == 0) return try allocator.dupe(u8, "the file is empty");
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    if (looksLikeUtf8Text(raw)) {
+        try out.writer.print("it looks like UTF-8 text ({d} bytes, starts with \"", .{raw.len});
+        var it = std.unicode.Utf8View.initUnchecked(raw).iterator();
+        var count: usize = 0;
+        var truncated = false;
+        while (it.nextCodepointSlice()) |slice| {
+            if (count == 32) {
+                truncated = true;
+                break;
+            }
+            if (slice.len == 1) {
+                switch (slice[0]) {
+                    '\\' => try out.writer.writeAll("\\\\"),
+                    '"' => try out.writer.writeAll("\\\""),
+                    '\n' => try out.writer.writeAll("\\n"),
+                    '\r' => try out.writer.writeAll("\\r"),
+                    '\t' => try out.writer.writeAll("\\t"),
+                    else => try out.writer.writeByte(slice[0]),
+                }
+            } else {
+                try out.writer.writeAll(slice);
+            }
+            count += 1;
+        }
+        if (truncated) try out.writer.writeAll("…");
+        try out.writer.writeAll("\")");
+    } else {
+        try out.writer.writeAll("its first bytes are ");
+        try writeHexPrefix(&out.writer, raw, 8);
+        try out.writer.writeAll(", which match no supported image format (PNG, JPEG, GIF, WebP)");
+    }
+    return try out.toOwnedSlice();
+}
+
+test "sniffImageMediaType recognizes PNG, JPEG, GIF87a/89a, and WebP and rejects others" {
+    try std.testing.expectEqualStrings("image/png", sniffImageMediaType("\x89PNG\r\n\x1a\n").?);
+    try std.testing.expectEqualStrings("image/jpeg", sniffImageMediaType(&.{ 0xFF, 0xD8, 0xFF }).?);
+    try std.testing.expectEqualStrings("image/gif", sniffImageMediaType("GIF87a").?);
+    try std.testing.expectEqualStrings("image/gif", sniffImageMediaType("GIF89a").?);
+    try std.testing.expectEqualStrings("image/webp", sniffImageMediaType("RIFF\x24\x00\x00\x00WEBP").?);
+
+    try std.testing.expect(sniffImageMediaType("") == null);
+    try std.testing.expect(sniffImageMediaType("\x89PNG") == null);
+    try std.testing.expect(sniffImageMediaType(&.{ 0xFF, 0xD8 }) == null);
+    try std.testing.expect(sniffImageMediaType("GIF88a") == null);
+    try std.testing.expect(sniffImageMediaType("RIFF\x24\x00\x00\x00WAVE") == null);
+    try std.testing.expect(sniffImageMediaType("RIFF\x24\x00\x00\x00WEB") == null);
+    try std.testing.expect(sniffImageMediaType("Preview unavailable.\n") == null);
+}
+
+test "describeNonImageContent formats empty, UTF-8 text, and binary variants" {
+    const a = std.testing.allocator;
+
+    const empty = try describeNonImageContent(a, "");
+    defer a.free(empty);
+    try std.testing.expectEqualStrings("the file is empty", empty);
+
+    const short_text = try describeNonImageContent(a, "hi \"a\"\t\n");
+    defer a.free(short_text);
+    try std.testing.expectEqualStrings("it looks like UTF-8 text (8 bytes, starts with \"hi \\\"a\\\"\\t\\n\")", short_text);
+
+    const long_text = try describeNonImageContent(a, "Preview unavailable. This is a synthetic test placeholder.\n");
+    defer a.free(long_text);
+    try std.testing.expectEqualStrings("it looks like UTF-8 text (59 bytes, starts with \"Preview unavailable. This is a s…\")", long_text);
+
+    const bin = try describeNonImageContent(a, &.{ 0x89, 0x50, 0x4E, 0x47, 0x00, 0x01, 0x02, 0x03, 0x04 });
+    defer a.free(bin);
+    try std.testing.expectEqualStrings("its first bytes are 89 50 4E 47 00 01 02 03, which match no supported image format (PNG, JPEG, GIF, WebP)", bin);
 }
 
 /// 标准 base64(带 `=` 填充、无空白):长度为 4 的倍数,字母表 `A-Z a-z 0-9 + /`,

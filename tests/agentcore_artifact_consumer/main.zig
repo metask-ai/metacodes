@@ -1223,7 +1223,7 @@ pub fn main(init: std.process.Init) !void {
     // reusable. Then select the model the Host declared vision-capable.
     const probe_parts = [_]wire.RunInputPartV1{
         sdk.textPart("describe the attached icon"),
-        sdk.imagePart("image/png", "aWNvbi1ieXRlcw=="),
+        sdk.imagePart("image/png", "iVBORw0KGgo="),
     };
     try expectStatus(.image_input_capability_unknown, api.session().runMultimodal(
         session,
@@ -1268,7 +1268,7 @@ pub fn main(init: std.process.Init) !void {
     // an ordered text+image parts array is a first-class Run input.
     const multimodal_parts = [_]wire.RunInputPartV1{
         sdk.textPart("describe the attached icon"),
-        sdk.imagePart("image/png", "aWNvbi1ieXRlcw=="),
+        sdk.imagePart("image/png", "iVBORw0KGgo="),
     };
     // Revision 22: a Host west of UTC gives its offset for this Run.
     var west_options = options;
