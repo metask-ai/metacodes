@@ -8,12 +8,13 @@ line and its stdout are a contract, held by `zig build test:contract`.
 ## Where it lives
 
 The runner is the `runner` package (`packages/runner/`, [layers.zon](../layers.zon)),
-between `agentcore` and `cli`; nothing in it imports `cli`. It holds the
-startup both executables share:
+between `agentcore` and `cli`; nothing in it imports `cli`. Both executables start with
+the base package and pass the selected directories to the product runtime.
 
 | File | What it is |
 |---|---|
-| `packages/runner/src/arguments.zig` | argument parsing and process-argument ownership for both executables, including leading `--state-dir`, stdin and image/file inputs |
+| `packages/base/src/app/startup.zig` | process setup, leading `--state-dir` and `--sessions-dir`, state and session root resolution |
+| `packages/runner/src/arguments.zig` | run options, stdin and image/file inputs |
 | `packages/runner/src/configuration.zig` | state-root configuration loading and notices, provider Host construction, preview selection and provider credential resolution, help and sign-in storage/refresh/scoping; shared product services without an `App` dependency |
 | `packages/runner/src/routing.zig` | provider routes, stored selections and presets, model-list cache and renewal; shared product services without an `App` dependency |
 | `packages/runner/src/startup.zig` | frontend presentation, credential lifetime, `App` initialization and the dispatch of a run (`-p`, `--resume-response`, `teamwork run`, a teammate process, `--dump-prompt`) |
