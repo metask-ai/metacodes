@@ -356,7 +356,7 @@ test "only the interactive REPL defers the MCP join" {
         &.{ "metacodes", "--web", "0" },
         &.{ "metacodes", "serve", "0" },
         &.{ "metacodes", "--dump-prompt" },
-        &.{ "metacodes", "--teammate", "--agent-name", "x", "--team-name", "t" },
+        &.{ "metacodes", "--agent-teams", "--agent-name", "x", "--team-name", "t" },
     };
     for (others) |argv| {
         const config = cc.parseArgsForTest(argv, arena.allocator());

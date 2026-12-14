@@ -8,6 +8,9 @@ test "CLI verification checkpoint flag is explicit and defaults off" {
     const a = std.testing.allocator;
     const disabled_argv = [_][*:0]const u8{"metacodes"};
     try std.testing.expect(!cc.parseArgsForTest(&disabled_argv, a).verification_checkpoint);
-    const enabled_argv = [_][*:0]const u8{ "metacodes", "--verification-checkpoint" };
-    try std.testing.expect(cc.parseArgsForTest(&enabled_argv, a).verification_checkpoint);
+    const enabled_argv = [_][*:0]const u8{ "metacodes", "-p", "hi", "--verification-checkpoint" };
+    const enabled = cc.parseArgsForTest(&enabled_argv, a);
+    defer if (enabled.prompt) |p| a.free(p);
+    try std.testing.expect(enabled.parse_error == null);
+    try std.testing.expect(enabled.verification_checkpoint);
 }

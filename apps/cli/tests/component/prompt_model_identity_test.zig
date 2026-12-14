@@ -90,9 +90,10 @@ const Fixture = struct {
         errdefer for (&self.guards) |*guard| guard.restore();
 
         const argv = [_][*:0]const u8{
-            "metacodes",  "--base-url",   "http://127.0.0.1:1/v1/messages",
-            "--model",    REAL_MODEL,     "--model-display-name",
-            DISPLAY_NAME, "--permission", "bypassPermissions",
+            "metacodes",     "--base-url",   "http://127.0.0.1:1/v1/messages",
+            "--model",       REAL_MODEL,     "--model-display-name",
+            DISPLAY_NAME,    "--permission", "bypassPermissions",
+            "--dump-prompt",
         };
         const config = cc.parseArgsForTest(&argv, allocator);
         try std.testing.expect(config.parse_error == null);

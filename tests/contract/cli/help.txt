@@ -111,7 +111,7 @@ Usage: metacodes [options]
   --add-dir <path>      Extra read/write directory (repeatable)
   --plugin-dir <path>   Enable a manifest-based data plugin package (repeatable)
   --process-plugin-dir <path>  Enable a pinned executable plugin package (repeatable)
-  --answers-file <path> Preset answers for permission .ask / AskUserQuestion (non-tty)
+  --answers-file <path> Headless: preset answers for AskUserQuestion (non-tty)
   --base-url <url>      Override API endpoint (must end with /v1/messages)
   --provider <id>       Provider profile id or alias (metask | openai | gemini | zai-coding-plan)
   --channel <id>        Channel within the provider (e.g. cn-anthropic, global-openai)

@@ -60,6 +60,7 @@ test "L2: transport model and actor-visible model identity remain separate" {
         route,
         "--model-display-name",
         "glm-5.2",
+        "--dump-prompt",
     };
     const config = cc.parseArgsForTest(&argv, a);
     defer a.free(config.model);

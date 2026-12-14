@@ -156,7 +156,7 @@ const Fixture = struct {
             try harness.MockServer.startCassette(options.responses, 0);
         errdefer self.provider.stop();
         const url = try arena.dupeZ(u8, try self.provider.urlOwned(arena));
-        const base_argv = [_][*:0]const u8{ "metacodes", "serve", "0", "--base-url", url.ptr, "--model", "test-model", "--permission", options.permission, "--no-lsp" };
+        const base_argv = [_][*:0]const u8{ "metacodes", "serve", "0", "--base-url", url.ptr, "--model", "test-model", "--permission", options.permission };
         const teams_argv = base_argv ++ [_][*:0]const u8{"--agent-teams"};
         var config = cc.parseArgsForTest(if (options.agent_teams) &teams_argv else &base_argv, arena);
         try std.testing.expect(config.parse_error == null);
