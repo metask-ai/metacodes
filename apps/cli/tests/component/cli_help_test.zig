@@ -131,3 +131,103 @@ test "L2 subcommand help leaves an empty HOME without a state root" {
         try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, ".metacodes", .{}));
     }
 }
+
+test "top-level --help is concise, grouped, and omits internal evaluation flags" {
+    const a = std.testing.allocator;
+    const result = try runCli(a, &.{"--help"});
+    defer a.free(result.stdout);
+    defer a.free(result.stderr);
+    try std.testing.expectEqual(@as(i32, 0), result.exit_code);
+    try std.testing.expectEqual(@as(usize, 0), result.stderr.len);
+
+    const line_count = std.mem.count(u8, result.stdout, "\n");
+    try std.testing.expect(line_count > 0 and line_count < 60);
+
+    for ([_][]const u8{
+        "metacodes — embeddable agent core and coding CLI",
+        "Commands:",
+        "Options:",
+        "Headless:",
+        "  login ",
+        "  logout ",
+        "  --help-all ",
+        "  --zig-tui ",
+        "(env METACODES_TUI=zig)",
+    }) |needle| {
+        try std.testing.expect(std.mem.indexOf(u8, result.stdout, needle) != null);
+    }
+
+    for ([_][]const u8{
+        "--verification-final-gate",
+        "--delivery-cadence",
+        "--harnessmm",
+        "claude-sonnet-4-20250514",
+    }) |omitted| {
+        try std.testing.expect(std.mem.indexOf(u8, result.stdout, omitted) == null);
+    }
+}
+
+test "top-level --help-all prints full reference, works after valid flags, refuses earlier unknown flags, and leaves HOME untouched" {
+    const a = std.testing.allocator;
+    const full = try runCli(a, &.{"--help-all"});
+    defer a.free(full.stdout);
+    defer a.free(full.stderr);
+    try std.testing.expectEqual(@as(i32, 0), full.exit_code);
+    try std.testing.expectEqual(@as(usize, 0), full.stderr.len);
+    for ([_][]const u8{
+        "metacodes — embeddable agent core and coding CLI",
+        "Commands:",
+        "Options:",
+        "Headless:",
+        "Routing, sampling & protocol:",
+        "Web & daemon server:",
+        "Plugins, debugging & headless tools:",
+        "Evaluation & harness gates (headless -p):",
+        "--web ",
+        "--verification-final-gate",
+        "--delivery-cadence",
+        "--harnessmm",
+    }) |needle| {
+        try std.testing.expect(std.mem.indexOf(u8, full.stdout, needle) != null);
+    }
+
+    const after_valid = try runCli(a, &.{ "--model", "x", "--help-all" });
+    defer a.free(after_valid.stdout);
+    defer a.free(after_valid.stderr);
+    try std.testing.expectEqual(@as(i32, 0), after_valid.exit_code);
+    try std.testing.expectEqual(@as(usize, 0), after_valid.stderr.len);
+    try std.testing.expectEqualStrings(full.stdout, after_valid.stdout);
+
+    const first_wins = try runCli(a, &.{ "--help-all", "--no-such-flag" });
+    defer a.free(first_wins.stdout);
+    defer a.free(first_wins.stderr);
+    try std.testing.expectEqual(@as(i32, 0), first_wins.exit_code);
+    try std.testing.expectEqual(@as(usize, 0), first_wins.stderr.len);
+    try std.testing.expectEqualStrings(full.stdout, first_wins.stdout);
+
+    const refused = try runCli(a, &.{ "--no-such-flag", "--help-all" });
+    defer a.free(refused.stdout);
+    defer a.free(refused.stderr);
+    try std.testing.expectEqual(@as(i32, 2), refused.exit_code);
+    try std.testing.expectEqual(@as(usize, 0), refused.stdout.len);
+    try std.testing.expect(std.mem.indexOf(u8, refused.stderr, "unknown flag '--no-such-flag'") != null);
+
+    if (builtin.os.tag != .windows) {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const home = buffer[0..try tmp.dir.realPath(std.testing.io, &buffer)];
+        for ([_][]const []const u8{
+            &.{"--help-all"},
+            &.{ "--model", "x", "--help-all" },
+        }) |args| {
+            const clean = try runCliInEmptyHome(a, home, args);
+            defer a.free(clean.stdout);
+            defer a.free(clean.stderr);
+            try std.testing.expectEqual(@as(i32, 0), clean.exit_code);
+            try std.testing.expectEqual(@as(usize, 0), clean.stderr.len);
+            try std.testing.expectEqualStrings(full.stdout, clean.stdout);
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(std.testing.io, ".metacodes", .{}));
+        }
+    }
+}

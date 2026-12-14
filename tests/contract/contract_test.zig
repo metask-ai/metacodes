@@ -309,6 +309,7 @@ const CliCase = struct {
 
 const cli_cases = [_]CliCase{
     .{ .name = "help", .args = &.{"--help"} },
+    .{ .name = "help-all", .args = &.{"--help-all"} },
     .{ .name = "login-help", .args = &.{ "login", "--help" } },
     .{ .name = "doctor-help", .args = &.{ "doctor", "--help" } },
     .{ .name = "install-help", .args = &.{ "install", "--help" } },

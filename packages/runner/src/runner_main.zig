@@ -41,7 +41,7 @@ const help =
 
 pub fn main(init: std.process.Init) !void {
     const allocator = init.arena.allocator();
-    startup.initializeProcess(init, build_options.release_layout, printHelp);
+    startup.initializeProcess(init, build_options.release_layout, .{ .short = printHelp, .all = printHelp });
     defer startup.restoreProcess();
     startup.recordForwardedCommand(allocator);
     @import("feedback.zig").build = .{ .commit = build_options.commit, .dirty = build_options.dirty };
@@ -69,6 +69,7 @@ const Headless = struct {
 
     const vtable: startup.Frontend.VTable = .{
         .printHelp = printHelp,
+        .printHelpAll = printHelp,
         .refuse = refuse,
         .offerUpdate = offerUpdate,
         .startKernel = startKernel,

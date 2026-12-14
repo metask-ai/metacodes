@@ -71,7 +71,9 @@ pub const no_key_placeholder = configuration.no_key_placeholder;
 pub const arguments = @import("arguments.zig");
 pub const configuration = @import("configuration.zig");
 pub const std_options = arguments.std_options;
+pub const helpKindFirst = arguments.helpKindFirst;
 pub const helpRequestedFirst = arguments.helpRequestedFirst;
+pub const HelpPrinters = arguments.HelpPrinters;
 
 pub const Frontend = struct {
     ctx: *anyopaque,
@@ -79,6 +81,7 @@ pub const Frontend = struct {
 
     pub const VTable = struct {
         printHelp: *const fn () void,
+        printHelpAll: *const fn () void,
         refuse: *const fn (config: *const types.Config) ?[]const u8,
         offerUpdate: *const fn (init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void,
         startKernel: *const fn (allocator: std.mem.Allocator, config: *const types.Config, quiet_stderr: bool) void,
@@ -108,7 +111,10 @@ pub fn start(init: std.process.Init, leading_state_dir: LeadingStateDir, fronten
 
     var teamwork_host_config: types.Config = .{};
     const teamwork_request = try maybePrepareTeamwork(init, allocator, leading_state_dir.consumed, &teamwork_host_config);
-    var config = if (teamwork_request != null) teamwork_host_config else parseArgs(init, allocator, frontend.vtable.printHelp);
+    var config = if (teamwork_request != null) teamwork_host_config else parseArgs(init, allocator, .{
+        .short = frontend.vtable.printHelp,
+        .all = frontend.vtable.printHelpAll,
+    });
 
     if (config.parse_error) |parse_err| {
         std.debug.print("error: {s} (use --help to list supported flags)\n", .{parse_err});
@@ -1740,14 +1746,14 @@ test "the sign-in hints name the command that was run, the default sign-in first
     , dev);
 }
 
-pub fn initializeProcess(init: std.process.Init, release_layout: ?bool, print_help: *const fn () void) void {
+pub fn initializeProcess(init: std.process.Init, release_layout: ?bool, help: HelpPrinters) void {
     @import("metacodes-internal").platform.signal.ignoreBrokenPipe();
     platform_term.initConsoleUtf8();
     if (release_layout) |release| {
         @import("metacodes-internal").util.toolchain.setLayout(if (release) .release else .development);
     }
-    if (helpRequestedFirst(init)) {
-        print_help();
+    if (helpKindFirst(init)) |kind| {
+        help.print(kind);
         std.process.exit(0);
     }
 }

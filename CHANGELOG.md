@@ -57,6 +57,11 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **Slimmed `metacodes --help` and added `metacodes --help-all`:** `metacodes --help`
+  now fits on one screen with grouped `Usage`, `Commands`, `Options`, and `Headless`
+  sections covering everyday commands and flags, while `metacodes --help-all` prints
+  the full flag reference including routing, web/daemon server, plugin/debugging, and
+  evaluation harness gates ([doc/API.md](doc/API.md)).
 - **CLI flag pruning, mode rejection, and fail-closed value validation:**
   Removed the dead `metacodes update --pull` flag and `PullNotSupported` path,
   the `metacodes bench` stub, and the redundant `--teammate` flag (process
