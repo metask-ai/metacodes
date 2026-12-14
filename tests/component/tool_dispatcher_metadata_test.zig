@@ -701,6 +701,7 @@ test "L2 budget 包装:超过 tool_result_cap 的 Read 图片保持 inline 图�
     const raw = try a.alloc(u8, 9000);
     defer a.free(raw);
     for (raw, 0..) |*byte, i| byte.* = @truncate(i *% 31 +% 7);
+    @memcpy(raw[0..8], "\x89PNG\r\n\x1a\n");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "big.png", .data = raw });
     // 多行文本(Read 会截断超长单行,单行夹具到不了 cap):300 行 × 41 字节 ≈ 12.3 KB。
     const txt = try a.alloc(u8, 300 * 41);
@@ -753,6 +754,7 @@ test "L2 budget 包装:cap 低于 IMAGE_RESULT_BUDGET_BYTES 时图片按 6400 �
     const raw = try a.alloc(u8, 9000);
     defer a.free(raw);
     for (raw, 0..) |*byte, i| byte.* = @truncate(i *% 17 +% 3);
+    @memcpy(raw[0..8], "\x89PNG\r\n\x1a\n");
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "big.png", .data = raw });
 
     var profile = openProfile();

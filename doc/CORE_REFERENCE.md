@@ -778,7 +778,10 @@ fail-closed 方言这类序列化期才发现的情况），
 transcript resume 恢复持久化的水位（没有该字段的旧记录一律未送达、下一次被接受的请求后自愈）；compact 预览提交时把 live 的水位按索引合并进
 替换集（仅 CAS 路径），在途的送达不会被过期预览覆盖。
 这避免 Read(image) 带并行兄弟时在 provider 看到之前就被 recent-N 阀清掉；已送达的图片照常清，阀对图片密集的
-历史仍有效（未送达的文本沿用历史行为——按数量保留，这是既有的通用问题，不在图像契约内）。图片永不被 `truncateLargeToolResults` 截断。AgentCore 的
+历史仍有效（未送达的文本沿用历史行为——按数量保留，这是既有的通用问题，不在图像契约内）。图片永不被 `truncateLargeToolResults` 截断。provider 以 HTTP 400 且错误消息提到图片拒绝请求时（`model_error.failureRejectsImage`），agent_loop 用
+`result_projection.dropUndeliveredImages` 把活跃历史里所有未送达的图片（图像 tool_result 与用户 `.image` 块）换成
+`REJECTED_IMAGE_STUB`，保留 tool_use/tool_result 配对，再重发一次；没有未送达图片可换时照常以 `api_error` 结束。
+`Read` 按文件字节判定图片类型（PNG/JPEG/GIF/WebP），扩展名是图片但字节不是时返回 `ImageContentMismatch`（`invalid_args`，可恢复）。AgentCore 的
 `ToolEnvironment` 不 `promoteInline` 图片，payload cap 按视觉估算记，耐久预算按实际字节记，且
 `settleSuccess` 把仍存活的兄弟预留计入硬预算，结算不能吃掉并行工具已预留的空间。
 子 agent（Task / fork / 模型调用的 Skill）的 `BudgetedProvider` 与 `ToolEnvironment` 以

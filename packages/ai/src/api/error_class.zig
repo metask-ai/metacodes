@@ -21,6 +21,10 @@ pub fn isContextWindowExceeded(body: []const u8) bool {
     return false;
 }
 
+pub fn isImageRejected(message: []const u8) bool {
+    return containsIgnoreCase(message, "image");
+}
+
 /// Numbers an overflow message may carry. Every field is optional: this is a
 /// best-effort reading across dialects, and the agent loop keeps a
 /// provider-neutral fallback (the last accepted prompt size) for messages that
@@ -233,6 +237,10 @@ test "context window exceeded classifier avoids unrelated request-too-large erro
     try std.testing.expect(!isContextWindowExceeded("{\"error\":{\"type\":\"request_too_large\",\"message\":\"body too large\"}}"));
     try std.testing.expect(!isContextWindowExceeded("{\"error\":{\"type\":\"overloaded_error\",\"message\":\"server overloaded\"}}"));
     try std.testing.expect(!isContextWindowExceeded("{\"error\":{\"message\":\"invalid model\"}}"));
+    try std.testing.expect(isImageRejected("The request failed because the image format is not supported by the API."));
+    try std.testing.expect(isImageRejected("Invalid image."));
+    try std.testing.expect(isImageRejected("Provided Image is not valid."));
+    try std.testing.expect(!isImageRejected("invalid model"));
 }
 
 test "overflow numbers: Anthropic prompt-is-too-long carries prompt actual and limit" {

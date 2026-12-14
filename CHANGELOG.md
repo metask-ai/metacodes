@@ -55,6 +55,22 @@ status, compatibility boundaries, and entry points are defined by
   that build since 15.0.0, but only 16.0.0 links its C runtime statically, so
   it starts without the Visual C++ Redistributable (BurntSushi/ripgrep#3607).
 
+### Fixed
+
+- **`Read` checks that an image file holds an image, and a provider's
+  rejection of an image no longer breaks the rest of the session (#1452,
+  #1453).** `Read` used to choose the media type from the extension alone, so
+  a `.png` holding plain text went to the model as `image/png` and the
+  provider answered HTTP 400. It now names the type from the file's bytes
+  (PNG, JPEG, GIF, WebP) and returns a recoverable `invalid_args` error
+  (`ImageContentMismatch`) when they are none of these; headless `--image`
+  refuses such a file the same way. When a provider still rejects an image
+  with HTTP 400 and a message about the image, the agent loop replaces every
+  image in the active history that no request had yet delivered with
+  `result_projection.REJECTED_IMAGE_STUB`, keeping the tool call and result
+  pair, and resends the request once. Before, the image stayed in history and
+  every later Run in the same Session failed on it again.
+
 ## 0.18.1 — 2026-12-10
 
 A bug-fix release, with a few small additions. On Windows the default

@@ -357,6 +357,12 @@ pub fn noteHttpFailure(status: u16, body: []const u8) void {
     }
 }
 
+pub fn failureRejectsImage() bool {
+    const capture = active orelse return false;
+    if (!capture.has_failure or capture.failure.http_status != 400) return false;
+    return error_class.isImageRejected(capture.failure.message.slice());
+}
+
 /// The failure just recorded said in its body, not in `Retry-After`, how long
 /// until the same request can succeed: a plan's usage window that opens again
 /// at a stated time. The same fact as the header, so the same field, unless
@@ -1082,6 +1088,25 @@ fn httpDetail(status: u16, retry_after: ?u64, body: []const u8) Detail {
     noteResponseHead(status, "req-head", retry_after, "");
     noteHttpFailure(status, body);
     return finishFor(&capture);
+}
+
+test "failureRejectsImage: only a 400 whose message is about an image" {
+    try testing.expect(!failureRejectsImage());
+    var capture = Capture{};
+    const scope = Scope.enter(&capture);
+    defer scope.exit();
+    try testing.expect(!failureRejectsImage());
+    noteResponseHead(400, null, null, "");
+    noteHttpFailure(400, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"The request failed because the image format is not supported by the API.\"}}");
+    try testing.expect(failureRejectsImage());
+    clearFailure();
+    try testing.expect(!failureRejectsImage());
+    noteResponseHead(400, null, null, "");
+    noteHttpFailure(400, "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"tools.0: invalid schema\"}}");
+    try testing.expect(!failureRejectsImage());
+    noteResponseHead(500, null, null, "");
+    noteHttpFailure(500, "{\"error\":{\"message\":\"image service down\"}}");
+    try testing.expect(!failureRejectsImage());
 }
 
 test "a business code on a retryable status leaves retry guidance unknown" {

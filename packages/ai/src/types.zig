@@ -692,6 +692,30 @@ pub fn isSupportedImageMediaType(media_type: []const u8) bool {
     return false;
 }
 
+pub fn imageMediaTypeOfBytes(bytes: []const u8) ?[]const u8 {
+    if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return "image/png";
+    if (std.mem.startsWith(u8, bytes, "\xff\xd8\xff")) return "image/jpeg";
+    if (std.mem.startsWith(u8, bytes, "GIF87a") or std.mem.startsWith(u8, bytes, "GIF89a")) return "image/gif";
+    if (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return "image/webp";
+    return null;
+}
+
+comptime {
+    for ([_][]const u8{ "\x89PNG\r\n\x1a\n", "\xff\xd8\xff", "GIF89a", "RIFF\x00\x00\x00\x00WEBP" }) |signature| {
+        if (!isSupportedImageMediaType(imageMediaTypeOfBytes(signature).?)) @compileError("image signature maps to an unsupported media type");
+    }
+}
+
+test "imageMediaTypeOfBytes names the format the bytes are in" {
+    try std.testing.expectEqualStrings("image/png", imageMediaTypeOfBytes("\x89PNG\r\n\x1a\n\x00\x00").?);
+    try std.testing.expectEqualStrings("image/jpeg", imageMediaTypeOfBytes("\xff\xd8\xff\xe0").?);
+    try std.testing.expectEqualStrings("image/gif", imageMediaTypeOfBytes("GIF87a..").?);
+    try std.testing.expectEqualStrings("image/webp", imageMediaTypeOfBytes("RIFF\x10\x00\x00\x00WEBPVP8 ").?);
+    try std.testing.expect(imageMediaTypeOfBytes("Preview unavailable. This is a synthetic test placeholder.\n") == null);
+    try std.testing.expect(imageMediaTypeOfBytes("RIFF\x10\x00\x00\x00WAVE") == null);
+    try std.testing.expect(imageMediaTypeOfBytes("") == null);
+}
+
 /// 标准 base64(带 `=` 填充、无空白):长度为 4 的倍数,字母表 `A-Z a-z 0-9 + /`,
 /// 至多两个 `=` 且只在末尾。
 pub fn isStandardBase64(data: []const u8) bool {

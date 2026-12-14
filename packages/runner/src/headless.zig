@@ -115,10 +115,10 @@ fn buildImageUserMessage(
                 std.debug.print("error: --image: empty path argument\n", .{});
                 return error.EmptyImagePath;
             }
-            const media_type = read_tool.imageMediaType(path) orelse {
+            if (read_tool.imageMediaType(path) == null) {
                 std.debug.print("error: --image {s}: unsupported image type (png/jpg/jpeg/gif/webp)\n", .{path});
                 return error.UnsupportedImageType;
-            };
+            }
             const fd = pfs.openZ(path, .{ .ACCMODE = .RDONLY }, 0) catch {
                 std.debug.print("error: --image {s}: FileNotFound\n", .{path});
                 return error.FileNotFound;
@@ -129,6 +129,10 @@ fn buildImageUserMessage(
                 return err;
             };
             defer allocator.free(raw);
+            const media_type = @import("metacodes-internal").types.imageMediaTypeOfBytes(raw) orelse {
+                std.debug.print("error: --image {s}: the file is not a PNG, JPEG, GIF or WebP image\n", .{path});
+                return error.ImageContentMismatch;
+            };
             const enc = std.base64.standard.Encoder;
             const b64 = try allocator.alloc(u8, enc.calcSize(raw.len));
             errdefer allocator.free(b64);
@@ -1210,7 +1214,7 @@ test "buildImageUserMessage: 文件 → text+image 按序构造(MIME/base64 正�
     {
         const fd = pfs.openZ(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600) catch return error.SkipZigTest;
         defer _ = pfs.close(fd);
-        _ = pfs.write(fd, "PNGDATA");
+        _ = pfs.write(fd, "\x89PNG\r\n\x1a\nDATA");
     }
     defer @import("metacodes-internal").util.fs.testing.rmrfBestEffort(path);
 
@@ -1223,8 +1227,14 @@ test "buildImageUserMessage: 文件 → text+image 按序构造(MIME/base64 正�
     try std.testing.expectEqual(@as(usize, 2), m.blocks.len);
     try std.testing.expectEqualStrings("看图", m.blocks[0].text);
     try std.testing.expectEqualStrings("image/png", m.blocks[1].image.media_type);
-    // "PNGDATA" 的标准 base64。
-    try std.testing.expectEqualStrings("UE5HREFUQQ==", m.blocks[1].image.data);
+    try std.testing.expectEqualStrings("iVBORw0KGgpEQVRB", m.blocks[1].image.data);
+
+    {
+        const fd = pfs.openZ(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600) catch return error.SkipZigTest;
+        defer _ = pfs.close(fd);
+        _ = pfs.write(fd, "Preview unavailable. This is a synthetic test placeholder.\n");
+    }
+    try std.testing.expectError(error.ImageContentMismatch, buildImageUserMessage(a, "看图", paths_nul.items));
 }
 
 test "buildImageUserMessage: 不识别扩展名/空路径段 → 显式错误(不静默跳过)" {
