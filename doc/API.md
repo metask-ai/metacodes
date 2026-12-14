@@ -1391,12 +1391,6 @@ with the deterministic `conversation.USER_IMAGE_CLEARED_STUB` text block so the
 model does not invent what it can no longer see and the removed bytes stop
 counting toward durable session usage. A fresh tool turn is projected against
 what the cap leaves after undelivered (non-trimmable) images.
-When the provider refuses a request with HTTP 400 and a message about an
-image, the agent loop replaces every undelivered image in the active history,
-image tool results and user `.image` blocks alike, with
-`result_projection.REJECTED_IMAGE_STUB` (the tool call and result pair stays)
-and ends the Run as `api_error`, so the next Run in the Session is sent
-without the refused image.
 Only images whose persisted watermark says the picture was received
 natively are ever trimmed; when the non-trimmable remainder still exceeds
 the cap the agent loop logs it explicitly and lets the provider decide. On Gemini 3, `image/gif`
@@ -1430,6 +1424,30 @@ after the read, a fail-closed dialect) emits the short explicit placeholder
 `[image (<MIME>) was read successfully but omitted: this model does not
 support image input]` — never the multi-megabyte base64 payload and never a
 silently wedged session.
+
+A provider that refuses a request because of an image does not wedge the
+session either (#1453). When the answer is HTTP 400, its body mentions `image`
+in any case, and the request carried an image no earlier accepted request had
+carried (an undelivered image tool result or user `.image` block), the agent
+loop replaces every such image in the Conversation with a text record quoting
+the provider's message (at most about 200 bytes), since it cannot tell which
+one failed. Delivered images, tool_use/tool_result pairs and the rest of the
+history stay. The text is written once and never changes, and the shrunk
+history reaches the transcript and the AgentCore checkpoint, so a resumed or
+restored session sends the text too. Which images were delivered survives the
+same way: `transcript.jsonl` keeps `delivered` per message and per tool_result,
+so `--resume` keeps it, and the AgentCore checkpoint keeps it for every
+delivered image; only a legacy transcript written before the field existed
+restores its images as undelivered until the first accepted request. If only tool result images were replaced,
+the loop sends the request again once in the same Run, so the model reads that
+it never saw the picture and continues; a second refusal ends the Run with
+`api_error`. If a user image (`--image`, `RUN_INPUT_PART_IMAGE`,
+`runUserParts`) was replaced, the Run ends with `api_error` without a retry and
+its `model_error.message` reads `The provider rejected an image (<provider
+message>). It has been removed from this session; send your message again to
+continue.`, with the 400's category, status and other fields. Any other 400 is
+reported as before
+([AGENTCORE_BINARY_ABI.md](AGENTCORE_BINARY_ABI.md#a-rejected-image)).
 
 Prompt-cache note: a text-only conversation serializes byte-identically to
 builds without this feature (OpenAI `content` stays a plain string unless the

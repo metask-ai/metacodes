@@ -2766,11 +2766,16 @@ const AbiSession = struct {
         return .{ .kind = .none, .id = 0 };
     }
 
+    const DurableUsageMeasurement = struct {
+        usage: session_checkpoint.Usage,
+        pending_delivery_bytes: u64,
+    };
+
     /// Measure the exact checkpoint that would be emitted for the current
     /// committed Session. This is usable while the facade Run gate is held as
     /// long as no Core Run is active; no sink, generation commit or hidden
     /// compaction occurs.
-    fn measureDurableUsage(self: *AbiSession) !session_checkpoint.Usage {
+    fn measureDurableUsageForRun(self: *AbiSession) !DurableUsageMeasurement {
         var lease = try self.core_session.snapshotCommittedForRunMeasurement();
         defer lease.deinit();
         const binding_snapshot = if (self.skill_binding) |*binding|
@@ -2802,7 +2807,7 @@ const AbiSession = struct {
         const goal_section = try goal_checkpoint.encode(allocator, self.core_session.currentGoal());
         defer allocator.free(goal_section);
         const terminal = self.terminalForCheckpoint(&lease);
-        return session_checkpoint.measureSnapshot(.{
+        const usage = try session_checkpoint.measureSnapshot(.{
             .session_id = lease.session_id,
             .checkpoint_generation = self.checkpoint_generation +| 1,
             .last_run_id = lease.last_run_id,
@@ -2821,6 +2826,15 @@ const AbiSession = struct {
             .prompt_profile = self.prompt_checkpoint_section,
             .goal = goal_section,
         }, self.budget_state.profile.checkpointLimits());
+        const pending_delivery_bytes = try session_checkpoint.pendingImageDeliveryBytes(lease.conversation);
+        return .{
+            .usage = usage,
+            .pending_delivery_bytes = pending_delivery_bytes,
+        };
+    }
+
+    fn measureDurableUsage(self: *AbiSession) !session_checkpoint.Usage {
+        return (try self.measureDurableUsageForRun()).usage;
     }
 
     /// The exact checkpoint the active Run `run_id` would leave if it ended
@@ -2897,9 +2911,68 @@ const AbiSession = struct {
         ) ?u64 {
             const self: *RunCheckpointMeasurer = @ptrCast(@alignCast(raw));
             const usage = self.facade.measureRunCheckpoint(self.run_id, conversation) catch return null;
-            return usage.total_bytes;
+            const pending = session_checkpoint.pendingImageDeliveryBytes(conversation) catch return null;
+            return std.math.add(u64, usage.total_bytes, pending) catch null;
         }
     };
+
+    fn preflightRunRecords(
+        self: *AbiSession,
+        records: []const []const u8,
+    ) !session_budget.Preflight {
+        const measured = try self.measureDurableUsageForRun();
+        try self.budget_state.updateUsage(measured.usage.total_bytes);
+        const run_usage = std.math.add(
+            u64,
+            measured.usage.total_bytes,
+            measured.pending_delivery_bytes,
+        ) catch return error.ResourceLimit;
+        return session_budget.preflight(
+            self.budget_state.profile,
+            run_usage,
+            records,
+        ) catch |err| switch (err) {
+            error.BudgetRequired => {
+                self.budget_state.recordRequired(
+                    self.budget_state.profile.hard_bytes +| 1,
+                );
+                return error.CheckpointBudgetRequired;
+            },
+            else => return err,
+        };
+    }
+
+    fn preflightRunParts(
+        self: *AbiSession,
+        parts: []const core.message.UserContentPart,
+    ) !session_budget.Preflight {
+        const measured = try self.measureDurableUsageForRun();
+        try self.budget_state.updateUsage(measured.usage.total_bytes);
+        const parts_delivery = try session_checkpoint.userPartsDeliveryTrailerBytes(parts);
+        const pending_delivery = std.math.add(
+            u64,
+            measured.pending_delivery_bytes,
+            parts_delivery,
+        ) catch return error.ResourceLimit;
+        const run_usage = std.math.add(
+            u64,
+            measured.usage.total_bytes,
+            pending_delivery,
+        ) catch return error.ResourceLimit;
+        return session_budget.preflightParts(
+            self.budget_state.profile,
+            run_usage,
+            parts,
+        ) catch |err| switch (err) {
+            error.BudgetRequired => {
+                self.budget_state.recordRequired(
+                    self.budget_state.profile.hard_bytes +| 1,
+                );
+                return error.CheckpointBudgetRequired;
+            },
+            else => return err,
+        };
+    }
 
     fn preflightRootRecords(
         self: *AbiSession,
@@ -3309,7 +3382,8 @@ const AbiSession = struct {
                 const parent = request.parent orelse break :use null;
                 if (!std.mem.eql(u8, parent, &saved.digest) or
                     saved.shrink_epoch != conversation.shrink_epoch or saved.boundary != conversation.compact_boundary or
-                    !std.meta.eql(saved.limits, bounded_limits)) break :use null;
+                    !std.meta.eql(saved.limits, bounded_limits) or
+                    !session_checkpoint.prefixDeliveryCurrent(snapshot, saved.messages)) break :use null;
                 break :use saved;
             } else null;
             const prefix: session_checkpoint.MessagePrefix = if (previous) |saved| saved.messages else .{};
@@ -4201,9 +4275,9 @@ const AbiSession = struct {
         // text part, so that record is reserved as the two-part record it
         // becomes, as a Text Run's with context is.
         const preflight = if (context_reminder) |reminder|
-            try self.preflightRootParts(&.{ .{ .text = reminder }, .{ .text = invocation_record } })
+            try self.preflightRunParts(&.{ .{ .text = reminder }, .{ .text = invocation_record } })
         else
-            try self.preflightRootRecords(&.{invocation_record});
+            try self.preflightRunRecords(&.{invocation_record});
         var budget_controller = session_budget.Controller.init(
             allocator,
             self.budget_state.profile,
@@ -4340,8 +4414,8 @@ const AbiSession = struct {
         base_provider: core.api_provider.Provider,
     ) anyerror!SkillExecution {
         const preflight = switch (input) {
-            .text => |prompt| try self.preflightRootRecords(&.{prompt}),
-            .parts => |parts| try self.preflightRootParts(parts),
+            .text => |prompt| try self.preflightRunRecords(&.{prompt}),
+            .parts => |parts| try self.preflightRunParts(parts),
             .continue_history => continuation: {
                 var lease = try self.core_session.snapshotCommittedForRunMeasurement();
                 core.agent_session.checkContinuableHistory(lease.conversation) catch |err| {
@@ -4349,7 +4423,7 @@ const AbiSession = struct {
                     return err;
                 };
                 lease.deinit();
-                break :continuation try self.preflightRootRecords(&.{});
+                break :continuation try self.preflightRunRecords(&.{});
             },
         };
         var budget_controller = session_budget.Controller.init(
@@ -18979,4 +19053,44 @@ test "SKILL_STATE codes and skillOverrides settings name the same Skill visibili
         try std.testing.expectEqual(from_cli.userInvocable(), from_abi.userInvocable());
     }
     try std.testing.expect(skillVisibility(wire.SKILL_STATE_OFF + 1) == null);
+}
+
+test "active Run preflight and RunCheckpointMeasurer reserve pending image delivery trailers while keeping idle durable_usage_bytes exact" {
+    var fixture: AutoCompactFixture = undefined;
+    try fixture.init(.{});
+    defer fixture.deinit();
+    const parts = [_]core.message.UserContentPart{
+        .{ .text = "inspect" },
+        .{ .image = .{ .media_type = "image/png", .data = "AAAA" } },
+        .{ .image = .{ .media_type = "image/png", .data = "BBBB" } },
+    };
+    const parts_bytes = try session_checkpoint.encodedUserPartsMessageBytes(&parts);
+    const parts_trailer = try session_checkpoint.userPartsDeliveryTrailerBytes(&parts);
+    try std.testing.expectEqual(@as(u64, 5 + 4 * 2), parts_trailer);
+
+    const base_usage = (try fixture.session.measureDurableUsage()).total_bytes;
+    const idle_preflight = try fixture.session.preflightRootParts(&parts);
+    try std.testing.expectEqual(base_usage + parts_bytes, idle_preflight.projected_usage_bytes);
+    const run_preflight = try fixture.session.preflightRunParts(&parts);
+    try std.testing.expectEqual(base_usage + parts_bytes + parts_trailer, run_preflight.projected_usage_bytes);
+    try std.testing.expectEqual(base_usage, fixture.session.budget_state.durable_usage_bytes);
+
+    try fixture.session.core_session.appendIdleUserParts(&parts);
+    fixture.session.commitDurableReplacement(idle_preflight.projected_usage_bytes);
+    try std.testing.expectEqual(try fixture.exportedBytes(), fixture.session.budget_state.durable_usage_bytes);
+
+    const record_run_preflight = try fixture.session.preflightRunRecords(&.{"follow up"});
+    const follow_up_bytes = try session_checkpoint.encodedTextMessageBytes("follow up");
+    try std.testing.expectEqual(
+        idle_preflight.projected_usage_bytes + parts_trailer + follow_up_bytes,
+        record_run_preflight.projected_usage_bytes,
+    );
+    try std.testing.expectEqual(idle_preflight.projected_usage_bytes, fixture.session.budget_state.durable_usage_bytes);
+
+    var measurer = AbiSession.RunCheckpointMeasurer{ .facade = fixture.session, .run_id = 1 };
+    const exact_run = (try fixture.session.measureRunCheckpoint(1, &fixture.session.core_session.conversation)).total_bytes;
+    try std.testing.expectEqual(
+        exact_run + parts_trailer,
+        measurer.measurer().measure(&fixture.session.core_session.conversation).?,
+    );
 }

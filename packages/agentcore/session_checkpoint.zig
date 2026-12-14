@@ -51,7 +51,8 @@ const role_ext_flag: u8 = 0x80;
 const ext_flag_unknown_origin: u8 = 1 << 0;
 const ext_flag_extra_json: u8 = 1 << 1;
 const ext_flag_block_extras: u8 = 1 << 2;
-const ext_flags_mask: u8 = ext_flag_unknown_origin | ext_flag_extra_json | ext_flag_block_extras;
+const ext_flag_delivered_images: u8 = 1 << 3;
+const ext_flags_mask: u8 = ext_flag_unknown_origin | ext_flag_extra_json | ext_flag_block_extras | ext_flag_delivered_images;
 
 pub const Error = error{
     OutOfMemory,
@@ -242,6 +243,7 @@ pub const MessagePrefix = struct {
     bytes: u64 = 0,
     hasher: Sha256 = Sha256.init(.{}),
     has_message_extensions: bool = false,
+    delivered_images: u64 = 0,
 };
 
 pub const Increment = struct {
@@ -271,6 +273,7 @@ pub fn exportIncrement(snapshot: Snapshot, limits: Limits, prefix_sink: Sink, me
             .bytes = measured.message_bytes,
             .hasher = writer.hasher,
             .has_message_extensions = measured.has_message_extensions,
+            .delivered_images = deliveredImagesFingerprint(messages),
         },
         .report = .{ .generation = snapshot.checkpoint_generation, .total_bytes = measured.total_bytes, .chunk_count = writer.chunk_count, .digest = metadata_hash.finalResult() },
     };
@@ -320,6 +323,60 @@ pub fn encodedUserPartsMessageBytes(parts: []const message.UserContentPart) Erro
         }
     }
     return size;
+}
+
+pub const SINGLE_IMAGE_DELIVERY_TRAILER_BYTES: u64 = 1 + 4 + 4;
+
+pub fn userPartsDeliveryTrailerBytes(parts: []const message.UserContentPart) Error!u64 {
+    var images: u64 = 0;
+    for (parts) |part| {
+        if (part == .image) images = try checkedAdd(images, 1);
+    }
+    if (images == 0) return 0;
+    const indices = std.math.mul(u64, 4, images) catch return error.ResourceLimit;
+    return checkedAdd(5, indices);
+}
+
+pub fn pendingImageDeliveryBytes(conversation: *const Conversation) Error!u64 {
+    var total: u64 = 0;
+    for (conversation.activeMessages()) |item| {
+        total = try checkedAdd(total, try pendingMessageDeliveryBytes(item));
+    }
+    return total;
+}
+
+fn pendingMessageDeliveryBytes(item: message.Message) Error!u64 {
+    var already_delivered: u64 = 0;
+    var undelivered: u64 = 0;
+    for (item.blocks) |block| {
+        switch (block) {
+            .image => {
+                if (item.delivered) {
+                    already_delivered += 1;
+                } else {
+                    undelivered += 1;
+                }
+            },
+            .tool_result => |result| {
+                if (!isImageResult(result)) continue;
+                if (result.delivered) {
+                    already_delivered += 1;
+                } else {
+                    undelivered += 1;
+                }
+            },
+            else => {},
+        }
+    }
+    if (undelivered == 0) return 0;
+    const had_other_trailer = item.unknown_origin.len > 0 or
+        item.extra_json.len > 0 or
+        item.block_extras.len > 0;
+    var delta: u64 = 0;
+    if (!had_other_trailer and already_delivered == 0) delta = try checkedAdd(delta, 1);
+    if (already_delivered == 0) delta = try checkedAdd(delta, 4);
+    const indices = std.math.mul(u64, 4, undelivered) catch return error.ResourceLimit;
+    return checkedAdd(delta, indices);
 }
 
 pub fn decodeFromSource(
@@ -449,6 +506,7 @@ pub fn decodeFromSource(
                 .bytes = parsed.measurement.message_bytes,
                 .hasher = message_hasher,
                 .has_message_extensions = parsed.measurement.has_message_extensions,
+                .delivered_images = deliveredImagesFingerprint(conversation.messages.items),
             },
             .inactive_bytes = inactive_bytes,
             .digest = actual_digest,
@@ -582,7 +640,44 @@ fn boundedSection(bytes: []const u8, limits: Limits) Error!u64 {
 fn messageNeedsTrailer(item: message.Message) bool {
     return item.unknown_origin.len > 0 or
         item.extra_json.len > 0 or
-        item.block_extras.len > 0;
+        item.block_extras.len > 0 or
+        deliveredImageCount(item) != 0;
+}
+
+fn isImageResult(result: message.ToolResult) bool {
+    return core.json.extractImageResult(result.content) != null;
+}
+
+fn isDeliveredImage(item: message.Message, block: message.Block) bool {
+    return switch (block) {
+        .image => item.delivered,
+        .tool_result => |result| result.delivered and isImageResult(result),
+        else => false,
+    };
+}
+
+fn deliveredImageCount(item: message.Message) usize {
+    var count: usize = 0;
+    for (item.blocks) |block| count += @intFromBool(isDeliveredImage(item, block));
+    return count;
+}
+
+pub fn deliveredImagesFingerprint(messages: []const message.Message) u64 {
+    var hasher = std.hash.Wyhash.init(0);
+    var any = false;
+    for (messages, 0..) |item, message_index| for (item.blocks, 0..) |block, block_index| {
+        if (!isDeliveredImage(item, block)) continue;
+        any = true;
+        hasher.update(std.mem.asBytes(&@as(u64, message_index)));
+        hasher.update(std.mem.asBytes(&@as(u64, block_index)));
+    };
+    return if (any) hasher.final() | 1 else 0;
+}
+
+pub fn prefixDeliveryCurrent(snapshot: Snapshot, saved: MessagePrefix) bool {
+    const messages = snapshotMessages(snapshot);
+    if (saved.count > messages.len) return false;
+    return saved.delivered_images == deliveredImagesFingerprint(messages[0..saved.count]);
 }
 
 fn messageHasExtensions(item: message.Message) bool {
@@ -668,6 +763,8 @@ fn measureMessage(item: message.Message, limits: Limits) Error!u64 {
                 size = try addEncodedString(size, be.extra_json, limits);
             }
         }
+        const delivered = deliveredImageCount(item);
+        if (delivered != 0) size = try checkedAdd(size, 4 + 4 * @as(u64, delivered));
     }
     return size;
 }
@@ -1049,6 +1146,8 @@ fn writeMessage(writer: *Writer, item: message.Message) Error!void {
         if (item.unknown_origin.len > 0) ext_flags |= ext_flag_unknown_origin;
         if (item.extra_json.len > 0) ext_flags |= ext_flag_extra_json;
         if (item.block_extras.len > 0) ext_flags |= ext_flag_block_extras;
+        const delivered = deliveredImageCount(item);
+        if (delivered != 0) ext_flags |= ext_flag_delivered_images;
         try writeInt(writer, u8, ext_flags);
         if (item.unknown_origin.len > 0) try writeString(writer, item.unknown_origin);
         if (item.extra_json.len > 0) try writeString(writer, item.extra_json);
@@ -1057,6 +1156,12 @@ fn writeMessage(writer: *Writer, item: message.Message) Error!void {
             for (item.block_extras) |be| {
                 try writeInt(writer, u32, @intCast(be.block_index));
                 try writeString(writer, be.extra_json);
+            }
+        }
+        if (delivered != 0) {
+            try writeInt(writer, u32, @intCast(delivered));
+            for (item.blocks, 0..) |block, index| {
+                if (isDeliveredImage(item, block)) try writeInt(writer, u32, @intCast(index));
             }
         }
     }
@@ -1168,6 +1273,7 @@ fn readMessage(
     var extra_json: []const u8 = "";
     errdefer if (extra_json.len > 0) allocator.free(extra_json);
     var block_extras: []const message.BlockExtra = &.{};
+    var delivered = false;
     errdefer if (block_extras.len > 0) {
         for (block_extras) |be| allocator.free(be.extra_json);
         allocator.free(block_extras);
@@ -1215,6 +1321,7 @@ fn readMessage(
             }
             block_extras = list;
         }
+        if ((ext_flags & ext_flag_delivered_images) != 0) delivered = try readDeliveredImages(reader, blocks, messages_end);
     }
     return .{
         .role = role,
@@ -1223,7 +1330,34 @@ fn readMessage(
         .blocks = blocks,
         .extra_json = extra_json,
         .block_extras = block_extras,
+        .delivered = delivered,
     };
+}
+
+fn readDeliveredImages(reader: *Reader, blocks: []message.Block, messages_end: u64) Error!bool {
+    const count = try readInt(reader, u32, messages_end);
+    if (count == 0 or count > blocks.len) return error.Corrupt;
+    var images_listed: usize = 0;
+    var previous: ?u32 = null;
+    for (0..count) |_| {
+        const index = try readInt(reader, u32, messages_end);
+        if (index >= blocks.len) return error.Corrupt;
+        if (previous) |prior| if (index <= prior) return error.Corrupt;
+        previous = index;
+        switch (blocks[index]) {
+            .image => images_listed += 1,
+            .tool_result => |*result| {
+                if (!isImageResult(result.*)) return error.Corrupt;
+                result.delivered = true;
+            },
+            else => return error.Corrupt,
+        }
+    }
+    if (images_listed == 0) return false;
+    var images: usize = 0;
+    for (blocks) |block| images += @intFromBool(block == .image);
+    if (images_listed != images) return error.Corrupt;
+    return true;
 }
 
 fn writeString(writer: *Writer, bytes: []const u8) Error!void {
@@ -2315,4 +2449,211 @@ test "checkpoint preserves message extensions across full and incremental export
     h.final(&digest);
     @memcpy(tampered[tampered.len - DIGEST_BYTES ..], &digest);
     try std.testing.expectError(error.Corrupt, decodeFixture(a, tampered));
+}
+
+const DELIVERY_TEST_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+const DELIVERY_TEST_RESULT = "{\"type\":\"image\",\"media_type\":\"image/png\",\"data\":\"" ++ DELIVERY_TEST_PNG ++ "\"}";
+
+fn appendDeliveryFixture(conversation: *Conversation, image_delivered: bool, text_delivered: bool) !void {
+    const a = conversation.allocator;
+    var prompt = [_]message.Block{.{ .text = "look" }};
+    try conversation.append(try (message.Message{ .role = .user, .blocks = &prompt, .delivered = text_delivered }).dupe(a));
+    var use = [_]message.Block{
+        .{ .tool_use = .{ .id = "t1", .name = "Read", .input = "{}" } },
+        .{ .tool_use = .{ .id = "t2", .name = "Read", .input = "{}" } },
+    };
+    try conversation.append(try (message.Message{ .role = .assistant, .blocks = &use, .delivered = text_delivered }).dupe(a));
+    var results = [_]message.Block{
+        .{ .tool_result = .{ .tool_use_id = "t1", .content = DELIVERY_TEST_RESULT, .delivered = image_delivered } },
+        .{ .tool_result = .{ .tool_use_id = "t2", .content = "plain text", .delivered = text_delivered } },
+    };
+    try conversation.append(try (message.Message{ .role = .user, .blocks = &results, .delivered = image_delivered }).dupe(a));
+    var picture = [_]message.Block{
+        .{ .text = "and this" },
+        .{ .image = .{ .media_type = "image/png", .data = DELIVERY_TEST_PNG } },
+    };
+    try conversation.append(try (message.Message{ .role = .user, .blocks = &picture, .delivered = image_delivered }).dupe(a));
+    var later = [_]message.Block{.{ .image = .{ .media_type = "image/png", .data = DELIVERY_TEST_PNG } }};
+    try conversation.append(try (message.Message{ .role = .user, .blocks = &later }).dupe(a));
+}
+
+fn deliverySnapshot(conversation: *Conversation) Snapshot {
+    return .{
+        .session_id = core.session_id.gen(),
+        .checkpoint_generation = 1,
+        .last_run_id = 1,
+        .last_compact_id = 0,
+        .terminal_id = 1,
+        .terminal_kind = .run,
+        .model = "delivery-model",
+        .conversation = conversation,
+        .conversation_mode = .full,
+    };
+}
+
+test "a checkpoint without a delivered image is byte for byte the one written before image delivery was persisted" {
+    const a = std.testing.allocator;
+    const limits: Limits = .{ .hard_bytes = 4 * 1024 * 1024 };
+    var flagged = Conversation.init(a);
+    defer flagged.deinit();
+    try appendDeliveryFixture(&flagged, false, true);
+    var cleared = Conversation.init(a);
+    defer cleared.deinit();
+    try appendDeliveryFixture(&cleared, false, false);
+    const flagged_snapshot = deliverySnapshot(&flagged);
+    var cleared_snapshot = deliverySnapshot(&cleared);
+    cleared_snapshot.session_id = flagged_snapshot.session_id;
+    var flagged_sink: TestSink = .{ .allocator = a };
+    defer flagged_sink.deinit();
+    var cleared_sink: TestSink = .{ .allocator = a };
+    defer cleared_sink.deinit();
+    _ = try exportToSink(flagged_snapshot, limits, .{ .ctx = &flagged_sink, .write_fn = TestSink.write });
+    _ = try exportToSink(cleared_snapshot, limits, .{ .ctx = &cleared_sink, .write_fn = TestSink.write });
+    try std.testing.expectEqual(CHECKPOINT_COMPATIBILITY_MARKER, getInt(flagged_sink.bytes.items[0..HEADER_BYTES], 20, u32));
+    try std.testing.expectEqualSlices(u8, cleared_sink.bytes.items, flagged_sink.bytes.items);
+    try std.testing.expectEqual(@as(u64, 0), deliveredImagesFingerprint(flagged.messages.items));
+}
+
+test "delivered images survive full and incremental export, and a prefix whose delivery changed is not reused" {
+    const a = std.testing.allocator;
+    const limits: Limits = .{ .hard_bytes = 4 * 1024 * 1024 };
+    var conversation = Conversation.init(a);
+    defer conversation.deinit();
+    try appendDeliveryFixture(&conversation, true, true);
+    const snapshot = deliverySnapshot(&conversation);
+
+    var full_sink: TestSink = .{ .allocator = a };
+    defer full_sink.deinit();
+    _ = try exportToSink(snapshot, limits, .{ .ctx = &full_sink, .write_fn = TestSink.write });
+    try std.testing.expectEqual(MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER, getInt(full_sink.bytes.items[0..HEADER_BYTES], 20, u32));
+    var decoded = try decodeFixture(a, full_sink.bytes.items);
+    defer decoded.deinit();
+    const items = decoded.conversation.messages.items;
+    try std.testing.expect(items[2].blocks[0].tool_result.delivered);
+    try std.testing.expect(!items[2].blocks[1].tool_result.delivered);
+    try std.testing.expect(items[3].delivered);
+    try std.testing.expect(!items[4].delivered);
+    try std.testing.expect(!items[0].delivered and !items[1].delivered);
+    try std.testing.expect(representableEqual(conversation.messages.items, items));
+
+    var fresh = Conversation.init(a);
+    defer fresh.deinit();
+    try appendDeliveryFixture(&fresh, false, false);
+    var fresh_snapshot = deliverySnapshot(&fresh);
+    var meta_sink: TestSink = .{ .allocator = a };
+    defer meta_sink.deinit();
+    var log_sink: TestSink = .{ .allocator = a };
+    defer log_sink.deinit();
+    const base = try exportIncrement(fresh_snapshot, limits, .{ .ctx = &meta_sink, .write_fn = TestSink.write }, .{ .ctx = &log_sink, .write_fn = TestSink.write }, .{});
+    try std.testing.expectEqual(CHECKPOINT_COMPATIBILITY_MARKER, getInt(meta_sink.bytes.items[0..HEADER_BYTES], 20, u32));
+    try std.testing.expect(prefixDeliveryCurrent(fresh_snapshot, base.messages));
+    fresh.markDelivered(.{ .image_placeholder_ids = &.{} });
+    try std.testing.expect(!prefixDeliveryCurrent(fresh_snapshot, base.messages));
+
+    fresh_snapshot.checkpoint_generation += 1;
+    meta_sink.bytes.clearRetainingCapacity();
+    log_sink.bytes.clearRetainingCapacity();
+    const next = try exportIncrement(fresh_snapshot, limits, .{ .ctx = &meta_sink, .write_fn = TestSink.write }, .{ .ctx = &log_sink, .write_fn = TestSink.write }, .{});
+    try std.testing.expectEqual(MESSAGE_EXTENSIONS_COMPATIBILITY_MARKER, getInt(meta_sink.bytes.items[0..HEADER_BYTES], 20, u32));
+    try std.testing.expect(prefixDeliveryCurrent(fresh_snapshot, next.messages));
+    try meta_sink.bytes.appendSlice(a, log_sink.bytes.items);
+    try meta_sink.bytes.appendSlice(a, &next.report.digest);
+    var decoded_increment = try decodeFixture(a, meta_sink.bytes.items);
+    defer decoded_increment.deinit();
+    const restored = decoded_increment.conversation.messages.items;
+    try std.testing.expect(restored[2].blocks[0].tool_result.delivered);
+    try std.testing.expect(restored[3].delivered and restored[4].delivered);
+    try std.testing.expectEqual(next.messages.delivered_images, decoded_increment.saved.?.messages.delivered_images);
+}
+
+test "pendingImageDeliveryBytes and userPartsDeliveryTrailerBytes match exact markDelivered checkpoint growth" {
+    const a = std.testing.allocator;
+    const limits: Limits = .{ .hard_bytes = 4 * 1024 * 1024 };
+
+    try std.testing.expectEqual(@as(u64, 0), try userPartsDeliveryTrailerBytes(&.{.{ .text = "only text" }}));
+    try std.testing.expectEqual(
+        SINGLE_IMAGE_DELIVERY_TRAILER_BYTES,
+        try userPartsDeliveryTrailerBytes(&.{
+            .{ .text = "one" },
+            .{ .image = .{ .media_type = "image/png", .data = "AAAA" } },
+        }),
+    );
+    try std.testing.expectEqual(
+        @as(u64, 5 + 4 * 3),
+        try userPartsDeliveryTrailerBytes(&.{
+            .{ .image = .{ .media_type = "image/png", .data = "AAAA" } },
+            .{ .text = "mid" },
+            .{ .image = .{ .media_type = "image/png", .data = "BBBB" } },
+            .{ .image = .{ .media_type = "image/png", .data = "CCCC" } },
+        }),
+    );
+
+    var conv = Conversation.init(a);
+    defer conv.deinit();
+    const img_json = "{\"type\":\"image\",\"media_type\":\"image/png\",\"data\":\"AAAA\"}";
+    const img_json_2 = "{\"type\":\"image\",\"media_type\":\"image/png\",\"data\":\"BBBB\"}";
+
+    try conv.appendUserParts(&.{
+        .{ .text = "archived" },
+        .{ .image = .{ .media_type = "image/png", .data = "AAAA" } },
+    });
+    conv.compact_boundary = 1;
+
+    try conv.appendUserParts(&.{
+        .{ .text = "plain multi" },
+        .{ .image = .{ .media_type = "image/png", .data = "AAAA" } },
+        .{ .image = .{ .media_type = "image/png", .data = "BBBB" } },
+    });
+
+    try conv.appendUserParts(&.{
+        .{ .text = "already delivered" },
+        .{ .image = .{ .media_type = "image/png", .data = "AAAA" } },
+    });
+    conv.messages.items[conv.messages.items.len - 1].delivered = true;
+
+    try conv.appendUserParts(&.{
+        .{ .text = "has extra_json" },
+        .{ .image = .{ .media_type = "image/png", .data = "AAAA" } },
+    });
+    conv.messages.items[conv.messages.items.len - 1].extra_json = try a.dupe(u8, "{\"k\":1}");
+
+    const tool_blocks = try a.alloc(message.Block, 3);
+    tool_blocks[0] = .{ .tool_result = .{
+        .tool_use_id = try a.dupe(u8, "tu_1"),
+        .content = try a.dupe(u8, img_json),
+        .is_error = false,
+        .delivered = true,
+    } };
+    tool_blocks[1] = .{ .tool_result = .{
+        .tool_use_id = try a.dupe(u8, "tu_2"),
+        .content = try a.dupe(u8, img_json_2),
+        .is_error = false,
+        .delivered = false,
+    } };
+    tool_blocks[2] = .{ .tool_result = .{
+        .tool_use_id = try a.dupe(u8, "tu_3"),
+        .content = try a.dupe(u8, "plain text"),
+        .is_error = false,
+        .delivered = false,
+    } };
+    try conv.messages.append(a, .{ .role = .user, .blocks = tool_blocks });
+
+    const expected_pending: u64 = (5 + 4 * 2) + 0 + (4 + 4 * 1) + (4 * 1);
+    try std.testing.expectEqual(expected_pending, try pendingImageDeliveryBytes(&conv));
+
+    const snapshot = Snapshot{
+        .session_id = SessionId.fromSlice("0123456789abcdef01234567").?,
+        .checkpoint_generation = 1,
+        .last_run_id = 1,
+        .last_compact_id = 0,
+        .terminal_kind = .run,
+        .terminal_id = 1,
+        .model = "claude-sonnet-4-20250514",
+        .conversation = &conv,
+    };
+    const before = try measureSnapshot(snapshot, limits);
+    conv.markDelivered(.{ .image_placeholder_ids = &.{} });
+    const after = try measureSnapshot(snapshot, limits);
+    try std.testing.expectEqual(expected_pending, after.total_bytes - before.total_bytes);
+    try std.testing.expectEqual(@as(u64, 0), try pendingImageDeliveryBytes(&conv));
 }

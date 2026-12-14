@@ -2150,6 +2150,54 @@ stood; a Host must not infer which by parsing the diagnostic. A message at the
 compact boundary can be rewound: the summary stays its preceding context, as
 in every request since the compaction.
 
+### A rejected image
+
+A provider can refuse a request because of an image in it (#1453). Neither
+control above helps then: `rollback_for_retry` keeps a tool result that holds
+the image, and `rewind_to_user_message` cannot name a tool result and drops
+everything after the message it rewinds to. AgentCore therefore removes the
+image itself when all of these hold: the provider answered HTTP 400, its error
+body mentions `image` (in any case), and the request carried at least one image
+no earlier accepted request had carried, a tool result image (a built-in `Read`
+of a picture) or an image part of the Run's input (`RUN_INPUT_PART_IMAGE`).
+
+Which image failed cannot be told, so every such image is replaced with a text
+record that quotes the provider's message (at most about 200 bytes). An image
+an earlier accepted request carried stays, and so do tool calls, their results'
+pairing and the rest of the history. The text is written once and never
+changes, so the cached prefix stays stable from there on. Like any other
+history change it is re-measured into `describe`'s `budget`, held by a
+checkpoint exported afterwards and written to a persisted transcript, so a
+restored Session sends the text as well.
+
+Which images an accepted request carried is durable too, so a restored Session
+never mistakes one of them for an unseen image. A checkpoint message that holds
+a delivered image (a user image of a delivered message, or a delivered image
+tool result) lists those blocks in its message trailer under compatibility
+marker 11; a restored Session, and the transcript it writes when it binds one,
+marks exactly those images delivered. A checkpoint with no delivered image
+keeps its marker 8, 9 or 10 bytes unchanged. A library that predates this
+refuses a checkpoint carrying the list instead of restoring it without it:
+AgentCore 0.22.0 rejects the unknown trailer flag with
+`STATUS_CHECKPOINT_CORRUPT`, and 0.21 and older reject marker 11 with
+`STATUS_CHECKPOINT_INCOMPATIBLE`. An incremental export does
+not reuse a saved message prefix whose image delivery changed since it was
+written.
+
+- When only tool result images were replaced, the request is sent again once in
+  the same Run. The model reads that it never saw the picture and continues.
+  If that request is refused too, the Run ends with `STOP_API_ERROR` as before.
+- When an image of the Run's input was among them, nothing is sent again: the
+  Run ends with `STOP_API_ERROR`, and its `model_error` keeps the category,
+  status and other fields of the 400 with the `message`
+  `The provider rejected an image (<provider message>). It has been removed
+  from this session; send your message again to continue.` The next Run of the
+  Session no longer carries the image.
+
+A 400 whose body does not mention an image, or one for a request that carried
+no image without an accepted request behind it, is reported as before and
+changes nothing.
+
 Support is discovered through Revision 32 itself (the slot is mandatory).
 
 ### Active-Run intent/result journal

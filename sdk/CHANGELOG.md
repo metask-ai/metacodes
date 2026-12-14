@@ -28,11 +28,14 @@ empty `### Migration`.
 
 ### Fixed
 
-- When the provider rejects a request with HTTP 400 and a message about an
-  image, the Run still ends with `STOP_API_ERROR`, and the images in the
-  active history that no accepted request had carried are replaced with a
-  short text notice, so a later text-only Run in the same Session no longer
-  fails on the same image (#1453).
+- Provider HTTP 400 rejections naming an image no longer break every following
+  Run of the Session: undelivered tool-result images (retried once in the same
+  Run) and undelivered `RUN_INPUT_PART_IMAGE` inputs (ending with
+  `STOP_API_ERROR` and a `model_error` noting removal) are replaced with fixed
+  text stubs quoting the provider's message while previously accepted images
+  stay intact, persisted in both transcripts and marker-11 checkpoints
+  (`ext_flag_delivered_images`), and reserved in Run durable-budget accounting
+  (#1453).
 
 ### Migration
 
@@ -40,6 +43,7 @@ empty `### Migration`.
   gains one slot at offset 40. Job listing decoders must accept the new `teamwork`
   object on changed listings. Wait for the interview to return before
   destroying the Session.
+
 ### Changed
 
 - `defer_mcp_tools` decides residency by size: the selected MCP tools stay in

@@ -230,6 +230,7 @@ pub const Capture = struct {
     /// The credential of the latest request, to recognize it in what comes back.
     credential: ?SecretPrint = null,
     sends: SendLog = .{},
+    image_rejected: bool = false,
 
     /// The Run's failure into `out`; `unknownFailure` when none was recorded.
     pub fn finish(self: *const Capture, out: *Detail) void {
@@ -239,6 +240,7 @@ pub const Capture = struct {
 
     fn fresh(self: *Capture) *Detail {
         self.has_failure = true;
+        self.image_rejected = false;
         self.failure = .{};
         return &self.failure;
     }
@@ -336,6 +338,7 @@ pub fn noteHttpFailure(status: u16, body: []const u8) void {
     const parsed = parseErrorPayload(&scratch, body);
     capture.sends.noteCode(parsed, secret);
     const detail = capture.fresh();
+    capture.image_rejected = error_class.isImageRejection(status, body);
     capture.withHead(detail);
     detail.http_status = status;
     detail.retry_after_ms = capture.head.retry_after_ms;
@@ -361,6 +364,18 @@ pub fn failureRejectsImage() bool {
     const capture = active orelse return false;
     if (!capture.has_failure or capture.failure.http_status != 400) return false;
     return error_class.isImageRejected(capture.failure.message.slice());
+}
+
+pub fn rejectedImageMessage() ?[]const u8 {
+    const capture = active orelse return null;
+    if (!capture.has_failure or !capture.image_rejected) return null;
+    return capture.failure.message.slice();
+}
+
+pub fn restateFailureMessage(message: []const u8) void {
+    const capture = active orelse return;
+    if (!capture.has_failure) return;
+    capture.failure.message.set(message, capture.credential);
 }
 
 /// The failure just recorded said in its body, not in `Retry-After`, how long
@@ -1079,6 +1094,29 @@ test "writes outside a Scope are no-ops and a nested Scope restores the outer on
     try testing.expectEqualStrings("outer", outer.failure.message.slice());
     clearFailure();
     try testing.expect(!outer.has_failure);
+}
+
+test "a 400 that names an image offers its message for restatement until a later failure or acceptance replaces it" {
+    var capture = Capture{};
+    const scope = Scope.enter(&capture);
+    defer scope.exit();
+    try testing.expectEqual(@as(?[]const u8, null), rejectedImageMessage());
+    noteResponseHead(400, null, null, "");
+    noteHttpFailure(400, "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Bad image data\"}}");
+    try testing.expectEqualStrings("Bad image data", rejectedImageMessage().?);
+    restateFailureMessage("The image was removed.");
+    const detail = finishFor(&capture);
+    try testing.expectEqualStrings("The image was removed.", detail.view().message);
+    try testing.expectEqual(@as(?u16, 400), detail.view().http_status);
+    try testing.expectEqual(Category.invalid_request, detail.view().category);
+
+    noteHttpFailure(400, "{\"error\":{\"message\":\"nope\"}}");
+    try testing.expectEqual(@as(?[]const u8, null), rejectedImageMessage());
+    noteHttpFailure(400, "{\"error\":{\"message\":\"image too big\"}}");
+    clearFailure();
+    try testing.expectEqual(@as(?[]const u8, null), rejectedImageMessage());
+    noteHttpFailure(500, "{\"error\":{\"message\":\"image service down\"}}");
+    try testing.expectEqual(@as(?[]const u8, null), rejectedImageMessage());
 }
 
 fn httpDetail(status: u16, retry_after: ?u64, body: []const u8) Detail {

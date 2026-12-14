@@ -1103,7 +1103,15 @@ pub const ToolEnvironment = struct {
             },
         };
         const durable_bytes: u64 = if (inline_image) outcome.ok.rawBytes() else payload_bytes;
-        const durable_delta = checkedAdd(durable_bytes, 32) catch
+        const has_image_trailer = inline_image or switch (outcome) {
+            .host_failed, .host_rejected => |maybe| if (maybe) |bytes|
+                core.json.extractImageResult(bytes) != null
+            else
+                false,
+            else => false,
+        };
+        const durable_overhead: u64 = 32 + if (has_image_trailer) checkpoint.SINGLE_IMAGE_DELIVERY_TRAILER_BYTES else 0;
+        const durable_delta = checkedAdd(durable_bytes, durable_overhead) catch
             std.math.maxInt(u64);
         reservation.settle(self.scope, payload_bytes, durable_delta) catch {
             outcome.deinit(tool_ctx.allocator);
@@ -1699,7 +1707,11 @@ fn measureApiResponse(response: core.api_provider.ApiResponse) Error!MeasuredPay
         payload = try checkedAdd(payload, tool.id.len);
         payload = try checkedAdd(payload, tool.name.len);
         payload = try checkedAdd(payload, tool.input.len);
-        durable = try checkedAdd(durable, tool.id.len + tool.name.len + tool.input.len + 48);
+        var tool_durable = try checkedAdd(tool.id.len, tool.name.len);
+        tool_durable = try checkedAdd(tool_durable, tool.input.len);
+        tool_durable = try checkedAdd(tool_durable, 30);
+        tool_durable = try checkedAdd(tool_durable, try checkedAdd(tool.id.len, 18));
+        durable = try checkedAdd(durable, tool_durable);
     }
     return .{ .payload = payload, .durable = durable };
 }
@@ -3169,4 +3181,119 @@ test "issue #430: the budgeted Provider reports the real model window and passes
     );
     try std.testing.expectEqual(Outcome.none, controller.outcome());
     try std.testing.expectEqual(@as(u64, 0), controller.reservedBytes());
+}
+
+test "ToolEnvironment charges image delivery trailer bytes and measureApiResponse reserves paired tool_use_id bytes" {
+    const a = std.testing.allocator;
+    const image_json = "{\"type\":\"image\",\"media_type\":\"image/png\",\"data\":\"AAAA\"}";
+    const ImageDispatcher = struct {
+        payload: []const u8,
+
+        fn dispatch(
+            raw: *const anyopaque,
+            tool_ctx: *const core.tool_context.ToolContext,
+            _: []const u8,
+            _: []const u8,
+        ) anyerror!core.tools.ToolDispatchOutcome {
+            const self: *const @This() = @ptrCast(@alignCast(raw));
+            return .{ .ok = .{ .@"inline" = .{ .bytes = try tool_ctx.allocator.dupe(u8, self.payload) } } };
+        }
+
+        fn metadata(_: *const anyopaque, _: []const u8) ?core.tools.ToolMeta {
+            return .{
+                .kind = .builtin,
+                .category = .read,
+                .replay = .read_only,
+                .prefetch_safe = true,
+            };
+        }
+
+        fn nameAt(_: *const anyopaque, _: usize) ?[]const u8 {
+            return null;
+        }
+    };
+
+    var profile = Profile{
+        .hard_bytes = 32 * 1024,
+        .soft_bytes = 24 * 1024,
+        .input_cap_bytes = 4 * 1024,
+        .provider_request_cap_bytes = 8 * 1024,
+        .provider_result_cap_bytes = 4 * 1024,
+        .tool_result_cap_bytes = 8 * 1024,
+        .mcp_result_cap_bytes = 4 * 1024,
+        .audit_reserve_bytes = 1,
+        .terminal_reserve_bytes = 94,
+    };
+    const exact_charge: u64 = image_json.len + 32 + checkpoint.SINGLE_IMAGE_DELIVERY_TRAILER_BYTES + profile.audit_reserve_bytes;
+    const tool_ctx = core.tool_context.ToolContext{ .allocator = a };
+    var base = ImageDispatcher{ .payload = image_json };
+    const surface = core.agent_session.RunToolSurface{
+        .definitions = &.{},
+        .dispatcher = .{
+            .ctx = &base,
+            .dispatchFn = ImageDispatcher.dispatch,
+            .metadataFn = ImageDispatcher.metadata,
+            .nameAtFn = ImageDispatcher.nameAt,
+        },
+    };
+
+    {
+        var controller = projectedController(profile, 1000);
+        var env = ToolEnvironment{ .controller = &controller, .base = surface };
+        var out = try env.surface().dispatcher.dispatch(&tool_ctx, "Read", "{}");
+        defer out.deinit(a);
+        try std.testing.expect(out == .ok);
+        try std.testing.expectEqual(@as(u64, 1000) + exact_charge, controller.estimatedUsage());
+        try std.testing.expectEqual(Outcome.none, controller.outcome());
+    }
+
+    {
+        const initial: u64 = 1000;
+        profile.hard_bytes = initial + exact_charge + profile.terminal_reserve_bytes - 1;
+        profile.soft_bytes = profile.hard_bytes - 1;
+        profile.tool_result_cap_bytes = core.result_projection.IMAGE_RESULT_BUDGET_BYTES;
+        profile.provider_request_cap_bytes = 4 * 1024;
+        profile.provider_result_cap_bytes = 256;
+        profile.input_cap_bytes = 256;
+        profile.mcp_result_cap_bytes = 256;
+        const big_b64 = try a.alloc(u8, 8000);
+        defer a.free(big_b64);
+        @memset(big_b64, 'A');
+        const big_json = try std.fmt.allocPrint(a, "{{\"type\":\"image\",\"media_type\":\"image/png\",\"data\":\"{s}\"}}", .{big_b64});
+        defer a.free(big_json);
+        const big_charge: u64 = big_json.len + 32 + checkpoint.SINGLE_IMAGE_DELIVERY_TRAILER_BYTES + profile.audit_reserve_bytes;
+        profile.hard_bytes = initial + big_charge + profile.terminal_reserve_bytes - 1;
+        profile.soft_bytes = profile.hard_bytes - 1;
+        var big_base = ImageDispatcher{ .payload = big_json };
+        const big_surface = core.agent_session.RunToolSurface{
+            .definitions = &.{},
+            .dispatcher = .{
+                .ctx = &big_base,
+                .dispatchFn = ImageDispatcher.dispatch,
+                .metadataFn = ImageDispatcher.metadata,
+                .nameAtFn = ImageDispatcher.nameAt,
+            },
+        };
+        var controller = projectedController(profile, initial);
+        var env = ToolEnvironment{ .controller = &controller, .base = big_surface };
+        var out = try env.surface().dispatcher.dispatch(&tool_ctx, "Read", "{}");
+        defer out.deinit(a);
+        try std.testing.expectEqual(Outcome.resource_limit, controller.outcome());
+        try std.testing.expectEqualStrings(RESOURCE_LIMIT_MARKER, out.host_failed.?);
+    }
+
+    const long_id = "toolu_0123456789abcdef0123456789abcdef";
+    const api_measured = try measureApiResponse(.{
+        .content = "",
+        .tool_calls = &.{.{ .id = long_id, .name = "Read", .input = "{}" }},
+    });
+    const stream_measured = try measureStreamEvent(.{
+        .tool_use_start = .{
+            .id = @constCast(long_id),
+            .name = @constCast("Read"),
+            .input_json = @constCast("{}"),
+        },
+    });
+    try std.testing.expectEqual(stream_measured.payload, api_measured.payload);
+    try std.testing.expectEqual(stream_measured.durable + 14, api_measured.durable);
 }

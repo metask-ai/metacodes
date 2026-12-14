@@ -98,6 +98,7 @@ pub const MockServer = struct {
     cassette_status_lines: ?[]const []const u8 = null,
     /// cassette 当前轮游标(serveLoop 递增)。
     cassette_pos: usize = 0,
+    reject_request: ?RejectRule = null,
     /// 流中期截断:该 0-based 响应序号只发一半 SSE body 就断连(模拟正文流
     /// 中断,与 flaky 的建连期断相互独立)。null = 不截断。
     midstream_cut_index: ?usize = null,
@@ -242,6 +243,19 @@ pub const MockServer = struct {
             return error.InvalidCassette;
         const self = try startCassette(bodies, 0);
         self.cassette_status_lines = status_lines;
+        return self;
+    }
+
+    pub const RejectRule = struct {
+        needle: []const u8,
+        status_line: []const u8,
+        body: []const u8,
+    };
+
+    pub fn startCassetteRejecting(bodies: []const []const u8, rule: RejectRule) !*MockServer {
+        if (rule.needle.len == 0) return error.InvalidRejectRule;
+        const self = try startCassette(bodies, 0);
+        self.reject_request = rule;
         return self;
     }
 
@@ -543,6 +557,15 @@ pub const MockServer = struct {
             const total = readRequest(conn, buf);
             self.captureRequest(buf[0..total]);
             self.current_response_gzip = self.gzip_unasked or (self.gzip_when_accepted and offersGzip(buf[0..total]));
+            if (self.reject_request) |rule| {
+                if (std.mem.indexOf(u8, buf[0..total], rule.needle) != null) {
+                    self.cassette_pos -= 1;
+                    self.body = rule.body;
+                    self.status_line = rule.status_line;
+                } else if (self.cassette_status_lines == null) {
+                    self.status_line = "HTTP/1.1 200 OK";
+                }
+            }
             std.heap.page_allocator.free(buf);
 
             if (self.gate_response_index.load(.acquire) == response_index) {
