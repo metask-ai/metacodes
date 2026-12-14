@@ -113,7 +113,7 @@ const provider_selection_mod = @import("metacodes-internal").provider.selection;
 const provider_ids_mod = @import("metacodes-internal").provider.ids;
 const provider_credential_mod = @import("metacodes-internal").provider.credential;
 const provider_config_doc = @import("metacodes-internal").provider.config_doc;
-const model_picker_mod = @import("model_picker.zig");
+const model_listing_mod = @import("model_listing.zig");
 const route_strings_mod = @import("app/route_strings.zig");
 pub const route_state_mod = @import("app/route_state.zig");
 pub const metask_session_list_mod = @import("app/metask_session_list.zig");
@@ -523,9 +523,7 @@ pub const App = struct {
     command_name: []const u8 = "",
     command_line_base_url: ?[]u8 = null,
     handed_key: ?HandedKey = null,
-    /// Cross-UI picker state. Present whether or not it is on screen, so a
-    /// reopened picker does not have to refetch the catalog.
-    model_picker: model_picker_mod.Picker = undefined,
+    model_listing: ModelListing = .{},
     /// `/login` sign-ins cancelled with Esc while their thread was still in a
     /// request it cannot abandon (the first device-code POST). The dialog
     /// closes at once; the thread is joined once it settles (`reapLoginWorkers`)
@@ -923,7 +921,6 @@ pub const App = struct {
             .oauth_session_provider = if (login != null) provider_ids_mod.Slug.lit("metask") else null,
             .api_key = api_key,
             .api_key_catalog = api_keys_mod.Catalog.init(allocator),
-            .model_picker = model_picker_mod.Picker.init(allocator),
             .route_strings = route_strings_mod.RouteStrings.init(allocator),
             .route_state = options.route_state,
             .unchosen_local_providers = options.unchosen_local_providers,
@@ -1921,7 +1918,7 @@ pub const App = struct {
         binding: provider_binding_mod.RuntimeBinding,
         oauth: ?provider_credential_mod.StoredEntry,
         stored: ?provider_credential_mod.StoredEntry,
-    ) model_picker_mod.ProviderNote.Origin {
+    ) model_listing_mod.ProviderNote.Origin {
         if (oauth) |entry| if (binding.secret.ptr == entry.secret.ptr) return .signed_in;
         if (stored) |entry| if (binding.secret.ptr == entry.secret.ptr) return .saved_key;
         return switch (bindingOrigin(host, binding, null, null)) {
@@ -2058,7 +2055,7 @@ pub const App = struct {
             @import("metacodes-internal").util.log.warn("catalog", "child catalog snapshot refresh failed: {s}", .{@errorName(err)});
         };
         // A picker kept open lists the new inventory.
-        app.refreshModelPicker() catch app.model_picker.markFailed();
+        app.refreshModelListing() catch {};
         if (sign_in.effort) |effort| app.setReasoningEffort(effort) catch |err| {
             @import("metacodes-internal").util.log.warn("provider", "reasoning effort {s} not applied: {s}", .{ effort.name(), @errorName(err) });
         } else app.clearReasoningEffort();
@@ -2204,7 +2201,7 @@ pub const App = struct {
             @import("metacodes-internal").util.log.warn("catalog", "child catalog snapshot refresh failed: {s}", .{@errorName(err)});
         };
         // A picker kept open lists the new inventory.
-        app.refreshModelPicker() catch app.model_picker.markFailed();
+        app.refreshModelListing() catch {};
         if (sign_in.effort) |effort| app.setReasoningEffort(effort) catch |err| {
             @import("metacodes-internal").util.log.warn("provider", "reasoning effort {s} not applied: {s}", .{ effort.name(), @errorName(err) });
         } else app.clearReasoningEffort();
@@ -2283,7 +2280,7 @@ pub const App = struct {
             @import("metacodes-internal").util.log.warn("catalog", "the previous Metask models were not restored: {s}", .{@errorName(err)});
         };
         if (selection) |value| host.kernel.replaceSessionSelection(value) else host.kernel.forgetSessionSelection();
-        app.refreshModelPicker() catch app.model_picker.markFailed();
+        app.refreshModelListing() catch {};
     }
 
     /// Retire `key`, a `selected_api_key_owned` the session no longer uses
@@ -2787,7 +2784,7 @@ pub const App = struct {
             app.allocator.destroy(worker);
             slot.* = null;
         };
-        app.model_picker.deinit();
+        app.model_listing.deinit(app.allocator);
         if (app.oauth_session) |*session| session.deinit();
         for (app.retained_renewal_routes.items) |route| route.destroy(app.allocator);
         app.retained_renewal_routes.deinit(app.allocator);
@@ -3162,7 +3159,7 @@ pub const App = struct {
     pub fn adoptModelCatalogRefresh(app: *App) void {
         app.adoptOpenRouterRefresh();
         _ = app.takeModelsRefresh();
-        if (app.takeMetaskSessionList()) app.refreshModelPicker() catch app.model_picker.markFailed();
+        if (app.takeMetaskSessionList()) app.refreshModelListing() catch {};
         app.startMetaskSessionList();
     }
 
@@ -3398,7 +3395,7 @@ pub const App = struct {
         if (app.provider_host) |host| {
             app.applyMetaskKeyCatalog(host);
             app.seedStartupSelection(host);
-            app.refreshModelPicker() catch app.model_picker.markFailed();
+            app.refreshModelListing() catch {};
         }
     }
 
@@ -3492,7 +3489,7 @@ pub const App = struct {
     /// live catalog. Called where the REPL takes `models_refresh`.
     pub fn adoptOpenRouterRefresh(app: *App) void {
         if (app.takeOpenRouterRefresh(@import("metacodes-internal").util.time.nowMs()).listed) {
-            app.refreshModelPicker() catch app.model_picker.markFailed();
+            app.refreshModelListing() catch {};
         }
     }
 
@@ -3553,8 +3550,8 @@ pub const App = struct {
         if (bytes != app.openrouter_progress.bytes) app.openrouter_progress = .{ .bytes = bytes, .at_ms = now_ms };
     }
 
-    pub fn openRouterListNote(app: *const App, now_ms: i64) ?model_picker_mod.ListNote {
-        const ListNote = model_picker_mod.ListNote;
+    pub fn openRouterListNote(app: *const App, now_ms: i64) ?model_listing_mod.ListNote {
+        const ListNote = model_listing_mod.ListNote;
         const name = if (app.provider_host) |host|
             (if (host.registry.findById(openrouter_profile_id)) |profile| profile.display_name else "OpenRouter")
         else
@@ -3603,7 +3600,7 @@ pub const App = struct {
             return err;
         };
         app.openrouter_failure = null;
-        app.refreshModelPicker() catch app.model_picker.markFailed();
+        app.refreshModelListing() catch {};
         return count;
     }
 
@@ -3830,7 +3827,7 @@ pub const App = struct {
     }
 
     pub const SelectionProvider = struct {
-        setup: model_picker_mod.Setup,
+        setup: model_listing_mod.Setup,
         new_billing_name: ?[]const u8,
     };
 
@@ -3847,34 +3844,17 @@ pub const App = struct {
         };
     }
 
-    /// Refresh the picker's snapshot from the kernel. Called when the picker
-    /// opens and whenever the catalog moves underneath it.
-    pub fn refreshModelPicker(app: *App) !void {
-        var listing = try app.listModelOffers();
-        defer listing.deinit(app.allocator);
-        try app.adoptModelListing(&listing);
+    pub const ModelListing = model_listing_mod.ModelListing;
+
+    pub fn refreshModelListing(app: *App) !void {
+        const listing = app.listModelOffers() catch |err| {
+            app.model_listing.deinit(app.allocator);
+            app.model_listing = .{};
+            return err;
+        };
+        app.model_listing.deinit(app.allocator);
+        app.model_listing = listing;
     }
-
-    /// The kernel's model list, taken without touching the picker. A caller
-    /// whose picker other threads draw (a reply's, #328) lists outside its
-    /// lock and adopts under it (`picker_host`).
-    pub const ModelListing = struct {
-        page: std.ArrayList(provider_control_plane.OfferSummary) = .empty,
-        /// Borrows `page`. Null when the kernel could not list the catalog.
-        listed: ?provider_control_plane.ListPage = null,
-        current: ?provider_control_plane.OfferId = null,
-        /// Per offer of `page`: a commit could bind it now (#488).
-        ready: std.ArrayList(bool) = .empty,
-        /// What each provider with a ready offer says in its heading: its
-        /// name, and where the credential a commit would use comes from.
-        notes: std.ArrayList(model_picker_mod.ProviderNote) = .empty,
-
-        pub fn deinit(listing: *ModelListing, allocator: std.mem.Allocator) void {
-            listing.page.deinit(allocator);
-            listing.ready.deinit(allocator);
-            listing.notes.deinit(allocator);
-        }
-    };
 
     /// Fails only when the provider host cannot be built.
     pub fn listModelOffers(app: *App) !ModelListing {
@@ -3885,14 +3865,6 @@ pub const App = struct {
         listing.current = host.kernel.currentOfferId();
         if (listing.listed != null) try app.judgeReadiness(host, &listing);
         return listing;
-    }
-
-    /// Make `listing` the picker's snapshot; a catalog that could not be
-    /// listed marks the picker failed.
-    pub fn adoptModelListing(app: *App, listing: *const ModelListing) !void {
-        const listed = listing.listed orelse return app.model_picker.markFailed();
-        try app.model_picker.adopt(listed, listing.current);
-        try app.model_picker.setReadiness(listing.ready.items, listing.notes.items);
     }
 
     /// Which offers of `listing` a commit could bind now (#488): for each, the
@@ -3929,7 +3901,7 @@ pub const App = struct {
             const sources = app.credentialSources(provider_id, &pool, &stored, oauth, now);
             const key_region = storedKeyRegion(profile, &stored);
             var any_ready = false;
-            var origin: model_picker_mod.ProviderNote.Origin = .unknown;
+            var origin: model_listing_mod.ProviderNote.Origin = .unknown;
             for (offers[first..], first..) |candidate, index| {
                 if (!candidate.provider_id.eql(provider_id)) continue;
                 const offer = snapshot.find(candidate.offer_id) orelse continue;
@@ -3955,7 +3927,7 @@ pub const App = struct {
             }
             if (any_ready) {
                 const name = if (profile) |built| built.display_name else provider_id.slice();
-                try listing.notes.append(app.allocator, model_picker_mod.ProviderNote.init(provider_id, name, origin));
+                try listing.notes.append(app.allocator, model_listing_mod.ProviderNote.init(provider_id, name, origin));
             }
         }
     }
@@ -3970,7 +3942,7 @@ pub const App = struct {
     /// Where `provider` gets its credential, for the setup the picker shows
     /// when a commit finds none (#483, #488): the variable its key is read
     /// from (the canonical alias, else the first), and, for Metask, `/login`.
-    pub fn providerSetup(host: *provider_host_mod.Host, provider_id: provider_ids_mod.Slug) model_picker_mod.Setup {
+    pub fn providerSetup(host: *provider_host_mod.Host, provider_id: provider_ids_mod.Slug) model_listing_mod.Setup {
         const profile = host.registry.findById(provider_id) orelse return .{ .provider = provider_id };
         const variable: ?[]const u8 = for (profile.env_aliases) |alias| {
             if (alias.canonical) break alias.name;
@@ -4042,7 +4014,7 @@ pub const App = struct {
     /// is why nothing is mutated until the binding exists.
     pub fn commitModelSelection(
         app: *App,
-        commit: model_picker_mod.Commit,
+        commit: model_listing_mod.Commit,
     ) !provider_control_plane.CommitOutcome {
         const host = try app.providerHost();
         app.last_persist_error = null;

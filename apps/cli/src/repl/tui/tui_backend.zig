@@ -49,7 +49,7 @@ const copy_select = @import("copy_select.zig");
 const app_mod = @import("metacodes-runner").app_root;
 const transcript_viewer = @import("../transcript_viewer.zig");
 const picker_host = @import("../picker_host.zig");
-const model_picker = @import("metacodes-runner").model_picker;
+const model_picker = @import("../model_picker.zig");
 const paste_mod = @import("../paste.zig");
 const term = @import("term.zig");
 const ask_dialog = @import("dialog/ask_question.zig");
@@ -770,7 +770,7 @@ pub const TuiBackend = struct {
                     // Ctrl+C 走 SIGINT handler,只能置原子标志;标志只在流事件之间被检查,
                     // 卡在 readv 里的读醒不了。这里代它 shutdown 在飞连接(一次)。
                     self.cancelInFlightIfAborted(app);
-                    if (self.region.pickerOpen()) _ = picker_host.renote(app, .of(self.region));
+                    if (self.region.pickerOpen()) _ = picker_host.renote(app, &self.region.ui, .of(self.region));
                     self.region.tickSpinner(app);
                 }
                 continue;
@@ -836,7 +836,7 @@ pub const TuiBackend = struct {
     fn pasteIntoPicker(self: *TuiBackend, snap: InputCtx.Snapshot, text: []const u8) void {
         const app = snap.app orelse return;
         if (!self.region.pickerOpen()) return;
-        picker_host.onPaste(app, &self.region.ui, text, .of(self.region));
+        picker_host.onPaste(&self.region.ui, text, .of(self.region));
         self.region.redrawGen(app);
     }
 
@@ -930,7 +930,7 @@ pub const TuiBackend = struct {
                     // the same path streamed text uses, so it survives the
                     // overlay closing without fighting the region for stdout.
                     .committed, .cancelled => {
-                        self.region.writeGenText(picker_host.lastNotice(app));
+                        self.region.writeGenText(picker_host.lastNotice(&self.region.ui));
                         self.region.writeGenText("\n");
                     },
                     .ignored, .redraw => {},

@@ -758,8 +758,8 @@ test "a second /login's first request carries its own token to its own gateway, 
 const GATEWAY_MODELS_CHANGED = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000},{\"id\":\"glm-6\",\"max_input_tokens\":256000,\"max_tokens\":64000}]}";
 
 fn modelPickerLists(app: *App, model: []const u8) bool {
-    cc.repl_picker_host.relist(app, .unguarded);
-    for (app.model_picker.offers.items) |offer| {
+    app.refreshModelListing() catch return false;
+    for (app.model_listing.page.items) |offer| {
         if (offer.provider_id.eqlText("metask") and std.mem.eql(u8, offer.request_model_id, model)) return true;
     }
     return false;
@@ -1268,8 +1268,8 @@ test "a named provider without its key starts unbound: no offer is marked curren
     const described = host.kernel.modelDescribe(try core.provider_ids.OfferId.parse(&named)) orelse return error.OfferMissing;
     try testing.expect(!described.is_current);
     // The picker marks the kernel's current offer.
-    try app.refreshModelPicker();
-    try testing.expect(app.model_picker.current_offer == null);
+    try app.refreshModelListing();
+    try testing.expect(app.model_listing.current == null);
     try testing.expectEqual(@as(usize, 0), relay.requestCount());
 }
 

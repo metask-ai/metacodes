@@ -97,13 +97,18 @@ const SUBSYSTEMS = [_]Subsystem{
         },
     },
     .{
-        // The picker is a *client* of the control plane: the provider kernel
-        // and, for its view, the terminal theme, and nothing else. Not `App`,
-        // not a client.
         .name = "model picker",
-        .dir = "packages/runner/src",
+        .dir = "apps/cli/src/repl",
         .recursive = false,
         .only = &.{"model_picker.zig"},
+        .modules = &.{"std"},
+        .reaches = &.{},
+    },
+    .{
+        .name = "model listing",
+        .dir = "packages/runner/src",
+        .recursive = false,
+        .only = &.{"model_listing.zig"},
         .modules = &.{ "std", "platform" },
         .reaches = &.{
             "packages/ai/src/provider/ids.zig",
@@ -120,7 +125,9 @@ const SUBSYSTEMS = [_]Subsystem{
         .only = &.{"model_picker_view.zig"},
         .modules = &.{ "std", "platform" },
         .reaches = &.{
-            "packages/runner/src/model_picker.zig",
+            "apps/cli/src/repl/model_picker.zig",
+            "apps/cli/src/repl/picker_catalog.zig",
+            "packages/runner/src/model_listing.zig",
             "apps/cli/src/repl/tui/ansi.zig",
             "apps/cli/src/repl/tui/theme.zig",
             "apps/cli/src/repl/tui/term.zig",

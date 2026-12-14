@@ -313,18 +313,19 @@ test "L2 key login (#488): /model takes no key and does not list a provider with
     const argv = [_][*:0]const u8{"metacodes"};
     const app = try App.init(std.testing.allocator, io_runtime.io(), try case.config(&argv), "metask-key");
     defer app.deinit();
-    const picker = &app.model_picker;
     var rows = cc.repl_model_picker.Picker.RowBuffer.init(std.testing.allocator);
     defer rows.deinit();
 
     // No key: the plan is not listed, so typing its name finds nothing, and
     // Enter neither commits nor shows a setup. No key stage, no worker, no
     // request.
-    var ui: cc.tui_ui_state.UiState = .{};
+    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
+    defer ui.picker.deinit();
+    const picker = &ui.picker;
     picker_host.open(app, &ui, .unguarded);
     for ("zai-coding-plan") |byte| _ = picker_host.onKey(app, &ui, .{ .char = byte }, .unguarded);
     try std.testing.expectEqual(@as(usize, 0), (try picker.rows(&rows)).len);
-    for ([_]cc.repl_model_picker.Key{ .enter, .right }) |key| {
+    for ([_]picker_host.Key{ .enter, .right }) |key| {
         try std.testing.expectEqual(picker_host.Result.ignored, picker_host.onKey(app, &ui, key, .unguarded));
     }
     try std.testing.expectEqual(cc.repl_model_picker.Stage.list, picker.stage);
@@ -335,7 +336,7 @@ test "L2 key login (#488): /model takes no key and does not list a provider with
     try std.testing.expect(try key_store.load(std.testing.allocator, case.root, Slug.lit("zai-coding-plan")) == null);
     // The session stays on the route it started on.
     try std.testing.expectEqualStrings("metask-key", app.api_key);
-    picker_host.close(app, &ui, .unguarded);
+    picker_host.close(&ui, .unguarded);
 
     // The key `/login zai-coding-plan` would store: the next /model lists
     // the plan, and a pick applies its route with that key.
@@ -396,7 +397,8 @@ test "L2 key login: /model lists only the region a stored key was made for; a ke
     }
 
     try key_store.save(std.testing.allocator, case.root, Slug.lit("zai-coding-plan"), .zai_coding_plan_api_key, GOOD_KEY, "global-team", 1);
-    var ui: cc.tui_ui_state.UiState = .{};
+    var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
+    defer ui.picker.deinit();
     picker_host.open(app, &ui, .unguarded);
     for ("glm-5.3") |byte| _ = picker_host.onKey(app, &ui, .{ .char = byte }, .unguarded);
     try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app, &ui, .enter, .unguarded));
