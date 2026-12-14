@@ -2,7 +2,8 @@ const std = @import("std");
 const sdk = @import("agentcore-sdk");
 const sync = @import("platform").sync;
 const policy = @import("run_policy.zig");
-const Backend = @typeInfo(@TypeOf(policy.EvaluationBackend.backend)).@"fn".return_type.?;
+const evaluation = @import("metacodes-internal").core.evaluation_backend;
+const Backend = @typeInfo(@TypeOf(evaluation.EvaluationBackend.backend)).@"fn".return_type.?;
 const Emit = @typeInfo(@typeInfo(@FieldType(Backend, "emit")).pointer.child).@"fn";
 const SessionId = Emit.params[1].type.?;
 const Event = Emit.params[2].type.?;
@@ -11,11 +12,21 @@ pub const Evaluation = struct {
     allocator: std.mem.Allocator,
     refs: std.atomic.Value(usize) = .init(1),
     mutex: sync.Mutex = .{},
-    runtime: policy.EvaluationRuntime,
+    runtime: evaluation.RuntimeConfig,
     records: std.ArrayList(*Record) = .empty,
     request_refused: std.atomic.Value(bool) = .init(false),
 
-    pub fn create(gpa: std.mem.Allocator, runtime: policy.EvaluationRuntime) !*Evaluation {
+    pub fn fromEnvironment(gpa: std.mem.Allocator) !?*Evaluation {
+        var runtime = try evaluation.RuntimeConfig.fromEnvironment(gpa) orelse return null;
+        errdefer runtime.deinit();
+        return try create(gpa, runtime);
+    }
+
+    pub fn allowedTools(self: *const Evaluation) ?[]const []const u8 {
+        return self.runtime.parsed.value.allowed_tools;
+    }
+
+    pub fn create(gpa: std.mem.Allocator, runtime: evaluation.RuntimeConfig) !*Evaluation {
         const self = try gpa.create(Evaluation);
         self.* = .{ .allocator = gpa, .runtime = runtime };
         self.runtime.budget.abort = null;
@@ -49,7 +60,9 @@ pub const Evaluation = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
         try self.records.ensureUnusedCapacity(self.allocator, 1);
-        var backend = try policy.beginEvaluation(self.allocator, &self.runtime, copied);
+        self.runtime.configureBudgetReserve(copied.max_input_tokens, copied.max_output_tokens, copied.model);
+        const metadata = self.runtime.nextMetadata(copied.provider, copied.model, copied.permission_mode);
+        var backend = try self.runtime.initEvaluation(self.allocator, metadata);
         errdefer backend.deinit();
         record.* = .{ .owner = self, .arena = arena, .backend = backend, .budget = self.runtime.budget };
         record.backend.budget = &record.budget;
@@ -87,8 +100,8 @@ pub const Evaluation = struct {
 const Record = struct {
     owner: *Evaluation,
     arena: std.heap.ArenaAllocator,
-    backend: policy.EvaluationBackend,
-    budget: @FieldType(policy.EvaluationRuntime, "budget"),
+    backend: evaluation.EvaluationBackend,
+    budget: @FieldType(evaluation.RuntimeConfig, "budget"),
     identities: std.ArrayList(struct { session: [24]u8, run_id: u64 }) = .empty,
 
     fn bind(self: *Record, session: []const u8, run_id: u64) !void {

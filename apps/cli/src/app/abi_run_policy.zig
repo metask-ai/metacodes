@@ -9,16 +9,8 @@ pub const Bindings = struct {
     evaluation: ?*Evaluation,
     model: policy.ModelContext,
     abort: *AbortSignal,
-    integrity_report: *policy.IntegrityReport,
     limits: policy.Limits,
 };
-
-const Check = struct { command: []const u8, mode: []const u8, max_continuations: u8, timeout_ms: u64 };
-const Verifier = struct { mode: []const u8, model: ?[]const u8 };
-const Learning = struct { mode: []const u8, task_hint: []const u8 };
-const Integrity = struct { mode: []const u8 };
-const Stall = struct { mode: []const u8 };
-const Cadence = struct { observe: bool, first: u32, second: u32 };
 
 pub const Prepared = struct {
     allocator: std.mem.Allocator,
@@ -28,36 +20,10 @@ pub const Prepared = struct {
     max_turns: u32,
 
     pub fn init(gpa: std.mem.Allocator, source: policy.Source, config: anytype, bindings: Bindings) !Prepared {
-        const runtime = if (bindings.evaluation) |owner| &owner.runtime else null;
-        const native = policy.assemble(source, config, .{
-            .evaluation = null,
-            .abort = bindings.abort,
-            .integrity_report = bindings.integrity_report,
-            .limits = bindings.limits,
-        });
-        const gates = native.gates;
-        const json = try std.json.Stringify.valueAlloc(gpa, .{
-            .journal = source.projectRules() and bindings.journal_available,
-            .project_rules = source.projectRules() and bindings.journal_available,
-            .progress_updates = gates.progress_updates,
-            .allowed_tools = if (source.evaluationRuntime(runtime)) |evaluation| evaluation.parsed.value.allowed_tools else null,
-            .policy = .{
-                .cost_budget_usd = native.control.cost_budget_usd,
-                .check_gate = if (gates.check_gate) |g| Check{ .command = g.command, .mode = @tagName(g.mode), .max_continuations = g.max_continuations, .timeout_ms = g.timeout_ms } else null,
-                .isolated_verifier = if (gates.isolated_verifier) |g| Verifier{ .mode = @tagName(g.mode), .model = g.model } else null,
-                .learning_turn = if (gates.learning_turn) |g| Learning{ .mode = @tagName(g.mode), .task_hint = g.task_hint } else null,
-                .test_integrity = if (gates.test_integrity) |g| Integrity{ .mode = @tagName(g.mode) } else null,
-                .stall_gate = if (gates.stall_gate) |mode| Stall{ .mode = @tagName(mode) } else null,
-                .delivery_cadence = if (gates.delivery_cadence or gates.delivery_cadence_observe) Cadence{
-                    .observe = gates.delivery_cadence_observe,
-                    .first = gates.delivery_cadence_thresholds.first,
-                    .second = gates.delivery_cadence_thresholds.second,
-                } else null,
-                .progress_updates_observe = gates.progress_updates_observe,
-            },
-        }, .{});
+        const allowed_tools = if (bindings.evaluation) |owner| owner.allowedTools() else null;
+        const json = try policy.constraintsJson(gpa, source, config, bindings.limits, bindings.journal_available, allowed_tools);
         errdefer gpa.free(json);
-        const gate = if (source.primary() and bindings.evaluation != null) try bindings.evaluation.?.gate(bindings.model) else null;
+        const gate = if (source == .prompt and bindings.evaluation != null) try bindings.evaluation.?.gate(bindings.model) else null;
         if (bindings.evaluation) |owner| owner.retain();
         return .{ .allocator = gpa, .json = json, .gate = gate, .evaluation = bindings.evaluation, .max_turns = bindings.limits.max_turns };
     }
