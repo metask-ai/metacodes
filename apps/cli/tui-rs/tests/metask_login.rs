@@ -980,3 +980,19 @@ fn the_wheel_does_not_scroll_the_conversation_behind_the_sign_in_box() {
         "the wheel scrolled behind the sign-in box"
     );
 }
+
+#[test]
+fn a_paste_reaches_the_sign_in_box_over_the_agent_switcher() {
+    let mut d = driver(false);
+    open_in_browser(&mut d);
+    poll(
+        &mut d,
+        r#"{"state":"running","transcript":"Opening your browser to sign in:\nhttps://metask.example/authorize?x=1\n","accepts_pasted_address":true,"paste_refusal":null}"#,
+    );
+    d.state.switcher.view = metacodes_tui::app::agents::AgentView::List;
+    send(&mut d, "http://127.0.0.1:9/callback?code=abc");
+    assert_eq!(
+        calls(&d, Slot::LoginSubmit),
+        vec!["http://127.0.0.1:9/callback?code=abc".to_string()]
+    );
+}

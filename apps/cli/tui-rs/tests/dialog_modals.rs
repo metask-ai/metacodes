@@ -383,3 +383,16 @@ fn ctrl_x_ctrl_k_with_the_viewer_on_top_goes_only_to_the_viewer() {
     assert!(d.state.viewer.is_some(), "the viewer stays open");
     assert!(!d.state.ctrl_x, "the prefix is not armed under the viewer");
 }
+
+#[test]
+fn a_paste_reaches_the_teamwork_edit_line_over_the_agent_switcher() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("user go\nassistant done\nend\n", 100, 40, dir.path());
+    d.state.teamwork = Some(pending(Stage::Editing));
+    d.state.switcher.view = AgentView::List;
+    d.event(Event::Paste("zz".into()));
+    assert_eq!(
+        d.state.teamwork.as_ref().map(|p| p.edit.clone()),
+        Some("zz".to_string())
+    );
+}

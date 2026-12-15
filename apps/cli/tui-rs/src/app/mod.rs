@@ -1151,10 +1151,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             state.press = None;
             let cleared = state.clear_kept_selection();
             if state.viewer.is_some()
-                || (state.dialog.is_none()
-                    && state.picker.is_none()
-                    && (state.help_dialog.is_some()
-                        || state.switcher.view != agents::AgentView::Closed))
+                || (state.dialog.is_none() && state.picker.is_none() && state.help_dialog.is_some())
             {
             } else if let Some(dialog) = &mut state.dialog {
                 if !dialog.paste(&text) {
@@ -1185,6 +1182,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                 picker.on_paste(&text);
             } else if state.search.is_some() {
                 search_append(state, &text);
+            } else if state.switcher.view != agents::AgentView::Closed {
             } else {
                 let stored = match &state.state_root {
                     Some(root) if paste::is_large(&text) => paste::store(root, &text),

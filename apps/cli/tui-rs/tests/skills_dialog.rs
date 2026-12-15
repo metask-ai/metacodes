@@ -68,3 +68,12 @@ fn moving_down_past_the_window_scrolls_the_list_to_the_selection() {
         .collect();
     assert!(rows.iter().any(|l| l.contains("skill-20")), "{rows:#?}");
 }
+
+#[test]
+fn a_paste_reaches_the_skills_search_over_the_agent_switcher() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = open_skills(dir.path());
+    d.state.switcher.view = metacodes_tui::app::agents::AgentView::List;
+    d.event(Event::Paste("review".into()));
+    assert_eq!(query(&d), "review");
+}
