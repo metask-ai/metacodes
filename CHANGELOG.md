@@ -64,7 +64,17 @@ status, compatibility boundaries, and entry points are defined by
   revocation Metask refused or did not answer (`warning:`, the sign-in stays valid there
   until it expires), a `METASK_API_KEY` still set in the shell or in `.env` (it still
   signs a start in), or a stored default that could not be checked. No secret or internal
-  path is printed; what is removed is unchanged ([doc/API.md](doc/API.md)).
+  path is printed; what is removed is unchanged. `logout --provider <id>` prints
+  `Logged out of <label>.` only when everything it held was removed; when something
+  stayed (a key or login the disk would not let it delete) it prints only that
+  `warning:` line and exits 1. The warning lines `--provider` can print are:
+  `<label> could not revoke it; it stays valid there until it expires.`,
+  `<label> did not answer the revocation in time; it may stay valid there until it expires.`,
+  `the key still works on <label> until you delete it there: <url>` (a key granted from its
+  key page), `<id> is not defined here, so its login was not revoked at the server.`,
+  `the stored key for <id> could not be removed: <path>`,
+  `the stored login for <id> could not be removed: <path>`, and, for Metask,
+  `the stored default could not be checked (<error>)` ([doc/API.md](doc/API.md)).
 - **Generated `chatgpt-codex` model catalog from `openai/codex` (`scripts/sync_codex_models.py`):**
   moved the ChatGPT (Codex) model table into the generated file
   `packages/ai/src/provider/profiles/chatgpt_codex_models.zig`, synced it to
