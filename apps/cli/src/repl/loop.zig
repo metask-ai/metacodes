@@ -704,7 +704,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 // issue #16:`/alias` 是本地路由别名。pinned 跨 catalog 刷新恒指同一条路由;
                 // floating 在新 catalog 上重解析,并记下落到了哪里。
                 .alias => {
-                    handleAlias(app, command.args);
+                    handleAlias(interaction.routes, command.args);
                     continue;
                 },
                 .transcript => {
@@ -3137,8 +3137,8 @@ fn printAliasHelp() void {
     , .{});
 }
 
-fn handleAlias(app: *app_mod.App, rest: []const u8) void {
-    var outcome = app.runAlias(rest);
+fn handleAlias(routes: model_routes.Session, rest: []const u8) void {
+    var outcome = routes.runAlias(rest);
     defer outcome.deinit();
     switch (outcome) {
         .help => printAliasHelp(),
@@ -3199,7 +3199,7 @@ fn reportAliasFailure(name: []const u8, err: anyerror) void {
     cmd_output.print("\x1b[31m'{s}' did not resolve: {s}\x1b[0m\n", .{ name, @errorName(err) });
 }
 
-fn reportAliasAmbiguity(name: []const u8, candidates: anytype) void {
+fn reportAliasAmbiguity(name: []const u8, candidates: *const @import("metacodes-base").app.model_aliases.Ambiguity) void {
     if (candidates.match_count < 2) return;
 
     cmd_output.print("'{s}' matches {d} routes; pin one instead:\n", .{ name, candidates.match_count });
@@ -3208,7 +3208,7 @@ fn reportAliasAmbiguity(name: []const u8, candidates: anytype) void {
             sample.provider_id.slice(),
             sample.channel_id.slice(),
             sample.protocol,
-            &sample.offer_id.render(),
+            sample.offer_id.slice(),
         });
     }
     if (candidates.match_count > candidates.samplesSlice().len) {

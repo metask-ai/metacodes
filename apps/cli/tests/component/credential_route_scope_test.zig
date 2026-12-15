@@ -1517,12 +1517,12 @@ test "L2 credential scope: a locked default does not hide a live route change" {
     try std.testing.expect(sentBearer(relay, 0, RELAY_KEY));
     try case.tmp.dir.deleteFile(std.testing.io, "config.json.lock");
 
-    try std.testing.expect(app.runAlias("pin active").pin.result == .pinned);
+    try std.testing.expect(app.modelRoutes().runAlias("pin active").pin.result == .pinned);
     try case.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "runtime-selection.json", .data = "{" });
     const selected = picker.useSelector(app.modelRoutes(), "relay-model");
     try std.testing.expect(selected == .switched);
     try std.testing.expect(selected.switched.?.target == .session);
-    const alias = app.runAlias("use active").use.result.switched;
+    const alias = app.modelRoutes().runAlias("use active").use.result.switched;
     try std.testing.expect(alias.save_failure.?.target == .session);
     try case.tmp.dir.deleteFile(std.testing.io, "runtime-selection.json");
     try std.testing.expect(picker.useSelector(app.modelRoutes(), "relay-model").switched == null);

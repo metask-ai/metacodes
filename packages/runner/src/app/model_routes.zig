@@ -18,6 +18,7 @@ pub fn bind(app: *App) routes.Session {
         .retry = retry,
         .commit = commitRoute,
         .select = select,
+        .alias = @import("aliases.zig").run,
     };
 }
 

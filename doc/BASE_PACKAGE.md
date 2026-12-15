@@ -123,6 +123,13 @@ At idle, `adopt` takes completed catalogs and starts a due Metask list
 refresh. While the picker is open, `poll` also checks account keys and
 reports which rows need redrawing.
 
+Use `model_routes.Session.runAlias` on the current session. Release the
+returned `app.model_aliases.Result` with `deinit`. A listing owns its rows
+and strings, so it can outlive the configuration document and the session.
+Other results borrow command arguments and active route text until the next
+change. An ambiguous selection carries up to four examples from the same
+lookup, including their provider, channel, protocol and offer ID.
+
 For a one-shot MCP check, the CLI passes an `app.mcp_probe.Request` to the
 product runtime. Adding a server selects its name, listing selects all
 servers, and `--no-check` skips the call. The runtime waits for the selected

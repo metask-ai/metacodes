@@ -12,6 +12,7 @@ pub const app = struct {
     pub const launcher = @import("app/launcher.zig");
     pub const mcp_probe = @import("app/mcp_probe.zig");
     pub const model_offers = @import("app/model_offers.zig");
+    pub const model_aliases = @import("app/model_aliases.zig");
     pub const model_routes = @import("app/model_routes.zig");
     pub const provider_keys = @import("app/provider_keys.zig");
     pub const session_commands = @import("app/session_commands.zig");
