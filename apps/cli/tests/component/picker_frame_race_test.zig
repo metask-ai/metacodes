@@ -52,7 +52,7 @@ test "picker: a catalog refresh racing frames that draw the open picker" {
     const guard = picker_host.Guard.of(r);
 
     r.enterGenerating(null);
-    picker_host.open(fx.app, &r.ui, guard);
+    picker_host.open(fx.app.modelRoutes(), &r.ui, guard);
     try testing.expect(r.pickerOpen());
     var listings = try Listings.init(fx.app);
     defer listings.deinit(fx.app.allocator);
@@ -61,7 +61,7 @@ test "picker: a catalog refresh racing frames that draw the open picker" {
         fn run(ui: *cc.tui_ui_state.UiState, l: *Listings, g: picker_host.Guard, done: *std.atomic.Value(bool)) void {
             var i: usize = 0;
             while (!done.load(.acquire)) : (i += 1) {
-                picker_host.publishListing(ui, if (i % 2 == 0) &l.one else &l.full, g);
+                picker_host.publish(ui, cc.app_module.ModelRoutes.snapshotOf(gpa, if (i % 2 == 0) &l.one else &l.full) catch null, g);
             }
         }
     };
@@ -73,7 +73,7 @@ test "picker: a catalog refresh racing frames that draw the open picker" {
     writer.join();
 
     // Settle on the full list: the last frame shows it, with nothing torn.
-    picker_host.publishListing(&r.ui, &listings.full, guard);
+    picker_host.publish(&r.ui, cc.app_module.ModelRoutes.snapshotOf(gpa, &listings.full) catch null, guard);
     r.tickSpinner();
     try t.sync();
     try testing.expect(r.pickerOpen());
@@ -90,12 +90,12 @@ test "picker: a write waits for the frame being drawn" {
     const guard = picker_host.Guard.of(r);
 
     r.enterGenerating(null);
-    picker_host.open(fx.app, &r.ui, guard);
+    picker_host.open(fx.app.modelRoutes(), &r.ui, guard);
     const cursor_before = r.ui.picker.cursor;
 
     const Key = struct {
         fn run(app: *App, region: *harness.RenderRegion, g: picker_host.Guard, landed: *std.atomic.Value(bool)) void {
-            _ = picker_host.onKey(app, &region.ui, .down, g);
+            _ = picker_host.onKey(app.modelRoutes(), &region.ui, .down, g);
             landed.store(true, .release);
         }
     };
@@ -127,14 +127,14 @@ test "picker: a second terminal cannot reset a browse handed to the next phase" 
     var second: cc.tui_ui_state.UiState = .{ .picker = .init(gpa) };
     defer second.picker.deinit();
     first.enter(.{ .input = .{ .slash_catalog = .builtin } });
-    picker_host.open(fx.app, &first, .unguarded);
+    picker_host.open(fx.app.modelRoutes(), &first, .unguarded);
     picker_host.onPaste(&first, "glm", .unguarded);
-    _ = picker_host.onKey(fx.app, &first, .cycle_scope, .unguarded);
+    _ = picker_host.onKey(fx.app.modelRoutes(), &first, .cycle_scope, .unguarded);
     first.enter(.idle);
-    picker_host.open(fx.app, &second, .unguarded);
+    picker_host.open(fx.app.modelRoutes(), &second, .unguarded);
     try testing.expectEqualStrings("", second.picker.filter());
     first.enter(.{ .generating = .{ .verb = "working", .start_ms = 0 } });
-    picker_host.keep(fx.app, &first, .unguarded);
+    picker_host.keep(fx.app.modelRoutes(), &first, .unguarded);
     try testing.expect(first.interaction().?.picker_open);
     try testing.expectEqualStrings("glm", first.picker.filter());
     try testing.expectEqual(.global, first.picker.scope);
@@ -160,7 +160,7 @@ test "picker: refreshing the source cannot rewrite the displayed account, contro
 
     var ui: cc.tui_ui_state.UiState = .{ .picker = .init(gpa) };
     defer ui.picker.deinit();
-    picker_host.publishListing(&ui, &listing, .unguarded);
+    picker_host.publish(&ui, cc.app_module.ModelRoutes.snapshotOf(gpa, &listing) catch null, .unguarded);
     @memset(&model, 'x');
     @memset(&level, 'x');
     source.credential_ref = null;
@@ -172,7 +172,7 @@ test "picker: refreshing the source cannot rewrite the displayed account, contro
     try testing.expectEqualStrings("personal", displayed.credential_ref.?.slice());
     ui.picker.presetControl("reasoning_effort", "high");
     ui.picker.presetScope(.once);
-    const request = try picker_host.selection(ui.picker.onKey(.enter).commit);
+    const request = try cc.app_module.ModelRoutes.selection(ui.picker.onKey(.enter).commit);
     try testing.expect(request.offer_id.eql(source.offer_id));
     try testing.expectEqual(17, request.offer_revision);
     try testing.expectEqual(.once, request.scope);

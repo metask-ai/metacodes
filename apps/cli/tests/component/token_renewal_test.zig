@@ -531,7 +531,7 @@ test "L2 token renewal: a route on an API key never renews or sends the sign-in'
     defer app.deinit();
     try std.testing.expect(app.oauth_renewal_route.load(.acquire) != null);
 
-    try std.testing.expect(cc.repl_picker_host.useSelector(app, "relay-model") == .switched);
+    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
     var wait = PermissionWait{ .app = app, .seconds_left_after = REFRESH_MARGIN_SECONDS - 30 };
     const outcome = try runOneTurn(app, &wait);
 
@@ -1295,7 +1295,7 @@ test "L2 token renewal: a subagent on an API-key route never renews or sends the
     const app = try case.metaskApp(metask, .messages);
     defer app.deinit();
 
-    try std.testing.expect(cc.repl_picker_host.useSelector(app, "relay-model") == .switched);
+    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
     leaveSecondsOnToken(app, REFRESH_MARGIN_SECONDS - 30);
     var wait = PermissionWait{ .app = app, .seconds_left_after = null };
     _ = try runOneTurn(app, &wait);
@@ -1466,7 +1466,7 @@ test "L2 shared sign-in: a route on an API key that the gateway rejects is not s
     try case.setEnv("RELAY_TOKEN", RELAY_KEY);
     const app = try case.metaskApp(metask, .messages);
     defer app.deinit();
-    try std.testing.expect(cc.repl_picker_host.useSelector(app, "relay-model") == .switched);
+    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
     try storeSignInMadeElsewhere(&case, try originOf(case.arena.allocator(), metask));
 
     var wait = PermissionWait{ .app = app, .seconds_left_after = null };

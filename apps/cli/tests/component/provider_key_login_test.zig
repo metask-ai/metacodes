@@ -322,11 +322,11 @@ test "L2 key login (#488): /model takes no key and does not list a provider with
     var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
     defer ui.picker.deinit();
     const picker = &ui.picker;
-    picker_host.open(app, &ui, .unguarded);
-    for ("zai-coding-plan") |byte| _ = picker_host.onKey(app, &ui, .{ .char = byte }, .unguarded);
+    picker_host.open(app.modelRoutes(), &ui, .unguarded);
+    for ("zai-coding-plan") |byte| _ = picker_host.onKey(app.modelRoutes(), &ui, .{ .char = byte }, .unguarded);
     try std.testing.expectEqual(@as(usize, 0), (try picker.rows(&rows)).len);
     for ([_]picker_host.Key{ .enter, .right }) |key| {
-        try std.testing.expectEqual(picker_host.Result.ignored, picker_host.onKey(app, &ui, key, .unguarded));
+        try std.testing.expectEqual(picker_host.Result.ignored, picker_host.onKey(app.modelRoutes(), &ui, key, .unguarded));
     }
     try std.testing.expectEqual(cc.repl_model_picker.Stage.list, picker.stage);
     try std.testing.expect(picker.setup == null);
@@ -341,8 +341,8 @@ test "L2 key login (#488): /model takes no key and does not list a provider with
     // The key `/login zai-coding-plan` would store: the next /model lists
     // the plan, and a pick applies its route with that key.
     try key_store.save(std.testing.allocator, case.root, Slug.lit("zai-coding-plan"), .zai_coding_plan_api_key, GOOD_KEY, null, 1);
-    picker_host.open(app, &ui, .unguarded);
-    for ("zai-coding-plan") |byte| _ = picker_host.onKey(app, &ui, .{ .char = byte }, .unguarded);
+    picker_host.open(app.modelRoutes(), &ui, .unguarded);
+    for ("zai-coding-plan") |byte| _ = picker_host.onKey(app.modelRoutes(), &ui, .{ .char = byte }, .unguarded);
     const configured = try picker.rows(&rows);
     try std.testing.expect(configured.len > 1);
     try std.testing.expect(picker.snapshot.offers[configured[0].heading.offer_index].provider_id.eqlText("zai-coding-plan"));
@@ -352,7 +352,7 @@ test "L2 key login (#488): /model takes no key and does not list a provider with
     // route, the first (cn-anthropic).
     const focused = picker.focusedOffer() orelse return error.NoFocusedOffer;
     try std.testing.expectEqualStrings("glm-5.3", focused.request_model_id);
-    try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app, &ui, .enter, .unguarded));
+    try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app.modelRoutes(), &ui, .enter, .unguarded));
     try std.testing.expectEqualStrings("glm-5.3", app.activeModel());
     try std.testing.expectEqualStrings(GOOD_KEY, app.api_key);
     // Another provider bills the session from here, and the notice says so.
@@ -399,9 +399,9 @@ test "L2 key login: /model lists only the region a stored key was made for; a ke
     try key_store.save(std.testing.allocator, case.root, Slug.lit("zai-coding-plan"), .zai_coding_plan_api_key, GOOD_KEY, "global-team", 1);
     var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
     defer ui.picker.deinit();
-    picker_host.open(app, &ui, .unguarded);
-    for ("glm-5.3") |byte| _ = picker_host.onKey(app, &ui, .{ .char = byte }, .unguarded);
-    try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app, &ui, .enter, .unguarded));
+    picker_host.open(app.modelRoutes(), &ui, .unguarded);
+    for ("glm-5.3") |byte| _ = picker_host.onKey(app.modelRoutes(), &ui, .{ .char = byte }, .unguarded);
+    try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app.modelRoutes(), &ui, .enter, .unguarded));
     try std.testing.expectEqualStrings(GOOD_KEY, app.api_key);
     try std.testing.expect(std.mem.indexOf(u8, app.api_client.base_url, "z.ai") != null);
     try std.testing.expectEqual(@as(usize, 0), check.requestCount());

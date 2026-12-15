@@ -167,6 +167,7 @@ const mcp_config_mod = @import("metacodes-internal").mcp.config;
 const tool_changes_mod = @import("metacodes-internal").core.tool_changes;
 const util_time_mod = @import("metacodes-internal").util.time;
 pub const SkillCommand = @import("app/skill_command.zig");
+pub const ModelRoutes = @import("app/model_routes.zig");
 pub const PermissionPolicy = @import("app/permission_policy.zig");
 pub const KgCommands = @import("app/kg_commands.zig");
 const kg_startup = @import("metacodes-internal").kg.startup;
@@ -3012,7 +3013,11 @@ pub const App = struct {
         return app.api_client.catalog.effortLabelFor(app.activeModel(), effort);
     }
 
-    pub const CatalogChanges = struct { account: bool, offers: bool };
+    pub fn modelRoutes(app: *App) @import("metacodes-base").app.model_routes.Session {
+        return ModelRoutes.bind(app);
+    }
+
+    pub const CatalogChanges = @import("metacodes-base").app.model_routes.Changes;
 
     pub fn pollCatalogs(app: *App, now: i64) CatalogChanges {
         const router = app.takeOpenRouterRefresh(now);

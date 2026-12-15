@@ -95,6 +95,15 @@ label with its effort value and identify the model to select. The source
 borrows the session and can be queried again after a catalog refresh.
 Read the rows again after a refresh because their strings borrow the catalog.
 
+The route picker borrows an `app.model_routes.Session` for the current
+session. Its `snapshot` method returns an owned `app.model_offers.Snapshot`
+that can outlive a refresh. Transfer it to the picker or call `deinit`.
+A commit carries its offer ID, revision, scope and control values by value.
+The returned model name borrows the active route. Format it before another
+switch. The billing name is a copy and the setup variable borrows the
+provider registry. A selector uses caller-supplied space for candidate IDs
+and reports the total even if only a prefix fits.
+
 For a one-shot MCP check, the CLI passes an `app.mcp_probe.Request` to the
 product runtime. Adding a server selects its name, listing selects all
 servers, and `--no-check` skips the call. The runtime waits for the selected

@@ -1099,12 +1099,13 @@ const TurnInput = struct {
 
     fn picker(ctx: *anyopaque, region: *render_region_mod.RenderRegion, action: tui_backend_mod.PickerAction) ?[]const u8 {
         const app: *app_mod.App = @ptrCast(@alignCast(ctx));
+        const routes = app.modelRoutes();
         const ui = &region.ui;
         switch (action) {
-            .open => picker_host.open(app, ui, .of(region)),
-            .refresh => _ = picker_host.renote(app, ui, .of(region)),
+            .open => picker_host.open(routes, ui, .of(region)),
+            .refresh => _ = picker_host.renote(routes, ui, .of(region)),
             .paste => |text| picker_host.onPaste(ui, text, .of(region)),
-            .key => |key| switch (picker_host.onKey(app, ui, key, .of(region))) {
+            .key => |key| switch (picker_host.onKey(routes, ui, key, .of(region))) {
                 .committed, .cancelled => return picker_host.lastNotice(ui),
                 .ignored, .redraw => {},
             },
@@ -2156,13 +2157,14 @@ fn readLineRaw(
         region.clear();
         region.emitTerminal("\x1b[?25h"); // 确保光标可见
     }
+    const routes = app.modelRoutes();
     const pending = region.ui.pending_overlay;
     region.ui.pending_overlay = .none;
     switch (pending) {
         .none => {},
-        .model_picker => picker_host.open(app, &region.ui, .of(region)),
-        .model_picker_kept => picker_host.keep(app, &region.ui, .of(region)),
-        .after_login => |models| picker_host.openAfterLogin(app, &region.ui, .of(region), models == .free),
+        .model_picker => picker_host.open(routes, &region.ui, .of(region)),
+        .model_picker_kept => picker_host.keep(routes, &region.ui, .of(region)),
+        .after_login => |models| picker_host.openAfterLogin(routes, &region.ui, .of(region), models == .free),
         .transcript => {
             const sz0 = tui_term_root.getSize(fd);
             const rows0: usize = if (sz0) |sz| sz.rows else 24;
@@ -2244,7 +2246,7 @@ fn readLineRaw(
                     mcp_footer_seen = progress;
                     redraw(region, &editor, app);
                 }
-                if (picker_host.pollCatalogs(app, &region.ui, .of(region))) redraw(region, &editor, app);
+                if (picker_host.pollCatalogs(routes, &region.ui, .of(region))) redraw(region, &editor, app);
                 if (idle) |context| context.team.poll(context.frontend);
                 if (region.teamworkChanged()) redraw(region, &editor, app);
             }
@@ -2525,12 +2527,12 @@ fn readLineRaw(
                     continue;
                 },
                 .open_model_picker => {
-                    picker_host.open(app, &region.ui, .of(region));
+                    picker_host.open(routes, &region.ui, .of(region));
                     redraw(region, &editor, app);
                     continue;
                 },
                 .picker_key => {
-                    switch (picker_host.onKey(app, &region.ui, eff.picker_key, .of(region))) {
+                    switch (picker_host.onKey(routes, &region.ui, eff.picker_key, .of(region))) {
                         // The overlay is gone; the confirmation has to survive
                         // it or the user cannot tell which route was chosen,
                         // or that none was ("kept …").
@@ -2995,7 +2997,7 @@ fn printEffortChoices(levels: std.EnumSet(ReasoningEffort)) void {
     cmd_output.print("Usage: /effort <{s}>\n", .{w.buffered()});
 }
 
-fn reportSaveFailure(failure: ?app_mod.App.ModelResult.SaveFailure) void {
+fn reportSaveFailure(failure: ?@import("metacodes-base").app.model_routes.SaveFailure) void {
     if (failure) |why| cmd_output.print("{s}Warning: {s} ({s}){s}\n", .{
         session_theme.theme.warn, picker_host.saveFailureText(why), @errorName(why.reason), session_theme.theme.reset,
     });
@@ -3023,7 +3025,7 @@ pub fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
             // issue #16: the offer catalog answers first. It knows routes the
             // legacy path cannot express — another vendor, another protocol,
             // another region — and it refuses to guess between them.
-            switch (picker_host.useSelector(app, resolved)) {
+            switch (picker_host.useSelector(app.modelRoutes(), resolved)) {
                 .switched => |failure| {
                     try pending_effort.apply(app);
                     cmd_output.print("switched to \x1b[36m{s}\x1b[0m", .{app.activeModel()});

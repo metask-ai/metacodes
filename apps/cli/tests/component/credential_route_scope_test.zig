@@ -335,7 +335,7 @@ test "L2 credential scope: one provider's pool never authenticates another provi
     defer app.deinit();
 
     // relay-b accepts a plain API key, the kind relay-a's member is.
-    const outcome = cc.repl_picker_host.useSelector(app, "relay-b-model");
+    const outcome = cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-b-model");
     try sendOneTurn(app);
 
     try expectNeverSent(relay_b, POOL_WORK_KEY);
@@ -413,7 +413,7 @@ test "L2 credential scope: a route that names an account uses that account or no
     defer app.deinit();
 
     const work = try offerIdText(app, "relay-a", "relay-a-model", "work");
-    const refused = cc.repl_picker_host.useSelector(app, &work);
+    const refused = cc.repl_picker_host.useSelector(app.modelRoutes(), &work);
     try sendOneTurn(app);
     // Neither stands in for `work`: the route would bill an account it does
     // not name.
@@ -425,8 +425,8 @@ test "L2 credential scope: a route that names an account uses that account or no
 
     // The account whose key is there is used, for its own route.
     const personal = try offerIdText(app, "relay-a", "relay-a-model", "personal");
-    try std.testing.expect(cc.repl_picker_host.useSelector(app, &personal) == .switched);
-    const ambiguous = cc.repl_picker_host.useSelector(app, "relay-a-model");
+    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &personal) == .switched);
+    const ambiguous = cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-a-model");
     try std.testing.expect(ambiguous == .ambiguous);
     try std.testing.expectEqual(@as(usize, 2), ambiguous.ambiguous.total);
     var routes = try app.liveModelRoutes(null);
@@ -465,8 +465,8 @@ test "L2 credential scope: a variant follows the current channel even when the s
     defer app.deinit();
 
     try commitIn(app, "relay-a", "primary-model", null, .global);
-    try std.testing.expect(cc.repl_picker_host.useSelector(app, "other-model") == .switched);
-    try std.testing.expect(cc.repl_picker_host.useSelector(app, "shared-variant") == .switched);
+    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "other-model") == .switched);
+    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "shared-variant") == .switched);
     try std.testing.expectEqualStrings("secondary-model", app.activeModel());
     var routes = try app.liveModelRoutes("shared-variant");
     var count: usize = 0;
@@ -544,7 +544,7 @@ test "L2 credential scope: a switch that cannot bind leaves the kernel and the O
     const before = host.kernel.currentOfferId();
 
     // The refresh fails, the provider has no other credential: refused.
-    const outcome = cc.repl_picker_host.useSelector(app, "oauth-model");
+    const outcome = cc.repl_picker_host.useSelector(app.modelRoutes(), "oauth-model");
     // The next turn boundary, the token endpoint answering again.
     const replaced = try app.refreshRouteCredential();
     try sendOneTurn(app);
@@ -854,7 +854,7 @@ fn expectCurrentRoute(app: *App, offer: core.provider_ids.OfferId) !void {
     var listing = try app.listModelOffers();
     defer listing.deinit(app.allocator);
     try std.testing.expect(listing.current.?.eql(offer));
-    var snapshot = try cc.repl_picker_host.liveSnapshot(app, std.testing.allocator);
+    var snapshot = try app.modelRoutes().snapshot(std.testing.allocator);
     defer snapshot.deinit();
     try std.testing.expectEqualStrings(&offer.render(), snapshot.current.?.slice());
 }
@@ -1128,7 +1128,7 @@ test "L2 credential scope: another provider's expired-token answer is never retr
     try std.testing.expect(app.oauth_session_provider.?.eqlText("metask"));
     try std.testing.expect(app.api_client.token_refresh.refresh_fn != null);
 
-    try std.testing.expect(cc.repl_picker_host.useSelector(app, "relay-model") == .switched);
+    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
     const turn = sendOneTurn(app);
 
     try expectNeverSent(relay, METASK_ACCESS);
@@ -1138,7 +1138,7 @@ test "L2 credential scope: another provider's expired-token answer is never retr
 
     // Back on the sign-in's route, its token refreshes as before.
     const metask_offer = try offerIdText(app, "metask", "glm-5.3-flash", null);
-    try std.testing.expect(cc.repl_picker_host.useSelector(app, &metask_offer) == .switched);
+    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &metask_offer) == .switched);
     try std.testing.expect(app.api_client.token_refresh.refresh_fn != null);
 }
 
@@ -1244,7 +1244,7 @@ test "L2 credential scope: the account's key list is asked for only on the Metas
 
     // `/model` typed on another provider's route, before the menu ever
     // loaded the list (Ctrl+O first, then `/model`).
-    try std.testing.expect(cc.repl_picker_host.useSelector(app, "relay-model") == .switched);
+    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
     try std.testing.expect(!app.onMetaskKeyRoute());
     app.ensureApiKeyCatalog();
     try expectNeverSent(relay, LOGIN_TOKEN);
@@ -1253,7 +1253,7 @@ test "L2 credential scope: the account's key list is asked for only on the Metas
 
     // Back on the Metask gateway, the menu loads it from there.
     const metask_offer = try offerIdText(app, "metask", "glm-5.3-flash", null);
-    try std.testing.expect(cc.repl_picker_host.useSelector(app, &metask_offer) == .switched);
+    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &metask_offer) == .switched);
     try std.testing.expect(app.onMetaskKeyRoute());
     try loadApiKeyCatalog(app);
     try std.testing.expectEqual(@as(usize, 2), gateway.requestCount());
@@ -1262,7 +1262,7 @@ test "L2 credential scope: the account's key list is asked for only on the Metas
     try std.testing.expectEqual(@as(usize, 2), app.api_key_catalog.entries.items.len);
 
     // Leaving the route drops the list; it is the Metask account's.
-    try std.testing.expect(cc.repl_picker_host.useSelector(app, "relay-model") == .switched);
+    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
     try std.testing.expectEqual(@as(usize, 0), app.api_key_catalog.entries.items.len);
     app.ensureApiKeyCatalog();
     try std.testing.expectEqual(@as(usize, 0), relay.requestCount());
@@ -1333,10 +1333,10 @@ test "L2 credential scope: /models is offered only on the Metask route with an a
     try case.storeMetaskLogin();
     try std.testing.expect(app.hasAccountKeyList());
 
-    try std.testing.expect(cc.repl_picker_host.useSelector(app, "relay-model") == .switched);
+    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
     try std.testing.expect(!app.hasAccountKeyList());
     const metask_offer = try offerIdText(app, "metask", "glm-5.3-flash", null);
-    try std.testing.expect(cc.repl_picker_host.useSelector(app, &metask_offer) == .switched);
+    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &metask_offer) == .switched);
     try std.testing.expect(app.hasAccountKeyList());
 
     try std.testing.expectEqual(@as(usize, 1), gateway.requestCount());
@@ -1449,7 +1449,7 @@ test "L2 credential scope: a key picked in /models stays on the Metask route" {
     try std.testing.expect(sentBearer(gateway, 4, KEY_DEV));
     try std.testing.expectEqualStrings(KEY_PROD, app.retired_api_key orelse return error.PreviousKeyNotRetired);
 
-    try std.testing.expect(cc.repl_picker_host.useSelector(app, "relay-model") == .switched);
+    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
     // A list left from the Metask route, picked from on the relay's.
     try app.api_key_catalog.addCurrentKeyFallback(KEY_DEV);
     try std.testing.expectError(error.NotOnMetaskKeyRoute, app.selectApiKeyForModels(0));
@@ -1480,7 +1480,7 @@ test "L2 credential scope: a locked default does not hide a live route change" {
     var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
     defer ui.picker.deinit();
     const picker = cc.repl_picker_host;
-    picker.open(app, &ui, .unguarded);
+    picker.open(app.modelRoutes(), &ui, .unguarded);
     picker.onPaste(&ui, "relay-model", .unguarded);
     ui.picker.presetScope(.global);
     {
@@ -1489,7 +1489,7 @@ test "L2 credential scope: a locked default does not hide a live route change" {
         const future = std.Io.Timestamp.now(std.testing.io, .real).addDuration(.fromSeconds(3600));
         try lock.setTimestamps(std.testing.io, .{ .modify_timestamp = .{ .new = future } });
     }
-    const result = picker.onKey(app, &ui, .enter, .unguarded);
+    const result = picker.onKey(app.modelRoutes(), &ui, .enter, .unguarded);
     try std.testing.expectEqualStrings("relay-model", app.activeModel());
     try std.testing.expect(result == .committed);
     try std.testing.expect(std.mem.indexOf(u8, picker.lastNotice(&ui), "not saved") != null);
@@ -1504,13 +1504,13 @@ test "L2 credential scope: a locked default does not hide a live route change" {
 
     try std.testing.expect(app.runAlias("pin active").pin.result == .pinned);
     try case.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "runtime-selection.json", .data = "{" });
-    const selected = picker.useSelector(app, "relay-model");
+    const selected = picker.useSelector(app.modelRoutes(), "relay-model");
     try std.testing.expect(selected == .switched);
     try std.testing.expect(selected.switched.?.target == .session);
     const alias = app.runAlias("use active").use.result.switched;
     try std.testing.expect(alias.save_failure.?.target == .session);
     try case.tmp.dir.deleteFile(std.testing.io, "runtime-selection.json");
-    try std.testing.expect(picker.useSelector(app, "relay-model").switched == null);
+    try std.testing.expect(picker.useSelector(app.modelRoutes(), "relay-model").switched == null);
 
     try (try app.providerSettings("relay")).change(.disable);
     const other = try app.providerSettings("deepseek");
