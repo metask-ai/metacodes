@@ -321,3 +321,203 @@ fn input_queued_during_the_failed_run_is_not_taken_as_the_answer() {
     api_error(&mut d, r#"{"category":"overloaded","message":"busy"}"#);
     assert_eq!(last(&d).1, feedback::ASK_ERROR_SESSION);
 }
+
+fn key(d: &mut Driver, code: KeyCode) {
+    d.event(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+}
+
+fn texts(d: &Driver) -> Vec<String> {
+    d.state
+        .transcript
+        .cells()
+        .iter()
+        .map(|c| c.text.clone())
+        .collect()
+}
+
+#[test]
+fn bug_then_clear_then_model_runs_both_commands_and_sends_no_report() {
+    let (mut d, _root) = driver();
+    d.kernel.export_reply = Ok(Some(EXPORTED.into()));
+    send(&mut d, "/bug");
+    assert_eq!(last(&d).1, feedback::ASK_BUG);
+    send(&mut d, "/clear");
+    assert!(!feedback::active(&d.state));
+    assert!(!texts(&d).contains(&feedback::ASK_ATTACH.to_string()));
+    send(&mut d, "/model");
+    assert!(d.state.picker.is_some());
+    assert!(!feedback::active(&d.state));
+    assert!(d.kernel.feedback_calls.is_empty());
+    assert!(d.kernel.exports.is_empty());
+}
+
+#[test]
+fn a_known_command_at_the_describe_step_is_not_taken_as_the_description() {
+    let (mut d, _root) = driver();
+    send(&mut d, "/feedback");
+    assert_eq!(last(&d).1, feedback::ASK_SUGGESTION);
+    send(&mut d, "/help");
+    assert!(!feedback::active(&d.state));
+    assert!(d.kernel.feedback_calls.is_empty());
+    assert!(texts(&d).contains(&feedback::CANCELLED.to_string()));
+    assert!(!texts(&d).contains(&feedback::ASK_ATTACH.to_string()));
+}
+
+#[test]
+fn a_known_command_at_the_preview_cancels_and_drops_the_staged_files() {
+    let (mut d, _root) = driver();
+    d.kernel.export_reply = Ok(Some(EXPORTED.into()));
+    send(&mut d, "/bug it crashed");
+    send(&mut d, "y");
+    let staged = d.kernel.exports[0].clone();
+    assert!(staged.is_dir());
+    send(&mut d, "/help");
+    assert!(!feedback::active(&d.state));
+    assert!(!staged.exists());
+    assert!(d.kernel.feedback_calls.is_empty());
+    assert!(texts(&d).contains(&feedback::CANCELLED.to_string()));
+}
+
+#[test]
+fn a_known_command_at_the_export_prompt_cancels_without_saving() {
+    let (mut d, _root) = driver();
+    d.kernel.export_reply = Ok(Some(EXPORTED.into()));
+    reply(&mut d, r#"{"key":"k","outcome":"too_large"}"#);
+    send(&mut d, "/bug big");
+    send(&mut d, "y");
+    send(&mut d, "y");
+    assert_eq!(last(&d).1, feedback::ASK_EXPORT);
+    let staged = d.kernel.exports[0].clone();
+    send(&mut d, "/help");
+    assert!(!feedback::active(&d.state));
+    assert!(!staged.exists());
+    assert!(texts(&d).contains(&feedback::CANCELLED.to_string()));
+    assert!(!texts(&d).contains(&feedback::NOT_SENT.to_string()));
+    assert_eq!(d.kernel.feedback_calls.len(), 1);
+    assert_eq!(d.kernel.exports.len(), 1);
+}
+
+#[test]
+fn a_known_command_at_the_error_prompt_runs_the_command_and_sends_nothing_more() {
+    let (mut d, _root) = driver();
+    api_error(&mut d, r#"{"category":"server_error","message":"500"}"#);
+    assert_eq!(last(&d).1, feedback::ASK_ERROR_SESSION);
+    send(&mut d, "/model");
+    assert!(d.state.picker.is_some());
+    assert!(!feedback::active(&d.state));
+    assert_eq!(d.kernel.feedback_calls.len(), 1);
+    assert!(d.kernel.exports.is_empty());
+}
+
+#[test]
+fn an_answer_that_is_not_yes_or_no_never_sends_the_report() {
+    let (mut d, _root) = driver();
+    d.kernel.export_reply = Ok(Some(EXPORTED.into()));
+    send(&mut d, "/bug it crashed");
+    send(&mut d, "maybe");
+    assert!(feedback::active(&d.state));
+    assert!(d.kernel.feedback_calls.is_empty());
+    assert!(d.kernel.exports.is_empty());
+    let cells = d.state.transcript.cells();
+    assert_eq!(cells[cells.len() - 2].text, feedback::INVALID_ANSWER);
+    assert_eq!(last(&d).1, feedback::ASK_ATTACH);
+
+    send(&mut d, "sure");
+    assert!(feedback::active(&d.state));
+    assert!(d.kernel.feedback_calls.is_empty());
+    assert_eq!(last(&d).1, feedback::ASK_ATTACH);
+
+    reply(&mut d, r#"{"key":"k","outcome":"accepted","id":"FB-9"}"#);
+    send(&mut d, "No");
+    let (args, _) = call(&d, 0);
+    assert_eq!(value_of(&args, "--files"), None);
+    assert_eq!(last(&d).1, "Thanks! Bug reported as FB-9.");
+}
+
+#[test]
+fn an_unclear_answer_at_the_preview_or_export_prompt_neither_uploads_nor_saves() {
+    let (mut d, _root) = driver();
+    d.kernel.export_reply = Ok(Some(EXPORTED.into()));
+    send(&mut d, "/bug it crashed");
+    send(&mut d, "y");
+    let staged = d.kernel.exports[0].clone();
+    send(&mut d, "sure");
+    assert!(feedback::active(&d.state));
+    assert!(staged.is_dir());
+    assert!(d.kernel.feedback_calls.is_empty());
+    assert_eq!(last(&d).1, feedback::ASK_UPLOAD);
+    send(&mut d, "n");
+    assert_eq!(last(&d), (CellKind::ResultDim, feedback::CANCELLED.into()));
+    assert!(!staged.exists());
+    assert!(d.kernel.feedback_calls.is_empty());
+
+    let (mut d, _root) = driver();
+    d.kernel.export_reply = Ok(Some(EXPORTED.into()));
+    reply(&mut d, r#"{"key":"k","outcome":"too_large"}"#);
+    send(&mut d, "/bug big");
+    send(&mut d, "y");
+    send(&mut d, "y");
+    send(&mut d, "sure");
+    assert!(feedback::active(&d.state));
+    assert_eq!(d.kernel.feedback_calls.len(), 1);
+    assert_eq!(d.kernel.exports.len(), 1);
+    assert_eq!(last(&d).1, feedback::ASK_EXPORT);
+    send(&mut d, "");
+    assert!(!feedback::active(&d.state));
+    assert_eq!(d.kernel.feedback_calls.len(), 1);
+    assert_eq!(last(&d), (CellKind::ResultDim, feedback::NOT_SENT.into()));
+}
+
+#[test]
+fn an_empty_enter_at_the_attach_prompt_is_no() {
+    let (mut d, _root) = driver();
+    reply(&mut d, r#"{"key":"k","outcome":"accepted","id":"FB-4"}"#);
+    send(&mut d, "/feedback slow");
+    send(&mut d, "");
+    let (args, wait) = call(&d, 0);
+    assert!(wait);
+    assert_eq!(value_of(&args, "--files"), None);
+    assert_eq!(last(&d).1, "Thanks! Sent as FB-4.");
+}
+
+#[test]
+fn escape_with_an_empty_draft_cancels_the_report_and_drops_the_staged_files() {
+    let (mut d, _root) = driver();
+    d.kernel.export_reply = Ok(Some(EXPORTED.into()));
+    send(&mut d, "/bug it crashed");
+    send(&mut d, "y");
+    let staged = d.kernel.exports[0].clone();
+    assert!(staged.is_dir());
+    key(&mut d, KeyCode::Esc);
+    assert!(!feedback::active(&d.state));
+    assert!(!staged.exists());
+    assert_eq!(
+        last(&d),
+        (CellKind::ResultDim, feedback::CANCELLED_ESC.into())
+    );
+    assert!(d.kernel.feedback_calls.is_empty());
+}
+
+#[test]
+fn escape_clears_a_draft_first_and_only_then_cancels_the_report() {
+    let (mut d, _root) = driver();
+    send(&mut d, "/bug");
+    d.event(Event::Paste("half typed".into()));
+    key(&mut d, KeyCode::Esc);
+    assert!(feedback::active(&d.state));
+    assert_eq!(d.state.composer.text(), "half typed");
+    key(&mut d, KeyCode::Esc);
+    assert!(feedback::active(&d.state));
+    assert!(d.state.draft_is_empty());
+    assert_eq!(
+        d.state.feedback.flow.as_ref().map(|f| f.step),
+        Some(feedback::Step::Describe)
+    );
+    key(&mut d, KeyCode::Esc);
+    assert!(!feedback::active(&d.state));
+    assert_eq!(
+        last(&d),
+        (CellKind::ResultDim, feedback::CANCELLED_ESC.into())
+    );
+    assert!(d.kernel.feedback_calls.is_empty());
+}

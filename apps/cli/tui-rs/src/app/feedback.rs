@@ -7,6 +7,7 @@ use serde::Deserialize;
 use super::Effect;
 use super::Event;
 use super::UiState;
+use crate::commands;
 use crate::kernel::Kernel;
 use crate::kernel::event::ModelError;
 use crate::transcript::CellKind;
@@ -26,6 +27,8 @@ pub const ASK_UPLOAD: &str = "Upload them? [y/N]";
 pub const ASK_EXPORT: &str = "Save the report as a zip file you can send us another way? [y/N]";
 pub const HINT_BUG: &str = "To report this with the session attached, use /bug.";
 pub const CANCELLED: &str = "Feedback cancelled; nothing was sent.";
+pub const CANCELLED_ESC: &str = "Feedback cancelled.";
+pub const INVALID_ANSWER: &str = "Please answer y or n (Esc or /cancel stops).";
 pub const NOT_SENT: &str = "Not sent.";
 pub const SENDING: &str = "Sending…";
 pub const NOTHING_SAVED: &str =
@@ -411,6 +414,50 @@ pub enum Answered {
     PassOn(Vec<Effect>),
 }
 
+fn waiting(step: Step) -> bool {
+    matches!(
+        step,
+        Step::Describe | Step::Attach | Step::Confirm | Step::Export
+    )
+}
+
+fn names_command(state: &UiState, line: &str) -> bool {
+    let Some(slash) = commands::slash(line) else {
+        return false;
+    };
+    commands::find(slash.name).is_some()
+        || state
+            .skill_catalog
+            .as_ref()
+            .and_then(|catalog| catalog.find(slash.name))
+            .is_some_and(|skill| skill.user_invocable)
+}
+
+fn reask(state: &mut UiState, question: &str) -> Vec<Effect> {
+    say(state, CellKind::ResultWarn, INVALID_ANSWER);
+    say(state, CellKind::CommandResult, question);
+    Vec::new()
+}
+
+pub fn awaiting_yes_or_no(state: &UiState) -> bool {
+    state
+        .feedback
+        .flow
+        .as_ref()
+        .is_some_and(|f| matches!(f.step, Step::Attach | Step::Confirm | Step::Export))
+}
+
+pub fn cancel_by_key(state: &mut UiState) -> Option<Vec<Effect>> {
+    let flow = state.feedback.flow.as_ref()?;
+    if flow.step == Step::Sending {
+        return None;
+    }
+    let mut fx = close(state);
+    say(state, CellKind::ResultDim, CANCELLED_ESC);
+    fx.push(Effect::Redraw);
+    Some(fx)
+}
+
 pub fn answer(state: &mut UiState, line: &str) -> Answered {
     let Some(flow) = state.feedback.flow.clone() else {
         return Answered::PassOn(Vec::new());
@@ -420,6 +467,12 @@ pub fn answer(state: &mut UiState, line: &str) -> Answered {
         say(state, CellKind::ResultDim, CANCELLED);
         fx.push(Effect::Redraw);
         return Answered::Taken(fx);
+    }
+    if waiting(flow.step) && names_command(state, line) {
+        let mut fx = close(state);
+        say(state, CellKind::ResultDim, CANCELLED);
+        fx.push(Effect::Redraw);
+        return Answered::PassOn(fx);
     }
     if flow.kind == Kind::Error && flow.step == Step::Attach && !yes(line) {
         let fx = close(state);
@@ -431,7 +484,9 @@ pub fn answer(state: &mut UiState, line: &str) -> Answered {
         }
         return Answered::PassOn(fx);
     }
-    state.echo_user(line);
+    if !line.trim().is_empty() {
+        state.echo_user(line);
+    }
     let fx = match flow.step {
         Step::Describe => {
             describe(state, line.trim());
@@ -441,28 +496,31 @@ pub fn answer(state: &mut UiState, line: &str) -> Answered {
             set_step(state, Step::Staging);
             vec![Effect::Feedback(Job::Stage)]
         }
-        Step::Attach => send(state, None),
+        Step::Attach if no(line) => send(state, None),
+        Step::Attach => reask(state, ASK_ATTACH),
         Step::Confirm if yes(line) => {
             let staged = flow.staged.clone();
             send(state, staged)
         }
-        Step::Confirm => {
+        Step::Confirm if no(line) => {
             let mut fx = close(state);
             say(state, CellKind::ResultDim, CANCELLED);
             fx.push(Effect::Redraw);
             fx
         }
+        Step::Confirm => reask(state, ASK_UPLOAD),
         Step::Export if yes(line) => {
             let report = report_of(&flow, flow.staged.clone());
             set_step(state, Step::Sending);
             vec![Effect::Feedback(Job::Export(report))]
         }
-        Step::Export => {
+        Step::Export if no(line) => {
             let mut fx = close(state);
             say(state, CellKind::ResultDim, NOT_SENT);
             fx.push(Effect::Redraw);
             fx
         }
+        Step::Export => reask(state, ASK_EXPORT),
         Step::Staging | Step::Sending => Vec::new(),
     };
     let mut fx = fx;
