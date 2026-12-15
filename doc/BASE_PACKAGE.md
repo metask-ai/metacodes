@@ -73,6 +73,14 @@ At startup, `app.invocation.commandName` accepts a launcher name only if the
 script points to this executable. Otherwise it uses a valid command from
 `argv[0]` or the default command. The result borrows its input or is static.
 
+The product runtime supplies `app.session_inputs` values to the terminal,
+Web and daemon session adapters. Read the current route after refreshing
+credentials and get fresh model tiers before each turn. The values borrow
+client and configuration data until the next change. The adapter copies
+the authentication scheme into the SDK route and owns the resulting
+policy JSON and permission lists. Skill discovery uses the session's
+original workspace with the current additional directories and plugins.
+
 The CLI passes a borrowed `app.session_commands.Commands` to its session
 command handler. Use it on the session driver thread while the product
 runtime owns the session. Consume the selected model name before the next

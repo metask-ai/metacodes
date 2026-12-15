@@ -8,6 +8,7 @@ pub const app = struct {
     pub const invocation = @import("app/invocation.zig");
     pub const launcher = @import("app/launcher.zig");
     pub const session_commands = @import("app/session_commands.zig");
+    pub const session_inputs = @import("app/session_inputs.zig");
     pub const session_models = @import("app/session_models.zig");
     pub const skill_sources = @import("app/skill_sources.zig");
     pub const startup = @import("app/startup.zig");

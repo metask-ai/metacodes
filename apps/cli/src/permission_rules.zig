@@ -2,12 +2,7 @@ const std = @import("std");
 const sdk = @import("agentcore-sdk");
 pub const response = @import("permission_choice.zig").response;
 
-pub const Snapshot = struct {
-    allow: []const []const u8 = &.{},
-    ask: []const []const u8 = &.{},
-    deny: []const []const u8 = &.{},
-    remembered: usize = 0,
-};
+pub const Snapshot = @import("metacodes-base").app.session_inputs.PermissionRules;
 
 pub const Rules = struct {
     arena: std.heap.ArenaAllocator,
