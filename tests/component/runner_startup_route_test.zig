@@ -720,7 +720,6 @@ test "runner start #1276: a Metask session whose gateway does not list uses the 
     try testing.expect(std.mem.startsWith(u8, requestLine(quiet.requestAt(0).?), "GET /v1/models"));
 }
 
-
 test "runner start #1276: with no model list and no kept copy, -p, serve and --web stop with exit 2 and send nothing" {
     var case: Case = undefined;
     try case.init();
