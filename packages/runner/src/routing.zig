@@ -14,11 +14,11 @@ const route_state_mod = @import("app/route_state.zig");
 
 const state_env_mod = @import("app/state_env.zig");
 
-const startup_order = @import("app/startup_order.zig");
+const startup_view = @import("metacodes-base").app.startup_view;
 
 const presets_mod = @import("app/presets.zig");
 
-pub const StoredDefault = startup_order.StoredDefault;
+pub const StoredDefault = startup_view.StoredDefault;
 
 const model_name = @import("metacodes-internal").api.model_name;
 
@@ -88,7 +88,7 @@ pub const StartKey = enum {
     from_config,
     runtime_descriptor,
 
-    pub fn at(decision: startup_order.Decision) StartKey {
+    pub fn at(decision: startup_view.Decision) StartKey {
         return if (decision == .named and std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null) .runtime_descriptor else .from_config;
     }
 };
@@ -165,7 +165,7 @@ pub const MetaskList = struct {
 
 pub const PinMissing = struct {
     why: []const u8,
-    sign_in_again: ?startup_order.SignIn = null,
+    sign_in_again: ?startup_view.SignIn = null,
 };
 
 pub const PinLookup = union(enum) {
@@ -203,13 +203,7 @@ pub fn lookUpStoredDefault(allocator: std.mem.Allocator, config: types.Config, m
     };
 }
 
-pub const PinOutlook = union(enum) {
-    kept: []const u8,
-    looks_up: LookUp,
-    unavailable,
-
-    pub const LookUp = struct { metask: bool, openrouter: bool };
-};
+const PinOutlook = startup_view.PinOutlook;
 
 pub fn storedPinOutlook(arena: std.mem.Allocator, config: types.Config, metask_session: bool, command_name: configuration.CommandName) PinOutlook {
     var store = provider_config_store.Store.initHome(arena, config.state_root) catch return .unavailable;
@@ -292,7 +286,7 @@ pub fn lookUpPin(allocator: std.mem.Allocator, config: types.Config, selection: 
     defer host.destroy();
     if (!unresolvedIn(allocator, host, selection)) return .{ .found = null };
     var looked: std.ArrayList([]const u8) = .empty;
-    var sign_in_again: ?startup_order.SignIn = null;
+    var sign_in_again: ?startup_view.SignIn = null;
     if (metask) |search| switch (lookInMetask(allocator, host, config.state_root, selection, search)) {
         .found => |list| return .{ .found = list },
         .missing => |missing| {
@@ -427,7 +421,7 @@ pub const UnavailablePreset = struct {
     config_path: []const u8,
     pin: []const u8,
     why: []const u8,
-    sign_in_again: ?startup_order.SignIn = null,
+    sign_in_again: ?startup_view.SignIn = null,
 };
 
 pub fn presetUnresolved(outcome: anytype) bool {
@@ -678,19 +672,19 @@ pub fn applyAuthPrecedenceEnv(config: *types.Config) void {
     }
 }
 
-/// What the startup order reads (`startup_order.Facts`), for `config` as the
+/// What the startup order reads (`startup_view.Facts`), for `config` as the
 /// start holds it once its flags and the environment are applied (level 1),
 /// `local`, the install's `.env`, and `presets`, what `presetFacts` read.
 /// Reads files, sends nothing, changes nothing: a start applies the
 /// decision, `login status` shows it.
-pub fn startupFacts(allocator: std.mem.Allocator, config: types.Config, local: *const state_env_mod.Loaded, local_metask_key: ?[]const u8, presets: *const presets_mod.Facts, command_name: configuration.CommandName) startup_order.Facts {
+pub fn startupFacts(allocator: std.mem.Allocator, config: types.Config, local: *const state_env_mod.Loaded, local_metask_key: ?[]const u8, presets: *const presets_mod.Facts, command_name: configuration.CommandName) startup_view.Facts {
     return startupFactsWithSignIn(allocator, config, local, local_metask_key, presets, command_name, .{
         .key = metaskSignInPresent(allocator, config, local_metask_key),
         .session = metaskSessionStored(allocator, config.state_root),
     });
 }
 
-pub fn startupFactsWithSignIn(allocator: std.mem.Allocator, config: types.Config, local: *const state_env_mod.Loaded, local_metask_key: ?[]const u8, presets: *const presets_mod.Facts, command_name: configuration.CommandName, sign_in: struct { key: bool, session: bool }) startup_order.Facts {
+pub fn startupFactsWithSignIn(allocator: std.mem.Allocator, config: types.Config, local: *const state_env_mod.Loaded, local_metask_key: ?[]const u8, presets: *const presets_mod.Facts, command_name: configuration.CommandName, sign_in: struct { key: bool, session: bool }) startup_view.Facts {
     const named = config.provider_profile != null or config.provider_offer != null;
     // A level above the stored default decides: the default is not judged.
     const above_default = named or presets.named == .found or presets.directory_preset == .found;
@@ -792,7 +786,7 @@ pub fn applyDecidedPreset(
     allocator: std.mem.Allocator,
     local: *const state_env_mod.Loaded,
     facts: *const presets_mod.Facts,
-    decision: startup_order.Decision,
+    decision: startup_view.Decision,
     metask: ?MetaskSearch,
     command_name: configuration.CommandName,
 ) PresetOutcome {
