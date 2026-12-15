@@ -126,12 +126,13 @@ fn a_metask_sign_in_shows_loading_until_the_gateway_answers_and_never_the_built_
     let waiting = open_model(&mut d);
     assert_eq!(status(&d), Status::Loading);
     let rule = format!("  {}", "─".repeat(97));
+    let underline = format!("{}{}", " ".repeat(10), "─".repeat(24));
     assert_eq!(
         waiting.lines().collect::<Vec<_>>(),
         vec![
             "  Model (loading)",
-            "  Search: Type to filter…",
-            rule.as_str(),
+            "  Search: ",
+            underline.as_str(),
             "  loading models…",
             rule.as_str(),
             "  esc cancel",

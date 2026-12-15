@@ -311,7 +311,7 @@ fn login_choice_monochrome_nocolor_cjk_and_narrow_widths() {
 
     let mono_80 = render_metask_box(&d, 80, Look::Monochrome);
     assert!(mono_80.contains("Sign in to Metask"), "{mono_80}");
-    assert!(mono_80.contains("Search: Type to filter..."), "{mono_80}");
+    assert!(mono_80.contains("Search:"), "{mono_80}");
     assert!(mono_80.contains("Effort    <"), "{mono_80}");
     assert!(
         mono_80.contains("^/v navigate | </> effort | enter select | esc cancel"),

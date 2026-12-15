@@ -120,6 +120,14 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **The `/model` picker in the Rust TUI scrolls with the mouse wheel by region
+  and its search box is cleaner (#1502):** the wheel over the picker moves the
+  model selection and the wheel over the transcript above it scrolls the
+  transcript, each independently; it applies to the Metask sign-in model list
+  too and never overrides a dialog, help, login or skills overlay. The empty
+  search line no longer shows "Type to filter…" and is underlined by a short
+  rule that starts at the input and shrinks on narrow terminals.
+
 - **Mouse-drag copy in the Rust TUI no longer shifts the transcript or flashes
   a full-screen clear:** `view::layout` now reserves a permanent 1-row notice
   slot above the input rule (replacing the transcript's trailing blank line so
