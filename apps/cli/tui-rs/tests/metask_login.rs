@@ -1043,3 +1043,19 @@ fn a_refused_first_choice_says_so_and_binds_nothing() {
                 ))
     );
 }
+
+#[test]
+fn a_choice_that_cannot_be_written_to_auth_json_says_so_and_binds_nothing() {
+    let mut d = driver(true);
+    d.kernel.json.insert(
+        Slot::LoginComplete,
+        Ok(r#"{"error":"signed in, but the model choice could not be stored in auth.json: WriteFailed","step":"auth_file_write"}"#.into()),
+    );
+    open_first_choice(&mut d);
+    awaiting_models(&mut d);
+    key(&mut d, KeyCode::Enter);
+    key(&mut d, KeyCode::Enter);
+    assert!(d.kernel.rebinds.is_empty());
+    assert!(texts(&d).iter().any(|(kind, t)| *kind == CellKind::ResultDanger
+        && t.starts_with("Model not chosen: signed in, but the model choice could not be stored in auth.json")));
+}
