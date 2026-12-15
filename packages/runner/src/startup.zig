@@ -85,16 +85,34 @@ pub const Service = union(enum) {
     },
 };
 
+pub const SessionMode = enum { interactive, web, serve };
+
+pub const KernelStart = struct {
+    state_dir: []const u8,
+    sessions_dir: []const u8,
+    verbose: bool,
+    quiet_stderr: bool,
+    preview: types.PreviewFeatures,
+    session: ?struct {
+        enable_teams: bool,
+        progress_updates: bool,
+    },
+};
+
+pub fn configureNativeKernel(state_dir: []const u8) void {
+    if (state_dir.len > 0) @import("metacodes-internal").core.context_caps.configureStateRoot(state_dir);
+}
+
 pub const Frontend = struct {
     printHelp: *const fn () void,
     printHelpAll: *const fn () void,
-    refuse: ?*const fn (config: *const types.Config) ?[]const u8 = null,
+    unsupportedSession: ?*const fn (SessionMode) []const u8 = null,
     offerUpdate: ?*const fn (init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void = null,
-    startKernel: *const fn (allocator: std.mem.Allocator, config: *const types.Config, quiet_stderr: bool) void,
     terminal: ?Terminal = null,
 
     const Terminal = struct {
         ctx: *anyopaque,
+        startKernel: *const fn (KernelStart) void,
         interrupt: *const fn () void,
         beforeApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, allocator: std.mem.Allocator, state_root: []const u8, no_theme: bool, quiet_stderr: bool) void,
         afterApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, state_root: []const u8) void,
@@ -291,14 +309,16 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
         std.process.exit(checkProviders(allocator));
     }
 
-    if (teamwork_request == null) {
-        if (frontend.refuse) |refuse| if (refuse(&config)) |refusal| {
-            std.debug.print("error: {s}\n", .{refusal});
+    const mode = sessionMode(config);
+    const interactive_tui = mode == .interactive;
+    if (teamwork_request == null and mode != null) {
+        if (frontend.unsupportedSession) |refusalText| {
+            std.debug.print("error: {s}\n", .{refusalText(mode.?)});
             std.process.exit(2);
-        };
+        }
     }
     if (frontend.offerUpdate) |offer| {
-        if (interactiveRepl(config)) offer(init, allocator, config.state_root);
+        if (interactive_tui) offer(init, allocator, config.state_root);
     }
 
     // --- <state root>/.env (#486) ---
@@ -308,7 +328,7 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
     var local_config = loadLocalConfig(init.gpa, allocator, config.state_root);
     defer local_config.deinit();
     // The TUI gets its warning in the log, once it owns the terminal (below).
-    const tui_owns_stderr = interactiveRepl(config) and !config.verbose and platform_term.isatty(2);
+    const tui_owns_stderr = interactive_tui and !config.verbose and platform_term.isatty(2);
     if (!tui_owns_stderr) warnLocalConfig(allocator, &local_config, .stderr);
 
     // --- provider 选择 ---
@@ -341,7 +361,7 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
         .gpa = init.gpa,
         .session = &startup_metask,
     } else null;
-    const stops_unbound = !(config.dump_prompt or config.dump_plugins) and !(interactiveRepl(config) and platform_term.isatty(0));
+    const stops_unbound = !(config.dump_prompt or config.dump_plugins) and !(interactive_tui and platform_term.isatty(0));
     var stored_list: ?MetaskList = null;
     if (startup_facts.stored_default == .unresolved) if (lookUpStoredDefault(allocator, config, metask_search)) |stored| switch (stored.lookup) {
         .found => |list| stored_list = list,
@@ -499,17 +519,32 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
     // **必须在 App.init 之前**:init 期的 warn/err(如 KG 降级告警)否则抢在 gate 前直接打进终端,
     // 留在 TUI 上方成残行,且超宽行在 strict-autowrap 终端还会折行挤歪整屏。
     // 非 TUI 模式(teammate/serve/web/resume/headless/dump)无渲染流,保留 stderr 日志。
-    const interactive_tui = interactiveRepl(config);
     const quiet_stderr = interactive_tui and !config.verbose and platform_term.isatty(2);
     if (quiet_stderr) log.setStderrEnabled(false);
-    frontend.startKernel(allocator, &config, quiet_stderr);
+    const terminal = frontend.terminal;
+    if (terminal) |ui| {
+        const preview = @import("metacodes-internal").core.file_config.resolvePreview(allocator, config.state_root, config.preview) catch config.preview;
+        ui.startKernel(.{
+            .state_dir = config.state_root,
+            .sessions_dir = config.sessions_root,
+            .verbose = config.verbose,
+            .quiet_stderr = quiet_stderr,
+            .preview = preview.features(),
+            .session = if (mode != null) .{
+                .enable_teams = config.agent_teams,
+                .progress_updates = config.progress_updates,
+            } else null,
+        });
+    } else {
+        configureNativeKernel(config.state_root);
+    }
     if (quiet_stderr) warnLocalConfig(allocator, &local_config, .log);
     // The REPL shows its prompt while MCP servers connect and TinyKG comes
     // up, and joins both before its first request. The REPL, --web and serve
     // run on an AgentCore Session, which connects the configured MCP servers
     // itself; every other frontend waits for them in App.init.
     if (interactive_tui) config.kg_connect = .first_request;
-    if (interactive_tui or config.web_port != null or config.serve_port != null) config.mcp_connect = .disabled;
+    if (mode != null) config.mcp_connect = .disabled;
 
     // Introspection builds the same App/Plugin snapshot but cannot issue a
     // provider request, so it neither requires credentials nor consumes the
@@ -799,8 +834,7 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
         .command_line_base_url = if (baseUrlFollowsFlag(config.base_url, command_line_base_url)) command_line_base_url else null,
         .handed_key = if (start_key_from_flag and unbound == null) api_key else null,
     };
-    const terminal = frontend.terminal;
-    const interactive = if (interactiveRepl(config)) terminal else null;
+    const interactive = if (interactive_tui) terminal else null;
     if (interactive) |ui| ui.beforeApp(ui.ctx, gpa, allocator, config.state_root, config.no_theme, quiet_stderr);
     const app = app: {
         errdefer if (interactive) |ui| ui.abandon(ui.ctx);
@@ -1327,13 +1361,19 @@ fn printNextStep(app: *app_mod.App, allocator: std.mem.Allocator, failure: *cons
     std.debug.print("{s}\n", .{line});
 }
 
+fn sessionMode(config: types.Config) ?SessionMode {
+    if (config.serve_port != null) return .serve;
+    if (config.web_port != null) return .web;
+    if (config.resume_response != null or config.prompt != null or
+        config.teammate_name.len > 0 or config.dump_prompt or config.dump_plugins) return null;
+    return .interactive;
+}
+
 /// Whether this run ends in the interactive REPL (`repl.run`): no daemon,
 /// web, headless, resumed-suspension, teammate or dump frontend was asked
 /// for. Only that frontend shows a prompt before its MCP servers connect.
 pub fn interactiveRepl(config: types.Config) bool {
-    return config.serve_port == null and config.web_port == null and
-        config.resume_response == null and config.prompt == null and
-        config.teammate_name.len == 0 and !config.dump_prompt and !config.dump_plugins;
+    return sessionMode(config) == .interactive;
 }
 
 /// Write pipeable command output directly to stdout, without routing it through

@@ -1,7 +1,6 @@
 const std = @import("std");
 const startup = @import("startup.zig");
 const kernel_commands = @import("kernel_commands.zig");
-const types = @import("metacodes-internal").types;
 const build_options = @import("build_info");
 
 const launch = @import("metacodes-base").app.startup;
@@ -52,33 +51,24 @@ pub fn main(init: std.process.Init) !void {
     @import("feedback.zig").build = .{ .commit = build_options.commit, .dirty = build_options.dirty };
     const directories = launch.Directories.parse(argv);
     startup.begin(directories);
-    if (kernel_commands.run(init, allocator, directories, startKernelForCommand)) |code| {
+    if (kernel_commands.run(init, allocator, directories)) |code| {
         std.process.exit(code);
     }
     try startup.start(init, directories, .{
         .printHelp = printHelp,
         .printHelpAll = printHelp,
-        .refuse = refuse,
-        .startKernel = startKernel,
+        .unsupportedSession = unsupportedSession,
     });
-}
-
-fn startKernelForCommand(state_dir: []const u8) bool {
-    if (state_dir.len > 0) @import("metacodes-internal").core.context_caps.configureStateRoot(state_dir);
-    return true;
 }
 
 fn printHelp() void {
     startup.dumpWrite(help);
 }
 
-fn refuse(config: *const types.Config) ?[]const u8 {
-    if (config.serve_port != null) return "serve belongs to `metacodes`; metacodes-runner runs one prompt";
-    if (config.web_port != null) return "--web belongs to `metacodes`; metacodes-runner runs one prompt";
-    if (startup.interactiveRepl(config.*)) return "no prompt: pass -p <prompt>, `-` to read it from stdin, or --resume-response <json> (an interactive session belongs to `metacodes`)";
-    return null;
-}
-
-fn startKernel(_: std.mem.Allocator, config: *const types.Config, _: bool) void {
-    if (config.state_root.len > 0) @import("metacodes-internal").core.context_caps.configureStateRoot(config.state_root);
+fn unsupportedSession(mode: startup.SessionMode) []const u8 {
+    return switch (mode) {
+        .serve => "serve belongs to `metacodes`; metacodes-runner runs one prompt",
+        .web => "--web belongs to `metacodes`; metacodes-runner runs one prompt",
+        .interactive => "no prompt: pass -p <prompt>, `-` to read it from stdin, or --resume-response <json> (an interactive session belongs to `metacodes`)",
+    };
 }

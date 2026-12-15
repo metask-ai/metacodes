@@ -177,9 +177,9 @@ pub fn main(init: std.process.Init) !void {
         .printHelp = printHelp,
         .printHelpAll = printHelpAll,
         .offerUpdate = offerUpdateThenHandOver,
-        .startKernel = startKernel,
         .terminal = .{
             .ctx = &terminal,
+            .startKernel = startKernel,
             .interrupt = host_shutdown.request,
             .beforeApp = repl.Terminal.beforeApp,
             .afterApp = repl.Terminal.afterApp,
@@ -197,22 +197,21 @@ fn forwardKernelCommand(argv: []const [:0]const u8, leading: usize, allocator: s
     runner_forward.run(allocator, argv, subcommand, command_name);
 }
 
-fn startKernel(allocator: std.mem.Allocator, config: *const Config, quiet_stderr: bool) void {
-    const preview_setting = configuration.resolvePreview(allocator, config.state_root, config.preview) catch config.preview;
-    const web = config.web_port != null or config.serve_port != null or startup.interactiveRepl(config.*);
+fn startKernel(input: startup.KernelStart) void {
+    const uses_session = input.session != null;
     var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
     kernel_runtime.start(.{
-        .state_dir = config.state_root,
-        .sessions_dir = config.sessions_root,
+        .state_dir = input.state_dir,
+        .sessions_dir = input.sessions_dir,
         .release_layout = build_options.release_layout,
-        .verbose = config.verbose,
-        .quiet_stderr = quiet_stderr,
-        .preview_bits = kernel_runtime.previewBits(preview_setting.features()),
-        .builtin_tools = if (web) &host_tools.live else &.{},
-        .enable_teams = web and config.agent_teams,
-        .progress_updates = web and config.progress_updates,
-        .telemetry_on = web,
-        .kg_service_executable = if (web) (@import("platform").paths.selfExeRealPath(&exe_buf) orelse "") else "",
+        .verbose = input.verbose,
+        .quiet_stderr = input.quiet_stderr,
+        .preview_bits = kernel_runtime.previewBits(input.preview),
+        .builtin_tools = if (uses_session) &host_tools.live else &.{},
+        .enable_teams = if (input.session) |session| session.enable_teams else false,
+        .progress_updates = if (input.session) |session| session.progress_updates else false,
+        .telemetry_on = uses_session,
+        .kg_service_executable = if (uses_session) (@import("platform").paths.selfExeRealPath(&exe_buf) orelse "") else "",
     }) catch std.process.exit(2);
 }
 
