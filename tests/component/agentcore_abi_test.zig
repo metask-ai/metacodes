@@ -21012,9 +21012,8 @@ test "L2 auth: a Metask logout refused for an auth.json that is not a file revok
     const imported = try fixture.importToken("{\"provider\":\"metask\"}", try fixture.tokenJson(origin, "at-logout-refused"));
     try std.testing.expectEqual(wire.STATUS_OK, imported.code);
     try fixture.settings.tmp.dir.createDirPath(std.testing.io, "dir");
-    const dir_z = try std.fmt.allocPrintSentinel(a, "{s}/dir", .{fixture.settings.root}, 0);
     const link_z = try std.fmt.allocPrintSentinel(a, "{s}/auth.json", .{fixture.settings.root}, 0);
-    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(dir_z.ptr, link_z.ptr));
+    try @import("platform").test_support.symlinkOrSkip(fixture.settings.tmp.dir, std.testing.io, "dir", "auth.json", .{ .is_directory = true });
 
     var out = std.mem.zeroes(wire.OwnedBytesV1);
     var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);

@@ -544,6 +544,7 @@ test "L2 kernel login ABI: a fresh sign-in with no model drops auth.json's api_k
 }
 
 test "L2 kernel login ABI: a sign-in whose auth.json cannot be read is refused before anything is stored, and the stored session stays as it was" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -572,6 +573,7 @@ test "L2 kernel login ABI: a sign-in whose auth.json cannot be read is refused b
 }
 
 test "L2 kernel login ABI: a sign-in whose auth.json is a dangling link is refused and the message says the link points to nothing" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var fixture: Fixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -582,8 +584,7 @@ test "L2 kernel login ABI: a sign-in whose auth.json is a dangling link is refus
     try fixture.setEnv("METASK_SITE_URL", origin);
     _ = try fixture.importToken(try fixture.tokenJson(origin, "at-before-dangling"));
     const session_before = try fixture.read("oauth/metask.json");
-    const link_z = try std.fmt.allocPrintSentinel(a, "{s}/auth.json", .{fixture.root}, 0);
-    try testing.expectEqual(@as(c_int, 0), std.c.symlink("missing-auth.json", link_z.ptr));
+    try @import("platform").test_support.symlinkOrSkip(fixture.tmp.dir, testing.io, "missing-auth.json", "auth.json", .{});
 
     const login = try fixture.begin("{\"method\":\"token_response\",\"progress\":false,\"list_models\":false}");
     defer fixture.release(login);

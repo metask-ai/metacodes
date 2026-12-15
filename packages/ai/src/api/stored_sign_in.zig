@@ -437,6 +437,7 @@ test "stored sign-in restores an auth symlink target without replacing the link"
 }
 
 test "a sign-in is refused before anything is stored when auth.json cannot be read" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     if (std.c.getenv(auth.AUTH_FILE_ENV) != null or std.c.getenv("METACODES_OAUTH_DIR") != null) return error.SkipZigTest;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -465,6 +466,7 @@ test "a sign-in is refused before anything is stored when auth.json cannot be re
 }
 
 test "a sign-in is refused with the dangling-link reason when auth.json links to a file that does not exist" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     if (std.c.getenv(auth.AUTH_FILE_ENV) != null or std.c.getenv("METACODES_OAUTH_DIR") != null) return error.SkipZigTest;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -599,6 +601,7 @@ test "setSessionChoice creates auth.json with the choice when there is none" {
 }
 
 test "setSessionChoice refuses an unreadable auth.json and leaves its bytes whole" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -627,16 +630,12 @@ test "setSessionChoice through a symlink keeps the link and writes the choice in
     defer tmp.cleanup();
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
-    const target = try std.fs.path.join(a, &.{ root, "target.json" });
-    defer a.free(target);
     const link = try std.fs.path.join(a, &.{ root, "auth.json" });
     defer a.free(link);
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "target.json", .data = "{\"api_key\":\"sk-kept\",\"unknown\":true,\"selected_model\":\"old\"}" });
-    const target_z = try a.dupeZ(u8, target);
-    defer a.free(target_z);
     const link_z = try a.dupeZ(u8, link);
     defer a.free(link_z);
-    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(target_z.ptr, link_z.ptr));
+    try @import("platform").test_support.symlinkOrSkip(tmp.dir, std.testing.io, "target.json", "auth.json", .{});
 
     try setSessionChoice(a, link, "glm-5", null);
 

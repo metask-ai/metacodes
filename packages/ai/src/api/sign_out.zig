@@ -199,6 +199,7 @@ test "signing out through a symlinked auth.json removes the file it points to an
 }
 
 test "signing out through a dangling symlinked auth.json removes the link without an error" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     if (std.c.getenv(auth.AUTH_FILE_ENV) != null or std.c.getenv("METACODES_OAUTH_DIR") != null) return error.SkipZigTest;
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -235,6 +236,7 @@ test "signing out refuses a symlinked auth.json whose target is not a regular fi
 }
 
 test "signing out refuses a symlinked auth.json whose target cannot be reached and removes nothing" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     if (std.c.getenv(auth.AUTH_FILE_ENV) != null or std.c.getenv("METACODES_OAUTH_DIR") != null) return error.SkipZigTest;
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
