@@ -3505,18 +3505,19 @@ fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
             }
             KeyCode::Enter => {
                 let cmd = slash[sel];
-                state.menu_sel = 0;
                 let forget = cmd.arg_of == login::FORGET_PARENT;
-                if cmd.requires_args() || (forget && state.composer.text() != cmd.name) {
+                let fill = cmd.requires_args() || (forget && state.composer.text() != cmd.name);
+                if !fill && forget && forget_blocked(state, cmd.name) {
+                    return Some(vec![Effect::Redraw]);
+                }
+                state.menu_sel = 0;
+                if fill {
                     let text = complete::slash_line(&cmd);
                     state.set_draft(&text);
                     if forget {
                         state.forget_fill = Some((state.clock, text));
                     }
                 } else {
-                    if forget && forget_blocked(state, cmd.name) {
-                        return Some(vec![Effect::Redraw]);
-                    }
                     state.set_draft("");
                     state.history_pos = None;
                     return Some(submit(state, cmd.name.to_string()));

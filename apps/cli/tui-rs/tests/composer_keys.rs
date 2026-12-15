@@ -717,3 +717,36 @@ fn a_blocked_enter_leaves_the_draft_cursor_and_undo_history_alone() {
     assert_eq!(d.state.composer.text(), "/logout openrouter");
     assert_eq!(d.state.composer.undo_depth(), depth - 2);
 }
+
+#[test]
+fn a_blocked_menu_enter_keeps_the_selected_row_and_the_menu_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    d.state.slash_rows = vec![
+        row("/logout openrouter2", "/logout"),
+        row("/logout openrouter", "/logout"),
+    ];
+    type_str(&mut d.state, "/logout openrouter");
+    tap(&mut d.state, KeyCode::Down);
+    tap(&mut d.state, KeyCode::Tab);
+    press(&mut d.state, KeyCode::Char('x'), KeyModifiers::NONE);
+    tap(&mut d.state, KeyCode::Backspace);
+    tap(&mut d.state, KeyCode::Down);
+    assert_eq!(d.state.menu_sel, 1);
+    let depth = d.state.composer.undo_depth();
+    let cursor = d.state.composer.cursor();
+    assert!(depth >= 2, "expected undo records, got {depth}");
+    let effects = tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(
+        d.state.menu_sel, 1,
+        "a blocked Enter reset the menu selection"
+    );
+    assert!(
+        !d.state.slash_menu().is_empty(),
+        "a blocked Enter closed the menu"
+    );
+    assert_eq!(d.state.composer.text(), "/logout openrouter");
+    assert_eq!(d.state.composer.cursor(), cursor);
+    assert_eq!(d.state.composer.undo_depth(), depth);
+    assert!(effects.iter().all(|fx| matches!(fx, Effect::Redraw)));
+}
