@@ -185,6 +185,19 @@ Use `model_routes.Session.isBound()` before sending input. The
 `write_notice` callback writes the applicable setup instructions for
 first start or rejected input. An empty result needs no display.
 
+Bind `app.kg_commands.Session` once and call `run` with the text after
+`/kg` and a scratch arena for each command. While the graph is starting,
+the result is `starting`. Once ready, the product runtime uses the active
+client for status, memory sync and edits. The status lists tasks under
+the shared anchor when present, otherwise under the legacy plan and
+inbox roots. For `plan`, pass the returned startup directory and root ID
+to the SDK plan renderer.
+
+Render each result before the next graph operation. Lists and copied
+task text live in the arena. The result can also borrow the input,
+session paths and client diagnostics. Keep all of them alive until
+rendering finishes.
+
 Web and daemon adapters use `app.session_host.Session` to open an SDK
 session. The single-session adapter borrows its product session from the
 launcher. A multi-session daemon owns the pool and each session it takes

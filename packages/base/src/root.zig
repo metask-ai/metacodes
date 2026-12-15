@@ -8,6 +8,7 @@ pub const app = struct {
     pub const account_catalog = @import("app/account_catalog.zig");
     pub const config_reports = @import("app/config_reports.zig");
     pub const invocation = @import("app/invocation.zig");
+    pub const kg_commands = @import("app/kg_commands.zig");
     pub const launcher = @import("app/launcher.zig");
     pub const mcp_probe = @import("app/mcp_probe.zig");
     pub const model_offers = @import("app/model_offers.zig");

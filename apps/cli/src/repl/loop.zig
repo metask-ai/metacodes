@@ -19,6 +19,7 @@ const skill_catalog = @import("../skill_catalog.zig");
 const session_open = @import("../session_open.zig");
 const session_inputs = @import("metacodes-base").app.session_inputs;
 const session_host = @import("metacodes-base").app.session_host;
+const kg_commands = @import("metacodes-base").app.kg_commands;
 const config_reports = @import("metacodes-base").app.config_reports;
 const input = @import("input.zig");
 const copy_select = @import("tui/copy_select.zig");
@@ -274,6 +275,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
 
     const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
     const skills_host = app.skillCommands();
+    const graph = app.kgCommands();
     const product = app.sessionHost();
     const initial = product.launch(product.ctx);
     var abi_start = try startAbi(product, interaction, app.sessionUpdates(), initial, allocator);
@@ -627,7 +629,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .kg => {
-                    try handleKg(app, allocator, command.args);
+                    handleKg(graph, allocator, command.args);
                     continue;
                 },
                 .status => {
@@ -4280,245 +4282,146 @@ fn handleConfigCmd(view: StatusView, rest: []const u8) !void {
 pub const GoalCommand = goal_commands.Command;
 pub const parseGoalCommand = goal_commands.parse;
 
-/// /kg —— KG 用户面(设计 v3-final §7:状态/记忆列表/删除/导出)。
-/// 无参=状态;`mem`=最近记忆;`forget <id>`=删除(投毒自救);`export`=导出 markdown。
-fn handleKg(app: *app_mod.App, gpa: std.mem.Allocator, rest: []const u8) !void {
-    const kg = switch (app.kgForCommand()) {
-        .starting => return cmd_output.print("TinyKG is still starting; its state is joined before your first message.\n", .{}),
-        .unconfigured => |hint| return cmd_output.print("KG unavailable: not configured\nFix: {s}\n", .{hint}),
-        .unavailable => |info| return cmd_output.print("KG unavailable: {s}\nReason: {s}\nFix: {s}\n", .{ info.kind, info.message, info.hint }),
-        .ready => |graph| graph,
-    };
+fn handleKg(graph: kg_commands.Session, gpa: std.mem.Allocator, rest: []const u8) void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
-    const allocator = arena.allocator();
-    const arg = std.mem.trim(u8, rest, " \t");
-
-    if (arg.len == 0) {
-        const status = kg.status();
-        cmd_output.print("KG store: {s}\ndomain:   {s}\n", .{ status.store, status.domain });
-        // 记忆同步检视面(PM P1:autosync 静默失败要可见)。
-        if (status.autosync_ok != 0 or status.autosync_fail != 0) {
-            if (status.autosync_last_err) |e| {
-                cmd_output.print("Memory sync this session: {d} ok, {d} failed (last: {s})\n", .{ status.autosync_ok, status.autosync_fail, e });
-            } else {
-                cmd_output.print("Memory sync this session: {d} ok, {d} failed\n", .{ status.autosync_ok, status.autosync_fail });
+    switch (graph.run(graph.ctx, arena.allocator(), rest)) {
+        .starting => cmd_output.print("TinyKG is still starting; its state is joined before your first message.\n", .{}),
+        .unconfigured => |hint| cmd_output.print("KG unavailable: not configured\nFix: {s}\n", .{hint}),
+        .unavailable => |info| cmd_output.print("KG unavailable: {s}\nReason: {s}\nFix: {s}\n", .{ info.kind, info.message, info.hint }),
+        .usage => |command| switch (command) {
+            .general => cmd_output.print("Usage: /kg [mem | plan | sync]\n", .{}),
+            .merge => cmd_output.print("Usage: /kg merge <from-project-id> <to-project-id>\n", .{}),
+            .forget => cmd_output.print("Usage: /kg forget <node-id> (forget! for nodes derived from memory files)\n", .{}),
+            .refs => cmd_output.print("Usage: /kg refs <task-id> (the id from /kg plan, or kg-<id> in TaskList)\n", .{}),
+            .confirm => cmd_output.print("Usage: /kg confirm <task-id> <acts_on|uses|produces|about> <concept-id>\n", .{}),
+            .correct => cmd_output.print("Usage: /kg correct <task-id> <acts_on|uses|produces|about> <old-concept-id> <new-name>\n", .{}),
+        },
+        .failed => |failure| printKgFailure(failure),
+        .status => |status| printKgStatus(status),
+        .memories => |hits| {
+            if (hits.len == 0) {
+                cmd_output.print("No memories yet.\n", .{});
+                return;
             }
-        }
-        if (kg.memory_dir.len > 0) cmd_output.print("Edited a memory file by hand? /kg sync re-imports it.\n", .{});
-        // 分类结晶发现面(PM 终审:tentative 边无人知晓就永远不结晶)。本 session 有任务
-        // 产出待确认分类 → 提示人类去审阅(concept id 只能从 /kg refs 取,这是唯一入口)。
-        {
-            const pend = kg.pending(allocator);
-            if (pend.len > 0) {
-                const color = std.c.getenv("NO_COLOR") == null;
-                cmd_output.print("{s}{d} task(s) have tentative classifications awaiting review.{s}\n  Review:", .{ if (color) "\x1b[36m" else "", pend.len, if (color) "\x1b[0m" else "" });
-                for (pend, 0..) |t, i| {
-                    if (i >= 8) {
-                        cmd_output.print(" … ({d} total)", .{pend.len});
-                        break;
-                    }
-                    cmd_output.print("{s}/kg refs {d}", .{ if (i == 0) "" else " · ", t });
+            cmd_output.print("Recent memories ({d}):\n", .{hits.len});
+            for (hits) |h| {
+                if (h.label) |l| {
+                    cmd_output.print("  [{d}] {s}({s}): {s}\n", .{ h.node_id, h.kind, l, firstLine(h.text) });
+                } else {
+                    cmd_output.print("  [{d}] {s}: {s}\n", .{ h.node_id, h.kind, firstLine(h.text) });
                 }
-                cmd_output.print("\n", .{});
             }
-        }
-        // 重复 project 检测(旧 bug 时代增殖的同名节点让一半记忆召回不可见,用户自己不可能发现)。
-        if (kg.duplicateProjects(allocator)) |hint| {
-            // NO_COLOR 纪律(L1 血泪:Apple Terminal 系统级 NO_COLOR)。
-            const color = std.c.getenv("NO_COLOR") == null;
-            cmd_output.print("{s}Duplicate project nodes: {s}. /kg projects lists them; /kg merge <from> <to> merges them.{s}\n", .{ if (color) "\x1b[33m" else "", hint, if (color) "\x1b[0m" else "" });
-        }
-        const shown = switch (kg.roots(allocator)) {
-            .none => return,
-            .tasks => |anchor| printKgRootFrontier(allocator, kg, anchor, "Tasks"),
-            .legacy => |roots| blk: {
-                const plan = printKgRootFrontier(allocator, kg, roots.plan, "Plan");
-                const inbox = printKgRootFrontier(allocator, kg, roots.inbox, "Inbox");
-                break :blk plan or inbox;
-            },
-        };
-        if (!shown) cmd_output.print("No active plan or inbox for this project. One appears after a plan is approved or a task is created.\n", .{});
-        return;
-    }
-
-    if (std.mem.eql(u8, arg, "mem")) {
-        const hits = kg.memories(allocator, 15) catch {
-            cmd_output.print("Could not list memories.\n", .{});
-            return;
-        };
-        if (hits.len == 0) {
-            cmd_output.print("No memories yet.\n", .{});
-            return;
-        }
-        cmd_output.print("Recent memories ({d}):\n", .{hits.len});
-        for (hits) |h| {
-            if (h.label) |l| {
-                cmd_output.print("  [{d}] {s}({s}): {s}\n", .{ h.node_id, h.kind, l, firstLine(h.text) });
+        },
+        .plan => |target| {
+            const plan = target orelse return cmd_output.print("This project has no kg_root, so there is no plan to show.\n", .{});
+            printKgPlan(gpa, plan.cwd, plan.root) catch |err| cmd_output.print("Could not render the plan: {s}\n", .{@errorName(err)});
+        },
+        .sync => |stats| cmd_output.print("Memory sync done: {d} imported, {d} failed, {d} skipped (index or invalid path).\n", .{ stats.synced, stats.failed, stats.skipped }),
+        .projects => |listing| {
+            if (listing.len == 0) {
+                cmd_output.print("No project nodes in the store.\n", .{});
             } else {
-                cmd_output.print("  [{d}] {s}: {s}\n", .{ h.node_id, h.kind, firstLine(h.text) });
+                cmd_output.print("Project nodes (id  name):\n{s}Merge duplicates with /kg merge <from-id> <to-id>.\n", .{listing});
             }
-        }
-        return;
+        },
+        .gc => |gc| {
+            const n = gc.count;
+            if (gc.applied) {
+                cmd_output.print("Removed {d} orphan node(s).\n", .{n});
+            } else if (n == 0) {
+                cmd_output.print("No orphan nodes.\n", .{});
+            } else {
+                cmd_output.print("{d} orphan node(s) left by edited or deleted memory files (not recalled). Remove them with /kg gc!\n", .{n});
+            }
+        },
+        .merged => |merged| cmd_output.print("{s}\nProject {d} is now empty; /kg forget {d} removes it.\n", .{ merged.summary, merged.from, merged.from }),
+        .forget => |result| {
+            const id = result.id;
+            switch (result.outcome) {
+                .deleted => cmd_output.print("Deleted node {d}.\n", .{id}),
+                .source => |full| cmd_output.print("Node {d} comes from the memory file {s}; forgetting it brings it back the next time the file is written.\nEmpty the file instead (then /kg sync). To remove it anyway: /kg forget! {d}\n", .{ id, full, id }),
+                .derived => cmd_output.print("Node {d} is derived (a memory file body or a KgRemember projection).\nIf it comes from a memory file, forgetting it brings it back on the next write; edit the source instead (/kg mem shows it).\nTo remove it anyway: /kg forget! {d}\n", .{ id, id }),
+            }
+        },
+        .pending => |pend| {
+            if (pend.len == 0) {
+                cmd_output.print("No classifications awaiting review this session; they appear when a task closes with acts_on/uses/produces.\nUsage: /kg refs <task-id> shows one task's classifications\n", .{});
+                return;
+            }
+            cmd_output.print("Tasks with classifications awaiting review (/kg refs <id> to open):\n", .{});
+            for (pend) |t| cmd_output.print("  /kg refs {d}\n", .{t});
+        },
+        .refs => |report| {
+            const task = report.task;
+            const refs = report.items;
+            cmd_output.print("Classifications of task {d}:\n", .{task});
+            for (refs) |ref| {
+                const end = std.mem.indexOfScalar(u8, ref.text, '\n') orelse ref.text.len;
+                cmd_output.print("  {s:<9} concept {d} [{s}]  {s}\n", .{ @tagName(ref.relation), ref.concept, ref.state, ref.text[0..end] });
+            }
+            if (refs.len == 0) cmd_output.print("None; they appear when the task closes with acts_on/uses/produces.\n", .{});
+            cmd_output.print("Confirm: /kg confirm {d} <rel> <concept-id> · Correct: /kg correct {d} <rel> <old-concept-id> <new-name>\n", .{ task, task });
+        },
+        .confirmed => |ref| cmd_output.print("Confirmed: task {d} {s} concept {d}.\n", .{ ref.task, @tagName(ref.relation), ref.concept }),
+        .corrected => |fix| {
+            const ref = fix.previous;
+            cmd_output.print("Corrected: task {d} {s} {d} → \"{s}\" (old edge removed, confirmed edge added, fix recorded).\n", .{ ref.task, @tagName(ref.relation), ref.concept, fix.name });
+        },
     }
+}
 
-    if (std.mem.eql(u8, arg, "plan")) {
-        const root = kg.planRoot(allocator) orelse return cmd_output.print("This project has no kg_root, so there is no plan to show.\n", .{});
-        printKgPlan(gpa, kg.cwd, root) catch |err| cmd_output.print("Could not render the plan: {s}\n", .{@errorName(err)});
-        return;
+fn printKgFailure(failure: kg_commands.Failure) void {
+    const reason = @errorName(failure.cause);
+    switch (failure.operation) {
+        .memories => cmd_output.print("Could not list memories.\n", .{}),
+        .projects => cmd_output.print("Could not list projects.\n", .{}),
+        .gc => cmd_output.print("gc failed ({s}): {s}\n", .{ reason, failure.detail }),
+        .merge => cmd_output.print("merge failed ({s}): {s}\n", .{ reason, failure.detail }),
+        .forget => cmd_output.print("Delete failed ({s}): {s}\n", .{ reason, failure.detail }),
+        .refs => if (failure.cause == error.InvalidNeighbors) cmd_output.print("Could not parse the neighbors.\n", .{}) else cmd_output.print("Query failed ({s}): {s}\n", .{ reason, failure.detail }),
+        .confirm => cmd_output.print("Confirm failed ({s}): {s}. The classification may not exist yet; it comes from a closed task.\n", .{ reason, failure.detail }),
+        .correct => cmd_output.print("Correction failed ({s}): {s}\n", .{ reason, failure.detail }),
     }
+}
 
-    if (std.mem.eql(u8, arg, "sync")) {
-        const stats = kg.sync(allocator);
-        cmd_output.print("Memory sync done: {d} imported, {d} failed, {d} skipped (index or invalid path).\n", .{ stats.synced, stats.failed, stats.skipped });
-        return;
-    }
-
-    if (std.mem.eql(u8, arg, "projects")) {
-        // PM P0-3:merge 的 <from>/<to> id 此前无处可查(mem 过滤 project kind)——本命令是唯一出口。
-        const listing = kg.projects(allocator) catch {
-            cmd_output.print("Could not list projects.\n", .{});
-            return;
-        };
-        if (listing.len == 0) {
-            cmd_output.print("No project nodes in the store.\n", .{});
+fn printKgStatus(status: kg_commands.Status) void {
+    cmd_output.print("KG store: {s}\ndomain:   {s}\n", .{ status.store, status.domain });
+    if (status.autosync_ok != 0 or status.autosync_fail != 0) {
+        if (status.autosync_last_err) |e| {
+            cmd_output.print("Memory sync this session: {d} ok, {d} failed (last: {s})\n", .{ status.autosync_ok, status.autosync_fail, e });
         } else {
-            cmd_output.print("Project nodes (id  name):\n{s}Merge duplicates with /kg merge <from-id> <to-id>.\n", .{listing});
+            cmd_output.print("Memory sync this session: {d} ok, {d} failed\n", .{ status.autosync_ok, status.autosync_fail });
         }
-        return;
     }
-
-    if (std.mem.eql(u8, arg, "gc") or std.mem.eql(u8, arg, "gc!")) {
-        // gc-md-orphans 接线。默认干跑预览,gc! 真删(对齐 forget/forget! 惯例:
-        // 无预览直接删 + 裸机器输出,用户不敢按)。
-        const apply = std.mem.eql(u8, arg, "gc!");
-        const n = kg.orphanCount(apply) catch |e| {
-            cmd_output.print("gc failed ({s}): {s}\n", .{ @errorName(e), kg.detail() });
-            return;
-        };
-        if (apply) {
-            cmd_output.print("Removed {d} orphan node(s).\n", .{n});
-        } else if (n == 0) {
-            cmd_output.print("No orphan nodes.\n", .{});
-        } else {
-            cmd_output.print("{d} orphan node(s) left by edited or deleted memory files (not recalled). Remove them with /kg gc!\n", .{n});
+    if (status.has_memory_dir) cmd_output.print("Edited a memory file by hand? /kg sync re-imports it.\n", .{});
+    const pend = status.pending;
+    if (pend.len > 0) {
+        const color = std.c.getenv("NO_COLOR") == null;
+        cmd_output.print("{s}{d} task(s) have tentative classifications awaiting review.{s}\n  Review:", .{ if (color) "\x1b[36m" else "", pend.len, if (color) "\x1b[0m" else "" });
+        for (pend, 0..) |t, i| {
+            if (i >= 8) {
+                cmd_output.print(" … ({d} total)", .{pend.len});
+                break;
+            }
+            cmd_output.print("{s}/kg refs {d}", .{ if (i == 0) "" else " · ", t });
         }
-        return;
+        cmd_output.print("\n", .{});
     }
-
-    if (std.mem.startsWith(u8, arg, "merge ")) {
-        // 存量重复 project 节点合并(reparent-contain 增量迁移;输家空壳可再 forget)。
-        var it2 = std.mem.tokenizeAny(u8, arg["merge ".len..], " \t");
-        const from_s = it2.next() orelse "";
-        const to_s = it2.next() orelse "";
-        const from = std.fmt.parseInt(u64, from_s, 10) catch 0;
-        const to = std.fmt.parseInt(u64, to_s, 10) catch 0;
-        if (from == 0 or to == 0) {
-            cmd_output.print("Usage: /kg merge <from-project-id> <to-project-id>\n", .{});
-            return;
-        }
-        const summary = kg.merge(allocator, from, to) catch |e| {
-            cmd_output.print("merge failed ({s}): {s}\n", .{ @errorName(e), kg.detail() });
-            return;
-        };
-        cmd_output.print("{s}\nProject {d} is now empty; /kg forget {d} removes it.\n", .{ summary, from, from });
-        return;
+    if (status.duplicates) |hint| {
+        const color = std.c.getenv("NO_COLOR") == null;
+        cmd_output.print("{s}Duplicate project nodes: {s}. /kg projects lists them; /kg merge <from> <to> merges them.{s}\n", .{ if (color) "\x1b[33m" else "", hint, if (color) "\x1b[0m" else "" });
     }
-
-    if (std.mem.startsWith(u8, arg, "forget ") or std.mem.startsWith(u8, arg, "forget! ")) {
-        const force = std.mem.startsWith(u8, arg, "forget! ");
-        const raw_id = if (force) arg["forget! ".len..] else arg["forget ".len..];
-        const id_str = std.mem.trim(u8, raw_id, " \t");
-        const id = std.fmt.parseInt(u64, id_str, 10) catch {
-            cmd_output.print("Usage: /kg forget <node-id> (forget! for nodes derived from memory files)\n", .{});
-            return;
-        };
-        const outcome = kg.forget(allocator, id, force) catch |e| {
-            cmd_output.print("Delete failed ({s}): {s}\n", .{ @errorName(e), kg.detail() });
-            return;
-        };
-        switch (outcome) {
-            .deleted => cmd_output.print("Deleted node {d}.\n", .{id}),
-            .source => |full| cmd_output.print("Node {d} comes from the memory file {s}; forgetting it brings it back the next time the file is written.\nEmpty the file instead (then /kg sync). To remove it anyway: /kg forget! {d}\n", .{ id, full, id }),
-            .derived => cmd_output.print("Node {d} is derived (a memory file body or a KgRemember projection).\nIf it comes from a memory file, forgetting it brings it back on the next write; edit the source instead (/kg mem shows it).\nTo remove it anyway: /kg forget! {d}\n", .{ id, id }),
-        }
-        return;
-    }
-
-    // /kg refs（无参）—— 列出本 session 有待确认分类的任务,作为发现入口。
-    if (std.mem.eql(u8, arg, "refs")) {
-        const pend = kg.pending(allocator);
-        if (pend.len == 0) {
-            cmd_output.print("No classifications awaiting review this session; they appear when a task closes with acts_on/uses/produces.\nUsage: /kg refs <task-id> shows one task's classifications\n", .{});
-            return;
-        }
-        cmd_output.print("Tasks with classifications awaiting review (/kg refs <id> to open):\n", .{});
-        for (pend) |t| cmd_output.print("  /kg refs {d}\n", .{t});
-        return;
-    }
-
-    // /kg refs <task-id> —— 看某任务的分类投影(acts_on/uses/produces/about + concept id + 两态)。
-    // confirm/correct 需要 concept id,此视图是**获取 id 的唯一入口**——没它这两个命令没法用。
-    if (std.mem.startsWith(u8, arg, "refs ")) {
-        var id_str = std.mem.trim(u8, arg["refs ".len..], " \t");
-        if (std.mem.startsWith(u8, id_str, "kg-")) id_str = id_str["kg-".len..]; // 容忍 TaskList 的 kg-<id> 形式
-        const task = std.fmt.parseInt(u64, id_str, 10) catch {
-            cmd_output.print("Usage: /kg refs <task-id> (the id from /kg plan, or kg-<id> in TaskList)\n", .{});
-            return;
-        };
-        const refs = kg.classifications(allocator, task) catch |e| {
-            if (e == error.InvalidNeighbors) return cmd_output.print("Could not parse the neighbors.\n", .{});
-            cmd_output.print("Query failed ({s}): {s}\n", .{ @errorName(e), kg.detail() });
-            return;
-        };
-        cmd_output.print("Classifications of task {d}:\n", .{task});
-        for (refs) |ref| {
-            const end = std.mem.indexOfScalar(u8, ref.text, '\n') orelse ref.text.len;
-            cmd_output.print("  {s:<9} concept {d} [{s}]  {s}\n", .{ @tagName(ref.relation), ref.concept, ref.state, ref.text[0..end] });
-        }
-        if (refs.len == 0) cmd_output.print("None; they appear when the task closes with acts_on/uses/produces.\n", .{});
-        cmd_output.print("Confirm: /kg confirm {d} <rel> <concept-id> · Correct: /kg correct {d} <rel> <old-concept-id> <new-name>\n", .{ task, task });
-        return;
-    }
-
-    // /kg confirm <task-id> <rel> <concept-id> —— 人类背书一个分类(tentative→confirmed,改动三)。
-    if (std.mem.startsWith(u8, arg, "confirm ")) {
-        var it = std.mem.tokenizeScalar(u8, arg["confirm ".len..], ' ');
-        const task = if (it.next()) |t| (std.fmt.parseInt(u64, t, 10) catch null) else null;
-        const rel = std.meta.stringToEnum(app_mod.KgCommands.Relation, it.next() orelse "");
-        const concept = if (it.next()) |c| (std.fmt.parseInt(u64, c, 10) catch null) else null;
-        if (task == null or rel == null or concept == null) {
-            cmd_output.print("Usage: /kg confirm <task-id> <acts_on|uses|produces|about> <concept-id>\n", .{});
-            return;
-        }
-        kg.confirm(task.?, rel.?, concept.?) catch |e| {
-            cmd_output.print("Confirm failed ({s}): {s}. The classification may not exist yet; it comes from a closed task.\n", .{ @errorName(e), kg.detail() });
-            return;
-        };
-        cmd_output.print("Confirmed: task {d} {s} concept {d}.\n", .{ task.?, @tagName(rel.?), concept.? });
-        return;
-    }
-
-    // /kg correct <task-id> <rel> <old-concept-id> <new-name...> —— 纠正分类(改动四:覆盖+留痕)。
-    if (std.mem.startsWith(u8, arg, "correct ")) {
-        var it = std.mem.tokenizeScalar(u8, arg["correct ".len..], ' ');
-        const task = if (it.next()) |t| (std.fmt.parseInt(u64, t, 10) catch null) else null;
-        const rel = std.meta.stringToEnum(app_mod.KgCommands.Relation, it.next() orelse "");
-        const old_concept = if (it.next()) |c| (std.fmt.parseInt(u64, c, 10) catch null) else null;
-        const new_name = std.mem.trim(u8, it.rest(), " \t");
-        if (task == null or rel == null or old_concept == null or new_name.len == 0) {
-            cmd_output.print("Usage: /kg correct <task-id> <acts_on|uses|produces|about> <old-concept-id> <new-name>\n", .{});
-            return;
-        }
-        kg.correct(task.?, rel.?, old_concept.?, new_name) catch |e| {
-            cmd_output.print("Correction failed ({s}): {s}\n", .{ @errorName(e), kg.detail() });
-            return;
-        };
-        cmd_output.print("Corrected: task {d} {s} {d} → \"{s}\" (old edge removed, confirmed edge added, fix recorded).\n", .{ task.?, @tagName(rel.?), old_concept.?, new_name });
-        return;
-    }
-
-    cmd_output.print("Usage: /kg [mem | plan | sync]\n", .{});
+    const shown = switch (status.roots) {
+        .none => return,
+        .tasks => |anchor| printKgRootFrontier(anchor, "Tasks"),
+        .legacy => |roots| blk: {
+            const plan = printKgRootFrontier(roots.plan, "Plan");
+            const inbox = printKgRootFrontier(roots.inbox, "Inbox");
+            break :blk plan or inbox;
+        },
+    };
+    if (!shown) cmd_output.print("No active plan or inbox for this project. One appears after a plan is approved or a task is created.\n", .{});
 }
 
 fn kgPlanView(api: sdk.Api) sdk.types.JsonRequestFnV1 {
@@ -4566,9 +4469,10 @@ fn costBudgetFromEnv() ?f64 {
     return if (b > 0) b else null;
 }
 
-fn printKgRootFrontier(allocator: std.mem.Allocator, kg: app_mod.KgCommands, root_id: ?u64, label: []const u8) bool {
-    const root = root_id orelse return false;
-    const rows = kg.tasks(allocator, root, 30) catch return false;
+fn printKgRootFrontier(frontier: ?kg_commands.Frontier, label: []const u8) bool {
+    const group = frontier orelse return false;
+    const root = group.root;
+    const rows = group.tasks;
     if (rows.len == 0) return false;
     var actionable: usize = 0;
     for (rows) |r| {

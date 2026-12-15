@@ -85,11 +85,14 @@ def test_prompt_is_up_while_tinykg_never_answers_and_leaving_does_not_wait(bin_p
 
 def test_first_message_waits_for_tinykg_and_esc_stops_the_wait(bin_path):
     with SilentKgService() as kg, SlowMockServer([simple_text("SHOULD_NOT_REACH")]) as srv:
-        raw = run(bin_path, [READY, "type:hello", "key:enter",
+        raw = run(bin_path, [READY, "type:/kg", "key:enter",
+                             wait_for("TinyKG is still starting", 5), READY,
+                             "type:hello", "key:enter",
                              wait_for("Starting TinyKG", 5), "key:esc",
                              wait_for("Interrupted", 5), READY],
                   env=kg.env(), base_url=srv.url, term_size=(24, 100))
     a = TTYAssert(raw, rows=24, cols=100)
+    assert b"TinyKG is still starting" in raw
     if b"Starting TinyKG" not in raw:
         a._fail("a message sent before TinyKG settled should wait for it on the spinner")
     if a.final.find_last_row("Interrupted") is None:
