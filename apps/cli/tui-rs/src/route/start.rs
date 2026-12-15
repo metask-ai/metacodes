@@ -593,7 +593,8 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
             let session_route = named_provider
                 .as_deref()
                 .is_some_and(|name| name.eq_ignore_ascii_case(METASK))
-                && credentials.metask_key(file_key_counts).is_none();
+                && credentials.metask_key(file_key_counts).is_none()
+                && credentials.metask_session().is_some();
             let stored_model = if session_route && model.is_none() {
                 auth.selected_model.clone()
             } else {

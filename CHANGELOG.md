@@ -64,8 +64,9 @@ status, compatibility boundaries, and entry points are defined by
   request to Metask), and does not ask again once one is chosen. `/logout` or
   `metacodes logout` starts this over: the next sign-in asks again. A new
   sign-in with no chosen model also forgets a stored `/model` default; a
-  re-sign-in keeps the chosen model. Esc at the question records nothing. A headless `metacodes -p` or `metacodes-runner`
-  with a Metask sign-in and no model chosen stops before any request and says
+  re-sign-in keeps the chosen model. Esc at the question records nothing. A
+  headless `metacodes -p` or `metacodes-runner` with a Metask sign-in and no
+  model chosen stops before any request and says
   to pass `--model` or open `metacodes` once in a terminal; `--model` and a
   stored `/model` default are used as before.
 - **Generated `chatgpt-codex` model catalog from `openai/codex` (`scripts/sync_codex_models.py`):**

@@ -1029,3 +1029,16 @@ fn a_named_metask_start_with_no_chosen_model_binds_nothing_instead_of_the_first_
         Some(crate::route::Unbound::MetaskModelUnchosen)
     );
 }
+
+#[test]
+fn a_named_metask_start_with_no_sign_in_does_not_say_the_model_is_unchosen() {
+    let mut case = Case::new().state_file(".env", "DEEPSEEK_API_KEY=sk-unit-deepseek-file\n");
+    case.flags.provider = Some("metask".into());
+    let chosen = case.chosen();
+    assert!(chosen.route.is_none(), "{chosen:?}");
+    assert_ne!(
+        chosen.unbound,
+        Some(crate::route::Unbound::MetaskModelUnchosen),
+        "{chosen:?}"
+    );
+}

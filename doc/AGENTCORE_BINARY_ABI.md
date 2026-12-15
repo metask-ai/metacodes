@@ -3408,14 +3408,16 @@ browser on another computer ended on; a refused one is named in
 `paste_refusal`. In `awaiting_input` it takes the key, which is checked with
 the provider and stored. Input in any other state is `INVALID_STATE`.
 
-A provider's sign-in stores its own result. A Metask sign-in stores nothing
-until `complete_login` names the model and reasoning level: a model
-`models_json` lists as served on `/v1/messages` and a level that model offers,
-anything else being `INVALID_ARGUMENT` with the sign-in still waiting. A
-sign-in cancelled while it waits is `cancelled` and stores nothing. It stores the session and the choice, forgets a stored `/model`
-default (`default_unreadable` says the stored default could not be read,
-rather than cleared), and revokes the Metask session it replaced, reporting the outcome as
-`replaced` (`nothing_replaced`, `revoked`, `failed`, `timed_out`,
+A provider's sign-in stores its own result. A Metask sign-in with a model stores
+the session and the choice only once `complete_login` names a model and a level
+that the sign-in's list offers (`models_json`, served on `/v1/messages`), with
+any other choice being `INVALID_ARGUMENT` and the sign-in still waiting. A
+sign-in with a null `model` stores only the session (see below). A sign-in
+cancelled while it waits is `cancelled` and stores nothing. A completed sign-in
+forgets a stored `/model` default only when it stores a choice or is a new
+sign-in (`default_unreadable` says the stored default could not be read,
+rather than cleared), and revokes the Metask session it replaced, reporting the
+outcome as `replaced` (`nothing_replaced`, `revoked`, `failed`, `timed_out`,
 `other_site`). `cancel_login` may be called from any thread and ends the wait
 at its next check; `release_login` cancels and frees the handle, after which
 the handle is invalid. Calls on one handle are otherwise serialized by the

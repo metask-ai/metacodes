@@ -198,11 +198,24 @@ fn captureAuth(allocator: std.mem.Allocator, source: []const u8) !oauth.StoredSn
     return .{ .allocator = allocator, .path = path, .contents = contents };
 }
 
+fn resolveAuthPath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+    var resolved_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    if (pfs.finalPath(path_z, &resolved_buffer)) |resolved| return allocator.dupe(u8, std.mem.span(resolved));
+    return switch (pfs.pathKindNoFollow(path_z)) {
+        .missing => allocator.dupe(u8, path),
+        else => error.UnsafeAuthPath,
+    };
+}
+
 pub fn setSessionChoice(allocator: std.mem.Allocator, path: []const u8, model: []const u8, effort: ?types.ReasoningEffort) !void {
+    const target = try resolveAuthPath(allocator, path);
+    defer allocator.free(target);
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var object = readAuthObject(arena, path) catch |err| switch (err) {
+    var object = readAuthObject(arena, target) catch |err| switch (err) {
         error.NotFound => std.json.ObjectMap.empty,
         else => return err,
     };
@@ -212,25 +225,30 @@ pub fn setSessionChoice(allocator: std.mem.Allocator, path: []const u8, model: [
     } else {
         _ = object.swapRemove("reasoning_effort");
     }
-    try writeAuthObject(allocator, path, object);
+    try writeAuthObject(allocator, target, object);
 }
 
 pub fn dropKeys(allocator: std.mem.Allocator, path: []const u8, names: []const []const u8) !void {
+    const target = try resolveAuthPath(allocator, path);
+    defer allocator.free(target);
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var object = readAuthObject(arena, path) catch |err| switch (err) {
+    var object = readAuthObject(arena, target) catch |err| switch (err) {
         error.NotFound => return,
         else => return err,
     };
     for (names) |name| _ = object.swapRemove(name);
-    try writeAuthObject(allocator, path, object);
+    try writeAuthObject(allocator, target, object);
 }
 
 fn readAuthObject(arena: std.mem.Allocator, path: []const u8) !std.json.ObjectMap {
     const path_z = try arena.dupeZ(u8, path);
     const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return error.NotFound;
+    if (fd < 0) {
+        if (pfs.lastErrnoIs(.NOENT)) return error.NotFound;
+        return error.OpenFailed;
+    }
     defer _ = pfs.close(fd);
     var content = std.ArrayList(u8).empty;
     var buf: [4096]u8 = undefined;
@@ -440,4 +458,56 @@ test "setSessionChoice creates auth.json with the choice when there is none" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("glm-5", parsed.value.object.get("selected_model").?.string);
     try std.testing.expectEqualStrings("low", parsed.value.object.get("reasoning_effort").?.string);
+}
+
+test "setSessionChoice refuses an unreadable auth.json and leaves its bytes whole" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fs.path.join(a, &.{ root, "auth.json" });
+    defer a.free(path);
+    const before = "{\"api_key\":\"sk-kept\",\"selected_model\":\"old\"}";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = before });
+    const path_z = try a.dupeZ(u8, path);
+    defer a.free(path_z);
+    _ = pfs.chmod(path_z.ptr, 0o000);
+    defer _ = pfs.chmod(path_z.ptr, 0o600);
+
+    try std.testing.expect(std.meta.isError(setSessionChoice(a, path, "glm-5", null)));
+
+    _ = pfs.chmod(path_z.ptr, 0o600);
+    const after = try tmp.dir.readFileAlloc(std.testing.io, "auth.json", a, .limited(1 << 16));
+    defer a.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+test "setSessionChoice through a symlink keeps the link and writes the choice into its target" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const target = try std.fs.path.join(a, &.{ root, "target.json" });
+    defer a.free(target);
+    const link = try std.fs.path.join(a, &.{ root, "auth.json" });
+    defer a.free(link);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "target.json", .data = "{\"api_key\":\"sk-kept\",\"unknown\":true,\"selected_model\":\"old\"}" });
+    const target_z = try a.dupeZ(u8, target);
+    defer a.free(target_z);
+    const link_z = try a.dupeZ(u8, link);
+    defer a.free(link_z);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.symlink(target_z.ptr, link_z.ptr));
+
+    try setSessionChoice(a, link, "glm-5", null);
+
+    try std.testing.expect(pfs.pathKindNoFollow(link_z.ptr) == .other);
+    const after = try tmp.dir.readFileAlloc(std.testing.io, "target.json", a, .limited(1 << 16));
+    defer a.free(after);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, after, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("sk-kept", parsed.value.object.get("api_key").?.string);
+    try std.testing.expect(parsed.value.object.get("unknown").?.bool);
+    try std.testing.expectEqualStrings("glm-5", parsed.value.object.get("selected_model").?.string);
 }

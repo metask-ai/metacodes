@@ -395,7 +395,7 @@ def test_cli_login_in_the_browser_stores_the_sign_in_and_asks_for_no_model(bin_p
         assert "Select model" not in text, text
         assert "No model is chosen yet: open metacodes once in a terminal to choose a default model." in text, text
         with open(config) as f:
-            assert json.load(f).get("global_selection") is not None
+            assert json.load(f).get("global_selection") is None
         assert not os.path.exists(os.path.join(state, "auth.json"))
         assert os.path.exists(os.path.join(state, "oauth", "metask.json"))
         for secret in (KEY_SECRET, ACCESS_TOKEN, REFRESH_TOKEN):
@@ -1444,7 +1444,7 @@ def test_login_ends_when_the_authorization_page_refuses_and_stores_nothing(bin_p
         assert not any(path.startswith("/api/oauth/token") for _, path, _ in mock.requests), mock.requests
 
 
-def test_cli_reauth_leaves_the_stored_choice_file_alone_and_asks_nothing(bin_path):
+def test_cli_reauth_drops_the_old_key_keeps_the_other_fields_and_asks_nothing(bin_path):
     if IS_WINDOWS:
         raise SkipTest("file-size failure injection uses POSIX resource limits")
     model = dict(DEFAULT_MODELS[0], id="m" * 3000)
@@ -1459,5 +1459,7 @@ def test_cli_reauth_leaves_the_stored_choice_file_alone_and_asks_nothing(bin_pat
         os.chmod(auth_path, 0o600)
         text = _cli_login_asks_nothing(bin_path, env, ["login", "--provider", "metask", "--no-browser", "--reauth"])
         assert "Stored Metask OAuth session. No secret was printed." in text, text
-        with open(auth_path, "rb") as f:
-            assert f.read() == before_auth
+        with open(auth_path) as f:
+            after = json.load(f)
+        assert "api_key" not in after, after
+        assert after.get("unknown") is True, after
