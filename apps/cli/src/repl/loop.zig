@@ -66,6 +66,7 @@ const permission_mode = @import("metacodes-base").util.permission_mode;
 const PermissionMode = permission_mode.PermissionMode;
 const next_step = @import("metacodes-base").next_step;
 const util_time = @import("metacodes-base").util.time;
+const model_routes = @import("metacodes-base").app.model_routes;
 const model_command = @import("model_command.zig");
 const session_service = @import("../session_service.zig");
 const replay = @import("replay.zig");
@@ -357,7 +358,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         if (interaction.terminate_requested()) break;
 
         // Idle point: nothing reads the model catalog between turns.
-        app.adoptModelCatalogRefresh();
+        interaction.routes.adopt(interaction.routes.ctx);
         _ = syncAbiRoute(&turn_host, abi_start.current().route);
         var idle_skill_reason: skill_catalog.Reason = .{};
         _ = syncAbiSkills(&turn_host, &idle_skill_reason);
@@ -660,7 +661,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 // `/model` / Ctrl+O 的跨 UI picker;两者是不同的问题,合并会让"换账号"和
                 // "换模型"互相顶掉。picker 的 credential 阶段尚未落地(见架构文档未实现清单)。
                 .models => {
-                    if (app.hasAccountKeyList()) {
+                    if (interaction.accounts.isAvailable()) {
                         cmd_output.print("/models is an interactive account-key picker: type it and use the menu. Use /model (or Ctrl+O) to choose a provider, model, and channel.\n", .{});
                     } else {
                         cmd_output.print("/models chooses one of the Metask account's API keys, and this session has no account key list. Use /model (or Ctrl+O) to choose a provider, model, and channel.\n", .{});
@@ -674,7 +675,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                         if (turn_host.region) |region| region.ui.pending_overlay = .model_picker;
                         continue;
                     }
-                    try handleModel(app, allocator, rest, &pending_effort);
+                    try handleModel(interaction.routes, &svc, allocator, rest, &pending_effort);
                     continue;
                 },
                 // issue #16:transcript 查看器从 Ctrl+O 移到 Ctrl+X Ctrl+O,`/transcript`
@@ -712,7 +713,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 },
                 // /effort [level] —— 无参显示当前 reasoning_effort 与当前路由可选的档位;有参切换(只收路由声明的档位)
                 .effort => {
-                    try handleEffort(app, allocator, command.args);
+                    handleEffort(interaction.routes, &svc, command.args);
                     continue;
                 },
                 .mode => {
@@ -1152,7 +1153,7 @@ const TurnInput = struct {
     }
 
     fn picker(ctx: *anyopaque, region: *render_region_mod.RenderRegion, action: tui_backend_mod.PickerAction) ?[]const u8 {
-        const source: *const @import("metacodes-base").app.model_routes.Session = @ptrCast(@alignCast(ctx));
+        const source: *const model_routes.Session = @ptrCast(@alignCast(ctx));
         const routes = source.*;
         const ui = &region.ui;
         switch (action) {
@@ -3006,19 +3007,17 @@ fn historyPath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
 
 // COMMIT/REVIEW/INIT 宏 prompt 常量已归 session_service(U11:web/daemon 同源注入)。
 
-fn handleEffort(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
-    _ = allocator;
-    const levels = app.routeReasoningLevels();
+fn handleEffort(routes: model_routes.Session, svc: *session_service.SessionService, rest: []const u8) void {
+    const reasoning = routes.reasoning(routes.ctx);
+    const levels = reasoning.levels;
     if (rest.len == 0) {
         // 无参:显示当前
-        const cur = app.provider().reasoningEffort();
-        const cur_str = if (cur) |e| @tagName(e) else "not set (the route's default)";
+        const cur_str = if (reasoning.current) |e| @tagName(e) else "not set (the route's default)";
         cmd_output.print("Current reasoning effort: {s}\n", .{cur_str});
         printEffortChoices(levels orelse .initFull());
         return;
     }
     if (std.ascii.eqlIgnoreCase(rest, "default")) {
-        var svc = session_service.SessionService.init(app.sessionCommands());
         _ = svc.clearReasoningEffort();
         cmd_output.print("reasoning effort set to default\n", .{});
         return;
@@ -3029,7 +3028,6 @@ fn handleEffort(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
         return;
     };
     // U11:设置经 service,渲染留此。
-    var svc = session_service.SessionService.init(app.sessionCommands());
     const o = svc.setReasoningEffort(effort);
     if (!o.ok) {
         const why = switch (o.data) {
@@ -3059,13 +3057,13 @@ fn printEffortChoices(levels: std.EnumSet(ReasoningEffort)) void {
     cmd_output.print("Usage: /effort <{s}>\n", .{w.buffered()});
 }
 
-fn reportSaveFailure(failure: ?@import("metacodes-base").app.model_routes.SaveFailure) void {
+fn reportSaveFailure(failure: ?model_routes.SaveFailure) void {
     if (failure) |why| cmd_output.print("{s}Warning: {s} ({s}){s}\n", .{
         session_theme.theme.warn, picker_host.saveFailureText(why), @errorName(why.reason), session_theme.theme.reset,
     });
 }
 
-pub fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8, staged: *ModelsPickerEffort) !void {
+pub fn handleModel(routes: model_routes.Session, svc: *session_service.SessionService, allocator: std.mem.Allocator, rest: []const u8, staged: *ModelsPickerEffort) !void {
     const pending_effort = staged.*;
     staged.* = .none;
     switch (model_command.parseQuery(rest)) {
@@ -3083,23 +3081,16 @@ pub fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
                 cmd_output.print("usage: /model use <model-id>\n", .{});
                 return;
             }
-            const resolved = @import("metacodes-base").app.session_models.resolveTier(app.activeModelTiers(), target_raw);
+            const target = routes.resolve(routes.ctx, target_raw);
             // issue #16: the offer catalog answers first. It knows routes the
             // legacy path cannot express — another vendor, another protocol,
             // another region — and it refuses to guess between them.
-            switch (picker_host.useSelector(app.modelRoutes(), resolved)) {
-                .switched => |failure| {
-                    try pending_effort.apply(app);
-                    cmd_output.print("switched to \x1b[36m{s}\x1b[0m", .{app.activeModel()});
-                    if (app.activeEffortLabel()) |label| cmd_output.print(" reasoning={s}", .{label});
-                    cmd_output.print(" (max_output={d})\n", .{app.provider().maxTokens()});
-                    reportSaveFailure(failure);
-                    return;
-                },
+            const save_failure = switch (picker_host.useSelector(routes, target.model)) {
+                .switched => |failure| failure,
                 .ambiguous => |candidates_found| {
                     cmd_output.print(
                         "\x1b[33m'{s}' matches {d} routes; name one with /model use <offer-id> or pick it in /model:\x1b[0m\n",
-                        .{ resolved, candidates_found.total },
+                        .{ target.model, candidates_found.total },
                     );
                     for (candidates_found.ids[0..candidates_found.len]) |offer_id| {
                         cmd_output.print("  {s}\n", .{&offer_id});
@@ -3115,10 +3106,16 @@ pub fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
                 },
                 // Not a declared offer: proxies and server-catalog models are
                 // legitimate, so the historical path still applies.
-                .not_in_catalog => {},
-            }
-            _ = try switchModel(app, allocator, resolved, pending_effort);
-            return;
+                .not_in_catalog => blk: {
+                    if (!try switchModel(svc, allocator, target)) return;
+                    break :blk null;
+                },
+            };
+            const selected = try routes.finish_selection(routes.ctx, pending_effort);
+            cmd_output.print("switched to \x1b[36m{s}\x1b[0m", .{selected.model});
+            if (selected.effort_label) |label| cmd_output.print(" reasoning={s}", .{label});
+            cmd_output.print(" (max_output={d})\n", .{selected.max_output});
+            reportSaveFailure(save_failure);
         },
     }
 }
@@ -4190,19 +4187,7 @@ fn printModelHelp() void {
     , .{});
 }
 
-pub const ModelsPickerEffort = union(enum) {
-    none,
-    clear,
-    set: ReasoningEffort,
-    fn apply(self: ModelsPickerEffort, app: *app_mod.App) !void {
-        switch (self) {
-            .none => return,
-            .clear => app.clearReasoningEffort(),
-            .set => |effort| try app.setReasoningEffort(effort),
-        }
-        app.persistLoginSelection();
-    }
-};
+pub const ModelsPickerEffort = model_routes.PickerEffort;
 
 pub fn modelsPickerEffort(options: @import("metacodes-base").app.account_catalog.Reasoning, selected: usize) ModelsPickerEffort {
     if (options.len == 0) return .none;
@@ -4210,19 +4195,14 @@ pub fn modelsPickerEffort(options: @import("metacodes-base").app.account_catalog
     return if (choice.effort) |effort| .{ .set = effort } else .clear;
 }
 
-fn switchModel(
-    app: *app_mod.App,
-    allocator: std.mem.Allocator,
-    model: []const u8,
-    pending_effort: ModelsPickerEffort,
-) !bool {
-    var svc = session_service.SessionService.init(app.sessionCommands());
+fn switchModel(svc: *session_service.SessionService, allocator: std.mem.Allocator, target: model_routes.Target) !bool {
+    const model = target.model;
     const o = svc.setResolvedModel(allocator, model) catch |err| {
         if (err == error.OutOfMemory) return err;
         if (@import("metacodes-base").app.session_models.providerForModel(model)) |p| {
             cmd_output.print(
                 "\x1b[31mrefused: {s} belongs to provider {s}, but this session is {s}\x1b[0m\n",
-                .{ model, @tagName(p), @tagName(app.config.provider_kind) },
+                .{ model, @tagName(p), target.provider },
             );
         } else {
             cmd_output.print("\x1b[31mrefused: unknown model id '{s}'\x1b[0m\n", .{model});
@@ -4241,11 +4221,6 @@ fn switchModel(
         return false;
     }
 
-    try pending_effort.apply(app);
-
-    cmd_output.print("switched to \x1b[36m{s}\x1b[0m", .{app.activeModel()});
-    if (app.activeEffortLabel()) |label| cmd_output.print(" reasoning={s}", .{label});
-    cmd_output.print(" (max_output={d})\n", .{app.provider().maxTokens()});
     return true;
 }
 

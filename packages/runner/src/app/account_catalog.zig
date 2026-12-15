@@ -7,7 +7,12 @@ pub fn bind(app: *App) catalog.Source {
 }
 
 pub fn menu(app: *App) catalog.Menu {
-    return .{ .source = bind(app), .ensure_keys = ensureKeys, .select_key = selectKey };
+    return .{ .source = bind(app), .available = available, .ensure_keys = ensureKeys, .select_key = selectKey };
+}
+
+fn available(ctx: *anyopaque) bool {
+    const app: *const App = @ptrCast(@alignCast(ctx));
+    return app.hasAccountKeyList();
 }
 
 fn ensureKeys(ctx: *anyopaque) void {

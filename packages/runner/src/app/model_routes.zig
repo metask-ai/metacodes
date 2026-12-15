@@ -9,6 +9,10 @@ pub fn bind(app: *App) routes.Session {
         .list = list,
         .guide = guide,
         .current = current,
+        .resolve = resolve,
+        .finish_selection = finishSelection,
+        .reasoning = reasoning,
+        .adopt = adopt,
         .poll = poll,
         .progress = progress,
         .retry = retry,
@@ -29,6 +33,39 @@ fn guide(ctx: *anyopaque, arena: std.mem.Allocator) routes.Guide {
 fn current(ctx: *anyopaque) routes.Current {
     const app = session(ctx);
     return .{ .model = if (app.unbound() == null) app.activeModel() else null, .effort = app.config.reasoning_effort };
+}
+
+fn resolve(ctx: *anyopaque, requested: []const u8) routes.Target {
+    const app = session(ctx);
+    return .{
+        .model = @import("metacodes-base").app.session_models.resolveTier(app.activeModelTiers(), requested),
+        .provider = @tagName(app.config.provider_kind),
+    };
+}
+
+fn finishSelection(ctx: *anyopaque, pending: routes.PickerEffort) !routes.Selected {
+    const app = session(ctx);
+    switch (pending) {
+        .none => {},
+        .clear => app.clearReasoningEffort(),
+        .set => |effort| try app.setReasoningEffort(effort),
+    }
+    if (pending != .none) app.persistLoginSelection();
+    return .{
+        .model = app.activeModel(),
+        .effort_label = app.activeEffortLabel(),
+        .max_output = app.provider().maxTokens(),
+    };
+}
+
+fn reasoning(ctx: *anyopaque) routes.Reasoning {
+    const app = session(ctx);
+    const levels = app.routeReasoningLevels();
+    return .{ .current = app.provider().reasoningEffort(), .levels = levels };
+}
+
+fn adopt(ctx: *anyopaque) void {
+    session(ctx).adoptModelCatalogRefresh();
 }
 
 fn poll(ctx: *anyopaque, now: i64) routes.Changes {
