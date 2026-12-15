@@ -14,8 +14,7 @@
 const std = @import("std");
 const sdk = @import("agentcore-sdk");
 const pfs = @import("platform").fs;
-const paths = @import("platform").paths;
-const mcp_startup = @import("metacodes-runner").app.mcp_startup;
+const probe = @import("metacodes-base").app.mcp_probe;
 const util_time = @import("metacodes-base").util.time;
 const terminal_prompt = @import("terminal_prompt.zig");
 const kernel_admin = @import("../kernel_admin.zig");
@@ -59,7 +58,7 @@ const HELP = USAGE ++
     \\
 ;
 
-pub fn run(args: *std.process.Args.Iterator, gpa: std.mem.Allocator, io: std.Io, state_root: []const u8, command: []const u8) u8 {
+pub fn run(args: *std.process.Args.Iterator, gpa: std.mem.Allocator, checker: probe.Checker, state_root: []const u8, command: []const u8) u8 {
     const sub = args.next() orelse {
         std.debug.print("{s}", .{USAGE});
         return 2;
@@ -100,7 +99,7 @@ pub fn run(args: *std.process.Args.Iterator, gpa: std.mem.Allocator, io: std.Io,
         }
         const here = Here.current(arena) catch return 1;
         if (is_remove) return remove(arena, here, state_root, request.name, command);
-        return add(io, arena, here, state_root, request, command);
+        return add(checker, arena, here, state_root, request, command);
     }
     if (std.mem.eql(u8, sub, "list")) {
         var check_servers = true;
@@ -113,7 +112,7 @@ pub fn run(args: *std.process.Args.Iterator, gpa: std.mem.Allocator, io: std.Io,
             } else return unknownArgument(arg);
         }
         const here = Here.current(arena) catch return 1;
-        return list(io, arena, here, state_root, check_servers, command);
+        return list(checker, arena, here, state_root, check_servers, command);
     }
     const is_login = std.mem.eql(u8, sub, "login");
     if (!is_login and !std.mem.eql(u8, sub, "logout")) {
@@ -421,17 +420,16 @@ fn logout(arena: std.mem.Allocator, here: Here, name: []const u8, command: []con
 
 // ── list ─────────────────────────────────────────────────────────────────────
 
-fn list(io: std.Io, arena: std.mem.Allocator, here: Here, state_root: []const u8, check_servers: bool, command: []const u8) u8 {
+fn list(checker: probe.Checker, arena: std.mem.Allocator, here: Here, state_root: []const u8, check_servers: bool, command: []const u8) u8 {
     const servers = switch (configuration(arena, here)) {
         .ok => |value| value,
         .refused => |refusal| return readFailure(@tagName(refusal.@"error")),
         .failed => |why| return readFailure(why),
     };
-    const checked: ?*mcp_startup.Startup = if (check_servers and servers.servers.len != 0) blk: {
+    const checked: []const probe.Result = if (check_servers and servers.servers.len != 0) blk: {
         std.debug.print("Checking {d} MCP {s}…\n", .{ servers.servers.len, if (servers.servers.len == 1) "server" else "servers" });
-        break :blk checkServers(arena, io, here, state_root, .all);
-    } else null;
-    defer if (checked) |startup| startup.cancelAndJoin();
+        break :blk checkServers(arena, checker, here, state_root, .all);
+    } else &.{};
 
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
@@ -443,12 +441,12 @@ fn list(io: std.Io, arena: std.mem.Allocator, here: Here, state_root: []const u8
             w.print("{s}  {s}  {s}  {s}  ({s})\n", .{ server.name, server.transport, server.url orelse "", authState(arena, server, command), server.origin_label }) catch return 1;
         }
         w.print("    configured in {s}\n", .{server.origin_path}) catch return 1;
-        if (checked) |startup| for (startup.jobs) |*job| {
-            if (!std.mem.eql(u8, job.server.name, server.name)) continue;
+        for (checked) |result| {
+            if (!std.mem.eql(u8, result.name, server.name)) continue;
             w.writeAll("    status: ") catch return 1;
-            writeOutcome(w, arena, job, command) catch return 1;
+            writeOutcome(w, result, command) catch return 1;
             w.writeAll("\n") catch return 1;
-        };
+        }
     }
     for (servers.pending) |pending| {
         if (std.mem.eql(u8, pending.reason, "needs_approval")) {
@@ -471,56 +469,23 @@ fn list(io: std.Io, arena: std.mem.Allocator, here: Here, state_root: []const u8
     return 0;
 }
 
-fn checkServers(arena: std.mem.Allocator, io: std.Io, here: Here, state_root: []const u8, select: mcp_startup.Select) ?*mcp_startup.Startup {
-    const status = arena.create(mcp_startup.Status) catch return null;
-    status.* = .{};
-    const startup = mcp_startup.Startup.begin(arena, status, .{
-        .io = io,
+fn checkServers(arena: std.mem.Allocator, checker: probe.Checker, here: Here, state_root: []const u8, select: probe.Selection) []const probe.Result {
+    return checker.check(arena, checker.io, .{
         .state_root = state_root,
-        .home = paths.homeDir() orelse "",
         .cwd = here.cwd,
         .workspace_root = here.workspace_root,
-        .codex_home = paths.codexHomeEnv() orelse "",
         .select = select,
-        .server_logs = false,
-    }) catch return null;
-    startup.join();
-    return startup;
+    }) catch &.{};
 }
 
-fn writeOutcome(w: *std.Io.Writer, arena: std.mem.Allocator, job: *const mcp_startup.Job, command: []const u8) std.Io.Writer.Error!void {
-    switch (job.result) {
-        .pending, .kept => try w.writeAll("not checked"),
-        .connected => |connected| {
-            try w.print("connected, {d} tools (MCP {s})", .{ countTools(arena, connected.tools_json), connected.client.protocol_version });
-        },
-        .failed => |err| {
-            if (err == error.McpAuthRequired) {
-                const configured = switch (job.server.transport) {
-                    .http => |http| http.bearer_token_env_var != null or namesAuthorization(http.headers) or namesAuthorization(http.env_headers),
-                    .stdio => false,
-                };
-                if (configured)
-                    try w.writeAll("the server refused the configured credentials (401/403)")
-                else
-                    try w.print("the server requires authorization (401/403); log in: {s} mcp login {s}", .{ command, job.server.name });
-            } else try w.print("could not connect: {s}", .{mcp_startup.failureDetail(err, job)});
-        },
+fn writeOutcome(w: *std.Io.Writer, result: probe.Result, command: []const u8) std.Io.Writer.Error!void {
+    switch (result.outcome) {
+        .not_checked => try w.writeAll("not checked"),
+        .connected => |connected| try w.print("connected, {d} tools (MCP {s})", .{ connected.tool_count, connected.protocol_version }),
+        .credentials_refused => try w.writeAll("the server refused the configured credentials (401/403)"),
+        .login_required => try w.print("the server requires authorization (401/403); log in: {s} mcp login {s}", .{ command, result.name }),
+        .failed => |detail| try w.print("could not connect: {s}", .{detail}),
     }
-}
-
-fn namesAuthorization(headers: anytype) bool {
-    for (headers) |header| {
-        if (std.ascii.eqlIgnoreCase(header.name, "authorization")) return true;
-    }
-    return false;
-}
-
-fn countTools(arena: std.mem.Allocator, tools_json: []const u8) usize {
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, tools_json, .{}) catch return 0;
-    if (root != .object) return 0;
-    const tools = root.object.get("tools") orelse return 0;
-    return if (tools == .array) tools.array.items.len else 0;
 }
 
 fn authState(arena: std.mem.Allocator, server: Server, command: []const u8) []const u8 {
@@ -555,7 +520,7 @@ fn editFailure(refusal: Refusal) []const u8 {
     return kernel_admin.editFailure(kind, refusal.cause);
 }
 
-fn add(io: std.Io, arena: std.mem.Allocator, here: Here, state_root: []const u8, request: AddRequest, command: []const u8) u8 {
+fn add(checker: probe.Checker, arena: std.mem.Allocator, here: Here, state_root: []const u8, request: AddRequest, command: []const u8) u8 {
     const name = request.name;
     const path = configPath(arena, state_root) catch return 1;
     const entry_json = switch (request.spec) {
@@ -611,14 +576,14 @@ fn add(io: std.Io, arena: std.mem.Allocator, here: Here, state_root: []const u8,
 
     var out: std.Io.Writer.Allocating = .init(arena);
     const w = &out.writer;
-    addReport(w, io, arena, here, state_root, path, request, added, server, command) catch return 1;
+    addReport(w, checker, arena, here, state_root, path, request, added, server, command) catch return 1;
     stdoutWrite(out.written());
     return 0;
 }
 
 fn addReport(
     w: *std.Io.Writer,
-    io: std.Io,
+    checker: probe.Checker,
     arena: std.mem.Allocator,
     here: Here,
     state_root: []const u8,
@@ -643,14 +608,10 @@ fn addReport(
     const server = found orelse return;
     if (request.check) {
         std.debug.print("Checking '{s}'…\n", .{name});
-        if (checkServers(arena, io, here, state_root, .{ .one = name })) |startup| {
-            defer startup.cancelAndJoin();
-            for (startup.jobs) |*job| {
-                if (job.result == .kept) continue;
-                try w.writeAll("Checked: ");
-                try writeOutcome(w, arena, job, command);
-                try w.writeAll(".\n");
-            }
+        for (checkServers(arena, checker, here, state_root, .{ .one = name })) |result| {
+            try w.writeAll("Checked: ");
+            try writeOutcome(w, result, command);
+            try w.writeAll(".\n");
         }
     } else if (!server.isStdio() and !std.mem.eql(u8, server.auth, "bearer_env") and !std.mem.eql(u8, server.auth, "header")) {
         try w.print("If the server requires authorization, log in next: {s} mcp login {s}\n", .{ command, name });
