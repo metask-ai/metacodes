@@ -380,7 +380,7 @@ pub fn parseLayer(
                 if (v == .bool) disable_auto = v.bool;
             }
             if (p.object.get("defaultMode")) |v| {
-                if (v == .string) default_mode = mode_mod.parse(v.string);
+                default_mode = if (v == .string) mode_mod.parse(v.string) else .default;
             }
         }
     }
@@ -393,6 +393,17 @@ pub fn parseLayer(
 }
 
 const startup_default: mode_mod.Mode = .bypass_permissions;
+
+pub fn brokenLayer(source: Source) Layer {
+    return .{
+        .source = source,
+        .allow = &.{},
+        .ask = &.{},
+        .deny = &.{},
+        .disable_bypass_permissions_mode = true,
+        .default_mode = .default,
+    };
+}
 
 pub fn startupMode(settings: ?*const MergedSettings) mode_mod.Mode {
     const merged = settings orelse return startup_default;
@@ -782,4 +793,17 @@ test "defaultMode: an unknown name is fail-closed to default, not bypass" {
     var merged = try testMerged(alloc, &.{.user}, &.{typo.value});
     defer merged.deinit();
     try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&merged));
+}
+
+test "defaultMode: a present value that is not a string is default and outranks a lower layer" {
+    const alloc = std.testing.allocator;
+    var user = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"acceptEdits\"}}", .{});
+    defer user.deinit();
+    for ([_][]const u8{ "{\"permissions\":{\"defaultMode\":null}}", "{\"permissions\":{\"defaultMode\":1}}", "{\"permissions\":{\"defaultMode\":{}}}" }) |src| {
+        var higher = try std.json.parseFromSlice(std.json.Value, alloc, src, .{});
+        defer higher.deinit();
+        var merged = try testMerged(alloc, &.{ .shared_project, .user }, &.{ higher.value, user.value });
+        defer merged.deinit();
+        try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&merged));
+    }
 }

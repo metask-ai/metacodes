@@ -4,6 +4,7 @@
 //! 单层文件不存在 / 解析失败 → 只 log,不阻塞其它层和启动。
 
 const std = @import("std");
+const builtin = @import("builtin");
 const pfs = @import("platform").fs;
 const settings = @import("settings.zig");
 const log = @import("metacodes-base").util.log;
@@ -77,10 +78,27 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) !settings.MergedSettings {
     };
 }
 
+pub fn systemManagedPath() ?[]const u8 {
+    return switch (builtin.os.tag) {
+        .macos => "/Library/Application Support/ClaudeCode/managed-settings.json",
+        .linux => "/etc/claude-code/managed-settings.json",
+        else => null,
+    };
+}
+
 fn defaultManagedPath(p: Paths) ?[]const u8 {
-    if (p.managed) |m| return m;
-    // 平台默认 — 不主动去 stat:返回 null,maybePushFile 跳过
-    return null;
+    return p.managed orelse systemManagedPath();
+}
+
+fn pushBroken(
+    alloc: std.mem.Allocator,
+    layers: *std.ArrayList(settings.Layer),
+    source: settings.Source,
+    path: []const u8,
+    reason: anyerror,
+) !void {
+    log.err("settings", "{s} cannot be read or parsed ({s}): the start is default and bypassPermissions is off", .{ path, @errorName(reason) });
+    try layers.append(alloc, settings.brokenLayer(source));
 }
 
 fn maybePushFile(
@@ -92,21 +110,18 @@ fn maybePushFile(
     const path = path_opt orelse return;
     if (path.len == 0) return;
     const content = readFile(alloc, path) catch |e| {
-        if (e == error.FileNotFound) return; // 沉默
-        log.warn("settings", "read {s} failed: {s}", .{ path, @errorName(e) });
-        return;
+        if (e == error.FileNotFound) return;
+        return pushBroken(alloc, layers, source, path, e);
     };
     defer alloc.free(content);
 
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, content, .{}) catch |e| {
-        log.warn("settings", "parse {s} failed: {s}", .{ path, @errorName(e) });
-        return;
+        return pushBroken(alloc, layers, source, path, e);
     };
     defer parsed.deinit();
 
     const L = settings.parseLayer(alloc, source, parsed.value) catch |e| {
-        log.warn("settings", "build layer {s} failed: {s}", .{ path, @errorName(e) });
-        return;
+        return pushBroken(alloc, layers, source, path, e);
     };
     errdefer L.deinit(alloc);
     try layers.append(alloc, L);
@@ -124,7 +139,7 @@ fn readFile(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
     @memcpy(pbuf[0..path.len], path);
     pbuf[path.len] = 0;
     const fd = pfs.open(@ptrCast(&pbuf), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return error.FileNotFound;
+    if (fd < 0) return if (pfs.lastErrnoIs(.NOENT)) error.FileNotFound else error.OpenFailed;
     defer _ = pfs.close(fd);
 
     var all: std.ArrayList(u8) = .empty;
@@ -181,4 +196,96 @@ test "load: cli layer parse + evaluate" {
     var mctx = @import("rule_spec.zig").MatchContext{};
     try testing.expectEqual(settings.Decision.allow, settings.evaluate(&ms, &mctx, "Bash", "{\"command\":\"git status\"}"));
     try testing.expectEqual(settings.Decision.deny, settings.evaluate(&ms, &mctx, "Bash", "{\"command\":\"git push\"}"));
+}
+
+fn writeSettingsFile(path: [:0]const u8, body: []const u8) !void {
+    const fd = pfs.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+    if (fd < 0) return error.WriteFailed;
+    defer _ = pfs.close(fd);
+    _ = pfs.write(fd, body);
+}
+
+test "load: a settings file that does not parse starts in default and bypass stays off" {
+    const alloc = testing.allocator;
+    var path_buf: [512]u8 = undefined;
+    const path = @import("metacodes-base").tools.test_tmp.path(&path_buf, "cczig_broken_settings.json");
+    try writeSettingsFile(path, "{\"permissions\":{\"defaultMode\":\"dontAsk\",");
+    defer pfs.unlinkPath(path.ptr) catch {};
+
+    var ms = try load(alloc, .{ .cli = path, .home = "", .project_root = null, .managed = null });
+    defer ms.deinit();
+    try testing.expectEqual(@as(usize, 1), ms.layers.len);
+    try testing.expectEqual(@import("mode.zig").Mode.default, settings.startupMode(&ms));
+    try testing.expect(!ms.allowsMode(.bypass_permissions));
+}
+
+test "load: a settings path that cannot be read starts in default and bypass stays off" {
+    const alloc = testing.allocator;
+    var path_buf: [512]u8 = undefined;
+    const path = @import("metacodes-base").tools.test_tmp.path(&path_buf, "cczig_unreadable_settings");
+    _ = pfs.rmdir(path.ptr);
+    _ = pfs.mkdir(path.ptr, 0o755);
+    defer _ = pfs.rmdir(path.ptr);
+
+    var ms = try load(alloc, .{ .cli = path, .home = "", .project_root = null, .managed = null });
+    defer ms.deinit();
+    try testing.expectEqual(@import("mode.zig").Mode.default, settings.startupMode(&ms));
+    try testing.expect(!ms.allowsMode(.bypass_permissions));
+}
+
+test "load: a missing settings file is no layer, and bypass is the start" {
+    const alloc = testing.allocator;
+    var path_buf: [512]u8 = undefined;
+    const path = @import("metacodes-base").tools.test_tmp.path(&path_buf, "cczig_missing_settings.json");
+    _ = pfs.unlinkPath(path.ptr) catch {};
+
+    var ms = try load(alloc, .{ .cli = path, .home = "", .project_root = null, .managed = null });
+    defer ms.deinit();
+    try testing.expectEqual(@as(usize, 0), ms.layers.len);
+    try testing.expectEqual(@import("mode.zig").Mode.bypass_permissions, settings.startupMode(&ms));
+}
+
+test "load: managed settings outrank the cli layer" {
+    const alloc = testing.allocator;
+    var managed_buf: [512]u8 = undefined;
+    const managed = @import("metacodes-base").tools.test_tmp.path(&managed_buf, "cczig_managed_settings.json");
+    var cli_buf: [512]u8 = undefined;
+    const cli = @import("metacodes-base").tools.test_tmp.path(&cli_buf, "cczig_managed_cli_settings.json");
+    try writeSettingsFile(managed, "{\"permissions\":{\"defaultMode\":\"dontAsk\"}}");
+    defer pfs.unlinkPath(managed.ptr) catch {};
+    try writeSettingsFile(cli, "{\"permissions\":{\"defaultMode\":\"acceptEdits\"}}");
+    defer pfs.unlinkPath(cli.ptr) catch {};
+
+    var ms = try load(alloc, .{ .managed = managed, .cli = cli, .home = "", .project_root = null });
+    defer ms.deinit();
+    try testing.expectEqual(@import("mode.zig").Mode.dont_ask, settings.startupMode(&ms));
+}
+
+test "load: a managed disableBypassPermissionsMode applies to the whole session" {
+    const alloc = testing.allocator;
+    var managed_buf: [512]u8 = undefined;
+    const managed = @import("metacodes-base").tools.test_tmp.path(&managed_buf, "cczig_managed_disable_settings.json");
+    var cli_buf: [512]u8 = undefined;
+    const cli = @import("metacodes-base").tools.test_tmp.path(&cli_buf, "cczig_managed_disable_cli.json");
+    try writeSettingsFile(managed, "{\"permissions\":{\"disableBypassPermissionsMode\":true}}");
+    defer pfs.unlinkPath(managed.ptr) catch {};
+    try writeSettingsFile(cli, "{\"permissions\":{\"defaultMode\":\"bypassPermissions\"}}");
+    defer pfs.unlinkPath(cli.ptr) catch {};
+
+    var ms = try load(alloc, .{ .managed = managed, .cli = cli, .home = "", .project_root = null });
+    defer ms.deinit();
+    try testing.expectEqual(@import("mode.zig").Mode.default, settings.startupMode(&ms));
+}
+
+test "systemManagedPath: macOS and Linux use the documented locations, other systems have none" {
+    const expected: ?[]const u8 = switch (builtin.os.tag) {
+        .macos => "/Library/Application Support/ClaudeCode/managed-settings.json",
+        .linux => "/etc/claude-code/managed-settings.json",
+        else => null,
+    };
+    if (expected) |want| {
+        try testing.expectEqualStrings(want, systemManagedPath().?);
+    } else {
+        try testing.expect(systemManagedPath() == null);
+    }
 }

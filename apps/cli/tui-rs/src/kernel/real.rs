@@ -311,6 +311,8 @@ pub struct RealConfig {
     pub model: String,
     pub permission_mode: String,
     pub bypass_disabled: bool,
+    pub auto_disabled: bool,
+    pub startup_notices: Vec<String>,
     pub shell: ShellPolicy,
     pub builtin_tools: Vec<String>,
     pub allowed_tools: Vec<String>,
@@ -362,6 +364,8 @@ impl RealConfig {
             model,
             permission_mode: "default".into(),
             bypass_disabled: false,
+            auto_disabled: false,
+            startup_notices: Vec::new(),
             shell: ShellPolicy::Unrestricted,
             builtin_tools: tools.clone(),
             allowed_tools: tools,
@@ -2044,6 +2048,7 @@ impl Kernel for RealKernel {
             cwd: self.config.workspace_root.display().to_string(),
             permission_mode: self.config.permission_mode.clone(),
             bypass_disabled: self.config.bypass_disabled,
+            auto_disabled: self.config.auto_disabled,
             unbound,
             started_without_metask_sign_in: self
                 .binding
@@ -2051,10 +2056,17 @@ impl Kernel for RealKernel {
                 .is_some_and(|b| b.started_without_metask_sign_in),
             first_start: self.binding.as_ref().is_some_and(|b| b.first_start),
             notices: self
-                .binding
-                .as_ref()
-                .map(|b| b.notices.clone())
-                .unwrap_or_default(),
+                .config
+                .startup_notices
+                .iter()
+                .cloned()
+                .chain(
+                    self.binding
+                        .as_ref()
+                        .map(|b| b.notices.clone())
+                        .unwrap_or_default(),
+                )
+                .collect(),
             banner_alerts: self.alerts.clone(),
             config_problems: self.problems.summary(),
             preset: self.binding.as_ref().and_then(|b| b.preset.clone()),

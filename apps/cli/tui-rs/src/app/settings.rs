@@ -13,6 +13,7 @@ pub use crate::kernel::PermissionRules as Rules;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PermissionPlaces {
+    pub managed: Option<PathBuf>,
     pub home: Option<PathBuf>,
     pub project_root: Option<PathBuf>,
     pub cli: CliPermissions,
@@ -44,9 +45,22 @@ fn push_csv(into: &mut Vec<String>, csv: &str) {
     }
 }
 
+pub fn managed_settings_path() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        Some(PathBuf::from(
+            "/Library/Application Support/ClaudeCode/managed-settings.json",
+        ))
+    } else if cfg!(target_os = "linux") {
+        Some(PathBuf::from("/etc/claude-code/managed-settings.json"))
+    } else {
+        None
+    }
+}
+
 impl PermissionPlaces {
     pub fn discover(cwd: &Path, home: Option<PathBuf>) -> Self {
         Self {
+            managed: managed_settings_path(),
             home: home.filter(|h| !h.as_os_str().is_empty()),
             project_root: project_root(cwd),
             cli: CliPermissions::default(),
@@ -64,6 +78,9 @@ impl PermissionPlaces {
 
     pub fn files(&self) -> Vec<PathBuf> {
         let mut out = Vec::new();
+        if let Some(path) = &self.managed {
+            out.push(path.clone());
+        }
         if let Some(path) = &self.cli.settings {
             out.push(path.clone());
         }
@@ -289,8 +306,40 @@ struct ReportPermissions {
     disable_bypass: Option<serde_json::Value>,
     #[serde(default, rename = "disableAutoMode")]
     disable_auto: Option<serde_json::Value>,
-    #[serde(default, rename = "defaultMode")]
+    #[serde(default, rename = "defaultMode", deserialize_with = "present_value")]
     default_mode: Option<serde_json::Value>,
+}
+
+fn present_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+enum LayerRead {
+    Missing,
+    Broken,
+    Parsed(ReportPermissions),
+}
+
+fn read_layer(path: &Path) -> LayerRead {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return LayerRead::Missing,
+        Err(_) => return LayerRead::Broken,
+    };
+    match serde_json::from_str::<ReportLayer>(&text) {
+        Ok(layer) => LayerRead::Parsed(layer.permissions.unwrap_or_default()),
+        Err(_) => LayerRead::Broken,
+    }
+}
+
+fn broken_layer() -> ReportPermissions {
+    ReportPermissions {
+        default_mode: Some(serde_json::Value::String("default".into())),
+        disable_bypass: Some(serde_json::Value::Bool(true)),
+        ..Default::default()
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -307,10 +356,19 @@ impl PermissionPlaces {
     fn report_layers(&self) -> Vec<ReportPermissions> {
         self.layer_files()
             .into_iter()
-            .filter_map(|(_, path)| {
-                let text = fs::read_to_string(path).ok()?;
-                serde_json::from_str::<ReportLayer>(&text).ok()?.permissions
+            .filter_map(|(_, path)| match read_layer(&path) {
+                LayerRead::Missing => None,
+                LayerRead::Broken => Some(broken_layer()),
+                LayerRead::Parsed(permissions) => Some(permissions),
             })
+            .collect()
+    }
+
+    pub fn broken_settings_files(&self) -> Vec<PathBuf> {
+        self.layer_files()
+            .into_iter()
+            .filter(|(_, path)| matches!(read_layer(path), LayerRead::Broken))
+            .map(|(_, path)| path)
             .collect()
     }
 
@@ -332,8 +390,13 @@ impl PermissionPlaces {
         let requested = self
             .report_layers()
             .iter()
-            .find_map(|p| p.default_mode.as_ref().and_then(|v| v.as_str()))
-            .map(|name| super::reports::parse_mode(name).unwrap_or("default"))
+            .find_map(|p| {
+                p.default_mode.as_ref().map(|v| {
+                    v.as_str()
+                        .and_then(super::reports::parse_mode)
+                        .unwrap_or("default")
+                })
+            })
             .unwrap_or("bypassPermissions");
         let disabled = match requested {
             "bypassPermissions" => self.bypass_disabled(),
@@ -345,6 +408,9 @@ impl PermissionPlaces {
 
     pub fn layer_files(&self) -> Vec<(&'static str, PathBuf)> {
         let mut out = Vec::new();
+        if let Some(path) = &self.managed {
+            out.push(("managed", path.clone()));
+        }
         if let Some(path) = &self.cli.settings {
             out.push(("cli", path.clone()));
         }

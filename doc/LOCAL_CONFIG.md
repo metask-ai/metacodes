@@ -492,9 +492,13 @@ tools and commands that metacodes runs do not see its values.
 `.claude/settings.json` is not this file, and it is read for permissions only.
 Its `permissions.defaultMode` names the mode a start runs in when `--permission`
 is not given, and a `permissions.disableBypassPermissionsMode: true` in any of
-its layers keeps the start and Shift+Tab out of `bypassPermissions`. Without
-either, a start runs in `bypassPermissions`. The order, and the rules that still
-apply in every mode, are in [doc/API.md](API.md#permission-modes-at-startup).
+its layers keeps the start and `/mode` out of `bypassPermissions`. Without
+either, a start runs in `bypassPermissions`. A managed file
+(`/Library/Application Support/ClaudeCode/managed-settings.json` on macOS,
+`/etc/claude-code/managed-settings.json` on Linux) is the highest layer; Windows
+has no managed layer yet. A settings file that cannot be parsed starts in
+`default` with bypass off. The order, and the rules that still apply in every
+mode, are in [doc/API.md](API.md#permission-modes-at-startup).
 
 ## Checking it
 

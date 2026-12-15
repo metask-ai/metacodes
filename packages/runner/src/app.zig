@@ -1342,6 +1342,11 @@ pub const App = struct {
         app.loadSettings() catch |err| {
             @import("metacodes-internal").util.log.debug("permission", "no settings loaded: {s}", .{@errorName(err)});
         };
+        if (!app.config.permission_mode_explicit) {
+            const startup = @import("metacodes-internal").permission.settings.startupMode(if (app.settings) |*merged| merged else null);
+            app.config.permission_mode = startup;
+            app.setPermMode(startup);
+        }
 
         // 初始化 job registry
         app.jobs = JobRegistry.init(allocator) catch |err| blk: {
@@ -6184,11 +6189,6 @@ pub const App = struct {
         };
         @import("metacodes-internal").util.log.info("permission", "settings loaded: {d} layer(s)", .{app.settings.?.layers.len});
 
-        if (!app.config.permission_mode_explicit) {
-            const startup = @import("metacodes-internal").permission.settings.startupMode(&app.settings.?);
-            app.config.permission_mode = startup;
-            app.setPermMode(startup);
-        }
         // disableBypassPermissionsMode / disableAutoMode 强制:若 settings 禁用了某模式
         // 而当前正处于该模式,降级到 default + 警告(对齐官方:这两个开关是硬约束)。
         // U2 S2:读走 permMode()(单一源),降级只写 ctx。init 时 ctx 已由 createContext 播种。
@@ -7973,9 +7973,9 @@ test "U2 S2: permission_mode 单一源 — permMode 读 ctx,cyclePermMode 只写
     try std.testing.expectEqual(types.PermissionMode.default, app.permMode());
     app.cyclePermMode(); // default → accept_edits
     try std.testing.expectEqual(types.PermissionMode.accept_edits, app.permMode());
-    app.cyclePermMode(); // accept_edits → bypass_permissions
+    app.cyclePermMode();
     try std.testing.expectEqual(types.PermissionMode.bypass_permissions, app.permMode());
-    app.cyclePermMode(); // bypass_permissions → default
+    app.cyclePermMode();
     try std.testing.expectEqual(types.PermissionMode.default, app.permMode());
 
     // task#14 修复机制:直写 permission_ctx.mode 的路径,permMode()=ctx 即时反映

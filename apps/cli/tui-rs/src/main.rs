@@ -451,6 +451,17 @@ fn run_kernel(args: Args, newline: Option<Newline>) -> ExitCode {
         .unwrap_or_else(|| places.startup_mode());
     config.permission_mode = metacodes_tui::app::reports::internal_mode(startup).to_string();
     config.bypass_disabled = places.bypass_disabled();
+    config.auto_disabled = places.auto_disabled();
+    config.startup_notices = places
+        .broken_settings_files()
+        .iter()
+        .map(|path| {
+            format!(
+                "settings file {} cannot be read or parsed: starting in default and bypassPermissions is off",
+                path.display()
+            )
+        })
+        .collect();
     config.resume_session_id = args.resume;
     config.stall_gate = args.stall_gate;
     config.additional_dirs = add_dirs.clone();

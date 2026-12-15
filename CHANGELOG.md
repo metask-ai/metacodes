@@ -63,6 +63,10 @@ status, compatibility boundaries, and entry points are defined by
 
 - **`/mode auto` runs Write, Edit, Bash and the other tools without asking.** Protected paths, `permissions.deny` and `permissions.ask` rules, the credential-store guard and `disableAutoMode` still apply.
 
+- **Breaking for AgentCore ABI and SDK hosts: `auto` (code 3) runs host and MCP Tools without a prompt.** Before, a Host received a permission prompt for each host or MCP Tool call under `auto`; now those calls run unless a deny or ask rule, a protected path, the credential-store guard, or the Host's own policy stops them. `default` (code 0) still asks. ABI and SDK hosts do not load settings files, so `disableBypassPermissionsMode` and `disableAutoMode` do not apply to them ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md)).
+- **`-p` and CI runs now default to `bypassPermissions`:** with no `--permission` and no settings default, write and exec tools run without a prompt; pass `--permission default` to keep the prompts ([doc/API.md](doc/API.md#permission-modes-at-startup)).
+- **The managed settings file is read on macOS and Linux:** `/Library/Application Support/ClaudeCode/managed-settings.json` on macOS and `/etc/claude-code/managed-settings.json` on Linux are the highest settings layer. Windows has no managed layer yet and does not read one.
+
 - **Slimmed `metacodes --help` and added `metacodes --help-all`:** `metacodes --help`
   now fits on one screen with grouped `Usage`, `Commands`, `Options`, and `Headless`
   sections covering everyday commands and flags, while `metacodes --help-all` prints
@@ -131,6 +135,11 @@ status, compatibility boundaries, and entry points are defined by
 - **The Rust TUI's `/mode ` lists the five modes** (`default`, `acceptEdits`, `auto`, `dontAsk`, `bypassPermissions`) with a one-line description, after a space or on Tab.
 
 - **The Rust SDK's `permission_mode_code` accepts `full_access`**, the name the TUI keeps for `bypassPermissions`, so the internal state can be sent back to the session.
+
+- **A settings file that cannot be read or parsed starts in `default` and turns bypass off:** before, the file was ignored and the start was `bypassPermissions`. A warning names the file without printing its contents.
+- **A `defaultMode` that is not a string starts in `default`:** `null`, a number, or an object now counts as that layer setting `default`, instead of falling through to a lower layer.
+- **`/mode bypassPermissions` and `/mode auto` are refused in the Rust TUI when the settings disable them:** the refusal is said in the transcript, as the Zig interface says it.
+- **A settings reload keeps the mode in force:** `/add-dir`, a working-root change, and worktree moves no longer reset the mode to the startup value.
 
 - **Mouse-drag copy in the Rust TUI no longer shifts the transcript or flashes
   a full-screen clear:** `view::layout` now reserves a permanent 1-row notice

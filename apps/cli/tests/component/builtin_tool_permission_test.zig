@@ -348,6 +348,30 @@ test "L2 disableBypassPermissionsMode turns the bypass startup into default, whi
     try expectMonitorCase(.{ .settings = "{\"permissions\":{\"defaultMode\":\"bypassPermissions\",\"disableBypassPermissionsMode\":true}}", .answer = .deny_once, .asks = true, .runs = false, .refusal = DECLINED });
 }
 
+test "L2 an /add-dir settings reload keeps the mode the user set" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var home: Home = undefined;
+    try home.init(null);
+    defer home.deinit();
+    var server = try harness.MockServer.startCassette(&.{FINAL_SSE}, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    var session: Session = undefined;
+    try session.init(url, null);
+    defer session.deinit();
+    try std.testing.expectEqualStrings("bypass_permissions", @tagName(session.app.permMode()));
+    session.app.setPermMode(.default);
+
+    try home.tmp.dir.createDirPath(std.testing.io, "extra");
+    const extra = try std.fmt.allocPrint(a, "{s}/extra", .{home.root});
+    defer a.free(extra);
+    try session.app.addDirectory(extra);
+    try std.testing.expectEqualStrings("default", @tagName(session.app.permMode()));
+}
+
 test "L2 bypassPermissions still asks before a Monitor command that reads a credential store" {
     try expectMonitorCase(.{ .mode = "bypassPermissions", .command = READS_KEYCHAIN, .asks = true, .runs = false, .refusal = DECLINED });
 }

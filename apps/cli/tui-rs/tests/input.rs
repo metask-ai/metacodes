@@ -740,6 +740,35 @@ fn shift_tab_skips_bypass_when_settings_disable_it() {
 }
 
 #[test]
+fn mode_command_refuses_bypass_and_auto_before_the_kernel_is_asked_when_settings_disable_them() {
+    let mut d = driver("user q\nassistant a\nend\n");
+    d.state.info.bypass_disabled = true;
+    typed(&mut d, "/mode bypassPermissions");
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.state.info.permission_mode, "default");
+    assert!(d.kernel.modes.is_empty());
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultDanger,
+            "Permission mode not changed: bypassPermissions is disabled by settings".into()
+        )
+    );
+    d.state.composer.set_text("");
+    d.state.info.auto_disabled = true;
+    typed(&mut d, "/mode auto");
+    d.event(key(KeyCode::Enter));
+    assert!(d.kernel.modes.is_empty());
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultDanger,
+            "Permission mode not changed: auto mode is disabled by settings".into()
+        )
+    );
+}
+
+#[test]
 fn typing_mode_and_a_space_lists_the_five_modes_with_descriptions() {
     let mut d = driver("user q\nassistant a\nend\n");
     typed(&mut d, "/mode ");

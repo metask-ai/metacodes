@@ -1891,24 +1891,43 @@ With no `--permission`, a product start (the Rust TUI, the Zig interface, `-p`,
 `--web` and `serve`) runs in the first of these that is set:
 
 1. `--permission <mode>` (or `--permission-mode`).
-2. `permissions.defaultMode` in `.claude/settings.json`, read from the layers
-   in priority order: managed, the `--settings` file, `settings.local.json`,
-   the project's `settings.json`, then `~/.claude/settings.json`. The first
-   layer that sets it wins. An unrecognised name starts in `default`.
+2. `permissions.defaultMode` in the settings layers, in priority order: the
+   managed file, the `--settings` file, `settings.local.json`, the project's
+   `settings.json`, then `~/.claude/settings.json`. The first layer that sets
+   it wins. A value that is not a string, or a name that is not a mode, starts
+   in `default`.
 3. `bypassPermissions`.
+
+The managed file is `/Library/Application Support/ClaudeCode/managed-settings.json`
+on macOS and `/etc/claude-code/managed-settings.json` on Linux. Windows has no
+managed layer yet: it is not read there.
+
+A settings file that exists but cannot be read or parsed counts as a layer that
+sets `default` and turns bypass off. The start is `default`, `/mode` and
+Shift+Tab refuse `bypassPermissions` for that run, and a warning names the file
+without printing its contents.
 
 `disableBypassPermissionsMode: true` in any layer turns a `bypassPermissions`
 start into `default`, and Shift+Tab and `/mode` refuse it. `disableAutoMode`
-does the same to an `auto` start. The AgentCore C ABI is unchanged:
+does the same to an `auto` start. The mode is chosen once, when the session
+starts: a settings reload (for example `/add-dir` or a working-root change)
+keeps the mode in force. The AgentCore C ABI is unchanged:
 `permission_mode_code` 0 is still `default`, and an explicit `default` (from
 `--permission default`, `/mode default` or the ABI) asks as before.
 
 Shift+Tab cycles `default` → `acceptEdits` → `bypassPermissions` → `default`
-in the Rust TUI and the Zig interface, skipping `bypassPermissions` when the
-settings disable it. `auto` runs Write, Edit, Bash and the other tools without
-asking; the protected paths, the `permissions.deny` and `permissions.ask`
-rules, the credential-store guard and `disableAutoMode` still apply, in every
+in the Rust TUI and the Zig runtime, skipping `bypassPermissions` when the
+settings disable it. The built-in Zig interface (`--zig-tui`) keeps its
+two-state Shift+Tab (`default` ↔ `acceptEdits`) for now: it is frozen and is
+being retired, and it does not reach `bypassPermissions` by Shift+Tab.
+
+`auto` runs Write, Edit, Bash, built-in tools, host tools and MCP tools without
+asking. The protected paths, the `permissions.deny` and `permissions.ask`
+rules, the credential-store guard and `disableAutoMode` still apply in every
 mode. The Rust TUI's `/mode ` lists the five modes with a short description.
+
+AgentCore ABI and SDK hosts do not load settings files, so `disableBypassPermissionsMode`
+and `disableAutoMode` do not apply to them; the host decides which modes it offers.
 
 ### Permission modes the settings disable
 

@@ -144,6 +144,7 @@ pub struct SessionInfo {
     pub cwd: String,
     pub permission_mode: String,
     pub bypass_disabled: bool,
+    pub auto_disabled: bool,
     pub unbound: Option<String>,
     pub started_without_metask_sign_in: bool,
     pub first_start: bool,

@@ -1285,11 +1285,8 @@ const AbiSession = struct {
         const permission_mode = if (settings != null and !settings.?.allowsMode(stored_mode)) .default else stored_mode;
         const external_fallback: session_permission.Decision = if (tool.namespace == .builtin)
             .ask
-        else switch (permission_mode) {
-            .dont_ask => .deny,
-            .bypass_permissions, .bypass => .allow,
-            .default, .accept_edits, .auto, .prompt => .ask,
-        };
+        else
+            externalModeFallback(permission_mode);
         var file_target = session_permission.deriveFileTarget(
             allocator,
             tool,
@@ -13676,7 +13673,7 @@ test "Revision 6 MCP schema denial precedes Permission callback eligibility" {
     };
     for ([_]ModeCase{
         .{ .mode = .accept_edits, .expected = .ask },
-        .{ .mode = .auto, .expected = .ask },
+        .{ .mode = .auto, .expected = .allow },
         .{ .mode = .dont_ask, .expected = .deny },
         .{ .mode = .bypass_permissions, .expected = .allow },
     }) |case| {
@@ -19093,4 +19090,26 @@ test "active Run preflight and RunCheckpointMeasurer reserve pending image deliv
         exact_run + parts_trailer,
         measurer.measurer().measure(&fixture.session.core_session.conversation).?,
     );
+}
+
+fn externalModeFallback(mode: core.types.PermissionMode) session_permission.Decision {
+    return switch (mode) {
+        .dont_ask => .deny,
+        .bypass_permissions, .bypass, .auto => .allow,
+        .default, .accept_edits, .prompt => .ask,
+    };
+}
+
+test "external tools fall back to the mode: auto and bypass run them, default and acceptEdits ask, dontAsk denies" {
+    const mode = @import("metacodes-guard").permission.mode;
+    const expected = [_]struct { mode: mode.Mode, want: session_permission.Decision }{
+        .{ .mode = .default, .want = .ask },
+        .{ .mode = .accept_edits, .want = .ask },
+        .{ .mode = .auto, .want = .allow },
+        .{ .mode = .dont_ask, .want = .deny },
+        .{ .mode = .bypass_permissions, .want = .allow },
+    };
+    for (expected) |case| {
+        try std.testing.expectEqual(case.want, externalModeFallback(case.mode));
+    }
 }
