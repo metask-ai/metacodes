@@ -699,7 +699,7 @@ assistant Mixed 中英混排 line that is long enough to wrap 宽字符 at the r
 #[test]
 fn check8_every_frame_is_synchronized_and_hides_cursor_first() {
     let steps = NO_EMOJI.lines().count();
-    let mut s = start(NO_EMOJI, 80, 24);
+    let mut s = start(NO_EMOJI, 80, 12);
     s.advance(steps, steps);
     s.send(b"\x1b[200~typed text \xe4\xb8\xad\xe6\x96\x87\x1b[201~");
     s.wait_for("draft", |s| s.draft_lines().concat().contains("typed text"));
@@ -744,7 +744,7 @@ fn check8_every_frame_is_synchronized_and_hides_cursor_first() {
 
     let vt = s.lines();
     let dir = tempfile::tempdir().unwrap();
-    let Some((py, resize_note)) = python_replay(&raw, 24, 80, dir.path()) else {
+    let Some((py, resize_note)) = python_replay(&raw, 12, 80, dir.path()) else {
         assert!(
             std::env::var_os("CI").is_none(),
             "CI screen replay requires python3 and tests/tty/screen.py"

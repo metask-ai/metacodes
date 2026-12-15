@@ -186,7 +186,7 @@ impl Viewer {
             .visual_lines(width)
             .iter()
             .enumerate()
-            .filter(|(_, v)| v.prefix.contains("❯ ") || v.text.contains("❯ "))
+            .filter(|(_, v)| v.prefix.contains("❯ "))
             .map(|(i, _)| i)
             .collect()
     }
@@ -208,17 +208,21 @@ impl Viewer {
 
     pub fn key(&mut self, key: KeyEvent, width: u16, height: u16) -> Step {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         let max = self.max_top(width, height);
         let view = Self::view_rows(height);
         let top = self.top(width, height);
         let next = match key.code {
             KeyCode::Esc | KeyCode::Char('q') if !ctrl => return Step::Done,
             KeyCode::Char('c') if ctrl => return Step::Done,
+            KeyCode::Char(_) if ctrl || alt => return Step::None,
             KeyCode::Up | KeyCode::Char('k') => top.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char(' ') => (top + 1).min(max),
+            KeyCode::Down | KeyCode::Char('j') => (top + 1).min(max),
+            KeyCode::Char(' ') => (top + view).min(max),
             KeyCode::PageUp => top.saturating_sub(view),
             KeyCode::PageDown => (top + view).min(max),
-            KeyCode::Char('g') => 0,
+            KeyCode::Char('g') if !shift => 0,
             KeyCode::Char('G') => max,
             KeyCode::Char('d') => (top + view / 2).min(max),
             KeyCode::Char('u') => top.saturating_sub(view / 2),

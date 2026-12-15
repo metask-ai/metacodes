@@ -260,6 +260,9 @@ impl Transcript {
 
     pub fn scroll_up_by(&mut self, width: u16, height: u16, step: usize) {
         let top = self.top_index(width, height);
+        if top == 0 {
+            return;
+        }
         let next = top.saturating_sub(step);
         if let Some(anchor) = self.anchor_at(width, next) {
             if self.anchor.is_none() {

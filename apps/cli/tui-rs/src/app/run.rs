@@ -311,12 +311,19 @@ where
             }
             if crate::term::take_continued() {
                 guard.reconcile()?;
+                titles.forget();
                 pending.dirty = true;
                 pending.urgent = true;
                 pending.clear = true;
             }
             for job in std::mem::take(&mut pending.jobs) {
                 let event = run_terminal_job(&job, &mut terminal, &guard, &marks, &term_env)?;
+                if matches!(job, Effect::Suspend) {
+                    titles.forget();
+                    pending.dirty = true;
+                    pending.urgent = true;
+                    pending.clear = true;
+                }
                 finish_terminal_job(&mut state, &job, event, &mut kernel, &mut pending);
                 follow_size(&mut state, &mut kernel, &mut pending);
             }
@@ -794,16 +801,46 @@ impl Titles {
         out.flush()
     }
 
-    fn update(&mut self, terminal: &mut Terminal<Backend>, state: &UiState) -> io::Result<()> {
-        let phase = title_phase(state);
+    fn forget(&mut self) {
+        self.last = None;
+    }
+
+    fn due(&mut self, phase: title::Phase) -> Option<String> {
         if self.last == Some(phase) {
-            return Ok(());
+            return None;
         }
         self.last = Some(phase);
-        match title::sequence(&title::compose(&self.dir, phase)) {
+        title::sequence(&title::compose(&self.dir, phase))
+    }
+
+    fn update(&mut self, terminal: &mut Terminal<Backend>, state: &UiState) -> io::Result<()> {
+        match self.due(title_phase(state)) {
             Some(seq) => self.write(terminal, &seq),
             None => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod titles_tests {
+    use super::Titles;
+    use crate::term::title::Phase;
+
+    fn titles() -> Titles {
+        Titles {
+            enabled: true,
+            dir: "metacodes".into(),
+            last: None,
+        }
+    }
+
+    #[test]
+    fn the_title_is_written_again_after_a_resume() {
+        let mut t = titles();
+        assert!(t.due(Phase::ActionRequired).is_some());
+        assert!(t.due(Phase::ActionRequired).is_none());
+        t.forget();
+        assert!(t.due(Phase::ActionRequired).is_some());
     }
 }
 

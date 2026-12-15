@@ -143,6 +143,17 @@ pub fn mouse(state: &mut UiState, ev: MouseEvent) -> Vec<Effect> {
         }
         return vec![Effect::Redraw];
     }
+    if matches!(
+        ev.kind,
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+    ) && (state.dialog.is_some()
+        || state.help_dialog.is_some()
+        || state.login_dialog.is_some()
+        || state.skills_dialog.is_some()
+        || state.switcher.view != super::agents::AgentView::Closed)
+    {
+        return Vec::new();
+    }
     match ev.kind {
         MouseEventKind::ScrollUp => {
             state.clear_kept_selection();
