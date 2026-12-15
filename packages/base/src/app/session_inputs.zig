@@ -99,6 +99,37 @@ pub const Worktree = struct {
     repo_root: []const u8,
 };
 
+pub const StallGate = enum { host_default, enforce, observe, off };
+
+pub const TurnPolicy = struct {
+    pub const Mode = enum { enforce, observe };
+    pub const Check = struct { command: []const u8, mode: Mode, max_continuations: ?u8 };
+    pub const Verifier = struct { mode: Mode, model: ?[]const u8 };
+    pub const Cadence = struct { observe: bool, first: ?u32, second: ?u32 };
+
+    check_gate: ?Check = null,
+    isolated_verifier: ?Verifier = null,
+    learning_turn: ?Mode = null,
+    test_integrity: ?Mode = null,
+    stall_gate: StallGate = .host_default,
+    delivery_cadence: ?Cadence = null,
+    progress_updates: bool = true,
+    progress_updates_observe: bool = false,
+};
+
+pub const Turn = struct {
+    pub const Model = struct {
+        provider: []const u8,
+        model: []const u8,
+        permission_mode: []const u8,
+        max_input_tokens: u64,
+        max_output_tokens: u64,
+    };
+
+    model: Model,
+    policy: TurnPolicy,
+};
+
 pub const Launch = struct {
     workspace: Workspace,
     route: Route,
@@ -107,7 +138,7 @@ pub const Launch = struct {
     mode: PermissionMode,
     policy: Policy,
     configured_mcp: bool,
-    stall_gate: enum { host_default, enforce, observe, off },
+    stall_gate: StallGate,
     worktree: ?Worktree,
 };
 

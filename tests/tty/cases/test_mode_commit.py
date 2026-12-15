@@ -47,6 +47,15 @@ def test_T08c_each_shift_tab_encoding_cycles_once_at_the_prompt(bin_path):
             raise AssertError(f"{key}: {e}") from e
 
 
+def test_permissions_matches_the_mode_selected_with_shift_tab(bin_path):
+    raw = run(bin_path, [READY, "key:shift_tab", wait_for("accept edits on", 10),
+                         "type:/permissions", "key:enter", wait_for("Permission mode:", 10)],
+              permission="default")
+    a = TTYAssert(raw)
+    a.assert_footer_mode("accept edits")
+    a.assert_prose_contains("Permission mode: acceptEdits")
+
+
 def test_T08e_mode_set_on_the_session_carries_into_a_cleared_session(bin_path):
     raw = run(bin_path, ["sleep:0.8", "key:shift_tab", "sleep:0.2", "key:shift_tab", "sleep:0.3",
                          "type:/clear", "key:enter", "sleep:1.0",

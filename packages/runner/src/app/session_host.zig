@@ -31,6 +31,8 @@ pub fn interaction(app: *App) host.Interaction {
         .ctx = app,
         .routes = app.modelRoutes(),
         .settings = settings,
+        .turn = turn,
+        .permission_report = root.PermissionPolicy.reportPermissions,
         .cancel = cancel,
         .background = background,
         .select_directory = selectDirectory,
@@ -46,6 +48,21 @@ fn settings(ctx: *anyopaque) host.Interaction.Settings {
         .state_root = app.stateRoot(),
         .verbose = app.config.verbose,
         .persists = Permissions.alwaysComesBack(permission.always_allow == .settings_file, permission.match_ctx.home, permission.match_ctx.project_root, app.project_dir),
+    };
+}
+
+fn turn(ctx: *anyopaque, mode: @import("metacodes-base").util.permission_mode.PermissionMode) @import("metacodes-base").app.session_inputs.Turn {
+    const app = session(ctx);
+    const provider = app.provider();
+    return .{
+        .model = .{
+            .provider = @tagName(app.config.provider_kind),
+            .model = app.activeModel(),
+            .permission_mode = @tagName(mode),
+            .max_input_tokens = provider.maxInputTokens(),
+            .max_output_tokens = provider.maxTokens(),
+        },
+        .policy = root.turnPolicy(&app.config),
     };
 }
 

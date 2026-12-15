@@ -60,7 +60,8 @@ pub const task_panel = @import("task_panel.zig");
 const tui_backend_mod = @import("tui/tui_backend.zig");
 const terminal_title = @import("tui/terminal_title.zig");
 const ReasoningEffort = @import("metacodes-base").util.reasoning_effort.ReasoningEffort;
-const PermissionMode = @import("metacodes-base").util.permission_mode.PermissionMode;
+const permission_mode = @import("metacodes-base").util.permission_mode;
+const PermissionMode = permission_mode.PermissionMode;
 const next_step = @import("metacodes-base").next_step;
 const util_time = @import("metacodes-base").util.time;
 const model_command = @import("model_command.zig");
@@ -764,7 +765,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .permissions => {
-                    handlePermissions(app);
+                    handlePermissions(allocator, &abi_start.interaction, abi_mode.read());
                     continue;
                 },
                 .theme => {
@@ -999,17 +1000,6 @@ fn printAbiNotice(_: *anyopaque, message: []const u8) void {
     cmd_output.print("{s}{s}{s}\n", .{ session_theme.theme.warn, message, session_theme.theme.reset });
 }
 
-fn abiModelContext(app: *app_mod.App, mode: PermissionMode) run_policy.ModelContext {
-    const provider = app.provider();
-    return .{
-        .provider = @tagName(app.config.provider_kind),
-        .model = app.activeModel(),
-        .permission_mode = @tagName(mode),
-        .max_input_tokens = provider.maxInputTokens(),
-        .max_output_tokens = provider.maxTokens(),
-    };
-}
-
 const AbiMode = struct {
     frontend: *foreground.Frontend,
     pending: std.atomic.Value(u8) = .init(none),
@@ -1044,7 +1034,7 @@ const AbiMode = struct {
 
     fn cycle(ctx: *anyopaque) void {
         const self: *AbiMode = @ptrCast(@alignCast(ctx));
-        self.set(app_mod.App.nextPermMode(self.read()));
+        self.set(permission_mode.nextInteractive(self.read()));
     }
 
     fn set(self: *AbiMode, mode: PermissionMode) void {
@@ -1352,10 +1342,12 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
         return;
     }
 
-    var prepared = try abi_run_policy.Prepared.init(allocator, kind, app.config, .{
+    const interaction = &host.start.interaction;
+    const turn = interaction.turn(interaction.ctx, host.mode.read());
+    var prepared = try abi_run_policy.Prepared.init(allocator, kind, turn.policy, .{
         .journal_available = true,
         .evaluation = host.evaluation,
-        .model = abiModelContext(app, AbiMode.read(host.mode)),
+        .model = turn.model,
         .abort = host.start.product.abort,
         .limits = .{ .max_turns = maxTurnsFromEnv(), .cost_budget_usd = costBudgetFromEnv() },
     });
@@ -5188,20 +5180,21 @@ pub fn writeAgentsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
 }
 
 /// /permissions：显示当前权限模式 + 已从 config.json 加载的细粒度规则。
-fn handlePermissions(app: *app_mod.App) void {
-    cmd_output.print("Permission mode: {s} · Shift+Tab to cycle\n", .{modeName(app.permission_ctx.modeValue())});
-    if (app.rule_set) |rs| {
-        if (rs.rules.items.len == 0) {
+fn handlePermissions(gpa: std.mem.Allocator, interaction: *const session_host.Interaction, mode: PermissionMode) void {
+    cmd_output.print("Permission mode: {s} · Shift+Tab to cycle\n", .{modeName(mode)});
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const report = interaction.permission_report(interaction.ctx, arena.allocator()) catch {
+        cmd_output.print("Could not load permission rules: out of memory.\n", .{});
+        return;
+    };
+    if (report.rules) |rules| {
+        if (rules.len == 0) {
             cmd_output.print("Rules: none\n", .{});
         } else {
-            cmd_output.print("Rules ({d}):\n", .{rs.rules.items.len});
-            for (rs.rules.items) |r| {
-                const dec = switch (r.decision) {
-                    .allow => "allow",
-                    .deny => "deny",
-                    .ask => "ask",
-                };
-                cmd_output.print("  [{s}] tool={s}", .{ dec, r.tool });
+            cmd_output.print("Rules ({d}):\n", .{rules.len});
+            for (rules) |r| {
+                cmd_output.print("  [{s}] tool={s}", .{ r.decision, r.tool });
                 if (r.command_prefix) |p| cmd_output.print(" command_prefix=\"{s}\"", .{p});
                 if (r.path_glob) |g| cmd_output.print(" path_glob=\"{s}\"", .{g});
                 cmd_output.print("\n", .{});
@@ -5211,21 +5204,18 @@ fn handlePermissions(app: *app_mod.App) void {
         cmd_output.print("Rules: none · add permissions.allow/ask/deny to .claude/settings.json\n", .{});
     }
 
-    // 新 schema settings 层(permissions.allow/ask/deny)
-    if (app.settings) |*s| {
-        if (s.layers.len != 0) cmd_output.print("Settings layers ({d}):\n", .{s.layers.len});
-        for (s.layers) |L| {
-            cmd_output.print("  [{s}] allow={d} ask={d} deny={d}\n", .{
-                @tagName(L.source), L.allow.len, L.ask.len, L.deny.len,
-            });
-            for (L.allow) |r| cmd_output.print("      allow: {s}\n", .{r.raw});
-            for (L.ask) |r| cmd_output.print("      ask:   {s}\n", .{r.raw});
-            for (L.deny) |r| cmd_output.print("      deny:  {s}\n", .{r.raw});
-            for (L.additional_directories) |d| cmd_output.print("      +dir:  {s}\n", .{d});
-        }
-        if (s.isBypassDisabled()) cmd_output.print("  disableBypassPermissionsMode: true\n", .{});
-        if (s.isAutoModeDisabled()) cmd_output.print("  disableAutoMode: true\n", .{});
+    if (report.layers.len != 0) cmd_output.print("Settings layers ({d}):\n", .{report.layers.len});
+    for (report.layers) |L| {
+        cmd_output.print("  [{s}] allow={d} ask={d} deny={d}\n", .{
+            L.source, L.allow.len, L.ask.len, L.deny.len,
+        });
+        for (L.allow) |r| cmd_output.print("      allow: {s}\n", .{r});
+        for (L.ask) |r| cmd_output.print("      ask:   {s}\n", .{r});
+        for (L.deny) |r| cmd_output.print("      deny:  {s}\n", .{r});
+        for (L.additional_directories) |d| cmd_output.print("      +dir:  {s}\n", .{d});
     }
+    if (report.bypass_disabled) cmd_output.print("  disableBypassPermissionsMode: true\n", .{});
+    if (report.auto_disabled) cmd_output.print("  disableAutoMode: true\n", .{});
 }
 
 /// /theme:列当前 / 切预设(dark / light / mono / auto)

@@ -134,6 +134,18 @@ after switching foreground sessions. Use the active SDK run for input
 control when available. During startup waits and compaction, the fallback
 cancels the provider currently in use.
 
+After synchronizing the route, call `Interaction.turn` with the foreground
+permission mode, including a pending choice. The result borrows the active
+model and policy strings until the next change. Serialize the constraints
+and copy the evaluation metadata before handing off a run. A skill or macro
+keeps the cost budget and clears prompt-only gates. The SDK supplies the
+actual request limits when it checks the evaluation budget.
+
+For `/permissions`, use the same foreground mode as the status bar.
+`Interaction.permission_report` uses a scratch arena for the rule lists
+and borrows strings from the current settings. A null legacy list means
+no rule file was loaded. A loaded file can have an empty list.
+
 At idle, read the current route without refreshing credentials. Before a
 turn, use one `refresh_route` result for the active route and model tiers.
 Propagate a changed credential to the team and foreground and background

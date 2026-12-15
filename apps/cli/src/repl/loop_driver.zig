@@ -14,7 +14,7 @@ pub const Driver = struct {
     gpa: std.mem.Allocator,
     remaining: *u32,
 
-    pub fn step(self: Driver, frontend: *foreground.Frontend, queue: *MsgQueue, config: anytype, bindings: policy.Bindings, options: sdk.types.RunOptionsV1, controls: Controls) !?sdk.types.RunResultV1 {
+    pub fn step(self: Driver, frontend: *foreground.Frontend, queue: *MsgQueue, config: @import("metacodes-base").app.session_inputs.TurnPolicy, bindings: policy.Bindings, options: sdk.types.RunOptionsV1, controls: Controls) !?sdk.types.RunResultV1 {
         if (!loop_control.inputReady(self.remaining.*, queue.len(), bindings.abort.isAborted())) return null;
         const client: loop_control.Client = .{ .session = frontend.session(), .remaining = self.remaining };
         const gate = try client.gate(self.gpa, queue.len(), bindings.abort.isAborted());
