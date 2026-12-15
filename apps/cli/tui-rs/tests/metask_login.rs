@@ -936,4 +936,10 @@ fn the_wheel_scrolls_the_metask_model_list_over_the_dialog_and_the_transcript_el
     d.event(mouse(MouseEventKind::ScrollUp, 0));
     assert!(!d.state.transcript.is_following());
     assert_eq!(cursor(&d), before);
+    d.state.skills_dialog = Some(metacodes_tui::app::skills::SkillsDialog::new(
+        None,
+        Vec::new(),
+    ));
+    d.event(mouse(MouseEventKind::ScrollDown, row));
+    assert_ne!(cursor(&d), before);
 }

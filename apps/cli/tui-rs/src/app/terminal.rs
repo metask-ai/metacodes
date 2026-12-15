@@ -81,14 +81,17 @@ fn wheel_hits_model_picker(state: &UiState, row: u16) -> bool {
         || state.help_dialog.is_some()
         || state.login_dialog.is_some()
         || state.metask_kept.is_some()
-        || state.skills_dialog.is_some()
-        || state.teamwork.as_ref().is_some_and(|p| p.shows_dialog())
     {
         return false;
     }
-    let picker_open = match &state.metask_dialog {
-        Some(dialog) => dialog.stage == super::metask::Stage::ChooseModel,
-        None => state.picker.is_some(),
+    let picker_open = if let Some(dialog) = &state.metask_dialog {
+        dialog.stage == super::metask::Stage::ChooseModel
+    } else if state.skills_dialog.is_some()
+        || state.teamwork.as_ref().is_some_and(|p| p.shows_dialog())
+    {
+        false
+    } else {
+        state.picker.is_some()
     };
     if !picker_open {
         return false;
