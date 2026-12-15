@@ -1185,6 +1185,91 @@ pub fn drive(state: *const StateSource, allocator: std.mem.Allocator, mode: Driv
     return exit_code;
 }
 
+pub const SessionBinding = struct {
+    app: *app_mod.App,
+    state: StateSource = undefined,
+    abi: WebAbi = undefined,
+    config_sink: WebConfigSink = undefined,
+
+    pub fn prepareSingleDaemon(self: *SessionBinding) !@import("metacodes-base").util.session_id.SessionId {
+        try self.app.installSigintHandler();
+        return self.app.session_id;
+    }
+
+    pub fn open(self: *SessionBinding, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, resources: *abi_host.OwnedBackend, generating: *std.atomic.Value(bool)) !void {
+        const wb = &resources.backend;
+        wb.abort = &self.app.abort;
+        wb.usage_totals = &self.app.usage;
+        const session = openAbiSession(self.app, gpa, kernel, resources) catch |err| {
+            log.err("web", "the agent kernel refused the web session: {s}", .{@errorName(err)});
+            return err;
+        };
+        errdefer closeOrDefer(session);
+        self.abi = try WebAbi.init(gpa, session, self.app);
+        errdefer self.abi.deinit();
+        try self.abi.publish();
+        self.state = .{
+            .app = self.app,
+            .wb = wb,
+            .inbox = resources.inbox.?,
+            .journal = wb.journal,
+            .generating = generating,
+            .abi = &self.abi,
+        };
+        self.config_sink = .{ .wb = wb, .mode_source = .kernel };
+        self.app.setConfigEventSink(self.config_sink.sink());
+    }
+
+    pub fn view(self: *SessionBinding) server_mod.SessionView {
+        return .{
+            .journal = self.state.journal,
+            .web_backend = self.state.wb,
+            .inbox = self.state.inbox,
+            .abort = &self.app.abort,
+            .generating = self.state.generating,
+            .state_ctx = @ptrCast(&self.state),
+            .state_fn = &StateSource.snapshot,
+            .command_fn = &StateSource.command,
+            .spans_fn = &StateSource.spans,
+        };
+    }
+
+    pub fn startServer(self: *SessionBinding, gpa: std.mem.Allocator, surface: server_mod.Surface) !*WebServer {
+        const v = self.view();
+        return WebServer.start(gpa, surface, .{
+            .journal = v.journal,
+            .web_backend = v.web_backend,
+            .inbox = v.inbox,
+            .abort = v.abort,
+            .generating = v.generating,
+            .state_ctx = v.state_ctx,
+            .state_fn = v.state_fn,
+            .command_fn = v.command_fn,
+            .spans_fn = v.spans_fn,
+        });
+    }
+
+    pub fn close(self: *SessionBinding) !void {
+        self.app.setConfigEventSink(null);
+        try self.abi.session.close();
+        self.abi.deinit();
+    }
+
+    pub fn deinit(self: *SessionBinding) void {
+        self.app.setConfigEventSink(null);
+        const session = self.abi.session;
+        self.abi.deinit();
+        closeOrDefer(session);
+    }
+
+    fn closeOrDefer(session: *abi_session.Session) void {
+        session.close() catch |err| {
+            log.err("web", "Session destroy refused; retaining callbacks: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
+            session.deferClose();
+        };
+    }
+};
+
 /// 跑 web 会话直到退出(空闲期 SIGINT)。返回进程退出码。`surface` = bind 地址/端口、
 /// token、/health 版本(main 解析 flag+env,#251-#253)。
 pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.Surface) !u8 {
@@ -1194,64 +1279,25 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
     // 不依赖调用方传入的 allocator 是否线程安全。生命周期 = 本函数,deinit 成对。
     const web_alloc = std.heap.c_allocator;
 
+    var binding = SessionBinding{ .app = app };
+    var generating = std.atomic.Value(bool).init(false);
     const resources = try abi_host.OwnedBackend.create(web_alloc);
-    const wb = &resources.backend;
-    const journal = wb.journal;
-    wb.abort = &app.abort;
-    wb.usage_totals = &app.usage;
+    try binding.open(web_alloc, kernel, resources, &generating);
+    defer binding.deinit();
 
-    const session = openAbiSession(app, web_alloc, kernel, resources) catch |err| {
-        log.err("web", "the agent kernel refused the web session: {s}", .{@errorName(err)});
-        return err;
-    };
-    defer session.close() catch |err| {
-        log.err("web", "Session destroy refused; retaining callbacks: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
-        session.deferClose();
-    };
-    var abi = try WebAbi.init(web_alloc, session, app);
-    defer abi.deinit();
-    try abi.publish();
-
-    // U5 B2:session_lifecycle.created 作 journal 第一条(seq 0)——事件流建立点，
-    // 任何后来 attach 的客户端(since=0/快照重放)都见 session 边界起点。
-    journalSessionLifecycle(journal, web_alloc, .{ .created = abi.session_id });
-    const inbox = resources.inbox.?;
-    var generating_flag = std.atomic.Value(bool).init(false);
-    var state_src = StateSource{ .app = app, .wb = wb, .inbox = inbox, .journal = journal, .generating = &generating_flag, .abi = &abi };
-
-    // U4 A4:装配 config 变更 sink(model/mode/dirs/reasoning 变更 → journal → SSE)。
-    // setConfigEventSink 同步设 App sink + permission_ctx.event_sink(mode),并 **seed snapshot_cache**。
-    // **U5 review MINOR#3:必须在 WebServer.start **之前**装配**——否则 [start, setSink) 窗口内 HTTP
-    // 线程 snapshot() 撞 null-cache fallback(直读 app.additionalDirs(),driver 若此刻 mutate 则 UAF)。
-    // 提前 seed 关死该窗口:server 起来时 cache 必已就位。defer setConfigEventSink(null) 注册在
-    // srv.stop 之前 → LIFO 保证它在 server 停后才清(无 HTTP 线程读已清 sink)。
-    var config_sink = WebConfigSink{ .wb = wb, .mode_source = .kernel };
-    app.setConfigEventSink(config_sink.sink());
-    defer app.setConfigEventSink(null);
-
-    const srv = try WebServer.start(web_alloc, surface, .{
-        .journal = journal,
-        .web_backend = wb,
-        .inbox = inbox,
-        .abort = &app.abort,
-        // /interrupt 只在生成期放行:空闲期的 abort 是本 driver 的"优雅退出"信号
-        // (终端 SIGINT 专属),不能让浏览器 Stop 按钮误杀 daemon。
-        .generating = &generating_flag,
-        .state_ctx = @ptrCast(&state_src),
-        .state_fn = &StateSource.snapshot,
-        .command_fn = &StateSource.command,
-        .spans_fn = &StateSource.spans,
-    });
+    const journal = binding.state.journal;
+    journalSessionLifecycle(journal, web_alloc, .{ .created = binding.abi.session_id });
+    const srv = try binding.startServer(web_alloc, surface);
     // 关停顺序契约(见 WebServer.stop doc):先 close journal 唤醒 SSE,再 stop。
     defer srv.stop();
     defer journal.close();
     // U5 B2:closed 在 journal.close() **之前** emit(LIFO:此 defer 后注册→先运行)——
     // SSE 客户端在 session_closed 传输帧前先收到 journal 里的 lifecycle.closed 事件。
-    defer journalSessionLifecycle(journal, web_alloc, .{ .closed = abi.session_id });
+    defer journalSessionLifecycle(journal, web_alloc, .{ .closed = binding.abi.session_id });
 
     srv.announce("metacodes web UI");
 
-    const exit_code = drive(&state_src, web_alloc, .web);
+    const exit_code = drive(&binding.state, web_alloc, .web);
     std.debug.print("\nweb session closed.\n", .{});
     return exit_code;
 }

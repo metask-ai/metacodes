@@ -64,7 +64,6 @@ const web_session = @import("../web/session.zig");
 const server_mod = @import("../web/server.zig");
 const WebBackend = @import("../web/backend.zig").WebBackend;
 const WebServer = server_mod.WebServer;
-const SessionView = server_mod.SessionView;
 const UdsServer = @import("uds.zig").UdsServer;
 const kernel_runtime = @import("../kernel_runtime.zig");
 
@@ -93,11 +92,7 @@ const SessionSlot = struct {
     /// host/wb/hooks are set up (`wire`); teardown skips them otherwise.
     wired: bool = false,
     host: *SessionHost = undefined,
-    wb: *WebBackend = undefined,
-    config_sink: web_session.WebConfigSink = undefined,
-    /// U11:per-session rich /state + /command 数据源。
-    state_src: web_session.StateSource = undefined,
-    abi: web_session.WebAbi = undefined,
+    binding: web_session.SessionBinding = undefined,
     /// Leases out. Taken only from the table under `MultiDaemon.mutex`, so a
     /// slot that has left the table never gains one; `reap` frees it at 0.
     refs: std.atomic.Value(usize) = .init(0),
@@ -121,21 +116,6 @@ const SessionSlot = struct {
         closed,
         stop_failed,
     };
-
-    fn view(slot: *SessionSlot) SessionView {
-        return .{
-            .journal = &slot.host.journal,
-            .web_backend = slot.wb,
-            .inbox = &slot.host.inbox,
-            .abort = &slot.app.abort,
-            .generating = &slot.host.generating, // S1:/interrupt 生成期门(driver 维护)
-            // U11:rich /state + /command(与 --web 同一份实现;命令 HTTP 线程只入 host.inbox)。
-            .state_ctx = @ptrCast(&slot.state_src),
-            .state_fn = &web_session.StateSource.snapshot,
-            .command_fn = &web_session.StateSource.command,
-            .spans_fn = &web_session.StateSource.spans,
-        };
-    }
 };
 
 /// What `server.Deps` requires for its single-session fields. Never read:
@@ -366,7 +346,7 @@ pub const MultiDaemon = struct {
             ready = slot.next_retired;
             const id = slot.id;
             md.freeSlot(slot) catch |err| {
-                log.err("daemon", "Session destroy refused; retaining slot: {s}: {s}", .{ @errorName(err), slot.abi.session.lastRefusal() });
+                log.err("daemon", "Session destroy refused; retaining slot: {s}: {s}", .{ @errorName(err), slot.binding.abi.session.lastRefusal() });
                 md.retainSlot(slot);
                 continue;
             };
@@ -483,7 +463,7 @@ pub const MultiDaemon = struct {
             if (err == error.UnsupportedTranscriptFormat) return error.UnsupportedTranscriptFormat;
             return if (restore) error.RestoreFailed else error.CreateFailed;
         };
-        const messages: usize = if (restore) @intCast(slot.abi.session.message_count) else 0;
+        const messages: usize = if (restore) @intCast(slot.binding.abi.session.message_count) else 0;
         md.publish(slot) catch |err| {
             md.discardSlot(slot);
             return err;
@@ -556,13 +536,13 @@ pub const MultiDaemon = struct {
     /// the run end and then the session close), and hand it to the reaper.
     fn retire(md: *MultiDaemon, slot: *SessionSlot) !void {
         errdefer |err| {
-            log.err("daemon", "session {s} stop failed: {s}: {s}", .{ slot.id.asSlice(), @errorName(err), slot.abi.session.lastRefusal() });
+            log.err("daemon", "session {s} stop failed: {s}: {s}", .{ slot.id.asSlice(), @errorName(err), slot.binding.abi.session.lastRefusal() });
             md.mutex.lock();
             slot.state = .stop_failed;
             md.mutex.unlock();
         }
         slot.host.stopDriver();
-        try slot.abi.stop();
+        try slot.binding.abi.stop();
         // Then the work the driver started beside itself: background agent
         // jobs, teammates, background shells. They write into the session
         // directory, and a destroy stops the session's work at once; only its
@@ -663,29 +643,11 @@ pub const MultiDaemon = struct {
     }
 
     fn wire(md: *MultiDaemon, slot: *SessionSlot) !void {
-        const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
-        const host = try SessionHost.create(md.gpa, slot.id, @ptrCast(&slot.state_src), app_driver.driverFn, null, null);
-        const resources = try @import("../web/abi_host.zig").OwnedBackend.adopt(md.gpa, &host.journal, host, SessionHost.releaseAfterSession);
-        resources.inbox = &host.inbox;
-        slot.host = host;
-        slot.wb = &resources.backend;
-        slot.wb.abort = &slot.app.abort;
-        slot.wb.usage_totals = &slot.app.usage;
-        const session = try web_session.openAbiSession(slot.app, md.gpa, kernel, resources);
-        errdefer session.close() catch |err| {
-            log.err("daemon", "failed wire destroy refused: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
-            session.deferClose();
-        };
-        slot.abi = try web_session.WebAbi.init(md.gpa, session, slot.app);
-        errdefer slot.abi.deinit();
-        try slot.abi.publish();
-        slot.config_sink = .{ .wb = slot.wb, .mode_source = .kernel };
-        slot.state_src = .{ .app = slot.app, .wb = slot.wb, .inbox = &host.inbox, .journal = &host.journal, .generating = &host.generating, .abi = &slot.abi };
-        slot.app.setConfigEventSink(slot.config_sink.sink());
-        errdefer slot.app.setConfigEventSink(null);
-        web_session.journalSessionLifecycle(&host.journal, md.gpa, .{ .created = slot.id.asSlice() });
-        try host.start();
-        host.abort_fn = app_driver.abortFn;
+        slot.binding = .{ .app = slot.app };
+        slot.host = try app_driver.attach(&slot.binding, md.gpa, slot.id);
+        errdefer slot.binding.deinit();
+        try slot.host.start();
+        slot.host.abort_fn = app_driver.abortFn;
         slot.wired = true;
     }
 
@@ -697,9 +659,7 @@ pub const MultiDaemon = struct {
         std.debug.assert(slot.refs.load(.acquire) == 0);
         if (slot.wired) {
             slot.host.stopDriver();
-            slot.app.setConfigEventSink(null);
-            try slot.abi.session.close();
-            slot.abi.deinit();
+            try slot.binding.close();
         }
         slot.app.deinit();
         if (slot.io_rt) |rt| {
@@ -719,7 +679,7 @@ pub const MultiDaemon = struct {
 
     fn discardSlot(md: *MultiDaemon, slot: *SessionSlot) void {
         md.freeSlot(slot) catch |err| {
-            log.err("daemon", "unpublished Session destroy refused: {s}: {s}", .{ @errorName(err), slot.abi.session.lastRefusal() });
+            log.err("daemon", "unpublished Session destroy refused: {s}: {s}", .{ @errorName(err), slot.binding.abi.session.lastRefusal() });
             md.retainSlot(slot);
         };
     }
@@ -782,7 +742,7 @@ fn daemonOf(ctx: *anyopaque) *MultiDaemon {
 fn resolveLease(ctx: *anyopaque, text: []const u8) ?server_mod.Lease {
     const id = SessionId.fromSlice(text) orelse return null;
     const slot = daemonOf(ctx).acquire(id) orelse return null;
-    return .{ .view = slot.view(), .ctx = @ptrCast(slot), .release_fn = &releaseLease };
+    return .{ .view = slot.binding.view(), .ctx = @ptrCast(slot), .release_fn = &releaseLease };
 }
 
 fn releaseLease(ctx: *anyopaque) void {
@@ -829,7 +789,7 @@ fn listThunk(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
             .generating = slot.host.generating.load(.acquire),
             .model = slices.model,
             .permission_mode = @tagName(slot.app.permMode()),
-            .pending_request_id = slot.wb.pendingId(),
+            .pending_request_id = slot.binding.state.wb.pendingId(),
         }, .{}, &out.writer);
     }
     try out.writer.writeAll("]}");
