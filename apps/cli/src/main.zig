@@ -314,7 +314,8 @@ const Terminal = struct {
                 };
                 std.process.exit(code);
             }
-            const code = @import("daemon/serve.zig").serve(app, gpa, surface) catch |err| blk: {
+            var binding = web_session.SessionBinding{ .app = app };
+            const code = daemon_serve.serve(&binding, surface) catch |err| blk: {
                 log.err("daemon", "serve failed: {s}", .{@errorName(err)});
                 break :blk 1;
             };
