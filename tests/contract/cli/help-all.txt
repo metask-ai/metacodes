@@ -39,7 +39,8 @@ Options:
   --settings <path>         Extra settings JSON (CLI layer)
   --state-dir <path>        State root for config, credentials, KG, and MCP
   --sessions-dir <path>     Root directory for saved sessions
-  --preview[=<list>]        Enable preview features: execute_code, teamwork, comment_guard, background_watchdog, monitor_events
+  --preview[=<list>]        Enable preview features: execute_code, teamwork,
+                            comment_guard, background_watchdog, monitor_events
   --no-preview[=<list>]     Disable all or listed preview features, overriding config.json
   --no-theme                Disable terminal colors
   --verbose                 Verbose output
