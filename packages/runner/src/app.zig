@@ -914,7 +914,6 @@ pub const App = struct {
     mcp_relists: std.ArrayList(*McpRelist) = .empty,
     skills_current: ?*SkillSet = null,
     skills_generations: std.ArrayList(*SkillSet) = .empty,
-    skill_watch: ?mcp_hotplug.Watch = null,
     skill_reload_ms: i64 = 0,
     skill_changed: std.ArrayList([]u8) = .empty,
     /// 当前激活的 skill 状态(allowed/disallowed 临时白黑名单)。
@@ -1234,7 +1233,6 @@ pub const App = struct {
                 @import("metacodes-internal").util.log.warn("skill", "register Skill tool failed: {s}", .{@errorName(err)});
             };
         }
-        app.adoptSkillWatch();
 
         // Process tools enter the CLI through its canonical typed dynamic
         // registry. Definitions borrow the immutable snapshot (destroyed only
@@ -2952,7 +2950,6 @@ pub const App = struct {
             app.allocator.destroy(set);
         }
         app.skills_generations.deinit(app.allocator);
-        if (app.skill_watch) |*watch| watch.deinit();
         app.clearSkillChanged();
         app.skill_changed.deinit(app.allocator);
         app.skill_overrides.deinit();
@@ -6822,22 +6819,10 @@ pub const App = struct {
         app.skill_changed.clearRetainingCapacity();
     }
 
-    fn adoptSkillWatch(app: *App) void {
-        const paths = app.skill_runtime.watchPaths(app.allocator) catch return;
-        defer {
-            for (paths) |path| app.allocator.free(path);
-            app.allocator.free(paths);
-        }
-        const watch = mcp_hotplug.Watch.init(app.allocator, paths) catch return;
-        if (app.skill_watch) |*old| old.deinit();
-        app.skill_watch = watch;
-    }
-
     pub fn pollSkillChanges(app: *App) void {
-        const watch = if (app.skill_watch) |*watch| watch else return;
         const now = util_time_mod.nowMs();
         if (now - app.skill_reload_ms < MCP_RELOAD_INTERVAL_MS) return;
-        if (!watch.changed()) return;
+        if (!app.skill_runtime.sourcesChanged()) return;
         app.skill_reload_ms = now;
         app.reloadSkills() catch |err| @import("metacodes-internal").util.log.warn("skill", "Skills could not be read again: {s}", .{@errorName(err)});
     }
@@ -6879,7 +6864,6 @@ pub const App = struct {
         app.skills_generations.appendAssumeCapacity(next);
         adopted = true;
         app.skills_current = next;
-        app.adoptSkillWatch();
         if (app.dyn_registry.find(SKILL_TOOL_NAME) == null and app.skill_runtime.hasModelInvocable()) {
             try skill_tool_mod.registerSkillTool(&app.dyn_registry, &app.skill_runtime);
             try app.publishSkillTool();

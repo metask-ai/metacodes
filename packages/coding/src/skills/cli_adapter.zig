@@ -41,12 +41,89 @@ const ExecutionState = struct {
     permission_ctx: *PermissionContext,
 };
 
+const file_watch = @import("../mcp/watch.zig");
+
+const SkillWatch = struct {
+    const Root = struct {
+        path: [:0]const u8,
+        seen: file_watch.Observation,
+        names: std.StringHashMapUnmanaged(void) = .empty,
+    };
+    const File = struct {
+        path: []const u8,
+        seen: file_watch.Observation,
+
+        fn capture(path: []const u8) File {
+            return .{ .path = path, .seen = file_watch.observe(path) };
+        }
+    };
+    const watched_files = [_][]const u8{ "SKILL.md", "sealed.json", "agents/openai.yaml" };
+    const max_entries_per_root = 256;
+
+    arena: std.heap.ArenaAllocator,
+    roots: []Root,
+    files: []File,
+
+    fn init(allocator: std.mem.Allocator, sources: []const runtime.catalog.Source) !SkillWatch {
+        var storage = std.heap.ArenaAllocator.init(allocator);
+        errdefer storage.deinit();
+        const arena = storage.allocator();
+        var roots: std.ArrayList(Root) = .empty;
+        var files: std.ArrayList(File) = .empty;
+        for (sources) |source| {
+            if (source.profile != .compat) continue;
+            const root = try roots.addOne(arena);
+            root.* = .{
+                .path = try arena.dupeZ(u8, source.root),
+                .seen = file_watch.observe(source.root),
+            };
+            var entries = pdir.open(root.path.ptr) orelse continue;
+            defer pdir.close(&entries);
+            while (root.names.count() < max_entries_per_root) {
+                const name = nextName(&entries) orelse break;
+                const dir = try std.fs.path.join(arena, &.{ root.path, name });
+                try root.names.put(arena, std.fs.path.basename(dir), {});
+                try files.append(arena, .capture(dir));
+                for (watched_files) |file| {
+                    try files.append(arena, .capture(try std.fs.path.join(arena, &.{ dir, file })));
+                }
+            }
+        }
+        return .{ .arena = storage, .roots = roots.items, .files = files.items };
+    }
+
+    fn nextName(entries: *pdir.Iter) ?[]const u8 {
+        while (pdir.next(entries)) |entry| {
+            if (entry.name.len != 0 and entry.name[0] != '.') return entry.name;
+        }
+        return null;
+    }
+
+    fn changed(self: *const SkillWatch) bool {
+        for (self.files) |file| {
+            if (!file.seen.eql(file_watch.observe(file.path))) return true;
+        }
+        for (self.roots) |root| {
+            if (!root.seen.eql(file_watch.observe(root.path))) return true;
+            var entries = pdir.open(root.path.ptr) orelse continue;
+            defer pdir.close(&entries);
+            var count: usize = 0;
+            while (count < max_entries_per_root) : (count += 1) {
+                const name = nextName(&entries) orelse break;
+                if (!root.names.contains(name)) return true;
+            }
+            if (count != root.names.count()) return true;
+        }
+        return false;
+    }
+};
+
 pub const Runtime = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     snapshot: ?*runtime.catalog.Snapshot = null,
     retired_snapshots: std.ArrayList(*runtime.catalog.Snapshot) = .empty,
-    source_roots: [][]const u8 = &.{},
+    watch: ?SkillWatch = null,
     materializations: ?runtime.materialization.Manager = null,
     root_frame: ?*runtime.policy_frame.PolicyFrame = null,
     contexts_mutex: sync.Mutex = .{},
@@ -70,31 +147,9 @@ pub const Runtime = struct {
         if (self.snapshot) |snapshot| snapshot.deinit();
         for (self.retired_snapshots.items) |snapshot| snapshot.deinit();
         self.retired_snapshots.deinit(self.allocator);
-        self.freeSourceRoots();
+        if (self.watch) |*watch| watch.arena.deinit();
         self.contexts.deinit();
         self.* = undefined;
-    }
-
-    fn freeSourceRoots(self: *Runtime) void {
-        for (self.source_roots) |root| self.allocator.free(root);
-        self.allocator.free(self.source_roots);
-        self.source_roots = &.{};
-    }
-
-    fn rememberSourceRoots(self: *Runtime, sources: []const runtime.catalog.Source) !void {
-        var roots: std.ArrayList([]const u8) = .empty;
-        errdefer {
-            for (roots.items) |root| self.allocator.free(root);
-            roots.deinit(self.allocator);
-        }
-        for (sources) |source| {
-            if (source.profile != .compat) continue;
-            try roots.ensureUnusedCapacity(self.allocator, 1);
-            roots.appendAssumeCapacity(try self.allocator.dupe(u8, source.root));
-        }
-        const owned = try roots.toOwnedSlice(self.allocator);
-        self.freeSourceRoots();
-        self.source_roots = owned;
     }
 
     pub fn findRetiredRecord(self: *const Runtime, invocation_name: []const u8) ?*const runtime.catalog.SkillRecord {
@@ -107,32 +162,9 @@ pub const Runtime = struct {
         return @atomicLoad(?*runtime.catalog.Snapshot, &self.snapshot, .acquire);
     }
 
-    const WATCHED_FILES = [_][]const u8{ "SKILL.md", "sealed.json", "agents/openai.yaml" };
-    const MAX_WATCHED_ENTRIES_PER_ROOT: usize = 256;
-
-    pub fn watchPaths(self: *const Runtime, allocator: std.mem.Allocator) ![][]const u8 {
-        var out: std.ArrayList([]const u8) = .empty;
-        errdefer {
-            for (out.items) |path| allocator.free(path);
-            out.deinit(allocator);
-        }
-        for (self.source_roots) |root| {
-            try out.append(allocator, try allocator.dupe(u8, root));
-            const root_z = try allocator.dupeZ(u8, root);
-            defer allocator.free(root_z);
-            var entries = pdir.open(root_z.ptr) orelse continue;
-            defer pdir.close(&entries);
-            var listed: usize = 0;
-            while (pdir.next(&entries)) |entry| {
-                if (entry.name.len == 0 or entry.name[0] == '.') continue;
-                if (listed == MAX_WATCHED_ENTRIES_PER_ROOT) break;
-                listed += 1;
-                const dir = try std.fs.path.join(allocator, &.{ root, entry.name });
-                try out.append(allocator, dir);
-                for (WATCHED_FILES) |file| try out.append(allocator, try std.fs.path.join(allocator, &.{ dir, file }));
-            }
-        }
-        return out.toOwnedSlice(allocator);
+    pub fn sourcesChanged(self: *const Runtime) bool {
+        const watch = if (self.watch) |*watch| watch else return false;
+        return watch.changed();
     }
 
     pub fn loadDefault(
@@ -204,11 +236,14 @@ pub const Runtime = struct {
         var combined: std.ArrayList(runtime.catalog.Source) = .empty;
         try combined.appendSlice(scratch.allocator(), defaults);
         try combined.appendSlice(scratch.allocator(), extra_sources);
+        var watch = try SkillWatch.init(self.allocator, defaults);
+        errdefer watch.arena.deinit();
         switch (load) {
             .replace => try self.loadSources(workspace_root, home, workspace_epoch, combined.items, projection),
             .keep_previous => try self.swapSources(workspace_root, home, workspace_epoch, combined.items, projection),
         }
-        try self.rememberSourceRoots(defaults);
+        if (self.watch) |*old| old.arena.deinit();
+        self.watch = watch;
     }
 
     fn swapSources(
