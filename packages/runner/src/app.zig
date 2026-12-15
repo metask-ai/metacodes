@@ -5948,6 +5948,14 @@ pub const App = struct {
         return @import("configuration.zig").sessionOverride(arena, app.stateRoot(), app.config.credential_env_fallback, aliases);
     }
 
+    pub fn sessionMcpDirs(app: *const App) ?[]const []const u8 {
+        return if (app.config.mcp_connect == .disabled) app.additionalDirs() else null;
+    }
+
+    pub fn sessionUpdates(app: *App) inputs.Updates {
+        return @import("app/session_commands.zig").updates(app);
+    }
+
     pub fn sessionCommands(app: *App) @import("metacodes-base").app.session_commands.Commands {
         return @import("app/session_commands.zig").bind(app);
     }

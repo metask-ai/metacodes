@@ -145,8 +145,12 @@ pub const SessionService = struct {
         return self.setPermMode(mode);
     }
 
+    pub fn currentMode(self: *const SessionService) PermissionMode {
+        return self.config.current_mode(self.config.ctx);
+    }
+
     pub fn showPermMode(self: *SessionService) CommandOutcome {
-        return .{ .kind = .noop, .ok = true, .data = .{ .mode = self.config.current_mode(self.config.ctx) } };
+        return .{ .kind = .noop, .ok = true, .data = .{ .mode = self.currentMode() } };
     }
 
     /// The refusal for a mode the settings disable (`disableBypassPermissionsMode`,
