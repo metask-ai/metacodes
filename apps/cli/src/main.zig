@@ -260,7 +260,7 @@ const Terminal = struct {
         repl.stopSplash(of(ctx).splash);
     }
 
-    fn host(_: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const Config, api_key: []const u8, running_version: []const u8) void {
+    fn host(_: *anyopaque, app: *app_mod.App, _: std.mem.Allocator, config: *const Config, api_key: []const u8, running_version: []const u8) void {
         const log = @import("metacodes-base").util.log;
         if (app.transcript_conflict != null) {
             const drop_startup = config.serve_port != null and config.serve_sessions != null and config.serve_sessions.? == 0;
@@ -303,11 +303,13 @@ const Terminal = struct {
             const surface = http_surface.fromConfig(config, port, running_version);
             if (config.serve_sessions != null or config.uds_path != null) {
                 // serveMulti owns `app` from here: a session adopts it, or (N = 0) it is released at once.
-                const code = daemon_serve_multi.serveMulti(.{
-                    .first = app,
-                    .source = .{ .config = config.*, .api_key = api_key },
-                }, .{
-                    .initial = config.serve_sessions orelse 1,
+                const initial = config.serve_sessions orelse 1;
+                const pool = app_mod.SessionFactory.takePool(std.heap.c_allocator, .{ .config = config.*, .api_key = api_key }, app, initial > 0) catch |err| {
+                    log.err("daemon", "serve-multi failed: {s}", .{@errorName(err)});
+                    std.process.exit(1);
+                };
+                const code = daemon_serve_multi.serveMulti(pool, .{
+                    .initial = initial,
                     .max_sessions = http_surface.sessionCap(config.*),
                     .surface = surface,
                     .uds_path = config.uds_path,
@@ -317,7 +319,12 @@ const Terminal = struct {
                 };
                 std.process.exit(code);
             }
-            var binding = web_session.SessionBinding{ .app = app };
+            app.installSigintHandler() catch |err| {
+                log.err("daemon", "serve failed: {s}", .{@errorName(err)});
+                app.deinit();
+                std.process.exit(1);
+            };
+            var binding = web_session.SessionBinding{ .product = app.sessionHost() };
             const code = daemon_serve.serve(&binding, surface) catch |err| blk: {
                 log.err("daemon", "serve failed: {s}", .{@errorName(err)});
                 break :blk 1;
@@ -330,7 +337,7 @@ const Terminal = struct {
 
         // Web 模式:`--web [port]` → 起 HTTP+SSE 服务器驱动 agent loop,不进 TUI REPL。
         if (config.web_port) |port| {
-            const code = @import("web/session.zig").run(app, gpa, http_surface.fromConfig(config, port, running_version)) catch |err| blk: {
+            const code = web_session.run(app.sessionHost(), http_surface.fromConfig(config, port, running_version)) catch |err| blk: {
                 log.err("web", "web session failed: {s}", .{@errorName(err)});
                 break :blk 1;
             };

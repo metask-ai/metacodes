@@ -15,7 +15,7 @@
 const std = @import("std");
 const session_inputs = @import("metacodes-base").app.session_inputs;
 const time = @import("metacodes-base").util.time;
-const app_mod = @import("metacodes-runner").app_root;
+const session_host = @import("metacodes-base").app.session_host;
 const sdk = @import("agentcore-sdk");
 const abi_session = @import("../abi_session.zig");
 const abi_host = @import("abi_host.zig");
@@ -370,19 +370,19 @@ pub const WebAbi = struct {
     team: teammates.Team,
     plugin_inventory_json: []u8,
 
-    pub fn init(gpa: std.mem.Allocator, session: *abi_session.Session, app: *app_mod.App) !WebAbi {
+    pub fn init(gpa: std.mem.Allocator, session: *abi_session.Session, driver: session_host.Driver) !WebAbi {
         var self: WebAbi = .{
-            .plugin_inventory_json = try app.describePlugins(gpa),
+            .plugin_inventory_json = driver.plugin_inventory_json,
             .gpa = gpa,
             .session = session,
-            .service = session_service_mod.SessionService.init(app.sessionCommands()),
-            .updates = app.sessionUpdates(),
-            .abort = &app.abort,
+            .service = session_service_mod.SessionService.init(driver.commands),
+            .updates = driver.updates,
+            .abort = driver.abort,
             .route = .{ .gpa = gpa },
             .team = .{ .gpa = gpa, .api = session.api, .runtime = session.runtime },
         };
         errdefer self.deinit();
-        const active = app.sessionRoute();
+        const active = driver.route;
         self.effort = active.effort;
         var opened = session_open.route(active) catch return self;
         opened.auth_scheme = .{};
@@ -752,8 +752,8 @@ const SessionStart = struct {
     }
 };
 
-pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, resources: *abi_host.OwnedBackend) !*abi_session.Session {
-    resources.permission_memory = .{ .ctx = app, .remember = app_mod.PermissionPolicy.remember };
+pub fn openAbiSession(product: session_host.Session, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, resources: *abi_host.OwnedBackend) !*abi_session.Session {
+    resources.permission_memory = .{ .ctx = product.ctx, .remember = product.remember };
     var refusal: abi_session.Refusal = .{};
     var host = resources.callbacks();
     host.open_refusal = &refusal;
@@ -761,8 +761,8 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
     errdefer if (!transferred) {
         host.release(host.callbacks.ctx);
     };
-    const launch = app.sessionLaunch();
-    const connected = connectMcp(launch, &app.abort, gpa, kernel);
+    const launch = product.launch(product.ctx);
+    const connected = connectMcp(launch, product.abort, gpa, kernel);
     const start = SessionStart.init(launch, gpa, kernel, connected) catch |err| {
         switch (err) {
             error.InvalidRule => log.err("web", "a permission rule in the settings or --allowedTools/--disallowedTools cannot be parsed; fix it and start again", .{}),
@@ -772,8 +772,8 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
         return err;
     };
     defer start.deinit(gpa);
-    const config = start.config(if (app.config.resume_session != null) .{ .saved = app.session_id.asSlice() } else .{ .new = app.session_id.asSlice() });
-    app.releaseTranscriptWriterForAbi();
+    const config = start.config(if (product.restore) .{ .saved = product.id.asSlice() } else .{ .new = product.id.asSlice() });
+    product.release_writer(product.ctx);
     transferred = true;
     return abi_session.Session.open(gpa, kernel.api, kernel.runtime, config, host) catch |err| {
         if (refusal.len > 0) log.err("web", "the agent kernel gave this reason for refusing the session: {s}", .{refusal.text()});
@@ -1189,49 +1189,41 @@ pub fn drive(binding: *const SessionBinding, allocator: std.mem.Allocator, mode:
 const SessionId = @import("metacodes-base").util.session_id.SessionId;
 
 pub const SessionBindings = struct {
-    pub const Launch = struct {
-        first: ?*app_mod.App = null,
-        source: app_mod.SessionFactory.Source,
-    };
-
     gpa: std.mem.Allocator,
-    factory: app_mod.SessionFactory,
-
-    pub fn init(gpa: std.mem.Allocator, launch: Launch, initial: usize) !SessionBindings {
-        return .{ .gpa = gpa, .factory = try app_mod.SessionFactory.take(gpa, launch.source, launch.first, initial > 0) };
-    }
+    factory: session_host.Pool,
 
     pub fn deinit(self: *SessionBindings) void {
-        self.factory.deinit(self.gpa);
+        self.factory.release(self.factory.ctx);
     }
 
     pub fn takeFirst(self: *SessionBindings) ?SessionBinding {
-        return .{ .app = self.factory.takeFirst() orelse return null };
+        return .{ .product = self.factory.take_first(self.factory.ctx) orelse return null };
     }
 
     pub const Prepared = struct {
         pool: *const SessionBindings,
         id: SessionId,
-        files: ?app_mod.SessionFiles,
+        history: ?session_host.History,
         restore: bool,
 
         pub fn deinit(self: Prepared) void {
-            if (self.files) |saved| saved.deinit(self.pool.gpa);
+            if (self.history) |saved| self.pool.gpa.free(saved.dir);
         }
 
         pub fn bind(self: Prepared, io: std.Io, id: *const SessionId) !SessionBinding {
-            const app = try self.pool.factory.open(self.pool.gpa, io, id, self.restore);
-            std.debug.assert(std.mem.eql(u8, app.session_id.asSlice(), self.id.asSlice()));
-            return .{ .app = app };
+            const factory = self.pool.factory;
+            const product = try factory.open(factory.ctx, io, id, self.restore);
+            std.debug.assert(std.mem.eql(u8, product.id.asSlice(), self.id.asSlice()));
+            return .{ .product = product };
         }
 
         pub fn diagnoseFormat(self: Prepared, binding: *const SessionBinding, diag: *server_mod.CreateDiagnostic) void {
-            if (binding.app.transcript_format_unsupported) |msg| if (msg.len > 0) {
+            if (binding.product.format_error) |msg| if (msg.len > 0) {
                 diag.set(msg);
                 return;
             };
-            const saved = self.files orelse return;
-            const msg = saved.unsupportedDiagnostic(self.pool.gpa) orelse return;
+            const saved = self.history orelse return;
+            const msg = saved.diagnostic(saved.dir, self.pool.gpa) orelse return;
             defer self.pool.gpa.free(msg);
             diag.set(msg);
         }
@@ -1246,46 +1238,41 @@ pub const SessionBindings = struct {
         return .{
             .pool = self,
             .id = id,
-            .files = try self.factory.preflight(self.gpa, id, restore, &diagnostic),
+            .history = try self.factory.preflight(self.factory.ctx, self.gpa, id, restore, &diagnostic),
             .restore = restore,
         };
     }
 };
 
 pub const SessionBinding = struct {
-    app: *app_mod.App,
+    product: session_host.Session,
     state: StateSource = undefined,
     abi: WebAbi = undefined,
     config_sink: WebConfigSink = undefined,
 
     pub fn interrupt(self: *SessionBinding, reason: @import("metacodes-base").util.abort.Reason) void {
-        self.app.abort.abort(reason);
+        self.product.abort.abort(reason);
         self.abi.session.abort(self.state.wb.runId());
     }
 
     pub fn id(self: *const SessionBinding) SessionId {
-        return self.app.session_id;
+        return self.product.id.*;
     }
 
     pub fn stopBackgroundWork(self: *SessionBinding) !void {
         try self.abi.stop();
-        self.app.stopBackgroundWork();
+        self.product.stop(self.product.ctx);
     }
 
     pub fn releaseOwned(self: *const SessionBinding) void {
-        self.app.deinit();
-    }
-
-    pub fn prepareSingleDaemon(self: *SessionBinding) !SessionId {
-        try self.app.installSigintHandler();
-        return self.app.session_id;
+        self.product.release(self.product.ctx);
     }
 
     pub fn open(self: *SessionBinding, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, resources: *abi_host.OwnedBackend, generating: *std.atomic.Value(bool)) !void {
         const wb = &resources.backend;
-        wb.abort = &self.app.abort;
-        wb.usage_totals = &self.app.usage;
-        const session = openAbiSession(self.app, gpa, kernel, resources) catch |err| {
+        wb.abort = self.product.abort;
+        wb.usage_totals = self.product.usage;
+        const session = openAbiSession(self.product, gpa, kernel, resources) catch |err| {
             log.err("web", "the agent kernel refused the web session: {s}", .{@errorName(err)});
             return err;
         };
@@ -1295,7 +1282,7 @@ pub const SessionBinding = struct {
     pub fn bindSession(self: *SessionBinding, gpa: std.mem.Allocator, session: *abi_session.Session, resources: *abi_host.OwnedBackend, generating: *std.atomic.Value(bool)) !void {
         errdefer closeOrDefer(session);
         const wb = &resources.backend;
-        self.abi = try WebAbi.init(gpa, session, self.app);
+        self.abi = try WebAbi.init(gpa, session, try self.product.driver(self.product.ctx, gpa));
         errdefer self.abi.deinit();
         try self.abi.publish();
         self.state = .{
@@ -1306,7 +1293,7 @@ pub const SessionBinding = struct {
             .abi = &self.abi,
         };
         self.config_sink = .{ .wb = wb, .mode_source = .kernel };
-        self.app.subscribeConfigEvents(self.config_sink.sink());
+        self.product.subscribe(self.product.ctx, self.config_sink.sink());
     }
 
     pub fn view(self: *SessionBinding) server_mod.SessionView {
@@ -1314,7 +1301,7 @@ pub const SessionBinding = struct {
             .journal = self.state.journal,
             .web_backend = self.state.wb,
             .inbox = self.state.inbox,
-            .abort = &self.app.abort,
+            .abort = self.product.abort,
             .generating = self.state.generating,
             .state_ctx = @ptrCast(&self.state),
             .state_fn = &StateSource.snapshot,
@@ -1339,13 +1326,13 @@ pub const SessionBinding = struct {
     }
 
     pub fn close(self: *SessionBinding) !void {
-        self.app.subscribeConfigEvents(null);
+        self.product.subscribe(self.product.ctx, null);
         try self.abi.session.close();
         self.abi.deinit();
     }
 
     pub fn deinit(self: *SessionBinding) void {
-        self.app.subscribeConfigEvents(null);
+        self.product.subscribe(self.product.ctx, null);
         const session = self.abi.session;
         self.abi.deinit();
         closeOrDefer(session);
@@ -1361,14 +1348,13 @@ pub const SessionBinding = struct {
 
 /// 跑 web 会话直到退出(空闲期 SIGINT)。返回进程退出码。`surface` = bind 地址/端口、
 /// token、/health 版本(main 解析 flag+env,#251-#253)。
-pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.Surface) !u8 {
-    _ = allocator;
+pub fn run(product: session_host.Session, surface: server_mod.Surface) !u8 {
     const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
     // web 侧资源统一 c_allocator:emit/journal/HTTP 连接线程并发分配,必须线程安全,
     // 不依赖调用方传入的 allocator 是否线程安全。生命周期 = 本函数,deinit 成对。
     const web_alloc = std.heap.c_allocator;
 
-    var binding = SessionBinding{ .app = app };
+    var binding = SessionBinding{ .product = product };
     var generating = std.atomic.Value(bool).init(false);
     const resources = try abi_host.OwnedBackend.create(web_alloc);
     try binding.open(web_alloc, kernel, resources, &generating);

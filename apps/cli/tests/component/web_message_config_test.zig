@@ -283,7 +283,8 @@ const DefaultRunHost = struct {
         const resources = try cc.web_abi_host.OwnedBackend.create(a);
         resources.backend.abort = &app.abort;
         const session = try openDefaultRunSession(app, saved, resources.callbacks());
-        return .{ .resources = resources, .abi = try cc.web_session.WebAbi.init(a, session, app) };
+        const product = app.sessionHost();
+        return .{ .resources = resources, .abi = try cc.web_session.WebAbi.init(a, session, try product.driver(product.ctx, a)) };
     }
 
     fn close(self: *DefaultRunHost) !void {
@@ -715,7 +716,7 @@ const WebRun = struct {
 
     fn main(self: *WebRun) void {
         defer self.ended.store(true, .release);
-        self.exit_code = cc.web_session.run(self.app, self.app.allocator, .{ .address = pnet.loopback(self.port), .version = "0.0.0-test" }) catch |err| {
+        self.exit_code = cc.web_session.run(self.app.sessionHost(), .{ .address = pnet.loopback(self.port), .version = "0.0.0-test" }) catch |err| {
             self.failure = err;
             return;
         };
@@ -1873,7 +1874,7 @@ const DaemonHost = struct {
     fn startConfigured(self: *DaemonHost, app: *cc.app_module.App, commands: []const []const u8, saved_default: ?bool) !void {
         const a = std.testing.allocator;
         const kernel = cc.kernel_runtime.started() orelse return error.RuntimeNotStarted;
-        self.binding = .{ .app = app };
+        self.binding = .{ .product = app.sessionHost() };
         self.host = try SessionHost.create(a, app.session_id, @ptrCast(&self.binding), cc.daemon_app_driver.driverFn, null, null);
         const resources = try cc.web_abi_host.OwnedBackend.adopt(a, &self.host.journal, self.host, SessionHost.releaseAfterSession);
         resources.inbox = &self.host.inbox;
@@ -1883,7 +1884,7 @@ const DaemonHost = struct {
         const session = if (saved_default) |saved|
             try openDefaultRunSession(app, saved, resources.callbacks())
         else
-            try cc.web_session.openAbiSession(app, a, kernel, resources);
+            try cc.web_session.openAbiSession(self.binding.product, a, kernel, resources);
         try self.binding.bindSession(a, session, resources, &self.host.generating);
         errdefer self.binding.deinit();
         self.srv = try self.binding.startServer(a, .{ .version = "0.0.0-test" });
@@ -1910,7 +1911,7 @@ const DaemonHost = struct {
 
     fn resolve(ctx: *anyopaque, id: []const u8) ?cc.web_server.Lease {
         const self: *DaemonHost = @ptrCast(@alignCast(ctx));
-        if (!std.mem.eql(u8, id, self.binding.app.session_id.asSlice())) return null;
+        if (!std.mem.eql(u8, id, self.binding.product.id.asSlice())) return null;
         return .{
             .view = self.binding.view(),
             .ctx = ctx,

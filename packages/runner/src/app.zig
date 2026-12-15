@@ -6,6 +6,7 @@
 //! M1.5 起加入 AbortSignal + SIGINT 绑定。signal handler 只做 atomic store，async-signal-safe。
 
 const std = @import("std");
+const session_host = @import("metacodes-base").app.session_host;
 const inputs = @import("metacodes-base").app.session_inputs;
 const provider_keys = @import("metacodes-base").app.provider_keys;
 const startup_view = @import("metacodes-base").app.startup_view;
@@ -411,13 +412,12 @@ pub const SessionFactory = struct {
         return SessionFiles.init(gpa, self.config.sessions_root, id);
     }
 
-    pub const PreflightError = error{
-        CreateFailed,
-        RestoreFailed,
-        TranscriptNotFound,
-        TranscriptExists,
-        UnsupportedTranscriptFormat,
-    };
+    pub const PreflightError = session_host.PreflightError;
+
+    pub fn takePool(gpa: std.mem.Allocator, source: Source, first: ?*App, keep_first: bool) !session_host.Pool {
+        const factory = try take(gpa, source, first, keep_first);
+        return @import("app/session_host.zig").takePool(gpa, factory);
+    }
 
     pub fn preflight(self: *const SessionFactory, gpa: std.mem.Allocator, id: Id, restore: bool, diagnostic: *?[]u8) PreflightError!?SessionFiles {
         const saved = self.files(gpa, id) catch |err| switch (err) {
@@ -468,7 +468,11 @@ pub const SessionFiles = struct {
     }
 
     pub fn unsupportedDiagnostic(self: SessionFiles, gpa: std.mem.Allocator) ?[]u8 {
-        const info: transcript.FormatInfo = transcript.readFormatInfo(self.dir, gpa) catch .{ .format_version = transcript.FORMAT_VERSION + 1 };
+        return diagnosticAt(self.dir, gpa);
+    }
+
+    pub fn diagnosticAt(dir: []const u8, gpa: std.mem.Allocator) ?[]u8 {
+        const info: transcript.FormatInfo = transcript.readFormatInfo(dir, gpa) catch .{ .format_version = transcript.FORMAT_VERSION + 1 };
         defer info.deinit(gpa);
         return transcript.formatUnsupportedDiagnostic(gpa, info) catch null;
     }
@@ -5976,6 +5980,10 @@ pub const App = struct {
             },
             .worktree = app.teammateWorktree(),
         };
+    }
+
+    pub fn sessionHost(app: *App) session_host.Session {
+        return @import("app/session_host.zig").bind(app);
     }
 
     pub fn sessionUpdates(app: *App) inputs.Updates {

@@ -1,0 +1,49 @@
+const std = @import("std");
+const inputs = @import("session_inputs.zig");
+const wire = @import("../wire_v1.zig");
+const SessionId = @import("../util/session_id.zig").SessionId;
+
+pub const Driver = struct {
+    commands: @import("session_commands.zig").Commands,
+    updates: inputs.Updates,
+    route: inputs.Route,
+    abort: *@import("../util/abort.zig").AbortSignal,
+    plugin_inventory_json: []u8,
+};
+
+pub const Session = struct {
+    ctx: *anyopaque,
+    id: *const SessionId,
+    restore: bool,
+    abort: *@import("../util/abort.zig").AbortSignal,
+    usage: *@import("../util/usage.zig").UsageTotals,
+    format_error: ?[]const u8,
+    launch: *const fn (*anyopaque) inputs.Launch,
+    release_writer: *const fn (*anyopaque) void,
+    remember: *const fn (*anyopaque, []const u8, wire.PermissionChoice) void,
+    driver: *const fn (*anyopaque, std.mem.Allocator) anyerror!Driver,
+    subscribe: *const fn (*anyopaque, ?wire.ConfigEventSink) void,
+    stop: *const fn (*anyopaque) void,
+    release: *const fn (*anyopaque) void,
+};
+
+pub const History = struct {
+    dir: []const u8,
+    diagnostic: *const fn ([]const u8, std.mem.Allocator) ?[]u8,
+};
+
+pub const PreflightError = error{
+    CreateFailed,
+    RestoreFailed,
+    TranscriptNotFound,
+    TranscriptExists,
+    UnsupportedTranscriptFormat,
+};
+
+pub const Pool = struct {
+    ctx: *anyopaque,
+    take_first: *const fn (*anyopaque) ?Session,
+    preflight: *const fn (*anyopaque, std.mem.Allocator, SessionId, bool, *?[]u8) PreflightError!?History,
+    open: *const fn (*anyopaque, std.Io, *const SessionId, bool) anyerror!Session,
+    release: *const fn (*anyopaque) void,
+};
