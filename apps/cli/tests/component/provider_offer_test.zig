@@ -259,7 +259,7 @@ fn seedPicker(
     var page: std.ArrayList(core.provider_control_plane.OfferSummary) = .empty;
     defer page.deinit(a);
     const listed = try kernel.modelList(.{}, .{}, a, &page);
-    const snapshot = try @import("cc").repl_picker_host.snapshotOf(a, &.{ .listed = listed, .current = kernel.currentOfferId() });
+    const snapshot = try cc.app_module.ModelRoutes.snapshotOf(a, &.{ .listed = listed, .current = kernel.currentOfferId() });
     picker.publish(snapshot, false);
 }
 
@@ -315,7 +315,7 @@ test "L2: a picker-driven selection reaches the endpoint, path, and wire model i
     const outcome = picker.onKey(.enter);
     try std.testing.expect(outcome == .commit);
 
-    const commit = try @import("cc").repl_picker_host.selection(outcome.commit);
+    const commit = try cc.app_module.ModelRoutes.selection(outcome.commit);
     var candidate_selection = core.provider_selection.RuntimeSelection.pinned(
         commit.offer_id,
         commit.offer_revision,

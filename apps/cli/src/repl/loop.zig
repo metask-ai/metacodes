@@ -1099,12 +1099,13 @@ const TurnInput = struct {
 
     fn picker(ctx: *anyopaque, region: *render_region_mod.RenderRegion, action: tui_backend_mod.PickerAction) ?[]const u8 {
         const app: *app_mod.App = @ptrCast(@alignCast(ctx));
+        const routes = app.modelRoutes();
         const ui = &region.ui;
         switch (action) {
-            .open => picker_host.open(app, ui, .of(region)),
-            .refresh => _ = picker_host.renote(app, ui, .of(region)),
+            .open => picker_host.open(routes, ui, .of(region)),
+            .refresh => _ = picker_host.renote(routes, ui, .of(region)),
             .paste => |text| picker_host.onPaste(ui, text, .of(region)),
-            .key => |key| switch (picker_host.onKey(app, ui, key, .of(region))) {
+            .key => |key| switch (picker_host.onKey(routes, ui, key, .of(region))) {
                 .committed, .cancelled => return picker_host.lastNotice(ui),
                 .ignored, .redraw => {},
             },
@@ -2156,13 +2157,14 @@ fn readLineRaw(
         region.clear();
         region.emitTerminal("\x1b[?25h"); // 确保光标可见
     }
+    const routes = app.modelRoutes();
     const pending = region.ui.pending_overlay;
     region.ui.pending_overlay = .none;
     switch (pending) {
         .none => {},
-        .model_picker => picker_host.open(app, &region.ui, .of(region)),
-        .model_picker_kept => picker_host.keep(app, &region.ui, .of(region)),
-        .after_login => |models| picker_host.openAfterLogin(app, &region.ui, .of(region), models == .free),
+        .model_picker => picker_host.open(routes, &region.ui, .of(region)),
+        .model_picker_kept => picker_host.keep(routes, &region.ui, .of(region)),
+        .after_login => |models| picker_host.openAfterLogin(routes, &region.ui, .of(region), models == .free),
         .transcript => {
             const sz0 = tui_term_root.getSize(fd);
             const rows0: usize = if (sz0) |sz| sz.rows else 24;
@@ -2185,7 +2187,7 @@ fn readLineRaw(
     }
     // 初始画一个空输入框。
     region.setInput(editor.view(), editor.cursor);
-    region.render(picker_host.accountMenu(app));
+    region.render(app.accountCatalog());
 
     // 重画当前输入框(替代旧 redrawLine):同步 editor 状态 → 重画固定区。
     const redraw = struct {
@@ -2195,7 +2197,7 @@ fn readLineRaw(
             // The key menu draws the account's key list, loaded on first sight.
             if (key_menu) a.ensureApiKeyCatalog();
             r.setInput(ed.view(), ed.cursor);
-            r.render(picker_host.accountMenu(a));
+            r.render(a.accountCatalog());
         }
     }.call;
 
@@ -2244,7 +2246,7 @@ fn readLineRaw(
                     mcp_footer_seen = progress;
                     redraw(region, &editor, app);
                 }
-                if (picker_host.pollCatalogs(app, &region.ui, .of(region))) redraw(region, &editor, app);
+                if (picker_host.pollCatalogs(routes, &region.ui, .of(region))) redraw(region, &editor, app);
                 if (idle) |context| context.team.poll(context.frontend);
                 if (region.teamworkChanged()) redraw(region, &editor, app);
             }
@@ -2311,7 +2313,7 @@ fn readLineRaw(
         // dispatch 判断"空 buffer + ?"依赖 editor 投影,调前同步。
         {
             region.setInput(editor.view(), editor.cursor);
-            const eff = region.applyEvent(picker_host.accountMenu(app), .{ .key = .{ .key = key, .now_ms = util_time.nowMs(), .pasted = parser.pasting() } });
+            const eff = region.applyEvent(app.accountCatalog(), .{ .key = .{ .key = key, .now_ms = util_time.nowMs(), .pasted = parser.pasting() } });
             switch (eff.action) {
                 .pass_to_editor => {},
                 .none, .commit, .cancel, .exit => continue, // overlay 消费了(已重画),不喂 editor
@@ -2406,24 +2408,26 @@ fn readLineRaw(
                     // Every entry is selectable: the menu draws a window around
                     // the selection (`complete.menuWindow`), so the selection
                     // ranges over the whole list, not over its first page.
+                    const catalog = app.accountCatalog();
                     const n = switch (region.ui.phase.input.models_menu) {
-                        .keys => app.api_key_catalog.entries.items.len,
-                        .models => app.api_client.catalog.entries.items.len,
-                        .reasoning => |index| reasoningOptionCount(app, index),
+                        .keys => catalog.status(catalog.ctx, .keys).count,
+                        .models => catalog.status(catalog.ctx, .models).count,
+                        .reasoning => |index| catalog.reasoning(catalog.ctx, index).len,
                     };
                     region.ui.phase.input.slash_sel = complete.menuMove(n, region.ui.phase.input.slash_sel, eff.menu_step, complete.MODEL_MENU_MAX_ROWS);
                     redraw(region, &editor, app);
                     continue;
                 },
                 .models_select => {
+                    const catalog = app.accountCatalog();
                     const menu = &region.ui.phase.input.models_menu;
                     if (menu.* == .keys) {
-                        const keys = app.api_key_catalog.entries.items;
-                        if (keys.len == 0) {
+                        const count = catalog.status(catalog.ctx, .keys).count;
+                        if (count == 0) {
                             redraw(region, &editor, app);
                             continue;
                         }
-                        const idx = @min(region.ui.phase.input.slash_sel, keys.len - 1);
+                        const idx = @min(region.ui.phase.input.slash_sel, count - 1);
                         if (app.selectApiKeyForModels(idx)) |_| {
                             menu.* = .models;
                         } else |err| {
@@ -2436,26 +2440,25 @@ fn readLineRaw(
                     }
 
                     if (menu.* == .models) {
-                        const entries = app.api_client.catalog.entries.items;
-                        if (entries.len == 0) {
+                        const count = catalog.status(catalog.ctx, .models).count;
+                        if (count == 0) {
                             redraw(region, &editor, app);
                             continue;
                         }
-                        const idx = @min(region.ui.phase.input.slash_sel, entries.len - 1);
+                        const idx = @min(region.ui.phase.input.slash_sel, count - 1);
                         menu.* = .{ .reasoning = idx };
                         region.ui.phase.input.slash_sel = 0;
                         redraw(region, &editor, app);
                         continue;
                     }
 
-                    const entries = app.api_client.catalog.entries.items;
-                    const model_idx = menu.reasoning;
-                    if (entries.len == 0 or model_idx >= entries.len) {
+                    const options = catalog.reasoning(catalog.ctx, menu.reasoning);
+                    const model_id = options.model_id orelse {
                         redraw(region, &editor, app);
                         continue;
-                    }
-                    if (idle) |context| context.effort.* = modelsPickerEffort(app, model_idx, region.ui.phase.input.slash_sel);
-                    const line = try std.fmt.allocPrint(allocator, "/model use {s}", .{entries[model_idx].model_id});
+                    };
+                    if (idle) |context| context.effort.* = modelsPickerEffort(options, region.ui.phase.input.slash_sel);
+                    const line = try std.fmt.allocPrint(allocator, "/model use {s}", .{model_id});
                     defer allocator.free(line);
                     try editor.setLine(line);
                     region.ui.phase.input.slash_sel = 0;
@@ -2524,12 +2527,12 @@ fn readLineRaw(
                     continue;
                 },
                 .open_model_picker => {
-                    picker_host.open(app, &region.ui, .of(region));
+                    picker_host.open(routes, &region.ui, .of(region));
                     redraw(region, &editor, app);
                     continue;
                 },
                 .picker_key => {
-                    switch (picker_host.onKey(app, &region.ui, eff.picker_key, .of(region))) {
+                    switch (picker_host.onKey(routes, &region.ui, eff.picker_key, .of(region))) {
                         // The overlay is gone; the confirmation has to survive
                         // it or the user cannot tell which route was chosen,
                         // or that none was ("kept …").
@@ -2994,7 +2997,7 @@ fn printEffortChoices(levels: std.EnumSet(ReasoningEffort)) void {
     cmd_output.print("Usage: /effort <{s}>\n", .{w.buffered()});
 }
 
-fn reportSaveFailure(failure: ?app_mod.App.ModelResult.SaveFailure) void {
+fn reportSaveFailure(failure: ?@import("metacodes-base").app.model_routes.SaveFailure) void {
     if (failure) |why| cmd_output.print("{s}Warning: {s} ({s}){s}\n", .{
         session_theme.theme.warn, picker_host.saveFailureText(why), @errorName(why.reason), session_theme.theme.reset,
     });
@@ -3022,11 +3025,11 @@ pub fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
             // issue #16: the offer catalog answers first. It knows routes the
             // legacy path cannot express — another vendor, another protocol,
             // another region — and it refuses to guess between them.
-            switch (picker_host.useSelector(app, resolved)) {
+            switch (picker_host.useSelector(app.modelRoutes(), resolved)) {
                 .switched => |failure| {
                     try pending_effort.apply(app);
                     cmd_output.print("switched to \x1b[36m{s}\x1b[0m", .{app.activeModel()});
-                    if (app.config.reasoning_effort) |effort| cmd_output.print(" reasoning={s}", .{app.api_client.catalog.effortLabelFor(app.activeModel(), effort)});
+                    if (app.activeEffortLabel()) |label| cmd_output.print(" reasoning={s}", .{label});
                     cmd_output.print(" (max_output={d})\n", .{app.provider().maxTokens()});
                     reportSaveFailure(failure);
                     return;
@@ -3444,7 +3447,7 @@ fn handleLoginDialog(app: *app_mod.App, region: *render_region_mod.RenderRegion,
                 // A key variable in the shell or `.env` is read before the
                 // stored key: say which, by name.
                 var notice_buf: [std.fs.max_path_bytes + 256]u8 = undefined;
-                if (providers_cli.storedKeyShadowNotice(app.allocator, chosen.id, app.stateRoot(), app.config.credential_env_fallback, &notice_buf)) |notice| {
+                if (providers_cli.storedKeyShadowNotice(app.allocator, chosen.id, app.keyOverrides(), &notice_buf)) |notice| {
                     cmd_output.print("{s}{s}{s}\n", .{ th.warn, notice, th.reset });
                 }
             } else {
@@ -3557,7 +3560,7 @@ fn printKeyGrantSignedIn(app: *app_mod.App, provider: sign_in.Provider, previous
     sign_in.writeAfterSignIn(&notes, provider.label, grant.origin, meta, previous, if (stored != null) meta.manage_url else null) catch {};
     if (notes.buffered().len > 0) cmd_output.print("{s}{s}{s}", .{ th.warn, notes.buffered(), th.reset });
     var notice_buf: [std.fs.max_path_bytes + 256]u8 = undefined;
-    if (providers_cli.storedKeyShadowNotice(app.allocator, provider.id, app.stateRoot(), app.config.credential_env_fallback, &notice_buf)) |notice| {
+    if (providers_cli.storedKeyShadowNotice(app.allocator, provider.id, app.keyOverrides(), &notice_buf)) |notice| {
         cmd_output.print("{s}{s}{s}\n", .{ th.warn, notice, th.reset });
     }
     // The account's own models, so /model lists them.
@@ -4161,20 +4164,10 @@ pub const ModelsPickerEffort = union(enum) {
     }
 };
 
-pub fn modelsPickerEffort(app: *const app_mod.App, model_idx: usize, effort_sel: usize) ModelsPickerEffort {
-    const entries = app.api_client.catalog.entries.items;
-    if (model_idx >= entries.len) return .none;
-    const choices = entries[model_idx].menuReasoningChoices();
-    const items = choices.slice();
-    return if (items[@min(effort_sel, items.len - 1)].effort) |effort|
-        .{ .set = effort }
-    else
-        .clear;
-}
-
-fn reasoningOptionCount(app: *const app_mod.App, idx: usize) usize {
-    if (idx >= app.api_client.catalog.entries.items.len) return 0;
-    return app.api_client.catalog.entries.items[idx].menuReasoningChoices().len;
+pub fn modelsPickerEffort(options: @import("metacodes-base").app.account_catalog.Reasoning, selected: usize) ModelsPickerEffort {
+    if (options.len == 0) return .none;
+    const choice = options.choices[@min(selected, options.len - 1)];
+    return if (choice.effort) |effort| .{ .set = effort } else .clear;
 }
 
 fn switchModel(
@@ -4211,7 +4204,7 @@ fn switchModel(
     try pending_effort.apply(app);
 
     cmd_output.print("switched to \x1b[36m{s}\x1b[0m", .{app.activeModel()});
-    if (app.config.reasoning_effort) |effort| cmd_output.print(" reasoning={s}", .{app.api_client.catalog.effortLabelFor(app.activeModel(), effort)});
+    if (app.activeEffortLabel()) |label| cmd_output.print(" reasoning={s}", .{label});
     cmd_output.print(" (max_output={d})\n", .{app.provider().maxTokens()});
     return true;
 }

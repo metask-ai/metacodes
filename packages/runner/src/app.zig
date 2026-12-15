@@ -7,6 +7,8 @@
 
 const std = @import("std");
 const inputs = @import("metacodes-base").app.session_inputs;
+const provider_keys = @import("metacodes-base").app.provider_keys;
+const startup_view = @import("metacodes-base").app.startup_view;
 const next_step = @import("metacodes-base").next_step;
 const pfs = @import("metacodes-internal").platform.fs;
 const platform_signal = @import("metacodes-internal").platform.signal;
@@ -165,6 +167,7 @@ const mcp_config_mod = @import("metacodes-internal").mcp.config;
 const tool_changes_mod = @import("metacodes-internal").core.tool_changes;
 const util_time_mod = @import("metacodes-internal").util.time;
 pub const SkillCommand = @import("app/skill_command.zig");
+pub const ModelRoutes = @import("app/model_routes.zig");
 pub const PermissionPolicy = @import("app/permission_policy.zig");
 pub const KgCommands = @import("app/kg_commands.zig");
 const kg_startup = @import("metacodes-internal").kg.startup;
@@ -369,6 +372,23 @@ pub const SessionFactory = struct {
 
     config: types.Config,
     api_key: []const u8,
+    first: ?*App = null,
+
+    pub fn take(gpa: std.mem.Allocator, source: Source, first: ?*App, keep_first: bool) !SessionFactory {
+        if (first) |app| app.detachSigintAbort();
+        errdefer if (first) |app| app.deinit();
+        var factory = try init(gpa, source, first);
+        if (keep_first) {
+            factory.first = first;
+        } else if (first) |app| app.deinit();
+        return factory;
+    }
+
+    pub fn takeFirst(self: *SessionFactory) ?*App {
+        const first = self.first;
+        self.first = null;
+        return first;
+    }
 
     pub fn init(gpa: std.mem.Allocator, source: Source, first: ?*const App) !SessionFactory {
         var config = source.config;
@@ -382,12 +402,41 @@ pub const SessionFactory = struct {
     }
 
     pub fn deinit(self: *const SessionFactory, gpa: std.mem.Allocator) void {
+        if (self.first) |app| app.deinit();
         gpa.free(self.config.sessions_root);
         gpa.free(self.config.state_root);
     }
 
     pub fn files(self: *const SessionFactory, gpa: std.mem.Allocator, id: Id) !SessionFiles {
         return SessionFiles.init(gpa, self.config.sessions_root, id);
+    }
+
+    pub const PreflightError = error{
+        CreateFailed,
+        RestoreFailed,
+        TranscriptNotFound,
+        TranscriptExists,
+        UnsupportedTranscriptFormat,
+    };
+
+    pub fn preflight(self: *const SessionFactory, gpa: std.mem.Allocator, id: Id, restore: bool, diagnostic: *?[]u8) PreflightError!?SessionFiles {
+        const saved = self.files(gpa, id) catch |err| switch (err) {
+            error.NoHome => return if (restore) error.TranscriptNotFound else null,
+            else => return error.CreateFailed,
+        };
+        errdefer saved.deinit(gpa);
+        saved.checkWritable(gpa) catch |err| switch (err) {
+            error.UnsupportedTranscriptFormat => {
+                diagnostic.* = saved.unsupportedDiagnostic(gpa);
+                return error.UnsupportedTranscriptFormat;
+            },
+            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => return if (restore) error.RestoreFailed else error.CreateFailed,
+            error.OutOfMemory => return error.CreateFailed,
+        };
+        const persisted = SessionFiles.hasTranscript(saved.dir);
+        if (restore and !persisted) return error.TranscriptNotFound;
+        if (!restore and persisted) return error.TranscriptExists;
+        return saved;
     }
 
     pub fn open(self: *const SessionFactory, gpa: std.mem.Allocator, io: std.Io, id: *const Id, restore: bool) !*App {
@@ -3005,6 +3054,29 @@ pub const App = struct {
             return;
         };
         app.api_key_catalog_load = .{ .loading = load };
+    }
+
+    pub fn accountCatalog(app: *App) @import("metacodes-base").app.account_catalog.Source {
+        return @import("app/account_catalog.zig").bind(app);
+    }
+
+    pub fn activeEffortLabel(app: *const App) ?[]const u8 {
+        const effort = app.config.reasoning_effort orelse return null;
+        return app.api_client.catalog.effortLabelFor(app.activeModel(), effort);
+    }
+
+    pub fn modelRoutes(app: *App) @import("metacodes-base").app.model_routes.Session {
+        return ModelRoutes.bind(app);
+    }
+
+    pub const CatalogChanges = @import("metacodes-base").app.model_routes.Changes;
+
+    pub fn pollCatalogs(app: *App, now: i64) CatalogChanges {
+        const router = app.takeOpenRouterRefresh(now);
+        const keys = app.takeApiKeyCatalog();
+        const models = app.takeModelsRefresh();
+        const metask = app.takeMetaskSessionList();
+        return .{ .account = keys or models or metask, .offers = router.listed or models or metask };
     }
 
     pub fn apiKeyCatalogLoading(app: *const App) bool {
@@ -5874,6 +5946,23 @@ pub const App = struct {
         };
     }
 
+    pub fn keyOverrides(app: *const App) provider_keys.Overrides {
+        return .{ .ctx = app, .find = keyOverride };
+    }
+
+    fn keyOverride(ctx: *const anyopaque, arena: std.mem.Allocator, aliases: []const startup_view.KeyEnv) ?provider_keys.Override {
+        const app: *const App = @ptrCast(@alignCast(ctx));
+        return @import("configuration.zig").sessionOverride(arena, app.stateRoot(), app.config.credential_env_fallback, aliases);
+    }
+
+    pub fn sessionMcpDirs(app: *const App) ?[]const []const u8 {
+        return if (app.config.mcp_connect == .disabled) app.additionalDirs() else null;
+    }
+
+    pub fn sessionUpdates(app: *App) inputs.Updates {
+        return @import("app/session_commands.zig").updates(app);
+    }
+
     pub fn sessionCommands(app: *App) @import("metacodes-base").app.session_commands.Commands {
         return @import("app/session_commands.zig").bind(app);
     }
@@ -6273,12 +6362,16 @@ pub const App = struct {
         return problems;
     }
 
+    pub fn subscribeConfigEvents(app: *App, sink: ?@import("metacodes-internal").core.protocol.ui_event.ConfigEventSink) void {
+        app.config_event_sink = sink;
+        app.permission_ctx.event_sink = sink;
+    }
+
     /// **配置变更事件 sink 装配(U4)**:driver(TUI/web)在 session 装配时调。同步设 App 的
     /// sink(model/dirs/reasoning emit)+ permission_ctx.event_sink(mode emit),两者一致。
     /// null 清除(deinit / 无 UI)。
     pub fn setConfigEventSink(app: *App, sink: ?@import("metacodes-internal").core.protocol.ui_event.ConfigEventSink) void {
-        app.config_event_sink = sink;
-        app.permission_ctx.event_sink = sink;
+        app.subscribeConfigEvents(sink);
         // U5 B1:装配 sink 时 seed slice-safe 缓存(首个 emit 前 /state 也有值可读)。
         if (sink != null) {
             if (app.snapshot_cache == null) app.snapshot_cache = .{ .allocator = app.allocator };

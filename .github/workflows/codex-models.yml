@@ -1,0 +1,59 @@
+name: Sync chatgpt-codex model catalog check
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Print issue text without creating or updating an issue"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: codex-models-sync-check
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Check upstream openai/codex models.json
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set +e
+          python3 scripts/sync_codex_models.py --check --issue-text > issue_body.md
+          code=$?
+          set -e
+          if [ "$code" -eq 0 ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          elif [ "$code" -eq 1 ] && [ -s issue_body.md ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            exit "${code:-1}"
+          fi
+      - name: Open or update sync issue
+        if: steps.check.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run == true && 'true' || 'false' }}
+          ISSUE_TITLE: "sync(provider): update chatgpt-codex model catalog from openai/codex"
+        run: |
+          if [ "$DRY_RUN" = "true" ]; then
+            cat issue_body.md
+            exit 0
+          fi
+          existing=$(gh issue list --state open --search "in:title \"${ISSUE_TITLE}\"" --json number,title --jq '[.[] | select(.title == env.ISSUE_TITLE) | .number][0] // empty')
+          if [ -n "$existing" ]; then
+            gh issue edit "$existing" --body-file issue_body.md
+          else
+            gh issue create --title "$ISSUE_TITLE" --body-file issue_body.md
+          fi

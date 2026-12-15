@@ -67,6 +67,12 @@ status, compatibility boundaries, and entry points are defined by
 - **`-p` and CI runs now default to `bypassPermissions`:** with no `--permission` and no settings default, write and exec tools run without a prompt; pass `--permission default` to keep the prompts ([doc/API.md](doc/API.md#permission-modes-at-startup)).
 - **The managed settings file is read on macOS and Linux:** `/Library/Application Support/ClaudeCode/managed-settings.json` on macOS and `/etc/claude-code/managed-settings.json` on Linux are the highest settings layer. Windows has no managed layer yet and does not read one.
 
+- **Generated `chatgpt-codex` model catalog from `openai/codex` (`scripts/sync_codex_models.py`):**
+  moved the ChatGPT (Codex) model table into the generated file
+  `packages/ai/src/provider/profiles/chatgpt_codex_models.zig`, synced it to
+  `openai/codex` `219674a394f6` (adding `gpt-6.3-astra` at the top and following
+  upstream `priority` order), and added a daily `.github/workflows/codex-models.yml`
+  drift check ([doc/PROVIDER_OFFER_ARCHITECTURE.md](doc/PROVIDER_OFFER_ARCHITECTURE.md)).
 - **Slimmed `metacodes --help` and added `metacodes --help-all`:** `metacodes --help`
   now fits on one screen with grouped `Usage`, `Commands`, `Options`, and `Headless`
   sections covering everyday commands and flags, while `metacodes --help-all` prints
@@ -142,6 +148,15 @@ status, compatibility boundaries, and entry points are defined by
 - **A settings reload keeps the mode in force:** `/add-dir`, a working-root change, and worktree moves no longer reset the mode to the startup value.
 
 - **An explicit `--permission bypassPermissions` or `auto` under its settings disable starts in `default`, with a notice:** a settings file that names a `--settings` path which does not exist counts as unreadable (the start is `default`, bypass refused), and a `disableBypassPermissionsMode` or `disableAutoMode` that is present but not `false` disables the mode.
+- **A slash command typed while `/bug` or `/feedback` waits for an answer runs instead of becoming the report.** The Rust TUI's report prompts now treat a known command (`/clear`, `/model`, `/help`, ...) as leaving the report: the unsent report is cancelled, its staged files are removed, and the command runs. Previously `/clear` was taken as the bug description, and `/model` at the attach prompt sent a ticket whose body was `/clear`.
+- **The attach, upload and export prompts of `/bug` and `/feedback` accept only `y`/`yes` and `n`/`no`/empty Enter.** Any other answer asks again and sends nothing; the error prompt keeps passing other text on as a message. Esc in the Rust TUI cancels an unsent report ("Feedback cancelled.") once the input is empty; with a draft, two Esc presses clear the draft first.
+- **The `/model` picker in the Rust TUI scrolls with the mouse wheel by region
+  and its search box is cleaner (#1502):** the wheel over the picker moves the
+  model selection and the wheel over the transcript above it scrolls the
+  transcript, each independently; it applies to the Metask sign-in model list
+  too and never overrides a dialog, help, login or skills overlay. The empty
+  search line no longer shows "Type to filter…" and is underlined by a short
+  rule that starts at the input and shrinks on narrow terminals.
 
 - **Mouse-drag copy in the Rust TUI no longer shifts the transcript or flashes
   a full-screen clear:** `view::layout` now reserves a permanent 1-row notice

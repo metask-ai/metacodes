@@ -17,6 +17,72 @@ const oauth_exchange_mod = @import("metacodes-internal").api.oauth_exchange;
 
 pub const resolvePreview = @import("metacodes-internal").core.file_config.resolvePreview;
 
+const probe = @import("metacodes-base").app.mcp_probe;
+const mcp_startup = @import("metacodes-internal").mcp.startup;
+const paths = @import("metacodes-internal").platform.paths;
+
+pub fn checkMcp(arena: std.mem.Allocator, io: std.Io, request: probe.Request) error{OutOfMemory}![]const probe.Result {
+    var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer scratch.deinit();
+    var status: mcp_startup.Status = .{};
+    const startup = mcp_startup.Startup.begin(scratch.allocator(), &status, .{
+        .io = io,
+        .state_root = request.state_root,
+        .home = paths.homeDir() orelse "",
+        .cwd = request.cwd,
+        .workspace_root = request.workspace_root,
+        .codex_home = paths.codexHomeEnv() orelse "",
+        .select = switch (request.select) {
+            .all => .all,
+            .one => |name| .{ .one = name },
+        },
+        .server_logs = false,
+    }) catch return &.{};
+    defer startup.cancelAndJoin();
+    startup.join();
+
+    var results: std.ArrayList(probe.Result) = .empty;
+    for (startup.jobs) |*job| {
+        try results.append(arena, .{
+            .outcome = switch (job.result) {
+                .kept => continue,
+                .pending => .not_checked,
+                .connected => |connected| .{ .connected = .{
+                    .tool_count = countTools(scratch.allocator(), connected.tools_json),
+                    .protocol_version = try arena.dupe(u8, connected.client.protocol_version),
+                } },
+                .failed => |err| if (err == error.McpAuthRequired)
+                    if (configuredAuthorization(job)) .credentials_refused else .login_required
+                else
+                    .{ .failed = try arena.dupe(u8, mcp_startup.failureDetail(err, job)) },
+            },
+            .name = try arena.dupe(u8, job.server.name),
+        });
+    }
+    return results.items;
+}
+
+fn configuredAuthorization(job: *const mcp_startup.Job) bool {
+    return switch (job.server.transport) {
+        .http => |http| http.bearer_token_env_var != null or namesAuthorization(http.headers) or namesAuthorization(http.env_headers),
+        .stdio => false,
+    };
+}
+
+fn namesAuthorization(headers: anytype) bool {
+    for (headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "authorization")) return true;
+    }
+    return false;
+}
+
+fn countTools(arena: std.mem.Allocator, tools_json: []const u8) usize {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, tools_json, .{}) catch return 0;
+    if (root != .object) return 0;
+    const tools = root.object.get("tools") orelse return 0;
+    return if (tools == .array) tools.array.items.len else 0;
+}
+
 pub const InstallDefaults = struct {
     models: []const u8,
     template: []const u8,
@@ -44,7 +110,7 @@ pub fn pendingLocalSetup(root: []const u8, buffer: []u8) ?LocalSetup {
 }
 
 /// Set once the configuration warning has been shown.
-pub var startup_warning_reported: bool = false;
+var startup_warning_reported: bool = false;
 
 /// Build the provider runtime the way a session does: built-in profiles, the
 /// user's `custom_providers`, any configured catalogs, the credential pool, and
@@ -65,7 +131,13 @@ pub fn buildProviderHost(allocator: std.mem.Allocator) ?*provider_host.Host {
     var store = provider_config_store.Store.initHome(allocator, hostRoot()) catch return host;
     defer store.deinit();
     host.adoptDurableState(&store);
-    if (host.startup_warning) |why| {
+    var shadowed_buf: [256]u8 = undefined;
+    printHostNotices(host.startup_warning, host.shadowedNotice(&shadowed_buf));
+    return host;
+}
+
+pub fn printHostNotices(warning: ?[]const u8, shadowed: ?[]const u8) void {
+    if (warning) |why| {
         // Once per process. Startup builds this runtime more than once — route
         // resolution and credential scoping each need one — and repeating the
         // same warning reads as more than one problem.
@@ -81,19 +153,17 @@ pub fn buildProviderHost(allocator: std.mem.Allocator) ?*provider_host.Host {
             );
         }
     }
-    var shadowed_buf: [256]u8 = undefined;
-    if (host.shadowedNotice(&shadowed_buf)) |notice| {
+    if (shadowed) |notice| {
         if (!shadowed_notice_reported) {
             shadowed_notice_reported = true;
             std.debug.print("warning: {s}\n", .{notice});
         }
     }
-    return host;
 }
 
 /// Set once the notice about a configuration entry that names a built-in
 /// provider has been shown.
-pub var shadowed_notice_reported: bool = false;
+var shadowed_notice_reported: bool = false;
 
 pub fn hostRoot() []const u8 {
     const resolved = @import("metacodes-internal").util.state_root.resolve() catch return "";
@@ -297,14 +367,12 @@ pub fn refreshSignedInModels(allocator: std.mem.Allocator, io: std.Io, state_roo
     return try openrouter_catalog.refresh(allocator, io, state_root, stored.secret, null);
 }
 
-pub const KeyEnv = struct { name: []const u8, kind: []const u8, set: bool };
+const startup_view = @import("metacodes-base").app.startup_view;
+const KeyEnv = startup_view.KeyEnv;
 
-pub const KeySource = struct {
-    name: []const u8,
-    local: bool,
-};
+const keys = @import("metacodes-base").app.provider_keys;
 
-pub fn keySource(aliases: []const KeyEnv, fallback: ?provider_credential.EnvLookup, kind: enum { any, api_key }) ?KeySource {
+fn keySource(aliases: []const KeyEnv, fallback: ?provider_credential.EnvLookup, kind: enum { any, api_key }) ?startup_view.KeySource {
     for (aliases) |alias| {
         if (kind == .api_key and !std.mem.eql(u8, alias.kind, "api_key")) continue;
         if (alias.set) return .{ .name = alias.name, .local = false };
@@ -317,11 +385,86 @@ pub fn keySource(aliases: []const KeyEnv, fallback: ?provider_credential.EnvLook
     return null;
 }
 
+pub fn providerKeys(arena: std.mem.Allocator, root: []const u8) keys.Reader {
+    return .{ .root = root, .path = localConfigPath(arena, root), .list = listKeys, .probe = probeKey };
+}
+
+fn listKeys(arena: std.mem.Allocator, root: []const u8, aliases: []const KeyEnv) error{OutOfMemory}!keys.Listing {
+    var file = localKeys(arena, root, aliases);
+    defer if (file) |*local| local.deinit();
+    const fallback = if (file) |*local| local.lookup() else null;
+    const source = keySource(aliases, fallback, .any);
+    const entries = try arena.alloc(keys.Listing.Alias, aliases.len);
+    for (aliases, entries) |alias, *entry| {
+        entry.* = .{
+            .name = alias.name,
+            .origin = if (alias.set) .shell else if (fallback != null and fallback.?.get(alias.name) != null) .local else .unset,
+            .used = source != null and std.mem.eql(u8, source.?.name, alias.name),
+        };
+    }
+    return .{ .aliases = entries, .variable_used = source != null };
+}
+
+fn probeKey(arena: std.mem.Allocator, root: []const u8, request: keys.Request) ?keys.Probe {
+    switch (request) {
+        .variable => |name| {
+            if (shellKey(arena, name)) |key| return key;
+            var file = localVariable(arena, root, name) orelse return null;
+            defer file.deinit();
+            return localProbe(arena, &file, name);
+        },
+        .profile => |profile| {
+            const aliases = profile.aliases;
+            if (keySource(aliases, null, .api_key)) |source| return shellKey(arena, source.name);
+            var local = localKeys(arena, root, aliases);
+            if (local) |*file| {
+                defer file.deinit();
+                if (keySource(aliases, file.lookup(), .api_key)) |source| return localProbe(arena, file, source.name);
+            }
+            return .{ .stored = profile.stored_path orelse return null };
+        },
+    }
+}
+
+fn shellKey(arena: std.mem.Allocator, name: []const u8) ?keys.Probe {
+    const raw = std.c.getenv(arena.dupeZ(u8, name) catch return null) orelse return null;
+    const value = std.mem.span(raw);
+    if (value.len == 0) return null;
+    return .{ .variable = .{ .source = .{ .name = name, .local = false }, .secret = value } };
+}
+
+fn localProbe(arena: std.mem.Allocator, file: *const state_env_mod.Loaded, name: []const u8) ?keys.Probe {
+    const secret = arena.dupe(u8, file.get(name) orelse return null) catch return null;
+    return .{ .variable = .{ .source = .{ .name = name, .local = true }, .secret = secret } };
+}
+
+pub fn localOverrides(local: *const state_env_mod.Loaded) keys.Overrides {
+    return .{ .ctx = local, .find = localOverride };
+}
+
+fn localOverride(ctx: *const anyopaque, _: std.mem.Allocator, aliases: []const KeyEnv) ?keys.Override {
+    const local: *const state_env_mod.Loaded = @ptrCast(@alignCast(ctx));
+    const source = keySource(aliases, local.lookup(), .any) orelse return null;
+    return .{ .name = source.name, .path = if (source.local) local.path else null };
+}
+
+pub fn sessionOverride(arena: std.mem.Allocator, root: []const u8, fallback: ?provider_credential.EnvLookup, aliases: []const KeyEnv) ?keys.Override {
+    const source = keySource(aliases, fallback, .any) orelse return null;
+    return .{ .name = source.name, .path = if (source.local) localConfigPath(arena, root) else null };
+}
+
+pub fn storedKeyOverride(id: []const u8, sources: []const startup_view.KeySources, local: *const state_env_mod.Loaded) ?startup_view.KeySource {
+    for (sources) |source| {
+        if (std.mem.eql(u8, source.id, id)) return keySource(source.key.env, local.lookup(), .any);
+    }
+    return null;
+}
+
 pub fn localVariable(allocator: std.mem.Allocator, root: []const u8, name: []const u8) ?state_env_mod.Loaded {
     return state_env_mod.load(allocator, root, .{ .others = &.{name} }) catch null;
 }
 
-pub fn localKeys(allocator: std.mem.Allocator, root: []const u8, aliases: []const KeyEnv) ?state_env_mod.Loaded {
+fn localKeys(allocator: std.mem.Allocator, root: []const u8, aliases: []const KeyEnv) ?state_env_mod.Loaded {
     if (aliases.len == 0) return null;
     const names = allocator.alloc([]const u8, aliases.len) catch return null;
     defer allocator.free(names);
@@ -329,7 +472,7 @@ pub fn localKeys(allocator: std.mem.Allocator, root: []const u8, aliases: []cons
     return state_env_mod.load(allocator, root, .{ .others = names }) catch null;
 }
 
-pub fn localConfigPath(arena: std.mem.Allocator, root: []const u8) []const u8 {
+fn localConfigPath(arena: std.mem.Allocator, root: []const u8) []const u8 {
     if (root.len == 0) return state_env_mod.file_name;
     return std.fs.path.join(arena, &.{ root, state_env_mod.file_name }) catch state_env_mod.file_name;
 }
@@ -338,7 +481,7 @@ pub fn localConfigPath(arena: std.mem.Allocator, root: []const u8) []const u8 {
 /// `--api-key`) stores as its key. A request is bound only with a credential,
 /// so a provider without one does not start and `/model` does not list it;
 /// such a server ignores the `Authorization` header this is sent in.
-pub const no_key_placeholder = "none";
+const no_key_placeholder = keys.no_key_placeholder;
 
 pub const CommandName = *const fn (std.mem.Allocator) []const u8;
 

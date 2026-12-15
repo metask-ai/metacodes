@@ -21,12 +21,10 @@
 //! goes.
 
 const std = @import("std");
-const account = @import("tui/account_menu.zig");
-const model_command = @import("model_command.zig");
-const app_mod = @import("metacodes-runner").app_root;
+const routes = @import("metacodes-base").app.model_routes;
 const ui_state = @import("tui/ui_state.zig");
-const picker_catalog = @import("picker_catalog.zig");
-const picker_mod = picker_catalog.model;
+const offers = @import("metacodes-base").app.model_offers;
+const picker_mod = @import("picker_catalog.zig").model;
 const view_mod = @import("model_picker_view.zig");
 const util_time = @import("metacodes-base").util.time;
 const RenderRegion = @import("tui/render_region.zig").RenderRegion;
@@ -62,111 +60,21 @@ fn pageRowsFor(rows: u16) usize {
     return @min(@as(usize, @intCast(third)), 12);
 }
 
-fn named(comptime Target: type, value: anytype) Target {
-    return switch (value) {
-        inline else => |tag| @field(Target, @tagName(tag)),
-    };
+pub fn open(session: routes.Session, ui: *ui_state.UiState, guard: Guard) void {
+    openPicker(session, ui, guard, null);
 }
 
-fn optionalText(arena: std.mem.Allocator, text: ?[]const u8) !?[]const u8 {
-    return if (text) |bytes| try arena.dupe(u8, bytes) else null;
+pub fn openAfterLogin(session: routes.Session, ui: *ui_state.UiState, guard: Guard, free: bool) void {
+    openPicker(session, ui, guard, if (free) ":free" else "");
 }
 
-pub fn snapshotOf(gpa: std.mem.Allocator, listing: *const app_mod.App.ModelListing) !picker_catalog.Snapshot {
-    const page = listing.listed orelse return error.CatalogUnavailable;
-    var storage = std.heap.ArenaAllocator.init(gpa);
-    errdefer storage.deinit();
-    const arena = storage.allocator();
-    const offers = try arena.alloc(picker_mod.OfferSummary, page.offers.len);
-    for (page.offers, offers) |*source, *offer| {
-        const controls = try arena.alloc(picker_catalog.ControlSpec, source.controls.len);
-        for (source.controls, controls) |*spec, *control| {
-            const values = try arena.alloc([]const u8, spec.allowed_values.len);
-            for (spec.allowed_values, values) |value, *target| target.* = try arena.dupe(u8, value);
-            control.* = .{
-                .id = try arena.dupe(u8, spec.id),
-                .label = try arena.dupe(u8, spec.label),
-                .kind = named(@FieldType(picker_catalog.ControlSpec, "kind"), spec.kind),
-                .allowed_values = values,
-                .default_value = if (spec.default_value) |*v| switch (v.*) {
-                    .text => |*text| try arena.dupe(u8, text.slice()),
-                    else => null,
-                } else null,
-                .cost_latency_warning = try optionalText(arena, spec.cost_latency_warning),
-            };
-        }
-        offer.* = .{
-            .offer_id = .{ .bytes = source.offer_id.render() },
-            .offer_revision = source.offer_revision,
-            .provider_id = try .parse(source.provider_id.slice()),
-            .channel_id = try .parse(source.channel_id.slice()),
-            .display_name = try arena.dupe(u8, source.display_name),
-            .request_model_id = try arena.dupe(u8, source.request_model_id),
-            .canonical_model_id = try optionalText(arena, source.canonical_model_id),
-            .protocol = try arena.dupe(u8, source.protocol),
-            .credential_ref = if (source.credential_ref) |*ref| try picker_mod.Slug.parse(ref.slice()) else null,
-            .region = try optionalText(arena, source.region),
-            .plan = try optionalText(arena, source.plan),
-            .limits = .{ .context_window = source.limits.context_window },
-            .price = if (source.quote.priced()) |price| .{
-                .currency = try .parse(price.currency.slice()),
-                .billing_unit = named(@FieldType(picker_catalog.Price, "billing_unit"), price.billing_unit),
-                .input_price_micros = price.input_price_micros,
-                .output_price_micros = price.output_price_micros,
-                .estimated = price.estimated,
-            } else null,
-            .controls = controls,
-        };
-    }
-    const notes = try arena.alloc(picker_mod.ProviderNote, listing.notes.items.len);
-    for (listing.notes.items, notes) |*source, *note| {
-        note.* = .init(try .parse(source.provider.slice()), source.name(), named(picker_mod.ProviderNote.Origin, source.origin));
-    }
-    const ready = try arena.dupe(bool, listing.ready.items);
-    return .{
-        .arena = storage,
-        .offers = offers,
-        .notes = notes,
-        .ready = ready,
-        .current = if (listing.current) |id| .{ .bytes = id.render() } else null,
-    };
-}
-
-pub fn listNote(app: *const app_mod.App, now: i64) ?picker_mod.ListNote {
-    const note = app.openRouterListNote(now) orelse return null;
-    return .init(picker_mod.Slug.parse(note.provider.slice()) catch return null, note.name(), switch (note.state) {
-        .downloading => |bytes| .{ .downloading = bytes },
-        .failed => |failure| .{ .failed = named(picker_mod.ListNote.Failure, failure) },
-    });
-}
-
-pub fn selection(commit: picker_mod.Commit) !app_mod.App.ModelCommit {
-    var request = try app_mod.App.ModelCommit.init(commit.offer_id.slice(), commit.offer_revision, named(@FieldType(app_mod.App.ModelCommit, "scope"), commit.scope));
-    for (&commit.controls.choices) |*slot| {
-        if (slot.*) |*choice| try request.setControl(choice.id.slice(), choice.text.slice());
-    }
-    return request;
-}
-
-pub fn liveSnapshot(app: *app_mod.App, allocator: std.mem.Allocator) !picker_catalog.Snapshot {
-    var listing = try app.listModelOffers();
-    defer listing.deinit(app.allocator);
-    return snapshotOf(allocator, &listing);
-}
-
-pub fn open(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
-    openPicker(app, ui, guard, null);
-}
-
-pub fn openAfterLogin(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard, free: bool) void {
-    openPicker(app, ui, guard, if (free) ":free" else "");
-}
-
-fn openPicker(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard, login_filter: ?[]const u8) void {
+fn openPicker(session: routes.Session, ui: *ui_state.UiState, guard: Guard, login_filter: ?[]const u8) void {
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     var fixed = std.heap.FixedBufferAllocator.init(&path_buf);
-    const guide = app.credentialGuide(fixed.allocator()) catch app_mod.App.CredentialGuide{};
-    const snapshot = liveSnapshot(app, ui.picker.allocator) catch null;
+    const guide = session.guide(session.ctx, fixed.allocator());
+    const snapshot = session.snapshot(ui.picker.allocator) catch null;
+    const current = session.current(session.ctx);
+    const note = session.listNote(util_time.nowMs(), .current);
     guard.lock();
     defer guard.unlock();
     ui.picker.publish(snapshot orelse .{}, true);
@@ -178,7 +86,7 @@ fn openPicker(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard, login_filt
     // offers it, so applying a route does not quietly drop it. `none` and
     // `minimal` too: a level chosen to keep thinking off is a choice, and a
     // route's declared default (DeepSeek's `high`) must not replace it.
-    if (app.config.reasoning_effort) |effort| ui.picker.presetControl("reasoning_effort", effort.name());
+    if (current.effort) |effort| ui.picker.presetControl("reasoning_effort", effort.name());
     ui.picker.page_rows = pageRowsFor(ui.rows);
     // A sign-in that goes on to choosing a model (`/login openrouter`) said
     // how; the user's own `/model` and Ctrl+O open as they always have.
@@ -186,57 +94,54 @@ fn openPicker(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard, login_filt
         ui.picker.presetScope(.global);
         if (filter.len > 0) ui.picker.presetFilter(filter);
     }
-    _ = ui.picker.setListNote(listNote(app, util_time.nowMs()));
+    _ = ui.picker.setListNote(note);
     setOpen(ui, true);
 }
 
-pub fn keep(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
-    const snapshot = liveSnapshot(app, ui.picker.allocator) catch null;
+pub fn keep(session: routes.Session, ui: *ui_state.UiState, guard: Guard) void {
+    const snapshot = session.snapshot(ui.picker.allocator) catch null;
+    const note = session.listNote(util_time.nowMs(), .current);
     guard.lock();
     defer guard.unlock();
     if (snapshot) |fresh| ui.picker.publish(fresh, false) else ui.picker.markFailed();
     ui.picker.page_rows = pageRowsFor(ui.rows);
-    _ = ui.picker.setListNote(listNote(app, util_time.nowMs()));
+    _ = ui.picker.setListNote(note);
     setOpen(ui, true);
 }
 
-pub fn pollCatalogs(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) bool {
-    const router = app.takeOpenRouterRefresh(util_time.nowMs());
-    const keys = app.takeApiKeyCatalog();
-    const models = app.takeModelsRefresh();
-    const metask = app.takeMetaskSessionList();
+pub fn pollCatalogs(session: routes.Session, ui: *ui_state.UiState, guard: Guard) bool {
+    const changed = session.poll(session.ctx, util_time.nowMs());
     const interaction = ui.interactionConst() orelse return false;
-    if (!interaction.picker_open) return keys or models or metask;
-    if (router.listed or models or metask) {
-        relist(app, ui, guard);
+    if (!interaction.picker_open) return changed.account;
+    if (changed.offers) {
+        relist(session, ui, guard);
         return true;
     }
-    return renote(app, ui, guard) or keys;
+    return renote(session, ui, guard) or changed.account;
 }
 
-pub fn relist(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
-    refresh(app, ui, guard);
-    _ = renote(app, ui, guard);
+pub fn relist(session: routes.Session, ui: *ui_state.UiState, guard: Guard) void {
+    refresh(session, ui, guard);
+    _ = renote(session, ui, guard);
 }
 
-pub fn renote(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) bool {
+pub fn renote(session: routes.Session, ui: *ui_state.UiState, guard: Guard) bool {
     const now = util_time.nowMs();
-    app.sampleOpenRouterProgress(now);
-    const note = listNote(app, now);
+    const note = session.listNote(now, .update);
     guard.lock();
     defer guard.unlock();
     return ui.picker.setListNote(note);
 }
 
-fn retryList(app: *app_mod.App, ui: *ui_state.UiState, provider: picker_mod.Slug, guard: Guard) Result {
-    if (!provider.eqlText("openrouter")) return .ignored;
-    app.startOpenRouterRefresh(true) catch |err| {
+fn retryList(session: routes.Session, ui: *ui_state.UiState, provider: picker_mod.Slug, guard: Guard) Result {
+    const started = session.retry(session.ctx, provider) catch |err| {
         guard.lock();
         defer guard.unlock();
         ui.picker.setNotice("the download did not start ({s})", .{@errorName(err)});
         return .redraw;
     };
-    _ = renote(app, ui, guard);
+    if (!started) return .ignored;
+    _ = renote(session, ui, guard);
     return .redraw;
 }
 
@@ -256,15 +161,11 @@ fn setOpen(ui: *ui_state.UiState, open_now: bool) void {
 
 /// Rebuild the snapshot from the kernel: the listing (which may first build
 /// the provider host) outside the guard, the snapshot swap under it.
-fn refresh(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
-    publish(ui, liveSnapshot(app, ui.picker.allocator) catch null, guard);
+fn refresh(session: routes.Session, ui: *ui_state.UiState, guard: Guard) void {
+    publish(ui, session.snapshot(ui.picker.allocator) catch null, guard);
 }
 
-pub fn publishListing(ui: *ui_state.UiState, listing: *const app_mod.App.ModelListing, guard: Guard) void {
-    publish(ui, snapshotOf(ui.picker.allocator, listing) catch null, guard);
-}
-
-fn publish(ui: *ui_state.UiState, snapshot: ?picker_catalog.Snapshot, guard: Guard) void {
+pub fn publish(ui: *ui_state.UiState, snapshot: ?offers.Snapshot, guard: Guard) void {
     guard.lock();
     defer guard.unlock();
     if (snapshot) |fresh| ui.picker.publish(fresh, false) else ui.picker.markFailed();
@@ -295,7 +196,7 @@ pub const Result = enum {
 };
 
 /// Feed one key.
-pub fn onKey(app: *app_mod.App, ui: *ui_state.UiState, key: Key, guard: Guard) Result {
+pub fn onKey(session: routes.Session, ui: *ui_state.UiState, key: Key, guard: Guard) Result {
     const outcome = step: {
         guard.lock();
         defer guard.unlock();
@@ -308,19 +209,20 @@ pub fn onKey(app: *app_mod.App, ui: *ui_state.UiState, key: Key, guard: Guard) R
         .ignored => return .ignored,
         .redraw => return .redraw,
         .closed => {
-            close(ui, guard);
+            const current = session.current(session.ctx);
             guard.lock();
             defer guard.unlock();
-            if (app.unbound() != null) {
-                ui.picker.setNotice("no model set", .{});
-            } else {
+            setOpen(ui, false);
+            if (current.model) |model| {
                 var level_buf: [48]u8 = undefined;
-                ui.picker.setNotice("kept {s}{s}", .{ app.activeModel(), levelNote(app.config.reasoning_effort, &level_buf) });
+                ui.picker.setNotice("kept {s}{s}", .{ model, levelNote(current.effort, &level_buf) });
+            } else {
+                ui.picker.setNotice("no model set", .{});
             }
             return .cancelled;
         },
-        .commit => |commit| return apply(app, ui, commit, guard),
-        .retry_list => |provider| return retryList(app, ui, provider, guard),
+        .commit => |commit| return apply(session, ui, commit, guard),
+        .retry_list => |provider| return retryList(session, ui, provider, guard),
     }
 }
 
@@ -340,37 +242,24 @@ fn switchFailed(ui: *ui_state.UiState, guard: Guard, err: anyerror) Result {
 
 /// Commit through the kernel (IO, outside the guard), then say how it went
 /// in the picker (under it).
-fn apply(app: *app_mod.App, ui: *ui_state.UiState, commit: picker_mod.Commit, guard: Guard) Result {
-    // Who bills the session before the commit, to say so when it changes.
-    const request = selection(commit) catch |err| return switchFailed(ui, guard, err);
-    const provider = app.selectionProvider(request.offer_id);
-    var billed_buf: [160]u8 = undefined;
-    const billed = billingNote(if (provider) |info| info.new_billing_name else null, &billed_buf);
-    const outcome = app.commitModelSelection(request) catch |err| {
-        // issue #33: the route resolved; what is missing is a credential for
-        // its provider. The picker listed it as ready, so the credential went
-        // away since it opened: show where it goes (#483, #488). No sign-in
-        // starts here.
-        if (err == error.MissingCredentials) if (provider) |info| {
+fn apply(session: routes.Session, ui: *ui_state.UiState, commit: picker_mod.Commit, guard: Guard) Result {
+    const outcome = session.commit(session.ctx, commit) catch |err| return switchFailed(ui, guard, err);
+    switch (outcome) {
+        .missing => |setup| {
             guard.lock();
             defer guard.unlock();
-            ui.picker.setNotice("no credential for {s}; the previous route is still active", .{info.setup.provider.slice()});
-            ui.picker.enterSetup(.{
-                .provider = picker_mod.Slug.parse(info.setup.provider.slice()) catch return .redraw,
-                .variable = info.setup.variable,
-                .sign_in = info.setup.sign_in,
-            });
+            ui.picker.setNotice("no credential for {s}; the previous route is still active", .{setup.provider.slice()});
+            ui.picker.enterSetup(setup);
             return .redraw;
-        };
-        return switchFailed(ui, guard, err);
-    };
-    switch (outcome) {
+        },
         .committed => |accepted| {
+            var billed_buf: [160]u8 = undefined;
+            const billed = billingNote(if (accepted.billing) |*name| name.slice() else null, &billed_buf);
             guard.lock();
             defer guard.unlock();
             if (accepted.save_failure) |failure| {
                 ui.picker.setNotice("switched to {s}, but {s} ({s}){s}", .{
-                    app.activeModel(),
+                    accepted.model,
                     saveFailureText(failure),
                     @errorName(failure.reason),
                     billed,
@@ -378,8 +267,8 @@ fn apply(app: *app_mod.App, ui: *ui_state.UiState, commit: picker_mod.Commit, gu
             } else {
                 var level_buf: [48]u8 = undefined;
                 ui.picker.setNotice("switched to {s} {s}{s}{s}", .{
-                    app.activeModel(),
-                    view_mod.scopePhrase(named(picker_mod.Scope, accepted.scope)),
+                    accepted.model,
+                    view_mod.scopePhrase(accepted.scope),
                     levelNote(committedLevel(commit), &level_buf),
                     billed,
                 });
@@ -397,7 +286,7 @@ fn apply(app: *app_mod.App, ui: *ui_state.UiState, commit: picker_mod.Commit, gu
             // Another writer moved the configuration under us. Re-read rather
             // than overwrite: last-writer-wins is exactly what the revision
             // check exists to prevent.
-            refresh(app, ui, guard);
+            refresh(session, ui, guard);
             guard.lock();
             defer guard.unlock();
             ui.picker.setNotice("configuration changed elsewhere; the list was reloaded", .{});
@@ -408,7 +297,7 @@ fn apply(app: *app_mod.App, ui: *ui_state.UiState, commit: picker_mod.Commit, gu
 
 /// " · reasoning high" for a level a route was committed with or the
 /// session runs at, "" for none.
-const Effort = @typeInfo(@FieldType(@FieldType(app_mod.App, "config"), "reasoning_effort")).optional.child;
+const Effort = @import("metacodes-base").util.reasoning_effort.ReasoningEffort;
 
 fn levelNote(level: ?Effort, buf: []u8) []const u8 {
     const effort = level orelse return "";
@@ -427,7 +316,7 @@ fn billingNote(provider_name: ?[]const u8, buf: []u8) []const u8 {
     return std.fmt.bufPrint(buf, "\nfrom now on billed to your {s} account", .{name}) catch "";
 }
 
-pub fn saveFailureText(failure: app_mod.App.ModelResult.SaveFailure) []const u8 {
+pub fn saveFailureText(failure: routes.SaveFailure) []const u8 {
     return switch (failure.target) {
         .session => "the route was not saved for /resume",
         .default => "the new default was not saved",
@@ -435,7 +324,7 @@ pub fn saveFailureText(failure: app_mod.App.ModelResult.SaveFailure) []const u8 
     };
 }
 
-fn rejectionText(reason: app_mod.App.ModelResult.Refusal) []const u8 {
+fn rejectionText(reason: routes.Refusal) []const u8 {
     return switch (reason) {
         .route_gone => "that route is no longer offered",
         .no_match => "no route matches that selection",
@@ -449,7 +338,7 @@ fn rejectionText(reason: app_mod.App.ModelResult.Refusal) []const u8 {
 pub const MAX_CANDIDATES: usize = 6;
 
 pub const UseOutcome = union(enum) {
-    switched: ?app_mod.App.ModelResult.SaveFailure,
+    switched: ?routes.SaveFailure,
     ambiguous: struct {
         ids: [MAX_CANDIDATES]@FieldType(picker_mod.OfferId, "bytes"),
         len: usize,
@@ -459,61 +348,14 @@ pub const UseOutcome = union(enum) {
     failed: []const u8,
 };
 
-pub fn useSelector(app: *app_mod.App, selector: []const u8) UseOutcome {
+pub fn useSelector(session: routes.Session, selector: []const u8) UseOutcome {
     var ids: [MAX_CANDIDATES]@FieldType(picker_mod.OfferId, "bytes") = undefined;
-    const outcome = app.useModelSelector(selector, &ids) catch |err| return .{ .failed = @errorName(err) };
+    const outcome = session.select(session.ctx, selector, &ids) catch |err| return .{ .failed = @errorName(err) };
     return switch (outcome) {
         .not_in_catalog => .not_in_catalog,
         .ambiguous => |total| .{ .ambiguous = .{ .ids = ids, .len = @min(total, ids.len), .total = total } },
-        .result => |result| switch (result) {
-            .committed => |applied| .{ .switched = applied.save_failure },
-            .rejected => |reason| .{ .failed = rejectionText(reason) },
-            .conflict => .{ .failed = "the configuration changed while committing; try again" },
-        },
+        .switched => |failure| .{ .switched = failure },
+        .rejected => |reason| .{ .failed = rejectionText(reason) },
+        .conflict => .{ .failed = "the configuration changed while committing; try again" },
     };
-}
-
-pub const AccountMenu = account.Source;
-
-pub fn accountMenu(app: *const app_mod.App) AccountMenu {
-    return .{ .ctx = app, .keys = keyPage, .models = modelPage, .reasoning = reasoningMenu };
-}
-
-fn keyPage(ctx: *const anyopaque, selected: usize) account.Page(account.Key) {
-    const app: *const app_mod.App = @ptrCast(@alignCast(ctx));
-    const entries = app.api_key_catalog.entries.items;
-    var page = account.Page(account.Key).init(entries.len, entries.len == 0 and app.apiKeyCatalogLoading(), selected);
-    for (entries[page.window.top..page.window.end], 0..) |key, i| {
-        page.rows[i] = .{ .label = key.label, .group = key.group, .suffix = key.suffix };
-    }
-    return page;
-}
-
-fn modelPage(ctx: *const anyopaque, selected: usize) account.Page(account.Model) {
-    const app: *const app_mod.App = @ptrCast(@alignCast(ctx));
-    const entries = app.api_client.catalog.entries.items;
-    var page = account.Page(account.Model).init(entries.len, entries.len == 0 and app.modelsRefreshRunning(), selected);
-    for (entries[page.window.top..page.window.end], 0..) |entry, i| {
-        page.rows[i] = .{
-            .model_id = entry.model_id,
-            .current = std.mem.eql(u8, entry.model_id, app.activeModel()),
-            .max_input_tokens = entry.max_input_tokens,
-            .max_tokens = entry.max_tokens,
-        };
-        inline for (std.meta.tags(model_command.Capability)) |cap| {
-            if (model_command.supports(app, entry.model_id, cap)) page.rows[i].capabilities.insert(cap);
-        }
-    }
-    return page;
-}
-
-fn reasoningMenu(ctx: *const anyopaque, index: usize) account.Reasoning {
-    const app: *const app_mod.App = @ptrCast(@alignCast(ctx));
-    const entries = app.api_client.catalog.entries.items;
-    if (index >= entries.len) return .{};
-    const choices = entries[index].menuReasoningChoices();
-    var menu = account.Reasoning{ .model_id = entries[index].model_id, .len = choices.len };
-    comptime std.debug.assert(choices.buffer.len <= menu.labels.len);
-    for (choices.slice(), 0..) |choice, i| menu.labels[i] = choice.label;
-    return menu;
 }

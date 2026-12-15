@@ -49,8 +49,6 @@
 
 const std = @import("std");
 const sync = @import("platform").sync;
-const app_mod = @import("metacodes-runner").app_root;
-const SessionFactory = app_mod.SessionFactory;
 const time = @import("metacodes-base").util.time;
 const log = @import("metacodes-base").util.log;
 const abort_mod = @import("metacodes-base").util.abort;
@@ -88,11 +86,10 @@ const SessionSlot = struct {
     id: SessionId,
     /// null = the App main built (adopted at startup): its io is main's.
     io_rt: ?*std.Io.Threaded,
-    app: *app_mod.App,
     /// host/wb/hooks are set up (`wire`); teardown skips them otherwise.
     wired: bool = false,
     host: *SessionHost = undefined,
-    binding: web_session.SessionBinding = undefined,
+    binding: web_session.SessionBinding,
     /// Leases out. Taken only from the table under `MultiDaemon.mutex`, so a
     /// slot that has left the table never gains one; `reap` frees it at 0.
     refs: std.atomic.Value(usize) = .init(0),
@@ -144,7 +141,7 @@ pub const Stats = struct {
 
 pub const MultiDaemon = struct {
     gpa: std.mem.Allocator,
-    sessions: SessionFactory,
+    sessions: web_session.SessionBindings,
     max_sessions: usize,
 
     /// Guards `table`, `reserved`, `retired`, `shutting_down` and every
@@ -171,21 +168,11 @@ pub const MultiDaemon = struct {
     /// False once a transport's stop left a connection thread running.
     transports_drained: bool = true,
 
-    /// Build the daemon: the first `options.initial` sessions (the first one
-    /// adopting `app0`), then the HTTP server and the optional UDS binding.
-    /// Takes ownership of `app0` in every case, success or error. `gpa` must
-    /// be thread-safe.
-    pub fn start(gpa: std.mem.Allocator, app0: ?*app_mod.App, source: SessionFactory.Source, options: Options) !*MultiDaemon {
+    pub fn start(gpa: std.mem.Allocator, launch: web_session.SessionBindings.Launch, options: Options) !*MultiDaemon {
         std.debug.assert(options.max_sessions >= 1 and options.initial <= options.max_sessions);
-        // Long before the App can be freed: a handler that loaded the pointer
-        // must never write into a freed App.
-        if (app0) |app| app.detachSigintAbort();
-        var unowned_app0 = app0;
-        errdefer if (unowned_app0) |app| releaseMainApp(app);
-
-        const md = try gpa.create(MultiDaemon);
-        const sessions = SessionFactory.init(gpa, source, app0) catch |err| {
-            gpa.destroy(md);
+        var sessions = try web_session.SessionBindings.init(gpa, launch, options.initial);
+        const md = gpa.create(MultiDaemon) catch |err| {
+            sessions.deinit();
             return err;
         };
         md.* = .{
@@ -207,14 +194,7 @@ pub const MultiDaemon = struct {
             md.destroy();
         }
 
-        if (unowned_app0) |app| {
-            unowned_app0 = null;
-            if (options.initial > 0) {
-                try md.adopt(app);
-            } else {
-                releaseMainApp(app); // --sessions 0: no session adopts it
-            }
-        }
+        if (md.sessions.takeFirst()) |first| try md.adopt(first);
         while (md.live.load(.acquire) < options.initial) {
             var startup_diag: server_mod.CreateDiagnostic = .{};
             _ = try md.createSession(.{ .fresh = null }, &startup_diag);
@@ -407,7 +387,7 @@ pub const MultiDaemon = struct {
         md.placeholder.wb.deinit();
         md.placeholder.inbox.deinit();
         md.placeholder.journal.deinit();
-        md.sessions.deinit(gpa);
+        md.sessions.deinit();
         gpa.destroy(md);
     }
 
@@ -430,33 +410,16 @@ pub const MultiDaemon = struct {
             defer md.mutex.unlock();
             try md.checkClosingLocked(id);
         }
-        const files = md.sessions.files(md.gpa, id) catch |err| switch (err) {
-            error.NoHome => null,
-            else => return error.CreateFailed,
-        };
-        defer if (files) |saved| saved.deinit(md.gpa);
-        if (files) |saved| saved.checkWritable(md.gpa) catch |err| switch (err) {
-            error.UnsupportedTranscriptFormat => {
-                md.fillUnsupportedFormatDiag(saved, null, diag);
-                return error.UnsupportedTranscriptFormat;
-            },
-            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => return if (restore) error.RestoreFailed else error.CreateFailed,
-            error.OutOfMemory => return error.CreateFailed,
-        };
-        const persisted = if (files) |saved| app_mod.SessionFiles.hasTranscript(saved.dir) else false;
-        if (restore and !persisted) return error.TranscriptNotFound;
-        // A fresh conversation would be appended to, or overwrite, the
-        // persisted one: restoring it is the caller's explicit choice.
-        if (!restore and persisted) return error.TranscriptExists;
-
-        const slot = md.buildSlot(id, restore) catch |err| {
+        const prepared = try md.sessions.prepare(id, restore, diag);
+        defer prepared.deinit();
+        const slot = md.buildSlot(prepared) catch |err| {
             log.err("daemon", "session {s}: App construction failed: {s}", .{ id.asSlice(), @errorName(err) });
             return error.CreateFailed;
         };
         md.wire(slot) catch |err| {
             log.err("daemon", "session {s}: driver start failed: {s}", .{ id.asSlice(), @errorName(err) });
             if (err == error.UnsupportedTranscriptFormat) {
-                md.fillUnsupportedFormatDiag(files, slot.app.transcript_format_unsupported, diag);
+                prepared.diagnoseFormat(&slot.binding, diag);
             }
             md.discardSlot(slot);
             if (err == error.SessionAlreadyOpen) return error.SessionLive;
@@ -477,22 +440,20 @@ pub const MultiDaemon = struct {
         return .{ .id = id, .messages = messages };
     }
 
-    /// The first startup session runs on the App main built. Consumes `app`:
-    /// on error it is released here.
-    fn adopt(md: *MultiDaemon, app: *app_mod.App) CreateError!void {
-        const id = app.session_id;
+    fn adopt(md: *MultiDaemon, first: web_session.SessionBinding) CreateError!void {
+        const id = first.id();
         md.reserve(id) catch |err| {
-            releaseMainApp(app);
+            first.releaseOwned();
             return err;
         };
         defer md.unreserve(id);
         md.build_mutex.lock();
         defer md.build_mutex.unlock();
         const slot = md.gpa.create(SessionSlot) catch {
-            releaseMainApp(app);
+            first.releaseOwned();
             return error.CreateFailed;
         };
-        slot.* = .{ .id = id, .io_rt = null, .app = app };
+        slot.* = .{ .id = id, .io_rt = null, .binding = first };
         md.wire(slot) catch |err| {
             md.discardSlot(slot);
             if (err == error.SessionAlreadyOpen) return error.SessionLive;
@@ -542,12 +503,7 @@ pub const MultiDaemon = struct {
             md.mutex.unlock();
         }
         slot.host.stopDriver();
-        try slot.binding.abi.stop();
-        // Then the work the driver started beside itself: background agent
-        // jobs, teammates, background shells. They write into the session
-        // directory, and a destroy stops the session's work at once; only its
-        // memory waits for the last lease.
-        slot.app.stopBackgroundWork();
+        try slot.binding.stopBackgroundWork();
         _ = md.drivers_joined.fetchAdd(1, .acq_rel);
         web_session.journalSessionLifecycle(&slot.host.journal, md.gpa, .{ .closed = slot.id.asSlice() });
         slot.host.journal.close(); // every SSE stream and UDS attach ends; their leases come back
@@ -615,35 +571,19 @@ pub const MultiDaemon = struct {
         return md.table.contains(id.bytes);
     }
 
-    fn fillUnsupportedFormatDiag(md: *MultiDaemon, files: ?app_mod.SessionFiles, existing: ?[]const u8, diag: *server_mod.CreateDiagnostic) void {
-        if (existing) |msg| if (msg.len > 0) {
-            diag.set(msg);
-            return;
-        };
-        const saved = files orelse return;
-        const msg = saved.unsupportedDiagnostic(md.gpa) orelse return;
-        defer md.gpa.free(msg);
-        diag.set(msg);
-    }
-
-    // ── slots ────────────────────────────────────────────────────────────────
-
-    /// A new App (c_allocator, own io runtime) under `id`.
-    fn buildSlot(md: *MultiDaemon, id: SessionId, restore: bool) !*SessionSlot {
+    fn buildSlot(md: *MultiDaemon, prepared: web_session.SessionBindings.Prepared) !*SessionSlot {
         const slot = try md.gpa.create(SessionSlot);
         errdefer md.gpa.destroy(slot);
         const io_rt = try md.gpa.create(std.Io.Threaded);
         errdefer md.gpa.destroy(io_rt);
         io_rt.* = @import("platform").signal.threadedIo(md.gpa, .{});
         errdefer io_rt.deinit();
-        slot.* = .{ .id = id, .io_rt = io_rt, .app = undefined };
-        slot.app = try md.sessions.open(md.gpa, io_rt.io(), &slot.id, restore);
-        std.debug.assert(std.mem.eql(u8, slot.app.session_id.asSlice(), id.asSlice()));
+        slot.* = .{ .id = prepared.id, .io_rt = io_rt, .binding = undefined };
+        slot.binding = try prepared.bind(io_rt.io(), &slot.id);
         return slot;
     }
 
     fn wire(md: *MultiDaemon, slot: *SessionSlot) !void {
-        slot.binding = .{ .app = slot.app };
         slot.host = try app_driver.attach(&slot.binding, md.gpa, slot.id);
         errdefer slot.binding.deinit();
         try slot.host.start();
@@ -661,7 +601,7 @@ pub const MultiDaemon = struct {
             slot.host.stopDriver();
             try slot.binding.close();
         }
-        slot.app.deinit();
+        slot.binding.releaseOwned();
         if (slot.io_rt) |rt| {
             rt.deinit();
             md.gpa.destroy(rt);
@@ -727,12 +667,6 @@ fn idLessThan(_: void, a: SessionId, b: SessionId) bool {
     return std.mem.lessThan(u8, &a.bytes, &b.bytes);
 }
 
-/// Free the App main built when no session adopts it (SIGINT no longer
-/// points at it: `start` detached it first).
-fn releaseMainApp(app: *app_mod.App) void {
-    app.deinit();
-}
-
 fn daemonOf(ctx: *anyopaque) *MultiDaemon {
     return @ptrCast(@alignCast(ctx));
 }
@@ -763,9 +697,6 @@ fn destroyThunk(ctx: *anyopaque, id: SessionId) server_mod.DestroyError!void {
     return daemonOf(ctx).destroySession(id);
 }
 
-/// `GET /sessions`: per live session the fields `/state` reads the same
-/// way — `model` through the App's locked snapshot, the rest scalars and the
-/// backend's locked pending id (0 = none) — under a lease each.
 fn listThunk(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
     const md = daemonOf(ctx);
     const slots = try md.leaseAll(allocator);
@@ -778,17 +709,13 @@ fn listThunk(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
     try out.writer.writeAll("{\"sessions\":[");
     for (slots, 0..) |slot, i| {
         if (i > 0) try out.writer.writeAll(",");
-        const slices = try slot.app.snapshotSlices(allocator);
-        defer {
-            allocator.free(slices.model);
-            for (slices.dirs) |dir| allocator.free(dir);
-            allocator.free(slices.dirs);
-        }
+        const summary = try slot.binding.abi.summary(allocator);
+        defer allocator.free(summary.model);
         try std.json.Stringify.value(.{
             .session_id = slot.id.asSlice(),
             .generating = slot.host.generating.load(.acquire),
-            .model = slices.model,
-            .permission_mode = @tagName(slot.app.permMode()),
+            .model = summary.model,
+            .permission_mode = summary.permission_mode,
             .pending_request_id = slot.binding.state.wb.pendingId(),
         }, .{}, &out.writer);
     }
@@ -862,10 +789,10 @@ fn udsList(ctx: *anyopaque, allocator: std.mem.Allocator) ?[]u8 {
 
 /// 跑 daemon 直到 SIGINT。返回进程退出码。app0 = main 预建 app(N ≥ 1 时作首个 session,N = 0 时立即
 /// 释放)。`surface`:HTTP 面的 bind/token/版本(#251-#253;UDS 不受影响,仍是 0600 文件权限)。
-pub fn serveMulti(app0: *app_mod.App, source: SessionFactory.Source, options: Options) !u8 {
+pub fn serveMulti(launch: web_session.SessionBindings.Launch, options: Options) !u8 {
     // SIGINT handler 由 App 装,经 main 登记的 interrupt_listener 置 host_shutdown(+ 不再戳 app0.abort,见 detachSigintAbort)。
     // 主循环 poll shutdown.requested(),并在每个 tick 回收已销毁且 lease 已全部归还的 session。
-    const md = try MultiDaemon.start(std.heap.c_allocator, app0, source, options);
+    const md = try MultiDaemon.start(std.heap.c_allocator, launch, options);
     var label_buffer: [64]u8 = undefined;
     md.srv.?.announce(std.fmt.bufPrint(&label_buffer, "metacodes daemon ({d} sessions)", .{options.initial}) catch "metacodes daemon");
 

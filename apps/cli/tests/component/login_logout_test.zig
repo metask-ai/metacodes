@@ -306,7 +306,7 @@ fn currentOffer(app: *App) !?*const core.provider_registry.ModelOffer {
 /// bound, never sent.)
 fn expectMetaskPickRefused(app: *App) !void {
     const offer = try offerIdText(app, "metask", "claude-sonnet-4-6", "anthropic_messages");
-    const outcome = cc.repl_picker_host.useSelector(app, &offer);
+    const outcome = cc.repl_picker_host.useSelector(app.modelRoutes(), &offer);
     if (outcome != .failed) {
         std.debug.print("a Metask pick after /logout was not refused: {s}\n", .{@tagName(outcome)});
         return error.SignedOutKeyStillOffered;
@@ -611,7 +611,7 @@ test "/login: the stored Metask session becomes the session's route at once, its
     // The session started without a credential; after /login, Metask's other
     // models are usable in /model too, with the session's token.
     const offer = try offerIdText(app, "metask", "glm-5-air", "anthropic_messages");
-    try testing.expect(cc.repl_picker_host.useSelector(app, &offer) == .switched);
+    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &offer) == .switched);
     try sendOneTurn(app);
     const picked = gateway.lastRequest() orelse return error.NoRequestCaptured;
     try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(picked, "authorization").?);
@@ -646,7 +646,7 @@ test "a session built without a key offers no empty Metask key: a Metask pick re
     try host.ingestMetask(try originOf(a, gateway), GATEWAY_MODELS, .messages);
 
     const offer = try offerIdText(app, "metask", "glm-5-air", "anthropic_messages");
-    const outcome = cc.repl_picker_host.useSelector(app, &offer);
+    const outcome = cc.repl_picker_host.useSelector(app.modelRoutes(), &offer);
     if (outcome != .switched) {
         std.debug.print("the pick was not applied: {s}\n", .{if (outcome == .failed) outcome.failed else @tagName(outcome)});
         return error.EmptyKeyBlockedResolution;
@@ -695,7 +695,7 @@ test "/login from a key route, then again: each new session replaces the key and
     try sendOneTurn(app);
     try testing.expectEqualStrings("Bearer " ++ NEW_SESSION_TOKEN, headerValue(gateway.lastRequest().?, "authorization").?);
     const offer = try offerIdText(app, "metask", "glm-5-air", "anthropic_messages");
-    try testing.expect(cc.repl_picker_host.useSelector(app, &offer) == .switched);
+    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &offer) == .switched);
     try sendOneTurn(app);
     const captured = gateway.lastRequest() orelse return error.NoRequestCaptured;
     try testing.expectEqualStrings("Bearer " ++ NEW_SESSION_TOKEN, headerValue(captured, "authorization").?);
@@ -735,7 +735,7 @@ test "a second /login's first request carries its own token to its own gateway, 
     );
     try testing.expect(applied.switch_error == null and applied.storage_error == null);
     const air = try offerIdText(app, "metask", "glm-5-air", "anthropic_messages");
-    try testing.expect(cc.repl_picker_host.useSelector(app, &air) == .switched);
+    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &air) == .switched);
     try testing.expect(app.oauth_session != null);
     try sendOneTurn(app);
     try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(first.lastRequest().?, "authorization").?);
@@ -760,7 +760,7 @@ test "a second /login's first request carries its own token to its own gateway, 
 const GATEWAY_MODELS_CHANGED = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000},{\"id\":\"glm-6\",\"max_input_tokens\":256000,\"max_tokens\":64000}]}";
 
 fn modelPickerLists(app: *App, model: []const u8) bool {
-    var listing = cc.repl_picker_host.liveSnapshot(app, testing.allocator) catch return false;
+    var listing = app.modelRoutes().snapshot(testing.allocator) catch return false;
     defer listing.deinit();
     for (listing.offers) |offer| {
         if (offer.provider_id.eqlText("metask") and std.mem.eql(u8, offer.request_model_id, model)) return true;
@@ -806,7 +806,7 @@ test "a second /login takes the list the gateway answers then: /model lists and 
     try testing.expectError(error.OfferMissing, offerIdText(app, "metask", "glm-5-air", "anthropic_messages"));
 
     const added = try offerIdText(app, "metask", "glm-6", "anthropic_messages");
-    try testing.expect(cc.repl_picker_host.useSelector(app, &added) == .switched);
+    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &added) == .switched);
     try sendOneTurn(app);
     const captured = gateway.lastRequest() orelse return error.NoRequestCaptured;
     try testing.expectEqualStrings("Bearer " ++ NEW_SESSION_TOKEN, headerValue(captured, "authorization").?);
@@ -1051,7 +1051,7 @@ test "/login that cannot move the session leaves the previous route and models w
     try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(gateway.lastRequest().?, "authorization").?);
     try testing.expectEqual(@as(usize, 0), second_gateway.requestCount());
     const offer = try offerIdText(app, "metask", "glm-5-air", "anthropic_messages");
-    try testing.expect(cc.repl_picker_host.useSelector(app, &offer) == .switched);
+    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &offer) == .switched);
     try sendOneTurn(app);
     const picked = gateway.lastRequest() orelse return error.NoRequestCaptured;
     try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(picked, "authorization").?);
@@ -1158,7 +1158,7 @@ test "/logout with .env configuring Metask: the session goes on with .env's key 
     try testing.expectEqualStrings("Bearer " ++ file_key, headerValue(gateway.lastRequest().?, "authorization").?);
     // Another of the account's models: still `.env`'s key.
     const offer = try offerIdText(app, "metask", "glm-5-air", "anthropic_messages");
-    try testing.expect(cc.repl_picker_host.useSelector(app, &offer) == .switched);
+    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), &offer) == .switched);
     try sendOneTurn(app);
     try testing.expectEqualStrings("Bearer " ++ file_key, headerValue(gateway.lastRequest().?, "authorization").?);
     for (signed_out_at..gateway.requestCount()) |index| {
@@ -1271,7 +1271,7 @@ test "a named provider without its key starts unbound: no offer is marked curren
     const described = host.kernel.modelDescribe(try core.provider_ids.OfferId.parse(&named)) orelse return error.OfferMissing;
     try testing.expect(!described.is_current);
     // The picker marks the kernel's current offer.
-    var listing = try cc.repl_picker_host.liveSnapshot(app, testing.allocator);
+    var listing = try app.modelRoutes().snapshot(testing.allocator);
     defer listing.deinit();
     try testing.expect(listing.current == null);
     try testing.expectEqual(@as(usize, 0), relay.requestCount());
@@ -1294,7 +1294,7 @@ test "/logout <provider>: the stored key goes, and a session that ran on it hold
     config.state_root = case.state;
     const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
-    try testing.expect(cc.repl_picker_host.useSelector(app, "relay-model") == .switched);
+    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
     var line_buf: [256]u8 = undefined;
     try testing.expectEqualStrings("relay-model · saved key", app.bannerModelLine(&line_buf));
 
@@ -1388,7 +1388,7 @@ fn sessionOn(case: *Case, io: std.Io, model: []const u8) !*App {
     config.state_root = case.state;
     const app = try App.initWithOptions(testing.allocator, io, config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     errdefer app.deinit();
-    try testing.expect(cc.repl_picker_host.useSelector(app, model) == .switched);
+    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), model) == .switched);
     return app;
 }
 
@@ -1993,6 +1993,14 @@ test "login status reports the selected provider's stored key and shell preceden
         .described = true,
         .limit_usd = 5,
     }, 86400);
+    try case.write("state/.env", "OPENROUTER_API_KEY=" ++ RELAY_KEY ++ "\n");
+    const local = try runCli(&case, cli, &.{"METACODES_PROVIDER=openrouter"}, &.{ "login", "--status" });
+    try testing.expectEqual(@as(i32, 0), local.exit_code);
+    try expectContains(local.stderr, "OPENROUTER_API_KEY in ");
+    try expectContains(local.stderr, ".env is used before it");
+    try expectAbsent(local.stderr, SAVED_KEY);
+    try expectAbsent(local.stderr, RELAY_KEY);
+
     const env: []const []const u8 = &.{ "METACODES_PROVIDER=openrouter", "OPENROUTER_API_KEY=" ++ RELAY_KEY };
     const out = try runCli(&case, cli, env, &.{ "login", "status" });
     try testing.expectEqual(@as(i32, 0), out.exit_code);

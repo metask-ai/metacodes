@@ -1,27 +1,5 @@
-const std = @import("std");
+const catalog = @import("metacodes-base").app.account_catalog;
 const complete = @import("../complete.zig");
-const Capability = @import("../model_command.zig").Capability;
-
-pub const Source = struct {
-    ctx: *const anyopaque,
-    keys: *const fn (*const anyopaque, usize) Page(Key),
-    models: *const fn (*const anyopaque, usize) Page(Model),
-    reasoning: *const fn (*const anyopaque, usize) Reasoning,
-};
-
-pub const Key = struct {
-    label: []const u8,
-    group: []const u8,
-    suffix: []const u8,
-};
-
-pub const Model = struct {
-    model_id: []const u8,
-    current: bool,
-    max_input_tokens: ?u32,
-    max_tokens: ?u32,
-    capabilities: std.EnumSet(Capability) = .empty,
-};
 
 pub fn Page(comptime Row: type) type {
     return struct {
@@ -31,20 +9,19 @@ pub fn Page(comptime Row: type) type {
         window: complete.MenuWindow,
         rows: [complete.MODEL_MENU_MAX_ROWS]Row = undefined,
 
-        pub fn init(total: usize, loading: bool, selected: usize) @This() {
-            const index = @min(selected, total -| 1);
-            return .{
-                .total = total,
-                .loading = loading,
+        pub fn read(source: catalog.Source, selected: usize) @This() {
+            const keys = Row == catalog.Key;
+            const status = source.status(source.ctx, if (keys) .keys else .models);
+            const index = @min(selected, status.count -| 1);
+            var page: @This() = .{
+                .total = status.count,
+                .loading = status.count == 0 and status.loading,
                 .selected = index,
-                .window = complete.menuWindow(total, index, complete.MODEL_MENU_MAX_ROWS),
+                .window = complete.menuWindow(status.count, index, complete.MODEL_MENU_MAX_ROWS),
             };
+            const row = if (keys) source.key else source.model;
+            for (page.window.top..page.window.end, 0..) |item, i| page.rows[i] = row(source.ctx, item);
+            return page;
         }
     };
 }
-
-pub const Reasoning = struct {
-    model_id: ?[]const u8 = null,
-    labels: [8][]const u8 = undefined,
-    len: usize = 0,
-};

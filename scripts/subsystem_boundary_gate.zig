@@ -119,7 +119,7 @@ const SUBSYSTEMS = [_]Subsystem{
         .recursive = false,
         .only = &.{ "model_picker.zig", "picker_catalog.zig" },
         .modules = &.{"std"},
-        .reaches = &.{},
+        .reaches = &.{"packages/base/src/app/model_offers.zig"},
     },
     .{
         .name = "model listing",
@@ -144,6 +144,7 @@ const SUBSYSTEMS = [_]Subsystem{
         .reaches = &.{
             "apps/cli/src/repl/model_picker.zig",
             "apps/cli/src/repl/picker_catalog.zig",
+            "packages/base/src/app/model_offers.zig",
             "apps/cli/src/repl/tui/ansi.zig",
             "apps/cli/src/repl/tui/theme.zig",
             "apps/cli/src/repl/tui/term.zig",

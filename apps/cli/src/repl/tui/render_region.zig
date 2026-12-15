@@ -15,7 +15,8 @@
 const std = @import("std");
 const sync = @import("platform").sync;
 const screen_mirror = @import("screen_mirror.zig");
-const account = @import("account_menu.zig");
+const account = @import("metacodes-base").app.account_catalog;
+const account_menu = @import("account_menu.zig");
 const PermissionMode = @import("agentcore-sdk").protocol.PermissionMode;
 const ansi = @import("ansi.zig");
 const term = @import("term.zig");
@@ -1445,15 +1446,15 @@ pub const RenderRegion = struct {
         if (!complete.modelsMenuOpen(self.slashCatalog(), content)) return 0;
         const phase = self.ui.inputPhaseConst() orelse return 0;
         return switch (phase.models_menu) {
-            .keys => self.drawApiKeyMenu(w, menu.keys(menu.ctx, self.slashSel())),
-            .models => self.drawModelCatalogMenu(w, menu.models(menu.ctx, self.slashSel())),
+            .keys => self.drawApiKeyMenu(w, account_menu.Page(account.Key).read(menu, self.slashSel())),
+            .models => self.drawModelCatalogMenu(w, account_menu.Page(account.Model).read(menu, self.slashSel())),
             .reasoning => |index| self.drawReasoningMenu(w, menu.reasoning(menu.ctx, index)),
         };
     }
 
     fn drawReasoningMenu(self: *RenderRegion, w: *std.Io.Writer, menu: account.Reasoning) u16 {
         const th = self.theme;
-        const choices = if (menu.len == 0) &[_][]const u8{"default"} else menu.labels[0..menu.len];
+        const choices = if (menu.len == 0) &[_]account.Reasoning.Choice{.{ .label = "default", .effort = null }} else menu.choices[0..menu.len];
         var rows: u16 = 0;
 
         w.writeAll(ansi.clear.line) catch {};
@@ -1469,14 +1470,14 @@ pub const RenderRegion = struct {
             const selected = i == selected_idx;
             const color = if (selected) th.accent else th.dim;
             w.writeAll(ansi.clear.line) catch {};
-            w.print("  {s}{s} {s}{s}", .{ color, if (selected) ">" else " ", choice, th.reset }) catch {};
+            w.print("  {s}{s} {s}{s}", .{ color, if (selected) ">" else " ", choice.label, th.reset }) catch {};
             w.writeAll("\r\n") catch {};
             rows += 1;
         }
         return rows;
     }
 
-    fn drawApiKeyMenu(self: *RenderRegion, w: *std.Io.Writer, page: account.Page(account.Key)) u16 {
+    fn drawApiKeyMenu(self: *RenderRegion, w: *std.Io.Writer, page: account_menu.Page(account.Key)) u16 {
         const th = self.theme;
         var rows: u16 = 0;
 
@@ -1538,7 +1539,7 @@ pub const RenderRegion = struct {
         return 1;
     }
 
-    fn drawModelCatalogMenu(self: *RenderRegion, w: *std.Io.Writer, page: account.Page(account.Model)) u16 {
+    fn drawModelCatalogMenu(self: *RenderRegion, w: *std.Io.Writer, page: account_menu.Page(account.Model)) u16 {
         const th = self.theme;
         var rows: u16 = 0;
 
@@ -3044,7 +3045,7 @@ fn appendCapabilityChip(
     buf: []u8,
     len: *usize,
     model: account.Model,
-    cap: model_command.Capability,
+    cap: account.Capability,
     label: []const u8,
 ) void {
     if (!model.capabilities.contains(cap)) return;

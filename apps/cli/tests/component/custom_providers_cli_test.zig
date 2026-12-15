@@ -486,7 +486,7 @@ test "providers list and probe prefer every shell alias over a key in the local 
     if (!try case.init()) return error.SkipZigTest;
     defer case.deinit();
     const a = case.arena();
-    var server = try harness.MockServer.startCassette(&.{MODELS}, 0);
+    var server = try harness.MockServer.startCassette(&.{ MODELS, MODELS, MODELS }, 0);
     defer server.stop();
     const config =
         \\{"schema_version":1,"custom_providers":{"relay":{
@@ -496,7 +496,8 @@ test "providers list and probe prefer every shell alias over a key in the local 
         \\}}}
     ;
     try case.write("state/config.json", try std.mem.replaceOwned(u8, a, config, "ORIGIN", try originOf(a, server)));
-    try case.write("state/.env", "LOCAL_RELAY_KEY=local-fixture\n");
+    const local_value = "local-fixture";
+    try case.write("state/.env", "LOCAL_RELAY_KEY=" ++ local_value ++ "\n");
     const env: []const []const u8 = &.{"RELAY_KEY=" ++ RELAY_KEY};
     const list = try case.run(env, &.{ "providers", "list" });
     try list.expectExit(0);
@@ -506,6 +507,19 @@ test "providers list and probe prefer every shell alias over a key in the local 
     try probe.expectExit(0);
     try expectContains(probe.stdout, "Asked with RELAY_KEY from the shell");
     try testing.expectEqualStrings("Bearer " ++ RELAY_KEY, try header(try requestAt(server, 0), "authorization"));
+
+    const local = try case.run(&.{}, &.{ "providers", "list" });
+    try local.expectExit(0);
+    try expectContains(local.stdout, ".env, used)");
+    try expectAbsent(local.stdout, local_value);
+    const by_id = try case.run(&.{}, &.{ "providers", "probe", "relay" });
+    try by_id.expectExit(0);
+    try expectContains(by_id.stdout, "Asked with LOCAL_RELAY_KEY from ");
+    try expectAbsent(by_id.stdout, local_value);
+    try testing.expectEqualStrings("Bearer " ++ local_value, try header(try requestAt(server, 1), "authorization"));
+    const explicit = try case.run(env, &.{ "providers", "probe", "relay", "--key-env", "LOCAL_RELAY_KEY" });
+    try explicit.expectExit(0);
+    try testing.expectEqualStrings("Bearer " ++ local_value, try header(try requestAt(server, 2), "authorization"));
 }
 
 test "probe asks the listing with the key sent as requests send it, and stores nothing" {

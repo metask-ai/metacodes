@@ -308,7 +308,7 @@ test "the line names the provider a /model pick moved the session to" {
     const on_metask = (try app.nextStepFor(a, rejected, .interactive)) orelse return error.NoNextStep;
     try testing.expectEqualStrings("Your Metask sign-in is no longer valid. Sign in again: /login", on_metask);
 
-    try testing.expect(cc.repl_picker_host.useSelector(app, "relay-model") == .switched);
+    try testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "relay-model") == .switched);
     const on_relay = (try app.nextStepFor(a, rejected, .interactive)) orelse return error.NoNextStep;
     try testing.expectEqualStrings(try std.fmt.allocPrint(
         a,

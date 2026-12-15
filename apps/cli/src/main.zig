@@ -303,7 +303,10 @@ const Terminal = struct {
             const surface = http_surface.fromConfig(config, port, running_version);
             if (config.serve_sessions != null or config.uds_path != null) {
                 // serveMulti owns `app` from here: a session adopts it, or (N = 0) it is released at once.
-                const code = daemon_serve_multi.serveMulti(app, .{ .config = config.*, .api_key = api_key }, .{
+                const code = daemon_serve_multi.serveMulti(.{
+                    .first = app,
+                    .source = .{ .config = config.*, .api_key = api_key },
+                }, .{
                     .initial = config.serve_sessions orelse 1,
                     .max_sessions = http_surface.sessionCap(config.*),
                     .surface = surface,
@@ -853,8 +856,8 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, dir
     if (!std.mem.eql(u8, cmd, "login") and !printsOnlyHelp(allocator, init, directories.consumed, cmd)) {
         kernel_runtime.start(.{ .state_dir = state_dir, .sessions_dir = sessions_dir, .release_layout = build_options.release_layout }) catch return 2;
     }
-    if (std.mem.eql(u8, cmd, "mcp")) return @import("app/mcp_cli.zig").run(&args, allocator, init.io, state_dir, invokedCommand(allocator));
-    if (std.mem.eql(u8, cmd, "providers")) return @import("app/providers_cli.zig").run(&args, allocator, init.io, state_dir, invokedCommand(allocator));
+    if (std.mem.eql(u8, cmd, "mcp")) return @import("app/mcp_cli.zig").run(&args, allocator, .{ .io = init.io, .check = configuration.checkMcp }, state_dir, invokedCommand(allocator));
+    if (std.mem.eql(u8, cmd, "providers")) return app_providers_cli.run(&args, allocator, configuration.providerKeys(allocator, state_dir), invokedCommand(allocator));
     if (std.mem.eql(u8, cmd, "terminal-setup")) return @import("app/terminal_setup/cli.zig").run(&args, allocator, init.io, state_dir);
     if (std.mem.eql(u8, cmd, "logout")) {
         if (args.next()) |extra| {
@@ -995,7 +998,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, dir
     }
 
     if (provider_name) |name| {
-        if (sign_ins) |held| login_status.printHostNotices(held.notices);
+        if (sign_ins) |held| printHostNotices(held.notices);
         // A provider whose own site hands out a key (OpenRouter's key grant)
         // signs in there unless a key is given: in the browser, or with
         // `--device-code` on another device.
@@ -1075,7 +1078,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, dir
                 std.debug.print("error: the kernel could not read the sign-in status\n", .{});
                 return 1;
             };
-            try login_status.print(allocator, state_dir, &held);
+            try printLoginStatus(allocator, state_dir, &held);
             return 0;
         },
         .api_key => {
@@ -1519,20 +1522,48 @@ fn runMetaskKeyLogin(allocator: std.mem.Allocator, key: []const u8) u8 {
     return 0;
 }
 
+fn printHostNotices(notices: auth_sdk.AuthHostNotices) void {
+    configuration.printHostNotices(notices.config_warning, notices.shadowed_notice);
+}
+
+fn printLoginStatus(allocator: std.mem.Allocator, state_dir: []const u8, signed: *const SignIns) !void {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var local = loadLocalConfig(allocator, arena, state_dir);
+    defer local.deinit();
+    const metask = signed.status.metask;
+    const file = metask.auth_file;
+    const preview = try startup.loginPreview(arena, state_dir, &local, .{
+        .session = metask.session != null,
+        .unreadable = file != null and file.?.state == .unreadable,
+        .browser = file != null and file.?.browser_sign_in,
+        .shell_key = metask.api_key_env,
+        .stored_key = file != null and file.?.api_key,
+    });
+    const command = invokedCommand(arena);
+    try login_status.print(arena, signed.status, &preview, command);
+    printHostNotices(signed.notices);
+    const chosen = if (preview.chosen_provider) |name| signed.find(name) else null;
+    const sources = app_providers_cli.keySources(arena);
+    const shadow = if (chosen) |provider| configuration.storedKeyOverride(provider.id, sources orelse &.{}, &local) else null;
+    login_status.printKeys(arena, chosen, sources, shadow, preview.env_path, command);
+}
+
 fn warnShadowed(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8) bool {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     var local = loadLocalConfig(gpa, arena.allocator(), state_dir);
     defer local.deinit();
     var buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
-    const notice = app_providers_cli.storedKeyShadowNotice(gpa, id, state_dir, local.lookup(), &buffer) orelse return false;
+    const notice = app_providers_cli.storedKeyShadowNotice(gpa, id, configuration.localOverrides(&local), &buffer) orelse return false;
     std.debug.print("warning: {s}\n", .{notice});
     return true;
 }
 
 fn readSignIns(gpa: std.mem.Allocator) ?SignIns {
     const held = sign_in.read(gpa) orelse return null;
-    login_status.printHostNotices(held.notices);
+    printHostNotices(held.notices);
     return held;
 }
 
@@ -1945,7 +1976,7 @@ fn logoutThroughKernel(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
         return 1;
     }
     const result = answer.result.?.value;
-    login_status.printHostNotices(result.notices);
+    printHostNotices(result.notices);
     return switch (result.outcome) {
         .unknown => @import("app/providers_cli.zig").logoutLeftover(allocator, state_dir, provider),
         .metask => |value| printMetaskLogout(allocator, state_dir, value, gateway_default),
@@ -2090,7 +2121,7 @@ fn storeProviderOAuthToken(
         return 2;
     };
     const result = parsed.value;
-    login_status.printHostNotices(result.notices);
+    printHostNotices(result.notices);
     switch (result.outcome) {
         .stored => |replaced| {
             std.debug.print("Stored an OAuth login for provider '{s}'. No secret was printed.\n", .{result.provider});

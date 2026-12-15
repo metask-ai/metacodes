@@ -73,6 +73,43 @@ At startup, `app.invocation.commandName` accepts a launcher name only if the
 script points to this executable. Otherwise it uses a valid command from
 `argv[0]` or the default command. The result borrows its input or is static.
 
+For `login status`, the product runtime uses the SDK sign-in snapshot and
+the same startup order as a normal launch. It returns an
+`app.startup_view.Preview` with the winning level, the local model list
+outlook and the names of accepted and ignored variables. Render it before
+releasing the local configuration and the caller's arena. Credential values
+stay out of the preview.
+
+For provider commands, `app.provider_keys.Reader` lists variable names
+and their sources without returning their values. A probe can request
+a specific variable or the API key for a profile. Shell values borrow the
+process environment. Local values are copied into the command arena before
+the configuration is wiped. A stored key stays with the SDK. After login,
+`Overrides` borrows the active session or the freshly loaded configuration
+until the terminal has formatted the notice.
+
+The terminal reads `app.account_catalog.Source` from the active session.
+It requests only the visible rows within the count returned by `status`.
+Key rows contain a label, group and suffix. Reasoning choices pair each
+label with its effort value and identify the model to select. The source
+borrows the session and can be queried again after a catalog refresh.
+Read the rows again after a refresh because their strings borrow the catalog.
+
+The route picker borrows an `app.model_routes.Session` for the current
+session. Its `snapshot` method returns an owned `app.model_offers.Snapshot`
+that can outlive a refresh. Transfer it to the picker or call `deinit`.
+A commit carries its offer ID, revision, scope and control values by value.
+The returned model name borrows the active route. Format it before another
+switch. The billing name is a copy and the setup variable borrows the
+provider registry. A selector uses caller-supplied space for candidate IDs
+and reports the total even if only a prefix fits.
+
+For a one-shot MCP check, the CLI passes an `app.mcp_probe.Request` to the
+product runtime. Adding a server selects its name, listing selects all
+servers, and `--no-check` skips the call. The runtime waits for the selected
+workers and closes their clients without creating server logs. All strings
+in the results live in the caller's arena.
+
 The product runtime supplies `app.session_inputs` values to the terminal,
 Web and daemon session adapters. Read the current route after refreshing
 credentials and get fresh model tiers before each turn. The values borrow
@@ -80,6 +117,15 @@ client and configuration data until the next change. The adapter copies
 the authentication scheme into the SDK route and owns the resulting
 policy JSON and permission lists. Skill discovery uses the session's
 original workspace with the current additional directories and plugins.
+
+Web and daemon drivers bind `app.session_inputs.Updates` once per session.
+Use `refresh_route` after a selection and before each run. If the credential
+refresh fails, report the error and use the returned active route and tiers.
+Use `record_mode` only to mirror the mode accepted by the SDK. Check user
+requests through the command service before changing either model or mode.
+A null `mcp_dirs` result leaves MCP to the product runtime. An empty list
+still follows the workspace configuration. Retry `poll_skills` with `true`
+when the last changed catalog could not be bound.
 
 The CLI passes a borrowed `app.session_commands.Commands` to its session
 command handler. Use it on the session driver thread while the product

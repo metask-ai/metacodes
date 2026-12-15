@@ -185,7 +185,7 @@ const Fixture = struct {
             .enable_teams = options.agent_teams,
         });
         errdefer stopKernel();
-        self.md = try MultiDaemon.start(std.heap.c_allocator, null, .{ .config = self.config, .api_key = "test-key" }, self.daemon_options);
+        self.md = try MultiDaemon.start(std.heap.c_allocator, .{ .source = .{ .config = self.config, .api_key = "test-key" } }, self.daemon_options);
     }
 
     /// Stop the daemon as SIGINT does and start it again on the same state
@@ -194,7 +194,7 @@ const Fixture = struct {
         self.md.stop();
         // Freed only once the next one runs: if it does not start, `deinit`
         // stops the old one again (a no-op) and frees it.
-        const restarted = try MultiDaemon.start(std.heap.c_allocator, null, .{ .config = self.config, .api_key = "test-key" }, self.daemon_options);
+        const restarted = try MultiDaemon.start(std.heap.c_allocator, .{ .source = .{ .config = self.config, .api_key = "test-key" } }, self.daemon_options);
         self.md.destroy();
         self.md = restarted;
     }
@@ -447,6 +447,39 @@ fn elapsedSince(start_ms: anytype) u64 {
 }
 
 // ── the round trip ──────────────────────────────────────────────────────────
+
+test "#254 /sessions follows the published SDK model and permission mode just like /state" {
+    const a = std.testing.allocator;
+    var fx: Fixture = undefined;
+    try fx.setup(.{});
+    defer fx.deinit();
+    const id = try fx.create("");
+    const held = fx.md.resolve(id.asSlice()) orelse return error.NotResolvable;
+    defer held.release();
+    const slot = blk: {
+        fx.md.mutex.lock();
+        defer fx.md.mutex.unlock();
+        break :blk fx.md.table.get(id.bytes) orelse return error.NotResolvable;
+    };
+    slot.host.stopDriver();
+    const abi = &slot.binding.abi;
+    try abi.session.setModel("published-model");
+    try abi.session.setPermissionMode(@import("agentcore-sdk").types.PERMISSION_ACCEPT_EDITS);
+    try abi.publish();
+
+    var path: [96]u8 = undefined;
+    for ([_][]const u8{ Fixture.sessionPath(&path, id, "/state"), "/sessions" }) |endpoint| {
+        const response = try fx.call("GET", endpoint, "");
+        defer a.free(response);
+        try expectStatus(response, "200");
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, bodyOf(response), .{});
+        defer parsed.deinit();
+        const root = parsed.value.object;
+        const state = if (root.get("sessions")) |list| list.array.items[0].object else root;
+        try std.testing.expectEqualStrings("published-model", state.get("model").?.string);
+        try std.testing.expectEqualStrings("accept_edits", state.get("permission_mode").?.string);
+    }
+}
 
 test "#254 create → message → the turn on SSE → listed → destroy ends the stream; routes 404, /health drops, slot reaped" {
     const a = std.testing.allocator;
@@ -780,7 +813,8 @@ test "#254 the destroy's provider cancel is serialized with a route switch (App.
     const held = fx.md.resolve(id.asSlice()) orelse return error.NotResolvable;
     defer held.release();
     const state: *cc.web_session.StateSource = @ptrCast(@alignCast(held.view.state_ctx));
-    const app = state.app;
+    const binding: *cc.web_session.SessionBinding = @fieldParentPtr("state", state);
+    const app = binding.app;
 
     const Canceller = struct {
         returned: std.atomic.Value(bool) = .init(false),

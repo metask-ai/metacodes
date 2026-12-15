@@ -3254,7 +3254,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
                 return vec![Effect::Abort, Effect::RedrawNow];
             }
             if state.draft_is_empty() {
-                return Vec::new();
+                return feedback::cancel_by_key(state).unwrap_or_default();
             }
             if state.arm(PressKind::ClearInput) {
                 let draft = state.draft_text();
@@ -3262,6 +3262,16 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
                 state.set_draft("");
             }
             return vec![Effect::Redraw];
+        }
+        KeyCode::Enter
+            if key.modifiers == KeyModifiers::NONE
+                && !state.is_generating()
+                && state.composer.is_empty()
+                && !state.composer.burst_pending()
+                && feedback::awaiting_yes_or_no(state) =>
+        {
+            state.press = None;
+            return submit(state, String::new());
         }
         _ => {}
     }

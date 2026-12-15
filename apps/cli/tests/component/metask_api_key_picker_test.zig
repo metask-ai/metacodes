@@ -248,14 +248,14 @@ test "L2 metask api-key route: the picker offers the gateway's models at the ses
     // Drive the picker the way the keyboard does: type the model, Enter.
     var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
     defer ui.picker.deinit();
-    cc.repl_picker_host.open(app, &ui, .unguarded);
+    cc.repl_picker_host.open(app.modelRoutes(), &ui, .unguarded);
     const picker = &ui.picker;
     for ("kimi") |byte| _ = picker.onKey(.{ .char = byte });
     try std.testing.expectEqual(picker_mod.Stage.list, picker.stage);
     const outcome = picker.onKey(.enter);
     // One wire per model: Enter on the model commits it.
     try std.testing.expect(outcome == .commit);
-    const committed = try app.commitModelSelection(try cc.repl_picker_host.selection(outcome.commit));
+    const committed = try app.commitModelSelection(try cc.app_module.ModelRoutes.selection(outcome.commit));
     try std.testing.expect(committed == .committed);
     try std.testing.expectEqualStrings("kimi-k3", app.activeModel());
 
@@ -267,11 +267,11 @@ test "L2 metask api-key route: the picker offers the gateway's models at the ses
 
     // `/model use` resolves the same catalog. Z.AI lists glm-5.3-flash too
     // (four channels); the name means the provider the session is on.
-    try std.testing.expect(cc.repl_picker_host.useSelector(app, "glm-5.3-flash") == .switched);
+    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "glm-5.3-flash") == .switched);
     try std.testing.expectEqualStrings("glm-5.3-flash", app.activeModel());
     // A name only another provider serves, on several channels, is still a
     // question rather than a guess.
-    const elsewhere = cc.repl_picker_host.useSelector(app, "glm-5.3");
+    const elsewhere = cc.repl_picker_host.useSelector(app.modelRoutes(), "glm-5.3");
     try std.testing.expect(elsewhere == .ambiguous);
     try std.testing.expectEqual(@as(usize, 4), elsewhere.ambiguous.total);
 }
@@ -298,7 +298,7 @@ test "L2 metask api-key route: a model the gateway only switches on and off is o
     try std.testing.expect(containsModel(try metaskOffers(app, &buffer), "hy4"));
     var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
     defer ui.picker.deinit();
-    cc.repl_picker_host.open(app, &ui, .unguarded);
+    cc.repl_picker_host.open(app.modelRoutes(), &ui, .unguarded);
     const picker = &ui.picker;
     for ("hy4") |byte| _ = picker.onKey(.{ .char = byte });
     const offer = picker.focusedOffer() orelse return error.NoFocusedRoute;
@@ -313,7 +313,7 @@ test "L2 metask api-key route: a model the gateway only switches on and off is o
     try std.testing.expectEqualStrings("medium", picker.effectiveValue(spec).?);
     const outcome = picker.onKey(.enter);
     try std.testing.expect(outcome == .commit);
-    try std.testing.expect(try app.commitModelSelection(try cc.repl_picker_host.selection(outcome.commit)) == .committed);
+    try std.testing.expect(try app.commitModelSelection(try cc.app_module.ModelRoutes.selection(outcome.commit)) == .committed);
     try std.testing.expectEqualStrings("hy4", app.activeModel());
 
     const captured = try sendOneTurn(app, server);
@@ -392,12 +392,15 @@ test "L2 metask api-key route: a /models key switch replaces the inventory and i
     var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
     defer ui.picker.deinit();
     ui.enter(.{ .input = .{ .slash_catalog = .builtin } });
-    cc.repl_picker_host.open(app, &ui, .unguarded);
+    cc.repl_picker_host.open(app.modelRoutes(), &ui, .unguarded);
     cc.repl_picker_host.onPaste(&ui, "dev-model", .unguarded);
     try std.testing.expect(ui.picker.focusedOffer() == null);
 
     // Opening the `/models` key menu loads the account's keys, off the input thread.
+    const source = app.accountCatalog();
+    try std.testing.expectEqualStrings("kimi-k3", source.reasoning(source.ctx, 1).model_id.?);
     app.ensureApiKeyCatalog();
+    try std.testing.expect(source.status(source.ctx, .keys).loading);
     try std.testing.expect(app.apiKeyCatalogLoading());
     try waitUntil(app, App.takeApiKeyCatalog);
     var dev_index: ?usize = null;
@@ -411,8 +414,11 @@ test "L2 metask api-key route: a /models key switch replaces the inventory and i
         if (waited > 20_000) return error.WaitTimedOut;
         std.Io.sleep(std.testing.io, .fromMilliseconds(5), .awake) catch {};
     }
-    try std.testing.expect(cc.repl_picker_host.pollCatalogs(app, &ui, .unguarded));
+    try std.testing.expect(cc.repl_picker_host.pollCatalogs(app.modelRoutes(), &ui, .unguarded));
     try std.testing.expectEqualStrings("dev-model", ui.picker.filter());
+    try std.testing.expectEqual(@as(usize, 1), source.status(source.ctx, .models).count);
+    try std.testing.expectEqualStrings("dev-model", source.reasoning(source.ctx, 0).model_id.?);
+    try std.testing.expect(source.reasoning(source.ctx, 1).model_id == null);
     try std.testing.expect(std.mem.startsWith(u8, requestLine(server.requestAt(1).?), "GET /api/v1/keys?"));
     try std.testing.expectEqualStrings("GET /v1/models HTTP/1.1", requestLine(server.requestAt(2).?));
     try std.testing.expectEqualStrings("Bearer " ++ KEY_DEV, headerValue(server.requestAt(2).?, "authorization").?);
@@ -423,7 +429,7 @@ test "L2 metask api-key route: a /models key switch replaces the inventory and i
     try std.testing.expectEqual(@as(usize, 1), models.len);
     try std.testing.expectEqualStrings("dev-model", models[0]);
 
-    try std.testing.expect(cc.repl_picker_host.useSelector(app, "dev-model") == .switched);
+    try std.testing.expect(cc.repl_picker_host.useSelector(app.modelRoutes(), "dev-model") == .switched);
     const captured = try sendOneTurn(app, server);
     try std.testing.expectEqualStrings("Bearer " ++ KEY_DEV, headerValue(captured, "authorization").?);
     try std.testing.expectEqualStrings("\"dev-model\"", captured.jsonField("model").?);
@@ -488,7 +494,7 @@ test "L2 metask api-key route: a warm start offers the cached gateway models, an
     var buffer: [64][]const u8 = undefined;
     var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
     defer ui.picker.deinit();
-    cc.repl_picker_host.open(app, &ui, .unguarded);
+    cc.repl_picker_host.open(app.modelRoutes(), &ui, .unguarded);
     const warm = metaskIds(ui.picker.snapshot.offers, &buffer);
     try std.testing.expectEqual(@as(usize, 2), warm.len);
     try std.testing.expect(containsModel(warm, "kimi-k3"));
@@ -504,7 +510,7 @@ test "L2 metask api-key route: a warm start offers the cached gateway models, an
 
     // Adopted at the REPL's idle point, it reaches a picker left open.
     app.adoptModelCatalogRefresh();
-    cc.repl_picker_host.keep(app, &ui, .unguarded);
+    cc.repl_picker_host.keep(app.modelRoutes(), &ui, .unguarded);
     const refreshed = metaskIds(ui.picker.snapshot.offers, &buffer);
     try std.testing.expectEqual(@as(usize, 1), refreshed.len);
     try std.testing.expectEqualStrings("dev-model", refreshed[0]);
@@ -876,6 +882,11 @@ test "L2 H6: switching to a different model clears stale effort before persistin
     try std.testing.expect(app.provider().reasoningEffort() == null);
 }
 
+fn pickerEffort(app: *App, index: usize, selected: usize) cc.repl_loop.ModelsPickerEffort {
+    const catalog = app.accountCatalog();
+    return cc.repl_loop.modelsPickerEffort(catalog.reasoning(catalog.ctx, index), selected);
+}
+
 test "L2 Finding 2A: refused /model use does not apply staged effort or mutate auth.json" {
     var case: Case = undefined;
     try case.init();
@@ -902,7 +913,7 @@ test "L2 Finding 2A: refused /model use does not apply staged effort or mutate a
 
     try app.setReasoningEffort(.high);
     app.persistLoginSelection();
-    var pending = cc.repl_loop.modelsPickerEffort(app, 0, 1);
+    var pending = pickerEffort(app, 0, 1);
 
     try cc.repl_loop.handleModel(app, allocator, "use nonexistent-model", &pending);
 
@@ -913,7 +924,7 @@ test "L2 Finding 2A: refused /model use does not apply staged effort or mutate a
     try std.testing.expectEqualStrings("hy4-flash", stored.selected_model.?);
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), stored.reasoning_effort);
 
-    pending = cc.repl_loop.modelsPickerEffort(app, 1, 0);
+    pending = pickerEffort(app, 1, 0);
     try cc.repl_loop.handleModel(app, allocator, "use deepseek-v4-pro", &pending);
     try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
@@ -948,7 +959,7 @@ test "L2 Finding 2B: zero-choice /models pick keeps active effort intact when sw
 
     try app.setReasoningEffort(.high);
     app.persistLoginSelection();
-    var pending = cc.repl_loop.modelsPickerEffort(app, 1, 0);
+    var pending = pickerEffort(app, 1, 0);
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
 
     try cc.repl_loop.handleModel(app, allocator, "use nonexistent-model", &pending);
@@ -960,7 +971,7 @@ test "L2 Finding 2B: zero-choice /models pick keeps active effort intact when sw
     try std.testing.expectEqualStrings("hy4-flash", stored.selected_model.?);
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), stored.reasoning_effort);
 
-    pending = cc.repl_loop.modelsPickerEffort(app, 1, 0);
+    pending = pickerEffort(app, 1, 0);
     try cc.repl_loop.handleModel(app, allocator, "use deepseek-v4-pro", &pending);
     try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
@@ -993,7 +1004,7 @@ test "L2 Finding 2 stale flag: empty /model use consumes staged effort before re
 
     try app.setReasoningEffort(.high);
     app.persistLoginSelection();
-    var pending = cc.repl_loop.modelsPickerEffort(app, 0, 1);
+    var pending = pickerEffort(app, 0, 1);
 
     try cc.repl_loop.handleModel(app, allocator, "use ", &pending);
     try std.testing.expectEqual(cc.repl_loop.ModelsPickerEffort.none, pending);
@@ -1030,7 +1041,7 @@ test "L2 Finding 2 confirmed switch: staged effort pick and zero-choice clear ap
 
     try app.setReasoningEffort(.high);
     app.persistLoginSelection();
-    var pending = cc.repl_loop.modelsPickerEffort(app, 0, 2);
+    var pending = pickerEffort(app, 0, 2);
     try cc.repl_loop.handleModel(app, allocator, "use hy4-flash", &pending);
     try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .low), app.config.reasoning_effort);
@@ -1041,7 +1052,7 @@ test "L2 Finding 2 confirmed switch: staged effort pick and zero-choice clear ap
         try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .low), stored.reasoning_effort);
     }
 
-    pending = cc.repl_loop.modelsPickerEffort(app, 1, 0);
+    pending = pickerEffort(app, 1, 0);
     try cc.repl_loop.handleModel(app, allocator, "use mimo-v2.6-flash", &pending);
     try std.testing.expectEqualStrings("mimo-v2.6-flash", app.activeModel());
     try std.testing.expect(app.config.reasoning_effort == null);
@@ -1055,7 +1066,7 @@ test "L2 Finding 2 confirmed switch: staged effort pick and zero-choice clear ap
     try app.api_client.catalog.loadFromModelsListJson(
         \\{"object":"list","data":[{"id":"proxy-only-model","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"translated":true,"efforts":["low","high"],"disable":{"supported":true}}}}]}
     );
-    pending = cc.repl_loop.modelsPickerEffort(app, 0, 2);
+    pending = pickerEffort(app, 0, 2);
     try cc.repl_loop.handleModel(app, allocator, "use proxy-only-model", &pending);
     try std.testing.expectEqualStrings("proxy-only-model", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .low), app.config.reasoning_effort);
