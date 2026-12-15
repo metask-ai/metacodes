@@ -2364,6 +2364,21 @@ pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
 
 const FORGET_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
+fn submits_forget_row(state: &mut UiState, key: &KeyEvent) -> bool {
+    let submit_key = match key.code {
+        KeyCode::Enter => !key
+            .modifiers
+            .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL),
+        KeyCode::Char('m') => key.modifiers == KeyModifiers::CONTROL,
+        _ => false,
+    };
+    if !submit_key {
+        return false;
+    }
+    let text = state.composer.text().to_string();
+    forget_blocked(state, &text)
+}
+
 fn forget_blocked(state: &mut UiState, text: &str) -> bool {
     let forget = state
         .slash_rows
@@ -3340,6 +3355,9 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         state.leave_shell_mode();
         return vec![Effect::Redraw];
     }
+    if submits_forget_row(state, &key) {
+        return vec![Effect::Redraw];
+    }
     let before = state.composer.text().len();
     if plain && matches!(key.code, KeyCode::Char(_)) {
         state.paste_hint = false;
@@ -3496,6 +3514,9 @@ fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
                         state.forget_fill = Some((state.clock, text));
                     }
                 } else {
+                    if forget && forget_blocked(state, cmd.name) {
+                        return Some(vec![Effect::Redraw]);
+                    }
                     state.set_draft("");
                     state.history_pos = None;
                     return Some(submit(state, cmd.name.to_string()));

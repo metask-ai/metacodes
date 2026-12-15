@@ -695,3 +695,25 @@ fn a_repeated_enter_after_escape_never_runs_the_row_at_any_time() {
     press_repeat(&mut d.state, KeyCode::Enter);
     assert_eq!(d.state.composer.text(), "/logout openrouter");
 }
+
+#[test]
+fn a_blocked_enter_leaves_the_draft_cursor_and_undo_history_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = logout_row_filled(dir.path());
+    press(&mut d.state, KeyCode::Char('x'), KeyModifiers::NONE);
+    tap(&mut d.state, KeyCode::Backspace);
+    let depth = d.state.composer.undo_depth();
+    let cursor = d.state.composer.cursor();
+    assert!(depth >= 2, "expected undo records, got {depth}");
+    let effects = tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(d.state.composer.text(), "/logout openrouter");
+    assert_eq!(d.state.composer.cursor(), cursor);
+    assert_eq!(d.state.composer.undo_depth(), depth);
+    assert!(effects.iter().all(|fx| matches!(fx, Effect::Redraw)));
+    press(&mut d.state, KeyCode::Char('_'), KeyModifiers::CONTROL);
+    assert_eq!(d.state.composer.text(), "/logout openrouterx");
+    assert_eq!(d.state.composer.undo_depth(), depth - 1);
+    press(&mut d.state, KeyCode::Char('_'), KeyModifiers::CONTROL);
+    assert_eq!(d.state.composer.text(), "/logout openrouter");
+    assert_eq!(d.state.composer.undo_depth(), depth - 2);
+}
