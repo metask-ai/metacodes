@@ -468,4 +468,14 @@ test "L2 runner: --version prints one line, --verbose prints 9-line identity, an
     try std.testing.expectEqual(@as(i32, 0), json_with_verbose.exit_code);
     try std.testing.expectEqual(@as(usize, 0), json_with_verbose.stderr.len);
     try std.testing.expectEqualStrings(json_out.stdout, json_with_verbose.stdout);
+
+    for ([_][]const u8{ "--verification-final-gate", "--requirement-ledger" }) |flag| {
+        const probe = try scratch.run(&.{}, &.{ flag, "--version" });
+        try std.testing.expectEqual(@as(i32, 0), probe.exit_code);
+        try std.testing.expectEqual(@as(usize, 0), probe.stderr.len);
+        try std.testing.expectEqualStrings(short.stdout, probe.stdout);
+    }
+
+    const bad_probe = try scratch.run(&.{}, &.{ "--not-a-real-bench-feature", "--version" });
+    try std.testing.expectEqual(@as(i32, 2), bad_probe.exit_code);
 }

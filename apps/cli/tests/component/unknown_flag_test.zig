@@ -316,3 +316,40 @@ test "L2 pruned flags, non-headless flags, and bad values exit 2 cleanly without
         try std.testing.expect(std.mem.indexOf(u8, result.stderr, "using the built-in interface") == null);
     }
 }
+
+test "L2 --version flag probes accept bench feature flags and reject unknown or invalid flags" {
+    const a = std.testing.allocator;
+    const valid_flags = [_][]const u8{
+        "--verification-final-gate",
+        "--requirement-ledger",
+        "--test-integrity",
+        "--delivery-cadence",
+        "--stall-gate",
+        "--preview=execute_code",
+        "--preview=comment_guard",
+        "--harnessmm",
+        "--preview=teamwork",
+    };
+    for (valid_flags) |flag| {
+        const result = try runCliProcess(a, &.{ flag, "--version" });
+        defer a.free(result.stdout);
+        defer a.free(result.stderr);
+        errdefer std.debug.print("flag={s} exit={d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ flag, result.exit_code, result.stdout, result.stderr });
+        try std.testing.expectEqual(@as(i32, 0), result.exit_code);
+        try std.testing.expectEqual(@as(usize, 0), result.stderr.len);
+        try std.testing.expect(std.mem.startsWith(u8, result.stdout, "metacodes "));
+    }
+
+    const bad_flags = [_][]const u8{
+        "--not-a-real-bench-feature",
+        "--preview=not_a_real_bench_feature",
+    };
+    for (bad_flags) |flag| {
+        const result = try runCliProcess(a, &.{ flag, "--version" });
+        defer a.free(result.stdout);
+        defer a.free(result.stderr);
+        errdefer std.debug.print("flag={s} exit={d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ flag, result.exit_code, result.stdout, result.stderr });
+        try std.testing.expectEqual(@as(i32, 2), result.exit_code);
+        try std.testing.expect(std.mem.indexOf(u8, result.stderr, "using the built-in interface") == null);
+    }
+}
