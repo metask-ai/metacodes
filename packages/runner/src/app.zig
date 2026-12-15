@@ -180,6 +180,40 @@ const WorktreeEntry = @import("metacodes-internal").tools.worktree.WorktreeEntry
 const CronRegistry = @import("metacodes-internal").core.cron_registry.CronRegistry;
 const GoalState = @import("metacodes-internal").core.goal.State;
 
+fn stallGate(config: *const types.Config) inputs.StallGate {
+    return switch (config.stall_gate) {
+        .host_default => .host_default,
+        .enforce => .enforce,
+        .observe => .observe,
+        .off => .off,
+    };
+}
+
+fn gateMode(enforce: bool, observe: bool) ?inputs.TurnPolicy.Mode {
+    if (enforce) return .enforce;
+    return if (observe) .observe else null;
+}
+
+pub fn turnPolicy(config: *const types.Config) inputs.TurnPolicy {
+    var policy: inputs.TurnPolicy = .{
+        .test_integrity = gateMode(config.test_integrity, config.test_integrity_observe),
+        .stall_gate = stallGate(config),
+        .progress_updates = config.progress_updates,
+        .progress_updates_observe = config.progress_updates_observe,
+    };
+    if (config.delivery_cadence or config.delivery_cadence_observe) {
+        policy.delivery_cadence = .{ .observe = config.delivery_cadence_observe, .first = config.delivery_cadence_first, .second = config.delivery_cadence_second };
+    }
+    const command = config.host_check_command orelse return policy;
+    const check = gateMode(config.check_gate, config.check_gate_observe) orelse return policy;
+    policy.check_gate = .{ .command = command, .mode = check, .max_continuations = config.check_gate_max };
+    if (gateMode(config.verifier, config.verifier_observe)) |verifier| {
+        policy.isolated_verifier = .{ .mode = verifier, .model = config.verifier_model };
+    }
+    policy.learning_turn = gateMode(config.learning_turn, config.learning_turn_observe);
+    return policy;
+}
+
 /// 跨 turn 累加的 token 计数。L1:类型下沉到 core/usage.zig(usage 走 CoreEvent 总线后
 /// 需 core 可引用);app 只 re-export,行为不变(app.usage / costUsd / 各 UI 读法照旧)。
 pub const UsageTotals = @import("metacodes-internal").core.usage.UsageTotals;
@@ -5820,11 +5854,7 @@ pub const App = struct {
     /// 循环档(default/acceptEdits)两者轮转;非循环档(bypass/auto/dont_ask)→ default。
     /// 抽成纯函数让状态机可纯单测(不构造 App),cyclePermMode 只做副作用接线。
     pub fn nextPermMode(mode: types.PermissionMode) types.PermissionMode {
-        return switch (mode) {
-            .default, .prompt => .accept_edits,
-            .accept_edits => .default,
-            .auto, .dont_ask, .bypass_permissions, .bypass => .default,
-        };
+        return @import("metacodes-base").util.permission_mode.nextInteractive(mode);
     }
 
     /// **当前权限模式的单一运行时真理源(U2 S2)**:permission_ctx.mode(atomic load)。
@@ -5972,12 +6002,7 @@ pub const App = struct {
             .mode = app.permMode(),
             .policy = app.sessionPolicy(),
             .configured_mcp = app.sessionMcpDirs() != null,
-            .stall_gate = switch (app.config.stall_gate) {
-                .host_default => .host_default,
-                .enforce => .enforce,
-                .observe => .observe,
-                .off => .off,
-            },
+            .stall_gate = stallGate(&app.config),
             .worktree = app.teammateWorktree(),
         };
     }

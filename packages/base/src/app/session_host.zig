@@ -3,10 +3,34 @@ const inputs = @import("session_inputs.zig");
 const wire = @import("../wire_v1.zig");
 const SessionId = @import("../util/session_id.zig").SessionId;
 
+pub const PermissionReport = struct {
+    pub const Rule = struct {
+        decision: []const u8,
+        tool: []const u8,
+        command_prefix: ?[]const u8,
+        path_glob: ?[]const u8,
+    };
+
+    pub const Layer = struct {
+        source: []const u8,
+        allow: []const []const u8,
+        ask: []const []const u8,
+        deny: []const []const u8,
+        additional_directories: []const []const u8,
+    };
+
+    rules: ?[]const Rule = null,
+    layers: []const Layer = &.{},
+    bypass_disabled: bool = false,
+    auto_disabled: bool = false,
+};
+
 pub const Interaction = struct {
     ctx: *anyopaque,
     routes: @import("model_routes.zig").Session,
     settings: *const fn (*anyopaque) Settings,
+    turn: *const fn (*anyopaque, @import("../util/permission_mode.zig").PermissionMode) inputs.Turn,
+    permission_report: *const fn (*anyopaque, std.mem.Allocator) error{OutOfMemory}!PermissionReport,
     cancel: *const fn (*anyopaque) void,
     background: *const fn (*anyopaque) void,
     select_directory: *const fn (*anyopaque, []const u8) error{OutOfMemory}!void,

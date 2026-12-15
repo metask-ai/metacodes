@@ -165,7 +165,7 @@ const Bindings = struct {
     limits: policy.Limits,
 };
 
-fn applyConstraints(arena: std.mem.Allocator, options: *core.hosted_session.RunOptions, source: policy.Source, config: anytype, bindings: Bindings) !void {
+fn applyConstraints(arena: std.mem.Allocator, options: *core.hosted_session.RunOptions, source: policy.Source, config: @import("metacodes-base").app.session_inputs.TurnPolicy, bindings: Bindings) !void {
     const bytes = try policy.constraintsJson(arena, source, config, bindings.limits, bindings.project != null, bindings.evaluation.parsed.value.allowed_tools);
     const patch = try std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{});
     var failure: abi.auth_login.Failure = .{ .status = 0, .message = "" };
@@ -266,17 +266,13 @@ test "L2 REPL run policy: prompt Skill macro prompt preserve native request byte
         }
         const native_result = try core.agent_loop.run(&baseline, app.provider(), app.tool_defs, &app.permission_ctx, native, &backend, app.allocator);
         try std.testing.expectEqual(core.agent_loop.StopReason.end_turn, native_result.stop_reason);
-        var evaluation: ?evaluation_backend.EvaluationBackend = if (source == .prompt) try beginEvaluation(a, &runtime, .{
-            .provider = @tagName(app.config.provider_kind),
-            .model = app.activeModel(),
-            .permission_mode = @tagName(app.permission_ctx.modeValue()),
-            .max_input_tokens = app.provider().maxInputTokens(),
-            .max_output_tokens = app.provider().maxTokens(),
-        }) else null;
+        const interaction = app.sessionInteraction();
+        const turn = interaction.turn(interaction.ctx, app.permMode());
+        var evaluation: ?evaluation_backend.EvaluationBackend = if (source == .prompt) try beginEvaluation(a, &runtime, turn.model) else null;
         defer if (evaluation) |*e| e.deinit();
         const effective_backend = if (evaluation) |*e| e.backend() else backend;
         var options = hosted_run.buildHostedOptions(app, context);
-        try applyConstraints(fx.arena.allocator(), &options, source, app.config, .{
+        try applyConstraints(fx.arena.allocator(), &options, source, turn.policy, .{
             .project = control,
             .evaluation = &runtime,
             .abort = &app.abort,
@@ -321,7 +317,7 @@ test "L2 REPL run policy: omitted thresholds use kernel defaults and disabled ga
     config.progress_updates_observe = true;
     var failure: abi.auth_login.Failure = .{ .status = 0, .message = "" };
     defer if (failure.result) |result| std.heap.c_allocator.free(result);
-    const prompt = try policy.constraintsJson(alloc, .prompt, config, .{ .max_turns = 7, .cost_budget_usd = 12 }, true, null);
+    const prompt = try policy.constraintsJson(alloc, .prompt, cc.app_module.turnPolicy(&config), .{ .max_turns = 7, .cost_budget_usd = 12 }, true, null);
     const patch = try std.json.parseFromSliceLeaky(std.json.Value, alloc, prompt, .{});
     const base = try abi.run_controls.patchPolicy(alloc, patch.object.get("policy").?, .{}, &failure);
     try std.testing.expectEqual(.enforce, base.check_gate.?.mode);
@@ -333,7 +329,7 @@ test "L2 REPL run policy: omitted thresholds use kernel defaults and disabled ga
     try std.testing.expectEqual(core.delivery_cadence.DEFAULT_SECOND_THRESHOLD, base.delivery_cadence.?.thresholds.second);
 
     for ([_]policy.Source{ .skill, .macro }) |source| {
-        const bytes = try policy.constraintsJson(alloc, source, config, .{ .max_turns = 7, .cost_budget_usd = null }, true, null);
+        const bytes = try policy.constraintsJson(alloc, source, cc.app_module.turnPolicy(&config), .{ .max_turns = 7, .cost_budget_usd = null }, true, null);
         const next = try std.json.parseFromSliceLeaky(std.json.Value, alloc, bytes, .{});
         const cleared = try abi.run_controls.patchPolicy(alloc, next.object.get("policy").?, base, &failure);
         try std.testing.expectEqual(source == .skill, next.object.get("journal").?.bool);
@@ -372,7 +368,7 @@ test "L2 REPL run policy: replacing constraints clears every primary gate for Sk
     for (sources) |source| {
         const control = try fx.project(source);
         defer if (control) |c| c.deinit();
-        try applyConstraints(fx.arena.allocator(), &options, source, config, .{
+        try applyConstraints(fx.arena.allocator(), &options, source, cc.app_module.turnPolicy(&config), .{
             .project = control,
             .evaluation = &runtime,
             .abort = &fx.app.abort,
@@ -423,7 +419,7 @@ test "L2 REPL run policy: token and monetary evaluation limits refuse before the
         defer report.deinit();
         try fx.app.conversation.appendText(.user, "run under the evaluation ceiling");
         var options = hosted_run.buildHostedOptions(fx.app, null);
-        try applyConstraints(fx.arena.allocator(), &options, .prompt, fx.app.config, .{
+        try applyConstraints(fx.arena.allocator(), &options, .prompt, cc.app_module.turnPolicy(&fx.app.config), .{
             .evaluation = &runtime,
             .abort = &fx.app.abort,
             .integrity_report = &report,
@@ -456,7 +452,7 @@ test "L2 REPL run policy: a provider cannot execute a tool outside the evaluatio
     defer report.deinit();
     try fx.app.conversation.appendText(.user, "use only the allowed tools");
     var options = hosted_run.buildHostedOptions(fx.app, null);
-    try applyConstraints(fx.arena.allocator(), &options, .prompt, fx.app.config, .{
+    try applyConstraints(fx.arena.allocator(), &options, .prompt, cc.app_module.turnPolicy(&fx.app.config), .{
         .evaluation = &runtime,
         .abort = &fx.app.abort,
         .integrity_report = &report,

@@ -211,7 +211,7 @@ test "L2 REPL loop driver: blockers preserve the count, failed starts consume an
     var queue = cc.repl_msg_queue.MsgQueue.init(a);
     defer queue.deinit();
     var abort = AbortSignal.init();
-    const config = cc.parseArgsForTest(&.{"metacodes"}, fixture.arena.allocator());
+    const config = cc.app_module.turnPolicy(&cc.parseArgsForTest(&.{"metacodes"}, fixture.arena.allocator()));
     const bindings: policy.Bindings = .{
         .journal_available = true,
         .evaluation = null,

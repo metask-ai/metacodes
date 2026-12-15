@@ -91,6 +91,43 @@ const Collector = struct {
     }
 };
 
+const Report = @import("metacodes-base").app.session_host.PermissionReport;
+
+fn rawRules(arena: std.mem.Allocator, rules: []const permission.settings.Rule) ![]const []const u8 {
+    const values = try arena.alloc([]const u8, rules.len);
+    for (values, rules) |*value, rule| value.* = rule.raw;
+    return values;
+}
+
+pub fn reportPermissions(ctx: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}!Report {
+    const app: *App = @ptrCast(@alignCast(ctx));
+    var report: Report = .{};
+    if (app.rule_set) |*legacy| {
+        const rules = try arena.alloc(Report.Rule, legacy.rules.items.len);
+        for (rules, legacy.rules.items) |*item, rule| item.* = .{
+            .decision = @tagName(rule.decision),
+            .tool = rule.tool,
+            .command_prefix = rule.command_prefix,
+            .path_glob = rule.path_glob,
+        };
+        report.rules = rules;
+    }
+    if (app.settings) |*settings| {
+        const layers = try arena.alloc(Report.Layer, settings.layers.len);
+        for (layers, settings.layers) |*item, layer| item.* = .{
+            .source = @tagName(layer.source),
+            .allow = try rawRules(arena, layer.allow),
+            .ask = try rawRules(arena, layer.ask),
+            .deny = try rawRules(arena, layer.deny),
+            .additional_directories = layer.additional_directories,
+        };
+        report.layers = layers;
+        report.bypass_disabled = settings.isBypassDisabled();
+        report.auto_disabled = settings.isAutoModeDisabled();
+    }
+    return report;
+}
+
 pub const HookReport = struct {
     pub const event_list = hooks.EVENT_LIST;
     pub const Group = struct {
