@@ -3266,6 +3266,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
             if key.modifiers == KeyModifiers::NONE
                 && !state.is_generating()
                 && state.composer.is_empty()
+                && !state.composer.burst_pending()
                 && feedback::awaiting_yes_or_no(state) =>
         {
             state.press = None;

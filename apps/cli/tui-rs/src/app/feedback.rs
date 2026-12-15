@@ -70,6 +70,7 @@ pub struct Staged {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Flow {
+    pub id: u64,
     pub kind: Kind,
     pub step: Step,
     pub description: String,
@@ -84,6 +85,7 @@ pub struct Feedback {
     pub prompt: bool,
     pub prompted: bool,
     pub reported: HashSet<String>,
+    pub next_flow: u64,
 }
 
 impl Default for Feedback {
@@ -93,6 +95,7 @@ impl Default for Feedback {
             prompt: true,
             prompted: false,
             reported: HashSet::new(),
+            next_flow: 0,
         }
     }
 }
@@ -183,7 +186,7 @@ pub fn automatic_args(diagnostics: &str, labels: &Labels) -> Vec<String> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Job {
-    Stage,
+    Stage(u64),
     Send(Report),
     Export(Report),
     Automatic(String),
@@ -223,7 +226,7 @@ pub struct Outcome {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Done {
-    Staged(Result<Option<Preview>, String>),
+    Staged(u64, Result<Option<Preview>, String>),
     Sent(Result<Outcome, String>),
     Exported(Result<String, String>),
 }
@@ -231,7 +234,7 @@ pub enum Done {
 pub fn perform<K: Kernel + ?Sized>(kernel: &mut K, job: Job) -> Option<Event> {
     let labels = labels_of(kernel);
     match job {
-        Job::Stage => Some(Event::Feedback(Done::Staged(stage(kernel)))),
+        Job::Stage(id) => Some(Event::Feedback(Done::Staged(id, stage(kernel)))),
         Job::Send(report) => {
             let sent = kernel
                 .feedback(&report.args("send", &labels), true)
@@ -368,7 +371,9 @@ pub fn active(state: &UiState) -> bool {
 
 pub fn start(state: &mut UiState, kind: Kind, text: &str) -> Vec<Effect> {
     let mut fx = close(state);
+    let id = next_id(state);
     state.feedback.flow = Some(Flow {
+        id,
         kind,
         step: Step::Describe,
         description: String::new(),
@@ -417,8 +422,13 @@ pub enum Answered {
 fn waiting(step: Step) -> bool {
     matches!(
         step,
-        Step::Describe | Step::Attach | Step::Confirm | Step::Export
+        Step::Describe | Step::Staging | Step::Attach | Step::Confirm | Step::Export
     )
+}
+
+fn next_id(state: &mut UiState) -> u64 {
+    state.feedback.next_flow += 1;
+    state.feedback.next_flow
 }
 
 fn names_command(state: &UiState, line: &str) -> bool {
@@ -494,7 +504,7 @@ pub fn answer(state: &mut UiState, line: &str) -> Answered {
         }
         Step::Attach if yes(line) => {
             set_step(state, Step::Staging);
-            vec![Effect::Feedback(Job::Stage)]
+            vec![Effect::Feedback(Job::Stage(flow.id))]
         }
         Step::Attach if no(line) => send(state, None),
         Step::Attach => reask(state, ASK_ATTACH),
@@ -565,16 +575,19 @@ fn send(state: &mut UiState, attached: Option<Staged>) -> Vec<Effect> {
 }
 
 pub fn done(state: &mut UiState, done: Done) -> Vec<Effect> {
-    if state.feedback.flow.is_none() {
-        return match done {
-            Done::Staged(Ok(Some(preview))) => {
-                vec![Effect::Feedback(Job::Discard(preview.staged.dir))]
-            }
+    if let Done::Staged(id, result) = &done
+        && state.feedback.flow.as_ref().is_none_or(|f| f.id != *id)
+    {
+        return match result {
+            Ok(Some(preview)) => vec![Effect::Feedback(Job::Discard(preview.staged.dir.clone()))],
             _ => Vec::new(),
         };
     }
+    if state.feedback.flow.is_none() {
+        return Vec::new();
+    }
     let mut fx = match done {
-        Done::Staged(Ok(Some(preview))) => {
+        Done::Staged(_, Ok(Some(preview))) => {
             say(state, CellKind::CommandResult, &preview_text(&preview));
             if let Some(flow) = state.feedback.flow.as_mut() {
                 flow.staged = Some(preview.staged);
@@ -582,15 +595,15 @@ pub fn done(state: &mut UiState, done: Done) -> Vec<Effect> {
             }
             Vec::new()
         }
-        Done::Staged(Ok(None)) if error_flow(state) => {
+        Done::Staged(_, Ok(None)) if error_flow(state) => {
             say(state, CellKind::ResultDim, NOTHING_SAVED_ERROR);
             close(state)
         }
-        Done::Staged(Ok(None)) => {
+        Done::Staged(_, Ok(None)) => {
             say(state, CellKind::ResultDim, NOTHING_SAVED);
             send(state, None)
         }
-        Done::Staged(Err(err)) if error_flow(state) => {
+        Done::Staged(_, Err(err)) if error_flow(state) => {
             say(
                 state,
                 CellKind::ResultWarn,
@@ -598,7 +611,7 @@ pub fn done(state: &mut UiState, done: Done) -> Vec<Effect> {
             );
             close(state)
         }
-        Done::Staged(Err(err)) => {
+        Done::Staged(_, Err(err)) => {
             say(
                 state,
                 CellKind::ResultWarn,
@@ -767,7 +780,9 @@ pub fn after_model_error(state: &mut UiState) -> Vec<Effect> {
         return fx;
     }
     state.feedback.prompted = true;
+    let id = next_id(state);
     state.feedback.flow = Some(Flow {
+        id,
         kind: Kind::Error,
         step: Step::Attach,
         description: String::new(),
