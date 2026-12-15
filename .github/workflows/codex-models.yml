@@ -35,10 +35,10 @@ jobs:
           set -e
           if [ "$code" -eq 0 ]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
-          elif [ "$code" -eq 1 ]; then
+          elif [ "$code" -eq 1 ] && [ -s issue_body.md ]; then
             echo "changed=true" >> "$GITHUB_OUTPUT"
           else
-            exit "$code"
+            exit "${code:-1}"
           fi
       - name: Open or update sync issue
         if: steps.check.outputs.changed == 'true'
@@ -51,7 +51,7 @@ jobs:
             cat issue_body.md
             exit 0
           fi
-          existing=$(gh issue list --state open --search "in:title \"${ISSUE_TITLE}\"" --json number,title --jq ".[] | select(.title == env.ISSUE_TITLE) | .number" | head -n 1)
+          existing=$(gh issue list --state open --search "in:title \"${ISSUE_TITLE}\"" --json number,title --jq '[.[] | select(.title == env.ISSUE_TITLE) | .number][0] // empty')
           if [ -n "$existing" ]; then
             gh issue edit "$existing" --body-file issue_body.md
           else

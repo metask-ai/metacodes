@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sys
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,12 +18,16 @@ UPSTREAM_REPO = "openai/codex"
 UPSTREAM_PATH = "codex-rs/models-manager/models.json"
 UPSTREAM_BRANCH = "main"
 REJECTED_FOR_CHATGPT_ACCOUNTS = frozenset({"gpt-5.5"})
-ISSUE_TITLE = "sync(provider): update chatgpt-codex model catalog from openai/codex"
+U32_MAX = 0xFFFFFFFF
 
 DISPLAY_PREFIX_RE = re.compile(r"^(GPT-\d+(?:\.\d+)?)-")
+SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 ZIG_COMMIT_RE = re.compile(r'pub const source_commit:\s*\[\]const u8\s*=\s*"([^"]+)";')
+ZIG_ENTRIES_BLOCK_RE = re.compile(
+    r"pub const entries\s*=\s*\[_\]Entry\s*\{(.*?)\};", re.DOTALL
+)
 ZIG_ENTRY_RE = re.compile(
-    r'\.\{\s*\.request_model_id\s*=\s*"([^"]+)",\s*\.display_name\s*=\s*"([^"]+)",\s*\.context_window\s*=\s*([0-9_]+),?\s*\},'
+    r'^\.\{\s*\.request_model_id\s*=\s*"([^"]+)",\s*\.display_name\s*=\s*"([^"]+)",\s*\.context_window\s*=\s*([0-9_]+),?\s*\},?$'
 )
 
 
@@ -38,11 +43,11 @@ def normalize_display_name(raw: str) -> str:
 
 
 def validate_zig_string(value: Any, field: str) -> str:
-    if not isinstance(value, str) or not value:
+    if not isinstance(value, str) or not value.strip():
         raise ValueError(f"invalid {field}: expected non-empty string")
     for ch in value:
         code = ord(ch)
-        if code < 0x20 or code == 0x7F or ch in ('"', "\\"):
+        if code < 0x20 or code > 0x7E or ch in ('"', "\\"):
             raise ValueError(f"invalid character in {field}: {value!r}")
     return value
 
@@ -80,9 +85,10 @@ def parse_catalog(data: Any) -> List[ModelSpec]:
             isinstance(context_window, bool)
             or not isinstance(context_window, int)
             or context_window <= 0
+            or context_window > U32_MAX
         ):
             raise ValueError(
-                f"models[{idx}].context_window must be a positive integer"
+                f"models[{idx}].context_window must be a positive u32 integer"
             )
         spec = ModelSpec(
             request_model_id=slug,
@@ -123,18 +129,32 @@ def render_zig(source_commit: str, models: Sequence[ModelSpec]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def parse_existing_zig(text: str) -> Tuple[Optional[str], List[ModelSpec]]:
+def parse_existing_zig(text: str) -> Tuple[str, List[ModelSpec]]:
     commit_match = ZIG_COMMIT_RE.search(text)
-    commit = commit_match.group(1) if commit_match else None
-    models = [
-        ModelSpec(
-            request_model_id=m.group(1),
-            display_name=m.group(2),
-            context_window=int(m.group(3).replace("_", "")),
+    if commit_match is None:
+        raise ValueError("existing Zig file is missing source_commit")
+    block_match = ZIG_ENTRIES_BLOCK_RE.search(text)
+    if block_match is None:
+        raise ValueError("existing Zig file is missing entries table")
+
+    models: List[ModelSpec] = []
+    for raw_line in block_match.group(1).splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = ZIG_ENTRY_RE.match(line)
+        if match is None:
+            raise ValueError(f"unrecognized entry in existing Zig file: {line}")
+        models.append(
+            ModelSpec(
+                request_model_id=match.group(1),
+                display_name=match.group(2),
+                context_window=int(match.group(3).replace("_", "")),
+            )
         )
-        for m in ZIG_ENTRY_RE.finditer(text)
-    ]
-    return commit, models
+    if not models:
+        raise ValueError("existing Zig file has an empty entries table")
+    return commit_match.group(1), models
 
 
 def describe_diff(
@@ -207,14 +227,15 @@ def format_issue_body(
     return "\n".join(body) + "\n"
 
 
-def github_get(url: str, accept: str) -> bytes:
+def github_get(url: str, accept: str, *, send_auth: bool = False) -> bytes:
     headers = {
         "User-Agent": "metacodes-sync-codex-models",
         "Accept": accept,
     }
-    token = os.environ.get("GITHUB_TOKEN")
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
+    if send_auth:
+        token = os.environ.get("GITHUB_TOKEN")
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=30) as resp:
         return resp.read()
@@ -226,13 +247,19 @@ def fetch_upstream() -> Tuple[str, Any]:
         f"?path={UPSTREAM_PATH}&sha={UPSTREAM_BRANCH}&per_page=1"
     )
     commits = json.loads(
-        github_get(commits_url, "application/vnd.github+json").decode("utf-8")
+        github_get(commits_url, "application/vnd.github+json", send_auth=True).decode(
+            "utf-8"
+        )
     )
     if not isinstance(commits, list) or not commits or not isinstance(commits[0], dict):
         raise ValueError("unexpected GitHub commits response for openai/codex")
     sha = validate_zig_string(commits[0].get("sha"), "upstream commit sha")
+    if not SHA_RE.fullmatch(sha):
+        raise ValueError(f"unexpected upstream commit sha: {sha!r}")
     raw_url = f"https://raw.githubusercontent.com/{UPSTREAM_REPO}/{sha}/{UPSTREAM_PATH}"
-    catalog = json.loads(github_get(raw_url, "application/json").decode("utf-8"))
+    catalog = json.loads(
+        github_get(raw_url, "application/json", send_auth=False).decode("utf-8")
+    )
     return sha, catalog
 
 
@@ -244,6 +271,34 @@ def load_source(
         return commit_override or "local", data
     sha, data = fetch_upstream()
     return commit_override or sha, data
+
+
+def run(args: argparse.Namespace) -> int:
+    source_commit, raw_data = load_source(args.source, args.commit)
+    upstream_models = parse_catalog(raw_data)
+    rendered = render_zig(source_commit, upstream_models)
+
+    if args.check:
+        if not args.target.exists():
+            raise FileNotFoundError(f"target file missing: {args.target}")
+        existing_text = args.target.read_text(encoding="utf-8")
+        current_commit, current_models = parse_existing_zig(existing_text)
+        diff_lines = describe_diff(current_models, upstream_models)
+        if diff_lines:
+            if args.issue_text:
+                sys.stdout.write(
+                    format_issue_body(current_commit, source_commit, diff_lines)
+                )
+            else:
+                for line in diff_lines:
+                    print(line, file=sys.stderr)
+            return 1
+        return 0
+
+    with args.target.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(rendered)
+    print(f"wrote {args.target} ({len(upstream_models)} models, commit {source_commit[:12]})")
+    return 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -278,37 +333,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="output Zig file path",
     )
     args = parser.parse_args(argv)
-
-    source_commit, raw_data = load_source(args.source, args.commit)
-    upstream_models = parse_catalog(raw_data)
-    rendered = render_zig(source_commit, upstream_models)
-
-    if args.check:
-        if not args.target.exists():
-            diff_lines = [f"Target file missing: {args.target}"]
-            if args.issue_text:
-                sys.stdout.write(format_issue_body(None, source_commit, diff_lines))
-            else:
-                for line in diff_lines:
-                    print(line, file=sys.stderr)
-            return 1
-        existing_text = args.target.read_text(encoding="utf-8")
-        current_commit, current_models = parse_existing_zig(existing_text)
-        diff_lines = describe_diff(current_models, upstream_models)
-        if diff_lines:
-            if args.issue_text:
-                sys.stdout.write(
-                    format_issue_body(current_commit, source_commit, diff_lines)
-                )
-            else:
-                for line in diff_lines:
-                    print(line, file=sys.stderr)
-            return 1
-        return 0
-
-    args.target.write_text(rendered, encoding="utf-8")
-    print(f"wrote {args.target} ({len(upstream_models)} models, commit {source_commit[:12]})")
-    return 0
+    try:
+        return run(args)
+    except (OSError, ValueError, urllib.error.URLError, json.JSONDecodeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
