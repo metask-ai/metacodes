@@ -28,6 +28,7 @@ pub const PermissionReport = struct {
 pub const Interaction = struct {
     ctx: *anyopaque,
     routes: @import("model_routes.zig").Session,
+    providers: @import("provider_commands.zig").Session,
     accounts: @import("account_catalog.zig").Menu,
     skills: @import("skill_commands.zig").Session,
     terminate_requested: *const fn () bool,

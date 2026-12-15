@@ -130,6 +130,15 @@ Other results borrow command arguments and active route text until the next
 change. An ambiguous selection carries up to four examples from the same
 lookup, including their provider, channel, protocol and offer ID.
 
+Use `session_host.Interaction.providers` for the live session. The list
+visitor borrows each route for the call. Do not change the catalog while
+visiting it. The summary gives the count and revision of that same catalog.
+Enabling or disabling returns whether the provider serves the current
+session. Removal calls the SDK operation supplied by the host. Returning
+`null` requests settings-only removal. An error stops the change. Refresh
+notifies the host before downloading the built-in OpenRouter listing and
+returns both the successful count and the last per-catalog failure.
+
 For a one-shot MCP check, the CLI passes an `app.mcp_probe.Request` to the
 product runtime. Adding a server selects its name, listing selects all
 servers, and `--no-check` skips the call. The runtime waits for the selected

@@ -793,6 +793,8 @@ test "state .env: a catalog refresh reads its credential_env from it (#486)" {
     var env: InProcessEnv = .{};
     try env.init((try a.dupeZ(u8, case.home)).ptr);
     defer env.deinit();
+    var openrouter = try EnvGuard.set("OPENROUTER_API_KEY", null);
+    defer openrouter.restore();
     var catalog = try harness.MockServer.startRepeatingStatus("{\"data\":[]}", "HTTP/1.1 200 OK", "");
     defer catalog.stop();
     // Not "openrouter": that id is built in, and a configured catalog naming
@@ -808,13 +810,20 @@ test "state .env: a catalog refresh reads its credential_env from it (#486)" {
 
     const app = try startedApp(&case, io_runtime.io(), &layer);
     defer app.deinit();
-    _ = app.refreshProviderCatalogs() catch 0;
+    const providers = app.sessionInteraction().providers;
+    const empty = try providers.refresh(providers.ctx, null);
+    try testing.expectEqual(@as(usize, 0), empty.count);
+    const failure = empty.last_error orelse return error.MissingCatalogError;
+    try testing.expect(failure == error.InvalidDocument);
     try testing.expect(catalog.requestCount() >= 1);
     for (0..catalog.requestCount()) |index| {
         const request = catalog.requestAt(index) orelse continue;
         try testing.expect(std.mem.startsWith(u8, requestLine(request), "GET /api/v1/models "));
         try testing.expectEqualStrings("Bearer sk-catalog-from-file", headerValue(request, "authorization") orelse "");
     }
+    try case.write("state/config.json", "{}");
+    const next = try providers.refresh(providers.ctx, null);
+    try testing.expect(next.last_error == null);
 }
 
 /// The picker as it is drawn, monochrome, 160 columns wide.

@@ -9,6 +9,7 @@ const std = @import("std");
 const session_host = @import("metacodes-base").app.session_host;
 const reports = @import("metacodes-base").app.config_reports;
 const inputs = @import("metacodes-base").app.session_inputs;
+const provider_commands = @import("metacodes-base").app.provider_commands;
 const provider_keys = @import("metacodes-base").app.provider_keys;
 const startup_view = @import("metacodes-base").app.startup_view;
 const next_step = @import("metacodes-base").next_step;
@@ -678,11 +679,6 @@ pub const App = struct {
     /// are recorded once; a restart starts from the journal's current head
     /// rather than replaying a ring that may already have evicted.
     provider_audit_cursor: u64 = 0,
-    /// Why the most recent catalog refresh skipped a provider, if it did. A
-    /// per-catalog failure must not abort the others, so it is recorded rather
-    /// than propagated — and reported, because a silently skipped refresh looks
-    /// exactly like a successful one.
-    last_catalog_refresh_error: ?[]const u8 = null,
     session_follows_global: bool = false,
     /// 模型档位表(<state root>/config.json 的 model_tiers;null=未配置)。
     model_tiers_table: ?@import("metacodes-internal").api.model_tiers.TierTable = null,
@@ -3728,24 +3724,21 @@ pub const App = struct {
         } });
     }
 
-    pub fn hasOpenRouterKey(app: *App) bool {
-        const host = app.providerHost() catch return false;
-        const key = app.providerSecretIn(host, openrouter_profile_id) orelse return false;
-        std.crypto.secureZero(u8, key);
-        app.allocator.free(key);
-        return true;
-    }
-
     /// Fetch OpenRouter's listing now with the key OpenRouter's requests
     /// would use (a sign-in, `/providers refresh`), keep it, and take it.
     /// Returns how many models it lists; null when no key is set.
     pub fn refreshOpenRouterListing(app: *App) !?usize {
+        return app.downloadOpenRouterListing(null);
+    }
+
+    fn downloadOpenRouterListing(app: *App, notice: ?provider_commands.DownloadNotice) !?usize {
         const host = try app.providerHost();
         const key = app.providerSecretIn(host, openrouter_profile_id) orelse return null;
         defer {
             std.crypto.secureZero(u8, key);
             app.allocator.free(key);
         }
+        if (notice) |notify| notify();
         app.dropOpenRouterRefresh();
         const count = openrouter_catalog_mod.refresh(app.allocator, app.io, app.stateRoot(), key, host) catch |err| {
             app.openrouter_failure = openrouter_catalog_mod.Failure.of(err);
@@ -5516,38 +5509,33 @@ pub const App = struct {
     /// previous catalog in place — a stale catalog is a far better answer than
     /// an empty one, and every pin stays resolvable because offer ids are
     /// derived from the stable binding.
-    ///
-    /// Returns the number of providers refreshed.
-    pub fn refreshProviderCatalogs(app: *App) !usize {
-        app.last_catalog_refresh_error = null;
-        var refreshed: usize = 0;
-        // The built-in OpenRouter's own listing, when a key is set for it.
-        if (app.refreshOpenRouterListing()) |listed| {
-            if (listed != null) refreshed += 1;
+    pub fn refreshProviderCatalogs(app: *App, notice: ?provider_commands.DownloadNotice) !provider_commands.Refresh {
+        var result: provider_commands.Refresh = .{};
+        if (app.downloadOpenRouterListing(notice)) |listed| {
+            if (listed != null) result.count += 1;
         } else |err| {
-            app.last_catalog_refresh_error = @errorName(err);
+            result.last_error = err;
         }
-        return refreshed + try app.refreshConfiguredCatalogs();
+        try app.refreshConfiguredCatalogs(&result);
+        return result;
     }
 
-    /// The catalogs `provider_catalogs` names by URL.
-    fn refreshConfiguredCatalogs(app: *App) !usize {
-        var store = provider_config_store.Store.initHome(app.allocator, app.stateRoot()) catch return 0;
+    fn refreshConfiguredCatalogs(app: *App, result: *provider_commands.Refresh) !void {
+        var store = provider_config_store.Store.initHome(app.allocator, app.stateRoot()) catch return;
         defer store.deinit();
-        const text = store.readText() catch return 0;
+        const text = store.readText() catch return;
         defer app.allocator.free(text);
 
         var arena = std.heap.ArenaAllocator.init(app.allocator);
         defer arena.deinit();
         const scratch = arena.allocator();
-        const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, text, .{}) catch return 0;
-        if (root != .object) return 0;
-        const section = root.object.get("provider_catalogs") orelse return 0;
-        if (section != .object) return 0;
+        const root = std.json.parseFromSliceLeaky(std.json.Value, scratch, text, .{}) catch return;
+        if (root != .object) return;
+        const section = root.object.get("provider_catalogs") orelse return;
+        if (section != .object) return;
 
         const host = try app.providerHost();
         const io = app.api_client.http_client.io;
-        var refreshed: usize = 0;
 
         var it = section.object.iterator();
         while (it.next()) |pair| {
@@ -5567,7 +5555,7 @@ pub const App = struct {
                 .url = models_url,
                 .bearer = bearer,
             }) catch |err| {
-                app.last_catalog_refresh_error = @errorName(err);
+                result.last_error = err;
                 continue;
             };
             defer app.allocator.free(models.body);
@@ -5585,7 +5573,7 @@ pub const App = struct {
                             .url = url,
                             .bearer = bearer,
                         }) catch |err| {
-                            app.last_catalog_refresh_error = @errorName(err);
+                            result.last_error = err;
                             continue;
                         };
                         // The list owns the body from here; on a failed append
@@ -5599,12 +5587,11 @@ pub const App = struct {
             }
 
             host.ingestOpenRouter(provider_id, models.body, documents.items) catch |err| {
-                app.last_catalog_refresh_error = @errorName(err);
+                result.last_error = err;
                 continue;
             };
-            refreshed += 1;
+            result.count += 1;
         }
-        return refreshed;
     }
 
     /// Project the provider control plane's new events into the TinyKG audit
