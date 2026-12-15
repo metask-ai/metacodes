@@ -168,7 +168,6 @@ const mcp_follow = @import("metacodes-internal").mcp.follow;
 const mcp_config_mod = @import("metacodes-internal").mcp.config;
 const tool_changes_mod = @import("metacodes-internal").core.tool_changes;
 const util_time_mod = @import("metacodes-internal").util.time;
-pub const SkillCommand = @import("app/skill_command.zig");
 pub const ModelRoutes = @import("app/model_routes.zig");
 pub const PermissionPolicy = @import("app/permission_policy.zig");
 pub const KgCommands = @import("app/kg_commands.zig");
@@ -5921,6 +5920,10 @@ pub const App = struct {
             .agent_teams = app.config.agent_teams,
             .effort = if (app.config.reasoning_effort) |effort| effort.name() else null,
         };
+    }
+
+    pub fn skillCommands(app: *App) @import("metacodes-base").app.skill_commands.Session {
+        return @import("app/skill_command.zig").bind(app);
     }
 
     pub fn sessionSkills(app: *const App) inputs.Skills {

@@ -73,7 +73,7 @@ const kernel_runtime = @import("../kernel_runtime.zig");
 const abi_session = @import("../abi_session.zig");
 const foreground = @import("foreground.zig");
 const abi_run_policy = @import("../app/abi_run_policy.zig");
-const SkillCommand = app_mod.SkillCommand;
+const skill_commands = @import("metacodes-base").app.skill_commands;
 const teamwork = @import("teamwork.zig");
 const feedback_flow_mod = @import("feedback_flow.zig");
 const teammates = @import("../teammates.zig");
@@ -272,6 +272,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     defer feedback_flow.deinit();
 
     const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
+    const skills_host = app.skillCommands();
     const product = app.sessionHost();
     const initial = product.launch(product.ctx);
     var abi_start = try startAbi(product, app.sessionInteraction(), app.sessionUpdates(), initial, allocator);
@@ -379,7 +380,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         const line = if (msg_queue.popAllJoined("\n\n")) |q| blk: {
             // 待发送队列消费:上一轮生成期入队的(可能多条)消息一次性合并 → 本轮 input,
             // 回显 ❯ <内容> 到 scrollback。多条用空行分隔合成一次提交(对齐 cc 同模式批量)。
-            echoUserSubmission(q, if (tui_region) |*r| r else null);
+            echoUserSubmission(skills_host, q, if (tui_region) |*r| r else null);
             if (lead_reports.items.len == 0) break :blk q; // q owned,与 readLine 返回所有权一致
             const joined = std.mem.concat(allocator, u8, &.{ q, "\n\n", lead_reports.items }) catch break :blk q;
             allocator.free(q);
@@ -428,7 +429,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             }
         }
 
-        const skill_command = SkillCommand.parse(trimmed);
+        const skill_command = skills_host.parse(trimmed);
         const shaped = tty and skill_command != null;
         if (shaped) beginCommandBlock(trimmed);
         defer if (shaped) cmd_output.end();
@@ -472,10 +473,10 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 .help => {
                     var arena = std.heap.ArenaAllocator.init(allocator);
                     defer arena.deinit();
-                    const catalog = slashCatalog(arena.allocator(), app);
+                    const catalog = slashCatalog(arena.allocator(), skills_host);
                     if (shaped) {
                         var help: dialogs.HelpDialog = .{ .catalog = catalog, .term_rows = terminalRows() };
-                        runDialog(dialogs.HelpDialog, &help, app);
+                        runDialog(dialogs.HelpDialog, &help, app.allocator);
                         printDismissed("Help dialog dismissed");
                     } else {
                         printReport(allocator, .{ .help = catalog });
@@ -531,7 +532,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 },
                 .skills, .hooks, .agents => |id| {
                     if (shaped and id == .skills) {
-                        runSkillsDialog(app);
+                        runSkillsDialog(skills_host, app.allocator);
                         if (abi_start.skills) |catalog| catalog.regrant(abi_start.current().skills);
                         continue;
                     }
@@ -821,7 +822,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         }
 
         if (skill_command) |command| {
-            try runSkillCommand(&turn_host, command, trimmed);
+            try runSkillCommand(&turn_host, skills_host, command, trimmed);
             continue;
         }
         // Not a command after all: the block (if any) closes before the turn.
@@ -848,7 +849,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         if (final_input.len == 0) continue;
 
         // 新一条 user message → 清掉上一次 skill 激活的临时白/黑名单
-        app.clearActiveSkill();
+        skills_host.clear(skills_host.ctx);
 
         try history.append(final_input);
         // No model (#484): the line stays in the history (↑ brings it back
@@ -1497,12 +1498,12 @@ fn syncAbiSkills(host: *const TurnHost, reason: *skill_catalog.Reason) bool {
     return host.frontend.syncSkills(catalog, reason);
 }
 
-fn runSkillCommand(host: *const TurnHost, command: SkillCommand, line: []const u8) !void {
+fn runSkillCommand(host: *const TurnHost, skills_host: skill_commands.Session, command: skill_commands.Command, line: []const u8) !void {
     const app = host.app;
-    const status = command.status(app);
+    const status = skills_host.status(skills_host.ctx, command);
     if (host.tty) {
         switch (status) {
-            .unknown => return reportUnknownCommand(app, line),
+            .unknown => return reportUnknownCommand(skills_host, line),
             .disabled => return reportSkillDisabled(line, true),
             .ready, .unavailable => cmd_output.end(),
         }
@@ -1516,7 +1517,7 @@ fn runSkillCommand(host: *const TurnHost, command: SkillCommand, line: []const u
     const skill = if (catalog) |current| current.find(command.name) else null;
     var arena = std.heap.ArenaAllocator.init(host.allocator);
     defer arena.deinit();
-    switch (try command.dispatch(app, &arena, skill != null and skill.?.user_invocable)) {
+    switch (try skills_host.dispatch(skills_host.ctx, command, &arena, skill != null and skill.?.user_invocable)) {
         .catalog => |arguments| {
             const invocation = try catalog.?.invocation(arena.allocator(), skill.?, arguments);
             try runTurnAbi(host, .skill, .{ .typed = invocation });
@@ -1525,7 +1526,7 @@ fn runSkillCommand(host: *const TurnHost, command: SkillCommand, line: []const u
         .handled => {},
         .disabled => reportSkillDisabled(line, host.tty),
         .missing_from_catalog => cmd_output.print("\x1b[31m{s}: this Skill is not in the session's Skill catalog\x1b[0m\n", .{line}),
-        .unknown => reportUnknownCommand(app, line),
+        .unknown => reportUnknownCommand(skills_host, line),
     }
 }
 
@@ -1909,8 +1910,8 @@ fn appendLeadReport(allocator: std.mem.Allocator, reports: *std.ArrayList(u8), r
 /// 多行内容续行对齐 2 空格;空输入只打一个换行。commit 路径 + carryover 自动提交共用。
 /// A `/command` line is not echoed here: the command's result block holds the
 /// echo back (`beginCommandBlock`) so an unknown command can replace it.
-fn echoUserSubmission(submitted: []const u8, region: ?*render_region_mod.RenderRegion) void {
-    if (isSlashCommandLine(submitted)) return;
+fn echoUserSubmission(skills_host: skill_commands.Session, submitted: []const u8, region: ?*render_region_mod.RenderRegion) void {
+    if (isSlashCommandLine(skills_host, submitted)) return;
     const echo = renderEcho(submitted) orelse return;
     defer std.heap.c_allocator.free(echo);
     if (region) |r| r.emitScrollback(echo) else cmd_output.print("{s}", .{echo});
@@ -1934,36 +1935,21 @@ fn renderEcho(submitted: []const u8) ?[]u8 {
 
 /// A submission the REPL treats as a `/command` (built-in or Skill) rather
 /// than a prompt: `/` then a valid invocation name. `/usr/bin/env` is a prompt.
-fn isSlashCommandLine(line: []const u8) bool {
+fn isSlashCommandLine(skills_host: skill_commands.Session, line: []const u8) bool {
     const trimmed = std.mem.trim(u8, line, " \t\r\n");
-    return SkillCommand.parse(trimmed) != null;
+    return skills_host.parse(trimmed) != null;
 }
 
 /// The `/` catalog for this session: built-ins, then user-invocable Skills
 /// labelled with their tier. Entries live in `arena`.
-fn slashCatalog(arena: std.mem.Allocator, app: *const app_mod.App) complete.SlashCatalog {
-    const skills = app.currentSkills().skills.items;
-    const slash_skills = arena.alloc(complete.SlashSkill, skills.len) catch return .builtin;
-    for (skills, slash_skills) |skill, *slash_skill| slash_skill.* = .{
-        .name = skill.name,
-        .description = skill.description,
-        .argument_hint = skill.argument_hint,
-        .takes_arguments = skill.arguments.len != 0,
-        .user_invocable = skill.user_invocable,
-    };
-    const base = complete.buildSlashCatalog(arena, slash_skills) catch return .builtin;
+fn slashCatalog(arena: std.mem.Allocator, skills_host: skill_commands.Session) complete.SlashCatalog {
+    const options = skills_host.completions(skills_host.ctx, arena) catch return .builtin;
+    const base = complete.buildSlashCatalog(arena, options.skills) catch return .builtin;
     var entries = std.ArrayList(complete.SlashCmd).initCapacity(arena, base.entries.len) catch return base;
     for (base.entries) |cmd| {
-        if (std.mem.eql(u8, cmd.name, "/models") and !app.hasAccountKeyList()) continue;
-        var entry = cmd;
-        if (!app.config.preview.features().teamwork and std.mem.eql(u8, cmd.name, "/teamwork")) continue;
-        if (entry.kind == .skill) {
-            const name = entry.name[1..];
-            // A Skill `skillOverrides` turns off leaves the menu (Claude Code).
-            if (!app.skill_runtime.overrideState(name).userInvocable()) continue;
-            if (app.skill_runtime.findRecord(name)) |record| entry.source = dialogs.scopeName(record.source_scope);
-        }
-        entries.appendAssumeCapacity(entry);
+        if (!options.show_models and std.mem.eql(u8, cmd.name, "/models")) continue;
+        if (!options.show_teamwork and std.mem.eql(u8, cmd.name, "/teamwork")) continue;
+        entries.appendAssumeCapacity(cmd);
     }
     appendProviderRows(arena, &entries);
     return .{ .entries = entries.items };
@@ -2103,7 +2089,7 @@ fn printUnboundReminder(app: *app_mod.App) void {
 
 /// `⏺ Unknown command: /hlep. Did you mean /help?` in place of the command's
 /// echo (Claude Code).
-fn reportUnknownCommand(app: *const app_mod.App, line: []const u8) void {
+fn reportUnknownCommand(skills_host: skill_commands.Session, line: []const u8) void {
     const th = session_theme.theme;
     const trimmed = std.mem.trim(u8, line, " \t\r\n");
     const head_end = std.mem.indexOfAny(u8, trimmed, " \t") orelse trimmed.len;
@@ -2112,7 +2098,7 @@ fn reportUnknownCommand(app: *const app_mod.App, line: []const u8) void {
     cmd_output.end();
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
-    const catalog = slashCatalog(arena.allocator(), app);
+    const catalog = slashCatalog(arena.allocator(), skills_host);
     const text = if (complete.closestCommand(catalog, head)) |suggestion|
         std.fmt.allocPrint(arena.allocator(), "Unknown command: {s}. Did you mean {s}?", .{ head, suggestion })
     else
@@ -2201,7 +2187,8 @@ fn readLineRaw(
     // 本次读取是一个输入阶段(#330):上一阶段打开的 agent 列表/help/slash 高亮已随它结束,
     // 停在 list 态的 agent 切换器吞掉新提示输入(#298)的那类泄漏无从发生。catalog 借用上面的
     // arena,读取结束时随阶段 payload 一起消失(下方 defer 在 arena 释放之前跑)。
-    region.beginInput(slashCatalog(slash_arena.allocator(), app));
+    const skills_host = app.skillCommands();
+    region.beginInput(slashCatalog(slash_arena.allocator(), skills_host));
     resize_wake.discard();
     resize_wake.install();
     defer {
@@ -2453,7 +2440,7 @@ fn readLineRaw(
                     region.ui.phase.input.slash_sel = 0;
                     region.setInput("", 0);
                     region.clear();
-                    echoUserSubmission(editor.view(), region);
+                    echoUserSubmission(skills_host, editor.view(), region);
                     return try allocator.dupe(u8, editor.view());
                 },
                 .models_nav => {
@@ -2517,7 +2504,7 @@ fn readLineRaw(
                     menu.* = .keys;
                     region.setInput("", 0);
                     region.clear();
-                    echoUserSubmission(editor.view(), region);
+                    echoUserSubmission(skills_host, editor.view(), region);
                     return try allocator.dupe(u8, editor.view());
                 },
                 .at_nav => {
@@ -2674,7 +2661,7 @@ fn readLineRaw(
                 region.setInput("", 0);
                 region.clear();
                 // 提交回显 ❯ <内容> 到 scrollback(否则提交后输入凭空消失)。
-                echoUserSubmission(editor.view(), region);
+                echoUserSubmission(skills_host, editor.view(), region);
                 return try allocator.dupe(u8, editor.view());
             },
             .eof => return error.Eof,
@@ -3273,7 +3260,7 @@ fn keptMetaskSignIn(app: *app_mod.App) bool {
         .refused = refused,
         .sel = if (refused) 1 else 0,
     };
-    runDialog(dialogs.MetaskSignedInDialog, &dialog, app);
+    runDialog(dialogs.MetaskSignedInDialog, &dialog, app.allocator);
     switch (dialog.outcome) {
         .keep => cmd_output.print("{s}\n", .{if (refused)
             "Kept the stored Metask sign-in · /login --reauth signs in again"
@@ -3320,8 +3307,8 @@ fn terminalRows() usize {
 }
 
 /// Run a command dialog (`dialogs.zig`) on the terminal until it closes.
-fn runDialog(comptime D: type, dialog: *D, app: *const app_mod.App) void {
-    @import("tui/dialog/pane.zig").run(D, dialog, app.allocator, session_theme.theme, 0, 2, app_mod.terminateRequested) catch |err| {
+fn runDialog(comptime D: type, dialog: *D, allocator: std.mem.Allocator) void {
+    @import("tui/dialog/pane.zig").run(D, dialog, allocator, session_theme.theme, 0, 2, app_mod.terminateRequested) catch |err| {
         cmd_output.print("{s}The dialog failed: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
     };
 }
@@ -3331,60 +3318,33 @@ fn printDismissed(text: []const u8) void {
     cmd_output.print("{s}{s}{s}\n", .{ session_theme.theme.dim, text, session_theme.theme.reset });
 }
 
-fn runSkillsDialog(app: *app_mod.App) void {
-    var arena_state = std.heap.ArenaAllocator.init(app.allocator);
+fn runSkillsDialog(skills_host: skill_commands.Session, allocator: std.mem.Allocator) void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const th = session_theme.theme;
-    const catalog = skillsDialogCatalog(arena_state.allocator(), app) catch |err| {
+    const catalog = skills_host.catalog(skills_host.ctx, arena_state.allocator()) catch |err| {
         cmd_output.print("{s}The dialog failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
         return;
     };
-    var dialog = dialogs.SkillsDialog.init(app.allocator, catalog, terminalRows()) catch |err| {
+    var dialog = dialogs.SkillsDialog.init(allocator, catalog, terminalRows()) catch |err| {
         cmd_output.print("{s}The dialog failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
         return;
     };
     defer dialog.deinit();
-    runDialog(dialogs.SkillsDialog, &dialog, app);
-    saveSkillOverrides(app, arena_state.allocator(), &dialog);
+    runDialog(dialogs.SkillsDialog, &dialog, allocator);
+    saveSkillOverrides(skills_host, arena_state.allocator(), &dialog);
 }
-
-fn skillsDialogCatalog(arena: std.mem.Allocator, app: *app_mod.App) error{OutOfMemory}!?dialogs.SkillsDialog.Catalog {
-    const snapshot = app.skill_runtime.currentSnapshot() orelse return null;
-    const skills = try arena.alloc(dialogs.SkillsDialog.Skill, snapshot.skills.len);
-    const states = try arena.alloc(dialogs.SkillsDialog.State, snapshot.skills.len);
-    for (snapshot.skills, skills, states) |record, *skill, *state| {
-        skill.* = .{
-            .name = record.invocation_name,
-            .description = record.definition.description,
-            .when_to_use = record.definition.when_to_use,
-            .scope = dialogs.scopeName(record.source_scope),
-            .author_locked = record.definition.disable_model_invocation,
-        };
-        state.* = std.meta.stringToEnum(dialogs.SkillsDialog.State, @tagName(app.skill_overrides.stateOf(record.invocation_name))).?;
-    }
-    return .{ .skills = skills, .states = states, .issue_count = snapshot.issues.len };
-}
-
-const SkillOverrideChange = std.meta.Child(@typeInfo(@TypeOf(app_mod.App.applySkillOverrides)).@"fn".params[1].type.?);
 
 /// Save what `/skills` changed, then say so as Claude Code does:
 /// `Updated 2 skill overrides`, or `No changes`.
-fn saveSkillOverrides(app: *app_mod.App, arena: std.mem.Allocator, dialog: *const dialogs.SkillsDialog) void {
+fn saveSkillOverrides(skills_host: skill_commands.Session, arena: std.mem.Allocator, dialog: *const dialogs.SkillsDialog) void {
     const th = session_theme.theme;
-    const chosen = dialog.changes(arena) catch {
+    const changes = dialog.changes(arena) catch {
         cmd_output.print("{s}Skill overrides not saved: out of memory{s}\n", .{ th.danger, th.reset });
         return;
-    };
-    const changes = arena.alloc(SkillOverrideChange, chosen.len) catch {
-        cmd_output.print("{s}Skill overrides not saved: out of memory{s}\n", .{ th.danger, th.reset });
-        return;
-    };
-    for (chosen, changes) |change, *kernel_change| kernel_change.* = .{
-        .name = change.name,
-        .state = std.meta.stringToEnum(@FieldType(SkillOverrideChange, "state"), @tagName(change.state)).?,
     };
     if (changes.len == 0) return printDismissed("No changes");
-    app.applySkillOverrides(changes) catch |err| {
+    skills_host.save(skills_host.ctx, arena, changes) catch |err| {
         const why: []const u8 = switch (err) {
             error.NoProjectRoot => "no project directory for .claude/settings.local.json",
             error.SettingsUnreadable => ".claude/settings.local.json could not be read",
@@ -3482,7 +3442,7 @@ fn handleLoginDialog(app: *app_mod.App, region: *render_region_mod.RenderRegion,
     };
     if (start_at) |index| dialog.startAt(index);
 
-    runDialog(dialogs.LoginDialog, &dialog, app);
+    runDialog(dialogs.LoginDialog, &dialog, app.allocator);
     if (dialog.takeDetached()) |login| parkLogin(login);
     switch (dialog.outcome) {
         .interrupted => cmd_output.print("Login interrupted\n", .{}),
@@ -3681,7 +3641,7 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
     } else {
         dialog.start(.{ .open_browser = open_browser, .device_code = device_code });
     }
-    runDialog(dialogs.MetaskSignInDialog, &dialog, app);
+    runDialog(dialogs.MetaskSignInDialog, &dialog, app.allocator);
     if (dialog.outcome != .chosen) {
         cmd_output.print("Login interrupted · nothing was changed\n", .{});
         return;
