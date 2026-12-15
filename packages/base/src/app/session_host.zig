@@ -30,10 +30,14 @@ pub const Interaction = struct {
     routes: @import("model_routes.zig").Session,
     settings: *const fn (*anyopaque) Settings,
     turn: *const fn (*anyopaque, @import("../util/permission_mode.zig").PermissionMode) inputs.Turn,
+    status: *const fn (*anyopaque) @import("config_reports.zig").Status,
+    write_notice: *const fn (*anyopaque, Notice, *std.Io.Writer) anyerror!void,
     permission_report: *const fn (*anyopaque, std.mem.Allocator) error{OutOfMemory}!PermissionReport,
     cancel: *const fn (*anyopaque) void,
     background: *const fn (*anyopaque) void,
     select_directory: *const fn (*anyopaque, []const u8) error{OutOfMemory}!void,
+
+    pub const Notice = enum { first_start, unbound };
 
     pub const Settings = struct {
         cwd: ?[]const u8,

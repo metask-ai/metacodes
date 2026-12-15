@@ -32,11 +32,25 @@ pub fn interaction(app: *App) host.Interaction {
         .routes = app.modelRoutes(),
         .settings = settings,
         .turn = turn,
+        .status = status,
+        .write_notice = writeNotice,
         .permission_report = root.PermissionPolicy.reportPermissions,
         .cancel = cancel,
         .background = background,
         .select_directory = selectDirectory,
     };
+}
+
+fn status(ctx: *anyopaque) @import("metacodes-base").app.config_reports.Status {
+    return session(ctx).statusReport();
+}
+
+fn writeNotice(ctx: *anyopaque, notice: host.Interaction.Notice, w: *std.Io.Writer) !void {
+    const app = session(ctx);
+    switch (notice) {
+        .first_start => if (app.startsUnconfigured()) try app.writeFirstStartNotice(w),
+        .unbound => try app.writeUnboundReminder(w),
+    }
 }
 
 fn settings(ctx: *anyopaque) host.Interaction.Settings {

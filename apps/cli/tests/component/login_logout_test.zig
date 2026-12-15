@@ -485,7 +485,7 @@ test "/logout: a preset alone in .env is used with its provider's key from the s
         try testing.expectEqual(.environment, done.session.switched.origin);
         var status: std.Io.Writer.Allocating = .init(testing.allocator);
         defer status.deinit();
-        try app.writeStatus(&status.writer);
+        try cc.repl_loop.writeRouteStatus(&status.writer, app.statusReport(), .{ .estimated_tokens = 37, .window_tokens = 100 });
         try expectContains(status.written(), "  Model:       b-model\n");
         try expectContains(status.written(), "  Provider:    Prov B\n");
         try expectContains(status.written(), " · openai_chat\n");
@@ -493,6 +493,7 @@ test "/logout: a preset alone in .env is used with its provider's key from the s
         try expectContains(status.written(), "  Credential:  from shell\n");
         try expectContains(status.written(), "  Reasoning:   high\n");
         try expectContains(status.written(), "  Context:     about ");
+        try expectContains(status.written(), "  Context:     about 37 of 100 tokens (37%)\n");
         app.conversation.setUsageAnchor(1000);
         try testing.expectEqual(@as(usize, 1000), app.contextTokens());
         try app.conversation.appendText(.assistant, "x" ** 400);
@@ -525,7 +526,7 @@ test "/logout: a preset alone in .env is used with its provider's key from the s
     try testing.expect(app.unbound().? == .signed_out);
     var status: std.Io.Writer.Allocating = .init(testing.allocator);
     defer status.deinit();
-    try app.writeStatus(&status.writer);
+    try cc.repl_loop.writeRouteStatus(&status.writer, app.statusReport(), .{ .estimated_tokens = 37, .window_tokens = 100 });
     try testing.expectEqualStrings("Status\n  Model:       not set — /login, or configure .env\n", status.written());
     try testing.expectEqual(@as(usize, 0), relay.requestCount());
     try testing.expectEqual(@as(usize, 1), preset_relay.requestCount());
