@@ -1,13 +1,8 @@
 //! `/model` command helpers.
-//!
-//! This module keeps model grouping/capability logic pure enough to test. The
-//! REPL layer is responsible for rendering and mutating App state.
 
 const std = @import("std");
 const model_name = @import("metacodes-base").api.model_name;
 const models = @import("metacodes-base").app.session_models;
-
-pub const Capability = enum { web_search, server_tool, extended_thinking, prompt_cache, structured_output };
 
 pub const unavailable_reason = "model not available for current provider";
 
@@ -45,25 +40,6 @@ pub fn groupForModel(model: []const u8) []const u8 {
     if (model_name.startsWithIgnoreCase(model, "gemini")) return "gemini";
     if (model_name.startsWithIgnoreCase(model, "claude-")) return "claude";
     return "other";
-}
-
-pub fn supports(app: anytype, model: []const u8, cap: Capability) bool {
-    return switch (app.config.provider_kind) {
-        .anthropic => clientSupports(&app.api_client, model, cap),
-        .openai => clientSupports(&app.openai_client.?, model, cap),
-        .gemini => clientSupports(&app.gemini_client.?, model, cap),
-        .bedrock => clientSupports(&app.bedrock_client.?, model, cap),
-    };
-}
-
-fn clientSupports(client: anytype, model: []const u8, cap: Capability) bool {
-    return switch (cap) {
-        .web_search => client.supportsForModel(.web_search, model),
-        .server_tool => client.supportsForModel(.server_tool, model),
-        .extended_thinking => client.supportsForModel(.extended_thinking, model),
-        .prompt_cache => client.supportsForModel(.prompt_cache, model),
-        .structured_output => client.supportsForModel(.structured_output, model),
-    };
 }
 
 test "parseQuery takes help and a model to use, and no list, group or capability selector" {

@@ -61,7 +61,7 @@ test "the input box keeps its row while thinking folds, a tool card finishes and
     t.region.emitScrollback("welcome\n");
     t.region.beginInput(.builtin);
     t.region.setInput("", 0);
-    t.region.render(cc.repl_picker_host.accountMenu(app));
+    t.region.render(app.accountCatalog());
     const idle = try promptRow(t);
 
     t.region.endInput();
@@ -87,7 +87,7 @@ test "the input box keeps its row while thinking folds, a tool card finishes and
     t.region.leaveGenerating();
     t.region.beginInput(.builtin);
     t.region.setInput("", 0);
-    t.region.render(cc.repl_picker_host.accountMenu(app));
+    t.region.render(app.accountCatalog());
     _ = try expectHeld(t, finished, "reply ended");
 }
 
@@ -137,7 +137,7 @@ fn foldedReply(t: *harness.Term) !usize {
 fn drawInputBox(t: *harness.Term, app: *harness.App) void {
     t.region.beginInput(.builtin);
     t.region.setInput("", 0);
-    t.region.render(cc.repl_picker_host.accountMenu(app));
+    t.region.render(app.accountCatalog());
 }
 
 test "command output printed outside the renderer fills the blank rows before it moves the box" {

@@ -42,8 +42,8 @@ pub const AppFixture = struct {
     guards: [3]EnvGuard,
     app: *App,
 
-    pub fn menu(self: *const AppFixture) cc.repl_picker_host.AccountMenu {
-        return cc.repl_picker_host.accountMenu(self.app);
+    pub fn menu(self: *const AppFixture) @import("metacodes-base").app.account_catalog.Source {
+        return self.app.accountCatalog();
     }
 
     pub fn create(gpa: std.mem.Allocator) !*AppFixture {
