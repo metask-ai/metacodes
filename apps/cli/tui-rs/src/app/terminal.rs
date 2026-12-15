@@ -196,6 +196,12 @@ pub fn copied(state: &mut UiState, notice: Option<CopyNotice>) -> Vec<Effect> {
 
 pub fn edited(state: &mut UiState, target: EditTarget, outcome: EditOutcome) -> Vec<Effect> {
     state.clear_kept_selection();
+    let ran = !matches!(outcome, EditOutcome::NoEditor);
+    let kept = if matches!(target, EditTarget::Note) {
+        "note"
+    } else {
+        "draft"
+    };
     match (target, outcome) {
         (EditTarget::Draft, EditOutcome::Text(text)) => {
             state.composer.set_text(&text);
@@ -227,9 +233,22 @@ pub fn edited(state: &mut UiState, target: EditTarget, outcome: EditOutcome) -> 
                 path.display()
             ));
         }
+        (EditTarget::Draft | EditTarget::Note, EditOutcome::NoEditor) => {
+            state.push_result("$VISUAL/$EDITOR not set; set one to edit with Ctrl+G");
+        }
+        (EditTarget::Draft | EditTarget::Note, EditOutcome::Status(rc)) => {
+            state.push_result(&format!("editor exited non-zero (rc={rc}); {kept} kept"));
+        }
+        (EditTarget::Draft | EditTarget::Note, EditOutcome::Failed) => {
+            state.push_result(&format!("could not run the editor; {kept} kept"));
+        }
         (_, _) => {}
     }
-    vec![Effect::ClearAndRedraw]
+    if ran {
+        vec![Effect::ClearAndRedraw]
+    } else {
+        vec![Effect::Redraw]
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -413,13 +432,16 @@ fn edit_buffer(editor: &str, text: &str) -> EditOutcome {
     if write_private(&path, text).is_err() {
         return EditOutcome::Failed;
     }
-    let command = format!("{editor} \"{}\"", path.display());
-    if shell(&command).is_none() {
-        let _ = std::fs::remove_file(&path);
-        return EditOutcome::Failed;
-    }
+    let command = format!("{editor} {}", quote_path(&path.display().to_string()));
+    let status = shell(&command);
     let read = std::fs::read(&path);
     let _ = std::fs::remove_file(&path);
+    let Some(status) = status else {
+        return EditOutcome::Failed;
+    };
+    if !status.success() {
+        return EditOutcome::Status(status_code(status));
+    }
     match read {
         Ok(bytes) => {
             let mut text = String::from_utf8_lossy(&bytes).into_owned();

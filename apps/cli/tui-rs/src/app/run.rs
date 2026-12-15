@@ -838,13 +838,20 @@ pub fn finish_terminal_job<K: Kernel>(
     kernel: &mut K,
     pending: &mut Pending,
 ) {
+    let editor_ran = !matches!(
+        event,
+        Some(Event::Edited {
+            outcome: super::terminal::EditOutcome::NoEditor,
+            ..
+        })
+    );
     if let Some(event) = event {
         let fx = dispatch(state, event, Instant::now());
         apply_all(state, fx, kernel, pending);
     }
     pending.dirty = true;
     pending.urgent = true;
-    if job_needs_clear(job) {
+    if job_needs_clear(job) && editor_ran {
         pending.clear = true;
     }
 }
@@ -992,7 +999,7 @@ fn apply<K: Kernel>(
         }
         Effect::RefreshOffers => return Some(Event::OffersAsked(kernel.refresh_offers())),
         Effect::KillBackground => {
-            return Some(Event::BackgroundKilled(kernel.kill_background_shells()));
+            return Some(Event::BackgroundKilled(kernel.kill_background_jobs()));
         }
         Effect::KernelAdvance => {
             kernel.debug_advance();

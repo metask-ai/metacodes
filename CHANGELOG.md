@@ -191,6 +191,34 @@ status, compatibility boundaries, and entry points are defined by
   incompatible ([doc/AGENTCORE_BINARY_ABI.md](doc/AGENTCORE_BINARY_ABI.md#a-rejected-image),
   #1453).
 
+- **The Rust TUI's composer keys and hints do what they say:** a collapsed
+  paste no longer shows a "paste again to expand" hint that did nothing, so the
+  permission mode stays in the footer; `?` typed in shell mode is text, not the
+  shortcut panel; Ctrl+R closes the shortcut panel first and a second Ctrl+R
+  steps to older history matches; Ctrl+Y clears the "Ctrl+Y to paste deleted
+  text" hint; PageUp and PageDown while the `/` or `@` menu is open no longer
+  scroll the conversation behind it (they do nothing there); the help page
+  names `pgup / pgdn to scroll conversation` and `/transcript`; the Ask note
+  hint reads `ctrl+g to edit in $EDITOR`.
+- **Ctrl+G in the Rust TUI names a missing editor and keeps the draft when the
+  editor fails:** with neither `$VISUAL` nor `$EDITOR` set, the draft or note
+  says `$VISUAL/$EDITOR not set` and the screen is not cleared; an editor that
+  exits non-zero (for example vim `:cq`) leaves the draft or note as it was;
+  the draft's temporary file path is shell-quoted, so a temp directory with
+  spaces or special characters works.
+- **The transcript viewer is `/transcript` only in the Rust TUI:** Ctrl+X Ctrl+O
+  is gone, Ctrl+O no longer closes the viewer (q and Esc do), and the viewer's
+  footer and the fold hint name `/transcript`.
+- **Ctrl+X Ctrl+K stops background agents as well as background shells in the
+  Rust TUI:** the count in `[killed N background task(s)]` includes both; the
+  agent list hint says "stop all background tasks", and pressing Ctrl+X shows
+  `ctrl+k to stop all background tasks` in the footer until the next key.
+- **The "new content below" banner in the Rust TUI no longer says
+  `(Ctrl+End to jump)`:** Ctrl+End itself is unchanged.
+- **Ctrl+Alt+H no longer deletes a word in the Rust TUI composer:** on Windows
+  an AltGr+H keystroke used to delete the previous word; it now types `h`.
+  Ctrl+W and Alt+Backspace still delete a word.
+
 ## 0.18.1 — 2026-12-10
 
 A bug-fix release, with a few small additions. On Windows the default

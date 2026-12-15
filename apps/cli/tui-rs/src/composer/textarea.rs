@@ -336,24 +336,7 @@ impl TextArea {
                 modifiers: KeyModifiers::NONE | KeyModifiers::SHIFT,
                 ..
             } => self.insert_str(&c.to_string()),
-            KeyEvent {
-                code: KeyCode::Char('j' | 'm'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            }
-            | KeyEvent {
-                code: KeyCode::Enter,
-                ..
-            } => self.insert_str("\n"),
-            KeyEvent {
-                code: KeyCode::Char('h'),
-                modifiers,
-                ..
-            } if modifiers == (KeyModifiers::CONTROL | KeyModifiers::ALT) => {
-                self.delete_backward_word()
-            },
-            // Windows AltGr generates ALT|CONTROL; treat as a plain character input unless
-            // we match a specific Control+Alt binding above.
+            // Windows AltGr generates ALT|CONTROL; treat as a plain character input.
             KeyEvent {
                 code: KeyCode::Char(c),
                 modifiers,
@@ -1811,18 +1794,18 @@ mod tests {
     }
 
     #[test]
-    fn delete_backward_word_alt_keys() {
-        // Test the custom Alt+Ctrl+h binding
+    fn ctrl_alt_h_does_not_delete_a_word() {
         let mut t = ta_with("hello world");
-        t.set_cursor(t.text().len()); // cursor at the end
+        t.set_cursor(t.text().len());
         t.input(KeyEvent::new(
             KeyCode::Char('h'),
             KeyModifiers::CONTROL | KeyModifiers::ALT,
         ));
-        assert_eq!(t.text(), "hello ");
-        assert_eq!(t.cursor(), 6);
+        assert!(t.text().starts_with("hello world"), "{:?}", t.text());
+    }
 
-        // Test the standard Alt+Backspace binding
+    #[test]
+    fn delete_backward_word_alt_keys() {
         let mut t = ta_with("hello world");
         t.set_cursor(t.text().len()); // cursor at the end
         t.input(KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT));

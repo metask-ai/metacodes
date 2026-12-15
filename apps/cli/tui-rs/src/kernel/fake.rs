@@ -1052,7 +1052,7 @@ impl Kernel for FakeKernel {
         Ok(())
     }
 
-    fn kill_background_shells(&mut self) -> Result<usize, String> {
+    fn kill_background_jobs(&mut self) -> Result<usize, String> {
         Ok(std::mem::take(&mut self.background_shells))
     }
 

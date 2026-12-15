@@ -362,7 +362,7 @@ says that OpenRouter's model list is still downloading (how much has come)
 or why it did not come (`Ctrl+R` downloads it again) and the list fills in
 when it comes, and closing without a
 choice prints `kept <model>` (transcript
-viewing moved to `Ctrl+X Ctrl+O`, also `/transcript`); with a Metask sign-in
+viewing is `/transcript`); with a Metask sign-in
 stored, `metacodes-tui` lists Metask's models only as the sign-in's gateway
 listed them in this run (at the sign-in, or when the picker asks: the first
 one of a run does, and a later one once the answer is a minute old): until
@@ -1070,7 +1070,7 @@ its conversation, goal and model route restored, and appends to the same
 transcript. Under the banner, the REPL writes the conversation back as its
 turns were shown live (`apps/cli/src/repl/replay.zig`: prompts, replies and tool cards
 through the live rendering paths; at most the last 200 messages, opening at a
-typed prompt, after a dim count of the rest; Ctrl+X Ctrl+O shows all of it). What the
+typed prompt, after a dim count of the rest; `/transcript` shows all of it). What the
 live view never showed stays out: messages the runtime wrote itself
 (`Message.origin = host`, recorded as `"origin":"host"` in `transcript.jsonl`;
 a record without the key is the user's or the model's) and text blocks that
