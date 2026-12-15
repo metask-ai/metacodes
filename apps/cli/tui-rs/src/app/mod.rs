@@ -522,16 +522,11 @@ pub struct UiState {
     pub copied: Option<crate::term::clipboard::CopyNotice>,
     pub pending_mode: Option<String>,
     pub mcp: mcp::Watch,
-    pub draws: std::cell::Cell<u64>,
-    pub forget_armed: Option<u64>,
+    pub forget_fill: Option<(Instant, String)>,
     pub session_pastes: Vec<usize>,
 }
 
 impl UiState {
-    pub fn note_draw(&self) {
-        self.draws.set(self.draws.get() + 1);
-    }
-
     pub fn new(info: SessionInfo, width: u16, height: u16) -> Self {
         let mut state = Self {
             transcript: Transcript::new(),
@@ -639,8 +634,7 @@ impl UiState {
             copied: None,
             pending_mode: None,
             mcp: mcp::Watch::default(),
-            draws: std::cell::Cell::new(0),
-            forget_armed: None,
+            forget_fill: None,
             session_pastes: Vec::new(),
         };
         state.push_banner();
@@ -2364,7 +2358,27 @@ pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
     state.transcript.scroll_to_bottom();
 }
 
+const FORGET_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn forget_blocked(state: &mut UiState, text: &str) -> bool {
+    let Some((filled_at, armed)) = state.forget_fill.clone() else {
+        return false;
+    };
+    if armed != text {
+        return false;
+    }
+    if state.clock.saturating_duration_since(filled_at) < FORGET_DELAY {
+        return true;
+    }
+    state.forget_fill = None;
+    false
+}
+
 pub fn submit(state: &mut UiState, text: String) -> Vec<Effect> {
+    if forget_blocked(state, &text) {
+        state.set_draft(&text);
+        return vec![Effect::Redraw];
+    }
     let mut answered = Vec::new();
     if feedback::active(state) && !state.is_generating() {
         match feedback::answer(state, &text) {
@@ -3447,29 +3461,30 @@ fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
             KeyCode::Down => state.menu_sel = (sel + 1) % n,
             KeyCode::Up => state.menu_sel = if sel == 0 { n - 1 } else { sel - 1 },
             KeyCode::Tab => {
-                state.set_draft(&complete::slash_line(&slash[sel]));
+                let row = slash[sel];
+                let text = complete::slash_line(&row);
+                state.set_draft(&text);
+                if row.arg_of == login::FORGET_PARENT {
+                    state.forget_fill = Some((state.clock, text));
+                }
                 state.menu_sel = 0;
             }
             KeyCode::Enter => {
                 let cmd = slash[sel];
                 state.menu_sel = 0;
                 let forget = cmd.arg_of == login::FORGET_PARENT;
-                let drawn_since_fill = state
-                    .forget_armed
-                    .is_some_and(|armed| armed < state.draws.get());
-                let ready = forget
-                    && drawn_since_fill
-                    && state.composer.text() == cmd.name
-                    && key.kind != KeyEventKind::Repeat;
-                if cmd.requires_args() || (forget && !ready) {
-                    state.set_draft(&complete::slash_line(&cmd));
+                if forget && key.kind == KeyEventKind::Repeat {
+                    return Some(vec![Effect::Redraw]);
+                }
+                if cmd.requires_args() || (forget && state.composer.text() != cmd.name) {
+                    let text = complete::slash_line(&cmd);
+                    state.set_draft(&text);
                     if forget {
-                        state.forget_armed = Some(state.draws.get());
+                        state.forget_fill = Some((state.clock, text));
                     }
                 } else {
                     state.set_draft("");
                     state.history_pos = None;
-                    state.forget_armed = None;
                     return Some(submit(state, cmd.name.to_string()));
                 }
             }

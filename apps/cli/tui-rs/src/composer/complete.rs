@@ -159,6 +159,14 @@ pub fn slash_line(cmd: &SlashCmd) -> String {
 }
 
 pub fn token_start(upto: &str) -> usize {
+    token_start_in(upto, false)
+}
+
+fn shell_token_start(upto: &str) -> usize {
+    token_start_in(upto, true)
+}
+
+fn token_start_in(upto: &str, word_quote: bool) -> usize {
     let mut start = 0;
     let mut in_quote = false;
     for (i, c) in upto.char_indices() {
@@ -169,7 +177,9 @@ pub fn token_start(upto: &str) -> usize {
             in_quote = c != '"';
         } else if c == ' ' || c == '\t' {
             start = i + c.len_utf8();
-        } else if c == '"' && (i == start || (i == start + 1 && upto[start..].starts_with('@'))) {
+        } else if c == '"'
+            && ((word_quote && i == start) || (i == start + 1 && upto[start..].starts_with('@')))
+        {
             in_quote = true;
         }
     }
@@ -285,7 +295,7 @@ fn path_candidates(cwd: &Path, raw: &str, path_start: usize) -> Completion {
 pub fn shell_path_candidates(line: &str, cursor: usize, cwd: &Path) -> Completion {
     let cursor = cursor.min(line.len());
     let upto = &line[..cursor];
-    let tok_start = token_start(upto);
+    let tok_start = shell_token_start(upto);
     let token = &upto[tok_start..];
     if token.is_empty() {
         return Completion {

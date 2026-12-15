@@ -131,24 +131,6 @@ fn a_second_enter_in_the_same_batch_does_not_run_a_logout_row() {
 }
 
 #[test]
-fn a_repeated_enter_does_not_run_a_logout_row_even_after_a_draw() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut d = logout_row_filled(dir.path());
-    d.state.note_draw();
-    press_repeat(&mut d.state, KeyCode::Enter);
-    assert_eq!(d.state.composer.text(), "/logout openrouter");
-}
-
-#[test]
-fn an_enter_after_a_draw_runs_the_logout_row() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut d = logout_row_filled(dir.path());
-    d.state.note_draw();
-    tap(&mut d.state, KeyCode::Enter);
-    assert_eq!(d.state.composer.text(), "");
-}
-
-#[test]
 fn at_completion_of_a_file_then_enter_sends_instead_of_repeating() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("alpha.txt"), "a").unwrap();
@@ -605,4 +587,87 @@ fn expand_does_not_swallow_text_when_the_closing_bracket_is_gone() {
     let input = "[Pasted text #1 +0 lines tail";
     let out = metacodes_tui::composer::paste::expand(Some(root.path()), input, &[1]);
     assert_eq!(out, input);
+}
+
+#[test]
+fn an_enter_right_after_a_redraw_does_not_run_a_logout_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = logout_row_filled(dir.path());
+    let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    term.draw(|frame| metacodes_tui::view::render(&d.state, frame))
+        .unwrap();
+    tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(d.state.composer.text(), "/logout openrouter");
+}
+
+#[test]
+fn an_enter_after_escape_does_not_run_a_logout_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = logout_row_filled(dir.path());
+    tap(&mut d.state, KeyCode::Esc);
+    tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(d.state.composer.text(), "/logout openrouter");
+}
+
+#[test]
+fn ctrl_m_does_not_run_a_logout_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = logout_row_filled(dir.path());
+    press(&mut d.state, KeyCode::Char('m'), KeyModifiers::CONTROL);
+    assert_eq!(d.state.composer.text(), "/logout openrouter");
+}
+
+#[test]
+fn an_enter_after_the_delay_runs_the_logout_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = logout_row_filled(dir.path());
+    d.state.clock += Duration::from_secs(2);
+    tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
+fn a_repeated_enter_never_runs_a_logout_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = logout_row_filled(dir.path());
+    d.state.clock += Duration::from_secs(2);
+    press_repeat(&mut d.state, KeyCode::Enter);
+    assert_eq!(d.state.composer.text(), "/logout openrouter");
+}
+
+#[test]
+fn a_logout_row_typed_out_in_full_runs_on_enter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    d.state.slash_rows = vec![row("/logout openrouter", "/logout")];
+    type_str(&mut d.state, "/logout openrouter");
+    tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
+fn a_quote_in_prose_does_not_hide_an_at_mention() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("alpha.txt"), "a").unwrap();
+    let mut d = driver(dir.path());
+    type_str(&mut d.state, "say \"see @al");
+    assert_eq!(d.state.at_menu(), vec!["alpha.txt".to_string()]);
+}
+
+#[test]
+fn a_closed_quote_before_an_at_mention_keeps_the_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("alpha.txt"), "a").unwrap();
+    let mut d = driver(dir.path());
+    type_str(&mut d.state, "\"hello\" @al");
+    assert_eq!(d.state.at_menu(), vec!["alpha.txt".to_string()]);
+}
+
+#[test]
+fn an_unclosed_quote_mid_sentence_keeps_the_at_menu() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("alpha.txt"), "a").unwrap();
+    let mut d = driver(dir.path());
+    type_str(&mut d.state, "she said \"x @al");
+    assert_eq!(d.state.at_menu(), vec!["alpha.txt".to_string()]);
 }
