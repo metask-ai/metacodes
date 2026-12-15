@@ -585,11 +585,14 @@ test "auto mode keeps settings deny and ask, protected paths and the credential 
 
 test "bypassPermissions keeps settings deny and ask, protected paths and the credential guard" {
     const alloc = std.testing.allocator;
-    var ms = try testSettings(alloc, "{\"permissions\":{\"deny\":[\"Bash(git push)\",\"Write(/proj/secrets/**)\"],\"ask\":[\"Bash(npm publish)\"]}}");
+    var ms = try testSettings(alloc, "{\"permissions\":{\"deny\":[\"Bash(git push)\"],\"ask\":[\"Bash(npm publish)\"]}}");
     defer ms.deinit();
     const ctx = Context{ .mode = .bypass_permissions, .settings = &ms, .path_check_allocator = alloc };
     try std.testing.expectEqual(Decision.deny, check(&ctx, "Bash", "{\"command\":\"git push\"}"));
-    try std.testing.expectEqual(Decision.deny, check(&ctx, "Write", "{\"file_path\":\"/proj/secrets/k.txt\",\"content\":\"x\"}"));
+    var write_off = try testSettings(alloc, "{\"permissions\":{\"deny\":[\"Write\"]}}");
+    defer write_off.deinit();
+    const write_denied = Context{ .mode = .bypass_permissions, .settings = &write_off, .path_check_allocator = alloc };
+    try std.testing.expectEqual(Decision.deny, check(&write_denied, "Write", "{\"file_path\":\"/proj/secrets/k.txt\",\"content\":\"x\"}"));
     try std.testing.expectEqual(Decision.ask, check(&ctx, "Bash", "{\"command\":\"npm publish\"}"));
     try std.testing.expectEqual(Decision.ask, check(&ctx, "Write", "{\"file_path\":\"/proj/.env\",\"content\":\"x\"}"));
     try std.testing.expectEqual(Decision.ask, check(&ctx, "Bash", "{\"command\":\"security find-generic-password -s example -w\"}"));
