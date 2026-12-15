@@ -47,6 +47,7 @@ const tui_term_root = @import("tui/term.zig");
 const color_probe = @import("tui/color_probe.zig");
 const tui_theme = @import("tui/theme.zig");
 const session_theme = @import("tui/session_theme.zig");
+const provider_commands = @import("metacodes-base").app.provider_commands;
 const providers_cli = @import("../app/providers_cli.zig");
 const splash_player = @import("tui/splash_player.zig");
 const util_fs = @import("metacodes-base").util.fs;
@@ -698,7 +699,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 // issue #16:`/providers` 列出当前所有路由;`/providers refresh` 重新拉取
                 // 配置里声明的 provider catalog(失败保留旧 catalog——陈旧目录远好过空目录)。
                 .providers => {
-                    handleProviders(app, command.args);
+                    handleProviders(interaction.providers, command.args);
                     continue;
                 },
                 // issue #16:`/alias` 是本地路由别名。pinned 跨 catalog 刷新恒指同一条路由;
@@ -4036,42 +4037,48 @@ fn waitForLogin(gpa: std.mem.Allocator, login: kernel_auth.Login) !sign_in.Polle
     }
 }
 
-pub fn removeFromSession(app: *app_mod.App, id: []const u8) !providers_cli.Removal {
-    var arena = std.heap.ArenaAllocator.init(app.allocator);
-    defer arena.deinit();
-    const settings = try app.providerSettings(id);
-    var removed = try providers_cli.removeDefinition(arena.allocator(), id) orelse {
-        try settings.change(.remove);
-        return .{ .settings = true, .in_use = settings.in_use };
-    };
-    try settings.applyRemoval(removed.config_revision, removed.default_forgotten);
-    removed.in_use = settings.in_use;
-    return removed;
+pub fn removeFromSession(providers: provider_commands.Session, id: []const u8) !provider_commands.Removal {
+    return providers.remove(providers.ctx, id, providers_cli.removeDefinition);
 }
 
-fn setProviderEnabled(app: *app_mod.App, name: []const u8, enabled: bool) !bool {
-    const settings = try app.providerSettings(name);
-    try settings.change(if (enabled) .enable else .disable);
-    return settings.in_use;
+fn downloadingOpenRouter() void {
+    cmd_output.print("{s}Downloading OpenRouter's model list…{s}\n", .{ session_theme.theme.dim, session_theme.theme.reset });
 }
 
-fn handleProviders(app: *app_mod.App, rest: []const u8) void {
+fn printProviderRoute(route: provider_commands.Route) void {
+    cmd_output.print("{s} {s}/{s} [{s}] {s}", .{
+        if (route.is_current) "*" else " ",
+        route.provider,
+        route.channel,
+        route.protocol,
+        route.model,
+    });
+    if (route.account) |ref| cmd_output.print(" account={s}", .{ref});
+    if (route.context_window) |window| {
+        cmd_output.print(" ctx={d}", .{window});
+    } else {
+        cmd_output.print(" ctx=?", .{});
+    }
+    if (!route.priced) cmd_output.print(" price=?", .{});
+    cmd_output.print("\n", .{});
+}
+
+fn handleProviders(providers: provider_commands.Session, rest: []const u8) void {
     if (std.mem.eql(u8, rest, "refresh")) {
-        if (app.hasOpenRouterKey()) cmd_output.print("{s}Downloading OpenRouter's model list…{s}\n", .{ session_theme.theme.dim, session_theme.theme.reset });
-        const refreshed = app.refreshProviderCatalogs() catch |err| {
+        const refreshed = providers.refresh(providers.ctx, downloadingOpenRouter) catch |err| {
             cmd_output.print("\x1b[31mcatalog refresh failed: {s}\x1b[0m\n", .{@errorName(err)});
             return;
         };
-        if (app.last_catalog_refresh_error) |why| {
+        if (refreshed.last_error) |why| {
             // A per-catalog failure does not abort the others, so it has to be
             // reported here or it disappears entirely.
             cmd_output.print(
                 "\x1b[33mone or more catalogs did not refresh ({s}); the previous " ++
                     "catalog is still in use\x1b[0m\n",
-                .{why},
+                .{@errorName(why)},
             );
         }
-        if (refreshed == 0) {
+        if (refreshed.count == 0) {
             cmd_output.print(
                 "No provider catalogs are configured. Add `provider_catalogs` to " ++
                     "<state root>/config.json with a models_url (or models_file).\n",
@@ -4079,7 +4086,7 @@ fn handleProviders(app: *app_mod.App, rest: []const u8) void {
             );
             return;
         }
-        cmd_output.print("Refreshed {d} provider catalog(s).\n", .{refreshed});
+        cmd_output.print("Refreshed {d} provider catalog(s).\n", .{refreshed.count});
         return;
     }
     if (rest.len != 0) {
@@ -4089,13 +4096,13 @@ fn handleProviders(app: *app_mod.App, rest: []const u8) void {
             cmd_output.print("usage: /providers [refresh | enable <id> | disable <id> | remove <id>]\n", .{});
             return;
         };
-        if (!app_mod.App.validProviderId(target)) {
+        if (!providers.valid_id(target)) {
             cmd_output.print("\x1b[31minvalid provider id '{s}'\x1b[0m\n", .{target});
             return;
         }
         if (std.mem.eql(u8, verb, "enable") or std.mem.eql(u8, verb, "disable")) {
             const enabled = std.mem.eql(u8, verb, "enable");
-            const in_use = setProviderEnabled(app, target, enabled) catch |err| {
+            const in_use = providers.set_enabled(providers.ctx, target, enabled) catch |err| {
                 cmd_output.print("\x1b[31mcould not update '{s}': {s}\x1b[0m\n", .{ target, @errorName(err) });
                 return;
             };
@@ -4115,7 +4122,7 @@ fn handleProviders(app: *app_mod.App, rest: []const u8) void {
             return;
         }
         if (std.mem.eql(u8, verb, "remove")) {
-            const removed = removeFromSession(app, target) catch |err| {
+            const removed = removeFromSession(providers, target) catch |err| {
                 cmd_output.print("\x1b[31mcould not remove '{s}': {s}\x1b[0m\n", .{ target, @errorName(err) });
                 return;
             };
@@ -4142,32 +4149,13 @@ fn handleProviders(app: *app_mod.App, rest: []const u8) void {
         return;
     }
 
-    var routes = app.liveModelRoutes(null) catch |err| {
+    const routes = providers.list(providers.ctx, printProviderRoute) catch |err| {
         cmd_output.print("\x1b[31mprovider control plane unavailable: {s}\x1b[0m\n", .{@errorName(err)});
         return;
     };
-    var total: usize = 0;
-    while (routes.next()) |route| {
-        total += 1;
-        cmd_output.print("{s} {s}/{s} [{s}] {s}", .{
-            if (route.is_current) "*" else " ",
-            route.provider,
-            route.channel,
-            route.protocol,
-            route.model,
-        });
-        if (route.account) |ref| cmd_output.print(" account={s}", .{ref});
-        if (route.context_window) |window| {
-            cmd_output.print(" ctx={d}", .{window});
-        } else {
-            cmd_output.print(" ctx=?", .{});
-        }
-        if (!route.priced) cmd_output.print(" price=?", .{});
-        cmd_output.print("\n", .{});
-    }
     cmd_output.print(
         "{d} route(s), catalog revision {d}. Ctrl+O or /model to choose one.\n",
-        .{ total, routes.revision },
+        .{ routes.total, routes.revision },
     );
 }
 

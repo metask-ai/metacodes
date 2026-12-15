@@ -1174,21 +1174,9 @@ fn suggestedKeyEnv(arena: std.mem.Allocator, id: []const u8) []const u8 {
     return out.items;
 }
 
-pub const Removal = struct {
-    in_use: bool = false,
-    config_revision: ?u64 = null,
-    definition: bool = false,
-    settings: bool = false,
-    default_forgotten: bool = false,
-    key: bool = false,
-    key_left: bool = false,
-    login: bool = false,
-    login_left: bool = false,
-};
+const provider_commands = @import("metacodes-base").app.provider_commands;
 
-pub const RemoveError = error{ NotConfigured, Rejected, ConfigUnavailable, RuntimeNotStarted, OutOfMemory, LockBusy, RevisionConflict, WriteFailed };
-
-pub fn removeDefinition(arena: std.mem.Allocator, id: []const u8) RemoveError!?Removal {
+pub fn removeDefinition(arena: std.mem.Allocator, id: []const u8) provider_commands.RemoveError!?provider_commands.Removal {
     return switch (answered(Removed, kernel_auth.call(arena, slots.removeCustom, .{ .provider = id, .require_definition = true }))) {
         .ok => |removed| .{
             .config_revision = removed.config_revision,
