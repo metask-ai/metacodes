@@ -1916,8 +1916,10 @@ not `false` (for example `"true"`, `1` or `null`) disables that mode.
 `disableBypassPermissionsMode: true` in any layer turns a `bypassPermissions`
 start into `default`, and Shift+Tab and `/mode` refuse it. `disableAutoMode`
 does the same to an `auto` start. An explicit `--permission bypassPermissions`
-or `--permission auto` under the matching disable starts in `default` too, with
-a startup notice that says why. The mode is chosen once, when the session
+or `--permission auto` under the matching disable starts in `default` too. The
+Rust TUI shows a startup notice that says why; the Zig runtime writes a warning
+to its log, which a default run does not show (the default log level is `err`;
+`--verbose` shows it). The mode is chosen once, when the session
 starts: a settings reload (for example `/add-dir` or a working-root change)
 keeps the mode in force. The AgentCore C ABI is unchanged:
 `permission_mode_code` 0 is still `default`, and an explicit `default` (from

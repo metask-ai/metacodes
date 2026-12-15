@@ -1047,6 +1047,38 @@ test "execute: protected path(.env)拦住 ApplyPatch(不再绕过细粒度权限
     try testing.expectEqualStrings("SECRET=1\n", kept);
 }
 
+test "execute: a deny rule on Write blocks ApplyPatch on a path no protected-path rule names" {
+    const a = testing.allocator;
+    const permission = @import("metacodes-guard").permission_root;
+    const settings_mod = @import("metacodes-guard").permission.settings;
+    var deny_write = try settings_mod.buildRuleSet(a, .{ .deny = &.{"Write"} }, .{});
+    defer deny_write.deinit();
+
+    var pb: [256]u8 = undefined;
+    const fpath = tt.path(&pb, "notes.txt");
+    defer pfs.unlinkPath(fpath.ptr) catch {};
+    {
+        const fd = pfs.open(fpath.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        try testing.expect(fd >= 0);
+        _ = pfs.write(fd, "ORIGINAL\n");
+        _ = pfs.close(fd);
+    }
+    const patch_body = try std.fmt.allocPrint(a, "*** Begin Patch\\n*** Update File: {s}\\n@@\\n-ORIGINAL\\n+CHANGED\\n*** End Patch\\n", .{fpath});
+    defer a.free(patch_body);
+    const args = try std.fmt.allocPrint(a, "{{\"patch\":\"{s}\"}}", .{patch_body});
+    defer a.free(args);
+
+    var pctx = permission.createContext(.default, a);
+    pctx.settings = &deny_write;
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = "/";
+    ctx.permission_ctx = &pctx;
+    try testing.expectError(error.PermissionDenied, execute(&ctx, args));
+    const now = try readWhole(a, fpath);
+    defer a.free(now);
+    try testing.expectEqualStrings("ORIGINAL\n", now);
+}
+
 test "execute: bypass gates ApplyPatch under both spellings: a deny rule and a protected path still block" {
     const a = testing.allocator;
     const permission = @import("metacodes-guard").permission_root;
