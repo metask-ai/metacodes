@@ -94,20 +94,35 @@ pub fn expand(state_root: Option<&Path>, input: &str) -> String {
     while let Some(at) = rest.find(MARKER) {
         out.push_str(&rest[..at]);
         let tail = &rest[at..];
-        let digits: String = tail[MARKER.len()..]
-            .chars()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        let Some(close) = tail.find(']') else {
-            out.push_str(tail);
-            return out;
-        };
-        match digits.parse().ok().and_then(|id| load(root, id)) {
-            Some(content) => out.push_str(&content),
-            None => out.push_str(&tail[..=close]),
+        match block(root, tail) {
+            Some((content, used)) => {
+                out.push_str(&content);
+                rest = &tail[used..];
+            }
+            None => {
+                out.push_str(MARKER);
+                rest = &tail[MARKER.len()..];
+            }
         }
-        rest = &tail[close + 1..];
     }
     out.push_str(rest);
     out
+}
+
+fn block(root: &Path, tail: &str) -> Option<(String, usize)> {
+    let body = tail.strip_prefix(MARKER)?;
+    let (id, after_id) = leading_number(body)?;
+    let (lines, after_lines) = leading_number(after_id.strip_prefix(" +")?)?;
+    let after_close = after_lines.strip_prefix(" lines]")?;
+    let content = load(root, id)?;
+    (count_lines(&content).saturating_sub(1) == lines)
+        .then(|| (content, tail.len() - after_close.len()))
+}
+
+fn leading_number(s: &str) -> Option<(usize, &str)> {
+    let end = s.bytes().take_while(u8::is_ascii_digit).count();
+    if end == 0 {
+        return None;
+    }
+    Some((s[..end].parse().ok()?, &s[end..]))
 }

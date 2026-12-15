@@ -510,11 +510,12 @@ pub fn menu_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
         return slash_menu_lines(&rows, state.menu_sel, width);
     }
     let at = state.at_menu();
-    at.iter()
-        .take(complete::AT_MENU_MAX_ROWS)
+    let (top, end) = complete::menu_window(at.len(), state.menu_sel, complete::AT_MENU_MAX_ROWS);
+    at[top..end]
+        .iter()
         .enumerate()
-        .map(|(i, cand)| {
-            let style = if i == state.menu_sel {
+        .map(|(offset, cand)| {
+            let style = if top + offset == state.menu_sel {
                 theme::accent()
             } else {
                 theme::dim()

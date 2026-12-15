@@ -46,10 +46,11 @@ impl SlashCmd {
 pub struct Completion {
     pub candidates: Vec<String>,
     pub replace_start: usize,
+    pub path: bool,
 }
 
 fn is_ws(c: char) -> bool {
-    c == ' ' || c == '\t'
+    matches!(c, ' ' | '\t' | '\n' | '\r')
 }
 
 pub fn slash_query(line: &str) -> Option<&str> {
@@ -156,7 +157,28 @@ pub fn slash_line(cmd: &SlashCmd) -> String {
 }
 
 pub fn token_start(upto: &str) -> usize {
-    upto.rfind(is_ws).map(|i| i + 1).unwrap_or(0)
+    let mut start = 0;
+    let mut escaped = false;
+    for (i, c) in upto.char_indices() {
+        if is_ws(c) && !(c == ' ' && escaped) {
+            start = i + c.len_utf8();
+        }
+        escaped = c == '\\' && !escaped;
+    }
+    start
+}
+
+pub fn path_insert(name: &str) -> String {
+    let escaped = name.replace(' ', "\\ ");
+    if name.ends_with('/') {
+        escaped
+    } else {
+        format!("{escaped} ")
+    }
+}
+
+pub fn path_prefix_insert(name: &str) -> String {
+    name.replace(' ', "\\ ")
 }
 
 pub fn at_menu_active(line: &str, cursor: usize) -> bool {
@@ -182,6 +204,7 @@ pub fn compute(line: &str, cursor: usize, cwd: &Path, preview: u64) -> Completio
         return Completion {
             candidates,
             replace_start: start,
+            path: false,
         };
     }
     let tok_start = token_start(upto);
@@ -190,6 +213,7 @@ pub fn compute(line: &str, cursor: usize, cwd: &Path, preview: u64) -> Completio
         return Completion {
             candidates: Vec::new(),
             replace_start: cursor,
+            path: false,
         };
     }
     if let Some(path) = token.strip_prefix('@') {
@@ -204,14 +228,16 @@ pub fn at_candidates(line: &str, cursor: usize, cwd: &Path, preview: u64) -> Com
 }
 
 fn path_candidates(cwd: &Path, token: &str, tok_start: usize) -> Completion {
-    let (dir, base, replace_start) = match token.rfind('/') {
+    let (raw_dir, raw_base, replace_start) = match token.rfind('/') {
         Some(s) => (&token[..=s], &token[s + 1..], tok_start + s + 1),
         None => ("./", token, tok_start),
     };
-    let dir_path = if Path::new(dir).is_absolute() {
-        Path::new(dir).to_path_buf()
+    let dir = raw_dir.replace("\\ ", " ");
+    let base = raw_base.replace("\\ ", " ");
+    let dir_path = if Path::new(&dir).is_absolute() {
+        Path::new(&dir).to_path_buf()
     } else {
-        cwd.join(dir)
+        cwd.join(&dir)
     };
     let mut candidates = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&dir_path) {
@@ -222,7 +248,7 @@ fn path_candidates(cwd: &Path, token: &str, tok_start: usize) -> Completion {
                 let is_dir = e.file_type().ok()?.is_dir();
                 Some((name, is_dir))
             })
-            .filter(|(name, _)| name.starts_with(base))
+            .filter(|(name, _)| name.starts_with(&base))
             .collect();
         names.sort();
         for (name, is_dir) in names.into_iter().take(PATH_CANDIDATES_MAX) {
@@ -232,7 +258,23 @@ fn path_candidates(cwd: &Path, token: &str, tok_start: usize) -> Completion {
     Completion {
         candidates,
         replace_start,
+        path: true,
     }
+}
+
+pub fn shell_path_candidates(line: &str, cursor: usize, cwd: &Path) -> Completion {
+    let cursor = cursor.min(line.len());
+    let upto = &line[..cursor];
+    let tok_start = token_start(upto);
+    let token = &upto[tok_start..];
+    if token.is_empty() {
+        return Completion {
+            candidates: Vec::new(),
+            replace_start: cursor,
+            path: true,
+        };
+    }
+    path_candidates(cwd, token, tok_start)
 }
 
 pub fn common_prefix(candidates: &[String]) -> &str {
