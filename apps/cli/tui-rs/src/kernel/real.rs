@@ -1329,10 +1329,12 @@ impl RealKernel {
         let workspace = cfg.workspace_root.display().to_string();
         let selected = cfg.selected();
         let tool_views: Vec<_> = selected.iter().map(|t| view(t)).collect();
-        let mode = sys::permission_mode_code(&cfg.permission_mode).ok_or(KernelError {
-            status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
-            detail: format!("unknown permission mode {}", cfg.permission_mode),
-        })?;
+        let mode =
+            sys::permission_mode_code(crate::app::reports::canonical_mode(&cfg.permission_mode))
+                .ok_or(KernelError {
+                    status: raw::METASK_AGENTCORE_STATUS_INVALID_ARGUMENT,
+                    detail: format!("unknown permission mode {}", cfg.permission_mode),
+                })?;
         let key = match &cfg.route {
             Some(route) => route.key.expose(),
             None if cfg.api_key.is_empty() => UNBOUND_KEY,
@@ -2046,7 +2048,10 @@ impl Kernel for RealKernel {
             model,
             model_line,
             cwd: self.config.workspace_root.display().to_string(),
-            permission_mode: self.config.permission_mode.clone(),
+            permission_mode: crate::app::reports::internal_mode(
+                crate::app::reports::canonical_mode(&self.config.permission_mode),
+            )
+            .to_string(),
             bypass_disabled: self.config.bypass_disabled,
             auto_disabled: self.config.auto_disabled,
             unbound,
@@ -2613,6 +2618,7 @@ impl Kernel for RealKernel {
     }
 
     fn set_permission_mode(&mut self, mode: &str) -> Result<(), String> {
+        let mode = crate::app::reports::canonical_mode(mode);
         let code = sys::permission_mode_code(mode)
             .ok_or_else(|| format!("unknown permission mode {mode}"))?;
         let call = self

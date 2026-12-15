@@ -445,7 +445,7 @@ fn run_kernel(args: Args, newline: Option<Newline>) -> ExitCode {
     )
     .with_cli(args.permissions.clone());
     let startup = places.startup(args.permission_mode.as_deref());
-    config.permission_mode = metacodes_tui::app::reports::internal_mode(startup.mode).to_string();
+    config.permission_mode = startup.mode.to_string();
     config.bypass_disabled = places.bypass_disabled();
     config.auto_disabled = places.auto_disabled();
     config.startup_notices = startup.notices;
