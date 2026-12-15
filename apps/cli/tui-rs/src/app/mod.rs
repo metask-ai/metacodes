@@ -1121,6 +1121,7 @@ fn settle_offers_first(state: &mut UiState, fx: Vec<Effect>) -> Vec<Effect> {
 fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect> {
     match event {
         Event::Key(key) => {
+            let key = crate::composer::normalize_key(key);
             let cleared = if key.kind != KeyEventKind::Release {
                 state.copied = None;
                 if key.code == KeyCode::Enter && key.modifiers.contains(KeyModifiers::SHIFT) {
@@ -1175,7 +1176,10 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                     _ => None,
                 };
                 let mut fx = settle_burst(state, now);
-                state.composer.handle_paste(stored.unwrap_or(text), now);
+                match stored {
+                    Some(placeholder) => state.composer.handle_placeholder(placeholder, now),
+                    None => state.composer.handle_paste(text, now),
+                }
                 state.menu_sel = 0;
                 fx.push(Effect::Redraw);
                 return fx;
@@ -2391,7 +2395,8 @@ fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
     }
     state.push_history(&text);
     state.paste_hint = false;
-    if let Some(command) = shell_command(&text) {
+    let expanded = paste::expand(state.state_root.as_deref(), &text);
+    if let Some(command) = shell_command(&expanded) {
         state.echo_user(&text);
         return vec![Effect::RunShell(command), Effect::RedrawNow];
     }
@@ -3232,6 +3237,8 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         KeyCode::Char('c') if ctrl => {
             if state.is_generating() {
                 state.set_draft("");
+                state.history_pos = None;
+                state.menu_dismissed = None;
                 state.press = None;
                 return vec![Effect::Abort, Effect::RedrawNow];
             }
@@ -3239,6 +3246,8 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
                 return vec![Effect::Quit];
             }
             state.set_draft("");
+            state.history_pos = None;
+            state.menu_dismissed = None;
             return vec![Effect::Redraw];
         }
         KeyCode::Char('d') if ctrl && state.draft_is_empty() && !state.is_generating() => {
@@ -3256,8 +3265,10 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
                 return feedback::cancel_by_key(state).unwrap_or_default();
             }
             if state.arm(PressKind::ClearInput) {
-                let draft = state.draft_text();
-                state.push_history(&draft);
+                if !state.composer.is_empty() {
+                    let draft = state.draft_text();
+                    state.push_history(&draft);
+                }
                 state.set_draft("");
             }
             return vec![Effect::Redraw];
@@ -3280,8 +3291,10 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
     if !ctrl && let Some(fx) = history_key(state, key) {
         return fx;
     }
-    if state.shell_mode && state.composer.is_empty() && key.code == KeyCode::Backspace {
-        state.shell_mode = false;
+    let erases_back = key.code == KeyCode::Backspace
+        || (key.code == KeyCode::Char('h') && key.modifiers == KeyModifiers::CONTROL);
+    if state.shell_mode && state.composer.is_empty() && erases_back {
+        state.leave_shell_mode();
         return vec![Effect::Redraw];
     }
     let before = state.composer.text().len();
@@ -3289,6 +3302,9 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         state.paste_hint = false;
     }
     let action = state.composer.handle_key(key, now);
+    if let Some(shell) = state.composer.take_mode_restored() {
+        state.shell_mode = shell;
+    }
     let after = state.composer.text().len();
     if after != before {
         state.menu_sel = 0;
@@ -3305,6 +3321,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
 fn submit_composed(state: &mut UiState, text: String) -> Vec<Effect> {
     state.history_pos = None;
     let text = if std::mem::take(&mut state.shell_mode) {
+        state.composer.set_shell_raw(false);
         format!("!{text}")
     } else {
         text
@@ -3318,7 +3335,7 @@ impl UiState {
     }
 
     pub fn slash_menu(&self) -> Vec<complete::SlashCmd> {
-        if !self.menus_visible() {
+        if !self.menus_visible() || self.shell_mode {
             return Vec::new();
         }
         let rows: Vec<complete::SlashCmd> = self
@@ -3334,7 +3351,7 @@ impl UiState {
     }
 
     pub fn at_menu(&self) -> Vec<String> {
-        if !self.menus_visible() || !self.slash_menu().is_empty() {
+        if !self.menus_visible() || self.shell_mode || !self.slash_menu().is_empty() {
             return Vec::new();
         }
         let text = self.composer.text();
@@ -3366,6 +3383,7 @@ impl UiState {
     pub fn set_draft(&mut self, text: &str) {
         self.shell_mode = false;
         self.composer.set_text(text);
+        self.composer.set_shell_raw(false);
         self.normalize_shell();
     }
 
@@ -3376,10 +3394,17 @@ impl UiState {
         if let Some(rest) = self.composer.text().strip_prefix('!') {
             let rest = rest.to_string();
             let cursor = self.composer.cursor().saturating_sub(1);
-            self.composer.set_text(&rest);
-            self.composer.set_cursor(cursor.min(rest.len()));
+            self.composer
+                .apply_draft(&rest, cursor.min(rest.len()), true);
             self.shell_mode = true;
         }
+    }
+
+    fn leave_shell_mode(&mut self) {
+        let text = self.composer.text().to_string();
+        let cursor = self.composer.cursor();
+        self.composer.apply_draft(&text, cursor, false);
+        self.shell_mode = false;
     }
 
     fn replace_draft(&mut self, start: usize, end: usize, with: &str) {
@@ -3389,8 +3414,8 @@ impl UiState {
         next.push_str(with);
         next.push_str(&text[end..]);
         let cursor = start + with.len();
-        self.composer.set_text(&next);
-        self.composer.set_cursor(cursor);
+        let shell = self.shell_mode;
+        self.composer.apply_draft(&next, cursor, shell);
     }
 }
 
@@ -3422,7 +3447,9 @@ fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
             KeyCode::Enter => {
                 let cmd = slash[sel];
                 state.menu_sel = 0;
-                if cmd.requires_args() {
+                let unseen =
+                    cmd.arg_of == login::FORGET_PARENT && state.composer.text() != cmd.name;
+                if cmd.requires_args() || unseen {
                     state.set_draft(&complete::slash_line(&cmd));
                 } else {
                     state.set_draft("");
@@ -3454,7 +3481,7 @@ fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
                     state.preview,
                 );
                 let start = found.replace_start.min(cursor);
-                state.replace_draft(start, cursor, &at[sel]);
+                state.replace_draft(start, cursor, &complete::path_insert(&at[sel]));
                 state.menu_sel = 0;
             }
             _ => return None,
@@ -3515,23 +3542,34 @@ fn search_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
 
 fn tab_complete(state: &mut UiState) {
     let cursor = state.composer.cursor();
-    let found = complete::compute(
-        state.composer.text(),
-        cursor,
-        std::path::Path::new(&state.info.cwd),
-        state.preview,
-    );
+    let cwd = std::path::Path::new(&state.info.cwd);
+    let found = if state.shell_mode {
+        complete::shell_path_candidates(state.composer.text(), cursor, cwd)
+    } else {
+        complete::compute(state.composer.text(), cursor, cwd, state.preview)
+    };
     if found.candidates.is_empty() {
         return;
     }
     let start = found.replace_start.min(cursor);
     if found.candidates.len() == 1 {
-        state.replace_draft(start, cursor, &found.candidates[0]);
+        let only = &found.candidates[0];
+        let with = if found.path {
+            complete::path_insert(only)
+        } else {
+            only.clone()
+        };
+        state.replace_draft(start, cursor, &with);
         return;
     }
     let prefix = complete::common_prefix(&found.candidates).to_string();
-    if prefix.len() > cursor - start {
-        state.replace_draft(start, cursor, &prefix);
+    let with = if found.path {
+        complete::path_prefix_insert(&prefix)
+    } else {
+        prefix
+    };
+    if with.len() > cursor - start {
+        state.replace_draft(start, cursor, &with);
     }
     let listing: String = found.candidates.iter().map(|c| format!("  {c}")).collect();
     state.transcript.push(CellKind::Notice, &listing);
@@ -3543,7 +3581,9 @@ fn history_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
         .composer
         .cursor_row(crate::view::input_width(state.width));
     match key.code {
-        KeyCode::Up if row == 0 && !state.history.is_empty() => {
+        KeyCode::Up
+            if row == 0 && !state.history.is_empty() && key.modifiers == KeyModifiers::NONE =>
+        {
             let pos = match state.history_pos {
                 None => {
                     state.history_stash = state.draft_text();
@@ -3557,7 +3597,11 @@ fn history_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
             state.set_draft(&entry);
             Some(vec![Effect::Redraw])
         }
-        KeyCode::Down if row + 1 >= rows && state.history_pos.is_some() => {
+        KeyCode::Down
+            if row + 1 >= rows
+                && state.history_pos.is_some()
+                && key.modifiers == KeyModifiers::NONE =>
+        {
             let pos = state.history_pos.unwrap_or(0) + 1;
             if pos >= state.history.len() {
                 state.history_pos = None;
