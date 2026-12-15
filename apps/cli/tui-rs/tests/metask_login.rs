@@ -6,6 +6,8 @@ use common::Driver;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
+use crossterm::event::MouseEvent;
+use crossterm::event::MouseEventKind;
 use metacodes_tui::app::Event;
 use metacodes_tui::app::metask::Stage;
 use metacodes_tui::app::model_picker::Commit;
@@ -942,4 +944,39 @@ fn the_wheel_scrolls_the_metask_model_list_over_the_dialog_and_the_transcript_el
     ));
     d.event(mouse(MouseEventKind::ScrollDown, row));
     assert_ne!(cursor(&d), before);
+}
+
+#[test]
+fn no_paste_box_when_the_server_refuses_pasted_addresses() {
+    let mut d = driver(false);
+    open_in_browser(&mut d);
+    poll(
+        &mut d,
+        r#"{"state":"running","transcript":"Opening your browser to sign in:\nhttps://metask.example/authorize?x=1\n","accepts_pasted_address":false,"paste_refusal":null}"#,
+    );
+    let rows = screen(&d);
+    assert!(!rows.contains("Address: (paste it here)"), "{rows}");
+}
+
+#[test]
+fn the_wheel_does_not_scroll_the_conversation_behind_the_sign_in_box() {
+    let mut d = driver(false);
+    d.state.mouse = true;
+    open_in_browser(&mut d);
+    for i in 0..60 {
+        d.state
+            .transcript
+            .push(CellKind::Assistant, &format!("line {i}"));
+    }
+    d.state.transcript.scroll_to_bottom();
+    d.event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::ScrollUp,
+        column: 0,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    }));
+    assert!(
+        d.state.transcript.is_following(),
+        "the wheel scrolled behind the sign-in box"
+    );
 }

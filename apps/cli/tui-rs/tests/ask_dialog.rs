@@ -111,3 +111,34 @@ fn a_note_is_sent_with_the_chosen_option() {
     let out = press(&mut d, KeyCode::Enter);
     assert_eq!(answers(out), vec![vec!["A\nNotes: hi".to_string()]]);
 }
+
+#[test]
+fn a_typed_other_answer_is_kept_when_paging_away_without_enter() {
+    let questions = vec![question(false, &["A", "B"]), question(false, &["A", "B"])];
+    let mut d = Dialog::new(UiRequest::AskQuestion(questions), false);
+    press(&mut d, KeyCode::Down);
+    press(&mut d, KeyCode::Down);
+    type_text(&mut d, "zz");
+    press(&mut d, KeyCode::Right);
+    press(&mut d, KeyCode::Enter);
+    let out = press(&mut d, KeyCode::Enter);
+    assert_eq!(
+        answers(out),
+        vec![vec!["zz".to_string()], vec!["A".to_string()]]
+    );
+}
+
+#[test]
+fn typed_text_in_a_multi_select_counts_as_answered_without_enter() {
+    let questions = vec![question(true, &["A", "B"]), question(false, &["X"])];
+    let mut d = Dialog::new(UiRequest::AskQuestion(questions), false);
+    press(&mut d, KeyCode::Down);
+    press(&mut d, KeyCode::Down);
+    type_text(&mut d, "zz");
+    press(&mut d, KeyCode::Right);
+    press(&mut d, KeyCode::Enter);
+    match &d {
+        Dialog::Ask(ask) => assert!(ask.all_answered()),
+        other => panic!("{other:?}"),
+    }
+}

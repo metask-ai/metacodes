@@ -26,6 +26,7 @@ pub const REOPEN_DEBOUNCE: Duration = Duration::from_millis(120);
 pub struct Viewer {
     pub doc: Transcript,
     pub top: Option<usize>,
+    pub width: u16,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,7 +162,18 @@ impl Viewer {
         for m in messages {
             doc.push_cell(Cell::lines(message_lines(m, &calls, width)));
         }
-        Self { doc, top: None }
+        Self {
+            doc,
+            top: None,
+            width,
+        }
+    }
+
+    pub fn resize(&mut self, width: u16) {
+        if let Some(top) = self.top {
+            self.top = Some(self.doc.reflow_index(self.width, top, width));
+        }
+        self.width = width;
     }
 
     pub fn view_rows(height: u16) -> usize {

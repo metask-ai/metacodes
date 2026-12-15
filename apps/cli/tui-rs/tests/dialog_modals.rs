@@ -322,3 +322,40 @@ fn up_in_the_commands_tab_moves_after_a_taller_window_shows_the_whole_list() {
     d.event(key(KeyCode::Up, KeyModifiers::NONE));
     assert_eq!(d.state.help_dialog.as_ref().map(|h| h.top), Some(0));
 }
+
+#[test]
+fn a_paste_with_the_model_picker_open_over_the_switcher_reaches_the_picker() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = generating_with_agents(dir.path());
+    d.event(key(KeyCode::Down, KeyModifiers::NONE));
+    assert_eq!(d.state.switcher.view, AgentView::List);
+    d.event(key(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    assert!(
+        d.state.picker.is_some(),
+        "Ctrl+O should open the model picker"
+    );
+    d.event(Event::Paste("zz".into()));
+    assert_eq!(d.state.picker.as_ref().unwrap().filter, "zz");
+}
+
+#[test]
+fn ctrl_x_does_not_arm_a_prefix_while_a_teamwork_approval_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("user go\nassistant done\nend\n", 100, 40, dir.path());
+    d.state.teamwork = Some(pending(Stage::Deciding));
+    let now = d.state.clock;
+    metacodes_tui::app::dispatch(
+        &mut d.state,
+        key(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        now,
+    );
+    let fx = metacodes_tui::app::dispatch(
+        &mut d.state,
+        key(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        now,
+    );
+    assert!(
+        !fx.iter().any(|e| matches!(e, Effect::KillBackground)),
+        "{fx:?}"
+    );
+}

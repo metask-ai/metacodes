@@ -66,7 +66,6 @@ fn down_during_a_reply_opens_the_list_on_the_first_agent() {
     let lines = text(&view::agents::switcher_lines(&d.state, 80));
     assert_eq!(lines[0], "");
     assert!(lines[1].starts_with("  ⏺ main"), "{lines:#?}");
-    assert!(lines[1].ends_with("Enter to view · x to stop · ctrl+x ctrl+k to stop all background tasks"));
     assert!(
         lines[2].starts_with("❯ ◯ Explore  Find the config"),
         "{lines:#?}"
@@ -74,6 +73,18 @@ fn down_during_a_reply_opens_the_list_on_the_first_agent() {
     assert!(lines[2].ends_with("3s"));
     assert_eq!(lines[2].chars().count(), 80);
     assert!(lines[3].starts_with("  ◯ Plan  Read the docs"));
+    d.event(key(KeyCode::Up));
+    let lines = text(&view::agents::switcher_lines(&d.state, 80));
+    assert!(lines[1].starts_with("❯ ⏺ main"), "{lines:#?}");
+    assert!(lines[1].ends_with("↑/↓ to select · Enter to view"));
+    assert_eq!(lines[1].chars().count(), 78, "{lines:#?}");
+    assert!(lines[2].starts_with("  ◯ Explore  Find the config"));
+    assert!(lines[2].ends_with("3s"));
+    assert!(lines[3].starts_with("  ◯ Plan  Read the docs"));
+    d.event(key(KeyCode::Down));
+    let lines = text(&view::agents::switcher_lines(&d.state, 80));
+    assert!(lines[2].starts_with("❯ ◯ Explore"));
+    assert!(lines[1].ends_with("Enter to view · x to stop · ctrl+x ctrl+k to stop all agents"));
     d.event(key(KeyCode::Down));
     let lines = text(&view::agents::switcher_lines(&d.state, 80));
     assert!(lines[3].starts_with("❯ ◯ Plan"));

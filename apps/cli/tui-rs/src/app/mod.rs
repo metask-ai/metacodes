@@ -1152,6 +1152,7 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             let cleared = state.clear_kept_selection();
             if state.viewer.is_some()
                 || (state.dialog.is_none()
+                    && state.picker.is_none()
                     && (state.help_dialog.is_some()
                         || state.switcher.view != agents::AgentView::Closed))
             {
@@ -1201,6 +1202,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             state.clear_kept_selection();
             state.width = width;
             state.height = height;
+            if let Some(viewer) = &mut state.viewer {
+                viewer.resize(width);
+            }
             if state.dialog.is_some() {
                 state.gate.close(now);
             }
@@ -3142,6 +3146,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         && state.metask_dialog.is_none()
         && state.metask_kept.is_none()
         && state.picker.is_none()
+        && !state.teamwork.as_ref().is_some_and(|p| p.shows_dialog())
     {
         state.ctrl_x = true;
         return Vec::new();

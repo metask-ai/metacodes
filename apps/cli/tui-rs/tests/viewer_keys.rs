@@ -96,3 +96,23 @@ fn a_resize_reflows_the_open_transcript_viewer() {
     let fresh = Viewer::build(&msgs, 30);
     assert_eq!(open.doc.plain_lines(30), fresh.doc.plain_lines(30));
 }
+
+#[test]
+fn a_resize_keeps_the_same_text_at_the_top_of_the_viewer() {
+    let dir = tempfile::tempdir().unwrap();
+    let words: Vec<String> = (0..600).map(|i| format!("w{i:03}")).collect();
+    let msgs = vec![text_message("assistant", &words.join(" "))];
+    let mut v = Viewer::build(&msgs, 80);
+    let lines = v.doc.plain_lines(80);
+    let index = (20..lines.len())
+        .find(|&i| lines[i].split_whitespace().next().is_some())
+        .unwrap();
+    v.top = Some(index);
+    let token = lines[index].split_whitespace().next().unwrap().to_string();
+    let mut d = viewer_driver(dir.path(), v);
+    d.event(Event::Resize(30, 20));
+    let open = d.state.viewer.as_ref().unwrap();
+    let top = open.top.unwrap();
+    let line = open.doc.plain_lines(30)[top].clone();
+    assert!(line.contains(&token), "top line {line:?} lost {token:?}");
+}

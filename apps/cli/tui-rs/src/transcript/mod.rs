@@ -226,6 +226,13 @@ impl Transcript {
         self.display_lines(width) + usize::from(self.anchor.is_some() && self.unseen)
     }
 
+    pub fn reflow_index(&self, from: u16, index: usize, to: u16) -> usize {
+        match self.anchor_at(from, index) {
+            Some(anchor) => self.index_of_anchor(to, anchor),
+            None => index,
+        }
+    }
+
     pub fn top_index(&self, width: u16, height: u16) -> usize {
         let total = self.display_lines(width);
         let bottom_top = total.saturating_sub(height as usize);

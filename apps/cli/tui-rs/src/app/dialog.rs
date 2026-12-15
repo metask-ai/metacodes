@@ -93,7 +93,11 @@ impl Dialog {
     pub fn handle_key(&mut self, key: KeyEvent, cols: u16, rows: u16) -> DialogOutcome {
         match self {
             Dialog::Permission(d) => d.handle_key(key, cols, rows),
-            Dialog::Ask(d) => d.handle_key(key),
+            Dialog::Ask(d) => {
+                let outcome = d.handle_key(key);
+                d.refresh_answered();
+                outcome
+            }
         }
     }
 
@@ -418,6 +422,9 @@ fn answer_of(q: &AskQuestion, s: &QuestionState) -> Option<Vec<String>> {
         let values = multi_values(q, s);
         return (!values.is_empty()).then_some(values);
     }
+    if s.selected == q.options.len() && !s.other.is_empty() {
+        return Some(vec![s.other.clone()]);
+    }
     s.answer.clone()
 }
 
@@ -598,7 +605,14 @@ impl AskDialog {
                 typed = true;
             }
         }
+        self.refresh_answered();
         typed
+    }
+
+    fn refresh_answered(&mut self) {
+        for (q, s) in self.questions.iter().zip(self.states.iter_mut()) {
+            s.answered = answer_of(q, s).is_some();
+        }
     }
 
     fn submit_key(&mut self, key: KeyEvent) -> DialogOutcome {
