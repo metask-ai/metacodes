@@ -2173,7 +2173,6 @@ const core_help =
     \\  --no-preview[=<list>]     Disable all or listed preview features, overriding config.json
     \\  --no-theme                Disable terminal colors
     \\  --verbose                 Verbose output
-    \\  --zig-tui                 Use the built-in terminal UI instead of metacodes-tui (env METACODES_TUI=zig)
     \\
     \\Headless:
     \\  -p, --print <prompt>      Run one prompt and exit (no REPL)
@@ -2231,6 +2230,7 @@ const extended_help =
     \\  --no-lsp                      Disable language server integration in headless mode
     \\  --agent-teams                 Enable teams/teammates (TeamCreate/SendMessage; parallel teammate agents)
     \\  --teammate-mode <mode>        Teammate isolation: "process" (git worktree) or "thread" (default, shared dir)
+    \\  --zig-tui                     Use the built-in terminal UI instead of metacodes-tui (env METACODES_TUI=zig)
     \\
     \\Evaluation & harness gates (headless -p):
     \\  --verification-checkpoint              Enable the experimental post-test checkpoint

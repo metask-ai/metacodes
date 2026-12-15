@@ -44,7 +44,6 @@ Options:
   --no-preview[=<list>]     Disable all or listed preview features, overriding config.json
   --no-theme                Disable terminal colors
   --verbose                 Verbose output
-  --zig-tui                 Use the built-in terminal UI instead of metacodes-tui (env METACODES_TUI=zig)
 
 Headless:
   -p, --print <prompt>      Run one prompt and exit (no REPL)
