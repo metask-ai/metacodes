@@ -66,7 +66,7 @@ fn match_tier(cmd: &SlashCmd, query: &str) -> u8 {
             return 0;
         };
         if rest.is_empty() {
-            return 1;
+            return 0;
         }
         if !rest.starts_with(is_ws) {
             return 0;
@@ -136,6 +136,22 @@ pub fn slash_matches_with(line: &str, extra: &[SlashCmd]) -> Vec<SlashCmd> {
             TABLE
                 .iter()
                 .chain(extra.iter())
+                .filter(|c| match_tier(c, query) == tier)
+                .copied(),
+        );
+    }
+    out
+}
+
+pub fn mode_argument_matches(line: &str) -> Vec<SlashCmd> {
+    let Some(query) = slash_query(line) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for tier in [1, 2] {
+        out.extend(
+            super::catalog::MODE_ARGS
+                .iter()
                 .filter(|c| match_tier(c, query) == tier)
                 .copied(),
         );

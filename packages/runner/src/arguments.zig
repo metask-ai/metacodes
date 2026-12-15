@@ -184,6 +184,7 @@ fn parseArgsInto(config: *types.Config, args: *std.process.Args.Iterator, alloca
                 setParseError(config, allocator, "invalid permission mode '{s}'", .{m});
                 return;
             };
+            config.permission_mode_explicit = true;
         } else if (std.mem.eql(u8, arg, "--settings")) {
             const s = args.next() orelse {
                 setParseError(config, allocator, "missing value for --settings", .{});

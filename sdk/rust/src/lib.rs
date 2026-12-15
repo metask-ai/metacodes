@@ -1330,7 +1330,7 @@ pub fn permission_mode_code(name: &str) -> Option<u32> {
         "acceptEdits" | "accept_edits" => Some(raw::METASK_AGENTCORE_PERMISSION_ACCEPT_EDITS),
         "auto" => Some(raw::METASK_AGENTCORE_PERMISSION_AUTO),
         "dontAsk" | "dont_ask" => Some(raw::METASK_AGENTCORE_PERMISSION_DONT_ASK),
-        "bypassPermissions" | "bypass_permissions" | "bypass" => {
+        "bypassPermissions" | "bypass_permissions" | "bypass" | "full_access" => {
             Some(raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS)
         }
         _ => None,
@@ -1450,6 +1450,10 @@ mod tests {
             Some(raw::METASK_AGENTCORE_PERMISSION_DEFAULT)
         );
         assert_eq!(permission_mode_code("plan"), None);
+        assert_eq!(
+            permission_mode_code("full_access"),
+            Some(raw::METASK_AGENTCORE_PERMISSION_FULL_ACCESS)
+        );
         for code in 1..=5 {
             assert_eq!(
                 permission_mode_code(permission_mode_name(code).unwrap()),

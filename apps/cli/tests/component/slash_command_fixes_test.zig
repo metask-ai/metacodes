@@ -327,6 +327,8 @@ const Piped = struct {
             self.cli,
             "--state-dir",
             try std.fs.path.join(a, &.{ self.root, "state" }),
+            "--permission",
+            "default",
         };
         var argv: std.ArrayList(?[*:0]const u8) = .empty;
         for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);

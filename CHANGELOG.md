@@ -57,6 +57,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **A start with no `--permission` runs in `bypassPermissions`, and a settings file can name another default:** the mode is `--permission`, then `permissions.defaultMode` from the settings layers (managed, `--settings`, `settings.local.json`, the project's `settings.json`, `~/.claude/settings.json`; the first that sets it wins), then `bypassPermissions`. A `disableBypassPermissionsMode: true` in any layer starts in `default` instead, and Shift+Tab and `/mode` keep refusing `bypassPermissions`. The AgentCore C ABI and an explicit `--permission default` are unchanged, and the credential-store guard, protected paths and `permissions.deny` and `permissions.ask` rules still apply in every mode ([doc/API.md](doc/API.md#permission-modes-at-startup)).
+
+- **Shift+Tab cycles `default` → `acceptEdits` → `bypassPermissions` → `default`** in the Rust TUI and the Zig interface; `bypassPermissions` is skipped while the settings disable it.
+
+- **`/mode auto` runs Write, Edit, Bash and the other tools without asking.** Protected paths, `permissions.deny` and `permissions.ask` rules, the credential-store guard and `disableAutoMode` still apply.
+
 - **Slimmed `metacodes --help` and added `metacodes --help-all`:** `metacodes --help`
   now fits on one screen with grouped `Usage`, `Commands`, `Options`, and `Headless`
   sections covering everyday commands and flags, while `metacodes --help-all` prints
@@ -119,6 +125,12 @@ status, compatibility boundaries, and entry points are defined by
   it starts without the Visual C++ Redistributable (BurntSushi/ripgrep#3607).
 
 ### Fixed
+
+- **`permissions.defaultMode` in `.claude/settings.json` takes effect:** both the Zig runtime and the Rust TUI read it; before, the value was ignored and the startup mode did not follow it.
+
+- **The Rust TUI's `/mode ` lists the five modes** (`default`, `acceptEdits`, `auto`, `dontAsk`, `bypassPermissions`) with a one-line description, after a space or on Tab.
+
+- **The Rust SDK's `permission_mode_code` accepts `full_access`**, the name the TUI keeps for `bypassPermissions`, so the internal state can be sent back to the session.
 
 - **Mouse-drag copy in the Rust TUI no longer shifts the transcript or flashes
   a full-screen clear:** `view::layout` now reserves a permanent 1-row notice

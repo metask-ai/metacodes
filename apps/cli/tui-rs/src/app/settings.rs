@@ -289,6 +289,8 @@ struct ReportPermissions {
     disable_bypass: Option<serde_json::Value>,
     #[serde(default, rename = "disableAutoMode")]
     disable_auto: Option<serde_json::Value>,
+    #[serde(default, rename = "defaultMode")]
+    default_mode: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -302,6 +304,45 @@ fn strings(values: &[serde_json::Value]) -> Vec<&str> {
 }
 
 impl PermissionPlaces {
+    fn report_layers(&self) -> Vec<ReportPermissions> {
+        self.layer_files()
+            .into_iter()
+            .filter_map(|(_, path)| {
+                let text = fs::read_to_string(path).ok()?;
+                serde_json::from_str::<ReportLayer>(&text).ok()?.permissions
+            })
+            .collect()
+    }
+
+    fn any_layer(&self, flag: fn(&ReportPermissions) -> Option<&serde_json::Value>) -> bool {
+        self.report_layers()
+            .iter()
+            .any(|p| flag(p).and_then(|v| v.as_bool()) == Some(true))
+    }
+
+    pub fn bypass_disabled(&self) -> bool {
+        self.any_layer(|p| p.disable_bypass.as_ref())
+    }
+
+    pub fn auto_disabled(&self) -> bool {
+        self.any_layer(|p| p.disable_auto.as_ref())
+    }
+
+    pub fn startup_mode(&self) -> &'static str {
+        let requested = self
+            .report_layers()
+            .iter()
+            .find_map(|p| p.default_mode.as_ref().and_then(|v| v.as_str()))
+            .map(|name| super::reports::parse_mode(name).unwrap_or("default"))
+            .unwrap_or("bypassPermissions");
+        let disabled = match requested {
+            "bypassPermissions" => self.bypass_disabled(),
+            "auto" => self.auto_disabled(),
+            _ => false,
+        };
+        if disabled { "default" } else { requested }
+    }
+
     pub fn layer_files(&self) -> Vec<(&'static str, PathBuf)> {
         let mut out = Vec::new();
         if let Some(path) = &self.cli.settings {

@@ -3066,13 +3066,14 @@ name the model sees.
 7. A matching Session allow grant (`session_allow`).
 8. The permission mode. Built-ins use Core's classification
    (`builtin_classification`): `Write` and `Edit` edit, `Bash` executes, and
-   every other built-in reads. `full_access` allows everything and `dont_ask`
-   denies everything. `default` and `auto` allow reads and ask the rest;
-   `accept_edits` also allows `Write` and `Edit` inside the Workspace root and
-   asks for them outside it. In those three modes a read-only Bash command (or
-   one the Workspace sandbox really confines, when it is set to auto-allow
-   them) is allowed. Host, process and MCP Tools (`mode_fallback`) ask, except
-   that `dont_ask` denies them and `full_access` allows them.
+   every other built-in reads. `full_access` and `auto` allow everything the
+   earlier steps leave open, and `dont_ask` denies everything. `default` allows
+   reads and asks the rest; `accept_edits` also allows `Write` and `Edit`
+   inside the Workspace root and asks for them outside it. In `default` and
+   `accept_edits` a read-only Bash command (or one the Workspace sandbox really
+   confines, when it is set to auto-allow them) is allowed. Host, process and
+   MCP Tools (`mode_fallback`) ask in `default` and `accept_edits`; `dont_ask`
+   denies them and `auto` and `full_access` allow them.
 
 Under `dont_ask` a call that would ask is denied without calling the Host. A
 call that does ask calls the Host and records `callback` with its response.

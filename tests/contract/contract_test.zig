@@ -517,7 +517,7 @@ const scenarios = [_]Scenario{
     .{ .name = "single_turn", .args = &.{ "-p", "say hi" } },
     .{ .name = "tool_multi_turn", .args = &.{ "--permission", "acceptEdits", "-p", "copy the note" } },
     .{ .name = "parallel_tools", .args = &.{ "-p", "read both files" } },
-    .{ .name = "permission_denied", .args = &.{ "--disallowedTools", "Bash", "-p", "write and list" } },
+    .{ .name = "permission_denied", .args = &.{ "--permission", "default", "--disallowedTools", "Bash", "-p", "write and list" } },
     .{ .name = "subagent", .args = &.{ "-p", "delegate the search" }, .continuations = &.{.{ .from = 1, .to = 3 }} },
     .{ .name = "mcp_tool", .args = &.{ "--allowedTools", "mcp__mock__echo", "-p", "echo ping" } },
     .{ .name = "skill_activation", .args = &.{ "-p", "greet me" } },

@@ -310,6 +310,7 @@ pub struct RealConfig {
     pub api_key: crate::route::Secret,
     pub model: String,
     pub permission_mode: String,
+    pub bypass_disabled: bool,
     pub shell: ShellPolicy,
     pub builtin_tools: Vec<String>,
     pub allowed_tools: Vec<String>,
@@ -360,6 +361,7 @@ impl RealConfig {
             api_key: crate::route::Secret::default(),
             model,
             permission_mode: "default".into(),
+            bypass_disabled: false,
             shell: ShellPolicy::Unrestricted,
             builtin_tools: tools.clone(),
             allowed_tools: tools,
@@ -2041,6 +2043,7 @@ impl Kernel for RealKernel {
             model_line,
             cwd: self.config.workspace_root.display().to_string(),
             permission_mode: self.config.permission_mode.clone(),
+            bypass_disabled: self.config.bypass_disabled,
             unbound,
             started_without_metask_sign_in: self
                 .binding

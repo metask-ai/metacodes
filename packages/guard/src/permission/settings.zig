@@ -68,6 +68,7 @@ pub const Layer = struct {
     additional_directories: []const []const u8 = &.{},
     disable_bypass_permissions_mode: bool = false,
     disable_auto_mode: bool = false,
+    default_mode: ?mode_mod.Mode = null,
 
     pub fn deinit(self: Layer, allocator: std.mem.Allocator) void {
         freeRules(allocator, self.allow);
@@ -97,6 +98,11 @@ pub const MergedSettings = struct {
     pub fn isAutoModeDisabled(self: *const MergedSettings) bool {
         for (self.layers) |L| if (L.disable_auto_mode) return true;
         return false;
+    }
+
+    fn defaultMode(self: *const MergedSettings) ?mode_mod.Mode {
+        for (self.layers) |L| if (L.default_mode) |m| return m;
+        return null;
     }
 
     /// Whether these settings let anything run in mode `m`.
@@ -349,6 +355,7 @@ pub fn parseLayer(
 
     var disable_bypass = false;
     var disable_auto = false;
+    var default_mode: ?mode_mod.Mode = null;
 
     if (root.object.get("permissions")) |p| {
         if (p == .object) {
@@ -372,13 +379,25 @@ pub fn parseLayer(
             if (p.object.get("disableAutoMode")) |v| {
                 if (v == .bool) disable_auto = v.bool;
             }
+            if (p.object.get("defaultMode")) |v| {
+                if (v == .string) default_mode = mode_mod.parse(v.string);
+            }
         }
     }
 
     var layer = try finishLayer(alloc, source, &allow_l, &ask_l, &deny_l, &dirs_l);
     layer.disable_bypass_permissions_mode = disable_bypass;
     layer.disable_auto_mode = disable_auto;
+    layer.default_mode = default_mode;
     return layer;
+}
+
+const startup_default: mode_mod.Mode = .bypass_permissions;
+
+pub fn startupMode(settings: ?*const MergedSettings) mode_mod.Mode {
+    const merged = settings orelse return startup_default;
+    const requested = merged.defaultMode() orelse startup_default;
+    return if (merged.allowsMode(requested)) requested else .default;
 }
 
 fn collectArray(
@@ -665,4 +684,102 @@ test "evaluate: deny precedence over allow" {
     try testing.expectEqual(Decision.allow, evaluate(&s, &mctx, "Bash", "{\"command\":\"git log\"}"));
     // rm:无规则 → undecided
     try testing.expectEqual(Decision.undecided, evaluate(&s, &mctx, "Bash", "{\"command\":\"rm foo\"}"));
+}
+
+fn testMerged(alloc: std.mem.Allocator, sources: []const Source, roots: []const std.json.Value) !MergedSettings {
+    const layers = try alloc.alloc(Layer, roots.len);
+    var built: usize = 0;
+    errdefer {
+        for (layers[0..built]) |L| L.deinit(alloc);
+        alloc.free(layers);
+    }
+    for (roots, sources) |root, source| {
+        layers[built] = try parseLayer(alloc, source, root);
+        built += 1;
+    }
+    return .{ .layers = layers, .allocator = alloc };
+}
+
+test "permissions.defaultMode: the highest layer that sets it wins" {
+    const alloc = std.testing.allocator;
+    var managed = try std.json.parseFromSlice(std.json.Value, alloc, "{}", .{});
+    defer managed.deinit();
+    var local = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"acceptEdits\"}}", .{});
+    defer local.deinit();
+    var project = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"dontAsk\"}}", .{});
+    defer project.deinit();
+    var user = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"default\"}}", .{});
+    defer user.deinit();
+
+    var ms = try testMerged(alloc, &.{ .managed, .local_project, .shared_project, .user }, &.{ managed.value, local.value, project.value, user.value });
+    defer ms.deinit();
+    try std.testing.expectEqual(mode_mod.Mode.accept_edits, ms.defaultMode().?);
+
+    var managed_set = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"auto\"}}", .{});
+    defer managed_set.deinit();
+    var above = try testMerged(alloc, &.{ .managed, .local_project }, &.{ managed_set.value, local.value });
+    defer above.deinit();
+    try std.testing.expectEqual(mode_mod.Mode.auto, above.defaultMode().?);
+
+    var none = try testMerged(alloc, &.{ .managed, .user }, &.{ managed.value, managed.value });
+    defer none.deinit();
+    try std.testing.expect(none.defaultMode() == null);
+}
+
+test "startupMode: settings value, else product default bypassPermissions" {
+    const alloc = std.testing.allocator;
+    var empty = try std.json.parseFromSlice(std.json.Value, alloc, "{}", .{});
+    defer empty.deinit();
+    var none = try testMerged(alloc, &.{.user}, &.{empty.value});
+    defer none.deinit();
+    try std.testing.expectEqual(mode_mod.Mode.bypass_permissions, startupMode(&none));
+    try std.testing.expectEqual(mode_mod.Mode.bypass_permissions, startupMode(null));
+
+    var asked = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"default\"}}", .{});
+    defer asked.deinit();
+    var explicit_default = try testMerged(alloc, &.{.user}, &.{asked.value});
+    defer explicit_default.deinit();
+    try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&explicit_default));
+
+    var accept = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"acceptEdits\"}}", .{});
+    defer accept.deinit();
+    var accept_settings = try testMerged(alloc, &.{.shared_project}, &.{accept.value});
+    defer accept_settings.deinit();
+    try std.testing.expectEqual(mode_mod.Mode.accept_edits, startupMode(&accept_settings));
+}
+
+test "startupMode: disableBypassPermissionsMode in any layer falls back to default" {
+    const alloc = std.testing.allocator;
+    var disabled = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"disableBypassPermissionsMode\":true}}", .{});
+    defer disabled.deinit();
+    var empty = try std.json.parseFromSlice(std.json.Value, alloc, "{}", .{});
+    defer empty.deinit();
+    var off_in_user = try testMerged(alloc, &.{ .shared_project, .user }, &.{ empty.value, disabled.value });
+    defer off_in_user.deinit();
+    try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&off_in_user));
+
+    var bypass_asked = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"bypassPermissions\"}}", .{});
+    defer bypass_asked.deinit();
+    var clamped = try testMerged(alloc, &.{ .local_project, .user }, &.{ bypass_asked.value, disabled.value });
+    defer clamped.deinit();
+    try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&clamped));
+    try std.testing.expect(!clamped.allowsMode(.bypass_permissions));
+}
+
+test "startupMode: a disabled auto mode is not started either" {
+    const alloc = std.testing.allocator;
+    var auto_asked = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"auto\",\"disableAutoMode\":true}}", .{});
+    defer auto_asked.deinit();
+    var merged = try testMerged(alloc, &.{.user}, &.{auto_asked.value});
+    defer merged.deinit();
+    try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&merged));
+}
+
+test "defaultMode: an unknown name is fail-closed to default, not bypass" {
+    const alloc = std.testing.allocator;
+    var typo = try std.json.parseFromSlice(std.json.Value, alloc, "{\"permissions\":{\"defaultMode\":\"bypas\"}}", .{});
+    defer typo.deinit();
+    var merged = try testMerged(alloc, &.{.user}, &.{typo.value});
+    defer merged.deinit();
+    try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&merged));
 }

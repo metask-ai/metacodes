@@ -487,6 +487,15 @@ in this file (`--key-env <NAME>`), or in its own key file
 The file sets nothing else either: it is not loaded into the environment, so
 tools and commands that metacodes runs do not see its values.
 
+## Permission mode at startup
+
+`.claude/settings.json` is not this file, and it is read for permissions only.
+Its `permissions.defaultMode` names the mode a start runs in when `--permission`
+is not given, and a `permissions.disableBypassPermissionsMode: true` in any of
+its layers keeps the start and Shift+Tab out of `bypassPermissions`. Without
+either, a start runs in `bypassPermissions`. The order, and the rules that still
+apply in every mode, are in [doc/API.md](API.md#permission-modes-at-startup).
+
 ## Checking it
 
 `metacodes doctor` reports the file's path, whether it was read, which names

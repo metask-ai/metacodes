@@ -991,7 +991,7 @@ const AbiMode = struct {
 
     fn cycle(ctx: *anyopaque) void {
         const self: *AbiMode = @ptrCast(@alignCast(ctx));
-        self.set(app_mod.App.nextPermMode(self.read()));
+        self.set(app_mod.App.nextPermMode(self.read(), false));
     }
 
     fn set(self: *AbiMode, mode: PermissionMode) void {

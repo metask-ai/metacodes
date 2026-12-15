@@ -1,6 +1,54 @@
 use super::complete::Args;
 use super::complete::SlashCmd;
 
+pub const MODE_ARGS: &[SlashCmd] = &[
+    SlashCmd {
+        name: "/mode default",
+        desc: "Ask before edits and commands",
+        hint: "",
+        args: Args::None,
+        hidden: false,
+        arg_of: "/mode",
+        needs_preview: 0,
+    },
+    SlashCmd {
+        name: "/mode acceptEdits",
+        desc: "Accept edits in the working directories without asking",
+        hint: "",
+        args: Args::None,
+        hidden: false,
+        arg_of: "/mode",
+        needs_preview: 0,
+    },
+    SlashCmd {
+        name: "/mode auto",
+        desc: "Run without asking; deny/ask rules and protected paths still apply",
+        hint: "",
+        args: Args::None,
+        hidden: false,
+        arg_of: "/mode",
+        needs_preview: 0,
+    },
+    SlashCmd {
+        name: "/mode dontAsk",
+        desc: "Deny anything not pre-approved by permissions.allow",
+        hint: "",
+        args: Args::None,
+        hidden: false,
+        arg_of: "/mode",
+        needs_preview: 0,
+    },
+    SlashCmd {
+        name: "/mode bypassPermissions",
+        desc: "Run without asking; deny/ask rules and credential guards still apply",
+        hint: "",
+        args: Args::None,
+        hidden: false,
+        arg_of: "/mode",
+        needs_preview: 0,
+    },
+];
+
 pub const TABLE: &[SlashCmd] = &[
     SlashCmd {
         name: "/add-dir",
