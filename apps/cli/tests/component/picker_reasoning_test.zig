@@ -143,10 +143,10 @@ fn sendOneTurn(app: *App) !void {
 
 /// Open the picker as `/model` does and put the cursor on the relay's model.
 fn openRelayOptions(app: *App, ui: *cc.tui_ui_state.UiState) !void {
-    picker_host.open(app, ui, .unguarded);
+    picker_host.open(app.modelRoutes(), ui, .unguarded);
     // The whole id: the filter is a subsequence match, and "house" alone
     // also matches Metask's `anthropic/claude-sonnet-4-6`.
-    for ("house-relay") |byte| _ = picker_host.onKey(app, ui, .{ .char = byte }, .unguarded);
+    for ("house-relay") |byte| _ = picker_host.onKey(app.modelRoutes(), ui, .{ .char = byte }, .unguarded);
     // The relay's one model, the cursor on it; it declares a control, shown
     // on the line under the list.
     try std.testing.expectEqual(cc.repl_model_picker.Stage.list, ui.picker.stage);
@@ -219,11 +219,11 @@ test "L2 picker: a reasoning level chosen on the line under the list is the one 
     defer ui.picker.deinit();
     try openRelayOptions(app, &ui);
     // → walks the vocabulary: low, then high.
-    _ = picker_host.onKey(app, &ui, .right, .unguarded);
-    _ = picker_host.onKey(app, &ui, .right, .unguarded);
+    _ = picker_host.onKey(app.modelRoutes(), &ui, .right, .unguarded);
+    _ = picker_host.onKey(app.modelRoutes(), &ui, .right, .unguarded);
     try std.testing.expectEqualStrings("high", shownLevel(&ui).?);
     // Enter applies the route with the value shown.
-    try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app, &ui, .enter, .unguarded));
+    try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app.modelRoutes(), &ui, .enter, .unguarded));
     try std.testing.expectEqualStrings("relay-reasoner", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
 
@@ -254,7 +254,7 @@ test "L2 picker: the level the session runs with starts selected and survives th
     try openRelayOptions(app, &ui);
     // The relay offers `max`, so it is already the selected value.
     try std.testing.expectEqualStrings("max", shownLevel(&ui).?);
-    try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app, &ui, .enter, .unguarded));
+    try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app.modelRoutes(), &ui, .enter, .unguarded));
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .max), app.config.reasoning_effort);
 
     try sendOneTurn(app);
@@ -289,10 +289,10 @@ test "L2 picker: DeepSeek starts at the level it documents as its default, high,
     // declares, and Enter applies the route with it, by name.
     var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
     defer ui.picker.deinit();
-    picker_host.open(app, &ui, .unguarded);
+    picker_host.open(app.modelRoutes(), &ui, .unguarded);
     try std.testing.expectEqualStrings("deepseek-v4-pro", ui.picker.focusedOffer().?.request_model_id);
     try std.testing.expectEqualStrings("high", shownLevel(&ui).?);
-    try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app, &ui, .enter, .unguarded));
+    try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app.modelRoutes(), &ui, .enter, .unguarded));
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
     try std.testing.expect(std.mem.indexOf(u8, ui.picker.notice(), "for this session · reasoning high") != null);
 
@@ -324,10 +324,10 @@ test "L2 picker: a level turned off on DeepSeek stays off when /model opens agai
     // selected, and Enter keeps it.
     var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
     defer ui.picker.deinit();
-    picker_host.open(app, &ui, .unguarded);
+    picker_host.open(app.modelRoutes(), &ui, .unguarded);
     try std.testing.expectEqualStrings("deepseek-v4-pro", ui.picker.focusedOffer().?.request_model_id);
     try std.testing.expectEqualStrings("none", shownLevel(&ui).?);
-    try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app, &ui, .enter, .unguarded));
+    try std.testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app.modelRoutes(), &ui, .enter, .unguarded));
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .none), app.config.reasoning_effort);
 
     try sendToMock(app, endpoint);

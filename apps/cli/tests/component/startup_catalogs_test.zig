@@ -263,7 +263,7 @@ fn offersMetaskModel(app: *cc.app_module.App, model: []const u8) !bool {
 }
 
 fn pickerListsMetaskModel(app: *cc.app_module.App, model: []const u8) bool {
-    var listing = cc.repl_picker_host.liveSnapshot(app, std.testing.allocator) catch return false;
+    var listing = app.modelRoutes().snapshot(std.testing.allocator) catch return false;
     defer listing.deinit();
     for (listing.offers) |offer| {
         if (offer.provider_id.eqlText("metask") and std.mem.eql(u8, offer.request_model_id, model)) return true;
@@ -550,7 +550,7 @@ fn currentProvider(app: *cc.app_module.App) ![]const u8 {
 }
 
 fn pickerOffersReadyMetaskModel(app: *cc.app_module.App, model: []const u8) bool {
-    var listing = cc.repl_picker_host.liveSnapshot(app, std.testing.allocator) catch return false;
+    var listing = app.modelRoutes().snapshot(std.testing.allocator) catch return false;
     defer listing.deinit();
     for (listing.offers, 0..) |offer, index| {
         if (offer.provider_id.eqlText("metask") and std.mem.eql(u8, offer.request_model_id, model)) return listing.ready[index];

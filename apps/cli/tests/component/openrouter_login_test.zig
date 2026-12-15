@@ -375,11 +375,11 @@ fn pick(app: *App, typed: []const u8, provider: []const u8) !void {
     const picker_host = cc.repl_picker_host;
     var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
     defer ui.picker.deinit();
-    picker_host.open(app, &ui, .unguarded);
-    for (typed) |byte| _ = picker_host.onKey(app, &ui, .{ .char = byte }, .unguarded);
+    picker_host.open(app.modelRoutes(), &ui, .unguarded);
+    for (typed) |byte| _ = picker_host.onKey(app.modelRoutes(), &ui, .{ .char = byte }, .unguarded);
     const focused = ui.picker.focusedOffer() orelse return error.NothingToPick;
     try testing.expect(focused.provider_id.eqlText(provider));
-    try testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app, &ui, .enter, .unguarded));
+    try testing.expectEqual(picker_host.Result.committed, picker_host.onKey(app.modelRoutes(), &ui, .enter, .unguarded));
 }
 
 test "L2 OpenRouter: /model lists the account's models; switching to and from them takes each provider's own key and no other" {
@@ -491,18 +491,18 @@ test "L2 OpenRouter: a sign-in's list downloads in the background; /model says s
     const picker_host = cc.repl_picker_host;
     var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
     defer ui.picker.deinit();
-    picker_host.open(app, &ui, .unguarded);
+    picker_host.open(app.modelRoutes(), &ui, .unguarded);
     const waiting = ui.picker.shownListNote() orelse return error.NoLineAboutTheList;
     try testing.expect(waiting.state == .downloading);
     try testing.expectEqualStrings("OpenRouter", waiting.name());
-    for ("kimi-k3") |byte| _ = picker_host.onKey(app, &ui, .{ .char = byte }, .unguarded);
+    for ("kimi-k3") |byte| _ = picker_host.onKey(app.modelRoutes(), &ui, .{ .char = byte }, .unguarded);
     try testing.expect(ui.picker.focusedOffer() == null);
     try testing.expect(!app.takeOpenRouterRefresh(core.util_time.nowMs()).listed);
-    try testing.expect(!picker_host.renote(app, &ui, .unguarded));
+    try testing.expect(!picker_host.renote(app.modelRoutes(), &ui, .unguarded));
 
     server.releaseGatedResponse();
     try testing.expect((try waitForFetch(app)).listed);
-    picker_host.relist(app, &ui, .unguarded);
+    picker_host.relist(app.modelRoutes(), &ui, .unguarded);
     try testing.expectEqualStrings("kimi-k3", ui.picker.filter());
     try testing.expectEqualStrings("moonshotai/kimi-k3", ui.picker.focusedOffer().?.request_model_id);
     try testing.expect(ui.picker.shownListNote() == null);
@@ -534,15 +534,15 @@ test "L2 OpenRouter: a dropped connection is tried once more; failing again, /mo
     const picker_host = cc.repl_picker_host;
     var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
     defer ui.picker.deinit();
-    picker_host.open(app, &ui, .unguarded);
+    picker_host.open(app.modelRoutes(), &ui, .unguarded);
     const failed = ui.picker.shownListNote() orelse return error.NoLineAboutTheList;
     try testing.expect(failed.state == .failed and failed.state.failed == .connection);
     try testing.expect(failed.retryable());
 
-    try testing.expectEqual(picker_host.Result.redraw, picker_host.onKey(app, &ui, .retry, .unguarded));
+    try testing.expectEqual(picker_host.Result.redraw, picker_host.onKey(app.modelRoutes(), &ui, .retry, .unguarded));
     try testing.expect(ui.picker.shownListNote().?.state == .downloading);
     try testing.expect((try waitForFetch(app)).listed);
-    picker_host.relist(app, &ui, .unguarded);
+    picker_host.relist(app.modelRoutes(), &ui, .unguarded);
     try testing.expect(ui.picker.shownListNote() == null);
     try testing.expectEqual(@as(usize, 4), server.requestCount());
     try testing.expectEqual(@as(usize, 2), openRouterOffers(try app.providerHost()));
@@ -569,10 +569,10 @@ test "L2 OpenRouter: a refused key is not tried again, and /model says to sign i
     const picker_host = cc.repl_picker_host;
     var ui: cc.tui_ui_state.UiState = .{ .picker = .init(std.testing.allocator) };
     defer ui.picker.deinit();
-    picker_host.open(app, &ui, .unguarded);
+    picker_host.open(app.modelRoutes(), &ui, .unguarded);
     const refused = ui.picker.shownListNote() orelse return error.NoLineAboutTheList;
     try testing.expect(refused.state == .failed and refused.state.failed == .refused);
-    try testing.expectEqual(picker_host.Result.ignored, picker_host.onKey(app, &ui, .retry, .unguarded));
+    try testing.expectEqual(picker_host.Result.ignored, picker_host.onKey(app.modelRoutes(), &ui, .retry, .unguarded));
     try testing.expectEqual(@as(usize, 1), server.requestCount());
 }
 
@@ -620,7 +620,7 @@ test "L2 OpenRouter: a fetch with no new byte for a minute is said to have stall
     try testing.expect(app.openRouterListNote(started).?.state == .downloading);
     const later = started + App.OPENROUTER_STALL_MS + 1;
     _ = app.takeOpenRouterRefresh(later);
-    const stalled = cc.repl_picker_host.listNote(app, later).?;
+    const stalled = app.modelRoutes().listNote(later, .current).?;
     try testing.expect(stalled.state == .failed and stalled.state.failed == .stalled);
     try testing.expect(stalled.retryable());
     server.releaseGatedResponse();

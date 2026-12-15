@@ -1354,9 +1354,11 @@ travels; the secret never does.
 
 `apps/cli/src/repl/model_picker.zig` holds the state machine. Each terminal
 keeps its filter, cursor and pending options across input and generation.
-`picker_catalog.zig` defines the rows, controls and selection intent the
-terminal uses. `picker_host.zig` copies the active session's listing before
-taking the frame lock, then swaps the complete snapshot into the picker.
+`picker_catalog.zig` instantiates the picker with the rows, controls and
+selection intent defined by `app.model_offers` in the base package.
+The product runtime copies the active session's listing into an owned
+snapshot. `picker_host.zig` takes the frame lock only to publish the
+finished snapshot and update the UI.
 The snapshot owns its display strings and control vocabularies. A catalog
 refresh cannot change the account or option shown in an older frame.
 The terminal requests a fresh listing on open and at the input handoff.
@@ -1366,11 +1368,15 @@ the live catalog alone takes the update. The runner retains no display page.
 The `/models` account menu belongs to one input phase. Its reasoning choice
 travels with the submitted `/model use` command and applies only after a
 successful switch, including a model known only to the session's proxy.
-The picker and `/model use` submit the opaque offer ID, revision, chosen
-scope and explicit option values to the live session for validation.
-`zig build test:picker` compiles the picker and view with only the platform
-module and standard library. `zig build subsystem:boundary` enforces those
-dependencies and limits the state machine and catalog to the standard library.
+The picker submits the opaque offer ID, revision, chosen scope and explicit
+option values through `app.model_routes.Session`. The runtime copies the
+new billing name before committing, binds the route and reports any save
+failure separately. The terminal can then distinguish a rejected switch
+from a live switch that could not be saved.
+`zig build test:picker` compiles the picker and view independently of the
+runner and kernel. `zig build subsystem:boundary` checks the shared
+`model_offers.zig` file along with the picker. Both use only the standard
+library. The view can also use the platform module and its UI helpers.
 
 `/model use <id>` still works. It resolves against the offer catalog first, so a
 model served by another provider or protocol switches in place; a name carried
@@ -1497,7 +1503,8 @@ session from then on.
 | `packages/ai/src/api/catalog_fetch.zig` | catalog GET, bounded and status-classified |
 | `apps/cli/src/repl/model_picker.zig` | picker state machine (pure) |
 | `apps/cli/src/repl/model_picker_view.zig` | picker rendering |
-| `apps/cli/src/repl/picker_host.zig` | commit + rebind against the session |
+| `apps/cli/src/repl/picker_host.zig` | publish the snapshot and present route outcomes |
+| `packages/runner/src/app/model_routes.zig` | read the session catalog, submit a route or resolve a selector |
 | `packages/ai/src/api/auth_header.zig` | transport-side auth materialization |
 | `packages/base/src/util/json_merge.zig` | order-preserving JSON object merge |
 | `packages/base/src/util/json.zig` | canonical JSON string escaping and UTF-8 repair |

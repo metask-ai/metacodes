@@ -63,7 +63,7 @@ pub const Use = union(enum) {
     ambiguous: Ambiguity,
     switched: struct {
         model: []const u8,
-        save_failure: ?App.ModelResult.SaveFailure,
+        save_failure: ?@import("metacodes-base").app.model_routes.SaveFailure,
     },
 };
 
@@ -185,6 +185,6 @@ pub const Store = struct {
                 null,
             ) catch {};
         }
-        return .{ .switched = .{ .model = app.activeModel(), .save_failure = outcome.committed.save_failure } };
+        return .{ .switched = .{ .model = app.activeModel(), .save_failure = @import("model_routes.zig").saveFailure(outcome.committed.save_failure) } };
     }
 };

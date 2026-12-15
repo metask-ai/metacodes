@@ -14,7 +14,7 @@ const theme_mod = @import("tui/theme.zig");
 const term = @import("tui/term.zig");
 const picker_mod = @import("picker_catalog.zig").model;
 const Scope = picker_mod.Scope;
-const Price = @import("picker_catalog.zig").Price;
+const Price = @import("metacodes-base").app.model_offers.Price;
 
 pub const Theme = theme_mod.Theme;
 pub const Picker = picker_mod.Picker;
