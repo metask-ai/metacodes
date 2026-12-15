@@ -571,6 +571,31 @@ test "L2 kernel login ABI: a sign-in whose auth.json cannot be read is refused b
     try testing.expectEqualStrings(session_before, try fixture.read("oauth/metask.json"));
 }
 
+test "L2 kernel login ABI: a sign-in whose auth.json is a dangling link is refused and the message says the link points to nothing" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var site = try harness.MockServer.start("{}", 0);
+    defer site.stop();
+    const origin = try originOf(a, site);
+    try fixture.setEnv("METASK_SITE_URL", origin);
+    _ = try fixture.importToken(try fixture.tokenJson(origin, "at-before-dangling"));
+    const session_before = try fixture.read("oauth/metask.json");
+    const link_z = try std.fmt.allocPrintSentinel(a, "{s}/auth.json", .{fixture.root}, 0);
+    try testing.expectEqual(@as(c_int, 0), std.c.symlink("missing-auth.json", link_z.ptr));
+
+    const login = try fixture.begin("{\"method\":\"token_response\",\"progress\":false,\"list_models\":false}");
+    defer fixture.release(login);
+    try fixture.submit(login, try fixture.tokenJson(origin, "at-dangling-new"));
+    _ = try fixture.settle(login);
+    const done = try fixture.complete(login, "{}");
+    try testing.expectEqual(wire.STATUS_CORE_ERROR, done.code);
+    try expectContains(done.message, "does not exist");
+    try testing.expectEqual(@as(usize, 0), site.requestCount());
+    try testing.expectEqualStrings(session_before, try fixture.read("oauth/metask.json"));
+}
+
 test "L2 kernel login ABI: a re-sign-in while a session is stored keeps the chosen model and drops the old api_key" {
     var fixture: Fixture = undefined;
     try fixture.init();

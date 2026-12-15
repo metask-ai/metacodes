@@ -200,14 +200,51 @@ fn captureAuth(allocator: std.mem.Allocator, source: []const u8) !oauth.StoredSn
     return .{ .allocator = allocator, .path = path, .contents = contents };
 }
 
-fn resolveAuthPath(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
+const Resolved = union(enum) {
+    absent,
+    file: []u8,
+    dangling,
+};
+
+fn resolveAuth(allocator: std.mem.Allocator, path: []const u8) (error{ UnsafeAuthPath, AuthPathUnreachable } || std.mem.Allocator.Error)!Resolved {
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
     var resolved_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    if (pfs.finalPath(path_z, &resolved_buffer)) |resolved| return allocator.dupe(u8, std.mem.span(resolved));
+    if (pfs.finalPath(path_z, &resolved_buffer)) |resolved| {
+        if (pfs.pathKindNoFollow(resolved) != .regular) return error.UnsafeAuthPath;
+        return .{ .file = try allocator.dupe(u8, std.mem.span(resolved)) };
+    }
     return switch (pfs.pathKindNoFollow(path_z)) {
-        .missing => allocator.dupe(u8, path),
-        else => error.UnsafeAuthPath,
+        .missing => .absent,
+        .regular, .unavailable => error.AuthPathUnreachable,
+        .other => if (pfs.isSymlink(path_z)) resolveDanglingCheck(allocator, path, path_z) else error.UnsafeAuthPath,
+    };
+}
+
+fn resolveDanglingCheck(allocator: std.mem.Allocator, path: []const u8, path_z: [*:0]const u8) (error{ UnsafeAuthPath, AuthPathUnreachable } || std.mem.Allocator.Error)!Resolved {
+    var link_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const link = pfs.readLink(path_z, &link_buffer) orelse return error.AuthPathUnreachable;
+    const target = if (std.fs.path.isAbsolute(link))
+        try allocator.dupe(u8, link)
+    else
+        try std.fs.path.join(allocator, &.{ std.fs.path.dirname(path) orelse ".", link });
+    defer allocator.free(target);
+    const target_z = try allocator.dupeZ(u8, target);
+    defer allocator.free(target_z);
+    return switch (pfs.pathKindNoFollow(target_z)) {
+        .missing => .dangling,
+        .regular, .unavailable => error.AuthPathUnreachable,
+        .other => error.UnsafeAuthPath,
+    };
+}
+
+pub const AuthPathError = error{ DanglingAuthLink, UnsafeAuthPath, AuthPathUnreachable } || std.mem.Allocator.Error;
+
+fn resolveAuthPath(allocator: std.mem.Allocator, path: []const u8) AuthPathError![]u8 {
+    return switch (try resolveAuth(allocator, path)) {
+        .absent => allocator.dupe(u8, path),
+        .file => |file| file,
+        .dangling => error.DanglingAuthLink,
     };
 }
 
@@ -283,15 +320,27 @@ fn checkAuthFile(allocator: std.mem.Allocator, root: []const u8) !void {
     };
 }
 
-pub fn removeAuthFile(allocator: std.mem.Allocator, path: []const u8) !void {
+fn authRemoval(allocator: std.mem.Allocator, path: []const u8) (error{ UnsafeAuthPath, AuthPathUnreachable } || std.mem.Allocator.Error)!?[]u8 {
+    return switch (try resolveAuth(allocator, path)) {
+        .absent, .dangling => null,
+        .file => |file| file,
+    };
+}
+
+pub fn checkAuthRemoval(allocator: std.mem.Allocator, path: []const u8) (error{ UnsafeAuthPath, AuthPathUnreachable } || std.mem.Allocator.Error)!void {
+    if (try authRemoval(allocator, path)) |target| allocator.free(target);
+}
+
+pub fn removeAuthFile(allocator: std.mem.Allocator, path: []const u8) (error{ UnsafeAuthPath, AuthPathUnreachable, UnlinkFailed } || std.mem.Allocator.Error)!void {
+    const target = try authRemoval(allocator, path);
+    defer if (target) |owned| allocator.free(owned);
+    if (target) |owned| {
+        const target_z = try allocator.dupeZ(u8, owned);
+        defer allocator.free(target_z);
+        try unlinkAuthFile(target_z);
+    }
     const path_z = try allocator.dupeZ(u8, path);
     defer allocator.free(path_z);
-    if (!pfs.isSymlink(path_z)) return unlinkAuthFile(path_z);
-    var resolved_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    if (pfs.finalPath(path_z, &resolved_buffer)) |resolved| {
-        if (pfs.pathKindNoFollow(resolved) != .regular) return error.UnsafeAuthPath;
-        try unlinkAuthFile(resolved);
-    }
     try unlinkAuthFile(path_z);
 }
 
@@ -413,6 +462,30 @@ test "a sign-in is refused before anything is stored when auth.json cannot be re
     const after = try tmp.dir.readFileAlloc(std.testing.io, "oauth/metask.json", a, .limited(1 << 16));
     defer a.free(after);
     try std.testing.expectEqualStrings(session, after);
+}
+
+test "a sign-in is refused with the dangling-link reason when auth.json links to a file that does not exist" {
+    if (std.c.getenv(auth.AUTH_FILE_ENV) != null or std.c.getenv("METACODES_OAUTH_DIR") != null) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    try @import("platform").test_support.symlinkOrSkip(tmp.dir, std.testing.io, "missing.json", "auth.json", .{});
+    var failure: Failure = .{};
+    try std.testing.expectError(error.DanglingAuthLink, StoredSignIn.prepare(a, root, null, null, &failure));
+}
+
+test "a sign-in is refused as not a regular file when auth.json is a directory" {
+    if (std.c.getenv(auth.AUTH_FILE_ENV) != null or std.c.getenv("METACODES_OAUTH_DIR") != null) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    try tmp.dir.createDirPath(std.testing.io, "auth.json");
+    var failure: Failure = .{};
+    try std.testing.expectError(error.UnsafeAuthPath, StoredSignIn.prepare(a, root, null, null, &failure));
 }
 
 const TEST_TOKEN = "{\"access_token\":\"test-access\",\"refresh_token\":\"test-refresh\",\"expires_in\":3600,\"gateway_url\":\"https://example.com\",\"models_url\":\"https://example.com/v1/models\"}";

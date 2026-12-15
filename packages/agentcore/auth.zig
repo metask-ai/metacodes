@@ -936,7 +936,9 @@ fn requireOffered(worker: *const metask_sign_in.Worker, model: []const u8, effor
 
 const auth_file_message = "signed in, but the model choice could not be stored in auth.json";
 const auth_file_unreadable_message = "the sign-in was not stored: auth.json cannot be read, so it was left as it was";
-const auth_file_unsafe_message = "the Metask sign-in could not be removed: auth.json links to something other than a regular file, so nothing was removed";
+const auth_file_dangling_message = "the sign-in was not stored: auth.json is a link to a file that does not exist, so it was left as it was";
+const auth_file_not_regular_message = "the sign-in was not stored: auth.json is not a regular file or a link to one, so it was left as it was";
+const auth_file_unsafe_message = "the Metask sign-in was not revoked and nothing was removed: auth.json is not a regular file or a link to one, or its target cannot be reached";
 
 fn loadStored(root: []const u8, failure: *Failure) Error!core_auth.StoredCredentials {
     return core_auth.loadDefault(allocator, root) catch |err| switch (err) {
@@ -969,7 +971,12 @@ fn refuseStorage(failure: *Failure, err: anyerror, storage: stored_sign_in.Failu
         return refuseStep(failure, importMessage(restore_err), restore_err, "session");
     const message = switch (storage.step) {
         .session => importMessage(err),
-        .auth_file_read => if (err == error.OutOfMemory) importMessage(err) else auth_file_unreadable_message,
+        .auth_file_read => switch (err) {
+            error.OutOfMemory => importMessage(err),
+            error.DanglingAuthLink => auth_file_dangling_message,
+            error.UnsafeAuthPath => auth_file_not_regular_message,
+            else => auth_file_unreadable_message,
+        },
         .auth_file_write => auth_file_message,
     };
     return refuseStep(failure, message, err, @tagName(storage.step));
@@ -1082,6 +1089,10 @@ fn writeUnknownLogout(out: *Writer, name: []const u8) !void {
 }
 
 fn logoutMetask(out: *Writer, arena: std.mem.Allocator, root: []const u8, host: *provider_host.Host, failure: *Failure) Error!void {
+    sign_out.checkMetaskSignIns(allocator, root) catch |err| return switch (err) {
+        error.OutOfMemory => outOfMemory(failure),
+        error.UnsafeAuthPath => refuse(failure, wire.STATUS_CORE_ERROR, auth_file_unsafe_message),
+    };
     const paths = metaskPaths(arena, root);
     const revocation = metask_oauth.revokeStoredSession(root, metask_oauth.siteUrl(), REVOKE_WAIT_MS);
     offer_catalog.forgetMetask();
