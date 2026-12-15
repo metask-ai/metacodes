@@ -995,7 +995,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, dir
     }
 
     if (provider_name) |name| {
-        if (sign_ins) |held| login_status.printHostNotices(held.notices);
+        if (sign_ins) |held| printHostNotices(held.notices);
         // A provider whose own site hands out a key (OpenRouter's key grant)
         // signs in there unless a key is given: in the browser, or with
         // `--device-code` on another device.
@@ -1075,7 +1075,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, dir
                 std.debug.print("error: the kernel could not read the sign-in status\n", .{});
                 return 1;
             };
-            try login_status.print(allocator, state_dir, &held);
+            try printLoginStatus(allocator, state_dir, &held);
             return 0;
         },
         .api_key => {
@@ -1519,6 +1519,34 @@ fn runMetaskKeyLogin(allocator: std.mem.Allocator, key: []const u8) u8 {
     return 0;
 }
 
+fn printHostNotices(notices: auth_sdk.AuthHostNotices) void {
+    configuration.printHostNotices(notices.config_warning, notices.shadowed_notice);
+}
+
+fn printLoginStatus(allocator: std.mem.Allocator, state_dir: []const u8, signed: *const SignIns) !void {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var local = loadLocalConfig(allocator, arena, state_dir);
+    defer local.deinit();
+    const metask = signed.status.metask;
+    const file = metask.auth_file;
+    const preview = try startup.loginPreview(arena, state_dir, &local, .{
+        .session = metask.session != null,
+        .unreadable = file != null and file.?.state == .unreadable,
+        .browser = file != null and file.?.browser_sign_in,
+        .shell_key = metask.api_key_env,
+        .stored_key = file != null and file.?.api_key,
+    });
+    const command = invokedCommand(arena);
+    try login_status.print(arena, signed.status, &preview, command);
+    printHostNotices(signed.notices);
+    const chosen = if (preview.chosen_provider) |name| signed.find(name) else null;
+    const sources = app_providers_cli.keySources(arena);
+    const shadow = if (chosen) |provider| configuration.storedKeyOverride(provider.id, sources orelse &.{}, &local) else null;
+    login_status.printKeys(arena, chosen, sources, shadow, preview.env_path, command);
+}
+
 fn warnShadowed(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8) bool {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -1532,7 +1560,7 @@ fn warnShadowed(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8) b
 
 fn readSignIns(gpa: std.mem.Allocator) ?SignIns {
     const held = sign_in.read(gpa) orelse return null;
-    login_status.printHostNotices(held.notices);
+    printHostNotices(held.notices);
     return held;
 }
 
@@ -1945,7 +1973,7 @@ fn logoutThroughKernel(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
         return 1;
     }
     const result = answer.result.?.value;
-    login_status.printHostNotices(result.notices);
+    printHostNotices(result.notices);
     return switch (result.outcome) {
         .unknown => @import("app/providers_cli.zig").logoutLeftover(allocator, state_dir, provider),
         .metask => |value| printMetaskLogout(allocator, state_dir, value, gateway_default),
@@ -2090,7 +2118,7 @@ fn storeProviderOAuthToken(
         return 2;
     };
     const result = parsed.value;
-    login_status.printHostNotices(result.notices);
+    printHostNotices(result.notices);
     switch (result.outcome) {
         .stored => |replaced| {
             std.debug.print("Stored an OAuth login for provider '{s}'. No secret was printed.\n", .{result.provider});

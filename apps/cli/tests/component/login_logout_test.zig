@@ -1993,6 +1993,14 @@ test "login status reports the selected provider's stored key and shell preceden
         .described = true,
         .limit_usd = 5,
     }, 86400);
+    try case.write("state/.env", "OPENROUTER_API_KEY=" ++ RELAY_KEY ++ "\n");
+    const local = try runCli(&case, cli, &.{"METACODES_PROVIDER=openrouter"}, &.{ "login", "--status" });
+    try testing.expectEqual(@as(i32, 0), local.exit_code);
+    try expectContains(local.stderr, "OPENROUTER_API_KEY in ");
+    try expectContains(local.stderr, ".env is used before it");
+    try expectAbsent(local.stderr, SAVED_KEY);
+    try expectAbsent(local.stderr, RELAY_KEY);
+
     const env: []const []const u8 = &.{ "METACODES_PROVIDER=openrouter", "OPENROUTER_API_KEY=" ++ RELAY_KEY };
     const out = try runCli(&case, cli, env, &.{ "login", "status" });
     try testing.expectEqual(@as(i32, 0), out.exit_code);

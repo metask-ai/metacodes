@@ -110,7 +110,7 @@ pub fn pendingLocalSetup(root: []const u8, buffer: []u8) ?LocalSetup {
 }
 
 /// Set once the configuration warning has been shown.
-pub var startup_warning_reported: bool = false;
+var startup_warning_reported: bool = false;
 
 /// Build the provider runtime the way a session does: built-in profiles, the
 /// user's `custom_providers`, any configured catalogs, the credential pool, and
@@ -131,7 +131,13 @@ pub fn buildProviderHost(allocator: std.mem.Allocator) ?*provider_host.Host {
     var store = provider_config_store.Store.initHome(allocator, hostRoot()) catch return host;
     defer store.deinit();
     host.adoptDurableState(&store);
-    if (host.startup_warning) |why| {
+    var shadowed_buf: [256]u8 = undefined;
+    printHostNotices(host.startup_warning, host.shadowedNotice(&shadowed_buf));
+    return host;
+}
+
+pub fn printHostNotices(warning: ?[]const u8, shadowed: ?[]const u8) void {
+    if (warning) |why| {
         // Once per process. Startup builds this runtime more than once — route
         // resolution and credential scoping each need one — and repeating the
         // same warning reads as more than one problem.
@@ -147,19 +153,17 @@ pub fn buildProviderHost(allocator: std.mem.Allocator) ?*provider_host.Host {
             );
         }
     }
-    var shadowed_buf: [256]u8 = undefined;
-    if (host.shadowedNotice(&shadowed_buf)) |notice| {
+    if (shadowed) |notice| {
         if (!shadowed_notice_reported) {
             shadowed_notice_reported = true;
             std.debug.print("warning: {s}\n", .{notice});
         }
     }
-    return host;
 }
 
 /// Set once the notice about a configuration entry that names a built-in
 /// provider has been shown.
-pub var shadowed_notice_reported: bool = false;
+var shadowed_notice_reported: bool = false;
 
 pub fn hostRoot() []const u8 {
     const resolved = @import("metacodes-internal").util.state_root.resolve() catch return "";
@@ -363,14 +367,10 @@ pub fn refreshSignedInModels(allocator: std.mem.Allocator, io: std.Io, state_roo
     return try openrouter_catalog.refresh(allocator, io, state_root, stored.secret, null);
 }
 
-pub const KeyEnv = struct { name: []const u8, kind: []const u8, set: bool };
+const startup_view = @import("metacodes-base").app.startup_view;
+const KeyEnv = startup_view.KeyEnv;
 
-pub const KeySource = struct {
-    name: []const u8,
-    local: bool,
-};
-
-pub fn keySource(aliases: []const KeyEnv, fallback: ?provider_credential.EnvLookup, kind: enum { any, api_key }) ?KeySource {
+pub fn keySource(aliases: []const KeyEnv, fallback: ?provider_credential.EnvLookup, kind: enum { any, api_key }) ?startup_view.KeySource {
     for (aliases) |alias| {
         if (kind == .api_key and !std.mem.eql(u8, alias.kind, "api_key")) continue;
         if (alias.set) return .{ .name = alias.name, .local = false };
@@ -379,6 +379,13 @@ pub fn keySource(aliases: []const KeyEnv, fallback: ?provider_credential.EnvLook
     for (aliases) |alias| {
         if (kind == .api_key and !std.mem.eql(u8, alias.kind, "api_key")) continue;
         if (local.get(alias.name) != null) return .{ .name = alias.name, .local = true };
+    }
+    return null;
+}
+
+pub fn storedKeyOverride(id: []const u8, sources: []const startup_view.KeySources, local: *const state_env_mod.Loaded) ?startup_view.KeySource {
+    for (sources) |source| {
+        if (std.mem.eql(u8, source.id, id)) return keySource(source.key.env, local.lookup(), .any);
     }
     return null;
 }

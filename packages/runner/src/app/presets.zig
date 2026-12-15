@@ -32,6 +32,7 @@ const types = @import("metacodes-internal").types;
 const config_doc = @import("metacodes-internal").provider.config_doc;
 const registry_mod = @import("metacodes-internal").provider.registry;
 const provider_startup = @import("metacodes-internal").provider.startup;
+const startup_view = @import("metacodes-base").app.startup_view;
 const startup_order = @import("startup_order.zig");
 const state_env = @import("state_env.zig");
 const pfs = @import("metacodes-internal").platform.fs;
@@ -48,14 +49,14 @@ pub const Origin = enum { flag, shell };
 /// startup order, and what the start needs to report or apply them.
 pub const Facts = struct {
     /// Level 2.
-    named: startup_order.Preset = .none,
+    named: startup_view.Preset = .none,
     named_origin: Origin = .flag,
     /// Level 3: the working directory's key ("" when the working directory
     /// cannot be read), and what it remembers.
     directory: []const u8 = "",
-    directory_preset: startup_order.Preset = .none,
+    directory_preset: startup_view.Preset = .none,
     /// Level 6: `METACODES_PRESET` in `.env`.
-    local_preset: startup_order.Preset = .none,
+    local_preset: startup_view.Preset = .none,
     /// config.json, and why it cannot be read when it cannot.
     config_path: []const u8 = "",
     unreadable: ?[]const u8 = null,
@@ -77,7 +78,7 @@ pub const Facts = struct {
     }
 
     /// The preset a decision by preset (`Decision.byPreset`) applies.
-    pub fn decided(self: *const Facts, decision: startup_order.Decision) ?startup_order.Preset.Found {
+    pub fn decided(self: *const Facts, decision: startup_view.Decision) ?startup_view.Preset.Found {
         const preset = switch (decision) {
             .preset => self.named,
             .directory_preset => self.directory_preset,
@@ -176,12 +177,12 @@ fn judge(
     registry: ?*const registry_mod.ProviderRegistry,
     name: ?[]const u8,
     chosen: *std.ArrayList(Facts.Chosen),
-) error{OutOfMemory}!startup_order.Preset {
+) error{OutOfMemory}!startup_view.Preset {
     const wanted = name orelse return .none;
     const doc = document orelse return .{ .unknown = wanted };
     const entry = doc.preset(wanted) orelse return .{ .unknown = wanted };
     try chosen.append(arena, .{ .name = wanted, .selection = entry.selection });
-    var found: startup_order.Preset.Found = .{ .name = wanted };
+    var found: startup_view.Preset.Found = .{ .name = wanted };
     if (registry) |reg| {
         const outcome = try provider_startup.resolveSelection(arena, reg, entry.selection);
         switch (outcome) {

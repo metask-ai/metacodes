@@ -205,7 +205,9 @@ const Added = struct {
     had_stored_key: bool,
 };
 
-const KeyEnv = configuration.KeyEnv;
+const startup_view = @import("metacodes-base").app.startup_view;
+const KeyEnv = startup_view.KeyEnv;
+const KeySources = startup_view.KeySources;
 const Route = struct { protocol: []const u8 };
 const ListedChannel = struct { id: []const u8, base_url: []const u8, routes: []const Route };
 const ListedName = struct { id: []const u8 };
@@ -221,12 +223,6 @@ pub fn storedKeyShadowNotice(gpa: std.mem.Allocator, id: []const u8, state_root:
     }
     return std.fmt.bufPrint(buffer, "{s} is set in your shell and is used before the stored key: unset it to use the key you just stored.", .{shadow.name}) catch null;
 }
-
-pub const KeySources = struct {
-    id: []const u8,
-    display_name: []const u8,
-    key: struct { env: []const KeyEnv },
-};
 
 pub fn keySources(arena: std.mem.Allocator) ?[]const KeySources {
     const Sources = struct { providers: []const KeySources };

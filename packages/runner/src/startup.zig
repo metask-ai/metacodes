@@ -14,8 +14,8 @@ const app_state_env = @import("app/state_env.zig");
 const state_env_mod = app_state_env;
 const app_route_state = @import("app/route_state.zig");
 const route_state_mod = app_route_state;
-const app_startup_order = @import("app/startup_order.zig");
-const startup_order = app_startup_order;
+const startup_view = @import("metacodes-base").app.startup_view;
+const startup_order = @import("app/startup_order.zig");
 const app_presets = @import("app/presets.zig");
 const metask_session_list = @import("app/metask_session_list.zig");
 const presets_mod = app_presets;
@@ -54,7 +54,7 @@ const system_prompt = @import("metacodes-internal").core.system_prompt;
 const prompt_sections = @import("metacodes-internal").core.prompt_sections;
 const session_id = @import("metacodes-internal").core.session_id;
 const writer_backend = @import("metacodes-internal").core.writer_backend;
-const StoredDefault = startup_order.StoredDefault;
+const StoredDefault = startup_view.StoredDefault;
 const web_surface = @import("web_surface.zig");
 const teamwork_host = @import("teamwork_host.zig");
 const headless = @import("headless.zig");
@@ -886,7 +886,6 @@ const argsIter = launch.argsIter;
 pub const routing = @import("routing.zig");
 pub const MetaskSearch = routing.MetaskSearch;
 pub const MetaskList = routing.MetaskList;
-pub const PinOutlook = routing.PinOutlook;
 const MetaskSessionError = routing.MetaskSessionError;
 pub fn lookUpStoredDefault(allocator: std.mem.Allocator, config: types.Config, metask: ?MetaskSearch) ?routing.StoredLookup {
     return routing.lookUpStoredDefault(allocator, config, metask, invokedCommand);
@@ -901,9 +900,72 @@ const renewal_failed_alert = routing.renewal_failed_alert;
 pub fn applyStoredDefault(config: *types.Config, allocator: std.mem.Allocator, metask: ?MetaskSearch) bool {
     return routing.applyStoredDefault(config, allocator, metask, invokedCommand);
 }
-pub fn storedPinOutlook(arena: std.mem.Allocator, config: types.Config, metask_session: bool) PinOutlook {
-    return routing.storedPinOutlook(arena, config, metask_session, invokedCommand);
+fn metaskKeySource(oauth_first: bool, local_key: bool, login: startup_view.Login) ?startup_view.MetaskKey {
+    if (std.c.getenv(auth.RUNTIME_API_KEY_FD_ENV) != null) return .descriptor;
+    if (login.unreadable) return .unreadable;
+    if (oauth_first and login.browser) return .browser;
+    if (login.shell_key) return .shell;
+    if (local_key) return .local;
+    if (login.stored_key) return .stored;
+    if (login.browser) return .browser;
+    return null;
 }
+
+pub fn loginPreview(arena: std.mem.Allocator, state_dir: []const u8, local: *const state_env_mod.Loaded, login: startup_view.Login) !startup_view.Preview {
+    var config: types.Config = .{ .state_root = state_dir };
+    applyAuthPrecedenceEnv(&config);
+    const inputs = routing.prepareStartup(arena, &config, local, .status);
+    const presets = &inputs.presets;
+    const oauth_first = config.auth_precedence == .oauth_first;
+    const key = metaskKeySource(oauth_first, inputs.local_metask_key != null, login);
+    var facts = routing.startupFactsWithSignIn(arena, config, local, inputs.local_metask_key, presets, invokedCommand, .{
+        .key = key != null,
+        .session = login.session,
+    });
+    var outlook: ?startup_view.PinOutlook = null;
+    if (facts.stored_default == .unresolved) {
+        const pin = facts.stored_default.unresolved;
+        const result = routing.storedPinOutlook(arena, config, facts.metask_session and !facts.metask_key_requested, invokedCommand);
+        outlook = result;
+        if (result == .unavailable) facts.stored_default = .{ .unavailable = .{ .pin = pin, .why = "no model list on this machine has it" } };
+    }
+    const decision = startup_order.decide(facts);
+    const preset = presets.decided(decision);
+    const accepted = try arena.alloc([]const u8, local.accepted.len);
+    for (local.accepted, accepted) |entry, *name| name.* = entry.name;
+    const ignored = try arena.alloc([]const u8, local.ignored.len);
+    for (local.ignored, ignored) |entry, *name| name.* = entry.name;
+
+    return .{
+        .facts = facts,
+        .decision = decision,
+        .pin_outlook = outlook,
+        .preset = preset,
+        .directory = presets.directory,
+        .config_path = presets.config_path,
+        .unreadable = presets.unreadable,
+        .defined = presets.defined,
+        .provider_profile = config.provider_profile,
+        .chosen_provider = switch (decision) {
+            .named => config.provider_profile,
+            .preset, .directory_preset, .local_preset => if (preset) |found| found.provider else null,
+            .stored_default => if (facts.stored_default == .usable) facts.stored_default.usable.provider else null,
+            .local_provider => facts.local.provider.name,
+            else => null,
+        },
+        .model = if (config.model_explicit) config.model else if (decision == .local_provider) local.get(state_env_mod.model_variable) else null,
+        .oauth_first = oauth_first,
+        .metask_key = key,
+        .local_metask_key = inputs.local_metask_key != null,
+        .file_has_metask_key = local.get("METASK_API_KEY") != null,
+        .file_names_provider = local.get(state_env_mod.provider_variable) != null,
+        .env_path = if (local.path.len > 0) local.path else ".env",
+        .env_state = local.status,
+        .accepted = accepted,
+        .ignored = ignored,
+    };
+}
+
 fn failUnavailableDefault(allocator: std.mem.Allocator, unavailable: StoredDefault.Unavailable, config_path: []const u8, metask_session: bool) noreturn {
     routing.failUnavailableDefault(allocator, unavailable, config_path, metask_session, invokedCommand);
 }
@@ -929,12 +991,12 @@ pub fn storedDefaultOn(
 }
 pub const baseUrlFollowsFlag = routing.baseUrlFollowsFlag;
 pub const applyAuthPrecedenceEnv = routing.applyAuthPrecedenceEnv;
-pub fn startupFacts(allocator: std.mem.Allocator, config: types.Config, local: *const state_env_mod.Loaded, local_metask_key: ?[]const u8, presets: *const presets_mod.Facts) startup_order.Facts {
+pub fn startupFacts(allocator: std.mem.Allocator, config: types.Config, local: *const state_env_mod.Loaded, local_metask_key: ?[]const u8, presets: *const presets_mod.Facts) startup_view.Facts {
     return routing.startupFacts(allocator, config, local, local_metask_key, presets, invokedCommand);
 }
 pub const presetFacts = routing.presetFacts;
 const unchosenDirectoryError = routing.unchosenDirectoryError;
-fn applyDecidedPreset(config: *types.Config, allocator: std.mem.Allocator, local: *const state_env_mod.Loaded, facts: *const presets_mod.Facts, decision: startup_order.Decision, metask: ?MetaskSearch) routing.PresetOutcome {
+fn applyDecidedPreset(config: *types.Config, allocator: std.mem.Allocator, local: *const state_env_mod.Loaded, facts: *const presets_mod.Facts, decision: startup_view.Decision, metask: ?MetaskSearch) routing.PresetOutcome {
     return routing.applyDecidedPreset(config, allocator, local, facts, decision, metask, invokedCommand);
 }
 const browserSignInKey = routing.browserSignInKey;
