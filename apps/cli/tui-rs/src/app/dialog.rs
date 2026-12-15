@@ -389,6 +389,38 @@ impl QuestionState {
     }
 }
 
+fn noted(label: &str, index: usize, st: &QuestionState) -> String {
+    match st.notes.get(index) {
+        Some(note) if !note.is_empty() => format!("{label}\nNotes: {note}"),
+        _ => label.to_string(),
+    }
+}
+
+fn multi_values(q: &AskQuestion, st: &QuestionState) -> Vec<String> {
+    let mut values: Vec<String> = q
+        .options
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| st.checked.get(*i).copied().unwrap_or(false))
+        .map(|(i, o)| noted(&o.label, i, st))
+        .collect();
+    if !st.other.is_empty() {
+        values.push(st.other.clone());
+    }
+    values
+}
+
+fn answer_of(q: &AskQuestion, s: &QuestionState) -> Option<Vec<String>> {
+    if q.multi {
+        if s.answer.is_some() && s.selected == q.options.len() + 1 {
+            return s.answer.clone();
+        }
+        let values = multi_values(q, s);
+        return (!values.is_empty()).then_some(values);
+    }
+    s.answer.clone()
+}
+
 impl AskDialog {
     pub fn new(questions: Vec<AskQuestion>) -> Self {
         let states = questions.iter().map(QuestionState::new).collect();
@@ -438,13 +470,13 @@ impl AskDialog {
             self.questions
                 .iter()
                 .zip(&self.states)
-                .map(|(q, s)| match &s.answer {
-                    Some(a) => a.clone(),
-                    None => q
-                        .options
-                        .first()
-                        .map(|o| vec![o.label.clone()])
-                        .unwrap_or_default(),
+                .map(|(q, s)| {
+                    answer_of(q, s).unwrap_or_else(|| {
+                        q.options
+                            .first()
+                            .map(|o| vec![o.label.clone()])
+                            .unwrap_or_default()
+                    })
                 })
                 .collect(),
         ))
@@ -460,6 +492,10 @@ impl AskDialog {
             st.answered = true;
             return;
         }
+        if q.multi {
+            st.answered = !multi_values(q, st).is_empty();
+            return;
+        }
         if st.selected == real {
             if st.other.is_empty() {
                 return;
@@ -468,22 +504,7 @@ impl AskDialog {
             st.answered = true;
             return;
         }
-        if q.multi {
-            let values: Vec<String> = q
-                .options
-                .iter()
-                .zip(&st.checked)
-                .filter(|(_, on)| **on)
-                .map(|(o, _)| o.label.clone())
-                .collect();
-            if values.is_empty() {
-                return;
-            }
-            st.answer = Some(values);
-            st.answered = true;
-            return;
-        }
-        st.answer = Some(vec![q.options[st.selected].label.clone()]);
+        st.answer = Some(vec![noted(&q.options[st.selected].label, st.selected, st)]);
         st.answered = true;
     }
 
@@ -679,7 +700,7 @@ impl AskDialog {
                     st.other.push(' ');
                 } else if multi && st.selected != real + 1 {
                     st.checked[st.selected] = !st.checked[st.selected];
-                    st.answered = st.checked.iter().any(|c| *c);
+                    st.answered = st.checked.iter().any(|c| *c) || !st.other.is_empty();
                 }
             }
             KeyCode::Char(c @ '1'..='9') if !ctrl => {
@@ -688,7 +709,7 @@ impl AskDialog {
                     st.selected = idx;
                     if multi && idx < real {
                         st.checked[idx] = !st.checked[idx];
-                        st.answered = st.checked.iter().any(|c| *c);
+                        st.answered = st.checked.iter().any(|c| *c) || !st.other.is_empty();
                     } else if !multi && idx < real {
                         self.commit();
                         return self.advance();

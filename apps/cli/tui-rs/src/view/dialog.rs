@@ -270,7 +270,7 @@ fn preview_box(d: &AskDialog, preview: &str, inner: usize) -> Vec<Line<'static>>
             Span::styled("Notes: ".to_string(), dim),
             Span::raw(note),
         ]));
-    } else {
+    } else if !st.editing_note {
         out.push(Line::styled("Notes: press n to add notes".to_string(), dim));
     }
     out
@@ -346,7 +346,11 @@ pub fn ask_lines(d: &AskDialog, cols: u16, unicode: bool) -> Vec<Line<'static>> 
         });
         text.push_str(&format!("{}. ", idx + 1));
         if q.multi && idx < real + 1 {
-            let on = idx < real && st.checked[idx];
+            let on = if idx < real {
+                st.checked[idx]
+            } else {
+                !st.other.is_empty()
+            };
             text.push_str(match (on, unicode) {
                 (false, _) => "[ ] ",
                 (true, true) => "[✔] ",
