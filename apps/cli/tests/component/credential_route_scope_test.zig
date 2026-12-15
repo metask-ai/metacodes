@@ -583,15 +583,19 @@ fn deviceSessionApp(case: *Case, metask_origin: []const u8, io: std.Io) !*App {
     return deviceSessionAppOn(case, metask_origin, io, null);
 }
 
-fn deviceSessionAppOn(case: *Case, metask_origin: []const u8, io: std.Io, selected_offer: ?[]const u8) !*App {
-    try case.setEnv("RELAY_TOKEN", RELAY_KEY);
-    const now = core.util_time.nowUnix();
+fn storeDeviceLogin(case: *Case, metask_origin: []const u8, now: i64) !void {
     try case.storeOAuthLogin("metask", .{
         .access_token = METASK_ACCESS,
         .refresh_token = "fake-metask-refresh",
         .expires_in_seconds = 3600,
         .gateway_url = metask_origin,
     }, now);
+}
+
+fn deviceSessionAppOn(case: *Case, metask_origin: []const u8, io: std.Io, selected_offer: ?[]const u8) !*App {
+    try case.setEnv("RELAY_TOKEN", RELAY_KEY);
+    const now = core.util_time.nowUnix();
+    try storeDeviceLogin(case, metask_origin, now);
     try case.storeOAuthLogin("house-oauth", .{
         .access_token = OAUTH_ACCESS_1,
         .refresh_token = "fake-oauth-refresh-1",
@@ -736,6 +740,17 @@ test "L2 credential scope: a Metask sign-in stored for the session's gateway is 
     try std.testing.expect(app.oauth_session == null);
     try std.testing.expect(try app.refreshRouteCredential());
     try std.testing.expectEqualStrings("fake-metask-access-0011", app.api_key);
+
+    const updates = app.sessionUpdates();
+    try storeDeviceLogin(&case, metask_origin, now);
+    try std.testing.expectEqual(App.MetaskLoginAdoption.adopted, app.adoptMetaskLogin());
+    const changed = updates.refresh_route(updates.ctx);
+    try std.testing.expect(changed.refresh_error == null);
+    try std.testing.expect(changed.credential_changed);
+    try std.testing.expectEqualStrings(METASK_ACCESS, changed.route.binding.?.api_key);
+    const same = updates.refresh_route(updates.ctx);
+    try std.testing.expect(same.refresh_error == null);
+    try std.testing.expect(!same.credential_changed);
 }
 
 test "L2 credential scope: a gateway model served only on Chat Completions is listed on the Metask sign-in's Chat route alone" {

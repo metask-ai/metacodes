@@ -26,6 +26,42 @@ fn session(ctx: *anyopaque) *App {
     return @ptrCast(@alignCast(ctx));
 }
 
+pub fn interaction(app: *App) host.Interaction {
+    return .{
+        .ctx = app,
+        .routes = app.modelRoutes(),
+        .settings = settings,
+        .cancel = cancel,
+        .background = background,
+        .select_directory = selectDirectory,
+    };
+}
+
+fn settings(ctx: *anyopaque) host.Interaction.Settings {
+    const app = session(ctx);
+    const permission = &app.permission_ctx;
+    const Permissions = @import("metacodes-base").app.session_inputs.Permissions;
+    return .{
+        .cwd = app.cwd_abs,
+        .state_root = app.stateRoot(),
+        .verbose = app.config.verbose,
+        .persists = Permissions.alwaysComesBack(permission.always_allow == .settings_file, permission.match_ctx.home, permission.match_ctx.project_root, app.project_dir),
+    };
+}
+
+fn cancel(ctx: *anyopaque) void {
+    const app = session(ctx);
+    app.cancelInFlightRequest(&app.abort);
+}
+
+fn background(ctx: *anyopaque) void {
+    session(ctx).background_request.store(true, .release);
+}
+
+fn selectDirectory(ctx: *anyopaque, dir: []const u8) error{OutOfMemory}!void {
+    try session(ctx).setSessionSelectionDir(dir);
+}
+
 fn launch(ctx: *anyopaque) @import("metacodes-base").app.session_inputs.Launch {
     return session(ctx).sessionLaunch();
 }

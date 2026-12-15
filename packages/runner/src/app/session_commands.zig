@@ -110,10 +110,17 @@ fn teammateLaunch(ctx: *anyopaque) ?inputs.Launch {
 fn refreshRoute(ctx: *anyopaque) Updates.Routing {
     const app = session(ctx);
     var failure: ?anyerror = null;
-    _ = app.refreshRouteCredential() catch |err| {
+    const changed = app.refreshRouteCredential() catch |err| blk: {
         failure = err;
+        break :blk false;
     };
-    return .{ .route = app.sessionRoute(), .tiers = app.sessionTiers(), .refresh_error = failure };
+    return .{
+        .route = app.sessionRoute(),
+        .tiers = app.sessionTiers(),
+        .refresh_error = failure,
+        .credential_changed = changed,
+        .provider_profile = app.config.provider_profile,
+    };
 }
 
 fn recordMode(ctx: *anyopaque, mode: PermissionMode) void {

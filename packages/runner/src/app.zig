@@ -5986,6 +5986,10 @@ pub const App = struct {
         return @import("app/session_host.zig").bind(app);
     }
 
+    pub fn sessionInteraction(app: *App) session_host.Interaction {
+        return @import("app/session_host.zig").interaction(app);
+    }
+
     pub fn sessionUpdates(app: *App) inputs.Updates {
         return @import("app/session_commands.zig").updates(app);
     }

@@ -126,6 +126,19 @@ An append-only permission store can supply `Permissions.remembered_count`
 to skip rebuilding unchanged rules between turns. Without the callback,
 read a new snapshot. Keep the previous rules if a refresh fails.
 
+The terminal binds `app.session_host.Interaction` once. Read its settings
+again before starting an input watcher. A worktree or directory change can
+affect whether a saved permission will be read on the next launch. Keep
+the route picker on the live session and update its selection directory
+after switching foreground sessions. Use the active SDK run for input
+control when available. During startup waits and compaction, the fallback
+cancels the provider currently in use.
+
+At idle, read the current route without refreshing credentials. Before a
+turn, use one `refresh_route` result for the active route and model tiers.
+Propagate a changed credential to the team and foreground and background
+sessions only when `credential_changed` is true.
+
 Web and daemon drivers bind `app.session_inputs.Updates` once per session.
 Use `refresh_route` after a selection and before each run. If the credential
 refresh fails, report the error and use the returned active route and tiers.

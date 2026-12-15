@@ -60,12 +60,6 @@ pub fn firstSelected(options: []const Option, hard_to_undo_call: bool) usize {
     return 0;
 }
 
-pub fn alwaysComesBack(writes_settings_file: bool, home: []const u8, write_root: []const u8, read_root: ?[]const u8) bool {
-    const project = read_root orelse return false;
-    if (!writes_settings_file or home.len == 0) return false;
-    return std.mem.eql(u8, write_root, project);
-}
-
 pub fn optionLabel(buf: []u8, choice: PermissionChoice, tool_name: []const u8) []const u8 {
     return switch (choice) {
         .allow_once => "Yes, once",
@@ -395,6 +389,7 @@ test "render: the title, the tool, its arguments and the four answers saying wha
 }
 
 test "always is offered only where guard writes the rule to the project settings the next start reads" {
+    const alwaysComesBack = @import("metacodes-base").app.session_inputs.Permissions.alwaysComesBack;
     try testing.expect(alwaysComesBack(true, "/home/u", "/repo", "/repo"));
     try testing.expect(!alwaysComesBack(true, "/home/u", "/tmp/not-a-repo", null));
     try testing.expect(!alwaysComesBack(true, "/home/u", "/home/u", null));
