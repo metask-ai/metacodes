@@ -162,6 +162,13 @@ model list for the call. Only after the SDK finishes successfully should
 `finish_metask` apply any default removal and return the active model name,
 borrowed until the next route change.
 
+When verifying a stored sign-in, call `platform.fs.regularFileIdentity`
+on the descriptor used to read the file. Compare the identity alongside
+the path metadata and content digest. An atomic replacement can preserve
+both the bytes and timestamps. The identity uses the volume and file ID
+on Windows and the device and inode on POSIX. A non-regular file returns
+null. A failed identity query returns `error.StatFailed`.
+
 For a one-shot MCP check, the CLI passes an `app.mcp_probe.Request` to the
 product runtime. Adding a server selects its name, listing selects all
 servers, and `--no-check` skips the call. The runtime waits for the selected

@@ -135,6 +135,7 @@ pub const StoredSignIn = struct {
 
 const Stamp = struct {
     info: pfs.PathStat,
+    identity: pfs.FileIdentity,
     digest: [32]u8,
 
     fn capture(path: []const u8) !Stamp {
@@ -146,7 +147,7 @@ const Stamp = struct {
         if (@hasField(pfs.O, "NONBLOCK")) flags.NONBLOCK = true;
         const fd = try pfs.openZ(path_z, flags, 0);
         defer pfs.close(fd);
-        if (!(try pfs.fileInfo(fd)).is_regular) return error.SignInChanged;
+        const identity = try pfs.regularFileIdentity(fd) orelse return error.SignInChanged;
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         var buffer: [4096]u8 = undefined;
         defer std.crypto.secureZero(u8, &buffer);
@@ -157,11 +158,11 @@ const Stamp = struct {
         }
         const after = pfs.statNoFollow(path_z) catch return error.SignInChanged;
         if (!before.eql(after)) return error.SignInChanged;
-        return .{ .info = after, .digest = hash.finalResult() };
+        return .{ .info = after, .identity = identity, .digest = hash.finalResult() };
     }
 
     fn eql(left: Stamp, right: Stamp) bool {
-        return left.info.eql(right.info) and std.mem.eql(u8, &left.digest, &right.digest);
+        return left.info.eql(right.info) and std.meta.eql(left.identity, right.identity) and std.mem.eql(u8, &left.digest, &right.digest);
     }
 };
 
@@ -290,6 +291,10 @@ test "stored sign-in rollback preserves later key session deletion and same-byte
                 const bytes = try oauth.readFile(a, auth_path);
                 defer auth.secureFree(a, bytes);
                 try @import("metacodes-base").util.fs.writeAtomicPrivate(a, auth_path, bytes);
+                const original = transaction.state.committed.choice.?;
+                var replacement = try Stamp.capture(auth_path);
+                replacement.info = original.info;
+                try std.testing.expect(!original.eql(replacement));
             },
         }
         var before_auth = try captureAuth(a, auth_path);
