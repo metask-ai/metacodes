@@ -523,6 +523,7 @@ pub struct UiState {
     pub pending_mode: Option<String>,
     pub mcp: mcp::Watch,
     pub forget_fill: Option<(Instant, String)>,
+    pub key_repeat: bool,
     pub session_pastes: Vec<usize>,
 }
 
@@ -635,6 +636,7 @@ impl UiState {
             pending_mode: None,
             mcp: mcp::Watch::default(),
             forget_fill: None,
+            key_repeat: false,
             session_pastes: Vec::new(),
         };
         state.push_banner();
@@ -1135,7 +1137,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             } else {
                 false
             };
+            state.key_repeat = key.kind == KeyEventKind::Repeat;
             let mut fx = dispatch_key(state, key, now);
+            state.key_repeat = false;
             if cleared && !redraws(&fx) {
                 fx.push(Effect::Redraw);
             }
@@ -2361,13 +2365,25 @@ pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
 const FORGET_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 
 fn forget_blocked(state: &mut UiState, text: &str) -> bool {
+    let forget = state
+        .slash_rows
+        .iter()
+        .any(|row| row.arg_of == login::FORGET_PARENT && row.name == text);
+    if !forget {
+        return false;
+    }
+    if state.key_repeat {
+        return true;
+    }
     let Some((filled_at, armed)) = state.forget_fill.clone() else {
         return false;
     };
     if armed != text {
         return false;
     }
-    if state.clock.saturating_duration_since(filled_at) < FORGET_DELAY {
+    let now = state.clock;
+    if now.saturating_duration_since(filled_at) < FORGET_DELAY {
+        state.forget_fill = Some((now, armed));
         return true;
     }
     state.forget_fill = None;
@@ -3473,9 +3489,6 @@ fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
                 let cmd = slash[sel];
                 state.menu_sel = 0;
                 let forget = cmd.arg_of == login::FORGET_PARENT;
-                if forget && key.kind == KeyEventKind::Repeat {
-                    return Some(vec![Effect::Redraw]);
-                }
                 if cmd.requires_args() || (forget && state.composer.text() != cmd.name) {
                     let text = complete::slash_line(&cmd);
                     state.set_draft(&text);

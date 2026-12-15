@@ -671,3 +671,27 @@ fn an_unclosed_quote_mid_sentence_keeps_the_at_menu() {
     type_str(&mut d.state, "she said \"x @al");
     assert_eq!(d.state.at_menu(), vec!["alpha.txt".to_string()]);
 }
+
+#[test]
+fn a_held_enter_every_400_ms_runs_nothing_and_a_pause_lets_the_next_enter_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = logout_row_filled(dir.path());
+    for _ in 0..8 {
+        d.state.clock += Duration::from_millis(400);
+        tap(&mut d.state, KeyCode::Enter);
+    }
+    assert_eq!(d.state.composer.text(), "/logout openrouter");
+    d.state.clock += Duration::from_millis(1100);
+    tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
+fn a_repeated_enter_after_escape_never_runs_the_row_at_any_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = logout_row_filled(dir.path());
+    tap(&mut d.state, KeyCode::Esc);
+    d.state.clock += Duration::from_secs(5);
+    press_repeat(&mut d.state, KeyCode::Enter);
+    assert_eq!(d.state.composer.text(), "/logout openrouter");
+}
