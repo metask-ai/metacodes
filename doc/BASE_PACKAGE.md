@@ -192,6 +192,15 @@ after switching foreground sessions. Use the active SDK run for input
 control when available. During startup waits and compaction, the fallback
 cancels the provider currently in use.
 
+Startup and interactive resume both return a `ResumedConversation`. A
+restored model name is borrowed until the next route change. For interactive
+resume, validate the saved ID and replace the SDK session before passing its
+directory to `Interaction.select_directory` with `.restore`. If the directory
+or stored route is unavailable, keep the current model. Use `.follow` for
+other foreground changes, including startup after it already restored the
+route. Replay uses the current workspace and verbosity. Exit hints use the
+foreground SDK session ID and only the explicit paths in `resume_options`.
+
 After synchronizing the route, call `Interaction.turn` with the foreground
 permission mode, including a pending choice. The result borrows the active
 model and policy strings until the next change. Serialize the constraints

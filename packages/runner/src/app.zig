@@ -5181,7 +5181,7 @@ pub const App = struct {
     /// messages (App.init opened one at zero, which would append them a second
     /// time), the session's goal and its own model route (`--resume <id>`
     /// prints the result, as `/resume` does). Leaves the App unchanged on error.
-    pub fn resumePersistedConversation(app: *App) !ResumedConversation {
+    pub fn resumePersistedConversation(app: *App) !session_host.ResumedConversation {
         std.debug.assert(app.conversation.len() == 0);
         if (app.transcript_conflict != null) return error.SessionAlreadyOpen;
         if (app.transcript_format_unsupported != null) return error.UnsupportedTranscriptFormat;
@@ -5203,29 +5203,15 @@ pub const App = struct {
         return .{ .messages = app.conversation.len(), .route = route };
     }
 
-    /// What resuming a stored session restored.
-    pub const ResumedConversation = struct {
-        messages: usize,
-        route: RouteRestore,
-    };
-
-    /// The resumed session's own model route (`restoreSessionSelection`).
-    pub const RouteRestore = union(enum) {
-        /// It stored none; the current route serves it.
-        kept,
-        restored,
-        /// It stored one that no longer resolves; the current route is kept.
-        unavailable: anyerror,
-    };
-
     /// Restore the route the session being resumed committed, and keep the
     /// writer's `metadata.model` on the route that will serve it (the writer
     /// was opened before the route changed).
-    pub fn restoreSessionRoute(app: *App) RouteRestore {
+    pub fn restoreSessionRoute(app: *App) session_host.RouteRestore {
         const restored = app.restoreSessionSelection() catch |err| return .{ .unavailable = err };
         if (!restored) return .kept;
-        if (app.transcript_writer) |*writer| writer.model = app.activeModel();
-        return .restored;
+        const model = app.activeModel();
+        if (app.transcript_writer) |*writer| writer.model = model;
+        return .{ .restored = model };
     }
 
     /// This session's transcript is on disk: it persisted a turn, or it was
