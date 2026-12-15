@@ -206,13 +206,17 @@ status, compatibility boundaries, and entry points are defined by
   exits non-zero (for example vim `:cq`) leaves the draft or note as it was;
   the draft's temporary file path is shell-quoted, so a temp directory with
   spaces or special characters works.
+  The exit code shown is the editor's real code (a signal exit is 128 plus the
+  signal number); the Memory edit message (`/memory edit`) shows the same code.
 - **The transcript viewer is `/transcript` only in the Rust TUI:** Ctrl+X Ctrl+O
   is gone, Ctrl+O no longer closes the viewer (q and Esc do), and the viewer's
   footer and the fold hint name `/transcript`.
 - **Ctrl+X Ctrl+K stops background agents as well as background shells in the
   Rust TUI:** the count in `[killed N background task(s)]` includes both; the
   agent list hint says "stop all background tasks", and pressing Ctrl+X shows
-  `ctrl+k to stop all background tasks` in the footer until the next key.
+  `ctrl+k to stop all background tasks` in the footer until the next key. After
+  Ctrl+X, any key other than Ctrl+K only cancels the prefix: it triggers nothing
+  and is not typed.
 - **The "new content below" banner in the Rust TUI no longer says
   `(Ctrl+End to jump)`:** Ctrl+End itself is unchanged.
 - **Ctrl+Alt+H no longer deletes a word in the Rust TUI composer:** on Windows
