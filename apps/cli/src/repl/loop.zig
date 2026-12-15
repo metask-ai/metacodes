@@ -439,7 +439,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             if (trimmed[0] == '/') {
                 feedback_flow.cancel();
             } else {
-                feedback_flow.answer(feedbackContext(app), trimmed);
+                feedback_flow.answer(feedbackContext(&turn_host), trimmed);
                 continue;
             }
         }
@@ -642,7 +642,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .feedback => {
-                    feedback_flow.startSuggestion(feedbackContext(app), command.args);
+                    feedback_flow.startSuggestion(feedbackContext(&turn_host), command.args);
                     continue;
                 },
                 .bug => {
@@ -1278,13 +1278,12 @@ fn publishCredential(host: *const TurnHost, routing: session_inputs.Updates.Rout
     };
 }
 
-fn feedbackContext(app: *app_mod.App) feedback_flow_mod.Context {
+fn feedbackContext(host: *const TurnHost) feedback_flow_mod.Context {
+    const interaction = &host.start.interaction;
     return .{
-        .root = app.stateRoot(),
-        .session = app.session_id,
-        .dir = app.sessionDir(),
-        .model = app.displayModel(),
-        .provider = app.providerLabel(),
+        .root = interaction.settings(interaction.ctx).state_root,
+        .labels = interaction.model_labels(interaction.ctx),
+        .frontend = host.frontend,
     };
 }
 
@@ -1326,14 +1325,14 @@ fn compactAbi(host: *const TurnHost) history_commands.CompactError!history_comma
 const COMPACT_VERB = "Compacting";
 
 fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request) !void {
-    const app = host.app;
+    const interaction = &host.start.interaction;
     const allocator = host.allocator;
-    if (refusedUnbound(&host.start.interaction, host.allocator)) return;
+    if (refusedUnbound(interaction, host.allocator)) return;
     cmd_output.end();
     const gen_region = host.region;
     if (gen_region) |r| r.enterGenerating(host.msg_queue);
     defer if (gen_region) |r| leaveGenerationRegion(r);
-    if (host.tty) terminal_title.setPhase(app.cwd_abs, .working);
+    if (host.tty) terminal_title.setPhase(interaction.settings(interaction.ctx).cwd, .working);
     const gen_raw_orig = if (host.tty) enterTurnRaw(host.stdin_fd, host.unsent_draft) else null;
     defer if (gen_raw_orig) |o| restoreTurnRaw(host.stdin_fd, o, host.unsent_draft);
     var tui_be: ?tui_backend_mod.TuiBackend = if (gen_region) |r| turnBackend(host, r) else null;
@@ -1369,7 +1368,6 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
         return;
     }
 
-    const interaction = &host.start.interaction;
     const turn = interaction.turn(interaction.ctx, host.mode.read());
     var prepared = try abi_run_policy.Prepared.init(allocator, kind, turn.policy, .{
         .journal_available = true,
@@ -1392,7 +1390,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     }) catch |err| {
         if (tui_be) |*tb| tb.stopInput();
         if (gen_region) |r| leaveGenerationRegion(r);
-        if (host.tty) terminal_title.setPhase(app.cwd_abs, .idle);
+        if (host.tty) terminal_title.setPhase(interaction.settings(interaction.ctx).cwd, .idle);
         if (host.tty) finishTurnInput(host.stdin_fd, &tui_be);
         printAbandonedNotice(host);
         cmd_output.print("\x1b[31mError: {s}\x1b[0m\n", .{@errorName(err)});
@@ -1404,7 +1402,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     };
     if (tui_be) |*tb| tb.stopInput();
     if (gen_region) |r| leaveGenerationRegion(r);
-    if (host.tty) terminal_title.setPhase(app.cwd_abs, .idle);
+    if (host.tty) terminal_title.setPhase(interaction.settings(interaction.ctx).cwd, .idle);
     if (host.tty) finishTurnInput(host.stdin_fd, &tui_be);
     host.start.product.abort.reset();
 
@@ -1425,11 +1423,11 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
             var scratch = std.heap.ArenaAllocator.init(allocator);
             defer scratch.deinit();
             const failure = host.frontend.session().lastModelError(scratch.allocator());
-            defer host.feedback.reportModelError(feedbackContext(app), host.frontend.session().session_id, failure);
+            defer host.feedback.reportModelError(feedbackContext(host), failure);
             const advice = if (failure) |known| next_step.Advice.fromFailure(known) else null;
             const line = if (advice) |step| blk: {
                 if (step.reason == .credential_rejected and interaction.auth.on_metask_sign_in(interaction.auth.ctx)) g_metask_sign_in_refused = true;
-                break :blk app.nextStepFor(scratch.allocator(), step, .interactive) catch null;
+                break :blk interaction.next_step(interaction.ctx, scratch.allocator(), step) catch null;
             } else null;
             const next = line orelse "Retry with /retry, or switch models or compact the context first.";
             if (failure) |known| {
@@ -4490,15 +4488,6 @@ fn nextLoopRemainingInput(input_state: LoopGateInput) ?u32 {
     }).nextRemaining();
 }
 
-fn reportEphemeralFailure(app: *app_mod.App, command: []const u8, err: anyerror) void {
-    if (err == error.Aborted) {
-        app.abort.reset();
-        printInterrupted();
-        return;
-    }
-    cmd_output.print("\x1b[31m{s} failed: {s}\x1b[0m\n", .{ command, @errorName(err) });
-}
-
 fn askSideQuery(host: *const TurnHost, query: side_query.Query) void {
     const name = switch (query) {
         .side_question => "/btw",
@@ -4520,8 +4509,12 @@ fn askSideQuery(host: *const TurnHost, query: side_query.Query) void {
         return;
     };
     defer gpa.free(prompt);
-    const answer = host.app.answerSideQuery(gpa, prompt) catch |err| {
-        reportEphemeralFailure(host.app, name, err);
+    const interaction = &host.start.interaction;
+    const answer = interaction.answer_side_query(interaction.ctx, gpa, prompt) catch |err| {
+        if (err == error.Aborted) {
+            host.start.product.abort.reset();
+            printInterrupted();
+        } else cmd_output.print("\x1b[31m{s} failed: {s}\x1b[0m\n", .{ name, @errorName(err) });
         return;
     };
     defer gpa.free(answer);

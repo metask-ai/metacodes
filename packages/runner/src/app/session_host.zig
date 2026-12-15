@@ -36,6 +36,9 @@ pub fn interaction(app: *App) host.Interaction {
         .skills = app.skillCommands(),
         .terminate_requested = root.terminateRequested,
         .settings = settings,
+        .model_labels = modelLabels,
+        .next_step = nextStep,
+        .answer_side_query = answerSideQuery,
         .memory_path = memoryPath,
         .turn = turn,
         .status = status,
@@ -75,6 +78,19 @@ fn settings(ctx: *anyopaque) host.Interaction.Settings {
         .verbose = app.config.verbose,
         .persists = Permissions.alwaysComesBack(permission.always_allow == .settings_file, permission.match_ctx.home, permission.match_ctx.project_root, app.project_dir),
     };
+}
+
+fn modelLabels(ctx: *anyopaque) host.Interaction.ModelLabels {
+    const app = session(ctx);
+    return .{ .model = app.displayModel(), .provider = app.providerLabel() };
+}
+
+fn nextStep(ctx: *anyopaque, arena: std.mem.Allocator, advice: @import("metacodes-base").next_step.Advice) !?[]u8 {
+    return session(ctx).nextStepFor(arena, advice, .interactive);
+}
+
+fn answerSideQuery(ctx: *anyopaque, allocator: std.mem.Allocator, prompt: []const u8) ![]u8 {
+    return session(ctx).answerSideQuery(allocator, prompt);
 }
 
 fn memoryPath(ctx: *anyopaque, slot: host.MemorySlot, buffer: []u8) host.MemoryPathError![]const u8 {

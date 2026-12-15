@@ -162,6 +162,13 @@ model list for the call. Only after the SDK finishes successfully should
 `finish_metask` apply any default removal and return the active model name,
 borrowed until the next route change.
 
+When verifying a stored sign-in, call `platform.fs.regularFileIdentity`
+on the descriptor used to read the file. Compare the identity alongside
+the path metadata and content digest. An atomic replacement can preserve
+both the bytes and timestamps. The identity uses the volume and file ID
+on Windows and the device and inode on POSIX. A non-regular file returns
+null. A failed identity query returns `error.StatFailed`.
+
 For a one-shot MCP check, the CLI passes an `app.mcp_probe.Request` to the
 product runtime. Adding a server selects its name, listing selects all
 servers, and `--no-check` skips the call. The runtime waits for the selected
@@ -191,6 +198,17 @@ the route picker on the live session and update its selection directory
 after switching foreground sessions. Use the active SDK run for input
 control when available. During startup waits and compaction, the fallback
 cancels the provider currently in use.
+
+Read `Interaction.model_labels` when preparing feedback. The labels borrow
+the current route. When the user opts into attaching a conversation, take
+both the ID and directory from the same foreground SDK session. A temporary
+stand-in has no files to attach. Ask for confirmation on the masked preview
+before uploading any files.
+
+Use `Interaction.next_step` for interactive advice after a model failure.
+For a side question or recap, build the prompt from the foreground history
+and call `Interaction.answer_side_query` once. The caller owns the returned
+text. The request offers no tools and leaves the transcript unchanged.
 
 Resolve each memory file with `Interaction.memory_path` when listing or
 editing it. The returned path uses the caller's buffer. Project and local
