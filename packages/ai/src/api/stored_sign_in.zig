@@ -50,6 +50,8 @@ pub const StoredSignIn = struct {
         failure.* = .{};
         var choice: ?Choice = null;
         errdefer if (choice) |*stored| stored.deinit(allocator);
+        failure.step = .auth_file_read;
+        try checkAuthFile(allocator, root);
         if (model) |selected| {
             failure.step = .auth_file_read;
             var credentials = auth.loadDefault(allocator, root) catch |err| switch (err) {
@@ -265,6 +267,41 @@ fn readAuthObject(arena: std.mem.Allocator, path: []const u8) !std.json.ObjectMa
     };
 }
 
+fn checkAuthFile(allocator: std.mem.Allocator, root: []const u8) !void {
+    const path = auth.authFilePath(allocator, root) catch |err| switch (err) {
+        error.NoHome => return,
+        else => return err,
+    };
+    defer allocator.free(path);
+    const target = try resolveAuthPath(allocator, path);
+    defer allocator.free(target);
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    _ = readAuthObject(arena_state.allocator(), target) catch |err| switch (err) {
+        error.NotFound => return,
+        else => return err,
+    };
+}
+
+pub fn removeAuthFile(allocator: std.mem.Allocator, path: []const u8) !void {
+    const path_z = try allocator.dupeZ(u8, path);
+    defer allocator.free(path_z);
+    if (!pfs.isSymlink(path_z)) return unlinkAuthFile(path_z);
+    var resolved_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    if (pfs.finalPath(path_z, &resolved_buffer)) |resolved| {
+        if (pfs.pathKindNoFollow(resolved) != .regular) return error.UnsafeAuthPath;
+        try unlinkAuthFile(resolved);
+    }
+    try unlinkAuthFile(path_z);
+}
+
+fn unlinkAuthFile(path_z: [*:0]const u8) error{UnlinkFailed}!void {
+    pfs.unlinkPath(path_z) catch |err| switch (err) {
+        error.NotFound => return,
+        error.UnlinkFailed => return error.UnlinkFailed,
+    };
+}
+
 fn writeAuthObject(allocator: std.mem.Allocator, path: []const u8, object: std.json.ObjectMap) !void {
     const bytes = try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = object }, .{ .whitespace = .indent_2 });
     defer allocator.free(bytes);
@@ -348,6 +385,34 @@ test "stored sign-in restores an auth symlink target without replacing the link"
     const through_link = try oauth.readFile(a, link_path);
     defer auth.secureFree(a, through_link);
     try std.testing.expectEqualStrings(original, through_link);
+}
+
+test "a sign-in is refused before anything is stored when auth.json cannot be read" {
+    if (std.c.getenv(auth.AUTH_FILE_ENV) != null or std.c.getenv("METACODES_OAUTH_DIR") != null) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    const session = "{\"schema_version\":1,\"access_token\":\"at-old\"}";
+    try tmp.dir.createDirPath(std.testing.io, "oauth");
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "oauth/metask.json", .data = session });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "{\"api_key\":\"sk-kept\"}" });
+    const auth_path = try auth.authFilePath(a, root);
+    defer a.free(auth_path);
+    const auth_z = try a.dupeZ(u8, auth_path);
+    defer a.free(auth_z);
+    _ = pfs.chmod(auth_z.ptr, 0o000);
+    defer _ = pfs.chmod(auth_z.ptr, 0o600);
+
+    var failure: Failure = .{};
+    try std.testing.expectError(error.OpenFailed, StoredSignIn.prepare(a, root, null, null, &failure));
+    try std.testing.expect(failure.step == .auth_file_read);
+
+    _ = pfs.chmod(auth_z.ptr, 0o600);
+    const after = try tmp.dir.readFileAlloc(std.testing.io, "oauth/metask.json", a, .limited(1 << 16));
+    defer a.free(after);
+    try std.testing.expectEqualStrings(session, after);
 }
 
 const TEST_TOKEN = "{\"access_token\":\"test-access\",\"refresh_token\":\"test-refresh\",\"expires_in\":3600,\"gateway_url\":\"https://example.com\",\"models_url\":\"https://example.com/v1/models\"}";

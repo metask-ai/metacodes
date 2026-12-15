@@ -935,6 +935,8 @@ fn requireOffered(worker: *const metask_sign_in.Worker, model: []const u8, effor
 }
 
 const auth_file_message = "signed in, but the model choice could not be stored in auth.json";
+const auth_file_unreadable_message = "the sign-in was not stored: auth.json cannot be read, so it was left as it was";
+const auth_file_unsafe_message = "the Metask sign-in could not be removed: auth.json links to something other than a regular file, so nothing was removed";
 
 fn loadStored(root: []const u8, failure: *Failure) Error!core_auth.StoredCredentials {
     return core_auth.loadDefault(allocator, root) catch |err| switch (err) {
@@ -965,7 +967,12 @@ const DefaultForgotten = stored_sign_in.DefaultForgotten;
 fn refuseStorage(failure: *Failure, err: anyerror, storage: stored_sign_in.Failure) Error {
     if (storage.rollback_error) |restore_err|
         return refuseStep(failure, importMessage(restore_err), restore_err, "session");
-    return refuseStep(failure, if (storage.step == .session) importMessage(err) else auth_file_message, err, @tagName(storage.step));
+    const message = switch (storage.step) {
+        .session => importMessage(err),
+        .auth_file_read => if (err == error.OutOfMemory) importMessage(err) else auth_file_unreadable_message,
+        .auth_file_write => auth_file_message,
+    };
+    return refuseStep(failure, message, err, @tagName(storage.step));
 }
 
 fn writeCompletion(out: *Writer, outcome: metask_oauth.ReplacedOutcome, forgotten: DefaultForgotten) !void {
@@ -1081,6 +1088,7 @@ fn logoutMetask(out: *Writer, arena: std.mem.Allocator, root: []const u8, host: 
     const removed = sign_out.removeMetaskSignIns(allocator, root) catch |err| return switch (err) {
         error.OutOfMemory => outOfMemory(failure),
         error.RemoveFailed => refuse(failure, wire.STATUS_CORE_ERROR, "the Metask sign-in could not be removed"),
+        error.UnsafeAuthPath => refuse(failure, wire.STATUS_CORE_ERROR, auth_file_unsafe_message),
     };
     const key_removed = api_key_store.remove(allocator, root, Slug.lit("metask")) catch |err| return switch (err) {
         error.OutOfMemory => outOfMemory(failure),

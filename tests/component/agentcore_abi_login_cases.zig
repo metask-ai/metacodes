@@ -7,6 +7,7 @@ const abi = @import("agentcore-abi");
 const sdk = @import("agentcore-sdk");
 const core = @import("metacodes-core");
 const wire = sdk.types;
+const pfs = @import("platform").fs;
 
 const testing = std.testing;
 const MCP_AUTH_MOCK = "tests/_harness/mock_mcp_auth_server.py";
@@ -163,12 +164,12 @@ const Fixture = struct {
         try testing.expectEqual(wire.STATUS_OK, self.api.auth().submitLoginInput()(login, sdk.bytesView(input), &diagnostic));
     }
 
-    fn complete(self: *Fixture, login: *wire.LoginHandle, request: []const u8) !struct { code: u32, json: []const u8 } {
+    fn complete(self: *Fixture, login: *wire.LoginHandle, request: []const u8) !struct { code: u32, json: []const u8, message: []const u8 } {
         var out = std.mem.zeroes(wire.OwnedBytesV1);
         var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
-        defer self.api.bufferRelease()(&diagnostic);
         const code = self.api.auth().completeLogin()(login, sdk.bytesView(request), &out, &diagnostic);
-        return .{ .code = code, .json = try self.take(&out) };
+        const json = try self.take(&out);
+        return .{ .code = code, .json = json, .message = try self.take(&diagnostic) };
     }
 
     fn cancel(self: *Fixture, login: *wire.LoginHandle) !void {
@@ -540,6 +541,34 @@ test "L2 kernel login ABI: a fresh sign-in with no model drops auth.json's api_k
     try testing.expect(((try authField(fixture.arena(), auth, "oauth"))) == null);
     try testing.expect(((try authField(fixture.arena(), auth, "selected_model"))) == null);
     try testing.expect(std.mem.indexOf(u8, try fixture.read("config.json"), "global_selection") == null);
+}
+
+test "L2 kernel login ABI: a sign-in whose auth.json cannot be read is refused before anything is stored, and the stored session stays as it was" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var site = try harness.MockServer.start("{}", 0);
+    defer site.stop();
+    const origin = try originOf(a, site);
+    try fixture.setEnv("METASK_SITE_URL", origin);
+    _ = try fixture.importToken(try fixture.tokenJson(origin, "at-before-unreadable"));
+    const session_before = try fixture.read("oauth/metask.json");
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "auth.json", .data = "{\"api_key\":\"sk-kept\"}" });
+    const auth_z = try std.fmt.allocPrintSentinel(a, "{s}/auth.json", .{fixture.root}, 0);
+    _ = pfs.chmod(auth_z.ptr, 0o000);
+    defer _ = pfs.chmod(auth_z.ptr, 0o600);
+
+    const login = try fixture.begin("{\"method\":\"token_response\",\"progress\":false,\"list_models\":false}");
+    defer fixture.release(login);
+    try fixture.submit(login, try fixture.tokenJson(origin, "at-unreadable-new"));
+    _ = try fixture.settle(login);
+    const done = try fixture.complete(login, "{}");
+    try testing.expectEqual(wire.STATUS_CORE_ERROR, done.code);
+    try expectContains(done.message, "auth.json");
+    try testing.expectEqual(@as(usize, 0), site.requestCount());
+    _ = pfs.chmod(auth_z.ptr, 0o600);
+    try testing.expectEqualStrings(session_before, try fixture.read("oauth/metask.json"));
 }
 
 test "L2 kernel login ABI: a re-sign-in while a session is stored keeps the chosen model and drops the old api_key" {
