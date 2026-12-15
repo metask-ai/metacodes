@@ -359,3 +359,27 @@ fn ctrl_x_does_not_arm_a_prefix_while_a_teamwork_approval_is_open() {
         "{fx:?}"
     );
 }
+
+#[test]
+fn ctrl_x_ctrl_k_with_the_viewer_on_top_goes_only_to_the_viewer() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("user go\nassistant done\nend\n", 100, 40, dir.path());
+    d.state.viewer = Some(Viewer::build(&[], 100));
+    let now = d.state.clock;
+    metacodes_tui::app::dispatch(
+        &mut d.state,
+        key(KeyCode::Char('x'), KeyModifiers::CONTROL),
+        now,
+    );
+    let fx = metacodes_tui::app::dispatch(
+        &mut d.state,
+        key(KeyCode::Char('k'), KeyModifiers::CONTROL),
+        now,
+    );
+    assert!(
+        !fx.iter().any(|e| matches!(e, Effect::KillBackground)),
+        "{fx:?}"
+    );
+    assert!(d.state.viewer.is_some(), "the viewer stays open");
+    assert!(!d.state.ctrl_x, "the prefix is not armed under the viewer");
+}

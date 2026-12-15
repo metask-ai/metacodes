@@ -84,7 +84,10 @@ fn down_during_a_reply_opens_the_list_on_the_first_agent() {
     d.event(key(KeyCode::Down));
     let lines = text(&view::agents::switcher_lines(&d.state, 80));
     assert!(lines[2].starts_with("❯ ◯ Explore"));
-    assert!(lines[1].ends_with("Enter to view · x to stop · ctrl+x ctrl+k to stop all agents"));
+    assert!(
+        lines[1]
+            .ends_with("Enter to view · x to stop · ctrl+x ctrl+k to stop all background tasks")
+    );
     d.event(key(KeyCode::Down));
     let lines = text(&view::agents::switcher_lines(&d.state, 80));
     assert!(lines[3].starts_with("❯ ◯ Plan"));
