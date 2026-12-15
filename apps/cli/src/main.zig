@@ -1816,30 +1816,25 @@ fn logoutThroughKernel(allocator: std.mem.Allocator, io: std.Io, state_dir: []co
 }
 
 fn printMetaskLogout(allocator: std.mem.Allocator, state_dir: []const u8, result: auth_sdk.AuthMetaskLogout, gateway_default: ?[]const u8) u8 {
-    if (result.default_error) |why| std.debug.print("warning: the stored default could not be checked ({s})\n", .{why});
-    const key_removed = result.removed.key;
-    const session_removed = result.removed.session;
-    const auth_file_removed = result.removed.auth_file;
-    if (session_removed) std.debug.print("Removed the Metask sign-in and its refresh token ({s}).\n", .{result.session_path});
-    printAuthRevocation(result.revocation, "Metask", true);
-    if (auth_file_removed) std.debug.print("Removed {s} (an older browser sign-in, a key, or the model choice).\n", .{result.auth_file_path});
-    if (key_removed) std.debug.print("Removed the stored key for Metask.\n", .{});
-    if (!session_removed and !auth_file_removed and !key_removed) std.debug.print("No Metask sign-in was stored.\n", .{});
-    const default_cleared = result.default_cleared or
+    const signed_in = result.removed.session or result.removed.auth_file or result.removed.key;
+    _ = result.default_cleared or
         (if (gateway_default) |pin| startup.forgetStoredDefault(allocator, state_dir, pin) else false);
-    if (default_cleared) std.debug.print("Forgot the default model, which was a Metask one.\n", .{});
+    if (signed_in) {
+        std.debug.print("Logged out of Metask.\n", .{});
+    } else {
+        std.debug.print("Not signed in to Metask.\n", .{});
+    }
+    printAuthRevocation(result.revocation, "Metask");
+    if (result.default_error) |why| std.debug.print("warning: the stored default could not be checked ({s})\n", .{why});
     printRemainingMetaskKeys(allocator, state_dir);
-    std.debug.print("Logged out. No secret was printed.\n", .{});
     return 0;
 }
 
-fn printAuthRevocation(revocation: auth_sdk.AuthRevocation, label: []const u8, metask: bool) void {
-    const warning = if (metask) "warning: " else "";
+fn printAuthRevocation(revocation: auth_sdk.AuthRevocation, label: []const u8) void {
     switch (revocation) {
-        .revoked => std.debug.print("{s} revoked it too.\n", .{label}),
-        .failed => std.debug.print("{s}{s} could not revoke it; it stays valid there until it expires.\n", .{ warning, label }),
-        .timed_out => std.debug.print("{s}{s} did not answer the revocation in time; it may stay valid there until it expires.\n", .{ warning, label }),
-        .nothing_stored, .not_offered => {},
+        .failed => std.debug.print("warning: {s} could not revoke it; it stays valid there until it expires.\n", .{label}),
+        .timed_out => std.debug.print("warning: {s} did not answer the revocation in time; it may stay valid there until it expires.\n", .{label}),
+        .revoked, .nothing_stored, .not_offered => {},
     }
 }
 
@@ -1847,17 +1842,14 @@ fn printProviderLogout(result: auth_sdk.AuthProviderLogout) u8 {
     const label = result.label;
     const key_removed = result.removed.key;
     const sign_in_removed = result.removed.sign_in;
-    if (sign_in_removed) {
-        std.debug.print("Signed out of {s}: removed the sign-in and its refresh token.\n", .{label});
-        printAuthRevocation(result.revocation, label, false);
-    }
-    if (key_removed and result.key_grant) {
-        std.debug.print("Removed the {s} key stored on this machine.\n", .{label});
-        if (result.key_manage_url) |url| std.debug.print("It still works on {s} until you delete it there: {s}\n", .{ label, url });
-    } else if (key_removed) {
-        std.debug.print("Removed the stored key for {s}.\n", .{label});
-    } else if (!sign_in_removed) {
+    if (!key_removed and !sign_in_removed) {
         std.debug.print("{s} is stored for {s}.\n", .{ sign_in.nothingStoredText(result.accepts.key, result.accepts.sign_in), label });
+        return 0;
+    }
+    std.debug.print("Logged out of {s}.\n", .{label});
+    printAuthRevocation(result.revocation, label);
+    if (key_removed and result.key_grant) {
+        if (result.key_manage_url) |url| std.debug.print("warning: the key still works on {s} until you delete it there: {s}\n", .{ label, url });
     }
     return 0;
 }
@@ -1868,12 +1860,12 @@ const metask_api_key_env = "METASK_API_KEY";
 
 fn printRemainingMetaskKeys(allocator: std.mem.Allocator, state_dir: []const u8) void {
     if (nonEmptyEnv(metask_api_key_env) != null) {
-        std.debug.print("METASK_API_KEY is still set in your shell; a start signs in with it until you unset it.\n", .{});
+        std.debug.print("warning: METASK_API_KEY is still set in your shell; a start signs in with it until you unset it.\n", .{});
     }
     var local = configuration.localVariable(allocator, state_dir, metask_api_key_env) orelse return;
     defer local.deinit();
     if (local.get(metask_api_key_env) != null) {
-        std.debug.print("METASK_API_KEY is still set in {s}; remove it there to stay signed out.\n", .{local.path});
+        std.debug.print("warning: METASK_API_KEY is still set in .env; remove it there to stay signed out.\n", .{});
     }
 }
 

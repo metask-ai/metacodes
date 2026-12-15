@@ -504,6 +504,31 @@ def test_cli_device_login_without_a_terminal_stores_the_session_and_says_no_mode
             assert secret.encode() not in proc.stdout + proc.stderr, f"{secret} reached the output"
 
 
+def test_cli_logout_signs_out_in_one_line_with_no_path_or_secret(bin_path):
+    with MetaskMock() as mock:
+        home, state, env = _case(mock)
+        _write_signed_in(state)
+        proc = subprocess.run([os.path.abspath(bin_path), "logout"], stdin=subprocess.DEVNULL,
+                              capture_output=True, env=_cli_env(env), timeout=60)
+        err = proc.stderr.decode("utf-8", "replace")
+        assert proc.returncode == 0, f"exit {proc.returncode}:\n{err}"
+        assert err == "Logged out of Metask.\n", err
+        assert not os.path.exists(os.path.join(state, "auth.json"))
+        assert state not in err and home not in err, err
+        for secret in (KEY_SECRET, ACCESS_TOKEN, REFRESH_TOKEN):
+            assert secret.encode() not in proc.stdout + proc.stderr, f"{secret} reached the output"
+
+
+def test_cli_logout_with_nothing_stored_says_not_signed_in(bin_path):
+    with MetaskMock() as mock:
+        home, state, env = _case(mock)
+        proc = subprocess.run([os.path.abspath(bin_path), "logout"], stdin=subprocess.DEVNULL,
+                              capture_output=True, env=_cli_env(env), timeout=60)
+        err = proc.stderr.decode("utf-8", "replace")
+        assert proc.returncode == 0, f"exit {proc.returncode}:\n{err}"
+        assert err == "Not signed in to Metask.\n", err
+
+
 _GATEWAY_EFFORT_BLOCK = DEFAULT_MODELS[0]["capabilities"]["effort"]
 _SWITCHED_THINKING = {"reasoning": {"supported": True, "efforts": [], "disable": {"supported": True}, "translated": True},
                       "thinking": {"types": {"enabled": {"supported": True}, "adaptive": {"supported": False}},

@@ -57,6 +57,14 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **`metacodes logout` prints one line:** a sign-out now says `Logged out of Metask.`
+  (or `Logged out of <provider>.` for `logout --provider <id>`), and `Not signed in to
+  Metask.` when nothing was stored, where it used to print four or five lines with the
+  file paths and the removed default. A line follows only when it needs you: a
+  revocation Metask refused or did not answer (`warning:`, the sign-in stays valid there
+  until it expires), a `METASK_API_KEY` still set in the shell or in `.env` (it still
+  signs a start in), or a stored default that could not be checked. No secret or internal
+  path is printed; what is removed is unchanged ([doc/API.md](doc/API.md)).
 - **Generated `chatgpt-codex` model catalog from `openai/codex` (`scripts/sync_codex_models.py`):**
   moved the ChatGPT (Codex) model table into the generated file
   `packages/ai/src/provider/profiles/chatgpt_codex_models.zig`, synced it to
