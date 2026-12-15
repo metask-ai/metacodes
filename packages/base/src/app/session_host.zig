@@ -44,6 +44,9 @@ pub const RouteRestore = union(enum) {
 
 pub const DirectoryAction = enum { follow, restore };
 
+pub const MemorySlot = enum { user, project, local, auto };
+pub const MemoryPathError = error{ HomeNotSet, NoWorkingDirectory, AutoMemoryDisabled, NoSpaceLeft };
+
 pub const Interaction = struct {
     ctx: *anyopaque,
     routes: @import("model_routes.zig").Session,
@@ -53,6 +56,7 @@ pub const Interaction = struct {
     skills: @import("skill_commands.zig").Session,
     terminate_requested: *const fn () bool,
     settings: *const fn (*anyopaque) Settings,
+    memory_path: *const fn (*anyopaque, MemorySlot, []u8) MemoryPathError![]const u8,
     turn: *const fn (*anyopaque, @import("../util/permission_mode.zig").PermissionMode) inputs.Turn,
     status: *const fn (*anyopaque) @import("config_reports.zig").Status,
     write_notice: *const fn (*anyopaque, Notice, *std.Io.Writer) anyerror!void,
