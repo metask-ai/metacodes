@@ -992,3 +992,40 @@ fn stored_effort_match_is_byte_exact_on_model_casing() {
     assert_eq!(route.model, "DeepSeek-Pro");
     assert_eq!(route.effort.as_deref(), Some("high"));
 }
+
+#[test]
+fn a_named_metask_start_runs_on_the_model_the_sign_in_chose() {
+    let expires = 1_000_000 + 3600;
+    let mut case = Case::new()
+        .state_file(
+            "oauth/metask.json",
+            &json!({"schema_version": 1, "access_token": "sk-unit-stored", "refresh_token": "r", "expires_at": expires, "gateway_url": "https://gw.example/"}).to_string(),
+        )
+        .state_file("auth.json", r#"{"selected_model":"glm-5","reasoning_effort":"medium"}"#);
+    case.flags.provider = Some("metask".into());
+    let chosen = case.chosen();
+    assert_eq!(
+        bound(&chosen),
+        ("metask", "glm-5", "sk-unit-stored", Origin::MetaskSignIn)
+    );
+    assert_eq!(
+        chosen.route.as_ref().unwrap().effort.as_deref(),
+        Some("medium")
+    );
+}
+
+#[test]
+fn a_named_metask_start_with_no_chosen_model_binds_nothing_instead_of_the_first_listed() {
+    let expires = 1_000_000 + 3600;
+    let mut case = Case::new().state_file(
+        "oauth/metask.json",
+        &json!({"schema_version": 1, "access_token": "sk-unit-stored", "refresh_token": "r", "expires_at": expires, "gateway_url": "https://gw.example/"}).to_string(),
+    );
+    case.flags.provider = Some("metask".into());
+    let chosen = case.chosen();
+    assert!(chosen.route.is_none(), "{chosen:?}");
+    assert_eq!(
+        chosen.unbound,
+        Some(crate::route::Unbound::MetaskModelUnchosen)
+    );
+}

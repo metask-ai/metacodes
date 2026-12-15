@@ -880,10 +880,9 @@ fn chooseStored(login: *Login, worker: *const metask_sign_in.Worker, request: Co
     else
         null;
     try requireOffered(worker, model, effort, failure);
-    var stored = try loadStored(login.root, failure);
-    defer stored.deinit(allocator);
-    stored.recordSessionChoice(allocator, model, effort) catch return outOfMemory(failure);
-    try saveStored(login.root, stored, failure);
+    const path = core_auth.authFilePath(allocator, login.root) catch |err| return refuseStep(failure, auth_file_message, err, "auth_file_write");
+    defer allocator.free(path);
+    stored_sign_in.setSessionChoice(allocator, path, model, effort) catch |err| return refuseStep(failure, auth_file_message, err, "auth_file_write");
     login.completed = true;
     return finishCompletion(.nothing_replaced, .none, failure);
 }

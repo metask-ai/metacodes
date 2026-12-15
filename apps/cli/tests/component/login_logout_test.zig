@@ -2660,7 +2660,7 @@ fn runnerPath(case: *Case) !?[]const u8 {
     return try std.Io.Dir.cwd().realPathFileAlloc(testing.io, std.mem.span(raw_runner), case.arena());
 }
 
-const NO_MODEL_STOPS = "error: No model was chosen for the Metask sign-in (not at a terminal): start with --model <id>, or open metacodes once in a terminal to choose a default model.\n";
+const NO_MODEL_STOPS = "error: This headless run has no chosen model for the Metask sign-in: start with --model <id>, or open metacodes once in a terminal to choose a default model.\n";
 
 test "-p and metacodes-runner on a Metask sign-in with no model chosen stop before any request and say how to choose one" {
     var case: Case = undefined;

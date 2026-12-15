@@ -379,9 +379,6 @@ def _sent_by_a_plain_start(bin_path, env, mock):
 
 
 def test_cli_login_in_the_browser_stores_the_sign_in_and_asks_for_no_model(bin_path):
-    # `metacodes login` stores the browser sign-in with no model chosen: the
-    # first `metacodes` opened in a terminal asks for one. A stored /model
-    # default is left as it is.
     if IS_WINDOWS:
         raise SkipTest("the CLI's choices are answered over a POSIX pty here")
     with MetaskMock() as mock:
@@ -461,8 +458,6 @@ def test_the_first_start_after_a_cli_sign_in_asks_for_a_model_once_and_again_aft
 
 
 def test_cli_device_login_at_a_terminal_asks_for_no_model(bin_path):
-    # `metacodes login --provider metask` stores the sign-in at a terminal with no
-    # model prompt; the model is chosen the first time metacodes opens.
     if IS_WINDOWS:
         raise SkipTest("the CLI's choices are answered over a POSIX pty here")
     with MetaskMock() as mock:

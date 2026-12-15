@@ -7,6 +7,7 @@ const login = @import("provider_login.zig");
 const metask = @import("metask_oauth.zig");
 const types = @import("../types.zig");
 const pfs = @import("platform").fs;
+const fs_util = @import("metacodes-base").util.fs;
 
 pub const REVOKE_WAIT_MS: u64 = 5_000;
 pub const DefaultForgotten = union(enum) { none, forgotten, unreadable: anyerror, failed: anyerror };
@@ -24,6 +25,7 @@ pub const StoredSignIn = struct {
     root: []const u8,
     session: oauth.StoredSnapshot,
     choice: ?Choice,
+    fresh: bool,
     state: union(enum) {
         prepared,
         committed: struct { session: Stamp, choice: ?Stamp },
@@ -65,7 +67,7 @@ pub const StoredSignIn = struct {
         }
         failure.step = .session;
         const session = try oauth.StoredSnapshot.capture(allocator, root, ids.Slug.lit("metask"));
-        return .{ .allocator = allocator, .root = root, .session = session, .choice = choice };
+        return .{ .allocator = allocator, .root = root, .session = session, .choice = choice, .fresh = session.contents == null };
     }
 
     pub fn deinit(self: *StoredSignIn) void {
@@ -116,10 +118,10 @@ pub const StoredSignIn = struct {
         std.debug.assert(self.state == .committed);
         try self.requireOwnership();
         self.state = .finished;
-        return .{
-            .replaced = metask.revokeReplaced(self.allocator, self.session.contents, token_json, metask.siteUrl(), REVOKE_WAIT_MS),
-            .default = if (self.choice != null) forgetDefault(self.allocator, self.root) else .none,
-        };
+        const replaced = metask.revokeReplaced(self.allocator, self.session.contents, token_json, metask.siteUrl(), REVOKE_WAIT_MS);
+        if (self.choice != null) return .{ .replaced = replaced, .default = forgetDefault(self.allocator, self.root) };
+        try dropSignInCredentials(self.allocator, self.root, self.fresh);
+        return .{ .replaced = replaced, .default = if (self.fresh) forgetDefault(self.allocator, self.root) else .none };
     }
 
     fn requireOwnership(self: *StoredSignIn) !void {
@@ -194,6 +196,74 @@ fn captureAuth(allocator: std.mem.Allocator, source: []const u8) !oauth.StoredSn
         else => return err,
     };
     return .{ .allocator = allocator, .path = path, .contents = contents };
+}
+
+pub fn setSessionChoice(allocator: std.mem.Allocator, path: []const u8, model: []const u8, effort: ?types.ReasoningEffort) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var object = readAuthObject(arena, path) catch |err| switch (err) {
+        error.NotFound => std.json.ObjectMap.empty,
+        else => return err,
+    };
+    try object.put(arena, "selected_model", .{ .string = model });
+    if (effort) |value| {
+        try object.put(arena, "reasoning_effort", .{ .string = value.name() });
+    } else {
+        _ = object.swapRemove("reasoning_effort");
+    }
+    try writeAuthObject(allocator, path, object);
+}
+
+pub fn dropKeys(allocator: std.mem.Allocator, path: []const u8, names: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var object = readAuthObject(arena, path) catch |err| switch (err) {
+        error.NotFound => return,
+        else => return err,
+    };
+    for (names) |name| _ = object.swapRemove(name);
+    try writeAuthObject(allocator, path, object);
+}
+
+fn readAuthObject(arena: std.mem.Allocator, path: []const u8) !std.json.ObjectMap {
+    const path_z = try arena.dupeZ(u8, path);
+    const fd = pfs.open(path_z.ptr, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.NotFound;
+    defer _ = pfs.close(fd);
+    var content = std.ArrayList(u8).empty;
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = pfs.read(fd, buf[0..]);
+        if (n < 0) return error.ReadFailed;
+        if (n == 0) break;
+        try content.appendSlice(arena, buf[0..@intCast(n)]);
+    }
+    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, content.items, .{});
+    return switch (value) {
+        .object => |object| object,
+        else => error.InvalidCredentials,
+    };
+}
+
+fn writeAuthObject(allocator: std.mem.Allocator, path: []const u8, object: std.json.ObjectMap) !void {
+    const bytes = try std.json.Stringify.valueAlloc(allocator, std.json.Value{ .object = object }, .{ .whitespace = .indent_2 });
+    defer allocator.free(bytes);
+    try fs_util.writeAtomicPrivate(allocator, path, bytes);
+}
+
+fn dropSignInCredentials(allocator: std.mem.Allocator, root: []const u8, fresh: bool) !void {
+    const path = auth.authFilePath(allocator, root) catch |err| switch (err) {
+        error.NoHome => return,
+        else => return err,
+    };
+    defer allocator.free(path);
+    const names: []const []const u8 = if (fresh)
+        &.{ "api_key", "oauth", "selected_model", "reasoning_effort" }
+    else
+        &.{ "api_key", "oauth" };
+    try dropKeys(allocator, path, names);
 }
 
 pub fn forgetDefault(allocator: std.mem.Allocator, root: []const u8) DefaultForgotten {
@@ -309,4 +379,65 @@ test "stored sign-in rollback preserves later key session deletion and same-byte
         try std.testing.expectEqualDeep(before_auth.contents, after_auth.contents);
         try std.testing.expectEqualDeep(before_session.contents, after_session.contents);
     }
+}
+
+test "setSessionChoice keeps every other field of auth.json and changes only the choice" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fs.path.join(a, &.{ root, "auth.json" });
+    defer a.free(path);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = "{\"api_key\":\"sk-kept\",\"unknown\":true,\"selected_model\":\"old\",\"reasoning_effort\":\"high\"}" });
+
+    try setSessionChoice(a, path, "glm-5", null);
+
+    const after = try tmp.dir.readFileAlloc(std.testing.io, "auth.json", a, .limited(1 << 16));
+    defer a.free(after);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, after, .{});
+    defer parsed.deinit();
+    const object = parsed.value.object;
+    try std.testing.expectEqualStrings("sk-kept", object.get("api_key").?.string);
+    try std.testing.expect(object.get("unknown").?.bool);
+    try std.testing.expectEqualStrings("glm-5", object.get("selected_model").?.string);
+    try std.testing.expect(object.get("reasoning_effort") == null);
+}
+
+test "setSessionChoice whose write fails leaves auth.json whole" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fs.path.join(a, &.{ root, "auth.json" });
+    defer a.free(path);
+    const before = "{\"api_key\":\"sk-kept\",\"selected_model\":\"old\"}";
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "auth.json", .data = before });
+    try tmp.dir.createDirPath(std.testing.io, "auth.json.tmp");
+
+    try std.testing.expectError(error.PersistFailed, setSessionChoice(a, path, "glm-5", null));
+
+    const after = try tmp.dir.readFileAlloc(std.testing.io, "auth.json", a, .limited(1 << 16));
+    defer a.free(after);
+    try std.testing.expectEqualStrings(before, after);
+}
+
+test "setSessionChoice creates auth.json with the choice when there is none" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    const path = try std.fs.path.join(a, &.{ root, "auth.json" });
+    defer a.free(path);
+
+    try setSessionChoice(a, path, "glm-5", .low);
+
+    const after = try tmp.dir.readFileAlloc(std.testing.io, "auth.json", a, .limited(1 << 16));
+    defer a.free(after);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, after, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("glm-5", parsed.value.object.get("selected_model").?.string);
+    try std.testing.expectEqualStrings("low", parsed.value.object.get("reasoning_effort").?.string);
 }

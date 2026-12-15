@@ -1136,12 +1136,6 @@ fn printNoModelYet() void {
     std.debug.print("No model is chosen yet: open metacodes once in a terminal to choose a default model.\n", .{});
 }
 
-/// `metacodes login` in the browser or from `--oauth-token-json`, and
-/// `metacodes login --provider metask` (#527): the sign-in is stored as the
-/// Metask session with no model chosen, and a Metask session it replaced is
-/// revoked (#560). The model is chosen the first time metacodes opens in a
-/// terminal. Prints `done` (no full stop), the account it signed in as when
-/// the server says, on success.
 fn finishMetaskSignIn(allocator: std.mem.Allocator, login: kernel_auth.Login, settled: *const Polled, done: []const u8) u8 {
     const poll = settled.poll;
     if (!poll.is("awaiting_completion")) return printListingFailure(poll);
@@ -1195,10 +1189,6 @@ fn runMetaskBrowserLogin(allocator: std.mem.Allocator, open_browser: bool, reaut
     return finishMetaskSignIn(allocator, login, &settled, "Signed in to Metask in the browser");
 }
 
-/// `metacodes login --provider metask`: the device code (#499, #527). The
-/// sign-in is stored with no model chosen, as after the browser sign-in
-/// (`finishMetaskSignIn`); the model is chosen the first time metacodes opens
-/// in a terminal.
 fn runMetaskDeviceLogin(allocator: std.mem.Allocator, open_browser: bool) u8 {
     const login = beginMetask(allocator, .{ .method = "device_code", .open_browser = open_browser }, .{ .prefix = "error: Metask device login failed (", .suffix = ")" }) orelse return 1;
     defer login.release();

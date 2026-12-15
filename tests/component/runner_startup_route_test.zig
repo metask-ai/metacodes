@@ -511,7 +511,7 @@ test "runner -p: a provider key the provider rejects, or whose balance ran out, 
 }
 
 const KEPT_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-kept\",\"max_input_tokens\":64000,\"max_tokens\":8000}]}";
-const UNCHOSEN = "error: No model was chosen for the Metask sign-in (not at a terminal): start with --model <id>, or open metacodes once in a terminal to choose a default model.";
+const UNCHOSEN = "error: This headless run has no chosen model for the Metask sign-in: start with --model <id>, or open metacodes once in a terminal to choose a default model.";
 const LISTING_KEY = "sk-unit-metask-listing-1276";
 
 fn listingRequests(server: *harness.MockServer) usize {

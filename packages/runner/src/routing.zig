@@ -147,7 +147,7 @@ pub fn applyListedStartRoute(
 }
 
 pub fn failNoModelChosen() noreturn {
-    std.debug.print("error: No model was chosen for the Metask sign-in (not at a terminal): start with --model <id>, or open metacodes once in a terminal to choose a default model.\n", .{});
+    std.debug.print("error: This headless run has no chosen model for the Metask sign-in: start with --model <id>, or open metacodes once in a terminal to choose a default model.\n", .{});
     std.process.exit(2);
 }
 

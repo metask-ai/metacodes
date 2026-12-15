@@ -600,6 +600,7 @@ fn test_run_options() -> metacodes_tui::app::run::RunOptions {
         cli_permissions: metacodes_tui::app::settings::CliPermissions::default(),
         add_dirs: Vec::new(),
         newline: None,
+        first_choice_allowed: false,
     }
 }
 

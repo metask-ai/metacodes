@@ -867,8 +867,8 @@ impl RealKernel {
             );
             let model_choice_pending = !model_pinned
                 && matches!(
-                    chosen.decision,
-                    crate::route::order::Decision::MetaskSession
+                    chosen.unbound,
+                    Some(crate::route::Unbound::MetaskModelUnchosen)
                 );
             kernel.config.route = chosen.route;
             kernel.binding = Some(Binding {
