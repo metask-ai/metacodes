@@ -126,6 +126,8 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **A slash command typed while `/bug` or `/feedback` waits for an answer runs instead of becoming the report.** The Rust TUI's report prompts now treat a known command (`/clear`, `/model`, `/help`, ...) as leaving the report: the unsent report is cancelled, its staged files are removed, and the command runs. Previously `/clear` was taken as the bug description, and `/model` at the attach prompt sent a ticket whose body was `/clear`.
+- **The attach, upload and export prompts of `/bug` and `/feedback` accept only `y`/`yes` and `n`/`no`/empty Enter.** Any other answer asks again and sends nothing; the error prompt keeps passing other text on as a message. Esc in the Rust TUI cancels an unsent report ("Feedback cancelled.") once the input is empty; with a draft, two Esc presses clear the draft first.
 - **The `/model` picker in the Rust TUI scrolls with the mouse wheel by region
   and its search box is cleaner (#1502):** the wheel over the picker moves the
   model selection and the wheel over the transcript above it scrolls the
