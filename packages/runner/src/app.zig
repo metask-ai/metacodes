@@ -3003,6 +3003,25 @@ pub const App = struct {
         app.api_key_catalog_load = .{ .loading = load };
     }
 
+    pub fn accountCatalog(app: *App) @import("metacodes-base").app.account_catalog.Source {
+        return @import("app/account_catalog.zig").bind(app);
+    }
+
+    pub fn activeEffortLabel(app: *const App) ?[]const u8 {
+        const effort = app.config.reasoning_effort orelse return null;
+        return app.api_client.catalog.effortLabelFor(app.activeModel(), effort);
+    }
+
+    pub const CatalogChanges = struct { account: bool, offers: bool };
+
+    pub fn pollCatalogs(app: *App, now: i64) CatalogChanges {
+        const router = app.takeOpenRouterRefresh(now);
+        const keys = app.takeApiKeyCatalog();
+        const models = app.takeModelsRefresh();
+        const metask = app.takeMetaskSessionList();
+        return .{ .account = keys or models or metask, .offers = router.listed or models or metask };
+    }
+
     pub fn apiKeyCatalogLoading(app: *const App) bool {
         return app.api_key_catalog_load == .loading;
     }

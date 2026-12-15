@@ -21,8 +21,6 @@
 //! goes.
 
 const std = @import("std");
-const account = @import("tui/account_menu.zig");
-const model_command = @import("model_command.zig");
 const app_mod = @import("metacodes-runner").app_root;
 const ui_state = @import("tui/ui_state.zig");
 const picker_catalog = @import("picker_catalog.zig");
@@ -201,17 +199,14 @@ pub fn keep(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
 }
 
 pub fn pollCatalogs(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) bool {
-    const router = app.takeOpenRouterRefresh(util_time.nowMs());
-    const keys = app.takeApiKeyCatalog();
-    const models = app.takeModelsRefresh();
-    const metask = app.takeMetaskSessionList();
+    const changed = app.pollCatalogs(util_time.nowMs());
     const interaction = ui.interactionConst() orelse return false;
-    if (!interaction.picker_open) return keys or models or metask;
-    if (router.listed or models or metask) {
+    if (!interaction.picker_open) return changed.account;
+    if (changed.offers) {
         relist(app, ui, guard);
         return true;
     }
-    return renote(app, ui, guard) or keys;
+    return renote(app, ui, guard) or changed.account;
 }
 
 pub fn relist(app: *app_mod.App, ui: *ui_state.UiState, guard: Guard) void {
@@ -408,7 +403,7 @@ fn apply(app: *app_mod.App, ui: *ui_state.UiState, commit: picker_mod.Commit, gu
 
 /// " · reasoning high" for a level a route was committed with or the
 /// session runs at, "" for none.
-const Effort = @typeInfo(@FieldType(@FieldType(app_mod.App, "config"), "reasoning_effort")).optional.child;
+const Effort = @import("metacodes-base").util.reasoning_effort.ReasoningEffort;
 
 fn levelNote(level: ?Effort, buf: []u8) []const u8 {
     const effort = level orelse return "";
@@ -471,49 +466,4 @@ pub fn useSelector(app: *app_mod.App, selector: []const u8) UseOutcome {
             .conflict => .{ .failed = "the configuration changed while committing; try again" },
         },
     };
-}
-
-pub const AccountMenu = account.Source;
-
-pub fn accountMenu(app: *const app_mod.App) AccountMenu {
-    return .{ .ctx = app, .keys = keyPage, .models = modelPage, .reasoning = reasoningMenu };
-}
-
-fn keyPage(ctx: *const anyopaque, selected: usize) account.Page(account.Key) {
-    const app: *const app_mod.App = @ptrCast(@alignCast(ctx));
-    const entries = app.api_key_catalog.entries.items;
-    var page = account.Page(account.Key).init(entries.len, entries.len == 0 and app.apiKeyCatalogLoading(), selected);
-    for (entries[page.window.top..page.window.end], 0..) |key, i| {
-        page.rows[i] = .{ .label = key.label, .group = key.group, .suffix = key.suffix };
-    }
-    return page;
-}
-
-fn modelPage(ctx: *const anyopaque, selected: usize) account.Page(account.Model) {
-    const app: *const app_mod.App = @ptrCast(@alignCast(ctx));
-    const entries = app.api_client.catalog.entries.items;
-    var page = account.Page(account.Model).init(entries.len, entries.len == 0 and app.modelsRefreshRunning(), selected);
-    for (entries[page.window.top..page.window.end], 0..) |entry, i| {
-        page.rows[i] = .{
-            .model_id = entry.model_id,
-            .current = std.mem.eql(u8, entry.model_id, app.activeModel()),
-            .max_input_tokens = entry.max_input_tokens,
-            .max_tokens = entry.max_tokens,
-        };
-        inline for (std.meta.tags(model_command.Capability)) |cap| {
-            if (model_command.supports(app, entry.model_id, cap)) page.rows[i].capabilities.insert(cap);
-        }
-    }
-    return page;
-}
-
-fn reasoningMenu(ctx: *const anyopaque, index: usize) account.Reasoning {
-    const app: *const app_mod.App = @ptrCast(@alignCast(ctx));
-    const entries = app.api_client.catalog.entries.items;
-    if (index >= entries.len) return .{};
-    const choices = entries[index].menuReasoningChoices();
-    var menu = account.Reasoning{ .model_id = entries[index].model_id, .len = choices.len };
-    comptime std.debug.assert(choices.buffer.len <= menu.labels.len);
-    for (choices.slice(), 0..) |choice, i| menu.labels[i] = choice.label;
-    return menu;
 }

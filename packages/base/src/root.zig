@@ -5,6 +5,7 @@ pub const api = struct {
     pub const model_name = @import("api/model_name.zig");
 };
 pub const app = struct {
+    pub const account_catalog = @import("app/account_catalog.zig");
     pub const invocation = @import("app/invocation.zig");
     pub const launcher = @import("app/launcher.zig");
     pub const mcp_probe = @import("app/mcp_probe.zig");

@@ -372,15 +372,15 @@ test "L2 picker: closing it leaves one input box at 48, 60 and 80 columns, with 
         r.beginInput(.builtin);
         defer r.endInput();
         r.setInput("", 0);
-        r.render(picker_host.accountMenu(app));
+        r.render(app.accountCatalog());
         try openRelayOptions(app, &r.ui);
-        r.render(picker_host.accountMenu(app));
+        r.render(app.accountCatalog());
         try t.sync();
         try std.testing.expect((try t.screen.findRow("slower")) != null);
 
         picker_host.close(&r.ui, .unguarded);
         r.setInput("hello", 5);
-        r.render(picker_host.accountMenu(app));
+        r.render(app.accountCatalog());
         try t.sync();
         const prompts = try t.screen.countRows(.screen, region_harness.isPromptRow);
         const rules = try t.screen.countRows(.screen, region_harness.isRuleRow);

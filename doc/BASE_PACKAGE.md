@@ -88,6 +88,13 @@ the configuration is wiped. A stored key stays with the SDK. After login,
 `Overrides` borrows the active session or the freshly loaded configuration
 until the terminal has formatted the notice.
 
+The terminal reads `app.account_catalog.Source` from the active session.
+It requests only the visible rows within the count returned by `status`.
+Key rows contain a label, group and suffix. Reasoning choices pair each
+label with its effort value and identify the model to select. The source
+borrows the session and can be queried again after a catalog refresh.
+Read the rows again after a refresh because their strings borrow the catalog.
+
 For a one-shot MCP check, the CLI passes an `app.mcp_probe.Request` to the
 product runtime. Adding a server selects its name, listing selects all
 servers, and `--no-check` skips the call. The runtime waits for the selected
