@@ -1042,6 +1042,7 @@ fn draw<K: Kernel>(
         terminal.draw(|frame| view::render(state, frame))?;
     }
     marks.complex = complex;
+    state.note_draw();
     if keep {
         marks.joints = view::soft_wraps(state);
     }

@@ -47,6 +47,8 @@ pub struct Completion {
     pub candidates: Vec<String>,
     pub replace_start: usize,
     pub path: bool,
+    pub prefix: String,
+    pub quoted: bool,
 }
 
 fn is_ws(c: char) -> bool {
@@ -158,18 +160,32 @@ pub fn slash_line(cmd: &SlashCmd) -> String {
 
 pub fn token_start(upto: &str) -> usize {
     let mut start = 0;
-    let mut escaped = false;
+    let mut in_quote = false;
     for (i, c) in upto.char_indices() {
-        if is_ws(c) && !(c == ' ' && escaped) {
+        if c == '\n' || c == '\r' {
+            start = i + 1;
+            in_quote = false;
+        } else if in_quote {
+            in_quote = c != '"';
+        } else if c == ' ' || c == '\t' {
             start = i + c.len_utf8();
+        } else if c == '"' && (i == start || (i == start + 1 && upto[start..].starts_with('@'))) {
+            in_quote = true;
         }
-        escaped = c == '\\' && !escaped;
     }
     start
 }
 
-pub fn path_insert(name: &str) -> String {
-    name.replace(' ', "\\ ")
+pub fn path_text(prefix: &str, name: &str, quoted: bool, close: bool) -> String {
+    let full = format!("{prefix}{name}");
+    if !quoted && !full.contains(char::is_whitespace) {
+        return full;
+    }
+    let mut out = format!("\"{full}");
+    if close {
+        out.push('"');
+    }
+    out
 }
 
 pub fn at_menu_active(line: &str, cursor: usize) -> bool {
@@ -196,6 +212,8 @@ pub fn compute(line: &str, cursor: usize, cwd: &Path, preview: u64) -> Completio
             candidates,
             replace_start: start,
             path: false,
+            prefix: String::new(),
+            quoted: false,
         };
     }
     let tok_start = token_start(upto);
@@ -205,6 +223,8 @@ pub fn compute(line: &str, cursor: usize, cwd: &Path, preview: u64) -> Completio
             candidates: Vec::new(),
             replace_start: cursor,
             path: false,
+            prefix: String::new(),
+            quoted: false,
         };
     }
     if let Some(path) = token.strip_prefix('@') {
@@ -218,17 +238,24 @@ pub fn at_candidates(line: &str, cursor: usize, cwd: &Path, preview: u64) -> Com
     compute(&line[..cursor], cursor, cwd, preview)
 }
 
-fn path_candidates(cwd: &Path, token: &str, tok_start: usize) -> Completion {
-    let (raw_dir, raw_base, replace_start) = match token.rfind('/') {
-        Some(s) => (&token[..=s], &token[s + 1..], tok_start + s + 1),
-        None => ("./", token, tok_start),
+fn path_candidates(cwd: &Path, raw: &str, path_start: usize) -> Completion {
+    let (quoted, inner) = match raw.strip_prefix('"') {
+        Some(rest) => (true, rest),
+        None => (false, raw),
     };
-    let dir = raw_dir.replace("\\ ", " ");
-    let base = raw_base.replace("\\ ", " ");
-    let dir_path = if Path::new(&dir).is_absolute() {
-        Path::new(&dir).to_path_buf()
+    let inner = if quoted {
+        inner.strip_suffix('"').unwrap_or(inner)
     } else {
-        cwd.join(&dir)
+        inner
+    };
+    let (dir, base) = match inner.rfind('/') {
+        Some(s) => (&inner[..=s], &inner[s + 1..]),
+        None => ("", inner),
+    };
+    let dir_path = if Path::new(dir).is_absolute() {
+        Path::new(dir).to_path_buf()
+    } else {
+        cwd.join(dir)
     };
     let mut candidates = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&dir_path) {
@@ -239,7 +266,7 @@ fn path_candidates(cwd: &Path, token: &str, tok_start: usize) -> Completion {
                 let is_dir = e.file_type().ok()?.is_dir();
                 Some((name, is_dir))
             })
-            .filter(|(name, _)| name.starts_with(&base))
+            .filter(|(name, _)| name.starts_with(base) && !name.contains(['"', '\\']))
             .collect();
         names.sort();
         for (name, is_dir) in names.into_iter().take(PATH_CANDIDATES_MAX) {
@@ -248,8 +275,10 @@ fn path_candidates(cwd: &Path, token: &str, tok_start: usize) -> Completion {
     }
     Completion {
         candidates,
-        replace_start,
+        replace_start: path_start,
         path: true,
+        prefix: dir.to_string(),
+        quoted,
     }
 }
 
@@ -263,6 +292,8 @@ pub fn shell_path_candidates(line: &str, cursor: usize, cwd: &Path) -> Completio
             candidates: Vec::new(),
             replace_start: cursor,
             path: true,
+            prefix: String::new(),
+            quoted: false,
         };
     }
     path_candidates(cwd, token, tok_start)

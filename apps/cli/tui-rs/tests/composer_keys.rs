@@ -6,6 +6,7 @@ use std::time::Duration;
 use common::Driver;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
+use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
 use metacodes_tui::app::Effect;
 use metacodes_tui::app::Event;
@@ -20,6 +21,19 @@ fn press(state: &mut UiState, code: KeyCode, mods: KeyModifiers) -> Vec<Effect> 
 
 fn tap(state: &mut UiState, code: KeyCode) -> Vec<Effect> {
     press(state, code, KeyModifiers::NONE)
+}
+
+fn press_repeat(state: &mut UiState, code: KeyCode) -> Vec<Effect> {
+    let now = state.clock;
+    metacodes_tui::app::dispatch(
+        state,
+        Event::Key(KeyEvent::new_with_kind(
+            code,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        )),
+        now,
+    )
 }
 
 fn settle(state: &mut UiState) {
@@ -45,6 +59,13 @@ fn paste(state: &mut UiState, text: &str) {
     metacodes_tui::app::dispatch(state, Event::Paste(text.to_string()), now);
 }
 
+fn sent(effects: &[Effect]) -> Option<String> {
+    effects.iter().find_map(|fx| match fx {
+        Effect::RunInput(text) => Some(text.clone()),
+        _ => None,
+    })
+}
+
 fn driver(cwd: &Path) -> Driver {
     Driver::new("", 100, 30, cwd)
 }
@@ -59,6 +80,15 @@ fn row(name: &str, arg_of: &'static str) -> SlashCmd {
         arg_of,
         needs_preview: 0,
     }
+}
+
+fn logout_row_filled(cwd: &Path) -> Driver {
+    let mut d = driver(cwd);
+    d.state.slash_rows = vec![row("/logout openrouter", "/logout")];
+    type_str(&mut d.state, "/logout");
+    tap(&mut d.state, KeyCode::Tab);
+    tap(&mut d.state, KeyCode::Enter);
+    d
 }
 
 fn menu_text(state: &UiState) -> String {
@@ -93,6 +123,32 @@ fn logout_tab_enter_never_runs_a_provider_forget_row() {
 }
 
 #[test]
+fn a_second_enter_in_the_same_batch_does_not_run_a_logout_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = logout_row_filled(dir.path());
+    tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(d.state.composer.text(), "/logout openrouter");
+}
+
+#[test]
+fn a_repeated_enter_does_not_run_a_logout_row_even_after_a_draw() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = logout_row_filled(dir.path());
+    d.state.note_draw();
+    press_repeat(&mut d.state, KeyCode::Enter);
+    assert_eq!(d.state.composer.text(), "/logout openrouter");
+}
+
+#[test]
+fn an_enter_after_a_draw_runs_the_logout_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = logout_row_filled(dir.path());
+    d.state.note_draw();
+    tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
 fn at_completion_of_a_file_then_enter_sends_instead_of_repeating() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("alpha.txt"), "a").unwrap();
@@ -100,8 +156,9 @@ fn at_completion_of_a_file_then_enter_sends_instead_of_repeating() {
     type_str(&mut d.state, "@al");
     tap(&mut d.state, KeyCode::Tab);
     assert_eq!(d.state.composer.text(), "@alpha.txt");
-    tap(&mut d.state, KeyCode::Enter);
+    let effects = tap(&mut d.state, KeyCode::Enter);
     assert_eq!(d.state.composer.text(), "");
+    assert_eq!(sent(&effects).as_deref(), Some("@alpha.txt"));
 }
 
 #[test]
@@ -140,12 +197,26 @@ fn at_menu_stays_open_inside_a_directory_whose_name_has_a_space() {
     let mut d = driver(dir.path());
     type_str(&mut d.state, "@my");
     tap(&mut d.state, KeyCode::Tab);
+    assert_eq!(d.state.composer.text(), "@\"my dir/");
     assert!(
         !d.state.at_menu().is_empty(),
         "menu closed after inserting a directory with a space"
     );
     tap(&mut d.state, KeyCode::Tab);
-    assert_eq!(d.state.composer.text(), "@my\\ dir/inner.txt");
+    assert_eq!(d.state.composer.text(), "@\"my dir/inner.txt\"");
+}
+
+#[test]
+fn a_directory_with_a_space_is_sent_as_a_quoted_reference() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("my dir")).unwrap();
+    std::fs::write(dir.path().join("my dir").join("inner.txt"), "x").unwrap();
+    let mut d = driver(dir.path());
+    type_str(&mut d.state, "@my");
+    tap(&mut d.state, KeyCode::Tab);
+    tap(&mut d.state, KeyCode::Tab);
+    let effects = tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(sent(&effects).as_deref(), Some("@\"my dir/inner.txt\""));
 }
 
 #[test]
@@ -213,6 +284,65 @@ fn backspace_on_a_pasted_block_removes_the_whole_placeholder() {
 }
 
 #[test]
+fn undo_keeps_a_pasted_block_atomic() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    d.state.state_root = Some(root.path().to_path_buf());
+    paste(&mut d.state, &long_paste());
+    type_str(&mut d.state, "x");
+    press(&mut d.state, KeyCode::Char('_'), KeyModifiers::CONTROL);
+    assert!(d.state.composer.text().starts_with("[Pasted text #1"));
+    tap(&mut d.state, KeyCode::Backspace);
+    assert_eq!(d.state.composer.text(), "");
+}
+
+#[test]
+fn completing_after_a_pasted_block_keeps_the_block_atomic() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("alpha.txt"), "a").unwrap();
+    let mut d = driver(dir.path());
+    d.state.state_root = Some(root.path().to_path_buf());
+    paste(&mut d.state, &long_paste());
+    type_str(&mut d.state, " @al");
+    tap(&mut d.state, KeyCode::Tab);
+    for _ in 0.." @alpha.txt".len() {
+        tap(&mut d.state, KeyCode::Left);
+    }
+    tap(&mut d.state, KeyCode::Backspace);
+    assert_eq!(d.state.composer.text(), " @alpha.txt");
+}
+
+#[test]
+fn a_block_pasted_after_a_completion_still_expands_on_submit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("alpha.txt"), "a").unwrap();
+    let mut d = driver(dir.path());
+    d.state.state_root = Some(root.path().to_path_buf());
+    paste(&mut d.state, &long_paste());
+    type_str(&mut d.state, " @al");
+    tap(&mut d.state, KeyCode::Tab);
+    type_str(&mut d.state, " ");
+    paste(
+        &mut d.state,
+        "second block line 0\nline 1\nline 2\nline 3\nline 4",
+    );
+    let effects = tap(&mut d.state, KeyCode::Enter);
+    let text = sent(&effects).expect("input is sent");
+    assert!(
+        text.contains("line 5 with some padding"),
+        "first block lost: {text}"
+    );
+    assert!(
+        text.contains("second block line 0"),
+        "second block lost: {text}"
+    );
+    assert!(!text.contains("[Pasted text #"), "placeholder left: {text}");
+}
+
+#[test]
 fn a_block_after_a_deleted_one_still_expands_on_submit() {
     let dir = tempfile::tempdir().unwrap();
     let root = tempfile::tempdir().unwrap();
@@ -223,16 +353,30 @@ fn a_block_after_a_deleted_one_still_expands_on_submit() {
     let second = format!("second block {}", long_paste());
     paste(&mut d.state, &second);
     let effects = tap(&mut d.state, KeyCode::Enter);
-    let sent = effects.iter().find_map(|fx| match fx {
-        Effect::RunInput(text) => Some(text.clone()),
-        _ => None,
-    });
-    let sent = sent.expect("input is sent");
+    let text = sent(&effects).expect("input is sent");
     assert!(
-        sent.contains("second block line 0"),
-        "second block lost: {sent}"
+        text.contains("second block line 0"),
+        "second block lost: {text}"
     );
-    assert!(!sent.contains("[Pasted text #"), "placeholder left: {sent}");
+    assert!(!text.contains("[Pasted text #"), "placeholder left: {text}");
+}
+
+#[test]
+fn a_typed_placeholder_for_a_paste_from_an_older_session_is_sent_as_typed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let pastes = root.path().join("pastes");
+    std::fs::create_dir_all(&pastes).unwrap();
+    std::fs::write(
+        pastes.join("1.txt"),
+        "old one\nold two\nold three\nold four\nold five\n",
+    )
+    .unwrap();
+    let mut d = driver(dir.path());
+    d.state.state_root = Some(root.path().to_path_buf());
+    type_str(&mut d.state, "[Pasted text #1 +5 lines]");
+    let effects = tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(sent(&effects).as_deref(), Some("[Pasted text #1 +5 lines]"));
 }
 
 #[test]
@@ -289,7 +433,7 @@ fn switching_into_shell_mode_keeps_the_undo_stack() {
 }
 
 #[test]
-fn undo_after_leaving_shell_mode_does_not_bring_shell_text_back_as_a_normal_draft() {
+fn undo_after_leaving_shell_mode_restores_the_shell_mode() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = driver(dir.path());
     type_str(&mut d.state, "!ls");
@@ -299,11 +443,8 @@ fn undo_after_leaving_shell_mode_does_not_bring_shell_text_back_as_a_normal_draf
     assert!(!d.state.shell_mode);
     assert_eq!(d.state.composer.text(), "");
     press(&mut d.state, KeyCode::Char('_'), KeyModifiers::CONTROL);
-    assert!(
-        !(d.state.composer.text().contains('l') && !d.state.shell_mode),
-        "undo put shell text into a normal draft: {:?}",
-        d.state.composer.text()
-    );
+    assert_eq!(d.state.composer.text(), "");
+    assert!(d.state.shell_mode, "undo did not restore shell mode");
 }
 
 #[test]
@@ -316,6 +457,27 @@ fn quick_backslash_enter_then_text_continues_the_line() {
     press(&mut d.state, KeyCode::Char('b'), KeyModifiers::NONE);
     settle(&mut d.state);
     assert_eq!(d.state.composer.text(), "a\nb");
+}
+
+#[test]
+fn unbracketed_multiline_typing_is_neither_submitted_nor_split() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    let mut submitted = Vec::new();
+    for (i, line) in ["line1", "line2", "line3"].iter().enumerate() {
+        for ch in line.chars() {
+            press(&mut d.state, KeyCode::Char(ch), KeyModifiers::NONE);
+        }
+        if i < 2 {
+            submitted.extend(tap(&mut d.state, KeyCode::Enter));
+        }
+    }
+    settle(&mut d.state);
+    assert!(
+        sent(&submitted).is_none(),
+        "a line break inside typed text submitted it"
+    );
+    assert_eq!(d.state.composer.text(), "line1\nline2\nline3");
 }
 
 #[test]
@@ -332,6 +494,17 @@ fn ctrl_c_clears_history_position_and_menu_dismissal() {
     assert_eq!(d.state.menu_dismissed, None);
     type_str(&mut d.state, "/cl");
     assert!(!metacodes_tui::app::UiState::slash_menu(&d.state).is_empty());
+}
+
+#[test]
+fn ctrl_c_resets_history_browsing_so_up_recalls_the_latest_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = driver(dir.path());
+    d.state.history = vec!["first".into(), "second".into()];
+    tap(&mut d.state, KeyCode::Up);
+    press(&mut d.state, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    tap(&mut d.state, KeyCode::Up);
+    assert_eq!(d.state.composer.text(), "second");
 }
 
 #[test]
@@ -374,7 +547,7 @@ fn ctrl_delete_deletes_a_word_forward() {
 }
 
 #[test]
-fn backslash_enter_mid_line_submits_instead_of_splitting_the_line() {
+fn backslash_enter_mid_line_turns_the_backslash_into_a_line_break() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = driver(dir.path());
     type_str(&mut d.state, "C:\\dir");
@@ -384,8 +557,8 @@ fn backslash_enter_mid_line_submits_instead_of_splitting_the_line() {
     tap(&mut d.state, KeyCode::Enter);
     assert_eq!(
         d.state.composer.text(),
-        "",
-        "Enter split the line instead of submitting"
+        "C:\ndir",
+        "the backslash before the cursor should become a line break, not submit"
     );
 }
 
@@ -393,9 +566,11 @@ fn backslash_enter_mid_line_submits_instead_of_splitting_the_line() {
 fn ctrl_c_on_a_draft_leaves_no_menu_state_for_the_next_slash() {
     let dir = tempfile::tempdir().unwrap();
     let mut d = driver(dir.path());
-    type_str(&mut d.state, "/c");
+    type_str(&mut d.state, "/cl");
+    tap(&mut d.state, KeyCode::Esc);
     press(&mut d.state, KeyCode::Char('c'), KeyModifiers::CONTROL);
-    assert_eq!(d.state.composer.text(), "");
+    type_str(&mut d.state, "/cl");
+    assert!(!metacodes_tui::app::UiState::slash_menu(&d.state).is_empty());
 }
 
 #[test]
@@ -406,18 +581,18 @@ fn expand_skips_a_broken_placeholder_without_losing_later_blocks() {
     std::fs::write(pastes.join("1.txt"), "one\ntwo\nthree\n").unwrap();
     std::fs::write(pastes.join("2.txt"), "a\nb\n").unwrap();
     let input = "x [Pasted text #9 +1 lines y [Pasted text #2 +2 lines] z";
-    let out = metacodes_tui::composer::paste::expand(Some(root.path()), input);
+    let out = metacodes_tui::composer::paste::expand(Some(root.path()), input, &[1, 2, 9]);
     assert_eq!(out, "x [Pasted text #9 +1 lines y a\nb\n z");
 }
 
 #[test]
-fn expand_does_not_read_a_file_whose_size_does_not_match_the_placeholder() {
+fn expand_keeps_a_placeholder_whose_line_count_does_not_match_its_file() {
     let root = tempfile::tempdir().unwrap();
     let pastes = root.path().join("pastes");
     std::fs::create_dir_all(&pastes).unwrap();
     std::fs::write(pastes.join("1.txt"), "one\ntwo\nthree\nfour\n").unwrap();
     let input = "[Pasted text #1 +1 lines]";
-    let out = metacodes_tui::composer::paste::expand(Some(root.path()), input);
+    let out = metacodes_tui::composer::paste::expand(Some(root.path()), input, &[1]);
     assert_eq!(out, input);
 }
 
@@ -428,6 +603,6 @@ fn expand_does_not_swallow_text_when_the_closing_bracket_is_gone() {
     std::fs::create_dir_all(&pastes).unwrap();
     std::fs::write(pastes.join("1.txt"), "p\n").unwrap();
     let input = "[Pasted text #1 +0 lines tail";
-    let out = metacodes_tui::composer::paste::expand(Some(root.path()), input);
+    let out = metacodes_tui::composer::paste::expand(Some(root.path()), input, &[1]);
     assert_eq!(out, input);
 }

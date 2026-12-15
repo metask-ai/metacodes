@@ -82,7 +82,7 @@ pub fn load(state_root: &Path, id: usize) -> Option<String> {
         .map(|b| String::from_utf8_lossy(&b).into_owned())
 }
 
-pub fn expand(state_root: Option<&Path>, input: &str) -> String {
+pub fn expand(state_root: Option<&Path>, input: &str, session: &[usize]) -> String {
     let Some(root) = state_root else {
         return input.to_string();
     };
@@ -94,7 +94,7 @@ pub fn expand(state_root: Option<&Path>, input: &str) -> String {
     while let Some(at) = rest.find(MARKER) {
         out.push_str(&rest[..at]);
         let tail = &rest[at..];
-        match block(root, tail) {
+        match block(root, tail, session) {
             Some((content, used)) => {
                 out.push_str(&content);
                 rest = &tail[used..];
@@ -109,14 +109,22 @@ pub fn expand(state_root: Option<&Path>, input: &str) -> String {
     out
 }
 
-fn block(root: &Path, tail: &str) -> Option<(String, usize)> {
+fn block(root: &Path, tail: &str, session: &[usize]) -> Option<(String, usize)> {
     let body = tail.strip_prefix(MARKER)?;
     let (id, after_id) = leading_number(body)?;
     let (lines, after_lines) = leading_number(after_id.strip_prefix(" +")?)?;
     let after_close = after_lines.strip_prefix(" lines]")?;
+    if !session.contains(&id) {
+        return None;
+    }
     let content = load(root, id)?;
     (count_lines(&content).saturating_sub(1) == lines)
         .then(|| (content, tail.len() - after_close.len()))
+}
+
+pub fn placeholder_id(text: &str) -> Option<usize> {
+    let body = text.strip_prefix(MARKER)?;
+    leading_number(body).map(|(id, _)| id)
 }
 
 fn leading_number(s: &str) -> Option<(usize, &str)> {

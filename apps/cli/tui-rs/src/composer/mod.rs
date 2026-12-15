@@ -51,11 +51,12 @@ enum LastOp {
     Other,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Snapshot {
     text: String,
     cursor: usize,
     shell: bool,
+    elements: Vec<text_element::TextElement>,
 }
 
 pub struct Composer {
@@ -96,6 +97,7 @@ impl Composer {
             text: self.textarea.text().to_string(),
             cursor: self.textarea.cursor(),
             shell: self.shell,
+            elements: self.textarea.text_elements(),
         }
     }
 
@@ -127,7 +129,8 @@ impl Composer {
     fn undo(&mut self) {
         self.last_op = LastOp::Other;
         if let Some(entry) = self.undo.pop() {
-            self.textarea.set_text_clearing_elements(&entry.text);
+            self.textarea
+                .set_text_with_elements(&entry.text, &entry.elements);
             self.textarea.set_cursor(entry.cursor.min(entry.text.len()));
             if entry.shell != self.shell {
                 self.mode_restored = Some(entry.shell);
@@ -150,9 +153,23 @@ impl Composer {
             self.push_undo(before);
         }
         self.last_op = LastOp::Other;
-        self.textarea.set_text_clearing_elements(text);
+        if self.textarea.text() != text {
+            self.textarea.set_text_clearing_elements(text);
+        }
         self.textarea.set_cursor(cursor.min(text.len()));
         self.shell = shell;
+    }
+
+    pub fn replace_range_recorded(
+        &mut self,
+        range: std::ops::Range<usize>,
+        with: &str,
+        cursor: usize,
+    ) {
+        let before = self.snapshot();
+        self.textarea.replace_range(range, with);
+        self.textarea.set_cursor(cursor);
+        self.record(before, false);
     }
 
     pub fn text(&self) -> &str {
@@ -282,7 +299,7 @@ impl Composer {
         }
         let _ = self.paste_burst.take_newline(now);
         let before = self.snapshot();
-        if self.trailing_backslash() {
+        if self.backslash_before_cursor() {
             let cursor = self.textarea.cursor();
             self.textarea.replace_range(cursor - 1..cursor, "");
         }
@@ -290,10 +307,9 @@ impl Composer {
         self.record(before, false);
     }
 
-    fn trailing_backslash(&self) -> bool {
+    fn backslash_before_cursor(&self) -> bool {
         let cursor = self.textarea.cursor();
-        let text = self.textarea.text();
-        cursor > 0 && cursor == text.len() && text.as_bytes()[cursor - 1] == b'\\'
+        cursor > 0 && self.textarea.text().as_bytes()[cursor - 1] == b'\\'
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> ComposerAction {
@@ -389,7 +405,7 @@ impl Composer {
     }
 
     fn submit_draft(&mut self) -> ComposerAction {
-        if self.trailing_backslash() {
+        if self.backslash_before_cursor() {
             let cursor = self.textarea.cursor();
             self.textarea.replace_range(cursor - 1..cursor, "\n");
             return ComposerAction::None;
