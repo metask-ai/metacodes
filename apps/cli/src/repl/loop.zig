@@ -213,6 +213,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     // A stored default passed over for want of a credential (#485): once.
     if (app.startup_notice) |notice| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.warn, notice, session_theme.theme.reset });
     const interaction = app.sessionInteraction();
+    const panes = DialogHost{ .allocator = app.allocator, .terminate_requested = interaction.terminate_requested };
     printFirstStartNotice(&interaction, allocator);
 
     printStartupSuggestion(&suggestion_git);
@@ -274,7 +275,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     defer feedback_flow.deinit();
 
     const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
-    const skills_host = app.skillCommands();
+    const skills_host = interaction.skills;
     const graph = app.kgCommands();
     const product = app.sessionHost();
     const initial = product.launch(product.ctx);
@@ -353,7 +354,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         feedback_flow.reports.reap();
         // SIGTERM or SIGHUP stopped the last Run, which closed its journal on
         // the way out; nothing more is read from a terminal that may be gone.
-        if (app_mod.terminateRequested()) break;
+        if (interaction.terminate_requested()) break;
 
         // Idle point: nothing reads the model catalog between turns.
         app.adoptModelCatalogRefresh();
@@ -399,7 +400,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         } else if (lead_reports.items.len > 0)
             lead_reports.toOwnedSlice(allocator) catch continue
         else if (tty)
-            readLineRaw(stdin_fd, allocator, &history, app, &tui_region.?, &unsent_draft, .{ .frontend = &frontend, .team = &teamwork_session, .effort = &pending_effort }) catch |err| switch (err) {
+            readLineRaw(stdin_fd, allocator, &history, &interaction, &tui_region.?, &unsent_draft, .{ .frontend = &frontend, .team = &teamwork_session, .effort = &pending_effort }) catch |err| switch (err) {
                 // The double-press exits leave quietly, as Claude Code does;
                 // only `/exit` says goodbye.
                 error.Eof, error.ExitRequested, error.TerminateRequested => break,
@@ -486,7 +487,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     const catalog = slashCatalog(arena.allocator(), skills_host);
                     if (shaped) {
                         var help: dialogs.HelpDialog = .{ .catalog = catalog, .term_rows = terminalRows() };
-                        runDialog(dialogs.HelpDialog, &help, app.allocator);
+                        panes.run(dialogs.HelpDialog, &help);
                         printDismissed("Help dialog dismissed");
                     } else {
                         printReport(allocator, .{ .help = catalog });
@@ -542,7 +543,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 },
                 .skills, .hooks, .agents => |id| {
                     if (shaped and id == .skills) {
-                        runSkillsDialog(skills_host, app.allocator);
+                        runSkillsDialog(skills_host, panes);
                         if (abi_start.skills) |catalog| catalog.regrant(abi_start.current().skills);
                         continue;
                     }
@@ -683,7 +684,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 // 与 CLI 阻塞终端一样。
                 .login => {
                     const rest = command.args;
-                    if (shaped) try handleLoginDialog(app, turn_host.region.?, rest) else try handleLogin(app, allocator, rest);
+                    if (shaped) try handleLoginDialog(app, panes, turn_host.region.?, rest) else try handleLogin(app, allocator, rest);
                     continue;
                 },
                 // #485: `/logout` signs out of Metask (both sign-ins) and moves the
@@ -2161,8 +2162,25 @@ const TeamworkReader = struct {
     fn read(ctx: *anyopaque) ?[]u8 {
         const self: *TeamworkReader = @ptrCast(@alignCast(ctx));
         const host = self.host;
-        if (host.region) |region| return readLineRaw(host.stdin_fd, host.allocator, host.history, host.app, region, host.unsent_draft, null) catch null;
+        if (host.region) |region| return readLineRaw(host.stdin_fd, host.allocator, host.history, &host.start.interaction, region, host.unsent_draft, null) catch null;
         return readLineBuffered(host.allocator, host.stdin_fd) catch null;
+    }
+};
+
+const Prompt = struct {
+    region: *render_region_mod.RenderRegion,
+    editor: *input.LineEditor,
+    accounts: @import("metacodes-base").app.account_catalog.Menu,
+
+    fn redraw(self: Prompt) void {
+        const line = self.editor.view();
+        if (self.region.modelsMenuOpen(line)) {
+            self.accounts.ensureKeys();
+        } else {
+            self.region.ui.phase.input.models_menu = .keys;
+        }
+        self.region.setInput(line, self.editor.cursor);
+        self.region.render(self.accounts.source);
     }
 };
 
@@ -2176,7 +2194,7 @@ fn readLineRaw(
     fd: c_int,
     allocator: std.mem.Allocator,
     history: *history_mod.History,
-    app: *app_mod.App,
+    interaction: *const session_host.Interaction,
     region: *render_region_mod.RenderRegion,
     unsent_draft: *?input.LineEditor,
     idle: ?struct { frontend: *foreground.Frontend, team: *teamwork.Session, effort: *ModelsPickerEffort },
@@ -2205,7 +2223,7 @@ fn readLineRaw(
     // 本次读取是一个输入阶段(#330):上一阶段打开的 agent 列表/help/slash 高亮已随它结束,
     // 停在 list 态的 agent 切换器吞掉新提示输入(#298)的那类泄漏无从发生。catalog 借用上面的
     // arena,读取结束时随阶段 payload 一起消失(下方 defer 在 arena 释放之前跑)。
-    const skills_host = app.skillCommands();
+    const skills_host = interaction.skills;
     region.beginInput(slashCatalog(slash_arena.allocator(), skills_host));
     resize_wake.discard();
     resize_wake.install();
@@ -2214,7 +2232,9 @@ fn readLineRaw(
         region.clear();
         region.emitTerminal("\x1b[?25h"); // 确保光标可见
     }
-    const routes = app.modelRoutes();
+    const routes = interaction.routes;
+    const catalog = interaction.accounts.source;
+    const state_root = interaction.settings(interaction.ctx).state_root;
     const pending = region.ui.pending_overlay;
     region.ui.pending_overlay = .none;
     switch (pending) {
@@ -2240,23 +2260,10 @@ fn readLineRaw(
     if (input.takeStartupText()) |taken| {
         var startup = taken;
         defer startup.deinit();
-        if (insertStartupText(&editor, allocator, app.stateRoot(), &startup)) |notice| printNotice(session_theme.theme.warn, notice);
+        if (insertStartupText(&editor, allocator, state_root, &startup)) |notice| printNotice(session_theme.theme.warn, notice);
     }
-    // 初始画一个空输入框。
-    region.setInput(editor.view(), editor.cursor);
-    region.render(app.accountCatalog());
-
-    // 重画当前输入框(替代旧 redrawLine):同步 editor 状态 → 重画固定区。
-    const redraw = struct {
-        fn call(r: *render_region_mod.RenderRegion, ed: *input.LineEditor, a: *app_mod.App) void {
-            const key_menu = r.modelsMenuOpen(ed.view());
-            if (!key_menu) r.ui.phase.input.models_menu = .keys;
-            // The key menu draws the account's key list, loaded on first sight.
-            if (key_menu) a.ensureApiKeyCatalog();
-            r.setInput(ed.view(), ed.cursor);
-            r.render(a.accountCatalog());
-        }
-    }.call;
+    const prompt = Prompt{ .region = region, .editor = &editor, .accounts = interaction.accounts };
+    prompt.redraw();
 
     // MCP servers settle in the background while this read waits: the idle
     // tick redraws the footer whenever its MCP notice would change.
@@ -2270,10 +2277,10 @@ fn readLineRaw(
         // pending 优先于读新字节——否则 ESC 后那个字符会被吞(早期 bug)。
         var synthetic_key: ?input.Key = parser.drain();
         if (synthetic_key == null) while (true) {
-            if (app_mod.terminateRequested()) return error.TerminateRequested;
+            if (interaction.terminate_requested()) return error.TerminateRequested;
             _ = input.reconcileAfterResume(fd);
-            if (input.adoptLateKeyboardAnswer(fd)) redraw(region, &editor, app);
-            if (resize_wake.take() or region.takeResizeSettled() or region.takeCursorReportTimeout()) redraw(region, &editor, app);
+            if (input.adoptLateKeyboardAnswer(fd)) prompt.redraw();
+            if (resize_wake.take() or region.takeResizeSettled() or region.takeCursorReportTimeout()) prompt.redraw();
             if (!parser.pendingEsc()) region.markInputTaken();
             const wait_ms: i32 = if (parser.pendingEsc()) 200 else region.resizeWaitMs(200);
             const rc: i32 = switch (resize_wake.wait(fd, wait_ms)) {
@@ -2296,16 +2303,16 @@ fn readLineRaw(
                 }
             }
             // A double-press window that ran out takes its hint with it.
-            if (rc <= 0 and region.expirePress(util_time.nowMs())) redraw(region, &editor, app);
+            if (rc <= 0 and region.expirePress(util_time.nowMs())) prompt.redraw();
             if (rc <= 0) {
                 const progress = region.mcpProgress();
                 if (!std.meta.eql(progress, mcp_footer_seen)) {
                     mcp_footer_seen = progress;
-                    redraw(region, &editor, app);
+                    prompt.redraw();
                 }
-                if (picker_host.pollCatalogs(routes, &region.ui, .of(region))) redraw(region, &editor, app);
+                if (picker_host.pollCatalogs(routes, &region.ui, .of(region))) prompt.redraw();
                 if (idle) |context| context.team.poll(context.frontend);
-                if (region.teamworkChanged()) redraw(region, &editor, app);
+                if (region.teamworkChanged()) prompt.redraw();
             }
             if (rc <= 0) {
                 // 超时/EINTR:若 parser 卡在 esc_seen(收到孤立 ESC 等后续字节),
@@ -2345,7 +2352,7 @@ fn readLineRaw(
         };
 
         if (key == .cursor_position and region.takeCursorReport(key.cursor_position.row)) {
-            redraw(region, &editor, app);
+            prompt.redraw();
             continue;
         }
 
@@ -2354,15 +2361,15 @@ fn readLineRaw(
             .consumed => continue,
             .copied => |notice| {
                 region.ui.phase.input.copied = notice;
-                redraw(region, &editor, app);
+                prompt.redraw();
                 continue;
             },
         }
 
         // 括号粘贴：收集到 paste_end，决定内联还是外部存储 + 占位符
         if (key == .paste_begin) {
-            try handlePaste(fd, pasteTarget(region, &editor), &parser, allocator, app.stateRoot());
-            redraw(region, &editor, app);
+            try handlePaste(fd, pasteTarget(region, &editor), &parser, allocator, state_root);
+            prompt.redraw();
             continue;
         }
 
@@ -2370,20 +2377,20 @@ fn readLineRaw(
         // dispatch 判断"空 buffer + ?"依赖 editor 投影,调前同步。
         {
             region.setInput(editor.view(), editor.cursor);
-            const eff = region.applyEvent(app.accountCatalog(), .{ .key = .{ .key = key, .now_ms = util_time.nowMs(), .pasted = parser.pasting() } });
+            const eff = region.applyEvent(catalog, .{ .key = .{ .key = key, .now_ms = util_time.nowMs(), .pasted = parser.pasting() } });
             switch (eff.action) {
                 .pass_to_editor => {},
                 .none, .commit, .cancel, .exit => continue, // overlay 消费了(已重画),不喂 editor
                 .exit_prompt => return error.ExitRequested,
                 .discard_draft => {
                     editor.reset();
-                    redraw(region, &editor, app);
+                    prompt.redraw();
                     continue;
                 },
                 .clear_draft => {
                     if (std.mem.trim(u8, editor.view(), " \t\r\n").len > 0) history.append(editor.view()) catch {};
                     editor.reset();
-                    redraw(region, &editor, app);
+                    prompt.redraw();
                     continue;
                 },
                 // ── 全局快捷键:dispatch 上抛 → 在此执行 IO 体(单一真相源:键解析全在 dispatch)──
@@ -2395,18 +2402,18 @@ fn readLineRaw(
                     if (r.moved) {
                         editor.cursor = r.cursor;
                         editor.goal_vcol = r.goal_vcol;
-                        redraw(region, &editor, app);
+                        prompt.redraw();
                     } else {
                         editor.goal_vcol = null;
                         if (down) {
                             if (history.next()) |nxt| {
                                 try editor.setLine(nxt);
-                                redraw(region, &editor, app);
+                                prompt.redraw();
                             }
                         } else {
                             if (try history.prev(editor.view())) |prev| {
                                 try editor.setLine(prev);
-                                redraw(region, &editor, app);
+                                prompt.redraw();
                             }
                         }
                     }
@@ -2417,21 +2424,21 @@ fn readLineRaw(
                 .history_prev => {
                     if (try history.prev(editor.view())) |prev| {
                         try editor.setLine(prev);
-                        redraw(region, &editor, app);
+                        prompt.redraw();
                     }
                     continue;
                 },
                 .history_next => {
                     if (history.next()) |nxt| {
                         try editor.setLine(nxt);
-                        redraw(region, &editor, app);
+                        prompt.redraw();
                     }
                     continue;
                 },
                 .complete => {
                     region.clear();
                     try handleCompletion(&editor, allocator, region.ui.phase.input.slash_catalog, region);
-                    redraw(region, &editor, app);
+                    prompt.redraw();
                     continue;
                 },
                 .slash_complete => {
@@ -2439,7 +2446,7 @@ fn readLineRaw(
                     if (complete.slashNthMatch(region.ui.phase.input.slash_catalog, editor.view(), region.ui.phase.input.slash_sel)) |cmd| {
                         try setSlashLine(&editor, cmd);
                     }
-                    redraw(region, &editor, app);
+                    prompt.redraw();
                     continue;
                 },
                 .slash_select => {
@@ -2450,7 +2457,7 @@ fn readLineRaw(
                             // 带参数的 skill:Enter 只填 `/name ` 留给用户输入参数(对齐 cc),不提交。
                             try setSlashLine(&editor, cmd);
                             region.ui.phase.input.slash_sel = 0;
-                            redraw(region, &editor, app);
+                            prompt.redraw();
                             continue;
                         }
                         try editor.setLine(cmd.name);
@@ -2465,53 +2472,51 @@ fn readLineRaw(
                     // Every entry is selectable: the menu draws a window around
                     // the selection (`complete.menuWindow`), so the selection
                     // ranges over the whole list, not over its first page.
-                    const catalog = app.accountCatalog();
                     const n = switch (region.ui.phase.input.models_menu) {
                         .keys => catalog.status(catalog.ctx, .keys).count,
                         .models => catalog.status(catalog.ctx, .models).count,
                         .reasoning => |index| catalog.reasoning(catalog.ctx, index).len,
                     };
                     region.ui.phase.input.slash_sel = complete.menuMove(n, region.ui.phase.input.slash_sel, eff.menu_step, complete.MODEL_MENU_MAX_ROWS);
-                    redraw(region, &editor, app);
+                    prompt.redraw();
                     continue;
                 },
                 .models_select => {
-                    const catalog = app.accountCatalog();
                     const menu = &region.ui.phase.input.models_menu;
                     if (menu.* == .keys) {
                         const count = catalog.status(catalog.ctx, .keys).count;
                         if (count == 0) {
-                            redraw(region, &editor, app);
+                            prompt.redraw();
                             continue;
                         }
                         const idx = @min(region.ui.phase.input.slash_sel, count - 1);
-                        if (app.selectApiKeyForModels(idx)) |_| {
+                        if (interaction.accounts.selectKey(idx)) |_| {
                             menu.* = .models;
                         } else |err| {
                             region.clear();
                             region.emitTerminalFmt("\x1b[31m/model key selection failed: {s}\x1b[0m\n", .{@errorName(err)});
                         }
                         region.ui.phase.input.slash_sel = 0;
-                        redraw(region, &editor, app);
+                        prompt.redraw();
                         continue;
                     }
 
                     if (menu.* == .models) {
                         const count = catalog.status(catalog.ctx, .models).count;
                         if (count == 0) {
-                            redraw(region, &editor, app);
+                            prompt.redraw();
                             continue;
                         }
                         const idx = @min(region.ui.phase.input.slash_sel, count - 1);
                         menu.* = .{ .reasoning = idx };
                         region.ui.phase.input.slash_sel = 0;
-                        redraw(region, &editor, app);
+                        prompt.redraw();
                         continue;
                     }
 
                     const options = catalog.reasoning(catalog.ctx, menu.reasoning);
                     const model_id = options.model_id orelse {
-                        redraw(region, &editor, app);
+                        prompt.redraw();
                         continue;
                     };
                     if (idle) |context| context.effort.* = modelsPickerEffort(options, region.ui.phase.input.slash_sel);
@@ -2540,7 +2545,7 @@ fn readLineRaw(
                             region.ui.phase.input.slash_sel = if (region.ui.phase.input.slash_sel == 0) n - 1 else region.ui.phase.input.slash_sel - 1;
                         }
                     }
-                    redraw(region, &editor, app);
+                    prompt.redraw();
                     continue;
                 },
                 .at_select => {
@@ -2557,13 +2562,13 @@ fn readLineRaw(
                         try applyCompletion(&editor, allocator, r.replace_start, old_len, cand);
                     }
                     region.ui.phase.input.slash_sel = 0;
-                    redraw(region, &editor, app);
+                    prompt.redraw();
                     continue;
                 },
                 .reverse_search => {
                     region.clear();
                     try handleReverseSearch(fd, &editor, &parser, history, allocator, region);
-                    redraw(region, &editor, app);
+                    prompt.redraw();
                     continue;
                 },
                 .open_transcript => {
@@ -2580,12 +2585,12 @@ fn readLineRaw(
                     region.clear();
                     if (region.transcriptLines(allocator, region.theme)) |lines| transcript_viewer.runLines(fd, allocator, lines, rows, region.theme) catch {};
                     region.noteOverlayClosed();
-                    redraw(region, &editor, app);
+                    prompt.redraw();
                     continue;
                 },
                 .open_model_picker => {
                     picker_host.open(routes, &region.ui, .of(region));
-                    redraw(region, &editor, app);
+                    prompt.redraw();
                     continue;
                 },
                 .picker_key => {
@@ -2599,12 +2604,12 @@ fn readLineRaw(
                         },
                         .ignored, .redraw => {},
                     }
-                    redraw(region, &editor, app);
+                    prompt.redraw();
                     continue;
                 },
                 .cycle_perm_mode => {
                     region.cyclePermissionMode();
-                    redraw(region, &editor, app);
+                    prompt.redraw();
                     continue;
                 },
                 .suspend_process => {
@@ -2613,12 +2618,12 @@ fn readLineRaw(
                     input.stopSelf();
                     _ = input.reconcileAfterResume(fd);
                     region.forgetKeptRows();
-                    redraw(region, &editor, app);
+                    prompt.redraw();
                     continue;
                 },
                 .redraw_screen => {
                     region.resetScreen();
-                    redraw(region, &editor, app);
+                    prompt.redraw();
                     continue;
                 },
                 .external_edit => {
@@ -2629,28 +2634,28 @@ fn readLineRaw(
                         editor.setLine(edited) catch {};
                     } else |_| {}
                     _ = input.enterRawMode(fd);
-                    redraw(region, &editor, app);
+                    prompt.redraw();
                     continue;
                 },
                 .kill_background => {
                     region.clear();
                     const killed = region.killBackground();
                     region.emitTerminalFmt("\x1b[33m[killed {d} background task(s)]\x1b[0m\n", .{killed});
-                    redraw(region, &editor, app);
+                    prompt.redraw();
                     continue;
                 },
                 .background_main => {}, // 输入期 Ctrl+B 无意义(无正在跑的 run);dispatch 已 gate,这里兜底
                 .agents_view => {
                     // 持久 viewing 现在纯靠 dispatch 设 view=.viewing + render_region.drawAgentViewing
                     // 帧渲染(非 print)。dispatch 不再上抛此 action;保留防御性 redraw。
-                    redraw(region, &editor, app);
+                    prompt.redraw();
                     continue;
                 },
                 .agents_stop => {
                     // 停止选中 agent(registry.kill)。
                     region.clear();
-                    stopSelectedAgent(app, region) catch {};
-                    redraw(region, &editor, app);
+                    stopSelectedAgent(allocator, region);
+                    prompt.redraw();
                     continue;
                 },
             }
@@ -2671,7 +2676,7 @@ fn readLineRaw(
             else => {},
         }
         switch (action) {
-            .redraw => redraw(region, &editor, app),
+            .redraw => prompt.redraw(),
             .commit => {
                 // Enter on a blank prompt does nothing (Claude Code): no echo,
                 // no empty line in the scrollback, the draft stays.
@@ -3269,7 +3274,7 @@ fn parseLoginArgs(rest: []const u8) LoginParse {
 
 var g_metask_sign_in_refused = false;
 
-fn keptMetaskSignIn(app: *app_mod.App) bool {
+fn keptMetaskSignIn(app: *app_mod.App, panes: DialogHost) bool {
     if (!kernel_auth.metaskSignedIn(app.allocator)) return false;
     const refused = g_metask_sign_in_refused or startedWithoutMetaskSignIn(app);
     var line_buf: [192]u8 = undefined;
@@ -3278,7 +3283,7 @@ fn keptMetaskSignIn(app: *app_mod.App) bool {
         .refused = refused,
         .sel = if (refused) 1 else 0,
     };
-    runDialog(dialogs.MetaskSignedInDialog, &dialog, app.allocator);
+    panes.run(dialogs.MetaskSignedInDialog, &dialog);
     switch (dialog.outcome) {
         .keep => cmd_output.print("{s}\n", .{if (refused)
             "Kept the stored Metask sign-in · /login --reauth signs in again"
@@ -3324,19 +3329,24 @@ fn terminalRows() usize {
     return if (tui_term_root.getSize(2)) |size| size.rows else 24;
 }
 
-/// Run a command dialog (`dialogs.zig`) on the terminal until it closes.
-fn runDialog(comptime D: type, dialog: *D, allocator: std.mem.Allocator) void {
-    @import("tui/dialog/pane.zig").run(D, dialog, allocator, session_theme.theme, 0, 2, app_mod.terminateRequested) catch |err| {
-        cmd_output.print("{s}The dialog failed: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
-    };
-}
+const DialogHost = struct {
+    allocator: std.mem.Allocator,
+    terminate_requested: *const fn () bool,
+
+    fn run(self: DialogHost, comptime D: type, dialog: *D) void {
+        @import("tui/dialog/pane.zig").run(D, dialog, self.allocator, session_theme.theme, 0, 2, self.terminate_requested) catch |err| {
+            cmd_output.print("{s}The dialog failed: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
+        };
+    }
+};
 
 /// The line a dismissed dialog leaves under its command (Claude Code).
 fn printDismissed(text: []const u8) void {
     cmd_output.print("{s}{s}{s}\n", .{ session_theme.theme.dim, text, session_theme.theme.reset });
 }
 
-fn runSkillsDialog(skills_host: skill_commands.Session, allocator: std.mem.Allocator) void {
+fn runSkillsDialog(skills_host: skill_commands.Session, panes: DialogHost) void {
+    const allocator = panes.allocator;
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const th = session_theme.theme;
@@ -3349,7 +3359,7 @@ fn runSkillsDialog(skills_host: skill_commands.Session, allocator: std.mem.Alloc
         return;
     };
     defer dialog.deinit();
-    runDialog(dialogs.SkillsDialog, &dialog, allocator);
+    panes.run(dialogs.SkillsDialog, &dialog);
     saveSkillOverrides(skills_host, arena_state.allocator(), &dialog);
 }
 
@@ -3384,7 +3394,7 @@ fn saveSkillOverrides(skills_host: skill_commands.Session, arena: std.mem.Alloca
 /// `/login` in the TUI: a provider picker, then the sign-in in the kernel so
 /// Esc can end it (Claude Code's Login dialog). `/login <provider>` starts
 /// that provider's sign-in directly. Flags as in the CLI.
-fn handleLoginDialog(app: *app_mod.App, region: *render_region_mod.RenderRegion, rest: []const u8) !void {
+fn handleLoginDialog(app: *app_mod.App, panes: DialogHost, region: *render_region_mod.RenderRegion, rest: []const u8) !void {
     const th = session_theme.theme;
     var named: ?[]const u8 = null;
     var reauth = false;
@@ -3404,9 +3414,9 @@ fn handleLoginDialog(app: *app_mod.App, region: *render_region_mod.RenderRegion,
     // `metacodes login` runs (#485); over SSH it asks which way, the device
     // code first (#722); the provider list is `/login <provider>`.
     if (named == null and options.method == .loopback and options.client_id == null) {
-        if (!reauth and keptMetaskSignIn(app)) return;
+        if (!reauth and keptMetaskSignIn(app, panes)) return;
         const over_ssh = options.open_browser and terminal_prompt.sshSession();
-        return handleMetaskSignIn(app, options.open_browser, false, over_ssh);
+        return handleMetaskSignIn(app, panes, options.open_browser, false, over_ssh);
     }
     var signed = sign_in.read(app.allocator) orelse {
         cmd_output.print("{s}The provider registry is unavailable: {s}{s}\n", .{ th.danger, "RuntimeNotStarted", th.reset });
@@ -3420,8 +3430,8 @@ fn handleLoginDialog(app: *app_mod.App, region: *render_region_mod.RenderRegion,
     if (named) |name| if (options.client_id == null) {
         if (signed.status.find(name)) |provider| {
             if (provider.isMetask()) {
-                if (!reauth and keptMetaskSignIn(app)) return;
-                return handleMetaskSignIn(app, options.open_browser, true, false);
+                if (!reauth and keptMetaskSignIn(app, panes)) return;
+                return handleMetaskSignIn(app, panes, options.open_browser, true, false);
             }
         }
     };
@@ -3460,7 +3470,7 @@ fn handleLoginDialog(app: *app_mod.App, region: *render_region_mod.RenderRegion,
     };
     if (start_at) |index| dialog.startAt(index);
 
-    runDialog(dialogs.LoginDialog, &dialog, app.allocator);
+    panes.run(dialogs.LoginDialog, &dialog);
     if (dialog.takeDetached()) |login| parkLogin(login);
     switch (dialog.outcome) {
         .interrupted => cmd_output.print("Login interrupted\n", .{}),
@@ -3634,7 +3644,7 @@ fn offerLogin(dialog: *dialogs.LoginDialog, start_at: *?usize, is_named: bool, c
 /// stored `/model` default (which would outrank the sign-in at the next
 /// start). The session then moves onto it. Esc at any step stores and
 /// changes nothing.
-fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, over_ssh: bool) !void {
+fn handleMetaskSignIn(app: *app_mod.App, panes: DialogHost, open_browser: bool, device_code: bool, over_ssh: bool) !void {
     const th = session_theme.theme;
     var dialog = dialogs.MetaskSignInDialog.init(app.allocator);
     defer dialog.deinit();
@@ -3659,7 +3669,7 @@ fn handleMetaskSignIn(app: *app_mod.App, open_browser: bool, device_code: bool, 
     } else {
         dialog.start(.{ .open_browser = open_browser, .device_code = device_code });
     }
-    runDialog(dialogs.MetaskSignInDialog, &dialog, app.allocator);
+    panes.run(dialogs.MetaskSignInDialog, &dialog);
     if (dialog.outcome != .chosen) {
         cmd_output.print("Login interrupted · nothing was changed\n", .{});
         return;
@@ -5645,11 +5655,11 @@ fn externalEdit(allocator: std.mem.Allocator, current: []const u8) ![]u8 {
     return input.externalEdit(allocator, current);
 }
 
-fn stopSelectedAgent(app: *app_mod.App, region: *render_region_mod.RenderRegion) !void {
+fn stopSelectedAgent(allocator: std.mem.Allocator, region: *render_region_mod.RenderRegion) void {
     const sel = region.ui.phase.input.interaction.agents.sel;
     if (sel == 0) return;
-    const description = region.stopAgent(app.allocator, sel - 1) orelse return;
-    defer app.allocator.free(description);
+    const description = region.stopAgent(allocator, sel - 1) orelse return;
+    defer allocator.free(description);
     cmd_output.print("\r\x1b[2K\x1b[33m[stopped agent {s}]\x1b[0m\n", .{description});
 }
 
@@ -6112,6 +6122,7 @@ test "turn-end handoff preserves text+Enter and gives Esc and Ctrl+C prompt sema
     defer io_rt.deinit();
     const app = try app_mod.App.init(app_arena.allocator(), io_rt.io(), .{ .model = "claude-sonnet-4-20250514" }, "test-key");
     defer app.deinit();
+    const interaction = app.sessionInteraction();
 
     var sink = std.Io.Writer.Allocating.init(a);
     defer sink.deinit();
@@ -6154,7 +6165,7 @@ test "turn-end handoff preserves text+Enter and gives Esc and Ctrl+C prompt sema
             .bytes = "fallback\r",
         }});
         defer fallback.join();
-        const line = try readLineRaw(pty.slave, a, &history, app, &region, &unsent_draft, null);
+        const line = try readLineRaw(pty.slave, a, &history, &interaction, &region, &unsent_draft, null);
         defer a.free(line);
         try std.testing.expectEqualStrings("keep me!", line);
         try std.testing.expectEqual(@as(usize, 0), queue.len());
@@ -6197,7 +6208,7 @@ test "turn-end handoff preserves text+Enter and gives Esc and Ctrl+C prompt sema
             .second_bytes = "after\r",
         }});
         defer writer.join();
-        const line = try readLineRaw(pty.slave, a, &history, app, &region, &unsent_draft, null);
+        const line = try readLineRaw(pty.slave, a, &history, &interaction, &region, &unsent_draft, null);
         defer a.free(line);
         try std.testing.expectEqualStrings("after", line);
         try std.testing.expectEqual(@as(usize, 0), queue.len());
@@ -6241,7 +6252,7 @@ test "turn-end handoff preserves text+Enter and gives Esc and Ctrl+C prompt sema
             .second_bytes = "fallback\r",
         }});
         defer writer.join();
-        const res = readLineRaw(pty.slave, a, &history, app, &region, &unsent_draft, null);
+        const res = readLineRaw(pty.slave, a, &history, &interaction, &region, &unsent_draft, null);
         if (res) |unexpected| {
             defer a.free(unexpected);
             return error.TestUnexpectedResult;

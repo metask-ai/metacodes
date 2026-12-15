@@ -30,6 +30,9 @@ pub fn interaction(app: *App) host.Interaction {
     return .{
         .ctx = app,
         .routes = app.modelRoutes(),
+        .accounts = @import("account_catalog.zig").menu(app),
+        .skills = app.skillCommands(),
+        .terminate_requested = root.terminateRequested,
         .settings = settings,
         .turn = turn,
         .status = status,

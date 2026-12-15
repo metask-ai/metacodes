@@ -397,9 +397,10 @@ test "L2 metask api-key route: a /models key switch replaces the inventory and i
     try std.testing.expect(ui.picker.focusedOffer() == null);
 
     // Opening the `/models` key menu loads the account's keys, off the input thread.
-    const source = app.accountCatalog();
+    const menu = app.sessionInteraction().accounts;
+    const source = menu.source;
     try std.testing.expectEqualStrings("kimi-k3", source.reasoning(source.ctx, 1).model_id.?);
-    app.ensureApiKeyCatalog();
+    menu.ensureKeys();
     try std.testing.expect(source.status(source.ctx, .keys).loading);
     try std.testing.expect(app.apiKeyCatalogLoading());
     try waitUntil(app, App.takeApiKeyCatalog);
@@ -408,7 +409,7 @@ test "L2 metask api-key route: a /models key switch replaces the inventory and i
         if (std.mem.eql(u8, entry.secret, KEY_DEV)) dev_index = index;
     }
     // The host already exists, so the re-probe has to reach it directly.
-    try app.selectApiKeyForModels(dev_index.?);
+    try menu.selectKey(dev_index.?);
     var waited: u32 = 0;
     while (app.modelsRefreshRunning()) : (waited += 5) {
         if (waited > 20_000) return error.WaitTimedOut;
