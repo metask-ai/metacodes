@@ -38,6 +38,24 @@ fn permissionRequest() sdk.protocol.PermissionRequest {
     };
 }
 
+test "L2 REPL over ABI: rule views own the snapshot bytes and keep its session count" {
+    const a = std.testing.allocator;
+    const Rules = cc.permission_rules.Rules;
+    var tool = "Bash".*;
+    const rules = try Rules.create(a, .{ .allow = &.{&tool}, .ask = &.{"Edit"}, .deny = &.{"Write"}, .remembered = 2 });
+    defer rules.destroy(a);
+    @memset(&tool, 'x');
+    try std.testing.expectEqual(2, rules.remembered);
+    try std.testing.expectEqualStrings("Bash", try sdk.borrowedBytes(rules.set.allow.?[0]));
+    try std.testing.expectEqualStrings("Edit", try sdk.borrowedBytes(rules.set.ask.?[0]));
+    try std.testing.expectEqualStrings("Write", try sdk.borrowedBytes(rules.set.deny.?[0]));
+
+    const empty = try Rules.create(a, .{});
+    defer empty.destroy(a);
+    try std.testing.expectEqual(0, empty.remembered);
+    try std.testing.expect(empty.set.allow == null and empty.set.ask == null and empty.set.deny == null);
+}
+
 test "L2 REPL over ABI: callback events reach the terminal renderer" {
     const a = std.testing.allocator;
     var region = cc.tui_render_region.RenderRegion.init(a, -1, cc.tui_theme.monochrome, .none);

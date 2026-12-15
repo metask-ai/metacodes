@@ -13,23 +13,7 @@ const SubmissionQueue = @import("submission.zig").SubmissionQueue;
 
 pub const PermissionMemory = struct {
     ctx: *anyopaque,
-    allow: *const fn (ctx: *anyopaque, tool: []const u8) void,
-    deny: *const fn (ctx: *anyopaque, tool: []const u8) void,
-
-    fn keep(self: PermissionMemory, request: *const sdk.UiRequest, answer: wire.UiResponse) void {
-        const tool = switch (request.*) {
-            .permission => |permission| permission.tool.name,
-            .ask_question => return,
-        };
-        switch (answer) {
-            .permission => |choice| switch (choice) {
-                .allow_always => self.allow(self.ctx, tool),
-                .deny_tool_session => self.deny(self.ctx, tool),
-                .allow_once, .deny_once => {},
-            },
-            else => {},
-        }
-    }
+    remember: *const fn (*anyopaque, []const u8, wire.PermissionChoice) void,
 };
 
 pub const OwnedBackend = struct {
@@ -164,7 +148,11 @@ fn answerRequest(backend: *WebBackend, request: *const sdk.UiRequest, gpa: std.m
     return switch (outcome) {
         .answered => answered: {
             const response = toAbiResponse(gpa, arena, request, answer) catch return .unavailable;
-            if (memory) |kept| kept.keep(request, answer);
+            if (memory) |kept| {
+                if (request.* == .permission and answer == .permission) {
+                    kept.remember(kept.ctx, request.permission.tool.name, answer.permission);
+                }
+            }
             break :answered .{ .answered = response };
         },
         .unrenderable => .unrenderable,
@@ -189,9 +177,7 @@ fn toWireRequest(arena: std.mem.Allocator, request: *const sdk.UiRequest) !wire.
 fn toAbiResponse(gpa: std.mem.Allocator, arena: std.mem.Allocator, request: *const sdk.UiRequest, answer: wire.UiResponse) ![]u8 {
     const response: sdk.UiResponse = switch (request.*) {
         .permission => |permission| switch (answer) {
-            .permission => |choice| .{ .permission = choices.response(permission, switch (choice) {
-                inline else => |value| @field(choices.PermissionChoice, @tagName(value)),
-            }) },
+            .permission => |choice| .{ .permission = choices.response(permission, choice) },
             else => return error.InvalidUiResponse,
         },
         .ask_question => |questions| switch (answer) {

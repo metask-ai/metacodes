@@ -673,14 +673,6 @@ fn connectMcp(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.
     return true;
 }
 
-fn rememberAllow(ctx: *anyopaque, tool: []const u8) void {
-    permission_rules.rememberAllow(@ptrCast(@alignCast(ctx)), tool);
-}
-
-fn rememberDeny(ctx: *anyopaque, tool: []const u8) void {
-    permission_rules.rememberDeny(@ptrCast(@alignCast(ctx)), tool);
-}
-
 const TeammateStart = struct {
     rules: *permission_rules.Rules,
     skills: *skill_catalog.Catalog,
@@ -689,7 +681,7 @@ const TeammateStart = struct {
     team: sdk.types.TeamConfigV1,
 
     fn open(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started) !TeammateStart {
-        const rules = try permission_rules.Rules.fromApp(gpa, app);
+        const rules = try session_open.permissionRules(gpa, app);
         errdefer rules.destroy(gpa);
         const skills = try session_open.resolveSkills(app, gpa, kernel, session_open.workspaceRoot(app), app.homeDir());
         errdefer skills.destroy(gpa);
@@ -737,7 +729,7 @@ fn leadPolicy(app: *app_mod.App, gpa: std.mem.Allocator, configured_mcp: bool) e
 }
 
 pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, resources: *abi_host.OwnedBackend) !*abi_session.Session {
-    resources.permission_memory = .{ .ctx = app, .allow = rememberAllow, .deny = rememberDeny };
+    resources.permission_memory = .{ .ctx = app, .remember = session_open.rememberPermission };
     var refusal: abi_session.Refusal = .{};
     var host = resources.callbacks();
     host.open_refusal = &refusal;
@@ -747,7 +739,7 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
     };
     const policy = try leadPolicy(app, gpa, connectMcp(app, gpa, kernel));
     defer gpa.free(policy);
-    const rules = permission_rules.Rules.fromApp(gpa, app) catch |err| {
+    const rules = session_open.permissionRules(gpa, app) catch |err| {
         switch (err) {
             error.InvalidRule => log.err("web", "a permission rule in the settings or --allowedTools/--disallowedTools cannot be parsed; fix it and start again", .{}),
             error.ResourceLimit => log.err("web", "the permission rules exceed the limit (at most 1024 rules, 64 KiB each, 1 MiB in total); trim them and start again", .{}),
