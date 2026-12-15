@@ -26,8 +26,8 @@ pub fn serve(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mo
     const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
 
     // ── 单 session 建立(serve owns per-session 资源) ──────────────────────────
-    var dctx: app_driver.DriverCtx = undefined; // wb 定址后填(driver 在 start 后才读,happens-before)
-    const host = try SessionHost.create(web_alloc, app.session_id, @ptrCast(&dctx), app_driver.driverFn, null, null);
+    var state_src: web_session.StateSource = undefined;
+    const host = try SessionHost.create(web_alloc, app.session_id, @ptrCast(&state_src), app_driver.driverFn, null, null);
     // host 建后 journal 就位 → 建 wb 绑 host.journal。
     const resources = try @import("../web/abi_host.zig").OwnedBackend.adopt(web_alloc, &host.journal, host, SessionHost.releaseAfterSession);
     resources.inbox = &host.inbox;
@@ -42,7 +42,14 @@ pub fn serve(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mo
     var abi = try web_session.WebAbi.init(web_alloc, session, app);
     defer abi.deinit();
     try abi.publish();
-    dctx = .{ .app = app, .wb = wb, .abi = &abi };
+    state_src = .{
+        .app = app,
+        .wb = wb,
+        .inbox = &host.inbox,
+        .journal = &host.journal,
+        .generating = &host.generating,
+        .abi = &abi,
+    };
 
     // config 变更 → host.journal(SSE);setConfigEventSink 也 seed snapshot_cache(须在 server.start 前,
     // 对齐 web run() 的 U5 MINOR#3)。
@@ -67,21 +74,13 @@ pub fn serve(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mo
             break;
         }
     }
-    try host.start(); // driver 线程起,读 dctx(已填)
+    try host.start();
     host.abort_fn = app_driver.abortFn;
 
     // ── transport(复用 WebServer,绑本 session)──────────────────────────────
     // U11(原 U10-C 待补项/task#22):rich /state + /command 都经 web_session.StateSource
     // ——与 --web 完全同一份(seq/roster/config 快照;命令 HTTP 线程只入 host.inbox,
     // driver 独占执行)。
-    var state_src = web_session.StateSource{
-        .app = app,
-        .wb = wb,
-        .inbox = &host.inbox,
-        .journal = &host.journal,
-        .generating = &host.generating,
-        .abi = &abi,
-    };
     const srv = try WebServer.start(web_alloc, surface, .{
         .journal = &host.journal,
         .web_backend = wb,

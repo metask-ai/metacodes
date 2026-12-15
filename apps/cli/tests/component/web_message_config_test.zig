@@ -1839,7 +1839,6 @@ const SessionHost = cc.daemon_registry.SessionHost;
 const DaemonHost = struct {
     host: *SessionHost,
     wb: *cc.web_backend.WebBackend,
-    dctx: cc.daemon_app_driver.DriverCtx,
     config_sink: cc.web_session.WebConfigSink,
     state_src: cc.web_session.StateSource,
     abi: cc.web_session.WebAbi,
@@ -1856,7 +1855,7 @@ const DaemonHost = struct {
     fn startConfigured(self: *DaemonHost, app: *cc.app_module.App, commands: []const []const u8, saved_default: ?bool) !void {
         const a = std.testing.allocator;
         const kernel = cc.kernel_runtime.started() orelse return error.RuntimeNotStarted;
-        self.host = try SessionHost.create(a, app.session_id, @ptrCast(&self.dctx), cc.daemon_app_driver.driverFn, null, null);
+        self.host = try SessionHost.create(a, app.session_id, @ptrCast(&self.state_src), cc.daemon_app_driver.driverFn, null, null);
         const resources = try cc.web_abi_host.OwnedBackend.adopt(a, &self.host.journal, self.host, SessionHost.releaseAfterSession);
         resources.inbox = &self.host.inbox;
         self.wb = &resources.backend;
@@ -1870,7 +1869,6 @@ const DaemonHost = struct {
         self.abi = try cc.web_session.WebAbi.init(a, session, app);
         errdefer self.abi.deinit();
         try self.abi.publish();
-        self.dctx = .{ .app = app, .wb = self.wb, .abi = &self.abi };
         self.config_sink = .{ .wb = self.wb, .mode_source = .kernel };
         app.setConfigEventSink(self.config_sink.sink());
         errdefer app.setConfigEventSink(null);
@@ -1899,7 +1897,7 @@ const DaemonHost = struct {
 
     /// serve.zig's shutdown order: transport first, then the driver, then wb.
     fn stop(self: *DaemonHost) void {
-        const app = self.dctx.app;
+        const app = self.state_src.app;
         self.host.journal.close();
         self.srv.stop();
         self.host.stopDriver();
@@ -1911,13 +1909,13 @@ const DaemonHost = struct {
 
     fn resolve(ctx: *anyopaque, id: []const u8) ?cc.web_server.Lease {
         const self: *DaemonHost = @ptrCast(@alignCast(ctx));
-        if (!std.mem.eql(u8, id, self.dctx.app.session_id.asSlice())) return null;
+        if (!std.mem.eql(u8, id, self.state_src.app.session_id.asSlice())) return null;
         return .{
             .view = .{
                 .journal = &self.host.journal,
                 .web_backend = self.wb,
                 .inbox = &self.host.inbox,
-                .abort = &self.dctx.app.abort,
+                .abort = &self.state_src.app.abort,
                 .generating = &self.host.generating,
                 .state_ctx = @ptrCast(&self.state_src),
                 .state_fn = &cc.web_session.StateSource.snapshot,
