@@ -63,6 +63,12 @@ pub const Permissions = struct {
     remembered_count: ?*const fn (*anyopaque) usize = null,
 
     pub const Error = error{ OutOfMemory, InvalidRule, ResourceLimit };
+
+    pub fn alwaysComesBack(writes_settings_file: bool, home: []const u8, write_root: []const u8, read_root: ?[]const u8) bool {
+        const project = read_root orelse return false;
+        if (!writes_settings_file or home.len == 0) return false;
+        return std.mem.eql(u8, write_root, project);
+    }
 };
 
 pub const RequestOverrides = struct {
@@ -118,6 +124,8 @@ pub const Updates = struct {
         route: Route,
         tiers: ?Tiers,
         refresh_error: ?anyerror,
+        credential_changed: bool = false,
+        provider_profile: ?[]const u8 = null,
     };
 
     pub const SkillUpdate = struct {

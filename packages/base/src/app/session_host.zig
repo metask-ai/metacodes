@@ -3,6 +3,22 @@ const inputs = @import("session_inputs.zig");
 const wire = @import("../wire_v1.zig");
 const SessionId = @import("../util/session_id.zig").SessionId;
 
+pub const Interaction = struct {
+    ctx: *anyopaque,
+    routes: @import("model_routes.zig").Session,
+    settings: *const fn (*anyopaque) Settings,
+    cancel: *const fn (*anyopaque) void,
+    background: *const fn (*anyopaque) void,
+    select_directory: *const fn (*anyopaque, []const u8) error{OutOfMemory}!void,
+
+    pub const Settings = struct {
+        cwd: ?[]const u8,
+        state_root: []const u8,
+        verbose: bool,
+        persists: bool,
+    };
+};
+
 pub const Driver = struct {
     commands: @import("session_commands.zig").Commands,
     updates: inputs.Updates,

@@ -266,7 +266,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
     const product = app.sessionHost();
     const initial = product.launch(product.ctx);
-    var abi_start = try startAbi(product, app.sessionUpdates(), initial, allocator);
+    var abi_start = try startAbi(product, app.sessionInteraction(), app.sessionUpdates(), initial, allocator);
     defer abi_start.deinit(allocator);
     const first_id: AbiSessionId = if (startup.resumed != null) .{ .saved = product.id.asSlice() } else .{ .new = product.id.asSlice() };
     const first_route = session_open.route(initial.route) catch {
@@ -292,7 +292,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     var team: teammates.Team = .{ .gpa = allocator, .api = kernel.api, .runtime = kernel.runtime };
     defer team.close();
     if (initial.route.binding == null and first_id == .new) frontend.standIn(.{ .session_id = first_id.new[0..24].* });
-    followForeground(app, &frontend);
+    followForeground(&abi_start.interaction, &frontend);
 
     var route_notice: RouteNotice = .{};
     var abi_mode: AbiMode = .{ .frontend = &frontend };
@@ -338,7 +338,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
 
         // Idle point: nothing reads the model catalog between turns.
         app.adoptModelCatalogRefresh();
-        _ = syncAbiRoute(&turn_host);
+        _ = syncAbiRoute(&turn_host, abi_start.current().route);
         var idle_skill_reason: skill_catalog.Reason = .{};
         _ = syncAbiSkills(&turn_host, &idle_skill_reason);
         refreshPermissionRules(&turn_host);
@@ -487,7 +487,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                         continue;
                     };
                     if (launch.route.binding == null) frontend.standIn(.kernel_id);
-                    followForeground(app, &frontend);
+                    followForeground(&abi_start.interaction, &frontend);
                     if (shaped) {
                         // The screen restarts at the banner with the command under it.
                         cmd_output.dropEcho();
@@ -864,6 +864,7 @@ const abiPermissionCode = session_open.permissionCode;
 
 const AbiStart = struct {
     product: session_host.Session,
+    interaction: session_host.Interaction,
     updates: session_inputs.Updates,
     policy_json: []u8,
     team: sdk.types.TeamConfigV1,
@@ -933,17 +934,17 @@ const RouteNotice = struct {
     }
 };
 
-fn followForeground(app: *app_mod.App, frontend: *foreground.Frontend) void {
+fn followForeground(interaction: *const session_host.Interaction, frontend: *foreground.Frontend) void {
     const session = frontend.session();
     if (frontend.standsIn() != .none) return;
     const dir = session.sessionDirectory() catch return;
     defer session.gpa.free(dir);
-    app.setSessionSelectionDir(dir) catch {};
+    interaction.select_directory(interaction.ctx, dir) catch {};
 }
 
-fn syncAbiRoute(host: *const TurnHost) bool {
+fn syncAbiRoute(host: *const TurnHost, active: session_inputs.Route) bool {
     const stand_in = host.frontend.standsIn();
-    if (stand_in != .none and host.app.unbound() == null) {
+    if (stand_in != .none and active.binding != null) {
         const intended: []const u8 = switch (stand_in) {
             .session_id => |*id| id,
             .kernel_id, .none => "",
@@ -957,9 +958,9 @@ fn syncAbiRoute(host: *const TurnHost) bool {
             host.route_notice.say("The session for the selected model could not be opened ({s}); it is retried before the next turn.", .{host.frontend.lastFailure()});
             return false;
         };
-        followForeground(host.app, host.frontend);
+        followForeground(&host.start.interaction, host.frontend);
     }
-    const target = session_open.target(host.app.sessionRoute()) catch {
+    const target = session_open.target(active) catch {
         host.route_notice.say("This route's authentication setting is too long to pass to the session; it stays on its previous model.", .{});
         return false;
     };
@@ -971,7 +972,7 @@ fn syncAbiRoute(host: *const TurnHost) bool {
     return true;
 }
 
-fn startAbi(product: session_host.Session, updates: session_inputs.Updates, initial: session_inputs.Launch, gpa: std.mem.Allocator) error{ OutOfMemory, InvalidPermissionRules }!AbiStart {
+fn startAbi(product: session_host.Session, interaction: session_host.Interaction, updates: session_inputs.Updates, initial: session_inputs.Launch, gpa: std.mem.Allocator) error{ OutOfMemory, InvalidPermissionRules }!AbiStart {
     const rules = session_open.permissionRules(gpa, initial.permissions) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidRule => {
@@ -986,6 +987,7 @@ fn startAbi(product: session_host.Session, updates: session_inputs.Updates, init
     errdefer rules.destroy(gpa);
     return .{
         .product = product,
+        .interaction = interaction,
         .updates = updates,
         .policy_json = try session_open.runPolicyJson(initial.policy, gpa, .{ .configured_mcp = true }),
         .team = session_open.leadTeam(),
@@ -1120,37 +1122,25 @@ const TurnHost = struct {
 const TurnKind = run_policy.Source;
 
 const TurnInput = struct {
-    const permission = @import("tui/dialog/permission.zig");
-
-    fn init(host: *const TurnHost) ?tui_backend_mod.InputHost {
+    fn init(host: *const TurnHost, settings: session_host.Interaction.Settings) ?tui_backend_mod.InputHost {
         if (!host.tty) return null;
-        const app = host.app;
-        const ctx = &app.permission_ctx;
+        const interaction = &host.start.interaction;
+        const product = &host.start.product;
         return .{
             .fd = host.stdin_fd,
             .allocator = host.allocator,
-            .cwd = app.cwd_abs,
-            .ctx = app,
+            .cwd = settings.cwd,
+            .ctx = &interaction.routes,
             .picker = picker,
-            .persists = permission.alwaysComesBack(ctx.always_allow == .settings_file, ctx.match_ctx.home, ctx.match_ctx.project_root, app.project_dir),
-            .permission_memory = .{ .ctx = host.start.product.ctx, .remember = host.start.product.remember },
-            .fallback = .{ .ctx = app, .abort = cancel, .background = background },
+            .persists = settings.persists,
+            .permission_memory = .{ .ctx = product.ctx, .remember = product.remember },
+            .fallback = .{ .ctx = interaction.ctx, .abort = interaction.cancel, .background = interaction.background },
         };
     }
 
-    fn cancel(ctx: *anyopaque) void {
-        const app: *app_mod.App = @ptrCast(@alignCast(ctx));
-        app.cancelInFlightRequest(&app.abort);
-    }
-
-    fn background(ctx: *anyopaque) void {
-        const app: *app_mod.App = @ptrCast(@alignCast(ctx));
-        app.background_request.store(true, .release);
-    }
-
     fn picker(ctx: *anyopaque, region: *render_region_mod.RenderRegion, action: tui_backend_mod.PickerAction) ?[]const u8 {
-        const app: *app_mod.App = @ptrCast(@alignCast(ctx));
-        const routes = app.modelRoutes();
+        const source: *const @import("metacodes-base").app.model_routes.Session = @ptrCast(@alignCast(ctx));
+        const routes = source.*;
         const ui = &region.ui;
         switch (action) {
             .open => picker_host.open(routes, ui, .of(region)),
@@ -1169,8 +1159,22 @@ const TurnInput = struct {
 /// keyboard while it runs (Esc / Ctrl+C interrupt, Enter queues). Lives on
 /// the caller's stack at a fixed address while its watcher runs.
 fn turnBackend(host: *const TurnHost, region: *render_region_mod.RenderRegion) tui_backend_mod.TuiBackend {
-    const app = host.app;
-    return .{ .region = region, .theme = &session_theme.theme, .alloc = host.allocator, .colorize = true, .verbose = app.config.verbose, .show_retry = true, .queue = host.msg_queue, .history = host.history, .state_root = app.stateRoot(), .unsent_draft = host.unsent_draft, .input_abort = &app.abort, .input_host = TurnInput.init(host) };
+    const interaction = &host.start.interaction;
+    const settings = interaction.settings(interaction.ctx);
+    return .{
+        .region = region,
+        .theme = &session_theme.theme,
+        .alloc = host.allocator,
+        .colorize = true,
+        .verbose = settings.verbose,
+        .show_retry = true,
+        .queue = host.msg_queue,
+        .history = host.history,
+        .state_root = settings.state_root,
+        .unsent_draft = host.unsent_draft,
+        .input_abort = host.start.product.abort,
+        .input_host = TurnInput.init(host, settings),
+    };
 }
 
 /// What the spinner says while a request waits on MCP servers.
@@ -1190,8 +1194,8 @@ const StartupWait = enum {
 };
 
 fn waitForStartup(host: *const TurnHost, tb: ?*tui_backend_mod.TuiBackend, target: StartupWait) bool {
-    const app = host.app;
-    if (target.settled(host)) return !app.abort.isAborted();
+    const abort = host.start.product.abort;
+    if (target.settled(host)) return !abort.isAborted();
     cmd_output.flushEcho();
     const verb = if (target == .configured_mcp) MCP_WAIT_VERB else tui_backend_mod.KG_WAIT_VERB;
     const previous_verb: ?[]const u8 = if (host.region) |r| r.setSpinnerVerb(verb) else null;
@@ -1200,8 +1204,8 @@ fn waitForStartup(host: *const TurnHost, tb: ?*tui_backend_mod.TuiBackend, targe
     };
     if (host.tty) if (tb) |b| b.startInput(null) catch {};
     defer if (tb) |b| b.stopInput();
-    while (!app.abort.isAborted() and !target.settled(host)) util_time.sleepMs(MCP_WAIT_POLL_MS);
-    return !app.abort.isAborted();
+    while (!abort.isAborted() and !target.settled(host)) util_time.sleepMs(MCP_WAIT_POLL_MS);
+    return !abort.isAborted();
 }
 
 fn awaitLocalTools(host: *const TurnHost) !bool {
@@ -1218,7 +1222,7 @@ fn awaitLocalTools(host: *const TurnHost) !bool {
         defer if (tui_be) |*tb| tb.deinit();
         if (!waitForStartup(host, if (tui_be) |*tb| tb else null, .local_tools)) {
             if (region) |r| leaveGenerationRegion(r);
-            app.abort.reset();
+            host.start.product.abort.reset();
             cmd_output.print("Interrupted · TinyKG is still starting (see /kg)\n", .{});
             return false;
         }
@@ -1228,7 +1232,7 @@ fn awaitLocalTools(host: *const TurnHost) !bool {
 }
 
 fn followMcpConfiguration(host: *const TurnHost) void {
-    host.mcp.follow(host.allocator, host.app.additionalDirs()) catch |err| switch (err) {
+    host.mcp.follow(host.allocator, host.start.current().workspace.additional_dirs) catch |err| switch (err) {
         error.Busy => {},
         else => {
             const why = host.mcp.lastRefusal();
@@ -1237,22 +1241,22 @@ fn followMcpConfiguration(host: *const TurnHost) void {
     };
 }
 
-fn refreshAbiCredential(host: *const TurnHost) void {
-    const app = host.app;
-    const refreshed = app.refreshRouteCredential() catch |err| {
-        if (err == error.RefreshRejected and std.ascii.eqlIgnoreCase(app.config.provider_profile orelse "", "metask")) {
+fn publishCredential(host: *const TurnHost, routing: session_inputs.Updates.Routing) void {
+    if (routing.refresh_error) |err| {
+        if (err == error.RefreshRejected and std.ascii.eqlIgnoreCase(routing.provider_profile orelse "", "metask")) {
             cmd_output.print("\x1b[33mwarning: the provider OAuth refresh was rejected; run `metacodes login --provider metask --reauth` to log in again\x1b[0m\n", .{});
         } else {
             cmd_output.print("\x1b[33mwarning: could not refresh the provider credential ({s}); continuing with the current one\x1b[0m\n", .{@errorName(err)});
         }
         return;
-    };
-    if (!refreshed) return;
-    const route = session_open.route(app.sessionRoute()) catch return;
-    host.team.updateCredential(route, app.api_key) catch |err| {
+    }
+    if (!routing.credential_changed) return;
+    const binding = routing.route.binding orelse return;
+    const route = session_open.route(routing.route) catch return;
+    host.team.updateCredential(route, binding.api_key) catch |err| {
         cmd_output.print("\x1b[33mwarning: the refreshed credential could not be handed to every teammate on this route ({s})\x1b[0m\n", .{@errorName(err)});
     };
-    host.frontend.updateCredential(route, app.api_key) catch |err| {
+    host.frontend.updateCredential(route, binding.api_key) catch |err| {
         cmd_output.print("\x1b[33mwarning: the refreshed credential could not be handed to every session on this route ({s})\x1b[0m\n", .{@errorName(err)});
     };
 }
@@ -1268,7 +1272,7 @@ fn feedbackContext(app: *app_mod.App) feedback_flow_mod.Context {
 }
 
 fn compactAbi(host: *const TurnHost) history_commands.CompactError!history_commands.Compacted {
-    const app = host.app;
+    const abort = host.start.product.abort;
     var job = history_commands.Compaction.begin(host.frontend.session());
     defer host.mode.applyPending();
     const worker = @import("platform").thread.spawn(.full, history_commands.Compaction.run, .{&job}) catch {
@@ -1290,7 +1294,7 @@ fn compactAbi(host: *const TurnHost) history_commands.CompactError!history_comma
     if (host.tty) if (tui_be) |*tb| tb.startInput(null) catch {};
     var abort_sent = false;
     while (!job.finished()) {
-        if (!abort_sent and app.abort.isAborted()) {
+        if (!abort_sent and abort.isAborted()) {
             job.abort();
             abort_sent = true;
         }
@@ -1298,7 +1302,7 @@ fn compactAbi(host: *const TurnHost) history_commands.CompactError!history_comma
     }
     worker.join();
     if (tui_be) |*tb| tb.stopInput();
-    app.abort.reset();
+    abort.reset();
     return job.outcome;
 }
 
@@ -1320,19 +1324,21 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     followMcpConfiguration(host);
     if (!waitForStartup(host, if (tui_be) |*tb| tb else null, .configured_mcp)) {
         if (gen_region) |r| leaveGenerationRegion(r);
-        app.abort.reset();
+        host.start.product.abort.reset();
         printInterrupted();
         return;
     }
 
-    refreshAbiCredential(host);
-    if (!syncAbiRoute(host)) {
+    const updates = &host.start.updates;
+    const routing = updates.refresh_route(updates.ctx);
+    publishCredential(host, routing);
+    if (!syncAbiRoute(host, routing.route)) {
         if (gen_region) |r| leaveGenerationRegion(r);
         cmd_output.print("\x1b[31mThis turn did not start: the session is not on the selected model yet.\x1b[0m\n", .{});
         return;
     }
     host.frontend.session().forgetRefusal();
-    session_open.followModelTiers(app.sessionTiers(), allocator, host.frontend.session()) catch |err| {
+    session_open.followModelTiers(routing.tiers, allocator, host.frontend.session()) catch |err| {
         if (gen_region) |r| leaveGenerationRegion(r);
         const why = host.frontend.session().lastRefusal();
         cmd_output.print("\x1b[31mThis turn did not start: the session's sub-agent model tiers could not be updated ({s}).\x1b[0m\n", .{if (why.len > 0) why else foreground.failureText(err)});
@@ -1350,7 +1356,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
         .journal_available = true,
         .evaluation = host.evaluation,
         .model = abiModelContext(app, AbiMode.read(host.mode)),
-        .abort = &app.abort,
+        .abort = host.start.product.abort,
         .limits = .{ .max_turns = maxTurnsFromEnv(), .cost_budget_usd = costBudgetFromEnv() },
     });
     defer prepared.deinit();
@@ -1381,7 +1387,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     if (gen_region) |r| leaveGenerationRegion(r);
     if (host.tty) terminal_title.setPhase(app.cwd_abs, .idle);
     if (host.tty) finishTurnInput(host.stdin_fd, &tui_be);
-    app.abort.reset();
+    host.start.product.abort.reset();
 
     printAbandonedNotice(host);
     if (gen_region == null) printReply(host, messages_before);
@@ -1431,7 +1437,6 @@ fn printReply(host: *const TurnHost, messages_before: u64) void {
 }
 
 fn handOffToBackground(host: *const TurnHost, options: sdk.types.RunOptionsV1, request: foreground.Request) void {
-    const app = host.app;
     host.mode.commitPending() catch |err| {
         const why = host.mode.refusal.text();
         cmd_output.print("\x1b[31mThe turn stopped but did not move to the background: the permission mode you chose could not be applied ({s}).\x1b[0m\n", .{if (why.len > 0) why else foreground.failureText(err)});
@@ -1445,7 +1450,7 @@ fn handOffToBackground(host: *const TurnHost, options: sdk.types.RunOptionsV1, r
         cmd_output.print("\x1b[31mThe turn stopped but could not move to the background: {s}\x1b[0m\n", .{host.frontend.lastFailure()});
         return;
     };
-    followForeground(app, host.frontend);
+    followForeground(&host.start.interaction, host.frontend);
     cmd_output.print("\x1b[36m⤳ Running in the background (see the agent list); this is a new session.\x1b[0m\n", .{});
 }
 
@@ -1562,7 +1567,7 @@ fn fireDueCronsAbi(host: *const TurnHost) !void {
 
 fn runLoopContinuationAbi(host: *const TurnHost, queued_count: usize) !bool {
     const remaining = host.loop_remaining;
-    const aborted = host.app.abort.isAborted();
+    const aborted = host.start.product.abort.isAborted();
     if (!loop_control.inputReady(remaining.*, queued_count, aborted)) return false;
     const client: loop_control.Client = .{ .session = host.frontend.session(), .remaining = remaining };
     const gate = client.gate(host.allocator, queued_count, aborted) catch return false;
@@ -5859,7 +5864,7 @@ fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
         cmd_output.print("load failed: {s} (session state unchanged)\n", .{frontend.lastFailure()});
         return null;
     };
-    followForeground(app, frontend);
+    followForeground(&start.interaction, frontend);
     return .{ .messages = frontend.session().message_count, .route = app.restoreSessionRoute() };
 }
 
