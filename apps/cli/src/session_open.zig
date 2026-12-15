@@ -140,6 +140,13 @@ pub fn followModelTiers(current: ?inputs.Tiers, gpa: std.mem.Allocator, session:
     try session.setRunPolicy(after);
 }
 
+pub fn leadTeam() sdk.types.TeamConfigV1 {
+    var team = std.mem.zeroes(sdk.types.TeamConfigV1);
+    team.struct_size = @sizeOf(sdk.types.TeamConfigV1);
+    team.role_code = sdk.types.TEAM_ROLE_LEAD;
+    return team;
+}
+
 pub const SessionId = union(enum) { new: []const u8, saved: []const u8 };
 
 pub const Parts = struct {

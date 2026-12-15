@@ -924,9 +924,6 @@ fn syncAbiRoute(host: *const TurnHost) bool {
 }
 
 fn startAbi(app: *app_mod.App, gpa: std.mem.Allocator) error{ OutOfMemory, InvalidPermissionRules }!AbiStart {
-    var team = std.mem.zeroes(sdk.types.TeamConfigV1);
-    team.struct_size = @sizeOf(sdk.types.TeamConfigV1);
-    team.role_code = sdk.types.TEAM_ROLE_LEAD;
     const rules = session_open.permissionRules(gpa, app_mod.PermissionPolicy.forSession(app)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidRule => {
@@ -939,7 +936,7 @@ fn startAbi(app: *app_mod.App, gpa: std.mem.Allocator) error{ OutOfMemory, Inval
         },
     };
     errdefer rules.destroy(gpa);
-    return .{ .policy_json = try session_open.runPolicyJson(app.sessionPolicy(), gpa, .{ .configured_mcp = true }), .team = team, .rules = rules };
+    return .{ .policy_json = try session_open.runPolicyJson(app.sessionPolicy(), gpa, .{ .configured_mcp = true }), .team = session_open.leadTeam(), .rules = rules };
 }
 
 fn printAbiNotice(_: *anyopaque, message: []const u8) void {
@@ -1794,17 +1791,12 @@ fn startTeammates(host: *const TurnHost) void {
     const app = host.app;
     if (!app.config.agent_teams) return;
     const config = host.start.config(app, .{ .new = "" }) catch return;
-    const project = app.project_dir_or_empty();
-    const worktrees = app.config.teammate_out_of_process and project.len > 0;
-    const worktree_policy = if (worktrees) session_open.runPolicyJson(app.sessionPolicy(), host.allocator, .{ .configured_mcp = false }) catch return else "";
-    defer if (worktrees) host.allocator.free(worktree_policy);
+    const placement = teammates.Placement.prepare(host.allocator, app.teammateWorktree(), app.sessionPolicy()) catch return;
+    defer placement.deinit(host.allocator);
     host.team.fulfil(.{
         .lead = host.frontend.session(),
         .config = config,
-        .placement = if (worktrees)
-            .{ .worktree = .{ .state_root = app.stateRoot(), .repo_root = project, .run_policy_json = worktree_policy } }
-        else
-            .shared,
+        .placement = placement,
         .max_turns = maxTurnsFromEnv(),
     }) catch {
         cmd_output.print("{s}Teammates could not be started: out of memory{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });

@@ -1,4 +1,6 @@
 const std = @import("std");
+const inputs = @import("metacodes-base").app.session_inputs;
+const session_open = @import("session_open.zig");
 const sdk = @import("agentcore-sdk");
 const process = @import("platform").process;
 const thread = @import("platform").thread;
@@ -16,6 +18,19 @@ pub const ForegroundTeam = union(enum) { unknown, none, named: []const u8 };
 pub const Placement = union(enum) {
     shared,
     worktree: struct { state_root: []const u8, repo_root: []const u8, run_policy_json: []const u8 },
+
+    pub fn prepare(gpa: std.mem.Allocator, roots: ?inputs.Worktree, policy: inputs.Policy) error{OutOfMemory}!Placement {
+        const dirs = roots orelse return .shared;
+        return .{ .worktree = .{
+            .state_root = dirs.state_root,
+            .repo_root = dirs.repo_root,
+            .run_policy_json = try session_open.runPolicyJson(policy, gpa, .{ .configured_mcp = false }),
+        } };
+    }
+
+    pub fn deinit(self: Placement, gpa: std.mem.Allocator) void {
+        if (self == .worktree) gpa.free(self.worktree.run_policy_json);
+    }
 };
 
 pub const Launch = struct {

@@ -87,7 +87,25 @@ pub const Policy = struct {
     host_command: []const u8,
 };
 
+pub const Worktree = struct {
+    state_root: []const u8,
+    repo_root: []const u8,
+};
+
+pub const Launch = struct {
+    workspace: Workspace,
+    route: Route,
+    skills: Skills,
+    permissions: Permissions,
+    mode: PermissionMode,
+    policy: Policy,
+    configured_mcp: bool,
+    stall_gate: enum { host_default, enforce, observe, off },
+    worktree: ?Worktree,
+};
+
 pub const Updates = struct {
+    teammate_launch: ?*const fn (*anyopaque) ?Launch = null,
     ctx: *anyopaque,
     refresh_route: *const fn (*anyopaque) Routing,
     record_mode: *const fn (*anyopaque, PermissionMode) void,
