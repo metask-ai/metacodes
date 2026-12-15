@@ -18,6 +18,7 @@ const permission_rules = @import("../permission_rules.zig");
 const skill_catalog = @import("../skill_catalog.zig");
 const session_open = @import("../session_open.zig");
 const session_inputs = @import("metacodes-base").app.session_inputs;
+const session_auth = @import("metacodes-base").app.session_auth;
 const session_host = @import("metacodes-base").app.session_host;
 const kg_commands = @import("metacodes-base").app.kg_commands;
 const config_reports = @import("metacodes-base").app.config_reports;
@@ -686,14 +687,14 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 // 与 CLI 阻塞终端一样。
                 .login => {
                     const rest = command.args;
-                    if (shaped) try handleLoginDialog(app, panes, turn_host.region.?, rest) else try handleLogin(app, allocator, rest);
+                    if (shaped) try handleLoginDialog(app, interaction.auth, panes, turn_host.region.?, rest) else try handleLogin(app, allocator, rest);
                     continue;
                 },
                 // #485: `/logout` signs out of Metask (both sign-ins) and moves the
                 // session to the provider `.env` configures, or to none;
                 // `/logout <provider>` forgets the key `/login <provider>` stored.
                 .logout => {
-                    handleLogout(app, command.args);
+                    handleLogout(interaction.auth, panes.allocator, command.args);
                     continue;
                 },
                 // issue #16:`/providers` 列出当前所有路由;`/providers refresh` 重新拉取
@@ -1411,7 +1412,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     startTeammates(host);
     if (host.evaluation) |evaluation| if (evaluation.budgetExhausted()) return error.EvaluationBudgetExhausted;
     switch (result.stop_reason_code) {
-        sdk.types.STOP_END_TURN => if (onMetaskSignIn(app)) {
+        sdk.types.STOP_END_TURN => if (interaction.auth.on_metask_sign_in(interaction.auth.ctx)) {
             g_metask_sign_in_refused = false;
         },
         sdk.types.STOP_ABORTED => printInterrupted(),
@@ -1426,7 +1427,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
             defer host.feedback.reportModelError(feedbackContext(app), host.frontend.session().session_id, failure);
             const advice = if (failure) |known| next_step.Advice.fromFailure(known) else null;
             const line = if (advice) |step| blk: {
-                if (step.reason == .credential_rejected and onMetaskSignIn(app)) g_metask_sign_in_refused = true;
+                if (step.reason == .credential_rejected and interaction.auth.on_metask_sign_in(interaction.auth.ctx)) g_metask_sign_in_refused = true;
                 break :blk app.nextStepFor(scratch.allocator(), step, .interactive) catch null;
             } else null;
             const next = line orelse "Retry with /retry, or switch models or compact the context first.";
@@ -3272,12 +3273,13 @@ fn parseLoginArgs(rest: []const u8) LoginParse {
 
 var g_metask_sign_in_refused = false;
 
-fn keptMetaskSignIn(app: *app_mod.App, panes: DialogHost) bool {
-    if (!kernel_auth.metaskSignedIn(app.allocator)) return false;
-    const refused = g_metask_sign_in_refused or startedWithoutMetaskSignIn(app);
+fn keptMetaskSignIn(auth: session_auth.Session, panes: DialogHost) bool {
+    if (!kernel_auth.metaskSignedIn(panes.allocator)) return false;
+    const stored = auth.stored_sign_in(auth.ctx);
+    const refused = g_metask_sign_in_refused or stored == .missing_credential;
     var line_buf: [192]u8 = undefined;
     var dialog: dialogs.MetaskSignedInDialog = .{
-        .model_and_level = if (refused) "" else sessionModelAndLevel(app, &line_buf),
+        .model_and_level = if (refused) "" else sessionModelAndLevel(stored, &line_buf),
         .refused = refused,
         .sel = if (refused) 1 else 0,
     };
@@ -3287,36 +3289,22 @@ fn keptMetaskSignIn(app: *app_mod.App, panes: DialogHost) bool {
             "Kept the stored Metask sign-in · /login --reauth signs in again"
         else
             "Still signed in to Metask · /model to change the model"}),
-        .sign_out => handleLogout(app, ""),
+        .sign_out => handleLogout(auth, panes.allocator, ""),
         .sign_in_again => return false,
     }
     return true;
 }
 
-fn startedWithoutMetaskSignIn(app: *const app_mod.App) bool {
-    const why = app.unbound() orelse return false;
-    return switch (why) {
-        .missing_credential => |id| id.eqlText("metask"),
-        else => false,
-    };
-}
-
-fn onMetaskSignIn(app: *const app_mod.App) bool {
-    if (!app.config.metask_oauth_selected) return false;
-    if (app.live_route) |live| return live.provider.eqlText("metask");
-    return true;
-}
-
-fn sessionModelAndLevel(app: *const app_mod.App, buffer: []u8) []const u8 {
-    if (!onMetaskSignIn(app)) return "";
-    const model = app.activeModel();
-    const effort = app.config.reasoning_effort orelse return model;
+fn sessionModelAndLevel(stored: session_auth.StoredSignIn, buffer: []u8) []const u8 {
+    if (stored != .active) return "";
+    const model = stored.active.model;
+    const effort = stored.active.effort orelse return model;
     if (!effort.active()) return model;
     return std.fmt.bufPrint(buffer, "{s} · reasoning {s}", .{ model, effort.name() }) catch model;
 }
 
-fn printedStoredMetaskSignIn(app: *app_mod.App) bool {
-    if (!kernel_auth.metaskSignedIn(app.allocator)) return false;
+fn printedStoredMetaskSignIn(allocator: std.mem.Allocator) bool {
+    if (!kernel_auth.metaskSignedIn(allocator)) return false;
     cmd_output.print("A Metask sign-in is already stored here.\n", .{});
     cmd_output.print("/login metask --reauth signs in again, also when the stored one no longer works: it ends the stored sign-in at Metask and moves other metacodes windows on this machine to the new one. /logout signs out.\n", .{});
     return true;
@@ -3392,7 +3380,7 @@ fn saveSkillOverrides(skills_host: skill_commands.Session, arena: std.mem.Alloca
 /// `/login` in the TUI: a provider picker, then the sign-in in the kernel so
 /// Esc can end it (Claude Code's Login dialog). `/login <provider>` starts
 /// that provider's sign-in directly. Flags as in the CLI.
-fn handleLoginDialog(app: *app_mod.App, panes: DialogHost, region: *render_region_mod.RenderRegion, rest: []const u8) !void {
+fn handleLoginDialog(app: *app_mod.App, auth: session_auth.Session, panes: DialogHost, region: *render_region_mod.RenderRegion, rest: []const u8) !void {
     const th = session_theme.theme;
     var named: ?[]const u8 = null;
     var reauth = false;
@@ -3412,7 +3400,7 @@ fn handleLoginDialog(app: *app_mod.App, panes: DialogHost, region: *render_regio
     // `metacodes login` runs (#485); over SSH it asks which way, the device
     // code first (#722); the provider list is `/login <provider>`.
     if (named == null and options.method == .loopback and options.client_id == null) {
-        if (!reauth and keptMetaskSignIn(app, panes)) return;
+        if (!reauth and keptMetaskSignIn(auth, panes)) return;
         const over_ssh = options.open_browser and terminal_prompt.sshSession();
         return handleMetaskSignIn(app, panes, options.open_browser, false, over_ssh);
     }
@@ -3428,7 +3416,7 @@ fn handleLoginDialog(app: *app_mod.App, panes: DialogHost, region: *render_regio
     if (named) |name| if (options.client_id == null) {
         if (signed.status.find(name)) |provider| {
             if (provider.isMetask()) {
-                if (!reauth and keptMetaskSignIn(app, panes)) return;
+                if (!reauth and keptMetaskSignIn(auth, panes)) return;
                 return handleMetaskSignIn(app, panes, options.open_browser, true, false);
             }
         }
@@ -3760,14 +3748,14 @@ fn replacedNote(replaced: auth_sdk.AuthReplaced) ?ReplacedNote {
 /// `/logout` (#485, #499 part 2): out of Metask, both sign-ins, and the
 /// session onto the provider `.env` configures, or none. `/logout
 /// <provider>` forgets the key `/login <provider>` stored for it.
-fn handleLogout(app: *app_mod.App, rest: []const u8) void {
+fn handleLogout(auth: session_auth.Session, allocator: std.mem.Allocator, rest: []const u8) void {
     const th = session_theme.theme;
     if (rest.len > 0) {
         if (std.mem.indexOfAny(u8, rest, " \t") != null or rest[0] == '-') {
             cmd_output.print("Usage: /logout [<provider>]\n", .{});
             return;
         }
-        var signed = sign_in.read(app.allocator) orelse {
+        var signed = sign_in.read(allocator) orelse {
             cmd_output.print("{s}The provider registry is unavailable: {s}{s}\n", .{ th.danger, "RuntimeNotStarted", th.reset });
             return;
         };
@@ -3776,28 +3764,51 @@ fn handleLogout(app: *app_mod.App, rest: []const u8) void {
             cmd_output.print("{s}Unknown provider '{s}'{s}\n", .{ th.danger, rest, th.reset });
             return;
         };
-        if (!provider.isMetask()) return logoutProvider(app, provider.id);
+        if (!provider.isMetask()) return logout(auth, allocator, provider.id);
     }
-    var answer = kernel_auth.logout(app.allocator, "metask") catch |err| {
-        cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
-        return;
-    };
+    logout(auth, allocator, null);
+}
+
+fn logoutFailed(reason: []const u8) void {
+    const th = session_theme.theme;
+    cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, reason, th.reset });
+}
+
+fn logout(auth: session_auth.Session, allocator: std.mem.Allocator, provider_id: ?[]const u8) void {
+    var answer = kernel_auth.logout(allocator, provider_id orelse "metask") catch |err| return logoutFailed(@errorName(err));
     defer answer.deinit();
-    if (!answer.ok()) {
-        cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, answer.diagnostic, th.reset });
-        return;
+    if (!answer.ok()) return logoutFailed(answer.diagnostic);
+    const outcome = answer.result.?.value.outcome;
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = std.fmt.bufPrint(&path_buf, "{s}{c}.env", .{ auth.state_root, std.fs.path.sep }) catch ".env";
+    if (provider_id) |id| {
+        if (outcome != .provider) return logoutFailed("InvalidPayload");
+        const result = outcome.provider;
+        const after = auth.provider_signed_out(auth.ctx, id, .{
+            .key = result.removed.key,
+            .sign_in = result.removed.sign_in,
+        }) catch |err| return logoutFailed(@errorName(err));
+        printProviderLogout(id, path, result, after);
+    } else {
+        if (outcome != .metask) return logoutFailed("InvalidPayload");
+        const done = outcome.metask;
+        const after = auth.metask_signed_out(auth.ctx, done.default_cleared) catch |err| return logoutFailed(@errorName(err));
+        printMetaskLogout(path, done, after);
     }
-    const done = switch (answer.result.?.value.outcome) {
-        .metask => |value| value,
-        else => {
-            cmd_output.print("{s}Logout failed: InvalidPayload{s}\n", .{ th.danger, th.reset });
-            return;
-        },
-    };
-    const after = app.adoptMetaskSignOut(done.default_cleared) catch |err| {
-        cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
-        return;
-    };
+}
+
+fn printRevocation(label: []const u8, revocation: sdk.AuthRevocation) void {
+    const th = session_theme.theme;
+    switch (revocation) {
+        .revoked => cmd_output.print("{s}{s} revoked it too.{s}\n", .{ th.dim, label, th.reset }),
+        .failed => cmd_output.print("{s}{s} could not revoke it; it stays valid there until it expires.{s}\n", .{ th.warn, label, th.reset }),
+        .timed_out => cmd_output.print("{s}{s} did not answer the revocation in time; it may stay valid there until it expires.{s}\n", .{ th.warn, label, th.reset }),
+        .nothing_stored, .not_offered => {},
+    }
+}
+
+fn printMetaskLogout(path: []const u8, done: sdk.AuthMetaskLogout, after: session_auth.MetaskChange) void {
+    const th = session_theme.theme;
     // The browser sign-in and the device code both store the Metask
     // session (#527); `auth.json` alone is an older sign-in or a key.
     if (done.removed.session) {
@@ -3807,45 +3818,35 @@ fn handleLogout(app: *app_mod.App, rest: []const u8) void {
     } else if (!done.removed.key) {
         cmd_output.print("No Metask sign-in was stored.\n", .{});
     }
-    if (done.revocation == .revoked) {
-        cmd_output.print("{s}Metask revoked it too.{s}\n", .{ th.dim, th.reset });
-    } else if (done.revocation == .failed) {
-        cmd_output.print("{s}Metask could not revoke it; it stays valid there until it expires.{s}\n", .{ th.warn, th.reset });
-    } else if (done.revocation == .timed_out) {
-        cmd_output.print("{s}Metask did not answer the revocation in time; it may stay valid there until it expires.{s}\n", .{ th.warn, th.reset });
-    }
+    printRevocation("Metask", done.revocation);
     if (done.removed.key) cmd_output.print("Removed the stored key for Metask.\n", .{});
     if (done.default_cleared) cmd_output.print("Forgot the default model, which was a Metask one.\n", .{});
     switch (after.session) {
         .kept => {},
         .switched => |switched| if (switched.preset) |preset| {
-            if (switched.origin.label()) |origin|
-                cmd_output.print("Switched to the preset {s} ({s}): {s} · {s}\n", .{ preset, origin, switched.name, app.activeModel() })
+            if (switched.origin) |origin|
+                cmd_output.print("Switched to the preset {s} ({s}): {s} · {s}\n", .{ preset, origin, switched.name, switched.model })
             else
-                cmd_output.print("Switched to the preset {s}: {s} · {s}\n", .{ preset, switched.name, app.activeModel() });
-        } else if (switched.origin.label()) |origin|
-            cmd_output.print("Switched to {s} ({s}) · {s}\n", .{ switched.name, origin, app.activeModel() })
+                cmd_output.print("Switched to the preset {s}: {s} · {s}\n", .{ preset, switched.name, switched.model });
+        } else if (switched.origin) |origin|
+            cmd_output.print("Switched to {s} ({s}) · {s}\n", .{ switched.name, origin, switched.model })
         else
-            cmd_output.print("Switched to {s} · {s}\n", .{ switched.name, app.activeModel() }),
+            cmd_output.print("Switched to {s} · {s}\n", .{ switched.name, switched.model }),
         .unbound => cmd_output.print("{s}No model is set up now: /login, or configure .env{s}\n", .{ th.warn, th.reset }),
-        .missing_key => |missing| printMissingKey(app, missing),
+        .missing_key => |missing| printMissingKey(path, missing),
     }
     if (after.key_in_shell) cmd_output.print("{s}METASK_API_KEY is still set in your shell: the next start signs in with it.{s}\n", .{ th.warn, th.reset });
     if (after.key_in_local_config) {
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "{s}{c}.env", .{ app.stateRoot(), std.fs.path.sep }) catch ".env";
         cmd_output.print("{s}METASK_API_KEY is still set in {s}; remove it there to stay signed out.{s}\n", .{ th.warn, path, th.reset });
     }
 }
 
-fn printMissingKey(app: *app_mod.App, missing: app_mod.App.SignOut.MissingKey) void {
+fn printMissingKey(path: []const u8, missing: session_auth.MissingKey) void {
     const th = session_theme.theme;
     if (missing.preset) |preset|
         cmd_output.print("{s}No model is set up now: the preset {s} needs a key for {s}.{s}\n", .{ th.warn, preset, missing.name, th.reset })
     else
         cmd_output.print("{s}No model is set up now: {s} has no key.{s}\n", .{ th.warn, missing.name, th.reset });
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = std.fmt.bufPrint(&path_buf, "{s}{c}.env", .{ app.stateRoot(), std.fs.path.sep }) catch ".env";
     if (missing.login and missing.variable != null) {
         cmd_output.print("  /login {s}, or set {s} in {s}\n", .{ missing.provider.slice(), missing.variable.?, path });
     } else if (missing.login) {
@@ -3858,40 +3859,14 @@ fn printMissingKey(app: *app_mod.App, missing: app_mod.App.SignOut.MissingKey) v
 /// `/logout <provider>`: the key `/login <provider>` stored. A session that
 /// was using it holds no credential afterwards. A key in `.env` or the shell
 /// is not removed here; the line says where it is.
-fn logoutProvider(app: *app_mod.App, provider_id: []const u8) void {
+fn printProviderLogout(provider_id: []const u8, path: []const u8, result: sdk.AuthProviderLogout, after: session_auth.ProviderChange) void {
     const th = session_theme.theme;
-    var answer = kernel_auth.logout(app.allocator, provider_id) catch |err| {
-        cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
-        return;
-    };
-    defer answer.deinit();
-    if (!answer.ok()) {
-        cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, answer.diagnostic, th.reset });
-        return;
-    }
-    const result = switch (answer.result.?.value.outcome) {
-        .provider => |value| value,
-        else => {
-            cmd_output.print("{s}Logout failed: InvalidPayload{s}\n", .{ th.danger, th.reset });
-            return;
-        },
-    };
     const label = result.label;
-    const after = app.adoptProviderSignOut(provider_id, result.removed.key, result.removed.sign_in) catch |err| {
-        cmd_output.print("{s}Logout failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
-        return;
-    };
     // The provider's own sign-in, revoked at the provider first where it
     // offers that, in the words Metask's uses.
     if (result.removed.sign_in) {
         cmd_output.print("Signed out of {s}: removed the sign-in.\n", .{label});
-        if (result.revocation == .revoked) {
-            cmd_output.print("{s}{s} revoked it too.{s}\n", .{ th.dim, label, th.reset });
-        } else if (result.revocation == .failed) {
-            cmd_output.print("{s}{s} could not revoke it; it stays valid there until it expires.{s}\n", .{ th.warn, label, th.reset });
-        } else if (result.revocation == .timed_out) {
-            cmd_output.print("{s}{s} did not answer the revocation in time; it may stay valid there until it expires.{s}\n", .{ th.warn, label, th.reset });
-        }
+        printRevocation(label, result.revocation);
     }
     if (result.removed.key and result.key_grant) {
         cmd_output.print("Removed the {s} key stored on this machine.\n", .{label});
@@ -3903,8 +3878,6 @@ fn logoutProvider(app: *app_mod.App, provider_id: []const u8) void {
     }
     if (after.unbound) cmd_output.print("{s}This session was using it: no model is set up now (/model, or /login {s}).{s}\n", .{ th.warn, provider_id, th.reset });
     if (after.local_variable) |name| {
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = std.fmt.bufPrint(&path_buf, "{s}{c}.env", .{ app.stateRoot(), std.fs.path.sep }) catch ".env";
         cmd_output.print("{s}{s} is set in {s}; remove it there to stop using that key.{s}\n", .{ th.dim, name, path, th.reset });
     }
     if (after.shell_variable) |name| cmd_output.print("{s}{s} is set in your shell; unset it to stop using that key.{s}\n", .{ th.dim, name, th.reset });
@@ -3933,7 +3906,7 @@ fn handleLogin(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
         return;
     };
     if (provider.isMetask()) {
-        if (!args.reauth and printedStoredMetaskSignIn(app)) return;
+        if (!args.reauth and printedStoredMetaskSignIn(allocator)) return;
     } else if (args.reauth) {
         cmd_output.print("\x1b[31m--reauth goes with the Metask sign-in: /login metask --reauth\x1b[0m\n", .{});
         return;

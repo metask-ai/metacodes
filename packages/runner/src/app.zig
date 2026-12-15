@@ -6,6 +6,7 @@
 //! M1.5 起加入 AbortSignal + SIGINT 绑定。signal handler 只做 atomic store，async-signal-safe。
 
 const std = @import("std");
+const session_auth = @import("metacodes-base").app.session_auth;
 const session_host = @import("metacodes-base").app.session_host;
 const reports = @import("metacodes-base").app.config_reports;
 const inputs = @import("metacodes-base").app.session_inputs;
@@ -2452,7 +2453,7 @@ pub const App = struct {
             switched: Switched,
             /// Nothing to fall back to: unbound (`signed_out`).
             unbound,
-            missing_key: MissingKey,
+            missing_key: session_auth.MissingKey,
         };
 
         pub const Switched = struct {
@@ -2461,14 +2462,6 @@ pub const App = struct {
             /// Where the key it runs on came from.
             origin: route_state_mod.CredentialOrigin,
             preset: ?[]const u8 = null,
-        };
-
-        pub const MissingKey = struct {
-            preset: ?[]const u8,
-            name: []const u8,
-            provider: provider_ids_mod.Slug,
-            variable: ?[]const u8,
-            login: bool,
         };
     };
 
@@ -2645,16 +2638,10 @@ pub const App = struct {
         return result;
     }
 
-    pub const ProviderSignedOut = struct {
-        unbound: bool = false,
-        local_variable: ?[]const u8 = null,
-        shell_variable: ?[]const u8 = null,
-    };
-
-    pub fn adoptProviderSignOut(app: *App, provider_name: []const u8, key_removed: bool, sign_in_removed: bool) !ProviderSignedOut {
+    pub fn adoptProviderSignOut(app: *App, provider_name: []const u8, key_removed: bool, sign_in_removed: bool) !session_auth.ProviderChange {
         const provider_id = try provider_ids_mod.Slug.parse(provider_name);
         const host = try app.providerHost();
-        var result: ProviderSignedOut = .{};
+        var result: session_auth.ProviderChange = .{};
         if (app.oauth_session_provider) |id| if (id.eql(provider_id) and !provider_id.eqlText("metask")) {
             app.dropOAuthSession();
         };
@@ -2842,7 +2829,7 @@ pub const App = struct {
         };
     }
 
-    fn missingLocalKey(app: *App, host: *provider_host_mod.Host, local: LocalRoute) ?SignOut.MissingKey {
+    fn missingLocalKey(app: *App, host: *provider_host_mod.Host, local: LocalRoute) ?session_auth.MissingKey {
         var arena_state = std.heap.ArenaAllocator.init(app.allocator);
         defer arena_state.deinit();
         const resolved = (presets_mod.resolveLocal(arena_state.allocator(), &host.registry, local) catch return null) orelse return null;
@@ -2851,7 +2838,7 @@ pub const App = struct {
         return .{
             .preset = presetName(local),
             .name = profile.display_name,
-            .provider = profile.id,
+            .provider = @import("metacodes-base").app.model_offers.Slug.parse(profile.id.slice()) catch unreachable,
             .variable = setup.variable,
             .login = setup.sign_in or profile.api_key_setup != null,
         };

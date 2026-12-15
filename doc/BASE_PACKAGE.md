@@ -139,6 +139,15 @@ session. Removal calls the SDK operation supplied by the host. Returning
 notifies the host before downloading the built-in OpenRouter listing and
 returns both the successful count and the last per-catalog failure.
 
+The terminal reads `session_host.Interaction.auth` to check whether the
+active route uses the stored Metask sign-in. The SDK owns logout and
+revocation. On success, pass the default-cleared flag to `metask_signed_out`
+or the canonical provider ID and both removal flags to `provider_signed_out`.
+A Metask session can switch to a preset or provider from the local configuration.
+A provider logout unbinds only a route using the removed credential. Render
+the change while the SDK reply and session are alive, before the next route
+change. The provider ID in a missing-key result is held by value.
+
 For a one-shot MCP check, the CLI passes an `app.mcp_probe.Request` to the
 product runtime. Adding a server selects its name, listing selects all
 servers, and `--no-check` skips the call. The runtime waits for the selected

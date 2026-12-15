@@ -16,6 +16,7 @@ pub const app = struct {
     pub const model_routes = @import("app/model_routes.zig");
     pub const provider_commands = @import("app/provider_commands.zig");
     pub const provider_keys = @import("app/provider_keys.zig");
+    pub const session_auth = @import("app/session_auth.zig");
     pub const session_commands = @import("app/session_commands.zig");
     pub const session_host = @import("app/session_host.zig");
     pub const session_inputs = @import("app/session_inputs.zig");
