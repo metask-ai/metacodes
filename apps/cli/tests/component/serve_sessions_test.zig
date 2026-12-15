@@ -185,7 +185,13 @@ const Fixture = struct {
             .enable_teams = options.agent_teams,
         });
         errdefer stopKernel();
-        self.md = try MultiDaemon.start(std.heap.c_allocator, .{ .source = .{ .config = self.config, .api_key = "test-key" } }, self.daemon_options);
+        self.md = try self.startDaemon();
+    }
+
+    fn startDaemon(self: *Fixture) !*MultiDaemon {
+        const gpa = std.heap.c_allocator;
+        const pool = try cc.app_module.SessionFactory.takePool(gpa, .{ .config = self.config, .api_key = "test-key" }, null, false);
+        return MultiDaemon.start(gpa, pool, self.daemon_options);
     }
 
     /// Stop the daemon as SIGINT does and start it again on the same state
@@ -194,7 +200,7 @@ const Fixture = struct {
         self.md.stop();
         // Freed only once the next one runs: if it does not start, `deinit`
         // stops the old one again (a no-op) and frees it.
-        const restarted = try MultiDaemon.start(std.heap.c_allocator, .{ .source = .{ .config = self.config, .api_key = "test-key" } }, self.daemon_options);
+        const restarted = try self.startDaemon();
         self.md.destroy();
         self.md = restarted;
     }
@@ -805,6 +811,20 @@ test "#254 a destroyed session keeps its id until it is reaped: 409 while closin
     try std.testing.expectEqualStrings(wanted, again.asSlice());
 }
 
+test "daemon session pool releases both directory copies on allocation failure" {
+    const Case = struct {
+        fn build(gpa: std.mem.Allocator) !void {
+            const pool = try cc.app_module.SessionFactory.takePool(gpa, .{
+                .config = .{ .state_root = "state", .sessions_root = "history" },
+                .api_key = "",
+            }, null, false);
+            defer pool.release(pool.ctx);
+            try std.testing.expect(pool.take_first(pool.ctx) == null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.build, .{});
+}
+
 test "#254 the destroy's provider cancel is serialized with a route switch (App.route_mutex)" {
     var fx: Fixture = undefined;
     try fx.setup(.{});
@@ -814,7 +834,7 @@ test "#254 the destroy's provider cancel is serialized with a route switch (App.
     defer held.release();
     const state: *cc.web_session.StateSource = @ptrCast(@alignCast(held.view.state_ctx));
     const binding: *cc.web_session.SessionBinding = @fieldParentPtr("state", state);
-    const app = binding.app;
+    const app: *cc.app_module.App = @alignCast(@fieldParentPtr("abort", binding.product.abort));
 
     const Canceller = struct {
         returned: std.atomic.Value(bool) = .init(false),

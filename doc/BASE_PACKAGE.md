@@ -133,6 +133,20 @@ permissions, even if the lead changed models or modes after opening.
 A separate worktree needs a project root and runs with configured MCP
 disabled. The lead uses the result of its own MCP connection attempt.
 
+Web and daemon adapters use `app.session_host.Session` to open an SDK
+session. The single-session adapter borrows its product session from the
+launcher. A multi-session daemon owns the pool and each session it takes
+or opens. The pool owns the startup session until it is taken. For zero
+initial sessions the runtime releases it during pool creation.
+
+Keep the session ID in its final slot before opening. Preflight returns
+an owned history directory for diagnosing format errors during opening.
+Release the product transcript writer just before the SDK takes over.
+The driver owns the plugin inventory and borrows the command service,
+updates and abort signal. Subscribe only after publishing the first
+snapshot. Stop the driver before background work and keep the product
+session alive until all readers leave and SDK destruction succeeds.
+
 The CLI passes a borrowed `app.session_commands.Commands` to its session
 command handler. Use it on the session driver thread while the product
 runtime owns the session. Consume the selected model name before the next

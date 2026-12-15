@@ -1,6 +1,6 @@
 .{
     .name = .metacodes_base,
-    .version = "0.1.14",
+    .version = "0.1.15",
     .fingerprint = 0xad762686482eb188,
     .minimum_zig_version = "0.16.0",
     .paths = .{
