@@ -2,7 +2,6 @@ const std = @import("std");
 const App = @import("../app.zig").App;
 const permission = @import("metacodes-internal").permission;
 const log = @import("metacodes-base").util.log;
-const hooks = permission.hooks;
 
 pub const Error = permission.settings.RuleSetError;
 
@@ -124,37 +123,6 @@ pub fn reportPermissions(ctx: *anyopaque, arena: std.mem.Allocator) error{OutOfM
         report.layers = layers;
         report.bypass_disabled = settings.isBypassDisabled();
         report.auto_disabled = settings.isAutoModeDisabled();
-    }
-    return report;
-}
-
-pub const HookReport = struct {
-    pub const event_list = hooks.EVENT_LIST;
-    pub const Group = struct {
-        name: []const u8,
-        tool_event: bool,
-        entries: []const hooks.HookEntry,
-    };
-
-    groups: ?[std.enums.values(hooks.Event).len]Group,
-    problems: []const hooks.Problem,
-};
-
-pub fn hookReport(app: *const App) HookReport {
-    var report: HookReport = .{
-        .groups = null,
-        .problems = if (app.hook_diagnostics) |*diag| diag.items() else &.{},
-    };
-    if (app.hooks) |*set| {
-        var groups: [std.enums.values(hooks.Event).len]HookReport.Group = undefined;
-        for (std.enums.values(hooks.Event), &groups) |event, *group| {
-            group.* = .{
-                .name = @tagName(event),
-                .tool_event = event == .PreToolUse or event == .PostToolUse,
-                .entries = set.entries(event),
-            };
-        }
-        report.groups = groups;
     }
     return report;
 }

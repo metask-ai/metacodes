@@ -140,12 +140,10 @@ const Fixture = struct {
     }
 
     /// What `/hooks`, `/skills` or `/agents` prints.
-    fn report(
-        self: *Fixture,
-        comptime write: fn (*std.Io.Writer, *const cc.app_module.App) std.Io.Writer.Error!void,
-    ) ![]const u8 {
-        var out: std.Io.Writer.Allocating = .init(self.arena.allocator());
-        try write(&out.writer, self.app);
+    fn report(self: *Fixture, section: @import("metacodes-base").app.config_reports.Section) ![]const u8 {
+        const arena = self.arena.allocator();
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try cc.repl_loop.writeConfigReport(&out.writer, try self.app.configReport(arena, section));
         return out.written();
     }
 
@@ -250,7 +248,7 @@ test "hooks: every malformed piece is reported; the well-formed hooks load and r
     }
 
     // `/hooks` shows the hooks in effect and every problem with its location.
-    const out = try fx.report(cc.repl_loop.writeHooksReport);
+    const out = try fx.report(.hooks);
     try expectContains(out, "PreToolUse");
     try expectContains(out, "[Bash] cat >/dev/null; echo 'blocked by policy' >&2; exit 2");
     try expectContains(out, "(timeout 30 s)");
@@ -284,7 +282,7 @@ test "hooks: well-formed settings report nothing; no settings say where hooks go
         try std.testing.expectEqualStrings("./check.sh", set.pre_tool_use[0].commands[0]);
         try std.testing.expectEqualStrings("./lint.sh", set.post_tool_use[0].commands[0]);
         try std.testing.expectEqualStrings("./snapshot.sh", set.pre_compact[0].commands[0]);
-        const out = try fx.report(cc.repl_loop.writeHooksReport);
+        const out = try fx.report(.hooks);
         try expectContains(out, "[Write|Edit] ./lint.sh");
         try expectLacks(out, "Problems (");
         try std.testing.expectEqual(@as(usize, 0), fx.app.configProblems().total());
@@ -296,7 +294,7 @@ test "hooks: well-formed settings report nothing; no settings say where hooks go
         defer fx.deinit();
         try std.testing.expect(fx.app.hooks == null);
         try std.testing.expectEqual(@as(usize, 0), fx.app.hook_diagnostics.?.items().len);
-        const out = try fx.report(cc.repl_loop.writeHooksReport);
+        const out = try fx.report(.hooks);
         try expectContains(out, "No hooks configured.");
         try expectContains(out, "PreToolUse, PostToolUse, Stop, PreCompact, PostCompact");
     }
@@ -329,7 +327,7 @@ test "skills: a Skill without a description loads as before and is reported" {
     try expectContains(listing, "- described: Review the staged diff\n");
 
     // `/skills` names both, and only them.
-    const out = try fx.report(cc.repl_loop.writeSkillsReport);
+    const out = try fx.report(.skills);
     try expectContains(out, "No description (2):");
     try expectContains(out, "/fallback: SKILL.md has no `description`; listings show its first line instead: \"Summarize the release notes\"");
     try expectContains(out, "/blank: SKILL.md has no `description`; listings say nothing about when to use it");
@@ -349,7 +347,7 @@ test "skills: described Skills report nothing" {
     const snapshot = fx.app.skill_runtime.snapshot orelse return error.NoCatalog;
     try std.testing.expect(snapshot.findByInvocation("described") != null);
     try std.testing.expect(snapshot.findByInvocation("folded") != null);
-    const out = try fx.report(cc.repl_loop.writeSkillsReport);
+    const out = try fx.report(.skills);
     try expectContains(out, "Skills (2):");
     try expectLacks(out, "No description");
     try expectLacks(out, "Blank name");
@@ -395,7 +393,7 @@ test "skills: a blank name or description reads as absent, falls back, and is re
     try expectContains(skill_tool.description, "- described: Review the staged diff\n");
 
     // `/skills` says which field was blank and what stood in for it.
-    const out = try fx.report(cc.repl_loop.writeSkillsReport);
+    const out = try fx.report(.skills);
     try expectContains(out, "No description (2):");
     try expectContains(out, "/demo: SKILL.md has a blank `description`; listings show its first line instead: \"Use for demonstrating an empty frontmatter.\"");
     try expectContains(out, "/hollow: SKILL.md has a blank `description`; listings say nothing about when to use it");
@@ -432,7 +430,7 @@ test "agents: a broken file and a missing description are reported; the rest loa
     try std.testing.expectEqualStrings(broken_path, agents.load_failures.items[0].path);
     try std.testing.expectEqualStrings("InvalidAgentEffort", agents.load_failures.items[0].reason);
 
-    const out = try fx.report(cc.repl_loop.writeAgentsReport);
+    const out = try fx.report(.agents);
     try expectContains(out, "No description (1):");
     try expectContains(out, "silent: no `description` in ");
     try expectContains(out, "Not loaded (1):");
@@ -452,7 +450,7 @@ test "agents: well-formed agents report nothing" {
     try std.testing.expect(fx.app.agents.find("reviewer") != null);
     try std.testing.expectEqual(@as(usize, 0), fx.app.agents.load_failures.items.len);
     try std.testing.expectEqual(@as(usize, 0), fx.app.agents.missingDescriptionCount());
-    const out = try fx.report(cc.repl_loop.writeAgentsReport);
+    const out = try fx.report(.agents);
     try expectContains(out, "reviewer");
     try expectLacks(out, "No description");
     try expectLacks(out, "Not loaded");

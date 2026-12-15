@@ -304,7 +304,9 @@ test "L2 skillOverrides: listing, admission, and a /skills change reach the requ
         // The plain `/skills` report names every non-default state.
         var out: std.Io.Writer.Allocating = .init(a);
         defer out.deinit();
-        try cc.repl_loop.writeSkillsReport(&out.writer, app);
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        try cc.repl_loop.writeConfigReport(&out.writer, try app.configReport(scratch.allocator(), .skills));
         try expectContains(out.written(), "/alpha\x1b[0m \x1b[2m(user · off)");
         try expectContains(out.written(), "/beta\x1b[0m \x1b[2m(user · name-only)");
         try expectContains(out.written(), "/gamma\x1b[0m \x1b[2m(user)");
