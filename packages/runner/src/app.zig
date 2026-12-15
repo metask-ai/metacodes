@@ -5952,6 +5952,32 @@ pub const App = struct {
         return if (app.config.mcp_connect == .disabled) app.additionalDirs() else null;
     }
 
+    pub fn teammateWorktree(app: *const App) ?inputs.Worktree {
+        if (!app.config.teammate_out_of_process) return null;
+        const project = app.project_dir_or_empty();
+        if (project.len == 0) return null;
+        return .{ .state_root = app.stateRoot(), .repo_root = project };
+    }
+
+    pub fn sessionLaunch(app: *App) inputs.Launch {
+        return .{
+            .workspace = app.sessionWorkspace(),
+            .route = app.sessionRoute(),
+            .skills = app.sessionSkills(),
+            .permissions = PermissionPolicy.forSession(app),
+            .mode = app.permMode(),
+            .policy = app.sessionPolicy(),
+            .configured_mcp = app.sessionMcpDirs() != null,
+            .stall_gate = switch (app.config.stall_gate) {
+                .host_default => .host_default,
+                .enforce => .enforce,
+                .observe => .observe,
+                .off => .off,
+            },
+            .worktree = app.teammateWorktree(),
+        };
+    }
+
     pub fn sessionUpdates(app: *App) inputs.Updates {
         return @import("app/session_commands.zig").updates(app);
     }

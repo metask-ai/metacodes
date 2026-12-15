@@ -2896,7 +2896,7 @@ test "L2 web --agent-teams: a Task with a name starts the teammate, and its answ
     var stopped = false;
     defer if (!stopped) web.stop() catch {};
 
-    const ack = try postMessage(a, web.port, "{\"text\":\"form a team and delegate\"}");
+    const ack = try postMessage(a, web.port, "{\"text\":\"form a team and delegate\",\"model\":\"" ++ TURN_MODEL ++ "\"}");
     defer a.free(ack);
     try std.testing.expect(std.mem.indexOf(u8, ack, "200 OK") != null);
 
@@ -2908,6 +2908,7 @@ test "L2 web --agent-teams: a Task with a name starts the teammate, and its answ
         }
         core.util_time.sleepMs(20);
     }
+    try std.testing.expectEqualStrings("\"" ++ TURN_MODEL ++ "\"", try requestModel(fx.mock, 3));
     const member = (fx.mock.requestAt(3) orelse return error.TestExpectedProviderRequest).body();
     try std.testing.expect(std.mem.indexOf(u8, member, "find the answer") != null);
     const lead = (fx.mock.requestAt(4) orelse return error.TestExpectedProviderRequest).body();

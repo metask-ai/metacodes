@@ -13,6 +13,7 @@
 //! SSE 连接收到 session_closed → stop server)。生成期的 abort 只中断当前 run(对齐 TUI)。
 
 const std = @import("std");
+const session_inputs = @import("metacodes-base").app.session_inputs;
 const time = @import("metacodes-base").util.time;
 const app_mod = @import("metacodes-runner").app_root;
 const sdk = @import("agentcore-sdk");
@@ -353,7 +354,7 @@ pub const WebAbi = struct {
     gpa: std.mem.Allocator,
     session: *abi_session.Session,
     service: session_service_mod.SessionService,
-    updates: @import("metacodes-base").app.session_inputs.Updates,
+    updates: session_inputs.Updates,
     abort: *AbortSignal,
     mutex: sync.Mutex = .{},
     model: []u8 = &.{},
@@ -485,24 +486,26 @@ pub const WebAbi = struct {
         return if (text) |input| .{ .text = input } else null;
     }
 
-    pub fn startTeammates(self: *WebAbi, app: *app_mod.App) void {
-        if (!app.config.agent_teams) return;
+    fn startTeammates(self: *WebAbi) void {
+        const current = self.updates.teammate_launch orelse return;
+        const launch = current(self.updates.ctx) orelse return;
         const team_name = (self.session.teamName(self.gpa) catch return) orelse return;
         self.gpa.free(team_name);
         const kernel = kernel_runtime.started() orelse return;
-        var start = TeammateStart.open(app, self.gpa, kernel) catch |err| {
+        const start = SessionStart.init(launch, self.gpa, kernel, launch.configured_mcp) catch |err| {
             log.warn("swarm", "teammates could not be started: {s}", .{@errorName(err)});
             return;
         };
-        defer start.close(self.gpa);
-        const config = start.config(app) catch |err| {
+        defer start.deinit(self.gpa);
+        const placement = teammates.Placement.prepare(self.gpa, launch.worktree, launch.policy) catch |err| {
             log.warn("swarm", "teammates could not be started: {s}", .{@errorName(err)});
             return;
         };
+        defer placement.deinit(self.gpa);
         self.team.fulfil(.{
             .lead = self.session,
-            .config = config,
-            .placement = start.placement(app),
+            .config = start.config(.{ .new = "" }),
+            .placement = placement,
             .max_turns = run_max_turns,
         }) catch log.warn("swarm", "teammates could not be started: out of memory", .{});
     }
@@ -686,73 +689,68 @@ fn waitForMcp(client: *mcp_status.Client, gpa: std.mem.Allocator, abort: *const 
     while (!abort.isAborted() and !client.settled(gpa)) time.sleepMs(20);
 }
 
-fn connectMcp(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started) bool {
-    if (app.sessionMcpDirs() == null) return false;
-    var client: mcp_status.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = app.sessionWorkspace().root };
+fn connectMcp(launch: session_inputs.Launch, abort: *const AbortSignal, gpa: std.mem.Allocator, kernel: kernel_runtime.Started) bool {
+    if (!launch.configured_mcp) return false;
+    var client: mcp_status.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = launch.workspace.root };
     client.connect(gpa, null) catch |err| {
         const why = client.lastRefusal();
         log.warn("mcp", "the configured MCP servers were not connected: {s}", .{if (why.len > 0) why else @errorName(err)});
         return false;
     };
-    waitForMcp(&client, gpa, &app.abort);
+    waitForMcp(&client, gpa, abort);
     return true;
 }
 
-const TeammateStart = struct {
+const SessionStart = struct {
+    workspace: session_inputs.Workspace,
+    route: abi_session.Route,
+    permission_mode_code: u32,
     rules: *permission_rules.Rules,
     skills: *skill_catalog.Catalog,
     policy_json: []u8,
-    worktree_policy_json: ?[]u8,
     team: sdk.types.TeamConfigV1,
 
-    fn open(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started) !TeammateStart {
-        const rules = try session_open.permissionRules(gpa, app_mod.PermissionPolicy.forSession(app));
-        errdefer rules.destroy(gpa);
-        const workspace = app.sessionWorkspace();
-        const skills = try session_open.resolveSkills(app.sessionSkills(), gpa, kernel, workspace.root, workspace.home);
-        errdefer skills.destroy(gpa);
-        const policy_json = try leadPolicy(app, gpa, app.sessionMcpDirs() != null);
+    fn init(launch: session_inputs.Launch, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, configured_mcp: bool) !SessionStart {
+        const stall = @import("../app/run_policy.zig").interactiveStall(launch.stall_gate);
+        const policy_json = try session_open.runPolicyJson(launch.policy, gpa, .{
+            .configured_mcp = configured_mcp,
+            .stall_gate = if (stall) |mode| @tagName(mode) else null,
+        });
         errdefer gpa.free(policy_json);
-        const worktree_policy_json = if (worktreePlacement(app)) try session_open.runPolicyJson(app.sessionPolicy(), gpa, .{ .configured_mcp = false }) else null;
-        var team = std.mem.zeroes(sdk.types.TeamConfigV1);
-        team.struct_size = @sizeOf(sdk.types.TeamConfigV1);
-        team.role_code = sdk.types.TEAM_ROLE_LEAD;
-        return .{ .rules = rules, .skills = skills, .policy_json = policy_json, .worktree_policy_json = worktree_policy_json, .team = team };
+        const rules = try session_open.permissionRules(gpa, launch.permissions);
+        errdefer rules.destroy(gpa);
+        const route = try session_open.route(launch.route);
+        const workspace = launch.workspace;
+        const skills = try session_open.resolveSkills(launch.skills, gpa, kernel, workspace.root, workspace.home);
+        return .{
+            .workspace = workspace,
+            .route = route,
+            .permission_mode_code = permissionCode(launch.mode),
+            .rules = rules,
+            .skills = skills,
+            .policy_json = policy_json,
+            .team = session_open.leadTeam(),
+        };
     }
 
-    fn close(self: *TeammateStart, gpa: std.mem.Allocator) void {
-        if (self.worktree_policy_json) |policy| gpa.free(policy);
-        gpa.free(self.policy_json);
+    fn deinit(self: *const SessionStart, gpa: std.mem.Allocator) void {
         self.skills.destroy(gpa);
         self.rules.destroy(gpa);
+        gpa.free(self.policy_json);
     }
 
-    fn config(self: *const TeammateStart, app: *app_mod.App) error{ProviderNotOnAbi}!abi_session.Config {
-        return session_open.config(app.sessionWorkspace(), .{
-            .route = try session_open.route(app.sessionRoute()),
-            .session_id = .{ .new = "" },
-            .permission_mode_code = permissionCode(app.permMode()),
+    fn config(self: *const SessionStart, session_id: session_open.SessionId) abi_session.Config {
+        return session_open.config(self.workspace, .{
+            .route = self.route,
+            .session_id = session_id,
+            .permission_mode_code = self.permission_mode_code,
             .rules = &self.rules.set,
             .skills = self.skills,
             .team = &self.team,
             .policy_json = self.policy_json,
         });
     }
-
-    fn placement(self: *const TeammateStart, app: *app_mod.App) teammates.Placement {
-        const policy = self.worktree_policy_json orelse return .shared;
-        return .{ .worktree = .{ .state_root = app.stateRoot(), .repo_root = app.project_dir_or_empty(), .run_policy_json = policy } };
-    }
 };
-
-fn worktreePlacement(app: *app_mod.App) bool {
-    return app.config.teammate_out_of_process and app.project_dir_or_empty().len > 0;
-}
-
-fn leadPolicy(app: *app_mod.App, gpa: std.mem.Allocator, configured_mcp: bool) error{OutOfMemory}![]u8 {
-    const stall = @import("../app/run_policy.zig").interactiveStall(app.config.stall_gate);
-    return session_open.runPolicyJson(app.sessionPolicy(), gpa, .{ .configured_mcp = configured_mcp, .stall_gate = if (stall) |mode| @tagName(mode) else null });
-}
 
 pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, resources: *abi_host.OwnedBackend) !*abi_session.Session {
     resources.permission_memory = .{ .ctx = app, .remember = app_mod.PermissionPolicy.remember };
@@ -763,33 +761,18 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
     errdefer if (!transferred) {
         host.release(host.callbacks.ctx);
     };
-    const policy = try leadPolicy(app, gpa, connectMcp(app, gpa, kernel));
-    defer gpa.free(policy);
-    const rules = session_open.permissionRules(gpa, app_mod.PermissionPolicy.forSession(app)) catch |err| {
+    const launch = app.sessionLaunch();
+    const connected = connectMcp(launch, &app.abort, gpa, kernel);
+    const start = SessionStart.init(launch, gpa, kernel, connected) catch |err| {
         switch (err) {
             error.InvalidRule => log.err("web", "a permission rule in the settings or --allowedTools/--disallowedTools cannot be parsed; fix it and start again", .{}),
             error.ResourceLimit => log.err("web", "the permission rules exceed the limit (at most 1024 rules, 64 KiB each, 1 MiB in total); trim them and start again", .{}),
-            error.OutOfMemory => {},
+            else => {},
         }
         return err;
     };
-    defer rules.destroy(gpa);
-    const route = try session_open.route(app.sessionRoute());
-    const workspace = app.sessionWorkspace();
-    const skills = try session_open.resolveSkills(app.sessionSkills(), gpa, kernel, workspace.root, workspace.home);
-    defer skills.destroy(gpa);
-    var team = std.mem.zeroes(sdk.types.TeamConfigV1);
-    team.struct_size = @sizeOf(sdk.types.TeamConfigV1);
-    team.role_code = sdk.types.TEAM_ROLE_LEAD;
-    const config = session_open.config(workspace, .{
-        .route = route,
-        .session_id = if (app.config.resume_session != null) .{ .saved = app.session_id.asSlice() } else .{ .new = app.session_id.asSlice() },
-        .permission_mode_code = permissionCode(app.permMode()),
-        .rules = &rules.set,
-        .skills = skills,
-        .team = &team,
-        .policy_json = policy,
-    });
+    defer start.deinit(gpa);
+    const config = start.config(if (app.config.resume_session != null) .{ .saved = app.session_id.asSlice() } else .{ .new = app.session_id.asSlice() });
     app.releaseTranscriptWriterForAbi();
     transferred = true;
     return abi_session.Session.open(gpa, kernel.api, kernel.runtime, config, host) catch |err| {
@@ -1128,7 +1111,6 @@ pub const DriverMode = union(enum) {
 };
 
 pub fn drive(binding: *const SessionBinding, allocator: std.mem.Allocator, mode: DriverMode) u8 {
-    const app = binding.app;
     const state = &binding.state;
     const wb = state.wb;
     const abi = state.abi;
@@ -1192,7 +1174,7 @@ pub fn drive(binding: *const SessionBinding, allocator: std.mem.Allocator, mode:
         defer arena.deinit();
         const failure = abi.session.lastModelError(arena.allocator());
         wb.endRun(.{ .stop_reason = @tagName(stop), .model_error = failure });
-        abi.startTeammates(app);
+        abi.startTeammates();
         if (stop == .aborted) switch (mode) {
             .web => {
                 if (signal.reason() == .user_ctrl_c) break;
