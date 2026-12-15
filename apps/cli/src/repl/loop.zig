@@ -3444,7 +3444,7 @@ fn handleLoginDialog(app: *app_mod.App, region: *render_region_mod.RenderRegion,
                 // A key variable in the shell or `.env` is read before the
                 // stored key: say which, by name.
                 var notice_buf: [std.fs.max_path_bytes + 256]u8 = undefined;
-                if (providers_cli.storedKeyShadowNotice(app.allocator, chosen.id, app.stateRoot(), app.config.credential_env_fallback, &notice_buf)) |notice| {
+                if (providers_cli.storedKeyShadowNotice(app.allocator, chosen.id, app.keyOverrides(), &notice_buf)) |notice| {
                     cmd_output.print("{s}{s}{s}\n", .{ th.warn, notice, th.reset });
                 }
             } else {
@@ -3557,7 +3557,7 @@ fn printKeyGrantSignedIn(app: *app_mod.App, provider: sign_in.Provider, previous
     sign_in.writeAfterSignIn(&notes, provider.label, grant.origin, meta, previous, if (stored != null) meta.manage_url else null) catch {};
     if (notes.buffered().len > 0) cmd_output.print("{s}{s}{s}", .{ th.warn, notes.buffered(), th.reset });
     var notice_buf: [std.fs.max_path_bytes + 256]u8 = undefined;
-    if (providers_cli.storedKeyShadowNotice(app.allocator, provider.id, app.stateRoot(), app.config.credential_env_fallback, &notice_buf)) |notice| {
+    if (providers_cli.storedKeyShadowNotice(app.allocator, provider.id, app.keyOverrides(), &notice_buf)) |notice| {
         cmd_output.print("{s}{s}{s}\n", .{ th.warn, notice, th.reset });
     }
     // The account's own models, so /model lists them.
