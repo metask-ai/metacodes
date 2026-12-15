@@ -204,14 +204,15 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     if (startup.resumed == null and platform_term.isatty(1)) suggestion_git.start();
     defer suggestion_git.finish();
 
+    const interaction = app.sessionInteraction();
+    const state_root = interaction.settings(interaction.ctx).state_root;
     var model_line: [256]u8 = undefined;
     switch (splash) {
         .playing => |bg| endSplash(bg, .wait),
-        .not_started => if (platform_term.isatty(1)) playStartupSplash(app.stateRoot(), allocator),
+        .not_started => if (platform_term.isatty(1)) playStartupSplash(state_root, allocator),
         .off => {},
     }
     const product = app.sessionHost();
-    const interaction = app.sessionInteraction();
     printStartupBanner(interaction.banner(interaction.ctx, &model_line));
     splash = .off; // ended (and freed) by the banner
     if (app.startup_alert) |alert| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.danger, alert, session_theme.theme.reset });
@@ -229,7 +230,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     defer history.deinit();
 
     // 历史文件路径：<state root>/history
-    const hist_path = try historyPath(allocator, app.stateRoot());
+    const hist_path = try historyPath(allocator, state_root);
     defer allocator.free(hist_path);
     history.loadFromFile(hist_path) catch {};
     defer history.saveToFile(hist_path) catch {};
@@ -769,8 +770,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 },
                 .teamwork => {
                     teamwork_session.handle(&frontend, app.config.preview.features(), .{
-                        .state_root = app.stateRoot(),
-                        .abort = &app.abort,
+                        .state_root = state_root,
+                        .abort = product.abort,
                         .reader = teamwork_reader.reader(),
                     }, command.args);
                     continue;
@@ -795,11 +796,11 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .theme => {
-                    handleTheme(app, command.args);
+                    handleTheme(&svc, command.args);
                     continue;
                 },
                 .@"terminal-setup" => {
-                    handleTerminalSetup(app, allocator, command.args);
+                    handleTerminalSetup(allocator, app.io, state_root, command.args);
                     continue;
                 },
                 .@"add-dir" => {
@@ -817,7 +818,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .memory => {
-                    try handleMemory(app, allocator, command.args);
+                    try handleMemory(&interaction, allocator, command.args);
                     continue;
                 },
                 // /commit 和 /review：把预置 prompt 注入为 user message，走正常 agent_loop 路径
@@ -877,8 +878,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         }
         // 粘贴占位符 [Pasted text #N] → 展开成真实内容再喂给模型；history 保留紧凑占位符。
         const expanded = blk: {
-            if (app.stateRoot().len == 0) break :blk null;
-            break :blk paste_mod.expandPlaceholders(allocator, app.stateRoot(), final_input) catch null;
+            if (state_root.len == 0) break :blk null;
+            break :blk paste_mod.expandPlaceholders(allocator, state_root, final_input) catch null;
         };
         defer if (expanded) |e| allocator.free(e);
         try runTurnAbi(&turn_host, .prompt, .{ .text = &.{expanded orelse final_input} });
@@ -5054,7 +5055,7 @@ fn handlePermissions(gpa: std.mem.Allocator, interaction: *const session_host.In
 }
 
 /// /theme:列当前 / 切预设(dark / light / mono / auto)
-fn handleTheme(app: *app_mod.App, rest: []const u8) void {
+fn handleTheme(svc: *session_service.SessionService, rest: []const u8) void {
     const theme_mod = @import("tui/theme.zig");
     if (rest.len == 0) {
         cmd_output.print("Theme: {s}\n", .{theme_mod.variantName(session_theme.variant)});
@@ -5062,7 +5063,6 @@ fn handleTheme(app: *app_mod.App, rest: []const u8) void {
         return;
     }
     // U11:解析+设置经 SessionService.setTheme(canonical),渲染留此。
-    var svc = session_service.SessionService.init(app.sessionCommands());
     const o = svc.setTheme(rest);
     if (o.kind == .err) {
         cmd_output.print("Unknown theme '{s}'. Available: auto, dark, light, mono\n", .{rest});
@@ -5080,7 +5080,7 @@ fn handleTheme(app: *app_mod.App, rest: []const u8) void {
 /// or say what it would change. The footer hint follows the result: a VS Code
 /// binding takes effect at once; Apple Terminal's waits for a restart, and the
 /// hint says Ctrl+J until then.
-fn handleTerminalSetup(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) void {
+fn handleTerminalSetup(allocator: std.mem.Allocator, io: std.Io, state_root: []const u8, rest: []const u8) void {
     const terminal_setup = @import("../app/terminal_setup/setup.zig");
     const action: terminal_setup.Action = if (rest.len == 0)
         .install
@@ -5102,14 +5102,14 @@ fn handleTerminalSetup(app: *app_mod.App, allocator: std.mem.Allocator, rest: []
     defer out.deinit();
     _ = terminal_setup.run(allocator, .{
         .env = env,
-        .state_root = app.stateRoot(),
+        .state_root = state_root,
         .now_unix = util_time.nowUnix(),
-        .terminal_pid = @import("../app/terminal_setup/apple_terminal.zig").runningTerminalPid(arena_state.allocator(), app.io),
+        .terminal_pid = @import("../app/terminal_setup/apple_terminal.zig").runningTerminalPid(arena_state.allocator(), io),
         .keyboard_protocol = input.shouldEnableKittyKeyboard(),
         .restore_hint = "/terminal-setup restore (or metacodes terminal-setup --restore)",
     }, .{ .action = action }, &out.writer);
     cmd_output.print("{s}", .{out.written()});
-    if (action != .preview) input.recordNewlineKey(terminal_setup.newlineStateHere(allocator, app.stateRoot()).key());
+    if (action != .preview) input.recordNewlineKey(terminal_setup.newlineStateHere(allocator, state_root).key());
 }
 
 /// libc system(3)(0.16 std.c 无绑定):fork + /bin/sh -c + waitpid,stdio 继承父进程。
@@ -5124,35 +5124,30 @@ fn c_system(command: [*:0]const u8) c_int {
 ///   /memory edit <slot>   用 $VISUAL/$EDITOR 打开指定槽位(user|project|local|auto);不存在则创建
 /// 旧的 `/memory add <text>` 写 ~/.metacodes/memory.md 已废弃——那条链从不注入模型(死记忆),
 /// 现对齐 cc:记忆 = CLAUDE.md 链(人写)+ memdir 自动记忆(模型写),都已真正喂给模型。
-fn handleMemory(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
-    const home = app.homeDir();
-    const cwd = app.cwdAbs();
-
+fn handleMemory(interaction: *const session_host.Interaction, allocator: std.mem.Allocator, rest: []const u8) !void {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
     if (std.mem.eql(u8, rest, "edit") or std.mem.startsWith(u8, rest, "edit ")) {
-        const slot = std.mem.trim(u8, rest[4..], " \t");
-        return editMemorySlot(app, allocator, home, cwd, slot);
+        const name = std.mem.trim(u8, rest[4..], " \t");
+        const slot = std.meta.stringToEnum(session_host.MemorySlot, name) orelse
+            return cmd_output.print("usage: /memory edit <user|project|local|auto>\n", .{});
+        const path = interaction.memory_path(interaction.ctx, slot, &buffer) catch |err| return switch (err) {
+            error.HomeNotSet => cmd_output.print("HOME not set\n", .{}),
+            error.NoWorkingDirectory => cmd_output.print("no cwd\n", .{}),
+            error.AutoMemoryDisabled => cmd_output.print("auto-memory disabled\n", .{}),
+            error.NoSpaceLeft => {},
+        };
+        return editMemorySlot(allocator, path);
     }
 
-    // 列出槽位
     cmd_output.print("Memory files (edit with: /memory edit <slot>):\n", .{});
-    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-
-    if (home.len > 0) {
-        const up = std.fmt.bufPrint(&pbuf, "{s}/.claude/CLAUDE.md", .{home}) catch "";
-        printMemorySlot("user", up, "your global instructions for all projects");
-    }
-    if (cwd.len > 0) {
-        var b2: [std.fs.max_path_bytes]u8 = undefined;
-        const pp = std.fmt.bufPrint(&b2, "{s}/CLAUDE.md", .{cwd}) catch "";
-        printMemorySlot("project", pp, "project instructions, checked into the repo");
-        var b3: [std.fs.max_path_bytes]u8 = undefined;
-        const lp = std.fmt.bufPrint(&b3, "{s}/CLAUDE.local.md", .{cwd}) catch "";
-        printMemorySlot("local", lp, "private project instructions, gitignored");
-    }
-    if (app.memdir_abs.len > 0) {
-        var b4: [std.fs.max_path_bytes]u8 = undefined;
-        const ap = std.fmt.bufPrint(&b4, "{s}/MEMORY.md", .{app.memdir_abs}) catch "";
-        printMemorySlot("auto", ap, "auto-memory index (model-managed, persists across sessions)");
+    for (std.enums.values(session_host.MemorySlot)) |slot| {
+        const path = interaction.memory_path(interaction.ctx, slot, &buffer) catch continue;
+        printMemorySlot(@tagName(slot), path, switch (slot) {
+            .user => "your global instructions for all projects",
+            .project => "project instructions, checked into the repo",
+            .local => "private project instructions, gitignored",
+            .auto => "auto-memory index (model-managed, persists across sessions)",
+        });
     }
 }
 
@@ -5169,27 +5164,7 @@ fn printMemorySlot(slot: []const u8, path: []const u8, desc: []const u8) void {
     cmd_output.print("  \x1b[36m{s: <8}\x1b[0m{s}{s}\n    \x1b[2m{s}\x1b[0m\n", .{ slot, tag, path, desc });
 }
 
-/// 解析 slot → 路径,mkdir 父目录,$VISUAL/$EDITOR 打开(对齐 cc editFileInEditor)。
-fn editMemorySlot(app: *app_mod.App, allocator: std.mem.Allocator, home: []const u8, cwd: []const u8, slot: []const u8) !void {
-    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const path: []const u8 = blk: {
-        if (std.mem.eql(u8, slot, "user")) {
-            if (home.len == 0) return cmd_output.print("HOME not set\n", .{});
-            break :blk std.fmt.bufPrint(&pbuf, "{s}/.claude/CLAUDE.md", .{home}) catch return;
-        } else if (std.mem.eql(u8, slot, "project")) {
-            if (cwd.len == 0) return cmd_output.print("no cwd\n", .{});
-            break :blk std.fmt.bufPrint(&pbuf, "{s}/CLAUDE.md", .{cwd}) catch return;
-        } else if (std.mem.eql(u8, slot, "local")) {
-            if (cwd.len == 0) return cmd_output.print("no cwd\n", .{});
-            break :blk std.fmt.bufPrint(&pbuf, "{s}/CLAUDE.local.md", .{cwd}) catch return;
-        } else if (std.mem.eql(u8, slot, "auto")) {
-            if (app.memdir_abs.len == 0) return cmd_output.print("auto-memory disabled\n", .{});
-            break :blk std.fmt.bufPrint(&pbuf, "{s}/MEMORY.md", .{app.memdir_abs}) catch return;
-        } else {
-            return cmd_output.print("usage: /memory edit <user|project|local|auto>\n", .{});
-        }
-    };
-
+fn editMemorySlot(allocator: std.mem.Allocator, path: []const u8) !void {
     const editor = std.c.getenv("VISUAL") orelse std.c.getenv("EDITOR") orelse {
         cmd_output.print("$VISUAL/$EDITOR not set. File is at:\n  {s}\n", .{path});
         return;

@@ -36,6 +36,7 @@ pub fn interaction(app: *App) host.Interaction {
         .skills = app.skillCommands(),
         .terminate_requested = root.terminateRequested,
         .settings = settings,
+        .memory_path = memoryPath,
         .turn = turn,
         .status = status,
         .write_notice = writeNotice,
@@ -74,6 +75,21 @@ fn settings(ctx: *anyopaque) host.Interaction.Settings {
         .verbose = app.config.verbose,
         .persists = Permissions.alwaysComesBack(permission.always_allow == .settings_file, permission.match_ctx.home, permission.match_ctx.project_root, app.project_dir),
     };
+}
+
+fn memoryPath(ctx: *anyopaque, slot: host.MemorySlot, buffer: []u8) host.MemoryPathError![]const u8 {
+    const app = session(ctx);
+    return switch (slot) {
+        .user => memoryFile(buffer, app.homeDir(), ".claude/CLAUDE.md", error.HomeNotSet),
+        .project => memoryFile(buffer, app.cwdAbs(), "CLAUDE.md", error.NoWorkingDirectory),
+        .local => memoryFile(buffer, app.cwdAbs(), "CLAUDE.local.md", error.NoWorkingDirectory),
+        .auto => memoryFile(buffer, app.memdir_abs, "MEMORY.md", error.AutoMemoryDisabled),
+    };
+}
+
+fn memoryFile(buffer: []u8, dir: []const u8, name: []const u8, missing: host.MemoryPathError) host.MemoryPathError![]const u8 {
+    if (dir.len == 0) return missing;
+    return std.fmt.bufPrint(buffer, "{s}/{s}", .{ dir, name });
 }
 
 fn turn(ctx: *anyopaque, mode: @import("metacodes-base").util.permission_mode.PermissionMode) @import("metacodes-base").app.session_inputs.Turn {

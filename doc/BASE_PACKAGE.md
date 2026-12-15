@@ -192,6 +192,13 @@ after switching foreground sessions. Use the active SDK run for input
 control when available. During startup waits and compaction, the fallback
 cancels the provider currently in use.
 
+Resolve each memory file with `Interaction.memory_path` when listing or
+editing it. The returned path uses the caller's buffer. Project and local
+files follow the current working directory. User instructions come from
+the home directory, and the automatic index uses the session's configured
+memory directory. Omit unavailable files from the list and report a
+missing directory when the user asks to edit one.
+
 Startup and interactive resume both return a `ResumedConversation`. A
 restored model name is borrowed until the next route change. For interactive
 resume, validate the saved ID and replace the SDK session before passing its
