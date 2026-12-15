@@ -118,6 +118,14 @@ the authentication scheme into the SDK route and owns the resulting
 policy JSON and permission lists. Skill discovery uses the session's
 original workspace with the current additional directories and plugins.
 
+The terminal borrows `app.session_host.Session` while its foreground and
+background sessions are open. Read a fresh `Launch` for each new session,
+restore or handoff. A new session without a route binding stays ephemeral
+until a model is chosen. Keep the permission callback with its own context.
+An append-only permission store can supply `Permissions.remembered_count`
+to skip rebuilding unchanged rules between turns. Without the callback,
+read a new snapshot. Keep the previous rules if a refresh fails.
+
 Web and daemon drivers bind `app.session_inputs.Updates` once per session.
 Use `refresh_route` after a selection and before each run. If the credential
 refresh fails, report the error and use the returned active route and tiers.

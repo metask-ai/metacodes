@@ -17,6 +17,8 @@ const side_query = @import("side_query.zig");
 const permission_rules = @import("../permission_rules.zig");
 const skill_catalog = @import("../skill_catalog.zig");
 const session_open = @import("../session_open.zig");
+const session_inputs = @import("metacodes-base").app.session_inputs;
+const session_host = @import("metacodes-base").app.session_host;
 const input = @import("input.zig");
 const copy_select = @import("tui/copy_select.zig");
 const complete = @import("complete.zig");
@@ -262,32 +264,34 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     defer feedback_flow.deinit();
 
     const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
-    var abi_start = try startAbi(app, allocator);
+    const product = app.sessionHost();
+    const initial = product.launch(product.ctx);
+    var abi_start = try startAbi(product, app.sessionUpdates(), initial, allocator);
     defer abi_start.deinit(allocator);
-    const first_id: AbiSessionId = if (startup.resumed != null) .{ .saved = app.session_id.asSlice() } else .{ .new = app.session_id.asSlice() };
-    const first_config = abi_start.config(app, first_id) catch {
+    const first_id: AbiSessionId = if (startup.resumed != null) .{ .saved = product.id.asSlice() } else .{ .new = product.id.asSlice() };
+    const first_route = session_open.route(initial.route) catch {
         cmd_output.print("{s}This route's authentication setting is too long to pass to the session; choose another provider.{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
         return;
     };
-    var mcp_client: mcp_status.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = first_config.workspace_root };
-    abi_start.skill_workspace_root = first_config.workspace_root;
-    abi_start.skill_workspace_home = first_config.workspace_home;
-    abi_start.skills = try session_open.resolveSkills(app.sessionSkills(), allocator, kernel, first_config.workspace_root, first_config.workspace_home);
+    var mcp_client: mcp_status.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = initial.workspace.root };
+    abi_start.skill_workspace_root = initial.workspace.root;
+    abi_start.skill_workspace_home = initial.workspace.home;
+    abi_start.skills = try session_open.resolveSkills(initial.skills, allocator, kernel, initial.workspace.root, initial.workspace.home);
     abi_start.skills_stale = abi_start.skills.?.handle == null;
     mcp_client.connect(allocator, null) catch {
-        const fallback = try session_open.runPolicyJson(app.sessionPolicy(), allocator, .{ .configured_mcp = false });
+        const fallback = try session_open.runPolicyJson(initial.policy, allocator, .{ .configured_mcp = false });
         allocator.free(abi_start.policy_json);
         abi_start.policy_json = fallback;
     };
-    app.releaseTranscriptWriterForAbi();
+    product.release_writer(product.ctx);
     var teamwork_session: teamwork.Session = .{};
     defer teamwork_session.board.deinit();
-    var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, try abi_start.config(app, first_id), .{ .ctx = &abi_start, .send = printAbiNotice, .teamwork = &teamwork_session.board });
+    var frontend = try foreground.Frontend.open(allocator, kernel.api, kernel.runtime, abi_start.config(initial, first_id, first_route), .{ .ctx = &abi_start, .send = printAbiNotice, .teamwork = &teamwork_session.board });
     defer frontend.close() catch {};
     defer teamwork_session.finish(&frontend);
     var team: teammates.Team = .{ .gpa = allocator, .api = kernel.api, .runtime = kernel.runtime };
     defer team.close();
-    if (app.unbound() != null and first_id == .new) frontend.standIn(.{ .session_id = first_id.new[0..24].* });
+    if (initial.route.binding == null and first_id == .new) frontend.standIn(.{ .session_id = first_id.new[0..24].* });
     followForeground(app, &frontend);
 
     var route_notice: RouteNotice = .{};
@@ -295,7 +299,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     abi_start.mode = &abi_mode;
     var panels = abi_panels.Panels.init(allocator, &frontend);
     defer panels.deinit();
-    panels.mcp = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = first_config.workspace_root };
+    panels.mcp = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = initial.workspace.root };
     if (tui_region) |*r| r.panel_source = panels.source();
     if (tui_region) |*r| r.session_source = abi_mode.source();
 
@@ -473,7 +477,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 .clear => {
                     // Claude Code: a new session with empty context. The old one stays
                     // on disk under its id (/resume); background work keeps running.
-                    const cleared = abi_start.config(app, .{ .new = "" }) catch {
+                    const launch = abi_start.current();
+                    const cleared = abi_start.openConfig(launch, .{ .new = "" }) catch {
                         cmd_output.print("\x1b[33mThis route's authentication setting is too long to pass to the session.\x1b[0m\n", .{});
                         continue;
                     };
@@ -481,7 +486,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                         cmd_output.print("\x1b[31m/clear failed: {s}\x1b[0m\n", .{frontend.lastFailure()});
                         continue;
                     };
-                    if (app.unbound() != null) frontend.standIn(.kernel_id);
+                    if (launch.route.binding == null) frontend.standIn(.kernel_id);
                     followForeground(app, &frontend);
                     if (shaped) {
                         // The screen restarts at the banner with the command under it.
@@ -519,7 +524,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 .skills => {
                     if (shaped) {
                         runSkillsDialog(app);
-                        regrantSkills(app, abi_start.skills);
+                        if (abi_start.skills) |catalog| catalog.regrant(abi_start.current().skills);
                     } else {
                         printReport(app, writeSkillsReport);
                     }
@@ -858,6 +863,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
 const abiPermissionCode = session_open.permissionCode;
 
 const AbiStart = struct {
+    product: session_host.Session,
+    updates: session_inputs.Updates,
     policy_json: []u8,
     team: sdk.types.TeamConfigV1,
     mode: ?*AbiMode = null,
@@ -873,28 +880,31 @@ const AbiStart = struct {
         gpa.free(self.policy_json);
     }
 
-    fn config(self: *const AbiStart, app: *app_mod.App, session_id: AbiSessionId) error{ProviderNotOnAbi}!abi_session.Config {
-        var built = self.boundConfig(app, session_id, try session_open.route(app.sessionRoute()));
-        if (app.unbound() != null and session_id == .new) {
-            built.saved_session_id = "";
+    fn current(self: *const AbiStart) session_inputs.Launch {
+        return self.product.launch(self.product.ctx);
+    }
+
+    fn openConfig(self: *const AbiStart, launch: session_inputs.Launch, session_id: AbiSessionId) error{ProviderNotOnAbi}!abi_session.Config {
+        return self.config(launch, session_id, try session_open.route(launch.route));
+    }
+
+    fn config(self: *const AbiStart, launch: session_inputs.Launch, session_id: AbiSessionId, route: abi_session.Route) abi_session.Config {
+        var built = session_open.config(launch.workspace, .{
+            .route = route,
+            .session_id = session_id,
+            .permission_mode_code = abiPermissionCode(if (self.mode) |mode| AbiMode.read(mode) else launch.mode),
+            .rules = &self.rules.set,
+            .skills = self.skills,
+            .team = &self.team,
+            .policy_json = self.policy_json,
+        });
+        if (launch.route.binding == null and session_id == .new) {
             built.new_session_id = "";
             built.persist_transcript = false;
             built.run_journal_mode_code = sdk.types.RUN_JOURNAL_EPHEMERAL;
             built.run_control_flags = 0;
         }
         return built;
-    }
-
-    fn boundConfig(self: *const AbiStart, app: *app_mod.App, session_id: AbiSessionId, route: abi_session.Route) abi_session.Config {
-        return session_open.config(app.sessionWorkspace(), .{
-            .route = route,
-            .session_id = session_id,
-            .permission_mode_code = abiPermissionCode(if (self.mode) |mode| AbiMode.read(mode) else app.permMode()),
-            .rules = &self.rules.set,
-            .skills = self.skills,
-            .team = &self.team,
-            .policy_json = self.policy_json,
-        });
     }
 };
 
@@ -938,11 +948,11 @@ fn syncAbiRoute(host: *const TurnHost) bool {
             .session_id => |*id| id,
             .kernel_id, .none => "",
         };
-        const config = host.start.config(host.app, .{ .new = intended }) catch {
+        const config = host.start.openConfig(host.start.current(), .{ .new = intended }) catch {
             host.route_notice.say("This route's authentication setting is too long to pass to the session; it stays on its previous model.", .{});
             return false;
         };
-        host.app.releaseTranscriptWriterForAbi();
+        host.start.product.release_writer(host.start.product.ctx);
         host.frontend.replace(config) catch {
             host.route_notice.say("The session for the selected model could not be opened ({s}); it is retried before the next turn.", .{host.frontend.lastFailure()});
             return false;
@@ -961,8 +971,8 @@ fn syncAbiRoute(host: *const TurnHost) bool {
     return true;
 }
 
-fn startAbi(app: *app_mod.App, gpa: std.mem.Allocator) error{ OutOfMemory, InvalidPermissionRules }!AbiStart {
-    const rules = session_open.permissionRules(gpa, app_mod.PermissionPolicy.forSession(app)) catch |err| switch (err) {
+fn startAbi(product: session_host.Session, updates: session_inputs.Updates, initial: session_inputs.Launch, gpa: std.mem.Allocator) error{ OutOfMemory, InvalidPermissionRules }!AbiStart {
+    const rules = session_open.permissionRules(gpa, initial.permissions) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidRule => {
             cmd_output.print("{s}A permission rule in your settings or --allowedTools/--disallowedTools cannot be parsed; fix it and start again.{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
@@ -974,7 +984,13 @@ fn startAbi(app: *app_mod.App, gpa: std.mem.Allocator) error{ OutOfMemory, Inval
         },
     };
     errdefer rules.destroy(gpa);
-    return .{ .policy_json = try session_open.runPolicyJson(app.sessionPolicy(), gpa, .{ .configured_mcp = true }), .team = session_open.leadTeam(), .rules = rules };
+    return .{
+        .product = product,
+        .updates = updates,
+        .policy_json = try session_open.runPolicyJson(initial.policy, gpa, .{ .configured_mcp = true }),
+        .team = session_open.leadTeam(),
+        .rules = rules,
+    };
 }
 
 fn printAbiNotice(_: *anyopaque, message: []const u8) void {
@@ -1117,7 +1133,7 @@ const TurnInput = struct {
             .ctx = app,
             .picker = picker,
             .persists = permission.alwaysComesBack(ctx.always_allow == .settings_file, ctx.match_ctx.home, ctx.match_ctx.project_root, app.project_dir),
-            .remember = app_mod.PermissionPolicy.remember,
+            .permission_memory = .{ .ctx = host.start.product.ctx, .remember = host.start.product.remember },
             .fallback = .{ .ctx = app, .abort = cancel, .background = background },
         };
     }
@@ -1421,7 +1437,7 @@ fn handOffToBackground(host: *const TurnHost, options: sdk.types.RunOptionsV1, r
         cmd_output.print("\x1b[31mThe turn stopped but did not move to the background: the permission mode you chose could not be applied ({s}).\x1b[0m\n", .{if (why.len > 0) why else foreground.failureText(err)});
         return;
     };
-    const config = host.start.config(app, .{ .new = "" }) catch {
+    const config = host.start.openConfig(host.start.current(), .{ .new = "" }) catch {
         cmd_output.print("\x1b[31mThe turn stopped but could not move to the background: no session can be opened for this provider.\x1b[0m\n", .{});
         return;
     };
@@ -1445,27 +1461,24 @@ fn backgroundLabel(request: foreground.Request) []const u8 {
     return line[0..end];
 }
 
-fn regrantSkills(app: *app_mod.App, skills: ?*skill_catalog.Catalog) void {
-    const catalog = skills orelse return;
-    catalog.regrant(app.sessionSkills());
-}
-
 fn refreshSkillCatalog(host: *const TurnHost) void {
-    const app = host.app;
-    const before = app.currentSkills();
-    app.pollSkillChanges();
-    if (app.currentSkills() != before) host.start.skills_stale = true;
-    if (!host.start.skills_stale) return;
-    const current = if (host.start.skills) |*catalog| catalog else return;
+    const start = host.start;
+    const updates = start.updates;
+    const update = updates.poll_skills(updates.ctx, start.skills_stale) orelse return;
+    start.skills_stale = true;
+    const current = if (start.skills) |*catalog| catalog else return;
     const kernel = kernel_runtime.started() orelse return;
-    const next = session_open.resolveSkills(app.sessionSkills(), host.allocator, kernel, host.start.skill_workspace_root, host.start.skill_workspace_home) catch return;
-    host.start.skills_stale = !skill_catalog.Catalog.replace(host.allocator, current, next);
+    const next = session_open.resolveSkills(update.skills, host.allocator, kernel, start.skill_workspace_root, start.skill_workspace_home) catch return;
+    start.skills_stale = !skill_catalog.Catalog.replace(host.allocator, current, next);
 }
 
 fn refreshPermissionRules(host: *const TurnHost) void {
     const previous = host.start.rules;
-    if (app_mod.PermissionPolicy.rememberedCount(host.app) == previous.remembered) return;
-    const next = session_open.permissionRules(host.allocator, app_mod.PermissionPolicy.forSession(host.app)) catch return;
+    const permissions = host.start.current().permissions;
+    if (permissions.remembered_count) |count| {
+        if (count(permissions.ctx) == previous.remembered) return;
+    }
+    const next = session_open.permissionRules(host.allocator, permissions) catch return;
     previous.destroy(host.allocator);
     host.start.rules = next;
 }
@@ -1826,10 +1839,11 @@ fn noteRegionText(ctx: *anyopaque, bytes: []const u8) void {
 /// next input read is recorded before the region leaves generation. Called
 /// after the watcher has stopped, and once more by the iteration's defer.
 fn startTeammates(host: *const TurnHost) void {
-    const app = host.app;
-    if (!app.config.agent_teams) return;
-    const config = host.start.config(app, .{ .new = "" }) catch return;
-    const placement = teammates.Placement.prepare(host.allocator, app.teammateWorktree(), app.sessionPolicy()) catch return;
+    const updates = host.start.updates;
+    const read = updates.teammate_launch orelse return;
+    const launch = read(updates.ctx) orelse return;
+    const config = host.start.openConfig(launch, .{ .new = "" }) catch return;
+    const placement = teammates.Placement.prepare(host.allocator, launch.worktree, launch.policy) catch return;
     defer placement.deinit(host.allocator);
     host.team.fulfil(.{
         .lead = host.frontend.session(),
@@ -5837,7 +5851,7 @@ fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
         return null;
     };
 
-    const config = start.config(app, .{ .saved = target_sid.asSlice() }) catch {
+    const config = start.openConfig(start.current(), .{ .saved = target_sid.asSlice() }) catch {
         cmd_output.print("load failed: this route's authentication setting is too long to pass to the session (session state unchanged)\n", .{});
         return null;
     };

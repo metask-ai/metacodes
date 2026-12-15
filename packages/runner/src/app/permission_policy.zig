@@ -10,7 +10,7 @@ const inputs = @import("metacodes-base").app.session_inputs;
 pub const Snapshot = inputs.PermissionRules;
 
 pub fn forSession(app: *App) inputs.Permissions {
-    return .{ .ctx = app, .snapshot = readSnapshot };
+    return .{ .ctx = app, .snapshot = readSnapshot, .remembered_count = rememberedCount };
 }
 
 fn readSnapshot(ctx: *anyopaque, arena: std.mem.Allocator) Error!Snapshot {
@@ -57,7 +57,8 @@ pub fn snapshot(app: *App, arena: std.mem.Allocator) Error!Snapshot {
     return .{ .allow = lists.allow, .ask = lists.ask, .deny = lists.deny, .remembered = remembered };
 }
 
-pub fn rememberedCount(app: *App) usize {
+fn rememberedCount(ctx: *anyopaque) usize {
+    const app: *App = @ptrCast(@alignCast(ctx));
     const session_rules = &app.session_rules;
     _ = session_rules.mutex.lock();
     defer _ = session_rules.mutex.unlock();
