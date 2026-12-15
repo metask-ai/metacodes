@@ -16,6 +16,11 @@ pub const Session = struct {
     retry: *const fn (*anyopaque, offers.Slug) anyerror!bool,
     commit: *const fn (*anyopaque, offers.Commit) anyerror!Outcome,
     select: *const fn (*anyopaque, []const u8, []@FieldType(offers.OfferId, "bytes")) anyerror!Selection,
+    alias: *const fn (*anyopaque, []const u8) @import("model_aliases.zig").Result,
+
+    pub fn runAlias(self: Session, rest: []const u8) @import("model_aliases.zig").Result {
+        return self.alias(self.ctx, rest);
+    }
 
     pub fn isBound(self: Session) bool {
         return self.current(self.ctx).model != null;

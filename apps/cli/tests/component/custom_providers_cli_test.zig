@@ -963,16 +963,22 @@ test "the TUI's /alias lists each alias on its own provider's route" {
     defer io_runtime.deinit();
     var config = cc.parseArgsForTest(&.{"metacodes"}, a);
     config.state_root = case.state;
-    const app = try cc.app_module.App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
-    defer app.deinit();
+    var result = blk: {
+        const app = try cc.app_module.App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
+        defer app.deinit();
+        const session = app.modelRoutes();
 
-    try testing.expect(app.runAlias("float first relay-model").float.result == .floated);
-    try testing.expect(app.runAlias("float second other-model").float.result == .floated);
-    var result = app.runAlias("");
+        try testing.expect(session.runAlias("float first relay-model").float.result == .floated);
+        try testing.expect(session.runAlias("float second other-model").float.result == .floated);
+        break :blk session.runAlias("");
+    };
     defer result.deinit();
     const listing = result.listing;
     try testing.expectEqual(@as(usize, 2), listing.entries.len);
+    try testing.expectEqualStrings("first", listing.entries[0].name);
+    try testing.expectEqualStrings("second", listing.entries[1].name);
     for (listing.entries, [_][]const u8{ "relay", "other" }, [_][]const u8{ "relay-model", "other-model" }) |*entry, provider, model| {
+        try testing.expectEqualStrings(model, entry.selector.?);
         const route = &(entry.route orelse return error.AliasUnresolved);
         try testing.expectEqualStrings(provider, route.provider());
         try testing.expectEqualStrings(model, route.model);
@@ -994,10 +1000,11 @@ test "an ambiguous alias reports the routes from the failed selection even after
     const app = try cc.app_module.App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
 
-    try testing.expect(app.runAlias("float work shared-model").float.result == .floated);
-    const used = app.runAlias("use work");
-    try testing.expect(app.runAlias("remove work") == .removed);
-    try testing.expect(app.runAlias("use work").use.result == .missing);
+    const session = app.modelRoutes();
+    try testing.expect(session.runAlias("float work shared-model").float.result == .floated);
+    const used = session.runAlias("use work");
+    try testing.expect(session.runAlias("remove work") == .removed);
+    try testing.expect(session.runAlias("use work").use.result == .missing);
     try testing.expect(used.use.result == .ambiguous);
     const routes = &used.use.result.ambiguous;
     try testing.expectEqual(@as(u16, 2), routes.match_count);
