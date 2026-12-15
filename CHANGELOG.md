@@ -57,6 +57,12 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Changed
 
+- **Generated `chatgpt-codex` model catalog from `openai/codex` (`scripts/sync_codex_models.py`):**
+  moved the ChatGPT (Codex) model table into the generated file
+  `packages/ai/src/provider/profiles/chatgpt_codex_models.zig`, synced it to
+  `openai/codex` `219674a394f6` (adding `gpt-6.3-astra` at the top and following
+  upstream `priority` order), and added a daily `.github/workflows/codex-models.yml`
+  drift check ([doc/PROVIDER_OFFER_ARCHITECTURE.md](doc/PROVIDER_OFFER_ARCHITECTURE.md)).
 - **Slimmed `metacodes --help` and added `metacodes --help-all`:** `metacodes --help`
   now fits on one screen with grouped `Usage`, `Commands`, `Options`, and `Headless`
   sections covering everyday commands and flags, while `metacodes --help-all` prints
