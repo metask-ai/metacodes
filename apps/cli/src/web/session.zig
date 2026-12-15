@@ -1195,6 +1195,72 @@ pub fn drive(binding: *const SessionBinding, allocator: std.mem.Allocator, mode:
     return exit_code;
 }
 
+const SessionId = @import("metacodes-base").util.session_id.SessionId;
+
+pub const SessionBindings = struct {
+    pub const Launch = struct {
+        first: ?*app_mod.App = null,
+        source: app_mod.SessionFactory.Source,
+    };
+
+    gpa: std.mem.Allocator,
+    factory: app_mod.SessionFactory,
+
+    pub fn init(gpa: std.mem.Allocator, launch: Launch, initial: usize) !SessionBindings {
+        return .{ .gpa = gpa, .factory = try app_mod.SessionFactory.take(gpa, launch.source, launch.first, initial > 0) };
+    }
+
+    pub fn deinit(self: *SessionBindings) void {
+        self.factory.deinit(self.gpa);
+    }
+
+    pub fn takeFirst(self: *SessionBindings) ?SessionBinding {
+        return .{ .app = self.factory.takeFirst() orelse return null };
+    }
+
+    pub const Prepared = struct {
+        pool: *const SessionBindings,
+        id: SessionId,
+        files: ?app_mod.SessionFiles,
+        restore: bool,
+
+        pub fn deinit(self: Prepared) void {
+            if (self.files) |saved| saved.deinit(self.pool.gpa);
+        }
+
+        pub fn bind(self: Prepared, io: std.Io, id: *const SessionId) !SessionBinding {
+            const app = try self.pool.factory.open(self.pool.gpa, io, id, self.restore);
+            std.debug.assert(std.mem.eql(u8, app.session_id.asSlice(), self.id.asSlice()));
+            return .{ .app = app };
+        }
+
+        pub fn diagnoseFormat(self: Prepared, binding: *const SessionBinding, diag: *server_mod.CreateDiagnostic) void {
+            if (binding.app.transcript_format_unsupported) |msg| if (msg.len > 0) {
+                diag.set(msg);
+                return;
+            };
+            const saved = self.files orelse return;
+            const msg = saved.unsupportedDiagnostic(self.pool.gpa) orelse return;
+            defer self.pool.gpa.free(msg);
+            diag.set(msg);
+        }
+    };
+
+    pub fn prepare(self: *const SessionBindings, id: SessionId, restore: bool, diag: *server_mod.CreateDiagnostic) server_mod.CreateError!Prepared {
+        var diagnostic: ?[]u8 = null;
+        defer if (diagnostic) |msg| {
+            diag.set(msg);
+            self.gpa.free(msg);
+        };
+        return .{
+            .pool = self,
+            .id = id,
+            .files = try self.factory.preflight(self.gpa, id, restore, &diagnostic),
+            .restore = restore,
+        };
+    }
+};
+
 pub const SessionBinding = struct {
     app: *app_mod.App,
     state: StateSource = undefined,
@@ -1206,7 +1272,20 @@ pub const SessionBinding = struct {
         self.abi.session.abort(self.state.wb.runId());
     }
 
-    pub fn prepareSingleDaemon(self: *SessionBinding) !@import("metacodes-base").util.session_id.SessionId {
+    pub fn id(self: *const SessionBinding) SessionId {
+        return self.app.session_id;
+    }
+
+    pub fn stopBackgroundWork(self: *SessionBinding) !void {
+        try self.abi.stop();
+        self.app.stopBackgroundWork();
+    }
+
+    pub fn releaseOwned(self: *const SessionBinding) void {
+        self.app.deinit();
+    }
+
+    pub fn prepareSingleDaemon(self: *SessionBinding) !SessionId {
         try self.app.installSigintHandler();
         return self.app.session_id;
     }

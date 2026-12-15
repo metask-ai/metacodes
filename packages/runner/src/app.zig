@@ -372,6 +372,23 @@ pub const SessionFactory = struct {
 
     config: types.Config,
     api_key: []const u8,
+    first: ?*App = null,
+
+    pub fn take(gpa: std.mem.Allocator, source: Source, first: ?*App, keep_first: bool) !SessionFactory {
+        if (first) |app| app.detachSigintAbort();
+        errdefer if (first) |app| app.deinit();
+        var factory = try init(gpa, source, first);
+        if (keep_first) {
+            factory.first = first;
+        } else if (first) |app| app.deinit();
+        return factory;
+    }
+
+    pub fn takeFirst(self: *SessionFactory) ?*App {
+        const first = self.first;
+        self.first = null;
+        return first;
+    }
 
     pub fn init(gpa: std.mem.Allocator, source: Source, first: ?*const App) !SessionFactory {
         var config = source.config;
@@ -385,12 +402,41 @@ pub const SessionFactory = struct {
     }
 
     pub fn deinit(self: *const SessionFactory, gpa: std.mem.Allocator) void {
+        if (self.first) |app| app.deinit();
         gpa.free(self.config.sessions_root);
         gpa.free(self.config.state_root);
     }
 
     pub fn files(self: *const SessionFactory, gpa: std.mem.Allocator, id: Id) !SessionFiles {
         return SessionFiles.init(gpa, self.config.sessions_root, id);
+    }
+
+    pub const PreflightError = error{
+        CreateFailed,
+        RestoreFailed,
+        TranscriptNotFound,
+        TranscriptExists,
+        UnsupportedTranscriptFormat,
+    };
+
+    pub fn preflight(self: *const SessionFactory, gpa: std.mem.Allocator, id: Id, restore: bool, diagnostic: *?[]u8) PreflightError!?SessionFiles {
+        const saved = self.files(gpa, id) catch |err| switch (err) {
+            error.NoHome => return if (restore) error.TranscriptNotFound else null,
+            else => return error.CreateFailed,
+        };
+        errdefer saved.deinit(gpa);
+        saved.checkWritable(gpa) catch |err| switch (err) {
+            error.UnsupportedTranscriptFormat => {
+                diagnostic.* = saved.unsupportedDiagnostic(gpa);
+                return error.UnsupportedTranscriptFormat;
+            },
+            error.MetaTooLarge, error.InvalidMeta, error.OpenFailed, error.ReadFailed => return if (restore) error.RestoreFailed else error.CreateFailed,
+            error.OutOfMemory => return error.CreateFailed,
+        };
+        const persisted = SessionFiles.hasTranscript(saved.dir);
+        if (restore and !persisted) return error.TranscriptNotFound;
+        if (!restore and persisted) return error.TranscriptExists;
+        return saved;
     }
 
     pub fn open(self: *const SessionFactory, gpa: std.mem.Allocator, io: std.Io, id: *const Id, restore: bool) !*App {

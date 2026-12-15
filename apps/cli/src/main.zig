@@ -303,7 +303,10 @@ const Terminal = struct {
             const surface = http_surface.fromConfig(config, port, running_version);
             if (config.serve_sessions != null or config.uds_path != null) {
                 // serveMulti owns `app` from here: a session adopts it, or (N = 0) it is released at once.
-                const code = daemon_serve_multi.serveMulti(app, .{ .config = config.*, .api_key = api_key }, .{
+                const code = daemon_serve_multi.serveMulti(.{
+                    .first = app,
+                    .source = .{ .config = config.*, .api_key = api_key },
+                }, .{
                     .initial = config.serve_sessions orelse 1,
                     .max_sessions = http_surface.sessionCap(config.*),
                     .surface = surface,
