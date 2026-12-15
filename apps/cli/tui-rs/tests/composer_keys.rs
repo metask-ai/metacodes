@@ -93,14 +93,15 @@ fn logout_tab_enter_never_runs_a_provider_forget_row() {
 }
 
 #[test]
-fn at_completion_of_a_file_ends_with_a_space_so_enter_sends() {
+fn at_completion_of_a_file_then_enter_sends_instead_of_repeating() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("alpha.txt"), "a").unwrap();
     let mut d = driver(dir.path());
     type_str(&mut d.state, "@al");
     tap(&mut d.state, KeyCode::Tab);
-    assert_eq!(d.state.composer.text(), "@alpha.txt ");
-    assert!(d.state.at_menu().is_empty());
+    assert_eq!(d.state.composer.text(), "@alpha.txt");
+    tap(&mut d.state, KeyCode::Enter);
+    assert_eq!(d.state.composer.text(), "");
 }
 
 #[test]
@@ -110,7 +111,7 @@ fn at_completion_works_on_the_second_line() {
     let mut d = driver(dir.path());
     paste(&mut d.state, "first line\n@al");
     tap(&mut d.state, KeyCode::Tab);
-    assert_eq!(d.state.composer.text(), "first line\n@alpha.txt ");
+    assert_eq!(d.state.composer.text(), "first line\n@alpha.txt");
 }
 
 #[test]
@@ -144,7 +145,7 @@ fn at_menu_stays_open_inside_a_directory_whose_name_has_a_space() {
         "menu closed after inserting a directory with a space"
     );
     tap(&mut d.state, KeyCode::Tab);
-    assert_eq!(d.state.composer.text(), "@my\\ dir/inner.txt ");
+    assert_eq!(d.state.composer.text(), "@my\\ dir/inner.txt");
 }
 
 #[test]
@@ -195,7 +196,7 @@ fn shell_mode_tab_completes_an_absolute_path() {
     tap(&mut d.state, KeyCode::Tab);
     assert_eq!(
         d.state.composer.text(),
-        format!("{}/zzfile.txt ", base.display())
+        format!("{}/zzfile.txt", base.display())
     );
 }
 

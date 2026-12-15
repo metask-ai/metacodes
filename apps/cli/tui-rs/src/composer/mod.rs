@@ -25,7 +25,6 @@ use paste_burst::CharDecision;
 use paste_burst::EnterDecision;
 use paste_burst::FlushResult;
 use paste_burst::HeldEnter;
-use paste_burst::NewlineAt;
 use paste_burst::PasteBurst;
 use textarea::TextArea;
 use textarea::TextAreaState;
@@ -278,15 +277,16 @@ impl Composer {
     }
 
     fn insert_newline(&mut self, now: Instant) {
-        let placement = self.paste_burst.take_newline(now);
+        if let Some(pending) = self.paste_burst.flush_before_modified_input() {
+            self.insert_burst(pending);
+        }
+        let _ = self.paste_burst.take_newline(now);
         let before = self.snapshot();
         if self.trailing_backslash() {
             let cursor = self.textarea.cursor();
             self.textarea.replace_range(cursor - 1..cursor, "");
         }
-        if let NewlineAt::Composer = placement {
-            self.textarea.insert_str("\n");
-        }
+        self.textarea.insert_str("\n");
         self.record(before, false);
     }
 

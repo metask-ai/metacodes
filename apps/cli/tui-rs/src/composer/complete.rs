@@ -169,15 +169,6 @@ pub fn token_start(upto: &str) -> usize {
 }
 
 pub fn path_insert(name: &str) -> String {
-    let escaped = name.replace(' ', "\\ ");
-    if name.ends_with('/') {
-        escaped
-    } else {
-        format!("{escaped} ")
-    }
-}
-
-pub fn path_prefix_insert(name: &str) -> String {
     name.replace(' ', "\\ ")
 }
 

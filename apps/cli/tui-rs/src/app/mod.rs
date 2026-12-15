@@ -3481,7 +3481,11 @@ fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
                     state.preview,
                 );
                 let start = found.replace_start.min(cursor);
-                state.replace_draft(start, cursor, &complete::path_insert(&at[sel]));
+                let inserted = complete::path_insert(&at[sel]);
+                if key.code == KeyCode::Enter && state.composer.text()[start..cursor] == inserted {
+                    return None;
+                }
+                state.replace_draft(start, cursor, &inserted);
                 state.menu_sel = 0;
             }
             _ => return None,
@@ -3564,7 +3568,7 @@ fn tab_complete(state: &mut UiState) {
     }
     let prefix = complete::common_prefix(&found.candidates).to_string();
     let with = if found.path {
-        complete::path_prefix_insert(&prefix)
+        complete::path_insert(&prefix)
     } else {
         prefix
     };
