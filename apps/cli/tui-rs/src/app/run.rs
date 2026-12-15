@@ -452,6 +452,14 @@ pub fn prepare_state<K: Kernel>(
     )) {
         let v: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
         state.slash_rows = super::login::menu_rows(&v);
+        if super::metask::first_choice_due(state.info.model_choice_pending, &v)
+            && io::stdin().is_terminal()
+            && io::stdout().is_terminal()
+        {
+            let fx = super::metask::open_first_choice(&mut state);
+            let mut ignored = Pending::default();
+            apply_all(&mut state, fx, kernel, &mut ignored);
+        }
     }
     let home = crate::kernel::home_dir();
     if let Some(request) = super::skills::catalog_request(

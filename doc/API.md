@@ -413,8 +413,11 @@ holds no credential afterwards. Neither runs in the middle of a turn: a
 command typed then waits until the reply ends and says so (see *Input
 during a reply* under [CLI surface](#cli-surface)).
 `/login metask` is Metask's device grant in the pane `/login` uses: the code
-is confirmed on any device, then the model and reasoning level are chosen,
-and the sign-in is stored and used as `/login`'s (#527). In an SSH session
+is confirmed on any device, then the sign-in is stored with no model chosen,
+as `/login` stores it (#527); the first `metacodes` opened in a terminal
+chooses the model and reasoning level, and `/login metask` chooses them at once.
+A headless run (`metacodes -p`, `metacodes-runner`) with no model chosen
+stops and names `--model`, and never picks a model from the list. In an SSH session
 `/login` alone asks which way, the device grant selected, and says why;
 `/login --no-browser` keeps the browser sign-in there (#722).
 With a Metask session stored, `/login` and `/login metask` open on a step

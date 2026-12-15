@@ -352,10 +352,10 @@ def test_an_offline_start_whose_metask_sign_in_cannot_be_renewed_opens_on_it_and
     assert b"RefreshFailed" not in raw, _screen(a)
 
 
-def test_cli_login_in_the_browser_forgets_a_stored_default(bin_path):
-    # `metacodes login` is the most recent explicit choice, as /login is: a
-    # stored /model default, which would outrank the sign-in at the next
-    # start, is forgotten, and the run says so. It stores what /login stores.
+def test_cli_login_in_the_browser_stores_the_sign_in_and_asks_for_no_model(bin_path):
+    # `metacodes login` stores the browser sign-in with no model chosen: the
+    # first `metacodes` opened in a terminal asks for one. A stored /model
+    # default is left as it is.
     if IS_WINDOWS:
         raise SkipTest("the CLI's choices are answered over a POSIX pty here")
     with MetaskMock() as mock:
@@ -365,34 +365,63 @@ def test_cli_login_in_the_browser_forgets_a_stored_default(bin_path):
             json.dump({"global_selection": {
                 "target": {"kind": "pinned_offer", "offer_id": _metask_offer_id("claude-sonnet-4-6"), "offer_revision": 1},
                 "scope": "global"}}, f)
-        cli_env = {k: v for k, v in os.environ.items() if k not in KEY_VARIABLES}
-        for name, value in env.items():
-            if value is None:
-                cli_env.pop(name, None)
-            else:
-                cli_env[name] = value
-        # The model list is read from the mock; nothing else starts.
-        cli_env.pop("METACODES_NO_PROBE", None)
-        cli_env.update({"METACODES_KG_AUTOSTART": "0", "TERM": "xterm-256color"})
-        code, out = _cli(os.path.abspath(bin_path), ["login"], cli_env, [
-            ("Select model:", "1\r"),
-            ("Select reasoning effort:", "1\r"),
-        ])
+        code, out = _cli(os.path.abspath(bin_path), ["login"], _cli_env(env), [])
         text = out.decode("utf-8", "replace")
         assert code == 0, f"exit {code}:\n{text}"
-        assert f"Signed in to Metask in the browser as {ACCOUNT_NAME}. Model glm-5, reasoning low." in text, text
-        # The gateway's levels, not its all-false `effort` block; and no `none`
-        # for a model whose reasoning cannot be turned off.
-        assert "1. low" in text and "2. high" in text and ". none" not in text, text
-        assert "Select API key" not in text, text
-        assert "image-model-only" not in text, text
-        assert "Forgot the stored default model: new sessions start on Metask." in text, text
+        assert f"Signed in to Metask in the browser as {ACCOUNT_NAME}. Secrets were not printed." in text, text
+        assert "Select model" not in text, text
+        assert "No model is chosen yet: open metacodes once in a terminal to choose a default model." in text, text
         with open(config) as f:
-            assert json.load(f).get("global_selection") is None
-        with open(os.path.join(state, "auth.json")) as f:
-            assert json.load(f) == {"selected_model": MODEL, "reasoning_effort": "low"}
+            assert json.load(f).get("global_selection") is not None
+        assert not os.path.exists(os.path.join(state, "auth.json"))
         assert os.path.exists(os.path.join(state, "oauth", "metask.json"))
         for secret in (KEY_SECRET, ACCESS_TOKEN, REFRESH_TOKEN):
+            assert secret.encode() not in out, f"{secret} reached the terminal"
+
+
+def test_first_start_after_a_cli_sign_in_asks_for_a_model_once(bin_path):
+    # The first `metacodes` in a terminal after `metacodes login` opens the model
+    # chooser on the stored sign-in; the choice is kept, and the next start does
+    # not ask again.
+    if IS_WINDOWS:
+        raise SkipTest("the CLI's choices are answered over a POSIX pty here")
+    with MetaskMock() as mock:
+        home, state, env = _case(mock)
+        code, out = _cli(os.path.abspath(bin_path), ["login", "--provider", "metask", "--no-browser"], _cli_env(env), [])
+        assert code == 0, out.decode("utf-8", "replace")
+        work = case_tmpdir("cc-tty-first-choice-work-")
+        raw = run(bin_path, [
+            wait_for("Search:", 20),
+            "key:enter",
+            wait_for("Select a reasoning level", 10),
+            "key:enter",
+            wait_for("Default model set to glm-5", 10),
+        ], env=env, base_url=None, cwd=work, term_size=(30, 140))
+        assert b"Default model set to glm-5" in raw, raw[-2000:]
+        with open(os.path.join(state, "auth.json")) as f:
+            assert json.load(f) == {"selected_model": MODEL, "reasoning_effort": "low"}
+
+        again = run(bin_path, [READY], env=env, base_url=None, cwd=work, term_size=(30, 140))
+        assert b"Search:" not in again, again[-2000:]
+
+
+def test_cli_device_login_at_a_terminal_asks_for_no_model(bin_path):
+    # `metacodes login --provider metask` stores the sign-in at a terminal with no
+    # model prompt; the model is chosen the first time metacodes opens.
+    if IS_WINDOWS:
+        raise SkipTest("the CLI's choices are answered over a POSIX pty here")
+    with MetaskMock() as mock:
+        home, state, env = _case(mock)
+        code, out = _cli(os.path.abspath(bin_path), ["login", "--provider", "metask", "--no-browser"], _cli_env(env), [])
+        text = out.decode("utf-8", "replace")
+        assert code == 0, f"exit {code}:\n{text}"
+        assert f"METASK_USER_CODE={USER_CODE}" in text, text
+        assert "Stored Metask OAuth session. No secret was printed." in text, text
+        assert "Select model" not in text, text
+        _expect_device_request(mock)
+        assert not os.path.exists(os.path.join(state, "auth.json"))
+        assert os.path.exists(os.path.join(state, "oauth", "metask.json"))
+        for secret in (ACCESS_TOKEN, REFRESH_TOKEN, DEVICE_CODE):
             assert secret.encode() not in out, f"{secret} reached the terminal"
 
 
@@ -496,7 +525,7 @@ def test_cli_device_login_without_a_terminal_stores_the_session_and_says_no_mode
         err = proc.stderr.decode("utf-8", "replace")
         assert proc.returncode == 0, f"exit {proc.returncode}:\n{err}"
         assert "Stored Metask OAuth session. No secret was printed." in err, err
-        assert "No model was chosen (not at a terminal): start with --model <id>, or choose one with /model." in err, err
+        assert "No model is chosen yet: open metacodes once in a terminal to choose a default model." in err, err
         _expect_device_request(mock)
         assert os.path.exists(os.path.join(state, "oauth", "metask.json"))
         assert not os.path.exists(os.path.join(state, "auth.json"))

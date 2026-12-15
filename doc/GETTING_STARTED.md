@@ -241,8 +241,11 @@ naming the variable, when one is set.
 `metacodes login` (and `/login` in the TUI) signs in to Metask in the browser,
 at Metask's OAuth server `https://www.metask-ai.com`, as the public client
 `metacodes` asking for `read model:invoke`: the browser returns to
-`http://localhost:<port>/auth/metask/callback`, and you choose a model and a
-reasoning level from the `/v1/models` of the gateway the sign-in names. A model
+`http://localhost:<port>/auth/metask/callback`, and the sign-in is stored with
+no model chosen. The first time you open `metacodes` in a terminal after that
+sign-in, it lists the `/v1/models` of the gateway the sign-in names and asks
+for a model and a reasoning level; once one is chosen it is kept, and later
+starts do not ask again. `/login` and `/model` change it later. A model
 the gateway can turn thinking off and on for but lists no levels for is offered
 `off` and `on`; a model with a single choice is not asked for one. There
 is no API key to choose: the session calls that gateway with its own access

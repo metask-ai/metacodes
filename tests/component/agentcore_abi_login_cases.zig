@@ -6,6 +6,7 @@ const harness = @import("harness");
 const abi = @import("agentcore-abi");
 const sdk = @import("agentcore-sdk");
 const core = @import("metacodes-core");
+const cc = @import("test_core");
 const wire = sdk.types;
 
 const testing = std.testing;
@@ -391,5 +392,67 @@ test "L2 kernel login ABI: a Metask browser sign-in cancelled while a session is
     fixture.release(login);
 
     try testing.expectEqualStrings(before, try fixture.read("oauth/metask.json"));
+    try testing.expectEqual(@as(usize, 0), site.requestCount());
+}
+
+const KEPT_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000},{\"id\":\"glm-5-air\",\"max_input_tokens\":128000,\"max_tokens\":16000}]}";
+const CHOOSE_CONFIG = "{\"global_selection\":{\"target\":{\"kind\":\"auto_route\",\"selector\":\"c-model\"},\"scope\":\"global\"}}";
+
+test "L2 kernel login ABI: a stored Metask sign-in with its list kept lets a model be chosen: auth.json takes it, the session and the stored default stay as they were, nothing is sent" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var site = try harness.MockServer.start("{}", 0);
+    defer site.stop();
+    const origin = try originOf(a, site);
+    try fixture.setEnv("METASK_SITE_URL", origin);
+
+    _ = try fixture.importToken(try fixture.tokenJson(origin, "at-chosen"));
+    try fixture.tmp.dir.writeFile(testing.io, .{ .sub_path = "config.json", .data = CHOOSE_CONFIG });
+    cc.api_metask_listing.keep(testing.allocator, fixture.root, .{ .session = .{ .gateway = origin, .bearer = "" } }, KEPT_MODELS);
+    const session_before = try fixture.read("oauth/metask.json");
+    const config_before = try fixture.read("config.json");
+
+    const login = try fixture.begin("{\"method\":\"stored_session\",\"progress\":false}");
+    defer fixture.release(login);
+    const listed = try fixture.settle(login);
+    try testing.expectEqualStrings("awaiting_completion", listed.get("state").?.string);
+    try expectContains(listed.get("models_json").?.string, "glm-5-air");
+
+    const done = try fixture.complete(login, "{\"action\":\"choose\",\"model\":\"glm-5\",\"effort\":\"low\"}");
+    try testing.expectEqual(wire.STATUS_OK, done.code);
+    try testing.expectEqualStrings("nothing_replaced", (try fixture.object(done.json)).get("replaced").?.string);
+
+    const auth = try fixture.read("auth.json");
+    try expectContains(auth, "\"selected_model\":\"glm-5\"");
+    try expectContains(auth, "\"reasoning_effort\":\"low\"");
+    try testing.expectEqualStrings(session_before, try fixture.read("oauth/metask.json"));
+    try testing.expectEqualStrings(config_before, try fixture.read("config.json"));
+    try testing.expectEqual(@as(usize, 0), site.requestCount());
+}
+
+test "L2 kernel login ABI: a stored Metask sign-in with no list kept, or a model the list does not offer, chooses nothing" {
+    var fixture: Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var site = try harness.MockServer.start("{}", 0);
+    defer site.stop();
+    const origin = try originOf(a, site);
+    try fixture.setEnv("METASK_SITE_URL", origin);
+    _ = try fixture.importToken(try fixture.tokenJson(origin, "at-unlisted"));
+
+    const unkept = try fixture.begin("{\"method\":\"stored_session\",\"progress\":false}");
+    try testing.expectEqualStrings("failed", (try fixture.settle(unkept)).get("state").?.string);
+    fixture.release(unkept);
+
+    cc.api_metask_listing.keep(testing.allocator, fixture.root, .{ .session = .{ .gateway = origin, .bearer = "" } }, KEPT_MODELS);
+    const login = try fixture.begin("{\"method\":\"stored_session\",\"progress\":false}");
+    defer fixture.release(login);
+    _ = try fixture.settle(login);
+    const refused = try fixture.complete(login, "{\"action\":\"choose\",\"model\":\"not-listed\",\"effort\":null}");
+    try testing.expect(refused.code != wire.STATUS_OK);
+    try testing.expectError(error.FileNotFound, fixture.tmp.dir.access(testing.io, "auth.json", .{}));
     try testing.expectEqual(@as(usize, 0), site.requestCount());
 }

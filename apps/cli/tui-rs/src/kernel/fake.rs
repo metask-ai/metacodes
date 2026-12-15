@@ -805,6 +805,7 @@ impl Kernel for FakeKernel {
             unbound: self.unbound.clone(),
             started_without_metask_sign_in: false,
             first_start: false,
+            model_choice_pending: false,
             notices: Vec::new(),
             banner_alerts: self.banner_alerts.clone(),
             config_problems: self.config_problems.summary(),

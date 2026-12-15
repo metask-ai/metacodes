@@ -432,6 +432,7 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
         applyStoredLoginSelection(allocator, &config) catch |err| {
             log.debug("auth", "stored model selection unavailable: {s}", .{@errorName(err)});
         };
+        if (stops_unbound and !config.model_explicit) routing.failNoModelChosen();
     }
     const requested_base_url = config.base_url;
     const infer_metask_gateway = requested_base_url == null and !metask_legacy_requested;

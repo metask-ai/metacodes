@@ -146,6 +146,11 @@ pub fn applyListedStartRoute(
     return .bound;
 }
 
+pub fn failNoModelChosen() noreturn {
+    std.debug.print("error: No model was chosen for the Metask sign-in (not at a terminal): start with --model <id>, or open metacodes once in a terminal to choose a default model.\n", .{});
+    std.process.exit(2);
+}
+
 pub fn failStartupRoute(allocator: std.mem.Allocator, failure: provider_startup.Failure) noreturn {
     const text = failure.message(allocator) catch "provider route resolution failed";
     std.debug.print("error: {s}\n", .{text});
