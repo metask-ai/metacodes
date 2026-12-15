@@ -15,8 +15,6 @@ const provider_profile = @import("metacodes-internal").provider.profile;
 const provider_oauth_mod = @import("metacodes-internal").provider.oauth;
 const oauth_exchange_mod = @import("metacodes-internal").api.oauth_exchange;
 
-pub const resolvePreview = @import("metacodes-internal").core.file_config.resolvePreview;
-
 const probe = @import("metacodes-base").app.mcp_probe;
 const mcp_startup = @import("metacodes-internal").mcp.startup;
 const paths = @import("metacodes-internal").platform.paths;
