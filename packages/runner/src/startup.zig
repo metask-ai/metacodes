@@ -118,7 +118,7 @@ pub const Frontend = struct {
         afterApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, state_root: []const u8) void,
         abandon: *const fn (ctx: *anyopaque) void,
         host: *const fn (Service, web_surface.Surface) anyerror!u8,
-        interact: *const fn (ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, resumed: ?app_mod.App.ResumedConversation) anyerror!void,
+        interact: *const fn (ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, resumed: ?session_host.ResumedConversation) anyerror!void,
     };
 };
 

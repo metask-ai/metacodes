@@ -42,7 +42,13 @@ pub fn interaction(app: *App) host.Interaction {
         .permission_report = root.PermissionPolicy.reportPermissions,
         .cancel = cancel,
         .background = background,
+        .resume_options = .{
+            .available = app.sessionsRoot().len != 0,
+            .state_dir = if (app.config.state_dir != null) app.stateRoot() else null,
+            .sessions_dir = if (app.config.sessions_dir != null) app.sessionsRoot() else null,
+        },
         .select_directory = selectDirectory,
+        .banner = banner,
     };
 }
 
@@ -94,8 +100,17 @@ fn background(ctx: *anyopaque) void {
     session(ctx).background_request.store(true, .release);
 }
 
-fn selectDirectory(ctx: *anyopaque, dir: []const u8) error{OutOfMemory}!void {
-    try session(ctx).setSessionSelectionDir(dir);
+fn selectDirectory(ctx: *anyopaque, dir: []const u8, action: host.DirectoryAction) host.RouteRestore {
+    const app = session(ctx);
+    app.setSessionSelectionDir(dir) catch |err| return .{ .unavailable = err };
+    return switch (action) {
+        .follow => .kept,
+        .restore => app.restoreSessionRoute(),
+    };
+}
+
+fn banner(ctx: *anyopaque, buffer: []u8) @import("metacodes-base").app.config_reports.Banner {
+    return session(ctx).banner(buffer);
 }
 
 fn launch(ctx: *anyopaque) @import("metacodes-base").app.session_inputs.Launch {

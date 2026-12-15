@@ -129,14 +129,14 @@ pub const Terminal = struct {
         stopSplash(of(ctx).splash);
     }
 
-    pub fn interact(ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, resumed: ?app_mod.App.ResumedConversation) !void {
+    pub fn interact(ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, resumed: ?session_host.ResumedConversation) !void {
         try run(app, gpa, .{ .resumed = resumed, .splash = of(ctx).splash });
     }
 };
 
 /// How the REPL starts.
 pub const Startup = struct {
-    resumed: ?app_mod.App.ResumedConversation = null,
+    resumed: ?session_host.ResumedConversation = null,
     splash: Splash = .not_started,
     /// The descriptor the prompt reads: stdin, or a pipe in tests.
     input_fd: c_int = 0,
@@ -210,12 +210,13 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         .not_started => if (platform_term.isatty(1)) playStartupSplash(app.stateRoot(), allocator),
         .off => {},
     }
-    printStartupBanner(app.banner(&model_line));
+    const product = app.sessionHost();
+    const interaction = app.sessionInteraction();
+    printStartupBanner(interaction.banner(interaction.ctx, &model_line));
     splash = .off; // ended (and freed) by the banner
     if (app.startup_alert) |alert| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.danger, alert, session_theme.theme.reset });
     // A stored default passed over for want of a credential (#485): once.
     if (app.startup_notice) |notice| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.warn, notice, session_theme.theme.reset });
-    const interaction = app.sessionInteraction();
     const panes = DialogHost{ .allocator = app.allocator, .terminate_requested = interaction.terminate_requested };
     printFirstStartNotice(&interaction, allocator);
 
@@ -253,8 +254,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     // `--resume <id>`: the conversation under the banner, as Claude Code shows
     // a resumed session, then what was restored.
     if (startup.resumed) |resumed| {
-        if (tui_region) |*r| replayConversation(app, allocator, r, app.session_id.asSlice());
-        printResumed(app, resumed);
+        if (tui_region) |*r| replayConversation(interaction.settings(interaction.ctx), allocator, r, product.id.asSlice());
+        printResumed(resumed);
     }
 
     // 终端 tab 标题反映 session 状态(idle/working/需要输入)。仅 tty;退出时还原原标题。
@@ -280,7 +281,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
     const skills_host = interaction.skills;
     const graph = app.kgCommands();
-    const product = app.sessionHost();
     const initial = product.launch(product.ctx);
     var abi_start = try startAbi(product, interaction, app.sessionUpdates(), initial, allocator);
     defer abi_start.deinit(allocator);
@@ -308,7 +308,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     var team: teammates.Team = .{ .gpa = allocator, .api = kernel.api, .runtime = kernel.runtime };
     defer team.close();
     if (initial.route.binding == null and first_id == .new) frontend.standIn(.{ .session_id = first_id.new[0..24].* });
-    followForeground(&abi_start.interaction, &frontend);
+    _ = followForeground(&abi_start.interaction, &frontend, .follow);
 
     var route_notice: RouteNotice = .{};
     var abi_mode: AbiMode = .{ .frontend = &frontend };
@@ -510,13 +510,13 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                         continue;
                     };
                     if (launch.route.binding == null) frontend.standIn(.kernel_id);
-                    followForeground(&abi_start.interaction, &frontend);
+                    _ = followForeground(&abi_start.interaction, &frontend, .follow);
                     if (shaped) {
                         // The screen restarts at the banner with the command under it.
                         cmd_output.dropEcho();
                         cmd_output.end();
                         turn_host.region.?.resetScreen();
-                        printBanner(app.banner(&model_line));
+                        printBanner(interaction.banner(interaction.ctx, &model_line));
                         if (renderEcho(trimmed)) |echo| {
                             defer std.heap.c_allocator.free(echo);
                             turn_host.region.?.emitScrollback(echo);
@@ -725,7 +725,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 // /resume [id] —— 无参列最近 10 个 session；有参加载
                 .@"resume" => {
                     const rest = std.mem.trim(u8, trimmed[7..], " \t");
-                    if (try handleResume(app, allocator, rest, &frontend, &abi_start)) |resumed| {
+                    if (try handleResume(allocator, rest, &frontend, &abi_start)) |resumed| {
                         if (shaped) {
                             // Claude Code redraws the screen as the resumed session:
                             // the banner and its conversation, then this command and
@@ -733,11 +733,11 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                             cmd_output.dropEcho();
                             cmd_output.end();
                             turn_host.region.?.resetScreen();
-                            printBanner(app.banner(&model_line));
-                            replayConversation(app, allocator, turn_host.region.?, frontend.session().session_id);
+                            printBanner(interaction.banner(interaction.ctx, &model_line));
+                            replayConversation(interaction.settings(interaction.ctx), allocator, turn_host.region.?, frontend.session().session_id);
                             beginCommandBlock(trimmed);
                         }
-                        printResumed(app, resumed);
+                        printResumed(resumed);
                     }
                     continue;
                 },
@@ -884,7 +884,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         try runTurnAbi(&turn_host, .prompt, .{ .text = &.{expanded orelse final_input} });
     }
     // Every way out of the prompt (/exit, Ctrl+C or Ctrl+D twice, EOF) ends here.
-    if (tty) printResumeHint(app, &frontend);
+    if (tty) printResumeHint(interaction.resume_options, &frontend);
 }
 
 const abiPermissionCode = session_open.permissionCode;
@@ -961,12 +961,12 @@ const RouteNotice = struct {
     }
 };
 
-fn followForeground(interaction: *const session_host.Interaction, frontend: *foreground.Frontend) void {
+fn followForeground(interaction: *const session_host.Interaction, frontend: *foreground.Frontend, action: session_host.DirectoryAction) session_host.RouteRestore {
     const session = frontend.session();
-    if (frontend.standsIn() != .none) return;
-    const dir = session.sessionDirectory() catch return;
+    if (frontend.standsIn() != .none) return .kept;
+    const dir = session.sessionDirectory() catch |err| return .{ .unavailable = err };
     defer session.gpa.free(dir);
-    interaction.select_directory(interaction.ctx, dir) catch {};
+    return interaction.select_directory(interaction.ctx, dir, action);
 }
 
 fn syncAbiRoute(host: *const TurnHost, active: session_inputs.Route) bool {
@@ -985,7 +985,7 @@ fn syncAbiRoute(host: *const TurnHost, active: session_inputs.Route) bool {
             host.route_notice.say("The session for the selected model could not be opened ({s}); it is retried before the next turn.", .{host.frontend.lastFailure()});
             return false;
         };
-        followForeground(&host.start.interaction, host.frontend);
+        _ = followForeground(&host.start.interaction, host.frontend, .follow);
     }
     const target = session_open.target(active) catch {
         host.route_notice.say("This route's authentication setting is too long to pass to the session; it stays on its previous model.", .{});
@@ -1468,7 +1468,7 @@ fn handOffToBackground(host: *const TurnHost, options: sdk.types.RunOptionsV1, r
         cmd_output.print("\x1b[31mThe turn stopped but could not move to the background: {s}\x1b[0m\n", .{host.frontend.lastFailure()});
         return;
     };
-    followForeground(&host.start.interaction, host.frontend);
+    _ = followForeground(&host.start.interaction, host.frontend, .follow);
     cmd_output.print("\x1b[36m⤳ Running in the background (see the agent list); this is a new session.\x1b[0m\n", .{});
 }
 
@@ -5625,9 +5625,8 @@ fn printInterrupted() void {
 /// /resume：rest == "" 时列出最近 session；rest 是 session id 时加载。
 /// Returns what a load restored, for the caller to report (and redraw); null
 /// after a listing or a failure, which it reports itself.
-fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8, frontend: *foreground.Frontend, start: *const AbiStart) !?app_mod.App.ResumedConversation {
-    const state_dir = app.sessionsRoot();
-    if (state_dir.len == 0) {
+fn handleResume(allocator: std.mem.Allocator, rest: []const u8, frontend: *foreground.Frontend, start: *const AbiStart) !?session_host.ResumedConversation {
+    if (!start.interaction.resume_options.available) {
         cmd_output.print("no state root (HOME not set)\n", .{});
         return null;
     }
@@ -5683,23 +5682,25 @@ fn handleResume(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
         cmd_output.print("load failed: {s} (session state unchanged)\n", .{frontend.lastFailure()});
         return null;
     };
-    followForeground(&start.interaction, frontend);
-    return .{ .messages = frontend.session().message_count, .route = app.restoreSessionRoute() };
+    return .{
+        .messages = frontend.session().message_count,
+        .route = followForeground(&start.interaction, frontend, .restore),
+    };
 }
 
 /// The resumed conversation in the scrollback (`replay.zig`); a failure to
 /// lay it out leaves a dim line instead, the session itself is loaded.
-fn replayConversation(app: *app_mod.App, allocator: std.mem.Allocator, region: *render_region_mod.RenderRegion, session_id: []const u8) void {
+fn replayConversation(settings: session_host.Interaction.Settings, allocator: std.mem.Allocator, region: *render_region_mod.RenderRegion, session_id: []const u8) void {
     const kernel = kernel_runtime.started() orelse {
         cmd_output.print("{s}(conversation not shown: kernel unavailable){s}\n", .{ session_theme.theme.dim, session_theme.theme.reset });
         return;
     };
-    var snapshot = saved_transcript.Snapshot.read(allocator, kernel.api, kernel.runtime, app.cwdAbs(), session_id, 1000) catch |err| {
+    var snapshot = saved_transcript.Snapshot.read(allocator, kernel.api, kernel.runtime, settings.cwd orelse "", session_id, 1000) catch |err| {
         cmd_output.print("{s}(conversation not shown: {s}){s}\n", .{ session_theme.theme.dim, @errorName(err), session_theme.theme.reset });
         return;
     };
     defer snapshot.deinit();
-    replay.replayStored(allocator, .{ .region = region, .theme = &session_theme.theme, .verbose = app.config.verbose }, snapshot.messages) catch |err| {
+    replay.replayStored(allocator, .{ .region = region, .theme = &session_theme.theme, .verbose = settings.verbose }, snapshot.messages) catch |err| {
         cmd_output.print("{s}(conversation not shown: {s}){s}\n", .{ session_theme.theme.dim, @errorName(err), session_theme.theme.reset });
     };
 }
@@ -5707,10 +5708,10 @@ fn replayConversation(app: *app_mod.App, allocator: std.mem.Allocator, region: *
 /// The report of a resumed session, after `/resume <id>` or at the start of
 /// `--resume <id>`: the session's own route when it changed the current one,
 /// then the message count.
-fn printResumed(app: *const app_mod.App, resumed: app_mod.App.ResumedConversation) void {
+fn printResumed(resumed: session_host.ResumedConversation) void {
     switch (resumed.route) {
         .kept => {},
-        .restored => cmd_output.print("Restored this session's model route: {s}\n", .{app.activeModel()}),
+        .restored => |model| cmd_output.print("Restored this session's model route: {s}\n", .{model}),
         .unavailable => |err| cmd_output.print(
             "\x1b[33mwarning: this session's stored model route is unavailable ({s}); " ++
                 "the current route is unchanged\x1b[0m\n",
@@ -5723,18 +5724,16 @@ fn printResumed(app: *const app_mod.App, resumed: app_mod.App.ResumedConversatio
 /// Claude Code's exit hint, dim, after an interactive session: the command
 /// that reopens it. Only for a session whose transcript is on disk; one that
 /// never persisted a turn has nothing to resume.
-fn printResumeHint(app: *app_mod.App, frontend: *foreground.Frontend) void {
+fn printResumeHint(options: session_host.ResumeOptions, frontend: *foreground.Frontend) void {
     const session = frontend.session();
     const dir = session.sessionDirectory() catch return;
     defer session.gpa.free(dir);
     var path_buffer: [std.fs.max_path_bytes + 1]u8 = undefined;
     const transcript = std.fmt.bufPrintZ(&path_buffer, "{s}/transcript.jsonl", .{dir}) catch return;
     if (!pfs.exists(transcript.ptr)) return;
-    const state_dir: ?[]const u8 = if (app.config.state_dir != null) app.stateRoot() else null;
-    const sessions_dir: ?[]const u8 = if (app.config.sessions_dir != null) app.sessionsRoot() else null;
     var buffer: [std.fs.max_path_bytes * 4 + 256]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&buffer);
-    writeResumeHint(&writer, session_theme.theme, session.session_id, state_dir, sessions_dir) catch return;
+    writeResumeHint(&writer, session_theme.theme, session.session_id, options.state_dir, options.sessions_dir) catch return;
     std.debug.print("{s}", .{writer.buffered()});
 }
 

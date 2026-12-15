@@ -25,6 +25,25 @@ pub const PermissionReport = struct {
     auto_disabled: bool = false,
 };
 
+pub const ResumeOptions = struct {
+    available: bool,
+    state_dir: ?[]const u8,
+    sessions_dir: ?[]const u8,
+};
+
+pub const ResumedConversation = struct {
+    messages: usize,
+    route: RouteRestore,
+};
+
+pub const RouteRestore = union(enum) {
+    kept,
+    restored: []const u8,
+    unavailable: anyerror,
+};
+
+pub const DirectoryAction = enum { follow, restore };
+
 pub const Interaction = struct {
     ctx: *anyopaque,
     routes: @import("model_routes.zig").Session,
@@ -40,7 +59,9 @@ pub const Interaction = struct {
     permission_report: *const fn (*anyopaque, std.mem.Allocator) error{OutOfMemory}!PermissionReport,
     cancel: *const fn (*anyopaque) void,
     background: *const fn (*anyopaque) void,
-    select_directory: *const fn (*anyopaque, []const u8) error{OutOfMemory}!void,
+    resume_options: ResumeOptions,
+    select_directory: *const fn (*anyopaque, []const u8, DirectoryAction) RouteRestore,
+    banner: *const fn (*anyopaque, []u8) @import("config_reports.zig").Banner,
 
     pub const Notice = enum { first_start, unbound };
 
