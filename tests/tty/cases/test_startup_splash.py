@@ -178,7 +178,7 @@ WINDOWS_TYPES_AFTER_FIRST_FRAME = (
 )
 
 
-def _sent_during_startup(bin_path, raw_text, shown, cwd=None):
+def _sent_during_startup(bin_path, raw_text, shown, cwd=None, *, env=None):
     """`raw_text` arrives after the splash, while App.init still waits for
     `/v1/models` (4 s), on both platforms; then the case waits for `shown`
     and 1.5 s more (a submitted line would be echoed above the box by then)."""
@@ -189,7 +189,7 @@ def _sent_during_startup(bin_path, raw_text, shown, cwd=None):
     server, base_url = SlowModels.serve(4.0)
     try:
         raw = run(bin_path, first + ["raw:" + raw_text, shown, "strictsleep:1.5"],
-                  term_size=SIZE, env=dict(ON, METACODES_NO_PROBE=None), base_url=base_url, startup_drain=0,
+                  term_size=SIZE, env=dict(ON, METACODES_NO_PROBE=None, **(env or {})), base_url=base_url, startup_drain=0,
                   cwd=cwd)
     finally:
         server.shutdown()

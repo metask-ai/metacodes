@@ -95,6 +95,14 @@ label with its effort value and identify the model to select. The source
 borrows the session and can be queried again after a catalog refresh.
 Read the rows again after a refresh because their strings borrow the catalog.
 
+The input loop uses `session_host.Interaction.accounts`. Pass its read-only
+`source` to the renderer. Call `ensureKeys()` when the account menu is visible,
+including the first frame of a restored draft. Repeated calls share the
+pending load. After `selectKey(index)`, poll the session's routes and read
+the new models through the same source. Use `Interaction.skills` to rebuild
+completions for each prompt and `terminate_requested` when waiting for input
+or running a dialog.
+
 The route picker borrows an `app.model_routes.Session` for the current
 session. Its `snapshot` method returns an owned `app.model_offers.Snapshot`
 that can outlive a refresh. Transfer it to the picker or call `deinit`.
