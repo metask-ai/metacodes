@@ -33,7 +33,7 @@ pub const HelpPrinters = struct {
 /// 传入 argv(含 argv[0] 占位),返回解析后的 Config。
 /// 注意:不要传 --help(会 std.process.exit 杀测试)。
 pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocator, print_help: *const fn () void) types.Config {
-    var config = types.Config{};
+    var config = types.Config{ .managed_settings_path = "" };
     const help: HelpPrinters = .{ .short = print_help, .all = print_help };
     if (builtin.os.tag == .windows) {
         // Windows 的 Args.Vector 是整条 WTF-16 命令行(非 argv 数组):用平台层

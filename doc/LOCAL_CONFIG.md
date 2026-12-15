@@ -497,8 +497,9 @@ either, a start runs in `bypassPermissions`. A managed file
 (`/Library/Application Support/ClaudeCode/managed-settings.json` on macOS,
 `/etc/claude-code/managed-settings.json` on Linux) is the highest layer; Windows
 has no managed layer yet. A settings file that cannot be parsed starts in
-`default` with bypass off. The order, and the rules that still apply in every
-mode, are in [doc/API.md](API.md#permission-modes-at-startup).
+`default` with bypass off; an empty file, a file with a byte-order mark, or one
+with comments counts the same way, so write plain JSON. The order, and the rules
+that still apply in every mode, are in [doc/API.md](API.md#permission-modes-at-startup).
 
 ## Checking it
 

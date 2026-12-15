@@ -291,6 +291,18 @@ const Piped = struct {
         self.arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         errdefer self.arena_state.deinit();
         const a = self.arena_state.allocator();
+        const system_managed: ?[]const u8 = switch (builtin.os.tag) {
+            .macos => "/Library/Application Support/ClaudeCode/managed-settings.json",
+            .linux => "/etc/claude-code/managed-settings.json",
+            else => null,
+        };
+        if (system_managed) |managed| {
+            const managed_z = try a.dupeZ(u8, managed);
+            if (pfs.exists(managed_z.ptr)) {
+                std.debug.print("skipped: {s} exists on this machine; the real-binary tests read the system managed layer and cannot be isolated from it\n", .{managed});
+                return error.SkipZigTest;
+            }
+        }
         self.tmp = testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
         var root_buffer: [std.fs.max_path_bytes]u8 = undefined;

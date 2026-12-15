@@ -3075,9 +3075,11 @@ name the model sees.
    MCP Tools (`mode_fallback`) ask in `default` and `accept_edits`; `dont_ask`
    denies them and `auto` and `full_access` allow them.
 
-Session settings do not reach the ABI: a Host that wants `disableBypassPermissionsMode`
-or `disableAutoMode` to hold must not offer those modes itself. Which modes a Host offers,
-and what it does with a mode update, is the Host's own policy. `auto` (code 3) is an
+The settings disable bits do not enter the ABI: `disableBypassPermissionsMode` and
+`disableAutoMode` from a settings file have no effect on an ABI Session, and a Host that
+wants them to hold must not offer those modes itself. The deny, ask and allow rules that a
+Host passes in apply as before. Which modes a Host offers, and what it does with a mode
+update, is the Host's own policy. `auto` (code 3) is an
 allow-everything mode for every Tool kind: built-in, Host and MCP Tools run without a
 prompt, while the earlier steps (deny and ask rules, protected paths, the credential-store
 guard) still decide first. This changes the behavior of code 3 for ABI Hosts that

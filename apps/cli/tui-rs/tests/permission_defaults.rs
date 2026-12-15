@@ -227,3 +227,93 @@ fn the_documented_managed_path_is_the_one_discovered_on_macos_and_linux() {
     };
     assert_eq!(places.managed, expected);
 }
+
+#[test]
+fn a_disable_flag_present_but_not_a_boolean_disables_the_mode() {
+    for value in [r#""true""#, "1", "null"] {
+        let tree = tree();
+        user(
+            &tree,
+            &format!(
+                r#"{{"permissions":{{"disableBypassPermissionsMode":{value},"disableAutoMode":{value}}}}}"#
+            ),
+        );
+        let places = places(&tree);
+        assert!(places.bypass_disabled(), "{value}");
+        assert!(places.auto_disabled(), "{value}");
+        assert_eq!(places.startup_mode(), "default", "{value}");
+    }
+}
+
+#[test]
+fn a_disable_flag_that_is_false_disables_nothing() {
+    let tree = tree();
+    user(
+        &tree,
+        r#"{"permissions":{"disableBypassPermissionsMode":false,"disableAutoMode":false}}"#,
+    );
+    let places = places(&tree);
+    assert!(!places.bypass_disabled());
+    assert!(!places.auto_disabled());
+    assert_eq!(places.startup_mode(), "bypassPermissions");
+}
+
+#[test]
+fn an_explicit_bypass_or_auto_flag_is_clamped_to_default_when_settings_disable_it() {
+    let tree = tree();
+    user(
+        &tree,
+        r#"{"permissions":{"disableBypassPermissionsMode":true}}"#,
+    );
+    let bypass_places = places(&tree);
+    let startup = bypass_places.startup(Some("bypassPermissions"));
+    assert_eq!(startup.mode, "default");
+    assert_eq!(
+        startup.notices,
+        vec!["bypassPermissions is disabled by settings: starting in default".to_string()]
+    );
+
+    let auto_tree = tree_with_auto_off();
+    let auto_places = places(&auto_tree);
+    let startup = auto_places.startup(Some("auto"));
+    assert_eq!(startup.mode, "default");
+    assert_eq!(
+        startup.notices,
+        vec!["auto mode is disabled by settings: starting in default".to_string()]
+    );
+}
+
+#[test]
+fn an_explicit_flag_the_settings_allow_is_kept_without_a_notice() {
+    let tree = tree();
+    let places = places(&tree);
+    let startup = places.startup(Some("bypassPermissions"));
+    assert_eq!(startup.mode, "bypassPermissions");
+    assert!(startup.notices.is_empty());
+    assert_eq!(places.startup(None).mode, "bypassPermissions");
+}
+
+#[test]
+fn a_settings_file_named_by_settings_that_is_missing_is_broken() {
+    let tree = tree();
+    let missing = tree.project.join("no-such-settings.json");
+    let mut built = places(&tree);
+    built.cli.settings = Some(missing.clone());
+    let places = built;
+    assert_eq!(places.broken_settings_files(), vec![missing.clone()]);
+    assert_eq!(places.startup_mode(), "default");
+    assert!(places.bypass_disabled());
+    let startup = places.startup(None);
+    assert!(
+        startup
+            .notices
+            .iter()
+            .any(|n| n.contains(&missing.display().to_string()))
+    );
+}
+
+fn tree_with_auto_off() -> Tree {
+    let tree = tree();
+    user(&tree, r#"{"permissions":{"disableAutoMode":true}}"#);
+    tree
+}

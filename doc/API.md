@@ -1905,11 +1905,19 @@ managed layer yet: it is not read there.
 A settings file that exists but cannot be read or parsed counts as a layer that
 sets `default` and turns bypass off. The start is `default`, `/mode` and
 Shift+Tab refuse `bypassPermissions` for that run, and a warning names the file
-without printing its contents.
+without printing its contents. A file that is empty, starts with a byte-order
+mark, or holds comments (JSONC) is unparsable and counts the same way: write
+plain JSON. A file named by `--settings` that does not exist counts the same
+way; a settings file that is simply absent elsewhere is no layer.
+
+A `disableBypassPermissionsMode` or `disableAutoMode` key that is present but
+not `false` (for example `"true"`, `1` or `null`) disables that mode.
 
 `disableBypassPermissionsMode: true` in any layer turns a `bypassPermissions`
 start into `default`, and Shift+Tab and `/mode` refuse it. `disableAutoMode`
-does the same to an `auto` start. The mode is chosen once, when the session
+does the same to an `auto` start. An explicit `--permission bypassPermissions`
+or `--permission auto` under the matching disable starts in `default` too, with
+a startup notice that says why. The mode is chosen once, when the session
 starts: a settings reload (for example `/add-dir` or a working-root change)
 keeps the mode in force. The AgentCore C ABI is unchanged:
 `permission_mode_code` 0 is still `default`, and an explicit `default` (from

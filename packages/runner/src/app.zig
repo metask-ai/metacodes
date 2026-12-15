@@ -6163,7 +6163,7 @@ pub const App = struct {
         const home: ?[]const u8 = @import("metacodes-internal").platform.paths.homeDir();
 
         const ms = try loader.load(app.allocator, .{
-            .managed = null,
+            .managed = app.config.managed_settings_path,
             .cli = app.config.settings_path,
             .project_root = app.project_dir,
             .home = home,

@@ -374,10 +374,10 @@ pub fn parseLayer(
             }
 
             if (p.object.get("disableBypassPermissionsMode")) |v| {
-                if (v == .bool) disable_bypass = v.bool;
+                disable_bypass = v != .bool or v.bool;
             }
             if (p.object.get("disableAutoMode")) |v| {
-                if (v == .bool) disable_auto = v.bool;
+                disable_auto = v != .bool or v.bool;
             }
             if (p.object.get("defaultMode")) |v| {
                 default_mode = if (v == .string) mode_mod.parse(v.string) else .default;
@@ -805,5 +805,22 @@ test "defaultMode: a present value that is not a string is default and outranks 
         var merged = try testMerged(alloc, &.{ .shared_project, .user }, &.{ higher.value, user.value });
         defer merged.deinit();
         try std.testing.expectEqual(mode_mod.Mode.default, startupMode(&merged));
+    }
+}
+
+test "disableBypassPermissionsMode and disableAutoMode present but not a boolean disable the mode" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { src: []const u8, bypass: bool, auto: bool }{
+        .{ .src = "{\"permissions\":{\"disableBypassPermissionsMode\":\"true\",\"disableAutoMode\":\"true\"}}", .bypass = true, .auto = true },
+        .{ .src = "{\"permissions\":{\"disableBypassPermissionsMode\":1,\"disableAutoMode\":null}}", .bypass = true, .auto = true },
+        .{ .src = "{\"permissions\":{\"disableBypassPermissionsMode\":false,\"disableAutoMode\":false}}", .bypass = false, .auto = false },
+    };
+    for (cases) |case| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, case.src, .{});
+        defer parsed.deinit();
+        var merged = try testMerged(alloc, &.{.user}, &.{parsed.value});
+        defer merged.deinit();
+        try std.testing.expectEqual(case.bypass, merged.isBypassDisabled());
+        try std.testing.expectEqual(case.auto, merged.isAutoModeDisabled());
     }
 }

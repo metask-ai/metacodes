@@ -44,7 +44,7 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) !settings.MergedSettings {
 
     // 顺序:managed 最高优先(放第一,但 evaluate 按 deny→allow→ask 走,
     //       deny 在哪一层都先扫,所以放第一只对 allow/ask 决胜有意义)
-    try maybePushFile(alloc, &layers, .managed, defaultManagedPath(paths));
+    try maybePushFile(alloc, &layers, .managed, defaultManagedPath(paths), false);
 
     // CLI inline layer(--allowedTools/--disallowedTools/--add-dir)在 --settings 文件之前
     if (paths.cli_allow != null or paths.cli_deny != null or paths.cli_dirs != null) {
@@ -52,16 +52,16 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) !settings.MergedSettings {
         errdefer L.deinit(alloc);
         try layers.append(alloc, L);
     }
-    try maybePushFile(alloc, &layers, .cli, paths.cli);
+    try maybePushFile(alloc, &layers, .cli, paths.cli, true);
 
     if (paths.project_root) |root| {
         var buf1: [std.fs.max_path_bytes]u8 = undefined;
         const local = std.fmt.bufPrint(&buf1, "{s}/.claude/settings.local.json", .{root}) catch null;
-        if (local) |p| try maybePushFile(alloc, &layers, .local_project, p);
+        if (local) |p| try maybePushFile(alloc, &layers, .local_project, p, false);
 
         var buf2: [std.fs.max_path_bytes]u8 = undefined;
         const shared = std.fmt.bufPrint(&buf2, "{s}/.claude/settings.json", .{root}) catch null;
-        if (shared) |p| try maybePushFile(alloc, &layers, .shared_project, p);
+        if (shared) |p| try maybePushFile(alloc, &layers, .shared_project, p, false);
     }
 
     // HOME / Windows USERPROFILE(paths.home 优先,回退可移植 homeDir)。
@@ -69,7 +69,7 @@ pub fn load(alloc: std.mem.Allocator, paths: Paths) !settings.MergedSettings {
     if (home_path) |h| {
         var buf3: [std.fs.max_path_bytes]u8 = undefined;
         const user = std.fmt.bufPrint(&buf3, "{s}/.claude/settings.json", .{h}) catch null;
-        if (user) |p| try maybePushFile(alloc, &layers, .user, p);
+        if (user) |p| try maybePushFile(alloc, &layers, .user, p, false);
     }
 
     return settings.MergedSettings{
@@ -106,11 +106,12 @@ fn maybePushFile(
     layers: *std.ArrayList(settings.Layer),
     source: settings.Source,
     path_opt: ?[]const u8,
+    missing_is_broken: bool,
 ) !void {
     const path = path_opt orelse return;
     if (path.len == 0) return;
     const content = readFile(alloc, path) catch |e| {
-        if (e == error.FileNotFound) return;
+        if (e == error.FileNotFound and !missing_is_broken) return;
         return pushBroken(alloc, layers, source, path, e);
     };
     defer alloc.free(content);
@@ -233,7 +234,7 @@ test "load: a settings path that cannot be read starts in default and bypass sta
     try testing.expect(!ms.allowsMode(.bypass_permissions));
 }
 
-test "load: a missing settings file is no layer, and bypass is the start" {
+test "load: a missing --settings file is a broken layer: default start, bypass off" {
     const alloc = testing.allocator;
     var path_buf: [512]u8 = undefined;
     const path = @import("metacodes-base").tools.test_tmp.path(&path_buf, "cczig_missing_settings.json");
@@ -241,8 +242,32 @@ test "load: a missing settings file is no layer, and bypass is the start" {
 
     var ms = try load(alloc, .{ .cli = path, .home = "", .project_root = null, .managed = null });
     defer ms.deinit();
+    try testing.expectEqual(@as(usize, 1), ms.layers.len);
+    try testing.expectEqual(@import("mode.zig").Mode.default, settings.startupMode(&ms));
+    try testing.expect(!ms.allowsMode(.bypass_permissions));
+}
+
+test "load: a missing user settings file is no layer, and bypass is the start" {
+    const alloc = testing.allocator;
+    var home_buf: [512]u8 = undefined;
+    const home = @import("metacodes-base").tools.test_tmp.path(&home_buf, "cczig_no_home_settings");
+    _ = pfs.rmdir(home.ptr);
+    _ = pfs.mkdir(home.ptr, 0o755);
+    defer _ = pfs.rmdir(home.ptr);
+
+    var ms = try load(alloc, .{ .home = home, .project_root = null, .managed = null });
+    defer ms.deinit();
     try testing.expectEqual(@as(usize, 0), ms.layers.len);
     try testing.expectEqual(@import("mode.zig").Mode.bypass_permissions, settings.startupMode(&ms));
+}
+
+test "defaultManagedPath: with no override it is the platform path" {
+    const got = defaultManagedPath(.{});
+    if (systemManagedPath()) |want| {
+        try testing.expectEqualStrings(want, got orelse return error.NoManagedPath);
+    } else {
+        try testing.expect(got == null);
+    }
 }
 
 test "load: managed settings outrank the cli layer" {

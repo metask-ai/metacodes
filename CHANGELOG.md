@@ -141,6 +141,8 @@ status, compatibility boundaries, and entry points are defined by
 - **`/mode bypassPermissions` and `/mode auto` are refused in the Rust TUI when the settings disable them:** the refusal is said in the transcript, as the Zig interface says it.
 - **A settings reload keeps the mode in force:** `/add-dir`, a working-root change, and worktree moves no longer reset the mode to the startup value.
 
+- **An explicit `--permission bypassPermissions` or `auto` under its settings disable starts in `default`, with a notice:** a settings file that names a `--settings` path which does not exist counts as unreadable (the start is `default`, bypass refused), and a `disableBypassPermissionsMode` or `disableAutoMode` that is present but not `false` disables the mode.
+
 - **Mouse-drag copy in the Rust TUI no longer shifts the transcript or flashes
   a full-screen clear:** `view::layout` now reserves a permanent 1-row notice
   slot above the input rule (replacing the transcript's trailing blank line so

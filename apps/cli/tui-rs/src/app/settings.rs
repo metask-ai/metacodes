@@ -11,6 +11,12 @@ use serde_json::value::RawValue;
 
 pub use crate::kernel::PermissionRules as Rules;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Startup {
+    pub mode: &'static str,
+    pub notices: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PermissionPlaces {
     pub managed: Option<PathBuf>,
@@ -302,9 +308,17 @@ struct ReportPermissions {
     deny: Vec<serde_json::Value>,
     #[serde(default, rename = "additionalDirectories")]
     additional_directories: Vec<serde_json::Value>,
-    #[serde(default, rename = "disableBypassPermissionsMode")]
+    #[serde(
+        default,
+        rename = "disableBypassPermissionsMode",
+        deserialize_with = "present_value"
+    )]
     disable_bypass: Option<serde_json::Value>,
-    #[serde(default, rename = "disableAutoMode")]
+    #[serde(
+        default,
+        rename = "disableAutoMode",
+        deserialize_with = "present_value"
+    )]
     disable_auto: Option<serde_json::Value>,
     #[serde(default, rename = "defaultMode", deserialize_with = "present_value")]
     default_mode: Option<serde_json::Value>,
@@ -352,11 +366,22 @@ fn strings(values: &[serde_json::Value]) -> Vec<&str> {
     values.iter().filter_map(|v| v.as_str()).collect()
 }
 
+fn disables(value: Option<&serde_json::Value>) -> bool {
+    value.is_some_and(|v| v.as_bool() != Some(false))
+}
+
+fn read_source(source: &str, path: &Path) -> LayerRead {
+    match read_layer(path) {
+        LayerRead::Missing if source == "cli" => LayerRead::Broken,
+        read => read,
+    }
+}
+
 impl PermissionPlaces {
     fn report_layers(&self) -> Vec<ReportPermissions> {
         self.layer_files()
             .into_iter()
-            .filter_map(|(_, path)| match read_layer(&path) {
+            .filter_map(|(source, path)| match read_source(source, &path) {
                 LayerRead::Missing => None,
                 LayerRead::Broken => Some(broken_layer()),
                 LayerRead::Parsed(permissions) => Some(permissions),
@@ -367,15 +392,13 @@ impl PermissionPlaces {
     pub fn broken_settings_files(&self) -> Vec<PathBuf> {
         self.layer_files()
             .into_iter()
-            .filter(|(_, path)| matches!(read_layer(path), LayerRead::Broken))
+            .filter(|(source, path)| matches!(read_source(source, path), LayerRead::Broken))
             .map(|(_, path)| path)
             .collect()
     }
 
     fn any_layer(&self, flag: fn(&ReportPermissions) -> Option<&serde_json::Value>) -> bool {
-        self.report_layers()
-            .iter()
-            .any(|p| flag(p).and_then(|v| v.as_bool()) == Some(true))
+        self.report_layers().iter().any(|p| disables(flag(p)))
     }
 
     pub fn bypass_disabled(&self) -> bool {
@@ -384,6 +407,36 @@ impl PermissionPlaces {
 
     pub fn auto_disabled(&self) -> bool {
         self.any_layer(|p| p.disable_auto.as_ref())
+    }
+
+    pub fn startup(&self, explicit: Option<&str>) -> Startup {
+        let mut notices: Vec<String> = self
+            .broken_settings_files()
+            .iter()
+            .map(|path| {
+                format!(
+                    "settings file {} cannot be read or parsed: starting in default and bypassPermissions is off",
+                    path.display()
+                )
+            })
+            .collect();
+        let mode = match explicit {
+            Some(name) => match super::reports::parse_mode(name).unwrap_or("default") {
+                "bypassPermissions" if self.bypass_disabled() => {
+                    notices.push(
+                        "bypassPermissions is disabled by settings: starting in default".into(),
+                    );
+                    "default"
+                }
+                "auto" if self.auto_disabled() => {
+                    notices.push("auto mode is disabled by settings: starting in default".into());
+                    "default"
+                }
+                mode => mode,
+            },
+            None => self.startup_mode(),
+        };
+        Startup { mode, notices }
     }
 
     pub fn startup_mode(&self) -> &'static str {
@@ -519,8 +572,8 @@ pub fn permissions_report(
         for d in strings(&p.additional_directories) {
             out.push_str(&format!("\n      +dir:  {d}"));
         }
-        disable_bypass |= p.disable_bypass.as_ref().and_then(|v| v.as_bool()) == Some(true);
-        disable_auto |= p.disable_auto.as_ref().and_then(|v| v.as_bool()) == Some(true);
+        disable_bypass |= disables(p.disable_bypass.as_ref());
+        disable_auto |= disables(p.disable_auto.as_ref());
     }
     if disable_bypass {
         out.push_str("\n  disableBypassPermissionsMode: true");

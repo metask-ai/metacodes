@@ -9508,6 +9508,7 @@ metacodes-core.types.Config.response_format: ?[]const u8 = null
 metacodes-core.types.Config.max_tokens: ?u32 = null
 metacodes-core.types.Config.permission_mode: PermissionMode = .prompt
 metacodes-core.types.Config.permission_mode_explicit: bool = false
+metacodes-core.types.Config.managed_settings_path: ?[]const u8 = null
 metacodes-core.types.Config.no_theme: bool = false
 metacodes-core.types.Config.verbose: bool = false
 metacodes-core.types.Config.lsp_enabled: bool = true
