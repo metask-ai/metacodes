@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const session_host = @import("metacodes-base").app.session_host;
+const reports = @import("metacodes-base").app.config_reports;
 const inputs = @import("metacodes-base").app.session_inputs;
 const provider_keys = @import("metacodes-base").app.provider_keys;
 const startup_view = @import("metacodes-base").app.startup_view;
@@ -6392,23 +6393,8 @@ pub const App = struct {
     /// lists the details. The startup banner and `/doctor` show the counts, so
     /// a broken hook, Skill or agent file is noticed without knowing where to
     /// look: a malformed one does not fail, it is skipped or silently degraded.
-    pub const ConfigProblems = struct {
-        /// `/hooks`: each skipped file, event, entry or hook.
-        hooks: usize = 0,
-        /// `/skills`: Skills that did not load, skipped roots, and Skills
-        /// without a `description` or with a blank `name`, once each.
-        skills: usize = 0,
-        /// `/agents`: agent files that did not load, and agents without a
-        /// `description`.
-        agents: usize = 0,
-
-        pub fn total(self: ConfigProblems) usize {
-            return self.hooks + self.skills + self.agents;
-        }
-    };
-
-    pub fn configProblems(app: *const App) ConfigProblems {
-        var problems = ConfigProblems{};
+    pub fn configProblems(app: *const App) reports.Problems {
+        var problems = reports.Problems{};
         if (app.hook_diagnostics) |*diag| problems.hooks = diag.items().len;
         if (app.skill_runtime.currentSnapshot()) |snapshot| {
             problems.skills = snapshot.issues.len + snapshot.skipped_sources.len;
@@ -6416,6 +6402,28 @@ pub const App = struct {
         }
         problems.agents = app.agents.load_failures.items.len + app.agents.missingDescriptionCount();
         return problems;
+    }
+
+    pub fn configReport(app: *const App, arena: std.mem.Allocator, section: reports.Section) error{OutOfMemory}!reports.Report {
+        return @import("app/config_reports.zig").read(app, arena, section);
+    }
+
+    pub fn doctorReport(app: *App) reports.Doctor {
+        return .{
+            .problems = app.configProblems(),
+            .transcript = app.sessionDir() != null,
+            .background_jobs = app.jobs != null,
+            .permission_rules = if (app.rule_set) |rules| rules.rules.items.len else 0,
+        };
+    }
+
+    pub fn banner(app: *const App, buffer: []u8) reports.Banner {
+        return .{
+            .problems = app.configProblems(),
+            .model_line = app.bannerModelLine(buffer),
+            .cwd = app.cwdAbs(),
+            .kg_unavailable = app.kgUnavailableReason(),
+        };
     }
 
     pub fn subscribeConfigEvents(app: *App, sink: ?@import("metacodes-internal").core.protocol.ui_event.ConfigEventSink) void {

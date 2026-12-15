@@ -19,6 +19,7 @@ const skill_catalog = @import("../skill_catalog.zig");
 const session_open = @import("../session_open.zig");
 const session_inputs = @import("metacodes-base").app.session_inputs;
 const session_host = @import("metacodes-base").app.session_host;
+const config_reports = @import("metacodes-base").app.config_reports;
 const input = @import("input.zig");
 const copy_select = @import("tui/copy_select.zig");
 const complete = @import("complete.zig");
@@ -199,7 +200,13 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     if (startup.resumed == null and platform_term.isatty(1)) suggestion_git.start();
     defer suggestion_git.finish();
 
-    printStartupBanner(app, allocator, splash);
+    var model_line: [256]u8 = undefined;
+    switch (splash) {
+        .playing => |bg| endSplash(bg, .wait),
+        .not_started => if (platform_term.isatty(1)) playStartupSplash(app.stateRoot(), allocator),
+        .off => {},
+    }
+    printStartupBanner(app.banner(&model_line));
     splash = .off; // ended (and freed) by the banner
     if (app.startup_alert) |alert| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.danger, alert, session_theme.theme.reset });
     // A stored default passed over for want of a credential (#485): once.
@@ -431,7 +438,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // 注:tty 下 `?` 由 dispatch 即时拦截 → 非模态 footer 区展开(help_open,见 ui.zig),
         // 永不提交到这;此分支是 headless/非-tty fallback(headless 无 footer 区,`?` 提交后打帮助文本)。
         if (std.mem.eql(u8, trimmed, "?")) {
-            printReport(app, writeShortcutsReport);
+            printReport(allocator, .shortcuts);
             continue;
         }
         const intent = session_intent.parse(trimmed);
@@ -463,15 +470,15 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     break;
                 },
                 .help => {
+                    var arena = std.heap.ArenaAllocator.init(allocator);
+                    defer arena.deinit();
+                    const catalog = slashCatalog(arena.allocator(), app);
                     if (shaped) {
-                        var arena = std.heap.ArenaAllocator.init(allocator);
-                        defer arena.deinit();
-                        const catalog = slashCatalog(arena.allocator(), app);
                         var help: dialogs.HelpDialog = .{ .catalog = catalog, .term_rows = terminalRows() };
                         runDialog(dialogs.HelpDialog, &help, app);
                         printDismissed("Help dialog dismissed");
                     } else {
-                        printReport(app, writeHelpReport);
+                        printReport(allocator, .{ .help = catalog });
                     }
                     continue;
                 },
@@ -494,7 +501,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                         cmd_output.dropEcho();
                         cmd_output.end();
                         turn_host.region.?.resetScreen();
-                        printBanner(app);
+                        printBanner(app.banner(&model_line));
                         if (renderEcho(trimmed)) |echo| {
                             defer std.heap.c_allocator.free(echo);
                             turn_host.region.?.emitScrollback(echo);
@@ -522,17 +529,25 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     };
                     continue;
                 },
-                .skills => {
-                    if (shaped) {
+                .skills, .hooks, .agents => |id| {
+                    if (shaped and id == .skills) {
                         runSkillsDialog(app);
                         if (abi_start.skills) |catalog| catalog.regrant(abi_start.current().skills);
-                    } else {
-                        printReport(app, writeSkillsReport);
+                        continue;
                     }
-                    continue;
-                },
-                .hooks => {
-                    printReport(app, writeHooksReport);
+                    const section: config_reports.Section = switch (id) {
+                        .skills => .skills,
+                        .hooks => .hooks,
+                        .agents => .agents,
+                        else => unreachable,
+                    };
+                    var arena = std.heap.ArenaAllocator.init(allocator);
+                    defer arena.deinit();
+                    const report = app.configReport(arena.allocator(), section) catch {
+                        reportError();
+                        continue;
+                    };
+                    printReport(allocator, .{ .config = report });
                     continue;
                 },
                 .compact => {
@@ -703,7 +718,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                             cmd_output.dropEcho();
                             cmd_output.end();
                             turn_host.region.?.resetScreen();
-                            printBanner(app);
+                            printBanner(app.banner(&model_line));
                             replayConversation(app, allocator, turn_host.region.?, frontend.session().session_id);
                             beginCommandBlock(trimmed);
                         }
@@ -712,7 +727,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .doctor => {
-                    try handleDoctor(app, allocator);
+                    handleDoctor(app.doctorReport(), allocator);
                     continue;
                 },
                 .config => {
@@ -758,10 +773,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     if (refusedUnbound(app)) continue;
                     if (frontend.session().message_count >= 2 and !try awaitLocalTools(&turn_host)) continue;
                     askSideQuery(&turn_host, .recap);
-                    continue;
-                },
-                .agents => {
-                    printReport(app, writeAgentsReport);
                     continue;
                 },
                 .permissions => {
@@ -4250,13 +4261,13 @@ fn switchModel(
     return true;
 }
 
-fn handleDoctor(app: *app_mod.App, allocator: std.mem.Allocator) !void {
+fn handleDoctor(report: config_reports.Doctor, allocator: std.mem.Allocator) void {
     const th = session_theme.theme;
     var problems_buf: [160]u8 = undefined;
-    const problems = formatConfigProblems(&problems_buf, app.configProblems());
-    cmd_output.print("Transcript:       {s}\n", .{if (app.sessionDir() != null) "on" else "off"});
-    cmd_output.print("Background jobs:  {s}\n", .{if (app.jobs != null) "on" else "off"});
-    cmd_output.print("Permission rules: {d}\n", .{if (app.rule_set) |r| r.rules.items.len else 0});
+    const problems = formatConfigProblems(&problems_buf, report.problems);
+    cmd_output.print("Transcript:       {s}\n", .{if (report.transcript) "on" else "off"});
+    cmd_output.print("Background jobs:  {s}\n", .{if (report.background_jobs) "on" else "off"});
+    cmd_output.print("Permission rules: {d}\n", .{report.permission_rules});
     if (problems.len != 0) {
         cmd_output.print("Config problems:  {s}{s}{s}\n", .{ th.warn, problems[CONFIG_PROBLEMS_PREFIX.len..], th.reset });
     } else {
@@ -4696,15 +4707,36 @@ fn askSideQuery(host: *const TurnHost, query: side_query.Query) void {
     }
 }
 
-/// Render a `/command` report to the terminal. The report itself is written
-/// to a `*std.Io.Writer` so tests read exactly what the user sees.
-fn printReport(app: *const app_mod.App, comptime write: fn (*std.Io.Writer, *const app_mod.App) std.Io.Writer.Error!void) void {
-    var out: std.Io.Writer.Allocating = .init(app.allocator);
+const Report = union(enum) {
+    shortcuts,
+    help: complete.SlashCatalog,
+    config: config_reports.Report,
+
+    fn write(self: Report, w: *std.Io.Writer) std.Io.Writer.Error!void {
+        switch (self) {
+            .shortcuts => try writeShortcutsReport(w),
+            .help => |catalog| try writeHelpReport(w, catalog),
+            .config => |report| try writeConfigReport(w, report),
+        }
+    }
+};
+
+pub fn writeConfigReport(w: *std.Io.Writer, report: config_reports.Report) std.Io.Writer.Error!void {
+    switch (report) {
+        .skills => |skills| try writeSkillsReport(w, skills),
+        .hooks => |hooks| try writeHooksReport(w, hooks),
+        .agents => |agents| try writeAgentsReport(w, agents),
+    }
+}
+
+fn reportError() void {
+    cmd_output.print("\x1b[31m(out of memory rendering the report)\x1b[0m\n", .{});
+}
+
+fn printReport(gpa: std.mem.Allocator, report: Report) void {
+    var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
-    write(&out.writer, app) catch {
-        cmd_output.print("\x1b[31m(out of memory rendering the report)\x1b[0m\n", .{});
-        return;
-    };
+    report.write(&out.writer) catch return reportError();
     cmd_output.print("{s}", .{out.written()});
 }
 
@@ -4734,20 +4766,16 @@ fn handleModeCmd(svc: *session_service.SessionService, mode: *AbiMode, name: []c
 /// `/help` as text (non-interactive sessions, and the source the dialog's
 /// lists come from): the built-in commands and Skills from the one slash
 /// catalog, then the shortcut grid.
-pub fn writeHelpReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writer.Error!void {
-    var arena = std.heap.ArenaAllocator.init(app.allocator);
-    defer arena.deinit();
-    const catalog = slashCatalog(arena.allocator(), app);
+fn writeHelpReport(w: *std.Io.Writer, catalog: complete.SlashCatalog) std.Io.Writer.Error!void {
     try w.writeAll("metacodes understands your codebase, makes edits with your permission, and runs commands from your terminal.\n\n");
     try writeCommandList(w, catalog, .builtin, "Commands");
     try writeCommandList(w, catalog, .skill, "Skills");
     try w.writeAll("Shortcuts\n");
-    try writeShortcutsReport(w, app);
+    try writeShortcutsReport(w);
 }
 
 /// The shortcut grid of the `?` panel, as report text.
-pub fn writeShortcutsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writer.Error!void {
-    _ = app;
+fn writeShortcutsReport(w: *std.Io.Writer) std.Io.Writer.Error!void {
     const ui = @import("tui/ui.zig");
     const cols: u16 = if (tui_term_root.getSize(1)) |size| size.cols else 80;
     var plain: PlainLines = .{ .w = w };
@@ -4815,8 +4843,8 @@ test "/help as text leaves out the hidden commands" {
 /// 以及缺(或空写)`description` 的 skill(列给模型的是首行正文或空)、空写 `name` 的 skill
 /// (以目录名代替)。失败、跳过与缺描述都必须可见——
 /// 静默丢 skill 或静默降级正是兼容问题最难排查的形态。
-pub fn writeSkillsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writer.Error!void {
-    const snapshot = app.skill_runtime.currentSnapshot() orelse {
+fn writeSkillsReport(w: *std.Io.Writer, report: config_reports.Skills) std.Io.Writer.Error!void {
+    const snapshot = report.catalog orelse {
         try w.writeAll("Skills unavailable (catalog not loaded; run with METACODES_LOG=warn for the reason)\n");
         return;
     };
@@ -4826,7 +4854,7 @@ pub fn writeSkillsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
             \\  {s}/skills  ~/.agents/skills  ~/.claude/skills  ~/.codex/skills
             \\  <project>/.metacodes/skills  .agents/skills  .claude/skills  .codex/skills
             \\
-        , .{app.stateRoot()});
+        , .{report.state_root});
         return;
     }
     try w.print("Skills ({d}):\n", .{snapshot.skills.len});
@@ -4837,53 +4865,53 @@ pub fn writeSkillsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
             .project => "project",
             .plugin => "plugin",
         };
-        const flags = if (record.definition.disable_model_invocation)
+        const flags = if (record.disable_model_invocation)
             " [manual only]"
-        else if (!record.definition.user_invocable)
+        else if (!record.user_invocable)
             " [model only]"
         else
             "";
         // A `skillOverrides` state other than the default, as settings spell it.
-        const override = app.skill_runtime.overrideState(record.invocation_name);
+        const override = record.override;
         var line_buf: [96]u8 = undefined;
         try w.print("  \x1b[36m/{s}\x1b[0m \x1b[2m({s}{s}{s}{s})\x1b[0m {s}\n", .{
             record.invocation_name,
             scope,
             flags,
-            if (override == .on) "" else " · ",
-            if (override == .on) "" else override.wireName(),
-            oneLine(&line_buf, record.definition.description),
+            if (override == null) "" else " · ",
+            override orelse "",
+            oneLine(&line_buf, record.description),
         });
-        try w.print("    \x1b[2m{s}\x1b[0m\n", .{record.live_dir orelse record.source_root});
+        try w.print("    \x1b[2m{s}\x1b[0m\n", .{record.directory});
     }
     var undescribed: usize = 0;
-    for (snapshot.skills) |record| undescribed += @intFromBool(record.definition.description_source != .frontmatter);
+    for (snapshot.skills) |record| undescribed += @intFromBool(record.description_source != .frontmatter);
     if (undescribed != 0) {
         try w.print("\x1b[33mNo description ({d}):\x1b[0m\n", .{undescribed});
         for (snapshot.skills) |record| {
             var line_buf: [96]u8 = undefined;
             // A blank `description` is read as absent; say which one it was.
-            const lack = if (record.definition.warnings.contains(.blank_description))
+            const lack = if (record.blank_description)
                 "has a blank `description`"
             else
                 "has no `description`";
-            switch (record.definition.description_source) {
+            switch (record.description_source) {
                 .frontmatter => {},
                 .body_first_line => try w.print("  /{s}: SKILL.md {s}; listings show its first line instead: \"{s}\"\n", .{
                     record.invocation_name,
                     lack,
-                    oneLine(&line_buf, record.definition.description),
+                    oneLine(&line_buf, record.description),
                 }),
                 .missing => try w.print("  /{s}: SKILL.md {s}; listings say nothing about when to use it\n", .{ record.invocation_name, lack }),
             }
         }
     }
     var unnamed: usize = 0;
-    for (snapshot.skills) |record| unnamed += @intFromBool(record.definition.warnings.contains(.blank_name));
+    for (snapshot.skills) |record| unnamed += @intFromBool(record.blank_name);
     if (unnamed != 0) {
         try w.print("\x1b[33mBlank name ({d}):\x1b[0m\n", .{unnamed});
         for (snapshot.skills) |record| {
-            if (record.definition.warnings.contains(.blank_name))
+            if (record.blank_name)
                 try w.print("  /{s}: SKILL.md has a blank `name`; the directory name stands in\n", .{record.invocation_name});
         }
     }
@@ -4892,9 +4920,9 @@ pub fn writeSkillsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
         for (snapshot.issues) |issue| {
             try w.print("  {s}: {s}{s}{s}\n", .{
                 issue.invocation_name orelse "(invalid name)",
-                @tagName(issue.code),
+                issue.code,
                 if (issue.reason != null) " / " else "",
-                if (issue.reason) |reason| @tagName(reason) else "",
+                issue.reason orelse "",
             });
         }
     }
@@ -4911,40 +4939,24 @@ pub fn writeSkillsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
 
 /// /hooks:生效的 hook(按事件)与最近一次加载发现的每一处坏配置。格式错的 hook 不会报错,
 /// 只会永不触发——这里是用户看见"为什么没触发"的地方。
-pub fn writeHooksReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writer.Error!void {
-    const report = app_mod.PermissionPolicy.hookReport(app);
+fn writeHooksReport(w: *std.Io.Writer, report: config_reports.Hooks) std.Io.Writer.Error!void {
     const problems = report.problems;
     const sources = "<project>/.claude/settings.json and ~/.claude/settings.json";
     if (report.groups == null and problems.len == 0) {
         try w.print("No hooks configured. metacodes reads \"hooks\" from {s}.\n", .{sources});
-        try w.print("Events: {s}\n", .{app_mod.PermissionPolicy.HookReport.event_list});
+        try w.print("Events: {s}\n", .{report.event_list});
         return;
     }
-    if (report.groups) |*groups| {
+    if (report.groups) |groups| {
         try w.print("Hooks (from {s}):\n", .{sources});
         for (groups) |group| {
-            const entries = group.entries;
-            if (entries.len == 0) continue;
             try w.print("  \x1b[36m{s}\x1b[0m\n", .{group.name});
-            for (entries) |entry| {
-                const tool_event = group.tool_event;
-                for (entry.commands, 0..) |command, index| {
-                    try w.print("    {s}{s}{s}{s}", .{
-                        if (tool_event) "[" else "",
-                        if (tool_event) entry.matcher else "",
-                        if (tool_event) "] " else "",
-                        command,
-                    });
-                    const timeout_ms = entry.timeoutMs(index);
-                    if (index < entry.timeouts_ms.len and entry.timeouts_ms[index] > 0)
-                        try w.print(" \x1b[2m(timeout {d} s)\x1b[0m", .{@divTrunc(timeout_ms, 1000)});
-                    try w.writeByte('\n');
-                }
-                if (entry.commands.len == 0) try w.print("    {s}{s}{s}\x1b[2m(no commands)\x1b[0m\n", .{
-                    if (tool_event) "[" else "",
-                    if (tool_event) entry.matcher else "",
-                    if (tool_event) "] " else "",
-                });
+            for (group.commands) |command| {
+                try w.writeAll("    ");
+                if (command.matcher) |matcher| try w.print("[{s}] ", .{matcher});
+                try w.writeAll(command.text orelse "\x1b[2m(no commands)\x1b[0m");
+                if (command.timeout_ms) |timeout| try w.print(" \x1b[2m(timeout {d} s)\x1b[0m", .{timeout / 1000});
+                try w.writeByte('\n');
             }
         }
     } else {
@@ -4967,7 +4979,7 @@ const CONFIG_PROBLEMS_PREFIX = "config issues: ";
 
 /// "config issues: 2 hooks, 1 skill · see /hooks /skills" for the startup banner
 /// and `/doctor`; "" when there is nothing to report.
-pub fn formatConfigProblems(buf: []u8, problems: app_mod.App.ConfigProblems) []const u8 {
+pub fn formatConfigProblems(buf: []u8, problems: config_reports.Problems) []const u8 {
     if (problems.total() == 0) return "";
     const Part = struct { count: usize, noun: []const u8, command: []const u8 };
     const parts = [_]Part{
@@ -5089,9 +5101,9 @@ fn handleMcpReconnect(host: *const TurnHost, server: ?[]const u8) void {
 
 /// /agents:列出已加载的 subagent 定义(builtin / personal / project / plugin),缺 `description`
 /// 的 agent(Task 工具按描述列出,模型据此决定委托),以及没加载成的 agent 文件。
-pub fn writeAgentsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writer.Error!void {
-    const failures = app.agents.load_failures.items;
-    if (app.agents.len() == 0 and failures.len == 0) {
+fn writeAgentsReport(w: *std.Io.Writer, report: config_reports.Agents) std.Io.Writer.Error!void {
+    const failures = report.failures;
+    if (report.entries.len == 0 and failures.len == 0) {
         try w.writeAll("(no subagents loaded)\n");
         return;
     }
@@ -5105,11 +5117,11 @@ pub fn writeAgentsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
         .{ .tag = "cli", .label = "CLI", .color = "\x1b[34m" },
     };
 
-    try w.print("\x1b[1mAvailable subagents ({d})\x1b[0m\n", .{app.agents.len()});
+    try w.print("\x1b[1mAvailable subagents ({d})\x1b[0m\n", .{report.entries.len});
     for (origins) |og| {
         var first = true;
-        for (app.agents.agents.items) |*a| {
-            if (!std.mem.eql(u8, @tagName(a.origin), og.tag)) continue;
+        for (report.entries) |*a| {
+            if (!std.mem.eql(u8, a.origin, og.tag)) continue;
             if (first) {
                 try w.print("\n{s}{s}\x1b[0m:\n", .{ og.color, og.label });
                 first = false;
@@ -5139,10 +5151,9 @@ pub fn writeAgentsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
                 try w.print("    model: {s}\n", .{a.model});
             }
             if (a.permission_mode) |m| {
-                const refused = app.permissionModeRefusal(@import("../permission_names.zig").parse(@tagName(m))) != null;
                 try w.print("    permissionMode: {s}{s}\n", .{
-                    @tagName(m),
-                    if (refused) " \x1b[33m(disabled by settings; runs as default)\x1b[0m" else "",
+                    m,
+                    if (a.mode_disabled) " \x1b[33m(disabled by settings; runs as default)\x1b[0m" else "",
                 });
             }
             if (a.preload_skills.len > 0) {
@@ -5159,11 +5170,12 @@ pub fn writeAgentsReport(w: *std.Io.Writer, app: *const app_mod.App) std.Io.Writ
         }
     }
 
-    const undescribed = app.agents.missingDescriptionCount();
+    var undescribed: usize = 0;
+    for (report.entries) |entry| undescribed += @intFromBool(entry.missing_description);
     if (undescribed != 0) {
         try w.print("\n\x1b[33mNo description ({d}):\x1b[0m\n", .{undescribed});
-        for (app.agents.agents.items) |*a| {
-            if (!@TypeOf(app.agents).missingDescription(a)) continue;
+        for (report.entries) |*a| {
+            if (!a.missing_description) continue;
             try w.print("  {s}: no `description` in {s}; the model cannot tell when to delegate to it\n", .{ a.name, a.source_path });
         }
     }
@@ -5412,29 +5424,24 @@ fn shellQuoteSingle(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
 /// 非 TTY 退化为纯文本两行(pipe 友好)。box 内宽固定取 min(cols-2, 64)。
 /// TTY 下先播启动动画(tui/splash.zig),定格的 "Metask Lab" 字标留在 box 上方;
 /// main 已在 App.init 前起播的(`startSplash`)只等它定格。
-fn printStartupBanner(app: *const app_mod.App, allocator: std.mem.Allocator, splash: Splash) void {
-    switch (splash) {
-        .playing => |bg| endSplash(bg, .wait),
-        .not_started => if (platform_term.isatty(1)) playStartupSplash(app, allocator),
-        .off => {},
-    }
-    var problems_buf: [160]u8 = undefined;
-    const problems = formatConfigProblems(&problems_buf, app.configProblems());
+fn printStartupBanner(banner: config_reports.Banner) void {
     if (!platform_term.isatty(1)) {
+        var problems_buf: [160]u8 = undefined;
+        const problems = formatConfigProblems(&problems_buf, banner.problems);
         cmd_output.print("metacodes\nType your message or /help for commands\n", .{});
         if (problems.len != 0) cmd_output.print("{s}\n", .{problems});
         cmd_output.print("\n", .{});
         return;
     }
-    printBanner(app);
+    printBanner(banner);
 }
 
 /// The welcome box alone (no animation): startup draws it after the splash,
 /// `/clear` draws it again on a cleared screen.
-fn printBanner(app: *const app_mod.App) void {
+fn printBanner(banner: config_reports.Banner) void {
     const th = session_theme.theme;
     var problems_buf: [160]u8 = undefined;
-    const problems = formatConfigProblems(&problems_buf, app.configProblems());
+    const problems = formatConfigProblems(&problems_buf, banner.problems);
     const cols = startupCols();
     // welcome 框宽度对齐输入分隔线:框总宽 = box_tl + inner×box_h + box_tr = inner+2,
     // 须等于输入分隔线宽 inner_w = cols-1(见 render_region.innerWidth)→ inner = cols-3。
@@ -5450,10 +5457,9 @@ fn printBanner(app: *const app_mod.App) void {
 
     // 内容行:模型 + cwd。The model line says where its credential came
     // from, or that none is set up (#484).
-    var model_line_buf: [256]u8 = undefined;
-    printBannerLine(th, inner, app.bannerModelLine(&model_line_buf));
-    printBannerLine(th, inner, app.cwdAbs());
-    if (app.kgUnavailableReason()) |kind| {
+    printBannerLine(th, inner, banner.model_line);
+    printBannerLine(th, inner, banner.cwd);
+    if (banner.kg_unavailable) |kind| {
         var kg_line: [128]u8 = undefined;
         const text = std.fmt.bufPrint(&kg_line, "KG unavailable: {s} · metacodes doctor", .{kind}) catch "KG unavailable: unconfigured · metacodes doctor";
         printBannerLine(th, inner, text);
@@ -5469,8 +5475,8 @@ fn printBanner(app: *const app_mod.App) void {
 
 /// 启动动画:门控(TTY 两端/METACODES_NO_STARTUP_ANIMATION/config.json startupAnimation/
 /// TERM=dumb/终端太小)由 splash_player.decide 判定;任意键跳到定格帧。结果只进 debug 日志。
-fn playStartupSplash(app: *const app_mod.App, allocator: std.mem.Allocator) void {
-    const plan = splashPlan(allocator, app.stateRoot()) orelse return;
+fn playStartupSplash(state_root: []const u8, allocator: std.mem.Allocator) void {
+    const plan = splashPlan(allocator, state_root) orelse return;
     const style = splashStyle(session_theme.variant);
     logSplash(splash_player.play(allocator, plan, style, splashSeed()), plan, style.mode);
 }

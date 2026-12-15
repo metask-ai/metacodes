@@ -166,6 +166,14 @@ permissions, even if the lead changed models or modes after opening.
 A separate worktree needs a project root and runs with configured MCP
 disabled. The lead uses the result of its own MCP connection attempt.
 
+Use `app.config_reports` for terminal diagnostics. The banner and
+`/doctor` read problem counts without building a listing. A detailed
+report covers one section at a time. Its arrays live in the caller's
+scratch arena and its strings borrow the current configuration. Render
+it before a catalog refresh, then discard the arena. Only tool events
+supply a matcher. A null command denotes an empty entry and a null
+timeout leaves the default implicit.
+
 Web and daemon adapters use `app.session_host.Session` to open an SDK
 session. The single-session adapter borrows its product session from the
 launcher. A multi-session daemon owns the pool and each session it takes
