@@ -148,6 +148,20 @@ A provider logout unbinds only a route using the removed credential. Render
 the change while the SDK reply and session are alive, before the next route
 change. The provider ID in a missing-key result is held by value.
 
+For sign-in, use the session's `key_overrides` with the SDK provider's
+aliases. After a key grant, `refresh_listing` can start a background download.
+It calls `downloading` only for a blocking download, including the fallback
+when a background job cannot start. Then `signed_in` applies the new
+credential to a matching route. Without an explicit model choice, a Metask
+session on the same gateway picks up the new sign-in. A different gateway
+returns `other_gateway` and leaves the running route in place.
+
+For an explicit Metask model choice, call `bind_metask` after SDK storage
+and roll back storage if binding fails. The choice borrows the dialog's
+model list for the call. Only after the SDK finishes successfully should
+`finish_metask` apply any default removal and return the active model name,
+borrowed until the next route change.
+
 For a one-shot MCP check, the CLI passes an `app.mcp_probe.Request` to the
 product runtime. Adding a server selects its name, listing selects all
 servers, and `--no-check` skips the call. The runtime waits for the selected

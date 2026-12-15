@@ -687,7 +687,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 // 与 CLI 阻塞终端一样。
                 .login => {
                     const rest = command.args;
-                    if (shaped) try handleLoginDialog(app, interaction.auth, panes, turn_host.region.?, rest) else try handleLogin(app, allocator, rest);
+                    if (shaped) try handleLoginDialog(interaction.auth, panes, turn_host.region.?, rest) else try handleLogin(interaction.auth, allocator, rest);
                     continue;
                 },
                 // #485: `/logout` signs out of Metask (both sign-ins) and moves the
@@ -3380,7 +3380,7 @@ fn saveSkillOverrides(skills_host: skill_commands.Session, arena: std.mem.Alloca
 /// `/login` in the TUI: a provider picker, then the sign-in in the kernel so
 /// Esc can end it (Claude Code's Login dialog). `/login <provider>` starts
 /// that provider's sign-in directly. Flags as in the CLI.
-fn handleLoginDialog(app: *app_mod.App, auth: session_auth.Session, panes: DialogHost, region: *render_region_mod.RenderRegion, rest: []const u8) !void {
+fn handleLoginDialog(auth: session_auth.Session, panes: DialogHost, region: *render_region_mod.RenderRegion, rest: []const u8) !void {
     const th = session_theme.theme;
     var named: ?[]const u8 = null;
     var reauth = false;
@@ -3402,9 +3402,9 @@ fn handleLoginDialog(app: *app_mod.App, auth: session_auth.Session, panes: Dialo
     if (named == null and options.method == .loopback and options.client_id == null) {
         if (!reauth and keptMetaskSignIn(auth, panes)) return;
         const over_ssh = options.open_browser and terminal_prompt.sshSession();
-        return handleMetaskSignIn(app, panes, options.open_browser, false, over_ssh);
+        return handleMetaskSignIn(auth, panes, options.open_browser, false, over_ssh);
     }
-    var signed = sign_in.read(app.allocator) orelse {
+    var signed = sign_in.read(panes.allocator) orelse {
         cmd_output.print("{s}The provider registry is unavailable: {s}{s}\n", .{ th.danger, "RuntimeNotStarted", th.reset });
         return;
     };
@@ -3417,7 +3417,7 @@ fn handleLoginDialog(app: *app_mod.App, auth: session_auth.Session, panes: Dialo
         if (signed.status.find(name)) |provider| {
             if (provider.isMetask()) {
                 if (!reauth and keptMetaskSignIn(auth, panes)) return;
-                return handleMetaskSignIn(app, panes, options.open_browser, true, false);
+                return handleMetaskSignIn(auth, panes, options.open_browser, true, false);
             }
         }
     };
@@ -3427,7 +3427,7 @@ fn handleLoginDialog(app: *app_mod.App, auth: session_auth.Session, panes: Dialo
     }
 
     var dialog: dialogs.LoginDialog = .{
-        .allocator = app.allocator,
+        .allocator = panes.allocator,
         .open_browser = options.open_browser,
         .client_id = options.client_id,
         // A key grant (OpenRouter) offers the other device first over SSH,
@@ -3445,7 +3445,7 @@ fn handleLoginDialog(app: *app_mod.App, auth: session_auth.Session, panes: Dialo
         if (named == null and provider.isMetask()) continue;
         const is_named = if (named) |name| provider.named(name) else false;
         const method = loginMethod(provider, options, is_named) orelse {
-            if (is_named) return printCannotSignIn(app, provider, options);
+            if (is_named) return printCannotSignIn(panes.allocator, provider, options);
             continue;
         };
         offerLogin(&dialog, &start_at, is_named, .{ .provider = provider, .method = method });
@@ -3467,20 +3467,17 @@ fn handleLoginDialog(app: *app_mod.App, auth: session_auth.Session, panes: Dialo
             if (chosen.key_grant != null) {
                 // A key pasted for a provider whose site describes keys
                 // (OpenRouter): what it said, and what a sign-in's key says.
-                printKeyGrantSignedIn(app, chosen, previous, .{ .background = region });
+                printKeyGrantSignedIn(auth, panes.allocator, chosen, previous, .{ .background = region });
             } else if (dialog.outcome == .key_stored) {
                 cmd_output.print("Stored the key for {s} · /model to choose a model\n", .{label});
                 // A key variable in the shell or `.env` is read before the
                 // stored key: say which, by name.
-                var notice_buf: [std.fs.max_path_bytes + 256]u8 = undefined;
-                if (providers_cli.storedKeyShadowNotice(app.allocator, chosen.id, app.keyOverrides(), &notice_buf)) |notice| {
-                    cmd_output.print("{s}{s}{s}\n", .{ th.warn, notice, th.reset });
-                }
+                printKeyOverride(auth, panes.allocator, chosen.id);
             } else {
                 cmd_output.print("Signed in to {s} · /model to choose a model\n", .{label});
             }
             // A session on this provider sends what was just stored (#566).
-            _ = app.adoptProviderLogin(chosen.id);
+            _ = auth.signed_in(auth.ctx, .{ .provider = chosen.id });
         },
     }
 }
@@ -3504,7 +3501,7 @@ fn loginMethod(provider: sign_in.Provider, options: LoginOptions, is_named: bool
 
 /// `/login <provider>` for a provider that sign-in cannot start for: why,
 /// as the kernel names it when the sign-in begins.
-fn printCannotSignIn(app: *app_mod.App, provider: sign_in.Provider, options: LoginOptions) void {
+fn printCannotSignIn(allocator: std.mem.Allocator, provider: sign_in.Provider, options: LoginOptions) void {
     const th = session_theme.theme;
     const device_code = options.method == .device_code;
     var why: []const u8 = "that provider offers no sign-in here";
@@ -3512,7 +3509,7 @@ fn printCannotSignIn(app: *app_mod.App, provider: sign_in.Provider, options: Log
     defer if (answer_holder) |*held| held.deinit();
     if (provider.key_grant != null or provider.isMetask()) {
         why = sign_in.refusalText("ClientIdFixed", device_code).?;
-    } else if (kernel_auth.Login.begin(app.allocator, .{
+    } else if (kernel_auth.Login.begin(allocator, .{
         .provider = provider.id,
         .method = if (device_code) "device_code" else "browser",
         .open_browser = false,
@@ -3520,7 +3517,7 @@ fn printCannotSignIn(app: *app_mod.App, provider: sign_in.Provider, options: Log
     })) |begun| switch (begun) {
         .started => |login| {
             defer login.release();
-            if (sign_in.poll(app.allocator, login)) |polled| {
+            if (sign_in.poll(allocator, login)) |polled| {
                 answer_holder = polled;
                 if (polled.poll.failure) |failure| why = sign_in.refusalText(failure, device_code) orelse why;
             } else |_| {}
@@ -3568,10 +3565,10 @@ const ListingFetch = union(enum) { background: *render_region_mod.RenderRegion, 
 /// After a key grant (OpenRouter) stored a key: what the provider said about
 /// it, an account without credits, the key a previous sign-in left behind,
 /// and a variable that is read before the stored key.
-fn printKeyGrantSignedIn(app: *app_mod.App, provider: sign_in.Provider, previous: ?[]const u8, fetch: ListingFetch) void {
+fn printKeyGrantSignedIn(auth: session_auth.Session, allocator: std.mem.Allocator, provider: sign_in.Provider, previous: ?[]const u8, fetch: ListingFetch) void {
     const th = session_theme.theme;
     const grant = provider.key_grant orelse return;
-    var after = sign_in.read(app.allocator);
+    var after = sign_in.read(allocator);
     defer if (after) |*value| value.deinit();
     const stored: ?sign_in.StoredKey = if (after) |*value| (if (value.status.find(provider.id)) |found| found.key else null) else null;
     const meta: sign_in.StoredKey = stored orelse .{};
@@ -3585,29 +3582,30 @@ fn printKeyGrantSignedIn(app: *app_mod.App, provider: sign_in.Provider, previous
     var notes: std.Io.Writer = .fixed(&notes_buf);
     sign_in.writeAfterSignIn(&notes, provider.label, grant.origin, meta, previous, if (stored != null) meta.manage_url else null) catch {};
     if (notes.buffered().len > 0) cmd_output.print("{s}{s}{s}", .{ th.warn, notes.buffered(), th.reset });
-    var notice_buf: [std.fs.max_path_bytes + 256]u8 = undefined;
-    if (providers_cli.storedKeyShadowNotice(app.allocator, provider.id, app.keyOverrides(), &notice_buf)) |notice| {
-        cmd_output.print("{s}{s}{s}\n", .{ th.warn, notice, th.reset });
+    printKeyOverride(auth, allocator, provider.id);
+    if (fetch == .background) {
+        fetch.background.ui.pending_overlay = .{ .after_login = if (meta.free_tier orelse false) .free else .all };
     }
-    // The account's own models, so /model lists them.
-    switch (fetch) {
-        .background => |region| {
-            region.ui.pending_overlay = .{ .after_login = if (meta.free_tier orelse false) .free else .all };
-            app.startOpenRouterRefresh(true) catch |err| {
-                @import("metacodes-base").util.log.debug("catalog", "OpenRouter listing not fetched in the background ({s}); fetching now", .{@errorName(err)});
-                fetchListingNow(app, provider.label);
-            };
-        },
-        .now => fetchListingNow(app, provider.label),
+    auth.refresh_listing(auth.ctx, .{
+        .background = fetch == .background,
+        .label = provider.label,
+        .downloading = downloadingListing,
+    }) catch |err| {
+        cmd_output.print("{s}{s}'s model list did not refresh ({s}); /providers refresh retries{s}\n", .{ th.warn, provider.label, @errorName(err), th.reset });
+    };
+}
+
+fn printKeyOverride(auth: session_auth.Session, allocator: std.mem.Allocator, id: []const u8) void {
+    const th = session_theme.theme;
+    var notice_buf: [std.fs.max_path_bytes + 256]u8 = undefined;
+    if (providers_cli.storedKeyShadowNotice(allocator, id, auth.key_overrides, &notice_buf)) |notice| {
+        cmd_output.print("{s}{s}{s}\n", .{ th.warn, notice, th.reset });
     }
 }
 
-fn fetchListingNow(app: *app_mod.App, label: []const u8) void {
+fn downloadingListing(label: []const u8) void {
     const th = session_theme.theme;
     cmd_output.print("{s}Downloading the models your {s} account can use…{s}\n", .{ th.dim, label, th.reset });
-    _ = app.refreshOpenRouterListing() catch |err| {
-        cmd_output.print("{s}{s}'s model list did not refresh ({s}); /providers refresh retries{s}\n", .{ th.warn, label, @errorName(err), th.reset });
-    };
 }
 
 /// Offer one provider in `/login`'s list. The one `/login <id>` named is
@@ -3630,14 +3628,14 @@ fn offerLogin(dialog: *dialogs.LoginDialog, start_at: *?usize, is_named: bool, c
 /// stored `/model` default (which would outrank the sign-in at the next
 /// start). The session then moves onto it. Esc at any step stores and
 /// changes nothing.
-fn handleMetaskSignIn(app: *app_mod.App, panes: DialogHost, open_browser: bool, device_code: bool, over_ssh: bool) !void {
+fn handleMetaskSignIn(auth: session_auth.Session, panes: DialogHost, open_browser: bool, device_code: bool, over_ssh: bool) !void {
     const th = session_theme.theme;
-    var dialog = dialogs.MetaskSignInDialog.init(app.allocator);
+    var dialog = dialogs.MetaskSignInDialog.init(panes.allocator);
     defer dialog.deinit();
     dialog.term_rows = terminalRows();
     var others: std.ArrayList(u8) = .empty;
-    defer others.deinit(app.allocator);
-    var signed = sign_in.read(app.allocator);
+    defer others.deinit(panes.allocator);
+    var signed = sign_in.read(panes.allocator);
     defer if (signed) |*value| value.deinit();
     if (signed) |value| {
         // The providers `/login <provider>` signs in to: a key page, or a
@@ -3645,8 +3643,8 @@ fn handleMetaskSignIn(app: *app_mod.App, panes: DialogHost, open_browser: bool, 
         for (value.status.providers) |provider| {
             if (provider.isMetask()) continue;
             if (!provider.offers("browser") and !provider.offers("api_key")) continue;
-            if (others.items.len > 0) others.appendSlice(app.allocator, ", ") catch break;
-            others.appendSlice(app.allocator, provider.id) catch break;
+            if (others.items.len > 0) others.appendSlice(panes.allocator, ", ") catch break;
+            others.appendSlice(panes.allocator, provider.id) catch break;
         }
     }
     dialog.others = others.items;
@@ -3663,7 +3661,7 @@ fn handleMetaskSignIn(app: *app_mod.App, panes: DialogHost, open_browser: bool, 
     const model = dialog.chosenModel() orelse return;
     const login = dialog.login orelse return;
 
-    var completed = login.complete(app.allocator, .{ .action = "store", .model = model, .effort = if (dialog.effort) |effort| effort.name() else null }) catch |err| {
+    var completed = login.complete(panes.allocator, .{ .action = "store", .model = model, .effort = if (dialog.effort) |effort| effort.name() else null }) catch |err| {
         cmd_output.print("{s}Login failed: {s}; the previous sign-in, model default, and this session are unchanged{s}\n", .{ th.danger, @errorName(err), th.reset });
         return;
     };
@@ -3679,13 +3677,13 @@ fn handleMetaskSignIn(app: *app_mod.App, panes: DialogHost, open_browser: bool, 
         cmd_output.print("{s}Login failed: {s}; the previous sign-in, model default, and this session are unchanged{s}\n", .{ th.danger, result.@"error" orelse completed.diagnostic, th.reset });
         return;
     }
-    app.bindMetaskSession(.{
+    auth.bind_metask(auth.ctx, .{
         .gateway = dialog.gateway,
         .model = model,
         .effort = dialog.effort,
         .models_json = dialog.models_json,
     }) catch |err| {
-        var rolled_back = login.completeJson(app.allocator, "{\"action\":\"rollback\"}") catch {
+        var rolled_back = login.completeJson(panes.allocator, "{\"action\":\"rollback\"}") catch {
             login.cancel();
             cmd_output.print("{s}Login failed: {s}; the previous sign-in could not be restored{s}\n", .{ th.danger, @errorName(err), th.reset });
             return;
@@ -3698,7 +3696,7 @@ fn handleMetaskSignIn(app: *app_mod.App, panes: DialogHost, open_browser: bool, 
         }
         return;
     };
-    var finished = login.completeJson(app.allocator, "{\"action\":\"finish\"}") catch |err| {
+    var finished = login.completeJson(panes.allocator, "{\"action\":\"finish\"}") catch |err| {
         cmd_output.print("{s}Login completion failed: {s}{s}\n", .{ th.danger, @errorName(err), th.reset });
         return;
     };
@@ -3709,12 +3707,12 @@ fn handleMetaskSignIn(app: *app_mod.App, panes: DialogHost, open_browser: bool, 
     }
     g_metask_sign_in_refused = false;
     const committed = finished.decode(Completed) catch Completed{};
-    if (committed.default_forgotten) app.adoptMetaskDefault();
+    const active_model = auth.finish_metask(auth.ctx, committed.default_forgotten);
     cmd_output.print("Signed in to Metask", .{});
     // Who signed in, when the server said (a second account is easy to pick
     // up from a browser already signed in).
     if (dialog.account) |name| cmd_output.print(" as {s}", .{name});
-    cmd_output.print(" · {s}", .{app.activeModel()});
+    cmd_output.print(" · {s}", .{active_model});
     if (dialog.effort) |effort| cmd_output.print(" · reasoning {s}", .{sign_in.effortLabel(dialog.chosenVocabulary(), effort)});
     cmd_output.print("\n", .{});
     // The session this sign-in replaced, revoked at Metask (#560).
@@ -3885,7 +3883,7 @@ fn printProviderLogout(provider_id: []const u8, path: []const u8, result: sdk.Au
 
 /// `/login` without a terminal to draw a dialog on: the named provider's
 /// sign-in, blocking, with its instructions on stderr.
-fn handleLogin(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
+fn handleLogin(auth: session_auth.Session, allocator: std.mem.Allocator, rest: []const u8) !void {
     const args = switch (parseLoginArgs(rest)) {
         .usage => return printLoginUsage(),
         .unknown => |arg| {
@@ -3913,7 +3911,7 @@ fn handleLogin(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
     }
     const device_code = options.method == .device_code;
     const method = if (provider.isMetask()) (if (options.client_id == null) dialogs.LoginDialog.Method.browser else null) else loginMethod(provider, options, true);
-    const chosen = method orelse return printCannotSignIn(app, provider, options);
+    const chosen = method orelse return printCannotSignIn(allocator, provider, options);
     if (chosen == .api_key) {
         // A pasted key needs a hidden prompt; without a dialog there is no
         // safe place to type one here.
@@ -3982,13 +3980,13 @@ fn handleLogin(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8
         return;
     }
     if (chosen == .key_grant) {
-        printKeyGrantSignedIn(app, provider, previous, .now);
+        printKeyGrantSignedIn(auth, allocator, provider, previous, .now);
     } else {
         cmd_output.print("Signed in to {s} · /model to choose a model\n", .{provider.id});
     }
     // A session on this provider sends what was just stored (#566).
-    _ = app.adoptProviderLogin(provider.id);
-    if (provider.isMetask() and app.adoptMetaskLogin() == .other_gateway) {
+    const stored: session_auth.Login = if (provider.isMetask()) .metask else .{ .provider = provider.id };
+    if (auth.signed_in(auth.ctx, stored) == .other_gateway) {
         cmd_output.print("{s}This session runs on another Metask gateway than the new sign-in: /model moves it onto the new one, or restart metacodes.{s}\n", .{ session_theme.theme.warn, session_theme.theme.reset });
     }
 }
