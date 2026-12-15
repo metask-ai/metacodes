@@ -11,8 +11,13 @@ pub const Source = struct {
 
 pub const Menu = struct {
     source: Source,
+    available: *const fn (*anyopaque) bool,
     ensure_keys: *const fn (*anyopaque) void,
     select_key: *const fn (*anyopaque, usize) anyerror!void,
+
+    pub fn isAvailable(self: Menu) bool {
+        return self.available(self.source.ctx);
+    }
 
     pub fn ensureKeys(self: Menu) void {
         self.ensure_keys(self.source.ctx);

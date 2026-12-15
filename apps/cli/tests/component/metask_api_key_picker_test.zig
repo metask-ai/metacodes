@@ -914,9 +914,10 @@ test "L2 Finding 2A: refused /model use does not apply staged effort or mutate a
 
     try app.setReasoningEffort(.high);
     app.persistLoginSelection();
+    var svc = cc.session_service.SessionService.init(app.sessionCommands());
     var pending = pickerEffort(app, 0, 1);
 
-    try cc.repl_loop.handleModel(app, allocator, "use nonexistent-model", &pending);
+    try cc.repl_loop.handleModel(app.modelRoutes(), &svc, allocator, "use nonexistent-model", &pending);
 
     try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
@@ -926,7 +927,7 @@ test "L2 Finding 2A: refused /model use does not apply staged effort or mutate a
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), stored.reasoning_effort);
 
     pending = pickerEffort(app, 1, 0);
-    try cc.repl_loop.handleModel(app, allocator, "use deepseek-v4-pro", &pending);
+    try cc.repl_loop.handleModel(app.modelRoutes(), &svc, allocator, "use deepseek-v4-pro", &pending);
     try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
     try std.testing.expectEqual(cc.repl_loop.ModelsPickerEffort.none, pending);
@@ -960,10 +961,11 @@ test "L2 Finding 2B: zero-choice /models pick keeps active effort intact when sw
 
     try app.setReasoningEffort(.high);
     app.persistLoginSelection();
+    var svc = cc.session_service.SessionService.init(app.sessionCommands());
     var pending = pickerEffort(app, 1, 0);
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
 
-    try cc.repl_loop.handleModel(app, allocator, "use nonexistent-model", &pending);
+    try cc.repl_loop.handleModel(app.modelRoutes(), &svc, allocator, "use nonexistent-model", &pending);
 
     try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
@@ -973,7 +975,7 @@ test "L2 Finding 2B: zero-choice /models pick keeps active effort intact when sw
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), stored.reasoning_effort);
 
     pending = pickerEffort(app, 1, 0);
-    try cc.repl_loop.handleModel(app, allocator, "use deepseek-v4-pro", &pending);
+    try cc.repl_loop.handleModel(app.modelRoutes(), &svc, allocator, "use deepseek-v4-pro", &pending);
     try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
     try std.testing.expectEqual(cc.repl_loop.ModelsPickerEffort.none, pending);
@@ -1005,11 +1007,12 @@ test "L2 Finding 2 stale flag: empty /model use consumes staged effort before re
 
     try app.setReasoningEffort(.high);
     app.persistLoginSelection();
+    var svc = cc.session_service.SessionService.init(app.sessionCommands());
     var pending = pickerEffort(app, 0, 1);
 
-    try cc.repl_loop.handleModel(app, allocator, "use ", &pending);
+    try cc.repl_loop.handleModel(app.modelRoutes(), &svc, allocator, "use ", &pending);
     try std.testing.expectEqual(cc.repl_loop.ModelsPickerEffort.none, pending);
-    try cc.repl_loop.handleModel(app, allocator, "use hy4-flash", &pending);
+    try cc.repl_loop.handleModel(app.modelRoutes(), &svc, allocator, "use hy4-flash", &pending);
 
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .high), app.config.reasoning_effort);
 }
@@ -1042,8 +1045,9 @@ test "L2 Finding 2 confirmed switch: staged effort pick and zero-choice clear ap
 
     try app.setReasoningEffort(.high);
     app.persistLoginSelection();
+    var svc = cc.session_service.SessionService.init(app.sessionCommands());
     var pending = pickerEffort(app, 0, 2);
-    try cc.repl_loop.handleModel(app, allocator, "use hy4-flash", &pending);
+    try cc.repl_loop.handleModel(app.modelRoutes(), &svc, allocator, "use hy4-flash", &pending);
     try std.testing.expectEqualStrings("hy4-flash", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .low), app.config.reasoning_effort);
     {
@@ -1054,7 +1058,7 @@ test "L2 Finding 2 confirmed switch: staged effort pick and zero-choice clear ap
     }
 
     pending = pickerEffort(app, 1, 0);
-    try cc.repl_loop.handleModel(app, allocator, "use mimo-v2.6-flash", &pending);
+    try cc.repl_loop.handleModel(app.modelRoutes(), &svc, allocator, "use mimo-v2.6-flash", &pending);
     try std.testing.expectEqualStrings("mimo-v2.6-flash", app.activeModel());
     try std.testing.expect(app.config.reasoning_effort == null);
     {
@@ -1068,7 +1072,7 @@ test "L2 Finding 2 confirmed switch: staged effort pick and zero-choice clear ap
         \\{"object":"list","data":[{"id":"proxy-only-model","max_input_tokens":200000,"max_tokens":32000,"capabilities":{"endpoints":{"messages":{"supported":true}},"reasoning":{"supported":true,"translated":true,"efforts":["low","high"],"disable":{"supported":true}}}}]}
     );
     pending = pickerEffort(app, 0, 2);
-    try cc.repl_loop.handleModel(app, allocator, "use proxy-only-model", &pending);
+    try cc.repl_loop.handleModel(app.modelRoutes(), &svc, allocator, "use proxy-only-model", &pending);
     try std.testing.expectEqualStrings("proxy-only-model", app.activeModel());
     try std.testing.expectEqual(@as(?core.types_mod.ReasoningEffort, .low), app.config.reasoning_effort);
     {
@@ -1084,7 +1088,7 @@ test "L2 Finding 2 confirmed switch: staged effort pick and zero-choice clear ap
     app.model_tiers_table = try core.model_tiers.parseTableFromConfig(app.allocator,
         \\{"model_tiers":{"anthropic":{"low":{"model":"high"},"high":{"model":"proxy-only-model"}}}}
     );
-    try cc.repl_loop.handleModel(app, allocator, "use low", &pending);
+    try cc.repl_loop.handleModel(app.modelRoutes(), &svc, allocator, "use low", &pending);
     try std.testing.expectEqualStrings("high", app.activeModel());
     var stored = try core.core_auth.loadDefault(allocator, case.root);
     defer stored.deinit(allocator);

@@ -112,6 +112,17 @@ switch. The billing name is a copy and the setup variable borrows the
 provider registry. A selector uses caller-supplied space for candidate IDs
 and reports the total even if only a prefix fits.
 
+For a text selection, resolve the tier once with the current route session.
+Try the offer selector first. Only a catalog miss can use the resolved
+session command. After either succeeds, call `finish_selection` once with
+the account menu's staged choice. It saves an explicit level or reset and
+returns the model, display label and output limit to print before the
+next route change. A standalone `/effort` reads the active provider and
+route levels with `reasoning` and uses the validated session command.
+At idle, `adopt` takes completed catalogs and starts a due Metask list
+refresh. While the picker is open, `poll` also checks account keys and
+reports which rows need redrawing.
+
 For a one-shot MCP check, the CLI passes an `app.mcp_probe.Request` to the
 product runtime. Adding a server selects its name, listing selects all
 servers, and `--no-check` skips the call. The runtime waits for the selected

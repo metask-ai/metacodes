@@ -7,6 +7,10 @@ pub const Session = struct {
     list: *const fn (*anyopaque, std.mem.Allocator) anyerror!offers.Snapshot,
     guide: *const fn (*anyopaque, std.mem.Allocator) Guide,
     current: *const fn (*anyopaque) Current,
+    resolve: *const fn (*anyopaque, []const u8) Target,
+    finish_selection: *const fn (*anyopaque, PickerEffort) anyerror!Selected,
+    reasoning: *const fn (*anyopaque) Reasoning,
+    adopt: *const fn (*anyopaque) void,
     poll: *const fn (*anyopaque, i64) Changes,
     progress: *const fn (*anyopaque, i64, Sample) ?offers.ListNote,
     retry: *const fn (*anyopaque, offers.Slug) anyerror!bool,
@@ -25,6 +29,11 @@ pub const Session = struct {
         return self.progress(self.ctx, now, sample);
     }
 };
+
+pub const Target = struct { model: []const u8, provider: []const u8 };
+pub const PickerEffort = union(enum) { none, clear, set: Effort };
+pub const Selected = struct { model: []const u8, effort_label: ?[]const u8, max_output: u32 };
+pub const Reasoning = struct { current: ?Effort, levels: ?std.EnumSet(Effort) };
 
 pub const Sample = enum { current, update };
 pub const Changes = struct { account: bool, offers: bool };
