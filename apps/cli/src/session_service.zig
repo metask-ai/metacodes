@@ -1,21 +1,5 @@
-//! SessionService（U2 S3）— session 状态 mutation 的**唯一中立入口**。
-//!
-//! 设计（doc/history/U2_SESSIONSERVICE_DESIGN.md）：
-//!   - **只收敛 mutation，不收敛渲染**。exec(verb,args)→CommandOutcome{kind,ok,data}；
-//!     kind 供 U4 派生 config-change 事件，data 是结构化载荷，**渲染归各 UI**（render(buf)
-//!     是共享格式化助手，消除 loop/web 消息重复）。
-//!   - **借 *App，不持 backend**（Linus 定）。所有方法只在 driver 线程调（TUI run 循环 /
-//!     web inbox popCommand 后）；App arena 非线程安全，绝不跨线程调。
-//!   - **是所有 config 轴 mutation 的唯一写侧**（choke point）。会话轴 mutation
-//!     (/resume /retry /goal) 显式排除，归 U5/U8（见 doc §1.5）。
-//!   - U4 在 mutation 方法里接 event_sink（本模块不含 emit，只把 kind/data 结构就位）。
-//!
-//! **message 所有权（Linus 定）**：不用共享 scratch buffer（U4 会跨线程 emit）。
-//!   CommandOutcome 只带 kind + data（值语义或借 App 稳定串，同步渲染安全）；render(buf)
-//!   写进 **caller 提供的 per-call buf**（非 SessionService 共享），各 UI 自渲染。
-
 const std = @import("std");
-const app_mod = @import("metacodes-runner").app_root;
+const commands = @import("metacodes-base").app.session_commands;
 const PermissionMode = @import("metacodes-base").util.permission_mode.PermissionMode;
 const ReasoningEffort = @import("metacodes-base").util.reasoning_effort.ReasoningEffort;
 const model_command = @import("repl/model_command.zig");
@@ -50,7 +34,7 @@ pub const CommandOutcome = struct {
         none,
         model: []const u8, // 新 model（借 app.activeModel()）
         mode: PermissionMode,
-        compact: app_mod.App.CompactResult,
+        compact: commands.CompactResult,
         dir: []const u8, // 新增目录
         theme: struct { variant: theme_mod.Variant, persisted: bool },
         err_name: []const u8, // 错误名（借 @errorName，静态）
@@ -80,10 +64,10 @@ pub const CommandOutcome = struct {
 };
 
 pub const SessionService = struct {
-    app: *app_mod.App,
+    config: commands.Commands,
 
-    pub fn init(app: *app_mod.App) SessionService {
-        return .{ .app = app };
+    pub fn init(config: commands.Commands) SessionService {
+        return .{ .config = config };
     }
 
     /// 分派一条命令。verb=已去 `/` 的动词，args=其余（已 trim）。alloc 供需要临时分配的命令
@@ -126,63 +110,30 @@ pub const SessionService = struct {
     /// `/model <id>`: switch the session's model and save it as the login's
     /// selected model, so the next session starts on it.
     pub fn setModel(self: *SessionService, alloc: std.mem.Allocator, model_id: []const u8) CommandOutcome {
-        return self.setResolvedModel(alloc, model_command.resolveTier(self.app.activeModelTiers(), model_id)) catch |err| modelRefusal(err);
+        return self.selectModel(alloc, model_id, .command) catch |err| modelRefusal(err);
     }
 
-    pub fn setResolvedModel(self: *SessionService, alloc: std.mem.Allocator, resolved: []const u8) ModelError!CommandOutcome {
-        try self.checkModel(alloc, resolved);
-        const model_changed = !std.mem.eql(u8, resolved, self.app.activeModel());
-        self.app.switchModel(resolved) catch |e| {
-            return .{ .kind = .err, .ok = false, .data = .{ .err_name = @errorName(e) } };
-        };
-        if (model_changed) self.app.clearReasoningEffort();
-        self.app.persistLoginSelection();
-        return .{ .kind = .model_changed, .ok = true, .data = .{ .model = self.app.activeModel() } };
+    pub fn setResolvedModel(self: *SessionService, alloc: std.mem.Allocator, resolved: []const u8) commands.ModelError!CommandOutcome {
+        return self.selectModel(alloc, resolved, .resolved_command);
     }
 
-    /// The `model` field of a web/daemon message: the same resolution and
-    /// provider guard as `setModel`, but for this session only. It never writes
-    /// the login's saved selection — a model a control plane picks for one
-    /// message must not become the user's default for every later session.
-    ///
-    /// A model that is already active is not switched again (no system prompt
-    /// rebuild, the usage anchor is kept); `config_changed{model}` is still
-    /// emitted so whoever sent the message can see what the turn runs on.
-    /// On a refusal or a failed switch nothing has changed.
     pub fn setTurnModel(self: *SessionService, alloc: std.mem.Allocator, model_id: []const u8) CommandOutcome {
-        const resolved = model_command.resolveTier(self.app.activeModelTiers(), model_id);
-        self.checkModel(alloc, resolved) catch |err| return modelRefusal(err);
-        if (std.mem.eql(u8, resolved, self.app.activeModel())) {
-            self.app.announceModel();
-        } else {
-            self.app.switchModel(resolved) catch |e| {
-                return .{ .kind = .err, .ok = false, .data = .{ .err_name = @errorName(e) } };
-            };
-            self.app.clearReasoningEffort();
-        }
-        return .{ .kind = .model_changed, .ok = true, .data = .{ .model = self.app.activeModel() } };
+        return self.selectModel(alloc, model_id, .message) catch |err| modelRefusal(err);
     }
 
-    const ModelError = error{ OutOfMemory, ModelUnavailable };
+    fn selectModel(self: *SessionService, alloc: std.mem.Allocator, id: []const u8, source: commands.ModelSource) commands.ModelError!CommandOutcome {
+        return switch (try self.config.select_model(self.config.ctx, alloc, id, source)) {
+            .selected => |model| .{ .kind = .model_changed, .ok = true, .data = .{ .model = model } },
+            .failed => |name| .{ .kind = .err, .ok = false, .data = .{ .err_name = name } },
+        };
+    }
 
-    fn modelRefusal(err: ModelError) CommandOutcome {
+    fn modelRefusal(err: commands.ModelError) CommandOutcome {
         const reason = switch (err) {
             error.OutOfMemory => "model catalog unavailable",
             error.ModelUnavailable => model_command.unavailable_reason,
         };
         return .{ .kind = .err, .ok = false, .data = .{ .text = reason } };
-    }
-
-    fn checkModel(self: *SessionService, alloc: std.mem.Allocator, model: []const u8) ModelError!void {
-        const provider: @import("agentcore-sdk").ProviderKind = switch (self.app.config.provider_kind) {
-            .anthropic => .anthropic,
-            .openai => .openai,
-            .gemini => .gemini,
-            .bedrock => .bedrock,
-        };
-        const candidates = try model_command.collectCandidates(alloc, provider, self.app.api_client.catalog.entries.items);
-        defer alloc.free(candidates);
-        if (!model_command.canUseInCurrentProvider(provider, candidates, model)) return error.ModelUnavailable;
     }
 
     /// `/mode <name>`:按名设权限模式(U11 新增;TUI 此前只有 Shift+Tab 轮换,web 只有
@@ -195,7 +146,7 @@ pub const SessionService = struct {
     }
 
     pub fn showPermMode(self: *SessionService) CommandOutcome {
-        return .{ .kind = .noop, .ok = true, .data = .{ .mode = self.app.permMode() } };
+        return .{ .kind = .noop, .ok = true, .data = .{ .mode = self.config.current_mode(self.config.ctx) } };
     }
 
     /// The refusal for a mode the settings disable (`disableBypassPermissionsMode`,
@@ -204,51 +155,53 @@ pub const SessionService = struct {
     /// `setPermMode`, which asks this first; the web/daemon message asks it before
     /// applying anything else (web/session.zig startAbiSubmission).
     pub fn checkPermMode(self: *SessionService, mode: PermissionMode) ?CommandOutcome {
-        const reason = self.app.permissionModeRefusal(mode) orelse return null;
+        const reason = self.config.mode_refusal(self.config.ctx, mode) orelse return null;
         return .{ .kind = .err, .ok = false, .data = .{ .text = reason } };
     }
 
     /// Set the permission mode; a mode the settings disable is refused and
     /// nothing changes (no config_changed).
     pub fn setPermMode(self: *SessionService, mode: PermissionMode) CommandOutcome {
-        if (self.checkPermMode(mode)) |refusal| return refusal;
-        self.app.setPermMode(mode);
-        return .{ .kind = .mode_changed, .ok = true, .data = .{ .mode = self.app.permMode() } };
+        return switch (self.config.set_mode(self.config.ctx, mode)) {
+            .applied => |current| .{ .kind = .mode_changed, .ok = true, .data = .{ .mode = current } },
+            .refused => |reason| .{ .kind = .err, .ok = false, .data = .{ .text = reason } },
+        };
     }
 
     pub fn compact(self: *SessionService) CommandOutcome {
-        const r = self.app.compactWindow(self.app.manualCompactThreshold());
+        const r = self.config.compact(self.config.ctx);
         return .{ .kind = .compacted, .ok = true, .data = .{ .compact = r } };
     }
 
     pub fn addDirectory(self: *SessionService, dir: []const u8) CommandOutcome {
-        self.app.addDirectory(dir) catch |e| {
+        self.config.add_directory(self.config.ctx, dir) catch |e| {
             return .{ .kind = .err, .ok = false, .data = .{ .err_name = @errorName(e) } };
         };
         return .{ .kind = .dirs_changed, .ok = true, .data = .{ .dir = dir } };
     }
 
     pub fn clearReasoningEffort(self: *SessionService) CommandOutcome {
-        self.app.clearReasoningEffort();
-        return .{ .kind = .reasoning_changed, .ok = true, .data = .{ .text = "default" } };
+        return self.applyEffort(null);
     }
 
     pub fn setReasoningEffort(self: *SessionService, effort: ReasoningEffort) CommandOutcome {
-        if (self.app.routeReasoningLevels()) |levels| {
-            if (levels.count() == 0) return .{ .kind = .err, .ok = false, .data = .{ .text = "the current model takes no reasoning level to choose" } };
-            if (!levels.contains(effort)) return .{ .kind = .err, .ok = false, .data = .{ .text = "the current model does not take this reasoning level" } };
-        }
-        self.app.setReasoningEffort(effort) catch |e| {
-            return .{ .kind = .err, .ok = false, .data = .{ .err_name = @errorName(e) } };
+        return self.applyEffort(effort);
+    }
+
+    fn applyEffort(self: *SessionService, effort: ?ReasoningEffort) CommandOutcome {
+        self.config.set_effort(self.config.ctx, effort) catch |err| switch (err) {
+            error.NoReasoningLevels => return .{ .kind = .err, .ok = false, .data = .{ .text = "the current model takes no reasoning level to choose" } },
+            error.UnsupportedReasoningLevel => return .{ .kind = .err, .ok = false, .data = .{ .text = "the current model does not take this reasoning level" } },
+            else => return .{ .kind = .err, .ok = false, .data = .{ .err_name = @errorName(err) } },
         };
-        return .{ .kind = .reasoning_changed, .ok = true, .data = .{ .text = effort.name() } };
+        return .{ .kind = .reasoning_changed, .ok = true, .data = .{ .text = if (effort) |level| level.name() else "default" } };
     }
 
     pub fn setTheme(self: *SessionService, variant_name: []const u8) CommandOutcome {
         const variant = theme_mod.parseVariant(variant_name) orelse {
             return .{ .kind = .err, .ok = false, .data = .{ .text = "unknown theme (try: auto, dark, light, mono)" } };
         };
-        const persisted = session_theme.set(variant, self.app.stateRoot()) catch |e| {
+        const persisted = session_theme.set(variant, self.config.state_root(self.config.ctx)) catch |e| {
             // theme 已切，仅持久化失败 → 仍算 changed，但 ok=false 带错误
             return .{ .kind = .theme_changed, .ok = false, .data = .{ .err_name = @errorName(e) } };
         };
@@ -385,55 +338,13 @@ pub fn configOutcome(svc: *SessionService, alloc: std.mem.Allocator, intent: ses
 const testing = std.testing;
 
 test "SessionService.exec: 未知动词 → unhandled(caller 兜底)" {
-    var app: app_mod.App = undefined;
-    var svc = SessionService.init(&app);
+    var svc = SessionService.init(undefined);
     const o = svc.exec(testing.allocator, "doctor", "");
     try testing.expectEqual(CommandOutcome.Kind.unhandled, o.kind);
 }
 
-test "SessionService: compact → compacted + 结构化 data + render" {
-    const a = testing.allocator;
-    var app: app_mod.App = undefined;
-    app.conversation = .init(a);
-    defer app.conversation.deinit();
-    app.api_client.model = "test-model";
-    app.api_client.model_context = null;
-    app.api_client.host_capabilities = .{};
-    app.api_client.catalog = .init(a);
-    defer app.api_client.catalog.deinit();
-    var svc = SessionService.init(&app);
-    const o = svc.exec(testing.allocator, "compact", "");
-    try testing.expectEqual(CommandOutcome.Kind.compacted, o.kind);
-    try testing.expectEqual(@as(usize, 0), o.data.compact.dropped); // 空对话
-    var buf: [80]u8 = undefined;
-    try testing.expectEqualStrings("compacted 0 messages (0 → 0 active)", o.render(&buf));
-}
-
-test "SessionService: compact acts past half of the model's input window" {
-    const a = testing.allocator;
-    var app: app_mod.App = undefined;
-    app.conversation = .init(a);
-    defer app.conversation.deinit();
-    app.api_client.model = "small-window";
-    app.api_client.model_context = null;
-    app.api_client.host_capabilities = .{};
-    app.api_client.catalog = .init(a);
-    defer app.api_client.catalog.deinit();
-    for (0..6) |i| try app.conversation.appendText(if (i % 2 == 0) .user else .assistant, "a message long enough to count");
-    var svc = SessionService.init(&app);
-    const kept = svc.exec(a, "compact", "").data.compact;
-    try testing.expectEqual(@as(usize, 100_000), kept.threshold);
-    try testing.expectEqual(@as(usize, 0), kept.dropped);
-    try app.api_client.catalog.entries.append(a, .{ .model_id = try a.dupe(u8, "small-window"), .max_tokens = null, .max_input_tokens = 40 });
-    const dropped = svc.exec(a, "compact", "").data.compact;
-    try testing.expectEqual(@as(usize, 20), dropped.threshold);
-    try testing.expect(dropped.context_tokens > dropped.threshold);
-    try testing.expectEqual(@as(usize, 3), dropped.dropped);
-}
-
 test "SessionService: add-dir 无参 → noop + usage 提示" {
-    var app: app_mod.App = undefined;
-    var svc = SessionService.init(&app);
+    var svc = SessionService.init(undefined);
     const o = svc.exec(testing.allocator, "add-dir", "");
     try testing.expectEqual(CommandOutcome.Kind.noop, o.kind);
     try testing.expect(!o.ok);
@@ -450,8 +361,7 @@ test "CommandOutcome: a reported mode is worded apart from a changed one (#1073)
 }
 
 test "U11: 无参动词带参 → err(不静默吞参执行)" {
-    var app: app_mod.App = undefined;
-    var svc = SessionService.init(&app);
+    var svc = SessionService.init(undefined);
     const d = configOutcome(&svc, testing.allocator, session_intent.parse("/compact now"));
     try testing.expectEqual(CommandOutcome.Kind.err, d.kind);
     const d2 = configOutcome(&svc, testing.allocator, session_intent.parse("/retry please"));
@@ -459,8 +369,7 @@ test "U11: 无参动词带参 → err(不静默吞参执行)" {
 }
 
 test "SessionService: model 无参 → unhandled(列候选归 caller)" {
-    var app: app_mod.App = undefined;
-    var svc = SessionService.init(&app);
+    var svc = SessionService.init(undefined);
     const o = svc.exec(testing.allocator, "model", "");
     try testing.expectEqual(CommandOutcome.Kind.unhandled, o.kind);
 }

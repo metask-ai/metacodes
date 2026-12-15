@@ -8,6 +8,7 @@ pub const app = struct {
     pub const presets = @import("app/presets.zig");
     pub const route_state = @import("app/route_state.zig");
     pub const route_strings = @import("app/route_strings.zig");
+    pub const session_commands = @import("app/session_commands.zig");
     pub const sign_out = @import("app/sign_out.zig");
     pub const startup_order = @import("app/startup_order.zig");
     pub const state_env = @import("app/state_env.zig");

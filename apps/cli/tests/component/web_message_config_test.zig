@@ -922,7 +922,7 @@ test "L2 web ABI controls: added directories authorize writes and snapshots keep
     try fx.setup(&.{ write_sse, TEXT_SSE });
     defer fx.deinit();
     try fx.app.addDirectory(initial);
-    var svc = cc.session_service.SessionService.init(fx.app);
+    var svc = cc.session_service.SessionService.init(fx.app.sessionCommands());
     try std.testing.expect(svc.setPermModeNamed("accept-edits").ok);
 
     var web = WebRun{ .app = fx.app, .port = try freePort() };
@@ -1312,7 +1312,7 @@ test "parity: /vim is no verb, so web/daemon answer it as unsupported and nothin
     try session.refresh();
     const messages_before = session.message_count;
     const cursor = wb.journal.count();
-    var svc = cc.session_service.SessionService.init(fx.app);
+    var svc = cc.session_service.SessionService.init(fx.app.sessionCommands());
     const outcome = cc.session_service.configOutcome(&svc, fx.arena.allocator(), intent);
     try std.testing.expectEqual(cc.session_service.CommandOutcome.Kind.unhandled, outcome.kind);
     var batch: cc.web_session.CommandBatch = .{};
@@ -2333,7 +2333,7 @@ test "L2 web ABI commands: pending command ends a background wait normally and l
     var fx: AppFixture = undefined;
     try fx.setup(&.{ BACKGROUND_SHELL_SSE, TEXT_SSE, TEXT_SSE });
     defer fx.deinit();
-    var svc = cc.session_service.SessionService.init(fx.app);
+    var svc = cc.session_service.SessionService.init(fx.app.sessionCommands());
     try std.testing.expect(svc.setPermModeNamed("bypassPermissions").ok);
     fx.mock.gateResponseAt(1);
     var daemon: DaemonHost = undefined;

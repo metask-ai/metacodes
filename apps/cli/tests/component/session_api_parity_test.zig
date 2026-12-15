@@ -142,7 +142,7 @@ test "parity: web/daemon 对终端命令 /status 回答 unsupported,不当作 Sk
         const intent = session_intent.parse(line);
         try std.testing.expect(intent == .command);
         try std.testing.expectEqual(session_intent.VerbClass.local, intent.command.class);
-        var svc = session_service.SessionService.init(fx.app);
+        var svc = session_service.SessionService.init(fx.app.sessionCommands());
         try std.testing.expectEqual(session_service.CommandOutcome.Kind.unhandled, session_service.configOutcome(&svc, fx.arena.allocator(), session_intent.parse(line)).kind);
         const cursor = journal.count();
         cc.web_session.execConfigCommand(fx.app, &wb, line, intent);
@@ -157,12 +157,52 @@ test "parity: web/daemon 对终端命令 /status 回答 unsupported,不当作 Sk
     }
 }
 
+test "SessionService: compact → compacted + 结构化 data + render" {
+    const a = std.testing.allocator;
+    var app: cc.app_module.App = undefined;
+    app.conversation = .init(a);
+    defer app.conversation.deinit();
+    app.api_client.model = "test-model";
+    app.api_client.model_context = null;
+    app.api_client.host_capabilities = .{};
+    app.api_client.catalog = .init(a);
+    defer app.api_client.catalog.deinit();
+    var svc = session_service.SessionService.init(app.sessionCommands());
+    const o = svc.exec(std.testing.allocator, "compact", "");
+    try std.testing.expectEqual(session_service.CommandOutcome.Kind.compacted, o.kind);
+    try std.testing.expectEqual(@as(usize, 0), o.data.compact.dropped); // 空对话
+    var buf: [80]u8 = undefined;
+    try std.testing.expectEqualStrings("compacted 0 messages (0 → 0 active)", o.render(&buf));
+}
+
+test "SessionService: compact acts past half of the model's input window" {
+    const a = std.testing.allocator;
+    var app: cc.app_module.App = undefined;
+    app.conversation = .init(a);
+    defer app.conversation.deinit();
+    app.api_client.model = "small-window";
+    app.api_client.model_context = null;
+    app.api_client.host_capabilities = .{};
+    app.api_client.catalog = .init(a);
+    defer app.api_client.catalog.deinit();
+    for (0..6) |i| try app.conversation.appendText(if (i % 2 == 0) .user else .assistant, "a message long enough to count");
+    var svc = session_service.SessionService.init(app.sessionCommands());
+    const kept = svc.exec(a, "compact", "").data.compact;
+    try std.testing.expectEqual(@as(usize, 100_000), kept.threshold);
+    try std.testing.expectEqual(@as(usize, 0), kept.dropped);
+    try app.api_client.catalog.entries.append(a, .{ .model_id = try a.dupe(u8, "small-window"), .max_tokens = null, .max_input_tokens = 40 });
+    const dropped = svc.exec(a, "compact", "").data.compact;
+    try std.testing.expectEqual(@as(usize, 20), dropped.threshold);
+    try std.testing.expect(dropped.context_tokens > dropped.threshold);
+    try std.testing.expectEqual(@as(usize, 3), dropped.dropped);
+}
+
 test "U11 parity: execLine 在真 App 上的 config mutation 语义(mode/compact)" {
     var fx: AppFixture = undefined;
     try fx.setup();
     defer fx.deinit();
     const app = fx.app;
-    var svc = session_service.SessionService.init(app);
+    var svc = session_service.SessionService.init(app.sessionCommands());
     const alloc = fx.arena.allocator();
 
     // /mode <name>(web/daemon 的字面路径;TUI /mode 同一调用)。
@@ -196,7 +236,7 @@ test "parity: /add-dir refuses a missing path and a file and keeps the settings;
     try fx.setup();
     defer fx.deinit();
     const app = fx.app;
-    var svc = session_service.SessionService.init(app);
+    var svc = session_service.SessionService.init(app.sessionCommands());
     const alloc = fx.arena.allocator();
     var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try fx.tmp.dir.realPath(std.testing.io, &root_buffer)];
@@ -232,7 +272,7 @@ test "parity: /add-dir reads a leading ~ as the home directory (#1073)" {
     try fx.setup();
     defer fx.deinit();
     const app = fx.app;
-    var svc = session_service.SessionService.init(app);
+    var svc = session_service.SessionService.init(app.sessionCommands());
     const alloc = fx.arena.allocator();
     var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const root = root_buffer[0..try fx.tmp.dir.realPath(std.testing.io, &root_buffer)];
@@ -256,7 +296,7 @@ test "parity: a bare /mode reports the mode in force, changes nothing and is wor
     try fx.setup();
     defer fx.deinit();
     const app = fx.app;
-    var svc = session_service.SessionService.init(app);
+    var svc = session_service.SessionService.init(app.sessionCommands());
     const alloc = fx.arena.allocator();
     var buf: [128]u8 = undefined;
     const Mode = core.types_mod.PermissionMode;
@@ -458,7 +498,7 @@ test "U11: /mode 命名设置(含连字符归一)与非法名" {
     var app: cc.app_module.App = undefined;
     app.config = core.types_mod.Config{};
     app.permission_ctx = @import("metacodes-internal").permission_root.createContext(.default, std.testing.allocator);
-    var svc = session_service.SessionService.init(&app);
+    var svc = session_service.SessionService.init(app.sessionCommands());
 
     const o1 = svc.exec(std.testing.allocator, "mode", "dont-ask");
     try std.testing.expectEqual(session_service.CommandOutcome.Kind.mode_changed, o1.kind);

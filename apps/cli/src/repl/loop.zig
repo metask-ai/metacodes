@@ -169,7 +169,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
 
     // U11(issue #3):config/会话 mutation 统一走 SessionService(web/daemon 同一命令面);
     // 渲染仍留 TUI。借 *App、不持 backend,方法只在本(driver)线程调。
-    var svc = session_service.SessionService.init(app);
+    var svc = session_service.SessionService.init(app.sessionCommands());
     var history = history_mod.History.init(allocator);
     defer history.deinit();
 
@@ -2963,7 +2963,7 @@ fn handleEffort(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
         return;
     }
     if (std.ascii.eqlIgnoreCase(rest, "default")) {
-        var svc = session_service.SessionService.init(app);
+        var svc = session_service.SessionService.init(app.sessionCommands());
         _ = svc.clearReasoningEffort();
         cmd_output.print("reasoning effort set to default\n", .{});
         return;
@@ -2974,7 +2974,7 @@ fn handleEffort(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u
         return;
     };
     // U11:设置经 service,渲染留此。
-    var svc = session_service.SessionService.init(app);
+    var svc = session_service.SessionService.init(app.sessionCommands());
     const o = svc.setReasoningEffort(effort);
     if (!o.ok) {
         const why = switch (o.data) {
@@ -3028,7 +3028,7 @@ pub fn handleModel(app: *app_mod.App, allocator: std.mem.Allocator, rest: []cons
                 cmd_output.print("usage: /model use <model-id>\n", .{});
                 return;
             }
-            const resolved = model_command.resolveTier(app.activeModelTiers(), target_raw);
+            const resolved = @import("metacodes-base").app.session_models.resolveTier(app.activeModelTiers(), target_raw);
             // issue #16: the offer catalog answers first. It knows routes the
             // legacy path cannot express — another vendor, another protocol,
             // another region — and it refuses to guess between them.
@@ -4193,10 +4193,10 @@ fn switchModel(
     model: []const u8,
     pending_effort: ModelsPickerEffort,
 ) !bool {
-    var svc = session_service.SessionService.init(app);
+    var svc = session_service.SessionService.init(app.sessionCommands());
     const o = svc.setResolvedModel(allocator, model) catch |err| {
         if (err == error.OutOfMemory) return err;
-        if (model_command.providerForModel(model)) |p| {
+        if (@import("metacodes-base").app.session_models.providerForModel(model)) |p| {
             cmd_output.print(
                 "\x1b[31mrefused: {s} belongs to provider {s}, but this session is {s}\x1b[0m\n",
                 .{ model, @tagName(p), @tagName(app.config.provider_kind) },
@@ -5205,7 +5205,7 @@ fn handleTheme(app: *app_mod.App, rest: []const u8) void {
         return;
     }
     // U11:解析+设置经 SessionService.setTheme(canonical),渲染留此。
-    var svc = session_service.SessionService.init(app);
+    var svc = session_service.SessionService.init(app.sessionCommands());
     const o = svc.setTheme(rest);
     if (o.kind == .err) {
         cmd_output.print("Unknown theme '{s}'. Available: auto, dark, light, mono\n", .{rest});

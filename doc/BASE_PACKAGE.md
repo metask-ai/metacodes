@@ -73,6 +73,13 @@ At startup, `app.invocation.commandName` accepts a launcher name only if the
 script points to this executable. Otherwise it uses a valid command from
 `argv[0]` or the default command. The result borrows its input or is static.
 
+The CLI passes a borrowed `app.session_commands.Commands` to its session
+command handler. Use it on the session driver thread while the product
+runtime owns the session. Consume the selected model name before the next
+change. A model supplied in a message changes only the active session.
+A model command saves the selection. Both use `app.session_models` for
+tier names and provider checks against the current catalogue.
+
 The CLI and the product runtime use `app.skill_sources.defaultSources` to
 list skill directories and their priorities. The caller supplies absolute
 paths and owns the arena. The function does no filesystem discovery. The

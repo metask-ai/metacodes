@@ -5,16 +5,11 @@
 
 const std = @import("std");
 const model_name = @import("metacodes-base").api.model_name;
-const ProviderKind = @import("agentcore-sdk").ProviderKind;
+const models = @import("metacodes-base").app.session_models;
 
 pub const Capability = enum { web_search, server_tool, extended_thinking, prompt_cache, structured_output };
 
 pub const unavailable_reason = "model not available for current provider";
-
-pub const Candidate = struct {
-    id: []const u8,
-    provider: ProviderKind,
-};
 
 pub const Query = union(enum) {
     help,
@@ -38,54 +33,8 @@ fn takeWord(rest: []const u8, word: []const u8) ?[]const u8 {
     return std.mem.trim(u8, rest[word.len + 1 ..], " \t\r\n");
 }
 
-pub fn providerForModel(model: []const u8) ?ProviderKind {
-    if (model_name.startsWithIgnoreCase(model, "claude-")) return .anthropic;
-    if (model_name.startsWithIgnoreCase(model, "gpt") or model_name.startsWithIgnoreCase(model, "o1") or model_name.startsWithIgnoreCase(model, "o3")) return .openai;
-    if (model_name.startsWithIgnoreCase(model, "gemini")) return .gemini;
-    return null;
-}
-
-pub fn resolveTier(tiers: anytype, requested: []const u8) []const u8 {
-    const trimmed = std.mem.trim(u8, requested, " \t");
-    const table = tiers orelse return trimmed;
-    const spec = if (namesTier(trimmed, "low", "haiku"))
-        &table.low
-    else if (namesTier(trimmed, "mid", "sonnet"))
-        &table.mid
-    else if (namesTier(trimmed, "high", "opus"))
-        &table.high
-    else
-        return trimmed;
-    return spec.model orelse trimmed;
-}
-
-fn namesTier(name: []const u8, tier: []const u8, alias: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(name, tier) or std.ascii.eqlIgnoreCase(name, alias);
-}
-
 pub fn looksLikeModelId(model: []const u8) bool {
-    return providerForModel(model) != null or std.mem.indexOfScalar(u8, model, '-') != null;
-}
-
-pub fn collectCandidates(
-    allocator: std.mem.Allocator,
-    current_provider: ProviderKind,
-    catalog_entries: anytype,
-) ![]Candidate {
-    var out: std.ArrayList(Candidate) = .empty;
-    errdefer out.deinit(allocator);
-
-    for (catalog_entries) |e| {
-        try appendIfMissing(allocator, &out, .{ .id = e.model_id, .provider = current_provider });
-    }
-    return try out.toOwnedSlice(allocator);
-}
-
-fn appendIfMissing(allocator: std.mem.Allocator, out: *std.ArrayList(Candidate), c: Candidate) !void {
-    for (out.items) |existing| {
-        if (std.mem.eql(u8, existing.id, c.id)) return;
-    }
-    try out.append(allocator, c);
+    return models.providerForModel(model) != null or std.mem.indexOfScalar(u8, model, '-') != null;
 }
 
 pub fn groupForModel(model: []const u8) []const u8 {
@@ -117,20 +66,6 @@ fn clientSupports(client: anytype, model: []const u8, cap: Capability) bool {
     };
 }
 
-pub fn isKnownCandidate(candidates: []const Candidate, model: []const u8) bool {
-    for (candidates) |c| {
-        if (model_name.eqlIgnoreCase(c.id, model)) return true;
-    }
-    return false;
-}
-
-pub fn canUseInCurrentProvider(current_provider: ProviderKind, candidates: []const Candidate, model: []const u8) bool {
-    for (candidates) |c| {
-        if (model_name.eqlIgnoreCase(c.id, model)) return c.provider == current_provider;
-    }
-    return providerForModel(model) == current_provider;
-}
-
 test "parseQuery takes help and a model to use, and no list, group or capability selector" {
     try std.testing.expect(parseQuery("") == .help);
     try std.testing.expect(parseQuery("help") == .help);
@@ -150,31 +85,31 @@ test "collectCandidates lists each server catalog model once and nothing else, a
         .{ .model_id = "claude-sonnet-4-20250514", .max_tokens = 32_000, .max_input_tokens = null },
         .{ .model_id = "claude-sonnet-4-20250514", .max_tokens = 32_000, .max_input_tokens = null },
     };
-    const list = try collectCandidates(std.testing.allocator, .anthropic, &entries);
+    const list = try models.collectCandidates(std.testing.allocator, .anthropic, &entries);
     defer std.testing.allocator.free(list);
     try std.testing.expectEqual(@as(usize, 2), list.len);
-    try std.testing.expect(isKnownCandidate(list, "claude-custom-1"));
-    try std.testing.expect(isKnownCandidate(list, "claude-sonnet-4-20250514"));
-    try std.testing.expect(!isKnownCandidate(list, "claude-opus-4-6"));
-    try std.testing.expect(canUseInCurrentProvider(.anthropic, list, "claude-custom-1"));
-    try std.testing.expect(canUseInCurrentProvider(.anthropic, list, "claude-opus-4-6"));
-    try std.testing.expect(!canUseInCurrentProvider(.anthropic, list, "gpt-4o"));
+    try std.testing.expect(models.isKnownCandidate(list, "claude-custom-1"));
+    try std.testing.expect(models.isKnownCandidate(list, "claude-sonnet-4-20250514"));
+    try std.testing.expect(!models.isKnownCandidate(list, "claude-opus-4-6"));
+    try std.testing.expect(models.canUseInCurrentProvider(.anthropic, list, "claude-custom-1"));
+    try std.testing.expect(models.canUseInCurrentProvider(.anthropic, list, "claude-opus-4-6"));
+    try std.testing.expect(!models.canUseInCurrentProvider(.anthropic, list, "gpt-4o"));
 }
 
 test "provider checks follow the model id and tiers resolve through the table" {
-    try std.testing.expect(providerForModel("gpt-4o").? == .openai);
-    try std.testing.expect(providerForModel("claude-opus-4-6").? == .anthropic);
-    try std.testing.expect(providerForModel("glm-5") == null);
+    try std.testing.expect(models.providerForModel("gpt-4o").? == .openai);
+    try std.testing.expect(models.providerForModel("claude-opus-4-6").? == .anthropic);
+    try std.testing.expect(models.providerForModel("glm-5") == null);
     const Spec = struct { model: ?[]u8 = null };
     const Tiers = struct { low: Spec = .{}, mid: Spec = .{}, high: Spec = .{} };
     var high = "gpt-5.6-sol".*;
     const tiers: ?*const Tiers = &.{ .high = .{ .model = &high } };
-    try std.testing.expectEqualStrings("gpt-5.6-sol", resolveTier(tiers, " high "));
-    try std.testing.expectEqualStrings("gpt-5.6-sol", resolveTier(tiers, "opus"));
-    try std.testing.expectEqualStrings("low", resolveTier(tiers, "low"));
-    try std.testing.expectEqualStrings("mid", resolveTier(@as(?*const Tiers, null), "mid"));
-    try std.testing.expectEqualStrings("gpt-4o", resolveTier(tiers, "gpt-4o"));
-    try std.testing.expect(providerForModel("gemini-2.5-pro").? == .gemini);
+    try std.testing.expectEqualStrings("gpt-5.6-sol", models.resolveTier(tiers, " high "));
+    try std.testing.expectEqualStrings("gpt-5.6-sol", models.resolveTier(tiers, "opus"));
+    try std.testing.expectEqualStrings("low", models.resolveTier(tiers, "low"));
+    try std.testing.expectEqualStrings("mid", models.resolveTier(@as(?*const Tiers, null), "mid"));
+    try std.testing.expectEqualStrings("gpt-4o", models.resolveTier(tiers, "gpt-4o"));
+    try std.testing.expect(models.providerForModel("gemini-2.5-pro").? == .gemini);
     for ([_][]const u8{ @embedFile("model_command.zig"), @embedFile("../main.zig") }) |source| {
         for (model_name.case_sensitive_model_matches) |needle| try std.testing.expect(std.mem.indexOf(u8, source, needle) == null);
     }
