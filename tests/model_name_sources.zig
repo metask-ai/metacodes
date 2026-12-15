@@ -20,6 +20,7 @@ test "model routing source guard rejects direct case-sensitive model matching" {
         "packages/ai/src/api/dialects/registry.zig",
         "packages/ai/src/api/dialects/openai_compat.zig",
         "packages/ai/src/api/model_context.zig",
+        "packages/base/src/app/session_models.zig",
         "packages/base/src/util/pricing.zig",
         "packages/base/src/util/model.zig",
         "packages/coding/src/core/system_prompt.zig",

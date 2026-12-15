@@ -5775,7 +5775,11 @@ pub const App = struct {
         app.setPermMode(nextPermMode(app.permMode()));
     }
 
-    pub const CompactResult = struct { dropped: usize, before: usize, after: usize, context_tokens: usize, threshold: usize };
+    pub fn sessionCommands(app: *App) @import("metacodes-base").app.session_commands.Commands {
+        return @import("app/session_commands.zig").bind(app);
+    }
+
+    pub const CompactResult = @import("metacodes-base").app.session_commands.CompactResult;
 
     /// 压缩上下文窗口(投影语义:原始消息不删,推进 boundary)。返回结构化结果供各 UI 渲染。
     /// U2 S1:抽出原 loop.zig /compact 与 web execCommand /compact 的**逐字重复**逻辑,两源共用。

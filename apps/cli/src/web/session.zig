@@ -246,7 +246,7 @@ fn journalPlannedRun(wb: *WebBackend, batch: *const CommandBatch, run_id: u64) v
 }
 
 pub fn execConfigCommand(app: *app_mod.App, wb: *WebBackend, trimmed: []const u8, intent: session_service_mod.service_intent.InputIntent) void {
-    var svc = session_service_mod.SessionService.init(app);
+    var svc = session_service_mod.SessionService.init(app.sessionCommands());
     const outcome = session_service_mod.configOutcome(&svc, app.allocator, intent);
     var buf: [256]u8 = undefined;
     const message = if (outcome.kind == .unhandled)
@@ -289,7 +289,7 @@ fn refusalName(outcome: session_service_mod.CommandOutcome) []const u8 {
 }
 
 fn applySubmissionConfig(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission, abi: *WebAbi) bool {
-    var svc = session_service_mod.SessionService.init(app);
+    var svc = session_service_mod.SessionService.init(app.sessionCommands());
     var reason_buf: [256]u8 = undefined;
     // Check the mode before switching the model: a refusal found after setTurnModel would
     // leave the model switched for a message that is then refused.
@@ -832,7 +832,7 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
         },
         .command => |command| {
             if (std.mem.eql(u8, command.verb, "mode")) {
-                var svc = session_service_mod.SessionService.init(app);
+                var svc = session_service_mod.SessionService.init(app.sessionCommands());
                 if (command.args.len == 0) {
                     const shown = svc.showPermMode();
                     var shown_buffer: [256]u8 = undefined;

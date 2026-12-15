@@ -754,7 +754,7 @@ test "L2 metask api-key route: /effort takes only the levels the route declares,
     try std.testing.expect(levels.eql(.initMany(&.{ .low, .high, .max })));
 
     const before = app.config.reasoning_effort;
-    var svc = cc.session_service.SessionService.init(app);
+    var svc = cc.session_service.SessionService.init(app.sessionCommands());
     try std.testing.expect(!svc.setReasoningEffort(.medium).ok);
     try std.testing.expectEqual(before, app.config.reasoning_effort);
     const refused = cc.session_service.configOutcome(&svc, allocator, cc.session_intent.parse("/effort medium"));
@@ -789,7 +789,7 @@ test "L2 metask api-key route: /effort on a model that takes no level is refused
     const levels = app.routeReasoningLevels() orelse return error.NoRouteLevels;
     try std.testing.expectEqual(@as(usize, 0), levels.count());
 
-    var svc = cc.session_service.SessionService.init(app);
+    var svc = cc.session_service.SessionService.init(app.sessionCommands());
     try std.testing.expect(!svc.setReasoningEffort(.high).ok);
     const refused = cc.session_service.configOutcome(&svc, allocator, cc.session_intent.parse("/effort high"));
     try std.testing.expectEqual(cc.session_service.CommandOutcome.Kind.err, refused.kind);
@@ -815,7 +815,7 @@ test "L2 metask api-key route: /effort with no catalog entry for the route takes
     defer app.deinit();
 
     try std.testing.expect(app.routeReasoningLevels() == null);
-    var svc = cc.session_service.SessionService.init(app);
+    var svc = cc.session_service.SessionService.init(app.sessionCommands());
     try std.testing.expect(svc.setReasoningEffort(.high).ok);
     try std.testing.expectEqual(core.types_mod.ReasoningEffort.high, app.config.reasoning_effort.?);
 }
@@ -850,7 +850,7 @@ test "L2 H6: switching to a different model clears stale effort before persistin
     try app.setReasoningEffort(.high);
     try std.testing.expectEqual(core.types_mod.ReasoningEffort.high, app.config.reasoning_effort.?);
 
-    var svc = cc.session_service.SessionService.init(app);
+    var svc = cc.session_service.SessionService.init(app.sessionCommands());
     const switched = svc.setModel(allocator, "mimo-v2.6-flash");
     try std.testing.expect(switched.ok);
     try std.testing.expect(app.config.reasoning_effort == null);
