@@ -118,7 +118,7 @@ pub const Frontend = struct {
         afterApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, state_root: []const u8) void,
         abandon: *const fn (ctx: *anyopaque) void,
         host: *const fn (Service, web_surface.Surface) anyerror!u8,
-        interact: *const fn (ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, resumed: ?session_host.ResumedConversation) anyerror!void,
+        interact: *const fn (ctx: *anyopaque, terminal: session_host.Terminal, gpa: std.mem.Allocator, resumed: ?session_host.ResumedConversation) anyerror!void,
     };
 };
 
@@ -939,7 +939,7 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
         }
     else
         null;
-    try ui.interact(ui.ctx, app, gpa, resumed);
+    try ui.interact(ui.ctx, app.terminalSession(), gpa, resumed);
 }
 
 fn sessionOpenFailure(app: *const app_mod.App, buf: []u8) ?[]const u8 {

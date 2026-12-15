@@ -5928,6 +5928,19 @@ pub const App = struct {
         return @import("app/session_host.zig").bind(app);
     }
 
+    pub fn terminalSession(app: *App) session_host.Terminal {
+        return .{
+            .session = app.sessionHost(),
+            .interaction = app.sessionInteraction(),
+            .commands = app.sessionCommands(),
+            .updates = app.sessionUpdates(),
+            .graph = app.kgCommands(),
+            .io = app.io,
+            .startup_alert = app.startup_alert,
+            .startup_notice = app.startup_notice,
+        };
+    }
+
     pub fn sessionInteraction(app: *App) session_host.Interaction {
         return @import("app/session_host.zig").interaction(app);
     }
