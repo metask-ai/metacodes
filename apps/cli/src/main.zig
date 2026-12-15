@@ -160,7 +160,6 @@ pub fn main(init: std.process.Init) !void {
     const directories = process_startup.Directories.parse(argv);
     startup.recordInvocation(argv);
     forwardKernelCommand(argv, directories.consumed, allocator);
-    @atomicStore(?*const fn () void, &app_mod.interrupt_listener, host_shutdown.request, .seq_cst);
     process_startup.initializeProcess(argv, null, printHelp);
     defer process_startup.restoreProcess();
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "--help-all")) {
@@ -173,8 +172,22 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(code);
     }
 
-    var terminal: Terminal = .{};
-    try startup.start(init, directories, terminal.frontend());
+    var terminal: repl.Terminal = .{};
+    try startup.start(init, directories, .{
+        .printHelp = printHelp,
+        .printHelpAll = printHelpAll,
+        .offerUpdate = offerUpdateThenHandOver,
+        .startKernel = startKernel,
+        .terminal = .{
+            .ctx = &terminal,
+            .interrupt = host_shutdown.request,
+            .beforeApp = repl.Terminal.beforeApp,
+            .afterApp = repl.Terminal.afterApp,
+            .abandon = repl.Terminal.abandon,
+            .host = host,
+            .interact = repl.Terminal.interact,
+        },
+    });
 }
 
 fn forwardKernelCommand(argv: []const [:0]const u8, leading: usize, allocator: std.mem.Allocator) void {
@@ -184,228 +197,40 @@ fn forwardKernelCommand(argv: []const [:0]const u8, leading: usize, allocator: s
     runner_forward.run(allocator, argv, subcommand, command_name);
 }
 
-const Terminal = struct {
-    splash: repl.Splash = .not_started,
-    theme_variant: ?tui_theme.Variant = null,
+fn startKernel(allocator: std.mem.Allocator, config: *const Config, quiet_stderr: bool) void {
+    const preview_setting = configuration.resolvePreview(allocator, config.state_root, config.preview) catch config.preview;
+    const web = config.web_port != null or config.serve_port != null or startup.interactiveRepl(config.*);
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    kernel_runtime.start(.{
+        .state_dir = config.state_root,
+        .sessions_dir = config.sessions_root,
+        .release_layout = build_options.release_layout,
+        .verbose = config.verbose,
+        .quiet_stderr = quiet_stderr,
+        .preview_bits = kernel_runtime.previewBits(preview_setting.features()),
+        .builtin_tools = if (web) &host_tools.live else &.{},
+        .enable_teams = web and config.agent_teams,
+        .progress_updates = web and config.progress_updates,
+        .telemetry_on = web,
+        .kg_service_executable = if (web) (@import("platform").paths.selfExeRealPath(&exe_buf) orelse "") else "",
+    }) catch std.process.exit(2);
+}
 
-    fn frontend(self: *Terminal) startup.Frontend {
-        return .{ .ctx = self, .vtable = &vtable };
+fn host(service: startup.Service, surface: http_surface.Surface) !u8 {
+    switch (service) {
+        .web => |session| return web_session.run(session, surface),
+        .daemon => |session| {
+            var binding = web_session.SessionBinding{ .product = session };
+            return daemon_serve.serve(&binding, surface);
+        },
+        .multi => |multi| return daemon_serve_multi.serveMulti(multi.pool, .{
+            .initial = multi.initial,
+            .max_sessions = multi.max_sessions,
+            .surface = surface,
+            .uds_path = multi.uds_path,
+        }),
     }
-
-    const vtable: startup.Frontend.VTable = .{
-        .printHelp = printHelp,
-        .printHelpAll = printHelpAll,
-        .refuse = refuse,
-        .offerUpdate = offerUpdateThenHandOver,
-        .startKernel = startKernel,
-        .beforeApp = beforeApp,
-        .afterApp = afterApp,
-        .abandon = abandon,
-        .host = host,
-        .interact = interact,
-    };
-
-    fn of(ctx: *anyopaque) *Terminal {
-        return @ptrCast(@alignCast(ctx));
-    }
-
-    fn refuse(_: *const Config) ?[]const u8 {
-        return null;
-    }
-
-    fn startKernel(allocator: std.mem.Allocator, config: *const Config, quiet_stderr: bool) void {
-        const preview_setting = configuration.resolvePreview(allocator, config.state_root, config.preview) catch config.preview;
-        const web = config.web_port != null or config.serve_port != null or startup.interactiveRepl(config.*);
-        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-        kernel_runtime.start(.{
-            .state_dir = config.state_root,
-            .sessions_dir = config.sessions_root,
-            .release_layout = build_options.release_layout,
-            .verbose = config.verbose,
-            .quiet_stderr = quiet_stderr,
-            .preview_bits = kernel_runtime.previewBits(preview_setting.features()),
-            .builtin_tools = if (web) &host_tools.live else &.{},
-            .enable_teams = web and config.agent_teams,
-            .progress_updates = web and config.progress_updates,
-            .telemetry_on = web,
-            .kg_service_executable = if (web) (@import("platform").paths.selfExeRealPath(&exe_buf) orelse "") else "",
-        }) catch std.process.exit(2);
-    }
-
-    // The startup splash plays while App.init runs (MCP connects, catalog
-    // fetches), not after it. Only when init's logs cannot reach the
-    // terminal: a frame redraws its rows relative to the cursor, and a line
-    // written between frames would shift them. The REPL's terminal is settled
-    // first, theme and keyboard protocol in one round trip (#327): its query
-    // reads stdin, which is the splash's until it ends, and the protocol must
-    // be known before the REPL first enters raw mode.
-    fn beforeApp(ctx: *anyopaque, gpa: std.mem.Allocator, allocator: std.mem.Allocator, config: *const Config, quiet_stderr: bool) void {
-        if (!startup.interactiveRepl(config.*)) return;
-        const self = of(ctx);
-        const variant = session_theme.resolveInteractiveTerminal(allocator, config.no_theme, config.state_root);
-        self.theme_variant = variant;
-        if (quiet_stderr or !platform_term.isatty(2)) self.splash = repl.startSplash(gpa, variant, config.state_root);
-        // The footer's newline hint starts from what the terminal's settings
-        // give: Shift+Enter once `/terminal-setup` (or a binding that sends the
-        // same newline) is in effect, else Ctrl+J.
-        @import("repl/input.zig").recordNewlineKey(@import("app/terminal_setup/setup.zig").newlineStateHere(gpa, config.state_root).key());
-    }
-
-    fn afterApp(ctx: *anyopaque, gpa: std.mem.Allocator, app: *app_mod.App, config: *const Config) void {
-        if (of(ctx).theme_variant) |variant| session_theme.use(variant);
-        if (startup.interactiveRepl(config.*)) @import("repl/tui/copy_select.zig").enable(gpa, app.stateRoot(), 2);
-    }
-
-    fn abandon(ctx: *anyopaque) void {
-        repl.stopSplash(of(ctx).splash);
-    }
-
-    fn host(_: *anyopaque, app: *app_mod.App, _: std.mem.Allocator, config: *const Config, api_key: []const u8, running_version: []const u8) void {
-        const log = @import("metacodes-base").util.log;
-        if (app.transcript_conflict != null) {
-            const drop_startup = config.serve_port != null and config.serve_sessions != null and config.serve_sessions.? == 0;
-            if (!drop_startup) {
-                var msg_buf: [256]u8 = undefined;
-                std.debug.print("error: cannot open session {s}: {s}\n", .{
-                    app.session_id.asSlice(),
-                    app.describeTranscriptConflict(&msg_buf),
-                });
-                app.deinit();
-                std.process.exit(1);
-            }
-        }
-        if (app.transcript_format_unsupported) |msg| {
-            const drop_startup = config.serve_port != null and config.serve_sessions != null and config.serve_sessions.? == 0;
-            if (!drop_startup) {
-                std.debug.print("error: cannot open session {s}: {s}\n", .{
-                    app.session_id.asSlice(),
-                    msg,
-                });
-                app.deinit();
-                std.process.exit(1);
-            }
-        }
-        if (app.transcript_meta_error) |err| {
-            const drop_startup = config.serve_port != null and config.serve_sessions != null and config.serve_sessions.? == 0;
-            if (!drop_startup) {
-                std.debug.print("error: cannot open session {s}: {s}\n", .{
-                    app.session_id.asSlice(),
-                    repl.resumeLoadFailure(err),
-                });
-                app.deinit();
-                std.process.exit(1);
-            }
-        }
-        // U10-D:`serve [port]` daemon 模式 → 经 registry/host/app_driver 跑 session,SIGINT 优雅关停。
-        // --sessions N(N ≥ 0)或 --uds → serveMulti(sessions under /s/<id>/*, created and
-        // destroyed over HTTP, U10-C/#254)。
-        if (config.serve_port) |port| {
-            const surface = http_surface.fromConfig(config, port, running_version);
-            if (config.serve_sessions != null or config.uds_path != null) {
-                // serveMulti owns `app` from here: a session adopts it, or (N = 0) it is released at once.
-                const initial = config.serve_sessions orelse 1;
-                const pool = app_mod.SessionFactory.takePool(std.heap.c_allocator, .{ .config = config.*, .api_key = api_key }, app, initial > 0) catch |err| {
-                    log.err("daemon", "serve-multi failed: {s}", .{@errorName(err)});
-                    std.process.exit(1);
-                };
-                const code = daemon_serve_multi.serveMulti(pool, .{
-                    .initial = initial,
-                    .max_sessions = http_surface.sessionCap(config.*),
-                    .surface = surface,
-                    .uds_path = config.uds_path,
-                }) catch |err| blk: {
-                    log.err("daemon", "serve-multi failed: {s}", .{@errorName(err)});
-                    break :blk @as(u8, 1);
-                };
-                std.process.exit(code);
-            }
-            app.installSigintHandler() catch |err| {
-                log.err("daemon", "serve failed: {s}", .{@errorName(err)});
-                app.deinit();
-                std.process.exit(1);
-            };
-            var binding = web_session.SessionBinding{ .product = app.sessionHost() };
-            const code = daemon_serve.serve(&binding, surface) catch |err| blk: {
-                log.err("daemon", "serve failed: {s}", .{@errorName(err)});
-                break :blk 1;
-            };
-            // process.exit 跳过 defer app.deinit → MCP/LSP 子进程不 terminate/reap 变孤儿
-            // (serve_multi 在 teardownSlot 自行 reap,此路径须显式)。serve 返回时 driver 已 join,安全。
-            app.deinit();
-            std.process.exit(code);
-        }
-
-        // Web 模式:`--web [port]` → 起 HTTP+SSE 服务器驱动 agent loop,不进 TUI REPL。
-        if (config.web_port) |port| {
-            const code = web_session.run(app.sessionHost(), http_surface.fromConfig(config, port, running_version)) catch |err| blk: {
-                log.err("web", "web session failed: {s}", .{@errorName(err)});
-                break :blk 1;
-            };
-            // 同 serve:exit 前显式 deinit,reap MCP/LSP 子进程。run() 返回时连接线程已 drain,安全。
-            app.deinit();
-            std.process.exit(code);
-        }
-    }
-
-    fn interact(ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const Config) !void {
-        const self = of(ctx);
-        // `--resume <id>`: the App was built as that session (above); load its
-        // conversation before the first prompt, or stop before the TUI starts.
-        const resumed: ?app_mod.App.ResumedConversation = if (config.resume_session != null)
-            app.resumePersistedConversation() catch |err| {
-                repl.stopSplash(self.splash);
-                if (err == error.SessionAlreadyOpen) {
-                    var msg_buf: [256]u8 = undefined;
-                    std.debug.print("error: cannot resume session {s}: {s}\n", .{
-                        app.session_id.asSlice(),
-                        app.describeTranscriptConflict(&msg_buf),
-                    });
-                } else if (err == error.UnsupportedTranscriptFormat) {
-                    std.debug.print("error: cannot resume session {s}: {s}\n", .{
-                        app.session_id.asSlice(),
-                        app.transcript_format_unsupported orelse repl.resumeLoadFailure(err),
-                    });
-                } else {
-                    std.debug.print("error: cannot resume session {s}: {s}\n", .{ app.session_id.asSlice(), repl.resumeLoadFailure(err) });
-                }
-                app.deinit();
-                std.process.exit(1);
-            }
-        else
-            null;
-
-        if (app.transcript_conflict != null) {
-            repl.stopSplash(self.splash);
-            var msg_buf: [256]u8 = undefined;
-            std.debug.print("error: cannot open session {s}: {s}\n", .{
-                app.session_id.asSlice(),
-                app.describeTranscriptConflict(&msg_buf),
-            });
-            app.deinit();
-            std.process.exit(1);
-        }
-        if (app.transcript_format_unsupported) |msg| {
-            repl.stopSplash(self.splash);
-            std.debug.print("error: cannot open session {s}: {s}\n", .{
-                app.session_id.asSlice(),
-                msg,
-            });
-            app.deinit();
-            std.process.exit(1);
-        }
-        if (app.transcript_meta_error) |err| {
-            repl.stopSplash(self.splash);
-            std.debug.print("error: cannot open session {s}: {s}\n", .{
-                app.session_id.asSlice(),
-                repl.resumeLoadFailure(err),
-            });
-            app.deinit();
-            std.process.exit(1);
-        }
-        // (stderr 日志 gate 已提前到 App.init 之前——见 interactive_tui;init 期日志同样不得上屏。)
-        try repl.run(app, gpa, .{ .resumed = resumed, .splash = self.splash });
-    }
-};
+}
 
 const LoginMode = enum { browser, help, status, api_key, oauth_json };
 

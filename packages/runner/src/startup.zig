@@ -72,21 +72,35 @@ pub const HelpPrinters = arguments.HelpPrinters;
 const hostStateRoot = launch.hostStateRoot;
 const hostSessionsRoot = launch.hostSessionsRoot;
 
-pub const Frontend = struct {
-    ctx: *anyopaque,
-    vtable: *const VTable,
+const session_host = @import("metacodes-base").app.session_host;
 
-    pub const VTable = struct {
-        printHelp: *const fn () void,
-        printHelpAll: *const fn () void,
-        refuse: *const fn (config: *const types.Config) ?[]const u8,
-        offerUpdate: *const fn (init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void,
-        startKernel: *const fn (allocator: std.mem.Allocator, config: *const types.Config, quiet_stderr: bool) void,
-        beforeApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, allocator: std.mem.Allocator, config: *const types.Config, quiet_stderr: bool) void,
-        afterApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, app: *app_mod.App, config: *const types.Config) void,
+pub const Service = union(enum) {
+    web: session_host.Session,
+    daemon: session_host.Session,
+    multi: struct {
+        pool: session_host.Pool,
+        initial: usize,
+        max_sessions: usize,
+        uds_path: ?[]const u8,
+    },
+};
+
+pub const Frontend = struct {
+    printHelp: *const fn () void,
+    printHelpAll: *const fn () void,
+    refuse: ?*const fn (config: *const types.Config) ?[]const u8 = null,
+    offerUpdate: ?*const fn (init: std.process.Init, allocator: std.mem.Allocator, state_root: []const u8) void = null,
+    startKernel: *const fn (allocator: std.mem.Allocator, config: *const types.Config, quiet_stderr: bool) void,
+    terminal: ?Terminal = null,
+
+    const Terminal = struct {
+        ctx: *anyopaque,
+        interrupt: *const fn () void,
+        beforeApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, allocator: std.mem.Allocator, state_root: []const u8, no_theme: bool, quiet_stderr: bool) void,
+        afterApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, state_root: []const u8) void,
         abandon: *const fn (ctx: *anyopaque) void,
-        host: *const fn (ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const types.Config, api_key: []const u8, version: []const u8) void,
-        interact: *const fn (ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, config: *const types.Config) anyerror!void,
+        host: *const fn (Service, web_surface.Surface) anyerror!u8,
+        interact: *const fn (ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, resumed: ?app_mod.App.ResumedConversation) anyerror!void,
     };
 };
 
@@ -105,8 +119,8 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
     var teamwork_host_config: types.Config = .{};
     const teamwork_request = try maybePrepareTeamwork(init, allocator, directories.consumed, &teamwork_host_config);
     var config = if (teamwork_request != null) teamwork_host_config else parseArgs(init, allocator, .{
-        .short = frontend.vtable.printHelp,
-        .all = frontend.vtable.printHelpAll,
+        .short = frontend.printHelp,
+        .all = frontend.printHelpAll,
     });
 
     if (config.parse_error) |parse_err| {
@@ -278,12 +292,14 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
     }
 
     if (teamwork_request == null) {
-        if (frontend.vtable.refuse(&config)) |refusal| {
+        if (frontend.refuse) |refuse| if (refuse(&config)) |refusal| {
             std.debug.print("error: {s}\n", .{refusal});
             std.process.exit(2);
-        }
+        };
     }
-    if (interactiveRepl(config)) frontend.vtable.offerUpdate(init, allocator, config.state_root);
+    if (frontend.offerUpdate) |offer| {
+        if (interactiveRepl(config)) offer(init, allocator, config.state_root);
+    }
 
     // --- <state root>/.env (#486) ---
     // The install's local configuration, read once: a layer below the process
@@ -486,7 +502,7 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
     const interactive_tui = interactiveRepl(config);
     const quiet_stderr = interactive_tui and !config.verbose and platform_term.isatty(2);
     if (quiet_stderr) log.setStderrEnabled(false);
-    frontend.vtable.startKernel(allocator, &config, quiet_stderr);
+    frontend.startKernel(allocator, &config, quiet_stderr);
     if (quiet_stderr) warnLocalConfig(allocator, &local_config, .log);
     // The REPL shows its prompt while MCP servers connect and TinyKG comes
     // up, and joins both before its first request. The REPL, --web and serve
@@ -783,16 +799,18 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
         .command_line_base_url = if (baseUrlFollowsFlag(config.base_url, command_line_base_url)) command_line_base_url else null,
         .handed_key = if (start_key_from_flag and unbound == null) api_key else null,
     };
-    frontend.vtable.beforeApp(frontend.ctx, gpa, allocator, &config, quiet_stderr);
+    const terminal = frontend.terminal;
+    const interactive = if (interactiveRepl(config)) terminal else null;
+    if (interactive) |ui| ui.beforeApp(ui.ctx, gpa, allocator, config.state_root, config.no_theme, quiet_stderr);
     const app = app: {
-        errdefer frontend.vtable.abandon(frontend.ctx);
+        errdefer if (interactive) |ui| ui.abandon(ui.ctx);
         break :app try app_mod.App.initWithOptions(gpa, init.io, config, api_key, init_options);
     };
     defer app.deinit();
-    frontend.vtable.afterApp(frontend.ctx, gpa, app, &config);
-
+    if (interactive) |ui| ui.afterApp(ui.ctx, gpa, app.stateRoot());
+    if (terminal) |ui| @atomicStore(?*const fn () void, &app_mod.interrupt_listener, ui.interrupt, .seq_cst);
     app.installSigintHandler() catch |err| {
-        frontend.vtable.abandon(frontend.ctx);
+        if (interactive) |ui| ui.abandon(ui.ctx);
         return err;
     };
 
@@ -838,13 +856,18 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
         std.process.exit(code);
     }
 
-    // `GET /health` reports exactly what `--version` prints (#251). The
-    // buffer lives in this frame, which every serving path below leaves only
-    // through std.process.exit.
-    var version_buffer: [version_info.MAX_VERSION_LEN]u8 = undefined;
-    const running_version = version_info.fullVersion(&version_buffer, VERSION, version_info.BuildInfo.fromOptions(build_options));
-
-    frontend.vtable.host(frontend.ctx, app, gpa, &config, api_key, running_version);
+    if (terminal) |ui| {
+        if (config.serve_port == null or config.serve_sessions != 0) {
+            var buf: [256]u8 = undefined;
+            if (sessionOpenFailure(app, &buf)) |reason| {
+                ui.abandon(ui.ctx);
+                sessionFailure(app, "open", reason);
+            }
+        }
+        if (config.serve_port orelse config.web_port) |port| {
+            std.process.exit(runService(ui, app, &config, api_key, port));
+        }
+    }
 
     // U8:`--resume-response <json>` → 恢复挂起的 session(read suspend.json→resumeRun),不进 REPL。
     if (config.resume_response) |resp| {
@@ -868,7 +891,79 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
         std.process.exit(code);
     }
 
-    try frontend.vtable.interact(frontend.ctx, app, gpa, &config);
+    const ui = terminal orelse return error.NoPrompt;
+    const resumed = if (config.resume_session != null)
+        app.resumePersistedConversation() catch |err| {
+            ui.abandon(ui.ctx);
+            var buf: [256]u8 = undefined;
+            const reason = switch (err) {
+                error.SessionAlreadyOpen => app.describeTranscriptConflict(&buf),
+                error.UnsupportedTranscriptFormat => app.transcript_format_unsupported orelse resumeLoadFailure(err),
+                else => resumeLoadFailure(err),
+            };
+            sessionFailure(app, "resume", reason);
+        }
+    else
+        null;
+    try ui.interact(ui.ctx, app, gpa, resumed);
+}
+
+fn sessionOpenFailure(app: *const app_mod.App, buf: []u8) ?[]const u8 {
+    if (app.transcript_conflict != null) return app.describeTranscriptConflict(buf);
+    if (app.transcript_format_unsupported) |msg| return msg;
+    if (app.transcript_meta_error) |err| return resumeLoadFailure(err);
+    return null;
+}
+
+fn sessionFailure(app: *app_mod.App, operation: []const u8, reason: []const u8) noreturn {
+    std.debug.print("error: cannot {s} session {s}: {s}\n", .{ operation, app.session_id.asSlice(), reason });
+    app.deinit();
+    std.process.exit(1);
+}
+
+fn resumeLoadFailure(err: anyerror) []const u8 {
+    if (err == error.WithdrawnDocumentBlock) return "this session contains a PDF document block from the withdrawn " ++
+        "first-class document input; it cannot be resumed faithfully by this build";
+    if (err == error.SessionAlreadyOpen) return "session is already open in another process; close that process and retry, or copy/fork the session to a new id";
+    if (err == error.UnsupportedTranscriptFormat) return "saved session uses a newer format version than this build supports; upgrade before continuing";
+    if (err == error.MetaTooLarge) return "saved session meta.json exceeds the 1 MiB safety limit and cannot be opened for writing";
+    if (err == error.InvalidMeta) return "saved session meta.json is invalid or corrupted and cannot be opened for writing";
+    return @errorName(err);
+}
+
+fn runService(ui: Frontend.Terminal, app: *app_mod.App, config: *const types.Config, api_key: []const u8, port: u16) u8 {
+    const log = @import("metacodes-base").util.log;
+    var version_buffer: [version_info.MAX_VERSION_LEN]u8 = undefined;
+    const version = version_info.fullVersion(&version_buffer, VERSION, version_info.BuildInfo.fromOptions(build_options));
+    const surface = web_surface.fromConfig(config, port, version);
+    if (config.serve_port != null and (config.serve_sessions != null or config.uds_path != null)) {
+        const initial = config.serve_sessions orelse 1;
+        const pool = app_mod.SessionFactory.takePool(std.heap.c_allocator, .{ .config = config.*, .api_key = api_key }, app, initial > 0) catch |err| {
+            log.err("daemon", "serve-multi failed: {s}", .{@errorName(err)});
+            return 1;
+        };
+        return ui.host(.{ .multi = .{
+            .pool = pool,
+            .initial = initial,
+            .max_sessions = web_surface.sessionCap(config.*),
+            .uds_path = config.uds_path,
+        } }, surface) catch |err| {
+            log.err("daemon", "serve-multi failed: {s}", .{@errorName(err)});
+            return 1;
+        };
+    }
+
+    defer app.deinit();
+    if (config.serve_port != null) {
+        return ui.host(.{ .daemon = app.sessionHost() }, surface) catch |err| {
+            log.err("daemon", "serve failed: {s}", .{@errorName(err)});
+            return 1;
+        };
+    }
+    return ui.host(.{ .web = app.sessionHost() }, surface) catch |err| {
+        log.err("web", "web session failed: {s}", .{@errorName(err)});
+        return 1;
+    };
 }
 
 pub const teamwork_mcp_host: ?teamwork_command.McpHost = .{ .serveFn = serveTeamworkMcp };

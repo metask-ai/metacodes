@@ -86,11 +86,49 @@ fn drawsTui(stdin_tty: bool, term_name: ?[]const u8) bool {
     return stdin_tty and !dumbTerm(term_name);
 }
 
+pub const Terminal = struct {
+    splash: Splash = .not_started,
+    theme_variant: ?tui_theme.Variant = null,
+
+    fn of(ctx: *anyopaque) *Terminal {
+        return @ptrCast(@alignCast(ctx));
+    }
+
+    // The startup splash plays while App.init runs (MCP connects, catalog
+    // fetches), not after it. Only when init's logs cannot reach the
+    // terminal: a frame redraws its rows relative to the cursor, and a line
+    // written between frames would shift them. The REPL's terminal is settled
+    // first, theme and keyboard protocol in one round trip (#327): its query
+    // reads stdin, which is the splash's until it ends, and the protocol must
+    // be known before the REPL first enters raw mode.
+    pub fn beforeApp(ctx: *anyopaque, gpa: std.mem.Allocator, allocator: std.mem.Allocator, state_root: []const u8, no_theme: bool, quiet_stderr: bool) void {
+        const self = of(ctx);
+        const variant = session_theme.resolveInteractiveTerminal(allocator, no_theme, state_root);
+        self.theme_variant = variant;
+        if (quiet_stderr or !platform_term.isatty(2)) self.splash = startSplash(gpa, variant, state_root);
+        // The footer's newline hint starts from what the terminal's settings
+        // give: Shift+Enter once `/terminal-setup` (or a binding that sends the
+        // same newline) is in effect, else Ctrl+J.
+        input.recordNewlineKey(@import("../app/terminal_setup/setup.zig").newlineStateHere(gpa, state_root).key());
+    }
+
+    pub fn afterApp(ctx: *anyopaque, gpa: std.mem.Allocator, state_root: []const u8) void {
+        if (of(ctx).theme_variant) |variant| session_theme.use(variant);
+        copy_select.enable(gpa, state_root, 2);
+    }
+
+    pub fn abandon(ctx: *anyopaque) void {
+        stopSplash(of(ctx).splash);
+    }
+
+    pub fn interact(ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, resumed: ?app_mod.App.ResumedConversation) !void {
+        try run(app, gpa, .{ .resumed = resumed, .splash = of(ctx).splash });
+    }
+};
+
 /// How the REPL starts.
 pub const Startup = struct {
-    /// `--resume <id>`: what apps/cli/src/main.zig restored before the REPL started.
     resumed: ?app_mod.App.ResumedConversation = null,
-    /// The startup splash, as apps/cli/src/main.zig left it.
     splash: Splash = .not_started,
     /// The descriptor the prompt reads: stdin, or a pipe in tests.
     input_fd: c_int = 0,
@@ -5826,19 +5864,6 @@ fn replayConversation(app: *app_mod.App, allocator: std.mem.Allocator, region: *
     replay.replayStored(allocator, .{ .region = region, .theme = &session_theme.theme, .verbose = app.config.verbose }, snapshot.messages) catch |err| {
         cmd_output.print("{s}(conversation not shown: {s}){s}\n", .{ session_theme.theme.dim, @errorName(err), session_theme.theme.reset });
     };
-}
-
-/// Why a stored session could not be loaded (`/resume`, `--resume`). A
-/// session that used the withdrawn document input is intact on disk, so it is
-/// named as such: sending the user to check the disk would mislead.
-pub fn resumeLoadFailure(err: anyerror) []const u8 {
-    if (err == error.WithdrawnDocumentBlock) return "this session contains a PDF document block from the withdrawn " ++
-        "first-class document input; it cannot be resumed faithfully by this build";
-    if (err == error.SessionAlreadyOpen) return "session is already open in another process; close that process and retry, or copy/fork the session to a new id";
-    if (err == error.UnsupportedTranscriptFormat) return "saved session uses a newer format version than this build supports; upgrade before continuing";
-    if (err == error.MetaTooLarge) return "saved session meta.json exceeds the 1 MiB safety limit and cannot be opened for writing";
-    if (err == error.InvalidMeta) return "saved session meta.json is invalid or corrupted and cannot be opened for writing";
-    return @errorName(err);
 }
 
 /// The report of a resumed session, after `/resume <id>` or at the start of
