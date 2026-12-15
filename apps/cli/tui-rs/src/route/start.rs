@@ -654,6 +654,9 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
                 .bind(catalog, &picked, base_url.as_deref(), stored.effort.clone())
                 .map(Some)
         }
+        Decision::MetaskSession if model.is_none() && auth.selected_model.is_none() => {
+            Err(Bind::Missing(Unbound::MetaskModelUnchosen))
+        }
         Decision::MetaskKey | Decision::MetaskSession => {
             let chosen_model = model.clone().or(auth.selected_model.clone());
             let want = Want {

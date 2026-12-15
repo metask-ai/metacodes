@@ -666,7 +666,13 @@ fn a_metask_sign_in_that_expired_while_open_is_renewed_before_the_next_turn() {
             .to_string()
         };
         let now = metacodes_tui::route::start::now_seconds();
-        let mut s = boot.file("oauth/metask.json", &stored(now + 3600)).start();
+        let mut s = boot
+            .file("oauth/metask.json", &stored(now + 3600))
+            .file(
+                "auth.json",
+                &json!({"selected_model": "session-model", "reasoning_effort": "low"}).to_string(),
+            )
+            .start();
         assert_eq!(
             s.kernel().route_summary().expect("route").provider,
             "metask"
@@ -1262,8 +1268,13 @@ fn signing_out_of_metask_moves_the_session_to_the_env_provider_or_leaves_it_unbo
     locked(|| {
         for with_env_key in [true, false] {
             let gateway = MockProvider::start(vec![]);
-            let mut boot =
-                Boot::new().file("oauth/metask.json", &signed_in_to(&gateway).to_string());
+            let mut boot = Boot::new()
+                .file("oauth/metask.json", &signed_in_to(&gateway).to_string())
+                .file(
+                    "auth.json",
+                    &json!({"selected_model": "session-model", "reasoning_effort": "low"})
+                        .to_string(),
+                );
             if with_env_key {
                 boot = boot.file(".env", "DEEPSEEK_API_KEY=sk-file-deepseek-5555\n");
             }
