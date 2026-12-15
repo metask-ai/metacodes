@@ -170,7 +170,6 @@ const tool_changes_mod = @import("metacodes-internal").core.tool_changes;
 const util_time_mod = @import("metacodes-internal").util.time;
 pub const ModelRoutes = @import("app/model_routes.zig");
 pub const PermissionPolicy = @import("app/permission_policy.zig");
-pub const KgCommands = @import("app/kg_commands.zig");
 const kg_startup = @import("metacodes-internal").kg.startup;
 const time_context_mod = @import("metacodes-internal").core.time_context;
 const McpSession = @import("metacodes-internal").mcp.registry_bridge.McpSession;
@@ -5770,10 +5769,8 @@ pub const App = struct {
         };
     }
 
-    pub fn kgForCommand(app: *App) KgCommands.Access {
-        if (!app.kgStartupSettled()) return .starting;
-        app.joinKgStartup();
-        return KgCommands.open(if (app.kg) |*client| client else null, app.kg_cwd, app.kg_projects_dir, app.memdir_abs);
+    pub fn kgCommands(app: *App) @import("metacodes-base").app.kg_commands.Session {
+        return @import("app/kg_commands.zig").bind(app);
     }
 
     pub fn kgUnavailableReason(app: *const App) ?[]const u8 {
