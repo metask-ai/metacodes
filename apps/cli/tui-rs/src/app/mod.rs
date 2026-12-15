@@ -3314,7 +3314,10 @@ impl UiState {
         }
         let modes = complete::mode_argument_matches(self.composer.text());
         if !modes.is_empty() {
-            return modes.into_iter().filter(|c| c.enabled(self.preview)).collect();
+            return modes
+                .into_iter()
+                .filter(|c| c.enabled(self.preview))
+                .collect();
         }
         let rows: Vec<complete::SlashCmd> = self
             .skill_rows

@@ -47,7 +47,10 @@ fn shared(tree: &Tree, text: &str) {
 }
 
 fn local(tree: &Tree, text: &str) {
-    write(&tree.project.join(".claude").join("settings.local.json"), text);
+    write(
+        &tree.project.join(".claude").join("settings.local.json"),
+        text,
+    );
 }
 
 #[test]
@@ -102,7 +105,10 @@ fn an_unknown_default_mode_is_fail_closed_to_default_not_bypass() {
 #[test]
 fn disable_bypass_in_any_layer_falls_back_to_default_at_startup() {
     let tree = tree();
-    user(&tree, r#"{"permissions":{"disableBypassPermissionsMode":true}}"#);
+    user(
+        &tree,
+        r#"{"permissions":{"disableBypassPermissionsMode":true}}"#,
+    );
     let places = places(&tree);
     assert!(places.bypass_disabled());
     assert_eq!(places.startup_mode(), "default");
@@ -111,8 +117,14 @@ fn disable_bypass_in_any_layer_falls_back_to_default_at_startup() {
 #[test]
 fn disable_bypass_clamps_an_explicit_bypass_default_mode() {
     let tree = tree();
-    shared(&tree, r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#);
-    local(&tree, r#"{"permissions":{"disableBypassPermissionsMode":true}}"#);
+    shared(
+        &tree,
+        r#"{"permissions":{"defaultMode":"bypassPermissions"}}"#,
+    );
+    local(
+        &tree,
+        r#"{"permissions":{"disableBypassPermissionsMode":true}}"#,
+    );
     assert_eq!(places(&tree).startup_mode(), "default");
 }
 

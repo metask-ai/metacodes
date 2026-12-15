@@ -66,7 +66,7 @@ fn match_tier(cmd: &SlashCmd, query: &str) -> u8 {
             return 0;
         };
         if rest.is_empty() {
-            return 0;
+            return 1;
         }
         if !rest.starts_with(is_ws) {
             return 0;
@@ -147,6 +147,9 @@ pub fn mode_argument_matches(line: &str) -> Vec<SlashCmd> {
     let Some(query) = slash_query(line) else {
         return Vec::new();
     };
+    if !query.starts_with("/mode ") {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     for tier in [1, 2] {
         out.extend(
