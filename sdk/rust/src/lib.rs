@@ -1426,15 +1426,17 @@ mod tests {
         for row in fixture.lines().skip(1) {
             let mut columns = row.split('\t');
             let name = columns.next().unwrap();
-            let code: u32 = columns.next().unwrap().parse().unwrap();
+            let kernel_code: u32 = columns.next().unwrap().parse().unwrap();
+            let _strict_code: u32 = columns.next().unwrap().parse().unwrap();
+            let sdk_code: u32 = columns.next().unwrap().parse().unwrap();
+            let canonical = columns.next().unwrap();
             assert_eq!(
                 permission_mode_code(name),
-                if code == 0 { None } else { Some(code) },
+                if sdk_code == 0 { None } else { Some(sdk_code) },
                 "{name}"
             );
-            if code != 0 {
-                let canonical = row.split('\t').nth(4).unwrap();
-                assert_eq!(permission_mode_name(code), Some(canonical), "{name}");
+            if kernel_code != 0 {
+                assert_eq!(permission_mode_name(kernel_code), Some(canonical), "{name}");
             }
         }
         assert_eq!(
