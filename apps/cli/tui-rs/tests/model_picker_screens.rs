@@ -413,7 +413,7 @@ fn section_4_mockups_render_cleanly_at_80_and_120_columns() {
     let r45_load_80 = render_picker_box(&p_loading, 80, false, Look::Dark);
     assert_width("4.5-load-80", &r45_load_80, 80);
     assert!(r45_load_80.contains("Model (loading)"));
-    assert!(r45_load_80.contains("Search: Type to filter…"));
+    assert!(r45_load_80.contains("Search:"));
     assert!(r45_load_80.contains("loading models…"));
     let r45_load_120 = render_picker_box(&p_loading, 120, false, Look::Dark);
     assert_width("4.5-load-120", &r45_load_120, 120);
@@ -429,10 +429,7 @@ fn section_4_mockups_render_cleanly_at_80_and_120_columns() {
     assert_width("4.5-fail-120", &r45_fail_120, 120);
 
     let assert_mono_ascii = |name: &str, rendered: &str| {
-        assert!(
-            rendered.contains("Search: Type to filter..."),
-            "{name}:\n{rendered}"
-        );
+        assert!(rendered.contains("Search:"), "{name}:\n{rendered}");
         assert!(rendered.contains("Effort    <"), "{name}:\n{rendered}");
         assert!(rendered.contains("*=========="), "{name}:\n{rendered}");
         assert!(rendered.contains("@   >"), "{name}:\n{rendered}");

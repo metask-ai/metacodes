@@ -959,6 +959,11 @@ impl Picker {
         }
     }
 
+    pub fn wheel(&mut self, down: bool) -> Outcome {
+        let visible = self.rows();
+        self.step(&visible, down)
+    }
+
     pub fn on_paste(&mut self, text: &str) {
         let line = text.lines().next().unwrap_or("");
         let mut taken = false;

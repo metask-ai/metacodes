@@ -73,6 +73,19 @@ At startup, `app.invocation.commandName` accepts a launcher name only if the
 script points to this executable. Otherwise it uses a valid command from
 `argv[0]` or the default command. The result borrows its input or is static.
 
+For `login status`, the product runtime uses the SDK sign-in snapshot and
+the same startup order as a normal launch. It returns an
+`app.startup_view.Preview` with the winning level, the local model list
+outlook and the names of accepted and ignored variables. Render it before
+releasing the local configuration and the caller's arena. Credential values
+stay out of the preview.
+
+For a one-shot MCP check, the CLI passes an `app.mcp_probe.Request` to the
+product runtime. Adding a server selects its name, listing selects all
+servers, and `--no-check` skips the call. The runtime waits for the selected
+workers and closes their clients without creating server logs. All strings
+in the results live in the caller's arena.
+
 The product runtime supplies `app.session_inputs` values to the terminal,
 Web and daemon session adapters. Read the current route after refreshing
 credentials and get fresh model tiers before each turn. The values borrow

@@ -407,6 +407,11 @@ bedrock/ap-northeast-1 [bedrock_converse] model=global.anthropic.claude-opus-4-6
   offer    offer-5450d3fb78b3545f3b2070f2b27b5189
   context  200000
   price    unknown
+chatgpt-codex/default [openai_responses] model=gpt-6.3-astra
+  endpoint https://chatgpt.com/backend-api/codex/responses
+  offer    offer-84d01a1edd3ac4a826a57b9edf5d04d3
+  context  272000
+  price    unknown
 chatgpt-codex/default [openai_responses] model=gpt-6.2-sol
   endpoint https://chatgpt.com/backend-api/codex/responses
   offer    offer-e4f6109e4d337805c4c6656bfb40eee9
@@ -417,14 +422,14 @@ chatgpt-codex/default [openai_responses] model=gpt-6.2-astra
   offer    offer-900e3e96bb5f27d0bfc125357f1b8d8c
   context  272000
   price    unknown
-chatgpt-codex/default [openai_responses] model=gpt-6.1-sol
-  endpoint https://chatgpt.com/backend-api/codex/responses
-  offer    offer-259561f3c5652033fe9c63982ee6d47b
-  context  500000
-  price    unknown
 chatgpt-codex/default [openai_responses] model=gpt-6.1-terra
   endpoint https://chatgpt.com/backend-api/codex/responses
   offer    offer-04dc46ab8e9db90c58a3866d860489eb
+  context  500000
+  price    unknown
+chatgpt-codex/default [openai_responses] model=gpt-6.1-sol
+  endpoint https://chatgpt.com/backend-api/codex/responses
+  offer    offer-259561f3c5652033fe9c63982ee6d47b
   context  500000
   price    unknown
 chatgpt-codex/default [openai_responses] model=gpt-6-astra
@@ -462,4 +467,4 @@ openrouter/auto [openai_chat] model=openrouter/auto
   offer    offer-bd3143b5461e3b02d706e122ee44231f
   context  unknown (admission fails closed)
   price    unknown
-92 route(s); no request was made.
+93 route(s); no request was made.

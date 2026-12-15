@@ -76,6 +76,30 @@ pub enum EditOutcome {
     Status(i32),
 }
 
+fn wheel_hits_model_picker(state: &UiState, row: u16) -> bool {
+    if state.dialog.is_some()
+        || state.help_dialog.is_some()
+        || state.login_dialog.is_some()
+        || state.metask_kept.is_some()
+    {
+        return false;
+    }
+    let picker_open = if let Some(dialog) = &state.metask_dialog {
+        dialog.stage == super::metask::Stage::ChooseModel
+    } else if state.skills_dialog.is_some()
+        || state.teamwork.as_ref().is_some_and(|p| p.shows_dialog())
+    {
+        false
+    } else {
+        state.picker.is_some()
+    };
+    if !picker_open {
+        return false;
+    }
+    let dialog = crate::view::layout(state).dialog;
+    row >= dialog.y && row < dialog.y.saturating_add(dialog.height)
+}
+
 pub fn mouse(state: &mut UiState, ev: MouseEvent) -> Vec<Effect> {
     if !state.mouse {
         return Vec::new();
@@ -102,6 +126,22 @@ pub fn mouse(state: &mut UiState, ev: MouseEvent) -> Vec<Effect> {
             _ if cleared => vec![Effect::Redraw],
             _ => Vec::new(),
         };
+    }
+    if matches!(
+        ev.kind,
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+    ) && wheel_hits_model_picker(state, ev.row)
+    {
+        let down = ev.kind == MouseEventKind::ScrollDown;
+        state.clear_kept_selection();
+        let picker = match &mut state.metask_dialog {
+            Some(dialog) => Some(&mut dialog.picker),
+            None => state.picker.as_mut(),
+        };
+        if let Some(picker) = picker {
+            picker.wheel(down);
+        }
+        return vec![Effect::Redraw];
     }
     match ev.kind {
         MouseEventKind::ScrollUp => {

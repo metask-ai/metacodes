@@ -144,7 +144,7 @@ fn browser_sign_in_lists_models_then_levels_and_completes_with_the_choice() {
     assert_eq!(stage(&d), Some(Stage::ChooseModel));
     let rows = screen(&d);
     has(&rows, "  Sign in to Metask");
-    has(&rows, "Search: Type to filter…");
+    has(&rows, "Search:");
     has(&rows, "  >  glm-5           200K");
     has(&rows, "     switch-1           ?");
     has(&rows, "  Effort");
@@ -896,4 +896,50 @@ fn moving_a_session_that_started_without_its_metask_sign_in_to_another_model_kee
         texts(&d).last().unwrap().1,
         "Still signed in to Metask · /model to change the model"
     );
+}
+
+#[test]
+fn the_wheel_scrolls_the_metask_model_list_over_the_dialog_and_the_transcript_elsewhere() {
+    use crossterm::event::MouseEvent;
+    use crossterm::event::MouseEventKind;
+    let mouse = |kind, row| {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 5,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    let mut d = Driver::new("", 80, 40, Path::new("/work/project"));
+    d.kernel.json = driver(false).kernel.json.clone();
+    d.state.mouse = true;
+    for i in 0..120 {
+        d.state
+            .transcript
+            .push(CellKind::CommandResult, &format!("line {i}"));
+    }
+    open_in_browser(&mut d);
+    poll(
+        &mut d,
+        &format!(r#"{{"state":"awaiting_completion","transcript":"",{MODELS}}}"#),
+    );
+    assert_eq!(stage(&d), Some(Stage::ChooseModel));
+    let cursor = |d: &Driver| d.state.metask_dialog.as_ref().unwrap().picker.cursor;
+    let areas = metacodes_tui::view::layout(&d.state);
+    let row = areas.dialog.y + 1;
+    let before = cursor(&d);
+    d.event(mouse(MouseEventKind::ScrollDown, row));
+    assert_ne!(cursor(&d), before);
+    assert!(d.state.transcript.is_following());
+    d.event(mouse(MouseEventKind::ScrollUp, row));
+    assert_eq!(cursor(&d), before);
+    d.event(mouse(MouseEventKind::ScrollUp, 0));
+    assert!(!d.state.transcript.is_following());
+    assert_eq!(cursor(&d), before);
+    d.state.skills_dialog = Some(metacodes_tui::app::skills::SkillsDialog::new(
+        None,
+        Vec::new(),
+    ));
+    d.event(mouse(MouseEventKind::ScrollDown, row));
+    assert_ne!(cursor(&d), before);
 }

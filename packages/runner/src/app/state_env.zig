@@ -58,6 +58,7 @@
 //!   base64 line of a pasted key can end in `=` and look like `NAME=`.
 
 const std = @import("std");
+const startup_view = @import("metacodes-base").app.startup_view;
 const builtin = @import("builtin");
 const is_windows = builtin.os.tag == .windows;
 const pfs = @import("metacodes-internal").platform.fs;
@@ -69,11 +70,11 @@ pub const bundled_models_toml = @import("metacodes-internal").api.model_context.
 
 pub const file_name = ".env";
 pub const example_file_name = ".env.example";
-pub const provider_variable = "METACODES_PROVIDER";
+pub const provider_variable = startup_view.provider_variable;
 pub const model_variable = "METACODES_MODEL";
 /// A preset of config.json by name (#489); in the file it comes before the
 /// file's `METACODES_PROVIDER` (`packages/runner/src/app/startup_order.zig`, level 6).
-pub const preset_variable = "METACODES_PRESET";
+pub const preset_variable = startup_view.preset_variable;
 /// The how-to page every hint about the file links.
 pub const guide_url = "https://github.com/metask-ai/metacodes/blob/main/doc/LOCAL_CONFIG.md";
 /// A configuration file of a few dozen lines; anything near this is not one.
@@ -312,18 +313,7 @@ pub fn allowlistFrom(
 
 // ── the loaded file ─────────────────────────────────────────────────────────
 
-pub const Status = enum {
-    /// The host has no state root, so there is no file.
-    no_state_root,
-    absent,
-    read,
-    /// It exists but could not be opened or read.
-    unreadable,
-    /// A directory, a FIFO, a socket: never opened for reading.
-    not_a_file,
-    /// Larger than `max_file_bytes`.
-    too_large,
-};
+pub const Status = startup_view.EnvState;
 
 pub const Ignored = struct {
     name: []const u8,
@@ -440,15 +430,7 @@ pub const Loaded = struct {
     }
 };
 
-pub const Choice = union(enum) {
-    /// Neither `METACODES_PROVIDER` nor any provider's key.
-    none,
-    /// `METACODES_PROVIDER` (`named`), or the one provider whose key the file
-    /// holds. `name` is a provider id or alias, as `--provider` takes.
-    provider: struct { name: []const u8, named: bool },
-    /// Keys of several providers and no `METACODES_PROVIDER`: their ids.
-    several: []const []const u8,
-};
+pub const Choice = startup_view.Choice;
 
 /// Whether `<state_root>/.env` exists in any form, without opening it: a
 /// host builds the allowlist only when there is a file to apply it to.

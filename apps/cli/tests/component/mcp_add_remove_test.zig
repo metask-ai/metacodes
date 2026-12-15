@@ -124,6 +124,7 @@ test "L2 mcp add writes a stdio server a new session connects; every other key s
         "in a running session, run /mcp reconnect gate",
     }, &.{"Checking 'gate'"});
     try testing.expect(std.mem.indexOf(u8, added.stdout, "mcp login") == null);
+    try testing.expect(!pfs.exists(try std.fs.path.joinZ(a, &.{ home.state_root, "logs", "mcp" })));
     try testing.expectEqual(@as(u32, 0o600), try fileMode(home.config_path));
 
     const written = try home.config();
@@ -290,10 +291,11 @@ test "L2 mcp add checks the server: a 401 names the login command, a live one it
         "Checked: the server requires authorization (401/403); log in: metacodes mcp login locked.",
     }, &.{});
     const live_json = try std.fmt.allocPrint(a, "{{\"type\":\"http\",\"url\":\"{s}\",\"aFieldNoVersionReads\":1}}", .{live_url});
-    _ = try home.expectRun(&.{ "add-json", "live", live_json }, 0, &.{
+    const added = try home.expectRun(&.{ "add-json", "live", live_json }, 0, &.{
         "Added MCP server 'live' (http ",
-        "Checked: connected, ",
+        "Checked: connected, 1 tools (MCP 2025-06-18).",
     }, &.{});
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, added.stdout, "Checked: "));
     const written = try home.config();
     const broken = try std.mem.replaceOwned(u8, a, written, "\"mcpServers\": {", "\"mcpServers\": {\"broken\": {\"type\": \"http\"},");
     try testing.expect(!std.mem.eql(u8, broken, written));
@@ -301,9 +303,13 @@ test "L2 mcp add checks the server: a 401 names the login command, a live one it
 
     const listed = try home.expectRun(&.{"list"}, 0, &.{
         "    status: the server requires authorization (401/403); log in: metacodes mcp login locked\n",
-        "    status: connected, ",
+        "    status: connected, 1 tools (MCP 2025-06-18)",
         "/ broken: http server has no url",
     }, &.{"Checking 2 MCP servers"});
     try testing.expect(std.mem.indexOf(u8, try home.config(), "aFieldNoVersionReads") != null);
     _ = listed;
+
+    _ = try home.expectRun(&.{ "add", "locked", locked_url, "--force", "--header", "aUtHoRiZaTiOn=Unsupported" }, 0, &.{
+        "Checked: the server refused the configured credentials (401/403).",
+    }, &.{});
 }

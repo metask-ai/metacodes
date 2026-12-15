@@ -1,6 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const cc = @import("test_runner");
 const core = @import("test_core");
 const process = @import("platform").process;
 
@@ -184,8 +183,8 @@ test "MCP OAuth: configuration reaches the wire — startup connects an sse serv
 
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    var status: cc.app_mcp_startup.Status = .{};
-    const startup = try cc.app_mcp_startup.Startup.begin(arena.allocator(), &status, .{
+    var status: core.mcp_startup.Status = .{};
+    const startup = try core.mcp_startup.Startup.begin(arena.allocator(), &status, .{
         .io = std.testing.io,
         .state_root = state_root,
         .home = state_root,

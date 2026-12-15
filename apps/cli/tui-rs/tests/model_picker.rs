@@ -4,6 +4,8 @@ use common::Driver;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
+use crossterm::event::MouseEvent;
+use crossterm::event::MouseEventKind;
 use metacodes_tui::app::Event;
 use metacodes_tui::app::model_picker::Key;
 use metacodes_tui::app::model_picker::Outcome;
@@ -243,8 +245,8 @@ fn tab_cycles_the_scope_and_the_key_line_shows_it() {
         "{lines:#?}"
     );
     assert_eq!(lines[0].width(), 99);
-    assert_eq!(lines[1], "  Search: Type to filter…");
-    assert_eq!(lines[2], format!("  {}", "─".repeat(97)));
+    assert_eq!(lines[1], "  Search: ");
+    assert_eq!(lines[2], format!("{}{}", " ".repeat(10), "─".repeat(24)));
     assert_eq!(
         lines.last().unwrap(),
         &format!(
@@ -283,8 +285,8 @@ fn the_picker_draws_rows_controls_and_keys() {
         lines[0].ends_with("apply to  [this session]  from now on  this turn"),
         "{lines:#?}"
     );
-    assert_eq!(lines[1], "  Search: Type to filter…");
-    assert_eq!(lines[2], format!("  {}", "─".repeat(77)));
+    assert_eq!(lines[1], "  Search: ");
+    assert_eq!(lines[2], format!("{}{}", " ".repeat(10), "─".repeat(24)));
     assert_eq!(lines[3], "  metask");
     assert!(lines[4].starts_with("  >* GLM-5"), "{lines:#?}");
     assert!(lines[4].ends_with("  200K"), "{lines:#?}");
@@ -1613,7 +1615,7 @@ fn monochrome_and_no_color_render_without_color_dependency() {
                 assert!(track.contains('-'), "{track}");
                 assert!(track.contains('o'), "{track}");
                 assert!(track.contains('>'), "{track}");
-                assert!(screen.contains("Search: Type to filter..."), "{screen}");
+                assert!(screen.contains("Search:"), "{screen}");
                 assert!(
                     screen.contains(
                         "^/v navigate | </> effort | enter select | tab scope | esc cancel"
@@ -1749,7 +1751,7 @@ fn replying_with_active_notice_fits_inside_80x24_without_clipping_footer() {
     let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
     term.draw(|f| view::render(&d.state, f)).unwrap();
     let screen = format!("{}", term.backend());
-    assert!(screen.contains("Search: Type to filter…"), "{screen}");
+    assert!(screen.contains("Search:"), "{screen}");
     assert!(screen.contains("switch failed"), "{screen}");
     assert!(screen.contains("Effort    ◀"), "{screen}");
     assert!(
@@ -1762,4 +1764,120 @@ fn replying_with_active_notice_fits_inside_80x24_without_clipping_footer() {
         screen.contains("a change takes effect on the next turn"),
         "{screen}"
     );
+}
+
+fn mouse(kind: MouseEventKind, row: u16) -> Event {
+    Event::Mouse(MouseEvent {
+        kind,
+        column: 5,
+        row,
+        modifiers: KeyModifiers::NONE,
+    })
+}
+
+fn wheel_driver() -> Driver {
+    let dir = tempfile::tempdir().unwrap();
+    let mut d = Driver::new("", 80, 40, dir.path());
+    d.kernel.offers = Some(catalog());
+    d.state.offer_in_use = Some("m3".into());
+    d.state.mouse = true;
+    for i in 0..120 {
+        d.state
+            .transcript
+            .push(CellKind::CommandResult, &format!("line {i}"));
+    }
+    d.event(ctrl_o());
+    assert!(d.state.picker.is_some());
+    d
+}
+
+#[test]
+fn the_wheel_over_the_model_list_moves_the_selection_and_leaves_the_transcript() {
+    let mut d = wheel_driver();
+    let areas = view::layout(&d.state);
+    assert!(areas.dialog.height > 0);
+    let row = areas.dialog.y + areas.dialog.height / 2;
+    let before = d.state.picker.as_ref().unwrap().cursor;
+    assert!(d.state.transcript.is_following());
+    d.event(mouse(MouseEventKind::ScrollDown, row));
+    let down = d.state.picker.as_ref().unwrap().cursor;
+    assert_ne!(down, before);
+    assert!(d.state.transcript.is_following());
+    d.event(mouse(MouseEventKind::ScrollUp, row));
+    assert_eq!(d.state.picker.as_ref().unwrap().cursor, before);
+    assert!(d.state.transcript.is_following());
+}
+
+#[test]
+fn the_wheel_over_the_transcript_scrolls_it_and_leaves_the_model_list() {
+    let mut d = wheel_driver();
+    let areas = view::layout(&d.state);
+    assert!(areas.transcript.height > 0);
+    let before = d.state.picker.as_ref().unwrap().cursor;
+    d.event(mouse(MouseEventKind::ScrollUp, 0));
+    assert!(!d.state.transcript.is_following());
+    assert_eq!(d.state.picker.as_ref().unwrap().cursor, before);
+    d.event(mouse(MouseEventKind::ScrollDown, 0));
+    d.event(mouse(MouseEventKind::ScrollDown, 0));
+    assert!(d.state.transcript.is_following());
+    assert_eq!(d.state.picker.as_ref().unwrap().cursor, before);
+}
+
+#[test]
+fn the_wheel_over_the_dialog_clears_a_kept_selection() {
+    let mut d = wheel_driver();
+    let areas = view::layout(&d.state);
+    let row = areas.dialog.y;
+    let sel = metacodes_tui::app::terminal::Selection {
+        anchor: (2, 0),
+        focus: (8, 0),
+    };
+    d.state.selection = Some(metacodes_tui::app::terminal::SelectionState::Kept(sel));
+    d.event(mouse(MouseEventKind::ScrollDown, row));
+    assert!(d.state.selection.is_none());
+}
+
+#[test]
+fn a_higher_priority_overlay_keeps_the_wheel_for_the_transcript() {
+    let mut d = wheel_driver();
+    d.state.help_dialog = Some(metacodes_tui::app::help::HelpDialog::new(0));
+    let areas = view::layout(&d.state);
+    let row = areas.dialog.y;
+    let before = d.state.picker.as_ref().unwrap().cursor;
+    d.event(mouse(MouseEventKind::ScrollUp, row));
+    assert_eq!(d.state.picker.as_ref().unwrap().cursor, before);
+}
+
+#[test]
+fn the_empty_search_box_has_no_placeholder_and_a_short_underline_at_the_input() {
+    let p = picker(None);
+    for unicode in [true, false] {
+        let glyph = if unicode { "─" } else { "-" };
+        let lines = text(&view::model_picker::lines_for(&p, 100, false, unicode));
+        assert_eq!(lines[1], "  Search: ");
+        assert_eq!(lines[2], format!("{}{}", " ".repeat(10), glyph.repeat(24)));
+        assert!(!lines.iter().any(|l| l.contains("Type to filter")));
+        let rule = format!("  {}", glyph.repeat(97));
+        if unicode {
+            assert!(lines.iter().skip(3).any(|l| *l == rule), "{lines:#?}");
+        }
+        assert_eq!(
+            view::model_picker::cursor_pos_for(&p, 100, unicode),
+            Some((10, 1))
+        );
+    }
+}
+
+#[test]
+fn the_search_underline_is_clamped_on_a_narrow_terminal() {
+    use unicode_width::UnicodeWidthStr;
+    let p = picker(None);
+    for cols in [12u16, 16, 24, 30, 36] {
+        let lines = text(&view::model_picker::lines_for(&p, cols, false, true));
+        let underline = &lines[2];
+        assert!(underline.width() < cols as usize, "{cols}: {underline:?}");
+        let dashes = underline.chars().filter(|c| *c == '─').count();
+        assert_eq!(dashes, (cols as usize - 1).saturating_sub(10).min(24));
+        assert!(underline.starts_with(&" ".repeat(10.min(cols as usize - 1))));
+    }
 }

@@ -36,13 +36,13 @@
 //!   and `resets_at` (unix seconds), or `usage_not_included` for a plan
 //!   without Codex. Neither is retried (`api/openai_client.zig`).
 //!
-//! The model list is static (plan appendix B, 2026-11). The backend lists the
-//! models it serves at `/models?client_version=<version>`, filtered by each
-//! model's minimum client version; this client sends its own version, never
-//! the Codex CLI's, so it may see fewer than the Codex CLI does. Context
-//! windows are OpenCode's figures for ChatGPT-plan requests (272k, 500k from
-//! GPT-6.1 on); the backend has not been asked. Every quote is `unknown`: the
-//! plan is a monthly fee.
+//! The model list is generated into `chatgpt_codex_models.zig` from
+//! `openai/codex`'s `codex-rs/models-manager/models.json` by
+//! `scripts/sync_codex_models.py`. The backend lists the models it serves at
+//! `/models?client_version=<version>`, filtered by each model's minimum client
+//! version; this client sends its own version, never the Codex CLI's, so it may
+//! see fewer than the Codex CLI does. Every quote is `unknown`: the plan is a
+//! monthly fee.
 //!
 //! Not done: the device-code sign-in the Codex CLI offers for SSH sessions
 //! (`/api/accounts/deviceauth/*`, plan appendix B §7), the usage headers
@@ -55,6 +55,7 @@ const offer = @import("../offer.zig");
 const profile = @import("../profile.zig");
 const controls = @import("../controls.zig");
 const request_profile = @import("../request_profile.zig");
+const generated_models = @import("chatgpt_codex_models.zig");
 
 const Slug = ids.Slug;
 
@@ -100,16 +101,15 @@ const CAPABILITIES = (offer.CapabilityMatrix{
     .with(.streaming, .supported)
     .with(.reasoning, .supported);
 
-const WINDOW_272K: u32 = 272_000;
-const WINDOW_500K: u32 = 500_000;
+const MIN_CONTEXT_WINDOW: u32 = 272_000;
 
-fn model(comptime request_model_id: []const u8, comptime display_name: []const u8, comptime window: u32) profile.ModelEntry {
+fn model(comptime entry: generated_models.Entry) profile.ModelEntry {
     return .{
-        .request_model_id = request_model_id,
-        .display_name = display_name,
-        .canonical_model_id = "openai/" ++ request_model_id,
+        .request_model_id = entry.request_model_id,
+        .display_name = entry.display_name,
+        .canonical_model_id = "openai/" ++ entry.request_model_id,
         .limits = .{
-            .context_window = window,
+            .context_window = entry.context_window,
             .token_counting = .{ .mode = .provider_reported, .unit = .tokens },
             .provenance = offer.Provenance.known(.builtin_profile, null),
         },
@@ -118,22 +118,12 @@ fn model(comptime request_model_id: []const u8, comptime display_name: []const u
     };
 }
 
-/// Plan appendix B (2026-11), newest first. The first is what a start that
-/// names no model uses. GPT-6.2 (2026-11-18, OpenAI's model page): Sol "for
-/// everyday tasks", Astra "for demanding projects", each at its default
-/// context in Codex; Sol leads, as the page's example configuration and the
-/// Codex app's default do.
-const MODELS = [_]profile.ModelEntry{
-    model("gpt-6.2-sol", "GPT-6.2 Sol", WINDOW_500K),
-    model("gpt-6.2-astra", "GPT-6.2 Astra", WINDOW_272K),
-    model("gpt-6.1-sol", "GPT-6.1 Sol", WINDOW_500K),
-    model("gpt-6.1-terra", "GPT-6.1 Terra", WINDOW_500K),
-    model("gpt-6-astra", "GPT-6 Astra", WINDOW_272K),
-    model("gpt-6-sol", "GPT-6 Sol", WINDOW_272K),
-    model("gpt-6-luna", "GPT-6 Luna", WINDOW_272K),
-    model("gpt-5.6-sol", "GPT-5.6 Sol", WINDOW_272K),
-    model("gpt-5.6-terra", "GPT-5.6 Terra", WINDOW_272K),
-    model("gpt-5.6-luna", "GPT-5.6 Luna", WINDOW_272K),
+const MODELS: [generated_models.entries.len]profile.ModelEntry = blk: {
+    var out: [generated_models.entries.len]profile.ModelEntry = undefined;
+    for (generated_models.entries, 0..) |entry, idx| {
+        out[idx] = model(entry);
+    }
+    break :blk out;
 };
 
 const ROUTES = [_]profile.ProtocolRoute{.{
@@ -233,18 +223,21 @@ test "chatgpt-codex: a used-up plan and a plan without Codex are not retried" {
     try std.testing.expectEqual(profile.ErrorClass.auth_expired, classifyError(401, ""));
 }
 
-test "chatgpt-codex: GPT-6.2 Sol leads the list, so a start that names no model uses it" {
-    try std.testing.expectEqualStrings("gpt-6.2-sol", MODELS[0].request_model_id);
-    try std.testing.expectEqual(WINDOW_500K, MODELS[0].limits.context_window.?);
-    try std.testing.expectEqualStrings("gpt-6.2-astra", MODELS[1].request_model_id);
-    try std.testing.expectEqual(WINDOW_272K, MODELS[1].limits.context_window.?);
+test "chatgpt-codex: MODELS mirrors generated_models in order, so a start without --model uses the first entry" {
+    try std.testing.expect(MODELS.len > 0);
+    try std.testing.expectEqual(generated_models.entries.len, MODELS.len);
+    for (MODELS, generated_models.entries) |actual, expected| {
+        try std.testing.expectEqualStrings(expected.request_model_id, actual.request_model_id);
+        try std.testing.expectEqualStrings(expected.display_name, actual.display_name);
+        try std.testing.expectEqual(expected.context_window, actual.limits.context_window.?);
+    }
 }
 
 test "chatgpt-codex: every model is a Responses model with reasoning levels the neutral type carries" {
-    try std.testing.expectEqual(@as(usize, 10), MODELS.len);
+    try std.testing.expectEqual(generated_models.entries.len, MODELS.len);
     for (MODELS) |entry| {
         const spec = controls.findSpec(entry.controls, "reasoning_effort").?;
         for (spec.allowed_values) |value| try std.testing.expect(@import("../../types.zig").ReasoningEffort.parse(value) != null);
-        try std.testing.expect(entry.limits.context_window.? >= WINDOW_272K);
+        try std.testing.expect(entry.limits.context_window.? >= MIN_CONTEXT_WINDOW);
     }
 }

@@ -19,7 +19,7 @@ const std = @import("std");
 const credential = @import("metacodes-internal").provider.credential;
 const profile_mod = @import("metacodes-internal").provider.profile;
 const ids = @import("metacodes-internal").provider.ids;
-const startup_order = @import("startup_order.zig");
+const startup_view = @import("metacodes-base").app.startup_view;
 
 /// Where the credential of the route a session runs on came from: who bills
 /// the session (第十节第 2 条 of the login/logout design, #484). The banner
@@ -80,7 +80,7 @@ pub const PresetUnavailable = struct {
     name: []const u8 = "",
     config_path: []const u8 = "",
     why: []const u8 = "",
-    sign_in_again: ?startup_order.SignIn = null,
+    sign_in_again: ?startup_view.SignIn = null,
 };
 
 pub const DirectoryUnchosen = struct {

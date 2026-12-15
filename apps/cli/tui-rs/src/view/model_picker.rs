@@ -20,8 +20,7 @@ use crate::text::truncate_to_width;
 
 const TITLE: &str = "Model";
 const SEARCH_PREFIX: &str = "Search: ";
-const SEARCH_PLACEHOLDER: &str = "Type to filter…";
-const SEARCH_PLACEHOLDER_ASCII: &str = "Type to filter...";
+const SEARCH_UNDERLINE: usize = 24;
 const NEXT_TURN: &str = "a change takes effect on the next turn";
 const GUTTER: usize = 12;
 const WINDOW: usize = 6;
@@ -198,15 +197,7 @@ fn search_lines(
     };
     let mut spans = vec![Span::raw("  "), Span::raw(SEARCH_PREFIX.to_string())];
     let (used, cursor_x) = if picker.filter.is_empty() {
-        let placeholder = if unicode {
-            SEARCH_PLACEHOLDER
-        } else {
-            SEARCH_PLACEHOLDER_ASCII
-        };
-        let hint = clip(placeholder, avail);
-        let u = prefix_w + hint.width();
-        spans.push(Span::styled(hint, theme::dim()));
-        (u, prefix_w)
+        (prefix_w, prefix_w)
     } else {
         let text_room = avail.saturating_sub(1);
         let shown = tail_clip(&picker.filter, text_room, unicode);
@@ -220,7 +211,14 @@ fn search_lines(
         spans.push(Span::styled(b, theme::dim()));
     }
     let cursor = (cursor_x < limit).then_some((cursor_x as u16, 1));
-    (vec![Line::from(spans), rule_line(cols)], cursor)
+    let underline = Line::from(vec![
+        Span::raw(" ".repeat(prefix_w.min(limit))),
+        Span::styled(
+            (if unicode { "─" } else { "-" }).repeat(SEARCH_UNDERLINE.min(after_prefix)),
+            theme::dim(),
+        ),
+    ]);
+    (vec![Line::from(spans), underline], cursor)
 }
 
 pub fn cursor_pos(picker: &Picker, width: u16) -> Option<(u16, u16)> {
