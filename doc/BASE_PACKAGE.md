@@ -80,6 +80,14 @@ outlook and the names of accepted and ignored variables. Render it before
 releasing the local configuration and the caller's arena. Credential values
 stay out of the preview.
 
+For provider commands, `app.provider_keys.Reader` lists variable names
+and their sources without returning their values. A probe can request
+a specific variable or the API key for a profile. Shell values borrow the
+process environment. Local values are copied into the command arena before
+the configuration is wiped. A stored key stays with the SDK. After login,
+`Overrides` borrows the active session or the freshly loaded configuration
+until the terminal has formatted the notice.
+
 For a one-shot MCP check, the CLI passes an `app.mcp_probe.Request` to the
 product runtime. Adding a server selects its name, listing selects all
 servers, and `--no-check` skips the call. The runtime waits for the selected

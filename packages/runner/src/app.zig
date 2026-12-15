@@ -7,6 +7,8 @@
 
 const std = @import("std");
 const inputs = @import("metacodes-base").app.session_inputs;
+const provider_keys = @import("metacodes-base").app.provider_keys;
+const startup_view = @import("metacodes-base").app.startup_view;
 const next_step = @import("metacodes-base").next_step;
 const pfs = @import("metacodes-internal").platform.fs;
 const platform_signal = @import("metacodes-internal").platform.signal;
@@ -5865,6 +5867,15 @@ pub const App = struct {
             },
             .host_command = app.command_name,
         };
+    }
+
+    pub fn keyOverrides(app: *const App) provider_keys.Overrides {
+        return .{ .ctx = app, .find = keyOverride };
+    }
+
+    fn keyOverride(ctx: *const anyopaque, arena: std.mem.Allocator, aliases: []const startup_view.KeyEnv) ?provider_keys.Override {
+        const app: *const App = @ptrCast(@alignCast(ctx));
+        return @import("configuration.zig").sessionOverride(arena, app.stateRoot(), app.config.credential_env_fallback, aliases);
     }
 
     pub fn sessionCommands(app: *App) @import("metacodes-base").app.session_commands.Commands {

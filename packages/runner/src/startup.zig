@@ -66,8 +66,6 @@ const recorder = @import("metacodes-internal").core.recorder;
 const host_check = @import("metacodes-internal").core.host_check;
 const teammate_route_mod = @import("app/teammate_route.zig");
 
-pub const no_key_placeholder = configuration.no_key_placeholder;
-
 pub const arguments = @import("arguments.zig");
 pub const configuration = @import("configuration.zig");
 pub const HelpPrinters = arguments.HelpPrinters;

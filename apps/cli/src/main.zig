@@ -854,7 +854,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, dir
         kernel_runtime.start(.{ .state_dir = state_dir, .sessions_dir = sessions_dir, .release_layout = build_options.release_layout }) catch return 2;
     }
     if (std.mem.eql(u8, cmd, "mcp")) return @import("app/mcp_cli.zig").run(&args, allocator, .{ .io = init.io, .check = configuration.checkMcp }, state_dir, invokedCommand(allocator));
-    if (std.mem.eql(u8, cmd, "providers")) return @import("app/providers_cli.zig").run(&args, allocator, init.io, state_dir, invokedCommand(allocator));
+    if (std.mem.eql(u8, cmd, "providers")) return app_providers_cli.run(&args, allocator, configuration.providerKeys(allocator, state_dir), invokedCommand(allocator));
     if (std.mem.eql(u8, cmd, "terminal-setup")) return @import("app/terminal_setup/cli.zig").run(&args, allocator, init.io, state_dir);
     if (std.mem.eql(u8, cmd, "logout")) {
         if (args.next()) |extra| {
@@ -1553,7 +1553,7 @@ fn warnShadowed(gpa: std.mem.Allocator, state_dir: []const u8, id: []const u8) b
     var local = loadLocalConfig(gpa, arena.allocator(), state_dir);
     defer local.deinit();
     var buffer: [std.fs.max_path_bytes + 256]u8 = undefined;
-    const notice = app_providers_cli.storedKeyShadowNotice(gpa, id, state_dir, local.lookup(), &buffer) orelse return false;
+    const notice = app_providers_cli.storedKeyShadowNotice(gpa, id, configuration.localOverrides(&local), &buffer) orelse return false;
     std.debug.print("warning: {s}\n", .{notice});
     return true;
 }
