@@ -6,12 +6,25 @@ const hooks = permission.hooks;
 
 pub const Error = permission.settings.RuleSetError;
 
-pub const Snapshot = struct {
-    allow: []const []const u8,
-    ask: []const []const u8,
-    deny: []const []const u8,
-    remembered: usize,
-};
+const inputs = @import("metacodes-base").app.session_inputs;
+pub const Snapshot = inputs.PermissionRules;
+
+pub fn forSession(app: *App) inputs.Permissions {
+    return .{ .ctx = app, .snapshot = readSnapshot };
+}
+
+fn readSnapshot(ctx: *anyopaque, arena: std.mem.Allocator) Error!Snapshot {
+    return snapshot(@ptrCast(@alignCast(ctx)), arena);
+}
+
+pub fn remember(ctx: *anyopaque, tool: []const u8, choice: @import("metacodes-base").wire_v1.PermissionChoice) void {
+    const app: *App = @ptrCast(@alignCast(ctx));
+    switch (choice) {
+        .allow_always => rememberAllow(app, tool),
+        .deny_tool_session => rememberDeny(app, tool),
+        .allow_once, .deny_once => {},
+    }
+}
 
 pub fn snapshot(app: *App, arena: std.mem.Allocator) Error!Snapshot {
     var allow: Collector = .{};

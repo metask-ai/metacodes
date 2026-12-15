@@ -1129,7 +1129,7 @@ test "L2 metask api-key route: App.init binds metask dialect before any /model c
     try std.testing.expectEqual(@as(?core.api_dialect.Vendor, .metask), app.api_client.declared_dialect.route);
     try std.testing.expectEqual(@as(?core.api_dialect.Vendor, .metask), app.agent_jobs.?.dialect.route);
     try std.testing.expectEqual(@as(?core.api_dialect.Vendor, .metask), app.swarm.dialect.route);
-    const abi_route = try cc.session_open.route(app);
+    const abi_route = try cc.session_open.route(app.sessionRoute());
     try std.testing.expectEqualStrings("metask", abi_route.dialect.?.route.?);
 
     const levels = [_]core.types_mod.ReasoningEffort{ .minimal, .medium, .xhigh };
@@ -1169,6 +1169,11 @@ test "L2 metask api-key route: App.initWithOptions does not bind metask dialect 
     defer unbound_app.deinit();
     try std.testing.expect(unbound_app.config.dialect.bound() == null);
     try std.testing.expect(unbound_app.api_client.declared_dialect.bound() == null);
+    unbound_app.config.auth_scheme = .{ .api_key_header = "x" ** 250 };
+    const placeholder = try cc.session_open.route(unbound_app.sessionRoute());
+    try std.testing.expectEqualStrings("unbound", placeholder.model);
+    try std.testing.expectEqualStrings("none", placeholder.api_key);
+    try std.testing.expect(placeholder.auth_scheme.text() == null and placeholder.dialect == null);
 
     var zai_cfg = try case.config(&unbound_argv);
     zai_cfg.provider_profile = "zai-coding-plan";

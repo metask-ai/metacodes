@@ -234,11 +234,12 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     var mcp_client: mcp_status.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = first_config.workspace_root };
     abi_start.skill_workspace_root = first_config.workspace_root;
     abi_start.skill_workspace_home = first_config.workspace_home;
-    abi_start.skills = try resolveSkills(app, allocator, kernel, first_config.workspace_root, first_config.workspace_home);
+    abi_start.skills = try session_open.resolveSkills(app.sessionSkills(), allocator, kernel, first_config.workspace_root, first_config.workspace_home);
     abi_start.skills_stale = abi_start.skills.?.handle == null;
     mcp_client.connect(allocator, null) catch {
+        const fallback = try session_open.runPolicyJson(app.sessionPolicy(), allocator, .{ .configured_mcp = false });
         allocator.free(abi_start.policy_json);
-        abi_start.policy_json = try session_open.runPolicyJson(app, allocator, .{ .configured_mcp = false });
+        abi_start.policy_json = fallback;
     };
     app.releaseTranscriptWriterForAbi();
     var teamwork_session: teamwork.Session = .{};
@@ -835,7 +836,7 @@ const AbiStart = struct {
     }
 
     fn config(self: *const AbiStart, app: *app_mod.App, session_id: AbiSessionId) error{ProviderNotOnAbi}!abi_session.Config {
-        var built = self.boundConfig(app, session_id, try abiRoute(app));
+        var built = self.boundConfig(app, session_id, try session_open.route(app.sessionRoute()));
         if (app.unbound() != null and session_id == .new) {
             built.saved_session_id = "";
             built.new_session_id = "";
@@ -847,7 +848,7 @@ const AbiStart = struct {
     }
 
     fn boundConfig(self: *const AbiStart, app: *app_mod.App, session_id: AbiSessionId, route: abi_session.Route) abi_session.Config {
-        return session_open.config(app, .{
+        return session_open.config(app.sessionWorkspace(), .{
             .route = route,
             .session_id = session_id,
             .permission_mode_code = abiPermissionCode(if (self.mode) |mode| AbiMode.read(mode) else app.permMode()),
@@ -860,15 +861,6 @@ const AbiStart = struct {
 };
 
 const AbiSessionId = session_open.SessionId;
-
-const abiRoute = session_open.route;
-
-fn abiRouteTarget(app: *app_mod.App) error{ProviderNotOnAbi}!model_switch.Target {
-    return .{
-        .route = try abiRoute(app),
-        .effort = if (app.config.reasoning_effort) |effort| effort.name() else null,
-    };
-}
 
 const RouteNotice = struct {
     text: [1024]u8 = undefined,
@@ -919,7 +911,7 @@ fn syncAbiRoute(host: *const TurnHost) bool {
         };
         followForeground(host.app, host.frontend);
     }
-    const target = abiRouteTarget(host.app) catch {
+    const target = session_open.target(host.app.sessionRoute()) catch {
         host.route_notice.say("This route's authentication setting is too long to pass to the session; it stays on its previous model.", .{});
         return false;
     };
@@ -931,13 +923,11 @@ fn syncAbiRoute(host: *const TurnHost) bool {
     return true;
 }
 
-const resolveSkills = session_open.resolveSkills;
-
 fn startAbi(app: *app_mod.App, gpa: std.mem.Allocator) error{ OutOfMemory, InvalidPermissionRules }!AbiStart {
     var team = std.mem.zeroes(sdk.types.TeamConfigV1);
     team.struct_size = @sizeOf(sdk.types.TeamConfigV1);
     team.role_code = sdk.types.TEAM_ROLE_LEAD;
-    const rules = session_open.permissionRules(gpa, app) catch |err| switch (err) {
+    const rules = session_open.permissionRules(gpa, app_mod.PermissionPolicy.forSession(app)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidRule => {
             cmd_output.print("{s}A permission rule in your settings or --allowedTools/--disallowedTools cannot be parsed; fix it and start again.{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
@@ -949,7 +939,7 @@ fn startAbi(app: *app_mod.App, gpa: std.mem.Allocator) error{ OutOfMemory, Inval
         },
     };
     errdefer rules.destroy(gpa);
-    return .{ .policy_json = try session_open.runPolicyJson(app, gpa, .{ .configured_mcp = true }), .team = team, .rules = rules };
+    return .{ .policy_json = try session_open.runPolicyJson(app.sessionPolicy(), gpa, .{ .configured_mcp = true }), .team = team, .rules = rules };
 }
 
 fn printAbiNotice(_: *anyopaque, message: []const u8) void {
@@ -1092,7 +1082,7 @@ const TurnInput = struct {
             .ctx = app,
             .picker = picker,
             .persists = permission.alwaysComesBack(ctx.always_allow == .settings_file, ctx.match_ctx.home, ctx.match_ctx.project_root, app.project_dir),
-            .remember = session_open.rememberPermission,
+            .remember = app_mod.PermissionPolicy.remember,
             .fallback = .{ .ctx = app, .abort = cancel, .background = background },
         };
     }
@@ -1206,7 +1196,7 @@ fn refreshAbiCredential(host: *const TurnHost) void {
         return;
     };
     if (!refreshed) return;
-    const route = abiRoute(app) catch return;
+    const route = session_open.route(app.sessionRoute()) catch return;
     host.team.updateCredential(route, app.api_key) catch |err| {
         cmd_output.print("\x1b[33mwarning: the refreshed credential could not be handed to every teammate on this route ({s})\x1b[0m\n", .{@errorName(err)});
     };
@@ -1290,7 +1280,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
         return;
     }
     host.frontend.session().forgetRefusal();
-    session_open.followModelTiers(app, allocator, host.frontend.session()) catch |err| {
+    session_open.followModelTiers(app.sessionTiers(), allocator, host.frontend.session()) catch |err| {
         if (gen_region) |r| leaveGenerationRegion(r);
         const why = host.frontend.session().lastRefusal();
         cmd_output.print("\x1b[31mThis turn did not start: the session's sub-agent model tiers could not be updated ({s}).\x1b[0m\n", .{if (why.len > 0) why else foreground.failureText(err)});
@@ -1421,7 +1411,7 @@ fn backgroundLabel(request: foreground.Request) []const u8 {
 
 fn regrantSkills(app: *app_mod.App, skills: ?*skill_catalog.Catalog) void {
     const catalog = skills orelse return;
-    catalog.regrant(&app.skill_runtime);
+    catalog.regrant(app.sessionSkills());
 }
 
 fn refreshSkillCatalog(host: *const TurnHost) void {
@@ -1432,14 +1422,14 @@ fn refreshSkillCatalog(host: *const TurnHost) void {
     if (!host.start.skills_stale) return;
     const current = if (host.start.skills) |*catalog| catalog else return;
     const kernel = kernel_runtime.started() orelse return;
-    const next = resolveSkills(app, host.allocator, kernel, host.start.skill_workspace_root, host.start.skill_workspace_home) catch return;
+    const next = session_open.resolveSkills(app.sessionSkills(), host.allocator, kernel, host.start.skill_workspace_root, host.start.skill_workspace_home) catch return;
     host.start.skills_stale = !skill_catalog.Catalog.replace(host.allocator, current, next);
 }
 
 fn refreshPermissionRules(host: *const TurnHost) void {
     const previous = host.start.rules;
     if (app_mod.PermissionPolicy.rememberedCount(host.app) == previous.remembered) return;
-    const next = session_open.permissionRules(host.allocator, host.app) catch return;
+    const next = session_open.permissionRules(host.allocator, app_mod.PermissionPolicy.forSession(host.app)) catch return;
     previous.destroy(host.allocator);
     host.start.rules = next;
 }
@@ -1805,7 +1795,7 @@ fn startTeammates(host: *const TurnHost) void {
     const config = host.start.config(app, .{ .new = "" }) catch return;
     const project = app.project_dir_or_empty();
     const worktrees = app.config.teammate_out_of_process and project.len > 0;
-    const worktree_policy = if (worktrees) session_open.runPolicyJson(app, host.allocator, .{ .configured_mcp = false }) catch return else "";
+    const worktree_policy = if (worktrees) session_open.runPolicyJson(app.sessionPolicy(), host.allocator, .{ .configured_mcp = false }) catch return else "";
     defer if (worktrees) host.allocator.free(worktree_policy);
     host.team.fulfil(.{
         .lead = host.frontend.session(),

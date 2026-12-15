@@ -1110,7 +1110,7 @@ test "L2 session run policy: the provider's model tiers are sent, and a Session 
     fx.app.model_tiers_table = (try core.model_tiers.parseTableFromConfig(fx.app.allocator,
         \\{"model_tiers":{"anthropic":{"low":{"model":"tier-low-model","effort":"medium"},"high":{"effort":"high"}}}}
     )).?;
-    const policy = try cc.session_open.runPolicyJson(fx.app, a, .{ .configured_mcp = false });
+    const policy = try cc.session_open.runPolicyJson(fx.app.sessionPolicy(), a, .{ .configured_mcp = false });
     defer a.free(policy);
     try std.testing.expect(std.mem.indexOf(u8, policy, "\"model_tiers\":{\"low\":{\"model\":\"tier-low-model\",\"effort\":\"medium\"},\"mid\":{},\"high\":{\"effort\":\"high\"}}") != null);
     try runOneWebMessage(&fx);
@@ -1152,6 +1152,19 @@ test "L2 web ABI session: a sub-agent asked for the low tier gets the tier in fo
     try std.testing.expect(std.mem.indexOf(u8, second, "\"run_done\"") != null);
     try std.testing.expectEqual(@as(usize, 6), fx.mock.requestCount());
     try std.testing.expectEqualStrings("\"" ++ START_MODEL ++ "\"", try requestModel(fx.mock, 4));
+}
+
+test "L2 web ABI session: the route owns the complete authentication scheme or refuses it" {
+    var fx: AppFixture = undefined;
+    try fx.setup(&.{TEXT_SSE});
+    defer fx.deinit();
+    var name = [_]u8{'x'} ** 250;
+    fx.app.config.auth_scheme = .{ .api_key_header = name[0..249] };
+    const route = try cc.session_open.route(fx.app.sessionRoute());
+    name[0] = 'y';
+    try std.testing.expectEqualStrings("header:" ++ ("x" ** 249), route.auth_scheme.text().?);
+    fx.app.config.auth_scheme = .{ .api_key_header = &name };
+    try std.testing.expectError(error.ProviderNotOnAbi, cc.session_open.target(fx.app.sessionRoute()));
 }
 
 test "L2 web ABI session: the route's authentication scheme decides the header the credential travels in" {

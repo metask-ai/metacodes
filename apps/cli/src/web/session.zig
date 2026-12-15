@@ -377,8 +377,9 @@ pub const WebAbi = struct {
     pub fn init(gpa: std.mem.Allocator, session: *abi_session.Session, app: *app_mod.App) error{OutOfMemory}!WebAbi {
         var self: WebAbi = .{ .gpa = gpa, .session = session, .route = .{ .gpa = gpa }, .team = .{ .gpa = gpa, .api = session.api, .runtime = session.runtime } };
         errdefer self.deinit();
-        self.effort = if (app.config.reasoning_effort) |effort| effort.name() else null;
-        var opened = session_open.route(app) catch return self;
+        const active = app.sessionRoute();
+        self.effort = active.effort;
+        var opened = session_open.route(active) catch return self;
         opened.auth_scheme = .{};
         opened.dialect = null;
         try self.route.store(.{ .route = opened, .effort = self.effort });
@@ -580,7 +581,7 @@ pub const WebAbi = struct {
         if (app.currentSkills() != before) self.skills_stale = true;
         if (!self.skills_stale) return;
         const kernel = kernel_runtime.started() orelse return;
-        const next = session_open.resolveSkills(app, self.gpa, kernel, self.session.workspace_root, app.homeDir()) catch return;
+        const next = session_open.resolveSkills(app.sessionSkills(), self.gpa, kernel, self.session.workspace_root, app.homeDir()) catch return;
         defer next.destroy(self.gpa);
         if (next.handle == null) return;
         var reason: skill_catalog.Reason = .{};
@@ -593,8 +594,7 @@ pub const WebAbi = struct {
 
     fn follow(self: *WebAbi, app: *app_mod.App) abi_session.Error!void {
         _ = app.refreshRouteCredential() catch |err| log.warn("web", "the provider credential was not refreshed ({s}); continuing with the current one", .{@errorName(err)});
-        const desired_effort: ?[]const u8 = if (app.config.reasoning_effort) |effort| effort.name() else null;
-        const target: model_switch.Target = .{ .route = session_open.route(app) catch return error.Refused, .effort = desired_effort };
+        const target = session_open.target(app.sessionRoute()) catch return error.Refused;
         if (!self.route.matches(target)) {
             if (self.route.sameConnection(target.route)) {
                 if (!std.mem.eql(u8, self.route.model, target.route.model)) {
@@ -615,8 +615,8 @@ pub const WebAbi = struct {
             }
             self.route.store(target) catch self.route.forget();
         }
-        self.effort = desired_effort;
-        try session_open.followModelTiers(app, self.gpa, self.session);
+        self.effort = target.effort;
+        try session_open.followModelTiers(app.sessionTiers(), self.gpa, self.session);
         const code = permissionCode(app.permMode());
         if (code != modeCode(self.session.permission_mode)) try self.session.setPermissionMode(code);
         try self.publish();
@@ -668,7 +668,7 @@ fn waitForMcp(client: *mcp_status.Client, gpa: std.mem.Allocator, abort: *const 
 
 fn connectMcp(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started) bool {
     if (!kernelOwnsMcp(app)) return false;
-    var client: mcp_status.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = session_open.workspaceRoot(app) };
+    var client: mcp_status.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = app.sessionWorkspace().root };
     client.connect(gpa, null) catch |err| {
         const why = client.lastRefusal();
         log.warn("mcp", "the configured MCP servers were not connected: {s}", .{if (why.len > 0) why else @errorName(err)});
@@ -686,13 +686,14 @@ const TeammateStart = struct {
     team: sdk.types.TeamConfigV1,
 
     fn open(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started) !TeammateStart {
-        const rules = try session_open.permissionRules(gpa, app);
+        const rules = try session_open.permissionRules(gpa, app_mod.PermissionPolicy.forSession(app));
         errdefer rules.destroy(gpa);
-        const skills = try session_open.resolveSkills(app, gpa, kernel, session_open.workspaceRoot(app), app.homeDir());
+        const workspace = app.sessionWorkspace();
+        const skills = try session_open.resolveSkills(app.sessionSkills(), gpa, kernel, workspace.root, workspace.home);
         errdefer skills.destroy(gpa);
         const policy_json = try leadPolicy(app, gpa, kernelOwnsMcp(app));
         errdefer gpa.free(policy_json);
-        const worktree_policy_json = if (worktreePlacement(app)) try session_open.runPolicyJson(app, gpa, .{ .configured_mcp = false }) else null;
+        const worktree_policy_json = if (worktreePlacement(app)) try session_open.runPolicyJson(app.sessionPolicy(), gpa, .{ .configured_mcp = false }) else null;
         var team = std.mem.zeroes(sdk.types.TeamConfigV1);
         team.struct_size = @sizeOf(sdk.types.TeamConfigV1);
         team.role_code = sdk.types.TEAM_ROLE_LEAD;
@@ -707,8 +708,8 @@ const TeammateStart = struct {
     }
 
     fn config(self: *const TeammateStart, app: *app_mod.App) error{ProviderNotOnAbi}!abi_session.Config {
-        return session_open.config(app, .{
-            .route = try session_open.route(app),
+        return session_open.config(app.sessionWorkspace(), .{
+            .route = try session_open.route(app.sessionRoute()),
             .session_id = .{ .new = "" },
             .permission_mode_code = permissionCode(app.permMode()),
             .rules = &self.rules.set,
@@ -730,11 +731,11 @@ fn worktreePlacement(app: *app_mod.App) bool {
 
 fn leadPolicy(app: *app_mod.App, gpa: std.mem.Allocator, configured_mcp: bool) error{OutOfMemory}![]u8 {
     const stall = @import("../app/run_policy.zig").interactiveStall(app.config.stall_gate);
-    return session_open.runPolicyJson(app, gpa, .{ .configured_mcp = configured_mcp, .stall_gate = if (stall) |mode| @tagName(mode) else null });
+    return session_open.runPolicyJson(app.sessionPolicy(), gpa, .{ .configured_mcp = configured_mcp, .stall_gate = if (stall) |mode| @tagName(mode) else null });
 }
 
 pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started, resources: *abi_host.OwnedBackend) !*abi_session.Session {
-    resources.permission_memory = .{ .ctx = app, .remember = session_open.rememberPermission };
+    resources.permission_memory = .{ .ctx = app, .remember = app_mod.PermissionPolicy.remember };
     var refusal: abi_session.Refusal = .{};
     var host = resources.callbacks();
     host.open_refusal = &refusal;
@@ -744,7 +745,7 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
     };
     const policy = try leadPolicy(app, gpa, connectMcp(app, gpa, kernel));
     defer gpa.free(policy);
-    const rules = session_open.permissionRules(gpa, app) catch |err| {
+    const rules = session_open.permissionRules(gpa, app_mod.PermissionPolicy.forSession(app)) catch |err| {
         switch (err) {
             error.InvalidRule => log.err("web", "a permission rule in the settings or --allowedTools/--disallowedTools cannot be parsed; fix it and start again", .{}),
             error.ResourceLimit => log.err("web", "the permission rules exceed the limit (at most 1024 rules, 64 KiB each, 1 MiB in total); trim them and start again", .{}),
@@ -753,13 +754,14 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
         return err;
     };
     defer rules.destroy(gpa);
-    const route = try session_open.route(app);
-    const skills = try session_open.resolveSkills(app, gpa, kernel, session_open.workspaceRoot(app), app.homeDir());
+    const route = try session_open.route(app.sessionRoute());
+    const workspace = app.sessionWorkspace();
+    const skills = try session_open.resolveSkills(app.sessionSkills(), gpa, kernel, workspace.root, workspace.home);
     defer skills.destroy(gpa);
     var team = std.mem.zeroes(sdk.types.TeamConfigV1);
     team.struct_size = @sizeOf(sdk.types.TeamConfigV1);
     team.role_code = sdk.types.TEAM_ROLE_LEAD;
-    const config = session_open.config(app, .{
+    const config = session_open.config(workspace, .{
         .route = route,
         .session_id = if (app.config.resume_session != null) .{ .saved = app.session_id.asSlice() } else .{ .new = app.session_id.asSlice() },
         .permission_mode_code = permissionCode(app.permMode()),

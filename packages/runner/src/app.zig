@@ -6,6 +6,7 @@
 //! M1.5 起加入 AbortSignal + SIGINT 绑定。signal handler 只做 atomic store，async-signal-safe。
 
 const std = @import("std");
+const inputs = @import("metacodes-base").app.session_inputs;
 const next_step = @import("metacodes-base").next_step;
 const pfs = @import("metacodes-internal").platform.fs;
 const platform_signal = @import("metacodes-internal").platform.signal;
@@ -5773,6 +5774,97 @@ pub const App = struct {
     /// Shift+Tab:循环权限模式 default → acceptEdits → default。
     pub fn cyclePermMode(app: *App) void {
         app.setPermMode(nextPermMode(app.permMode()));
+    }
+
+    pub fn sessionRoute(app: *const App) inputs.Route {
+        const config = &app.config;
+        const dialect = config.dialect;
+        const protocol: inputs.Protocol, const base_url: []const u8 = switch (config.provider_kind) {
+            .anthropic => .{ .anthropic, app.api_client.base_url },
+            .openai => .{ if (config.openai_protocol == .responses) .openai_responses else .openai, app.openai_client.?.base_url orelse "" },
+            .gemini => .{ .gemini, app.gemini_client.?.base_url },
+            .bedrock => .{ .bedrock, app.bedrock_client.?.base_url },
+        };
+        return .{
+            .protocol = protocol,
+            .base_url = base_url,
+            .binding = if (app.unbound() != null) null else .{
+                .api_key = app.api_key,
+                .model = app.activeModel(),
+                .auth = if (config.auth_scheme) |scheme| switch (scheme) {
+                    .bearer => .bearer,
+                    .api_key_header => |name| .{ .api_key_header = name },
+                    .custom_header => |header| .{ .custom_header = .{ .name = header.name, .value_prefix = header.value_prefix } },
+                    .signed_adapter => |name| .{ .signed_adapter = name },
+                } else null,
+                .route_vendor = if (dialect.route) |vendor| @tagName(vendor) else null,
+                .model_vendor = if (dialect.model) |vendor| @tagName(vendor) else null,
+                .request_profile = if (dialect.request_profile) |profile| @tagName(profile) else null,
+            },
+            .effort = if (config.reasoning_effort) |effort| effort.name() else null,
+        };
+    }
+
+    pub fn sessionWorkspace(app: *const App) inputs.Workspace {
+        const project = app.project_dir_or_empty();
+        return .{
+            .root = if (project.len > 0) project else app.cwdAbs(),
+            .home = app.homeDir(),
+            .additional_dirs = app.additionalDirs(),
+            .agent_teams = app.config.agent_teams,
+            .effort = if (app.config.reasoning_effort) |effort| effort.name() else null,
+        };
+    }
+
+    pub fn sessionSkills(app: *const App) inputs.Skills {
+        return .{
+            .cwd = app.cwdAbs(),
+            .state_root = app.stateRoot(),
+            .additional_dirs = app.additionalDirs(),
+            .plugin_sources = if (app.plugin_snapshot) |snapshot| snapshot.skill_sources else &.{},
+            .ctx = &app.skill_runtime,
+            .visibility = skillVisibility,
+        };
+    }
+
+    fn skillVisibility(ctx: *const anyopaque, name: []const u8) inputs.Skills.Visibility {
+        const runtime: *const skill_cli_adapter.Runtime = @ptrCast(@alignCast(ctx));
+        return switch (runtime.overrideState(name)) {
+            .on => .on,
+            .name_only => .name_only,
+            .user_invocable_only => .user_invocable_only,
+            .off => .off,
+        };
+    }
+
+    pub fn sessionTiers(app: *const App) ?inputs.Tiers {
+        const configured = app.activeModelTiers() orelse return null;
+        return .{ .low = sessionTier(configured.low), .mid = sessionTier(configured.mid), .high = sessionTier(configured.high) };
+    }
+
+    fn sessionTier(spec: anytype) inputs.Tier {
+        return .{ .model = spec.model, .effort = if (spec.effort) |effort| @tagName(effort) else null };
+    }
+
+    pub fn sessionPolicy(app: *const App) inputs.Policy {
+        const config = &app.config;
+        return .{
+            .cwd = app.cwdAbs(),
+            .progress_updates_observe = config.progress_updates_observe,
+            .harnessmm = config.harnessmm,
+            .rsi = config.rsi,
+            .rsi_policy_path = config.rsi_policy_path,
+            .model_tiers = app.sessionTiers(),
+            .request_overrides = .{
+                .temperature = config.temperature,
+                .top_p = config.top_p,
+                .max_tokens = config.max_tokens,
+                .prompt_cache_key = config.prompt_cache_key,
+                .parallel_tool_calls = config.parallel_tool_calls,
+                .response_format = config.response_format,
+            },
+            .host_command = app.command_name,
+        };
     }
 
     pub fn sessionCommands(app: *App) @import("metacodes-base").app.session_commands.Commands {
