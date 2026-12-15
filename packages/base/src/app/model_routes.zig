@@ -13,6 +13,10 @@ pub const Session = struct {
     commit: *const fn (*anyopaque, offers.Commit) anyerror!Outcome,
     select: *const fn (*anyopaque, []const u8, []@FieldType(offers.OfferId, "bytes")) anyerror!Selection,
 
+    pub fn isBound(self: Session) bool {
+        return self.current(self.ctx).model != null;
+    }
+
     pub fn snapshot(self: Session, allocator: std.mem.Allocator) !offers.Snapshot {
         return self.list(self.ctx, allocator);
     }

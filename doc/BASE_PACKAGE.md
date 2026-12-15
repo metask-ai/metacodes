@@ -174,6 +174,17 @@ it before a catalog refresh, then discard the arena. Only tool events
 supply a matcher. A null command denotes an empty entry and a null
 timeout leaves the default implicit.
 
+Read `Interaction.status` when rendering `/status` or `/config`. The
+report borrows the active model and provider details until the next
+route or catalog change. A missing provider can still mean a bound
+session. Only a null binding suppresses the context line. Read context
+from the foreground SDK session and use the current permission mode
+and MCP connection state. For `/config path`, only read the state root.
+
+Use `model_routes.Session.isBound()` before sending input. The
+`write_notice` callback writes the applicable setup instructions for
+first start or rejected input. An empty result needs no display.
+
 Web and daemon adapters use `app.session_host.Session` to open an SDK
 session. The single-session adapter borrows its product session from the
 launcher. A multi-session daemon owns the pool and each session it takes

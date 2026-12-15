@@ -22,6 +22,25 @@ pub const Banner = struct {
     kg_unavailable: ?[]const u8,
 };
 
+pub const Status = struct {
+    model: []const u8,
+    binding: ?Binding,
+    skill_count: usize,
+
+    pub const Binding = struct {
+        provider: ?Provider,
+        credential: []const u8,
+        reasoning: ?[]const u8,
+    };
+
+    pub const Provider = struct {
+        name: []const u8,
+        channel: []const u8,
+        protocol: []const u8,
+        endpoint: []const u8,
+    };
+};
+
 pub const Section = enum { hooks, skills, agents };
 pub const Report = union(Section) {
     hooks: Hooks,

@@ -211,7 +211,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     if (app.startup_alert) |alert| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.danger, alert, session_theme.theme.reset });
     // A stored default passed over for want of a credential (#485): once.
     if (app.startup_notice) |notice| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.warn, notice, session_theme.theme.reset });
-    if (app.startsUnconfigured()) printFirstStartNotice(app);
+    const interaction = app.sessionInteraction();
+    printFirstStartNotice(&interaction, allocator);
 
     printStartupSuggestion(&suggestion_git);
 
@@ -275,7 +276,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     const skills_host = app.skillCommands();
     const product = app.sessionHost();
     const initial = product.launch(product.ctx);
-    var abi_start = try startAbi(product, app.sessionInteraction(), app.sessionUpdates(), initial, allocator);
+    var abi_start = try startAbi(product, interaction, app.sessionUpdates(), initial, allocator);
     defer abi_start.deinit(allocator);
     const first_id: AbiSessionId = if (startup.resumed != null) .{ .saved = product.id.asSlice() } else .{ .new = product.id.asSlice() };
     const first_route = session_open.route(initial.route) catch {
@@ -313,6 +314,13 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     if (tui_region) |*r| r.session_source = abi_mode.source();
 
     var loop_remaining: u32 = 0;
+    const status_view: StatusView = .{
+        .interaction = &abi_start.interaction,
+        .allocator = allocator,
+        .frontend = &frontend,
+        .mode = &abi_mode,
+        .mcp = &mcp_client,
+    };
     const turn_host: TurnHost = .{
         .app = app,
         .frontend = &frontend,
@@ -369,7 +377,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         }
         const queued_count = msg_queue.len() + @intFromBool(lead_reports.items.len > 0);
 
-        if (app.unbound() == null and try runLoopContinuationAbi(&turn_host, queued_count)) continue;
+        if (interaction.routes.isBound() and try runLoopContinuationAbi(&turn_host, queued_count)) continue;
 
         // tty:输入框(含状态/footer)由 readLineRaw 内的 RenderRegion 自画(钉底)。
         // 非 tty:保留裸 "> " prompt 供 pipe 模式可读。
@@ -553,7 +561,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 },
                 .compact => {
                     const messages = frontend.session().message_count;
-                    if (messages > 0 and refusedUnbound(app)) continue;
+                    if (messages > 0 and refusedUnbound(&interaction, allocator)) continue;
                     frontend.session().forgetRefusal();
                     const outcome = compactAbi(&turn_host) catch |err| {
                         const why = frontend.session().lastRefusal();
@@ -584,7 +592,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .retry => {
-                    if (refusedUnbound(app)) continue;
+                    if (refusedUnbound(&interaction, allocator)) continue;
                     if (frontend.session().message_count == 0) {
                         cmd_output.print("\x1b[33mNo user message to retry\x1b[0m\n", .{});
                         continue;
@@ -605,7 +613,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                         printEditableAbi(&turn_host);
                         continue;
                     }
-                    if (refusedUnbound(app)) continue;
+                    if (refusedUnbound(&interaction, allocator)) continue;
                     const edit = history_commands.Edit.parse(rest) catch |err| {
                         cmd_output.print("\x1b[33m{s}\x1b[0m\n", .{history_commands.editRefusal(err)});
                         continue;
@@ -623,7 +631,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .status => {
-                    printStatus(app, .{ .session = frontend.session(), .mode = AbiMode.read(&abi_mode), .mcp = &mcp_client });
+                    printStatus(status_view);
                     continue;
                 },
                 .feedback => {
@@ -733,11 +741,11 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 },
                 .config => {
                     const rest = std.mem.trim(u8, trimmed[7..], " \t");
-                    try handleConfigCmd(app, allocator, rest, .{ .session = frontend.session(), .mode = AbiMode.read(&abi_mode), .mcp = &mcp_client });
+                    try handleConfigCmd(status_view, rest);
                     continue;
                 },
                 .init => {
-                    if (refusedUnbound(app)) continue;
+                    if (refusedUnbound(&interaction, allocator)) continue;
                     // 对齐 cc:prompt 型命令——注入指令让模型扫码库写 CLAUDE.md(走正常 agent_loop)。
                     try runTurnAbi(&turn_host, .macro, .{ .text = &.{session_service.INIT_PROMPT} });
                     continue;
@@ -764,14 +772,14 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 // /btw <question>:侧问,不进对话历史(用临时 conversation 跑一次)
                 .btw => {
                     const question = command.args;
-                    if (refusedUnbound(app)) continue;
+                    if (refusedUnbound(&interaction, allocator)) continue;
                     if (question.len > 0 and !try awaitLocalTools(&turn_host)) continue;
                     askSideQuery(&turn_host, .{ .side_question = question });
                     continue;
                 },
                 // /recap:生成会话一行总结(不进历史)
                 .recap => {
-                    if (refusedUnbound(app)) continue;
+                    if (refusedUnbound(&interaction, allocator)) continue;
                     if (frontend.session().message_count >= 2 and !try awaitLocalTools(&turn_host)) continue;
                     askSideQuery(&turn_host, .recap);
                     continue;
@@ -808,12 +816,12 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                 },
                 // /commit 和 /review：把预置 prompt 注入为 user message，走正常 agent_loop 路径
                 .commit => {
-                    if (refusedUnbound(app)) continue;
+                    if (refusedUnbound(&interaction, allocator)) continue;
                     try runTurnAbi(&turn_host, .macro, .{ .text = &.{session_service.COMMIT_PROMPT} });
                     continue;
                 },
                 .review => {
-                    if (refusedUnbound(app)) continue;
+                    if (refusedUnbound(&interaction, allocator)) continue;
                     try runTurnAbi(&turn_host, .macro, .{ .text = &.{session_service.REVIEW_PROMPT} });
                     continue;
                 },
@@ -855,9 +863,9 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         // No model (#484): the line stays in the history (↑ brings it back
         // once one is set up) and goes nowhere else: no conversation entry,
         // no request, no session record. The reminder hangs off its echo.
-        if (app.unbound() != null) {
+        if (!interaction.routes.isBound()) {
             if (tty) beginCommandBlock("");
-            printUnboundReminder(app);
+            printUnboundReminder(&interaction, allocator);
             if (tty) cmd_output.end();
             continue;
         }
@@ -1313,7 +1321,7 @@ const COMPACT_VERB = "Compacting";
 fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request) !void {
     const app = host.app;
     const allocator = host.allocator;
-    if (refusedUnbound(app)) return;
+    if (refusedUnbound(&host.start.interaction, host.allocator)) return;
     cmd_output.end();
     const gen_region = host.region;
     if (gen_region) |r| r.enterGenerating(host.msg_queue);
@@ -1499,7 +1507,6 @@ fn syncAbiSkills(host: *const TurnHost, reason: *skill_catalog.Reason) bool {
 }
 
 fn runSkillCommand(host: *const TurnHost, skills_host: skill_commands.Session, command: skill_commands.Command, line: []const u8) !void {
-    const app = host.app;
     const status = skills_host.status(skills_host.ctx, command);
     if (host.tty) {
         switch (status) {
@@ -1509,7 +1516,7 @@ fn runSkillCommand(host: *const TurnHost, skills_host: skill_commands.Session, c
         }
     }
     if (status == .ready) {
-        if (refusedUnbound(app)) return;
+        if (refusedUnbound(&host.start.interaction, host.allocator)) return;
         if (!try awaitLocalTools(host)) return;
     }
 
@@ -1559,7 +1566,7 @@ fn printEditableAbi(host: *const TurnHost) void {
 }
 
 fn fireDueCronsAbi(host: *const TurnHost) !void {
-    if (host.app.unbound() != null) return;
+    if (!host.start.interaction.routes.isBound()) return;
     var client: scheduled.Client = .{ .session = host.frontend.session() };
     var due = client.takeDue(host.allocator, 16) catch return;
     defer due.deinit();
@@ -2012,45 +2019,57 @@ fn beginCommandBlock(line: []const u8) void {
 /// #484: the session has no model, so nothing that would reach one runs.
 /// True after printing the reminder in its place (inside the open command
 /// block, if any); false when the session has a model.
-fn refusedUnbound(app: *app_mod.App) bool {
-    if (app.unbound() == null) return false;
-    printUnboundReminder(app);
+fn refusedUnbound(interaction: *const session_host.Interaction, allocator: std.mem.Allocator) bool {
+    if (interaction.routes.isBound()) return false;
+    printUnboundReminder(interaction, allocator);
     return true;
 }
 
 const StatusView = struct {
-    session: *abi_session.Session,
-    mode: PermissionMode,
+    interaction: *const session_host.Interaction,
+    allocator: std.mem.Allocator,
+    frontend: *foreground.Frontend,
+    mode: *AbiMode,
     mcp: *mcp_status.Client,
+
+    fn configPath(self: StatusView) !?[:0]u8 {
+        const root = self.interaction.settings(self.interaction.ctx).state_root;
+        if (root.len == 0) return null;
+        return try std.fs.path.joinZ(self.allocator, &.{ root, "config.json" });
+    }
 };
 
-fn printStatus(app: *app_mod.App, view: StatusView) void {
-    var out: std.Io.Writer.Allocating = .init(app.allocator);
+fn printStatus(view: StatusView) void {
+    var out: std.Io.Writer.Allocating = .init(view.allocator);
     defer out.deinit();
-    writeSessionStatus(app, &out.writer, view) catch {
+    writeSessionStatus(&out.writer, view) catch {
         cmd_output.print("{s}(out of memory rendering the status){s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
         return;
     };
     cmd_output.print("{s}", .{out.written()});
 }
 
-fn writeSessionStatus(app: *app_mod.App, w: *std.Io.Writer, view: StatusView) !void {
-    var route: std.Io.Writer.Allocating = .init(app.allocator);
-    defer route.deinit();
-    try app.writeStatus(&route.writer);
-    var lines = std.mem.splitScalar(u8, route.written(), '\n');
-    while (lines.next()) |line| {
-        if (line.len == 0) continue;
-        if (std.mem.startsWith(u8, line, "  Context:")) {
-            view.session.refresh() catch {};
-            try history_commands.writeContextLine(w, view.session.context);
-            continue;
-        }
-        try w.print("{s}\n", .{line});
+pub fn writeRouteStatus(w: *std.Io.Writer, report: config_reports.Status, context: abi_session.ContextReading) std.Io.Writer.Error!void {
+    try w.print("Status\n  Model:       {s}\n", .{report.model});
+    const binding = report.binding orelse return;
+    if (binding.provider) |provider| {
+        try w.print("  Provider:    {s}\n", .{provider.name});
+        try w.print("  Route:       {s} · {s}\n", .{ provider.channel, provider.protocol });
+        try w.print("  Endpoint:    {s}\n", .{provider.endpoint});
     }
-    try w.print("  Permissions: {s}\n", .{modeName(view.mode)});
-    try w.print("  Skills:      {d}\n", .{app.currentSkills().len()});
-    if (view.mcp.read(app.allocator)) |status| {
+    try w.print("  Credential:  {s}\n", .{binding.credential});
+    if (binding.reasoning) |effort| try w.print("  Reasoning:   {s}\n", .{effort});
+    try history_commands.writeContextLine(w, context);
+}
+
+fn writeSessionStatus(w: *std.Io.Writer, view: StatusView) !void {
+    const report = view.interaction.status(view.interaction.ctx);
+    const session = view.frontend.session();
+    if (report.binding != null) session.refresh() catch {};
+    try writeRouteStatus(w, report, session.context);
+    try w.print("  Permissions: {s}\n", .{modeName(view.mode.read())});
+    try w.print("  Skills:      {d}\n", .{report.skill_count});
+    if (view.mcp.read(view.allocator)) |status| {
         var owned = status;
         defer owned.deinit();
         const configured = owned.configured;
@@ -2058,28 +2077,25 @@ fn writeSessionStatus(app: *app_mod.App, w: *std.Io.Writer, view: StatusView) !v
             try w.print("  MCP servers: {d}\n", .{configured.servers.len});
         } else try w.print("  MCP servers: {d} connecting (see /mcp)\n", .{configured.total -| configured.settled});
     } else |_| try w.writeAll("  MCP servers: unavailable (see /mcp)\n");
-    const root = app.stateRoot();
-    if (root.len == 0) return w.writeAll("  Config file: none, HOME is not set\n");
-    const path = try std.fs.path.joinZ(app.allocator, &.{ root, "config.json" });
-    defer app.allocator.free(path);
+    const path = try view.configPath() orelse return w.writeAll("  Config file: none, HOME is not set\n");
+    defer view.allocator.free(path);
     try w.print("  Config file: {s}{s}\n", .{ path, if (pfs.exists(path.ptr)) "" else " (not created yet)" });
 }
 
-fn printFirstStartNotice(app: *app_mod.App) void {
-    var text: std.Io.Writer.Allocating = .init(app.allocator);
+fn printFirstStartNotice(interaction: *const session_host.Interaction, allocator: std.mem.Allocator) void {
+    var text: std.Io.Writer.Allocating = .init(allocator);
     defer text.deinit();
-    app.writeFirstStartNotice(&text.writer) catch return;
+    interaction.write_notice(interaction.ctx, .first_start, &text.writer) catch return;
+    if (text.written().len == 0) return;
     var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text.written(), "\n"), '\n');
     while (lines.next()) |line| cmd_output.print("{s}{s}{s}\n", .{ session_theme.theme.dim, line, session_theme.theme.reset });
     cmd_output.print("\n", .{});
 }
 
-/// The unbound reminder (`App.writeUnboundReminder`), in the theme's danger
-/// colour, line by line (a block's gutter would otherwise reset it).
-fn printUnboundReminder(app: *app_mod.App) void {
-    var text: std.Io.Writer.Allocating = .init(app.allocator);
+fn printUnboundReminder(interaction: *const session_host.Interaction, allocator: std.mem.Allocator) void {
+    var text: std.Io.Writer.Allocating = .init(allocator);
     defer text.deinit();
-    app.writeUnboundReminder(&text.writer) catch {
+    interaction.write_notice(interaction.ctx, .unbound, &text.writer) catch {
         cmd_output.print("{s}No model is set up: /login, or configure .env{s}\n", .{ session_theme.theme.danger, session_theme.theme.reset });
         return;
     };
@@ -2267,7 +2283,7 @@ fn readLineRaw(
             // 一个周期没有输入 = 输入静默过:此后的 Ctrl+O 不再算上一串的连发(Ctrl+O 去抖)。
             if (rc == 0) {
                 region.noteInputIdle();
-                const prompt_idle = idle_session != null and app.unbound() == null and
+                const prompt_idle = idle_session != null and routes.isBound() and
                     !parser.pendingEsc() and editor.view().len == 0 and !region.escapeClosesOverlay();
                 if (prompt_idle) {
                     if (scheduledPromptDue(allocator, idle_session.?)) return error.ScheduledPromptDue;
@@ -4244,21 +4260,20 @@ fn handleDoctor(report: config_reports.Doctor, allocator: std.mem.Allocator) voi
     cmd_output.print("{s}Run `metacodes doctor` in a shell for the full installation check.{s}\n", .{ th.dim, th.reset });
 }
 
-fn handleConfigCmd(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8, view: StatusView) !void {
+fn handleConfigCmd(view: StatusView, rest: []const u8) !void {
     if (rest.len == 0 or std.mem.eql(u8, rest, "show")) {
-        printStatus(app, view);
+        printStatus(view);
         return;
     }
     if (!std.mem.eql(u8, rest, "path")) {
         cmd_output.print("Usage: /config [show|path]\n", .{});
         return;
     }
-    if (app.stateRoot().len == 0) {
+    const cfg_path = try view.configPath() orelse {
         cmd_output.print("No state root: HOME is not set.\n", .{});
         return;
-    }
-    const cfg_path = try std.fs.path.join(allocator, &.{ app.stateRoot(), "config.json" });
-    defer allocator.free(cfg_path);
+    };
+    defer view.allocator.free(cfg_path);
     cmd_output.print("{s}\n", .{cfg_path});
 }
 
