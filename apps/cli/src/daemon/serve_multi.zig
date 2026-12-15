@@ -95,7 +95,6 @@ const SessionSlot = struct {
     host: *SessionHost = undefined,
     wb: *WebBackend = undefined,
     config_sink: web_session.WebConfigSink = undefined,
-    dctx: app_driver.DriverCtx = undefined,
     /// U11:per-session rich /state + /command 数据源。
     state_src: web_session.StateSource = undefined,
     abi: web_session.WebAbi = undefined,
@@ -665,7 +664,7 @@ pub const MultiDaemon = struct {
 
     fn wire(md: *MultiDaemon, slot: *SessionSlot) !void {
         const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
-        const host = try SessionHost.create(md.gpa, slot.id, @ptrCast(&slot.dctx), app_driver.driverFn, null, null);
+        const host = try SessionHost.create(md.gpa, slot.id, @ptrCast(&slot.state_src), app_driver.driverFn, null, null);
         const resources = try @import("../web/abi_host.zig").OwnedBackend.adopt(md.gpa, &host.journal, host, SessionHost.releaseAfterSession);
         resources.inbox = &host.inbox;
         slot.host = host;
@@ -680,7 +679,6 @@ pub const MultiDaemon = struct {
         slot.abi = try web_session.WebAbi.init(md.gpa, session, slot.app);
         errdefer slot.abi.deinit();
         try slot.abi.publish();
-        slot.dctx = .{ .app = slot.app, .wb = slot.wb, .abi = &slot.abi };
         slot.config_sink = .{ .wb = slot.wb, .mode_source = .kernel };
         slot.state_src = .{ .app = slot.app, .wb = slot.wb, .inbox = &host.inbox, .journal = &host.journal, .generating = &host.generating, .abi = &slot.abi };
         slot.app.setConfigEventSink(slot.config_sink.sink());

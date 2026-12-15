@@ -89,6 +89,11 @@ pub const StateSource = struct {
     generating: *std.atomic.Value(bool),
     abi: *WebAbi,
 
+    pub fn interrupt(self: *const StateSource, reason: @import("metacodes-base").util.abort.Reason) void {
+        self.app.abort.abort(reason);
+        self.abi.session.abort(self.wb.runId());
+    }
+
     pub fn spans(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
         const self: *StateSource = @ptrCast(@alignCast(ctx));
         return self.abi.readSpans(allocator);
@@ -1092,6 +1097,94 @@ fn runAbiInput(session: *abi_session.Session, abort: *const AbortSignal, run_id:
     };
 }
 
+pub const DriverMode = union(enum) {
+    web,
+    daemon: *const std.atomic.Value(bool),
+
+    fn stopRequested(self: DriverMode) bool {
+        return switch (self) {
+            .web => false,
+            .daemon => |flag| flag.load(.seq_cst),
+        };
+    }
+};
+
+pub fn drive(state: *const StateSource, allocator: std.mem.Allocator, mode: DriverMode) u8 {
+    const app = state.app;
+    const wb = state.wb;
+    const abi = state.abi;
+    const signal = &app.abort;
+    const module = @tagName(mode);
+    var exit_code: u8 = 0;
+    while (!mode.stopRequested()) {
+        abi.pollEvents() catch |err| {
+            log.err(module, "ABI idle events failed: {s}: {s}", .{ @errorName(err), abi.session.lastRefusal() });
+            return 1;
+        };
+        var batch: CommandBatch = .{};
+        defer batch.deinit(allocator);
+        while (state.inbox.popCommand()) |command| {
+            defer allocator.free(command);
+            if (mode.stopRequested()) return exit_code;
+            state.generating.store(true, .release);
+            defer state.generating.store(false, .release);
+            execAbiCommand(app, abi, wb, allocator, command, &batch);
+        }
+        if (mode.stopRequested()) break;
+        if (signal.isAborted() and signal.reason() == .user_interrupt) signal.reset();
+
+        var submission: ?Submission = null;
+        defer if (submission) |*message| message.deinit(allocator);
+        if (batch.run_planned) {
+            if (!startAbiPlannedRun(app, abi, wb, allocator, &batch)) continue;
+        } else {
+            submission = state.inbox.popFront() orelse abi.takeLeadSubmission(allocator) orelse {
+                if (mode == .web and signal.isAborted()) {
+                    if (signal.reason() == .user_ctrl_c) break;
+                    signal.reset();
+                }
+                time.sleepMs(50);
+                continue;
+            };
+            if (!startAbiSubmission(app, abi, wb, allocator, &submission.?)) continue;
+        }
+
+        state.generating.store(true, .release);
+        defer state.generating.store(false, .release);
+        const result = if (submission) |message|
+            runAbi(abi.session, signal, wb.runId(), message.text)
+        else switch (batch.run_kind) {
+            .history => runAbiHistory(abi.session, signal, wb.runId()),
+            .inputs => runAbiInputs(abi.session, signal, wb.runId(), batch.inputs.items),
+        };
+        const completed = result catch |err| {
+            log.err(module, "ABI run failed: {s}: {s}", .{ @errorName(err), abi.session.lastRefusal() });
+            announceRunFailed(wb, @errorName(err));
+            exit_code = 1;
+            continue;
+        };
+        abi.publishToApp(app) catch {};
+        const stop = sdk.types.StopReason.fromCode(completed.stop_reason_code) catch {
+            announceRunFailed(wb, "UnknownStopReason");
+            exit_code = 1;
+            continue;
+        };
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const failure = abi.session.lastModelError(arena.allocator());
+        wb.endRun(.{ .stop_reason = @tagName(stop), .model_error = failure });
+        abi.startTeammates(app);
+        if (stop == .aborted) switch (mode) {
+            .web => {
+                if (signal.reason() == .user_ctrl_c) break;
+                signal.reset();
+            },
+            .daemon => if (signal.reason() == .user_interrupt and !mode.stopRequested()) signal.reset(),
+        };
+    }
+    return exit_code;
+}
+
 /// 跑 web 会话直到退出(空闲期 SIGINT)。返回进程退出码。`surface` = bind 地址/端口、
 /// token、/health 版本(main 解析 flag+env,#251-#253)。
 pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.Surface) !u8 {
@@ -1158,79 +1251,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
 
     srv.announce("metacodes web UI");
 
-    var exit_code: u8 = 0;
-
-    outer: while (true) {
-        abi.pollEvents() catch |err| {
-            log.err("web", "ABI idle events failed: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
-            exit_code = 1;
-            break;
-        };
-        var batch: CommandBatch = .{};
-        defer batch.deinit(web_alloc);
-        while (inbox.popCommand()) |c| {
-            defer web_alloc.free(c);
-            // 命令执行期也亮 generating:`!cmd` 可长时间阻塞 driver,不亮则 /interrupt 被
-            // 409 门挡死(浏览器 Stop 失效)。
-            generating_flag.store(true, .release);
-            defer generating_flag.store(false, .release);
-            execAbiCommand(app, &abi, wb, web_alloc, c, &batch);
-        }
-        if (app.abort.isAborted() and app.abort.reason() == .user_interrupt) app.abort.reset();
-
-        var msg: ?Submission = null;
-        defer if (msg) |*m| m.deinit(web_alloc);
-        if (batch.run_planned) {
-            if (!startAbiPlannedRun(app, &abi, wb, web_alloc, &batch)) continue;
-        } else {
-            // ── 空闲期:等消息 ──────────────────────────────────────────────
-            // abort 二义:user_ctrl_c=真 SIGINT(退出进程)vs user_interrupt=浏览器 Stop
-            // (只中断 run)。空闲期若 flag 亮:SIGINT → 退出;残留的 interrupt → 复位丢弃,继续等。
-            msg = inbox.popFront() orelse abi.takeLeadSubmission(web_alloc) orelse {
-                if (app.abort.isAborted()) {
-                    if (app.abort.reason() == .user_ctrl_c) break :outer;
-                    app.abort.reset();
-                }
-                time.sleepMs(50);
-                continue;
-            };
-            if (!startAbiSubmission(app, &abi, wb, web_alloc, &msg.?)) continue;
-        }
-        const message_input = [_][]const u8{if (msg) |*m| m.text else ""};
-        const inputs: []const []const u8 = if (msg != null) &message_input else batch.inputs.items;
-        // 自此到 run_done 是一个 Run:每条出口都写它的 run_done。
-        generating_flag.store(true, .release);
-        defer generating_flag.store(false, .release);
-
-        const result = (if (msg == null and batch.run_kind == .history)
-            runAbiHistory(session, &app.abort, wb.runId())
-        else
-            runAbiInputs(session, &app.abort, wb.runId(), inputs)) catch |err| {
-            log.err("web", "ABI run failed: {s}: {s}", .{ @errorName(err), session.lastRefusal() });
-            announceRunFailed(wb, @errorName(err));
-            exit_code = 1;
-            continue;
-        };
-        abi.publishToApp(app) catch {};
-        const stop = sdk.types.StopReason.fromCode(result.stop_reason_code) catch {
-            announceRunFailed(wb, "UnknownStopReason");
-            exit_code = 1;
-            continue;
-        };
-        var arena_state = std.heap.ArenaAllocator.init(web_alloc);
-        defer arena_state.deinit();
-        const failure = session.lastModelError(arena_state.allocator());
-        wb.endRun(.{ .stop_reason = @tagName(stop), .model_error = failure });
-        abi.startTeammates(app);
-
-        // run 因 abort 结束:据 reason 决定退出还是继续(复位供下一轮)。
-        // user_ctrl_c=生成期真 SIGINT → 退出;user_interrupt=浏览器 Stop → 继续。
-        if (stop == .aborted) {
-            if (app.abort.reason() == .user_ctrl_c) break :outer;
-            app.abort.reset();
-        }
-    }
-
+    const exit_code = drive(&state_src, web_alloc, .web);
     std.debug.print("\nweb session closed.\n", .{});
     return exit_code;
 }
