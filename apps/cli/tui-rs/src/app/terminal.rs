@@ -316,7 +316,10 @@ pub fn buffer_path() -> PathBuf {
 #[cfg(unix)]
 fn status_code(status: std::process::ExitStatus) -> i32 {
     use std::os::unix::process::ExitStatusExt;
-    status.into_raw()
+    status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .unwrap_or(-1)
 }
 
 #[cfg(not(unix))]

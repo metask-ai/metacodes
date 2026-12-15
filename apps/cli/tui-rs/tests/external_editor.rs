@@ -9,6 +9,9 @@ use std::sync::Mutex;
 use std::sync::MutexGuard;
 
 use common::Driver;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyModifiers;
 use metacodes_tui::app::Effect;
 use metacodes_tui::app::Event;
 use metacodes_tui::app::run::Pending;
@@ -153,20 +156,29 @@ fn a_non_zero_editor_exit_keeps_the_draft_untouched() {
     let editor = fake_editor(
         dir.path(),
         "cancel.sh",
-        r#"printf 'half typed' > "$1"; exit 1"#,
+        r#"printf 'half typed' > "$1"; exit 3"#,
     );
     set_var("VISUAL", &editor);
     let outcome = run_editor(&EditTarget::Draft, "draft");
     clear_editors();
-    assert!(
-        matches!(outcome, EditOutcome::Status(rc) if rc != 0),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, EditOutcome::Status(3));
     let mut d = draft_driver(dir.path(), "draft");
     let fx = edited(&mut d.state, EditTarget::Draft, outcome);
     assert_eq!(d.state.composer.text(), "draft");
     assert!(last_text(&d).contains("draft kept"), "{}", last_text(&d));
     assert!(fx.contains(&Effect::ClearAndRedraw), "{fx:?}");
+}
+
+#[test]
+fn an_editor_killed_by_a_signal_reports_128_plus_the_signal_number() {
+    let _env = env_lock();
+    clear_editors();
+    let dir = tempfile::tempdir().unwrap();
+    let editor = fake_editor(dir.path(), "killed.sh", "kill -TERM $$");
+    set_var("VISUAL", &editor);
+    let outcome = run_editor(&EditTarget::Draft, "draft");
+    clear_editors();
+    assert_eq!(outcome, EditOutcome::Status(143));
 }
 
 #[test]
@@ -176,12 +188,29 @@ fn a_non_zero_note_exit_keeps_the_note() {
     let dir = tempfile::tempdir().unwrap();
     let editor = fake_editor(dir.path(), "note.sh", r#"printf 'changed' > "$1"; exit 2"#);
     set_var("EDITOR", &editor);
-    let outcome = run_editor(&EditTarget::Note, "note");
+    let outcome = run_editor(&EditTarget::Note, "x");
     clear_editors();
-    assert!(
-        matches!(outcome, EditOutcome::Status(rc) if rc != 0),
-        "{outcome:?}"
-    );
+    assert_eq!(outcome, EditOutcome::Status(2));
+    let mut d = Driver::new(&format!("user q\n{PREVIEW}\nend\n"), 80, 24, dir.path());
+    d.advance(2);
+    d.event(key(KeyCode::Char('n')));
+    d.event(key(KeyCode::Char('x')));
+    d.event(Event::Edited {
+        target: EditTarget::Note,
+        outcome,
+    });
+    let lines: Vec<String> = metacodes_tui::view::dialog::lines(&d.state, 80)
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect();
+    assert!(lines.iter().any(|l| l.contains("x")), "{lines:#?}");
+    assert!(!lines.iter().any(|l| l.contains("changed")), "{lines:#?}");
+}
+
+const PREVIEW: &str = r#"ask [{"question":"Pick a layout","header":"Layout","multi":false,"options":[{"label":"Grid","description":"","preview":"a\nb"},{"label":"List","description":"","preview":""}]}]"#;
+
+fn key(code: KeyCode) -> Event {
+    Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
 }
 
 #[test]

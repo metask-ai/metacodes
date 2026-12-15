@@ -336,7 +336,6 @@ impl TextArea {
                 modifiers: KeyModifiers::NONE | KeyModifiers::SHIFT,
                 ..
             } => self.insert_str(&c.to_string()),
-            // Windows AltGr generates ALT|CONTROL; treat as a plain character input.
             KeyEvent {
                 code: KeyCode::Char(c),
                 modifiers,
@@ -1801,7 +1800,12 @@ mod tests {
             KeyCode::Char('h'),
             KeyModifiers::CONTROL | KeyModifiers::ALT,
         ));
-        assert!(t.text().starts_with("hello world"), "{:?}", t.text());
+        let expected = if cfg!(windows) {
+            "hello worldh"
+        } else {
+            "hello world"
+        };
+        assert_eq!(t.text(), expected);
     }
 
     #[test]

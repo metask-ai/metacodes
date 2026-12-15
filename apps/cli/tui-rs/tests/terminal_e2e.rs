@@ -218,7 +218,7 @@ fn memory_edit_reports_an_editor_that_fails() {
     s.wait_for("failure note", |s| {
         s.lines()
             .iter()
-            .any(|l| l.contains("editor exited non-zero (rc=768); file is at:"))
+            .any(|l| l.contains("editor exited non-zero (rc=3); file is at:"))
     });
     assert!(s.dir.path().join("CLAUDE.local.md").exists());
     quit(&mut s);

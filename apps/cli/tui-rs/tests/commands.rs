@@ -121,12 +121,25 @@ fn chat() -> Driver {
 }
 
 #[test]
-fn ctrl_x_ctrl_o_no_longer_opens_the_transcript_viewer() {
+fn ctrl_x_ctrl_o_opens_nothing_and_clears_the_prefix() {
     let mut d = chat();
     d.event(ctrl('x'));
     d.event(ctrl('o'));
     assert!(d.state.viewer.is_none());
-    assert!(d.state.picker.is_some());
+    assert!(d.state.picker.is_none());
+    assert!(!d.state.ctrl_x);
+    assert!(d.state.composer.is_empty());
+}
+
+#[test]
+fn ctrl_x_then_a_plain_letter_is_consumed_not_typed() {
+    let mut d = chat();
+    d.event(ctrl('x'));
+    d.event(key(KeyCode::Char('a')));
+    d.state.clock += std::time::Duration::from_secs(1);
+    d.event(Event::Tick);
+    assert!(!d.state.ctrl_x);
+    assert!(d.state.composer.is_empty(), "{:?}", d.state.composer.text());
 }
 
 #[test]
@@ -1371,9 +1384,12 @@ fn the_wheel_scrolls_the_open_viewer_and_leaves_the_transcript_where_it_was() {
     let body = d.state.transcript_height();
     d.event(wheel(MouseEventKind::ScrollUp));
     d.event(wheel(MouseEventKind::ScrollUp));
-    send(&mut d, "/transcript");
     let anchored = d.state.transcript.top_index(80, body);
+    let now = d.state.clock;
+    let fx = metacodes_tui::app::open_viewer(&mut d.state, now);
+    d.apply_effects(fx);
     assert!(d.state.viewer.is_some());
+    assert_eq!(d.state.transcript.top_index(80, body), anchored);
     let max = d.state.viewer.as_ref().expect("viewer").max_top(80, 24);
     for _ in 0..3 {
         d.event(wheel(MouseEventKind::ScrollUp));

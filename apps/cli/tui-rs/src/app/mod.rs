@@ -3086,6 +3086,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         if ctrl && key.code == KeyCode::Char('k') {
             return vec![Effect::KillBackground];
         }
+        return vec![Effect::Redraw];
     } else if ctrl
         && key.code == KeyCode::Char('x')
         && state.help_dialog.is_none()
