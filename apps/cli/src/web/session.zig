@@ -237,9 +237,8 @@ fn journalPlannedRun(wb: *WebBackend, batch: *const CommandBatch, run_id: u64) v
     }
 }
 
-pub fn execConfigCommand(app: *app_mod.App, wb: *WebBackend, trimmed: []const u8, intent: session_service_mod.service_intent.InputIntent) void {
-    var svc = session_service_mod.SessionService.init(app.sessionCommands());
-    const outcome = session_service_mod.configOutcome(&svc, app.allocator, intent);
+pub fn execConfigCommand(svc: *session_service_mod.SessionService, allocator: std.mem.Allocator, wb: *WebBackend, trimmed: []const u8, intent: session_service_mod.service_intent.InputIntent) void {
+    const outcome = session_service_mod.configOutcome(svc, allocator, intent);
     var buf: [256]u8 = undefined;
     const message = if (outcome.kind == .unhandled)
         std.fmt.bufPrint(&buf, "unsupported here: {s}", .{trimmed}) catch "unsupported command"
@@ -280,8 +279,8 @@ fn refusalName(outcome: session_service_mod.CommandOutcome) []const u8 {
     };
 }
 
-fn applySubmissionConfig(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission, abi: *WebAbi) bool {
-    var svc = session_service_mod.SessionService.init(app.sessionCommands());
+fn applySubmissionConfig(wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission, abi: *WebAbi) bool {
+    const svc = &abi.service;
     var reason_buf: [256]u8 = undefined;
     // Check the mode before switching the model: a refusal found after setTurnModel would
     // leave the model switched for a message that is then refused.
@@ -301,7 +300,7 @@ fn applySubmissionConfig(app: *app_mod.App, wb: *WebBackend, web_alloc: std.mem.
     if (submission.permission_mode) |mode| {
         // Allowed by the check above; nothing between it and here reloads settings. Should
         // that ever change, refuse the turn rather than run it in a mode the settings forbid.
-        abi.setPermissionMode(app, wb, mode) catch {
+        abi.setPermissionMode(wb, mode) catch {
             journalRejected(wb, submission, abi.session.lastRefusal());
             return false;
         };
@@ -353,6 +352,9 @@ const Directories = struct { directories: []const []const u8 };
 pub const WebAbi = struct {
     gpa: std.mem.Allocator,
     session: *abi_session.Session,
+    service: session_service_mod.SessionService,
+    updates: @import("metacodes-base").app.session_inputs.Updates,
+    abort: *AbortSignal,
     mutex: sync.Mutex = .{},
     model: []u8 = &.{},
     session_id: []u8 = &.{},
@@ -368,7 +370,16 @@ pub const WebAbi = struct {
     plugin_inventory_json: []u8,
 
     pub fn init(gpa: std.mem.Allocator, session: *abi_session.Session, app: *app_mod.App) !WebAbi {
-        var self: WebAbi = .{ .plugin_inventory_json = try app.describePlugins(gpa), .gpa = gpa, .session = session, .route = .{ .gpa = gpa }, .team = .{ .gpa = gpa, .api = session.api, .runtime = session.runtime } };
+        var self: WebAbi = .{
+            .plugin_inventory_json = try app.describePlugins(gpa),
+            .gpa = gpa,
+            .session = session,
+            .service = session_service_mod.SessionService.init(app.sessionCommands()),
+            .updates = app.sessionUpdates(),
+            .abort = &app.abort,
+            .route = .{ .gpa = gpa },
+            .team = .{ .gpa = gpa, .api = session.api, .runtime = session.runtime },
+        };
         errdefer self.deinit();
         const active = app.sessionRoute();
         self.effort = active.effort;
@@ -376,7 +387,7 @@ pub const WebAbi = struct {
         opened.auth_scheme = .{};
         opened.dialect = null;
         try self.route.store(.{ .route = opened, .effort = self.effort });
-        self.follow(app) catch |err| switch (err) {
+        self.follow() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => log.warn("web", "initial ABI route sync failed ({s}: {s})", .{ @errorName(err), self.session.lastRefusal() }),
         };
@@ -448,16 +459,17 @@ pub const WebAbi = struct {
         try self.session.pollEvents();
     }
 
-    pub fn publishToApp(self: *WebAbi, app: *app_mod.App) error{OutOfMemory}!void {
-        app.setPermMode(nativeMode(self.session.permission_mode));
+    fn publishRunState(self: *WebAbi) error{OutOfMemory}!void {
+        self.updates.record_mode(self.updates.ctx, nativeMode(self.session.permission_mode));
         try self.publish();
     }
 
-    fn setPermissionMode(self: *WebAbi, app: *app_mod.App, wb: *WebBackend, mode: sdk.types.PermissionMode) abi_session.Error!void {
+    fn setPermissionMode(self: *WebAbi, wb: *WebBackend, mode: sdk.types.PermissionMode) abi_session.Error!void {
         const unchanged = @intFromEnum(mode) == modeCode(self.session.permission_mode);
         try self.session.setPermissionMode(@intFromEnum(mode));
-        app.setPermMode(nativeMode(self.session.permission_mode));
-        if (unchanged) wb.journalEvent(.{ .config_changed = .{ .mode = app.permMode() } });
+        const accepted = nativeMode(self.session.permission_mode);
+        self.updates.record_mode(self.updates.ctx, accepted);
+        if (unchanged) wb.journalEvent(.{ .config_changed = .{ .mode = accepted } });
         try self.publish();
     }
 
@@ -569,26 +581,30 @@ pub const WebAbi = struct {
         self.permission_mode = self.session.permission_mode;
     }
 
-    fn followMcp(self: *WebAbi, app: *app_mod.App) void {
-        if (!kernelOwnsMcp(app)) return;
+    fn prepareRun(self: *WebAbi) abi_session.Error!void {
+        try self.follow();
+        self.followMcp();
+        self.followSkills();
+    }
+
+    fn followMcp(self: *WebAbi) void {
+        const dirs = self.updates.mcp_dirs(self.updates.ctx) orelse return;
         var client: mcp_status.Client = .{ .api = self.session.api, .runtime = self.session.runtime, .workspace_root = self.session.workspace_root };
-        client.follow(self.gpa, app.additionalDirs()) catch |err| switch (err) {
+        client.follow(self.gpa, dirs) catch |err| switch (err) {
             error.Busy => {},
             else => {
                 const why = client.lastRefusal();
                 log.warn("mcp", "MCP servers were not checked for changes: {s}", .{if (why.len > 0) why else @errorName(err)});
             },
         };
-        waitForMcp(&client, self.gpa, &app.abort);
+        waitForMcp(&client, self.gpa, self.abort);
     }
 
-    fn followSkills(self: *WebAbi, app: *app_mod.App) void {
-        const before = app.currentSkills();
-        app.pollSkillChanges();
-        if (app.currentSkills() != before) self.skills_stale = true;
-        if (!self.skills_stale) return;
+    fn followSkills(self: *WebAbi) void {
+        const next_inputs = self.updates.poll_skills(self.updates.ctx, self.skills_stale) orelse return;
+        self.skills_stale = true;
         const kernel = kernel_runtime.started() orelse return;
-        const next = session_open.resolveSkills(app.sessionSkills(), self.gpa, kernel, self.session.workspace_root, app.homeDir()) catch return;
+        const next = session_open.resolveSkills(next_inputs.skills, self.gpa, kernel, self.session.workspace_root, next_inputs.home) catch return;
         defer next.destroy(self.gpa);
         if (next.handle == null) return;
         var reason: skill_catalog.Reason = .{};
@@ -599,9 +615,10 @@ pub const WebAbi = struct {
         log.warn("skill", "the session keeps its earlier Skills: the changed ones were not bound ({s})", .{if (reason.len > 0) reason.text() else "refused"});
     }
 
-    fn follow(self: *WebAbi, app: *app_mod.App) abi_session.Error!void {
-        _ = app.refreshRouteCredential() catch |err| log.warn("web", "the provider credential was not refreshed ({s}); continuing with the current one", .{@errorName(err)});
-        const target = session_open.target(app.sessionRoute()) catch return error.Refused;
+    fn follow(self: *WebAbi) abi_session.Error!void {
+        const routing = self.updates.refresh_route(self.updates.ctx);
+        if (routing.refresh_error) |err| log.warn("web", "the provider credential was not refreshed ({s}); continuing with the current one", .{@errorName(err)});
+        const target = session_open.target(routing.route) catch return error.Refused;
         if (!self.route.matches(target)) {
             if (self.route.sameConnection(target.route)) {
                 if (!std.mem.eql(u8, self.route.model, target.route.model)) {
@@ -623,8 +640,8 @@ pub const WebAbi = struct {
             self.route.store(target) catch self.route.forget();
         }
         self.effort = target.effort;
-        try session_open.followModelTiers(app.sessionTiers(), self.gpa, self.session);
-        const code = permissionCode(app.permMode());
+        try session_open.followModelTiers(routing.tiers, self.gpa, self.session);
+        const code = permissionCode(self.service.currentMode());
         if (code != modeCode(self.session.permission_mode)) try self.session.setPermissionMode(code);
         try self.publish();
     }
@@ -665,16 +682,12 @@ fn nativeMode(mode: sdk.protocol.PermissionMode) permission_names.NativeMode {
     };
 }
 
-fn kernelOwnsMcp(app: *const app_mod.App) bool {
-    return app.config.mcp_connect == .disabled;
-}
-
 fn waitForMcp(client: *mcp_status.Client, gpa: std.mem.Allocator, abort: *const AbortSignal) void {
     while (!abort.isAborted() and !client.settled(gpa)) time.sleepMs(20);
 }
 
 fn connectMcp(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_runtime.Started) bool {
-    if (!kernelOwnsMcp(app)) return false;
+    if (app.sessionMcpDirs() == null) return false;
     var client: mcp_status.Client = .{ .api = kernel.api, .runtime = kernel.runtime, .workspace_root = app.sessionWorkspace().root };
     client.connect(gpa, null) catch |err| {
         const why = client.lastRefusal();
@@ -698,7 +711,7 @@ const TeammateStart = struct {
         const workspace = app.sessionWorkspace();
         const skills = try session_open.resolveSkills(app.sessionSkills(), gpa, kernel, workspace.root, workspace.home);
         errdefer skills.destroy(gpa);
-        const policy_json = try leadPolicy(app, gpa, kernelOwnsMcp(app));
+        const policy_json = try leadPolicy(app, gpa, app.sessionMcpDirs() != null);
         errdefer gpa.free(policy_json);
         const worktree_policy_json = if (worktreePlacement(app)) try session_open.runPolicyJson(app.sessionPolicy(), gpa, .{ .configured_mcp = false }) else null;
         var team = std.mem.zeroes(sdk.types.TeamConfigV1);
@@ -785,24 +798,22 @@ pub fn openAbiSession(app: *app_mod.App, gpa: std.mem.Allocator, kernel: kernel_
     };
 }
 
-pub fn startAbiSubmission(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission) bool {
+pub fn startAbiSubmission(abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocator, submission: *const Submission) bool {
     const run_id = wb.nextRunId(abi.session.last_run_id) catch |err| {
         journalRejected(wb, submission, @errorName(err));
         return false;
     };
-    if (!applySubmissionConfig(app, wb, web_alloc, submission, abi)) return false;
-    abi.follow(app) catch {
+    if (!applySubmissionConfig(wb, web_alloc, submission, abi)) return false;
+    abi.prepareRun() catch {
         journalRejected(wb, submission, abi.session.lastRefusal());
         return false;
     };
-    abi.followMcp(app);
-    abi.followSkills(app);
     wb.beginRunAt(run_id);
     wb.journalHost(.{ .user_message = .{ .run_id = run_id, .text = submission.text } });
     return true;
 }
 
-pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocator, cmd: []const u8, batch: *CommandBatch) void {
+pub fn execAbiCommand(abi: *WebAbi, wb: *WebBackend, web_alloc: std.mem.Allocator, cmd: []const u8, batch: *CommandBatch) void {
     const trimmed = std.mem.trim(u8, cmd, " \t\r\n");
     const intent = session_service_mod.service_intent.parse(trimmed);
     switch (intent) {
@@ -841,7 +852,7 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
         },
         .command => |command| {
             if (std.mem.eql(u8, command.verb, "mode")) {
-                var svc = session_service_mod.SessionService.init(app.sessionCommands());
+                const svc = &abi.service;
                 if (command.args.len == 0) {
                     const shown = svc.showPermMode();
                     var shown_buffer: [256]u8 = undefined;
@@ -849,15 +860,15 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
                     return;
                 }
                 const mode: sdk.types.PermissionMode = sdk.types.PermissionMode.parseName(command.args) orelse {
-                    execConfigCommand(app, wb, trimmed, intent);
+                    execConfigCommand(svc, web_alloc, wb, trimmed, intent);
                     return;
                 };
                 const outcome = svc.checkPermMode(permission_names.toKernel(mode)) orelse blk: {
-                    abi.setPermissionMode(app, wb, mode) catch |err| {
+                    abi.setPermissionMode(wb, mode) catch |err| {
                         abiCommandFailed(abi, wb, "mode", err);
                         return;
                     };
-                    break :blk session_service_mod.CommandOutcome{ .kind = .mode_changed, .ok = true, .data = .{ .mode = app.permMode() } };
+                    break :blk session_service_mod.CommandOutcome{ .kind = .mode_changed, .ok = true, .data = .{ .mode = svc.currentMode() } };
                 };
                 var buffer: [256]u8 = undefined;
                 wb.journalHost(.{ .command_result = .{ .command = "mode", .ok = outcome.ok, .error_name = if (outcome.ok) null else refusalName(outcome), .message = outcome.render(&buffer) } });
@@ -868,7 +879,7 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
                 return;
             }
             if (std.mem.eql(u8, command.verb, "add-dir")) {
-                abiAddDirectory(abi, wb, web_alloc, app.cwdAbs(), command.args);
+                abiAddDirectory(abi, wb, web_alloc, abi.updates.cwd(abi.updates.ctx), command.args);
                 return;
             }
             const macro_prompt: ?[]const u8 = if (std.mem.eql(u8, command.verb, "commit")) session_service_mod.COMMIT_PROMPT else if (std.mem.eql(u8, command.verb, "review")) session_service_mod.REVIEW_PROMPT else if (std.mem.eql(u8, command.verb, "init")) session_service_mod.INIT_PROMPT else null;
@@ -891,7 +902,7 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
                 return;
             }
             if (std.mem.eql(u8, command.verb, "compact") and command.args.len == 0) {
-                abi.follow(app) catch |err| {
+                abi.follow() catch |err| {
                     abiCommandFailed(abi, wb, "compact", err);
                     return;
                 };
@@ -909,8 +920,8 @@ pub fn execAbiCommand(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, web_allo
         },
         else => {},
     }
-    execConfigCommand(app, wb, trimmed, intent);
-    abi.follow(app) catch |err| log.err("web", "the ABI session did not follow {s}: {s}: {s}", .{ trimmed, @errorName(err), abi.session.lastRefusal() });
+    execConfigCommand(&abi.service, web_alloc, wb, trimmed, intent);
+    abi.follow() catch |err| log.err("web", "the ABI session did not follow {s}: {s}: {s}", .{ trimmed, @errorName(err), abi.session.lastRefusal() });
 }
 
 fn nonEmpty(text: []const u8) ?[]const u8 {
@@ -926,18 +937,16 @@ pub fn prepareAbiBatch(abi: *WebAbi, wb: *WebBackend, allocator: std.mem.Allocat
     return true;
 }
 
-pub fn startAbiPlannedRun(app: *app_mod.App, abi: *WebAbi, wb: *WebBackend, allocator: std.mem.Allocator, batch: *CommandBatch) bool {
+pub fn startAbiPlannedRun(abi: *WebAbi, wb: *WebBackend, allocator: std.mem.Allocator, batch: *CommandBatch) bool {
     std.debug.assert(batch.run_planned);
     const run_id = wb.nextRunId(abi.session.last_run_id) catch |err| {
         abiCommandFailed(abi, wb, "run", err);
         return false;
     };
-    abi.follow(app) catch |err| {
+    abi.prepareRun() catch |err| {
         abiCommandFailed(abi, wb, "run", err);
         return false;
     };
-    abi.followMcp(app);
-    abi.followSkills(app);
     if (!prepareAbiBatch(abi, wb, allocator, batch)) return false;
     wb.beginRunAt(run_id);
     journalPlannedRun(wb, batch, run_id);
@@ -1123,7 +1132,7 @@ pub fn drive(binding: *const SessionBinding, allocator: std.mem.Allocator, mode:
     const state = &binding.state;
     const wb = state.wb;
     const abi = state.abi;
-    const signal = &app.abort;
+    const signal = abi.abort;
     const module = @tagName(mode);
     var exit_code: u8 = 0;
     while (!mode.stopRequested()) {
@@ -1138,7 +1147,7 @@ pub fn drive(binding: *const SessionBinding, allocator: std.mem.Allocator, mode:
             if (mode.stopRequested()) return exit_code;
             state.generating.store(true, .release);
             defer state.generating.store(false, .release);
-            execAbiCommand(app, abi, wb, allocator, command, &batch);
+            execAbiCommand(abi, wb, allocator, command, &batch);
         }
         if (mode.stopRequested()) break;
         if (signal.isAborted() and signal.reason() == .user_interrupt) signal.reset();
@@ -1146,7 +1155,7 @@ pub fn drive(binding: *const SessionBinding, allocator: std.mem.Allocator, mode:
         var submission: ?Submission = null;
         defer if (submission) |*message| message.deinit(allocator);
         if (batch.run_planned) {
-            if (!startAbiPlannedRun(app, abi, wb, allocator, &batch)) continue;
+            if (!startAbiPlannedRun(abi, wb, allocator, &batch)) continue;
         } else {
             submission = state.inbox.popFront() orelse abi.takeLeadSubmission(allocator) orelse {
                 if (mode == .web and signal.isAborted()) {
@@ -1156,7 +1165,7 @@ pub fn drive(binding: *const SessionBinding, allocator: std.mem.Allocator, mode:
                 time.sleepMs(50);
                 continue;
             };
-            if (!startAbiSubmission(app, abi, wb, allocator, &submission.?)) continue;
+            if (!startAbiSubmission(abi, wb, allocator, &submission.?)) continue;
         }
 
         state.generating.store(true, .release);
@@ -1173,7 +1182,7 @@ pub fn drive(binding: *const SessionBinding, allocator: std.mem.Allocator, mode:
             exit_code = 1;
             continue;
         };
-        abi.publishToApp(app) catch {};
+        abi.publishRunState() catch {};
         const stop = sdk.types.StopReason.fromCode(completed.stop_reason_code) catch {
             announceRunFailed(wb, "UnknownStopReason");
             exit_code = 1;

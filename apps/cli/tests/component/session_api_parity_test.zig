@@ -145,7 +145,7 @@ test "parity: web/daemon 对终端命令 /status 回答 unsupported,不当作 Sk
         var svc = session_service.SessionService.init(fx.app.sessionCommands());
         try std.testing.expectEqual(session_service.CommandOutcome.Kind.unhandled, session_service.configOutcome(&svc, fx.arena.allocator(), session_intent.parse(line)).kind);
         const cursor = journal.count();
-        cc.web_session.execConfigCommand(fx.app, &wb, line, intent);
+        cc.web_session.execConfigCommand(&svc, a, &wb, line, intent);
         const events = (try journal.waitSince(a, cursor, 0)) orelse return error.MissingCommandResult;
         defer {
             for (events) |event| a.free(event);

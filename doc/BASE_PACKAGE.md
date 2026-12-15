@@ -118,6 +118,15 @@ the authentication scheme into the SDK route and owns the resulting
 policy JSON and permission lists. Skill discovery uses the session's
 original workspace with the current additional directories and plugins.
 
+Web and daemon drivers bind `app.session_inputs.Updates` once per session.
+Use `refresh_route` after a selection and before each run. If the credential
+refresh fails, report the error and use the returned active route and tiers.
+Use `record_mode` only to mirror the mode accepted by the SDK. Check user
+requests through the command service before changing either model or mode.
+A null `mcp_dirs` result leaves MCP to the product runtime. An empty list
+still follows the workspace configuration. Retry `poll_skills` with `true`
+when the last changed catalog could not be bound.
+
 The CLI passes a borrowed `app.session_commands.Commands` to its session
 command handler. Use it on the session driver thread while the product
 runtime owns the session. Consume the selected model name before the next

@@ -1,5 +1,6 @@
 const std = @import("std");
 const App = @import("../app.zig").App;
+const Updates = @import("metacodes-base").app.session_inputs.Updates;
 const commands = @import("metacodes-base").app.session_commands;
 const models = @import("metacodes-base").app.session_models;
 const PermissionMode = @import("metacodes-base").util.permission_mode.PermissionMode;
@@ -86,4 +87,44 @@ fn setEffort(ctx: *anyopaque, requested: ?ReasoningEffort) !void {
 
 fn stateRoot(ctx: *anyopaque) []const u8 {
     return session(ctx).stateRoot();
+}
+
+pub fn updates(app: *App) Updates {
+    return .{
+        .ctx = app,
+        .refresh_route = refreshRoute,
+        .record_mode = recordMode,
+        .cwd = cwd,
+        .mcp_dirs = mcpDirs,
+        .poll_skills = pollSkills,
+    };
+}
+
+fn refreshRoute(ctx: *anyopaque) Updates.Routing {
+    const app = session(ctx);
+    var failure: ?anyerror = null;
+    _ = app.refreshRouteCredential() catch |err| {
+        failure = err;
+    };
+    return .{ .route = app.sessionRoute(), .tiers = app.sessionTiers(), .refresh_error = failure };
+}
+
+fn recordMode(ctx: *anyopaque, mode: PermissionMode) void {
+    session(ctx).setPermMode(mode);
+}
+
+fn cwd(ctx: *anyopaque) []const u8 {
+    return session(ctx).cwdAbs();
+}
+
+fn mcpDirs(ctx: *anyopaque) ?[]const []const u8 {
+    return session(ctx).sessionMcpDirs();
+}
+
+fn pollSkills(ctx: *anyopaque, retry: bool) ?Updates.SkillUpdate {
+    const app = session(ctx);
+    const before = app.currentSkills();
+    app.pollSkillChanges();
+    if (!retry and app.currentSkills() == before) return null;
+    return .{ .skills = app.sessionSkills(), .home = app.homeDir() };
 }

@@ -377,16 +377,16 @@ fn finishDefaultRun(host: *DefaultRunHost, app: *cc.app_module.App, kind: Restor
     var batch: cc.web_session.CommandBatch = .{};
     defer batch.deinit(std.testing.allocator);
     switch (kind) {
-        .message => try std.testing.expect(cc.web_session.startAbiSubmission(app, &host.abi, wb, std.testing.allocator, &.{ .text = @constCast(text) })),
+        .message => try std.testing.expect(cc.web_session.startAbiSubmission(&host.abi, wb, std.testing.allocator, &.{ .text = @constCast(text) })),
         .batch, .history => {
-            cc.web_session.execAbiCommand(app, &host.abi, wb, std.testing.allocator, text, &batch);
+            cc.web_session.execAbiCommand(&host.abi, wb, std.testing.allocator, text, &batch);
             if (kind == .history) batch.run_kind = .history;
-            try std.testing.expect(cc.web_session.startAbiPlannedRun(app, &host.abi, wb, std.testing.allocator, &batch));
+            try std.testing.expect(cc.web_session.startAbiPlannedRun(&host.abi, wb, std.testing.allocator, &batch));
         },
         .history_only => {
             batch.run_planned = true;
             batch.run_kind = .history;
-            try std.testing.expect(cc.web_session.startAbiPlannedRun(app, &host.abi, wb, std.testing.allocator, &batch));
+            try std.testing.expect(cc.web_session.startAbiPlannedRun(&host.abi, wb, std.testing.allocator, &batch));
         },
     }
     const result = (if (kind == .history or kind == .history_only)
@@ -518,12 +518,12 @@ fn expectExhaustedRun(kind: RestoredInput, restored_maximum: bool) !void {
     var batch: cc.web_session.CommandBatch = .{};
     defer batch.deinit(a);
     switch (kind) {
-        .message => try std.testing.expect(!cc.web_session.startAbiSubmission(fx.app, &live.?.abi, wb, a, &.{ .text = @constCast("refused") })),
+        .message => try std.testing.expect(!cc.web_session.startAbiSubmission(&live.?.abi, wb, a, &.{ .text = @constCast("refused") })),
         .batch, .history, .history_only => {
-            if (kind != .history_only) cc.web_session.execAbiCommand(fx.app, &live.?.abi, wb, a, "refused", &batch);
+            if (kind != .history_only) cc.web_session.execAbiCommand(&live.?.abi, wb, a, "refused", &batch);
             batch.run_planned = true;
             if (kind != .batch) batch.run_kind = .history;
-            try std.testing.expect(!cc.web_session.startAbiPlannedRun(fx.app, &live.?.abi, wb, a, &batch));
+            try std.testing.expect(!cc.web_session.startAbiPlannedRun(&live.?.abi, wb, a, &batch));
         },
     }
     try std.testing.expectEqual(local, wb.runs);
@@ -807,6 +807,13 @@ fn expectAppliedBeforeTurn(a: std.mem.Allocator, fx: *AppFixture, port: u16) !vo
     try std.testing.expectEqual(user3, 2 + try expectLine(lines3, "{\"v\":1,\"type\":\"config_changed\",\"data\":{\"model\":\"" ++ TURN_MODEL ++ "\"}}"));
     try std.testing.expectEqual(user3, 1 + try expectLine(lines3, "{\"v\":1,\"type\":\"config_changed\",\"data\":{\"mode\":\"accept_edits\"}}"));
     try fx.expectLoginModel(START_MODEL);
+
+    var after3 = try getState(a, port);
+    defer after3.deinit();
+    const saved = try commandResult(a, port, "/model " ++ TURN_MODEL, &after3);
+    defer a.free(saved);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "\"ok\":true") != null);
+    try fx.expectLoginModel(TURN_MODEL);
 }
 
 test "L2 web: message model/permission_mode apply before the turn, in order, without saving the login model" {
@@ -1330,7 +1337,7 @@ test "parity: /vim is no verb, so web/daemon answer it as unsupported and nothin
     try std.testing.expectEqual(cc.session_service.CommandOutcome.Kind.unhandled, outcome.kind);
     var batch: cc.web_session.CommandBatch = .{};
     defer batch.deinit(a);
-    cc.web_session.execAbiCommand(fx.app, &host.abi, wb, a, "/vim", &batch);
+    cc.web_session.execAbiCommand(&host.abi, wb, a, "/vim", &batch);
     try std.testing.expect(!batch.run_planned);
     try std.testing.expectEqual(@as(usize, 0), batch.inputs.items.len);
     try session.refresh();

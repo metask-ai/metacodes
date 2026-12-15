@@ -1,4 +1,5 @@
 const std = @import("std");
+const PermissionMode = @import("../util/permission_mode.zig").PermissionMode;
 const Source = @import("skill_sources.zig").Source;
 
 pub const Auth = union(enum) {
@@ -84,4 +85,24 @@ pub const Policy = struct {
     model_tiers: ?Tiers,
     request_overrides: RequestOverrides,
     host_command: []const u8,
+};
+
+pub const Updates = struct {
+    ctx: *anyopaque,
+    refresh_route: *const fn (*anyopaque) Routing,
+    record_mode: *const fn (*anyopaque, PermissionMode) void,
+    cwd: *const fn (*anyopaque) []const u8,
+    mcp_dirs: *const fn (*anyopaque) ?[]const []const u8,
+    poll_skills: *const fn (*anyopaque, bool) ?SkillUpdate,
+
+    pub const Routing = struct {
+        route: Route,
+        tiers: ?Tiers,
+        refresh_error: ?anyerror,
+    };
+
+    pub const SkillUpdate = struct {
+        skills: Skills,
+        home: []const u8,
+    };
 };
