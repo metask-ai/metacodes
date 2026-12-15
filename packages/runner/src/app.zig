@@ -6823,12 +6823,16 @@ pub const App = struct {
         const now = util_time_mod.nowMs();
         if (now - app.skill_reload_ms < MCP_RELOAD_INTERVAL_MS) return;
         if (!app.skill_runtime.sourcesChanged()) return;
-        app.skill_reload_ms = now;
-        app.reloadSkills() catch |err| @import("metacodes-internal").util.log.warn("skill", "Skills could not be read again: {s}", .{@errorName(err)});
+        const changed = app.reloadSkills() catch |err| {
+            app.skill_reload_ms = now;
+            @import("metacodes-internal").util.log.warn("skill", "Skills could not be read again: {s}", .{@errorName(err)});
+            return;
+        };
+        if (changed) app.skill_reload_ms = now;
     }
 
-    fn reloadSkills(app: *App) !void {
-        const cwd = app.cwd_abs orelse return;
+    fn reloadSkills(app: *App) !bool {
+        const cwd = app.cwd_abs orelse return false;
         const next = try app.allocator.create(SkillSet);
         next.* = SkillSet.init(app.allocator);
         var adopted = false;
@@ -6841,7 +6845,7 @@ pub const App = struct {
         var scratch = std.heap.ArenaAllocator.init(app.allocator);
         defer scratch.deinit();
         const add_dirs = cliAddDirs(scratch.allocator(), app.config.add_dirs, cwd) catch &.{};
-        try app.skill_runtime.reloadDefaultWithExtraSources(
+        const changed = try app.skill_runtime.reloadDefaultWithExtraSources(
             cwd,
             @import("metacodes-internal").platform.paths.homeDir() orelse "",
             app.stateRoot(),
@@ -6850,6 +6854,7 @@ pub const App = struct {
             if (app.plugin_snapshot) |snapshot| snapshot.skill_sources else &.{},
             next,
         );
+        if (!changed) return false;
         const previous = app.currentSkills();
         for (next.skills.items) |skill| {
             const before = previous.find(skill.name) orelse continue;
@@ -6868,6 +6873,7 @@ pub const App = struct {
             try skill_tool_mod.registerSkillTool(&app.dyn_registry, &app.skill_runtime);
             try app.publishSkillTool();
         }
+        return true;
     }
 
     fn publishSkillTool(app: *App) !void {

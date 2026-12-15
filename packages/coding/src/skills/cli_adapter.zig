@@ -190,7 +190,7 @@ pub const Runtime = struct {
         extra_sources: []const runtime.catalog.Source,
         projection: *skill_projection.SkillSet,
     ) !void {
-        return self.loadDefaultImpl(cwd, home, state_root, additional_dirs, workspace_epoch, extra_sources, projection, .replace);
+        _ = try self.loadDefaultImpl(cwd, home, state_root, additional_dirs, workspace_epoch, extra_sources, projection, .replace);
     }
 
     pub fn reloadDefaultWithExtraSources(
@@ -202,7 +202,7 @@ pub const Runtime = struct {
         workspace_epoch: []const u8,
         extra_sources: []const runtime.catalog.Source,
         projection: *skill_projection.SkillSet,
-    ) !void {
+    ) !bool {
         return self.loadDefaultImpl(cwd, home, state_root, additional_dirs, workspace_epoch, extra_sources, projection, .keep_previous);
     }
 
@@ -218,7 +218,7 @@ pub const Runtime = struct {
         extra_sources: []const runtime.catalog.Source,
         projection: *skill_projection.SkillSet,
         load: Load,
-    ) !void {
+    ) !bool {
         const workspace_root = @import("metacodes-base").util.path.findRepoRoot(self.allocator, cwd) catch
             try self.allocator.dupe(u8, cwd);
         defer self.allocator.free(workspace_root);
@@ -238,12 +238,16 @@ pub const Runtime = struct {
         try combined.appendSlice(scratch.allocator(), extra_sources);
         var watch = try SkillWatch.init(self.allocator, defaults);
         errdefer watch.arena.deinit();
-        switch (load) {
-            .replace => try self.loadSources(workspace_root, home, workspace_epoch, combined.items, projection),
+        const changed = switch (load) {
+            .replace => blk: {
+                try self.loadSources(workspace_root, home, workspace_epoch, combined.items, projection);
+                break :blk true;
+            },
             .keep_previous => try self.swapSources(workspace_root, home, workspace_epoch, combined.items, projection),
-        }
+        };
         if (self.watch) |*old| old.arena.deinit();
         self.watch = watch;
+        return changed;
     }
 
     fn swapSources(
@@ -253,15 +257,23 @@ pub const Runtime = struct {
         workspace_epoch: []const u8,
         sources: []const runtime.catalog.Source,
         projection: *skill_projection.SkillSet,
-    ) !void {
+    ) !bool {
         const next_snapshot = try self.buildSnapshot(workspace_root, workspace_home, workspace_epoch, sources);
         errdefer next_snapshot.deinit();
+        if (self.currentSnapshot()) |current| {
+            if (std.mem.eql(u8, &current.revision, &next_snapshot.revision)) {
+                next_snapshot.deinit();
+                return false;
+            }
+        }
+        logDefinitionWarnings(next_snapshot);
         try projection.replaceFromSnapshot(next_snapshot);
         try self.retired_snapshots.ensureUnusedCapacity(self.allocator, 1);
         self.contexts_mutex.lock();
         defer self.contexts_mutex.unlock();
         if (self.snapshot) |previous| self.retired_snapshots.appendAssumeCapacity(previous);
         @atomicStore(?*runtime.catalog.Snapshot, &self.snapshot, next_snapshot, .release);
+        return true;
     }
 
     fn buildSnapshot(
@@ -272,7 +284,7 @@ pub const Runtime = struct {
         sources: []const runtime.catalog.Source,
     ) !*runtime.catalog.Snapshot {
         const scope_id = cliScopeId(workspace_root, workspace_home);
-        const next_snapshot = try runtime.catalog.build(
+        return runtime.catalog.build(
             self.allocator,
             self.io,
             &scope_id,
@@ -280,9 +292,6 @@ pub const Runtime = struct {
             sources,
             .{},
         );
-        errdefer next_snapshot.deinit();
-        logDefinitionWarnings(next_snapshot);
-        return next_snapshot;
     }
 
     fn logDefinitionWarnings(next_snapshot: *const runtime.catalog.Snapshot) void {
@@ -319,6 +328,7 @@ pub const Runtime = struct {
     ) !void {
         const next_snapshot = try self.buildSnapshot(workspace_root, workspace_home, workspace_epoch, sources);
         errdefer next_snapshot.deinit();
+        logDefinitionWarnings(next_snapshot);
 
         var next_materializations: ?runtime.materialization.Manager =
             runtime.materialization.Manager.initWithBorrowedIo(

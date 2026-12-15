@@ -203,6 +203,25 @@ test "L2 the session finds a new skill even when watched metadata matches the la
     try std.testing.expect(updates.poll_skills(updates.ctx, false) == null);
 }
 
+test "L2 an empty skill directory updates the watch without replacing the catalog or delaying SKILL.md" {
+    var fixture: Fixture = undefined;
+    try fixture.setup(&.{FINAL_SSE}, &.{"alpha"});
+    defer fixture.deinit();
+
+    const app = fixture.app;
+    const updates = app.sessionUpdates();
+    const snapshot = app.skill_runtime.currentSnapshot();
+    try fixture.tmp.dir.createDirPath(std.testing.io, "home/.claude/skills/late");
+    try std.testing.expect(app.skill_runtime.sourcesChanged());
+    try std.testing.expect(updates.poll_skills(updates.ctx, false) == null);
+    try std.testing.expect(app.skill_runtime.currentSnapshot() == snapshot);
+    try std.testing.expect(updates.poll_skills(updates.ctx, true) != null);
+
+    try fixture.writeSkill("late", "Now available.");
+    try std.testing.expect(updates.poll_skills(updates.ctx, false) != null);
+    try std.testing.expect(app.currentSkills().find("late") != null);
+}
+
 test "L2 a skill added during a Run is told before the next request and the Skill tool runs it; the prefix stays the same" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
