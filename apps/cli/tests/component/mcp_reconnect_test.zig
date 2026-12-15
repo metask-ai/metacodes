@@ -225,6 +225,36 @@ test "L2 a stopped reconnect is canceled: the server is reaped and reported, and
     try std.testing.expect(std.c.kill(pid, @enumFromInt(0)) != 0);
 }
 
+test "L2 /tools lists a reconnected tool as soon as it settles without delaying an already usable session" {
+    if (builtin.os.tag == .windows or !pfs.exists(MOCK_MCP)) return error.SkipZigTest;
+    var ws: Workspace = undefined;
+    try ws.init();
+    defer ws.deinit();
+    try ws.writeConfig("{}");
+    var session: Session = undefined;
+    try session.init("http://127.0.0.1:1/v1/messages");
+    defer session.deinit();
+    const tools = session.app.sessionInteraction().local_tools;
+    const Listing = struct {
+        var matches: usize = 0;
+        fn visit(event: @import("metacodes-base").app.session_host.LocalTools.Event) void {
+            if (event == .dynamic and std.mem.eql(u8, event.dynamic.name, GATE_TOOL)) matches += 1;
+        }
+    };
+    try ws.writeGateServer("gate");
+    _ = try session.app.beginMcpReconnect(.unconnected);
+    _ = try waitForPid(&ws);
+    try std.testing.expect(!tools.pending(tools.ctx));
+    try tools.prepare(tools.ctx);
+    Listing.matches = 0;
+    tools.list(tools.ctx, Listing.visit);
+    try std.testing.expectEqual(0, Listing.matches);
+    try ws.openGate();
+    try session.waitSettled();
+    tools.list(tools.ctx, Listing.visit);
+    try std.testing.expectEqual(1, Listing.matches);
+}
+
 test "L2 /mcp reconnect of a name no session connects says why and changes nothing" {
     var ws: Workspace = undefined;
     try ws.init();

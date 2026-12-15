@@ -47,8 +47,24 @@ pub const DirectoryAction = enum { follow, restore };
 pub const MemorySlot = enum { user, project, local, auto };
 pub const MemoryPathError = error{ HomeNotSet, NoWorkingDirectory, AutoMemoryDisabled, NoSpaceLeft };
 
+pub const LocalTools = struct {
+    ctx: *anyopaque,
+    pending: *const fn (*anyopaque) bool,
+    prepare: *const fn (*anyopaque) anyerror!void,
+    list: *const fn (*anyopaque, Visit) void,
+
+    pub const Visit = *const fn (Event) void;
+    pub const Entry = struct { name: []const u8, description: []const u8 };
+    pub const Event = union(enum) {
+        registration_failed: anyerror,
+        builtin: Entry,
+        dynamic: Entry,
+    };
+};
+
 pub const Interaction = struct {
     ctx: *anyopaque,
+    local_tools: LocalTools,
     routes: @import("model_routes.zig").Session,
     providers: @import("provider_commands.zig").Session,
     auth: @import("session_auth.zig").Session,

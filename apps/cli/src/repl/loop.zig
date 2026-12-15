@@ -329,7 +329,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         .mcp = &mcp_client,
     };
     const turn_host: TurnHost = .{
-        .app = app,
         .frontend = &frontend,
         .mcp = &mcp_client,
         .route_notice = &route_notice,
@@ -528,18 +527,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .tools => {
-                    // Servers that have all reported are registered first, so their tools are listed.
-                    if (app.startupSettled()) app.publishMcpServers() catch |err| {
-                        cmd_output.print("{s}MCP tools could not be registered: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
-                    };
-                    var builtin_tools = app.builtinTools();
-                    while (builtin_tools.next()) |t| {
-                        cmd_output.print("  \x1b[32m{s}\x1b[0m - {s}\n", .{ t.name, t.description });
-                    }
-                    // 动态工具（Skill / MCP）
-                    for (app.dyn_registry.entries.items) |e| {
-                        cmd_output.print("  \x1b[36m{s}\x1b[0m - {s}\n", .{ e.name, e.description });
-                    }
+                    const tools = interaction.local_tools;
+                    tools.list(tools.ctx, printTool);
                     if (mcp_client.progress(allocator)) |progress_now| if (progress_now.connecting()) {
                         cmd_output.print("  \x1b[2m(MCP tools load with your first message: {d} of {d} servers still connecting; see /mcp)\x1b[0m\n", .{ progress_now.total - progress_now.settled, progress_now.total });
                     };
@@ -1105,7 +1094,6 @@ const AbiMode = struct {
 };
 
 const TurnHost = struct {
-    app: *app_mod.App,
     frontend: *foreground.Frontend,
     mcp: *mcp_status.Client,
     route_notice: *RouteNotice,
@@ -1203,9 +1191,10 @@ const StartupWait = enum {
     local_tools,
 
     fn settled(self: StartupWait, host: *const TurnHost) bool {
+        const tools = host.start.interaction.local_tools;
         return switch (self) {
             .configured_mcp => host.mcp.settled(host.allocator),
-            .local_tools => host.app.startupSettled(),
+            .local_tools => !tools.pending(tools.ctx),
         };
     }
 };
@@ -1225,10 +1214,17 @@ fn waitForStartup(host: *const TurnHost, tb: ?*tui_backend_mod.TuiBackend, targe
     return !abort.isAborted();
 }
 
+fn printTool(event: session_host.LocalTools.Event) void {
+    switch (event) {
+        .registration_failed => |err| cmd_output.print("{s}MCP tools could not be registered: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset }),
+        .builtin => |tool| cmd_output.print("  \x1b[32m{s}\x1b[0m - {s}\n", .{ tool.name, tool.description }),
+        .dynamic => |tool| cmd_output.print("  \x1b[36m{s}\x1b[0m - {s}\n", .{ tool.name, tool.description }),
+    }
+}
+
 fn awaitLocalTools(host: *const TurnHost) !bool {
-    const app = host.app;
-    if (app.toolSurfaceReady()) return true;
-    if (!app.startupSettled()) {
+    const tools = host.start.interaction.local_tools;
+    if (tools.pending(tools.ctx)) {
         cmd_output.flushEcho();
         const region = host.region;
         if (region) |r| r.enterGenerating(host.msg_queue);
@@ -1244,7 +1240,7 @@ fn awaitLocalTools(host: *const TurnHost) !bool {
             return false;
         }
     }
-    try app.publishMcpServers();
+    try tools.prepare(tools.ctx);
     return true;
 }
 
@@ -4852,7 +4848,7 @@ fn oneLine(buf: []u8, text: []const u8) []const u8 {
 /// 待批准的项目级 server、被禁用的名字与配置问题。失败必须可见——启动期只打 warn 日志
 /// 而默认日志级别看不到,这里是用户唯一的排查入口。
 fn handleMcp(host: *const TurnHost) void {
-    const app = host.app;
+    const interaction = &host.start.interaction;
     var status = host.mcp.read(host.allocator) catch |err| {
         cmd_output.print("{s}MCP status is unavailable: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
         return;
@@ -4869,7 +4865,7 @@ fn handleMcp(host: *const TurnHost) void {
             \\  ~/.claude.json (Claude Code user/local), <project>/.mcp.json (needs approval)
             \\  ~/.codex/config.toml [mcp_servers.<name>] (Codex)
             \\
-        , .{app.stateRoot()});
+        , .{interaction.settings(interaction.ctx).state_root});
         return;
     }
     const connecting = if (configured.state == .connecting) ", connecting" else "";

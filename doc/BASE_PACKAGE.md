@@ -199,6 +199,14 @@ after switching foreground sessions. Use the active SDK run for input
 control when available. During startup waits and compaction, the fallback
 cancels the provider currently in use.
 
+Use `Interaction.local_tools.list` on the session thread to show the
+available tools without waiting for startup. It applies settled updates,
+reports any registration failure, then visits built-in and dynamic tools
+in order. Names and descriptions are borrowed during each visit. Before
+a side query or skill needs local tools, wait while `pending` is true and
+call `prepare` unless interrupted. An existing tool set stays usable during
+a reconnect. Track the SDK session’s configured MCP servers separately.
+
 Read `Interaction.model_labels` when preparing feedback. The labels borrow
 the current route. When the user opts into attaching a conversation, take
 both the ID and directory from the same foreground SDK session. A temporary

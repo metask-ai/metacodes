@@ -29,6 +29,12 @@ fn session(ctx: *anyopaque) *App {
 pub fn interaction(app: *App) host.Interaction {
     return .{
         .ctx = app,
+        .local_tools = .{
+            .ctx = app,
+            .pending = localToolsPending,
+            .prepare = prepareLocalTools,
+            .list = listLocalTools,
+        },
         .routes = app.modelRoutes(),
         .providers = @import("provider_commands.zig").bind(app),
         .auth = @import("session_auth.zig").bind(app),
@@ -54,6 +60,30 @@ pub fn interaction(app: *App) host.Interaction {
         .select_directory = selectDirectory,
         .banner = banner,
     };
+}
+
+fn localToolsPending(ctx: *anyopaque) bool {
+    const app = session(ctx);
+    return !app.toolSurfaceReady() and !app.startupSettled();
+}
+
+fn prepareLocalTools(ctx: *anyopaque) !void {
+    const app = session(ctx);
+    if (!app.toolSurfaceReady()) try app.publishMcpServers();
+}
+
+fn listLocalTools(ctx: *anyopaque, visit: host.LocalTools.Visit) void {
+    const app = session(ctx);
+    if (app.startupSettled()) app.publishMcpServers() catch |err| {
+        visit(.{ .registration_failed = err });
+    };
+    var builtins = app.builtinTools();
+    while (builtins.next()) |entry| {
+        visit(.{ .builtin = .{ .name = entry.name, .description = entry.description } });
+    }
+    for (app.dyn_registry.entries.items) |entry| {
+        visit(.{ .dynamic = .{ .name = entry.name, .description = entry.description } });
+    }
 }
 
 fn status(ctx: *anyopaque) @import("metacodes-base").app.config_reports.Status {
