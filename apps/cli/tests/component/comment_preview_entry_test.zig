@@ -159,6 +159,18 @@ test "L2 comment preview: a /name fork Skill's Write refuses a new comment" {
     try fx.expectWriteRefused();
 }
 
+test "L2 skill command: a fork runs locally only when the SDK catalog cannot handle it" {
+    var fx: Fixture = undefined;
+    try fx.setup();
+    defer fx.deinit();
+    const skills = fx.app.skillCommands();
+    const command = skills.parse("/forkwriter") orelse return error.ExpectedCommand;
+    try std.testing.expect(try skills.dispatch(skills.ctx, command, &fx.arena, true) == .catalog);
+    try std.testing.expectEqual(@as(usize, 0), fx.server.requestCount());
+    try std.testing.expect(try skills.dispatch(skills.ctx, command, &fx.arena, false) == .handled);
+    try fx.expectWriteRefused();
+}
+
 test "L2 comment preview: a process teammate's Write refuses a new comment" {
     const a = std.testing.allocator;
     var fx: Fixture = undefined;

@@ -202,6 +202,19 @@ host adds plugin sources after the defaults and passes the original
 priorities and namespaces to the SDK. The runtime still owns parsing,
 conflict resolution and activation.
 
+Use `app.skill_commands.Session` for interactive skill commands. Read
+completions for each input and the full catalog when opening `/skills`.
+The catalog keeps disabled skills so users can turn them back on. Both
+views borrow the active session's strings. Discard each view and its
+scratch arena before refreshing the catalog. Save only changed settings
+and read the effective states again after a failed write.
+
+Use the same parser for the input echo and command dispatch. A null
+result leaves the line as ordinary text. Dispatch a parsed skill once
+after built-in commands have had priority. Only the `catalog` result
+requests an SDK invocation. A `handled` result can include a forked
+skill that already ran.
+
 Both executables use `app.startup.Directories.parse(argv)` with the complete
 argument list, including the program name. It borrows the directory values
 from that list. `consumed` counts leading directory arguments after the

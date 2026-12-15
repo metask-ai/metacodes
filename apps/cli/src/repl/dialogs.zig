@@ -215,37 +215,11 @@ const CrlfSink = struct {
 /// user-invocable-only → off; typing (or `/`) searches. Closing reports the
 /// Skills whose state changed (`changes`), which the command saves.
 pub const SkillsDialog = struct {
-    pub const State = enum {
-        on,
-        name_only,
-        user_invocable_only,
-        off,
-
-        fn next(self: State) State {
-            return switch (self) {
-                .on => .name_only,
-                .name_only => .user_invocable_only,
-                .user_invocable_only => .off,
-                .off => .on,
-            };
-        }
-    };
-
-    pub const Skill = struct {
-        name: []const u8,
-        description: []const u8,
-        when_to_use: []const u8 = "",
-        scope: []const u8,
-        author_locked: bool = false,
-    };
-
-    pub const Change = struct { name: []const u8, state: State };
-
-    pub const Catalog = struct {
-        skills: []const Skill,
-        states: []const State,
-        issue_count: usize = 0,
-    };
+    const commands = @import("metacodes-base").app.skill_commands;
+    pub const State = @import("metacodes-base").app.session_inputs.Skills.Visibility;
+    pub const Skill = commands.Skill;
+    pub const Change = commands.Change;
+    pub const Catalog = commands.Catalog;
 
     /// A Skill whose state the dialog cannot change.
     pub const Lock = enum {
@@ -420,7 +394,7 @@ pub const SkillsDialog = struct {
         var tokens_buf: [24]u8 = undefined;
         var detail_buf: [96]u8 = undefined;
         const detail = std.fmt.bufPrint(&detail_buf, " · {s} · {s}{s}", .{
-            record.scope,
+            complete.scopeName(record.scope),
             tokenEstimate(record, &tokens_buf),
             if (lock == .author) " · locked by author" else "",
         }) catch "";
@@ -517,7 +491,12 @@ pub const SkillsDialog = struct {
     fn cycleSelected(self: *SkillsDialog) Step {
         const index = self.nthMatch(self.sel) orelse return .none;
         if (lockOf(&self.records()[index]) != .none) return .none;
-        self.current[index] = self.current[index].next();
+        self.current[index] = switch (self.current[index]) {
+            .on => .name_only,
+            .name_only => .user_invocable_only,
+            .user_invocable_only => .off,
+            .off => .on,
+        };
         return .redraw;
     }
 
@@ -543,15 +522,6 @@ fn tokenEstimate(record: *const SkillsDialog.Skill, buf: []u8) []const u8 {
     const tokens = (bytes + 3) / 4;
     if (tokens < 20) return "< 20 tok";
     return std.fmt.bufPrint(buf, "~{d} tok", .{tokens}) catch "";
-}
-
-pub fn scopeName(scope: anytype) []const u8 {
-    return switch (scope) {
-        .enterprise => "enterprise",
-        .personal => "user",
-        .project => "project",
-        .plugin => "plugin",
-    };
 }
 
 fn firstLine(text: []const u8) []const u8 {
@@ -2108,9 +2078,9 @@ test "skills: typing searches, backspace removes whole codepoints" {
 
 const SkillsFixture = struct {
     skills: [3]SkillsDialog.Skill = .{
-        .{ .name = "alpha", .description = "does a thing", .scope = "project" },
-        .{ .name = "beta", .description = "does a thing", .scope = "user" },
-        .{ .name = "locked", .description = "does a thing", .scope = "project", .author_locked = true },
+        .{ .name = "alpha", .description = "does a thing", .scope = .project },
+        .{ .name = "beta", .description = "does a thing", .scope = .personal },
+        .{ .name = "locked", .description = "does a thing", .scope = .project, .author_locked = true },
     },
     states: [3]SkillsDialog.State = .{ .on, .name_only, .on },
 };
