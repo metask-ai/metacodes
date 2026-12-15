@@ -172,7 +172,7 @@ test "L2 REPL foreground control: Ctrl+B preserves the old Session on failed rep
         .ctx = &fixture,
         .picker = Control.picker,
         .persists = false,
-        .remember = Control.remember,
+        .permission_memory = .{ .ctx = &fixture, .remember = Control.remember },
         .fallback = .{ .ctx = &fixture, .abort = Control.unexpected, .background = Control.unexpected },
     };
     region.enterGenerating(&queue);

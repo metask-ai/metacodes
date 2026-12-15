@@ -11,15 +11,10 @@ const EventJournal = @import("metacodes-base").util.event_journal.EventJournal;
 const AbortSignal = @import("metacodes-base").util.abort.AbortSignal;
 const SubmissionQueue = @import("submission.zig").SubmissionQueue;
 
-pub const PermissionMemory = struct {
-    ctx: *anyopaque,
-    remember: *const fn (*anyopaque, []const u8, wire.PermissionChoice) void,
-};
-
 pub const OwnedBackend = struct {
     gpa: std.mem.Allocator,
     backend: WebBackend,
-    permission_memory: ?PermissionMemory = null,
+    permission_memory: ?choices.Memory = null,
     resource_ctx: *anyopaque,
     release_resource: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator) void,
     retired: std.atomic.Value(bool) = .init(false),
@@ -132,7 +127,7 @@ fn onUiRequest(ctx: *anyopaque, _: u64, request: *const sdk.UiRequest, gpa: std.
     return answerRequest(@ptrCast(@alignCast(ctx)), request, gpa, null);
 }
 
-fn answerRequest(backend: *WebBackend, request: *const sdk.UiRequest, gpa: std.mem.Allocator, memory: ?PermissionMemory) abi_session.UiResult {
+fn answerRequest(backend: *WebBackend, request: *const sdk.UiRequest, gpa: std.mem.Allocator, memory: ?choices.Memory) abi_session.UiResult {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

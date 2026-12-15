@@ -60,6 +60,7 @@ pub const PermissionRules = struct {
 pub const Permissions = struct {
     ctx: *anyopaque,
     snapshot: *const fn (*anyopaque, std.mem.Allocator) Error!PermissionRules,
+    remembered_count: ?*const fn (*anyopaque) usize = null,
 
     pub const Error = error{ OutOfMemory, InvalidRule, ResourceLimit };
 };
