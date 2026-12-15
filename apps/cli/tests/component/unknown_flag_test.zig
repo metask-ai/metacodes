@@ -329,6 +329,9 @@ test "L2 --version flag probes accept bench feature flags and reject unknown or 
         "--preview=comment_guard",
         "--harnessmm",
         "--preview=teamwork",
+        "--learning-turn",
+        "--verifier",
+        "--check-gate",
     };
     for (valid_flags) |flag| {
         const result = try runCliProcess(a, &.{ flag, "--version" });
@@ -340,15 +343,18 @@ test "L2 --version flag probes accept bench feature flags and reject unknown or 
         try std.testing.expect(std.mem.startsWith(u8, result.stdout, "metacodes "));
     }
 
-    const bad_flags = [_][]const u8{
-        "--not-a-real-bench-feature",
-        "--preview=not_a_real_bench_feature",
+    const bad_cases = [_][]const []const u8{
+        &.{ "--not-a-real-bench-feature", "--version" },
+        &.{ "--version", "--not-a-real-bench-feature" },
+        &.{ "--preview=not_a_real_bench_feature", "--version" },
+        &.{ "--version", "--max-tokens" },
+        &.{ "--max-tokens", "bogus", "--version" },
     };
-    for (bad_flags) |flag| {
-        const result = try runCliProcess(a, &.{ flag, "--version" });
+    for (bad_cases) |args| {
+        const result = try runCliProcess(a, args);
         defer a.free(result.stdout);
         defer a.free(result.stderr);
-        errdefer std.debug.print("flag={s} exit={d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ flag, result.exit_code, result.stdout, result.stderr });
+        errdefer std.debug.print("arg0={s} exit={d}\nstdout:\n{s}\nstderr:\n{s}\n", .{ args[0], result.exit_code, result.stdout, result.stderr });
         try std.testing.expectEqual(@as(i32, 2), result.exit_code);
         try std.testing.expect(std.mem.indexOf(u8, result.stderr, "using the built-in interface") == null);
     }
