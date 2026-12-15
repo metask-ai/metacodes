@@ -192,6 +192,17 @@ after switching foreground sessions. Use the active SDK run for input
 control when available. During startup waits and compaction, the fallback
 cancels the provider currently in use.
 
+Read `Interaction.model_labels` when preparing feedback. The labels borrow
+the current route. When the user opts into attaching a conversation, take
+both the ID and directory from the same foreground SDK session. A temporary
+stand-in has no files to attach. Ask for confirmation on the masked preview
+before uploading any files.
+
+Use `Interaction.next_step` for interactive advice after a model failure.
+For a side question or recap, build the prompt from the foreground history
+and call `Interaction.answer_side_query` once. The caller owns the returned
+text. The request offers no tools and leaves the transcript unchanged.
+
 Resolve each memory file with `Interaction.memory_path` when listing or
 editing it. The returned path uses the caller's buffer. Project and local
 files follow the current working directory. User instructions come from

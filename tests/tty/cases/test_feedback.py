@@ -126,6 +126,26 @@ def test_feedback_sends_a_suggestion_with_the_environment(bin_path):
     assert client["model"], client
 
 
+def test_bug_after_clear_attaches_only_the_foreground_session(bin_path):
+    with FeedbackService([(201, {"id": "FB-TEST-CLEAR"})]) as service:
+        _, state = drive(bin_path, service, [
+            "type:previous conversation", "key:enter", READY,
+            "type:/clear", "key:enter", READY,
+            "type:current conversation", "key:enter", READY,
+            "type:/bug after clear", "key:enter", wait_for("Attach this session"),
+            "type:y", "key:enter", wait_for("Upload them?"),
+            "type:y", "key:enter", wait_for("Bug reported as FB-TEST-CLEAR"),
+        ], model_turns=[slow_text_then_end(n_chunks=1, delay=0) for _ in range(2)])
+    assert len(service.requests) == 1
+    report, files = report_of(service.requests[0])
+    assert b"previous conversation" not in service.requests[0]["body"]
+    assert b"current conversation" in files["transcript.jsonl"]
+    saved = glob.glob(os.path.join(state, "projects", "*", report["session_id"], "transcript.jsonl"))
+    assert len(saved) == 1
+    with open(saved[0], "rb") as transcript:
+        assert b"current conversation" in transcript.read()
+
+
 def test_bug_with_the_session_previews_then_uploads_it_with_secrets_masked(bin_path):
     with FeedbackService([(201, {"id": "FB-TEST-BUG", "duplicate": False})]) as service:
         screen, _ = drive(bin_path, service, [

@@ -56,6 +56,9 @@ pub const Interaction = struct {
     skills: @import("skill_commands.zig").Session,
     terminate_requested: *const fn () bool,
     settings: *const fn (*anyopaque) Settings,
+    model_labels: *const fn (*anyopaque) ModelLabels,
+    next_step: *const fn (*anyopaque, std.mem.Allocator, @import("../next_step.zig").Advice) anyerror!?[]u8,
+    answer_side_query: *const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror![]u8,
     memory_path: *const fn (*anyopaque, MemorySlot, []u8) MemoryPathError![]const u8,
     turn: *const fn (*anyopaque, @import("../util/permission_mode.zig").PermissionMode) inputs.Turn,
     status: *const fn (*anyopaque) @import("config_reports.zig").Status,
@@ -68,6 +71,11 @@ pub const Interaction = struct {
     banner: *const fn (*anyopaque, []u8) @import("config_reports.zig").Banner,
 
     pub const Notice = enum { first_start, unbound };
+
+    pub const ModelLabels = struct {
+        model: []const u8,
+        provider: ?[]const u8,
+    };
 
     pub const Settings = struct {
         cwd: ?[]const u8,
