@@ -17,6 +17,72 @@ const oauth_exchange_mod = @import("metacodes-internal").api.oauth_exchange;
 
 pub const resolvePreview = @import("metacodes-internal").core.file_config.resolvePreview;
 
+const probe = @import("metacodes-base").app.mcp_probe;
+const mcp_startup = @import("metacodes-internal").mcp.startup;
+const paths = @import("metacodes-internal").platform.paths;
+
+pub fn checkMcp(arena: std.mem.Allocator, io: std.Io, request: probe.Request) error{OutOfMemory}![]const probe.Result {
+    var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    defer scratch.deinit();
+    var status: mcp_startup.Status = .{};
+    const startup = mcp_startup.Startup.begin(scratch.allocator(), &status, .{
+        .io = io,
+        .state_root = request.state_root,
+        .home = paths.homeDir() orelse "",
+        .cwd = request.cwd,
+        .workspace_root = request.workspace_root,
+        .codex_home = paths.codexHomeEnv() orelse "",
+        .select = switch (request.select) {
+            .all => .all,
+            .one => |name| .{ .one = name },
+        },
+        .server_logs = false,
+    }) catch return &.{};
+    defer startup.cancelAndJoin();
+    startup.join();
+
+    var results: std.ArrayList(probe.Result) = .empty;
+    for (startup.jobs) |*job| {
+        try results.append(arena, .{
+            .outcome = switch (job.result) {
+                .kept => continue,
+                .pending => .not_checked,
+                .connected => |connected| .{ .connected = .{
+                    .tool_count = countTools(scratch.allocator(), connected.tools_json),
+                    .protocol_version = try arena.dupe(u8, connected.client.protocol_version),
+                } },
+                .failed => |err| if (err == error.McpAuthRequired)
+                    if (configuredAuthorization(job)) .credentials_refused else .login_required
+                else
+                    .{ .failed = try arena.dupe(u8, mcp_startup.failureDetail(err, job)) },
+            },
+            .name = try arena.dupe(u8, job.server.name),
+        });
+    }
+    return results.items;
+}
+
+fn configuredAuthorization(job: *const mcp_startup.Job) bool {
+    return switch (job.server.transport) {
+        .http => |http| http.bearer_token_env_var != null or namesAuthorization(http.headers) or namesAuthorization(http.env_headers),
+        .stdio => false,
+    };
+}
+
+fn namesAuthorization(headers: anytype) bool {
+    for (headers) |header| {
+        if (std.ascii.eqlIgnoreCase(header.name, "authorization")) return true;
+    }
+    return false;
+}
+
+fn countTools(arena: std.mem.Allocator, tools_json: []const u8) usize {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, tools_json, .{}) catch return 0;
+    if (root != .object) return 0;
+    const tools = root.object.get("tools") orelse return 0;
+    return if (tools == .array) tools.array.items.len else 0;
+}
+
 pub const InstallDefaults = struct {
     models: []const u8,
     template: []const u8,

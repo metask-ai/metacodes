@@ -3,7 +3,6 @@ const std = @import("std");
 pub const app_root = @import("app.zig");
 pub const app = struct {
     pub const mcp_hotplug = @import("app/mcp_hotplug.zig");
-    pub const mcp_startup = @import("metacodes-internal").mcp.startup;
     pub const metask_session_list = @import("app/metask_session_list.zig");
     pub const presets = @import("app/presets.zig");
     pub const route_state = @import("app/route_state.zig");

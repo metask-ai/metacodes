@@ -128,6 +128,7 @@ pub const bash = @import("metacodes-internal").tools.bash;
 pub const grep = @import("metacodes-internal").tools.grep;
 pub const shell = @import("metacodes-internal").core.shell;
 pub const lsp = @import("metacodes-internal").lsp.lsp;
+pub const mcp_startup = @import("metacodes-internal").mcp.startup;
 pub const mcp_client = @import("metacodes-internal").mcp.client;
 pub const mcp_transport_http = @import("metacodes-internal").mcp.transport_http;
 pub const mcp_transport_sse = @import("metacodes-internal").mcp.transport_sse;

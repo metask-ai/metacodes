@@ -853,7 +853,7 @@ fn maybeRunAuthCommand(init: std.process.Init, allocator: std.mem.Allocator, dir
     if (!std.mem.eql(u8, cmd, "login") and !printsOnlyHelp(allocator, init, directories.consumed, cmd)) {
         kernel_runtime.start(.{ .state_dir = state_dir, .sessions_dir = sessions_dir, .release_layout = build_options.release_layout }) catch return 2;
     }
-    if (std.mem.eql(u8, cmd, "mcp")) return @import("app/mcp_cli.zig").run(&args, allocator, init.io, state_dir, invokedCommand(allocator));
+    if (std.mem.eql(u8, cmd, "mcp")) return @import("app/mcp_cli.zig").run(&args, allocator, .{ .io = init.io, .check = configuration.checkMcp }, state_dir, invokedCommand(allocator));
     if (std.mem.eql(u8, cmd, "providers")) return @import("app/providers_cli.zig").run(&args, allocator, init.io, state_dir, invokedCommand(allocator));
     if (std.mem.eql(u8, cmd, "terminal-setup")) return @import("app/terminal_setup/cli.zig").run(&args, allocator, init.io, state_dir);
     if (std.mem.eql(u8, cmd, "logout")) {

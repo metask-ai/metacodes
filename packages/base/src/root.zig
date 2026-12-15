@@ -7,6 +7,7 @@ pub const api = struct {
 pub const app = struct {
     pub const invocation = @import("app/invocation.zig");
     pub const launcher = @import("app/launcher.zig");
+    pub const mcp_probe = @import("app/mcp_probe.zig");
     pub const session_commands = @import("app/session_commands.zig");
     pub const session_inputs = @import("app/session_inputs.zig");
     pub const session_models = @import("app/session_models.zig");
