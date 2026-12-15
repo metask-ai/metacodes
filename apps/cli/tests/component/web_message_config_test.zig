@@ -1290,7 +1290,7 @@ test "U6 A4: /state 快照含 agent roster(attach 见已 spawn 的 agent)" {
     var inbox = cc.web_submission.SubmissionQueue.init(a);
     defer inbox.deinit();
     var generating = std.atomic.Value(bool).init(false);
-    var src: cc.web_session.StateSource = .{ .app = fx.app, .wb = wb, .inbox = &inbox, .journal = wb.journal, .generating = &generating, .abi = &host.abi };
+    var src: cc.web_session.StateSource = .{ .wb = wb, .inbox = &inbox, .journal = wb.journal, .generating = &generating, .abi = &host.abi };
     const json = try cc.web_session.StateSource.snapshot(&src, a);
     defer a.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"agents\":") != null);
@@ -1852,9 +1852,7 @@ const SessionHost = cc.daemon_registry.SessionHost;
 const DaemonHost = struct {
     host: *SessionHost,
     wb: *cc.web_backend.WebBackend,
-    config_sink: cc.web_session.WebConfigSink,
-    state_src: cc.web_session.StateSource,
-    abi: cc.web_session.WebAbi,
+    binding: cc.web_session.SessionBinding,
     srv: *cc.web_server.WebServer,
 
     fn start(self: *DaemonHost, app: *cc.app_module.App) !void {
@@ -1868,7 +1866,8 @@ const DaemonHost = struct {
     fn startConfigured(self: *DaemonHost, app: *cc.app_module.App, commands: []const []const u8, saved_default: ?bool) !void {
         const a = std.testing.allocator;
         const kernel = cc.kernel_runtime.started() orelse return error.RuntimeNotStarted;
-        self.host = try SessionHost.create(a, app.session_id, @ptrCast(&self.state_src), cc.daemon_app_driver.driverFn, null, null);
+        self.binding = .{ .app = app };
+        self.host = try SessionHost.create(a, app.session_id, @ptrCast(&self.binding), cc.daemon_app_driver.driverFn, null, null);
         const resources = try cc.web_abi_host.OwnedBackend.adopt(a, &self.host.journal, self.host, SessionHost.releaseAfterSession);
         resources.inbox = &self.host.inbox;
         self.wb = &resources.backend;
@@ -1878,24 +1877,9 @@ const DaemonHost = struct {
             try openDefaultRunSession(app, saved, resources.callbacks())
         else
             try cc.web_session.openAbiSession(app, a, kernel, resources);
-        errdefer session.close() catch |err| std.debug.panic("failed daemon fixture destroy: {s}", .{@errorName(err)});
-        self.abi = try cc.web_session.WebAbi.init(a, session, app);
-        errdefer self.abi.deinit();
-        try self.abi.publish();
-        self.config_sink = .{ .wb = self.wb, .mode_source = .kernel };
-        app.setConfigEventSink(self.config_sink.sink());
-        errdefer app.setConfigEventSink(null);
-        self.state_src = .{ .app = app, .wb = self.wb, .inbox = &self.host.inbox, .journal = &self.host.journal, .generating = &self.host.generating, .abi = &self.abi };
-        self.srv = try cc.web_server.WebServer.start(a, .{ .version = "0.0.0-test" }, .{
-            .journal = &self.host.journal,
-            .web_backend = self.wb,
-            .inbox = &self.host.inbox,
-            .abort = &app.abort,
-            .generating = &self.host.generating,
-            .state_ctx = @ptrCast(&self.state_src),
-            .state_fn = &cc.web_session.StateSource.snapshot,
-            .command_fn = &cc.web_session.StateSource.command,
-        });
+        try self.binding.bindSession(a, session, resources, &self.host.generating);
+        errdefer self.binding.deinit();
+        self.srv = try self.binding.startServer(a, .{ .version = "0.0.0-test" });
         errdefer {
             self.host.journal.close();
             self.srv.stop();
@@ -1910,29 +1894,18 @@ const DaemonHost = struct {
 
     /// serve.zig's shutdown order: transport first, then the driver, then wb.
     fn stop(self: *DaemonHost) void {
-        const app = self.state_src.app;
         self.host.journal.close();
         self.srv.stop();
         self.host.stopDriver();
-        self.abi.stop() catch |err| std.debug.panic("daemon background stop failed: {s}", .{@errorName(err)});
-        app.setConfigEventSink(null);
-        self.abi.session.close() catch |err| std.debug.panic("daemon fixture destroy refused: {s}", .{@errorName(err)});
-        self.abi.deinit();
+        self.binding.abi.stop() catch |err| std.debug.panic("daemon background stop failed: {s}", .{@errorName(err)});
+        self.binding.close() catch |err| std.debug.panic("daemon fixture destroy refused: {s}", .{@errorName(err)});
     }
 
     fn resolve(ctx: *anyopaque, id: []const u8) ?cc.web_server.Lease {
         const self: *DaemonHost = @ptrCast(@alignCast(ctx));
-        if (!std.mem.eql(u8, id, self.state_src.app.session_id.asSlice())) return null;
+        if (!std.mem.eql(u8, id, self.binding.app.session_id.asSlice())) return null;
         return .{
-            .view = .{
-                .journal = &self.host.journal,
-                .web_backend = self.wb,
-                .inbox = &self.host.inbox,
-                .abort = &self.state_src.app.abort,
-                .generating = &self.host.generating,
-                .state_ctx = @ptrCast(&self.state_src),
-                .state_fn = &cc.web_session.StateSource.snapshot,
-            },
+            .view = self.binding.view(),
             .ctx = ctx,
             .release_fn = &release,
         };
@@ -1991,13 +1964,13 @@ fn expectDaemonRestoredRun(planned: bool) !void {
     try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"user_message\""));
     try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"run_done\""));
     daemon.host.stopDriver();
-    const after = try runGoal(daemon.abi.session, fx.arena.allocator());
+    const after = try runGoal(daemon.binding.abi.session, fx.arena.allocator());
     try std.testing.expectEqualStrings(before.id, after.id);
     try std.testing.expectEqualStrings("final objective", after.objective);
     try std.testing.expectEqual(@as(u64, 20), after.tokens_used);
     try std.testing.expectEqual(sdk.protocol.GoalStatus.active, after.status);
     try std.testing.expect(after.token_budget == null);
-    try std.testing.expectEqual(@as(u64, 2), daemon.abi.session.last_run_id);
+    try std.testing.expectEqual(@as(u64, 2), daemon.binding.abi.session.last_run_id);
     try expectRunHistory(fx.app, 4);
     try std.testing.expectEqual(@as(usize, 2), fx.mock.requestCount());
     daemon.stop();
@@ -2298,7 +2271,7 @@ test "L2 web ABI commands: text shell text keeps its order without an extra inpu
     try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
     try std.testing.expectEqual(@as(usize, 2), countLines(lines, "\"type\":\"user_message\""));
     try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"run_done\""));
-    try std.testing.expectEqual(@as(u64, 4), daemon.abi.session.message_count);
+    try std.testing.expectEqual(@as(u64, 4), daemon.binding.abi.session.message_count);
     const captured = fx.mock.requestAt(0) orelse return error.TestExpectedProviderRequest;
     const before = std.mem.indexOf(u8, captured.body(), "before-shell-unique") orelse return error.MissingFirstInput;
     const middle = std.mem.indexOf(u8, captured.body(), "middle-shell-unique") orelse return error.MissingShellOutput;
@@ -2322,7 +2295,7 @@ test "L2 web ABI commands: mixed edits keep the shell before a later replacement
         defer freeLines(a, lines);
         try std.testing.expectEqual(@as(usize, 1), fx.mock.requestCount());
         try std.testing.expectEqual(@as(usize, 1), countLines(lines, "\"type\":\"run_done\""));
-        try std.testing.expectEqual(@as(u64, if (position == 1) 3 else 5), daemon.abi.session.message_count);
+        try std.testing.expectEqual(@as(u64, if (position == 1) 3 else 5), daemon.binding.abi.session.message_count);
         const captured = fx.mock.requestAt(0) orelse return error.TestExpectedProviderRequest;
         const body = captured.body();
         const replacement = std.mem.indexOf(u8, body, "replacement-unique") orelse return error.MissingReplacement;

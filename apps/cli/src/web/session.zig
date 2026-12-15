@@ -81,18 +81,12 @@ pub fn journalSessionLifecycle(journal: *EventJournal, alloc: std.mem.Allocator,
 /// U11:pub + generating 改指针——daemon serve/serve_multi 复用同一 StateSource
 /// (rich /state + /command 入队),不再各自 trivialState "{}" / 501。
 pub const StateSource = struct {
-    app: *app_mod.App,
     wb: *WebBackend,
     inbox: *SubmissionQueue,
     journal: *EventJournal, // U5 B1:快照带 seq(锁内 count())供附着握手
     /// 生成期标志(driver 维护;web run 持有自己的,daemon 指 host.generating)。
     generating: *std.atomic.Value(bool),
     abi: *WebAbi,
-
-    pub fn interrupt(self: *const StateSource, reason: @import("metacodes-base").util.abort.Reason) void {
-        self.app.abort.abort(reason);
-        self.abi.session.abort(self.wb.runId());
-    }
 
     pub fn spans(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
         const self: *StateSource = @ptrCast(@alignCast(ctx));
@@ -136,12 +130,10 @@ pub const StateSource = struct {
         defer allocator.free(task_views);
         for (task_views, tasks.value.tasks) |*view, task| view.* = .{ .id = task.id, .subject = task.subject, .state = task.status };
 
-        const plugin_inventory_json = try self.app.describePlugins(allocator);
-        defer allocator.free(plugin_inventory_json);
         var plugin_inventory = try std.json.parseFromSlice(
             std.json.Value,
             allocator,
-            plugin_inventory_json,
+            self.abi.plugin_inventory_json,
             .{},
         );
         defer plugin_inventory.deinit();
@@ -165,12 +157,12 @@ pub const StateSource = struct {
             .seq = seq,
             .epoch = @as([]const u8, &epoch),
             .session_id = view.session_id,
-            .model = view.model,
+            .model = view.summary.model,
             .additional_dirs = directories.value.directories,
-            .permission_mode = view.permission_mode,
+            .permission_mode = view.summary.permission_mode,
             .input_tokens = tokens.input_tokens,
             .output_tokens = tokens.output_tokens,
-            .cost_usd = tokens.costUsd(view.model),
+            .cost_usd = tokens.costUsd(view.summary.model),
             .generating = self.generating.load(.acquire),
             .pending_request_id = self.wb.pendingId(),
             .queued = self.inbox.len(),
@@ -373,9 +365,10 @@ pub const WebAbi = struct {
     effort: ?[]const u8 = null,
     skills_stale: bool = false,
     team: teammates.Team,
+    plugin_inventory_json: []u8,
 
-    pub fn init(gpa: std.mem.Allocator, session: *abi_session.Session, app: *app_mod.App) error{OutOfMemory}!WebAbi {
-        var self: WebAbi = .{ .gpa = gpa, .session = session, .route = .{ .gpa = gpa }, .team = .{ .gpa = gpa, .api = session.api, .runtime = session.runtime } };
+    pub fn init(gpa: std.mem.Allocator, session: *abi_session.Session, app: *app_mod.App) !WebAbi {
+        var self: WebAbi = .{ .plugin_inventory_json = try app.describePlugins(gpa), .gpa = gpa, .session = session, .route = .{ .gpa = gpa }, .team = .{ .gpa = gpa, .api = session.api, .runtime = session.runtime } };
         errdefer self.deinit();
         const active = app.sessionRoute();
         self.effort = active.effort;
@@ -390,14 +383,18 @@ pub const WebAbi = struct {
         return self;
     }
 
-    pub const View = struct {
+    pub const Summary = struct {
         model: []u8,
-        session_id: []u8,
         permission_mode: []const u8,
+    };
+
+    pub const View = struct {
+        summary: Summary,
+        session_id: []u8,
         directories_json: []u8,
 
         pub fn deinit(self: View, allocator: std.mem.Allocator) void {
-            allocator.free(self.model);
+            allocator.free(self.summary.model);
             allocator.free(self.session_id);
             allocator.free(self.directories_json);
         }
@@ -405,6 +402,7 @@ pub const WebAbi = struct {
 
     pub fn deinit(self: *WebAbi) void {
         self.team.close();
+        self.gpa.free(self.plugin_inventory_json);
         self.gpa.free(self.model);
         self.gpa.free(self.session_id);
         self.gpa.free(self.directories_json);
@@ -526,17 +524,26 @@ pub const WebAbi = struct {
         return std.mem.eql(u8, self.session.session_id, session_id);
     }
 
+    fn summaryLocked(self: *const WebAbi, allocator: std.mem.Allocator) error{OutOfMemory}!Summary {
+        return .{ .model = try allocator.dupe(u8, self.model), .permission_mode = modeName(self.permission_mode) };
+    }
+
+    pub fn summary(self: *WebAbi, allocator: std.mem.Allocator) error{OutOfMemory}!Summary {
+        _ = self.mutex.lock();
+        defer _ = self.mutex.unlock();
+        return self.summaryLocked(allocator);
+    }
+
     pub fn view(self: *WebAbi, allocator: std.mem.Allocator) error{OutOfMemory}!View {
         _ = self.mutex.lock();
         defer _ = self.mutex.unlock();
-        const model = try allocator.dupe(u8, self.model);
-        errdefer allocator.free(model);
+        const info = try self.summaryLocked(allocator);
+        errdefer allocator.free(info.model);
         const session_id = try allocator.dupe(u8, self.session_id);
         errdefer allocator.free(session_id);
         return .{
-            .model = model,
+            .summary = info,
             .session_id = session_id,
-            .permission_mode = modeName(self.permission_mode),
             .directories_json = try allocator.dupe(u8, self.directories_json),
         };
     }
@@ -1111,8 +1118,9 @@ pub const DriverMode = union(enum) {
     }
 };
 
-pub fn drive(state: *const StateSource, allocator: std.mem.Allocator, mode: DriverMode) u8 {
-    const app = state.app;
+pub fn drive(binding: *const SessionBinding, allocator: std.mem.Allocator, mode: DriverMode) u8 {
+    const app = binding.app;
+    const state = &binding.state;
     const wb = state.wb;
     const abi = state.abi;
     const signal = &app.abort;
@@ -1193,6 +1201,11 @@ pub const SessionBinding = struct {
     abi: WebAbi = undefined,
     config_sink: WebConfigSink = undefined,
 
+    pub fn interrupt(self: *SessionBinding, reason: @import("metacodes-base").util.abort.Reason) void {
+        self.app.abort.abort(reason);
+        self.abi.session.abort(self.state.wb.runId());
+    }
+
     pub fn prepareSingleDaemon(self: *SessionBinding) !@import("metacodes-base").util.session_id.SessionId {
         try self.app.installSigintHandler();
         return self.app.session_id;
@@ -1206,12 +1219,16 @@ pub const SessionBinding = struct {
             log.err("web", "the agent kernel refused the web session: {s}", .{@errorName(err)});
             return err;
         };
+        try self.bindSession(gpa, session, resources, generating);
+    }
+
+    pub fn bindSession(self: *SessionBinding, gpa: std.mem.Allocator, session: *abi_session.Session, resources: *abi_host.OwnedBackend, generating: *std.atomic.Value(bool)) !void {
         errdefer closeOrDefer(session);
+        const wb = &resources.backend;
         self.abi = try WebAbi.init(gpa, session, self.app);
         errdefer self.abi.deinit();
         try self.abi.publish();
         self.state = .{
-            .app = self.app,
             .wb = wb,
             .inbox = resources.inbox.?,
             .journal = wb.journal,
@@ -1219,7 +1236,7 @@ pub const SessionBinding = struct {
             .abi = &self.abi,
         };
         self.config_sink = .{ .wb = wb, .mode_source = .kernel };
-        self.app.setConfigEventSink(self.config_sink.sink());
+        self.app.subscribeConfigEvents(self.config_sink.sink());
     }
 
     pub fn view(self: *SessionBinding) server_mod.SessionView {
@@ -1252,13 +1269,13 @@ pub const SessionBinding = struct {
     }
 
     pub fn close(self: *SessionBinding) !void {
-        self.app.setConfigEventSink(null);
+        self.app.subscribeConfigEvents(null);
         try self.abi.session.close();
         self.abi.deinit();
     }
 
     pub fn deinit(self: *SessionBinding) void {
-        self.app.setConfigEventSink(null);
+        self.app.subscribeConfigEvents(null);
         const session = self.abi.session;
         self.abi.deinit();
         closeOrDefer(session);
@@ -1299,7 +1316,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, surface: server_mod.
 
     srv.announce("metacodes web UI");
 
-    const exit_code = drive(&binding.state, web_alloc, .web);
+    const exit_code = drive(&binding, web_alloc, .web);
     std.debug.print("\nweb session closed.\n", .{});
     return exit_code;
 }

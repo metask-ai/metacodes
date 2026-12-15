@@ -88,11 +88,10 @@ const SessionSlot = struct {
     id: SessionId,
     /// null = the App main built (adopted at startup): its io is main's.
     io_rt: ?*std.Io.Threaded,
-    app: *app_mod.App,
     /// host/wb/hooks are set up (`wire`); teardown skips them otherwise.
     wired: bool = false,
     host: *SessionHost = undefined,
-    binding: web_session.SessionBinding = undefined,
+    binding: web_session.SessionBinding,
     /// Leases out. Taken only from the table under `MultiDaemon.mutex`, so a
     /// slot that has left the table never gains one; `reap` frees it at 0.
     refs: std.atomic.Value(usize) = .init(0),
@@ -456,7 +455,7 @@ pub const MultiDaemon = struct {
         md.wire(slot) catch |err| {
             log.err("daemon", "session {s}: driver start failed: {s}", .{ id.asSlice(), @errorName(err) });
             if (err == error.UnsupportedTranscriptFormat) {
-                md.fillUnsupportedFormatDiag(files, slot.app.transcript_format_unsupported, diag);
+                md.fillUnsupportedFormatDiag(files, slot.binding.app.transcript_format_unsupported, diag);
             }
             md.discardSlot(slot);
             if (err == error.SessionAlreadyOpen) return error.SessionLive;
@@ -492,7 +491,7 @@ pub const MultiDaemon = struct {
             releaseMainApp(app);
             return error.CreateFailed;
         };
-        slot.* = .{ .id = id, .io_rt = null, .app = app };
+        slot.* = .{ .id = id, .io_rt = null, .binding = .{ .app = app } };
         md.wire(slot) catch |err| {
             md.discardSlot(slot);
             if (err == error.SessionAlreadyOpen) return error.SessionLive;
@@ -547,7 +546,7 @@ pub const MultiDaemon = struct {
         // jobs, teammates, background shells. They write into the session
         // directory, and a destroy stops the session's work at once; only its
         // memory waits for the last lease.
-        slot.app.stopBackgroundWork();
+        slot.binding.app.stopBackgroundWork();
         _ = md.drivers_joined.fetchAdd(1, .acq_rel);
         web_session.journalSessionLifecycle(&slot.host.journal, md.gpa, .{ .closed = slot.id.asSlice() });
         slot.host.journal.close(); // every SSE stream and UDS attach ends; their leases come back
@@ -636,14 +635,13 @@ pub const MultiDaemon = struct {
         errdefer md.gpa.destroy(io_rt);
         io_rt.* = @import("platform").signal.threadedIo(md.gpa, .{});
         errdefer io_rt.deinit();
-        slot.* = .{ .id = id, .io_rt = io_rt, .app = undefined };
-        slot.app = try md.sessions.open(md.gpa, io_rt.io(), &slot.id, restore);
-        std.debug.assert(std.mem.eql(u8, slot.app.session_id.asSlice(), id.asSlice()));
+        slot.* = .{ .id = id, .io_rt = io_rt, .binding = undefined };
+        slot.binding = .{ .app = try md.sessions.open(md.gpa, io_rt.io(), &slot.id, restore) };
+        std.debug.assert(std.mem.eql(u8, slot.binding.app.session_id.asSlice(), id.asSlice()));
         return slot;
     }
 
     fn wire(md: *MultiDaemon, slot: *SessionSlot) !void {
-        slot.binding = .{ .app = slot.app };
         slot.host = try app_driver.attach(&slot.binding, md.gpa, slot.id);
         errdefer slot.binding.deinit();
         try slot.host.start();
@@ -661,7 +659,7 @@ pub const MultiDaemon = struct {
             slot.host.stopDriver();
             try slot.binding.close();
         }
-        slot.app.deinit();
+        slot.binding.app.deinit();
         if (slot.io_rt) |rt| {
             rt.deinit();
             md.gpa.destroy(rt);
@@ -763,9 +761,6 @@ fn destroyThunk(ctx: *anyopaque, id: SessionId) server_mod.DestroyError!void {
     return daemonOf(ctx).destroySession(id);
 }
 
-/// `GET /sessions`: per live session the fields `/state` reads the same
-/// way — `model` through the App's locked snapshot, the rest scalars and the
-/// backend's locked pending id (0 = none) — under a lease each.
 fn listThunk(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
     const md = daemonOf(ctx);
     const slots = try md.leaseAll(allocator);
@@ -778,17 +773,13 @@ fn listThunk(ctx: *anyopaque, allocator: std.mem.Allocator) anyerror![]u8 {
     try out.writer.writeAll("{\"sessions\":[");
     for (slots, 0..) |slot, i| {
         if (i > 0) try out.writer.writeAll(",");
-        const slices = try slot.app.snapshotSlices(allocator);
-        defer {
-            allocator.free(slices.model);
-            for (slices.dirs) |dir| allocator.free(dir);
-            allocator.free(slices.dirs);
-        }
+        const summary = try slot.binding.abi.summary(allocator);
+        defer allocator.free(summary.model);
         try std.json.Stringify.value(.{
             .session_id = slot.id.asSlice(),
             .generating = slot.host.generating.load(.acquire),
-            .model = slices.model,
-            .permission_mode = @tagName(slot.app.permMode()),
+            .model = summary.model,
+            .permission_mode = summary.permission_mode,
             .pending_request_id = slot.binding.state.wb.pendingId(),
         }, .{}, &out.writer);
     }

@@ -6301,12 +6301,16 @@ pub const App = struct {
         return problems;
     }
 
+    pub fn subscribeConfigEvents(app: *App, sink: ?@import("metacodes-internal").core.protocol.ui_event.ConfigEventSink) void {
+        app.config_event_sink = sink;
+        app.permission_ctx.event_sink = sink;
+    }
+
     /// **配置变更事件 sink 装配(U4)**:driver(TUI/web)在 session 装配时调。同步设 App 的
     /// sink(model/dirs/reasoning emit)+ permission_ctx.event_sink(mode emit),两者一致。
     /// null 清除(deinit / 无 UI)。
     pub fn setConfigEventSink(app: *App, sink: ?@import("metacodes-internal").core.protocol.ui_event.ConfigEventSink) void {
-        app.config_event_sink = sink;
-        app.permission_ctx.event_sink = sink;
+        app.subscribeConfigEvents(sink);
         // U5 B1:装配 sink 时 seed slice-safe 缓存(首个 emit 前 /state 也有值可读)。
         if (sink != null) {
             if (app.snapshot_cache == null) app.snapshot_cache = .{ .allocator = app.allocator };
