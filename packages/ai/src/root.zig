@@ -104,6 +104,7 @@ pub const provider = struct {
     pub const profiles = struct {
         pub const bedrock = @import("provider/profiles/bedrock.zig");
         pub const chatgpt_codex = @import("provider/profiles/chatgpt_codex.zig");
+        pub const chatgpt_codex_models = @import("provider/profiles/chatgpt_codex_models.zig");
         pub const deepseek = @import("provider/profiles/deepseek.zig");
         pub const gemini = @import("provider/profiles/gemini.zig");
         pub const kimi = @import("provider/profiles/kimi.zig");
