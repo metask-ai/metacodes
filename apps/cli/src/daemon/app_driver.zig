@@ -6,7 +6,7 @@ const abort = @import("metacodes-base").util.abort;
 
 pub fn attach(binding: *web_session.SessionBinding, gpa: std.mem.Allocator, id: SessionId) !*SessionHost {
     const kernel = @import("../kernel_runtime.zig").started() orelse return error.RuntimeNotStarted;
-    const host = try SessionHost.create(gpa, id, @ptrCast(&binding.state), driverFn, null, null);
+    const host = try SessionHost.create(gpa, id, @ptrCast(binding), driverFn, null, null);
     const resources = try @import("../web/abi_host.zig").OwnedBackend.adopt(gpa, &host.journal, host, SessionHost.releaseAfterSession);
     resources.inbox = &host.inbox;
     try binding.open(gpa, kernel, resources, &host.generating);
@@ -15,11 +15,11 @@ pub fn attach(binding: *web_session.SessionBinding, gpa: std.mem.Allocator, id: 
 }
 
 pub fn abortFn(ctx: *anyopaque, reason: abort.Reason) void {
-    const state: *const web_session.StateSource = @ptrCast(@alignCast(ctx));
-    state.interrupt(reason);
+    const binding: *web_session.SessionBinding = @ptrCast(@alignCast(ctx));
+    binding.interrupt(reason);
 }
 
 pub fn driverFn(host: *SessionHost, ctx: *anyopaque) void {
-    const state: *const web_session.StateSource = @ptrCast(@alignCast(ctx));
-    _ = web_session.drive(state, host.allocator, .{ .daemon = &host.stop_flag });
+    const binding: *web_session.SessionBinding = @ptrCast(@alignCast(ctx));
+    _ = web_session.drive(binding, host.allocator, .{ .daemon = &host.stop_flag });
 }
