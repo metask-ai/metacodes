@@ -491,7 +491,9 @@ fn ask_preview_sits_beside_the_options_and_takes_notes() {
     d.event(key(KeyCode::Enter));
     assert_eq!(
         d.kernel.answers.last(),
-        Some(&UiResponse::Answers(vec![vec!["Grid".into()]]))
+        Some(&UiResponse::Answers(vec![vec![
+            "Grid\nNotes: wide gaps".into()
+        ]]))
     );
 }
 

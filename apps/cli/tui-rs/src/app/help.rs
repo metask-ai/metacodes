@@ -70,14 +70,21 @@ impl HelpDialog {
                 if self.tab == Tab::General {
                     return Step::None;
                 }
-                if self.top + Self::visible_entries(term_rows) >= self.count() {
+                let visible = Self::visible_entries(term_rows);
+                self.top = self.top.min(self.count().saturating_sub(visible));
+                if self.top + visible >= self.count() {
                     return Step::None;
                 }
                 self.top += 1;
                 Step::Redraw
             }
             KeyCode::Up => {
-                if self.tab == Tab::General || self.top == 0 {
+                if self.tab == Tab::General {
+                    return Step::None;
+                }
+                let visible = Self::visible_entries(term_rows);
+                self.top = self.top.min(self.count().saturating_sub(visible));
+                if self.top == 0 {
                     return Step::None;
                 }
                 self.top -= 1;

@@ -92,8 +92,10 @@ pub fn lines_for(d: &MetaskDialog, cols: u16, unicode: bool) -> Vec<Line<'static
             p.blank();
             transcript(&mut p, &d.transcript);
             p.blank();
-            if !d.device_code {
+            if d.takes_paste() {
                 pasted(&mut p, &d.address, &d.refusal);
+            }
+            if !d.device_code {
                 p.paragraph(
                     theme::dim(),
                     "No browser on this machine? /login metask signs in with a short code instead.",

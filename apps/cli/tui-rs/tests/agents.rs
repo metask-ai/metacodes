@@ -58,22 +58,39 @@ fn footer_offers_the_switcher_only_when_agents_exist() {
 }
 
 #[test]
-fn down_during_a_reply_opens_the_list_with_main_selected() {
+fn down_during_a_reply_opens_the_list_on_the_first_agent() {
     let (mut d, _dir) = generating_with_agents();
     d.state.clock += Duration::from_secs(3);
     d.event(key(KeyCode::Down));
     assert_eq!(d.state.switcher.view, AgentView::List);
     let lines = text(&view::agents::switcher_lines(&d.state, 80));
     assert_eq!(lines[0], "");
+    assert!(lines[1].starts_with("  ⏺ main"), "{lines:#?}");
+    assert!(
+        lines[2].starts_with("❯ ◯ Explore  Find the config"),
+        "{lines:#?}"
+    );
+    assert!(lines[2].ends_with("3s"));
+    assert_eq!(lines[2].chars().count(), 80);
+    assert!(lines[3].starts_with("  ◯ Plan  Read the docs"));
+    d.event(key(KeyCode::Up));
+    let lines = text(&view::agents::switcher_lines(&d.state, 80));
     assert!(lines[1].starts_with("❯ ⏺ main"), "{lines:#?}");
     assert!(lines[1].ends_with("↑/↓ to select · Enter to view"));
-    assert_eq!(lines[1].chars().count(), 78);
+    assert_eq!(lines[1].chars().count(), 78, "{lines:#?}");
     assert!(lines[2].starts_with("  ◯ Explore  Find the config"));
     assert!(lines[2].ends_with("3s"));
     assert!(lines[3].starts_with("  ◯ Plan  Read the docs"));
     d.event(key(KeyCode::Down));
     let lines = text(&view::agents::switcher_lines(&d.state, 80));
     assert!(lines[2].starts_with("❯ ◯ Explore"));
+    assert!(
+        lines[1]
+            .ends_with("Enter to view · x to stop · ctrl+x ctrl+k to stop all background tasks")
+    );
+    d.event(key(KeyCode::Down));
+    let lines = text(&view::agents::switcher_lines(&d.state, 80));
+    assert!(lines[3].starts_with("❯ ◯ Plan"));
     assert!(
         lines[1]
             .ends_with("Enter to view · x to stop · ctrl+x ctrl+k to stop all background tasks")
@@ -116,7 +133,6 @@ fn enter_views_an_agent_and_page_keys_scroll_its_output() {
         .agent_outputs
         .insert("a1".into(), output.join("\n"));
     d.event(key(KeyCode::Down));
-    d.event(key(KeyCode::Down));
     d.event(key(KeyCode::Enter));
     assert_eq!(d.state.switcher.view, AgentView::Viewing);
     let rows = view::agents::view_rows(&d.state);
@@ -154,12 +170,17 @@ fn enter_views_an_agent_and_page_keys_scroll_its_output() {
 fn x_stops_the_selected_agent() {
     let (mut d, _dir) = generating_with_agents();
     d.event(key(KeyCode::Down));
-    d.event(key(KeyCode::Char('x')));
-    assert!(d.kernel.cancelled.is_empty(), "main is selected");
-    d.event(key(KeyCode::Down));
     d.event(key(KeyCode::Down));
     d.event(key(KeyCode::Char('x')));
     assert_eq!(d.kernel.cancelled, vec!["a2".to_string()]);
+    d.event(key(KeyCode::Up));
+    d.event(key(KeyCode::Up));
+    d.event(key(KeyCode::Char('x')));
+    assert_eq!(
+        d.kernel.cancelled,
+        vec!["a2".to_string()],
+        "main is not an agent"
+    );
     let last = d.state.transcript.cells().last().unwrap();
     assert_eq!(last.kind, CellKind::Warning);
     assert_eq!(last.text, "[stopped agent Read the docs]");

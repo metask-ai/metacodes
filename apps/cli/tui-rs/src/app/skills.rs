@@ -147,7 +147,7 @@ impl SkillsDialog {
         if ctrl && key.code == KeyCode::Char('c') {
             return Step::Done;
         }
-        if ctrl {
+        if ctrl || key.modifiers.contains(KeyModifiers::ALT) {
             return Step::None;
         }
         match self.mode {
@@ -210,6 +210,22 @@ impl SkillsDialog {
             KeyCode::Char(c) => self.type_char(c),
             _ => Step::None,
         }
+    }
+
+    pub fn paste(&mut self, text: &str) -> Step {
+        self.mode = Mode::Search;
+        let mut step = Step::None;
+        for c in text.chars() {
+            let c = if matches!(c, '\r' | '\n' | '\t') {
+                ' '
+            } else {
+                c
+            };
+            if self.type_char(c) == Step::Redraw {
+                step = Step::Redraw;
+            }
+        }
+        step
     }
 
     fn type_char(&mut self, c: char) -> Step {
