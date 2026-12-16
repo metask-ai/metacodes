@@ -1552,6 +1552,7 @@ const AbiSession = struct {
             .policy_decision => |value| value,
             else => return true,
         };
+        self.pending_permission = null;
         if (self.staged_permission_failure != wire.STATUS_OK) {
             self.staged_permission_failure = wire.STATUS_OK;
             return false;
@@ -13258,7 +13259,7 @@ test "Revision 6 AgentCore Permission callback binds grants and preserves typed 
     );
 }
 
-test "issue #1548: a permission request with no call id and two identical calls denies that call without asking the Host or poisoning the Session" {
+test "issue #1548: a permission request with no call id and two identical calls fails without asking the Host or recording a callback status" {
     const Probe = struct {
         var calls: usize = 0;
         var last_request: [4096]u8 = undefined;
@@ -13384,6 +13385,18 @@ test "issue #1548: a permission request with no call id and two identical calls 
         "\"tool_call_id\":\"call-b\"",
     ) != null);
     try std.testing.expectEqual(wire.STATUS_OK, fake.callback_status.load(.acquire));
+    _ = AbiSession.permissionCallDecisionOverride(&fake, "call-a", "Bash", "{}", .undecided);
+    try std.testing.expect(fake.pending_permission != null);
+    try std.testing.expect(fake.publishStagedPermission(native_session.session_id, 1, .{ .policy_decision = .{
+        .trace_id = [_]u8{0} ** 12,
+        .depth = 0,
+        .id = "call-a",
+        .tool = "Bash",
+        .decision = "allow",
+        .source = "permission_chain",
+        .allowed = true,
+    } }));
+    try std.testing.expect(fake.pending_permission == null);
 }
 
 test "Revision 31 AgentCore allow_tool and deny_tool are kept for the whole Tool at once, below the Core safety ceiling and across modes" {

@@ -5232,6 +5232,7 @@ pub const AgentSession = struct {
             return .unavailable;
         return result catch |err| {
             if (wire.isNoAnswerError(req, err)) return err;
+            if (req.* == .permission and err == error.PermissionCallUnidentified) return err;
             // A Host UI transport/decoding error is infrastructure failure,
             // not a model-visible tool error. Abort the current Run and let
             // finishRunLifecycle poison the Session consistently with event
@@ -7918,6 +7919,63 @@ test "a permission prompt nobody answered reaches the gate without poisoning the
     const completion = self.finishRunLifecycle();
     try std.testing.expect(!completion.callback_failed);
     try std.testing.expectEqual(State.idle, self.state);
+}
+
+test "#1548: a permission request that cannot name its call denies that call without poisoning the Run, and only for a permission request" {
+    const Unidentified = struct {
+        fn request(
+            _: *anyopaque,
+            _: SessionId,
+            _: std.mem.Allocator,
+            _: *const ui_request.UiRequest,
+            _: *ui_request.UiResponse,
+        ) anyerror!ui_request.RequestOutcome {
+            return error.PermissionCallUnidentified;
+        }
+    };
+
+    const runtime = try AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{} });
+    defer runtime.destroy() catch unreachable;
+    const cwd = try testCwd();
+    defer std.testing.allocator.free(cwd);
+    var ui_state: u8 = 0;
+    const self = try runtime.createSession(.{
+        .provider_kind = .anthropic,
+        .api_key = "test-key",
+        .model = "test-model",
+        .workspace = .{ .root = cwd },
+        .allowed_tools = &.{},
+        .ui_requester = .{ .ctx = &ui_state, .requestFn = Unidentified.request },
+    });
+    defer self.destroy() catch unreachable;
+    var sink_probe = SinkProbe{};
+    _ = try self.beginRun(13, sink_probe.sink());
+
+    const permission_request = ui_request.UiRequest{ .permission = .{ .tool = "Read", .args = "{\"file_path\":\"a.txt\"}" } };
+    var response: ui_request.UiResponse = undefined;
+    try std.testing.expectError(error.PermissionCallUnidentified, self.permission_ctx.ui_requester.?.request(
+        self.session_id,
+        std.testing.allocator,
+        &permission_request,
+        &response,
+    ));
+    try std.testing.expect(!self.abort_signal.isAborted());
+    const completion = self.finishRunLifecycle();
+    try std.testing.expect(!completion.callback_failed);
+    try std.testing.expectEqual(State.idle, self.state);
+
+    _ = try self.beginRun(14, sink_probe.sink());
+    const question = ui_request.UiRequest{ .ask_question = &.{} };
+    try std.testing.expectError(error.PermissionCallUnidentified, self.permission_ctx.ui_requester.?.request(
+        self.session_id,
+        std.testing.allocator,
+        &question,
+        &response,
+    ));
+    try std.testing.expect(self.abort_signal.isAborted());
+    const poisoned = self.finishRunLifecycle();
+    try std.testing.expect(poisoned.callback_failed);
+    try std.testing.expectEqual(State.poisoned, self.state);
 }
 
 test "run-aware Host UI adapter snapshots identity and allows callback abort" {
