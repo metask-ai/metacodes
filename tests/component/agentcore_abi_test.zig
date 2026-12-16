@@ -18953,6 +18953,363 @@ test "L2 issue #494: a Write whose arguments are spaced like json.dumps goes thr
     try std.testing.expectEqualStrings("second", try tmp.dir.readFile(std.testing.io, "spaced.txt", &read_buf));
 }
 
+const Issue1548Probe = struct {
+    asked: [8][32]u8 = undefined,
+    asked_len: [8]usize = undefined,
+    ui_calls: usize = 0,
+    started: [8][32]u8 = undefined,
+    started_len: [8]usize = undefined,
+    tool_starts: usize = 0,
+    saw_other_request: bool = false,
+
+    fn askedId(self: *const @This(), index: usize) []const u8 {
+        return self.asked[index][0..self.asked_len[index]];
+    }
+
+    fn startedId(self: *const @This(), index: usize) []const u8 {
+        return self.started[index][0..self.started_len[index]];
+    }
+
+    fn record(slots: *[8][32]u8, lens: *[8]usize, count: *usize, id: []const u8) bool {
+        if (count.* >= slots.len or id.len > slots[0].len) return false;
+        @memcpy(slots[count.*][0..id.len], id);
+        lens[count.*] = id.len;
+        count.* += 1;
+        return true;
+    }
+
+    fn ui(
+        raw: ?*anyopaque,
+        _: ?*const wire.RunContextV1,
+        request_json: wire.BytesViewV1,
+        out_response: ?*wire.OwnedBytesV1,
+    ) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.UI_FATAL));
+        const encoded = sdk.borrowedBytes(request_json) catch return wire.UI_FATAL;
+        const parsed = sdk.decodeUiRequest(std.heap.c_allocator, encoded) catch return wire.UI_FATAL;
+        defer parsed.deinit();
+        const request = switch (parsed.value) {
+            .permission => |value| value,
+            else => {
+                self.saw_other_request = true;
+                return wire.UI_FATAL;
+            },
+        };
+        if (!std.mem.eql(u8, request.tool.name, "Read")) {
+            self.saw_other_request = true;
+            return wire.UI_FATAL;
+        }
+        if (!record(&self.asked, &self.asked_len, &self.ui_calls, request.tool_call_id)) return wire.UI_FATAL;
+        const response_json = sdk.encodeUiResponse(
+            std.heap.c_allocator,
+            parsed.value,
+            .{ .permission = .{
+                .permission = .allow_once,
+                .request_id = request.request_id,
+                .policy_generation = request.policy_generation,
+            } },
+        ) catch return wire.UI_FATAL;
+        const out = out_response orelse {
+            std.heap.c_allocator.free(response_json);
+            return wire.UI_FATAL;
+        };
+        out.* = .{ .ptr = response_json.ptr, .len = response_json.len };
+        return wire.UI_ANSWERED;
+    }
+
+    fn releaseUi(_: ?*anyopaque, response: ?*wire.OwnedBytesV1) callconv(.c) void {
+        const out = response orelse return;
+        if (out.ptr) |ptr| {
+            const len = std.math.cast(usize, out.len) orelse return;
+            std.heap.c_allocator.free(ptr[0..len]);
+        }
+        out.* = .{ .ptr = null, .len = 0 };
+    }
+
+    fn event(raw: ?*anyopaque, _: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+        const bytes = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+        const parsed = sdk.decodeCoreEvent(std.heap.c_allocator, bytes) catch return wire.EVENT_FATAL;
+        defer parsed.deinit();
+        switch (parsed.value) {
+            .known => |known_event| switch (known_event) {
+                .tool_start => |start| if (!record(&self.started, &self.started_len, &self.tool_starts, start.id))
+                    return wire.EVENT_FATAL,
+                else => {},
+            },
+            .unknown => {},
+        }
+        return wire.EVENT_CONTINUE;
+    }
+};
+
+const Issue1548Options = struct {
+    ask_read: bool = true,
+    execute_code: bool = false,
+};
+
+const Issue1548Outcome = struct {
+    first_status: u32,
+    first_stop: u32,
+    next_status: u32,
+    next_stop: u32,
+    requests_before_next: usize,
+    requests: usize,
+};
+
+fn runIssue1548(
+    tmp: *std.testing.TmpDir,
+    server: *harness.MockServer,
+    setup: Issue1548Options,
+    probe: *Issue1548Probe,
+) !Issue1548Outcome {
+    const a = std.testing.allocator;
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(tmp, &root_buf);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "a.txt", .data = "alpha" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "b.txt", .data = "beta" });
+
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse
+        return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    const all_builtins = [_]wire.BytesViewV1{ sdk.bytesView("Read"), sdk.bytesView("ExecuteCode") };
+    const builtins = all_builtins[0..if (setup.execute_code) 2 else 1];
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = builtins.ptr;
+    runtime_config.builtin_tool_count = builtins.len;
+    if (setup.execute_code) runtime_config.preview = wire.PREVIEW_EXECUTE_CODE;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.runtime().create()(&runtime_config, null, &runtime, &diagnostic),
+    );
+    defer if (runtime) |handle| {
+        _ = api.runtime().destroy()(handle, &diagnostic);
+    };
+    var host_config = std.mem.zeroes(wire.SessionHostConfigV1);
+    host_config.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host_config.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host_config.permission_mode_code = wire.PERMISSION_DEFAULT;
+    host_config.shell_policy_code = wire.SHELL_DISABLED;
+    host_config.api_key = sdk.bytesView("test-key");
+    host_config.base_url = sdk.bytesView(url);
+    host_config.workspace_root = sdk.bytesView(root);
+    host_config.workspace_home = sdk.bytesView(root);
+    host_config.allowed_tools = builtins.ptr;
+    host_config.allowed_tool_count = builtins.len;
+    var config = sessionCreateConfig(&host_config, "test-model");
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = probe;
+    callbacks.on_event = Issue1548Probe.event;
+    callbacks.on_ui_request = Issue1548Probe.ui;
+    callbacks.release_response = Issue1548Probe.releaseUi;
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(
+        wire.STATUS_OK,
+        api.session().create()(runtime, &config, &callbacks, &session, &diagnostic),
+    );
+    defer if (session) |handle| {
+        _ = api.session().destroy()(handle, &diagnostic);
+    };
+    if (setup.ask_read or setup.execute_code) {
+        const ask_rules = [_]wire.BytesViewV1{sdk.bytesView("Read")};
+        const allow_rules = [_]wire.BytesViewV1{sdk.bytesView("ExecuteCode")};
+        var rules = std.mem.zeroes(wire.PermissionRuleSetV1);
+        rules.struct_size = @sizeOf(wire.PermissionRuleSetV1);
+        if (setup.ask_read) {
+            rules.ask = &ask_rules;
+            rules.ask_count = ask_rules.len;
+        }
+        if (setup.execute_code) {
+            rules.allow = &allow_rules;
+            rules.allow_count = allow_rules.len;
+        }
+        try std.testing.expectEqual(wire.STATUS_OK, api.sessionControl().updatePermissionRules()(session, &rules, &diagnostic));
+    }
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 4;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    errdefer if (diagnostic.ptr) |ptr| std.debug.print("diagnostic: {s} ui_calls={d}\n", .{ ptr[0..@intCast(diagnostic.len)], probe.ui_calls });
+    const first_status = api.session().runText(session, 1, sdk.bytesView("read the files"), &options, &result, &diagnostic);
+    const first_stop = result.stop_reason_code;
+    const requests_before_next = server.requestCount();
+    result = std.mem.zeroes(wire.RunResultV1);
+    const next_status = api.session().runText(session, 2, sdk.bytesView("again"), &options, &result, &diagnostic);
+    return .{
+        .first_status = first_status,
+        .first_stop = first_stop,
+        .next_status = next_status,
+        .next_stop = result.stop_reason_code,
+        .requests_before_next = requests_before_next,
+        .requests = server.requestCount(),
+    };
+}
+
+fn expectIssue1548ReadResult(server: *harness.MockServer, request_index: usize, tool_use_id: []const u8, want: []const u8) !void {
+    const a = std.testing.allocator;
+    const body = try requestBody(server, request_index);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{ .duplicate_field_behavior = .use_last });
+    defer parsed.deinit();
+    for (parsed.value.object.get("messages").?.array.items) |message| {
+        const content = message.object.get("content") orelse continue;
+        if (content != .array) continue;
+        for (content.array.items) |block| {
+            const kind = block.object.get("type") orelse continue;
+            if (kind != .string or !std.mem.eql(u8, kind.string, "tool_result")) continue;
+            if (!std.mem.eql(u8, block.object.get("tool_use_id").?.string, tool_use_id)) continue;
+            if (block.object.get("is_error")) |is_error| try std.testing.expect(is_error != .bool or !is_error.bool);
+            const text = try issue494ToolResult(a, body, tool_use_id);
+            defer a.free(text);
+            errdefer std.debug.print("tool result {s}: {s}\n", .{ tool_use_id, text });
+            try std.testing.expect(std.mem.indexOf(u8, text, want) != null);
+            return;
+        }
+    }
+    return error.MissingToolResult;
+}
+
+test "L2 issue #1548: two Reads of the same file in one turn under ask: [\"Read\"] each ask the Host under their own call id, both run, and the next Run works" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const turn = try issue494ToolTurnSse(a, &.{
+        .{ .id = "toolu_1_0", .name = "Read", .args = "{\"file_path\":\"a.txt\"}" },
+        .{ .id = "toolu_1_1", .name = "Read", .args = "{\"file_path\":\"a.txt\"}" },
+    });
+    defer a.free(turn);
+    var probe = Issue1548Probe{};
+    var server = try harness.MockServer.startCassette(&.{ turn, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const outcome = try runIssue1548(&tmp, server, .{}, &probe);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.first_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.first_stop);
+    try std.testing.expectEqual(@as(usize, 2), probe.ui_calls);
+    try std.testing.expectEqualStrings("toolu_1_0", probe.askedId(0));
+    try std.testing.expectEqualStrings("toolu_1_1", probe.askedId(1));
+    try std.testing.expectEqual(@as(usize, 2), probe.tool_starts);
+    try std.testing.expect(!probe.saw_other_request);
+    try std.testing.expectEqual(@as(usize, 2), outcome.requests_before_next);
+    try expectIssue1548ReadResult(server, 1, "toolu_1_0", "alpha");
+    try expectIssue1548ReadResult(server, 1, "toolu_1_1", "alpha");
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.next_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.next_stop);
+    try std.testing.expectEqual(@as(usize, 3), outcome.requests);
+}
+
+test "L2 issue #1548: two Reads of different files in one turn under ask: [\"Read\"] each ask the Host, both run, and the next Run works" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const turn = try issue494ToolTurnSse(a, &.{
+        .{ .id = "toolu_1_0", .name = "Read", .args = "{\"file_path\":\"a.txt\"}" },
+        .{ .id = "toolu_1_1", .name = "Read", .args = "{\"file_path\":\"b.txt\"}" },
+    });
+    defer a.free(turn);
+    var probe = Issue1548Probe{};
+    var server = try harness.MockServer.startCassette(&.{ turn, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const outcome = try runIssue1548(&tmp, server, .{}, &probe);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.first_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.first_stop);
+    try std.testing.expectEqual(@as(usize, 2), probe.ui_calls);
+    try std.testing.expectEqualStrings("toolu_1_0", probe.askedId(0));
+    try std.testing.expectEqualStrings("toolu_1_1", probe.askedId(1));
+    try std.testing.expectEqual(@as(usize, 2), probe.tool_starts);
+    try expectIssue1548ReadResult(server, 1, "toolu_1_0", "alpha");
+    try expectIssue1548ReadResult(server, 1, "toolu_1_1", "beta");
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.next_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.next_stop);
+    try std.testing.expectEqual(@as(usize, 3), outcome.requests);
+}
+
+test "L2 issue #1548: the same Read in two turns under ask: [\"Read\"] asks the Host once per turn, both run, and the next Run works" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const first_turn = try issue494ToolTurnSse(a, &.{
+        .{ .id = "toolu_1_0", .name = "Read", .args = "{\"file_path\":\"a.txt\"}" },
+    });
+    defer a.free(first_turn);
+    const second_turn = try issue494ToolTurnSse(a, &.{
+        .{ .id = "toolu_2_0", .name = "Read", .args = "{\"file_path\":\"a.txt\"}" },
+    });
+    defer a.free(second_turn);
+    var probe = Issue1548Probe{};
+    var server = try harness.MockServer.startCassette(&.{ first_turn, second_turn, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const outcome = try runIssue1548(&tmp, server, .{}, &probe);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.first_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.first_stop);
+    try std.testing.expectEqual(@as(usize, 2), probe.ui_calls);
+    try std.testing.expectEqualStrings("toolu_1_0", probe.askedId(0));
+    try std.testing.expectEqualStrings("toolu_2_0", probe.askedId(1));
+    try std.testing.expectEqual(@as(usize, 2), probe.tool_starts);
+    try std.testing.expectEqual(@as(usize, 3), outcome.requests_before_next);
+    try expectIssue1548ReadResult(server, 1, "toolu_1_0", "alpha");
+    try expectIssue1548ReadResult(server, 2, "toolu_2_0", "alpha");
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.next_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.next_stop);
+    try std.testing.expectEqual(@as(usize, 4), outcome.requests);
+}
+
+test "L2 issue #1548: two Reads of the same file in one turn without an ask rule run without asking, and the next Run works" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const turn = try issue494ToolTurnSse(a, &.{
+        .{ .id = "toolu_1_0", .name = "Read", .args = "{\"file_path\":\"a.txt\"}" },
+        .{ .id = "toolu_1_1", .name = "Read", .args = "{\"file_path\":\"a.txt\"}" },
+    });
+    defer a.free(turn);
+    var probe = Issue1548Probe{};
+    var server = try harness.MockServer.startCassette(&.{ turn, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const outcome = try runIssue1548(&tmp, server, .{ .ask_read = false }, &probe);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.first_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.first_stop);
+    try std.testing.expectEqual(@as(usize, 0), probe.ui_calls);
+    try std.testing.expectEqual(@as(usize, 2), probe.tool_starts);
+    try expectIssue1548ReadResult(server, 1, "toolu_1_0", "alpha");
+    try expectIssue1548ReadResult(server, 1, "toolu_1_1", "alpha");
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.next_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.next_stop);
+    try std.testing.expectEqual(@as(usize, 3), outcome.requests);
+}
+
+test "L2 issue #1548: a Read and the same Read made from ExecuteCode in one turn under ask: [\"Read\"] each ask the Host under their own call id, both run, and the next Run works" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const turn = try issue494ToolTurnSse(a, &.{
+        .{ .id = "toolu_read", .name = "Read", .args = "{\"file_path\":\"a.txt\"}" },
+        .{ .id = "toolu_code", .name = "ExecuteCode", .args = "{\"code\":\"await tools.Read({file_path:'a.txt'})\"}" },
+    });
+    defer a.free(turn);
+    var probe = Issue1548Probe{};
+    var server = try harness.MockServer.startCassette(&.{ turn, FINAL_SSE, FINAL_SSE }, 0);
+    defer server.stop();
+    const outcome = try runIssue1548(&tmp, server, .{ .execute_code = true }, &probe);
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.first_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.first_stop);
+    try std.testing.expectEqual(@as(usize, 2), probe.ui_calls);
+    try std.testing.expectEqualStrings("toolu_read", probe.askedId(0));
+    try std.testing.expectEqualStrings("toolu_code/js/0", probe.askedId(1));
+    try std.testing.expect(!probe.saw_other_request);
+    try expectIssue1548ReadResult(server, 1, "toolu_read", "alpha");
+    try expectIssue1548ReadResult(server, 1, "toolu_code", "alpha");
+    try std.testing.expectEqual(wire.STATUS_OK, outcome.next_status);
+    try std.testing.expectEqual(wire.STOP_END_TURN, outcome.next_stop);
+    try std.testing.expectEqual(@as(usize, 3), outcome.requests);
+}
+
 /// Threads and private commit of this process, where this test can ask (#503).
 const ProcessCost = struct {
     threads: ?usize,
