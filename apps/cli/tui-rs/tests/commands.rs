@@ -121,10 +121,42 @@ fn chat() -> Driver {
 }
 
 #[test]
-fn ctrl_x_ctrl_o_opens_the_transcript_viewer_with_details_expanded() {
+fn ctrl_x_ctrl_o_opens_nothing_and_clears_the_prefix() {
     let mut d = chat();
     d.event(ctrl('x'));
     d.event(ctrl('o'));
+    assert!(d.state.viewer.is_none());
+    assert!(d.state.picker.is_none());
+    assert!(!d.state.ctrl_x);
+    assert!(d.state.composer.is_empty());
+}
+
+#[test]
+fn ctrl_x_then_a_plain_letter_is_consumed_not_typed() {
+    let mut d = chat();
+    d.event(ctrl('x'));
+    d.event(key(KeyCode::Char('a')));
+    d.state.clock += std::time::Duration::from_secs(1);
+    d.event(Event::Tick);
+    assert!(!d.state.ctrl_x);
+    assert!(d.state.composer.is_empty(), "{:?}", d.state.composer.text());
+}
+
+#[test]
+fn ctrl_o_does_not_close_the_transcript_viewer() {
+    let mut d = chat();
+    send(&mut d, "/transcript");
+    assert!(d.state.viewer.is_some());
+    d.event(ctrl('o'));
+    assert!(d.state.viewer.is_some());
+    d.event(key(KeyCode::Char('q')));
+    assert!(d.state.viewer.is_none());
+}
+
+#[test]
+fn the_transcript_viewer_opens_with_details_expanded() {
+    let mut d = chat();
+    send(&mut d, "/transcript");
     assert!(d.state.viewer.is_some());
     assert!(d.state.picker.is_none());
     let rows = d.rows();
@@ -140,7 +172,7 @@ fn ctrl_x_ctrl_o_opens_the_transcript_viewer_with_details_expanded() {
     assert_eq!(rows[22], "─".repeat(80));
     assert_eq!(
         rows[23],
-        "  Showing detailed transcript · ctrl+x ctrl+o to toggle · ↑↓ scroll · q quit"
+        "  Showing detailed transcript · ↑↓ scroll · q / Esc to close"
     );
     d.event(key(KeyCode::Char('q')));
     assert!(d.state.viewer.is_none());
@@ -199,26 +231,22 @@ fn transcript_command_opens_the_viewer_and_keys_scroll_it() {
 }
 
 #[test]
-fn a_burst_of_ctrl_o_does_not_reopen_the_viewer_at_once() {
+fn a_burst_of_transcript_opens_does_not_reopen_the_viewer_at_once() {
     let mut d = chat();
-    d.event(ctrl('x'));
-    d.event(ctrl('o'));
+    send(&mut d, "/transcript");
     assert!(d.state.viewer.is_some());
-    d.event(ctrl('o'));
+    d.event(key(KeyCode::Esc));
     assert!(d.state.viewer.is_none());
-    d.event(ctrl('x'));
-    d.event(ctrl('o'));
+    send(&mut d, "/transcript");
     assert!(
         d.state.viewer.is_none(),
         "queued repeat reopened the viewer"
     );
     later(&mut d, 50);
-    d.event(ctrl('x'));
-    d.event(ctrl('o'));
-    assert!(d.state.viewer.is_none(), "within 120 ms of the last toggle");
+    send(&mut d, "/transcript");
+    assert!(d.state.viewer.is_none(), "within 120 ms of the last close");
     later(&mut d, 200);
-    d.event(ctrl('x'));
-    d.event(ctrl('o'));
+    send(&mut d, "/transcript");
     assert!(d.state.viewer.is_some());
 }
 
@@ -1358,8 +1386,10 @@ fn the_wheel_scrolls_the_open_viewer_and_leaves_the_transcript_where_it_was() {
     d.event(wheel(MouseEventKind::ScrollUp));
     d.event(wheel(MouseEventKind::ScrollUp));
     let anchored = d.state.transcript.top_index(80, body);
-    d.event(ctrl('x'));
-    d.event(ctrl('o'));
+    let now = d.state.clock;
+    let fx = metacodes_tui::app::open_viewer(&mut d.state, now);
+    d.apply_effects(fx);
+    assert!(d.state.viewer.is_some());
     assert_eq!(d.state.transcript.top_index(80, body), anchored);
     let max = d.state.viewer.as_ref().expect("viewer").max_top(80, 24);
     for _ in 0..3 {

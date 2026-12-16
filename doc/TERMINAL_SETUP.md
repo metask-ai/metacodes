@@ -381,7 +381,7 @@ session). In the built-in interface it stays off on Windows and inside GNU scree
 While it is on, the terminal hands the mouse to metacodes:
 
 - The wheel does not scroll the terminal's scrollback, at the prompt or
-  during a reply. In the transcript viewer (Ctrl+X Ctrl+O) it scrolls the
+  during a reply. In the transcript viewer (`/transcript`) it scrolls the
   transcript.
 - The terminal's own selection, with its own copy and context menu, needs the
   key that makes the terminal skip mouse reporting:

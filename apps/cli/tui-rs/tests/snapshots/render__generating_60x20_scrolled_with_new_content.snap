@@ -15,7 +15,7 @@ expression: screen(&d)
 "  L003 第3行                                                " Hidden by multi-width symbols: [(8, " "), (11, " ")]
 "  L004 第4行                                                " Hidden by multi-width symbols: [(8, " "), (11, " ")]
 "  L005 第5行                                                " Hidden by multi-width symbols: [(8, " "), (11, " ")]
-"↓ new content below (Ctrl+End to jump)                      "
+"↓ new content below                                         "
 "                                                            "
 "✻ Thinking…                                                 "
 "                                                            "

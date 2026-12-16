@@ -43,7 +43,7 @@ pub const PROMPT: &str = "❯ ";
 pub const PLACEHOLDER: &str = "Try \"fix typecheck errors\"";
 pub const SHELL_PROMPT: &str = "! ";
 pub const SHELL_PLACEHOLDER: &str = "Try \"fix lint errors\"";
-pub const NEW_CONTENT_HINT: &str = "↓ new content below (Ctrl+End to jump)";
+pub const NEW_CONTENT_HINT: &str = "↓ new content below";
 pub const SPINNER_FRAMES: [&str; 6] = ["✻", "✦", "✶", "✺", "✷", "✸"];
 pub const SPINNER_FRAMES_ASCII: [&str; 4] = ["|", "/", "-", "\\"];
 pub const SHOW_TOKENS_AFTER_MS: u128 = 2_000;
@@ -428,8 +428,8 @@ const fn shortcut_list(newline: &'static str) -> Shortcuts {
         "ctrl + _ to undo",
         "ctrl + r to search history",
         "ctrl + g to edit in $EDITOR",
-        "ctrl + x ctrl + o for transcript",
-        "pgup / pgdn, home / end in lists",
+        "/transcript for full transcript",
+        "pgup / pgdn to scroll conversation",
     ]
 }
 
@@ -1047,14 +1047,15 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
         let shown = truncate_to_width(text, room.saturating_sub(1));
         return Line::styled(format!(" {shown}"), theme::dim());
     }
+    if state.ctrl_x {
+        return Line::styled(" ctrl+k to stop all background tasks", theme::dim());
+    }
     let mode = state.info.permission_mode.as_str();
     let title = mode_title(mode);
     let draft_text = state.draft_text();
     let draft = draft_text.as_str();
-    let paste_placeholder =
-        !state.is_generating() && draft.contains(crate::composer::paste::MARKER);
     let pending = state.pending_mode.as_deref();
-    let show_mode = (!title.is_empty() || pending.is_some()) && !paste_placeholder;
+    let show_mode = !title.is_empty() || pending.is_some();
     let any_agents = !state.agents.is_empty();
     let running_agents = state.agents.iter().any(|a| a.running());
     let hint = if state.is_generating() {
@@ -1068,8 +1069,6 @@ pub fn footer_line(state: &UiState) -> Line<'static> {
         } else {
             base.to_string()
         }
-    } else if paste_placeholder {
-        " paste again to expand".to_string()
     } else if draft.contains('\n') {
         format!("  {}", newline_hint(state))
     } else if !draft.is_empty() {

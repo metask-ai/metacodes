@@ -760,7 +760,7 @@ impl Driver {
                     self.apply(fx);
                 }
                 Effect::KillBackground => {
-                    let result = self.kernel.kill_background_shells();
+                    let result = self.kernel.kill_background_jobs();
                     let now = self.state.clock;
                     let fx = metacodes_tui::app::dispatch(
                         &mut self.state,

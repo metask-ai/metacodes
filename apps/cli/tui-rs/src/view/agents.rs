@@ -8,7 +8,8 @@ use crate::app::agents::AgentView;
 use crate::text::truncate_to_width;
 
 pub const MAIN_HINT: &str = "↑/↓ to select · Enter to view";
-pub const AGENT_HINT: &str = "Enter to view · x to stop · ctrl+x ctrl+k to stop all agents";
+pub const AGENT_HINT: &str =
+    "Enter to view · x to stop · ctrl+x ctrl+k to stop all background tasks";
 pub const NO_OUTPUT: &str = "(no output yet)";
 
 fn cols(width: u16) -> usize {
