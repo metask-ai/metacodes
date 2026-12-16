@@ -19677,6 +19677,13 @@ test "L2 Host and kernel create child processes at the same time without leaking
 const AUTH_DEVICE_GRANT = "{\"device_code\":\"dev-334\",\"user_code\":\"CODE-334\",\"verification_uri\":\"http://127.0.0.1:9/device\",\"expires_in\":60,\"interval\":1}";
 const AUTH_MODELS = "{\"object\":\"list\",\"data\":[{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"reasoning\":{\"supported\":true,\"translated\":true,\"efforts\":[\"low\",\"high\"]}}},{\"id\":\"img-1\",\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":false}}}}]}";
 const AUTH_USERINFO = "{\"name\":\"Ada\"}";
+const AUTH_MIXED_MODELS =
+    \\{"object":"list","data":[
+    \\ {"id":"glm-5","max_input_tokens":200000,"capabilities":{"endpoints":{"messages":{"supported":true},"chat_completions":{"supported":true}},"reasoning":{"efforts":["low","high"]}}},
+    \\ {"id":"qwen-chat","max_input_tokens":128000,"capabilities":{"endpoints":{"messages":{"supported":false},"chat_completions":{"supported":true}},"reasoning":{"efforts":["low","high"]}}},
+    \\ {"id":"img-1","capabilities":{"endpoints":{"messages":{"supported":false},"images_generations":{"supported":true}}}}
+    \\]}
+;
 const AUTH_ACCESS = "at-auth-abi-one";
 const AUTH_NEXT_ACCESS = "at-auth-abi-two";
 const AUTH_KEY = "sk-auth-abi-pasted-key";
@@ -20785,6 +20792,31 @@ test "L2 auth: a Metask sign-in cancelled while it waits for the model choice is
     try std.testing.expect(metask.get("session").? == .null);
     try std.testing.expectEqualStrings("absent", metask.get("auth_file").?.object.get("state").?.string);
     try std.testing.expectEqual(@as(usize, 4), site.requestCount());
+}
+
+test "L2 auth #1559: a Metask sign-in lists the models served on Messages or on Chat Completions and refuses one served on neither" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var replies = [_][]const u8{ AUTH_DEVICE_GRANT, "", AUTH_MIXED_MODELS, AUTH_USERINFO };
+    var site = try harness.MockServer.startCassette(&replies, 0);
+    defer site.stop();
+    const origin = try authOrigin(a, site);
+    replies[1] = try fixture.tokenJson(origin, AUTH_ACCESS);
+    var site_env = try fixture.guard("METASK_SITE_URL", origin);
+    defer site_env.restore();
+
+    const login = try fixture.begin("{\"method\":\"device_code\",\"open_browser\":false}");
+    defer fixture.release(login);
+    const state = try fixture.settle(login);
+    try std.testing.expectEqualStrings("awaiting_completion", state.get("state").?.string);
+    const listed = state.get("models").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), listed.len);
+    try std.testing.expectEqualStrings("glm-5", listed[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("qwen-chat", listed[1].object.get("id").?.string);
+    try std.testing.expectEqual(@as(i64, 128000), listed[1].object.get("max_input_tokens").?.integer);
+    try std.testing.expectEqual(wire.STATUS_INVALID_ARGUMENT, (try fixture.complete(login, "{\"model\":\"img-1\"}")).code);
 }
 
 test "L2 auth: a Metask token response or key lists its models before anything is stored; a sign-in completes without a model as the session alone, and a refused completion names its step" {
@@ -32882,4 +32914,39 @@ test "L2 restore absent: a transcript rebuilt from a checkpoint keeps which imag
         if (contains(line, ISSUE_1453_ACCEPTED_PNG_B64)) break line;
     } else return error.MissingImageRecord;
     try std.testing.expect(contains(image_line, "\"delivered\":true"));
+}
+
+const COLD_CHAT_ONLY_LISTING =
+    "{\"object\":\"list\",\"data\":[" ++
+    "{\"id\":\"GLM-5.3-Flash-Nice\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":false},\"chat_completions\":{\"supported\":true}}}}," ++
+    "{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":true},\"chat_completions\":{\"supported\":true}}}}" ++
+    "]}";
+
+test "L2 models: a cold Metask list with no sign-in in memory is the list kept on this machine, so a chat-only model is offered on its Chat route" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var gateway = try harness.MockServer.startCassette(&.{COLD_CHAT_ONLY_LISTING}, 0);
+    defer gateway.stop();
+    const messages_url = try gateway.urlOwned(a);
+    const origin = messages_url[0 .. messages_url.len - "/v1/messages".len];
+
+    const oauth_dir = try std.fs.path.join(a, &.{ fixture.settings.root, "oauth" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, oauth_dir);
+    const oauth_path = try std.fs.path.join(a, &.{ oauth_dir, "metask.json" });
+    const oauth_json = try std.fmt.allocPrint(a, "{{\"access_token\":\"at-cold-list\",\"refresh_token\":\"rt-cold-list\",\"expires_at\":4102444800,\"gateway_url\":{f}}}", .{std.json.fmt(origin, .{})});
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = oauth_path, .data = oauth_json });
+
+    const kept = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), "{\"provider\":\"metask\",\"refresh\":true,\"metask\":{\"via\":\"session\"}}"));
+    try std.testing.expect(offerOf(kept, "metask", "GLM-5.3-Flash-Nice") != null);
+    try std.testing.expectEqual(@as(usize, 1), gateway.requestCount());
+
+    _ = try tableCall(&fixture, fixture.api.models().listOffers(), "{\"provider\":\"metask\",\"refresh\":true,\"metask\":{\"via\":\"key\",\"api_key\":\"sk-cold-probe\",\"base_url\":\"http://127.0.0.1:9\"}}");
+
+    const cold = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), "{\"provider\":\"metask\"}"));
+    const chat = offerOf(cold, "metask", "GLM-5.3-Flash-Nice") orelse return error.ChatOnlyModelNotOffered;
+    try std.testing.expectEqualStrings("openai_chat", chat.get("protocol").?.string);
+    try std.testing.expect(std.mem.endsWith(u8, chat.get("endpoint").?.string, "/v1/chat/completions"));
+    try std.testing.expectEqual(@as(usize, 1), gateway.requestCount());
 }

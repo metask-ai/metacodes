@@ -293,6 +293,7 @@ pub fn resolve(
             if (channel_filter == null) {
                 if (onDefaultChannel(&catalog, default_channel, model)) |chosen| return ownOrFail(allocator, &catalog, profile, chosen, false);
             }
+            if (metaskMessagesOffer(&catalog, profile, model, channel_filter)) |chosen| return ownOrFail(allocator, &catalog, profile, chosen, false);
             return .{ .failure = .{ .ambiguous_model = ambiguity } };
         }
         // Unlisted model: keep the user's exact string on a declared channel.
@@ -387,6 +388,24 @@ fn ownOrFail(
         },
     };
     return .{ .route = route };
+}
+
+fn metaskMessagesOffer(
+    catalog: *const registry_mod.OfferCatalog,
+    profile: *const profile_mod.ProviderProfile,
+    model: []const u8,
+    channel_filter: ?Slug,
+) ?*const offer_mod.ModelOffer {
+    if (!profile.id.eqlText("metask")) return null;
+    var found: ?*const offer_mod.ModelOffer = null;
+    for (catalog.items()) |*candidate| {
+        if (channel_filter) |wanted| if (!candidate.channel_id.eql(wanted)) continue;
+        if (!registry_mod.matchesSelector(candidate.*, model)) continue;
+        if (!std.mem.eql(u8, candidate.protocol, "anthropic_messages")) continue;
+        if (found != null) return null;
+        found = candidate;
+    }
+    return found;
 }
 
 /// The one offer for `model` on the profile's default channel, or null when

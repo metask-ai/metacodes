@@ -66,6 +66,7 @@ pub const Situation = enum {
     usage_limit,
     /// The plan does not include the service.
     plan_excludes,
+    endpoint_unsupported,
 };
 
 /// The upstream codes that mean no balance or quota is left, whatever the
@@ -86,6 +87,7 @@ pub fn situation(category: anytype, code: ?[]const u8) ?Situation {
         // or a new sign-in does not change it.
         if (std.mem.eql(u8, value, "usage_limit_reached")) return .usage_limit;
         if (std.mem.eql(u8, value, "usage_not_included")) return .plan_excludes;
+        if (std.mem.eql(u8, value, "unsupported_endpoint")) return .endpoint_unsupported;
     }
     return switch (category) {
         .payment_required => .balance_exhausted,
@@ -109,6 +111,7 @@ pub const Context = struct {
     route: Route,
     env_path: []const u8,
     metask_site_url: []const u8,
+    metask_signed_in: bool = false,
 };
 
 pub const Advice = struct {
@@ -160,6 +163,16 @@ pub const Advice = struct {
             .balance_exhausted => switch (context.route) {
                 .metask => try std.fmt.allocPrint(allocator, "Your Metask balance has run out. Top up your Metask account, or switch provider: {s}", .{switch_provider}),
                 .provider => |provider| try std.fmt.allocPrint(allocator, "{s} reports no balance or quota left. Top up with {s}, or switch provider: {s}", .{ provider.name, provider.name, switch_provider }),
+            },
+            .endpoint_unsupported => switch (context.route) {
+                .metask => switch (surface) {
+                    .print => try allocator.dupe(u8, "Metask does not serve this model on the endpoint this route sent it to. Send it to Chat Completions: --provider metask --openai-protocol chat_completions"),
+                    .interactive => if (context.metask_signed_in)
+                        try allocator.dupe(u8, "Metask does not serve this model on the endpoint this route sent it to. Choose it again in /model, which reads Metask's current model list.")
+                    else
+                        try allocator.dupe(u8, "Metask does not serve this model on the Messages endpoint an API key uses. Sign in with /login, then choose it in /model."),
+                },
+                .provider => null,
             },
             .account_suspended => switch (context.route) {
                 .metask => try std.fmt.allocPrint(allocator, "Your Metask account is suspended. See to it at {s}, or switch provider: {s}", .{ context.metask_site_url, switch_provider }),

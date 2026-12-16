@@ -102,6 +102,19 @@ DEFAULT_MODELS = [
 ]
 
 
+def _sse_chat(text):
+    return (
+        'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":%s},"finish_reason":null}]}\n\n'
+        'data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}\n\n'
+        'data: [DONE]\n\n' % json.dumps(text)
+    ).encode()
+
+
+def _unsupported_endpoint(path, model):
+    return json.dumps({"error": {"code": "unsupported_endpoint", "type": "invalid_request_error",
+                                 "message": f"该模型不支持接口 {path}: {model}"}}, ensure_ascii=False).encode()
+
+
 class MetaskMock:
     def __init__(self, keys=None, reply="METASK_MOCK_REPLY", models=None, userinfo_stalls=False,
                  distinct_sessions=False, revoke_answers=(), sign_in_gateways=(), reject_messages=False):
@@ -111,6 +124,7 @@ class MetaskMock:
         self.reply = reply
         self.requests = []
         self.messages = []  # (authorization, model) of each /v1/messages request
+        self.chats = []
         self.message_bodies = []
         self.revocations = []  # the body of each /api/oauth/revoke request
         self.device_requests = []  # the body of each /api/oauth/device/code request
@@ -133,6 +147,13 @@ class MetaskMock:
         pair = session_tokens(len(self.sessions) + 1)
         self.sessions.append(pair)
         return pair
+
+    def _serves(self, model, endpoint):
+        for entry in self.models:
+            if entry.get("id") == model:
+                served = entry.get("capabilities", {}).get("endpoints", {}).get(endpoint, {})
+                return served.get("supported") is not False
+        return True
 
     def _access_tokens(self):
         return {ACCESS_TOKEN} | {access for access, _ in self.sessions}
@@ -231,7 +252,19 @@ class MetaskMock:
                     outer.message_bodies.append(request)
                     if outer.reject_messages:
                         return self._send(401, b'{"error":{"code":"invalid_api_key","message":"authorization revoked"}}')
+                    if not outer._serves(model, "messages"):
+                        return self._send(400, _unsupported_endpoint("/v1/messages", model))
                     return self._send(200, _sse_text(outer.reply), "text/event-stream")
+                if self.path.startswith("/v1/chat/completions"):
+                    model = None
+                    try:
+                        model = json.loads(body).get("model")
+                    except ValueError:
+                        pass
+                    outer.chats.append((self.headers.get("authorization"), model))
+                    if not outer._serves(model, "chat_completions"):
+                        return self._send(400, _unsupported_endpoint("/v1/chat/completions", model))
+                    return self._send(200, _sse_chat(outer.reply), "text/event-stream")
                 self._send(404, b'{"error":"not found"}')
 
         self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
