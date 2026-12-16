@@ -206,6 +206,9 @@ class RepositoryTest(unittest.TestCase):
         unknown = {test: found.unknown for test, found in self.graph.suites.items() if found.unknown}
         self.assertEqual(unknown, {}, "map the module or binary in ci_scope.TEST_MODULES / TEST_BINARIES")
         self.assertEqual(self.graph.binary.unknown, ())
+        self.assertIn("apps/metacodes/main.zig", self.graph.binary.files)
+        self.assertIn("apps/cli/src/main.zig", self.graph.binary.files)
+        self.assertIn("packages/runner/src/startup.zig", self.graph.binary.files)
 
     def test_each_closure_holds_the_test_and_every_file_it_imports_relatively(self) -> None:
         for test, found in self.graph.suites.items():
@@ -279,7 +282,9 @@ class RepositoryTest(unittest.TestCase):
         committed = subprocess.run(["git", "show", f"{head}:{ci_scope.SUITE_ROOTS[0]}"], cwd=str(ROOT),
                                    capture_output=True, text=True, check=True).stdout
         self.assertEqual(read(ci_scope.SUITE_ROOTS[0]), committed)
-        self.assertIn(ci_scope.TTY_BINARY, files)
+        layout = ci_scope.load_layout(ci_scope.tree_reader(ROOT, head))
+        self.assertIn(ci_scope.TTY_BINARY if "launcher" in layout.products else ci_scope.CLI_MODULE, files)
+        self.assertIn(ci_scope.CLI_MODULE, files)
 
 
     def test_every_inline_binary_root_is_in_the_tree_and_holds_tests(self) -> None:

@@ -25,11 +25,12 @@ the base package and pass the selected directories to the product runtime.
 | `packages/runner/src/web_surface.zig` | how `--web` and `serve` expose their HTTP server (`Surface`): the bind address, the `--web-token` check, `--web-allow-unauth` and the default `--max-sessions` |
 | `packages/runner/src/headless.zig`, `stream_json_backend.zig` | the print-mode run and its NDJSON output |
 | `packages/runner/src/kernel_commands.zig`, `sealed_cli.zig`, `import_cli.zig` | the kernel's own subcommands: `doctor`, `import`, `kg`, `kgd`, `ledger` and `sealed` |
-| `packages/runner/src/root.zig` | the `metacodes-runner` module, which re-exports the files above and is how `cli` reaches them |
+| `packages/runner/src/root.zig` | the `metacodes-runner` module, used by the product launcher and runner fixtures |
 | `packages/runner/src/runner_main.zig` | the `metacodes-runner` executable |
 
-`metacodes` (`apps/cli/src/main.zig`) calls the same `startup.start` and adds
-what belongs to the terminal UI through `startup.Frontend`: the help text, the
+`metacodes` (`apps/metacodes/main.zig`) calls the same `startup.start`.
+The CLI module at `apps/cli/src/main.zig` supplies
+what belongs to the terminal UI through `base.app.startup.Frontend`: the help text, the
 update offer, the theme and splash, `--web`, `serve` and the interactive
 session. `metacodes -p …` and `metacodes-runner -p …` therefore run the same
 code.

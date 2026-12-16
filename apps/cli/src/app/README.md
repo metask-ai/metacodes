@@ -1,8 +1,7 @@
 # app/
 
-应用级配置。
+安装、更新、登录和终端设置等命令的前端实现。
 
-- `config.zig` — 持久化配置(`~/.metacodes/config.json`)读写与合并。
-
-CLI 参数解析与 `printHelp` 在 `apps/cli/src/main.zig`(`parseArgsInto`);
+`apps/metacodes/main.zig` 装配产品。CLI 的命令分派和 `printHelp` 在 `apps/cli/src/main.zig`，
+会话参数由 `packages/runner/src/arguments.zig` 解析。
 版本常量单源在 `packages/base/src/version.zig`。

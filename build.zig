@@ -193,10 +193,10 @@ fn addReleaseExecutable(b: *std.Build, name: []const u8, source: []const u8, tar
         .unwind_tables = if (target.result.os.tag == .linux) std.builtin.UnwindTables.none else null,
         .strip = if (release_symbols) false else null,
     });
-    mod.addOptions("build_info", build_info);
     if (cli) {
-        addAppInternal(b, mod, false);
+        addLauncher(b, mod, build_info, false);
     } else {
+        mod.addOptions("build_info", build_info);
         addRunnerInternal(b, mod);
     }
     const exe = b.addExecutable(.{ .name = name, .root_module = mod });
@@ -220,6 +220,12 @@ fn addReleaseExecutable(b: *std.Build, name: []const u8, source: []const u8, tar
 /// `/tmp` compatibility prerequisite. Keep that policy at test-run creation so
 /// new isolated suites cannot silently forget it.
 fn addInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) *std.Build.Module {
+    const internal = internalModule(b, mod, evaluation_shadow);
+    mod.addImport("metacodes-internal", internal);
+    return internal;
+}
+
+fn internalModule(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) *std.Build.Module {
     const internal = b.createModule(.{
         .root_source_file = b.path("src/internal.zig"),
         .target = mod.resolved_target,
@@ -227,7 +233,6 @@ fn addInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) *
         .link_libc = mod.link_libc,
     });
     addPackages(b, internal, evaluation_shadow);
-    mod.addImport("metacodes-internal", internal);
     return internal;
 }
 
@@ -236,22 +241,43 @@ fn addCliBase(b: *std.Build, mod: *std.Build.Module) void {
     addPlatform(b, mod);
 }
 
-fn addCliTestImports(b: *std.Build, mod: *std.Build.Module, cc: *std.Build.Module, core: *std.Build.Module) void {
-    addCliBase(b, mod);
-    mod.addImport("cc", cc);
-    mod.addImport("test_core", core);
-    mod.addImport("metacodes-runner", cc.import_table.get("metacodes-runner").?);
-    mod.addImport("agentcore-sdk", cc.import_table.get("agentcore-sdk").?);
+const CliModules = struct {
+    cc: *std.Build.Module,
+    runner: *std.Build.Module,
+    internal: *std.Build.Module,
+    agentcore: CliAgentCore,
+};
+
+fn cliModules(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, info: *std.Build.Step.Options, evaluation_shadow: bool) CliModules {
+    const cc = b.createModule(.{
+        .root_source_file = b.path("apps/cli/src/main.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    cc.addOptions("build_info", info);
+    addCliBase(b, cc);
+    const core = cliAgentCore(b, target, evaluation_shadow);
+    cc.addImport("agentcore-sdk", core.sdk);
+    const internal = internalModule(b, cc, evaluation_shadow);
+    addHlWithProjectHarnessActuation(b, internal, evaluation_shadow);
+    return .{ .cc = cc, .internal = internal, .runner = runnerModule(b, cc, internal), .agentcore = core };
 }
 
-fn addAppInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) void {
+fn addLauncher(b: *std.Build, mod: *std.Build.Module, info: *std.Build.Step.Options, evaluation_shadow: bool) void {
+    const modules = cliModules(b, mod.resolved_target.?, mod.optimize.?, info, evaluation_shadow);
+    mod.addImport("metacodes-base", baseModule(b));
+    mod.addImport("cc", modules.cc);
+    mod.addImport("metacodes-runner", modules.runner);
+    mod.addImport("agentcore-abi", modules.agentcore.abi);
+}
+
+fn addCliTestImports(b: *std.Build, mod: *std.Build.Module, modules: CliModules, core: *std.Build.Module) void {
     addCliBase(b, mod);
-    const internal = addInternal(b, mod, evaluation_shadow);
-    addHlWithProjectHarnessActuation(b, internal, evaluation_shadow);
-    mod.addImport("metacodes-runner", runnerModule(b, mod, internal));
-    const cli_agentcore = cliAgentCore(b, mod.resolved_target.?, evaluation_shadow);
-    mod.addImport("agentcore-sdk", cli_agentcore.sdk);
-    mod.addImport("agentcore-abi", cli_agentcore.abi);
+    mod.addImport("cc", modules.cc);
+    mod.addImport("test_core", core);
+    mod.addImport("metacodes-runner", modules.runner);
+    mod.addImport("agentcore-sdk", modules.agentcore.sdk);
 }
 
 const CliAgentCore = struct { sdk: *std.Build.Module, abi: *std.Build.Module };
@@ -1386,7 +1412,7 @@ pub fn build(b: *std.Build) void {
 
     // 固定产出两个二进制：metacodes (ReleaseSmall) 和 metacodes-debug (Debug)。
     // 不受 -Doptimize 影响，一次 build 同时得到发布版和调试版。
-    const cli_release = addReleaseExecutable(b, "metacodes", "apps/cli/src/main.zig", target, build_info, release_symbols, objcopy_tool, true);
+    const cli_release = addReleaseExecutable(b, "metacodes", "apps/metacodes/main.zig", target, build_info, release_symbols, objcopy_tool, true);
     const release_mod = cli_release.module;
     const exe = cli_release.exe;
     const cli_install = cli_release.install;
@@ -1425,12 +1451,12 @@ pub fn build(b: *std.Build) void {
     // but formal blocks are observed rather than actuated.  There is no env or
     // CLI switch and this artifact is deliberately absent from default install.
     const project_harness_shadow_mod = b.createModule(.{
-        .root_source_file = b.path("apps/cli/src/main.zig"),
+        .root_source_file = b.path("apps/metacodes/main.zig"),
         .target = target,
         .optimize = .ReleaseSmall,
         .link_libc = true,
     });
-    addAppInternal(b, project_harness_shadow_mod, true);
+    addLauncher(b, project_harness_shadow_mod, build_info, true);
     const project_harness_shadow_exe = b.addExecutable(.{
         .name = "metacodes-project-harness-shadow",
         .root_module = project_harness_shadow_mod,
@@ -1716,13 +1742,12 @@ pub fn build(b: *std.Build) void {
     }
 
     const debug_mod = b.createModule(.{
-        .root_source_file = b.path("apps/cli/src/main.zig"),
+        .root_source_file = b.path("apps/metacodes/main.zig"),
         .target = target,
         .optimize = .Debug,
         .link_libc = true,
     });
-    debug_mod.addOptions("build_info", debug_build_info);
-    addAppInternal(b, debug_mod, false);
+    addLauncher(b, debug_mod, debug_build_info, false);
     const debug_exe = b.addExecutable(.{
         .name = "metacodes-debug",
         .root_module = debug_mod,
@@ -1740,23 +1765,9 @@ pub fn build(b: *std.Build) void {
     dev_full_step.dependOn(tinykg_stage_step);
 
     // ── 共享测试模块────────────────────────────────────────────────────────
-    // cc(全 src 树)与 harness(mock SSE server)被单测/spike/integ/new/mem/agentcore/
-    // replay 多处消费,收敛为单例(platform/hl 全局单例是既有同款)。诚实注解(review-2
-    // F10):共享的是模块**描述**而非编译产物——每个测试二进制仍各自分析/编译整棵依赖树,
-    // 收益是砍掉模块图重复节点与配置漂移面;并发内存压力靠 -j 上限控制(满核 28 路 LLVM
-    // 链接在 32GB 上实测 OOM,win_verify.sh 用 -j12,全量 ≈200s)。optimize==Debug 时 cc
-    // 复用 debug_mod(少一个模块实例,非少一次编译)。
-    const test_cc_mod = if (optimize == .Debug) debug_mod else blk: {
-        const m2 = b.createModule(.{
-            .root_source_file = b.path("apps/cli/src/main.zig"),
-            .target = target,
-            .optimize = optimize,
-            .link_libc = true,
-        });
-        m2.addOptions("build_info", buildInfoOptions(b, target.result, optimize, release_layout, tinykg_input, build_identity));
-        addAppInternal(b, m2, false);
-        break :blk m2;
-    };
+    const test_info = if (optimize == .Debug) debug_build_info else buildInfoOptions(b, target.result, optimize, release_layout, tinykg_input, build_identity);
+    const cli_tests = cliModules(b, target, optimize, test_info, false);
+    cli_tests.cc.addImport("agentcore-abi", cli_tests.agentcore.abi);
     const test_core_mod = b.createModule(.{
         .root_source_file = b.path("tests/helpers/test_core.zig"),
         .target = target,
@@ -1777,7 +1788,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    cli_test_core_mod.addImport("metacodes-internal", test_cc_mod.import_table.get("metacodes-internal").?);
+    cli_test_core_mod.addImport("metacodes-internal", cli_tests.internal);
     const test_harness_mod = b.createModule(.{
         .root_source_file = b.path("tests/_harness/mock_sse_server.zig"),
         .target = target,
@@ -1862,9 +1873,6 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     addCliBase(b, install_probe_root_mod);
-    const install_probe_internal = addInternal(b, install_probe_root_mod, false);
-    addPlatform(b, install_probe_internal);
-    install_probe_root_mod.addImport("metacodes-runner", runnerModule(b, install_probe_root_mod, install_probe_internal));
     const update_unit_probe_mod = b.createModule(.{
         .root_source_file = b.path("apps/cli/tests/_harness/update_unit_probe.zig"),
         .target = target,
@@ -2459,7 +2467,10 @@ pub fn build(b: *std.Build) void {
     const runner_test_step = b.step("test:runner", "Run the runner package's inline tests (part of `test:units`)");
     units_test_step.dependOn(runner_test_step);
     const cli_test_step = b.step("test:cli", "Run the cli package's tests: apps/cli/src inline tests, the picker root and apps/cli/tests (part of `test:units`)");
-    units_test_step.dependOn(cli_test_step);
+    const launcher_test_step = b.step("test:launcher", "Build the executable and run its CLI tests");
+    launcher_test_step.dependOn(&debug_exe.step);
+    launcher_test_step.dependOn(cli_test_step);
+    units_test_step.dependOn(launcher_test_step);
     const package_test_steps = [lower_packages.len]*std.Build.Step{
         b.step("test:base", "Run the base package's inline tests, the platform and release-contract roots and the out-of-repo package consumer (part of `test:units`)"),
         b.step("test:lsp", "Run the lsp package's inline tests (part of `test:units`)"),
@@ -2691,7 +2702,7 @@ pub fn build(b: *std.Build) void {
     contract_mod.addImport("test_core", test_core_mod);
     contract_mod.addImport("agentcore_h", agentcore_h.createModule());
     contract_mod.addImport("agentcore_binary", b.createModule(.{ .root_source_file = b.path("scripts/agentcore_binary.zig") }));
-    contract_mod.addImport("agentcore-sdk", test_cc_mod.import_table.get("agentcore-sdk").?);
+    contract_mod.addImport("agentcore-sdk", cli_tests.agentcore.sdk);
     const projection_mod = b.createModule(.{
         .root_source_file = b.path("tests/contract/agentcore_projection.zig"),
         .target = target,
@@ -2699,7 +2710,7 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     projection_mod.addImport("agentcore_h", agentcore_h.createModule());
-    projection_mod.addImport("agentcore-sdk", test_cc_mod.import_table.get("agentcore-sdk").?);
+    projection_mod.addImport("agentcore-sdk", cli_tests.agentcore.sdk);
     const projection_test = addRecordedTest(b, .{
         .name = "agentcore-projection",
         .root_module = projection_mod,
@@ -2768,7 +2779,7 @@ pub fn build(b: *std.Build) void {
     units_test_step.dependOn(&addTestRunArtifact(b, contract_units).step);
     const test_obj = addRecordedTest(b, .{
         .name = "cc-test",
-        .root_module = test_cc_mod, // 共享模块(perf,见 debug exe 后注释)
+        .root_module = cli_tests.cc,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
     const test_run = addTestRunArtifact(b, test_obj);
@@ -2779,7 +2790,7 @@ pub fn build(b: *std.Build) void {
     cli_test_step.dependOn(&test_run.step);
     const runner_test = addRecordedTest(b, .{
         .name = "runner-test",
-        .root_module = test_cc_mod.import_table.get("metacodes-runner").?,
+        .root_module = cli_tests.runner,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
     const runner_test_run = addTestRunArtifact(b, runner_test);
@@ -2790,7 +2801,7 @@ pub fn build(b: *std.Build) void {
     runner_test_step.dependOn(&runner_test_run.step);
     const internal_test = addRecordedTest(b, .{
         .name = "internal-test",
-        .root_module = test_cc_mod.import_table.get("metacodes-internal").?,
+        .root_module = cli_tests.internal,
         .filters = if (tfilter) |filter_text| &.{filter_text} else &.{},
     });
     facade_test_step.dependOn(&core_suites[lower_packages.len].compile.step);
@@ -2931,9 +2942,9 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     cli_suite_mod.addImport("harness", test_harness_mod);
-    addCliTestImports(b, cli_suite_mod, test_cc_mod, cli_test_core_mod);
-    cli_suite_mod.addImport("metacodes-internal", test_cc_mod.import_table.get("metacodes-internal").?);
-    cli_suite_mod.addImport("agentcore-abi", test_cc_mod.import_table.get("agentcore-abi").?);
+    addCliTestImports(b, cli_suite_mod, cli_tests, cli_test_core_mod);
+    cli_suite_mod.addImport("metacodes-internal", cli_tests.internal);
+    cli_suite_mod.addImport("agentcore-abi", cli_tests.agentcore.abi);
     cli_suite_mod.addImport("tinykg_binary", test_tinykg_binary_mod);
     cli_suite_mod.addAnonymousImport("vterm_screen_parity", .{ .root_source_file = b.path("tests/fixtures/vterm/screen_parity.jsonl") });
     const cli_suite_test = addAggregateSuite(b, "cli-suite", cli_suite_mod, tfilter);
@@ -3116,7 +3127,7 @@ pub fn build(b: *std.Build) void {
         });
         m.addImport("harness", test_harness_mod); // 共享模块(见 integ 循环前注释:perf)
         if (std.mem.startsWith(u8, f, "apps/cli/")) {
-            addCliTestImports(b, m, test_cc_mod, cli_test_core_mod);
+            addCliTestImports(b, m, cli_tests, cli_test_core_mod);
         } else {
             m.addImport("test_core", test_core_mod);
             m.addImport("test_runner", test_runner_mod);

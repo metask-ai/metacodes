@@ -78,10 +78,10 @@ the scope and the switches that control worker allocation.
 |---|---|---|
 | `FAST_PATH` | `Release fast path` job (`scripts/release_fast_path.py`) | `true` for a generated release or reopen bump over a green base: only the checkout and the version state gate run ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §3). |
 | `SUITES` | `Change scope` job (`scripts/ci_scope.py`) | `false` for a documentation-only change: unrelated build, Lean, unit, integration, product and release steps are skipped. |
-| `TTY` | `Change scope` job | `false` for documentation, evaluation-harness, Rust TUI (`apps/cli/tui-rs/**`), non-TTY script-test, or `packages` changes whose affected set excludes `cli` or touches only non-TUI CLI entrypoints (`apps/cli/src/web/`, `apps/cli/src/daemon/`): GitHub skips the matrix before assigning its 11 runners. Both TTY result jobs validate the scope and the matrix outcome. |
+| `TTY` | `Change scope` job | `false` for documentation, evaluation-harness, Rust TUI (`apps/cli/tui-rs/**`), non-TTY script-test, or `packages` changes whose affected set excludes both `cli` and `launcher` or touches only non-TUI CLI entrypoints (`apps/cli/src/web/`, `apps/cli/src/daemon/`): GitHub skips the matrix before assigning its 11 runners. Both TTY result jobs validate the scope and the matrix outcome. |
 | `SDK` | `Change scope` job | `false` when the change cannot affect `agentcore` (documentation, evaluation harness, Rust TUI, CLI-only changes, or TTY-only test changes): the SDK steps skip. They are not required, but they report under their own names so they can become required without holding unrelated PRs. Those jobs also rehearse a formal AgentCore release on the real build ([RELEASE_AUTOMATION_DESIGN.md](RELEASE_AUTOMATION_DESIGN.md) §2a). |
 | `TUI_KERNEL` | `Change scope` job | `false` when the change reaches nothing the `TUI kernel` job builds (§2, "The Rust TUI"): documentation, the evaluation harness, tests other than its fixtures, and `cli` files outside the hand-over. The steps skip and the macOS row reports from `ubuntu-latest`. |
-| `INTEGRATION` / `RELEASE` | `Change scope` job | `false` when a `packages` change does not affect `cli`: the CLI integration suite and CLI release-layout/archive steps skip while `test:agentcore`, `test:contract` and `SDK bindings` run. |
+| `INTEGRATION` / `RELEASE` | `Change scope` job | `false` when a `packages` change affects neither `cli` nor `launcher`: the CLI integration suite and CLI release-layout/archive steps skip while `test:agentcore`, `test:contract` and `SDK bindings` run. |
 | `DOC_REFERENCES` | `Change scope` job | Runs protocol path/pin validation on the Linux checks leg when a protocol-listed path changes, or the protocol's documentation path list changes. |
 | `RELEASE_DOCS` | `Change scope` job | Runs documents-only release staging, byte/inventory verification and notices checks on the Linux checks leg when a source in `release/documents.json` changes. Only this leg installs Zig for a narrow release-document change; it builds no application or Lean kernel. |
 
@@ -132,10 +132,10 @@ imports to it, except for what `layer_baseline.zon` still lists. A change to
 a product package affects that package and every package that depends on it,
 directly or not. The scope job writes that set as `packages=`.
 
-`apps/cli/src` uses `base` directly and reaches the other lower packages
-through `metacodes-internal` and the runner package `metacodes-runner`, and
-the repository split counts those uses as its progress
-([REPO_SPLIT_DESIGN.md](REPO_SPLIT_DESIGN.md) §5.1, §7.1). `layer:check` counts
+`apps/cli/src` uses `base` and the AgentCore SDK. Both `metacodes-internal`
+and `metacodes-runner` have zero uses there. The package rules reject either
+dependency in CLI source and module wiring independently of the count
+([REPO_SPLIT_DESIGN.md](REPO_SPLIT_DESIGN.md) §7.1). `layer:check` counts
 the occurrences of each name in the `.zig` files under
 `apps/cli/src`, prints the counts and, given `-Dlayer-summary=<file>`, appends
 them to that Markdown file; CI passes the job summary. Given a base, neither
@@ -145,7 +145,7 @@ not pay for a use of the other. The counts are computed from both trees, so a
 PR that removes uses edits no baseline file and does not conflict with others doing the same. An
 urgent fix that needs a new use carries the `cli-internal-growth` label: CI
 then passes `-Dlayer-allow-cli-internal-growth=true`, and the gate still
-prints the added lines. Labelling a PR reruns CI with the new labels.
+prints the added lines. This flag affects only the counts. Labelling a PR reruns CI with the new labels.
 Outside CI (no `CI` variable) and without `-Dlayer-base`, `layer:check`, and
 so `gate:static` and `gate:pr`, compares against `git merge-base HEAD
 origin/main`, so a growth fails before the push rather than in CI's "Layer
@@ -172,17 +172,16 @@ package by package as the migration empties the baseline, upper packages
 first, because a package's affected set includes everything above it. On
 the tree of 0b (#792) every product package but `agentcore` has entries, and
 `agentcore`'s set includes `cli`, so every product change is still `full`.
-Since migration step 1.3c `cli` was the first package narrowed: it has no
-entries, nothing depends on it, and `test:cli` runs its tests (the inline
-tests of `apps/cli/src`, the picker root, the component suite in
-`apps/cli/tests/` and the termios spike). A change confined to `apps/cli/`
-runs `test:cli` in place of `test:units`. Its tests live in the `cli_tests`
-package (`apps/cli/tests/` is listed there, so they may use the harness),
-but a test inside a product package's directory counts as a change to that
-package. With `layer_baseline.zon` empty and `test:base`, `test:lsp`,
+`test:cli` runs the inline tests of `apps/cli/src`, the picker root, the
+component suite in `apps/cli/tests/` and the termios spike. The more specific
+`cli_tests` path owns those fixtures. Changes there select the CLI tests.
+The executable at `apps/metacodes/main.zig` is in `launcher`, which depends on
+both `cli` and `runner`. Its step `test:launcher` builds the executable and
+depends on `test:cli`. A runner change therefore still runs the CLI suite,
+integration, product and release checks. With `layer_baseline.zon` empty and `test:base`, `test:lsp`,
 `test:ai`, `test:kernel`, `test:guard`, `test:jev`, `test:telemetry`,
 `test:coding`, `test:session`, `test:teamwork`, `test:facade`,
-`test:agentcore`, `test:runner` and `test:cli` declared in `build.zig`, every
+`test:agentcore`, `test:runner`, `test:cli` and `test:launcher` declared in `build.zig`, every
 product package above `base` narrows to its affected closure under the
 `packages` scope; a change touching `base` affects every product package and
 takes the `products` scope so the native platform spawn suite (`METACODES_PROC_TEST`)
@@ -288,7 +287,7 @@ nothing.
 
 TTY cases drive the whole binary, so the closure cannot narrow them below
 the domains above. It drops a changed package file only when the binary
-(`apps/cli/src/main.zig`) cannot reach it. What narrows them further is
+(`apps/metacodes/main.zig`) cannot reach it. What narrows them further is
 `tests/tty/coverage.json`, which records the repository source files each
 case file (`tests/tty/cases/test_*.py`) ran. `tests/tty/coverage.py collect`
 writes it from a `metacodes-debug` built with `-Dtty-coverage`, which records
@@ -335,11 +334,9 @@ reaches something it builds or reads:
   `agentcore` in the affected set: `agentcore` itself, every package below
   it, and the SDK binding files, among them `sdk/metask/agentcore.h` and
   `sdk/rust/**`, the crate the bundle ships.
-- **The launcher that hands over.** `runner` in the affected set, since
-  the launcher's startup (`packages/runner/src/startup.zig`, the argument
-  parser) runs before the hand-over, and the call site itself:
-  `apps/cli/src/main.zig` and `apps/cli/src/tui_handoff.zig`
-  (`TUI_KERNEL_FILES`).
+- **The launcher that hands over.** Changes affecting `runner`, the executable
+  entry `apps/metacodes/main.zig` or either side of the handoff in
+  `apps/cli/src/main.zig` and `apps/cli/src/tui_handoff.zig` select this job.
 - **The fixtures its tests read** outside that tree:
   `apps/cli/src/repl/tui/char_width.zig`, `tests/tty/screen.py` and
   `tests/tty/terminal_width.py` (`TUI_KERNEL_FILES`; the version file is
