@@ -234,6 +234,9 @@ optional = true
 [target."cfg(windows)".dependencies.winapi]
 version = "0.3.9"
 features = [
+    "consoleapi",
+    "impl-default",
+    "wincon",
     "winuser",
     "winerror",
 ]

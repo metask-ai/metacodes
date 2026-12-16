@@ -954,6 +954,35 @@ test('run constraints gate rejects before network and restores defaults', { skip
   assert.equal(provider.requests.length, 1);
 });
 
+test('run constraints gate asks before every WebSearch attempt and a refusal is a tool error', { skip, timeout: TIMEOUT }, async (t) => {
+  const isSearch = (body) => (body.tools || []).some((entry) => entry.type === 'web_search_20250305');
+  const search = ['tool', 'WebSearch', { query: 'fixture' }];
+  const busy = ['status', 503, {}, { type: 'error', error: { type: 'api_error', message: 'busy' } }];
+  const cases = [
+    { answers: [true, false, true], script: [search, ['echo']], asked: 3, requests: 2, searches: 0, refused: true },
+    { answers: [true, true, false, true], script: [search, busy, ['echo']], asked: 4, requests: 3, searches: 1, refused: true },
+    { answers: [true, true, true], script: [search, ['text', 'search answer'], ['echo']], asked: 3, requests: 3, searches: 1, refused: false },
+  ];
+  for (const expected of cases) {
+    const provider = await withProvider(t, expected.script);
+    const { session } = open(t, { tools: ['WebSearch'] }, provider, workspace(t), { permissionMode: 'full_access' });
+    const bounds = [];
+    const result = await session.run('search', {
+      maxTurns: 4,
+      requestGate: (bound) => { bounds.push(bound); return expected.answers[bounds.length - 1] === true; },
+    });
+    assert.equal(result.stopReason, 'end_turn');
+    assert.equal(bounds.length, expected.asked);
+    assert.equal(provider.requests.length, expected.requests);
+    assert.equal(provider.requests.filter(isSearch).length, expected.searches);
+    assert.equal(/request gate refused/.test(result.text), expected.refused);
+    if (expected.searches > 0) {
+      const sent = provider.requests.find(isSearch);
+      assert.equal(bounds[1].maxOutputTokens, BigInt(sent.max_tokens));
+    }
+  }
+});
+
 test('run constraints callback failure poisons the Session', { skip }, async (t) => {
   const provider = await withProvider(t, []);
   const { session } = open(t, { tools: [] }, provider, workspace(t));
