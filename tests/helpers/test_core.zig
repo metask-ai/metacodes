@@ -40,6 +40,7 @@ pub const conversation = @import("metacodes-internal").core.conversation;
 pub const message = @import("metacodes-internal").core.message;
 pub const compact_summary = @import("metacodes-internal").core.compact_summary;
 pub const agent_loop = @import("metacodes-internal").core.agent_loop;
+pub const request_gate = @import("metacodes-internal").core.request_gate;
 pub const harnessmm = @import("metacodes-internal").core.harnessmm;
 pub const skill_rsi = @import("metacodes-internal").skills.rsi;
 pub const agent_session = @import("metacodes-internal").core.agent_session;
