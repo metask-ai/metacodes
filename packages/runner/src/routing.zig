@@ -70,12 +70,14 @@ pub fn applyProviderRoute(
     switch (applyStartRoute(config, allocator, profile_name, .from_config)) {
         .bound => {},
         .model_unchosen => |provider| failStartupRoute(allocator, .{ .model_unchosen = provider }),
+        .model_unlisted => |model| failUnlistedModel(model),
     }
 }
 
 pub const StartRoute = union(enum) {
     bound,
     model_unchosen: provider_ids_mod.Slug,
+    model_unlisted: []const u8,
 };
 
 pub const StartListing = struct {
@@ -115,9 +117,13 @@ pub fn applyListedStartRoute(
         std.process.exit(2);
     };
     defer host.destroy();
-    if (listing) |listed| host.ingestMetask(listed.gateway, listed.body, listed.wires) catch |err| {
-        @import("metacodes-internal").util.log.warn("catalog", "Metask's model list was not taken at start: {s}", .{@errorName(err)});
-    };
+    const listed_ok = if (listing) |listed| blk: {
+        host.ingestMetask(listed.gateway, listed.body, listed.wires) catch |err| {
+            @import("metacodes-internal").util.log.warn("catalog", "Metask's model list was not taken at start: {s}", .{@errorName(err)});
+            break :blk false;
+        };
+        break :blk true;
+    } else false;
     const registry = &host.registry;
 
     const key_region = switch (start_key) {
@@ -138,12 +144,38 @@ pub fn applyListedStartRoute(
         std.debug.print("error: out of memory while resolving the provider route\n", .{});
         std.process.exit(2);
     };
-    switch (outcome) {
-        .failure => |failure| if (failure == .model_unchosen) return .{ .model_unchosen = failure.model_unchosen },
-        .route => {},
+    const resolves_metask = switch (outcome) {
+        .failure => |failure| if (failure == .model_unchosen) return .{ .model_unchosen = failure.model_unchosen } else false,
+        .route => |route| route.provider_id.eqlText("metask"),
+    };
+    if (listed_ok and resolves_metask and config.model_explicit and !config.openai_protocol_explicit and !metaskListsModel(host, config.model)) {
+        return .{ .model_unlisted = config.model };
     }
     applyStartupOutcome(config, allocator, outcome);
     return .bound;
+}
+
+pub fn failUnlistedModel(model: []const u8) noreturn {
+    std.debug.print("error: model {s} is not in the Metask model list (GET /v1/models): choose a listed model, or pass --openai-protocol chat_completions to send it to the Chat Completions route\n", .{model});
+    std.process.exit(2);
+}
+
+pub fn compiledMetaskLists(allocator: std.mem.Allocator, model: []const u8) bool {
+    const host = buildProviderHost(allocator) orelse return false;
+    defer host.destroy();
+    return metaskListsModel(host, model);
+}
+
+fn namesMetask(config: *const types.Config) bool {
+    const name = config.provider_profile orelse return false;
+    return std.ascii.eqlIgnoreCase(name, "metask");
+}
+
+fn metaskListsModel(host: *provider_host.Host, model: []const u8) bool {
+    for (host.kernel.catalogSnapshot().items()) |item| {
+        if (item.provider_id.eqlText("metask") and std.mem.eql(u8, item.request_model_id, model)) return true;
+    }
+    return false;
 }
 
 pub fn failNoModelChosen() noreturn {
@@ -428,6 +460,40 @@ pub const UnavailablePreset = struct {
     why: []const u8,
     sign_in_again: ?startup_view.SignIn = null,
 };
+
+pub fn logRoute(config: *const types.Config) void {
+    const provider = config.resolved_provider_id orelse return;
+    const protocol: []const u8 = switch (config.provider_kind) {
+        .anthropic => "anthropic_messages",
+        .openai => switch (config.openai_protocol) {
+            .chat_completions => "openai_chat",
+            .responses => "openai_responses",
+        },
+        .gemini => "gemini",
+        .bedrock => "bedrock",
+    };
+    const channel: []const u8 = if (config.resolved_channel_id) |*id| id.slice() else "-";
+    const endpoint = config.base_url orelse "-";
+    const offer = config.selected_offer_id orelse "-";
+    @import("metacodes-internal").util.log.info(
+        "provider",
+        "route provider={s} channel={s} protocol={s} model={s} endpoint={s} offer={s}",
+        .{ provider, channel, protocol, config.model, endpoint, offer },
+    );
+    if (config.verbose) {
+        std.debug.print(
+            "provider route: {s}/{s} [{s}] model={s}\n  endpoint {s}\n  offer    {s}\n",
+            .{ provider, channel, protocol, config.model, endpoint, offer },
+        );
+    }
+}
+
+pub fn refuseIneffectiveOpenAIProtocol(config: *const types.Config) void {
+    if (!config.openai_protocol_explicit or config.provider_kind == .openai or config.base_url == null) return;
+    if (namesMetask(config)) return;
+    std.debug.print("error: --openai-protocol has no effect on this route: it selects the Chat Completions or Responses wire of Metask (--provider metask) or of an OpenAI model; drop it or name that route\n", .{});
+    std.process.exit(2);
+}
 
 pub fn presetUnresolved(outcome: anytype) bool {
     return switch (outcome) {
@@ -1060,37 +1126,6 @@ pub fn applyStartupOutcome(
             // route that is not Metask.
             if (config.provider_profile == null) {
                 config.provider_profile = config.resolved_provider_id;
-            }
-            // Setup/doctor visibility: the selected region, protocol, and
-            // endpoint are shown before any request is sent. The endpoint is a
-            // channel base URL and carries no credential; the credential itself
-            // is never printed or logged.
-            @import("metacodes-internal").util.log.info(
-                "provider",
-                "route provider={s} channel={s} protocol={s} region={s} model={s} endpoint={s} offer={s}",
-                .{
-                    route.provider_id.slice(),
-                    route.channel_id.slice(),
-                    route.protocol_id,
-                    route.region orelse "-",
-                    route.request_model_id,
-                    route.endpoint_url,
-                    &rendered,
-                },
-            );
-            if (config.verbose) {
-                std.debug.print(
-                    "provider route: {s}/{s} [{s}] region={s} model={s}\n  endpoint {s}\n  offer    {s}\n",
-                    .{
-                        route.provider_id.slice(),
-                        route.channel_id.slice(),
-                        route.protocol_id,
-                        route.region orelse "-",
-                        route.request_model_id,
-                        route.endpoint_url,
-                        &rendered,
-                    },
-                );
             }
             // Only `endpoint_url` and `request_model_id` transfer into Config;
             // everything else this route owns is consumed by the summary above

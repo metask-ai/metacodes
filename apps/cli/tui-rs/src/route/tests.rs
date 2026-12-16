@@ -1042,3 +1042,87 @@ fn a_named_metask_start_with_no_sign_in_does_not_say_the_model_is_unchosen() {
         "{chosen:?}"
     );
 }
+
+struct ColdMetaskCatalog {
+    listed_glm: bool,
+    refreshed: usize,
+}
+
+impl Catalog for ColdMetaskCatalog {
+    fn providers(&mut self) -> Result<String, String> {
+        Ok(providers_json(&Value::Null))
+    }
+
+    fn offers(&mut self, request: &str) -> Result<String, String> {
+        let request: Value = serde_json::from_str(request).unwrap_or(Value::Null);
+        if request["refresh"] == true {
+            self.refreshed += 1;
+            self.listed_glm = true;
+        }
+        let mut offers = vec![offer(
+            "o-claude",
+            "metask",
+            "default",
+            "claude-opus",
+            "anthropic_messages",
+            "https://napi.example/v1/messages",
+        )];
+        if self.listed_glm {
+            offers.push(offer(
+                "o-glm-chat",
+                "metask",
+                "default",
+                "GLM-5.3-Flash-Nice",
+                "openai_chat",
+                "https://napi.example/v1/chat/completions",
+            ));
+        }
+        Ok(json!({ "offers": offers }).to_string())
+    }
+}
+
+#[test]
+fn a_metask_model_the_cold_catalog_lacks_is_fetched_before_its_route_is_bound() {
+    let providers = super::catalog::Providers::parse(&providers_json(&Value::Null));
+    let mut catalog = ColdMetaskCatalog {
+        listed_glm: false,
+        refreshed: 0,
+    };
+    let picked = super::catalog::pick(
+        &mut catalog,
+        &providers,
+        &super::catalog::Want {
+            provider: Some("metask"),
+            model: Some("GLM-5.3-Flash-Nice"),
+            ..Default::default()
+        },
+    )
+    .expect("the listed chat-only model is picked");
+    assert_eq!(catalog.refreshed, 1);
+    assert_eq!(picked.offer.protocol, "openai_chat");
+    assert_eq!(
+        picked.offer.endpoint,
+        "https://napi.example/v1/chat/completions"
+    );
+}
+
+#[test]
+fn a_metask_model_the_list_already_offers_is_not_fetched_again() {
+    let providers = super::catalog::Providers::parse(&providers_json(&Value::Null));
+    let mut catalog = ColdMetaskCatalog {
+        listed_glm: true,
+        refreshed: 0,
+    };
+    let picked = super::catalog::pick(
+        &mut catalog,
+        &providers,
+        &super::catalog::Want {
+            provider: Some("metask"),
+            model: Some("GLM-5.3-Flash-Nice"),
+            ..Default::default()
+        },
+    )
+    .expect("pick");
+    assert_eq!(catalog.refreshed, 0);
+    assert_eq!(picked.offer.protocol, "openai_chat");
+}

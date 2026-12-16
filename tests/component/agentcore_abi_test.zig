@@ -32883,3 +32883,38 @@ test "L2 restore absent: a transcript rebuilt from a checkpoint keeps which imag
     } else return error.MissingImageRecord;
     try std.testing.expect(contains(image_line, "\"delivered\":true"));
 }
+
+const COLD_CHAT_ONLY_LISTING =
+    "{\"object\":\"list\",\"data\":[" ++
+    "{\"id\":\"GLM-5.3-Flash-Nice\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":false},\"chat_completions\":{\"supported\":true}}}}," ++
+    "{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":true},\"chat_completions\":{\"supported\":true}}}}" ++
+    "]}";
+
+test "L2 models: a cold Metask list with no sign-in in memory is the list kept on this machine, so a chat-only model is offered on its Chat route" {
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const a = fixture.arena();
+    var gateway = try harness.MockServer.startCassette(&.{COLD_CHAT_ONLY_LISTING}, 0);
+    defer gateway.stop();
+    const messages_url = try gateway.urlOwned(a);
+    const origin = messages_url[0 .. messages_url.len - "/v1/messages".len];
+
+    const oauth_dir = try std.fs.path.join(a, &.{ fixture.settings.root, "oauth" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, oauth_dir);
+    const oauth_path = try std.fs.path.join(a, &.{ oauth_dir, "metask.json" });
+    const oauth_json = try std.fmt.allocPrint(a, "{{\"access_token\":\"at-cold-list\",\"refresh_token\":\"rt-cold-list\",\"expires_at\":4102444800,\"gateway_url\":{f}}}", .{std.json.fmt(origin, .{})});
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = oauth_path, .data = oauth_json });
+
+    const kept = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), "{\"provider\":\"metask\",\"refresh\":true,\"metask\":{\"via\":\"session\"}}"));
+    try std.testing.expect(offerOf(kept, "metask", "GLM-5.3-Flash-Nice") != null);
+    try std.testing.expectEqual(@as(usize, 1), gateway.requestCount());
+
+    _ = try tableCall(&fixture, fixture.api.models().listOffers(), "{\"provider\":\"metask\",\"refresh\":true,\"metask\":{\"via\":\"key\",\"api_key\":\"sk-cold-probe\",\"base_url\":\"http://127.0.0.1:9\"}}");
+
+    const cold = try expectProviderOk(&fixture, try tableCall(&fixture, fixture.api.models().listOffers(), "{\"provider\":\"metask\"}"));
+    const chat = offerOf(cold, "metask", "GLM-5.3-Flash-Nice") orelse return error.ChatOnlyModelNotOffered;
+    try std.testing.expectEqualStrings("openai_chat", chat.get("protocol").?.string);
+    try std.testing.expect(std.mem.endsWith(u8, chat.get("endpoint").?.string, "/v1/chat/completions"));
+    try std.testing.expectEqual(@as(usize, 1), gateway.requestCount());
+}

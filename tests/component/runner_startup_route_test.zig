@@ -1036,3 +1036,98 @@ test "runner start 1B: Metask preset and global_selection with null effort do no
     try testing.expect(turn_global_other.jsonField("output_config") == null);
     try testing.expect(turn_global_other.jsonField("reasoning_effort") == null);
 }
+
+const CHAT_ONLY_LISTING =
+    "{\"object\":\"list\",\"data\":[" ++
+    "{\"id\":\"glm-chat-only\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":false},\"chat_completions\":{\"supported\":true}}}}," ++
+    "{\"id\":\"glm-5\",\"max_input_tokens\":200000,\"max_tokens\":32000,\"capabilities\":{\"endpoints\":{\"messages\":{\"supported\":true},\"chat_completions\":{\"supported\":true}}}}" ++
+    "]}";
+
+fn expectChatTurn(run: Run, gateway: *harness.MockServer, model: []const u8) !void {
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ run.exit_code, run.stderr });
+    try testing.expectEqual(@as(i32, 0), run.exit_code);
+    try testing.expectEqual(@as(usize, 0), messagesRequests(gateway));
+    const turn = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expect(std.mem.startsWith(u8, requestLine(turn), "POST /v1/chat/completions "));
+    var model_buf: [128]u8 = undefined;
+    try testing.expectEqualStrings(try std.fmt.bufPrint(&model_buf, "\"{s}\"", .{model}), turn.jsonField("model") orelse "");
+}
+
+fn messagesRequests(server: *harness.MockServer) usize {
+    var count: usize = 0;
+    for (0..server.requestCount()) |index| {
+        const captured = server.requestAt(index) orelse continue;
+        if (std.mem.startsWith(u8, requestLine(captured), "POST /v1/messages ")) count += 1;
+    }
+    return count;
+}
+
+test "runner start: --provider metask --model a chat-only model on a Metask session sends the turn to the Chat Completions endpoint, and --verbose names that endpoint" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ CHAT_ONLY_LISTING, OPENAI_SSE }, 0);
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway));
+    const out = try case.runProbing(&.{}, &.{ "--provider", "metask", "--model", "glm-chat-only", "--verbose", "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try expectChatTurn(out, gateway, "glm-chat-only");
+    const origin = try originOf(a, gateway);
+    try expectContains(out.stderr, try std.fmt.allocPrint(a, "endpoint={s}/v1/chat/completions", .{origin}));
+    try expectAbsent(out.stderr, "protocol=anthropic_messages");
+}
+
+test "runner start: --provider metask --model a chat-only model on a Metask key with no Chat option is refused before any turn, naming --openai-protocol" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ CHAT_ONLY_LISTING, OPENAI_SSE }, 0);
+    defer gateway.stop();
+    const out = try case.runProbing(&.{}, &.{ "--provider", "metask", "--api-key", LISTING_KEY, "--base-url", try originOf(a, gateway), "--model", "glm-chat-only", "-p", "hi" });
+    try testing.expectEqual(@as(i32, 2), out.exit_code);
+    try expectContains(out.stderr, "glm-chat-only is not in the Metask model list");
+    try testing.expectEqual(@as(usize, 0), messagesRequests(gateway));
+    try testing.expectEqual(@as(usize, 1), listingRequests(gateway));
+    try testing.expectEqual(@as(usize, 1), gateway.requestCount());
+}
+
+test "runner start: --provider metask --api-key --model a chat-only model with --openai-protocol chat_completions sends the turn to the Chat Completions endpoint" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ CHAT_ONLY_LISTING, OPENAI_SSE }, 0);
+    defer gateway.stop();
+    const out = try case.runProbing(&.{}, &.{ "--provider", "metask", "--api-key", LISTING_KEY, "--base-url", try originOf(a, gateway), "--model", "glm-chat-only", "--openai-protocol", "chat_completions", "-p", "hi" });
+    try expectChatTurn(out, gateway, "glm-chat-only");
+}
+
+test "runner start: --provider metask --model a model the compiled catalog lists keeps the Messages route and makes no listing request of the start's own" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ANTHROPIC_SSE}, 0);
+    defer gateway.stop();
+    const out = try case.run(&.{}, &.{ "--provider", "metask", "--api-key", LISTING_KEY, "--base-url", try originOf(a, gateway), "--model", "claude-opus-4-6", "-p", "hi" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try testing.expectEqual(@as(usize, 0), listingRequests(gateway));
+    const turn = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expect(std.mem.startsWith(u8, requestLine(turn), "POST /v1/messages "));
+}
+
+test "runner start: --api-key and --base-url without a provider refuse --openai-protocol instead of ignoring it" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{OPENAI_SSE}, 0);
+    defer gateway.stop();
+    const out = try case.runProbing(&.{}, &.{ "--api-key", LISTING_KEY, "--base-url", try originOf(a, gateway), "--model", "glm-chat-only", "--openai-protocol", "chat_completions", "-p", "hi" });
+    try testing.expectEqual(@as(i32, 2), out.exit_code);
+    try expectContains(out.stderr, "--openai-protocol has no effect on this route");
+    try testing.expectEqual(gateway.requestCount(), listingRequests(gateway));
+}
