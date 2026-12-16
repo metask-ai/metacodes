@@ -150,6 +150,17 @@ class _RunThread:
             raise
 
 
+class _RunAbort:
+    def __init__(self) -> None:
+        self.run_id = 0
+        self.requested = False
+        self.resent = False
+        self.ended = False
+
+
+_STOP_ABORTED = next(code for code, name in n.STOP_REASONS.items() if name == "aborted")
+
+
 SHELL_TOOLS = ("Bash", "BashOutput", "KillShell")
 _API_KEY_ENV = {
     "anthropic": ("ANTHROPIC_API_KEY",),
@@ -657,6 +668,8 @@ class Session:
         self._handle_lock = threading.Lock()
         self._next_run_id = 1
         self._active_run_id = 0
+        self._active_run: Optional[_RunAbort] = None
+        self._abort_lock = threading.Lock()
         self._next_input_id = 1
         self._state: Optional[_RunState] = None
         self._run_on_event: Optional[Callable[[Dict[str, Any]], None]] = None
@@ -735,7 +748,18 @@ class Session:
 
     def _event(self, _ctx: Any, _run: Any, view: n.BytesView) -> int:
         with _InCallback(self._handle.value):
+            if _run:
+                self._resend_abort(_run.contents)
             return self._dispatch_event(view, bool(_run))
+
+    def _resend_abort(self, run: Any) -> None:
+        with self._abort_lock:
+            record = self._active_run
+            if (record is None or not record.requested or record.resent or record.run_id != run.run_id
+                    or run.session != self._handle.value):
+                return
+            record.resent = True
+        self._send_abort(run.run_id)
 
     def _dispatch_event(self, view: n.BytesView, is_run_event: bool = True) -> int:
         try:
@@ -817,8 +841,21 @@ class Session:
                 self._responses.pop(address, None)
 
     def _abort_active(self) -> None:
-        run_id = self._active_run_id
-        if run_id and self._handle:
+        self._abort_run(self._active_run)
+
+    def _abort_run(self, record: Optional[_RunAbort]) -> None:
+        if record is None:
+            return
+        with self._abort_lock:
+            if record.ended:
+                return
+            record.requested = True
+            run_id = record.run_id
+        if run_id:
+            self._send_abort(run_id)
+
+    def _send_abort(self, run_id: int) -> None:
+        if self._handle:
             diagnostic = n.OwnedBytes()
             self._lib.api.session.contents.abort(
                 self._handle, run_id, n.ABORT_USER_REQUEST, ctypes.byref(diagnostic)
@@ -829,6 +866,10 @@ class Session:
         """End the active Run's bookkeeping and free the Session for the next
         Run or close(). Called exactly once per Run, after its native call
         returned."""
+        with self._abort_lock:
+            if self._active_run is not None:
+                self._active_run.ended = True
+            self._active_run = None
         self._active_run_id = 0
         self._run_on_event = None
         self._state = None
@@ -870,7 +911,8 @@ class Session:
     ) -> RunResult:
         return self._run_input(None, n.RUN_INPUT_CONTINUE_HISTORY, max_turns, stream_retry_budget, on_event, constraints, request_gate)
 
-    def _run_input(self, prompt, kind_code, max_turns, stream_retry_budget, on_event, constraints=None, request_gate=None) -> RunResult:
+    def _run_input(self, prompt, kind_code, max_turns, stream_retry_budget, on_event, constraints=None, request_gate=None, run=None) -> RunResult:
+        record = _RunAbort() if run is None else run
         if not self._handle:
             raise RuntimeError("session is closed")
         if not self._run_lock.acquire(blocking=False):
@@ -915,6 +957,9 @@ class Session:
             self._run_on_event = on_event
             self._callback_error = None
             self._active_run_id = run_id
+            with self._abort_lock:
+                record.run_id = run_id
+                self._active_run = record
             handle = self._handle
 
             def close_interrupted() -> None:
@@ -922,6 +967,10 @@ class Session:
                 self._finish_run()
 
             def invoke():
+                with self._abort_lock:
+                    if record.requested:
+                        result.stop_reason_code = _STOP_ABORTED
+                        return n.STATUS_OK
                 args = (handle, run_id, ctypes.byref(run_input), ctypes.byref(options))
                 tail = (ctypes.byref(result), ctypes.byref(diagnostic))
                 if descriptor is None:
@@ -939,7 +988,7 @@ class Session:
                 self._finish_run()
         # From here the Run is closed exactly once: by _RunThread on an
         # interrupt, otherwise below.
-        call.wait(self._abort_active)
+        call.wait(lambda: self._abort_run(record))
         try:
             state = self._state
             callback_error = self._callback_error
@@ -1230,15 +1279,13 @@ class EventStream:
         self._queue: "queue.Queue[Any]" = queue.Queue()
         self._error: Optional[BaseException] = None
         self._session = session
+        self._run = _RunAbort()
 
         def work() -> None:
             try:
-                self.result = session.run(
-                    prompt,
-                    max_turns=max_turns,
-                    stream_retry_budget=stream_retry_budget,
-                    on_event=self._queue.put,
-                    constraints=constraints, request_gate=request_gate,
+                self.result = session._run_input(
+                    prompt, n.RUN_INPUT_TEXT, max_turns, stream_retry_budget, self._queue.put,
+                    constraints, request_gate, run=self._run,
                 )
             except BaseException as error:
                 self._error = error
@@ -1259,4 +1306,4 @@ class EventStream:
             raise self._error
 
     def abort(self) -> None:
-        self._session.abort()
+        self._session._abort_run(self._run)

@@ -547,31 +547,34 @@ class Session {
    * @returns {Promise<{text: string, stopReason: string, turns: number, toolCalls: number, usage: object, segments: object[]}>}
    */
   run(prompt, options = {}) {
-    return this._runInput(prompt, 1, options);
+    return this._runInput(prompt, 1, options).result;
   }
 
   continueHistory(options = {}) {
-    return this._runInput('', 5, options);
+    return this._runInput('', 5, options).result;
   }
 
   _runInput(prompt, kindCode, { maxTurns, streamRetryBudget = 0, onEvent, constraints, requestGate } = {}) {
+    const refuse = (error) => ({ run: null, result: Promise.reject(error) });
     if (this._idleCallbackError) {
       const error = this._idleCallbackError; this._idleCallbackError = null;
-      return Promise.reject(error);
+      return refuse(error);
     }
-    if (!this._handle) return Promise.reject(new Error('session is closed'));
-    if (this._active) return Promise.reject(new Error('a Run is already active on this session'));
+    if (!this._handle) return refuse(new Error('session is closed'));
+    if (this._active) return refuse(new Error('a Run is already active on this session'));
     const turns = maxTurns === undefined ? DEFAULT_MAX_TURNS : Number(maxTurns);
     if (!Number.isInteger(turns) || turns < 1 || turns > MAX_TURNS) {
-      return Promise.reject(new RangeError(`maxTurns must be between 1 and ${MAX_TURNS}`));
+      return refuse(new RangeError(`maxTurns must be between 1 and ${MAX_TURNS}`));
     }
     const budget = Number(streamRetryBudget);
     if (!Number.isInteger(budget) || budget < 0 || budget > MAX_STREAM_RETRY_BUDGET) {
-      return Promise.reject(new RangeError(`streamRetryBudget must be between 0 and ${MAX_STREAM_RETRY_BUDGET}`));
+      return refuse(new RangeError(`streamRetryBudget must be between 0 and ${MAX_STREAM_RETRY_BUDGET}`));
     }
-    return new Promise((resolve, reject) => {
+    let run = null;
+    const result = new Promise((resolve, reject) => {
       const runId = this._nextRunId++;
-      this._active = { runId, state: new RunState(), onEvent, resolve, reject, error: null };
+      run = { runId, state: new RunState(), onEvent, resolve, reject, error: null };
+      this._active = run;
       try {
         let json;
         let token = 0;
@@ -585,9 +588,11 @@ class Session {
         catch (error) { if (token) this._constraintCallbacks.delete(token); throw error; }
       } catch (error) {
         this._active = null;
+        run = null;
         reject(error);
       }
     });
+    return { run, result };
   }
 
   /** Run `prompt` and iterate over its events; `stream.result` resolves to the RunResult. */
@@ -600,14 +605,15 @@ class Session {
       queue.push(event);
       if (wake) { wake(); wake = null; }
     };
-    const result = this.run(prompt, { ...options, onEvent: push }).then(
+    const started = this._runInput(prompt, 1, { ...options, onEvent: push });
+    const result = started.result.then(
       (value) => { finished = true; if (wake) wake(); return value; },
       (error) => { finished = true; failure = error; if (wake) wake(); throw error; },
     );
     result.catch(() => {});
     return {
       result,
-      abort: () => this.abort(),
+      abort: () => this._abortRun(started.run),
       async *[Symbol.asyncIterator]() {
         while (true) {
           if (queue.length) { yield queue.shift(); continue; }
@@ -621,7 +627,11 @@ class Session {
 
   /** Ask the active Run to stop; it settles with stopReason 'aborted'. */
   abort() {
-    if (this._active && this._handle) this._native.sessionAbort(this._handle, this._active.runId);
+    this._abortRun(this._active);
+  }
+
+  _abortRun(run) {
+    if (run && run === this._active && this._handle) this._native.sessionAbort(this._handle, run.runId);
   }
 
   abortShell(operationId) {

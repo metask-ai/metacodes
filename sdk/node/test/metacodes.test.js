@@ -660,6 +660,55 @@ test('abort stops the active Run', { skip, timeout: TIMEOUT }, async (t) => {
   assert.equal(provider.requests.length, 1);
 });
 
+test('a finished stream handle does not abort a later Run', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['text', 'earlier'], ['tool', 'wait', {}], ['text', 'active run finished']]);
+  const { wait, started, release } = blockingTool();
+  const { session } = open(t, { tools: [], hostTools: [wait] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const earlier = session.stream('earlier');
+  assert.equal((await earlier.result).stopReason, 'end_turn');
+  const active = session.stream('active');
+  await started;
+  earlier.abort();
+  release();
+  const result = await active.result;
+  assert.equal(result.stopReason, 'end_turn');
+  assert.equal(result.text, 'active run finished');
+  assert.equal(provider.requests.length, 3);
+});
+
+test('a refused stream handle does not abort the active Run', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['tool', 'wait', {}], ['text', 'active run finished']]);
+  const { wait, started, release } = blockingTool();
+  const { session } = open(t, { tools: [], hostTools: [wait] }, provider, workspace(t), { permissionMode: 'full_access' });
+  const active = session.stream('active');
+  await started;
+  const refused = session.stream('refused');
+  await assert.rejects(refused.result, /already active/);
+  refused.abort();
+  release();
+  const result = await active.result;
+  assert.equal(result.stopReason, 'end_turn');
+  assert.equal(provider.requests.length, 2);
+});
+
+test('abort right after run ends the Run before any request', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const stops = [];
+  for (let i = 0; i < 20; i += 1) {
+    const run = session.run(`prompt ${i}`);
+    session.abort();
+    stops.push((await run).stopReason);
+  }
+  for (let i = 0; i < 20; i += 1) {
+    const stream = session.stream(`stream ${i}`);
+    stream.abort();
+    stops.push((await stream.result).stopReason);
+  }
+  assert.deepEqual(stops, Array(40).fill('aborted'));
+  assert.equal(provider.requests.length, 0);
+});
+
 test('close during a Run is refused and keeps the handle', { skip, timeout: TIMEOUT }, async (t) => {
   const provider = await withProvider(t, [['tool', 'wait', {}], ['text', 'done']]);
   const { wait, started, release } = blockingTool();

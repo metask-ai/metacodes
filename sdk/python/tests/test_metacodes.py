@@ -1014,6 +1014,81 @@ class PythonSdkTest(unittest.TestCase):
         self.assertEqual(box["result"].stop_reason, "aborted")
         self.assertEqual(len(provider.requests), 1)
 
+    def test_a_finished_stream_handle_does_not_abort_a_later_run(self) -> None:
+        wait, started, release = self.blocking_tool()
+        script = [("text", "earlier"), ("tool", "wait", {}), ("text", "active run finished")]
+        with MockProvider(script) as provider:
+            with metacodes.Runtime(tools=(), host_tools=[wait]) as runtime:
+                session = self.session(runtime, provider, permission_mode="full_access")
+                earlier = session.stream("earlier")
+                list(earlier)
+                self.assertEqual(earlier.result.stop_reason, "end_turn")
+                active = session.stream("active")
+                self.assertTrue(started.wait(10))
+                earlier.abort()
+                release.set()
+                list(active)
+        self.assertEqual(active.result.stop_reason, "end_turn")
+        self.assertEqual(active.result.text, "active run finished")
+        self.assertEqual(len(provider.requests), 3)
+
+    def test_a_refused_stream_handle_does_not_abort_the_active_run(self) -> None:
+        wait, started, release = self.blocking_tool()
+        with MockProvider([("tool", "wait", {}), ("text", "active run finished")]) as provider:
+            with metacodes.Runtime(tools=(), host_tools=[wait]) as runtime:
+                session = self.session(runtime, provider, permission_mode="full_access")
+                active = session.stream("active")
+                self.assertTrue(started.wait(10))
+                refused = session.stream("refused")
+                with self.assertRaisesRegex(RuntimeError, "already active"):
+                    list(refused)
+                refused.abort()
+                release.set()
+                list(active)
+        self.assertEqual(active.result.stop_reason, "end_turn")
+        self.assertEqual(len(provider.requests), 2)
+
+    def test_abort_right_after_stream_ends_the_run_before_any_request(self) -> None:
+        with MockProvider([]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                stops = []
+                for index in range(20):
+                    stream = session.stream("prompt %d" % index)
+                    stream.abort()
+                    list(stream)
+                    stops.append(stream.result.stop_reason)
+        self.assertEqual(stops, ["aborted"] * 20)
+        self.assertEqual(provider.requests, [])
+
+    def test_an_abort_refused_before_admission_is_sent_again_once_the_run_is_admitted(self) -> None:
+        with MockProvider([]) as provider:
+            with metacodes.Runtime(tools=()) as runtime:
+                session = self.session(runtime, provider)
+                library = session._lib
+                table = library.api.session.contents
+                statuses = []
+                streams = []
+                created = threading.Event()
+
+                def abort_then_run(*args):
+                    created.wait(10)
+                    diagnostic = _native.OwnedBytes()
+                    statuses.append(table.abort(args[0], args[1], _native.ABORT_USER_REQUEST, ctypes.byref(diagnostic)))
+                    library.take_diagnostic(diagnostic)
+                    streams[0].abort()
+                    return table.run_input(*args)
+
+                session._lib = mock.Mock(wraps=library, take_diagnostic=library.take_diagnostic, check=library.check)
+                session._lib.api.session.contents = mock.Mock(wraps=table, run_input=abort_then_run)
+                streams.append(session.stream("prompt"))
+                created.set()
+                list(streams[0])
+                session._lib = library
+        self.assertEqual([_native.STATUS_NAMES[status] for status in statuses], ["STALE_RUN"])
+        self.assertEqual(streams[0].result.stop_reason, "aborted")
+        self.assertEqual(provider.requests, [])
+
     # -- Permissions -------------------------------------------------------
 
     def write_script(self, *names):

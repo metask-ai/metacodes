@@ -643,6 +643,8 @@ typedef struct {
     metask_agentcore_run_constraints_v1 *constraints;
     atomic_uint constraint_owners;
     int lifecycle_active;
+    atomic_ullong abort_run_id;
+    atomic_ullong abort_resent_run_id;
 } session_t;
 
 typedef struct {
@@ -728,6 +730,13 @@ static uint32_t session_pending_input(void *ctx, const metask_agentcore_run_cont
 static uint32_t session_on_event(void *ctx, const metask_agentcore_run_context_v1 *run,
                                  metask_agentcore_bytes_view_v1 event_json) {
     session_t *session = (session_t *)ctx;
+    if (run != NULL && run->session == session->handle && run->run_id != 0 &&
+        atomic_load(&session->abort_run_id) == run->run_id &&
+        atomic_exchange(&session->abort_resent_run_id, run->run_id) != run->run_id) {
+        metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
+        g_api->session->abort(run->session, run->run_id, METASK_AGENTCORE_ABORT_USER_REQUEST, &diagnostic);
+        g_api->buffer_release(&diagnostic);
+    }
     message_t *message = (message_t *)calloc(1, sizeof(message_t));
     if (message == NULL) return METASK_AGENTCORE_EVENT_CONTINUE; /* observation only */
     message->kind = MSG_EVENT;
@@ -983,6 +992,8 @@ static napi_value session_create(napi_env env, napi_callback_info info) {
         goto done;
     }
     atomic_init(&session->constraint_owners, 0);
+    atomic_init(&session->abort_run_id, 0);
+    atomic_init(&session->abort_resent_run_id, 0);
     napi_value resource_name;
     napi_create_string_utf8(env, "metacodes.session", NAPI_AUTO_LENGTH, &resource_name);
     if (napi_create_threadsafe_function(env, argv[2], NULL, resource_name, 0, 1, NULL, NULL,
@@ -1068,13 +1079,18 @@ static THREAD_RESULT run_thread(void *arg) {
     result->struct_size = (uint32_t)sizeof(*result);
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     uint32_t status;
-    if (session->constraints) {
+    if (atomic_load(&session->abort_run_id) == session->run_id) {
+        status = METASK_AGENTCORE_STATUS_OK;
+        result->stop_reason_code = METASK_AGENTCORE_STOP_ABORTED;
+    } else if (session->constraints) {
         status = g_api->session->run_input_constrained(session->handle, session->run_id, &input, &options, session->constraints, result, &diagnostic);
+    } else status = g_api->session->run_input(session->handle, session->run_id, &input, &options, result, &diagnostic);
+    if (session->constraints) {
         if (session->constraints->ctx) constraint_drop((constraint_context_t *)session->constraints->ctx);
         free((void *)session->constraints->policy_json.ptr);
         free(session->constraints);
         session->constraints = NULL;
-    } else status = g_api->session->run_input(session->handle, session->run_id, &input, &options, result, &diagnostic);
+    }
     if (message == NULL) {
         g_api->buffer_release(&diagnostic);
         return THREAD_DONE; /* out of memory: the Promise cannot be settled */
@@ -1179,6 +1195,7 @@ static napi_value session_abort(napi_env env, napi_callback_info info) {
     if (session == NULL) return NULL;
     int64_t run_id = 0;
     napi_get_value_int64(env, argv[1], &run_id);
+    if (run_id > 0) atomic_store(&session->abort_run_id, (unsigned long long)run_id);
     metask_agentcore_owned_bytes_v1 diagnostic = {NULL, 0};
     uint32_t status = g_api->session->abort(session->handle, (uint64_t)run_id, METASK_AGENTCORE_ABORT_USER_REQUEST, &diagnostic);
     g_api->buffer_release(&diagnostic);
