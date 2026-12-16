@@ -590,16 +590,36 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
     let mut unchosen_local = Vec::new();
     let bound: Result<Option<Route>, Bind> = match decision {
         Decision::Named => {
-            let want = Want {
-                provider: named_provider.as_deref(),
-                channel: flags.channel.as_deref(),
-                offer_id: flags.offer.as_deref(),
-                model: model.as_deref(),
+            let session_route = named_provider
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(METASK))
+                && credentials.metask_key(file_key_counts).is_none()
+                && credentials.metask_session().is_some();
+            let stored_model = if session_route && model.is_none() {
+                auth.selected_model.clone()
+            } else {
+                None
             };
-            let picked = pick(catalog, &providers, &want)?;
-            binder
-                .bind(catalog, &picked, base_url.as_deref(), None)
-                .map(Some)
+            if session_route && model.is_none() && stored_model.is_none() {
+                Err(Bind::Missing(Unbound::MetaskModelUnchosen))
+            } else {
+                let chosen_model = model.clone().or(stored_model.clone());
+                let want = Want {
+                    provider: named_provider.as_deref(),
+                    channel: flags.channel.as_deref(),
+                    offer_id: flags.offer.as_deref(),
+                    model: chosen_model.as_deref(),
+                };
+                let picked = pick(catalog, &providers, &want)?;
+                binder
+                    .bind(catalog, &picked, base_url.as_deref(), None)
+                    .map(|mut route| {
+                        if stored_model.is_some() {
+                            route.effort = auth.reasoning_effort.clone();
+                        }
+                        Some(route)
+                    })
+            }
         }
         Decision::Preset | Decision::DirectoryPreset | Decision::LocalPreset => {
             let name = match decision {
@@ -653,6 +673,9 @@ pub fn choose(input: StartInput, catalog: &mut dyn Catalog) -> Result<Chosen, St
             binder
                 .bind(catalog, &picked, base_url.as_deref(), stored.effort.clone())
                 .map(Some)
+        }
+        Decision::MetaskSession if model.is_none() && auth.selected_model.is_none() => {
+            Err(Bind::Missing(Unbound::MetaskModelUnchosen))
         }
         Decision::MetaskKey | Decision::MetaskSession => {
             let chosen_model = model.clone().or(auth.selected_model.clone());

@@ -15,6 +15,7 @@ const state_env_mod = app_state_env;
 const app_route_state = @import("app/route_state.zig");
 const route_state_mod = app_route_state;
 const startup_view = @import("metacodes-base").app.startup_view;
+const provider_keys = @import("metacodes-base").app.provider_keys;
 const startup_order = @import("app/startup_order.zig");
 const app_presets = @import("app/presets.zig");
 const metask_session_list = @import("app/metask_session_list.zig");
@@ -118,7 +119,7 @@ pub const Frontend = struct {
         afterApp: *const fn (ctx: *anyopaque, gpa: std.mem.Allocator, state_root: []const u8) void,
         abandon: *const fn (ctx: *anyopaque) void,
         host: *const fn (Service, web_surface.Surface) anyerror!u8,
-        interact: *const fn (ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, resumed: ?session_host.ResumedConversation) anyerror!void,
+        interact: *const fn (ctx: *anyopaque, terminal: session_host.Terminal, gpa: std.mem.Allocator, resumed: ?session_host.ResumedConversation) anyerror!void,
     };
 };
 
@@ -144,6 +145,26 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
     if (config.parse_error) |parse_err| {
         std.debug.print("error: {s} (use --help to list supported flags)\n", .{parse_err});
         std.process.exit(2);
+    }
+    if (config.show_version) {
+        // `--json` is the headless output flag; with `--version` it selects the
+        // build identity document (doc/API.md, CLI surface).
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        const info = version_info.BuildInfo.fromOptions(build_options);
+        const render: *const fn (*std.Io.Writer, []const u8, version_info.BuildInfo) std.Io.Writer.Error!void =
+            if (config.json_output)
+                version_info.writeJson
+            else if (config.verbose)
+                version_info.writeText
+            else
+                version_info.writeShort;
+        render(&out.writer, VERSION, info) catch |err| {
+            std.debug.print("error: cannot render --version ({s})\n", .{@errorName(err)});
+            std.process.exit(1);
+        };
+        dumpWrite(out.written());
+        return;
     }
     // The web surface's bind address and token (#252/#253): environment
     // fallbacks and the non-loopback refusal, before anything starts.
@@ -224,27 +245,6 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
             std.debug.print("error: a teammate key requires a named provider and channel\n", .{});
             std.process.exit(2);
         }
-    }
-
-    if (config.show_version) {
-        // `--json` is the headless output flag; with `--version` it selects the
-        // build identity document (doc/API.md, CLI surface).
-        var out: std.Io.Writer.Allocating = .init(allocator);
-        defer out.deinit();
-        const info = version_info.BuildInfo.fromOptions(build_options);
-        const render: *const fn (*std.Io.Writer, []const u8, version_info.BuildInfo) std.Io.Writer.Error!void =
-            if (config.json_output)
-                version_info.writeJson
-            else if (config.verbose)
-                version_info.writeText
-            else
-                version_info.writeShort;
-        render(&out.writer, VERSION, info) catch |err| {
-            std.debug.print("error: cannot render --version ({s})\n", .{@errorName(err)});
-            std.process.exit(1);
-        };
-        dumpWrite(out.written());
-        return;
     }
 
     // The state root, after `--version` (which needs no state) and before
@@ -432,6 +432,12 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
         applyStoredLoginSelection(allocator, &config) catch |err| {
             log.debug("auth", "stored model selection unavailable: {s}", .{@errorName(err)});
         };
+    }
+    if (stops_unbound and !config.model_explicit and !preset_applied and !metask_legacy_requested and startup_facts.metask_session and
+        std.ascii.eqlIgnoreCase(config.provider_profile orelse "", "metask"))
+    {
+        applyStoredLoginSelection(allocator, &config) catch {};
+        if (!config.model_explicit) routing.failNoModelChosen();
     }
     const requested_base_url = config.base_url;
     const infer_metask_gateway = requested_base_url == null and !metask_legacy_requested;
@@ -939,7 +945,7 @@ pub fn start(init: std.process.Init, directories: launch.Directories, frontend: 
         }
     else
         null;
-    try ui.interact(ui.ctx, app, gpa, resumed);
+    try ui.interact(ui.ctx, app.terminalSession(), gpa, resumed);
 }
 
 fn sessionOpenFailure(app: *const app_mod.App, buf: []u8) ?[]const u8 {
@@ -1018,8 +1024,23 @@ pub fn lookUpStoredDefault(allocator: std.mem.Allocator, config: types.Config, m
     return routing.lookUpStoredDefault(allocator, config, metask, invokedCommand);
 }
 pub const keptMetaskList = routing.keptMetaskList;
-pub const metaskGatewayDefault = routing.metaskGatewayDefault;
-pub const forgetStoredDefault = routing.forgetStoredDefault;
+pub fn prepareLogout(arena: std.mem.Allocator, io: std.Io, state_dir: []const u8, provider: []const u8) ?[]const u8 {
+    if (!std.ascii.eqlIgnoreCase(provider, "metask")) return null;
+    return routing.metaskGatewayDefault(arena, io, state_dir);
+}
+
+pub fn finishMetaskLogout(arena: std.mem.Allocator, state_dir: []const u8, gateway_default: ?[]const u8, default_cleared: bool) provider_keys.MetaskLogout {
+    const variable = "METASK_API_KEY";
+    var result: provider_keys.MetaskLogout = .{
+        .default_cleared = default_cleared or (if (gateway_default) |pin| routing.forgetStoredDefault(arena, state_dir, pin) else false),
+        .shell_key = routing.nonEmptyEnv(variable) != null,
+    };
+    var local = configuration.localVariable(arena, state_dir, variable) orelse return result;
+    defer local.deinit();
+    if (local.get(variable) != null) result.local_key_path = arena.dupe(u8, local.path) catch null;
+    return result;
+}
+
 const UnavailablePreset = routing.UnavailablePreset;
 const unavailableDefaultAlert = routing.unavailableDefaultAlert;
 const unavailablePresetAlert = routing.unavailablePresetAlert;
@@ -1038,7 +1059,28 @@ fn metaskKeySource(oauth_first: bool, local_key: bool, login: startup_view.Login
     return null;
 }
 
-pub fn loginPreview(arena: std.mem.Allocator, state_dir: []const u8, local: *const state_env_mod.Loaded, login: startup_view.Login) !startup_view.Preview {
+pub fn loginConfig(gpa: std.mem.Allocator, arena: std.mem.Allocator, state_dir: []const u8) !provider_keys.LoginConfig {
+    const Config = struct {
+        arena: std.mem.Allocator,
+        state_dir: []const u8,
+        local: state_env_mod.Loaded,
+
+        fn preview(ctx: *anyopaque, login: startup_view.Login) !startup_view.Preview {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return loginPreview(self.arena, self.state_dir, &self.local, login);
+        }
+
+        fn close(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.local.deinit();
+        }
+    };
+    const config = try arena.create(Config);
+    config.* = .{ .arena = arena, .state_dir = state_dir, .local = loadLocalConfig(gpa, arena, state_dir) };
+    return .{ .ctx = config, .overrides = configuration.localOverrides(&config.local), .preview = Config.preview, .close = Config.close };
+}
+
+fn loginPreview(arena: std.mem.Allocator, state_dir: []const u8, local: *const state_env_mod.Loaded, login: startup_view.Login) !startup_view.Preview {
     var config: types.Config = .{ .state_root = state_dir };
     applyAuthPrecedenceEnv(&config);
     const inputs = routing.prepareStartup(arena, &config, local, .status);

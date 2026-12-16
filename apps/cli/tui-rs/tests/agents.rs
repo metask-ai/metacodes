@@ -74,7 +74,10 @@ fn down_during_a_reply_opens_the_list_with_main_selected() {
     d.event(key(KeyCode::Down));
     let lines = text(&view::agents::switcher_lines(&d.state, 80));
     assert!(lines[2].starts_with("❯ ◯ Explore"));
-    assert!(lines[1].ends_with("Enter to view · x to stop · ctrl+x ctrl+k to stop all agents"));
+    assert!(
+        lines[1]
+            .ends_with("Enter to view · x to stop · ctrl+x ctrl+k to stop all background tasks")
+    );
     d.event(key(KeyCode::Char('q')));
     assert!(d.state.draft_is_empty(), "the list swallows other keys");
     d.event(key(KeyCode::Esc));

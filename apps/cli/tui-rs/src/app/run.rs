@@ -50,6 +50,7 @@ pub struct RunOptions {
     pub cli_permissions: super::settings::CliPermissions,
     pub add_dirs: Vec<String>,
     pub newline: Option<crate::term::newline::Newline>,
+    pub first_choice_allowed: bool,
 }
 
 enum Incoming {
@@ -452,6 +453,13 @@ pub fn prepare_state<K: Kernel>(
     )) {
         let v: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
         state.slash_rows = super::login::menu_rows(&v);
+        if super::metask::first_choice_due(state.info.model_choice_pending, &v)
+            && options.first_choice_allowed
+        {
+            let fx = super::metask::open_first_choice(&mut state);
+            let mut ignored = Pending::default();
+            apply_all(&mut state, fx, kernel, &mut ignored);
+        }
     }
     let home = crate::kernel::home_dir();
     if let Some(request) = super::skills::catalog_request(
@@ -838,13 +846,20 @@ pub fn finish_terminal_job<K: Kernel>(
     kernel: &mut K,
     pending: &mut Pending,
 ) {
+    let editor_ran = !matches!(
+        event,
+        Some(Event::Edited {
+            outcome: super::terminal::EditOutcome::NoEditor,
+            ..
+        })
+    );
     if let Some(event) = event {
         let fx = dispatch(state, event, Instant::now());
         apply_all(state, fx, kernel, pending);
     }
     pending.dirty = true;
     pending.urgent = true;
-    if job_needs_clear(job) {
+    if job_needs_clear(job) && editor_ran {
         pending.clear = true;
     }
 }
@@ -992,7 +1007,7 @@ fn apply<K: Kernel>(
         }
         Effect::RefreshOffers => return Some(Event::OffersAsked(kernel.refresh_offers())),
         Effect::KillBackground => {
-            return Some(Event::BackgroundKilled(kernel.kill_background_shells()));
+            return Some(Event::BackgroundKilled(kernel.kill_background_jobs()));
         }
         Effect::KernelAdvance => {
             kernel.debug_advance();

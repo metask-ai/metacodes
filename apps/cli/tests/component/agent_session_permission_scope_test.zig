@@ -13,6 +13,7 @@
 const std = @import("std");
 const pfs = @import("platform").fs;
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 
 /// Answers every permission prompt with "allow always" and counts them.
@@ -107,7 +108,7 @@ test "L2 App answers allow_always into the project settings file its loader read
     try std.testing.expect(config.parse_error == null);
     var io_rt = @import("platform").signal.threadedIo(allocator, .{});
     defer io_rt.deinit();
-    const app = try cc.app_module.App.init(allocator, io_rt.io(), config, "test-key");
+    const app = try App.init(allocator, io_rt.io(), config, "test-key");
     defer app.deinit();
 
     // The App opted in; point its project at the scratch directory instead of

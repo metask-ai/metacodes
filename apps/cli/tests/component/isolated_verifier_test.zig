@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const startup = @import("metacodes-runner").startup;
 const core = @import("test_core");
 
 const iv = core.isolated_verifier;
@@ -22,7 +23,7 @@ test "L2 isolated verifier flags: a pinned check is required, the model needs a 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const resolve = cc.resolveVerifier;
+    const resolve = startup.resolveVerifier;
     for ([_][]const [*:0]const u8{
         &.{ "metacodes", "--verifier" },
         &.{ "metacodes", "--verifier-observe" },

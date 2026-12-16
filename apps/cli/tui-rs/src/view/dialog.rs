@@ -394,7 +394,7 @@ pub fn ask_lines(d: &AskDialog, cols: u16, unicode: bool) -> Vec<Line<'static>> 
     }
     out.push(Line::styled("─".repeat(sep_w), dim));
     let hint = if has_preview && st.editing_note {
-        "ctrl+g to edit in Vim · Esc to cancel"
+        "ctrl+g to edit in $EDITOR · Esc to cancel"
     } else if d.on_other() {
         "Type your answer · Enter to submit · Esc to cancel"
     } else if has_preview {

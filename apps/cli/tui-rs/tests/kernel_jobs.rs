@@ -43,8 +43,50 @@ fn killing_background_tasks_stops_the_running_shell_jobs_and_counts_them() {
         let mut kernel = RealKernel::start(cfg, sink).expect("start");
         kernel.run_input("start it").expect("run");
         inbox.wait_for(|m| matches!(m, metacodes_tui::kernel::KernelMsg::RunEnded(_)));
-        assert_eq!(kernel.kill_background_shells(), Ok(1));
-        assert_eq!(kernel.kill_background_shells(), Ok(0));
+        assert_eq!(kernel.kill_background_jobs(), Ok(1));
+        assert_eq!(kernel.kill_background_jobs(), Ok(0));
+    });
+}
+
+#[test]
+fn killing_background_tasks_stops_the_shell_and_the_agent_and_counts_both() {
+    kernel_support::run_on_big_stack(|| {
+        let sandbox = kernel_support::sandbox();
+        let held = std::time::Duration::from_secs(6);
+        let provider = MockProvider::start(vec![
+            Step::Tool(
+                "Bash".into(),
+                serde_json::json!({"command": "sleep 30", "run_in_background": true}),
+            ),
+            Step::Tool(
+                "Agent".into(),
+                serde_json::json!({"description": "wait", "prompt": "wait", "run_in_background": true}),
+            ),
+            Step::After(held, Box::new(Step::Text("main done".into()))),
+            Step::After(held, Box::new(Step::Text("agent done".into()))),
+        ]);
+        let (sink, _inbox) = kernel_support::channel_sink();
+        let mut cfg = kernel_support::config(&sandbox, &provider);
+        cfg.permission_mode = "bypassPermissions".into();
+        cfg.cli_session();
+        let mut kernel = RealKernel::start(cfg, sink).expect("start");
+        kernel.run_input("start both").expect("run");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while provider.bodies().len() < 3 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{:#?}",
+                provider.bodies()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert_eq!(kernel.kill_background_jobs(), Ok(2));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while kernel.kill_background_jobs() != Ok(0) {
+            assert!(std::time::Instant::now() < deadline, "jobs still running");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
     });
 }
 

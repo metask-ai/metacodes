@@ -43,7 +43,7 @@ const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
 const testing = std.testing;
-const App = cc.app_module.App;
+const App = @import("metacodes-runner").app_root.App;
 
 const METASK_KEY = "sk-metask-login-key";
 const RELAY_KEY = "sk-relay-env-key";
@@ -1576,13 +1576,13 @@ test "metacodes login --provider metask without a terminal revokes the session i
     // Two sign-ins at the site (and gateway): each a device code and a token
     // response (filled in once the port is known), then the revocation, the
     // second one refused.
-    var replies = [_][]const u8{ DEVICE_GRANT, "", "", DEVICE_GRANT, "", "{\"error\":\"server_error\"}" };
+    var replies = [_][]const u8{ DEVICE_GRANT, "", GATEWAY_MODELS, "", "", DEVICE_GRANT, "", GATEWAY_MODELS, "", "{\"error\":\"server_error\"}" };
     const ok = "HTTP/1.1 200 OK";
-    var site = try harness.MockServer.startHttpCassette(&replies, &.{ ok, ok, ok, ok, ok, "HTTP/1.1 500 Internal Server Error" });
+    var site = try harness.MockServer.startHttpCassette(&replies, &.{ ok, ok, ok, ok, ok, ok, ok, ok, ok, "HTTP/1.1 500 Internal Server Error" });
     defer site.stop();
     const origin = try originOf(a, site);
     replies[1] = try case.tokenJson(origin, NEW_SESSION_TOKEN);
-    replies[4] = try case.tokenJson(origin, THIRD_SESSION_TOKEN);
+    replies[6] = try case.tokenJson(origin, THIRD_SESSION_TOKEN);
     try case.storeSession(origin, SESSION_TOKEN);
     const site_env = try std.fmt.allocPrint(a, "METASK_SITE_URL={s}", .{origin});
     const secrets = [_][]const u8{ SESSION_TOKEN, NEW_SESSION_TOKEN, THIRD_SESSION_TOKEN, "mrt-" };
@@ -1592,9 +1592,9 @@ test "metacodes login --provider metask without a terminal revokes the session i
     try testing.expectEqual(@as(i32, 0), out.exit_code);
     try expectContains(out.stderr, "Stored Metask OAuth session. No secret was printed.\nMetask revoked the previous sign-in.\n");
     try testing.expectEqualStrings("mrt-" ++ NEW_SESSION_TOKEN, try storedRefreshToken(&case));
-    try testing.expectEqual(@as(usize, 3), site.requestCount());
+    try testing.expectEqual(@as(usize, 5), site.requestCount());
     try testing.expect(std.mem.startsWith(u8, requestLine(site.requestAt(1).?), "POST /api/oauth/token "));
-    try expectRevocationOf(site, 2, SESSION_TOKEN);
+    try expectRevocationOf(site, 4, SESSION_TOKEN);
     for (secrets) |secret| try expectAbsent(out.stderr, secret);
 
     // Refused: the sign-in is stored all the same, and the run says what
@@ -1604,8 +1604,8 @@ test "metacodes login --provider metask without a terminal revokes the session i
     try testing.expectEqual(@as(i32, 0), refused.exit_code);
     try expectContains(refused.stderr, "warning: Metask could not revoke the previous sign-in; it stays valid there until it expires.\n");
     try testing.expectEqualStrings("mrt-" ++ THIRD_SESSION_TOKEN, try storedRefreshToken(&case));
-    try testing.expectEqual(@as(usize, 6), site.requestCount());
-    try expectRevocationOf(site, 5, NEW_SESSION_TOKEN);
+    try testing.expectEqual(@as(usize, 10), site.requestCount());
+    try expectRevocationOf(site, 9, NEW_SESSION_TOKEN);
     for (secrets) |secret| try expectAbsent(refused.stderr, secret);
 }
 
@@ -1616,8 +1616,8 @@ test "metacodes login without a terminal keeps a stored Metask sign-in, also wit
     const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
     try case.enter();
     const a = case.arena();
-    var replies = [_][]const u8{ DEVICE_GRANT, "", "" };
-    var site = try harness.MockServer.startHttpCassette(&replies, &.{ "HTTP/1.1 200 OK", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK" });
+    var replies = [_][]const u8{ DEVICE_GRANT, "", GATEWAY_MODELS, "", "" };
+    var site = try harness.MockServer.startHttpCassette(&replies, &.{ "HTTP/1.1 200 OK", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK" });
     defer site.stop();
     const origin = try originOf(a, site);
     replies[1] = try case.tokenJson(origin, NEW_SESSION_TOKEN);
@@ -1657,10 +1657,10 @@ test "metacodes login without a terminal keeps a stored Metask sign-in, also wit
     try testing.expectEqual(@as(i32, 0), again.exit_code);
     try expectContains(again.stderr, "Stored Metask OAuth session. No secret was printed.\n");
     try expectAbsent(again.stderr, "already stored here");
-    try testing.expectEqual(@as(usize, 3), site.requestCount());
+    try testing.expectEqual(@as(usize, 5), site.requestCount());
     try testing.expect(std.mem.startsWith(u8, requestLine(site.requestAt(0).?), "POST /api/oauth/device"));
     try testing.expect(std.mem.startsWith(u8, requestLine(site.requestAt(1).?), "POST /api/oauth/token "));
-    try expectRevocationOf(site, 2, SESSION_TOKEN);
+    try expectRevocationOf(site, 4, SESSION_TOKEN);
     try testing.expectEqualStrings("mrt-" ++ NEW_SESSION_TOKEN, try storedRefreshToken(&case));
 }
 
@@ -1671,8 +1671,8 @@ test "metacodes login without a terminal and with no stored sign-in still signs 
     const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
     try case.enter();
     const a = case.arena();
-    var replies = [_][]const u8{ DEVICE_GRANT, "" };
-    var site = try harness.MockServer.startHttpCassette(&replies, &.{ "HTTP/1.1 200 OK", "HTTP/1.1 200 OK" });
+    var replies = [_][]const u8{ DEVICE_GRANT, "", GATEWAY_MODELS, "" };
+    var site = try harness.MockServer.startHttpCassette(&replies, &.{ "HTTP/1.1 200 OK", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK" });
     defer site.stop();
     const origin = try originOf(a, site);
     replies[1] = try case.tokenJson(origin, NEW_SESSION_TOKEN);
@@ -1683,7 +1683,7 @@ test "metacodes login without a terminal and with no stored sign-in still signs 
     try testing.expectEqual(@as(i32, 0), out.exit_code);
     try expectContains(out.stderr, "Stored Metask OAuth session. No secret was printed.\n");
     try expectAbsent(out.stderr, "already stored here");
-    try testing.expectEqual(@as(usize, 2), site.requestCount());
+    try testing.expectEqual(@as(usize, 4), site.requestCount());
     try testing.expectEqualStrings("mrt-" ++ NEW_SESSION_TOKEN, try storedRefreshToken(&case));
 }
 
@@ -2537,6 +2537,7 @@ test "-p on a Metask sign-in that cannot be renewed, for want of a connection or
     var gateway = try harness.MockServer.startCassette(&.{GATEWAY_MODELS}, 0);
     defer gateway.stop();
     try storeStaleSession(&case, try originOf(a, gateway), SESSION_TOKEN);
+    try case.write("state/auth.json", "{\"selected_model\":\"glm-5\"}");
     const stops = "error: the Metask sign-in could not be renewed: Metask cannot be reached or did not answer. Check the connection and start again, or pass --provider/--model to use another provider.\n";
 
     var out = try runCli(&case, cli, &.{}, &.{ "-p", "hi" });
@@ -2651,4 +2652,82 @@ test "two processes on one Metask sign-in refresh one after the other: its refre
     try testing.expectEqualStrings("Bearer " ++ NEW_SESSION_TOKEN, headerValue(site.requestAt(2).?, "authorization").?);
     try testing.expectEqualStrings("Bearer " ++ SESSION_TOKEN, headerValue(site.requestAt(3).?, "authorization").?);
     try testing.expectEqualStrings("Bearer " ++ NEW_SESSION_TOKEN, headerValue(site.requestAt(4).?, "authorization").?);
+}
+
+fn runnerPath(case: *Case) !?[]const u8 {
+    if (builtin.os.tag == .windows) return null;
+    const raw_runner = std.c.getenv("METACODES_TEST_RUNNER_BIN") orelse return null;
+    return try std.Io.Dir.cwd().realPathFileAlloc(testing.io, std.mem.span(raw_runner), case.arena());
+}
+
+const NO_MODEL_STOPS = "error: This headless run has no chosen model for the Metask sign-in: start with --model <id>, or open metacodes once in a terminal to choose a default model.\n";
+
+test "-p and metacodes-runner on a Metask sign-in with no model chosen stop before any request and say how to choose one" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    const runner = (try runnerPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{GATEWAY_MODELS}, 0);
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway), SESSION_TOKEN);
+
+    for ([_][]const u8{ cli, runner }) |bin| {
+        const out = try runCli(&case, bin, &.{}, &.{ "-p", "hi" });
+        errdefer std.debug.print("{s}: exit {d}; stderr:\n{s}\n", .{ bin, out.exit_code, out.stderr });
+        try testing.expectEqual(@as(i32, 2), out.exit_code);
+        try expectContains(out.stderr, NO_MODEL_STOPS);
+        try expectAbsent(out.stderr, SESSION_TOKEN);
+    }
+    try testing.expectEqual(@as(usize, 0), gateway.requestCount());
+}
+
+test "-p with --model on a Metask sign-in with no model chosen runs on that model" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const a = case.arena();
+    var gateway = try harness.MockServer.startCassette(&.{ANTHROPIC_SSE}, 0);
+    defer gateway.stop();
+    try case.storeSession(try originOf(a, gateway), SESSION_TOKEN);
+
+    const out = try runCli(&case, cli, &.{}, &.{ "-p", "hi", "--model", "glm-5" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try expectAbsent(out.stderr, "No model was chosen");
+    const turn = gateway.lastRequest() orelse return error.NoRequestCaptured;
+    try testing.expect(std.mem.startsWith(u8, requestLine(turn), "POST /v1/messages "));
+    try testing.expectEqualStrings("\"glm-5\"", turn.jsonField("model").?);
+}
+
+test "metacodes login --provider metask --no-browser stores the sign-in and names the model step, with no model prompt" {
+    var case: Case = undefined;
+    try case.init();
+    defer case.deinit();
+    const cli = (try cliPath(&case)) orelse return error.SkipZigTest;
+    try case.enter();
+    const a = case.arena();
+    var replies = [_][]const u8{ DEVICE_GRANT, "", GATEWAY_MODELS, "" };
+    var site = try harness.MockServer.startHttpCassette(&replies, &.{ "HTTP/1.1 200 OK", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK", "HTTP/1.1 200 OK" });
+    defer site.stop();
+    const origin = try originOf(a, site);
+    replies[1] = try case.tokenJson(origin, NEW_SESSION_TOKEN);
+    const site_env = try std.fmt.allocPrint(a, "METASK_SITE_URL={s}", .{origin});
+
+    const out = try runCli(&case, cli, &.{site_env}, &.{ "login", "--provider", "metask", "--no-browser" });
+    errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
+    try testing.expectEqual(@as(i32, 0), out.exit_code);
+    try expectContains(out.stderr, "Stored Metask OAuth session. No secret was printed.\n");
+    try expectContains(out.stderr, "open metacodes once in a terminal to choose a default model.\n");
+    try expectAbsent(out.stderr, "Select model");
+    try expectAbsent(out.stderr, "choose one with /model");
+    try testing.expect(std.mem.indexOf(u8, try storedAuthJson(&case), "selected_model") == null);
+}
+
+fn storedAuthJson(case: *Case) ![]const u8 {
+    return case.tmp.dir.readFileAlloc(testing.io, "state/auth.json", case.arena(), .limited(1 << 20)) catch "";
 }

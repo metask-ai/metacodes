@@ -17,6 +17,10 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const app_mod = @import("metacodes-runner").app_root;
+const startup = @import("metacodes-runner").startup;
+const routing = @import("metacodes-runner").routing;
+const configuration = @import("metacodes-runner").configuration;
 const state_env = @import("metacodes-runner").app.state_env;
 const core = @import("test_core");
 const pfs = @import("platform").fs;
@@ -117,19 +121,19 @@ test "L2: only a non-Metask profile leaves the historical credential path" {
     // declared material. Getting this predicate wrong is what let a Metask
     // token authenticate a Z.AI route.
     // Naming no provider keeps the historical path.
-    try std.testing.expect(cc.selectedProfileIsMetask(.{}));
+    try std.testing.expect(configuration.selectedProfileIsMetask(.{}));
 
     // The decision reads the id route resolution already recorded, not a second
     // lookup of the user's alias. An alias resolves to its canonical id first.
-    try std.testing.expect(cc.selectedProfileIsMetask(.{
+    try std.testing.expect(configuration.selectedProfileIsMetask(.{
         .provider_profile = "anthropic",
         .resolved_provider_id = "metask",
     }));
-    try std.testing.expect(!cc.selectedProfileIsMetask(.{
+    try std.testing.expect(!configuration.selectedProfileIsMetask(.{
         .provider_profile = "glm-coding-plan",
         .resolved_provider_id = "zai-coding-plan",
     }));
-    try std.testing.expect(!cc.selectedProfileIsMetask(.{
+    try std.testing.expect(!configuration.selectedProfileIsMetask(.{
         .provider_profile = "openai",
         .resolved_provider_id = "openai",
     }));
@@ -137,22 +141,22 @@ test "L2: only a non-Metask profile leaves the historical credential path" {
     // Fail closed: a named provider with no recorded id must not re-enter the
     // Metask credential path. That fallback is exactly how a Metask token
     // reached a Z.AI route before this scoping existed.
-    try std.testing.expect(!cc.selectedProfileIsMetask(.{ .provider_profile = "zai-coding-plan" }));
+    try std.testing.expect(!configuration.selectedProfileIsMetask(.{ .provider_profile = "zai-coding-plan" }));
 }
 
 test "L2: provider-scoped startup resolution accepts --api-key and fails closed otherwise" {
     const a = std.testing.allocator;
-    const with_key = try cc.resolveProviderScopedSecret(
+    const with_key = (try startup.resolveProviderScopedCredential(
         a,
         .{ .provider_profile = "zai-coding-plan", .api_key = "cli-plan-key" },
         "zai-coding-plan",
-    );
+    )).secret;
     defer a.free(with_key);
     try std.testing.expectEqualStrings("cli-plan-key", with_key);
 
     // An unknown profile name is an error, not a silent `null` that would let
     // the caller fall back to the Metask path.
-    try std.testing.expectError(error.UnknownProviderProfile, cc.resolveProviderScopedSecret(
+    try std.testing.expectError(error.UnknownProviderProfile, startup.resolveProviderScopedCredential(
         a,
         .{ .provider_profile = "not-a-vendor" },
         "not-a-vendor",
@@ -164,15 +168,15 @@ test "L2: provider-scoped startup resolution accepts --api-key and fails closed 
     // constructed. A Metask fallback would produce neither outcome. Written
     // this way so the assertion does not depend on the developer's shell.
     if (std.c.getenv("OPENAI_API_KEY")) |raw| {
-        const from_env = try cc.resolveProviderScopedSecret(
+        const from_env = (try startup.resolveProviderScopedCredential(
             a,
             .{ .provider_profile = "openai" },
             "openai",
-        );
+        )).secret;
         defer a.free(from_env);
         try std.testing.expectEqualStrings(std.mem.span(raw), from_env);
     } else {
-        try std.testing.expectError(error.MissingCredentials, cc.resolveProviderScopedSecret(
+        try std.testing.expectError(error.MissingCredentials, startup.resolveProviderScopedCredential(
             a,
             .{ .provider_profile = "openai" },
             "openai",
@@ -225,7 +229,7 @@ test "L2: a globally committed selection routes the next process, model inferenc
 
     // A fresh process: nothing on the command line names a provider.
     var config = core.types_mod.Config{};
-    try std.testing.expect(cc.applyPersistedGlobalSelection(&config, a));
+    try std.testing.expect(startup.applyStoredDefault(&config, a, null));
     defer {
         if (config.selected_offer_id) |value| a.free(value);
         if (config.resolved_provider_id) |value| a.free(value);
@@ -244,9 +248,9 @@ test "L2: a globally committed selection routes the next process, model inferenc
     // Credential scope has to follow the restored route, or the session would
     // re-enter the Metask credential path for a Z.AI endpoint.
     try std.testing.expectEqualStrings("zai-coding-plan", config.provider_profile.?);
-    try std.testing.expect(!cc.selectedProfileIsMetask(config));
+    try std.testing.expect(!configuration.selectedProfileIsMetask(config));
     // Model-name inference would have said `anthropic` for "glm-5.3".
-    try std.testing.expect(cc.inferProviderKind(config.model) != config.provider_kind);
+    try std.testing.expect(routing.inferProviderKind(config.model) != config.provider_kind);
 }
 
 const picker_mod = @import("cc").repl_model_picker;
@@ -259,7 +263,7 @@ fn seedPicker(
     var page: std.ArrayList(core.provider_control_plane.OfferSummary) = .empty;
     defer page.deinit(a);
     const listed = try kernel.modelList(.{}, .{}, a, &page);
-    const snapshot = try cc.app_module.ModelRoutes.snapshotOf(a, &.{ .listed = listed, .current = kernel.currentOfferId() });
+    const snapshot = try app_mod.ModelRoutes.snapshotOf(a, &.{ .listed = listed, .current = kernel.currentOfferId() });
     picker.publish(snapshot, false);
 }
 
@@ -315,7 +319,7 @@ test "L2: a picker-driven selection reaches the endpoint, path, and wire model i
     const outcome = picker.onKey(.enter);
     try std.testing.expect(outcome == .commit);
 
-    const commit = try cc.app_module.ModelRoutes.selection(outcome.commit);
+    const commit = try app_mod.ModelRoutes.selection(outcome.commit);
     var candidate_selection = core.provider_selection.RuntimeSelection.pinned(
         commit.offer_id,
         commit.offer_revision,
@@ -594,7 +598,7 @@ test "L2: a configured pool entry's account label outlives the read that produce
     var document = try store.load();
     defer document.deinit();
     var buffer: [core.provider_config_doc.MAX_POOL_CREDENTIALS]core.provider_credential.PoolEntry = undefined;
-    const pool = cc.app_module.App.credentialPoolFrom(&document, Slug.lit("openai"), &buffer, core.provider_credential.EnvLookup.empty());
+    const pool = app_mod.App.credentialPoolFrom(&document, Slug.lit("openai"), &buffer, core.provider_credential.EnvLookup.empty());
     try std.testing.expectEqual(@as(usize, 1), pool.len);
 
     // Everything the entry borrows must still read correctly while the document
@@ -633,15 +637,15 @@ test "L2: a pool credential's variable is read from the state root's .env when t
 
     unsetEnvZ("METACODES_POOL_FILE_KEY");
     var buffer: [core.provider_config_doc.MAX_POOL_CREDENTIALS]core.provider_credential.PoolEntry = undefined;
-    const from_file = cc.app_module.App.credentialPoolFrom(&document, Slug.lit("openai"), &buffer, layer.lookup());
+    const from_file = app_mod.App.credentialPoolFrom(&document, Slug.lit("openai"), &buffer, layer.lookup());
     try std.testing.expectEqual(@as(usize, 1), from_file.len);
     try std.testing.expectEqualStrings("sk-pool-from-file", from_file[0].secret);
     // Without the layer the member has no secret and is left out.
-    try std.testing.expectEqual(@as(usize, 0), cc.app_module.App.credentialPoolFrom(&document, Slug.lit("openai"), &buffer, core.provider_credential.EnvLookup.empty()).len);
+    try std.testing.expectEqual(@as(usize, 0), app_mod.App.credentialPoolFrom(&document, Slug.lit("openai"), &buffer, core.provider_credential.EnvLookup.empty()).len);
 
     setEnvZ("METACODES_POOL_FILE_KEY", "sk-pool-from-env");
     defer unsetEnvZ("METACODES_POOL_FILE_KEY");
-    const from_env = cc.app_module.App.credentialPoolFrom(&document, Slug.lit("openai"), &buffer, layer.lookup());
+    const from_env = app_mod.App.credentialPoolFrom(&document, Slug.lit("openai"), &buffer, layer.lookup());
     try std.testing.expectEqualStrings("sk-pool-from-env", from_env[0].secret);
 }
 
@@ -665,7 +669,7 @@ test "L2 (#488): a provider's setup names the variable its key is read from, and
         \\  "env_aliases":[{"name":"KEYONLY_OTHER","kind":"api_key","canonical":false},{"name":"KEYONLY_TOKEN","kind":"api_key","canonical":true}]
         \\}}}
     );
-    const App = cc.app_module.App;
+    const App = app_mod.App;
     const cases = [_]struct { id: []const u8, variable: ?[]const u8, sign_in: bool }{
         .{ .id = "metask", .variable = "METASK_API_KEY", .sign_in = true },
         // The canonical alias, wherever it is declared.

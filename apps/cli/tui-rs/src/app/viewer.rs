@@ -19,8 +19,7 @@ use crate::transcript::hanging;
 use crate::transcript::tool_card;
 use crate::view::theme;
 
-pub const FOOTER: &str =
-    "  Showing detailed transcript · ctrl+x ctrl+o to toggle · ↑↓ scroll · q quit";
+pub const FOOTER: &str = "  Showing detailed transcript · ↑↓ scroll · q / Esc to close";
 pub const FOOTER_ROWS: usize = 2;
 pub const REOPEN_DEBOUNCE: Duration = Duration::from_millis(120);
 
@@ -214,7 +213,7 @@ impl Viewer {
         let top = self.top(width, height);
         let next = match key.code {
             KeyCode::Esc | KeyCode::Char('q') if !ctrl => return Step::Done,
-            KeyCode::Char('c') | KeyCode::Char('o') if ctrl => return Step::Done,
+            KeyCode::Char('c') if ctrl => return Step::Done,
             KeyCode::Up | KeyCode::Char('k') => top.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Char(' ') => (top + 1).min(max),
             KeyCode::PageUp => top.saturating_sub(view),

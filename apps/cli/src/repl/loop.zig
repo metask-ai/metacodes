@@ -12,7 +12,6 @@ const pfs = @import("platform").fs;
 const platform_sync = @import("platform").sync;
 const platform_term = @import("platform").terminal;
 const posix = std.posix;
-const app_mod = @import("metacodes-runner").app_root;
 const side_query = @import("side_query.zig");
 const permission_rules = @import("../permission_rules.zig");
 const skill_catalog = @import("../skill_catalog.zig");
@@ -129,8 +128,8 @@ pub const Terminal = struct {
         stopSplash(of(ctx).splash);
     }
 
-    pub fn interact(ctx: *anyopaque, app: *app_mod.App, gpa: std.mem.Allocator, resumed: ?session_host.ResumedConversation) !void {
-        try run(app, gpa, .{ .resumed = resumed, .splash = of(ctx).splash });
+    pub fn interact(ctx: *anyopaque, terminal: session_host.Terminal, gpa: std.mem.Allocator, resumed: ?session_host.ResumedConversation) !void {
+        try run(terminal, gpa, .{ .resumed = resumed, .splash = of(ctx).splash });
     }
 };
 
@@ -190,7 +189,7 @@ fn logSplash(outcome: splash_player.Outcome, plan: splash_player.Plan, mode: @im
     @import("metacodes-base").util.log.debug("splash", "{s} ({d}x{d}, {s})", .{ @tagName(outcome), plan.layout.cols, plan.layout.rows, @tagName(mode) });
 }
 
-pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !void {
+pub fn run(terminal: session_host.Terminal, allocator: std.mem.Allocator, startup: Startup) !void {
     // A splash still playing ends before an error below is printed.
     var splash = startup.splash;
     errdefer stopSplash(splash);
@@ -204,32 +203,32 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     if (startup.resumed == null and platform_term.isatty(1)) suggestion_git.start();
     defer suggestion_git.finish();
 
+    const interaction = terminal.interaction;
+    const state_root = interaction.settings(interaction.ctx).state_root;
     var model_line: [256]u8 = undefined;
     switch (splash) {
         .playing => |bg| endSplash(bg, .wait),
-        .not_started => if (platform_term.isatty(1)) playStartupSplash(app.stateRoot(), allocator),
+        .not_started => if (platform_term.isatty(1)) playStartupSplash(state_root, allocator),
         .off => {},
     }
-    const product = app.sessionHost();
-    const interaction = app.sessionInteraction();
+    const product = terminal.session;
     printStartupBanner(interaction.banner(interaction.ctx, &model_line));
     splash = .off; // ended (and freed) by the banner
-    if (app.startup_alert) |alert| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.danger, alert, session_theme.theme.reset });
+    if (terminal.startup_alert) |alert| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.danger, alert, session_theme.theme.reset });
     // A stored default passed over for want of a credential (#485): once.
-    if (app.startup_notice) |notice| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.warn, notice, session_theme.theme.reset });
-    const panes = DialogHost{ .allocator = app.allocator, .terminate_requested = interaction.terminate_requested };
+    if (terminal.startup_notice) |notice| cmd_output.print("{s}{s}{s}\n\n", .{ session_theme.theme.warn, notice, session_theme.theme.reset });
+    const panes = DialogHost{ .allocator = allocator, .terminate_requested = interaction.terminate_requested };
     printFirstStartNotice(&interaction, allocator);
 
     printStartupSuggestion(&suggestion_git);
 
     // U11(issue #3):config/会话 mutation 统一走 SessionService(web/daemon 同一命令面);
-    // 渲染仍留 TUI。借 *App、不持 backend,方法只在本(driver)线程调。
-    var svc = session_service.SessionService.init(app.sessionCommands());
+    var svc = session_service.SessionService.init(terminal.commands);
     var history = history_mod.History.init(allocator);
     defer history.deinit();
 
     // 历史文件路径：<state root>/history
-    const hist_path = try historyPath(allocator, app.stateRoot());
+    const hist_path = try historyPath(allocator, state_root);
     defer allocator.free(hist_path);
     history.loadFromFile(hist_path) catch {};
     defer history.saveToFile(hist_path) catch {};
@@ -261,7 +260,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
     // 终端 tab 标题反映 session 状态(idle/working/需要输入)。仅 tty;退出时还原原标题。
     if (tty) terminal_title.save();
     defer if (tty) terminal_title.restore();
-    if (tty) terminal_title.setPhase(app.cwd_abs, .idle);
+    if (tty) terminal_title.setPhase(interaction.settings(interaction.ctx).cwd, .idle);
 
     // 待发送队列:生成期用户按回车提交的消息进此队列;本轮 LLM 结束后,主循环从队首
     // 逐条取出作为后续 input 续发,直到队空(对齐 Claude Code commandQueue)。
@@ -280,9 +279,9 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
 
     const kernel = kernel_runtime.started() orelse return error.RuntimeNotStarted;
     const skills_host = interaction.skills;
-    const graph = app.kgCommands();
+    const graph = terminal.graph;
     const initial = product.launch(product.ctx);
-    var abi_start = try startAbi(product, interaction, app.sessionUpdates(), initial, allocator);
+    var abi_start = try startAbi(product, interaction, terminal.updates, initial, allocator);
     defer abi_start.deinit(allocator);
     const first_id: AbiSessionId = if (startup.resumed != null) .{ .saved = product.id.asSlice() } else .{ .new = product.id.asSlice() };
     const first_route = session_open.route(initial.route) catch {
@@ -328,7 +327,6 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         .mcp = &mcp_client,
     };
     const turn_host: TurnHost = .{
-        .app = app,
         .frontend = &frontend,
         .mcp = &mcp_client,
         .route_notice = &route_notice,
@@ -438,7 +436,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
             if (trimmed[0] == '/') {
                 feedback_flow.cancel();
             } else {
-                feedback_flow.answer(feedbackContext(app), trimmed);
+                feedback_flow.answer(feedbackContext(&turn_host), trimmed);
                 continue;
             }
         }
@@ -527,18 +525,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .tools => {
-                    // Servers that have all reported are registered first, so their tools are listed.
-                    if (app.startupSettled()) app.publishMcpServers() catch |err| {
-                        cmd_output.print("{s}MCP tools could not be registered: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
-                    };
-                    var builtin_tools = app.builtinTools();
-                    while (builtin_tools.next()) |t| {
-                        cmd_output.print("  \x1b[32m{s}\x1b[0m - {s}\n", .{ t.name, t.description });
-                    }
-                    // 动态工具（Skill / MCP）
-                    for (app.dyn_registry.entries.items) |e| {
-                        cmd_output.print("  \x1b[36m{s}\x1b[0m - {s}\n", .{ e.name, e.description });
-                    }
+                    const tools = interaction.local_tools;
+                    tools.list(tools.ctx, printTool);
                     if (mcp_client.progress(allocator)) |progress_now| if (progress_now.connecting()) {
                         cmd_output.print("  \x1b[2m(MCP tools load with your first message: {d} of {d} servers still connecting; see /mcp)\x1b[0m\n", .{ progress_now.total - progress_now.settled, progress_now.total });
                     };
@@ -558,7 +546,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     };
                     var arena = std.heap.ArenaAllocator.init(allocator);
                     defer arena.deinit();
-                    const report = app.configReport(arena.allocator(), section) catch {
+                    const report = interaction.config_report(interaction.ctx, arena.allocator(), section) catch {
                         reportError();
                         continue;
                     };
@@ -641,7 +629,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .feedback => {
-                    feedback_flow.startSuggestion(feedbackContext(app), command.args);
+                    feedback_flow.startSuggestion(feedbackContext(&turn_host), command.args);
                     continue;
                 },
                 .bug => {
@@ -656,7 +644,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                         \\Usage:       {d} input, {d} output, {d} cache read, {d} cache write
                         \\Model:       {s}
                         \\
-                    , .{ u.costUsd(session.model), u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens, app.displayModel() });
+                    , .{ u.costUsd(session.model), u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens, interaction.model_labels(interaction.ctx).model });
                     continue;
                 },
                 // issue #16:`/models` 选的是**凭证**(账号 API key),不是路由。路由选择归
@@ -742,7 +730,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .doctor => {
-                    handleDoctor(app.doctorReport(), allocator);
+                    handleDoctor(interaction.doctor_report(interaction.ctx), allocator);
                     continue;
                 },
                 .config => {
@@ -768,9 +756,9 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .teamwork => {
-                    teamwork_session.handle(&frontend, app.config.preview.features(), .{
-                        .state_root = app.stateRoot(),
-                        .abort = &app.abort,
+                    teamwork_session.handle(&frontend, skills_host.teamwork_enabled(skills_host.ctx), .{
+                        .state_root = state_root,
+                        .abort = product.abort,
                         .reader = teamwork_reader.reader(),
                     }, command.args);
                     continue;
@@ -795,11 +783,11 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .theme => {
-                    handleTheme(app, command.args);
+                    handleTheme(&svc, command.args);
                     continue;
                 },
                 .@"terminal-setup" => {
-                    handleTerminalSetup(app, allocator, command.args);
+                    handleTerminalSetup(allocator, terminal.io, state_root, command.args);
                     continue;
                 },
                 .@"add-dir" => {
@@ -817,7 +805,7 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
                     continue;
                 },
                 .memory => {
-                    try handleMemory(app, allocator, command.args);
+                    try handleMemory(&interaction, allocator, command.args);
                     continue;
                 },
                 // /commit 和 /review：把预置 prompt 注入为 user message，走正常 agent_loop 路径
@@ -877,8 +865,8 @@ pub fn run(app: *app_mod.App, allocator: std.mem.Allocator, startup: Startup) !v
         }
         // 粘贴占位符 [Pasted text #N] → 展开成真实内容再喂给模型；history 保留紧凑占位符。
         const expanded = blk: {
-            if (app.stateRoot().len == 0) break :blk null;
-            break :blk paste_mod.expandPlaceholders(allocator, app.stateRoot(), final_input) catch null;
+            if (state_root.len == 0) break :blk null;
+            break :blk paste_mod.expandPlaceholders(allocator, state_root, final_input) catch null;
         };
         defer if (expanded) |e| allocator.free(e);
         try runTurnAbi(&turn_host, .prompt, .{ .text = &.{expanded orelse final_input} });
@@ -1104,7 +1092,6 @@ const AbiMode = struct {
 };
 
 const TurnHost = struct {
-    app: *app_mod.App,
     frontend: *foreground.Frontend,
     mcp: *mcp_status.Client,
     route_notice: *RouteNotice,
@@ -1202,9 +1189,10 @@ const StartupWait = enum {
     local_tools,
 
     fn settled(self: StartupWait, host: *const TurnHost) bool {
+        const tools = host.start.interaction.local_tools;
         return switch (self) {
             .configured_mcp => host.mcp.settled(host.allocator),
-            .local_tools => host.app.startupSettled(),
+            .local_tools => !tools.pending(tools.ctx),
         };
     }
 };
@@ -1224,10 +1212,17 @@ fn waitForStartup(host: *const TurnHost, tb: ?*tui_backend_mod.TuiBackend, targe
     return !abort.isAborted();
 }
 
+fn printTool(event: session_host.LocalTools.Event) void {
+    switch (event) {
+        .registration_failed => |err| cmd_output.print("{s}MCP tools could not be registered: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset }),
+        .builtin => |tool| cmd_output.print("  \x1b[32m{s}\x1b[0m - {s}\n", .{ tool.name, tool.description }),
+        .dynamic => |tool| cmd_output.print("  \x1b[36m{s}\x1b[0m - {s}\n", .{ tool.name, tool.description }),
+    }
+}
+
 fn awaitLocalTools(host: *const TurnHost) !bool {
-    const app = host.app;
-    if (app.toolSurfaceReady()) return true;
-    if (!app.startupSettled()) {
+    const tools = host.start.interaction.local_tools;
+    if (tools.pending(tools.ctx)) {
         cmd_output.flushEcho();
         const region = host.region;
         if (region) |r| r.enterGenerating(host.msg_queue);
@@ -1243,7 +1238,7 @@ fn awaitLocalTools(host: *const TurnHost) !bool {
             return false;
         }
     }
-    try app.publishMcpServers();
+    try tools.prepare(tools.ctx);
     return true;
 }
 
@@ -1277,13 +1272,12 @@ fn publishCredential(host: *const TurnHost, routing: session_inputs.Updates.Rout
     };
 }
 
-fn feedbackContext(app: *app_mod.App) feedback_flow_mod.Context {
+fn feedbackContext(host: *const TurnHost) feedback_flow_mod.Context {
+    const interaction = &host.start.interaction;
     return .{
-        .root = app.stateRoot(),
-        .session = app.session_id,
-        .dir = app.sessionDir(),
-        .model = app.displayModel(),
-        .provider = app.providerLabel(),
+        .root = interaction.settings(interaction.ctx).state_root,
+        .labels = interaction.model_labels(interaction.ctx),
+        .frontend = host.frontend,
     };
 }
 
@@ -1325,14 +1319,14 @@ fn compactAbi(host: *const TurnHost) history_commands.CompactError!history_comma
 const COMPACT_VERB = "Compacting";
 
 fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request) !void {
-    const app = host.app;
+    const interaction = &host.start.interaction;
     const allocator = host.allocator;
-    if (refusedUnbound(&host.start.interaction, host.allocator)) return;
+    if (refusedUnbound(interaction, host.allocator)) return;
     cmd_output.end();
     const gen_region = host.region;
     if (gen_region) |r| r.enterGenerating(host.msg_queue);
     defer if (gen_region) |r| leaveGenerationRegion(r);
-    if (host.tty) terminal_title.setPhase(app.cwd_abs, .working);
+    if (host.tty) terminal_title.setPhase(interaction.settings(interaction.ctx).cwd, .working);
     const gen_raw_orig = if (host.tty) enterTurnRaw(host.stdin_fd, host.unsent_draft) else null;
     defer if (gen_raw_orig) |o| restoreTurnRaw(host.stdin_fd, o, host.unsent_draft);
     var tui_be: ?tui_backend_mod.TuiBackend = if (gen_region) |r| turnBackend(host, r) else null;
@@ -1368,7 +1362,6 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
         return;
     }
 
-    const interaction = &host.start.interaction;
     const turn = interaction.turn(interaction.ctx, host.mode.read());
     var prepared = try abi_run_policy.Prepared.init(allocator, kind, turn.policy, .{
         .journal_available = true,
@@ -1391,7 +1384,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     }) catch |err| {
         if (tui_be) |*tb| tb.stopInput();
         if (gen_region) |r| leaveGenerationRegion(r);
-        if (host.tty) terminal_title.setPhase(app.cwd_abs, .idle);
+        if (host.tty) terminal_title.setPhase(interaction.settings(interaction.ctx).cwd, .idle);
         if (host.tty) finishTurnInput(host.stdin_fd, &tui_be);
         printAbandonedNotice(host);
         cmd_output.print("\x1b[31mError: {s}\x1b[0m\n", .{@errorName(err)});
@@ -1403,7 +1396,7 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
     };
     if (tui_be) |*tb| tb.stopInput();
     if (gen_region) |r| leaveGenerationRegion(r);
-    if (host.tty) terminal_title.setPhase(app.cwd_abs, .idle);
+    if (host.tty) terminal_title.setPhase(interaction.settings(interaction.ctx).cwd, .idle);
     if (host.tty) finishTurnInput(host.stdin_fd, &tui_be);
     host.start.product.abort.reset();
 
@@ -1424,11 +1417,11 @@ fn runTurnAbi(host: *const TurnHost, kind: TurnKind, request: foreground.Request
             var scratch = std.heap.ArenaAllocator.init(allocator);
             defer scratch.deinit();
             const failure = host.frontend.session().lastModelError(scratch.allocator());
-            defer host.feedback.reportModelError(feedbackContext(app), host.frontend.session().session_id, failure);
+            defer host.feedback.reportModelError(feedbackContext(host), failure);
             const advice = if (failure) |known| next_step.Advice.fromFailure(known) else null;
             const line = if (advice) |step| blk: {
                 if (step.reason == .credential_rejected and interaction.auth.on_metask_sign_in(interaction.auth.ctx)) g_metask_sign_in_refused = true;
-                break :blk app.nextStepFor(scratch.allocator(), step, .interactive) catch null;
+                break :blk interaction.next_step(interaction.ctx, scratch.allocator(), step) catch null;
             } else null;
             const next = line orelse "Retry with /retry, or switch models or compact the context first.";
             if (failure) |known| {
@@ -4489,15 +4482,6 @@ fn nextLoopRemainingInput(input_state: LoopGateInput) ?u32 {
     }).nextRemaining();
 }
 
-fn reportEphemeralFailure(app: *app_mod.App, command: []const u8, err: anyerror) void {
-    if (err == error.Aborted) {
-        app.abort.reset();
-        printInterrupted();
-        return;
-    }
-    cmd_output.print("\x1b[31m{s} failed: {s}\x1b[0m\n", .{ command, @errorName(err) });
-}
-
 fn askSideQuery(host: *const TurnHost, query: side_query.Query) void {
     const name = switch (query) {
         .side_question => "/btw",
@@ -4519,8 +4503,12 @@ fn askSideQuery(host: *const TurnHost, query: side_query.Query) void {
         return;
     };
     defer gpa.free(prompt);
-    const answer = host.app.answerSideQuery(gpa, prompt) catch |err| {
-        reportEphemeralFailure(host.app, name, err);
+    const interaction = &host.start.interaction;
+    const answer = interaction.answer_side_query(interaction.ctx, gpa, prompt) catch |err| {
+        if (err == error.Aborted) {
+            host.start.product.abort.reset();
+            printInterrupted();
+        } else cmd_output.print("\x1b[31m{s} failed: {s}\x1b[0m\n", .{ name, @errorName(err) });
         return;
     };
     defer gpa.free(answer);
@@ -4858,7 +4846,7 @@ fn oneLine(buf: []u8, text: []const u8) []const u8 {
 /// 待批准的项目级 server、被禁用的名字与配置问题。失败必须可见——启动期只打 warn 日志
 /// 而默认日志级别看不到,这里是用户唯一的排查入口。
 fn handleMcp(host: *const TurnHost) void {
-    const app = host.app;
+    const interaction = &host.start.interaction;
     var status = host.mcp.read(host.allocator) catch |err| {
         cmd_output.print("{s}MCP status is unavailable: {s}{s}\n", .{ session_theme.theme.danger, @errorName(err), session_theme.theme.reset });
         return;
@@ -4875,7 +4863,7 @@ fn handleMcp(host: *const TurnHost) void {
             \\  ~/.claude.json (Claude Code user/local), <project>/.mcp.json (needs approval)
             \\  ~/.codex/config.toml [mcp_servers.<name>] (Codex)
             \\
-        , .{app.stateRoot()});
+        , .{interaction.settings(interaction.ctx).state_root});
         return;
     }
     const connecting = if (configured.state == .connecting) ", connecting" else "";
@@ -5054,7 +5042,7 @@ fn handlePermissions(gpa: std.mem.Allocator, interaction: *const session_host.In
 }
 
 /// /theme:列当前 / 切预设(dark / light / mono / auto)
-fn handleTheme(app: *app_mod.App, rest: []const u8) void {
+fn handleTheme(svc: *session_service.SessionService, rest: []const u8) void {
     const theme_mod = @import("tui/theme.zig");
     if (rest.len == 0) {
         cmd_output.print("Theme: {s}\n", .{theme_mod.variantName(session_theme.variant)});
@@ -5062,7 +5050,6 @@ fn handleTheme(app: *app_mod.App, rest: []const u8) void {
         return;
     }
     // U11:解析+设置经 SessionService.setTheme(canonical),渲染留此。
-    var svc = session_service.SessionService.init(app.sessionCommands());
     const o = svc.setTheme(rest);
     if (o.kind == .err) {
         cmd_output.print("Unknown theme '{s}'. Available: auto, dark, light, mono\n", .{rest});
@@ -5080,7 +5067,7 @@ fn handleTheme(app: *app_mod.App, rest: []const u8) void {
 /// or say what it would change. The footer hint follows the result: a VS Code
 /// binding takes effect at once; Apple Terminal's waits for a restart, and the
 /// hint says Ctrl+J until then.
-fn handleTerminalSetup(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) void {
+fn handleTerminalSetup(allocator: std.mem.Allocator, io: std.Io, state_root: []const u8, rest: []const u8) void {
     const terminal_setup = @import("../app/terminal_setup/setup.zig");
     const action: terminal_setup.Action = if (rest.len == 0)
         .install
@@ -5102,14 +5089,14 @@ fn handleTerminalSetup(app: *app_mod.App, allocator: std.mem.Allocator, rest: []
     defer out.deinit();
     _ = terminal_setup.run(allocator, .{
         .env = env,
-        .state_root = app.stateRoot(),
+        .state_root = state_root,
         .now_unix = util_time.nowUnix(),
-        .terminal_pid = @import("../app/terminal_setup/apple_terminal.zig").runningTerminalPid(arena_state.allocator(), app.io),
+        .terminal_pid = @import("../app/terminal_setup/apple_terminal.zig").runningTerminalPid(arena_state.allocator(), io),
         .keyboard_protocol = input.shouldEnableKittyKeyboard(),
         .restore_hint = "/terminal-setup restore (or metacodes terminal-setup --restore)",
     }, .{ .action = action }, &out.writer);
     cmd_output.print("{s}", .{out.written()});
-    if (action != .preview) input.recordNewlineKey(terminal_setup.newlineStateHere(allocator, app.stateRoot()).key());
+    if (action != .preview) input.recordNewlineKey(terminal_setup.newlineStateHere(allocator, state_root).key());
 }
 
 /// libc system(3)(0.16 std.c 无绑定):fork + /bin/sh -c + waitpid,stdio 继承父进程。
@@ -5124,35 +5111,30 @@ fn c_system(command: [*:0]const u8) c_int {
 ///   /memory edit <slot>   用 $VISUAL/$EDITOR 打开指定槽位(user|project|local|auto);不存在则创建
 /// 旧的 `/memory add <text>` 写 ~/.metacodes/memory.md 已废弃——那条链从不注入模型(死记忆),
 /// 现对齐 cc:记忆 = CLAUDE.md 链(人写)+ memdir 自动记忆(模型写),都已真正喂给模型。
-fn handleMemory(app: *app_mod.App, allocator: std.mem.Allocator, rest: []const u8) !void {
-    const home = app.homeDir();
-    const cwd = app.cwdAbs();
-
+fn handleMemory(interaction: *const session_host.Interaction, allocator: std.mem.Allocator, rest: []const u8) !void {
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
     if (std.mem.eql(u8, rest, "edit") or std.mem.startsWith(u8, rest, "edit ")) {
-        const slot = std.mem.trim(u8, rest[4..], " \t");
-        return editMemorySlot(app, allocator, home, cwd, slot);
+        const name = std.mem.trim(u8, rest[4..], " \t");
+        const slot = std.meta.stringToEnum(session_host.MemorySlot, name) orelse
+            return cmd_output.print("usage: /memory edit <user|project|local|auto>\n", .{});
+        const path = interaction.memory_path(interaction.ctx, slot, &buffer) catch |err| return switch (err) {
+            error.HomeNotSet => cmd_output.print("HOME not set\n", .{}),
+            error.NoWorkingDirectory => cmd_output.print("no cwd\n", .{}),
+            error.AutoMemoryDisabled => cmd_output.print("auto-memory disabled\n", .{}),
+            error.NoSpaceLeft => {},
+        };
+        return editMemorySlot(allocator, path);
     }
 
-    // 列出槽位
     cmd_output.print("Memory files (edit with: /memory edit <slot>):\n", .{});
-    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-
-    if (home.len > 0) {
-        const up = std.fmt.bufPrint(&pbuf, "{s}/.claude/CLAUDE.md", .{home}) catch "";
-        printMemorySlot("user", up, "your global instructions for all projects");
-    }
-    if (cwd.len > 0) {
-        var b2: [std.fs.max_path_bytes]u8 = undefined;
-        const pp = std.fmt.bufPrint(&b2, "{s}/CLAUDE.md", .{cwd}) catch "";
-        printMemorySlot("project", pp, "project instructions, checked into the repo");
-        var b3: [std.fs.max_path_bytes]u8 = undefined;
-        const lp = std.fmt.bufPrint(&b3, "{s}/CLAUDE.local.md", .{cwd}) catch "";
-        printMemorySlot("local", lp, "private project instructions, gitignored");
-    }
-    if (app.memdir_abs.len > 0) {
-        var b4: [std.fs.max_path_bytes]u8 = undefined;
-        const ap = std.fmt.bufPrint(&b4, "{s}/MEMORY.md", .{app.memdir_abs}) catch "";
-        printMemorySlot("auto", ap, "auto-memory index (model-managed, persists across sessions)");
+    for (std.enums.values(session_host.MemorySlot)) |slot| {
+        const path = interaction.memory_path(interaction.ctx, slot, &buffer) catch continue;
+        printMemorySlot(@tagName(slot), path, switch (slot) {
+            .user => "your global instructions for all projects",
+            .project => "project instructions, checked into the repo",
+            .local => "private project instructions, gitignored",
+            .auto => "auto-memory index (model-managed, persists across sessions)",
+        });
     }
 }
 
@@ -5169,27 +5151,7 @@ fn printMemorySlot(slot: []const u8, path: []const u8, desc: []const u8) void {
     cmd_output.print("  \x1b[36m{s: <8}\x1b[0m{s}{s}\n    \x1b[2m{s}\x1b[0m\n", .{ slot, tag, path, desc });
 }
 
-/// 解析 slot → 路径,mkdir 父目录,$VISUAL/$EDITOR 打开(对齐 cc editFileInEditor)。
-fn editMemorySlot(app: *app_mod.App, allocator: std.mem.Allocator, home: []const u8, cwd: []const u8, slot: []const u8) !void {
-    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
-    const path: []const u8 = blk: {
-        if (std.mem.eql(u8, slot, "user")) {
-            if (home.len == 0) return cmd_output.print("HOME not set\n", .{});
-            break :blk std.fmt.bufPrint(&pbuf, "{s}/.claude/CLAUDE.md", .{home}) catch return;
-        } else if (std.mem.eql(u8, slot, "project")) {
-            if (cwd.len == 0) return cmd_output.print("no cwd\n", .{});
-            break :blk std.fmt.bufPrint(&pbuf, "{s}/CLAUDE.md", .{cwd}) catch return;
-        } else if (std.mem.eql(u8, slot, "local")) {
-            if (cwd.len == 0) return cmd_output.print("no cwd\n", .{});
-            break :blk std.fmt.bufPrint(&pbuf, "{s}/CLAUDE.local.md", .{cwd}) catch return;
-        } else if (std.mem.eql(u8, slot, "auto")) {
-            if (app.memdir_abs.len == 0) return cmd_output.print("auto-memory disabled\n", .{});
-            break :blk std.fmt.bufPrint(&pbuf, "{s}/MEMORY.md", .{app.memdir_abs}) catch return;
-        } else {
-            return cmd_output.print("usage: /memory edit <user|project|local|auto>\n", .{});
-        }
-    };
-
+fn editMemorySlot(allocator: std.mem.Allocator, path: []const u8) !void {
     const editor = std.c.getenv("VISUAL") orelse std.c.getenv("EDITOR") orelse {
         cmd_output.print("$VISUAL/$EDITOR not set. File is at:\n  {s}\n", .{path});
         return;
@@ -5928,61 +5890,8 @@ test "/loop command parser covers user input command surface" {
     try std.testing.expectEqual(@as(std.meta.Tag(LoopCommand), .invalid), std.meta.activeTag(parseLoopCommand("forever")));
 }
 
-test "turn-end handoff preserves text+Enter and gives Esc and Ctrl+C prompt semantics without cancelling agents (#1364)" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+pub fn testTurnEndHandoff(interaction: session_host.Interaction, pty: anytype, comptime DelayedWriter: type) !void {
     const a = std.testing.allocator;
-    const Pty = struct {
-        master: c_int,
-        slave: c_int,
-        done: std.atomic.Value(bool) = .init(false),
-        drainer: ?std.Thread = null,
-
-        extern "c" fn posix_openpt(oflag: std.c.O) c_int;
-        extern "c" fn grantpt(fd: c_int) c_int;
-        extern "c" fn unlockpt(fd: c_int) c_int;
-        extern "c" fn ptsname(fd: c_int) ?[*:0]const u8;
-
-        fn open() !*@This() {
-            const master = posix_openpt(.{ .ACCMODE = .RDWR, .NOCTTY = true });
-            if (master < 0) return error.SkipZigTest;
-            errdefer _ = std.c.close(master);
-            if (grantpt(master) != 0 or unlockpt(master) != 0) return error.SkipZigTest;
-            const name = ptsname(master) orelse return error.SkipZigTest;
-            const slave = pfs.openZ(std.mem.span(name), .{ .ACCMODE = .RDWR, .NOCTTY = true }, 0) catch return error.SkipZigTest;
-            errdefer _ = std.c.close(slave);
-            const self = try std.testing.allocator.create(@This());
-            errdefer std.testing.allocator.destroy(self);
-            self.* = .{ .master = master, .slave = slave };
-            self.drainer = try @import("platform").thread.spawn(.waiter, drainMaster, .{self});
-            return self;
-        }
-
-        fn drainMaster(self: *@This()) void {
-            var buf: [512]u8 = undefined;
-            while (!self.done.load(.acquire)) {
-                var fds = [_]std.c.pollfd{.{ .fd = self.master, .events = std.c.POLL.IN, .revents = 0 }};
-                if (std.c.poll(&fds, 1, 20) <= 0) continue;
-                if (std.c.read(self.master, &buf, buf.len) <= 0) break;
-            }
-        }
-
-        fn write(self: *@This(), bytes: []const u8) !void {
-            try std.testing.expect(pfs.writeAll(self.master, bytes));
-            var tries: usize = 0;
-            while (tries < 50 and platform_term.waitReadable(self.slave, 0) <= 0) : (tries += 1) {
-                util_time.sleepMs(2);
-            }
-        }
-
-        fn close(self: *@This()) void {
-            self.done.store(true, .release);
-            if (self.drainer) |t| t.join();
-            _ = std.c.close(self.slave);
-            _ = std.c.close(self.master);
-            std.testing.allocator.destroy(self);
-        }
-    };
-
     const PanelStub = struct {
         cancelled: std.atomic.Value(bool) = .init(false),
 
@@ -6026,36 +5935,6 @@ test "turn-end handoff preserves text+Enter and gives Esc and Ctrl+C prompt sema
             return null;
         }
     };
-
-    const DelayedWriter = struct {
-        pty: *Pty,
-        delay_ms: u64,
-        bytes: []const u8,
-        second_delay_ms: u64 = 0,
-        second_bytes: []const u8 = "",
-
-        fn run(self: @This()) void {
-            util_time.sleepMs(self.delay_ms);
-            _ = pfs.writeAll(self.pty.master, self.bytes);
-            if (self.second_bytes.len > 0) {
-                util_time.sleepMs(self.second_delay_ms);
-                _ = pfs.writeAll(self.pty.master, self.second_bytes);
-            }
-        }
-    };
-
-    var pty = try Pty.open();
-    defer pty.close();
-
-    if (input.enterRawMode(pty.slave)) |first| input.restoreMode(pty.slave, first);
-
-    var app_arena = std.heap.ArenaAllocator.init(a);
-    defer app_arena.deinit();
-    var io_rt = @import("platform").signal.threadedIo(a, .{});
-    defer io_rt.deinit();
-    const app = try app_mod.App.init(app_arena.allocator(), io_rt.io(), .{ .model = "claude-sonnet-4-20250514" }, "test-key");
-    defer app.deinit();
-    const interaction = app.sessionInteraction();
 
     var sink = std.Io.Writer.Allocating.init(a);
     defer sink.deinit();

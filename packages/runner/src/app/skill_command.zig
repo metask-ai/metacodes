@@ -6,6 +6,7 @@ const commands = @import("metacodes-base").app.skill_commands;
 pub fn bind(app: *App) commands.Session {
     return .{
         .ctx = app,
+        .teamwork_enabled = teamworkEnabled,
         .completions = completions,
         .catalog = catalog,
         .save = save,
@@ -18,6 +19,10 @@ pub fn bind(app: *App) commands.Session {
 
 fn session(ctx: *anyopaque) *App {
     return @ptrCast(@alignCast(ctx));
+}
+
+fn teamworkEnabled(ctx: *anyopaque) bool {
+    return session(ctx).config.preview.features().teamwork;
 }
 
 fn completions(ctx: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}!commands.Completions {
@@ -40,7 +45,7 @@ fn completions(ctx: *anyopaque, arena: std.mem.Allocator) error{OutOfMemory}!com
     return .{
         .skills = rows,
         .show_models = app.hasAccountKeyList(),
-        .show_teamwork = app.config.preview.features().teamwork,
+        .show_teamwork = teamworkEnabled(ctx),
     };
 }
 

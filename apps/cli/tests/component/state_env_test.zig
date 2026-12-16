@@ -39,6 +39,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const app_mod = @import("metacodes-runner").app_root;
 const state_env = @import("metacodes-runner").app.state_env;
 const core = @import("test_core");
 
@@ -661,7 +662,7 @@ test "state .env: doctor lists the names it reads and ignores, never a value (#4
 // ── in process: the App's own reads ─────────────────────────────────────────
 
 const ppaths = @import("platform").paths;
-const App = cc.app_module.App;
+const App = app_mod.App;
 
 /// Sets (or unsets, with null) one variable and puts the old value back.
 const EnvGuard = struct {
@@ -1297,7 +1298,7 @@ test "state .env: keys of two providers and no name leave the TUI without a mode
     try testing.expectEqual(cc.repl_picker_host.Result.committed, result);
     // Bound, with the file's key, and billed as from `.env`.
     try testing.expect(app.unbound() == null);
-    try testing.expectEqual(cc.app_module.route_state_mod.CredentialOrigin.local_config, app.route_state.bound);
+    try testing.expectEqual(app_mod.route_state_mod.CredentialOrigin.local_config, app.route_state.bound);
     try testing.expectEqualStrings("sk-relay-two", app.api_key);
     const stored = try case.tmp.dir.readFileAlloc(testing.io, "state/config.json", a, .limited(1 << 20));
     try expectContains(stored, "\"global_selection\"");

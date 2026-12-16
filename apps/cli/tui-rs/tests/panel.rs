@@ -266,7 +266,7 @@ fn resumed_sessions_replay_prompts_answers_and_tool_cards() {
     let lines = d.state.transcript.plain_lines(80);
     assert!(
         lines.contains(
-            &"… 50 earlier messages · ctrl+x ctrl+o shows the whole conversation".to_string()
+            &"… 50 earlier messages · /transcript shows the whole conversation".to_string()
         ),
         "{lines:#?}"
     );

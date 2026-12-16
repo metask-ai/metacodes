@@ -25,6 +25,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const harness = @import("harness");
@@ -170,7 +171,7 @@ const Fixture = struct {
     autostart_guard: EnvGuard,
     server: *harness.MockServer,
     previous_cwd: []u8,
-    app: *cc.app_module.App,
+    app: *App,
     /// The repository's physical path.
     repo: []const u8,
 
@@ -226,7 +227,7 @@ const Fixture = struct {
         errdefer self.io_rt.deinit();
         // The general-purpose allocator, as the product's `init.gpa`: memory a
         // per-call arena hands back is really freed (and poisoned) here.
-        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(a, self.io_rt.io(), config, "test-key");
         try std.testing.expectEqualStrings(self.repo, self.app.cwdAbs());
     }
 
@@ -293,6 +294,8 @@ test "L2 worktree: a later call, the next Run and Bash follow EnterWorktree; Exi
     defer results.deinit();
     const worktree = try std.fmt.allocPrint(a, "{s}/.metacodes/worktrees/wt-one", .{fx.repo});
     defer a.free(worktree);
+    const interaction = fx.app.sessionInteraction();
+    var memory_path: [std.fs.max_path_bytes]u8 = undefined;
 
     // A `/model` switch first: the prompts the worktree switches rebuild keep naming it.
     try fx.app.switchModel(WORKTREE_SWITCHED_MODEL);
@@ -303,6 +306,7 @@ test "L2 worktree: a later call, the next Run and Bash follow EnterWorktree; Exi
     try expectContains(try results.get(1), worktree);
     try std.testing.expectEqualStrings(worktree, fx.app.cwdAbs());
     try std.testing.expectEqualStrings(worktree, fx.app.permission_ctx.match_ctx.cwd);
+    try std.testing.expectEqualStrings(worktree, std.fs.path.dirname(try interaction.memory_path(interaction.ctx, .project, &memory_path)).?);
 
     // Run 2: assembled from the App, it starts in the worktree.
     const next = hosted_run.buildRunOptions(fx.app, null);
@@ -319,6 +323,7 @@ test "L2 worktree: a later call, the next Run and Bash follow EnterWorktree; Exi
     try std.testing.expect(std.mem.indexOf(u8, back, ".metacodes/worktrees") == null);
     try std.testing.expectEqualStrings(fx.repo, fx.app.cwdAbs());
     try std.testing.expectEqualStrings(fx.repo, fx.app.permission_ctx.match_ctx.cwd);
+    try std.testing.expectEqualStrings(fx.repo, std.fs.path.dirname(try interaction.memory_path(interaction.ctx, .local, &memory_path)).?);
     try expectContains(fx.app.system_prompt.?, WORKTREE_SWITCHED_MODEL);
     try std.testing.expect(std.mem.indexOf(u8, fx.app.system_prompt.?, WORKTREE_DISPLAY_NAME) == null);
     const process_cwd = try core.util_fs.getCwd(a);

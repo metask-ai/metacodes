@@ -451,13 +451,6 @@ pub fn sessionOverride(arena: std.mem.Allocator, root: []const u8, fallback: ?pr
     return .{ .name = source.name, .path = if (source.local) localConfigPath(arena, root) else null };
 }
 
-pub fn storedKeyOverride(id: []const u8, sources: []const startup_view.KeySources, local: *const state_env_mod.Loaded) ?startup_view.KeySource {
-    for (sources) |source| {
-        if (std.mem.eql(u8, source.id, id)) return keySource(source.key.env, local.lookup(), .any);
-    }
-    return null;
-}
-
 pub fn localVariable(allocator: std.mem.Allocator, root: []const u8, name: []const u8) ?state_env_mod.Loaded {
     return state_env_mod.load(allocator, root, .{ .others = &.{name} }) catch null;
 }

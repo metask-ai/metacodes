@@ -209,6 +209,7 @@ pub struct Generating {
 pub struct Search {
     pub query: String,
     pub matched: Option<String>,
+    pub skip: usize,
 }
 
 impl Search {
@@ -2279,7 +2280,7 @@ pub fn replay(state: &mut UiState, messages: &[SavedMessage]) {
     if start > 0 {
         state.transcript.push(
             CellKind::Notice,
-            &format!("… {start} earlier messages · ctrl+x ctrl+o shows the whole conversation"),
+            &format!("… {start} earlier messages · /transcript shows the whole conversation"),
         );
     }
     for m in &messages[start..] {
@@ -3145,12 +3146,10 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
     }
     if state.ctrl_x {
         state.ctrl_x = false;
-        if ctrl && key.code == KeyCode::Char('o') {
-            return open_viewer(state, now);
-        }
         if ctrl && key.code == KeyCode::Char('k') {
             return vec![Effect::KillBackground];
         }
+        return vec![Effect::Redraw];
     } else if ctrl
         && key.code == KeyCode::Char('x')
         && state.help_dialog.is_none()
@@ -3247,6 +3246,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         }
         KeyCode::Char('r') if ctrl => {
             if !state.is_generating() {
+                state.help_open = false;
                 state.search = Some(Search::default());
                 return vec![Effect::Redraw];
             }
@@ -3256,6 +3256,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
             state.task_list_visible = !state.task_list_visible;
             return vec![Effect::Redraw];
         }
+        KeyCode::PageUp | KeyCode::PageDown if menu_open(state) => return Vec::new(),
         KeyCode::PageUp => {
             state.transcript.page_up(width, body);
             return vec![Effect::Redraw];
@@ -3275,7 +3276,7 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
     if plain
         && key.code == KeyCode::Char('?')
-        && state.composer.is_empty()
+        && state.draft_is_empty()
         && !state.composer.burst_pending()
     {
         state.help_open = !state.help_open;
@@ -3372,6 +3373,9 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
     }
     if ctrl && matches!(key.code, KeyCode::Char('u' | 'k' | 'w')) && after < before {
         state.paste_hint = true;
+    }
+    if ctrl && key.code == KeyCode::Char('y') {
+        state.paste_hint = false;
     }
     match action {
         ComposerAction::Submitted(text) => submit_composed(state, text),
@@ -3571,10 +3575,30 @@ fn menu_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
 }
 
 pub fn search_history(history: &[String], query: &str) -> Option<String> {
+    search_history_nth(history, query, 0)
+}
+
+fn search_history_nth(history: &[String], query: &str, skip: usize) -> Option<String> {
     if query.is_empty() {
         return None;
     }
-    history.iter().rev().find(|e| e.contains(query)).cloned()
+    history
+        .iter()
+        .rev()
+        .filter(|e| e.contains(query))
+        .nth(skip)
+        .cloned()
+}
+
+fn search_older(state: &mut UiState) {
+    let Some(search) = &mut state.search else {
+        return;
+    };
+    let next = search.skip + 1;
+    if let Some(found) = search_history_nth(&state.history, &search.query, next) {
+        search.skip = next;
+        search.matched = Some(found);
+    }
 }
 
 fn search_append(state: &mut UiState, text: &str) {
@@ -3582,7 +3606,12 @@ fn search_append(state: &mut UiState, text: &str) {
         return;
     };
     search.query.push_str(text);
+    search.skip = 0;
     search.matched = search_history(&state.history, &search.query);
+}
+
+fn menu_open(state: &UiState) -> bool {
+    !state.slash_menu().is_empty() || !state.at_menu().is_empty()
 }
 
 fn search_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
@@ -3606,9 +3635,11 @@ fn search_key(state: &mut UiState, key: KeyEvent) -> Vec<Effect> {
         KeyCode::Backspace => {
             if let Some(search) = &mut state.search {
                 search.query.pop();
+                search.skip = 0;
                 search.matched = search_history(&state.history, &search.query);
             }
         }
+        KeyCode::Char('r') if ctrl => search_older(state),
         KeyCode::Char(c) if !ctrl && !alt => search_append(state, &c.to_string()),
         _ => return Vec::new(),
     }

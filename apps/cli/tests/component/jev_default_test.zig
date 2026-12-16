@@ -23,6 +23,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const tinykg_binary = @import("tinykg_binary");
@@ -71,7 +72,7 @@ fn withAppUrl(
     config_json: ?[]const u8,
     builtin_default: bool,
     env_url: ?[*:0]const u8,
-    comptime check: fn (app: *cc.app_module.App) anyerror!void,
+    comptime check: fn (app: *App) anyerror!void,
 ) !void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -106,7 +107,7 @@ fn withAppUrl(
 
     var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
     defer io_runtime.deinit();
-    const app = try cc.app_module.App.init(allocator, io_runtime.io(), config, "test-key");
+    const app = try App.init(allocator, io_runtime.io(), config, "test-key");
     defer app.deinit();
     try check(app);
 }
@@ -115,12 +116,12 @@ fn withApp(
     state_root: []const u8,
     config_json: ?[]const u8,
     builtin_default: bool,
-    comptime check: fn (app: *cc.app_module.App) anyerror!void,
+    comptime check: fn (app: *App) anyerror!void,
 ) !void {
     try withAppUrl(state_root, config_json, builtin_default, null, check);
 }
 
-fn expectBuiltinAdvisor(app: *cc.app_module.App) anyerror!void {
+fn expectBuiltinAdvisor(app: *App) anyerror!void {
     const runtime = app.jev orelse return error.TestExpectedAdvisor;
     const expected_url = jev.BUILTIN_DEFAULT.url.? ++ "/v1/systemone";
     try std.testing.expectEqualStrings(expected_url, runtime.client.url);
@@ -133,7 +134,7 @@ fn expectBuiltinAdvisor(app: *cc.app_module.App) anyerror!void {
     try std.testing.expect(!runtime.advisor.advises(.enumeration_intent));
 }
 
-fn expectBuiltinAdvisorAllSurfaces(app: *cc.app_module.App) anyerror!void {
+fn expectBuiltinAdvisorAllSurfaces(app: *App) anyerror!void {
     const runtime = app.jev orelse return error.TestExpectedAdvisor;
     const expected_url = jev.BUILTIN_DEFAULT.url.? ++ "/v1/systemone";
     try std.testing.expectEqualStrings(expected_url, runtime.client.url);
@@ -141,14 +142,14 @@ fn expectBuiltinAdvisorAllSurfaces(app: *cc.app_module.App) anyerror!void {
     try std.testing.expect(runtime.advisor.surfaces.eql(.initFull()));
 }
 
-fn expectNoAdvisor(app: *cc.app_module.App) anyerror!void {
+fn expectNoAdvisor(app: *App) anyerror!void {
     try std.testing.expect(app.jev == null);
     try std.testing.expect(app.jevAdvisor() == null);
 }
 
 /// The advisor `http://127.0.0.1:9`, named by config.json or the environment
 /// and nothing else: its own service starts from the plain defaults (shadow).
-fn expectNamedAdvisor(app: *cc.app_module.App) anyerror!void {
+fn expectNamedAdvisor(app: *App) anyerror!void {
     const runtime = app.jev orelse return error.TestExpectedAdvisor;
     try std.testing.expectEqualStrings("http://127.0.0.1:9/v1/systemone", runtime.client.url);
     try std.testing.expectEqual(core.jev_advisor.Mode.shadow, runtime.advisor.mode);

@@ -914,7 +914,6 @@ pub const App = struct {
     mcp_relists: std.ArrayList(*McpRelist) = .empty,
     skills_current: ?*SkillSet = null,
     skills_generations: std.ArrayList(*SkillSet) = .empty,
-    skill_watch: ?mcp_hotplug.Watch = null,
     skill_reload_ms: i64 = 0,
     skill_changed: std.ArrayList([]u8) = .empty,
     /// 当前激活的 skill 状态(allowed/disallowed 临时白黑名单)。
@@ -1234,7 +1233,6 @@ pub const App = struct {
                 @import("metacodes-internal").util.log.warn("skill", "register Skill tool failed: {s}", .{@errorName(err)});
             };
         }
-        app.adoptSkillWatch();
 
         // Process tools enter the CLI through its canonical typed dynamic
         // registry. Definitions borrow the immutable snapshot (destroyed only
@@ -2473,6 +2471,7 @@ pub const App = struct {
     /// Keys of other providers are not touched.
     pub fn signOutOfMetask(app: *App) !SignOut {
         const root = app.stateRoot();
+        try sign_out_mod.checkMetaskSignIns(app.allocator, root);
         // At the server first (#527): the refresh token is read from the
         // file removed below. Bounded, as the REPL waits for it.
         const revoke = metask_oauth_mod.revokeStoredSession(root, metask_oauth_mod.siteUrl(), 3000);
@@ -2952,7 +2951,6 @@ pub const App = struct {
             app.allocator.destroy(set);
         }
         app.skills_generations.deinit(app.allocator);
-        if (app.skill_watch) |*watch| watch.deinit();
         app.clearSkillChanged();
         app.skill_changed.deinit(app.allocator);
         app.skill_overrides.deinit();
@@ -5928,6 +5926,19 @@ pub const App = struct {
         return @import("app/session_host.zig").bind(app);
     }
 
+    pub fn terminalSession(app: *App) session_host.Terminal {
+        return .{
+            .session = app.sessionHost(),
+            .interaction = app.sessionInteraction(),
+            .commands = app.sessionCommands(),
+            .updates = app.sessionUpdates(),
+            .graph = app.kgCommands(),
+            .io = app.io,
+            .startup_alert = app.startup_alert,
+            .startup_notice = app.startup_notice,
+        };
+    }
+
     pub fn sessionInteraction(app: *App) session_host.Interaction {
         return @import("app/session_host.zig").interaction(app);
     }
@@ -6809,28 +6820,20 @@ pub const App = struct {
         app.skill_changed.clearRetainingCapacity();
     }
 
-    fn adoptSkillWatch(app: *App) void {
-        const paths = app.skill_runtime.watchPaths(app.allocator) catch return;
-        defer {
-            for (paths) |path| app.allocator.free(path);
-            app.allocator.free(paths);
-        }
-        const watch = mcp_hotplug.Watch.init(app.allocator, paths) catch return;
-        if (app.skill_watch) |*old| old.deinit();
-        app.skill_watch = watch;
-    }
-
     pub fn pollSkillChanges(app: *App) void {
-        const watch = if (app.skill_watch) |*watch| watch else return;
         const now = util_time_mod.nowMs();
         if (now - app.skill_reload_ms < MCP_RELOAD_INTERVAL_MS) return;
-        if (!watch.changed()) return;
-        app.skill_reload_ms = now;
-        app.reloadSkills() catch |err| @import("metacodes-internal").util.log.warn("skill", "Skills could not be read again: {s}", .{@errorName(err)});
+        if (!app.skill_runtime.sourcesChanged()) return;
+        const changed = app.reloadSkills() catch |err| {
+            app.skill_reload_ms = now;
+            @import("metacodes-internal").util.log.warn("skill", "Skills could not be read again: {s}", .{@errorName(err)});
+            return;
+        };
+        if (changed) app.skill_reload_ms = now;
     }
 
-    fn reloadSkills(app: *App) !void {
-        const cwd = app.cwd_abs orelse return;
+    fn reloadSkills(app: *App) !bool {
+        const cwd = app.cwd_abs orelse return false;
         const next = try app.allocator.create(SkillSet);
         next.* = SkillSet.init(app.allocator);
         var adopted = false;
@@ -6843,7 +6846,7 @@ pub const App = struct {
         var scratch = std.heap.ArenaAllocator.init(app.allocator);
         defer scratch.deinit();
         const add_dirs = cliAddDirs(scratch.allocator(), app.config.add_dirs, cwd) catch &.{};
-        try app.skill_runtime.reloadDefaultWithExtraSources(
+        const changed = try app.skill_runtime.reloadDefaultWithExtraSources(
             cwd,
             @import("metacodes-internal").platform.paths.homeDir() orelse "",
             app.stateRoot(),
@@ -6852,6 +6855,7 @@ pub const App = struct {
             if (app.plugin_snapshot) |snapshot| snapshot.skill_sources else &.{},
             next,
         );
+        if (!changed) return false;
         const previous = app.currentSkills();
         for (next.skills.items) |skill| {
             const before = previous.find(skill.name) orelse continue;
@@ -6866,11 +6870,11 @@ pub const App = struct {
         app.skills_generations.appendAssumeCapacity(next);
         adopted = true;
         app.skills_current = next;
-        app.adoptSkillWatch();
         if (app.dyn_registry.find(SKILL_TOOL_NAME) == null and app.skill_runtime.hasModelInvocable()) {
             try skill_tool_mod.registerSkillTool(&app.dyn_registry, &app.skill_runtime);
             try app.publishSkillTool();
         }
+        return true;
     }
 
     fn publishSkillTool(app: *App) !void {

@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 
 const testing = std.testing;
@@ -150,7 +151,7 @@ test "L2 an App built without the CLI's command name gets no command lines in it
     parsed.mcp_connect = .disabled;
     var io_rt = @import("platform").signal.threadedIo(aa, .{});
     defer io_rt.deinit();
-    const app = try cc.app_module.App.init(aa, io_rt.io(), parsed, "test-key");
+    const app = try App.init(aa, io_rt.io(), parsed, "test-key");
     defer app.deinit();
     const prompt = app.system_prompt orelse return error.NoSystemPrompt;
     try testing.expect(std.mem.indexOf(u8, prompt, "MetaCode is a local, single-binary CLI agent") != null);

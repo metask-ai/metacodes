@@ -455,7 +455,7 @@ share a key:
 
 | Scope | Written to | Restored by |
 |---|---|---|
-| `global` | `~/.metacodes/config.json` → `global_selection` | `applyPersistedGlobalSelection` at startup, before model-name inference |
+| `global` | `~/.metacodes/config.json` → `global_selection` | `applyStoredSelection` at startup, before model-name inference |
 | `session` | `<session_dir>/runtime-selection.json` → `session_selection` | `App.restoreSessionSelection` on `/resume` |
 | `once` | nowhere | expires with the turn |
 
@@ -863,7 +863,7 @@ The key is written to `<state root>/keys/<provider>.json`
 (`provider/api_key_store.zig`), 0600, through the same atomic writer as an
 OAuth login, and never to `config.json`, which may only name environment
 variables. The file is per provider, and so is the lookup: startup
-(`resolveProviderScopedSecret`) and a picker commit (`bindCommittedSelection`)
+(`resolveProviderScopedCredentialReporting`) and a picker commit (`bindCommittedSelection`)
 load only the file of the provider being resolved, and pass it as
 `stored_api_key`, after the profile's environment aliases. A key stored for
 Z.AI therefore cannot authenticate any other provider. A file that does not
