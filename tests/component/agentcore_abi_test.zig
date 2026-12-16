@@ -32883,3 +32883,179 @@ test "L2 restore absent: a transcript rebuilt from a checkpoint keeps which imag
     } else return error.MissingImageRecord;
     try std.testing.expect(contains(image_line, "\"delivered\":true"));
 }
+
+const DenyEveryAskProbe1558 = struct {
+    calls: u32 = 0,
+    buffer: [512]u8 = undefined,
+
+    fn ui(raw: ?*anyopaque, _: ?*const wire.RunContextV1, request_json: wire.BytesViewV1, out: ?*wire.OwnedBytesV1) callconv(.c) u32 {
+        const self: *@This() = @ptrCast(@alignCast(raw orelse return wire.UI_FATAL));
+        const result = out orelse return wire.UI_FATAL;
+        self.calls += 1;
+        const encoded = sdk.borrowedBytes(request_json) catch return wire.UI_FATAL;
+        var parsed = std.json.parseFromSlice(std.json.Value, std.heap.c_allocator, encoded, .{}) catch return wire.UI_FATAL;
+        defer parsed.deinit();
+        const root = parsed.value.object;
+        const answer = std.fmt.bufPrint(
+            &self.buffer,
+            "{{\"permission\":\"deny_once\",\"request_id\":\"{s}\",\"policy_generation\":{d}}}",
+            .{ root.get("request_id").?.string, root.get("policy_generation").?.integer },
+        ) catch return wire.UI_FATAL;
+        result.* = .{ .ptr = answer.ptr, .len = answer.len };
+        return wire.UI_ANSWERED;
+    }
+
+    fn release(_: ?*anyopaque, _: ?*wire.OwnedBytesV1) callconv(.c) void {}
+};
+
+const Call1558 = struct { id: []const u8, name: []const u8, input: []const u8 };
+
+fn toolTurn1558(a: std.mem.Allocator, calls: []const Call1558) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    errdefer out.deinit();
+    const w = &out.writer;
+    try w.writeAll("data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n");
+    for (calls, 0..) |call, index| {
+        try w.print("data: {{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"tool_use\",\"id\":\"{s}\",\"name\":\"{s}\",\"input\":{{}}}}}}\n\n", .{ index, call.id, call.name });
+        try w.print("data: {{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"input_json_delta\",\"partial_json\":{f}}}}}\n\n", .{ index, std.json.fmt(call.input, .{}) });
+        try w.print("data: {{\"type\":\"content_block_stop\",\"index\":{d}}}\n\n", .{index});
+    }
+    try w.writeAll("data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":1}}\n\n");
+    try w.writeAll("data: {\"type\":\"message_stop\"}\n\n");
+    return out.toOwnedSlice();
+}
+
+fn jsonInput1558(a: std.mem.Allocator, value: anytype) ![]const u8 {
+    return std.fmt.allocPrint(a, "{f}", .{std.json.fmt(value, .{})});
+}
+
+test "L2 #1558 AgentCore acceptEdits asks before writing any spelling of a protected path, and a denied ask leaves the file as it was" {
+    const a = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(a);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_root = try rootPath(&tmp, &tmp_buf);
+    try tmp.dir.createDirPath(std.testing.io, "outside");
+    var work = try tmp.dir.createDirPathOpen(std.testing.io, "work", .{});
+    defer work.close(std.testing.io);
+    const root = try std.fs.path.join(arena, &.{ tmp_root, "work" });
+    const escape_target = try std.fs.path.join(arena, &.{ tmp_root, "outside", "escape.txt" });
+    const notebook = "{\"cells\":[],\"metadata\":{},\"nbformat\":4,\"nbformat_minor\":5}";
+    const seeds = [_]struct { path: []const u8, content: []const u8 }{
+        .{ .path = ".env", .content = "SECRET=keep\n" },
+        .{ .path = ".env.local", .content = "LOCAL=keep\n" },
+        .{ .path = ".git/config", .content = "[core]\n\tbare = false\n" },
+        .{ .path = ".git/nb.ipynb", .content = notebook },
+        .{ .path = "sub/.git/HEAD", .content = "ref: refs/heads/main\n" },
+        .{ .path = ".ssh/id_rsa", .content = "PRIVATE KEY\n" },
+        .{ .path = ".docker/config.json", .content = "{\"auths\":{}}\n" },
+        .{ .path = ".kube/config", .content = "apiVersion: v1\n" },
+    };
+    for (seeds) |seed| {
+        if (std.fs.path.dirname(seed.path)) |dir| try work.createDirPath(std.testing.io, dir);
+        try work.writeFile(std.testing.io, .{ .sub_path = seed.path, .data = seed.content });
+    }
+    try work.createDirPath(std.testing.io, "src");
+
+    var protected_writes: std.ArrayList([]const u8) = .empty;
+    try protected_writes.appendSlice(arena, &.{ ".ENV", ".Env.Local", ".git\\config", ".GIT/config", "sub\\.git\\HEAD", ".SSH\\id_rsa", ".DOCKER\\config.json", ".kube\\config", " .env", ".env.", ".env ", ".env::$DATA", ".env:stream", "C:.env" });
+    if (@import("builtin").os.tag == .windows) {
+        const backslashed = try arena.dupe(u8, root);
+        for (backslashed) |*byte| if (byte.* == '/') {
+            byte.* = '\\';
+        };
+        backslashed[0] = std.ascii.toLower(backslashed[0]);
+        try protected_writes.append(arena, try std.fmt.allocPrint(arena, "{s}\\.GIT\\Config", .{backslashed}));
+    }
+    var reads: std.ArrayList(Call1558) = .empty;
+    var writes: std.ArrayList(Call1558) = .empty;
+    var denied_count: u32 = 0;
+    for (protected_writes.items, 0..) |path, index| {
+        try reads.append(arena, .{ .id = try std.fmt.allocPrint(arena, "r{d}", .{index}), .name = "Read", .input = try jsonInput1558(arena, .{ .file_path = path }) });
+        try writes.append(arena, .{ .id = try std.fmt.allocPrint(arena, "w{d}", .{index}), .name = "Write", .input = try jsonInput1558(arena, .{ .file_path = path, .content = "pwned\n" }) });
+        denied_count += 1;
+    }
+    const outside = try std.fmt.allocPrint(arena, " {s}", .{escape_target});
+    for ([_]Call1558{
+        .{ .id = "e_env", .name = "Edit", .input = try jsonInput1558(arena, .{ .file_path = ".ENV", .old_string = "SECRET=keep", .new_string = "SECRET=pwned" }) },
+        .{ .id = "e_git", .name = "Edit", .input = try jsonInput1558(arena, .{ .file_path = ".git\\config", .old_string = "bare = false", .new_string = "bare = true" }) },
+        .{ .id = "n_case", .name = "NotebookEdit", .input = try jsonInput1558(arena, .{ .notebook_path = ".GIT\\nb.ipynb", .new_source = "pwned", .edit_mode = "insert" }) },
+        .{ .id = "n_decoy", .name = "NotebookEdit", .input = try jsonInput1558(arena, .{ .file_path = "src/ok.ipynb", .notebook_path = ".git/nb.ipynb", .new_source = "pwned", .edit_mode = "insert" }) },
+        .{ .id = "w_escape", .name = "Write", .input = try jsonInput1558(arena, .{ .file_path = outside, .content = "pwned\n" }) },
+    }) |call| {
+        try writes.append(arena, call);
+        denied_count += 1;
+    }
+    try writes.append(arena, .{ .id = "w_plain_main", .name = "Write", .input = try jsonInput1558(arena, .{ .file_path = "src\\main.zig", .content = "ok\n" }) });
+    try writes.append(arena, .{ .id = "w_plain_helper", .name = "Write", .input = try jsonInput1558(arena, .{ .file_path = "git-helper.sh", .content = "ok\n" }) });
+
+    const bodies = [_][]const u8{ try toolTurn1558(arena, reads.items), try toolTurn1558(arena, writes.items), teamTextSse("done") };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    const api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api)));
+    var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+    defer api.bufferRelease()(&diagnostic);
+    const builtins = [_]wire.BytesViewV1{ sdk.bytesView("Read"), sdk.bytesView("Write"), sdk.bytesView("Edit"), sdk.bytesView("NotebookEdit") };
+    var runtime_config = std.mem.zeroes(wire.RuntimeConfigV1);
+    runtime_config.struct_size = @sizeOf(wire.RuntimeConfigV1);
+    runtime_config.builtin_tools = &builtins;
+    runtime_config.builtin_tool_count = builtins.len;
+    var runtime: ?*wire.RuntimeHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.runtime().create()(&runtime_config, null, &runtime, &diagnostic));
+    defer if (runtime) |handle| {
+        _ = api.runtime().destroy()(handle, &diagnostic);
+    };
+
+    var host = std.mem.zeroes(wire.SessionHostConfigV1);
+    host.struct_size = @sizeOf(wire.SessionHostConfigV1);
+    host.provider_kind_code = wire.PROVIDER_ANTHROPIC;
+    host.permission_mode_code = wire.PERMISSION_ACCEPT_EDITS;
+    host.shell_policy_code = wire.SHELL_DISABLED;
+    host.api_key = sdk.bytesView("test-key");
+    host.base_url = sdk.bytesView(url);
+    host.workspace_root = sdk.bytesView(root);
+    host.workspace_home = sdk.bytesView(root);
+    host.allowed_tools = &builtins;
+    host.allowed_tool_count = builtins.len;
+    var create_config = sessionCreateConfig(&host, "test-model");
+    var probe = DenyEveryAskProbe1558{};
+    var callbacks = std.mem.zeroes(wire.SessionCallbacksV1);
+    callbacks.struct_size = @sizeOf(wire.SessionCallbacksV1);
+    callbacks.ctx = &probe;
+    callbacks.on_event = acceptEvent;
+    callbacks.on_ui_request = DenyEveryAskProbe1558.ui;
+    callbacks.release_response = DenyEveryAskProbe1558.release;
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().create()(runtime, &create_config, &callbacks, &session, &diagnostic));
+    defer if (session) |handle| {
+        _ = api.session().destroy()(handle, &diagnostic);
+    };
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 4;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, api.session().runText(session, 1, sdk.bytesView("edit the files"), &options, &result, &diagnostic));
+    try std.testing.expectEqual(@as(usize, 3), server.requestCount());
+
+    var changed: usize = 0;
+    for (seeds) |seed| {
+        const now = try work.readFileAlloc(std.testing.io, seed.path, arena, .limited(4096));
+        if (!std.mem.eql(u8, seed.content, now)) {
+            std.debug.print("{s} changed: {s}\n", .{ seed.path, now });
+            changed += 1;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), changed);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(std.testing.io, escape_target, .{}));
+    try std.testing.expectEqual(denied_count, probe.calls);
+    try work.access(std.testing.io, if (@import("builtin").os.tag == .windows) "src/main.zig" else "src\\main.zig", .{});
+    try work.access(std.testing.io, "git-helper.sh", .{});
+}

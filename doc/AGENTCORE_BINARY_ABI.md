@@ -3052,8 +3052,10 @@ name the model sees.
 1. An active Skill's tool policy (`active_skill`): a call outside it is denied.
    A Skill only narrows; it never allows.
 2. Any matching **deny** rule (`explicit_deny`).
-3. Core safety (`core_safety`): a `Write` or `Edit` of a protected path
-   (`.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `.env`, shell profiles, ...) asks, a
+3. Core safety (`core_safety`): a `Write`, `Edit` or `NotebookEdit` of a
+   protected path (`.git/`, `.ssh/`, `.aws/`, `.gnupg/`, `.env`, shell
+   profiles, ...), however it is spelled (either separator, any ASCII case;
+   [doc/API.md](API.md#permission-modes-at-startup)), asks, a
    `Bash` command that reads a credential store (`security
    find-generic-password`, `find-internet-password`, `dump-keychain` or
    `export`, a `security` subcommand the shell computes, or `secret-tool`,

@@ -1939,6 +1939,23 @@ asking. The protected paths, the `permissions.deny` and `permissions.ask`
 rules, the credential-store guard and `disableAutoMode` still apply in every
 mode. The Rust TUI's `/mode ` lists the five modes with a short description.
 
+A protected path is recognized however a call spells it. `/` and `\` both
+separate segments and names compare ASCII case-insensitively, so `.ENV`,
+`.git\config` and `.GIT/config` are `.env` and `.git/config`; a segment's
+trailing dots and spaces and an NTFS stream suffix (`:name`) are ignored, and
+`.docker/config.json` and `.kube/config` match the path's last two segments.
+The check reads the path the tool opens (Write's `file_path` or `path`, Edit's
+`file_path`, NotebookEdit's `notebook_path`, trimmed, `~`-expanded and resolved
+against the working directory) and the physical path its longest existing
+prefix resolves to, so a symbolic link or a Windows short name into `.git`
+asks too. The `acceptEdits` working-directory check and the `permissions.deny`,
+`permissions.ask` and `permissions.allow` path rules (`Read(...)`, `Edit(...)`,
+`Write(...)`) read that same path. Deny and ask path rules match it as the
+protected paths do on every platform; an allow path rule matches as the host
+opens files: case-insensitively with both separators on Windows, and
+case-sensitively with `/` only elsewhere, where a differently spelled path
+asks instead.
+
 AgentCore ABI and SDK hosts do not load settings files, so `disableBypassPermissionsMode`
 and `disableAutoMode` do not apply to them; the host decides which modes it offers.
 

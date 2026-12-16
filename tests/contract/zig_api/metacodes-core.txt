@@ -10678,10 +10678,16 @@ metacodes-core.permission_rule_spec.RuleMode.allow
 metacodes-core.permission_rule_spec.RuleMode.deny
 metacodes-core.permission_rule_spec.RuleMode.ask
 metacodes-core.permission_rule_spec.matchesMode: fn matchesMode(spec: *const RuleSpec, mctx: *const MatchContext, tool_name: []const u8, args: []const u8, mode: RuleMode) bool
+metacodes-core.permission_rule_spec.toolPathArg: fn toolPathArg(tool_name: []const u8, args: []const u8) []const u8
+metacodes-core.permission_rule_spec.resolveToolPath: fn resolveToolPath(gpa: std.mem.Allocator, escaped: []const u8, mctx: *const MatchContext) error{OutOfMemory}!?[]u8
+metacodes-core.permission_rule_spec.physicalPath: fn physicalPath(gpa: std.mem.Allocator, path: []const u8) error{OutOfMemory}!?[]u8
 metacodes-core.permission_rule_spec.commandFromArgs: fn commandFromArgs(gpa: std.mem.Allocator, args: []const u8) error{OutOfMemory}!?[]u8
 metacodes-core.permission_rule_spec.matchesBashPattern: fn matchesBashPattern(pattern: []const u8, cmd: []const u8) bool
 metacodes-core.permission_rule_spec.isInWorkingDirs: fn isInWorkingDirs(mctx: *const MatchContext, file_path: []const u8) bool
 metacodes-core.permission_rule_spec.foldLexicalRel: fn foldLexicalRel(buf: []u8, path: []const u8) ?[]const u8
+metacodes-core.permission_rule_spec.foldLexicalRelAnySeparator: fn foldLexicalRelAnySeparator(buf: []u8, path: []const u8) ?[]const u8
+metacodes-core.permission_rule_spec.isPathSeparator: fn isPathSeparator(fold: bool, c: u8) bool
+metacodes-core.permission_rule_spec.pathByte: fn pathByte(fold: bool, c: u8) u8
 metacodes-core.permission_rule_spec.extractCommand: fn extractCommand(args: []const u8) []const u8
 metacodes-core.permission_rule_spec.extractPath: fn extractPath(args: []const u8) []const u8
 metacodes-core.permission_settings: file
