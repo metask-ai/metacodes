@@ -1614,12 +1614,14 @@ if argv[:2] == ["release", "list"]:
             fake.write_text(
                 "#!/bin/sh\n"
                 f"printf '%s\\n' \"$*\" >> '{log}'\n"
+                f"if command -v rg >/dev/null 2>&1; then echo rg=found >> '{log}'; else echo rg=missing >> '{log}'; fi\n"
                 "[ \"$2\" = agentcore:bundle ] && exit 1\n"
                 "exit 0\n",
                 encoding="utf-8",
             )
             fake.chmod(0o755)
-            env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": tmp}
+            path = os.pathsep.join([str(bin_dir), os.path.dirname(sys.executable), "/usr/bin", "/bin"])
+            env = {**os.environ, "PATH": path, "RUNNER_TEMP": tmp}
             result = subprocess.run(["bash", str(ROOT / "scripts" / "ci_sdk_bindings.sh"), target],
                                     env=env, capture_output=True, text=True, check=False)
             self.assertNotEqual(result.returncode, 0)
@@ -1629,8 +1631,9 @@ if argv[:2] == ["release", "list"]:
     def test_the_sdk_jobs_run_the_abi_suite_on_linux_and_macos(self) -> None:
         for target in ("x86_64-linux-gnu", "aarch64-macos"):
             with self.subTest(target=target):
-                self.assertEqual(self.zig_calls_before_the_bundle(target)[0],
-                                 f"build agentcore:test -Dtarget={target} -Doptimize=ReleaseSafe --test-timeout 5m --summary all")
+                self.assertEqual(self.zig_calls_before_the_bundle(target)[:2],
+                                 [f"build agentcore:test -Dtarget={target} -Doptimize=ReleaseSafe --test-timeout 5m --summary all",
+                                  "rg=found"])
         self.assertFalse(any("agentcore:test" in call for call in self.zig_calls_before_the_bundle("x86_64-windows-msvc")))
 
 

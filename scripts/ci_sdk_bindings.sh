@@ -9,6 +9,22 @@ cd "$root"
 case "$target" in
   *windows*) ;;
   *)
+    if ! command -v rg >/dev/null 2>&1; then
+      echo "::group::Stage the vendored ripgrep"
+      case "$target" in
+        x86_64-*) rg_arch=x86_64 ;;
+        aarch64-*) rg_arch=aarch64 ;;
+        *) echo "no vendored ripgrep for $target" >&2; exit 1 ;;
+      esac
+      case "$target" in
+        *-linux*) rg_os=linux ;;
+        *-macos*) rg_os=macos ;;
+        *) echo "no vendored ripgrep for $target" >&2; exit 1 ;;
+      esac
+      python3 scripts/stage_ripgrep_binary.py "$rg_arch" "$rg_os" "$temp/ripgrep"
+      export PATH="$temp/ripgrep:$PATH"
+      echo "::endgroup::"
+    fi
     echo "::group::AgentCore ABI tests"
     zig build agentcore:test -Dtarget="$target" -Doptimize=ReleaseSafe --test-timeout 5m --summary all
     echo "::endgroup::"
