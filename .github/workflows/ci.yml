@@ -1018,7 +1018,8 @@ jobs:
         run: python3 scripts/ci_pool_plan.py watch --platform macos --pickup-timeout-minutes "$PICKUP_TIMEOUT_MINUTES" --github-output "$GITHUB_OUTPUT"
 
   # The Python and Node packages over the AgentCore shared library (sdk/python,
-  # sdk/node), through scripts/ci_sdk_bindings.sh. Not a required check yet:
+  # sdk/node), through scripts/ci_sdk_bindings.sh, after `zig build
+  # agentcore:test` on Linux and macOS. Not a required check yet:
   # it builds a ReleaseSafe bundle, which the required gates do not, then runs
   # both packages' end-to-end suites against a loopback mock provider (no
   # network, no key), including the installed wheel in a clean virtualenv.
