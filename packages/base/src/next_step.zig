@@ -112,7 +112,6 @@ pub const Context = struct {
     env_path: []const u8,
     metask_site_url: []const u8,
     metask_signed_in: bool = false,
-    sent_on_messages: bool = true,
 };
 
 pub const Advice = struct {
@@ -167,16 +166,11 @@ pub const Advice = struct {
             },
             .endpoint_unsupported => switch (context.route) {
                 .metask => switch (surface) {
-                    .print => if (context.sent_on_messages)
-                        try allocator.dupe(u8, "Metask does not serve this model on the endpoint this route sent it to. Send it to Chat Completions: --provider metask --openai-protocol chat_completions")
-                    else
-                        null,
+                    .print => try allocator.dupe(u8, "Metask does not serve this model on the endpoint this route sent it to. Send it to Chat Completions: --provider metask --openai-protocol chat_completions"),
                     .interactive => if (context.metask_signed_in)
                         try allocator.dupe(u8, "Metask does not serve this model on the endpoint this route sent it to. Choose it again in /model, which reads Metask's current model list.")
-                    else if (context.sent_on_messages)
-                        try allocator.dupe(u8, "Metask does not serve this model on the Messages endpoint an API key uses. Sign in with /login, then choose it in /model.")
                     else
-                        null,
+                        try allocator.dupe(u8, "Metask does not serve this model on the Messages endpoint an API key uses. Sign in with /login, then choose it in /model."),
                 },
                 .provider => null,
             },

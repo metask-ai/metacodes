@@ -1938,7 +1938,6 @@ pub const App = struct {
             .env_path = (try app.credentialGuide(arena)).path,
             .metask_site_url = @import("metacodes-internal").core.auth.METASK_SITE_URL,
             .metask_signed_in = app.config.metask_oauth_selected,
-            .sent_on_messages = @import("next_step.zig").sentOnMessages(app),
         }, surface);
     }
 

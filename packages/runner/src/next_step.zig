@@ -21,15 +21,6 @@ pub fn routeOf(app: *app_mod.App) ?Route {
     return routeFor(profile);
 }
 
-pub fn sentOnMessages(app: *app_mod.App) bool {
-    const host = app.providerHost() catch return app.config.provider_kind == .anthropic;
-    const current = host.kernel.currentOfferId() orelse return app.config.provider_kind == .anthropic;
-    const offer = host.kernel.catalogSnapshot().find(current) orelse
-        (if (host.retired) |*previous| previous.find(current) else null) orelse
-        return app.config.provider_kind == .anthropic;
-    return std.mem.eql(u8, offer.protocol, "anthropic_messages");
-}
-
 /// The profile of the offer the kernel has in force. The retired catalog is
 /// read too: a provider disabled since keeps the session it is running.
 fn currentProfile(host: *provider_host_mod.Host) ?*const profile_mod.ProviderProfile {
@@ -87,7 +78,6 @@ const Input = struct {
     /// (`model_error.Detail.retry_after_ms`).
     retry_after_ms: ?u64 = null,
     metask_signed_in: bool = false,
-    sent_on_messages: bool = true,
 };
 
 fn render(allocator: std.mem.Allocator, input: Input) !?[]u8 {
@@ -97,7 +87,6 @@ fn render(allocator: std.mem.Allocator, input: Input) !?[]u8 {
         .env_path = input.env_path,
         .metask_site_url = auth.METASK_SITE_URL,
         .metask_signed_in = input.metask_signed_in,
-        .sent_on_messages = input.sent_on_messages,
     }, input.surface);
 }
 
@@ -279,19 +268,6 @@ test "#1559: Metask's unsupported_endpoint names the Chat Completions flags unde
         .metask_signed_in = true,
     });
     try expectLine("", .{ .category = .invalid_request, .code = "unsupported_endpoint", .route = deepseek, .surface = .interactive });
-}
-
-test "#1559: Metask's unsupported_endpoint on a request already sent to Chat Completions names no Chat Completions flags" {
-    try expectLine("", .{ .category = .invalid_request, .code = "unsupported_endpoint", .route = .metask, .surface = .{ .print = "metacodes" }, .sent_on_messages = false });
-    try expectLine("", .{ .category = .invalid_request, .code = "unsupported_endpoint", .route = .metask, .surface = .interactive, .sent_on_messages = false });
-    try expectLine("Metask does not serve this model on the endpoint this route sent it to. Choose it again in /model, which reads Metask's current model list.", .{
-        .category = .invalid_request,
-        .code = "unsupported_endpoint",
-        .route = .metask,
-        .surface = .interactive,
-        .metask_signed_in = true,
-        .sent_on_messages = false,
-    });
 }
 
 test "every other failure keeps the caller's advice" {
