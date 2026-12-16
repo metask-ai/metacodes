@@ -790,7 +790,7 @@ class LayoutTest(unittest.TestCase):
                 scope, reason = ci_scope.classify([path], layout=layout)
                 self.assertEqual(scope, "packages", reason)
                 chosen = ci_scope.select(scope, changes, layout)
-                self.assertEqual((chosen.packages, chosen.package_tests), (("cli",), ("test:cli",)))
+                self.assertEqual((chosen.packages, chosen.package_tests), (("cli", "launcher"), ("test:cli", "test:launcher")))
                 self.assertTrue(chosen.product and chosen.tty and chosen.integration and chosen.release)
                 self.assertFalse(chosen.sdk)
         # AgentCore and its non-version SDK files narrow to test:agentcore,
@@ -809,10 +809,10 @@ class LayoutTest(unittest.TestCase):
                 scope, reason = ci_scope.classify([path], layout=layout)
                 self.assertEqual(scope, "packages", reason)
                 chosen = ci_scope.select(scope, [("M", path)], layout)
-                self.assertEqual((chosen.packages, chosen.package_tests), (("agentcore", "cli"), ("test:agentcore", "test:cli")))
+                self.assertEqual((chosen.packages, chosen.package_tests), (("agentcore", "cli", "launcher"), ("test:agentcore", "test:cli", "test:launcher")))
                 self.assertTrue(chosen.sdk and chosen.units and chosen.integration and chosen.product and chosen.release)
                 self.assertEqual(ci_scope.local_commands(scope, chosen, "zig"),
-                                 [["zig", "build", "test:agentcore", "test:cli", "test:integration", "test:product", "test:contract"]])
+                                 [["zig", "build", "test:agentcore", "test:cli", "test:launcher", "test:integration", "test:product", "test:contract"]])
         mixed_ac_tty = [("M", "packages/agentcore/abi_v1.zig"), ("M", "tests/tty/cases/test_layout.py")]
         scope, _ = ci_scope.classify([p for _, p in mixed_ac_tty], layout=layout)
         self.assertEqual(scope, "packages")
@@ -824,15 +824,17 @@ class LayoutTest(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertEqual(ci_scope.classify([path], layout=layout)[0], "full")
         for path, expected, expect_sdk in (
-            ("src/lib.zig", ("facade", "runner", "cli"), False),
-            ("packages/teamwork/src/root.zig", ("teamwork", "facade", "agentcore", "runner", "cli"), True),
-            ("packages/session/src/root.zig", ("session", "facade", "agentcore", "runner", "cli"), True),
-            ("packages/coding/src/core/agent_loop.zig", ("coding", "session", "teamwork", "facade", "agentcore", "runner", "cli"), True),
-            ("packages/lsp/src/client.zig", ("lsp", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli"), True),
-            ("packages/jev/src/advisor.zig", ("jev", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli"), True),
-            ("packages/telemetry/src/span.zig", ("telemetry", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli"), True),
-            ("packages/guard/src/root.zig", ("guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli"), True),
-            ("packages/ai/src/root.zig", ("ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli"), True),
+            ("apps/metacodes/main.zig", ("launcher",), False),
+            ("packages/runner/src/startup.zig", ("runner", "launcher"), False),
+            ("src/lib.zig", ("facade", "runner", "launcher"), False),
+            ("packages/teamwork/src/root.zig", ("teamwork", "facade", "agentcore", "runner", "cli", "launcher"), True),
+            ("packages/session/src/root.zig", ("session", "facade", "agentcore", "runner", "cli", "launcher"), True),
+            ("packages/coding/src/core/agent_loop.zig", ("coding", "session", "teamwork", "facade", "agentcore", "runner", "cli", "launcher"), True),
+            ("packages/lsp/src/client.zig", ("lsp", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli", "launcher"), True),
+            ("packages/jev/src/advisor.zig", ("jev", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli", "launcher"), True),
+            ("packages/telemetry/src/span.zig", ("telemetry", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli", "launcher"), True),
+            ("packages/guard/src/root.zig", ("guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli", "launcher"), True),
+            ("packages/ai/src/root.zig", ("ai", "kernel", "guard", "jev", "telemetry", "coding", "session", "teamwork", "facade", "agentcore", "runner", "cli", "launcher"), True),
         ):
             with self.subTest(path=path):
                 scope, reason = ci_scope.classify([path], layout=layout)
@@ -840,6 +842,7 @@ class LayoutTest(unittest.TestCase):
                 chosen = ci_scope.select(scope, [("M", path)], layout)
                 self.assertEqual(chosen.packages, expected)
                 self.assertEqual(chosen.package_tests, tuple(f"test:{pkg}" for pkg in expected))
+                self.assertIn("apps/cli/tests/suite.zig", ci_scope.suites_run(chosen))
                 self.assertEqual(chosen.sdk, expect_sdk)
                 self.assertTrue(chosen.tty and chosen.integration and chosen.product and chosen.release)
         scope, reason = ci_scope.classify(["packages/base/src/platform/process.zig"], layout=layout)
@@ -2440,7 +2443,7 @@ class RustTuiTest(unittest.TestCase):
         self.assertEqual((zig_scope, scope), ("packages", "packages"), reason)
         chosen = ci_scope.select(scope, mixed, self.layout)
         self.assertEqual(chosen, ci_scope.select(zig_scope, zig, self.layout))
-        self.assertEqual((chosen.packages, chosen.package_tests), (("cli",), ("test:cli",)))
+        self.assertEqual((chosen.packages, chosen.package_tests), (("cli", "launcher"), ("test:cli", "test:launcher")))
         self.assertTrue(chosen.tty and chosen.integration and chosen.product and chosen.release)
         with_tests = [("M", "tests/tty/cases/test_layout.py"), ("M", self.RUST)]
         scope, reason = self.decide(with_tests)
@@ -2510,7 +2513,8 @@ class TuiKernelTest(unittest.TestCase):
                 self.assertTrue(chosen.tui_kernel)
 
     def test_a_change_to_the_launcher_that_hands_over_runs_it(self) -> None:
-        for path in ("apps/cli/src/main.zig", "apps/cli/src/tui_handoff.zig", "packages/runner/src/startup.zig",
+        for path in ("apps/metacodes/main.zig", "apps/cli/src/main.zig", "apps/cli/src/tui_handoff.zig",
+                     "packages/runner/src/startup.zig",
                      "packages/runner/src/arguments.zig", "src/internal.zig"):
             with self.subTest(path=path):
                 scope, reason, chosen = self.chosen([("M", path)])

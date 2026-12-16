@@ -4,7 +4,7 @@ const sdk = @import("agentcore-sdk");
 const process = @import("platform").process;
 
 comptime {
-    _ = @import("agentcore-abi");
+    if (@import("builtin").is_test) _ = @import("agentcore-abi");
 }
 
 pub const Input = struct {

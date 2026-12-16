@@ -4,7 +4,6 @@ const builtin = @import("builtin");
 const platform_term = @import("platform").terminal;
 const terminal_prompt = @import("app/terminal_prompt.zig");
 const pfs = @import("platform").fs;
-const startup = @import("metacodes-runner").startup;
 const process_startup = @import("metacodes-base").app.startup;
 const invocation = @import("metacodes-base").app.invocation;
 const argsIter = process_startup.argsIter;
@@ -109,7 +108,7 @@ pub const repl_model_picker = @import("repl/picker_catalog.zig").model;
 pub const repl_model_picker_view = @import("repl/model_picker_view.zig");
 pub const repl_picker_host = @import("repl/picker_host.zig");
 
-pub fn main(init: std.process.Init) !void {
+pub fn prepare(init: std.process.Init) !process_startup.Directories {
     const allocator = init.arena.allocator();
     const argv = try init.minimal.args.toSlice(allocator);
     tui_handoff.begin(allocator, argv);
@@ -117,19 +116,21 @@ pub fn main(init: std.process.Init) !void {
     invocation.recordInvocation(argv);
     forwardKernelCommand(argv, directories.consumed, allocator);
     process_startup.initializeProcess(argv, null, printHelp);
-    defer process_startup.restoreProcess();
     if (argv.len > 1 and std.mem.eql(u8, argv[1], "--help-all")) {
         printHelpAll();
         std.process.exit(0);
     }
-    var terminal: repl.Terminal = .{};
-    try startup.start(init, directories, .{
+    return directories;
+}
+
+pub fn frontend(terminal: *repl.Terminal) process_startup.Frontend {
+    return .{
         .printHelp = printHelp,
         .printHelpAll = printHelpAll,
         .host = .{ .terminal = .{
             .command = maybeRunCommand,
             .offerUpdate = offerUpdateThenHandOver,
-            .ctx = &terminal,
+            .ctx = terminal,
             .startKernel = startKernel,
             .interrupt = host_shutdown.request,
             .beforeApp = repl.Terminal.beforeApp,
@@ -138,7 +139,7 @@ pub fn main(init: std.process.Init) !void {
             .host = host,
             .interact = repl.Terminal.interact,
         } },
-    });
+    };
 }
 
 fn forwardKernelCommand(argv: []const [:0]const u8, leading: usize, allocator: std.mem.Allocator) void {

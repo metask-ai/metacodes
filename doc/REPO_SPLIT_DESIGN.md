@@ -345,11 +345,19 @@ EOF
 
 `apps/cli/tests/component/session_api_parity_test.zig` 已经锁住了两条路径的一部分等价关系（[API overview](API.md)），第 3 步换路径时以它为起点扩充。
 
-### 7.1 换路径之后（任务 3.2）
+### 7.1 三个宿主的运行路径（任务 3.2、3.12）
 
-#1204 合入后，三个宿主都通过 AgentCore 的 ABI Session 运行。组件测试仍可用
-`apps/cli/tests/helpers/hosted_run.zig` 装配旧 App。下面记录的是任务 3.2 完成时的
-中间状态和当时的统计命令，可在该节所列历史版本上复核。
+TUI、Web 和 daemon 都经 AgentCore 的 ABI Session 运行。三个宿主在
+`apps/cli/src/` 中只使用 Zig SDK 和 `base` 提供的接口。账号、配置、模型路由和启动策略
+由共享产品运行层组装。终端通过 `base.app.session_host.Terminal` 取得会话操作，
+Web 和 daemon 通过 `base.app.startup.Service` 接收单个会话或会话池。
+
+`apps/metacodes/main.zig` 将终端前端与运行层装配为 `metacodes`。CLI 先处理交接、
+目录参数和命令转发，再由 `startup.start` 使用前端回调执行命令或启动会话。
+`packages/runner/src/runner_main.zig` 继续独立构建 `metacodes-runner`。
+组件测试可以直接构造真实的 App。生产和测试的依赖边界见 §8.2。
+
+**迁移记录。** 以下是任务 3.2 完成时的中间状态和当时的统计命令。
 
 TUI、web 和 daemon 不再直接调 `agent_loop.run`，而是经 `App.hosted`（`HostedSession`，
 `packages/session/src/core/hosted_session.zig`）运行。宿主交给它的是一份分组的运行参数
@@ -398,11 +406,9 @@ EOF2
 取值：它们是 ABI 宿主的约定（Run 身份、宿主工具、Skill 目录、候选回复观察、流式重试次数、按工作区
 解析相对路径、不着色），TUI 设了会改变发给 provider 的字节或终端显示。
 
-**剩余引用清单（任务 3.12，main `e4c714a59` 时整理，之后按合入的改动更新）。** `apps/cli/src` 里 `metacodes-internal` 162 处、
-`metacodes-runner` 55 处（整理时 56 处，子命令转发去掉 1 处），`layer:check` 让两个数都只减不增（`doc/CI_DESIGN.md` §2）。TUI 现在经
-`apps/cli/src/kernel_runtime.zig` 持有一个进程级的 ABI Runtime，没有 ABI Session，所以 Runtime 级的表现在
-就能用，Session 级的表要等 TUI 改为持有 ABI Session，后者又要 Session 能提供 TUI 的全部工具和对象
-（META-367 第 3 部分的 a2、b、c、d）。下表按改走的地方分组，处数是 `"metacodes-…").路径` 的出现次数：
+**历史引用清单（任务 3.12）。** 下表记录从 `e4c714a59` 开始整理的迁移项和当时的接口可用性。
+盘点时 `apps/cli/src` 有 162 处 `metacodes-internal` 和 55 处 `metacodes-runner`。
+现在两项均为 0。执行 `zig build layer:check` 可复核源码计数和构建接线。
 
 | 组 | 引用（处数） | 主要文件 | 改走 | main 上有没有 |
 |---|---|---|---|---|
@@ -427,25 +433,21 @@ TUI 的 server 和启动装配直接使用它；运行器的旧模块转发到�
 HTTP `/spans` 的读取和 OTLP/JSON 包装已移到 `base.util.span_store`，内核仍负责记录 span。
 ABI 路径通过 `transcript.list_sessions` 返回的 `project_dir` 和已发布的 Session ID 找到存储目录，
 不再借用 `App` 的目录；从项目子目录启动时也读取实际内核会话的追踪。读取器保留 32 MiB 尾部、
-完整行及原 OTLP 编码规则。遥测开关通过 Runtime 设置下发；公共启动和其余 `App` 清理仍未完成。
+完整行及原 OTLP 编码规则。遥测开关通过 Runtime 设置下发；公共启动和 `App` 生命周期由运行层管理。
 
 宿主停止后台工作后仍保留 ABI Session 给已有 lease 读取；最终 destroy 成功后才释放回调后端、
 日志和包装器。初始化失败或销毁被拒绝时，这些资源保留到重试成功，Runtime 也不会提前销毁。
 web、单会话 daemon 的回调上下文由 Session 接管，多会话 daemon 的回收器保留完整关闭中的 slot。
 
-**哪个宿主现在就能切：没有一个能整体切。** web 和 daemon 的运行路径用到知识图谱召回（b）和遥测（c），REPL
-另外用到团队（a2）和扩展（d），所以三个宿主的运行路径都要等 META-367 做完。会话回看、`/kg` 命令和值类型
-现在改都会在切 Session 时重写，留到那时做；现在做了的只有子命令转发。
-
 **子命令转发。** 发行包里 `bin/metacodes` 旁边有 `bin/metacodes-runner`。`metacodes doctor`、`import`、`kg`、
-`kgd`、`ledger`、`sealed` 在 `main` 的第一步就交给它（`apps/cli/src/runner_forward.zig`）：按
+`kgd`、`ledger`、`sealed` 在 `cli.prepare` 中交给它（`apps/cli/src/runner_forward.zig`）：按
 `platform.paths.selfExeRealPath` 找到同目录的运行器，参数原样传，`METACODES_INVOKED_COMMAND` 带上 TUI 算好的
-命令名（运行器的提示用它，如 `import` 的 `--resume`）。转发在 `startup.begin` 之前，不改进程状态。POSIX 用
+命令名（运行器的提示用它，如 `import` 的 `--resume`）。转发在 `initializeProcess` 和 `startup.start` 之前。POSIX 用
 `execve` 换掉本进程；Windows 起子进程，只继承三个标准句柄，放进随本进程关闭而结束的 Job Object，本进程忽略
 Ctrl+C、等它结束并带回退出码（`platform.process.execReplacing`）。运行器缺失时报出期望的路径和修复办法，
 不回退到进程内；`install`、`update` 仍在 TUI 进程内，坏掉的安装还能靠它们修。
 
-剩余各组能不能用这套转发：
+迁移时对各组转发方式的评估如下。
 
 | 组 | 能否转发 |
 |---|---|
@@ -494,6 +496,13 @@ grep -rl '@import("cc")' apps/cli/tests | wc -l                                 
 
 ### 8.2 第 3 步：给 ABI 补表，TUI 只用 ABI 和 `base`
 
+任务 3.12 的依赖收紧已落实。`layers.zon` 中 `cli` 只允许依赖 `base` 和 `agentcore`。
+生产模块通过 `agentcore-sdk` 调用内核，`launcher` 负责链接 ABI 实现，并且是唯一同时装配
+`cc` 和 `metacodes-runner` 的产品入口。测试的 `cli_tests` 路径优先匹配
+`apps/cli/tests/`，测试夹具单独接入运行器和内部模块。独立运行器不依赖终端。
+
+下表保留原计划。产品功能通过共享运行层提供，任务 3.12 没有为宿主增加专属 ABI。
+
 | 编号 | 任务 | 对应 | 依赖 | 规模 |
 |---|---|---|---|---|
 | 3.0 | 在 `layer:check` 里把 `apps/cli/src` 对 `metacodes-internal` 和 `metacodes-runner` 的引用数设成只减不增（开始时 1331，`metacodes-runner` 后来加入，当时 56）：和 PR 的 base 比，`cli-internal-growth` 标签放行紧急修复（`doc/CI_DESIGN.md` §2） | — | 无 | S |
@@ -508,7 +517,7 @@ grep -rl '@import("cc")' apps/cli/tests | wc -l                                 
 | 3.9 | ABI：MCP、Skill 和自定义 agent 的管理 | §6.8 | 3.1 | M |
 | 3.10 | ABI：KG | §6.9 | 3.2 | S |
 | 3.11 | 第 4、5 类：呈现逻辑搬到 TUI（`teamwork.progress` 只迁 `Board` 显示缓存），三个通用函数下沉到 `base` | §5.4、§5.5 | 2.6 | S |
-| 3.12 | TUI 改成只依赖 ABI SDK 和 `base` 包：`cli` 的 `allowed_dependencies` 收到只剩这两项，引用数归零 | — | 3.3 到 3.11 | M |
+| 3.12 | 已完成。三个宿主仅依赖 ABI SDK 和 `base`，两项内部引用归零 | — | 3.3 到 3.11 | M |
 
 可以并行的：3.0 立刻可做。3.1 之后，3.3、3.4、3.9 可以同时开工（都在 `packages/ai` 或 `packages/coding`，但各自是独立的表）；3.5 依赖 3.4 的 provider 标识。3.2 是第 3 步的主路径，3.6、3.7、3.8、3.10 都等它。3.11 只依赖 `base` 包，随时可做。
 
