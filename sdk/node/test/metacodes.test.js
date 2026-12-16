@@ -789,7 +789,7 @@ test('an abort refused before admission is sent again once the Run is admitted',
   assert.equal(provider.requests.length, 0);
 });
 
-test('an abort after admission stops the Run once however often it is called', { skip, timeout: TIMEOUT }, async (t) => {
+test('repeated aborts after admission end the Run aborted without a provider request', { skip, timeout: TIMEOUT }, async (t) => {
   const provider = await withProvider(t, [['text', 'next']]);
   const { session } = open(t, { tools: [] }, provider, workspace(t));
   const stages = [];
@@ -811,6 +811,21 @@ test('an abort after admission stops the Run once however often it is called', {
   delete session._runThreadHook;
   assert.equal((await session.run('next')).stopReason, 'end_turn');
   assert.equal(provider.requests.length, 1);
+});
+
+test('close and closeAsync are refused while a Run waits to start', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['text', 'first'], ['text', 'second']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const first = session.run('first');
+  assert.throws(() => session.close(), /a Run is active/);
+  assert.equal((await first).stopReason, 'end_turn');
+  const second = session.run('second');
+  await assert.rejects(session.closeAsync(), /a Run is active/);
+  assert.equal((await second).stopReason, 'end_turn');
+  assert.ok(session._handle);
+  await session.closeAsync();
+  assert.equal(session._handle, null);
+  assert.equal(provider.requests.length, 2);
 });
 
 test('close during a Run is refused and keeps the handle', { skip, timeout: TIMEOUT }, async (t) => {

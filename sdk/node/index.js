@@ -764,6 +764,7 @@ class Session {
 
   async closeAsync() {
     if (!this._handle) return;
+    if (this._active && !this._active.started) throw new Error('a Run is active on this session');
     await this._native.sessionDestroyAsync(this._handle);
     this._handle = null;
     this._constraintCallbacks.clear();

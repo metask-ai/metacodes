@@ -87,7 +87,9 @@ event vocabulary is listed in
 [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md).
 `session.abort()` stops the active run and `session.submit(text)` adds user
 input to it; both may be called from another thread. A stream's run starts
-when you begin iterating the stream. A stream's `abort()` stops only the run
+when you begin iterating the stream, so a stream that is never iterated never
+runs, and until then `session.abort()` and `session.submit()` do not reach
+it. A stream's `abort()` stops only the run
 that stream started and does nothing once that run has ended or when the
 session refused to start it. Called before iteration, it ends the stream
 `aborted` without starting the run: no events (no `run_state`), `turns` is 0

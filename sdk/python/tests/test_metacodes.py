@@ -1150,7 +1150,7 @@ class PythonSdkTest(unittest.TestCase):
         self.expect_aborted_before_generating(events)
         self.assertEqual(provider.requests, [])
 
-    def test_an_abort_after_admission_stops_the_run_once_however_often_it_is_called(self) -> None:
+    def test_repeated_aborts_after_admission_reach_agentcore_once_and_end_the_run_aborted(self) -> None:
         with MockProvider([("text", "next")]) as provider:
             with metacodes.Runtime(tools=()) as runtime:
                 session = self.session(runtime, provider)

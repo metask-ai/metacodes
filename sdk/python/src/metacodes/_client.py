@@ -1024,11 +1024,12 @@ class Session:
     ) -> "EventStream":
         """Run ``prompt`` on a background thread and iterate over its events.
 
-        The Run starts when iteration begins. Iterating yields each event dict
-        as it arrives; afterwards ``stream.result`` holds the
-        :class:`RunResult`. ``stream.abort()`` before iteration ends the stream
-        ``aborted`` without starting the Run. ``stream_retry_budget`` is
-        :meth:`run`'s.
+        The Run starts when iteration begins, so a stream that is never
+        iterated never runs, and until then :meth:`abort` and :meth:`submit`
+        on the Session do not reach it. Iterating yields each event dict as it
+        arrives; afterwards ``stream.result`` holds the :class:`RunResult`.
+        ``stream.abort()`` before iteration ends the stream ``aborted`` without
+        starting the Run. ``stream_retry_budget`` is :meth:`run`'s.
         """
         return EventStream(self, prompt, max_turns, stream_retry_budget, constraints, request_gate)
 
