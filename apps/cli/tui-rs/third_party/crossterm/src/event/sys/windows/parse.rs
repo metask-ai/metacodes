@@ -392,7 +392,7 @@ mod tests {
             virtual_key_code: 0,
             virtual_scan_code: 0,
             u_char,
-            control_key_state: unsafe { std::mem::transmute::<u32, ControlKeyState>(0) },
+            control_key_state: unsafe { std::mem::zeroed() },
         }
     }
 
