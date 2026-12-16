@@ -123,8 +123,25 @@ pub const Frontend = struct {
     };
 };
 
-pub fn recordInvocation(argv: []const [:0]const u8) void {
-    started_as = if (argv.len > 0) argv[0] else null;
+const invokedCommand = invocation.invokedCommand;
+const dumpWrite = launch.dumpWrite;
+
+pub fn commands(io: std.Io) launch.Commands {
+    return .{
+        .install = .{
+            .defaults = configuration.installDefaults,
+            .pending_setup = configuration.pendingLocalSetup,
+        },
+        .mcp = .{ .io = io, .check = configuration.checkMcp },
+        .provider_keys = configuration.providerKeys,
+        .accounts = .{
+            .login_config = loginConfig,
+            .prepare_logout = prepareLogout,
+            .finish_metask_logout = finishMetaskLogout,
+            .refresh_signed_in_models = configuration.refreshSignedInModels,
+            .print_notices = configuration.printHostNotices,
+        },
+    };
 }
 
 pub fn begin(directories: launch.Directories) void {
@@ -1024,12 +1041,12 @@ pub fn lookUpStoredDefault(allocator: std.mem.Allocator, config: types.Config, m
     return routing.lookUpStoredDefault(allocator, config, metask, invokedCommand);
 }
 pub const keptMetaskList = routing.keptMetaskList;
-pub fn prepareLogout(arena: std.mem.Allocator, io: std.Io, state_dir: []const u8, provider: []const u8) ?[]const u8 {
+fn prepareLogout(arena: std.mem.Allocator, io: std.Io, state_dir: []const u8, provider: []const u8) ?[]const u8 {
     if (!std.ascii.eqlIgnoreCase(provider, "metask")) return null;
     return routing.metaskGatewayDefault(arena, io, state_dir);
 }
 
-pub fn finishMetaskLogout(arena: std.mem.Allocator, state_dir: []const u8, gateway_default: ?[]const u8, default_cleared: bool) provider_keys.MetaskLogout {
+fn finishMetaskLogout(arena: std.mem.Allocator, state_dir: []const u8, gateway_default: ?[]const u8, default_cleared: bool) provider_keys.MetaskLogout {
     const variable = "METASK_API_KEY";
     var result: provider_keys.MetaskLogout = .{
         .default_cleared = default_cleared or (if (gateway_default) |pin| routing.forgetStoredDefault(arena, state_dir, pin) else false),
@@ -1059,7 +1076,7 @@ fn metaskKeySource(oauth_first: bool, local_key: bool, login: startup_view.Login
     return null;
 }
 
-pub fn loginConfig(gpa: std.mem.Allocator, arena: std.mem.Allocator, state_dir: []const u8) !provider_keys.LoginConfig {
+fn loginConfig(gpa: std.mem.Allocator, arena: std.mem.Allocator, state_dir: []const u8) !provider_keys.LoginConfig {
     const Config = struct {
         arena: std.mem.Allocator,
         state_dir: []const u8,
@@ -1228,33 +1245,6 @@ fn keepRuntimeKeyFdFromChildren() void {
     pfs.makeCloseOnExec(fd) catch {};
 }
 
-/// Argv[0], recorded by `main` for `invokedCommand`.
-var started_as: ?[]const u8 = null;
-
-var forwarded_as: ?[]const u8 = null;
-
-pub fn recordForwardedCommand(allocator: std.mem.Allocator) void {
-    const paths = @import("metacodes-internal").platform.paths;
-    const name = allocator.dupe(u8, paths.invokedCommandEnv() orelse return) catch return;
-    const accepted = invocation.nameOf(name) orelse return;
-    if (accepted.len == name.len) forwarded_as = name;
-}
-
-/// The command the user ran (`metacodes-dev` for a side-by-side development
-/// install), for the hints that tell them what to run next: a hint naming
-/// another install's command signs in that install, not this one (#482).
-/// Resolved only when a hint is printed; `scratch` holds the launcher while
-/// it is checked.
-pub fn invokedCommand(scratch: std.mem.Allocator) []const u8 {
-    if (forwarded_as) |name| return name;
-    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
-    return invocation.commandName(scratch, .{
-        .launcher = @import("metacodes-internal").platform.paths.launcherEnv(),
-        .argv0 = started_as,
-        .self_exe = @import("metacodes-internal").platform.paths.selfExeRealPath(&exe_buf),
-    });
-}
-
 /// What a run prints when it finds no credential: the ways to sign in, as
 /// commands of the install that printed it (`command`), the default sign-in
 /// that a plain launch reads first. `printLocalConfigHint` and
@@ -1416,17 +1406,6 @@ fn sessionMode(config: types.Config) ?SessionMode {
 /// for. Only that frontend shows a prompt before its MCP servers connect.
 pub fn interactiveRepl(config: types.Config) bool {
     return sessionMode(config) == .interactive;
-}
-
-/// Write pipeable command output directly to stdout, without routing it through
-/// stderr-oriented diagnostics or a buffered logger.
-pub fn dumpWrite(bytes: []const u8) void {
-    var pos: usize = 0;
-    while (pos < bytes.len) {
-        const n = pfs.write(1, bytes[pos..][0 .. bytes.len - pos]);
-        if (n <= 0) break;
-        pos += @as(usize, @intCast(n));
-    }
 }
 
 fn dumpPromptAndExit(app: *app_mod.App) noreturn {
