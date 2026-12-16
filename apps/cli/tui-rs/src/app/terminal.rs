@@ -403,22 +403,51 @@ fn shell(command: &str) -> Option<std::process::ExitStatus> {
 }
 
 #[cfg(windows)]
-fn shell(command: &str) -> Option<std::process::ExitStatus> {
+fn run_editor_process(editor: &str, path: &Path) -> Option<std::process::ExitStatus> {
     use std::os::windows::process::CommandExt;
-    Command::new("cmd.exe")
-        .raw_arg(format!("/D /S /C \"{command}\""))
-        .status()
-        .ok()
+    match windows_editor_command(editor, Path::new(editor).is_file()) {
+        WindowsEditorCommand::Program => Command::new(editor).arg(path).status().ok(),
+        WindowsEditorCommand::CmdLine(line) => Command::new("cmd.exe")
+            .env(EDIT_PATH_ENV, path)
+            .raw_arg(format!("/D /S /C \"{line}\""))
+            .status()
+            .ok(),
+    }
 }
 
 #[cfg(not(windows))]
-pub fn quote_path(path: &str) -> String {
-    shell_quote_single(path)
+fn run_editor_process(editor: &str, path: &Path) -> Option<std::process::ExitStatus> {
+    shell(&format!(
+        "{editor} {}",
+        shell_quote_single(&path.display().to_string())
+    ))
 }
 
-#[cfg(windows)]
-pub fn quote_path(path: &str) -> String {
-    format!("\"{path}\"")
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+enum WindowsEditorCommand {
+    Program,
+    CmdLine(String),
+}
+
+#[cfg(any(windows, test))]
+const EDIT_PATH_ENV: &str = "METACODES_EDIT_PATH";
+
+#[cfg(any(windows, test))]
+fn windows_editor_command(editor: &str, editor_is_file: bool) -> WindowsEditorCommand {
+    if editor_is_file {
+        WindowsEditorCommand::Program
+    } else {
+        WindowsEditorCommand::CmdLine(format!("{editor} \"%{EDIT_PATH_ENV}%\""))
+    }
+}
+
+fn finish_edited_text(raw: &str) -> String {
+    let mut text = raw.replace("\r\n", "\n").replace('\r', "\n");
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    text
 }
 
 pub fn run_editor(target: &EditTarget, text: &str) -> EditOutcome {
@@ -439,8 +468,7 @@ fn edit_file(editor: &str, path: &Path) -> EditOutcome {
         .write(true)
         .create_new(true)
         .open(path);
-    let command = format!("{editor} {}", quote_path(&path.display().to_string()));
-    match shell(&command) {
+    match run_editor_process(editor, path) {
         Some(status) => EditOutcome::Status(status_code(status)),
         None => EditOutcome::Failed,
     }
@@ -451,8 +479,7 @@ fn edit_buffer(editor: &str, text: &str) -> EditOutcome {
     if write_private(&path, text).is_err() {
         return EditOutcome::Failed;
     }
-    let command = format!("{editor} {}", quote_path(&path.display().to_string()));
-    let status = shell(&command);
+    let status = run_editor_process(editor, &path);
     let read = std::fs::read(&path);
     let _ = std::fs::remove_file(&path);
     let Some(status) = status else {
@@ -462,13 +489,7 @@ fn edit_buffer(editor: &str, text: &str) -> EditOutcome {
         return EditOutcome::Status(status_code(status));
     }
     match read {
-        Ok(bytes) => {
-            let mut text = String::from_utf8_lossy(&bytes).into_owned();
-            if text.ends_with('\n') {
-                text.pop();
-            }
-            EditOutcome::Text(text)
-        }
+        Ok(bytes) => EditOutcome::Text(finish_edited_text(&String::from_utf8_lossy(&bytes))),
         Err(_) => EditOutcome::Failed,
     }
 }
@@ -489,4 +510,61 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     std::fs::write(path, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WindowsEditorCommand;
+    use super::finish_edited_text;
+    use super::windows_editor_command;
+
+    #[test]
+    fn a_crlf_save_reads_back_with_unix_line_breaks() {
+        assert_eq!(finish_edited_text("a\r\nb\r\n"), "a\nb");
+    }
+
+    #[test]
+    fn a_bare_carriage_return_is_a_line_break_too() {
+        assert_eq!(finish_edited_text("a\rb\r"), "a\nb");
+    }
+
+    #[test]
+    fn a_cr_before_an_lf_is_one_break_not_two() {
+        assert_eq!(finish_edited_text("a\r\nb"), "a\nb");
+        assert_eq!(finish_edited_text("a\r\r\nb"), "a\n\nb");
+    }
+
+    #[test]
+    fn only_one_trailing_break_is_dropped() {
+        assert_eq!(finish_edited_text("a\n\n"), "a\n");
+        assert_eq!(finish_edited_text("a\r\n\r\n"), "a\n");
+    }
+
+    #[test]
+    fn text_without_a_trailing_break_is_kept() {
+        assert_eq!(finish_edited_text("a"), "a");
+        assert_eq!(finish_edited_text(""), "");
+    }
+
+    #[test]
+    fn an_editor_that_is_a_file_is_started_without_cmd() {
+        assert_eq!(
+            windows_editor_command(r"C:\Program Files\Ed\ed.exe", true),
+            WindowsEditorCommand::Program
+        );
+    }
+
+    #[test]
+    fn a_command_line_editor_gets_the_path_from_the_environment() {
+        assert_eq!(
+            windows_editor_command("code --wait", false),
+            WindowsEditorCommand::CmdLine(r#"code --wait "%METACODES_EDIT_PATH%""#.into())
+        );
+        assert_eq!(
+            windows_editor_command(r#""C:\Program Files\Ed\ed.exe" --wait"#, false),
+            WindowsEditorCommand::CmdLine(
+                r#""C:\Program Files\Ed\ed.exe" --wait "%METACODES_EDIT_PATH%""#.into()
+            )
+        );
+    }
 }

@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use serde_json::Value;
 use serde_json::json;
 
+use crate::path_style::PathStyle;
+
 use super::ReminderContext;
 use super::Route;
 use super::Unbound;
@@ -184,8 +186,7 @@ pub fn read_config(state_root: &Path) -> ConfigFacts {
 }
 
 fn trim_separators(path: &str) -> &str {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() { "/" } else { trimmed }
+    PathStyle::HOST.trim_trailing(path)
 }
 
 pub fn directory_key(cwd: &Path) -> String {

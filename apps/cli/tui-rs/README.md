@@ -59,6 +59,11 @@ route and its credential come from the flags, the provider environment
 variables, `config.json` and the stored logins, by the built-in interface's
 rules ([doc/LOCAL_CONFIG.md](../../../doc/LOCAL_CONFIG.md)).
 
+On Windows the home directory is `HOME` when it is a drive path (`X:\...` or
+`X:/...`) or a UNC path, and `HOME` written as an MSYS path (`/c/Users/name`,
+`/cygdrive/c/...`) is translated to `C:\Users\name`. Any other `HOME` falls
+back to `USERPROFILE`. Unix paths are used as they are.
+
 The launcher says which key inserts a newline in this terminal in
 `METACODES_TUI_NEWLINE`: `shift-enter`, `ctrl-j` or `backslash`, then
 optionally `:` and why Shift+Enter is not the key yet (`setup-available`,

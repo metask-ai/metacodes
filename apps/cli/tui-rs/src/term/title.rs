@@ -1,3 +1,5 @@
+use crate::path_style::PathStyle;
+
 pub const MAX_TITLE_CHARS: usize = 240;
 pub const SAVE: &str = "\x1b[22;0t";
 pub const RESTORE: &str = "\x1b]0;\x07\x1b[23;0t";
@@ -23,17 +25,18 @@ pub fn compose(dir: &str, phase: Phase) -> String {
 }
 
 pub fn dir_label(cwd: &str) -> &str {
+    dir_label_in(cwd, PathStyle::HOST)
+}
+
+pub fn dir_label_in(cwd: &str, style: PathStyle) -> &str {
     if cwd.is_empty() {
         return "metacodes";
     }
-    let trimmed = cwd.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return "/";
+    let trimmed = style.trim_trailing(cwd);
+    if style.is_root(trimmed) {
+        return trimmed;
     }
-    match trimmed.rfind('/') {
-        Some(i) => &trimmed[i + 1..],
-        None => trimmed,
-    }
+    style.file_name(trimmed)
 }
 
 fn is_title_whitespace(c: char) -> bool {

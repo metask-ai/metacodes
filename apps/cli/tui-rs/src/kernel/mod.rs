@@ -674,8 +674,8 @@ pub fn resolve_state_root(
     {
         root
     } else {
-        let home = given(home).ok_or(StateRootError::NoStateRoot)?;
-        std::path::Path::new(&home).join(DEFAULT_STATE_DIR)
+        let home = home_from_in(home, None, cfg!(windows)).ok_or(StateRootError::NoStateRoot)?;
+        home.join(DEFAULT_STATE_DIR)
     };
     Ok(trim_trailing_separators(without_verbatim(root)))
 }
@@ -768,7 +768,67 @@ pub fn home_from(
     home: Option<std::ffi::OsString>,
     profile: Option<std::ffi::OsString>,
 ) -> Option<std::path::PathBuf> {
-    env_path(home).or_else(|| env_path(profile))
+    home_from_in(home, profile, cfg!(windows))
+}
+
+pub fn home_from_in(
+    home: Option<std::ffi::OsString>,
+    profile: Option<std::ffi::OsString>,
+    windows: bool,
+) -> Option<std::path::PathBuf> {
+    if !windows {
+        return env_path(home).or_else(|| env_path(profile));
+    }
+    if let Some(native) = env_path(home.clone())
+        .as_deref()
+        .and_then(std::path::Path::to_str)
+        .and_then(windows_home_text)
+    {
+        return Some(std::path::PathBuf::from(native));
+    }
+    env_path(profile).or_else(|| env_path(home))
+}
+
+fn windows_home_text(home: &str) -> Option<String> {
+    if is_windows_absolute(home) {
+        return Some(home.to_string());
+    }
+    msys_drive_home(home)
+}
+
+fn is_windows_absolute(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return true;
+    }
+    let unc = path.strip_prefix(r"\\").or_else(|| path.strip_prefix("//"));
+    unc.is_some_and(|rest| {
+        let mut parts = rest.split(['\\', '/']).filter(|part| !part.is_empty());
+        parts.next().is_some() && parts.next().is_some()
+    })
+}
+
+fn msys_drive_home(path: &str) -> Option<String> {
+    let rest = path
+        .strip_prefix("/cygdrive/")
+        .or_else(|| path.strip_prefix('/'))?;
+    let mut chars = rest.chars();
+    let letter = chars.next().filter(char::is_ascii_alphabetic)?;
+    let tail = chars.as_str();
+    let tail = match tail.strip_prefix('/') {
+        Some(tail) => tail,
+        None if tail.is_empty() => "",
+        None => return None,
+    };
+    Some(format!(
+        "{}:\\{}",
+        letter.to_ascii_uppercase(),
+        tail.replace('/', "\\")
+    ))
 }
 
 pub fn env_path(value: Option<std::ffi::OsString>) -> Option<std::path::PathBuf> {

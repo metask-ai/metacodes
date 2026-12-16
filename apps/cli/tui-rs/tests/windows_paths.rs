@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::path::Path;
 use std::path::PathBuf;
 
 use crossterm::event::KeyModifiers;
@@ -12,7 +13,9 @@ use metacodes_tui::app::terminal::Selection;
 use metacodes_tui::app::terminal::SelectionState;
 use metacodes_tui::app::terminal::web_url;
 use metacodes_tui::kernel::home_from;
+use metacodes_tui::kernel::home_from_in;
 use metacodes_tui::kernel::without_verbatim;
+use metacodes_tui::path_style::PathStyle;
 use metacodes_tui::term::env::TerminalEnv;
 use metacodes_tui::term::input::AnswerFilter;
 use metacodes_tui::transcript::CellKind;
@@ -24,7 +27,7 @@ fn some(s: &str) -> Option<OsString> {
 #[test]
 fn home_prefers_home_then_the_windows_profile() {
     assert_eq!(
-        home_from(some("/h"), some(r"C:\Users\p")),
+        home_from_in(some("/h"), some(r"C:\Users\p"), false),
         Some(PathBuf::from("/h"))
     );
     assert_eq!(
@@ -535,4 +538,162 @@ fn clipboard_text_ends_at_its_terminator_and_keeps_every_character_before_it() {
     assert_eq!(text_from_utf16(&[0]), "");
     assert_eq!(text_from_utf16(&[]), "");
     assert_eq!(text_from_utf16(&[0xd800, u16::from(b'a')]), "\u{fffd}a");
+}
+
+#[test]
+fn a_windows_path_takes_both_slashes_and_a_posix_path_only_the_forward_one() {
+    let windows = PathStyle::new(true);
+    let posix = PathStyle::new(false);
+    assert!(windows.is_separator('/'));
+    assert!(windows.is_separator('\\'));
+    assert!(posix.is_separator('/'));
+    assert!(!posix.is_separator('\\'));
+}
+
+#[test]
+fn trailing_separators_are_trimmed_but_a_drive_root_keeps_its_slash() {
+    let windows = PathStyle::new(true);
+    assert_eq!(windows.trim_trailing(r"C:\"), r"C:\");
+    assert_eq!(windows.trim_trailing(r"C:\Users\me\"), r"C:\Users\me");
+    assert_eq!(windows.trim_trailing(r"C:\Users\me\\/"), r"C:\Users\me");
+    assert_eq!(windows.trim_trailing(r"\\server\share\"), r"\\server\share");
+    assert_eq!(windows.trim_trailing("/"), "/");
+    let posix = PathStyle::new(false);
+    assert_eq!(posix.trim_trailing("/home/u/proj/"), "/home/u/proj");
+    assert_eq!(posix.trim_trailing(r"/home/u/odd\"), r"/home/u/odd\");
+    assert_eq!(posix.trim_trailing("/"), "/");
+    assert_eq!(posix.trim_trailing(""), "/");
+}
+
+#[test]
+fn only_a_drive_or_filesystem_root_counts_as_a_root() {
+    assert!(PathStyle::new(true).is_root(r"C:\"));
+    assert!(PathStyle::new(true).is_root("/"));
+    assert!(!PathStyle::new(true).is_root("C:"));
+    assert!(!PathStyle::new(true).is_root(r"C:\Users"));
+    assert!(!PathStyle::new(false).is_root(r"C:\"));
+    assert!(PathStyle::new(false).is_root("/"));
+}
+
+#[test]
+fn the_last_component_is_split_on_each_platforms_separators() {
+    assert_eq!(PathStyle::new(true).file_name(r"C:\Users\me\proj"), "proj");
+    assert_eq!(PathStyle::new(true).file_name(r"C:\a\b.txt"), "b.txt");
+    assert_eq!(PathStyle::new(false).file_name("/a/b.txt"), "b.txt");
+    assert_eq!(PathStyle::new(false).file_name(r"/a/b\c.txt"), r"b\c.txt");
+}
+
+#[test]
+fn the_title_names_the_directory_on_either_platform() {
+    use metacodes_tui::term::title::dir_label_in;
+    let windows = PathStyle::new(true);
+    assert_eq!(dir_label_in(r"C:\Users\me\proj", windows), "proj");
+    assert_eq!(dir_label_in(r"C:\Users\me\proj\", windows), "proj");
+    assert_eq!(dir_label_in(r"C:\", windows), r"C:\");
+    assert_eq!(dir_label_in("", windows), "metacodes");
+    let posix = PathStyle::new(false);
+    assert_eq!(dir_label_in("/home/u/proj/", posix), "proj");
+    assert_eq!(dir_label_in("/", posix), "/");
+    assert_eq!(dir_label_in(r"/home/u/odd\dir", posix), r"odd\dir");
+}
+
+#[test]
+fn a_tilde_prefix_expands_to_home_with_its_own_separator() {
+    use metacodes_tui::commands::add_dir::expand_home;
+    let home = Path::new("/h");
+    assert_eq!(
+        expand_home("~/proj", Some(home), PathStyle::new(false)),
+        Path::new("/h").join("proj")
+    );
+    assert_eq!(
+        expand_home(
+            r"~\proj",
+            Some(Path::new(r"C:\Users\p")),
+            PathStyle::new(true)
+        ),
+        Path::new(r"C:\Users\p").join("proj")
+    );
+    assert_eq!(
+        expand_home(r"~\proj", Some(home), PathStyle::new(false)),
+        Path::new(r"~\proj")
+    );
+    assert_eq!(
+        expand_home("~/proj", None, PathStyle::new(false)),
+        Path::new("~/proj")
+    );
+    assert_eq!(
+        expand_home("proj", Some(home), PathStyle::new(true)),
+        Path::new("proj")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_backslash_is_an_ordinary_character_in_a_posix_path_completion() {
+    use metacodes_tui::composer::complete::at_candidates;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(r"sub\x.txt"), "").unwrap();
+    let done = at_candidates(r"@sub\x", 6, dir.path(), 0);
+    assert_eq!(done.candidates, vec![r"sub\x.txt".to_string()]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_typed_windows_directory_completes_its_children() {
+    use metacodes_tui::composer::complete::at_candidates;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("sub")).unwrap();
+    std::fs::write(dir.path().join("sub").join("x.txt"), "").unwrap();
+    let done = at_candidates(r"@sub\x", 6, dir.path(), 0);
+    assert_eq!(done.candidates, vec!["x.txt".to_string()]);
+}
+
+#[test]
+fn a_windows_home_is_used_as_typed_or_translated_from_an_msys_path() {
+    let windows = |home: Option<&str>, profile: Option<&str>| {
+        home_from_in(home.map(Into::into), profile.map(Into::into), true)
+    };
+    for (home, expected) in [
+        (r"C:\Users\a", r"C:\Users\a"),
+        ("c:/Users/a", "c:/Users/a"),
+        (r"\\srv\share\a", r"\\srv\share\a"),
+        ("//srv/share/a", "//srv/share/a"),
+        ("/c/Users/a", r"C:\Users\a"),
+        ("/C/Users/a", r"C:\Users\a"),
+        ("/d", r"D:\"),
+        ("/cygdrive/e/x", r"E:\x"),
+    ] {
+        assert_eq!(
+            windows(Some(home), None),
+            Some(PathBuf::from(expected)),
+            "HOME={home}"
+        );
+    }
+    for home in ["/home/a", "", "relative\\path", "/ab/c"] {
+        assert_eq!(
+            windows(Some(home), Some(r"C:\Users\p")),
+            Some(PathBuf::from(r"C:\Users\p")),
+            "HOME={home}"
+        );
+    }
+    assert_eq!(
+        windows(Some("/home/a"), None),
+        Some(PathBuf::from("/home/a"))
+    );
+    assert_eq!(
+        windows(None, Some(r"C:\Users\p")),
+        Some(PathBuf::from(r"C:\Users\p"))
+    );
+}
+
+#[test]
+fn a_posix_home_is_never_translated() {
+    assert_eq!(
+        home_from_in(some("/c/Users/a"), some(r"C:\Users\p"), false),
+        Some(PathBuf::from("/c/Users/a"))
+    );
+    assert_eq!(
+        home_from_in(some("/d"), None, false),
+        Some(PathBuf::from("/d"))
+    );
 }
