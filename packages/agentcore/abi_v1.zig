@@ -13651,6 +13651,110 @@ test "issue #1557: a decision or a permission prompt off the Run's thread leaves
     try std.testing.expect(fake.pending_permission != null);
 }
 
+const Issue1557Fixture = struct {
+    tmp: std.testing.TmpDir,
+    native_runtime: *core.agent_session.AgentRuntime,
+    native_session: *core.agent_session.AgentSession,
+    fake: AbiSession,
+    event_ctx: u8 = 0,
+    run: core.agent_session.AdmittedRun,
+
+    fn init(self: *Issue1557Fixture, parent_call: []const u8, parent_tool: []const u8) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const root_len = try self.tmp.dir.realPath(std.testing.io, &root_buffer);
+        self.native_runtime = try core.agent_session.AgentRuntime.create(std.testing.allocator, .{ .builtin_tools = &.{"Read"} });
+        errdefer self.native_runtime.destroy() catch unreachable;
+        self.native_session = try self.native_runtime.createSession(.{
+            .provider_kind = .anthropic,
+            .api_key = "test-key",
+            .model = "test-model",
+            .workspace = .{ .root = root_buffer[0..root_len], .shell = .unrestricted },
+            .allowed_tools = &.{"Read"},
+        });
+        errdefer self.native_session.destroy() catch unreachable;
+        const a = self.native_session.allocator;
+        const blocks = try a.alloc(core.message.Block, 1);
+        errdefer a.free(blocks);
+        const id_owned = try a.dupe(u8, parent_call);
+        errdefer a.free(id_owned);
+        const name_owned = try a.dupe(u8, parent_tool);
+        errdefer a.free(name_owned);
+        const input_owned = try a.dupe(u8, "{}");
+        errdefer a.free(input_owned);
+        blocks[0] = .{ .tool_use = .{ .id = id_owned, .name = name_owned, .input = input_owned } };
+        try self.native_session.conversation.append(.{ .role = .assistant, .blocks = blocks });
+        self.fake = AbiSession{
+            .callbacks = std.mem.zeroes(wire.SessionCallbacksV1),
+            .callback_status = .init(wire.STATUS_OK),
+            .facade_poisoned = .init(false),
+            .core_session = self.native_session,
+        };
+        self.fake.permission_audit = try session_permission.AuditTrail.init(std.testing.allocator);
+        self.event_ctx = 0;
+        self.run = try self.native_session.admitRun(1, TestEventSink.sink(&self.event_ctx));
+    }
+
+    fn deinit(self: *Issue1557Fixture) void {
+        _ = self.run.finishWithoutConversation() catch {};
+        self.fake.clearStagedPermission();
+        if (self.fake.permission_audit) |*audit| audit.deinit();
+        self.fake.permission_state.deinit();
+        self.native_session.destroy() catch unreachable;
+        self.native_runtime.destroy() catch unreachable;
+        self.tmp.cleanup();
+    }
+
+    fn publish(self: *Issue1557Fixture, id: []const u8, tool: []const u8, allowed: bool) bool {
+        return self.fake.publishStagedPermission(self.native_session.session_id, 1, .{ .policy_decision = .{
+            .trace_id = [_]u8{0} ** 12,
+            .depth = 0,
+            .id = id,
+            .tool = tool,
+            .decision = if (allowed) "allow" else "deny",
+            .source = "permission_chain",
+            .allowed = allowed,
+        } });
+    }
+};
+
+test "issue #1557: a foreground sub-agent's decision inside a Skill frame does not poison the Run at the parent's next unknown-tool refusal" {
+    var fixture: Issue1557Fixture = undefined;
+    try fixture.init("toolu_unknown", "NoSuchTool");
+    defer fixture.deinit();
+    const tools = [_][]const u8{"Read"};
+    const frame = try policy_frame.PolicyFrame.createRoot(std.testing.allocator, &tools, .unrestricted, .default, .{ .alloc = std.testing.allocator });
+    defer frame.release();
+    const run_resources = try RunResources.create(&fixture.fake, null, null, null);
+    defer run_resources.release();
+    var sub_agent_permission = fixture.native_session.permission_ctx.scopedDerive(null);
+    sub_agent_permission.decision_override = .{ .ctx = run_resources, .decideFn = RunResources.decide, .decideCallFn = RunResources.decideCall };
+    const skill_resources = try @import("child_tool_policy.zig").Resources.capture(run_resources.lease(), frame, null, &.{}, &sub_agent_permission);
+    defer skill_resources.release();
+    sub_agent_permission.tool_call_id = "toolu_child_read";
+    _ = core.permission.checkPermission(&sub_agent_permission, "Read", "{\"file_path\":\"b.txt\"}");
+    try std.testing.expect(fixture.fake.staged_permission_provenance != null);
+
+    try std.testing.expect(fixture.publish("toolu_unknown", "NoSuchTool", false));
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.fake.callback_status.load(.acquire));
+    try std.testing.expect(fixture.fake.staged_permission_provenance == null);
+    try std.testing.expectEqual(@as(usize, 0), fixture.fake.permission_audit.?.count());
+}
+
+test "issue #1557: a sub-agent's staged Read is dropped at the parent's own Read event under another call id, so the parent's call carries none of the sub-agent's provenance" {
+    var fixture: Issue1557Fixture = undefined;
+    try fixture.init("toolu_parent_read", "Read");
+    defer fixture.deinit();
+    _ = AbiSession.permissionCallDecisionOverride(&fixture.fake, "toolu_child_read", "Read", "{\"file_path\":\"child.txt\"}", .undecided);
+    try std.testing.expect(fixture.fake.staged_permission_provenance != null);
+
+    try std.testing.expect(fixture.publish("toolu_parent_read", "Read", true));
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.fake.callback_status.load(.acquire));
+    try std.testing.expect(fixture.fake.staged_permission_provenance == null);
+    try std.testing.expectEqual(@as(usize, 0), fixture.fake.permission_audit.?.count());
+}
+
 test "Revision 31 AgentCore allow_tool and deny_tool are kept for the whole Tool at once, below the Core safety ceiling and across modes" {
     const Probe = struct {
         var calls: usize = 0;

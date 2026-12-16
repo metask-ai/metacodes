@@ -28986,7 +28986,6 @@ test "L2 issue #1557: a foreground Task whose sub-agent calls Read leaves nothin
 }
 
 test "L2 issue #1557: a TaskBatch whose sub-agent calls Read leaves nothing staged, so the parent's next unknown tool is refused and the Session stays usable" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
     var fixture: AuthFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
