@@ -49,8 +49,9 @@ impl AgentSwitcher {
     }
 
     pub fn page_down(&mut self, total: usize, rows: usize) {
-        self.view_top = (self.top(total, rows) + VIEW_PAGE_STEP).min(total.saturating_sub(rows));
-        self.at_bottom = false;
+        let max_top = total.saturating_sub(rows);
+        self.view_top = (self.top(total, rows) + VIEW_PAGE_STEP).min(max_top);
+        self.at_bottom = self.view_top >= max_top;
     }
 
     pub fn close(&mut self) {

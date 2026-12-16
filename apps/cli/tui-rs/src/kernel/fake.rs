@@ -804,6 +804,8 @@ impl Kernel for FakeKernel {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
             permission_mode: "default".into(),
+            bypass_disabled: false,
+            auto_disabled: false,
             unbound: self.unbound.clone(),
             started_without_metask_sign_in: false,
             first_start: false,

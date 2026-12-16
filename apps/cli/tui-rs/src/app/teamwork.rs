@@ -308,13 +308,17 @@ pub fn started(state: &mut UiState, outcome: Result<String, String>) -> Vec<Effe
 pub fn key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
     let p = state.teamwork.as_mut()?;
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let plain = !key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
     match p.stage {
+        Stage::Deciding if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) => None,
         Stage::Deciding => Some(match key.code {
             KeyCode::Char('c') if ctrl => decide(state, "reject", None),
             KeyCode::Esc => decide(state, "reject", None),
-            KeyCode::Char('y' | 'Y') => decide(state, "approve", None),
-            KeyCode::Char('n' | 'N') => decide(state, "reject", None),
-            KeyCode::Char('e' | 'E') => {
+            KeyCode::Char('y' | 'Y') if plain => decide(state, "approve", None),
+            KeyCode::Char('n' | 'N') if plain => decide(state, "reject", None),
+            KeyCode::Char('e' | 'E') if plain => {
                 p.stage = Stage::Editing;
                 p.edit.clear();
                 vec![Effect::Redraw]
@@ -339,7 +343,7 @@ pub fn key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
                 p.edit.pop();
                 vec![Effect::Redraw]
             }
-            KeyCode::Char(c) if !ctrl => {
+            KeyCode::Char(c) if plain && !c.is_control() => {
                 p.edit.push(c);
                 vec![Effect::Redraw]
             }

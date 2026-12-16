@@ -506,21 +506,18 @@ pub fn execute(ctx: *const ToolContext, args: []const u8) anyerror![]u8 {
     // ── 权限门:ApplyPatch 的 arg 是不透明 `patch`,path 级 deny 规则 / protected paths 用
     //    tool_name 或 file_path 都匹配不到 → 会绕过整套细粒度权限。补救:phase 2 前把每个计划
     //    路径当 Write 语义逐个喂回权限引擎,任一 deny 或 protected → 整批拒(对齐 Linus 要求)。
-    //    bypass 模式(用户明确豁免一切门)跳过。批量的单次 tool 审批不覆盖 explicit deny/protected。
-    //    Read the effective mode: a bypass the settings disable is not bypass here either.
+    //    批量的单次 tool 审批不覆盖 explicit deny/protected。
     if (ctx.permission_ctx) |pctx| {
-        if (pctx.effectiveMode() != .bypass) {
-            const settings_mod = @import("metacodes-guard").permission.settings;
-            for (plans.items) |pl| {
-                if (settings_mod.isProtectedPath(pl.path)) {
-                    setDetail(ctx, allocator, "apply_patch denied: '{s}' is a protected path — edit it individually with Edit/Write so it can be approved.", .{pl.path});
-                    return error.PermissionDenied;
-                }
-                const fp_args = try std.fmt.allocPrint(arena, "{{\"file_path\":\"{s}\"}}", .{pl.path});
-                if (@import("metacodes-guard").permission_root.checkPermission(pctx, "Write", fp_args) == .deny) {
-                    setDetail(ctx, allocator, "apply_patch denied: writing '{s}' is blocked by a permission deny rule.", .{pl.path});
-                    return error.PermissionDenied;
-                }
+        const settings_mod = @import("metacodes-guard").permission.settings;
+        for (plans.items) |pl| {
+            if (settings_mod.isProtectedPath(pl.path)) {
+                setDetail(ctx, allocator, "apply_patch denied: '{s}' is a protected path — edit it individually with Edit/Write so it can be approved.", .{pl.path});
+                return error.PermissionDenied;
+            }
+            const fp_args = try std.fmt.allocPrint(arena, "{{\"file_path\":\"{s}\"}}", .{pl.path});
+            if (@import("metacodes-guard").permission_root.checkPermission(pctx, "Write", fp_args) == .deny) {
+                setDetail(ctx, allocator, "apply_patch denied: writing '{s}' is blocked by a permission deny rule.", .{pl.path});
+                return error.PermissionDenied;
             }
         }
     }
@@ -1050,17 +1047,44 @@ test "execute: protected path(.env)拦住 ApplyPatch(不再绕过细粒度权限
     try testing.expectEqualStrings("SECRET=1\n", kept);
 }
 
-test "execute: a bypass the settings disable does not skip the path gate; allowed, it does" {
+test "execute: a deny rule on Write blocks ApplyPatch on a path no protected-path rule names" {
     const a = testing.allocator;
     const permission = @import("metacodes-guard").permission_root;
     const settings_mod = @import("metacodes-guard").permission.settings;
-    const no_rules: []const settings_mod.Rule = &.{};
-    const off_layers = [_]settings_mod.Layer{
-        .{ .source = .managed, .allow = no_rules, .ask = no_rules, .deny = no_rules, .disable_bypass_permissions_mode = true },
-    };
-    const bypass_off = settings_mod.MergedSettings{ .layers = &off_layers, .allocator = a };
-    const plain_layers = [_]settings_mod.Layer{.{ .source = .managed, .allow = no_rules, .ask = no_rules, .deny = no_rules }};
-    const plain = settings_mod.MergedSettings{ .layers = &plain_layers, .allocator = a };
+    var deny_write = try settings_mod.buildRuleSet(a, .{ .deny = &.{"Write"} }, .{});
+    defer deny_write.deinit();
+
+    var pb: [256]u8 = undefined;
+    const fpath = tt.path(&pb, "notes.txt");
+    defer pfs.unlinkPath(fpath.ptr) catch {};
+    {
+        const fd = pfs.open(fpath.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        try testing.expect(fd >= 0);
+        _ = pfs.write(fd, "ORIGINAL\n");
+        _ = pfs.close(fd);
+    }
+    const patch_body = try std.fmt.allocPrint(a, "*** Begin Patch\\n*** Update File: {s}\\n@@\\n-ORIGINAL\\n+CHANGED\\n*** End Patch\\n", .{fpath});
+    defer a.free(patch_body);
+    const args = try std.fmt.allocPrint(a, "{{\"patch\":\"{s}\"}}", .{patch_body});
+    defer a.free(args);
+
+    var pctx = permission.createContext(.default, a);
+    pctx.settings = &deny_write;
+    var ctx = ToolContext.simple(a);
+    ctx.cwd_abs = "/";
+    ctx.permission_ctx = &pctx;
+    try testing.expectError(error.PermissionDenied, execute(&ctx, args));
+    const now = try readWhole(a, fpath);
+    defer a.free(now);
+    try testing.expectEqualStrings("ORIGINAL\n", now);
+}
+
+test "execute: bypass gates ApplyPatch under both spellings: a deny rule and a protected path still block" {
+    const a = testing.allocator;
+    const permission = @import("metacodes-guard").permission_root;
+    const settings_mod = @import("metacodes-guard").permission.settings;
+    var deny_write = try settings_mod.buildRuleSet(a, .{ .deny = &.{"Write"} }, .{});
+    defer deny_write.deinit();
 
     var pb: [256]u8 = undefined;
     const fpath = tt.path(&pb, ".env");
@@ -1070,9 +1094,10 @@ test "execute: a bypass the settings disable does not skip the path gate; allowe
     const args = try std.fmt.allocPrint(a, "{{\"patch\":\"{s}\"}}", .{patch_body});
     defer a.free(args);
 
-    for ([_]struct { settings: *const settings_mod.MergedSettings, gated: bool }{
-        .{ .settings = &bypass_off, .gated = true },
-        .{ .settings = &plain, .gated = false },
+    for ([_]struct { mode: @import("metacodes-guard").permission.mode.Mode, deny: bool }{
+        .{ .mode = .bypass, .deny = true },
+        .{ .mode = .bypass_permissions, .deny = true },
+        .{ .mode = .bypass_permissions, .deny = false },
     }) |case| {
         {
             const fd = pfs.open(fpath.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
@@ -1080,21 +1105,15 @@ test "execute: a bypass the settings disable does not skip the path gate; allowe
             _ = pfs.write(fd, "SECRET=1\n");
             _ = pfs.close(fd);
         }
-        // The `bypass` alias is the mode this gate skips for.
-        var pctx = permission.createContext(.bypass, a);
-        pctx.settings = case.settings;
+        var pctx = permission.createContext(case.mode, a);
+        if (case.deny) pctx.settings = &deny_write;
         var ctx = ToolContext.simple(a);
         ctx.cwd_abs = "/";
         ctx.permission_ctx = &pctx;
-        if (case.gated) {
-            try testing.expectError(error.PermissionDenied, execute(&ctx, args));
-        } else {
-            const out = try execute(&ctx, args);
-            a.free(out);
-        }
+        try testing.expectError(error.PermissionDenied, execute(&ctx, args));
         const now = try readWhole(a, fpath);
         defer a.free(now);
-        try testing.expectEqualStrings(if (case.gated) "SECRET=1\n" else "SECRET=2\n", now);
+        try testing.expectEqualStrings("SECRET=1\n", now);
     }
 }
 

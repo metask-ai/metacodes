@@ -49,7 +49,7 @@ const READ_ONLY = [_]ReadOnly{
 };
 
 /// The modes whose fallback for Bash is a prompt.
-const PROMPTING_MODES = [_]Mode{ .default, .accept_edits, .auto };
+const PROMPTING_MODES = [_]Mode{ .default, .accept_edits };
 
 const FINAL_SSE =
     "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_end\",\"role\":\"assistant\",\"model\":\"x\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n" ++
@@ -212,9 +212,11 @@ test "L2 Bash auto-allow: the reported bypasses ask in default, acceptEdits and 
     }
     // The restricting and the permissive modes keep their meaning.
     const dont_ask = cc.permission.createContext(.dont_ask, std.testing.allocator);
+    const auto = cc.permission.createContext(.auto, std.testing.allocator);
     const bypass = cc.permission.createContext(.bypass_permissions, std.testing.allocator);
     for (BYPASSES) |command| {
         try std.testing.expectEqual(Decision.deny, try decide(&dont_ask, command));
+        try std.testing.expectEqual(Decision.allow, try decide(&auto, command));
         try std.testing.expectEqual(Decision.allow, try decide(&bypass, command));
     }
 }

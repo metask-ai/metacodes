@@ -56,6 +56,13 @@ def test_permissions_matches_the_mode_selected_with_shift_tab(bin_path):
     a.assert_prose_contains("Permission mode: acceptEdits")
 
 
+def test_permissions_matches_the_mode_shift_tab_leaves_bypass_for(bin_path):
+    raw = run(bin_path, [READY, "key:shift_tab", wait_for("? for shortcuts", 10),
+                         "type:/permissions", "key:enter", wait_for("Permission mode:", 10)])
+    a = TTYAssert(raw)
+    a.assert_prose_contains("Permission mode: default")
+
+
 def test_T08e_mode_set_on_the_session_carries_into_a_cleared_session(bin_path):
     raw = run(bin_path, ["sleep:0.8", "key:shift_tab", "sleep:0.2", "key:shift_tab", "sleep:0.3",
                          "type:/clear", "key:enter", "sleep:1.0",

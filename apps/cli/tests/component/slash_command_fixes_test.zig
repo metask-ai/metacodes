@@ -293,6 +293,18 @@ const Piped = struct {
         self.arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         errdefer self.arena_state.deinit();
         const a = self.arena_state.allocator();
+        const system_managed: ?[]const u8 = switch (builtin.os.tag) {
+            .macos => "/Library/Application Support/ClaudeCode/managed-settings.json",
+            .linux => "/etc/claude-code/managed-settings.json",
+            else => null,
+        };
+        if (system_managed) |managed| {
+            const managed_z = try a.dupeZ(u8, managed);
+            if (pfs.exists(managed_z.ptr)) {
+                std.debug.print("skipped: {s} exists on this machine; the real-binary tests read the system managed layer and cannot be isolated from it\n", .{managed});
+                return error.SkipZigTest;
+            }
+        }
         self.tmp = testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
         var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -310,6 +322,14 @@ const Piped = struct {
     }
 
     fn run(self: *Piped, input: []const u8) ![]const u8 {
+        return self.runWith(input, true);
+    }
+
+    fn runAtStartup(self: *Piped, input: []const u8) ![]const u8 {
+        return self.runWith(input, false);
+    }
+
+    fn runWith(self: *Piped, input: []const u8, pin_default: bool) ![]const u8 {
         const a = self.arena_state.allocator();
         try self.tmp.dir.writeFile(testing.io, .{ .sub_path = "input", .data = input });
         const args = [_][]const u8{
@@ -332,6 +352,7 @@ const Piped = struct {
         };
         var argv: std.ArrayList(?[*:0]const u8) = .empty;
         for (args) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
+        if (pin_default) for ([_][]const u8{ "--permission", "default" }) |arg| try argv.append(a, (try a.dupeZ(u8, arg)).ptr);
         try argv.append(a, null);
         const out = try core.tools_common.spawnCaptureWithStderrTimed(argv.items, a, null, 60_000, null, core.tools_common.MAX_SPAWN_CAPTURE_BYTES, self.work);
         errdefer std.debug.print("exit {d}; stderr:\n{s}\n", .{ out.exit_code, out.stderr });
@@ -339,6 +360,47 @@ const Piped = struct {
         return out.stderr;
     }
 };
+
+fn writeUserSettings(piped: *Piped, body: []const u8) !void {
+    try piped.tmp.dir.createDirPath(testing.io, "home/.claude");
+    try piped.tmp.dir.writeFile(testing.io, .{ .sub_path = "home/.claude/settings.json", .data = body });
+}
+
+test "L2 with no --permission the real CLI starts in bypassPermissions" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var piped: Piped = undefined;
+    try piped.init();
+    defer piped.deinit();
+    const stderr = try piped.runAtStartup("/mode\n");
+    errdefer std.debug.print("stderr:\n{s}\n", .{stderr});
+    try expectContains(stderr, "permission mode: bypassPermissions\n");
+}
+
+test "L2 a user settings defaultMode is where the real CLI starts, with no --permission" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var piped: Piped = undefined;
+    try piped.init();
+    defer piped.deinit();
+    try writeUserSettings(&piped, "{\"permissions\":{\"defaultMode\":\"acceptEdits\"}}");
+    const stderr = try piped.runAtStartup("/mode\n");
+    errdefer std.debug.print("stderr:\n{s}\n", .{stderr});
+    try expectContains(stderr, "permission mode: acceptEdits\n");
+}
+
+test "L2 an unparsable user settings file starts in default, names the file, and refuses bypassPermissions" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var piped: Piped = undefined;
+    try piped.init();
+    defer piped.deinit();
+    try writeUserSettings(&piped, "{\"permissions\":{\"defaultMode\":\"bypassPermissions\",");
+    const stderr = try piped.runAtStartup("/mode\n/mode bypassPermissions\n/mode\n");
+    errdefer std.debug.print("stderr:\n{s}\n", .{stderr});
+    try expectContains(stderr, "permission mode: default\n");
+    try expectContains(stderr, "bypassPermissions is disabled by settings");
+    try expectContains(stderr, "settings.json");
+    try expectAbsent(stderr, "permission mode → bypassPermissions");
+    try expectAbsent(stderr, "\"defaultMode\":\"bypassPermissions\"");
+}
 
 test "L2 /btw without a question prints its usage, not an unknown command (#1073)" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;

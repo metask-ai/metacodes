@@ -9507,6 +9507,8 @@ metacodes-core.types.Config.parallel_tool_calls: ?bool = null
 metacodes-core.types.Config.response_format: ?[]const u8 = null
 metacodes-core.types.Config.max_tokens: ?u32 = null
 metacodes-core.types.Config.permission_mode: PermissionMode = .prompt
+metacodes-core.types.Config.permission_mode_explicit: bool = false
+metacodes-core.types.Config.managed_settings_path: ?[]const u8 = null
 metacodes-core.types.Config.no_theme: bool = false
 metacodes-core.types.Config.verbose: bool = false
 metacodes-core.types.Config.lsp_enabled: bool = true
@@ -10713,6 +10715,7 @@ metacodes-core.permission_settings.Layer.deny: []const Rule
 metacodes-core.permission_settings.Layer.additional_directories: []const []const u8 = &.{}
 metacodes-core.permission_settings.Layer.disable_bypass_permissions_mode: bool = false
 metacodes-core.permission_settings.Layer.disable_auto_mode: bool = false
+metacodes-core.permission_settings.Layer.default_mode: ?mode_mod.Mode = null
 metacodes-core.permission_settings.Layer.deinit: fn deinit(self: Layer, allocator: std.mem.Allocator) void
 metacodes-core.permission_settings.MergedSettings = metacodes-core.permission.MergedSettings
 metacodes-core.permission_settings.buildRuleSet: fn buildRuleSet( allocator: std.mem.Allocator, input: RuleSetInput, limits: RuleSetLimits, ) RuleSetError!MergedSettings
@@ -10726,6 +10729,8 @@ metacodes-core.permission_settings.Decision.deny
 metacodes-core.permission_settings.Decision.undecided
 metacodes-core.permission_settings.evaluate: fn evaluate( s: *const MergedSettings, mctx: *const rule_spec.MatchContext, tool_name: []const u8, args: []const u8, ) Decision
 metacodes-core.permission_settings.parseLayer: fn parseLayer( alloc: std.mem.Allocator, source: Source, root: std.json.Value, ) !Layer
+metacodes-core.permission_settings.brokenLayer: fn brokenLayer(source: Source) Layer
+metacodes-core.permission_settings.startupMode: fn startupMode(settings: ?*const MergedSettings) mode_mod.Mode
 metacodes-core.permission_settings.buildInlineLayer: fn buildInlineLayer( alloc: std.mem.Allocator, source: Source, allow_csv: ?[]const u8, ask_csv: ?[]const u8, deny_csv: ?[]const u8, dirs_nul: ?[]const u8, ) !Layer
 metacodes-core.permission_prompt: file
 metacodes-core.permission_prompt.Unanswered: const = error{ PromptUnrenderable, PromptTimedOut, PromptCancelled, PromptAnswerUnreadable, PromptNobodyToAsk, PromptRequestFailed, }

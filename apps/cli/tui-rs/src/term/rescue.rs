@@ -27,6 +27,7 @@ struct Slot<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for Slot<T> {}
 
 static ARMED: AtomicBool = AtomicBool::new(false);
+static LEFT_ON_STOP: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static SAVED: AtomicBool = AtomicBool::new(false);
 static LEN: AtomicUsize = AtomicUsize::new(0);
@@ -167,8 +168,15 @@ extern "C" fn on_ending(sig: libc::c_int) {
     }
 }
 
+pub fn take_left_on_stop() -> bool {
+    LEFT_ON_STOP.swap(false, Ordering::AcqRel)
+}
+
 extern "C" fn on_stop(_: libc::c_int) {
     let was_armed = rescue();
+    if was_armed {
+        LEFT_ON_STOP.store(true, Ordering::Release);
+    }
     unsafe {
         let mut default: libc::sigaction = std::mem::zeroed();
         default.sa_sigaction = libc::SIG_DFL;

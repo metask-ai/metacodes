@@ -62,6 +62,8 @@ fn kernel_spawn(
         "--state-dir".to_string(),
         state.display().to_string(),
         "--no-kitty".to_string(),
+        "--permission".to_string(),
+        "default".to_string(),
     ];
     if let Some(id) = resume {
         args.push("--resume".to_string());

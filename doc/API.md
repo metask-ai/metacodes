@@ -1888,6 +1888,60 @@ non-null value with `error.AgentEffortUnsupportedProvider`.
 writes. It is not named in the system prompt. These two are source-level only;
 AgentCore revision 35 does not carry them.
 
+### Permission modes at startup
+
+With no `--permission`, a product start (the Rust TUI, the Zig interface, `-p`,
+`--web` and `serve`) runs in the first of these that is set:
+
+1. `--permission <mode>` (or `--permission-mode`).
+2. `permissions.defaultMode` in the settings layers, in priority order: the
+   managed file, the `--settings` file, `settings.local.json`, the project's
+   `settings.json`, then `~/.claude/settings.json`. The first layer that sets
+   it wins. A value that is not a string, or a name that is not a mode, starts
+   in `default`.
+3. `bypassPermissions`.
+
+The managed file is `/Library/Application Support/ClaudeCode/managed-settings.json`
+on macOS and `/etc/claude-code/managed-settings.json` on Linux. Windows has no
+managed layer yet: it is not read there.
+
+A settings file that exists but cannot be read or parsed counts as a layer that
+sets `default` and turns bypass off. The start is `default`, `/mode` and
+Shift+Tab refuse `bypassPermissions` for that run, and a warning names the file
+without printing its contents. A file that is empty, starts with a byte-order
+mark, or holds comments (JSONC) is unparsable and counts the same way: write
+plain JSON. A file named by `--settings` that does not exist counts the same
+way; a settings file that is simply absent elsewhere is no layer.
+
+A `disableBypassPermissionsMode` or `disableAutoMode` key that is present but
+not `false` (for example `"true"`, `1` or `null`) disables that mode.
+
+`disableBypassPermissionsMode: true` in any layer turns a `bypassPermissions`
+start into `default`, and Shift+Tab and `/mode` refuse it. `disableAutoMode`
+does the same to an `auto` start. An explicit `--permission bypassPermissions`
+or `--permission auto` under the matching disable starts in `default` too. The
+Rust TUI shows a startup notice that says why; the Zig runtime writes a warning
+to its log, which a default run does not show (the default log level is `err`;
+`--verbose` shows it). The mode is chosen once, when the session
+starts: a settings reload (for example `/add-dir` or a working-root change)
+keeps the mode in force. The AgentCore C ABI is unchanged:
+`permission_mode_code` 0 is still `default`, and an explicit `default` (from
+`--permission default`, `/mode default` or the ABI) asks as before.
+
+Shift+Tab cycles `default` → `acceptEdits` → `bypassPermissions` → `default`
+in the Rust TUI and the Zig runtime, skipping `bypassPermissions` when the
+settings disable it. The built-in Zig interface (`--zig-tui`) keeps its
+two-state Shift+Tab (`default` ↔ `acceptEdits`) for now: it is frozen and is
+being retired, and it does not reach `bypassPermissions` by Shift+Tab.
+
+`auto` runs Write, Edit, Bash, built-in tools, host tools and MCP tools without
+asking. The protected paths, the `permissions.deny` and `permissions.ask`
+rules, the credential-store guard and `disableAutoMode` still apply in every
+mode. The Rust TUI's `/mode ` lists the five modes with a short description.
+
+AgentCore ABI and SDK hosts do not load settings files, so `disableBypassPermissionsMode`
+and `disableAutoMode` do not apply to them; the host decides which modes it offers.
+
 ### Permission modes the settings disable
 
 `disableBypassPermissionsMode` and `disableAutoMode`, in any settings layer,

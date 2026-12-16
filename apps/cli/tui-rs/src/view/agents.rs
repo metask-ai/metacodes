@@ -69,7 +69,8 @@ pub fn switcher_lines(state: &UiState, width: u16) -> Vec<Line<'static>> {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(job.agent_type.clone(), accent));
         spans.push(Span::raw(format!("  {}", job.desc)));
-        let secs = state.clock.saturating_duration_since(job.started).as_secs();
+        let end = job.ended.unwrap_or(state.clock);
+        let secs = end.saturating_duration_since(job.started).as_secs();
         let es = format!("{secs}s");
         let left_w = 2 + 2 + job.agent_type.width() + 2 + job.desc.width();
         let pad = if cols > left_w + es.width() + 1 {

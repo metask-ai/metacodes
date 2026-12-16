@@ -275,6 +275,7 @@ const LIBRARY = Library{
     .name = "metacodes-core",
     .root = "src/lib.zig",
     .app_side = &.{
+        "apps/metacodes/",
         "apps/cli/src/repl/",
         "apps/cli/src/web/",
         "apps/cli/src/daemon/",
@@ -1218,6 +1219,7 @@ test "the library baseline admits no core file, no duplicate, and only app-side 
 
 test "the real library's application side is the one #448 names" {
     for ([_][]const u8{
+        "apps/metacodes/main.zig",
         "apps/cli/src/repl/tui/theme.zig",
         "apps/cli/src/web/server.zig",
         "apps/cli/src/daemon/main.zig",

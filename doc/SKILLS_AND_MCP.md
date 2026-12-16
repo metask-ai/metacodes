@@ -419,8 +419,8 @@ to request, so the prompt cache holds.
 
 A call to a server's tool is permissioned as executing, like `Bash`, and as
 AgentCore permissions it: the server may change things outside this machine.
-`default`, `acceptEdits` and `auto` ask before it runs (`-p` has nobody to ask
-and denies it), `dontAsk` denies it, and `bypassPermissions` runs it. A
+`default` and `acceptEdits` ask before it runs (`-p` has nobody to ask and
+denies it), `dontAsk` denies it, and `auto` and `bypassPermissions` run it. A
 server's annotations (`readOnlyHint` and the rest) are its own claim and do
 not relax this. To let a trusted server's tools run without a prompt, allow
 the server: `{"permissions": {"allow": ["mcp__server"]}}` in a settings file,

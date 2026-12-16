@@ -158,11 +158,18 @@ pub struct AgentJob {
     pub tool_calls: u32,
     pub tokens: u64,
     pub started: Instant,
+    pub ended: Option<Instant>,
 }
 
 impl AgentJob {
     pub fn running(&self) -> bool {
         self.state == "running"
+    }
+
+    pub fn settle(&mut self, now: Instant) {
+        if !self.running() && self.ended.is_none() {
+            self.ended = Some(now);
+        }
     }
 }
 
@@ -1143,10 +1150,12 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
         Event::Paste(mut text) => {
             state.press = None;
             let cleared = state.clear_kept_selection();
-            if let Some(dialog) = &mut state.dialog {
+            if state.viewer.is_some() {
+            } else if let Some(dialog) = &mut state.dialog {
                 if !dialog.paste(&text) {
                     state.gate.close(now);
                 }
+            } else if state.help_dialog.is_some() {
             } else if let Some(dialog) = &mut state.login_dialog {
                 let action = dialog.paste(&text);
                 calls::scrub(&mut text);
@@ -1165,11 +1174,14 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
                     fx.push(Effect::Redraw);
                 }
                 return fx;
-            } else if state.skills_dialog.is_some() || teamwork::paste(state, &text) {
+            } else if let Some(dialog) = &mut state.skills_dialog {
+                dialog.paste(&text);
+            } else if teamwork::paste(state, &text) {
             } else if let Some(picker) = &mut state.picker {
                 picker.on_paste(&text);
             } else if state.search.is_some() {
                 search_append(state, &text);
+            } else if state.switcher.view != agents::AgentView::Closed {
             } else {
                 let stored = match &state.state_root {
                     Some(root) if paste::is_large(&text) => paste::store(root, &text),
@@ -1187,6 +1199,9 @@ fn dispatch_inner(state: &mut UiState, event: Event, now: Instant) -> Vec<Effect
             state.clear_kept_selection();
             state.width = width;
             state.height = height;
+            if let Some(viewer) = &mut state.viewer {
+                viewer.resize(width);
+            }
             if state.dialog.is_some() {
                 state.gate.close(now);
             }
@@ -1514,6 +1529,7 @@ fn agent_event(state: &mut UiState, event: AgentLifecycle) {
                     tool_calls: 0,
                     tokens: 0,
                     started: state.clock,
+                    ended: None,
                 });
             }
         }
@@ -1523,9 +1539,11 @@ fn agent_event(state: &mut UiState, event: AgentLifecycle) {
             tool_calls,
             ..
         } => {
+            let now = state.clock;
             if let Some(a) = state.agents.iter_mut().find(|a| a.id == id) {
                 a.state = s;
                 a.tool_calls = tool_calls;
+                a.settle(now);
             }
         }
         AgentLifecycle::Done {
@@ -1535,10 +1553,12 @@ fn agent_event(state: &mut UiState, event: AgentLifecycle) {
             tokens,
             ..
         } => {
+            let now = state.clock;
             if let Some(a) = state.agents.iter_mut().find(|a| a.id == id) {
                 a.state = s;
                 a.tool_calls = tool_calls;
                 a.tokens = tokens;
+                a.settle(now);
             }
         }
     }
@@ -2417,7 +2437,12 @@ fn submit_input(state: &mut UiState, text: String) -> Vec<Effect> {
     }
     state.echo_user(&text);
     state.agents.retain(AgentJob::running);
-    if state.switcher.sel > state.agents.len() {
+    let viewed_gone = state
+        .switcher
+        .viewing_id
+        .as_ref()
+        .is_some_and(|id| !state.agents.iter().any(|a| &a.id == id));
+    if state.switcher.sel > state.agents.len() || viewed_gone {
         state.switcher.close();
     }
     state.start_generating();
@@ -2480,9 +2505,10 @@ pub fn open_viewer(state: &mut UiState, now: Instant) -> Vec<Effect> {
     vec![Effect::Kernel(calls::Ask::Viewer)]
 }
 
-pub fn next_permission_mode(mode: &str) -> &'static str {
-    match mode {
-        "default" | "prompt" | "" => "accept_edits",
+pub fn next_permission_mode(mode: &str, bypass_allowed: bool) -> &'static str {
+    match reports::canonical_mode(mode) {
+        "default" => "accept_edits",
+        "acceptEdits" if bypass_allowed => "full_access",
         _ => "default",
     }
 }
@@ -2807,7 +2833,7 @@ fn view_agent(state: &mut UiState) -> Vec<Effect> {
 }
 
 fn stop_agent(state: &UiState) -> Vec<Effect> {
-    match selected_agent(state) {
+    match selected_agent(state).filter(|a| a.running()) {
         Some(a) => vec![
             Effect::StopAgent {
                 id: a.id.clone(),
@@ -2825,6 +2851,10 @@ fn agent_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
     let plain = !key
         .modifiers
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    if key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'l'))
+    {
+        return None;
+    }
     match state.switcher.view {
         AgentView::List => {
             let fx = match key.code {
@@ -2920,14 +2950,16 @@ fn agent_key(state: &mut UiState, key: KeyEvent) -> Option<Vec<Effect>> {
             }
             if state.is_generating()
                 && key.code == KeyCode::Down
+                && state.draft_is_empty()
                 && state.slash_menu().is_empty()
                 && state.at_menu().is_empty()
             {
                 state.switcher = agents::AgentSwitcher {
                     view: AgentView::List,
+                    selection_active: true,
+                    sel: 1,
                     ..Default::default()
                 };
-                state.switcher.select_down(count);
                 return Some(vec![Effect::Redraw]);
             }
             None
@@ -3020,6 +3052,16 @@ fn settle_burst(state: &mut UiState, now: Instant) -> Vec<Effect> {
     fx
 }
 
+fn text_entry(key: &KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Char(_) => !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT),
+        KeyCode::Backspace => true,
+        _ => false,
+    }
+}
+
 fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<Effect> {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     if state.debug_keys {
@@ -3033,14 +3075,32 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
             _ => {}
         }
     }
+    if ctrl && key.code == KeyCode::Char('l') {
+        return vec![Effect::ClearAndRedraw];
+    }
+    if ctrl && key.code == KeyCode::Char('z') {
+        return if cfg!(unix) {
+            vec![Effect::Suspend]
+        } else {
+            Vec::new()
+        };
+    }
+    if let Some(viewer) = &mut state.viewer {
+        return match viewer.key(key, state.width, state.height) {
+            viewer::Step::None => Vec::new(),
+            viewer::Step::Redraw => vec![Effect::Redraw],
+            viewer::Step::Done => {
+                state.viewer = None;
+                state.viewer_debounce.note_closed(now);
+                vec![Effect::ClearAndRedraw]
+            }
+        };
+    }
     if let Some(dialog) = &mut state.dialog {
         if ctrl && key.code == KeyCode::Char('c') {
             let answer = dialog.cancel_response();
             state.dialog = None;
             return vec![Effect::Answer(answer), Effect::Abort, Effect::Redraw];
-        }
-        if ctrl && key.code == KeyCode::Char('l') {
-            return vec![Effect::ClearAndRedraw];
         }
         let bypass = dialog.bypasses_gate(&key);
         let mut fx = Vec::new();
@@ -3054,14 +3114,18 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
             fx.extend(dialog_key(state, key, now));
             return fx;
         }
-        if let KeyCode::Char(c) = key.code
-            && !ctrl
-            && !key.modifiers.contains(KeyModifiers::ALT)
-            && let Some(dialog) = &mut state.dialog
-            && dialog.takes_text()
-        {
-            dialog.paste(&c.to_string());
-            fx.push(Effect::Redraw);
+        if state.dialog.as_ref().is_some_and(Dialog::takes_text) && text_entry(&key) {
+            if let Some(held) = state.gate.take_held() {
+                fx.extend(dialog_key(state, held, now));
+                if state.dialog.is_none() {
+                    return fx;
+                }
+                if !state.dialog.as_ref().is_some_and(Dialog::takes_text) {
+                    state.gate.close(now);
+                    return fx;
+                }
+            }
+            fx.extend(dialog_key(state, key, now));
             return fx;
         }
         match state.gate.key(key, now) {
@@ -3069,17 +3133,6 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
             gate::Admit::Key(key) => fx.extend(dialog_key(state, key, now)),
         }
         return fx;
-    }
-    if let Some(viewer) = &mut state.viewer {
-        return match viewer.key(key, state.width, state.height) {
-            viewer::Step::None => Vec::new(),
-            viewer::Step::Redraw => vec![Effect::Redraw],
-            viewer::Step::Done => {
-                state.viewer = None;
-                state.viewer_debounce.note_closed(now);
-                vec![Effect::ClearAndRedraw]
-            }
-        };
     }
     if state.ctrl_x {
         state.ctrl_x = false;
@@ -3095,16 +3148,10 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         && state.metask_dialog.is_none()
         && state.metask_kept.is_none()
         && state.picker.is_none()
+        && !state.teamwork.as_ref().is_some_and(|p| p.shows_dialog())
     {
         state.ctrl_x = true;
         return Vec::new();
-    }
-    if ctrl && key.code == KeyCode::Char('z') {
-        return if cfg!(unix) {
-            vec![Effect::Suspend]
-        } else {
-            Vec::new()
-        };
     }
     if let Some(help) = &mut state.help_dialog {
         return match help.key(key, state.height as usize) {
@@ -3140,15 +3187,17 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
         let action = dialog.key(key);
         return metask::apply(state, action);
     }
-    if let Some(fx) = teamwork::key(state, key) {
-        return fx;
-    }
     if let Some(dialog) = &mut state.skills_dialog {
-        return match dialog.key(key) {
+        let step = dialog.key(key);
+        dialog.scroll_into_view(skills::list_rows(state.height as usize));
+        return match step {
             skills::Step::None => Vec::new(),
             skills::Step::Redraw => vec![Effect::Redraw],
             skills::Step::Done => reports::close_skills(state),
         };
+    }
+    if let Some(fx) = teamwork::key(state, key) {
+        return fx;
     }
     if state.picker.is_some() {
         return picker_key(state, key);
@@ -3171,14 +3220,13 @@ fn dispatch_key_inner(state: &mut UiState, key: KeyEvent, now: Instant) -> Vec<E
                 text: state.composer.text().to_string(),
             }];
         }
-        KeyCode::Char('l') if ctrl => return vec![Effect::ClearAndRedraw],
         KeyCode::BackTab => {
             let from = state
                 .pending_mode
                 .as_deref()
                 .unwrap_or(&state.info.permission_mode);
             return vec![Effect::SetPermissionMode(
-                next_permission_mode(from).to_string(),
+                next_permission_mode(from, !state.info.bypass_disabled).to_string(),
             )];
         }
         KeyCode::Char('r') if ctrl => {
@@ -3324,6 +3372,13 @@ impl UiState {
     pub fn slash_menu(&self) -> Vec<complete::SlashCmd> {
         if !self.menus_visible() {
             return Vec::new();
+        }
+        let modes = complete::mode_argument_matches(self.composer.text());
+        if !modes.is_empty() {
+            return modes
+                .into_iter()
+                .filter(|c| c.enabled(self.preview))
+                .collect();
         }
         let rows: Vec<complete::SlashCmd> = self
             .skill_rows
