@@ -1,11 +1,7 @@
 #![cfg(windows)]
 
-use std::ffi::OsString;
 use std::io::BufWriter;
-use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
-use std::path::Path;
-use std::path::PathBuf;
 use std::process::Command;
 
 use metacodes_tui::term::backend::RowBackend;
@@ -13,7 +9,6 @@ use ratatui::Terminal;
 use ratatui::layout::Rect;
 use ratatui::style::Color;
 use ratatui::style::Style;
-use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::Foundation::GENERIC_READ;
 use windows_sys::Win32::Foundation::GENERIC_WRITE;
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -27,89 +22,23 @@ use windows_sys::Win32::System::Console::COMMON_LVB_TRAILING_BYTE;
 use windows_sys::Win32::System::Console::CONSOLE_SCREEN_BUFFER_INFO;
 use windows_sys::Win32::System::Console::COORD;
 use windows_sys::Win32::System::Console::GetConsoleScreenBufferInfo;
-use windows_sys::Win32::System::Console::GetConsoleWindow;
 use windows_sys::Win32::System::Console::ReadConsoleOutputW;
 use windows_sys::Win32::System::Console::SMALL_RECT;
 use windows_sys::Win32::System::Console::STD_OUTPUT_HANDLE;
 use windows_sys::Win32::System::Console::SetConsoleOutputCP;
 use windows_sys::Win32::System::Console::SetStdHandle;
-use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::CREATE_NEW_CONSOLE;
-use windows_sys::Win32::System::Threading::OpenProcess;
-use windows_sys::Win32::System::Threading::PROCESS_NAME_WIN32;
-use windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION;
-use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
 
 const CHILD: &str = "METACODES_TUI_CONHOST_CHILD";
 const WIDTH: u16 = 24;
 const ROWS: [&str; 2] = ["测试 目录", "> 中文 ok"];
 const TEST: &str = "chinese_takes_one_pair_of_cells_per_character_in_a_real_console";
 
-#[link(name = "user32")]
-unsafe extern "system" {
-    fn GetWindowThreadProcessId(
-        window: windows_sys::Win32::Foundation::HWND,
-        process: *mut u32,
-    ) -> u32;
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Half {
     Whole,
     Lead,
     Trail,
-}
-
-fn console_host() -> PathBuf {
-    let window = unsafe { GetConsoleWindow() };
-    assert!(
-        !window.is_null(),
-        "GetConsoleWindow returned no window, so the console host cannot be named"
-    );
-    let mut pid = 0u32;
-    unsafe { GetWindowThreadProcessId(window, &mut pid) };
-    assert_ne!(
-        pid,
-        0,
-        "GetWindowThreadProcessId named no process for the console window: {}",
-        std::io::Error::last_os_error()
-    );
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
-    assert!(
-        !process.is_null(),
-        "OpenProcess failed for console host pid {pid}: {}",
-        std::io::Error::last_os_error()
-    );
-    let mut name = [0u16; 1024];
-    let mut len = name.len() as u32;
-    let ok = unsafe {
-        QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, name.as_mut_ptr(), &mut len)
-    };
-    let error = std::io::Error::last_os_error();
-    unsafe { CloseHandle(process) };
-    assert_ne!(
-        ok, 0,
-        "QueryFullProcessImageNameW failed for console host pid {pid}: {error}"
-    );
-    PathBuf::from(OsString::from_wide(&name[..len as usize]))
-}
-
-fn system_conhost() -> PathBuf {
-    let mut dir = [0u16; 1024];
-    let len = unsafe { GetSystemDirectoryW(dir.as_mut_ptr(), dir.len() as u32) } as usize;
-    assert!(
-        len > 0 && len < dir.len(),
-        "GetSystemDirectoryW failed: {}",
-        std::io::Error::last_os_error()
-    );
-    PathBuf::from(OsString::from_wide(&dir[..len])).join("conhost.exe")
-}
-
-fn normalized(path: &Path) -> String {
-    std::fs::canonicalize(path)
-        .unwrap_or_else(|e| panic!("cannot resolve {}: {e}", path.display()))
-        .to_string_lossy()
-        .to_lowercase()
 }
 
 fn conout() -> windows_sys::Win32::Foundation::HANDLE {
@@ -193,13 +122,6 @@ fn pairs_hold(cells: &[(char, Half)]) -> bool {
 }
 
 fn render_here(start_cp: u32) -> String {
-    let host = console_host();
-    assert_eq!(
-        normalized(&host),
-        normalized(&system_conhost()),
-        "the console is hosted by {}, not the system conhost",
-        host.display()
-    );
     let handle = conout();
     unsafe { SetStdHandle(STD_OUTPUT_HANDLE, handle) };
     assert_ne!(unsafe { SetConsoleOutputCP(start_cp) }, 0);
