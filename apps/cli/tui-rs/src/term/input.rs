@@ -49,12 +49,16 @@ impl AnswerFilter {
         let key = key_of(&ev);
         match self.stage {
             Stage::Ground => match key {
-                Some((KeyCode::Char(']'), m)) if m.contains(KeyModifiers::ALT) => {
+                Some((KeyCode::Char(']'), m))
+                    if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
+                {
                     self.stage = Stage::OscLead;
                     self.held.push(ev);
                     Vec::new()
                 }
-                Some((KeyCode::Char('P'), m)) if m.contains(KeyModifiers::ALT) => {
+                Some((KeyCode::Char('P'), m))
+                    if m.contains(KeyModifiers::ALT) && !m.contains(KeyModifiers::CONTROL) =>
+                {
                     self.stage = Stage::DcsLead;
                     self.held.push(ev);
                     Vec::new()
@@ -194,4 +198,42 @@ pub fn pause() -> bool {
 
 pub fn resume() {
     PAUSED.store(false, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crossterm::event::KeyEvent;
+
+    fn key(code: KeyCode, mods: KeyModifiers) -> Event {
+        Event::Key(KeyEvent::new(code, mods))
+    }
+
+    #[test]
+    fn altgr_bracket_is_not_an_osc_lead() {
+        let mut filter = AnswerFilter::default();
+        let out = filter.feed(key(
+            KeyCode::Char(']'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        assert_eq!(out.len(), 1);
+        assert_eq!(filter.flush().len(), 0);
+    }
+
+    #[test]
+    fn altgr_capital_p_is_not_a_dcs_lead() {
+        let mut filter = AnswerFilter::default();
+        let out = filter.feed(key(
+            KeyCode::Char('P'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn plain_alt_bracket_still_starts_an_osc_reply() {
+        let mut filter = AnswerFilter::default();
+        let out = filter.feed(key(KeyCode::Char(']'), KeyModifiers::ALT));
+        assert!(out.is_empty());
+    }
 }

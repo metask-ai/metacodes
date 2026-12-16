@@ -606,12 +606,13 @@ fn without_a_state_root_a_large_paste_stays_inline_and_missing_files_keep_the_pl
     assert_eq!(
         paste::expand(
             Some(root.path()),
-            "see [Pasted text #9 +3 lines] and [Pasted text #x"
+            "see [Pasted text #9 +3 lines] and [Pasted text #x",
+            &[]
         ),
         "see [Pasted text #9 +3 lines] and [Pasted text #x"
     );
     assert_eq!(
-        paste::expand(None, "[Pasted text #1 +3 lines]"),
+        paste::expand(None, "[Pasted text #1 +3 lines]", &[]),
         "[Pasted text #1 +3 lines]"
     );
 }

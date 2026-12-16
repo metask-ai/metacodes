@@ -25,7 +25,6 @@ use paste_burst::CharDecision;
 use paste_burst::EnterDecision;
 use paste_burst::FlushResult;
 use paste_burst::HeldEnter;
-use paste_burst::NewlineAt;
 use paste_burst::PasteBurst;
 use textarea::TextArea;
 use textarea::TextAreaState;
@@ -52,12 +51,22 @@ enum LastOp {
     Other,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct Snapshot {
+    text: String,
+    cursor: usize,
+    shell: bool,
+    elements: Vec<text_element::TextElement>,
+}
+
 pub struct Composer {
     textarea: TextArea,
     state: std::cell::Cell<TextAreaState>,
     paste_burst: PasteBurst,
-    undo: Vec<(String, usize)>,
+    undo: Vec<Snapshot>,
     last_op: LastOp,
+    shell: bool,
+    mode_restored: Option<bool>,
 }
 
 impl Default for Composer {
@@ -74,6 +83,8 @@ impl Composer {
             paste_burst: PasteBurst::default(),
             undo: Vec::new(),
             last_op: LastOp::None,
+            shell: false,
+            mode_restored: None,
         }
     }
 
@@ -81,24 +92,33 @@ impl Composer {
         self.undo.len()
     }
 
-    fn snapshot(&self) -> (String, usize) {
-        (self.textarea.text().to_string(), self.textarea.cursor())
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            text: self.textarea.text().to_string(),
+            cursor: self.textarea.cursor(),
+            shell: self.shell,
+            elements: self.textarea.text_elements(),
+        }
     }
 
-    fn record(&mut self, before: (String, usize), typed: bool) {
-        if before.0 == self.textarea.text() {
+    fn record(&mut self, before: Snapshot, typed: bool) {
+        if before.text == self.textarea.text() && before.shell == self.shell {
             if !typed {
                 self.last_op = LastOp::Other;
             }
             return;
         }
         if !typed || self.last_op != LastOp::Char {
-            if self.undo.len() >= UNDO_MAX_DEPTH {
-                self.undo.remove(0);
-            }
-            self.undo.push(before);
+            self.push_undo(before);
         }
         self.last_op = if typed { LastOp::Char } else { LastOp::Other };
+    }
+
+    fn push_undo(&mut self, entry: Snapshot) {
+        if self.undo.len() >= UNDO_MAX_DEPTH {
+            self.undo.remove(0);
+        }
+        self.undo.push(entry);
     }
 
     fn clear_undo(&mut self) {
@@ -108,10 +128,48 @@ impl Composer {
 
     fn undo(&mut self) {
         self.last_op = LastOp::Other;
-        if let Some((text, cursor)) = self.undo.pop() {
-            self.textarea.set_text_clearing_elements(&text);
-            self.textarea.set_cursor(cursor.min(text.len()));
+        if let Some(entry) = self.undo.pop() {
+            self.textarea
+                .set_text_with_elements(&entry.text, &entry.elements);
+            self.textarea.set_cursor(entry.cursor.min(entry.text.len()));
+            if entry.shell != self.shell {
+                self.mode_restored = Some(entry.shell);
+            }
+            self.shell = entry.shell;
         }
+    }
+
+    pub fn take_mode_restored(&mut self) -> Option<bool> {
+        self.mode_restored.take()
+    }
+
+    pub fn set_shell_raw(&mut self, shell: bool) {
+        self.shell = shell;
+    }
+
+    pub fn apply_draft(&mut self, text: &str, cursor: usize, shell: bool) {
+        let before = self.snapshot();
+        if before.text != text || before.shell != shell {
+            self.push_undo(before);
+        }
+        self.last_op = LastOp::Other;
+        if self.textarea.text() != text {
+            self.textarea.set_text_clearing_elements(text);
+        }
+        self.textarea.set_cursor(cursor.min(text.len()));
+        self.shell = shell;
+    }
+
+    pub fn replace_range_recorded(
+        &mut self,
+        range: std::ops::Range<usize>,
+        with: &str,
+        cursor: usize,
+    ) {
+        let before = self.snapshot();
+        self.textarea.replace_range(range, with);
+        self.textarea.set_cursor(cursor);
+        self.record(before, false);
     }
 
     pub fn text(&self) -> &str {
@@ -227,10 +285,31 @@ impl Composer {
         action
     }
 
+    pub fn handle_placeholder(&mut self, placeholder: String, now: Instant) {
+        self.flush_burst(now);
+        let before = self.snapshot();
+        self.textarea.insert_element(&placeholder);
+        self.paste_burst.clear_after_explicit_paste();
+        self.record(before, false);
+    }
+
     fn insert_newline(&mut self, now: Instant) {
-        if let NewlineAt::Composer = self.paste_burst.take_newline(now) {
-            self.textarea.insert_str("\n");
+        if let Some(pending) = self.paste_burst.flush_before_modified_input() {
+            self.insert_burst(pending);
         }
+        let _ = self.paste_burst.take_newline(now);
+        let before = self.snapshot();
+        if self.backslash_before_cursor() {
+            let cursor = self.textarea.cursor();
+            self.textarea.replace_range(cursor - 1..cursor, "");
+        }
+        self.textarea.insert_str("\n");
+        self.record(before, false);
+    }
+
+    fn backslash_before_cursor(&self) -> bool {
+        let cursor = self.textarea.cursor();
+        cursor > 0 && self.textarea.text().as_bytes()[cursor - 1] == b'\\'
     }
 
     pub fn handle_key(&mut self, key: KeyEvent, now: Instant) -> ComposerAction {
@@ -326,8 +405,8 @@ impl Composer {
     }
 
     fn submit_draft(&mut self) -> ComposerAction {
-        let cursor = self.textarea.cursor();
-        if cursor > 0 && self.textarea.text().as_bytes()[cursor - 1] == b'\\' {
+        if self.backslash_before_cursor() {
+            let cursor = self.textarea.cursor();
             self.textarea.replace_range(cursor - 1..cursor, "\n");
             return ComposerAction::None;
         }
@@ -420,4 +499,18 @@ fn is_submit_key(key: &KeyEvent) -> bool {
         KeyCode::Char('m') => key.modifiers == KeyModifiers::CONTROL,
         _ => false,
     }
+}
+
+pub fn normalize_key(mut key: KeyEvent) -> KeyEvent {
+    if let KeyCode::Char(c) = key.code
+        && c.is_ascii_uppercase()
+        && key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && !key_hint::is_altgr(key.modifiers)
+    {
+        key.code = KeyCode::Char(c.to_ascii_lowercase());
+        key.modifiers.remove(KeyModifiers::SHIFT);
+    }
+    key
 }

@@ -169,6 +169,13 @@ status, compatibility boundaries, and entry points are defined by
 
 ### Fixed
 
+- **Tab and then Enter on the slash menu no longer forgets a provider key by accident.** After Tab completes `/logout`, the menu lists only `/logout <provider>` rows; Enter on such a row now fills the composer with that exact command; a later Enter runs it only once a second has passed since the last Enter that was held back; a held key or a repeated key never runs it, and an Enter that comes sooner, after Esc, or with Ctrl+M leaves the draft as it is. Previously the first Enter ran the first provider row and deleted that key.
+- **The `@` file menu in the Rust TUI works on later lines and in long lists:** Enter on a file that is already completed sends the message instead of completing it again; `@` and Tab work after a newline; the highlighted row stays on screen past ten entries; a directory whose name has a space stays open for its contents, and a path with a space is inserted as a quoted reference (`@"my dir/file.txt"`).
+- **`!` shell mode in the Rust TUI runs what you typed:** a pasted block is expanded before the command runs; `!/clear` runs as a shell command instead of opening the slash menu; Tab completes absolute paths.
+- **A pasted block in the Rust TUI is removed as one unit:** one Backspace or Ctrl+W removes the whole `[Pasted text #N ...]` placeholder, and a damaged placeholder no longer hides the blocks after it or reads another paste file. Undo and completion keep a block whole, and only blocks pasted in the current session expand, so a typed placeholder from an older session is sent as typed.
+- **Keys with Caps Lock on Windows, and uppercase Ctrl/Alt letters, behave like lowercase:** Ctrl+C, Alt+Shift+B and similar chords work the same with Caps Lock on. AltGr on Windows no longer waits 50 ms or swallows the `]` and `P` keys.
+- **Shell mode, undo and draft keys in the Rust TUI:** Ctrl+H leaves `!` mode; switching modes or completing keeps the undo history, and undo restores the mode it came from; Ctrl+C also clears history browsing and the dismissed menu; double Esc on an empty `!` draft no longer records a bare `!` in history; a `\` at the end of a line followed by Enter continues the line even when typed quickly.
+- **Word deletion and history keys in the Rust TUI:** Ctrl+Backspace and Ctrl+Delete delete a word; Alt+Up/Down and Shift+Up/Down no longer recall history; `METACODES_NO_MOUSE=1` inside tmux still probes tmux's clipboard setting.
 - **`permissions.defaultMode` in `.claude/settings.json` takes effect:** both the Zig runtime and the Rust TUI read it; before, the value was ignored and the startup mode did not follow it.
 
 - **The Rust TUI's `/mode ` lists the five modes** (`default`, `acceptEdits`, `auto`, `dontAsk`, `bypassPermissions`) with a one-line description, after a space or on Tab.
@@ -287,6 +294,13 @@ status, compatibility boundaries, and entry points are defined by
 - **Ctrl+Alt+H no longer deletes a word in the Rust TUI composer:** on Windows
   an AltGr+H keystroke used to delete the previous word; it now types `h`.
   Ctrl+W and Alt+Backspace still delete a word.
+- **A Metask model served only on Chat Completions is sent to `/v1/chat/completions`, never `/v1/messages` (#1559).** After signing in, `GLM-5.3-Flash-Nice` and similar models answered `400 unsupported_endpoint` on a restart, on `-p --model` and `--provider metask --model`, and in subagents, and the first-start model chooser refused them. A chosen model on the Metask sign-in is now bound from the gateway's model list (the live one, or the copy kept on this machine when the gateway does not answer), the chooser accepts the Chat-only models it lists, and `metacodes-tui` reads the kept list on a cold start. A model the gateway serves on both endpoints stays on Messages. On the API-key route, which offers Messages models only, a gateway `unsupported_endpoint` answer under `-p` now names `--provider metask --openai-protocol chat_completions`.
+
+### Security
+
+- Protected paths can no longer be written by spelling them differently (#1558). In every mode a Write, Edit or NotebookEdit of `.ENV`, `.git\config`, `.GIT/config`, `sub\.git\HEAD`, `.SSH\id_rsa`, `.env.`, `.env `, `.env::$DATA` or `C:.env` asks, as `.env` and `.git/config` do; `.docker/config.json` and `.kube/config` are protected for the first time; a write through a symbolic link, a junction or a Windows short name into a protected directory asks; and a write whose physical path cannot be worked out asks too. A run that cannot ask (`-p`, a host that denies) refuses the call.
+- The protected-path check reads the tool's own path argument (NotebookEdit's `notebook_path`) after the tool's own trimming and resolution, so a decoy argument or leading whitespace no longer changes the verdict, and `acceptEdits` no longer treats `" /etc/x"` as a file in the working directory.
+- Deny and ask path rules, in settings and in `config.json` `permission_rules`, match both separators and any ASCII case on every platform: `secrets\api.key` and `SECRETS/api.key` hit `secrets/**`. Allow rules still compare exactly outside Windows, so a differently spelled path asks. A rule's directory anchor must end at a segment boundary, and `//C:/...` rules now match on Windows.
 
 ## 0.18.1 — 2026-12-10
 

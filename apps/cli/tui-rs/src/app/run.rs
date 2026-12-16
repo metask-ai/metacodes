@@ -126,7 +126,7 @@ where
             return run_line_mode(kernel, &options, rx, variant, cap, &mut suggestion);
         }
     };
-    if guard.mouse_enabled() && term_env.inside_tmux() {
+    if term_env.inside_tmux() {
         crate::term::clipboard::ask_tmux_in_background();
     }
     let backend = Backend::new(BufWriter::with_capacity(64 * 1024, io::stdout()));

@@ -953,6 +953,8 @@ pub fn intern(text: String) -> &'static str {
     leaked
 }
 
+pub const FORGET_PARENT: &str = "/logout";
+
 fn row(name: String, desc: String, arg_of: &'static str) -> crate::composer::complete::SlashCmd {
     crate::composer::complete::SlashCmd {
         name: intern(name),
@@ -992,7 +994,7 @@ pub fn menu_rows(status: &Value) -> Vec<crate::composer::complete::SlashCmd> {
         out.push(row(
             format!("/logout {}", p.id),
             format!("Forget the {} key stored here", p.label),
-            "/logout",
+            FORGET_PARENT,
         ));
     }
     out
