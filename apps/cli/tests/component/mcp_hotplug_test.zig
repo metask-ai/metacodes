@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const pfs = @import("platform").fs;
@@ -147,7 +148,7 @@ fn pidEntry(a: std.mem.Allocator, ws: *const Workspace, name: []const u8) ![]u8 
 const Session = struct {
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
-    app: *cc.app_module.App,
+    app: *App,
 
     fn init(self: *Session, base_url: []const u8, extra: []const [*:0]const u8) !void {
         self.arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -161,7 +162,7 @@ const Session = struct {
         try std.testing.expect(config.parse_error == null);
         self.io_rt = @import("platform").signal.threadedIo(a, .{});
         errdefer self.io_rt.deinit();
-        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(a, self.io_rt.io(), config, "test-key");
     }
 
     fn deinit(self: *Session) void {
@@ -253,7 +254,7 @@ fn contains(haystack: []const u8, needle: []const u8) bool {
     return std.mem.indexOf(u8, haystack, needle) != null;
 }
 
-fn liveTools(app: *cc.app_module.App, prefix_name: []const u8) usize {
+fn liveTools(app: *App, prefix_name: []const u8) usize {
     var count: usize = 0;
     var index: usize = 0;
     while (app.dyn_registry.entryAt(index)) |entry| : (index += 1) {
@@ -262,7 +263,7 @@ fn liveTools(app: *cc.app_module.App, prefix_name: []const u8) usize {
     return count;
 }
 
-fn liveTool(app: *cc.app_module.App, name: []const u8) usize {
+fn liveTool(app: *App, name: []const u8) usize {
     var count: usize = 0;
     var index: usize = 0;
     while (app.dyn_registry.entryAt(index)) |entry| : (index += 1) {
@@ -271,7 +272,7 @@ fn liveTool(app: *cc.app_module.App, name: []const u8) usize {
     return count;
 }
 
-fn waitSettled(app: *cc.app_module.App) !void {
+fn waitSettled(app: *App) !void {
     var waited: usize = 0;
     while (!app.mcpStartupSettled() and waited < 1000) : (waited += 1) psync.sleepMs(10);
     try std.testing.expect(app.mcpStartupSettled());
@@ -553,7 +554,7 @@ const mcp = cc.repl_loop.mcp_status;
 const KernelRepl = struct {
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
-    app: *cc.app_module.App,
+    app: *App,
     input: [2]c_int,
     thread: std.Thread,
     outcome: anyerror!void = {},
@@ -576,7 +577,7 @@ const KernelRepl = struct {
         config.mcp_connect = .disabled;
         self.io_rt = @import("platform").signal.threadedIo(a, .{});
         errdefer self.io_rt.deinit();
-        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(a, self.io_rt.io(), config, "test-key");
         errdefer self.app.deinit();
         if (std.c.pipe(&self.input) != 0) return error.Pipe;
         for (self.input) |fd| if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) return error.Pipe;

@@ -14,12 +14,13 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const app_mod = @import("metacodes-runner").app_root;
 const harness = @import("region_harness.zig");
 
 const testing = std.testing;
 const gpa = testing.allocator;
 const picker_host = cc.repl_picker_host;
-const App = cc.app_module.App;
+const App = app_mod.App;
 
 /// The kernel's listing, and the same listing cut to its first offer: adopting
 /// them in turn shrinks and grows the picker's offer list.
@@ -61,7 +62,7 @@ test "picker: a catalog refresh racing frames that draw the open picker" {
         fn run(ui: *cc.tui_ui_state.UiState, l: *Listings, g: picker_host.Guard, done: *std.atomic.Value(bool)) void {
             var i: usize = 0;
             while (!done.load(.acquire)) : (i += 1) {
-                picker_host.publish(ui, cc.app_module.ModelRoutes.snapshotOf(gpa, if (i % 2 == 0) &l.one else &l.full) catch null, g);
+                picker_host.publish(ui, app_mod.ModelRoutes.snapshotOf(gpa, if (i % 2 == 0) &l.one else &l.full) catch null, g);
             }
         }
     };
@@ -73,7 +74,7 @@ test "picker: a catalog refresh racing frames that draw the open picker" {
     writer.join();
 
     // Settle on the full list: the last frame shows it, with nothing torn.
-    picker_host.publish(&r.ui, cc.app_module.ModelRoutes.snapshotOf(gpa, &listings.full) catch null, guard);
+    picker_host.publish(&r.ui, app_mod.ModelRoutes.snapshotOf(gpa, &listings.full) catch null, guard);
     r.tickSpinner();
     try t.sync();
     try testing.expect(r.pickerOpen());
@@ -160,7 +161,7 @@ test "picker: refreshing the source cannot rewrite the displayed account, contro
 
     var ui: cc.tui_ui_state.UiState = .{ .picker = .init(gpa) };
     defer ui.picker.deinit();
-    picker_host.publish(&ui, cc.app_module.ModelRoutes.snapshotOf(gpa, &listing) catch null, .unguarded);
+    picker_host.publish(&ui, app_mod.ModelRoutes.snapshotOf(gpa, &listing) catch null, .unguarded);
     @memset(&model, 'x');
     @memset(&level, 'x');
     source.credential_ref = null;
@@ -172,7 +173,7 @@ test "picker: refreshing the source cannot rewrite the displayed account, contro
     try testing.expectEqualStrings("personal", displayed.credential_ref.?.slice());
     ui.picker.presetControl("reasoning_effort", "high");
     ui.picker.presetScope(.once);
-    const request = try cc.app_module.ModelRoutes.selection(ui.picker.onKey(.enter).commit);
+    const request = try app_mod.ModelRoutes.selection(ui.picker.onKey(.enter).commit);
     try testing.expect(request.offer_id.eql(source.offer_id));
     try testing.expectEqual(17, request.offer_revision);
     try testing.expectEqual(.once, request.scope);

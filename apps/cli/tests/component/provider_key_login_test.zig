@@ -15,10 +15,12 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const startup = @import("metacodes-runner").startup;
+const routing = @import("metacodes-runner").routing;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
-const App = cc.app_module.App;
+const App = @import("metacodes-runner").app_root.App;
 const Slug = core.provider_ids.Slug;
 const provider_login = core.api_provider_login;
 const key_store = core.provider_api_key_store;
@@ -265,11 +267,11 @@ test "L2 key login: a stored key starts a Z.AI session and reaches its requests,
     {
         const argv = [_][*:0]const u8{ "metacodes", "--provider", "zai-coding-plan" };
         const config = try case.config(&argv);
-        const secret = try cc.resolveProviderScopedSecret(std.testing.allocator, config, "zai-coding-plan");
+        const secret = (try startup.resolveProviderScopedCredential(std.testing.allocator, config, "zai-coding-plan")).secret;
         defer std.testing.allocator.free(secret);
         try std.testing.expectEqualStrings(GOOD_KEY, secret);
         // ...and not for OpenAI.
-        try std.testing.expectError(error.MissingCredentials, cc.resolveProviderScopedSecret(std.testing.allocator, config, "openai"));
+        try std.testing.expectError(error.MissingCredentials, startup.resolveProviderScopedCredential(std.testing.allocator, config, "openai"));
     }
 
     // A session on the Z.AI route sends it.
@@ -278,7 +280,7 @@ test "L2 key login: a stored key starts a Z.AI session and reaches its requests,
     const messages_url = try allocator.dupeZ(u8, try server.urlOwned(allocator));
     const argv = [_][*:0]const u8{ "metacodes", "--provider", "zai-coding-plan", "--model", "glm-5.3", "--base-url", messages_url.ptr };
     const config = try case.config(&argv);
-    const secret = try cc.resolveProviderScopedSecret(std.testing.allocator, config, "zai-coding-plan");
+    const secret = (try startup.resolveProviderScopedCredential(std.testing.allocator, config, "zai-coding-plan")).secret;
     defer std.testing.allocator.free(secret);
     var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
     defer io_runtime.deinit();
@@ -435,8 +437,8 @@ fn kimiStart(case: *Case, io: std.Io, argv: []const [*:0]const u8) !*App {
         .base_url = config.base_url,
     });
     if (outcome == .failure) return error.RouteNotResolved;
-    cc.applyStartupOutcome(&config, arena, outcome);
-    const secret = try cc.resolveProviderScopedSecret(arena, config, config.provider_profile.?);
+    routing.applyStartupOutcome(&config, arena, outcome);
+    const secret = (try startup.resolveProviderScopedCredential(arena, config, config.provider_profile.?)).secret;
     return App.init(std.testing.allocator, io, config, secret);
 }
 

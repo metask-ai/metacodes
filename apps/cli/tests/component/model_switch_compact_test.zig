@@ -1,5 +1,6 @@
 const std = @import("std");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const ppaths = @import("platform").paths;
 
 const WIDE = "compact-wide-model";
@@ -37,7 +38,7 @@ const Fixture = struct {
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
     guards: [4]EnvGuard,
-    app: *cc.app_module.App,
+    app: *App,
 
     fn setup(self: *Fixture) !void {
         const a = std.testing.allocator;
@@ -68,7 +69,7 @@ const Fixture = struct {
         try std.testing.expect(config.parse_error == null);
         self.io_rt = @import("platform").signal.threadedIo(allocator, .{});
         errdefer self.io_rt.deinit();
-        self.app = try cc.app_module.App.init(allocator, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(allocator, self.io_rt.io(), config, "test-key");
         errdefer self.app.deinit();
         try self.app.api_client.catalog.loadFromModelsListJson(MODELS);
     }
@@ -86,7 +87,7 @@ const Fixture = struct {
     }
 };
 
-fn expectQueued(app: *cc.app_module.App, previous_model: []const u8, previous_window: u32, current_window: u32) !void {
+fn expectQueued(app: *App, previous_model: []const u8, previous_window: u32, current_window: u32) !void {
     const queued = app.pendingModelSwitchCompact() orelse return error.NoCompactionQueued;
     try std.testing.expectEqualStrings(previous_model, queued.previous_model);
     try std.testing.expectEqual(previous_window, queued.previous_context_window);

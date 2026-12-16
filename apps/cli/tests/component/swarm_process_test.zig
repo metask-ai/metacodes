@@ -8,6 +8,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
+const routing = @import("metacodes-runner").routing;
 const core = @import("test_core");
 const harness = @import("harness");
 const ppaths = @import("platform").paths;
@@ -275,9 +277,9 @@ const RealTeammate = struct {
 const AppLead = struct {
     io_rt: std.Io.Threaded,
     arena_state: std.heap.ArenaAllocator,
-    app: *cc.app_module.App,
+    app: *App,
 
-    fn start(self: *AppLead, real: *RealTeammate, args: []const []const u8, api_key: []const u8, options: cc.app_module.App.InitOptions) !void {
+    fn start(self: *AppLead, real: *RealTeammate, args: []const []const u8, api_key: []const u8, options: App.InitOptions) !void {
         self.io_rt = @import("platform").signal.threadedIo(std.testing.allocator, .{});
         errdefer self.io_rt.deinit();
         self.arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -299,8 +301,8 @@ const AppLead = struct {
             .base_url = config.base_url,
         });
         if (outcome == .failure) return error.LeadRouteNotResolved;
-        cc.applyStartupOutcome(&config, arena, outcome);
-        self.app = try cc.app_module.App.initWithOptions(std.testing.allocator, self.io_rt.io(), config, api_key, options);
+        routing.applyStartupOutcome(&config, arena, outcome);
+        self.app = try App.initWithOptions(std.testing.allocator, self.io_rt.io(), config, api_key, options);
         errdefer self.app.deinit();
         var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
         try core.util_fs.mkdirParents(team.teamDirPath(real.home, "proj", &dirbuf));
@@ -453,7 +455,7 @@ test "L2: a process teammate gets the lead's command-line --base-url and start k
     config.state_root = home;
     config.resolved_provider_id = "metask";
     config.resolved_channel_id = .lit("primary");
-    const app = try cc.app_module.App.initWithOptions(std.testing.allocator, io_runtime.io(), config, "sk-start-key", .{
+    const app = try App.initWithOptions(std.testing.allocator, io_runtime.io(), config, "sk-start-key", .{
         .command_line_base_url = url,
         .handed_key = "sk-start-key",
     });
@@ -532,7 +534,7 @@ test "L2: a start key longer than a teammate's descriptor takes is not handed, a
     config.state_root = home;
     config.resolved_provider_id = "metask";
     config.resolved_channel_id = .lit("primary");
-    const app = try cc.app_module.App.initWithOptions(std.testing.allocator, io_runtime.io(), config, &long_key, .{
+    const app = try App.initWithOptions(std.testing.allocator, io_runtime.io(), config, &long_key, .{
         .command_line_base_url = url,
         .handed_key = &long_key,
     });

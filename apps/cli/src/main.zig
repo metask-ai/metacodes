@@ -4,39 +4,15 @@ const builtin = @import("builtin");
 const platform_term = @import("platform").terminal;
 const terminal_prompt = @import("app/terminal_prompt.zig");
 const pfs = @import("platform").fs;
-const platform_net = @import("platform").net;
-const app_mod = @import("metacodes-runner").app_root;
 const startup = @import("metacodes-runner").startup;
 const process_startup = @import("metacodes-base").app.startup;
 const configuration = startup.configuration;
-const routing = startup.routing;
 const Config = startup.arguments.Config;
 const argsIter = process_startup.argsIter;
-const applyStoredDefault = startup.applyStoredDefault;
-pub const fetchMissingOpenRouterListing = startup.fetchMissingOpenRouterListing;
-pub const storedDefaultOn = startup.storedDefaultOn;
-const providerDisplayName = routing.providerDisplayName;
-const nonEmptyEnv = routing.nonEmptyEnv;
-pub const applyStartupOutcome = routing.applyStartupOutcome;
-pub const applyProviderRoute = routing.applyProviderRoute;
-pub const applyStartRoute = routing.applyStartRoute;
-pub const StartKey = routing.StartKey;
-pub const inferProviderKind = routing.inferProviderKind;
 const invokedCommand = startup.invokedCommand;
-pub const TeammateHost = startup.TeammateHost;
-pub const interactiveRepl = startup.interactiveRepl;
 const dumpWrite = startup.dumpWrite;
 const hostStateRoot = process_startup.hostStateRoot;
 const loadLocalConfig = configuration.loadLocalConfig;
-const hostRoot = configuration.hostRoot;
-pub const selectedProfileIsMetask = configuration.selectedProfileIsMetask;
-const buildProviderHost = configuration.buildProviderHost;
-pub fn resolveProviderScopedCredential(allocator: std.mem.Allocator, config: Config, profile_name: []const u8) !configuration.ScopedCredential {
-    return configuration.resolveProviderScopedCredential(allocator, config, profile_name, invokedCommand);
-}
-pub const providerSignInToken = configuration.providerSignInToken;
-pub const resolveLearningTurn = startup.resolveLearningTurn;
-pub const resolveVerifier = startup.resolveVerifier;
 const http_surface = @import("metacodes-base").util.http_surface;
 pub const WebEnv = http_surface.Env;
 pub const resolveWebSurface = http_surface.resolve;
@@ -94,7 +70,6 @@ const util_time = @import("metacodes-base").util.time;
 const platform_fs = @import("platform").fs;
 pub const repl_loop = @import("repl/loop.zig");
 pub const repl_cmd_output = @import("repl/cmd_output.zig");
-pub const app_module = app_mod;
 // Integration binds the MCP server here; all preparation and lifecycle
 // ownership remain in teamwork_command (stdin/stdout belong to the callback).
 pub const app_install = @import("app/install.zig");
@@ -138,19 +113,6 @@ pub const repl_picker_host = @import("repl/picker_host.zig");
 
 pub fn parseArgsForTest(argv: []const [*:0]const u8, allocator: std.mem.Allocator) Config {
     return startup.parseArgsForTest(argv, allocator, printHelp);
-}
-
-/// Restore the durable global selection committed by a previous `global` scope
-/// commit. Nothing is applied when no selection was ever committed, so the
-/// historical path stays byte-identical for every installation that has not
-/// used the picker.
-///
-/// A stored pin that no longer resolves is fatal on purpose. The alternative —
-/// falling back to model-name inference — would silently run a different vendor
-/// than the one the user chose, which is the exact substitution the offer model
-/// exists to prevent.
-pub fn applyPersistedGlobalSelection(config: *Config, allocator: std.mem.Allocator) bool {
-    return applyStoredDefault(config, allocator, null);
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -1867,7 +1829,7 @@ fn printProviderLogout(result: auth_sdk.AuthProviderLogout) u8 {
 const metask_api_key_env = "METASK_API_KEY";
 
 fn printRemainingMetaskKeys(allocator: std.mem.Allocator, state_dir: []const u8) void {
-    if (nonEmptyEnv(metask_api_key_env) != null) {
+    if (startup.routing.nonEmptyEnv(metask_api_key_env) != null) {
         std.debug.print("METASK_API_KEY is still set in your shell; a start signs in with it until you unset it.\n", .{});
     }
     var local = configuration.localVariable(allocator, state_dir, metask_api_key_env) orelse return;
@@ -2121,14 +2083,6 @@ fn reportOAuthFailure(provider: []const u8, method: LoginMethod, failure: []cons
     return 1;
 }
 
-pub fn resolveProviderScopedSecret(
-    allocator: std.mem.Allocator,
-    config: Config,
-    profile_name: []const u8,
-) ![]u8 {
-    return (try resolveProviderScopedCredential(allocator, config, profile_name)).secret;
-}
-
 const core_help =
     \\metacodes — embeddable agent core and coding CLI
     \\
@@ -2270,92 +2224,6 @@ fn printHelp() void {
 
 fn printHelpAll() void {
     dumpWrite(core_help ++ extended_help);
-}
-
-test "turn-end handoff preserves text+Enter and gives Esc and Ctrl+C prompt semantics without cancelling agents (#1364)" {
-    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
-    const a = std.testing.allocator;
-    const Pty = struct {
-        master: c_int,
-        slave: c_int,
-        done: std.atomic.Value(bool) = .init(false),
-        drainer: ?std.Thread = null,
-
-        extern "c" fn posix_openpt(oflag: std.c.O) c_int;
-        extern "c" fn grantpt(fd: c_int) c_int;
-        extern "c" fn unlockpt(fd: c_int) c_int;
-        extern "c" fn ptsname(fd: c_int) ?[*:0]const u8;
-
-        fn open() !*@This() {
-            const master = posix_openpt(.{ .ACCMODE = .RDWR, .NOCTTY = true });
-            if (master < 0) return error.SkipZigTest;
-            errdefer _ = std.c.close(master);
-            if (grantpt(master) != 0 or unlockpt(master) != 0) return error.SkipZigTest;
-            const name = ptsname(master) orelse return error.SkipZigTest;
-            const slave = pfs.openZ(std.mem.span(name), .{ .ACCMODE = .RDWR, .NOCTTY = true }, 0) catch return error.SkipZigTest;
-            errdefer _ = std.c.close(slave);
-            const self = try std.testing.allocator.create(@This());
-            errdefer std.testing.allocator.destroy(self);
-            self.* = .{ .master = master, .slave = slave };
-            self.drainer = try @import("platform").thread.spawn(.waiter, drainMaster, .{self});
-            return self;
-        }
-
-        fn drainMaster(self: *@This()) void {
-            var buf: [512]u8 = undefined;
-            while (!self.done.load(.acquire)) {
-                var fds = [_]std.c.pollfd{.{ .fd = self.master, .events = std.c.POLL.IN, .revents = 0 }};
-                if (std.c.poll(&fds, 1, 20) <= 0) continue;
-                if (std.c.read(self.master, &buf, buf.len) <= 0) break;
-            }
-        }
-
-        pub fn write(self: *@This(), bytes: []const u8) !void {
-            try std.testing.expect(pfs.writeAll(self.master, bytes));
-            var tries: usize = 0;
-            while (tries < 50 and platform_term.waitReadable(self.slave, 0) <= 0) : (tries += 1) {
-                util_time.sleepMs(2);
-            }
-        }
-
-        fn close(self: *@This()) void {
-            self.done.store(true, .release);
-            if (self.drainer) |t| t.join();
-            _ = std.c.close(self.slave);
-            _ = std.c.close(self.master);
-            std.testing.allocator.destroy(self);
-        }
-    };
-
-    const DelayedWriter = struct {
-        pty: *Pty,
-        delay_ms: u64,
-        bytes: []const u8,
-        second_delay_ms: u64 = 0,
-        second_bytes: []const u8 = "",
-
-        pub fn run(self: @This()) void {
-            util_time.sleepMs(self.delay_ms);
-            _ = pfs.writeAll(self.pty.master, self.bytes);
-            if (self.second_bytes.len > 0) {
-                util_time.sleepMs(self.second_delay_ms);
-                _ = pfs.writeAll(self.pty.master, self.second_bytes);
-            }
-        }
-    };
-
-    var pty = try Pty.open();
-    defer pty.close();
-
-    if (repl_input.enterRawMode(pty.slave)) |first| repl_input.restoreMode(pty.slave, first);
-
-    var app_arena = std.heap.ArenaAllocator.init(a);
-    defer app_arena.deinit();
-    var io_rt = @import("platform").signal.threadedIo(a, .{});
-    defer io_rt.deinit();
-    const app = try app_mod.App.init(app_arena.allocator(), io_rt.io(), .{ .model = "claude-sonnet-4-20250514" }, "test-key");
-    defer app.deinit();
-    try repl.testTurnEndHandoff(app.sessionInteraction(), pty, DelayedWriter);
 }
 
 test "basic" {

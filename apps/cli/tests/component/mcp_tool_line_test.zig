@@ -2,7 +2,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
-const Native = @import("../helpers/tui_native.zig");
+const App = @import("metacodes-runner").app_root.App;
+const Native = @import("tui_native.zig");
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const pfs = @import("platform").fs;
@@ -138,7 +139,7 @@ const Home = struct {
 const Session = struct {
     arena: std.heap.ArenaAllocator,
     io_rt: std.Io.Threaded,
-    app: *cc.app_module.App,
+    app: *App,
 
     fn init(self: *Session, base_url: []const u8) !void {
         self.arena = std.heap.ArenaAllocator.init(gpa);
@@ -150,7 +151,7 @@ const Session = struct {
         try std.testing.expect(config.parse_error == null);
         self.io_rt = @import("platform").signal.threadedIo(a, .{});
         errdefer self.io_rt.deinit();
-        self.app = try cc.app_module.App.init(a, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(a, self.io_rt.io(), config, "test-key");
     }
 
     fn deinit(self: *Session) void {

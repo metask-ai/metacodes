@@ -37,10 +37,11 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const app_mod = @import("metacodes-runner").app_root;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
-const App = cc.app_module.App;
+const App = app_mod.App;
 const Slug = core.provider_ids.Slug;
 
 const SESSION_KEY = "fake-session-key-0001";
@@ -225,7 +226,7 @@ fn sentBearer(server: *harness.MockServer, index: usize, secret: []const u8) boo
 }
 
 /// Send one turn on whatever route the session is on now.
-fn waitTaken(app: *cc.app_module.App, comptime taken: fn (*cc.app_module.App) bool) !void {
+fn waitTaken(app: *app_mod.App, comptime taken: fn (*app_mod.App) bool) !void {
     var waited_ms: u32 = 0;
     while (!taken(app)) : (waited_ms += 5) {
         if (waited_ms > 20_000) return error.WaitTimedOut;
@@ -233,14 +234,14 @@ fn waitTaken(app: *cc.app_module.App, comptime taken: fn (*cc.app_module.App) bo
     }
 }
 
-fn loadApiKeyCatalog(app: *cc.app_module.App) !void {
+fn loadApiKeyCatalog(app: *app_mod.App) !void {
     app.ensureApiKeyCatalog();
-    try waitTaken(app, cc.app_module.App.takeApiKeyCatalog);
+    try waitTaken(app, app_mod.App.takeApiKeyCatalog);
 }
 
-fn pickApiKey(app: *cc.app_module.App, index: usize) !void {
+fn pickApiKey(app: *app_mod.App, index: usize) !void {
     try app.selectApiKeyForModels(index);
-    try waitTaken(app, cc.app_module.App.takeModelsRefresh);
+    try waitTaken(app, app_mod.App.takeModelsRefresh);
 }
 
 fn sendOneTurn(app: *App) !void {

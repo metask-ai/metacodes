@@ -41,6 +41,9 @@ const std = @import("std");
 const builtin = @import("builtin");
 const harness = @import("harness");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
+const startup = @import("metacodes-runner").startup;
+const configuration = @import("metacodes-runner").configuration;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 const testing = std.testing;
@@ -171,7 +174,7 @@ test "L2 chatgpt-codex: a start refreshes an expired sign-in with the recorded c
     var profile = codex.PROFILE;
     profile.oauth_token_url = try std.fmt.allocPrint(fmtArena(), "http://127.0.0.1:{d}/oauth/token", .{token_server.port});
 
-    const token = (try cc.providerSignInToken(a, root.path, &profile)) orelse return error.NoSignIn;
+    const token = (try configuration.providerSignInToken(a, root.path, &profile)) orelse return error.NoSignIn;
     defer {
         std.crypto.secureZero(u8, token);
         a.free(token);
@@ -187,7 +190,7 @@ test "L2 chatgpt-codex: a start refreshes an expired sign-in with the recorded c
     try expectContains(stored, "\"client_id\":\"" ++ CLIENT ++ "\"");
 
     // A live sign-in is used as it is: no second request.
-    const again = (try cc.providerSignInToken(a, root.path, &profile)) orelse return error.NoSignIn;
+    const again = (try configuration.providerSignInToken(a, root.path, &profile)) orelse return error.NoSignIn;
     defer {
         std.crypto.secureZero(u8, again);
         a.free(again);
@@ -244,7 +247,7 @@ test "L2 chatgpt-codex: a stored default counts its sign-in by being stored, nea
         try writeStoredSignIn(&root, a, access, expires_at);
         const before = try root.read(a, "oauth/chatgpt-codex.json");
         defer a.free(before);
-        const judged = cc.storedDefaultOn(arena, config, false, &registry, selection);
+        const judged = startup.storedDefaultOn(arena, config, false, &registry, selection);
         try testing.expect(judged == .usable);
         try testing.expectEqualStrings("ChatGPT (Codex) · gpt-6-luna", judged.usable.label.?);
         try testing.expectEqualStrings("chatgpt-codex", judged.usable.provider.?);
@@ -256,14 +259,14 @@ test "L2 chatgpt-codex: a stored default counts its sign-in by being stored, nea
 
     // Without a sign-in, the default is passed over, by name.
     try root.tmp.dir.deleteFile(testing.io, "oauth/chatgpt-codex.json");
-    const without = cc.storedDefaultOn(arena, config, false, &registry, selection);
+    const without = startup.storedDefaultOn(arena, config, false, &registry, selection);
     try testing.expect(without == .lacks_credential);
     try testing.expectEqualStrings("ChatGPT (Codex) · gpt-6-luna", without.lacks_credential);
 
     // The zero above means something: a start's own resolution of the same
     // sign-in, inside the margin, does reach the endpoint.
     try writeStoredSignIn(&root, a, access, now + 60);
-    const token = (try cc.providerSignInToken(a, root.path, &profile)) orelse return error.NoSignIn;
+    const token = (try configuration.providerSignInToken(a, root.path, &profile)) orelse return error.NoSignIn;
     defer {
         std.crypto.secureZero(u8, token);
         a.free(token);
@@ -449,7 +452,7 @@ const Case = struct {
         defer io_runtime.deinit();
         var config = cc.parseArgsForTest(&.{"metacodes"}, self.arena());
         config.state_root = self.state;
-        const app = try cc.app_module.App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
+        const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
         defer app.deinit();
         const host = try app.providerHost();
         const offer = for (host.kernel.catalogSnapshot().items()) |*candidate| {
@@ -591,7 +594,7 @@ test "L2 chatgpt-codex: a /model pick binds the sign-in with the Codex request p
     defer io_runtime.deinit();
     var config = cc.parseArgsForTest(&.{"metacodes"}, a);
     config.state_root = case.state;
-    const app = try cc.app_module.App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
+    const app = try App.initWithOptions(testing.allocator, io_runtime.io(), config, "", .{ .route_state = .{ .unbound = .nothing_configured } });
     defer app.deinit();
 
     // `/model` → ChatGPT (Codex) → "every future session".
@@ -633,7 +636,7 @@ test "L2 chatgpt-codex: a /model pick binds the sign-in with the Codex request p
     try testing.expectEqual(core.provider_profile.RequestProfile.chatgpt_codex, route.dialect.request_profile.?);
     var next = cc.parseArgsForTest(&.{"metacodes"}, a);
     next.state_root = case.state;
-    const scoped = try cc.resolveProviderScopedCredential(a, next, "chatgpt-codex");
+    const scoped = try startup.resolveProviderScopedCredential(a, next, "chatgpt-codex");
     try testing.expectEqualStrings(access, scoped.secret);
     try testing.expectEqual(.sign_in, scoped.origin);
 

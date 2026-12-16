@@ -236,6 +236,14 @@ fn addCliBase(b: *std.Build, mod: *std.Build.Module) void {
     addPlatform(b, mod);
 }
 
+fn addCliTestImports(b: *std.Build, mod: *std.Build.Module, cc: *std.Build.Module, core: *std.Build.Module) void {
+    addCliBase(b, mod);
+    mod.addImport("cc", cc);
+    mod.addImport("test_core", core);
+    mod.addImport("metacodes-runner", cc.import_table.get("metacodes-runner").?);
+    mod.addImport("agentcore-sdk", cc.import_table.get("agentcore-sdk").?);
+}
+
 fn addAppInternal(b: *std.Build, mod: *std.Build.Module, evaluation_shadow: bool) void {
     addCliBase(b, mod);
     const internal = addInternal(b, mod, evaluation_shadow);
@@ -2923,15 +2931,11 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     cli_suite_mod.addImport("harness", test_harness_mod);
-    cli_suite_mod.addImport("cc", test_cc_mod);
-    cli_suite_mod.addImport("test_core", cli_test_core_mod);
+    addCliTestImports(b, cli_suite_mod, test_cc_mod, cli_test_core_mod);
     cli_suite_mod.addImport("metacodes-internal", test_cc_mod.import_table.get("metacodes-internal").?);
     cli_suite_mod.addImport("agentcore-abi", test_cc_mod.import_table.get("agentcore-abi").?);
-    cli_suite_mod.addImport("agentcore-sdk", test_cc_mod.import_table.get("agentcore-sdk").?);
-    cli_suite_mod.addImport("metacodes-runner", test_cc_mod.import_table.get("metacodes-runner").?);
     cli_suite_mod.addImport("tinykg_binary", test_tinykg_binary_mod);
     cli_suite_mod.addAnonymousImport("vterm_screen_parity", .{ .root_source_file = b.path("tests/fixtures/vterm/screen_parity.jsonl") });
-    addCliBase(b, cli_suite_mod);
     const cli_suite_test = addAggregateSuite(b, "cli-suite", cli_suite_mod, tfilter);
     cli_test_step.dependOn(addAggregateSuiteRun(b, cli_suite_test, "apps/cli/tests/", integration_test_shards, core_shard_reporter, aggregate_suite_inputs));
 
@@ -3112,13 +3116,12 @@ pub fn build(b: *std.Build) void {
         });
         m.addImport("harness", test_harness_mod); // 共享模块(见 integ 循环前注释:perf)
         if (std.mem.startsWith(u8, f, "apps/cli/")) {
-            m.addImport("cc", test_cc_mod);
-            m.addImport("test_core", cli_test_core_mod);
+            addCliTestImports(b, m, test_cc_mod, cli_test_core_mod);
         } else {
             m.addImport("test_core", test_core_mod);
             m.addImport("test_runner", test_runner_mod);
+            addPlatform(b, m);
         }
-        addPlatform(b, m); // 测试文件用 platform 的可移植 env/net 封装(setEnv、clientRoundtrip)
         const t = addRecordedTest(b, .{
             .name = "new-l2",
             .root_module = m,

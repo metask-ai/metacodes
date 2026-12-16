@@ -4,6 +4,7 @@
 const std = @import("std");
 const harness = @import("harness");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
 
@@ -139,7 +140,7 @@ test "L2 CLI plugin package reaches App canonical Skill Agent and provider reque
 
     var io_runtime = @import("platform").signal.threadedIo(allocator, .{});
     defer io_runtime.deinit();
-    const app = try cc.app_module.App.init(allocator, io_runtime.io(), config, "test-key");
+    const app = try App.init(allocator, io_runtime.io(), config, "test-key");
     defer app.deinit();
 
     try std.testing.expect(app.plugin_snapshot != null);

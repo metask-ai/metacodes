@@ -18,6 +18,7 @@
 
 const std = @import("std");
 const cc = @import("cc");
+const App = @import("metacodes-runner").app_root.App;
 const hosted_run = @import("../helpers/hosted_run.zig");
 const core = @import("test_core");
 const ppaths = @import("platform").paths;
@@ -50,7 +51,7 @@ const AppFixture = struct {
     io_rt: std.Io.Threaded,
     home_guard: EnvGuard,
     probe_guard: EnvGuard,
-    app: *cc.app_module.App,
+    app: *App,
     /// tmp 根的真实路径(owned by arena),供造"曾经存在、现在没了"的目录。
     root: []const u8,
 
@@ -79,7 +80,7 @@ const AppFixture = struct {
 
         self.io_rt = @import("platform").signal.threadedIo(allocator, .{});
         errdefer self.io_rt.deinit();
-        self.app = try cc.app_module.App.init(allocator, self.io_rt.io(), config, "test-key");
+        self.app = try App.init(allocator, self.io_rt.io(), config, "test-key");
     }
 
     fn deinit(self: *AppFixture) void {
@@ -103,7 +104,7 @@ fn vanishedDir(root: []const u8, buf: []u8, name: []const u8) ![:0]const u8 {
 /// 把 App 的会话根"倒回"到启动时拍的那个字符串(测试替 init 拍这一下):cwd_abs、权限
 /// match_ctx、以及系统提示词的环境段——init 写进去的正是这个根。不种进 prompt 的话,
 /// "prompt 含新路径"的断言在 init 时就已成立,删掉重建逻辑测试照样绿。
-fn plantRoot(app: *cc.app_module.App, path: []const u8) !void {
+fn plantRoot(app: *App, path: []const u8) !void {
     const owned = try app.allocator.dupe(u8, path);
     if (app.cwd_abs) |old| app.allocator.free(old);
     app.cwd_abs = owned;

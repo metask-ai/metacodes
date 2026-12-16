@@ -1,11 +1,12 @@
 const cc = @import("cc");
+const app_mod = @import("metacodes-runner").app_root;
 const core = @import("test_core");
 const util_time = @import("metacodes-base").util.time;
 const SessionId = core.ui_backend.SessionId;
 const Native = @This();
 
 tui: *cc.tui_backend.TuiBackend,
-usage: ?*cc.app_module.UsageTotals = null,
+usage: ?*app_mod.UsageTotals = null,
 
 pub fn backend(adapter: *Native) core.ui_backend.UiBackend {
     return .{ .ctx = adapter, .emit = emit, .poll = poll };
