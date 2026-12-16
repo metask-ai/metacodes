@@ -187,7 +187,7 @@ pub const Session = struct {
         state_root: []const u8,
         provider_id: Slug,
     ) OAuthError!Session {
-        const dir = if (try platform_paths.envOwnedZ(allocator, "METACODES_OAUTH_DIR")) |override| override else blk: {
+        const dir = if (try platform_paths.envOwned(allocator, "METACODES_OAUTH_DIR")) |override| override else blk: {
             if (state_root.len == 0) return error.NoHome;
             break :blk std.fs.path.join(allocator, &.{ state_root, "oauth" }) catch return error.OutOfMemory;
         };

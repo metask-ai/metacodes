@@ -268,7 +268,7 @@ pub const StoredCredentials = struct {
 /// `METACODES_AUTH_FILE`, else `<state_root>/auth.json`. An empty state root
 /// (the host has none) is `error.NoHome`.
 pub fn authFilePath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
-    if (try platform_paths.envOwnedZ(allocator, AUTH_FILE_ENV)) |p| return p;
+    if (try platform_paths.envOwned(allocator, AUTH_FILE_ENV)) |p| return p;
     if (state_root.len == 0) return error.NoHome;
     return std.fs.path.join(allocator, &.{ state_root, "auth.json" });
 }

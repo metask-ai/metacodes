@@ -160,6 +160,12 @@ pub fn launcherEnv() ?[]const u8 {
     return envNonEmpty(launcher_env_name);
 }
 
+pub fn envOwned(gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?[]u8 {
+    const z = (try envOwnedZ(gpa, name)) orelse return null;
+    defer gpa.free(z);
+    return try gpa.dupe(u8, z);
+}
+
 pub fn envOwnedZ(gpa: std.mem.Allocator, name: []const u8) error{OutOfMemory}!?[:0]u8 {
     if (is_windows) {
         var wname: [256:0]u16 = undefined;

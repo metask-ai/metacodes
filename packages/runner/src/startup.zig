@@ -1,6 +1,7 @@
 const std = @import("std");
 const model_name = @import("metacodes-internal").api.model_name;
 const platform_term = @import("metacodes-internal").platform.terminal;
+const platform_paths = @import("metacodes-internal").platform.paths;
 const pfs = @import("metacodes-internal").platform.fs;
 const types = @import("metacodes-internal").types;
 const app_mod = @import("app.zig");
@@ -264,7 +265,7 @@ pub inline fn start(init: std.process.Init, directories: launch.Directories, fro
     }
     applyAuthPrecedenceEnv(&config);
     if (config.record_dir == null) {
-        if (std.c.getenv("METACODES_RECORD_DIR")) |c| config.record_dir = std.mem.span(c);
+        if (try platform_paths.envOwned(allocator, "METACODES_RECORD_DIR")) |c| config.record_dir = c;
     }
     if (std.c.getenv("METACODES_LONG_HORIZON_ARM")) |c| {
         const value = std.mem.span(c);

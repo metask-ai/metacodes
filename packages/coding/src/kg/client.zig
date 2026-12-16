@@ -848,7 +848,7 @@ pub const KgClient = struct {
     }
 
     fn daemonConfigPath(allocator: std.mem.Allocator, state_root: []const u8) ![]u8 {
-        if (try platform_paths.envOwnedZ(allocator, "METACODES_KG_CONFIG")) |path| return path;
+        if (try platform_paths.envOwned(allocator, "METACODES_KG_CONFIG")) |path| return path;
         return std.fmt.allocPrint(allocator, "{s}/kg/daemon.json", .{state_root});
     }
 
