@@ -1605,6 +1605,34 @@ if argv[:2] == ["release", "list"]:
         sdk = (ROOT / "scripts" / "ci_sdk_bindings.sh").read_text(encoding="utf-8")
         self.assertIn("agentcore_release.py rehearse", sdk)
 
+    def zig_calls_before_the_bundle(self, target: str) -> list[str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            log = Path(tmp) / "zig.log"
+            fake = bin_dir / "zig"
+            fake.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >> '{log}'\n"
+                "[ \"$2\" = agentcore:bundle ] && exit 1\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake.chmod(0o755)
+            env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": tmp}
+            result = subprocess.run(["bash", str(ROOT / "scripts" / "ci_sdk_bindings.sh"), target],
+                                    env=env, capture_output=True, text=True, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            return log.read_text(encoding="utf-8").splitlines()
+
+    @unittest.skipIf(os.name == "nt", "the SDK job runs the script in bash")
+    def test_the_sdk_jobs_run_the_abi_suite_on_linux_and_macos(self) -> None:
+        for target in ("x86_64-linux-gnu", "aarch64-macos"):
+            with self.subTest(target=target):
+                self.assertEqual(self.zig_calls_before_the_bundle(target)[0],
+                                 f"build agentcore:test -Dtarget={target} -Doptimize=ReleaseSafe --test-timeout 5m --summary all")
+        self.assertFalse(any("agentcore:test" in call for call in self.zig_calls_before_the_bundle("x86_64-windows-msvc")))
+
 
 class LockedBundleTest(unittest.TestCase):
     """A lock entry fetches exactly the bundle it pins, or nothing."""

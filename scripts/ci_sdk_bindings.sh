@@ -6,6 +6,15 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 temp=${RUNNER_TEMP:-$(mktemp -d)}
 cd "$root"
 
+case "$target" in
+  *windows*) ;;
+  *)
+    echo "::group::AgentCore ABI tests"
+    zig build agentcore:test -Dtarget="$target" -Doptimize=ReleaseSafe --test-timeout 5m --summary all
+    echo "::endgroup::"
+    ;;
+esac
+
 echo "::group::Build the AgentCore bundle"
 zig build agentcore:bundle -Dtarget="$target" -Doptimize=ReleaseSafe --prefix "$temp/sdk"
 bundle=$(ls -d "$temp"/sdk/agentcore/*/ | head -n 1)
