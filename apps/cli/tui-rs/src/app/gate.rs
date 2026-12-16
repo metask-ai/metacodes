@@ -102,6 +102,10 @@ impl Gate {
         None
     }
 
+    pub fn take_held(&mut self) -> Option<KeyEvent> {
+        self.held.take().map(|(key, _)| key)
+    }
+
     pub fn holding(&self) -> bool {
         self.held.is_some()
     }

@@ -1201,6 +1201,7 @@ fn clear_and_resume_reset_usage_tasks_and_agents() {
         tool_calls: 1,
         tokens: 10,
         started: d.state.clock,
+        ended: None,
     });
     send(&mut d, "/clear");
     assert_eq!(
@@ -1236,6 +1237,7 @@ fn clear_and_resume_reset_usage_tasks_and_agents() {
         tool_calls: 1,
         tokens: 10,
         started: d.state.clock,
+        ended: None,
     });
     d.kernel.sessions_json =
         Some(r#"{"project_dir":"/p","sessions":[{"session_id":"s-1","title":"earlier"}]}"#.into());
