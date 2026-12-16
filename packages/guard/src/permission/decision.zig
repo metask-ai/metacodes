@@ -337,7 +337,7 @@ pub fn checkClassified(
     // 4. Bash 专属免询问(dont_ask 除外,它的语义就是限制):
     //    a. 只读命令(bash_readonly:完整词法,每段只读,无写重定向/替换/写选项)→ ALLOW
     //    b. autoAllowBashIfSandboxed 且本次调用**确实**进沙箱(sandbox_exec.plan)→ ALLOW
-    //    其余落到下方模式兜底(default/acceptEdits/auto 下即 ask)。
+    //    其余落到下方模式兜底(default/acceptEdits 下即 ask)。
     if (std.mem.eql(u8, tool_name, "Bash")) {
         const m4 = @import("mode.zig").canonical(mode);
         if (m4 != .dont_ask and bashAutoAllowed(ctx, args)) return .allow;
@@ -356,7 +356,7 @@ pub fn checkClassified(
     const m = mode_mod.canonical(mode);
     const decision: Decision = blk: {
         if (m == .bypass_permissions) break :blk .allow;
-        if (m == .auto) break :blk if (risk == .low) .allow else .ask;
+        if (m == .auto) break :blk .allow;
         if (m == .dont_ask) break :blk .deny;
         if (m == .accept_edits) {
             if (cat == .read) break :blk .allow;
@@ -495,7 +495,7 @@ test "classified Host effect replaces legacy unknown-name read fallback" {
     try std.testing.expectEqual(Decision.allow, checkClassified(&default, "PluginTool", "{}", .read));
 
     const auto = Context{ .mode = .auto };
-    try std.testing.expectEqual(Decision.ask, checkClassified(&auto, "PluginTool", "{}", .execute));
+    try std.testing.expectEqual(Decision.allow, checkClassified(&auto, "PluginTool", "{}", .execute));
     try std.testing.expectEqual(Decision.allow, checkClassified(&auto, "PluginTool", "{}", .read));
 }
 
@@ -554,11 +554,49 @@ test "memdir 写豁免:子树内任何模式 allow,外部按常规;deny 仍优�
     try std.testing.expect(check(&ctx_off, "Write", inside_args) == .deny);
 }
 
-test "auto mode: low risk allow, others ask" {
+test "auto mode: reads, writes and bash run without asking" {
     const ctx = Context{ .mode = .auto };
     try std.testing.expect(check(&ctx, "Read", "") == .allow);
-    try std.testing.expect(check(&ctx, "Write", "") == .ask);
-    try std.testing.expect(check(&ctx, "Bash", "") == .ask);
+    try std.testing.expect(check(&ctx, "Write", "{\"file_path\":\"/proj/a.txt\",\"content\":\"x\"}") == .allow);
+    try std.testing.expect(check(&ctx, "Edit", "{\"file_path\":\"/proj/a.txt\",\"old_string\":\"a\",\"new_string\":\"b\"}") == .allow);
+    try std.testing.expect(check(&ctx, "Bash", "{\"command\":\"npm install\"}") == .allow);
+}
+
+fn testSettings(alloc: std.mem.Allocator, src: []const u8) !settings_mod.MergedSettings {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, src, .{});
+    defer parsed.deinit();
+    const layers = try alloc.alloc(settings_mod.Layer, 1);
+    errdefer alloc.free(layers);
+    layers[0] = try settings_mod.parseLayer(alloc, .user, parsed.value);
+    return .{ .layers = layers, .allocator = alloc };
+}
+
+test "auto mode keeps settings deny and ask, protected paths and the credential guard" {
+    const alloc = std.testing.allocator;
+    var ms = try testSettings(alloc, "{\"permissions\":{\"deny\":[\"Bash(git push)\"],\"ask\":[\"Bash(npm publish)\"]}}");
+    defer ms.deinit();
+    const ctx = Context{ .mode = .auto, .settings = &ms, .path_check_allocator = alloc };
+    try std.testing.expectEqual(Decision.deny, check(&ctx, "Bash", "{\"command\":\"git push\"}"));
+    try std.testing.expectEqual(Decision.ask, check(&ctx, "Bash", "{\"command\":\"npm publish\"}"));
+    try std.testing.expectEqual(Decision.ask, check(&ctx, "Write", "{\"file_path\":\"/proj/.env\",\"content\":\"x\"}"));
+    try std.testing.expectEqual(Decision.ask, check(&ctx, "Bash", "{\"command\":\"security find-generic-password -s example -w\"}"));
+    try std.testing.expectEqual(Decision.allow, check(&ctx, "Bash", "{\"command\":\"make test\"}"));
+}
+
+test "bypassPermissions keeps settings deny and ask, protected paths and the credential guard" {
+    const alloc = std.testing.allocator;
+    var ms = try testSettings(alloc, "{\"permissions\":{\"deny\":[\"Bash(git push)\"],\"ask\":[\"Bash(npm publish)\"]}}");
+    defer ms.deinit();
+    const ctx = Context{ .mode = .bypass_permissions, .settings = &ms, .path_check_allocator = alloc };
+    try std.testing.expectEqual(Decision.deny, check(&ctx, "Bash", "{\"command\":\"git push\"}"));
+    var write_off = try testSettings(alloc, "{\"permissions\":{\"deny\":[\"Write\"]}}");
+    defer write_off.deinit();
+    const write_denied = Context{ .mode = .bypass_permissions, .settings = &write_off, .path_check_allocator = alloc };
+    try std.testing.expectEqual(Decision.deny, check(&write_denied, "Write", "{\"file_path\":\"/proj/secrets/k.txt\",\"content\":\"x\"}"));
+    try std.testing.expectEqual(Decision.ask, check(&ctx, "Bash", "{\"command\":\"npm publish\"}"));
+    try std.testing.expectEqual(Decision.ask, check(&ctx, "Write", "{\"file_path\":\"/proj/.env\",\"content\":\"x\"}"));
+    try std.testing.expectEqual(Decision.ask, check(&ctx, "Bash", "{\"command\":\"security find-generic-password -s example -w\"}"));
+    try std.testing.expectEqual(Decision.allow, check(&ctx, "Bash", "{\"command\":\"make test\"}"));
 }
 
 test "default mode: read allow, write/exec ask" {

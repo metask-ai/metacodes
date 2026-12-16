@@ -224,7 +224,14 @@ impl TermGuard {
     }
 
     pub fn reconcile(&self) -> io::Result<()> {
-        restore();
+        #[cfg(unix)]
+        let left_by_stop = rescue::take_left_on_stop();
+        #[cfg(not(unix))]
+        let left_by_stop = false;
+        if !left_by_stop {
+            restore();
+        }
+        let _ = disable_raw_mode();
         self.engage()
     }
 

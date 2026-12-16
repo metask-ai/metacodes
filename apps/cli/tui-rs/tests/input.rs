@@ -276,7 +276,7 @@ fn optional_arg_commands_add_a_space_on_tab_and_run_bare_on_enter() {
     typed(&mut d, "/mo");
     d.event(key(KeyCode::Tab));
     assert_eq!(d.state.composer.text(), "/mode ");
-    assert!(menu_rows(&d).is_empty());
+    assert_eq!(menu_rows(&d).len(), 5, "{:?}", menu_rows(&d));
     assert!(texts(&d, CellKind::User).is_empty());
 
     d.state.composer.set_text("");
@@ -699,7 +699,7 @@ fn shell_output_text_reads_stdout_and_stderr_from_the_tool_result() {
 }
 
 #[test]
-fn shift_tab_cycles_default_and_accept_edits_during_a_reply_too() {
+fn shift_tab_cycles_default_accept_edits_and_bypass_during_a_reply_too() {
     let mut d = driver("user q\nassistant a\nend\n");
     d.event(key(KeyCode::BackTab));
     assert_eq!(d.state.info.permission_mode, "accept_edits");
@@ -707,6 +707,13 @@ fn shift_tab_cycles_default_and_accept_edits_during_a_reply_too() {
     assert_eq!(
         d.rows().last().unwrap().split("  ").next().unwrap(),
         " ⏵⏵ accept edits on (shift+tab to cycle)"
+    );
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(d.state.info.permission_mode, "full_access");
+    assert_eq!(d.kernel.modes.last().unwrap(), "full_access");
+    assert_eq!(
+        d.rows().last().unwrap().split("  ").next().unwrap(),
+        " ⏵⏵ bypass permissions on (shift+tab to cycle)"
     );
     d.event(key(KeyCode::BackTab));
     assert_eq!(d.state.info.permission_mode, "default");
@@ -718,11 +725,90 @@ fn shift_tab_cycles_default_and_accept_edits_during_a_reply_too() {
     assert!(d.state.is_generating());
     d.event(key(KeyCode::BackTab));
     assert_eq!(d.state.info.permission_mode, "accept_edits");
-    assert_eq!(d.kernel.modes.len(), 3);
+    assert_eq!(d.kernel.modes.len(), 4);
     use metacodes_tui::app::next_permission_mode;
-    assert_eq!(next_permission_mode("auto"), "default");
-    assert_eq!(next_permission_mode("full_access"), "default");
-    assert_eq!(next_permission_mode("prompt"), "accept_edits");
+    assert_eq!(next_permission_mode("auto", true), "default");
+    assert_eq!(next_permission_mode("full_access", true), "default");
+    assert_eq!(next_permission_mode("prompt", true), "accept_edits");
+    assert_eq!(next_permission_mode("accept_edits", true), "full_access");
+    assert_eq!(next_permission_mode("accept_edits", false), "default");
+}
+
+#[test]
+fn shift_tab_skips_bypass_when_settings_disable_it() {
+    let mut d = driver("user q\nassistant a\nend\n");
+    d.state.info.bypass_disabled = true;
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(d.state.info.permission_mode, "accept_edits");
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(d.state.info.permission_mode, "default");
+    assert_eq!(
+        d.kernel.modes,
+        vec!["accept_edits".to_string(), "default".to_string()]
+    );
+}
+
+#[test]
+fn mode_command_refuses_bypass_and_auto_before_the_kernel_is_asked_when_settings_disable_them() {
+    let mut d = driver("user q\nassistant a\nend\n");
+    d.state.info.bypass_disabled = true;
+    typed(&mut d, "/mode bypassPermissions");
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.state.info.permission_mode, "default");
+    assert!(d.kernel.modes.is_empty());
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultDanger,
+            "Permission mode not changed: bypassPermissions is disabled by settings".into()
+        )
+    );
+    d.state.composer.set_text("");
+    d.state.info.auto_disabled = true;
+    typed(&mut d, "/mode auto");
+    d.event(key(KeyCode::Enter));
+    assert!(d.kernel.modes.is_empty());
+    assert_eq!(
+        last(&d),
+        (
+            CellKind::ResultDanger,
+            "Permission mode not changed: auto mode is disabled by settings".into()
+        )
+    );
+}
+
+#[test]
+fn typing_mode_and_a_space_lists_the_five_modes_with_descriptions() {
+    let mut d = driver("user q\nassistant a\nend\n");
+    typed(&mut d, "/mode ");
+    let menu = d.state.slash_menu();
+    let names: Vec<&str> = menu.iter().map(|c| c.name).collect();
+    assert_eq!(
+        names,
+        vec![
+            "/mode default",
+            "/mode acceptEdits",
+            "/mode auto",
+            "/mode dontAsk",
+            "/mode bypassPermissions",
+        ]
+    );
+    assert!(menu.iter().all(|c| !c.desc.is_empty()));
+}
+
+#[test]
+fn tab_after_mode_completes_the_name_and_enter_applies_the_highlighted_mode() {
+    let mut d = driver("user q\nassistant a\nend\n");
+    typed(&mut d, "/mode");
+    d.event(key(KeyCode::Tab));
+    assert_eq!(d.state.draft_text(), "/mode ");
+    d.event(key(KeyCode::Down));
+    d.event(key(KeyCode::Down));
+    d.event(key(KeyCode::Tab));
+    assert_eq!(d.state.draft_text(), "/mode auto");
+    d.event(key(KeyCode::Enter));
+    assert_eq!(d.kernel.modes, vec!["auto".to_string()]);
+    assert_eq!(d.state.info.permission_mode, "auto");
 }
 
 #[test]
@@ -738,6 +824,8 @@ fn shift_tab_while_the_kernel_is_busy_waits_for_the_turn_to_end() {
         d.rows().last().unwrap().split("  ").next().unwrap(),
         " default → accept edits once this turn ends · esc to interrupt"
     );
+    d.event(key(KeyCode::BackTab));
+    assert_eq!(d.state.pending_mode.as_deref(), Some("full_access"));
     d.event(key(KeyCode::BackTab));
     assert_eq!(d.state.pending_mode, None);
     assert_eq!(
@@ -768,7 +856,7 @@ fn shift_tab_pending_from_a_mode_shows_both_and_a_refusal_is_said() {
     d.event(key(KeyCode::BackTab));
     assert_eq!(
         d.rows().last().unwrap().split("  ").next().unwrap(),
-        " ⏵⏵ accept edits → default once this turn ends · esc to interrupt"
+        " ⏵⏵ accept edits → bypass permissions once this turn ends · esc to interrupt"
     );
     d.kernel.refuse_mode = Some("InvalidArgument: unknown permission mode".into());
     d.event(key(KeyCode::BackTab));

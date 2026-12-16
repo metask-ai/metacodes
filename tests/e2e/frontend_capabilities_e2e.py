@@ -172,7 +172,7 @@ def start_daemon(tmp: Path, base_url: str) -> tuple[subprocess.Popen, Path, obje
     log_path = tmp / "daemon.out"
     log = open(log_path, "wb")
     proc = subprocess.Popen(
-        [str(BIN), "serve", "0", "--api-key", "test", "--base-url", base_url],
+        [str(BIN), "serve", "0", "--api-key", "test", "--base-url", base_url, "--permission", "default"],
         cwd=tmp / "work", env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
     )
     return proc, log_path, log

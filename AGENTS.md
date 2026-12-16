@@ -86,7 +86,7 @@ These rules apply to the entire repository.
 - Preserve the kernel boundaries: plugins cannot replace the AgentLoop or bypass
   permission, sandbox, budget, formal verdicts, TinyKG admission, or artifact CAS.
 - Packages depend downward only. `layers.zon` declares the packages from the
-  lowest (`base`) to the highest (`cli`, then `testing`, `tests` and `cli_tests`) and
+  lowest (`base`) to the highest (`launcher`, then `testing`, `tests` and `cli_tests`) and
   assigns every `.zig` file under `packages/`, `src/`, `apps/` and `tests/` to
   one of them by path. Each lower package (`base`, `lsp`, `ai`, `kernel`,
   `guard`, `jev`, `telemetry`, `coding`, `session`, `teamwork`) is the
@@ -129,9 +129,8 @@ These rules apply to the entire repository.
   lower packages, and `src/internal.zig`. `runner`, between `agentcore` and
   `cli`, holds the startup and headless run code that `cli` and the headless
   runner share. It is the directory `packages/runner/` and the named module
-  `metacodes-runner`, rooted at `packages/runner/src/root.zig`; it reaches
-  the lower packages only through `metacodes-internal`, and `cli`
-  reaches it only through `metacodes-runner`, naming the file it uses.
+  `metacodes-runner`, rooted at `packages/runner/src/root.zig`. The launcher
+  at `apps/metacodes/main.zig` supplies the CLI frontend to the runner.
 - `kernel` is the counterpart of pi's `pi-agent-core`: `packages/kernel/src/`
   holds only `conversation`, `message`, `session_id`, `result_budget` and the
   minimal loop (`loop`, `types`, `executor`), and its root is how other
@@ -148,25 +147,20 @@ These rules apply to the entire repository.
   turn driving (`drive`), assistant message draft assembly (`AssistantDraft`),
   and tool batch dispatch/worker execution (`executor.dispatchBatches`,
   `executor.runWindow`), while `agent_loop.Options` keeps its public shape.
-- `cli` uses `base` directly and reaches every other lower package only
-  through the `metacodes-internal` module, rooted at `src/internal.zig` (in
-  `facade`, and not part of `metacodes-core`). Every module rooted at a `cli`
-  file imports `metacodes-base`, `platform` and `metacodes-internal`, and
-  `cli` files name the file they use, `@import("metacodes-base").util.log`,
-  `@import("platform").fs`, `@import("metacodes-internal").core.agent_loop`.
-  `layers.zon` lists `base`, `facade`, `agentcore` and `runner` as `cli`'s
-  dependencies, so `layer:check` fails a `cli` file or module wiring that
-  names another lower package directly.
+- `cli` depends only on `base` and `agentcore`. Its production module
+  (`cc`, rooted at `apps/cli/src/main.zig`) uses `metacodes-base`, `platform`
+  and `agentcore-sdk`. Keep process assembly in `launcher`. Supply product
+  operations through the shared interfaces in `base`. Tests that construct
+  an App belong in `apps/cli/tests/` (`cli_tests`) and import the runner
+  directly. `layer:check` checks both imports and build wiring.
   `src/internal.zig` keeps one namespace over the lower packages, laid out as
   the tree was before they were split (`core`, `tools`, `api`, ...), and each
   of its entries names the package file it stands for,
   `@import("metacodes-coding").core.agent_loop`; exporting a file it does not
   have yet is one more such entry. The lower named modules `hl` and
   `code_runtime` are wired to the packages that use them and to
-  `metacodes-internal`. The AgentCore ABI is the
-  exception the repository split moves `cli` onto: `cli` modules import the
-  Zig SDK as `agentcore-sdk` and, until the TUI links a kernel release bundle,
-  the ABI itself as `agentcore-abi` over the same package modules
+  `metacodes-internal`. The launcher links `agentcore-abi` over the same
+  package modules. CLI tests link the ABI in their own build graph
   ([doc/REPO_SPLIT_DESIGN.md](doc/REPO_SPLIT_DESIGN.md) §8.2).
   `subsystem:boundary` reads each use of an entry module, `metacodes-internal`
   or a package's, as an import of the file or module it names, and counts a

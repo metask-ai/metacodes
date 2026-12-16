@@ -666,6 +666,7 @@ fn down_moves_the_menu_before_it_opens_the_agent_list() {
         tool_calls: 0,
         tokens: 0,
         started: d.state.clock,
+        ended: None,
     });
     typed(&mut d, "/co");
     d.event(key(KeyCode::Down));

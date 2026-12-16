@@ -441,19 +441,21 @@ fn run_kernel(args: Args, newline: Option<Newline>) -> ExitCode {
     };
     let mut config = RealConfig::startup(state_dir.clone(), workspace, input);
     config.sessions_dir = sessions_dir;
-    if let Some(mode) = args.permission_mode {
-        config.permission_mode = mode;
-    }
+    let places = metacodes_tui::app::settings::PermissionPlaces::discover(
+        &config.workspace_root,
+        metacodes_tui::kernel::home_dir(),
+    )
+    .with_cli(args.permissions.clone());
+    let startup = places.startup(args.permission_mode.as_deref());
+    config.permission_mode = startup.mode.to_string();
+    config.bypass_disabled = places.bypass_disabled();
+    config.auto_disabled = places.auto_disabled();
+    config.startup_notices = startup.notices;
     config.resume_session_id = args.resume;
     config.stall_gate = args.stall_gate;
     config.additional_dirs = add_dirs.clone();
     config.request_overrides = args.request;
-    config.permission_rules = metacodes_tui::app::settings::PermissionPlaces::discover(
-        &config.workspace_root,
-        metacodes_tui::kernel::home_dir(),
-    )
-    .with_cli(args.permissions.clone())
-    .load();
+    config.permission_rules = places.load();
     config.model_prices = metacodes_tui::app::pricing::load_configured(&config.state_dir);
     config.preview = metacodes_tui::app::preview::resolve(args.preview, Some(&config.state_dir));
     let preview_bits = config.preview;

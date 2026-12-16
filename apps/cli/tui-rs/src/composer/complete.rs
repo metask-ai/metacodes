@@ -146,6 +146,25 @@ pub fn slash_matches_with(line: &str, extra: &[SlashCmd]) -> Vec<SlashCmd> {
     out
 }
 
+pub fn mode_argument_matches(line: &str) -> Vec<SlashCmd> {
+    let Some(query) = slash_query(line) else {
+        return Vec::new();
+    };
+    if !query.starts_with("/mode ") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for tier in [1, 2] {
+        out.extend(
+            super::catalog::MODE_ARGS
+                .iter()
+                .filter(|c| match_tier(c, query) == tier)
+                .copied(),
+        );
+    }
+    out
+}
+
 pub fn slash_menu_open(line: &str) -> bool {
     !slash_matches(line).is_empty()
 }

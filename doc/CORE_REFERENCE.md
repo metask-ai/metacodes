@@ -71,13 +71,14 @@ provenance sidecar 各按自己的 artifact schema 校验（formal v4 manifest +
 | `coding` | `packages/coding/src/` · `metacodes-coding` | `core/` 其余文件(含 `agent_loop` · `tool_exec` · `protocol/` 其余文件) · `tools*` · `skills/` · `agents/` · `mcp/` · `kg/` · `swarm/` · `plugin/` · `sandbox/filesystem` · `formal/task_audit` | base、lsp、ai、kernel、guard、jev、telemetry |
 | `session` | `packages/session/src/` · `metacodes-session` | `core/agent_session` · `core/session_host` · `core/host_queue` · `core/hosted_session` | base、lsp、ai、kernel、guard、jev、telemetry、coding |
 | `teamwork` | `packages/teamwork/src/` · `metacodes-teamwork` | 团队角色、seat、manager、judge、SWE loop、teamwork MCP server | base、ai、kernel、guard、coding |
-| `facade` | `src/` | `lib.zig`(`metacodes-core` 的对外门面,汇总导出除 lsp 外的以上各包) · `internal.zig`(runner 访问下层、cli 访问 `base` 以外各包的唯一入口,不对外) | 以上各包 |
+| `facade` | `src/` | `lib.zig`(`metacodes-core` 的对外门面,汇总导出除 lsp 外的以上各包) · `internal.zig`(运行器访问下层的仓内入口) | 以上各包 |
 | `agentcore` | `packages/agentcore/` | C ABI v1 | base、ai、kernel、guard、coding、session、teamwork |
 | `runner` | `packages/runner/src/` · `metacodes-runner` | cli 和 headless 运行器共用的启动、headless 运行与内核自有子命令,主要是 `startup` · `app` · `app/` · `headless` · `stream_json_backend` · `kernel_commands`,入口 `runner_main`(可执行文件 `metacodes-runner`);哪些命令已从 cli 迁入、主要文件各做什么,见[运行器文档](HEADLESS_RUNNER.md#where-it-lives);只经 `metacodes-internal` 访问下层 | 除 `agentcore` 外的以上各包 |
-| `cli`(前端,不在 core 里) | `apps/cli/` | `repl/` · `web/` · `daemon/` · `app/` · `main` · `session_service` · `session_intent`;直接用 `metacodes-base` 和 `platform`,其余下层只经 `metacodes-internal`;经 `agentcore-sdk`、`agentcore-abi` 用 AgentCore 的 C ABI(见[拆仓库方案](REPO_SPLIT_DESIGN.md) §8.2) | base、facade、agentcore、runner |
-| `testing` | `tests/_harness/`、`tests/helpers/` | 测试工具 | 除 `cli` 外的以上各包 |
-| `tests` | 其余 `tests/` | 测试 | 除 `cli` 外的以上各包 |
-| `cli_tests` | `apps/cli/tests/` | 用到 cli 的测试和只给 CLI 用的 harness | 以上各包 |
+| `cli`(前端,不在 core 里) | `apps/cli/` | 终端、Web 和 daemon 使用 `metacodes-base`、`platform` 和 `agentcore-sdk`，内联测试单独链接 ABI 实现（见[拆仓库方案](REPO_SPLIT_DESIGN.md) §8.2） | base、agentcore |
+| `launcher` | `apps/metacodes/` | 可执行入口装配前端、共享运行器和 AgentCore ABI 实现 | base、agentcore、runner、cli |
+| `testing` | `tests/_harness/`、`tests/helpers/` | 测试工具 | 除 `cli`、`launcher` 外的以上各包 |
+| `tests` | 其余 `tests/` | 测试 | 除 `cli`、`launcher` 外的以上各包 |
+| `cli_tests` | `apps/cli/tests/` | 用到 cli 的测试和只给 CLI 用的 harness | 除 `launcher` 外的以上各包 |
 
 每个下层包是一个 named module,根文件是 `packages/<包>/src/root.zig`。跨包只能写 `@import("metacodes-<包>")`,并点名用到的文件
 (`@import("metacodes-base").util.log`):根文件按路径重新导出本包的文件(和目录同名的文件叫 `<名字>_root`),新文件在加入时同步
@@ -116,7 +117,7 @@ named module 按写下它的源文件算)和 `build.zig` 里每个 module 的 im
 `swarm/teammate_process` 和 `teamwork/command` 改用 cli 注入的窄接口(`teammate_process.Host`、`command.AppHost`)。
 越层 import 153,深层 import 2163,包间环缩成 base、ai、kernel、guard、coding。
 
-迁移 1.3a:cli 只经 named module `metacodes-internal` 访问下层。它的根文件 `src/internal.zig` 归 `facade`,
+迁移 1.3a 时，cli 曾只经 named module `metacodes-internal` 访问下层。它的根文件 `src/internal.zig` 归 `facade`,
 按目录层级重新导出 cli 用到的 371 个下层文件(`@import("metacodes-internal").core.agent_loop`),不进
 `metacodes-core`,Zig API 快照不变。cli 里再写相对路径 import 下层文件,同一个文件会落进两个 module,编译不过,
 `layer:check` 也会报新的深层 import。下层的 named module(`platform`、`hl`、`code_runtime`)只接在这个 module 上,

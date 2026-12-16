@@ -19,7 +19,7 @@ pub fn dialog_lines(p: &Pending, cols: u16) -> Vec<Line<'static>> {
     pane.text(APPROVE_PROMPT.trim_end());
     if p.stage == Stage::Editing {
         pane.text(EDIT_PROMPT);
-        pane.raw(&format!("{}▏", p.edit));
+        pane.paragraph(Style::default(), &format!("{}▏", p.edit));
     }
     pane.blank();
     pane.lines

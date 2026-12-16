@@ -183,8 +183,11 @@ AGENTCORE_SDK_FILES = (
 TEST_STEP = re.compile(r'\bb\.step\(\s*"(test:[\w-]+)"')
 BUILD_SCRIPT_SUITE = re.compile(r'"(scripts\.tests\.test_\w+)"')
 TUI_KERNEL_PACKAGES = ("agentcore", "runner")
+CLI_MODULE = "apps/cli/src/main.zig"
+TTY_BINARY = "apps/metacodes/main.zig"
 TUI_KERNEL_FILES = (
-    "apps/cli/src/main.zig",
+    CLI_MODULE,
+    TTY_BINARY,
     "apps/cli/src/tui_handoff.zig",
     "apps/cli/src/repl/tui/char_width.zig",
     "tests/tty/screen.py",
@@ -192,11 +195,10 @@ TUI_KERNEL_FILES = (
 )
 MIGRATION_LABEL = "migration"
 SUITE_ROOTS = ("tests/integration_suite.zig", "apps/cli/tests/suite.zig")
-TTY_BINARY = "apps/cli/src/main.zig"
 RUNNER_BINARY = "packages/runner/src/runner_main.zig"
 TEST_SOURCES = ("tests/", "apps/cli/tests/")
 TEST_MODULES: Dict[str, Optional[str]] = {
-    "cc": TTY_BINARY,
+    "cc": CLI_MODULE,
     "test_core": "tests/helpers/test_core.zig",
     "test_runner": "tests/helpers/test_runner.zig",
     "harness": "tests/_harness/mock_sse_server.zig",
@@ -878,7 +880,7 @@ class SuiteGraph:
 
 def inline_roots(layout: Layout) -> Tuple[Tuple[str, str], ...]:
     roots = tuple((package, root) for package, root in layout.roots if package in layout.products)
-    return roots + ((("cli", TTY_BINARY),) if "cli" in layout.products else ())
+    return roots + ((("cli", CLI_MODULE),) if "cli" in layout.products else ())
 
 
 def module_namespace(root: str, path: str) -> str:
@@ -902,7 +904,11 @@ def suite_graph(files: Dict[str, str], read: Callable[[str], str], layout: Layou
                 base_read: Optional[Callable[[str], Optional[str]]] = None) -> SuiteGraph:
     modules = dict(TEST_MODULES)
     modules.update({f"metacodes-{package}": root for package, root in layout.roots})
-    graph = zig_closure.Graph(files, read, zig_closure.Roots(modules, TEST_BINARIES, TEST_ENVIRONMENT, TEST_SOURCES),
+    binary = TTY_BINARY if "launcher" in layout.products else CLI_MODULE
+    binaries = dict(TEST_BINARIES, metacodes=binary)
+    binaries["metacodes-debug"] = binary
+    environment = dict(TEST_ENVIRONMENT, METACODES_TEST_CLI_BIN=binary)
+    graph = zig_closure.Graph(files, read, zig_closure.Roots(modules, binaries, environment, TEST_SOURCES),
                               parsed)
     texts = {root: read(root) for root in SUITE_ROOTS if root in files}
     suites = {test: graph.closure(test) for root, text in texts.items() for test in zig_closure.inventory(root, text)}
@@ -911,7 +917,7 @@ def suite_graph(files: Dict[str, str], read: Callable[[str], str], layout: Layou
         before = {test for root in texts for test in zig_closure.inventory(root, base_read(root) or "")}
         new_tests = frozenset(set(suites) - before)
     inline = tuple(inline_module(graph, files, package, root) for package, root in inline_roots(layout) if root in files)
-    return SuiteGraph(suites=suites, binary=graph.closure(TTY_BINARY), new_tests=new_tests, inline=inline,
+    return SuiteGraph(suites=suites, binary=graph.closure(binary), new_tests=new_tests, inline=inline,
                       closure=graph.closure)
 
 
@@ -1204,7 +1210,7 @@ def select(scope: str, changes: Sequence["Change"] = (), layout: Optional[Layout
     else:
         affected = layout.affected(sorted({layout.package(path) for path, kind in kinds.items() if kind == "package"}))
         package_tests = () if units else tuple(f"test:{package}" for package in affected)
-        cli_affected = suites or ("cli" in affected) or ("cli" not in layout.products)
+        cli_affected = suites or "launcher" in affected or ("cli" in affected) or ("cli" not in layout.products)
         sdk_affected = suites or ("agentcore" in affected) or ("agentcore" not in layout.products)
         tui_kernel = (tui_kernel or bool(set(affected) & set(TUI_KERNEL_PACKAGES))
                       or not set(TUI_KERNEL_PACKAGES) <= set(layout.products))
@@ -1595,7 +1601,7 @@ def suites_run(selection: Selection) -> Tuple[str, ...]:
     if not (selection.suites and selection.units):
         return ()
     integration = selection.integration or not selection.package_tests
-    cli = not selection.package_tests or "test:cli" in selection.package_tests
+    cli = not selection.package_tests or "test:cli" in selection.package_tests or "test:launcher" in selection.package_tests
     return tuple(root for root, runs in zip(SUITE_ROOTS, (integration, cli)) if runs)
 
 
