@@ -86,10 +86,14 @@ callback. `RunResult.text` is the final answer rebuilt from the
 event vocabulary is listed in
 [doc/AGENTCORE_BINARY_ABI.md](../../doc/AGENTCORE_BINARY_ABI.md).
 `session.abort()` stops the active run and `session.submit(text)` adds user
-input to it; both may be called from another thread. A stream's `abort()`
-stops only the run that stream started and does nothing once that run has
-ended or when the session refused to start it; called right after `stream()`,
-it ends the run `aborted` before it sends any request. Each run executes on its
+input to it; both may be called from another thread. A stream's run starts
+when you begin iterating the stream. A stream's `abort()` stops only the run
+that stream started and does nothing once that run has ended or when the
+session refused to start it. Called before iteration, it ends the stream
+`aborted` without starting the run: no events (no `run_state`), `turns` is 0
+and `transcript_outcome` is `none`. An abort that arrives after the run
+started but before its first request still ends it `aborted` without a
+request, after its `run_state` `starting` event. Each run executes on its
 own thread; Ctrl+C while `run()` waits aborts the run and waits for it to stop.
 `session.update_credential(api_key)` replaces the provider key in place, while
 idle or during a run, from any thread or from inside a tool or handler: every

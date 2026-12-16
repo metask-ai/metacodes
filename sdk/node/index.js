@@ -48,6 +48,7 @@ const STOP_REASONS = {
   6: 'tool_loop', 7: 'checkpoint_budget_exhausted', 8: 'checkpoint_resource_limit',
   9: 'budget', 10: 'backgrounded',
 };
+const STOP_ABORTED = 3;
 const TRANSCRIPT_OUTCOMES = { 0: 'none', 1: 'written', 2: 'failed' };
 const TRANSCRIPT_ERRORS = {
   0: null, 1: 'permission_denied', 2: 'no_space', 3: 'path_not_found',
@@ -449,6 +450,13 @@ class Session {
         else this._idleCallbackError = this._idleCallbackError || error;
         finish(2, '');
       }
+    } else if (kind === 'run_thread_hold') {
+      try {
+        this._runThreadHook(b);
+      } catch (error) {
+        if (this._active && !this._active.error) this._active.error = error;
+      }
+      once(a, 0)(0, '');
     } else if (kind === 'pending_input') {
       const finish = once(a, 2);
       try {
@@ -572,27 +580,54 @@ class Session {
     }
     let run = null;
     const result = new Promise((resolve, reject) => {
-      const runId = this._nextRunId++;
-      run = { runId, state: new RunState(), onEvent, resolve, reject, error: null };
-      this._active = run;
+      const record = {
+        runId: this._nextRunId++, state: new RunState(), onEvent, resolve, reject, error: null,
+        abortRequested: false, started: false,
+      };
+      let json;
+      let token = 0;
       try {
-        let json;
-        let token = 0;
         if (constraints != null || requestGate != null) {
           if (constraints != null && (typeof constraints !== 'object' || Array.isArray(constraints))) throw new TypeError('constraints must be an object');
           if (requestGate != null && typeof requestGate !== 'function') throw new TypeError('requestGate must be a function');
           json = JSON.stringify(constraints || {});
-          if (requestGate) { token = this._nextConstraintId++; this._constraintCallbacks.set(token, requestGate); }
         }
-        try { this._native.sessionRun(this._handle, runId, String(prompt), turns, budget, kindCode, json, token, requestGate ? 1 : 0); }
-        catch (error) { if (token) this._constraintCallbacks.delete(token); throw error; }
       } catch (error) {
-        this._active = null;
-        run = null;
         reject(error);
+        return;
       }
+      if (requestGate) { token = this._nextConstraintId++; this._constraintCallbacks.set(token, requestGate); }
+      run = record;
+      this._active = record;
+      const text = String(prompt);
+      queueMicrotask(() => this._startRun(record, [text, turns, budget, kindCode, json, token, requestGate ? 1 : 0]));
     });
     return { run, result };
+  }
+
+  _startRun(record, args) {
+    const token = args[5];
+    if (record.abortRequested || !this._handle) {
+      if (token) this._constraintCallbacks.delete(token);
+      if (!this._handle) {
+        this._active = null;
+        record.reject(new Error('session is closed'));
+        return;
+      }
+      this._done({
+        status: 0, statusName: 'OK', stopReasonCode: STOP_ABORTED, turns: 0, toolCalls: 0, inputAccepted: 0,
+        inputAdopted: 0, transcriptOutcomeCode: 0, transcriptErrorCode: 0, diagnostic: '',
+      });
+      return;
+    }
+    record.started = true;
+    try {
+      this._native.sessionRun(this._handle, record.runId, ...args, typeof this._runThreadHook === 'function' ? 1 : 0);
+    } catch (error) {
+      if (token) this._constraintCallbacks.delete(token);
+      this._active = null;
+      record.reject(error);
+    }
   }
 
   /** Run `prompt` and iterate over its events; `stream.result` resolves to the RunResult. */
@@ -631,7 +666,9 @@ class Session {
   }
 
   _abortRun(run) {
-    if (run && run === this._active && this._handle) this._native.sessionAbort(this._handle, run.runId);
+    if (!run || run !== this._active || !this._handle) return;
+    run.abortRequested = true;
+    if (run.started) this._native.sessionAbort(this._handle, run.runId);
   }
 
   abortShell(operationId) {
@@ -735,6 +772,7 @@ class Session {
 
   close() {
     if (!this._handle) return;
+    if (this._active && !this._active.started) throw new Error('a Run is active on this session');
     this._native.sessionDestroy(this._handle);
     this._constraintCallbacks.clear();
     this._handle = null;

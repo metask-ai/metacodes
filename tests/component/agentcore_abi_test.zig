@@ -10082,6 +10082,120 @@ test "L2 Event callback may cooperatively abort without poisoning the ABI Sessio
     runtime = null;
 }
 
+const FirstEventAbortProbe = struct {
+    api: sdk.Api,
+    server: *harness.MockServer,
+    run_session: ?*wire.SessionHandle = null,
+    run_id: u64 = 0,
+    first_phase: ?sdk.protocol.RunStatePhase = null,
+    first_seq: u64 = 0,
+    requests_at_first: usize = std.math.maxInt(usize),
+    abort_status: u32 = std.math.maxInt(u32),
+
+    fn event(raw: ?*anyopaque, run_ptr: ?*const wire.RunContextV1, event_json: wire.BytesViewV1) callconv(.c) u32 {
+        const self: *FirstEventAbortProbe = @ptrCast(@alignCast(raw orelse return wire.EVENT_FATAL));
+        const run = sdk.validateRunContext(run_ptr) catch return wire.EVENT_FATAL;
+        if (run.session != self.run_session or run.run_id == self.run_id) return wire.EVENT_CONTINUE;
+        self.run_id = run.run_id;
+        self.requests_at_first = self.server.requestCount();
+        const bytes = sdk.borrowedBytes(event_json) catch return wire.EVENT_FATAL;
+        const parsed = sdk.decodeCoreEvent(std.heap.c_allocator, bytes) catch return wire.EVENT_FATAL;
+        defer parsed.deinit();
+        self.first_phase = null;
+        switch (parsed.value) {
+            .known => |known_event| switch (known_event) {
+                .run_state => |state| {
+                    self.first_phase = state.phase;
+                    self.first_seq = state.transition_seq;
+                },
+                else => {},
+            },
+            .unknown => {},
+        }
+        var diagnostic = std.mem.zeroes(wire.OwnedBytesV1);
+        self.abort_status = self.api.session().abort()(run.session, run.run_id, wire.ABORT_USER_REQUEST, &diagnostic);
+        self.api.bufferRelease()(&diagnostic);
+        return wire.EVENT_CONTINUE;
+    }
+
+    fn expectStartingBeforeAnyRequest(self: *const FirstEventAbortProbe, run_id: u64, result: wire.RunResultV1) !void {
+        try std.testing.expectEqual(run_id, self.run_id);
+        try std.testing.expectEqual(@as(?sdk.protocol.RunStatePhase, .starting), self.first_phase);
+        try std.testing.expectEqual(@as(u64, 1), self.first_seq);
+        try std.testing.expectEqual(@as(usize, 0), self.requests_at_first);
+        try std.testing.expectEqual(wire.STATUS_OK, self.abort_status);
+        try std.testing.expectEqual(wire.STOP_ABORTED, result.stop_reason_code);
+        try std.testing.expectEqual(@as(usize, 0), self.server.requestCount());
+    }
+};
+
+test "L2 an admitted Run's first event is run_state starting, before any provider request, for Text and Skill Runs" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = try rootPath(&tmp, &root_buf);
+    try writeSkillFixture(a, root, "inline", "---\nname: Inline\ndescription: Runs in the Conversation\n---\nINLINE_SKILL_SENTINEL");
+    try writeSkillFixture(a, root, "forked", "---\nname: Forked\ndescription: Runs in a fresh child Conversation\ncontext: fork\n---\nFORKED_SKILL_SENTINEL");
+    const bodies = [_][]const u8{ FINAL_SSE, FINAL_SSE, FINAL_SSE };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const raw_api = abi.metask_agentcore_get_api(wire.ABI_VERSION_V1) orelse return error.MissingApi;
+    var probe = FirstEventAbortProbe{ .api = try sdk.Api.validate(@ptrCast(@alignCast(raw_api))), .server = server };
+    var fixture = try PublicSessionFixture.initObserved(root, url, "test-model", null, &probe, FirstEventAbortProbe.event);
+    defer fixture.deinit();
+    probe.run_session = fixture.session;
+
+    var options = std.mem.zeroes(wire.RunOptionsV1);
+    options.struct_size = @sizeOf(wire.RunOptionsV1);
+    options.max_turns = 2;
+    var result = std.mem.zeroes(wire.RunResultV1);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runText(fixture.session, 1, sdk.bytesView("abort at the first event"), &options, &result, &fixture.diagnostic));
+    try probe.expectStartingBeforeAnyRequest(1, result);
+
+    var query = wire.SkillCatalogQueryV1{
+        .struct_size = @sizeOf(wire.SkillCatalogQueryV1),
+        .reserved0 = 0,
+        .workspace_root = sdk.bytesView(root),
+        .workspace_home = sdk.bytesView(root),
+        .workspace_epoch = sdk.bytesView("first-event-epoch"),
+        .additional_sources = null,
+        .additional_source_count = 0,
+        .default_user_source_priority = 0,
+        .default_workspace_source_priority = 0,
+    };
+    var catalog: ?*wire.SkillCatalogHandle = null;
+    var descriptor = std.mem.zeroes(wire.OwnedBytesV1);
+    defer fixture.api.bufferRelease()(&descriptor);
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.skill().resolveCatalog()(fixture.runtime, &query, &catalog, &descriptor, &fixture.diagnostic));
+    defer if (catalog) |handle| {
+        _ = fixture.api.skill().releaseCatalog()(handle, &fixture.diagnostic);
+    };
+    const descriptor_bytes = try sdk.borrowedBytes(.{ .ptr = descriptor.ptr, .len = descriptor.len });
+    var policy = try DecodedSkillPolicy.init(a, descriptor_bytes);
+    defer policy.deinit();
+    try std.testing.expectEqual(wire.STATUS_OK, fixture.api.skill().bindPolicy()(fixture.session, catalog, &policy.policy, &fixture.diagnostic));
+    for ([_][]const u8{ "inline", "forked" }, [_]u64{ 2, 3 }) |name, run_id| {
+        const ids = try extractCatalogIdentities(a, descriptor_bytes, name);
+        defer a.free(ids.revision);
+        defer a.free(ids.skill_id);
+        result = std.mem.zeroes(wire.RunResultV1);
+        try std.testing.expectEqual(wire.STATUS_OK, fixture.api.session().runSkill(
+            fixture.session,
+            run_id,
+            sdk.bytesView(ids.skill_id),
+            sdk.bytesView(ids.revision),
+            sdk.bytesView(""),
+            &options,
+            &result,
+            &fixture.diagnostic,
+        ));
+        try probe.expectStartingBeforeAnyRequest(run_id, result);
+    }
+}
+
 fn expectUiOutcome(mode: UiFailureMode, expected_releases: usize, expected_status: u32, expected_stop: u32) !void {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

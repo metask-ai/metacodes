@@ -691,22 +691,126 @@ test('a refused stream handle does not abort the active Run', { skip, timeout: T
   assert.equal(provider.requests.length, 2);
 });
 
+function phases(events) {
+  return events.filter((event) => event.run_state).map((event) => event.run_state.phase);
+}
+
+function expectAbortedBeforeGenerating(events) {
+  const seen = phases(events);
+  assert.equal(seen[0], 'starting');
+  assert.equal(seen.at(-1), 'aborted');
+  assert.equal(seen.filter((phase) => phase === 'aborted').length, 1);
+  assert.equal(seen.includes('generating'), false);
+}
+
+function expectNeverStarted(result, events) {
+  assert.equal(result.stopReason, 'aborted');
+  assert.equal(result.turns, 0);
+  assert.equal(result.toolCalls, 0);
+  assert.equal(result.transcriptOutcome, 'none');
+  assert.deepEqual(result.segments, []);
+  assert.deepEqual(events, []);
+}
+
 test('abort right after run ends the Run before any request', { skip, timeout: TIMEOUT }, async (t) => {
   const provider = await withProvider(t, []);
   const { session } = open(t, { tools: [] }, provider, workspace(t));
-  const stops = [];
   for (let i = 0; i < 20; i += 1) {
-    const run = session.run(`prompt ${i}`);
+    const events = [];
+    const run = session.run(`prompt ${i}`, { onEvent: (event) => events.push(event) });
     session.abort();
-    stops.push((await run).stopReason);
+    expectNeverStarted(await run, events);
   }
   for (let i = 0; i < 20; i += 1) {
+    const events = [];
     const stream = session.stream(`stream ${i}`);
     stream.abort();
-    stops.push((await stream.result).stopReason);
+    for await (const event of stream) events.push(event);
+    expectNeverStarted(await stream.result, events);
   }
-  assert.deepEqual(stops, Array(40).fill('aborted'));
   assert.equal(provider.requests.length, 0);
+});
+
+function countNativeRuns(session) {
+  const calls = [];
+  const native = session._native;
+  session._native = Object.create(native, {
+    sessionRun: { value: (...args) => { calls.push(args[1]); return native.sessionRun(...args); } },
+  });
+  return calls;
+}
+
+test('a Run does not start before the caller that started it returns', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['text', 'next']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const calls = countNativeRuns(session);
+  const events = [];
+  const run = session.run('slow caller', { onEvent: (event) => events.push(event) });
+  const until = Date.now() + 200;
+  while (Date.now() < until) assert.deepEqual(calls, []);
+  session.abort();
+  expectNeverStarted(await run, events);
+  assert.deepEqual(calls, []);
+  assert.equal(provider.requests.length, 0);
+  assert.equal((await session.run('next')).stopReason, 'end_turn');
+  assert.deepEqual(calls, [2]);
+});
+
+test('an abort before the Run thread checks for one ends the Run without AgentCore', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const stages = [];
+  session._runThreadHook = (stage) => { stages.push(stage); if (stage === 1) session.abort(); };
+  const events = [];
+  expectNeverStarted(await session.run('abort before the check', { onEvent: (event) => events.push(event) }), events);
+  assert.deepEqual(stages, [1]);
+  assert.equal(provider.requests.length, 0);
+});
+
+test('an abort refused before admission is sent again once the Run is admitted', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, []);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const stages = [];
+  const statuses = [];
+  session._runThreadHook = (stage) => {
+    stages.push(stage);
+    if (stage === 2) {
+      statuses.push(session._native.sessionAbort(session._handle, session._active.runId));
+      session.abort();
+    }
+  };
+  const events = [];
+  const result = await session.run('abort before admission', { onEvent: (event) => events.push(event) });
+  assert.deepEqual(statuses, [4]);
+  assert.deepEqual(stages, [1, 2, 3]);
+  assert.equal(result.stopReason, 'aborted');
+  assert.equal(result.turns, 0);
+  expectAbortedBeforeGenerating(events);
+  assert.equal(provider.requests.length, 0);
+});
+
+test('an abort after admission stops the Run once however often it is called', { skip, timeout: TIMEOUT }, async (t) => {
+  const provider = await withProvider(t, [['text', 'next']]);
+  const { session } = open(t, { tools: [] }, provider, workspace(t));
+  const stages = [];
+  session._runThreadHook = (stage) => {
+    stages.push(stage);
+    if (stage === 3) for (let i = 0; i < 3; i += 1) session.abort();
+  };
+  const events = [];
+  const stream = session.stream('abort after admission');
+  for await (const event of stream) events.push(event);
+  const result = await stream.result;
+  stream.abort();
+  session.abort();
+  assert.deepEqual(stages, [1, 2, 3]);
+  assert.equal(result.stopReason, 'aborted');
+  assert.equal(result.turns, 0);
+  expectAbortedBeforeGenerating(events);
+  assert.equal(provider.requests.length, 0);
+  delete session._runThreadHook;
+  assert.equal((await session.run('next')).stopReason, 'end_turn');
+  assert.equal(provider.requests.length, 1);
 });
 
 test('close during a Run is refused and keeps the handle', { skip, timeout: TIMEOUT }, async (t) => {
