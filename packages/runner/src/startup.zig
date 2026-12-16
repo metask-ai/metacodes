@@ -15,6 +15,7 @@ const state_env_mod = app_state_env;
 const app_route_state = @import("app/route_state.zig");
 const route_state_mod = app_route_state;
 const startup_view = @import("metacodes-base").app.startup_view;
+const provider_keys = @import("metacodes-base").app.provider_keys;
 const startup_order = @import("app/startup_order.zig");
 const app_presets = @import("app/presets.zig");
 const metask_session_list = @import("app/metask_session_list.zig");
@@ -1018,8 +1019,23 @@ pub fn lookUpStoredDefault(allocator: std.mem.Allocator, config: types.Config, m
     return routing.lookUpStoredDefault(allocator, config, metask, invokedCommand);
 }
 pub const keptMetaskList = routing.keptMetaskList;
-pub const metaskGatewayDefault = routing.metaskGatewayDefault;
-pub const forgetStoredDefault = routing.forgetStoredDefault;
+pub fn prepareLogout(arena: std.mem.Allocator, io: std.Io, state_dir: []const u8, provider: []const u8) ?[]const u8 {
+    if (!std.ascii.eqlIgnoreCase(provider, "metask")) return null;
+    return routing.metaskGatewayDefault(arena, io, state_dir);
+}
+
+pub fn finishMetaskLogout(arena: std.mem.Allocator, state_dir: []const u8, gateway_default: ?[]const u8, default_cleared: bool) provider_keys.MetaskLogout {
+    const variable = "METASK_API_KEY";
+    var result: provider_keys.MetaskLogout = .{
+        .default_cleared = default_cleared or (if (gateway_default) |pin| routing.forgetStoredDefault(arena, state_dir, pin) else false),
+        .shell_key = routing.nonEmptyEnv(variable) != null,
+    };
+    var local = configuration.localVariable(arena, state_dir, variable) orelse return result;
+    defer local.deinit();
+    if (local.get(variable) != null) result.local_key_path = arena.dupe(u8, local.path) catch null;
+    return result;
+}
+
 const UnavailablePreset = routing.UnavailablePreset;
 const unavailableDefaultAlert = routing.unavailableDefaultAlert;
 const unavailablePresetAlert = routing.unavailablePresetAlert;
@@ -1038,7 +1054,28 @@ fn metaskKeySource(oauth_first: bool, local_key: bool, login: startup_view.Login
     return null;
 }
 
-pub fn loginPreview(arena: std.mem.Allocator, state_dir: []const u8, local: *const state_env_mod.Loaded, login: startup_view.Login) !startup_view.Preview {
+pub fn loginConfig(gpa: std.mem.Allocator, arena: std.mem.Allocator, state_dir: []const u8) !provider_keys.LoginConfig {
+    const Config = struct {
+        arena: std.mem.Allocator,
+        state_dir: []const u8,
+        local: state_env_mod.Loaded,
+
+        fn preview(ctx: *anyopaque, login: startup_view.Login) !startup_view.Preview {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return loginPreview(self.arena, self.state_dir, &self.local, login);
+        }
+
+        fn close(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.local.deinit();
+        }
+    };
+    const config = try arena.create(Config);
+    config.* = .{ .arena = arena, .state_dir = state_dir, .local = loadLocalConfig(gpa, arena, state_dir) };
+    return .{ .ctx = config, .overrides = configuration.localOverrides(&config.local), .preview = Config.preview, .close = Config.close };
+}
+
+fn loginPreview(arena: std.mem.Allocator, state_dir: []const u8, local: *const state_env_mod.Loaded, login: startup_view.Login) !startup_view.Preview {
     var config: types.Config = .{ .state_root = state_dir };
     applyAuthPrecedenceEnv(&config);
     const inputs = routing.prepareStartup(arena, &config, local, .status);
