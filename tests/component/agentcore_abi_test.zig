@@ -27832,6 +27832,133 @@ test "L2 run policy: request_overrides set temperature, top_p, max_tokens, promp
     _ = try expectProviderRefusal(&fixture, try sessionJson(&fixture, set_policy, gpt, "{\"request_overrides\":{\"temperature\":3}}"), wire.STATUS_INVALID_ARGUMENT, "invalid_run_policy");
 }
 
+fn openaiToolSse(comptime id: []const u8, comptime name: []const u8, comptime arguments: []const u8) []const u8 {
+    return "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"index\":0,\"id\":\"" ++ id ++ "\",\"type\":\"function\",\"function\":{\"name\":\"" ++ name ++ "\",\"arguments\":\"" ++ arguments ++ "\"}}]}}]}\n\n" ++
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n" ++
+        "data: [DONE]\n\n";
+}
+
+fn awaitProviderRequests(server: *harness.MockServer, count: usize) !void {
+    var waited: u32 = 0;
+    while (server.requestCount() < count) : (waited += 1) {
+        if (waited == 1000) return error.SubAgentRequestMissing;
+        core.util_time.sleepMs(10);
+    }
+}
+
+fn subAgentBody(server: *harness.MockServer, first: usize, count: usize) ![]const u8 {
+    var found: ?[]const u8 = null;
+    for (first..first + count) |index| {
+        const body = try requestBody(server, index);
+        if (std.mem.indexOf(u8, body, "PARENT") != null) continue;
+        if (found != null) return error.TwoSubAgentRequests;
+        found = body;
+    }
+    return found orelse error.SubAgentRequestMissing;
+}
+
+test "L2 run policy: a Task sub-agent sends the Session's request_overrides with its agent definition's on top, in the foreground and in the background (#1555)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const workspace = try std.fs.path.join(fixture.arena(), &.{ fixture.settings.root, "workspace-1555" });
+    const agents_dir = try std.fs.path.join(fixture.arena(), &.{ workspace, ".claude", "agents" });
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, agents_dir);
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = try std.fs.path.join(fixture.arena(), &.{ agents_dir, "plain.md" }),
+        .data = "---\nname: plain\ndescription: Fixture agent.\n---\nAnswer briefly.\n",
+    });
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{
+        .sub_path = try std.fs.path.join(fixture.arena(), &.{ agents_dir, "cool.md" }),
+        .data = "---\nname: cool\ndescription: Fixture agent.\ntemperature: 0.25\n---\nAnswer briefly.\n",
+    });
+    const bodies = [_][]const u8{
+        openaiToolSse("call_1", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"subagent_type\\\":\\\"plain\\\"}"),
+        OPENAI_FINAL_SSE,
+        OPENAI_FINAL_SSE,
+        openaiToolSse("call_2", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"subagent_type\\\":\\\"plain\\\",\\\"run_in_background\\\":true}"),
+        OPENAI_FINAL_SSE,
+        OPENAI_FINAL_SSE,
+        openaiToolSse("call_3", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"subagent_type\\\":\\\"cool\\\"}"),
+        OPENAI_FINAL_SSE,
+        OPENAI_FINAL_SSE,
+        openaiToolSse("call_4", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"subagent_type\\\":\\\"cool\\\",\\\"run_in_background\\\":true}"),
+        OPENAI_FINAL_SSE,
+        OPENAI_FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Task")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, workspace, &tools, null, &callbacks, null);
+    defer host.deinit();
+    var session: ?*wire.SessionHandle = null;
+    try std.testing.expectEqual(wire.STATUS_OK, createControlSession(&fixture, host.runtime.?, wire.PROVIDER_OPENAI, url, workspace, &tools, wire.RUN_JOURNAL_EPHEMERAL, 0, &session));
+    defer destroyTranscriptSession(&fixture, &session);
+    _ = try expectProviderOk(&fixture, try sessionJson(&fixture, fixture.api.sessionControl().setRunPolicy(), session, "{\"request_overrides\":{\"temperature\":0.7,\"top_p\":0.8}}"));
+
+    const expected = [_]struct { temperature: []const u8 }{ .{ .temperature = "\"temperature\":0.7" }, .{ .temperature = "\"temperature\":0.7" }, .{ .temperature = "\"temperature\":0.25" }, .{ .temperature = "\"temperature\":0.25" } };
+    for (expected, 0..) |row, index| {
+        try runControlText(&fixture, session, index + 1, "PARENT delegate");
+        try awaitProviderRequests(server, 3 * (index + 1));
+        const parent = try requestBody(server, 3 * index);
+        try std.testing.expect(std.mem.indexOf(u8, parent, "\"temperature\":0.7") != null);
+        try std.testing.expect(std.mem.indexOf(u8, parent, "\"top_p\":0.8") != null);
+        const child = try subAgentBody(server, 3 * index + 1, 2);
+        try std.testing.expect(std.mem.indexOf(u8, child, "CHILD") != null);
+        try std.testing.expect(std.mem.indexOf(u8, child, row.temperature) != null);
+        try std.testing.expect(std.mem.indexOf(u8, child, "\"top_p\":0.8") != null);
+    }
+}
+
+test "L2 models: a Task sub-agent sends the max_tokens of the kept listing the Session uses, in the foreground and in the background (#1556)" {
+    if (@import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var fixture: AuthFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const bodies = [_][]const u8{
+        teamToolSse("t1", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\"}"),
+        FINAL_SSE,
+        FINAL_SSE,
+        teamToolSse("t2", "Task", "{\\\"description\\\":\\\"child\\\",\\\"prompt\\\":\\\"CHILD\\\",\\\"run_in_background\\\":true}"),
+        FINAL_SSE,
+        FINAL_SSE,
+    };
+    var server = try harness.MockServer.startCassette(&bodies, 0);
+    defer server.stop();
+    const url = try server.urlOwned(a);
+    defer a.free(url);
+    const kept_path = try keptListingPath(&fixture, url, "authorization", "Bearer test-key");
+    try std.Io.Dir.cwd().createDirPath(std.testing.io, std.fs.path.dirname(kept_path).?);
+    const envelope = try std.json.Stringify.valueAlloc(fixture.arena(), .{
+        .schema_version = @as(u32, 1),
+        .fetched_at = core.util_time.nowUnix(),
+        .base_url = url,
+        .body = "{\"data\":[{\"id\":\"test-model\",\"max_tokens\":1234,\"max_input_tokens\":50000}]}",
+    }, .{});
+    try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = kept_path, .data = envelope });
+    const tools = [_]wire.BytesViewV1{sdk.bytesView("Task")};
+    const callbacks = eventCallbacks(null, acceptEvent);
+    var host: SessionHost = undefined;
+    try host.init(&fixture, url, fixture.settings.root, &tools, null, &callbacks, null);
+    defer host.deinit();
+
+    for (0..2) |index| {
+        _ = try host.run("PARENT delegate");
+        try awaitProviderRequests(server, 3 * (index + 1));
+        try std.testing.expect(std.mem.indexOf(u8, try requestBody(server, 3 * index), "\"max_tokens\":1234,") != null);
+        const child = try subAgentBody(server, 3 * index + 1, 2);
+        try std.testing.expect(std.mem.indexOf(u8, child, "CHILD") != null);
+        try std.testing.expect(std.mem.indexOf(u8, child, "\"max_tokens\":1234,") != null);
+    }
+}
+
 fn continueHistory(fixture: *AuthFixture, session: ?*wire.SessionHandle, run_id: u64) !void {
     var input = std.mem.zeroes(wire.RunInputV1);
     input.struct_size = @sizeOf(wire.RunInputV1);
